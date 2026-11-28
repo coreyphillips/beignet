@@ -621,17 +621,57 @@ describe('Zero reserve amount and commitment checks', () => {
 		}
 	});
 
-	it('quotes the exact last withdrawal that leaves a commitment output', () => {
-		const { primary, wallet, client, id } = fundedPair(true);
+	for (const [walletDust, primaryDust] of [
+		[546n, 546n],
+		[1000n, 354n],
+		[354n, 1000n]
+	]) {
+		it(`quotes the last untrimmed output within four commitment checks with dust limits ${walletDust}/${primaryDust}`, () => {
+			const { primary, wallet, client, id } = fundedPair(
+				true,
+				walletDust,
+				primaryDust
+			);
+			try {
+				const check = client.spliceOutCommitmentRefusal.bind(client);
+				let checks = 0;
+				client.spliceOutCommitmentRefusal = (debit): string | null => {
+					++checks;
+					return check(debit);
+				};
+				const quote = wallet.spliceQuote(id, 'out');
+				const maxDebit = BigInt(quote.maxAmountSats + quote.feeSats);
+				const balanceLimit =
+					client.getBalances().localMsat / 1000n -
+					client.spliceOutCommitmentCostSats();
+				expect(maxDebit).to.equal(
+					balanceLimit - (walletDust > primaryDust ? walletDust : primaryDust)
+				);
+				expect(check(maxDebit)).to.equal(null);
+				expect(check(maxDebit + 1n)).to.include('no outputs');
+				expect(checks).to.be.within(1, 4);
+			} finally {
+				primary.destroy();
+				wallet.destroy();
+			}
+		});
+	}
+
+	it('finds the exact withdrawal when a pending fee makes the dust estimate too conservative', () => {
+		const { primary, wallet, client, id } = fundedPair(true, 1000n, 354n);
 		try {
+			// The peer commitment uses our proposed fee while our local commitment
+			// still uses the old fee. The larger dust limit alone understates max.
+			writableState(client).pendingFeeratePerKw = 550;
 			const quote = wallet.spliceQuote(id, 'out');
-			const maxDebit = BigInt(quote.maxAmountSats + quote.feeSats);
+			const debit = BigInt(quote.maxAmountSats + quote.feeSats);
 			const balanceLimit =
 				client.getBalances().localMsat / 1000n -
 				client.spliceOutCommitmentCostSats();
-			expect(maxDebit < balanceLimit).to.equal(true);
-			expect(client.spliceOutCommitmentRefusal(maxDebit)).to.equal(null);
-			expect(client.spliceOutCommitmentRefusal(maxDebit + 1n)).to.include(
+			expect(debit > balanceLimit - 1000n).to.equal(true);
+			expect(debit < balanceLimit - 354n).to.equal(true);
+			expect(client.spliceOutCommitmentRefusal(debit)).to.equal(null);
+			expect(client.spliceOutCommitmentRefusal(debit + 1n)).to.include(
 				'no outputs'
 			);
 		} finally {

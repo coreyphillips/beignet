@@ -16212,15 +16212,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				);
 				return derived > stored ? derived : stored;
 			};
-			const fitsBalance = (amount: bigint) =>
+			const fitsBalance = (amount: bigint): boolean =>
 				amount + feeSats <= local - reserveAt(amount) - commitmentCost;
-			const fitsCommitments = (amount: bigint) =>
+			const fitsCommitments = (amount: bigint): boolean =>
 				channel.spliceOutCommitmentRefusal(amount + feeSats) === null;
 			const largestPassing = (
+				lo: bigint,
 				hi: bigint,
 				fits: (amount: bigint) => boolean
-			) => {
-				let lo = 0n;
+			): bigint => {
 				while (lo < hi) {
 					const mid = (lo + hi + 1n) / 2n;
 					if (fits(mid)) lo = mid;
@@ -16232,11 +16232,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (fitsBalance(0n) && fitsCommitments(0n)) {
 				// The reserve falls no faster than the withdrawal grows. Find its
 				// exact post-splice balance limit before building commitments.
-				max = largestPassing(local - feeSats, fitsBalance);
+				max = largestPassing(0n, local - feeSats, fitsBalance);
 				if (max > 0n && !fitsCommitments(max)) {
-					// Every smaller amount fits the balance. Search the original
-					// commitment check only when it sets a tighter limit.
-					max = largestPassing(max - 1n, fitsCommitments);
+					// A wallet funding almost the whole channel may need to leave
+					// one untrimmed output. Check both sides of its dust threshold.
+					// Each probe narrows the search only by what the commitments admit.
+					const localDust = state.localConfig.dustLimitSatoshis;
+					const remoteDust = state.remoteConfig.dustLimitSatoshis;
+					const candidate =
+						max - (localDust > remoteDust ? localDust : remoteDust);
+					let lo = 0n;
+					let hi = max - 1n;
+					for (const probe of [candidate, candidate + 1n]) {
+						if (probe <= lo || probe > hi) continue;
+						if (fitsCommitments(probe)) lo = probe;
+						else hi = probe - 1n;
+					}
+					max = largestPassing(lo, hi, fitsCommitments);
 				}
 			}
 			const reserve = reserveAt(max);
