@@ -5,7 +5,7 @@
  * was split into parts, and the setup its describe runs first.
  */
 import sinon from 'sinon';
-import { scratch } from './channel-type-pairs';
+import { scratch, type Scratch } from './channel-type-pairs';
 import {
 	agreeOnTerms,
 	conversionPair,
@@ -20,7 +20,6 @@ import {
 	REUSED_TEXTS,
 	SIGNING_TEXTS
 } from './conversion-signing';
-import type { Scratch } from './channel-type-pairs';
 
 export const R = REUSED_TEXTS;
 export const T = SIGNING_TEXTS;

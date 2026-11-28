@@ -12,8 +12,8 @@
  * asset to plain on an asset pair at k = 1 (N = 1) and at k = 0 (N = 0, V3).
  *
  * Part 4 of 4: the parameters, asset parents with no secured
- * state, the peer's commitment_signed, the guards, Z3 and W2
- * (A27 to A40).
+ * state, the peer's commitment_signed, the guards with Z5, Z3 and
+ * W2 (A27 to A40).
  */
 import { expect } from 'chai';
 import { randomBytes } from 'crypto';

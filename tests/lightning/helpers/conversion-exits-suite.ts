@@ -9,7 +9,7 @@ import { Transaction } from 'bitcoinjs-lib';
 import { createTaprootFundingScript } from '../../../src/lightning/script/funding-taproot';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import type { IFinalFundingReference } from '../../../src/lightning/channel/final-splice-candidate';
-import { scratch } from './channel-type-pairs';
+import { scratch, type Scratch } from './channel-type-pairs';
 import { attemptEvents, conversionQuiet } from './conversion-attempts';
 import {
 	agreeOnTerms,
@@ -36,7 +36,6 @@ import {
 	SIGNING_TEXTS,
 	walletDb
 } from './conversion-signing';
-import type { Scratch } from './channel-type-pairs';
 
 export const REF = Buffer.alloc(8, 0x4d);
 export const T = SIGNING_TEXTS;

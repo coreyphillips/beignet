@@ -89,9 +89,10 @@ describe('A verified opening read is reused only for the same rows and key index
 
 	it('reuses the full check of a generation 6 plain opening while its rows and key index are unchanged', () => {
 		const p = plainTypePair(s, 0, 6);
-		const store = p.restart(0);
 		const verify = sinon.spy(signing, 'verifyOpeningSigning');
+		const store = p.restart(0);
 		expect(store.loadFinalOpening(p.id), 'first read').to.not.equal(null);
+		expect(verify.callCount, 'full checks since the store opened').to.equal(1);
 		verify.resetHistory();
 		const again = store.loadFinalOpening(p.id);
 		expect(again, 'second read').to.not.equal(null);
