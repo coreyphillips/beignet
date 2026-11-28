@@ -3716,7 +3716,7 @@ export class ChainWatcher extends EventEmitter {
 	/**
 	 * The manager's conversion successor test (#2151 Step 4c1, 7.3), wrapped:
 	 * a throw counts as false, and the manager's handleFundingSpent guards
-	 * the same candidate again (V2-N8).
+	 * the same candidate again.
 	 */
 	private conversionSuccessor(
 		idHex: string,

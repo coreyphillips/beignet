@@ -297,7 +297,7 @@ export class WalletFundingProvider implements IFundingProvider {
 			finalOpeningCandidates?: () => IFinalOpeningCandidate[];
 			/**
 			 * The outpoints final splices and conversions hold. A fee bump or
-			 * claim sweep asks with `tolerant` (#2151 Step 4c1, V2-S8): a
+			 * claim sweep asks with `tolerant` (#2151 Step 4c1, section 6.3): a
 			 * store whose conversion records cannot be read leaves only their
 			 * reservations out and reports it, so a CPFP still finds a coin,
 			 * while every other selection fails closed on the strict read.
@@ -726,7 +726,7 @@ export class WalletFundingProvider implements IFundingProvider {
 	/**
 	 * Read authenticated candidates and protect only inputs assigned to this
 	 * wallet. `tolerant` is the fee bump's read of the splice and conversion
-	 * reservations (#2151 Step 4c1, V2-S8).
+	 * reservations (#2151 Step 4c1, section 6.3).
 	 */
 	private finalOpeningOutpoints(tolerant = false): Set<string> {
 		const reserved = finalOpeningWalletOutpoints(
@@ -1334,7 +1334,7 @@ export class WalletFundingProvider implements IFundingProvider {
 					!protectedInputs.has(`${input.tx_hash}:${input.tx_pos}`) &&
 					(!(feeOpts?.confirmedOnly || specs.length > 0) || input.height > 0)
 			);
-		// A fee bump reads the conversion reservations tolerantly (V2-S8).
+		// A fee bump reads the conversion reservations tolerantly (section 6.3).
 		const tolerant = purpose === 'fee-bump';
 		await this.prunePledges(protectedInputs, tolerant);
 		let candidates = eligible();

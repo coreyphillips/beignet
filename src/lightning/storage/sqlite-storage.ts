@@ -877,7 +877,7 @@ export class SqliteStorage implements IStorageBackend {
 	 * generation 6 only. The read is strict: a conversion scope that does not
 	 * read throws "Asset conversion records cannot be read; wallet funding is
 	 * held", so sends, opens and splices fail closed. Fee bumps and claim
-	 * sweeps pass `tolerant` (amendments v2.3 and V2-S8): such a scope's
+	 * sweeps pass `tolerant` (section 6.3): such a scope's
 	 * reservations are left out, and `report` hears the text once per channel.
 	 */
 	loadFinalSpliceWalletOutpoints(options?: {
@@ -2258,7 +2258,7 @@ export class SqliteStorage implements IStorageBackend {
 	>();
 	/** Set once the authority is attached and the journals are reconciled on open. */
 	private channelTypesReady = false;
-	/** Channels whose unreadable conversion scope a tolerant wallet read reported (#2151 Step 4c1, v2.3). */
+	/** Channels whose unreadable conversion scope a tolerant wallet read reported (#2151 Step 4c1, section 6.3). */
 	private readonly walletHeldReported = new Set<string>();
 
 	private channelTypeKey(channelId: string): string | null {
@@ -2548,7 +2548,7 @@ export class SqliteStorage implements IStorageBackend {
 			(c) => c.digest === digest
 		);
 		if (!found) return null;
-		// Only the exits: no state field reaches the claim views (S4).
+		// Only the exits: no state field reaches the claim views.
 		const { stateNumber, digest: d, parent, candidate } = found;
 		return copyJson({ stateNumber, digest: d, parent, candidate });
 	}
@@ -2654,7 +2654,7 @@ export class SqliteStorage implements IStorageBackend {
 		// After retain (#2151 Step 4c1, 5.1) the funding step's recheck skips
 		// exactly its own undropped, unreleased candidate. It reads the scope
 		// tolerantly: a scope that stops reading meanwhile fails closed at the
-		// release's strict write and read, not here (V2-M1).
+		// release's strict write and read, not here (section 8.1).
 		if (
 			this.pendingFinalConversions(channelId, digest !== undefined).some(
 				(c) => digest === undefined || c.digest !== digest || c.released
@@ -3410,7 +3410,7 @@ export class SqliteStorage implements IStorageBackend {
 		const same = retained.find((c) => c.digest === canonical.digest);
 		if (same?.dropped) throw new Error('Conversion exits were dropped');
 		if (same) {
-			// Only the exits are compared, never the state fields (S4).
+			// Only the exits are compared, never the state fields.
 			const { stateNumber, digest, parent, candidate } = same;
 			const prior = { stateNumber, digest, parent, candidate };
 			if (isDeepStrictEqual(copyJson(prior), copyJson(canonical)))
@@ -3632,7 +3632,7 @@ export class SqliteStorage implements IStorageBackend {
 		return true;
 	}
 
-	/** The host heard of a dropped candidate's end (section 12, Z1): once per dropped digest; false when already. */
+	/** The host heard of a dropped candidate's end (section 12): once per dropped digest; false when already. */
 	recordFinalConversionTold(channelId: string, digest: string): boolean {
 		const found = this.conversionForWrite(channelId, digest);
 		if (!found.dropped) throw new Error('Conversion exits were not dropped');

@@ -71,8 +71,8 @@ export interface IFinalConversionExits {
 	candidate: IFinalExitBranch;
 }
 /**
- * The terms fields of a released candidate (#2151 Step 4c1, section 6.1 and
- * amendment v2.1): what the rebuild, `verifyFinalSpliceContribution` and
+ * The terms fields of a released candidate (#2151 Step 4c1, section 6.1):
+ * what the rebuild, `verifyFinalSpliceContribution` and
  * `assembleFinalSplice` read, keys and transactions in hex, the sats in
  * decimal strings.
  */
@@ -95,7 +95,7 @@ export interface IFinalConversionFundingTerms {
 }
 
 /**
- * A release's `funding` (#2151 Step 4c1, section 6.1 and amendment v2.1):
+ * A release's `funding` (#2151 Step 4c1, section 6.1):
  * our exact `tx_signatures`, at the taker the giver's packet and the
  * assembled candidate, and the replay facts.
  */
@@ -144,7 +144,7 @@ export type FinalConversionEvent =
 	 * the attempt whose withdrawal wrote it.
 	 */
 	| { kind: 'conversion-dropped'; digest: string; attempt?: string }
-	/** The host heard of a dropped candidate's end (#2151 Step 4c1, Z1). */
+	/** The host heard of a dropped candidate's end (#2151 Step 4c1, section 12). */
 	| { kind: 'conversion-told'; digest: string };
 
 /** A retained conversion with whether it was released or dropped, and what followed. */
@@ -248,7 +248,7 @@ function outpoints(v: unknown): string[] {
 	return [...(v as string[])];
 }
 
-/** A release's `funding` object, its shape checked (section 6.2, V2-S9: not its signatures). */
+/** A release's `funding` object, its shape checked (section 6.2), not its signatures. */
 export function checkedConversionFunding(
 	v: unknown
 ): IFinalConversionFunding & { tx: Transaction } {

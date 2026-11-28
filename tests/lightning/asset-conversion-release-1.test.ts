@@ -25,7 +25,8 @@ import {
 import {
 	abortsFrom,
 	conversionRowCount,
-	lastRowid
+	lastRowid,
+	gate
 } from './helpers/conversion-signing';
 import {
 	BEIGNET_CUSTOM_MESSAGE_TYPE,
@@ -777,5 +778,49 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			).to.deep.equal([]);
 			expect(rowsOf(p), 'nothing written').to.deep.equal(rows);
 			expect(kindsOf(p, G)).to.not.include('conversion-told');
+		});
+
+	for (const who of ['giver', 'taker'] as const)
+		it(`R7c. while the host has not answered the abandonConversion of an attempt, a same-id ${
+			who === 'giver' ? 'start' : 'peer terms'
+		} at the giver is refused with TOO_SOON; once it has answered, the same terms release (section 4)`, async () => {
+			const TOO_SOON = 'Asset conversion repeats a withdrawn attempt too soon';
+			const p = await fundingPair(s, 'plain', { fundingSigner: 'decline' });
+			const G = giverSide(p);
+			const K = (1 - G) as 0 | 1;
+			const I = who === 'giver' ? G : K;
+			const g = gate();
+			p.hosts[G].abandon = (): unknown => g.wait;
+			await startFunding(p, I);
+			expect(kindsOf(p, G), 'attempt 1 dropped').to.deep.equal([
+				'conversion-exits',
+				'funding-reserved',
+				'conversion-dropped'
+			]);
+			const pending = p.hosts[G].calls('abandonConversion').at(-1)!;
+			expect(pending.settled, 'its abandon is unanswered').to.not.equal(true);
+			p.hosts[0].fundingSigner = 'sign';
+			p.hosts[1].fundingSigner = 'sign';
+			const rows = rowsOf(p);
+			const asked = p.hosts[G].calls('signConversionFunding').length;
+			const second = await startFunding(p, I);
+			await second.start.done;
+			if (who === 'giver')
+				expect(second.start.error, 'the start').to.equal(TOO_SOON);
+			else
+				expect(abandoned(p, K).at(-1), "the giver's reply").to.equal(TOO_SOON);
+			expect(rowsOf(p), 'nothing written').to.deep.equal(rows);
+			expect(
+				p.hosts[G].calls('signConversionFunding'),
+				'no funding asked'
+			).to.have.length(asked);
+			g.open();
+			await p.settle();
+			expect(pending.settled, 'answered').to.equal(true);
+			await startFunding(p, I);
+			for (const i of [G, K])
+				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
+					'conversion-released'
+				);
 		});
 });

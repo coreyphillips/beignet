@@ -34,7 +34,7 @@ const wireHash = (txid: string) => Buffer.from(txid, 'hex').reverse();
 /**
  * The txid the asset reconnect validator compares a peer's
  * next_funding_txid with: the last `construction-start` ever written, in
- * wire order (#2151 Step 4c1, V2-S5), or none.
+ * wire order (#2151 Step 4c1, section 11.2), or none.
  */
 export function assetSpliceReconnectStartTxid(
 	store: SqliteStorage,

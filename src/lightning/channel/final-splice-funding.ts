@@ -327,7 +327,7 @@ function prepareFinalSpliceFunding(
 	).toString('hex');
 	let signed = authority.claim(slot, transcript);
 	// The slot already held a result: the two splice wrappers ignore it, the
-	// conversion wrapper refuses (#2151 Step 4c1, S2).
+	// conversion wrapper refuses (#2151 Step 4c1, section 3).
 	const signedBefore = !!signed;
 	if (!signed) {
 		const family = sha256(

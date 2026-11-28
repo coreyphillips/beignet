@@ -411,7 +411,7 @@ export class FinalSpliceTransport {
 	/**
 	 * The txid `validateReconnect` compares a peer's next_funding_txid with:
 	 * the latest attempt's candidate, else our commitment_signed's funding
-	 * txid, else the session's agreed one (#2151 Step 4c1, V2-S5).
+	 * txid, else the session's agreed one (#2151 Step 4c1, section 11.2).
 	 */
 	reconnectTxid(id: string): Buffer | undefined {
 		const a = this.latest(id);
@@ -426,7 +426,7 @@ export class FinalSpliceTransport {
 				: this.session(id).agreedFundingTxid()) ?? undefined
 		);
 	}
-	/** Whether the latest attempt is aborted, so every next_funding_txid is refused (V2-S5). */
+	/** Whether the latest attempt is aborted, so every next_funding_txid is refused (section 11.2). */
 	latestAborted(id: string): boolean {
 		const a = this.latest(id);
 		return !!a && a.aborted !== undefined;

@@ -249,7 +249,7 @@ export interface IAssetConversionFunding {
 	/**
 	 * To an asset: the transfer proofs into the candidate's funding. To
 	 * bitcoin: those of the withdrawals. 32 bytes. To an asset it must be
-	 * sha256(fundingProofs) (#2151 Step 4c1, Z7), so equal final_acks mean
+	 * sha256(fundingProofs) (#2151 Step 4c1, section 12), so equal final_acks mean
 	 * byte-equal candidate proofs: both hosts must build byte-identical
 	 * `fundingProofs`, and hosts that do not fail at the final_ack.
 	 */

@@ -969,7 +969,7 @@ export class FinalOpeningTransport {
 						candidate.fundingTxHex
 					).getHash();
 					// The branch is chosen once, here, and the hook's `known` and the
-					// choice below read the same value (diff review N3).
+					// choice below read the same value.
 					const assetBranch =
 						!activeUpdate &&
 						!!(

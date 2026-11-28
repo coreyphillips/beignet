@@ -132,7 +132,7 @@ export interface IConversionFundingFacts {
 	peerTxComplete: Buffer;
 	authority: FinalOpeningAuthority;
 	finalDigest: Buffer;
-	/** Each branch's retained local commitment and the round's own rebuilt view of it (N3). */
+	/** Each branch's retained local commitment and the round's own rebuilt view of it, not the signed bytes. */
 	exits: Record<Branch, { signed: Transaction; expected: Transaction }>;
 }
 

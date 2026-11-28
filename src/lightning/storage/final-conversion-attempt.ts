@@ -64,7 +64,7 @@ export interface ISweptConversionAttempt {
 	 * 10.1): its record stays open and nothing was withdrawn.
 	 */
 	released?: true;
-	/** The channel's conversion scope does not read: nothing was withdrawn (V2-N6). */
+	/** The channel's conversion scope does not read: nothing was withdrawn, and it is left to its first use (section 8.4). */
 	unreadable?: true;
 }
 

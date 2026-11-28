@@ -307,6 +307,40 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 		});
 	});
 
+	describe('F2d. a held tx_abort behind a different held giver packet at the taker (section 2)', () => {
+		it("F2d. a different giver tx_signatures, then a tx_abort, during the taker's gated host call: the held tx_abort is taken by peerAbort and the taker sends no UNEXPECTED", async () => {
+			const p = await fundingPair(s, 'plain');
+			const G = giverSide(p);
+			const K = (1 - G) as 0 | 1;
+			const g = gate();
+			p.hosts[K].fundingSigner = async (): Promise<Buffer[][]> => {
+				await g.wait;
+				return [];
+			};
+			await startFunding(p, 0);
+			expect(
+				p.hosts[K].calls('signConversionFunding'),
+				'the taker host asked'
+			).to.have.length(1);
+			const packet = txSignaturesFrom(p, G)[0].payload;
+			const mark = p.link.sent.length;
+			p.link.inject(G, MessageType.TX_SIGNATURES, flippedPartial(packet));
+			p.link.inject(
+				G,
+				MessageType.TX_ABORT,
+				txAbort(p.channelId, 'giver leaves')
+			);
+			await p.settle();
+			g.open();
+			await p.settle();
+			expect(abortsFrom(p, K, mark), 'the echo only').to.deep.equal([
+				'giver leaves'
+			]);
+			expect(txSignaturesFrom(p, K)).to.deep.equal([]);
+			expect(kindsOf(p, K)).to.not.include('conversion-released');
+		});
+	});
+
 	describe('F3 and F4. the taker holds the giver packet', () => {
 		/** Gate the taker's retain, so it stays `securing` while the giver releases. */
 		function holdTakerRetain(p: IConversionPair, K: 0 | 1): () => void {

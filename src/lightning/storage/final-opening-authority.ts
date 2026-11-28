@@ -537,7 +537,7 @@ export class FinalOpeningAuthority {
 			);
 	}
 
-	/** Whether `slot` holds a claim, read only (#2151 Step 4c1, V2-S3). */
+	/** Whether `slot` holds a claim, read only (#2151 Step 4c1, section 7.3). */
 	claimed(slot: string): boolean {
 		this.verifyFiles();
 		return !!this.read(slot);

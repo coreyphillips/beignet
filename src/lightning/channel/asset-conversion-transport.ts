@@ -204,7 +204,7 @@ export const ASSET_CONVERSION_FUNDING_TEXTS = {
 	unreadable: 'Asset conversion records cannot be read: '
 } as const;
 const F = ASSET_CONVERSION_FUNDING_TEXTS;
-/** The side's own funding step: the unspent schedule's 12 s, the host bound and the phase bound (V2-S7). */
+/** The side's own funding step: the unspent schedule's 12 s, the host bound and the phase bound (section 5.1a). */
 const FUNDING_STEP_MS = 42_000;
 /** The giver waits this long for the taker's packet after its release (section 9). */
 const GIVER_REPLY_MS = 120_000;
@@ -403,7 +403,7 @@ const RELEASED_REFUSED: ReadonlySet<number> = new Set([
 	M.TX_INIT_RBF,
 	M.TX_ACK_RBF
 ]);
-/** What a released entry drops with no warning (8.2, S10). */
+/** What a released entry drops with no warning (section 8.2). */
 const RELEASED_DROPPED: ReadonlySet<number> = new Set([
 	M.SPLICE_LOCKED,
 	M.TX_ADD_INPUT,
@@ -668,13 +668,15 @@ export class AssetConversionTransport {
 	private readonly unsettled = new Set<string>();
 	/** Channels read on their first use (8.4), once per channel per process; only ids with a final opening. */
 	private readonly firstUse = new Set<string>();
-	/** Our tx_abort for a candidate not funded here, by channel, for this connection (11.2, V2-S2). */
+	/** Our tx_abort for a candidate not funded here, by channel, for this connection (section 11.2): its one echo is dropped. */
 	private readonly unknownSent = new Map<string, { peer: string }>();
+	/** Tells of `abandonConversion` the host has not answered, by channel and attempt id, with their count. */
+	private readonly pendingTells = new Map<string, number>();
 	/** Attempts told in this start, by channel and attempt id (section 12). */
 	private readonly toldNow = new Set<string>();
 	/** Attempts whose host answered while their record was an orphan: marked told at its withdrawal. */
 	private readonly toldOk = new Set<string>();
-	/** `restoreReleased` ran: a later first-use entry restores its own watch and rebroadcast (M2). */
+	/** `restoreReleased` ran: a later first-use entry restores its own watch and rebroadcast (section 8.4). */
 	private restoredReleased = false;
 	/** A next_funding_txid the conversion took on this connection, answered once it is established (11.2). */
 	private readonly reconnects = new Map<
@@ -826,16 +828,14 @@ export class AssetConversionTransport {
 				const ctx = recordContext(id, record);
 				const told = record.attempt;
 				this.toldNow.add(id + ':' + told);
-				void this.hostCall(() => host.abandonConversion(ctx, RESTART)).then(
-					(r) => {
-						if (r.ok) this.toldDrops(id, told);
-						else if (r.error !== undefined)
-							this.deps.report(
-								id,
-								'Asset conversion host abandon failed: ' + r.error
-							);
-					}
-				);
+				void this.abandonCall(id, ctx, RESTART).then((r) => {
+					if (r.ok) this.toldDrops(id, told);
+					else if (r.error !== undefined)
+						this.deps.report(
+							id,
+							'Asset conversion host abandon failed: ' + r.error
+						);
+				});
 			} catch {
 				// Contained: nothing reaches the reader.
 			}
@@ -867,7 +867,7 @@ export class AssetConversionTransport {
 			for (const s of swept) {
 				// A released candidate keeps its record open and its host untold
 				// (#2151 Step 4c1, 10.1); a scope that did not read is left to
-				// its first use (8.4, V2-N6).
+				// its first use (section 8.4), not filed as a failed withdrawal.
 				if (s.released) {
 					this.restoreSwept(s);
 					continue;
@@ -901,16 +901,14 @@ export class AssetConversionTransport {
 						const ctx = recordContext(s.channelId, s.record);
 						const told = s.record.attempt;
 						this.toldNow.add(s.channelId + ':' + told);
-						void this.hostCall(() => host.abandonConversion(ctx, RESTART)).then(
-							(r) => {
-								if (r.ok) this.toldDrops(s.channelId, told);
-								else if (r.error !== undefined)
-									this.deps.report(
-										s.channelId,
-										'Asset conversion host abandon failed: ' + r.error
-									);
-							}
-						);
+						void this.abandonCall(s.channelId, ctx, RESTART).then((r) => {
+							if (r.ok) this.toldDrops(s.channelId, told);
+							else if (r.error !== undefined)
+								this.deps.report(
+									s.channelId,
+									'Asset conversion host abandon failed: ' + r.error
+								);
+						});
 					} catch {
 						// Contained: the next record is still told.
 					}
@@ -939,7 +937,7 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * Section 12's told pass (Z1, V2-S6), in its own microtask, with a
+	 * Section 12's told pass, in its own microtask, with a
 	 * complete host only: every dropped candidate with an attempt and no
 	 * `conversion-told` is told once more with RESTART, unless this start
 	 * told its attempt already, and marked told once the host answered.
@@ -948,7 +946,6 @@ export class AssetConversionTransport {
 		if (!this.offered) return;
 		queueMicrotask(() => {
 			try {
-				const host = this.host!;
 				const storage = this.deps.storage!;
 				for (const d of storage.untoldFinalConversionDrops()) {
 					const key = d.channelId + ':' + d.attempt;
@@ -960,16 +957,14 @@ export class AssetConversionTransport {
 						continue;
 					this.toldNow.add(key);
 					const ctx = recordContext(d.channelId, d.record);
-					void this.hostCall(() => host.abandonConversion(ctx, RESTART)).then(
-						(r) => {
-							if (r.ok) this.markTold(d.channelId, d.digest);
-							else if (r.error !== undefined)
-								this.deps.report(
-									d.channelId,
-									'Asset conversion host abandon failed: ' + r.error
-								);
-						}
-					);
+					void this.abandonCall(d.channelId, ctx, RESTART).then((r) => {
+						if (r.ok) this.markTold(d.channelId, d.digest);
+						else if (r.error !== undefined)
+							this.deps.report(
+								d.channelId,
+								'Asset conversion host abandon failed: ' + r.error
+							);
+					});
 				}
 			} catch {
 				// Contained: the next start tells again.
@@ -991,7 +986,7 @@ export class AssetConversionTransport {
 
 	/**
 	 * A channel with a released, undropped candidate, or whose scope does not
-	 * read (diff review M1): two attempts with identical terms share an
+	 * read (section 12): two attempts with identical terms share an
 	 * attempt id, so a drop's id can be the released attempt's, and the host
 	 * never hears `abandonConversion` for it. Its drops stay untold until
 	 * Step 5 or Step 6 resolves the channel.
@@ -1058,7 +1053,7 @@ export class AssetConversionTransport {
 		}
 		if (!found) return undefined;
 		// The released attempt's id, from its open record, so its frames are
-		// dropped (8.2, diff review N4).
+		// dropped (section 8.2).
 		let attempt: Buffer | undefined;
 		try {
 			const open = this.records?.openConversionAttempt(id);
@@ -1136,8 +1131,8 @@ export class AssetConversionTransport {
 		};
 		this.released.set(id, entry);
 		if (arm) this.armGiverTimer(id, entry);
-		// Read on its first use after the startup restore (8.4, diff review
-		// M2): its watch and rebroadcast run now, as 8.3's do.
+		// Read on its first use after the startup restore (section 8.4): its
+		// watch and rebroadcast run now, as section 8.3's do.
 		if (late && this.restoredReleased) this.restoreActions(id, entry);
 		return entry;
 	}
@@ -1185,8 +1180,8 @@ export class AssetConversionTransport {
 		if (e.funded) return;
 		const storage = this.deps.storage!;
 		storage.recordFinalConversionFunded(id, e.digest, tx.toHex());
-		// What is broadcast is read back from the committed record (V2-M1,
-		// diff review N1).
+		// What is broadcast is read back from the committed record, never the
+		// copy in memory (section 8.1).
 		const funded = storage
 			.releasedFinalConversions(id)
 			.find((r) => r.digest === e.digest)?.funded;
@@ -1261,7 +1256,7 @@ export class AssetConversionTransport {
 				Buffer.from(payload)
 			);
 		} catch (error) {
-			// Once per connection (diff review N7).
+			// Once per connection, so a taker cannot flood the reports.
 			if (!e.takerReported) {
 				e.takerReported = true;
 				this.deps.report(id, F.takerFunding + message(error));
@@ -1293,7 +1288,7 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * Our channel_reestablish's fields (11.1, M3): only a giver whose release
+	 * Our channel_reestablish's fields (section 11.1): only a giver whose release
 	 * has its packet, with no funded candidate, on a connection with bit 463
 	 * names the candidate, with no retransmit request and no nonce entry.
 	 */
@@ -1325,7 +1320,7 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * A peer's channel_reestablish (11.2, M3, M4): the conversion takes a
+	 * A peer's channel_reestablish (section 11.2): the conversion takes a
 	 * next_funding_txid naming a candidate of its scope, or, on a generation
 	 * 6 channel with bit 463, one the branch's validator would not read. It
 	 * then hands the branch the payload without it, its retransmit flags, its
@@ -1427,7 +1422,7 @@ export class AssetConversionTransport {
 		for (const [id, e] of this.released) this.restoreActions(id, e);
 		this.restoredReleased = true;
 		// Channels the sweep left to their first use (8.4) are read now, so
-		// their watch and rebroadcast run at startup too (diff review M2).
+		// their watch and rebroadcast run at startup too (section 8.3).
 		if (!this.unswept && !this.unsettled.size) return;
 		let ids: string[] = [];
 		try {
@@ -1464,12 +1459,12 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * Whether `tx` is a released candidate of the channel (7.3, S11): the
+	 * Whether `tx` is a released candidate of the channel (section 7.3): the
 	 * parent's watch then reads it as the successor, not a close. With
 	 * `record`, a giver without conversion-funded checks its witnesses against
 	 * the released facts and records it once. An entry whose scope did not
 	 * read names the candidate from the signer's enforceable-exit claim
-	 * (V2-S3). Never throws.
+	 * (section 8.4). Never throws.
 	 */
 	releasedSpend(id: string, tx: Transaction, record: boolean): boolean {
 		try {
@@ -1574,7 +1569,12 @@ export class AssetConversionTransport {
 				a.digest,
 				parent.opener
 			);
-			if (this.withdrawn.has(withdrawnKey(id, a.attempt)))
+			// Also while the host has not answered the abandon of an earlier
+			// attempt with this id.
+			if (
+				this.withdrawn.has(withdrawnKey(id, a.attempt)) ||
+				this.pendingTells.has(withdrawnKey(id, a.attempt))
+			)
 				throw new Error(TOO_SOON);
 			const floor = await this.floorFailure(terms);
 			this.live(a);
@@ -1618,7 +1618,7 @@ export class AssetConversionTransport {
 		if (payload.length < 32) return false;
 		const id = payload.subarray(0, 32).toString('hex');
 		const a = this.attempts.get(id);
-		// The echo of our tx_abort for a candidate not funded here (V2-S2).
+		// The one echo of our tx_abort for a candidate not funded here.
 		if (type === M.TX_ABORT && !a && this.unknownSent.get(id)?.peer === peer) {
 			this.unknownSent.delete(id);
 			return true;
@@ -1631,7 +1631,7 @@ export class AssetConversionTransport {
 			return false;
 		}
 		// During a funding step a peer tx_abort or tx_signatures is held, in
-		// arrival order, and judged at the hand-off (S1, V2-S1).
+		// arrival order, and judged at the hand-off (section 2).
 		if (a.funding && (type === M.TX_ABORT || type === M.TX_SIGNATURES)) {
 			a.waiting!.push({ type, payload: Buffer.from(payload) });
 			return true;
@@ -2105,6 +2105,10 @@ export class AssetConversionTransport {
 				).equals(a.attempt!)
 			)
 				throw new Error(T.invalid);
+			// The peer's terms wait, as a start does, while the host has not
+			// answered the abandon of an earlier attempt with this id.
+			if (this.pendingTells.has(withdrawnKey(a.id, a.attempt!)))
+				throw new Error(TOO_SOON);
 			const floor = await this.floorFailure(a.terms!);
 			this.live(a);
 			if (floor) throw new Error(floor);
@@ -2692,7 +2696,7 @@ export class AssetConversionTransport {
 					f,
 					auths
 				);
-				// Z7 (#2151 Step 4c1): to an asset the proof digest binds the
+				// To an asset the proof digest must be the hash of the
 				// candidate's funding proofs, so equal final_acks mean equal
 				// proofs. After the candidate's own checks, which keep their texts.
 				if (
@@ -2807,7 +2811,7 @@ export class AssetConversionTransport {
 		a.state = 'secured';
 		// The agreement deadline gives way to the funding deadline, which does
 		// not depend on quiescenceTimeoutMs; the taker first waits for the
-		// giver's packet (V2-S7). The hand-off clears it.
+		// giver's packet (section 5.1a). The hand-off clears it.
 		if (a.deadline) clearTimeout(a.deadline);
 		a.deadline = this.timer(
 			a.giver ? FUNDING_STEP_MS : 2 * FUNDING_STEP_MS,
@@ -2885,7 +2889,8 @@ export class AssetConversionTransport {
 			);
 		await this.verifyPeerInputs(a, f);
 		this.fundingCurrent(a);
-		// A local coin another conversion or a splice holds (v2.2).
+		// A local coin another conversion or a splice holds, refused before any
+		// claim, lock or host call.
 		const local = f.c.localInputs.map(
 			(i) =>
 				Buffer.from(f.c.tx.ins[i].hash).reverse().toString('hex') +
@@ -3003,7 +3008,7 @@ export class AssetConversionTransport {
 		throw new Error(F.inputUnverified);
 	}
 
-	/** The giver's fee check (S3): its own witnesses, and each taker input at two 73-byte items. */
+	/** The giver's fee check (section 5.3): its own witnesses, and each taker input at two 73-byte items. */
 	private giverFee(f: IConversionFundingFacts, ours: Buffer): void {
 		const { c } = f;
 		const msg = decodeTxSignaturesMessage(ours, { taproot: true });
@@ -3023,7 +3028,7 @@ export class AssetConversionTransport {
 			throw new Error(F.giverFee);
 	}
 
-	/** The release's `funding` (6.1, v2.1). */
+	/** The release's `funding` (section 6.1). */
 	private releaseRecord(
 		a: IAttempt,
 		f: IConversionFundingFacts,
@@ -3074,7 +3079,7 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * The release and the hand-off (8.1, M1): one synchronous step. The held
+	 * The release and the hand-off (section 8.1): one synchronous step. The held
 	 * peer messages first, then the release, then a strict read of the
 	 * scope: the packet sent is the one read back from disk. The live
 	 * attempt then ends with nothing withdrawn, dropped or told, and the
@@ -3098,14 +3103,18 @@ export class AssetConversionTransport {
 			}
 			if (a.giver) {
 				// A held tx_abort, also one after this packet, is the peer's end
-				// (section 2, diff review N2).
+				// (section 2).
 				const held = waiting.find((x) => x.type === M.TX_ABORT);
 				if (held) this.peerAbort(a, held.payload);
 				else this.fail(a, F.takerFirst);
 				return;
 			}
 			if (!m.payload.equals(a.giverFunding!)) {
-				this.fail(a, UNEXPECTED);
+				// A held tx_abort, also one after this packet, is the peer's end
+				// (section 2), as at the giver.
+				const held = waiting.find((x) => x.type === M.TX_ABORT);
+				if (held) this.peerAbort(a, held.payload);
+				else this.fail(a, UNEXPECTED);
 				return;
 			}
 		}
@@ -3519,7 +3528,7 @@ export class AssetConversionTransport {
 	private abort(a: IAttempt, text: string): void {
 		if (a.ended || a.state === 'aborting') return;
 		// A failed funding step takes a held peer tx_abort as the peer's end,
-		// and drops a held tx_signatures (V2-S1).
+		// and drops a held tx_signatures (section 2).
 		if (a.funding) {
 			const held = a.waiting?.find((m) => m.type === M.TX_ABORT);
 			a.funding = false;
@@ -3602,14 +3611,37 @@ export class AssetConversionTransport {
 		if (failure) this.deps.report(a.id, failure);
 	}
 
+	/**
+	 * Ask the host `abandonConversion` under the host bound. The attempt id
+	 * is pending until the host answers or the bound passes: a start or the
+	 * peer's terms with the same id are refused meanwhile, so no call for a
+	 * new attempt with that id reaches the host before the abandon settled.
+	 */
+	private abandonCall(
+		id: string,
+		ctx: IAssetConversionContext,
+		reason: string
+	): Promise<{ ok: true; value: void } | { ok: false; error?: string }> {
+		const host = this.host!;
+		const key = withdrawnKey(id, ctx.attempt);
+		this.pendingTells.set(key, (this.pendingTells.get(key) ?? 0) + 1);
+		return this.hostCall(() => host.abandonConversion(ctx, reason)).then(
+			(r) => {
+				const n = (this.pendingTells.get(key) ?? 1) - 1;
+				if (n > 0) this.pendingTells.set(key, n);
+				else this.pendingTells.delete(key);
+				return r;
+			}
+		);
+	}
+
 	/** Tell the host once that an attempt it verified ended, with `text`; never awaited. */
 	private tell(a: IAttempt, text: string): void {
 		if (a.told || !a.verified || !a.ctx || !this.host) return;
 		a.told = true;
-		const host = this.host,
-			ctx = this.ctxCopy(a);
-		void this.hostCall(() => host.abandonConversion(ctx, text)).then((r) => {
-			// A dropped candidate is marked told once the host answered (Z1),
+		const ctx = this.ctxCopy(a);
+		void this.abandonCall(a.id, ctx, text).then((r) => {
+			// A dropped candidate is marked told once the host answered,
 			// after its withdrawal: an orphan's is marked when it is withdrawn.
 			// Every drop naming the attempt counts, also one of exits that
 			// landed only on the device.
