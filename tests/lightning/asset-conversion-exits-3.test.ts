@@ -101,7 +101,10 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 		reserved: ConversionScopeEvent;
 		released: ConversionScopeEvent;
 	}> =>
-		(real ??= (async () => {
+		(real ??= (async (): Promise<{
+			reserved: ConversionScopeEvent;
+			released: ConversionScopeEvent;
+		}> => {
 			const q = await fresh('plain', { fundingSigner: 'sign' });
 			await run(q, 0);
 			const events = conversionEvents(q.stores[q.opener], q.id);

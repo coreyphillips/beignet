@@ -234,7 +234,7 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 				unsigned,
 				indices,
 				prevouts
-			) => {
+			): Promise<Buffer[][]> => {
 				await g.wait;
 				return stubCoinWitnesses(unsigned, indices, prevouts);
 			};
@@ -513,7 +513,7 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 			const clock = fakeClock();
 			// The giver checks the taker's coin; the agreement expires meanwhile,
 			// so its recheck after the pass fails before `reserve`.
-			p.verifiers[G] = async () => {
+			p.verifiers[G] = async (): Promise<'unspent'> => {
 				if (attemptOf(p.managers[G], p.id)?.state === 'secured') expire(clock);
 				return 'unspent';
 			};
@@ -539,7 +539,7 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 				unsigned,
 				indices,
 				prevouts
-			) => {
+			): Promise<Buffer[][]> => {
 				await g.wait;
 				return stubCoinWitnesses(unsigned, indices, prevouts);
 			};
@@ -567,7 +567,7 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 			const G = giverSide(p);
 			const K = (1 - G) as 0 | 1;
 			const clock = fakeClock();
-			p.verifiers[K] = async () => {
+			p.verifiers[K] = async (): Promise<'unspent'> => {
 				if (attemptOf(p.managers[K], p.id)?.state === 'secured') expire(clock);
 				return 'unspent';
 			};
@@ -585,7 +585,7 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 			const K = (1 - G) as 0 | 1;
 			const clock = fakeClock();
 			const g = gate();
-			p.hosts[K].fundingSigner = async () => {
+			p.hosts[K].fundingSigner = async (): Promise<Buffer[][]> => {
 				await g.wait;
 				return [];
 			};
@@ -614,7 +614,7 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 				unsigned,
 				indices,
 				prevouts
-			) => {
+			): Promise<Buffer[][]> => {
 				await g.wait;
 				return stubCoinWitnesses(unsigned, indices, prevouts);
 			};
@@ -705,7 +705,7 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 	describe('F7b. the funding deadline (V2-S7)', () => {
 		/** The taker's host answers `ms` after it is asked. */
 		function slowTaker(p: IConversionPair, K: 0 | 1, ms: number): void {
-			p.hosts[K].fundingSigner = () =>
+			p.hosts[K].fundingSigner = (): Promise<Buffer[][]> =>
 				new Promise((done) => setTimeout(() => done([]), ms));
 		}
 

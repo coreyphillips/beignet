@@ -141,7 +141,7 @@ describe('Asset conversion signature replay (#2151 Step 4c1, 15.5)', function ()
 				const g = gate();
 				// The taker's host never answers before the cut, so the taker ends by
 				// 4b's rule at the disconnect and drops its retained candidate.
-				p.hosts[K].fundingSigner = async () => {
+				p.hosts[K].fundingSigner = async (): Promise<Buffer[][]> => {
 					await g.wait;
 					return [];
 				};

@@ -80,7 +80,9 @@ function scriptVerifier(
 	verdicts: ('unspent' | 'spent' | 'spent-or-missing' | 'unknown')[]
 ): number[] {
 	const times: number[] = [];
-	p.verifiers[i] = async () => {
+	p.verifiers[i] = async (): Promise<
+		'unspent' | 'spent' | 'spent-or-missing' | 'unknown'
+	> => {
 		if (attemptOf(p.managers[i], p.id)?.state !== 'secured') return 'unspent';
 		times.push(Date.now());
 		return verdicts[Math.min(times.length - 1, verdicts.length - 1)];
@@ -176,16 +178,16 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 
 	describe('F9. the host answer is checked before any witness leaves', () => {
 		const answers: [string, (indices: number[]) => unknown, string][] = [
-			['a wrong count', () => [], F.signFunding],
+			['a wrong count', (): Buffer[][] => [], F.signFunding],
 			[
 				'a non-Buffer item',
-				(indices) => indices.map(() => ['not a buffer']),
+				(indices): string[][] => indices.map(() => ['not a buffer']),
 				F.signFunding
 			],
-			['a non-array', () => 'witnesses', F.signFunding],
+			['a non-array', (): string => 'witnesses', F.signFunding],
 			[
 				'an invalid witness',
-				(indices) => indices.map(() => [randomBytes(64)]),
+				(indices): Buffer[][] => indices.map(() => [randomBytes(64)]),
 				R.walletWitness
 			]
 		];
@@ -193,7 +195,8 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			it(`F9. ${what} fails the giver with "${text}"; nothing is released`, async () => {
 				const p = await fundingPair(s, 'plain');
 				const G = giverSide(p);
-				p.hosts[G].fundingSigner = (_c, _d, _u, indices) => answer(indices);
+				p.hosts[G].fundingSigner = (_c, _d, _u, indices): unknown =>
+					answer(indices);
 				await startFunding(p, 0);
 				expect(abortsFrom(p, G)[0]).to.equal(text);
 				expect(txSignaturesFrom(p, G)).to.deep.equal([]);
@@ -294,7 +297,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			const p = await fundingPair(s, 'plain', { extraChannel: true });
 			const G = giverSide(p);
 			for (const i of [0, 1] as const)
-				p.hosts[i].terms = (ctx, request) =>
+				p.hosts[i].terms = (ctx, request): ReturnType<typeof storeTerms> =>
 					storeTerms(p.stores[i], ctx.channelId, {
 						reference: request.reference
 					});
@@ -666,7 +669,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 		type Event = Record<string, unknown> & { kind: string; digest: string };
 		let built: Promise<{ giver: Event[]; taker: Event[] }> | undefined;
 		const released = (): Promise<{ giver: Event[]; taker: Event[] }> =>
-			(built ??= (async () => {
+			(built ??= (async (): Promise<{ giver: Event[]; taker: Event[] }> => {
 				const p = await fundingPair(s, 'plain');
 				const G = giverSide(p);
 				await startFunding(p, 0);
@@ -701,11 +704,11 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 		const invalid: [string, (g: Event[], t: Event[]) => Event[]][] = [
 			[
 				'an event before any conversion-exits of its digest',
-				(g) => [by(g, 'funding-reserved'), by(g, 'conversion-exits')]
+				(g): Event[] => [by(g, 'funding-reserved'), by(g, 'conversion-exits')]
 			],
 			[
 				'a second funding-reserved',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					by(g, 'funding-reserved'),
 					by(g, 'funding-reserved'),
@@ -714,17 +717,20 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a second release',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					by(g, 'funding-reserved'),
 					by(g, 'conversion-released'),
 					by(g, 'conversion-released')
 				]
 			],
-			['a second conversion-funded', (g) => [...g, by(g, 'conversion-funded')]],
+			[
+				'a second conversion-funded',
+				(g): Event[] => [...g, by(g, 'conversion-funded')]
+			],
 			[
 				'a second conversion-unanswered',
-				(g) => [
+				(g): Event[] => [
 					...g,
 					{ kind: 'conversion-unanswered', digest: g[0].digest },
 					{ kind: 'conversion-unanswered', digest: g[0].digest }
@@ -732,7 +738,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a second drop',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					{ kind: 'conversion-dropped', digest: g[0].digest },
 					{ kind: 'conversion-dropped', digest: g[0].digest }
@@ -740,7 +746,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a second conversion-told',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					{ kind: 'conversion-dropped', digest: g[0].digest },
 					{ kind: 'conversion-told', digest: g[0].digest },
@@ -749,11 +755,14 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a release with no funding-reserved',
-				(g) => [by(g, 'conversion-exits'), by(g, 'conversion-released')]
+				(g): Event[] => [
+					by(g, 'conversion-exits'),
+					by(g, 'conversion-released')
+				]
 			],
 			[
 				'a release whose reservation names other outpoints',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					{
 						...by(g, 'funding-reserved'),
@@ -764,7 +773,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a funding-reserved after a release',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					by(g, 'funding-reserved'),
 					by(g, 'conversion-released'),
@@ -773,7 +782,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a funding-reserved after a drop',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					{ kind: 'conversion-dropped', digest: g[0].digest },
 					by(g, 'funding-reserved')
@@ -781,7 +790,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a drop after a release',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					by(g, 'funding-reserved'),
 					by(g, 'conversion-released'),
@@ -790,7 +799,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a release after a drop',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					by(g, 'funding-reserved'),
 					{ kind: 'conversion-dropped', digest: g[0].digest },
@@ -799,18 +808,21 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a conversion-funded at a taker release',
-				(g, t) => [...t, { ...by(g, 'conversion-funded'), digest: t[0].digest }]
+				(g, t): Event[] => [
+					...t,
+					{ ...by(g, 'conversion-funded'), digest: t[0].digest }
+				]
 			],
 			[
 				'a conversion-unanswered at a taker release',
-				(_g, t) => [
+				(_g, t): Event[] => [
 					...t,
 					{ kind: 'conversion-unanswered', digest: t[0].digest }
 				]
 			],
 			[
 				'a conversion-funded whose transaction is another',
-				(g) => [
+				(g): Event[] => [
 					...g.filter((e) => e.kind !== 'conversion-funded'),
 					{
 						...by(g, 'conversion-funded'),
@@ -825,14 +837,14 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a conversion-told with no drop',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					{ kind: 'conversion-told', digest: g[0].digest }
 				]
 			],
 			[
 				'a funding-reserved of a digest never retained',
-				(g) => [...g, other(by(g, 'funding-reserved'))]
+				(g): Event[] => [...g, other(by(g, 'funding-reserved'))]
 			]
 		];
 		for (const [what, build] of invalid)
@@ -846,11 +858,11 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			});
 
 		const valid: [string, (g: Event[], t: Event[]) => Event[]][] = [
-			['the giver records', (g) => g],
-			['the taker records', (_g, t) => t],
+			['the giver records', (g): Event[] => g],
+			['the taker records', (_g, t): Event[] => t],
 			[
 				'a 3-key drop that names its attempt',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					{
 						kind: 'conversion-dropped',
@@ -861,7 +873,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'a reserved, dropped and told candidate',
-				(g) => [
+				(g): Event[] => [
 					by(g, 'conversion-exits'),
 					by(g, 'funding-reserved'),
 					{
@@ -874,7 +886,7 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			],
 			[
 				'unanswered before funded at a giver',
-				(g) => [
+				(g): Event[] => [
 					...g.filter((e) => e.kind !== 'conversion-funded'),
 					{ kind: 'conversion-unanswered', digest: g[0].digest },
 					by(g, 'conversion-funded')
