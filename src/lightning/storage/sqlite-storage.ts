@@ -32,13 +32,21 @@ import {
 	checkedFinalConversions,
 	conversionRecoveryView,
 	conversionViewContext,
+	FINAL_CONVERSION_TEXTS,
+	releasedFinalConversion,
 	verifyPlainBranchWitness,
 	type FinalConversionEvent,
 	type IAssetExitBranch,
 	type IFinalConversionExits,
+	type IFinalConversionFunding,
 	type IFinalConversionState,
-	type IPlainExitBranch
+	type IPlainExitBranch,
+	type IReleasedFinalConversion
 } from './final-conversion-exits';
+import {
+	verifyConversionCandidateTransaction,
+	verifyConversionRelease
+} from './final-conversion-funding';
 import {
 	CONVERSION_ATTEMPT_TEXTS,
 	canonicalConversionAttempt,
@@ -862,7 +870,66 @@ export class SqliteStorage implements IStorageBackend {
 			} satisfies AssetWalletInputEvent);
 	}
 
-	loadFinalSpliceWalletOutpoints(): Set<string> {
+	/**
+	 * Every wallet outpoint a final splice or conversion holds. Since #2151
+	 * Step 4c1 it includes the `funding-reserved` outpoints of every undropped
+	 * conversion (section 6.3), read behind the conversion row count in
+	 * generation 6 only. The read is strict: a conversion scope that does not
+	 * read throws "Asset conversion records cannot be read; wallet funding is
+	 * held", so sends, opens and splices fail closed. Fee bumps and claim
+	 * sweeps pass `tolerant` (section 6.3): such a scope's
+	 * reservations are left out, and `report` hears the text once per channel.
+	 */
+	loadFinalSpliceWalletOutpoints(options?: {
+		tolerant?: boolean;
+		report?: (text: string) => void;
+	}): Set<string> {
+		const reserved = this.spliceWalletOutpoints();
+		if (this.supportsAssetConversion)
+			this.addConversionReservations(reserved, options);
+		return reserved;
+	}
+
+	/** The conversion reservations, added to `reserved` (section 6.3). */
+	private addConversionReservations(
+		reserved: Set<string>,
+		options?: { tolerant?: boolean; report?: (text: string) => void }
+	): void {
+		for (const id of this.conversionChannels()) {
+			let conversions: IFinalConversionState[];
+			try {
+				conversions = checkedFinalConversions(
+					this.finalJournal().read<unknown>('conversion', id).records
+				);
+			} catch {
+				if (!options?.tolerant)
+					throw new Error(FINAL_CONVERSION_TEXTS.walletHeld);
+				if (options.report && !this.walletHeldReported.has(id)) {
+					this.walletHeldReported.add(id);
+					try {
+						options.report(FINAL_CONVERSION_TEXTS.walletHeld);
+					} catch {
+						// A report never changes the selection.
+					}
+				}
+				continue;
+			}
+			for (const c of conversions)
+				if (!c.dropped) for (const o of c.reserved ?? []) reserved.add(o);
+		}
+	}
+
+	/** The channels with conversion rows: one query, generation 6 only. */
+	private conversionChannels(): string[] {
+		if (!this.supportsAssetConversion) return [];
+		return (
+			this._stmt(
+				"SELECT DISTINCT channel_id AS id FROM final_lifecycle_log WHERE scope = 'conversion' ORDER BY channel_id"
+			).all() as { id: string }[]
+		).map((r) => r.id);
+	}
+
+	private spliceWalletOutpoints(): Set<string> {
 		const reserved = new Set<string>();
 		if (this.assetSpliceWallet) {
 			for (const c of this.loadFinalOpenings()) {
@@ -977,7 +1044,9 @@ export class SqliteStorage implements IStorageBackend {
 				this.finalOwnCommitmentRevoked(id, era, height),
 			loadFinalPeerSecrets: (id) => this.loadFinalPeerSecrets(id),
 			finalPeerSecretScope: (run) => this.finalPeerSecretScope(run),
-			assetConversionParent: (id) => this.assetConversionParent(id),
+			conversionRows: (id) => this.finalBranchRows(id, 'conversion'),
+			assetConversionParent: (id, digest) =>
+				this.assetConversionParent(id, digest),
 			recordConversionAttempt: (id, fields) =>
 				this.recordConversionAttempt(id, fields),
 			withdrawConversionAttempt: (id, sequence, attempt, reason) =>
@@ -994,7 +1063,9 @@ export class SqliteStorage implements IStorageBackend {
 					? this.currentLedgerCommitments(id, current, height)
 					: null;
 			},
-			conversionAssetParent: (id) => this.conversionAssetParent(id)
+			conversionAssetParent: (id) => this.conversionAssetParent(id),
+			finalConversionCandidates: (id) =>
+				this.finalConversions(id, true).map((c) => c.candidate.fundingTxid)
 		});
 	}
 
@@ -2187,6 +2258,8 @@ export class SqliteStorage implements IStorageBackend {
 	>();
 	/** Set once the authority is attached and the journals are reconciled on open. */
 	private channelTypesReady = false;
+	/** Channels whose unreadable conversion scope a tolerant wallet read reported (#2151 Step 4c1, section 6.3). */
+	private readonly walletHeldReported = new Set<string>();
 
 	private channelTypeKey(channelId: string): string | null {
 		const row = this._stmt(
@@ -2475,8 +2548,9 @@ export class SqliteStorage implements IStorageBackend {
 			(c) => c.digest === digest
 		);
 		if (!found) return null;
-		const { released: _released, dropped: _dropped, ...exits } = found;
-		return copyJson(exits);
+		// Only the exits: no state field reaches the claim views.
+		const { stateNumber, digest: d, parent, candidate } = found;
+		return copyJson({ stateNumber, digest: d, parent, candidate });
 	}
 	/** Conversions whose candidate no record adopted and no end dropped. */
 	private pendingFinalConversions(
@@ -2506,7 +2580,10 @@ export class SqliteStorage implements IStorageBackend {
 	 * naming the first precondition it fails. @internal: the conversion
 	 * transport reaches it through storage/final-branch-readers.ts.
 	 */
-	private assetConversionParent(channelId: string): IAssetConversionParent {
+	private assetConversionParent(
+		channelId: string,
+		digest?: string
+	): IAssetConversionParent {
 		if (!this.canConvertAssetChannels)
 			throw new Error(
 				'Asset conversion requires an original conversion wallet'
@@ -2574,7 +2651,15 @@ export class SqliteStorage implements IStorageBackend {
 			throw new Error('Asset conversion requires a quiescent channel');
 		if (this.channelSpliceInProgress(channelId, current))
 			throw new Error('Asset conversion requires no pending splice');
-		if (this.pendingFinalConversions(channelId).length)
+		// After retain (#2151 Step 4c1, 5.1) the funding step's recheck skips
+		// exactly its own undropped, unreleased candidate. It reads the scope
+		// tolerantly: a scope that stops reading meanwhile fails closed at the
+		// release's strict write and read, not here (section 8.1).
+		if (
+			this.pendingFinalConversions(channelId, digest !== undefined).some(
+				(c) => digest === undefined || c.digest !== digest || c.released
+			)
+		)
 			throw new Error('Another conversion of this channel is pending');
 		if (
 			current.type === 'plain' &&
@@ -3325,7 +3410,9 @@ export class SqliteStorage implements IStorageBackend {
 		const same = retained.find((c) => c.digest === canonical.digest);
 		if (same?.dropped) throw new Error('Conversion exits were dropped');
 		if (same) {
-			const { released: _released, dropped: _dropped, ...prior } = same;
+			// Only the exits are compared, never the state fields.
+			const { stateNumber, digest, parent, candidate } = same;
+			const prior = { stateNumber, digest, parent, candidate };
 			if (isDeepStrictEqual(copyJson(prior), copyJson(canonical)))
 				return copyJson(canonical);
 			throw new Error('Conversion exits differ from the retained ones');
@@ -3438,11 +3525,202 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	/**
-	 * Mark a retained conversion released (#2151 step 2b): its funding witness
-	 * has left, so the candidate's local exit may be offered for broadcast.
-	 * Step 4 calls this. A second release is a no-op.
+	 * Reserve a retained conversion's local wallet inputs (#2151 Step 4c1,
+	 * section 6.1): written before the host signs them, at most once per
+	 * digest (an identical second one is a no-op). An outpoint another
+	 * undropped conversion or a splice holds is refused.
 	 */
-	releaseFinalConversionExits(channelId: string, digest: string): void {
+	reserveFinalConversionFunding(
+		channelId: string,
+		digest: string,
+		localOutpoints: string[]
+	): void {
+		const found = this.conversionForWrite(channelId, digest);
+		if (found.dropped) throw new Error('Conversion exits were dropped');
+		if (
+			!Array.isArray(localOutpoints) ||
+			localOutpoints.some(
+				(o) =>
+					typeof o !== 'string' || !/^[0-9a-f]{64}:(0|[1-9][0-9]*)$/.test(o)
+			) ||
+			new Set(localOutpoints).size !== localOutpoints.length
+		)
+			throw new Error('Invalid conversion exits');
+		if (found.reserved) {
+			if (isDeepStrictEqual(found.reserved, localOutpoints) && !found.released)
+				return;
+			throw new Error('Invalid conversion exits');
+		}
+		if (found.released) throw new Error('Invalid conversion exits');
+		const held = this.loadFinalSpliceWalletOutpoints();
+		if (localOutpoints.some((o) => held.has(o)))
+			throw new Error(FINAL_CONVERSION_TEXTS.reserved);
+		this.appendFinalConversionEvent(channelId, {
+			kind: 'funding-reserved',
+			digest,
+			localOutpoints: [...localOutpoints]
+		});
+	}
+
+	/**
+	 * Release a retained conversion (#2151 step 2b, Step 4c1 section 6.1): its
+	 * funding witnesses are about to leave, so the candidate's local exit may
+	 * be offered for broadcast. The release carries our exact
+	 * `tx_signatures` and the replay facts; it needs the digest's
+	 * reservation, and the facts must rebuild the retained candidate, with
+	 * `wire` (and at the taker the giver's packet and the signed candidate)
+	 * verifying against them. A dropped digest is refused before `funding` is
+	 * read. A second release is a no-op.
+	 */
+	releaseFinalConversionExits(
+		channelId: string,
+		digest: string,
+		funding: IFinalConversionFunding
+	): void {
+		const found = this.conversionForWrite(channelId, digest);
+		if (found.dropped) throw new Error('Conversion exits were dropped');
+		if (found.released) return;
+		if (!found.reserved) throw new Error('Invalid conversion exits');
+		const { released: _r, dropped: _d, reserved, ...rest } = found;
+		verifyConversionRelease(channelId, rest, reserved, funding);
+		this.appendFinalConversionEvent(channelId, {
+			kind: 'conversion-released',
+			digest,
+			funding: copyJson(funding)
+		});
+	}
+
+	/**
+	 * The giver's fully signed candidate (#2151 Step 4c1, sections 5.5 and
+	 * 7.3): written once per released digest, after its witnesses verify
+	 * against the release's facts. False when it was already recorded.
+	 */
+	recordFinalConversionFunded(
+		channelId: string,
+		digest: string,
+		transaction: string
+	): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (!found.released || found.funding?.role !== 'giver')
+			throw new Error('Conversion exits were not released');
+		if (found.funded !== undefined) return false;
+		let tx: Transaction;
+		try {
+			tx = Transaction.fromHex(transaction);
+		} catch {
+			throw new Error('Invalid conversion exits');
+		}
+		verifyConversionCandidateTransaction(found.funding, tx);
+		this.appendFinalConversionEvent(channelId, {
+			kind: 'conversion-funded',
+			digest,
+			transaction: tx.toHex()
+		});
+		return true;
+	}
+
+	/** The giver's timer or a taker tx_abort after release (section 9): once per released digest; false when already. */
+	recordFinalConversionUnanswered(channelId: string, digest: string): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (!found.released || found.funding?.role !== 'giver')
+			throw new Error('Conversion exits were not released');
+		if (found.unanswered) return false;
+		this.appendFinalConversionEvent(channelId, {
+			kind: 'conversion-unanswered',
+			digest
+		});
+		return true;
+	}
+
+	/** The host heard of a dropped candidate's end (section 12): once per dropped digest; false when already. */
+	recordFinalConversionTold(channelId: string, digest: string): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (!found.dropped) throw new Error('Conversion exits were not dropped');
+		if (found.told) return false;
+		this.appendFinalConversionEvent(channelId, {
+			kind: 'conversion-told',
+			digest
+		});
+		return true;
+	}
+
+	/**
+	 * Every released, undropped candidate of the channel with its funding,
+	 * the giver's funded transaction and its unanswered flag (#2151 Step
+	 * 4c1, section 6.3). Strict, behind the conversion row count: a malformed
+	 * scope throws, and its callers fail closed.
+	 */
+	releasedFinalConversions(channelId: string): IReleasedFinalConversion[] {
+		if (typeof channelId !== 'string' || !/^[0-9a-f]{64}$/.test(channelId))
+			return [];
+		return this.finalConversions(channelId)
+			.filter((c) => c.released && !c.dropped && c.funding)
+			.map(releasedFinalConversion);
+	}
+
+	/**
+	 * The told pass's work (#2151 Step 4c1, section 12): every dropped digest
+	 * that names its attempt and has no `conversion-told`, over every channel
+	 * with conversion rows, with that attempt's record when the attempt scope
+	 * holds it. A channel whose scopes do not read is skipped.
+	 */
+	untoldFinalConversionDrops(): {
+		channelId: string;
+		digest: string;
+		attempt: string;
+		record?: IConversionAttemptFields;
+	}[] {
+		if (!this.canConvertAssetChannels) return [];
+		const out: {
+			channelId: string;
+			digest: string;
+			attempt: string;
+			record?: IConversionAttemptFields;
+		}[] = [];
+		for (const channelId of this.conversionChannels()) {
+			let untold: IFinalConversionState[];
+			try {
+				untold = checkedFinalConversions(
+					this.finalJournal().read<unknown>('conversion', channelId).records
+				).filter((c) => c.dropped && c.dropAttempt && !c.told);
+			} catch {
+				continue;
+			}
+			if (!untold.length) continue;
+			let attempts: FinalConversionAttemptEvent[] = [];
+			try {
+				attempts = this.readConversionAttempts(
+					this.finalJournal(),
+					channelId
+				).events;
+			} catch {
+				attempts = [];
+			}
+			for (const c of untold) {
+				const found = attempts.find(
+					(e) => e.kind === 'conversion-attempt' && e.attempt === c.dropAttempt
+				);
+				let record: IConversionAttemptFields | undefined;
+				if (found?.kind === 'conversion-attempt') {
+					const { kind: _kind, ...fields } = found;
+					record = fields;
+				}
+				out.push({
+					channelId,
+					digest: c.digest,
+					attempt: c.dropAttempt!,
+					...(record && { record })
+				});
+			}
+		}
+		return out;
+	}
+
+	/** A retained conversion for one of the 4c1 writers: the gates, then the strict read. */
+	private conversionForWrite(
+		channelId: string,
+		digest: string
+	): IFinalConversionState {
 		if (!this.canConvertAssetChannels)
 			throw new Error('Conversion exits require an original conversion wallet');
 		if (this.db.inTransaction)
@@ -3452,12 +3730,7 @@ export class SqliteStorage implements IStorageBackend {
 			/^[0-9a-f]{64}$/.test(channelId) &&
 			this.finalConversions(channelId).find((c) => c.digest === digest);
 		if (!found) throw new Error('Conversion exits were not retained');
-		if (found.dropped) throw new Error('Conversion exits were dropped');
-		if (found.released) return;
-		this.appendFinalConversionEvent(channelId, {
-			kind: 'conversion-released',
-			digest
-		});
+		return found;
 	}
 
 	/** Append one conversion event, reconciling the scope when a failure follows the device slot. */
@@ -3579,7 +3852,7 @@ export class SqliteStorage implements IStorageBackend {
 		// 4b): only for the scope's last record, or one whose withdrawal is
 		// the last row, so a stale sequence never drops a newer attempt's.
 		if (events.length === sequence || events.length === sequence + 1)
-			this.dropFinalConversions(channelId);
+			this.dropFinalConversions(channelId, attempt);
 		// The scope alternates, so a row after the record is its withdrawal.
 		if (events.length > sequence) return;
 		this.appendConversionAttemptEvent(journal, channelId, head, {
@@ -3592,9 +3865,10 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * Drop every retained, unreleased, undropped candidate of the channel
 	 * (#2151 Step 4b): read through the device-aware journal, refused whole
-	 * when any is released, and never repeated once a drop landed.
+	 * when any is released, and never repeated once a drop landed. Each drop
+	 * names the withdrawing attempt (#2151 Step 4c1, section 12).
 	 */
-	private dropFinalConversions(channelId: string): void {
+	private dropFinalConversions(channelId: string, attempt: string): void {
 		const conversions = checkedFinalConversions(
 			this.finalJournal().read<unknown>('conversion', channelId).records
 		).filter((c) => !c.dropped);
@@ -3603,7 +3877,8 @@ export class SqliteStorage implements IStorageBackend {
 		for (const c of conversions)
 			this.appendFinalConversionEvent(channelId, {
 				kind: 'conversion-dropped',
-				digest: c.digest
+				digest: c.digest,
+				attempt
 			});
 	}
 
@@ -3625,15 +3900,30 @@ export class SqliteStorage implements IStorageBackend {
 		for (const { id, n } of counts) {
 			if (n % 2 === 0) continue;
 			const out: ISweptConversionAttempt = { channelId: id, sequence: n };
+			// Since #2151 Step 4c1 (10.1): a released candidate keeps its record
+			// open, and a conversion scope that does not read is left to the
+			// transport's first use; neither is withdrawn.
+			let released: boolean;
+			try {
+				released = this.finalConversions(id).some(
+					(c) => c.released && !c.dropped
+				);
+			} catch {
+				swept.push({ ...out, unreadable: true });
+				continue;
+			}
 			try {
 				const open = this.openConversionAttempt(id);
 				if (!open) continue;
 				const { sequence, ...record } = open;
 				out.sequence = sequence;
 				out.record = record;
-				this.withdrawConversionAttempt(id, sequence, record.attempt, reason);
+				if (released) out.released = true;
+				else
+					this.withdrawConversionAttempt(id, sequence, record.attempt, reason);
 			} catch (e) {
-				out.error = e instanceof Error ? e.message : String(e);
+				if (released) out.released = true;
+				else out.error = e instanceof Error ? e.message : String(e);
 			}
 			swept.push(out);
 		}

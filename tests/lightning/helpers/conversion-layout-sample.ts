@@ -196,7 +196,12 @@ export function toPlainSpec(): ILayoutSpec {
 		firstUnits: [],
 		dust: { opener: 354n, acceptor: 1000n },
 		htlcs: { opener: 30, acceptor: 20 },
-		inputs: [{ key: 'shared', owner: 'shared', serial: 0n }],
+		// #2151 Step 4c1 (section 1, layout check 14): the giver (the opener,
+		// the unit holder here) adds a coin, and its change returns all of it.
+		inputs: [
+			{ key: 'shared', owner: 'shared', serial: 0n },
+			{ key: 'coin', owner: 'opener', serial: 8n, value: 20_000n }
+		],
 		outputs: [
 			{
 				key: 'funding',
@@ -218,6 +223,13 @@ export function toPlainSpec(): ILayoutSpec {
 				role: 'withdrawal',
 				serial: 6n,
 				amount: 2000n
+			},
+			{
+				key: 'change',
+				owner: 'opener',
+				role: 'change',
+				serial: 10n,
+				amount: 20_000n
 			}
 		],
 		movements: [

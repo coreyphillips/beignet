@@ -390,6 +390,16 @@ export interface IChainWatcherChannelManager {
 		confirmed: boolean
 	): void;
 	hasAssetSpliceWatch?(id: string, txid: string): boolean;
+	/**
+	 * Whether a spend of a final funding output is a released asset
+	 * conversion candidate of the channel (#2151 Step 4c1, 7.3): its
+	 * successor, not a close. A throw counts as false.
+	 */
+	observeConversionSpend?(
+		channelIdHex: string,
+		spendingTx: bitcoin.Transaction,
+		height: number
+	): boolean;
 	isAssetSpliceSuccessor?(
 		id: string,
 		txid: string,
@@ -3465,7 +3475,16 @@ export class ChainWatcher extends EventEmitter {
 			if (!spendsOurs) continue;
 			if (
 				watched.finalFundingValueSat !== undefined &&
-				this.channelManager.isAssetSpliceSuccessor?.(idHex, entry.txid, outKey)
+				(this.channelManager.isAssetSpliceSuccessor?.(
+					idHex,
+					entry.txid,
+					outKey
+				) ||
+					this.conversionSuccessor(
+						idHex,
+						spendingTx,
+						entry.height > 0 ? entry.height : 0
+					))
 			) {
 				// A known splice spends this outpoint without settling the channel.
 				// A sibling funding watch can still be recovering its closing payout.
@@ -3692,6 +3711,27 @@ export class ChainWatcher extends EventEmitter {
 		if (!state) return;
 		const prev = state.completedByOutpoint.get(outKey) ?? 0;
 		if (ticket > prev) state.completedByOutpoint.set(outKey, ticket);
+	}
+
+	/**
+	 * The manager's conversion successor test (#2151 Step 4c1, 7.3), wrapped:
+	 * a throw counts as false, and the manager's handleFundingSpent guards
+	 * the same candidate again.
+	 */
+	private conversionSuccessor(
+		idHex: string,
+		spendingTx: bitcoin.Transaction,
+		height: number
+	): boolean {
+		try {
+			return !!this.channelManager.observeConversionSpend?.(
+				idHex,
+				spendingTx,
+				height
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	/**

@@ -26,6 +26,9 @@ import { BeignetCustomSubtype } from '../../src/lightning/message/custom';
 import { encodeAssetOpenConsent } from '../../src/lightning/message/asset-open';
 import { MessageType } from '../../src/lightning/message/types';
 import { deviceAuthority } from './helpers/channel-type-record';
+import { checkedFinalConversions } from '../../src/lightning/storage/final-conversion-exits';
+import { giverSideOf, never } from './helpers/conversion-managers';
+import type { ConversionScopeEvent } from './helpers/conversion-signing';
 import {
 	attemptEvents,
 	attemptRowCount,
@@ -64,7 +67,8 @@ import {
 	refuseRepair,
 	scopeCounts,
 	toPhase,
-	walletDb
+	walletDb,
+	endedKinds
 } from './helpers/conversion-signing';
 import {
 	claimBytes,
@@ -84,6 +88,31 @@ import {
 describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, section 13, the exits file)', function () {
 	this.timeout(240000);
 	const { shared, fresh } = exitPairs();
+	// #2151 Step 4c1 (15.6, V2-S9): a release needs its reservation and a
+	// `funding` object, so the tests that planted or wrote a bare release
+	// take the giver's two events of a real release from a signing pair.
+	let real:
+		| Promise<{
+				reserved: ConversionScopeEvent;
+				released: ConversionScopeEvent;
+		  }>
+		| undefined;
+	const realRelease = (): Promise<{
+		reserved: ConversionScopeEvent;
+		released: ConversionScopeEvent;
+	}> =>
+		(real ??= (async (): Promise<{
+			reserved: ConversionScopeEvent;
+			released: ConversionScopeEvent;
+		}> => {
+			const q = await fresh('plain', { fundingSigner: 'sign' });
+			await run(q, 0);
+			const events = conversionEvents(q.stores[q.opener], q.id);
+			const reserved = events.find((e) => e.kind === 'funding-reserved');
+			const released = events.find((e) => e.kind === 'conversion-released');
+			if (!reserved || !released) throw new Error('fixture: no real release');
+			return { reserved, released };
+		})());
 
 	describe('The drop (A17 to A19)', () => {
 		for (const key of ['plain', 'asset1'] as const)
@@ -141,20 +170,24 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				const events = conversionEvents(p.stores[i], p.id).slice(
 					base.conversions[i]
 				);
+				// Each attempt ends the same way (contract v2.4).
 				expect(events.map((e) => e.kind)).to.deep.equal([
-					'conversion-exits',
-					'conversion-dropped',
-					'conversion-exits',
-					'conversion-dropped'
+					...endedKinds(p, i),
+					...endedKinds(p, i)
 				]);
-				expect(events[2].digest, 'a new digest').to.not.equal(events[0].digest);
-				expect(events[1].digest).to.equal(events[0].digest);
-				expect(events[3].digest).to.equal(events[2].digest);
+				// The second attempt's rows start after the first attempt's: one
+				// digest per attempt, and a new one for the second.
+				const n = endedKinds(p, i).length;
+				const first = events.slice(0, n).map((e) => e.digest);
+				const second = events.slice(n).map((e) => e.digest);
+				expect(new Set(first).size, 'one digest in the first').to.equal(1);
+				expect(new Set(second).size, 'one digest in the second').to.equal(1);
+				expect(second[0], 'a new digest').to.not.equal(first[0]);
 			}
 		});
 
 		for (const key of ['plain', 'asset1'] as const)
-			it(`A19. builds the same claims for the peer's current and a revoked parent commitment after a drop, and counts 2 branch rows (${LABEL[key]})`, async () => {
+			it(`A19. builds the same claims for the peer's current and a revoked parent commitment after a drop, and counts its branch rows by kind (${LABEL[key]})`, async () => {
 				const p = await fresh(KIND[key], key === 'asset1' ? { rounds: 1 } : {});
 				const store = p.stores[0];
 				const revoked =
@@ -198,9 +231,23 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					);
 				const before = claims();
 				const rows = branchRowsOf(store, p.id);
+				const kindsBefore = conversionKinds(store, p.id).length;
 				await run(p, 0);
 				expect(abandoned(p, 0)).to.deep.equal([FENCE]);
-				expect(branchRowsOf(store, p.id) - rows, 'branch rows').to.equal(2);
+				// Step 4b's exits and drop, and since Step 4c1 (v2.4) side 0's
+				// (the giver's, the opener's) funding-reserved and its told row.
+				const ended = [
+					'conversion-exits',
+					...(p.opener === 0 ? ['funding-reserved'] : []),
+					'conversion-dropped',
+					'conversion-told'
+				];
+				expect(conversionKinds(store, p.id).slice(kindsBefore)).to.deep.equal(
+					ended
+				);
+				expect(branchRowsOf(store, p.id) - rows, 'branch rows').to.equal(
+					ended.length
+				);
 				expect(claims()).to.deep.equal(before);
 			});
 	});
@@ -223,7 +270,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			expect(
 				conversionKinds(store, p.id),
 				'retained and dropped'
-			).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+			).to.deep.equal(endedKinds(p, 0));
 			expect(() =>
 				refuseRepair(walletDb(store), authority(store), p.id, store)
 			).to.not.throw();
@@ -261,11 +308,11 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				R.restore
 			);
 			// A planted release of the dropped digest, then an unknown kind.
+			// Since Step 4c1 the planted release is well formed (a real one's
+			// events under this digest), so only its order refuses it.
 			const digest = conversionEvents(store, p.id)[0].digest;
-			plantConversionEvent(store, p.id, {
-				kind: 'conversion-released',
-				digest
-			});
+			const { released } = await realRelease();
+			plantConversionEvent(store, p.id, { ...released, digest });
 			expect(() =>
 				refuseRepair(walletDb(store), authority(store), p.id, store)
 			).to.throw(R.restore);
@@ -288,9 +335,14 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 		it('A20. reads a drop that is only on the device and lets the wallet restore', async () => {
 			const p = await fresh('plain');
 			const store = p.stores[0];
+			// Since Step 4c1 a told host appends conversion-told after the
+			// drop (Z1); a host that never answers leaves the drop last.
+			p.hosts[0].abandon = (): unknown => never();
 			await run(p, 0);
+			const giver = giverSideOf(p.hostLog) === 0;
 			expect(conversionKinds(store, p.id)).to.deep.equal([
 				'conversion-exits',
+				...(giver ? ['funding-reserved'] : []),
 				'conversion-dropped'
 			]);
 			// The wallet loses its drop row; the device slot keeps it.
@@ -299,7 +351,9 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					"DELETE FROM final_lifecycle_log WHERE rowid = (SELECT MAX(rowid) FROM final_lifecycle_log WHERE scope = 'conversion' AND channel_id = ?)"
 				)
 				.run(p.id);
-			expect(conversionRowCount(store, p.id), 'device only').to.equal(1);
+			expect(conversionRowCount(store, p.id), 'device only').to.equal(
+				giver ? 2 : 1
+			);
 			expect(() =>
 				refuseRepair(walletDb(store), deviceAuthority(store), p.id, store)
 			).to.not.throw();
@@ -341,20 +395,29 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			expect(() =>
 				store.retainFinalConversionExits(p.id, fields as never, p.roots[A])
 			).to.throw(T.dropped);
+			const { released } = await realRelease();
 			expect(() =>
-				store.releaseFinalConversionExits(p.id, exits.digest)
+				(
+					store as unknown as {
+						releaseFinalConversionExits(
+							id: string,
+							digest: string,
+							funding: unknown
+						): void;
+					}
+				).releaseFinalConversionExits(p.id, exits.digest, released.funding)
 			).to.throw(T.dropped);
 		});
 
 		it('A21. refuses to drop a released candidate and writes nothing', async () => {
-			const p = await fresh('plain');
-			const at = await toPhase(p, 'P7b', 0);
-			const store = p.stores[at.A];
-			const exits = conversionEvents(store, p.id).pop()!;
-			expect(exits.kind).to.equal('conversion-exits');
-			store.releaseFinalConversionExits(p.id, exits.digest);
+			// Since Step 4c1 a real release: the taker of a signing pair.
+			const p = await fresh('plain', { fundingSigner: 'sign' });
+			await run(p, 0);
+			const A = (1 - p.opener) as 0 | 1;
+			const store = p.stores[A];
+			expect(conversionKinds(store, p.id)).to.include('conversion-released');
 			const rows = lastRowid(store);
-			silenceConversion(p.managers[at.A]);
+			silenceConversion(p.managers[A]);
 			expect(() =>
 				attemptStorage(store).withdrawConversionAttempt(
 					p.id,
@@ -368,7 +431,13 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 
 		const plants: [
 			string,
-			(e: Record<string, unknown>) => Record<string, unknown>[]
+			(
+				e: Record<string, unknown>,
+				rel?: {
+					reserved: ConversionScopeEvent;
+					released: ConversionScopeEvent;
+				}
+			) => Record<string, unknown>[]
 		][] = [
 			[
 				'a drop with an extra field',
@@ -396,15 +465,22 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			],
 			[
 				'a drop of a released digest',
-				(e): Record<string, unknown>[] => [
+				// Since Step 4c1 the release before the drop is a valid one (a
+				// real release's events under this digest), so the drop alone
+				// refuses it.
+				(e, rel): Record<string, unknown>[] => [
 					{ ...e, digest: 'cd'.repeat(32) },
-					{ kind: 'conversion-released', digest: 'cd'.repeat(32) },
+					{ ...rel!.reserved, digest: 'cd'.repeat(32) },
+					{ ...rel!.released, digest: 'cd'.repeat(32) },
 					{ kind: 'conversion-dropped', digest: 'cd'.repeat(32) }
 				]
 			]
 		];
 		for (const [what, events] of plants)
 			it(`A22. refuses ${what} with "${R.invalidExits}"`, async () => {
+				const realEvents = what.includes('released')
+					? await realRelease()
+					: undefined;
 				const p = await fresh('plain');
 				await run(p, 0);
 				const store = p.stores[0];
@@ -413,7 +489,18 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				);
 				expect(exits, 'retained').to.not.equal(undefined);
 				expect(() => pendingConversionsOf(store, p.id)).to.not.throw();
-				for (const e of events(exits!)) plantConversionEvent(store, p.id, e);
+				if (realEvents) {
+					// The valid part alone reads: only the drop refuses.
+					const valid = events(exits!, realEvents).slice(0, 3);
+					expect(() =>
+						checkedFinalConversions([
+							...conversionEvents(store, p.id),
+							...valid
+						])
+					).to.not.throw();
+				}
+				for (const e of events(exits!, realEvents))
+					plantConversionEvent(store, p.id, e);
 				expect(() => pendingConversionsOf(store, p.id)).to.throw(
 					R.invalidExits
 				);
@@ -438,7 +525,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					]);
 					expect(
 						conversionKinds(p.stores[i], p.id).slice(base.conversions[i])
-					).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+					).to.deep.equal(endedKinds(p, i));
 				}
 			});
 
@@ -462,7 +549,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					expect(
 						conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
 						'side ' + i + ' signed and retained'
-					).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+					).to.deep.equal(endedKinds(p, i));
 				expect(
 					p.link.sent.slice(mark).filter((m) => m.name === 'TX_SIGNATURES')
 				).to.deep.equal([]);

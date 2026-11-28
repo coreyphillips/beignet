@@ -13,7 +13,8 @@
  * side by hand: a scripted side's manager is detached, the messages sent to
  * it land in `link.inbox`, and the test sends in its name with `link.send`.
  */
-import { Transaction } from 'bitcoinjs-lib';
+import { crypto as bitcoinCrypto, Transaction } from 'bitcoinjs-lib';
+import * as ecc from '@bitcoinerlab/secp256k1';
 import type { BIP32Interface } from 'bip32';
 import { createHash } from 'crypto';
 import type Database from 'better-sqlite3';
@@ -331,7 +332,9 @@ export type ConversionHostCallName =
 	| 'finalize'
 	| 'signConversionExits'
 	| 'verifyConversionExits'
-	| 'retainConversionExits';
+	| 'retainConversionExits'
+	// #2151 Step 4c1 (contract section 4): the tenth member.
+	| 'signConversionFunding';
 
 export interface IConversionHostCall {
 	side: 0 | 1;
@@ -341,6 +344,8 @@ export interface IConversionHostCall {
 	seq: number;
 	/** Set when the call's promise settled. */
 	settled?: boolean;
+	/** Set when the call's promise rejected. */
+	failed?: boolean;
 }
 
 /** A promise that never settles: a host that never answers. */
@@ -425,6 +430,21 @@ export class ConversionHostStub {
 		exact: ConversionExact
 	) => unknown = (ctx, views, exact) =>
 		stubExitReceipt(this, ctx, views, exact);
+	/**
+	 * How the default `signFunding` answers (#2151 Step 4c1, contract 15.7):
+	 * 'decline' (the default, which the 4b files keep: every attempt that
+	 * reaches the giver's funding step ends there), 'sign' (the stub coins'
+	 * key-path witnesses), or a scripted answer.
+	 */
+	fundingSigner: FundingSigner = 'decline';
+	/** Answers signConversionFunding: by default as `fundingSigner` says. */
+	signFunding: (
+		ctx: IAssetConversionContext,
+		finalDigest: Buffer,
+		unsigned: Transaction,
+		indices: number[],
+		prevouts: { scripts: Buffer[]; values: bigint[] }
+	) => unknown = stubSignFunding(this);
 	/** Side i's store, which the pair sets (the stub's receipt reads the opening from it). */
 	storeOf?: () => SqliteStorage;
 	/** The description this host's describeConversion returned, by the attempt. */
@@ -461,7 +481,10 @@ export class ConversionHostStub {
 		if (out instanceof Promise)
 			void out.then(
 				() => (call.settled = true),
-				() => (call.settled = true)
+				() => {
+					call.settled = true;
+					call.failed = true;
+				}
 			);
 		else call.settled = true;
 		return out;
@@ -536,7 +559,8 @@ export class ConversionHostStub {
 		'conversionTerms' | 'verifyConversionTerms' | 'abandonConversion'
 	> &
 		IConversionHostPlanner &
-		IConversionSigningHost {
+		IConversionSigningHost &
+		IConversionFundingHost {
 		const show = (
 			ctx: IAssetConversionContext,
 			terms: IAssetConversionTerms
@@ -641,9 +665,71 @@ export class ConversionHostStub {
 					Promise.resolve().then(
 						() => this.retainExits(ctx, views, exact) as IConversionExitReceipt
 					)
+				),
+			signConversionFunding: (
+				ctx: IAssetConversionContext,
+				finalDigest: Buffer,
+				unsigned: Transaction,
+				indices: number[],
+				prevouts: { scripts: Buffer[]; values: bigint[] }
+			) =>
+				this.record(
+					'signConversionFunding',
+					[ctx, finalDigest, unsigned, indices, prevouts],
+					() =>
+						Promise.resolve().then(
+							() =>
+								this.signFunding(
+									ctx,
+									finalDigest,
+									unsigned,
+									indices,
+									prevouts
+								) as Buffer[][]
+						)
 				)
 		};
 	}
+}
+
+/** The tenth member as the stub supplies it (#2151 Step 4c1, section 4). */
+export interface IConversionFundingHost {
+	signConversionFunding(
+		ctx: IAssetConversionContext,
+		finalDigest: Buffer,
+		unsigned: Transaction,
+		indices: number[],
+		prevouts: { scripts: Buffer[]; values: bigint[] }
+	): Promise<Buffer[][]>;
+}
+
+/** How a stub host answers signConversionFunding (contract 15.7). */
+export type FundingSigner =
+	| 'decline'
+	| 'sign'
+	| ((
+			ctx: IAssetConversionContext,
+			finalDigest: Buffer,
+			unsigned: Transaction,
+			indices: number[],
+			prevouts: { scripts: Buffer[]; values: bigint[] }
+	  ) => unknown);
+
+/** The text the declining stub throws. */
+export const STUB_FUNDING_DECLINE =
+	'The stub host declines to sign the funding';
+
+/** The stub's default signConversionFunding answer, which reads `fundingSigner` at call time. */
+export function stubSignFunding(
+	stub: ConversionHostStub
+): ConversionHostStub['signFunding'] {
+	return (ctx, finalDigest, unsigned, indices, prevouts): unknown => {
+		const mode = stub.fundingSigner;
+		if (typeof mode === 'function')
+			return mode(ctx, finalDigest, unsigned, indices, prevouts);
+		if (mode === 'decline') throw new Error(STUB_FUNDING_DECLINE);
+		return stubCoinWitnesses(unsigned, indices, prevouts);
+	};
 }
 
 /** The planner members as the stub supplies them. */
@@ -746,6 +832,8 @@ export interface IPairOptions {
 	conversionFeerateMarginPerKw?: [number | undefined, number | undefined];
 	/** Side i's live init lacks 463. */
 	without463?: [boolean, boolean];
+	/** How each host's signConversionFunding answers (default 'decline'). */
+	fundingSigner?: FundingSigner | [FundingSigner, FundingSigner];
 	/** config.quiescenceTimeoutMs for both managers. */
 	quiescenceTimeoutMs?: number;
 	/**
@@ -800,6 +888,15 @@ export interface IConversionPair {
 	errors: [string[], string[]];
 	/** Peers each side's manager asked the peer manager to recycle. */
 	recycled: [string[], string[]];
+	/** Every 'broadcast:tx' each side's managers emitted, across restarts. */
+	broadcasts: [Buffer[], Buffer[]];
+	/** Every 'watch:final-opening' each side's managers emitted, across restarts. */
+	watches: [IWatchCall[], IWatchCall[]];
+	/**
+	 * What each side's config.verifyRemoteFundingInput answers (default
+	 * 'unspent'); a test may replace one. It is read at call time.
+	 */
+	verifiers: [InputVerifier, InputVerifier];
 	/** The opener's side (from side 0's opening record). */
 	opener: 0 | 1;
 	fundingTxid: TxidHex;
@@ -840,6 +937,21 @@ export interface IConversionPair {
 	 */
 	feerateEstimates: [FeerateEstimate, FeerateEstimate];
 }
+
+/** One 'watch:final-opening' a manager emitted. */
+export interface IWatchCall {
+	channelId: string;
+	txid: string;
+	outputIndex: number;
+	depth: number;
+}
+
+/** config.verifyRemoteFundingInput (the AssetSpliceInputVerifier shape). */
+export type InputVerifier = (input: {
+	txid: Buffer;
+	vout: number;
+	scriptPubKey: Buffer;
+}) => Promise<'unspent' | 'spent-or-missing' | 'spent' | 'unknown'>;
 
 /** How `crash(i)` builds side i again. */
 export interface ICrashOptions {
@@ -1022,6 +1134,10 @@ export async function conversionPair(
 	];
 	// The stub's signing defaults read the opening from side i's current store.
 	hosts.forEach((h, i) => (h.storeOf = (): SqliteStorage => stores[i]));
+	if (options.fundingSigner !== undefined) {
+		const f = options.fundingSigner;
+		hosts.forEach((h, i) => (h.fundingSigner = Array.isArray(f) ? f[i] : f));
+	}
 	const unexpected: string[] = [];
 	const inits: [FeatureFlags, FeatureFlags] = [
 		conversionInit(!options.without463?.[0]),
@@ -1029,6 +1145,10 @@ export async function conversionPair(
 	];
 	const errors: [string[], string[]] = [[], []];
 	const recycled: [string[], string[]] = [[], []];
+	const broadcasts: [Buffer[], Buffer[]] = [[], []];
+	const watches: [IWatchCall[], IWatchCall[]] = [[], []];
+	const unspent: InputVerifier = async () => 'unspent';
+	const verifiers: [InputVerifier, InputVerifier] = [unspent, unspent];
 	const managers: ChannelManager[] = [];
 	const fundingTxid = txidOfHex(stores[0].loadFinalOpening(id)!.fundingTxHex);
 	const extra =
@@ -1096,7 +1216,9 @@ export async function conversionPair(
 		const manager = new ChannelManager({
 			finalOpening: { storage: stores[i], root: roots[i] },
 			...(variant.verify !== false && {
-				verifyRemoteFundingInput: async (): Promise<'unspent'> => 'unspent'
+				verifyRemoteFundingInput: (
+					input: Parameters<InputVerifier>[0]
+				): ReturnType<InputVerifier> => verifiers[i](input)
 			}),
 			persistence: { persist: () => 'committed' },
 			localFeatures: inits[i],
@@ -1147,6 +1269,19 @@ export async function conversionPair(
 		(manager as unknown as { peerManager: unknown }).peerManager = peerManager;
 		manager.on('error', (_id: unknown, message: string) =>
 			errors[i].push(String(message))
+		);
+		manager.on('broadcast:tx', (raw: Buffer) =>
+			broadcasts[i].push(Buffer.from(raw))
+		);
+		manager.on(
+			'watch:final-opening',
+			(cid: Buffer, txid: string, outputIndex: number, depth: number) =>
+				watches[i].push({
+					channelId: Buffer.from(cid).toString('hex'),
+					txid,
+					outputIndex,
+					depth
+				})
 		);
 		manager.handleNewBlock(PAIR_HEIGHT);
 		return manager;
@@ -1207,6 +1342,9 @@ export async function conversionPair(
 		link,
 		errors,
 		recycled,
+		broadcasts,
+		watches,
+		verifiers,
 		opener,
 		fundingTxid,
 		settle: () => link.flush(),
@@ -1925,11 +2063,33 @@ export function gateBarrier(p: IConversionPair, i: 0 | 1): () => void {
 }
 
 /**
- * The fence's text (#2151 Step 4b contract, section 10.1): since Step 4b the
- * initiator sends it after its own retainFinalConversionExits.
+ * Where an attempt of the 4b files ends since #2151 Step 4c1 (contract
+ * 15.6): the 4b fence is gone, and the stub's signConversionFunding
+ * declines by default, so the quote giver ends at its funding step with
+ * `T.signFunding`, after its `funding-reserved` and before any release.
+ * The name is kept so the 4b files read as before.
  */
-export const FENCE =
+export const FENCE = 'Asset conversion host could not sign the funding';
+
+/** The 4b fence's text, which no source file may carry since Step 4c1. */
+export const FENCE_4B =
 	'Asset conversion stops before its funding is signed in this build';
+
+/**
+ * The side that gives in an attempt (#2151 Step 4c1, section 2): the side
+ * whose opening role is the terms' giver, read from the first
+ * verifyConversionTerms call in `calls` (its context names the side's
+ * opening role).
+ */
+export function giverSideOf(calls: IConversionHostCall[]): 0 | 1 | undefined {
+	const call = calls.find((c) => c.name === 'verifyConversionTerms');
+	if (!call) return undefined;
+	const ctx = call.args[0] as IAssetConversionContext;
+	const terms = call.args[1] as IAssetConversionTerms;
+	return (terms.giver === 'opener') === ctx.isOpener
+		? call.side
+		: ((1 - call.side) as 0 | 1);
+}
 
 /** One update round on the parent, which must complete. */
 export async function updateRound(p: IConversionPair): Promise<void> {
@@ -1960,8 +2120,14 @@ export async function updateRound(p: IConversionPair): Promise<void> {
 // The stub planner (step 3b contract, section 8)
 // ---------------------------------------------------------------------------
 
-/** The fee each stub layout pays, all of it from the funding payer. */
-export const STUB_FEE_SATS = 1000n;
+/**
+ * The fee each stub layout pays, all of it from the funding payer. Since
+ * #2151 Step 4c1 the giver adds a coin in both directions, so the fee
+ * covers the largest stub candidate (two coins to bitcoin, about 1,500
+ * weight units with the taker's witness priced at two 73-byte items) at
+ * the default 1,000 sat/kw.
+ */
+export const STUB_FEE_SATS = 1800n;
 /** The funding payer's fee budget in storeTerms. */
 export const STUB_BUDGET_SATS = 2000n;
 /** The seller's wallet coin, standing in for its asset input, to an asset. */
@@ -1982,16 +2148,72 @@ const tagHash = (tag: string): Buffer =>
 		.update('stub conversion ' + tag)
 		.digest();
 
-/** The seller's wallet coin: one P2TR output of STUB_SELLER_COIN_SATS. */
-export function stubSellerCoin(): Transaction {
+let coinKey: { secret: Buffer; script: Buffer } | undefined;
+/**
+ * The stub coins' key (#2151 Step 4c1, contract 15.7): a BIP 86 key-path
+ * P2TR output of a fixed test key, and the tweaked secret that signs it.
+ */
+export function stubCoinKey(): { secret: Buffer; script: Buffer } {
+	if (coinKey) return coinKey;
+	const internal = tagHash('coin secret');
+	const point = Buffer.from(ecc.pointFromScalar(internal, true)!);
+	const x = point.subarray(1);
+	const tweak = bitcoinCrypto.taggedHash('TapTweak', x);
+	const even =
+		point[0] === 0x02 ? internal : Buffer.from(ecc.privateNegate(internal));
+	const secret = Buffer.from(ecc.privateAdd(even, tweak)!);
+	const output = Buffer.from(ecc.xOnlyPointAddTweak(x, tweak)!.xOnlyPubkey);
+	coinKey = {
+		secret,
+		script: Buffer.concat([Buffer.from([0x51, 0x20]), output])
+	};
+	return coinKey;
+}
+/** The script of every stub coin. */
+export const stubCoinScript = (): Buffer => Buffer.from(stubCoinKey().script);
+
+/** A stub coin: one P2TR key-path output of STUB_SELLER_COIN_SATS. */
+function stubCoin(tag: string): Transaction {
 	const tx = new Transaction();
 	tx.version = 2;
-	tx.addInput(tagHash('coin input'), 0, 0xfffffffd);
-	tx.addOutput(
-		Buffer.concat([Buffer.from([0x51, 0x20]), tagHash('coin key')]),
-		Number(STUB_SELLER_COIN_SATS)
-	);
+	tx.addInput(tagHash(tag), 0, 0xfffffffd);
+	tx.addOutput(stubCoinScript(), Number(STUB_SELLER_COIN_SATS));
 	return tx;
+}
+/** The giver's wallet coin (named for the 3b seller, who is the giver). */
+export function stubSellerCoin(): Transaction {
+	return stubCoin('coin input');
+}
+export const stubGiverCoin = stubSellerCoin;
+/** The taker's wallet coin of `stubTwoCoinDescription`. */
+export function stubTakerCoin(): Transaction {
+	return stubCoin('taker coin input');
+}
+/** `<txid>:<vout>` of a coin's output 0, as the wallet names outpoints. */
+export const coinOutpoint = (coin: Transaction): string => coin.getId() + ':0';
+
+/**
+ * The stub's signConversionFunding when it signs (contract 15.7): one
+ * key-path witness (a 64-byte SIGHASH_DEFAULT signature) per requested
+ * input, each of which must be a stub coin.
+ */
+export function stubCoinWitnesses(
+	unsigned: Transaction,
+	indices: number[],
+	prevouts: { scripts: Buffer[]; values: bigint[] }
+): Buffer[][] {
+	const { secret, script } = stubCoinKey();
+	return indices.map((index) => {
+		if (!Buffer.from(prevouts.scripts[index]).equals(script))
+			throw new Error('The stub signs only its own coins');
+		const hash = unsigned.hashForWitnessV1(
+			index,
+			prevouts.scripts.map((s) => Buffer.from(s)),
+			prevouts.values.map((v) => Number(v)),
+			Transaction.SIGHASH_DEFAULT
+		);
+		return [Buffer.from(ecc.signSchnorr(hash, secret))];
+	});
 }
 
 /**
@@ -2001,25 +2223,31 @@ export function stubSellerCoin(): Transaction {
 export const STUB_SERIALS = {
 	shared: 0n,
 	funding: 2n,
-	initiator: { output: 4n, input: 6n },
-	acceptor: { output: 3n, input: 1n }
+	initiator: { output: 4n, input: 6n, change: 8n },
+	acceptor: { output: 3n, input: 1n, change: 5n }
 } as const;
 
 /**
  * The description the stub planner returns, derived from the context, the
  * terms the host was shown and the engine's bitcoin facts:
- * - to an asset, the seller (the unit holder) adds its wallet coin and a
- *   change output, and moves every unit of the terms into the funding
- *   output;
- * - to bitcoin, the buyer (the unit holder) withdraws to one output what its
- *   contribution leaves after the fee, and every unit of the parent moves
- *   there, split between the two holders as `parentUnits` says.
- * The funding payer pays STUB_FEE_SATS. Pairs are in initiator order.
+ * - in both directions (#2151 Step 4c1, contract 15.7), the giver (by
+ *   `terms.giver`) adds its wallet coin and a change output, so layout
+ *   check 14 finds an input of the quote giver;
+ * - to an asset, every unit of the terms moves from the unit holder into
+ *   the funding output, and the giver's change pays the fee from its coin;
+ * - to bitcoin, the buyer (the unit holder) withdraws to one output what
+ *   its contribution leaves after the fee, and every unit of the parent
+ *   moves there, split between the two holders as `parentUnits` says; the
+ *   giver's change returns its whole coin.
+ * The funding payer (the giver in `storeTerms`) pays STUB_FEE_SATS. With
+ * `takerCoin` the taker also adds a coin and a change of its whole value
+ * (`stubTwoCoinDescription`). Pairs are in initiator order.
  */
 export function stubConversionDescription(
 	ctx: IAssetConversionContext,
 	terms: IAssetConversionTerms,
-	bitcoin: IConversionBitcoin
+	bitcoin: IConversionBitcoin,
+	takerCoin = false
 ): IConversionDescription {
 	const openerInitiates = ctx.isInitiator === ctx.isOpener;
 	const order = <T>(p: { opener: T; acceptor: T }): [T, T] =>
@@ -2027,8 +2255,11 @@ export function stubConversionDescription(
 	const spliceRole = (role: Role): 'initiator' | 'acceptor' =>
 		(role === 'opener') === openerInitiates ? 'initiator' : 'acceptor';
 	const holder = spliceRole(terms.units.holder);
+	const giver = spliceRole(terms.giver);
+	const taker = giver === 'initiator' ? 'acceptor' : 'initiator';
 	const rel = order(terms.contributions).map(BigInt) as [bigint, bigint];
 	const own = holder === 'initiator' ? rel[0] : rel[1];
+	const giverOwn = giver === 'initiator' ? rel[0] : rel[1];
 	const serials = STUB_SERIALS[holder];
 	const bySerial = <T extends { serialId: bigint }>(a: T, b: T): number =>
 		a.serialId < b.serialId ? -1 : 1;
@@ -2049,28 +2280,45 @@ export function stubConversionDescription(
 		feeBudgets: order(terms.fees.budgets).map(BigInt),
 		relativeSatoshis: rel
 	};
-	if (terms.direction === 'to-asset') {
-		const coin = stubSellerCoin();
-		return {
-			inputs: [
-				shared,
+	const coinInput = (
+		role: 'initiator' | 'acceptor',
+		coin: Transaction
+	): IConversionDescription['inputs'][number] => ({
+		serialId: STUB_SERIALS[role].input,
+		txid: coin.getHash(),
+		vout: 0,
+		sequence: 0xfffffffd,
+		isShared: false,
+		prevTx: coin.toBuffer()
+	});
+	const takerInputs = takerCoin ? [coinInput(taker, stubTakerCoin())] : [];
+	const takerOutputs = takerCoin
+		? [
 				{
-					serialId: serials.input,
-					txid: coin.getHash(),
-					vout: 0,
-					sequence: 0xfffffffd,
-					isShared: false,
-					prevTx: coin.toBuffer()
+					serialId: STUB_SERIALS[taker].change,
+					kind: 'change' as const,
+					valueSats: STUB_SELLER_COIN_SATS,
+					descriptorHash: tagHash('taker change')
 				}
-			].sort(bySerial),
+		  ]
+		: [];
+	const inputs = [
+		shared,
+		coinInput(giver, stubSellerCoin()),
+		...takerInputs
+	].sort(bySerial);
+	if (terms.direction === 'to-asset')
+		return {
+			inputs,
 			outputs: [
 				funding,
 				{
-					serialId: serials.output,
+					serialId: STUB_SERIALS[giver].output,
 					kind: 'change' as const,
-					valueSats: STUB_SELLER_COIN_SATS + own - STUB_FEE_SATS,
+					valueSats: STUB_SELLER_COIN_SATS + giverOwn - STUB_FEE_SATS,
 					descriptorHash: tagHash('change')
-				}
+				},
+				...takerOutputs
 			].sort(bySerial),
 			movements: terms.units.issuances.map((i) => ({
 				assetId: i.assetId,
@@ -2085,13 +2333,12 @@ export function stubConversionDescription(
 				STUB_RECORD_LIMITS.map((r) => ({ ...r }))
 			]
 		};
-	}
 	const split = (amount: string): [bigint, bigint] => {
 		const all = BigInt(amount);
 		return [all / 2n, all - all / 2n];
 	};
 	return {
-		inputs: [shared],
+		inputs,
 		outputs: [
 			funding,
 			{
@@ -2099,7 +2346,14 @@ export function stubConversionDescription(
 				kind: 'withdrawal' as const,
 				valueSats: -own - STUB_FEE_SATS,
 				descriptorHash: tagHash('withdrawal')
-			}
+			},
+			{
+				serialId: STUB_SERIALS[giver].change,
+				kind: 'change' as const,
+				valueSats: STUB_SELLER_COIN_SATS,
+				descriptorHash: tagHash('giver change')
+			},
+			...takerOutputs
 		].sort(bySerial),
 		movements: terms.units.issuances.flatMap((i) => {
 			const [initiator, acceptor] = split(i.amount);
@@ -2132,6 +2386,15 @@ export function stubConversionDescription(
 		}),
 		...common
 	};
+}
+
+/** The stub layout with a coin of each side (#2151 Step 4c1, F8 and F15). */
+export function stubTwoCoinDescription(
+	ctx: IAssetConversionContext,
+	terms: IAssetConversionTerms,
+	bitcoin: IConversionBitcoin
+): IConversionDescription {
+	return stubConversionDescription(ctx, terms, bitcoin, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,6 +2478,12 @@ export function expectFenceHostOrder(
 	I: 0 | 1
 ): void {
 	const A = (1 - I) as 0 | 1;
+	// Since #2151 Step 4c1 (15.6) the giver's declining signConversionFunding
+	// ends the attempt, so only the giver calls it.
+	const G = giverSideOf(calls);
+	const K = (1 - (G ?? I)) as 0 | 1;
+	const funding = (side: 0 | 1): string[] =>
+		side === G ? ['signConversionFunding'] : [];
 	const names = (side: 0 | 1): string[] =>
 		calls.filter((c) => c.side === side).map((c) => c.name);
 	expect(names(I), 'initiator host calls').to.deep.equal([
@@ -2224,6 +2493,7 @@ export function expectFenceHostOrder(
 		'describeConversion',
 		'prepareConversion',
 		...SIGNING_HOST_CALLS,
+		...funding(I),
 		'abandonConversion'
 	]);
 	expect(names(A), 'acceptor host calls').to.deep.equal([
@@ -2232,6 +2502,7 @@ export function expectFenceHostOrder(
 		'describeConversion',
 		'prepareConversion',
 		...SIGNING_HOST_CALLS,
+		...funding(A),
 		'abandonConversion'
 	]);
 	const at = (side: 0 | 1, name: ConversionHostCallName): number =>
@@ -2252,9 +2523,12 @@ export function expectFenceHostOrder(
 	before([A, 'proposeConversion'], [A, 'describeConversion']);
 	before([I, 'prepareConversion'], [A, 'abandonConversion']);
 	before([A, 'prepareConversion'], [A, 'abandonConversion']);
-	// Z1: the initiator tells its host at its own fence, before the acceptor
-	// ends at that fence.
-	before([I, 'abandonConversion'], [A, 'abandonConversion']);
+	// Z1: the giver tells its host at its own decline, before the taker ends
+	// at that decline (#2151 Step 4c1: the giver, not the initiator).
+	if (G !== undefined) {
+		before([G, 'signConversionFunding'], [G, 'abandonConversion']);
+		before([G, 'abandonConversion'], [K, 'abandonConversion']);
+	}
 	// Step 4b (section 1): each step needs the peer's object of the step before.
 	for (const [x, y] of [
 		[I, A],
@@ -2264,7 +2538,7 @@ export function expectFenceHostOrder(
 		before([x, 'authorize'], [y, 'finalize']);
 		before([x, 'signConversionExits'], [y, 'verifyConversionExits']);
 		before([x, 'verifyConversionExits'], [y, 'retainConversionExits']);
-		before([x, 'retainConversionExits'], [A, 'abandonConversion']);
+		before([x, 'retainConversionExits'], [K, 'abandonConversion']);
 	}
 }
 
@@ -2341,11 +2615,18 @@ export function stubFundingProofs(layoutDigest: Buffer): Buffer {
 		layoutDigest
 	]);
 }
-/** The proof digest, in both directions (decision 8). */
+/**
+ * The proof digest, in both directions (decision 8). To an asset it is
+ * sha256 of the funding proofs since #2151 Step 4c1 (section 12, Z7).
+ */
 export function stubProofDigest(
 	direction: 'to-asset' | 'to-plain',
 	layoutDigest: Buffer
 ): Buffer {
+	if (direction === 'to-asset')
+		return createHash('sha256')
+			.update(stubFundingProofs(layoutDigest))
+			.digest();
 	return stubHash(
 		'stub conversion proof digest ' + direction + ' ',
 		layoutDigest

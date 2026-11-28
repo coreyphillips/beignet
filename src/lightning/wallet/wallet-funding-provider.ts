@@ -221,7 +221,9 @@ export interface IWalletLike {
 export class WalletFundingProvider implements IFundingProvider {
 	private wallet: IWalletLike;
 	private readonly finalOpeningCandidates?: () => IFinalOpeningCandidate[];
-	private readonly finalSpliceOutpoints?: () => ReadonlySet<string>;
+	private readonly finalSpliceOutpoints?: (options?: {
+		tolerant?: boolean;
+	}) => ReadonlySet<string>;
 	private fixedOutputFeePool?: FixedOutputFeePool;
 	/** Why there is no pool although a fee policy was supplied. */
 	private fixedOutputFeeRefusal?: FixedOutputFeeError;
@@ -293,7 +295,16 @@ export class WalletFundingProvider implements IFundingProvider {
 		options: {
 			fixedOutputFees?: IFixedOutputFeePolicy;
 			finalOpeningCandidates?: () => IFinalOpeningCandidate[];
-			finalSpliceOutpoints?: () => ReadonlySet<string>;
+			/**
+			 * The outpoints final splices and conversions hold. A fee bump or
+			 * claim sweep asks with `tolerant` (#2151 Step 4c1, section 6.3): a
+			 * store whose conversion records cannot be read leaves only their
+			 * reservations out and reports it, so a CPFP still finds a coin,
+			 * while every other selection fails closed on the strict read.
+			 */
+			finalSpliceOutpoints?: (options?: {
+				tolerant?: boolean;
+			}) => ReadonlySet<string>;
 			/**
 			 * A fee policy was supplied and refused. The provider is an ordinary
 			 * one that says so: it reports its pool unavailable, and a selection
@@ -712,21 +723,28 @@ export class WalletFundingProvider implements IFundingProvider {
 		}
 	}
 
-	/** Read authenticated candidates and protect only inputs assigned to this wallet. */
-	private finalOpeningOutpoints(): Set<string> {
+	/**
+	 * Read authenticated candidates and protect only inputs assigned to this
+	 * wallet. `tolerant` is the fee bump's read of the splice and conversion
+	 * reservations (#2151 Step 4c1, section 6.3).
+	 */
+	private finalOpeningOutpoints(tolerant = false): Set<string> {
 		const reserved = finalOpeningWalletOutpoints(
 			this.finalOpeningCandidates?.() ?? []
 		);
-		for (const input of this.finalSpliceOutpoints?.() ?? [])
+		for (const input of (tolerant
+			? this.finalSpliceOutpoints?.({ tolerant: true })
+			: this.finalSpliceOutpoints?.()) ?? [])
 			reserved.add(input);
 		return reserved;
 	}
 
 	private async renewLiveFinalPledges(
-		utxos?: readonly ISpliceUtxo[]
+		utxos?: readonly ISpliceUtxo[],
+		tolerant = false
 	): Promise<void> {
 		if (!this.finalOpeningCandidates) return;
-		const reserved = this.finalOpeningOutpoints();
+		const reserved = this.finalOpeningOutpoints(tolerant);
 		if (reserved.size === 0) return;
 		const refused: string[] = [];
 		for (const coin of utxos ?? this.wallet.listUtxos?.() ?? []) {
@@ -748,7 +766,8 @@ export class WalletFundingProvider implements IFundingProvider {
 
 	/** Unfreeze pledges whose funding tx spent them or that timed out. */
 	private async prunePledges(
-		protectedInputs?: ReadonlySet<string>
+		protectedInputs?: ReadonlySet<string>,
+		tolerant = false
 	): Promise<void> {
 		protectedInputs = new Set([
 			...(protectedInputs ?? []),
@@ -766,7 +785,8 @@ export class WalletFundingProvider implements IFundingProvider {
 		// unfreeze valid pledges, and with no coins there is nothing a pledge
 		// could block anyway.
 		if (utxos.length === 0) return;
-		if (this.finalOpeningCandidates) await this.renewLiveFinalPledges(utxos);
+		if (this.finalOpeningCandidates)
+			await this.renewLiveFinalPledges(utxos, tolerant);
 		const live = new Set(utxos.map((u) => `${u.tx_hash}:${u.tx_pos}`));
 		const now = Date.now();
 		for (const key of [...this.pledged.keys()]) {
@@ -1314,7 +1334,9 @@ export class WalletFundingProvider implements IFundingProvider {
 					!protectedInputs.has(`${input.tx_hash}:${input.tx_pos}`) &&
 					(!(feeOpts?.confirmedOnly || specs.length > 0) || input.height > 0)
 			);
-		await this.prunePledges(protectedInputs);
+		// A fee bump reads the conversion reservations tolerantly (section 6.3).
+		const tolerant = purpose === 'fee-bump';
+		await this.prunePledges(protectedInputs, tolerant);
 		let candidates = eligible();
 		if (
 			feeOpts !== undefined &&
@@ -1331,7 +1353,7 @@ export class WalletFundingProvider implements IFundingProvider {
 						(refreshed as IResultErr).error.message
 					}`
 				);
-			await this.prunePledges(protectedInputs);
+			await this.prunePledges(protectedInputs, tolerant);
 			candidates = eligible();
 		}
 

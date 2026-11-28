@@ -28,7 +28,8 @@ import {
 	marks,
 	PHASES,
 	retainedAt,
-	toPhase
+	toPhase,
+	endedKinds
 } from './helpers/conversion-signing';
 import {
 	exitWithdrawalPairs,
@@ -68,9 +69,7 @@ describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, s
 					expect(
 						conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
 						'side ' + i + ' dropped first where it retained'
-					).to.deep.equal(
-						retainedAt(phase) ? ['conversion-exits', 'conversion-dropped'] : []
-					);
+					).to.deep.equal(endedKinds(p, i, retainedAt(phase)));
 					await p.settle();
 					expectEnded(p, i, base, retainedAt(phase), crashedReason);
 					const rows = allRows(p);
@@ -95,7 +94,7 @@ describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, s
 			expect(
 				conversionKinds(p.stores[0], p.id).slice(base.conversions[0]),
 				'side 0 dropped at its fence'
-			).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+			).to.deep.equal(endedKinds(p, 0));
 			p.crash(0);
 			await p.settle();
 			p.link.clearRules();

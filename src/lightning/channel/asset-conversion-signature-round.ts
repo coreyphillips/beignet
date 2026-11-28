@@ -61,7 +61,11 @@ import {
 	type IFinalCommitmentView,
 	type IFinalOpeningTerms
 } from './final-opening-commitment';
-import type { IFinalFundingReference } from './final-splice-candidate';
+import type {
+	IFinalFundingReference,
+	IFinalSpliceCandidate,
+	IFinalSpliceTerms
+} from './final-splice-candidate';
 import { validateFinalSpliceExit } from './final-splice-exits';
 import { finalSpliceSharedNonce } from './final-splice-funding';
 
@@ -114,6 +118,22 @@ export interface IConversionRoundFacts {
 	/** The candidate's commitment feerate, from the terms. */
 	commitmentFeeratePerKw: number;
 	verified: IVerifiedConversionCandidate;
+}
+
+/** What a side's funding step signs with (#2151 Step 4c1, section 3). */
+export interface IConversionFundingFacts {
+	c: IFinalSpliceCandidate;
+	terms: IFinalSpliceTerms;
+	/** The parent's local funding key, which signs the shared input. */
+	key: Buffer;
+	localNonce: Buffer;
+	peerNonce: Buffer;
+	localTxComplete: Buffer;
+	peerTxComplete: Buffer;
+	authority: FinalOpeningAuthority;
+	finalDigest: Buffer;
+	/** Each branch's retained local commitment and the round's own rebuilt view of it, not the signed bytes. */
+	exits: Record<Branch, { signed: Transaction; expected: Transaction }>;
 }
 
 /** The verified evidence of one attempt's exits. */
@@ -800,6 +820,38 @@ export class ConversionSignatureRound {
 			candidate: {
 				local: Transaction.fromBuffer(this.signedLocal),
 				remote: this.candidateView('remote', leaves.candidate?.remote).v.tx
+			}
+		};
+	}
+
+	/**
+	 * The funding step's facts (#2151 Step 4c1): the built candidate and its
+	 * terms, the shared input's key and nonces, both tx_complete payloads,
+	 * and each branch's signed local exit with the round's own view of it.
+	 */
+	fundingFacts(handle: VerifiedConversionExits): IConversionFundingFacts {
+		if (!this.signedLocal) throw new Error(T.commitments);
+		const g = this.agreement();
+		const leaves = this.leaves(handle);
+		return {
+			c: g.candidate,
+			terms: this.f.verified.terms,
+			key: Buffer.from(this.oldKey),
+			localNonce: Buffer.from(g.local.fundingInputNonce),
+			peerNonce: Buffer.from(g.peer.fundingInputNonce),
+			localTxComplete: encodeTxCompleteMessage(g.local),
+			peerTxComplete: encodeTxCompleteMessage(g.peer),
+			authority: this.authority,
+			finalDigest: Buffer.from(this.f.verified.finalDigest),
+			exits: {
+				parent: {
+					signed: Transaction.fromHex(this.parentBranch.localCommitment),
+					expected: this.parentView('local', leaves.parent?.local).v.tx
+				},
+				candidate: {
+					signed: Transaction.fromBuffer(this.signedLocal),
+					expected: this.candidateView('local', leaves.candidate?.local).v.tx
+				}
 			}
 		};
 	}

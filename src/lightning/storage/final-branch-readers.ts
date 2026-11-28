@@ -94,8 +94,17 @@ export interface IFinalBranchReaders {
 	loadFinalPeerSecrets(channelId: string): Map<bigint, Buffer>;
 	/** Run one claim build with each channel's secret sources read once for every height. */
 	finalPeerSecretScope<T>(run: () => T): T;
-	/** A conversion's parent, or a throw naming the first precondition it fails. */
-	assetConversionParent(channelId: string): IAssetConversionParent;
+	/** The channel's `conversion` rows alone: one count, generation 6 only (#2151 Step 4c1). */
+	conversionRows(channelId: string): number;
+	/**
+	 * A conversion's parent, or a throw naming the first precondition it
+	 * fails. With `digest` (#2151 Step 4c1, 5.1) the pending check skips
+	 * exactly that undropped, unreleased candidate.
+	 */
+	assetConversionParent(
+		channelId: string,
+		digest?: string
+	): IAssetConversionParent;
 	/**
 	 * Append a conversion's attempt record (#2151 Step 4a) and return its
 	 * scope sequence. Refused while the channel's last record is open.
@@ -134,6 +143,8 @@ export interface IFinalBranchReaders {
 	conversionAssetParent(
 		channelId: string
 	): import('./final-conversion-exits').IAssetExitBranch | null;
+	/** Every retained conversion candidate's txid, dropped or not, read tolerantly (#2151 Step 4c1, 11.2). */
+	finalConversionCandidates(channelId: string): string[];
 }
 
 /**

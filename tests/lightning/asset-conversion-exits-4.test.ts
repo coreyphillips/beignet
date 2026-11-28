@@ -70,7 +70,8 @@ import {
 	isConstruction,
 	marks,
 	OLD_FENCE,
-	toPhase
+	toPhase,
+	endedKinds
 } from './helpers/conversion-signing';
 import {
 	clean,
@@ -300,9 +301,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				expect(
 					conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
 					'side ' + i
-				).to.deep.equal(
-					retains ? ['conversion-exits', 'conversion-dropped'] : []
-				);
+				).to.deep.equal(endedKinds(p, i, retains));
 				if (i !== side)
 					expect(
 						p.hosts[i].calls('retainConversionExits').length > 0,
@@ -644,18 +643,10 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				expect(text).to.equal(T.receipt);
 			});
 
+		// Since #2151 Step 4c1 a tx_signatures in securing is no longer
+		// unexpected at both sides (section 2): the two A38 cases after the
+		// loop pin it by role.
 		const unexpected: [string, (p: IConversionPair) => [number, Buffer]][] = [
-			[
-				'tx_signatures',
-				(p): [number, Buffer] => [
-					MessageType.TX_SIGNATURES,
-					encodeTxSignaturesMessage({
-						channelId: p.channelId,
-						txid: randomBytes(32),
-						witnesses: []
-					} as never)
-				]
-			],
 			[
 				'tx_remove_input',
 				(p): [number, Buffer] => [
@@ -708,6 +699,45 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				expect(abandoned(p, 0)).to.deep.equal([R.unexpected]);
 				await at.release();
 			});
+
+		/** A tx_signatures for `txid` (internal order) that nobody signed. */
+		const txSignatures = (p: IConversionPair, txid: Buffer): Buffer =>
+			encodeTxSignaturesMessage({
+				channelId: p.channelId,
+				txid,
+				witnesses: []
+			} as never);
+
+		it('A38. a peer tx_signatures at the giver in securing fails with "Asset conversion taker signed its funding first" (4c1 section 2)', async () => {
+			const p = await shared('plain');
+			const at = await toPhase(p, 'P5', 0);
+			// The default terms' giver is the opener.
+			const G = p.opener;
+			p.managers[G].handleMessage(
+				p.nodeIds[1 - G],
+				MessageType.TX_SIGNATURES,
+				txSignatures(p, randomBytes(32))
+			);
+			await p.settle();
+			expect(abandoned(p, G)).to.deep.equal([
+				'Asset conversion taker signed its funding first'
+			]);
+			await at.release();
+		});
+
+		it('A38. a tx_signatures that does not name the candidate, at the taker in securing, aborts with UNEXPECTED (4c1 section 2)', async () => {
+			const p = await shared('plain');
+			const at = await toPhase(p, 'P5', 0);
+			const K = (1 - p.opener) as 0 | 1;
+			p.managers[K].handleMessage(
+				p.nodeIds[1 - K],
+				MessageType.TX_SIGNATURES,
+				txSignatures(p, randomBytes(32))
+			);
+			await p.settle();
+			expect(abandoned(p, K)).to.deep.equal([R.unexpected]);
+			await at.release();
+		});
 
 		it('A39. counts conversionRoots as asset roots in finalSpliceFeeError, so no Eclair quote exception applies', () => {
 			const terms = {
@@ -932,7 +962,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			expect(
 				conversionKinds(p.stores[0], p.id).slice(base.conversions[0]),
 				'the initiator retained, then dropped'
-			).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+			).to.deep.equal(endedKinds(p, 0));
 			expect(
 				conversionKinds(p.stores[1], p.id).slice(base.conversions[1]),
 				'the acceptor retained nothing'

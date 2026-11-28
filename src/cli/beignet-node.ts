@@ -3718,7 +3718,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			this._bootOpts?.assetSplice ||
 			this._bootOpts?.assetSpliceRecovery ||
 			this._bootOpts?.assetConversion
-				? () => this.sqlite()!.loadFinalSpliceWalletOutpoints()
+				? (options?: { tolerant?: boolean }): Set<string> =>
+						this.sqlite()!.loadFinalSpliceWalletOutpoints(
+							options?.tolerant
+								? {
+										tolerant: true,
+										report: (text): void => this.log('warn', text)
+								  }
+								: undefined
+						)
 				: undefined;
 		const fees: ExtensionFixedOutputFees | undefined = supply?.fixedOutputFees;
 		if (supply === undefined || fees === undefined) {

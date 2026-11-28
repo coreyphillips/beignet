@@ -1025,6 +1025,7 @@ method chain.IChainWatcherChannelManager.observeAssetFundingBroadcast?(txid: str
 method chain.IChainWatcherChannelManager.observeAssetOpeningAnchor?(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method chain.IChainWatcherChannelManager.observeAssetOpeningPayout?(id: Buffer, parent: string, confirmed: boolean): void
 method chain.IChainWatcherChannelManager.observeAssetSpliceFunding?(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup): Promise<void>
+method chain.IChainWatcherChannelManager.observeConversionSpend?(channelIdHex: string, spendingTx: bitcoinjs-lib#Transaction, height: number): boolean
 method chain.IChainWatcherChannelManager.observeFinalFunding?(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
 method chain.IChainWatcherChannelManager.off<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
 method chain.IChainWatcherChannelManager.on<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
@@ -1784,6 +1785,7 @@ method channel.ChannelManager.observeAssetFundingBroadcast(txid: string, raw: Bu
 method channel.ChannelManager.observeAssetOpeningAnchor(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method channel.ChannelManager.observeAssetOpeningPayout(id: Buffer, parent: string, confirmed: boolean): void
 method channel.ChannelManager.observeAssetSpliceFunding(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup): Promise<void>
+method channel.ChannelManager.observeConversionSpend(idHex: string, spendingTx: bitcoinjs-lib#Transaction, _height: number): boolean
 method channel.ChannelManager.observeFinalFunding(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
 method channel.ChannelManager.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, beforeNegotiate?: (temporaryChannelId: Buffer) => void, opts?: { trusted?: boolean; auxiliary?: channel.IAuxiliaryFundingDescriptor; }): channel.Channel
 method channel.ChannelManager.openZeroConfChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint): channel.Channel | null
@@ -2071,6 +2073,7 @@ method channel.IAssetConversionHost.prepareConversion(ctx: channel.IAssetConvers
 method channel.IAssetConversionHost.proposeConversion(ctx: channel.IAssetConversionContext, terms: channel.IAssetConversionTerms): Promise<Buffer>
 method channel.IAssetConversionHost.retainConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, exact: Record<'parent' | 'candidate', Record<'local' | 'remote', bitcoinjs-lib#Transaction>>): Promise<channel.IAssetConversionExitReceipt>
 method channel.IAssetConversionHost.signConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews): Promise<Buffer>
+method channel.IAssetConversionHost.signConversionFunding(ctx: channel.IAssetConversionContext, finalDigest: Buffer, unsigned: bitcoinjs-lib#Transaction, indices: number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
 method channel.IAssetConversionHost.verifyConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, shares: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetConversionExitEvidence>
 method channel.IAssetConversionHost.verifyConversionTerms(ctx: channel.IAssetConversionContext, terms: channel.IAssetConversionTerms, digest: Buffer): Promise<boolean>
 type channel.IAssetConversionHostBranch = { type: 'plain'; channelType: string; funding: IFinalFundingReference; local: IAssetSpliceHostHolder; remote: IAssetSpliceHostHolder; } | { type: 'asset'; channelType: string; funding: IFinalFundingReference; fundingRoot: Buffer; local: IAssetSpliceHostHolder; remote: IAssetSpliceHostHolder; }
@@ -2405,6 +2408,7 @@ method channel.IAuxiliaryDualFunding.restoreOutputReceipt?(channelId: string, pa
 method channel.IAuxiliaryDualFunding.retainConversionExits?(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, exact: Record<'parent' | 'candidate', Record<'local' | 'remote', bitcoinjs-lib#Transaction>>): Promise<channel.IAssetConversionExitReceipt>
 method channel.IAuxiliaryDualFunding.retractFunding(candidate: IFinalOpeningCandidate): Promise<void>
 method channel.IAuxiliaryDualFunding.signConversionExits?(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews): Promise<Buffer>
+method channel.IAuxiliaryDualFunding.signConversionFunding?(ctx: channel.IAssetConversionContext, finalDigest: Buffer, unsigned: bitcoinjs-lib#Transaction, indices: number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
 method channel.IAuxiliaryDualFunding.signExits(ctx: channel.IAssetOpenExitContext): Promise<Buffer>
 method channel.IAuxiliaryDualFunding.signFunding(candidate: IFinalOpeningCandidate, fundingProofs: Buffer, tx: bitcoinjs-lib#Transaction, indices: readonly number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
 method channel.IAuxiliaryDualFunding.verifyConversionExits?(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, shares: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetConversionExitEvidence>
@@ -10938,7 +10942,7 @@ method wallet.IWalletLike.unfreezeUtxo?(params: { txid: string; index: number; }
 method wallet.IWalletLike.unfreezeUtxoIfTagged?(params: { txid: string; index: number; tag: string; }): Promise<IResult>
 method wallet.IWalletLike.withSendLock?<T>(fn: () => Promise<T>): Promise<T>
 class wallet.WalletFundingProvider implements node.IFundingProvider
-constructor wallet.WalletFundingProvider(wallet: wallet.IWalletLike, options?: { fixedOutputFees?: wallet.IFixedOutputFeePolicy; finalOpeningCandidates?: () => IFinalOpeningCandidate[]; finalSpliceOutpoints?: () => ReadonlySet<string>; fixedOutputFeeRefusal?: wallet.FixedOutputFeeError; })
+constructor wallet.WalletFundingProvider(wallet: wallet.IWalletLike, options?: { fixedOutputFees?: wallet.IFixedOutputFeePolicy; finalOpeningCandidates?: () => IFinalOpeningCandidate[]; finalSpliceOutpoints?: (options?: { tolerant?: boolean; }) => ReadonlySet<string>; fixedOutputFeeRefusal?: wallet.FixedOutputFeeError; })
 method wallet.WalletFundingProvider.broadcastTransaction(txHex: string): Promise<string>
 method wallet.WalletFundingProvider.buildFundingTransaction(address: string, amountSats: bigint, satsPerByte?: number, max?: boolean): Promise<{ txHex: string; txid: Buffer; outputIndex: number; }>
 method wallet.WalletFundingProvider.getFixedOutputFeeActionIds(channelId: Buffer): readonly string[]

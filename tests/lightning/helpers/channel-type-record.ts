@@ -77,6 +77,7 @@ import {
 	type Scratch
 } from './channel-type-pairs';
 import type { Side } from './final-update-pair';
+import { plantFundingRelease } from './conversion-funding';
 
 /** The plain final Taproot type with no SCID alias bit (bit 80 alone). */
 export const PLAIN_TYPE_HEX = '0100000000000000000000';
@@ -1210,7 +1211,11 @@ export function step2b(): IStep2b {
 		loadFinalPeerSecret: method('loadFinalPeerSecret'),
 		loadFinalPeerSecrets: method('loadFinalPeerSecrets'),
 		retainFinalConversionExits: method('retainFinalConversionExits'),
-		releaseFinalConversionExits: method('releaseFinalConversionExits'),
+		// #2151 Step 4c1 (15.6, V2-S9): a release needs its reservation and
+		// a `funding` the fixtures cannot sign, so the claim view tests plant
+		// a well-formed pair of events through the journal (6.3).
+		releaseFinalConversionExits: (store, id, digest): void =>
+			plantFundingRelease(store, id, digest),
 		selectedFinalExit: (store, id, fundingTxid, outputIndex): string => {
 			const loose = store as unknown as {
 				finalOpeningRecord(id: string): unknown;

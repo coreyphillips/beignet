@@ -48,10 +48,12 @@ describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, s
 					const at = await toPhase(p, phase, I);
 					p.disconnect();
 					await p.settle();
-					// The initiator is aborting at P7b: its host was told with the
-					// fence when the fence left (Z1); the disconnect ends the rest.
+					// The giver is aborting at P7b (since #2151 Step 4c1 the giver,
+					// the default terms' opener, ends at its declined funding, not
+					// the initiator): its host was told with that text when its
+					// tx_abort left (Z1); the disconnect ends the rest.
 					const told: [string, string] = [R.disconnected, R.disconnected];
-					if (phase === 'P7b') told[I] = FENCE;
+					if (phase === 'P7b') told[p.opener] = FENCE;
 					for (const i of [0, 1] as const)
 						expectEnded(p, i, base, retainedAt(phase), told[i]);
 					const rows = allRows(p);

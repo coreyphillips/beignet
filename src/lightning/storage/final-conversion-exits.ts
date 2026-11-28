@@ -14,7 +14,12 @@ import {
 	type IFinalCommitmentView,
 	type IFinalOpeningTerms
 } from '../channel/final-opening-commitment';
-import type { IFinalFundingReference } from '../channel/final-splice-candidate';
+import type {
+	IFinalFundingReference,
+	IFinalSpliceCandidate,
+	IFinalSpliceTerms
+} from '../channel/final-splice-candidate';
+import { taprootKeySpendSighash } from '../script/funding-taproot';
 import { ASSET_SPLICE_RECOVERY_TYPE_HEX as ASSET_BRANCH_TYPE } from '../features/asset-opening';
 import { validateFundingWitness } from '../interactive-tx/funding-witness';
 import {
@@ -65,17 +70,114 @@ export interface IFinalConversionExits {
 	parent: IFinalExitBranch;
 	candidate: IFinalExitBranch;
 }
+/**
+ * The terms fields of a released candidate (#2151 Step 4c1, section 6.1):
+ * what the rebuild, `verifyFinalSpliceContribution` and
+ * `assembleFinalSplice` read, keys and transactions in hex, the sats in
+ * decimal strings.
+ */
+export interface IFinalConversionFundingTerms {
+	parent: string;
+	parentIndex: number;
+	oldLocalKey: string;
+	oldPeerKey: string;
+	newLocalKey: string;
+	newPeerKey: string;
+	/** The conversion's one asset root: the parent's or the candidate's. */
+	conversionRoots: { parent?: string; candidate?: string };
+	localIsSpliceInitiator: boolean;
+	localDelta: string;
+	peerDelta: string;
+	localFeeBudget: string;
+	feerate: number;
+	dust: string;
+	locktime: number;
+}
+
+/**
+ * A release's `funding` (#2151 Step 4c1, section 6.1):
+ * our exact `tx_signatures`, at the taker the giver's packet and the
+ * assembled candidate, and the replay facts.
+ */
+export interface IFinalConversionFunding {
+	role: 'giver' | 'taker';
+	/** Our exact tx_signatures, hex. */
+	wire: string;
+	/** The giver's packet, at the taker only. */
+	peerWire?: string;
+	/** The assembled, fully signed candidate, at the taker only. */
+	transaction?: string;
+	/** The unsigned candidate. */
+	unsigned: string;
+	fundingIndex: number;
+	sharedIndex: number;
+	localInputs: number[];
+	peerInputs: number[];
+	/** Every prevout's script, hex, and value, decimal sats. */
+	scripts: string[];
+	values: string[];
+	/** The shared funding nonces. */
+	localNonce: string;
+	peerNonce: string;
+	/** Both tx_complete payloads: the commit nonces at N and N+1. */
+	localTxComplete: string;
+	peerTxComplete: string;
+	terms: IFinalConversionFundingTerms;
+}
+
 export type FinalConversionEvent =
 	| ({ kind: 'conversion-exits' } & IFinalConversionExits)
-	| { kind: 'conversion-released'; digest: string }
-	/** Every end of a Step 4b attempt drops its retained candidate: it can never confirm. */
-	| { kind: 'conversion-dropped'; digest: string };
+	/** The local wallet inputs, `<txid>:<vout>`, written before the host signs them (#2151 Step 4c1). */
+	| { kind: 'funding-reserved'; digest: string; localOutpoints: string[] }
+	| {
+			kind: 'conversion-released';
+			digest: string;
+			funding: IFinalConversionFunding;
+	  }
+	/** The giver's fully signed candidate, from the taker's packet or the chain. */
+	| { kind: 'conversion-funded'; digest: string; transaction: string }
+	/** The giver's timer, or a taker tx_abort, after the giver's release. */
+	| { kind: 'conversion-unanswered'; digest: string }
+	/**
+	 * Every end of an attempt before its release drops its retained
+	 * candidate: it can never confirm. Since #2151 Step 4c1 the drop names
+	 * the attempt whose withdrawal wrote it.
+	 */
+	| { kind: 'conversion-dropped'; digest: string; attempt?: string }
+	/** The host heard of a dropped candidate's end (#2151 Step 4c1, section 12). */
+	| { kind: 'conversion-told'; digest: string };
 
-/** A retained conversion with whether it was released or dropped. */
+/** A retained conversion with whether it was released or dropped, and what followed. */
 export type IFinalConversionState = IFinalConversionExits & {
 	released: boolean;
 	dropped: boolean;
+	/** The `funding-reserved` outpoints, once reserved. */
+	reserved?: string[];
+	/** The release's funding, once released. */
+	funding?: IFinalConversionFunding;
+	/** The giver's `conversion-funded` transaction, hex. */
+	funded?: string;
+	unanswered?: boolean;
+	/** The attempt id of the withdrawal that dropped it, when the drop names one. */
+	dropAttempt?: string;
+	told?: boolean;
 };
+
+/** A released, undropped candidate as the transport's released entries read it (section 6.3). */
+export interface IReleasedFinalConversion {
+	digest: string;
+	/** The candidate's txid, display order. */
+	candidate: string;
+	funding: IFinalConversionFunding;
+	/** The giver's `conversion-funded` transaction, hex. */
+	funded?: string;
+	unanswered?: boolean;
+}
+
+export const FINAL_CONVERSION_TEXTS = {
+	reserved: 'Asset conversion funding input is already reserved',
+	walletHeld: 'Asset conversion records cannot be read; wallet funding is held'
+} as const;
 
 function invalid(): never {
 	throw new Error('Invalid conversion exits');
@@ -94,6 +196,176 @@ function hex(v: unknown, bytes?: number): string {
 function decimal(v: unknown): string {
 	if (typeof v !== 'string' || !/^(0|[1-9][0-9]*)$/.test(v)) invalid();
 	return v;
+}
+function signedDecimal(v: unknown): string {
+	if (typeof v !== 'string' || !/^(0|-?[1-9][0-9]*)$/.test(v)) invalid();
+	return v;
+}
+function index(v: unknown, below: number): number {
+	if (!Number.isSafeInteger(v) || (v as number) < 0 || (v as number) >= below)
+		invalid();
+	return v as number;
+}
+function count(v: unknown): number {
+	if (!Number.isSafeInteger(v) || (v as number) < 0) invalid();
+	return v as number;
+}
+function transaction(v: unknown): Transaction {
+	try {
+		return Transaction.fromHex(hex(v));
+	} catch {
+		invalid();
+	}
+}
+function keysOf(v: object, names: string[]): void {
+	const keys = Object.keys(v);
+	if (keys.length !== names.length || !names.every((k) => keys.includes(k)))
+		invalid();
+}
+const OUTPOINT = /^[0-9a-f]{64}:(0|[1-9][0-9]*)$/;
+
+/** `<txid>:<vout>` of each input index, in that order, as FSF names the local wallet inputs. */
+export function conversionInputOutpoints(
+	tx: Transaction,
+	indices: readonly number[]
+): string[] {
+	return indices.map(
+		(i) =>
+			Buffer.from(tx.ins[i].hash).reverse().toString('hex') +
+			':' +
+			tx.ins[i].index
+	);
+}
+
+/** The outpoints of a `funding-reserved` event, checked. */
+function outpoints(v: unknown): string[] {
+	if (
+		!Array.isArray(v) ||
+		v.some((o) => typeof o !== 'string' || !OUTPOINT.test(o)) ||
+		new Set(v).size !== v.length
+	)
+		invalid();
+	return [...(v as string[])];
+}
+
+/** A release's `funding` object, its shape checked (section 6.2), not its signatures. */
+export function checkedConversionFunding(
+	v: unknown
+): IFinalConversionFunding & { tx: Transaction } {
+	if (!v || typeof v !== 'object' || Array.isArray(v)) invalid();
+	const f = v as IFinalConversionFunding;
+	if (f.role !== 'giver' && f.role !== 'taker') invalid();
+	const taker = f.role === 'taker';
+	hex(f.wire);
+	if (taker) {
+		hex(f.peerWire);
+		transaction(f.transaction);
+	} else if (f.peerWire !== undefined || f.transaction !== undefined) invalid();
+	const tx = transaction(f.unsigned);
+	const inputs = tx.ins.length;
+	index(f.fundingIndex, tx.outs.length);
+	index(f.sharedIndex, inputs);
+	for (const list of [f.localInputs, f.peerInputs])
+		if (!Array.isArray(list)) invalid();
+	for (const i of [...f.localInputs, ...f.peerInputs]) index(i, inputs);
+	if (
+		!Array.isArray(f.scripts) ||
+		!Array.isArray(f.values) ||
+		f.scripts.length !== inputs ||
+		f.values.length !== inputs
+	)
+		invalid();
+	for (const script of f.scripts) hex(script);
+	for (const value of f.values) decimal(value);
+	hex(f.localNonce, 66);
+	hex(f.peerNonce, 66);
+	hex(f.localTxComplete);
+	hex(f.peerTxComplete);
+	const t = f.terms;
+	if (!t || typeof t !== 'object') invalid();
+	transaction(t.parent);
+	count(t.parentIndex);
+	for (const key of [t.oldLocalKey, t.oldPeerKey, t.newLocalKey, t.newPeerKey])
+		hex(key, 33);
+	const roots = t.conversionRoots;
+	if (
+		!roots ||
+		typeof roots !== 'object' ||
+		(roots.parent === undefined) === (roots.candidate === undefined)
+	)
+		invalid();
+	hex(roots.parent ?? roots.candidate, 32);
+	if (typeof t.localIsSpliceInitiator !== 'boolean') invalid();
+	signedDecimal(t.localDelta);
+	signedDecimal(t.peerDelta);
+	decimal(t.localFeeBudget);
+	decimal(t.dust);
+	count(t.feerate);
+	count(t.locktime);
+	return { ...f, tx };
+}
+
+/**
+ * A release's facts as the funding code reads them (#2151 Step 4c1): the
+ * candidate, its digest the shared input's key-path sighash, the terms and
+ * both shared nonces. Throws "Invalid conversion exits" on a bad shape.
+ */
+export function conversionFundingFacts(funding: IFinalConversionFunding): {
+	c: IFinalSpliceCandidate;
+	terms: IFinalSpliceTerms;
+	localNonce: Buffer;
+	peerNonce: Buffer;
+} {
+	const f = checkedConversionFunding(funding);
+	const t = f.terms;
+	const scripts = f.scripts.map((s) => Buffer.from(s, 'hex'));
+	const values = f.values.map(Number);
+	let digest: Buffer;
+	try {
+		digest = taprootKeySpendSighash(f.tx, f.sharedIndex, scripts, values);
+	} catch {
+		invalid();
+	}
+	const root = (r?: string): Buffer | undefined =>
+		r === undefined ? undefined : Buffer.from(r, 'hex');
+	return {
+		c: {
+			tx: f.tx,
+			fundingIndex: f.fundingIndex,
+			sharedIndex: f.sharedIndex,
+			scripts,
+			values,
+			localInputs: [...f.localInputs],
+			peerInputs: [...f.peerInputs],
+			outputOwners: [false, false],
+			digest
+		},
+		terms: {
+			conversionRoots: {
+				...(t.conversionRoots.parent !== undefined && {
+					parent: root(t.conversionRoots.parent)
+				}),
+				...(t.conversionRoots.candidate !== undefined && {
+					candidate: root(t.conversionRoots.candidate)
+				})
+			},
+			parent: Transaction.fromHex(t.parent),
+			parentIndex: t.parentIndex,
+			oldLocalKey: Buffer.from(t.oldLocalKey, 'hex'),
+			oldPeerKey: Buffer.from(t.oldPeerKey, 'hex'),
+			newLocalKey: Buffer.from(t.newLocalKey, 'hex'),
+			newPeerKey: Buffer.from(t.newPeerKey, 'hex'),
+			localIsSpliceInitiator: t.localIsSpliceInitiator,
+			localDelta: BigInt(t.localDelta),
+			peerDelta: BigInt(t.peerDelta),
+			localFeeBudget: BigInt(t.localFeeBudget),
+			feerate: t.feerate,
+			dust: BigInt(t.dust),
+			locktime: t.locktime
+		},
+		localNonce: Buffer.from(f.localNonce, 'hex'),
+		peerNonce: Buffer.from(f.peerNonce, 'hex')
+	};
 }
 function plainHolder(v: IPlainHolderRecovery): IPlainHolderRecovery {
 	if (
@@ -167,16 +439,26 @@ export function canonicalFinalExitBranch(
 }
 
 /**
- * The scope's conversions, read strictly (#2151 Step 4b): a drop carries
- * only its 32-byte digest, follows its own `conversion-exits`, comes once and
- * never after a release, no release follows a drop, and no other kind
- * appears. Anything else throws "Invalid conversion exits".
+ * The scope's conversions, read strictly (#2151 Steps 4b and 4c1, section
+ * 6.2): per digest, its `conversion-exits`, then optionally its
+ * `funding-reserved`, then either its drop (then optionally
+ * `conversion-told`) or its release (then, at a giver, a
+ * `conversion-funded` and a `conversion-unanswered`, each at most once, in
+ * either order). A release needs its reservation, whose outpoints are
+ * exactly those its `funding.localInputs` name; a funded transaction is the
+ * released candidate. The shapes are checked, not the signatures. Anything
+ * else, and any other kind, throws "Invalid conversion exits".
  */
 export function checkedFinalConversions(
 	events: readonly unknown[]
 ): IFinalConversionState[] {
 	const out: IFinalConversionState[] = [];
 	const byDigest = new Map<string, IFinalConversionState>();
+	const retained = (digest: unknown): IFinalConversionState => {
+		const c = byDigest.get(hex(digest, 32));
+		if (!c) invalid();
+		return c;
+	};
 	for (const e of events) {
 		if (!e || typeof e !== 'object') invalid();
 		const event = e as FinalConversionEvent;
@@ -191,18 +473,72 @@ export function checkedFinalConversions(
 			};
 			out.push(c);
 			byDigest.set(event.digest, c);
+		} else if (event.kind === 'funding-reserved') {
+			keysOf(event, ['kind', 'digest', 'localOutpoints']);
+			const c = retained(event.digest);
+			if (c.reserved || c.released || c.dropped) invalid();
+			c.reserved = outpoints(event.localOutpoints);
 		} else if (event.kind === 'conversion-released') {
-			const c = byDigest.get(event.digest);
-			if (c?.dropped) invalid();
-			if (c) c.released = true;
+			keysOf(event, ['kind', 'digest', 'funding']);
+			const c = retained(event.digest);
+			if (c.released || c.dropped || !c.reserved) invalid();
+			const f = checkedConversionFunding(event.funding);
+			const named = conversionInputOutpoints(f.tx, f.localInputs);
+			if (
+				named.length !== c.reserved.length ||
+				named.some((o, i) => o !== c.reserved![i])
+			)
+				invalid();
+			c.released = true;
+			c.funding = event.funding;
+		} else if (event.kind === 'conversion-funded') {
+			keysOf(event, ['kind', 'digest', 'transaction']);
+			const c = retained(event.digest);
+			if (!c.released || c.funding?.role !== 'giver' || c.funded !== undefined)
+				invalid();
+			if (
+				transaction(event.transaction).getId() !==
+				Transaction.fromHex(c.funding.unsigned).getId()
+			)
+				invalid();
+			c.funded = event.transaction;
+		} else if (event.kind === 'conversion-unanswered') {
+			keysOf(event, ['kind', 'digest']);
+			const c = retained(event.digest);
+			if (!c.released || c.funding?.role !== 'giver' || c.unanswered) invalid();
+			c.unanswered = true;
 		} else if (event.kind === 'conversion-dropped') {
-			if (Object.keys(event).length !== 2) invalid();
-			const c = byDigest.get(hex(event.digest, 32));
-			if (!c || c.dropped || c.released) invalid();
-			c!.dropped = true;
+			const keys = Object.keys(event);
+			if (keys.length === 3) keysOf(event, ['kind', 'digest', 'attempt']);
+			else if (keys.length !== 2) invalid();
+			const c = retained(event.digest);
+			if (c.dropped || c.released) invalid();
+			if (keys.length === 3) c.dropAttempt = hex(event.attempt, 32);
+			c.dropped = true;
+		} else if (event.kind === 'conversion-told') {
+			keysOf(event, ['kind', 'digest']);
+			const c = retained(event.digest);
+			if (!c.dropped || c.told) invalid();
+			c.told = true;
 		} else invalid();
 	}
 	return out;
+}
+
+/** A released candidate's view for the released entries (section 6.3). */
+export function releasedFinalConversion(
+	c: IFinalConversionState
+): IReleasedFinalConversion {
+	const funding = JSON.parse(
+		JSON.stringify(c.funding)
+	) as IFinalConversionFunding;
+	return {
+		digest: c.digest,
+		candidate: Transaction.fromHex(funding.unsigned).getId(),
+		funding,
+		...(c.funded !== undefined && { funded: c.funded }),
+		...(c.unanswered && { unanswered: true })
+	};
 }
 
 /** The canonical form of a `conversion-exits` input. */

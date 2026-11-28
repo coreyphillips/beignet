@@ -118,7 +118,8 @@ export const ASSET_CONVERSION_LAYOUT_TEXTS = {
 	first: 'Asset conversion first commitment does not add up',
 	units: 'Asset conversion units differ from its terms',
 	credit: 'Asset conversion credits an output its owner did not add',
-	describe: 'Asset conversion host could not describe the layout'
+	describe: 'Asset conversion host could not describe the layout',
+	giverInput: 'Asset conversion layout has no input from the quote giver'
 } as const;
 const T = ASSET_CONVERSION_LAYOUT_TEXTS;
 
@@ -142,7 +143,8 @@ const owner = (serialId: bigint): 0 | 1 => (serialId & 1n ? 1 : 0);
 
 /**
  * The engine's checks of a conversion layout (contract section 4, checks 1
- * to 8 and 10 to 13), in their order. Throws the first failure's text.
+ * to 8 and 10 to 13, and since #2151 Step 4c1 check 14), in their order.
+ * Throws the first failure's text.
  */
 export function checkConversionLayout(
 	layout: IAssetConversionLayout,
@@ -470,6 +472,20 @@ export function checkConversionLayout(
 		});
 		if (carrier) fail(carrier);
 	}
+
+	// 14. The quote giver contributes a wallet input (#2151 Step 4c1): even
+	// serials are the initiator's, so the giver's parity is the initiator's
+	// when the giver holds the initiator's opening role. The shared input
+	// does not count.
+	const giverParity: 0 | 1 =
+		(t.giver === 'opener') === (x.isInitiator === x.isOpener) ? 0 : 1;
+	if (
+		!l.inputs.some(
+			(input) =>
+				input.isShared !== true && owner(input.serialId) === giverParity
+		)
+	)
+		fail(T.giverInput);
 }
 
 /**

@@ -71,7 +71,8 @@ import {
 	refuseRepair,
 	retainedAt,
 	toPhase,
-	walletDb
+	walletDb,
+	endedKinds
 } from './helpers/conversion-signing';
 import {
 	clean,
@@ -519,7 +520,7 @@ describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, s
 			await p.settle();
 			expect(
 				conversionKinds(p.stores[A], p.id).slice(base.conversions[A])
-			).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+			).to.deep.equal(endedKinds(p, A));
 			expect(
 				attemptEvents(p.stores[A], p.id)
 					.slice(base.attempts[A])
@@ -553,7 +554,7 @@ describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, s
 				).to.deep.equal([]);
 				expect(
 					conversionKinds(p.stores[0], p.id).slice(base.conversions[0])
-				).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+				).to.deep.equal(endedKinds(p, 0));
 				await start.done;
 			} finally {
 				clock.restore();
@@ -775,7 +776,7 @@ describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, s
 			expect(
 				conversionKinds(store, p.id).slice(base.conversions[A]),
 				'dropped'
-			).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+			).to.deep.equal(endedKinds(p, A));
 			expect(
 				pendingConversionsOf(store, p.id),
 				'nothing pending'

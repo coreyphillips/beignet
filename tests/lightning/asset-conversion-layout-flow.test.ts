@@ -5,6 +5,7 @@
  * floor of sections 2 to 4 and amendment v2.1.
  */
 import { expect } from 'chai';
+import { conversionKinds } from './helpers/conversion-signing';
 import { createHash } from 'crypto';
 import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
@@ -236,6 +237,14 @@ describe('Asset conversion to the fence after layout_ack (#2151 step 3b, section
 				const parent = p.stores.map((st) => st.loadFinalChannelType(p.id));
 				const info = p.managers.map((m) => m.finalOpeningInfo(p.channelId)[0]);
 				const mark = p.link.delivered.length;
+				const kindsBefore = p.stores.map(
+					(st) => conversionKinds(st, p.id).length
+				);
+				// The default terms' giver is the opener (storeTerms); since #2151
+				// Step 4c1 it ends at its declined funding and sends the first
+				// tx_abort, which the taker echoes.
+				const giver = p.opener;
+				const taker = (1 - giver) as 0 | 1;
 				const start = await run(p, I);
 				expect(start.error, 'start').to.equal(undefined);
 
@@ -261,7 +270,7 @@ describe('Asset conversion to the fence after layout_ack (#2151 step 3b, section
 					`${A}:asset_splice:0`,
 					`${I}:asset_splice:0`
 				];
-				const tail = [`${I}:TX_ABORT`, `${A}:TX_ABORT`];
+				const tail = [`${giver}:TX_ABORT`, `${taker}:TX_ABORT`];
 				const orders = [
 					[...head, `${I}:asset_splice:4`, `${A}:asset_splice:4`, ...tail],
 					[...head, `${A}:asset_splice:4`, `${I}:asset_splice:4`, ...tail]
@@ -293,9 +302,9 @@ describe('Asset conversion to the fence after layout_ack (#2151 step 3b, section
 						0, 0, 0
 					]);
 				}
-				expect(abortText(find(I, 'TX_ABORT'))).to.equal(FENCE);
-				expect(find(A, 'TX_ABORT').payload).to.deep.equal(
-					find(I, 'TX_ABORT').payload
+				expect(abortText(find(giver, 'TX_ABORT'))).to.equal(FENCE);
+				expect(find(taker, 'TX_ABORT').payload).to.deep.equal(
+					find(giver, 'TX_ABORT').payload
 				);
 
 				// The host calls, in section 3's order.
@@ -399,8 +408,20 @@ describe('Asset conversion to the fence after layout_ack (#2151 step 3b, section
 					expect(allocatedKeyIndex(p.stores[i])).to.equal(keys[i] + 1);
 					// Step 4b: and its conversion-exits and conversion-dropped rows
 					// in the conversion scope.
+					// Step 4c1 (v2.4): the giver's funding-reserved before its drop,
+					// and each side's conversion-told once its host answered.
+					const ended = [
+						'conversion-exits',
+						...(i === giver ? ['funding-reserved'] : []),
+						'conversion-dropped',
+						'conversion-told'
+					];
+					expect(
+						conversionKinds(p.stores[i], p.id).slice(kindsBefore[i]),
+						'side ' + i + (i === giver ? ' (giver)' : ' (taker)')
+					).to.deep.equal(ended);
 					const changed = changedRows(rows[i], tableRows(p.stores[i]));
-					expect(changed, changed.join('\n')).to.have.length(6);
+					expect(changed, changed.join('\n')).to.have.length(4 + ended.length);
 					expect(
 						[
 							changed.filter((r) =>
@@ -422,7 +443,7 @@ describe('Asset conversion to the fence after layout_ack (#2151 step 3b, section
 							).length
 						],
 						changed.join('\n')
-					).to.deep.equal([2, 2, 2]);
+					).to.deep.equal([2, 2, ended.length]);
 				}
 				expect(p.errors).to.deep.equal([[], []]);
 				expect(p.unexpected).to.deep.equal([]);
@@ -1640,7 +1661,13 @@ describe('Copies of what the host is given and gives back (#2151 step 3b, v2.4 i
 			expect(attempt, c.name).to.not.equal(undefined);
 			expect(JSON.parse(JSON.stringify(rest)), c.name).to.deep.equal(given);
 		}
-		expect(later.map((c) => c.name)).to.deep.equal(LATER);
+		// Since #2151 Step 4c1 the giver (the default terms' opener) asks its
+		// host to sign its funding before it is told the end.
+		expect(later.map((c) => c.name)).to.deep.equal(
+			p.opener === 0
+				? [...LATER.slice(0, -1), 'signConversionFunding', 'abandonConversion']
+				: LATER
+		);
 		expect(abandoned(p, 0)).to.deep.equal([FENCE]);
 		expect(abandoned(p, 1)).to.deep.equal([FENCE]);
 	});

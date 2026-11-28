@@ -30,6 +30,22 @@ interface NonceEvent {
 }
 const hex = (s: Buffer) => s.toString('hex');
 const wireHash = (txid: string) => Buffer.from(txid, 'hex').reverse();
+
+/**
+ * The txid the asset reconnect validator compares a peer's
+ * next_funding_txid with: the last `construction-start` ever written, in
+ * wire order (#2151 Step 4c1, section 11.2), or none.
+ */
+export function assetSpliceReconnectStartTxid(
+	store: SqliteStorage,
+	id: string
+): Buffer | undefined {
+	const start = store
+		.readAssetSpliceJournal<AssetSpliceConstructionEvent>(id)
+		.records.filter((r) => r.kind === 'construction-start')
+		.at(-1) as { txid: string } | undefined;
+	return start ? wireHash(start.txid) : undefined;
+}
 function previous(
 	store: SqliteStorage,
 	id: string,
