@@ -1299,7 +1299,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				(peer, id, reason) => {
 					const storage = config.finalOpening!.storage;
-					if (storage.loadFinalFundingTransaction(id.toString('hex'))) {
+					if (
+						// A released conversion refuses every close (#2151 Step 4c1, 10.3).
+						!this.assetConversion?.refusesClose(id.toString('hex')) &&
+						storage.loadFinalFundingTransaction(id.toString('hex'))
+					) {
 						const hex = id.toString('hex');
 						const exit = storage.requestFinalOpeningExit(
 							hex,
@@ -1389,6 +1393,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						disconnect: (peer) => this.peerManager?.recyclePeer(peer, 1000),
 						close: (id) => {
 							if (this.finalObservedClose.has(id)) return;
+							if (this.assetConversion?.refusesClose(id)) return;
 							const storage = config.finalOpening!.storage;
 							const session = storage.loadFinalOpeningSession(id)!;
 							const exit = storage.requestFinalOpeningExit(
@@ -1537,9 +1542,27 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				feerateEstimate: config.conversionFeerateEstimate
 					? (): Promise<number | null | undefined> =>
 							config.conversionFeerateEstimate!()
-					: undefined
+					: undefined,
+				// #2151 Step 4c1 (7.1): the funding step and the released entries.
+				verifyInput: config.verifyRemoteFundingInput
+					? (input) => config.verifyRemoteFundingInput!(input)
+					: undefined,
+				broadcast: (raw): void => {
+					this.emit('broadcast:tx', raw);
+				},
+				watch: (id, ref): void => this.watchFinalSplice(id, ref),
+				refuse: (peer, id, text): void =>
+					this.refuseReleasedPeer(peer, id, text)
 			}
 		);
+		// The conversion's reconnect hooks (#2151 Step 4c1, section 11).
+		const conversion = this.assetConversion;
+		this.finalTransport?.setConversionReconnect({
+			fields: (id, peer) => conversion.reconnectFields(id, peer),
+			reconnect: (id, peer, payload, known) =>
+				conversion.reconnect(id, peer, payload, known),
+			established: (id, peer) => conversion.reconnectEstablished(id, peer)
+		});
 		// The startup sweep (#2151 Step 4a, section 4.5): every attempt record
 		// an earlier process left open is withdrawn here, before anything can
 		// dial or accept a peer. It never throws.
@@ -1554,6 +1577,37 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private conversionQuiet(id: string): boolean {
 		return !!this.assetConversion?.quiet(id);
+	}
+
+	/**
+	 * A released conversion's peer sent an update (#2151 Step 4c1, 10.2): a
+	 * warning when the channel id can carry one, then a disconnect, so the
+	 * next connection starts again from channel_reestablish.
+	 */
+	private refuseReleasedPeer(peer: string, id: string, text: string): void {
+		const channelId = Buffer.from(id, 'hex');
+		if (canScopeWireError(channelId))
+			this.sendMessage(
+				peer,
+				MessageType.WARNING,
+				encodeErrorMessage({ channelId, data: clampWireErrorData(text) })
+			);
+		this.disconnectPeerForViolation(peer, text, true);
+	}
+
+	/**
+	 * Whether `spendingTx`, spending the channel's live funding, is a released
+	 * asset conversion candidate (#2151 Step 4c1, 7.3): the parent's watch
+	 * then reads it as the successor, not a close. A giver without
+	 * `conversion-funded` records it once. Contained: never throws.
+	 * @internal
+	 */
+	observeConversionSpend(
+		idHex: string,
+		spendingTx: bitcoin.Transaction,
+		_height: number
+	): boolean {
+		return !!this.assetConversion?.releasedSpend(idHex, spendingTx, true);
 	}
 
 	private deliverFinalUpdate(
@@ -3632,6 +3686,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
 		if (!channel && this.finalUpdateStatus(idHex)) {
+			const refused = this.assetConversion?.refusesClose(idHex);
+			if (refused) return { ok: false, actions: [], error: refused };
 			try {
 				if (!this.finalTransport)
 					throw new Error('Final transport unavailable');
@@ -4522,10 +4578,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 
 	handleAssetOpenFrame(peer: string, subtype: number, raw: Buffer): void {
 		if (subtype === BeignetCustomSubtype.ASSET_UPDATE) {
-			this.assetConversion?.observeAssetUpdate(peer, raw);
+			if (this.assetConversion?.observeAssetUpdate(peer, raw)) return;
 			this.assetUpdates?.custom(peer, raw);
 			return;
 		}
+		// A released conversion's own frames are dropped (#2151 Step 4c1, 8.2).
+		if (
+			(subtype === BeignetCustomSubtype.ASSET_SPLICE ||
+				subtype === BeignetCustomSubtype.ASSET_SPLICE_CONSENT) &&
+			this.assetConversion?.dropsFrame(peer, subtype, raw)
+		)
+			return;
 		// The conversion phases (#2151) of subtype 98: terms and replies, and
 		// a layout, layout_ack or signing frame (Step 4b) under a live
 		// conversion's own attempt.
@@ -4783,6 +4846,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		const finalSession = storage?.loadFinalOpeningSession(idHex);
 		if (storage && finalSession) {
+			// A released conversion refuses the close until 4c2 (#2151 Step 4c1).
+			const refused = this.assetConversion?.refusesClose(idHex);
+			if (refused) return { ok: false, actions: [], error: refused };
 			let exit: Buffer;
 			try {
 				exit = storage.requestFinalOpeningExit(
@@ -5000,6 +5066,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					bitcoin.Transaction.fromHex(r.funding.fundingTxHex).getId() ===
 					spendingTx.getId()
 			)
+		)
+			return [];
+		// A released conversion candidate spending its parent is its
+		// successor, not a close (#2151 Step 4c1, 7.3).
+		if (
+			runtime &&
+			this.assetConversion?.releasedSpend(channelIdHex, spendingTx, false)
 		)
 			return [];
 		if (runtime?.storage.canOpenDualFundedAssets) {
@@ -5910,8 +5983,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	handleMessage(peerPubkey: string, type: number, payload: Buffer): void {
 		try {
-			// A peer update in a conversion's quiet window aborts it, then goes on.
-			this.assetConversion?.observe(peerPubkey, type, payload);
+			// A peer update in a conversion's quiet window aborts it, then goes
+			// on; a released conversion's peer is refused or dropped (#2151 Step
+			// 4c1, 10.2).
+			if (this.assetConversion?.observe(peerPubkey, type, payload)) return;
 			if (
 				this.assetUpdates?.collect(peerPubkey, type, payload) ||
 				this.finalTransport?.collectCommitmentBatch(peerPubkey, type, payload)
@@ -10769,6 +10844,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 
 	restoreFinalOpeningBroadcasts(): void {
 		this.restoreAssetSpliceWatches();
+		// Released conversion candidates (#2151 Step 4c1, 8.3): the watch, and
+		// the rebroadcast of a funded one.
+		this.assetConversion?.restoreReleased();
 		for (const {
 			candidate,
 			session,

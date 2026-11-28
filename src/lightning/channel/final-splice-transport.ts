@@ -408,18 +408,35 @@ export class FinalSpliceTransport {
 		}
 		return fields;
 	}
+	/**
+	 * The txid `validateReconnect` compares a peer's next_funding_txid with:
+	 * the latest attempt's candidate, else our commitment_signed's funding
+	 * txid, else the session's agreed one (#2151 Step 4c1, V2-S5).
+	 */
+	reconnectTxid(id: string): Buffer | undefined {
+		const a = this.latest(id);
+		if (!a) return undefined;
+		const ours = lastSpliceWire(a, true, M.COMMITMENT_SIGNED);
+		return (
+			(a.candidate
+				? Transaction.fromHex(a.candidate.funding.fundingTxHex).getHash()
+				: ours
+				? decodeCommitmentSignedMessage(Buffer.from(ours.payload, 'hex'))
+						.fundingTxid
+				: this.session(id).agreedFundingTxid()) ?? undefined
+		);
+	}
+	/** Whether the latest attempt is aborted, so every next_funding_txid is refused (V2-S5). */
+	latestAborted(id: string): boolean {
+		const a = this.latest(id);
+		return !!a && a.aborted !== undefined;
+	}
 	validateReconnect(id: string, msg: IChannelReestablishMessage): void {
 		if (!msg.nextFundingTxid) return;
 		const a = this.latest(id);
 		if (!a || a.aborted !== undefined)
 			throw new Error('Peer retained an unknown splice candidate');
-		const ours = lastSpliceWire(a, true, M.COMMITMENT_SIGNED);
-		const txid = a.candidate
-			? Transaction.fromHex(a.candidate.funding.fundingTxHex).getHash()
-			: ours
-			? decodeCommitmentSignedMessage(Buffer.from(ours.payload, 'hex'))
-					.fundingTxid
-			: this.session(id).agreedFundingTxid();
+		const txid = this.reconnectTxid(id);
 		if (
 			!txid?.equals(msg.nextFundingTxid) ||
 			(msg.nextFundingRetransmitFlags ?? 0) > 1
