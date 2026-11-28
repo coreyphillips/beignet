@@ -38,13 +38,18 @@ export const CONVERSION_SIGNING_MEMBERS = [
 	'retainConversionExits'
 ] as const;
 
+/** The funding member of #2151 Step 4c1 (contract section 4). */
+export const CONVERSION_FUNDING_MEMBERS = ['signConversionFunding'] as const;
+
 /**
- * The nine conversion members of a host, which completeAssetConversionHost
- * requires beside its version and margin since Step 4b (contract 9.5).
+ * The ten conversion members of a host, which completeAssetConversionHost
+ * requires beside its version and margin since Step 4c1 (contract section
+ * 4; nine since Step 4b, contract 9.5).
  */
 export const CONVERSION_HOST_MEMBERS = [
 	...CONVERSION_3B_MEMBERS,
-	...CONVERSION_SIGNING_MEMBERS
+	...CONVERSION_SIGNING_MEMBERS,
+	...CONVERSION_FUNDING_MEMBERS
 ] as const;
 
 /** Every key of the conversion surface: the six members, the version and the margin. */

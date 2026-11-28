@@ -30,6 +30,8 @@ import {
 	customPayload,
 	FENCE,
 	frameOf,
+	giverSideOf,
+	stubSignFunding,
 	never,
 	parseFrame,
 	rawFrame,
@@ -402,6 +404,8 @@ export function defaultSigning(p: IConversionPair): void {
 		h.verifyExits = (ctx, views): unknown => stubExitEvidence(h, ctx, views);
 		h.retainExits = (ctx, views, exact): unknown =>
 			stubExitReceipt(h, ctx, views, exact);
+		// #2151 Step 4c1: back to the pair's fundingSigner mode.
+		h.signFunding = stubSignFunding(h);
 	}
 }
 
@@ -472,6 +476,10 @@ export interface IAtPhase {
  * - P6: both candidate commitment_signed messages wait on the link;
  * - P7a: both retainConversionExits calls wait;
  * - P7b: the initiator's fence waits on the link (the acceptor is secured).
+ *   Since #2151 Step 4c1 the fence is the giver's declined funding (15.6),
+ *   so P7b holds the giver's tx_abort: the giver is `aborting` and the
+ *   taker `secured`, which is the 4b states when the initiator gives (the
+ *   default terms' opener, side `I` in every 4b call).
  * Then the test checks that both attempts are in the phase's states.
  */
 export async function toPhase(
@@ -511,7 +519,9 @@ export async function toPhase(
 	if (phase === 'P4') p.link.hold((m) => m.from === A && isConstruction(m));
 	if (phase === 'P5') p.link.hold('asset_splice:3');
 	if (phase === 'P6') p.link.hold('COMMITMENT_SIGNED');
-	if (phase === 'P7b') p.link.hold({ from: I, name: 'TX_ABORT' });
+	// The default terms' giver is the opener (storeTerms).
+	const G = p.opener;
+	if (phase === 'P7b') p.link.hold({ from: G, name: 'TX_ABORT' });
 	agreeOnTerms(p);
 	const start = track(
 		startConversion(p.managers[I], p.channelId, { reference })
@@ -523,7 +533,11 @@ export async function toPhase(
 			return a && !a.ended ? a.state : 'ended';
 		}),
 		'reached ' + phase + ' (initiator, acceptor)'
-	).to.deep.equal(PHASE_STATES[phase]);
+	).to.deep.equal(
+		phase === 'P7b' && G !== I
+			? [PHASE_STATES.P7b[1], PHASE_STATES.P7b[0]]
+			: PHASE_STATES[phase]
+	);
 	return {
 		I,
 		A,
@@ -557,6 +571,12 @@ export const retainedAt = (phase: Phase): boolean => phase === 'P7b';
  * scope reads `conversion-exits` then `conversion-dropped` when it retained
  * and nothing otherwise, the drop is on disk before the withdrawal, quiet
  * reads false and the host was told once.
+ *
+ * Since #2151 Step 4c1 (sections 3, 6.1 and 12): a retained giver reached
+ * its funding step, so `funding-reserved` sits between its exits and its
+ * drop (written before its host was asked to sign); and a side whose host
+ * answered abandonConversion appends `conversion-told` after the
+ * withdrawal (Z1). Both are read from the host log, not from the scope.
  */
 export function expectEnded(
 	p: IConversionPair,
@@ -574,25 +594,47 @@ export function expectEnded(
 		'conversion-attempt',
 		'conversion-withdrawn'
 	]);
+	const reserved =
+		retained &&
+		giverSideOf(p.hostLog) === i &&
+		p.hosts[i].calls('signConversionFunding').length > 0;
+	const lastTell = p.hosts[i].calls('abandonConversion').at(-1);
+	const told = retained && !!lastTell?.settled && !lastTell.failed;
 	expect(
 		conversionKinds(store, p.id).slice(base.conversions[i]),
 		'side ' + i + ' conversion scope'
-	).to.deep.equal(retained ? ['conversion-exits', 'conversion-dropped'] : []);
+	).to.deep.equal(
+		retained
+			? [
+					'conversion-exits',
+					...(reserved ? ['funding-reserved'] : []),
+					'conversion-dropped',
+					...(told ? ['conversion-told'] : [])
+			  ]
+			: []
+	);
 	const scopes = lifecycleScopes(store, p.id, base.rowid[i]).filter(
 		(s) => s === 'conversion' || s === 'conversion-attempt'
 	);
 	expect(scopes, 'side ' + i + ' row order').to.deep.equal(
 		retained
-			? ['conversion-attempt', 'conversion', 'conversion', 'conversion-attempt']
+			? [
+					'conversion-attempt',
+					'conversion',
+					...(reserved ? ['conversion'] : []),
+					'conversion',
+					'conversion-attempt',
+					...(told ? ['conversion'] : [])
+			  ]
 			: ['conversion-attempt', 'conversion-attempt']
 	);
 	expect(conversionQuiet(p.managers[i], p.id), 'side ' + i + ' quiet').to.equal(
 		false
 	);
-	const told = abandoned(p, i);
-	expect(told, 'side ' + i + ' abandon once').to.have.length(abandons);
+	const toldTexts = abandoned(p, i);
+	expect(toldTexts, 'side ' + i + ' abandon once').to.have.length(abandons);
 	if (reason !== undefined)
-		expect(told[0], 'side ' + i + ' reason').to.equal(reason);
+		expect(toldTexts[0], 'side ' + i + ' reason').to.equal(reason);
 }
 
 /** Row marks before an attempt. */
