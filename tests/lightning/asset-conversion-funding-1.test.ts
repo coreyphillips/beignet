@@ -596,6 +596,9 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 			await startFunding(p, 0);
 			await drive(p, clock, 60_000, 1000);
 			expect(kindsOf(p, G)).to.include('conversion-released');
+			// The hold rule is not `once`: clear it, or the released packet is
+			// held again on its way out.
+			p.link.clearRules();
 			p.link.release();
 			await drive(p, clock, 16_000, 100);
 			expect(kindsOf(p, K)).to.deep.equal(TAKER_DONE);
@@ -611,8 +614,23 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 			p.link.hold({ from: G, name: 'TX_SIGNATURES' });
 			await startFunding(p, 0);
 			await drive(p, clock, 70_000, 1000);
+			// The hold rule is not `once`: clear it, or the released packet is
+			// held again on its way out.
+			p.link.clearRules();
 			p.link.release();
 			await drive(p, clock, 16_000, 100);
+			// The taker got the packet and began its own step (its host was
+			// asked), so the deadline, not a missing packet, ended it.
+			expect(
+				p.link.delivered.filter(
+					(m) => m.from === G && m.name === 'TX_SIGNATURES'
+				),
+				'the giver packet reached the taker'
+			).to.have.length(1);
+			expect(
+				p.hosts[K].calls('signConversionFunding'),
+				'taker host asked'
+			).to.have.length(1);
 			expect(abortsFrom(p, K)[0]).to.equal(R.timedOut);
 			expect(kindsOf(p, K)).to.not.include('conversion-released');
 			expect(txSignaturesFrom(p, K)).to.deep.equal([]);

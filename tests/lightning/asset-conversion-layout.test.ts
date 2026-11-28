@@ -1449,8 +1449,10 @@ describe('The asset conversion layout digest (#2151 step 3b, section 4)', () => 
 	const PINS: Record<Direction, string> = {
 		'to-asset':
 			'1d74c2b65b51eac70a75319834dbb76d215ab1eb237eefdff4bf715c9493ce9a',
+		// Since #2151 Step 4c1 the to-plain sample carries the giver's coin
+		// and change (layout check 14), so its digest moved.
 		'to-plain':
-			'ce2d858e172327b335dc324e6cc2ff56392a83d1940a299a987337302ae95595'
+			'1c274b34c131df99084fbe8f8ea7a2325fce39c76128eb87d9b2859e49761db5'
 	};
 
 	for (const direction of BOTH) {

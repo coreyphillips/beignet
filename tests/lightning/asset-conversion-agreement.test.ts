@@ -10,6 +10,7 @@ import { MessageType } from '../../src/lightning/message/types';
 import type { IAssetConversionTerms } from '../../src/lightning/channel';
 import { scratch } from './helpers/channel-type-pairs';
 import { conversionTerms } from './helpers/conversion-modules';
+import { conversionKinds } from './helpers/conversion-signing';
 import { GRAMMAR_CASES } from './helpers/conversion-terms-sample';
 import {
 	abandoned,
@@ -90,6 +91,9 @@ describe('Asset conversion agreement to the fence (#2151 step 3a, test 5)', func
 				const info = p.managers.map((m) => m.finalOpeningInfo(p.channelId)[0]);
 				const mark = p.link.delivered.length,
 					log = p.hostLog.length;
+				const kindsBefore = p.stores.map(
+					(st) => conversionKinds(st, p.id).length
+				);
 				const start = track(
 					startConversion(p.managers[I], p.channelId, { reference })
 				);
@@ -121,7 +125,12 @@ describe('Asset conversion agreement to the fence (#2151 step 3a, test 5)', func
 					`${A}:asset_splice:0`,
 					`${I}:asset_splice:0`
 				];
-				const tail = [`${I}:TX_ABORT`, `${A}:TX_ABORT`];
+				// Since #2151 Step 4c1 the giver ends at its declined funding, so
+				// the giver sends the first tx_abort and the taker echoes it.
+				const G: 0 | 1 =
+					giver === 'opener' ? p.opener : ((1 - p.opener) as 0 | 1);
+				const K = (1 - G) as 0 | 1;
+				const tail = [`${G}:TX_ABORT`, `${K}:TX_ABORT`];
 				expect(
 					[
 						[...head, `${I}:asset_splice:4`, `${A}:asset_splice:4`, ...tail],
@@ -231,8 +240,20 @@ describe('Asset conversion agreement to the fence (#2151 step 3a, test 5)', func
 					expect(allocatedKeyIndex(p.stores[i])).to.equal(keys[i] + 1);
 					// Step 4b: and its conversion-exits and conversion-dropped rows
 					// in the conversion scope.
+					// Step 4c1 (v2.4): the giver's funding-reserved before its drop,
+					// and each side's conversion-told once its host answered.
+					const ended = [
+						'conversion-exits',
+						...(i === G ? ['funding-reserved'] : []),
+						'conversion-dropped',
+						'conversion-told'
+					];
+					expect(
+						conversionKinds(p.stores[i], p.id).slice(kindsBefore[i]),
+						'side ' + i + (i === G ? ' (giver)' : ' (taker)')
+					).to.deep.equal(ended);
 					const changed = changedRows(rows[i], tableRows(p.stores[i]));
-					expect(changed, changed.join('\n')).to.have.length(6);
+					expect(changed, changed.join('\n')).to.have.length(4 + ended.length);
 					expect(
 						[
 							changed.filter((r) =>
@@ -254,7 +275,7 @@ describe('Asset conversion agreement to the fence (#2151 step 3a, test 5)', func
 							).length
 						],
 						changed.join('\n')
-					).to.deep.equal([2, 2, 2]);
+					).to.deep.equal([2, 2, ended.length]);
 				}
 				expect(p.errors).to.deep.equal([[], []]);
 				await updateRound(p);

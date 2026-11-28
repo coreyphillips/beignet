@@ -64,6 +64,7 @@ import {
 	type IConversionPair,
 	type IWireMessage
 } from './helpers/conversion-managers';
+import { conversionKinds } from './helpers/conversion-signing';
 
 const REF = Buffer.alloc(8, 0x4b);
 /** ASSET_CONVERSION_TEXTS.held. */
@@ -406,11 +407,20 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 							.get(p.id) as { n: number }
 					).n;
 				const conversionBase = [conversionRows(0), conversionRows(1)];
-				const dropped: Record<string, number> = {};
+				// Since #2151 Step 4c1 the giver (the default terms' opener) ends
+				// at its declined funding: its funding-reserved is on disk before
+				// its drop, and both before its tx_abort; the taker's echo follows
+				// its exits and drop. Each side's told row comes after its
+				// withdrawal (v2.4), so after its tx_abort.
+				const G = p.opener;
+				const K = (1 - G) as 0 | 1;
+				const dropped: Record<string, string[]> = {};
 				p.link.taps.push((m: IWireMessage) => {
 					if (m.name === 'TX_ABORT')
-						dropped[m.from + ':' + m.name] =
-							conversionRows(m.from) - conversionBase[m.from];
+						dropped[m.from + ':' + m.name] = conversionKinds(
+							p.stores[m.from],
+							p.id
+						).slice(conversionBase[m.from]);
 				});
 				const start = await run(p, I);
 				expect(start.error, 'start').to.equal(undefined);
@@ -419,8 +429,12 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 					dropped,
 					'conversion-exits and conversion-dropped before each tx_abort'
 				).to.deep.equal({
-					[`${I}:TX_ABORT`]: 2,
-					[`${A}:TX_ABORT`]: 2
+					[`${G}:TX_ABORT`]: [
+						'conversion-exits',
+						'funding-reserved',
+						'conversion-dropped'
+					],
+					[`${K}:TX_ABORT`]: ['conversion-exits', 'conversion-dropped']
 				});
 				expect(at, 'rows when each frame left').to.deep.equal({
 					[`${I}:asset_splice:4`]: [1],
@@ -710,6 +724,12 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 	describe('Two consecutive attempts with identical terms (test 4, M4 and A1)', () => {
 		it('records both in order, attempt, withdrawal, attempt, withdrawal, and quiet ends after each, both reaching the 4b fence on one connection (W1)', async () => {
 			const p = await shared('plain');
+			const endedOf = (i: 0 | 1): string[] => [
+				'conversion-exits',
+				...(i === p.opener ? ['funding-reserved'] : []),
+				'conversion-dropped',
+				'conversion-told'
+			];
 			const base = rowsOf(p);
 			const conversions = p.stores.map(
 				(st) =>
@@ -753,7 +773,15 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 							.get(p.id) as { n: number }
 					).n - conversions[i],
 					'side ' + i + ' exits and drop of each attempt'
-				).to.equal(4);
+				).to.equal(2 * endedOf(i).length);
+			// Since #2151 Step 4c1 (v2.4), by kind: each attempt writes the
+			// giver's (the opener's) funding-reserved before its drop and a told
+			// row at each side once its host answered.
+			for (const i of [0, 1] as const)
+				expect(
+					conversionKinds(p.stores[i], p.id).slice(conversions[i]),
+					'side ' + i + ' rows of both attempts'
+				).to.deep.equal([...endedOf(i), ...endedOf(i)]);
 			for (const i of [0, 1] as const) {
 				const events = eventsSince(p, i, base[i]);
 				expect(events.map((e) => e.kind)).to.deep.equal([
@@ -1392,11 +1420,22 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 					expect(attemptRowCount(store, p.id) - base[i], 'side ' + i).to.equal(
 						2
 					);
-					// Step 4b (V11): a delta from the test's own base, of 2 rows:
-					// conversion-exits and conversion-dropped.
+					// Step 4b (V11): a delta from the test's own base: conversion-exits
+					// and conversion-dropped, and since Step 4c1 (v2.4) the giver's
+					// (the opener's) funding-reserved and each side's told row.
+					const ended = [
+						'conversion-exits',
+						...(i === p.opener ? ['funding-reserved'] : []),
+						'conversion-dropped',
+						'conversion-told'
+					];
+					expect(
+						conversionKinds(store, p.id).slice(-ended.length),
+						'side ' + i + ' rows by kind'
+					).to.deep.equal(ended);
 					expect(
 						finalBranchReaders(store)!.finalBranchRows(p.id) - branchBase[i]
-					).to.equal(2);
+					).to.equal(ended.length);
 					// Step 4b (7.4): with the wallet's journal key and identity.
 					const keyed = store as unknown as {
 						encryptionKey?: Buffer;

@@ -22,7 +22,11 @@ import {
 	txAbort,
 	type IConversionPair
 } from './helpers/conversion-managers';
-import { abortsFrom, conversionRowCount } from './helpers/conversion-signing';
+import {
+	abortsFrom,
+	conversionRowCount,
+	lastRowid
+} from './helpers/conversion-signing';
 import {
 	BEIGNET_CUSTOM_MESSAGE_TYPE,
 	BeignetCustomSubtype,
@@ -321,6 +325,12 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			const fee = p.managers[p.opener].updateChannelFee(p.channelId, 777);
 			expect(fee.ok, 'payment ' + i).to.equal(false);
 			expect(fee.error).to.equal(R.held);
+			const before = [
+				attemptRowCount(p.stores[i], p.id),
+				conversionRowCount(p.stores[i], p.id),
+				lastRowid(p.stores[i])
+			];
+			const errors = p.errors[i].length;
 			const again = track(
 				startConversion(p.managers[i], p.channelId, {
 					reference: Buffer.alloc(8, 0x61)
@@ -329,6 +339,22 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			await p.settle();
 			await again.done;
 			expect(again.error, 'new conversion ' + i).to.equal(R.otherAttempt);
+			// 10.1 item 1: the released channel itself refuses the start, so
+			// the orphan rule never runs: no withdrawal is tried (no row, and
+			// no "withdrawal could not be recorded" report) and no host is told.
+			expect(
+				[
+					attemptRowCount(p.stores[i], p.id),
+					conversionRowCount(p.stores[i], p.id),
+					lastRowid(p.stores[i])
+				],
+				'the refusal writes nothing ' + i
+			).to.deep.equal(before);
+			expect(
+				p.errors[i].slice(errors),
+				'the refusal reports nothing ' + i
+			).to.deep.equal([]);
+			expect(abandoned(p, i).length, 'still no host told ' + i).to.equal(told);
 			const b = broadcastsOf(p, i, txid).length;
 			const w = watchesOf(p, i, txid);
 			p.managers[i].restoreFinalOpeningBroadcasts();

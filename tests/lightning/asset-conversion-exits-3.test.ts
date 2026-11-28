@@ -172,14 +172,19 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					...endedKinds(p, i),
 					...endedKinds(p, i)
 				]);
-				expect(events[2].digest, 'a new digest').to.not.equal(events[0].digest);
-				expect(events[1].digest).to.equal(events[0].digest);
-				expect(events[3].digest).to.equal(events[2].digest);
+				// The second attempt's rows start after the first attempt's: one
+				// digest per attempt, and a new one for the second.
+				const n = endedKinds(p, i).length;
+				const first = events.slice(0, n).map((e) => e.digest);
+				const second = events.slice(n).map((e) => e.digest);
+				expect(new Set(first).size, 'one digest in the first').to.equal(1);
+				expect(new Set(second).size, 'one digest in the second').to.equal(1);
+				expect(second[0], 'a new digest').to.not.equal(first[0]);
 			}
 		});
 
 		for (const key of ['plain', 'asset1'] as const)
-			it(`A19. builds the same claims for the peer's current and a revoked parent commitment after a drop, and counts 2 branch rows (${LABEL[key]})`, async () => {
+			it(`A19. builds the same claims for the peer's current and a revoked parent commitment after a drop, and counts its branch rows by kind (${LABEL[key]})`, async () => {
 				const p = await fresh(KIND[key], key === 'asset1' ? { rounds: 1 } : {});
 				const store = p.stores[0];
 				const revoked =
@@ -223,9 +228,23 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					);
 				const before = claims();
 				const rows = branchRowsOf(store, p.id);
+				const kindsBefore = conversionKinds(store, p.id).length;
 				await run(p, 0);
 				expect(abandoned(p, 0)).to.deep.equal([FENCE]);
-				expect(branchRowsOf(store, p.id) - rows, 'branch rows').to.equal(2);
+				// Step 4b's exits and drop, and since Step 4c1 (v2.4) side 0's
+				// (the giver's, the opener's) funding-reserved and its told row.
+				const ended = [
+					'conversion-exits',
+					...(p.opener === 0 ? ['funding-reserved'] : []),
+					'conversion-dropped',
+					'conversion-told'
+				];
+				expect(conversionKinds(store, p.id).slice(kindsBefore)).to.deep.equal(
+					ended
+				);
+				expect(branchRowsOf(store, p.id) - rows, 'branch rows').to.equal(
+					ended.length
+				);
 				expect(claims()).to.deep.equal(before);
 			});
 	});

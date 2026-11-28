@@ -258,7 +258,7 @@ export function refusesClose(
 	id: string
 ): string | undefined {
 	return method<[string], string | undefined>(
-		conversionTransportOf(manager),
+		internals(manager),
 		'refusesClose',
 		'AssetConversionTransport'
 	)(id);

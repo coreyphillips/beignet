@@ -45,6 +45,10 @@ const fakeClock = (): sinon.SinonFakeTimers =>
 		toFake: ['Date', 'setTimeout', 'clearTimeout']
 	});
 const SCRIPT = Buffer.from('0014' + '22'.repeat(20), 'hex');
+/** What W1a reads of a sinon spy. */
+interface ISpyView {
+	getCalls(): { args: unknown[] }[];
+}
 
 function makeBasepoints(seed: Buffer): IChannelBasepoints {
 	const keys: Buffer[] = [];
@@ -303,9 +307,7 @@ describe('Asset conversion release 2: the parent watch and the timer (#2151 Step
 					.finalTransport;
 				const spies = ['fundingDepth', 'assetFundingSpendable']
 					.filter((name) => typeof ft[name] === 'function')
-					.map(
-						(name) => sinon.spy(ft, name as never) as unknown as sinon.SinonSpy
-					);
+					.map((name) => sinon.spy(ft, name as never) as unknown as ISpyView);
 				const actions = m.handleFundingSpent(
 					p.channelId,
 					candidate,
