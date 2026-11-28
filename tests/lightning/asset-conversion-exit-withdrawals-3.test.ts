@@ -10,6 +10,10 @@
  * before it; quiet ends; the host is told once; a late host answer writes
  * nothing; and, where the peer stays, a reconnect gives the parent and an
  * update round on it works.
+ *
+ * Part 3 of 3: the deadline, a peer update, a peer's tx_abort, a
+ * local close, a failed drop, the pending retain, stale messages,
+ * device-only exits and the same connection (B3 to B18).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -24,7 +28,6 @@ import {
 import { MessageType } from '../../src/lightning/message/types';
 import { decodeCommitmentSignedMessage } from '../../src/lightning/message/channel-commitment';
 import { FinalDeviceJournal } from '../../src/lightning/storage/final-device-journal';
-import { scratch } from './helpers/channel-type-pairs';
 import { deviceAuthority } from './helpers/channel-type-record';
 import {
 	attemptEvents,
@@ -36,17 +39,12 @@ import {
 	abandoned,
 	agreeOnTerms,
 	attemptOf,
-	conversionPair,
 	FENCE,
 	never,
 	PAIR_HEIGHT,
 	settleOnce,
-	sharedPair,
 	silenceConversion,
 	startConversion,
-	stubConversionDescription,
-	stubExitEvidence,
-	stubProposal,
 	tick,
 	track,
 	txAbort,
@@ -62,7 +60,6 @@ import {
 	CONSTRUCTION_NAMES,
 	conversionKinds,
 	conversionRowCount,
-	defaultSigning,
 	expectEnded,
 	expectParentWorks,
 	forgedCommitmentSigned,
@@ -73,209 +70,25 @@ import {
 	PHASES,
 	refuseRepair,
 	retainedAt,
-	REUSED_TEXTS,
-	SIGNING_TEXTS,
 	toPhase,
 	walletDb
 } from './helpers/conversion-signing';
-
-const R = REUSED_TEXTS;
-const T = SIGNING_TEXTS;
-const REF = Buffer.alloc(8, 0x4e);
-const DEADLINE_MS = 5_000;
-const SCRIPT = Buffer.from('0014' + '22'.repeat(20), 'hex');
-
-const fakeClock = (): sinon.SinonFakeTimers =>
-	sinon.useFakeTimers({
-		now: Date.now(),
-		toFake: ['Date', 'setTimeout', 'clearTimeout']
-	});
-
-function clean(p: IConversionPair): void {
-	p.link.clearRules();
-	p.link.held.splice(0);
-	p.link.taps.splice(0);
-	p.hostLog.splice(0);
-	for (const i of [0, 1] as const) {
-		p.errors[i].splice(0);
-		p.recycled[i].splice(0);
-		const h = p.hosts[i];
-		h.verify = (): unknown => true;
-		h.abandon = (): unknown => undefined;
-		h.propose = (): unknown => stubProposal(i);
-		h.describe = (ctx, _proposals, bitcoin): unknown =>
-			stubConversionDescription(ctx, h.termsFor(ctx), bitcoin);
-		h.verifyExits = (ctx, views): unknown => stubExitEvidence(h, ctx, views);
-		p.feerateEstimates[i] = async (): Promise<number> => 1000;
-	}
-	defaultSigning(p);
-	agreeOnTerms(p);
-}
-
-async function reset(p: IConversionPair): Promise<void> {
-	p.link.clearRules();
-	p.link.held.splice(0);
-	p.link.taps.splice(0);
-	p.disconnect();
-	await p.reconnect();
-}
-
-const sentNames = (p: IConversionPair, from: 0 | 1, mark = 0): string[] =>
-	p.link.sent
-		.slice(mark)
-		.filter((m) => m.from === from)
-		.map((m) => m.name);
-const parentsOf = (p: IConversionPair): unknown[] =>
-	p.stores.map((st) => st.loadFinalChannelType(p.id));
+import {
+	clean,
+	DEADLINE_MS,
+	exitWithdrawalPairs,
+	fakeClock,
+	parentsOf,
+	R,
+	REF,
+	SCRIPT,
+	sentNames,
+	T
+} from './helpers/conversion-exit-withdrawals-suite';
 
 describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, section 13, the exit withdrawals file)', function () {
 	this.timeout(240000);
-	const s = scratch('conversion-exit-withdrawals-');
-	const used = new Set<string>();
-	const pairs: Record<string, () => Promise<IConversionPair>> = {
-		plain: sharedPair(s, 'plain'),
-		asset1: sharedPair(s, 'asset', { rounds: 1 }),
-		deadline: sharedPair(s, 'plain', {
-			config: [{ quiescenceTimeoutMs: DEADLINE_MS }, undefined]
-		})
-	};
-	const shared = (key: string): Promise<IConversionPair> => {
-		used.add(key);
-		return pairs[key]().then((p) => {
-			clean(p);
-			return p;
-		});
-	};
-	const fresh = async (
-		kind: 'plain' | 'asset' = 'plain',
-		options?: Parameters<typeof conversionPair>[2]
-	): Promise<IConversionPair> => {
-		const p = await conversionPair(s, kind, options);
-		clean(p);
-		return p;
-	};
-	afterEach(async () => {
-		sinon.restore();
-		for (const key of [...used]) await reset(await pairs[key]());
-		used.clear();
-	});
-	after(() => s.release());
-
-	describe('A disconnect (B1)', () => {
-		for (const phase of PHASES)
-			for (const [key, I] of [
-				['plain', 0],
-				['asset1', 1]
-			] as const)
-				it(`B1. withdraws on both sides at a disconnect at ${phase} (${key}, side ${I} initiating)`, async () => {
-					const p = await shared(key);
-					const base = marks(p);
-					const parent = parentsOf(p);
-					const at = await toPhase(p, phase, I);
-					p.disconnect();
-					await p.settle();
-					// The initiator is aborting at P7b: its host was told with the
-					// fence when the fence left (Z1); the disconnect ends the rest.
-					const told: [string, string] = [R.disconnected, R.disconnected];
-					if (phase === 'P7b') told[I] = FENCE;
-					for (const i of [0, 1] as const)
-						expectEnded(p, i, base, retainedAt(phase), told[i]);
-					const rows = allRows(p);
-					await lateAnswers(p, at);
-					expect(allRows(p), 'a late answer writes nothing').to.deep.equal(
-						rows
-					);
-					await expectParentWorks(p, parent);
-				});
-	});
-
-	describe('A crash restart (B2)', () => {
-		for (const phase of PHASES)
-			for (const i of [0, 1] as const)
-				it(`B2. withdraws side ${i} in its rebuilt manager's sweep before any reconnect at ${phase}, dropping first where it retained`, async () => {
-					const p = await fresh('plain');
-					const base = marks(p);
-					const parent = parentsOf(p);
-					const at = await toPhase(p, phase, 0);
-					const reconnected = sinon.spy(
-						ChannelManager.prototype,
-						'handlePeerReconnected'
-					);
-					p.crash(i);
-					expect(reconnected.callCount, 'before any reconnect').to.equal(0);
-					reconnected.restore();
-					await settleOnce();
-					// The initiator at P7b withdrew at its fence and told its host
-					// then (Z1), before it crashed waiting for the echo.
-					const crashedReason = phase === 'P7b' && i === 0 ? FENCE : R.restart;
-					expect(
-						attemptEvents(p.stores[i], p.id)
-							.slice(base.attempts[i])
-							.map((e) => e.kind),
-						'side ' + i + ' withdrawn by the sweep'
-					).to.deep.equal(['conversion-attempt', 'conversion-withdrawn']);
-					expect(
-						conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
-						'side ' + i + ' dropped first where it retained'
-					).to.deep.equal(
-						retainedAt(phase) ? ['conversion-exits', 'conversion-dropped'] : []
-					);
-					await p.settle();
-					expectEnded(p, i, base, retainedAt(phase), crashedReason);
-					const rows = allRows(p);
-					await lateAnswers(p, at);
-					expect(
-						allRows(p),
-						"the old manager's late answer writes nothing"
-					).to.deep.equal(rows);
-					await expectParentWorks(p, parent);
-				});
-	});
-
-	describe('A crash in the echo window (Z1)', () => {
-		it("Z1. tells the initiator's host once, with the fence, when it crashes waiting for the fence's echo (P7b)", async () => {
-			const p = await fresh('plain');
-			const base = marks(p);
-			await toPhase(p, 'P7b', 0);
-			expect(
-				p.hosts[0].calls('retainConversionExits'),
-				'side 0 retained with its host'
-			).to.have.length(1);
-			expect(
-				conversionKinds(p.stores[0], p.id).slice(base.conversions[0]),
-				'side 0 dropped at its fence'
-			).to.deep.equal(['conversion-exits', 'conversion-dropped']);
-			p.crash(0);
-			await p.settle();
-			p.link.clearRules();
-			p.link.held.splice(0);
-			await p.reconnect();
-			await p.settle();
-			// 8.1 with Z1: the host that retained the candidate's exits is told
-			// once that the attempt ended, at the fence, before the crash.
-			expect(abandoned(p, 0), "side 0's host told once").to.deep.equal([FENCE]);
-		});
-
-		it("Z1. tells the initiator's host after its fence left, never inside the path that sends it (v2.5)", async () => {
-			const p = await fresh('plain');
-			// Read the host's call log the moment side 0's fence is put on the
-			// link, inside the path that sends it.
-			const toldAtFence: number[] = [];
-			p.link.taps.push((m) => {
-				if (m.from === 0 && m.name === 'TX_ABORT')
-					toldAtFence.push(p.hosts[0].calls('abandonConversion').length);
-			});
-			await toPhase(p, 'P7b', 0);
-			await p.settle();
-			expect(
-				toldAtFence,
-				"side 0's host is not yet called when its fence leaves"
-			).to.deep.equal([0]);
-			expect(abandoned(p, 0), 'then told once, with the fence').to.deep.equal([
-				FENCE
-			]);
-		});
-	});
+	const { shared, fresh } = exitWithdrawalPairs();
 
 	describe('The deadline (B3, B4)', () => {
 		const hostWaits: [string, (p: IConversionPair) => void][] = [
