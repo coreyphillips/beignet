@@ -59,6 +59,13 @@ export interface ISweptConversionAttempt {
 	record?: IConversionAttemptFields;
 	/** Why the withdrawal could not be written; absent once it was. */
 	error?: string;
+	/**
+	 * The channel has a released conversion candidate (#2151 Step 4c1,
+	 * 10.1): its record stays open and nothing was withdrawn.
+	 */
+	released?: true;
+	/** The channel's conversion scope does not read: nothing was withdrawn (V2-N6). */
+	unreadable?: true;
 }
 
 export const CONVERSION_ATTEMPT_TEXTS = {
