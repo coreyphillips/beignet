@@ -538,6 +538,12 @@ export class FinalOpeningAuthority {
 	}
 
 	/** Burn a key before its basepoints leave this device, even if the wallet rolls back. */
+	/** Whether `slot` holds a claim, read only (#2151 Step 4c1, V2-S3). */
+	claimed(slot: string): boolean {
+		this.verifyFiles();
+		return !!this.read(slot);
+	}
+
 	lifecycleEntry(slot: string): string | null {
 		this.verifyFiles();
 		const existing = this.read('lifecycle/' + slot);

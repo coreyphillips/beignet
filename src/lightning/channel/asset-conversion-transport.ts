@@ -8,12 +8,18 @@
  * agree (#2151 Step 4b), both sides consent and authorize the assets,
  * freeze the funding transaction, run its interactive construction, sign
  * and check both branches' exits and the candidate's first commitments,
- * and retain both branches. The attempt then stops at a fence before any
- * funding signature: the initiator sends `tx_abort`, each side drops its
- * retained candidate and withdraws its record, and the channel goes on at
- * its parent, unchanged.
+ * and retain both branches. Then (#2151 Step 4c1) the quote giver signs
+ * its funding first: it reserves its wallet inputs, has its host sign them,
+ * releases the candidate and hands the channel to a released entry in one
+ * synchronous step, and only then sends its `tx_signatures`. The taker
+ * checks that packet, signs, assembles the candidate, releases it and
+ * hands off the same way, and only then broadcasts it and sends its own.
+ * From the release on the channel is quiet for good: nothing withdraws,
+ * drops or tells the host, peer updates and local closes are refused, and
+ * a reconnect replays the side's `tx_signatures` byte for byte.
  *
- * An attempt lives in memory, and nothing is replayed after a reconnect.
+ * An attempt lives in memory, and nothing of it is replayed after a
+ * reconnect until it is released.
  * From its `layout_ack` on, a side's attempt is also on disk (#2151 Step 4a):
  * the side writes its attempt record before the frame leaves, and its
  * withdrawal the moment it decides the attempt ends, before any `tx_abort`
@@ -51,6 +57,7 @@ import { decodeBolt1String, encodeBolt1String } from '../message/field-rules';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import {
 	decodeTxAbortMessage,
+	decodeTxSignaturesMessage,
 	encodeTxAbortMessage,
 	encodeTxCompleteMessage
 } from '../message/interactive-tx';
@@ -75,6 +82,15 @@ import {
 	type ISweptConversionAttempt
 } from '../storage/final-conversion-attempt';
 import type { SqliteStorage } from '../storage/sqlite-storage';
+import {
+	decodeChannelReestablishMessage,
+	encodeChannelReestablishMessage
+} from '../message/channel-reestablish';
+import {
+	conversionFundingFacts,
+	type IFinalConversionFunding,
+	type IReleasedFinalConversion
+} from '../storage/final-conversion-exits';
 import {
 	ASSET_CONVERSION_TEXTS as T,
 	assetConversionBytesDigest,
@@ -109,8 +125,17 @@ import {
 import {
 	CONVERSION_ROUND_TEXTS,
 	ConversionSignatureRound,
+	type IConversionFundingFacts,
 	type VerifiedConversionExits
 } from './asset-conversion-signature-round';
+import * as finalSpliceFunding from './final-splice-funding';
+import {
+	finalSpliceFeeError,
+	type IFinalFundingReference
+} from './final-splice-candidate';
+import { MAX_STANDARD_TX_WEIGHT } from '../interactive-tx/validation';
+import { validateFundingWitness } from '../interactive-tx/funding-witness';
+import { ecc } from '../../utils/ecc';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import { MAX_SPLICE_FEERATE_PERKW } from './splice-weight';
@@ -126,8 +151,6 @@ const UNEXPECTED = 'Unexpected message during asset conversion';
 const DISCONNECTED = 'Peer disconnected';
 const PEER_FIRST = 'Peer started quiescence first';
 const PEER_GOES_FIRST = "Peer's conversion of this channel goes first";
-const FENCE =
-	'Asset conversion stops before its funding is signed in this build';
 const PEER_UPDATED = 'Peer updated the channel during conversion quiescence';
 const KEY_FAILED = 'Asset conversion could not allocate a funding key';
 const INIT_MISMATCH = 'Asset conversion splice_init does not match its terms';
@@ -158,6 +181,39 @@ const FINAL_ACK = 'Peers disagree on the final asset conversion funding';
 const CHECKPOINT =
 	'Asset conversion peers disagree on the frozen transaction or signing nonces';
 const PREMATURE_SIGNING = CONVERSION_SIGNING_TEXTS.premature;
+/** The funding step's and the released channel's texts (#2151 Step 4c1, section 13). */
+export const ASSET_CONVERSION_FUNDING_TEXTS = {
+	giverInput: ASSET_CONVERSION_LAYOUT_TEXTS.giverInput,
+	takerFirst: 'Asset conversion taker signed its funding first',
+	signFunding: 'Asset conversion host could not sign the funding',
+	signedBefore: finalSpliceFunding.CONVERSION_FUNDING_TEXTS.signedBefore,
+	inputSpent: 'Asset conversion peer input is spent or missing',
+	inputUnverified: 'Asset conversion peer input is not verified unspent',
+	giverFee: 'Asset conversion funding fee is too low for the signed inputs',
+	takerFunding: 'Asset conversion taker funding is invalid: ',
+	unanswered:
+		'Asset conversion funding is unanswered; the channel stays quiet until the conversion is cancelled',
+	releasedUpdate:
+		'Peer updated a channel whose asset conversion funding is released',
+	releasedClose:
+		'This channel cannot close while its asset conversion funding is released',
+	unknownCandidate: 'Asset conversion candidate is not funded here',
+	retransmit: 'Asset conversion does not retransmit candidate commitments',
+	reserved: 'Asset conversion funding input is already reserved',
+	walletHeld: 'Asset conversion records cannot be read; wallet funding is held',
+	unreadable: 'Asset conversion records cannot be read: '
+} as const;
+const F = ASSET_CONVERSION_FUNDING_TEXTS;
+/** The side's own funding step: the unspent schedule's 12 s, the host bound and the phase bound (V2-S7). */
+const FUNDING_STEP_MS = 42_000;
+/** The giver waits this long for the taker's packet after its release (section 9). */
+const GIVER_REPLY_MS = 120_000;
+/** The unspent check's waits before each pass (section 5.2). */
+const UNSPENT_SCHEDULE_MS = [0, 250, 1250, 4000, 6500] as const;
+/** The text a released attempt ends with: nothing is withdrawn, dropped or told. */
+const RELEASED = 'Asset conversion funding released';
+const NOT_RELEASED = 'Asset conversion release is not on disk';
+
 /** Thrown when an await finds its attempt ended or moved on: nothing more is done. */
 const STALE = new Error('Asset conversion attempt moved on');
 
@@ -258,12 +314,50 @@ interface IAttempt {
 	abortSent?: boolean;
 	/** The text of the side's own tx_abort or decline, which its end repeats. */
 	sent?: string;
+	/** The quote giver is this side (#2151 Step 4c1, section 2), set with the snapshot. */
+	giver?: boolean;
+	/** At the taker: the giver's tx_signatures, copied. */
+	giverFunding?: Buffer;
+	/** The funding step started (5.3 or 5.4). */
+	fundingStarted?: boolean;
+	/** In the funding step, until its hand-off or its failure: a peer tx_abort or tx_signatures is held here. */
+	funding?: boolean;
+	waiting?: { type: number; payload: Buffer }[];
 	deadline?: ReturnType<typeof setTimeout>;
 	reply?: ReturnType<typeof setTimeout>;
 	phase?: ReturnType<typeof setTimeout>;
 	chain: Promise<void>;
 	ended: boolean;
 	endText?: string;
+}
+
+/** A released candidate's channel (#2151 Step 4c1, section 8.1 step 4). */
+interface IReleased {
+	peer: string;
+	digest: string;
+	/** The candidate's txid, display order; empty when the scope did not read. */
+	candidate: string;
+	role: 'giver' | 'taker';
+	/** The released attempt's id, when known: its frames are dropped. */
+	attempt?: Buffer;
+	/** Our exact tx_signatures, read back from disk; absent when the scope did not read. */
+	wire?: Buffer;
+	/** The taker's assembled candidate, read back from disk. */
+	transaction?: Buffer;
+	/** The giver's funded candidate. */
+	funded?: Buffer;
+	unanswered?: boolean;
+	timer?: ReturnType<typeof setTimeout>;
+	/** Refused once on this connection. */
+	refused?: boolean;
+	/** A peer tx_abort echoed once on this connection. */
+	echoed?: boolean;
+	/** The replay of 11.2 ran on this connection. */
+	replayed?: boolean;
+	/** The rebroadcast of 11.2 ran on this connection. */
+	rebroadcast?: boolean;
+	funding?: IFinalConversionFunding;
+	ref?: IFinalFundingReference;
 }
 
 interface IAssembly {
@@ -281,7 +375,8 @@ const HOST_MEMBERS = [
 	'prepareConversion',
 	'signConversionExits',
 	'verifyConversionExits',
-	'retainConversionExits'
+	'retainConversionExits',
+	'signConversionFunding'
 ] as const;
 
 /** The states after equal layout_acks (#2151 Step 4b). */
@@ -290,6 +385,28 @@ const SIGNING: ReadonlySet<State> = new Set<State>([
 	'constructing',
 	'securing',
 	'secured'
+]);
+/** What a released channel's peer may not send (10.2), besides the commitment updates. */
+const RELEASED_REFUSED: ReadonlySet<number> = new Set([
+	M.REVOKE_AND_ACK,
+	M.START_BATCH,
+	M.SHUTDOWN,
+	M.CLOSING_COMPLETE,
+	M.CLOSING_SIG,
+	M.SPLICE,
+	M.SPLICE_ACK,
+	M.STFU,
+	M.TX_INIT_RBF,
+	M.TX_ACK_RBF
+]);
+/** What a released entry drops with no warning (8.2, S10). */
+const RELEASED_DROPPED: ReadonlySet<number> = new Set([
+	M.SPLICE_LOCKED,
+	M.TX_ADD_INPUT,
+	M.TX_ADD_OUTPUT,
+	M.TX_REMOVE_INPUT,
+	M.TX_REMOVE_OUTPUT,
+	M.TX_COMPLETE
 ]);
 /** What an attempt in a signing state owns, besides its candidate's commitment_signed. */
 const SIGNING_TYPES: ReadonlySet<number> = new Set([
@@ -335,7 +452,7 @@ const validMargin = (margin: unknown): margin is number =>
 	(margin as number) >= 0 &&
 	(margin as number) <= MAX_SPLICE_FEERATE_PERKW;
 
-/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the nine members. */
+/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the ten members. */
 export function completeAssetConversionHost(
 	host: unknown
 ): host is IAssetConversionHost {
@@ -374,6 +491,20 @@ export interface IAssetConversionDeps {
 	storage?: SqliteStorage;
 	/** The local funding feerate estimate in sat/kw; none counts as no estimate. */
 	feerateEstimate?: () => Promise<number | null | undefined>;
+	/** Whether a peer wallet input is unspent (#2151 Step 4c1, 5.2). */
+	verifyInput?: (input: {
+		txid: Buffer;
+		vout: number;
+		scriptPubKey: Buffer;
+	}) => Promise<'unspent' | 'spent-or-missing' | 'spent' | 'unknown'>;
+	/** Broadcast a transaction (7.1). */
+	broadcast?: (raw: Buffer) => void;
+	/** Watch a candidate's funding output at the channel's minimum depth (7.1). */
+	watch?: (id: string, ref: IFinalFundingReference) => void;
+	/** Refuse a released channel's peer: a warning, then a disconnect (10.2). */
+	refuse?: (peer: string, id: string, text: string) => void;
+	/** Test only: the giver's reply timer (section 9). */
+	giverReplyMs?: number;
 }
 
 const message = (error: unknown): string =>
@@ -446,6 +577,31 @@ function declineReason(bytes: Buffer): string {
 	}
 }
 
+/** A seen candidate's witnesses against the released facts (7.3): the shared key-path spend and every wallet witness. */
+function checkConversionWitnesses(
+	f: ReturnType<typeof conversionFundingFacts>,
+	tx: Transaction
+): void {
+	const { c } = f;
+	if (tx.getId() !== c.tx.getId() || tx.ins.length !== c.tx.ins.length)
+		throw new Error('Asset conversion candidate differs from its release');
+	const prevouts = { scripts: c.scripts, values: c.values.map(BigInt) };
+	for (const [index, input] of tx.ins.entries()) {
+		if (index === c.sharedIndex) {
+			const w = input.witness;
+			if (
+				w.length !== 1 ||
+				w[0].length !== 64 ||
+				!ecc.verifySchnorr(c.digest, c.scripts[index].subarray(2), w[0])
+			)
+				throw new Error('Invalid shared funding signature');
+			continue;
+		}
+		const error = validateFundingWitness(tx, index, input.witness, prevouts);
+		if (error) throw new Error(error);
+	}
+}
+
 /**
  * The conversion side of a channel manager. Without the generation 6
  * original wallet, the final transport and the three host members it
@@ -502,6 +658,21 @@ export class AssetConversionTransport {
 	>();
 	/** Each received commitment_signed's decoded funding_txid, decoded once. */
 	private readonly fundingTxids = new WeakMap<Buffer, Buffer | null>();
+	/** Released candidates' channels (#2151 Step 4c1, section 8), quiet for good. */
+	private readonly released = new Map<string, IReleased>();
+	/** Channels whose scope the sweep could not read, left to their first use (8.4). */
+	private readonly unsettled = new Set<string>();
+	/** Channels read on their first use (8.4), once per channel per process; only ids with a final opening. */
+	private readonly firstUse = new Set<string>();
+	/** Our tx_abort for a candidate not funded here, by channel, for this connection (11.2, V2-S2). */
+	private readonly unknownSent = new Map<string, { peer: string }>();
+	/** Attempts told in this start, by channel and attempt id (section 12). */
+	private readonly toldNow = new Set<string>();
+	/** A next_funding_txid the conversion took on this connection, answered once it is established (11.2). */
+	private readonly reconnects = new Map<
+		string,
+		{ peer: string; txid: string }
+	>();
 
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime | undefined,
@@ -533,6 +704,8 @@ export class AssetConversionTransport {
 	 * channel quiet, since nothing is signed in this build.
 	 */
 	quiet(id: string): boolean {
+		// A released channel is quiet for good (#2151 Step 4c1, 10.1).
+		if (this.releasedFor(id)) return true;
 		const count = this.count(id);
 		if (count === undefined || count % 2 === 0) return false;
 		if (this.holds(id, count)) return true;
@@ -546,6 +719,7 @@ export class AssetConversionTransport {
 	 * withdrawn when met here.
 	 */
 	private recordOpen(id: string): boolean {
+		if (this.releasedFor(id)) return true;
 		const count = this.count(id);
 		if (count === undefined || count % 2 === 0) return false;
 		return this.holds(id, count) || !this.orphan(id, count);
@@ -636,9 +810,12 @@ export class AssetConversionTransport {
 				if (failure !== undefined) this.deps.report(id, failure);
 				if (!host || !record) return;
 				const ctx = recordContext(id, record);
+				const told = record.attempt;
+				this.toldNow.add(id + ':' + told);
 				void this.hostCall(() => host.abandonConversion(ctx, RESTART)).then(
 					(r) => {
-						if (!r.ok && r.error !== undefined)
+						if (r.ok) this.toldDrops(id, told);
+						else if (r.error !== undefined)
 							this.deps.report(
 								id,
 								'Asset conversion host abandon failed: ' + r.error
@@ -674,6 +851,17 @@ export class AssetConversionTransport {
 			if (!run) return;
 			swept = run(RESTART);
 			for (const s of swept) {
+				// A released candidate keeps its record open and its host untold
+				// (#2151 Step 4c1, 10.1); a scope that did not read is left to
+				// its first use (8.4, V2-N6).
+				if (s.released) {
+					this.restoreSwept(s);
+					continue;
+				}
+				if (s.unreadable) {
+					this.unsettled.add(s.channelId);
+					continue;
+				}
 				if (s.error === undefined) continue;
 				this.unwithdrawn.set(s.channelId, {
 					sequence: s.sequence,
@@ -684,30 +872,565 @@ export class AssetConversionTransport {
 			}
 		} catch (error) {
 			this.unswept = { error: message(error) };
+			this.queueTold();
 			return;
 		}
-		if (!swept.length) return;
-		const host = this.offered ? this.host : undefined;
+		swept = swept.filter((s) => !s.released && !s.unreadable);
+		if (swept.length) {
+			const host = this.offered ? this.host : undefined;
+			queueMicrotask(() => {
+				for (const s of swept)
+					try {
+						if (s.error !== undefined)
+							this.deps.report(s.channelId, WITHDRAWAL_FAILED + s.error);
+						if (!host || !s.record) continue;
+						const ctx = recordContext(s.channelId, s.record);
+						const told = s.record.attempt;
+						this.toldNow.add(s.channelId + ':' + told);
+						void this.hostCall(() => host.abandonConversion(ctx, RESTART)).then(
+							(r) => {
+								if (r.ok) this.toldDrops(s.channelId, told);
+								else if (r.error !== undefined)
+									this.deps.report(
+										s.channelId,
+										'Asset conversion host abandon failed: ' + r.error
+									);
+							}
+						);
+					} catch {
+						// Contained: the next record is still told.
+					}
+			});
+		}
+		this.queueTold();
+	}
+
+	/** A swept channel with a released candidate: its entry, read strictly, or its first use (8.3, 8.4). */
+	private restoreSwept(s: ISweptConversionAttempt): void {
+		const storage = this.deps.storage!;
+		try {
+			const peer =
+				s.record?.peer ?? storage.loadFinalOpeningSession(s.channelId)?.peer;
+			const found = storage.releasedFinalConversions(s.channelId)[0];
+			if (!found || peer === undefined) throw new Error(NOT_RELEASED);
+			this.restore(
+				s.channelId,
+				peer,
+				found,
+				s.record ? Buffer.from(s.record.attempt, 'hex') : undefined
+			);
+		} catch {
+			this.unsettled.add(s.channelId);
+		}
+	}
+
+	/**
+	 * Section 12's told pass (Z1, V2-S6), in its own microtask, with a
+	 * complete host only: every dropped candidate with an attempt and no
+	 * `conversion-told` is told once more with RESTART, unless this start
+	 * told its attempt already, and marked told once the host answered.
+	 */
+	private queueTold(): void {
+		if (!this.offered) return;
 		queueMicrotask(() => {
-			for (const s of swept)
-				try {
-					if (s.error !== undefined)
-						this.deps.report(s.channelId, WITHDRAWAL_FAILED + s.error);
-					if (!host || !s.record) continue;
-					const ctx = recordContext(s.channelId, s.record);
+			try {
+				const host = this.host!;
+				const storage = this.deps.storage!;
+				for (const d of storage.untoldFinalConversionDrops()) {
+					const key = d.channelId + ':' + d.attempt;
+					if (!d.record || this.toldNow.has(key)) continue;
+					this.toldNow.add(key);
+					const ctx = recordContext(d.channelId, d.record);
 					void this.hostCall(() => host.abandonConversion(ctx, RESTART)).then(
 						(r) => {
-							if (!r.ok && r.error !== undefined)
+							if (r.ok) this.markTold(d.channelId, d.digest);
+							else if (r.error !== undefined)
 								this.deps.report(
-									s.channelId,
+									d.channelId,
 									'Asset conversion host abandon failed: ' + r.error
 								);
 						}
 					);
-				} catch {
-					// Contained: the next record is still told.
 				}
+			} catch {
+				// Contained: the next start tells again.
+			}
 		});
+	}
+
+	/** The host answered the tell of `attempt`: its dropped candidates are marked told (section 12). */
+	private toldDrops(id: string, attempt: string): void {
+		try {
+			for (const d of this.deps.storage?.untoldFinalConversionDrops() ?? [])
+				if (d.channelId === id && d.attempt === attempt)
+					this.markTold(id, d.digest);
+		} catch {
+			// Contained: the told pass of the next start tells again.
+		}
+	}
+
+	private markTold(id: string, digest: string): void {
+		try {
+			this.deps.storage?.recordFinalConversionTold(id, digest);
+		} catch {
+			// Not dropped, or not writable: the next start tells again.
+		}
+	}
+
+	// ---- Released candidates (#2151 Step 4c1, sections 8 to 11) ----
+
+	/**
+	 * The channel's released entry: one a hand-off or the sweep created,
+	 * else, for a channel the sweep did not settle (its listing threw or its
+	 * scope did not read), the strict read on its first use, once per
+	 * channel per process (8.4).
+	 */
+	private releasedFor(id: string): IReleased | undefined {
+		const known = this.released.get(id);
+		if (known) return known;
+		if (!this.unswept && !this.unsettled.has(id)) return undefined;
+		if (
+			typeof id !== 'string' ||
+			!/^[0-9a-f]{64}$/.test(id) ||
+			this.firstUse.has(id)
+		)
+			return undefined;
+		const storage = this.deps.storage;
+		if (!storage?.canConvertAssetChannels) return undefined;
+		if (!this.records?.conversionRows(id)) return undefined;
+		const session = storage.loadFinalOpeningSession(id);
+		if (!session) return undefined;
+		this.firstUse.add(id);
+		this.unsettled.delete(id);
+		// The listing's own failure is reported with the first channel met.
+		const listing = this.unswept?.error;
+		if (this.unswept && listing !== undefined) {
+			this.unswept.error = undefined;
+			queueMicrotask(() => {
+				try {
+					this.deps.report(id, WITHDRAWAL_FAILED + listing);
+				} catch {
+					// Contained.
+				}
+			});
+		}
+		let found: IReleasedFinalConversion | undefined;
+		try {
+			found = storage.releasedFinalConversions(id)[0];
+		} catch (error) {
+			return this.unreadable(id, session.peer, error);
+		}
+		return found ? this.restore(id, session.peer, found) : undefined;
+	}
+
+	/** A released channel of `peer`, if the payload names one. */
+	private releasedOf(peer: string, payload: Buffer): IReleased | undefined {
+		if (!Buffer.isBuffer(payload) || payload.length < 32) return undefined;
+		const e = this.releasedFor(payload.subarray(0, 32).toString('hex'));
+		return e && e.peer === peer ? e : undefined;
+	}
+
+	/** An entry whose scope did not read: quiet and refused, with no replay, watch or timer; reported once (8.4). */
+	private unreadable(
+		id: string,
+		peer: string,
+		error: unknown,
+		role: 'giver' | 'taker' = 'taker',
+		digest = '',
+		attempt?: Buffer
+	): IReleased {
+		const entry: IReleased = {
+			peer,
+			digest,
+			candidate: '',
+			role,
+			...(attempt && { attempt: Buffer.from(attempt) })
+		};
+		this.released.set(id, entry);
+		const text = F.unreadable + message(error);
+		queueMicrotask(() => {
+			try {
+				this.deps.report(id, text);
+			} catch {
+				// Contained.
+			}
+		});
+		return entry;
+	}
+
+	/** The entry of a released candidate read from disk (8.1 step 4, 8.3). */
+	private restore(
+		id: string,
+		peer: string,
+		r: IReleasedFinalConversion,
+		attempt?: Buffer,
+		arm = true
+	): IReleased {
+		let ref: IFinalFundingReference | undefined;
+		try {
+			ref = this.records?.finalConversion(id, r.digest)?.candidate.funding;
+		} catch {
+			ref = undefined;
+		}
+		const entry: IReleased = {
+			peer,
+			digest: r.digest,
+			candidate: r.candidate,
+			role: r.funding.role,
+			...(attempt && { attempt: Buffer.from(attempt) }),
+			wire: Buffer.from(r.funding.wire, 'hex'),
+			...(r.funding.transaction && {
+				transaction: Buffer.from(r.funding.transaction, 'hex')
+			}),
+			...(r.funded && { funded: Buffer.from(r.funded, 'hex') }),
+			...(r.unanswered && { unanswered: true }),
+			funding: r.funding,
+			...(ref && { ref: { ...ref } })
+		};
+		this.released.set(id, entry);
+		if (arm) this.armGiverTimer(id, entry);
+		return entry;
+	}
+
+	/** Run one action of a released entry: a throw is reported once and ends nothing (8.1). */
+	private contained(id: string, run: () => void): void {
+		try {
+			run();
+		} catch (error) {
+			try {
+				this.deps.report(id, message(error));
+			} catch {
+				// Contained.
+			}
+		}
+	}
+
+	/** The giver's reply timer (section 9), from its send or from startup. */
+	private armGiverTimer(id: string, e: IReleased): void {
+		if (e.role !== 'giver' || !e.wire || e.funded || e.unanswered || e.timer)
+			return;
+		e.timer = this.timer(this.deps.giverReplyMs ?? GIVER_REPLY_MS, () => {
+			e.timer = undefined;
+			this.contained(id, () => this.unanswered(id, e));
+		});
+	}
+
+	/** No answer from the taker (section 9): recorded and reported once; the channel stays quiet. */
+	private unanswered(id: string, e: IReleased): void {
+		if (e.role !== 'giver' || !e.wire || e.funded || e.unanswered) return;
+		if (e.timer) clearTimeout(e.timer);
+		e.timer = undefined;
+		e.unanswered = true;
+		this.deps.storage!.recordFinalConversionUnanswered(id, e.digest);
+		this.deps.report(id, F.unanswered);
+	}
+
+	/** The giver records the funded candidate once, and broadcasts it unless it is already out (5.5, 7.3). */
+	private recordFunded(
+		id: string,
+		e: IReleased,
+		tx: Transaction,
+		broadcast: boolean
+	): void {
+		if (e.funded) return;
+		this.deps.storage!.recordFinalConversionFunded(id, e.digest, tx.toHex());
+		e.funded = tx.toBuffer();
+		if (e.timer) clearTimeout(e.timer);
+		e.timer = undefined;
+		if (broadcast)
+			this.contained(id, () => this.deps.broadcast?.(Buffer.from(e.funded!)));
+	}
+
+	/** A peer message for a released channel (8.2, 10.2): true when consumed. */
+	private releasedMessage(
+		id: string,
+		e: IReleased,
+		type: number,
+		payload: Buffer
+	): boolean {
+		if (type === M.TX_SIGNATURES) {
+			this.contained(id, () => this.takerFunding(id, e, payload));
+			return true;
+		}
+		if (type === M.TX_ABORT) {
+			this.contained(id, () => this.releasedAbort(id, e, payload));
+			return true;
+		}
+		if (type === M.COMMITMENT_SIGNED) {
+			const txid = this.fundingTxidOf(payload);
+			if (
+				e.candidate &&
+				txid &&
+				Buffer.from(txid).reverse().toString('hex') === e.candidate
+			)
+				return true;
+			this.refuseReleased(id, e);
+			return true;
+		}
+		if (RELEASED_DROPPED.has(type)) return true;
+		if (RELEASED_REFUSED.has(type) || isFinalCommitmentUpdate(type)) {
+			this.refuseReleased(id, e);
+			return true;
+		}
+		return false;
+	}
+
+	/** Refused once per connection: a warning, then a disconnect (10.2). */
+	private refuseReleased(id: string, e: IReleased): void {
+		if (e.refused) return;
+		e.refused = true;
+		this.contained(id, () => {
+			if (this.deps.refuse) this.deps.refuse(e.peer, id, F.releasedUpdate);
+			else {
+				this.deps.report(id, F.releasedUpdate);
+				this.deps.disconnect(e.peer);
+			}
+		});
+	}
+
+	/** The taker's packet at a released giver (5.5); a taker drops every copy. */
+	private takerFunding(id: string, e: IReleased, payload: Buffer): void {
+		if (e.role !== 'giver' || !e.wire || !e.funding || e.funded) return;
+		let tx: Transaction;
+		try {
+			const f = conversionFundingFacts(e.funding);
+			tx = finalSpliceFunding.assembleFinalSplice(
+				f.c,
+				f.terms,
+				Buffer.from(id, 'hex'),
+				f.localNonce,
+				f.peerNonce,
+				Buffer.from(e.wire),
+				Buffer.from(payload)
+			);
+		} catch (error) {
+			this.deps.report(id, F.takerFunding + message(error));
+			return;
+		}
+		this.recordFunded(id, e, tx, true);
+	}
+
+	/** A peer tx_abort after the release (section 9): echoed once per connection; at an unfunded giver, unanswered. */
+	private releasedAbort(id: string, e: IReleased, payload: Buffer): void {
+		if (!e.echoed) {
+			e.echoed = true;
+			let data: Buffer;
+			try {
+				data = decodeTxAbortMessage(payload).data;
+			} catch {
+				data = payload.subarray(32);
+			}
+			this.contained(id, () =>
+				this.deps.send(
+					e.peer,
+					M.TX_ABORT,
+					encodeTxAbortMessage({ channelId: Buffer.from(id, 'hex'), data })
+				)
+			);
+		}
+		this.unanswered(id, e);
+	}
+
+	/**
+	 * Our channel_reestablish's fields (11.1, M3): only a giver whose release
+	 * has its packet, with no funded candidate, on a connection with bit 463
+	 * names the candidate, with no retransmit request and no nonce entry.
+	 */
+	reconnectFields(
+		id: string,
+		peer: string
+	):
+		| { nextFundingTxid: Buffer; nextFundingRetransmitFlags: number }
+		| undefined {
+		try {
+			const e = this.releasedFor(id);
+			if (
+				!e ||
+				e.peer !== peer ||
+				e.role !== 'giver' ||
+				!e.wire ||
+				e.funded ||
+				!e.candidate ||
+				!this.negotiated(id, peer)
+			)
+				return undefined;
+			return {
+				nextFundingTxid: Buffer.from(e.candidate, 'hex').reverse(),
+				nextFundingRetransmitFlags: 0
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * A peer's channel_reestablish (11.2, M3, M4): the conversion takes a
+	 * next_funding_txid naming a candidate of its scope, or, on a generation
+	 * 6 channel with bit 463, one the branch's validator would not read. It
+	 * then hands the branch the payload without it, its retransmit flags, its
+	 * commit nonce and any nonce entry naming it, and answers once the
+	 * connection is established. Retransmit flag 1 is refused. Anything else,
+	 * and a payload that does not decode, passes unchanged.
+	 */
+	reconnect(
+		id: string,
+		peer: string,
+		payload: Buffer,
+		known: (txid: Buffer) => boolean
+	): Buffer | null {
+		let msg: ReturnType<typeof decodeChannelReestablishMessage>;
+		try {
+			msg = decodeChannelReestablishMessage(payload, { finalTaproot: true });
+		} catch {
+			return payload;
+		}
+		const txid = msg.nextFundingTxid;
+		if (!txid) return payload;
+		const display = Buffer.from(txid).reverse().toString('hex');
+		let take = false;
+		try {
+			const storage = this.deps.storage;
+			if (!storage?.canConvertAssetChannels) return payload;
+			const e = this.releasedFor(id);
+			take =
+				(!!e && e.peer === peer && !!e.wire && e.candidate === display) ||
+				!!this.records?.finalConversionCandidates(id).includes(display) ||
+				(this.negotiated(id, peer) && !known(Buffer.from(txid)));
+		} catch {
+			return payload;
+		}
+		if (!take) return payload;
+		if ((msg.nextFundingRetransmitFlags ?? 0) !== 0) {
+			const e = this.releasedFor(id);
+			this.contained(id, () => {
+				if (this.deps.refuse) this.deps.refuse(peer, id, F.retransmit);
+				else {
+					this.deps.report(id, F.retransmit);
+					this.deps.disconnect(peer);
+				}
+			});
+			if (e) e.refused = true;
+			return null;
+		}
+		this.reconnects.set(id, { peer, txid: display });
+		const {
+			nextFundingTxid: _txid,
+			nextFundingRetransmitFlags: _flags,
+			currentCommitNonce: _nonce,
+			nextLocalNonces,
+			...rest
+		} = msg;
+		const nonces = nextLocalNonces?.filter((n) => !n.fundingTxid.equals(txid));
+		return encodeChannelReestablishMessage({
+			...rest,
+			...(nonces && nonces.length && { nextLocalNonces: nonces })
+		});
+	}
+
+	/** The connection is established (11.2): our packet again, or tx_abort for a candidate not funded here. */
+	reconnectEstablished(id: string, peer: string): void {
+		const r = this.reconnects.get(id);
+		if (!r || r.peer !== peer) return;
+		this.reconnects.delete(id);
+		const e = this.releasedFor(id);
+		if (e && e.peer === peer && !e.wire) return;
+		if (e && e.peer === peer && e.candidate === r.txid) {
+			if (!e.replayed) {
+				e.replayed = true;
+				this.contained(id, () =>
+					this.deps.send(peer, M.TX_SIGNATURES, Buffer.from(e.wire!))
+				);
+			}
+			const raw = e.role === 'taker' ? e.transaction : e.funded;
+			if (raw && !e.rebroadcast) {
+				e.rebroadcast = true;
+				this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
+			}
+			return;
+		}
+		this.unknownSent.set(id, { peer });
+		this.contained(id, () =>
+			this.deps.send(
+				peer,
+				M.TX_ABORT,
+				encodeTxAbortMessage({
+					channelId: Buffer.from(id, 'hex'),
+					data: Buffer.from(F.unknownCandidate, 'utf8')
+				})
+			)
+		);
+	}
+
+	/** At startup (8.3): each released candidate's watch, and a funded one rebroadcast. */
+	restoreReleased(): void {
+		for (const [id, e] of this.released) {
+			if (!e.wire) continue;
+			this.contained(id, () => this.watchCandidate(id, e));
+			const raw = e.role === 'taker' ? e.transaction : e.funded;
+			if (raw)
+				this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
+		}
+	}
+
+	/** The candidate's watch (7.2), at the channel's minimum depth. */
+	private watchCandidate(id: string, e: IReleased): void {
+		if (e.ref && e.wire) this.deps.watch?.(id, { ...e.ref });
+	}
+
+	/**
+	 * Why a local close is refused (10.3): a released candidate of the
+	 * channel, also one whose scope did not read. 4c2 lifts it.
+	 */
+	refusesClose(id: string): string | undefined {
+		return this.releasedFor(id) ? F.releasedClose : undefined;
+	}
+
+	/**
+	 * Whether `tx` is a released candidate of the channel (7.3, S11): the
+	 * parent's watch then reads it as the successor, not a close. With
+	 * `record`, a giver without conversion-funded checks its witnesses against
+	 * the released facts and records it once. An entry whose scope did not
+	 * read names the candidate from the signer's enforceable-exit claim
+	 * (V2-S3). Never throws.
+	 */
+	releasedSpend(id: string, tx: Transaction, record: boolean): boolean {
+		try {
+			const e = this.releasedFor(id);
+			if (!e) return false;
+			const txid = tx.getId();
+			if (!e.candidate) return this.claimedCandidate(id, txid);
+			if (txid !== e.candidate) return false;
+			if (record && e.role === 'giver' && !e.funded && e.funding)
+				this.contained(id, () => {
+					checkConversionWitnesses(conversionFundingFacts(e.funding!), tx);
+					this.recordFunded(id, e, tx, false);
+				});
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** The signer claimed an enforceable exit on `txid` for the channel (FSF's claim, outside the conversion scope). */
+	private claimedCandidate(id: string, txid: string): boolean {
+		const storage = this.deps.storage;
+		const authority = storage?.canConvertAssetChannels
+			? this.records?.conversionSigningAuthority()
+			: undefined;
+		return !!authority?.claimed('splice/enforceable-exit/' + id + '/' + txid);
+	}
+
+	/** Subtype 98 and 99 frames naming a released attempt of the peer: dropped with no warning (8.2). */
+	dropsFrame(peer: string, subtype: number, raw: Buffer): boolean {
+		if (!Buffer.isBuffer(raw)) return false;
+		const attempt =
+			subtype === BeignetCustomSubtype.ASSET_SPLICE
+				? raw.subarray(2, 34)
+				: raw.subarray(1, 33);
+		if (attempt.length !== 32) return false;
+		for (const e of this.released.values())
+			if (e.peer === peer && e.attempt?.equals(attempt)) return true;
+		return false;
 	}
 
 	// ---- The initiator's start ----
@@ -817,12 +1540,27 @@ export class AssetConversionTransport {
 		if (payload.length < 32) return false;
 		const id = payload.subarray(0, 32).toString('hex');
 		const a = this.attempts.get(id);
+		// The echo of our tx_abort for a candidate not funded here (V2-S2).
+		if (type === M.TX_ABORT && !a && this.unknownSent.get(id)?.peer === peer) {
+			this.unknownSent.delete(id);
+			return true;
+		}
 		if (!a || a.peer !== peer || !this.owns(a, type, payload))
 			return this.tombstoned(peer, id, type, payload);
 		if (a.state === 'announced') {
 			// Observed only.
 			if (payload.length === 33 && payload[32] === 1) this.end(a, PEER_FIRST);
 			return false;
+		}
+		// During a funding step a peer tx_abort or tx_signatures is held, in
+		// arrival order, and judged at the hand-off (S1, V2-S1).
+		if (a.funding && (type === M.TX_ABORT || type === M.TX_SIGNATURES)) {
+			a.waiting!.push({ type, payload: Buffer.from(payload) });
+			return true;
+		}
+		if (type === M.TX_SIGNATURES && SIGNING.has(a.state)) {
+			this.peerFunding(a, payload);
+			return true;
 		}
 		if (type === M.TX_ABORT) {
 			// Taken at once, not behind the attempt's queue, except once our
@@ -874,14 +1612,32 @@ export class AssetConversionTransport {
 	 * goes aborting, and the update is then delivered as today. Called for
 	 * every peer message before any other routing.
 	 */
-	observe(peer: string, type: number, payload: Buffer): void {
+	observe(peer: string, type: number, payload: Buffer): boolean {
+		// A released channel's peer (#2151 Step 4c1, 8.2 and 10.2): consumed.
+		if (
+			type === M.TX_SIGNATURES ||
+			type === M.TX_ABORT ||
+			type === M.COMMITMENT_SIGNED ||
+			RELEASED_REFUSED.has(type) ||
+			RELEASED_DROPPED.has(type) ||
+			isFinalCommitmentUpdate(type)
+		) {
+			const e = this.releasedOf(peer, payload);
+			if (e)
+				return this.releasedMessage(
+					payload.subarray(0, 32).toString('hex'),
+					e,
+					type,
+					payload
+				);
+		}
 		if (
 			!isFinalCommitmentUpdate(type) &&
 			type !== M.COMMITMENT_SIGNED &&
 			type !== M.REVOKE_AND_ACK &&
 			type !== M.START_BATCH
 		)
-			return;
+			return false;
 		// The candidate's commitment_signed is not a peer update (#2151 Step
 		// 4b), and nor is a late one naming a tombstoned candidate.
 		if (type === M.COMMITMENT_SIGNED && payload.length >= 32) {
@@ -891,9 +1647,10 @@ export class AssetConversionTransport {
 				(a && a.peer === peer && this.namesCandidate(a, payload)) ||
 				this.tombstoned(peer, id, type, payload)
 			)
-				return;
+				return false;
 		}
 		this.observeChannel(peer, payload);
+		return false;
 	}
 
 	/** A commitment_signed's decoded funding_txid (internal order), decoded once; null when it has none or does not decode. */
@@ -933,9 +1690,15 @@ export class AssetConversionTransport {
 		);
 	}
 
-	/** An `ASSET_UPDATE` frame, which begins with its channel id. */
-	observeAssetUpdate(peer: string, raw: Buffer): void {
+	/** An `ASSET_UPDATE` frame, which begins with its channel id: refused for a released channel (10.2), then true. */
+	observeAssetUpdate(peer: string, raw: Buffer): boolean {
+		const e = this.releasedOf(peer, raw);
+		if (e) {
+			this.refuseReleased(raw.subarray(0, 32).toString('hex'), e);
+			return true;
+		}
 		this.observeChannel(peer, raw);
+		return false;
 	}
 
 	private observeChannel(peer: string, payload: Buffer): void {
@@ -1090,10 +1853,22 @@ export class AssetConversionTransport {
 			if (w.peer === peer) this.forgetWithdrawn(key);
 		for (const [id, t] of [...this.tombstones])
 			if (t.peer === peer) this.tombstones.delete(id);
+		// A released entry's per-connection state starts again (10.2, 11.2).
+		for (const e of this.released.values())
+			if (e.peer === peer)
+				e.refused = e.echoed = e.replayed = e.rebroadcast = false;
+		for (const [id, u] of [...this.unknownSent])
+			if (u.peer === peer) this.unknownSent.delete(id);
+		for (const [id, r] of [...this.reconnects])
+			if (r.peer === peer) this.reconnects.delete(id);
 	}
 
-	/** Every attempt ends; nothing is sent. */
+	/** Every attempt ends; nothing is sent. A released entry stays, its timer stopped. */
 	destroy(): void {
+		for (const e of this.released.values()) {
+			if (e.timer) clearTimeout(e.timer);
+			e.timer = undefined;
+		}
 		for (const peer of [...this.assembling.keys()]) this.dropAssembly(peer);
 		this.answered.clear();
 		for (const a of [...this.attempts.values()]) this.end(a, DISCONNECTED);
@@ -1646,6 +2421,8 @@ export class AssetConversionTransport {
 			const parent = this.preconditions(a.id);
 			this.recheck(a, parent);
 			a.snapshot = parent;
+			// The quote giver signs first (#2151 Step 4c1, section 2).
+			a.giver = a.terms!.giver === roleOf(parent.opener);
 			return parent;
 		} catch (error) {
 			this.fail(a, message(error));
@@ -1814,6 +2591,14 @@ export class AssetConversionTransport {
 				)
 					throw new Error(FINALIZE);
 				const f = funding as IAssetConversionFunding;
+				// Z7 (#2151 Step 4c1): to an asset the proof digest binds the
+				// candidate's funding proofs, so equal final_acks mean equal proofs.
+				if (
+					a.terms!.direction === 'to-asset' &&
+					(!Buffer.isBuffer(f.fundingProofs) ||
+						!f.proofDigest.equals(sha256(f.fundingProofs)))
+				)
+					throw new Error(FINALIZE);
 				let frozen: Transaction;
 				try {
 					frozen = Transaction.fromBuffer(f.transaction);
@@ -1884,6 +2669,10 @@ export class AssetConversionTransport {
 				throw new Error(CHECKPOINT);
 			a.state = 'securing';
 		}
+		if (a.state === 'secured') {
+			await this.fundingStep(a);
+			return;
+		}
 		if (a.state !== 'securing') return;
 		const round = a.round!;
 		const host = this.host!;
@@ -1925,7 +2714,6 @@ export class AssetConversionTransport {
 		);
 		if (!isRecord(receipt)) throw new Error(RETAIN);
 		const exits = round.checkReceipt(receipt as never, a.handle);
-		// From here to the fence all is synchronous.
 		this.runtime!.storage.retainFinalConversionExits(
 			a.id,
 			exits,
@@ -1933,7 +2721,355 @@ export class AssetConversionTransport {
 		);
 		a.retained = exits.digest;
 		a.state = 'secured';
-		if (a.initiator) this.abort(a, FENCE);
+		// The agreement deadline gives way to the funding deadline, which does
+		// not depend on quiescenceTimeoutMs; the taker first waits for the
+		// giver's packet (V2-S7). The hand-off clears it.
+		if (a.deadline) clearTimeout(a.deadline);
+		a.deadline = this.timer(
+			a.giver ? FUNDING_STEP_MS : 2 * FUNDING_STEP_MS,
+			this.bounded(a, () => {
+				if (!a.ended) this.fail(a, TIMED_OUT);
+			})
+		);
+		await this.fundingStep(a);
+	}
+
+	// ---- The funding step (#2151 Step 4c1, section 5) ----
+
+	/**
+	 * The peer's tx_signatures in a signing state, outside a funding step
+	 * (section 2): the giver fails, since the taker never signs first; the
+	 * taker keeps the first copy in `securing` or `secured`, drops an
+	 * identical second one and fails on a different one, and runs its step
+	 * once it is secured. In `agreed` and `constructing` it is unexpected.
+	 */
+	private peerFunding(a: IAttempt, payload: Buffer): void {
+		if (a.giver) {
+			this.fail(a, F.takerFirst);
+			return;
+		}
+		if (a.state !== 'securing' && a.state !== 'secured') {
+			this.fail(a, UNEXPECTED);
+			return;
+		}
+		if (a.giverFunding) {
+			if (!a.giverFunding.equals(payload)) this.fail(a, UNEXPECTED);
+			return;
+		}
+		let names = false;
+		try {
+			const msg = decodeTxSignaturesMessage(payload, { taproot: true });
+			names =
+				msg.channelId.equals(this.channelId(a)) &&
+				!!a.candidateHash &&
+				msg.txid.equals(a.candidateHash);
+		} catch {
+			names = false;
+		}
+		if (!names) {
+			this.fail(a, UNEXPECTED);
+			return;
+		}
+		a.giverFunding = Buffer.from(payload);
+		if (a.state === 'secured') this.enqueue(a, () => this.advance(a));
+	}
+
+	/**
+	 * A side's funding step, once it is secured (the taker also needs the
+	 * giver's packet): 5.3 at the giver, 5.4 at the taker. Every check fails
+	 * the attempt by 4b's rule; the hand-off is the release.
+	 */
+	private async fundingStep(a: IAttempt): Promise<void> {
+		if (a.fundingStarted || (!a.giver && !a.giverFunding)) return;
+		a.fundingStarted = true;
+		a.funding = true;
+		a.waiting = [];
+		const host = this.host!;
+		const storage = this.runtime!.storage;
+		const f = a.round!.fundingFacts(a.handle!);
+		const id = this.channelId(a);
+		this.fundingCurrent(a);
+		if (!a.giver)
+			finalSpliceFunding.verifyFinalSpliceContribution(
+				f.c,
+				f.terms,
+				id,
+				a.giverFunding!,
+				false,
+				f.localNonce,
+				f.peerNonce
+			);
+		await this.verifyPeerInputs(a, f);
+		this.fundingCurrent(a);
+		// A local coin another conversion or a splice holds (v2.2).
+		const local = f.c.localInputs.map(
+			(i) =>
+				Buffer.from(f.c.tx.ins[i].hash).reverse().toString('hex') +
+				':' +
+				f.c.tx.ins[i].index
+		);
+		if (local.length) {
+			const held = storage.loadFinalSpliceWalletOutpoints();
+			if (local.some((o) => held.has(o))) throw new Error(F.reserved);
+		}
+		const ours = await finalSpliceFunding.signConversionSpliceFunding(
+			f.c,
+			f.terms,
+			id,
+			f.key,
+			f.localNonce,
+			f.peerNonce,
+			f.authority,
+			f.exits,
+			(outpoints) =>
+				storage.reserveFinalConversionFunding(a.id, a.retained!, outpoints),
+			async (unsigned, indices, prevouts) => {
+				const answer = await this.hostCall(() =>
+					host.signConversionFunding(
+						this.ctxCopy(a),
+						Buffer.from(f.finalDigest),
+						unsigned,
+						[...indices],
+						prevouts
+					)
+				);
+				this.fundingCurrent(a);
+				const value: unknown = answer.ok ? answer.value : undefined;
+				if (
+					!Array.isArray(value) ||
+					value.length !== indices.length ||
+					value.some(
+						(w) => !Array.isArray(w) || w.some((item) => !Buffer.isBuffer(item))
+					)
+				)
+					throw new Error(F.signFunding);
+				return (value as Buffer[][]).map((w) => w.map((b) => Buffer.from(b)));
+			}
+		);
+		this.fundingCurrent(a);
+		let transaction: Transaction | undefined;
+		if (a.giver) this.giverFee(f, ours);
+		else
+			transaction = finalSpliceFunding.assembleFinalSplice(
+				f.c,
+				f.terms,
+				id,
+				f.localNonce,
+				f.peerNonce,
+				ours,
+				a.giverFunding!
+			);
+		this.handOff(a, f, ours, transaction);
+	}
+
+	/**
+	 * The post-retain recheck (5.1): the attempt is live and secured, no exit
+	 * is requested, the parent reads with this digest's pending check
+	 * skipped, the terms hold, and the parent is the snapshot's.
+	 */
+	private fundingCurrent(a: IAttempt): void {
+		if (!this.still(a, 'secured')) throw STALE;
+		if (this.records?.conversionSigningAuthority().exitRequest(a.id))
+			throw new Error(CLOSED);
+		const s = a.snapshot!;
+		const parent = this.preconditions(a.id, a.retained);
+		this.recheck(a, parent);
+		if (
+			parent.txid !== s.txid ||
+			parent.outputIndex !== s.outputIndex ||
+			parent.height !== s.height ||
+			parent.localBalanceMsat !== s.localBalanceMsat ||
+			parent.remoteBalanceMsat !== s.remoteBalanceMsat
+		)
+			throw new Error(T.parent);
+	}
+
+	/** The unspent check of the peer's wallet inputs (5.2), on its schedule. */
+	private async verifyPeerInputs(
+		a: IAttempt,
+		f: IConversionFundingFacts
+	): Promise<void> {
+		const { c } = f;
+		if (!c.peerInputs.length) return;
+		const verify = this.deps.verifyInput;
+		if (!verify) throw new Error(F.inputUnverified);
+		for (const wait of UNSPENT_SCHEDULE_MS) {
+			if (wait)
+				await new Promise<void>((done) => {
+					this.timer(wait, done);
+				});
+			this.fundingCurrent(a);
+			let unspent = true;
+			for (const index of c.peerInputs) {
+				const input = c.tx.ins[index];
+				const answer = await this.hostCall(() =>
+					verify({
+						txid: Buffer.from(input.hash),
+						vout: input.index,
+						scriptPubKey: Buffer.from(c.scripts[index])
+					})
+				);
+				this.fundingCurrent(a);
+				const verdict = answer.ok ? answer.value : 'unknown';
+				if (verdict === 'unknown') unspent = false;
+				else if (verdict !== 'unspent') throw new Error(F.inputSpent);
+			}
+			if (unspent) return;
+		}
+		throw new Error(F.inputUnverified);
+	}
+
+	/** The giver's fee check (S3): its own witnesses, and each taker input at two 73-byte items. */
+	private giverFee(f: IConversionFundingFacts, ours: Buffer): void {
+		const { c } = f;
+		const msg = decodeTxSignaturesMessage(ours, { taproot: true });
+		const tx = c.tx.clone();
+		tx.setWitness(c.sharedIndex, [Buffer.alloc(64)]);
+		for (const [pos, index] of c.localInputs.entries())
+			tx.setWitness(index, msg.witnesses[pos]);
+		for (const index of c.peerInputs)
+			tx.setWitness(index, [Buffer.alloc(73), Buffer.alloc(73)]);
+		const fee =
+			c.values.reduce((sum, v) => sum + BigInt(v), 0n) -
+			tx.outs.reduce((sum, o) => sum + BigInt(o.value), 0n);
+		if (
+			tx.weight() > MAX_STANDARD_TX_WEIGHT ||
+			finalSpliceFeeError(fee, tx.weight(), f.terms, tx.ins.length === 1)
+		)
+			throw new Error(F.giverFee);
+	}
+
+	/** The release's `funding` (6.1, v2.1). */
+	private releaseRecord(
+		a: IAttempt,
+		f: IConversionFundingFacts,
+		ours: Buffer,
+		transaction?: Transaction
+	): IFinalConversionFunding {
+		const { c, terms } = f;
+		const hex = (b: Buffer): string => Buffer.from(b).toString('hex');
+		const roots = terms.conversionRoots ?? {};
+		return {
+			role: a.giver ? 'giver' : 'taker',
+			wire: hex(ours),
+			...(!a.giver && {
+				peerWire: hex(a.giverFunding!),
+				transaction: transaction!.toHex()
+			}),
+			unsigned: c.tx.toHex(),
+			fundingIndex: c.fundingIndex,
+			sharedIndex: c.sharedIndex,
+			localInputs: [...c.localInputs],
+			peerInputs: [...c.peerInputs],
+			scripts: c.scripts.map(hex),
+			values: c.values.map((v) => String(v)),
+			localNonce: hex(f.localNonce),
+			peerNonce: hex(f.peerNonce),
+			localTxComplete: hex(f.localTxComplete),
+			peerTxComplete: hex(f.peerTxComplete),
+			terms: {
+				parent: terms.parent.toHex(),
+				parentIndex: terms.parentIndex,
+				oldLocalKey: hex(terms.oldLocalKey),
+				oldPeerKey: hex(terms.oldPeerKey),
+				newLocalKey: hex(terms.newLocalKey),
+				newPeerKey: hex(terms.newPeerKey),
+				conversionRoots: {
+					...(roots.parent && { parent: hex(roots.parent) }),
+					...(roots.candidate && { candidate: hex(roots.candidate) })
+				},
+				localIsSpliceInitiator: terms.localIsSpliceInitiator,
+				localDelta: String(terms.localDelta),
+				peerDelta: String(terms.peerDelta),
+				localFeeBudget: String(terms.localFeeBudget),
+				feerate: terms.feerate,
+				dust: String(terms.dust),
+				locktime: terms.locktime
+			}
+		};
+	}
+
+	/**
+	 * The release and the hand-off (8.1, M1): one synchronous step. The held
+	 * peer messages first, then the release, then a strict read of the
+	 * scope: the packet sent is the one read back from disk. The live
+	 * attempt then ends with nothing withdrawn, dropped or told, and the
+	 * released entry takes the channel. Only after that are the packet sent,
+	 * the candidate broadcast and watched and the giver's timer armed, each
+	 * contained.
+	 */
+	private handOff(
+		a: IAttempt,
+		f: IConversionFundingFacts,
+		ours: Buffer,
+		transaction?: Transaction
+	): void {
+		const waiting = a.waiting ?? [];
+		a.funding = false;
+		a.waiting = undefined;
+		for (const m of waiting) {
+			if (m.type === M.TX_ABORT) {
+				this.peerAbort(a, m.payload);
+				return;
+			}
+			if (a.giver) {
+				this.fail(a, F.takerFirst);
+				return;
+			}
+			if (!m.payload.equals(a.giverFunding!)) {
+				this.fail(a, UNEXPECTED);
+				return;
+			}
+		}
+		const storage = this.runtime!.storage;
+		const digest = a.retained!;
+		let failure: unknown;
+		try {
+			storage.releaseFinalConversionExits(
+				a.id,
+				digest,
+				this.releaseRecord(a, f, ours, transaction)
+			);
+		} catch (error) {
+			failure = error;
+		}
+		let found: IReleasedFinalConversion | undefined;
+		try {
+			found = storage
+				.releasedFinalConversions(a.id)
+				.find((r) => r.digest === digest);
+		} catch (error) {
+			// Nothing is known to be on disk: quiet and refused, nothing sent.
+			this.end(a, RELEASED, true);
+			this.unreadable(
+				a.id,
+				a.peer,
+				error,
+				a.giver ? 'giver' : 'taker',
+				digest,
+				a.attempt
+			);
+			return;
+		}
+		if (!found) {
+			this.fail(a, failure === undefined ? NOT_RELEASED : message(failure));
+			return;
+		}
+		this.end(a, RELEASED, true);
+		const e = this.restore(a.id, a.peer, found, a.attempt, false);
+		const id = a.id;
+		if (failure !== undefined)
+			this.contained(id, () => this.deps.report(id, message(failure)));
+		if (e.role === 'taker' && e.transaction)
+			this.contained(
+				id,
+				() => this.deps.broadcast?.(Buffer.from(e.transaction!))
+			);
+		this.contained(id, () =>
+			this.deps.send(e.peer, M.TX_SIGNATURES, Buffer.from(e.wire!))
+		);
+		this.contained(id, () => this.watchCandidate(id, e));
+		this.armGiverTimer(id, e);
 	}
 
 	/** Section 3's layout steps, once the side holds both proposals; then its layout_ack. */
@@ -2293,6 +3429,17 @@ export class AssetConversionTransport {
 	 */
 	private abort(a: IAttempt, text: string): void {
 		if (a.ended || a.state === 'aborting') return;
+		// A failed funding step takes a held peer tx_abort as the peer's end,
+		// and drops a held tx_signatures (V2-S1).
+		if (a.funding) {
+			const held = a.waiting?.find((m) => m.type === M.TX_ABORT);
+			a.funding = false;
+			a.waiting = undefined;
+			if (held) {
+				this.peerAbort(a, held.payload);
+				return;
+			}
+		}
 		const failure = this.withdraw(a, text);
 		a.sent = text;
 		// After our candidate commitment_signed left, the peer may be finishing
@@ -2342,13 +3489,17 @@ export class AssetConversionTransport {
 	 * phase bound), then tell the host when it verified the terms and was
 	 * not told at the side's own tx_abort (Z1).
 	 */
-	private end(a: IAttempt, text: string): void {
+	private end(a: IAttempt, text: string, released = false): void {
 		if (a.ended) return;
 		a.ended = true;
 		a.endText = text;
 		a.held = false;
+		a.funding = false;
+		a.waiting = undefined;
 		this.clearTimers(a);
 		if (this.attempts.get(a.id) === a) this.attempts.delete(a.id);
+		// A released attempt (8.1 step 3): no tombstone, no withdrawal, no tell.
+		if (released) return;
 		// A late commitment_signed naming the candidate is dropped (W1).
 		if (a.candidateHash)
 			this.tombstones.set(a.id, {
@@ -2368,8 +3519,12 @@ export class AssetConversionTransport {
 		a.told = true;
 		const host = this.host,
 			ctx = this.ctxCopy(a);
+		const retained = a.retained;
 		void this.hostCall(() => host.abandonConversion(ctx, text)).then((r) => {
-			if (!r.ok && r.error !== undefined)
+			// A dropped candidate is marked told once the host answered (Z1).
+			if (r.ok) {
+				if (retained !== undefined) this.markTold(a.id, retained);
+			} else if (r.error !== undefined)
 				this.deps.report(
 					a.id,
 					'Asset conversion host abandon failed: ' + r.error
@@ -2515,7 +3670,7 @@ export class AssetConversionTransport {
 	}
 
 	/** Section 4's rules: the storage reader's, then the funding depth and the splice transports. */
-	private preconditions(id: string): IAssetConversionParent {
+	private preconditions(id: string, digest?: string): IAssetConversionParent {
 		const reader = this.runtime
 			? finalBranchReaders(this.runtime.storage)?.assetConversionParent
 			: undefined;
@@ -2523,7 +3678,7 @@ export class AssetConversionTransport {
 			throw new Error(
 				'Asset conversion requires an original conversion wallet'
 			);
-		const parent = reader(id);
+		const parent = reader(id, digest);
 		if (!this.deps.hasDepth(id))
 			throw new Error('Asset conversion requires a confirmed live funding');
 		if (this.deps.busy(id))

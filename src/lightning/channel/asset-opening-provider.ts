@@ -246,7 +246,13 @@ export interface IAssetConversionPlan {
 export interface IAssetConversionFunding {
 	layoutDigest: Buffer;
 	transaction: Buffer;
-	/** To an asset: the transfer proofs into the candidate's funding. To bitcoin: those of the withdrawals. 32 bytes. */
+	/**
+	 * To an asset: the transfer proofs into the candidate's funding. To
+	 * bitcoin: those of the withdrawals. 32 bytes. To an asset it must be
+	 * sha256(fundingProofs) (#2151 Step 4c1, Z7), so equal final_acks mean
+	 * byte-equal candidate proofs: both hosts must build byte-identical
+	 * `fundingProofs`, and hosts that do not fail at the final_ack.
+	 */
 	proofDigest: Buffer;
 	/** To an asset only: the candidate's funding root, 32 bytes. */
 	fundingRoot?: Buffer;
@@ -334,8 +340,8 @@ export interface IAssetConversionExitReceipt {
 
 /**
  * The conversion surface of a host (#2151): the terms calls, the planner
- * calls and, since Step 4b, the exit calls. This build signs the
- * candidate's exits and first commitments, and no funding.
+ * calls, since Step 4b, the exit calls and, since Step 4c1, the funding
+ * call: the quote giver signs its wallet inputs first, the taker second.
  */
 export interface IAssetConversionHost {
 	assetConversionVersion: 1;
@@ -352,7 +358,7 @@ export interface IAssetConversionHost {
 		terms: IAssetConversionTerms,
 		digest: Buffer
 	): Promise<boolean>;
-	/** Called once for an attempt this host verified, with the end's text: when the attempt ends, or, for an attempt that sends its own tx_abort, as soon as its withdrawal is on disk, with the tx_abort's text. The channel can then stay held for up to 30 seconds, until the peer echoes the tx_abort or its bound expires, so a new conversion or update of the channel may be refused with the in-progress text until then. After a restart it may also be called for an attempt from before it, which this process never saw, and may then repeat a call made before the restart; it must be idempotent. It is final, even while a planner call is pending. Since Step 4b it also releases what the host retained for the attempt's candidate, its exits and, to bitcoin, the withdrawal receipts: the candidate was dropped and can never confirm, and a retain that finishes after this call is released too. The attempt id can repeat; the final digest names the candidate. */
+	/** Called once for an attempt this host verified, with the end's text: when the attempt ends, or, for an attempt that sends its own tx_abort, as soon as its withdrawal is on disk, with the tx_abort's text. The channel can then stay held for up to 30 seconds, until the peer echoes the tx_abort or its bound expires, so a new conversion or update of the channel may be refused with the in-progress text until then. After a restart it may also be called for an attempt from before it, which this process never saw, and may then repeat a call made before the restart; it must be idempotent per attempt id. It is final, even while a planner call is pending. Since Step 4c1 it can arrive while `signConversionFunding` is still pending, and the engine then discards that answer; it never comes for an attempt whose funding was released. Since Step 4b it also releases what the host retained for the attempt's candidate, its exits and, to bitcoin, the withdrawal receipts: the candidate was dropped and can never confirm, and a retain that finishes after this call is released too. The attempt id can repeat; the final digest names the candidate. */
 	abandonConversion(
 		ctx: IAssetConversionContext,
 		reason: string
@@ -400,6 +406,27 @@ export interface IAssetConversionHost {
 			Record<'local' | 'remote', Transaction>
 		>
 	): Promise<IAssetConversionExitReceipt>;
+	/**
+	 * Sign this side's own wallet inputs of the candidate funding (#2151 Step
+	 * 4c1): one witness stack per entry of `indices`, in order, and `[]` when
+	 * `indices` is empty. It is the host's last check before a witness
+	 * leaves, on both sides: the host checks `unsigned` against the layout it
+	 * prepared and the terms it agreed (the outputs, its own inputs, the
+	 * candidate funding output and the fee) and its own expiry, signs only its
+	 * own wallet inputs, and a throw is a decline. The engine verifies every
+	 * witness before it sends one. Once it returns witnesses, the host keeps
+	 * those inputs unspent until the candidate is adopted or the conversion
+	 * cancelled, since spending one cancels the candidate. If the attempt
+	 * ends before its release, `abandonConversion` follows; after a release
+	 * it never comes, and the channel stays quiet, also with no host.
+	 */
+	signConversionFunding(
+		ctx: IAssetConversionContext,
+		finalDigest: Buffer,
+		unsigned: Transaction,
+		indices: number[],
+		prevouts: { scripts: Buffer[]; values: bigint[] }
+	): Promise<Buffer[][]>;
 }
 
 /** Explicit host support for private dual-funded asset openings on regtest. */
@@ -521,4 +548,12 @@ export interface IAuxiliaryDualFunding
 			Record<'local' | 'remote', Transaction>
 		>
 	): Promise<IAssetConversionExitReceipt>;
+	/** See `IAssetConversionHost.signConversionFunding` (#2151 Step 4c1). */
+	signConversionFunding?(
+		ctx: IAssetConversionContext,
+		finalDigest: Buffer,
+		unsigned: Transaction,
+		indices: number[],
+		prevouts: { scripts: Buffer[]; values: bigint[] }
+	): Promise<Buffer[][]>;
 }
