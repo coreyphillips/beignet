@@ -58,7 +58,6 @@ interface IOpeningConnection {
 	deferredSplice?: IFinalOpeningMessage[];
 }
 
-/** Bind the durable opening transcript to one peer and serialize wallet and chain lookups. */
 /** The asset conversion's reconnect hooks (#2151 Step 4c1, section 11). */
 export interface IFinalConversionReconnect {
 	/** Our channel_reestablish's conversion fields (11.1), or none. */
@@ -83,6 +82,7 @@ export interface IFinalConversionReconnect {
 	established(id: string, peer: string): void;
 }
 
+/** Bind the durable opening transcript to one peer and serialize wallet and chain lookups. */
 export class FinalOpeningTransport {
 	private readonly commitments: FinalCommitmentTransport;
 	private readonly queues = new Map<string, IOpeningQueue>();
@@ -968,7 +968,10 @@ export class FinalOpeningTransport {
 					const openingTxid = Transaction.fromHex(
 						candidate.fundingTxHex
 					).getHash();
-					const assetBranch = (): boolean =>
+					// The branch is chosen once, here, and the hook's `known` and the
+					// choice below read the same value (diff review N3).
+					const assetBranch =
+						!activeUpdate &&
 						!!(
 							(session.assetEvidence || this.recordedType(id, 'asset')) &&
 							currentKindOf(storage, id, 'asset') === 'asset' &&
@@ -986,7 +989,7 @@ export class FinalOpeningTransport {
 										(!!this.splice?.latestAborted(id) ||
 											!!this.splice?.reconnectTxid(id)?.equals(txid))
 									);
-								if (assetBranch())
+								if (assetBranch)
 									return !!assetSpliceReconnectStartTxid(storage, id)?.equals(
 										txid
 									);
@@ -1039,14 +1042,7 @@ export class FinalOpeningTransport {
 						this.replayClose(id);
 						return;
 					}
-					if (
-						(session.assetEvidence || this.recordedType(id, 'asset')) &&
-						currentKindOf(storage, id, 'asset') === 'asset' &&
-						storage.canSpliceDualFundedAssets &&
-						opening.funding &&
-						opening.readyExchanged &&
-						this.negotiated(peer).splice
-					) {
+					if (assetBranch) {
 						const msg = decodeChannelReestablishMessage(reestablish, {
 							finalTaproot: true
 						});

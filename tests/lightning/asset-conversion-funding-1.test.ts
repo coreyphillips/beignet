@@ -264,6 +264,49 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 		});
 	});
 
+	describe('F2c. a held tx_abort behind a held taker packet (diff review N2)', () => {
+		it("F2c. a taker tx_signatures, then a tx_abort, during the giver's gated host call: the held tx_abort is taken by peerAbort and the giver sends no T.takerFirst", async () => {
+			const p = await fundingPair(s, 'plain');
+			const G = giverSide(p);
+			const K = (1 - G) as 0 | 1;
+			const g = gate();
+			p.hosts[G].fundingSigner = async (
+				_c,
+				_d,
+				unsigned,
+				indices,
+				prevouts
+			): Promise<Buffer[][]> => {
+				await g.wait;
+				return stubCoinWitnesses(unsigned, indices, prevouts);
+			};
+			await startFunding(p, 0);
+			const mark = p.link.sent.length;
+			p.link.inject(
+				K,
+				MessageType.TX_SIGNATURES,
+				forgedTxSignatures(
+					p.channelId,
+					internalHash(candidateTxidOf(p.stores[G], p.id))
+				)
+			);
+			p.link.inject(
+				K,
+				MessageType.TX_ABORT,
+				txAbort(p.channelId, 'taker leaves')
+			);
+			await p.settle();
+			g.open();
+			await p.settle();
+			expect(abortsFrom(p, G, mark), 'the echo only').to.deep.equal([
+				'taker leaves'
+			]);
+			expect(txSignaturesFrom(p, G)).to.deep.equal([]);
+			for (const i of [G, K])
+				expect(kindsOf(p, i)).to.not.include('conversion-released');
+		});
+	});
+
 	describe('F3 and F4. the taker holds the giver packet', () => {
 		/** Gate the taker's retain, so it stays `securing` while the giver releases. */
 		function holdTakerRetain(p: IConversionPair, K: 0 | 1): () => void {
@@ -552,6 +595,52 @@ describe('Asset conversion funding 1: order and checks (#2151 Step 4c1, 15.1)', 
 			expect(abortsFrom(p, G, mark), 'held until the hand-off').to.deep.equal(
 				[]
 			);
+			g.open();
+			await p.settle();
+			expect(abortsFrom(p, G, mark), 'one echo').to.deep.equal([
+				'taker leaves'
+			]);
+			expect(txSignaturesFrom(p, G)).to.deep.equal([]);
+			expect(kindsOf(p, G).slice(0, 3)).to.deep.equal([
+				'conversion-exits',
+				'funding-reserved',
+				'conversion-dropped'
+			]);
+			expect(kindsOf(p, K).slice(0, 2)).to.deep.equal([
+				'conversion-exits',
+				'conversion-dropped'
+			]);
+			for (const i of [G, K]) {
+				expect(
+					attemptEvents(p.stores[i], p.id)
+						.map((e) => e.kind)
+						.slice(-1),
+					'side ' + i + ' withdrawn'
+				).to.deep.equal(['conversion-withdrawn']);
+				expect(abandoned(p, i), 'side ' + i + ' told').to.have.length(1);
+			}
+		});
+	});
+
+	describe('F7c. a held tx_abort at a failed funding step (diff review S2)', () => {
+		it("F7c. a taker tx_abort during the giver's gated host call that then declines: no release, the tx_abort echoed once by peerAbort, and the 4b end at both sides (section 2)", async () => {
+			const p = await fundingPair(s, 'plain');
+			const G = giverSide(p);
+			const K = (1 - G) as 0 | 1;
+			const g = gate();
+			p.hosts[G].fundingSigner = async (): Promise<never> => {
+				await g.wait;
+				throw new Error('The stub host declines after its gate');
+			};
+			await startFunding(p, 0);
+			const mark = p.link.sent.length;
+			p.link.inject(
+				K,
+				MessageType.TX_ABORT,
+				txAbort(p.channelId, 'taker leaves')
+			);
+			await p.settle();
+			expect(abortsFrom(p, G, mark), 'held').to.deep.equal([]);
 			g.open();
 			await p.settle();
 			expect(abortsFrom(p, G, mark), 'one echo').to.deep.equal([

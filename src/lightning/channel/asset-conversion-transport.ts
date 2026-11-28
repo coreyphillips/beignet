@@ -358,6 +358,8 @@ interface IReleased {
 	replayed?: boolean;
 	/** The rebroadcast of 11.2 ran on this connection. */
 	rebroadcast?: boolean;
+	/** An invalid taker packet was reported on this connection (5.5). */
+	takerReported?: boolean;
 	funding?: IFinalConversionFunding;
 	ref?: IFinalFundingReference;
 }
@@ -672,6 +674,8 @@ export class AssetConversionTransport {
 	private readonly toldNow = new Set<string>();
 	/** Attempts whose host answered while their record was an orphan: marked told at its withdrawal. */
 	private readonly toldOk = new Set<string>();
+	/** `restoreReleased` ran: a later first-use entry restores its own watch and rebroadcast (M2). */
+	private restoredReleased = false;
 	/** A next_funding_txid the conversion took on this connection, answered once it is established (11.2). */
 	private readonly reconnects = new Map<
 		string,
@@ -948,7 +952,12 @@ export class AssetConversionTransport {
 				const storage = this.deps.storage!;
 				for (const d of storage.untoldFinalConversionDrops()) {
 					const key = d.channelId + ':' + d.attempt;
-					if (!d.record || this.toldNow.has(key)) continue;
+					if (
+						!d.record ||
+						this.toldNow.has(key) ||
+						this.holdsRelease(d.channelId)
+					)
+						continue;
 					this.toldNow.add(key);
 					const ctx = recordContext(d.channelId, d.record);
 					void this.hostCall(() => host.abandonConversion(ctx, RESTART)).then(
@@ -971,11 +980,28 @@ export class AssetConversionTransport {
 	/** The host answered the tell of `attempt`: its dropped candidates are marked told (section 12). */
 	private toldDrops(id: string, attempt: string): void {
 		try {
+			if (this.holdsRelease(id)) return;
 			for (const d of this.deps.storage?.untoldFinalConversionDrops() ?? [])
 				if (d.channelId === id && d.attempt === attempt)
 					this.markTold(id, d.digest);
 		} catch {
 			// Contained: the told pass of the next start tells again.
+		}
+	}
+
+	/**
+	 * A channel with a released, undropped candidate, or whose scope does not
+	 * read (diff review M1): two attempts with identical terms share an
+	 * attempt id, so a drop's id can be the released attempt's, and the host
+	 * never hears `abandonConversion` for it. Its drops stay untold until
+	 * Step 5 or Step 6 resolves the channel.
+	 */
+	private holdsRelease(id: string): boolean {
+		if (this.released.has(id)) return true;
+		try {
+			return !!this.deps.storage?.releasedFinalConversions(id).length;
+		} catch {
+			return true;
 		}
 	}
 
@@ -1030,7 +1056,17 @@ export class AssetConversionTransport {
 		} catch (error) {
 			return this.unreadable(id, session.peer, error);
 		}
-		return found ? this.restore(id, session.peer, found) : undefined;
+		if (!found) return undefined;
+		// The released attempt's id, from its open record, so its frames are
+		// dropped (8.2, diff review N4).
+		let attempt: Buffer | undefined;
+		try {
+			const open = this.records?.openConversionAttempt(id);
+			attempt = open ? Buffer.from(open.attempt, 'hex') : undefined;
+		} catch {
+			attempt = undefined;
+		}
+		return this.restore(id, session.peer, found, attempt, true, true);
 	}
 
 	/** A released channel of `peer`, if the payload names one. */
@@ -1074,7 +1110,8 @@ export class AssetConversionTransport {
 		peer: string,
 		r: IReleasedFinalConversion,
 		attempt?: Buffer,
-		arm = true
+		arm = true,
+		late = false
 	): IReleased {
 		let ref: IFinalFundingReference | undefined;
 		try {
@@ -1099,6 +1136,9 @@ export class AssetConversionTransport {
 		};
 		this.released.set(id, entry);
 		if (arm) this.armGiverTimer(id, entry);
+		// Read on its first use after the startup restore (8.4, diff review
+		// M2): its watch and rebroadcast run now, as 8.3's do.
+		if (late && this.restoredReleased) this.restoreActions(id, entry);
 		return entry;
 	}
 
@@ -1143,8 +1183,15 @@ export class AssetConversionTransport {
 		broadcast: boolean
 	): void {
 		if (e.funded) return;
-		this.deps.storage!.recordFinalConversionFunded(id, e.digest, tx.toHex());
-		e.funded = tx.toBuffer();
+		const storage = this.deps.storage!;
+		storage.recordFinalConversionFunded(id, e.digest, tx.toHex());
+		// What is broadcast is read back from the committed record (V2-M1,
+		// diff review N1).
+		const funded = storage
+			.releasedFinalConversions(id)
+			.find((r) => r.digest === e.digest)?.funded;
+		if (!funded) throw new Error(NOT_RELEASED);
+		e.funded = Buffer.from(funded, 'hex');
 		if (e.timer) clearTimeout(e.timer);
 		e.timer = undefined;
 		if (broadcast)
@@ -1214,7 +1261,11 @@ export class AssetConversionTransport {
 				Buffer.from(payload)
 			);
 		} catch (error) {
-			this.deps.report(id, F.takerFunding + message(error));
+			// Once per connection (diff review N7).
+			if (!e.takerReported) {
+				e.takerReported = true;
+				this.deps.report(id, F.takerFunding + message(error));
+			}
 			return;
 		}
 		this.recordFunded(id, e, tx, true);
@@ -1373,13 +1424,30 @@ export class AssetConversionTransport {
 
 	/** At startup (8.3): each released candidate's watch, and a funded one rebroadcast. */
 	restoreReleased(): void {
-		for (const [id, e] of this.released) {
-			if (!e.wire) continue;
-			this.contained(id, () => this.watchCandidate(id, e));
-			const raw = e.role === 'taker' ? e.transaction : e.funded;
-			if (raw)
-				this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
+		for (const [id, e] of this.released) this.restoreActions(id, e);
+		this.restoredReleased = true;
+		// Channels the sweep left to their first use (8.4) are read now, so
+		// their watch and rebroadcast run at startup too (diff review M2).
+		if (!this.unswept && !this.unsettled.size) return;
+		let ids: string[] = [];
+		try {
+			ids = this.unswept
+				? (this.deps.storage?.loadFinalDaemonOpenings() ?? []).map(
+						(o) => o.candidate.channelId
+				  )
+				: [...this.unsettled];
+		} catch {
+			ids = [...this.unsettled];
 		}
+		for (const id of ids) this.contained(id, () => void this.releasedFor(id));
+	}
+
+	/** A released entry's startup actions (8.3): its watch, and a funded candidate rebroadcast, each contained. */
+	private restoreActions(id: string, e: IReleased): void {
+		if (!e.wire) return;
+		this.contained(id, () => this.watchCandidate(id, e));
+		const raw = e.role === 'taker' ? e.transaction : e.funded;
+		if (raw) this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
 	}
 
 	/** The candidate's watch (7.2), at the channel's minimum depth. */
@@ -1866,7 +1934,12 @@ export class AssetConversionTransport {
 		// A released entry's per-connection state starts again (10.2, 11.2).
 		for (const e of this.released.values())
 			if (e.peer === peer)
-				e.refused = e.echoed = e.replayed = e.rebroadcast = false;
+				e.refused =
+					e.echoed =
+					e.replayed =
+					e.rebroadcast =
+					e.takerReported =
+						false;
 		for (const [id, u] of [...this.unknownSent])
 			if (u.peer === peer) this.unknownSent.delete(id);
 		for (const [id, r] of [...this.reconnects])
@@ -3024,7 +3097,11 @@ export class AssetConversionTransport {
 				return;
 			}
 			if (a.giver) {
-				this.fail(a, F.takerFirst);
+				// A held tx_abort, also one after this packet, is the peer's end
+				// (section 2, diff review N2).
+				const held = waiting.find((x) => x.type === M.TX_ABORT);
+				if (held) this.peerAbort(a, held.payload);
+				else this.fail(a, F.takerFirst);
 				return;
 			}
 			if (!m.payload.equals(a.giverFunding!)) {

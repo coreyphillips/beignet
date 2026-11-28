@@ -550,6 +550,21 @@ describe('Asset conversion release 2: the parent watch and the timer (#2151 Step
 		});
 	});
 
+	it('W3b. invalid taker packets on one connection are reported once (5.5, diff review N7)', async () => {
+		const { p, G, K, takerPacket } = await unfunded('plain');
+		const kinds = kindsOf(p, G);
+		p.link.clearRules();
+		const bad = flippedPartial(takerPacket);
+		p.link.inject(K, MessageType.TX_SIGNATURES, bad);
+		p.link.inject(K, MessageType.TX_SIGNATURES, bad);
+		await p.settle();
+		expect(
+			p.errors[G].filter((e) => e.startsWith(F.takerFunding))
+		).to.have.length(1);
+		expect(kindsOf(p, G)).to.deep.equal(kinds);
+		expect(conversionQuiet(p.managers[G], p.id)).to.equal(true);
+	});
+
 	it("W4. the candidate's confirmation sends no splice_locked and writes no channel-type record", async () => {
 		const p = await fundingPair(s, 'plain');
 		const G = giverSide(p);

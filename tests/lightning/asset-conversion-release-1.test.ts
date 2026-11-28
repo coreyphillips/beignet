@@ -435,6 +435,98 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 		});
 	});
 
+	describe('R5b. a first-use entry after the startup restore (diff review M2, N4)', () => {
+		for (const way of ['the listing throws', 'restoreSwept throws'] as const)
+			it(`R5b. ${way} at a taker restart: restoreFinalOpeningBroadcasts still restores the candidate watch and rebroadcasts it, and the channel stays quiet (M2)`, async () => {
+				const { p, K, txid } = await released();
+				p.crash(K, {
+					afterCrash: () => {
+						const store = p.stores[K] as unknown as Record<
+							string,
+							(...a: unknown[]) => unknown
+						>;
+						if (way === 'the listing throws')
+							store.withdrawOpenConversionAttempts = (): never => {
+								throw new Error('listing failed');
+							};
+						else {
+							const read = store.releasedFinalConversions.bind(store);
+							let thrown = false;
+							store.releasedFinalConversions = (...a: unknown[]): unknown => {
+								if (!thrown) {
+									thrown = true;
+									throw new Error('transient read failed');
+								}
+								return read(...a);
+							};
+						}
+					}
+				});
+				await p.settle();
+				const w = watchesOf(p, K, txid);
+				const b = broadcastsOf(p, K, txid).length;
+				// As the node does at chain startup, before any message of the channel.
+				p.managers[K].restoreFinalOpeningBroadcasts();
+				expect({
+					watched: watchesOf(p, K, txid) - w,
+					rebroadcast: broadcastsOf(p, K, txid).length - b
+				}).to.deep.equal({ watched: 1, rebroadcast: 1 });
+				expect(conversionQuiet(p.managers[K], p.id), 'quiet').to.equal(true);
+			});
+
+		it("R5c. a first-use entry drops the released attempt's subtype 98 and 99 frames with no warning (8.2, N4)", async () => {
+			const { p, G, K } = await released('asset');
+			p.crash(G, {
+				afterCrash: () => {
+					(
+						p.stores[G] as unknown as {
+							withdrawOpenConversionAttempts(): never;
+						}
+					).withdrawOpenConversionAttempts = (): never => {
+						throw new Error('listing failed');
+					};
+				}
+			});
+			await p.reconnect();
+			expect(conversionQuiet(p.managers[G], p.id), 'first use').to.equal(true);
+			const attempt = Buffer.from(
+				(
+					attemptEvents(p.stores[G], p.id).filter(
+						(e) => e.kind === 'conversion-attempt'
+					) as unknown as { attempt: string }[]
+				).at(-1)!.attempt,
+				'hex'
+			);
+			const splice = (p.managers[G] as unknown as { assetSplice: object })
+				.assetSplice as { custom(...a: unknown[]): void };
+			const routed = sinon.spy(splice, 'custom');
+			const mark = p.link.sent.length;
+			p.link.inject(
+				K,
+				BEIGNET_CUSTOM_MESSAGE_TYPE,
+				encodeCustomMessage(
+					BeignetCustomSubtype.ASSET_SPLICE,
+					Buffer.concat([Buffer.from([0x01, 0x01]), attempt, Buffer.alloc(32)])
+				)
+			);
+			p.link.inject(
+				K,
+				BEIGNET_CUSTOM_MESSAGE_TYPE,
+				encodeCustomMessage(
+					BeignetCustomSubtype.ASSET_SPLICE_CONSENT,
+					Buffer.concat([Buffer.from([0x01]), attempt, Buffer.alloc(64)])
+				)
+			);
+			await p.settle();
+			expect(
+				routed.called,
+				'not routed to the asset splice transport'
+			).to.equal(false);
+			expect(warningsFrom(p, G, mark)).to.deep.equal([]);
+			expect(p.link.connected).to.equal(true);
+		});
+	});
+
 	describe('R6. the hand-off window (M1, V2-M1)', () => {
 		/** Side i's host answers, after running `during` at its call. */
 		function onHostCall(
@@ -627,4 +719,63 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			before + 1
 		);
 	});
+
+	for (const listing of ['a clean sweep', 'a listing that throws'] as const)
+		it(`R7b. a restart (${listing}) tells no host for an untold drop whose attempt id is now the released attempt, and writes nothing (section 12, diff review M1)`, async () => {
+			const p = await fundingPair(s, 'plain', { fundingSigner: 'decline' });
+			const G = giverSide(p);
+			const K = (1 - G) as 0 | 1;
+			// Attempt 1: the giver declines its funding, and its host's abandon fails.
+			p.hosts[G].abandon = (): unknown =>
+				Promise.reject(new Error('host unavailable'));
+			await startFunding(p, 0);
+			expect(kindsOf(p, G), 'attempt 1 dropped, untold').to.deep.equal([
+				'conversion-exits',
+				'funding-reserved',
+				'conversion-dropped'
+			]);
+			const dropAttempt = (
+				eventOf(p.stores[G], p.id, 'conversion-dropped') as { attempt?: string }
+			).attempt;
+			// Attempt 2, identical terms, so the same attempt id: both sides release.
+			p.hosts[G].abandon = (): unknown => undefined;
+			p.hosts[0].fundingSigner = 'sign';
+			p.hosts[1].fundingSigner = 'sign';
+			await startFunding(p, 0);
+			for (const i of [G, K])
+				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
+					'conversion-released'
+				);
+			const records = attemptEvents(p.stores[G], p.id).filter(
+				(e) => e.kind === 'conversion-attempt'
+			) as unknown as { attempt: string }[];
+			expect(records.at(-1)!.attempt, 'the same attempt id').to.equal(
+				dropAttempt
+			);
+			const rows = rowsOf(p);
+			const before = p.hosts[G].calls('abandonConversion').length;
+			p.crash(G, {
+				afterCrash:
+					listing === 'a listing that throws'
+						? (): void => {
+								(
+									p.stores[G] as unknown as {
+										withdrawOpenConversionAttempts(): never;
+									}
+								).withdrawOpenConversionAttempts = (): never => {
+									throw new Error('listing failed');
+								};
+						  }
+						: undefined
+			});
+			await p.settle();
+			await p.reconnect();
+			await p.settle();
+			expect(
+				p.hosts[G].calls('abandonConversion').slice(before),
+				'no abandonConversion'
+			).to.deep.equal([]);
+			expect(rowsOf(p), 'nothing written').to.deep.equal(rows);
+			expect(kindsOf(p, G)).to.not.include('conversion-told');
+		});
 });

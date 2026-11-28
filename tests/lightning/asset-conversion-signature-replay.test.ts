@@ -400,6 +400,37 @@ describe('Asset conversion signature replay (#2151 Step 4c1, 15.5)', function ()
 		).to.be.greaterThan(1);
 	});
 
+	it('P1b. the giver channel_reestablish delivered twice, byte for byte: one replay, no error, both connected (11.2, V2-N1, diff review S3)', async () => {
+		const { p, G, K, takerPacket } = await cutAtTakerPacket('plain', {
+			rounds: 1
+		});
+		p.link.drop(isReestablish(G), true);
+		const mark = p.link.sent.length;
+		const errors = p.errors[K].length;
+		await p.reconnect();
+		const ours = p.link.dropped.filter(isReestablish(G)).at(-1)!.payload;
+		for (let n = 0; n < 2; n++) {
+			p.managers[K].handleMessage(
+				p.nodeIds[G],
+				MessageType.CHANNEL_REESTABLISH,
+				Buffer.from(ours)
+			);
+			await settleLong(p);
+		}
+		expect(
+			txSignaturesFrom(p, K, mark).map((m) => m.payload.toString('hex')),
+			'one replay'
+		).to.deep.equal([takerPacket.toString('hex')]);
+		expect(
+			p.errors[K].slice(errors).filter(
+				(e) => e !== 'Waiting for final channel_reestablish'
+			),
+			'no error'
+		).to.deep.equal([]);
+		for (const i of [G, K])
+			expect(connected(p, i), 'established ' + i).to.equal(true);
+	});
+
 	it('P2b. a disconnect at P7a with the taker never retained: the taker answers T.unknownCandidate, the giver records conversion-unanswered, both establish (M4)', async () => {
 		const p = await fundingPair(s, 'plain');
 		const G = giverSide(p);

@@ -36,6 +36,7 @@ import {
 	candidateTxidOf,
 	depsOf,
 	expectThrows,
+	flippedPartial,
 	FUNDING_REUSED as R,
 	FUNDING_TEXTS as F,
 	fundingPair,
@@ -355,6 +356,94 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 		expect(Transaction.fromHex(atBroadcast!.raw).getId()).to.equal(
 			candidateTxidOf(p.stores[K], p.id)
 		);
+	});
+
+	describe('F12b. the release writer refuses facts that do not rebuild or verify (6.1, diff review S1)', () => {
+		it('F12b. an unsigned of another transaction, a flipped byte in the wire partial, a wrong localInputs and, at the taker, a transaction with a bad witness each fail with "Invalid conversion exits" and write nothing', async () => {
+			const p = await fundingPair(s, 'plain');
+			const G = giverSide(p);
+			const K = (1 - G) as 0 | 1;
+			type Funding = Record<string, unknown> & {
+				unsigned: string;
+				wire: string;
+				sharedIndex: number;
+				transaction?: string;
+			};
+			const cases: [string, 0 | 1, (f: Funding) => Funding][] = [
+				[
+					'an unsigned of another transaction',
+					G,
+					(f): Funding => {
+						const tx = Transaction.fromHex(f.unsigned);
+						tx.locktime += 1;
+						return { ...f, unsigned: tx.toHex() };
+					}
+				],
+				[
+					"a flipped byte in wire's partial",
+					G,
+					(f): Funding => ({
+						...f,
+						wire: flippedPartial(Buffer.from(f.wire, 'hex')).toString('hex')
+					})
+				],
+				['a wrong localInputs', G, (f): Funding => ({ ...f, localInputs: [] })],
+				[
+					'a taker transaction with a bad witness',
+					K,
+					(f): Funding => {
+						const tx = Transaction.fromHex(f.transaction!);
+						const w = tx.ins[f.sharedIndex].witness.map((b) => Buffer.from(b));
+						w[0][0] ^= 1;
+						tx.setWitness(f.sharedIndex, w);
+						return { ...f, transaction: tx.toHex() };
+					}
+				]
+			];
+			const results: Record<string, { error?: string; written: number }> = {};
+			for (const i of [G, K] as const) {
+				const store = p.stores[i] as unknown as Record<
+					string,
+					(...a: unknown[]) => unknown
+				>;
+				const release = store.releaseFinalConversionExits.bind(store);
+				store.releaseFinalConversionExits = (
+					id: unknown,
+					digest: unknown,
+					funding: unknown
+				): unknown => {
+					for (const [what, side, change] of cases) {
+						if (side !== i) continue;
+						const rows = conversionEvents(p.stores[i], p.id).length;
+						let error: string | undefined;
+						try {
+							release(
+								id,
+								digest,
+								change(JSON.parse(JSON.stringify(funding)) as Funding)
+							);
+						} catch (e) {
+							error = (e as Error).message;
+						}
+						results[what] = {
+							error,
+							written: conversionEvents(p.stores[i], p.id).length - rows
+						};
+					}
+					return release(id, digest, funding);
+				};
+			}
+			await startFunding(p, 0);
+			for (const [what] of cases)
+				expect(results[what], what).to.deep.equal({
+					error: R.invalidExits,
+					written: 0
+				});
+			for (const i of [G, K])
+				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
+					'conversion-released'
+				);
+		});
 	});
 
 	describe('F13 and F14. the one-root signer (section 3)', () => {
