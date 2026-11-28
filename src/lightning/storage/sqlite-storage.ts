@@ -369,6 +369,15 @@ interface IFinalOpeningRecord {
 	nonceKey: Buffer;
 }
 
+/** What a fully verified opening read depended on: both stored rows, the locator and the live key index. */
+interface IVerifiedOpeningKey {
+	record: string;
+	nonces: string;
+	channel: string;
+	outpoint: string;
+	index: number | null;
+}
+
 /** The current type without its funding, as the memo keeps it. */
 type IChannelTypeView = Omit<IFinalChannelType, 'funding'>;
 interface IChannelTypeState {
@@ -1714,15 +1723,20 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
-	// Each read still authenticates and decodes both rows, checks the locator and returns fresh objects.
-	// The same funded opening is consulted many times during one splice proof exchange.
-	private verifiedAssetOpening?: {
-		record: string;
-		nonces: string;
-		channel: string;
-		outpoint: string;
-		index: number | null;
-	};
+	// Each read still authenticates and decodes both rows, reads the live key index, checks the locator and returns fresh objects.
+	// The same funded opening is consulted many times during one splice proof exchange, and a plain parent during one conversion.
+	// Each kind keeps its own last fully verified opening, so plain reads never evict the asset one.
+	private verifiedAssetOpening?: IVerifiedOpeningKey;
+	private verifiedPlainOpening?: IVerifiedOpeningKey;
+	/** The memo a read may reuse: an asset opening, or a generation 6 plain one with its session and signing record. */
+	private openingMemo(
+		nonces: IFinalOpeningNonces
+	): 'verifiedAssetOpening' | 'verifiedPlainOpening' | undefined {
+		if (!nonces.session || !nonces.signing) return undefined;
+		if (nonces.session.assetEvidence)
+			return this.assetSpliceWallet ? 'verifiedAssetOpening' : undefined;
+		return this.finalGeneration === 6 ? 'verifiedPlainOpening' : undefined;
+	}
 	private readFinalOpening(
 		row: IFinalOpeningRow,
 		getIndex: (id: string) => number | null = (id) =>
@@ -1738,17 +1752,17 @@ export class SqliteStorage implements IStorageBackend {
 		);
 		const index =
 			nonces.session || nonces.signing ? getIndex(candidate.channelId) : null;
-		const proofKey =
-			this.assetSpliceWallet && nonces.session?.assetEvidence && nonces.signing
-				? {
-						record: sha256(Buffer.from(row.record_json)).toString('hex'),
-						nonces: sha256(Buffer.from(row.nonces_json)).toString('hex'),
-						channel: row.channel_id,
-						outpoint: row.funding_outpoint,
-						index
-				  }
-				: undefined;
-		if (proofKey && isDeepStrictEqual(proofKey, this.verifiedAssetOpening))
+		const memo = this.openingMemo(nonces);
+		const proofKey: IVerifiedOpeningKey | undefined = memo
+			? {
+					record: sha256(Buffer.from(row.record_json)).toString('hex'),
+					nonces: sha256(Buffer.from(row.nonces_json)).toString('hex'),
+					channel: row.channel_id,
+					outpoint: row.funding_outpoint,
+					index
+			  }
+			: undefined;
+		if (memo && isDeepStrictEqual(proofKey, this[memo]))
 			return { candidate, nonces, nonceKey };
 		const evidence = nonces.session?.assetEvidence;
 		if (evidence !== undefined) {
@@ -1819,7 +1833,7 @@ export class SqliteStorage implements IStorageBackend {
 				Buffer.from(candidate.channelType, 'hex')
 			).hasFeature(Feature.SCID_ALIAS)
 		);
-		if (proofKey) this.verifiedAssetOpening = proofKey;
+		if (memo) this[memo] = proofKey;
 		return { candidate, nonces, nonceKey };
 	}
 
