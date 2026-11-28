@@ -7,6 +7,8 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 import { randomBytes } from 'crypto';
+import { Transaction } from 'bitcoinjs-lib';
+import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
 import {
 	decodeChannelReestablishMessage,
 	encodeChannelReestablishMessage
@@ -14,6 +16,7 @@ import {
 import { scratch } from './helpers/channel-type-pairs';
 import { attemptEvents } from './helpers/conversion-attempts';
 import {
+	PAIR_HEIGHT,
 	stubCoinWitnesses,
 	type IConversionPair,
 	type IWireMessage
@@ -219,6 +222,153 @@ describe('Asset conversion signature replay (#2151 Step 4c1, 15.5)', function ()
 			});
 		});
 	}
+
+	describe('P5. a next_funding_txid the plain and asset validators know keeps its base text and outcome (V2-S5)', () => {
+		// Green on the base, which never strips, and green with the code: the
+		// conversion's hook must pass each of these to its validator
+		// unchanged. A plain splice runs on the pair's connection, as 4b's
+		// B18 does; side 0's reestablish is held and delivered to side 1
+		// naming the txid of the case.
+		const ARTIFACT = 'Waiting for final channel_reestablish';
+		const splice = (p: IConversionPair): void => {
+			p.managers[0].startFinalSplice(p.channelId, {
+				// Within the fee budget: with no output, the whole delta is fee.
+				localDelta: '-1000',
+				feeBudget: '2000',
+				feerate: 1000,
+				locktime: PAIR_HEIGHT,
+				inputs: [],
+				outputs: []
+			} as unknown as Parameters<ChannelManager['startFinalSplice']>[1]);
+		};
+		interface ISpliceAttemptView {
+			aborted?: unknown;
+			candidate?: { funding: { fundingTxHex: string } };
+		}
+		const latest = (p: IConversionPair, i: 0 | 1): ISpliceAttemptView =>
+			(
+				p.stores[i].loadFinalSpliceAttempts(
+					p.id
+				) as unknown as ISpliceAttemptView[]
+			).at(-1)!;
+		/** Reconnect, handing side 1 side 0's reestablish with `name` as its next_funding_txid. */
+		async function reconnectNaming(
+			p: IConversionPair,
+			name: (natural: ReturnType<typeof decode>) => Buffer
+		): Promise<{ errors: string[]; aborts: string[] }> {
+			p.link.clearRules();
+			p.link.held.splice(0);
+			p.disconnect();
+			await p.settle();
+			p.link.drop(isReestablish(0), true);
+			const mark = p.link.sent.length;
+			const errors = p.errors[1].length;
+			await p.reconnect();
+			const natural = decode(p.link.dropped.filter(isReestablish(0)).at(-1)!);
+			p.managers[1].handleMessage(
+				p.nodeIds[0],
+				MessageType.CHANNEL_REESTABLISH,
+				encodeChannelReestablishMessage({
+					...natural,
+					nextFundingTxid: name(natural),
+					nextFundingRetransmitFlags: natural.nextFundingRetransmitFlags ?? 0
+				})
+			);
+			await settleLong(p);
+			return {
+				errors: p.errors[1].slice(errors).filter((e) => e !== ARTIFACT),
+				aborts: [...abortsFrom(p, 0, mark), ...abortsFrom(p, 1, mark)]
+			};
+		}
+
+		for (const rounds of [0, 1])
+			describe(`on a plain pair at rounds ${rounds}`, () => {
+				it(`P5 (rounds ${rounds}). an unsigned plain splice in construction, named by the session's agreed txid: accepted, not retired, nothing aborted`, async () => {
+					const p = await fundingPair(s, 'plain', { rounds });
+					p.link.hold('COMMITMENT_SIGNED');
+					splice(p);
+					await p.settle();
+					expect(latest(p, 1).candidate, 'unsigned').to.equal(undefined);
+					const r = await reconnectNaming(p, (n) => n.nextFundingTxid!);
+					expect(r.errors).to.deep.equal([
+						'Splice requires an authenticated peer and negotiated features'
+					]);
+					expect(r.errors).to.not.include(
+						'Peer discarded unsigned splice on reconnect'
+					);
+					expect(r.aborts).to.deep.equal([]);
+					expect(latest(p, 1).aborted, 'not retired').to.equal(undefined);
+					for (const i of [0, 1] as const)
+						expect(connected(p, i)).to.equal(true);
+				});
+
+				it(`P5 (rounds ${rounds}). a plain splice candidate named by our own commitment_signed: accepted, nothing aborted`, async () => {
+					const p = await fundingPair(s, 'plain', { rounds });
+					p.link.hold({ from: 0, name: 'COMMITMENT_SIGNED' });
+					splice(p);
+					await p.settle();
+					const r = await reconnectNaming(p, (n) => n.nextFundingTxid!);
+					expect(r.errors).to.deep.equal([
+						'Splice requires an authenticated peer and negotiated features'
+					]);
+					expect(r.aborts).to.deep.equal([]);
+					expect(latest(p, 1).aborted).to.equal(undefined);
+					for (const i of [0, 1] as const)
+						expect(connected(p, i)).to.equal(true);
+				});
+
+				for (const named of ['its own candidate', 'another txid'] as const)
+					it(`P5 (rounds ${rounds}). an aborted latest plain attempt, named by ${named}: refused with the base text, and no conversion tx_abort`, async () => {
+						const p = await fundingPair(s, 'plain', { rounds });
+						splice(p);
+						await settleLong(p);
+						const a = latest(p, 1);
+						expect(a.aborted, 'the latest attempt is aborted').to.not.equal(
+							undefined
+						);
+						expect(a.candidate, 'with a candidate').to.not.equal(undefined);
+						const txid =
+							named === 'its own candidate'
+								? Transaction.fromHex(
+										a.candidate!.funding.fundingTxHex
+								  ).getHash()
+								: randomBytes(32);
+						const r = await reconnectNaming(p, () => txid);
+						expect(r.errors).to.deep.equal([
+							'Peer retained an unknown splice candidate'
+						]);
+						expect(r.aborts).to.deep.equal([]);
+						expect(connected(p, 1)).to.equal(false);
+					});
+			});
+
+		it('P5 (asset, proposed). a planted construction-start of the asset splice scope, named by its txid: the asset validator accepts it unchanged', async () => {
+			const p = await fundingPair(s, 'asset');
+			const store = p.stores[1];
+			const txid = randomBytes(32).toString('hex');
+			// The asset reconnect validator compares next_funding_txid with the
+			// last construction-start ever written, also of an adopted splice
+			// (asset-splice-reestablish.ts:109-118, 332-337); a planted one is
+			// that start for this check.
+			store.appendAssetSpliceEvent(p.id, store.readAssetSpliceJournal(p.id), {
+				kind: 'construction-start',
+				attempt: randomBytes(32).toString('hex'),
+				finalDigest: randomBytes(32).toString('hex'),
+				txid,
+				initiator: false,
+				localComplete: '',
+				terms: { feerate: 1000, localFeeBudget: '0', dust: '354' }
+			});
+			const r = await reconnectNaming(p, () =>
+				Buffer.from(txid, 'hex').reverse()
+			);
+			expect(r.errors).to.not.include(
+				'Asset reconnect announced an unknown funding'
+			);
+			expect(r.aborts).to.deep.equal([]);
+			expect(connected(p, 1)).to.equal(true);
+		});
+	});
 
 	it('P1 (asset pair). a peer next_local_nonces entry naming the candidate is stripped, so the asset validator accepts the reestablish (V2-N11)', async () => {
 		const { p, G, K, txid } = await cutAtTakerPacket('asset', {});

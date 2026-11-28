@@ -47,7 +47,8 @@ import {
 	flipFrameDigest,
 	marks,
 	OLD_FENCE,
-	SRC_DIR
+	SRC_DIR,
+	endedKinds
 } from './helpers/conversion-signing';
 import {
 	exitPairs,
@@ -138,9 +139,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 							expect(
 								conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
 								'side ' + i + ' no conversion-exits'
-							).to.deep.equal(
-								retains ? ['conversion-exits', 'conversion-dropped'] : []
-							);
+							).to.deep.equal(endedKinds(p, i, retains));
 							if (i !== side)
 								expect(
 									p.hosts[i].calls('retainConversionExits').length > 0,
@@ -218,9 +217,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				expect(
 					conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
 					'side ' + i + ' no conversion-exits'
-				).to.deep.equal(
-					retains ? ['conversion-exits', 'conversion-dropped'] : []
-				);
+				).to.deep.equal(endedKinds(p, i, retains));
 				if (i !== side)
 					expect(
 						p.hosts[i].calls('retainConversionExits').length > 0,
@@ -425,9 +422,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				expect(
 					conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
 					'side ' + i
-				).to.deep.equal(
-					i === 1 ? ['conversion-exits', 'conversion-dropped'] : []
-				);
+				).to.deep.equal(endedKinds(p, i, i === 1));
 			expect(
 				p.hosts[1].calls('retainConversionExits'),
 				'side 1 retain call'

@@ -70,7 +70,8 @@ import {
 	isConstruction,
 	marks,
 	OLD_FENCE,
-	toPhase
+	toPhase,
+	endedKinds
 } from './helpers/conversion-signing';
 import {
 	clean,
@@ -300,9 +301,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				expect(
 					conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
 					'side ' + i
-				).to.deep.equal(
-					retains ? ['conversion-exits', 'conversion-dropped'] : []
-				);
+				).to.deep.equal(endedKinds(p, i, retains));
 				if (i !== side)
 					expect(
 						p.hosts[i].calls('retainConversionExits').length > 0,
@@ -932,7 +931,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			expect(
 				conversionKinds(p.stores[0], p.id).slice(base.conversions[0]),
 				'the initiator retained, then dropped'
-			).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+			).to.deep.equal(endedKinds(p, 0));
 			expect(
 				conversionKinds(p.stores[1], p.id).slice(base.conversions[1]),
 				'the acceptor retained nothing'

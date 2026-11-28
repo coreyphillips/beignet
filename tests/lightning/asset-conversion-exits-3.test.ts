@@ -67,7 +67,8 @@ import {
 	refuseRepair,
 	scopeCounts,
 	toPhase,
-	walletDb
+	walletDb,
+	endedKinds
 } from './helpers/conversion-signing';
 import {
 	claimBytes,
@@ -166,11 +167,10 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				const events = conversionEvents(p.stores[i], p.id).slice(
 					base.conversions[i]
 				);
+				// Each attempt ends the same way (contract v2.4).
 				expect(events.map((e) => e.kind)).to.deep.equal([
-					'conversion-exits',
-					'conversion-dropped',
-					'conversion-exits',
-					'conversion-dropped'
+					...endedKinds(p, i),
+					...endedKinds(p, i)
 				]);
 				expect(events[2].digest, 'a new digest').to.not.equal(events[0].digest);
 				expect(events[1].digest).to.equal(events[0].digest);
@@ -248,7 +248,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			expect(
 				conversionKinds(store, p.id),
 				'retained and dropped'
-			).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+			).to.deep.equal(endedKinds(p, 0));
 			expect(() =>
 				refuseRepair(walletDb(store), authority(store), p.id, store)
 			).to.not.throw();
@@ -503,7 +503,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					]);
 					expect(
 						conversionKinds(p.stores[i], p.id).slice(base.conversions[i])
-					).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+					).to.deep.equal(endedKinds(p, i));
 				}
 			});
 
@@ -527,7 +527,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					expect(
 						conversionKinds(p.stores[i], p.id).slice(base.conversions[i]),
 						'side ' + i + ' signed and retained'
-					).to.deep.equal(['conversion-exits', 'conversion-dropped']);
+					).to.deep.equal(endedKinds(p, i));
 				expect(
 					p.link.sent.slice(mark).filter((m) => m.name === 'TX_SIGNATURES')
 				).to.deep.equal([]);

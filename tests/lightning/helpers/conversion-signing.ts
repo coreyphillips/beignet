@@ -594,25 +594,11 @@ export function expectEnded(
 		'conversion-attempt',
 		'conversion-withdrawn'
 	]);
-	const reserved =
-		retained &&
-		giverSideOf(p.hostLog) === i &&
-		p.hosts[i].calls('signConversionFunding').length > 0;
-	const lastTell = p.hosts[i].calls('abandonConversion').at(-1);
-	const told = retained && !!lastTell?.settled && !lastTell.failed;
+	const { reserved, told } = endFlags(p, i, retained);
 	expect(
 		conversionKinds(store, p.id).slice(base.conversions[i]),
 		'side ' + i + ' conversion scope'
-	).to.deep.equal(
-		retained
-			? [
-					'conversion-exits',
-					...(reserved ? ['funding-reserved'] : []),
-					'conversion-dropped',
-					...(told ? ['conversion-told'] : [])
-			  ]
-			: []
-	);
+	).to.deep.equal(endedKinds(p, i, retained));
 	const scopes = lifecycleScopes(store, p.id, base.rowid[i]).filter(
 		(s) => s === 'conversion' || s === 'conversion-attempt'
 	);
@@ -635,6 +621,47 @@ export function expectEnded(
 	expect(toldTexts, 'side ' + i + ' abandon once').to.have.length(abandons);
 	if (reason !== undefined)
 		expect(toldTexts[0], 'side ' + i + ' reason').to.equal(reason);
+}
+
+/**
+ * The two #2151 Step 4c1 rows of an end after retain (contract v2.4), read
+ * from the host log: `reserved` when side i is the giver and its host was
+ * asked to sign its funding (the reservation is written before that call),
+ * `told` when side i's last abandonConversion answered (Z1).
+ */
+export function endFlags(
+	p: IConversionPair,
+	i: 0 | 1,
+	retained = true
+): { reserved: boolean; told: boolean } {
+	const lastTell = p.hosts[i].calls('abandonConversion').at(-1);
+	return {
+		reserved:
+			retained &&
+			giverSideOf(p.hostLog) === i &&
+			p.hosts[i].calls('signConversionFunding').length > 0,
+		told: retained && !!lastTell?.settled && !lastTell.failed
+	};
+}
+
+/**
+ * Side i's conversion scope after an attempt that ended (contract v2.4):
+ * nothing when it did not retain; else its exits, the giver's
+ * `funding-reserved`, the drop, and the told row once its host answered.
+ */
+export function endedKinds(
+	p: IConversionPair,
+	i: 0 | 1,
+	retained = true
+): string[] {
+	if (!retained) return [];
+	const { reserved, told } = endFlags(p, i, retained);
+	return [
+		'conversion-exits',
+		...(reserved ? ['funding-reserved'] : []),
+		'conversion-dropped',
+		...(told ? ['conversion-told'] : [])
+	];
 }
 
 /** Row marks before an attempt. */

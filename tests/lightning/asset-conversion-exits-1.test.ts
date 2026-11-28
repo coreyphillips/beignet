@@ -542,8 +542,9 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				expect(at, 'attempt and conversion rows when each left').to.deep.equal({
 					[`${I}:COMMITMENT_SIGNED`]: [1, 0],
 					[`${A}:COMMITMENT_SIGNED`]: [1, 0],
-					[`${I}:TX_ABORT`]: [2, 2],
-					[`${A}:TX_ABORT`]: [2, 2]
+					// The giver's tx_abort follows its funding-reserved (v2.4).
+					[`${I}:TX_ABORT`]: [2, I === p.opener ? 3 : 2],
+					[`${A}:TX_ABORT`]: [2, A === p.opener ? 3 : 2]
 				});
 				expect(
 					retainedAtCall,
