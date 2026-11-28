@@ -310,6 +310,8 @@ interface IAttempt {
 	recorded?: number;
 	/** The record's withdrawal was tried: written, or its failure handled. */
 	withdrawing?: boolean;
+	/** The record's withdrawal is on disk. */
+	withdrawn?: boolean;
 	/** The side has sent its own tx_abort. */
 	abortSent?: boolean;
 	/** The text of the side's own tx_abort or decline, which its end repeats. */
@@ -668,6 +670,8 @@ export class AssetConversionTransport {
 	private readonly unknownSent = new Map<string, { peer: string }>();
 	/** Attempts told in this start, by channel and attempt id (section 12). */
 	private readonly toldNow = new Set<string>();
+	/** Attempts whose host answered while their record was an orphan: marked told at its withdrawal. */
+	private readonly toldOk = new Set<string>();
 	/** A next_funding_txid the conversion took on this connection, answered once it is established (11.2). */
 	private readonly reconnects = new Map<
 		string,
@@ -797,6 +801,12 @@ export class AssetConversionTransport {
 			} else if (entry.attempt === undefined) entry.attempt = attempt;
 		}
 		if (withdrawn && known) this.unwithdrawn.delete(id);
+		if (
+			withdrawn &&
+			attempt !== undefined &&
+			this.toldOk.delete(id + ':' + attempt)
+		)
+			this.toldDrops(id, attempt);
 		const listing = unswept?.error;
 		if (unswept) unswept.error = undefined;
 		const host = tell && record ? this.host : undefined;
@@ -2591,14 +2601,6 @@ export class AssetConversionTransport {
 				)
 					throw new Error(FINALIZE);
 				const f = funding as IAssetConversionFunding;
-				// Z7 (#2151 Step 4c1): to an asset the proof digest binds the
-				// candidate's funding proofs, so equal final_acks mean equal proofs.
-				if (
-					a.terms!.direction === 'to-asset' &&
-					(!Buffer.isBuffer(f.fundingProofs) ||
-						!f.proofDigest.equals(sha256(f.fundingProofs)))
-				)
-					throw new Error(FINALIZE);
 				let frozen: Transaction;
 				try {
 					frozen = Transaction.fromBuffer(f.transaction);
@@ -2617,6 +2619,15 @@ export class AssetConversionTransport {
 					f,
 					auths
 				);
+				// Z7 (#2151 Step 4c1): to an asset the proof digest binds the
+				// candidate's funding proofs, so equal final_acks mean equal
+				// proofs. After the candidate's own checks, which keep their texts.
+				if (
+					a.terms!.direction === 'to-asset' &&
+					(!Buffer.isBuffer(f.fundingProofs) ||
+						!f.proofDigest.equals(sha256(f.fundingProofs)))
+				)
+					throw new Error(FINALIZE);
 				a.candidateHash = verified.candidate.tx.getHash();
 				// Section 2.6's checks, before any construction turn.
 				a.round = new ConversionSignatureRound(
@@ -3258,6 +3269,7 @@ export class AssetConversionTransport {
 			const records = this.records;
 			if (!records) throw new Error(NOT_RECORDED);
 			records.withdrawConversionAttempt(a.id, sequence, attempt, text);
+			a.withdrawn = true;
 			return undefined;
 		} catch (error) {
 			this.unwithdrawn.set(a.id, { sequence, attempt, reason: text });
@@ -3519,11 +3531,16 @@ export class AssetConversionTransport {
 		a.told = true;
 		const host = this.host,
 			ctx = this.ctxCopy(a);
-		const retained = a.retained;
 		void this.hostCall(() => host.abandonConversion(ctx, text)).then((r) => {
-			// A dropped candidate is marked told once the host answered (Z1).
+			// A dropped candidate is marked told once the host answered (Z1),
+			// after its withdrawal: an orphan's is marked when it is withdrawn.
+			// Every drop naming the attempt counts, also one of exits that
+			// landed only on the device.
 			if (r.ok) {
-				if (retained !== undefined) this.markTold(a.id, retained);
+				if (!a.signing || !a.attempt) return;
+				const told = a.attempt.toString('hex');
+				if (a.withdrawn) this.toldDrops(a.id, told);
+				else this.toldOk.add(a.id + ':' + told);
 			} else if (r.error !== undefined)
 				this.deps.report(
 					a.id,

@@ -1545,7 +1545,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					: undefined,
 				// #2151 Step 4c1 (7.1): the funding step and the released entries.
 				verifyInput: config.verifyRemoteFundingInput
-					? (input) => config.verifyRemoteFundingInput!(input)
+					? (input): Promise<'unspent' | 'spent-or-missing' | 'unknown'> =>
+							config.verifyRemoteFundingInput!(input)
 					: undefined,
 				broadcast: (raw): void => {
 					this.emit('broadcast:tx', raw);
