@@ -36,7 +36,8 @@ import {
 	updateRound,
 	type IConversionPair,
 	type WireMatch,
-	sharedPair
+	sharedPair,
+	sentTerms
 } from './helpers/conversion-managers';
 import {
 	clean,
@@ -215,7 +216,9 @@ describe('Refusals by a scripted peer (#2151 step 3a, test 6)', function () {
 		p.link.script(1);
 		await run(p);
 		const t = storeTerms(p.stores[0], p.id, { reference: REF });
-		const id = termsIdentity(t);
+		// The scripted acceptor answers the engine's attempt: its id takes the
+		// nonce from the wire (attempt-nonce S1).
+		const id = termsIdentity(t, undefined, 'opener', sentTerms(p, 0).nonce);
 		p.link.send(
 			1,
 			BEIGNET_CUSTOM_MESSAGE_TYPE,
@@ -260,7 +263,7 @@ describe('Refusals by a scripted peer (#2151 step 3a, test 6)', function () {
 		p.link.script(0);
 		const t = storeTerms(p.stores[0], p.id);
 		const id = termsIdentity(t);
-		for (const raw of termsFrames(id.attempt, id.bytes))
+		for (const raw of termsFrames(id.attempt, id.object))
 			p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 		await p.settle();
 		p.link.send(0, MessageType.STFU, stfu(p.channelId, true));

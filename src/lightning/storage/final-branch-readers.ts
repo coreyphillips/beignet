@@ -130,6 +130,8 @@ export interface IFinalBranchReaders {
 	conversionAttemptRows(channelId: string): number;
 	/** Whether the channel's last record is open: its row count is odd. */
 	conversionAttemptOpen(channelId: string): boolean;
+	/** Whether any row of the channel's scope names `attempt` (lowercase hex): an authenticated read, generation 6 only. */
+	conversionAttemptRecorded(channelId: string, attempt: string): boolean;
 	/** The open record and its sequence, or null: an authenticated read, never on an update path. */
 	openConversionAttempt(channelId: string): IOpenConversionAttempt | null;
 	/** The signing authority of a conversion round: the original generation 6 device, outside a transaction (#2151 Step 4b). */

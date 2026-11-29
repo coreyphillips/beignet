@@ -1434,6 +1434,94 @@ export function conversionTransportOf(
 }
 
 /**
+ * The attempt-nonce seam (attempt-nonce 3): `drawNonce` on side i's
+ * transport instance, the private method the initiator draws its nonce
+ * with. `next(nonce)` makes the next draw return a copy of `nonce`, for that
+ * one draw only, then draws go back to the real one (V2-S1); `drawn` holds
+ * what each draw returned. The wrap is assigned on the instance whether or
+ * not the method exists, so on a tree without it nothing calls the wrap. A
+ * crash builds a new manager: wrap that one again.
+ */
+export interface INonceSeam {
+	readonly drawn: Buffer[];
+	next(nonce: Buffer): void;
+	restore(): void;
+}
+export function nonceSeam(manager: ChannelManager): INonceSeam {
+	const transport = conversionTransportOf(manager) as unknown as
+		| { drawNonce?: () => Buffer }
+		| undefined;
+	if (!transport)
+		throw new Error('not implemented: ChannelManager.assetConversion');
+	const had = Object.prototype.hasOwnProperty.call(transport, 'drawNonce');
+	const real = transport.drawNonce;
+	const queue: Buffer[] = [];
+	const drawn: Buffer[] = [];
+	transport.drawNonce = (): Buffer => {
+		const fixed = queue.shift();
+		if (!fixed && !real) throw new Error('not implemented: drawNonce');
+		const nonce = fixed ? Buffer.from(fixed) : real!.call(transport);
+		drawn.push(Buffer.from(nonce));
+		return nonce;
+	};
+	return {
+		drawn,
+		next: (nonce: Buffer): void => {
+			queue.push(Buffer.from(nonce));
+		},
+		restore: (): void => {
+			if (had) transport.drawNonce = real;
+			else delete transport.drawNonce;
+		}
+	};
+}
+
+/**
+ * The recorded-id reader (attempt-nonce 4.3), `conversionAttemptRecorded`
+ * on the store instance, wrapped: the store's registered readers call it on
+ * the instance, so the wrap reaches the transport. `answer` gets the real
+ * reader (undefined on a tree without it) and the arguments; `calls` counts
+ * the reads. A store opened again from its file is a new instance.
+ */
+export type AttemptRecordedReader = (
+	channelId: string,
+	attempt: string
+) => boolean;
+export function wrapAttemptRecorded(
+	store: SqliteStorage,
+	answer: (
+		real: AttemptRecordedReader | undefined,
+		channelId: string,
+		attempt: string
+	) => boolean
+): { calls: () => number; restore: () => void } {
+	const view = store as unknown as {
+		conversionAttemptRecorded?: AttemptRecordedReader;
+	};
+	const had = Object.prototype.hasOwnProperty.call(
+		view,
+		'conversionAttemptRecorded'
+	);
+	const own = view.conversionAttemptRecorded;
+	const real = view.conversionAttemptRecorded?.bind(store);
+	let calls = 0;
+	view.conversionAttemptRecorded = (
+		channelId: string,
+		attempt: string
+	): boolean => {
+		calls++;
+		return answer(real, channelId, attempt);
+	};
+	return {
+		calls: (): number => calls,
+		restore: (): void => {
+			if (had) view.conversionAttemptRecorded = own;
+			else delete view.conversionAttemptRecorded;
+		}
+	};
+}
+
+/**
  * The internal start call, `assetConversion.start(hex id, { reference })`.
  * It rejects with the end's text when the attempt ends before the terms are
  * sent, and otherwise resolves once they are sent (v3.1 item 2). A missing
@@ -1734,16 +1822,32 @@ export function storeTerms(
 }
 
 /**
- * The bytes, D and the attempt id of terms (sections 3 and 6), computed here
- * from the contract's formulas, not by the code under test. `storeTerms`
+ * The fixed test nonce (attempt-nonce 9, "The test nonce"): 32 bytes of 0x6e,
+ * which a raw peer sends in front of its terms unless a test gives another.
+ */
+export const DEFAULT_TEST_NONCE = Buffer.alloc(32, 0x6e);
+
+/**
+ * The bytes, D, the nonce, the conversion_terms object (nonce || bytes) and
+ * the attempt id of terms (sections 3 and 6, attempt-nonce 1 and 2), computed
+ * here from the contract's formulas, not by the code under test. `storeTerms`
  * writes its keys in the canonical order, so JSON.stringify of its result is
- * the canonical form; pass `bytes` for a hand-made form.
+ * the canonical form; pass `bytes` for a hand-made form. The nonce defaults
+ * to DEFAULT_TEST_NONCE: an id the engine drew takes its nonce from the wire
+ * (`readTerms(...).nonce` or `sentTerms`) instead.
  */
 export function termsIdentity(
 	terms: IAssetConversionTerms,
 	bytes = Buffer.from(JSON.stringify(terms), 'ascii'),
-	initiator: Role = 'opener'
-): { bytes: Buffer; digest: Buffer; attempt: Buffer } {
+	initiator: Role = 'opener',
+	nonce: Buffer = DEFAULT_TEST_NONCE
+): {
+	bytes: Buffer;
+	digest: Buffer;
+	attempt: Buffer;
+	nonce: Buffer;
+	object: Buffer;
+} {
 	const digest = createHash('sha256')
 		.update(
 			Buffer.concat([
@@ -1760,8 +1864,11 @@ export function termsIdentity(
 			terms.parent.txid,
 			terms.parent.outputIndex,
 			digest,
-			initiator
-		)
+			initiator,
+			nonce
+		),
+		nonce: Buffer.from(nonce),
+		object: Buffer.concat([nonce, bytes])
 	};
 }
 
@@ -1774,17 +1881,20 @@ export function canonicalBytes(terms: IAssetConversionTerms): Buffer {
 }
 
 /**
- * sha256('asset-conversion-attempt/v1\0' || id || txid (internal) || u32 BE
- * index || D || role), role 0x00 when the opening's opener initiates and
- * 0x01 when its acceptor does (amendment v3.5).
+ * sha256('asset-conversion-attempt/v2\0' || id || txid (internal) || u32 BE
+ * index || D || role || nonce), role 0x00 when the opening's opener
+ * initiates and 0x01 when its acceptor does (amendment v3.5), and nonce the
+ * initiator's 32 bytes (attempt-nonce 1).
  */
 export function attemptIdOf(
 	channelId: string,
 	displayTxid: string,
 	outputIndex: number,
 	digest: Buffer,
-	initiator: Role = 'opener'
+	initiator: Role = 'opener',
+	nonce: Buffer = DEFAULT_TEST_NONCE
 ): Buffer {
+	if (nonce.length !== 32) throw new Error('An attempt nonce is 32 bytes');
 	// Terms whose index is not a u32 have no attempt id of this form. Check 2
 	// refuses them before the acceptor computes one, so any id serves.
 	const index = Buffer.alloc(4);
@@ -1797,12 +1907,13 @@ export function attemptIdOf(
 	return createHash('sha256')
 		.update(
 			Buffer.concat([
-				Buffer.from('asset-conversion-attempt/v1\0', 'ascii'),
+				Buffer.from('asset-conversion-attempt/v2\0', 'ascii'),
 				Buffer.from(channelId, 'hex'),
 				Buffer.from(displayTxid, 'hex').reverse(),
 				index,
 				digest,
-				Buffer.from([initiator === 'opener' ? 0 : 1])
+				Buffer.from([initiator === 'opener' ? 0 : 1]),
+				nonce
 			])
 		)
 		.digest();
@@ -1843,7 +1954,11 @@ export function parseFrame(raw: Buffer): IRawFrame {
 	};
 }
 
-/** The conversion_terms frames of `bytes` (one chunk per 32 KiB). */
+/**
+ * The conversion_terms frames of an object (one chunk per 32 KiB). A raw
+ * sender passes the object, `termsIdentity(...).object`, which is the nonce
+ * and then the terms bytes (attempt-nonce 2); the digest is sha256 of it.
+ */
 export function termsFrames(
 	attempt: Buffer,
 	bytes: Buffer,
@@ -1904,18 +2019,48 @@ export function readReply(m: IWireMessage): {
 	};
 }
 
-/** The terms a conversion_terms message (all its chunks) carried. */
+/**
+ * The object a conversion_terms message (all its chunks) carried, and its
+ * two parts apart (attempt-nonce 2): the first 32 bytes are the nonce, the
+ * rest are the terms bytes.
+ */
 export function readTerms(ms: IWireMessage[]): {
 	attempt: string;
 	digest: string;
+	object: Buffer;
+	nonce: Buffer;
 	bytes: Buffer;
 } {
 	const frames = ms.map((m) => parseFrame(customPayload(m.payload).frame));
+	const object = Buffer.concat(frames.map((f) => f.bytes));
 	return {
 		attempt: frames[0].attempt.toString('hex'),
 		digest: frames[0].digest.toString('hex'),
-		bytes: Buffer.concat(frames.map((f) => f.bytes))
+		object,
+		nonce: object.subarray(0, 32),
+		bytes: object.subarray(32)
 	};
+}
+
+/**
+ * The last conversion_terms object side `from` put on the link since `mark`,
+ * read as `readTerms` reads it: the way a test takes the nonce of an attempt
+ * the engine started (attempt-nonce 9, S1).
+ */
+export function sentTerms(
+	p: { link: PeerLink },
+	from: 0 | 1,
+	mark = 0
+): ReturnType<typeof readTerms> {
+	const ms = p.link.sent
+		.slice(mark)
+		.filter((m) => m.from === from && m.name === 'conversion_terms');
+	if (ms.length === 0)
+		throw new Error('Side ' + from + ' sent no conversion_terms');
+	const frameAttempt = (m: IWireMessage): Buffer =>
+		parseFrame(customPayload(m.payload).frame).attempt;
+	const last = frameAttempt(ms[ms.length - 1]);
+	return readTerms(ms.filter((m) => frameAttempt(m).equals(last)));
 }
 
 export function stfu(id: Buffer, initiator: boolean): Buffer {

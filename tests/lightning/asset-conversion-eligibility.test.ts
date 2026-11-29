@@ -40,7 +40,8 @@ import {
 	type IPairOptions,
 	FENCE,
 	updateRound,
-	sharedPair
+	sharedPair,
+	readTerms
 } from './helpers/conversion-managers';
 
 const NOT_OFFERED = 'Asset conversion is not offered by this node';
@@ -95,7 +96,7 @@ async function acceptorAnswer(
 	const t = storeTerms(p.stores[0], p.id);
 	const id = termsIdentity(t);
 	const mark = p.link.inbox[0].length;
-	for (const raw of termsFrames(id.attempt, id.bytes))
+	for (const raw of termsFrames(id.attempt, id.object))
 		p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 	await p.settle();
 	const reply = p.link.inbox[0]
@@ -323,7 +324,9 @@ describe('Asset conversion preconditions (#2151 step 3a, test 4, section 4)', fu
 		const terms = p.link.inbox[1].filter((m) => m.name === 'conversion_terms');
 		expect(terms).to.have.length(1);
 		const t = storeTerms(p.stores[0], p.id, { reference: Buffer.alloc(8, 3) });
-		const id = termsIdentity(t);
+		// The scripted acceptor answers the engine's attempt: its id takes the
+		// nonce from the wire (attempt-nonce S1).
+		const id = termsIdentity(t, undefined, 'opener', readTerms(terms).nonce);
 		p.link.send(
 			1,
 			MessageType.UPDATE_ADD_HTLC,
@@ -491,7 +494,7 @@ describe('A second conversion start while an attempt exists (#2151 step 3a, test
 		p.link.script(0);
 		const t = storeTerms(p.stores[0], p.id);
 		const id = termsIdentity(t);
-		for (const raw of termsFrames(id.attempt, id.bytes))
+		for (const raw of termsFrames(id.attempt, id.object))
 			p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 		await p.settle();
 		// stfu(0) from I while A is accepted: A declines and drains.

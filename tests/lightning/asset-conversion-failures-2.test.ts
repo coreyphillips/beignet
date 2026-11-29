@@ -38,7 +38,9 @@ import {
 	updateRound,
 	type IConversionPair,
 	type WireMatch,
-	sharedPair
+	sharedPair,
+	sentTerms,
+	nonceSeam
 } from './helpers/conversion-managers';
 import {
 	clean,
@@ -231,7 +233,7 @@ describe('An update in flight at a stfu point, from a scripted peer (#2151 step 
 		p.link.script(0);
 		const t = storeTerms(p.stores[0], p.id);
 		const id = termsIdentity(t);
-		for (const raw of termsFrames(id.attempt, id.bytes))
+		for (const raw of termsFrames(id.attempt, id.object))
 			p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 		await p.settle();
 		expect(
@@ -254,7 +256,9 @@ describe('An update in flight at a stfu point, from a scripted peer (#2151 step 
 		p.link.script(1);
 		await run(p);
 		const t = storeTerms(p.stores[0], p.id, { reference: REF });
-		const id = termsIdentity(t);
+		// The scripted acceptor answers the engine's attempt: its id takes the
+		// nonce from the wire (attempt-nonce S1).
+		const id = termsIdentity(t, undefined, 'opener', sentTerms(p, 0).nonce);
 		p.link.send(
 			1,
 			BEIGNET_CUSTOM_MESSAGE_TYPE,
@@ -325,7 +329,8 @@ describe('Crossing identical terms (#2151 step 3a, diff review 1)', function () 
 		it(`continues the opener's attempt to the fence when both sides start the same agreement (${kind})`, async () => {
 			const p = await conversionPair(s, kind);
 			agreeOnTerms(p);
-			// One agreement on both sides: identical terms, one attempt id.
+			// One agreement on both sides: identical terms, each side's own
+			// nonce and attempt id.
 			const reference = Buffer.alloc(8, 0x77);
 			const starts = [0, 1].map((i) =>
 				track(startConversion(p.managers[i], p.channelId, { reference }))
@@ -355,13 +360,22 @@ describe('Crossing identical terms (#2151 step 3a, diff review 1)', function () 
 			]).to.deep.equal([false, false]);
 			// The opener's decline of the non-opener's terms has arrived, so it
 			// may start the same terms (same state number, same id) again at
-			// once (amendment v3.4 item 3).
+			// once (amendment v3.4 item 3). The retry repeats the non-opener's
+			// first nonce through the seam, so it carries the same id and meets
+			// the tombstone that the decline cleared (attempt-nonce V2-M1).
+			const own = readTerms(terms.filter((m) => m.from === other));
+			nonceSeam(p.managers[other]).next(own.nonce);
+			const m2 = p.link.sent.length;
 			const again = track(
 				startConversion(p.managers[other], p.channelId, { reference })
 			);
 			await p.settle();
 			await again.done;
 			expect(again.error).to.equal(undefined);
+			expect(
+				sentTerms(p, other, m2).attempt,
+				'the retry carries the first id'
+			).to.equal(own.attempt);
 			expect(abandoned(p, other)).to.deep.equal([
 				PEER_GOES_FIRST,
 				FENCE,
@@ -434,13 +448,17 @@ describe('A retry of withdrawn terms (#2151 step 3a, amendment v3.4)', function 
 		clock = fakeClock();
 		// A accepts, but its reply stays on the wire past I's reply bound.
 		p.link.hold({ from: 1, name: 'conversion_reply' });
+		const first = p.link.sent.length;
 		await run(p);
 		await tick(p, clock, 30_500);
 		expect(abandoned(p, 0)).to.deep.equal([WITHDRAWN]);
 		expect(abandoned(p, 1)).to.deep.equal([WITHDRAWN]);
-		// The same agreement again: identical terms, the same attempt id.
+		// The same agreement again: identical terms, and the first nonce
+		// repeated through the seam, so the same attempt id (attempt-nonce
+		// 9.2 (b)). With a fresh nonce identical terms start at once.
 		const mark = p.link.sent.length,
 			log = p.hostLog.length;
+		nonceSeam(p.managers[0]).next(sentTerms(p, 0, first).nonce);
 		const retry = await run(p);
 		await retry.done;
 		expect(retry.error).to.equal(TOO_SOON);
@@ -461,11 +479,19 @@ describe('A retry of withdrawn terms (#2151 step 3a, amendment v3.4)', function 
 		expect(p.link.sent.slice(mark).some((m) => m.name === 'STFU')).to.equal(
 			false
 		);
-		// After the bound, the same terms convert to the fence.
+		// After the bound, the same terms convert to the fence: the first
+		// nonce again, so the same id, which the expired tombstone lets
+		// through (diff review S1).
 		await tick(p, clock, 30_000);
+		const own = sentTerms(p, 0, first);
+		nonceSeam(p.managers[0]).next(own.nonce);
+		const m3 = p.link.sent.length;
 		const again = await run(p);
 		await again.done;
 		expect(again.error).to.equal(undefined);
+		expect(sentTerms(p, 0, m3).attempt, 'the first id again').to.equal(
+			own.attempt
+		);
 		await p.settle();
 		expect(abandoned(p, 0)).to.deep.equal([WITHDRAWN, FENCE]);
 		expect(abandoned(p, 1)).to.deep.equal([WITHDRAWN, FENCE]);
@@ -475,13 +501,24 @@ describe('A retry of withdrawn terms (#2151 step 3a, amendment v3.4)', function 
 		const p = await conversionPair(s, 'plain');
 		agreeOnTerms(p);
 		p.hosts[1].verify = (): unknown => false;
+		const mark = p.link.sent.length;
 		const first = await run(p);
 		await first.done;
 		expect(abandoned(p, 0)).to.deep.equal([DECLINED]);
 		p.hosts[1].verify = (): unknown => true;
+		// The retry repeats the first nonce through the seam, so it carries
+		// the same id: an attempt the peer answered leaves no tombstone
+		// (attempt-nonce V2-M1).
+		const own = sentTerms(p, 0, mark);
+		nonceSeam(p.managers[0]).next(own.nonce);
+		const m2 = p.link.sent.length;
 		const again = await run(p);
 		await again.done;
 		expect(again.error).to.equal(undefined);
+		expect(
+			sentTerms(p, 0, m2).attempt,
+			'the retry carries the first id'
+		).to.equal(own.attempt);
 		await p.settle();
 		expect(abandoned(p, 0)).to.deep.equal([DECLINED, FENCE]);
 	});
@@ -526,7 +563,9 @@ describe('Withdrawals and attempt ids (#2151 step 3a, amendment v3.5)', function
 		p.link.hold({ from: 1, name: 'conversion_reply' });
 		const X = Buffer.alloc(8, 0x21),
 			Y = Buffer.alloc(8, 0x42);
+		const first = p.link.sent.length;
 		expect((await startAt(p, 0, X)).error).to.equal(undefined);
+		const nonceX = sentTerms(p, 0, first).nonce;
 		await tick(p, clock, 2000);
 		expect((await startAt(p, 0, Y)).error).to.equal(undefined);
 		await tick(p, clock, 2000);
@@ -536,6 +575,9 @@ describe('Withdrawals and attempt ids (#2151 step 3a, amendment v3.5)', function
 			'conversion_reply'
 		]);
 		const mark = p.link.sent.length;
+		// The retry of X repeats X's nonce through the seam, so the same id
+		// (attempt-nonce 9.2 (b)).
+		nonceSeam(p.managers[0]).next(nonceX);
 		const retry = await startAt(p, 0, X);
 		expect(retry.error).to.equal(TOO_SOON);
 		p.link.clearRules();
@@ -595,7 +637,7 @@ describe('Withdrawals and attempt ids (#2151 step 3a, amendment v3.5)', function
 			const { subtype, payload } = decodeCustomMessage(raw);
 			p.managers[1].handleAssetOpenFrame(p.nodeIds[0], subtype, payload);
 		};
-		for (const raw of termsFrames(id.attempt, id.bytes))
+		for (const raw of termsFrames(id.attempt, id.object))
 			p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 		await p.settle();
 		const replies = (): ReturnType<typeof readReply>[] =>
@@ -605,7 +647,7 @@ describe('Withdrawals and attempt ids (#2151 step 3a, amendment v3.5)', function
 		expect(replies().map((r) => r.accept)).to.deep.equal([true]);
 		// The withdrawal, then the same terms again, with no turn between.
 		deliver(replyMessage(id.attempt, id.digest, WITHDRAWN));
-		for (const raw of termsFrames(id.attempt, id.bytes)) deliver(raw);
+		for (const raw of termsFrames(id.attempt, id.object)) deliver(raw);
 		await p.settle();
 		expect(abandoned(p, 1)).to.deep.equal([WITHDRAWN]);
 		expect(replies().map((r) => r.accept)).to.deep.equal([true, true]);

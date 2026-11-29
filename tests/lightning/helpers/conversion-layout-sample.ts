@@ -20,7 +20,6 @@ import { ASSET_SPLICE_RECOVERY_TYPE_HEX } from '../../../src/lightning/features/
 import type { IInteractiveTxInput } from '../../../src/lightning/interactive-tx/types';
 import { createTaprootFundingScript } from '../../../src/lightning/script/funding-taproot';
 import {
-	attemptIdOf,
 	encodeSpliceAck,
 	encodeSpliceInit,
 	FAR_EXPIRY,
@@ -165,6 +164,33 @@ export function sampleParent(
 		Number(value)
 	);
 	return tx;
+}
+
+/**
+ * The sample's attempt id: the v1 form (no nonce), kept so the layout
+ * digest pins of the layout file stay as they are (attempt-nonce 9.2 (c),
+ * M3). To the layout check an attempt id is any 32 bytes, so the sample
+ * does not follow the engine's v2 formula.
+ */
+function sampleAttemptId(
+	channelId: string,
+	displayTxid: string,
+	outputIndex: number,
+	digest: Buffer,
+	initiator: Role
+): Buffer {
+	const index = Buffer.alloc(4);
+	index.writeUInt32BE(outputIndex);
+	return sha256(
+		Buffer.concat([
+			Buffer.from('asset-conversion-attempt/v1\0', 'ascii'),
+			Buffer.from(channelId, 'hex'),
+			Buffer.from(displayTxid, 'hex').reverse(),
+			index,
+			digest,
+			Buffer.from([initiator === 'opener' ? 0 : 1])
+		])
+	);
 }
 
 /** sha256 of the terms domain and canonical JSON, as 3a's termsIdentity. */
@@ -452,7 +478,7 @@ export function buildSample(spec: ILayoutSpec): ISample {
 		return { assetId: u.assetId, initiator, acceptor };
 	};
 	const layout: IConversionLayout = {
-		attempt: attemptIdOf(
+		attempt: sampleAttemptId(
 			terms.channelId,
 			terms.parent.txid,
 			SAMPLE_PARENT_INDEX,

@@ -27,7 +27,8 @@ import {
 	tick,
 	track,
 	updateRound,
-	type IConversionPair
+	type IConversionPair,
+	nonceSeam
 } from './helpers/conversion-managers';
 
 const WITHDRAWN = 'Asset conversion withdrawn';
@@ -138,7 +139,7 @@ describe('A decline and the opener terms in one burst (#2151 step 3a, amendment 
 				OTHER_ATTEMPT
 			)
 		);
-		for (const raw of termsFrames(id.attempt, id.bytes)) deliverTo1(p, raw);
+		for (const raw of termsFrames(id.attempt, id.object)) deliverTo1(p, raw);
 		await p.settle();
 		expect(
 			p.link.inbox[0]
@@ -156,7 +157,11 @@ describe('A decline and the opener terms in one burst (#2151 step 3a, amendment 
 		await p.settle();
 		expect(abandoned(p, 1).slice(-1)).to.deep.equal([WITHDRAWN]);
 		// The decline of the non-opener's first attempt has arrived, so the
-		// same terms may start again at once, as after any decline.
+		// same terms may start again at once, as after any decline. The retry
+		// repeats the first nonce through the seam, so it carries the same id
+		// and reaches the tombstone rule (attempt-nonce V2-M1).
+		nonceSeam(p.managers[1]).next(own.nonce);
+		const m2 = p.link.inbox[0].length;
 		const again = track(
 			startConversion(p.managers[1], p.channelId, { reference })
 		);
@@ -165,6 +170,12 @@ describe('A decline and the opener terms in one burst (#2151 step 3a, amendment 
 		expect(again.error, 'retry of terms whose decline arrived').to.equal(
 			undefined
 		);
+		expect(
+			readTerms(
+				p.link.inbox[0].slice(m2).filter((m) => m.name === 'conversion_terms')
+			).attempt,
+			'the retry carries the first id'
+		).to.equal(own.attempt);
 	});
 });
 
@@ -194,7 +205,7 @@ describe('The acceptor ends at once on a withdrawal while it assesses (#2151 ste
 					return true;
 				};
 			const keys = allocatedKeyIndex(p.stores[1]);
-			for (const raw of termsFrames(id.attempt, id.bytes)) deliverTo1(p, raw);
+			for (const raw of termsFrames(id.attempt, id.object)) deliverTo1(p, raw);
 			await p.settle();
 			const calls = (): string[] =>
 				p.hostLog.filter((c) => c.side === 1).map((c) => c.name);

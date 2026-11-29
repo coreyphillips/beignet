@@ -34,7 +34,7 @@
 import { Transaction } from 'bitcoinjs-lib';
 import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import { MIN_FEERATE_PER_KW } from '../chain/types';
-import { sha256 } from '../crypto/provider';
+import { randomBytes, sha256 } from '../crypto/provider';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { deriveChannelKeys } from '../keys/wallet-keys';
 import { ASSET_SPLICE_RECOVERY_TYPE_HEX } from '../features/asset-opening';
@@ -158,6 +158,10 @@ const ACK_MISMATCH = 'Asset conversion splice_ack does not match its terms';
 /** A local close or a requested exit. */
 const CLOSED = 'Asset conversion ended by a close';
 const TOO_SOON = 'Asset conversion repeats a withdrawn attempt too soon';
+/** The peer's attempt id is named by the channel's conversion-attempt scope. */
+const REPEATED = 'Asset conversion attempt id was already used on this channel';
+/** That scope does not read: a fixed text, so no storage text reaches the peer. */
+const RECORDS_UNREAD = 'Asset conversion attempt records cannot be read';
 const PROPOSE = 'Asset conversion host could not propose';
 const DESCRIBE = ASSET_CONVERSION_LAYOUT_TEXTS.describe;
 const PREPARE = 'Asset conversion host could not prepare the layout';
@@ -230,7 +234,13 @@ const HOST_BOUND_MS = 15_000;
 const REPLY_BOUND_MS = 30_000;
 const PHASE_BOUND_MS = 15_000;
 const DEFAULT_DEADLINE_MS = 60_000;
-const TERMS_LIMIT = 65536;
+/**
+ * The largest conversion_terms object: the initiator's 32-byte nonce, then
+ * terms of at most 65,536 bytes (#2151, the attempt-id nonce).
+ */
+const TERMS_LIMIT = 65568;
+/** The initiator's nonce, the first bytes of the conversion_terms object. */
+const NONCE_BYTES = 32;
 const REASON_LIMIT = 200;
 
 type State =
@@ -264,8 +274,11 @@ interface IAttempt {
 	state: State;
 	held: boolean;
 	attempt?: Buffer;
+	/** The initiator's 32-byte nonce, sent before the terms and folded into the id. */
+	nonce?: Buffer;
 	digest?: Buffer;
 	terms?: IAssetConversionTerms;
+	/** The terms bytes alone, which D is the digest of. */
 	bytes?: Buffer;
 	reference?: string;
 	ctx?: IAssetConversionContext;
@@ -541,28 +554,34 @@ const termsCopy = (terms: IAssetConversionTerms): IAssetConversionTerms =>
 	JSON.parse(JSON.stringify(terms)) as IAssetConversionTerms;
 
 /**
- * sha256('asset-conversion-attempt/v1\0' || id || txid (internal order) ||
- * u32 BE index || D || role), where role is 0x00 when the opening's opener
- * initiates and 0x01 when its acceptor does. The two sides' attempts on one
- * agreement therefore never share an id (amendment v3.5).
+ * sha256('asset-conversion-attempt/v2\0' || id || txid (internal order) ||
+ * u32 BE index || D || role || nonce), where role is 0x00 when the opening's
+ * opener initiates and 0x01 when its acceptor does, and nonce is the
+ * initiator's 32 bytes. The two sides' attempts on one agreement therefore
+ * never share an id (amendment v3.5), and two attempts with identical terms
+ * on an unchanged parent get different ids (#2151, the attempt-id nonce).
  */
 function attemptId(
 	id: string,
 	txid: string,
 	outputIndex: number,
 	digest: Buffer,
-	openerInitiates: boolean
+	openerInitiates: boolean,
+	nonce: Buffer
 ): Buffer {
+	if (!Buffer.isBuffer(nonce) || nonce.length !== NONCE_BYTES)
+		throw new Error('Asset conversion nonce must be 32 bytes');
 	const index = Buffer.alloc(4);
 	index.writeUInt32BE(outputIndex);
 	return sha256(
 		Buffer.concat([
-			Buffer.from('asset-conversion-attempt/v1\0', 'ascii'),
+			Buffer.from('asset-conversion-attempt/v2\0', 'ascii'),
 			Buffer.from(id, 'hex'),
 			Buffer.from(txid, 'hex').reverse(),
 			index,
 			digest,
-			Buffer.from([openerInitiates ? 0 : 1])
+			Buffer.from([openerInitiates ? 0 : 1]),
+			nonce
 		])
 	);
 }
@@ -638,8 +657,10 @@ export class AssetConversionTransport {
 	/**
 	 * Attempts the initiator ended in `announced` before any reply, by
 	 * channel and attempt id, each for the reply bound. The peer's reply may
-	 * still be on the wire, and identical terms from this side give the same
-	 * attempt id, so a retry of them could take that stale reply as its own.
+	 * still be on the wire, so a retry with the same id could take that
+	 * stale reply as its own. Each start draws a fresh nonce, so the id
+	 * repeats only through a repeating random source: this guards against
+	 * that alone, kept as a second line (#2151, the attempt-id nonce).
 	 */
 	private readonly withdrawn = new Map<
 		string,
@@ -695,6 +716,12 @@ export class AssetConversionTransport {
 	private readonly firstUse = new Set<string>();
 	/** Our tx_abort for a candidate not funded here, by channel, for this connection (section 11.2): its one echo is dropped. */
 	private readonly unknownSent = new Map<string, { peer: string }>();
+	/**
+	 * Channels whose conversion-attempt scope did not read for the recorded-id
+	 * check, with their peer: reported once per channel per connection, so a
+	 * burst of terms makes one report (#2151, the attempt-id nonce).
+	 */
+	private readonly unreadReported = new Map<string, { peer: string }>();
 	/** Tells of `abandonConversion` the host has not answered, by channel and attempt id, with their count. */
 	private readonly pendingTells = new Map<string, number>();
 	/** Attempts told in this start, by channel and attempt id (section 12). */
@@ -1013,10 +1040,11 @@ export class AssetConversionTransport {
 
 	/**
 	 * A channel with a released, undropped candidate, or whose scope does not
-	 * read (section 12): two attempts with identical terms share an
-	 * attempt id, so a drop's id can be the released attempt's, and the host
-	 * never hears `abandonConversion` for it. Its drops stay untold until
-	 * Step 5 or Step 6 resolves the channel.
+	 * read (section 12). The skip is per channel, not per id: although a
+	 * drop's id now always differs from the released attempt's (#2151, the
+	 * attempt-id nonce), every untold drop of the channel stays untold, and
+	 * the host never hears `abandonConversion` for it, until Step 5 or
+	 * Step 6 resolves the channel. Kept as a second line.
 	 */
 	private holdsRelease(id: string): boolean {
 		if (this.released.has(id)) return true;
@@ -1678,15 +1706,20 @@ export class AssetConversionTransport {
 			a.terms = terms;
 			a.bytes = Buffer.from(JSON.stringify(terms), 'utf8');
 			a.digest = assetConversionBytesDigest(a.bytes);
+			// One draw per start; a draw that throws ends the start here,
+			// before verifyConversionTerms, so no host is told of its end.
+			a.nonce = this.drawNonce();
 			a.attempt = attemptId(
 				id,
 				parent.txid,
 				parent.outputIndex,
 				a.digest,
-				parent.opener
+				parent.opener,
+				a.nonce
 			);
 			// Also while the host has not answered the abandon of an earlier
-			// attempt with this id.
+			// attempt with this id. With a fresh nonce per start, both guard
+			// only against a repeating random source (a second line).
 			if (
 				this.withdrawn.has(withdrawnKey(id, a.attempt)) ||
 				this.pendingTells.has(withdrawnKey(id, a.attempt))
@@ -2058,6 +2091,8 @@ export class AssetConversionTransport {
 						false;
 		for (const [id, u] of [...this.unknownSent])
 			if (u.peer === peer) this.unknownSent.delete(id);
+		for (const [id, u] of [...this.unreadReported])
+			if (u.peer === peer) this.unreadReported.delete(id);
 		for (const [id, r] of [...this.reconnects])
 			if (r.peer === peer) this.reconnects.delete(id);
 	}
@@ -2129,7 +2164,18 @@ export class AssetConversionTransport {
 		this.assembling.delete(peer);
 	}
 
-	private receiveTerms(peer: string, attempt: Buffer, bytes: Buffer): void {
+	/** The initiator's nonce for one start: 32 bytes from the crypto provider. */
+	private drawNonce(): Buffer {
+		return randomBytes(NONCE_BYTES);
+	}
+
+	private receiveTerms(peer: string, attempt: Buffer, object: Buffer): void {
+		// The object is the initiator's nonce, then the terms bytes. One with
+		// no terms names no channel, so it is dropped silently, as unparsable
+		// terms are.
+		if (object.length <= NONCE_BYTES) return;
+		const nonce = Buffer.from(object.subarray(0, NONCE_BYTES));
+		const bytes = object.subarray(NONCE_BYTES);
 		const storage = this.runtime!.storage;
 		const digest = assetConversionBytesDigest(bytes);
 		let parsed: unknown;
@@ -2189,6 +2235,7 @@ export class AssetConversionTransport {
 		}
 		const a = this.open(id, peer, false);
 		a.attempt = attempt;
+		a.nonce = nonce;
 		a.digest = digest;
 		a.terms = terms;
 		a.bytes = Buffer.from(bytes);
@@ -2217,12 +2264,18 @@ export class AssetConversionTransport {
 					parent.txid,
 					parent.outputIndex,
 					a.digest!,
-					!parent.opener
+					!parent.opener,
+					a.nonce!
 				).equals(a.attempt!)
 			)
 				throw new Error(T.invalid);
+			// An id the channel's scope names is refused before the host hears
+			// of it again.
+			if (this.attemptRecorded(a)) throw new Error(REPEATED);
 			// The peer's terms wait, as a start does, while the host has not
-			// answered the abandon of an earlier attempt with this id.
+			// answered the abandon of an earlier attempt with this id: one
+			// this side never recorded, ended before its layout_ack, whose
+			// nonce the peer reuses (a second line).
 			if (this.pendingTells.has(withdrawnKey(a.id, a.attempt!)))
 				throw new Error(TOO_SOON);
 			const floor = await this.floorFailure(a.terms!);
@@ -2254,6 +2307,29 @@ export class AssetConversionTransport {
 		a.held = true;
 		this.armDeadline(a);
 		this.sendReply(a.peer, a.attempt!, a.digest!);
+	}
+
+	/**
+	 * Whether any row of the channel's conversion-attempt scope names the
+	 * peer's attempt id (#2151, the attempt-id nonce). Fails closed: with no
+	 * readers, or when the read throws, it throws RECORDS_UNREAD, and a read's
+	 * error is reported once per channel per connection.
+	 */
+	private attemptRecorded(a: IAttempt): boolean {
+		const records = this.records;
+		if (!records) throw new Error(RECORDS_UNREAD);
+		try {
+			return records.conversionAttemptRecorded(
+				a.id,
+				a.attempt!.toString('hex')
+			);
+		} catch (error) {
+			if (!this.unreadReported.has(a.id)) {
+				this.unreadReported.set(a.id, { peer: a.peer });
+				this.deps.report(a.id, message(error));
+			}
+			throw new Error(RECORDS_UNREAD);
+		}
 	}
 
 	// ---- Events ----
@@ -3732,6 +3808,9 @@ export class AssetConversionTransport {
 	 * is pending until the host answers or the bound passes: a start or the
 	 * peer's terms with the same id are refused meanwhile, so no call for a
 	 * new attempt with that id reaches the host before the abandon settled.
+	 * An id repeats here only when a peer reuses its nonce for an attempt
+	 * this side never recorded, or through a repeating random source: the
+	 * hold is kept as a second line (#2151, the attempt-id nonce).
 	 */
 	private abandonCall(
 		id: string,
@@ -4080,8 +4159,9 @@ export class AssetConversionTransport {
 		);
 	}
 
+	/** The conversion_terms object: the nonce, then the terms bytes. */
 	private sendTerms(a: IAttempt): void {
-		this.sendObject(a, 'conversion_terms', a.bytes!);
+		this.sendObject(a, 'conversion_terms', Buffer.concat([a.nonce!, a.bytes!]));
 	}
 
 	/** The local proposal as this side's layout. */

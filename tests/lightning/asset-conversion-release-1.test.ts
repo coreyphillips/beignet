@@ -30,7 +30,10 @@ import {
 	tick,
 	track,
 	txAbort,
-	type IConversionPair
+	type IConversionPair,
+	nonceSeam,
+	sentTerms,
+	wrapAttemptRecorded
 } from './helpers/conversion-managers';
 import {
 	abortsFrom,
@@ -755,64 +758,83 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 		);
 	});
 
-	for (const listing of ['a clean sweep', 'a listing that throws'] as const)
-		it(`R7b. a restart (${listing}) tells no host for an untold drop whose attempt id is now the released attempt, and writes nothing (section 12, diff review M1)`, async () => {
-			const p = await fundingPair(s, 'plain', { fundingSigner: 'decline' });
-			const G = giverSide(p);
-			const K = (1 - G) as 0 | 1;
-			// Attempt 1: the giver declines its funding, and its host's abandon fails.
-			p.hosts[G].abandon = (): unknown =>
-				Promise.reject(new Error('host unavailable'));
-			await startFunding(p, 0);
-			expect(kindsOf(p, G), 'attempt 1 dropped, untold').to.deep.equal([
-				'conversion-exits',
-				'funding-reserved',
-				'conversion-dropped'
-			]);
-			const dropAttempt = (
-				eventOf(p.stores[G], p.id, 'conversion-dropped') as { attempt?: string }
-			).attempt;
-			// Attempt 2, identical terms, so the same attempt id: both sides release.
-			p.hosts[G].abandon = (): unknown => undefined;
-			p.hosts[0].fundingSigner = 'sign';
-			p.hosts[1].fundingSigner = 'sign';
-			await startFunding(p, 0);
-			for (const i of [G, K])
-				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
-					'conversion-released'
-				);
-			const records = attemptEvents(p.stores[G], p.id).filter(
-				(e) => e.kind === 'conversion-attempt'
-			) as unknown as { attempt: string }[];
-			expect(records.at(-1)!.attempt, 'the same attempt id').to.equal(
-				dropAttempt
-			);
-			const rows = rowsOf(p);
-			const before = p.hosts[G].calls('abandonConversion').length;
-			p.crash(G, {
-				afterCrash:
-					listing === 'a listing that throws'
-						? (): void => {
-								(
-									p.stores[G] as unknown as {
-										withdrawOpenConversionAttempts(): never;
-									}
-								).withdrawOpenConversionAttempts = (): never => {
-									throw new Error('listing failed');
-								};
-						  }
-						: undefined
+	// Pinned both ways (attempt-nonce S4): with the first nonce repeated
+	// through the seam and both stores' recorded-id readers wrapped, the
+	// released attempt has the drop's id, as before the nonce; with a fresh
+	// nonce it has another id, and the told pass still skips the drop.
+	for (const id of ['the same id', 'a fresh id'] as const)
+		for (const listing of ['a clean sweep', 'a listing that throws'] as const)
+			it(`R7b. a restart (${listing}) tells no host for an untold drop of a released channel (${id}), and writes nothing (section 12, diff review M1)`, async () => {
+				const p = await fundingPair(s, 'plain', { fundingSigner: 'decline' });
+				const G = giverSide(p);
+				const K = (1 - G) as 0 | 1;
+				// Attempt 1: the giver declines its funding, and its host's abandon fails.
+				p.hosts[G].abandon = (): unknown =>
+					Promise.reject(new Error('host unavailable'));
+				const mark = p.link.sent.length;
+				await startFunding(p, 0);
+				expect(kindsOf(p, G), 'attempt 1 dropped, untold').to.deep.equal([
+					'conversion-exits',
+					'funding-reserved',
+					'conversion-dropped'
+				]);
+				const dropAttempt = (
+					eventOf(p.stores[G], p.id, 'conversion-dropped') as {
+						attempt?: string;
+					}
+				).attempt;
+				// Attempt 2, identical terms: both sides release.
+				if (id === 'the same id') {
+					nonceSeam(p.managers[0]).next(sentTerms(p, 0, mark).nonce);
+					for (const i of [0, 1] as const)
+						wrapAttemptRecorded(p.stores[i], (): boolean => false);
+				}
+				p.hosts[G].abandon = (): unknown => undefined;
+				p.hosts[0].fundingSigner = 'sign';
+				p.hosts[1].fundingSigner = 'sign';
+				await startFunding(p, 0);
+				for (const i of [G, K])
+					expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
+						'conversion-released'
+					);
+				const records = attemptEvents(p.stores[G], p.id).filter(
+					(e) => e.kind === 'conversion-attempt'
+				) as unknown as { attempt: string }[];
+				if (id === 'the same id')
+					expect(records.at(-1)!.attempt, 'the same attempt id').to.equal(
+						dropAttempt
+					);
+				else
+					expect(
+						records.at(-1)!.attempt,
+						'a different attempt id'
+					).to.not.equal(dropAttempt);
+				const rows = rowsOf(p);
+				const before = p.hosts[G].calls('abandonConversion').length;
+				p.crash(G, {
+					afterCrash:
+						listing === 'a listing that throws'
+							? (): void => {
+									(
+										p.stores[G] as unknown as {
+											withdrawOpenConversionAttempts(): never;
+										}
+									).withdrawOpenConversionAttempts = (): never => {
+										throw new Error('listing failed');
+									};
+							  }
+							: undefined
+				});
+				await p.settle();
+				await p.reconnect();
+				await p.settle();
+				expect(
+					p.hosts[G].calls('abandonConversion').slice(before),
+					'no abandonConversion'
+				).to.deep.equal([]);
+				expect(rowsOf(p), 'nothing written').to.deep.equal(rows);
+				expect(kindsOf(p, G)).to.not.include('conversion-told');
 			});
-			await p.settle();
-			await p.reconnect();
-			await p.settle();
-			expect(
-				p.hosts[G].calls('abandonConversion').slice(before),
-				'no abandonConversion'
-			).to.deep.equal([]);
-			expect(rowsOf(p), 'nothing written').to.deep.equal(rows);
-			expect(kindsOf(p, G)).to.not.include('conversion-told');
-		});
 
 	for (const who of ['giver', 'taker'] as const)
 		it(`R7c. while the host has not answered the abandonConversion of an attempt, a same-id ${
@@ -825,6 +847,7 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			const I = who === 'giver' ? G : K;
 			const g = gate();
 			p.hosts[G].abandon = (): unknown => g.wait;
+			const mark = p.link.sent.length;
 			await startFunding(p, I);
 			expect(kindsOf(p, G), 'attempt 1 dropped').to.deep.equal([
 				'conversion-exits',
@@ -837,6 +860,13 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			p.hosts[1].fundingSigner = 'sign';
 			const rows = rowsOf(p);
 			const asked = p.hosts[G].calls('signConversionFunding').length;
+			// The same id (attempt-nonce 9.2 (b)): the initiator repeats its first
+			// nonce through the seam for the second and third starts, and the
+			// acceptor's recorded-id reader is wrapped so the id reaches the hold.
+			const seam = nonceSeam(p.managers[I]);
+			const nonce = sentTerms(p, I, mark).nonce;
+			wrapAttemptRecorded(p.stores[1 - I], (): boolean => false);
+			seam.next(nonce);
 			const second = await startFunding(p, I);
 			await second.start.done;
 			if (who === 'giver')
@@ -851,6 +881,7 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			g.open();
 			await p.settle();
 			expect(pending.settled, 'answered').to.equal(true);
+			seam.next(nonce);
 			await startFunding(p, I);
 			for (const i of [G, K])
 				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
@@ -959,13 +990,22 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			const G = giverSide(p);
 			const K = (1 - G) as 0 | 1;
 			p.hosts[G].abandon = (): unknown => never();
+			const mark = p.link.sent.length;
 			await startFunding(p, G);
 			expect(kindsOf(p, G)).to.include('conversion-dropped');
 			signAgain(p);
+			// The same id for the second and third starts (attempt-nonce 9.2
+			// (b)): the first nonce repeated through the seam, and the
+			// acceptor's recorded-id reader wrapped so the third reaches the hold.
+			const seam = nonceSeam(p.managers[G]);
+			const nonce = sentTerms(p, G, mark).nonce;
+			wrapAttemptRecorded(p.stores[K], (): boolean => false);
+			seam.next(nonce);
 			const second = await startFunding(p, G);
 			await second.start.done;
 			expect(second.start.error, 'held').to.equal(TOO_SOON);
 			await tick(p, clock, HOST_BOUND_MS + 1000);
+			seam.next(nonce);
 			await startFunding(p, G);
 			for (const i of [G, K])
 				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
@@ -980,11 +1020,23 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			p.hosts[G].abandon = (): unknown => {
 				throw new Error('host abandon failed');
 			};
+			const mark = p.link.sent.length;
 			await startFunding(p, G);
 			expect(kindsOf(p, G)).to.include('conversion-dropped');
 			p.hosts[G].abandon = (): unknown => undefined;
 			signAgain(p);
+			// The retry repeats the first nonce through the seam, and the
+			// acceptor's recorded-id reader is wrapped, so the same id reaches
+			// the hold (attempt-nonce V2-M1).
+			const own = sentTerms(p, G, mark);
+			nonceSeam(p.managers[G]).next(own.nonce);
+			wrapAttemptRecorded(p.stores[K], (): boolean => false);
+			const m2 = p.link.sent.length;
 			await startFunding(p, G);
+			expect(
+				sentTerms(p, G, m2).attempt,
+				'the retry carries the first id'
+			).to.equal(own.attempt);
 			for (const i of [G, K])
 				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
 					'conversion-released'

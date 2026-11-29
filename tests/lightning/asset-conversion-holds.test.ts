@@ -506,7 +506,7 @@ describe('Crossings (#2151 step 3a, test 10)', function () {
 			MessageType.UPDATE_FEE,
 			encodeUpdateFeeMessage({ channelId: p.channelId, feeratePerKw: 888 })
 		);
-		for (const raw of termsFrames(id.attempt, id.bytes))
+		for (const raw of termsFrames(id.attempt, id.object))
 			p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 		await p.settle();
 		const reply = p.link.inbox[0].find((m) => m.name === 'conversion_reply');
@@ -545,7 +545,7 @@ describe('Crossings (#2151 step 3a, test 10)', function () {
 		p.link.script(0);
 		const t = storeTerms(p.stores[0], p.id);
 		const id = termsIdentity(t);
-		for (const raw of termsFrames(id.attempt, id.bytes))
+		for (const raw of termsFrames(id.attempt, id.object))
 			p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 		await p.settle();
 		p.link.send(0, MessageType.STFU, stfu(p.channelId, false));
@@ -587,7 +587,7 @@ describe('A draining acceptor answers once (#2151 step 3b, v2.5 item 1)', functi
 		p.link.script(0);
 		const t = storeTerms(p.stores[0], p.id);
 		const id = termsIdentity(t);
-		for (const raw of termsFrames(id.attempt, id.bytes))
+		for (const raw of termsFrames(id.attempt, id.object))
 			p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 		await p.settle();
 		p.link.send(0, MessageType.STFU, stfu(p.channelId, false));

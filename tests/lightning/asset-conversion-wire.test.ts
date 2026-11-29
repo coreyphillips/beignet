@@ -450,25 +450,27 @@ describe('Asset conversion envelope phases (#2151 step 3a, test 9)', function ()
 		}
 	});
 
-	it('bounds a conversion_terms object at 65,536 bytes', () => {
-		const max = Buffer.alloc(65536, 0x7b);
-		for (const offset of [0, CHUNK]) {
-			const f = frame(
-				TERMS,
-				max.subarray(offset, offset + CHUNK),
-				65536,
-				offset
-			);
-			expect(decodeAssetOpenFrame(encodeAssetOpenFrame(f)).total).to.equal(
-				65536
-			);
-		}
-		const over = Buffer.alloc(65537, 0x7b);
+	// The object is the initiator's 32-byte nonce and then at most 65,536
+	// bytes of terms (attempt-nonce 2 and N6).
+	it('bounds a conversion_terms object at 65,568 bytes', () => {
+		const max = Buffer.alloc(65568, 0x7b);
 		for (const offset of [0, CHUNK, 2 * CHUNK]) {
 			const f = frame(
 				TERMS,
-				over.subarray(offset, Math.min(offset + CHUNK, 65537)),
-				65537,
+				max.subarray(offset, Math.min(offset + CHUNK, 65568)),
+				65568,
+				offset
+			);
+			expect(decodeAssetOpenFrame(encodeAssetOpenFrame(f)).total).to.equal(
+				65568
+			);
+		}
+		const over = Buffer.alloc(65569, 0x7b);
+		for (const offset of [0, CHUNK, 2 * CHUNK]) {
+			const f = frame(
+				TERMS,
+				over.subarray(offset, Math.min(offset + CHUNK, 65569)),
+				65569,
 				offset
 			);
 			expect(() => encodeAssetOpenFrame(f), `offset ${offset}`).to.throw(

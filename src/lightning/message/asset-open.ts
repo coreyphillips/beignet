@@ -25,8 +25,8 @@ type ObjectPhase = (typeof objectPhases)[number];
 const HEADER = 74;
 export const ASSET_OPEN_CHUNK_SIZE = 32 * 1024;
 export const ASSET_OPEN_OBJECT_LIMIT = 4 * 1024 * 1024;
-/** The largest conversion_terms object. */
-const CONVERSION_TERMS_LIMIT = 65536;
+/** The largest conversion_terms object: a 32-byte nonce, then terms of at most 65,536 bytes. */
+const CONVERSION_TERMS_LIMIT = 65568;
 /** A conversion_reply: a one-byte verdict and a reason of at most 200 bytes. */
 const CONVERSION_REPLY_LIMIT = 201;
 

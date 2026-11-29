@@ -62,7 +62,8 @@ import {
 	updateRound,
 	type ICrashOptions,
 	type IConversionPair,
-	type IWireMessage
+	type IWireMessage,
+	sentTerms
 } from './helpers/conversion-managers';
 import { conversionKinds } from './helpers/conversion-signing';
 
@@ -422,6 +423,7 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 							p.id
 						).slice(conversionBase[m.from]);
 				});
+				const mark = p.link.sent.length;
 				const start = await run(p, I);
 				expect(start.error, 'start').to.equal(undefined);
 				expect(abandoned(p, 0), 'the fence').to.deep.equal([FENCE]);
@@ -442,8 +444,15 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 					[`${I}:TX_ABORT`]: [2],
 					[`${A}:TX_ABORT`]: [2]
 				});
+				// The engine drew the nonce: the expected id takes it from the
+				// wire (attempt-nonce S1).
 				const terms = storeTerms(p.stores[I], p.id, { reference: REF });
-				const id = termsIdentity(terms, undefined, roleOf(p.stores[I], p.id));
+				const id = termsIdentity(
+					terms,
+					undefined,
+					roleOf(p.stores[I], p.id),
+					sentTerms(p, I, mark).nonce
+				);
 				for (const i of [0, 1] as const) {
 					const prepare = p.hostLog.find(
 						(c) => c.side === i && c.name === 'prepareConversion'
@@ -790,10 +799,14 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 					'conversion-attempt',
 					'conversion-withdrawn'
 				]);
+				// Each attempt draws its own nonce, so identical terms give two
+				// ids, and each withdrawal names its own record (attempt-nonce N1).
 				expect(
 					new Set(events.map((e) => e.attempt)).size,
-					'identical terms give one attempt id'
-				).to.equal(1);
+					'identical terms give two attempt ids'
+				).to.equal(2);
+				expect(events[1].attempt).to.equal(events[0].attempt);
+				expect(events[3].attempt).to.equal(events[2].attempt);
 				const [first, , second] = events as AttemptRecord[];
 				expect(second.keyIndex, 'a new key').to.not.equal(first.keyIndex);
 			}
