@@ -419,6 +419,7 @@ property IFinalOpeningSession.terms: IFinalOpeningTerms
 property IFinalOpeningSession.updateLimits?: IFinalUpdateLimits
 unexported interface IFinalOpeningSigning
 property IFinalOpeningSigning.channelKeyIndex: number
+property IFinalOpeningSigning.conversionExit?: string
 property IFinalOpeningSigning.exit?: string
 property IFinalOpeningSigning.exitRequested?: true
 property IFinalOpeningSigning.fundingLocal?: string

@@ -1008,7 +1008,7 @@ property chain.IChainMonitorState.knownPreimages?: Record<string, string>
 property chain.IChainMonitorState.monitorState: chain.MonitorState
 property chain.IChainMonitorState.trackedOutputs: chain.ITrackedOutput[]
 interface chain.IChainWatcherChannelManager
-method chain.IChainWatcherChannelManager.assetOpeningAnchor?(id: string): { missingWitnesses: boolean; } | undefined
+method chain.IChainWatcherChannelManager.assetOpeningAnchor?(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
 method chain.IChainWatcherChannelManager.beginFinalFundingObservation?(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
 method chain.IChainWatcherChannelManager.finalSpliceParent?(id: string, txid: string): IFinalFundingReference | undefined
 method chain.IChainWatcherChannelManager.forgetFinalFundingConfirmation?(id: Buffer, txid?: string): void
@@ -1688,7 +1688,7 @@ method channel.ChannelManager.abortSplice(channelId: Buffer, reason?: string): c
 method channel.ChannelManager.addHtlc(channelId: Buffer, amountMsat: bigint, paymentHash: Buffer, cltvExpiry: number, onionRoutingPacket: Buffer, blindingPoint?: Buffer, skimmedFeeMsat?: bigint, options?: { emitRefusal?: boolean; customRecords?: message.CustomRecords; expectedHtlcId?: bigint; forwardOf?: { channelId: Buffer; htlcId: bigint; }; forwardTerms?: channel.IHtlcForwardTerms; }): channel.ChannelResult
 method channel.ChannelManager.addTrustedPeer(pubkeyHex: string): void
 method channel.ChannelManager.armChannelIndexTipFloor(knownTipHeight?: number): void
-method channel.ChannelManager.assetOpeningAnchor(id: string): { missingWitnesses: boolean; } | undefined
+method channel.ChannelManager.assetOpeningAnchor(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
 method channel.ChannelManager.assetOpeningCollateral(id: Buffer): { funded: boolean; payoutSpent: boolean; } | undefined
 method channel.ChannelManager.attachToPeerManager(peerManager: transport.PeerManager): void
 method channel.ChannelManager.autoSignAndSendCommitment(channelId: Buffer): channel.ChannelResult
