@@ -234,6 +234,31 @@ describe('Asset conversion two exits 1: choice and observation (#2151 Step 4c2, 
 					);
 				});
 
+		it("DR22 (plain at rounds 0). an observed funding that is not the release's parent (an ancestor, modelled by a view whose parent is a later funding): the force close is refused as unobserved and requests nothing (1.3, diff review N1)", async () => {
+			const x = await releasedPair(s, 'plain');
+			const i = x.G;
+			const conversion = (
+				x.p.managers[i] as unknown as {
+					assetConversion: {
+						releasedExit(id: string): Record<string, unknown>;
+					};
+				}
+			).assetConversion;
+			const real = conversion.releasedExit(x.p.id);
+			expect(real.parentOutpoint).to.equal(x.parent + ':' + x.parentIndex);
+			nothingObserved(x, i);
+			report(x, i, x.parent, PAIR_HEIGHT - 20);
+			const later = 'ee'.repeat(32) + ':0';
+			sinon
+				.stub(conversion, 'releasedExit')
+				.returns({ ...real, parentOutpoint: later, sharedOutpoint: later });
+			expect(forceExit(x, i)).to.deep.equal({
+				ok: false,
+				error: X.unobservedClose
+			});
+			expect(recordedBranch(x, i)).to.equal('none');
+		});
+
 		for (const pair of THREE_PAIRS)
 			it(`E2 (${pair.label}). with an exit already recorded and nothing observed after a restart, forceClose returns the recorded exit (V2-N6)`, async () => {
 				const x = await releasedPair(s, pair.kind, pair.options);

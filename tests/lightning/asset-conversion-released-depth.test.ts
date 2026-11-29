@@ -9,6 +9,10 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
+import {
+	ChainWatcher,
+	computeScriptHash
+} from '../../src/lightning/chain/chain-watcher';
 import { decodeChannelReestablishMessage } from '../../src/lightning/message/channel-reestablish';
 import { ChannelState } from '../../src/lightning/channel/types';
 import { scratch } from './helpers/channel-type-pairs';
@@ -49,6 +53,7 @@ import {
 	SCRIPT,
 	settleLong,
 	spent,
+	TwoExitBackend,
 	watchCandidateOutput,
 	type IExitPair
 } from './helpers/conversion-two-exits';
@@ -163,7 +168,7 @@ describe('Asset conversion released depth (#2151 Step 4c2, 11.5)', function () {
 	};
 
 	for (const pair of THREE_PAIRS)
-		it(`D1 (${pair.label}). the candidate in the mempool on a parent at depth, then confirmed, then the parent's depth forgotten: the depth is held, the listing is ready, a payment and a splice start get the quiet text and initiateShutdown T.releasedClose`, async () => {
+		it(`D1 (${pair.label}). the candidate in the mempool on a parent at depth, then confirmed, then the parent's depth forgotten: the depth is held, the listing is ready, a payment and a splice start get the quiet text and initiateShutdown T.releasedClose (rounds counts update_fee rounds, so no pair here has a splice attempt: DRS6 takes the localLock arm)`, async () => {
 			const x = await releasedPair(s, pair.kind, pair.options);
 			const listed = listedAtRelease(x);
 			for (const i of [x.G, x.K]) {
@@ -178,6 +183,52 @@ describe('Asset conversion released depth (#2151 Step 4c2, 11.5)', function () {
 				await expectHeld(x, i, listed[i], 'the parent forgotten');
 			}
 		});
+
+	it('DRS6 (plain at rounds 0). the hold reaches the localLock arm of updateFinalDepth: a parent whose last splice attempt keeps its localLock (4.2, S7, diff review S6)', async () => {
+		const x = await releasedPair(s, 'plain');
+		const i = x.G;
+		candidateInMempool(x, i);
+		const m = x.p.managers[i] as unknown as {
+			updateFinalDepth(id: string): void;
+		};
+		expect(hasDepth(x, i), 'held').to.equal(true);
+		// An adopted plain splice is the parent and keeps its localLock
+		// (final-splice-session.ts); its depth is gone here.
+		sinon
+			.stub(x.p.stores[i], 'loadFinalSpliceAttempts')
+			.returns([
+				{ adopted: x.parent, localLock: x.parent, messages: [] }
+			] as never);
+		m.updateFinalDepth(x.p.id);
+		expect(hasDepth(x, i), 'held on the localLock arm').to.equal(true);
+	});
+
+	it('DR35 (asset). on the asset-spliced branch of updateFinalDepth the hold keeps assetSpliceSpendable on (4.2, diff review N1)', async () => {
+		const x = await releasedPair(s, 'asset');
+		const i = x.G;
+		candidateInMempool(x, i);
+		const m = x.p.managers[i] as unknown as {
+			assetSpliceConfirmation?: { hasChannel(id: string): boolean };
+			finalTransport: {
+				assetSpliceSpendable(id: string, ready: boolean): void;
+			};
+			updateFinalDepth(id: string): void;
+		};
+		const store = x.p.stores[i];
+		expect(store.canSpliceDualFundedAssets, 'an asset splice wallet').to.equal(
+			true
+		);
+		if (m.assetSpliceConfirmation)
+			sinon.stub(m.assetSpliceConfirmation, 'hasChannel').returns(true);
+		else m.assetSpliceConfirmation = { hasChannel: (): boolean => true };
+		// An adopted asset splice is the live funding, not at depth here.
+		sinon
+			.stub(store, 'loadAssetSpliceFundingInfo')
+			.returns({ active: { candidate: {} } } as never);
+		const spendable = sinon.stub(m.finalTransport, 'assetSpliceSpendable');
+		m.updateFinalDepth(x.p.id);
+		expect(spendable.lastCall?.args).to.deep.equal([x.p.id, true]);
+	});
 
 	for (const pair of THREE_PAIRS)
 		it(`D2 (${pair.label}). after a restart of each side, once the watches report, the depth is held as before`, async () => {
@@ -219,6 +270,23 @@ describe('Asset conversion released depth (#2151 Step 4c2, 11.5)', function () {
 				);
 				expect(hasDepth(x, i)).to.equal(false);
 			}
+		});
+
+	for (const pair of THREE_PAIRS)
+		it(`DR34 (${pair.label}). a confirmed candidate, then a stale mempool close of the peer's parent commitment: the next depth update holds the depth (4.2, the Invariant, diff review N1)`, async () => {
+			const x = await releasedPair(s, pair.kind, pair.options);
+			const i = x.G;
+			candidateConfirmed(x, i);
+			expect(hasDepth(x, i), 'held before').to.equal(true);
+			const peer = bitcoin.Transaction.fromBuffer(exitOn(x, x.K, x.parent));
+			spent(x, i, peer, 0, parentOutpoint(x));
+			expect(
+				closeOf(x.p.managers[i], x.p.id)?.txid,
+				'the stale close'
+			).to.equal(peer.getId());
+			// Any later depth update, here the parent's watch reporting it gone.
+			report(x, i, x.parent, undefined);
+			expect(hasDepth(x, i), 'held after').to.equal(true);
 		});
 
 	for (const pair of THREE_PAIRS)
@@ -317,6 +385,38 @@ describe('Asset conversion released depth (#2151 Step 4c2, 11.5)', function () {
 				  }
 				: undefined;
 		};
+
+		it('DR37 and DR38 (plain at rounds 0). nothing when the shared input, or the terms parent, is not the live funding (4.1, diff review N1)', async () => {
+			const x = await releasedPair(s, 'plain');
+			const m = x.p.managers[x.G];
+			const conversion = (
+				m as unknown as {
+					assetConversion: {
+						releasedExit(id: string): Record<string, unknown>;
+					};
+				}
+			).assetConversion;
+			const real = conversion.releasedExit(x.p.id);
+			expect(real.parentOutpoint).to.equal(x.parent + ':' + x.parentIndex);
+			expect(real.sharedOutpoint).to.equal(real.parentOutpoint);
+			expect(parentOf(m, x.p.id, x.cand), 'honest').to.deep.equal({
+				txid: x.parent,
+				index: x.parentIndex
+			});
+			const other = 'ee'.repeat(32) + ':0';
+			const view = sinon
+				.stub(conversion, 'releasedExit')
+				.returns({ ...real, sharedOutpoint: other });
+			expect(
+				parentOf(m, x.p.id, x.cand),
+				'the shared input spends another output (DR37)'
+			).to.equal(undefined);
+			view.returns({ ...real, parentOutpoint: other, sharedOutpoint: other });
+			expect(
+				parentOf(m, x.p.id, x.cand),
+				'the terms parent is not the live funding (DR38)'
+			).to.equal(undefined);
+		});
 
 		for (const pair of [THREE_PAIRS[0], THREE_PAIRS[2]])
 			it(`D4 (${pair.label}). the released candidate's txid gives the parent's reference, the outpoint its shared input spends; an unreadable entry, a dropped and an unreleased candidate give nothing`, async () => {
@@ -491,6 +591,56 @@ describe('Asset conversion released depth (#2151 Step 4c2, 11.5)', function () {
 				'confirm ' + p.id + ' ' + proof,
 				'retract ' + p.id
 			]);
+		});
+
+		it('D6 (asset, pin, DRS3). before release, a chain watcher over the real manager watching the opening funding at depth confirms it to the host once (section 5, diff review S5)', async () => {
+			const p = await conversionPair(s, 'asset');
+			const m = p.managers[0];
+			m.restoreFinalOpeningBroadcasts();
+			const calls = hostCalls({ p }, 0);
+			const opening = p.stores[0].loadFinalDaemonOpening(p.id)!;
+			const proof = opening.session.assetEvidence!.fundingProofs;
+			const funding = bitcoin.Transaction.fromHex(
+				opening.candidate.fundingTxHex
+			);
+			const index = opening.candidate.fundingOutputIndex;
+			const out = funding.outs[index];
+			const backend = new TwoExitBackend();
+			const watcher = new ChainWatcher({
+				backend,
+				channelManager: m,
+				missingDebounceMs: 0
+			} as never);
+			watcher.on('error', () => undefined);
+			await watcher.start();
+			const sh = computeScriptHash(Buffer.from(out.script));
+			backend.setTransaction(funding);
+			backend.setHistory(sh, [{ txid: funding.getId(), height: PAIR_HEIGHT }]);
+			backend.coins.set(sh, [
+				{
+					txid: funding.getId(),
+					outputIndex: index,
+					valueSat: out.value,
+					height: PAIR_HEIGHT
+				}
+			]);
+			backend.newBlock(PAIR_HEIGHT + 6);
+			try {
+				await watcher.watchFinalFundingOutput(
+					p.channelId,
+					funding.getId(),
+					index,
+					1,
+					Buffer.from(out.script),
+					out.value
+				);
+				for (let n = 0; n < 20; n++)
+					await new Promise((done) => setImmediate(done));
+				await settleLong(p);
+				expect(calls).to.deep.equal(['confirm ' + p.id + ' ' + proof]);
+			} finally {
+				watcher.stop();
+			}
 		});
 	});
 });

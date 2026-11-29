@@ -17,6 +17,7 @@ import type {
 	IAuxiliaryDualFunding
 } from '../../src/lightning/channel/asset-opening-provider';
 import { ChannelState } from '../../src/lightning/channel/types';
+import { verifyOpeningSigning } from '../../src/lightning/storage/final-opening-signing';
 import { scratch } from './helpers/channel-type-pairs';
 import { conversionQuiet } from './helpers/conversion-attempts';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
@@ -47,6 +48,7 @@ import {
 	exitOn,
 	forceExit,
 	listedState,
+	openingNonces,
 	plantR5,
 	recordedBranch,
 	releasedPair,
@@ -55,8 +57,10 @@ import {
 	settleLong,
 	sha256Hex,
 	spent,
+	storedExitBytes,
 	validTaprootWitness,
 	watchedAsset,
+	writeStoredExitBytes,
 	type IExitPair
 } from './helpers/conversion-two-exits';
 
@@ -354,13 +358,51 @@ describe('Asset conversion two exits 4: the close by type, the claims and the st
 					ok: false,
 					error: X.unreadableClose
 				});
-				// 1.2: what the tolerant claim read gives for the chosen exit (recorded, Step 7).
+				// 1.2: the tolerant claim read gives no claim for the chosen exit
+				// while the scope does not read (v2.6; Step 7 moves it).
 				const read = attempt(
 					() => claimsOf(x, i, bitcoin.Transaction.fromBuffer(chosen[i])).length
 				);
-				expect(read, 'the claim read').to.match(/^(ok: \d+|throws: .*)$/);
+				expect(read, 'the claim read').to.equal('ok: 0');
 			}
 		});
+
+	it('DR3 and DR11 (plain at rounds 0). the validator refuses a malformed stored exit, and bytes the choice digest does not name are never returned (1.2, diff review S3 and N1)', async () => {
+		const x = await releasedPair(s, 'plain');
+		const i = x.G;
+		candidateConfirmed(x, i);
+		expect(forceExit(x, i)).to.deep.equal({ ok: true, branch: 'candidate' });
+		const store = x.p.stores[i];
+		expect(storedExitBytes(store, x.p.id), 'stored').to.equal(
+			exitOn(x, i, x.cand).toString('hex')
+		);
+		// DR11: FOS checks the field's encoding and bound.
+		const candidate = store.loadFinalOpening(x.p.id)!;
+		const index = store.loadChannelKeyIndex(x.p.id);
+		const withExit = (hex: string): never => {
+			const n = JSON.parse(JSON.stringify(openingNonces(store, x.p.id))) as {
+				signing: { conversionExit?: string };
+			};
+			n.signing.conversionExit = hex;
+			return n as never;
+		};
+		expect(() =>
+			verifyOpeningSigning(candidate, withExit('ab'.repeat(8)), index)
+		).to.not.throw();
+		for (const bad of ['zz', 'abc', 'AB', 'ab'.repeat(100_069)])
+			expect(
+				() => verifyOpeningSigning(candidate, withExit(bad), index),
+				'malformed ' + bad.slice(0, 8)
+			).to.throw('Invalid stored opening signature encoding');
+		// DR3: valid bytes the device's choice digest does not name (the
+		// parent's own exit) are refused as the base refuses, not broadcast.
+		writeStoredExitBytes(store, x.p.id, exitOn(x, i, x.parent).toString('hex'));
+		plantR5(x, i);
+		expect(
+			attempt(() => x.p.crash(i, { reopen: true })),
+			'reopen'
+		).to.equal('throws: ' + BASE_TEXTS.notMatching);
+	});
 
 	describe('C7b. the crash window between the device and the wallet commits (1.2, V2-M1)', () => {
 		for (const pair of THREE_PAIRS)

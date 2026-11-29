@@ -381,6 +381,37 @@ export function attempt(run: () => unknown): string {
 	}
 }
 
+type IStoredNonces = { signing?: { conversionExit?: string } };
+interface IOpeningRecordView {
+	finalOpeningRecord(id: string): { nonces: IStoredNonces } | null;
+	updateOpeningNonces(id: string, fn: (state: IStoredNonces) => void): unknown;
+}
+const recordView = (store: SqliteStorage): IOpeningRecordView =>
+	store as unknown as IOpeningRecordView;
+
+/** The opening's nonces as the wallet stores them (its private record read). */
+export const openingNonces = (
+	store: SqliteStorage,
+	id: string
+): IStoredNonces => recordView(store).finalOpeningRecord(id)!.nonces;
+
+/** 1.2's stored candidate exit bytes (`signing.conversionExit`), hex. */
+export const storedExitBytes = (
+	store: SqliteStorage,
+	id: string
+): string | undefined => openingNonces(store, id).signing?.conversionExit;
+
+/** Replace 1.2's stored bytes through the wallet's own commit. */
+export function writeStoredExitBytes(
+	store: SqliteStorage,
+	id: string,
+	hex: string
+): void {
+	recordView(store).updateOpeningNonces(id, (state) => {
+		state.signing!.conversionExit = hex;
+	});
+}
+
 /** 4c1 R5's malformed scope on side i. */
 export function plantR5(x: IExitPair, i: 0 | 1): void {
 	plant(x.p.stores[i], x.p.id, {

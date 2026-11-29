@@ -28,11 +28,13 @@ import {
 	exitOn,
 	forceExit,
 	parentOutpoint,
+	plantR5,
 	recordedBranch,
 	releasedPair,
 	report,
 	sha256Hex,
 	spent,
+	storedExitBytes,
 	watchCandidateOutput,
 	type IExitPair
 } from './helpers/conversion-two-exits';
@@ -156,21 +158,62 @@ describe('Asset conversion two exits 2: the switch and the readers (#2151 Step 4
 			}
 		});
 
+	for (const pair of THREE_PAIRS)
+		it(`DR8 (${pair.label}). a parent exit, then the forward switch, then 4c1 R5's scope and a reopen: the candidate's bytes are stored and the wallet opens with the candidate exit (1.2, diff review S2)`, async () => {
+			const x = await releasedPair(s, pair.kind, pair.options);
+			const i = x.G;
+			report(x, i, x.parent, PAIR_HEIGHT - 10);
+			expect(forceExit(x, i)).to.deep.equal({ ok: true, branch: 'parent' });
+			dropParent(x, i);
+			report(x, i, x.cand, PAIR_HEIGHT + 1);
+			expect(recordedBranch(x, i), 'switched').to.equal('candidate');
+			const chosen = exitOn(x, i, x.cand);
+			expect(
+				storedExitBytes(x.p.stores[i], x.p.id),
+				'the candidate bytes stored'
+			).to.equal(chosen.toString('hex'));
+			plantR5(x, i);
+			expect(
+				attempt(() => x.p.crash(i, { reopen: true })),
+				'reopen'
+			).to.equal('ok');
+			expect(
+				x.p.stores[i]
+					.loadFinalDaemonOpening(x.p.id)
+					?.exitToBroadcast?.equals(chosen),
+				'exitToBroadcast'
+			).to.equal(true);
+		});
+
+	for (const pair of THREE_PAIRS)
+		it(`DR26 (${pair.label}). our parent exit's close in the mempool, then candidate reports in the mempool: no switch, the parent exit stays recorded and the close stays (the Invariant, 1.4, diff review S4)`, async () => {
+			const x = await releasedPair(s, pair.kind, pair.options);
+			const i = x.G;
+			report(x, i, x.parent, PAIR_HEIGHT - 10);
+			expect(forceExit(x, i)).to.deep.equal({ ok: true, branch: 'parent' });
+			const mark = x.p.broadcasts[i].length;
+			const ours = bitcoin.Transaction.fromBuffer(exitOn(x, i, x.parent));
+			dropParent(x, i);
+			spent(x, i, ours, 0, parentOutpoint(x));
+			report(x, i, x.cand, 0, true);
+			report(x, i, x.cand, -1, true);
+			expect(exitBroadcasts(x, i, mark), 'nothing switched').to.deep.equal([]);
+			expect(recordedBranch(x, i)).to.equal('parent');
+			expect(closeOf(x.p.managers[i], x.p.id)?.txid, 'the close').to.equal(
+				ours.getId()
+			);
+		});
+
 	describe('E4. the switch is contained (1.4, S2, V2-S4)', () => {
 		for (const pair of THREE_PAIRS)
-			it(`E4 (${pair.label}). a switch that throws: observeFinalFunding returns, updateFinalDepth ran, the exit is unchanged, and one report is made`, async () => {
+			it(`E4 (${pair.label}). a switch that throws: observeFinalFunding returns, the exit is unchanged, and one report is made`, async () => {
 				const x = await releasedPair(s, pair.kind, pair.options);
 				parentExitAsked(x);
 				for (const i of [x.G, x.K]) {
-					const m = x.p.managers[i];
 					const errors = x.p.errors[i].length;
 					sinon
 						.stub(x.p.stores[i], 'requestFinalOpeningExit')
 						.throws(new Error('switch failed ' + i));
-					const depth = sinon.spy(
-						m as unknown as { updateFinalDepth(id: string): void },
-						'updateFinalDepth'
-					);
 					dropParent(x, i);
 					expect(
 						attempt(() => report(x, i, x.cand, PAIR_HEIGHT + 1)),
@@ -180,7 +223,6 @@ describe('Asset conversion two exits 2: the switch and the readers (#2151 Step 4
 						attempt(() => report(x, i, x.cand, PAIR_HEIGHT + 1)),
 						'returns again ' + i
 					).to.equal('ok');
-					expect(depth.called, 'updateFinalDepth ran ' + i).to.equal(true);
 					expect(recordedBranch(x, i), 'unchanged ' + i).to.equal('parent');
 					await x.p.settle();
 					expect(

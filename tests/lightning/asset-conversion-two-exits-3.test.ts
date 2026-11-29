@@ -26,12 +26,14 @@ import {
 	exitOn,
 	forceExit,
 	nothingObserved,
+	parentOutpoint,
 	plantR5,
 	recordedBranch,
 	releasedPair,
 	report,
 	SCRIPT,
 	settleLong,
+	spent,
 	type IExitPair
 } from './helpers/conversion-two-exits';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
@@ -95,6 +97,17 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 				expect(kindsOf(x.p, i)).to.not.include('conversion-dropped');
 				expect(abandoned(x.p, i).length, 'no abandonConversion').to.equal(told);
 			}
+		});
+
+	for (const pair of THREE_PAIRS)
+		it(`DRS1 (${pair.label}). a confirmed candidate, then a stale mempool close of the parent: forceClose takes the candidate exit, since a confirmed candidate wins over a mempool-only close of the parent (the Invariant, 2.1, diff review S1)`, async () => {
+			const x = await releasedPair(s, pair.kind, pair.options);
+			const i = x.G;
+			candidateConfirmed(x, i);
+			const peer = bitcoin.Transaction.fromBuffer(exitOn(x, x.K, x.parent));
+			spent(x, i, peer, 0, parentOutpoint(x));
+			expect(forceExit(x, i)).to.deep.equal({ ok: true, branch: 'candidate' });
+			expect(recordedBranch(x, i)).to.equal('candidate');
 		});
 
 	describe('C2. the two close hooks (2.1, S8, V2-N5)', () => {
@@ -191,6 +204,42 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 					x.p.managers[i].initiateShutdown(x.p.channelId, SCRIPT),
 					'shutdown ' + i
 				).to.deep.include({ ok: false, error: F.releasedClose });
+		});
+
+	for (const pair of THREE_PAIRS)
+		it(`N4 (${pair.label}). a first-use read that throws reads as unreadable: the force close is refused with F.unreadableClose and requests nothing (2.3, diff review N4)`, async () => {
+			const x = await releasedPair(s, pair.kind, pair.options);
+			const i = x.G;
+			const sequence = attemptRowCount(x.p.stores[i], x.p.id);
+			// The sweep leaves the channel to its first use (8.4).
+			x.p.crash(i, {
+				afterCrash: () => {
+					const store = x.p.stores[i] as unknown as {
+						withdrawOpenConversionAttempts(reason: string): unknown;
+					};
+					const list = store.withdrawOpenConversionAttempts;
+					store.withdrawOpenConversionAttempts = (): unknown => {
+						store.withdrawOpenConversionAttempts = list;
+						return [{ channelId: x.p.id, sequence, unreadable: true }];
+					};
+				}
+			});
+			const mark = x.p.broadcasts[i].length;
+			// forceClose reads the session first; the first-use read's own read throws.
+			const session = sinon
+				.stub(x.p.stores[i], 'loadFinalOpeningSession')
+				.callThrough();
+			session.onCall(1).throws(new Error('first-use read failed'));
+			expect(forceExit(x, i)).to.deep.equal({
+				ok: false,
+				error: X.unreadableClose
+			});
+			expect(
+				session.exceptions.filter(Boolean),
+				'the read threw'
+			).to.have.length(1);
+			expect(authorityOf(x.p.stores[i]).exitRequest(x.p.id)).to.not.be.ok;
+			expect(x.p.broadcasts[i].length).to.equal(mark);
 		});
 
 	describe('C3b. the startup rebroadcast after a force close (2.4, N6)', () => {
