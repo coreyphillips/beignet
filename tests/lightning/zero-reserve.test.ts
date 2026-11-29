@@ -605,7 +605,7 @@ describe('Zero reserve amount and commitment checks', () => {
 			expect(paid.status).to.equal('COMPLETED');
 			const withdrawals: bigint[] = [];
 			const check = client.spliceOutCommitmentRefusal.bind(client);
-			client.spliceOutCommitmentRefusal = (withdrawal) => {
+			client.spliceOutCommitmentRefusal = (withdrawal): string | null => {
 				withdrawals.push(withdrawal);
 				return check(withdrawal);
 			};
