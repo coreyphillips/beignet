@@ -2162,15 +2162,7 @@ export class SqliteStorage implements IStorageBackend {
 			JSON.stringify(canonical) !== JSON.stringify(input) ||
 			(canonical.type === 'plain' &&
 				current.type === 'asset' &&
-				canonical.channelType !== PLAIN_TYPE_WITHOUT_ALIAS) ||
-			// A plain seed's `local.signed` is the peer's commitment_signed for
-			// the record's funding (#2151 Step 5a, amendment v2.1 item 5).
-			(canonical.type === 'plain' &&
-				!isFinalCommitmentSigned(
-					(canonical.seed as IFinalPlainSeed).local.signed,
-					channelId,
-					Transaction.fromHex(canonical.funding.fundingTxHex).getHash()
-				))
+				canonical.channelType !== PLAIN_TYPE_WITHOUT_ALIAS)
 		)
 			throw new Error('Invalid channel type record');
 		if (canonical.type === current.type)
@@ -2228,6 +2220,18 @@ export class SqliteStorage implements IStorageBackend {
 		this.requireOpeningAuthority().requireAllocatedChannelKey(index);
 		if (earlier.some((f) => f.keyIndex === index))
 			throw new Error('Channel type record reuses a funding key');
+		// A plain seed's `local.signed` is the peer's commitment_signed for
+		// the record's funding (#2151 Step 5a, amendment v2.1 item 5), checked
+		// with the seed, after the funding rules.
+		if (
+			canonical.type === 'plain' &&
+			!isFinalCommitmentSigned(
+				(canonical.seed as IFinalPlainSeed).local.signed,
+				channelId,
+				fundingTx.getHash()
+			)
+		)
+			throw new Error('Invalid channel type record');
 		const evidence = session.assetEvidence;
 		verifyFinalChannelTypeSeed(channelId, canonical, {
 			candidate: opening.candidate,
