@@ -176,7 +176,9 @@ export interface IReleasedFinalConversion {
 
 export const FINAL_CONVERSION_TEXTS = {
 	reserved: 'Asset conversion funding input is already reserved',
-	walletHeld: 'Asset conversion records cannot be read; wallet funding is held'
+	walletHeld: 'Asset conversion records cannot be read; wallet funding is held',
+	/** An exit asked of a channel with a released candidate names no funding (#2151 Step 4c2, 1.1). */
+	exitChoice: 'Asset conversion exit needs its funding outpoint named'
 } as const;
 
 function invalid(): never {

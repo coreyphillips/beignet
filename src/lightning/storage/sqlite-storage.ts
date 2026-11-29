@@ -4905,6 +4905,9 @@ export class SqliteStorage implements IStorageBackend {
 			const exits = this.availableFundingExits(r);
 			return exits.length === 1 ? exits[0].exit : null;
 		}
+		// Two exits from a conversion's release on, as with a record's two
+		// (#2151 Step 4c2, 1.5).
+		if (r && this.releasedConversionExits(channelId).length) return null;
 		if (r && this.openingSuperseded(r))
 			throw new Error('Opening exit was superseded by a later commitment');
 		return this.openingExitBytes(channelId);
@@ -4992,7 +4995,21 @@ export class SqliteStorage implements IStorageBackend {
 		return state;
 	}
 
-	private availableFundingExits(record: IFinalOpeningRecord) {
+	/**
+	 * The exits of the channel's released, undropped, unadopted conversion
+	 * candidates, hex, from the tolerant read behind the row count: none
+	 * when the conversion scope does not read (#2151 Step 4c2).
+	 */
+	private releasedConversionExits(channelId: string): string[] {
+		return this.pendingFinalConversions(channelId, true)
+			.filter((c) => c.released)
+			.map((c) => c.candidate.localCommitment);
+	}
+
+	private availableFundingExits(
+		record: IFinalOpeningRecord,
+		conversionExits?: readonly string[]
+	) {
 		const opening = record.nonces.signing?.exit;
 		if (!opening) return [];
 		const retained = this.retainedAssetFundingExits(record);
@@ -5044,11 +5061,9 @@ export class SqliteStorage implements IStorageBackend {
 		}
 		// After its release, a pending conversion's candidate exit too, by its
 		// own type; the conversion scope is read only behind its row count.
-		for (const c of this.pendingFinalConversions(
-			record.candidate.channelId,
-			true
-		))
-			if (c.released) exits = [...exits, c.candidate.localCommitment];
+		for (const hex of conversionExits ??
+			this.releasedConversionExits(record.candidate.channelId))
+			exits = [...exits, hex];
 		return exits.map((hex) => {
 			const exit = Buffer.from(hex, 'hex');
 			return { exit, fundingTxid: Transaction.fromBuffer(exit).ins[0].hash };
@@ -5067,9 +5082,13 @@ export class SqliteStorage implements IStorageBackend {
 		fundingTxid?: Buffer,
 		fundingOutputIndex?: number
 	): string {
-		const exits = this.availableFundingExits(record);
+		const released = this.releasedConversionExits(record.candidate.channelId);
+		const exits = this.availableFundingExits(record, released);
 		if (fundingOutputIndex !== undefined && !fundingTxid)
 			throw new Error('A funding output index requires its transaction ID');
+		// From a conversion's release on, an exit names its branch (#2151 Step 4c2, 1.1).
+		if (released.length && !fundingTxid && !requested)
+			throw new Error(FINAL_CONVERSION_TEXTS.exitChoice);
 		const matches = exits.filter((e) =>
 			fundingTxid
 				? e.fundingTxid.equals(fundingTxid) &&
@@ -5086,6 +5105,19 @@ export class SqliteStorage implements IStorageBackend {
 				'Select the matching asset funding outpoint for this exit'
 			);
 		const match = matches[0];
+		// A chosen candidate exit stays readable when the conversion scope
+		// stops reading: the device's choice digest authenticates the bytes
+		// committed before it, and no commitment update follows an exit
+		// request (#2151 Step 4c2, 1.2).
+		const stored = record.nonces.signing?.conversionExit;
+		if (
+			!match &&
+			!fundingTxid &&
+			requested &&
+			stored &&
+			sha256(Buffer.from(stored, 'hex')).toString('hex') === requested
+		)
+			return stored;
 		if (!match)
 			throw new Error(
 				'Requested exit does not match a current funding commitment'
@@ -5894,6 +5926,7 @@ export class SqliteStorage implements IStorageBackend {
 		fundingOutputIndex?: number
 	): Buffer {
 		this.requireCurrentFinalDevice();
+		this.storeConversionExit(channelId, fundingTxid, fundingOutputIndex);
 		return this.updateOpeningNonces(channelId, (state, candidate, nonceKey) => {
 			const signing = state.signing;
 			if (!state.session || !signing?.exit || !signing.fundingLocal)
@@ -5916,6 +5949,50 @@ export class SqliteStorage implements IStorageBackend {
 				);
 			signing.exitRequested = true;
 			return Buffer.from(exit, 'hex');
+		});
+	}
+
+	/**
+	 * #2151 Step 4c2, 1.2: when the exit a request selects is a released
+	 * conversion candidate's, its bytes are committed to the wallet in their
+	 * own commit before the request's commit, in which the device records
+	 * the request and the choice. They are inert until a device digest names
+	 * them, and written once: a backup keeps every signing field it had.
+	 * Anything that fails here is left to the request's own commit, which
+	 * fails the same way.
+	 */
+	private storeConversionExit(
+		channelId: string,
+		fundingTxid?: Buffer,
+		fundingOutputIndex?: number
+	): void {
+		if (!this.finalBranchRows(channelId, 'conversion')) return;
+		const record = this.finalOpeningRecord(channelId);
+		const signing = record?.nonces.signing;
+		if (
+			!record?.nonces.session ||
+			!signing?.exit ||
+			!signing.fundingLocal ||
+			signing.conversionExit !== undefined
+		)
+			return;
+		const released = this.releasedConversionExits(channelId);
+		if (!released.length) return;
+		let exit: string;
+		try {
+			exit = this.selectedFinalExit(
+				record,
+				this.openingAuthority?.chosenFundingExit(channelId),
+				fundingTxid,
+				fundingOutputIndex
+			);
+		} catch {
+			return;
+		}
+		if (!released.includes(exit)) return;
+		this.updateOpeningNonces(channelId, (state) => {
+			if (state.signing && state.signing.conversionExit === undefined)
+				state.signing.conversionExit = exit;
 		});
 	}
 

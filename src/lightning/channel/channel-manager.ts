@@ -43,8 +43,10 @@ import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import {
+	ASSET_CONVERSION_FUNDING_TEXTS,
 	AssetConversionTransport,
-	completeAssetConversionHost
+	completeAssetConversionHost,
+	type IReleasedConversionExit
 } from './asset-conversion-transport';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
@@ -1140,11 +1142,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	>();
 	private readonly finalDepthByChannel = new Map<string, Set<string>>();
-	/** The close seen for a channel; `spends` lists the outpoints an asset channel's close spent, as `txid:index`. */
+	/**
+	 * The close seen for a channel; `spends` lists the outpoints an asset
+	 * channel's close spent, or a released conversion's channel's (#2151
+	 * Step 4c2), as `txid:index`; `height` is the height the spend was
+	 * reported at, 0 or -1 in the mempool.
+	 */
 	private readonly finalObservedClose = new Map<
 		string,
-		{ txid: string; state: ChannelState; spends?: readonly string[] }
+		{
+			txid: string;
+			state: ChannelState;
+			spends?: readonly string[];
+			height?: number;
+		}
 	>();
+	/** Contained exit switch failures reported, by channel and text, until a switch succeeds (#2151 Step 4c2, 1.4). */
+	private readonly exitSwitchReports = new Map<string, Set<string>>();
 	private readonly finalPeerComplete = new WeakMap<
 		Channel,
 		{ tx: string; payload: Buffer; localSent: boolean }
@@ -1299,21 +1313,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				(peer, id, reason) => {
 					const storage = config.finalOpening!.storage;
-					if (
-						// A released conversion refuses every close (#2151 Step 4c1, 10.3).
-						!this.assetConversion?.refusesClose(id.toString('hex')) &&
-						storage.loadFinalFundingTransaction(id.toString('hex'))
-					) {
-						const hex = id.toString('hex');
-						const exit = storage.requestFinalOpeningExit(
-							hex,
-							this.observedFinalExit(hex)
-						);
-						this.finalTransport?.closed(peer, id.toString('hex'));
-						this.assetConversion?.closed(hex);
-						this.emit('broadcast:tx', exit);
-						const wire = wireErrorPayloadFor(id, reason);
-						if (wire) this.sendMessage(peer, MessageType.ERROR, wire);
+					const hex = id.toString('hex');
+					if (storage.loadFinalFundingTransaction(hex)) {
+						// A released conversion takes the observed branch's exit, or
+						// reports why it cannot (#2151 Step 4c2, 2.1).
+						const lifted = this.conversionForceExit(hex);
+						if (lifted && 'error' in lifted)
+							this.emitContained('error', id, lifted.error);
+						else {
+							const exit =
+								lifted?.exit ??
+								storage.requestFinalOpeningExit(
+									hex,
+									this.observedFinalExit(hex)
+								);
+							this.finalTransport?.closed(peer, hex);
+							this.assetConversion?.closed(hex);
+							this.emit('broadcast:tx', exit);
+							const wire = wireErrorPayloadFor(id, reason);
+							if (wire) this.sendMessage(peer, MessageType.ERROR, wire);
+						}
 					}
 					this.emitContained('error', id, reason);
 				},
@@ -1393,13 +1412,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						disconnect: (peer) => this.peerManager?.recyclePeer(peer, 1000),
 						close: (id) => {
 							if (this.finalObservedClose.has(id)) return;
-							if (this.assetConversion?.refusesClose(id)) return;
+							// A released conversion takes the observed branch's exit, or
+							// reports why it cannot (#2151 Step 4c2, 2.1).
+							const lifted = this.conversionForceExit(id);
+							if (lifted && 'error' in lifted) {
+								this.emitContained(
+									'error',
+									Buffer.from(id, 'hex'),
+									lifted.error
+								);
+								return;
+							}
 							const storage = config.finalOpening!.storage;
 							const session = storage.loadFinalOpeningSession(id)!;
-							const exit = storage.requestFinalOpeningExit(
-								id,
-								this.observedFinalExit(id)
-							);
+							const exit =
+								lifted?.exit ??
+								storage.requestFinalOpeningExit(id, this.observedFinalExit(id));
 							this.finalTransport?.closed(session.peer, id);
 							this.assetConversion?.closed(id);
 							this.emit('broadcast:tx', exit);
@@ -3686,9 +3714,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): ChannelResult {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
-		if (!channel && this.finalUpdateStatus(idHex)) {
+		if (!channel) {
+			// A released conversion refuses the cooperative close (#2151 Step
+			// 4c1, 10.3), on either parent kind (Step 4c2, 2.2).
 			const refused = this.assetConversion?.refusesClose(idHex);
 			if (refused) return { ok: false, actions: [], error: refused };
+		}
+		if (!channel && this.finalUpdateStatus(idHex)) {
 			try {
 				if (!this.finalTransport)
 					throw new Error('Final transport unavailable');
@@ -4847,15 +4879,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		const finalSession = storage?.loadFinalOpeningSession(idHex);
 		if (storage && finalSession) {
-			// A released conversion refuses the close until 4c2 (#2151 Step 4c1).
-			const refused = this.assetConversion?.refusesClose(idHex);
-			if (refused) return { ok: false, actions: [], error: refused };
+			// A released conversion takes the observed branch's exit (#2151
+			// Step 4c2, 2.1), or answers why it cannot.
+			const lifted = this.conversionForceExit(idHex);
+			if (lifted && 'error' in lifted)
+				return { ok: false, actions: [], error: lifted.error };
 			let exit: Buffer;
 			try {
-				exit = storage.requestFinalOpeningExit(
-					idHex,
-					this.observedFinalExit(idHex)
-				);
+				exit =
+					lifted?.exit ??
+					storage.requestFinalOpeningExit(idHex, this.observedFinalExit(idHex));
 				this.finalTransport?.closed(finalSession.peer, idHex);
 				this.assetConversion?.closed(idHex);
 			} catch (err) {
@@ -5098,18 +5131,27 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 
 				const { candidate } = opening;
 				const funding = bitcoin.Transaction.fromHex(candidate.fundingTxHex);
+				// A commitment on a released conversion candidate closes the
+				// channel too, matched by its inputs (#2151 Step 4c2, section 3);
+				// no fundingDepth, so the opening's anchor and the host's
+				// retractFunding stay as they are.
+				const released =
+					kind !== 'close' &&
+					this.releasedConversion(channelIdHex)?.candidateOutpoint;
 				if (
 					kind === 'close' ||
 					spendingTx.ins.some(
 						(input) =>
 							input.hash.equals(funding.getHash()) &&
 							input.index === candidate.fundingOutputIndex
-					)
+					) ||
+					(!!released && spends.includes(released))
 				) {
 					this.finalObservedClose.set(channelIdHex, {
 						txid: spendingTx.getId(),
 						state: ChannelState.FORCE_CLOSED,
-						spends
+						spends,
+						height: blockHeight
 					});
 					this.finalTransport?.assetFundingSpendable(channelIdHex, false);
 				}
@@ -5136,9 +5178,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					spendingTx.toBuffer(),
 					runtime.root
 				);
+				// A released conversion's close names its branch by what it
+				// spends (#2151 Step 4c2, V2-S1).
+				const released = this.releasedConversion(channelIdHex);
 				this.finalObservedClose.set(channelIdHex, {
 					txid,
-					state: mutual ? ChannelState.CLOSED : ChannelState.FORCE_CLOSED
+					state: mutual ? ChannelState.CLOSED : ChannelState.FORCE_CLOSED,
+					height: blockHeight,
+					...(released && {
+						spends: spendingTx.ins.map(
+							(input) =>
+								Buffer.from(input.hash).reverse().toString('hex') +
+								':' +
+								input.index
+						)
+					})
 				});
 				this.finalTransport?.fundingDepth(channelIdHex, false);
 			}
@@ -10910,18 +10964,188 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			bitcoin.Transaction.fromHex(ref.fundingTxHex).getId() === txid
 		)
 			return a.intent.parent;
+		return this.releasedSpliceParent(id, txid);
+	}
+
+	/**
+	 * A readable released conversion candidate's parent (#2151 Step 4c2,
+	 * 4.1): the channel's live funding, when it is the output the release's
+	 * terms name and the candidate's shared input spends. Never throws.
+	 */
+	private releasedSpliceParent(
+		id: string,
+		txid: string
+	): IFinalFundingReference | undefined {
+		const e = this.releasedConversion(id);
+		if (
+			!e?.candidate ||
+			e.candidate !== txid ||
+			!e.parentOutpoint ||
+			e.parentOutpoint !== e.sharedOutpoint
+		)
+			return undefined;
+		try {
+			const storage = this.config.finalOpening!.storage;
+			const active =
+				storage.canSpliceDualFundedAssets &&
+				this.assetSpliceConfirmation?.hasChannel(id)
+					? storage.loadAssetSpliceFundingInfo(id).active?.candidate.funding
+					: undefined;
+			const live = active ?? storage.loadFinalActiveFunding(id);
+			if (
+				!live ||
+				bitcoin.Transaction.fromHex(live.fundingTxHex).getId() +
+					':' +
+					live.fundingOutputIndex !==
+					e.parentOutpoint
+			)
+				return undefined;
+			return { ...live };
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** The channel's released conversion, from its released entry only (#2151 Step 4c2). */
+	private releasedConversion(id: string): IReleasedConversionExit | undefined {
+		return this.assetConversion?.releasedExit(id);
+	}
+
+	/**
+	 * Whether a released candidate is observed (#2151 Step 4c2): at a height
+	 * or at depth (`confirmed`), or in the mempool with its parent at depth.
+	 */
+	private candidateObserved(
+		id: string,
+		txid: string
+	): { confirmed: boolean } | undefined {
+		const seen = this.finalObservedFunding.get(id)?.get(txid);
+		if (
+			(seen && seen.height > 0) ||
+			this.finalDepthByChannel.get(id)?.has(txid)
+		)
+			return { confirmed: true };
+		if (seen?.parentAtDepth && (seen.height === 0 || seen.height === -1))
+			return { confirmed: false };
 		return undefined;
 	}
+
+	/** A close whose spend was reported at a height above 0 (#2151 Step 4c2). */
+	private static confirmedClose(close: { height?: number }): boolean {
+		return close.height === undefined || close.height > 0;
+	}
+
+	/** A close spends the released candidate's parent output (#2151 Step 4c2). */
+	private static closeSpendsParent(
+		close: { spends?: readonly string[] },
+		e: IReleasedConversionExit
+	): boolean {
+		return !!e.parentOutpoint && !!close.spends?.includes(e.parentOutpoint);
+	}
+
+	/**
+	 * #2151 Step 4c2, 4.2: from a conversion's broadcast to its adoption the
+	 * channel keeps its parent's depth while the candidate is observed and
+	 * no close is set, or while the only close is a mempool-only close of
+	 * the parent and the candidate is at a height or at depth (the two
+	 * cannot both confirm). Any other close ends it. It never clears a
+	 * close.
+	 */
+	private releasedDepthHeld(id: string): boolean {
+		const e = this.releasedConversion(id);
+		if (!e?.candidate || !this.candidateObserved(id, e.candidate)) return false;
+		return (
+			!this.finalObservedClose.has(id) || this.parentCloseSuperseded(id, e)
+		);
+	}
+
+	/**
+	 * The channel's close is a mempool-only close of the parent while the
+	 * released candidate is at a height or at depth: the two spend one
+	 * output, and the confirmed candidate wins (#2151 Step 4c2, the
+	 * Invariant).
+	 */
+	private parentCloseSuperseded(
+		id: string,
+		e: IReleasedConversionExit
+	): boolean {
+		const close = this.finalObservedClose.get(id);
+		return (
+			!!close &&
+			!!e.candidate &&
+			!!this.candidateObserved(id, e.candidate)?.confirmed &&
+			!ChannelManager.confirmedClose(close) &&
+			ChannelManager.closeSpendsParent(close, e)
+		);
+	}
+
+	/**
+	 * A local force close of a channel with a released conversion (#2151
+	 * Step 4c2, 2.1): the exit on the funding an observed close spends, else
+	 * on the observed branch (1.3), else the exit already recorded, or the
+	 * text that refuses it (2.3). Undefined when the channel has no released
+	 * conversion, so the caller keeps its own path. A released entry read
+	 * that throws refuses the close with its own text, requesting nothing.
+	 * Never throws.
+	 */
+	private conversionForceExit(
+		id: string
+	): { exit: Buffer } | { error: string } | undefined {
+		const storage = this.config.finalOpening?.storage;
+		const conversion = this.assetConversion;
+		if (!storage || !conversion) return undefined;
+		const F = ASSET_CONVERSION_FUNDING_TEXTS;
+		try {
+			const e = conversion.releasedExit(id, true);
+			if (!e) return undefined;
+			if (!e.candidate) return { error: F.unreadableClose };
+			// A superseded close names no branch: the candidate's is observed.
+			const spent =
+				(!this.parentCloseSuperseded(id, e) &&
+					this.finalObservedClose.get(id)?.spends) ||
+				[];
+			const branch = [e.parentOutpoint, e.candidateOutpoint].find(
+				(o): o is string => o !== undefined && spent.includes(o)
+			);
+			const hash = branch
+				? Buffer.from(branch.split(':')[0], 'hex').reverse()
+				: this.observedFinalExit(id);
+			if (hash) return { exit: storage.requestFinalOpeningExit(id, hash) };
+			const recorded = storage.loadFinalDaemonOpening(id)?.exitToBroadcast;
+			return recorded ? { exit: recorded } : { error: F.unobservedClose };
+		} catch (error) {
+			return { error: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
 	observeFinalFunding(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		parentAtDepth: boolean
 	): void {
+		const released = this.releasedConversion(id);
+		const candidateReport =
+			!!released?.candidate && released.candidate === txid;
 		const collateral = this.assetCollateral.get(id);
-		if (collateral && height !== undefined) {
+		if (collateral && height !== undefined && !candidateReport) {
 			this.finalObservedClose.delete(id);
 			delete collateral.spentPayoutParent;
+		}
+		// A released candidate's report at a height clears only a mempool-only
+		// close of the parent: the two spend one output (#2151 Step 4c2, the
+		// Invariant, 1.4 and section 5).
+		const close = this.finalObservedClose.get(id);
+		if (
+			candidateReport &&
+			height !== undefined &&
+			height > 0 &&
+			close &&
+			!ChannelManager.confirmedClose(close) &&
+			ChannelManager.closeSpendsParent(close, released!)
+		) {
+			this.finalObservedClose.delete(id);
+			if (collateral) delete collateral.spentPayoutParent;
 		}
 		const seen = this.finalObservedFunding.get(id) ?? new Map();
 		if (height === undefined) seen.delete(txid);
@@ -10942,30 +11166,75 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			height !== undefined &&
 			(storage?.canUpdateFinalCommitments || storage?.canSpliceDualFundedAssets)
 		) {
-			const close = storage.loadFinalDaemonOpening(id)?.exitToBroadcast;
-			if (!close) return;
-			const hash = this.observedFinalExit(id);
+			if (!released) {
+				this.switchFinalExit(id, storage);
+				return;
+			}
+			// #2151 Step 4c2, 1.4: no switch while a confirmed close is set, nor
+			// on a candidate report in the mempool while any close is set; a
+			// throw is contained, so the chain watcher's later steps run.
+			const closed = this.finalObservedClose.get(id);
 			if (
-				close &&
-				hash &&
-				!bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash) &&
-				storage
-					.loadFinalFundingExits(id)
-					.some((v) => v.fundingTxid.equals(hash))
+				closed &&
+				(ChannelManager.confirmedClose(closed) ||
+					(candidateReport && height <= 0))
 			)
-				this.emit('broadcast:tx', storage.requestFinalOpeningExit(id, hash));
+				return;
+			try {
+				if (this.switchFinalExit(id, storage))
+					this.exitSwitchReports.delete(id);
+			} catch (error) {
+				const text =
+					'Asset conversion exit switch failed: ' +
+					(error instanceof Error ? error.message : String(error));
+				const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
+				if (reported.has(text)) return;
+				reported.add(text);
+				this.exitSwitchReports.set(id, reported);
+				this.emitContained('error', Buffer.from(id, 'hex'), text);
+			}
 		}
+	}
+
+	/** With an exit requested, request and broadcast the one of a newly observed branch; true when it did. */
+	private switchFinalExit(id: string, storage: SqliteStorage): boolean {
+		const close = storage.loadFinalDaemonOpening(id)?.exitToBroadcast;
+		if (!close) return false;
+		const hash = this.observedFinalExit(id);
+		if (
+			close &&
+			hash &&
+			!bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash) &&
+			storage.loadFinalFundingExits(id).some((v) => v.fundingTxid.equals(hash))
+		) {
+			this.emit('broadcast:tx', storage.requestFinalOpeningExit(id, hash));
+			return true;
+		}
+		return false;
 	}
 	private observedFinalExit(id: string): Buffer | undefined {
 		const storage = this.config.finalOpening?.storage;
+		// From a conversion's release on, an observed candidate wins on either
+		// kind; else the parent, by the kind's rule (#2151 Step 4c2, 1.3).
+		const released = this.releasedConversion(id);
+		const candidate = released?.candidate || undefined;
+		if (candidate && this.candidateObserved(id, candidate))
+			return Buffer.from(candidate, 'hex').reverse();
 		// A plain channel of a wallet that also runs asset channels takes the plain branch.
 		if (
 			storage?.canSpliceDualFundedAssets &&
 			storage.loadFinalChannelKind(id) === 'asset'
 		) {
 			const seen = this.finalObservedFunding.get(id);
-			const exits = storage.loadFinalFundingExits(id);
-			if (exits.length < 2) return;
+			let exits = storage.loadFinalFundingExits(id);
+			// The parent's exits only, and one of them observed, or none.
+			if (candidate)
+				exits = exits.filter(
+					(exit) =>
+						Buffer.from(exit.fundingTxid).reverse().toString('hex') !==
+						candidate
+				);
+			else if (exits.length < 2) return;
 			const mempoolParents =
 				this.assetSpliceConfirmation?.mempoolCloseParents(id);
 			const eligible = exits.filter((exit) => {
@@ -10984,10 +11253,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				}
 				return this.assetCollateral.get(id)?.confirmed === true;
 			});
-			if (eligible.length !== 1)
+			if (eligible.length !== 1) {
+				if (candidate) return undefined;
 				throw new Error(
 					'Asset splice close needs one confirmed unspent funding outpoint'
 				);
+			}
 			return eligible[0].fundingTxid;
 		}
 		if (!storage?.canUpdateFinalCommitments) return;
@@ -11013,7 +11284,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(observed && (observed.height > 0 || observed.parentAtDepth)) ||
 				this.finalDepthByChannel.get(id)?.has(txid)
 			)
-				return Buffer.from(txid, 'hex').reverse();
+				// A released conversion's exit is the parent's or none.
+				return candidate &&
+					released?.parentOutpoint &&
+					!released.parentOutpoint.startsWith(txid + ':')
+					? undefined
+					: Buffer.from(txid, 'hex').reverse();
 		}
 		return undefined;
 	}
@@ -11048,9 +11324,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		};
 	}
 
-	assetOpeningAnchor(id: string): { missingWitnesses: boolean } | undefined {
+	assetOpeningAnchor(
+		id: string,
+		// The watched funding txid (#2151 Step 4c2, section 5). APPENDED,
+		// never inserted, as handleFundingSpent's spentOutpoint is: a
+		// released conversion candidate's watch is not the opening's anchor.
+		txid?: string
+	): { missingWitnesses: boolean } | undefined {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canOpenDualFundedAssets) return;
+		if (txid && txid === this.releasedConversion(id)?.candidate) return;
 		const opening = storage.loadFinalDaemonOpening(id);
 		if (
 			!opening?.session.assetEvidence ||
@@ -11120,7 +11403,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					!summary.reconciliation &&
 					this.isAssetSpliceFundingAvailable(id, funding) &&
 					!!this.finalDepthByChannel.get(id)?.has(funding);
-				this.finalTransport?.assetSpliceSpendable(id, ready);
+				// An asset-spliced parent keeps its depth as well (#2151 Step 4c2, 4.2).
+				this.finalTransport?.assetSpliceSpendable(
+					id,
+					ready || this.releasedDepthHeld(id)
+				);
 				return;
 			}
 		}
@@ -11144,15 +11431,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			: !!parentSecured ||
 			  (!!live && (live.has(active) || (!!next && live.has(next))));
 		if (confirmed) this.finalObservedClose.delete(id);
+		// The parent's depth held for a released conversion, outside the
+		// localLock ternary, clearing no close (#2151 Step 4c2, 4.2).
+		const depth = confirmed || this.releasedDepthHeld(id);
 		if (
 			storage!.canOpenDualFundedAssets &&
 			storage!.loadAssetOpeningEvidence(id)
 		) {
-			this.finalTransport?.assetFundingSpendable(id, confirmed);
+			this.finalTransport?.assetFundingSpendable(id, depth);
 			return;
 		}
-		if (this.finalTransport?.hasDepth(id) !== confirmed)
-			this.finalTransport?.fundingDepth(id, confirmed);
+		if (this.finalTransport?.hasDepth(id) !== depth)
+			this.finalTransport?.fundingDepth(id, depth);
 	}
 
 	/** Act on the latest signed exit for an outpoint with live funding depth, even while disconnected. */
