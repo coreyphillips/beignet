@@ -657,8 +657,10 @@ export class AssetConversionTransport {
 	/**
 	 * Attempts the initiator ended in `announced` before any reply, by
 	 * channel and attempt id, each for the reply bound. The peer's reply may
-	 * still be on the wire, and identical terms from this side give the same
-	 * attempt id, so a retry of them could take that stale reply as its own.
+	 * still be on the wire, so a retry with the same id could take that
+	 * stale reply as its own. Each start draws a fresh nonce, so the id
+	 * repeats only through a repeating random source: this guards against
+	 * that alone, kept as a second line (#2151, the attempt-id nonce).
 	 */
 	private readonly withdrawn = new Map<
 		string,
@@ -1038,10 +1040,11 @@ export class AssetConversionTransport {
 
 	/**
 	 * A channel with a released, undropped candidate, or whose scope does not
-	 * read (section 12): two attempts with identical terms share an
-	 * attempt id, so a drop's id can be the released attempt's, and the host
-	 * never hears `abandonConversion` for it. Its drops stay untold until
-	 * Step 5 or Step 6 resolves the channel.
+	 * read (section 12). The skip is per channel, not per id: although a
+	 * drop's id now always differs from the released attempt's (#2151, the
+	 * attempt-id nonce), every untold drop of the channel stays untold, and
+	 * the host never hears `abandonConversion` for it, until Step 5 or
+	 * Step 6 resolves the channel. Kept as a second line.
 	 */
 	private holdsRelease(id: string): boolean {
 		if (this.released.has(id)) return true;
@@ -1715,7 +1718,8 @@ export class AssetConversionTransport {
 				a.nonce
 			);
 			// Also while the host has not answered the abandon of an earlier
-			// attempt with this id.
+			// attempt with this id. With a fresh nonce per start, both guard
+			// only against a repeating random source (a second line).
 			if (
 				this.withdrawn.has(withdrawnKey(id, a.attempt)) ||
 				this.pendingTells.has(withdrawnKey(id, a.attempt))
@@ -2269,7 +2273,9 @@ export class AssetConversionTransport {
 			// of it again.
 			if (this.attemptRecorded(a)) throw new Error(REPEATED);
 			// The peer's terms wait, as a start does, while the host has not
-			// answered the abandon of an earlier attempt with this id.
+			// answered the abandon of an earlier attempt with this id: one
+			// this side never recorded, ended before its layout_ack, whose
+			// nonce the peer reuses (a second line).
 			if (this.pendingTells.has(withdrawnKey(a.id, a.attempt!)))
 				throw new Error(TOO_SOON);
 			const floor = await this.floorFailure(a.terms!);
@@ -3802,6 +3808,9 @@ export class AssetConversionTransport {
 	 * is pending until the host answers or the bound passes: a start or the
 	 * peer's terms with the same id are refused meanwhile, so no call for a
 	 * new attempt with that id reaches the host before the abandon settled.
+	 * An id repeats here only when a peer reuses its nonce for an attempt
+	 * this side never recorded, or through a repeating random source: the
+	 * hold is kept as a second line (#2151, the attempt-id nonce).
 	 */
 	private abandonCall(
 		id: string,

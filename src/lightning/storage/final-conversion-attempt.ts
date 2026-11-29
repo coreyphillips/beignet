@@ -5,8 +5,10 @@
  * the attempt ends. The scope alternates a `conversion-attempt` and a
  * `conversion-withdrawn` row, so an attempt is open exactly when the scope's
  * last row is a `conversion-attempt`, which is exactly when its row count is
- * odd. Attempt ids repeat (identical terms on an unchanged parent give the
- * same id), so a record is named by its scope sequence, not by its id.
+ * odd. A record is named by its scope sequence, not by its id. Since the
+ * attempt-id nonce (#2151) an id no longer repeats through this build's
+ * initiator, which draws a fresh nonce per attempt, or its acceptor, which
+ * refuses a peer's id that the scope already names.
  *
  * Nothing that claims a commitment or refuses a restore counts this scope:
  * nothing in it is signed.
