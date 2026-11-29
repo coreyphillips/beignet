@@ -1,10 +1,18 @@
 /**
  * #2151 Step 4c1, contract section 15.3: once released, the channel fails
- * closed (sections 8 and 10, and section 12's told pass). R1 to R7.
+ * closed (sections 8 and 10, and section 12's told pass). R1 to R7. Since
+ * #2151 Step 4c2 (11.6) the force close and the close hooks are allowed
+ * (R3), and N8's told residual, the restore refusal and the abandon hold's
+ * releases are pinned here (Step 4c2, sections 6 to 8).
  */
+import { createHash } from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { expect } from 'chai';
 import sinon from 'sinon';
-import { scratch } from './helpers/channel-type-pairs';
+import { Transaction } from 'bitcoinjs-lib';
+import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { assetTypePair, scratch } from './helpers/channel-type-pairs';
 import {
 	attemptEvents,
 	attemptRowCount,
@@ -14,7 +22,9 @@ import {
 	abandoned,
 	attemptOf,
 	conversionTransportOf,
+	conversionPair,
 	never,
+	PAIR_HEIGHT,
 	startConversion,
 	stubCoinWitnesses,
 	tick,
@@ -42,6 +52,7 @@ import {
 	FUNDING_TEXTS as F,
 	fundingPair,
 	giverSide,
+	HOST_BOUND_MS,
 	kindsOf,
 	MessageType,
 	plant,
@@ -260,43 +271,63 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 				}
 			).openingAuthority.exitRequest(p.id);
 
-		it('R3. initiateShutdown, forceClose and the final transport failure hook are refused with T.releasedClose, request no exit and broadcast nothing', async () => {
+		/** The display txid side i's broadcast exit spends. */
+		const spendsOf = (raw: Buffer): string =>
+			Buffer.from(Transaction.fromBuffer(raw).ins[0].hash)
+				.reverse()
+				.toString('hex');
+		const failHook = (p: IConversionPair, i: 0 | 1, reason: string): void =>
+			(
+				p.managers[i] as unknown as {
+					finalTransport: {
+						fail(peer: string, id: Buffer, reason: string): void;
+					};
+				}
+			).finalTransport.fail(p.nodeIds[1 - i], p.channelId, reason);
+
+		it("R3. initiateShutdown is still refused with T.releasedClose and requests no exit; the giver's forceClose and the taker's failure hook broadcast the parent exit (#2151 Step 4c2, 2.1)", async () => {
 			const { p, G, K } = await released();
 			for (const i of [G, K]) {
 				const m = p.managers[i];
-				expect(refusesClose(m, p.id)).to.equal(F.releasedClose);
 				const broadcasts = p.broadcasts[i].length;
 				const shutdown = m.initiateShutdown(p.channelId, SCRIPT);
 				expect(shutdown).to.deep.include({ ok: false, error: F.releasedClose });
-				const force = m.forceClose(p.channelId, SCRIPT);
-				expect(force).to.deep.include({ ok: false, error: F.releasedClose });
-				(
-					m as unknown as {
-						finalTransport: {
-							fail(peer: string, id: Buffer, reason: string): void;
-						};
-					}
-				).finalTransport.fail(
-					p.nodeIds[1 - i],
-					p.channelId,
-					'final protocol failure'
-				);
-				await p.settle();
-				expect(p.errors[i], 'the failure is still emitted').to.include(
-					'final protocol failure'
-				);
 				expect(noExit(p, i), 'no exit requested ' + i).to.not.be.ok;
 				expect(p.broadcasts[i].length, 'nothing broadcast ' + i).to.equal(
 					broadcasts
 				);
 			}
+			const force = p.managers[G].forceClose(p.channelId, SCRIPT);
+			expect(force.ok, String(force.error)).to.equal(true);
+			expect(spendsOf(p.broadcasts[G].at(-1)!), 'the giver exit').to.equal(
+				p.fundingTxid
+			);
+			const mark = p.broadcasts[K].length;
+			failHook(p, K, 'final protocol failure');
+			await p.settle();
+			expect(p.errors[K], 'the failure is still emitted').to.include(
+				'final protocol failure'
+			);
+			expect(noExit(p, K), 'an exit requested').to.be.ok;
+			expect(
+				p.broadcasts[K].slice(mark).map(spendsOf),
+				'the taker exit'
+			).to.deep.equal([p.fundingTxid]);
+			for (const i of [G, K])
+				expect(conversionQuiet(p.managers[i], p.id), 'quiet ' + i).to.equal(
+					true
+				);
 		});
 
-		it('R3. the asset splice close hook is refused on an asset parent: no exit and nothing broadcast', async () => {
+		it('R3. the asset splice close hook on an asset parent broadcasts the parent exit once the opening watch reports (#2151 Step 4c2, 2.1)', async () => {
 			const { p, G, K } = await released('asset');
 			for (const i of [G, K]) {
-				const splice = (p.managers[i] as unknown as { assetSplice?: object })
-					.assetSplice;
+				const m = p.managers[i];
+				m.restoreFinalOpeningBroadcasts();
+				m.observeAssetOpeningAnchor(p.id, true, undefined, PAIR_HEIGHT);
+				m.observeFinalFunding(p.id, p.fundingTxid, PAIR_HEIGHT, false);
+				await p.settle();
+				const splice = (m as unknown as { assetSplice?: object }).assetSplice;
 				expect(splice, 'an asset splice transport').to.not.equal(undefined);
 				const hooks = Object.values(splice!).find(
 					(v) =>
@@ -307,8 +338,11 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 				const broadcasts = p.broadcasts[i].length;
 				hooks.close(p.id);
 				await p.settle();
-				expect(noExit(p, i)).to.not.be.ok;
-				expect(p.broadcasts[i].length).to.equal(broadcasts);
+				expect(noExit(p, i), 'an exit requested ' + i).to.be.ok;
+				expect(
+					p.broadcasts[i].slice(broadcasts).map(spendsOf),
+					'the parent exit ' + i
+				).to.deep.equal([p.fundingTxid]);
 				expect(conversionQuiet(p.managers[i], p.id)).to.equal(true);
 			}
 		});
@@ -823,4 +857,138 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 					'conversion-released'
 				);
 		});
+	it("N8. a channel the sweep left unreadable that reads cleanly on its first use, with no release and an open record: the orphan's host is told once in the same start and not at the next (#2151 Step 4c2, 6)", async () => {
+		const p = await fundingPair(s, 'plain', {
+			fundingSigner: (): unknown => never()
+		});
+		const G = giverSide(p);
+		await startFunding(p, 0);
+		expect(kindsOf(p, G), 'retained').to.include('conversion-exits');
+		expect(kindsOf(p, G), 'not released').to.not.include('conversion-released');
+		const sequence = attemptRowCount(p.stores[G], p.id);
+		expect(sequence % 2, 'an open record').to.equal(1);
+		const told = abandoned(p, G).length;
+		p.crash(G, {
+			afterCrash: () => {
+				const store = p.stores[G] as unknown as {
+					withdrawOpenConversionAttempts(reason: string): unknown;
+				};
+				const list = store.withdrawOpenConversionAttempts;
+				store.withdrawOpenConversionAttempts = (): unknown => {
+					store.withdrawOpenConversionAttempts = list;
+					return [{ channelId: p.id, sequence, unreadable: true }];
+				};
+			}
+		});
+		// The start's own passes run first, as at a node's start; then the
+		// first use reads the scope cleanly: no release, an orphan.
+		await p.settle();
+		expect(conversionQuiet(p.managers[G], p.id), 'not quiet').to.equal(false);
+		await p.settle();
+		await p.settle();
+		expect(abandoned(p, G).length - told, 'told in the same start').to.equal(1);
+		p.crash(G);
+		await p.settle();
+		await p.reconnect();
+		await p.settle();
+		expect(abandoned(p, G).length - told, 'not told again').to.equal(1);
+	});
+
+	it('Restore (pin). an asset parent with a released conversion is refused by the snapshot and the frame repair with the restore text, and nothing changes on disk (#2151 Step 4c2, 7)', async () => {
+		const t = await assetTypePair(s, 0, 6);
+		const p = await conversionPair(s, 'asset', {
+			fundingSigner: 'sign',
+			existing: {
+				id: t.id,
+				stores: t.devices.map((d) => d.store),
+				roots: t.devices.map((d) => d.root),
+				nodeIds: [t.bindings[0].nodeId, t.bindings[1].nodeId]
+			}
+		});
+		const G = giverSide(p);
+		await startFunding(p, 0);
+		expect(kindsOf(p, G)).to.include('conversion-released');
+		const snapshot = path.join(s.dir(), 'released.db');
+		await p.stores[G].backup(snapshot);
+		const frame = (
+			p.stores[G] as unknown as {
+				createAssetChannelRecoveryFrame(id: string): unknown;
+			}
+		).createAssetChannelRecoveryFrame(p.id);
+		// A repair runs on a stopped wallet: close it first.
+		p.stores[G].close();
+		const disk = (): string[] =>
+			[t.files[G], t.files[G] + '-wal'].map((f) =>
+				fs.existsSync(f)
+					? createHash('sha256').update(fs.readFileSync(f)).digest('hex')
+					: 'absent'
+			);
+		const before = disk();
+		const RESTORE =
+			'Restore of a channel with a pending type conversion is not supported yet';
+		expect(() =>
+			SqliteStorage.repairAssetSpliceChannel(
+				t.files[G],
+				t.bindings[G],
+				snapshot,
+				p.id
+			)
+		).to.throw(RESTORE);
+		expect(() =>
+			SqliteStorage.repairAssetChannelFrame(
+				t.files[G],
+				t.bindings[G],
+				frame as never
+			)
+		).to.throw(RESTORE);
+		expect(disk(), 'nothing changed on disk').to.deep.equal(before);
+		p.stores[G] = t.restart(G);
+		p.crash(G);
+	});
+
+	describe('The abandon hold (#2151 Step 4c2, 8)', () => {
+		const TOO_SOON = 'Asset conversion repeats a withdrawn attempt too soon';
+		const signAgain = (p: IConversionPair): void => {
+			p.hosts[0].fundingSigner = 'sign';
+			p.hosts[1].fundingSigner = 'sign';
+		};
+
+		it('Hold (pin). the host bound passing releases the same-id hold, and the next start releases', async () => {
+			const clock = fakeClock();
+			const p = await fundingPair(s, 'plain', { fundingSigner: 'decline' });
+			const G = giverSide(p);
+			const K = (1 - G) as 0 | 1;
+			p.hosts[G].abandon = (): unknown => never();
+			await startFunding(p, G);
+			expect(kindsOf(p, G)).to.include('conversion-dropped');
+			signAgain(p);
+			const second = await startFunding(p, G);
+			await second.start.done;
+			expect(second.start.error, 'held').to.equal(TOO_SOON);
+			await tick(p, clock, HOST_BOUND_MS + 1000);
+			await startFunding(p, G);
+			for (const i of [G, K])
+				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
+					'conversion-released'
+				);
+		});
+
+		it('Hold (pin). a host whose abandonConversion throws releases the same-id hold at once, and the next start releases', async () => {
+			const p = await fundingPair(s, 'plain', { fundingSigner: 'decline' });
+			const G = giverSide(p);
+			const K = (1 - G) as 0 | 1;
+			p.hosts[G].abandon = (): unknown => {
+				throw new Error('host abandon failed');
+			};
+			await startFunding(p, G);
+			expect(kindsOf(p, G)).to.include('conversion-dropped');
+			p.hosts[G].abandon = (): unknown => undefined;
+			signAgain(p);
+			await startFunding(p, G);
+			for (const i of [G, K])
+				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
+					'conversion-released'
+				);
+		});
+	});
 });
