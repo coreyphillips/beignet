@@ -195,8 +195,15 @@ export const ASSET_CONVERSION_FUNDING_TEXTS = {
 		'Asset conversion funding is unanswered; the channel stays quiet until the conversion is cancelled',
 	releasedUpdate:
 		'Peer updated a channel whose asset conversion funding is released',
+	/** Since #2151 Step 4c2 it refuses only the cooperative close (2.2). */
 	releasedClose:
 		'This channel cannot close while its asset conversion funding is released',
+	/** A force close of a released entry whose scope did not read (#2151 Step 4c2, 2.3). */
+	unreadableClose:
+		'This channel cannot force close while its asset conversion records do not read',
+	/** A force close with no close observed, no exit recorded and neither branch observed (2.3). */
+	unobservedClose:
+		'Asset conversion close waits for an observed funding outpoint',
 	unknownCandidate: 'Asset conversion candidate is not funded here',
 	retransmit: 'Asset conversion does not retransmit candidate commitments',
 	reserved: 'Asset conversion funding input is already reserved',
@@ -362,6 +369,18 @@ interface IReleased {
 	takerReported?: boolean;
 	funding?: IFinalConversionFunding;
 	ref?: IFinalFundingReference;
+}
+
+/** What the exit readers take of a released candidate (#2151 Step 4c2). */
+export interface IReleasedConversionExit {
+	/** The candidate's txid, display order; empty when the scope did not read. */
+	candidate: string;
+	/** The candidate's funding output, `txid:index`. */
+	candidateOutpoint?: string;
+	/** The parent output the release's terms name, `txid:index`. */
+	parentOutpoint?: string;
+	/** The output the candidate's shared input spends, `txid:index`. */
+	sharedOutpoint?: string;
 }
 
 interface IAssembly {
@@ -666,6 +685,12 @@ export class AssetConversionTransport {
 	private readonly released = new Map<string, IReleased>();
 	/** Channels whose scope the sweep could not read, left to their first use (8.4). */
 	private readonly unsettled = new Set<string>();
+	/**
+	 * The open record's sequence of each channel the sweep left to its first
+	 * use: once that read settles with no release, the orphan rule tells its
+	 * host in the same start (#2151 Step 4c2, 6).
+	 */
+	private readonly unsettledSequence = new Map<string, number>();
 	/** Channels read on their first use (8.4), once per channel per process; only ids with a final opening. */
 	private readonly firstUse = new Set<string>();
 	/** Our tx_abort for a candidate not funded here, by channel, for this connection (section 11.2): its one echo is dropped. */
@@ -874,6 +899,7 @@ export class AssetConversionTransport {
 				}
 				if (s.unreadable) {
 					this.unsettled.add(s.channelId);
+					this.unsettledSequence.set(s.channelId, s.sequence);
 					continue;
 				}
 				if (s.error === undefined) continue;
@@ -933,6 +959,7 @@ export class AssetConversionTransport {
 			);
 		} catch {
 			this.unsettled.add(s.channelId);
+			this.unsettledSequence.set(s.channelId, s.sequence);
 		}
 	}
 
@@ -1033,6 +1060,8 @@ export class AssetConversionTransport {
 		if (!session) return undefined;
 		this.firstUse.add(id);
 		this.unsettled.delete(id);
+		const sequence = this.unsettledSequence.get(id);
+		this.unsettledSequence.delete(id);
 		// The listing's own failure is reported with the first channel met.
 		const listing = this.unswept?.error;
 		if (this.unswept && listing !== undefined) {
@@ -1051,7 +1080,14 @@ export class AssetConversionTransport {
 		} catch (error) {
 			return this.unreadable(id, session.peer, error);
 		}
-		if (!found) return undefined;
+		if (!found) {
+			// Read cleanly with no release (#2151 Step 4c2, 6): the sweep's
+			// open record is a pre-restart one its host has not heard of, so
+			// the orphan rule tells it when it withdraws it.
+			if (sequence !== undefined && sequence % 2 === 1 && !this.untold.has(id))
+				this.untold.set(id, sequence);
+			return undefined;
+		}
 		// The released attempt's id, from its open record, so its frames are
 		// dropped (section 8.2).
 		let attempt: Buffer | undefined;
@@ -1437,12 +1473,77 @@ export class AssetConversionTransport {
 		for (const id of ids) this.contained(id, () => void this.releasedFor(id));
 	}
 
-	/** A released entry's startup actions (8.3): its watch, and a funded candidate rebroadcast, each contained. */
+	/**
+	 * A released entry's startup actions (8.3): its watch, and a funded
+	 * candidate rebroadcast, each contained. After a force close on the
+	 * parent the candidate is not rebroadcast (#2151 Step 4c2, 2.4).
+	 */
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
 		this.contained(id, () => this.watchCandidate(id, e));
 		const raw = e.role === 'taker' ? e.transaction : e.funded;
-		if (raw) this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
+		if (raw && !this.parentExitRecorded(id, e))
+			this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
+	}
+
+	/** The channel's recorded exit spends the release's parent output (2.4). Never throws. */
+	private parentExitRecorded(id: string, e: IReleased): boolean {
+		try {
+			const exit =
+				this.deps.storage?.loadFinalDaemonOpening(id)?.exitToBroadcast;
+			if (!exit || !e.funding) return false;
+			const input = Transaction.fromBuffer(exit).ins[0];
+			return (
+				input.hash.equals(
+					Transaction.fromHex(e.funding.terms.parent).getHash()
+				) && input.index === e.funding.terms.parentIndex
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * The channel's released candidate as the exit readers see it (#2151
+	 * Step 4c2): the candidate's txid, empty when the scope did not read, and
+	 * its funding, parent and shared input outputs. Runs the first-use read
+	 * (8.4). Never throws: a read that throws gives none.
+	 */
+	releasedExit(id: string): IReleasedConversionExit | undefined {
+		let e: IReleased | undefined;
+		try {
+			e = this.releasedFor(id);
+		} catch {
+			return undefined;
+		}
+		if (!e) return undefined;
+		const view: IReleasedConversionExit = { candidate: e.candidate };
+		if (!e.candidate || !e.funding) return view;
+		try {
+			const f = e.funding;
+			const outpoint = (txid: string, index: number): string =>
+				txid + ':' + index;
+			const unsigned = Transaction.fromHex(f.unsigned);
+			const shared = unsigned.ins[f.sharedIndex];
+			if (unsigned.getId() !== e.candidate || !shared) return view;
+			return {
+				candidate: e.candidate,
+				candidateOutpoint: outpoint(
+					e.candidate,
+					e.ref?.fundingOutputIndex ?? f.fundingIndex
+				),
+				parentOutpoint: outpoint(
+					Transaction.fromHex(f.terms.parent).getId(),
+					f.terms.parentIndex
+				),
+				sharedOutpoint: outpoint(
+					Buffer.from(shared.hash).reverse().toString('hex'),
+					shared.index
+				)
+			};
+		} catch {
+			return view;
+		}
 	}
 
 	/** The candidate's watch (7.2), at the channel's minimum depth. */
@@ -1451,8 +1552,10 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * Why a local close is refused (10.3): a released candidate of the
-	 * channel, also one whose scope did not read. 4c2 lifts it.
+	 * Why a local cooperative close is refused (10.3): a released candidate
+	 * of the channel, also one whose scope did not read. Since #2151 Step
+	 * 4c2 (2.1) the force close and the two close hooks take an exit of the
+	 * observed branch instead, and only `initiateShutdown` asks this.
 	 */
 	refusesClose(id: string): string | undefined {
 		return this.releasedFor(id) ? F.releasedClose : undefined;

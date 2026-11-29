@@ -421,7 +421,11 @@ export interface IChainWatcherChannelManager {
 		current: () => boolean,
 		proveMempoolParent?: AssetSpliceParentLookup
 	): Promise<void>;
-	assetOpeningAnchor?(id: string): { missingWitnesses: boolean } | undefined;
+	/** `txid` is the watched funding's (#2151 Step 4c2, section 5). */
+	assetOpeningAnchor?(
+		id: string,
+		txid?: string
+	): { missingWitnesses: boolean } | undefined;
 	observeAssetOpeningAnchor?(
 		id: string,
 		atDepth: boolean,
@@ -2706,7 +2710,8 @@ export class ChainWatcher extends EventEmitter {
 			// is still running. Each check retains its own observation ticket.
 			startSpendScan();
 		}
-		const asset = !splice && this.channelManager.assetOpeningAnchor?.(id);
+		const asset =
+			!splice && this.channelManager.assetOpeningAnchor?.(id, watched.txid);
 		if ((asset || splice) && this.tipGeneration === generation) {
 			let height = funding?.height;
 			let mempoolCandidate = height === 0 || height === -1;
