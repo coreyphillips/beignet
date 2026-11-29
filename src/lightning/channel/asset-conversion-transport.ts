@@ -34,7 +34,7 @@
 import { Transaction } from 'bitcoinjs-lib';
 import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import { MIN_FEERATE_PER_KW } from '../chain/types';
-import { sha256 } from '../crypto/provider';
+import { randomBytes, sha256 } from '../crypto/provider';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { deriveChannelKeys } from '../keys/wallet-keys';
 import { ASSET_SPLICE_RECOVERY_TYPE_HEX } from '../features/asset-opening';
@@ -230,7 +230,13 @@ const HOST_BOUND_MS = 15_000;
 const REPLY_BOUND_MS = 30_000;
 const PHASE_BOUND_MS = 15_000;
 const DEFAULT_DEADLINE_MS = 60_000;
-const TERMS_LIMIT = 65536;
+/**
+ * The largest conversion_terms object: the initiator's 32-byte nonce, then
+ * terms of at most 65,536 bytes (#2151, the attempt-id nonce).
+ */
+const TERMS_LIMIT = 65568;
+/** The initiator's nonce, the first bytes of the conversion_terms object. */
+const NONCE_BYTES = 32;
 const REASON_LIMIT = 200;
 
 type State =
@@ -264,8 +270,11 @@ interface IAttempt {
 	state: State;
 	held: boolean;
 	attempt?: Buffer;
+	/** The initiator's 32-byte nonce, sent before the terms and folded into the id. */
+	nonce?: Buffer;
 	digest?: Buffer;
 	terms?: IAssetConversionTerms;
+	/** The terms bytes alone, which D is the digest of. */
 	bytes?: Buffer;
 	reference?: string;
 	ctx?: IAssetConversionContext;
@@ -541,28 +550,34 @@ const termsCopy = (terms: IAssetConversionTerms): IAssetConversionTerms =>
 	JSON.parse(JSON.stringify(terms)) as IAssetConversionTerms;
 
 /**
- * sha256('asset-conversion-attempt/v1\0' || id || txid (internal order) ||
- * u32 BE index || D || role), where role is 0x00 when the opening's opener
- * initiates and 0x01 when its acceptor does. The two sides' attempts on one
- * agreement therefore never share an id (amendment v3.5).
+ * sha256('asset-conversion-attempt/v2\0' || id || txid (internal order) ||
+ * u32 BE index || D || role || nonce), where role is 0x00 when the opening's
+ * opener initiates and 0x01 when its acceptor does, and nonce is the
+ * initiator's 32 bytes. The two sides' attempts on one agreement therefore
+ * never share an id (amendment v3.5), and two attempts with identical terms
+ * on an unchanged parent get different ids (#2151, the attempt-id nonce).
  */
 function attemptId(
 	id: string,
 	txid: string,
 	outputIndex: number,
 	digest: Buffer,
-	openerInitiates: boolean
+	openerInitiates: boolean,
+	nonce: Buffer
 ): Buffer {
+	if (!Buffer.isBuffer(nonce) || nonce.length !== NONCE_BYTES)
+		throw new Error('Asset conversion nonce must be 32 bytes');
 	const index = Buffer.alloc(4);
 	index.writeUInt32BE(outputIndex);
 	return sha256(
 		Buffer.concat([
-			Buffer.from('asset-conversion-attempt/v1\0', 'ascii'),
+			Buffer.from('asset-conversion-attempt/v2\0', 'ascii'),
 			Buffer.from(id, 'hex'),
 			Buffer.from(txid, 'hex').reverse(),
 			index,
 			digest,
-			Buffer.from([openerInitiates ? 0 : 1])
+			Buffer.from([openerInitiates ? 0 : 1]),
+			nonce
 		])
 	);
 }
@@ -1678,12 +1693,16 @@ export class AssetConversionTransport {
 			a.terms = terms;
 			a.bytes = Buffer.from(JSON.stringify(terms), 'utf8');
 			a.digest = assetConversionBytesDigest(a.bytes);
+			// One draw per start; a draw that throws ends the start here,
+			// before any host hears of the attempt.
+			a.nonce = this.drawNonce();
 			a.attempt = attemptId(
 				id,
 				parent.txid,
 				parent.outputIndex,
 				a.digest,
-				parent.opener
+				parent.opener,
+				a.nonce
 			);
 			// Also while the host has not answered the abandon of an earlier
 			// attempt with this id.
@@ -2129,7 +2148,18 @@ export class AssetConversionTransport {
 		this.assembling.delete(peer);
 	}
 
-	private receiveTerms(peer: string, attempt: Buffer, bytes: Buffer): void {
+	/** The initiator's nonce for one start: 32 bytes from the crypto provider. */
+	private drawNonce(): Buffer {
+		return randomBytes(NONCE_BYTES);
+	}
+
+	private receiveTerms(peer: string, attempt: Buffer, object: Buffer): void {
+		// The object is the initiator's nonce, then the terms bytes. One with
+		// no terms names no channel, so it is dropped silently, as unparsable
+		// terms are.
+		if (object.length <= NONCE_BYTES) return;
+		const nonce = Buffer.from(object.subarray(0, NONCE_BYTES));
+		const bytes = object.subarray(NONCE_BYTES);
 		const storage = this.runtime!.storage;
 		const digest = assetConversionBytesDigest(bytes);
 		let parsed: unknown;
@@ -2189,6 +2219,7 @@ export class AssetConversionTransport {
 		}
 		const a = this.open(id, peer, false);
 		a.attempt = attempt;
+		a.nonce = nonce;
 		a.digest = digest;
 		a.terms = terms;
 		a.bytes = Buffer.from(bytes);
@@ -2217,7 +2248,8 @@ export class AssetConversionTransport {
 					parent.txid,
 					parent.outputIndex,
 					a.digest!,
-					!parent.opener
+					!parent.opener,
+					a.nonce!
 				).equals(a.attempt!)
 			)
 				throw new Error(T.invalid);
@@ -4080,8 +4112,9 @@ export class AssetConversionTransport {
 		);
 	}
 
+	/** The conversion_terms object: the nonce, then the terms bytes. */
 	private sendTerms(a: IAttempt): void {
-		this.sendObject(a, 'conversion_terms', a.bytes!);
+		this.sendObject(a, 'conversion_terms', Buffer.concat([a.nonce!, a.bytes!]));
 	}
 
 	/** The local proposal as this side's layout. */
