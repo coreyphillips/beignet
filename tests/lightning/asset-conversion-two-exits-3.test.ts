@@ -10,7 +10,8 @@ import {
 	attemptRowCount,
 	conversionQuiet
 } from './helpers/conversion-attempts';
-import { abandoned } from './helpers/conversion-managers';
+import { abandoned, conversionPair } from './helpers/conversion-managers';
+import { ChannelState } from '../../src/lightning/channel/types';
 import { conversionRowCount } from './helpers/conversion-signing';
 import {
 	FUNDING_TEXTS as F,
@@ -19,12 +20,15 @@ import {
 	THREE_PAIRS
 } from './helpers/conversion-funding';
 import {
+	attempt,
 	authorityOf,
 	candidateConfirmed,
+	closeOf,
 	EXIT_TEXTS as X,
 	exitBroadcasts,
 	exitOn,
 	forceExit,
+	hasDepth,
 	nothingObserved,
 	parentOutpoint,
 	plantR5,
@@ -109,6 +113,137 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 			expect(forceExit(x, i)).to.deep.equal({ ok: true, branch: 'candidate' });
 			expect(recordedBranch(x, i)).to.equal('candidate');
 		});
+
+	for (const pair of THREE_PAIRS)
+		it(`R3 (${pair.label}). a confirmed candidate, then the peer's parent commitment at a height: forceClose takes the parent exit and the depth stays off, since a confirmed close wins over any candidate report (the Invariant, recheck R3)`, async () => {
+			const x = await releasedPair(s, pair.kind, pair.options);
+			const i = x.G;
+			candidateConfirmed(x, i);
+			const peer = bitcoin.Transaction.fromBuffer(exitOn(x, x.K, x.parent));
+			spent(x, i, peer, PAIR_HEIGHT + 2, parentOutpoint(x));
+			expect(forceExit(x, i)).to.deep.equal({ ok: true, branch: 'parent' });
+			// A later depth update, here the parent's watch reporting it gone.
+			report(x, i, x.parent, undefined);
+			expect(hasDepth(x, i), 'the depth').to.equal(false);
+		});
+
+	describe('RS1. the force close helper and the hold over every close and candidate state (the Invariant, 2.1, 4.2, recheck R3 to R5)', () => {
+		/** Closes: none, the parent's in the mempool (0, -1), the candidate's in the mempool, the parent's at a height and with no height, the candidate's at a height. */
+		const CLOSES = ['none', 'mp0', 'mp-1', 'mc0', 'cp', 'cpu', 'cc'] as const;
+		/** The candidate: unobserved, in the mempool without and with its parent at depth, at a height, at depth only. */
+		const CANDS = ['un', 'm0', 'm-1', 'mP0', 'mP-1', 'conf', 'depth'] as const;
+		const observedCand = (c: string): boolean =>
+			['mP0', 'mP-1', 'conf', 'depth'].includes(c);
+		const confirmedCand = (c: string): boolean => c === 'conf' || c === 'depth';
+		/** The Invariant's exit: a confirmed close names its branch, a candidate close the candidate, a mempool parent close the parent unless the candidate is confirmed. */
+		const exitFor = (close: string, cand: string): string => {
+			if (close === 'cp' || close === 'cpu') return 'parent';
+			if (close === 'cc' || close === 'mc0') return 'candidate';
+			if (close === 'mp0' || close === 'mp-1')
+				return confirmedCand(cand) ? 'candidate' : 'parent';
+			return observedCand(cand) ? 'candidate' : 'parent';
+		};
+		/** 4.2: held with no close, or a mempool parent close under a confirmed candidate. */
+		const heldFor = (close: string, cand: string): boolean =>
+			observedCand(cand) &&
+			(close === 'none' ||
+				((close === 'mp0' || close === 'mp-1') && confirmedCand(cand)));
+
+		interface IInner {
+			finalObservedFunding: Map<
+				string,
+				Map<string, { height: number; parentAtDepth: boolean }>
+			>;
+			finalDepthByChannel: Map<string, Set<string>>;
+			finalObservedClose: Map<string, object>;
+			assetConversion: {
+				releasedExit(
+					id: string
+				): { candidateOutpoint?: string; parentOutpoint?: string } | undefined;
+			};
+			releasedDepthHeld(id: string): boolean;
+			conversionForceExit(
+				id: string
+			): { exit: Buffer } | { error: string } | undefined;
+		}
+
+		for (const pair of THREE_PAIRS)
+			it(`RS1 table (${pair.label}). in every combination of the channel's close and the candidate's state, the force close takes the Invariant's exit and the depth is held as 4.2 says`, async () => {
+				const x = await releasedPair(s, pair.kind, pair.options);
+				for (const i of [x.G, x.K]) {
+					const m = x.p.managers[i] as unknown as IInner;
+					const id = x.p.id;
+					const view = m.assetConversion.releasedExit(id)!;
+					const pOut = view.parentOutpoint!;
+					const cOut = view.candidateOutpoint!;
+					// The request echoes the funding it is asked for.
+					sinon
+						.stub(x.p.stores[i], 'requestFinalOpeningExit')
+						.callsFake((_id: string, hash?: Buffer) => Buffer.from(hash ?? []));
+					const heights: Record<string, number> = {
+						m0: 0,
+						'm-1': -1,
+						mP0: 0,
+						'mP-1': -1,
+						conf: PAIR_HEIGHT + 1
+					};
+					const closes: Record<string, object> = {
+						mp0: { spends: [pOut], height: 0 },
+						'mp-1': { spends: [pOut], height: -1 },
+						mc0: { spends: [cOut], height: 0 },
+						cp: { spends: [pOut], height: PAIR_HEIGHT + 2 },
+						cpu: { spends: [pOut] },
+						cc: { spends: [cOut], height: PAIR_HEIGHT + 2 }
+					};
+					const branchOf = (
+						r: ReturnType<IInner['conversionForceExit']>
+					): string => {
+						if (!r || !('exit' in r)) return JSON.stringify(r);
+						const txid = Buffer.from(r.exit).reverse().toString('hex');
+						if (txid === x.parent) return 'parent';
+						return txid === x.cand ? 'candidate' : txid;
+					};
+					const got: string[] = [];
+					const want: string[] = [];
+					for (const close of CLOSES)
+						for (const cand of CANDS) {
+							// The parent stays observed at the pair's height throughout.
+							const seen = new Map([
+								[x.parent, { height: PAIR_HEIGHT, parentAtDepth: false }]
+							]);
+							if (cand in heights)
+								seen.set(x.cand, {
+									height: heights[cand],
+									parentAtDepth: cand.startsWith('mP')
+								});
+							m.finalObservedFunding.set(id, seen);
+							m.finalDepthByChannel.set(
+								id,
+								new Set(cand === 'depth' ? [x.cand] : [])
+							);
+							m.finalObservedClose.delete(id);
+							if (closes[close])
+								m.finalObservedClose.set(id, {
+									txid: 'ab'.repeat(32),
+									state: ChannelState.FORCE_CLOSED,
+									...closes[close]
+								});
+							const exit = branchOf(m.conversionForceExit(id));
+							got.push(
+								`${close}/${cand}: ${exit} held=${m.releasedDepthHeld(id)}`
+							);
+							want.push(
+								`${close}/${cand}: ${exitFor(close, cand)} held=${heldFor(
+									close,
+									cand
+								)}`
+							);
+						}
+					expect(got, 'side ' + i).to.deep.equal(want);
+					sinon.restore();
+				}
+			});
+	});
 
 	describe('C2. the two close hooks (2.1, S8, V2-N5)', () => {
 		for (const pair of THREE_PAIRS)
@@ -207,7 +342,7 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 		});
 
 	for (const pair of THREE_PAIRS)
-		it(`N4 (${pair.label}). a first-use read that throws reads as unreadable: the force close is refused with F.unreadableClose and requests nothing (2.3, diff review N4)`, async () => {
+		it(`N4 (${pair.label}). a first-use read that throws refuses the force close with the read's own text and requests nothing (2.3, diff review N4, recheck R1)`, async () => {
 			const x = await releasedPair(s, pair.kind, pair.options);
 			const i = x.G;
 			const sequence = attemptRowCount(x.p.stores[i], x.p.id);
@@ -232,7 +367,7 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 			session.onCall(1).throws(new Error('first-use read failed'));
 			expect(forceExit(x, i)).to.deep.equal({
 				ok: false,
-				error: X.unreadableClose
+				error: 'first-use read failed'
 			});
 			expect(
 				session.exceptions.filter(Boolean),
@@ -241,6 +376,106 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 			expect(authorityOf(x.p.stores[i]).exitRequest(x.p.id)).to.not.be.ok;
 			expect(x.p.broadcasts[i].length).to.equal(mark);
 		});
+
+	it("RN4 (plain at rounds 0, no conversion). with the sweep's listing failed and the conversion row count throwing, nothing reads as an unreadable release: the force close and the failure hook refuse with the thrown text and request nothing, and the switch, the anchor, the hold and the close keep the base's ways (recheck R1)", async () => {
+		const p = await conversionPair(s, 'plain');
+		const i = 0 as const;
+		// The startup sweep's listing fails at the rebuild (the unswept state).
+		p.crash(i, {
+			afterCrash: () => {
+				const store = p.stores[i] as unknown as {
+					withdrawOpenConversionAttempts(reason: string): unknown;
+				};
+				const list = store.withdrawOpenConversionAttempts;
+				store.withdrawOpenConversionAttempts = (): unknown => {
+					store.withdrawOpenConversionAttempts = list;
+					throw new Error('listing failed');
+				};
+			}
+		});
+		const m = p.managers[i];
+		const inner = m as unknown as {
+			assetConversion: { unswept?: object };
+			releasedDepthHeld(id: string): boolean;
+			finalTransport: { fail(peer: string, id: Buffer, r: string): void };
+		};
+		expect(inner.assetConversion.unswept, 'the unswept state').to.not.equal(
+			undefined
+		);
+		await new Promise((done) => setImmediate(done));
+		const store = p.stores[i] as unknown as {
+			finalBranchRows(id: string, scope?: string): number;
+		};
+		const rows = store.finalBranchRows.bind(store);
+		expect(rows(p.id, 'conversion'), 'no conversion rows').to.equal(0);
+		const count = sinon
+			.stub(store, 'finalBranchRows')
+			.callsFake((id: string, scope?: string): number => {
+				if (scope === 'conversion') throw new Error('count failed');
+				return rows(id, scope);
+			});
+		const opening = p.stores[i].loadFinalOpening(p.id)!;
+		const funding = bitcoin.Transaction.fromHex(opening.fundingTxHex);
+		const index = opening.fundingOutputIndex;
+		const mark = p.broadcasts[i].length;
+		// The force close and the failure hook: the read's own text.
+		expect(m.forceClose(p.channelId, SCRIPT)).to.deep.include({
+			ok: false,
+			error: 'count failed'
+		});
+		let errors = p.errors[i].length;
+		inner.finalTransport.fail(p.nodeIds[1], p.channelId, 'rc failure');
+		expect(p.errors[i].slice(errors), 'the hook reports').to.deep.equal([
+			'count failed',
+			'rc failure'
+		]);
+		expect(p.broadcasts[i].length, 'nothing broadcast').to.equal(mark);
+		expect(authorityOf(p.stores[i]).exitRequest(p.id), 'nothing requested').to
+			.not.be.ok;
+		// The anchor: the watched txid changes nothing.
+		expect(m.assetOpeningAnchor(p.id, funding.getId())).to.deep.equal(
+			m.assetOpeningAnchor(p.id)
+		);
+		// The switch: a report whose switch throws is not contained, as on the base.
+		const daemon = sinon
+			.stub(p.stores[i], 'loadFinalDaemonOpening')
+			.throws(new Error('daemon read failed'));
+		errors = p.errors[i].length;
+		expect(
+			attempt(() =>
+				m.observeFinalFunding(p.id, funding.getId(), PAIR_HEIGHT + 1, false)
+			),
+			'the switch'
+		).to.equal('throws: daemon read failed');
+		daemon.restore();
+		await new Promise((done) => setImmediate(done));
+		expect(p.errors[i].slice(errors), 'no contained report').to.deep.equal([]);
+		// The hold: none without a release.
+		expect(inner.releasedDepthHeld(p.id), 'the hold').to.equal(false);
+		// The close: the base's entry, with no released channel's spends.
+		const tx = new bitcoin.Transaction();
+		tx.addInput(funding.getHash(), index);
+		tx.addOutput(SCRIPT, 1000);
+		m.handleFundingSpent(
+			p.channelId,
+			tx,
+			PAIR_HEIGHT + 2,
+			SCRIPT,
+			10,
+			undefined,
+			undefined,
+			undefined,
+			{ txid: funding.getId(), outputIndex: index }
+		);
+		expect(closeOf(m, p.id), 'the close').to.deep.equal({
+			txid: tx.getId(),
+			state: ChannelState.FORCE_CLOSED,
+			height: PAIR_HEIGHT + 2
+		});
+		// Control: with the count reading again, the force close goes through.
+		count.restore();
+		expect(m.forceClose(p.channelId, SCRIPT).ok, 'control').to.equal(true);
+	});
 
 	describe('C3b. the startup rebroadcast after a force close (2.4, N6)', () => {
 		/** Side i's restart: what restoreFinalOpeningBroadcasts sends of the candidate and the two exits. */

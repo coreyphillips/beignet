@@ -27,6 +27,7 @@ import {
 	exitBroadcasts,
 	exitOn,
 	forceExit,
+	hasDepth,
 	parentOutpoint,
 	plantR5,
 	recordedBranch,
@@ -186,7 +187,7 @@ describe('Asset conversion two exits 2: the switch and the readers (#2151 Step 4
 		});
 
 	for (const pair of THREE_PAIRS)
-		it(`DR26 (${pair.label}). our parent exit's close in the mempool, then candidate reports in the mempool: no switch, the parent exit stays recorded and the close stays (the Invariant, 1.4, diff review S4)`, async () => {
+		it(`DR26 (${pair.label}). our parent exit's close in the mempool, then candidate reports in the mempool: no switch, the parent exit stays recorded, the close stays, the depth is off and a force close takes the parent exit (the Invariant, 1.4, diff review S4, recheck R4)`, async () => {
 			const x = await releasedPair(s, pair.kind, pair.options);
 			const i = x.G;
 			report(x, i, x.parent, PAIR_HEIGHT - 10);
@@ -202,6 +203,12 @@ describe('Asset conversion two exits 2: the switch and the readers (#2151 Step 4
 			expect(closeOf(x.p.managers[i], x.p.id)?.txid, 'the close').to.equal(
 				ours.getId()
 			);
+			// A mempool candidate supersedes no close: no hold, the parent exit (recheck R4).
+			expect(hasDepth(x, i), 'the depth').to.equal(false);
+			expect(forceExit(x, i), 'the force close').to.deep.equal({
+				ok: true,
+				branch: 'parent'
+			});
 		});
 
 	describe('E4. the switch is contained (1.4, S2, V2-S4)', () => {

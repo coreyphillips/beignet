@@ -19,7 +19,10 @@ import type {
 import { ChannelState } from '../../src/lightning/channel/types';
 import { verifyOpeningSigning } from '../../src/lightning/storage/final-opening-signing';
 import { scratch } from './helpers/channel-type-pairs';
-import { conversionQuiet } from './helpers/conversion-attempts';
+import {
+	attemptRowCount,
+	conversionQuiet
+} from './helpers/conversion-attempts';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
 import {
 	eventOf,
@@ -39,6 +42,7 @@ import {
 	BASE_TEXTS,
 	candidateConfirmed,
 	candidateOutpoint,
+	candidateTx,
 	choiceOf,
 	closeOf,
 	crashAtExitCommit,
@@ -49,6 +53,7 @@ import {
 	forceExit,
 	listedState,
 	openingNonces,
+	parentOutpoint,
 	plantR5,
 	recordedBranch,
 	releasedPair,
@@ -222,6 +227,64 @@ describe('Asset conversion two exits 4: the close by type, the claims and the st
 			}
 		});
 	});
+
+	for (const pair of [THREE_PAIRS[0], THREE_PAIRS[2]])
+		it(`RSUCC (${pair.label}). the candidate on the parent's watch while the first-use read throws is the successor by the signer's claim, not a close; once the reads work, forceClose takes the candidate exit (7.3, the Invariant, recheck R2)`, async () => {
+			const x = await releasedPair(s, pair.kind, pair.options);
+			const i = x.G;
+			const sequence = attemptRowCount(x.p.stores[i], x.p.id);
+			// The sweep leaves the channel to its first use (8.4).
+			x.p.crash(i, {
+				afterCrash: () => {
+					const store = x.p.stores[i] as unknown as {
+						withdrawOpenConversionAttempts(reason: string): unknown;
+					};
+					const list = store.withdrawOpenConversionAttempts;
+					store.withdrawOpenConversionAttempts = (): unknown => {
+						store.withdrawOpenConversionAttempts = list;
+						return [{ channelId: x.p.id, sequence, unreadable: true }];
+					};
+				}
+			});
+			const m = x.p.managers[i];
+			const store = x.p.stores[i] as unknown as {
+				finalBranchRows(id: string, scope?: string): number;
+			};
+			const rows = store.finalBranchRows.bind(store);
+			let failing = true;
+			let thrown = 0;
+			sinon
+				.stub(store, 'finalBranchRows')
+				.callsFake((id: string, scope?: string): number => {
+					if (failing && scope === 'conversion') {
+						thrown++;
+						throw new Error('count failed');
+					}
+					return rows(id, scope);
+				});
+			const cand = candidateTx(x);
+			// The parent's spend scan: the successor check, then handleFundingSpent.
+			const successor = (
+				m as unknown as {
+					observeConversionSpend(
+						id: string,
+						tx: bitcoin.Transaction,
+						h: number
+					): boolean;
+				}
+			).observeConversionSpend(x.p.id, cand, PAIR_HEIGHT + 1);
+			if (!successor) spent(x, i, cand, PAIR_HEIGHT + 1, parentOutpoint(x));
+			failing = false;
+			expect(thrown, 'the reads threw').to.be.greaterThan(0);
+			const close = closeOf(m, x.p.id);
+			// The reads work again: the candidate's watch reports it.
+			report(x, i, x.cand, PAIR_HEIGHT + 1);
+			const r = forceExit(x, i);
+			expect(
+				{ successor, close: close?.txid ?? null, force: r.branch ?? r.error },
+				'the candidate is no close, and the force close takes its exit'
+			).to.deep.equal({ successor: true, close: null, force: 'candidate' });
+		});
 
 	for (const pair of THREE_PAIRS)
 		it(`C5 (${pair.label}). the giver's force close on the candidate is claimed by the candidate's type: its to_local after its delay and the taker's to_remote`, async () => {
