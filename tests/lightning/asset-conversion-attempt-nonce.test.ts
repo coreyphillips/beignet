@@ -3,7 +3,7 @@
  * nonce per attempt, sends it in front of its terms in the conversion_terms
  * object, and folds it into the attempt id under a v2 tag. The acceptor
  * refuses an id its conversion-attempt scope already names (REPEATED) and
- * fails closed when that read throws (RECORDS_UNREAD). Cases N1 to N8.
+ * fails closed when that read throws (RECORDS_UNREAD). Cases N1 to N9.
  *
  * The seams: `nonceSeam` wraps the transport instance's `drawNonce`, and
  * `wrapAttemptRecorded` the store instance's `conversionAttemptRecorded`
@@ -630,7 +630,7 @@ describe('Asset conversion attempt-id nonce: the second line (#2151 attempt-id n
 	}
 });
 
-describe('Asset conversion attempt-id nonce: the provider (#2151 attempt-id nonce, N8)', function () {
+describe('Asset conversion attempt-id nonce: the provider (#2151 attempt-id nonce, N8 and N9)', function () {
 	this.timeout(120000);
 	const s = scratch('conversion-nonce-provider-');
 	afterEach(() => setCryptoProvider(null));
@@ -673,4 +673,41 @@ describe('Asset conversion attempt-id nonce: the provider (#2151 attempt-id nonc
 			expect(sent.attempt).to.equal(hex(id.attempt));
 			expect(abandoned(p, 0)).to.deep.equal([DECLINED]);
 		});
+
+	it('N9. a nonce draw that throws ends the start with its text before verifyConversionTerms, sends nothing and tells no host (plain)', async () => {
+		const p = await conversionPair(s, 'plain');
+		agreeOnTerms(p);
+		// Node's randomBytes until armed (the provider self-test); armed, one
+		// 32-byte draw is a short read, which the provider refuses.
+		const { provider } = createCountingCryptoProvider();
+		let armed = 0;
+		setCryptoProvider({
+			...provider,
+			randomBytes: (size: number): Uint8Array => {
+				if (armed > 0 && size === 32) {
+					armed--;
+					return provider.randomBytes(31);
+				}
+				return provider.randomBytes(size);
+			}
+		});
+		armed = 1;
+		const mark = p.link.sent.length;
+		const log = p.hostLog.length;
+		const start = await startAt(p, 0);
+		expect(armed, 'the armed draw was taken').to.equal(0);
+		expect(start.error).to.equal('randomBytes returned 31 of 32 bytes');
+		expect(
+			p.link.sent
+				.slice(mark)
+				.filter((m) => m.from === 0)
+				.map((m) => m.name),
+			'nothing sent'
+		).to.deep.equal([]);
+		expect(
+			p.hostLog.slice(log).map((c) => c.side + ':' + c.name),
+			'only the terms were asked'
+		).to.deep.equal(['0:conversionTerms']);
+		expect(abandoned(p, 0), 'no host told').to.deep.equal([]);
+	});
 });

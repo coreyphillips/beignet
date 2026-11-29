@@ -2057,10 +2057,10 @@ export function sentTerms(
 		.filter((m) => m.from === from && m.name === 'conversion_terms');
 	if (ms.length === 0)
 		throw new Error('Side ' + from + ' sent no conversion_terms');
-	const attemptOf = (m: IWireMessage): Buffer =>
+	const frameAttempt = (m: IWireMessage): Buffer =>
 		parseFrame(customPayload(m.payload).frame).attempt;
-	const last = attemptOf(ms[ms.length - 1]);
-	return readTerms(ms.filter((m) => attemptOf(m).equals(last)));
+	const last = frameAttempt(ms[ms.length - 1]);
+	return readTerms(ms.filter((m) => frameAttempt(m).equals(last)));
 }
 
 export function stfu(id: Buffer, initiator: boolean): Buffer {

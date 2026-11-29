@@ -1028,9 +1028,15 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 			// The retry repeats the first nonce through the seam, and the
 			// acceptor's recorded-id reader is wrapped, so the same id reaches
 			// the hold (attempt-nonce V2-M1).
-			nonceSeam(p.managers[G]).next(sentTerms(p, G, mark).nonce);
+			const own = sentTerms(p, G, mark);
+			nonceSeam(p.managers[G]).next(own.nonce);
 			wrapAttemptRecorded(p.stores[K], (): boolean => false);
+			const m2 = p.link.sent.length;
 			await startFunding(p, G);
+			expect(
+				sentTerms(p, G, m2).attempt,
+				'the retry carries the first id'
+			).to.equal(own.attempt);
 			for (const i of [G, K])
 				expect(kindsOf(p, i), 'side ' + i + ' released').to.include(
 					'conversion-released'

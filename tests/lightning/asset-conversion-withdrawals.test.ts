@@ -161,6 +161,7 @@ describe('A decline and the opener terms in one burst (#2151 step 3a, amendment 
 		// repeats the first nonce through the seam, so it carries the same id
 		// and reaches the tombstone rule (attempt-nonce V2-M1).
 		nonceSeam(p.managers[1]).next(own.nonce);
+		const m2 = p.link.inbox[0].length;
 		const again = track(
 			startConversion(p.managers[1], p.channelId, { reference })
 		);
@@ -169,6 +170,12 @@ describe('A decline and the opener terms in one burst (#2151 step 3a, amendment 
 		expect(again.error, 'retry of terms whose decline arrived').to.equal(
 			undefined
 		);
+		expect(
+			readTerms(
+				p.link.inbox[0].slice(m2).filter((m) => m.name === 'conversion_terms')
+			).attempt,
+			'the retry carries the first id'
+		).to.equal(own.attempt);
 	});
 });
 

@@ -363,15 +363,19 @@ describe('Crossing identical terms (#2151 step 3a, diff review 1)', function () 
 			// once (amendment v3.4 item 3). The retry repeats the non-opener's
 			// first nonce through the seam, so it carries the same id and meets
 			// the tombstone that the decline cleared (attempt-nonce V2-M1).
-			nonceSeam(p.managers[other]).next(
-				readTerms(terms.filter((m) => m.from === other)).nonce
-			);
+			const own = readTerms(terms.filter((m) => m.from === other));
+			nonceSeam(p.managers[other]).next(own.nonce);
+			const m2 = p.link.sent.length;
 			const again = track(
 				startConversion(p.managers[other], p.channelId, { reference })
 			);
 			await p.settle();
 			await again.done;
 			expect(again.error).to.equal(undefined);
+			expect(
+				sentTerms(p, other, m2).attempt,
+				'the retry carries the first id'
+			).to.equal(own.attempt);
 			expect(abandoned(p, other)).to.deep.equal([
 				PEER_GOES_FIRST,
 				FENCE,
@@ -475,11 +479,19 @@ describe('A retry of withdrawn terms (#2151 step 3a, amendment v3.4)', function 
 		expect(p.link.sent.slice(mark).some((m) => m.name === 'STFU')).to.equal(
 			false
 		);
-		// After the bound, the same terms convert to the fence.
+		// After the bound, the same terms convert to the fence: the first
+		// nonce again, so the same id, which the expired tombstone lets
+		// through (diff review S1).
 		await tick(p, clock, 30_000);
+		const own = sentTerms(p, 0, first);
+		nonceSeam(p.managers[0]).next(own.nonce);
+		const m3 = p.link.sent.length;
 		const again = await run(p);
 		await again.done;
 		expect(again.error).to.equal(undefined);
+		expect(sentTerms(p, 0, m3).attempt, 'the first id again').to.equal(
+			own.attempt
+		);
 		await p.settle();
 		expect(abandoned(p, 0)).to.deep.equal([WITHDRAWN, FENCE]);
 		expect(abandoned(p, 1)).to.deep.equal([WITHDRAWN, FENCE]);
@@ -497,10 +509,16 @@ describe('A retry of withdrawn terms (#2151 step 3a, amendment v3.4)', function 
 		// The retry repeats the first nonce through the seam, so it carries
 		// the same id: an attempt the peer answered leaves no tombstone
 		// (attempt-nonce V2-M1).
-		nonceSeam(p.managers[0]).next(sentTerms(p, 0, mark).nonce);
+		const own = sentTerms(p, 0, mark);
+		nonceSeam(p.managers[0]).next(own.nonce);
+		const m2 = p.link.sent.length;
 		const again = await run(p);
 		await again.done;
 		expect(again.error).to.equal(undefined);
+		expect(
+			sentTerms(p, 0, m2).attempt,
+			'the retry carries the first id'
+		).to.equal(own.attempt);
 		await p.settle();
 		expect(abandoned(p, 0)).to.deep.equal([DECLINED, FENCE]);
 	});

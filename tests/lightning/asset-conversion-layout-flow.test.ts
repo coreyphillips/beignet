@@ -1565,6 +1565,9 @@ describe('Routing of the layout frames (#2151 step 3b, section 2)', function () 
 			roleOf(p.stores[0], p.id),
 			sentTerms(p, 0).nonce
 		);
+		expect(attempt.toString('hex'), 'the id on the wire').to.equal(
+			sentTerms(p, 0).attempt
+		);
 		expect(names(seen[0], attempt), 'I').to.deep.equal([]);
 		expect(names(seen[1], attempt), 'A').to.deep.equal([]);
 		// A consent frame (subtype 99) of another attempt (one naming the
@@ -1861,6 +1864,9 @@ describe('Frame order and late host answers (#2151 step 3b, sections 2 and 3)', 
 				undefined,
 				roleOf(p.stores[0], p.id),
 				sentTerms(p, 0, mark).nonce
+			);
+			expect(attempt.toString('hex'), 'the id on the wire').to.equal(
+				sentTerms(p, 0, mark).attempt
 			);
 			expect(callsOf(p, 0, 'prepareConversion')).to.have.length(1);
 			const stranger = '02' + '5a'.repeat(32);
