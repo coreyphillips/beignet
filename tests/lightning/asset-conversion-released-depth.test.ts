@@ -468,8 +468,12 @@ describe('Asset conversion released depth (#2151 Step 4c2, 11.5)', function () {
 			});
 	});
 
+	// #2151 Step 5a (4.6, v2.1 item 4): TLV 5 names the candidate only once
+	// our lock event is written; a mempool candidate has none, so the
+	// reestablish still names the parent. The later states are pinned in
+	// asset-conversion-lock-reestablish.test.ts (E1).
 	for (const pair of THREE_PAIRS)
-		it(`D5 (${pair.label}). my_current_funding_locked on a reestablish after the broadcast equals the one before it`, async () => {
+		it(`D5 (${pair.label}). my_current_funding_locked on a reestablish after the broadcast and before our lock equals the one before it`, async () => {
 			const x = await releasedPair(s, pair.kind, pair.options);
 			const locked = async (): Promise<(string | undefined)[]> => {
 				x.p.disconnect();

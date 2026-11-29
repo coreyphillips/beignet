@@ -11,6 +11,7 @@
 import { createHash, randomBytes } from 'crypto';
 import { Transaction } from 'bitcoinjs-lib';
 import { expect } from 'chai';
+import { encodeCommitmentSignedMessage } from '../../../src/lightning/message/channel-commitment';
 import { encodeTxSignaturesMessage } from '../../../src/lightning/message/interactive-tx';
 import { MessageType } from '../../../src/lightning/message/types';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
@@ -417,9 +418,48 @@ export function plantFundingRelease(
 			Transaction.fromHex(exits.candidate.funding.fundingTxHex),
 			exits.candidate.outputIndex,
 			Transaction.fromHex(exits.parent.funding.fundingTxHex),
-			exits.parent.outputIndex
+			exits.parent.outputIndex,
+			openAttemptOf(store, id)
 		)
 	});
+}
+
+/**
+ * The attempt id (hex) of the scope's open `conversion-attempt` record, or
+ * undefined when the count is even or the scope does not read (#2151 Step
+ * 5a, section 1: a release's `attempt` names it).
+ */
+export function openAttemptOf(
+	store: SqliteStorage,
+	id: string
+): string | undefined {
+	try {
+		const records = journalOf(store).read<{ attempt?: string }>(
+			'conversion-attempt',
+			id
+		).records;
+		return records.length % 2 === 1 ? records.at(-1)?.attempt : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * A peer's candidate `commitment_signed` for channel `id` naming the
+ * candidate `candidate` (#2151 Step 5a, section 1: the release's
+ * `peerCommit`), with placeholder signatures of the right lengths.
+ */
+export function plantedPeerCommit(id: string, candidate: Transaction): string {
+	return encodeCommitmentSignedMessage({
+		channelId: Buffer.from(id, 'hex'),
+		signature: Buffer.concat([hash('commit r'), hash('commit s')]),
+		htlcSignatures: [],
+		fundingTxid: candidate.getHash(),
+		partialSignatureWithNonce: Buffer.concat([
+			hash('commit partial'),
+			Buffer.from(POINT + POINT, 'hex')
+		])
+	} as never).toString('hex');
 }
 
 /** A `funding-reserved` event (6.1). */
@@ -442,7 +482,8 @@ export function plantedFunding(
 	candidate: Transaction,
 	fundingIndex: number,
 	parent: Transaction,
-	parentIndex: number
+	parentIndex: number,
+	attempt: string = hash('attempt').toString('hex')
 ): IReleaseFunding {
 	const unsigned = candidate.clone();
 	for (let i = 0; i < unsigned.ins.length; i++) unsigned.setWitness(i, []);
@@ -486,6 +527,10 @@ export function plantedFunding(
 		peerNonce: POINT + POINT,
 		localTxComplete: Buffer.alloc(32).toString('hex'),
 		peerTxComplete: Buffer.alloc(32).toString('hex'),
+		// #2151 Step 5a (section 1): the peer's candidate commitment_signed
+		// and the released attempt's id.
+		peerCommit: plantedPeerCommit(id, unsigned),
+		attempt,
 		terms: {
 			parent: parent.toHex(),
 			parentIndex,

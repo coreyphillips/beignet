@@ -334,7 +334,10 @@ export type ConversionHostCallName =
 	| 'verifyConversionExits'
 	| 'retainConversionExits'
 	// #2151 Step 4c1 (contract section 4): the tenth member.
-	| 'signConversionFunding';
+	| 'signConversionFunding'
+	// #2151 Step 5a (contract section 8): members 11 and 12.
+	| 'verifyConversionFunding'
+	| 'confirmConversionFunding';
 
 export interface IConversionHostCall {
 	side: 0 | 1;
@@ -445,6 +448,14 @@ export class ConversionHostStub {
 		indices: number[],
 		prevouts: { scripts: Buffer[]; values: bigint[] }
 	) => unknown = stubSignFunding(this);
+	/**
+	 * #2151 Step 5a (contract section 8): answers verifyConversionFunding.
+	 * Return to accept; throw, reject or return `never()` to refuse or hang;
+	 * return a promise to delay.
+	 */
+	lockVerify: (ctx: IConversionFundingContext) => unknown = () => undefined;
+	/** Answers confirmConversionFunding, the same way. */
+	lockConfirm: (ctx: IConversionFundingContext) => unknown = () => undefined;
 	/** Side i's store, which the pair sets (the stub's receipt reads the opening from it). */
 	storeOf?: () => SqliteStorage;
 	/** The description this host's describeConversion returned, by the attempt. */
@@ -560,7 +571,8 @@ export class ConversionHostStub {
 	> &
 		IConversionHostPlanner &
 		IConversionSigningHost &
-		IConversionFundingHost {
+		IConversionFundingHost &
+		IConversionLockHost {
 		const show = (
 			ctx: IAssetConversionContext,
 			terms: IAssetConversionTerms
@@ -687,9 +699,41 @@ export class ConversionHostStub {
 									prevouts
 								) as Buffer[][]
 						)
+				),
+			verifyConversionFunding: (ctx: IConversionFundingContext) =>
+				this.record('verifyConversionFunding', [ctx], () =>
+					Promise.resolve().then(() => this.lockVerify(ctx) as void)
+				),
+			confirmConversionFunding: (ctx: IConversionFundingContext) =>
+				this.record('confirmConversionFunding', [ctx], () =>
+					Promise.resolve().then(() => this.lockConfirm(ctx) as void)
 				)
 		};
 	}
+}
+
+/**
+ * The context of members 11 and 12 (#2151 Step 5a, section 8), mirrored
+ * from the contract: `IAssetSpliceConfirmation` plus `peer`, `attempt` and
+ * `direction`. The source type does not exist on the base.
+ */
+export interface IConversionFundingContext {
+	channelId: string;
+	finalDigest: string;
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	blockHash: string;
+	blockHeight: number;
+	currentLock?(): unknown;
+	peer?: string;
+	attempt?: Buffer | string;
+	direction?: 'to-asset' | 'to-bitcoin';
+}
+
+/** Members 11 and 12 as the stub supplies them (#2151 Step 5a, section 8). */
+export interface IConversionLockHost {
+	verifyConversionFunding(ctx: IConversionFundingContext): Promise<void>;
+	confirmConversionFunding(ctx: IConversionFundingContext): Promise<void>;
 }
 
 /** The tenth member as the stub supplies it (#2151 Step 4c1, section 4). */

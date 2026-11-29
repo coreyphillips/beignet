@@ -41,6 +41,12 @@ export const CONVERSION_SIGNING_MEMBERS = [
 /** The funding member of #2151 Step 4c1 (contract section 4). */
 export const CONVERSION_FUNDING_MEMBERS = ['signConversionFunding'] as const;
 
+/** The lock members of #2151 Step 5a (contract section 8): members 11 and 12. */
+export const CONVERSION_LOCK_MEMBERS = [
+	'verifyConversionFunding',
+	'confirmConversionFunding'
+] as const;
+
 /**
  * The ten conversion members of a host, which completeAssetConversionHost
  * requires beside its version and margin since Step 4c1 (contract section
@@ -49,7 +55,8 @@ export const CONVERSION_FUNDING_MEMBERS = ['signConversionFunding'] as const;
 export const CONVERSION_HOST_MEMBERS = [
 	...CONVERSION_3B_MEMBERS,
 	...CONVERSION_SIGNING_MEMBERS,
-	...CONVERSION_FUNDING_MEMBERS
+	...CONVERSION_FUNDING_MEMBERS,
+	...CONVERSION_LOCK_MEMBERS
 ] as const;
 
 /** Every key of the conversion surface: the six members, the version and the margin. */
