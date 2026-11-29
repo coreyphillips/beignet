@@ -14,6 +14,7 @@ import type {
 	AssetSpliceParentLookup
 } from '../channel/asset-splice-confirmation';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
+import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 import { sha256 } from '../crypto/provider';
 import * as bitcoin from 'bitcoinjs-lib';
 import { ecc } from '../../utils/ecc';
@@ -420,6 +421,16 @@ export interface IChainWatcherChannelManager {
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
 		proveMempoolParent?: AssetSpliceParentLookup
+	): Promise<void>;
+	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
+	hasConversionLock?(id: string, txid: string): boolean;
+	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup. */
+	observeConversionFunding?(
+		id: string,
+		txid: string,
+		height: number | undefined,
+		prove: ((height: number) => Promise<IAssetSpliceAnchor>) | undefined,
+		fresh: () => boolean
 	): Promise<void>;
 	/** `txid` is the watched funding's (#2151 Step 4c2, section 5). */
 	assetOpeningAnchor?(
@@ -2712,7 +2723,13 @@ export class ChainWatcher extends EventEmitter {
 		}
 		const asset =
 			!splice && this.channelManager.assetOpeningAnchor?.(id, watched.txid);
-		if ((asset || splice) && this.tipGeneration === generation) {
+		// A released conversion candidate (#2151 Step 5a, 2.3): the splice's
+		// height lookup, then the lock's observation; it keeps no splice watch.
+		const conversion =
+			!splice &&
+			!asset &&
+			!!this.channelManager.hasConversionLock?.(id, watched.txid);
+		if ((asset || splice || conversion) && this.tipGeneration === generation) {
 			let height = funding?.height;
 			let mempoolCandidate = height === 0 || height === -1;
 			if (height === undefined) {
@@ -2758,7 +2775,26 @@ export class ChainWatcher extends EventEmitter {
 				if (!current()) return;
 				observed = bitcoin.Transaction.fromBuffer(raw);
 			}
-			if (splice) {
+			if (conversion) {
+				const prove = this.backend.getAssetSpliceInclusion;
+				const fresh = (): boolean =>
+					current() && tipObservation === this.tipObservation;
+				try {
+					await this.channelManager.observeConversionFunding?.(
+						id,
+						watched.txid,
+						height,
+						prove
+							? (h): Promise<IAssetSpliceAnchor> =>
+									prove.call(this.backend, watched.txid, h)
+							: undefined,
+						fresh
+					);
+				} catch (error) {
+					if (current()) this.emitError(error as Error);
+				}
+				if (!fresh()) return;
+			} else if (splice) {
 				const prove = this.backend.getAssetSpliceInclusion;
 				if (prove) {
 					const fresh = (): boolean =>

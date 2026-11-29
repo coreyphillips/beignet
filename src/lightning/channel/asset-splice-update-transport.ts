@@ -329,8 +329,14 @@ export class AssetSpliceUpdateTransport {
 		const p = this.channel(id);
 		if (!p)
 			throw Error('Asset update requires an established enrolled channel');
+		// A conversion's quiet window keeps its own text while the funding
+		// waits for its confirmation (#2151 Step 5a, 4.1).
 		if (!this.currentHeight(id))
-			throw Error('Asset update is waiting for verified live funding');
+			throw Error(
+				this.quiet(id)
+					? ASSET_CONVERSION_TEXTS.held
+					: 'Asset update is waiting for verified live funding'
+			);
 		checkAuthor(changes, true, p.originalInitiator);
 		const raw = encodeAssetUpdateIntent(id, p.originalInitiator, changes);
 		const current = this.connectionCurrent(id, p.peer);

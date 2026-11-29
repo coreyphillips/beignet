@@ -147,6 +147,69 @@ export interface IFinalBranchReaders {
 	): import('./final-conversion-exits').IAssetExitBranch | null;
 	/** Every retained conversion candidate's txid, dropped or not, read tolerantly (#2151 Step 4c1, 11.2). */
 	finalConversionCandidates(channelId: string): string[];
+	/** The channels with `conversion` rows: one query, generation 6 only (#2151 Step 5a, amendment v2.1 item 11). */
+	conversionChannels(): string[];
+	/** The `channel-type` record's input of an adopted conversion, from disk only (#2151 Step 5a, section 3). */
+	conversionTypeInput(
+		channelId: string,
+		digest: string
+	): import('./final-channel-type').IFinalChannelTypeInput;
+	/** The record writer's checks, dry: every refusal of `appendFinalChannelType` (amendment v2.1 item 4). */
+	checkFinalChannelType(
+		channelId: string,
+		input: import('./final-channel-type').IFinalChannelTypeInput,
+		root: import('bip32').BIP32Interface
+	): void;
+	/** Append a released candidate's lock event (section 2.2). */
+	recordFinalConversionLock(
+		channelId: string,
+		digest: string,
+		event: import('../channel/asset-splice-lock').IAssetSpliceLockEvent,
+		blockHeight?: number
+	): void;
+	/** Append the host's confirmation of an adopted candidate (section 4.3); false when already written. */
+	recordFinalConversionConfirmed(
+		channelId: string,
+		digest: string,
+		txid: string,
+		blockHash: string
+	): boolean;
+	/** Close an adopted conversion's open attempt record at `sequence` (section 4.2). */
+	closeAdoptedConversionAttempt(channelId: string, sequence: number): void;
+	/** A released conversion's lock events, confirmation, lock depth and adoption, read strictly; null when not released. */
+	conversionLockState(
+		channelId: string,
+		digest: string
+	): {
+		locks: {
+			event: import('../channel/asset-splice-lock').IAssetSpliceLockEvent;
+			blockHeight?: number;
+		}[];
+		confirmed?: { txid: string; blockHash: string };
+		dropped: boolean;
+		minimumDepth: number;
+		adopted: boolean;
+	} | null;
+	/** The released, undropped conversions' attempt ids, each with whether a record adopts it (4.4), read strictly. */
+	releasedConversionAttempts(
+		channelId: string
+	): { attempt: string; adopted: boolean }[];
+	/**
+	 * The released conversion whose candidate is `txid`, read tolerantly: its
+	 * lock depth and confirmation (v2.1 item 3), its parent's txid and the
+	 * peer's N + 1 commit nonce on the candidate (section 7).
+	 */
+	conversionOfFunding(
+		channelId: string,
+		txid: string
+	):
+		| {
+				minimumDepth: number;
+				confirmed: boolean;
+				parent: string;
+				peerNextNonce?: string;
+		  }
+		| undefined;
 }
 
 /**

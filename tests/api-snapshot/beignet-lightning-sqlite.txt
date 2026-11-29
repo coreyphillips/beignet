@@ -309,10 +309,12 @@ property IFinalConversionExits.digest: string
 property IFinalConversionExits.parent: beignet/lightning#channel.IFinalExitBranch
 property IFinalConversionExits.stateNumber: string
 unexported interface IFinalConversionFunding
+property IFinalConversionFunding.attempt: string
 property IFinalConversionFunding.fundingIndex: number
 property IFinalConversionFunding.localInputs: number[]
 property IFinalConversionFunding.localNonce: string
 property IFinalConversionFunding.localTxComplete: string
+property IFinalConversionFunding.peerCommit: string
 property IFinalConversionFunding.peerInputs: number[]
 property IFinalConversionFunding.peerNonce: string
 property IFinalConversionFunding.peerTxComplete: string

@@ -48,6 +48,11 @@ import {
 	completeAssetConversionHost,
 	type IReleasedConversionExit
 } from './asset-conversion-transport';
+import {
+	ConversionLockCoordinator,
+	type ConversionInclusionLookup
+} from './asset-conversion-lock';
+import { finalBranchReaders } from '../storage/final-branch-readers';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
 import { FinalOpeningTransport } from './final-opening-transport';
@@ -1121,6 +1126,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly assetSplice?: AssetSpliceTransport;
 	private readonly assetUpdates?: AssetSpliceUpdateTransport;
 	private readonly assetSpliceConfirmation?: AssetSpliceConfirmationCoordinator;
+	/** A released conversion candidate's lock and adoption (#2151 Step 5a). */
+	private readonly conversionLock?: ConversionLockCoordinator;
 	private readonly assetOpening?: AssetOpeningCoordinator;
 	private readonly finalTransport?: FinalOpeningTransport;
 	private readonly finalSplice?: FinalSpliceTransport;
@@ -1536,10 +1543,39 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			}
 		}
 		const conversionHost = config.auxiliaryChannels?.dualFunding;
+		const conversionStore = config.finalOpening?.storage;
+		// The two-copies guard (#2151 Step 5a, section 9): a conversion
+		// wallet's records are reached through its own module copy's readers.
+		if (
+			conversionStore?.canConvertAssetChannels &&
+			!finalBranchReaders(conversionStore)
+		)
+			throw new Error(
+				"This engine cannot read its conversion wallet's records"
+			);
 		const conversionOffered =
 			!!this.finalTransport &&
-			!!config.finalOpening?.storage.canConvertAssetChannels &&
+			!!conversionStore?.canConvertAssetChannels &&
 			completeAssetConversionHost(conversionHost);
+		if (conversionStore?.canConvertAssetChannels) {
+			const runtime = config.finalOpening!;
+			this.conversionLock = new ConversionLockCoordinator({
+				storage: conversionStore,
+				readers: (): ReturnType<typeof finalBranchReaders> =>
+					finalBranchReaders(conversionStore),
+				host: (): typeof conversionHost =>
+					conversionOffered ? conversionHost : undefined,
+				root: (): typeof runtime.root => runtime.root,
+				send: (peer, raw): void =>
+					this.sendMessage(peer, MessageType.SPLICE_LOCKED, raw),
+				report: (id, reason): void =>
+					this.emitContained('error', Buffer.from(id, 'hex'), reason),
+				closed: (id): boolean => this.conversionLockClosed(id),
+				parking: (id, on): void => this.assetConversion?.lockParking(id, on),
+				confirmed: (id, txid, height): void =>
+					this.conversionConfirmed(id, txid, height)
+			});
+		}
 		this.assetConversion = new AssetConversionTransport(
 			conversionOffered ? config.finalOpening : undefined,
 			conversionOffered ? conversionHost : undefined,
@@ -1581,13 +1617,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				watch: (id, ref): void => this.watchFinalSplice(id, ref),
 				refuse: (peer, id, text): void =>
-					this.refuseReleasedPeer(peer, id, text)
+					this.refuseReleasedPeer(peer, id, text),
+				lock: this.conversionLock
 			}
 		);
 		// The conversion's reconnect hooks (#2151 Step 4c1, section 11).
 		const conversion = this.assetConversion;
 		this.finalTransport?.setConversionReconnect({
 			fields: (id, peer) => conversion.reconnectFields(id, peer),
+			locked: (id, peer, current) =>
+				conversion.reconnectLocked(id, peer, current),
 			reconnect: (id, peer, payload, known) =>
 				conversion.reconnect(id, peer, payload, known),
 			established: (id, peer) => conversion.reconnectEstablished(id, peer)
@@ -1606,6 +1645,88 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private conversionQuiet(id: string): boolean {
 		return !!this.assetConversion?.quiet(id);
+	}
+
+	/**
+	 * No lock while the channel is exited or closed (#2151 Step 5a, 2.4 step
+	 * 2 and 2.7): a requested exit, or any observed close other than a
+	 * mempool-only close of the parent that the confirmed candidate
+	 * supersedes. A read that throws counts as closed.
+	 */
+	private conversionLockClosed(id: string): boolean {
+		try {
+			if (
+				this.config.finalOpening?.storage.loadFinalDaemonOpening(id)
+					?.exitToBroadcast
+			)
+				return true;
+			if (!this.finalObservedClose.has(id)) return false;
+			const e = this.releasedConversion(id);
+			return !e || !this.parentCloseSuperseded(id, e);
+		} catch {
+			return true;
+		}
+	}
+
+	/**
+	 * `conversion-confirmed` is on disk (#2151 Step 5a, 4.5 and amendment
+	 * v2.1 item 8), in one synchronous step: the released entry goes, the
+	 * depth follows the record, the parked messages are replayed in arrival
+	 * order, `splice:complete` is emitted and the told pass is queued. Our
+	 * verified lock's height is the record funding's observed height until
+	 * the chain watcher reports one, so the depth does not flap.
+	 */
+	private conversionConfirmed(id: string, txid: string, height: number): void {
+		const conversion = this.assetConversion;
+		if (!conversion) return;
+		const parked = conversion.confirmedAdoption(id);
+		const seen = this.finalObservedFunding.get(id) ?? new Map();
+		if (!seen.has(txid)) {
+			seen.set(txid, { height, parentAtDepth: false });
+			this.finalObservedFunding.set(id, seen);
+		}
+		const peer =
+			this.config.finalOpening?.storage.loadFinalOpeningSession(id)?.peer;
+		this.updateFinalDepth(id);
+		if (peer)
+			for (const m of parked) {
+				if (m.subtype !== undefined)
+					this.handleAssetOpenFrame(peer, m.subtype, m.payload);
+				else this.handleMessage(peer, m.type, m.payload);
+			}
+		this.emitContained(
+			'splice:complete',
+			Buffer.from(id, 'hex'),
+			Buffer.from(txid, 'hex').reverse()
+		);
+		conversion.queueToldFor(id);
+	}
+
+	/**
+	 * A splice_locked naming the funding of the channel's latest record, from
+	 * the channel's peer, once a conversion adopted that record (#2151 Step
+	 * 5a, 2.5): dropped with no warning. Never throws.
+	 */
+	private adoptedConversionLock(peer: string, payload: Buffer): boolean {
+		try {
+			if (payload.length !== 64) return false;
+			const storage = this.config.finalOpening?.storage;
+			if (!storage?.canConvertAssetChannels) return false;
+			const id = payload.subarray(0, 32).toString('hex');
+			const latest = channelTypeRecordsOf(storage, id).at(-1);
+			if (!latest || storage.loadFinalOpeningSession(id)?.peer !== peer)
+				return false;
+			const txid = Buffer.from(payload.subarray(32, 64))
+				.reverse()
+				.toString('hex');
+			return (
+				bitcoin.Transaction.fromHex(latest.funding.fundingTxHex).getId() ===
+					txid &&
+				finalBranchReaders(storage)?.conversionOfFunding(id, txid) !== undefined
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -4065,6 +4186,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.assetSplice?.disconnected(peerPubkey);
 		this.assetUpdates?.disconnected(peerPubkey);
 		this.assetSpliceConfirmation?.disconnected(peerPubkey);
+		this.conversionLock?.disconnected(peerPubkey);
 		this.finalTransport?.disconnected(peerPubkey);
 		this.emit('peer:disconnected', peerPubkey);
 		const openDiedOnDisconnect = (state: ChannelState): string => {
@@ -4242,6 +4364,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.assetOpening?.reconnect(peerPubkey);
 		this.assetSplice?.reconnected(peerPubkey);
 		void this.assetSpliceConfirmation
+			?.reconnected(peerPubkey)
+			.catch((error) => this.emitContained('error', null, error.message));
+		void this.conversionLock
 			?.reconnected(peerPubkey)
 			.catch((error) => this.emitContained('error', null, error.message));
 		this.finalTransport?.reconnected(peerPubkey);
@@ -6042,6 +6167,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// on; a released conversion's peer is refused or dropped (#2151 Step
 			// 4c1, 10.2).
 			if (this.assetConversion?.observe(peerPubkey, type, payload)) return;
+			// A released candidate's lock from its peer (#2151 Step 5a, 2.5),
+			// and a late copy of it once the adopted record is the funding.
+			if (
+				type === MessageType.SPLICE_LOCKED &&
+				(this.conversionLock?.receive(peerPubkey, payload) ||
+					this.adoptedConversionLock(peerPubkey, payload))
+			)
+				return;
 			if (
 				this.assetUpdates?.collect(peerPubkey, type, payload) ||
 				this.finalTransport?.collectCommitmentBatch(peerPubkey, type, payload)
@@ -10635,8 +10768,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (height < 1 || this.finalObservedClose.has(id)) return;
 		const openingAtDepth = this.finalTransport?.hasDepth(id);
 		const store = this.config.finalOpening?.storage;
-		// A recorded channel's funding is watched from Step 5: no asset update height before then.
-		if (store && channelTypeRecordsOf(store, id).length) return;
+		// A recorded channel (#2151 Step 5a, 5.1): an asset record's height once
+		// its conversion is confirmed and its funding at the lock depth; a
+		// plain record has none.
+		const record = store && channelTypeRecordsOf(store, id).at(-1);
+		if (record)
+			return record.type === 'asset' && this.recordAtDepth(id, record)
+				? height
+				: undefined;
 		if (
 			!store?.canSpliceDualFundedAssets ||
 			!this.assetSpliceConfirmation?.hasChannel(id)
@@ -10786,6 +10925,24 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			proveMempoolParent
 		);
 	}
+	/** Whether a released conversion candidate has a lock entry (#2151 Step 5a, 2.3): the chain watcher's conversion case. */
+	hasConversionLock(id: string, txid: string): boolean {
+		return !!this.conversionLock?.has(id, txid);
+	}
+	/**
+	 * The chain watcher's observation of a released conversion candidate
+	 * (#2151 Step 5a, 2.3): `prove` is the backend's inclusion lookup with
+	 * no recovery, absent when the backend has none.
+	 */
+	async observeConversionFunding(
+		id: string,
+		txid: string,
+		height: number | undefined,
+		prove: ConversionInclusionLookup | undefined,
+		fresh: () => boolean
+	): Promise<void> {
+		await this.conversionLock?.observe(id, txid, height, prove, fresh);
+	}
 	async receiveAssetSpliceLocked(
 		peer: string,
 		payload: Buffer
@@ -10833,7 +10990,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private watchFinalOpening(candidate: IFinalOpeningCandidate): void {
 		const tx = bitcoin.Transaction.fromHex(candidate.fundingTxHex);
 		// A recorded type change arms no asset marker in #2151 step 2a: the
-		// record's watch is Step 5's.
+		// record's funding is watched by `restoreFinalOpeningBroadcasts` and,
+		// before the adoption, by the released entry (#2151 Step 5a, 6.1).
 		if (
 			isAssetOpeningType(candidate.channelType) &&
 			!this.assetCollateral.has(candidate.channelId) &&
@@ -10910,6 +11068,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		} of this.config.finalOpening?.storage.loadFinalDaemonOpenings() ?? []) {
 			this.watchFinalOpening(candidate);
 			const store = this.config.finalOpening!.storage;
+			// The latest record's funding (#2151 Step 5a, 6.1), once: a released
+			// entry that watches the same output keeps its own watch.
+			const record = channelTypeRecordsOf(store, candidate.channelId).at(-1);
+			if (record) {
+				const txid = bitcoin.Transaction.fromHex(
+					record.funding.fundingTxHex
+				).getId();
+				if (this.releasedConversion(candidate.channelId)?.candidate !== txid)
+					this.watchFinalSplice(candidate.channelId, record.funding);
+			}
 			if (
 				store.canUpdateFinalCommitments &&
 				currentKindOf(
@@ -11377,15 +11545,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		const c = storage?.loadFinalOpening(id);
 		if (!c) return;
-		// A recorded channel lives on the record's funding, by the record's type.
+		// A recorded channel lives on the record's funding, by the record's
+		// type, once its conversion's released entry is gone: until then the
+		// parent's hold applies (#2151 Step 5a, 5.5).
 		const recorded = channelTypeRecordsOf(storage!, id).at(-1);
-		if (recorded) {
-			const live = bitcoin.Transaction.fromHex(
+		if (recorded && !this.releasedConversion(id)) {
+			const txid = bitcoin.Transaction.fromHex(
 				recorded.funding.fundingTxHex
 			).getId();
-			const confirmed = !!this.finalDepthByChannel.get(id)?.has(live);
-			if (confirmed) this.finalObservedClose.delete(id);
-			if (recorded.type === 'asset')
+			const watched = !!this.finalDepthByChannel.get(id)?.has(txid);
+			const confirmed = watched || this.recordAtDepth(id, recorded);
+			// Only the watch's depth clears a close; the lock-depth rule never does.
+			if (watched) this.finalObservedClose.delete(id);
+			// A conversion's host confirmation imported an asset record's proofs
+			// (#2151 Step 5a, 4.3), as a splice's import does.
+			if (
+				recorded.type === 'asset' &&
+				finalBranchReaders(storage!)?.conversionOfFunding(id, txid)?.confirmed
+			)
+				this.finalTransport?.assetSpliceSpendable(id, confirmed);
+			else if (recorded.type === 'asset')
 				this.finalTransport?.assetFundingSpendable(id, confirmed);
 			else if (this.finalTransport?.hasDepth(id) !== confirmed)
 				this.finalTransport?.fundingDepth(id, confirmed);
@@ -11443,6 +11622,32 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 		if (this.finalTransport?.hasDepth(id) !== depth)
 			this.finalTransport?.fundingDepth(id, depth);
+	}
+
+	/**
+	 * The record's funding is at depth (#2151 Step 5a, 5.5 and amendment
+	 * v2.1 item 3): its watch reported it at depth, or its conversion is
+	 * confirmed and its observed height has the conversion's lock depth
+	 * against the tip.
+	 */
+	private recordAtDepth(
+		id: string,
+		record: { funding: IFinalFundingReference }
+	): boolean {
+		const live = bitcoin.Transaction.fromHex(
+			record.funding.fundingTxHex
+		).getId();
+		if (this.finalDepthByChannel.get(id)?.has(live)) return true;
+		const storage = this.config.finalOpening?.storage;
+		const conversion =
+			storage && finalBranchReaders(storage)?.conversionOfFunding(id, live);
+		const height = this.finalObservedFunding.get(id)?.get(live)?.height;
+		return (
+			!!conversion?.confirmed &&
+			height !== undefined &&
+			height > 0 &&
+			this._currentBlockHeight - height + 1 >= conversion.minimumDepth
+		);
 	}
 
 	/** Act on the latest signed exit for an outpoint with live funding depth, even while disconnected. */
@@ -11550,11 +11755,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						: undefined;
 				if (asset?.reconciliation && !asset.closing) dataLoss = true;
 				const active = asset?.closing ?? asset?.active?.candidate;
+				// A record's funding goes ahead of an adopted splice it replaced
+				// (#2151 Step 5a, 5.4).
 				const fundingRef =
-					active?.funding ?? adopted ?? typeRecord?.funding ?? candidate;
+					active?.funding ?? typeRecord?.funding ?? adopted ?? candidate;
 				const activeTx = bitcoin.Transaction.fromHex(fundingRef.fundingTxHex);
+				// An asset record's balances are its current asset ledger's.
 				const latest =
-					asset && storage.assetSpliceUpdateHead(candidate.channelId).committed;
+					asset || typeRecord?.type === 'asset'
+						? storage.assetSpliceUpdateHead(candidate.channelId).committed
+						: undefined;
 				const current = (txid: string, index: number) =>
 					latest?.members.find(
 						(m) => m.fundingTxid === txid && m.outputIndex === index
@@ -11652,7 +11862,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					}),
 					...(status
 						? { htlcCount: status.htlcs.length }
-						: asset && !dataLoss
+						: (asset || typeRecord?.type === 'asset') && !dataLoss
 						? { htlcCount: live?.htlcs.length ?? 0 }
 						: {}),
 					spendableOutboundMsat:

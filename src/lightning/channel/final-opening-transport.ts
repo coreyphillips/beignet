@@ -80,6 +80,12 @@ export interface IFinalConversionReconnect {
 	): Buffer | null;
 	/** The connection is established: the conversion's answer goes out. */
 	established(id: string, peer: string): void;
+	/** Our TLV 5 in place of `current` while a released candidate is locked, or undefined to keep it (#2151 Step 5a). */
+	locked?(
+		id: string,
+		peer: string,
+		current: { txid: Buffer; retransmitFlags: number } | undefined
+	): { txid: Buffer; retransmitFlags: number } | undefined;
 }
 
 /** Bind the durable opening transcript to one peer and serialize wallet and chain lookups. */
@@ -601,15 +607,26 @@ export class FinalOpeningTransport {
 		this.conversion = hook;
 	}
 
-	/** Our reestablish with the conversion's fields (11.1), unless another sender already names a candidate. */
-	private withConversion<T extends { nextFundingTxid?: Buffer }>(
-		id: string,
-		peer: string,
-		fields: T
-	): T {
+	/**
+	 * Our reestablish with the conversion's fields (11.1), unless another
+	 * sender already names a candidate, and its TLV 5 while a released
+	 * candidate is locked (#2151 Step 5a, 4.6).
+	 */
+	private withConversion<
+		T extends {
+			nextFundingTxid?: Buffer;
+			myCurrentFundingLocked?: { txid: Buffer; retransmitFlags: number };
+		}
+	>(id: string, peer: string, fields: T): T {
 		const extra = this.conversion?.fields(id, peer);
-		if (!extra || fields.nextFundingTxid) return fields;
-		return { ...fields, ...extra };
+		const out =
+			!extra || fields.nextFundingTxid ? fields : { ...fields, ...extra };
+		const locked = this.conversion?.locked?.(
+			id,
+			peer,
+			out.myCurrentFundingLocked
+		);
+		return locked ? { ...out, myCurrentFundingLocked: locked } : out;
 	}
 
 	reconnected(peer: string, onlyId?: string): void {

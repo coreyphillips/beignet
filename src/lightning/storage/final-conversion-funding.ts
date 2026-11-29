@@ -10,6 +10,7 @@ import { Transaction } from 'bitcoinjs-lib';
 import { ecc } from '../../utils/ecc';
 import { verifyFinalSpliceContribution } from '../channel/final-splice-funding';
 import { validateFundingWitness } from '../interactive-tx/funding-witness';
+import { isFinalCommitmentSigned } from './final-channel-type';
 import {
 	conversionFundingFacts,
 	conversionInputOutpoints,
@@ -56,7 +57,10 @@ export function verifyConversionCandidateTransaction(
  * reservation: the facts rebuild the retained candidate (txid, funding
  * output and the shared input on the parent), the reservation is exactly
  * the local inputs, `wire` verifies as ours, and at the taker `peerWire`
- * verifies as the giver's and `transaction` is the signed candidate.
+ * verifies as the giver's and `transaction` is the signed candidate. Since
+ * #2151 Step 5a, `peerCommit` is the peer's candidate `commitment_signed`
+ * for the channel and `attempt` an attempt id; the writer checks that the
+ * id is the open record's.
  */
 export function verifyConversionRelease(
 	channelId: string,
@@ -71,6 +75,11 @@ export function verifyConversionRelease(
 		throw new Error(INVALID);
 	}
 	const { c, terms, localNonce, peerNonce } = facts;
+	if (
+		!isFinalCommitmentSigned(funding.peerCommit, channelId, c.tx.getHash()) ||
+		!/^[0-9a-f]{64}$/.test(funding.attempt)
+	)
+		throw new Error(INVALID);
 	const shared = c.tx.ins[c.sharedIndex];
 	const parentOut = terms.parent.outs[terms.parentIndex];
 	const named = conversionInputOutpoints(c.tx, c.localInputs);

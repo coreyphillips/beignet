@@ -78,6 +78,12 @@ export const CONVERSION_ATTEMPT_TEXTS = {
 	open: 'Another conversion of this channel is in progress'
 } as const;
 
+/**
+ * The withdrawal reason of an adopted conversion's attempt record (#2151
+ * Step 5a, section 4.2): the record is closed, and nothing is dropped.
+ */
+export const CONVERSION_ADOPTED_REASON = 'Asset conversion adopted';
+
 /** A canonical reason's limit in bytes, the conversion's REASON_LIMIT. */
 export const CONVERSION_REASON_LIMIT = 200;
 

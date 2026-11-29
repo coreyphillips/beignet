@@ -4,9 +4,12 @@
  * the commitments at the conversion's state number on its own funding
  * output. They live in the device-journal scope `conversion`, which nothing
  * that reads `asset-splice` sees. Step 4 writes them while signing a
- * conversion; Step 5 adopts the candidate with a `channel-type` record.
+ * conversion. Since Step 5a the scope also holds the candidate's lock
+ * events and the host's confirmation; the adoption itself is the
+ * `channel-type` record, in its own scope.
  */
 import { Transaction } from 'bitcoinjs-lib';
+import type { IAssetSpliceLockEvent } from '../channel/asset-splice-lock';
 import { isFinalTaprootTypeHex } from '../channel/commitment-profile';
 import {
 	buildFinalCommitmentView,
@@ -122,6 +125,13 @@ export interface IFinalConversionFunding {
 	/** Both tx_complete payloads: the commit nonces at N and N+1. */
 	localTxComplete: string;
 	peerTxComplete: string;
+	/**
+	 * The peer's candidate `commitment_signed` payload, hex, exactly as it
+	 * arrived (#2151 Step 5a, section 1): the plain seed's `local.signed`.
+	 */
+	peerCommit: string;
+	/** The released attempt's 32-byte id, hex (#2151 Step 5a, section 1). */
+	attempt: string;
 	terms: IFinalConversionFundingTerms;
 }
 
@@ -145,7 +155,24 @@ export type FinalConversionEvent =
 	 */
 	| { kind: 'conversion-dropped'; digest: string; attempt?: string }
 	/** The host heard of a dropped candidate's end (#2151 Step 4c1, section 12). */
-	| { kind: 'conversion-told'; digest: string };
+	| { kind: 'conversion-told'; digest: string }
+	/**
+	 * A lock event of the released candidate (#2151 Step 5a, section 2.2):
+	 * `peer`, `local` (with its block height) or `reconcile`.
+	 */
+	| {
+			kind: 'conversion-lock';
+			digest: string;
+			event: IAssetSpliceLockEvent;
+			blockHeight?: number;
+	  }
+	/** The host confirmed the adopted candidate (#2151 Step 5a, section 4.3). */
+	| {
+			kind: 'conversion-confirmed';
+			digest: string;
+			txid: string;
+			blockHash: string;
+	  };
 
 /** A retained conversion with whether it was released or dropped, and what followed. */
 export type IFinalConversionState = IFinalConversionExits & {
@@ -161,6 +188,12 @@ export type IFinalConversionState = IFinalConversionExits & {
 	/** The attempt id of the withdrawal that dropped it, when the drop names one. */
 	dropAttempt?: string;
 	told?: boolean;
+	/** The released candidate's lock events, in order (#2151 Step 5a, 2.2). */
+	locks: IAssetSpliceLockEvent[];
+	/** Each lock event's block height, when it carries one: a `local` only. */
+	lockHeights: (number | undefined)[];
+	/** The host's confirmation of the adopted candidate (4.3). */
+	confirmed?: { txid: string; blockHash: string };
 };
 
 /** A released, undropped candidate as the transport's released entries read it (section 6.3). */
@@ -283,6 +316,8 @@ export function checkedConversionFunding(
 	hex(f.peerNonce, 66);
 	hex(f.localTxComplete);
 	hex(f.peerTxComplete);
+	hex(f.peerCommit);
+	hex(f.attempt, 32);
 	const t = f.terms;
 	if (!t || typeof t !== 'object') invalid();
 	transaction(t.parent);
@@ -448,8 +483,12 @@ export function canonicalFinalExitBranch(
  * `conversion-funded` and a `conversion-unanswered`, each at most once, in
  * either order). A release needs its reservation, whose outpoints are
  * exactly those its `funding.localInputs` name; a funded transaction is the
- * released candidate. The shapes are checked, not the signatures. Anything
- * else, and any other kind, throws "Invalid conversion exits".
+ * released candidate. Since #2151 Step 5a a release is followed by its lock
+ * events, in an order the lock's own history accepts and with the
+ * release's terms, and then by at most one `conversion-confirmed`, once
+ * both a `local` and a `peer` are in. The shapes are checked, not the
+ * signatures, and the channel id is the writer's to check. Anything else,
+ * and any other kind, throws "Invalid conversion exits".
  */
 export function checkedFinalConversions(
 	events: readonly unknown[]
@@ -471,7 +510,9 @@ export function checkedFinalConversions(
 				parent: event.parent,
 				candidate: event.candidate,
 				released: false,
-				dropped: false
+				dropped: false,
+				locks: [],
+				lockHeights: []
 			};
 			out.push(c);
 			byDigest.set(event.digest, c);
@@ -522,9 +563,88 @@ export function checkedFinalConversions(
 			const c = retained(event.digest);
 			if (!c.dropped || c.told) invalid();
 			c.told = true;
+		} else if (event.kind === 'conversion-lock') {
+			const keys = Object.keys(event);
+			keysOf(
+				event,
+				keys.includes('blockHeight')
+					? ['kind', 'digest', 'event', 'blockHeight']
+					: ['kind', 'digest', 'event']
+			);
+			const c = retained(event.digest);
+			if (!c.released || c.dropped || c.confirmed || !c.funding) invalid();
+			const lock = checkedLockEvent(event.event, c);
+			if (
+				event.blockHeight !== undefined &&
+				(lock.kind !== 'local' ||
+					!Number.isSafeInteger(event.blockHeight) ||
+					event.blockHeight < 1)
+			)
+				invalid();
+			c.locks.push(lock);
+			c.lockHeights.push(event.blockHeight);
+		} else if (event.kind === 'conversion-confirmed') {
+			keysOf(event, ['kind', 'digest', 'txid', 'blockHash']);
+			const c = retained(event.digest);
+			if (!c.released || c.dropped || c.confirmed || !c.funding) invalid();
+			if (
+				hex(event.txid, 32) !==
+					Transaction.fromHex(c.funding.unsigned).getId() ||
+				!c.locks.some((l) => l.kind === 'local') ||
+				!c.locks.some((l) => l.kind === 'peer')
+			)
+				invalid();
+			c.confirmed = { txid: event.txid, blockHash: hex(event.blockHash, 32) };
 		} else invalid();
 	}
 	return out;
+}
+
+/**
+ * One lock event of a released candidate, checked against the release's
+ * terms and the digest's earlier lock events, as the lock's own history
+ * reads them (#2151 Step 5a, 2.2): one `peer` at most, a `local` on a block
+ * other than the previous `local`'s, and nothing after a `reconcile`. The
+ * `adopt` transition is the `channel-type` record, never a row here.
+ */
+function checkedLockEvent(
+	v: unknown,
+	c: IFinalConversionState
+): IAssetSpliceLockEvent {
+	if (!v || typeof v !== 'object' || Array.isArray(v)) invalid();
+	const e = v as IAssetSpliceLockEvent;
+	if (e.kind === 'local') keysOf(e, ['kind', 'blockHash', 'terms']);
+	else if (e.kind === 'peer' || e.kind === 'reconcile')
+		keysOf(e, ['kind', 'terms']);
+	else invalid();
+	const t = e.terms;
+	if (!t || typeof t !== 'object' || Array.isArray(t)) invalid();
+	keysOf(t, [
+		'channelId',
+		'txid',
+		'outputIndex',
+		'finalDigest',
+		'minimumDepth'
+	]);
+	hex(t.channelId, 32);
+	const funding = c.funding!;
+	if (
+		t.txid !== Transaction.fromHex(funding.unsigned).getId() ||
+		t.outputIndex !== funding.fundingIndex ||
+		t.finalDigest !== c.digest ||
+		t.minimumDepth !== c.candidate.minimumDepth
+	)
+		invalid();
+	const before = c.locks;
+	if (before.some((l) => l.kind === 'reconcile')) invalid();
+	if (before.length && before[0].terms.channelId !== t.channelId) invalid();
+	if (e.kind === 'peer' && before.some((l) => l.kind === 'peer')) invalid();
+	if (e.kind === 'local') {
+		hex(e.blockHash, 32);
+		const last = [...before].reverse().find((l) => l.kind === 'local');
+		if (last?.kind === 'local' && last.blockHash === e.blockHash) invalid();
+	}
+	return JSON.parse(JSON.stringify(e)) as IAssetSpliceLockEvent;
 }
 
 /** A released candidate's view for the released entries (section 6.3). */
