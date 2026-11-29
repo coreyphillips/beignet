@@ -11053,15 +11053,29 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private releasedDepthHeld(id: string): boolean {
 		const e = this.releasedConversion(id);
-		if (!e?.candidate) return false;
-		const observed = this.candidateObserved(id, e.candidate);
-		if (!observed) return false;
+		if (!e?.candidate || !this.candidateObserved(id, e.candidate)) return false;
+		return (
+			!this.finalObservedClose.has(id) || this.parentCloseSuperseded(id, e)
+		);
+	}
+
+	/**
+	 * The channel's close is a mempool-only close of the parent while the
+	 * released candidate is at a height or at depth: the two spend one
+	 * output, and the confirmed candidate wins (#2151 Step 4c2, the
+	 * Invariant).
+	 */
+	private parentCloseSuperseded(
+		id: string,
+		e: IReleasedConversionExit
+	): boolean {
 		const close = this.finalObservedClose.get(id);
 		return (
-			!close ||
-			(observed.confirmed &&
-				!ChannelManager.confirmedClose(close) &&
-				ChannelManager.closeSpendsParent(close, e))
+			!!close &&
+			!!e.candidate &&
+			!!this.candidateObserved(id, e.candidate)?.confirmed &&
+			!ChannelManager.confirmedClose(close) &&
+			ChannelManager.closeSpendsParent(close, e)
 		);
 	}
 
@@ -11081,7 +11095,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const F = ASSET_CONVERSION_FUNDING_TEXTS;
 		if (!e.candidate) return { error: F.unreadableClose };
 		try {
-			const spent = this.finalObservedClose.get(id)?.spends ?? [];
+			// A superseded close names no branch: the candidate's is observed.
+			const spent =
+				(!this.parentCloseSuperseded(id, e) &&
+					this.finalObservedClose.get(id)?.spends) ||
+				[];
 			const branch = [e.parentOutpoint, e.candidateOutpoint].find(
 				(o): o is string => o !== undefined && spent.includes(o)
 			);

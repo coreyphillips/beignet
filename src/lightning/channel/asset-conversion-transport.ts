@@ -1507,14 +1507,16 @@ export class AssetConversionTransport {
 	 * The channel's released candidate as the exit readers see it (#2151
 	 * Step 4c2): the candidate's txid, empty when the scope did not read, and
 	 * its funding, parent and shared input outputs. Runs the first-use read
-	 * (8.4). Never throws: a read that throws gives none.
+	 * (8.4). Never throws: a first-use read that throws reads as an entry
+	 * whose scope did not read, so the exit readers fail closed (diff
+	 * review N4).
 	 */
 	releasedExit(id: string): IReleasedConversionExit | undefined {
 		let e: IReleased | undefined;
 		try {
 			e = this.releasedFor(id);
 		} catch {
-			return undefined;
+			return { candidate: '' };
 		}
 		if (!e) return undefined;
 		const view: IReleasedConversionExit = { candidate: e.candidate };
@@ -1525,6 +1527,7 @@ export class AssetConversionTransport {
 				txid + ':' + index;
 			const unsigned = Transaction.fromHex(f.unsigned);
 			const shared = unsigned.ins[f.sharedIndex];
+			// A guard only: the release computes its candidate from these bytes.
 			if (unsigned.getId() !== e.candidate || !shared) return view;
 			return {
 				candidate: e.candidate,
