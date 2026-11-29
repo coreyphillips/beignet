@@ -265,12 +265,16 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 					expect(htlcCount(r, A), 'still parked').to.equal(before);
 					await lockSide(r, A);
 					expect(confirmedRows(r, A)).to.have.length(1);
-					expect(htlcCount(r, A), 'delivered after the confirmation').to.equal(
-						before + 1
-					);
+					// A answers the replayed messages; B's revoke_and_ack that locks the
+					// HTLC in at A is held by the rule until the link is released. B's
+					// add and commitment_signed left the link with the burst, so only
+					// their replay can deliver the HTLC.
 					r.p.link.clearRules();
 					r.p.link.release();
 					await settleLong(r.p);
+					expect(htlcCount(r, A), 'delivered after the confirmation').to.equal(
+						before + 1
+					);
 					expect(warnings(r, A, mark), 'no warning').to.deep.equal([]);
 					expect(r.p.recycled[A].length, 'no disconnect').to.equal(recycled);
 					expect(htlcCount(r, B)).to.equal(htlcCount(r, A));

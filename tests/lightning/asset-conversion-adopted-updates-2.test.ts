@@ -250,10 +250,16 @@ describe('Asset conversion adopted updates 2 (#2151 Step 5a, sections 2.5, 5.3 t
 			it("U9. a restart after adoption watches the record's funding once, takes updates and pays (6.1)", async () => {
 				const r = await lockRun(s, kind);
 				await adoptBoth(r);
-				const parentDepth = r.p.watches[r.G].find((w) => w.txid === r.parent)
-					?.depth;
+				// The opening's depth (6.1); the plain pair records no parent watch.
+				const parentDepth = r.p.stores[r.G].loadFinalOpening(r.p.id)
+					?.minimumDepth;
 				const marks = [r.p.watches[0].length, r.p.watches[1].length];
-				for (const i of [0, 1] as const) await r.p.restart(i);
+				// A start: the manager is built again and the node's startup
+				// actions run (restoreFinalOpeningBroadcasts), as B9 and R4 do.
+				for (const i of [0, 1] as const) {
+					await r.p.restart(i);
+					r.p.managers[i].restoreFinalOpeningBroadcasts();
+				}
 				await settleLong(r.p);
 				for (const i of [0, 1] as const) {
 					const watched = r.p.watches[i]

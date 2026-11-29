@@ -66,9 +66,9 @@ const exitsOf = (r: ILockRun, i: 0 | 1): Json =>
 
 /** The commit nonce at N + 1 of a tx_complete payload, hex. */
 const nextNonce = (hex: string): string =>
-	decodeTxCompleteMessage(Buffer.from(hex, 'hex')).commitNonces!.next.toString(
-		'hex'
-	);
+	decodeTxCompleteMessage(Buffer.from(hex, 'hex'), {
+		taproot: true
+	}).commitNonces!.next.toString('hex');
 
 /** Side i's private `typeLedgerAt(opening, current)` at N. */
 function ledgerAt(
@@ -92,6 +92,17 @@ function ledgerAt(
 	);
 }
 
+/** A JSON value with every object's keys sorted, so equality ignores key order. */
+function sortedKeys(v: unknown): unknown {
+	if (Array.isArray(v)) return v.map(sortedKeys);
+	if (!v || typeof v !== 'object') return v;
+	return Object.fromEntries(
+		Object.keys(v as Json)
+			.sort()
+			.map((k) => [k, sortedKeys((v as Json)[k])])
+	);
+}
+
 /**
  * Section 3 pin 3: the fields of `input` that differ from their
  * independent sources on side i (an empty list when every one matches).
@@ -102,8 +113,11 @@ function mismatches(r: ILockRun, i: 0 | 1, input: Json): string[] {
 	const cand = exits.candidate as Json;
 	const release = releaseOf(r.p.stores[i], r.p.id) as unknown as Json;
 	const seed = input.seed as Json;
+	// Key order is not compared: a record's canonical form orders an asset
+	// member's holder fields differently from the retained branch.
 	const same = (name: string, a: unknown, b: unknown): void => {
-		if (JSON.stringify(a) !== JSON.stringify(b)) out.push(name);
+		if (JSON.stringify(sortedKeys(a)) !== JSON.stringify(sortedKeys(b)))
+			out.push(name);
 	};
 	same('type', input.type, cand.type);
 	same('stateNumber', input.stateNumber, exits.stateNumber);
@@ -280,9 +294,22 @@ describe('Asset conversion adoption 1 (#2151 Step 5a, sections 1, 2.2, 2.7, 3 an
 						'pin 1 (dry) at ' + i
 					).to.equal('ok');
 				}
-				expect(inputs[0].funding, 'pin 2 funding').to.deep.equal(
-					inputs[1].funding
-				);
+				// The same funding output, each side naming its own key local.
+				const fundings = inputs.map((x) => x.funding as Json);
+				expect(
+					[fundings[0].fundingTxHex, fundings[0].fundingOutputIndex],
+					'pin 2 funding'
+				).to.deep.equal([
+					fundings[1].fundingTxHex,
+					fundings[1].fundingOutputIndex
+				]);
+				expect(
+					[fundings[0].localFundingPubkey, fundings[0].remoteFundingPubkey],
+					'pin 2 funding keys'
+				).to.deep.equal([
+					fundings[1].remoteFundingPubkey,
+					fundings[1].localFundingPubkey
+				]);
 				expect(inputs[0].stateNumber).to.equal(inputs[1].stateNumber);
 				expect(inputs[0].type).to.equal(NEW_TYPE[kind]);
 				expect(inputs[1].type).to.equal(NEW_TYPE[kind]);
