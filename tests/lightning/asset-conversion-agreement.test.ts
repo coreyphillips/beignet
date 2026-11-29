@@ -139,14 +139,18 @@ describe('Asset conversion agreement to the fence (#2151 step 3a, test 5)', func
 				).to.include(all.map((m) => m.from + ':' + m.name).join(' '));
 				const wire = all.filter((m) => !m.name.startsWith('asset_splice:'));
 				const terms = storeTerms(p.stores[I], p.id, { giver, reference });
-				const { digest, attempt, bytes } = termsIdentity(
+				// The engine drew the nonce: the expected id takes it from the
+				// wire (attempt-nonce S1).
+				const sent = readTerms([wire[0]]);
+				const { digest, attempt, bytes, object } = termsIdentity(
 					terms,
 					undefined,
-					roleOf(p.stores[I], p.id)
+					roleOf(p.stores[I], p.id),
+					sent.nonce
 				);
-				const sent = readTerms([wire[0]]);
 				expect(sent.attempt).to.equal(attempt.toString('hex'));
 				expect(sent.bytes.toString()).to.equal(bytes.toString());
+				expect(sent.object).to.deep.equal(object);
 				expect(readReply(wire[1])).to.deep.equal({
 					attempt: attempt.toString('hex'),
 					digest: digest.toString('hex'),
@@ -300,7 +304,7 @@ describe("The engine's checks of the terms (#2151 step 3a, test 2)", function ()
 	): Promise<ReturnType<typeof readReply> | undefined> {
 		const id = termsIdentity(terms, bytes);
 		const mark = p.link.inbox[0].length;
-		for (const raw of termsFrames(attemptOverride ?? id.attempt, id.bytes))
+		for (const raw of termsFrames(attemptOverride ?? id.attempt, id.object))
 			p.link.send(0, BEIGNET_CUSTOM_MESSAGE_TYPE, raw);
 		await p.settle();
 		const replies = p.link.inbox[0]

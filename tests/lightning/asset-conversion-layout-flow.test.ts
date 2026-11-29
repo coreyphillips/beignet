@@ -68,7 +68,9 @@ import {
 	updateRound,
 	type IConversionPair,
 	type ITermsOptions,
-	type IWireMessage
+	type IWireMessage,
+	readTerms,
+	sentTerms
 } from './helpers/conversion-managers';
 
 const PROPOSE = 'Asset conversion host could not propose';
@@ -286,8 +288,15 @@ describe('Asset conversion to the fence after layout_ack (#2151 step 3b, section
 				);
 
 				// The frames name the conversion's own attempt.
+				// The engine drew the nonce: the expected id takes it from the
+				// wire (attempt-nonce S1).
 				const terms = storeTerms(p.stores[I], p.id, { reference: REF });
-				const id = termsIdentity(terms, undefined, roleOf(p.stores[I], p.id));
+				const id = termsIdentity(
+					terms,
+					undefined,
+					roleOf(p.stores[I], p.id),
+					readTerms(wire.filter((m) => m.name === 'conversion_terms')).nonce
+				);
 				for (const m of wire.filter(isLayoutFrame))
 					expect(frameOf(m).attempt, m.name).to.deep.equal(id.attempt);
 				for (const side of [I, A]) {
@@ -870,7 +879,9 @@ describe('The observer while a layout step waits (#2151 step 3b, M2 and v2.1 ite
 		await p.settle();
 		await start.done;
 		const t = storeTerms(p.stores[0], p.id, { reference: REF });
-		const id = termsIdentity(t);
+		// The scripted acceptor answers the engine's attempt: its id takes
+		// the nonce from the wire (attempt-nonce S1).
+		const id = termsIdentity(t, undefined, 'opener', sentTerms(p, 0).nonce);
 		p.link.send(
 			1,
 			BEIGNET_CUSTOM_MESSAGE_TYPE,
@@ -1003,7 +1014,9 @@ describe('Received layout frames (#2151 step 3b, section 3 and v2.1 item 13)', f
 		await p.settle();
 		await start.done;
 		const t = storeTerms(p.stores[0], p.id, { reference: REF });
-		const id = termsIdentity(t);
+		// The scripted acceptor answers the engine's attempt: its id takes
+		// the nonce from the wire (attempt-nonce S1).
+		const id = termsIdentity(t, undefined, 'opener', sentTerms(p, 0).nonce);
 		p.link.send(
 			1,
 			BEIGNET_CUSTOM_MESSAGE_TYPE,
@@ -1202,7 +1215,7 @@ describe('Received layout frames (#2151 step 3b, section 3 and v2.1 item 13)', f
 		p.link.script(0);
 		const t = storeTerms(p.stores[0], p.id);
 		const id = termsIdentity(t);
-		sendAll(p, 0, termsFrames(id.attempt, id.bytes));
+		sendAll(p, 0, termsFrames(id.attempt, id.object));
 		await p.settle();
 		p.link.send(0, MessageType.STFU, stfu(p.channelId, true));
 		await p.settle();
@@ -1537,11 +1550,6 @@ describe('Routing of the layout frames (#2151 step 3b, section 2)', function () 
 		const seen = spy(p);
 		agreeOnTerms(p);
 		const terms = storeTerms(p.stores[0], p.id, { reference: REF });
-		const { attempt } = termsIdentity(
-			terms,
-			undefined,
-			roleOf(p.stores[0], p.id)
-		);
 		// Hold A's layout_ack, and its consent that follows it: I is laid-out
 		// when the other frames arrive.
 		p.link.hold(
@@ -1550,6 +1558,13 @@ describe('Routing of the layout frames (#2151 step 3b, section 2)', function () 
 				(m.name === 'asset_splice:4' || m.name === 'asset_splice_consent')
 		);
 		await run(p, 0);
+		// The engine drew the nonce: the id takes it from the wire (attempt-nonce S1).
+		const { attempt } = termsIdentity(
+			terms,
+			undefined,
+			roleOf(p.stores[0], p.id),
+			sentTerms(p, 0).nonce
+		);
 		expect(names(seen[0], attempt), 'I').to.deep.equal([]);
 		expect(names(seen[1], attempt), 'A').to.deep.equal([]);
 		// A consent frame (subtype 99) of another attempt (one naming the
@@ -1676,11 +1691,6 @@ describe('Copies of what the host is given and gives back (#2151 step 3b, v2.4 i
 		const p = await shared();
 		clean(p);
 		const terms = storeTerms(p.stores[0], p.id, { reference: REF });
-		const { attempt } = termsIdentity(
-			terms,
-			undefined,
-			roleOf(p.stores[0], p.id)
-		);
 		const mark = p.link.sent.length;
 		await startWith(p, () => {
 			for (const i of [0, 1] as const)
@@ -1689,6 +1699,13 @@ describe('Copies of what the host is given and gives back (#2151 step 3b, v2.4 i
 					return true;
 				};
 		});
+		// The engine drew the nonce: the id takes it from the wire (attempt-nonce S1).
+		const { attempt } = termsIdentity(
+			terms,
+			undefined,
+			roleOf(p.stores[0], p.id),
+			sentTerms(p, 0, mark).nonce
+		);
 		for (const i of [0, 1] as const) {
 			const later = p.hostLog.filter(
 				(c) => c.side === i && LATER.slice(1).includes(c.name)
@@ -1829,19 +1846,22 @@ describe('Frame order and late host answers (#2151 step 3b, sections 2 and 3)', 
 		};
 		try {
 			const terms = storeTerms(p.stores[0], p.id, { reference: REF });
-			const { attempt } = termsIdentity(
-				terms,
-				undefined,
-				roleOf(p.stores[0], p.id)
-			);
 			// I is laid-out with its agreement when the stranger's frame arrives;
 			// A's consent follows its layout_ack, so it is held with it.
+			const mark = p.link.sent.length;
 			p.link.hold(
 				(m) =>
 					m.from === 1 &&
 					(m.name === 'asset_splice:4' || m.name === 'asset_splice_consent')
 			);
 			await run(p, 0);
+			// The engine drew the nonce: the id takes it from the wire (attempt-nonce S1).
+			const { attempt } = termsIdentity(
+				terms,
+				undefined,
+				roleOf(p.stores[0], p.id),
+				sentTerms(p, 0, mark).nonce
+			);
 			expect(callsOf(p, 0, 'prepareConversion')).to.have.length(1);
 			const stranger = '02' + '5a'.repeat(32);
 			for (const raw of [
