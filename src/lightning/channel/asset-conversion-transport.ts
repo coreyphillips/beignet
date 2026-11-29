@@ -1707,7 +1707,7 @@ export class AssetConversionTransport {
 			a.bytes = Buffer.from(JSON.stringify(terms), 'utf8');
 			a.digest = assetConversionBytesDigest(a.bytes);
 			// One draw per start; a draw that throws ends the start here,
-			// before any host hears of the attempt.
+			// before verifyConversionTerms, so no host is told of its end.
 			a.nonce = this.drawNonce();
 			a.attempt = attemptId(
 				id,
