@@ -1055,6 +1055,8 @@ export class SqliteStorage implements IStorageBackend {
 				this.withdrawOpenConversionAttempts(reason),
 			conversionAttemptRows: (id) => this.conversionAttemptRows(id),
 			conversionAttemptOpen: (id) => this.conversionAttemptOpen(id),
+			conversionAttemptRecorded: (id, attempt) =>
+				this.conversionAttemptRecorded(id, attempt),
 			openConversionAttempt: (id) => this.openConversionAttempt(id),
 			conversionSigningAuthority: () => this.conversionSigningAuthority(),
 			currentLedgerCommitments: (id, height) => {
@@ -3948,6 +3950,29 @@ export class SqliteStorage implements IStorageBackend {
 	/** Whether the channel's last attempt record is open: its row count is odd (section 2.5). */
 	private conversionAttemptOpen(channelId: string): boolean {
 		return this.conversionAttemptRows(channelId) % 2 === 1;
+	}
+
+	/**
+	 * Whether any row of the scope, a record or a withdrawal, names `attempt`
+	 * (lowercase hex): the authenticated read the writers use, so a record
+	 * that landed only in the device journal counts. In generation 6 only;
+	 * no other generation runs a query (#2151, the attempt-id nonce).
+	 */
+	private conversionAttemptRecorded(
+		channelId: string,
+		attempt: string
+	): boolean {
+		if (
+			!this.supportsAssetConversion ||
+			typeof channelId !== 'string' ||
+			!/^[0-9a-f]{64}$/.test(channelId)
+		)
+			return false;
+		const { events } = this.readConversionAttempts(
+			this.finalJournal(),
+			channelId
+		);
+		return events.some((e) => e.attempt === attempt);
 	}
 
 	/** The open record and its sequence, or null: an authenticated read of the scope. */

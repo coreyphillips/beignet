@@ -158,6 +158,10 @@ const ACK_MISMATCH = 'Asset conversion splice_ack does not match its terms';
 /** A local close or a requested exit. */
 const CLOSED = 'Asset conversion ended by a close';
 const TOO_SOON = 'Asset conversion repeats a withdrawn attempt too soon';
+/** The peer's attempt id is named by the channel's conversion-attempt scope. */
+const REPEATED = 'Asset conversion attempt id was already used on this channel';
+/** That scope does not read: a fixed text, so no storage text reaches the peer. */
+const RECORDS_UNREAD = 'Asset conversion attempt records cannot be read';
 const PROPOSE = 'Asset conversion host could not propose';
 const DESCRIBE = ASSET_CONVERSION_LAYOUT_TEXTS.describe;
 const PREPARE = 'Asset conversion host could not prepare the layout';
@@ -710,6 +714,12 @@ export class AssetConversionTransport {
 	private readonly firstUse = new Set<string>();
 	/** Our tx_abort for a candidate not funded here, by channel, for this connection (section 11.2): its one echo is dropped. */
 	private readonly unknownSent = new Map<string, { peer: string }>();
+	/**
+	 * Channels whose conversion-attempt scope did not read for the recorded-id
+	 * check, with their peer: reported once per channel per connection, so a
+	 * burst of terms makes one report (#2151, the attempt-id nonce).
+	 */
+	private readonly unreadReported = new Map<string, { peer: string }>();
 	/** Tells of `abandonConversion` the host has not answered, by channel and attempt id, with their count. */
 	private readonly pendingTells = new Map<string, number>();
 	/** Attempts told in this start, by channel and attempt id (section 12). */
@@ -2077,6 +2087,8 @@ export class AssetConversionTransport {
 						false;
 		for (const [id, u] of [...this.unknownSent])
 			if (u.peer === peer) this.unknownSent.delete(id);
+		for (const [id, u] of [...this.unreadReported])
+			if (u.peer === peer) this.unreadReported.delete(id);
 		for (const [id, r] of [...this.reconnects])
 			if (r.peer === peer) this.reconnects.delete(id);
 	}
@@ -2253,6 +2265,9 @@ export class AssetConversionTransport {
 				).equals(a.attempt!)
 			)
 				throw new Error(T.invalid);
+			// An id the channel's scope names is refused before the host hears
+			// of it again.
+			if (this.attemptRecorded(a)) throw new Error(REPEATED);
 			// The peer's terms wait, as a start does, while the host has not
 			// answered the abandon of an earlier attempt with this id.
 			if (this.pendingTells.has(withdrawnKey(a.id, a.attempt!)))
@@ -2286,6 +2301,29 @@ export class AssetConversionTransport {
 		a.held = true;
 		this.armDeadline(a);
 		this.sendReply(a.peer, a.attempt!, a.digest!);
+	}
+
+	/**
+	 * Whether any row of the channel's conversion-attempt scope names the
+	 * peer's attempt id (#2151, the attempt-id nonce). Fails closed: with no
+	 * readers, or when the read throws, it throws RECORDS_UNREAD, and a read's
+	 * error is reported once per channel per connection.
+	 */
+	private attemptRecorded(a: IAttempt): boolean {
+		const records = this.records;
+		if (!records) throw new Error(RECORDS_UNREAD);
+		try {
+			return records.conversionAttemptRecorded(
+				a.id,
+				a.attempt!.toString('hex')
+			);
+		} catch (error) {
+			if (!this.unreadReported.has(a.id)) {
+				this.unreadReported.set(a.id, { peer: a.peer });
+				this.deps.report(a.id, message(error));
+			}
+			throw new Error(RECORDS_UNREAD);
+		}
 	}
 
 	// ---- Events ----
