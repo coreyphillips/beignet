@@ -11,6 +11,7 @@ import { CompositeSpliceEngine } from '../../src/lightning/node/composite-splice
 import { scratch } from './helpers/channel-type-pairs';
 import { attemptEvents } from './helpers/conversion-attempts';
 import {
+	broadcastsOf,
 	eventOf,
 	FUNDING_REUSED,
 	fundingPair,
@@ -418,6 +419,31 @@ describe('Asset conversion adoption 2 (#2151 Step 5a, sections 2.6, 4.3 to 4.5 a
 				await settleLong(r.p);
 				expect(reportsOf(r, i, LOCK_TEXTS.leftChain)).to.deep.equal([]);
 				expect(lockKinds(r, i)).to.deep.equal(rows);
+			});
+
+			it('B9. a funded candidate is rebroadcast at each start until its confirmation, and nothing after it (6.3)', async () => {
+				const r = await lockRun(s, kind);
+				const count = (): number[] =>
+					[0, 1].map((j) => broadcastsOf(r.p, j as 0 | 1, r.cand).length);
+				// A start: the manager is built again and the node's startup
+				// actions run (restoreFinalOpeningBroadcasts), as R4 does.
+				const start = async (): Promise<void> => {
+					for (const j of [0, 1] as const) {
+						await r.p.restart(j);
+						r.p.managers[j].restoreFinalOpeningBroadcasts();
+					}
+					await settleLong(r.p);
+				};
+				let before = count();
+				await start();
+				expect(
+					count().some((n, j) => n > before[j]),
+					'rebroadcast before the confirmation (as at 1b3bde84)'
+				).to.equal(true);
+				await adoptBoth(r);
+				before = count();
+				await start();
+				expect(count(), 'nothing after the confirmation').to.deep.equal(before);
 			});
 		});
 	}

@@ -52,6 +52,7 @@ import {
 	type Scratch
 } from './channel-type-pairs';
 import type { FinalGeneration } from './final-generation';
+import { setOpeningDepth } from './final-opening';
 import { fundReadyPair, type IReadyPairTerms } from './final-update-pair';
 import {
 	conversionTerms,
@@ -887,6 +888,11 @@ export interface IPairOptions {
 	config?: [Record<string, unknown>?, Record<string, unknown>?];
 	/** Stop before funding depth (an unconfirmed funding). */
 	skipDepth?: boolean;
+	/**
+	 * #2151 Step 5a (v2.2 item 1): the opening's minimum depth (default 3),
+	 * on both sides of a fresh pair.
+	 */
+	openingDepth?: number;
 	/** false: never call handlePeerReconnected (the link stays silent). */
 	connect?: boolean;
 	/**
@@ -1131,44 +1137,50 @@ export async function conversionPair(
 	let reopenStore: ((i: number) => SqliteStorage) | undefined;
 	if (options.extraChannel && (kind !== 'plain' || options.existing))
 		throw new Error('Only a fresh plain pair takes an extra channel');
-	if (options.existing) {
-		({ id, stores, roots, nodeIds } = options.existing);
-	} else if (kind === 'plain') {
-		if (generations[0] !== generations[1])
-			throw new Error('A plain pair has one generation on both sides');
-		const p = plainTypePair(
-			s,
-			options.rounds ?? 0,
-			generations[0],
-			options.terms ?? FIT_TERMS
-		);
-		id = p.id;
-		stores = p.stores;
-		roots = p.sides.map((side) => side.root);
-		nodeIds = [p.sides[0].binding.nodeId, p.sides[1].binding.nodeId];
-		reopenStore = (i): SqliteStorage => p.restart(i);
-		if (options.extraChannel) {
-			const twins = p.sides.map((side) =>
-				boundParticipant(side.root, 2, side.binding)
-			);
-			extraId = fundReadyPair(
-				stores[0],
-				stores[1],
-				twins[0],
-				twins[1],
+	// #2151 Step 5a (v2.2 item 1): the opening's depth, for this build only.
+	const undoDepth = setOpeningDepth(options.openingDepth);
+	try {
+		if (options.existing) {
+			({ id, stores, roots, nodeIds } = options.existing);
+		} else if (kind === 'plain') {
+			if (generations[0] !== generations[1])
+				throw new Error('A plain pair has one generation on both sides');
+			const p = plainTypePair(
+				s,
+				options.rounds ?? 0,
+				generations[0],
 				options.terms ?? FIT_TERMS
 			);
+			id = p.id;
+			stores = p.stores;
+			roots = p.sides.map((side) => side.root);
+			nodeIds = [p.sides[0].binding.nodeId, p.sides[1].binding.nodeId];
+			reopenStore = (i): SqliteStorage => p.restart(i);
+			if (options.extraChannel) {
+				const twins = p.sides.map((side) =>
+					boundParticipant(side.root, 2, side.binding)
+				);
+				extraId = fundReadyPair(
+					stores[0],
+					stores[1],
+					twins[0],
+					twins[1],
+					options.terms ?? FIT_TERMS
+				);
+			}
+		} else {
+			const g = generations[0];
+			if (g !== generations[1] || (g !== 4 && g !== 5 && g !== 6))
+				throw new Error('An asset pair has one generation of 4 to 6');
+			const p = await assetTypePair(s, options.rounds ?? 0, g);
+			id = p.id;
+			stores = p.devices.map((d) => d.store);
+			roots = p.devices.map((d) => d.root);
+			nodeIds = [p.bindings[0].nodeId, p.bindings[1].nodeId];
+			reopenStore = (i): SqliteStorage => p.restart(i);
 		}
-	} else {
-		const g = generations[0];
-		if (g !== generations[1] || (g !== 4 && g !== 5 && g !== 6))
-			throw new Error('An asset pair has one generation of 4 to 6');
-		const p = await assetTypePair(s, options.rounds ?? 0, g);
-		id = p.id;
-		stores = p.devices.map((d) => d.store);
-		roots = p.devices.map((d) => d.root);
-		nodeIds = [p.bindings[0].nodeId, p.bindings[1].nodeId];
-		reopenStore = (i): SqliteStorage => p.restart(i);
+	} finally {
+		undoDepth();
 	}
 	const channelId = Buffer.from(id, 'hex');
 	const hostLog: IConversionHostCall[] = [];

@@ -10,8 +10,11 @@ import { Transaction } from 'bitcoinjs-lib';
 import { decodeCommitmentSignedMessage } from '../../src/lightning/message/channel-commitment';
 import { decodeTxCompleteMessage } from '../../src/lightning/message/interactive-tx';
 import { verifyConversionRelease } from '../../src/lightning/storage/final-conversion-funding';
+import { hasFinalBranchRows } from '../../src/lightning/chain/final-spend-branch';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
+import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { scratch } from './helpers/channel-type-pairs';
-import { typed } from './helpers/channel-type-record';
+import { deviceAuthority, typed } from './helpers/channel-type-record';
 import {
 	eventOf,
 	fundingPair,
@@ -22,7 +25,7 @@ import {
 	releaseOf,
 	startFunding
 } from './helpers/conversion-funding';
-import { journalOf } from './helpers/conversion-signing';
+import { conversionRowCount, journalOf } from './helpers/conversion-signing';
 import {
 	adopted,
 	attemptState,
@@ -51,6 +54,10 @@ import {
 } from './helpers/conversion-lock';
 
 type Json = Record<string, unknown>;
+const PENDING_RESTORE =
+	'Restore of a channel with a pending type conversion is not supported yet';
+const RECORDED_RESTORE =
+	'Restore of a channel with a recorded type change is not supported yet';
 const other = (i: 0 | 1): 0 | 1 => (1 - i) as 0 | 1;
 
 /** The retained exits on side i. */
@@ -526,6 +533,56 @@ describe('Asset conversion adoption 1 (#2151 Step 5a, sections 1, 2.2, 2.7, 3 an
 				await startFunding(p, 0);
 				expect(thrown).to.deep.equal([LOCK_BASE_TEXTS.invalidExits]);
 				expect(kindsOf(p, G)).to.not.include('conversion-released');
+			});
+
+			it('A7. the readers that count rows or read kinds keep their answers with the new kinds: finalBranchRows counts the new rows, the claim fast path sees them, and refuseRecordedRepair still refuses (2.2, N3)', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				const store = r.p.stores[i];
+				const rows = (): number =>
+					finalBranchReaders(store)!.finalBranchRows(r.p.id);
+				const refusal = (): string => {
+					const keyed = store as unknown as {
+						db: unknown;
+						encryptionKey?: Buffer;
+						walletIdentity?: string;
+					};
+					return outcome(() =>
+						(
+							SqliteStorage as unknown as {
+								refuseRecordedRepair(...a: unknown[]): void;
+							}
+						).refuseRecordedRepair(
+							keyed.db,
+							deviceAuthority(store),
+							r.p.id,
+							keyed.encryptionKey,
+							keyed.walletIdentity
+						)
+					);
+				};
+				const base = [rows(), conversionRowCount(store, r.p.id)];
+				expect(refusal(), 'released').to.equal('throws: ' + PENDING_RESTORE);
+				// The peer's lock: a conversion-lock row, no record yet.
+				expect(await lockSide(r, r.K)).to.equal('ok');
+				expect(
+					eventOf(store, r.p.id, 'conversion-lock'),
+					'a lock row'
+				).to.not.equal(undefined);
+				expect(rows() - base[0], 'counted').to.equal(
+					conversionRowCount(store, r.p.id) - base[1]
+				);
+				expect(hasFinalBranchRows(store, r.p.id)).to.equal(true);
+				expect(refusal(), 'with a lock row').to.equal(
+					'throws: ' + PENDING_RESTORE
+				);
+				// Adopted and confirmed.
+				expect(await lockSide(r, i)).to.equal('ok');
+				expect(confirmedRows(r, i)).to.have.length(1);
+				expect(refusal(), 'with the record').to.equal(
+					'throws: ' + RECORDED_RESTORE
+				);
+				expect(hasFinalBranchRows(store, r.p.id)).to.equal(true);
 			});
 		});
 	}

@@ -7,6 +7,7 @@
  * pairs.
  */
 import { expect } from 'chai';
+import { Transaction } from 'bitcoinjs-lib';
 import { decodeChannelReestablishMessage } from '../../src/lightning/message/channel-reestablish';
 import { scratch } from './helpers/channel-type-pairs';
 import { MessageType } from './helpers/conversion-funding';
@@ -206,6 +207,36 @@ describe('Asset conversion lock reestablish (#2151 Step 5a, section 7)', functio
 				}
 				expect(adopted(r, K)).to.equal(false);
 				expect(lockKinds(r, r.G)).to.deep.equal(['peer']);
+			});
+
+			it('E6. after the confirmation a reconnect sends no tx_signatures replay, no tx_abort for the candidate and no rebroadcast: the replay stopped with the entry (7)', async () => {
+				const r = await lockRun(s, kind);
+				await lockSide(r, r.G);
+				await lockSide(r, r.K);
+				await settleLong(r.p);
+				for (const i of [0, 1] as const)
+					expect(confirmedRows(r, i), 'confirmed at ' + i).to.have.length(1);
+				const mark = r.p.link.sent.length;
+				const broadcasts = [r.p.broadcasts[0].length, r.p.broadcasts[1].length];
+				await tlv5(r);
+				expect(
+					r.p.link.sent
+						.slice(mark)
+						.filter(
+							(m) =>
+								m.type === MessageType.TX_SIGNATURES ||
+								m.type === MessageType.TX_ABORT
+						)
+						.map((m) => m.from + ':' + m.name),
+					'no replay'
+				).to.deep.equal([]);
+				for (const i of [0, 1] as const)
+					expect(
+						r.p.broadcasts[i]
+							.slice(broadcasts[i])
+							.filter((b) => Transaction.fromBuffer(b).getId() === r.cand),
+						'no rebroadcast at ' + i
+					).to.deep.equal([]);
 			});
 		});
 	}

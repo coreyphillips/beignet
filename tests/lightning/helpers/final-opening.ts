@@ -31,6 +31,20 @@ export function inputTransaction(id: number, value: number): Transaction {
 	return tx;
 }
 
+/**
+ * #2151 Step 5a (contract v2.2 item 1): the opening's minimum depth, 3
+ * unless a pair builder sets another for its build with `setOpeningDepth`.
+ */
+let openingDepth = 3;
+/** Set the depth `opening()` gives its candidates; returns the undo. */
+export function setOpeningDepth(depth?: number): () => void {
+	const before = openingDepth;
+	if (depth !== undefined) openingDepth = depth;
+	return (): void => {
+		openingDepth = before;
+	};
+}
+
 export function opening(zeroAcceptor = false): Candidate {
 	const fundingTx = new Transaction();
 	fundingTx.version = 2;
@@ -51,7 +65,7 @@ export function opening(zeroAcceptor = false): Candidate {
 		outputSerialIds: ['2'],
 		isInitiator: !zeroAcceptor,
 		fundingFeeratePerKw: 253,
-		minimumDepth: 3,
+		minimumDepth: openingDepth,
 		localContributionSats: zeroAcceptor ? 0 : 90_000,
 		remoteContributionSats: zeroAcceptor ? 140_000 : 50_000,
 		inputs: prevTxs.map((tx, index) => ({

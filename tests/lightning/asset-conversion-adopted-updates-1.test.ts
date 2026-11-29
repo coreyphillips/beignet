@@ -1,13 +1,16 @@
 /**
- * #2151 Step 5a, contract sections 4.1, 4.6 and 5 to 6.1 (with amendment
- * v2.1 items 1 to 3 and 7 to 10): quiet from the record to the
+ * #2151 Step 5a, contract sections 4.1, 4.6, 5.1 and 5.2 (with amendment
+ * v2.1 items 1, 2, 4 and 7 to 10): quiet from the record to the
  * confirmation, the peer's messages parked in one turn and replayed at the
- * confirmation, payments both ways in the new type, a force close in the
- * window and after it, the listing, the depth, a restart after adoption
- * and a repeated splice_locked. Each case runs on both pairs.
+ * confirmation, the parked and refused kinds and the 17th message, a peer
+ * write that throws and a lasting refusal, payments both ways in the new
+ * type, and a force close in the window. Each case runs on both pairs.
+ * The cases after the confirmation are in
+ * asset-conversion-adopted-updates-2.test.ts.
  */
 import { createHash } from 'crypto';
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import { decodeChannelReestablishMessage } from '../../src/lightning/message/channel-reestablish';
 import { scratch } from './helpers/channel-type-pairs';
@@ -16,23 +19,18 @@ import {
 	BeignetCustomSubtype,
 	encodeCustomMessage
 } from '../../src/lightning/message/custom';
-import {
-	eventOf,
-	FUNDING_TEXTS as F,
-	MessageType
-} from './helpers/conversion-funding';
+import { FUNDING_TEXTS as F, MessageType } from './helpers/conversion-funding';
 import {
 	never,
 	PAIR_HEIGHT,
 	type IWireMessage
 } from './helpers/conversion-managers';
 import {
+	candidateConfirmed,
 	candidateOutpoint,
-	candidateTx,
 	closeOf,
 	exitOn,
 	forceExit,
-	hasDepth,
 	spent
 } from './helpers/conversion-two-exits';
 import { ChannelState } from '../../src/lightning/channel/types';
@@ -167,10 +165,11 @@ const STILL_REFUSED = [
 	'tx_ack_rbf'
 ] as const;
 
-describe('Asset conversion adopted updates (#2151 Step 5a, sections 4.1, 4.6 and 5 to 6.1)', function () {
+describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 5.1 and 5.2)', function () {
 	this.timeout(180000);
-	const s = scratch('conversion-adopted-updates-');
+	const s = scratch('conversion-adopted-updates-1-');
 	after(() => s.release());
+	afterEach(() => sinon.restore());
 
 	for (const kind of PAIRS) {
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
@@ -383,144 +382,73 @@ describe('Asset conversion adopted updates (#2151 Step 5a, sections 4.1, 4.6 and
 				).to.equal(verifies);
 			});
 
-			it('U6 (5.3). a force close on the record funding after the confirmation is a close at the peer, and no update starts after it', async () => {
+			it('U11. a peer write that throws clears parking: the message after it in the turn is refused as before the lock (a warning, then a disconnect), and the throw is reported once (v2.1 item 1)', async () => {
 				const r = await lockRun(s, kind);
-				await adoptBoth(r);
-				const exit = forceExit(r, r.G);
-				expect(exit).to.deep.equal({ ok: true, branch: 'candidate' });
-				const tx = Transaction.fromBuffer(exitOn(r, r.G, r.cand));
-				spent(r, r.K, tx, r.chain.tipHeight, candidateOutpoint(r));
-				expect(closeOf(r.p.managers[r.K], r.p.id)?.state).to.equal(
-					ChannelState.FORCE_CLOSED
-				);
-				expect(
-					updateHeightOf(r, r.K),
-					'no asset update after the close'
-				).to.equal(undefined);
-				expect(await pay(r, r.K)).to.not.equal(undefined);
-			});
-
-			it("U7. the listing after adoption names the record's funding txid and capacity, with the new type's balances, at both sides (5.4)", async () => {
-				const r = await lockRun(s, kind);
-				const before = r.p.managers[r.G].finalOpeningInfo(r.p.channelId)[0];
-				expect(before.fundingTxid, 'the parent before').to.equal(r.parent);
-				await adoptBoth(r);
-				const value = BigInt(candidateTx(r).outs[r.candIndex].value);
-				for (const i of [0, 1] as const) {
-					const info = r.p.managers[i].finalOpeningInfo(r.p.channelId)[0];
-					const recovery = (
-						eventOf(r.p.stores[i], r.p.id, 'conversion-exits') as unknown as {
-							candidate: {
-								localRecovery: {
-									localBalanceMsat: string;
-									remoteBalanceMsat: string;
-								};
-							};
-						}
-					).candidate.localRecovery;
-					expect(
-						{
-							fundingTxid: info.fundingTxid,
-							fundingSatoshis: info.fundingSatoshis,
-							localBalanceMsat: info.localBalanceMsat,
-							remoteBalanceMsat: info.remoteBalanceMsat
-						},
-						'side ' + i
-					).to.deep.equal({
-						fundingTxid: r.cand,
-						fundingSatoshis: value,
-						localBalanceMsat: BigInt(recovery.localBalanceMsat),
-						remoteBalanceMsat: BigInt(recovery.remoteBalanceMsat)
-					});
-				}
-			});
-
-			it("U8. the depth goes from the parent's hold to the record's with no false between, and holds by the lock depth rule after a restart (5.5, v2.1 item 3)", async () => {
-				const r = await lockRun(s, kind);
-				const i = r.K;
-				const confirm = deferred();
-				r.p.hosts[i].lockConfirm = (): Promise<void> => confirm.promise;
-				const samples: boolean[] = [hasDepth(r, i)];
-				await lockSide(r, r.G);
-				samples.push(hasDepth(r, i));
-				await lockSide(r, i);
-				expect(adopted(r, i)).to.equal(true);
-				samples.push(hasDepth(r, i));
-				confirm.resolve();
-				await settleLong(r.p);
-				expect(confirmedRows(r, i)).to.have.length(1);
-				samples.push(hasDepth(r, i));
-				expect(
-					samples,
-					'before, at the lock, at the record, confirmed'
-				).to.deep.equal([true, true, true, true]);
-				await r.p.restart(i);
-				await settleLong(r.p);
-				r.p.managers[i].forgetFinalFundingConfirmation(r.p.channelId);
-				r.p.managers[i].handleNewBlock(r.chain.tipHeight);
-				r.p.managers[i].observeFinalFunding(r.p.id, r.cand, r.height, false);
-				await settleLong(r.p);
-				expect(
-					hasDepth(r, i),
-					'by the lock depth rule after a restart'
-				).to.equal(true);
-			});
-
-			it("U9. a restart after adoption watches the record's funding once, takes updates and pays (6.1)", async () => {
-				const r = await lockRun(s, kind);
-				await adoptBoth(r);
-				const parentDepth = r.p.watches[r.G].find((w) => w.txid === r.parent)
-					?.depth;
-				const marks = [r.p.watches[0].length, r.p.watches[1].length];
-				for (const i of [0, 1] as const) await r.p.restart(i);
-				await settleLong(r.p);
-				for (const i of [0, 1] as const) {
-					const watched = r.p.watches[i]
-						.slice(marks[i])
-						.filter((w) => w.txid === r.cand);
-					expect(
-						watched.map((w) => [w.outputIndex, w.depth]),
-						'one watch of the record funding at ' + i
-					).to.deep.equal([[r.candIndex, parentDepth]]);
-					r.p.managers[i].handleNewBlock(r.chain.tipHeight);
-					r.p.managers[i].observeFinalFunding(r.p.id, r.cand, r.height, false);
-					r.p.managers[i].handleFundingConfirmed(
-						r.p.channelId,
-						r.cand as never
-					);
-				}
-				await settleLong(r.p);
-				for (const i of [0, 1] as const)
-					expect(
-						NEW_TYPE[kind] === 'asset'
-							? updateHeightOf(r, i) !== undefined
-							: updatesReadyOf(r, i),
-						'ready after the restart at ' + i
-					).to.equal(true);
-				const before = htlcCount(r, r.K);
-				expect(await pay(r, r.G)).to.equal(undefined);
-				await settleLong(r.p);
-				expect(htlcCount(r, r.K)).to.equal(before + 1);
-			});
-
-			it('U10. a repeated splice_locked naming the record funding after the confirmation is dropped silently (2.5)', async () => {
-				const r = await lockRun(s, kind);
-				await adoptBoth(r);
-				const rows = lockKinds(r, r.G);
+				const A = r.G;
+				const store = r.p.stores[A] as unknown as Record<string, unknown>;
+				const original = store.recordFinalConversionLock as
+					| ((...a: unknown[]) => unknown)
+					| undefined;
+				store.recordFinalConversionLock = function (
+					this: unknown,
+					...a: unknown[]
+				): unknown {
+					if ((a[2] as { kind?: string } | undefined)?.kind === 'peer')
+						throw new Error('peer write failed');
+					return original?.apply(this, a);
+				};
+				const [type, payload] = junk(r).update_fee;
 				const mark = r.p.link.sent.length;
-				const recycled = r.p.recycled[r.G].length;
-				const raw = spliceLockedFor(r, r.cand);
-				deliverNow(r, r.G, [
-					{ type: MessageType.SPLICE_LOCKED, payload: raw },
-					{ type: MessageType.SPLICE_LOCKED, payload: raw }
+				const recycled = r.p.recycled[A].length;
+				deliverNow(r, A, [
+					{
+						type: MessageType.SPLICE_LOCKED,
+						payload: spliceLockedFor(r, r.cand)
+					},
+					{ type, payload }
 				]);
 				await settleLong(r.p);
-				expect(warnings(r, r.G, mark)).to.deep.equal([]);
-				expect(r.p.recycled[r.G].length).to.equal(recycled);
-				expect(lockKinds(r, r.G)).to.deep.equal(rows);
+				expect(lockKinds(r, A), 'no peer event').to.deep.equal([]);
+				expect(warnings(r, A, mark), 'refused once').to.deep.equal([
+					F.releasedUpdate
+				]);
+				expect(r.p.recycled[A].length, 'one disconnect').to.equal(recycled + 1);
 				expect(
-					r.p.errors[r.G].filter((e) => e.includes('splice'))
-				).to.deep.equal([]);
+					r.p.errors[A].filter((e) => e.includes('peer write failed')),
+					'reported once'
+				).to.have.length(1);
+			});
+
+			it("U12. an append still refused after the peer's lock is a fault: reported once, the peer's messages refused as before the lock, and force close available (v2.1 item 4)", async () => {
+				const r = await lockRun(s, kind);
+				const A = r.G;
+				(
+					r.p.stores[A] as unknown as Record<string, unknown>
+				).appendFinalChannelType = (): never => {
+					throw new Error('refused for good');
+				};
+				expect(await lockSide(r, r.K)).to.equal('ok');
+				expect(lockKinds(r, A), "the peer's lock").to.deep.equal(['peer']);
+				await lockSide(r, A);
+				await lockSide(r, A);
+				expect(adopted(r, A)).to.equal(false);
+				expect(lockKinds(r, A)).to.deep.equal(['peer', 'local']);
+				expect(reportsOf(r, A, LOCK_TEXTS.adoptionRefused)).to.deep.equal([
+					LOCK_TEXTS.adoptionRefused + 'refused for good'
+				]);
+				const [type, payload] = junk(r).update_fee;
+				const mark = r.p.link.sent.length;
+				deliverNow(r, A, [{ type, payload }]);
+				await settleLong(r.p);
+				expect(
+					warnings(r, A, mark),
+					'refused as before the lock'
+				).to.deep.equal([F.releasedUpdate]);
+				await r.p.reconnect();
+				candidateConfirmed(r, A, r.height);
+				expect(forceExit(r, A).ok, 'force close stays available').to.equal(
+					true
+				);
 			});
 		});
 	}
