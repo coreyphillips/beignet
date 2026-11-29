@@ -1507,16 +1507,20 @@ export class AssetConversionTransport {
 	 * The channel's released candidate as the exit readers see it (#2151
 	 * Step 4c2): the candidate's txid, empty when the scope did not read, and
 	 * its funding, parent and shared input outputs. Runs the first-use read
-	 * (8.4). Never throws: a first-use read that throws reads as an entry
-	 * whose scope did not read, so the exit readers fail closed (diff
-	 * review N4).
+	 * (8.4). A read that throws gives none, so the chain callbacks keep the
+	 * base's ways on a channel that never converted; with `strict` the
+	 * throw goes to the caller, which is how the force close refuses it.
 	 */
-	releasedExit(id: string): IReleasedConversionExit | undefined {
+	releasedExit(
+		id: string,
+		strict = false
+	): IReleasedConversionExit | undefined {
 		let e: IReleased | undefined;
 		try {
 			e = this.releasedFor(id);
-		} catch {
-			return { candidate: '' };
+		} catch (error) {
+			if (strict) throw error;
+			return undefined;
 		}
 		if (!e) return undefined;
 		const view: IReleasedConversionExit = { candidate: e.candidate };
@@ -1586,7 +1590,13 @@ export class AssetConversionTransport {
 				});
 			return true;
 		} catch {
-			return false;
+			// A read that throws is a scope that does not read: the signer's
+			// claim still names the candidate (8.4, the Invariant).
+			try {
+				return this.claimedCandidate(id, tx.getId());
+			} catch {
+				return false;
+			}
 		}
 	}
 

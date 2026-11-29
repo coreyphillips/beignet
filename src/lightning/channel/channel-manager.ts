@@ -11046,10 +11046,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * #2151 Step 4c2, 4.2: from a conversion's broadcast to its adoption the
 	 * channel keeps its parent's depth while the candidate is observed and
-	 * no confirmed close is set, and no close at all while the candidate is
-	 * only in the mempool; a confirmed candidate keeps it over a mempool-only
-	 * close of the parent, which the two cannot both confirm. It never
-	 * clears a close.
+	 * no close is set, or while the only close is a mempool-only close of
+	 * the parent and the candidate is at a height or at depth (the two
+	 * cannot both confirm). Any other close ends it. It never clears a
+	 * close.
 	 */
 	private releasedDepthHeld(id: string): boolean {
 		const e = this.releasedConversion(id);
@@ -11084,17 +11084,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * Step 4c2, 2.1): the exit on the funding an observed close spends, else
 	 * on the observed branch (1.3), else the exit already recorded, or the
 	 * text that refuses it (2.3). Undefined when the channel has no released
-	 * conversion, so the caller keeps its own path. Never throws.
+	 * conversion, so the caller keeps its own path. A released entry read
+	 * that throws refuses the close with its own text, requesting nothing.
+	 * Never throws.
 	 */
 	private conversionForceExit(
 		id: string
 	): { exit: Buffer } | { error: string } | undefined {
 		const storage = this.config.finalOpening?.storage;
-		const e = storage && this.releasedConversion(id);
-		if (!storage || !e) return undefined;
+		const conversion = this.assetConversion;
+		if (!storage || !conversion) return undefined;
 		const F = ASSET_CONVERSION_FUNDING_TEXTS;
-		if (!e.candidate) return { error: F.unreadableClose };
 		try {
+			const e = conversion.releasedExit(id, true);
+			if (!e) return undefined;
+			if (!e.candidate) return { error: F.unreadableClose };
 			// A superseded close names no branch: the candidate's is observed.
 			const spent =
 				(!this.parentCloseSuperseded(id, e) &&
