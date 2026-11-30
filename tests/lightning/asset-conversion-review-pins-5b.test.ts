@@ -13,7 +13,11 @@
  * check (v1.1 item 7), the fulfil bound to an HTLC we offered (v1.2 item
  * 2), the lineage test's row count ahead of any record read (v1.1 item
  * 4), the record marker's own containment at the confirmation (section
- * 7), and a row count that throws leaving the hold off (6.4).
+ * 7), and a row count that throws leaving the hold off (6.4). The diff
+ * review's D5 adds P16 to P20: the store's own aborted flag on a planted
+ * aborted candidate, a reconciled entry that never retires, the inclusion
+ * window's exact bound, the cooperative close refused on a held asset
+ * record, and the store's fail-closed hold read for an asset record.
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -26,7 +30,14 @@ import {
 } from '../../src/lightning/chain/chain-watcher';
 import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
-import { scratch } from './helpers/channel-type-pairs';
+import { MessageType as M } from '../../src/lightning/message/types';
+import { plainTypePair, scratch } from './helpers/channel-type-pairs';
+import {
+	buildConversion,
+	openingParent,
+	typed
+} from './helpers/channel-type-record';
+import { plainWire } from './helpers/final-plain-wire';
 import {
 	eventOf,
 	fundingPair,
@@ -39,6 +50,7 @@ import {
 import { conversionPair, never } from './helpers/conversion-managers';
 import {
 	candidateTx,
+	plantR5,
 	SCRIPT,
 	TwoExitBackend
 } from './helpers/conversion-two-exits';
@@ -46,6 +58,7 @@ import {
 	adoptBoth,
 	adopted,
 	anyLockedSent,
+	hasConversionLock,
 	callsOf,
 	confirmedRows,
 	deferred,
@@ -334,6 +347,47 @@ describe('Asset conversion review pins (#2151 Step 5b)', function () {
 				]);
 				expect(r.p.recycled[i].length, 'one disconnect').to.equal(recycled + 1);
 			});
+
+			it('P17 (diff review D5, deviation 5). a reconciled entry never retires: past the inclusion window it stays, at runtime and at a start', async () => {
+				const r = await lockRun(s, kind);
+				await adoptBoth(r);
+				const i = r.K;
+				remine(r);
+				expect(await lockSide(r, i)).to.equal('ok');
+				expect(lockKinds(r, i).at(-1)).to.equal('reconcile');
+				const far = r.height + 2020;
+				r.chain.extend(far);
+				expect(await lockSide(r, i, { tip: far })).to.equal('ok');
+				expect(
+					hasConversionLock(r.p.managers[i], r.p.id, r.cand),
+					'kept at runtime'
+				).to.equal(true);
+				await r.p.restart(i);
+				r.p.managers[i].handleNewBlock(far);
+				r.p.managers[i].restoreFinalOpeningBroadcasts();
+				expect(
+					hasConversionLock(r.p.managers[i], r.p.id, r.cand),
+					'registered at a start'
+				).to.equal(true);
+			});
+
+			it('P18 (diff review D5, deviation 4). a confirmed entry keeps its check at depth 2,016 and retires at 2,017', async () => {
+				const r = await lockRun(s, kind);
+				await adoptBoth(r);
+				const i = r.G;
+				const at2016 = r.height + 2015;
+				r.chain.extend(at2016 + 1);
+				expect(await lockSide(r, i, { tip: at2016 })).to.equal('ok');
+				expect(
+					hasConversionLock(r.p.managers[i], r.p.id, r.cand),
+					'depth 2,016 keeps it'
+				).to.equal(true);
+				expect(await lockSide(r, i, { tip: at2016 + 1 })).to.equal('ok');
+				expect(
+					hasConversionLock(r.p.managers[i], r.p.id, r.cand),
+					'depth 2,017 retires it'
+				).to.equal(false);
+			});
 		});
 
 	it('P2. a start watches no aborted plain splice candidate of a recorded channel, and watches the others it lists (v1.1 item 5)', async () => {
@@ -482,6 +536,113 @@ describe('Asset conversion review pins (#2151 Step 5b)', function () {
 			p.managers[0].initiateShutdown(p.channelId, SCRIPT).error ?? '',
 			'not the hold'
 		).to.not.equal(CONVERSION_LOCK_TEXTS.leftChain);
+	});
+
+	it("P16 (diff review D5). the store's own aborted flag: a plain splice candidate aborted in the splice journal is not watched at a start, the record funding is", async () => {
+		// The aborted candidate is planted on side 0's journal: side 1 sends
+		// its tx_signatures first, so only side 0 can still abort the
+		// candidate, and a record needs no pending splice attempt, so it is
+		// written on side 0 alone.
+		const pair = plainTypePair(s, 0);
+		const { id, devices, stores, sides } = pair;
+		const wire = plainWire(stores, sides, id);
+		await wire.drain();
+		const out = bitcoin.payments.p2wpkh({
+			pubkey: sides[0].keys.channelBasepoints.fundingPubkey
+		}).output!;
+		wire.splices[0].start(id, {
+			localDelta: '-10500',
+			feeBudget: '500',
+			feerate: 253,
+			locktime: 0,
+			inputs: [],
+			outputs: [{ value: '10000', script: out.toString('hex') }]
+		});
+		const tick = (): Promise<void> =>
+			new Promise<void>((done) => setImmediate(done));
+		for (let n = 0; n < 200; n++) {
+			await tick();
+			if (wire.messages.some((m) => m.type === M.TX_SIGNATURES)) break;
+			const packet = wire.messages.shift();
+			if (!packet) {
+				await tick();
+				if (!wire.messages.length) break;
+				continue;
+			}
+			wire.sockets[1 - packet.from].queue(
+				sides[packet.from].binding.nodeId,
+				id,
+				packet
+			);
+			await tick();
+		}
+		const next = wire.messages.findIndex((m) => m.type !== M.TX_SIGNATURES);
+		expect(next, "side 1's commitment_signed").to.be.at.least(0);
+		const [packet] = wire.messages.splice(next, 1);
+		wire.sockets[0].queue(sides[1].binding.nodeId, id, packet);
+		for (let n = 0; n < 10; n++) await tick();
+		const attempt = stores[0].loadFinalSpliceAttempts(id)[0];
+		expect(attempt?.candidate, "side 0's candidate").to.not.equal(undefined);
+		const aborted = bitcoin.Transaction.fromHex(
+			attempt!.candidate!.funding.fundingTxHex
+		).getId();
+		stores[0].finalSpliceSession(id, sides[0].root).abort('pin abort');
+		wire.messages.splice(0);
+		wire.destroy();
+		const c = buildConversion(devices, id, {
+			type: 'asset',
+			stateNumber: 0,
+			parent: openingParent(stores[0], id)
+		});
+		typed(stores[0]).appendFinalChannelType(id, c.inputs[0], devices[0].root);
+		expect(
+			finalBranchReaders(stores[0])!
+				.finalFundingReferences(id)
+				.find((f) => f.txid === aborted)?.aborted,
+			'the store reads it aborted'
+		).to.equal(true);
+		const p = await conversionPair(s, 'plain', {
+			existing: {
+				id,
+				stores,
+				roots: sides.map((x) => x.root),
+				nodeIds: [sides[0].binding.nodeId, sides[1].binding.nodeId]
+			},
+			connect: false,
+			skipDepth: true
+		});
+		const m = p.managers[0];
+		const watched = watchedTxids(m, id);
+		m.restoreFinalOpeningBroadcasts();
+		expect(watched, 'the record funding').to.include(c.tx.getId());
+		expect(watched, 'not the aborted candidate').to.not.include(aborted);
+	});
+
+	it('P19 (diff review D5, deviation 11). a held asset record refuses the cooperative close with the hold text', async () => {
+		const r = await lockRun(s, 'plain');
+		await adoptBoth(r);
+		const i = r.K;
+		remine(r);
+		expect(await lockSide(r, i)).to.equal('ok');
+		expect(lockKinds(r, i).at(-1)).to.equal('reconcile');
+		expect(
+			r.p.managers[i].initiateShutdown(r.p.channelId, SCRIPT)
+		).to.deep.include({ ok: false, error: CONVERSION_LOCK_TEXTS.leftChain });
+	});
+
+	it('P20 (diff review D5). an asset record whose conversion scope does not read reads as an asset splice reconciliation in the store', async () => {
+		const r = await lockRun(s, 'plain');
+		await adoptBoth(r);
+		const i = r.K;
+		expect(
+			r.p.stores[i].loadAssetSpliceFundingInfo(r.p.id).reconciliation,
+			'not held'
+		).to.not.equal(true);
+		plantR5(r, i);
+		expect(
+			r.p.stores[i].loadAssetSpliceFundingInfo(r.p.id).reconciliation,
+			'fails closed'
+		).to.equal(true);
 	});
 
 	it('P12. the lineage test of a channel with no row reads no record and no funding: the row count comes first (v1.1 item 4)', async () => {
