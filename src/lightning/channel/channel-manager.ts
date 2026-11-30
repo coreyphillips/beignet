@@ -10783,12 +10783,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (height < 1 || this.finalObservedClose.has(id)) return;
 		const openingAtDepth = this.finalTransport?.hasDepth(id);
 		const store = this.config.finalOpening?.storage;
-		// A recorded channel (#2151 Step 5a, 5.1): an asset record's height once
-		// its conversion is confirmed and its funding at the lock depth; a
-		// plain record has none.
+		// A recorded channel (#2151 Step 5a, 5.1 and v2.4 item 2): an asset
+		// record's height once its conversion is confirmed, with no released
+		// entry, and its funding at the lock depth; a plain record has none.
 		const record = store && channelTypeRecordsOf(store, id).at(-1);
 		if (record)
-			return record.type === 'asset' && this.recordAtDepth(id, record)
+			return record.type === 'asset' &&
+				!this.releasedConversion(id) &&
+				!!finalBranchReaders(store)?.conversionOfFunding(
+					id,
+					bitcoin.Transaction.fromHex(record.funding.fundingTxHex).getId()
+				)?.confirmed &&
+				this.recordAtDepth(id, record)
 				? height
 				: undefined;
 		if (
