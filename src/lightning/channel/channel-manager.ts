@@ -1128,6 +1128,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly assetSpliceConfirmation?: AssetSpliceConfirmationCoordinator;
 	/** A released conversion candidate's lock and adoption (#2151 Step 5a). */
 	private readonly conversionLock?: ConversionLockCoordinator;
+	/**
+	 * The hold of each channel read in this process (#2151 Step 5b, 6.4 and
+	 * v1.1 item 7), so the update gates do not read the conversion scope on
+	 * each call; a `reconcile` written here drops the channel's entry.
+	 */
+	private readonly conversionHolds = new Map<string, boolean>();
 	/** Channels whose confirmation reconnected a parent-type connection, reported once (v2.3 item 1). */
 	private readonly conversionReconnected = new Set<string>();
 	private readonly assetOpening?: AssetOpeningCoordinator;
@@ -1575,7 +1581,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				closed: (id): boolean => this.conversionLockClosed(id),
 				parking: (id, on): void => this.assetConversion?.lockParking(id, on),
 				confirmed: (id, txid, height): void =>
-					this.conversionConfirmed(id, txid, height)
+					this.conversionConfirmed(id, txid, height),
+				// #2151 Step 5b: the tip for an observation that carries none,
+				// the candidate's rebroadcast and the hold's memo.
+				tip: (): number => this._currentBlockHeight,
+				broadcast: (raw): void => {
+					this.emit('broadcast:tx', raw);
+				},
+				reconciled: (id): void => {
+					this.conversionHolds.delete(id);
+				}
 			});
 		}
 		this.assetConversion = new AssetConversionTransport(
@@ -10979,16 +10994,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * The chain watcher's observation of a released conversion candidate
 	 * (#2151 Step 5a, 2.3): `prove` is the backend's inclusion lookup with
-	 * no recovery, absent when the backend has none.
+	 * no recovery, absent when the backend has none. Since #2151 Step 5b also
+	 * the adopted candidate after its confirmation (6.1), with the watcher's
+	 * tip (v1.1 item 1), else the manager's.
 	 */
 	async observeConversionFunding(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: ConversionInclusionLookup | undefined,
-		fresh: () => boolean
+		fresh: () => boolean,
+		tip?: number
 	): Promise<void> {
-		await this.conversionLock?.observe(id, txid, height, prove, fresh);
+		await this.conversionLock?.observe(
+			id,
+			txid,
+			height,
+			prove,
+			fresh,
+			tip ?? this._currentBlockHeight
+		);
 	}
 	async receiveAssetSpliceLocked(
 		peer: string,
@@ -11122,6 +11147,25 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				const txid = bitcoin.Transaction.fromHex(
 					record.funding.fundingTxHex
 				).getId();
+				// The adopting conversion's lock entry, from disk, before the
+				// record funding's watch, so its first check observes it (#2151
+				// Step 5b, 6.1 and v1.1 item 6).
+				const lock = this.conversionLock;
+				if (lock)
+					try {
+						lock.restoreAdopted(
+							candidate.channelId,
+							session.peer,
+							txid,
+							this._currentBlockHeight
+						);
+					} catch (error) {
+						this.emitContained(
+							'error',
+							Buffer.from(candidate.channelId, 'hex'),
+							error instanceof Error ? error.message : String(error)
+						);
+					}
 				if (this.releasedConversion(candidate.channelId)?.candidate !== txid)
 					this.watchFinalSplice(candidate.channelId, record.funding);
 			}

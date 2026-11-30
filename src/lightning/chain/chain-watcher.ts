@@ -424,13 +424,14 @@ export interface IChainWatcherChannelManager {
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
-	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup. */
+	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b). */
 	observeConversionFunding?(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: ((height: number) => Promise<IAssetSpliceAnchor>) | undefined,
-		fresh: () => boolean
+		fresh: () => boolean,
+		tip?: number
 	): Promise<void>;
 	/** `txid` is the watched funding's (#2151 Step 4c2, section 5). */
 	assetOpeningAnchor?(
@@ -2796,7 +2797,10 @@ export class ChainWatcher extends EventEmitter {
 							? (h): Promise<IAssetSpliceAnchor> =>
 									prove.call(this.backend, watched.txid, h)
 							: undefined,
-						fresh
+						fresh,
+						// The tip of this check, which the lock's guard compares
+						// (#2151 Step 5b, v1.1 item 1).
+						this.currentBlockHeight
 					)
 					?.catch((error: unknown): void => {
 						if (current()) this.emitError(error as Error);

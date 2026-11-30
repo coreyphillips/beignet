@@ -1,13 +1,18 @@
 /**
  * #2151 Step 5a: the lock of a released conversion candidate and its
- * adoption. One entry per released, unconfirmed conversion, keyed
- * `channel/txid`, runs `AssetSpliceLock` unchanged over its own journal:
- * the lock events are `conversion-lock` rows of the `conversion` scope, and
- * the adoption is the channel's `channel-type` record, read back as one
- * synthesized `adopt`. From the record on, the attempt record's close, the
- * host's confirmation and the told pass are derived from it, each repeated
- * until its own write is on disk. Modelled on
- * `AssetSpliceConfirmationCoordinator`.
+ * adoption. One entry per released conversion, keyed `channel/txid`, runs
+ * `AssetSpliceLock` unchanged over its own journal: the lock events are
+ * `conversion-lock` rows of the `conversion` scope, and the adoption is the
+ * channel's `channel-type` record, read back as one synthesized `adopt`.
+ * From the record on, the attempt record's close, the host's confirmation
+ * and the told pass are derived from it, each repeated until its own write
+ * is on disk. Modelled on `AssetSpliceConfirmationCoordinator`.
+ *
+ * #2151 Step 5b: the entry lives past the confirmation, so a reorganisation
+ * that moves or removes the adopted candidate is observed (6.1) until the
+ * candidate is deeper than the inclusion window. An adopted entry writes
+ * `reconcile` only on positive evidence (v1.1 item 1), and a reconciled one
+ * reports, rebroadcasts the candidate and asks the host to retract (6.3).
  */
 import type { BIP32Interface } from 'bip32';
 import {
@@ -46,6 +51,17 @@ export const CONVERSION_LOCK_TEXTS = {
 } as const;
 const T = CONVERSION_LOCK_TEXTS;
 
+/**
+ * The inclusion lookup's header window (`chain/asset-splice-inclusion.ts`):
+ * a funding deeper than this below the tip cannot be proved without a
+ * recovery path, which the conversion's lookup never passes.
+ */
+const INCLUSION_WINDOW = 2016;
+
+/** A funding at `height` is deeper than the inclusion window below `tip` (#2151 Step 5b, v1.1 item 6); no tip known is never past it. */
+const pastWindow = (height: number, tip: number): boolean =>
+	tip > 0 && tip - height + 1 > INCLUSION_WINDOW;
+
 /** The candidate's inclusion at a height, proved over the accepted chain. */
 export type ConversionInclusionLookup = (
 	height: number
@@ -76,12 +92,20 @@ export interface IConversionLockDeps {
 	parking: (id: string, on: boolean) => void;
 	/** `conversion-confirmed` is on disk: the transport's synchronous step (4.5), with our lock's block height. */
 	confirmed: (id: string, txid: string, height: number) => void;
+	/** The chain watcher's tip as the manager last heard it, for an observation that carries none (#2151 Step 5b, v1.2 item 7). */
+	tip?: () => number;
+	/** Hand a transaction to the chain backend (#2151 Step 5b, 6.3). */
+	broadcast?: (raw: Buffer) => void;
+	/** A `reconcile` of the channel is on disk (#2151 Step 5b, 6.4): the hold's memo is read again. */
+	reconciled?: (id: string) => void;
 }
 
 interface ISample {
 	height: number;
 	prove: ConversionInclusionLookup;
 	current: () => boolean;
+	/** The tip the sample was taken at (#2151 Step 5b, v1.2 item 7). */
+	tip: number;
 }
 
 interface IEntry {
@@ -106,12 +130,27 @@ interface IEntry {
 	 * call replaces its arguments and shares its promise.
 	 */
 	pending?: { args: IObservationArgs; promise: Promise<void> };
+	/** `conversion-confirmed` is on disk (#2151 Step 5b, 6.1): the entry lives on, quiet unless reconciled. */
+	confirmed: boolean;
+	/** The highest tip an observation carried (v1.1 item 1). */
+	tip?: number;
+	/** The tip of the first absence since the last good anchor (v1.1 item 1). */
+	absent?: number;
+	/** The host confirmation in flight and its block (v1.1 item 2). */
+	confirmation?: { block: string; promise: Promise<void> };
+	/** The lock block whose retraction resolved in this process (6.3). */
+	retracted?: string;
+	/** The lock block whose retraction is out. */
+	retracting?: string;
+	/** The candidate was handed to the backend in this process (6.3). */
+	rebroadcast?: boolean;
 }
 
 interface IObservationArgs {
 	height: number | undefined;
 	prove: ConversionInclusionLookup | undefined;
 	fresh: () => boolean;
+	tip: number;
 }
 
 /** A refusal reported once per channel and text; the observation ends with no throw. */
@@ -155,12 +194,26 @@ export class ConversionLockCoordinator {
 		return next;
 	}
 
-	/** The lock entry of a released conversion, once per candidate. A throw leaves none. */
-	register(id: string, source: IConversionLockSource): void {
+	/**
+	 * The lock entry of a released conversion, once per candidate. A throw
+	 * leaves none. Since #2151 Step 5b (6.1) a confirmed conversion is taken
+	 * too, except, at a start with the tip known (v1.2 item 8), one whose
+	 * last `local` is past the inclusion window and that is not reconciled.
+	 */
+	register(id: string, source: IConversionLockSource, tip = 0): void {
 		const k = key(id, source.candidate);
 		if (this.entries.has(k)) return;
 		const state = this.readers().conversionLockState(id, source.digest);
-		if (!state || state.dropped || state.confirmed) return;
+		if (!state || state.dropped) return;
+		if (
+			state.confirmed &&
+			!state.locks.some((l): boolean => l.event.kind === 'reconcile')
+		) {
+			const local = state.locks
+				.filter((l): boolean => l.event.kind === 'local')
+				.at(-1)?.blockHeight;
+			if (local !== undefined && pastWindow(local, tip)) return;
+		}
 		const terms: IAssetSpliceLockTerms = {
 			channelId: id,
 			txid: source.candidate,
@@ -168,7 +221,14 @@ export class ConversionLockCoordinator {
 			finalDigest: source.digest,
 			minimumDepth: state.minimumDepth
 		};
-		const entry = { id, source, terms, chain: Promise.resolve(), ticket: 0 };
+		const entry = {
+			id,
+			source,
+			terms,
+			chain: Promise.resolve(),
+			ticket: 0,
+			confirmed: !!state.confirmed
+		};
 		const e = entry as IEntry;
 		e.lock = new AssetSpliceLock(
 			terms,
@@ -200,9 +260,38 @@ export class ConversionLockCoordinator {
 		return false;
 	}
 
+	/** The channel's unconfirmed entry: a confirmed one reads as none here (#2151 Step 5b, 6.1). */
 	private entryOf(id: string): IEntry | undefined {
-		for (const e of this.entries.values()) if (e.id === id) return e;
+		for (const e of this.entries.values())
+			if (e.id === id && !e.confirmed) return e;
 		return undefined;
+	}
+
+	/**
+	 * At a start (#2151 Step 5b, 6.1): the entry of the conversion the
+	 * channel's latest record adopted, its source read from disk and the
+	 * peer the session's, registered before the record funding's watch; a
+	 * reconciled one rebroadcasts its candidate (6.3).
+	 */
+	restoreAdopted(id: string, peer: string, txid: string, tip: number): void {
+		const c = this.readers().conversionOfFunding(id, txid);
+		if (!c) return;
+		this.register(
+			id,
+			{
+				peer,
+				digest: c.digest,
+				candidate: txid,
+				fundingIndex: c.fundingIndex,
+				attempt: c.attempt,
+				direction: c.direction
+			},
+			tip
+		);
+		const e = this.entries.get(key(id, txid));
+		if (!e) return;
+		const st = e.lock.state();
+		if (st.adopted && st.needsReconciliation) this.rebroadcast(e);
 	}
 
 	/**
@@ -255,6 +344,9 @@ export class ConversionLockCoordinator {
 			if (event.kind === 'peer') e.peerWriteError = error;
 			throw error;
 		}
+		// The hold is read from disk again (#2151 Step 5b, 6.4).
+		if (event.kind === 'reconcile')
+			this.contained(e.id, (): void => this.deps.reconciled?.(e.id));
 	}
 
 	/** The adoption: the record's input from disk, then the writer. A throw past the device slot that left the record counts as written (N6). */
@@ -386,14 +478,21 @@ export class ConversionLockCoordinator {
 		txid: string,
 		height: number | undefined,
 		prove: ConversionInclusionLookup | undefined,
-		fresh: () => boolean
+		fresh: () => boolean,
+		// The chain watcher's tip (#2151 Step 5b, v1.1 item 1). APPENDED.
+		tip?: number
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !fresh()) return Promise.resolve();
 		// At most one observation waits on the entry's chain: while a host
 		// verify is out, each later check replaces the waiting one's
 		// arguments, so the chain does not grow (#2151 Step 5a, v2.5 item 2).
-		const args: IObservationArgs = { height, prove, fresh };
+		const args: IObservationArgs = {
+			height,
+			prove,
+			fresh,
+			tip: tip ?? this.deps.tip?.() ?? 0
+		};
 		if (e.pending) {
 			e.pending.args = args;
 			return e.pending.promise;
@@ -402,34 +501,50 @@ export class ConversionLockCoordinator {
 		e.pending = pending;
 		pending.promise = this.run(e, (): Promise<void> => {
 			if (e.pending === pending) e.pending = undefined;
-			const a = pending.args;
-			return this.observed(e, a.height, a.prove, a.fresh);
+			return this.observed(e, pending.args);
 		});
 		return pending.promise;
 	}
 
-	private async observed(
-		e: IEntry,
-		height: number | undefined,
-		prove: ConversionInclusionLookup | undefined,
-		fresh: () => boolean
-	): Promise<void> {
+	private async observed(e: IEntry, a: IObservationArgs): Promise<void> {
+		const { height, prove, fresh, tip } = a;
 		if (this.entries.get(key(e.id, e.terms.txid)) !== e || !fresh()) return;
 		const ticket = ++e.ticket;
 		e.lock.suspend();
-		if (!prove) {
-			e.sample = undefined;
-			this.reportOnce(e.id, T.noInclusion);
-			return;
-		}
-		e.sample =
-			height !== undefined && height > 0
-				? { height, prove, current: fresh }
-				: undefined;
 		const current = (): boolean => ticket === e.ticket && fresh();
+		// #2151 Step 5b (v1.1 item 1): the highest tip seen; a lower one is
+		// a lagging server.
+		const lower = e.tip !== undefined && tip < e.tip;
+		if (!lower) e.tip = tip;
 		try {
+			const st = e.lock.state();
+			// A reconciled entry observes nothing more: its report, rebroadcast
+			// and retraction run (6.3, v1.2 item 3).
+			if (st.needsReconciliation) {
+				if (current()) await this.settled(e);
+				return;
+			}
+			// An adopted entry's guard: a lower tip writes nothing and ends,
+			// before `settled` (v1.1 item 1, v1.2 item 3).
+			if (lower && st.adopted) return;
+			if (e.confirmed && this.retired(e, height, tip)) return;
+			if (!prove) {
+				e.sample = undefined;
+				this.reportOnce(e.id, T.noInclusion);
+				return;
+			}
+			e.sample =
+				height !== undefined && height > 0
+					? { height, prove, current: fresh, tip }
+					: undefined;
 			if (!e.sample) {
-				// No height: an adopted lock that lost its anchor needs reconciliation.
+				// No height: an adopted lock that lost its anchor needs
+				// reconciliation, on a second absence at a higher tip with no
+				// good anchor between (v1.1 item 1).
+				if (st.adopted) {
+					if (e.absent === undefined) e.absent = tip;
+					if (tip <= e.absent) return;
+				}
 				await e.lock.observe(null);
 				if (current()) await this.settled(e);
 				return;
@@ -443,6 +558,18 @@ export class ConversionLockCoordinator {
 			}
 			if (!current()) return;
 			if (anchor.txid !== e.terms.txid) throw new Error(T.differs);
+			// On our lock's block, an adopted entry takes only an anchor with
+			// the lock depth (a lagging server writes nothing), and that good
+			// anchor clears the recorded absence; another block reaches the
+			// lock, which reconciles at once (v1.1 item 1).
+			if (st.adopted && anchor.blockHash === this.lastLocal(e)?.blockHash) {
+				if (
+					!Number.isSafeInteger(anchor.confirmations) ||
+					anchor.confirmations < e.terms.minimumDepth
+				)
+					return;
+				e.absent = undefined;
+			}
 			// No lock while exited or closed, before the record only (2.4 step 2).
 			if (!this.adopted(e) && this.deps.closed(e.id)) return;
 			await e.lock.observe(anchor);
@@ -454,6 +581,21 @@ export class ConversionLockCoordinator {
 			}
 			if (current()) throw error;
 		}
+	}
+
+	/**
+	 * A confirmed entry whose funding is deeper than the inclusion window
+	 * retires (#2151 Step 5b, v1.1 item 6): its reorganisation check cannot
+	 * run, so it ends with no report; every watch, exit and remedy stays, and
+	 * a hold already on disk stays. The funding's observed height, else our
+	 * lock's.
+	 */
+	private retired(e: IEntry, height: number | undefined, tip: number): boolean {
+		const at =
+			height !== undefined && height > 0 ? height : this.lastLocal(e)?.height;
+		if (at === undefined || !pastWindow(at, tip)) return false;
+		this.entries.delete(key(e.id, e.terms.txid));
+		return true;
 	}
 
 	/** A reported refusal; one of the adoption after the peer's lock is the fault state of v2.1 item 4. */
@@ -480,14 +622,16 @@ export class ConversionLockCoordinator {
 	/**
 	 * After an observation (2.6): before the record our lock goes once per
 	 * connection while the peer has not locked; from the record the derived
-	 * steps run in order; a reconciliation sends and adopts nothing more.
+	 * steps run in order; a reconciliation sends and adopts nothing more,
+	 * and a confirmed entry does nothing more (#2151 Step 5b, 6.1).
 	 */
 	private async settled(e: IEntry): Promise<void> {
 		const st = e.lock.state();
 		if (st.needsReconciliation) {
-			if (st.adopted) this.reportOnce(e.id, T.leftChain);
+			if (st.adopted) this.reconciled(e);
 			return;
 		}
+		if (e.confirmed) return;
 		const local = this.lastLocal(e);
 		if (!local) return;
 		if (st.adopted) {
@@ -500,6 +644,84 @@ export class ConversionLockCoordinator {
 		if (!e.sample?.current()) return;
 		e.sent = local.blockHash;
 		this.contained(e.id, (): void => this.deps.send(e.source.peer, wire));
+	}
+
+	/**
+	 * An adopted entry that needs reconciliation (#2151 Step 5b, 6.3 and
+	 * v1.2 item 4): the report once per channel, then at once the
+	 * candidate's rebroadcast once per process, and the host's retraction
+	 * off the entry's chain. Before the confirmation parking ends, and the
+	 * hold drops what it held (v1.1 item 7). Nothing is sent, adopted or
+	 * confirmed again.
+	 */
+	private reconciled(e: IEntry): void {
+		this.reportOnce(e.id, T.leftChain);
+		if (!e.confirmed)
+			this.contained(e.id, (): void => this.deps.parking(e.id, false));
+		this.rebroadcast(e);
+		this.retract(e);
+	}
+
+	/** The candidate as this side holds it signed, once per process (6.3, v1.1 item 9); a side with none sends nothing. */
+	private rebroadcast(e: IEntry): void {
+		if (e.rebroadcast) return;
+		e.rebroadcast = true;
+		let raw: string | undefined;
+		try {
+			raw = this.readers().conversionOfFunding(
+				e.id,
+				e.terms.txid
+			)?.transaction;
+		} catch {
+			raw = undefined;
+		}
+		if (raw)
+			this.contained(e.id, (): void =>
+				this.deps.broadcast?.(Buffer.from(raw!, 'hex'))
+			);
+	}
+
+	/**
+	 * The host's retraction at our last lock block, once per block per
+	 * process (6.3): after a confirmation of that block still in flight
+	 * (v1.1 item 2), off the entry's chain, so neither the watcher nor the
+	 * rebroadcast waits on it. It counts as done only when it resolved with
+	 * the entry's ticket unchanged; a throw is reported once and the next
+	 * observation asks again.
+	 */
+	private retract(e: IEntry): void {
+		let local: { blockHash: string; height: number } | undefined;
+		try {
+			local = this.lastLocal(e);
+		} catch {
+			return;
+		}
+		if (!local) return;
+		const block = local.blockHash;
+		if (e.retracted === block || e.retracting === block) return;
+		e.retracting = block;
+		const ticket = e.ticket;
+		const host = this.deps.host();
+		const ctx = this.context(e, block, local.height);
+		const confirming =
+			e.confirmation?.block === block ? e.confirmation.promise : undefined;
+		void (async (): Promise<void> => {
+			try {
+				if (confirming)
+					await confirming.then(
+						(): void => undefined,
+						(): void => undefined
+					);
+				if (typeof host?.retractConversionFunding !== 'function')
+					throw new Error(T.noHost);
+				await host.retractConversionFunding(ctx);
+				if (ticket === e.ticket) e.retracted = block;
+			} catch (error) {
+				this.reportOnce(e.id, T.retractFailed + message(error));
+			} finally {
+				if (e.retracting === block) e.retracting = undefined;
+			}
+		})();
 	}
 
 	/** 4.2, then 4.3: the attempt record's close, then the host's confirmation. */
@@ -525,16 +747,30 @@ export class ConversionLockCoordinator {
 		e.confirming = local.blockHash;
 		const host = this.deps.host();
 		const ctx = this.context(e, local.blockHash, local.height);
-		void (async (): Promise<void> => {
-			try {
+		// The confirmation in flight, which a retraction of its block waits
+		// for (#2151 Step 5b, v1.1 item 2).
+		const confirmation = {
+			block: local.blockHash,
+			promise: (async (): Promise<void> => {
 				if (typeof host?.confirmConversionFunding !== 'function')
 					throw new Error(T.noHost);
 				await host.confirmConversionFunding(ctx);
+			})()
+		};
+		e.confirmation = confirmation;
+		void (async (): Promise<void> => {
+			try {
+				await confirmation.promise;
 			} catch (error) {
+				if (e.confirmation === confirmation) e.confirmation = undefined;
 				if (e.confirming === local.blockHash) e.confirming = undefined;
 				this.reportOnce(e.id, T.confirmFailed + message(error));
 				return;
 			}
+			if (e.confirmation === confirmation) e.confirmation = undefined;
+			// A confirmation that lands after a retraction of its block: the
+			// next observation retracts again (v1.1 item 2).
+			if (e.retracted === local.blockHash) e.retracted = undefined;
 			await this.run(e, (): Promise<void> => this.writeConfirmed(e, local));
 		})().catch((error: unknown): void => {
 			if (e.confirming === local.blockHash) e.confirming = undefined;
@@ -544,8 +780,9 @@ export class ConversionLockCoordinator {
 
 	/**
 	 * `conversion-confirmed` (4.3), on the entry's chain, while the lock is
-	 * still adopted on that block. Then our lock once on this connection, the
-	 * entry's end and the transport's step (4.5).
+	 * still adopted on that block. Then our lock once on this connection and
+	 * the transport's step (4.5). Since #2151 Step 5b (6.1) the entry stays,
+	 * confirmed, so a later reorganisation is observed.
 	 */
 	private async writeConfirmed(
 		e: IEntry,
@@ -576,7 +813,7 @@ export class ConversionLockCoordinator {
 			});
 			this.contained(e.id, (): void => this.deps.send(e.source.peer, wire));
 		}
-		this.entries.delete(k);
+		e.confirmed = true;
 		this.deps.confirmed(e.id, e.terms.txid, local.height);
 	}
 
@@ -598,10 +835,14 @@ export class ConversionLockCoordinator {
 		return this.peerLocked(id, peer, txid);
 	}
 
-	/** The peer locked `txid` (its splice_locked, or its TLV 5 naming the candidate, section 7). */
+	/**
+	 * The peer locked `txid` (its splice_locked, or its TLV 5 naming the
+	 * candidate, section 7). A confirmed entry takes nothing (#2151 Step 5b,
+	 * v1.1 item 6): no suspend, no ticket and no observation.
+	 */
 	peerLocked(id: string, peer: string, txid: string): boolean {
 		const e = this.entries.get(key(id, txid));
-		if (!e || e.source.peer !== peer) return false;
+		if (!e || e.source.peer !== peer || e.confirmed) return false;
 		const sample = e.sample;
 		e.lock.suspend();
 		++e.ticket;
@@ -623,7 +864,8 @@ export class ConversionLockCoordinator {
 				txid,
 				sample.height,
 				sample.prove,
-				sample.current
+				sample.current,
+				sample.tip
 			).then(undefined, (error: unknown): void =>
 				this.reportOnce(id, message(error))
 			);
@@ -632,8 +874,8 @@ export class ConversionLockCoordinator {
 
 	/**
 	 * Whether our TLV 5 names the candidate (4.6, v2.1 item 4): our `local`
-	 * is written, and the peer has not locked. Once confirmed the entry is
-	 * gone and the record's funding is the channel's.
+	 * is written, and the peer has not locked. Once confirmed the record's
+	 * funding is the channel's, and the entry reads as none here.
 	 */
 	locked(id: string): string | undefined {
 		const e = this.entryOf(id);
@@ -670,11 +912,12 @@ export class ConversionLockCoordinator {
 		}
 	}
 
-	/** A new connection: our lock may go again, once on it (section 7). */
+	/** A new connection: our lock may go again, once on it (section 7); a confirmed entry only forgets its send (#2151 Step 5b, v1.1 item 6). */
 	async reconnected(peer: string): Promise<void> {
 		for (const e of [...this.entries.values()])
 			if (e.source.peer === peer) {
 				e.sent = undefined;
+				if (e.confirmed) continue;
 				const sample = e.sample;
 				if (sample?.current())
 					await this.observe(
@@ -682,7 +925,8 @@ export class ConversionLockCoordinator {
 						e.terms.txid,
 						sample.height,
 						sample.prove,
-						sample.current
+						sample.current,
+						sample.tip
 					).catch((error: unknown): void =>
 						this.reportOnce(e.id, message(error))
 					);
