@@ -53,7 +53,11 @@ import {
 	ConversionLockCoordinator,
 	type ConversionInclusionLookup
 } from './asset-conversion-lock';
-import { finalBranchReaders } from '../storage/final-branch-readers';
+import {
+	finalBranchReaders,
+	type IFinalChannelFunding,
+	type IFinalFundingSource
+} from '../storage/final-branch-readers';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
 import { FinalOpeningTransport } from './final-opening-transport';
@@ -1135,8 +1139,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * each call; a `reconcile` written here drops the channel's entry.
 	 */
 	private readonly conversionHolds = new Map<string, boolean>();
-	/** Channels whose unreadable conversion scope the hold or the lineage test reported (#2151 Step 5b). */
+	/** Channels whose unreadable conversion scope the hold reported (#2151 Step 5b). */
 	private readonly conversionReadReports = new Set<string>();
+	/** Channels whose lineage read the lineage test reported (#2151 Step 5b). */
+	private readonly lineageReports = new Set<string>();
 	/** Channels whose confirmation reconnected a parent-type connection, reported once (v2.3 item 1). */
 	private readonly conversionReconnected = new Set<string>();
 	private readonly assetOpening?: AssetOpeningCoordinator;
@@ -1915,6 +1921,71 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		_height: number
 	): boolean {
 		return !!this.assetConversion?.releasedSpend(idHex, spendingTx, true);
+	}
+
+	/**
+	 * Whether `spendingTxid`, spending the channel's funding output `spent`,
+	 * is the channel's next funding (#2151 Step 5b, section 1 and v1.1 item
+	 * 4): walking from the latest `channel-type` record's funding back
+	 * through each funding's parent, the funding whose parent is `spent` has
+	 * that txid. Such a spend is the type change or an adopted splice, not a
+	 * close. Read behind the row count, then the records, then the fundings;
+	 * a channel with no record answers false with no scope read. Contained:
+	 * a throw answers false and is reported once.
+	 * @internal
+	 */
+	fundingLineageSpend(
+		idHex: string,
+		spent: { txid: string; outputIndex: number },
+		spendingTxid: string
+	): boolean {
+		return this.lineageSpends(idHex, spendingTxid, [spent]);
+	}
+
+	/** The lineage test over several spent outputs: any of them (v1.2 item 10). */
+	private lineageSpends(
+		idHex: string,
+		spendingTxid: string,
+		spends: readonly { txid: string; outputIndex: number }[]
+	): boolean {
+		const storage = this.config.finalOpening?.storage;
+		const readers = storage && finalBranchReaders(storage);
+		if (!readers) return false;
+		try {
+			if (!readers.finalBranchRows(idHex)) return false;
+			const latest = channelTypeRecordsOf(storage, idHex).at(-1);
+			if (!latest) return false;
+			const key = (o: { txid: string; outputIndex: number }): string =>
+				o.txid + ':' + o.outputIndex;
+			const fundings = new Map(
+				readers
+					.finalChannelFundings(idHex)
+					.map((f): [string, IFinalChannelFunding] => [key(f), f])
+			);
+			const targets = new Set(spends.map(key));
+			const seen = new Set<string>();
+			let f = fundings.get(
+				bitcoin.Transaction.fromHex(latest.funding.fundingTxHex).getId() +
+					':' +
+					latest.funding.fundingOutputIndex
+			);
+			while (f?.parent && !seen.has(key(f))) {
+				seen.add(key(f));
+				if (targets.has(key(f.parent))) return f.txid === spendingTxid;
+				f = fundings.get(key(f.parent));
+			}
+			return false;
+		} catch (error) {
+			if (!this.lineageReports.has(idHex)) {
+				this.lineageReports.add(idHex);
+				this.emitContained(
+					'error',
+					Buffer.from(idHex, 'hex'),
+					error instanceof Error ? error.message : String(error)
+				);
+			}
+			return false;
+		}
 	}
 
 	private deliverFinalUpdate(
@@ -5457,15 +5528,29 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			runtime.storage.loadFinalOpeningSession(channelIdHex)
 		) {
 			const txid = spendingTx.getId();
-			const splice = runtime.storage
-				.loadFinalSpliceAttempts(channelIdHex)
-				.some((a) => {
-					const funding = releasedFinalSpliceFunding(a);
-					return (
-						funding &&
-						bitcoin.Transaction.fromHex(funding.fundingTxHex).getId() === txid
-					);
-				});
+			// A spend by the channel's next funding is not a close either
+			// (#2151 Step 5b, section 1): with no spent outpoint named, the
+			// spending transaction's inputs name it (v1.2 item 10).
+			const splice =
+				runtime.storage
+					.loadFinalSpliceAttempts(channelIdHex)
+					.some((a) => {
+						const funding = releasedFinalSpliceFunding(a);
+						return (
+							funding &&
+							bitcoin.Transaction.fromHex(funding.fundingTxHex).getId() === txid
+						);
+					}) ||
+				this.lineageSpends(
+					channelIdHex,
+					txid,
+					spentOutpoint
+						? [spentOutpoint]
+						: spendingTx.ins.map((input) => ({
+								txid: Buffer.from(input.hash).reverse().toString('hex'),
+								outputIndex: input.index
+						  }))
+				);
 			if (!splice) {
 				const mutual = runtime.storage.matchFinalSimpleCloseSpend(
 					channelIdHex,
@@ -11140,7 +11225,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 	private watchFinalSplice(
 		id: string,
-		ref: IFinalFundingReference,
+		ref: Pick<IFinalFundingReference, 'fundingTxHex' | 'fundingOutputIndex'>,
 		depth?: number
 	): void {
 		const opening = this.config.finalOpening!.storage.loadFinalOpening(id)!;
@@ -11283,6 +11368,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					}
 				if (this.releasedConversion(candidate.channelId)?.candidate !== txid)
 					this.watchFinalSplice(candidate.channelId, record.funding);
+				this.watchEarlierFundings(
+					candidate.channelId,
+					txid + ':' + record.funding.fundingOutputIndex
+				);
 			}
 			if (
 				store.canUpdateFinalCommitments &&
@@ -11305,6 +11394,45 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			}
 			if (funding) this.emit('broadcast:tx', funding);
 			if (exitToBroadcast) this.emit('broadcast:tx', exitToBroadcast);
+		}
+	}
+
+	/**
+	 * Every earlier funding of a recorded channel is watched at a start
+	 * (#2151 Step 5b, section 2 and v1.1 item 5), at the opening's depth,
+	 * for good: plain splice candidates but an aborted one, asset splice
+	 * candidates, earlier records' fundings and undropped conversion
+	 * candidates, so a commitment published on any of them is claimed by
+	 * its branch. The opening and the latest record's funding have their
+	 * own watches, as does a released candidate. A read that throws is
+	 * reported once and the start goes on.
+	 */
+	private watchEarlierFundings(id: string, recordOutpoint: string): void {
+		const storage = this.config.finalOpening!.storage;
+		let sources: IFinalFundingSource[];
+		try {
+			sources = finalBranchReaders(storage)?.finalFundingReferences(id) ?? [];
+		} catch (error) {
+			if (!this.lineageReports.has(id)) {
+				this.lineageReports.add(id);
+				this.emitContained(
+					'error',
+					Buffer.from(id, 'hex'),
+					error instanceof Error ? error.message : String(error)
+				);
+			}
+			return;
+		}
+		const released = this.releasedConversion(id)?.candidate;
+		for (const f of sources) {
+			if (
+				f.source === 'opening' ||
+				f.aborted ||
+				f.txid + ':' + f.outputIndex === recordOutpoint ||
+				(!!released && f.txid === released)
+			)
+				continue;
+			this.watchFinalSplice(id, f.ref);
 		}
 	}
 
