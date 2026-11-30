@@ -395,8 +395,10 @@ interface IReleased {
 	reestablished?: boolean;
 }
 
-/** A released candidate with a live lock entry, as a reestablish sees it (#2151 Step 5a, section 7). */
+/** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
 interface IMixedState {
+	/** The released candidate has a live lock entry. */
+	live: boolean;
 	/** The candidate's txid and its parent's, display order. */
 	candidate: string;
 	parent: string;
@@ -1635,7 +1637,7 @@ export class AssetConversionTransport {
 		const renamed = mixed && this.mixedNonces(msg.nextLocalNonces, mixed);
 		// This connection's nonces are exchanged in the parent's type: our
 		// confirmation reconnects it once (#2151 Step 5a, v2.3 item 1).
-		if (mixed && !mixed.adopted) {
+		if (mixed?.live && !mixed.adopted) {
 			const e = this.released.get(id);
 			if (e?.peer === peer) e.reestablished = true;
 		}
@@ -1702,7 +1704,7 @@ export class AssetConversionTransport {
 		const lock = this.deps.lock;
 		if (!txid || !lock || !mixed) return false;
 		const display = Buffer.from(txid).reverse().toString('hex');
-		if (display === mixed.candidate) {
+		if (mixed.live && display === mixed.candidate) {
 			const e = this.released.get(id);
 			if (e) e.peerLocking = true;
 			lock.peerLocked(id, peer, display);
@@ -1740,9 +1742,9 @@ export class AssetConversionTransport {
 
 	/**
 	 * A channel's conversion as a reestablish sees it (#2151 Step 5a, section
-	 * 7): a live lock entry for its released candidate, with the parent and
-	 * candidate txids and whether our record exists. Undefined for any other
-	 * channel, also once the confirmation ended the entry. Never throws.
+	 * 7): a live lock entry for its released candidate, or a record a
+	 * conversion adopted, with the parent and candidate txids and whether
+	 * our record exists. Undefined for any other channel. Never throws.
 	 */
 	private mixedState(id: string, peer: string): IMixedState | undefined {
 		const storage = this.deps.storage;
@@ -1759,13 +1761,29 @@ export class AssetConversionTransport {
 				lock?.has(id, e.candidate)
 			)
 				return {
+					live: true,
 					candidate: e.candidate,
 					parent: Transaction.fromHex(e.funding.terms.parent).getId(),
 					adopted: lock.adoptedUnconfirmed(id),
 					peerNextNonce: readers.conversionOfFunding(id, e.candidate)
 						?.peerNextNonce
 				};
-			return undefined;
+			if (e) return undefined;
+			const record = storage.loadFinalChannelTypeRecords(id).at(-1);
+			if (!record) return undefined;
+			const candidate = Transaction.fromHex(
+				record.funding.fundingTxHex
+			).getId();
+			const c = readers.conversionOfFunding(id, candidate);
+			return c
+				? {
+						live: false,
+						candidate,
+						parent: c.parent,
+						adopted: true,
+						peerNextNonce: c.peerNextNonce
+				  }
+				: undefined;
 		} catch {
 			return undefined;
 		}
