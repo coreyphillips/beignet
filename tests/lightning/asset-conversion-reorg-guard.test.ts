@@ -10,7 +10,11 @@
  * unconfirmed entry runs no `settled`: its confirm, which throws here so
  * every settled asks it again, is not asked, and no splice_locked goes.
  * The tip is passed as the observation's appended argument and as the
- * manager's block (helpers/conversion-lock.ts, lockSide).
+ * manager's block (helpers/conversion-lock.ts, lockSide). The diff
+ * review's pins: after a restart the entry starts at the tip its own lock
+ * saw, so a server still below our lock block writes nothing (D1, V7);
+ * and an absence seen before the adoption is never the first of the two
+ * an adopted entry needs (D2, V8).
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
@@ -29,6 +33,7 @@ import {
 	lockSide,
 	PAIRS,
 	remine,
+	settleLong,
 	type ILockRun
 } from './helpers/conversion-lock';
 
@@ -183,5 +188,42 @@ describe('Asset conversion reorganisation guard (#2151 Step 5b, v1.1 item 1)', f
 					expect(await lockSide(r, i, { tip })).to.equal('ok');
 					expect(lockKinds(r, i)).to.deep.equal([...rows, 'reconcile']);
 				});
+
+				it("V7 (diff review D1). after a restart, two absences at rising tips below our own lock's tip write nothing", async () => {
+					const { r, i } = await adoptedRun(kind, state);
+					await r.p.restart(i);
+					r.p.managers[i].restoreFinalOpeningBroadcasts();
+					await settleLong(r.p);
+					expect(
+						hasConversionLock(r.p.managers[i], r.p.id, r.cand),
+						'registered at the start'
+					).to.equal(true);
+					const rows = lockKinds(r, i);
+					// A server still syncing: below our lock block, which our local
+					// row proves the chain passed at lockDepth.
+					await lockSide(r, i, { tip: r.height - 2, height: undefined });
+					await lockSide(r, i, { tip: r.height - 1, height: undefined });
+					expect(lockKinds(r, i), 'nothing written').to.deep.equal(rows);
+				});
 			});
+
+	for (const kind of PAIRS)
+		it(`V8 (diff review D2, ${kind} parent). one absence after the adoption writes nothing, whatever was absent before it`, async () => {
+			const r = await lockRun(s, kind);
+			const i = r.G;
+			const tip = r.chain.tipHeight;
+			// The candidate in the mempool before any lock: an absence.
+			expect(
+				await lockSide(r, i, { tip, height: undefined }),
+				'the early absence'
+			).to.equal('ok');
+			expect(lockKinds(r, i), 'nothing written').to.deep.equal([]);
+			await adoptBoth(r);
+			expect(adopted(r, i), 'adopted').to.equal(true);
+			const rows = lockKinds(r, i);
+			expect(
+				await lockSide(r, i, { tip: tip + 1, height: undefined })
+			).to.equal('ok');
+			expect(lockKinds(r, i), 'one absence writes nothing').to.deep.equal(rows);
+		});
 });
