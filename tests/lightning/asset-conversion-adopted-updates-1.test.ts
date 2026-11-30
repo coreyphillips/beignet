@@ -480,7 +480,10 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 				expect(confirms).to.equal(2);
 			});
 
-			it('U2c (review and recheck pin). a throw in the confirmation step drops what was parked, unreplayed and unanswered, recycles the peer once and reports (v2.4 item 8, v2.5 item 3)', async () => {
+			// #2151 Step 5b (section 7) contains a throw in updateFinalDepth and
+			// goes on with the step (asset-conversion-reorg-2.test.ts, R7), so the
+			// catch is pinned here through a later step of it: the replay.
+			it('U2c (review and recheck pin, moved by #2151 Step 5b section 7). a throw in the confirmation step after updateFinalDepth, here the replay, drops the rest unanswered, recycles the peer once and reports (v2.4 item 8, v2.5 item 3)', async () => {
 				const r = await lockRun(s, kind);
 				const A = r.G;
 				const confirm = deferred();
@@ -493,46 +496,33 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 				deliverNow(r, A, [{ type, payload }]);
 				await settleLong(r.p);
 				expect(warnings(r, A, mark), 'parked').to.deep.equal([]);
-				const replayed: number[] = [];
 				const handle = r.p.managers[A] as unknown as Record<
 					string,
 					(...a: unknown[]) => unknown
 				>;
 				const handleMessage = handle.handleMessage;
+				let armed = true;
 				handle.handleMessage = function (
 					this: unknown,
 					...a: unknown[]
 				): unknown {
-					replayed.push(a[1] as number);
-					return handleMessage.apply(this, a);
-				};
-				const m = r.p.managers[A] as unknown as {
-					updateFinalDepth(id: string): void;
-				};
-				const original = m.updateFinalDepth;
-				let armed = true;
-				m.updateFinalDepth = function (this: unknown, id: string): void {
-					if (armed && id === r.p.id) {
+					if (armed && a[1] === type) {
 						armed = false;
-						throw new Error('planted depth failure');
+						throw new Error('planted replay failure');
 					}
-					original.call(this, id);
+					return handleMessage.apply(this, a);
 				};
 				const recycled = r.p.recycled[A].length;
 				const sent = r.p.link.sent.length;
 				confirm.resolve();
 				await settleLong(r.p);
-				m.updateFinalDepth = original;
 				handle.handleMessage = handleMessage;
 				expect(confirmedRows(r, A)).to.have.length(1);
-				expect(reportsOf(r, A, 'planted depth failure')).to.deep.equal([
-					'planted depth failure'
+				expect(armed, 'the replay was reached').to.equal(false);
+				expect(reportsOf(r, A, 'planted replay failure')).to.deep.equal([
+					'planted replay failure'
 				]);
 				expect(r.p.recycled[A].length, 'one recycle').to.equal(recycled + 1);
-				expect(
-					replayed.filter((t) => t === type),
-					'the parked message is not replayed'
-				).to.deep.equal([]);
 				expect(
 					r.p.link.sent
 						.slice(sent)

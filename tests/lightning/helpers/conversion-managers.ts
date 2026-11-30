@@ -338,7 +338,9 @@ export type ConversionHostCallName =
 	| 'signConversionFunding'
 	// #2151 Step 5a (contract section 8): members 11 and 12.
 	| 'verifyConversionFunding'
-	| 'confirmConversionFunding';
+	| 'confirmConversionFunding'
+	// #2151 Step 5b (contract 6.5): member 13.
+	| 'retractConversionFunding';
 
 export interface IConversionHostCall {
 	side: 0 | 1;
@@ -457,6 +459,8 @@ export class ConversionHostStub {
 	lockVerify: (ctx: IConversionFundingContext) => unknown = () => undefined;
 	/** Answers confirmConversionFunding, the same way. */
 	lockConfirm: (ctx: IConversionFundingContext) => unknown = () => undefined;
+	/** #2151 Step 5b (contract 6.5): answers retractConversionFunding, the same way. */
+	lockRetract: (ctx: IConversionFundingContext) => unknown = () => undefined;
 	/** Side i's store, which the pair sets (the stub's receipt reads the opening from it). */
 	storeOf?: () => SqliteStorage;
 	/** The description this host's describeConversion returned, by the attempt. */
@@ -708,6 +712,12 @@ export class ConversionHostStub {
 			confirmConversionFunding: (ctx: IConversionFundingContext) =>
 				this.record('confirmConversionFunding', [ctx], () =>
 					Promise.resolve().then(() => this.lockConfirm(ctx) as void)
+				),
+			// #2151 Step 5b (contract 6.5): member 13, recorded with its
+			// context as members 11 and 12 are.
+			retractConversionFunding: (ctx: IConversionFundingContext) =>
+				this.record('retractConversionFunding', [ctx], () =>
+					Promise.resolve().then(() => this.lockRetract(ctx) as void)
 				)
 		};
 	}
@@ -731,10 +741,14 @@ export interface IConversionFundingContext {
 	direction?: 'to-asset' | 'to-bitcoin';
 }
 
-/** Members 11 and 12 as the stub supplies them (#2151 Step 5a, section 8). */
+/**
+ * Members 11 and 12 as the stub supplies them (#2151 Step 5a, section 8),
+ * and member 13 (#2151 Step 5b, contract 6.5).
+ */
 export interface IConversionLockHost {
 	verifyConversionFunding(ctx: IConversionFundingContext): Promise<void>;
 	confirmConversionFunding(ctx: IConversionFundingContext): Promise<void>;
+	retractConversionFunding(ctx: IConversionFundingContext): Promise<void>;
 }
 
 /** The tenth member as the stub supplies it (#2151 Step 4c1, section 4). */
