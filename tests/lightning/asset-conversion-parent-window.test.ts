@@ -356,8 +356,15 @@ async function splicedPlain(
 	return { p, opening, splice, records, commitment };
 }
 
-/** A full pair over an adopted asset splice, converted to plain and confirmed: its parent is the asset splice. */
-async function splicedAsset(s: ReturnType<typeof scratch>): Promise<ILockRun> {
+/**
+ * A full pair over an adopted asset splice, converted to plain and
+ * confirmed: its parent is the asset splice. `beforeAdoption` reads what
+ * only the parent's era offers, such as its exits.
+ */
+async function splicedAsset(
+	s: ReturnType<typeof scratch>,
+	beforeAdoption?: (r: ILockRun) => void
+): Promise<ILockRun> {
 	const spliced = await assetTypePair(s, 0);
 	await spliced.p.start();
 	await spliced.p.drain();
@@ -372,6 +379,7 @@ async function splicedAsset(s: ReturnType<typeof scratch>): Promise<ILockRun> {
 	});
 	const opening = openingParent(r.p.stores[0], r.p.id).tx.getId();
 	expect(r.parent, 'the parent is the asset splice').to.not.equal(opening);
+	beforeAdoption?.(r);
 	await adoptBoth(r);
 	return r;
 }
@@ -779,8 +787,16 @@ describe('Asset conversion parent window (#2151 Step 5b, sections 1, 2, 3 and 8)
 	});
 
 	describe('an asset splice parent (a full pair over a spliced asset channel)', () => {
-		it("W9. the asset splice's spend of the opening is a lineage spend and records no close, live and after a restart, and the start watches the asset splice parent once at the opening depth (1, 2, v1.1 items 4 and 5)", async () => {
-			const r = await splicedAsset(s);
+		it("W9. the asset splice's spend of the opening is a lineage spend and records no close, live and after a restart, the start watches the asset splice parent once at the opening depth, and the peer's commitment on that parent is claimed by the asset type through that watch (1, 2, v1.1 items 4 and 5; the diff review's D4)", async () => {
+			// The peer's commitment on the asset splice parent at N, read
+			// before the adoption: after it the exit readers offer only the
+			// record's funding (section 3).
+			let commitment: bitcoin.Transaction | undefined;
+			const r = await splicedAsset(s, (x) => {
+				commitment = bitcoin.Transaction.fromBuffer(
+					exitOn(x, other(x.K), x.parent)
+				);
+			});
 			const i = r.K;
 			const opening = openingParent(r.p.stores[i], r.p.id);
 			const splice = parentTx(r, i);
@@ -823,6 +839,34 @@ describe('Asset conversion parent window (#2151 Step 5b, sections 1, 2, 3 and 8)
 				lineageSpend(m, r.p.id, spent, splice.getId()),
 				'the asset splice'
 			).to.equal(true);
+			const watch = watches.find((x) => x.txid === r.parent);
+			const w = await spendWatch(
+				m,
+				r.p.channelId,
+				watch!,
+				[splice, commitment!],
+				[
+					{ txid: splice.getId(), height: r.height - 10 },
+					{ txid: commitment!.getId(), height: r.height }
+				],
+				r.chain.tipHeight,
+				dispatcher(r.p.stores[i], r.p.roots[i])
+			);
+			try {
+				expect(w.handled, 'a close').to.deep.equal([commitment!.getId()]);
+				expect(
+					w.built.map((b) => b.parent),
+					'claimed'
+				).to.deep.equal([commitment!.getId()]);
+				const claims = w.built[0].claims;
+				expect(claims.length, 'our output').to.be.greaterThan(0);
+				expect(
+					claims.filter(assetReporting).length,
+					'by the asset type'
+				).to.equal(claims.length);
+			} finally {
+				w.stop();
+			}
 		});
 	});
 
