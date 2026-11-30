@@ -1648,6 +1648,8 @@ export class AssetConversionTransport {
 	 * Our channel_reestablish's fields (section 11.1): only a giver whose release
 	 * has its packet, with no funded candidate, on a connection with bit 463
 	 * names the candidate, with no retransmit request and no nonce entry.
+	 * Once a record adopts the candidate it names nothing (#2151 Step 5b,
+	 * 5.3).
 	 */
 	reconnectFields(
 		id: string,
@@ -1664,7 +1666,8 @@ export class AssetConversionTransport {
 				!e.wire ||
 				e.funded ||
 				!e.candidate ||
-				!this.negotiated(id, peer)
+				!this.negotiated(id, peer) ||
+				this.candidateAdopted(id, e.candidate)
 			)
 				return undefined;
 			return {
@@ -1683,7 +1686,10 @@ export class AssetConversionTransport {
 	 * then hands the branch the payload without it, its retransmit flags, its
 	 * commit nonce and any nonce entry naming it, and answers once the
 	 * connection is established. Retransmit flag 1 is refused. Anything else,
-	 * and a payload that does not decode, passes unchanged.
+	 * and a payload that does not decode, passes unchanged. Once a record
+	 * adopts the candidate (#2151 Step 5b, 5.3 and v1.1 item 11) it is taken
+	 * and answered with nothing, and a nonce entry naming it, the record
+	 * funding's, stays.
 	 */
 	reconnect(
 		id: string,
@@ -1750,7 +1756,8 @@ export class AssetConversionTransport {
 			if (e) e.refused = true;
 			return null;
 		}
-		this.reconnects.set(id, { peer, txid: display });
+		const adopted = this.candidateAdopted(id, display);
+		if (!adopted) this.reconnects.set(id, { peer, txid: display });
 		const {
 			nextFundingTxid: _txid,
 			nextFundingRetransmitFlags: _flags,
@@ -1758,11 +1765,27 @@ export class AssetConversionTransport {
 			nextLocalNonces,
 			...rest
 		} = msg;
-		const nonces = nextLocalNonces?.filter((n) => !n.fundingTxid.equals(txid));
+		const nonces = adopted
+			? nextLocalNonces
+			: nextLocalNonces?.filter((n) => !n.fundingTxid.equals(txid));
 		return encodeChannelReestablishMessage({
 			...rest,
 			...(nonces && nonces.length && { nextLocalNonces: nonces })
 		});
+	}
+
+	/** Whether a `channel-type` record of the channel has `txid` (display order) as its funding (#2151 Step 5b, 5.3). Never throws. */
+	private candidateAdopted(id: string, txid: string): boolean {
+		try {
+			return !!this.deps.storage
+				?.loadFinalChannelTypeRecords(id)
+				.some(
+					(r): boolean =>
+						Transaction.fromHex(r.funding.fundingTxHex).getId() === txid
+				);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
