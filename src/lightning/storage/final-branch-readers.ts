@@ -77,6 +77,16 @@ export interface IFinalBranchReaders {
 		channelId: string,
 		digest: string
 	): IFinalConversionExits | null;
+	/**
+	 * The retained conversion, dropped or not, whose plain parent is
+	 * `outpoint` and holds the commitment `txid`, read tolerantly behind the
+	 * row count (#2151 Step 5c1, section 2).
+	 */
+	finalConversionOfParent(
+		channelId: string,
+		outpoint: { txid: string; outputIndex: number },
+		txid: string
+	): IFinalConversionExits | null;
 	/** The records, oldest first, which bound each era. */
 	finalEraRecords(channelId: string): IFinalChannelTypeRecord[];
 	/** The type a plain branch's builder passes, or none when it is the opening's own. */

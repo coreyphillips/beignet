@@ -247,6 +247,13 @@ export class AssetSpliceTransport {
 		if (this.inbound.has(id) || this.queues.has(id)) return true;
 		if (!this.store.loadFinalOpeningSession(id)?.assetEvidence) return false;
 		try {
+			// Once a record exists, no durable begin record is a splice under
+			// way (#2151 Step 5c1, v1.2 item 3): the era 0 journal's last
+			// `peer-splice` no longer matches the receipt, which reads the
+			// record's member. Safe only while splices after a record stay
+			// refused; 5c2 must revisit it when it allows asset splices on an
+			// asset record.
+			if (channelTypeRecordsOf(this.store, id).length) return false;
 			return !!this.pending(id);
 		} catch {
 			return true;

@@ -27,6 +27,7 @@ import type { IAuxiliaryDualFunding } from '../channel/asset-opening-provider';
 import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import {
 	finalBranchReaders,
+	type FinalResolutionStates,
 	type IFinalChannelFunding
 } from '../storage/final-branch-readers';
 import {
@@ -325,11 +326,30 @@ export function finalOpeningOutputClaims(
 			ledger = conversionResolutionStates(
 				storage,
 				channelId,
-				readers.finalConversion(channelId, branch.digest ?? '')
+				readers.finalConversion(channelId, branch.digest ?? ''),
+				'candidate'
 			);
 		} else {
 			const era = branch.era ?? 0;
 			ledger = readers.loadFinalEraResolutionStates(channelId, era);
+			// A plain parent's commitment at a conversion's N, which the era's
+			// rows do not hold (#2151 Step 5c1, section 2 and v1.2 item 2): a
+			// splice writes no plain journal row, so after a splice with no
+			// round since, only the conversion's retained parent holds it. It
+			// goes through the secret lookup and the revoked check below.
+			if (!ledger || !holdsCommitment(ledger, parent)) {
+				const retained = conversionResolutionStates(
+					storage,
+					channelId,
+					readers.finalConversionOfParent(
+						channelId,
+						{ txid: branch.txid, outputIndex: branch.outputIndex },
+						parent.getId()
+					),
+					'parent'
+				);
+				if (retained) ledger = retained;
+			}
 			peerSecret = (s): Buffer | undefined =>
 				readers.loadFinalPeerSecret(channelId, s.height, s.point).secret ??
 				undefined;
@@ -534,16 +554,35 @@ export function finalOpeningOutputClaims(
 	return claims;
 }
 
-/** A pending plain candidate's views: its local and remote commitments at the conversion's height, and no revoked state. */
+/** Whether `states` hold `parent` as the claim below looks it up: our commitment, or the peer's revoked or current one. */
+function holdsCommitment(
+	states: NonNullable<FinalResolutionStates>,
+	parent: Transaction
+): boolean {
+	const matches = (s: { tx: Buffer }): boolean =>
+		Transaction.fromBuffer(s.tx).getId() === parent.getId();
+	return (
+		(states.locals?.length ? states.locals : [states.local]).some(matches) ||
+		states.revoked.some(matches) ||
+		states.remote.some(matches)
+	);
+}
+
+/**
+ * A retained plain branch's views: a pending candidate's, or since #2151
+ * Step 5c1 (section 2) a conversion's parent, with its local and remote
+ * commitments at the conversion's height, and no revoked state.
+ */
 function conversionResolutionStates(
 	storage: IFinalOpeningRuntime['storage'],
 	channelId: string,
 	exits: ReturnType<
 		NonNullable<ReturnType<typeof finalBranchReaders>>['finalConversion']
-	>
+	>,
+	side: 'parent' | 'candidate'
 ): ReturnType<typeof storage.loadFinalResolutionStates> {
 	const opening = storage.loadFinalDaemonOpening(channelId);
-	const branch = exits?.candidate;
+	const branch = exits?.[side];
 	if (!opening || !exits || branch?.type !== 'plain') return null;
 	const height = BigInt(exits.stateNumber);
 	type View = NonNullable<

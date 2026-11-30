@@ -13,7 +13,12 @@
  */
 import { createHash } from 'crypto';
 import * as bitcoin from 'bitcoinjs-lib';
+import type { BIP32Interface } from 'bip32';
 import { expect } from 'chai';
+import {
+	finalChannelOutputClaims,
+	type IFinalOutputClaim
+} from '../../../src/lightning/chain/final-output-claims';
 import { ASSET_CONVERSION_FUNDING_TEXTS } from '../../../src/lightning/channel/asset-conversion-transport';
 import type { ChannelManager } from '../../../src/lightning/channel/channel-manager';
 import { ChannelState } from '../../../src/lightning/channel/types';
@@ -806,5 +811,171 @@ export async function watchCandidateOutput(
 		confirmed,
 		settle,
 		stop: (): void => watcher.stop()
+	};
+}
+
+// ---------------------------------------------------------------------------
+// #2151 Step 5b, shared since Step 5c1: a start's watches and a chain
+// watcher over a manager that scans one funding output's spend
+// ---------------------------------------------------------------------------
+
+export interface IWatchArgs {
+	txid: string;
+	index: number;
+	depth: number;
+	script: Buffer;
+	value: number;
+	splice?: boolean;
+}
+
+/** The final watches manager `m` arms for channel `id` from now on, with every argument. */
+export function captureWatches(m: ChannelManager, id: string): IWatchArgs[] {
+	const out: IWatchArgs[] = [];
+	m.on(
+		'watch:final-opening',
+		(
+			cid: Buffer,
+			txid: string,
+			index: number,
+			depth: number,
+			script: Buffer,
+			value: number,
+			splice?: boolean
+		) => {
+			if (cid.toString('hex') === id)
+				out.push({
+					txid,
+					index,
+					depth,
+					script: Buffer.from(script),
+					value,
+					...(splice !== undefined && { splice })
+				});
+		}
+	);
+	return out;
+}
+
+export type ClaimBuilder = (
+	id: Buffer,
+	parent: bitcoin.Transaction,
+	destination: Buffer,
+	rate: number,
+	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
+) => IFinalOutputClaim[];
+
+/** The claim dispatcher of a wallet, as the node's chain watcher is given it. */
+export const dispatcher =
+	(storage: SqliteStorage, root: BIP32Interface): ClaimBuilder =>
+	(id, parent, destination, rate, trimmed): IFinalOutputClaim[] =>
+		finalChannelOutputClaims(
+			{ storage, root },
+			id,
+			parent,
+			destination,
+			rate,
+			undefined,
+			trimmed,
+			(cid) => storage.loadFinalChannelKind(cid)
+		);
+
+export interface ISpendWatch {
+	/** handleFundingSpent's spending txids for the channel. */
+	handled: string[];
+	/** funding:spent's spending txids. */
+	spent: string[];
+	/** Each claim build: the commitment and the claims. */
+	built: { parent: string; claims: IFinalOutputClaim[] }[];
+	block(height: number): Promise<void>;
+	stop(): void;
+}
+
+/**
+ * A chain watcher on a mock backend over manager `m`, watching one funding
+ * output with `history` on its script and no coin left, so a spend scan
+ * runs; `build` answers the claims (none by default).
+ */
+export async function spendWatch(
+	m: ChannelManager,
+	channelId: Buffer,
+	watch: IWatchArgs,
+	txs: bitcoin.Transaction[],
+	history: { txid: string; height: number }[],
+	tip: number,
+	build: ClaimBuilder = (): IFinalOutputClaim[] => []
+): Promise<ISpendWatch> {
+	const out: ISpendWatch = {
+		handled: [],
+		spent: [],
+		built: [],
+		block: async () => undefined,
+		stop: () => undefined
+	};
+	const backend = new TwoExitBackend();
+	for (const tx of txs) backend.setTransaction(tx);
+	backend.setHistory(computeScriptHash(watch.script), history);
+	const handle = m.handleFundingSpent;
+	m.handleFundingSpent = function (
+		this: ChannelManager,
+		...a: Parameters<ChannelManager['handleFundingSpent']>
+	): ReturnType<ChannelManager['handleFundingSpent']> {
+		if (a[0].equals(channelId)) out.handled.push(a[1].getId());
+		return handle.apply(this, a);
+	};
+	const watcher = new ChainWatcher({
+		backend,
+		channelManager: m,
+		missingDebounceMs: 0,
+		finalOutputClaims: ((...a: Parameters<ClaimBuilder>) => {
+			const claims = build(...a);
+			out.built.push({ parent: a[1].getId(), claims });
+			return claims;
+		}) as ClaimBuilder
+	} as never);
+	watcher.on('error', (): undefined => undefined);
+	watcher.on('funding:spent', (cid: Buffer, tx: bitcoin.Transaction) => {
+		if (cid.equals(channelId)) out.spent.push(tx.getId());
+	});
+	await watcher.start();
+	const tick = async (): Promise<void> => {
+		for (let n = 0; n < 60; n++)
+			await new Promise((done) => setImmediate(done));
+	};
+	backend.newBlock(tip);
+	await watcher.watchFinalFundingOutput(
+		channelId,
+		watch.txid,
+		watch.index,
+		watch.depth,
+		watch.script,
+		watch.value,
+		watch.splice
+	);
+	await tick();
+	out.block = async (height: number): Promise<void> => {
+		backend.newBlock(height);
+		await tick();
+	};
+	out.stop = (): void => {
+		watcher.stop();
+		m.handleFundingSpent = handle;
+	};
+	return out;
+}
+
+/** The watch arguments of a funding output, at `depth`. */
+export function watchOf(
+	tx: bitcoin.Transaction,
+	index: number,
+	depth: number,
+	splice?: boolean
+): IWatchArgs {
+	return {
+		txid: tx.getId(),
+		index,
+		depth,
+		script: Buffer.from(tx.outs[index].script),
+		value: tx.outs[index].value,
+		...(splice !== undefined && { splice })
 	};
 }

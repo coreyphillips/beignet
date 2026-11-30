@@ -19,6 +19,9 @@
  * pre-restart attempt's end exactly once (D1, R1 and R3), a copy that
  * cannot convert never runs the orphan rule (D2), and the four guards the
  * v2.2 mutation table left green get a test each (K12, K13, K14 and K17).
+ *
+ * #2151 Step 5c1 (3.3) adds R4: the startup sweep keeps a released
+ * candidate's record open when it cannot read that record.
  */
 import { expect } from 'chai';
 import { createHash } from 'crypto';
@@ -65,6 +68,7 @@ import {
 	updateRound,
 	type IConversionPair
 } from './helpers/conversion-managers';
+import { releasedPair } from './helpers/conversion-two-exits';
 
 const REF = Buffer.alloc(8, 0x4b);
 /** ASSET_CONVERSION_TEXTS.held. */
@@ -1164,6 +1168,44 @@ describe('Asset conversion orphans (#2151 step 4a, amendments B1 and B2)', funct
 			expect(held(m1, p.id)).to.equal(false);
 			p.link.clearRules();
 			p.link.held.splice(0);
+		});
+	});
+
+	describe('The sweep and a release (#2151 Step 5c1, 3.3)', () => {
+		it('R4: a crash whose sweep cannot read the open record of a released candidate leaves it released: no failed withdrawal is reported, the record stays open and the released entry is restored', async () => {
+			const x = await releasedPair(s, 'plain');
+			const p = x.p;
+			const side = x.G;
+			const base = rows(p, side);
+			expect(base % 2, "the released attempt's record is open").to.equal(1);
+			// The sweep lists the scope; its read of the open record throws.
+			let first = true;
+			const reads = failReads(p, side, (): boolean => {
+				const now = first;
+				first = false;
+				return now;
+			});
+			p.crash(side);
+			const reports = reportsOf(p.managers[side]);
+			await settleOnce();
+			sinon.restore();
+			expect(reads.count(), "the sweep's read of the record failed").to.equal(
+				1
+			);
+			expect(
+				reports.filter(([, reason]) => reason.startsWith(WITHDRAWAL_FAILED)),
+				'side ' + side + ' reports no failed withdrawal'
+			).to.deep.equal([]);
+			expect(rows(p, side), 'the record stays open').to.equal(base);
+			const m = p.managers[side] as unknown as {
+				assetConversion: {
+					releasedExit(id: string): { candidate: string } | undefined;
+				};
+			};
+			expect(
+				m.assetConversion.releasedExit(p.id)?.candidate,
+				'side ' + side + "'s released entry is restored"
+			).to.equal(x.cand);
 		});
 	});
 });

@@ -5,7 +5,8 @@ import {
 } from './asset-splice-update-transport';
 import {
 	channelTypeRecordsOf,
-	currentKindOf
+	currentKindOf,
+	type IFinalChannelTypeRecord
 } from '../storage/final-channel-type';
 import { releasedAssetUpdateFunding } from './asset-splice-update-ledger';
 import type { AssetUpdateChange } from './asset-splice-update-provider';
@@ -11553,8 +11554,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			return undefined;
 		try {
 			const storage = this.config.finalOpening!.storage;
+			// Once a record exists the live funding is the latest record's
+			// (#2151 Step 5c1, diff review M1): the asset splice summary then
+			// reads the opening's era 0 splice, which a coordinator that has
+			// tracked the channel since before the record still holds. 5c2
+			// must revisit this when it allows splices after a record.
 			const active =
 				storage.canSpliceDualFundedAssets &&
+				!channelTypeRecordsOf(storage, id).length &&
 				this.assetSpliceConfirmation?.hasChannel(id)
 					? storage.loadAssetSpliceFundingInfo(id).active?.candidate.funding
 					: undefined;
@@ -11957,33 +11964,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		const c = storage?.loadFinalOpening(id);
 		if (!c) return;
+		const records = channelTypeRecordsOf(storage!, id);
+		const released = this.releasedConversion(id);
+		if (released && this.releasedParentDepth(id, c, released, records)) return;
 		// A recorded channel lives on the record's funding, by the record's
 		// type, once its conversion's released entry is gone: until then the
 		// parent's hold applies (#2151 Step 5a, 5.5).
-		const recorded = channelTypeRecordsOf(storage!, id).at(-1);
-		if (recorded && !this.releasedConversion(id)) {
-			const txid = bitcoin.Transaction.fromHex(
-				recorded.funding.fundingTxHex
-			).getId();
-			const watched = !!this.finalDepthByChannel.get(id)?.has(txid);
-			const confirmed = watched || this.recordAtDepth(id, recorded);
-			// Only the watch's depth clears a close; the lock-depth rule never does.
-			if (watched) this.finalObservedClose.delete(id);
-			// A conversion's host confirmation imported an asset record's proofs
-			// (#2151 Step 5a, 4.3), as a splice's import does.
-			if (
-				recorded.type === 'asset' &&
-				finalBranchReaders(storage!)?.conversionOfFunding(id, txid)?.confirmed
-			)
-				// A held record is never spendable (#2151 Step 5b, v1.1 item 7).
-				this.finalTransport?.assetSpliceSpendable(
-					id,
-					confirmed && !this.conversionHeld(id)
-				);
-			else if (recorded.type === 'asset')
-				this.finalTransport?.assetFundingSpendable(id, confirmed);
-			else if (this.finalTransport?.hasDepth(id) !== confirmed)
-				this.finalTransport?.fundingDepth(id, confirmed);
+		const recorded = records.at(-1);
+		if (recorded && !released) {
+			this.recordDepth(id, recorded, false, true);
 			return;
 		}
 		if (
@@ -12038,6 +12027,100 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 		if (this.finalTransport?.hasDepth(id) !== depth)
 			this.finalTransport?.fundingDepth(id, depth);
+	}
+
+	/**
+	 * The depth of a channel with a release follows the release's parent, by
+	 * the parent's kind, before the asset splice block (#2151 Step 5c1,
+	 * v1.2 item 1 and v1.3 item 1). False leaves the caller's path.
+	 * - A record's funding: that record's path, a close cleared only by that
+	 *   funding's watch at depth.
+	 * - An era 0 splice (the opening's type): that outpoint's watch, by the
+	 *   asset splice gate on an asset opening, else by the plain gate.
+	 * - The opening: the caller's path, its txid and gate.
+	 * - A parent that does not read: the caller's path with no record, else
+	 *   the latest record's, which then clears no close.
+	 * The release's own hold applies in each, as before. The invariant: an
+	 * asset record whose import is unconfirmed is never a release's parent,
+	 * since a later conversion cannot start until the earlier one's
+	 * confirmation removes its released entry. So a record parent of the
+	 * asset type is a confirmed conversion's, and its path never reaches
+	 * `assetFundingSpendable`.
+	 */
+	private releasedParentDepth(
+		id: string,
+		opening: IFinalOpeningCandidate,
+		e: IReleasedConversionExit,
+		records: readonly IFinalChannelTypeRecord[]
+	): boolean {
+		const outpointOf = (f: {
+			fundingTxHex: string;
+			fundingOutputIndex: number;
+		}): string =>
+			bitcoin.Transaction.fromHex(f.fundingTxHex).getId() +
+			':' +
+			f.fundingOutputIndex;
+		const parent = e.parentOutpoint;
+		const record = parent
+			? records.find((r): boolean => outpointOf(r.funding) === parent)
+			: records.at(-1);
+		if (record) {
+			this.recordDepth(id, record, this.releasedDepthHeld(id), !!parent);
+			return true;
+		}
+		if (!parent || parent === outpointOf(opening)) return false;
+		const [txid] = parent.split(':');
+		const watched = !!this.finalDepthByChannel.get(id)?.has(txid);
+		const depth = watched || this.releasedDepthHeld(id);
+		const storage = this.config.finalOpening!.storage;
+		if (
+			storage.canOpenDualFundedAssets &&
+			storage.loadAssetOpeningEvidence(id)
+		) {
+			this.finalTransport?.assetSpliceSpendable(id, depth);
+			return true;
+		}
+		if (watched) this.finalObservedClose.delete(id);
+		if (this.finalTransport?.hasDepth(id) !== depth)
+			this.finalTransport?.fundingDepth(id, depth);
+		return true;
+	}
+
+	/**
+	 * A record's funding sets the depth by the record's type (#2151 Step 5a,
+	 * 5.5): its watch or the lock-depth rule, or `held`, the release's own
+	 * hold when the record is a release's parent (#2151 Step 5c1). Only the
+	 * watch's depth clears a close, and only when `clear`.
+	 */
+	private recordDepth(
+		id: string,
+		record: IFinalChannelTypeRecord,
+		held: boolean,
+		clear: boolean
+	): void {
+		const storage = this.config.finalOpening!.storage;
+		const txid = bitcoin.Transaction.fromHex(
+			record.funding.fundingTxHex
+		).getId();
+		const watched = !!this.finalDepthByChannel.get(id)?.has(txid);
+		const confirmed = watched || this.recordAtDepth(id, record) || held;
+		// Only the watch's depth clears a close; the lock-depth rule never does.
+		if (watched && clear) this.finalObservedClose.delete(id);
+		// A conversion's host confirmation imported an asset record's proofs
+		// (#2151 Step 5a, 4.3), as a splice's import does.
+		if (
+			record.type === 'asset' &&
+			finalBranchReaders(storage)?.conversionOfFunding(id, txid)?.confirmed
+		)
+			// A held record is never spendable (#2151 Step 5b, v1.1 item 7).
+			this.finalTransport?.assetSpliceSpendable(
+				id,
+				confirmed && !this.conversionHeld(id)
+			);
+		else if (record.type === 'asset')
+			this.finalTransport?.assetFundingSpendable(id, confirmed);
+		else if (this.finalTransport?.hasDepth(id) !== confirmed)
+			this.finalTransport?.fundingDepth(id, confirmed);
 	}
 
 	/**
