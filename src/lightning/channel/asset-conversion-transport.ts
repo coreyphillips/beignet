@@ -1423,7 +1423,9 @@ export class AssetConversionTransport {
 			// A late copy of round N stays a silent drop (v2.1 item 2).
 			if (names && e.funding?.peerCommit === payload.toString('hex'))
 				return true;
-			if (e.peerLocking) {
+			// Only one naming the candidate is parked (v2.1 items 2 and 9); any
+			// other is refused as before the lock.
+			if (names && e.peerLocking) {
 				this.park(id, e, type, payload);
 				return true;
 			}
