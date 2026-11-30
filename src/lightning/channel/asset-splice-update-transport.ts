@@ -173,8 +173,9 @@ export class AssetSpliceUpdateTransport {
 		 * whose funding left the chain after its adoption holds it (#2151
 		 * Step 5b, 6.4).
 		 */
-		private readonly refusal: (id: string) => string | undefined = () =>
-			undefined
+		private readonly refusal: (id: string) => string | undefined = ():
+			| string
+			| undefined => undefined
 	) {}
 	/** Resolves once the channel's queue has run what it held when called. Side-effect free. */
 	settled(id: string): Promise<void> {

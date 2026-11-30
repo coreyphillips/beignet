@@ -36,8 +36,9 @@ export class FinalCommitmentTransport {
 		 * 4a), and a conversion whose funding left the chain after its
 		 * adoption holds it for good (#2151 Step 5b, 6.4).
 		 */
-		private readonly refusal: (id: string) => string | undefined = () =>
-			undefined
+		private readonly refusal: (id: string) => string | undefined = ():
+			| string
+			| undefined => undefined
 	) {}
 
 	private requireReady(id: string): void {

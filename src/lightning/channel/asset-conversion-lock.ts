@@ -199,21 +199,25 @@ export class ConversionLockCoordinator {
 	 * leaves none. Since #2151 Step 5b (6.1) a confirmed conversion is taken
 	 * too, except, at a start with the tip known (v1.2 item 8), one whose
 	 * last `local` is past the inclusion window and that is not reconciled.
+	 * An entry with a `local` on disk starts with the tip that lock saw
+	 * (the diff review's D1), so a view below it after a start is a lower
+	 * tip, never a first absence.
 	 */
 	register(id: string, source: IConversionLockSource, tip = 0): void {
 		const k = key(id, source.candidate);
 		if (this.entries.has(k)) return;
 		const state = this.readers().conversionLockState(id, source.digest);
 		if (!state || state.dropped) return;
+		const local = state.locks
+			.filter((l): boolean => l.event.kind === 'local')
+			.at(-1)?.blockHeight;
 		if (
 			state.confirmed &&
-			!state.locks.some((l): boolean => l.event.kind === 'reconcile')
-		) {
-			const local = state.locks
-				.filter((l): boolean => l.event.kind === 'local')
-				.at(-1)?.blockHeight;
-			if (local !== undefined && pastWindow(local, tip)) return;
-		}
+			!state.locks.some((l): boolean => l.event.kind === 'reconcile') &&
+			local !== undefined &&
+			pastWindow(local, tip)
+		)
+			return;
 		const terms: IAssetSpliceLockTerms = {
 			channelId: id,
 			txid: source.candidate,
@@ -227,7 +231,10 @@ export class ConversionLockCoordinator {
 			terms,
 			chain: Promise.resolve(),
 			ticket: 0,
-			confirmed: !!state.confirmed
+			confirmed: !!state.confirmed,
+			// Our own lock proved the chain at its block plus the lock depth
+			// less one, the terms' lockDepth being `minimumDepth`.
+			...(local !== undefined && { tip: local + state.minimumDepth - 1 })
 		};
 		const e = entry as IEntry;
 		e.lock = new AssetSpliceLock(

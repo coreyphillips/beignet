@@ -235,7 +235,9 @@ export class AssetSpliceTransport {
 		 * in memory, by its record on disk (Step 4a), or by its hold after a
 		 * reorganisation (Step 5b, 6.4).
 		 */
-		private refusal: (id: string) => string | undefined = () => undefined
+		private refusal: (id: string) => string | undefined = ():
+			| string
+			| undefined => undefined
 	) {}
 	/**
 	 * Whether the channel has a splice under way: a durable begin record, an

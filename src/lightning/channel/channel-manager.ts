@@ -1143,6 +1143,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly conversionReadReports = new Set<string>();
 	/** Channels whose lineage read the lineage test reported (#2151 Step 5b). */
 	private readonly lineageReports = new Set<string>();
+	/** Channels whose funding list a start's earlier-funding watches reported (#2151 Step 5b). */
+	private readonly earlierWatchReports = new Set<string>();
 	/** Channels whose confirmation reconnected a parent-type connection, reported once (v2.3 item 1). */
 	private readonly conversionReconnected = new Set<string>();
 	private readonly assetOpening?: AssetOpeningCoordinator;
@@ -11476,8 +11478,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		try {
 			sources = finalBranchReaders(storage)?.finalFundingReferences(id) ?? [];
 		} catch (error) {
-			if (!this.lineageReports.has(id)) {
-				this.lineageReports.add(id);
+			if (!this.earlierWatchReports.has(id)) {
+				this.earlierWatchReports.add(id);
 				this.emitContained(
 					'error',
 					Buffer.from(id, 'hex'),
