@@ -202,13 +202,16 @@ export class ConversionLockCoordinator {
 	private journal(e: IEntry): IAssetSpliceLockEvent[] {
 		const state = this.readers().conversionLockState(e.id, e.source.digest);
 		if (!state) throw new Error(T.invalidJournal);
-		const events = state.locks.map((l) => l.event);
+		const events = state.locks.map((l): IAssetSpliceLockEvent => l.event);
 		if (!state.adopted) return events;
-		const reconcile = events.findIndex((v) => v.kind === 'reconcile');
+		const reconcile = events.findIndex((v): boolean => v.kind === 'reconcile');
 		const head = reconcile < 0 ? events : events.slice(0, reconcile);
 		const tail = reconcile < 0 ? [] : events.slice(reconcile);
-		const local = [...head].reverse().find((v) => v.kind === 'local');
-		if (local?.kind !== 'local' || !head.some((v) => v.kind === 'peer'))
+		const local = [...head].reverse().find((v): boolean => v.kind === 'local');
+		if (
+			local?.kind !== 'local' ||
+			!head.some((v): boolean => v.kind === 'peer')
+		)
 			throw new Error(T.invalidJournal);
 		return [
 			...head,
@@ -351,7 +354,9 @@ export class ConversionLockCoordinator {
 		e: IEntry
 	): { blockHash: string; height: number } | undefined {
 		const state = this.readers().conversionLockState(e.id, e.source.digest);
-		const last = state?.locks.filter((l) => l.event.kind === 'local').at(-1);
+		const last = state?.locks
+			.filter((l): boolean => l.event.kind === 'local')
+			.at(-1);
 		return last?.event.kind === 'local' && last.blockHeight
 			? { blockHash: last.event.blockHash, height: last.blockHeight }
 			: undefined;
@@ -372,7 +377,10 @@ export class ConversionLockCoordinator {
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !fresh()) return Promise.resolve();
-		return this.run(e, () => this.observed(e, height, prove, fresh));
+		return this.run(
+			e,
+			(): Promise<void> => this.observed(e, height, prove, fresh)
+		);
 	}
 
 	private async observed(
@@ -433,7 +441,7 @@ export class ConversionLockCoordinator {
 		} catch {
 			peer = true;
 		}
-		if (peer) this.contained(e.id, () => this.deps.parking(e.id, false));
+		if (peer) this.contained(e.id, (): void => this.deps.parking(e.id, false));
 	}
 
 	private contained(id: string, run: () => void): void {
@@ -458,7 +466,7 @@ export class ConversionLockCoordinator {
 		const local = this.lastLocal(e);
 		if (!local) return;
 		if (st.adopted) {
-			this.contained(e.id, () => this.deps.parking(e.id, true));
+			this.contained(e.id, (): void => this.deps.parking(e.id, true));
 			this.derived(e, local);
 			return;
 		}
@@ -466,7 +474,7 @@ export class ConversionLockCoordinator {
 		if (!wire || st.peerLocked || e.sent === local.blockHash) return;
 		if (!e.sample?.current()) return;
 		e.sent = local.blockHash;
-		this.contained(e.id, () => this.deps.send(e.source.peer, wire));
+		this.contained(e.id, (): void => this.deps.send(e.source.peer, wire));
 	}
 
 	/** 4.2, then 4.3: the attempt record's close, then the host's confirmation. */
@@ -502,8 +510,8 @@ export class ConversionLockCoordinator {
 				this.reportOnce(e.id, T.confirmFailed + message(error));
 				return;
 			}
-			await this.run(e, () => this.writeConfirmed(e, local));
-		})().catch((error: unknown) => {
+			await this.run(e, (): Promise<void> => this.writeConfirmed(e, local));
+		})().catch((error: unknown): void => {
 			if (e.confirming === local.blockHash) e.confirming = undefined;
 			this.reportOnce(e.id, message(error));
 		});
@@ -541,7 +549,7 @@ export class ConversionLockCoordinator {
 				channelId: Buffer.from(e.id, 'hex'),
 				fundingTxid: Buffer.from(e.terms.txid, 'hex').reverse()
 			});
-			this.contained(e.id, () => this.deps.send(e.source.peer, wire));
+			this.contained(e.id, (): void => this.deps.send(e.source.peer, wire));
 		}
 		this.entries.delete(k);
 		this.deps.confirmed(e.id, e.terms.txid, local.height);
@@ -575,12 +583,12 @@ export class ConversionLockCoordinator {
 		e.peerWriteError = undefined;
 		const pending = e.lock.peerLocked(txid);
 		const failed = e.peerWriteError;
-		pending.catch((error: unknown) => {
+		pending.catch((error: unknown): void => {
 			if (error !== failed) this.reportOnce(id, message(error));
 		});
 		if (failed !== undefined) {
 			this.reportOnce(id, message(failed));
-			this.contained(id, () => this.deps.parking(id, false));
+			this.contained(id, (): void => this.deps.parking(id, false));
 			return true;
 		}
 		// Only the new observation goes on the chain: no adoption runs in a handler.
@@ -591,7 +599,7 @@ export class ConversionLockCoordinator {
 				sample.height,
 				sample.prove,
 				sample.current
-			).then(undefined, (error: unknown) =>
+			).then(undefined, (error: unknown): void =>
 				this.reportOnce(id, message(error))
 			);
 		return true;
@@ -650,7 +658,9 @@ export class ConversionLockCoordinator {
 						sample.height,
 						sample.prove,
 						sample.current
-					).catch((error: unknown) => this.reportOnce(e.id, message(error)));
+					).catch((error: unknown): void =>
+						this.reportOnce(e.id, message(error))
+					);
 			}
 	}
 

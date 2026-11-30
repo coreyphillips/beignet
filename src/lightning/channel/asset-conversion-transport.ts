@@ -1133,8 +1133,8 @@ export class AssetConversionTransport {
 		try {
 			const releases = readers.releasedConversionAttempts(id);
 			if (!releases.length) return this.released.has(id);
-			if (releases.some((r) => !r.adopted)) return true;
-			return releases.some((r) => r.attempt === attempt);
+			if (releases.some((r): boolean => !r.adopted)) return true;
+			return releases.some((r): boolean => r.attempt === attempt);
 		} catch {
 			return true;
 		}
@@ -1310,7 +1310,7 @@ export class AssetConversionTransport {
 		// follows a peer lock already on disk.
 		const lock = this.deps.lock;
 		if (lock)
-			this.contained(id, () => {
+			this.contained(id, (): void => {
 				lock.register(id, {
 					peer,
 					digest: r.digest,
@@ -1818,10 +1818,13 @@ export class AssetConversionTransport {
 		const [from, to] = m.adopted
 			? [m.parent, m.candidate]
 			: [m.candidate, m.parent];
-		if (!nonces.some((n) => names(n, from)) || nonces.some((n) => names(n, to)))
+		if (
+			!nonces.some((n): boolean => names(n, from)) ||
+			nonces.some((n): boolean => names(n, to))
+		)
 			return undefined;
 		if (m.adopted && !m.peerNextNonce) return undefined;
-		return nonces.map((n) =>
+		return nonces.map((n): { fundingTxid: Buffer; nonce: Buffer } =>
 			names(n, from)
 				? {
 						fundingTxid: hash(to),

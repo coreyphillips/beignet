@@ -1627,7 +1627,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const conversion = this.assetConversion;
 		this.finalTransport?.setConversionReconnect({
 			fields: (id, peer) => conversion.reconnectFields(id, peer),
-			locked: (id, peer, current) =>
+			locked: (
+				id,
+				peer,
+				current
+			): { txid: Buffer; retransmitFlags: number } | undefined =>
 				conversion.reconnectLocked(id, peer, current),
 			reconnect: (id, peer, payload, known) =>
 				conversion.reconnect(id, peer, payload, known),
@@ -4405,7 +4409,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			.catch((error) => this.emitContained('error', null, error.message));
 		void this.conversionLock
 			?.reconnected(peerPubkey)
-			.catch((error) => this.emitContained('error', null, error.message));
+			.catch((error): void => this.emitContained('error', null, error.message));
 		this.finalTransport?.reconnected(peerPubkey);
 		for (const channel of this.getChannelsByPeer(peerPubkey)) {
 			if (channel.getState() === ChannelState.AWAITING_REESTABLISH) {

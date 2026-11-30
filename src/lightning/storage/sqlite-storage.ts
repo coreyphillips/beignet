@@ -68,6 +68,7 @@ import {
 import {
 	registerFinalBranchReaders,
 	type IAssetConversionParent,
+	type IFinalBranchReaders,
 	type IFinalChannelFunding
 } from './final-branch-readers';
 import {
@@ -1050,20 +1051,32 @@ export class SqliteStorage implements IStorageBackend {
 			loadFinalPeerSecrets: (id) => this.loadFinalPeerSecrets(id),
 			finalPeerSecretScope: (run) => this.finalPeerSecretScope(run),
 			conversionRows: (id) => this.finalBranchRows(id, 'conversion'),
-			conversionChannels: () => this.conversionChannels(),
-			conversionTypeInput: (id, digest) => this.conversionTypeInput(id, digest),
-			checkFinalChannelType: (id, input, root) =>
+			conversionChannels: (): string[] => this.conversionChannels(),
+			conversionTypeInput: (id, digest): IFinalChannelTypeInput =>
+				this.conversionTypeInput(id, digest),
+			checkFinalChannelType: (id, input, root): void =>
 				this.checkFinalChannelType(id, input, root),
-			recordFinalConversionLock: (id, digest, event, blockHeight) =>
+			recordFinalConversionLock: (id, digest, event, blockHeight): void =>
 				this.recordFinalConversionLock(id, digest, event, blockHeight),
-			recordFinalConversionConfirmed: (id, digest, txid, blockHash) =>
+			recordFinalConversionConfirmed: (id, digest, txid, blockHash): boolean =>
 				this.recordFinalConversionConfirmed(id, digest, txid, blockHash),
-			closeAdoptedConversionAttempt: (id, sequence) =>
+			closeAdoptedConversionAttempt: (id, sequence): void =>
 				this.closeAdoptedConversionAttempt(id, sequence),
-			conversionLockState: (id, digest) => this.conversionLockState(id, digest),
-			releasedConversionAttempts: (id) => this.releasedConversionAttempts(id),
-			conversionOfFunding: (id, txid) => this.conversionOfFunding(id, txid),
-			typeLedgerHeight: (id) => this.typeLedgerHeight(id),
+			conversionLockState: (
+				id,
+				digest
+			): ReturnType<IFinalBranchReaders['conversionLockState']> =>
+				this.conversionLockState(id, digest),
+			releasedConversionAttempts: (
+				id
+			): { attempt: string; adopted: boolean }[] =>
+				this.releasedConversionAttempts(id),
+			conversionOfFunding: (
+				id,
+				txid
+			): ReturnType<IFinalBranchReaders['conversionOfFunding']> =>
+				this.conversionOfFunding(id, txid),
+			typeLedgerHeight: (id): number | undefined => this.typeLedgerHeight(id),
 			assetConversionParent: (id, digest) =>
 				this.assetConversionParent(id, digest),
 			recordConversionAttempt: (id, fields) =>
@@ -3715,7 +3728,9 @@ export class SqliteStorage implements IStorageBackend {
 			return [];
 		// A confirmed candidate is the channel's funding (#2151 Step 5a, 4.1).
 		return this.finalConversions(channelId)
-			.filter((c) => c.released && !c.dropped && c.funding && !c.confirmed)
+			.filter(
+				(c): boolean => c.released && !c.dropped && !!c.funding && !c.confirmed
+			)
 			.map(releasedFinalConversion);
 	}
 
@@ -3747,15 +3762,17 @@ export class SqliteStorage implements IStorageBackend {
 			txid: Transaction.fromHex(c.funding.terms.parent).getId(),
 			outputIndex: c.funding.terms.parentIndex
 		};
-		return (this.channelTypeState(channelId)?.records ?? []).some((r) => {
-			const o = outpointOf(r.funding);
-			return (
-				o.txid === c.candidate.fundingTxid &&
-				o.outputIndex === c.candidate.outputIndex &&
-				r.parent.txid === parent.txid &&
-				r.parent.outputIndex === parent.outputIndex
-			);
-		});
+		return (this.channelTypeState(channelId)?.records ?? []).some(
+			(r): boolean => {
+				const o = outpointOf(r.funding);
+				return (
+					o.txid === c.candidate.fundingTxid &&
+					o.outputIndex === c.candidate.outputIndex &&
+					r.parent.txid === parent.txid &&
+					r.parent.outputIndex === parent.outputIndex
+				);
+			}
+		);
 	}
 
 	/** Append one conversion event once the scope, with it, still reads strictly. */
@@ -3853,7 +3870,7 @@ export class SqliteStorage implements IStorageBackend {
 		)
 			throw new Error(refused);
 		const adopted = this.finalConversions(channelId).some(
-			(c) =>
+			(c): boolean =>
 				c.released &&
 				!c.dropped &&
 				c.funding?.attempt === open.attempt &&
@@ -3882,15 +3899,19 @@ export class SqliteStorage implements IStorageBackend {
 		minimumDepth: number;
 		adopted: boolean;
 	} | null {
-		const c = this.finalConversions(channelId).find((x) => x.digest === digest);
+		const c = this.finalConversions(channelId).find(
+			(x): boolean => x.digest === digest
+		);
 		if (!c?.released || !c.funding) return null;
 		return {
-			locks: c.locks.map((event, i) => ({
-				event: copyJson(event),
-				...(c.lockHeights[i] !== undefined && {
-					blockHeight: c.lockHeights[i]
+			locks: c.locks.map(
+				(event, i): { event: IAssetSpliceLockEvent; blockHeight?: number } => ({
+					event: copyJson(event),
+					...(c.lockHeights[i] !== undefined && {
+						blockHeight: c.lockHeights[i]
+					})
 				})
-			})),
+			),
 			...(c.confirmed && { confirmed: { ...c.confirmed } }),
 			dropped: c.dropped,
 			minimumDepth: c.candidate.minimumDepth,
@@ -3906,8 +3927,8 @@ export class SqliteStorage implements IStorageBackend {
 		channelId: string
 	): { attempt: string; adopted: boolean }[] {
 		return this.finalConversions(channelId)
-			.filter((c) => c.released && !c.dropped && c.funding)
-			.map((c) => ({
+			.filter((c): boolean => c.released && !c.dropped && !!c.funding)
+			.map((c): { attempt: string; adopted: boolean } => ({
 				attempt: c.funding!.attempt,
 				adopted: this.conversionAdopted(channelId, c)
 			}));
@@ -3945,7 +3966,8 @@ export class SqliteStorage implements IStorageBackend {
 		  }
 		| undefined {
 		const c = this.finalConversions(channelId, true).find(
-			(x) => x.released && !x.dropped && x.candidate.fundingTxid === txid
+			(x): boolean =>
+				x.released && !x.dropped && x.candidate.fundingTxid === txid
 		);
 		if (!c?.funding) return undefined;
 		let peerNextNonce: string | undefined;
@@ -3981,7 +4003,7 @@ export class SqliteStorage implements IStorageBackend {
 			if (!this.canConvertAssetChannels || !/^[0-9a-f]{64}$/.test(channelId))
 				throw new Error(needs);
 			const c = this.finalConversions(channelId).find(
-				(x) => x.digest === digest
+				(x): boolean => x.digest === digest
 			);
 			const f = c?.funding;
 			const opening = this.finalOpeningRecord(channelId);
@@ -4344,7 +4366,7 @@ export class SqliteStorage implements IStorageBackend {
 					try {
 						if (
 							this.finalConversions(id).some(
-								(c) =>
+								(c): boolean =>
 									c.released &&
 									!c.dropped &&
 									c.funding?.attempt === record.attempt &&

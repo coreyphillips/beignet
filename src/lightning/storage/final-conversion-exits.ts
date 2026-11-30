@@ -592,8 +592,8 @@ export function checkedFinalConversions(
 			if (
 				hex(event.txid, 32) !==
 					Transaction.fromHex(c.funding.unsigned).getId() ||
-				!c.locks.some((l) => l.kind === 'local') ||
-				!c.locks.some((l) => l.kind === 'peer')
+				!c.locks.some((l): boolean => l.kind === 'local') ||
+				!c.locks.some((l): boolean => l.kind === 'peer')
 			)
 				invalid();
 			c.confirmed = { txid: event.txid, blockHash: hex(event.blockHash, 32) };
@@ -638,12 +638,13 @@ function checkedLockEvent(
 	)
 		invalid();
 	const before = c.locks;
-	if (before.some((l) => l.kind === 'reconcile')) invalid();
+	if (before.some((l): boolean => l.kind === 'reconcile')) invalid();
 	if (before.length && before[0].terms.channelId !== t.channelId) invalid();
-	if (e.kind === 'peer' && before.some((l) => l.kind === 'peer')) invalid();
+	if (e.kind === 'peer' && before.some((l): boolean => l.kind === 'peer'))
+		invalid();
 	if (e.kind === 'local') {
 		hex(e.blockHash, 32);
-		const last = [...before].reverse().find((l) => l.kind === 'local');
+		const last = [...before].reverse().find((l): boolean => l.kind === 'local');
 		if (last?.kind === 'local' && last.blockHash === e.blockHash) invalid();
 	}
 	return JSON.parse(JSON.stringify(e)) as IAssetSpliceLockEvent;
