@@ -221,6 +221,30 @@ describe('Asset conversion adoption 2 (#2151 Step 5a, sections 2.6, 4.3 to 4.5 a
 				expect(quietOf(r, i)).to.equal(false);
 			});
 
+			it('B3b (gap pin). after a restart with the record on disk, a verify that refuses is not asked and the confirmation lands (v2.1 item 7)', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.K;
+				r.p.hosts[i].lockConfirm = (): never => {
+					throw new Error('host down');
+				};
+				await lockBoth(r, r.G);
+				expect(adopted(r, i)).to.equal(true);
+				expect(confirmedRows(r, i)).to.deep.equal([]);
+				await r.p.restart(i);
+				await settleLong(r.p);
+				r.p.hosts[i].lockVerify = (): never => {
+					throw new Error('the funding output is spent');
+				};
+				r.p.hosts[i].lockConfirm = (): undefined => undefined;
+				const verifies = callsOf(r, i, 'verifyConversionFunding').length;
+				await lockSide(r, i);
+				expect(confirmedRows(r, i), 'confirmed').to.have.length(1);
+				expect(
+					callsOf(r, i, 'verifyConversionFunding').length,
+					'no verify after the record'
+				).to.equal(verifies);
+			});
+
 			for (const point of [
 				'the record',
 				'the close',

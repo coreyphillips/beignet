@@ -9,7 +9,7 @@ import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
 import { completeRecoveryHost } from './helpers/asset-conversion-node';
 import { completeAssetConversionHost } from './helpers/conversion-modules';
-import { MessageType } from './helpers/conversion-funding';
+import { FUNDING_TEXTS as F, MessageType } from './helpers/conversion-funding';
 import {
 	candidateConfirmed,
 	exitOn,
@@ -25,7 +25,10 @@ import { Transaction } from 'bitcoinjs-lib';
 import {
 	callsOf,
 	ctxOf,
+	deferred,
+	deliverNow,
 	DIRECTION,
+	adopted,
 	hasConversionLock,
 	LOCK_TEXTS,
 	lockKinds,
@@ -330,6 +333,46 @@ describe('Asset conversion lock 1 (#2151 Step 5a, sections 2 and 8)', function (
 					hasConversionLock(r.p.managers[r.G], r.p.id, r.cand),
 					'no lock over an unreadable scope'
 				).to.equal(false);
+			});
+
+			it("L6b (gap pin). on an unreadable entry the candidate's splice_locked starts no parking: the update after it in the turn is refused as before the lock (2.5)", async () => {
+				const r = await lockRun(s, kind);
+				plantR5(r, r.G);
+				const mark = r.p.link.sent.length;
+				deliverNow(r, r.G, [
+					{
+						type: MessageType.SPLICE_LOCKED,
+						payload: spliceLockedFor(r, r.cand)
+					},
+					{
+						type: MessageType.UPDATE_FEE,
+						payload: Buffer.concat([r.p.channelId, Buffer.alloc(96)])
+					}
+				]);
+				await settleLong(r.p);
+				expect(warnings(r, r.G, mark), 'refused, not parked').to.deep.equal([
+					F.releasedUpdate
+				]);
+				expect(lockRows(r, r.G), 'nothing written').to.deep.equal([]);
+			});
+
+			it('L4b (gap pin). a close seen while our verify is out leaves the lock unadopted after the peer locked, and our splice_locked is not sent (2.6, 2.7)', async () => {
+				const r = await lockRun(s, kind);
+				const b = r.G;
+				expect(await lockSide(r, r.K)).to.equal('ok');
+				expect(lockKinds(r, b), "the peer's lock").to.deep.equal(['peer']);
+				const verify = deferred();
+				r.p.hosts[b].lockVerify = (): Promise<void> => verify.promise;
+				const mark = r.p.link.sent.length;
+				const observed = lockSide(r, b);
+				await settleLong(r.p);
+				const close = Transaction.fromBuffer(exitOn(r, r.K, r.parent));
+				spent(r, b, close, r.height, parentOutpoint(r));
+				verify.resolve();
+				expect(await observed).to.equal('ok');
+				expect(lockKinds(r, b)).to.deep.equal(['peer', 'local']);
+				expect(adopted(r, b), 'not adopted while closed').to.equal(false);
+				expect(lockedSent(r, b, mark), 'no splice_locked').to.deep.equal([]);
 			});
 
 			it('L7. a duplicate lock in one turn writes peer once, with no warning (2.5)', async () => {

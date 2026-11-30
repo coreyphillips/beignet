@@ -455,6 +455,30 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 				).to.have.length(1);
 			});
 
+			it('U12b (gap pin). a message parked before a lasting refusal is refused with it: one warning, then a disconnect (v2.1 item 4)', async () => {
+				const r = await lockRun(s, kind);
+				const A = r.G;
+				(
+					r.p.stores[A] as unknown as Record<string, unknown>
+				).appendFinalChannelType = (): never => {
+					throw new Error('refused for good');
+				};
+				expect(await lockSide(r, r.K)).to.equal('ok');
+				expect(lockKinds(r, A), "the peer's lock").to.deep.equal(['peer']);
+				const [type, payload] = junk(r).update_fee;
+				const mark = r.p.link.sent.length;
+				const recycled = r.p.recycled[A].length;
+				deliverNow(r, A, [{ type, payload }]);
+				await settleLong(r.p);
+				expect(warnings(r, A, mark), 'parked').to.deep.equal([]);
+				await lockSide(r, A);
+				expect(adopted(r, A)).to.equal(false);
+				expect(warnings(r, A, mark), 'refused at the fault').to.deep.equal([
+					F.releasedUpdate
+				]);
+				expect(r.p.recycled[A].length, 'one disconnect').to.equal(recycled + 1);
+			});
+
 			it("U12. an append still refused after the peer's lock is a fault: reported once, the peer's messages refused as before the lock, and force close available (v2.1 item 4)", async () => {
 				const r = await lockRun(s, kind);
 				const A = r.G;
