@@ -194,6 +194,8 @@ export interface IFinalBranchReaders {
 	releasedConversionAttempts(
 		channelId: string
 	): { attempt: string; adopted: boolean }[];
+	/** The current type's commitment height on the live funding, or undefined when it does not read (#2151 Step 5a, v2.4 item 5). */
+	typeLedgerHeight(channelId: string): number | undefined;
 	/**
 	 * The released conversion whose candidate is `txid`, read tolerantly: its
 	 * lock depth and confirmation (v2.1 item 3), its parent's txid and the

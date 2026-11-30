@@ -1745,8 +1745,9 @@ export class AssetConversionTransport {
 	/**
 	 * A channel's conversion as a reestablish sees it (#2151 Step 5a, section
 	 * 7): a live lock entry for its released candidate, or a record a
-	 * conversion adopted, with the parent and candidate txids and whether
-	 * our record exists. Undefined for any other channel. Never throws.
+	 * conversion adopted while the channel still stands at the record's
+	 * state, with the parent and candidate txids and whether our record
+	 * exists. Undefined for any other channel. Never throws.
 	 */
 	private mixedState(id: string, peer: string): IMixedState | undefined {
 		const storage = this.deps.storage;
@@ -1772,7 +1773,14 @@ export class AssetConversionTransport {
 				};
 			if (e) return undefined;
 			const record = storage.loadFinalChannelTypeRecords(id).at(-1);
-			if (!record) return undefined;
+			// It ends with the record's state: once a commitment round in the
+			// new type completed, the peer's reestablish reaches the validators
+			// unchanged (v2.4 item 5).
+			if (
+				!record ||
+				readers.typeLedgerHeight(id) !== Number(record.stateNumber)
+			)
+				return undefined;
 			const candidate = Transaction.fromHex(
 				record.funding.fundingTxHex
 			).getId();

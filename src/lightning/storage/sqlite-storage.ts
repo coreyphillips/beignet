@@ -1063,6 +1063,7 @@ export class SqliteStorage implements IStorageBackend {
 			conversionLockState: (id, digest) => this.conversionLockState(id, digest),
 			releasedConversionAttempts: (id) => this.releasedConversionAttempts(id),
 			conversionOfFunding: (id, txid) => this.conversionOfFunding(id, txid),
+			typeLedgerHeight: (id) => this.typeLedgerHeight(id),
 			assetConversionParent: (id, digest) =>
 				this.assetConversionParent(id, digest),
 			recordConversionAttempt: (id, fields) =>
@@ -3910,6 +3911,21 @@ export class SqliteStorage implements IStorageBackend {
 				attempt: c.funding!.attempt,
 				adopted: this.conversionAdopted(channelId, c)
 			}));
+	}
+
+	/**
+	 * The current type's commitment height on the live funding (#2151 Step
+	 * 5a, v2.4 item 5), or undefined when the ledger does not read.
+	 */
+	private typeLedgerHeight(channelId: string): number | undefined {
+		try {
+			const opening = this.finalOpeningRecord(channelId);
+			const state = this.channelTypeState(channelId);
+			if (!opening || !state) return undefined;
+			return this.typeLedgerAt(opening, state.current).height;
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
