@@ -6,7 +6,9 @@
  * two counted absences at rising tips. The regtest showed why: one
  * reorganisation gives a first absence that still carries the tip at
  * which the funding was just seen. After a restart the tip our own lock
- * saw (v1.4 item 1) is the sighting. Each case runs for a confirmed entry
+ * saw (v1.4 item 1) is the sighting, and also the highest tip: an anchor
+ * on another block below it is a lower tip (V11). Each case runs for a
+ * confirmed entry
  * and an adopted, unconfirmed one, on both pairs; the other guard rules
  * are in asset-conversion-reorg-guard.test.ts.
  */
@@ -23,6 +25,7 @@ import {
 	lockRun,
 	lockSide,
 	PAIRS,
+	remine,
 	settleLong,
 	type ILockRun
 } from './helpers/conversion-lock';
@@ -83,6 +86,20 @@ describe('Asset conversion reorganisation guard 2 (#2151 Step 5b, v1.4 item 2)',
 					await lockSide(r, i, { tip: floor + 1, height: undefined });
 					expect(lockKinds(r, i), 'nothing written').to.deep.equal(rows);
 					await lockSide(r, i, { tip: floor + 2, height: undefined });
+					expect(lockKinds(r, i)).to.deep.equal([...rows, 'reconcile']);
+				});
+
+				it("V11 (v1.4 item 1, the diff review's D1). after a restart an anchor on another block at a tip below our own lock's tip writes nothing, and at that tip it reconciles", async () => {
+					const { r, i } = await adoptedRun(kind, state);
+					await r.p.restart(i);
+					r.p.managers[i].restoreFinalOpeningBroadcasts();
+					await settleLong(r.p);
+					const floor = r.height + r.depth - 1;
+					const rows = lockKinds(r, i);
+					remine(r);
+					expect(await lockSide(r, i, { tip: floor - 1 })).to.equal('ok');
+					expect(lockKinds(r, i), 'a lower tip').to.deep.equal(rows);
+					expect(await lockSide(r, i, { tip: floor })).to.equal('ok');
 					expect(lockKinds(r, i)).to.deep.equal([...rows, 'reconcile']);
 				});
 			});
