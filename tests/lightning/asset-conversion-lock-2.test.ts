@@ -13,6 +13,7 @@ import {
 	computeScriptHash
 } from '../../src/lightning/chain/chain-watcher';
 import { never } from './helpers/conversion-managers';
+import type { IAssetSpliceAnchor } from '../../src/lightning/channel/asset-splice-lock';
 import {
 	candidateTx,
 	closeOf,
@@ -32,6 +33,7 @@ import {
 	lockRows,
 	lockRun,
 	lockSide,
+	observeOf,
 	PAIR_HEIGHT,
 	PAIRS,
 	reportsOf,
@@ -258,6 +260,43 @@ describe('Asset conversion lock 2 (#2151 Step 5a, sections 2 and 8)', function (
 				'the close is seen'
 			).to.equal(exit);
 			w.watcher.stop();
+		});
+
+		it(`L15 (${kind}, recheck pin). checks while our verify is out leave one pending observation, which runs with the newest arguments (v2.5 item 2)`, async () => {
+			const r = await lockRun(s, kind);
+			const i = r.G;
+			const gate = deferred();
+			r.p.hosts[i].lockVerify = (): Promise<void> => gate.promise;
+			const observe = observeOf(r.p.managers[i]);
+			r.p.managers[i].handleNewBlock(r.chain.tipHeight);
+			const proved = [0, 0, 0, 0];
+			const prover =
+				(k: number) =>
+				(h: number): Promise<IAssetSpliceAnchor> => {
+					proved[k]++;
+					return r.chain.prove(r.cand, h);
+				};
+			const fresh = (): boolean => true;
+			const first = observe(r.p.id, r.cand, r.height, prover(0), fresh);
+			for (let k = 0; k < 50; k++) {
+				if (callsOf(r, i, 'verifyConversionFunding').length) break;
+				await tick(10);
+			}
+			expect(
+				callsOf(r, i, 'verifyConversionFunding').length,
+				'verify out'
+			).to.equal(1);
+			const later = [1, 2, 3].map(
+				(k): Promise<void> =>
+					observe(r.p.id, r.cand, r.height, prover(k), fresh)
+			);
+			gate.resolve();
+			await Promise.all([first, ...later]);
+			await settleLong(r.p);
+			expect(proved, 'the first, then only the newest').to.deep.equal([
+				1, 0, 0, 1
+			]);
+			expect(lockKinds(r, i)).to.deep.equal(['local']);
 		});
 
 		it(`L13 (${kind}). an append after the history changed under it is refused with "Asset conversion lock history changed" and writes nothing (2.2)`, async () => {

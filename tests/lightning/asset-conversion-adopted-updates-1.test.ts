@@ -480,13 +480,32 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 				expect(confirms).to.equal(2);
 			});
 
-			it('U2c (review pin). a throw in the confirmation step drops what was parked, recycles the peer once and reports (v2.4 item 8)', async () => {
+			it('U2c (review and recheck pin). a throw in the confirmation step drops what was parked, unreplayed and unanswered, recycles the peer once and reports (v2.4 item 8, v2.5 item 3)', async () => {
 				const r = await lockRun(s, kind);
 				const A = r.G;
 				const confirm = deferred();
 				r.p.hosts[A].lockConfirm = (): Promise<void> => confirm.promise;
 				await lockBoth(r, r.K);
 				expect(adopted(r, A)).to.equal(true);
+				// One message parked before the throw (v2.5 item 3).
+				const [type, payload] = junk(r).update_fee;
+				const mark = r.p.link.sent.length;
+				deliverNow(r, A, [{ type, payload }]);
+				await settleLong(r.p);
+				expect(warnings(r, A, mark), 'parked').to.deep.equal([]);
+				const replayed: number[] = [];
+				const handle = r.p.managers[A] as unknown as Record<
+					string,
+					(...a: unknown[]) => unknown
+				>;
+				const handleMessage = handle.handleMessage;
+				handle.handleMessage = function (
+					this: unknown,
+					...a: unknown[]
+				): unknown {
+					replayed.push(a[1] as number);
+					return handleMessage.apply(this, a);
+				};
 				const m = r.p.managers[A] as unknown as {
 					updateFinalDepth(id: string): void;
 				};
@@ -500,14 +519,27 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 					original.call(this, id);
 				};
 				const recycled = r.p.recycled[A].length;
+				const sent = r.p.link.sent.length;
 				confirm.resolve();
 				await settleLong(r.p);
 				m.updateFinalDepth = original;
+				handle.handleMessage = handleMessage;
 				expect(confirmedRows(r, A)).to.have.length(1);
 				expect(reportsOf(r, A, 'planted depth failure')).to.deep.equal([
 					'planted depth failure'
 				]);
 				expect(r.p.recycled[A].length, 'one recycle').to.equal(recycled + 1);
+				expect(
+					replayed.filter((t) => t === type),
+					'the parked message is not replayed'
+				).to.deep.equal([]);
+				expect(
+					r.p.link.sent
+						.slice(sent)
+						.filter((w) => w.from === A && w.type !== MessageType.SPLICE_LOCKED)
+						.map((w) => w.type),
+					'nothing answers it'
+				).to.deep.equal([]);
 			});
 
 			it('Z2 (review pin). a commitment_signed that does not name the candidate stays refused while parking (v2.1 items 2 and 9)', async () => {
