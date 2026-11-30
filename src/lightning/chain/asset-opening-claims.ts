@@ -56,7 +56,9 @@ export function assetOpeningOutputClaims(
 	const opening = storage.loadFinalDaemonOpening(id);
 	// A branch (#2151 step 2b) carries its own asset base, also on a plain
 	// opening. Collateral stays keyed by the current asset markers: an old
-	// asset era's payout reporting after a record to plain is Step 5's.
+	// asset era after a record to plain has no marker and no listing
+	// consumer, and its commitments, revoked ones too, are claimed here by
+	// their branch's asset type (#2151 Step 5b, section 4).
 	if (
 		(!branch &&
 			(recordedChannelType(storage, id) || !opening?.session.assetEvidence)) ||

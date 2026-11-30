@@ -1163,6 +1163,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			confirmed: boolean;
 			present: boolean;
 			spentPayoutParent?: string;
+			/** The latest asset record's funding txid, for a record's marker (#2151 Step 5b, section 4). */
+			record?: string;
 		}
 	>();
 	private readonly finalDepthByChannel = new Map<string, Set<string>>();
@@ -1802,7 +1804,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * depth follows the record, the parked messages are replayed in arrival
 	 * order, `splice:complete` is emitted and the told pass is queued. Our
 	 * verified lock's height is the record funding's observed height until
-	 * the chain watcher reports one, so the depth does not flap.
+	 * the chain watcher reports one, so the depth does not flap. Since #2151
+	 * Step 5b (section 7) the depth and a record to an asset's marker each
+	 * run in their own containment, and the step goes on past a throw.
 	 */
 	private conversionConfirmed(id: string, txid: string, height: number): void {
 		const conversion = this.assetConversion;
@@ -1821,6 +1825,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			recycled = true;
 			this.peerManager?.recyclePeer(peer, 1000);
 		};
+		const report = (error: unknown): void =>
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				error instanceof Error ? error.message : String(error)
+			);
+		// The depth in its own containment: a throw is reported and the step
+		// goes on (#2151 Step 5b, section 7).
 		try {
 			const seen = this.finalObservedFunding.get(id) ?? new Map();
 			if (!seen.has(txid)) {
@@ -1828,6 +1840,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				this.finalObservedFunding.set(id, seen);
 			}
 			this.updateFinalDepth(id);
+		} catch (error) {
+			report(error);
+		}
+		// A record to an asset gets its collateral marker (#2151 Step 5b,
+		// section 4), in its own containment.
+		try {
+			this.recordMarker(id);
+		} catch (error) {
+			report(error);
+		}
+		try {
 			// A connection reestablished before our record holds the parent's
 			// nonces: it reconnects once, with no warning, and the peer
 			// retransmits what it parked (v2.3 item 1).
@@ -1857,11 +1880,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// The entry is gone: what it parked is dropped, and the peer
 			// reconnects once to retransmit it (v2.4 item 8).
 			recycle();
-			this.emitContained(
-				'error',
-				Buffer.from(id, 'hex'),
-				error instanceof Error ? error.message : String(error)
-			);
+			report(error);
 		}
 	}
 
@@ -11299,7 +11318,39 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		);
 	}
 
-	/** Asset markers follow the current type: a channel recorded since its watch loses them at the next block. */
+	/**
+	 * A channel converted to an asset holds one collateral marker, for its
+	 * latest record's funding (#2151 Step 5b, section 4 and v1.1 item 3),
+	 * made at the confirmation and at every start from that funding's
+	 * current observation, and mapping its txid. Its reports at a height
+	 * then set it; `forgetFinalFundingConfirmation` clears it. Nothing else
+	 * of the asset era is added: `assetOpeningAnchor` still answers none.
+	 */
+	private recordMarker(id: string): void {
+		const storage = this.config.finalOpening?.storage;
+		const markers = this.assetCollateral as
+			| typeof this.assetCollateral
+			| undefined;
+		if (!storage || !markers) return;
+		const record = channelTypeRecordsOf(storage, id).at(-1);
+		if (record?.type !== 'asset') return;
+		const txid = bitcoin.Transaction.fromHex(
+			record.funding.fundingTxHex
+		).getId();
+		if (markers.get(id)?.record === txid) return;
+		for (const [funding, owner] of this.assetFundingChannels)
+			if (owner === id) this.assetFundingChannels.delete(funding);
+		const seen = this.finalObservedFunding.get(id)?.get(txid);
+		this.assetFundingChannels.set(txid, id);
+		markers.set(id, {
+			accepted: false,
+			present: seen !== undefined,
+			confirmed: !!seen && seen.height > 0,
+			record: txid
+		});
+	}
+
+	/** Asset markers follow the current type: a channel whose latest record is plain loses them at the next block (#2151 Step 5b, section 4). */
 	private rereadAssetMarkers(): void {
 		const storage = this.config.finalOpening?.storage;
 		// A manager assembled without its fields (a test double) has no markers.
@@ -11309,9 +11360,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (!storage || !markers?.size) return;
 		for (const id of [...markers.keys()]) {
 			// One unreadable channel must not stop the block's work for the others.
-			let recorded: boolean;
+			let plain: boolean;
 			try {
-				recorded = channelTypeRecordsOf(storage, id).length > 0;
+				plain = channelTypeRecordsOf(storage, id).at(-1)?.type === 'plain';
 			} catch (err) {
 				this.emitContained(
 					'error',
@@ -11320,7 +11371,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				);
 				continue;
 			}
-			if (!recorded) continue;
+			if (!plain) continue;
 			this.assetCollateral.delete(id);
 			for (const [txid, owner] of this.assetFundingChannels)
 				if (owner === id) this.assetFundingChannels.delete(txid);
@@ -11372,6 +11423,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					candidate.channelId,
 					txid + ':' + record.funding.fundingOutputIndex
 				);
+				// A record to an asset's marker, unobserved until its funding's
+				// report (#2151 Step 5b, section 4).
+				this.recordMarker(candidate.channelId);
 			}
 			if (
 				store.canUpdateFinalCommitments &&
@@ -11392,7 +11446,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				for (const raw of store.finalSimpleCloseTransactions(id))
 					this.emit('broadcast:tx', raw);
 			}
-			if (funding) this.emit('broadcast:tx', funding);
+			// A later funding spent the opening's once a record exists: it is not
+			// handed to the backend again (#2151 Step 5b, section 8).
+			if (funding && !record) this.emit('broadcast:tx', funding);
 			if (exitToBroadcast) this.emit('broadcast:tx', exitToBroadcast);
 		}
 	}
@@ -11630,9 +11686,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const candidateReport =
 			!!released?.candidate && released.candidate === txid;
 		const collateral = this.assetCollateral.get(id);
-		if (collateral && height !== undefined && !candidateReport) {
+		// A record's marker follows its own funding's report only (#2151 Step
+		// 5b, v1.1 item 3 and v1.2 item 9): a report at a height sets it and
+		// clears a close; one of another funding changes nothing.
+		const recordReport = !!collateral?.record && collateral.record === txid;
+		if (
+			collateral &&
+			height !== undefined &&
+			!candidateReport &&
+			(!collateral.record || recordReport)
+		) {
 			this.finalObservedClose.delete(id);
 			delete collateral.spentPayoutParent;
+		}
+		if (collateral && recordReport && height !== undefined) {
+			collateral.present = true;
+			collateral.confirmed = height > 0;
 		}
 		// A released candidate's report at a height clears only a mempool-only
 		// close of the parent: the two spend one output (#2151 Step 4c2, the
