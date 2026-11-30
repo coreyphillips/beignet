@@ -49,6 +49,7 @@ import {
 	type IReleasedConversionExit
 } from './asset-conversion-transport';
 import {
+	CONVERSION_LOCK_TEXTS,
 	ConversionLockCoordinator,
 	type ConversionInclusionLookup
 } from './asset-conversion-lock';
@@ -1134,6 +1135,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * each call; a `reconcile` written here drops the channel's entry.
 	 */
 	private readonly conversionHolds = new Map<string, boolean>();
+	/** Channels whose unreadable conversion scope the hold or the lineage test reported (#2151 Step 5b). */
+	private readonly conversionReadReports = new Set<string>();
 	/** Channels whose confirmation reconnected a parent-type connection, reported once (v2.3 item 1). */
 	private readonly conversionReconnected = new Set<string>();
 	private readonly assetOpening?: AssetOpeningCoordinator;
@@ -1370,7 +1373,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.assetUpdates?.resume(peer, id);
 				},
 				(id) => !!this.assetConversion?.held(id),
-				(id) => this.conversionQuiet(id)
+				(id) => this.conversionRefusal(id)
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -1448,7 +1451,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							this.emit('broadcast:tx', exit);
 						}
 					},
-					(id) => !!this.assetConversion?.held(id) || this.conversionQuiet(id)
+					(id) => this.conversionRefusal(id, true)
 				);
 				if (hasAssetUpdateHost(host)) {
 					this.assetUpdates = new AssetSpliceUpdateTransport(
@@ -1497,7 +1500,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							);
 						},
 						(id) => !!this.assetConversion?.held(id),
-						(id) => this.conversionQuiet(id)
+						(id) => this.conversionRefusal(id)
 					);
 				}
 			}
@@ -1635,7 +1638,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				watch: (id, ref): void => this.watchFinalSplice(id, ref),
 				refuse: (peer, id, text): void =>
 					this.refuseReleasedPeer(peer, id, text),
-				lock: this.conversionLock
+				lock: this.conversionLock,
+				// #2151 Step 5b (6.4, v1.1 items 7 and 8, v1.2 item 2): the hold,
+				// its peer refusal and the preimage of a refused fulfil.
+				held: (id): boolean => this.conversionHeld(id),
+				refuseHeld: (peer, id, disconnect): void =>
+					this.refuseHeldPeer(peer, id, disconnect),
+				heldFulfil: (id, payload): void => this.heldFulfil(id, payload)
 			}
 		);
 		// The conversion's reconnect hooks (#2151 Step 4c1, section 11).
@@ -1666,6 +1675,98 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private conversionQuiet(id: string): boolean {
 		return !!this.assetConversion?.quiet(id);
+	}
+
+	/**
+	 * The hold (#2151 Step 5b, 6.4 and v1.1 item 7): the latest record's
+	 * conversion holds `reconcile` after its adoption, read from disk once
+	 * per channel in this process and again after a `reconcile` is written
+	 * here. A recorded channel whose conversion scope does not read
+	 * strictly is held (fail closed), reported once. A channel with no
+	 * `channel-type` or `conversion` row costs one count and is not kept.
+	 */
+	private conversionHeld(id: string): boolean {
+		const known = this.conversionHolds.get(id);
+		if (known !== undefined) return known;
+		const storage = this.config.finalOpening?.storage;
+		const readers = storage && finalBranchReaders(storage);
+		if (!readers || !/^[0-9a-f]{64}$/.test(id) || !readers.finalBranchRows(id))
+			return false;
+		let held: boolean;
+		try {
+			held = readers.conversionHeld(id);
+		} catch (error) {
+			held = true;
+			if (!this.conversionReadReports.has(id)) {
+				this.conversionReadReports.add(id);
+				this.emitContained(
+					'error',
+					Buffer.from(id, 'hex'),
+					ASSET_CONVERSION_FUNDING_TEXTS.unreadable +
+						(error instanceof Error ? error.message : String(error))
+				);
+			}
+		}
+		this.conversionHolds.set(id, held);
+		return held;
+	}
+
+	/**
+	 * Why a conversion refuses a local update or splice start, or nothing
+	 * (#2151 Step 5b, v1.1 item 7): the hold's text first, then the
+	 * in-progress text of an attempt's record on disk or, with `attempt`, of
+	 * a live attempt's hold in memory.
+	 */
+	private conversionRefusal(id: string, attempt = false): string | undefined {
+		if (this.conversionHeld(id)) return CONVERSION_LOCK_TEXTS.leftChain;
+		if ((attempt && this.assetConversion?.held(id)) || this.conversionQuiet(id))
+			return ASSET_CONVERSION_TEXTS.held;
+		return undefined;
+	}
+
+	/**
+	 * A held channel's peer sent an update (#2151 Step 5b, v1.1 item 7): a
+	 * warning with the hold's text on this connection, and with `disconnect`
+	 * the peer is recycled, once in this process.
+	 */
+	private refuseHeldPeer(peer: string, id: string, disconnect: boolean): void {
+		const text = CONVERSION_LOCK_TEXTS.leftChain;
+		const channelId = Buffer.from(id, 'hex');
+		if (canScopeWireError(channelId))
+			this.sendMessage(
+				peer,
+				MessageType.WARNING,
+				encodeErrorMessage({ channelId, data: clampWireErrorData(text) })
+			);
+		if (disconnect) this.disconnectPeerForViolation(peer, text, true);
+	}
+
+	/**
+	 * A held plain record's refused `update_fulfill_htlc` (#2151 Step 5b,
+	 * v1.1 item 8 and v1.2 item 2): its preimage is recorded and the upstream
+	 * settled, as `deliverFinalUpdate`'s fulfil arm does, only when its id
+	 * names an HTLC we offered, still on our ledger, whose payment hash the
+	 * preimage hashes to. The message itself stays refused.
+	 */
+	private heldFulfil(id: string, payload: Buffer): void {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage?.canUpdateFinalCommitments) return;
+		if (channelTypeRecordsOf(storage, id).at(-1)?.type !== 'plain') return;
+		const done = decodeUpdateFulfillHtlcMessage(payload);
+		if (done.channelId.toString('hex') !== id) return;
+		const htlc = storage
+			.loadFinalUpdateStatus(id)
+			?.htlcs.find((h) => h.offeredBy === 'local' && h.id === done.id);
+		const hash = sha256(done.paymentPreimage);
+		if (!htlc || !hash.equals(htlc.paymentHash)) return;
+		this.recordPreimage(hash, done.paymentPreimage);
+		this.emit(
+			'htlc:fulfilled',
+			Buffer.from(id, 'hex'),
+			done.id,
+			done.paymentPreimage,
+			true
+		);
 	}
 
 	/**
@@ -1892,9 +1993,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				ok: false,
 				actions: [],
 				admissionRejected: true,
-				// A conversion's hold reads as its own text.
+				// A conversion's hold reads as its own text (#2151 Step 5b, the
+				// hold's too).
 				error:
-					err instanceof Error && err.message === ASSET_CONVERSION_TEXTS.held
+					err instanceof Error &&
+					(err.message === ASSET_CONVERSION_TEXTS.held ||
+						err.message === CONVERSION_LOCK_TEXTS.leftChain)
 						? err.message
 						: String(err)
 			};
@@ -3892,6 +3996,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
 		if (!channel) {
+			// A conversion's hold refuses the cooperative close (#2151 Step 5b,
+			// v1.1 item 7).
+			if (this.conversionHeld(idHex))
+				return {
+					ok: false,
+					actions: [],
+					error: CONVERSION_LOCK_TEXTS.leftChain
+				};
 			// A released conversion refuses the cooperative close (#2151 Step
 			// 4c1, 10.3), on either parent kind (Step 4c2, 2.2).
 			const refused = this.assetConversion?.refusesClose(idHex);
@@ -4417,6 +4529,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * Handle peer reconnection: send channel_reestablish for all peer channels.
 	 */
 	handlePeerReconnected(peerPubkey: string): void {
+		this.assetConversion?.reconnected(peerPubkey);
 		this.assetOpening?.reconnect(peerPubkey);
 		this.assetSplice?.reconnected(peerPubkey);
 		void this.assetSpliceConfirmation
@@ -10826,10 +10939,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const store = this.config.finalOpening?.storage;
 		// A recorded channel (#2151 Step 5a, 5.1 and v2.4 item 2): an asset
 		// record's height once its conversion is confirmed, with no released
-		// entry, and its funding at the lock depth; a plain record has none.
+		// entry, and its funding at the lock depth; a plain record has none,
+		// and nor has a held one (#2151 Step 5b, v1.1 item 7).
 		const record = store && channelTypeRecordsOf(store, id).at(-1);
 		if (record)
 			return record.type === 'asset' &&
+				!this.conversionHeld(id) &&
 				!this.releasedConversion(id) &&
 				!!finalBranchReaders(store)?.conversionOfFunding(
 					id,
@@ -10897,8 +11012,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 	startFinalSplice(id: Buffer, plan: FinalSplicePlan): void {
 		const hex = id.toString('hex');
-		if (this.assetConversion?.held(hex) || this.conversionQuiet(hex))
-			throw new Error(ASSET_CONVERSION_TEXTS.held);
+		const refused = this.conversionRefusal(hex, true);
+		if (refused) throw new Error(refused);
 		const r = this.config.finalOpening;
 		const peer = r?.storage.loadFinalOpeningSession(hex)?.peer;
 		const features =
@@ -11654,7 +11769,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				recorded.type === 'asset' &&
 				finalBranchReaders(storage!)?.conversionOfFunding(id, txid)?.confirmed
 			)
-				this.finalTransport?.assetSpliceSpendable(id, confirmed);
+				// A held record is never spendable (#2151 Step 5b, v1.1 item 7).
+				this.finalTransport?.assetSpliceSpendable(
+					id,
+					confirmed && !this.conversionHeld(id)
+				);
 			else if (recorded.type === 'asset')
 				this.finalTransport?.assetFundingSpendable(id, confirmed);
 			else if (this.finalTransport?.hasDepth(id) !== confirmed)
@@ -11874,9 +11993,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					splicing && asset!.pending.length === 1
 						? asset!.pending[0].candidate
 						: undefined;
+				// A conversion's hold (#2151 Step 5b, v1.2 item 1): its own flag,
+				// never dataLoss, so the balances stay listed.
+				const held = this.conversionHeld(candidate.channelId);
 				const enabled =
 					!!status &&
 					!close &&
+					!held &&
 					this.finalTransport?.updatesReady(candidate.channelId);
 				const localReady =
 					status && storage.loadFinalLocalChannelReady(candidate.channelId);
@@ -11898,6 +12021,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						? seenClose.state
 						: exitToBroadcast
 						? ChannelState.FORCE_CLOSED
+						: held
+						? ChannelState.ERRORED
 						: close?.localTransaction || close?.peerTransaction
 						? ChannelState.CLOSED
 						: close?.locked

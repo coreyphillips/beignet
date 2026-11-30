@@ -51,7 +51,6 @@ import type { IAssetSpliceConfirmationProvider } from './asset-splice-confirmati
 import type { IChannelManagerConfig } from './channel-manager';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import { MAX_SPLICE_FEERATE_PERKW } from './splice-weight';
-import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 
 export type AssetSpliceHost = IAssetSplicePlanner &
 	IAssetSpliceSigningHost &
@@ -231,8 +230,12 @@ export class AssetSpliceTransport {
 		private broadcast: (raw: Buffer) => void,
 		private report: (id: string, reason: string) => void,
 		private watchdog?: SpliceWatchdog,
-		/** A conversion holds the channel against local splice starts (#2151): in memory, or by its record on disk (Step 4a). */
-		private held: (id: string) => boolean = () => false
+		/**
+		 * Why a conversion refuses a local splice start, or nothing (#2151):
+		 * in memory, by its record on disk (Step 4a), or by its hold after a
+		 * reorganisation (Step 5b, 6.4).
+		 */
+		private refusal: (id: string) => string | undefined = () => undefined
 	) {}
 	/**
 	 * Whether the channel has a splice under way: a durable begin record, an
@@ -586,9 +589,11 @@ export class AssetSpliceTransport {
 	async start(id: string, options: IStartAssetSplice) {
 		// Before the queue as well (#2151 Step 4a): a refused start never makes
 		// the channel read as negotiating.
-		if (this.held(id)) throw Error(ASSET_CONVERSION_TEXTS.held);
+		const refused = this.refusal(id);
+		if (refused) throw Error(refused);
 		await this.enqueue(id, async () => {
-			if (this.held(id)) throw Error(ASSET_CONVERSION_TEXTS.held);
+			const again = this.refusal(id);
+			if (again) throw Error(again);
 			refuseRecordedSplice(this.store, id);
 			const peer = this.store.loadFinalOpeningSession(id)?.peer;
 			validOptions(options.fundingFeeratePerkw, options.minimumDepth);

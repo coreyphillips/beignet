@@ -129,7 +129,8 @@ export class FinalOpeningTransport {
 		private readonly reconnectFunding?: (peer: string) => void,
 		private readonly resumeAssetSplice?: (peer: string, id: string) => void,
 		held?: (id: string) => boolean,
-		quiet?: (id: string) => boolean
+		/** Why a conversion refuses every local update, or nothing (#2151 Steps 4a and 5b). */
+		refusal?: (id: string) => string | undefined
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
@@ -138,7 +139,7 @@ export class FinalOpeningTransport {
 				this.send(this.connections.get(id)!.peer, msg.type, msg.payload),
 			deliver,
 			held,
-			quiet
+			refusal
 		);
 		for (const {
 			candidate,
