@@ -134,8 +134,14 @@ interface IEntry {
 	confirmed: boolean;
 	/** The highest tip an observation carried (v1.1 item 1). */
 	tip?: number;
-	/** The tip of the first absence since the last good anchor (v1.1 item 1). */
+	/** The tip of the first counted absence since the last good anchor (v1.1 item 1). */
 	absent?: number;
+	/**
+	 * The tip of the last observation that found the funding on our lock
+	 * block at the lock depth (v1.4 item 2): an absence counts only above
+	 * it. At a start, the tip our own lock saw.
+	 */
+	sighting?: number;
 	/** The host confirmation in flight and its block (v1.1 item 2). */
 	confirmation?: { block: string; promise: Promise<void> };
 	/** The lock block whose retraction resolved in this process (6.3). */
@@ -233,8 +239,12 @@ export class ConversionLockCoordinator {
 			ticket: 0,
 			confirmed: !!state.confirmed,
 			// Our own lock proved the chain at its block plus the lock depth
-			// less one, the terms' lockDepth being `minimumDepth`.
-			...(local !== undefined && { tip: local + state.minimumDepth - 1 })
+			// less one, the terms' lockDepth being `minimumDepth`: the highest
+			// tip seen and the last sighting at a start (v1.4 items 1 and 2).
+			...(local !== undefined && {
+				tip: local + state.minimumDepth - 1,
+				sighting: local + state.minimumDepth - 1
+			})
 		};
 		const e = entry as IEntry;
 		e.lock = new AssetSpliceLock(
@@ -547,8 +557,11 @@ export class ConversionLockCoordinator {
 			if (!e.sample) {
 				// No height: an adopted lock that lost its anchor needs
 				// reconciliation, on a second absence at a higher tip with no
-				// good anchor between (v1.1 item 1).
+				// good anchor between (v1.1 item 1). An absence counts only at a
+				// tip above the last sighting: a notification can carry the tip
+				// at which the funding was just seen (v1.4 item 2).
 				if (st.adopted) {
+					if (e.sighting !== undefined && tip <= e.sighting) return;
 					if (e.absent === undefined) e.absent = tip;
 					if (tip <= e.absent) return;
 				}
@@ -580,6 +593,15 @@ export class ConversionLockCoordinator {
 			// No lock while exited or closed, before the record only (2.4 step 2).
 			if (!this.adopted(e) && this.deps.closed(e.id)) return;
 			await e.lock.observe(anchor);
+			// A sighting: the funding on our lock block at the lock depth (v1.4
+			// item 2), also the one that wrote our lock.
+			if (
+				current() &&
+				Number.isSafeInteger(anchor.confirmations) &&
+				anchor.confirmations >= e.terms.minimumDepth &&
+				this.lastLocal(e)?.blockHash === anchor.blockHash
+			)
+				e.sighting = tip;
 			if (current()) await this.settled(e);
 		} catch (error) {
 			if (error instanceof LockReport) {
