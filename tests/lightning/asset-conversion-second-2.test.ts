@@ -25,6 +25,11 @@
  *   era 1's builder, and the last era 1 commitment is claimed by its
  *   branch: era 1 asset on a plain opening, and era 1 plain on an asset
  *   opening (v1.1 item 10).
+ * - Added after the code (the 5c1 mutation checks): E3 (e), the second
+ *   candidate's own depth hold on record 1 (v1.2 item 1); E6, a release
+ *   whose parent outpoint does not read, with a record and with none (v1.3
+ *   item 1); E7, a record's close cleared by its watch at depth and kept
+ *   by the lock-depth rule alone (5a's record path, which 5c1 moved).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -46,6 +51,7 @@ import {
 } from './helpers/conversion-managers';
 import { conversionEvents } from './helpers/conversion-signing';
 import {
+	candidateInMempool,
 	candidateTx,
 	captureWatches,
 	closeOf,
@@ -116,6 +122,19 @@ const droppedSince = (p: IConversionPair, i: 0 | 1, mark: number): string[] =>
 		.slice(mark)
 		.filter((e) => e.kind === 'conversion-dropped')
 		.map((e) => e.digest);
+
+/**
+ * Side i's released entry as one whose scope did not read: the candidate
+ * and no parent outpoint (v1.3 item 1), for the next depth update.
+ */
+function unreadableParent(r: ILockRun, i: 0 | 1): void {
+	const conversion = (
+		r.p.managers[i] as unknown as {
+			assetConversion: { releasedExit(id: string, strict?: boolean): unknown };
+		}
+	).assetConversion;
+	sinon.stub(conversion, 'releasedExit').returns({ candidate: r.cand });
+}
 
 /** A plain or asset pair, converted once and confirmed. */
 async function adoptedOnce(kind: PairKind): Promise<ILockRun> {
@@ -461,6 +480,101 @@ describe('Asset conversion of a converted channel 2 (#2151 Step 5c1, sections 3.
 				'G after a restart: the opening at depth and the asset splice not gives none'
 			).to.deep.equal([['assetSpliceSpendable', false]]);
 		});
+
+		for (const kind of PAIRS)
+			it(`E3 (e) (${kind} opening). in the second window, the second candidate in the mempool on record 1 at depth, then record 1's and the opening's depth forgotten: each side's depth is held by the release, by record 1's gate (v1.2 item 1)`, async () => {
+				const r = await adoptedOnce(kind);
+				const { r2 } = await convertAgain(r, ' E3e ' + kind);
+				expect(
+					r2.parent,
+					"the second conversion's parent is record 1"
+				).to.equal(r.cand);
+				const gate = RECORD1_GATE[kind];
+				for (const i of [r2.G, r2.K]) {
+					setFundingDepth(r2, i, r2.p.fundingTxid, false);
+					candidateInMempool(r2, i);
+					expect(
+						depthGates(r2, i),
+						'side ' +
+							i +
+							": the depth is held by the release, by record 1's gate"
+					).to.deep.equal([[gate, true]]);
+				}
+			});
+	});
+
+	describe('E6. a release whose parent outpoint does not read (v1.3 item 1)', () => {
+		it("E6 (a) with a record (plain opening, the second window): the latest record's gate is driven, and a planted close survives its watch at depth", async () => {
+			const r = await adoptedOnce('plain');
+			const record1 = r.cand;
+			const { r2 } = await convertAgain(r, ' E6a');
+			const G = r2.G;
+			setFundingDepth(r2, G, r2.cand, false);
+			setFundingDepth(r2, G, r2.p.fundingTxid, false);
+			setFundingDepth(r2, G, record1, true);
+			plantClose(r2, G, record1 + ':' + r.candIndex);
+			unreadableParent(r2, G);
+			expect(
+				depthGates(r2, G),
+				"G: the latest record's gate, the asset splice gate, at its watch's depth"
+			).to.deep.equal([['assetSpliceSpendable', true]]);
+			expect(
+				closeKept(r2, G),
+				"G: the close survives the latest record's watch at depth"
+			).to.equal(true);
+		});
+
+		for (const kind of PAIRS)
+			it(`E6 (b) with no record (${kind} pair, the first window): the base's gate at the opening's depth, which clears a planted close`, async () => {
+				const r = await lockRun(s, kind);
+				const G = r.G;
+				setFundingDepth(r, G, r.cand, false);
+				setFundingDepth(r, G, r.p.fundingTxid, true);
+				plantClose(r, G, r.p.fundingTxid + ':' + r.parentIndex);
+				unreadableParent(r, G);
+				expect(
+					depthGates(r, G),
+					"G: the base's gate for the opening, at depth"
+				).to.deep.equal([
+					[kind === 'plain' ? 'fundingDepth' : 'assetFundingSpendable', true]
+				]);
+				expect(
+					closeKept(r, G),
+					"G: the base clears the close at the opening's depth"
+				).to.equal(false);
+			});
+	});
+
+	describe("E7. a record's close and its depth, with no release (5a's record path)", () => {
+		for (const kind of PAIRS)
+			it(`E7 (${kind} opening). a planted close is cleared by the record's watch at depth, and kept when only the lock-depth rule gives the depth`, async () => {
+				const r = await adoptedOnce(kind);
+				const G = r.G;
+				const gate = RECORD1_GATE[kind];
+				const outpoint = r.cand + ':' + r.candIndex;
+				setFundingDepth(r, G, r.p.fundingTxid, false);
+				setFundingDepth(r, G, r.cand, true);
+				plantClose(r, G, outpoint);
+				expect(
+					depthGates(r, G),
+					"G: the record's watch at depth gives depth, by its gate"
+				).to.deep.equal([[gate, true]]);
+				expect(
+					closeKept(r, G),
+					"G: the record's watch at depth clears the close"
+				).to.equal(false);
+				setFundingDepth(r, G, r.cand, false);
+				r.p.managers[G].observeFinalFunding(r.p.id, r.cand, r.height, false);
+				plantClose(r, G, outpoint);
+				expect(
+					depthGates(r, G),
+					'G: the lock-depth rule alone gives depth, by the same gate'
+				).to.deep.equal([[gate, true]]);
+				expect(
+					closeKept(r, G),
+					'G: the lock-depth rule keeps the close'
+				).to.equal(true);
+			});
 	});
 
 	describe('E4. reestablish across two conversions, on the record validators (3.5)', () => {

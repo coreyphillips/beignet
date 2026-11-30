@@ -20,6 +20,10 @@
  *   a full pair.
  * - S4: an aborted plain splice whose view a reestablish stored leaves the
  *   opening the parent (v1.1 item 11).
+ * - Added after the code (the 5c1 mutation checks): S3 own revoked, our own
+ *   commitment at N on the splice after a round in the new type gets no
+ *   claim through the fallback (v1.2 item 2); S5, the release's own depth
+ *   hold over a spliced parent, plain and asset (v1.2 item 1, 4c2's D1).
  */
 import { expect } from 'chai';
 import * as bitcoin from 'bitcoinjs-lib';
@@ -48,6 +52,7 @@ import {
 	type IConversionPair
 } from './helpers/conversion-managers';
 import {
+	candidateInMempool,
 	captureWatches,
 	dispatcher,
 	exitOn,
@@ -75,6 +80,7 @@ import {
 	restartBoth,
 	setFundingDepth,
 	settleLong,
+	splicedAssetRun,
 	splicedPlainPair,
 	type ILockRun
 } from './helpers/conversion-lock';
@@ -289,6 +295,7 @@ describe('Asset conversion over a spliced plain parent (#2151 Step 5c1, sections
 			pair: ReturnType<typeof plainTypePair>;
 			splice: { tx: bitcoin.Transaction; index: number };
 			commitment: bitcoin.Transaction;
+			own: bitcoin.Transaction;
 			c: ReturnType<typeof buildConversion>;
 		}> {
 			const pair = plainTypePair(s, 0);
@@ -319,6 +326,7 @@ describe('Asset conversion over a spliced plain parent (#2151 Step 5c1, sections
 				spendsOf(commitment),
 				"the peer's commitment spends the splice"
 			).to.equal(child.getId());
+			const own = exitOf(devices[0], id);
 			const n = Number(stores[0].loadFinalUpdateStatus(id)?.localHeight ?? 0);
 			const c = buildConversion(devices, id, {
 				type: 'asset',
@@ -332,7 +340,7 @@ describe('Asset conversion over a spliced plain parent (#2151 Step 5c1, sections
 					'device ' + i + "'s parent branch is on the splice"
 				).to.equal(child.getId());
 			retainBoth(devices, id, conversionExits(devices, c, parents));
-			return { pair, splice, commitment, c };
+			return { pair, splice, commitment, own, c };
 		}
 
 		/** Managers over the fixture's stores, built with no reestablish. */
@@ -422,6 +430,32 @@ describe('Asset conversion over a spliced plain parent (#2151 Step 5c1, sections
 					"side 0 punishes every value output of the peer's revoked parent commitment"
 				).to.deep.equal(valueOutputs(commitment));
 				expect(got.asset, 'by the plain branch').to.equal(0);
+			} finally {
+				w.stop();
+			}
+		});
+
+		it("S3 own revoked (v1.2 item 2): after case (a) and an asset round in the new type, our own commitment at N on the splice, revoked by that round, gets no claim from side 0 through the fallback, by the start's watch of the splice", async () => {
+			const { pair, splice, own, c } = await storeLevel('none');
+			expect(spendsOf(own), 'our own commitment spends the splice').to.equal(
+				splice.tx.getId()
+			);
+			appendBoth(pair.devices, c);
+			await assetHtlcRound(pair.devices, pair.id);
+			const p = await managersOver(pair);
+			const w = await claimThroughStartWatch(
+				p,
+				0,
+				splice,
+				own,
+				TIP,
+				'our own, after an asset round'
+			);
+			try {
+				expect(
+					claimed(w, own, 'our own, after an asset round').outputs,
+					'side 0 claims nothing of its own revoked commitment at N'
+				).to.deep.equal([]);
 			} finally {
 				w.stop();
 			}
@@ -571,5 +605,38 @@ describe('Asset conversion over a spliced plain parent (#2151 Step 5c1, sections
 		const r = await lockRunOf(p);
 		expect(r.parent, 'the parent is the opening').to.equal(opening);
 		await adoptBoth(r);
+	});
+
+	describe("S5. the release's own depth hold over a spliced parent (v1.2 item 1, 4c2's D1)", () => {
+		it("S5 (plain splice). with the candidate in the mempool on a parent at depth, then the splice child's and the opening's depth forgotten, each side's depth is held by the release, by the plain gate", async () => {
+			const f = await splicedPlainPair(s, 'none');
+			await releaseOver(f.p, 'S5 plain');
+			const r = await lockRunOf(f.p);
+			expect(r.parent, 'the parent is the splice child').to.equal(
+				f.child.getId()
+			);
+			for (const i of [r.G, r.K]) {
+				setFundingDepth(r, i, f.opening, false);
+				candidateInMempool(r, i);
+				expect(
+					depthGates(r, i),
+					'side ' + i + ': the depth is held by the release, by the plain gate'
+				).to.deep.equal([['fundingDepth', true]]);
+			}
+		});
+
+		it("S5 (asset splice). with the candidate in the mempool on a parent at depth, then the asset splice's and the opening's depth forgotten, each side's depth is held by the release, by the asset splice gate", async () => {
+			const { r } = await splicedAssetRun(s);
+			for (const i of [r.G, r.K]) {
+				setFundingDepth(r, i, r.p.fundingTxid, false);
+				candidateInMempool(r, i);
+				expect(
+					depthGates(r, i),
+					'side ' +
+						i +
+						': the depth is held by the release, by the asset splice gate'
+				).to.deep.equal([['assetSpliceSpendable', true]]);
+			}
+		});
 	});
 });
