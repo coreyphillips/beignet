@@ -17,11 +17,11 @@
  *
  * Fixtures: the opening parent is a full pair (lockRun). The asset splice
  * parent is a full pair over a spliced asset channel (the conversion runs
- * over it). A full pair cannot convert over a plain splice parent at the
- * base ("Conversion parent differs from the current ledger's
- * commitments"), so the plain splice parent and the two-record chain are
- * 2a records over a real plain splice (plainWire, buildConversion), with
- * managers built over those stores.
+ * over it). The plain splice parent and the two-record chain are 2a
+ * records over a real plain splice (plainWire, buildConversion), with
+ * managers built over those stores: written when a full pair could not
+ * convert over a plain splice parent, which it can since #2151 Step 5c1
+ * (section 1; tests/lightning/asset-conversion-spliced-parent.test.ts).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';

@@ -1055,6 +1055,8 @@ export class SqliteStorage implements IStorageBackend {
 			loadFinalPeerSecret: (id, height, point) =>
 				this.loadFinalPeerSecret(id, height, point),
 			finalConversion: (id, digest) => this.finalConversion(id, digest),
+			finalConversionOfParent: (id, outpoint, txid) =>
+				this.finalConversionOfParent(id, outpoint, txid),
 			finalEraRecords: (id) => this.finalEraRecords(id),
 			finalPlainBranchType: (id, branch) =>
 				this.finalPlainBranchType(id, branch),
@@ -2635,6 +2637,31 @@ export class SqliteStorage implements IStorageBackend {
 		// Only the exits: no state field reaches the claim views.
 		const { stateNumber, digest: d, parent, candidate } = found;
 		return copyJson({ stateNumber, digest: d, parent, candidate });
+	}
+	/**
+	 * The exits of the conversion, dropped or not, whose plain parent is
+	 * `outpoint` and holds the commitment `txid` (display order), from the
+	 * tolerant read (#2151 Step 5c1, section 2 and v1.2 item 2). Retained
+	 * parents of one outpoint at one height carry the same bytes, so the
+	 * first match is the one.
+	 */
+	private finalConversionOfParent(
+		channelId: string,
+		outpoint: { txid: string; outputIndex: number },
+		txid: string
+	): IFinalConversionExits | null {
+		const found = this.finalConversions(channelId, true).find(
+			({ parent: p }): boolean =>
+				p.type === 'plain' &&
+				p.fundingTxid === outpoint.txid &&
+				p.outputIndex === outpoint.outputIndex &&
+				[p.localCommitment, p.remoteCommitment].some(
+					(hex): boolean => Transaction.fromHex(hex).getId() === txid
+				)
+		);
+		if (!found) return null;
+		const { stateNumber, digest, parent, candidate } = found;
+		return copyJson({ stateNumber, digest, parent, candidate });
 	}
 	/** Conversions whose candidate no record adopted and no end dropped. */
 	private pendingFinalConversions(
@@ -4809,7 +4836,10 @@ export class SqliteStorage implements IStorageBackend {
 			take(s);
 		take(view.state);
 		const out: { height: number; secret: Buffer; point: Buffer }[] = [];
-		for (let h = from; h < view.state.remote.height; h++) {
+		// Up to the selected view's remote height (#2151 Step 5c1, v1.1 item
+		// 3): after a splice the root state stays at the splice's height, and
+		// the rounds since are its alternative's.
+		for (let h = from; h < view.views[0].s.remote.height; h++) {
 			const secret = secrets.get(h);
 			if (!secret) break;
 			out.push({

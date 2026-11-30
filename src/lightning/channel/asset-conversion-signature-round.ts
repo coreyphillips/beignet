@@ -297,8 +297,17 @@ export class ConversionSignatureRound {
 		const readers = finalBranchReaders(this.store)!;
 		const ledger = readers.currentLedgerCommitments(this.id, Number(this.N));
 		const states = this.store.loadFinalResolutionStates(this.id);
-		if (!ledger || !states || states.remote.length !== 1)
-			throw new Error(T.ledger);
+		if (!ledger || !states) throw new Error(T.ledger);
+		// The peer's commitment on the live funding (#2151 Step 5c1, section
+		// 1): after a splice, or an aborted splice whose view a reestablish
+		// stored, the states also list the peer's commitments on the era's
+		// other fundings. An unspliced channel's carry no funding, so its one
+		// entry stays.
+		const live = states.local.funding?.fundingTxHex;
+		const remote = states.remote.filter(
+			(r): boolean => r.funding?.fundingTxHex === live
+		);
+		if (remote.length !== 1) throw new Error(T.ledger);
 		const recovery = (
 			s: NonNullable<typeof states>['local']
 		): IPlainExitBranch['localRecovery'] => ({
@@ -318,7 +327,7 @@ export class ConversionSignatureRound {
 			localCommitment: ledger.local,
 			remoteCommitment: ledger.remote,
 			localRecovery: recovery(states.local),
-			remoteRecovery: recovery(states.remote[0])
+			remoteRecovery: recovery(remote[0])
 		};
 	}
 
