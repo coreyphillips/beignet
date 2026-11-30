@@ -439,7 +439,9 @@ const HOST_MEMBERS = [
 	'signConversionFunding',
 	// #2151 Step 5a (section 8): the lock's verify and the adoption's confirm.
 	'verifyConversionFunding',
-	'confirmConversionFunding'
+	'confirmConversionFunding',
+	// #2151 Step 5b (6.5): the retraction after a reorganisation.
+	'retractConversionFunding'
 ] as const;
 
 /** The states after equal layout_acks (#2151 Step 4b). */
@@ -523,7 +525,7 @@ const validMargin = (margin: unknown): margin is number =>
 	(margin as number) >= 0 &&
 	(margin as number) <= MAX_SPLICE_FEERATE_PERKW;
 
-/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the twelve members. */
+/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the thirteen members. */
 export function completeAssetConversionHost(
 	host: unknown
 ): host is IAssetConversionHost {

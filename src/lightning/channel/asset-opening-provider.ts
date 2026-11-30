@@ -436,6 +436,20 @@ export interface IAssetConversionHost {
 	confirmConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
+	/**
+	 * #2151 Step 5b: the adopted candidate left the chain, or moved to
+	 * another block, after its adoption, before or after the host's
+	 * confirmation. The host drops what `confirmConversionFunding` imported
+	 * for the context's block: to an asset, the imported proofs; to
+	 * bitcoin, the withdrawal receipts' confirmation. It is called once per
+	 * lock block per process, after any confirmation of that block still in
+	 * flight, and again after a restart or a throw, and it may come for a
+	 * block whose confirmation never came, so it must be idempotent per
+	 * final digest and block hash. The channel takes no update from then on.
+	 */
+	retractConversionFunding(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void>;
 }
 
 /**
@@ -583,6 +597,10 @@ export interface IAuxiliaryDualFunding
 	): Promise<void>;
 	/** See `IAssetConversionHost.confirmConversionFunding` (#2151 Step 5a). */
 	confirmConversionFunding?(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void>;
+	/** See `IAssetConversionHost.retractConversionFunding` (#2151 Step 5b). */
+	retractConversionFunding?(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
 }

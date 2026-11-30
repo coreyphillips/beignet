@@ -68,8 +68,10 @@ import {
 import {
 	registerFinalBranchReaders,
 	type IAssetConversionParent,
+	type IConversionOfFunding,
 	type IFinalBranchReaders,
-	type IFinalChannelFunding
+	type IFinalChannelFunding,
+	type IFinalFundingSource
 } from './final-branch-readers';
 import {
 	buildAssetSpliceCommitment,
@@ -771,8 +773,18 @@ export class SqliteStorage implements IStorageBackend {
 						Transaction.fromHex(b.localCommitment).getId() === closingTxid ||
 						Transaction.fromHex(b.remoteCommitment).getId() === closingTxid
 				);
+			// A conversion held after its adoption reads as an asset splice's
+			// reconciliation, so its refusals apply (#2151 Step 5b, v1.1 item
+			// 7); an unreadable scope holds it.
+			let held: boolean;
+			try {
+				held = this.conversionHeld(channelId);
+			} catch {
+				held = true;
+			}
 			return {
 				...info,
+				...(held && { reconciliation: true }),
 				active: {
 					minimumDepth: member.minimumDepth,
 					channelId,
@@ -1077,6 +1089,9 @@ export class SqliteStorage implements IStorageBackend {
 			): ReturnType<IFinalBranchReaders['conversionOfFunding']> =>
 				this.conversionOfFunding(id, txid),
 			typeLedgerHeight: (id): number | undefined => this.typeLedgerHeight(id),
+			conversionHeld: (id): boolean => this.conversionHeld(id),
+			finalFundingReferences: (id): IFinalFundingSource[] =>
+				this.finalFundingReferences(id),
 			assetConversionParent: (id, digest) =>
 				this.assetConversionParent(id, digest),
 			recordConversionAttempt: (id, fields) =>
@@ -2954,24 +2969,73 @@ export class SqliteStorage implements IStorageBackend {
 	 * readers, which refuse after a record or for a plain opening.
 	 */
 	private finalChannelFundings(channelId: string): IFinalChannelFunding[] {
+		return this.finalFundingSources(channelId).fundings;
+	}
+
+	/**
+	 * The outputs `finalChannelFundings` lists, each with its funding
+	 * reference and whether it is an aborted plain splice attempt's: the
+	 * watches a start arms for a recorded channel (#2151 Step 5b, v1.1 item
+	 * 5 and v1.2 item 9). @internal, as `finalChannelFundings` is.
+	 */
+	private finalFundingReferences(channelId: string): IFinalFundingSource[] {
+		const { fundings, refs } = this.finalFundingSources(channelId);
+		const out: IFinalFundingSource[] = [];
+		for (const f of fundings) {
+			const r = refs.get(f.txid + ':' + f.outputIndex);
+			if (r)
+				out.push({
+					txid: f.txid,
+					outputIndex: f.outputIndex,
+					source: f.source,
+					ref: { ...r.ref },
+					aborted: r.aborted
+				});
+		}
+		return out;
+	}
+
+	/** Both funding readers' one walk: the fundings, and each one's reference by `txid:index`. */
+	private finalFundingSources(channelId: string): {
+		fundings: IFinalChannelFunding[];
+		refs: Map<string, { ref: IFinalFundingSource['ref']; aborted: boolean }>;
+	} {
+		const refs = new Map<
+			string,
+			{ ref: IFinalFundingSource['ref']; aborted: boolean }
+		>();
 		const opening = this.finalOpeningRecord(channelId);
 		const state = opening && this.channelTypeState(channelId);
-		if (!opening || !state) return [];
+		if (!opening || !state) return { fundings: [], refs };
 		const key = (o: { txid: string; outputIndex: number }): string =>
 			o.txid + ':' + o.outputIndex;
 		const out: IFinalChannelFunding[] = [];
 		const known = new Map<string, IFinalChannelFunding>();
-		const add = (f: IFinalChannelFunding): void => {
+		const add = (
+			f: IFinalChannelFunding,
+			ref: IFinalFundingSource['ref'],
+			aborted = false
+		): void => {
 			if (known.has(key(f))) return;
 			known.set(key(f), f);
 			out.push(f);
+			refs.set(key(f), {
+				ref: {
+					fundingTxHex: ref.fundingTxHex,
+					fundingOutputIndex: ref.fundingOutputIndex
+				},
+				aborted
+			});
 		};
-		add({
-			...outpointOf(opening.candidate),
-			type: state.openingAsset ? 'asset' : 'plain',
-			era: 0,
-			source: 'opening'
-		});
+		add(
+			{
+				...outpointOf(opening.candidate),
+				type: state.openingAsset ? 'asset' : 'plain',
+				era: 0,
+				source: 'opening'
+			},
+			opening.candidate
+		);
 		const records = state.records.map(
 			(r, i): IFinalChannelFunding => ({
 				...outpointOf(r.funding),
@@ -2980,6 +3044,12 @@ export class SqliteStorage implements IStorageBackend {
 				source: 'record',
 				parent: { txid: r.parent.txid, outputIndex: r.parent.outputIndex }
 			})
+		);
+		const recordRefs = new Map(
+			state.records.map((r): [string, IFinalFundingReference] => [
+				key(outpointOf(r.funding)),
+				r.funding
+			])
 		);
 		const recorded = new Map(records.map((r) => [key(r), r]));
 		const lookup = (o: {
@@ -2990,15 +3060,21 @@ export class SqliteStorage implements IStorageBackend {
 		const inherit = (
 			o: { txid: string; outputIndex: number },
 			parent: IFinalChannelFunding,
-			source: 'plain-splice' | 'asset-splice'
+			source: 'plain-splice' | 'asset-splice',
+			ref: IFinalFundingReference,
+			aborted = false
 		): void =>
-			add({
-				...o,
-				type: parent.type,
-				era: parent.era,
-				source,
-				parent: { txid: parent.txid, outputIndex: parent.outputIndex }
-			});
+			add(
+				{
+					...o,
+					type: parent.type,
+					era: parent.era,
+					source,
+					parent: { txid: parent.txid, outputIndex: parent.outputIndex }
+				},
+				ref,
+				aborted
+			);
 		if (this.updateWallet)
 			for (const a of finalSpliceAttempts(
 				channelId,
@@ -3016,7 +3092,13 @@ export class SqliteStorage implements IStorageBackend {
 					)
 					.find((f) => f);
 				if (parent)
-					inherit(outpointOf(a.candidate.funding), parent, 'plain-splice');
+					inherit(
+						outpointOf(a.candidate.funding),
+						parent,
+						'plain-splice',
+						a.candidate.funding,
+						a.aborted !== undefined
+					);
 			}
 		if (
 			this.assetSpliceWallet &&
@@ -3038,7 +3120,8 @@ export class SqliteStorage implements IStorageBackend {
 							outputIndex: e.evidence.candidate.outputIndex
 						},
 						parent,
-						'asset-splice'
+						'asset-splice',
+						e.evidence.candidate.funding
 					);
 			}
 		// Where a record's funding is a conversion's candidate, the record wins.
@@ -3050,20 +3133,23 @@ export class SqliteStorage implements IStorageBackend {
 				outputIndex: c.candidate.outputIndex
 			};
 			if (recorded.has(key(o))) continue;
-			add({
-				txid: c.candidate.fundingTxid,
-				outputIndex: c.candidate.outputIndex,
-				type: c.candidate.type,
-				source: 'conversion',
-				parent: {
-					txid: c.parent.fundingTxid,
-					outputIndex: c.parent.outputIndex
+			add(
+				{
+					txid: c.candidate.fundingTxid,
+					outputIndex: c.candidate.outputIndex,
+					type: c.candidate.type,
+					source: 'conversion',
+					parent: {
+						txid: c.parent.fundingTxid,
+						outputIndex: c.parent.outputIndex
+					},
+					digest: c.digest
 				},
-				digest: c.digest
-			});
+				c.candidate.funding
+			);
 		}
-		for (const r of records) add(r);
-		return out;
+		for (const r of records) add(r, recordRefs.get(key(r))!);
+		return { fundings: out, refs };
 	}
 
 	/** The records, oldest first, which bound each era. */
@@ -3811,7 +3897,10 @@ export class SqliteStorage implements IStorageBackend {
 			this.conversionAdopted(channelId, found)
 		)
 			throw new Error('Asset conversion is already adopted');
-		if (found.confirmed) throw new Error('Invalid conversion exits');
+		// After the confirmation only a `reconcile` (#2151 Step 5b, 6.2); the
+		// scope's read refuses a second one.
+		if (found.confirmed && event.kind !== 'reconcile')
+			throw new Error('Invalid conversion exits');
 		this.appendCheckedConversionEvent(channelId, {
 			kind: 'conversion-lock',
 			digest,
@@ -3952,19 +4041,14 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * The released conversion whose candidate is `txid` (display order), read
 	 * tolerantly: its lock depth and whether the host confirmed it (amendment
-	 * v2.1 item 3). Undefined for a channel with no conversion rows.
+	 * v2.1 item 3), and since #2151 Step 5b the lock's source (6.1) and the
+	 * signed candidate this side holds (6.3). Undefined for a channel with
+	 * no conversion rows.
 	 */
 	private conversionOfFunding(
 		channelId: string,
 		txid: string
-	):
-		| {
-				minimumDepth: number;
-				confirmed: boolean;
-				parent: string;
-				peerNextNonce?: string;
-		  }
-		| undefined {
+	): IConversionOfFunding | undefined {
 		const c = this.finalConversions(channelId, true).find(
 			(x): boolean =>
 				x.released && !x.dropped && x.candidate.fundingTxid === txid
@@ -3979,12 +4063,68 @@ export class SqliteStorage implements IStorageBackend {
 		} catch {
 			peerNextNonce = undefined;
 		}
+		const transaction =
+			c.funding.role === 'taker' ? c.funding.transaction : c.funded;
 		return {
 			minimumDepth: c.candidate.minimumDepth,
 			confirmed: !!c.confirmed,
 			parent: Transaction.fromHex(c.funding.terms.parent).getId(),
-			...(peerNextNonce && { peerNextNonce })
+			...(peerNextNonce && { peerNextNonce }),
+			digest: c.digest,
+			fundingIndex: c.funding.fundingIndex,
+			attempt: c.funding.attempt,
+			direction: c.candidate.type === 'asset' ? 'to-asset' : 'to-bitcoin',
+			...(transaction && { transaction })
 		};
+	}
+
+	/** Each channel's last hold read, keyed by its `channel-type` and `conversion` row count (#2151 Step 5b). */
+	private readonly conversionHolds = new Map<
+		string,
+		{ rows: number; held: boolean } | { rows: number; error: unknown }
+	>();
+
+	/**
+	 * Whether the latest record's conversion holds `reconcile` after its
+	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7). One row count, in
+	 * generation 6 only; the scope is read again only when the count
+	 * changed, so an update gate does not parse it on each call. A record
+	 * with `conversion` rows whose scope does not read strictly throws, and
+	 * the callers fail closed.
+	 */
+	private conversionHeld(channelId: string): boolean {
+		const rows = this.finalBranchRows(channelId);
+		if (!rows) return false;
+		let memo = this.conversionHolds.get(channelId);
+		if (memo?.rows !== rows) {
+			try {
+				memo = { rows, held: this.readConversionHeld(channelId) };
+			} catch (error) {
+				memo = { rows, error };
+			}
+			this.conversionHolds.set(channelId, memo);
+		}
+		if ('error' in memo) throw memo.error;
+		return memo.held;
+	}
+
+	private readConversionHeld(channelId: string): boolean {
+		if (!this.finalBranchRows(channelId, 'conversion')) return false;
+		const record = this.channelTypeState(channelId)?.records.at(-1);
+		if (!record) return false;
+		const funding = outpointOf(record.funding);
+		const c = this.finalConversions(channelId).find(
+			(x): boolean =>
+				x.released &&
+				!x.dropped &&
+				x.candidate.fundingTxid === funding.txid &&
+				x.candidate.outputIndex === funding.outputIndex
+		);
+		return (
+			!!c &&
+			c.locks.some((l): boolean => l.kind === 'reconcile') &&
+			this.conversionAdopted(channelId, c)
+		);
 	}
 
 	/**

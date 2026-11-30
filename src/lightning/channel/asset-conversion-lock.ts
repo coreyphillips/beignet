@@ -40,7 +40,9 @@ export const CONVERSION_LOCK_TEXTS = {
 	expired: 'Asset conversion chain observation expired',
 	noHost: 'Asset conversion host is unavailable',
 	noRoot: 'Channel type record requires the wallet root',
-	notAdoptedAttempt: 'Asset conversion attempt record is not the adopted one'
+	notAdoptedAttempt: 'Asset conversion attempt record is not the adopted one',
+	/** #2151 Step 5b (section 9): the host's retraction threw; the message follows. */
+	retractFailed: 'Asset conversion host retract failed: '
 } as const;
 const T = CONVERSION_LOCK_TEXTS;
 
