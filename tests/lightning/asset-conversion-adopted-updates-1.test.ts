@@ -490,10 +490,14 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 				r.p.hosts[A].lockConfirm = (): Promise<void> => confirm.promise;
 				await lockBoth(r, r.K);
 				expect(adopted(r, A)).to.equal(true);
-				// One message parked before the throw (v2.5 item 3).
+				// Two messages parked before the throw (v2.5 item 3): the first
+				// replay throws, and the second is never replayed.
 				const [type, payload] = junk(r).update_fee;
 				const mark = r.p.link.sent.length;
-				deliverNow(r, A, [{ type, payload }]);
+				deliverNow(r, A, [
+					{ type, payload },
+					{ type, payload }
+				]);
 				await settleLong(r.p);
 				expect(warnings(r, A, mark), 'parked').to.deep.equal([]);
 				const handle = r.p.managers[A] as unknown as Record<
@@ -502,10 +506,12 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 				>;
 				const handleMessage = handle.handleMessage;
 				let armed = true;
+				let replays = 0;
 				handle.handleMessage = function (
 					this: unknown,
 					...a: unknown[]
 				): unknown {
+					if (a[1] === type) replays++;
 					if (armed && a[1] === type) {
 						armed = false;
 						throw new Error('planted replay failure');
@@ -519,6 +525,9 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 				handle.handleMessage = handleMessage;
 				expect(confirmedRows(r, A)).to.have.length(1);
 				expect(armed, 'the replay was reached').to.equal(false);
+				expect(replays, 'the second parked message is not replayed').to.equal(
+					1
+				);
 				expect(reportsOf(r, A, 'planted replay failure')).to.deep.equal([
 					'planted replay failure'
 				]);
