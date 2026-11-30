@@ -1682,39 +1682,61 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const conversion = this.assetConversion;
 		if (!conversion) return;
 		const { parked, reconnect } = conversion.confirmedAdoption(id);
-		const seen = this.finalObservedFunding.get(id) ?? new Map();
-		if (!seen.has(txid)) {
-			seen.set(txid, { height, parentAtDepth: false });
-			this.finalObservedFunding.set(id, seen);
+		let peer: string | undefined;
+		try {
+			peer =
+				this.config.finalOpening?.storage.loadFinalOpeningSession(id)?.peer;
+		} catch {
+			peer = undefined;
 		}
-		const peer =
-			this.config.finalOpening?.storage.loadFinalOpeningSession(id)?.peer;
-		this.updateFinalDepth(id);
-		// A connection reestablished before our record holds the parent's
-		// nonces: it reconnects once, with no warning, and the peer
-		// retransmits what it parked (v2.3 item 1).
-		if (peer && reconnect) {
-			if (!this.conversionReconnected.has(id)) {
-				this.conversionReconnected.add(id);
-				this.emitContained(
-					'error',
-					Buffer.from(id, 'hex'),
-					"Asset conversion reconnects to exchange the new type's nonces"
-				);
-			}
+		let recycled = false;
+		const recycle = (): void => {
+			if (!peer || recycled) return;
+			recycled = true;
 			this.peerManager?.recyclePeer(peer, 1000);
-		} else if (peer)
-			for (const m of parked) {
-				if (m.subtype !== undefined)
-					this.handleAssetOpenFrame(peer, m.subtype, m.payload);
-				else this.handleMessage(peer, m.type, m.payload);
+		};
+		try {
+			const seen = this.finalObservedFunding.get(id) ?? new Map();
+			if (!seen.has(txid)) {
+				seen.set(txid, { height, parentAtDepth: false });
+				this.finalObservedFunding.set(id, seen);
 			}
-		this.emitContained(
-			'splice:complete',
-			Buffer.from(id, 'hex'),
-			Buffer.from(txid, 'hex').reverse()
-		);
-		conversion.queueToldFor(id);
+			this.updateFinalDepth(id);
+			// A connection reestablished before our record holds the parent's
+			// nonces: it reconnects once, with no warning, and the peer
+			// retransmits what it parked (v2.3 item 1).
+			if (peer && reconnect) {
+				if (!this.conversionReconnected.has(id)) {
+					this.conversionReconnected.add(id);
+					this.emitContained(
+						'error',
+						Buffer.from(id, 'hex'),
+						"Asset conversion reconnects to exchange the new type's nonces"
+					);
+				}
+				recycle();
+			} else if (peer)
+				for (const m of parked) {
+					if (m.subtype !== undefined)
+						this.handleAssetOpenFrame(peer, m.subtype, m.payload);
+					else this.handleMessage(peer, m.type, m.payload);
+				}
+			this.emitContained(
+				'splice:complete',
+				Buffer.from(id, 'hex'),
+				Buffer.from(txid, 'hex').reverse()
+			);
+			conversion.queueToldFor(id);
+		} catch (error) {
+			// The entry is gone: what it parked is dropped, and the peer
+			// reconnects once to retransmit it (v2.4 item 8).
+			recycle();
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				error instanceof Error ? error.message : String(error)
+			);
+		}
 	}
 
 	/**
