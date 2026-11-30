@@ -401,6 +401,16 @@ export interface IChainWatcherChannelManager {
 		spendingTx: bitcoin.Transaction,
 		height: number
 	): boolean;
+	/**
+	 * Whether `spendingTxid`, spending the watched `spent` output, is the
+	 * channel's next funding on its latest record's ancestor chain (#2151
+	 * Step 5b, section 1): not a close. A throw counts as false.
+	 */
+	fundingLineageSpend?(
+		channelIdHex: string,
+		spent: { txid: string; outputIndex: number },
+		spendingTxid: string
+	): boolean;
 	isAssetSpliceSuccessor?(
 		id: string,
 		txid: string,
@@ -424,13 +434,14 @@ export interface IChainWatcherChannelManager {
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
-	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup. */
+	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b). */
 	observeConversionFunding?(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: ((height: number) => Promise<IAssetSpliceAnchor>) | undefined,
-		fresh: () => boolean
+		fresh: () => boolean,
+		tip?: number
 	): Promise<void>;
 	/** `txid` is the watched funding's (#2151 Step 4c2, section 5). */
 	assetOpeningAnchor?(
@@ -2796,7 +2807,10 @@ export class ChainWatcher extends EventEmitter {
 							? (h): Promise<IAssetSpliceAnchor> =>
 									prove.call(this.backend, watched.txid, h)
 							: undefined,
-						fresh
+						fresh,
+						// The tip of this check, which the lock's guard compares
+						// (#2151 Step 5b, v1.1 item 1).
+						this.currentBlockHeight
 					)
 					?.catch((error: unknown): void => {
 						if (current()) this.emitError(error as Error);
@@ -3532,7 +3546,11 @@ export class ChainWatcher extends EventEmitter {
 						idHex,
 						spendingTx,
 						entry.height > 0 ? entry.height : 0
-					))
+					) ||
+					// Asked only when neither is the successor, so a giver's
+					// conversion-funded is still written (#2151 Step 5b, v1.1
+					// item 4).
+					this.lineageSuccessor(idHex, outpoint, entry.txid))
 			) {
 				// A known splice spends this outpoint without settling the channel.
 				// A sibling funding watch can still be recovering its closing payout.
@@ -3776,6 +3794,26 @@ export class ChainWatcher extends EventEmitter {
 				idHex,
 				spendingTx,
 				height
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * The manager's lineage test (#2151 Step 5b, section 1), wrapped: a throw
+	 * counts as false, and the manager's handleFundingSpent asks it again.
+	 */
+	private lineageSuccessor(
+		idHex: string,
+		spent: { txid: string; outputIndex: number },
+		spendingTxid: string
+	): boolean {
+		try {
+			return !!this.channelManager.fundingLineageSpend?.(
+				idHex,
+				{ txid: spent.txid, outputIndex: spent.outputIndex },
+				spendingTxid
 			);
 		} catch {
 			return false;

@@ -486,7 +486,9 @@ export function canonicalFinalExitBranch(
  * released candidate. Since #2151 Step 5a a release is followed by its lock
  * events, in an order the lock's own history accepts and with the
  * release's terms, and then by at most one `conversion-confirmed`, once
- * both a `local` and a `peer` are in. The shapes are checked, not the
+ * both a `local` and a `peer` are in and before any `reconcile`; since
+ * Step 5b one `reconcile` may follow the confirmation, and nothing after
+ * it. The shapes are checked, not the
  * signatures, and the channel id is the writer's to check. Anything else,
  * and any other kind, throws "Invalid conversion exits".
  */
@@ -572,8 +574,11 @@ export function checkedFinalConversions(
 					: ['kind', 'digest', 'event']
 			);
 			const c = retained(event.digest);
-			if (!c.released || c.dropped || c.confirmed || !c.funding) invalid();
+			if (!c.released || c.dropped || !c.funding) invalid();
 			const lock = checkedLockEvent(event.event, c);
+			// After the confirmation only one `reconcile` (#2151 Step 5b, 6.2):
+			// the lock event's own check refuses anything after a reconcile.
+			if (c.confirmed && lock.kind !== 'reconcile') invalid();
 			// A `local` carries its block height, which the writer always
 			// writes; no other event has one (#2151 Step 5a, v2.4 item 7).
 			if (
@@ -593,7 +598,9 @@ export function checkedFinalConversions(
 				hex(event.txid, 32) !==
 					Transaction.fromHex(c.funding.unsigned).getId() ||
 				!c.locks.some((l): boolean => l.kind === 'local') ||
-				!c.locks.some((l): boolean => l.kind === 'peer')
+				!c.locks.some((l): boolean => l.kind === 'peer') ||
+				// Never after a reconcile (#2151 Step 5b, v1.1 item 13).
+				c.locks.some((l): boolean => l.kind === 'reconcile')
 			)
 				invalid();
 			c.confirmed = { txid: event.txid, blockHash: hex(event.blockHash, 32) };

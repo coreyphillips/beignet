@@ -167,8 +167,15 @@ export class AssetSpliceUpdateTransport {
 			false,
 		/** A conversion holds the channel against local adds and fee changes (#2151). */
 		private readonly held: (id: string) => boolean = () => false,
-		/** A conversion attempt on disk keeps the channel quiet: no local change of any kind (#2151 Step 4a). */
-		private readonly quiet: (id: string) => boolean = () => false
+		/**
+		 * Why a conversion refuses every local change, or nothing: an attempt
+		 * on disk keeps the channel quiet (#2151 Step 4a), and a conversion
+		 * whose funding left the chain after its adoption holds it (#2151
+		 * Step 5b, 6.4).
+		 */
+		private readonly refusal: (id: string) => string | undefined = ():
+			| string
+			| undefined => undefined
 	) {}
 	/** Resolves once the channel's queue has run what it held when called. Side-effect free. */
 	settled(id: string): Promise<void> {
@@ -330,21 +337,21 @@ export class AssetSpliceUpdateTransport {
 		if (!p)
 			throw Error('Asset update requires an established enrolled channel');
 		// A conversion's quiet window keeps its own text while the funding
-		// waits for its confirmation (#2151 Step 5a, 4.1).
+		// waits for its confirmation (#2151 Step 5a, 4.1), as its hold does
+		// (#2151 Step 5b, 6.4).
 		if (!this.currentHeight(id))
 			throw Error(
-				this.quiet(id)
-					? ASSET_CONVERSION_TEXTS.held
-					: 'Asset update is waiting for verified live funding'
+				this.refusal(id) ?? 'Asset update is waiting for verified live funding'
 			);
 		checkAuthor(changes, true, p.originalInitiator);
 		const raw = encodeAssetUpdateIntent(id, p.originalInitiator, changes);
 		const current = this.connectionCurrent(id, p.peer);
 		await this.run(id, async () => {
+			const refused = this.refusal(id);
+			if (refused) throw Error(refused);
 			if (
-				(this.held(id) &&
-					changes.some((c) => c.kind === 'add' || c.kind === 'fee')) ||
-				this.quiet(id)
+				this.held(id) &&
+				changes.some((c) => c.kind === 'add' || c.kind === 'fee')
 			)
 				throw Error(ASSET_CONVERSION_TEXTS.held);
 			if (!current())

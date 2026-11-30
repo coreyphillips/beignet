@@ -41,16 +41,21 @@ export const CONVERSION_SIGNING_MEMBERS = [
 /** The funding member of #2151 Step 4c1 (contract section 4). */
 export const CONVERSION_FUNDING_MEMBERS = ['signConversionFunding'] as const;
 
-/** The lock members of #2151 Step 5a (contract section 8): members 11 and 12. */
+/**
+ * The lock members of #2151 Step 5a (contract section 8): members 11 and
+ * 12, and Step 5b's member 13, the host's retraction (5b contract 6.5).
+ */
 export const CONVERSION_LOCK_MEMBERS = [
 	'verifyConversionFunding',
-	'confirmConversionFunding'
+	'confirmConversionFunding',
+	'retractConversionFunding'
 ] as const;
 
 /**
- * The ten conversion members of a host, which completeAssetConversionHost
- * requires beside its version and margin since Step 4c1 (contract section
- * 4; nine since Step 4b, contract 9.5).
+ * The thirteen conversion members of a host, which
+ * completeAssetConversionHost requires beside its version and margin
+ * since Step 5b (contract 6.5; ten since Step 4c1, contract section 4;
+ * nine since Step 4b, contract 9.5).
  */
 export const CONVERSION_HOST_MEMBERS = [
 	...CONVERSION_3B_MEMBERS,

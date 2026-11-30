@@ -199,19 +199,59 @@ export interface IFinalBranchReaders {
 	/**
 	 * The released conversion whose candidate is `txid`, read tolerantly: its
 	 * lock depth and confirmation (v2.1 item 3), its parent's txid and the
-	 * peer's N + 1 commit nonce on the candidate (section 7).
+	 * peer's N + 1 commit nonce on the candidate (section 7). Since #2151
+	 * Step 5b (6.1) also the lock's source, so a confirmed conversion's entry
+	 * is registered from disk at a start, and (6.3) the candidate as this
+	 * side holds it signed: the taker's assembled candidate, the giver's
+	 * `conversion-funded`.
 	 */
 	conversionOfFunding(
 		channelId: string,
 		txid: string
-	):
-		| {
-				minimumDepth: number;
-				confirmed: boolean;
-				parent: string;
-				peerNextNonce?: string;
-		  }
-		| undefined;
+	): IConversionOfFunding | undefined;
+	/**
+	 * Whether the latest record's conversion holds `reconcile` after its
+	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7): one count of the
+	 * channel's `channel-type` and `conversion` rows, generation 6 only, and
+	 * the scope read again only when that count changed. It throws when the
+	 * channel has a record and `conversion` rows whose scope does not read
+	 * strictly, so its callers fail closed.
+	 */
+	conversionHeld(channelId: string): boolean;
+	/**
+	 * The outputs `finalChannelFundings` lists, each with its funding
+	 * reference and whether it is an aborted plain splice attempt's (#2151
+	 * Step 5b, v1.1 item 5 and v1.2 item 9): the watches armed at a start.
+	 */
+	finalFundingReferences(channelId: string): IFinalFundingSource[];
+}
+
+/** A released conversion of a funding, read tolerantly (#2151 Steps 5a and 5b). */
+export interface IConversionOfFunding {
+	minimumDepth: number;
+	confirmed: boolean;
+	parent: string;
+	peerNextNonce?: string;
+	/** The conversion's final digest, lowercase hex. */
+	digest: string;
+	/** The candidate's funding output index. */
+	fundingIndex: number;
+	/** The released attempt's id, lowercase hex. */
+	attempt: string;
+	direction: 'to-asset' | 'to-bitcoin';
+	/** The signed candidate this side holds, hex, when it has one. */
+	transaction?: string;
+}
+
+/** One funding output a channel has had, with its reference (#2151 Step 5b). */
+export interface IFinalFundingSource {
+	txid: string;
+	outputIndex: number;
+	source: IFinalChannelFunding['source'];
+	/** The funding transaction and output a watch needs. */
+	ref: Pick<IFinalFundingReference, 'fundingTxHex' | 'fundingOutputIndex'>;
+	/** An aborted plain splice attempt's candidate. */
+	aborted: boolean;
 }
 
 /**

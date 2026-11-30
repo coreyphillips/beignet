@@ -439,7 +439,9 @@ const HOST_MEMBERS = [
 	'signConversionFunding',
 	// #2151 Step 5a (section 8): the lock's verify and the adoption's confirm.
 	'verifyConversionFunding',
-	'confirmConversionFunding'
+	'confirmConversionFunding',
+	// #2151 Step 5b (6.5): the retraction after a reorganisation.
+	'retractConversionFunding'
 ] as const;
 
 /** The states after equal layout_acks (#2151 Step 4b). */
@@ -523,7 +525,7 @@ const validMargin = (margin: unknown): margin is number =>
 	(margin as number) >= 0 &&
 	(margin as number) <= MAX_SPLICE_FEERATE_PERKW;
 
-/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the twelve members. */
+/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the thirteen members. */
 export function completeAssetConversionHost(
 	host: unknown
 ): host is IAssetConversionHost {
@@ -576,6 +578,12 @@ export interface IAssetConversionDeps {
 	refuse?: (peer: string, id: string, text: string) => void;
 	/** The released candidates' lock and adoption (#2151 Step 5a). */
 	lock?: ConversionLockCoordinator;
+	/** The channel is held: its adopted conversion's funding left the chain (#2151 Step 5b, 6.4). */
+	held?: (id: string) => boolean;
+	/** Refuse a held channel's peer: a warning, and with `disconnect` a recycle (v1.1 item 7). */
+	refuseHeld?: (peer: string, id: string, disconnect: boolean) => void;
+	/** A held channel's refused update_fulfill_htlc, for its preimage (v1.1 item 8, v1.2 item 2). */
+	heldFulfil?: (id: string, payload: Buffer) => void;
 	/** Test only: the giver's reply timer (section 9). */
 	giverReplyMs?: number;
 }
@@ -771,6 +779,15 @@ export class AssetConversionTransport {
 	private readonly reconnects = new Map<
 		string,
 		{ peer: string; txid: string }
+	>();
+	/**
+	 * The hold's peer refusals by channel (#2151 Step 5b, v1.1 item 7): a
+	 * warning went on this connection, and the peer was disconnected in this
+	 * process.
+	 */
+	private readonly heldRefusals = new Map<
+		string,
+		{ peer: string; warned: boolean; disconnected: boolean }
 	>();
 
 	constructor(
@@ -1483,7 +1500,65 @@ export class AssetConversionTransport {
 		e.peerLocking = false;
 		const held = e.parked;
 		e.parked = undefined;
-		if (held?.length) this.refuseReleased(id, e);
+		// Under the hold what parking held is dropped silently: the hold's
+		// own refusal covers the peer (#2151 Step 5b, v1.2 item 5).
+		if (held?.length && !this.heldChannel(id)) this.refuseReleased(id, e);
+	}
+
+	/** The channel is held (#2151 Step 5b, 6.4). Never throws. */
+	private heldChannel(id: string): boolean {
+		try {
+			return !!this.deps.held?.(id);
+		} catch {
+			return false;
+		}
+	}
+
+	/** The held channel of `peer` that `payload` names, else undefined (#2151 Step 5b, v1.1 item 7). Never throws. */
+	private heldOf(peer: string, payload: Buffer): string | undefined {
+		if (!this.deps.held || !Buffer.isBuffer(payload) || payload.length < 32)
+			return undefined;
+		const id = payload.subarray(0, 32).toString('hex');
+		try {
+			return this.deps.held(id) &&
+				this.deps.storage?.loadFinalOpeningSession(id)?.peer === peer
+				? id
+				: undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * A held channel's peer message, consumed in the routing turn before the
+	 * final transport or the asset updates read it (#2151 Step 5b, v1.1 item
+	 * 7): a warning with the hold's text once per connection, a disconnect
+	 * at most once per process, and from then on a silent drop. A refused
+	 * fulfil still gives its preimage to a plain record (v1.1 item 8).
+	 */
+	private refuseHeld(
+		peer: string,
+		id: string,
+		type: number,
+		payload: Buffer
+	): true {
+		let r = this.heldRefusals.get(id);
+		if (!r || r.peer !== peer) {
+			r = { peer, warned: false, disconnected: !!r?.disconnected };
+			this.heldRefusals.set(id, r);
+		}
+		if (!r.warned) {
+			r.warned = true;
+			const disconnect = !r.disconnected;
+			r.disconnected = true;
+			this.contained(
+				id,
+				(): void => this.deps.refuseHeld?.(peer, id, disconnect)
+			);
+		}
+		if (type === M.UPDATE_FULFILL_HTLC)
+			this.contained(id, (): void => this.deps.heldFulfil?.(id, payload));
+		return true;
 	}
 
 	/**
@@ -1574,6 +1649,8 @@ export class AssetConversionTransport {
 	 * Our channel_reestablish's fields (section 11.1): only a giver whose release
 	 * has its packet, with no funded candidate, on a connection with bit 463
 	 * names the candidate, with no retransmit request and no nonce entry.
+	 * Once a record adopts the candidate it names nothing (#2151 Step 5b,
+	 * 5.3).
 	 */
 	reconnectFields(
 		id: string,
@@ -1590,7 +1667,8 @@ export class AssetConversionTransport {
 				!e.wire ||
 				e.funded ||
 				!e.candidate ||
-				!this.negotiated(id, peer)
+				!this.negotiated(id, peer) ||
+				this.candidateAdopted(id, e.candidate)
 			)
 				return undefined;
 			return {
@@ -1609,7 +1687,10 @@ export class AssetConversionTransport {
 	 * then hands the branch the payload without it, its retransmit flags, its
 	 * commit nonce and any nonce entry naming it, and answers once the
 	 * connection is established. Retransmit flag 1 is refused. Anything else,
-	 * and a payload that does not decode, passes unchanged.
+	 * and a payload that does not decode, passes unchanged. Once a record
+	 * adopts the candidate (#2151 Step 5b, 5.3 and v1.1 item 11) it is taken
+	 * and answered with nothing, and a nonce entry naming it, the record
+	 * funding's, stays.
 	 */
 	reconnect(
 		id: string,
@@ -1676,7 +1757,8 @@ export class AssetConversionTransport {
 			if (e) e.refused = true;
 			return null;
 		}
-		this.reconnects.set(id, { peer, txid: display });
+		const adopted = this.candidateAdopted(id, display);
+		if (!adopted) this.reconnects.set(id, { peer, txid: display });
 		const {
 			nextFundingTxid: _txid,
 			nextFundingRetransmitFlags: _flags,
@@ -1684,11 +1766,27 @@ export class AssetConversionTransport {
 			nextLocalNonces,
 			...rest
 		} = msg;
-		const nonces = nextLocalNonces?.filter((n) => !n.fundingTxid.equals(txid));
+		const nonces = adopted
+			? nextLocalNonces
+			: nextLocalNonces?.filter((n) => !n.fundingTxid.equals(txid));
 		return encodeChannelReestablishMessage({
 			...rest,
 			...(nonces && nonces.length && { nextLocalNonces: nonces })
 		});
+	}
+
+	/** Whether a `channel-type` record of the channel has `txid` (display order) as its funding (#2151 Step 5b, 5.3). Never throws. */
+	private candidateAdopted(id: string, txid: string): boolean {
+		try {
+			return !!this.deps.storage
+				?.loadFinalChannelTypeRecords(id)
+				.some(
+					(r): boolean =>
+						Transaction.fromHex(r.funding.fundingTxHex).getId() === txid
+				);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -2271,6 +2369,16 @@ export class AssetConversionTransport {
 			this.reestablishLock(peer, payload);
 			return false;
 		}
+		// A held channel's peer (#2151 Step 5b, v1.1 item 7 and v1.2 item 5):
+		// refused ahead of the released path.
+		if (
+			type === M.COMMITMENT_SIGNED ||
+			RELEASED_REFUSED.has(type) ||
+			isFinalCommitmentUpdate(type)
+		) {
+			const held = this.heldOf(peer, payload);
+			if (held) return this.refuseHeld(peer, held, type, payload);
+		}
 		// A released channel's peer (#2151 Step 4c1, 8.2 and 10.2): consumed.
 		if (
 			type === M.TX_SIGNATURES ||
@@ -2350,6 +2458,9 @@ export class AssetConversionTransport {
 
 	/** An `ASSET_UPDATE` frame, which begins with its channel id: refused for a released channel (10.2), then true. */
 	observeAssetUpdate(peer: string, raw: Buffer): boolean {
+		// A held channel's frame first (#2151 Step 5b, v1.1 item 7).
+		const held = this.heldOf(peer, raw);
+		if (held) return this.refuseHeld(peer, held, 0, raw);
 		const e = this.releasedOf(peer, raw);
 		if (e) {
 			const id = raw.subarray(0, 32).toString('hex');
@@ -2534,6 +2645,16 @@ export class AssetConversionTransport {
 			if (u.peer === peer) this.unreadReported.delete(id);
 		for (const [id, r] of [...this.reconnects])
 			if (r.peer === peer) this.reconnects.delete(id);
+	}
+
+	/**
+	 * A new connection to `peer` (#2151 Step 5b, v1.1 item 7): the hold warns
+	 * once on it. Messages that arrive after the hold's disconnect still
+	 * belong to the old connection, so a disconnect alone does not reset it.
+	 */
+	reconnected(peer: string): void {
+		for (const r of this.heldRefusals.values())
+			if (r.peer === peer) r.warned = false;
 	}
 
 	/** Every attempt ends; nothing is sent. A released entry stays, its timer stopped. */

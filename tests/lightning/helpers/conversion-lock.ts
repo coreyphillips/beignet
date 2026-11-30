@@ -22,11 +22,14 @@
  * - reports reach the manager's contained 'error' events, which the pair
  *   collects in `p.errors`.
  */
+import { createHash } from 'crypto';
 import { Transaction } from 'bitcoinjs-lib';
 import { expect } from 'chai';
 import type { BIP32Interface } from 'bip32';
+import { CONVERSION_LOCK_TEXTS } from '../../../src/lightning/channel/asset-conversion-lock';
 import type { ChannelManager } from '../../../src/lightning/channel/channel-manager';
 import { encodeSpliceLockedMessage } from '../../../src/lightning/message/splice';
+import { finalBranchReaders } from '../../../src/lightning/storage/final-branch-readers';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import type { IAssetSpliceAnchor } from '../../../src/lightning/channel/asset-splice-lock';
 import type { Scratch } from './channel-type-pairs';
@@ -191,12 +194,18 @@ export function deliverNow(
 	}
 }
 
+/**
+ * The manager's `observeConversionFunding`. #2151 Step 5b (contract v1.1
+ * item 1, v1.2 item 7): the chain watcher's tip is passed as an appended
+ * sixth argument, assumed here in one place; the base ignores it.
+ */
 type Observe = (
 	id: string,
 	txid: string,
 	height: number | undefined,
 	prove: (height: number, recovery?: unknown) => Promise<IAssetSpliceAnchor>,
-	fresh: () => boolean
+	fresh: () => boolean,
+	tip?: number
 ) => Promise<void>;
 
 /** The manager's new `observeConversionFunding` (2.3), asserted present. */
@@ -231,7 +240,9 @@ export function hasConversionLock(
  * Side i observes the candidate as the chain watcher's conversion case
  * does: at `height` (default the run's), proved from the run's headers.
  * Returns 'ok' or 'throws: <message>'. The funding report follows when
- * `report` is set, as the watcher's `observeFinalFunding` does.
+ * `report` is set, as the watcher's `observeFinalFunding` does. The tip
+ * (default the headers' tip) is the manager's block and, since #2151 Step
+ * 5b, the observation's appended tip argument.
  */
 export async function lockSide(
 	r: ILockRun,
@@ -242,12 +253,14 @@ export async function lockSide(
 		fresh?: () => boolean;
 		report?: boolean;
 		settle?: boolean;
+		tip?: number;
 	} = {}
 ): Promise<string> {
 	const observe = observeOf(r.p.managers[i]);
 	const height = 'height' in options ? options.height : r.height;
+	const tip = options.tip ?? r.chain.tipHeight;
 	// The manager's tip is the headers' tip, as the chain watcher reports it.
-	r.p.managers[i].handleNewBlock(r.chain.tipHeight);
+	r.p.managers[i].handleNewBlock(tip);
 	let out = 'ok';
 	try {
 		await observe(
@@ -256,7 +269,8 @@ export async function lockSide(
 			height,
 			options.prove ??
 				((h: number): Promise<IAssetSpliceAnchor> => r.chain.prove(r.cand, h)),
-			options.fresh ?? ((): boolean => true)
+			options.fresh ?? ((): boolean => true),
+			tip
 		);
 	} catch (e) {
 		out = 'throws: ' + (e instanceof Error ? e.message : String(e));
@@ -535,5 +549,240 @@ export async function adoptBoth(
 /** The candidate's height in the run's headers, as `heightOf`. */
 export const candidateHeight = (r: ILockRun): number | undefined =>
 	r.chain.heightOf(r.cand);
+
+// ---------------------------------------------------------------------------
+// #2151 Step 5b: the parent through the reorganisation window
+// ---------------------------------------------------------------------------
+
+/**
+ * The 5b contract's one new text (section 9), defined here once as the
+ * contract gives it. The source exports it as
+ * `CONVERSION_LOCK_TEXTS.retractFailed`; `exported5bTexts` reads that, so
+ * R0 compares the export with this literal.
+ */
+export const LOCK_5B_TEXTS = {
+	retractFailed: 'Asset conversion host retract failed: '
+} as const;
+
+/** The same text as the source exports it (absent on the base). */
+export const exported5bTexts = (): Record<
+	keyof typeof LOCK_5B_TEXTS,
+	unknown
+> => ({
+	retractFailed: (CONVERSION_LOCK_TEXTS as Record<string, unknown>)
+		.retractFailed
+});
+
+/** Base texts the 5b cases meet that no source module exports. */
+export const LOCK_5B_BASE_TEXTS = {
+	openChannel: 'Channel type record requires an open channel',
+	inclusionHeight: 'Invalid or unsupported asset splice funding height'
+} as const;
+
+/** Side i's retractConversionFunding calls (5b contract 6.5). */
+export const retractsOf = (
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): IConversionHostCall[] => callsOf(r, i, 'retractConversionFunding');
+
+/** A host call's context, its attempt as hex and with no `currentLock`. */
+export function ctxFields(call: IConversionHostCall): Record<string, unknown> {
+	const ctx = ctxOf(call);
+	return {
+		channelId: ctx.channelId,
+		finalDigest: ctx.finalDigest,
+		fundingTxid: ctx.fundingTxid,
+		fundingOutputIndex: ctx.fundingOutputIndex,
+		blockHash: ctx.blockHash,
+		blockHeight: ctx.blockHeight,
+		peer: ctx.peer,
+		direction: ctx.direction,
+		attempt: Buffer.isBuffer(ctx.attempt)
+			? ctx.attempt.toString('hex')
+			: ctx.attempt
+	};
+}
+
+/** The fields 5b expects in a lock host call's context for side i at our lock block. */
+export function expectedCtx(
+	r: ILockRun,
+	i: 0 | 1,
+	blockHash: string,
+	attempt: string | undefined
+): Record<string, unknown> {
+	return {
+		channelId: r.p.id,
+		finalDigest: r.digest,
+		fundingTxid: r.cand,
+		fundingOutputIndex: r.candIndex,
+		blockHash,
+		blockHeight: r.height,
+		peer: r.p.nodeIds[(1 - i) as 0 | 1],
+		direction: DIRECTION[r.kind],
+		attempt
+	};
+}
+
+/**
+ * The manager's new `fundingLineageSpend(idHex, spentOutpoint,
+ * spendingTxid)` (5b contract v1.1 item 4), asserted present, so on the
+ * base a case fails at this assertion rather than at load.
+ */
+export function lineageSpend(
+	m: ChannelManager,
+	id: string,
+	spent: { txid: string; outputIndex: number },
+	spendingTxid: string
+): boolean {
+	const fn = (
+		m as unknown as {
+			fundingLineageSpend?: (
+				id: string,
+				spent: { txid: string; outputIndex: number },
+				txid: string
+			) => boolean;
+		}
+	).fundingLineageSpend;
+	expect(fn, 'not implemented: ChannelManager.fundingLineageSpend').to.be.a(
+		'function'
+	);
+	return fn!.call(m, id, spent, spendingTxid);
+}
+
+/** The branch readers' `conversionOfFunding` on a store (5b 6.1 extends it). */
+export function conversionOfFundingOn(
+	store: SqliteStorage,
+	id: string,
+	txid: string
+): Record<string, unknown> | undefined {
+	const readers = finalBranchReaders(store);
+	if (!readers) throw new Error('fixture: no branch readers');
+	return readers.conversionOfFunding(id, txid) as
+		| Record<string, unknown>
+		| undefined;
+}
+
+/** Side i's broadcasts of the candidate since `mark`. */
+export const candidateBroadcasts = (
+	r: Pick<IExitPair, 'p' | 'cand'>,
+	i: 0 | 1,
+	mark = 0
+): number =>
+	r.p.broadcasts[i]
+		.slice(mark)
+		.filter((b) => Transaction.fromBuffer(b).getId() === r.cand).length;
+
+/** The splice_locked side `from` put on the link since `mark`, any txid. */
+export const anyLockedSent = (
+	r: Pick<IExitPair, 'p'>,
+	from: 0 | 1,
+	mark = 0
+): number =>
+	r.p.link.sent
+		.slice(mark)
+		.filter((m) => m.from === from && m.type === MessageType.SPLICE_LOCKED)
+		.length;
+
+/**
+ * A re-mine of the candidate's block after both sides observed it: the
+ * lock block changes, a reorganisation that keeps the candidate.
+ */
+export function remine(r: ILockRun): { before: string; after: string } {
+	const before = r.chain.hashAt(r.height);
+	r.chain.remine(r.height);
+	return { before, after: r.chain.hashAt(r.height) };
+}
+
+/** The candidate's anchor on our lock block with `confirmations`, as a lagging server proves it. */
+export const laggingProof =
+	(r: ILockRun, blockHash: string, confirmations: number) =>
+	async (): Promise<IAssetSpliceAnchor> => ({
+		txid: r.cand,
+		blockHash,
+		confirmations
+	});
+
+const preimageTag = (tag: string): Buffer =>
+	createHash('sha256')
+		.update('5b payment ' + tag)
+		.digest();
+
+/** A payment preimage and its hash, from a tag. */
+export function paymentOf(tag: string): { preimage: Buffer; hash: Buffer } {
+	const preimage = preimageTag(tag);
+	return {
+		preimage,
+		hash: createHash('sha256').update(preimage).digest()
+	};
+}
+
+/**
+ * Side i offers an HTLC in the record's type, of `hash`: the plain add,
+ * or an asset update round with one add. Returns undefined when it went,
+ * else the refusal text.
+ */
+export async function payIn(
+	r: ILockRun,
+	i: 0 | 1,
+	hash: Buffer,
+	offset = 0
+): Promise<string | undefined> {
+	const m = r.p.managers[i];
+	try {
+		if (NEW_TYPE[r.kind] === 'plain') {
+			const out = m.addHtlc(
+				r.p.channelId,
+				1_000_000n,
+				hash,
+				PAIR_HEIGHT + 200,
+				Buffer.alloc(1366)
+			);
+			return out.ok ? undefined : out.error;
+		}
+		const next = BigInt(
+			(recordsOf(r, i).at(-1)?.seed as { nextLocalId?: string } | undefined)
+				?.nextLocalId ?? '0'
+		);
+		const out = (await m.startAssetSpliceUpdate(r.p.channelId, [
+			{
+				kind: 'add',
+				htlc: {
+					id: next + BigInt(offset),
+					offeredBy: 'local',
+					amountMsat: 1_000_000n,
+					paymentHash: hash,
+					cltvExpiry: PAIR_HEIGHT + 200,
+					allocations: []
+				}
+			}
+		] as never)) as { ok?: boolean; error?: string } | undefined;
+		return out && out.ok === false ? out.error : undefined;
+	} catch (e) {
+		return (e as Error).message;
+	}
+}
+
+/** The listing of side i, the fields the hold changes. */
+export function listingOf(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): {
+	state: unknown;
+	htlcUsable: unknown;
+	localBalanceMsat: unknown;
+	remoteBalanceMsat: unknown;
+	htlcCount: unknown;
+} {
+	const info = r.p.managers[i].finalOpeningInfo(r.p.channelId)[0] as unknown as
+		| Record<string, unknown>
+		| undefined;
+	return {
+		state: info?.state,
+		htlcUsable: info?.htlcUsable,
+		localBalanceMsat: info?.localBalanceMsat,
+		remoteBalanceMsat: info?.remoteBalanceMsat,
+		htlcCount: info?.htlcCount
+	};
+}
 
 export { PAIR_HEIGHT, settleLong };
