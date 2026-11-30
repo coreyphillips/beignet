@@ -63,6 +63,9 @@ import {
 } from './helpers/conversion-lock';
 
 const other = (i: 0 | 1): 0 | 1 => (1 - i) as 0 | 1;
+/** v2.3 item 1's report at a confirmation that reconnects. */
+const RECONNECTS =
+	"Asset conversion reconnects to exchange the new type's nonces";
 const hashOf = (b: Buffer): Buffer => createHash('sha256').update(b).digest();
 
 /** The listing's HTLC count on side i. */
@@ -265,6 +268,35 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 					expect(htlcCount(r, A), 'still parked').to.equal(before);
 					await lockSide(r, A);
 					expect(confirmedRows(r, A)).to.have.length(1);
+					if (via === 'TLV 5') {
+						// v2.3 item 1: B's reestablish was handled before A's record, so
+						// the connection's nonces are the parent's. A's confirmation drops
+						// what it parked and reconnects once, with no warning; on the new
+						// connection B retransmits, and the HTLC locks in on both sides.
+						expect(
+							r.p.recycled[A].length,
+							'one disconnect at the confirmation'
+						).to.equal(recycled + 1);
+						expect(reportsOf(r, A, RECONNECTS)).to.deep.equal([RECONNECTS]);
+						r.p.link.clearRules();
+						r.p.link.held.splice(0);
+						await r.p.reconnect();
+						await settleLong(r.p);
+						expect(htlcCount(r, A), 'locked in at A').to.equal(before + 1);
+						expect(htlcCount(r, B), 'locked in at B').to.equal(htlcCount(r, A));
+						expect(warnings(r, A, mark), 'no warning').to.deep.equal([]);
+						expect(r.p.recycled[A].length, 'only that disconnect').to.equal(
+							recycled + 1
+						);
+						for (const i of [A, B])
+							expect(
+								r.p.errors[i].filter((e) =>
+									e.includes('Invalid final peer commitment partial signature')
+								),
+								'no refused signature at ' + i
+							).to.deep.equal([]);
+						return;
+					}
 					// A answers the replayed messages; B's revoke_and_ack that locks the
 					// HTLC in at A is held by the rule until the link is released. B's
 					// add and commitment_signed left the link with the burst, so only
