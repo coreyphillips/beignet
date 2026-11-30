@@ -11554,8 +11554,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			return undefined;
 		try {
 			const storage = this.config.finalOpening!.storage;
+			// Once a record exists the live funding is the latest record's
+			// (#2151 Step 5c1, diff review M1): the asset splice summary then
+			// reads the opening's era 0 splice, which a coordinator that has
+			// tracked the channel since before the record still holds. 5c2
+			// must revisit this when it allows splices after a record.
 			const active =
 				storage.canSpliceDualFundedAssets &&
+				!channelTypeRecordsOf(storage, id).length &&
 				this.assetSpliceConfirmation?.hasChannel(id)
 					? storage.loadAssetSpliceFundingInfo(id).active?.candidate.funding
 					: undefined;
