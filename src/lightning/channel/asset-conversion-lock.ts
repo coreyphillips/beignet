@@ -98,12 +98,6 @@ interface IEntry {
 	confirming?: string;
 	/** The error of the last `peer` write, set synchronously by the journal. */
 	peerWriteError?: unknown;
-	/**
-	 * The peer's N + 1 nonce on the candidate from a reestablish it sent
-	 * after its own adoption (section 7): it replaces the tx_complete nonce
-	 * the peer renewed by reconnecting.
-	 */
-	peerNonce?: string;
 }
 
 /** A refusal reported once per channel and text; the observation ends with no throw. */
@@ -252,7 +246,7 @@ export class ConversionLockCoordinator {
 		try {
 			const root = this.deps.root();
 			if (!root) throw new Error(T.noRoot);
-			const input = this.typeInput(e);
+			const input = this.readers().conversionTypeInput(e.id, e.source.digest);
 			this.deps.storage.appendFinalChannelType(e.id, input, root);
 			return;
 		} catch (error) {
@@ -266,28 +260,6 @@ export class ConversionLockCoordinator {
 		}
 		if (written) return;
 		throw new LockReport(T.adoptionRefused + message(failure));
-	}
-
-	/** The record's input from disk, with the peer's renewed nonce when a reestablish carried one (section 7). */
-	private typeInput(
-		e: IEntry
-	): ReturnType<IFinalBranchReaders['conversionTypeInput']> {
-		const input = this.readers().conversionTypeInput(e.id, e.source.digest);
-		const nonce = e.peerNonce;
-		if (!nonce) return input;
-		const seed = input.seed as {
-			remote?: { nextNonce: { pub: string } };
-			peerNonces?: string[];
-		};
-		if (seed.remote) seed.remote.nextNonce.pub = nonce;
-		else if (seed.peerNonces) seed.peerNonces = [nonce];
-		return input;
-	}
-
-	/** The peer's renewed N + 1 nonce on the candidate, from its reestablish (section 7). */
-	peerReconnectNonce(id: string, nonce: string): void {
-		const e = this.entryOf(id);
-		if (e && /^[0-9a-f]{66}$/.test(nonce)) e.peerNonce = nonce;
 	}
 
 	private adopted(e: IEntry): boolean {
@@ -322,7 +294,11 @@ export class ConversionLockCoordinator {
 			const root = this.deps.root();
 			if (!root) throw new Error(T.noRoot);
 			const readers = this.readers();
-			readers.checkFinalChannelType(e.id, this.typeInput(e), root);
+			readers.checkFinalChannelType(
+				e.id,
+				this.readers().conversionTypeInput(e.id, e.source.digest),
+				root
+			);
 		} catch (error) {
 			throw new LockReport(T.adoptionRefused + message(error));
 		}

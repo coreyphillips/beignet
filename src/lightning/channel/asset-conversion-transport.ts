@@ -391,6 +391,8 @@ interface IReleased {
 	peerLocking?: boolean;
 	/** The parked messages of this connection, in arrival order; a frame has its subtype. */
 	parked?: { type: number; payload: Buffer; subtype?: number }[];
+	/** This connection's channel_reestablish was handled before our record (v2.3 item 1). */
+	reestablished?: boolean;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -1486,19 +1488,24 @@ export class AssetConversionTransport {
 	 * The adopted candidate is confirmed (#2151 Step 5a, 4.1 and 4.5): its
 	 * released entry goes, with its giver reply timer, and the parked
 	 * messages are handed back in arrival order for the manager to replay.
+	 * A connection reestablished before our record exchanged its nonces in
+	 * the parent's type (v2.3 item 1): its parked messages are dropped, and
+	 * `reconnect` asks the manager to reconnect it once.
 	 */
-	confirmedAdoption(
-		id: string
-	): { type: number; payload: Buffer; subtype?: number }[] {
+	confirmedAdoption(id: string): {
+		parked: { type: number; payload: Buffer; subtype?: number }[];
+		reconnect: boolean;
+	} {
 		const e = this.released.get(id);
-		if (!e) return [];
+		if (!e) return { parked: [], reconnect: false };
 		if (e.timer) clearTimeout(e.timer);
 		e.timer = undefined;
 		this.released.delete(id);
 		this.reconnects.delete(id);
-		const parked = e.parked ?? [];
+		const reconnect = !!e.reestablished;
+		const parked = reconnect ? [] : e.parked ?? [];
 		e.parked = undefined;
-		return parked;
+		return { parked, reconnect };
 	}
 
 	/** Refused once per connection: a warning, then a disconnect (10.2). */
@@ -1628,14 +1635,11 @@ export class AssetConversionTransport {
 			changed = true;
 		}
 		const renamed = mixed && this.mixedNonces(msg.nextLocalNonces, mixed);
-		// The peer adopted first and renewed its nonce on the candidate by
-		// reconnecting: our record takes it (section 7).
-		if (renamed && mixed.live && !mixed.adopted) {
-			const named = msg.nextLocalNonces?.find((n) =>
-				n.fundingTxid.equals(Buffer.from(mixed.candidate, 'hex').reverse())
-			);
-			if (named)
-				this.deps.lock?.peerReconnectNonce(id, named.nonce.toString('hex'));
+		// This connection's nonces are exchanged in the parent's type: our
+		// confirmation reconnects it once (#2151 Step 5a, v2.3 item 1).
+		if (mixed?.live && !mixed.adopted) {
+			const e = this.released.get(id);
+			if (e?.peer === peer) e.reestablished = true;
 		}
 		if (renamed) {
 			msg = { ...msg, nextLocalNonces: renamed };
@@ -1725,12 +1729,6 @@ export class AssetConversionTransport {
 				!this.deps.lock?.has(id, e.candidate)
 			)
 				return;
-			// A nonce the peer renewed on the candidate goes into our record (section 7).
-			const named = msg.nextLocalNonces?.find((n) =>
-				n.fundingTxid.equals(Buffer.from(e.candidate, 'hex').reverse())
-			);
-			if (named && !this.deps.lock.adoptedUnconfirmed(id))
-				this.deps.lock.peerReconnectNonce(id, named.nonce.toString('hex'));
 			e.peerLocking = true;
 			this.deps.lock.peerLocked(
 				payload.subarray(0, 32).toString('hex'),
@@ -2515,6 +2513,7 @@ export class AssetConversionTransport {
 					e.takerReported =
 						false;
 				e.parked = undefined;
+				e.reestablished = undefined;
 			}
 		for (const [id, u] of [...this.unknownSent])
 			if (u.peer === peer) this.unknownSent.delete(id);

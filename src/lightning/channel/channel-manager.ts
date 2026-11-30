@@ -1128,6 +1128,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly assetSpliceConfirmation?: AssetSpliceConfirmationCoordinator;
 	/** A released conversion candidate's lock and adoption (#2151 Step 5a). */
 	private readonly conversionLock?: ConversionLockCoordinator;
+	/** Channels whose confirmation reconnected a parent-type connection, reported once (v2.3 item 1). */
+	private readonly conversionReconnected = new Set<string>();
 	private readonly assetOpening?: AssetOpeningCoordinator;
 	private readonly finalTransport?: FinalOpeningTransport;
 	private readonly finalSplice?: FinalSpliceTransport;
@@ -1679,7 +1681,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private conversionConfirmed(id: string, txid: string, height: number): void {
 		const conversion = this.assetConversion;
 		if (!conversion) return;
-		const parked = conversion.confirmedAdoption(id);
+		const { parked, reconnect } = conversion.confirmedAdoption(id);
 		const seen = this.finalObservedFunding.get(id) ?? new Map();
 		if (!seen.has(txid)) {
 			seen.set(txid, { height, parentAtDepth: false });
@@ -1688,7 +1690,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const peer =
 			this.config.finalOpening?.storage.loadFinalOpeningSession(id)?.peer;
 		this.updateFinalDepth(id);
-		if (peer)
+		// A connection reestablished before our record holds the parent's
+		// nonces: it reconnects once, with no warning, and the peer
+		// retransmits what it parked (v2.3 item 1).
+		if (peer && reconnect) {
+			if (!this.conversionReconnected.has(id)) {
+				this.conversionReconnected.add(id);
+				this.emitContained(
+					'error',
+					Buffer.from(id, 'hex'),
+					"Asset conversion reconnects to exchange the new type's nonces"
+				);
+			}
+			this.peerManager?.recyclePeer(peer, 1000);
+		} else if (peer)
 			for (const m of parked) {
 				if (m.subtype !== undefined)
 					this.handleAssetOpenFrame(peer, m.subtype, m.payload);
