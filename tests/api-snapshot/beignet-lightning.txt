@@ -5,7 +5,6 @@ unexported type AssetSpliceInclusionLookup = (height: number, recovery: IAssetSp
 unexported type AssetSpliceParentLookup = (parent: IFinalFundingReference, recovery: IAssetSpliceInclusionRecovery) => Promise<boolean>
 unexported type Both<T> = Record<Branch, Record<Holder, T>>
 unexported type Branch = 'parent' | 'candidate'
-unexported type ConversionInclusionLookup = (height: number) => Promise<IAssetSpliceAnchor>
 unexported type DeprecatedNodeConfigKey = 'forwardingEnabled' | 'forwardingCltvDelta' | 'forwardingFeeBaseMsat' | 'forwardingFeePropMillionths' | 'forwardingPolicyGraceMs' | 'fforSettle' | 'fforConcurrent' | 'fforWitness' | 'fforIssuer'
 unexported type EventMap<E> = { [K in keyof E]: (...args: any[]) => void; }
 unexported type FinalFundingWitnessSigner = (unsigned: bitcoinjs-lib#Transaction, indices: readonly number[], prevouts: Prevouts) => Buffer[][]
@@ -1789,7 +1788,7 @@ method channel.ChannelManager.observeAssetFundingBroadcast(txid: string, raw: Bu
 method channel.ChannelManager.observeAssetOpeningAnchor(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method channel.ChannelManager.observeAssetOpeningPayout(id: Buffer, parent: string, confirmed: boolean): void
 method channel.ChannelManager.observeAssetSpliceFunding(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup): Promise<void>
-method channel.ChannelManager.observeConversionFunding(id: string, txid: string, height: number | undefined, prove: ConversionInclusionLookup | undefined, fresh: () => boolean): Promise<void>
+method channel.ChannelManager.observeConversionFunding(id: string, txid: string, height: number | undefined, prove: channel.ConversionInclusionLookup | undefined, fresh: () => boolean): Promise<void>
 method channel.ChannelManager.observeConversionSpend(idHex: string, spendingTx: bitcoinjs-lib#Transaction, _height: number): boolean
 method channel.ChannelManager.observeFinalFunding(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
 method channel.ChannelManager.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, beforeNegotiate?: (temporaryChannelId: Buffer) => void, opts?: { trusted?: boolean; auxiliary?: channel.IAuxiliaryFundingDescriptor; }): channel.Channel
@@ -1951,6 +1950,7 @@ member channel.ChannelState.SENT_OPEN = "SENT_OPEN"
 member channel.ChannelState.SHUTTING_DOWN = "SHUTTING_DOWN"
 member channel.ChannelState.SPLICING = "SPLICING"
 type channel.CompositeSpliceStage = 'PLANNED' | 'NEGOTIATING' | 'COMMITTED' | 'PEERS_SIGNED' | 'RELEASED' | 'BROADCAST' | 'LOCKED' | 'ABORTED' | 'CONFLICTED'
+type channel.ConversionInclusionLookup = (height: number) => Promise<IAssetSpliceAnchor>
 const channel.DEFAULT_AUXILIARY_MAX_HTLCS = 8
 const channel.DEFAULT_CHANNEL_CONFIG: channel.IChannelConfig
 const channel.DEFAULT_MINIMUM_DEPTH = 3

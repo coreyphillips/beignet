@@ -42,6 +42,7 @@ export type {
 } from './asset-splice-agreement';
 export type { IAssetSpliceHostExitViews } from './asset-splice-signature-round';
 export type { IAssetSpliceConfirmation } from './asset-splice-confirmation';
+export type { ConversionInclusionLookup } from './asset-conversion-lock';
 export type { IAssetSpliceExitProofs } from '../storage/asset-splice-exit-proofs';
 export * from './auxiliary-guard';
 export * from './auxiliary-close';
