@@ -555,12 +555,13 @@ export const candidateHeight = (r: ILockRun): number | undefined =>
 // ---------------------------------------------------------------------------
 
 /**
- * The 5b contract's one new text (section 9), imported from the source,
- * which exports it as `CONVERSION_LOCK_TEXTS.retractFailed`;
- * `exported5bTexts` reads the same export.
+ * The 5b contract's one new text (section 9), defined here once as the
+ * contract gives it. The source exports it as
+ * `CONVERSION_LOCK_TEXTS.retractFailed`; `exported5bTexts` reads that, so
+ * R0 compares the export with this literal.
  */
 export const LOCK_5B_TEXTS = {
-	retractFailed: CONVERSION_LOCK_TEXTS.retractFailed
+	retractFailed: 'Asset conversion host retract failed: '
 } as const;
 
 /** The same text as the source exports it (absent on the base). */
