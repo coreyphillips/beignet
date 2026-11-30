@@ -157,12 +157,8 @@ function mismatches(r: ILockRun, i: 0 | 1, input: Json): string[] {
 		same('members', seed.members, [member]);
 		same('feerate', seed.feerate, feeratePerKw);
 		same('htlcs', seed.htlcs, []);
-		same(
-			'localNonces',
-			(seed.localNonces as string[]).includes(localNext),
-			true
-		);
-		same('peerNonces', (seed.peerNonces as string[]).includes(peerNext), true);
+		same('localNonces', seed.localNonces, [localNext]);
+		same('peerNonces', seed.peerNonces, [peerNext]);
 	}
 	return out;
 }
@@ -281,6 +277,44 @@ describe('Asset conversion adoption 1 (#2151 Step 5a, sections 1, 2.2, 2.7, 3 an
 						outcome(() => write(r.p.id, r.digest, { kind: 'peer', terms }))
 					).to.equal('throws: ' + LOCK_TEXTS.alreadyAdopted);
 				});
+
+			it('A1b (review pin). the lock writer refuses terms of another channel and a local with no block height, and writes nothing (2.2, N5, v2.4 items 6 and 7)', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				const write = storeMethod<[string, string, unknown, number?], void>(
+					r.p.stores[i],
+					'recordFinalConversionLock'
+				);
+				const terms = {
+					channelId: r.p.id,
+					txid: r.cand,
+					outputIndex: r.candIndex,
+					finalDigest: r.digest,
+					minimumDepth: r.depth
+				};
+				expect(
+					outcome(() =>
+						write(r.p.id, r.digest, {
+							kind: 'peer',
+							terms: { ...terms, channelId: 'cd'.repeat(32) }
+						})
+					),
+					'another channel'
+				).to.equal('throws: ' + LOCK_BASE_TEXTS.invalidExits);
+				expect(
+					outcome(() =>
+						write(r.p.id, r.digest, {
+							kind: 'local',
+							blockHash: r.chain.hashAt(r.height),
+							terms
+						})
+					),
+					'a local with no height'
+				).to.equal('throws: ' + LOCK_BASE_TEXTS.invalidExits);
+				expect(eventOf(r.p.stores[i], r.p.id, 'conversion-lock')).to.equal(
+					undefined
+				);
+			});
 
 			it("A2. section 3's pins: conversionTypeInput on both sides is accepted dry, agrees across the sides, and each derived field equals its source; a digest that is not released is refused", async () => {
 				const r = await lockRun(s, kind);

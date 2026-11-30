@@ -7,7 +7,19 @@
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
-import { watchCandidateOutput } from './helpers/conversion-two-exits';
+import { Transaction } from 'bitcoinjs-lib';
+import {
+	ChainWatcher,
+	computeScriptHash
+} from '../../src/lightning/chain/chain-watcher';
+import { never } from './helpers/conversion-managers';
+import {
+	candidateTx,
+	closeOf,
+	exitOn,
+	TwoExitBackend,
+	watchCandidateOutput
+} from './helpers/conversion-two-exits';
 import { typed } from './helpers/channel-type-record';
 import {
 	callsOf,
@@ -26,10 +38,88 @@ import {
 	settleLong
 } from './helpers/conversion-lock';
 
+/** Settle the event loop `n` times. */
+const tick = async (n = 40): Promise<void> => {
+	for (let k = 0; k < n; k++) await new Promise((done) => setImmediate(done));
+};
+/** Whether `p` settles within `ms`. */
+const within = (p: Promise<unknown>, ms: number): Promise<boolean> =>
+	Promise.race([
+		p.then(
+			(): boolean => true,
+			(): boolean => true
+		),
+		new Promise<boolean>((done) => setTimeout(() => done(false), ms))
+	]);
+
 describe('Asset conversion lock 2 (#2151 Step 5a, sections 2 and 8)', function () {
 	this.timeout(180000);
 	const s = scratch('conversion-lock-2-');
 	after(() => s.release());
+
+	/**
+	 * Side i's real chain watcher over the run's headers, the candidate
+	 * confirmed at the run's height, and the peer's exit on the candidate
+	 * as a later block can show it (v2.4 item 1).
+	 */
+	async function candidateWatch(
+		r: Awaited<ReturnType<typeof lockRun>>,
+		i: 0 | 1
+	): Promise<{
+		watcher: ChainWatcher;
+		register: () => Promise<void>;
+		closeOnCandidate: () => Promise<string>;
+	}> {
+		const backend = new TwoExitBackend().withHeaders(r.chain);
+		const watcher = new ChainWatcher({
+			backend,
+			channelManager: r.p.managers[i],
+			missingDebounceMs: 0
+		} as never);
+		watcher.on('error', (): undefined => undefined);
+		await watcher.start();
+		const tx = candidateTx(r);
+		const out = tx.outs[r.candIndex];
+		const sh = computeScriptHash(Buffer.from(out.script));
+		backend.setTransaction(tx);
+		backend.setHistory(sh, [{ txid: r.cand, height: r.height }]);
+		backend.coins.set(sh, [
+			{
+				txid: r.cand,
+				outputIndex: r.candIndex,
+				valueSat: out.value,
+				height: r.height
+			}
+		]);
+		backend.newBlock(r.chain.tipHeight);
+		return {
+			watcher,
+			register: (): Promise<void> =>
+				watcher.watchFinalFundingOutput(
+					r.p.channelId,
+					r.cand,
+					r.candIndex,
+					1,
+					Buffer.from(out.script),
+					out.value,
+					true
+				),
+			closeOnCandidate: async (): Promise<string> => {
+				const exit = Transaction.fromBuffer(
+					exitOn(r, (1 - i) as 0 | 1, r.cand)
+				);
+				backend.setTransaction(exit);
+				backend.coins.set(sh, []);
+				backend.setHistory(sh, [
+					{ txid: r.cand, height: r.height },
+					{ txid: exit.getId(), height: r.chain.tipHeight + 1 }
+				]);
+				backend.newBlock(r.chain.tipHeight + 1);
+				await tick(200);
+				return exit.getId();
+			}
+		};
+	}
 
 	for (const kind of PAIRS) {
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
@@ -104,6 +194,72 @@ describe('Asset conversion lock 2 (#2151 Step 5a, sections 2 and 8)', function (
 	}
 
 	for (const kind of PAIRS) {
+		it(`Z3 (${kind}, review pin). a close of the candidate before the record is seen by its watch while our host verify is out (v2.4 item 1)`, async () => {
+			const r = await lockRun(s, kind);
+			const i = r.K;
+			const gate = deferred();
+			r.p.hosts[i].lockVerify = (): Promise<void> => gate.promise;
+			const w = await candidateWatch(r, i);
+			void w.register();
+			for (let k = 0; k < 50; k++) {
+				if (callsOf(r, i, 'verifyConversionFunding').length) break;
+				await tick(10);
+			}
+			expect(
+				callsOf(r, i, 'verifyConversionFunding').length,
+				'verify asked'
+			).to.equal(1);
+			const exit = await w.closeOnCandidate();
+			const seen = closeOf(r.p.managers[i], r.p.id)?.txid;
+			gate.resolve();
+			await tick(200);
+			const later = closeOf(r.p.managers[i], r.p.id)?.txid;
+			w.watcher.stop();
+			expect(
+				[seen, later],
+				'the close while the verify is out, then after it'
+			).to.deep.equal([exit, exit]);
+		});
+
+		it(`Z3b (${kind}, review pin). a verify that never answers stalls no watch: the registration returns, another channel's watch registers, and a close on the candidate is seen (v2.4 item 1)`, async () => {
+			const r = await lockRun(s, kind);
+			const i = r.K;
+			r.p.hosts[i].lockVerify = (): Promise<void> => never();
+			const w = await candidateWatch(r, i);
+			expect(
+				await within(w.register(), 10000),
+				"the candidate's registration returns"
+			).to.equal(true);
+			await tick(40);
+			expect(
+				callsOf(r, i, 'verifyConversionFunding').length,
+				'verify asked'
+			).to.equal(1);
+			const tx = candidateTx(r);
+			const out = tx.outs[r.candIndex];
+			expect(
+				await within(
+					w.watcher.watchFinalFundingOutput(
+						Buffer.alloc(32, 0x11),
+						r.cand,
+						r.candIndex,
+						1,
+						Buffer.from(out.script),
+						out.value,
+						true
+					),
+					10000
+				),
+				"another channel's watch registers"
+			).to.equal(true);
+			const exit = await w.closeOnCandidate();
+			expect(
+				closeOf(r.p.managers[i], r.p.id)?.txid,
+				'the close is seen'
+			).to.equal(exit);
+			w.watcher.stop();
+		});
+
 		it(`L13 (${kind}). an append after the history changed under it is refused with "Asset conversion lock history changed" and writes nothing (2.2)`, async () => {
 			const r = await lockRun(s, kind);
 			const i = r.G;

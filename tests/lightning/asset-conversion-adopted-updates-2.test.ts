@@ -13,6 +13,11 @@ import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
 import { eventOf, MessageType } from './helpers/conversion-funding';
+import {
+	decodeChannelReestablishMessage,
+	encodeChannelReestablishMessage
+} from '../../src/lightning/message/channel-reestablish';
+import type { IWireMessage } from './helpers/conversion-managers';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
 import {
 	candidateOutpoint,
@@ -289,6 +294,61 @@ describe('Asset conversion adopted updates 2 (#2151 Step 5a, sections 2.5, 5.3 t
 				await settleLong(r.p);
 				expect(htlcCount(r, r.K)).to.equal(before + 1);
 			});
+
+			// The plain record's validator refuses a TLV 5 naming the parent; the
+			// asset record's knows the opening's funding, which is the parent of
+			// a plain opening, so it has no refusal to pin (v2.4 item 5).
+			if (NEW_TYPE[kind] === 'plain')
+				it('U10b (review pin). after a completed round in the new type, a reestablish whose TLV 5 names the parent reaches the validator and is refused (v2.4 item 5)', async () => {
+					const r = await lockRun(s, kind);
+					await adoptBoth(r);
+					const A = r.G;
+					const B = r.K;
+					const before = htlcCount(r, B);
+					expect(await pay(r, A)).to.equal(undefined);
+					await settleLong(r.p);
+					expect(htlcCount(r, B), 'a completed round').to.equal(before + 1);
+					r.p.disconnect();
+					await r.p.settle();
+					r.p.link.hold(
+						(m: IWireMessage): boolean =>
+							m.from === B && m.type === MessageType.CHANNEL_REESTABLISH
+					);
+					r.p.link.connected = true;
+					r.p.managers.forEach((m, i) =>
+						m.handlePeerReconnected(r.p.nodeIds[1 - i])
+					);
+					await settleLong(r.p);
+					const re = r.p.link.held.find(
+						(m) => m.type === MessageType.CHANNEL_REESTABLISH
+					);
+					expect(re, "B's reestablish").to.not.equal(undefined);
+					r.p.link.clearRules();
+					r.p.link.held.splice(0);
+					const msg = decodeChannelReestablishMessage(re!.payload, {
+						finalTaproot: true
+					});
+					const payload = encodeChannelReestablishMessage({
+						...msg,
+						myCurrentFundingLocked: {
+							txid: Buffer.from(r.parent, 'hex').reverse(),
+							retransmitFlags: 0
+						}
+					});
+					const errors = r.p.errors[A].length;
+					r.p.managers[A].handleMessage(
+						r.p.nodeIds[B],
+						MessageType.CHANNEL_REESTABLISH,
+						payload
+					);
+					await settleLong(r.p);
+					expect(
+						r.p.errors[A].slice(errors).filter((e) =>
+							e.includes('Peer named an unknown locked funding transaction')
+						),
+						"the validator's refusal"
+					).to.have.length(1);
+				});
 
 			it('U10. a repeated splice_locked naming the record funding after the confirmation is dropped silently (2.5)', async () => {
 				const r = await lockRun(s, kind);

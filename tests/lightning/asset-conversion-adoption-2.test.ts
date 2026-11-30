@@ -35,6 +35,7 @@ import {
 	callsOf,
 	confirmedRows,
 	ctxOf,
+	deferred,
 	DIRECTION,
 	LOCK_TEXTS,
 	lockBoth,
@@ -274,6 +275,16 @@ describe('Asset conversion adoption 2 (#2151 Step 5a, sections 2.6, 4.3 to 4.5 a
 						'registered from the conversion rows'
 					).to.not.equal(undefined);
 					if (point === 'the record') {
+						// 6.1 (N7): the startup actions watch the candidate once; the
+						// released entry's watch is the record's (v2.4 item 4, D7).
+						const mark = r.p.watches[i].length;
+						r.p.managers[i].restoreFinalOpeningBroadcasts();
+						expect(
+							r.p.watches[i].slice(mark).filter((w) => w.txid === r.cand),
+							'one watch of the candidate'
+						).to.have.length(1);
+					}
+					if (point === 'the record') {
 						// The sweep closes the open record as adopted, never with RESTART.
 						const a = attemptState(r, i);
 						expect(a.count % 2, 'closed by the sweep').to.equal(0);
@@ -345,6 +356,74 @@ describe('Asset conversion adoption 2 (#2151 Step 5a, sections 2.6, 4.3 to 4.5 a
 						expect(kindsOf(p, G)).to.include('conversion-told');
 					}
 				});
+
+			it("B1b (review pin). the confirmation clears the released entry's giver reply timer (4.1, N1)", async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				const confirm = deferred();
+				r.p.hosts[i].lockConfirm = (): Promise<void> => confirm.promise;
+				await lockBoth(r, r.K);
+				expect(adopted(r, i)).to.equal(true);
+				const e = releasedEntry(r.p.managers[i], r.p.id) as unknown as {
+					timer?: ReturnType<typeof setTimeout>;
+				};
+				let fired = false;
+				// A reply timer still armed, as at a giver whose taker never answered.
+				e.timer = setTimeout((): void => {
+					fired = true;
+				}, 200);
+				confirm.resolve();
+				await settleLong(r.p);
+				expect(confirmedRows(r, i)).to.have.length(1);
+				await new Promise((done) => setTimeout(done, 300));
+				expect(fired, 'the timer was cleared').to.equal(false);
+			});
+
+			it('B2b (review pin). an odd attempt count whose open record reads nothing is reported with the close refusal, and no confirm is asked (v2.4 item 7)', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				expect(await lockSide(r, r.K)).to.equal('ok');
+				const store = r.p.stores[i] as unknown as Record<string, unknown>;
+				const original = store.openConversionAttempt;
+				store.openConversionAttempt = (): null => null;
+				try {
+					await lockSide(r, i);
+					expect(adopted(r, i), 'adopted').to.equal(true);
+					expect(attemptState(r, i).count % 2, 'still open').to.equal(1);
+					expect(callsOf(r, i, 'confirmConversionFunding')).to.deep.equal([]);
+					expect(reportsOf(r, i, LOCK_TEXTS.notAdoptedAttempt)).to.deep.equal([
+						LOCK_TEXTS.notAdoptedAttempt
+					]);
+				} finally {
+					store.openConversionAttempt = original;
+				}
+			});
+
+			it('B5b (review pin). when the released attempts cannot be read the told pass holds every drop (4.4)', async () => {
+				const p = await fundingPair(s, kind, { fundingSigner: 'decline' });
+				const G = giverSide(p);
+				p.hosts[G].abandon = (): unknown =>
+					Promise.reject(new Error('host unavailable'));
+				await startFunding(p, 0);
+				p.hosts[G].abandon = (): unknown => undefined;
+				p.hosts[0].fundingSigner = 'sign';
+				p.hosts[1].fundingSigner = 'sign';
+				await startFunding(p, 0);
+				const r = await lockRunOf(p);
+				const store = p.stores[G] as unknown as Record<string, unknown>;
+				store.releasedConversionAttempts = (): never => {
+					throw new Error('planted unreadable scope');
+				};
+				const before = callsOf(r, G, 'abandonConversion').length;
+				await lockBoth(r, r.K);
+				await settleLong(p);
+				expect(confirmedRows(r, G)).to.have.length(1);
+				expect(
+					callsOf(r, G, 'abandonConversion').slice(before),
+					'every drop held'
+				).to.deep.equal([]);
+				expect(kindsOf(p, G)).to.not.include('conversion-told');
+			});
 
 			it("B6. splice:complete is emitted once per side at the confirmation, after the entry is deleted and the depth is set, and composite-splice-engine's handler ignores it (4.5, v2.1 item 8)", async () => {
 				const r = await lockRun(s, kind);

@@ -40,6 +40,7 @@ import {
 	callsOf,
 	confirmedRows,
 	deferred,
+	depthOf,
 	deliverNow,
 	DIRECTION,
 	LOCK_BASE_TEXTS,
@@ -417,6 +418,144 @@ describe('Asset conversion adopted updates 1 (#2151 Step 5a, sections 4.1, 4.6, 
 					'no verify after the record'
 				).to.equal(verifies);
 			});
+
+			it('U2b (review pin). at the confirmation the depth is set before the first parked message is replayed (v2.1 item 8)', async () => {
+				const r = await lockRun(s, kind);
+				const A = r.G;
+				const B = r.K;
+				const first = deferred();
+				r.p.hosts[A].lockConfirm = (): Promise<void> => first.promise;
+				expect(await lockSide(r, A)).to.equal('ok');
+				r.p.link.hold((m: IWireMessage): boolean => m.from === B);
+				expect(await lockSide(r, B)).to.equal('ok');
+				expect(await pay(r, B), "B's payment").to.equal(undefined);
+				await settleLong(r.p);
+				deliverNow(r, A, r.p.link.held.splice(0));
+				await settleLong(r.p);
+				expect(adopted(r, A), 'A adopted').to.equal(true);
+				expect(confirmedRows(r, A), 'unconfirmed').to.deep.equal([]);
+				// No depth before the confirmation, so only the step can set it.
+				r.p.managers[A].forgetFinalFundingConfirmation(r.p.channelId);
+				expect(depthOf(r, A), 'no depth before').to.equal(false);
+				const seen: boolean[] = [];
+				const m = r.p.managers[A] as unknown as Record<
+					string,
+					(...a: unknown[]) => unknown
+				>;
+				for (const name of ['handleMessage', 'handleAssetOpenFrame']) {
+					const original = m[name];
+					m[name] = function (this: unknown, ...a: unknown[]): unknown {
+						seen.push(depthOf(r, A));
+						return original.apply(this, a);
+					};
+				}
+				first.resolve();
+				await settleLong(r.p);
+				expect(confirmedRows(r, A)).to.have.length(1);
+				expect(seen.length, 'a replayed message').to.be.greaterThan(0);
+				expect(seen[0], 'depth at the first replayed message').to.equal(true);
+			});
+
+			it('U5b (review pin). a confirm that failed before a force close in the window is asked again by a later observation, and lands (2.4 step 2)', async () => {
+				const r = await lockRun(s, kind);
+				const A = r.G;
+				let confirms = 0;
+				r.p.hosts[A].lockConfirm = (): undefined => {
+					if (++confirms === 1) throw new Error('host busy');
+					return undefined;
+				};
+				await lockBoth(r, r.K);
+				expect(adopted(r, A)).to.equal(true);
+				expect(confirmedRows(r, A), 'the first confirm failed').to.deep.equal(
+					[]
+				);
+				expect(forceExit(r, A), 'the exit').to.deep.equal({
+					ok: true,
+					branch: 'candidate'
+				});
+				await lockSide(r, A);
+				expect(confirmedRows(r, A), 'confirmed after the close').to.have.length(
+					1
+				);
+				expect(confirms).to.equal(2);
+			});
+
+			it('U2c (review pin). a throw in the confirmation step drops what was parked, recycles the peer once and reports (v2.4 item 8)', async () => {
+				const r = await lockRun(s, kind);
+				const A = r.G;
+				const confirm = deferred();
+				r.p.hosts[A].lockConfirm = (): Promise<void> => confirm.promise;
+				await lockBoth(r, r.K);
+				expect(adopted(r, A)).to.equal(true);
+				const m = r.p.managers[A] as unknown as {
+					updateFinalDepth(id: string): void;
+				};
+				const original = m.updateFinalDepth;
+				let armed = true;
+				m.updateFinalDepth = function (this: unknown, id: string): void {
+					if (armed && id === r.p.id) {
+						armed = false;
+						throw new Error('planted depth failure');
+					}
+					original.call(this, id);
+				};
+				const recycled = r.p.recycled[A].length;
+				confirm.resolve();
+				await settleLong(r.p);
+				m.updateFinalDepth = original;
+				expect(confirmedRows(r, A)).to.have.length(1);
+				expect(reportsOf(r, A, 'planted depth failure')).to.deep.equal([
+					'planted depth failure'
+				]);
+				expect(r.p.recycled[A].length, 'one recycle').to.equal(recycled + 1);
+			});
+
+			it('Z2 (review pin). a commitment_signed that does not name the candidate stays refused while parking (v2.1 items 2 and 9)', async () => {
+				const r = await lockRun(s, kind);
+				const A = r.G;
+				r.p.hosts[A].lockConfirm = (): Promise<void> => never();
+				expect(await lockSide(r, r.K)).to.equal('ok');
+				expect(lockKinds(r, A), "the peer's lock").to.deep.equal(['peer']);
+				const mark = r.p.link.sent.length;
+				deliverNow(r, A, [
+					{
+						type: MessageType.COMMITMENT_SIGNED,
+						payload: Buffer.concat([r.p.channelId, Buffer.alloc(96)])
+					}
+				]);
+				await settleLong(r.p);
+				expect(
+					warnings(r, A, mark),
+					'refused as at the base, not parked'
+				).to.deep.equal([F.releasedUpdate]);
+			});
+
+			if (NEW_TYPE[kind] === 'asset')
+				it('Z1 (review pin). no asset update height between the record and conversion-confirmed (5.1)', async () => {
+					const r = await lockRun(s, kind);
+					const i = r.K;
+					const confirm = deferred();
+					r.p.hosts[i].lockConfirm = (): Promise<void> => confirm.promise;
+					expect(await lockSide(r, r.G)).to.equal('ok');
+					expect(await lockSide(r, i)).to.equal('ok');
+					expect(adopted(r, i), 'adopted').to.equal(true);
+					expect(confirmedRows(r, i), 'unconfirmed').to.deep.equal([]);
+					// The candidate's watch at the opening's depth reports it at depth.
+					r.p.managers[i].handleFundingConfirmed(
+						r.p.channelId,
+						r.cand as never
+					);
+					await settleLong(r.p);
+					const height = updateHeightOf(r, i);
+					const quiet = quietOf(r, i);
+					confirm.resolve();
+					await settleLong(r.p);
+					expect(quiet, 'still quiet').to.equal(true);
+					expect(
+						height,
+						'asset update height before the confirmation'
+					).to.equal(undefined);
+				});
 
 			it('U11. a peer write that throws clears parking: the message after it in the turn is refused as before the lock (a warning, then a disconnect), and the throw is reported once (v2.1 item 1)', async () => {
 				const r = await lockRun(s, kind);

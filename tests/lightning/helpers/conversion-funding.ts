@@ -447,12 +447,15 @@ export function openAttemptOf(
 /**
  * A peer's candidate `commitment_signed` for channel `id` naming the
  * candidate `candidate` (#2151 Step 5a, section 1: the release's
- * `peerCommit`), with placeholder signatures of the right lengths.
+ * `peerCommit`), with a zero signature field and a placeholder partial
+ * signature of the right length.
  */
 export function plantedPeerCommit(id: string, candidate: Transaction): string {
 	return encodeCommitmentSignedMessage({
 		channelId: Buffer.from(id, 'hex'),
-		signature: Buffer.concat([hash('commit r'), hash('commit s')]),
+		// A zero signature field, as a final taproot commitment_signed has, so
+		// the fixture is a valid release value (#2151 Step 5a, v2.4 item 13).
+		signature: Buffer.alloc(64),
 		htlcSignatures: [],
 		fundingTxid: candidate.getHash(),
 		partialSignatureWithNonce: Buffer.concat([
