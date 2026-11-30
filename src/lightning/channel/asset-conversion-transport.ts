@@ -1551,8 +1551,9 @@ export class AssetConversionTransport {
 			r.warned = true;
 			const disconnect = !r.disconnected;
 			r.disconnected = true;
-			this.contained(id, (): void =>
-				this.deps.refuseHeld?.(peer, id, disconnect)
+			this.contained(
+				id,
+				(): void => this.deps.refuseHeld?.(peer, id, disconnect)
 			);
 		}
 		if (type === M.UPDATE_FULFILL_HTLC)

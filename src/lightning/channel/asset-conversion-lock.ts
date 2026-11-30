@@ -668,16 +668,14 @@ export class ConversionLockCoordinator {
 		e.rebroadcast = true;
 		let raw: string | undefined;
 		try {
-			raw = this.readers().conversionOfFunding(
-				e.id,
-				e.terms.txid
-			)?.transaction;
+			raw = this.readers().conversionOfFunding(e.id, e.terms.txid)?.transaction;
 		} catch {
 			raw = undefined;
 		}
 		if (raw)
-			this.contained(e.id, (): void =>
-				this.deps.broadcast?.(Buffer.from(raw!, 'hex'))
+			this.contained(
+				e.id,
+				(): void => this.deps.broadcast?.(Buffer.from(raw!, 'hex'))
 			);
 	}
 

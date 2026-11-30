@@ -1381,7 +1381,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.assetUpdates?.resume(peer, id);
 				},
 				(id) => !!this.assetConversion?.held(id),
-				(id) => this.conversionRefusal(id)
+				(id): string | undefined => this.conversionRefusal(id)
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -1459,7 +1459,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							this.emit('broadcast:tx', exit);
 						}
 					},
-					(id) => this.conversionRefusal(id, true)
+					(id): string | undefined => this.conversionRefusal(id, true)
 				);
 				if (hasAssetUpdateHost(host)) {
 					this.assetUpdates = new AssetSpliceUpdateTransport(
@@ -1508,7 +1508,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							);
 						},
 						(id) => !!this.assetConversion?.held(id),
-						(id) => this.conversionRefusal(id)
+						(id): string | undefined => this.conversionRefusal(id)
 					);
 				}
 			}
@@ -1698,8 +1698,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (known !== undefined) return known;
 		const storage = this.config.finalOpening?.storage;
 		const readers = storage && finalBranchReaders(storage);
-		if (!readers || !/^[0-9a-f]{64}$/.test(id) || !readers.finalBranchRows(id))
+		if (!readers || !/^[0-9a-f]{64}$/.test(id)) return false;
+		// A count that throws keeps today's behaviour: nothing is known held.
+		let rows = 0;
+		try {
+			rows = readers.finalBranchRows(id);
+		} catch {
 			return false;
+		}
+		if (!rows) return false;
 		let held: boolean;
 		try {
 			held = readers.conversionHeld(id);
@@ -1764,7 +1771,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (done.channelId.toString('hex') !== id) return;
 		const htlc = storage
 			.loadFinalUpdateStatus(id)
-			?.htlcs.find((h) => h.offeredBy === 'local' && h.id === done.id);
+			?.htlcs.find((h): boolean => h.offeredBy === 'local' && h.id === done.id);
 		const hash = sha256(done.paymentPreimage);
 		if (!htlc || !hash.equals(htlc.paymentHash)) return;
 		this.recordPreimage(hash, done.paymentPreimage);
@@ -5551,24 +5558,24 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// (#2151 Step 5b, section 1): with no spent outpoint named, the
 			// spending transaction's inputs name it (v1.2 item 10).
 			const splice =
-				runtime.storage
-					.loadFinalSpliceAttempts(channelIdHex)
-					.some((a) => {
-						const funding = releasedFinalSpliceFunding(a);
-						return (
-							funding &&
-							bitcoin.Transaction.fromHex(funding.fundingTxHex).getId() === txid
-						);
-					}) ||
+				runtime.storage.loadFinalSpliceAttempts(channelIdHex).some((a) => {
+					const funding = releasedFinalSpliceFunding(a);
+					return (
+						funding &&
+						bitcoin.Transaction.fromHex(funding.fundingTxHex).getId() === txid
+					);
+				}) ||
 				this.lineageSpends(
 					channelIdHex,
 					txid,
 					spentOutpoint
 						? [spentOutpoint]
-						: spendingTx.ins.map((input) => ({
-								txid: Buffer.from(input.hash).reverse().toString('hex'),
-								outputIndex: input.index
-						  }))
+						: spendingTx.ins.map(
+								(input): { txid: string; outputIndex: number } => ({
+									txid: Buffer.from(input.hash).reverse().toString('hex'),
+									outputIndex: input.index
+								})
+						  )
 				);
 			if (!splice) {
 				const mutual = runtime.storage.matchFinalSimpleCloseSpend(
