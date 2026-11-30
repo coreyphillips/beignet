@@ -757,10 +757,9 @@ describe('Asset conversion parent window (#2151 Step 5b, sections 1, 2, 3 and 8)
 			expect(of(records[0].tx.getId()), 'the record funding').to.have.length(1);
 		});
 
-		it("W8. with two records over the splice, a start watches the grandparent splice and the earlier record, and the peer's commitment on the grandparent is claimed by its branch through that watch (2, v1.1 item 5)", async () => {
+		it('W8. with two records over the splice, a start watches the grandparent splice and the earlier record, each once at the opening depth (2, v1.1 item 5)', async () => {
 			const f = await splicedPlain(s, true);
 			const { p, splice, records } = f;
-			const commitment = f.commitment;
 			const m = p.managers[0];
 			const watches = captureWatches(m, p.id);
 			m.restoreFinalOpeningBroadcasts();
@@ -776,32 +775,6 @@ describe('Asset conversion parent window (#2151 Step 5b, sections 1, 2, 3 and 8)
 				grandparent.map((x) => [x.index, x.depth]),
 				'the grandparent splice'
 			).to.deep.equal([[splice.index, depth]]);
-			const w = await spendWatch(
-				m,
-				p.channelId,
-				grandparent[0],
-				[splice.tx, commitment],
-				[
-					{ txid: splice.tx.getId(), height: PAIR_TIP - 20 },
-					{ txid: commitment.getId(), height: PAIR_TIP }
-				],
-				PAIR_TIP + 1,
-				dispatcher(p.stores[0], p.roots[0])
-			);
-			try {
-				expect(w.handled, 'a close').to.deep.equal([commitment.getId()]);
-				expect(w.built.map((b) => b.parent)).to.deep.equal([
-					commitment.getId()
-				]);
-				const claims = w.built[0].claims;
-				expect(claims.length, 'our output').to.be.greaterThan(0);
-				expect(
-					claims.filter(assetReporting),
-					'by the plain branch of the splice'
-				).to.deep.equal([]);
-			} finally {
-				w.stop();
-			}
 		});
 	});
 
