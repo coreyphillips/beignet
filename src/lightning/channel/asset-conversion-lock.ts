@@ -99,6 +99,17 @@ interface IEntry {
 	confirming?: string;
 	/** The error of the last `peer` write, set synchronously by the journal. */
 	peerWriteError?: unknown;
+	/**
+	 * The one observation queued and not yet started (v2.5 item 2): a newer
+	 * call replaces its arguments and shares its promise.
+	 */
+	pending?: { args: IObservationArgs; promise: Promise<void> };
+}
+
+interface IObservationArgs {
+	height: number | undefined;
+	prove: ConversionInclusionLookup | undefined;
+	fresh: () => boolean;
 }
 
 /** A refusal reported once per channel and text; the observation ends with no throw. */
@@ -377,10 +388,22 @@ export class ConversionLockCoordinator {
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !fresh()) return Promise.resolve();
-		return this.run(
-			e,
-			(): Promise<void> => this.observed(e, height, prove, fresh)
-		);
+		// At most one observation waits on the entry's chain: while a host
+		// verify is out, each later check replaces the waiting one's
+		// arguments, so the chain does not grow (#2151 Step 5a, v2.5 item 2).
+		const args: IObservationArgs = { height, prove, fresh };
+		if (e.pending) {
+			e.pending.args = args;
+			return e.pending.promise;
+		}
+		const pending = { args, promise: Promise.resolve() };
+		e.pending = pending;
+		pending.promise = this.run(e, (): Promise<void> => {
+			if (e.pending === pending) e.pending = undefined;
+			const a = pending.args;
+			return this.observed(e, a.height, a.prove, a.fresh);
+		});
+		return pending.promise;
 	}
 
 	private async observed(
