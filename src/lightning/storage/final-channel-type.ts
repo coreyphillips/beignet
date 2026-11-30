@@ -2,7 +2,8 @@
  * #2151 step 2a: the `channel-type` record of a generation 6 channel. A
  * record names the channel's new type, the funding output it lives on from
  * then, the state number it starts at and the seed its new ledger starts
- * from. Step 5 appends it at adoption; nothing on the wire changes.
+ * from. Step 5a appends it at a conversion's adoption, once both peers
+ * locked the candidate; nothing on the wire changes.
  */
 import { Transaction } from 'bitcoinjs-lib';
 import { ecc } from '../../utils/ecc';
@@ -15,7 +16,11 @@ import {
 } from '../channel/final-opening-commitment';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import { taggedHash } from '../crypto/hash';
-import { decodeRevokeAndAckMessage } from '../message/channel-commitment';
+import {
+	decodeCommitmentSignedMessage,
+	decodeRevokeAndAckMessage,
+	encodeCommitmentSignedMessage
+} from '../message/channel-commitment';
 import { ASSET_SPLICE_RECOVERY_TYPE_HEX } from '../features/asset-opening';
 import { MAX_INDEX } from '../keys/shachain';
 import type { IAssetSpliceExitBranch } from './asset-splice-exit-proofs';
@@ -706,6 +711,47 @@ export function verifyFinalChannelTypeSeed(
 		BigInt(m.localRecovery.localBalanceMsat),
 		BigInt(m.localRecovery.remoteBalanceMsat)
 	);
+}
+
+/**
+ * Whether `raw` (hex) is a final taproot `commitment_signed` for the channel
+ * naming `fundingTxHash` (internal order), as the peer sends one for a
+ * commitment with no HTLCs: a zero signature field, no HTLC signatures, a
+ * partial signature with its nonce, and nothing else (#2151 Step 5a,
+ * section 1 and amendment v2.1 item 5).
+ */
+export function isFinalCommitmentSigned(
+	raw: unknown,
+	channelId: string,
+	fundingTxHash: Buffer
+): boolean {
+	if (
+		typeof raw !== 'string' ||
+		!raw.length ||
+		raw.length % 2 ||
+		!/^[0-9a-f]+$/.test(raw)
+	)
+		return false;
+	try {
+		const bytes = Buffer.from(raw, 'hex');
+		const m = decodeCommitmentSignedMessage(bytes);
+		return (
+			m.channelId.toString('hex') === channelId &&
+			!!m.fundingTxid?.equals(fundingTxHash) &&
+			m.signature.equals(Buffer.alloc(64)) &&
+			!m.htlcSignatures.length &&
+			!!m.partialSignatureWithNonce &&
+			encodeCommitmentSignedMessage({
+				channelId: m.channelId,
+				signature: m.signature,
+				htlcSignatures: [],
+				fundingTxid: m.fundingTxid,
+				partialSignatureWithNonce: m.partialSignatureWithNonce
+			}).equals(bytes)
+		);
+	} catch {
+		return false;
+	}
 }
 
 /** The `channel-type` records a storage holds; a storage double without the reader holds none. */

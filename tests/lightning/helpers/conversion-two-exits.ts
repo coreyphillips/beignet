@@ -23,6 +23,12 @@ import {
 	type IChainBackend
 } from '../../../src/lightning/chain/chain-watcher';
 import { FINAL_CONVERSION_TEXTS } from '../../../src/lightning/storage/final-conversion-exits';
+import {
+	verifyAssetSpliceInclusion,
+	type IAssetSpliceInclusionRecovery
+} from '../../../src/lightning/chain/asset-splice-inclusion';
+import type { IAssetSpliceAnchor } from '../../../src/lightning/channel/asset-splice-lock';
+import type { IHeader } from '../../../src/types/electrum';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { ecc } from '../../../src/utils/ecc';
 import type { Scratch } from './channel-type-pairs';
@@ -92,7 +98,7 @@ export interface IExitPair {
 }
 
 /** The parent and candidate of side i's retained exits. */
-function branchesOf(
+export function branchesOf(
 	store: SqliteStorage,
 	id: string
 ): Pick<IExitPair, 'cand' | 'parent' | 'candIndex' | 'parentIndex'> {
@@ -504,8 +510,175 @@ function compactSize(n: number): Buffer {
 // chain-watcher.test.ts, with a smaller mock backend)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// #2151 Step 5a: regtest headers, so the chain inclusion verifier of
+// src/lightning/chain/asset-splice-inclusion.ts accepts an anchor
+// ---------------------------------------------------------------------------
+
+const REGTEST_BITS = 0x207fffff;
+const tagged = (tag: string): Buffer =>
+	createHash('sha256')
+		.update('two-exit headers ' + tag)
+		.digest();
+
+/** A regtest header over `prev` and `root`, mined to the regtest target. */
+function minedHeader(prev: Buffer, root: Buffer, time: number): bitcoin.Block {
+	const block = new bitcoin.Block();
+	block.version = 0x20000000;
+	block.prevHash = prev;
+	block.merkleRoot = root;
+	block.timestamp = time;
+	block.bits = REGTEST_BITS;
+	block.nonce = 0;
+	while (!block.checkProofOfWork()) block.nonce++;
+	return block;
+}
+
+/**
+ * A chain of regtest headers from `base` up, with transactions placed at
+ * position 1 of a block (position 0 is a placeholder coinbase, which the
+ * verifier refuses). `include` and `remine` rebuild the block at a height
+ * and every block above it, so their hashes change, as a reorganisation
+ * does; `vanish` takes a transaction out of its block the same way.
+ */
+export class HeaderChain {
+	private blocks: bitcoin.Block[] = [];
+	private readonly placed = new Map<number, string>();
+	private readonly salts = new Map<number, number>();
+
+	constructor(readonly base = PAIR_HEIGHT - 20) {}
+
+	get tipHeight(): number {
+		return this.base + this.blocks.length - 1;
+	}
+
+	private coinbase(height: number): Buffer {
+		return tagged('coinbase ' + height + ' ' + (this.salts.get(height) ?? 0));
+	}
+
+	private rootAt(height: number): Buffer {
+		const txid = this.placed.get(height);
+		if (!txid)
+			return tagged('empty ' + height + ' ' + (this.salts.get(height) ?? 0));
+		return bitcoin.crypto.hash256(
+			Buffer.concat([this.coinbase(height), Buffer.from(txid, 'hex').reverse()])
+		);
+	}
+
+	/** Rebuild every block from `from` up to `tip` (at least the current tip). */
+	private rebuild(from: number, tip = this.tipHeight): void {
+		const top = Math.max(tip, this.tipHeight, from);
+		this.blocks = this.blocks.slice(0, Math.max(0, from - this.base));
+		for (let h = this.base + this.blocks.length; h <= top; h++) {
+			const prev = this.blocks.length
+				? this.blocks[this.blocks.length - 1].getHash()
+				: tagged('genesis');
+			this.blocks.push(minedHeader(prev, this.rootAt(h), 1_700_000_000 + h));
+		}
+	}
+
+	/** Grow the chain to `tip`. */
+	extend(tip: number): void {
+		if (tip > this.tipHeight) this.rebuild(this.tipHeight + 1, tip);
+	}
+
+	/** Place `txid` in the block at `height` and grow the chain to `tip`. */
+	include(txid: string, height: number, tip = height): void {
+		for (const [h, t] of this.placed) if (t === txid) this.placed.delete(h);
+		this.placed.set(height, txid);
+		this.rebuild(height, Math.max(tip, height));
+	}
+
+	/** Mine the block at `height` again (a new hash; the same transactions). */
+	remine(height: number): void {
+		this.salts.set(height, (this.salts.get(height) ?? 0) + 1);
+		this.rebuild(height);
+	}
+
+	/** Take `txid` out of its block (a reorganisation that drops it). */
+	vanish(txid: string): void {
+		for (const [h, t] of [...this.placed])
+			if (t === txid) {
+				this.placed.delete(h);
+				this.salts.set(h, (this.salts.get(h) ?? 0) + 1);
+				this.rebuild(h);
+			}
+	}
+
+	/** The height `txid` is placed at, if any. */
+	heightOf(txid: string): number | undefined {
+		for (const [h, t] of this.placed) if (t === txid) return h;
+		return undefined;
+	}
+
+	/** The block hash (display order) at `height`. */
+	hashAt(height: number): string {
+		return this.block(height).getId();
+	}
+
+	private block(height: number): bitcoin.Block {
+		const b = this.blocks[height - this.base];
+		if (!b) throw new Error('Asset splice header unavailable');
+		return b;
+	}
+
+	tip(): IHeader {
+		const b = this.block(this.tipHeight);
+		return { height: this.tipHeight, hash: b.getId(), hex: b.toHex(true) };
+	}
+
+	/** The electrum `blockchain.transaction.get_merkle` answer. */
+	branch(txid: string, height: number): unknown {
+		if (this.placed.get(height) !== txid) return { error: 'not in block' };
+		return {
+			block_height: height,
+			pos: 1,
+			merkle: [Buffer.from(this.coinbase(height)).reverse().toString('hex')]
+		};
+	}
+
+	/** `getAssetSpliceInclusion` over these headers, through the engine's verifier. */
+	prove(
+		txid: string,
+		height: number,
+		recovery?: IAssetSpliceInclusionRecovery
+	): Promise<IAssetSpliceAnchor> {
+		const tip = this.tip();
+		return verifyAssetSpliceInclusion(
+			txid,
+			height,
+			tip,
+			async (h: number): Promise<string> => this.block(h).toHex(true),
+			async (): Promise<unknown> => this.branch(txid, height),
+			(): void => undefined,
+			recovery
+		);
+	}
+}
+
 export class TwoExitBackend implements IChainBackend {
 	private heads: Array<(height: number) => void> = [];
+	/**
+	 * #2151 Step 5a: the inclusion lookup, set only by `withHeaders`, so a
+	 * backend built without headers has none (contract 2.3, N12).
+	 */
+	getAssetSpliceInclusion?: (
+		txid: string,
+		height: number,
+		recovery?: IAssetSpliceInclusionRecovery
+	) => Promise<IAssetSpliceAnchor>;
+	/** Answer `getAssetSpliceInclusion` from `chain`, and record each call. */
+	withHeaders(chain: HeaderChain, calls: unknown[][] = []): this {
+		this.getAssetSpliceInclusion = (
+			txid,
+			height,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			calls.push([txid, height, recovery]);
+			return chain.prove(txid, height, recovery);
+		};
+		return this;
+	}
 	private readonly history = new Map<
 		string,
 		{ txid: string; height: number }[]
@@ -568,9 +741,18 @@ export interface IWatchedCandidate {
 export async function watchCandidateOutput(
 	x: IExitPair,
 	i: 0 | 1,
-	height: number
+	height: number,
+	options: {
+		/** #2151 Step 5a: serve inclusion from these headers, tip included. */
+		chain?: HeaderChain;
+		/** The watch's minimum depth (default 1, the opening's). */
+		depth?: number;
+		/** The parent's history row, so the watcher computes `parentAtDepth`. */
+		parentHeight?: number;
+	} = {}
 ): Promise<IWatchedCandidate> {
 	const backend = new TwoExitBackend();
+	if (options.chain) backend.withHeaders(options.chain);
 	const watcher = new ChainWatcher({
 		backend,
 		channelManager: x.p.managers[i],
@@ -590,7 +772,20 @@ export async function watchCandidateOutput(
 	backend.coins.set(sh, [
 		{ txid: x.cand, outputIndex: x.candIndex, valueSat: out.value, height }
 	]);
-	backend.newBlock(PAIR_HEIGHT + 6);
+	if (options.parentHeight !== undefined) {
+		const parent = x.p.managers[i].finalSpliceParent(x.p.id, x.cand);
+		if (parent) {
+			const ptx = bitcoin.Transaction.fromHex(parent.fundingTxHex);
+			backend.setHistory(
+				computeScriptHash(ptx.outs[parent.fundingOutputIndex].script),
+				[
+					{ txid: ptx.getId(), height: options.parentHeight },
+					{ txid: x.cand, height }
+				]
+			);
+		}
+	}
+	backend.newBlock(options.chain ? options.chain.tipHeight : PAIR_HEIGHT + 6);
 	const settle = async (): Promise<void> => {
 		for (let n = 0; n < 20; n++)
 			await new Promise((done) => setImmediate(done));
@@ -599,7 +794,7 @@ export async function watchCandidateOutput(
 		x.p.channelId,
 		x.cand,
 		x.candIndex,
-		1,
+		options.depth ?? 1,
 		Buffer.from(out.script),
 		out.value,
 		true

@@ -419,10 +419,6 @@ export class AssetSpliceUpdateBatch {
 				this.sources[i].funding.fundingTxHex
 			).getHash();
 			let expected = promised?.find((e) => e.fundingTxid.equals(hash))?.nonce;
-			if (!local && this.seed && this.seed.peerNonces[i] !== n)
-				throw new Error(
-					'Peer changed the previously promised asset update funding nonce'
-				);
 			if (previous && !expected) {
 				const txid = Transaction.fromHex(
 					this.sources[i].funding.fundingTxHex
@@ -454,10 +450,14 @@ export class AssetSpliceUpdateBatch {
 					this.height,
 					hex(Buffer.from(hash).reverse())
 				);
+			// A reconnect's renewed nonce wins over the promise, also over the
+			// seed's in the first round after a record (#2151 Step 5a, v2.3
+			// item 2); our own nonce follows the same reservation (`nonce`).
 			if (
 				reconnect
 					? reconnect.pub !== n
-					: previous && (!expected || hex(expected) !== n)
+					: (!local && this.seed && this.seed.peerNonces[i] !== n) ||
+					  (previous && (!expected || hex(expected) !== n))
 			)
 				throw new Error(
 					'Peer changed the previously promised asset update funding nonce'

@@ -43,11 +43,13 @@ import {
 	type IPlainExitBranch,
 	type IReleasedFinalConversion
 } from './final-conversion-exits';
+import type { IAssetSpliceLockEvent } from '../channel/asset-splice-lock';
 import {
 	verifyConversionCandidateTransaction,
 	verifyConversionRelease
 } from './final-conversion-funding';
 import {
+	CONVERSION_ADOPTED_REASON,
 	CONVERSION_ATTEMPT_TEXTS,
 	canonicalConversionAttempt,
 	checkedConversionAttempts,
@@ -66,6 +68,7 @@ import {
 import {
 	registerFinalBranchReaders,
 	type IAssetConversionParent,
+	type IFinalBranchReaders,
 	type IFinalChannelFunding
 } from './final-branch-readers';
 import {
@@ -140,6 +143,7 @@ import {
 } from './final-opening-signing';
 import type { IChannelReestablishMessage } from '../message/channel-reestablish';
 import {
+	decodeTxCompleteMessage,
 	decodeTxSignaturesMessage,
 	encodeTxSignaturesMessage
 } from '../message/interactive-tx';
@@ -191,7 +195,9 @@ import {
 import {
 	canonicalFinalChannelTypeInput,
 	canonicalFinalChannelTypeRecord,
+	finalAssetSeedDigest,
 	fundingOutpoint as outpointOf,
+	isFinalCommitmentSigned,
 	verifyFinalChannelTypeSeed,
 	type IFinalChannelType,
 	type IFinalChannelTypeInput,
@@ -1045,6 +1051,32 @@ export class SqliteStorage implements IStorageBackend {
 			loadFinalPeerSecrets: (id) => this.loadFinalPeerSecrets(id),
 			finalPeerSecretScope: (run) => this.finalPeerSecretScope(run),
 			conversionRows: (id) => this.finalBranchRows(id, 'conversion'),
+			conversionChannels: (): string[] => this.conversionChannels(),
+			conversionTypeInput: (id, digest): IFinalChannelTypeInput =>
+				this.conversionTypeInput(id, digest),
+			checkFinalChannelType: (id, input, root): void =>
+				this.checkFinalChannelType(id, input, root),
+			recordFinalConversionLock: (id, digest, event, blockHeight): void =>
+				this.recordFinalConversionLock(id, digest, event, blockHeight),
+			recordFinalConversionConfirmed: (id, digest, txid, blockHash): boolean =>
+				this.recordFinalConversionConfirmed(id, digest, txid, blockHash),
+			closeAdoptedConversionAttempt: (id, sequence): void =>
+				this.closeAdoptedConversionAttempt(id, sequence),
+			conversionLockState: (
+				id,
+				digest
+			): ReturnType<IFinalBranchReaders['conversionLockState']> =>
+				this.conversionLockState(id, digest),
+			releasedConversionAttempts: (
+				id
+			): { attempt: string; adopted: boolean }[] =>
+				this.releasedConversionAttempts(id),
+			conversionOfFunding: (
+				id,
+				txid
+			): ReturnType<IFinalBranchReaders['conversionOfFunding']> =>
+				this.conversionOfFunding(id, txid),
+			typeLedgerHeight: (id): number | undefined => this.typeLedgerHeight(id),
 			assetConversionParent: (id, digest) =>
 				this.assetConversionParent(id, digest),
 			recordConversionAttempt: (id, fields) =>
@@ -2062,12 +2094,53 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * Record a channel's new type at state number N on a new funding output
 	 * that spends its live funding. The writer computes the peer shachain at
-	 * N and stores the completed record. Step 5 calls this at adoption; no
-	 * production path calls it before then. With the wallet root, the writer
-	 * also checks that the seed's local nonces are this device's derivation,
-	 * which needs the new funding's private key.
+	 * N and stores the completed record. Step 5a calls this at a conversion's
+	 * adoption, once both peers locked its candidate; no other production
+	 * path calls it. With the wallet root, the writer also checks that the
+	 * seed's local nonces are this device's derivation, which needs the new
+	 * funding's private key.
 	 */
 	appendFinalChannelType(
+		channelId: string,
+		input: IFinalChannelTypeInput,
+		root: BIP32Interface
+	): IFinalChannelTypeRecord {
+		const record = this.checkedChannelTypeRecord(channelId, input, root);
+		const journal = this.finalJournal();
+		const head = journal.read('channel-type', channelId);
+		// The device slot commits before the wallet row, so a failure between
+		// them leaves a durable record that the next authenticated read pulls in.
+		this.channelTypes.delete(channelId);
+		try {
+			journal.append('channel-type', channelId, head, record);
+		} catch (e) {
+			// Pull a committed device slot in now, since the claim fast path
+			// counts the wallet's rows (#2151 step 2b).
+			try {
+				journal.read('channel-type', channelId);
+			} catch {
+				// The rethrown error below is the one the caller needs.
+			}
+			throw e;
+		}
+		return copyJson(record);
+	}
+
+	/**
+	 * The record writer's checks, dry (#2151 Step 5a, amendment v2.1 item 4):
+	 * every refusal of `appendFinalChannelType`, without the device slot or
+	 * the append. @internal: reached through storage/final-branch-readers.ts.
+	 */
+	private checkFinalChannelType(
+		channelId: string,
+		input: IFinalChannelTypeInput,
+		root: BIP32Interface
+	): void {
+		this.checkedChannelTypeRecord(channelId, input, root);
+	}
+
+	/** The completed record `appendFinalChannelType` would write, after every one of its rules. */
+	private checkedChannelTypeRecord(
 		channelId: string,
 		input: IFinalChannelTypeInput,
 		root: BIP32Interface
@@ -2161,6 +2234,18 @@ export class SqliteStorage implements IStorageBackend {
 		this.requireOpeningAuthority().requireAllocatedChannelKey(index);
 		if (earlier.some((f) => f.keyIndex === index))
 			throw new Error('Channel type record reuses a funding key');
+		// A plain seed's `local.signed` is the peer's commitment_signed for
+		// the record's funding (#2151 Step 5a, amendment v2.1 item 5), checked
+		// with the seed, after the funding rules.
+		if (
+			canonical.type === 'plain' &&
+			!isFinalCommitmentSigned(
+				(canonical.seed as IFinalPlainSeed).local.signed,
+				channelId,
+				fundingTx.getHash()
+			)
+		)
+			throw new Error('Invalid channel type record');
 		const evidence = session.assetEvidence;
 		verifyFinalChannelTypeSeed(channelId, canonical, {
 			candidate: opening.candidate,
@@ -2194,28 +2279,10 @@ export class SqliteStorage implements IStorageBackend {
 			secrets: old.secrets(prior ? Number(prior.stateNumber) : 0),
 			stateNumber: Number(canonical.stateNumber)
 		});
-		const record = {
+		return {
 			...canonical,
 			seed: { ...canonical.seed, localPoints, shachain }
 		} as IFinalChannelTypeRecord;
-		const journal = this.finalJournal();
-		const head = journal.read('channel-type', channelId);
-		// The device slot commits before the wallet row, so a failure between
-		// them leaves a durable record that the next authenticated read pulls in.
-		this.channelTypes.delete(channelId);
-		try {
-			journal.append('channel-type', channelId, head, record);
-		} catch (e) {
-			// Pull a committed device slot in now, since the claim fast path
-			// counts the wallet's rows (#2151 step 2b).
-			try {
-				journal.read('channel-type', channelId);
-			} catch {
-				// The rethrown error below is the one the caller needs.
-			}
-			throw e;
-		}
-		return copyJson(record);
 	}
 
 	/** The seed's local nonces for round N + 1 are this device's derivation on the new funding. */
@@ -3585,6 +3652,10 @@ export class SqliteStorage implements IStorageBackend {
 		if (!found.reserved) throw new Error('Invalid conversion exits');
 		const { released: _r, dropped: _d, reserved, ...rest } = found;
 		verifyConversionRelease(channelId, rest, reserved, funding);
+		// The released attempt's id is the open record's (#2151 Step 5a,
+		// section 1), so it stays readable once that record is closed.
+		if (funding.attempt !== this.openConversionAttempt(channelId)?.attempt)
+			throw new Error('Invalid conversion exits');
 		this.appendFinalConversionEvent(channelId, {
 			kind: 'conversion-released',
 			digest,
@@ -3655,9 +3726,376 @@ export class SqliteStorage implements IStorageBackend {
 	releasedFinalConversions(channelId: string): IReleasedFinalConversion[] {
 		if (typeof channelId !== 'string' || !/^[0-9a-f]{64}$/.test(channelId))
 			return [];
+		// A confirmed candidate is the channel's funding (#2151 Step 5a, 4.1).
 		return this.finalConversions(channelId)
-			.filter((c) => c.released && !c.dropped && c.funding)
+			.filter(
+				(c): boolean => c.released && !c.dropped && !!c.funding && !c.confirmed
+			)
 			.map(releasedFinalConversion);
+	}
+
+	// ---- The lock and the adoption (#2151 Step 5a) ----
+	// @internal: the conversion's lock coordinator reaches these through
+	// storage/final-branch-readers.ts.
+
+	/** A released, undropped conversion of the digest for the 5a writers, or a throw. */
+	private releasedForWrite(
+		channelId: string,
+		digest: string
+	): IFinalConversionState & { funding: IFinalConversionFunding } {
+		const found = this.conversionForWrite(channelId, digest);
+		if (found.dropped) throw new Error('Conversion exits were dropped');
+		if (!found.released || !found.funding)
+			throw new Error('Conversion exits were not released');
+		return found as IFinalConversionState & {
+			funding: IFinalConversionFunding;
+		};
+	}
+
+	/** Whether a `channel-type` record of the channel adopts the conversion: its funding is the candidate's and its parent the release's. */
+	private conversionAdopted(
+		channelId: string,
+		c: IFinalConversionState
+	): boolean {
+		if (!c.funding) return false;
+		const parent = {
+			txid: Transaction.fromHex(c.funding.terms.parent).getId(),
+			outputIndex: c.funding.terms.parentIndex
+		};
+		return (this.channelTypeState(channelId)?.records ?? []).some(
+			(r): boolean => {
+				const o = outpointOf(r.funding);
+				return (
+					o.txid === c.candidate.fundingTxid &&
+					o.outputIndex === c.candidate.outputIndex &&
+					r.parent.txid === parent.txid &&
+					r.parent.outputIndex === parent.outputIndex
+				);
+			}
+		);
+	}
+
+	/** Append one conversion event once the scope, with it, still reads strictly. */
+	private appendCheckedConversionEvent(
+		channelId: string,
+		event: FinalConversionEvent
+	): void {
+		const { records } = this.finalJournal().read<unknown>(
+			'conversion',
+			channelId
+		);
+		checkedFinalConversions([...records, event]);
+		this.appendFinalConversionEvent(channelId, event);
+	}
+
+	/**
+	 * A lock event of the released candidate (section 2.2): `peer`, `local`
+	 * with its block height, or `reconcile`. Refused for a digest that is not
+	 * released or is dropped, for terms of another channel, for a `local` or
+	 * `peer` once a record adopted the candidate, and for anything the lock's
+	 * history would refuse. The head is read again at the append.
+	 */
+	private recordFinalConversionLock(
+		channelId: string,
+		digest: string,
+		event: IAssetSpliceLockEvent,
+		blockHeight?: number
+	): void {
+		const found = this.releasedForWrite(channelId, digest);
+		if (!event || typeof event !== 'object' || !event.terms)
+			throw new Error('Invalid conversion exits');
+		if (event.terms.channelId !== channelId)
+			throw new Error('Invalid conversion exits');
+		if (
+			(event.kind === 'local' || event.kind === 'peer') &&
+			this.conversionAdopted(channelId, found)
+		)
+			throw new Error('Asset conversion is already adopted');
+		if (found.confirmed) throw new Error('Invalid conversion exits');
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-lock',
+			digest,
+			event: copyJson(event),
+			...(blockHeight !== undefined && { blockHeight })
+		});
+	}
+
+	/**
+	 * The host confirmed the adopted candidate (section 4.3): once per digest,
+	 * after its `local` and `peer`, while a record adopts it and the attempt
+	 * record is closed (amendment v2.1 item 12). False when already written.
+	 */
+	private recordFinalConversionConfirmed(
+		channelId: string,
+		digest: string,
+		txid: string,
+		blockHash: string
+	): boolean {
+		const found = this.releasedForWrite(channelId, digest);
+		if (found.confirmed) return false;
+		if (!this.conversionAdopted(channelId, found))
+			throw new Error('Asset conversion is not adopted');
+		if (this.conversionAttemptOpen(channelId))
+			throw new Error('Asset conversion attempt record is still open');
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-confirmed',
+			digest,
+			txid,
+			blockHash
+		});
+		return true;
+	}
+
+	/**
+	 * Close the open attempt record of an adopted conversion (section 4.2):
+	 * its withdrawal at `sequence` with the reason "Asset conversion
+	 * adopted", and no drop. Refused unless a record adopts a released
+	 * candidate whose release names the open record's attempt.
+	 */
+	private closeAdoptedConversionAttempt(
+		channelId: string,
+		sequence: number
+	): void {
+		this.requireConversionAttemptWriter();
+		const refused = 'Asset conversion attempt record is not the adopted one';
+		if (typeof channelId !== 'string' || !/^[0-9a-f]{64}$/.test(channelId))
+			throw new Error(refused);
+		const journal = this.finalJournal();
+		const { events, head } = this.readConversionAttempts(journal, channelId);
+		const open = events.at(-1);
+		if (
+			!Number.isSafeInteger(sequence) ||
+			sequence !== events.length ||
+			open?.kind !== 'conversion-attempt'
+		)
+			throw new Error(refused);
+		const adopted = this.finalConversions(channelId).some(
+			(c): boolean =>
+				c.released &&
+				!c.dropped &&
+				c.funding?.attempt === open.attempt &&
+				this.conversionAdopted(channelId, c)
+		);
+		if (!adopted) throw new Error(refused);
+		this.appendConversionAttemptEvent(journal, channelId, head, {
+			kind: 'conversion-withdrawn',
+			attempt: open.attempt,
+			reason: CONVERSION_ADOPTED_REASON
+		});
+	}
+
+	/**
+	 * A released conversion's lock state, read strictly (section 2.2): its
+	 * lock events with their block heights, its confirmation, its lock depth
+	 * and whether a record adopts it. Null when the digest is not released.
+	 */
+	private conversionLockState(
+		channelId: string,
+		digest: string
+	): {
+		locks: { event: IAssetSpliceLockEvent; blockHeight?: number }[];
+		confirmed?: { txid: string; blockHash: string };
+		dropped: boolean;
+		minimumDepth: number;
+		adopted: boolean;
+	} | null {
+		const c = this.finalConversions(channelId).find(
+			(x): boolean => x.digest === digest
+		);
+		if (!c?.released || !c.funding) return null;
+		return {
+			locks: c.locks.map(
+				(event, i): { event: IAssetSpliceLockEvent; blockHeight?: number } => ({
+					event: copyJson(event),
+					...(c.lockHeights[i] !== undefined && {
+						blockHeight: c.lockHeights[i]
+					})
+				})
+			),
+			...(c.confirmed && { confirmed: { ...c.confirmed } }),
+			dropped: c.dropped,
+			minimumDepth: c.candidate.minimumDepth,
+			adopted: this.conversionAdopted(channelId, c)
+		};
+	}
+
+	/**
+	 * The released, undropped conversions' attempt ids with whether a record
+	 * adopts each, confirmed or not (section 4.4), read strictly.
+	 */
+	private releasedConversionAttempts(
+		channelId: string
+	): { attempt: string; adopted: boolean }[] {
+		return this.finalConversions(channelId)
+			.filter((c): boolean => c.released && !c.dropped && !!c.funding)
+			.map((c): { attempt: string; adopted: boolean } => ({
+				attempt: c.funding!.attempt,
+				adopted: this.conversionAdopted(channelId, c)
+			}));
+	}
+
+	/**
+	 * The current type's commitment height on the live funding (#2151 Step
+	 * 5a, v2.4 item 5), or undefined when the ledger does not read.
+	 */
+	private typeLedgerHeight(channelId: string): number | undefined {
+		try {
+			const opening = this.finalOpeningRecord(channelId);
+			const state = this.channelTypeState(channelId);
+			if (!opening || !state) return undefined;
+			return this.typeLedgerAt(opening, state.current).height;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * The released conversion whose candidate is `txid` (display order), read
+	 * tolerantly: its lock depth and whether the host confirmed it (amendment
+	 * v2.1 item 3). Undefined for a channel with no conversion rows.
+	 */
+	private conversionOfFunding(
+		channelId: string,
+		txid: string
+	):
+		| {
+				minimumDepth: number;
+				confirmed: boolean;
+				parent: string;
+				peerNextNonce?: string;
+		  }
+		| undefined {
+		const c = this.finalConversions(channelId, true).find(
+			(x): boolean =>
+				x.released && !x.dropped && x.candidate.fundingTxid === txid
+		);
+		if (!c?.funding) return undefined;
+		let peerNextNonce: string | undefined;
+		try {
+			peerNextNonce = decodeTxCompleteMessage(
+				Buffer.from(c.funding.peerTxComplete, 'hex'),
+				{ taproot: true }
+			).commitNonces?.next.toString('hex');
+		} catch {
+			peerNextNonce = undefined;
+		}
+		return {
+			minimumDepth: c.candidate.minimumDepth,
+			confirmed: !!c.confirmed,
+			parent: Transaction.fromHex(c.funding.terms.parent).getId(),
+			...(peerNextNonce && { peerNextNonce })
+		};
+	}
+
+	/**
+	 * The `channel-type` record's input for an adopted conversion (section 3),
+	 * built only from what is on disk: the candidate branch, the release's
+	 * `peerCommit` and N + 1 nonces, and the old ledger at N. Refused with
+	 * "Asset conversion adoption needs its released records" when any is
+	 * missing.
+	 */
+	private conversionTypeInput(
+		channelId: string,
+		digest: string
+	): IFinalChannelTypeInput {
+		const needs = 'Asset conversion adoption needs its released records';
+		try {
+			if (!this.canConvertAssetChannels || !/^[0-9a-f]{64}$/.test(channelId))
+				throw new Error(needs);
+			const c = this.finalConversions(channelId).find(
+				(x): boolean => x.digest === digest
+			);
+			const f = c?.funding;
+			const opening = this.finalOpeningRecord(channelId);
+			const state = this.channelTypeState(channelId);
+			if (
+				!c ||
+				!c.released ||
+				c.dropped ||
+				!f?.peerCommit ||
+				!opening ||
+				!state
+			)
+				throw new Error(needs);
+			const old = this.typeLedgerAt(opening, state.current);
+			if (BigInt(old.height) !== BigInt(c.stateNumber)) throw new Error(needs);
+			const next = (raw: string): string => {
+				const nonces = decodeTxCompleteMessage(Buffer.from(raw, 'hex'), {
+					taproot: true
+				}).commitNonces;
+				if (!nonces) throw new Error(needs);
+				return nonces.next.toString('hex');
+			};
+			const localNext = next(f.localTxComplete);
+			const peerNext = next(f.peerTxComplete);
+			const b = c.candidate;
+			const revocations = {
+				...(old.revocations.localRevoke !== undefined && {
+					localRevoke: old.revocations.localRevoke
+				}),
+				...(old.revocations.peerRevoke !== undefined && {
+					peerRevoke: old.revocations.peerRevoke
+				})
+			};
+			const base = {
+				kind: 'channel-type' as const,
+				type: b.type,
+				channelType:
+					b.type === 'plain' ? b.channelType : ASSET_SPLICE_RECOVERY_TYPE_HEX,
+				stateNumber: c.stateNumber,
+				funding: copyJson(b.funding),
+				parent: {
+					txid: Transaction.fromHex(f.terms.parent).getId(),
+					outputIndex: f.terms.parentIndex
+				}
+			};
+			if (b.type === 'plain')
+				return canonicalFinalChannelTypeInput({
+					...base,
+					seed: {
+						local: {
+							tx: b.localCommitment,
+							signed: f.peerCommit,
+							nextNonce: { pub: localNext, source: 'splice' }
+						},
+						remote: { tx: b.remoteCommitment, nextNonce: { pub: peerNext } },
+						...revocations,
+						funds: {
+							feeratePerKw: b.localRecovery.feeratePerKw,
+							local: b.localRecovery.localBalanceMsat,
+							peer: b.localRecovery.remoteBalanceMsat,
+							htlcs: []
+						},
+						nextLocalId: old.nextLocalId,
+						nextPeerId: old.nextPeerId
+					}
+				});
+			const { type: _type, feeratePerKw, ...member } = b;
+			const input: IFinalChannelTypeInput = {
+				...base,
+				seed: {
+					members: [copyJson(member)],
+					feerate: feeratePerKw,
+					nextLocalId: old.nextLocalId,
+					nextPeerId: old.nextPeerId,
+					htlcs: [],
+					peerNextPoint: old.peerPoints[1].toString('hex'),
+					peerNonces: [peerNext],
+					localNonces: [localNext],
+					...revocations,
+					digest: ''
+				}
+			};
+			(input.seed as { digest: string }).digest = finalAssetSeedDigest(
+				channelId,
+				opening.candidate.isInitiator,
+				input
+			);
+			return canonicalFinalChannelTypeInput(input);
+		} catch (error) {
+			if (error instanceof Error && error.message === needs) throw error;
+			throw new Error(needs);
+		}
 	}
 
 	/**
@@ -3920,8 +4358,26 @@ export class SqliteStorage implements IStorageBackend {
 				const { sequence, ...record } = open;
 				out.sequence = sequence;
 				out.record = record;
-				if (released) out.released = true;
-				else
+				if (released) {
+					out.released = true;
+					// An adopted release's record is closed with the adopted
+					// reason, never with RESTART, and no host is told (#2151
+					// Step 5a, 4.2). A failure leaves it to the lock's next try.
+					try {
+						if (
+							this.finalConversions(id).some(
+								(c): boolean =>
+									c.released &&
+									!c.dropped &&
+									c.funding?.attempt === record.attempt &&
+									this.conversionAdopted(id, c)
+							)
+						)
+							this.closeAdoptedConversionAttempt(id, sequence);
+					} catch {
+						// The record stays open; the transport registers it all the same.
+					}
+				} else
 					this.withdrawConversionAttempt(id, sequence, record.attempt, reason);
 			} catch (e) {
 				if (released) out.released = true;

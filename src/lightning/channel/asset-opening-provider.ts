@@ -15,6 +15,7 @@ import type { IAssetSpliceWireRecordLimit } from '../features/asset-splice';
 import type { IFinalExitBranch } from '../storage/final-conversion-exits';
 import type { IAssetSpliceHostHolder } from './asset-splice-signature-round';
 import type { IFinalFundingReference } from './final-splice-candidate';
+import type { IAssetSpliceConfirmation } from './asset-splice-confirmation';
 
 export interface IAssetOpenContext {
 	/** Local original-device enrollment. Never sourced from the peer. */
@@ -427,6 +428,26 @@ export interface IAssetConversionHost {
 		indices: number[],
 		prevouts: { scripts: Buffer[]; values: bigint[] }
 	): Promise<Buffer[][]>;
+	/** #2151 Step 5a: the host's check of a released candidate at the terms' lock depth, before this side's splice_locked. A throw is a refusal; it is asked again at the next observation. */
+	verifyConversionFunding(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void>;
+	/** At adoption: to an asset, import the candidate's confirmed proofs; to bitcoin, confirm the buyer's withdrawal receipts. Called again on each start until the engine records it, so it must be idempotent per final digest and block hash. */
+	confirmConversionFunding(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void>;
+}
+
+/**
+ * The context of a conversion's lock and adoption calls (#2151 Step 5a,
+ * section 8): the splice confirmation's, with the peer, the released
+ * attempt's id and the conversion's direction.
+ */
+export interface IAssetConversionFundingConfirmation
+	extends IAssetSpliceConfirmation {
+	peer: string;
+	attempt: Buffer;
+	direction: 'to-asset' | 'to-bitcoin';
 }
 
 /** Explicit host support for private dual-funded asset openings on regtest. */
@@ -556,4 +577,12 @@ export interface IAuxiliaryDualFunding
 		indices: number[],
 		prevouts: { scripts: Buffer[]; values: bigint[] }
 	): Promise<Buffer[][]>;
+	/** See `IAssetConversionHost.verifyConversionFunding` (#2151 Step 5a). */
+	verifyConversionFunding?(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void>;
+	/** See `IAssetConversionHost.confirmConversionFunding` (#2151 Step 5a). */
+	confirmConversionFunding?(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void>;
 }

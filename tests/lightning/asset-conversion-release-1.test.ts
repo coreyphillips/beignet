@@ -111,19 +111,28 @@ function refusedSet(p: IConversionPair): [string, number, Buffer][] {
 	];
 }
 
-/** Messages a released entry drops with no warning (8.2, S10). */
+/**
+ * Messages a released entry drops with no warning (8.2, S10). Since #2151
+ * Step 5a (2.5) a splice_locked naming the candidate is taken as the peer's
+ * lock (R2b), so the set holds the locks that stay silent drops: one naming
+ * the parent and one naming another txid.
+ */
 function droppedSet(
 	p: IConversionPair,
-	txid: string
+	parent: string
 ): [string, number, Buffer][] {
 	const id = p.channelId;
 	const body = Buffer.concat([id, Buffer.alloc(64)]);
-	const candidate = Buffer.from(txid, 'hex').reverse();
 	return [
 		[
-			'splice_locked',
+			'splice_locked naming the parent',
 			MessageType.SPLICE_LOCKED,
-			Buffer.concat([id, candidate])
+			Buffer.concat([id, Buffer.from(parent, 'hex').reverse()])
+		],
+		[
+			'splice_locked naming another txid',
+			MessageType.SPLICE_LOCKED,
+			Buffer.concat([id, Buffer.alloc(32, 0x5a)])
 		],
 		['tx_add_input', MessageType.TX_ADD_INPUT, body],
 		['tx_add_output', MessageType.TX_ADD_OUTPUT, body],
@@ -242,9 +251,14 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 		});
 
 		it('R2. each drop of 8.2 is dropped with no warning and keeps the connection', async () => {
-			const { p, G, K, txid } = await released();
+			const { p, G, K } = await released();
 			const errors = p.errors[G].length;
-			for (const [what, type, payload] of droppedSet(p, txid)) {
+			const parent = (
+				eventOf(p.stores[G], p.id, 'conversion-exits') as unknown as {
+					parent: { fundingTxid: string };
+				}
+			).parent.fundingTxid;
+			for (const [what, type, payload] of droppedSet(p, parent)) {
 				const mark = p.link.sent.length;
 				p.link.inject(K, type, payload);
 				await p.settle();
@@ -253,6 +267,22 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 				expect(p.link.connected, what).to.equal(true);
 			}
 			expect(p.errors[G].slice(errors), 'nothing reported').to.deep.equal([]);
+		});
+
+		it("R2b. a splice_locked naming the candidate is taken as the peer's lock: one peer lock event, no warning and the connection kept (#2151 Step 5a, 2.5)", async () => {
+			const { p, G, K, txid } = await released();
+			const mark = p.link.sent.length;
+			const lock = Buffer.concat([
+				p.channelId,
+				Buffer.from(txid, 'hex').reverse()
+			]);
+			p.link.inject(K, MessageType.SPLICE_LOCKED, lock);
+			p.link.inject(K, MessageType.SPLICE_LOCKED, lock);
+			await p.settle();
+			expect(warningsFrom(p, G, mark)).to.deep.equal([]);
+			expect(p.link.connected).to.equal(true);
+			const locks = kindsOf(p, G).filter((k) => k === 'conversion-lock');
+			expect(locks, 'one peer lock event').to.have.length(1);
 		});
 
 		it('R2. at the taker, a second giver tx_signatures is dropped with no warning', async () => {

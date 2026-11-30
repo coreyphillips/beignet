@@ -18,6 +18,7 @@ import type { IChannelBasepoints } from '../../src/lightning/keys/derivation';
 import { COMMIT_ALL } from './helpers/channel-persistence';
 import { scratch } from './helpers/channel-type-pairs';
 import { conversionQuiet } from './helpers/conversion-attempts';
+import { adopted, lockBoth, lockRunOf } from './helpers/conversion-lock';
 import {
 	PAIR_HEIGHT,
 	tick,
@@ -565,7 +566,10 @@ describe('Asset conversion release 2: the parent watch and the timer (#2151 Step
 		expect(conversionQuiet(p.managers[G], p.id)).to.equal(true);
 	});
 
-	it("W4. the candidate's confirmation sends no splice_locked and writes no channel-type record", async () => {
+	// #2151 Step 5a (section 12): the funding report alone, with no inclusion
+	// lookup, still locks nothing; the lock and the record come only through
+	// the conversion's inclusion path (asset-conversion-lock.test.ts).
+	it("W4. the candidate's funding report alone sends no splice_locked and writes no channel-type record; at lockDepth through the inclusion path both sides lock and record", async () => {
 		const p = await fundingPair(s, 'plain');
 		const G = giverSide(p);
 		await startFunding(p, 0);
@@ -585,5 +589,14 @@ describe('Asset conversion release 2: the parent watch and the timer (#2151 Step
 		);
 		for (const i of [0, 1] as const)
 			expect(kindsOf(p, i)).to.include('conversion-released');
+		// Through the inclusion path at lockDepth: both lock and both record.
+		const r = await lockRunOf(p);
+		await lockBoth(r, r.G);
+		expect(
+			p.link.sent.slice(mark).filter((m) => m.name === 'SPLICE_LOCKED').length,
+			'both splice_locked'
+		).to.equal(2);
+		for (const i of [0, 1] as const)
+			expect(adopted(r, i), 'side ' + i + ' recorded').to.equal(true);
 	});
 });

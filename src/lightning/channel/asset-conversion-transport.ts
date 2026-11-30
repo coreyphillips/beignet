@@ -82,6 +82,7 @@ import {
 	type ISweptConversionAttempt
 } from '../storage/final-conversion-attempt';
 import type { SqliteStorage } from '../storage/sqlite-storage';
+import type { ConversionLockCoordinator } from './asset-conversion-lock';
 import {
 	decodeChannelReestablishMessage,
 	encodeChannelReestablishMessage
@@ -382,6 +383,29 @@ interface IReleased {
 	takerReported?: boolean;
 	funding?: IFinalConversionFunding;
 	ref?: IFinalFundingReference;
+	/**
+	 * The peer's lock of the candidate passed on, or is on disk (#2151 Step
+	 * 5a, 4.6 and amendment v2.1 item 1): the peer's updates are parked
+	 * until our confirmation instead of refused.
+	 */
+	peerLocking?: boolean;
+	/** The parked messages of this connection, in arrival order; a frame has its subtype. */
+	parked?: { type: number; payload: Buffer; subtype?: number }[];
+	/** This connection's channel_reestablish was handled before our record (v2.3 item 1). */
+	reestablished?: boolean;
+}
+
+/** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
+interface IMixedState {
+	/** The released candidate has a live lock entry. */
+	live: boolean;
+	/** The candidate's txid and its parent's, display order. */
+	candidate: string;
+	parent: string;
+	/** Our record adopts the candidate. */
+	adopted: boolean;
+	/** The peer's N + 1 commit nonce on the candidate, from its tx_complete. */
+	peerNextNonce?: string;
 }
 
 /** What the exit readers take of a released candidate (#2151 Step 4c2). */
@@ -412,7 +436,10 @@ const HOST_MEMBERS = [
 	'signConversionExits',
 	'verifyConversionExits',
 	'retainConversionExits',
-	'signConversionFunding'
+	'signConversionFunding',
+	// #2151 Step 5a (section 8): the lock's verify and the adoption's confirm.
+	'verifyConversionFunding',
+	'confirmConversionFunding'
 ] as const;
 
 /** The states after equal layout_acks (#2151 Step 4b). */
@@ -435,6 +462,14 @@ const RELEASED_REFUSED: ReadonlySet<number> = new Set([
 	M.TX_INIT_RBF,
 	M.TX_ACK_RBF
 ]);
+/** What a released entry parks once the peer locked (#2151 Step 5a, v2.1 item 9), besides the commitment updates and commitment_signed. */
+const RELEASED_PARKED: ReadonlySet<number> = new Set([
+	M.REVOKE_AND_ACK,
+	M.START_BATCH,
+	M.SHUTDOWN
+]);
+/** The parked messages a connection holds before the next one is refused (v2.1 item 10). */
+const PARKED_LIMIT = 16;
 /** What a released entry drops with no warning (section 8.2). */
 const RELEASED_DROPPED: ReadonlySet<number> = new Set([
 	M.SPLICE_LOCKED,
@@ -488,7 +523,7 @@ const validMargin = (margin: unknown): margin is number =>
 	(margin as number) >= 0 &&
 	(margin as number) <= MAX_SPLICE_FEERATE_PERKW;
 
-/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the ten members. */
+/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the twelve members. */
 export function completeAssetConversionHost(
 	host: unknown
 ): host is IAssetConversionHost {
@@ -539,6 +574,8 @@ export interface IAssetConversionDeps {
 	watch?: (id: string, ref: IFinalFundingReference) => void;
 	/** Refuse a released channel's peer: a warning, then a disconnect (10.2). */
 	refuse?: (peer: string, id: string, text: string) => void;
+	/** The released candidates' lock and adoption (#2151 Step 5a). */
+	lock?: ConversionLockCoordinator;
 	/** Test only: the giver's reply timer (section 9). */
 	giverReplyMs?: number;
 }
@@ -942,6 +979,7 @@ export class AssetConversionTransport {
 			this.queueTold();
 			return;
 		}
+		this.registerReleased();
 		swept = swept.filter((s) => !s.released && !s.unreadable);
 		if (swept.length) {
 			const host = this.offered ? this.host : undefined;
@@ -970,6 +1008,48 @@ export class AssetConversionTransport {
 		this.queueTold();
 	}
 
+	/**
+	 * Every released, unconfirmed candidate gets its entry at start (#2151
+	 * Step 5a, 6.2 and amendment v2.1 item 11), at any parity of its attempt
+	 * count: the channels come from the `conversion` rows, not the sweep's
+	 * listing of open records. A scope that does not read stays with the
+	 * sweep's paths, and fails closed when a record could rest on it.
+	 */
+	private registerReleased(): void {
+		const storage = this.deps.storage!;
+		const readers = this.records;
+		if (!readers) return;
+		for (const id of readers.conversionChannels()) {
+			if (this.released.has(id) || this.unsettled.has(id)) continue;
+			try {
+				const session = storage.loadFinalOpeningSession(id);
+				if (!session) continue;
+				let found: IReleasedFinalConversion | undefined;
+				try {
+					found = storage.releasedFinalConversions(id)[0];
+				} catch {
+					// An odd count is the sweep's; an even one fails closed only
+					// when a record could rest on the unread scope.
+					if (readers.conversionAttemptRows(id) % 2 === 0 && this.recorded(id))
+						this.unsettled.add(id);
+					continue;
+				}
+				if (found) this.restore(id, session.peer, found);
+			} catch {
+				this.unsettled.add(id);
+			}
+		}
+	}
+
+	/** Whether the channel has a `channel-type` record; a read that throws counts as one. */
+	private recorded(id: string): boolean {
+		try {
+			return !!this.deps.storage?.loadFinalChannelTypeRecords(id).length;
+		} catch {
+			return true;
+		}
+	}
+
 	/** A swept channel with a released candidate: its entry, read strictly, or its first use (8.3, 8.4). */
 	private restoreSwept(s: ISweptConversionAttempt): void {
 		const storage = this.deps.storage!;
@@ -996,7 +1076,7 @@ export class AssetConversionTransport {
 	 * `conversion-told` is told once more with RESTART, unless this start
 	 * told its attempt already, and marked told once the host answered.
 	 */
-	private queueTold(): void {
+	private queueTold(only?: string): void {
 		if (!this.offered) return;
 		queueMicrotask(() => {
 			try {
@@ -1004,9 +1084,10 @@ export class AssetConversionTransport {
 				for (const d of storage.untoldFinalConversionDrops()) {
 					const key = d.channelId + ':' + d.attempt;
 					if (
+						(only !== undefined && d.channelId !== only) ||
 						!d.record ||
 						this.toldNow.has(key) ||
-						this.holdsRelease(d.channelId)
+						this.holdsRelease(d.channelId, d.attempt)
 					)
 						continue;
 					this.toldNow.add(key);
@@ -1029,7 +1110,7 @@ export class AssetConversionTransport {
 	/** The host answered the tell of `attempt`: its dropped candidates are marked told (section 12). */
 	private toldDrops(id: string, attempt: string): void {
 		try {
-			if (this.holdsRelease(id)) return;
+			if (this.holdsRelease(id, attempt)) return;
 			for (const d of this.deps.storage?.untoldFinalConversionDrops() ?? [])
 				if (d.channelId === id && d.attempt === attempt)
 					this.markTold(id, d.digest);
@@ -1039,20 +1120,29 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * A channel with a released, undropped candidate, or whose scope does not
-	 * read (section 12). The skip is per channel, not per id: although a
-	 * drop's id now always differs from the released attempt's (#2151, the
-	 * attempt-id nonce), every untold drop of the channel stays untold, and
-	 * the host never hears `abandonConversion` for it, until Step 5 or
-	 * Step 6 resolves the channel. Kept as a second line.
+	 * Whether the told pass holds a drop of `attempt` (section 12): the
+	 * channel has a released, undropped candidate, or its scope does not
+	 * read. Before the record the skip is per channel, not per id: every
+	 * untold drop of the channel stays untold. From the record on (#2151
+	 * Step 5a, 4.4) only a drop under an adopted release's attempt id is
+	 * held, and every one when that cannot be read.
 	 */
-	private holdsRelease(id: string): boolean {
-		if (this.released.has(id)) return true;
+	private holdsRelease(id: string, attempt: string): boolean {
+		const readers = this.records;
+		if (!readers) return this.released.has(id);
 		try {
-			return !!this.deps.storage?.releasedFinalConversions(id).length;
+			const releases = readers.releasedConversionAttempts(id);
+			if (!releases.length) return this.released.has(id);
+			if (releases.some((r): boolean => !r.adopted)) return true;
+			return releases.some((r): boolean => r.attempt === attempt);
 		} catch {
 			return true;
 		}
+	}
+
+	/** The told pass for one channel, in its own microtask (#2151 Step 5a, 4.4): run at its confirmation. */
+	queueToldFor(id: string): void {
+		this.queueTold(id);
 	}
 
 	private markTold(id: string, digest: string): void {
@@ -1074,6 +1164,9 @@ export class AssetConversionTransport {
 	private releasedFor(id: string): IReleased | undefined {
 		const known = this.released.get(id);
 		if (known) return known;
+		// Fail closed (section 9): the manager refuses such a store first.
+		if (!this.records && this.deps.storage?.canConvertAssetChannels)
+			return this.missingReaders(id);
 		if (!this.unswept && !this.unsettled.has(id)) return undefined;
 		if (
 			typeof id !== 'string' ||
@@ -1116,16 +1209,28 @@ export class AssetConversionTransport {
 				this.untold.set(id, sequence);
 			return undefined;
 		}
-		// The released attempt's id, from its open record, so its frames are
-		// dropped (section 8.2).
-		let attempt: Buffer | undefined;
-		try {
-			const open = this.records?.openConversionAttempt(id);
-			attempt = open ? Buffer.from(open.attempt, 'hex') : undefined;
-		} catch {
-			attempt = undefined;
-		}
-		return this.restore(id, session.peer, found, attempt, true, true);
+		// The released attempt's id comes from the release (#2151 Step 5a,
+		// section 1), so its frames are dropped (section 8.2).
+		return this.restore(id, session.peer, found, undefined, true, true);
+	}
+
+	/** A conversion store whose readers this module copy cannot reach: unreadable, quiet and refused (section 9). */
+	private missingReaders(id: string): IReleased | undefined {
+		if (
+			typeof id !== 'string' ||
+			!/^[0-9a-f]{64}$/.test(id) ||
+			this.firstUse.has(id)
+		)
+			return undefined;
+		this.firstUse.add(id);
+		const session = this.deps.storage?.loadFinalOpeningSession(id);
+		return session
+			? this.unreadable(
+					id,
+					session.peer,
+					new Error("This engine cannot read its conversion wallet's records")
+			  )
+			: undefined;
 	}
 
 	/** A released channel of `peer`, if the payload names one. */
@@ -1173,17 +1278,24 @@ export class AssetConversionTransport {
 		late = false
 	): IReleased {
 		let ref: IFinalFundingReference | undefined;
+		let toAsset = false;
 		try {
-			ref = this.records?.finalConversion(id, r.digest)?.candidate.funding;
+			const exits = this.records?.finalConversion(id, r.digest);
+			ref = exits?.candidate.funding;
+			toAsset = exits?.candidate.type === 'asset';
 		} catch {
 			ref = undefined;
 		}
+		// The release names its attempt (#2151 Step 5a, section 1).
+		const released = /^[0-9a-f]{64}$/.test(r.funding.attempt ?? '')
+			? Buffer.from(r.funding.attempt, 'hex')
+			: attempt;
 		const entry: IReleased = {
 			peer,
 			digest: r.digest,
 			candidate: r.candidate,
 			role: r.funding.role,
-			...(attempt && { attempt: Buffer.from(attempt) }),
+			...(released && { attempt: Buffer.from(released) }),
 			wire: Buffer.from(r.funding.wire, 'hex'),
 			...(r.funding.transaction && {
 				transaction: Buffer.from(r.funding.transaction, 'hex')
@@ -1194,6 +1306,21 @@ export class AssetConversionTransport {
 			...(ref && { ref: { ...ref } })
 		};
 		this.released.set(id, entry);
+		// The candidate's lock entry (#2151 Step 5a, 2.1 and 6.2); parking
+		// follows a peer lock already on disk.
+		const lock = this.deps.lock;
+		if (lock)
+			this.contained(id, (): void => {
+				lock.register(id, {
+					peer,
+					digest: r.digest,
+					candidate: r.candidate,
+					fundingIndex: r.funding.fundingIndex,
+					attempt: r.funding.attempt,
+					direction: toAsset ? 'to-asset' : 'to-bitcoin'
+				});
+				if (lock.peerLockedOnDisk(id)) entry.peerLocking = true;
+			});
 		if (arm) this.armGiverTimer(id, entry);
 		// Read on its first use after the startup restore (section 8.4): its
 		// watch and rebroadcast run now, as section 8.3's do.
@@ -1272,23 +1399,115 @@ export class AssetConversionTransport {
 			this.contained(id, () => this.releasedAbort(id, e, payload));
 			return true;
 		}
-		if (type === M.COMMITMENT_SIGNED) {
-			const txid = this.fundingTxidOf(payload);
+		if (type === M.SPLICE_LOCKED) {
+			// A lock naming the candidate goes on to the lock, and parking
+			// starts (#2151 Step 5a, 2.5 and v2.1 item 1); any other is dropped.
 			if (
 				e.candidate &&
-				txid &&
-				Buffer.from(txid).reverse().toString('hex') === e.candidate
-			)
+				payload.length === 64 &&
+				Buffer.from(payload.subarray(32, 64)).reverse().toString('hex') ===
+					e.candidate &&
+				this.deps.lock?.has(id, e.candidate)
+			) {
+				e.peerLocking = true;
+				return false;
+			}
+			return true;
+		}
+		if (type === M.COMMITMENT_SIGNED) {
+			const txid = this.fundingTxidOf(payload);
+			const names =
+				!!e.candidate &&
+				!!txid &&
+				Buffer.from(txid).reverse().toString('hex') === e.candidate;
+			// A late copy of round N stays a silent drop (v2.1 item 2).
+			if (names && e.funding?.peerCommit === payload.toString('hex'))
 				return true;
+			// Only one naming the candidate is parked (v2.1 items 2 and 9); any
+			// other is refused as before the lock.
+			if (names && e.peerLocking) {
+				this.park(id, e, type, payload);
+				return true;
+			}
+			if (names) return true;
 			this.refuseReleased(id, e);
 			return true;
 		}
 		if (RELEASED_DROPPED.has(type)) return true;
+		if (
+			e.peerLocking &&
+			(RELEASED_PARKED.has(type) || isFinalCommitmentUpdate(type))
+		) {
+			this.park(id, e, type, payload);
+			return true;
+		}
 		if (RELEASED_REFUSED.has(type) || isFinalCommitmentUpdate(type)) {
 			this.refuseReleased(id, e);
 			return true;
 		}
 		return false;
+	}
+
+	/** Park a peer message until our confirmation (4.6); the 17th of a connection is refused (v2.1 item 10). */
+	private park(
+		id: string,
+		e: IReleased,
+		type: number,
+		payload: Buffer,
+		subtype?: number
+	): void {
+		const parked = (e.parked ??= []);
+		if (parked.length >= PARKED_LIMIT) {
+			this.refuseReleased(id, e);
+			return;
+		}
+		parked.push({
+			type,
+			payload: Buffer.from(payload),
+			...(subtype !== undefined && { subtype })
+		});
+	}
+
+	/**
+	 * Parking starts (`on`) or ends with a refusal of what it held (#2151
+	 * Step 5a, v2.1 items 1 and 4): a peer lock that was not written, or an
+	 * adoption still refused after it.
+	 */
+	lockParking(id: string, on: boolean): void {
+		const e = this.released.get(id);
+		if (!e) return;
+		if (on) {
+			e.peerLocking = true;
+			return;
+		}
+		e.peerLocking = false;
+		const held = e.parked;
+		e.parked = undefined;
+		if (held?.length) this.refuseReleased(id, e);
+	}
+
+	/**
+	 * The adopted candidate is confirmed (#2151 Step 5a, 4.1 and 4.5): its
+	 * released entry goes, with its giver reply timer, and the parked
+	 * messages are handed back in arrival order for the manager to replay.
+	 * A connection reestablished before our record exchanged its nonces in
+	 * the parent's type (v2.3 item 1): its parked messages are dropped, and
+	 * `reconnect` asks the manager to reconnect it once.
+	 */
+	confirmedAdoption(id: string): {
+		parked: { type: number; payload: Buffer; subtype?: number }[];
+		reconnect: boolean;
+	} {
+		const e = this.released.get(id);
+		if (!e) return { parked: [], reconnect: false };
+		if (e.timer) clearTimeout(e.timer);
+		e.timer = undefined;
+		this.released.delete(id);
+		this.reconnects.delete(id);
+		const reconnect = !!e.reestablished;
+		const parked = reconnect ? [] : e.parked ?? [];
+		e.parked = undefined;
+		return { parked, reconnect };
 	}
 
 	/** Refused once per connection: a warning, then a disconnect (10.2). */
@@ -1404,6 +1623,31 @@ export class AssetConversionTransport {
 		} catch {
 			return payload;
 		}
+		// The peer's my_current_funding_locked (#2151 Step 5a, section 7 and
+		// amendment v2.1 item 14): naming the candidate it is the peer's lock;
+		// naming the parent once our record exists it is 5b's. Either is
+		// stripped before the branch's validator reads it.
+		const mixed = this.mixedState(id, peer);
+		let changed = false;
+		if (
+			this.peerFundingLocked(id, peer, msg.myCurrentFundingLocked?.txid, mixed)
+		) {
+			const { myCurrentFundingLocked: _locked, ...without } = msg;
+			msg = without;
+			changed = true;
+		}
+		const renamed = mixed && this.mixedNonces(msg.nextLocalNonces, mixed);
+		// This connection's nonces are exchanged in the parent's type: our
+		// confirmation reconnects it once (#2151 Step 5a, v2.3 item 1).
+		if (mixed?.live && !mixed.adopted) {
+			const e = this.released.get(id);
+			if (e?.peer === peer) e.reestablished = true;
+		}
+		if (renamed) {
+			msg = { ...msg, nextLocalNonces: renamed };
+			changed = true;
+		}
+		if (changed) payload = encodeChannelReestablishMessage(msg);
 		const txid = msg.nextFundingTxid;
 		if (!txid) return payload;
 		const display = Buffer.from(txid).reverse().toString('hex');
@@ -1445,6 +1689,186 @@ export class AssetConversionTransport {
 			...rest,
 			...(nonces && nonces.length && { nextLocalNonces: nonces })
 		});
+	}
+
+	/**
+	 * Whether the peer's TLV 5 `txid` (internal order) is the conversion's
+	 * (v2.1 item 14): the released candidate, taken as the peer's lock as
+	 * its splice_locked is, or the parent once our record adopted the
+	 * candidate. Never throws.
+	 */
+	private peerFundingLocked(
+		id: string,
+		peer: string,
+		txid: Buffer | undefined,
+		mixed: IMixedState | undefined
+	): boolean {
+		const lock = this.deps.lock;
+		if (!txid || !lock || !mixed) return false;
+		const display = Buffer.from(txid).reverse().toString('hex');
+		if (mixed.live && display === mixed.candidate) {
+			const e = this.released.get(id);
+			if (e) e.peerLocking = true;
+			lock.peerLocked(id, peer, display);
+			return true;
+		}
+		return mixed.adopted && display === mixed.parent;
+	}
+
+	/** A peer channel_reestablish whose TLV 5 names a released candidate with a lock entry: parking starts and the peer's lock is taken. Never throws. */
+	private reestablishLock(peer: string, payload: Buffer): void {
+		try {
+			const e = this.releasedOf(peer, payload);
+			if (!e?.candidate) return;
+			const msg = decodeChannelReestablishMessage(payload, {
+				finalTaproot: true
+			});
+			const txid = msg.myCurrentFundingLocked?.txid;
+			const id = payload.subarray(0, 32).toString('hex');
+			if (
+				!txid ||
+				Buffer.from(txid).reverse().toString('hex') !== e.candidate ||
+				!this.deps.lock?.has(id, e.candidate)
+			)
+				return;
+			e.peerLocking = true;
+			this.deps.lock.peerLocked(
+				payload.subarray(0, 32).toString('hex'),
+				peer,
+				e.candidate
+			);
+		} catch {
+			// The reestablish hook reads it again.
+		}
+	}
+
+	/**
+	 * A channel's conversion as a reestablish sees it (#2151 Step 5a, section
+	 * 7): a live lock entry for its released candidate, or a record a
+	 * conversion adopted while the channel still stands at the record's
+	 * state, with the parent and candidate txids and whether our record
+	 * exists. Undefined for any other channel. Never throws.
+	 */
+	private mixedState(id: string, peer: string): IMixedState | undefined {
+		const storage = this.deps.storage;
+		const readers = this.records;
+		if (!storage?.canConvertAssetChannels || !readers) return undefined;
+		try {
+			const e = this.releasedFor(id);
+			const lock = this.deps.lock;
+			if (
+				e &&
+				e.peer === peer &&
+				e.candidate &&
+				e.funding &&
+				lock?.has(id, e.candidate)
+			)
+				return {
+					live: true,
+					candidate: e.candidate,
+					parent: Transaction.fromHex(e.funding.terms.parent).getId(),
+					adopted: lock.adoptedUnconfirmed(id),
+					peerNextNonce: readers.conversionOfFunding(id, e.candidate)
+						?.peerNextNonce
+				};
+			if (e) return undefined;
+			const record = storage.loadFinalChannelTypeRecords(id).at(-1);
+			// It ends with the record's state: once a commitment round in the
+			// new type completed, the peer's reestablish reaches the validators
+			// unchanged (v2.4 item 5).
+			if (
+				!record ||
+				readers.typeLedgerHeight(id) !== Number(record.stateNumber)
+			)
+				return undefined;
+			const candidate = Transaction.fromHex(
+				record.funding.fundingTxHex
+			).getId();
+			const c = readers.conversionOfFunding(id, candidate);
+			return c
+				? {
+						live: false,
+						candidate,
+						parent: c.parent,
+						adopted: true,
+						peerNextNonce: c.peerNextNonce
+				  }
+				: undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * The peer's nonce entries across the mixed state (section 7): with our
+	 * record, an entry naming the parent becomes the candidate's with the
+	 * peer's N + 1 nonce from its tx_complete, which our seed holds; without
+	 * it, an entry naming the candidate becomes the parent's. Undefined when
+	 * nothing changes.
+	 */
+	private mixedNonces(
+		nonces: { fundingTxid: Buffer; nonce: Buffer }[] | undefined,
+		m: IMixedState
+	): { fundingTxid: Buffer; nonce: Buffer }[] | undefined {
+		if (!nonces?.length) return undefined;
+		const hash = (display: string): Buffer =>
+			Buffer.from(display, 'hex').reverse();
+		const names = (n: { fundingTxid: Buffer }, display: string): boolean =>
+			n.fundingTxid.equals(hash(display));
+		const [from, to] = m.adopted
+			? [m.parent, m.candidate]
+			: [m.candidate, m.parent];
+		if (
+			!nonces.some((n): boolean => names(n, from)) ||
+			nonces.some((n): boolean => names(n, to))
+		)
+			return undefined;
+		if (m.adopted && !m.peerNextNonce) return undefined;
+		return nonces.map((n): { fundingTxid: Buffer; nonce: Buffer } =>
+			names(n, from)
+				? {
+						fundingTxid: hash(to),
+						nonce: m.adopted ? Buffer.from(m.peerNextNonce!, 'hex') : n.nonce
+				  }
+				: n
+		);
+	}
+
+	/**
+	 * Our TLV 5 while a released candidate has its lock entry (#2151 Step
+	 * 5a, 4.6 and v2.1 item 4): the candidate once our `local` is written and
+	 * the peer has not locked, else the parent in place of a candidate the
+	 * branch named. Undefined leaves the branch's own. Never throws.
+	 */
+	reconnectLocked(
+		id: string,
+		peer: string,
+		current: { txid: Buffer; retransmitFlags: number } | undefined
+	): { txid: Buffer; retransmitFlags: number } | undefined {
+		const lock = this.deps.lock;
+		if (!current || !lock) return undefined;
+		try {
+			const e = this.releasedFor(id);
+			if (
+				!e ||
+				e.peer !== peer ||
+				!e.candidate ||
+				!e.funding ||
+				!lock.has(id, e.candidate)
+			)
+				return undefined;
+			const candidate = Buffer.from(e.candidate, 'hex').reverse();
+			if (lock.locked(id) === e.candidate)
+				return { txid: candidate, retransmitFlags: 0 };
+			if (current.txid.equals(candidate))
+				return {
+					txid: Transaction.fromHex(e.funding.terms.parent).getHash(),
+					retransmitFlags: 0
+				};
+			return undefined;
+		} catch {
+			return undefined;
+		}
 	}
 
 	/** The connection is established (11.2): our packet again, or tx_abort for a candidate not funded here. */
@@ -1840,6 +2264,13 @@ export class AssetConversionTransport {
 	 * every peer message before any other routing.
 	 */
 	observe(peer: string, type: number, payload: Buffer): boolean {
+		// The peer's TLV 5 naming a released candidate is its lock, taken in
+		// the routing turn as its splice_locked is (#2151 Step 5a, section 7
+		// and v2.1 item 1); the reestablish goes on.
+		if (type === M.CHANNEL_REESTABLISH) {
+			this.reestablishLock(peer, payload);
+			return false;
+		}
 		// A released channel's peer (#2151 Step 4c1, 8.2 and 10.2): consumed.
 		if (
 			type === M.TX_SIGNATURES ||
@@ -1921,7 +2352,11 @@ export class AssetConversionTransport {
 	observeAssetUpdate(peer: string, raw: Buffer): boolean {
 		const e = this.releasedOf(peer, raw);
 		if (e) {
-			this.refuseReleased(raw.subarray(0, 32).toString('hex'), e);
+			const id = raw.subarray(0, 32).toString('hex');
+			// Parked once the peer locked (#2151 Step 5a, 4.6).
+			if (e.peerLocking)
+				this.park(id, e, 0, raw, BeignetCustomSubtype.ASSET_UPDATE);
+			else this.refuseReleased(id, e);
 			return true;
 		}
 		this.observeChannel(peer, raw);
@@ -2080,15 +2515,19 @@ export class AssetConversionTransport {
 			if (w.peer === peer) this.forgetWithdrawn(key);
 		for (const [id, t] of [...this.tombstones])
 			if (t.peer === peer) this.tombstones.delete(id);
-		// A released entry's per-connection state starts again (10.2, 11.2).
+		// A released entry's per-connection state starts again (10.2, 11.2);
+		// its parked messages go, since the peer retransmits (4.6).
 		for (const e of this.released.values())
-			if (e.peer === peer)
+			if (e.peer === peer) {
 				e.refused =
 					e.echoed =
 					e.replayed =
 					e.rebroadcast =
 					e.takerReported =
 						false;
+				e.parked = undefined;
+				e.reestablished = undefined;
+			}
 		for (const [id, u] of [...this.unknownSent])
 			if (u.peer === peer) this.unknownSent.delete(id);
 		for (const [id, u] of [...this.unreadReported])
@@ -3248,6 +3687,10 @@ export class AssetConversionTransport {
 			peerNonce: hex(f.peerNonce),
 			localTxComplete: hex(f.localTxComplete),
 			peerTxComplete: hex(f.peerTxComplete),
+			// #2151 Step 5a (section 1): the plain seed's `local.signed`, and
+			// the released attempt's id once its record is closed.
+			peerCommit: hex(a.peerCommit!),
+			attempt: hex(a.attempt!),
 			terms: {
 				parent: terms.parent.toHex(),
 				parentIndex: terms.parentIndex,
