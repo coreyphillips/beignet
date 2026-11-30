@@ -2729,6 +2729,10 @@ export class ChainWatcher extends EventEmitter {
 			!splice &&
 			!asset &&
 			!!this.channelManager.hasConversionLock?.(id, watched.txid);
+		// A close can spend the candidate while our host still verifies it:
+		// the spend scan starts before any await, as a splice's does (#2151
+		// Step 5a, v2.4 item 1).
+		if (conversion && !funding) startSpendScan();
 		if ((asset || splice || conversion) && this.tipGeneration === generation) {
 			let height = funding?.height;
 			let mempoolCandidate = height === 0 || height === -1;
@@ -2779,8 +2783,12 @@ export class ChainWatcher extends EventEmitter {
 				const prove = this.backend.getAssetSpliceInclusion;
 				const fresh = (): boolean =>
 					current() && tipObservation === this.tipObservation;
-				try {
-					await this.channelManager.observeConversionFunding?.(
+				// The lock's observation, and the host's verify in it, run on the
+				// lock's per-entry chain: the watcher never waits on them, so a
+				// host that does not answer holds no check of any watch (#2151
+				// Step 5a, v2.4 item 1). Freshness is the observation's own.
+				void this.channelManager
+					.observeConversionFunding?.(
 						id,
 						watched.txid,
 						height,
@@ -2789,11 +2797,10 @@ export class ChainWatcher extends EventEmitter {
 									prove.call(this.backend, watched.txid, h)
 							: undefined,
 						fresh
-					);
-				} catch (error) {
-					if (current()) this.emitError(error as Error);
-				}
-				if (!fresh()) return;
+					)
+					?.catch((error: unknown): void => {
+						if (current()) this.emitError(error as Error);
+					});
 			} else if (splice) {
 				const prove = this.backend.getAssetSpliceInclusion;
 				if (prove) {
@@ -2870,7 +2877,7 @@ export class ChainWatcher extends EventEmitter {
 			parentAtDepth
 		);
 		this.setFinalFundingDepth(watched, funding?.height ?? 0);
-		if (!funding && !splice)
+		if (!funding && !splice && !conversion)
 			await this.checkFundingSpent(watched, generation, key);
 	}
 
