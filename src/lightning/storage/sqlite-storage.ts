@@ -2663,26 +2663,14 @@ export class SqliteStorage implements IStorageBackend {
 		const { stateNumber, digest, parent, candidate } = found;
 		return copyJson({ stateNumber, digest, parent, candidate });
 	}
-	/** Conversions whose candidate no record adopted and no end dropped. */
+	/** Conversions that are not settled and no end dropped. */
 	private pendingFinalConversions(
 		channelId: string,
 		tolerant = false
 	): IFinalConversionState[] {
 		// The row count first, so no other generation runs a query here.
-		const conversions = this.finalConversions(channelId, tolerant).filter(
-			(c) => !c.dropped
-		);
-		if (!conversions.length) return [];
-		const records = this.channelTypeState(channelId)?.records ?? [];
-		const adopted = new Set(
-			records.map((r) => {
-				const o = outpointOf(r.funding);
-				return o.txid + ':' + o.outputIndex;
-			})
-		);
-		return conversions.filter(
-			(c) =>
-				!adopted.has(c.candidate.fundingTxid + ':' + c.candidate.outputIndex)
+		return this.finalConversions(channelId, tolerant).filter(
+			(c): boolean => !c.dropped && !this.conversionSettled(channelId, c)
 		);
 	}
 
@@ -2717,10 +2705,9 @@ export class SqliteStorage implements IStorageBackend {
 			!funding
 		)
 			throw new Error(unready);
-		if (state.records.length)
-			throw new Error(
-				'Asset conversion of a channel with a recorded type change is not supported yet'
-			);
+		// A recorded channel converts again (#2151 Step 5c1, 3.1): it meets the
+		// rules below in its current type. Splices after a record stay refused,
+		// so a record's parent is always the previous record's funding.
 		const current = state.current;
 		if (
 			current.type === 'asset' &&
@@ -2772,8 +2759,12 @@ export class SqliteStorage implements IStorageBackend {
 			)
 		)
 			throw new Error('Another conversion of this channel is pending');
+		// As the writer's rule 12 (#2151 Step 5c1, v1.1 item 5): the asset
+		// terms are checked only for a plain opening turning asset, since an
+		// asset opening's terms already passed the asset opening's checks.
 		if (
 			current.type === 'plain' &&
+			!state.openingAsset &&
 			(terms.localDustLimitSatoshis !== 354 ||
 				terms.remoteDustLimitSatoshis !== 354 ||
 				limits.local.maxAcceptedHtlcs > 83 ||
@@ -2834,7 +2825,11 @@ export class SqliteStorage implements IStorageBackend {
 	 * An asset parent's member (#2151 Step 4b, W3): with a committed state,
 	 * only that state's member on the live funding under the parent's root;
 	 * with none, the adopted asset splice receipt's candidate, else nothing
-	 * (the opening's own evidence at 0).
+	 * (the opening's own evidence at 0). With an asset record current, the
+	 * receipt reader gives the record's own member, so the root and the
+	 * member come from the record's era, never from the opening's evidence
+	 * or an older asset splice receipt (#2151 Step 5c1, v1.1 item 4(2) and
+	 * v1.2 item 4).
 	 */
 	private assetParentMember(
 		channelId: string,
@@ -2871,11 +2866,22 @@ export class SqliteStorage implements IStorageBackend {
 		const opening = this.finalOpeningRecord(channelId);
 		const session = opening?.nonces.session;
 		const funding = opening && this.liveFinalFunding(channelId);
-		if (!opening || !session || !session.assetEvidence || !funding) return null;
+		// An asset record's parent needs no opening evidence (#2151 Step 5c1,
+		// v1.1 item 4(2)): on a plain opening there is none, and its root and
+		// member are the record era's.
+		const assetRecord =
+			this.channelTypeState(channelId)?.current.record?.type === 'asset';
+		if (
+			!opening ||
+			!session ||
+			(!session.assetEvidence && !assetRecord) ||
+			!funding
+		)
+			return null;
 		const { committed, adopted, member } = this.assetParentMember(
 			channelId,
 			outpointOf(funding),
-			session.assetEvidence.fundingRoot
+			session.assetEvidence?.fundingRoot
 		);
 		if (member)
 			return copyJson({
@@ -3888,6 +3894,19 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
+	/**
+	 * A settled conversion (#2151 Step 5c1, 3.3): released, not dropped, and
+	 * adopted by a record. It never blocks, withdraws, drops or replays for a
+	 * later attempt; the one predicate of the pending conversions, the drop
+	 * and the startup sweep.
+	 */
+	private conversionSettled(
+		channelId: string,
+		c: IFinalConversionState
+	): boolean {
+		return c.released && !c.dropped && this.conversionAdopted(channelId, c);
+	}
+
 	/** Append one conversion event once the scope, with it, still reads strictly. */
 	private appendCheckedConversionEvent(
 		channelId: string,
@@ -4473,12 +4492,16 @@ export class SqliteStorage implements IStorageBackend {
 	 * Drop every retained, unreleased, undropped candidate of the channel
 	 * (#2151 Step 4b): read through the device-aware journal, refused whole
 	 * when any is released, and never repeated once a drop landed. Each drop
-	 * names the withdrawing attempt (#2151 Step 4c1, section 12).
+	 * names the withdrawing attempt (#2151 Step 4c1, section 12). A settled
+	 * conversion is skipped: a record adopted it, so it is neither dropped
+	 * nor a refusal of a later attempt's withdrawal (#2151 Step 5c1, 3.3).
 	 */
 	private dropFinalConversions(channelId: string, attempt: string): void {
 		const conversions = checkedFinalConversions(
 			this.finalJournal().read<unknown>('conversion', channelId).records
-		).filter((c) => !c.dropped);
+		).filter(
+			(c): boolean => !c.dropped && !this.conversionSettled(channelId, c)
+		);
 		if (conversions.some((c) => c.released))
 			throw new Error('Released conversion exits cannot be dropped');
 		for (const c of conversions)
@@ -4510,46 +4533,53 @@ export class SqliteStorage implements IStorageBackend {
 			// Since #2151 Step 4c1 (10.1): a released candidate keeps its record
 			// open, and a conversion scope that does not read is left to the
 			// transport's first use; neither is withdrawn.
-			let released: boolean;
+			let releases: IFinalConversionState[];
 			try {
-				released = this.finalConversions(id).some(
-					(c) => c.released && !c.dropped
+				releases = this.finalConversions(id).filter(
+					(c): boolean => c.released && !c.dropped
 				);
 			} catch {
 				swept.push({ ...out, unreadable: true });
 				continue;
 			}
+			let open: IOpenConversionAttempt | null;
 			try {
-				const open = this.openConversionAttempt(id);
-				if (!open) continue;
-				const { sequence, ...record } = open;
-				out.sequence = sequence;
-				out.record = record;
-				if (released) {
-					out.released = true;
-					// An adopted release's record is closed with the adopted
-					// reason, never with RESTART, and no host is told (#2151
-					// Step 5a, 4.2). A failure leaves it to the lock's next try.
-					try {
-						if (
-							this.finalConversions(id).some(
-								(c): boolean =>
-									c.released &&
-									!c.dropped &&
-									c.funding?.attempt === record.attempt &&
-									this.conversionAdopted(id, c)
-							)
-						)
-							this.closeAdoptedConversionAttempt(id, sequence);
-					} catch {
-						// The record stays open; the transport registers it all the same.
-					}
-				} else
-					this.withdrawConversionAttempt(id, sequence, record.attempt, reason);
+				open = this.openConversionAttempt(id);
 			} catch (e) {
-				if (released) out.released = true;
+				// A record that does not read has no attempt id to match: with a
+				// release it stays open, as before.
+				if (releases.length) out.released = true;
 				else out.error = e instanceof Error ? e.message : String(e);
+				swept.push(out);
+				continue;
 			}
+			if (!open) continue;
+			const { sequence, ...record } = open;
+			out.sequence = sequence;
+			out.record = record;
+			// Only the open record's own release keeps it open (#2151 Step 5c1,
+			// 3.3): an earlier attempt's settled conversion leaves a later
+			// record to be withdrawn and its host told.
+			const own = releases.find(
+				(c): boolean => c.funding?.attempt === record.attempt
+			);
+			if (own) {
+				out.released = true;
+				// An adopted release's record is closed with the adopted
+				// reason, never with RESTART, and no host is told (#2151
+				// Step 5a, 4.2). A failure leaves it to the lock's next try.
+				try {
+					if (this.conversionSettled(id, own))
+						this.closeAdoptedConversionAttempt(id, sequence);
+				} catch {
+					// The record stays open; the transport registers it all the same.
+				}
+			} else
+				try {
+					this.withdrawConversionAttempt(id, sequence, record.attempt, reason);
+				} catch (e) {
+					out.error = e instanceof Error ? e.message : String(e);
+				}
 			swept.push(out);
 		}
 		return swept;
