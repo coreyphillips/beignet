@@ -1255,7 +1255,13 @@ export function assetParentBranch(
 	return { type: 'asset', feeratePerKw: state.feerate, ...state.members[0] };
 }
 
-/** The plain parent branch: the current plain ledger's commitments at its height, on the opening's funding. */
+/**
+ * The plain parent branch: the current plain ledger's commitments at its
+ * height, on the live funding. Since #2151 Step 5c1 (contract v1.1 item 8)
+ * it keeps only the remote entry on the selected view's funding and the
+ * exit on the live funding, so an adopted plain splice is the parent; with
+ * no splice both are the opening's, as before.
+ */
 export function plainParentBranch(
 	store: SqliteStorage,
 	id: string
@@ -1263,7 +1269,9 @@ export function plainParentBranch(
 	const opening = openingOf(store, id);
 	const c = opening.candidate;
 	const states = store.loadFinalResolutionStates(id);
-	if (!states || states.remote.length !== 1)
+	const own = states?.local.funding?.fundingTxHex;
+	const remote = states?.remote.filter((r) => r.funding?.fundingTxHex === own);
+	if (!states || !remote || remote.length !== 1)
 		throw new Error('fixture: plain ledger not at one height');
 	const recovery = (s: Resolution['local']): IPlainHolderRecovery => ({
 		point: s.point.toString('hex'),
@@ -1272,25 +1280,32 @@ export function plainParentBranch(
 		feeratePerKw: s.feeratePerKw,
 		htlcs: []
 	});
-	const [exit] = store.loadFinalFundingExits(id);
-	const tx = Transaction.fromHex(c.fundingTxHex);
+	const live = states.local.funding && store.loadFinalActiveFunding(id);
+	const funding: IFinalFundingReference = live
+		? live
+		: {
+				fundingTxHex: c.fundingTxHex,
+				fundingOutputIndex: c.fundingOutputIndex,
+				localFundingPubkey: c.localFundingPubkey,
+				remoteFundingPubkey: c.remoteFundingPubkey,
+				localFundingKeyIndex: opening.session.channelKeyIndex
+		  };
+	const tx = Transaction.fromHex(funding.fundingTxHex);
+	const exit = store
+		.loadFinalFundingExits(id)
+		.find((e) => e.fundingTxid.equals(tx.getHash()));
+	if (!exit) throw new Error('fixture: no exit on the live funding');
 	return {
 		type: 'plain',
 		channelType: c.channelType,
 		minimumDepth: c.minimumDepth,
-		funding: {
-			fundingTxHex: c.fundingTxHex,
-			fundingOutputIndex: c.fundingOutputIndex,
-			localFundingPubkey: c.localFundingPubkey,
-			remoteFundingPubkey: c.remoteFundingPubkey,
-			localFundingKeyIndex: opening.session.channelKeyIndex
-		},
+		funding,
 		fundingTxid: tx.getId(),
-		outputIndex: c.fundingOutputIndex,
+		outputIndex: funding.fundingOutputIndex,
 		localCommitment: exit.exit.toString('hex'),
-		remoteCommitment: states.remote[0].tx.toString('hex'),
+		remoteCommitment: remote[0].tx.toString('hex'),
 		localRecovery: recovery(states.local),
-		remoteRecovery: recovery(states.remote[0])
+		remoteRecovery: recovery(remote[0])
 	};
 }
 

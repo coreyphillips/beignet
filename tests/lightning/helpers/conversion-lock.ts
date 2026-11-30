@@ -28,30 +28,53 @@ import { expect } from 'chai';
 import type { BIP32Interface } from 'bip32';
 import { CONVERSION_LOCK_TEXTS } from '../../../src/lightning/channel/asset-conversion-lock';
 import type { ChannelManager } from '../../../src/lightning/channel/channel-manager';
+import { decodeChannelReestablishMessage } from '../../../src/lightning/message/channel-reestablish';
 import { encodeSpliceLockedMessage } from '../../../src/lightning/message/splice';
+import { ChannelState } from '../../../src/lightning/channel/types';
 import { finalBranchReaders } from '../../../src/lightning/storage/final-branch-readers';
-import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
+import {
+	SqliteStorage as SqliteStorageClass,
+	type SqliteStorage
+} from '../../../src/lightning/storage/sqlite-storage';
 import type { IAssetSpliceAnchor } from '../../../src/lightning/channel/asset-splice-lock';
-import type { Scratch } from './channel-type-pairs';
-import { typed, type IChannelTypeRecord } from './channel-type-record';
+import { assetSpliceUpdateHead } from '../../../src/lightning/storage/asset-update-history';
+import {
+	assetTypePair,
+	plainTypePair,
+	type Scratch
+} from './channel-type-pairs';
+import {
+	deviceAuthority,
+	openingParent,
+	typed,
+	type IChannelTypeRecord
+} from './channel-type-record';
 import { attemptEvents, conversionQuiet } from './conversion-attempts';
 import {
 	eventOf,
+	fundingPair,
+	kindsOf,
 	MessageType,
 	releaseOf,
-	warningsFrom
+	startFunding,
+	warningsFrom,
+	type IFundingRun
 } from './conversion-funding';
 import {
+	abandoned,
 	PAIR_HEIGHT,
+	STUB_COIN,
 	type ConversionHostCallName,
 	type IConversionFundingContext,
 	type IConversionHostCall,
 	type IPairOptions
 } from './conversion-managers';
+import { plainUpdates, plainWire } from './final-plain-wire';
 import { method } from './conversion-modules';
 import { conversionEvents } from './conversion-signing';
 import {
 	branchesOf,
+	exitBroadcasts,
 	HeaderChain,
 	releasedPair,
 	settleLong,
@@ -534,7 +557,12 @@ export const updatesReadyOf = (r: Pick<IExitPair, 'p'>, i: 0 | 1): boolean =>
 		}
 	).finalTransport?.updatesReady(r.p.id);
 
-/** One full adoption: both lock, the giver first, and both confirm. */
+/**
+ * One full adoption: both lock, the giver first, and both confirm. The
+ * confirmation is counted by the run's digest (#2151 Step 5c1, contract
+ * v1.1 item 8), so a later conversion of a converted channel adopts the
+ * same way.
+ */
 export async function adoptBoth(
 	r: ILockRun,
 	first: 0 | 1 = r.G
@@ -542,7 +570,10 @@ export async function adoptBoth(
 	await lockBoth(r, first);
 	for (const i of [0, 1] as const) {
 		expect(adopted(r, i), 'side ' + i + ' adopted').to.equal(true);
-		expect(confirmedRows(r, i), 'side ' + i + ' confirmed').to.have.length(1);
+		expect(
+			confirmedRows(r, i).filter((c) => c.digest === r.digest),
+			'side ' + i + ' confirmed'
+		).to.have.length(1);
 	}
 }
 
@@ -783,6 +814,628 @@ export function listingOf(
 		remoteBalanceMsat: info?.remoteBalanceMsat,
 		htlcCount: info?.htlcCount
 	};
+}
+
+// ---------------------------------------------------------------------------
+// #2151 Step 5c1: a spliced plain parent, and a converted channel that
+// converts again
+// ---------------------------------------------------------------------------
+
+/**
+ * The texts the 5c1 cases meet, exact, kept here as literals: the
+ * refusals 5c1 lifts (rule 3, the spliced parent's ledger, the adoption
+ * seed's secret bound, the pending asset splice of an asset record, the
+ * contained drop of a settled conversion) and those it keeps.
+ */
+export const LOCK_5C1_TEXTS = {
+	recorded:
+		'Asset conversion of a channel with a recorded type change is not supported yet',
+	parentDiffers:
+		"Conversion parent differs from the current ledger's commitments",
+	missingSecret:
+		'Asset conversion adoption was refused: Missing preceding revocation secret',
+	parameters:
+		'Asset conversion requires channel parameters that fit the asset type',
+	pendingSplice: 'Asset conversion requires no pending splice',
+	cannotDrop:
+		'Asset conversion withdrawal could not be recorded: Released conversion exits cannot be dropped',
+	restart: 'Asset conversion ended by a restart',
+	restore:
+		'Restore of a channel with a recorded type change is not supported yet',
+	splice:
+		'Splices of a channel with a recorded type change are not supported yet'
+} as const;
+
+/** Side i's current type: the latest record's, else the opening's. */
+export function currentTypeOf(r: Pick<IExitPair, 'p'>, i: 0 | 1): PairKind {
+	const record = recordsOf(r, i).at(-1);
+	if (record) return record.type;
+	return r.p.stores[i].loadFinalOpeningSession(r.p.id)?.assetEvidence
+		? 'asset'
+		: 'plain';
+}
+
+/** The asset root (hex) of an asset record's seed member. */
+export const recordRootOf = (rec: IChannelTypeRecord): string =>
+	(rec.seed as unknown as { members: { fundingRoot: string }[] }).members[0]
+		.fundingRoot;
+
+/**
+ * Both managers observe `txid` at `height` and take its depth, as the chain
+ * watcher reports a confirmed funding (contract section 0: a pair over
+ * existing stores confirms only the opening; v1.1 item 8: after a restart
+ * the record's funding is observed again).
+ */
+export function confirmFunding(
+	p: IConversionPair,
+	txid: string,
+	height: number
+): void {
+	for (const m of p.managers) {
+		m.observeFinalFunding(p.id, txid, height, false);
+		m.handleFundingConfirmed(p.channelId, txid as never);
+	}
+}
+
+/** Restart both sides, reconnect, and observe the latest record's funding again (v1.1 item 8). */
+export async function restartBoth(r: ILockRun): Promise<void> {
+	for (const i of [0, 1] as const) await r.p.restart(i);
+	for (const i of [0, 1] as const) {
+		r.p.managers[i].handleNewBlock(r.chain.tipHeight);
+		r.p.managers[i].restoreFinalOpeningBroadcasts();
+	}
+	confirmFunding(r.p, r.cand, r.height);
+	await settleLong(r.p);
+}
+
+export interface ISplicedPlainPair {
+	p: IConversionPair;
+	/** The adopted plain splice, the conversion's parent. */
+	child: Transaction;
+	childIndex: number;
+	/** The opening's funding txid (display order). */
+	opening: string;
+}
+
+/**
+ * A full pair over a plain channel spliced out once and adopted (contract
+ * section 0), with `pay` an add and fulfil before or after the splice: the
+ * managers are built over those stores, the splice child is confirmed on
+ * both (a pair over existing stores confirms only the opening) and both
+ * reconnect, so both are ready over the splice.
+ */
+export async function splicedPlainPair(
+	s: Scratch,
+	pay: 'none' | 'before' | 'after' = 'none'
+): Promise<ISplicedPlainPair> {
+	const pair = plainTypePair(s, 0);
+	const { id, stores, sides } = pair;
+	const round = (): void => {
+		const u = plainUpdates(stores, sides, id);
+		u.add();
+		u.fulfill();
+	};
+	if (pay === 'before') round();
+	const wire = plainWire(stores, sides, id);
+	const child = await wire.spliceOut();
+	wire.adopt(child);
+	wire.destroy();
+	if (pay === 'after') round();
+	const opening = Transaction.fromHex(
+		stores[0].loadFinalOpening(id)!.fundingTxHex
+	).getId();
+	const childIndex = stores[0].loadFinalActiveFunding(id)!.fundingOutputIndex;
+	const p = await fundingPair(s, 'plain', {
+		existing: {
+			id,
+			stores,
+			roots: sides.map((x) => x.root),
+			nodeIds: [sides[0].binding.nodeId, sides[1].binding.nodeId]
+		}
+	});
+	confirmFunding(p, child.getId(), PAIR_HEIGHT - 10);
+	await p.reconnect();
+	await settleLong(p);
+	for (const i of [0, 1] as const)
+		expect(p.ready(i), 'side ' + i + ' is ready over the splice').to.equal(
+			true
+		);
+	return { p, child, childIndex, opening };
+}
+
+/** What a later conversion's start left on each side, past the marks. */
+export interface ILaterStart {
+	run: IFundingRun;
+	kinds: [string[], string[]];
+	abandoned: [string[], string[]];
+	errors: [string[], string[]];
+}
+
+/**
+ * Side `I` starts a later conversion of the channel with stub coins tagged
+ * `salt` (v1.1 item 8: a settled conversion's coins stay reserved), and
+ * the link runs until idle.
+ */
+export async function startAgain(
+	p: IConversionPair,
+	salt: string,
+	I: 0 | 1 = 0
+): Promise<ILaterStart> {
+	STUB_COIN.salt = salt;
+	const sides = [0, 1] as const;
+	const marks = sides.map((i) => ({
+		kinds: kindsOf(p, i).length,
+		told: abandoned(p, i).length,
+		errors: p.errors[i].length
+	}));
+	const run = await startFunding(p, I);
+	await run.start.done;
+	await settleLong(p);
+	const pair = <T>(f: (i: 0 | 1) => T[]): [T[], T[]] => [f(0), f(1)];
+	return {
+		run,
+		kinds: pair((i) => kindsOf(p, i).slice(marks[i].kinds)),
+		abandoned: pair((i) => abandoned(p, i).slice(marks[i].told)),
+		errors: pair((i) => p.errors[i].slice(marks[i].errors))
+	};
+}
+
+/**
+ * The lock run of a later conversion both sides released: its branches
+ * from the giver's latest retained exits, its candidate placed on `r`'s
+ * headers above their tip (v1.1 item 8), its kind the parent's type.
+ */
+export function laterRun(r: ILockRun, kind: PairKind): ILockRun {
+	const p = r.p;
+	const G = giverSide(p);
+	const K = (1 - G) as 0 | 1;
+	const b = branchesOf(p.stores[G], p.id);
+	const depth = lockDepthOf(p.stores[G], p.id);
+	const height = r.chain.tipHeight + 1;
+	r.chain.include(b.cand, height, height + depth - 1);
+	const digest = String(
+		eventOf(p.stores[G], p.id, 'conversion-released')!.digest
+	);
+	return { p, kind, G, K, ...b, chain: r.chain, height, depth, digest };
+}
+
+/**
+ * A later conversion of a converted channel, started by side 0 and
+ * released on both sides, asserted so; its lock run follows `laterRun`.
+ */
+export async function convertAgain(
+	r: ILockRun,
+	salt: string
+): Promise<{ r2: ILockRun; started: ILaterStart }> {
+	const parent = currentTypeOf(r, r.G);
+	const started = await startAgain(r.p, salt);
+	expect(
+		started.run.start.error,
+		'side 0 starts the later conversion with no refusal'
+	).to.equal(undefined);
+	for (const i of [0, 1] as const) {
+		expect(
+			started.abandoned[i],
+			'side ' + i + "'s host is told no abandon"
+		).to.deep.equal([]);
+		expect(
+			started.kinds[i],
+			'side ' + i + ' releases the later conversion'
+		).to.include('conversion-released');
+	}
+	return { r2: laterRun(r, parent), started };
+}
+
+/** Side i's next local HTLC id in the plain ledger (the id its next add takes). */
+function plainNextLocalId(store: SqliteStorage, id: string): bigint {
+	const view = (
+		store as unknown as {
+			finalUpdateView(id: string): { views: { s: { nextLocalId: string } }[] };
+		}
+	).finalUpdateView(id);
+	return BigInt(view.views[0].s.nextLocalId);
+}
+
+/** A refusal's text from a manager call's result, or undefined when it went. */
+async function refusalOf(call: () => unknown): Promise<string | undefined> {
+	try {
+		const out = (await call()) as { ok?: boolean; error?: string } | undefined;
+		return out && out.ok === false ? out.error ?? 'refused' : undefined;
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+}
+
+/**
+ * Side `from` pays 1,000 sat in the channel's current type and the peer
+ * fulfils it, so the channel ends with no HTLC: a plain add and fulfil, or
+ * an asset round with one add and one with its fulfil. Each step's refusal
+ * is returned, or undefined when it went.
+ */
+export async function payAndSettle(
+	r: Pick<IExitPair, 'p'>,
+	from: 0 | 1,
+	tag: string
+): Promise<{ add?: string; fulfil?: string }> {
+	const p = r.p;
+	const to = (1 - from) as 0 | 1;
+	const pm = paymentOf(tag);
+	if (currentTypeOf(r, from) === 'plain') {
+		const htlc = plainNextLocalId(p.stores[from], p.id);
+		const add = await refusalOf(() =>
+			p.managers[from].addHtlc(
+				p.channelId,
+				1_000_000n,
+				pm.hash,
+				PAIR_HEIGHT + 200,
+				Buffer.alloc(1366)
+			)
+		);
+		await settleLong(p);
+		if (add !== undefined) return { add };
+		const fulfil = await refusalOf(() =>
+			p.managers[to].fulfillHtlc(p.channelId, htlc, pm.preimage)
+		);
+		await settleLong(p);
+		return { fulfil };
+	}
+	const htlc = assetSpliceUpdateHead(p.stores[from], p.id).nextLocalId;
+	const add = await refusalOf(() =>
+		p.managers[from].startAssetSpliceUpdate(p.channelId, [
+			{
+				kind: 'add',
+				htlc: {
+					id: htlc,
+					offeredBy: 'local',
+					amountMsat: 1_000_000n,
+					paymentHash: pm.hash,
+					cltvExpiry: PAIR_HEIGHT + 200,
+					allocations: []
+				}
+			}
+		] as never)
+	);
+	await settleLong(p);
+	if (add !== undefined) return { add };
+	const fulfil = await refusalOf(() =>
+		p.managers[to].startAssetSpliceUpdate(p.channelId, [
+			{ kind: 'fulfill', offeredBy: 'peer', id: htlc, preimage: pm.preimage }
+		] as never)
+	);
+	await settleLong(p);
+	return { fulfil };
+}
+
+/**
+ * Side `from` pays and the peer fulfils (`payAndSettle`), asserted: both
+ * steps go, the payer's balance falls by the payment and neither side
+ * lists an HTLC after.
+ */
+export async function expectPayment(
+	r: Pick<IExitPair, 'p'>,
+	from: 0 | 1,
+	tag: string
+): Promise<void> {
+	const before = BigInt(String(listingOf(r, from).localBalanceMsat));
+	const out = await payAndSettle(r, from, tag);
+	expect(
+		out,
+		'side ' +
+			from +
+			' pays in the ' +
+			currentTypeOf(r, from) +
+			' type (' +
+			tag +
+			')'
+	).to.deep.equal({ fulfil: undefined });
+	expect(
+		BigInt(String(listingOf(r, from).localBalanceMsat)),
+		'side ' + from + "'s balance falls by the payment (" + tag + ')'
+	).to.equal(before - 1_000_000n);
+	for (const i of [0, 1] as const)
+		expect(
+			listingOf(r, i).htlcCount,
+			'side ' + i + ' lists no HTLC after the payment (' + tag + ')'
+		).to.equal(0);
+}
+
+/** A gate `updateFinalDepth` drives. */
+export type DepthGate =
+	| 'fundingDepth'
+	| 'assetSpliceSpendable'
+	| 'assetFundingSpendable';
+const DEPTH_GATES: readonly DepthGate[] = [
+	'fundingDepth',
+	'assetSpliceSpendable',
+	'assetFundingSpendable'
+];
+
+/**
+ * The gates side i's `updateFinalDepth` drives for the channel in one call,
+ * in order, with their values (#2151 Step 5c1, v1.2 item 1(b)). The plain
+ * gate is called only on a change, so a read of the plain depth with no
+ * call is listed as `fundingDepth` with the depth it kept.
+ */
+export function depthGates(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): [DepthGate, boolean][] {
+	const m = r.p.managers[i] as unknown as {
+		finalTransport: Record<string, (...a: unknown[]) => unknown>;
+		updateFinalDepth(id: string): void;
+	};
+	const t = m.finalTransport;
+	const id = r.p.id;
+	const out: [DepthGate, boolean][] = [];
+	let read = false;
+	// A gate's own reads of the plain depth are not the manager's.
+	let inGate = 0;
+	const names = [...DEPTH_GATES, 'hasDepth'];
+	const own = names.filter((n) => Object.prototype.hasOwnProperty.call(t, n));
+	const originals = new Map(names.map((n) => [n, t[n]]));
+	for (const n of DEPTH_GATES)
+		t[n] = function (this: unknown, ...a: unknown[]): unknown {
+			if (a[0] === id && !inGate) out.push([n, a[1] as boolean]);
+			inGate++;
+			try {
+				return originals.get(n)!.apply(this, a);
+			} finally {
+				inGate--;
+			}
+		};
+	t.hasDepth = function (this: unknown, ...a: unknown[]): unknown {
+		if (a[0] === id && !inGate) read = true;
+		return originals.get('hasDepth')!.apply(this, a);
+	};
+	try {
+		m.updateFinalDepth(id);
+	} finally {
+		for (const n of names)
+			if (own.includes(n)) t[n] = originals.get(n)!;
+			else delete t[n];
+	}
+	if (read && !out.some(([n]) => n === 'fundingDepth'))
+		out.push(['fundingDepth', t.hasDepth(id) as boolean]);
+	return out;
+}
+
+interface IDepthMaps {
+	finalDepthByChannel: Map<string, Set<string>>;
+	finalObservedFunding: Map<string, Map<string, unknown>>;
+	finalObservedClose: Map<string, unknown>;
+}
+const depthMaps = (r: Pick<IExitPair, 'p'>, i: 0 | 1): IDepthMaps =>
+	r.p.managers[i] as unknown as IDepthMaps;
+
+/**
+ * Side i's view of funding `txid`, set directly: at its watch's depth, or
+ * off, neither at depth nor observed (v1.3 item 2: an observed height
+ * alone keeps a confirmed conversion's funding at depth).
+ */
+export function setFundingDepth(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1,
+	txid: string,
+	atDepth: boolean
+): void {
+	const m = depthMaps(r, i);
+	let set = m.finalDepthByChannel.get(r.p.id);
+	if (!set) m.finalDepthByChannel.set(r.p.id, (set = new Set()));
+	if (atDepth) set.add(txid);
+	else {
+		set.delete(txid);
+		m.finalObservedFunding.get(r.p.id)?.delete(txid);
+	}
+}
+
+/** A confirmed close on side i spending `outpoint` (`txid:index`), as a watch records one. */
+export function plantClose(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1,
+	outpoint: string
+): void {
+	depthMaps(r, i).finalObservedClose.set(r.p.id, {
+		txid: createHash('sha256').update('5c1 close').digest('hex'),
+		state: ChannelState.FORCE_CLOSED,
+		height: 10,
+		spends: [outpoint]
+	});
+}
+
+/** Side i's close of the channel is still recorded. */
+export const closeKept = (r: Pick<IExitPair, 'p'>, i: 0 | 1): boolean =>
+	depthMaps(r, i).finalObservedClose.has(r.p.id);
+
+/**
+ * The txid (display order) each side's next reestablish names in TLV 5,
+ * or 'none', after a disconnect and a reconnect.
+ */
+export async function tlv5Names(r: ILockRun): Promise<[string, string]> {
+	r.p.disconnect();
+	await r.p.settle();
+	const mark = r.p.link.sent.length;
+	await r.p.reconnect();
+	await settleLong(r.p);
+	return [0, 1].map((i) => {
+		const m = r.p.link.sent
+			.slice(mark)
+			.find((w) => w.from === i && w.type === MessageType.CHANNEL_REESTABLISH);
+		if (!m) return 'none';
+		const txid = decodeChannelReestablishMessage(m.payload, {
+			finalTaproot: true
+		}).myCurrentFundingLocked?.txid;
+		return txid ? Buffer.from(txid).reverse().toString('hex') : 'none';
+	}) as [string, string];
+}
+
+/** A splice_locked from side i. */
+export const lockFrom =
+	(i: 0 | 1) =>
+	(m: IWireMessage): boolean =>
+		m.from === i && m.type === MessageType.SPLICE_LOCKED;
+
+/** Nothing failed on side i since the marks: no warning, no unknown-funding error, no exit. */
+export function quietReestablish(
+	r: ILockRun,
+	i: 0 | 1,
+	marks: { sent: number; broadcasts: number; errors: number }
+): void {
+	expect(warnings(r, i, marks.sent), 'no warning at ' + i).to.deep.equal([]);
+	expect(
+		r.p.errors[i]
+			.slice(marks.errors)
+			.filter((e) => e.includes(LOCK_BASE_TEXTS.unknownLocked)),
+		'no unknown funding at ' + i
+	).to.deep.equal([]);
+	expect(
+		exitBroadcasts(r, i, marks.broadcasts),
+		'no exit at ' + i
+	).to.deep.equal([]);
+}
+
+/** Side i's marks for `quietReestablish`. */
+export const marksOf = (
+	r: ILockRun,
+	i: 0 | 1
+): { sent: number; broadcasts: number; errors: number } => ({
+	sent: r.p.link.sent.length,
+	broadcasts: r.p.broadcasts[i].length,
+	errors: r.p.errors[i].length
+});
+
+/**
+ * A released pair over an adopted era 0 asset splice (the 5b
+ * `splicedAsset` fixture, shared since 5c1): an asset channel that spliced
+ * once and adopted it, then a lock run of its conversion to plain, not
+ * yet locked. Its parent is the asset splice. Also returned: the opening's
+ * own evidence root and the adopted splice receipt's root, read before the
+ * conversion (v1.2 item 4).
+ */
+export async function splicedAssetRun(
+	s: Scratch
+): Promise<{ r: ILockRun; openingRoot: string; receiptRoot: string }> {
+	const spliced = await assetTypePair(s, 0);
+	await spliced.p.start();
+	await spliced.p.drain();
+	await spliced.p.adopt();
+	const store = spliced.devices[0].store;
+	const openingRoot = String(
+		store.loadFinalOpeningSession(spliced.id)?.assetEvidence?.fundingRoot
+	);
+	const receiptRoot = String(
+		store.loadAdoptedAssetSpliceReceipt(spliced.id)?.candidate.fundingRoot
+	);
+	const r = await lockRun(s, 'asset', {
+		existing: {
+			id: spliced.id,
+			stores: spliced.devices.map((d) => d.store),
+			roots: spliced.devices.map((d) => d.root),
+			nodeIds: [spliced.bindings[0].nodeId, spliced.bindings[1].nodeId]
+		}
+	});
+	const opening = openingParent(r.p.stores[0], r.p.id).tx.getId();
+	expect(r.parent, 'the parent is the asset splice').to.not.equal(opening);
+	return { r, openingRoot, receiptRoot };
+}
+
+/** The storage reader's refusal of a conversion of the channel on `store`, or undefined when it passes. */
+export function assetParentError(
+	store: SqliteStorage,
+	id: string
+): string | undefined {
+	const readers = finalBranchReaders(store);
+	expect(readers, 'storage readers').to.not.equal(undefined);
+	try {
+		readers!.assetConversionParent(id);
+		return undefined;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+}
+
+/**
+ * Every asset root (hex) in the arguments of `calls`: the values of keys
+ * that name a root, as Buffers or hex strings, sorted and unique (v1.1
+ * item 4, v1.2 item 4: the roots the host is given).
+ */
+export function hostRoots(calls: readonly IConversionHostCall[]): string[] {
+	const out = new Set<string>();
+	const walk = (v: unknown, key: string, seen: Set<unknown>): void => {
+		if (Buffer.isBuffer(v) || v instanceof Uint8Array) {
+			if (/root/i.test(key)) out.add(Buffer.from(v).toString('hex'));
+			return;
+		}
+		if (typeof v === 'string') {
+			if (/root/i.test(key) && /^[0-9a-f]{64}$/.test(v)) out.add(v);
+			return;
+		}
+		if (!v || typeof v !== 'object' || seen.has(v)) return;
+		seen.add(v);
+		for (const [k, x] of Object.entries(v)) walk(x, k, seen);
+	};
+	for (const c of calls) walk(c.args, '', new Set());
+	return [...out].sort();
+}
+
+/** The parent root (hex) the host's `bitcoin` argument names in a describe or prepare call, or 'none'. */
+export function parentRootOf(call: IConversionHostCall): string {
+	const bitcoin = call.args[2] as { parent?: { root?: Buffer } } | undefined;
+	return bitcoin?.parent?.root
+		? Buffer.from(bitcoin.parent.root).toString('hex')
+		: 'none';
+}
+
+/** The restore check of a channel on `store` (SS refuseRecordedRepair): 'ok' or 'throws: <text>'. */
+export function restoreRefusal(store: SqliteStorage, id: string): string {
+	const keyed = store as unknown as {
+		db: unknown;
+		encryptionKey?: Buffer;
+		walletIdentity?: string;
+	};
+	return outcome(() =>
+		(
+			SqliteStorageClass as unknown as {
+				refuseRecordedRepair(...a: unknown[]): void;
+			}
+		).refuseRecordedRepair(
+			keyed.db,
+			deviceAuthority(store),
+			id,
+			keyed.encryptionKey,
+			keyed.walletIdentity
+		)
+	);
+}
+
+/**
+ * v1.2 item 1(b): in a later conversion's window (released, not locked),
+ * side G's depth follows record 1, the parent, by record 1's gate: record
+ * 1 off (neither at depth nor observed) gives the gate false, at depth
+ * true. The opening and the candidate are off throughout, so neither can
+ * decide. Record 1's view is put back after.
+ */
+export function expectParentGate(
+	r: ILockRun,
+	r2: ILockRun,
+	gate: DepthGate,
+	label: string
+): void {
+	const G = r2.G;
+	const record1 = r.cand;
+	setFundingDepth(r2, G, r2.p.fundingTxid, false);
+	setFundingDepth(r2, G, r2.cand, false);
+	setFundingDepth(r2, G, record1, false);
+	expect(
+		depthGates(r2, G),
+		label + ": G's depth with record 1 off depth, by record 1's gate"
+	).to.deep.equal([[gate, false]]);
+	setFundingDepth(r2, G, record1, true);
+	expect(
+		depthGates(r2, G),
+		label + ": G's depth with record 1 at depth, by record 1's gate"
+	).to.deep.equal([[gate, true]]);
+	setFundingDepth(r2, G, r2.p.fundingTxid, true);
+	r2.p.managers[G].observeFinalFunding(r2.p.id, record1, r.height, false);
 }
 
 export { PAIR_HEIGHT, settleLong };

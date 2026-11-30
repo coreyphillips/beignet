@@ -26,18 +26,9 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
-import {
-	ChainWatcher,
-	computeScriptHash
-} from '../../src/lightning/chain/chain-watcher';
-import {
-	finalChannelOutputClaims,
-	type IFinalOutputClaim
-} from '../../src/lightning/chain/final-output-claims';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
 import { ChannelState } from '../../src/lightning/channel/types';
 import { FinalDeviceJournal } from '../../src/lightning/storage/final-device-journal';
-import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import {
 	assetTypePair,
 	plainTypePair,
@@ -62,16 +53,20 @@ import {
 } from './helpers/conversion-managers';
 import {
 	candidateTx,
+	captureWatches,
 	closeOf,
+	dispatcher,
 	exitOn,
 	forceExit,
 	listedState,
 	observedBranch,
 	SCRIPT,
+	spendWatch,
 	storedExitBytes,
-	TwoExitBackend,
+	watchOf,
 	writeStoredExitBytes,
-	type IExitPair
+	type IExitPair,
+	type IWatchArgs
 } from './helpers/conversion-two-exits';
 import { plainWire } from './helpers/final-plain-wire';
 import {
@@ -85,6 +80,7 @@ import {
 	outcome,
 	PAIRS,
 	settleLong,
+	splicedAssetRun,
 	typeInputOf,
 	type ILockRun
 } from './helpers/conversion-lock';
@@ -100,174 +96,6 @@ const outpointOf = (
 	txid: tx.getId(),
 	outputIndex
 });
-
-// ---------------------------------------------------------------------------
-// Watches and a chain watcher over a manager
-// ---------------------------------------------------------------------------
-
-interface IWatchArgs {
-	txid: string;
-	index: number;
-	depth: number;
-	script: Buffer;
-	value: number;
-	splice?: boolean;
-}
-
-/** The final watches manager `m` arms for channel `id` from now on, with every argument. */
-function captureWatches(m: ChannelManager, id: string): IWatchArgs[] {
-	const out: IWatchArgs[] = [];
-	m.on(
-		'watch:final-opening',
-		(
-			cid: Buffer,
-			txid: string,
-			index: number,
-			depth: number,
-			script: Buffer,
-			value: number,
-			splice?: boolean
-		) => {
-			if (cid.toString('hex') === id)
-				out.push({
-					txid,
-					index,
-					depth,
-					script: Buffer.from(script),
-					value,
-					...(splice !== undefined && { splice })
-				});
-		}
-	);
-	return out;
-}
-
-type ClaimBuilder = (
-	id: Buffer,
-	parent: bitcoin.Transaction,
-	destination: Buffer,
-	rate: number,
-	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
-) => IFinalOutputClaim[];
-
-/** The claim dispatcher of a wallet, as the node's chain watcher is given it. */
-const dispatcher =
-	(
-		storage: SqliteStorage,
-		root: import('bip32').BIP32Interface
-	): ClaimBuilder =>
-	(id, parent, destination, rate, trimmed): IFinalOutputClaim[] =>
-		finalChannelOutputClaims(
-			{ storage, root },
-			id,
-			parent,
-			destination,
-			rate,
-			undefined,
-			trimmed,
-			(cid) => storage.loadFinalChannelKind(cid)
-		);
-
-interface ISpendWatch {
-	/** handleFundingSpent's spending txids for the channel. */
-	handled: string[];
-	/** funding:spent's spending txids. */
-	spent: string[];
-	/** Each claim build: the commitment and the claims. */
-	built: { parent: string; claims: IFinalOutputClaim[] }[];
-	block(height: number): Promise<void>;
-	stop(): void;
-}
-
-/**
- * A chain watcher on a mock backend over manager `m`, watching one funding
- * output with `history` on its script and no coin left, so a spend scan
- * runs; `build` answers the claims (none by default).
- */
-async function spendWatch(
-	m: ChannelManager,
-	channelId: Buffer,
-	watch: IWatchArgs,
-	txs: bitcoin.Transaction[],
-	history: { txid: string; height: number }[],
-	tip: number,
-	build: ClaimBuilder = (): IFinalOutputClaim[] => []
-): Promise<ISpendWatch> {
-	const out: ISpendWatch = {
-		handled: [],
-		spent: [],
-		built: [],
-		block: async () => undefined,
-		stop: () => undefined
-	};
-	const backend = new TwoExitBackend();
-	for (const tx of txs) backend.setTransaction(tx);
-	backend.setHistory(computeScriptHash(watch.script), history);
-	const handle = m.handleFundingSpent;
-	m.handleFundingSpent = function (
-		this: ChannelManager,
-		...a: Parameters<ChannelManager['handleFundingSpent']>
-	): ReturnType<ChannelManager['handleFundingSpent']> {
-		if (a[0].equals(channelId)) out.handled.push(a[1].getId());
-		return handle.apply(this, a);
-	};
-	const watcher = new ChainWatcher({
-		backend,
-		channelManager: m,
-		missingDebounceMs: 0,
-		finalOutputClaims: ((...a: Parameters<ClaimBuilder>) => {
-			const claims = build(...a);
-			out.built.push({ parent: a[1].getId(), claims });
-			return claims;
-		}) as ClaimBuilder
-	} as never);
-	watcher.on('error', (): undefined => undefined);
-	watcher.on('funding:spent', (cid: Buffer, tx: bitcoin.Transaction) => {
-		if (cid.equals(channelId)) out.spent.push(tx.getId());
-	});
-	await watcher.start();
-	const tick = async (): Promise<void> => {
-		for (let n = 0; n < 60; n++)
-			await new Promise((done) => setImmediate(done));
-	};
-	backend.newBlock(tip);
-	await watcher.watchFinalFundingOutput(
-		channelId,
-		watch.txid,
-		watch.index,
-		watch.depth,
-		watch.script,
-		watch.value,
-		watch.splice
-	);
-	await tick();
-	out.block = async (height: number): Promise<void> => {
-		backend.newBlock(height);
-		await tick();
-	};
-	out.stop = (): void => {
-		watcher.stop();
-		m.handleFundingSpent = handle;
-	};
-	return out;
-}
-
-/** The watch arguments of a funding output, at `depth`. */
-function watchOf(
-	tx: bitcoin.Transaction,
-	index: number,
-	depth: number,
-	splice?: boolean
-): IWatchArgs {
-	return {
-		txid: tx.getId(),
-		index,
-		depth,
-		script: Buffer.from(tx.outs[index].script),
-		value: tx.outs[index].value,
-		...(splice !== undefined && { splice })
-	};
-}
 
 /** The parent's funding transaction of a released pair, from its retained exits. */
 function parentTx(x: IExitPair, i: 0 | 1): bitcoin.Transaction {
@@ -365,20 +193,7 @@ async function splicedAsset(
 	s: ReturnType<typeof scratch>,
 	beforeAdoption?: (r: ILockRun) => void
 ): Promise<ILockRun> {
-	const spliced = await assetTypePair(s, 0);
-	await spliced.p.start();
-	await spliced.p.drain();
-	await spliced.p.adopt();
-	const r = await lockRun(s, 'asset', {
-		existing: {
-			id: spliced.id,
-			stores: spliced.devices.map((d) => d.store),
-			roots: spliced.devices.map((d) => d.root),
-			nodeIds: [spliced.bindings[0].nodeId, spliced.bindings[1].nodeId]
-		}
-	});
-	const opening = openingParent(r.p.stores[0], r.p.id).tx.getId();
-	expect(r.parent, 'the parent is the asset splice').to.not.equal(opening);
+	const { r } = await splicedAssetRun(s);
 	beforeAdoption?.(r);
 	await adoptBoth(r);
 	return r;

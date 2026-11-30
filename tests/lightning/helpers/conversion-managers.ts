@@ -2395,14 +2395,21 @@ function stubCoin(tag: string): Transaction {
 	tx.addOutput(stubCoinScript(), Number(STUB_SELLER_COIN_SATS));
 	return tx;
 }
+/**
+ * The stub coins' tag suffix (#2151 Step 5c1, contract v1.1 item 8). A
+ * settled conversion's reservation stays held, so a later conversion of the
+ * same channel needs coins of its own: a test sets a new salt before each
+ * later conversion and clears it after the test.
+ */
+export const STUB_COIN = { salt: '' };
 /** The giver's wallet coin (named for the 3b seller, who is the giver). */
 export function stubSellerCoin(): Transaction {
-	return stubCoin('coin input');
+	return stubCoin('coin input' + STUB_COIN.salt);
 }
 export const stubGiverCoin = stubSellerCoin;
 /** The taker's wallet coin of `stubTwoCoinDescription`. */
 export function stubTakerCoin(): Transaction {
-	return stubCoin('taker coin input');
+	return stubCoin('taker coin input' + STUB_COIN.salt);
 }
 /** `<txid>:<vout>` of a coin's output 0, as the wallet names outpoints. */
 export const coinOutpoint = (coin: Transaction): string => coin.getId() + ':0';

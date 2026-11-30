@@ -8,78 +8,26 @@
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
-import { decodeChannelReestablishMessage } from '../../src/lightning/message/channel-reestablish';
 import { scratch } from './helpers/channel-type-pairs';
 import { MessageType } from './helpers/conversion-funding';
-import { never, type IWireMessage } from './helpers/conversion-managers';
-import { exitBroadcasts } from './helpers/conversion-two-exits';
+import { never } from './helpers/conversion-managers';
 import {
 	adopted,
 	confirmedRows,
 	deferred,
 	DIRECTION,
-	LOCK_BASE_TEXTS,
+	lockFrom,
 	lockKinds,
 	lockRun,
 	lockSide,
 	lockedSent,
+	marksOf,
 	PAIRS,
+	quietReestablish,
 	settleLong,
 	spliceLockedFor,
-	warnings,
-	type ILockRun
+	tlv5Names as tlv5
 } from './helpers/conversion-lock';
-
-const lockFrom =
-	(i: 0 | 1) =>
-	(m: IWireMessage): boolean =>
-		m.from === i && m.type === MessageType.SPLICE_LOCKED;
-
-/** The txid (display order) side i's next reestablish names in TLV 5, or 'none'. */
-async function tlv5(r: ILockRun): Promise<[string, string]> {
-	r.p.disconnect();
-	await r.p.settle();
-	const mark = r.p.link.sent.length;
-	await r.p.reconnect();
-	await settleLong(r.p);
-	return [0, 1].map((i) => {
-		const m = r.p.link.sent
-			.slice(mark)
-			.find((w) => w.from === i && w.type === MessageType.CHANNEL_REESTABLISH);
-		if (!m) return 'none';
-		const txid = decodeChannelReestablishMessage(m.payload, {
-			finalTaproot: true
-		}).myCurrentFundingLocked?.txid;
-		return txid ? Buffer.from(txid).reverse().toString('hex') : 'none';
-	}) as [string, string];
-}
-
-/** Nothing failed on side i since the marks: no warning, no unknown-funding error, no exit. */
-function quietReestablish(
-	r: ILockRun,
-	i: 0 | 1,
-	marks: { sent: number; broadcasts: number; errors: number }
-): void {
-	expect(warnings(r, i, marks.sent), 'no warning at ' + i).to.deep.equal([]);
-	expect(
-		r.p.errors[i]
-			.slice(marks.errors)
-			.filter((e) => e.includes(LOCK_BASE_TEXTS.unknownLocked)),
-		'no unknown funding at ' + i
-	).to.deep.equal([]);
-	expect(
-		exitBroadcasts(r, i, marks.broadcasts),
-		'no exit at ' + i
-	).to.deep.equal([]);
-}
-const marksOf = (
-	r: ILockRun,
-	i: 0 | 1
-): { sent: number; broadcasts: number; errors: number } => ({
-	sent: r.p.link.sent.length,
-	broadcasts: r.p.broadcasts[i].length,
-	errors: r.p.errors[i].length
-});
 
 describe('Asset conversion lock reestablish (#2151 Step 5a, section 7)', function () {
 	this.timeout(180000);

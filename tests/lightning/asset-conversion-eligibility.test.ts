@@ -19,6 +19,7 @@ import {
 	conversionExits,
 	openingParent,
 	retainBoth,
+	toAsset,
 	toPlain
 } from './helpers/channel-type-record';
 import {
@@ -189,12 +190,22 @@ describe('Asset conversion preconditions (#2151 step 3a, test 4, section 4)', fu
 		}
 	};
 
-	it('refuses a channel with a type record (rule 3)', async () => {
+	// #2151 Step 5c1 (section 3.1, v1.1 item 5): rule 3 is lifted, so a
+	// recorded channel goes on to the next rules, and the parameter rule
+	// applies only to a plain opening. Both 2a records pass the reader.
+	it('passes a channel with a type record to the rules after the old rule 3: an asset opening recorded to plain and a plain opening recorded to asset both pass the storage reader (rule 3 lifted)', async () => {
 		const t = await toPlain(s, 0);
-		for (const store of t.stores())
-			expect(parentError(store, t.id)).to.equal(
-				'Asset conversion of a channel with a recorded type change is not supported yet'
-			);
+		for (const [i, store] of t.stores().entries())
+			expect(
+				parentError(store, t.id),
+				'side ' + i + ', an asset opening recorded to plain'
+			).to.equal(undefined);
+		const a = toAsset(s, 0);
+		for (const [i, d] of a.devices.entries())
+			expect(
+				parentError(d.store, a.id),
+				'side ' + i + ', a plain opening recorded to asset'
+			).to.equal(undefined);
 	});
 
 	it('refuses a generation 5 wallet and an unknown channel in the storage reader (rules 1 and 2)', async () => {
