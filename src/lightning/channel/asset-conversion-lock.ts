@@ -39,7 +39,8 @@ export const CONVERSION_LOCK_TEXTS = {
 	invalidJournal: 'Invalid asset conversion lock journal',
 	expired: 'Asset conversion chain observation expired',
 	noHost: 'Asset conversion host is unavailable',
-	noRoot: 'Channel type record requires the wallet root'
+	noRoot: 'Channel type record requires the wallet root',
+	notAdoptedAttempt: 'Asset conversion attempt record is not the adopted one'
 } as const;
 const T = CONVERSION_LOCK_TEXTS;
 
@@ -475,9 +476,12 @@ export class ConversionLockCoordinator {
 	): void {
 		const readers = this.readers();
 		if (readers.conversionAttemptOpen(e.id)) {
-			const open = readers.openConversionAttempt(e.id);
 			try {
-				if (open) readers.closeAdoptedConversionAttempt(e.id, open.sequence);
+				// An odd count whose open record does not read is reported with
+				// the close's refusal, not left silent (v2.4 item 7).
+				const open = readers.openConversionAttempt(e.id);
+				if (!open) throw new Error(T.notAdoptedAttempt);
+				readers.closeAdoptedConversionAttempt(e.id, open.sequence);
 			} catch (error) {
 				this.reportOnce(e.id, message(error));
 				return;

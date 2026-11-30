@@ -574,11 +574,13 @@ export function checkedFinalConversions(
 			const c = retained(event.digest);
 			if (!c.released || c.dropped || c.confirmed || !c.funding) invalid();
 			const lock = checkedLockEvent(event.event, c);
+			// A `local` carries its block height, which the writer always
+			// writes; no other event has one (#2151 Step 5a, v2.4 item 7).
 			if (
-				event.blockHeight !== undefined &&
-				(lock.kind !== 'local' ||
-					!Number.isSafeInteger(event.blockHeight) ||
-					event.blockHeight < 1)
+				lock.kind === 'local'
+					? !Number.isSafeInteger(event.blockHeight) ||
+					  (event.blockHeight as number) < 1
+					: event.blockHeight !== undefined
 			)
 				invalid();
 			c.locks.push(lock);
