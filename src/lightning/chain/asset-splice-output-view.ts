@@ -572,7 +572,7 @@ function branchPayoutViews(
 	// is matched here by its commitments, with the authority at the
 	// receipt's state, live and as a past era.
 	for (const e of publishableAssetSpliceEvidence(
-		storage.loadAssetEraRows<AssetSpliceExitEvent>(id, record.funding),
+		storage.loadAssetEraRows(id, record.funding),
 		id
 	)) {
 		const b = e.candidate;

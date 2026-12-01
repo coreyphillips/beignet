@@ -9,6 +9,7 @@ import {
 	assetUpdateFundingMembers,
 	publishableAssetSpliceEvidence,
 	type AssetSpliceExitEvent,
+	type IAssetSpliceExitBranch,
 	type IAssetSpliceExitProofs
 } from './asset-splice-exit-proofs';
 import {
@@ -17,7 +18,7 @@ import {
 	checkedWalletInputs,
 	assetWalletFundingInfo,
 	requireAssetWalletParent,
-	type AssetSpliceLockJournalEvent,
+	type AssetEraRow,
 	type AssetWalletJournalEvent,
 	type AssetWalletInputEvent
 } from './asset-splice-wallet-inputs';
@@ -641,15 +642,6 @@ function eraSpliceAttempts(
 	});
 }
 
-/** A row of the `asset-splice` scope that the asset era rule places. */
-type AssetEraRow =
-	| {
-			kind: 'peer-splice';
-			parent: { fundingTxHex: string; fundingOutputIndex: number };
-	  }
-	| AssetSpliceExitEvent
-	| AssetSpliceLockJournalEvent;
-
 /**
  * The rows of one asset era (#2151 Step 5c2b1, section 2), the one era
  * rule every reader of the `asset-splice` scope applies, as
@@ -914,11 +906,11 @@ export class SqliteStorage implements IStorageBackend {
 	 * the scope read behind the asset splice wallet only. Empty on another
 	 * wallet.
 	 */
-	loadAssetEraRows<T extends { kind: string }>(
+	loadAssetEraRows(
 		channelId: string,
 		root: { fundingTxHex: string; fundingOutputIndex: number }
-	): T[] {
-		return assetEraRows(this.assetSpliceScope<T>(channelId), root);
+	): AssetEraRow[] {
+		return assetEraRows(this.assetSpliceScope<AssetEraRow>(channelId), root);
 	}
 
 	/**
@@ -988,8 +980,8 @@ export class SqliteStorage implements IStorageBackend {
 			// splice is imported. That stand-in names the member as both parent
 			// and candidate, which no real receipt does, so it adopts nothing.
 			const member = copyJson((typeRecord.seed as IFinalAssetSeed).members[0]);
-			const rows = this.loadAssetEraRows<AssetWalletJournalEvent>(
-				channelId,
+			const rows = assetEraRows(
+				this.assetSpliceScope<AssetWalletJournalEvent>(channelId),
 				typeRecord.funding
 			);
 			const info = assetEraFundingInfo(rows, channelId, typeRecord.funding);
@@ -1002,10 +994,9 @@ export class SqliteStorage implements IStorageBackend {
 						.reverse()
 						.flatMap((s) => s.members),
 					member,
-					...assetEraReceipts(rows, channelId).flatMap((e) => [
-						e.parent,
-						e.candidate
-					])
+					...assetEraReceipts(rows, channelId).flatMap(
+						(e): IAssetSpliceExitBranch[] => [e.parent, e.candidate]
+					)
 				].find(
 					(b) =>
 						Transaction.fromHex(b.localCommitment).getId() === closingTxid ||
@@ -2749,7 +2740,10 @@ export class SqliteStorage implements IStorageBackend {
 		// funding (#2151 Step 5c2b1, v1.1 item 19), so a later record era's
 		// splices are never a first record's parent.
 		if (opening.nonces.session?.assetEvidence)
-			for (const e of this.loadAssetEraRows<AssetSpliceExitEvent>(id, c))
+			for (const e of assetEraRows(
+				this.assetSpliceScope<AssetSpliceExitEvent>(id),
+				c
+			))
 				if (e.kind === 'exit-proofs')
 					out.add(
 						e.evidence.candidate.fundingTxid +

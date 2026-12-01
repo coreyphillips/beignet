@@ -8,7 +8,8 @@ import { Transaction } from 'bitcoinjs-lib';
 import { isDeepStrictEqual } from 'util';
 import {
 	checkedWalletInputs,
-	assetWalletInputState
+	assetWalletInputState,
+	type AssetEraRow
 } from './asset-splice-wallet-inputs';
 import { sha256 } from '../crypto/provider';
 import { MAX_INDEX } from '../keys/shachain';
@@ -293,9 +294,13 @@ function proofHash(evidence: IAssetSpliceExitProofs): Buffer {
 	return sha256(Buffer.from(JSON.stringify(evidence)));
 }
 
-/** Recover reservations even when a crash interrupted the wallet signature or its delivery. */
+/**
+ * Recover reservations even when a crash interrupted the wallet signature
+ * or its delivery. Rows of other kinds, as an era's rows carry, are
+ * skipped.
+ */
 export function publishableAssetSpliceEvidence(
-	records: readonly AssetSpliceExitEvent[],
+	records: readonly AssetEraRow[],
 	channelId: string
 ): IAssetSpliceExitProofs[] {
 	const proposals = new Map<string, IAssetSpliceExitProofs>();
@@ -419,7 +424,7 @@ export function assetUpdateFundingMembers(
 	const record = currentAssetRecord(store, id);
 	const receipts = publishableAssetSpliceEvidence(
 		record
-			? store.loadAssetEraRows<AssetSpliceExitEvent>(id, record.funding)
+			? store.loadAssetEraRows(id, record.funding)
 			: store.readAssetSpliceJournal<AssetSpliceExitEvent>(id).records,
 		id
 	);

@@ -9,10 +9,7 @@ import {
 	type IFinalChannelTypeRecord
 } from '../storage/final-channel-type';
 import { releasedAssetUpdateFunding } from './asset-splice-update-ledger';
-import {
-	publishableAssetSpliceEvidence,
-	type AssetSpliceExitEvent
-} from '../storage/asset-splice-exit-proofs';
+import { publishableAssetSpliceEvidence } from '../storage/asset-splice-exit-proofs';
 import type { AssetUpdateChange } from './asset-splice-update-provider';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
@@ -11596,7 +11593,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			sources = finalBranchReaders(storage)?.finalFundingReferences(id) ?? [];
 			depths = new Map(
 				publishableAssetSpliceEvidence(
-					storage.loadAssetEraRows<AssetSpliceExitEvent>(id, record.funding),
+					storage.loadAssetEraRows(id, record.funding),
 					id
 				).map((e): [string, number] => [
 					e.candidate.fundingTxid + ':' + e.candidate.outputIndex,
@@ -12222,37 +12219,61 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * The depth of an asset record's era with an adopted in-era asset splice
-	 * (#2151 Step 5c2b1, section 6), by era 0's rule on the era's live
-	 * funding: the asset splice gate follows the child's availability, its
-	 * watch at depth with the coordinator's verified import, and none during
-	 * a reconciliation, which a conversion's hold reads as too. Only the
-	 * child's own watch clears an observed close (5c2a v1.1 item 2 and v1.2
-	 * item 1): the record's funding, which the watcher forgets once the
-	 * child spends it, and the lock-depth rule no longer count. False, for
-	 * the record's own path, while no in-era splice is imported: a pending
-	 * candidate leaves the record's own depth in force, as in era 0.
+	 * The depth of an asset record's era by era 0's rule (#2151 Step 5c2b1,
+	 * section 6, and the diff review's NOTE-1), as `updateFinalDepth` reads
+	 * era 0's asset splices. It applies once the era has an imported asset
+	 * splice, while an adopted one awaits its import, or under the era's own
+	 * `reconcile`: the asset splice gate is the imported child's
+	 * availability, its watch at depth with the coordinator's verified
+	 * import and no reconciliation (a conversion's hold reads as one too),
+	 * and off with no imported child. Only that child's own watch clears an
+	 * observed close (5c2a v1.1 item 2 and v1.2 item 1): the record's
+	 * funding, which the watcher forgets once the child spends it, and the
+	 * lock-depth rule no longer count. False, for the record's own path,
+	 * while the era has no adopted splice, none of its own `reconcile` and
+	 * no import awaited: a pending candidate leaves the record's own depth
+	 * in force, and so does a hold alone.
 	 */
 	private assetEraDepth(id: string, record: IFinalChannelTypeRecord): boolean {
 		const storage = this.config.finalOpening!.storage;
 		if (record.type !== 'asset' || !storage.canSpliceDualFundedAssets)
 			return false;
 		const funding = storage.loadAssetSpliceFundingInfo(id);
-		const child = funding.active?.candidate.fundingTxid;
+		const imported = funding.active?.candidate.fundingTxid;
+		const child =
+			imported !==
+			bitcoin.Transaction.fromHex(record.funding.fundingTxHex).getId()
+				? imported
+				: undefined;
 		if (
-			!child ||
-			child === bitcoin.Transaction.fromHex(record.funding.fundingTxHex).getId()
+			!child &&
+			!funding.awaitingImport &&
+			!(funding.reconciliation && this.eraReconciled(id, record))
 		)
 			return false;
-		const watched = !!this.finalDepthByChannel.get(id)?.has(child);
+		const watched = !!child && !!this.finalDepthByChannel.get(id)?.has(child);
 		if (watched) this.finalObservedClose.delete(id);
 		this.finalTransport?.assetSpliceSpendable(
 			id,
 			watched &&
 				!funding.reconciliation &&
-				this.isAssetSpliceFundingAvailable(id, child)
+				this.isAssetSpliceFundingAvailable(id, child!)
 		);
 		return true;
+	}
+
+	/**
+	 * The record era's own `reconcile` (#2151 Step 5c2b1, v1.1 item 4): a lock
+	 * row the era rule places, apart from a conversion's hold, which an
+	 * asset record's funding info reads as a reconciliation too.
+	 */
+	private eraReconciled(id: string, record: IFinalChannelTypeRecord): boolean {
+		return this.config
+			.finalOpening!.storage.loadAssetEraRows(id, record.funding)
+			.some(
+				(r): boolean =>
+					r.kind === 'asset-splice-lock' && r.event.kind === 'reconcile'
+			);
 	}
 
 	/**
@@ -12548,9 +12569,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// never dataLoss, so the balances stay listed.
 				const held = this.conversionHeld(candidate.channelId);
 				// Only an era's own `reconcile` is data loss: the record arm reads
-				// a hold as reconciliation too, and the hold keeps its own flag
-				// (#2151 Step 5c2b1, v1.1 item 4).
-				if (asset?.reconciliation && !asset.closing && !(typeRecord && held))
+				// a hold as reconciliation too, and the hold alone keeps its own
+				// flag (#2151 Step 5c2b1, v1.1 item 4); a hold over the era's own
+				// `reconcile` is data loss as well.
+				if (
+					asset?.reconciliation &&
+					!asset.closing &&
+					(!typeRecord || this.eraReconciled(candidate.channelId, typeRecord))
+				)
 					dataLoss = true;
 				const active = asset?.closing ?? asset?.active?.candidate;
 				// The era's adopted splice goes ahead of the record's funding it

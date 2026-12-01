@@ -373,13 +373,10 @@ export class AssetSpliceTransport {
 		// era's alone, so an earlier era's last begin neither blocks a start
 		// nor reads as pending; with no record, era 0's, the whole scope.
 		const record = channelTypeRecordsOf(this.store, id).at(-1);
-		const last = (
-			record
-				? this.store.loadAssetEraRows<Record>(id, record.funding)
-				: this.store.readAssetSpliceJournal<Record>(id).records
-		)
-			.filter((r): r is Begin => r.kind === 'peer-splice')
-			.pop();
+		const rows: readonly { kind: string }[] = record
+			? this.store.loadAssetEraRows(id, record.funding)
+			: this.store.readAssetSpliceJournal<Record>(id).records;
+		const last = rows.filter((r): r is Begin => r.kind === 'peer-splice').pop();
 		if (!last || this.saved(id, last, 'retired')) return undefined;
 		if (this.saved(id, last, 'assembled')) {
 			// An assembled begin ends at the era's real adoption of its parent's

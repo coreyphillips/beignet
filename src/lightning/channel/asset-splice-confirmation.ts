@@ -207,10 +207,7 @@ export class AssetSpliceConfirmationCoordinator {
 			const record = channelTypeRecordsOf(this.store, channel).at(-1);
 			const rows = record
 				? record.type === 'asset'
-					? this.store.loadAssetEraRows<AssetSpliceExitEvent>(
-							channel,
-							record.funding
-					  )
+					? this.store.loadAssetEraRows(channel, record.funding)
 					: []
 				: session.assetEvidence
 				? this.store.readAssetSpliceJournal<AssetSpliceExitEvent>(channel)
