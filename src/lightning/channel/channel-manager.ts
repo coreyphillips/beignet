@@ -5485,12 +5485,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): ChainAction[] {
 		const channelIdHex = channelId.toString('hex');
 		const runtime = this.config.finalOpening;
+		const records = runtime
+			? channelTypeRecordsOf(runtime.storage, channelIdHex)
+			: [];
 		// A record's funding spending its parent is the channel's type change,
 		// not a close: no close is observed for it in either branch below.
 		if (
-			runtime &&
-			channelTypeRecordsOf(runtime.storage, channelIdHex).some(
-				(r) =>
+			records.some(
+				(r): boolean =>
 					bitcoin.Transaction.fromHex(r.funding.fundingTxHex).getId() ===
 					spendingTx.getId()
 			)
@@ -5505,9 +5507,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			return [];
 		if (runtime?.storage.canOpenDualFundedAssets) {
 			const opening = runtime.storage.loadFinalDaemonOpening(channelIdHex);
-			// The asset branch follows the current type, on the opening's evidence.
+			// The asset branch is the opening era's: it follows the current type,
+			// on the opening's evidence, while no record exists. A recorded
+			// channel of either type takes the plain branch below, as an asset
+			// record on a plain opening always has (#2151 Step 5c2a, section 1):
+			// the asset splice coordinator holds no entry for a record's funding,
+			// so this branch saw no close of an asset record on an asset opening,
+			// and after a restart it read an era 0 asset splice's spend of the
+			// opening as one. The plain branch reads the era's splice attempts
+			// and the record chain's lineage, and drives the depth off by the
+			// current kind.
 			if (
 				opening?.session.assetEvidence &&
+				!records.length &&
 				this.currentAssetType(channelIdHex, true)
 			) {
 				const spends = spendingTx.ins.map(
