@@ -365,15 +365,27 @@ export class AssetSpliceTransport {
 	}
 	private pending(id: string): Begin | undefined {
 		const existing = this.live.get(id);
-		const head = this.store.readAssetSpliceJournal<Record>(id);
-		const last = head.records
+		// The current era's begins (#2151 Step 5c2b1, section 2): a record's
+		// era's alone, so an earlier era's last begin neither blocks a start
+		// nor reads as pending; with no record, era 0's, the whole scope.
+		const record = channelTypeRecordsOf(this.store, id).at(-1);
+		const last = (
+			record
+				? this.store.loadAssetEraRows<Record>(id, record.funding)
+				: this.store.readAssetSpliceJournal<Record>(id).records
+		)
 			.filter((r): r is Begin => r.kind === 'peer-splice')
 			.pop();
 		if (!last || this.saved(id, last, 'retired')) return undefined;
 		if (this.saved(id, last, 'assembled')) {
+			// An assembled begin ends at the era's real adoption of its parent's
+			// child. An asset record's member stands in for an adoption with one
+			// funding as parent and candidate, which no real receipt has, so it
+			// ends nothing: the era's candidate stays pending until imported.
 			const adopted = this.store.loadAdoptedAssetSpliceReceipt(id);
 			if (
 				adopted &&
+				adopted.parent.fundingTxid !== adopted.candidate.fundingTxid &&
 				adopted.parent.fundingTxid ===
 					Transaction.fromHex(last.parent.fundingTxHex).getId()
 			)

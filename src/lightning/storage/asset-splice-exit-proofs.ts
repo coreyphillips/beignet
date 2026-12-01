@@ -1,5 +1,6 @@
 import {
 	assetUpdateHistory,
+	currentAssetRecord,
 	type IAssetUpdateSecured
 } from './asset-update-history';
 import { channelTypeRecordsOf } from './final-channel-type';
@@ -403,8 +404,14 @@ export function assetUpdateFundingMembers(
 	const chosen = new Map(
 		state.members.map((m) => [m.fundingTxid + ':' + m.outputIndex, m])
 	);
+	// The current asset era's receipts (#2151 Step 5c2b1, section 2): an
+	// asset record's own, by the era rule from its funding; with none, era
+	// 0's, the whole scope.
+	const record = currentAssetRecord(store, id);
 	const receipts = publishableAssetSpliceEvidence(
-		store.readAssetSpliceJournal<AssetSpliceExitEvent>(id).records,
+		record
+			? store.loadAssetEraRows<AssetSpliceExitEvent>(id, record.funding)
+			: store.readAssetSpliceJournal<AssetSpliceExitEvent>(id).records,
 		id
 	);
 	for (const e of receipts) {

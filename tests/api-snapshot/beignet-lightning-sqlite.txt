@@ -749,6 +749,7 @@ method SqliteStorage.loadAllPreimages(): Array<{ paymentHash: string; preimage: 
 method SqliteStorage.loadAllQueueEntries(): IQueueEntryRow[]
 method SqliteStorage.loadAllScidMappings(): Array<{ scidHex: string; channelId: Buffer; }>
 method SqliteStorage.loadAllWebhooks(): Array<{ id: string; url: string; events: string[]; secretHash?: string; createdAt: number; }>
+method SqliteStorage.loadAssetEraRows<T extends { kind: string; }>(channelId: string, root: { fundingTxHex: string; fundingOutputIndex: number; }): T[]
 method SqliteStorage.loadAssetOpenStage(id: string, field: string): Buffer | null
 method SqliteStorage.loadAssetOpeningEvidence(channelId: string): IAssetOpeningEvidence | null
 method SqliteStorage.loadAssetSpliceFundingInfo(channelId: string, closingTxid?: string): { closing: IAssetSpliceExitBranch | undefined; active: beignet/lightning#channel.IAssetSpliceExitProofs | undefined; awaitingImport: boolean; reconciliation: boolean; previousFundingTxids: string[]; pending: beignet/lightning#channel.IAssetSpliceExitProofs[]; }
