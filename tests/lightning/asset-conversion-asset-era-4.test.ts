@@ -9,6 +9,11 @@
  *   construction, with the peer's channel_reestablish and its next frames
  *   delivered in one turn: the attempt resumes and both hold the funded
  *   child.
+ * - Q1 (the 5c2b1 mutation checks, P5: an asset opening that spliced in
+ *   era 0, to plain, back to asset): before the record era's first lock,
+ *   each side's TLV 5 names the record's funding, the era's expected
+ *   funding, not era 0's child, whose lock row is the scope's last
+ *   (v1.1 item 17).
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
@@ -28,6 +33,7 @@ import {
 	observeAssetChild,
 	quietReestablish,
 	settleLong,
+	splicedAssetRun,
 	startAssetEraSplice,
 	tlv5Names,
 	type ILockRun
@@ -161,6 +167,31 @@ describe('Asset splices on a converted channel 4 (#2151 Step 5c2b1, section 8)',
 	it("K6 (a). a reconnect after our splice_locked and before the peer's: nothing reported, warned or exited, our TLV 5 names the child, and both adopt once the peer locks, on P3 and P4 (section 8)", async () => {
 		await reestablishAfterOurLock(await p3(s), 'K6 (a) P3');
 		await reestablishAfterOurLock(await p4(s, 'K6 (a) P4'), 'K6 (a) P4');
+	});
+
+	it("Q1 (P5), the 5c2b1 mutation checks. before the record era's first lock, each side's TLV 5 names the record's funding, not era 0's child, whose lock row is the scope's last (v1.1 item 17)", async () => {
+		const { r } = await splicedAssetRun(s);
+		await adoptBoth(r);
+		const { r2 } = await convertAgain(r, ' Q1 second');
+		await adoptBoth(r2);
+		for (const i of [0, 1] as const)
+			expect(
+				r2.p.stores[i]
+					.readAssetSpliceJournal<{
+						kind: string;
+						event?: { kind: string; terms: { txid: string } };
+					}>(r2.p.id)
+					.records.filter(
+						(x): boolean =>
+							x.kind === 'asset-splice-lock' && x.event?.kind === 'local'
+					)
+					.map((x): string => x.event!.terms.txid),
+				'Q1: side ' + i + "'s only local lock rows are era 0's child's"
+			).to.deep.equal([r.parent]);
+		expect(
+			await tlv5Names(r2),
+			"Q1: both sides' TLV 5 names the asset record's funding"
+		).to.deep.equal([r2.cand, r2.cand]);
 	});
 
 	it("K6 (b). a reconnect during an in-era construction, the peer's channel_reestablish and its next frames delivered in one turn: the attempt resumes and both hold the funded child, on P3 and P4 (v1.1 item 3)", async () => {

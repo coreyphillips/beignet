@@ -16,6 +16,12 @@
  *   payment, a restart and a payment go.
  * - K2: the same on the P4 shape (an asset opening, to plain, back to
  *   asset).
+ * - S3 (the 5c2b1 mutation checks, P3): a second in-era splice over the
+ *   adopted child. The era rule places it through the child, which joins
+ *   the era with its receipt, so it locks and is adopted; the funding
+ *   info, the active funding, the type's funding and the listing name the
+ *   second child, with the record's funding and the first child before
+ *   it, and a payment goes.
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
@@ -24,6 +30,7 @@ import { ChannelState } from '../../src/lightning/channel/types';
 import {
 	activeOf,
 	adoptBoth,
+	assetEraSplice,
 	assetFundingOf,
 	convertAgain,
 	coordinatorHas,
@@ -191,5 +198,44 @@ describe('Asset splices on a converted channel 1 (#2151 Step 5c2b1, sections 2, 
 		const { r2 } = await convertAgain(r, ' K2 second');
 		await adoptBoth(r2);
 		await spliceOnAssetRecord(r2, 'K2');
+	});
+
+	it("S3 (P3), the 5c2b1 mutation checks. a second in-era splice over the adopted child is placed in the record's era through the child: it locks and is adopted, and the funding info, the active funding, the type's funding and the listing name it, with the record's funding and the first child before it (section 2)", async () => {
+		const r = await lockRun(s, 'plain');
+		await adoptBoth(r);
+		const recordTxid = recordOutpoint(recordsOf(r, 0).at(-1)!).split(':')[0];
+		await expectPayment(r, r.G, 'S3 a round in the era');
+		const first = await assetEraSplice(r, 'S3 first');
+		await expectPayment(r, r.K, 'S3 a round on the first child');
+		const second = await assetEraSplice(r, 'S3 second');
+		expect(
+			second.tx.ins.some(
+				(input) =>
+					Buffer.from(input.hash).reverse().toString('hex') +
+						':' +
+						input.index ===
+					first.outpoint
+			),
+			"S3: the second child spends the first child's output"
+		).to.equal(true);
+		for (const i of [0, 1] as const) {
+			expect(
+				assetFundingOf(r, i),
+				'S3: side ' + i + "'s asset funding: the second child active"
+			).to.deep.equal({ active: second.outpoint, pending: [] });
+			expect(
+				r.p.stores[i].loadAssetSpliceFundingInfo(r.p.id).previousFundingTxids,
+				'S3: side ' +
+					i +
+					"'s previous fundings: the record's, then the first child"
+			).to.deep.equal([recordTxid, first.txid]);
+			expect(
+				[activeOf(r, i), typeFundingOf(r, i), listedFundingOf(r, i).outpoint],
+				'S3: side ' +
+					i +
+					"'s active funding, type's funding and listing name the second child"
+			).to.deep.equal([second.outpoint, second.outpoint, second.outpoint]);
+		}
+		await expectPayment(r, r.G, 'S3 after the second adoption');
 	});
 });

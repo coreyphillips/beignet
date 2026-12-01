@@ -17,6 +17,12 @@
  *   at that state is revoked by the same round, before any later
  *   conversion can start (a conversion needs a channel with no HTLC), so
  *   its HTLC claim is pinned live only.
+ * - V2 and V3 (the 5c2b1 mutation checks, P3): the payout view of a
+ *   commitment on the child at the splice's state, ours and the peer's
+ *   current one, names the splice's receipt (its digest and state, the
+ *   candidate generation and the child's outpoint) and no round update,
+ *   live and as a past era: a host looks the proofs up by the receipt,
+ *   and no round of that state has a member on the child.
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -25,6 +31,8 @@ import { valueOutputs } from './helpers/channel-type-record';
 import { STUB_COIN } from './helpers/conversion-managers';
 import { dispatcher, SCRIPT } from './helpers/conversion-two-exits';
 import type { IAssetSpliceExitProofs } from '../../src/lightning/storage/asset-splice-exit-proofs';
+import { matchedAssetPayoutViews } from '../../src/lightning/chain/asset-splice-output-view';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import {
 	addAssetHtlc,
 	adoptBoth,
@@ -207,6 +215,68 @@ async function claimsWithHtlc(r: ILockRun, label: string): Promise<void> {
 	check('as a past era');
 }
 
+/**
+ * V2 and V3 on `r`: no round since the splice; side 0's payout views of
+ * its own and the peer's current commitment on the child carry the
+ * receipt's `splice` and no `update`, live and as a past era.
+ */
+async function receiptPayoutViews(r: ILockRun, label: string): Promise<void> {
+	await expectPayment(r, r.G, label + ' a round in the era');
+	const child = await assetEraSplice(r, label);
+	const commitments: [string, 'local' | 'remote', Transaction][] = [
+		[
+			'our own',
+			'local',
+			Transaction.fromHex(receiptOn(r, ME, child).candidate.localCommitment)
+		],
+		[
+			"the peer's current",
+			'remote',
+			Transaction.fromHex(receiptOn(r, PEER, child).candidate.localCommitment)
+		]
+	];
+	const splice = {
+		finalDigest: child.digest,
+		stateNumber: child.state,
+		generation: 'candidate',
+		fundingTxid: child.txid,
+		fundingOutputIndex: child.index
+	};
+	const check = (when: string): void => {
+		const branch = finalBranchReaders(r.p.stores[ME])
+			?.finalChannelFundings(r.p.id)
+			.find(
+				(f): boolean => f.txid === child.txid && f.outputIndex === child.index
+			);
+		expect(
+			branch?.type,
+			label + ': side 0 lists the child, of type asset'
+		).to.equal('asset');
+		for (const [name, holder, tx] of commitments)
+			expect(
+				matchedAssetPayoutViews(r.p.stores[ME], r.p.id, tx, branch).map(
+					(v): Record<string, unknown> => ({
+						holder: v.holder,
+						state: String(v.state),
+						splice: v.splice,
+						update: v.update
+					})
+				),
+				label +
+					', ' +
+					when +
+					': side 0 views ' +
+					name +
+					" commitment on the child by the splice's receipt, with no round update"
+			).to.deep.equal([
+				{ holder, state: child.state, splice, update: undefined }
+			]);
+	};
+	check('live');
+	await laterOver(r, child, label);
+	check('as a past era');
+}
+
 describe('Asset splices on a converted channel 6 (#2151 Step 5c2b1, section 7: claims at the splice state)', function () {
 	this.timeout(180000);
 	const s = scratch('conversion-asset-era-6-');
@@ -239,4 +309,8 @@ describe('Asset splices on a converted channel 6 (#2151 Step 5c2b1, section 7: c
 			}
 		);
 	}
+
+	it("V2 and V3 (P3), the 5c2b1 mutation checks. with no round since the in-era splice, the payout views of our own and the peer's current commitment on the child carry the splice's receipt (digest, state, candidate, outpoint) and no round update, live and as a past era (v1.1 item 7)", async () => {
+		await receiptPayoutViews(await shape(s, 'P3', 'V2'), 'V2');
+	});
 });

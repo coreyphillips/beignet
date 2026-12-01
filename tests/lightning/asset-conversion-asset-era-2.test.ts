@@ -24,6 +24,10 @@
  *   writes nothing (v1.1 item 18); after a round, era 0's assembled begin
  *   does not block the record era: the splice goes, locks and is adopted,
  *   and era 0's lock rows are unchanged.
+ * - C5 (the 5c2b1 mutation checks, P5): right after the plain record's
+ *   adoption (record 1) in the same process, the coordinator holds no era
+ *   0 entry either, and an observation of era 0's child writes nothing: a
+ *   plain record's era registers no asset splice (v1.1 item 18).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -139,6 +143,13 @@ interface IP5 {
 	plain: { start: string; round: string; retain: string }[];
 	/** Side i's direct outcomes now: the signature round's constructor and the proof retention. */
 	direct(i: 0 | 1): { round: string; retain: string };
+	/**
+	 * Right after record 1's adoption: whether each side's coordinator holds
+	 * era 0's child, the outcome of an observation of era 0's child at
+	 * another block on both sides ('ok' or the throw), and each side's asset
+	 * splice scope row count before and after it.
+	 */
+	atPlain: { held: boolean[]; observed: string; rows: [number[], number[]] };
 }
 
 async function buildP5(s: Scratch): Promise<IP5> {
@@ -163,6 +174,36 @@ async function buildP5(s: Scratch): Promise<IP5> {
 	}
 	const { r } = run;
 	await adoptBoth(r);
+	const rows = (i: 0 | 1): number =>
+		r.p.stores[i].readAssetSpliceJournal(r.p.id).records.length;
+	const held = [0, 1].map((i): boolean =>
+		coordinatorHas(r, i as 0 | 1, r.parent)
+	);
+	const before = [rows(0), rows(1)];
+	// Contained, so a throw is C5's finding and the other P5 cases still run.
+	let observed = 'ok';
+	try {
+		for (const i of [0, 1] as const)
+			await r.p.managers[i].observeAssetSpliceFunding(
+				r.p.id,
+				r.parent,
+				r.chain.tipHeight,
+				async (): Promise<IAssetSpliceAnchor> => ({
+					txid: r.parent,
+					blockHash: 'cf'.repeat(32),
+					confirmations: 4
+				}),
+				(): boolean => true
+			);
+	} catch (e) {
+		observed = 'throws: ' + (e instanceof Error ? e.message : String(e));
+	}
+	await settleLong(r.p);
+	const atPlain: IP5['atPlain'] = {
+		held,
+		observed,
+		rows: [before, [rows(0), rows(1)]]
+	};
 	const direct = (i: 0 | 1): { round: string; retain: string } => {
 		const store = r.p.stores[i];
 		const args = captured.get(store);
@@ -188,7 +229,7 @@ async function buildP5(s: Scratch): Promise<IP5> {
 	}
 	const { r2 } = await convertAgain(r, ' P5 second');
 	await adoptBoth(r2);
-	return { r, r2, era0: r.parent, plain, direct };
+	return { r, r2, era0: r.parent, plain, direct, atPlain };
 }
 
 describe('Asset splices on a converted channel 2 (#2151 Step 5c2b1, sections 1 and 2)', function () {
@@ -320,6 +361,22 @@ describe('Asset splices on a converted channel 2 (#2151 Step 5c2b1, sections 1 a
 				direct(i),
 				'side ' + i + "'s refusals on the asset record at its seed (record 2)"
 			).to.deep.equal({ round: SEED, retain: SEED });
+	});
+
+	it("C5 (P5), the 5c2b1 mutation checks. right after the plain record's adoption (record 1) in the same process, neither coordinator holds era 0's child and an observation of it at another block writes nothing (v1.1 item 18)", async () => {
+		const { atPlain } = await sharedP5();
+		expect(
+			atPlain.held,
+			"neither side's coordinator holds era 0's child once the plain record is adopted"
+		).to.deep.equal([false, false]);
+		expect(
+			atPlain.observed,
+			"an observation of era 0's child under the plain record throws on neither side"
+		).to.equal('ok');
+		expect(
+			atPlain.rows[1],
+			"neither side's asset splice scope gains a row from an observation of era 0's child under the plain record"
+		).to.deep.equal(atPlain.rows[0]);
 	});
 
 	it("K4 (P5). after the asset record's adoption in the same process, the coordinator holds no era 0 entry and an observation of era 0's child writes nothing (v1.1 item 18); after a round, era 0's assembled begin does not block the record era: the splice goes, locks and is adopted, and era 0's lock rows are unchanged", async () => {

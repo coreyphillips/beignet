@@ -10,6 +10,13 @@
  *   the asset gate, and a payment goes.
  * - K7 (P3): an in-era begin with an HTLC pending counts toward the
  *   transport's capacity cap, and expires at its HTLC deadline.
+ * - M3, M9, M11 and M12 (the 5c2b1 mutation checks, P3): after the
+ *   adoption and a restart, with the record's funding and the child's
+ *   watch at depth, the child is unavailable and the asset gate off until
+ *   the coordinator observes it (section 3, and section 6's availability
+ *   term); once observed, losing the child's depth alone turns the gate
+ *   off (its watch term), and the child's watch at depth alone clears a
+ *   close (its close clearing).
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
@@ -18,12 +25,14 @@ import {
 	addAssetHtlc,
 	adoptBoth,
 	assetEraSplice,
+	closeKept,
 	convertAgain,
 	depthGates,
 	expectPayment,
 	forgetFunding,
 	lockRun,
 	observeAssetChild,
+	plantClose,
 	restartOver,
 	settleLong,
 	startAssetEraSplice,
@@ -115,6 +124,65 @@ describe('Asset splices on a converted channel 3 (#2151 Step 5c2b1, sections 3 a
 
 	it('K5 (P4). the same on an asset opening, to plain, back to asset', async () => {
 		await expectChildDepth(await p4(s, 'K5 P4'), 'K5 P4');
+	});
+
+	it("M3, M9, M11 and M12 (P3), the 5c2b1 mutation checks. after the adoption and a restart, with the record's funding and the child's watch at depth: the child is unavailable and the asset gate off until the coordinator observes it; then the child's depth lost alone turns the gate off, and the child's watch at depth alone clears a close (sections 3 and 6)", async () => {
+		const r = await p3(s);
+		await expectPayment(r, r.G, 'M3 a round in the era');
+		const child = await assetEraSplice(r, 'M3');
+		await restartOver(r, [
+			[r.cand, r.height],
+			[child.txid, child.height!]
+		]);
+		const gate = (i: 0 | 1, label: string, on: boolean): void => {
+			expect(depthGates(r, i), label + ': side ' + i).to.deep.equal([
+				['assetSpliceSpendable', on]
+			]);
+		};
+		for (const i of [0, 1] as const) {
+			const m = r.p.managers[i];
+			expect(
+				[
+					m.isAssetSpliceFundingAvailable(r.p.id, r.cand),
+					m.isAssetSpliceFundingAvailable(r.p.id, child.txid)
+				],
+				'M3: side ' +
+					i +
+					"'s record funding is at depth and available, the child not before the coordinator observes it"
+			).to.deep.equal([true, false]);
+			gate(
+				i,
+				"M12: the child's watch at depth before the coordinator observes it gives no depth",
+				false
+			);
+		}
+		await observeAssetChild(r, child);
+		for (const i of [0, 1] as const) {
+			expect(
+				r.p.managers[i].isAssetSpliceFundingAvailable(r.p.id, child.txid),
+				'M3: side ' + i + "'s child is available once observed"
+			).to.equal(true);
+			gate(i, 'the child observed and at depth gives depth', true);
+		}
+		for (const i of [0, 1] as const) {
+			const m = r.p.managers[i];
+			m.forgetFinalFundingConfirmation(r.p.channelId, child.txid);
+			expect(
+				m.isAssetSpliceFundingAvailable(r.p.id, child.txid),
+				'M11: side ' + i + "'s child stays available with its depth lost"
+			).to.equal(true);
+			gate(i, "M11: the child's depth lost alone gives no depth", false);
+			plantClose(r, i, child.outpoint);
+			expect(closeKept(r, i), 'M9: side ' + i + ' holds a close').to.equal(
+				true
+			);
+			m.handleFundingConfirmed(r.p.channelId, child.txid as never);
+			expect(
+				closeKept(r, i),
+				'M9: side ' + i + "'s close is cleared by the child's watch at depth"
+			).to.equal(false);
+			gate(i, "the child's watch at depth again gives depth", true);
+		}
 	});
 
 	it('K7 (P3). an in-era begin with an HTLC pending counts toward the capacity cap and expires at its HTLC deadline (section 3)', async () => {
