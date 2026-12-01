@@ -192,7 +192,7 @@ async function awaiting(dir: string, mode: Mode): Promise<IAwaiting> {
 		txid,
 		4,
 		prove(BLOCK),
-		() => true
+		(): boolean => true
 	);
 	const locks: Buffer[] = [];
 	const other = new AssetSpliceConfirmationCoordinator(
@@ -204,7 +204,7 @@ async function awaiting(dir: string, mode: Mode): Promise<IAwaiting> {
 		}
 	);
 	other.restore(id);
-	await other.observe(id, txid, 4, prove(BLOCK), () => true);
+	await other.observe(id, txid, 4, prove(BLOCK), (): boolean => true);
 	expect(locks.length, 'side 1 locks').to.equal(1);
 	const received = await manager.receiveAssetSpliceLocked(peer, locks[0]).then(
 		(): string => 'ok',
@@ -222,7 +222,13 @@ async function awaiting(dir: string, mode: Mode): Promise<IAwaiting> {
 	).to.equal(txid);
 	if (mode === 'reconcile') {
 		const moved = await manager
-			.observeAssetSpliceFunding(id, txid, 5, prove(REORGED), () => true)
+			.observeAssetSpliceFunding(
+				id,
+				txid,
+				5,
+				prove(REORGED),
+				(): boolean => true
+			)
 			.then(
 				(): string => 'ok',
 				(e: Error): string => 'throws: ' + e.message
@@ -317,8 +323,8 @@ describe('A reconnect while an adopted asset splice cannot read its begin (#2177
 				).to.deep.equal({ out: 'ok', asset: 1, other: 1 });
 				expect(
 					w.reports.slice(reportMark),
-					'the asset splice transport reports the channel it cannot read'
-				).to.include(UNREADABLE[mode]);
+					'the asset splice transport reports the channel it cannot read, once'
+				).to.deep.equal([UNREADABLE[mode]]);
 				if (mode === 'import')
 					expect(
 						{
@@ -356,6 +362,39 @@ describe('A reconnect while an adopted asset splice cannot read its begin (#2177
 					pair.errors.slice(mark),
 					'each reports the channel once'
 				).to.deep.equal([UNREADABLE[mode], UNREADABLE[mode]]);
+			}
+		);
+
+		it(
+			mode +
+				": the transport's reconnect still reads the peer's channels after an unreadable one",
+			async (): Promise<void> => {
+				w = await awaiting(dir, mode);
+				const { pair, peer } = w;
+				const store = pair.f.devices[0].store as unknown as {
+					loadFinalOpenings(): { channelId: string }[];
+				};
+				const real = store.loadFinalOpenings.bind(store);
+				// The same channel listed twice stands in for a second channel
+				// with the peer after the unreadable one.
+				store.loadFinalOpenings = (): { channelId: string }[] => [
+					...real(),
+					...real()
+				];
+				const mark = pair.errors.length;
+				let out: string;
+				try {
+					out = outcome((): void => pair.sides[0].reconnected(peer));
+				} finally {
+					store.loadFinalOpenings = real;
+				}
+				expect(
+					{ out, errors: pair.errors.slice(mark) },
+					'each channel is read and reported in its own containment'
+				).to.deep.equal({
+					out: 'ok',
+					errors: [UNREADABLE[mode], UNREADABLE[mode]]
+				});
 			}
 		);
 
@@ -406,9 +445,33 @@ describe("A manager's reconnect handlers each run in their own containment (#217
 	] as const;
 	type Handler = (typeof HANDLERS)[number];
 
+	interface ICase {
+		failing: Handler;
+		asynchronous: boolean;
+		title: string;
+		report: string;
+	}
+	const CASES: ICase[] = [
+		...HANDLERS.map(
+			(failing): ICase => ({
+				failing,
+				asynchronous: false,
+				title: 'the ' + failing + ' handler throws',
+				report: 'The ' + failing + ' reconnect failed'
+			})
+		),
+		{
+			failing: 'splice coordinator',
+			asynchronous: true,
+			title: "the splice coordinator's retry rejects later",
+			report: 'The splice coordinator retry failed'
+		}
+	];
+
 	function reconnect(
 		failing: Handler,
-		asynchronous = false
+		asynchronous: boolean,
+		listenerThrows: boolean
 	): { out: string; ran: string[]; reports: string[] } {
 		const manager = new ChannelManager({
 			persistence: { persist: (): string => 'committed' }
@@ -418,6 +481,12 @@ describe("A manager's reconnect handlers each run in their own containment (#217
 		manager.on('error', (_id: Buffer | null, message: string): void => {
 			reports.push(message);
 		});
+		// A host listener that throws after the recording one: a report made
+		// with a plain emit would let its throw out of the containment.
+		if (listenerThrows)
+			manager.on('error', (): void => {
+				throw Error('An error listener failed');
+			});
 		const step = (name: Handler): void => {
 			ran.push(name);
 			if (name === failing && !asynchronous)
@@ -458,29 +527,20 @@ describe("A manager's reconnect handlers each run in their own containment (#217
 		};
 	}
 
-	for (const failing of HANDLERS)
-		it(
-			'the ' +
-				failing +
-				' handler throws: it is reported and every other step runs',
-			async (): Promise<void> => {
-				const r = reconnect(failing);
-				await settle();
-				expect(r).to.deep.equal({
-					out: 'ok',
-					ran: [...HANDLERS, 'channel_reestablish'],
-					reports: ['The ' + failing + ' reconnect failed']
-				});
-			}
-		);
-
-	it("the splice coordinator's retry rejects later: it is reported and every other step runs", async (): Promise<void> => {
-		const r = reconnect('splice coordinator', true);
-		await settle();
-		expect(r).to.deep.equal({
-			out: 'ok',
-			ran: [...HANDLERS, 'channel_reestablish'],
-			reports: ['The splice coordinator retry failed']
-		});
-	});
+	for (const c of CASES)
+		for (const listenerThrows of [false, true])
+			it(
+				c.title +
+					(listenerThrows ? ' and an error listener throws' : '') +
+					': it is reported once and every other step runs',
+				async (): Promise<void> => {
+					const r = reconnect(c.failing, c.asynchronous, listenerThrows);
+					await settle();
+					expect(r).to.deep.equal({
+						out: 'ok',
+						ran: [...HANDLERS, 'channel_reestablish'],
+						reports: [c.report]
+					});
+				}
+			);
 });
