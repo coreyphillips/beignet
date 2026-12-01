@@ -1999,6 +1999,33 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return this.lineageSpends(idHex, spendingTxid, [spent]);
 	}
 
+	/**
+	 * Whether `txid`, spending `spends`, is an asset record's own pending
+	 * in-era candidate (#2151 Step 5c2b1, section 7 and v1.1 item 21): the
+	 * coordinator names it a splice, or it is a candidate in the era's
+	 * pending list, which holds it when the coordinator has no entry (5c2a
+	 * v1.1 item 12). The candidate is fixed and signed by us, so its spend
+	 * is never a close. A commitment on the record's funding is in neither.
+	 * A read that throws answers false, so the spend is read as a close.
+	 */
+	private assetEraSuccessor(
+		id: string,
+		txid: string,
+		spends: readonly string[]
+	): boolean {
+		if (
+			this.assetSpliceConfirmation?.fundingSpend(id, txid, spends) === 'splice'
+		)
+			return true;
+		try {
+			return this.config
+				.finalOpening!.storage.loadAssetSpliceFundingInfo(id)
+				.pending.some((e): boolean => e.candidate.fundingTxid === txid);
+		} catch {
+			return false;
+		}
+	}
+
 	/** The lineage test over several spent outputs: any of them (v1.2 item 10). */
 	private lineageSpends(
 		idHex: string,
@@ -5593,10 +5620,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			runtime.storage.loadFinalOpeningSession(channelIdHex)
 		) {
 			const txid = spendingTx.getId();
+			const spends = spendingTx.ins.map(
+				(input): string =>
+					Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index
+			);
+			const assetCurrent = records.at(-1)?.type === 'asset';
 			// A spend by the channel's next funding is not a close either
 			// (#2151 Step 5b, section 1): with no spent outpoint named, the
-			// spending transaction's inputs name it (v1.2 item 10).
+			// spending transaction's inputs name it (v1.2 item 10). An asset
+			// record's own pending in-era candidate is its era's next funding
+			// (#2151 Step 5c2b1, section 7).
 			const splice =
+				(assetCurrent && this.assetEraSuccessor(channelIdHex, txid, spends)) ||
 				runtime.storage.loadFinalSpliceAttempts(channelIdHex).some((a) => {
 					const funding = releasedFinalSpliceFunding(a);
 					return (
@@ -5623,20 +5658,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					runtime.root
 				);
 				// A released conversion's close names its branch by what it
-				// spends (#2151 Step 4c2, V2-S1).
+				// spends (#2151 Step 4c2, V2-S1), and so does an asset current
+				// type's, as the asset branch's does, so the asset splice
+				// coordinator stops verifying a candidate the close spent
+				// (#2151 Step 5c2b1, v1.1 item 8).
 				const released = this.releasedConversion(channelIdHex);
 				this.finalObservedClose.set(channelIdHex, {
 					txid,
 					state: mutual ? ChannelState.CLOSED : ChannelState.FORCE_CLOSED,
 					height: blockHeight,
-					...(released && {
-						spends: spendingTx.ins.map(
-							(input) =>
-								Buffer.from(input.hash).reverse().toString('hex') +
-								':' +
-								input.index
-						)
-					})
+					...((released || assetCurrent) && { spends })
 				});
 				this.finalTransport?.fundingDepth(channelIdHex, false);
 			}
