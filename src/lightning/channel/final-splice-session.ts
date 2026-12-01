@@ -236,6 +236,8 @@ export class FinalSpliceSession {
 		)
 			throw new Error('Wrong splice commitment funding tag');
 		const balances = this.balances(s, t, c);
+		// A plain record's splice commits in the record's type, as its ledger
+		// does (#2151 Step 5c2a, section 3); with no record, the opening's.
 		const view = buildFinalCommitmentView(
 			s.candidate,
 			s.terms,
@@ -244,7 +246,8 @@ export class FinalSpliceSession {
 			height,
 			balances,
 			s.htlcs,
-			funding
+			funding,
+			s.commitmentType
 		);
 		const keys = deriveChannelKeys(this.root, 1, this.opening.channelKeyIndex);
 		return signFinalUpdate(
@@ -258,7 +261,8 @@ export class FinalSpliceSession {
 			context,
 			[],
 			peerPayload,
-			{ reference: funding, privateKey: key }
+			{ reference: funding, privateKey: key },
+			s.commitmentType?.channelType
 		);
 	}
 	private localSignsFirst(
@@ -528,6 +532,7 @@ export class FinalSpliceSession {
 			const s = this.snapshot,
 				oldExit = this.store.loadFinalResolutionStates(this.idHex)?.local.tx;
 			if (!oldExit) throw new Error('Missing current parent exit');
+			// Both exits in the era's commitment type (#2151 Step 5c2a, section 3).
 			const parent = buildFinalCommitmentView(
 				s.candidate,
 				s.terms,
@@ -536,7 +541,8 @@ export class FinalSpliceSession {
 				s.localHeight,
 				s,
 				s.htlcs,
-				intent.parent
+				intent.parent,
+				s.commitmentType
 			);
 			const child = buildFinalCommitmentView(
 				s.candidate,
@@ -549,7 +555,8 @@ export class FinalSpliceSession {
 					remoteBalanceMsat: s.remoteBalanceMsat + t.peerDelta * 1000n
 				},
 				s.htlcs,
-				funding
+				funding,
+				s.commitmentType
 			);
 			const payload = signFinalSpliceFunding(
 				g.c,

@@ -859,6 +859,7 @@ export function finalLedgerSnapshot(
 	ctx: IFinalUpdateContext,
 	s: IFinalLedgerState
 ) {
+	const commitmentType = contextType(ctx);
 	return {
 		localHeight: BigInt(s.local.height),
 		remoteHeight: BigInt(s.remote.height),
@@ -871,7 +872,12 @@ export function finalLedgerSnapshot(
 		htlcs: publicHtlcs(s.locked),
 		candidate: ctx.candidate,
 		terms: termsFor(ctx, s.locked),
-		quiescent: !s.waiting.length && !s.inFlight
+		quiescent: !s.waiting.length && !s.inFlight,
+		// The type a record set for this ledger (#2151 Step 5c2a, section 3):
+		// a splice of a plain record builds and signs its commitments in it,
+		// as the ledger does, not in the opening candidate's type. Absent
+		// with no record, so an opening's snapshot is unchanged.
+		...(commitmentType && { commitmentType })
 	};
 }
 

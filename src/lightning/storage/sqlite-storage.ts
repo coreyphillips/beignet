@@ -603,6 +603,42 @@ function preservesOpeningFields<T extends object>(older: T, newer: T): boolean {
 	);
 }
 
+/**
+ * The plain splice attempts of one era (#2151 Step 5c2a, section 2), the
+ * one era rule every reader applies: an attempt is in the era whose root
+ * funding is `root` when its `intent.parent` is that root or the funding
+ * of an adopted attempt already in the era. Every `begin` writes
+ * `intent.parent` (v1.1 item 13), so an aborted attempt with no candidate
+ * is placed as well. `attempts` is the whole `splice` scope in journal
+ * order; the root is the opening's candidate for era 0 and record k's
+ * funding for era k.
+ *
+ * The cross-era abort invariant (v1.1 item 18): were the previous era's
+ * last attempt aborted and still awaiting its echo or its input release,
+ * the new era's `begin` would pass the session's check, which reads this
+ * era's attempts only, and then throw "Overlapping final splice
+ * negotiations" in its `append`, which reads the whole scope. That cannot
+ * happen: a conversion's `busy` (`finalSpliceQuiescent`) refuses while
+ * such an attempt is the era's latest, so no record starts a new era
+ * after one.
+ */
+function eraSpliceAttempts(
+	attempts: readonly IFinalSpliceAttempt[],
+	root: { fundingTxHex: string; fundingOutputIndex: number }
+): IFinalSpliceAttempt[] {
+	const key = (f: {
+		fundingTxHex: string;
+		fundingOutputIndex: number;
+	}): string =>
+		Transaction.fromHex(f.fundingTxHex).getId() + ':' + f.fundingOutputIndex;
+	const era = new Set([key(root)]);
+	return attempts.filter((a): boolean => {
+		if (!era.has(key(a.intent.parent))) return false;
+		if (a.adopted) era.add(key(a.candidate!.funding));
+		return true;
+	});
+}
+
 export class SqliteStorage implements IStorageBackend {
 	assetSpliceReconnect(id: string, root: BIP32Interface, reportLock: boolean) {
 		const authority = this.requireOpeningAuthority();
@@ -657,10 +693,8 @@ export class SqliteStorage implements IStorageBackend {
 			throw new Error(
 				'Splice requires the original update wallet and a top-level commit'
 			);
-		if (this.hasChannelTypeRecord(id))
-			throw new Error(
-				'Splices of a channel with a recorded type change are not supported yet'
-			);
+		// The current type decides (#2151 Step 5c2a, section 3): a plain record
+		// splices in its own era, and an asset record or opening is refused.
 		if (this.assetChannel(id))
 			throw new Error('Final splice requires a plain final channel');
 		return new FinalSpliceSession(
@@ -704,10 +738,28 @@ export class SqliteStorage implements IStorageBackend {
 	private readFinalSpliceAttempts(id: string): IFinalSpliceAttempt[] {
 		if (!this.updateWallet) return [];
 		this.requireCurrentFinalDevice();
-		// A recorded type change supersedes every earlier era's splices (#2151).
-		if (this.assetChannel(id) || this.hasChannelTypeRecord(id)) return [];
-		const head = this.finalJournal().read<FinalSpliceEvent>('splice', id);
-		return finalSpliceAttempts(id, head.records);
+		// An asset current type has no plain splice (#2151). With a record,
+		// the live attempts are the latest record's era's (#2151 Step 5c2a,
+		// section 2): an earlier era's splices are its history, and their
+		// views would not conserve the record's capacity.
+		if (this.assetChannel(id)) return [];
+		const all = this.spliceScopeAttempts(id);
+		const latest = this.channelTypeState(id)?.records.at(-1);
+		return latest ? eraSpliceAttempts(all, latest.funding) : all;
+	}
+
+	/**
+	 * Every era's plain splice attempts, from the `splice` scope behind
+	 * `updateWallet` only (#2151 Step 5c2a, v1.1 item 4): with no device gate
+	 * and no type read, so the type readers, a backup copy and a transaction
+	 * place an era's attempts as the original device does outside one.
+	 */
+	private spliceScopeAttempts(id: string): IFinalSpliceAttempt[] {
+		if (!this.updateWallet) return [];
+		return finalSpliceAttempts(
+			id,
+			this.finalJournal().read<FinalSpliceEvent>('splice', id).records
+		);
 	}
 
 	private assetWalletInputHistory(channelId: string) {
@@ -961,6 +1013,10 @@ export class SqliteStorage implements IStorageBackend {
 			if (!this.updateWallet) return reserved;
 		}
 		if (!this.canUpdateFinalCommitments) return reserved;
+		// The current era's attempts hold every input a plain splice still
+		// reserves (#2151 Step 5c2a, section 2): a conversion requires no
+		// pending splice, so an earlier era holds only adopted attempts, whose
+		// inputs are spent, and aborted ones, which reserve nothing.
 		for (const c of this.loadFinalOpenings()) {
 			for (const a of this.readFinalSpliceAttempts(c.channelId)) {
 				if (a.aborted !== undefined) continue;
@@ -2456,7 +2512,10 @@ export class SqliteStorage implements IStorageBackend {
 		return records;
 	}
 
-	/** The fundings a first record may replace: the opening's and its adopted splices'. */
+	/**
+	 * The fundings a first record may replace: the opening's and its adopted
+	 * splices', era 0's only (#2151 Step 5c2a, section 5 and v1.2 item 2).
+	 */
 	private firstRecordParents(opening: IFinalOpeningRecord): Set<string> {
 		const id = opening.candidate.channelId;
 		const c = opening.candidate;
@@ -2464,15 +2523,11 @@ export class SqliteStorage implements IStorageBackend {
 			Transaction.fromHex(c.fundingTxHex).getId() + ':' + c.fundingOutputIndex
 		]);
 		const journal = this.finalJournal();
-		if (this.updateWallet)
-			for (const a of finalSpliceAttempts(
-				id,
-				journal.read<FinalSpliceEvent>('splice', id).records
-			))
-				if (a.adopted && a.candidate) {
-					const f = outpointOf(a.candidate.funding);
-					out.add(f.txid + ':' + f.outputIndex);
-				}
+		for (const a of eraSpliceAttempts(this.spliceScopeAttempts(id), c))
+			if (a.adopted && a.candidate) {
+				const f = outpointOf(a.candidate.funding);
+				out.add(f.txid + ':' + f.outputIndex);
+			}
 		if (opening.nonces.session?.assetEvidence)
 			for (const e of journal.read<AssetSpliceExitEvent>('asset-splice', id)
 				.records)
@@ -3114,8 +3169,10 @@ export class SqliteStorage implements IStorageBackend {
 				this.finalJournal().read<FinalSpliceEvent>('splice', channelId).records
 			)) {
 				if (!a.candidate) continue;
-				// Splice attempts store no parent: it is the known funding the
-				// candidate's funding transaction spends.
+				// The parent is the known funding the candidate's funding
+				// transaction spends, which is the attempt's `intent.parent`
+				// (#2151 Step 5c2a, v1.1 item 13): an attempt of any era is
+				// listed under the funding it spliced.
 				const parent = Transaction.fromHex(a.candidate.funding.fundingTxHex)
 					.ins.map((i) =>
 						lookup({
@@ -3258,13 +3315,13 @@ export class SqliteStorage implements IStorageBackend {
 					peerPoints: this.eraSeedPeerPoints(record, typeRecord, era)
 				}));
 		if (!last) return null;
-		const attempts = typeRecord
-			? []
-			: finalSpliceAttempts(
-					channelId,
-					this.finalJournal().read<FinalSpliceEvent>('splice', channelId)
-						.records
-			  );
+		// The era's own attempts (#2151 Step 5c2a, section 2 and v1.1 item 9):
+		// a seeded era's in-era splices are released, so our own commitment
+		// on one stays in `locals`; era 0 takes era 0's only.
+		const attempts = eraSpliceAttempts(
+			this.spliceScopeAttempts(channelId),
+			typeRecord?.funding ?? record.candidate
+		);
 		const all = [finalResolutionStates(ctx, last, segment)];
 		for (const [txid, slot] of Object.entries(last.alternatives ?? {}))
 			all.push(
