@@ -1406,10 +1406,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						const open =
 							config.finalOpening!.storage.loadFinalOpeningSession(id);
 						const features = config.localFeatures;
-						// Splices of a recorded channel are refused in #2151 step 2a.
+						// An asset record splices on either opening (#2151 Step 5c2b1,
+						// section 3); the opening's evidence decides with no record.
+						const record = channelTypeRecordsOf(
+							config.finalOpening!.storage,
+							id
+						).at(-1);
 						return (
-							!!open?.assetEvidence &&
-							!channelTypeRecordsOf(config.finalOpening!.storage, id).length &&
+							!!open &&
+							(record ? record.type === 'asset' : !!open.assetEvidence) &&
 							open.peer === peer &&
 							!!this.finalTransport?.connected(id) &&
 							!!features &&
@@ -11191,10 +11196,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 	isAssetSpliceFundingAvailable(id: string, txid: string): boolean {
 		const height = this.finalObservedFunding.get(id)?.get(txid)?.height;
-		return (
+		if (
 			height !== undefined &&
 			height > 0 &&
 			this.assetSpliceConfirmation?.status(id, txid)?.available === true
+		)
+			return true;
+		// An asset record's own funding has no splice entry: it is available
+		// once the record is confirmed and at depth (#2151 Step 5c2b1, section
+		// 3), the rule of the update height's record arm.
+		const storage = this.config.finalOpening?.storage;
+		const record = storage && channelTypeRecordsOf(storage, id).at(-1);
+		return (
+			!!record &&
+			bitcoin.Transaction.fromHex(record.funding.fundingTxHex).getId() ===
+				txid &&
+			this.assetRecordAtDepth(id, record)
 		);
 	}
 	hasAssetSpliceWatch(id: string, txid: string): boolean {
@@ -12216,6 +12233,41 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// splice transport hears every evaluation (#2151 Step 5c2a, v1.1 item
 		// 1).
 		else this.finalTransport?.plainFundingDepth(id, confirmed);
+	}
+
+	/**
+	 * An asset record's era is live for asset updates (#2151 Step 5a, 5.1
+	 * and v2.4 item 2): the latest record is asset, its conversion is
+	 * confirmed, with no released entry and no hold (#2151 Step 5b, v1.1
+	 * item 7).
+	 */
+	private assetRecordLive(
+		id: string,
+		record: IFinalChannelTypeRecord
+	): boolean {
+		const storage = this.config.finalOpening?.storage;
+		return (
+			record.type === 'asset' &&
+			!this.conversionHeld(id) &&
+			!this.releasedConversion(id) &&
+			!!storage &&
+			!!finalBranchReaders(storage)?.conversionOfFunding(
+				id,
+				bitcoin.Transaction.fromHex(record.funding.fundingTxHex).getId()
+			)?.confirmed
+		);
+	}
+
+	/**
+	 * An asset record's own funding is available as a splice parent (#2151
+	 * Step 5c2b1, section 3): its era is live and its funding at the lock
+	 * depth, the update height's rule for the era's root.
+	 */
+	private assetRecordAtDepth(
+		id: string,
+		record: IFinalChannelTypeRecord
+	): boolean {
+		return this.assetRecordLive(id, record) && this.recordAtDepth(id, record);
 	}
 
 	/**

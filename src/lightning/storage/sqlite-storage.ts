@@ -1057,15 +1057,21 @@ export class SqliteStorage implements IStorageBackend {
 		assetSpliceAttemptId(attempt);
 		const inputs = checkedWalletInputs(selected);
 		const opening = this.loadFinalDaemonOpening(channelId);
+		// The opening's evidence is the asset base with no record only; a
+		// record's era reserves on its own active funding, through the
+		// funding info (#2151 Step 5c2b1, section 3).
+		const recorded = this.hasChannelTypeRecord(channelId);
 		if (
 			!opening?.funding ||
-			!opening.session.assetEvidence ||
+			(!recorded && !opening.session.assetEvidence) ||
 			opening.exitToBroadcast
 		)
 			throw new Error('Asset splice requires a live funded opening');
 		const head = this.assetWalletInputHistory(channelId);
 		const active = requireAssetWalletParent(
-			this.assetWalletFundingInfo(channelId, opening, head.records)
+			recorded
+				? this.loadAssetSpliceFundingInfo(channelId)
+				: this.assetWalletFundingInfo(channelId, opening, head.records)
 		);
 		const funding = active?.candidate.funding ?? opening.candidate;
 		const outpoint =
@@ -1183,7 +1189,17 @@ export class SqliteStorage implements IStorageBackend {
 		const reserved = new Set<string>();
 		if (this.assetSpliceWallet) {
 			for (const c of this.loadFinalOpenings()) {
-				if (!this.loadAssetOpeningEvidence(c.channelId)) continue;
+				// Every asset opening's, and every channel's whose current type
+				// is an asset record (#2151 Step 5c2b1, v1.1 item 2): the whole
+				// scope, since an aborted attempt reserves nothing and a funded
+				// one keeps its inputs. A channel converted on to plain holds
+				// only spent or aborted asset inputs, as a conversion requires
+				// no pending splice.
+				if (
+					!this.loadAssetOpeningEvidence(c.channelId) &&
+					this.channelTypeState(c.channelId)?.current.record?.type !== 'asset'
+				)
+					continue;
 				for (const input of assetWalletInputState(
 					this.assetWalletInputHistory(c.channelId).records
 				).reserved)

@@ -307,3 +307,37 @@ export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 		})
 	};
 }
+
+/**
+ * The asset splice refusal of a converted channel, by its current type
+ * (#2151 Step 5c2b1, section 1 with v1.1 items 9 and 13 and v1.2 items 2
+ * and 3), at every site that refused a record in #2151 step 2a: the
+ * transport's start, the peer's STFU and its binding, the signature round
+ * and the proof retention. A record whose type is plain keeps step 2a's
+ * text. An asset record splices once the state a splice binds, the
+ * committed state, is past the record's own N: at N, its seed, the parent
+ * holds commitment transactions and no wires, which only Step 5c2b2 reads.
+ * While round N + 1 is secured but not acknowledged the committed state is
+ * still N, so the seed text holds. The state numbers are strings, so they
+ * compare as numbers. A channel with no record is not refused here.
+ */
+export function refuseRecordedAssetSplice(
+	store: SqliteStorage,
+	id: string
+): void {
+	const record = (
+		typeof store.loadFinalChannelTypeRecords === 'function'
+			? store.loadFinalChannelTypeRecords(id)
+			: []
+	).at(-1);
+	if (!record) return;
+	if (record.type !== 'asset')
+		throw new Error(
+			'Splices of a channel with a recorded type change are not supported yet'
+		);
+	const committed = assetSpliceUpdateHead(store, id).committed;
+	if (!committed || BigInt(committed.height) <= BigInt(record.stateNumber))
+		throw new Error(
+			'Asset splice of a converted channel needs an update round since its conversion'
+		);
+}
