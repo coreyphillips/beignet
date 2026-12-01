@@ -42,6 +42,7 @@ import {
 	type SqliteStorage
 } from '../../../src/lightning/storage/sqlite-storage';
 import type { IAssetSpliceAnchor } from '../../../src/lightning/channel/asset-splice-lock';
+import type { IAssetSpliceConfirmation } from '../../../src/lightning/channel/asset-splice-confirmation';
 import { assetSpliceUpdateHead } from '../../../src/lightning/storage/asset-update-history';
 import type { IAssetSpliceExitProofs } from '../../../src/lightning/storage/asset-splice-exit-proofs';
 import {
@@ -1912,6 +1913,7 @@ export async function fundAssetEraSplice(
 	label: string,
 	options: IAssetSpliceStart = {}
 ): Promise<IAssetEraChild> {
+	const earlier = assembledChildOf(r, 0)?.getId();
 	const { out, calls } = await startAssetEraSplice(r, label, options);
 	expect(
 		out,
@@ -1921,6 +1923,10 @@ export async function fundAssetEraSplice(
 	expect(children[0], label + ': side 0 holds an assembled child').to.be.a(
 		'string'
 	);
+	expect(
+		children[0],
+		label + ': side 0 assembles a new child, not an earlier splice'
+	).to.not.equal(earlier);
 	expect(
 		children[1],
 		label + ': side 1 holds the same assembled child'
@@ -1978,6 +1984,74 @@ export async function observeAssetChild(
 			(): boolean => true
 		);
 	for (let k = 0; k < 4; k++) await settleLong(r.p);
+}
+
+/**
+ * The chain watcher's reports of an in-era child to both sides, as
+ * `observeAssetChild` makes them, while side `refusing`'s host refuses
+ * the child's first import (the diff review's MUST-1 and NOTE-1): that
+ * side holds the bilateral adoption and awaits its import, which the
+ * other side has made (asserted). Later imports go to the host. Returns
+ * the count of that side's import calls.
+ */
+export async function observeAssetChildRefusingImport(
+	r: ILockRun,
+	child: IAssetEraChild,
+	label: string,
+	refusing: 0 | 1 = 0
+): Promise<() => number> {
+	const host = r.p.dualFunding[refusing] as unknown as {
+		confirmSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
+	};
+	const confirm = host.confirmSpliceFunding.bind(host);
+	let imports = 0;
+	host.confirmSpliceFunding = async (
+		ctx: IAssetSpliceConfirmation
+	): Promise<void> => {
+		imports++;
+		if (imports === 1) throw new Error('Host import is down');
+		await confirm(ctx);
+	};
+	child.height = r.chain.tipHeight + 1;
+	r.chain.include(child.txid, child.height, child.height + child.depth - 1);
+	for (const i of [0, 1] as const) {
+		const m = r.p.managers[i];
+		m.handleNewBlock(r.chain.tipHeight);
+		m.observeFinalFunding(r.p.id, child.txid, child.height, false);
+		m.handleFundingConfirmed(r.p.channelId, child.txid as never);
+	}
+	for (const i of [0, 1] as const)
+		try {
+			await r.p.managers[i].observeAssetSpliceFunding(
+				r.p.id,
+				child.txid,
+				child.height,
+				(h: number): Promise<IAssetSpliceAnchor> =>
+					r.chain.prove(child.txid, h),
+				(): boolean => true
+			);
+		} catch {
+			// The refused import is this helper's premise.
+		}
+	for (let k = 0; k < 4; k++) await settleLong(r.p);
+	const other = (1 - refusing) as 0 | 1;
+	expect(
+		{
+			imports,
+			awaiting: r.p.stores[refusing].loadAssetSpliceFundingInfo(r.p.id)
+				.awaitingImport,
+			imported: [importedOf(r, refusing), importedOf(r, other)].map(
+				(x): boolean => x.includes(child.txid)
+			)
+		},
+		label +
+			': side ' +
+			refusing +
+			"'s import is refused once and awaited; side " +
+			other +
+			' imports the child'
+	).to.deep.equal({ imports: 1, awaiting: true, imported: [false, true] });
+	return (): number => imports;
 }
 
 /** Side i's `asset-splice-imported` rows' txids: the adoptions it imported. */

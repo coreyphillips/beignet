@@ -24,6 +24,11 @@
  *   writes nothing (v1.1 item 18); after a round, era 0's assembled begin
  *   does not block the record era: the splice goes, locks and is adopted,
  *   and era 0's lock rows are unchanged.
+ * - NOTE-3 (the diff review, P3 then plain): a plain opening converted
+ *   to asset, an in-era splice, then a later conversion back to plain
+ *   over the child. On that plain record over a plain opening the
+ *   signature round's constructor, given the in-era splice's own layout,
+ *   and the proof retention keep 2a's text.
  * - C5 (the 5c2b1 mutation checks, P5): right after the plain record's
  *   adoption (record 1) in the same process, the coordinator holds no era
  *   0 entry either, and an observation of era 0's child writes nothing: a
@@ -361,6 +366,61 @@ describe('Asset splices on a converted channel 2 (#2151 Step 5c2b1, sections 1 a
 				direct(i),
 				'side ' + i + "'s refusals on the asset record at its seed (record 2)"
 			).to.deep.equal({ round: SEED, retain: SEED });
+	});
+
+	it("NOTE-3 (P3 then plain), diff review. on a plain record over a plain opening, the signature round's constructor and retainAssetSpliceExitProofs keep 2a's text (v1.2 item 2)", async () => {
+		const r = await lockRun(s, 'plain');
+		await adoptBoth(r);
+		await expectPayment(r, r.G, 'NOTE-3 a round in the era');
+		const proto = SqliteStorage.prototype as unknown as Record<
+			string,
+			(...a: unknown[]) => unknown
+		>;
+		const original = proto.assetSpliceSignatureRound;
+		const captured = new Map<object, RoundArgs>();
+		proto.assetSpliceSignatureRound = function (
+			this: object,
+			...a: unknown[]
+		): unknown {
+			if (!captured.has(this)) captured.set(this, a as RoundArgs);
+			return original.apply(this, a);
+		};
+		let child: Awaited<ReturnType<typeof assetEraSplice>>;
+		try {
+			child = await assetEraSplice(r, 'NOTE-3');
+		} finally {
+			proto.assetSpliceSignatureRound = original;
+		}
+		const { r2 } = await convertAgain(r, ' NOTE-3 later');
+		await adoptBoth(r2);
+		for (const i of [0, 1] as const) {
+			const store = r2.p.stores[i];
+			const args = captured.get(store);
+			expect(
+				{
+					type: currentTypeOf(r2, i),
+					openingAsset: !!store.loadFinalOpeningSession(r2.p.id)?.assetEvidence
+				},
+				'NOTE-3: side ' + i + "'s plain record over a plain opening"
+			).to.deep.equal({ type: 'plain', openingAsset: false });
+			expect(
+				{
+					round: args
+						? outcome((): unknown => store.assetSpliceSignatureRound(...args))
+						: 'no in-era signature round',
+					retain: outcome((): unknown =>
+						retainAssetSpliceExitProofs(
+							store,
+							r2.p.id,
+							spliceReceiptsOf(r2, i).find(
+								(e): boolean => e.candidate.fundingTxid === child.txid
+							)!
+						)
+					)
+				},
+				'NOTE-3: side ' + i + "'s refusals on the plain record"
+			).to.deep.equal({ round: TWO_A, retain: TWO_A });
+		}
 	});
 
 	it("C5 (P5), the 5c2b1 mutation checks. right after the plain record's adoption (record 1) in the same process, neither coordinator holds era 0's child and an observation of it at another block writes nothing (v1.1 item 18)", async () => {

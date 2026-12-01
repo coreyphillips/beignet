@@ -9,7 +9,9 @@
  *   the child, the depth is driven by the child's availability through
  *   the asset gate, and a payment goes.
  * - K7 (P3): an in-era begin with an HTLC pending counts toward the
- *   transport's capacity cap, and expires at its HTLC deadline.
+ *   transport's capacity cap, and expires at its HTLC deadline. At its
+ *   end a hold alone keeps the record's own path (the diff review's
+ *   NOTE-1): the gate off, and the record's watch clears a close.
  * - M3, M9, M11 and M12 (the 5c2b1 mutation checks, P3): after the
  *   adoption and a restart, with the record's funding and the child's
  *   watch at depth, the child is unavailable and the asset gate off until
@@ -17,10 +19,22 @@
  *   term); once observed, losing the child's depth alone turns the gate
  *   off (its watch term), and the child's watch at depth alone clears a
  *   close (its close clearing).
+ * - The diff review's SHOULD-2 and SHOULD-1, at K5's end: a conversion's
+ *   hold planted with the child's coordinator state untouched turns the
+ *   asset gate off, and the listing keeps the hold's own flag (ERRORED,
+ *   balances listed); the era's own `reconcile` of the child with it
+ *   is data loss (balances zero).
+ * - NOTE-1 (P3, two cases): era 0's rule for the asset gate. While side
+ *   0's adopted child awaits its import the gate is off, though the
+ *   record's funding is at depth, and on once the retried import lands;
+ *   under the era's own `reconcile` of a pending child, with no child
+ *   imported, the gate is off too.
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
+import { plant } from './helpers/conversion-funding';
 import { STUB_COIN, type IWireMessage } from './helpers/conversion-managers';
+import { ChannelState } from '../../src/lightning/channel/types';
 import {
 	addAssetHtlc,
 	adoptBoth,
@@ -30,15 +44,45 @@ import {
 	depthGates,
 	expectPayment,
 	forgetFunding,
+	fundAssetEraSplice,
+	importedOf,
+	listingOf,
 	lockRun,
 	observeAssetChild,
+	observeAssetChildRefusingImport,
 	plantClose,
 	restartOver,
+	setFundingDepth,
 	settleLong,
 	startAssetEraSplice,
 	updateHeightOf,
 	type ILockRun
 } from './helpers/conversion-lock';
+
+/**
+ * A conversion's hold on side i: its `reconcile` after the adoption,
+ * planted as reorg-3's J cases plant it; the manager's memo of the hold is
+ * read again, as the conversion lock's `reconciled` step makes it.
+ */
+function plantHold(r: ILockRun, i: 0 | 1): void {
+	plant(r.p.stores[i], r.p.id, {
+		kind: 'conversion-lock',
+		digest: r.digest,
+		event: {
+			kind: 'reconcile',
+			terms: {
+				channelId: r.p.id,
+				txid: r.cand,
+				outputIndex: r.candIndex,
+				finalDigest: r.digest,
+				minimumDepth: r.depth
+			}
+		}
+	});
+	(
+		r.p.managers[i] as unknown as { conversionHolds: Map<string, boolean> }
+	).conversionHolds.delete(r.p.id);
+}
 
 /** A private member of side i's asset splice transport, called. */
 function transportCall<R>(
@@ -108,6 +152,49 @@ async function expectChildDepth(r: ILockRun, label: string): Promise<void> {
 		).to.deep.equal([['assetSpliceSpendable', true]]);
 	}
 	await expectPayment(r, r.K, label + ' with the record forgotten');
+	// The hold (diff review SHOULD-2), with the child's coordinator state
+	// untouched.
+	for (const i of [0, 1] as const) {
+		plantHold(r, i);
+		expect(
+			depthGates(r, i),
+			label + ': side ' + i + "'s asset gate is off under the hold"
+		).to.deep.equal([['assetSpliceSpendable', false]]);
+		const held = listingOf(r, i);
+		expect(
+			{
+				state: held.state,
+				balance: BigInt(String(held.localBalanceMsat)) > 0n
+			},
+			label +
+				': side ' +
+				i +
+				"'s listing keeps the hold's own flag, its balances listed (SHOULD-1)"
+		).to.deep.equal({ state: ChannelState.ERRORED, balance: true });
+		// The era's own `reconcile` of the child, beside the hold.
+		const store = r.p.stores[i];
+		store.appendAssetSpliceEvent(r.p.id, store.readAssetSpliceJournal(r.p.id), {
+			kind: 'asset-splice-lock',
+			event: {
+				kind: 'reconcile',
+				terms: {
+					channelId: r.p.id,
+					txid: child.txid,
+					outputIndex: child.index,
+					finalDigest: child.digest,
+					minimumDepth: child.depth
+				}
+			}
+		});
+		const lost = listingOf(r, i);
+		expect(
+			{ state: lost.state, balance: String(lost.localBalanceMsat) },
+			label +
+				': side ' +
+				i +
+				"'s listing is data loss under the era's own reconcile and the hold (SHOULD-1)"
+		).to.deep.equal({ state: ChannelState.ERRORED, balance: '0' });
+	}
 }
 
 describe('Asset splices on a converted channel 3 (#2151 Step 5c2b1, sections 3 and 6)', function () {
@@ -185,6 +272,58 @@ describe('Asset splices on a converted channel 3 (#2151 Step 5c2b1, sections 3 a
 		}
 	});
 
+	it("NOTE-1 (P3), diff review. side 0's adopted child awaits its import: the asset gate is off, though the record's funding is at depth, and on once the retried import lands (era 0's rule, section 6)", async () => {
+		const r = await p3(s);
+		await expectPayment(r, r.G, 'NOTE-1 a round in the era');
+		const child = await fundAssetEraSplice(r, 'NOTE-1');
+		await observeAssetChildRefusingImport(r, child, 'NOTE-1');
+		expect(
+			[depthGates(r, 0), depthGates(r, 1)],
+			"NOTE-1: side 0's gate is off while its import is awaited; side 1's follows its imported child"
+		).to.deep.equal([
+			[['assetSpliceSpendable', false]],
+			[['assetSpliceSpendable', true]]
+		]);
+		await r.p.managers[0].retryAssetSpliceLocks(r.p.id);
+		await settleLong(r.p);
+		expect(
+			importedOf(r, 0),
+			"NOTE-1: side 0's retried import lands"
+		).to.include(child.txid);
+		expect(
+			depthGates(r, 0),
+			"NOTE-1: side 0's gate follows the imported child"
+		).to.deep.equal([['assetSpliceSpendable', true]]);
+	});
+
+	it("NOTE-1 (P3), diff review. the era's own reconcile of a pending child, with no child imported: the asset gate is off, as in era 0 (section 6)", async () => {
+		const r = await p3(s);
+		await expectPayment(r, r.G, 'NOTE-1 b a round in the era');
+		const child = await fundAssetEraSplice(r, 'NOTE-1 b');
+		expect(
+			depthGates(r, 0),
+			"NOTE-1 b: side 0's record funding gives the depth while the child is pending"
+		).to.deep.equal([['assetSpliceSpendable', true]]);
+		const store = r.p.stores[0];
+		store.appendAssetSpliceEvent(r.p.id, store.readAssetSpliceJournal(r.p.id), {
+			kind: 'asset-splice-lock',
+			event: {
+				kind: 'reconcile',
+				terms: {
+					channelId: r.p.id,
+					txid: child.txid,
+					outputIndex: child.index,
+					finalDigest: child.digest,
+					minimumDepth: child.depth
+				}
+			}
+		});
+		expect(
+			depthGates(r, 0),
+			"NOTE-1 b: side 0's gate is off under the era's own reconcile"
+		).to.deep.equal([['assetSpliceSpendable', false]]);
+	});
+
 	it('K7 (P3). an in-era begin with an HTLC pending counts toward the capacity cap and expires at its HTLC deadline (section 3)', async () => {
 		const r = await p3(s);
 		await expectPayment(r, r.G, 'K7 a round in the era');
@@ -251,5 +390,16 @@ describe('Asset splices on a converted channel 3 (#2151 Step 5c2b1, sections 3 a
 		).to.include('Asset splice reached its HTLC quiescence deadline');
 		r.p.link.clearRules();
 		r.p.link.held.splice(0);
+		// A hold alone, with no in-era child imported and none of the era's
+		// own `reconcile`, keeps the record's own path (the diff review's
+		// NOTE-1): the gate is off, and the record's watch at depth clears a
+		// close on its funding.
+		plantHold(r, 0);
+		setFundingDepth(r, 0, r.cand, true);
+		plantClose(r, 0, r.cand + ':' + r.candIndex);
+		expect(
+			[depthGates(r, 0), closeKept(r, 0)],
+			"side 0's record path under a hold alone: the gate off, the close cleared by the record's watch"
+		).to.deep.equal([[['assetSpliceSpendable', false]], false]);
 	});
 });

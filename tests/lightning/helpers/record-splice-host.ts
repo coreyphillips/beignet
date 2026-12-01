@@ -32,7 +32,10 @@ import type {
 import { buildFinalSpliceCandidate } from '../../../src/lightning/channel/final-splice-candidate';
 import { decodeCommitmentSignedMessage } from '../../../src/lightning/message/channel-commitment';
 import { createTaprootFundingScript } from '../../../src/lightning/script/funding-taproot';
-import type { IAssetSpliceExitBranch } from '../../../src/lightning/storage/asset-splice-exit-proofs';
+import {
+	assetUpdateFundingMembers,
+	type IAssetSpliceExitBranch
+} from '../../../src/lightning/storage/asset-splice-exit-proofs';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { assetUpdateTestHost } from './asset-splice-update';
 import {
@@ -68,18 +71,24 @@ export function spliceCoin(label: string): Transaction {
 	return tx;
 }
 
-/** The stored parent member on `outpoint`: the latest secured state's member. */
+/**
+ * The stored parent member on `outpoint`: a member of the latest secured
+ * state, its round's own or, for an in-era child no round has signed
+ * since its splice, the child its receipt at that state adds
+ * (`assetUpdateFundingMembers`).
+ */
 export function parentMember(
 	store: SqliteStorage,
 	id: string,
 	outpoint: IAssetSpliceContext['oldOutpoint']
 ): IAssetSpliceExitBranch {
 	const txid = Buffer.from(outpoint.hash).reverse().toString('hex');
-	const member = store
-		.assetSpliceUpdateHead(id)
-		.committed?.members.find(
-			(b) => b.fundingTxid === txid && b.outputIndex === outpoint.index
-		);
+	const committed = store.assetSpliceUpdateHead(id).committed;
+	const member = (
+		committed ? assetUpdateFundingMembers(store, id, committed) : []
+	).find(
+		(b): boolean => b.fundingTxid === txid && b.outputIndex === outpoint.index
+	);
 	if (!member) throw new Error('record splice host: no parent member');
 	return JSON.parse(JSON.stringify(member)) as IAssetSpliceExitBranch;
 }
