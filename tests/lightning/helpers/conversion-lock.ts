@@ -1457,20 +1457,14 @@ export function expectParentGate(
 // ---------------------------------------------------------------------------
 
 /**
- * The texts the 5c2a cases meet, exact, kept here as literals: the plain
- * splice refusal an asset current type keeps (section 3), and the base's
- * texts that 5c2a lifts on a plain record: the splice transport's missing
- * depth evidence (section 0's P1, v1.1 item 6), the record reader's and
- * the terms' parent refusals (sections 4 and 5), the asset exit choice
- * (v1.1 item 8) and P2b's conservation failure (section 2). The 2a splice
- * text is `LOCK_5C1_TEXTS.splice`.
+ * The texts the 5c2a cases assert, exact, kept here as literals: the plain
+ * splice refusal an asset current type keeps (section 3), the record
+ * reader's parent refusal (section 5, v1.1 item 3) and P2b's conservation
+ * failure (section 2). The 2a splice text is `LOCK_5C1_TEXTS.splice`.
  */
 export const LOCK_5C2A_TEXTS = {
 	plainOnly: 'Final splice requires a plain final channel',
-	noDepth: 'Starting a splice requires live funding depth',
 	recordParent: 'Channel type record parent is not the live funding',
-	termsParent: 'Asset conversion terms name a different parent',
-	assetExit: 'Select the matching asset funding outpoint for this exit',
 	conservation: 'Commitment balances and HTLCs do not conserve channel capacity'
 } as const;
 

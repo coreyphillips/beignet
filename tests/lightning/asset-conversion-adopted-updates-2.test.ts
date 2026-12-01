@@ -1,10 +1,11 @@
 /**
  * #2151 Step 5a, contract sections 2.5, 5.3 to 5.5 and 6.1 (with amendment
  * v2.1 item 3 and v2.2 items 1 and 3): after the confirmation, a force
- * close on the record funding, the listing (with a plain parent that is an
- * adopted plain splice), the depth with an opening at depth 6 and lockDepth
- * 3, a restart after adoption, and a repeated splice_locked. Each case
- * runs on both pairs. The cases up to the confirmation are in
+ * close on the record funding, the listing (and, U7b, since #2151 Step
+ * 5c2a, a plain record over an adopted era 0 plain splice), the depth with
+ * an opening at depth 6 and lockDepth 3, a restart after adoption, and a
+ * repeated splice_locked. Each case runs on both pairs but U7b, which runs
+ * on the plain one. The cases up to the confirmation are in
  * asset-conversion-adopted-updates-1.test.ts.
  */
 import { createHash } from 'crypto';
@@ -22,7 +23,7 @@ import {
 	encodeChannelReestablishMessage
 } from '../../src/lightning/message/channel-reestablish';
 import type { IWireMessage } from './helpers/conversion-managers';
-import { PAIR_HEIGHT } from './helpers/conversion-managers';
+import { PAIR_HEIGHT, STUB_COIN } from './helpers/conversion-managers';
 import {
 	candidateOutpoint,
 	candidateTx,
@@ -37,9 +38,11 @@ import {
 	adoptBoth,
 	adopted,
 	confirmedRows,
+	convertAgain,
 	deferred,
 	deliverNow,
 	DIRECTION,
+	listedFundingOf,
 	lockKinds,
 	lockRun,
 	lockRunOf,
@@ -115,7 +118,10 @@ describe('Asset conversion adopted updates 2 (#2151 Step 5a, sections 2.5, 5.3 t
 	this.timeout(180000);
 	const s = scratch('conversion-adopted-updates-2-');
 	after(() => s.release());
-	afterEach(() => sinon.restore());
+	afterEach(() => {
+		sinon.restore();
+		STUB_COIN.salt = '';
+	});
 
 	for (const kind of PAIRS) {
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
@@ -173,13 +179,16 @@ describe('Asset conversion adopted updates 2 (#2151 Step 5a, sections 2.5, 5.3 t
 
 			// Rewritten for #2151 Step 5c2a: the case stubbed
 			// `loadFinalSpliceAttempts` to return the era 0 splice on a recorded
-			// channel. Since 5c2a the reader returns the record's era only, so
+			// channel. Since 5c2a the reader returns the current era only, so
 			// that state cannot occur, and the listing takes the era's adopted
 			// splice ahead of the record's funding (5c2a v1.1 item 14). The
-			// intent is pinned through the real reader instead: a real era 0
-			// splice, then a conversion adopted over it.
+			// intent, a record's funding is listed and never the era 0 splice it
+			// replaced, can break since 5c2a only on a plain record (an asset
+			// record reads no plain attempt), so it is pinned through the real
+			// reader on one: a plain opening spliced in era 0, to asset, and
+			// back to plain (5c2a's G3 shape, the 5c2a diff review's S1).
 			if (kind === 'plain')
-				it("U7b. on a plain pair whose parent is an adopted era 0 plain splice, the record's era reads no attempt and the listing names the record's funding, not the splice's (5.4, v2.2 item 3, through the real reader since 5c2a)", async () => {
+				it("U7b. a plain record over an adopted era 0 plain splice (a spliced plain opening, to asset, back to plain): the record's era reads no attempt and the listing names record 2's funding and capacity, not the era 0 splice's (5.4, v2.2 item 3, through the real reader since 5c2a)", async () => {
 					const f = await splicedPlainPair(s, 'none');
 					const run = await startFunding(f.p, 0);
 					await run.start.done;
@@ -192,22 +201,29 @@ describe('Asset conversion adopted updates 2 (#2151 Step 5a, sections 2.5, 5.3 t
 						f.child.getId()
 					);
 					await adoptBoth(r);
-					const value = BigInt(candidateTx(r).outs[r.candIndex].value);
+					const { r2 } = await convertAgain(r, ' U7b');
+					await adoptBoth(r2);
+					const value = String(candidateTx(r2).outs[r2.candIndex].value);
 					for (const i of [0, 1] as const) {
 						expect(
-							r.p.stores[i].loadFinalSpliceAttempts(r.p.id),
+							recordsOf(r2, i).map((x) => x.type),
+							'side ' + i + "'s records: record 2 is plain"
+						).to.deep.equal(['asset', 'plain']);
+						expect(
+							r2.p.stores[i].loadFinalSpliceAttempts(r2.p.id),
 							'side ' +
 								i +
-								"'s record era reads no attempt: the era 0 splice is not in it"
+								"'s record 2 era reads no attempt: the era 0 splice is not in it"
 						).to.deep.equal([]);
-						const info = r.p.managers[i].finalOpeningInfo(r.p.channelId)[0];
 						expect(
-							{
-								fundingTxid: info.fundingTxid,
-								fundingSatoshis: info.fundingSatoshis
-							},
-							'side ' + i + " lists the record's funding"
-						).to.deep.equal({ fundingTxid: r.cand, fundingSatoshis: value });
+							listedFundingOf(r2, i),
+							'side ' +
+								i +
+								" lists record 2's funding and capacity, not the era 0 splice's"
+						).to.deep.equal({
+							outpoint: r2.cand + ':' + r2.candIndex,
+							satoshis: value
+						});
 					}
 				});
 
