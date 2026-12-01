@@ -827,8 +827,9 @@ export class SqliteStorage implements IStorageBackend {
 		this.assertAssetSpliceAuthority(this.requireOpeningAuthority());
 		const typeRecord = this.channelTypeState(channelId)?.current.record;
 		if (typeRecord?.type === 'asset') {
-			// The asset base: the record's member is the active funding, and
-			// splices after a record are refused in #2151 step 2a.
+			// The asset base: the record's member is the active funding, since an
+			// asset record's asset splices stay refused until #2151 Step 5c2b
+			// (Step 5c2a lets only a plain record splice).
 			const member = copyJson((typeRecord.seed as IFinalAssetSeed).members[0]);
 			const base = outpointOf(typeRecord.funding);
 			const info = assetWalletFundingInfo(
