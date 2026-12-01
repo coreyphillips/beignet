@@ -42,7 +42,9 @@ import {
 	type SqliteStorage
 } from '../../../src/lightning/storage/sqlite-storage';
 import type { IAssetSpliceAnchor } from '../../../src/lightning/channel/asset-splice-lock';
+import type { IAssetSpliceConfirmation } from '../../../src/lightning/channel/asset-splice-confirmation';
 import { assetSpliceUpdateHead } from '../../../src/lightning/storage/asset-update-history';
+import type { IAssetSpliceExitProofs } from '../../../src/lightning/storage/asset-splice-exit-proofs';
 import {
 	assetTypePair,
 	plainTypePair,
@@ -51,6 +53,7 @@ import {
 import {
 	deviceAuthority,
 	openingParent,
+	TEXT,
 	typed,
 	type IChannelTypeRecord
 } from './channel-type-record';
@@ -92,6 +95,11 @@ import {
 } from '../../../src/lightning/message/custom';
 import type { IConversionPair, IWireMessage } from './conversion-managers';
 import { giverSide } from './conversion-funding';
+import {
+	installRecordSplice,
+	RECORD_SPLICE,
+	type RecordSpliceCalls
+} from './record-splice-host';
 
 // ---------------------------------------------------------------------------
 // Texts (section 10 and v2.1)
@@ -1803,5 +1811,363 @@ export function rewriteTlv5(
 		);
 	};
 }
+
+// ---------------------------------------------------------------------------
+// #2151 Step 5c2b1: asset splices on a converted channel's asset record
+// ---------------------------------------------------------------------------
+
+/**
+ * The texts the 5c2b1 cases assert, exact, kept here as literals: the
+ * seed refusal (section 1), and the base texts the cases meet. 2a's text,
+ * which a plain record keeps (v1.1 item 9 as v1.2 item 2 rewrites it), is
+ * `LOCK_5C1_TEXTS.splice`.
+ */
+export const LOCK_5C2B1_TEXTS = {
+	seed: TEXT.spliceSeed,
+	idle: 'Asset splice requires an idle channel and bilateral feature negotiation',
+	waitingFunding: 'Asset update is waiting for verified live funding',
+	fundedReady: 'Asset conversion requires a funded ready channel',
+	inProgress: 'An asset commitment update is still in progress'
+} as const;
+
+/** An in-era asset splice child: an era child with its receipt's digest and depth. */
+export interface IAssetEraChild extends IEraChild {
+	/** The receipt's final digest. */
+	digest: string;
+	/** The receipt's minimum depth (the splice's lock depth). */
+	depth: number;
+	/** The receipt's state number. */
+	state: string;
+	/** Each side's record splice host calls, which go on after the start. */
+	calls: [RecordSpliceCalls, RecordSpliceCalls];
+}
+
+/** The options of an asset splice start: the side, and the lock depth. */
+export interface IAssetSpliceStart {
+	from?: 0 | 1;
+	depth?: number;
+}
+
+/**
+ * Side `from` (default 0) starts an asset splice through its manager, with
+ * a record splice host over a coin of `label` installed on both sides,
+ * and the link runs until idle: 'ok' or 'throws: <text>', with each side's
+ * host calls.
+ */
+export async function startAssetEraSplice(
+	r: Pick<IExitPair, 'p'>,
+	label: string,
+	options: IAssetSpliceStart = {}
+): Promise<{ out: string; calls: [RecordSpliceCalls, RecordSpliceCalls] }> {
+	const calls = installRecordSplice(r.p, label);
+	let out = 'ok';
+	try {
+		await r.p.managers[options.from ?? 0].startAssetSplice(r.p.channelId, {
+			fundingFeeratePerkw: RECORD_SPLICE.feerate,
+			minimumDepth: options.depth ?? 3
+		});
+	} catch (e) {
+		out = 'throws: ' + (e instanceof Error ? e.message : String(e));
+	}
+	for (let k = 0; k < 4; k++) await settleLong(r.p);
+	return { out, calls };
+}
+
+/** The `exit-proofs` receipts of side i's asset splice scope, in order. */
+export function spliceReceiptsOf(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): IAssetSpliceExitProofs[] {
+	return r.p.stores[i]
+		.readAssetSpliceJournal<{
+			kind: string;
+			evidence?: IAssetSpliceExitProofs;
+		}>(r.p.id)
+		.records.flatMap((x) =>
+			x.kind === 'exit-proofs' && x.evidence ? [x.evidence] : []
+		);
+}
+
+/** The last asset splice child side i assembled (its `assembled` stage), if any. */
+export function assembledChildOf(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): Transaction | undefined {
+	const last = r.p.stores[i]
+		.readAssetSpliceJournal<{ kind: string; field?: string; hex?: string }>(
+			r.p.id
+		)
+		.records.filter(
+			(x) => x.kind === 'peer-splice-stage' && x.field === 'assembled'
+		)
+		.at(-1);
+	return last?.hex ? Transaction.fromHex(last.hex) : undefined;
+}
+
+/**
+ * Side `from` starts an asset splice-in through its manager and both sides
+ * hold the same assembled child with its receipt, unconfirmed (asserted).
+ */
+export async function fundAssetEraSplice(
+	r: Pick<IExitPair, 'p'>,
+	label: string,
+	options: IAssetSpliceStart = {}
+): Promise<IAssetEraChild> {
+	const earlier = assembledChildOf(r, 0)?.getId();
+	const { out, calls } = await startAssetEraSplice(r, label, options);
+	expect(
+		out,
+		label + ': side ' + (options.from ?? 0) + ' starts the asset splice'
+	).to.equal('ok');
+	const children = [0, 1].map((i) => assembledChildOf(r, i as 0 | 1)?.getId());
+	expect(children[0], label + ': side 0 holds an assembled child').to.be.a(
+		'string'
+	);
+	expect(
+		children[0],
+		label + ': side 0 assembles a new child, not an earlier splice'
+	).to.not.equal(earlier);
+	expect(
+		children[1],
+		label + ': side 1 holds the same assembled child'
+	).to.equal(children[0]);
+	const tx = assembledChildOf(r, 0)!;
+	const receipt = spliceReceiptsOf(r, 0)
+		.filter((e) => e.candidate.fundingTxid === tx.getId())
+		.at(-1);
+	expect(receipt, label + ": side 0 retains the child's receipt").to.not.equal(
+		undefined
+	);
+	const index = receipt!.candidate.outputIndex;
+	return {
+		tx,
+		txid: tx.getId(),
+		index,
+		outpoint: tx.getId() + ':' + index,
+		value: tx.outs[index].value,
+		digest: receipt!.finalDigest,
+		depth: receipt!.minimumDepth,
+		state: receipt!.stateNumber,
+		calls
+	};
+}
+
+/**
+ * The chain watcher's reports of an asset splice child to `sides`: the
+ * child is placed on the run's headers above their tip (once) at its lock
+ * depth, reported at its height with its depth, and observed by the
+ * coordinator with a proof from the headers; the link then runs until
+ * idle, so a side that locks sends splice_locked and adopts once both did.
+ */
+export async function observeAssetChild(
+	r: ILockRun,
+	child: IAssetEraChild,
+	sides: readonly (0 | 1)[] = [0, 1]
+): Promise<void> {
+	if (child.height === undefined) {
+		child.height = r.chain.tipHeight + 1;
+		r.chain.include(child.txid, child.height, child.height + child.depth - 1);
+	}
+	const height = child.height;
+	for (const i of sides) {
+		const m = r.p.managers[i];
+		m.handleNewBlock(r.chain.tipHeight);
+		m.observeFinalFunding(r.p.id, child.txid, height, false);
+		m.handleFundingConfirmed(r.p.channelId, child.txid as never);
+	}
+	for (const i of sides)
+		await r.p.managers[i].observeAssetSpliceFunding(
+			r.p.id,
+			child.txid,
+			height,
+			(h: number): Promise<IAssetSpliceAnchor> => r.chain.prove(child.txid, h),
+			(): boolean => true
+		);
+	for (let k = 0; k < 4; k++) await settleLong(r.p);
+}
+
+/**
+ * The chain watcher's reports of an in-era child to both sides, as
+ * `observeAssetChild` makes them, while side `refusing`'s host refuses
+ * the child's first import (the diff review's MUST-1 and NOTE-1): that
+ * side holds the bilateral adoption and awaits its import, which the
+ * other side has made (asserted). Later imports go to the host. Returns
+ * the count of that side's import calls.
+ */
+export async function observeAssetChildRefusingImport(
+	r: ILockRun,
+	child: IAssetEraChild,
+	label: string,
+	refusing: 0 | 1 = 0
+): Promise<() => number> {
+	const host = r.p.dualFunding[refusing] as unknown as {
+		confirmSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
+	};
+	const confirm = host.confirmSpliceFunding.bind(host);
+	let imports = 0;
+	host.confirmSpliceFunding = async (
+		ctx: IAssetSpliceConfirmation
+	): Promise<void> => {
+		imports++;
+		if (imports === 1) throw new Error('Host import is down');
+		await confirm(ctx);
+	};
+	child.height = r.chain.tipHeight + 1;
+	r.chain.include(child.txid, child.height, child.height + child.depth - 1);
+	for (const i of [0, 1] as const) {
+		const m = r.p.managers[i];
+		m.handleNewBlock(r.chain.tipHeight);
+		m.observeFinalFunding(r.p.id, child.txid, child.height, false);
+		m.handleFundingConfirmed(r.p.channelId, child.txid as never);
+	}
+	for (const i of [0, 1] as const)
+		try {
+			await r.p.managers[i].observeAssetSpliceFunding(
+				r.p.id,
+				child.txid,
+				child.height,
+				(h: number): Promise<IAssetSpliceAnchor> =>
+					r.chain.prove(child.txid, h),
+				(): boolean => true
+			);
+		} catch {
+			// The refused import is this helper's premise.
+		}
+	for (let k = 0; k < 4; k++) await settleLong(r.p);
+	const other = (1 - refusing) as 0 | 1;
+	expect(
+		{
+			imports,
+			awaiting: r.p.stores[refusing].loadAssetSpliceFundingInfo(r.p.id)
+				.awaitingImport,
+			imported: [importedOf(r, refusing), importedOf(r, other)].map(
+				(x): boolean => x.includes(child.txid)
+			)
+		},
+		label +
+			': side ' +
+			refusing +
+			"'s import is refused once and awaited; side " +
+			other +
+			' imports the child'
+	).to.deep.equal({ imports: 1, awaiting: true, imported: [false, true] });
+	return (): number => imports;
+}
+
+/** Side i's `asset-splice-imported` rows' txids: the adoptions it imported. */
+export const importedOf = (r: Pick<IExitPair, 'p'>, i: 0 | 1): string[] =>
+	r.p.stores[i]
+		.readAssetSpliceJournal<{ kind: string; txid?: string }>(r.p.id)
+		.records.flatMap((x) =>
+			x.kind === 'asset-splice-imported' && x.txid ? [x.txid] : []
+		);
+
+/**
+ * The full in-era asset splice: funded, mined and observed on both sides,
+ * both lock over the link and both import the child (asserted).
+ */
+export async function assetEraSplice(
+	r: ILockRun,
+	label: string,
+	options: IAssetSpliceStart = {}
+): Promise<IAssetEraChild> {
+	const child = await fundAssetEraSplice(r, label, options);
+	await observeAssetChild(r, child);
+	for (const i of [0, 1] as const)
+		expect(
+			importedOf(r, i),
+			label + ': side ' + i + ' adopts and imports the child'
+		).to.include(child.txid);
+	return child;
+}
+
+/** Side i's committed asset round members, as sorted `txid:index`. */
+export function roundMembersOf(r: Pick<IExitPair, 'p'>, i: 0 | 1): string[] {
+	return (
+		assetSpliceUpdateHead(r.p.stores[i], r.p.id).committed?.members.map(
+			(m) => m.fundingTxid + ':' + m.outputIndex
+		) ?? []
+	).sort();
+}
+
+/** Side i's committed asset state number, or 'none'. */
+export const committedHeightOf = (r: Pick<IExitPair, 'p'>, i: 0 | 1): string =>
+	assetSpliceUpdateHead(r.p.stores[i], r.p.id).committed?.height ?? 'none';
+
+/** Side i's asset splice funding info: the active and pending candidates as `txid:index`. */
+export function assetFundingOf(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): { active: string; pending: string[] } {
+	const info = r.p.stores[i].loadAssetSpliceFundingInfo(r.p.id);
+	const at = (b: { fundingTxid: string; outputIndex: number }): string =>
+		b.fundingTxid + ':' + b.outputIndex;
+	return {
+		active: info.active ? at(info.active.candidate) : 'none',
+		pending: info.pending.map((e) => at(e.candidate))
+	};
+}
+
+/** The fields of side i's listing a pending or adopted asset splice changes. */
+export function spliceListingOf(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): Record<string, unknown> {
+	const info = r.p.managers[i].finalOpeningInfo(r.p.channelId)[0] as unknown as
+		| Record<string, unknown>
+		| undefined;
+	return {
+		state: info?.state,
+		fundingTxid: info?.fundingTxid,
+		fundingOutputIndex: info?.fundingOutputIndex,
+		fundingSatoshis: String(info?.fundingSatoshis),
+		payThroughSplice: info?.payThroughSplice,
+		pendingSpliceTxid: info?.pendingSpliceTxid
+	};
+}
+
+/**
+ * Side `from` adds one HTLC of `tag` in the asset type and the round goes
+ * (asserted); the HTLC stays pending. Returns its preimage and hash.
+ */
+export async function addAssetHtlc(
+	r: Pick<IExitPair, 'p'>,
+	from: 0 | 1,
+	tag: string
+): Promise<{ preimage: Buffer; hash: Buffer; id: bigint }> {
+	const pm = paymentOf(tag);
+	const id = assetSpliceUpdateHead(r.p.stores[from], r.p.id).nextLocalId;
+	let refused: string | undefined;
+	try {
+		await r.p.managers[from].startAssetSpliceUpdate(r.p.channelId, [
+			{
+				kind: 'add',
+				htlc: {
+					id,
+					offeredBy: 'local',
+					amountMsat: 1_000_000n,
+					paymentHash: pm.hash,
+					cltvExpiry: PAIR_HEIGHT + 200,
+					allocations: []
+				}
+			}
+		] as never);
+	} catch (e) {
+		refused = e instanceof Error ? e.message : String(e);
+	}
+	await settleLong(r.p);
+	expect(
+		refused,
+		'side ' + from + ' adds an asset HTLC (' + tag + ')'
+	).to.equal(undefined);
+	return { ...pm, id };
+}
+
+/** The coordinator of side i: whether it holds an entry for `txid`. */
+export const coordinatorHas = (
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1,
+	txid: string
+): boolean => r.p.managers[i].hasAssetSpliceWatch(r.p.id, txid);
 
 export { PAIR_HEIGHT, settleLong };

@@ -484,7 +484,8 @@ function branchPayoutViews(
 		holder: 'local' | 'remote',
 		height: string,
 		feerate: number,
-		digest: string
+		digest: string,
+		splice?: IAssetOpeningPayout['splice']
 	): IAssetPayoutMatch[] => {
 		const local = holder === 'local';
 		const protection = authority(
@@ -509,13 +510,17 @@ function branchPayoutViews(
 				state: BigInt(height),
 				fundingProofs: b.fundingProofs,
 				exitProofs: local ? b.localProofs! : b.remoteProofs,
-				splice: undefined,
-				update: {
-					roundDigest: digest,
-					stateNumber: height,
-					fundingTxid: b.fundingTxid,
-					fundingOutputIndex: b.outputIndex
-				},
+				// A retained splice's candidate names its receipt, which a host
+				// looks its proofs up by; a round's member names the round.
+				splice,
+				update: splice
+					? undefined
+					: {
+							roundDigest: digest,
+							stateNumber: height,
+							fundingTxid: b.fundingTxid,
+							fundingOutputIndex: b.outputIndex
+					  },
 				history,
 				lineage: retainedAssetFundingLineage(
 					storage,
@@ -560,6 +565,38 @@ function branchPayoutViews(
 					round.feerate,
 					round.digest
 				);
+	// The era's retained splices (#2151 Step 5c2b1, section 7 and v1.1 item
+	// 7): a commitment on an in-era child at the splice's own state lives
+	// only in its receipt, as an era 0 splice's does. The parent branch at
+	// that state is the round's member, matched above; the candidate branch
+	// is matched here by its commitments, with the authority at the
+	// receipt's state, live and as a past era.
+	for (const e of publishableAssetSpliceEvidence(
+		storage.loadAssetEraRows(id, record.funding),
+		id
+	)) {
+		const b = e.candidate;
+		if (b.fundingTxid !== branch.txid || b.outputIndex !== branch.outputIndex)
+			continue;
+		for (const holder of holders) {
+			const tx = Transaction.fromHex(
+				holder === 'local' ? b.localCommitment : b.remoteCommitment
+			);
+			if (tx.getId() !== parent.getId()) continue;
+			const state = history.states.get(BigInt(e.stateNumber));
+			if (!state || state.digest !== e.priorDigest)
+				throw Error(
+					'Historical asset splice is missing its signed predecessor'
+				);
+			return matched(b, holder, e.stateNumber, state.feerate, state.digest, {
+				finalDigest: e.finalDigest,
+				stateNumber: e.stateNumber,
+				generation: 'candidate',
+				fundingTxid: b.fundingTxid,
+				fundingOutputIndex: b.outputIndex
+			});
+		}
+	}
 	return [];
 }
 

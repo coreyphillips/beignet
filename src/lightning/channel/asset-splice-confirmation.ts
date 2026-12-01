@@ -189,22 +189,38 @@ export class AssetSpliceConfirmationCoordinator {
 		}
 	}
 
+	/**
+	 * Register the current asset era's publishable splices (#2151 Step
+	 * 5c2b1, section 6): the opening's with no record, an asset record's own
+	 * by the era rule from its funding, and none for a plain record. A
+	 * channel's entries of an earlier era go first, as a start drops them, so
+	 * a call once a record adopted a conversion leaves none of them to ask
+	 * the wallet, send `splice_locked` or write a lock row (v1.1 item 18).
+	 */
 	restore(id?: string): void {
 		if (!this.store.canSpliceDualFundedAssets) return;
 		for (const channel of id
 			? [id]
 			: this.store.loadFinalOpenings().map((c) => c.channelId)) {
 			const session = this.store.loadFinalOpeningSession(channel);
-			// Splice confirmations belong to the opening's asset era: none follow a record.
-			if (
-				!session?.assetEvidence ||
-				channelTypeRecordsOf(this.store, channel).length
-			)
-				continue;
-			const { records } =
-				this.store.readAssetSpliceJournal<AssetSpliceExitEvent>(channel);
-			for (const e of publishableAssetSpliceEvidence(records, channel))
-				this.register(e, session.peer);
+			if (!session) continue;
+			const record = channelTypeRecordsOf(this.store, channel).at(-1);
+			const rows = record
+				? record.type === 'asset'
+					? this.store.loadAssetEraRows(channel, record.funding)
+					: []
+				: session.assetEvidence
+				? this.store.readAssetSpliceJournal<AssetSpliceExitEvent>(channel)
+						.records
+				: [];
+			const era = publishableAssetSpliceEvidence(rows, channel);
+			for (const [k, e] of this.entries)
+				if (
+					e.terms.channelId === channel &&
+					!era.some((r): boolean => r.candidate.fundingTxid === e.terms.txid)
+				)
+					this.entries.delete(k);
+			for (const e of era) this.register(e, session.peer);
 		}
 	}
 	suspend(id: string, txid: string): void {

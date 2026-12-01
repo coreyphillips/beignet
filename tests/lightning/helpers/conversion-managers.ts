@@ -70,6 +70,7 @@ import { createTaprootFundingScript } from '../../../src/lightning/script/fundin
 import { buildAssetSpliceCommitment } from '../../../src/lightning/channel/final-opening-commitment';
 import type { IAssetOpenExit } from '../../../src/lightning/channel/asset-opening-provider';
 import { assetUpdateHistory } from '../../../src/lightning/storage/asset-update-history';
+import { assetUpdateFundingMembers } from '../../../src/lightning/storage/asset-splice-exit-proofs';
 import type { IAssetSpliceHolderRecovery } from '../../../src/lightning/storage/asset-splice-recovery';
 import {
 	branchCommitmentType,
@@ -1782,13 +1783,22 @@ export function parentBalancesMsat(
 				remote: BigInt(member.localRecovery.remoteBalanceMsat)
 			};
 		// #2151 Step 4b (W3): with no committed state, an adopted asset
-		// splice's candidate is the parent.
+		// splice's candidate is the parent. Since #2151 Step 5c2b1 (contract
+		// section 9) also an adopted in-era splice of an asset record with no
+		// round since, whose candidate is the live funding.
 		const adopted = store.loadAdoptedAssetSpliceReceipt(id) as unknown as {
 			candidate?: {
+				fundingTxid: string;
+				outputIndex: number;
 				localRecovery: { localBalanceMsat: string; remoteBalanceMsat: string };
 			};
 		} | null;
-		if (!head.committed && adopted?.candidate)
+		if (
+			adopted?.candidate &&
+			(!head.committed ||
+				(adopted.candidate.fundingTxid === current.funding.txid &&
+					adopted.candidate.outputIndex === current.funding.outputIndex))
+		)
 			return {
 				local: BigInt(adopted.candidate.localRecovery.localBalanceMsat),
 				remote: BigInt(adopted.candidate.localRecovery.remoteBalanceMsat)
@@ -3148,7 +3158,10 @@ export function enrolledAssetParent(
 	const current = store.loadFinalChannelType(id)!;
 	const state = assetUpdateHistory(store, id).states.get(stateNumber);
 	if (state) {
-		const member = state.members.find(
+		// The state's members and its splices' candidates (#2151 Step 5c2b1,
+		// section 9): with no round since an in-era splice, the live funding
+		// is a candidate of a receipt at the state.
+		const member = assetUpdateFundingMembers(store, id, state).find(
 			(m) =>
 				m.fundingTxid === current.funding.txid &&
 				m.outputIndex === current.funding.outputIndex

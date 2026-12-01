@@ -1,6 +1,9 @@
 import { deserialize, serialize } from 'v8';
 import { channelTypeRecordsOf } from '../storage/final-channel-type';
-import { assetUpdateHistory } from '../storage/asset-update-history';
+import {
+	assetUpdateHistory,
+	refuseRecordedAssetSplice
+} from '../storage/asset-update-history';
 import type {
 	IAssetUpdateHtlcSigner,
 	IAssetUpdateHtlc,
@@ -47,7 +50,10 @@ import {
 	type verifyAssetSpliceCandidate
 } from './asset-splice-manifest';
 import { validateFinalSpliceReserves } from './final-commitment-reserve';
-import { buildAssetSpliceCommitment } from './final-opening-commitment';
+import {
+	buildAssetSpliceCommitment,
+	type IFinalCommitmentType
+} from './final-opening-commitment';
 import {
 	buildFinalSpliceCandidate,
 	type IFinalFundingReference,
@@ -178,6 +184,10 @@ export class AssetSpliceSignatureRound {
 	private readonly nonceContext: Buffer;
 	private readonly candidateProofHash: string;
 	private readonly minimumDepth: number;
+	/** The opening's own evidence root, which a plain opening lacks. */
+	private readonly originalRoot: Buffer | undefined;
+	/** An asset record's type, in which the round builds and signs (#2151 Step 5c2b1, section 4). */
+	private readonly typeAs: IFinalCommitmentType | undefined;
 
 	constructor(
 		private readonly store: SqliteStorage,
@@ -199,18 +209,25 @@ export class AssetSpliceSignatureRound {
 		this.digest = frozen.finalDigest;
 		this.terms = frozen.terms;
 		const opening = store.loadFinalDaemonOpening(this.id);
-		if (!opening?.session.assetEvidence || !opening.funding)
+		const record = channelTypeRecordsOf(store, this.id).at(-1);
+		// The opening's evidence is the asset base with no record only
+		// (#2151 Step 5c2b1, section 4); a record's splice is refused by its
+		// current type, as at the transport's start.
+		if (!opening?.funding || (!record && !opening.session.assetEvidence))
 			throw new Error(
 				'Splice signatures need the funded original asset channel'
 			);
-		// With no record the asset base is the opening's evidence, which the
-		// reads below take; a recorded channel's splices are refused in 2a.
-		if (channelTypeRecordsOf(store, this.id).length)
-			throw new Error(
-				'Splices of a channel with a recorded type change are not supported yet'
-			);
+		refuseRecordedAssetSplice(store, this.id);
 		this.opening = opening.candidate;
 		this.session = opening.session;
+		const evidence = opening.session.assetEvidence;
+		this.originalRoot = evidence && Buffer.from(evidence.fundingRoot, 'hex');
+		// An asset record's splice builds and signs in the record's type, as
+		// its update rounds do; with no record, in the opening's.
+		this.typeAs = record && {
+			channelType: record.channelType,
+			...(this.originalRoot && { openingRoot: this.originalRoot })
+		};
 		const sameParent = (b: IAssetSpliceExitBranch) =>
 			b.fundingTxid === this.terms.parent.getId() &&
 			b.outputIndex === this.terms.parentIndex &&
@@ -293,7 +310,7 @@ export class AssetSpliceSignatureRound {
 			old.remoteFundingPubkey !== this.terms.oldPeerKey.toString('hex') ||
 			(!parent &&
 				(layout.stateNumber !== 0n ||
-					opening.session.assetEvidence.fundingRoot !==
+					evidence?.fundingRoot !==
 						this.terms.assetFundingRoots!.parent.toString('hex')))
 		)
 			throw new Error('Unrecognized asset splice parent');
@@ -459,7 +476,7 @@ export class AssetSpliceSignatureRound {
 			state,
 			state.htlcs,
 			this.funding[name],
-			Buffer.from(this.session.assetEvidence!.fundingRoot, 'hex'),
+			this.originalRoot as Buffer,
 			{
 				fundingRoot: this.terms.assetFundingRoots![name],
 				toLocal: proofLeaf(exit?.toLocal),
@@ -470,7 +487,8 @@ export class AssetSpliceSignatureRound {
 					output: proofLeaf(h.output)!,
 					secondLevel: proofLeaf(h.secondLevel)!
 				}))
-			}
+			},
+			this.typeAs
 		);
 		return { state, v };
 	}
@@ -919,7 +937,8 @@ export class AssetSpliceSignatureRound {
 					fundingRoot: this.terms.assetFundingRoots!.candidate,
 					transcriptDigest: Buffer.from(this.digest, 'hex')
 				}
-			}
+			},
+			this.typeAs?.channelType
 		);
 		return this.ledger && !peer
 			? encodeCommitmentSignedMessage({
@@ -1105,10 +1124,11 @@ export class AssetSpliceSignatureRound {
 				expected: spliceRecoveryView(
 					this.opening,
 					this.commitmentTerms,
-					this.session.assetEvidence!.fundingRoot,
+					this.session.assetEvidence?.fundingRoot ?? '',
 					b,
 					'local',
-					e.stateNumber
+					e.stateNumber,
+					this.typeAs
 				).view.tx,
 				signed: Transaction.fromHex(b.localCommitment)
 			};

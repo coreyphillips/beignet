@@ -2,7 +2,7 @@ import type { BIP32Interface } from 'bip32';
 import { Transaction } from 'bitcoinjs-lib';
 import type { SqliteStorage } from './sqlite-storage';
 import type { FinalOpeningAuthority } from './final-opening-authority';
-import { assetUpdateHistory } from './asset-update-history';
+import { assetUpdateHistory, currentAssetRecord } from './asset-update-history';
 import {
 	checkUpdateNonce,
 	spliceCommitmentNonceContext,
@@ -19,7 +19,7 @@ import type { IChannelReestablishMessage } from '../message/channel-reestablish'
 import type { AssetSpliceConstructionEvent } from '../channel/asset-splice-construction';
 import { assetSpliceSignatureFrame } from './asset-splice-release-replay';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
-import type { IAssetSpliceLockEvent } from '../channel/asset-splice-lock';
+import type { AssetEraRow } from './asset-splice-wallet-inputs';
 
 type NonceEntry = { txid: string; nonce: string; generation?: number };
 interface NonceEvent {
@@ -133,14 +133,17 @@ function context(store: SqliteStorage, id: string) {
 		)
 		.at(-1);
 	const expected = info.active?.candidate.fundingTxid ?? original;
-	const locks = store
-		.readAssetSpliceJournal<{
-			kind: 'asset-splice-lock';
-			event: IAssetSpliceLockEvent;
-		}>(id)
-		.records.filter(
-			(r) => r.kind === 'asset-splice-lock' && r.event.kind === 'local'
-		);
+	// Our last lock of the current asset era (#2151 Step 5c2b1, v1.1 item
+	// 17): an asset record's era's own lock rows, so an earlier era's lock
+	// never names its child; with no record, era 0's, the whole scope.
+	const record = currentAssetRecord(store, id);
+	const rows: readonly AssetEraRow[] = record
+		? store.loadAssetEraRows(id, record.funding)
+		: store.readAssetSpliceJournal<AssetEraRow>(id).records;
+	const locks = rows.filter(
+		(r): r is Extract<AssetEraRow, { kind: 'asset-splice-lock' }> =>
+			r.kind === 'asset-splice-lock' && r.event.kind === 'local'
+	);
 	const locked = locks.at(-1)?.event.terms.txid ?? expected;
 	const history = assetUpdateHistory(store, id),
 		secured = BigInt(history.latest?.height ?? 0);

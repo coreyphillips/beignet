@@ -5,7 +5,10 @@ property ./storage/final-channel-updates#Funds.feeratePerKw?: number
 property ./storage/final-channel-updates#Funds.htlcs: { direction: Side; add: string; }[]
 property ./storage/final-channel-updates#Funds.local: string
 property ./storage/final-channel-updates#Funds.peer: string
+unexported type AssetEraRow = IAssetSpliceBeginRow | AssetSpliceExitEvent | AssetSpliceLockJournalEvent
+unexported type AssetSpliceExitEvent = { kind: 'exit-proofs'; evidence: beignet/lightning#channel.IAssetSpliceExitProofs; } | { kind: 'funding-reserved'; localInputs: string[]; finalDigest: string; stateNumber: string; evidenceHash: string; } | { kind: 'funding-released'; finalDigest: string; stateNumber: string; evidenceHash: string; wire: string; }
 unexported type AssetSpliceInputVerifier = (coin: { txid: Buffer; vout: number; scriptPubKey: Buffer; }) => Promise<'unspent' | 'spent-or-missing' | 'spent' | 'unknown'>
+unexported type AssetSpliceLockJournalEvent = { kind: 'asset-splice-lock'; event: IAssetSpliceLockEvent; blockHeight?: number; } | { kind: 'asset-splice-imported'; finalDigest: string; txid: string; blockHash: string; }
 unexported class AssetSpliceSignatureRound
 constructor AssetSpliceSignatureRound(store: SqliteStorage, authority: FinalOpeningAuthority, root: bip32#BIP32Interface, layout: IAssetSpliceLayout, verified: Verified, index: number)
 method AssetSpliceSignatureRound.acceptCommitmentSigned(handle: VerifiedSpliceExitLeaves, wire: Buffer): Buffer
@@ -161,6 +164,9 @@ property IAssetSpliceBalancePlan.spendable: readonly Omit<IIssuance, 'funding'>[
 unexported interface IAssetSpliceBalanceState
 property IAssetSpliceBalanceState.htlcs: readonly IHtlc[]
 property IAssetSpliceBalanceState.issuances: readonly IIssuance[]
+unexported interface IAssetSpliceBeginRow
+property IAssetSpliceBeginRow.kind: 'peer-splice'
+property IAssetSpliceBeginRow.parent: { fundingTxHex: string; fundingOutputIndex: number; }
 unexported interface IAssetSpliceExitBranch
 property IAssetSpliceExitBranch.funding: IFinalFundingReference
 property IAssetSpliceExitBranch.fundingProofs: string
@@ -206,6 +212,13 @@ property IAssetSpliceLayout.parentRoot: Buffer
 property IAssetSpliceLayout.priorDigest?: Buffer
 property IAssetSpliceLayout.proposalDigests: Pair<Buffer>
 property IAssetSpliceLayout.stateNumber: bigint
+unexported type IAssetSpliceLockEvent = Transition & { readonly terms: IAssetSpliceLockTerms; }
+unexported interface IAssetSpliceLockTerms
+readonly property IAssetSpliceLockTerms.channelId: string
+readonly property IAssetSpliceLockTerms.finalDigest: string
+readonly property IAssetSpliceLockTerms.minimumDepth: number
+readonly property IAssetSpliceLockTerms.outputIndex: number
+readonly property IAssetSpliceLockTerms.txid: string
 unexported interface IAssetSpliceSigningHost
 method IAssetSpliceSigningHost.retainSpliceExits(ctx: beignet/lightning#channel.IAssetSpliceContext, views: beignet/lightning#channel.IAssetSpliceHostExitViews, exact: Both<bitcoinjs-lib#Transaction>): Promise<beignet/lightning#channel.IAssetSpliceExitProofs>
 method IAssetSpliceSigningHost.signSpliceExitHtlcs?(ctx: beignet/lightning#channel.IAssetSpliceContext, views: beignet/lightning#channel.IAssetSpliceHostExitViews, jointShares: beignet/lightning#channel.AssetOpenPair<Buffer>, signer: beignet/lightning#channel.IAssetUpdateHtlcSigner): Promise<Buffer>
@@ -749,6 +762,7 @@ method SqliteStorage.loadAllPreimages(): Array<{ paymentHash: string; preimage: 
 method SqliteStorage.loadAllQueueEntries(): IQueueEntryRow[]
 method SqliteStorage.loadAllScidMappings(): Array<{ scidHex: string; channelId: Buffer; }>
 method SqliteStorage.loadAllWebhooks(): Array<{ id: string; url: string; events: string[]; secretHash?: string; createdAt: number; }>
+method SqliteStorage.loadAssetEraRows(channelId: string, root: { fundingTxHex: string; fundingOutputIndex: number; }): AssetEraRow[]
 method SqliteStorage.loadAssetOpenStage(id: string, field: string): Buffer | null
 method SqliteStorage.loadAssetOpeningEvidence(channelId: string): IAssetOpeningEvidence | null
 method SqliteStorage.loadAssetSpliceFundingInfo(channelId: string, closingTxid?: string): { closing: IAssetSpliceExitBranch | undefined; active: beignet/lightning#channel.IAssetSpliceExitProofs | undefined; awaitingImport: boolean; reconciliation: boolean; previousFundingTxids: string[]; pending: beignet/lightning#channel.IAssetSpliceExitProofs[]; }
@@ -893,6 +907,7 @@ method SqliteStorage.transaction<T>(fn: () => T): T
 method SqliteStorage.unreadableAssetChannelIds(): string[]
 method SqliteStorage.untoldFinalConversionDrops(): { channelId: string; digest: string; attempt: string; record?: IConversionAttemptFields; }[]
 method SqliteStorage.updateQueueEntryStatus(id: string, status: string, error?: string, completedAt?: number): void
+unexported type Transition = { kind: 'peer'; } | { kind: 'local'; blockHash: string; } | { kind: 'adopt'; blockHash: string; } | { kind: 'reconcile'; }
 unexported type Unseeded<T> = Omit<T, 'shachain' | 'localPoints'>
 unexported type Verified = ReturnType<typeof verifyAssetSpliceCandidate>
 unexported interface VerifiedSpliceExitLeaves

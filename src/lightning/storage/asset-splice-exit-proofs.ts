@@ -1,18 +1,21 @@
 import {
 	assetUpdateHistory,
+	currentAssetRecord,
+	refuseRecordedAssetSplice,
 	type IAssetUpdateSecured
 } from './asset-update-history';
-import { channelTypeRecordsOf } from './final-channel-type';
 import { Transaction } from 'bitcoinjs-lib';
 import { isDeepStrictEqual } from 'util';
 import {
 	checkedWalletInputs,
-	assetWalletInputState
+	assetWalletInputState,
+	type AssetEraRow
 } from './asset-splice-wallet-inputs';
 import { sha256 } from '../crypto/provider';
 import { MAX_INDEX } from '../keys/shachain';
 import type { SqliteStorage } from './sqlite-storage';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
+import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import {
 	canonicalSpliceFunding,
 	canonicalSpliceHolder,
@@ -182,8 +185,17 @@ function verifyRecovery(
 	const { channelId: id, parent, candidate, stateNumber } = evidence;
 	const opening = store.loadFinalOpening(id),
 		session = store.loadFinalOpeningSession(id);
-	if (!opening || !session?.assetEvidence)
+	// The opening's evidence is the asset base with no record only (#2151
+	// Step 5c2b1, section 4): an asset record's era builds its recovery
+	// views in the record's type.
+	const record = currentAssetRecord(store, id);
+	if (!opening || !session || (!record && !session.assetEvidence))
 		throw new Error('Missing enrolled asset opening');
+	const evidenceRoot = session.assetEvidence?.fundingRoot;
+	const as: IFinalCommitmentType | undefined = record && {
+		channelType: record.channelType,
+		...(evidenceRoot && { openingRoot: Buffer.from(evidenceRoot, 'hex') })
+	};
 	let terms = session.terms;
 	if (stateNumber !== '0') {
 		const history = assetUpdateHistory(store, id),
@@ -218,10 +230,11 @@ function verifyRecovery(
 			spliceRecoveryView(
 				opening,
 				terms,
-				session.assetEvidence.fundingRoot,
+				evidenceRoot ?? '',
 				b,
 				holder,
-				stateNumber
+				stateNumber,
+				as
 			);
 	return evidence;
 }
@@ -234,12 +247,10 @@ export function retainAssetSpliceExitProofs(
 ): void {
 	if (!store.canSpliceDualFundedAssets)
 		throw new Error('Proof retention requires the original splice wallet');
-	// Stored proofs verify against the opening's era, the only one with
-	// splices in #2151 step 2a; a recorded channel retains no new proofs.
-	if (channelTypeRecordsOf(store, id).length)
-		throw new Error(
-			'Splices of a channel with a recorded type change are not supported yet'
-		);
+	// A converted channel retains its splices' proofs by its current type
+	// (#2151 Step 5c2b1, section 1): a plain record's none, and an asset
+	// record's only past its seed, verified against its own era.
+	refuseRecordedAssetSplice(store, id);
 	const evidence = verifyRecovery(store, canonical(id, supplied));
 	const head = store.readAssetSpliceJournal<AssetSpliceExitEvent>(id);
 	for (const row of head.records) {
@@ -283,9 +294,13 @@ function proofHash(evidence: IAssetSpliceExitProofs): Buffer {
 	return sha256(Buffer.from(JSON.stringify(evidence)));
 }
 
-/** Recover reservations even when a crash interrupted the wallet signature or its delivery. */
+/**
+ * Recover reservations even when a crash interrupted the wallet signature
+ * or its delivery. Rows of other kinds, as an era's rows carry, are
+ * skipped.
+ */
 export function publishableAssetSpliceEvidence(
-	records: readonly AssetSpliceExitEvent[],
+	records: readonly AssetEraRow[],
 	channelId: string
 ): IAssetSpliceExitProofs[] {
 	const proposals = new Map<string, IAssetSpliceExitProofs>();
@@ -403,8 +418,14 @@ export function assetUpdateFundingMembers(
 	const chosen = new Map(
 		state.members.map((m) => [m.fundingTxid + ':' + m.outputIndex, m])
 	);
+	// The current asset era's receipts (#2151 Step 5c2b1, section 2): an
+	// asset record's own, by the era rule from its funding; with none, era
+	// 0's, the whole scope.
+	const record = currentAssetRecord(store, id);
 	const receipts = publishableAssetSpliceEvidence(
-		store.readAssetSpliceJournal<AssetSpliceExitEvent>(id).records,
+		record
+			? store.loadAssetEraRows(id, record.funding)
+			: store.readAssetSpliceJournal<AssetSpliceExitEvent>(id).records,
 		id
 	);
 	for (const e of receipts) {

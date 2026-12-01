@@ -8,7 +8,9 @@ import { assetSpliceFundingExits } from './asset-splice-funding-exits';
 import {
 	assetUpdateFundingMembers,
 	publishableAssetSpliceEvidence,
-	type AssetSpliceExitEvent
+	type AssetSpliceExitEvent,
+	type IAssetSpliceExitBranch,
+	type IAssetSpliceExitProofs
 } from './asset-splice-exit-proofs';
 import {
 	assetSpliceAttemptId,
@@ -16,6 +18,7 @@ import {
 	checkedWalletInputs,
 	assetWalletFundingInfo,
 	requireAssetWalletParent,
+	type AssetEraRow,
 	type AssetWalletJournalEvent,
 	type AssetWalletInputEvent
 } from './asset-splice-wallet-inputs';
@@ -640,26 +643,125 @@ function eraSpliceAttempts(
 }
 
 /**
- * An era's live funding, from the `splice` scope and the era's root
- * (#2151 Step 5c2a, v1.1 item 3): `live` is the funding of the era's
- * latest adopted plain splice, else the root, and `active` is the same by
- * era 0's selection, null while an era attempt is pending. The one
+ * The rows of one asset era (#2151 Step 5c2b1, section 2), the one era
+ * rule every reader of the `asset-splice` scope applies, as
+ * eraSpliceAttempts is for plain attempts. `records` is the whole scope in
+ * journal order and `root` the era's root funding: the opening's for era
+ * 0, record k's for era k. A begin (`peer-splice`) is in the era when its
+ * parent is the root or a candidate the era already holds; so is an
+ * `exit-proofs` receipt, whose candidate then joins the era, so a splice
+ * of the era's child is placed too. The rows keyed by a receipt's digest
+ * (`funding-reserved`, `funding-released`, `asset-splice-lock`,
+ * `asset-splice-imported`) follow that receipt. Nothing else is placed:
+ * construction rows name no parent and their readers key by txid, digest
+ * or attempt, or take the last (v1.1 item 14), and update rows are cut by
+ * state number. An era's candidates never spend another era's fundings, so
+ * the eras' rows are disjoint.
+ */
+function assetEraRows<T extends { kind: string }>(
+	records: readonly T[],
+	root: { fundingTxHex: string; fundingOutputIndex: number }
+): T[] {
+	const key = (f: {
+		fundingTxHex: string;
+		fundingOutputIndex: number;
+	}): string =>
+		Transaction.fromHex(f.fundingTxHex).getId() + ':' + f.fundingOutputIndex;
+	const era = new Set([key(root)]);
+	const digests = new Set<string>();
+	return records.filter((r): boolean => {
+		const row = r as unknown as AssetEraRow;
+		switch (row.kind) {
+			case 'peer-splice':
+				return era.has(key(row.parent));
+			case 'exit-proofs': {
+				const { parent, candidate, finalDigest } = row.evidence;
+				if (!era.has(parent.fundingTxid + ':' + parent.outputIndex))
+					return false;
+				era.add(candidate.fundingTxid + ':' + candidate.outputIndex);
+				digests.add(finalDigest);
+				return true;
+			}
+			case 'funding-reserved':
+			case 'funding-released':
+			case 'asset-splice-imported':
+				return digests.has(row.finalDigest);
+			case 'asset-splice-lock':
+				return digests.has(row.event.terms.finalDigest);
+			default:
+				return false;
+		}
+	});
+}
+
+/** An asset era's publishable receipts, from its rows (#2151 Step 5c2b1, section 2). */
+function assetEraReceipts(
+	rows: readonly AssetWalletJournalEvent[],
+	channelId: string
+): IAssetSpliceExitProofs[] {
+	return publishableAssetSpliceEvidence(
+		rows.filter(
+			(r): r is AssetSpliceExitEvent =>
+				r.kind === 'exit-proofs' ||
+				r.kind === 'funding-reserved' ||
+				r.kind === 'funding-released'
+		),
+		channelId
+	);
+}
+
+/**
+ * An asset era's funding info from its rows (#2151 Step 5c2b1, section
+ * 2): its receipts, locks and imports replayed from the era's root, as era
+ * 0's are from the opening.
+ */
+function assetEraFundingInfo(
+	rows: readonly AssetWalletJournalEvent[],
+	channelId: string,
+	root: { fundingTxHex: string; fundingOutputIndex: number }
+): ReturnType<typeof assetWalletFundingInfo> {
+	const base = outpointOf(root);
+	return assetWalletFundingInfo(
+		rows,
+		assetEraReceipts(rows, channelId),
+		channelId,
+		base.txid + ':' + base.outputIndex
+	);
+}
+
+/**
+ * An era's live funding, from the `splice` scope, the `asset-splice` scope
+ * and the era's root (#2151 Step 5c2a, v1.1 item 3): `live` is the funding
+ * of the era's latest adopted splice, else the root, and `active` is the
+ * same by era 0's selection, null while an era splice is pending. The one
  * function behind `liveFinalFunding`, `loadFinalActiveFunding` and
  * `readChannelTypeRecords`, so the record writer's rule 6 and the record
- * reader accept exactly one parent. An asset root's era holds no plain
- * attempt, since an asset current type gets no plain session, so its live
- * funding is its root as before; 5c2b adds the era's adopted asset
- * splices here as one more source.
+ * reader accept exactly one parent. A plain era holds plain attempts only
+ * and an asset era asset splices only, since each current type gets its
+ * own kind of session. The asset source (#2151 Step 5c2b1, section 2) is
+ * the era's latest imported asset splice: a candidate the peers adopted
+ * but the wallet has not imported is still pending, so `active` is null
+ * and `live` the funding before it (v1.1 item 20).
  */
 function eraLiveFunding(
 	scope: readonly IFinalSpliceAttempt[],
-	root: IFinalFundingReference
+	assetScope: readonly AssetWalletJournalEvent[],
+	root: IFinalFundingReference,
+	channelId: string
 ): { live: IFinalFundingReference; active: IFinalFundingReference | null } {
 	const attempts = eraSpliceAttempts(scope, root);
 	const adopted = attempts.filter((a): boolean => !!a.adopted).at(-1);
+	const asset = assetEraFundingInfo(
+		assetEraRows(assetScope, root),
+		channelId,
+		root
+	);
+	const imported = asset.active?.candidate.funding;
 	return {
-		live: adopted ? adopted.candidate!.funding : root,
-		active: selectFinalFunding(root, attempts)
+		live: imported ?? (adopted ? adopted.candidate!.funding : root),
+		active: asset.pending.length
+			? null
+			: imported ?? selectFinalFunding(root, attempts)
 	};
 }
 
@@ -786,6 +888,51 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
+	/**
+	 * The whole `asset-splice` scope behind the asset splice wallet only
+	 * (#2151 Step 5c2b1, section 2), read as `spliceScopeAttempts` reads the
+	 * plain one (5c2a v1.1 item 4): with no device gate and no type read, so
+	 * the type readers, a backup copy and a transaction read it as the
+	 * original device does outside one.
+	 */
+	private assetSpliceScope<T>(id: string): T[] {
+		if (!this.assetSpliceWallet) return [];
+		return this.finalJournal().read<T>('asset-splice', id).records;
+	}
+
+	/**
+	 * The `asset-splice` rows of the asset era rooted at `root`, record k's
+	 * funding for era k (#2151 Step 5c2b1, section 2): the one era rule, over
+	 * the scope read behind the asset splice wallet only. Empty on another
+	 * wallet.
+	 */
+	loadAssetEraRows(
+		channelId: string,
+		root: { fundingTxHex: string; fundingOutputIndex: number }
+	): AssetEraRow[] {
+		return assetEraRows(this.assetSpliceScope<AssetEraRow>(channelId), root);
+	}
+
+	/**
+	 * Record `record`'s era's live funding (#2151 Step 5c2a, v1.1 item 3, and
+	 * Step 5c2b1, section 2). A plain record's era holds no asset splice, so
+	 * its `asset-splice` scope is not read.
+	 */
+	private eraLive(
+		id: string,
+		record: IFinalChannelTypeRecord,
+		scope: readonly IFinalSpliceAttempt[] = this.spliceScopeAttempts(id)
+	): { live: IFinalFundingReference; active: IFinalFundingReference | null } {
+		return eraLiveFunding(
+			scope,
+			record.type === 'asset'
+				? this.assetSpliceScope<AssetWalletJournalEvent>(id)
+				: [],
+			record.funding,
+			id
+		);
+	}
+
 	private assetWalletInputHistory(channelId: string) {
 		return this.readAssetSpliceJournal<AssetWalletJournalEvent>(channelId);
 	}
@@ -827,24 +974,29 @@ export class SqliteStorage implements IStorageBackend {
 		this.assertAssetSpliceAuthority(this.requireOpeningAuthority());
 		const typeRecord = this.channelTypeState(channelId)?.current.record;
 		if (typeRecord?.type === 'asset') {
-			// The asset base: the record's member is the active funding, since an
-			// asset record's asset splices stay refused until #2151 Step 5c2b
-			// (Step 5c2a lets only a plain record splice).
+			// The record's era, from its own rows (#2151 Step 5c2b1, section 2):
+			// its receipts, locks and imports, replayed from the record's
+			// funding. The record's member stands in as `active` until an in-era
+			// splice is imported. That stand-in names the member as both parent
+			// and candidate, which no real receipt does, so it adopts nothing.
 			const member = copyJson((typeRecord.seed as IFinalAssetSeed).members[0]);
-			const base = outpointOf(typeRecord.funding);
-			const info = assetWalletFundingInfo(
-				[],
-				[],
-				channelId,
-				base.txid + ':' + base.outputIndex
+			const rows = assetEraRows(
+				this.assetSpliceScope<AssetWalletJournalEvent>(channelId),
+				typeRecord.funding
 			);
+			const info = assetEraFundingInfo(rows, channelId, typeRecord.funding);
+			// A close by a commitment on an in-era splice is found in its
+			// receipt, as era 0's are (v1.1 item 4).
 			const closing =
 				closingTxid &&
 				[
 					...[...assetUpdateHistory(this, channelId).states.values()]
 						.reverse()
 						.flatMap((s) => s.members),
-					member
+					member,
+					...assetEraReceipts(rows, channelId).flatMap(
+						(e): IAssetSpliceExitBranch[] => [e.parent, e.candidate]
+					)
 				].find(
 					(b) =>
 						Transaction.fromHex(b.localCommitment).getId() === closingTxid ||
@@ -862,7 +1014,7 @@ export class SqliteStorage implements IStorageBackend {
 			return {
 				...info,
 				...(held && { reconciliation: true }),
-				active: {
+				active: info.active ?? {
 					minimumDepth: member.minimumDepth,
 					channelId,
 					finalDigest: (typeRecord.seed as IFinalAssetSeed).digest,
@@ -902,15 +1054,21 @@ export class SqliteStorage implements IStorageBackend {
 		assetSpliceAttemptId(attempt);
 		const inputs = checkedWalletInputs(selected);
 		const opening = this.loadFinalDaemonOpening(channelId);
+		// The opening's evidence is the asset base with no record only; a
+		// record's era reserves on its own active funding, through the
+		// funding info (#2151 Step 5c2b1, section 3).
+		const recorded = this.hasChannelTypeRecord(channelId);
 		if (
 			!opening?.funding ||
-			!opening.session.assetEvidence ||
+			(!recorded && !opening.session.assetEvidence) ||
 			opening.exitToBroadcast
 		)
 			throw new Error('Asset splice requires a live funded opening');
 		const head = this.assetWalletInputHistory(channelId);
 		const active = requireAssetWalletParent(
-			this.assetWalletFundingInfo(channelId, opening, head.records)
+			recorded
+				? this.loadAssetSpliceFundingInfo(channelId)
+				: this.assetWalletFundingInfo(channelId, opening, head.records)
 		);
 		const funding = active?.candidate.funding ?? opening.candidate;
 		const outpoint =
@@ -1028,7 +1186,17 @@ export class SqliteStorage implements IStorageBackend {
 		const reserved = new Set<string>();
 		if (this.assetSpliceWallet) {
 			for (const c of this.loadFinalOpenings()) {
-				if (!this.loadAssetOpeningEvidence(c.channelId)) continue;
+				// Every asset opening's, and every channel's whose current type
+				// is an asset record (#2151 Step 5c2b1, v1.1 item 2): the whole
+				// scope, since an aborted attempt reserves nothing and a funded
+				// one keeps its inputs. A channel converted on to plain holds
+				// only spent or aborted asset inputs, as a conversion requires
+				// no pending splice.
+				if (
+					!this.loadAssetOpeningEvidence(c.channelId) &&
+					this.channelTypeState(c.channelId)?.current.record?.type !== 'asset'
+				)
+					continue;
 				for (const input of assetWalletInputState(
 					this.assetWalletInputHistory(c.channelId).records
 				).reserved)
@@ -1059,13 +1227,11 @@ export class SqliteStorage implements IStorageBackend {
 		if (!opening?.funding) return null;
 		const latest = this.channelTypeState(id)?.records.at(-1);
 		// With a record, the era's adopted splice, else the record's funding,
-		// and none while an era attempt is pending (#2151 Step 5c2a, section
-		// 4), read ungated as the type readers are (v1.1 item 4).
+		// and none while an era splice is pending (#2151 Step 5c2a, section
+		// 4, and Step 5c2b1, section 2), read ungated as the type readers are
+		// (v1.1 item 4).
 		if (latest) {
-			const { active } = eraLiveFunding(
-				this.spliceScopeAttempts(id),
-				latest.funding
-			);
+			const { active } = this.eraLive(id, latest);
 			return active && copyJson(active);
 		}
 		const c = opening.candidate;
@@ -2538,11 +2704,11 @@ export class SqliteStorage implements IStorageBackend {
 			if (previous) {
 				// Record k+1's parent is era k's live funding, the one parent rule
 				// 6 accepts (#2151 Step 5c2a, section 5 and v1.1 item 3): record
-				// k's funding, or its era's latest adopted plain splice. After an
-				// in-era adoption, record k's funding and an earlier adopted
-				// splice are refused.
+				// k's funding, or its era's latest adopted splice, plain or, since
+				// #2151 Step 5c2b1, asset. After an in-era adoption, record k's
+				// funding and an earlier adopted splice are refused.
 				scope ??= this.spliceScopeAttempts(id);
-				const live = outpointOf(eraLiveFunding(scope, previous.funding).live);
+				const live = outpointOf(this.eraLive(id, previous, scope).live);
 				if (parent !== live.txid + ':' + live.outputIndex)
 					throw new Error('Channel type record parent is not the live funding');
 			} else {
@@ -2565,15 +2731,19 @@ export class SqliteStorage implements IStorageBackend {
 		const out = new Set([
 			Transaction.fromHex(c.fundingTxHex).getId() + ':' + c.fundingOutputIndex
 		]);
-		const journal = this.finalJournal();
 		for (const a of eraSpliceAttempts(this.spliceScopeAttempts(id), c))
 			if (a.adopted && a.candidate) {
 				const f = outpointOf(a.candidate.funding);
 				out.add(f.txid + ':' + f.outputIndex);
 			}
+		// Era 0's asset splices: the era rule's chain from the opening's
+		// funding (#2151 Step 5c2b1, v1.1 item 19), so a later record era's
+		// splices are never a first record's parent.
 		if (opening.nonces.session?.assetEvidence)
-			for (const e of journal.read<AssetSpliceExitEvent>('asset-splice', id)
-				.records)
+			for (const e of assetEraRows(
+				this.assetSpliceScope<AssetSpliceExitEvent>(id),
+				c
+			))
 				if (e.kind === 'exit-proofs')
 					out.add(
 						e.evidence.candidate.fundingTxid +
@@ -2619,18 +2789,15 @@ export class SqliteStorage implements IStorageBackend {
 
 	/**
 	 * The output the channel lives on: with a record, its era's latest
-	 * adopted plain splice, else the record's funding (#2151 Step 5c2a,
-	 * section 4), whether or not a later era attempt is pending (v1.2 item
-	 * 3); else a plain channel's adopted splice or opening, else an asset
-	 * channel's active funding or opening.
+	 * adopted splice, plain or (#2151 Step 5c2b1) asset, else the record's
+	 * funding (#2151 Step 5c2a, section 4), whether or not a later era
+	 * splice is pending (v1.2 item 3); else a plain channel's adopted splice
+	 * or opening, else an asset channel's active funding or opening.
 	 */
 	private liveFinalFunding(channelId: string): IFinalFundingReference | null {
 		const state = this.channelTypeState(channelId);
 		const latest = state?.records.at(-1);
-		if (latest)
-			return copyJson(
-				eraLiveFunding(this.spliceScopeAttempts(channelId), latest.funding).live
-			);
+		if (latest) return copyJson(this.eraLive(channelId, latest).live);
 		const opening = this.loadFinalDaemonOpening(channelId);
 		if (!opening?.funding) return null;
 		const c = opening.candidate;
@@ -2930,10 +3097,11 @@ export class SqliteStorage implements IStorageBackend {
 	 * only that state's member on the live funding under the parent's root;
 	 * with none, the adopted asset splice receipt's candidate, else nothing
 	 * (the opening's own evidence at 0). With an asset record current, the
-	 * receipt reader gives the record's own member, so the root and the
-	 * member come from the record's era, never from the opening's evidence
-	 * or an older asset splice receipt (#2151 Step 5c1, v1.1 item 4(2) and
-	 * v1.2 item 4).
+	 * receipt reader gives the era's imported splice, else the record's own
+	 * member, so the root and the member come from the record's era, never
+	 * from the opening's evidence or an earlier era's asset splice receipt
+	 * (#2151 Step 5c1, v1.1 item 4(2) and v1.2 item 4; Step 5c2b1, section
+	 * 2).
 	 */
 	private assetParentMember(
 		channelId: string,
@@ -5023,7 +5191,8 @@ export class SqliteStorage implements IStorageBackend {
 			return this.readFinalSpliceAttempts(id).some(
 				(a) => a.aborted === undefined && !a.adopted
 			);
-		if (!this.channelTypeState(id)?.openingAsset) return false;
+		// The current asset era's pending splice, on either opening (#2151
+		// Step 5c2b1, section 2): era 0's with no record, else the record's.
 		return this.loadAssetSpliceFundingInfo(id).pending.length > 0;
 	}
 

@@ -6,9 +6,10 @@
  * reported at depth, both splice_locked over the pair's link).
  *
  * - G0 (section 3): an asset record refuses a plain splice session with
- *   "Final splice requires a plain final channel" (a), and still refuses
- *   an asset splice with 2a's text (b, expected green), on a plain
- *   opening and on an asset opening.
+ *   "Final splice requires a plain final channel" (a), and refuses an
+ *   asset splice at its seed (b), on a plain opening and on an asset
+ *   opening: with 2a's text until #2151 Step 5c2b1, with the seed text
+ *   since (5c2b1 v1.1 item 11).
  * - G1 (P1): an asset opening converted to plain splices out in the same
  *   process as the conversion. The era's attempts are read, the active
  *   funding is null while the child is pending; after the adoption the
@@ -79,8 +80,8 @@ import {
 	fundingOutpoint,
 	inTransaction,
 	listedFundingOf,
-	LOCK_5C1_TEXTS,
 	LOCK_5C2A_TEXTS,
+	LOCK_5C2B1_TEXTS,
 	lockFrom,
 	lockRun,
 	lockRunOf,
@@ -354,7 +355,8 @@ describe('Plain splices on a converted channel 1 (#2151 Step 5c2a, sections 2, 3
 			}
 	});
 
-	it("G0 (b) (expected green). an asset record still refuses an asset splice with 2a's text, on a plain opening and on an asset opening (section 3)", async () => {
+	// Flipped by #2151 Step 5c2b1 (section 1, v1.1 item 11): the seed text.
+	it('G0 (b). an asset record at its seed refuses an asset splice with the seed text, on a plain opening and on an asset opening (section 3; 5c2b1 section 1)', async () => {
 		for (const [label, r] of await records())
 			for (const i of [0, 1] as const) {
 				let refused = 'none';
@@ -368,8 +370,8 @@ describe('Plain splices on a converted channel 1 (#2151 Step 5c2a, sections 2, 3
 				}
 				expect(
 					refused,
-					label + ': side ' + i + "'s asset splice start"
-				).to.equal(LOCK_5C1_TEXTS.splice);
+					label + ': side ' + i + "'s asset splice start at the seed"
+				).to.equal(LOCK_5C2B1_TEXTS.seed);
 			}
 	});
 
