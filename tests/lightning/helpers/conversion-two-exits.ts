@@ -246,6 +246,18 @@ export const candidateOutpoint = (
 	outputIndex: x.candIndex
 });
 
+/** The parent's funding transaction of a released pair, from side i's latest retained exits. */
+export function parentTx(x: IExitPair, i: 0 | 1): bitcoin.Transaction {
+	const exits = eventOf(
+		x.p.stores[i],
+		x.p.id,
+		'conversion-exits'
+	) as unknown as {
+		parent: { funding: { fundingTxHex: string } };
+	};
+	return bitcoin.Transaction.fromHex(exits.parent.funding.fundingTxHex);
+}
+
 /** The candidate transaction as side i holds it (its broadcast or its released entry). */
 export function candidateTx(x: IExitPair): bitcoin.Transaction {
 	for (const i of [x.K, x.G]) {

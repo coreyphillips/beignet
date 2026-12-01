@@ -165,7 +165,9 @@ describe('Asset conversion of a converted channel 1 (#2151 Step 5c1, sections 3.
 				).to.equal(LOCK_5C1_TEXTS.parameters);
 		});
 
-		it('a twice-converted channel: restore is still refused with the recorded text, and a splice is still refused with 2a text', async () => {
+		// The splice half flipped by #2151 Step 5c2a (section 3): a plain
+		// record opens a plain splice session.
+		it('a twice-converted channel: restore is still refused with the recorded text, and its plain record opens a plain splice session', async () => {
 			const r = await lockRun(s, 'plain');
 			await adoptBoth(r);
 			const { r2 } = await convertAgain(r, ' D4 second');
@@ -183,8 +185,8 @@ describe('Asset conversion of a converted channel 1 (#2151 Step 5c1, sections 3.
 					outcome(() =>
 						r2.p.stores[i].finalSpliceSession(r2.p.id, r2.p.roots[i])
 					),
-					'side ' + i + "'s splice session"
-				).to.equal('throws: ' + LOCK_5C1_TEXTS.splice);
+					'side ' + i + "'s splice session on the plain record"
+				).to.equal('ok');
 			}
 		});
 	});

@@ -23,12 +23,17 @@
  *   collects in `p.errors`.
  */
 import { createHash } from 'crypto';
-import { Transaction } from 'bitcoinjs-lib';
+import path from 'path';
+import { payments, Transaction } from 'bitcoinjs-lib';
 import { expect } from 'chai';
 import type { BIP32Interface } from 'bip32';
 import { CONVERSION_LOCK_TEXTS } from '../../../src/lightning/channel/asset-conversion-lock';
 import type { ChannelManager } from '../../../src/lightning/channel/channel-manager';
-import { decodeChannelReestablishMessage } from '../../../src/lightning/message/channel-reestablish';
+import {
+	decodeChannelReestablishMessage,
+	encodeChannelReestablishMessage
+} from '../../../src/lightning/message/channel-reestablish';
+import type { FinalSplicePlan } from '../../../src/lightning/channel/final-splice-session';
 import { encodeSpliceLockedMessage } from '../../../src/lightning/message/splice';
 import { ChannelState } from '../../../src/lightning/channel/types';
 import { finalBranchReaders } from '../../../src/lightning/storage/final-branch-readers';
@@ -1144,17 +1149,26 @@ export type DepthGate =
 	| 'fundingDepth'
 	| 'assetSpliceSpendable'
 	| 'assetFundingSpendable';
-const DEPTH_GATES: readonly DepthGate[] = [
-	'fundingDepth',
-	'assetSpliceSpendable',
-	'assetFundingSpendable'
+/**
+ * The transport members spied, each with the gate it is listed as. The
+ * plain gate is `fundingDepth`, or since #2151 Step 5c2a (v1.1 item 1)
+ * `plainFundingDepth`, the plain gate that ignores the current kind: both
+ * are listed as `fundingDepth`.
+ */
+const DEPTH_GATES: readonly [string, DepthGate][] = [
+	['fundingDepth', 'fundingDepth'],
+	['plainFundingDepth', 'fundingDepth'],
+	['assetSpliceSpendable', 'assetSpliceSpendable'],
+	['assetFundingSpendable', 'assetFundingSpendable']
 ];
 
 /**
  * The gates side i's `updateFinalDepth` drives for the channel in one call,
  * in order, with their values (#2151 Step 5c1, v1.2 item 1(b)). The plain
  * gate is called only on a change, so a read of the plain depth with no
- * call is listed as `fundingDepth` with the depth it kept.
+ * call is listed as `fundingDepth` with the depth it kept. A plain gate
+ * listed true on an asset opening can still set no depth (5c2a's M1), so
+ * the pins that need the depth read it too.
  */
 export function depthGates(
 	r: Pick<IExitPair, 'p'>,
@@ -1170,12 +1184,12 @@ export function depthGates(
 	let read = false;
 	// A gate's own reads of the plain depth are not the manager's.
 	let inGate = 0;
-	const names = [...DEPTH_GATES, 'hasDepth'];
+	const names = [...DEPTH_GATES.map(([n]) => n), 'hasDepth'];
 	const own = names.filter((n) => Object.prototype.hasOwnProperty.call(t, n));
 	const originals = new Map(names.map((n) => [n, t[n]]));
-	for (const n of DEPTH_GATES)
+	for (const [n, gate] of DEPTH_GATES)
 		t[n] = function (this: unknown, ...a: unknown[]): unknown {
-			if (a[0] === id && !inGate) out.push([n, a[1] as boolean]);
+			if (a[0] === id && !inGate) out.push([gate, a[1] as boolean]);
 			inGate++;
 			try {
 				return originals.get(n)!.apply(this, a);
@@ -1436,6 +1450,364 @@ export function expectParentGate(
 	).to.deep.equal([[gate, true]]);
 	setFundingDepth(r2, G, r2.p.fundingTxid, true);
 	r2.p.managers[G].observeFinalFunding(r2.p.id, record1, r.height, false);
+}
+
+// ---------------------------------------------------------------------------
+// #2151 Step 5c2a: plain splices on a converted channel
+// ---------------------------------------------------------------------------
+
+/**
+ * The texts the 5c2a cases meet, exact, kept here as literals: the plain
+ * splice refusal an asset current type keeps (section 3), and the base's
+ * texts that 5c2a lifts on a plain record: the splice transport's missing
+ * depth evidence (section 0's P1, v1.1 item 6), the record reader's and
+ * the terms' parent refusals (sections 4 and 5), the asset exit choice
+ * (v1.1 item 8) and P2b's conservation failure (section 2). The 2a splice
+ * text is `LOCK_5C1_TEXTS.splice`.
+ */
+export const LOCK_5C2A_TEXTS = {
+	plainOnly: 'Final splice requires a plain final channel',
+	noDepth: 'Starting a splice requires live funding depth',
+	recordParent: 'Channel type record parent is not the live funding',
+	termsParent: 'Asset conversion terms name a different parent',
+	assetExit: 'Select the matching asset funding outpoint for this exit',
+	conservation: 'Commitment balances and HTLCs do not conserve channel capacity'
+} as const;
+
+/** A splice-out of 10,500 sat from the starter's balance to a foreign script, section 0's plan. */
+export const ERA_SPLICE_OUT: FinalSplicePlan = {
+	localDelta: '-10500',
+	feeBudget: '500',
+	feerate: 253,
+	locktime: 0,
+	inputs: [],
+	outputs: [
+		{
+			value: '10000',
+			script: payments
+				.p2wpkh({ hash: Buffer.alloc(20, 7) })
+				.output!.toString('hex')
+		}
+	]
+};
+
+/**
+ * Each manager of the pair gets a stub funding provider (section 0's
+ * probes): it signs its wallet inputs with an empty witness stack and
+ * records each pledge release as `txid:vout`. Set again after a restart.
+ */
+export function setEraProvider(p: IConversionPair): [string[], string[]] {
+	const released: [string[], string[]] = [[], []];
+	for (const i of [0, 1] as const)
+		p.managers[i].setFundingProvider({
+			resolveFinalSpliceInputs:
+				async () =>
+				(_tx: unknown, indices: readonly number[]): Buffer[][] =>
+					indices.map((): Buffer[] => []),
+			releaseInputPledges: async (
+				inputs: { txid: string; vout: number }[]
+			): Promise<void> => {
+				for (const input of inputs)
+					released[i].push(input.txid + ':' + input.vout);
+			}
+		} as never);
+	return released;
+}
+
+/**
+ * Side `from` starts a plain splice through its manager, with the stub
+ * providers set, and the link runs until idle: 'ok' or 'throws: <text>'.
+ */
+export async function startEraSplice(
+	r: Pick<IExitPair, 'p'>,
+	plan: FinalSplicePlan = ERA_SPLICE_OUT,
+	from: 0 | 1 = 0
+): Promise<string> {
+	setEraProvider(r.p);
+	const out = outcome(() =>
+		r.p.managers[from].startFinalSplice(r.p.channelId, plan)
+	);
+	await settleLong(r.p);
+	return out;
+}
+
+/** An in-era splice child: its transaction and its funding output. */
+export interface IEraChild {
+	tx: Transaction;
+	txid: string;
+	index: number;
+	/** `txid:index`. */
+	outpoint: string;
+	/** The output's value in sat. */
+	value: number;
+	/** Its block height once mined on the run's headers. */
+	height?: number;
+}
+
+/** The outpoint (`txid:index`) of a funding reference. */
+export const fundingOutpoint = (f: {
+	fundingTxHex: string;
+	fundingOutputIndex: number;
+}): string =>
+	Transaction.fromHex(f.fundingTxHex).getId() + ':' + f.fundingOutputIndex;
+
+/** The outpoint (`txid:index`) of a record's funding. */
+export const recordOutpoint = (rec: IChannelTypeRecord): string =>
+	fundingOutpoint(
+		rec.funding as unknown as {
+			fundingTxHex: string;
+			fundingOutputIndex: number;
+		}
+	);
+
+/**
+ * Side 0 (or `from`) splices out through its manager and both sides hold
+ * the same funded child, unconfirmed (asserted).
+ */
+export async function fundEraSplice(
+	r: Pick<IExitPair, 'p'>,
+	label: string,
+	plan: FinalSplicePlan = ERA_SPLICE_OUT,
+	from: 0 | 1 = 0
+): Promise<IEraChild> {
+	expect(
+		await startEraSplice(r, plan, from),
+		label + ': side ' + from + ' starts the plain splice'
+	).to.equal('ok');
+	const funded = [0, 1].map(
+		(i) => r.p.stores[i].loadFinalSpliceAttempts(r.p.id).at(-1)?.funded
+	);
+	expect(funded[0], label + ': side 0 holds a funded child').to.be.a('string');
+	expect(funded[1], label + ': side 1 holds the same funded child').to.equal(
+		funded[0]
+	);
+	const tx = Transaction.fromHex(funded[0]!);
+	const index = r.p.stores[0].loadFinalSpliceAttempts(r.p.id).at(-1)!.candidate!
+		.funding.fundingOutputIndex;
+	return {
+		tx,
+		txid: tx.getId(),
+		index,
+		outpoint: tx.getId() + ':' + index,
+		value: tx.outs[index].value
+	};
+}
+
+/**
+ * Mine the child on the run's headers above their tip (once) and report it
+ * at depth to `sides`, as the chain watcher reports a confirmed funding;
+ * the link then runs until idle, so a side that locks sends splice_locked.
+ */
+export async function mineChild(
+	r: ILockRun,
+	child: IEraChild,
+	sides: readonly (0 | 1)[] = [0, 1]
+): Promise<void> {
+	if (child.height === undefined) {
+		child.height = r.chain.tipHeight + 1;
+		r.chain.include(child.txid, child.height, child.height + 2);
+	}
+	for (const i of sides) {
+		const m = r.p.managers[i];
+		m.handleNewBlock(r.chain.tipHeight);
+		m.observeFinalFunding(r.p.id, child.txid, child.height, false);
+		m.handleFundingConfirmed(r.p.channelId, child.txid as never);
+	}
+	await settleLong(r.p);
+}
+
+/** Side i's `loadFinalActiveFunding` as `txid:index`, or 'none'. */
+export function activeOf(r: Pick<IExitPair, 'p'>, i: 0 | 1): string {
+	const f = r.p.stores[i].loadFinalActiveFunding(r.p.id);
+	return f ? fundingOutpoint(f) : 'none';
+}
+
+/** Side i's `loadFinalChannelType().funding` as `txid:index`. */
+export function typeFundingOf(r: Pick<IExitPair, 'p'>, i: 0 | 1): string {
+	const f = typed(r.p.stores[i]).loadFinalChannelType(r.p.id)?.funding;
+	return f ? f.txid + ':' + f.outputIndex : 'none';
+}
+
+/** The funding side i's listing names: its outpoint and its value in sat. */
+export function listedFundingOf(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): { outpoint: string; satoshis: string } {
+	const info = r.p.managers[i].finalOpeningInfo(r.p.channelId)[0];
+	return {
+		outpoint: info
+			? info.fundingTxid + ':' + String(info.fundingOutputIndex)
+			: 'none',
+		satoshis: String(info?.fundingSatoshis)
+	};
+}
+
+/**
+ * The full in-era splice: funded, mined and reported on both sides, both
+ * splice_locked over the link, and both adopt the child (asserted by
+ * `loadFinalActiveFunding`).
+ */
+export async function eraSplice(
+	r: ILockRun,
+	label: string,
+	plan: FinalSplicePlan = ERA_SPLICE_OUT
+): Promise<IEraChild> {
+	const child = await fundEraSplice(r, label, plan);
+	await mineChild(r, child);
+	for (const i of [0, 1] as const)
+		expect(
+			activeOf(r, i),
+			label + ': side ' + i + ' adopts the child'
+		).to.equal(child.outpoint);
+	return child;
+}
+
+/**
+ * Restart both sides and report `observed` (txid and height) at depth
+ * again, as the chain watcher does at a start; nothing else of the
+ * channel is reported but the opening (the pair's own reconnect).
+ */
+export async function restartOver(
+	r: ILockRun,
+	observed: readonly [string, number][]
+): Promise<void> {
+	for (const i of [0, 1] as const) await r.p.restart(i);
+	for (const i of [0, 1] as const) {
+		r.p.managers[i].handleNewBlock(r.chain.tipHeight);
+		r.p.managers[i].restoreFinalOpeningBroadcasts();
+	}
+	for (const [txid, height] of observed) confirmFunding(r.p, txid, height);
+	await settleLong(r.p);
+}
+
+/**
+ * What the chain watcher does to side i once a later funding spends
+ * `txid`'s output: it reports the output with no height and forgets its
+ * depth (v1.1 item 7).
+ */
+export function forgetFunding(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1,
+	txid: string
+): void {
+	r.p.managers[i].observeFinalFunding(r.p.id, txid, undefined, false);
+	r.p.managers[i].forgetFinalFundingConfirmation(r.p.channelId, txid);
+}
+
+/** Side i's splice transport holds live funding depth evidence (FST `fundingEvidence`). */
+export const spliceEvidenceOf = (r: Pick<IExitPair, 'p'>, i: 0 | 1): boolean =>
+	!!(
+		r.p.managers[i] as unknown as {
+			finalSplice?: { fundingEvidence: Map<string, object> };
+		}
+	).finalSplice?.fundingEvidence.has(r.p.id);
+
+/** The era reader's states of side i for era `era` (the branch readers' loadFinalEraResolutionStates). */
+export function eraStatesOf(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1,
+	era: number
+): {
+	local: { tx: Buffer };
+	locals: { tx: Buffer }[];
+	remote: { tx: Buffer }[];
+	revoked: { tx: Buffer }[];
+} | null {
+	const readers = finalBranchReaders(r.p.stores[i]);
+	if (!readers) throw new Error('fixture: no branch readers');
+	return readers.loadFinalEraResolutionStates(r.p.id, era) as never;
+}
+
+/** The txids (display order) of a list of signed transactions. */
+export const txidsOf = (list: readonly { tx: Buffer }[]): string[] =>
+	list.map((v) => Transaction.fromBuffer(v.tx).getId());
+
+/**
+ * A copy of side i's store, opened as a backup wallet with its binding
+ * (v1.1 item 4); closed with the scratch.
+ */
+export async function backupOf(
+	s: Scratch,
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): Promise<SqliteStorage> {
+	const binding = r.p.bindings?.[i];
+	if (!binding) throw new Error('fixture: the pair has no wallet bindings');
+	const copy = path.join(s.dir(), 'era-copy-' + i + '.db');
+	await r.p.stores[i].backup(copy);
+	const backup = SqliteStorageClass.openFinalWallet(copy, binding);
+	s.closing(() => backup.close());
+	return backup;
+}
+
+/** `run` inside a transaction of `store`'s database. */
+export function inTransaction<T>(store: SqliteStorage, run: () => T): T {
+	return (
+		store as unknown as {
+			db: { transaction<R>(f: () => R): () => R };
+		}
+	).db.transaction(run)();
+}
+
+/**
+ * Append `record` to side i's `channel-type` scope through the store's own
+ * journal, as the claim view tests plant rows: the reader then checks its
+ * form and its parent (section 5, v1.1 item 3). Nothing else checks it.
+ */
+export function plantRecord(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1,
+	record: IChannelTypeRecord
+): void {
+	const journal = (
+		r.p.stores[i] as unknown as {
+			finalJournal(): {
+				read(scope: string, id: string): unknown;
+				append(scope: string, id: string, head: unknown, event: unknown): void;
+			};
+		}
+	).finalJournal();
+	journal.append(
+		'channel-type',
+		r.p.id,
+		journal.read('channel-type', r.p.id),
+		record
+	);
+}
+
+/**
+ * Rewrite the TLV 5 of the next channel_reestablish side `from` sends to
+ * name `txid` (display order): the message is held on the link, decoded,
+ * re-encoded with the new txid and put back on the link in its place.
+ * Returns a function that does the swap once the message was sent.
+ */
+export function rewriteTlv5(
+	r: Pick<IExitPair, 'p'>,
+	from: 0 | 1,
+	txid: string
+): () => void {
+	const match = (m: IWireMessage): boolean =>
+		m.from === from && m.type === MessageType.CHANNEL_REESTABLISH;
+	r.p.link.hold(match, true);
+	return (): void => {
+		const held = r.p.link.held.find(match);
+		if (!held) throw new Error('fixture: no held channel_reestablish');
+		r.p.link.held.splice(r.p.link.held.indexOf(held), 1);
+		const msg = decodeChannelReestablishMessage(held.payload, {
+			finalTaproot: true
+		});
+		r.p.link.inject(
+			from,
+			MessageType.CHANNEL_REESTABLISH,
+			encodeChannelReestablishMessage({
+				...msg,
+				myCurrentFundingLocked: {
+					txid: Buffer.from(txid, 'hex').reverse(),
+					retransmitFlags: 0
+				}
+			})
+		);
+	};
 }
 
 export { PAIR_HEIGHT, settleLong };
