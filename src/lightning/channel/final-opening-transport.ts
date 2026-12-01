@@ -532,6 +532,19 @@ export class FinalOpeningTransport {
 		this.setDepth(id, confirmed);
 	}
 
+	/**
+	 * The plain gate, whatever the current kind (#2151 Step 5c2a, v1.1 item
+	 * 1): the depth of a plain funding, chosen by that funding's own type, as
+	 * a plain record's or a plain release parent's on an asset opening. The
+	 * splice transport hears every evaluation, so it has its depth evidence
+	 * when a plain record lands on a depth an asset gate already set; the
+	 * channel's depth changes only on a change.
+	 */
+	plainFundingDepth(id: string, confirmed: boolean): void {
+		this.splice?.fundingDepth(id, confirmed);
+		if (this.hasDepth(id) !== confirmed) this.setDepth(id, confirmed);
+	}
+
 	private setDepth(id: string, confirmed: boolean): void {
 		if (confirmed) {
 			this.confirmed.add(id);

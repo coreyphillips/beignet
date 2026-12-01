@@ -11980,10 +11980,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (released && this.releasedParentDepth(id, c, released, records)) return;
 		// A recorded channel lives on the record's funding, by the record's
 		// type, once its conversion's released entry is gone: until then the
-		// parent's hold applies (#2151 Step 5a, 5.5).
+		// parent's hold applies (#2151 Step 5a, 5.5). A plain record's era
+		// with a splice follows the era's live funding instead (#2151 Step
+		// 5c2a, section 6).
 		const recorded = records.at(-1);
 		if (recorded && !released) {
-			this.recordDepth(id, recorded, false, true);
+			if (!this.eraSpliceDepth(id, recorded))
+				this.recordDepth(id, recorded, false, true);
 			return;
 		}
 		if (
@@ -12009,22 +12012,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const attempts = storage!.canUpdateFinalCommitments
 			? storage!.loadFinalSpliceAttempts(id)
 			: [];
-		const adopted = [...attempts].reverse().find((a) => a.adopted);
-		const active =
-			adopted?.adopted ?? bitcoin.Transaction.fromHex(c.fundingTxHex).getId();
-		const candidate = releasedFinalSpliceFunding(attempts[attempts.length - 1]);
-		const live = this.finalDepthByChannel.get(id);
-		const pending = attempts[attempts.length - 1];
-		const next =
-			candidate && bitcoin.Transaction.fromHex(candidate.fundingTxHex).getId();
-		const parentSecured =
-			next &&
-			!pending.adopted &&
-			this.finalObservedFunding.get(id)?.get(next)?.parentAtDepth;
-		const confirmed = pending?.localLock
-			? !!live?.has(pending.localLock)
-			: !!parentSecured ||
-			  (!!live && (live.has(active) || (!!next && live.has(next))));
+		const confirmed = this.spliceFundingConfirmed(
+			id,
+			bitcoin.Transaction.fromHex(c.fundingTxHex).getId(),
+			attempts
+		);
 		if (confirmed) this.finalObservedClose.delete(id);
 		// The parent's depth held for a released conversion, outside the
 		// localLock ternary, clearing no close (#2151 Step 4c2, 4.2).
@@ -12041,13 +12033,82 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * Whether a plain funding with splice attempts is at depth, by era 0's
+	 * rule, which a plain record's era reads as well (#2151 Step 5c2a,
+	 * section 6 and v1.1 item 2). While the latest attempt's candidate is
+	 * released and not adopted: our lock's watch once we locked, else the
+	 * candidate's parent at depth or the live funding's or the candidate's
+	 * watch. Otherwise the live funding's own watch, which is the latest
+	 * adopted splice's once there is one. `root` is the era's root txid: the
+	 * opening's, or the record's.
+	 */
+	private spliceFundingConfirmed(
+		id: string,
+		root: string,
+		attempts: ReturnType<SqliteStorage['loadFinalSpliceAttempts']>
+	): boolean {
+		const adopted = [...attempts].reverse().find((a): boolean => !!a.adopted);
+		const active = adopted?.adopted ?? root;
+		const candidate = releasedFinalSpliceFunding(attempts[attempts.length - 1]);
+		const live = this.finalDepthByChannel.get(id);
+		const pending = attempts[attempts.length - 1];
+		const next =
+			candidate && bitcoin.Transaction.fromHex(candidate.fundingTxHex).getId();
+		const parentSecured =
+			next &&
+			!pending.adopted &&
+			this.finalObservedFunding.get(id)?.get(next)?.parentAtDepth;
+		return pending?.localLock
+			? !!live?.has(pending.localLock)
+			: !!parentSecured ||
+					(!!live && (live.has(active) || (!!next && live.has(next))));
+	}
+
+	/**
+	 * The depth of a plain record's era with a plain splice (#2151 Step 5c2a,
+	 * section 6 with v1.1 items 1, 2 and 7, v1.2 item 1 and v1.4 item 2): the
+	 * era's live funding, read as era 0 reads its own. While a released
+	 * candidate is pending, our lock, the candidate's parent at depth or
+	 * either watch confirms it and clears an observed close, as in era 0.
+	 * Once a splice is adopted, only that splice's own watch does: the
+	 * record's funding, which the watcher forgets once the child spends it,
+	 * and the lock-depth rule (`recordAtDepth`) no longer count. The gate is
+	 * the plain one whatever the opening's kind. False, for the record's own
+	 * path, when the era has no adopted splice and no released candidate,
+	 * as when its only attempts were aborted. An asset record's era reads no
+	 * plain attempt, so it always takes its record's path.
+	 */
+	private eraSpliceDepth(id: string, record: IFinalChannelTypeRecord): boolean {
+		const storage = this.config.finalOpening!.storage;
+		const attempts = storage.canUpdateFinalCommitments
+			? storage.loadFinalSpliceAttempts(id)
+			: [];
+		if (
+			!attempts.some((a): boolean => !!a.adopted) &&
+			!releasedFinalSpliceFunding(attempts[attempts.length - 1])
+		)
+			return false;
+		const confirmed = this.spliceFundingConfirmed(
+			id,
+			bitcoin.Transaction.fromHex(record.funding.fundingTxHex).getId(),
+			attempts
+		);
+		if (confirmed) this.finalObservedClose.delete(id);
+		this.finalTransport?.plainFundingDepth(id, confirmed);
+		return true;
+	}
+
+	/**
 	 * The depth of a channel with a release follows the release's parent, by
 	 * the parent's kind, before the asset splice block (#2151 Step 5c1,
 	 * v1.2 item 1 and v1.3 item 1). False leaves the caller's path.
 	 * - A record's funding: that record's path, a close cleared only by that
 	 *   funding's watch at depth.
-	 * - An era 0 splice (the opening's type): that outpoint's watch, by the
-	 *   asset splice gate on an asset opening, else by the plain gate.
+	 * - An era 0 splice (the opening's type) or a plain record's in-era
+	 *   splice: that outpoint's watch, by the gate of its own type (#2151
+	 *   Step 5c2a, section 6): the asset splice gate for an asset opening's
+	 *   era 0 splice, else the plain gate, which alone clears a close, by
+	 *   that watch.
 	 * - The opening: the caller's path, its txid and gate.
 	 * - A parent that does not read: the caller's path with no record, else
 	 *   the latest record's, which then clears no close.
@@ -12084,24 +12145,44 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const watched = !!this.finalDepthByChannel.get(id)?.has(txid);
 		const depth = watched || this.releasedDepthHeld(id);
 		const storage = this.config.finalOpening!.storage;
+		// The parent's own type picks the gate (#2151 Step 5c2a, section 6):
+		// on an asset opening an era 0 splice is an asset one, and a plain
+		// record's in-era splice a plain one.
 		if (
 			storage.canOpenDualFundedAssets &&
-			storage.loadAssetOpeningEvidence(id)
+			storage.loadAssetOpeningEvidence(id) &&
+			this.fundingTypeOf(id, parent) !== 'plain'
 		) {
 			this.finalTransport?.assetSpliceSpendable(id, depth);
 			return true;
 		}
 		if (watched) this.finalObservedClose.delete(id);
-		if (this.finalTransport?.hasDepth(id) !== depth)
-			this.finalTransport?.fundingDepth(id, depth);
+		this.finalTransport?.plainFundingDepth(id, depth);
 		return true;
+	}
+
+	/**
+	 * A funding's own type, from the channel's fundings (#2151 Step 5c2a,
+	 * section 6); undefined for an outpoint they do not list.
+	 */
+	private fundingTypeOf(
+		id: string,
+		outpoint: string
+	): IFinalChannelFunding['type'] | undefined {
+		return finalBranchReaders(this.config.finalOpening!.storage)
+			?.finalChannelFundings(id)
+			.find((f): boolean => f.txid + ':' + f.outputIndex === outpoint)?.type;
 	}
 
 	/**
 	 * A record's funding sets the depth by the record's type (#2151 Step 5a,
 	 * 5.5): its watch or the lock-depth rule, or `held`, the release's own
 	 * hold when the record is a release's parent (#2151 Step 5c1). Only the
-	 * watch's depth clears a close, and only when `clear`.
+	 * watch's depth clears a close, and only when `clear`. The funding is
+	 * the given record's own (#2151 Step 5c2a, v1.2 item 1): the live
+	 * funding of the current record's era when that era has no splice
+	 * (`eraSpliceDepth` takes it otherwise), and a release's parent funding
+	 * itself, never the current era's.
 	 */
 	private recordDepth(
 		id: string,
@@ -12130,8 +12211,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 		else if (record.type === 'asset')
 			this.finalTransport?.assetFundingSpendable(id, confirmed);
-		else if (this.finalTransport?.hasDepth(id) !== confirmed)
-			this.finalTransport?.fundingDepth(id, confirmed);
+		// A plain record takes the plain gate whatever the current kind, so a
+		// plain parent record of an asset record reads its depth, and the
+		// splice transport hears every evaluation (#2151 Step 5c2a, v1.1 item
+		// 1).
+		else this.finalTransport?.plainFundingDepth(id, confirmed);
 	}
 
 	/**
