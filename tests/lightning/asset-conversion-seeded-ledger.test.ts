@@ -429,7 +429,8 @@ describe('A conversion to plain on real SQLite devices (#2151 step 2a, item 5)',
 		return acks;
 	}
 
-	it('runs as plain: takes plain updates and refuses asset updates and both kinds of splice', async () => {
+	// Flipped by #2151 Step 5c2a (section 3): a plain record splices.
+	it('runs as plain: takes plain updates, refuses asset updates and asset splices, and opens a plain splice session', async () => {
 		const t = await toPlain(1);
 		for (const store of t.stores()) {
 			expect(typed(store).loadFinalChannelType(t.id)!.type).to.equal('plain');
@@ -449,7 +450,10 @@ describe('A conversion to plain on real SQLite devices (#2151 step 2a, item 5)',
 				() => 600000
 			)
 		);
-		expectRefusal(() => store.finalSpliceSession(t.id, root), TEXT.splice);
+		expect(
+			store.finalSpliceSession(t.id, root),
+			'a plain record opens a plain splice session'
+		).to.be.an('object');
 		expect(await assetSpliceRefusal(store, root, t.id)).to.equal(TEXT.splice);
 	});
 
@@ -697,6 +701,8 @@ describe('A conversion to asset on real SQLite devices (#2151 step 2a, item 6)',
 
 	const toAsset = (k: number): IToAsset => toAssetOf(s, k);
 
+	// Flipped by #2151 Step 5c2a (section 3): the plain splice is refused by
+	// the current type's text, the asset splice still by 2a's.
 	it('runs as asset: refuses plain updates and both kinds of splice', async () => {
 		const t = toAsset(1);
 		const { store, root } = t.devices[0];
@@ -712,7 +718,10 @@ describe('A conversion to asset on real SQLite devices (#2151 step 2a, item 6)',
 			)
 		);
 		expectRefusal(() => store.signFinalUpdateCommitment(t.id, root));
-		expectRefusal(() => store.finalSpliceSession(t.id, root), TEXT.splice);
+		expectRefusal(
+			() => store.finalSpliceSession(t.id, root),
+			'Final splice requires a plain final channel'
+		);
 		expect(await assetSpliceRefusal(store, root, t.id)).to.equal(TEXT.splice);
 	});
 

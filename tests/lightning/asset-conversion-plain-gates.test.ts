@@ -73,7 +73,6 @@ import {
 	expectRejection,
 	openingParent,
 	retainBoth,
-	TEXT,
 	typed
 } from './helpers/channel-type-record';
 
@@ -730,8 +729,7 @@ describe('Current type at each reachable site (#2151 step 2a, items 3 and 8)', f
 			loadFinalActiveFunding: 'record',
 			loadFinalFundingExits: ['record'],
 			loadFinalSimpleClose: null,
-			loadFinalSpliceAttempts: 0,
-			finalSpliceSession: { threw: TEXT.splice }
+			loadFinalSpliceAttempts: 0
 		};
 		const asset = await assetTypePair(s, 1);
 		const toPlain = buildConversion(asset.devices, asset.id, {
@@ -740,8 +738,11 @@ describe('Current type at each reachable site (#2151 step 2a, items 3 and 8)', f
 			parent: openingParent(asset.devices[0].store, asset.id)
 		});
 		appendBoth(asset.devices, toPlain);
+		// Flipped by #2151 Step 5c2a (section 3): a plain record opens a plain
+		// splice session, an asset record refuses it by the current type.
 		const plainNow = {
 			...shared,
+			finalSpliceSession: 'session',
 			loadFinalChannelKind: 'plain',
 			loadFinalUpdateStatus: '1/1',
 			loadFinalResolutionStates: '1',
@@ -767,6 +768,9 @@ describe('Current type at each reachable site (#2151 step 2a, items 3 and 8)', f
 		appendBoth(plain.devices, toAsset);
 		const assetNow = {
 			...shared,
+			finalSpliceSession: {
+				threw: 'Final splice requires a plain final channel'
+			},
 			loadFinalChannelKind: 'asset',
 			loadFinalUpdateStatus: null,
 			loadFinalResolutionStates: null,

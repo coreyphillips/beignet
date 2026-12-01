@@ -46,7 +46,6 @@ import {
 	valueOutputs,
 	type IConversion
 } from './helpers/channel-type-record';
-import { eventOf } from './helpers/conversion-funding';
 import {
 	conversionPair,
 	type IConversionPair
@@ -60,12 +59,12 @@ import {
 	forceExit,
 	listedState,
 	observedBranch,
+	parentTx,
 	SCRIPT,
 	spendWatch,
 	storedExitBytes,
 	watchOf,
 	writeStoredExitBytes,
-	type IExitPair,
 	type IWatchArgs
 } from './helpers/conversion-two-exits';
 import { plainWire } from './helpers/final-plain-wire';
@@ -96,18 +95,6 @@ const outpointOf = (
 	txid: tx.getId(),
 	outputIndex
 });
-
-/** The parent's funding transaction of a released pair, from its retained exits. */
-function parentTx(x: IExitPair, i: 0 | 1): bitcoin.Transaction {
-	const exits = eventOf(
-		x.p.stores[i],
-		x.p.id,
-		'conversion-exits'
-	) as unknown as {
-		parent: { funding: { fundingTxHex: string } };
-	};
-	return bitcoin.Transaction.fromHex(exits.parent.funding.fundingTxHex);
-}
 
 // ---------------------------------------------------------------------------
 // The 2a fixtures over a real plain splice

@@ -532,6 +532,19 @@ export class FinalOpeningTransport {
 		this.setDepth(id, confirmed);
 	}
 
+	/**
+	 * The plain gate, whatever the current kind (#2151 Step 5c2a, v1.1 item
+	 * 1): the depth of a plain funding, chosen by that funding's own type, as
+	 * a plain record's or a plain release parent's on an asset opening. The
+	 * splice transport hears every evaluation, so it has its depth evidence
+	 * when a plain record lands on a depth an asset gate already set; the
+	 * channel's depth changes only on a change.
+	 */
+	plainFundingDepth(id: string, confirmed: boolean): void {
+		this.splice?.fundingDepth(id, confirmed);
+		if (this.hasDepth(id) !== confirmed) this.setDepth(id, confirmed);
+	}
+
 	private setDepth(id: string, confirmed: boolean): void {
 		if (confirmed) {
 			this.confirmed.add(id);
@@ -640,7 +653,7 @@ export class FinalOpeningTransport {
 			if (opening.exitToBroadcast || this.connections.has(id)) continue;
 			const update =
 				storage.canUpdateFinalCommitments && storage.loadFinalUpdateStatus(id);
-			// With a plain record the channel takes the plain path on the record's funding.
+			// With a plain record the channel takes the plain path in the record's era.
 			const recorded = this.recordedType(id, 'plain');
 			if (
 				update &&
@@ -652,9 +665,11 @@ export class FinalOpeningTransport {
 				const fields = storage.finalUpdateReestablish(id, this.runtime.root);
 				const attempts = storage.loadFinalSpliceAttempts(id);
 				const adopted = [...attempts].reverse().find((a) => a.adopted);
+				// TLV 5 names the live funding: the era's adopted splice, ahead of
+				// the record's funding it spent (#2151 Step 5c2a, section 7).
 				const fundingTxid = Transaction.fromHex(
-					recorded?.funding.fundingTxHex ??
-						adopted?.candidate?.funding.fundingTxHex ??
+					adopted?.candidate?.funding.fundingTxHex ??
+						recorded?.funding.fundingTxHex ??
 						candidate.fundingTxHex
 				).getHash();
 				const locked = this.confirmed.has(id) && this.negotiated(peer).splice;

@@ -37,6 +37,7 @@ import {
 import { expect } from 'chai';
 import { MessageType } from '../../../src/lightning/message/types';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
+import type { IFinalWalletBinding } from '../../../src/lightning/storage/final-wallet-format';
 import type { TxidHex } from '../../../src/utils/identifiers';
 import { ASSET_SPLICE_RECOVERY_TYPE_HEX } from '../../../src/lightning/features/asset-opening';
 import * as spliceCodec from '../../../src/lightning/message/splice';
@@ -938,6 +939,11 @@ export interface IConversionPair {
 	stores: SqliteStorage[];
 	roots: BIP32Interface[];
 	nodeIds: [string, string];
+	/**
+	 * Each side's wallet binding, which opens a copy of its store (#2151
+	 * Step 5c2a, v1.1 item 4); absent for a pair over existing stores.
+	 */
+	bindings?: [IFinalWalletBinding, IFinalWalletBinding];
 	managers: [ChannelManager, ChannelManager];
 	hosts: [ConversionHostStub, ConversionHostStub];
 	/** Every conversion host call of both sides, in order. */
@@ -1146,6 +1152,7 @@ export async function conversionPair(
 	const generations = options.generations ?? [6, 6];
 	let id: string, stores: SqliteStorage[], roots: BIP32Interface[];
 	let nodeIds: [string, string];
+	let bindings: [IFinalWalletBinding, IFinalWalletBinding] | undefined;
 	let extraId: string | undefined;
 	/** The type pair's restart of store i, which opens it again from its file. */
 	let reopenStore: ((i: number) => SqliteStorage) | undefined;
@@ -1169,6 +1176,7 @@ export async function conversionPair(
 			stores = p.stores;
 			roots = p.sides.map((side) => side.root);
 			nodeIds = [p.sides[0].binding.nodeId, p.sides[1].binding.nodeId];
+			bindings = [p.sides[0].binding, p.sides[1].binding];
 			reopenStore = (i): SqliteStorage => p.restart(i);
 			if (options.extraChannel) {
 				const twins = p.sides.map((side) =>
@@ -1191,6 +1199,7 @@ export async function conversionPair(
 			stores = p.devices.map((d) => d.store);
 			roots = p.devices.map((d) => d.root);
 			nodeIds = [p.bindings[0].nodeId, p.bindings[1].nodeId];
+			bindings = [p.bindings[0], p.bindings[1]];
 			reopenStore = (i): SqliteStorage => p.restart(i);
 		}
 	} finally {
@@ -1403,6 +1412,7 @@ export async function conversionPair(
 		stores,
 		roots,
 		nodeIds,
+		...(bindings && { bindings }),
 		managers: managers as [ChannelManager, ChannelManager],
 		hosts,
 		hostLog,
