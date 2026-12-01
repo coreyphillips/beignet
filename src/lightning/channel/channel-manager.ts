@@ -1955,12 +1955,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * Whether `spendingTxid`, spending the channel's funding output `spent`,
 	 * is the channel's next funding (#2151 Step 5b, section 1 and v1.1 item
-	 * 4): walking from the latest `channel-type` record's funding back
-	 * through each funding's parent, the funding whose parent is `spent` has
-	 * that txid. Such a spend is the type change or an adopted splice, not a
-	 * close. Read behind the row count, then the records, then the fundings;
-	 * a channel with no record answers false with no scope read. Contained:
-	 * a throw answers false and is reported once.
+	 * 4): walking from the live funding back through each funding's parent,
+	 * the funding whose parent is `spent` has that txid. The live funding is
+	 * the current era's adopted plain splice, else the latest
+	 * `channel-type` record's funding (#2151 Step 5c2a, section 5), so a
+	 * spend of the record's funding by its adopted in-era splice is lineage.
+	 * Such a spend is the type change or an adopted splice, not a close.
+	 * Read behind the row count, then the records, then the fundings; a
+	 * channel with no record answers false with no scope read. Contained: a
+	 * throw answers false and is reported once.
 	 * @internal
 	 */
 	fundingLineageSpend(
@@ -1982,8 +1985,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (!readers) return false;
 		try {
 			if (!readers.finalBranchRows(idHex)) return false;
-			const latest = channelTypeRecordsOf(storage, idHex).at(-1);
-			if (!latest) return false;
+			if (!channelTypeRecordsOf(storage, idHex).length) return false;
+			const live = storage.loadFinalChannelType(idHex)!.funding;
 			const key = (o: { txid: string; outputIndex: number }): string =>
 				o.txid + ':' + o.outputIndex;
 			const fundings = new Map(
@@ -1993,11 +1996,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 			const targets = new Set(spends.map(key));
 			const seen = new Set<string>();
-			let f = fundings.get(
-				bitcoin.Transaction.fromHex(latest.funding.fundingTxHex).getId() +
-					':' +
-					latest.funding.fundingOutputIndex
-			);
+			let f = fundings.get(key(live));
 			while (f?.parent && !seen.has(key(f))) {
 				seen.add(key(f));
 				if (targets.has(key(f.parent))) return f.txid === spendingTxid;

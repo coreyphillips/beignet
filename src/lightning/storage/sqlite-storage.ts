@@ -639,6 +639,30 @@ function eraSpliceAttempts(
 	});
 }
 
+/**
+ * An era's live funding, from the `splice` scope and the era's root
+ * (#2151 Step 5c2a, v1.1 item 3): `live` is the funding of the era's
+ * latest adopted plain splice, else the root, and `active` is the same by
+ * era 0's selection, null while an era attempt is pending. The one
+ * function behind `liveFinalFunding`, `loadFinalActiveFunding` and
+ * `readChannelTypeRecords`, so the record writer's rule 6 and the record
+ * reader accept exactly one parent. An asset root's era holds no plain
+ * attempt, since an asset current type gets no plain session, so its live
+ * funding is its root as before; 5c2b adds the era's adopted asset
+ * splices here as one more source.
+ */
+function eraLiveFunding(
+	scope: readonly IFinalSpliceAttempt[],
+	root: IFinalFundingReference
+): { live: IFinalFundingReference; active: IFinalFundingReference | null } {
+	const attempts = eraSpliceAttempts(scope, root);
+	const adopted = attempts.filter((a): boolean => !!a.adopted).at(-1);
+	return {
+		live: adopted ? adopted.candidate!.funding : root,
+		active: selectFinalFunding(root, attempts)
+	};
+}
+
 export class SqliteStorage implements IStorageBackend {
 	assetSpliceReconnect(id: string, root: BIP32Interface, reportLock: boolean) {
 		const authority = this.requireOpeningAuthority();
@@ -1033,7 +1057,16 @@ export class SqliteStorage implements IStorageBackend {
 		const opening = this.loadFinalDaemonOpening(id);
 		if (!opening?.funding) return null;
 		const latest = this.channelTypeState(id)?.records.at(-1);
-		if (latest) return copyJson(latest.funding);
+		// With a record, the era's adopted splice, else the record's funding,
+		// and none while an era attempt is pending (#2151 Step 5c2a, section
+		// 4), read ungated as the type readers are (v1.1 item 4).
+		if (latest) {
+			const { active } = eraLiveFunding(
+				this.spliceScopeAttempts(id),
+				latest.funding
+			);
+			return active && copyJson(active);
+		}
 		const c = opening.candidate;
 		return selectFinalFunding(
 			{
@@ -2147,11 +2180,13 @@ export class SqliteStorage implements IStorageBackend {
 		const state = this.channelTypeState(channelId);
 		if (!state) return null;
 		const { record, ...current } = state.current;
-		// Before the opening is funded, the channel lives on the opening's output.
-		const funding = record
-			? outpointOf(record.funding)
-			: this.liveFundingOutpoint(channelId) ??
-			  outpointOf(this.finalOpeningRecord(channelId)!.candidate);
+		// The live funding, which a host names as a conversion's parent: with
+		// a record, its era's adopted splice, else the record's funding (#2151
+		// Step 5c2a, section 4). Before the opening is funded, the channel
+		// lives on the opening's output.
+		const funding =
+			this.liveFundingOutpoint(channelId) ??
+			outpointOf(this.finalOpeningRecord(channelId)!.candidate);
 		return {
 			...current,
 			funding,
@@ -2487,6 +2522,7 @@ export class SqliteStorage implements IStorageBackend {
 			id
 		);
 		let parents: Set<string> | undefined;
+		let scope: IFinalSpliceAttempt[] | undefined;
 		let previous: IFinalChannelTypeRecord | undefined;
 		for (const r of records) {
 			let canonical: IFinalChannelTypeRecord;
@@ -2499,7 +2535,13 @@ export class SqliteStorage implements IStorageBackend {
 				throw new Error('Invalid stored channel type record');
 			const parent = r.parent.txid + ':' + r.parent.outputIndex;
 			if (previous) {
-				const live = outpointOf(previous.funding);
+				// Record k+1's parent is era k's live funding, the one parent rule
+				// 6 accepts (#2151 Step 5c2a, section 5 and v1.1 item 3): record
+				// k's funding, or its era's latest adopted plain splice. After an
+				// in-era adoption, record k's funding and an earlier adopted
+				// splice are refused.
+				scope ??= this.spliceScopeAttempts(id);
+				const live = outpointOf(eraLiveFunding(scope, previous.funding).live);
 				if (parent !== live.txid + ':' + live.outputIndex)
 					throw new Error('Channel type record parent is not the live funding');
 			} else {
@@ -2575,14 +2617,19 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	/**
-	 * The output the channel lives on: the latest record's funding, else a
-	 * plain channel's adopted splice or opening, else an asset channel's
-	 * active funding or opening.
+	 * The output the channel lives on: with a record, its era's latest
+	 * adopted plain splice, else the record's funding (#2151 Step 5c2a,
+	 * section 4), whether or not a later era attempt is pending (v1.2 item
+	 * 3); else a plain channel's adopted splice or opening, else an asset
+	 * channel's active funding or opening.
 	 */
 	private liveFinalFunding(channelId: string): IFinalFundingReference | null {
 		const state = this.channelTypeState(channelId);
 		const latest = state?.records.at(-1);
-		if (latest) return copyJson(latest.funding);
+		if (latest)
+			return copyJson(
+				eraLiveFunding(this.spliceScopeAttempts(channelId), latest.funding).live
+			);
 		const opening = this.loadFinalDaemonOpening(channelId);
 		if (!opening?.funding) return null;
 		const c = opening.candidate;
@@ -2761,8 +2808,9 @@ export class SqliteStorage implements IStorageBackend {
 		)
 			throw new Error(unready);
 		// A recorded channel converts again (#2151 Step 5c1, 3.1): it meets the
-		// rules below in its current type. Splices after a record stay refused,
-		// so a record's parent is always the previous record's funding.
+		// rules below in its current type. Its parent is the live funding, a
+		// plain record's adopted in-era splice or else the record's funding
+		// (#2151 Step 5c2a, section 4).
 		const current = state.current;
 		if (
 			current.type === 'asset' &&
