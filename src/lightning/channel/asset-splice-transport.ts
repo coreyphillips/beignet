@@ -487,13 +487,18 @@ export class AssetSpliceTransport {
 		}
 	}
 	private checkCapacity(): void {
-		const active = this.store
-			.loadFinalOpenings()
-			.filter(
-				(c) =>
-					this.store.loadFinalOpeningSession(c.channelId)?.assetEvidence &&
-					!!this.pending(c.channelId)
-			);
+		// A channel whose begin does not read (an import awaited or a
+		// reconciliation) counts as active, so one channel never stops every
+		// other channel's start (#2177).
+		const active = this.store.loadFinalOpenings().filter((c): boolean => {
+			if (!this.store.loadFinalOpeningSession(c.channelId)?.assetEvidence)
+				return false;
+			try {
+				return !!this.pending(c.channelId);
+			} catch {
+				return true;
+			}
+		});
 		if (active.length + this.inbound.size >= MAX_NEGOTIATING_CHANNELS)
 			throw Error('Too many unfinished asset splice attempts');
 	}
@@ -1348,16 +1353,23 @@ export class AssetSpliceTransport {
 	reconnected(peer: string) {
 		for (const { channelId: id } of this.store.loadFinalOpenings()) {
 			if (this.store.loadFinalOpeningSession(id)?.peer !== peer) continue;
-			const b = this.pending(id);
-			const init = b && this.saved(id, b, 'init');
-			if (!b || !init) continue;
-			const key = attemptId(
-				id,
-				b,
-				decodeSpliceMessage(init).fundingPubkey
-			).toString('hex');
-			if (!this.restoring.has(key))
-				this.restoring.set(key, { id, peer, frames: [] });
+			// One channel's begin that does not read (an import awaited or a
+			// reconciliation) is reported and the next is read, so the peer's
+			// other channels still reconnect (#2177).
+			try {
+				const b = this.pending(id);
+				const init = b && this.saved(id, b, 'init');
+				if (!b || !init) continue;
+				const key = attemptId(
+					id,
+					b,
+					decodeSpliceMessage(init).fundingPubkey
+				).toString('hex');
+				if (!this.restoring.has(key))
+					this.restoring.set(key, { id, peer, frames: [] });
+			} catch (error) {
+				this.report(id, error instanceof Error ? error.message : String(error));
+			}
 		}
 	}
 	custom(peer: string, subtype: number, raw: Buffer) {
@@ -1446,7 +1458,15 @@ export class AssetSpliceTransport {
 	}
 	resume(peer: string, id: string) {
 		if (!this.eligible(peer, id)) return;
-		const b = this.pending(id);
+		// A begin that does not read is reported, and the asset update
+		// transport's resume still runs (#2177).
+		let b: Begin | undefined;
+		try {
+			b = this.pending(id);
+		} catch (error) {
+			this.report(id, error instanceof Error ? error.message : String(error));
+			return;
+		}
 		if (!b || this.store.loadFinalOpeningSession(id)?.peer !== peer) return;
 		const s = this.session(id, b);
 		const init = this.saved(id, b, 'init');
