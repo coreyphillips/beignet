@@ -120,6 +120,26 @@ describe('Unilateral exits for multiple live asset funding outpoints', () => {
 		).to.equal(saved.parent.localCommitment);
 	});
 
+	it('refuses an exit naming no funding while the parent and the funded candidate are both live, with the asset choice text, and takes one naming the candidate (#2151 Step 5c2a, v1.1 item 8)', () => {
+		// The current type is asset here (an asset opening, no record), which
+		// is what the multiple-match refusal keys on since #2151 Step 5c2a.
+		const d = f.devices[0];
+		const saved = reserve();
+		expect(d.store.loadFinalChannelKind(f.id)).to.equal('asset');
+		expect(d.store.loadFinalFundingExits(f.id)).to.have.length(2);
+		expect(() => d.store.requestFinalOpeningExit(f.id)).to.throw(
+			'Select the matching asset funding outpoint for this exit'
+		);
+		expect(d.store.loadFinalDaemonOpening(f.id)!.exitToBroadcast).to.be
+			.undefined;
+		const candidate = Transaction.fromHex(saved.candidate.localCommitment);
+		expect(
+			d.store
+				.requestFinalOpeningExit(f.id, candidate.ins[0].hash)
+				.toString('hex')
+		).to.equal(saved.candidate.localCommitment);
+	});
+
 	it('repairs a candidate close from the original signer after a rollback to before its selection', () => {
 		const d = f.devices[0];
 		const saved = reserve();

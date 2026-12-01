@@ -32,6 +32,11 @@
  *   green) a confirmed close of record k+1's funding survives
  *   `updateFinalDepth` while record k is forgotten and record k+1 is in
  *   the depth set.
+ * - Added after the code (the 5c2a mutation checks): H5 (e), D16. The
+ *   release's in-era plain parent on an asset opening, after the later
+ *   asset record's adoption with G's confirmation held and a restart:
+ *   the parent takes the plain gate, with the splice transport's evidence,
+ *   whatever the current kind.
  *
  * Every depth pin on an asset opening restarts first (v1.1 item 19): the
  * opening era's in-memory import survives a conversion in the process.
@@ -527,6 +532,53 @@ describe('Plain splices on a converted channel 2 (#2151 Step 5c2a, sections 5, 6
 				closeKept(r2, G),
 				"G's confirmed close of record 2's funding survives: neither record 2's depth nor the release's hold clears it"
 			).to.equal(true);
+		});
+
+		it("H5 (e) (the 5c2a mutation checks, D16). the release's in-era plain parent on an asset opening, after record 2's adoption with G's confirmation held and a restart of both: G's child at depth gives depth by the plain gate with the splice transport's evidence; the child off gives none", async () => {
+			const r = await lockRun(s, 'asset');
+			await adoptBoth(r);
+			const child = await eraSplice(r, 'H5 e');
+			const { r2 } = await convertAgain(r, ' H5 e later');
+			expect(
+				r2.parent + ':' + r2.parentIndex,
+				"the release's parent is the child"
+			).to.equal(child.outpoint);
+			const G = r2.G;
+			r2.p.hosts[G].lockConfirm = (): Promise<void> => never();
+			await lockBoth(r2);
+			expect(adopted(r2, G), 'G adopts record 2').to.equal(true);
+			expect(
+				confirmedRows(r2, G).filter((c) => c.digest === r2.digest),
+				"G's confirmation of record 2 is held"
+			).to.deep.equal([]);
+			for (const i of [0, 1] as const) await r2.p.restart(i);
+			for (const i of [0, 1] as const) {
+				r2.p.managers[i].handleNewBlock(r2.chain.tipHeight);
+				r2.p.managers[i].restoreFinalOpeningBroadcasts();
+			}
+			await settleLong(r2.p);
+			setFundingDepth(r2, G, r2.p.fundingTxid, false);
+			setFundingDepth(r2, G, r.cand, false);
+			setFundingDepth(r2, G, r2.cand, false);
+			setFundingDepth(r2, G, child.txid, true);
+			expect(
+				depthGates(r2, G),
+				'G after a restart: the child at depth, by the plain gate'
+			).to.deep.equal([['fundingDepth', true]]);
+			expect(
+				depthOf(r2, G),
+				'G is at depth while record 2 is current, before the confirmation'
+			).to.equal(true);
+			expect(
+				spliceEvidenceOf(r2, G),
+				"G's splice transport holds the depth evidence"
+			).to.equal(true);
+			setFundingDepth(r2, G, child.txid, false);
+			expect(
+				depthGates(r2, G),
+				'G after a restart: the child off depth, by the plain gate'
+			).to.deep.equal([['fundingDepth', false]]);
+			expect(depthOf(r2, G), 'G has no depth').to.equal(false);
 		});
 	});
 });

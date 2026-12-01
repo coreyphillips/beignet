@@ -12,7 +12,11 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
-import { eventOf, MessageType } from './helpers/conversion-funding';
+import {
+	eventOf,
+	MessageType,
+	startFunding
+} from './helpers/conversion-funding';
 import {
 	decodeChannelReestablishMessage,
 	encodeChannelReestablishMessage
@@ -38,12 +42,14 @@ import {
 	DIRECTION,
 	lockKinds,
 	lockRun,
+	lockRunOf,
 	lockSide,
 	NEW_TYPE,
 	PAIRS,
 	recordsOf,
 	settleLong,
 	spliceLockedFor,
+	splicedPlainPair,
 	updateHeightOf,
 	updatesReadyOf,
 	warnings,
@@ -165,39 +171,43 @@ describe('Asset conversion adopted updates 2 (#2151 Step 5a, sections 2.5, 5.3 t
 				}
 			});
 
+			// Rewritten for #2151 Step 5c2a: the case stubbed
+			// `loadFinalSpliceAttempts` to return the era 0 splice on a recorded
+			// channel. Since 5c2a the reader returns the record's era only, so
+			// that state cannot occur, and the listing takes the era's adopted
+			// splice ahead of the record's funding (5c2a v1.1 item 14). The
+			// intent is pinned through the real reader instead: a real era 0
+			// splice, then a conversion adopted over it.
 			if (kind === 'plain')
-				it("U7b. on a plain pair whose parent is an adopted plain splice (planted in the store's attempt reader), the listing takes the record's funding ahead of the adopted splice's (5.4, v2.2 item 3)", async () => {
-					const r = await lockRun(s, kind);
+				it("U7b. on a plain pair whose parent is an adopted era 0 plain splice, the record's era reads no attempt and the listing names the record's funding, not the splice's (5.4, v2.2 item 3, through the real reader since 5c2a)", async () => {
+					const f = await splicedPlainPair(s, 'none');
+					const run = await startFunding(f.p, 0);
+					await run.start.done;
+					await settleLong(f.p);
+					expect(run.start.error, 'side 0 starts the conversion').to.equal(
+						undefined
+					);
+					const r = await lockRunOf(f.p);
+					expect(r.parent, 'the parent is the era 0 splice').to.equal(
+						f.child.getId()
+					);
 					await adoptBoth(r);
 					const value = BigInt(candidateTx(r).outs[r.candIndex].value);
 					for (const i of [0, 1] as const) {
-						const parentFunding = (
-							eventOf(r.p.stores[i], r.p.id, 'conversion-exits') as unknown as {
-								parent: { funding: unknown };
-							}
-						).parent.funding;
-						const stub = sinon
-							.stub(r.p.stores[i], 'loadFinalSpliceAttempts')
-							.returns([
-								{
-									adopted: r.parent,
-									localLock: r.parent,
-									messages: [],
-									candidate: { funding: parentFunding }
-								}
-							] as never);
-						try {
-							const info = r.p.managers[i].finalOpeningInfo(r.p.channelId)[0];
-							expect(
-								{
-									fundingTxid: info.fundingTxid,
-									fundingSatoshis: info.fundingSatoshis
-								},
-								'side ' + i
-							).to.deep.equal({ fundingTxid: r.cand, fundingSatoshis: value });
-						} finally {
-							stub.restore();
-						}
+						expect(
+							r.p.stores[i].loadFinalSpliceAttempts(r.p.id),
+							'side ' +
+								i +
+								"'s record era reads no attempt: the era 0 splice is not in it"
+						).to.deep.equal([]);
+						const info = r.p.managers[i].finalOpeningInfo(r.p.channelId)[0];
+						expect(
+							{
+								fundingTxid: info.fundingTxid,
+								fundingSatoshis: info.fundingSatoshis
+							},
+							'side ' + i + " lists the record's funding"
+						).to.deep.equal({ fundingTxid: r.cand, fundingSatoshis: value });
 					}
 				});
 

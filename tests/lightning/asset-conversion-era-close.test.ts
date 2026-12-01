@@ -19,10 +19,16 @@
  * - C0 (d), the control: an asset record on a plain opening (the survey's
  *   P3 shape) records the peer's commitment on record 1's funding as a
  *   force close, live and after a restart (expected green).
+ * - Added after the code (the 5c2a mutation checks): C0 (e), the record
+ *   check alone. With the lineage reader answering false (its branch row
+ *   count stubbed to 0), record 2's spend of record 1 is still not a
+ *   close: the record check comes before the plain arm's lineage test.
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
 import { ChannelState } from '../../src/lightning/channel/types';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { scratch } from './helpers/channel-type-pairs';
 import { openingParent } from './helpers/channel-type-record';
 import { STUB_COIN } from './helpers/conversion-managers';
@@ -162,6 +168,35 @@ describe('The close of a recorded channel (#2151 Step 5c2a, section 1)', functio
 		check('live');
 		await restartBoth(r2);
 		check('after a restart');
+	});
+
+	it("C0 (e) (the 5c2a mutation checks, A2). with the lineage reader answering false (its branch row count stubbed to 0), record 2's funding spending record 1's is still not a close on either side: the record check alone holds it", async () => {
+		const r = await lockRun(s, 'asset');
+		await adoptBoth(r);
+		const { r2 } = await convertAgain(r, ' C0 e');
+		await adoptBoth(r2);
+		const record2 = candidateTx(r2);
+		const record1 = { txid: r.cand, outputIndex: r.candIndex };
+		const stubs = [0, 1].map((i) =>
+			sinon
+				.stub(finalBranchReaders(r2.p.stores[i])!, 'finalBranchRows')
+				.returns(0)
+		);
+		try {
+			for (const i of [0, 1] as const) {
+				expect(
+					lineageSpend(r2.p.managers[i], r2.p.id, record1, r2.cand),
+					'side ' + i + "'s lineage test answers false with no branch rows"
+				).to.equal(false);
+				spent(r2, i, record2, r2.height, record1);
+				expect(
+					closeOf(r2.p.managers[i], r2.p.id),
+					'side ' + i + " records no close for record 2's spend of record 1"
+				).to.equal(undefined);
+			}
+		} finally {
+			for (const stub of stubs) stub.restore();
+		}
 	});
 
 	it("C0 (c). D5's fixture with two conversions (an era 0 asset splice, to plain, back to asset): the asset splice's spend of the opening, reported again after a restart, is not a close on either side", async () => {

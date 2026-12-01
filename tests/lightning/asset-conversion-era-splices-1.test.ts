@@ -43,6 +43,11 @@
  *   adoption; a restart with the child unconfirmed watches and
  *   rebroadcasts it; with only the child observed after a restart, the
  *   channel is at depth.
+ * - Added after the code (the 5c2a mutation checks), the era's depth:
+ *   G7, an adopted splice then an aborted attempt keeps the era's path
+ *   (D6); G8, the record's watch alone confirms while a released child is
+ *   unreported (D12); G9, after our lock only the child's own depth
+ *   counts, not the record's (D14).
  */
 import { expect } from 'chai';
 import { Transaction, payments } from 'bitcoinjs-lib';
@@ -63,6 +68,7 @@ import {
 	backupOf,
 	convertAgain,
 	currentTypeOf,
+	depthGates,
 	depthOf,
 	ERA_SPLICE_OUT,
 	eraSplice,
@@ -88,6 +94,7 @@ import {
 	restartOver,
 	rewriteTlv5,
 	setEraProvider,
+	setFundingDepth,
 	settleLong,
 	splicedPlainPair,
 	tlv5Names,
@@ -712,5 +719,105 @@ describe('Plain splices on a converted channel 1 (#2151 Step 5c2a, sections 2, 3
 			).to.equal(true);
 		}
 		await expectPayment(r2, r2.K, 'G6 restart with only the child observed');
+	});
+	it("G7 (the 5c2a mutation checks, D6). an asset opening to plain, an in-era splice adopted, then a second in-era attempt aborted with no candidate: with the record's funding forgotten and the child at depth, both sides stay at depth by the plain gate and a payment goes; after a restart with only the child observed, the same", async () => {
+		const r = await lockRun(s, 'asset');
+		await adoptBoth(r);
+		const child = await eraSplice(r, 'G7');
+		setEraProvider(r.p);
+		// Side 1 never hears the second splice: the attempt has no candidate.
+		r.p.link.hold((m: IWireMessage): boolean => m.from === 0);
+		expect(
+			outcome(() =>
+				r.p.managers[0].startFinalSplice(r.p.channelId, ERA_SPLICE_OUT)
+			),
+			'G7: side 0 starts a second splice'
+		).to.equal('ok');
+		await settleLong(r.p);
+		r.p.link.clearRules();
+		r.p.link.held.splice(0);
+		r.p.disconnect();
+		await r.p.reconnect();
+		await settleLong(r.p);
+		const last = r.p.stores[0].loadFinalSpliceAttempts(r.p.id).at(-1);
+		expect(
+			last && {
+				parent: fundingOutpoint(last.intent.parent),
+				aborted: last.aborted !== undefined,
+				candidate: !!last.candidate
+			},
+			"G7: side 0's latest era attempt is the aborted one, on the child, with no candidate"
+		).to.deep.equal({
+			parent: child.outpoint,
+			aborted: true,
+			candidate: false
+		});
+		for (const i of [0, 1] as const) forgetFunding(r, i, r.cand);
+		await settleLong(r.p);
+		for (const i of [0, 1] as const) {
+			expect(
+				depthGates(r, i),
+				'G7: side ' + i + ': the adopted child at depth, by the plain gate'
+			).to.deep.equal([['fundingDepth', true]]);
+			expect(depthOf(r, i), 'G7: side ' + i + ' is at depth').to.equal(true);
+		}
+		await expectPayment(r, r.G, 'G7 after the aborted attempt');
+		await restartOver(r, [[child.txid, child.height!]]);
+		for (const i of [0, 1] as const) {
+			expect(
+				depthOf(r, i),
+				'G7: side ' +
+					i +
+					' is at depth after a restart with only the child observed'
+			).to.equal(true);
+			expect(
+				updatesReadyOf(r, i),
+				'G7: side ' + i + ' takes updates after the restart'
+			).to.equal(true);
+		}
+		await expectPayment(r, r.K, 'G7 after a restart');
+	});
+
+	it("G8 (the 5c2a mutation checks, D12). an asset opening to plain, an in-era splice funded and unreported: with the record's funding at depth and the opening's not, each side is at depth by the plain gate, the record's watch alone; with the record's depth forgotten too, neither is", async () => {
+		const r = await lockRun(s, 'asset');
+		await adoptBoth(r);
+		const child = await fundEraSplice(r, 'G8');
+		for (const i of [0, 1] as const) {
+			setFundingDepth(r, i, child.txid, false);
+			setFundingDepth(r, i, r.p.fundingTxid, false);
+			setFundingDepth(r, i, r.cand, true);
+			expect(
+				depthGates(r, i),
+				'G8: side ' + i + ": the record's funding at depth, by the plain gate"
+			).to.deep.equal([['fundingDepth', true]]);
+			expect(depthOf(r, i), 'G8: side ' + i + ' is at depth').to.equal(true);
+			setFundingDepth(r, i, r.cand, false);
+			expect(
+				depthGates(r, i),
+				'G8: side ' + i + ": the record's funding off depth too"
+			).to.deep.equal([['fundingDepth', false]]);
+			expect(depthOf(r, i), 'G8: side ' + i + ' has no depth').to.equal(false);
+		}
+	});
+
+	it("G9 (the 5c2a mutation checks, D14). plain to asset to plain, a splice funded, side 0's lock and not the peer's (G6 live's point): with the child's depth forgotten and the record's funding back at depth, side 0 has no depth", async () => {
+		const r = await lockRun(s, 'plain');
+		await adoptBoth(r);
+		const { r2 } = await convertAgain(r, ' G9');
+		await adoptBoth(r2);
+		const child = await fundEraSplice(r2, 'G9');
+		await mineChild(r2, child, [0]);
+		const attempt = r2.p.stores[0].loadFinalSpliceAttempts(r2.p.id).at(-1);
+		expect(
+			{ localLock: attempt?.localLock, peerLock: attempt?.peerLock },
+			'G9: side 0 locked the child, the peer has not'
+		).to.deep.equal({ localLock: child.txid, peerLock: undefined });
+		setFundingDepth(r2, 0, child.txid, false);
+		setFundingDepth(r2, 0, r2.cand, true);
+		expect(
+			depthGates(r2, 0),
+			"G9: side 0 after its lock: the child off depth, the record's funding at depth, by the plain gate"
+		).to.deep.equal([['fundingDepth', false]]);
+		expect(depthOf(r2, 0), 'G9: side 0 has no depth').to.equal(false);
 	});
 });
