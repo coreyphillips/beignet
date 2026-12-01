@@ -1458,8 +1458,8 @@ export class AssetSpliceTransport {
 	}
 	resume(peer: string, id: string) {
 		if (!this.eligible(peer, id)) return;
-		// A begin that does not read is reported, and the final transport's
-		// other resumes still run (#2177).
+		// A begin that does not read is reported, and the asset update
+		// transport's resume still runs (#2177).
 		let b: Begin | undefined;
 		try {
 			b = this.pending(id);
