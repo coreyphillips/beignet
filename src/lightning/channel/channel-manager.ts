@@ -12349,10 +12349,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						: undefined;
 				if (asset?.reconciliation && !asset.closing) dataLoss = true;
 				const active = asset?.closing ?? asset?.active?.candidate;
-				// A record's funding goes ahead of an adopted splice it replaced
-				// (#2151 Step 5a, 5.4).
+				// The era's adopted splice goes ahead of the record's funding it
+				// spent (#2151 Step 5c2a, section 7 and v1.1 item 14): the attempts
+				// are the current era's, so an earlier era's splice, which a
+				// record replaced, is never listed (#2151 Step 5a, 5.4).
 				const fundingRef =
-					active?.funding ?? typeRecord?.funding ?? adopted ?? candidate;
+					active?.funding ?? adopted ?? typeRecord?.funding ?? candidate;
 				const activeTx = bitcoin.Transaction.fromHex(fundingRef.fundingTxHex);
 				// An asset record's balances are its current asset ledger's.
 				const latest =

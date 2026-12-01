@@ -5882,11 +5882,10 @@ export class SqliteStorage implements IStorageBackend {
 						Transaction.fromBuffer(e.exit).ins[0].index === fundingOutputIndex)
 				: !requested || sha256(e.exit).toString('hex') === requested
 		);
-		if (
-			this.assetSpliceWallet &&
-			record.nonces.session?.assetEvidence &&
-			matches.length > 1
-		)
+		// The asset rule keys on the current type (#2151 Step 5c2a, v1.1 item
+		// 8): a plain record on an asset opening takes the plain rule, the
+		// selected view's exit first.
+		if (this.assetChannel(record.candidate.channelId) && matches.length > 1)
 			throw new Error(
 				'Select the matching asset funding outpoint for this exit'
 			);
@@ -6192,13 +6191,14 @@ export class SqliteStorage implements IStorageBackend {
 		root: BIP32Interface,
 		msg: IChannelReestablishMessage
 	) {
-		// A recorded channel has no splice session in #2151 step 2a; its locked
-		// funding is the record's.
+		// A plain record splices in its era (#2151 Step 5c2a, section 7), so
+		// it opens the session that takes the peer's lock of a funded in-era
+		// child. The peer may name the record's funding, as era 0's may name
+		// the opening's, or any released attempt of the era (v1.1 item 5).
 		const typeRecord = this.currentPlainRecord(id);
-		const splice =
-			msg.myCurrentFundingLocked && !typeRecord
-				? this.finalSpliceSession(id, root)
-				: undefined;
+		const splice = msg.myCurrentFundingLocked
+			? this.finalSpliceSession(id, root)
+			: undefined;
 		const result = this.updateFinalLedger(
 			id,
 			(views) => {
