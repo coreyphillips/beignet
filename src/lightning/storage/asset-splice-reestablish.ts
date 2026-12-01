@@ -2,7 +2,7 @@ import type { BIP32Interface } from 'bip32';
 import { Transaction } from 'bitcoinjs-lib';
 import type { SqliteStorage } from './sqlite-storage';
 import type { FinalOpeningAuthority } from './final-opening-authority';
-import { assetUpdateHistory } from './asset-update-history';
+import { assetUpdateHistory, currentAssetRecord } from './asset-update-history';
 import {
 	checkUpdateNonce,
 	spliceCommitmentNonceContext,
@@ -133,14 +133,18 @@ function context(store: SqliteStorage, id: string) {
 		)
 		.at(-1);
 	const expected = info.active?.candidate.fundingTxid ?? original;
-	const locks = store
-		.readAssetSpliceJournal<{
-			kind: 'asset-splice-lock';
-			event: IAssetSpliceLockEvent;
-		}>(id)
-		.records.filter(
-			(r) => r.kind === 'asset-splice-lock' && r.event.kind === 'local'
-		);
+	// Our last lock of the current asset era (#2151 Step 5c2b1, v1.1 item
+	// 17): an asset record's era's own lock rows, so an earlier era's lock
+	// never names its child; with no record, era 0's, the whole scope.
+	type LockRow = { kind: 'asset-splice-lock'; event: IAssetSpliceLockEvent };
+	const record = currentAssetRecord(store, id);
+	const locks = (
+		record
+			? store.loadAssetEraRows<LockRow>(id, record.funding)
+			: store.readAssetSpliceJournal<LockRow>(id).records
+	).filter(
+		(r): boolean => r.kind === 'asset-splice-lock' && r.event.kind === 'local'
+	);
 	const locked = locks.at(-1)?.event.terms.txid ?? expected;
 	const history = assetUpdateHistory(store, id),
 		secured = BigInt(history.latest?.height ?? 0);

@@ -12508,9 +12508,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					storage,
 					candidate.channelId
 				).at(-1);
+				// The current asset era's funding info: era 0's with no record,
+				// an asset record's own era (#2151 Step 5c2b1, section 8), with
+				// its live funding, pending splice and closing commitment.
 				const asset =
-					session.assetEvidence &&
-					!typeRecord &&
+					(typeRecord
+						? typeRecord.type === 'asset'
+						: !!session.assetEvidence) &&
 					funding &&
 					storage.canSpliceDualFundedAssets
 						? storage.loadAssetSpliceFundingInfo(
@@ -12518,7 +12522,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								closingTxid
 						  )
 						: undefined;
-				if (asset?.reconciliation && !asset.closing) dataLoss = true;
+				// A conversion's hold (#2151 Step 5b, v1.2 item 1): its own flag,
+				// never dataLoss, so the balances stay listed.
+				const held = this.conversionHeld(candidate.channelId);
+				// Only an era's own `reconcile` is data loss: the record arm reads
+				// a hold as reconciliation too, and the hold keeps its own flag
+				// (#2151 Step 5c2b1, v1.1 item 4).
+				if (asset?.reconciliation && !asset.closing && !(typeRecord && held))
+					dataLoss = true;
 				const active = asset?.closing ?? asset?.active?.candidate;
 				// The era's adopted splice goes ahead of the record's funding it
 				// spent (#2151 Step 5c2a, section 7 and v1.1 item 14): the attempts
@@ -12550,9 +12561,6 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					splicing && asset!.pending.length === 1
 						? asset!.pending[0].candidate
 						: undefined;
-				// A conversion's hold (#2151 Step 5b, v1.2 item 1): its own flag,
-				// never dataLoss, so the balances stay listed.
-				const held = this.conversionHeld(candidate.channelId);
 				const enabled =
 					!!status &&
 					!close &&

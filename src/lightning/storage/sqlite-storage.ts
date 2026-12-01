@@ -993,13 +993,19 @@ export class SqliteStorage implements IStorageBackend {
 				typeRecord.funding
 			);
 			const info = assetEraFundingInfo(rows, channelId, typeRecord.funding);
+			// A close by a commitment on an in-era splice is found in its
+			// receipt, as era 0's are (v1.1 item 4).
 			const closing =
 				closingTxid &&
 				[
 					...[...assetUpdateHistory(this, channelId).states.values()]
 						.reverse()
 						.flatMap((s) => s.members),
-					member
+					member,
+					...assetEraReceipts(rows, channelId).flatMap((e) => [
+						e.parent,
+						e.candidate
+					])
 				].find(
 					(b) =>
 						Transaction.fromHex(b.localCommitment).getId() === closingTxid ||
