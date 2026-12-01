@@ -546,15 +546,22 @@ export class AssetSpliceTransport {
 	}
 	private checkCapacity(): void {
 		// A record's era begins count too (#2151 Step 5c2b1, section 3); the
-		// opening's evidence decides with no record only.
-		const active = this.store
-			.loadFinalOpenings()
-			.filter(
-				(c): boolean =>
-					(!!channelTypeRecordsOf(this.store, c.channelId).length ||
-						!!this.store.loadFinalOpeningSession(c.channelId)?.assetEvidence) &&
-					!!this.pending(c.channelId)
-			);
+		// opening's evidence decides with no record only. A channel whose
+		// begin does not read (an import awaited, a reconciliation or a hold)
+		// counts as active, as `negotiating` reads it, so one channel never
+		// stops every other channel's start.
+		const active = this.store.loadFinalOpenings().filter((c): boolean => {
+			if (
+				!channelTypeRecordsOf(this.store, c.channelId).length &&
+				!this.store.loadFinalOpeningSession(c.channelId)?.assetEvidence
+			)
+				return false;
+			try {
+				return !!this.pending(c.channelId);
+			} catch {
+				return true;
+			}
+		});
 		if (active.length + this.inbound.size >= MAX_NEGOTIATING_CHANNELS)
 			throw Error('Too many unfinished asset splice attempts');
 	}
@@ -1429,16 +1436,23 @@ export class AssetSpliceTransport {
 				(!channelTypeRecordsOf(this.store, id).length && !session.assetEvidence)
 			)
 				continue;
-			const b = this.pending(id);
-			const init = b && this.saved(id, b, 'init');
-			if (!b || !init) continue;
-			const key = attemptId(
-				id,
-				b,
-				decodeSpliceMessage(init).fundingPubkey
-			).toString('hex');
-			if (!this.restoring.has(key))
-				this.restoring.set(key, { id, peer, frames: [] });
+			// One channel's begin that does not read (an import awaited, a
+			// reconciliation or a hold) is reported and the next is read, so
+			// the peer's other channels still reconnect.
+			try {
+				const b = this.pending(id);
+				const init = b && this.saved(id, b, 'init');
+				if (!b || !init) continue;
+				const key = attemptId(
+					id,
+					b,
+					decodeSpliceMessage(init).fundingPubkey
+				).toString('hex');
+				if (!this.restoring.has(key))
+					this.restoring.set(key, { id, peer, frames: [] });
+			} catch (error) {
+				this.report(id, error instanceof Error ? error.message : String(error));
+			}
 		}
 	}
 	custom(peer: string, subtype: number, raw: Buffer) {
@@ -1527,7 +1541,15 @@ export class AssetSpliceTransport {
 	}
 	resume(peer: string, id: string) {
 		if (!this.eligible(peer, id)) return;
-		const b = this.pending(id);
+		// A begin that does not read is reported, and the channel's other
+		// resumes still run.
+		let b: Begin | undefined;
+		try {
+			b = this.pending(id);
+		} catch (error) {
+			this.report(id, error instanceof Error ? error.message : String(error));
+			return;
+		}
 		if (!b || this.store.loadFinalOpeningSession(id)?.peer !== peer) return;
 		const s = this.session(id, b);
 		const init = this.saved(id, b, 'init');

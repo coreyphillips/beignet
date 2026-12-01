@@ -4680,16 +4680,38 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * Handle peer reconnection: send channel_reestablish for all peer channels.
 	 */
 	handlePeerReconnected(peerPubkey: string): void {
-		this.assetConversion?.reconnected(peerPubkey);
-		this.assetOpening?.reconnect(peerPubkey);
-		this.assetSplice?.reconnected(peerPubkey);
-		void this.assetSpliceConfirmation
-			?.reconnected(peerPubkey)
-			.catch((error) => this.emitContained('error', null, error.message));
-		void this.conversionLock
-			?.reconnected(peerPubkey)
-			.catch((error): void => this.emitContained('error', null, error.message));
-		this.finalTransport?.reconnected(peerPubkey);
+		// Each reconnect handler runs in its own containment: one that throws
+		// is reported and never skips the others, so the coordinator's import
+		// retry, the final transport and every channel_reestablish still run.
+		const contained = (run: () => void): void => {
+			try {
+				run();
+			} catch (error) {
+				this.emitContained(
+					'error',
+					null,
+					error instanceof Error ? error.message : String(error)
+				);
+			}
+		};
+		contained((): void => this.assetConversion?.reconnected(peerPubkey));
+		contained((): void => this.assetOpening?.reconnect(peerPubkey));
+		contained((): void => this.assetSplice?.reconnected(peerPubkey));
+		contained((): void => {
+			void this.assetSpliceConfirmation
+				?.reconnected(peerPubkey)
+				.catch((error): void =>
+					this.emitContained('error', null, error.message)
+				);
+		});
+		contained((): void => {
+			void this.conversionLock
+				?.reconnected(peerPubkey)
+				.catch((error): void =>
+					this.emitContained('error', null, error.message)
+				);
+		});
+		contained((): void => this.finalTransport?.reconnected(peerPubkey));
 		for (const channel of this.getChannelsByPeer(peerPubkey)) {
 			if (channel.getState() === ChannelState.AWAITING_REESTABLISH) {
 				this.sendReestablish(peerPubkey, channel);
