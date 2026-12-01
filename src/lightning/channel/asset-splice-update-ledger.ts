@@ -106,9 +106,12 @@ export function assetUpdateSources(
 	});
 	const c = opening.candidate,
 		e = opening.session.assetEvidence;
-	const selected = base
-		? source(base)
-		: info.active
+	// The era's live funding (#2151 Step 5c2b1, section 5): its adopted
+	// splice, which with an asset record is the record's member until an
+	// in-era splice is imported, else the opening's own funding. Its pending
+	// candidates join below, so every round signs both outputs while one is
+	// pending and the child alone once it is adopted.
+	const selected = info.active
 		? source(info.active.candidate)
 		: {
 				funding: {

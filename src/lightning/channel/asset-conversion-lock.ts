@@ -98,6 +98,8 @@ export interface IConversionLockDeps {
 	broadcast?: (raw: Buffer) => void;
 	/** A `reconcile` of the channel is on disk (#2151 Step 5b, 6.4): the hold's memo is read again. */
 	reconciled?: (id: string) => void;
+	/** A record adopted the conversion (#2151 Step 5c2b1, v1.1 item 18): the earlier era's asset splice entries go, as a start drops them. */
+	adopted?: (id: string) => void;
 }
 
 interface ISample {
@@ -348,6 +350,7 @@ export class ConversionLockCoordinator {
 			throw new Error(T.historyChanged);
 		if (event.kind === 'adopt') {
 			this.adopt(e);
+			this.contained(e.id, (): void => this.deps.adopted?.(e.id));
 			return;
 		}
 		try {
