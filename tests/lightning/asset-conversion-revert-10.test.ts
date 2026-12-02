@@ -7,7 +7,8 @@
  *
  * - R1 (ACT `revert`, its reconnect entry): a peer's next_funding_txid
  *   taken on the connection before the revert draws no tx_abort once the
- *   connection is established after it.
+ *   connection is established after it; since #2151 Step 6b the reverted
+ *   side's unprompted splice_conflict_ack is all it sends there.
  * - R2 (ACT `revert`, the giver's timer): when the giver's reply timer
  *   would have fired after the revert, nothing is recorded or reported.
  * - R3 (SS `candidateOwnRevoked`, the committed number): with a later
@@ -128,13 +129,16 @@ describe('Asset conversion revert 10 (#2151 Step 6a, survivor pins: the reconnec
 				const at = p.link.sent.length;
 				seams.reconnectEstablished(p.id, peer);
 				await settleLong(p);
+				// Since #2151 Step 6b (section 7 item 3, v1.4 item 5) the reverted
+				// taker sends its unprompted splice_conflict_ack there, and still
+				// no tx_abort.
 				expect(
 					p.link.sent
 						.slice(at)
 						.filter((m): boolean => m.from === K)
 						.map((m): string => m.name),
-					'the taker sends nothing at the establishment'
-				).to.deep.equal([]);
+					'the taker sends only its unprompted ack at the establishment'
+				).to.deep.equal(['custom:65']);
 			});
 
 			it("R2. when the unfunded giver's reply timer would have fired after its revert, nothing is recorded or reported (section 3, ACT revert)", async () => {

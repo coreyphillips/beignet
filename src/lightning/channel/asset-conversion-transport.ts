@@ -83,6 +83,11 @@ import {
 } from '../storage/final-conversion-attempt';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ConversionLockCoordinator } from './asset-conversion-lock';
+import type {
+	IConversionConflictHooks,
+	IConversionConflictView,
+	IConversionInputWatch
+} from './asset-conversion-conflict';
 import {
 	decodeChannelReestablishMessage,
 	encodeChannelReestablishMessage
@@ -395,6 +400,8 @@ interface IReleased {
 	parked?: { type: number; payload: Buffer; subtype?: number }[];
 	/** This connection's channel_reestablish was handled before our record (v2.3 item 1). */
 	reestablished?: boolean;
+	/** The report of an entry whose scope did not read, which the conflict exchange answers with (#2151 Step 6b, section 3 check 3). */
+	unread?: string;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -590,6 +597,16 @@ export interface IAssetConversionDeps {
 	heldFulfil?: (id: string, payload: Buffer) => void;
 	/** Test only: the giver's reply timer (section 9). */
 	giverReplyMs?: number;
+	/** Watch a released candidate's own inputs for a spend elsewhere (#2151 Step 6b, section 1). */
+	watchInputs?: (
+		id: string,
+		candidate: string,
+		inputs: IConversionInputWatch[]
+	) => void;
+	/** Drop a candidate's input watches (section 1). */
+	unwatchInputs?: (id: string, candidate: string) => void;
+	/** The conflict exchange (#2151 Step 6b, sections 2 and 7). */
+	conflict?: IConversionConflictHooks;
 }
 
 const message = (error: unknown): string =>
@@ -1302,15 +1319,16 @@ export class AssetConversionTransport {
 		digest = '',
 		attempt?: Buffer
 	): IReleased {
+		const text = F.unreadable + message(error);
 		const entry: IReleased = {
 			peer,
 			digest,
 			candidate: '',
 			role,
-			...(attempt && { attempt: Buffer.from(attempt) })
+			...(attempt && { attempt: Buffer.from(attempt) }),
+			unread: text
 		};
 		this.released.set(id, entry);
-		const text = F.unreadable + message(error);
 		queueMicrotask(() => {
 			try {
 				this.deps.report(id, text);
@@ -1615,6 +1633,9 @@ export class AssetConversionTransport {
 		e.timer = undefined;
 		this.released.delete(id);
 		this.reconnects.delete(id);
+		// The candidate confirmed: its input watches and its conflict
+		// exchange go (#2151 Step 6b, section 1 and v1.1 item 2).
+		this.dropConflict(id, e);
 		const reconnect = !!e.reestablished;
 		const parked = reconnect ? [] : e.parked ?? [];
 		e.parked = undefined;
@@ -1637,6 +1658,73 @@ export class AssetConversionTransport {
 		e.parked = undefined;
 		this.released.delete(id);
 		this.reconnects.delete(id);
+		// Every path to a revert runs here, the exchange's and 6a's hook
+		// reached by cast alike (#2151 Step 6b, v1.1 item 2).
+		this.dropConflict(id, e);
+	}
+
+	/** A released entry went: its input watches and its conflict exchange go with it. */
+	private dropConflict(id: string, e: IReleased): void {
+		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
+		this.contained(id, (): void => this.deps.conflict?.cleared(id, e.digest));
+	}
+
+	/**
+	 * The channel's released entry as the conflict exchange reads it (#2151
+	 * Step 6b, section 3): one whose scope did not read has no funding and
+	 * carries its report. Runs the first-use read (8.4). Never throws.
+	 */
+	conflictView(id: string): IConversionConflictView | undefined {
+		let e: IReleased | undefined;
+		try {
+			e = this.releasedFor(id);
+		} catch {
+			return undefined;
+		}
+		if (!e) return undefined;
+		return {
+			peer: e.peer,
+			digest: e.digest,
+			candidate: e.candidate,
+			...(e.funding ? { funding: e.funding } : { unreadable: e.unread })
+		};
+	}
+
+	/**
+	 * The candidate's own inputs, watched for a spend elsewhere (#2151 Step
+	 * 6b, section 1): every index of the release's two wallet lists, with its
+	 * coin's outpoint (txid in display order, v1.1 item 12) and script. Our
+	 * own coins are watched too, so our own cancel reaches the exchange. The
+	 * shared input is in neither list, so it is never watched.
+	 */
+	private armInputs(id: string, e: IReleased): void {
+		const f = e.funding;
+		const watch = this.deps.watchInputs;
+		if (!f || !watch) return;
+		const unsigned = Transaction.fromHex(f.unsigned);
+		watch(
+			id,
+			e.candidate,
+			[...f.localInputs, ...f.peerInputs].map(
+				(i): IConversionInputWatch => ({
+					txid: Buffer.from(unsigned.ins[i].hash).reverse().toString('hex'),
+					vout: unsigned.ins[i].index,
+					script: Buffer.from(f.scripts[i], 'hex'),
+					inputIndex: i
+				})
+			)
+		);
+	}
+
+	/** Whether `txid` (display order) is a reverted candidate of the channel (#2151 Step 6b, section 7). Never throws. */
+	private revertedCandidate(id: string, txid: string): boolean {
+		try {
+			return !!this.records
+				?.revertedConversions(id)
+				.some((r): boolean => r.candidate === txid);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -1842,6 +1930,20 @@ export class AssetConversionTransport {
 		// stripped before the branch's validator reads it.
 		const mixed = this.mixedState(id, peer);
 		let changed = false;
+		// Naming a reverted candidate it is a lock only a reorganisation
+		// deeper than the lock depth allows (#2151 Step 6b, section 7 item 1
+		// and Q4): stripped too, so the reestablish completes on the parent,
+		// and reported once.
+		const locked = msg.myCurrentFundingLocked?.txid;
+		if (
+			locked &&
+			this.revertedCandidate(id, Buffer.from(locked).reverse().toString('hex'))
+		) {
+			const { myCurrentFundingLocked: _reverted, ...without } = msg;
+			msg = without;
+			changed = true;
+			this.contained(id, (): void => this.deps.conflict?.lockedReverted(id));
+		}
 		if (
 			this.peerFundingLocked(id, peer, msg.myCurrentFundingLocked?.txid, mixed)
 		) {
@@ -2103,6 +2205,10 @@ export class AssetConversionTransport {
 
 	/** The connection is established (11.2): our packet again, or tx_abort for a candidate not funded here. */
 	reconnectEstablished(id: string, peer: string): void {
+		// The conflict exchange first (#2151 Step 6b, section 7 item 3): FOT
+		// calls this before channel_ready and the retransmissions, so its
+		// unprompted ack or its request is ahead of them.
+		this.contained(id, (): void => this.deps.conflict?.established(id, peer));
 		const r = this.reconnects.get(id);
 		if (!r || r.peer !== peer) return;
 		this.reconnects.delete(id);
@@ -2122,6 +2228,10 @@ export class AssetConversionTransport {
 			}
 			return;
 		}
+		// A reverted candidate is funded nowhere now (section 7 item 2): the
+		// released peer hears our unprompted ack instead, and a tx_abort
+		// would make an unfunded giver record `conversion-unanswered`.
+		if (this.revertedCandidate(id, r.txid)) return;
 		this.unknownSent.set(id, { peer });
 		this.contained(id, () =>
 			this.deps.send(
@@ -2163,6 +2273,7 @@ export class AssetConversionTransport {
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
 		this.contained(id, () => this.watchCandidate(id, e));
+		this.contained(id, (): void => this.armInputs(id, e));
 		const raw = e.role === 'taker' ? e.transaction : e.funded;
 		if (raw && !this.parentExitRecorded(id, e))
 			this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
@@ -2749,6 +2860,7 @@ export class AssetConversionTransport {
 
 	/** Every attempt of the peer ends; nothing is sent. */
 	disconnected(peer: string): void {
+		this.deps.conflict?.disconnected(peer);
 		this.answered.delete(peer);
 		this.dropAssembly(peer);
 		for (const a of [...this.attempts.values()])
@@ -4054,6 +4166,7 @@ export class AssetConversionTransport {
 			this.deps.send(e.peer, M.TX_SIGNATURES, Buffer.from(e.wire!))
 		);
 		this.contained(id, () => this.watchCandidate(id, e));
+		this.contained(id, (): void => this.armInputs(id, e));
 		this.armGiverTimer(id, e);
 	}
 

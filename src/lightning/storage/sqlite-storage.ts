@@ -1348,6 +1348,14 @@ export class SqliteStorage implements IStorageBackend {
 				this.revertedConversions(id),
 			recordConversionRevertTold: (id, digest): boolean =>
 				this.recordConversionRevertTold(id, digest),
+			// #2151 Step 6b (section 2, section 6): the verdict's row, its
+			// reader, and the revert writer's checks, dry.
+			recordConversionConflict: (id, digest, conflict): boolean =>
+				this.recordConversionConflict(id, digest, conflict),
+			conversionConflict: (id, digest): IConversionConflict | undefined =>
+				this.conversionConflict(id, digest),
+			revertFinalConversionRefusal: (id, digest): string | undefined =>
+				this.revertFinalConversionRefusal(id, digest),
 			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
 				this.recordConversionRevertedConfirmed(id, digest, txid, height),
 			// The claims' read: a failure counts as unrevoked (v1.5 item 1).
@@ -4363,6 +4371,35 @@ export class SqliteStorage implements IStorageBackend {
 		digest: string,
 		conflict: IConversionConflict
 	): void {
+		this.revertFinalConversionChecks(channelId, digest);
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-reverted',
+			digest,
+			conflictTxid: conflict.txid,
+			inputIndex: conflict.inputIndex,
+			height: conflict.height
+		});
+	}
+
+	/**
+	 * The revert writer's refusals, dry (#2151 Step 6b, section 6): its text,
+	 * or undefined when it would append. One body with the writer's, so the
+	 * exchange's guard and the revert cannot drift.
+	 */
+	private revertFinalConversionRefusal(
+		channelId: string,
+		digest: string
+	): string | undefined {
+		try {
+			this.revertFinalConversionChecks(channelId, digest);
+			return undefined;
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	}
+
+	/** Every refusal of `revertFinalConversion` on disk facts, in its order; it throws the first. */
+	private revertFinalConversionChecks(channelId: string, digest: string): void {
 		const T = CONVERSION_REVERT_TEXTS;
 		const found = this.conversionForWrite(channelId, digest);
 		if (found.reverted) throw new Error(T.reverted);
@@ -4384,13 +4421,49 @@ export class SqliteStorage implements IStorageBackend {
 		)
 			throw new Error(T.exitRequested);
 		if (this.finalSimpleCloseStarted(channelId)) throw new Error(T.closing);
+	}
+
+	/**
+	 * Our own verdict on a released candidate (#2151 Step 6b, section 2 and
+	 * v1.1 item 15): `conversion-conflict`, checked as the parser checks it,
+	 * and refused for a reverted digest. False, with nothing appended, when
+	 * the digest's last row already says the same.
+	 */
+	private recordConversionConflict(
+		channelId: string,
+		digest: string,
+		conflict: IConversionConflict
+	): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		const last = found.conflict;
+		if (
+			last?.conflictTxid === conflict.txid &&
+			last.inputIndex === conflict.inputIndex &&
+			last.height === conflict.height
+		)
+			return false;
 		this.appendCheckedConversionEvent(channelId, {
-			kind: 'conversion-reverted',
+			kind: 'conversion-conflict',
 			digest,
 			conflictTxid: conflict.txid,
 			inputIndex: conflict.inputIndex,
 			height: conflict.height
 		});
+		return true;
+	}
+
+	/** The digest's last `conversion-conflict`, read tolerantly (#2151 Step 6b, section 2). */
+	private conversionConflict(
+		channelId: string,
+		digest: string
+	): IConversionConflict | undefined {
+		const c = this.finalConversions(channelId, true).find(
+			(r): boolean => r.digest === digest
+		)?.conflict;
+		return c
+			? { txid: c.conflictTxid, inputIndex: c.inputIndex, height: c.height }
+			: undefined;
 	}
 
 	/**

@@ -957,6 +957,13 @@ export interface IPairOptions {
 	 * channel_reestablish and funding depth with the first (`pair.extra`).
 	 */
 	extraChannel?: boolean;
+	/**
+	 * #2151 Step 6b (section 13): called with each manager the pair builds,
+	 * at the start and at every restart or crash, right after it is
+	 * constructed and before its first block, so a test can attach a
+	 * chain port to it.
+	 */
+	built?: (manager: ChannelManager, i: 0 | 1) => void;
 	/** Build the managers over these stores instead of a fresh pair. */
 	existing?: {
 		id: string;
@@ -1293,7 +1300,11 @@ export async function conversionPair(
 				subtype === BeignetCustomSubtype.ASSET_OPEN_CONSENT ||
 				subtype === BeignetCustomSubtype.ASSET_SPLICE ||
 				subtype === BeignetCustomSubtype.ASSET_SPLICE_CONSENT ||
-				subtype === BeignetCustomSubtype.ASSET_UPDATE
+				subtype === BeignetCustomSubtype.ASSET_UPDATE ||
+				// #2151 Step 6b (section 13): the conflict exchange's frames, as
+				// the node hands a final channel's to the manager.
+				subtype === BeignetCustomSubtype.SPLICE_CONFLICT ||
+				subtype === BeignetCustomSubtype.SPLICE_CONFLICT_ACK
 			)
 				manager.handleAssetOpenFrame(peer, subtype, payload);
 			return;
@@ -1403,6 +1414,7 @@ export async function conversionPair(
 					depth
 				})
 		);
+		options.built?.(manager, i);
 		manager.handleNewBlock(PAIR_HEIGHT);
 		return manager;
 	};

@@ -56,13 +56,23 @@ import {
 	type ConversionInclusionLookup
 } from './asset-conversion-lock';
 import {
+	AssetConversionConflict,
+	bindConversionConflict,
+	conversionChainOf,
+	type IConversionConflictView
+} from './asset-conversion-conflict';
+import {
 	finalBranchReaders,
 	type IConversionConflict,
+	type IFinalBranchReaders,
 	type IFinalChannelFunding,
 	type IFinalFundingSource,
 	type IRevertedConversion
 } from '../storage/final-branch-readers';
-import { CONVERSION_REVERT_TEXTS } from '../storage/final-conversion-exits';
+import {
+	CONVERSION_REVERT_TEXTS,
+	type IReleasedFinalConversion
+} from '../storage/final-conversion-exits';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
 import { FinalOpeningTransport } from './final-opening-transport';
@@ -1138,6 +1148,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly assetSpliceConfirmation?: AssetSpliceConfirmationCoordinator;
 	/** A released conversion candidate's lock and adoption (#2151 Step 5a). */
 	private readonly conversionLock?: ConversionLockCoordinator;
+	/** A released conversion's conflict exchange (#2151 Step 6b). */
+	private readonly conversionConflict?: AssetConversionConflict;
 	/**
 	 * The hold of each channel read in this process (#2151 Step 5b, 6.4 and
 	 * v1.1 item 7), so the update gates do not read the conversion scope on
@@ -1695,7 +1707,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				held: (id): boolean => this.conversionHeld(id),
 				refuseHeld: (peer, id, disconnect): void =>
 					this.refuseHeldPeer(peer, id, disconnect),
-				heldFulfil: (id, payload): void => this.heldFulfil(id, payload)
+				heldFulfil: (id, payload): void => this.heldFulfil(id, payload),
+				// #2151 Step 6b (sections 1, 2 and 7): the input watches through
+				// the node's chain port, and the conflict exchange, built below.
+				watchInputs: (id, candidate, inputs): void => {
+					const chain = conversionChainOf(this);
+					if (chain)
+						for (const input of inputs) chain.watch(id, candidate, input);
+				},
+				unwatchInputs: (id, candidate): void =>
+					conversionChainOf(this)?.unwatch(id, candidate),
+				conflict: {
+					established: (id, peer): void =>
+						this.conversionConflict?.established(id, peer),
+					disconnected: (peer): void =>
+						this.conversionConflict?.disconnected(peer),
+					cleared: (id, digest): void =>
+						this.conversionConflict?.cleared(id, digest),
+					lockedReverted: (id): void =>
+						this.conversionConflict?.lockedReverted(id)
+				}
 			}
 		);
 		// The conversion's reconnect hooks (#2151 Step 4c1, section 11).
@@ -1716,10 +1747,36 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// an earlier process left open is withdrawn here, before anything can
 		// dial or accept a peer. It never throws.
 		this.assetConversion.sweep();
-		// The revert's hook has no caller in this build: tests reach it by a
-		// cast until 6b's conflict exchange calls it (#2151 Step 6a, section
-		// 8 and v1.1 item 3).
-		void this.revertConversion;
+		// The conflict exchange (#2151 Step 6b): the one caller of the revert
+		// hook. Its chain port is attached by the node, so with none attached
+		// there are no watches and no verdicts.
+		if (conversionStore?.canConvertAssetChannels) {
+			this.conversionConflict = new AssetConversionConflict({
+				send: (peer, type, payload): void =>
+					this.sendMessage(peer, type, payload),
+				connected: (id): boolean => !!this.finalTransport?.connected(id),
+				report: (id, reason): void =>
+					this.emitContained('error', Buffer.from(id, 'hex'), reason),
+				height: (): number => this._currentBlockHeight,
+				revert: (id, conflict): void => this.revertConversion(id, conflict),
+				refusal: (id): string | undefined => this.revertRefusal(id),
+				released: (id): IConversionConflictView | undefined =>
+					conversion.conflictView(id),
+				reverted: (id): IRevertedConversion[] => this.revertedConversions(id),
+				peerOf: (id): string | undefined => {
+					try {
+						return conversionStore.loadFinalOpeningSession(id)?.peer;
+					} catch {
+						return undefined;
+					}
+				},
+				readers: (): ReturnType<typeof finalBranchReaders> =>
+					finalBranchReaders(conversionStore),
+				chain: (): ReturnType<typeof conversionChainOf> =>
+					conversionChainOf(this)
+			});
+			bindConversionConflict(this, this.conversionConflict);
+		}
 	}
 
 	/**
@@ -1941,17 +1998,73 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * Revert the channel's released conversion (#2151 Step 6a, section 8 and
 	 * v1.1 items 3 and 4), on a conflict that reached its depth: a private
-	 * hook, reached only by tests in this build. In one synchronous turn,
-	 * before any write, it refuses by a throw a candidate seen at a block
-	 * height or at depth on our chain view, or sampled at one by its lock
-	 * entry (Q4), and an observed close other than a mempool-only close of
-	 * the parent; the store's writer then refuses on disk facts. The row is
-	 * the commit point (v1.2 item 3): after it the attempt record's close,
-	 * the transport's revert, the lock's unregister, the depth and the host
-	 * each run, a failure reported, and the next start's sweep closes a
-	 * record left open.
+	 * hook, which the conflict exchange reaches (#2151 Step 6b, section 9)
+	 * and tests reach by a cast. In one synchronous turn, before any write,
+	 * it refuses by a throw a candidate seen at a block height or at depth on
+	 * our chain view, or sampled at one by its lock entry (Q4), and an
+	 * observed close other than a mempool-only close of the parent; the
+	 * store's writer then refuses on disk facts. The row is the commit point
+	 * (v1.2 item 3): after it the attempt record's close, the transport's
+	 * revert, the lock's unregister, the depth and the host each run, a
+	 * failure reported, and the next start's sweep closes a record left
+	 * open.
 	 */
 	private revertConversion(id: string, conflict: IConversionConflict): void {
+		const { readers, found } = this.revertChecks(id);
+		const txid = found.candidate;
+		readers.revertFinalConversion(id, found.digest, conflict);
+		const report = (error: unknown): void =>
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				error instanceof Error ? error.message : String(error)
+			);
+		try {
+			const open = readers.openConversionAttempt(id);
+			if (open && open.attempt === found.funding.attempt)
+				readers.closeRevertedConversionAttempt(id, open.sequence);
+		} catch (error) {
+			report(error);
+		}
+		this.assetConversion?.revert(id);
+		this.conversionLock?.unregister(id, txid);
+		try {
+			this.updateFinalDepth(id);
+		} catch (error) {
+			report(error);
+		}
+		// The host last (section 4): it never throws here.
+		this.assetConversion?.tellRevert(id, found.digest);
+	}
+
+	/**
+	 * Why the revert hook would refuse now, with nothing written (#2151 Step
+	 * 6b, section 6): its own checks, then the store writer's disk checks,
+	 * dry, each the same code as the hook's, so the two cannot drift. The
+	 * exchange asks only while this is undefined, so a peer's agreed = 1
+	 * strands us only through a change of our own between the ask and the
+	 * ack, or Q4's deep reorganisation (v1.1 item 13). It does not check
+	 * that a named candidate is the released one; the receiver checks that
+	 * first. Never throws.
+	 */
+	private revertRefusal(id: string): string | undefined {
+		try {
+			const { readers, found } = this.revertChecks(id);
+			return readers.revertFinalConversionRefusal(id, found.digest);
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	}
+
+	/**
+	 * The revert hook's refusals before its write (#2151 Step 6a, v1.1 item
+	 * 4), shared with its dry run: the wallet, the release, our chain view's
+	 * sighting of the candidate, and an observed close. It throws the first.
+	 */
+	private revertChecks(id: string): {
+		readers: IFinalBranchReaders;
+		found: IReleasedFinalConversion;
+	} {
 		const storage = this.config.finalOpening?.storage;
 		const readers = storage && finalBranchReaders(storage);
 		if (!storage?.canConvertAssetChannels || !readers)
@@ -1979,29 +2092,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			(ChannelManager.confirmedClose(close) || !close.spends?.includes(parent))
 		)
 			throw new Error(T.closed);
-		readers.revertFinalConversion(id, found.digest, conflict);
-		const report = (error: unknown): void =>
-			this.emitContained(
-				'error',
-				Buffer.from(id, 'hex'),
-				error instanceof Error ? error.message : String(error)
-			);
-		try {
-			const open = readers.openConversionAttempt(id);
-			if (open && open.attempt === found.funding.attempt)
-				readers.closeRevertedConversionAttempt(id, open.sequence);
-		} catch (error) {
-			report(error);
-		}
-		this.assetConversion?.revert(id);
-		this.conversionLock?.unregister(id, txid);
-		try {
-			this.updateFinalDepth(id);
-		} catch (error) {
-			report(error);
-		}
-		// The host last (section 4): it never throws here.
-		this.assetConversion?.tellRevert(id, found.digest);
+		return { readers, found };
 	}
 
 	/** The channel's reverted conversions, read tolerantly; none on a store that cannot convert (#2151 Step 6a). */
@@ -5259,12 +5350,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	stopAssetOpenings(): void {
+		this.conversionConflict?.destroy();
 		this.assetConversion?.destroy();
 		this.assetOpening?.destroy();
 		this.assetSplice?.destroy();
 	}
 
 	handleAssetOpenFrame(peer: string, subtype: number, raw: Buffer): void {
+		// A final channel's conflict exchange (#2151 Step 6b, section 3): the
+		// node hands it subtypes 64 and 65 when no legacy channel has the id.
+		if (
+			subtype === BeignetCustomSubtype.SPLICE_CONFLICT ||
+			subtype === BeignetCustomSubtype.SPLICE_CONFLICT_ACK
+		) {
+			this.conversionConflict?.frame(peer, subtype, raw);
+			return;
+		}
 		if (subtype === BeignetCustomSubtype.ASSET_UPDATE) {
 			if (this.assetConversion?.observeAssetUpdate(peer, raw)) return;
 			this.assetUpdates?.custom(peer, raw);
@@ -6184,6 +6285,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	handleNewBlock(blockHeight: number): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
+		// A conversion's conflict asks again, and a refuted claim may be
+		// fetched again (#2151 Step 6b, section 6).
+		this.conversionConflict?.block(blockHeight);
 		this._applyChannelIndexTipFloor(blockHeight);
 		// Update block height on all channels for CLTV validation
 		for (const channel of this.channels.values()) {
