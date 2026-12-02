@@ -165,11 +165,13 @@ describe('Asset conversion cancel 4 (#2151 Step 6c1, M2 and K: the cancel)', fun
 					kind: 'conversion-cancelled',
 					digest: digestOf(x, x.G),
 					transaction: recordedCancel(x, x.G).toHex(),
-					cause: 'operator'
+					cause: 'operator',
+					fee: String(r.feeSats)
 				});
 				expect(readCancel(x, x.G), 'the reader').to.deep.equal({
 					transaction: recordedCancel(x, x.G).toHex(),
-					cause: 'operator'
+					cause: 'operator',
+					fee: String(r.feeSats)
 				});
 				expect(cancelRows(x, x.K), 'the taker writes nothing').to.deep.equal(
 					[]

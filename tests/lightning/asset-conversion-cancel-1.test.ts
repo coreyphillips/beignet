@@ -60,6 +60,8 @@ import {
 type Row = Record<string, unknown>;
 const INVALID = 'throws: ' + CANCEL_BASE_TEXTS.invalidExits;
 const BLOCK = 'ab'.repeat(32);
+/** The fee the built rows carry (v1.3 item 4): any canonical decimal reads. */
+const FEE = '1911';
 
 /** The strict reader over `events`: 'ok' or 'throws: <message>'. */
 function reads(events: readonly unknown[]): string {
@@ -149,6 +151,7 @@ function sideRows(x: IExitPair, i: 0 | 1, tx: bitcoin.Transaction): ISideRows {
 			digest,
 			transaction: tx.toHex(),
 			cause: 'operator',
+			fee: FEE,
 			...fields
 		}),
 		reverted: { kind: 'conversion-reverted', ...conflict },
@@ -221,7 +224,7 @@ describe('Asset conversion cancel 1 (#2151 Step 6c1, M1 and W: member 15 and the
 
 	for (const kind of PAIRS)
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
-			it("W1. the parser takes one conversion-cancelled after the release with exactly its keys, a cause of operator or timeout and a transaction that decodes, and the state's cancelled; never before the release, twice, or with another key or cause (section 2, v1.1 item 15)", async () => {
+			it("W1. the parser takes one conversion-cancelled after the release with exactly its keys, a cause of operator or timeout, a canonical decimal fee and a transaction that decodes, and the state's cancelled; never before the release, twice, or with another key, cause or fee (section 2, v1.1 item 15, v1.3 item 4)", async () => {
 				const x = await cancelPair(s, kind);
 				const tx = cancelTx(x, x.G);
 				const r = sideRows(x, x.G, tx);
@@ -235,8 +238,13 @@ describe('Asset conversion cancel 1 (#2151 Step 6c1, M1 and W: member 15 and the
 				) as unknown as { cancelled?: unknown };
 				expect(state.cancelled, "the state's cancelled").to.deep.equal({
 					transaction: tx.toHex(),
-					cause: 'operator'
+					cause: 'operator',
+					fee: FEE
 				});
+				expect(
+					reads([...r.base, r.cancel({ fee: '0' })]),
+					'a fee of 0'
+				).to.equal('ok');
 				const other = cancelTx(x, x.G, undefined, 1);
 				const bad: [string, Row[]][] = [
 					[
@@ -267,6 +275,16 @@ describe('Asset conversion cancel 1 (#2151 Step 6c1, M1 and W: member 15 and the
 					],
 					['another cause', [...r.base, r.cancel({ cause: 'peer' })]],
 					[
+						'no fee',
+						[...r.base, (({ fee: _f, ...rest }): Row => rest)(r.cancel())]
+					],
+					[
+						'a fee with a leading zero',
+						[...r.base, r.cancel({ fee: '01911' })]
+					],
+					['a negative fee', [...r.base, r.cancel({ fee: '-1911' })]],
+					['a fee as a number', [...r.base, r.cancel({ fee: 1911 })]],
+					[
 						'a transaction that does not decode',
 						[...r.base, r.cancel({ transaction: 'ab'.repeat(20) })]
 					],
@@ -279,30 +297,30 @@ describe('Asset conversion cancel 1 (#2151 Step 6c1, M1 and W: member 15 and the
 					expect(reads(rows), what).to.equal(INVALID);
 				// The writer and the reader.
 				expect(readCancel(x, x.G), 'no row yet').to.equal(undefined);
+				const row = {
+					transaction: tx.toHex(),
+					cause: 'operator' as const,
+					fee: FEE
+				};
+				expect(writeCancel(x, x.G, row), 'the row').to.equal('ok: true');
 				expect(
-					writeCancel(x, x.G, { transaction: tx.toHex(), cause: 'operator' }),
-					'the row'
-				).to.equal('ok: true');
-				expect(
-					writeCancel(x, x.G, { transaction: tx.toHex(), cause: 'operator' }),
+					writeCancel(x, x.G, row),
 					'an identical repeat is skipped'
 				).to.equal('ok: false');
 				expect(
-					writeCancel(x, x.G, {
-						transaction: other.toHex(),
-						cause: 'operator'
-					}),
+					writeCancel(x, x.G, { ...row, transaction: other.toHex() }),
 					'a different second'
 				).to.equal(INVALID);
 				expect(
-					writeCancel(x, x.G, { transaction: tx.toHex(), cause: 'timeout' }),
+					writeCancel(x, x.G, { ...row, cause: 'timeout' }),
 					'another cause'
 				).to.equal(INVALID);
+				expect(
+					writeCancel(x, x.G, { ...row, fee: '1912' }),
+					'another fee'
+				).to.equal(INVALID);
 				expect(cancelRows(x, x.G), 'one row').to.have.length(1);
-				expect(readCancel(x, x.G), 'the reader').to.deep.equal({
-					transaction: tx.toHex(),
-					cause: 'operator'
-				});
+				expect(readCancel(x, x.G), 'the reader').to.deep.equal(row);
 				// The reader is tolerant: a scope that does not read gives none.
 				plant(x.p.stores[x.G], x.p.id, {
 					kind: 'conversion-other',
@@ -363,13 +381,18 @@ describe('Asset conversion cancel 1 (#2151 Step 6c1, M1 and W: member 15 and the
 				];
 				for (const [what, rows] of bad)
 					expect(reads(rows), what).to.equal(INVALID);
-				const row = { transaction: tx.toHex(), cause: 'operator' as const };
+				const row = {
+					transaction: tx.toHex(),
+					cause: 'operator' as const,
+					fee: FEE
+				};
 				const y = await cancelPair(s, kind);
 				writeLocalLockRow(y, y.G);
 				expect(
 					writeCancel(y, y.G, {
 						transaction: cancelTx(y, y.G).toHex(),
-						cause: 'operator'
+						cause: 'operator',
+						fee: FEE
 					}),
 					'the writer after our local'
 				).to.equal(INVALID);
@@ -410,13 +433,21 @@ describe('Asset conversion cancel 1 (#2151 Step 6c1, M1 and W: member 15 and the
 					const r = sideRows(x, x.G, tx);
 					expect(reads([...r.base, r.cancel()]), what).to.equal(INVALID);
 					expect(
-						writeCancel(x, x.G, { transaction: tx.toHex(), cause: 'operator' }),
+						writeCancel(x, x.G, {
+							transaction: tx.toHex(),
+							cause: 'operator',
+							fee: FEE
+						}),
 						'the writer: ' + what
 					).to.equal(INVALID);
 				}
 				const good = cancelTx(x, x.G, [...mine, coinInput(coin)]);
 				expect(
-					writeCancel(x, x.G, { transaction: good.toHex(), cause: 'operator' }),
+					writeCancel(x, x.G, {
+						transaction: good.toHex(),
+						cause: 'operator',
+						fee: FEE
+					}),
 					'positive control: our coin and an added one'
 				).to.equal('ok: true');
 			});

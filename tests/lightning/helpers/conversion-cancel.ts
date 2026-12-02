@@ -19,10 +19,11 @@
  *   (v1.1 item 6), and its private `revertChecks(id)` is the hook's own
  *   check, whose unexpected throw is the `other` kind;
  * - the branch readers gain `recordConversionCancelled(id, digest, {
- *   transaction, cause })`, false for an identical repeat, and
- *   `conversionCancelled(id, digest)`, `{ transaction, cause }` or
- *   undefined, the transaction as lowercase hex (section 2);
- * - the parser's state gains `cancelled: { transaction, cause }`;
+ *   transaction, cause, fee })`, false for an identical repeat, and
+ *   `conversionCancelled(id, digest)`, `{ transaction, cause, fee }` or
+ *   undefined, the transaction as lowercase hex and the fee a decimal
+ *   string (section 2, v1.3 item 4);
+ * - the parser's state gains `cancelled: { transaction, cause, fee }`;
  * - the chain port gains `find(candidate, parent, script)` and
  *   `fetch(txid)` (v1.1 items 1 and 8), each optional.
  * The texts are the contract's (section 9 as amended), as literals.
@@ -445,10 +446,11 @@ export function refusalKindOf(
 	return { kind, text };
 }
 
-/** A recorded cancel, as the reader answers it. */
+/** A recorded cancel, as the reader answers it; `fee` is its fee in sats, decimal (v1.3 item 4). */
 export interface ICancelRow {
 	transaction: string;
 	cause: 'operator' | 'timeout';
+	fee: string;
 }
 
 type CancelWriter = (id: string, digest: string, cancel: ICancelRow) => boolean;
