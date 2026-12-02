@@ -20,10 +20,18 @@
  *   once it confirms (`switchFinalExit`).
  * - X7 (v1.3 item 2, N12): it does not move while the peer's candidate
  *   commitment is a confirmed close.
+ * - X8 (v1.3 item 1, v1.4 item 6), on the asset pair: an asset round at
+ *   N + 1 refuses its revocation while our candidate exit is offered, so
+ *   our secret at N never leaves.
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
+import {
+	assetSpliceUpdateHead,
+	assetUpdateHistory
+} from '../../src/lightning/storage/asset-update-history';
+import { assetUpdateTestHost } from './helpers/asset-splice-update';
 import { scratch } from './helpers/channel-type-pairs';
 import { internalHash } from './helpers/conversion-funding';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
@@ -262,5 +270,70 @@ describe('Asset conversion revert 9 (#2151 Step 6a, V6: our candidate exit after
 					'no candidate exit broadcast'
 				).to.not.include('candidate');
 			});
+
+			if (kind === 'asset')
+				it('X8. in that state an asset round at N + 1 refuses its revocation, with no local-revoke at N + 1, while our candidate exit is offered (v1.3 item 1, v1.4 item 6)', async () => {
+					const { x } = await reverted(s, kind);
+					const G = x.G;
+					await confirmsLate(x, G);
+					// One fee round at N + 1 on both stores, driven directly up to
+					// its revocation: the managers hold the channel and run none.
+					const head = assetSpliceUpdateHead(x.p.stores[G], x.p.id);
+					const next = head.nextNumber;
+					const feerate = (head.committed?.feerate ?? 1000) + 10;
+					const rounds = [0, 1].map((i) =>
+						x.p.stores[i].assetSpliceUpdateBatch(
+							x.p.id,
+							x.p.roots[i],
+							next,
+							[{ kind: 'fee', feeratePerKw: feerate }],
+							() => H + 5
+						)
+					);
+					const hosts = [0, 1].map((i) => assetUpdateTestHost(i, [], 1));
+					const offers = rounds.map((r) => r.offer());
+					rounds.forEach((r, i) => r.acceptOffer(offers[1 - i]));
+					const joint = (await Promise.all(
+						rounds.map((r, i) => r.signAssetShares(hosts[i]))
+					)) as [Buffer, Buffer];
+					const children = (await Promise.all(
+						rounds.map((r, i) => r.signAssetHtlcs(hosts[i], joint))
+					)) as [Buffer, Buffer];
+					await Promise.all(
+						rounds.map((r, i) => r.verifyAssetShares(hosts[i], joint, children))
+					);
+					const commitments = rounds.map((r) => r.commitments());
+					await Promise.all(
+						rounds.map((r, i) =>
+							r.acceptCommitments(hosts[i], commitments[1 - i])
+						)
+					);
+					expect(
+						assetUpdateHistory(x.p.stores[G], x.p.id).states.has(next),
+						'the round at N + 1 is secured'
+					).to.equal(true);
+					let revocation = 'ok';
+					try {
+						rounds[G].revocation();
+					} catch (e) {
+						revocation = 'throws: ' + (e as Error).message;
+					}
+					expect(
+						{
+							revocation,
+							localRevoke: assetUpdateHistory(x.p.stores[G], x.p.id).stages.has(
+								next + '/local-revoke'
+							)
+						},
+						'our revocation of N, and no local-revoke at N + 1'
+					).to.deep.equal({
+						revocation:
+							'throws: Current force-close path does not yet select every secured asset exit',
+						localRevoke: false
+					});
+					expect(offered(x, G), 'our candidate exit stays offered').to.include(
+						'candidate'
+					);
+				});
 		});
 });
