@@ -5,7 +5,9 @@
  * reason, with nothing written or broadcast, and each case runs on both
  * pairs: the plain parent (a conversion to an asset) and the asset parent
  * (to bitcoin). The giver cancels. H17 and H18 are v1.1 item 20's two
- * reasons; H16a is v1.2 item 4's fetch throw at the operator.
+ * reasons; H16a is v1.2 item 4's fetch throw at the operator. H10b and
+ * H13b are the code worker's pins of v1.3 item 2's unwritten step 5
+ * checks: the digest binding and the reservations' re-check.
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -14,13 +16,15 @@ import { scratch } from './helpers/channel-type-pairs';
 import {
 	never,
 	PAIR_HEIGHT,
+	STUB_COIN,
 	stubSignCancel,
 	type IConversionCancelContext,
 	type IConversionCancelSigned,
 	type IStubCancelInput
 } from './helpers/conversion-managers';
-import { internalHash } from './helpers/conversion-funding';
-import { DIRECTION, PAIRS } from './helpers/conversion-lock';
+import { internalHash, kindsOf } from './helpers/conversion-funding';
+import { DIRECTION, PAIRS, startAgain } from './helpers/conversion-lock';
+import { digestOf, revertBoth } from './helpers/conversion-revert';
 import {
 	candidateTx,
 	report,
@@ -39,6 +43,7 @@ import {
 	cancelRows,
 	cancelled,
 	candidateFee,
+	castsOf,
 	coinInput,
 	contextInputs,
 	floorOf,
@@ -511,6 +516,96 @@ describe('Asset conversion cancel 3 (#2151 Step 6c1, H: the host answers)', func
 				]);
 				expect(cancelRows(x, x.G)).to.deep.equal([]);
 				void bitcoin;
+			});
+
+			it("H13b. a host input that another reservation takes while its prevout is fetched is refused at step 5, with nothing written or broadcast (v1.2 item 4, v1.3 item 2's mutation pin)", async () => {
+				const x = await cancelPair(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const coin = hostCoin('h13b ' + kind, 50_000n);
+				const fetched = held<Buffer | null>();
+				port.fetchAnswer = (): Promise<Buffer | null> => fetched.promise;
+				// The reservation that appears while the fetch is out (another
+				// conversion or a splice): step 4's check ran before it.
+				let taken = false;
+				const store = x.p.stores[x.G];
+				const original = store.loadFinalSpliceWalletOutpoints.bind(store);
+				sinon
+					.stub(store, 'loadFinalSpliceWalletOutpoints')
+					.callsFake((o?: Parameters<typeof original>[0]): Set<string> => {
+						const set = original(o);
+						if (taken) set.add(coin.getId() + ':0');
+						return set;
+					});
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						cancelFor(ctx, [...contextInputs(ctx), coinInput(coin)])
+				);
+				const casts = x.p.broadcasts[x.G].length;
+				const out = cancelOn(x, x.G);
+				expect(
+					await until(x, (): boolean => port.fetches.length === 1),
+					'the fetch is out'
+				).to.equal(true);
+				taken = true;
+				fetched.resolve(coin.toBuffer());
+				expect(await out, 'refused at step 5').to.deep.equal({
+					error: INVALID + R.another
+				});
+				await settleLong(x.p);
+				expect(cancelRows(x, x.G), 'no row').to.deep.equal([]);
+				expect(x.p.broadcasts[x.G].length, 'no broadcast').to.equal(casts);
+				expect(cancelCallsOf(x, x.G), 'the host asked once').to.have.length(1);
+			});
+
+			it("H10b. the conversion reverted and a later one released while a host input's prevout is fetched: step 5 refuses for the changed digest, with nothing written or broadcast (v1.1 item 18, v1.3 item 2's mutation pin)", async () => {
+				const x = await cancelPair(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const coin = hostCoin('h10b ' + kind, 50_000n);
+				const fetched = held<Buffer | null>();
+				port.fetchAnswer = (): Promise<Buffer | null> => fetched.promise;
+				let signed: IConversionCancelSigned | undefined;
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						(signed = cancelFor(ctx, [...contextInputs(ctx), coinInput(coin)]))
+				);
+				const before = digestOf(x, x.G);
+				const out = cancelOn(x, x.G);
+				try {
+					expect(
+						await until(x, (): boolean => port.fetches.length === 1),
+						'the fetch is out'
+					).to.equal(true);
+					// The fetch has no bound: the revert and a later release run
+					// while it is out.
+					await revertBoth(x);
+					const later = await startAgain(x.p, 'cancel-3-h10b-' + kind);
+					for (const i of [x.G, x.K])
+						expect(
+							later.kinds[i],
+							'side ' + i + ' releases the later conversion'
+						).to.include('conversion-released');
+					expect(digestOf(x, x.G), 'a new digest').to.not.equal(before);
+					fetched.resolve(coin.toBuffer());
+					expect(await out, 'refused at step 5').to.deep.equal({
+						error: CANCEL_TEXTS.noReleased
+					});
+					await settleLong(x.p);
+					for (const i of [x.G, x.K])
+						expect(
+							kindsOf(x.p, i),
+							'side ' + i + ': no cancel row'
+						).to.not.include('conversion-cancelled');
+					expect(
+						castsOf(x, x.G, signed!.transaction.getId()),
+						'the cancel is never broadcast'
+					).to.equal(0);
+				} finally {
+					STUB_COIN.salt = '';
+				}
 			});
 		});
 });
