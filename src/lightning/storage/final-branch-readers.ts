@@ -51,7 +51,12 @@ export interface IAssetConversionParent {
 	root?: string;
 	/** The live funding output's value. */
 	parentValueSats: bigint;
-	/** An asset parent at N > 0: the committed round's digest, lowercase hex. */
+	/**
+	 * An asset parent's committed state digest, lowercase hex: the committed
+	 * round's, or at an asset record's seed, N = 0 included, the seed's
+	 * digest (#2151 Step 5c2b2, v1.1 item 4); absent at an asset opening's
+	 * state 0.
+	 */
 	priorDigest?: string;
 }
 

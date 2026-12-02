@@ -5874,15 +5874,15 @@ export class SqliteStorage implements IStorageBackend {
 		if (this.hasChannelTypeRecord(id)) {
 			// No asset parent exit once the current type is plain.
 			if (!this.assetChannel(id)) return [];
-			const typeRecord = this.channelTypeState(id)!.records.at(-1)!;
-			const latest = assetUpdateHistory(this, id).latest;
-			if (latest && BigInt(latest.height) > BigInt(typeRecord.stateNumber))
-				return assetUpdateFundingMembers(this, id, latest).map(
-					(b) => b.localCommitment
-				);
-			// The record's seed is the secured state at N on its funding.
-			return (typeRecord.seed as IFinalAssetSeed).members.map(
-				(b) => b.localCommitment
+			// The era's latest secured state, a round's or, before any round,
+			// the record's seed at its N, whose history always holds. Its
+			// funding members include the in-era splices that bind it, pending
+			// or adopted, at the seed as after a round (#2151 Step 5c2b2,
+			// section 5): the exit choice takes the child once the record's
+			// funding is forgotten.
+			const latest = assetUpdateHistory(this, id).latest!;
+			return assetUpdateFundingMembers(this, id, latest).map(
+				(b): string => b.localCommitment
 			);
 		}
 		if (!this.assetSpliceWallet || !record.nonces.session?.assetEvidence)

@@ -6,10 +6,12 @@
  * reported at depth, both splice_locked over the pair's link).
  *
  * - G0 (section 3): an asset record refuses a plain splice session with
- *   "Final splice requires a plain final channel" (a), and refuses an
- *   asset splice at its seed (b), on a plain opening and on an asset
- *   opening: with 2a's text until #2151 Step 5c2b1, with the seed text
- *   since (5c2b1 v1.1 item 11).
+ *   "Final splice requires a plain final channel" (a), on a plain opening
+ *   and on an asset opening. At its seed (b) it refused an asset splice
+ *   with 2a's text until #2151 Step 5c2b1 and with the seed text since
+ *   (5c2b1 v1.1 item 11); since #2151 Step 5c2b2 (section 1, v1.1 item 6)
+ *   the start goes to the host, here the pair's stub, which refuses to
+ *   propose.
  * - G1 (P1): an asset opening converted to plain splices out in the same
  *   process as the conversion. The era's attempts are read, the active
  *   funding is null while the child is pending; after the adoption the
@@ -81,7 +83,6 @@ import {
 	inTransaction,
 	listedFundingOf,
 	LOCK_5C2A_TEXTS,
-	LOCK_5C2B1_TEXTS,
 	lockFrom,
 	lockRun,
 	lockRunOf,
@@ -355,24 +356,39 @@ describe('Plain splices on a converted channel 1 (#2151 Step 5c2a, sections 2, 3
 			}
 	});
 
-	// Flipped by #2151 Step 5c2b1 (section 1, v1.1 item 11): the seed text.
-	it('G0 (b). an asset record at its seed refuses an asset splice with the seed text, on a plain opening and on an asset opening (section 3; 5c2b1 section 1)', async () => {
-		for (const [label, r] of await records())
-			for (const i of [0, 1] as const) {
-				let refused = 'none';
-				try {
-					await r.p.managers[i].startAssetSplice(r.p.channelId, {
-						fundingFeeratePerkw: 253,
-						minimumDepth: 3
-					});
-				} catch (e) {
-					refused = (e as Error).message;
-				}
-				expect(
-					refused,
-					label + ': side ' + i + "'s asset splice start at the seed"
-				).to.equal(LOCK_5C2B1_TEXTS.seed);
+	// Flipped by #2151 Step 5c2b1 (section 1, v1.1 item 11): the seed text;
+	// and by #2151 Step 5c2b2 (section 1, v1.1 item 6): the start goes to
+	// the host. Side 0 starts on the plain opening and side 1 on the asset
+	// opening, so each side starts once with no attempt of the other open.
+	it("G0 (b). an asset record at its seed starts an asset splice, on a plain opening from side 0 and on an asset opening from side 1: the start goes to the host, the pair's stub, which refuses to propose, reported locally (section 3; 5c2b1 and 5c2b2 section 1)", async (): Promise<void> => {
+		const sides = [0, 1] as const;
+		for (const [k, [label, r]] of (await records()).entries()) {
+			const i = sides[k];
+			const marks = [r.p.errors[0].length, r.p.errors[1].length];
+			let refused = 'none';
+			try {
+				await r.p.managers[i].startAssetSplice(r.p.channelId, {
+					fundingFeeratePerkw: 253,
+					minimumDepth: 3
+				});
+			} catch (e) {
+				refused = (e as Error).message;
 			}
+			await settleLong(r.p);
+			expect(
+				{
+					refused,
+					reported: r.p.errors[i].slice(marks[i])[0]
+				},
+				label +
+					': side ' +
+					i +
+					"'s asset splice start at the seed goes to its host, which refuses to propose"
+			).to.deep.equal({
+				refused: 'none',
+				reported: 'Stub asset host was asked to proposeSplice'
+			});
+		}
 	});
 
 	it("G1 (P1). an asset opening converted to plain splices out in the same process as the conversion: the era's attempts are read and the active funding is null while the child is pending; after the adoption the active funding, the type's funding and the listing name the child, and a backup copy reads the same (v1.1 item 4); a payment, a restart with both TLV 5 naming the child, and a payment go", async () => {

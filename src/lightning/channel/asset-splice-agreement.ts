@@ -23,6 +23,26 @@ interface ParentView {
 	walletGeneration: 4 | 5;
 }
 
+/**
+ * The parent state an asset splice binds, as the host sees it (#2151 Step
+ * 5c2b2, decision 1 with v1.1 items 4 and 5 and v1.2 item 4).
+ * - `stateNumber` 0 with no `priorDigest` names either an asset opening's
+ *   state 0 or an asset record's seed at 0, the conversion's own state.
+ *   `oldOutpoint` tells them apart: it is on the opening's funding chain,
+ *   or on the record's (its funding, or an earlier splice's child at that
+ *   state).
+ * - At a record's seed of N >= 1, `priorDigest` is the record's seed
+ *   digest. The host first sees it here, since the conversion's
+ *   confirmation carries none.
+ * - Above that, `priorDigest` is the committed update round's digest.
+ *
+ * Only an asset splice drops the seed's digest at 0. The record's seed
+ * digest is still bound at state 0 in three places: a conversion over that
+ * state names it as its parent's prior digest, the first update round
+ * after the record binds it as the round's prior digest, and a claim view
+ * of a commitment on the record's own funding at its state carries it as
+ * `update.roundDigest`.
+ */
 export interface IAssetSpliceContext extends ParentView {
 	channelId: string;
 	peer: string;
@@ -89,6 +109,12 @@ export interface IAssetSpliceChannelTerms {
 	dust: bigint;
 }
 
+/**
+ * The context still names the device's current parent. Its rule, a prior
+ * digest at every state above 0 and none at state 0, is the host contract;
+ * an asset record's seed at 0 follows it as an opening's state 0 does
+ * (#2151 Step 5c2b2, decision 1).
+ */
 function fresh(ctx: IAssetSpliceContext): void {
 	const current = ctx.currentParent();
 	if (
