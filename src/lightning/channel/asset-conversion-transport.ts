@@ -83,7 +83,11 @@ import {
 } from '../storage/final-conversion-attempt';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ConversionLockCoordinator } from './asset-conversion-lock';
-import type { IConversionInputWatch } from './asset-conversion-conflict';
+import type {
+	IConversionConflictHooks,
+	IConversionConflictView,
+	IConversionInputWatch
+} from './asset-conversion-conflict';
 import {
 	decodeChannelReestablishMessage,
 	encodeChannelReestablishMessage
@@ -396,6 +400,8 @@ interface IReleased {
 	parked?: { type: number; payload: Buffer; subtype?: number }[];
 	/** This connection's channel_reestablish was handled before our record (v2.3 item 1). */
 	reestablished?: boolean;
+	/** The report of an entry whose scope did not read, which the conflict exchange answers with (#2151 Step 6b, section 3 check 3). */
+	unread?: string;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -599,6 +605,8 @@ export interface IAssetConversionDeps {
 	) => void;
 	/** Drop a candidate's input watches (section 1). */
 	unwatchInputs?: (id: string, candidate: string) => void;
+	/** The conflict exchange (#2151 Step 6b, sections 2 and 7). */
+	conflict?: IConversionConflictHooks;
 }
 
 const message = (error: unknown): string =>
@@ -1311,15 +1319,16 @@ export class AssetConversionTransport {
 		digest = '',
 		attempt?: Buffer
 	): IReleased {
+		const text = F.unreadable + message(error);
 		const entry: IReleased = {
 			peer,
 			digest,
 			candidate: '',
 			role,
-			...(attempt && { attempt: Buffer.from(attempt) })
+			...(attempt && { attempt: Buffer.from(attempt) }),
+			unread: text
 		};
 		this.released.set(id, entry);
-		const text = F.unreadable + message(error);
 		queueMicrotask(() => {
 			try {
 				this.deps.report(id, text);
@@ -1624,8 +1633,8 @@ export class AssetConversionTransport {
 		e.timer = undefined;
 		this.released.delete(id);
 		this.reconnects.delete(id);
-		// The candidate confirmed: its input watches go (#2151 Step 6b,
-		// section 1).
+		// The candidate confirmed: its input watches and its conflict
+		// exchange go (#2151 Step 6b, section 1 and v1.1 item 2).
 		this.dropConflict(id, e);
 		const reconnect = !!e.reestablished;
 		const parked = reconnect ? [] : e.parked ?? [];
@@ -1649,13 +1658,36 @@ export class AssetConversionTransport {
 		e.parked = undefined;
 		this.released.delete(id);
 		this.reconnects.delete(id);
-		// Every path to a revert runs here (#2151 Step 6b, section 1).
+		// Every path to a revert runs here, the exchange's and 6a's hook
+		// reached by cast alike (#2151 Step 6b, v1.1 item 2).
 		this.dropConflict(id, e);
 	}
 
-	/** A released entry went: its input watches go with it. */
+	/** A released entry went: its input watches and its conflict exchange go with it. */
 	private dropConflict(id: string, e: IReleased): void {
 		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
+		this.contained(id, (): void => this.deps.conflict?.cleared(id, e.digest));
+	}
+
+	/**
+	 * The channel's released entry as the conflict exchange reads it (#2151
+	 * Step 6b, section 3): one whose scope did not read has no funding and
+	 * carries its report. Runs the first-use read (8.4). Never throws.
+	 */
+	conflictView(id: string): IConversionConflictView | undefined {
+		let e: IReleased | undefined;
+		try {
+			e = this.releasedFor(id);
+		} catch {
+			return undefined;
+		}
+		if (!e) return undefined;
+		return {
+			peer: e.peer,
+			digest: e.digest,
+			candidate: e.candidate,
+			...(e.funding ? { funding: e.funding } : { unreadable: e.unread })
+		};
 	}
 
 	/**
@@ -2795,6 +2827,7 @@ export class AssetConversionTransport {
 
 	/** Every attempt of the peer ends; nothing is sent. */
 	disconnected(peer: string): void {
+		this.deps.conflict?.disconnected(peer);
 		this.answered.delete(peer);
 		this.dropAssembly(peer);
 		for (const a of [...this.attempts.values()])
