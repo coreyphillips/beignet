@@ -49,6 +49,7 @@ import {
 	ASSET_CONVERSION_FUNDING_TEXTS,
 	AssetConversionTransport,
 	completeAssetConversionHost,
+	type ConversionRevertKind,
 	type IConversionRevertRefusal,
 	type IReleasedConversionExit
 } from './asset-conversion-transport';
@@ -2065,39 +2066,29 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * throws.
 	 */
 	private revertRefusal(id: string): IConversionRevertRefusal | undefined {
-		const T = CONVERSION_REVERT_TEXTS;
-		let checked: ReturnType<ChannelManager['revertChecks']>;
-		try {
-			checked = this.revertChecks(id);
-		} catch (error) {
-			// The hook's own refusals are its chain view's; anything else it
-			// throws (no wallet, no release) has no kind of its own.
-			const text = error instanceof Error ? error.message : String(error);
-			const kind =
-				text === T.inBlock ? 'inBlock' : text === T.closed ? 'closed' : 'other';
-			return { kind, text };
-		}
 		let text: string | undefined;
 		try {
-			text = checked.readers.revertFinalConversionRefusal(
-				id,
-				checked.found.digest
-			);
+			const { readers, found } = this.revertChecks(id);
+			text = readers.revertFinalConversionRefusal(id, found.digest);
 		} catch (error) {
-			return {
-				kind: 'other',
-				text: error instanceof Error ? error.message : String(error)
-			};
+			text = error instanceof Error ? error.message : String(error);
 		}
 		if (text === undefined) return undefined;
-		// The store's disk checks, by their exported texts.
-		const kind =
+		// Each kind by its exported text: the store's disk checks give lock,
+		// exit and closing, the hook's chain view inBlock and closed; any
+		// other throw has no kind of its own.
+		const T = CONVERSION_REVERT_TEXTS;
+		const kind: ConversionRevertKind =
 			text === T.locked
 				? 'lock'
 				: text === T.exitRequested
 				? 'exit'
 				: text === T.closing
 				? 'closing'
+				: text === T.inBlock
+				? 'inBlock'
+				: text === T.closed
+				? 'closed'
 				: 'other';
 		return { kind, text };
 	}
@@ -2118,7 +2109,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const conversion = this.assetConversion;
 		if (!conversion) throw new Error(ASSET_CONVERSION_CANCEL_TEXTS.notOffered);
 		return conversion.cancel(
-			Buffer.isBuffer(channelId) ? channelId.toString('hex') : '',
+			channelId.toString('hex'),
 			options.feeratePerKw,
 			'operator'
 		);

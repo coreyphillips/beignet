@@ -751,14 +751,17 @@ export function checkedFinalConversions(
 		} else if (event.kind === 'conversion-cancelled') {
 			keysOf(event, ['kind', 'digest', 'transaction', 'cause', 'fee']);
 			const c = retained(event.digest);
+			// After the release only: only the release sets the funding, and
+			// a released digest is never dropped.
 			const f = c.funding;
-			if (!f || !c.released || c.dropped) invalid();
+			if (!f) invalid();
 			// The first cancel is the one every broadcast reads: a second,
 			// even an identical one, is refused (its writer skips a repeat).
 			if (c.cancelled) invalid();
 			// A cancel after the revert or our own lock could never undo
 			// anything: the revert refuses from our `local` on (Q4). A
-			// `peer` row alone does not refuse it (N7).
+			// `peer` row alone does not refuse it (N7). The confirmation
+			// needs our `local`, so its check is a guard only.
 			if (
 				c.reverted ||
 				c.confirmed ||

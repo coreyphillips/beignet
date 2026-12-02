@@ -2371,7 +2371,7 @@ export class AssetConversionTransport {
 
 	/** Our own cancel is recorded for the entry's candidate (section 5): our candidate is never broadcast again. Never throws. */
 	private cancelledHere(id: string, e: IReleased): boolean {
-		return !!e.digest && this.recordedCancel(id, e.digest) !== undefined;
+		return this.recordedCancel(id, e.digest) !== undefined;
 	}
 
 	/**
@@ -2383,7 +2383,6 @@ export class AssetConversionTransport {
 	 * our `local`. The revert ends the entry, and with it this.
 	 */
 	private rebroadcastCancel(id: string, e: IReleased): void {
-		if (!e.digest) return;
 		const recorded = this.recordedCancel(id, e.digest);
 		if (!recorded) return;
 		if (this.deps.conflictHeld?.(id, e.digest)) return;
@@ -2412,8 +2411,8 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * Whether the giver's timeout goes on (v1.1 item 16, v1.2 item 9): the
-	 * entry is live (not reverted or adopted), unanswered and unfunded,
+	 * Whether an unanswered giver's timeout goes on (v1.1 item 16, v1.2
+	 * item 9): the entry is live (not reverted or adopted) and unfunded,
 	 * with no cancel recorded, no verdict held, our revert not refused and
 	 * the host not refused in this process. Never throws.
 	 */
@@ -2421,7 +2420,6 @@ export class AssetConversionTransport {
 		try {
 			return (
 				this.released.get(id) === e &&
-				!!e.unanswered &&
 				!e.funded &&
 				!e.hostRefused &&
 				!e.lookupStopped &&
@@ -2458,8 +2456,9 @@ export class AssetConversionTransport {
 				chain.log?.('conversion_cancel_no_estimate', { channelId: id });
 				return;
 			}
-			const f = e.funding;
-			if (!f || !this.timeoutLive(id, e)) return;
+			if (!this.timeoutLive(id, e)) return;
+			// An unanswered entry is a read release: it has its funding.
+			const f = e.funding!;
 			let raw: Buffer | null;
 			try {
 				raw = await chain.find(

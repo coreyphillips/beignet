@@ -471,16 +471,14 @@ export class AssetConversionConflict {
 	/**
 	 * Whether a verdict is held for the digest (#2151 Step 6c1, v1.1 item
 	 * 11): in memory, or as its `conversion-conflict` row, read tolerantly.
-	 * A cancel then is futile: the revert waits only for the peer. Never
-	 * throws.
+	 * A cancel then is futile: the revert waits only for the peer.
 	 */
 	held(id: string, digest: string): boolean {
-		if (this.exchanges.has(exchangeKey(id, digest))) return true;
-		try {
-			return !!this.deps.readers()?.conversionConflict(id, digest);
-		} catch {
-			return false;
-		}
+		return (
+			this.exchanges.has(exchangeKey(id, digest)) ||
+			// The row reader is tolerant: a scope that does not read gives none.
+			!!this.deps.readers()?.conversionConflict(id, digest)
+		);
 	}
 
 	/** Every timer stops, and nothing is sent or reverted from here on (v1.1 item 23). */
