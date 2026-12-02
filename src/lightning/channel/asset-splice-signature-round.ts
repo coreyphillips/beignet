@@ -81,6 +81,16 @@ export interface IAssetSpliceExitEvidence extends IAssetOpenExit {
 		output: NonNullable<IAssetOpenExit['toLocal']>;
 		secondLevel: NonNullable<IAssetOpenExit['toLocal']>;
 	}[];
+	/**
+	 * The holder's asset HTLC signatures, lowercase hex, at a bound state
+	 * above 0; none at state 0, where none are checked. The candidate's are
+	 * record 65537 of its splice `commitment_signed`. The parent's are record
+	 * 65537 of the parent's latest `commitment_signed` at the bound state. A
+	 * parent a conversion created, at the record's own state, has none, and
+	 * the host returns none: any value is refused (#2151 Step 5c2b2,
+	 * decision 2). A parent that is an earlier asset splice's child has its
+	 * splice's record, as after any round.
+	 */
 	htlcSignatures?: string;
 }
 export interface IAssetSpliceHostExitViews {
@@ -110,6 +120,14 @@ export interface IAssetSpliceSigningHost {
 		jointShares: AssetOpenPair<Buffer>,
 		signer: IAssetUpdateHtlcSigner
 	): Promise<Buffer>;
+	/**
+	 * Verify both devices' exit shares and return each branch's holder
+	 * evidence. At a bound state above 0, `htlcSignatures` is required for
+	 * the candidate and for a parent that is a round's member or an earlier
+	 * splice's child, and must be absent for a parent a conversion created,
+	 * at the record's own state, whose commitments hold no HTLC (#2151 Step
+	 * 5c2b2, decision 2; see `IAssetSpliceExitEvidence.htlcSignatures`).
+	 */
 	verifySpliceExits(
 		ctx: IAssetSpliceContext,
 		views: IAssetSpliceHostExitViews,

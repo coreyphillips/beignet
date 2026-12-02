@@ -67,7 +67,11 @@ export interface IAssetConversionLayout {
 	parentKeys: Pair<Buffer>;
 	parentType: 'plain' | 'asset';
 	parentRoot?: Buffer;
-	/** An asset parent at N > 0: the committed round's digest. */
+	/**
+	 * An asset parent's committed state digest: the committed round's, or at
+	 * an asset record's seed, N = 0 included, the seed's digest (#2151 Step
+	 * 5c2b2, v1.1 item 4); absent at an asset opening's state 0.
+	 */
 	priorDigest?: Buffer;
 	stateNumber: bigint;
 	/** The parent snapshot, initiator first. */
