@@ -399,7 +399,10 @@ function branchPayoutViews(
 	const openingRoot = session.assetEvidence?.fundingRoot;
 	if (branch.source === 'conversion') {
 		// A pending candidate is matched by its branch alone: no journal read,
-		// the commitments at the conversion's height, and no revoked state.
+		// and the commitments at the conversion's height, revoked as the
+		// parent's at N are (#2151 Step 6a, v1.1 item 10): ours once the
+		// parent's local height passed N, never claimed then, and the peer's
+		// by the store's secret at N.
 		const exits = readers.finalConversion(id, branch.digest ?? '');
 		const b = exits?.candidate;
 		if (!exits || b?.type !== 'asset') return [];
@@ -412,9 +415,19 @@ function branchPayoutViews(
 			if (tx.getId() !== parent.getId()) continue;
 			const built = conversionRecoveryView(ctx, b, holder, exits.stateNumber);
 			if (built.type !== 'asset') return [];
+			const n = BigInt(exits.stateNumber);
+			// A failed read counts as unrevoked: our claim is built (v1.5 item 1).
+			if (local && readers.candidateOwnRevoked(id, n)) return [];
+			const revoked = local
+				? undefined
+				: readers.loadFinalPeerSecret(
+						id,
+						n,
+						Buffer.from(b.remoteRecovery.point, 'hex')
+				  ).secret ?? undefined;
 			return [
 				{
-					revoked: undefined,
+					revoked,
 					view: built.view,
 					assets: built.assets,
 					point: built.point,

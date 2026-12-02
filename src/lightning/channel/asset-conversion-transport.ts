@@ -89,6 +89,7 @@ import {
 } from '../message/channel-reestablish';
 import {
 	conversionFundingFacts,
+	CONVERSION_REVERT_TEXTS,
 	type IFinalConversionFunding,
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
@@ -117,7 +118,8 @@ import type {
 	IAssetConversionContext,
 	IAssetConversionFunding,
 	IAssetConversionHost,
-	IAssetConversionPlan
+	IAssetConversionPlan,
+	IAssetConversionRevert
 } from './asset-opening-provider';
 import {
 	CONVERSION_SIGNING_TEXTS,
@@ -441,7 +443,9 @@ const HOST_MEMBERS = [
 	'verifyConversionFunding',
 	'confirmConversionFunding',
 	// #2151 Step 5b (6.5): the retraction after a reorganisation.
-	'retractConversionFunding'
+	'retractConversionFunding',
+	// #2151 Step 6a (section 4, Q3): the revert, so bit 463 needs it.
+	'revertConversionFunding'
 ] as const;
 
 /** The states after equal layout_acks (#2151 Step 4b). */
@@ -525,7 +529,7 @@ const validMargin = (margin: unknown): margin is number =>
 	(margin as number) >= 0 &&
 	(margin as number) <= MAX_SPLICE_FEERATE_PERKW;
 
-/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the thirteen members. */
+/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the fourteen members. */
 export function completeAssetConversionHost(
 	host: unknown
 ): host is IAssetConversionHost {
@@ -771,6 +775,8 @@ export class AssetConversionTransport {
 	private readonly pendingTells = new Map<string, number>();
 	/** Attempts told in this start, by channel and attempt id (section 12). */
 	private readonly toldNow = new Set<string>();
+	/** Reverts whose host call is out, by channel and final digest (#2151 Step 6a, section 4). */
+	private readonly revertTells = new Set<string>();
 	/** Attempts whose host answered while their record was an orphan: marked told at its withdrawal. */
 	private readonly toldOk = new Set<string>();
 	/** `restoreReleased` ran: a later first-use entry restores its own watch and rebroadcast (section 8.4). */
@@ -872,7 +878,9 @@ export class AssetConversionTransport {
 	 * other orphan's end already told it. When the startup sweep could not
 	 * list the scope, the listing's failure is reported through the first
 	 * orphan met. Reports and host calls run in one microtask, outside any
-	 * update path. True once nothing is open at `count`.
+	 * update path. True once nothing is open at `count`. Since #2151 Step 6a
+	 * (v1.1 item 1) a reverted release's record is closed with the revert's
+	 * reason instead, and its host never hears `abandonConversion`.
 	 */
 	private orphan(id: string, count: number): boolean {
 		const known = this.unwithdrawn.get(id);
@@ -887,6 +895,7 @@ export class AssetConversionTransport {
 		let record: IConversionAttemptFields | undefined;
 		let failure: string | undefined;
 		let withdrawn = false;
+		let reverted = false;
 		try {
 			const records = this.records!;
 			if (attempt === undefined || tell) {
@@ -898,8 +907,17 @@ export class AssetConversionTransport {
 					attempt = open.attempt;
 				}
 			}
+			// A reverted release is settled (#2151 Step 6a, v1.1 item 1): the
+			// row is on disk and its record's close is not, as after a crash
+			// between the two or a failed close.
+			reverted =
+				attempt !== undefined &&
+				records
+					.revertedConversions(id)
+					.some((r): boolean => r.attempt === attempt);
+			if (reverted) records.closeRevertedConversionAttempt(id, count);
 			// No open record: the read pulled in its withdrawal from the device.
-			if (attempt !== undefined)
+			else if (attempt !== undefined)
 				records.withdrawConversionAttempt(id, count, attempt, reason);
 			withdrawn = true;
 		} catch (error) {
@@ -921,8 +939,10 @@ export class AssetConversionTransport {
 			this.toldDrops(id, attempt);
 		const listing = unswept?.error;
 		if (unswept) unswept.error = undefined;
-		const host = tell && record ? this.host : undefined;
-		if (host) this.untold.set(id, undefined);
+		// A reverted release's host hears nothing here: it is told of the
+		// revert instead (section 4).
+		const host = tell && record && !reverted ? this.host : undefined;
+		if (host || reverted) this.untold.set(id, undefined);
 		if (listing === undefined && failure === undefined && !host)
 			return withdrawn;
 		queueMicrotask(() => {
@@ -994,6 +1014,7 @@ export class AssetConversionTransport {
 		} catch (error) {
 			this.unswept = { error: message(error) };
 			this.queueTold();
+			this.queueRevertTold();
 			return;
 		}
 		this.registerReleased();
@@ -1023,6 +1044,7 @@ export class AssetConversionTransport {
 			});
 		}
 		this.queueTold();
+		this.queueRevertTold();
 	}
 
 	/**
@@ -1067,13 +1089,27 @@ export class AssetConversionTransport {
 		}
 	}
 
-	/** A swept channel with a released candidate: its entry, read strictly, or its first use (8.3, 8.4). */
+	/**
+	 * A swept channel with a released candidate: its entry, read strictly,
+	 * or its first use (8.3, 8.4). A swept record of a reverted release is
+	 * settled (#2151 Step 6a, v1.1 item 1): the sweep closed it, or left it
+	 * to the orphan guard, so it has no entry and no first use.
+	 */
 	private restoreSwept(s: ISweptConversionAttempt): void {
 		const storage = this.deps.storage!;
 		try {
 			const peer =
 				s.record?.peer ?? storage.loadFinalOpeningSession(s.channelId)?.peer;
 			const found = storage.releasedFinalConversions(s.channelId)[0];
+			const attempt = s.record?.attempt;
+			if (
+				!found &&
+				attempt !== undefined &&
+				this.records
+					?.revertedConversions(s.channelId)
+					.some((r): boolean => r.attempt === attempt)
+			)
+				return;
 			if (!found || peer === undefined) throw new Error(NOT_RELEASED);
 			this.restore(
 				s.channelId,
@@ -1583,6 +1619,102 @@ export class AssetConversionTransport {
 		const parked = reconnect ? [] : e.parked ?? [];
 		e.parked = undefined;
 		return { parked, reconnect };
+	}
+
+	/**
+	 * The channel's released conversion was reverted (#2151 Step 6a, section
+	 * 3), the twin of `confirmedAdoption`, called only once the revert's row
+	 * is on disk: the released entry goes with its giver reply timer and its
+	 * reconnect entry, and what it parked is dropped silently. Quiet, the
+	 * depth hold and the reconnect fields end with the entry; the manager
+	 * reads the depth again.
+	 */
+	revert(id: string): void {
+		const e = this.released.get(id);
+		if (!e) return;
+		if (e.timer) clearTimeout(e.timer);
+		e.timer = undefined;
+		e.parked = undefined;
+		this.released.delete(id);
+		this.reconnects.delete(id);
+	}
+
+	/**
+	 * Tell the host of a revert (#2151 Step 6a, section 4 and v1.2 item 4),
+	 * with a complete host only, the context rebuilt from disk: the row, the
+	 * release's attempt and inputs, the exits' direction and candidate, and
+	 * the opening session's peer. One call per revert is out at a time in a
+	 * process. Once the host answers `conversion-revert-told` is written; a
+	 * throw is reported, and the next start tells again. Never throws.
+	 */
+	tellRevert(id: string, digest: string): void {
+		// The host is set only when the conversion is offered: complete.
+		const host = this.host;
+		const records = this.records;
+		const key = id + ':' + digest;
+		if (!host || !records || this.revertTells.has(key)) return;
+		let ctx: IAssetConversionRevert;
+		try {
+			const r = records
+				.revertedConversions(id)
+				.find((c): boolean => c.digest === digest);
+			const peer = this.deps.storage?.loadFinalOpeningSession(id)?.peer;
+			if (!r || r.told || peer === undefined) return;
+			ctx = {
+				channelId: id,
+				peer,
+				attempt: Buffer.from(r.attempt, 'hex'),
+				direction: r.direction,
+				finalDigest: r.digest,
+				fundingTxid: r.candidate,
+				fundingOutputIndex: r.candidateIndex,
+				conflictTxid: r.conflict.txid,
+				conflictHeight: r.conflict.height,
+				inputIndex: r.conflict.inputIndex,
+				localInput: r.localInput
+			};
+		} catch {
+			// Unread: the next start tells again.
+			return;
+		}
+		this.revertTells.add(key);
+		void this.hostCall(
+			(): Promise<void> => host.revertConversionFunding(ctx)
+		).then((answer): void => {
+			this.revertTells.delete(key);
+			if (answer.ok)
+				this.contained(id, (): void => {
+					records.recordConversionRevertTold(id, digest);
+				});
+			else if (answer.error !== undefined)
+				this.contained(id, (): void =>
+					this.deps.report(
+						id,
+						CONVERSION_REVERT_TEXTS.hostFailed + answer.error
+					)
+				);
+		});
+	}
+
+	/**
+	 * The revert's told pass (#2151 Step 6a, v1.2 item 4), queued by the
+	 * sweep beside section 12's, in its own microtask: every revert is
+	 * offered to `tellRevert`, which tells again each one with no
+	 * `conversion-revert-told` on disk.
+	 */
+	private queueRevertTold(): void {
+		if (!this.offered) return;
+		queueMicrotask((): void => {
+			try {
+				const records = this.records;
+				if (!records) return;
+				for (const id of records.conversionChannels())
+					for (const r of records.revertedConversions(id))
+						this.tellRevert(id, r.digest);
+			} catch {
+				// Contained: the next start tells again.
+			}
+		});
 	}
 
 	/** Refused once per connection: a warning, then a disconnect (10.2). */

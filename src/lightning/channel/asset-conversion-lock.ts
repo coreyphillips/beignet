@@ -262,6 +262,30 @@ export class ConversionLockCoordinator {
 		this.entries.set(k, e);
 	}
 
+	/**
+	 * The candidate's conversion was reverted (#2151 Step 6a, section 3 and
+	 * v1.1 item 4): its entry goes, its ticket is bumped and its lock
+	 * suspended, so a running observation ends at its next check with no
+	 * host call and no write. Parking is not touched: the transport dropped
+	 * what the entry parked, with no refusal.
+	 */
+	unregister(id: string, txid: string): void {
+		const k = key(id, txid);
+		const e = this.entries.get(k);
+		if (!e) return;
+		this.entries.delete(k);
+		e.ticket++;
+		e.lock.suspend();
+	}
+
+	/**
+	 * The candidate's latest observation sampled it at a block height (#2151
+	 * Step 6a, v1.1 item 4): an observation takes a sample only above 0.
+	 */
+	sampled(id: string, txid: string): boolean {
+		return !!this.entries.get(key(id, txid))?.sample;
+	}
+
 	/** The candidate has an entry whose journal reads (2.5: an unreadable one takes nothing). */
 	has(id: string, txid: string): boolean {
 		const e = this.entries.get(key(id, txid));

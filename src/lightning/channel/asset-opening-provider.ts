@@ -450,6 +450,46 @@ export interface IAssetConversionHost {
 	retractConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
+	/**
+	 * #2151 Step 6a: the released candidate was reverted, since a conflict
+	 * spending one of its inputs reached its depth; `localInput` says whether
+	 * that input is this side's own, as after this side's cancel. The host
+	 * releases what it reserved for the conversion, and keeps the
+	 * candidate's exits, its proofs and, to bitcoin, the buyer's withdrawal
+	 * receipts, since a deeper reorganisation can still confirm the
+	 * candidate. It is called once per revert, and again on each start
+	 * until the engine records that it answered; a throw is reported and
+	 * retried at the next start. It must accept a repeat: idempotent per
+	 * final digest. The channel goes on in the parent's type.
+	 */
+	revertConversionFunding(ctx: IAssetConversionRevert): Promise<void>;
+}
+
+/**
+ * The context of `revertConversionFunding` (#2151 Step 6a, section 4 and
+ * v1.1 item 15): the channel, the peer, the released attempt, the
+ * direction and final digest, the candidate's funding output, and the
+ * conflict: its txid, its block height and the candidate's input it spends.
+ */
+export interface IAssetConversionRevert {
+	channelId: string;
+	peer: string;
+	/** The released attempt's 32-byte id. */
+	attempt: Buffer;
+	direction: 'to-asset' | 'to-bitcoin';
+	/** Lowercase hex. */
+	finalDigest: string;
+	/** The candidate's txid, display order. */
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	/** The conflict's txid, display order. */
+	conflictTxid: string;
+	/** The block height at which the conflict reached its depth. */
+	conflictHeight: number;
+	/** The candidate's input the conflict spends. */
+	inputIndex: number;
+	/** That input is this side's own wallet input. */
+	localInput: boolean;
 }
 
 /**
@@ -603,4 +643,6 @@ export interface IAuxiliaryDualFunding
 	retractConversionFunding?(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
+	/** See `IAssetConversionHost.revertConversionFunding` (#2151 Step 6a). */
+	revertConversionFunding?(ctx: IAssetConversionRevert): Promise<void>;
 }

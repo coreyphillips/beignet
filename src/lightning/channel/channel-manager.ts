@@ -57,9 +57,12 @@ import {
 } from './asset-conversion-lock';
 import {
 	finalBranchReaders,
+	type IConversionConflict,
 	type IFinalChannelFunding,
-	type IFinalFundingSource
+	type IFinalFundingSource,
+	type IRevertedConversion
 } from '../storage/final-branch-readers';
+import { CONVERSION_REVERT_TEXTS } from '../storage/final-conversion-exits';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
 import { FinalOpeningTransport } from './final-opening-transport';
@@ -1141,6 +1144,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * each call; a `reconcile` written here drops the channel's entry.
 	 */
 	private readonly conversionHolds = new Map<string, boolean>();
+	/**
+	 * Channels held in this process by a reverted candidate's spend of the
+	 * parent (#2151 Step 6a, v1.2 item 2): the memo is set held at once, a
+	 * mempool sighting included, and the hold's text is the late
+	 * confirmation's.
+	 */
+	private readonly revertHolds = new Set<string>();
+	/** Channels whose late confirmation was reported in this process (#2151 Step 6a, v1.4 item 7). */
+	private readonly revertReports = new Set<string>();
 	/** Channels whose unreadable conversion scope the hold reported (#2151 Step 5b). */
 	private readonly conversionReadReports = new Set<string>();
 	/** Channels whose lineage read the lineage test reported (#2151 Step 5b). */
@@ -1189,6 +1201,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	>();
 	/** Contained exit switch failures reported, by channel and text, until a switch succeeds (#2151 Step 4c2, 1.4). */
 	private readonly exitSwitchReports = new Map<string, Set<string>>();
+	/**
+	 * Reverted candidates a report showed leaving the chain, by channel and
+	 * txid, until one shows them at a height again (#2151 Step 6a, v1.4 item
+	 * 3): until then a confirmed one counts as present.
+	 */
+	private readonly revertedLeft = new Set<string>();
 	private readonly finalPeerComplete = new WeakMap<
 		Channel,
 		{ tx: string; payload: Buffer; localSent: boolean }
@@ -1698,6 +1716,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// an earlier process left open is withdrawn here, before anything can
 		// dial or accept a peer. It never throws.
 		this.assetConversion.sweep();
+		// The revert's hook has no caller in this build: tests reach it by a
+		// cast until 6b's conflict exchange calls it (#2151 Step 6a, section
+		// 8 and v1.1 item 3).
+		void this.revertConversion;
 	}
 
 	/**
@@ -1758,7 +1780,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * a live attempt's hold in memory.
 	 */
 	private conversionRefusal(id: string, attempt = false): string | undefined {
-		if (this.conversionHeld(id)) return CONVERSION_LOCK_TEXTS.leftChain;
+		if (this.conversionHeld(id)) return this.holdText(id);
 		if ((attempt && this.assetConversion?.held(id)) || this.conversionQuiet(id))
 			return ASSET_CONVERSION_TEXTS.held;
 		return undefined;
@@ -1770,7 +1792,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * the peer is recycled, once in this process.
 	 */
 	private refuseHeldPeer(peer: string, id: string, disconnect: boolean): void {
-		const text = CONVERSION_LOCK_TEXTS.leftChain;
+		const text = this.holdText(id);
 		const channelId = Buffer.from(id, 'hex');
 		if (canScopeWireError(channelId))
 			this.sendMessage(
@@ -1917,6 +1939,114 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * Revert the channel's released conversion (#2151 Step 6a, section 8 and
+	 * v1.1 items 3 and 4), on a conflict that reached its depth: a private
+	 * hook, reached only by tests in this build. In one synchronous turn,
+	 * before any write, it refuses by a throw a candidate seen at a block
+	 * height or at depth on our chain view, or sampled at one by its lock
+	 * entry (Q4), and an observed close other than a mempool-only close of
+	 * the parent; the store's writer then refuses on disk facts. The row is
+	 * the commit point (v1.2 item 3): after it the attempt record's close,
+	 * the transport's revert, the lock's unregister, the depth and the host
+	 * each run, a failure reported, and the next start's sweep closes a
+	 * record left open.
+	 */
+	private revertConversion(id: string, conflict: IConversionConflict): void {
+		const storage = this.config.finalOpening?.storage;
+		const readers = storage && finalBranchReaders(storage);
+		if (!storage?.canConvertAssetChannels || !readers)
+			throw new Error('Conversion exits require an original conversion wallet');
+		const found = storage.releasedFinalConversions(id)[0];
+		if (!found) throw new Error('Conversion exits were not released');
+		const T = CONVERSION_REVERT_TEXTS;
+		const txid = found.candidate;
+		const seen = this.finalObservedFunding.get(id)?.get(txid);
+		if (
+			(seen && seen.height > 0) ||
+			this.finalDepthByChannel.get(id)?.has(txid) ||
+			this.conversionLock?.sampled(id, txid)
+		)
+			throw new Error(T.inBlock);
+		// Only a mempool-only close of the parent leaves the revert open: the
+		// candidate and that close spend one output.
+		const close = this.finalObservedClose.get(id);
+		const parent =
+			bitcoin.Transaction.fromHex(found.funding.terms.parent).getId() +
+			':' +
+			found.funding.terms.parentIndex;
+		if (
+			close &&
+			(ChannelManager.confirmedClose(close) || !close.spends?.includes(parent))
+		)
+			throw new Error(T.closed);
+		readers.revertFinalConversion(id, found.digest, conflict);
+		const report = (error: unknown): void =>
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				error instanceof Error ? error.message : String(error)
+			);
+		try {
+			const open = readers.openConversionAttempt(id);
+			if (open && open.attempt === found.funding.attempt)
+				readers.closeRevertedConversionAttempt(id, open.sequence);
+		} catch (error) {
+			report(error);
+		}
+		this.assetConversion?.revert(id);
+		this.conversionLock?.unregister(id, txid);
+		try {
+			this.updateFinalDepth(id);
+		} catch (error) {
+			report(error);
+		}
+		// The host last (section 4): it never throws here.
+		this.assetConversion?.tellRevert(id, found.digest);
+	}
+
+	/** The channel's reverted conversions, read tolerantly; none on a store that cannot convert (#2151 Step 6a). */
+	private revertedConversions(id: string): IRevertedConversion[] {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage?.canConvertAssetChannels) return [];
+		try {
+			return finalBranchReaders(storage)?.revertedConversions(id) ?? [];
+		} catch {
+			return [];
+		}
+	}
+
+	/** The reverted conversion whose candidate is `txid`, display order. */
+	private revertedCandidate(
+		id: string,
+		txid: string
+	): IRevertedConversion | undefined {
+		return this.revertedConversions(id).find(
+			(r): boolean => r.candidate === txid
+		);
+	}
+
+	/**
+	 * A splice_locked naming a reverted candidate, from the channel's peer
+	 * (#2151 Step 6a, v1.1 item 5): dropped with no report and no warning,
+	 * since the peer may lock before it hears of the revert. Never throws.
+	 */
+	private revertedConversionLock(peer: string, payload: Buffer): boolean {
+		try {
+			if (payload.length !== 64) return false;
+			const storage = this.config.finalOpening?.storage;
+			if (!storage?.canConvertAssetChannels) return false;
+			const id = payload.subarray(0, 32).toString('hex');
+			if (storage.loadFinalOpeningSession(id)?.peer !== peer) return false;
+			const txid = Buffer.from(payload.subarray(32, 64))
+				.reverse()
+				.toString('hex');
+			return !!this.revertedCandidate(id, txid);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * A splice_locked naming the funding of the channel's latest record, from
 	 * the channel's peer, once a conversion adopted that record (#2151 Step
 	 * 5a, 2.5): dropped with no warning. Never throws.
@@ -1971,7 +2101,65 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		spendingTx: bitcoin.Transaction,
 		_height: number
 	): boolean {
+		// A reverted candidate first (#2151 Step 6a, v1.1 item 8), with the
+		// spend's height; the parameter keeps its published name.
+		if (this.revertedSpend(idHex, spendingTx, _height)) return true;
 		return !!this.assetConversion?.releasedSpend(idHex, spendingTx, true);
+	}
+
+	/**
+	 * A reverted candidate's spend of the parent (#2151 Step 6a, section 5,
+	 * v1.1 item 8 and v1.2 item 2): neither a close nor a successor, as
+	 * whichever of the chain watcher's successor test and handleFundingSpent
+	 * sees it first reads it. At any height, the mempool included, the
+	 * channel is held in memory at once and the late confirmation reported
+	 * once per process; at a block height the residual is written as well,
+	 * after which the hold reads from disk. No funds move. A held channel's
+	 * claims run as usual. Never throws.
+	 */
+	private revertedSpend(
+		id: string,
+		tx: bitcoin.Transaction,
+		height: number
+	): boolean {
+		const r = this.revertedCandidate(id, tx.getId());
+		if (!r) return false;
+		this.conversionHolds.set(id, true);
+		this.revertHolds.add(id);
+		if (!this.revertReports.has(id)) {
+			this.revertReports.add(id);
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				CONVERSION_REVERT_TEXTS.confirmedLate
+			);
+		}
+		if (height > 0)
+			try {
+				finalBranchReaders(
+					this.config.finalOpening!.storage
+				)?.recordConversionRevertedConfirmed(id, r.digest, r.candidate, height);
+			} catch (error) {
+				// The next sighting at a height writes it.
+				this.emitContained(
+					'error',
+					Buffer.from(id, 'hex'),
+					error instanceof Error ? error.message : String(error)
+				);
+			}
+		return true;
+	}
+
+	/**
+	 * The hold's text (#2151 Step 6a, section 5): the late confirmation's
+	 * once a reverted candidate was seen spending the parent, in this
+	 * process or with its residual on disk; else 5b's.
+	 */
+	private holdText(id: string): string {
+		return this.revertHolds.has(id) ||
+			this.revertedConversions(id).some((r): boolean => !!r.residual)
+			? CONVERSION_REVERT_TEXTS.confirmedLate
+			: CONVERSION_LOCK_TEXTS.leftChain;
 	}
 
 	/**
@@ -2142,11 +2330,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				actions: [],
 				admissionRejected: true,
 				// A conversion's hold reads as its own text (#2151 Step 5b, the
-				// hold's too).
+				// hold's too, and since Step 6a, v1.4 item 2, the late
+				// confirmation's).
 				error:
 					err instanceof Error &&
 					(err.message === ASSET_CONVERSION_TEXTS.held ||
-						err.message === CONVERSION_LOCK_TEXTS.leftChain)
+						err.message === CONVERSION_LOCK_TEXTS.leftChain ||
+						err.message === CONVERSION_REVERT_TEXTS.confirmedLate)
 						? err.message
 						: String(err)
 			};
@@ -4150,7 +4340,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				return {
 					ok: false,
 					actions: [],
-					error: CONVERSION_LOCK_TEXTS.leftChain
+					error: this.holdText(idHex)
 				};
 			// A released conversion refuses the cooperative close (#2151 Step
 			// 4c1, 10.3), on either parent kind (Step 4c2, 2.2).
@@ -5556,6 +5746,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): ChainAction[] {
 		const channelIdHex = channelId.toString('hex');
 		const runtime = this.config.finalOpening;
+		// A reverted candidate spending its parent, before any other arm
+		// (#2151 Step 6a, v1.1 item 8).
+		if (runtime && this.revertedSpend(channelIdHex, spendingTx, blockHeight))
+			return [];
 		const records = runtime
 			? channelTypeRecordsOf(runtime.storage, channelIdHex)
 			: [];
@@ -5611,7 +5805,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A commitment on a released conversion candidate closes the
 				// channel too, matched by its inputs (#2151 Step 4c2, section 3);
 				// no fundingDepth, so the opening's anchor and the host's
-				// retractFunding stay as they are.
+				// retractFunding stay as they are. So does one on a reverted
+				// candidate, matched through the reverted digests reader (#2151
+				// Step 6a, v1.1 item 8); the close outranks the hold.
 				const released =
 					kind !== 'close' &&
 					this.releasedConversion(channelIdHex)?.candidateOutpoint;
@@ -5622,7 +5818,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							input.hash.equals(funding.getHash()) &&
 							input.index === candidate.fundingOutputIndex
 					) ||
-					(!!released && spends.includes(released))
+					(!!released && spends.includes(released)) ||
+					this.revertedConversions(channelIdHex).some((r): boolean =>
+						spends.includes(r.candidate + ':' + r.candidateIndex)
+					)
 				) {
 					this.finalObservedClose.set(channelIdHex, {
 						txid: spendingTx.getId(),
@@ -6538,11 +6737,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// 4c1, 10.2).
 			if (this.assetConversion?.observe(peerPubkey, type, payload)) return;
 			// A released candidate's lock from its peer (#2151 Step 5a, 2.5),
-			// and a late copy of it once the adopted record is the funding.
+			// a late copy of it once the adopted record is the funding, and a
+			// late one naming a reverted candidate (#2151 Step 6a, v1.1 item 5).
 			if (
 				type === MessageType.SPLICE_LOCKED &&
 				(this.conversionLock?.receive(peerPubkey, payload) ||
-					this.adoptedConversionLock(peerPubkey, payload))
+					this.adoptedConversionLock(peerPubkey, payload) ||
+					this.revertedConversionLock(peerPubkey, payload))
 			)
 				return;
 			if (
@@ -11539,6 +11740,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A record to an asset's marker, unobserved until its funding's
 				// report (#2151 Step 5b, section 4).
 				this.recordMarker(candidate.channelId);
+			} else {
+				// An unrecorded channel's reverted candidates (#2151 Step 6a,
+				// v1.1 item 9); a recorded channel's are among its earlier
+				// fundings.
+				this.watchRevertedCandidates(candidate.channelId);
 			}
 			if (
 				store.canUpdateFinalCommitments &&
@@ -11564,6 +11770,33 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (funding && !record) this.emit('broadcast:tx', funding);
 			if (exitToBroadcast) this.emit('broadcast:tx', exitToBroadcast);
 		}
+	}
+
+	/**
+	 * The reverted candidates of a channel with no record are watched at a
+	 * start (#2151 Step 6a, section 5 and v1.1 item 9), at the opening's
+	 * depth, so a late confirmation is seen and a commitment on one is
+	 * claimed. Never handed to the backend: the conflict may yet be the one
+	 * that stays. A read that throws is reported once and the start goes on.
+	 */
+	private watchRevertedCandidates(id: string): void {
+		const reverted = this.revertedConversions(id);
+		if (!reverted.length) return;
+		const readers = finalBranchReaders(this.config.finalOpening!.storage);
+		for (const r of reverted)
+			try {
+				const ref = readers?.finalConversion(id, r.digest)?.candidate.funding;
+				if (ref) this.watchFinalSplice(id, ref);
+			} catch (error) {
+				if (!this.earlierWatchReports.has(id)) {
+					this.earlierWatchReports.add(id);
+					this.emitContained(
+						'error',
+						Buffer.from(id, 'hex'),
+						error instanceof Error ? error.message : String(error)
+					);
+				}
+			}
 	}
 
 	/**
@@ -11834,11 +12067,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// 5b, v1.1 item 3 and v1.2 item 9): a report at a height sets it and
 		// clears a close; one of another funding changes nothing.
 		const recordReport = !!collateral?.record && collateral.record === txid;
+		// A reverted candidate's report clears no close either (#2151 Step 6a,
+		// N4): its watch stays armed, and it can be a commitment's funding.
 		if (
 			collateral &&
 			height !== undefined &&
 			!candidateReport &&
-			(!collateral.record || recordReport)
+			(!collateral.record || recordReport) &&
+			!this.revertedCandidate(id, txid)
 		) {
 			this.finalObservedClose.delete(id);
 			delete collateral.spentPayoutParent;
@@ -11867,6 +12103,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		else seen.set(txid, { height, parentAtDepth });
 		if (seen.size) this.finalObservedFunding.set(id, seen);
 		else this.finalObservedFunding.delete(id);
+		// A reverted candidate leaves the chain, or is back at a height
+		// (#2151 Step 6a, v1.4 item 3).
+		if (
+			(height === undefined || height > 0) &&
+			this.revertedCandidate(id, txid)
+		) {
+			if (height === undefined) this.revertedLeft.add(id + ':' + txid);
+			else this.revertedLeft.delete(id + ':' + txid);
+		}
 		this.updateFinalDepth(id);
 		if (height !== undefined && height > 0) {
 			const current = (): boolean =>
@@ -11881,33 +12126,69 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			height !== undefined &&
 			(storage?.canUpdateFinalCommitments || storage?.canSpliceDualFundedAssets)
 		) {
+			const closed = this.finalObservedClose.get(id);
 			if (!released) {
-				this.switchFinalExit(id, storage);
+				// v1.1 item 11's state follows the released rule below (#2151
+				// Step 6a, v1.2 item 1 and v1.3 item 2): no switch while a
+				// confirmed close is set, and a throw contained.
+				if (!this.offeredRevertedCandidate(id)) {
+					this.switchFinalExit(id, storage);
+					return;
+				}
+				if (closed && ChannelManager.confirmedClose(closed)) return;
+				this.switchFinalExitContained(id, storage);
 				return;
 			}
 			// #2151 Step 4c2, 1.4: no switch while a confirmed close is set, nor
 			// on a candidate report in the mempool while any close is set; a
 			// throw is contained, so the chain watcher's later steps run.
-			const closed = this.finalObservedClose.get(id);
 			if (
 				closed &&
 				(ChannelManager.confirmedClose(closed) ||
 					(candidateReport && height <= 0))
 			)
 				return;
-			try {
-				if (this.switchFinalExit(id, storage))
-					this.exitSwitchReports.delete(id);
-			} catch (error) {
-				const text =
-					'Asset conversion exit switch failed: ' +
-					(error instanceof Error ? error.message : String(error));
-				const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
-				if (reported.has(text)) return;
-				reported.add(text);
-				this.exitSwitchReports.set(id, reported);
-				this.emitContained('error', Buffer.from(id, 'hex'), text);
-			}
+			this.switchFinalExitContained(id, storage);
+		}
+	}
+
+	/** `switchFinalExit` with a throw contained and reported once per text, until a switch succeeds (#2151 Step 4c2, 1.4). */
+	private switchFinalExitContained(id: string, storage: SqliteStorage): void {
+		try {
+			if (this.switchFinalExit(id, storage)) this.exitSwitchReports.delete(id);
+		} catch (error) {
+			const text =
+				'Asset conversion exit switch failed: ' +
+				(error instanceof Error ? error.message : String(error));
+			const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
+			if (reported.has(text)) return;
+			reported.add(text);
+			this.exitSwitchReports.set(id, reported);
+			this.emitContained('error', Buffer.from(id, 'hex'), text);
+		}
+	}
+
+	/**
+	 * The reverted candidate whose exit the store offers (#2151 Step 6a,
+	 * v1.1 item 11 and v1.2 item 1): one with its residual on disk, offered
+	 * only while our parent local height is still its N. The exits are read
+	 * only when a residual exists. Never throws.
+	 */
+	private offeredRevertedCandidate(id: string): string | undefined {
+		const confirmed = this.revertedConversions(id).filter(
+			(r): boolean => !!r.residual
+		);
+		if (!confirmed.length) return undefined;
+		try {
+			const offered = this.config
+				.finalOpening!.storage.loadFinalFundingExits(id)
+				.map((e): string =>
+					Buffer.from(e.fundingTxid).reverse().toString('hex')
+				);
+			return confirmed.find((r): boolean => offered.includes(r.candidate))
+				?.candidate;
+		} catch {
+			return undefined;
 		}
 	}
 
@@ -11930,10 +12211,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private observedFinalExit(id: string): Buffer | undefined {
 		const storage = this.config.finalOpening?.storage;
 		// From a conversion's release on, an observed candidate wins on either
-		// kind; else the parent, by the kind's rule (#2151 Step 4c2, 1.3).
+		// kind; else the parent, by the kind's rule (#2151 Step 4c2, 1.3). In
+		// v1.1 item 11's state a reverted candidate is taken the same way
+		// (#2151 Step 6a, v1.2 item 1), and with its residual on disk it
+		// counts as observed until a report shows it left the chain (v1.4
+		// item 3), so a restart's first report of the parent keeps it.
 		const released = this.releasedConversion(id);
-		const candidate = released?.candidate || undefined;
-		if (candidate && this.candidateObserved(id, candidate))
+		const reverted = released ? undefined : this.offeredRevertedCandidate(id);
+		const candidate = released?.candidate || reverted;
+		if (
+			candidate &&
+			(this.candidateObserved(id, candidate) ||
+				(!!reverted && !this.revertedLeft.has(id + ':' + reverted)))
+		)
 			return Buffer.from(candidate, 'hex').reverse();
 		// A plain channel of a wallet that also runs asset channels takes the plain branch.
 		if (

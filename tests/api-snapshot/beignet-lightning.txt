@@ -2081,6 +2081,7 @@ method channel.IAssetConversionHost.prepareConversion(ctx: channel.IAssetConvers
 method channel.IAssetConversionHost.proposeConversion(ctx: channel.IAssetConversionContext, terms: channel.IAssetConversionTerms): Promise<Buffer>
 method channel.IAssetConversionHost.retainConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, exact: Record<'parent' | 'candidate', Record<'local' | 'remote', bitcoinjs-lib#Transaction>>): Promise<channel.IAssetConversionExitReceipt>
 method channel.IAssetConversionHost.retractConversionFunding(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
+method channel.IAssetConversionHost.revertConversionFunding(ctx: channel.IAssetConversionRevert): Promise<void>
 method channel.IAssetConversionHost.signConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews): Promise<Buffer>
 method channel.IAssetConversionHost.signConversionFunding(ctx: channel.IAssetConversionContext, finalDigest: Buffer, unsigned: bitcoinjs-lib#Transaction, indices: number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
 method channel.IAssetConversionHost.verifyConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, shares: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetConversionExitEvidence>
@@ -2107,6 +2108,18 @@ method channel.IAssetConversionPlan.authorize(consents: channel.AssetOpenPair<Bu
 method channel.IAssetConversionPlan.consent(): Promise<Buffer>
 property channel.IAssetConversionPlan.digest: Buffer
 method channel.IAssetConversionPlan.finalize(consents: channel.AssetOpenPair<Buffer>, authorizations: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetConversionFunding>
+interface channel.IAssetConversionRevert
+property channel.IAssetConversionRevert.attempt: Buffer
+property channel.IAssetConversionRevert.channelId: string
+property channel.IAssetConversionRevert.conflictHeight: number
+property channel.IAssetConversionRevert.conflictTxid: string
+property channel.IAssetConversionRevert.direction: 'to-asset' | 'to-bitcoin'
+property channel.IAssetConversionRevert.finalDigest: string
+property channel.IAssetConversionRevert.fundingOutputIndex: number
+property channel.IAssetConversionRevert.fundingTxid: string
+property channel.IAssetConversionRevert.inputIndex: number
+property channel.IAssetConversionRevert.localInput: boolean
+property channel.IAssetConversionRevert.peer: string
 interface channel.IAssetConversionTerms
 property channel.IAssetConversionTerms.agreement: { reference: string; expiresAt: number; }
 property channel.IAssetConversionTerms.candidate: { dustLimitSats: { opener: string; acceptor: string; }; maxAcceptedHtlcs: { opener: number; acceptor: number; }; }
@@ -2423,6 +2436,7 @@ method channel.IAuxiliaryDualFunding.restoreOutputReceipt?(channelId: string, pa
 method channel.IAuxiliaryDualFunding.retainConversionExits?(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, exact: Record<'parent' | 'candidate', Record<'local' | 'remote', bitcoinjs-lib#Transaction>>): Promise<channel.IAssetConversionExitReceipt>
 method channel.IAuxiliaryDualFunding.retractConversionFunding?(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
 method channel.IAuxiliaryDualFunding.retractFunding(candidate: IFinalOpeningCandidate): Promise<void>
+method channel.IAuxiliaryDualFunding.revertConversionFunding?(ctx: channel.IAssetConversionRevert): Promise<void>
 method channel.IAuxiliaryDualFunding.signConversionExits?(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews): Promise<Buffer>
 method channel.IAuxiliaryDualFunding.signConversionFunding?(ctx: channel.IAssetConversionContext, finalDigest: Buffer, unsigned: bitcoinjs-lib#Transaction, indices: number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
 method channel.IAuxiliaryDualFunding.signExits(ctx: channel.IAssetOpenExitContext): Promise<Buffer>

@@ -342,7 +342,9 @@ export type ConversionHostCallName =
 	| 'verifyConversionFunding'
 	| 'confirmConversionFunding'
 	// #2151 Step 5b (contract 6.5): member 13.
-	| 'retractConversionFunding';
+	| 'retractConversionFunding'
+	// #2151 Step 6a (contract section 4, v1.1 item 16): member 14.
+	| 'revertConversionFunding';
 
 export interface IConversionHostCall {
 	side: 0 | 1;
@@ -463,6 +465,11 @@ export class ConversionHostStub {
 	lockConfirm: (ctx: IConversionFundingContext) => unknown = () => undefined;
 	/** #2151 Step 5b (contract 6.5): answers retractConversionFunding, the same way. */
 	lockRetract: (ctx: IConversionFundingContext) => unknown = () => undefined;
+	/**
+	 * #2151 Step 6a (contract section 4, v1.1 items 15 and 16): answers
+	 * revertConversionFunding, the same way.
+	 */
+	lockRevert: (ctx: IConversionRevertContext) => unknown = () => undefined;
 	/** Side i's store, which the pair sets (the stub's receipt reads the opening from it). */
 	storeOf?: () => SqliteStorage;
 	/** The description this host's describeConversion returned, by the attempt. */
@@ -720,9 +727,40 @@ export class ConversionHostStub {
 			retractConversionFunding: (ctx: IConversionFundingContext) =>
 				this.record('retractConversionFunding', [ctx], () =>
 					Promise.resolve().then(() => this.lockRetract(ctx) as void)
+				),
+			// #2151 Step 6a (contract section 4): member 14, recorded with its
+			// context as member 13 is.
+			revertConversionFunding: (ctx: IConversionRevertContext) =>
+				this.record('revertConversionFunding', [ctx], () =>
+					Promise.resolve().then(() => this.lockRevert(ctx) as void)
 				)
 		};
 	}
+}
+
+/**
+ * The context of member 14 (#2151 Step 6a, v1.1 item 15), mirrored from
+ * the contract as `IAssetConversionRevert`. The contract names what it
+ * carries, not the property names; they are named here once: the
+ * channel, peer, attempt, direction and final digest as members 11 to 13
+ * name them, the candidate's txid and output as `fundingTxid` and
+ * `fundingOutputIndex`, and the conflict's txid, block height and input
+ * index with whether that input is ours as `conflictTxid`,
+ * `conflictHeight`, `inputIndex` and `localInput`. The source type does
+ * not exist on the base.
+ */
+export interface IConversionRevertContext {
+	channelId: string;
+	peer: string;
+	attempt: Buffer | string;
+	direction: 'to-asset' | 'to-bitcoin';
+	finalDigest: string;
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	conflictTxid: string;
+	conflictHeight: number;
+	inputIndex: number;
+	localInput: boolean;
 }
 
 /**
@@ -745,12 +783,14 @@ export interface IConversionFundingContext {
 
 /**
  * Members 11 and 12 as the stub supplies them (#2151 Step 5a, section 8),
- * and member 13 (#2151 Step 5b, contract 6.5).
+ * member 13 (#2151 Step 5b, contract 6.5) and member 14 (#2151 Step 6a,
+ * contract section 4).
  */
 export interface IConversionLockHost {
 	verifyConversionFunding(ctx: IConversionFundingContext): Promise<void>;
 	confirmConversionFunding(ctx: IConversionFundingContext): Promise<void>;
 	retractConversionFunding(ctx: IConversionFundingContext): Promise<void>;
+	revertConversionFunding(ctx: IConversionRevertContext): Promise<void>;
 }
 
 /** The tenth member as the stub supplies it (#2151 Step 4c1, section 4). */

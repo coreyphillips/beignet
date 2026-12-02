@@ -172,6 +172,34 @@ export type FinalConversionEvent =
 			digest: string;
 			txid: string;
 			blockHash: string;
+	  }
+	/**
+	 * The released candidate was reverted (#2151 Step 6a, section 1): a
+	 * conflict spending one of its non-shared inputs reached its depth at
+	 * `height`, a block height, on our chain view. Not a drop: a deeper
+	 * reorganisation can still confirm the candidate.
+	 */
+	| {
+			kind: 'conversion-reverted';
+			digest: string;
+			/** The conflict's txid, display order. */
+			conflictTxid: string;
+			/** The candidate's input the conflict spends. */
+			inputIndex: number;
+			height: number;
+	  }
+	/** The host heard of the revert (#2151 Step 6a, section 4). */
+	| { kind: 'conversion-revert-told'; digest: string }
+	/**
+	 * The reverted candidate was seen at a block height after all (#2151
+	 * Step 6a, section 5 and v1.4 item 1): the residual. `txid` is the
+	 * candidate's, display order.
+	 */
+	| {
+			kind: 'conversion-reverted-confirmed';
+			digest: string;
+			txid: string;
+			height: number;
 	  };
 
 /** A retained conversion with whether it was released or dropped, and what followed. */
@@ -194,6 +222,12 @@ export type IFinalConversionState = IFinalConversionExits & {
 	lockHeights: (number | undefined)[];
 	/** The host's confirmation of the adopted candidate (4.3). */
 	confirmed?: { txid: string; blockHash: string };
+	/** The revert's conflict (#2151 Step 6a, section 1). */
+	reverted?: { conflictTxid: string; inputIndex: number; height: number };
+	/** The host heard of the revert (section 4). */
+	revertTold?: boolean;
+	/** The reverted candidate's later confirmation, the residual (section 5). */
+	revertedConfirmed?: { txid: string; height: number };
 };
 
 /** A released, undropped candidate as the transport's released entries read it (section 6.3). */
@@ -212,6 +246,30 @@ export const FINAL_CONVERSION_TEXTS = {
 	walletHeld: 'Asset conversion records cannot be read; wallet funding is held',
 	/** An exit asked of a channel with a released candidate names no funding (#2151 Step 4c2, 1.1). */
 	exitChoice: 'Asset conversion exit needs its funding outpoint named'
+} as const;
+
+/**
+ * The texts of a conversion's revert (#2151 Step 6a, sections 1, 4 and 5
+ * and v1.4 item 5). The attempt record's close has its own canonical
+ * reason, `CONVERSION_REVERTED_REASON`.
+ */
+export const CONVERSION_REVERT_TEXTS = {
+	/** A writer of a row the parser refuses after the revert (v1.1 items 2 and 6). */
+	reverted: 'Conversion exits were reverted',
+	/** The record writer and its input never adopt a reverted candidate (v1.1 item 6). */
+	typeReverted: 'Asset conversion was reverted',
+	/** The revert writer: a `local`, `reconcile` or `conversion-confirmed` row, or an adoption (Q4). */
+	locked: 'Asset conversion cannot revert once its lock is on disk',
+	exitRequested: 'Asset conversion cannot revert once an exit is requested',
+	closing: 'Asset conversion cannot revert once a close started',
+	/** The hook: the candidate at a height or at depth on our chain view, or in a lock sample (Q4, v1.1 item 4). */
+	inBlock: 'Asset conversion cannot revert a candidate seen in a block',
+	/** The hook: an observed close other than a mempool-only close of the parent (v1.1 item 4). */
+	closed: 'Asset conversion cannot revert a closed channel',
+	/** The late confirmation's report and the hold's refusal (section 5, v1.1 item 8). */
+	confirmedLate: 'Asset conversion funding confirmed after its revert',
+	/** The host's `revertConversionFunding` threw; the message follows (section 4). */
+	hostFailed: 'Asset conversion host revert failed: '
 } as const;
 
 function invalid(): never {
@@ -488,9 +546,14 @@ export function canonicalFinalExitBranch(
  * release's terms, and then by at most one `conversion-confirmed`, once
  * both a `local` and a `peer` are in and before any `reconcile`; since
  * Step 5b one `reconcile` may follow the confirmation, and nothing after
- * it. The shapes are checked, not the
- * signatures, and the channel id is the writer's to check. Anything else,
- * and any other kind, throws "Invalid conversion exits".
+ * it. Since Step 6a (section 1, v1.1 items 2 and 7) a release with no
+ * `local`, no `reconcile` and no confirmation may be followed by one
+ * `conversion-reverted`, naming a conflict other than the candidate on
+ * one of the release's non-shared inputs at a block height; after it only
+ * `conversion-revert-told` and `conversion-reverted-confirmed` (naming the
+ * candidate), each at most once, in either order. The shapes are checked,
+ * not the signatures, and the channel id is the writer's to check. Anything
+ * else, and any other kind, throws "Invalid conversion exits".
  */
 export function checkedFinalConversions(
 	events: readonly unknown[]
@@ -541,6 +604,9 @@ export function checkedFinalConversions(
 			const c = retained(event.digest);
 			if (!c.released || c.funding?.role !== 'giver' || c.funded !== undefined)
 				invalid();
+			// Nothing of the funding step follows a revert (#2151 Step 6a, v1.1
+			// item 2).
+			if (c.reverted) invalid();
 			if (
 				transaction(event.transaction).getId() !==
 				Transaction.fromHex(c.funding.unsigned).getId()
@@ -551,6 +617,7 @@ export function checkedFinalConversions(
 			keysOf(event, ['kind', 'digest']);
 			const c = retained(event.digest);
 			if (!c.released || c.funding?.role !== 'giver' || c.unanswered) invalid();
+			if (c.reverted) invalid();
 			c.unanswered = true;
 		} else if (event.kind === 'conversion-dropped') {
 			const keys = Object.keys(event);
@@ -575,6 +642,8 @@ export function checkedFinalConversions(
 			);
 			const c = retained(event.digest);
 			if (!c.released || c.dropped || !c.funding) invalid();
+			// A reverted candidate is never locked (#2151 Step 6a, section 1).
+			if (c.reverted) invalid();
 			const lock = checkedLockEvent(event.event, c);
 			// After the confirmation only one `reconcile` (#2151 Step 5b, 6.2):
 			// the lock event's own check refuses anything after a reconcile.
@@ -590,10 +659,54 @@ export function checkedFinalConversions(
 				invalid();
 			c.locks.push(lock);
 			c.lockHeights.push(event.blockHeight);
+		} else if (event.kind === 'conversion-reverted') {
+			keysOf(event, ['kind', 'digest', 'conflictTxid', 'inputIndex', 'height']);
+			const c = retained(event.digest);
+			// Only the release sets the funding (#2151 Step 6a, section 1).
+			const f = c.funding;
+			if (!f || c.reverted) invalid();
+			// Never once our own lock or a reconcile is on disk, nor after the
+			// confirmation (Q4): the peer adopts only after our `local`, so its
+			// `peer` row alone does not refuse it (N7).
+			if (
+				c.confirmed ||
+				c.locks.some(
+					(l): boolean => l.kind === 'local' || l.kind === 'reconcile'
+				)
+			)
+				invalid();
+			// The conflict is another transaction, on a non-shared input of the
+			// release, at a block height (v1.1 item 7).
+			if (hex(event.conflictTxid, 32) === c.candidate.fundingTxid) invalid();
+			if (
+				event.inputIndex === f.sharedIndex ||
+				![...f.localInputs, ...f.peerInputs].includes(event.inputIndex)
+			)
+				invalid();
+			if (!Number.isSafeInteger(event.height) || event.height < 1) invalid();
+			c.reverted = {
+				conflictTxid: event.conflictTxid,
+				inputIndex: event.inputIndex,
+				height: event.height
+			};
+		} else if (event.kind === 'conversion-revert-told') {
+			keysOf(event, ['kind', 'digest']);
+			const c = retained(event.digest);
+			if (!c.reverted || c.revertTold) invalid();
+			c.revertTold = true;
+		} else if (event.kind === 'conversion-reverted-confirmed') {
+			keysOf(event, ['kind', 'digest', 'txid', 'height']);
+			const c = retained(event.digest);
+			if (!c.reverted || c.revertedConfirmed) invalid();
+			if (hex(event.txid, 32) !== c.candidate.fundingTxid) invalid();
+			if (!Number.isSafeInteger(event.height) || event.height < 1) invalid();
+			c.revertedConfirmed = { txid: event.txid, height: event.height };
 		} else if (event.kind === 'conversion-confirmed') {
 			keysOf(event, ['kind', 'digest', 'txid', 'blockHash']);
 			const c = retained(event.digest);
 			if (!c.released || c.dropped || c.confirmed || !c.funding) invalid();
+			// Never after a revert (#2151 Step 6a, section 1).
+			if (c.reverted) invalid();
 			if (
 				hex(event.txid, 32) !==
 					Transaction.fromHex(c.funding.unsigned).getId() ||
