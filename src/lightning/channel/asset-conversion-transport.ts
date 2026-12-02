@@ -872,7 +872,9 @@ export class AssetConversionTransport {
 	 * other orphan's end already told it. When the startup sweep could not
 	 * list the scope, the listing's failure is reported through the first
 	 * orphan met. Reports and host calls run in one microtask, outside any
-	 * update path. True once nothing is open at `count`.
+	 * update path. True once nothing is open at `count`. Since #2151 Step 6a
+	 * (v1.1 item 1) a reverted release's record is closed with the revert's
+	 * reason instead, and its host never hears `abandonConversion`.
 	 */
 	private orphan(id: string, count: number): boolean {
 		const known = this.unwithdrawn.get(id);
@@ -887,6 +889,7 @@ export class AssetConversionTransport {
 		let record: IConversionAttemptFields | undefined;
 		let failure: string | undefined;
 		let withdrawn = false;
+		let reverted = false;
 		try {
 			const records = this.records!;
 			if (attempt === undefined || tell) {
@@ -898,8 +901,17 @@ export class AssetConversionTransport {
 					attempt = open.attempt;
 				}
 			}
+			// A reverted release is settled (#2151 Step 6a, v1.1 item 1): the
+			// row is on disk and its record's close is not, as after a crash
+			// between the two or a failed close.
+			reverted =
+				attempt !== undefined &&
+				records
+					.revertedConversions(id)
+					.some((r): boolean => r.attempt === attempt);
+			if (reverted) records.closeRevertedConversionAttempt(id, count);
 			// No open record: the read pulled in its withdrawal from the device.
-			if (attempt !== undefined)
+			else if (attempt !== undefined)
 				records.withdrawConversionAttempt(id, count, attempt, reason);
 			withdrawn = true;
 		} catch (error) {
@@ -921,8 +933,10 @@ export class AssetConversionTransport {
 			this.toldDrops(id, attempt);
 		const listing = unswept?.error;
 		if (unswept) unswept.error = undefined;
-		const host = tell && record ? this.host : undefined;
-		if (host) this.untold.set(id, undefined);
+		// A reverted release's host hears nothing here: it is told of the
+		// revert instead (section 4).
+		const host = tell && record && !reverted ? this.host : undefined;
+		if (host || reverted) this.untold.set(id, undefined);
 		if (listing === undefined && failure === undefined && !host)
 			return withdrawn;
 		queueMicrotask(() => {
@@ -1067,13 +1081,27 @@ export class AssetConversionTransport {
 		}
 	}
 
-	/** A swept channel with a released candidate: its entry, read strictly, or its first use (8.3, 8.4). */
+	/**
+	 * A swept channel with a released candidate: its entry, read strictly,
+	 * or its first use (8.3, 8.4). A swept record of a reverted release is
+	 * settled (#2151 Step 6a, v1.1 item 1): the sweep closed it, or left it
+	 * to the orphan guard, so it has no entry and no first use.
+	 */
 	private restoreSwept(s: ISweptConversionAttempt): void {
 		const storage = this.deps.storage!;
 		try {
 			const peer =
 				s.record?.peer ?? storage.loadFinalOpeningSession(s.channelId)?.peer;
 			const found = storage.releasedFinalConversions(s.channelId)[0];
+			const attempt = s.record?.attempt;
+			if (
+				!found &&
+				attempt !== undefined &&
+				this.records
+					?.revertedConversions(s.channelId)
+					.some((r): boolean => r.attempt === attempt)
+			)
+				return;
 			if (!found || peer === undefined) throw new Error(NOT_RELEASED);
 			this.restore(
 				s.channelId,

@@ -1171,8 +1171,11 @@ export class SqliteStorage implements IStorageBackend {
 				}
 				continue;
 			}
+			// A reverted conversion's reservations are released at its row
+			// (#2151 Step 6a, Q9): the conflict spends one of its inputs.
 			for (const c of conversions)
-				if (!c.dropped) for (const o of c.reserved ?? []) reserved.add(o);
+				if (!c.dropped && !c.reverted)
+					for (const o of c.reserved ?? []) reserved.add(o);
 		}
 	}
 
@@ -4155,10 +4158,12 @@ export class SqliteStorage implements IStorageBackend {
 	releasedFinalConversions(channelId: string): IReleasedFinalConversion[] {
 		if (typeof channelId !== 'string' || !/^[0-9a-f]{64}$/.test(channelId))
 			return [];
-		// A confirmed candidate is the channel's funding (#2151 Step 5a, 4.1).
+		// A confirmed candidate is the channel's funding (#2151 Step 5a, 4.1),
+		// and a reverted one is not released (#2151 Step 6a, section 2).
 		return this.finalConversions(channelId)
 			.filter(
-				(c): boolean => c.released && !c.dropped && !!c.funding && !c.confirmed
+				(c): boolean =>
+					c.released && !c.dropped && !!c.funding && !c.confirmed && !c.reverted
 			)
 			.map(releasedFinalConversion);
 	}
@@ -4209,15 +4214,19 @@ export class SqliteStorage implements IStorageBackend {
 
 	/**
 	 * A settled conversion (#2151 Step 5c1, 3.3): released, not dropped, and
-	 * adopted by a record. It never blocks, withdraws, drops or replays for a
-	 * later attempt; the one predicate of the pending conversions, the drop
-	 * and the startup sweep.
+	 * adopted by a record or, since #2151 Step 6a (section 2), reverted. It
+	 * never blocks, withdraws, drops or replays for a later attempt; the one
+	 * predicate of the pending conversions, the drop and the startup sweep.
 	 */
 	private conversionSettled(
 		channelId: string,
 		c: IFinalConversionState
 	): boolean {
-		return c.released && !c.dropped && this.conversionAdopted(channelId, c);
+		return (
+			c.released &&
+			!c.dropped &&
+			(!!c.reverted || this.conversionAdopted(channelId, c))
+		);
 	}
 
 	/** Append one conversion event once the scope, with it, still reads strictly. */
@@ -4490,6 +4499,8 @@ export class SqliteStorage implements IStorageBackend {
 	 * A released conversion's lock state, read strictly (section 2.2): its
 	 * lock events with their block heights, its confirmation, its lock depth
 	 * and whether a record adopts it. Null when the digest is not released.
+	 * A reverted one reads as dropped (#2151 Step 6a, v1.1 item 6): no lock
+	 * source, so the lock registers none.
 	 */
 	private conversionLockState(
 		channelId: string,
@@ -4515,7 +4526,7 @@ export class SqliteStorage implements IStorageBackend {
 				})
 			),
 			...(c.confirmed && { confirmed: { ...c.confirmed } }),
-			dropped: c.dropped,
+			dropped: c.dropped || !!c.reverted,
 			minimumDepth: c.candidate.minimumDepth,
 			adopted: this.conversionAdopted(channelId, c)
 		};
@@ -4523,13 +4534,16 @@ export class SqliteStorage implements IStorageBackend {
 
 	/**
 	 * The released, undropped conversions' attempt ids with whether a record
-	 * adopts each, confirmed or not (section 4.4), read strictly.
+	 * adopts each, confirmed or not (section 4.4), read strictly. A reverted
+	 * one is settled and holds no untold drop (#2151 Step 6a, section 2).
 	 */
 	private releasedConversionAttempts(
 		channelId: string
 	): { attempt: string; adopted: boolean }[] {
 		return this.finalConversions(channelId)
-			.filter((c): boolean => c.released && !c.dropped && !!c.funding)
+			.filter(
+				(c): boolean => c.released && !c.dropped && !!c.funding && !c.reverted
+			)
 			.map((c): { attempt: string; adopted: boolean } => ({
 				attempt: c.funding!.attempt,
 				adopted: this.conversionAdopted(channelId, c)
@@ -4968,7 +4982,8 @@ export class SqliteStorage implements IStorageBackend {
 	 * when any is released, and never repeated once a drop landed. Each drop
 	 * names the withdrawing attempt (#2151 Step 4c1, section 12). A settled
 	 * conversion is skipped: a record adopted it, so it is neither dropped
-	 * nor a refusal of a later attempt's withdrawal (#2151 Step 5c1, 3.3).
+	 * nor a refusal of a later attempt's withdrawal (#2151 Step 5c1, 3.3);
+	 * so is a reverted one (#2151 Step 6a, section 2).
 	 */
 	private dropFinalConversions(channelId: string, attempt: string): void {
 		const conversions = checkedFinalConversions(
@@ -5042,8 +5057,13 @@ export class SqliteStorage implements IStorageBackend {
 				// An adopted release's record is closed with the adopted
 				// reason, never with RESTART, and no host is told (#2151
 				// Step 5a, 4.2). A failure leaves it to the lock's next try.
+				// A reverted release's is closed with the revert's reason,
+				// and reported released all the same, so the transport tells
+				// no host either; a failure leaves it to the orphan guard
+				// (#2151 Step 6a, v1.1 item 1).
 				try {
-					if (this.conversionSettled(id, own))
+					if (own.reverted) this.closeRevertedConversionAttempt(id, sequence);
+					else if (this.conversionSettled(id, own))
 						this.closeAdoptedConversionAttempt(id, sequence);
 				} catch {
 					// The record stays open; the transport registers it all the same.
