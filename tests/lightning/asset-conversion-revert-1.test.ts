@@ -390,6 +390,29 @@ describe('Asset conversion revert 1 (#2151 Step 6a, V1: the row and its parser)'
 				}
 			});
 
+			it('P8. the parser takes the residual only at a block height: a safe integer of at least 1 (v1.1 item 7; pins p-residual-height)', async () => {
+				const [g, k] = await both();
+				for (const [who, r] of [
+					['giver', g],
+					['taker', k]
+				] as const) {
+					const reverted = [...r.base, r.reverted()];
+					expect(
+						reads([...reverted, r.residual({ height: 1 })]),
+						who + ': a residual at height 1 reads'
+					).to.equal('ok');
+					for (const [what, height] of [
+						['a height of 0', 0],
+						['a height of 1.5', 1.5],
+						['a height as text', String(PAIR_HEIGHT + 30)]
+					] as const)
+						expect(
+							reads([...reverted, r.residual({ height })]),
+							who + ': the residual with ' + what
+						).to.equal(INVALID);
+				}
+			});
+
 			it('H1. the revert after a release goes through the hook at the giver and at the taker: one conversion-reverted row each with exactly the conflict, the scope reads, and neither side is quiet (sections 1 and 8)', async () => {
 				const x = await releasedPair(s, kind);
 				for (const i of [x.G, x.K])

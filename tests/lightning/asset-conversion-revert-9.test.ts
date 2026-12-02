@@ -271,6 +271,88 @@ describe('Asset conversion revert 9 (#2151 Step 6a, V6: our candidate exit after
 				).to.not.include('candidate');
 			});
 
+			it('X9. in that state a switch that throws is contained and reported once, and the next report switches (v1.2 item 1; pins switch-contain)', async () => {
+				const { x } = await reverted(s, kind);
+				const G = x.G;
+				const store = x.p.stores[G];
+				store.requestFinalOpeningExit(x.p.id, internalHash(x.parent));
+				expect(recordedBranch(x, G), 'the parent exit').to.equal('parent');
+				expect(
+					conversionSpend(x, G, candidateTx(x), H),
+					'a reverted successor'
+				).to.equal('true');
+				await settleLong(x.p);
+				const request = store.requestFinalOpeningExit.bind(store);
+				let calls = 0;
+				sinon
+					.stub(store, 'requestFinalOpeningExit')
+					.callsFake((...args: Parameters<typeof request>): Buffer => {
+						if (!calls++) throw new Error('exit store failed');
+						return request(...args);
+					});
+				let thrown = 'none';
+				try {
+					report(x, G, x.cand, H, false);
+				} catch (e) {
+					thrown = (e as Error).message;
+				}
+				await settleLong(x.p);
+				expect(thrown, "the candidate's report returns").to.equal('none');
+				expect(
+					reportsOf(x, G, SWITCH_FAILED),
+					'the failed switch, reported once'
+				).to.deep.equal([SWITCH_FAILED + 'exit store failed']);
+				report(x, G, x.cand, H, false);
+				await settleLong(x.p);
+				expect(recordedBranch(x, G), 'the next report switches').to.equal(
+					'candidate'
+				);
+			});
+
+			it("X10. once one parent round revoked N, the default force close takes the parent's exit, with the residual on disk (v1.1 item 11; pins offered-catch)", async () => {
+				const { x } = await reverted(s, kind);
+				await expectPayment(x, x.G, 'x10');
+				await confirmsLate(x, x.G);
+				expect(forceExit(x, x.G), 'the default force close').to.deep.include({
+					ok: true,
+					branch: 'parent'
+				});
+			});
+
+			if (kind === 'plain')
+				it('X11. in that state a read of our parent local height that throws withholds our candidate exit (v1.1 item 10; pins own-revoked-catch)', async () => {
+					const { x } = await reverted(s, kind);
+					await confirmsLate(x, x.G);
+					expect(offered(x, x.G), 'offered in that state').to.have.members([
+						'parent',
+						'candidate'
+					]);
+					sinon
+						.stub(x.p.stores[x.G], 'loadFinalUpdateStatus')
+						.throws(new Error('update status unread'));
+					expect(offered(x, x.G), 'withheld').to.deep.equal(['parent']);
+				});
+
+			it('X12. a chosen candidate exit stays once the candidate, back at a height after leaving, is reported in the mempool (v1.4 item 3; pins left-delete)', async () => {
+				const { x } = await reverted(s, kind);
+				const G = x.G;
+				await confirmsLate(x, G);
+				x.p.stores[G].requestFinalOpeningExit(x.p.id, internalHash(x.cand));
+				expect(recordedBranch(x, G), 'the chosen exit').to.equal('candidate');
+				dropCandidate(x, G);
+				report(x, G, x.cand, H, false);
+				await settleLong(x.p);
+				expect(recordedBranch(x, G), 'back at its height').to.equal(
+					'candidate'
+				);
+				report(x, G, x.cand, 0, false);
+				report(x, G, x.parent, PAIR_HEIGHT, false);
+				await settleLong(x.p);
+				expect(recordedBranch(x, G), 'then in the mempool').to.equal(
+					'candidate'
+				);
+			});
+
 			if (kind === 'asset')
 				it('X8. in that state an asset round at N + 1 refuses its revocation, with no local-revoke at N + 1, while our candidate exit is offered (v1.3 item 1, v1.4 item 6)', async () => {
 					const { x } = await reverted(s, kind);

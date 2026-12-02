@@ -27,6 +27,7 @@ import {
 import { never, PAIR_HEIGHT } from './helpers/conversion-managers';
 import {
 	branchesOf,
+	candidateOutpoint,
 	exitOn,
 	parentOutpoint,
 	releasedPair,
@@ -257,6 +258,19 @@ describe('Asset conversion revert 2 (#2151 Step 6a, V1: the refusals)', function
 				expect(revertRows(x, x.K), "the taker's row").to.deep.equal([
 					expectedRevertRow(x, x.K)
 				]);
+			});
+
+			it("K4. the hook refuses after a mempool-only close that does not spend the parent: the peer's candidate commitment in the mempool (v1.1 item 4; pins hook-close-parent)", async () => {
+				const x = await releasedPair(s, kind);
+				const commit = bitcoin.Transaction.fromBuffer(exitOn(x, x.K, x.cand));
+				spent(x, x.G, commit, 0, candidateOutpoint(x));
+				await settleLong(x.p);
+				await refusedAt(
+					x,
+					x.G,
+					REVERT_TEXTS.closed,
+					'a mempool close of the candidate'
+				);
 			});
 
 			it('M2. after the revert every writer of a row the parser refuses refuses the reverted digest with "Conversion exits were reverted", the record writer with "Asset conversion was reverted", and the scope still reads (v1.1 items 2 and 6)', async () => {

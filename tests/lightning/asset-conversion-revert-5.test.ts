@@ -16,6 +16,7 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 import { Feature } from '../../src/lightning/features/flags';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import {
 	completeRecoveryHost,
 	finalTestNode,
@@ -135,6 +136,34 @@ describe('Asset conversion revert 5 (#2151 Step 6a, V4: the host)', function () 
 					reportsOf(x, G, REVERT_TEXTS.hostFailed),
 					'no new report'
 				).to.have.length(1);
+			});
+		});
+
+	for (const kind of PAIRS)
+		describe(`${kind} parent (${DIRECTION[kind]}), the replay`, () => {
+			it('O5. a host that never answers is told again at a start whose sweep cannot list the records (v1.2 item 4; pins replay-unswept)', async () => {
+				const x = await releasedPair(s, kind);
+				const G = x.G;
+				x.p.hosts[G].lockRevert = (): Promise<void> => never();
+				expect(await revertSide(x, G), 'the giver reverts').to.equal('ok');
+				await settleLong(x.p);
+				expect(revertCallsOf(x, G), 'told at the revert').to.have.length(1);
+				const readers = finalBranchReaders(x.p.stores[G])!;
+				await x.p.restart(G, (): void => {
+					sinon
+						.stub(readers, 'withdrawOpenConversionAttempts')
+						.throws(new Error('listing failed'));
+				});
+				sinon.restore();
+				await settleLong(x.p);
+				expect(
+					revertCallsOf(x, G),
+					'told again at the start, its listing failed'
+				).to.have.length(2);
+				expect(
+					revertCtxOf(revertCallsOf(x, G)[1]),
+					"the start's context, rebuilt from disk"
+				).to.deep.equal(expectedRevertCtx(x, G));
 			});
 		});
 

@@ -264,5 +264,21 @@ describe('Asset conversion revert 3 (#2151 Step 6a, V2: the readers)', function 
 				await settleLong(x.p);
 				closedByRevert(x, before, 'after the first use');
 			});
+
+			it("V2g. a crash between the row and the close, then a start whose sweep cannot list the records: the first use, which would tell a pre-restart record's host, closes the orphan with the revert's reason and tells no abandonConversion (M1, the orphan guard; pins orphan-no-tell and orphan-untold)", async () => {
+				const x = await releasedPair(s, kind);
+				const { before } = await crashedRevert(x);
+				const readers = finalBranchReaders(x.p.stores[x.G])!;
+				await x.p.restart(x.G, (): void => {
+					sinon
+						.stub(readers, 'withdrawOpenConversionAttempts')
+						.throws(new Error('listing failed'));
+				});
+				sinon.restore();
+				await settleLong(x.p);
+				expect(quietOf(x, x.G), 'not quiet at its first use').to.equal(false);
+				await settleLong(x.p);
+				closedByRevert(x, before, 'after the first use');
+			});
 		});
 });

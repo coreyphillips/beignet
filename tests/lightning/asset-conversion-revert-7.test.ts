@@ -24,7 +24,7 @@ import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
 import { ChannelState } from '../../src/lightning/channel/types';
 import { scratch } from './helpers/channel-type-pairs';
-import { PAIR_HEIGHT } from './helpers/conversion-managers';
+import { PAIR_HEIGHT, STUB_COIN } from './helpers/conversion-managers';
 import {
 	candidateTx,
 	closeOf,
@@ -32,6 +32,7 @@ import {
 	parentOutpoint,
 	parentTx,
 	report,
+	SCRIPT,
 	settleLong,
 	spendWatch,
 	spent,
@@ -44,7 +45,9 @@ import {
 	listingOf,
 	PAIRS,
 	payAndSettle,
-	reportsOf
+	reportsOf,
+	startAgain,
+	warnings
 } from './helpers/conversion-lock';
 import {
 	conversionSpend,
@@ -242,6 +245,78 @@ describe('Asset conversion revert 7 (#2151 Step 6a, V6: the late confirmation, i
 					await payAndSettle(x, G, 'q4-after'),
 					'a payment goes after the restart'
 				).to.deep.equal({ fulfil: undefined });
+			});
+
+			it('Q5. a sighting of the spend reports nothing but the late confirmation: in the mempool, then at a height twice, with one residual (v1.2 item 2; pins residual-height and residual-writer-once)', async () => {
+				const x = await revertedPair(s, kind);
+				const G = x.G;
+				const cand = candidateTx(x);
+				const mark = x.p.errors[G].length;
+				expect(conversionSpend(x, G, cand, 0), 'in the mempool').to.equal(
+					'true'
+				);
+				await settleLong(x.p);
+				expect(
+					x.p.errors[G].slice(mark),
+					'the mempool sighting reports'
+				).to.deep.equal([REVERT_TEXTS.confirmedLate]);
+				expect(conversionSpend(x, G, cand, H), 'at a height').to.equal('true');
+				expect(conversionSpend(x, G, cand, H), 'at a height again').to.equal(
+					'true'
+				);
+				await settleLong(x.p);
+				expect(
+					x.p.errors[G].slice(mark),
+					'nothing else is reported'
+				).to.deep.equal([REVERT_TEXTS.confirmedLate]);
+				expect(residualRows(x, G), 'one residual').to.deep.equal([
+					expectedResidual(x, G)
+				]);
+			});
+
+			it("Q6. while the late confirmation holds the channel, the peer's update draws a warning with its text, and the cooperative close is refused with it (section 5; pins hold-text-peer and hold-text-close)", async () => {
+				const x = await revertedPair(s, kind);
+				const G = x.G;
+				expect(
+					conversionSpend(x, G, candidateTx(x), H),
+					'a reverted successor'
+				).to.equal('true');
+				await settleLong(x.p);
+				const mark = x.p.link.sent.length;
+				await payAndSettle(x, x.K, 'q6');
+				expect(
+					warnings(x, G, mark),
+					"the held side's warning to the peer's update"
+				).to.include(REVERT_TEXTS.confirmedLate);
+				const m = x.p.managers[G];
+				m.setMonitorDestinationScript(SCRIPT);
+				expect(
+					m.initiateShutdown(x.p.channelId, SCRIPT),
+					'the cooperative close'
+				).to.deep.include({ ok: false, error: REVERT_TEXTS.confirmedLate });
+			});
+
+			it("Q7. with a later conversion released after the revert, the reverted candidate's spend of the parent still reads as a reverted successor (v1.1 item 6; pins reader-filter)", async () => {
+				const x = await revertedPair(s, kind);
+				try {
+					const later = await startAgain(x.p, 'revert-7-later');
+					for (const i of [x.G, x.K])
+						expect(
+							later.kinds[i],
+							'side ' + i + ' releases the later conversion'
+						).to.include('conversion-released');
+					expect(
+						conversionSpend(x, x.G, candidateTx(x), H),
+						'the reverted candidate, a reverted successor'
+					).to.equal('true');
+					await settleLong(x.p);
+					expect(
+						reportsOf(x, x.G, REVERT_TEXTS.confirmedLate),
+						'reported once'
+					).to.have.length(1);
+				} finally {
+					STUB_COIN.salt = '';
+				}
 			});
 		});
 });

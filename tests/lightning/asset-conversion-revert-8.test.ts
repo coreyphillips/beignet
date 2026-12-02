@@ -35,6 +35,11 @@ import {
 import { DIRECTION, expectPayment, PAIRS } from './helpers/conversion-lock';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
 import { claimsOnCandidate, revertBoth } from './helpers/conversion-revert';
+import {
+	assetSpliceUpdateHead,
+	assetUpdateHistory
+} from '../../src/lightning/storage/asset-update-history';
+import { assetUpdateTestHost } from './helpers/asset-splice-update';
 
 /** Each side's candidate commitment (its exit on the candidate), taken while released. */
 function candidateCommitments(
@@ -98,6 +103,65 @@ describe('Asset conversion revert 8 (#2151 Step 6a, V6: claims on the reverted c
 					'no claim of a revoked commitment of ours'
 				).to.deep.equal([]);
 			});
+
+			if (kind === 'asset')
+				it("C5. once our revocation at N + 1 is saved and before the peer's arrives, our own candidate commitment at N counts as revoked, and nothing of it is claimed as ours (v1.1 item 10; pins own-revoked-stage)", async () => {
+					const x = await releasedPair(s, kind);
+					const commits = candidateCommitments(x);
+					await revertBoth(x);
+					const G = x.G;
+					// One fee round at N + 1 on both stores, driven up to our
+					// revocation only: the peer's never arrives.
+					const head = assetSpliceUpdateHead(x.p.stores[G], x.p.id);
+					const next = head.nextNumber;
+					const feerate = (head.committed?.feerate ?? 1000) + 10;
+					const rounds = [0, 1].map((i) =>
+						x.p.stores[i].assetSpliceUpdateBatch(
+							x.p.id,
+							x.p.roots[i],
+							next,
+							[{ kind: 'fee', feeratePerKw: feerate }],
+							() => PAIR_HEIGHT + 5
+						)
+					);
+					const hosts = [0, 1].map((i) => assetUpdateTestHost(i, [], 1));
+					const offers = rounds.map((r) => r.offer());
+					rounds.forEach((r, i) => r.acceptOffer(offers[1 - i]));
+					const joint = (await Promise.all(
+						rounds.map((r, i) => r.signAssetShares(hosts[i]))
+					)) as [Buffer, Buffer];
+					const children = (await Promise.all(
+						rounds.map((r, i) => r.signAssetHtlcs(hosts[i], joint))
+					)) as [Buffer, Buffer];
+					await Promise.all(
+						rounds.map((r, i) => r.verifyAssetShares(hosts[i], joint, children))
+					);
+					const commitments = rounds.map((r) => r.commitments());
+					await Promise.all(
+						rounds.map((r, i) =>
+							r.acceptCommitments(hosts[i], commitments[1 - i])
+						)
+					);
+					rounds[G].revocation();
+					expect(
+						assetUpdateHistory(x.p.stores[G], x.p.id).stages.has(
+							next + '/local-revoke'
+						),
+						'our local-revoke at N + 1'
+					).to.equal(true);
+					expect(
+						assetSpliceUpdateHead(x.p.stores[G], x.p.id).nextNumber,
+						'the committed round is still N'
+					).to.equal(next);
+					const r = await claimsOnCandidate(x, G, commits[G]);
+					expect(r.handled, 'the commitment is handled').to.deep.equal([
+						commits[G].getId()
+					]);
+					expect(
+						r.claims,
+						'no claim of a revoked commitment of ours'
+					).to.deep.equal([]);
+				});
 
 			it('C3. a commitment on the reverted candidate is recorded as a close, FORCE_CLOSED, after the hold of its late confirmation, which it outranks in the listing (P3, v1.1 item 8)', async () => {
 				const x = await releasedPair(s, kind);
