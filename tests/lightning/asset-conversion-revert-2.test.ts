@@ -260,7 +260,7 @@ describe('Asset conversion revert 2 (#2151 Step 6a, V1: the refusals)', function
 				]);
 			});
 
-			it("K4. the hook refuses after a mempool-only close that does not spend the parent: the peer's candidate commitment in the mempool (v1.1 item 4; pins hook-close-parent)", async () => {
+			it("K4. the hook refuses after a mempool-only close that does not spend the parent: the peer's candidate commitment in the mempool (v1.1 item 4)", async () => {
 				const x = await releasedPair(s, kind);
 				const commit = bitcoin.Transaction.fromBuffer(exitOn(x, x.K, x.cand));
 				spent(x, x.G, commit, 0, candidateOutpoint(x));

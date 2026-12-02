@@ -94,7 +94,7 @@ describe('Asset conversion revert 10 (#2151 Step 6a, survivor pins: the reconnec
 
 	for (const kind of PAIRS)
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
-			it("R1. a giver's next_funding_txid the taker took before its revert draws no tx_abort once the connection is established after it (section 3, ACT revert; pins act-revert-reconnects)", async () => {
+			it("R1. a giver's next_funding_txid the taker took before its revert draws no tx_abort once the connection is established after it (section 3, ACT revert)", async () => {
 				const p = await fundingPair(s, kind);
 				const G = giverSide(p);
 				const K = (1 - G) as 0 | 1;
@@ -137,7 +137,7 @@ describe('Asset conversion revert 10 (#2151 Step 6a, survivor pins: the reconnec
 				).to.deep.equal([]);
 			});
 
-			it("R2. when the unfunded giver's reply timer would have fired after its revert, nothing is recorded or reported (section 3, ACT revert; pins act-revert-timer)", async () => {
+			it("R2. when the unfunded giver's reply timer would have fired after its revert, nothing is recorded or reported (section 3, ACT revert)", async () => {
 				const p = await fundingPair(s, kind);
 				const G = giverSide(p);
 				const K = (1 - G) as 0 | 1;
@@ -162,7 +162,7 @@ describe('Asset conversion revert 10 (#2151 Step 6a, survivor pins: the reconnec
 			});
 
 			if (kind === 'plain')
-				it('R3. after one parent round and a later conversion adopted to an asset record past N, our own commitment on the reverted candidate counts as revoked, and nothing of it is claimed as ours (v1.1 item 10; pins own-revoked-committed)', async () => {
+				it('R3. after one parent round and a later conversion adopted to an asset record past N, our own commitment on the reverted candidate counts as revoked, and nothing of it is claimed as ours (v1.1 item 10)', async () => {
 					const r = await lockRun(s, kind);
 					const own = bitcoin.Transaction.fromBuffer(exitOn(r, r.G, r.cand));
 					const n = BigInt(

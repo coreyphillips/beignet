@@ -144,7 +144,7 @@ describe('Asset conversion revert 8 (#2151 Step 6a, V6: claims on the reverted c
 			});
 
 			if (kind === 'asset')
-				it("C5. once our revocation at N + 1 is saved and before the peer's arrives, our own candidate commitment at N counts as revoked, and nothing of it is claimed as ours (v1.1 item 10; pins own-revoked-stage)", async () => {
+				it("C5. once our revocation at N + 1 is saved and before the peer's arrives, our own candidate commitment at N counts as revoked, and nothing of it is claimed as ours (v1.1 item 10)", async () => {
 					const x = await releasedPair(s, kind);
 					const commits = candidateCommitments(x);
 					await revertBoth(x);

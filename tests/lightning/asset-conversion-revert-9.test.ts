@@ -271,7 +271,7 @@ describe('Asset conversion revert 9 (#2151 Step 6a, V6: our candidate exit after
 				).to.not.include('candidate');
 			});
 
-			it('X9. in that state a switch that throws is contained and reported once, and the next report switches (v1.2 item 1; pins switch-contain)', async () => {
+			it('X9. in that state a switch that throws is contained and reported once, and the next report switches (v1.2 item 1)', async () => {
 				const { x } = await reverted(s, kind);
 				const G = x.G;
 				const store = x.p.stores[G];
@@ -309,7 +309,7 @@ describe('Asset conversion revert 9 (#2151 Step 6a, V6: our candidate exit after
 				);
 			});
 
-			it("X10. once one parent round revoked N, the default force close takes the parent's exit, with the residual on disk (v1.1 item 11; pins offered-catch)", async () => {
+			it("X10. once one parent round revoked N, the default force close takes the parent's exit, with the residual on disk (v1.1 item 11)", async () => {
 				const { x } = await reverted(s, kind);
 				await expectPayment(x, x.G, 'x10');
 				await confirmsLate(x, x.G);
@@ -320,7 +320,7 @@ describe('Asset conversion revert 9 (#2151 Step 6a, V6: our candidate exit after
 			});
 
 			if (kind === 'plain')
-				it('X11. in that state a read of our parent local height that throws withholds our candidate exit (v1.1 item 10; pins own-revoked-catch)', async () => {
+				it('X11. in that state a read of our parent local height that throws withholds our candidate exit (v1.1 item 10)', async () => {
 					const { x } = await reverted(s, kind);
 					await confirmsLate(x, x.G);
 					expect(offered(x, x.G), 'offered in that state').to.have.members([
@@ -333,7 +333,7 @@ describe('Asset conversion revert 9 (#2151 Step 6a, V6: our candidate exit after
 					expect(offered(x, x.G), 'withheld').to.deep.equal(['parent']);
 				});
 
-			it('X12. a chosen candidate exit stays once the candidate, back at a height after leaving, is reported in the mempool (v1.4 item 3; pins left-delete)', async () => {
+			it('X12. a chosen candidate exit stays once the candidate, back at a height after leaving, is reported in the mempool (v1.4 item 3)', async () => {
 				const { x } = await reverted(s, kind);
 				const G = x.G;
 				await confirmsLate(x, G);

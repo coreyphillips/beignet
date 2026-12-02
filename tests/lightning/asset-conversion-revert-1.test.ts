@@ -390,7 +390,7 @@ describe('Asset conversion revert 1 (#2151 Step 6a, V1: the row and its parser)'
 				}
 			});
 
-			it('P8. the parser takes the residual only at a block height: a safe integer of at least 1 (v1.1 item 7; pins p-residual-height)', async () => {
+			it('P8. the parser takes the residual only at a block height: a safe integer of at least 1 (v1.1 item 7)', async () => {
 				const [g, k] = await both();
 				for (const [who, r] of [
 					['giver', g],

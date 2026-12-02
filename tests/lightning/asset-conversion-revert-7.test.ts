@@ -247,7 +247,7 @@ describe('Asset conversion revert 7 (#2151 Step 6a, V6: the late confirmation, i
 				).to.deep.equal({ fulfil: undefined });
 			});
 
-			it('Q5. a sighting of the spend reports nothing but the late confirmation: in the mempool, then at a height twice, with one residual (v1.2 item 2; pins residual-height and residual-writer-once)', async () => {
+			it('Q5. a sighting of the spend reports nothing but the late confirmation: in the mempool, then at a height twice, with one residual (v1.2 item 2)', async () => {
 				const x = await revertedPair(s, kind);
 				const G = x.G;
 				const cand = candidateTx(x);
@@ -274,7 +274,7 @@ describe('Asset conversion revert 7 (#2151 Step 6a, V6: the late confirmation, i
 				]);
 			});
 
-			it("Q6. while the late confirmation holds the channel, the peer's update draws a warning with its text, and the cooperative close is refused with it (section 5; pins hold-text-peer and hold-text-close)", async () => {
+			it("Q6. while the late confirmation holds the channel, the peer's update draws a warning with its text, and the cooperative close is refused with it (section 5)", async () => {
 				const x = await revertedPair(s, kind);
 				const G = x.G;
 				expect(
@@ -296,7 +296,7 @@ describe('Asset conversion revert 7 (#2151 Step 6a, V6: the late confirmation, i
 				).to.deep.include({ ok: false, error: REVERT_TEXTS.confirmedLate });
 			});
 
-			it("Q7. with a later conversion released after the revert, the reverted candidate's spend of the parent still reads as a reverted successor (v1.1 item 6; pins reader-filter)", async () => {
+			it("Q7. with a later conversion released after the revert, the reverted candidate's spend of the parent still reads as a reverted successor (v1.1 item 6)", async () => {
 				const x = await revertedPair(s, kind);
 				try {
 					const later = await startAgain(x.p, 'revert-7-later');

@@ -141,7 +141,7 @@ describe('Asset conversion revert 5 (#2151 Step 6a, V4: the host)', function () 
 
 	for (const kind of PAIRS)
 		describe(`${kind} parent (${DIRECTION[kind]}), the replay`, () => {
-			it('O5. a host that never answers is told again at a start whose sweep cannot list the records (v1.2 item 4; pins replay-unswept)', async () => {
+			it('O5. a host that never answers is told again at a start whose sweep cannot list the records (v1.2 item 4)', async () => {
 				const x = await releasedPair(s, kind);
 				const G = x.G;
 				x.p.hosts[G].lockRevert = (): Promise<void> => never();
