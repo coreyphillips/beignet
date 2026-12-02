@@ -38,7 +38,9 @@ import {
 } from './helpers/conversion-lock';
 
 describe('Asset splices on a converted channel 9 (#2151 Step 5c2b1, sections 2, 7 and 9: a second splice with no round since)', function () {
-	this.timeout(180000);
+	// X1 runs about 80 s alone and came near 180 s under load: its budget
+	// has headroom (#2151 Step 5c2b2, v1.1 item 11).
+	this.timeout(360000);
 	const s = scratch('conversion-asset-era-9-');
 	after(() => s.release());
 	afterEach(() => {

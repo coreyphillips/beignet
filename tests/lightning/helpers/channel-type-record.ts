@@ -90,9 +90,6 @@ export const TEXT = {
 	state: 'Channel type record names a different state',
 	splice:
 		'Splices of a channel with a recorded type change are not supported yet',
-	/** #2151 Step 5c2b1 (section 1): an asset record's splice before a round since its conversion. */
-	spliceSeed:
-		'Asset splice of a converted channel needs an update round since its conversion',
 	restore:
 		'Restore of a channel with a recorded type change is not supported yet',
 	behind: 'Peer reestablish is behind the channel type record',

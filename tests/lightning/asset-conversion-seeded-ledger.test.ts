@@ -702,9 +702,11 @@ describe('A conversion to asset on real SQLite devices (#2151 step 2a, item 6)',
 	const toAsset = (k: number): IToAsset => toAssetOf(s, k);
 
 	// Flipped by #2151 Step 5c2a (section 3): the plain splice is refused by
-	// the current type's text; and by #2151 Step 5c2b1 (section 1, v1.1 item
-	// 11): the asset splice at the record's seed by the seed text.
-	it('runs as asset: refuses plain updates and both kinds of splice', async () => {
+	// the current type's text; by #2151 Step 5c2b1 (section 1, v1.1 item
+	// 11): the asset splice at the record's seed by the seed text; and by
+	// #2151 Step 5c2b2 (section 1, v1.1 item 6): the asset splice at the
+	// seed starts, with nothing refused or reported.
+	it('runs as asset: refuses plain updates and the plain splice, and starts an asset splice at its seed', async (): Promise<void> => {
 		const t = toAsset(1);
 		const { store, root } = t.devices[0];
 		expect(typed(store).loadFinalChannelType(t.id)!.type).to.equal('asset');
@@ -723,9 +725,10 @@ describe('A conversion to asset on real SQLite devices (#2151 step 2a, item 6)',
 			() => store.finalSpliceSession(t.id, root),
 			'Final splice requires a plain final channel'
 		);
-		expect(await assetSpliceRefusal(store, root, t.id)).to.equal(
-			TEXT.spliceSeed
-		);
+		expect(
+			await assetSpliceRefusal(store, root, t.id),
+			"the asset splice start at the record's seed: no refusal"
+		).to.equal(undefined);
 	});
 
 	it('starts the asset history and head at N', () => {

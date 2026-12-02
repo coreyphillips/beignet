@@ -53,7 +53,6 @@ import {
 import {
 	deviceAuthority,
 	openingParent,
-	TEXT,
 	typed,
 	type IChannelTypeRecord
 } from './channel-type-record';
@@ -98,7 +97,10 @@ import { giverSide } from './conversion-funding';
 import {
 	installRecordSplice,
 	RECORD_SPLICE,
-	type RecordSpliceCalls
+	updateMembers,
+	type ExitAnswer,
+	type RecordSpliceCalls,
+	type RecordSpliceExits
 } from './record-splice-host';
 
 // ---------------------------------------------------------------------------
@@ -1817,13 +1819,12 @@ export function rewriteTlv5(
 // ---------------------------------------------------------------------------
 
 /**
- * The texts the 5c2b1 cases assert, exact, kept here as literals: the
- * seed refusal (section 1), and the base texts the cases meet. 2a's text,
- * which a plain record keeps (v1.1 item 9 as v1.2 item 2 rewrites it), is
- * `LOCK_5C1_TEXTS.splice`.
+ * The texts the 5c2b1 cases assert, exact, kept here as literals: the base
+ * texts the cases meet. 2a's text, which a plain record keeps (v1.1 item 9
+ * as v1.2 item 2 rewrites it), is `LOCK_5C1_TEXTS.splice`. The seed
+ * refusal is gone (#2151 Step 5c2b2, section 1; v1.1 item 12, NIT-8).
  */
 export const LOCK_5C2B1_TEXTS = {
-	seed: TEXT.spliceSeed,
 	idle: 'Asset splice requires an idle channel and bilateral feature negotiation',
 	waitingFunding: 'Asset update is waiting for verified live funding',
 	fundedReady: 'Asset conversion requires a funded ready channel',
@@ -1842,10 +1843,14 @@ export interface IAssetEraChild extends IEraChild {
 	calls: [RecordSpliceCalls, RecordSpliceCalls];
 }
 
-/** The options of an asset splice start: the side, and the lock depth. */
+/**
+ * The options of an asset splice start: the side, the lock depth, and a
+ * change to each side's exit evidence answer (#2151 Step 5c2b2, M3).
+ */
 export interface IAssetSpliceStart {
 	from?: 0 | 1;
 	depth?: number;
+	answers?: readonly [ExitAnswer?, ExitAnswer?];
 }
 
 /**
@@ -1859,7 +1864,7 @@ export async function startAssetEraSplice(
 	label: string,
 	options: IAssetSpliceStart = {}
 ): Promise<{ out: string; calls: [RecordSpliceCalls, RecordSpliceCalls] }> {
-	const calls = installRecordSplice(r.p, label);
+	const calls = installRecordSplice(r.p, label, options.answers);
 	let out = 'ok';
 	try {
 		await r.p.managers[options.from ?? 0].startAssetSplice(r.p.channelId, {
@@ -2169,5 +2174,234 @@ export const coordinatorHas = (
 	i: 0 | 1,
 	txid: string
 ): boolean => r.p.managers[i].hasAssetSpliceWatch(r.p.id, txid);
+
+// ---------------------------------------------------------------------------
+// #2151 Step 5c2b2: asset splices at an asset record's seed
+// ---------------------------------------------------------------------------
+
+/**
+ * The texts the 5c2b2 cases assert, exact, kept here as literals.
+ * `seedParentHtlcs` refuses a parent HTLC answer at a seed member
+ * (contract v1.1 item 2), a text the contract leaves to the code commit:
+ * the tests name it here, in one place. The others are the base's.
+ */
+export const LOCK_5C2B2_TEXTS = {
+	seedParentHtlcs:
+		'Asset splice parent from a conversion has no HTLC signatures',
+	incomplete: 'Incomplete authorized asset HTLC exit leaves or records',
+	predecessor: 'Asset splice parent differs from signed predecessor'
+} as const;
+
+/**
+ * The shapes of a converted channel's asset record (contract section 0):
+ * P3 a plain opening converted to asset, P4 an asset opening to plain and
+ * back to asset, P5 as P4 over an era 0 asset splice at state 0.
+ */
+export type SeedShape = 'P3' | 'P4' | 'P5';
+
+/**
+ * The asset record of `shape`, adopted on both sides and at its seed
+ * (asserted): no update round since its conversion. P3 converts after
+ * `rounds` update_fee rounds, so its seed is at N = rounds; P4 and P5 are
+ * at N = 0.
+ */
+export async function seedRun(
+	s: Scratch,
+	shape: SeedShape,
+	label: string,
+	rounds = 0
+): Promise<ILockRun> {
+	let r: ILockRun;
+	if (shape === 'P3') {
+		r = await lockRun(s, 'plain', { rounds });
+		await adoptBoth(r);
+	} else {
+		const first =
+			shape === 'P4' ? await lockRun(s, 'asset') : (await splicedAssetRun(s)).r;
+		await adoptBoth(first);
+		r = (await convertAgain(first, ' ' + label)).r2;
+		await adoptBoth(r);
+	}
+	for (const i of [0, 1] as const) {
+		expect(
+			currentTypeOf(r, i),
+			label + ': side ' + i + "'s current type is an asset record"
+		).to.equal('asset');
+		expect(
+			[recordsOf(r, i).at(-1)!.stateNumber, committedHeightOf(r, i)],
+			label +
+				': side ' +
+				i +
+				"'s record and committed state are the seed, N = " +
+				(shape === 'P3' ? rounds : 0)
+		).to.deep.equal([
+			String(shape === 'P3' ? rounds : 0),
+			String(shape === 'P3' ? rounds : 0)
+		]);
+	}
+	return r;
+}
+
+/** Side i's receipt of `child` (asserted present). */
+export function childReceiptOf(
+	r: Pick<IExitPair, 'p'>,
+	i: 0 | 1,
+	child: Pick<IEraChild, 'txid'>
+): IAssetSpliceExitProofs {
+	const receipt = spliceReceiptsOf(r, i).find(
+		(e): boolean => e.candidate.fundingTxid === child.txid
+	);
+	expect(receipt, 'side ' + i + "'s receipt of " + child.txid).to.not.equal(
+		undefined
+	);
+	return receipt!;
+}
+
+/** The most fixtures an M5 case builds before it fails (each order has odds of one half). */
+export const ORDER_TRIES = 12;
+
+/**
+ * M5 (contract section 4, v1.1 item 8), the seed member `order` by
+ * outpoint: the sources are sorted by outpoint, and the record's funding
+ * txid and the child's change with every fixture, so it builds fresh P3
+ * records at N = 0, each with a seed splice funded, until one has the
+ * order (asserted within `ORDER_TRIES`). With the seed splice pending, a
+ * payment's rounds sign the record's funding and the child; after the
+ * adoption, the child alone.
+ */
+export async function firstRoundInOrder(
+	s: Scratch,
+	order: 'first' | 'second',
+	label: string
+): Promise<void> {
+	let found: { r: ILockRun; child: IAssetEraChild } | undefined;
+	for (let k = 0; k < ORDER_TRIES && !found; k++) {
+		const r = await seedRun(s, 'P3', label + ' ' + k);
+		const record = recordOutpoint(recordsOf(r, 0).at(-1)!);
+		const child = await fundAssetEraSplice(r, label + ' ' + k);
+		if (record.localeCompare(child.outpoint) > 0 === (order === 'second'))
+			found = { r, child };
+	}
+	expect(
+		found,
+		label +
+			': a fixture with the seed member ' +
+			order +
+			' within ' +
+			ORDER_TRIES +
+			' tries'
+	).to.not.equal(undefined);
+	const { r, child } = found!;
+	const record = recordOutpoint(recordsOf(r, 0).at(-1)!);
+	// The pair's update host asserts the members it is shown.
+	updateMembers(r.p, 2);
+	await expectPayment(r, r.G, label + ' while pending');
+	for (const i of [0, 1] as const)
+		expect(
+			roundMembersOf(r, i),
+			label +
+				': side ' +
+				i +
+				"'s rounds while the seed splice is pending sign both outputs, the seed member " +
+				order
+		).to.deep.equal([record, child.outpoint].sort());
+	updateMembers(r.p, 1);
+	await observeAssetChild(r, child);
+	for (const i of [0, 1] as const)
+		expect(
+			importedOf(r, i),
+			label + ': side ' + i + ' adopts the child'
+		).to.include(child.txid);
+	await expectPayment(r, r.K, label + ' after the adoption');
+	for (const i of [0, 1] as const)
+		expect(
+			roundMembersOf(r, i),
+			label +
+				': side ' +
+				i +
+				"'s rounds after the adoption sign the child alone"
+		).to.deep.equal([child.outpoint]);
+}
+
+/**
+ * M10 on `r` at its seed of N = `n` (contract v1.1 item 3, v1.2 item 3): a
+ * first splice at the seed adopts; a second splice at the seed over child
+ * 1 funds, its parent's HTLC signatures answered from child 1's frame at N
+ * >= 1 (none at 0, where none are checked); a payment while it is pending
+ * signs child 1 and candidate 2, both non-seed sources (v1.1 item 8); it
+ * locks and adopts; a payment signs child 2 alone.
+ */
+export async function secondSpliceAtSeed(
+	r: ILockRun,
+	n: number,
+	label: string
+): Promise<void> {
+	const first = await assetEraSplice(r, label + ' first');
+	const parentAnswers: (string | undefined)[][] = [[], []];
+	const record =
+		(i: 0 | 1): ExitAnswer =>
+		(exits: RecordSpliceExits): RecordSpliceExits => {
+			parentAnswers[i].push(
+				exits.parent.local.htlcSignatures,
+				exits.parent.remote.htlcSignatures
+			);
+			return exits;
+		};
+	const second = await fundAssetEraSplice(r, label + ' second', {
+		answers: [record(0), record(1)]
+	});
+	expect(
+		[first.state, second.state],
+		label + ': both splices bind the seed state, ' + n
+	).to.deep.equal([String(n), String(n)]);
+	expect(
+		second.tx.ins.some(
+			(input): boolean =>
+				Buffer.from(input.hash).reverse().toString('hex') +
+					':' +
+					input.index ===
+				first.outpoint
+		),
+		label + ": child 2 spends child 1's output"
+	).to.equal(true);
+	for (const i of [0, 1] as const)
+		expect(
+			parentAnswers[i].length > 0 &&
+				parentAnswers[i].every((x): boolean =>
+					n ? typeof x === 'string' && x.length > 0 : x === undefined
+				),
+			label +
+				': side ' +
+				i +
+				"'s host answers child 1's parent " +
+				(n
+					? "HTLC signatures from child 1's frame (v1.1 item 3)"
+					: 'no HTLC signatures at state 0')
+		).to.equal(true);
+	// The pair's update host asserts the members it is shown.
+	updateMembers(r.p, 2);
+	await expectPayment(r, r.G, label + ' while candidate 2 is pending');
+	for (const i of [0, 1] as const)
+		expect(
+			roundMembersOf(r, i),
+			label +
+				': side ' +
+				i +
+				"'s rounds while candidate 2 is pending sign child 1 and candidate 2, two non-seed sources"
+		).to.deep.equal([first.outpoint, second.outpoint].sort());
+	updateMembers(r.p, 1);
+	await observeAssetChild(r, second);
+	for (const i of [0, 1] as const)
+		expect(
+			importedOf(r, i),
+			label + ': side ' + i + ' adopts child 2'
+		).to.include(second.txid);
+	await expectPayment(r, r.K, label + ' after the second adoption');
+	for (const i of [0, 1] as const)
+		expect(
+			roundMembersOf(r, i),
+			label + ': side ' + i + "'s rounds sign child 2 alone"
+		).to.deep.equal([second.outpoint]);
+}
 
 export { PAIR_HEIGHT, settleLong };

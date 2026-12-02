@@ -20,6 +20,12 @@
  * `updateMembers(p, 2)`; and the pair's restart reconnects before
  * `restoreFinalOpeningBroadcasts`, so a splice_locked retransmitted across
  * a restart can be reported once as outside the stored final opening.
+ *
+ * #2151 Step 5c2b2 (contract v1.1 items 3 and 9): at a record's seed the
+ * host answers no HTLC signatures for a seed member's parent (decision 2),
+ * and keeps the lookup for a parent that is an in-era child, whose
+ * splice's frame carries them. A test may change the exit evidence a side
+ * answers (`ExitAnswer`).
  */
 import { createHash } from 'crypto';
 import { Transaction } from 'bitcoinjs-lib';
@@ -100,9 +106,15 @@ const roleOf = (ctx: IAssetSpliceContext, holder: Holder): 0 | 1 =>
 	(holder === 'local') === ctx.isInitiator ? 0 : 1;
 
 /**
- * The parent's HTLC signatures of `holder` at the secured state: record
- * 65537 of the state's commitment_signed wire for that member, or a
- * stand-in where the wire carries none.
+ * The parent's HTLC signatures of `holder` at the secured state.
+ * - A seed member, a member of the record's own state N that a conversion
+ *   created, matched by txid and output index: none (contract decision 2;
+ *   v1.1 item 9 and the recheck's RN-2).
+ * - Any other member of the state: record 65537 of the state's
+ *   commitment_signed wire for that member.
+ * - A parent that is no member of the state, an in-era child no round has
+ *   signed since its splice: a stand-in, which equals the record its
+ *   splice's frame carries (the candidate's own stand-in, v1.1 item 3).
  */
 function parentHtlcSignatures(
 	store: SqliteStorage,
@@ -110,10 +122,19 @@ function parentHtlcSignatures(
 	member: IAssetSpliceExitBranch,
 	holder: Holder,
 	fallback: string
-): string {
+): string | undefined {
 	const head = store.assetSpliceUpdateHead(id).committed;
 	const index =
-		head?.members.findIndex((b) => b.fundingTxid === member.fundingTxid) ?? -1;
+		head?.members.findIndex(
+			(b): boolean =>
+				b.fundingTxid === member.fundingTxid &&
+				b.outputIndex === member.outputIndex
+		) ?? -1;
+	if (
+		index >= 0 &&
+		head!.height === store.loadFinalChannelTypeRecords(id).at(-1)?.stateNumber
+	)
+		return undefined;
 	const wire =
 		index < 0
 			? undefined
@@ -133,12 +154,29 @@ function parentHtlcSignatures(
 /** A record splice host's calls, by name, in order. */
 export type RecordSpliceCalls = string[];
 
-/** The host of one side over `store`, splicing in from `coin`. */
+/** The exit evidence a record splice host answers in `verifySpliceExits`. */
+export type RecordSpliceExits = Record<
+	'parent' | 'candidate',
+	Record<Holder, IAssetSpliceExitEvidence>
+>;
+
+/**
+ * A change a test makes to the exit evidence one side's host answers
+ * (#2151 Step 5c2b2, M3): it gets the host's own answer and returns the
+ * answer sent to the engine.
+ */
+export type ExitAnswer = (exits: RecordSpliceExits) => RecordSpliceExits;
+
+/**
+ * The host of one side over `store`, splicing in from `coin`; `answer`
+ * changes its `verifySpliceExits` answer.
+ */
 export function recordSpliceHost(
 	store: SqliteStorage,
 	id: string,
 	coin: Transaction,
-	calls: RecordSpliceCalls = []
+	calls: RecordSpliceCalls = [],
+	answer?: ExitAnswer
 ): AssetSpliceHost {
 	let depth = 0;
 	const plan = (
@@ -219,12 +257,7 @@ export function recordSpliceHost(
 			...(htlcSignatures !== undefined && { htlcSignatures })
 		};
 	};
-	const evidence = (
-		ctx: IAssetSpliceContext
-	): Record<
-		'parent' | 'candidate',
-		Record<Holder, IAssetSpliceExitEvidence>
-	> => {
+	const evidence = (ctx: IAssetSpliceContext): RecordSpliceExits => {
 		const m = parentMember(store, id, ctx.oldOutpoint);
 		const of = (
 			candidate: boolean
@@ -350,7 +383,8 @@ export function recordSpliceHost(
 			Buffer.of(3 + (ctx.isInitiator ? 0 : 1)),
 		verifySpliceExits: async (
 			ctx: IAssetSpliceContext
-		): Promise<ReturnType<typeof evidence>> => evidence(ctx),
+		): Promise<RecordSpliceExits> =>
+			answer ? answer(evidence(ctx)) : evidence(ctx),
 		retainSpliceExits: async (
 			ctx: IAssetSpliceContext,
 			views: IAssetSpliceHostExitViews,
@@ -443,19 +477,21 @@ export function recordSpliceHost(
 
 /**
  * Install a record splice host on both sides of `p`, splicing in from a
- * coin of `label`; returns each side's call log. The pair keeps the host
- * across restarts.
+ * coin of `label`, side i's `verifySpliceExits` answer changed by
+ * `answers[i]` when given; returns each side's call log. The pair keeps
+ * the host across restarts.
  */
 export function installRecordSplice(
 	p: IConversionPair,
-	label: string
+	label: string,
+	answers: readonly [ExitAnswer?, ExitAnswer?] = []
 ): [RecordSpliceCalls, RecordSpliceCalls] {
 	const coin = spliceCoin(label);
 	const calls: [RecordSpliceCalls, RecordSpliceCalls] = [[], []];
 	for (const i of [0, 1] as const)
 		Object.assign(
 			p.dualFunding[i],
-			recordSpliceHost(p.stores[i], p.id, coin, calls[i])
+			recordSpliceHost(p.stores[i], p.id, coin, calls[i], answers[i])
 		);
 	return calls;
 }

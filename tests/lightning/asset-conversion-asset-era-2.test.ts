@@ -3,22 +3,28 @@
  * 9, 10, 13 and 18 and v1.2 items 2, 3 and 5: the seed refusal by current
  * type, and an era 0 asset splice's leftovers under a later asset record.
  *
+ * Flipped by #2151 Step 5c2b2 (section 1; v1.1 item 6, v1.2 item 1): the
+ * seed refusal is gone, so an asset record splices at its seed. The K3
+ * cases each build their own fixtures (v1.1 item 6, NIT-11).
  * - K3 (a): an asset record at its seed (no update round since its
- *   conversion), on the P3 and P4 shapes: our start on either side is
- *   refused with the seed text before any host call, and the peer's STFU
- *   is consumed and refused with the seed text, reported locally, with no
- *   frame sent and no begin recorded (v1.1 item 10).
- * - K3 (b): the committed window (v1.1 item 13, v1.2 item 3): while round
+ *   conversion), on the P3 shape from side 0 and on the P4 shape from side
+ *   1 (so each side starts once and takes the peer's STFU once): the
+ *   splice goes and binds the seed state; a second start at the seed from
+ *   the other side while it is pending is refused as busy; no refusal at
+ *   the seed carries the removed seed text (v1.1 item 12, NIT-8).
+ * - K3 (b): the committed window (v1.1 item 13 of 5c2b1): while round
  *   N + 1 is secured on our side and its revocation not yet received, our
- *   start still gets the seed text; once the round completes the splice
- *   goes, on both shapes.
- * - K3 (c): a record at N = 9 splices after one round, at state 10 (v1.2
- *   item 3: the numbers compare as numbers).
+ *   start gets "An asset commitment update is still in progress"; once
+ *   the round completes the splice goes and binds N + 1, on both shapes.
+ * - K3 (c): a P3 record at N = 9 splices at its seed, at state 9.
  * - K3 (d): the direct pins (v1.1 item 9 as v1.2 item 2 rewrites it), on
  *   an asset opening that spliced in era 0 (P5): the signature round's
  *   constructor and `retainAssetSpliceExitProofs` refuse a plain record
- *   with 2a's text (expected green, as our start does) and an asset record
- *   at its seed with the seed text.
+ *   with 2a's text (expected green, as our start does); on the asset
+ *   record at its seed of 0 they refuse era 0's receipt, whose parent is
+ *   no member of the seed state, with "Asset splice parent differs from
+ *   signed predecessor" (5c2b2 v1.1 item 10 as v1.2 items 1 and 2 read
+ *   it).
  * - K4 (P5): after the asset record's adoption in the same process, the
  *   coordinator holds no era 0 entry and an observation of era 0's child
  *   writes nothing (v1.1 item 18); after a round, era 0's assembled begin
@@ -38,7 +44,7 @@ import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { MessageType } from './helpers/conversion-funding';
-import { STUB_COIN, stfu } from './helpers/conversion-managers';
+import { STUB_COIN } from './helpers/conversion-managers';
 import {
 	addAssetHtlc,
 	adoptBoth,
@@ -51,6 +57,7 @@ import {
 	fundAssetEraSplice,
 	LOCK_5C1_TEXTS,
 	LOCK_5C2B1_TEXTS,
+	LOCK_5C2B2_TEXTS,
 	lockRun,
 	outcome,
 	recordsOf,
@@ -65,74 +72,28 @@ import { retainAssetSpliceExitProofs } from '../../src/lightning/storage/asset-s
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import type { IAssetSpliceAnchor } from '../../src/lightning/channel/asset-splice-lock';
 
-const SEED = 'throws: ' + LOCK_5C2B1_TEXTS.seed;
 const TWO_A = 'throws: ' + LOCK_5C1_TEXTS.splice;
-
-/** One asset fee round from the opener (asserted): the state moves by one. */
-async function assetFeeRound(r: ILockRun, feerate: number): Promise<void> {
-	const before = committedHeightOf(r, 0);
-	let refused: string | undefined;
-	try {
-		await r.p.managers[r.p.opener].startAssetSpliceUpdate(r.p.channelId, [
-			{ kind: 'fee', feeratePerKw: feerate }
-		] as never);
-	} catch (e) {
-		refused = e instanceof Error ? e.message : String(e);
-	}
-	await settleLong(r.p);
-	expect(
-		refused,
-		'side ' + r.p.opener + ', the opener, updates the fee'
-	).to.equal(undefined);
-	for (const i of [0, 1] as const)
-		expect(
-			committedHeightOf(r, i),
-			'side ' + i + "'s state moves by one round"
-		).to.equal(String(BigInt(before) + 1n));
-}
-
+const PREDECESSOR = 'throws: ' + LOCK_5C2B2_TEXTS.predecessor;
 /**
- * Section 1 at the seed on side i of `r`: our start is refused with the
- * seed text before any host call; the peer's STFU is consumed, refused
- * with the seed text and reported locally, with no frame sent back and no
- * begin recorded (v1.1 item 10).
+ * The 5c2b1 seed refusal's text, which #2151 Step 5c2b2 removes (section 1;
+ * v1.1 item 12, NIT-8): the one place a test names it, to pin that no
+ * refusal at a seed carries it.
  */
-async function expectSeedRefusals(r: ILockRun, label: string): Promise<void> {
-	for (const i of [0, 1] as const) {
-		const { out, calls } = await startAssetEraSplice(r, label + ' start ' + i, {
-			from: i
-		});
-		expect(out, label + ': side ' + i + "'s start at the seed").to.equal(SEED);
-		expect(
-			calls,
-			label + ': no host is asked anything for side ' + i + "'s start"
-		).to.deep.equal([[], []]);
-	}
-	const begins = (i: 0 | 1): number =>
-		r.p.stores[i]
-			.readAssetSpliceJournal<{ kind: string }>(r.p.id)
-			.records.filter((x) => x.kind === 'peer-splice').length;
-	const before = [begins(0), begins(1)];
-	const sent = r.p.link.sent.length;
-	const errors = r.p.errors[1].length;
-	r.p.link.inject(0, MessageType.STFU, stfu(r.p.channelId, true));
-	await settleLong(r.p);
-	expect(
-		r.p.errors[1].slice(errors),
-		label +
-			": side 1 reports the peer's STFU refused with the seed text, locally"
-	).to.deep.equal([LOCK_5C2B1_TEXTS.seed]);
-	expect(
-		r.p.link.sent
-			.slice(sent)
-			.filter((m) => m.from === 1)
-			.map((m) => m.name),
-		label + ": side 1 sends nothing for the peer's STFU"
-	).to.deep.equal([]);
-	expect(
-		[begins(0), begins(1)],
-		label + ': neither side records a begin'
-	).to.deep.equal(before);
+const REMOVED_SEED_TEXT =
+	'Asset splice of a converted channel needs an update round since its conversion';
+
+/** The P3 or P4 asset record at its seed, adopted. */
+async function seedShape(
+	s: Scratch,
+	kind: 'P3' | 'P4',
+	label: string
+): Promise<ILockRun> {
+	const r = await lockRun(s, kind === 'P3' ? 'plain' : 'asset');
+	await adoptBoth(r);
+	if (kind === 'P3') return r;
+	const { r2 } = await convertAgain(r, ' ' + label);
+	await adoptBoth(r2);
+	return r2;
 }
 
 /** The signature round's constructor arguments captured per store from era 0's splice. */
@@ -245,26 +206,16 @@ describe('Asset splices on a converted channel 2 (#2151 Step 5c2b1, sections 1 a
 		STUB_COIN.salt = '';
 	});
 
-	/** The P3 and P4 asset records at their seed, built once by the first case that asks. */
-	let shapes: Promise<[string, ILockRun][]> | undefined;
-	const seeded = (): Promise<[string, ILockRun][]> =>
-		(shapes ??= (async (): Promise<[string, ILockRun][]> => {
-			const p3 = await lockRun(s, 'plain');
-			await adoptBoth(p3);
-			const p4 = await lockRun(s, 'asset');
-			await adoptBoth(p4);
-			const { r2 } = await convertAgain(p4, ' K3 P4');
-			await adoptBoth(r2);
-			return [
-				['P3', p3],
-				['P4', r2]
-			];
-		})());
 	let p5: Promise<IP5> | undefined;
 	const sharedP5 = (): Promise<IP5> => (p5 ??= buildP5(s));
 
-	it("K3 (a). an asset record at its seed, on P3 and P4: our start on either side is refused with the seed text before any host call, and the peer's STFU is consumed and refused with the seed text, reported locally with no frame sent and no begin recorded (section 1, v1.1 item 10)", async () => {
-		for (const [label, r] of await seeded()) {
+	it('K3 (a), flipped by 5c2b2. an asset record at its seed splices, on P3 from side 0 and on P4 from side 1: the splice goes and binds the seed state; a second start at the seed from the other side is refused as busy; no refusal at the seed carries the removed seed text (v1.1 items 6 and 12)', async (): Promise<void> => {
+		for (const [label, from] of [
+			['P3', 0],
+			['P4', 1]
+		] as const) {
+			const r = await seedShape(s, label, 'K3 (a) ' + label);
+			const n = recordsOf(r, 0).at(-1)!.stateNumber;
 			for (const i of [0, 1] as const) {
 				expect(
 					currentTypeOf(r, i),
@@ -273,19 +224,48 @@ describe('Asset splices on a converted channel 2 (#2151 Step 5c2b1, sections 1 a
 				expect(
 					committedHeightOf(r, i),
 					label + ': side ' + i + ' is at the seed'
-				).to.equal(recordsOf(r, i).at(-1)!.stateNumber);
+				).to.equal(n);
 			}
-			await expectSeedRefusals(r, 'K3 (a) ' + label);
+			const marks = [r.p.errors[0].length, r.p.errors[1].length];
+			const child = await fundAssetEraSplice(r, 'K3 (a) ' + label, { from });
+			expect(
+				child.state,
+				label + ': side ' + from + "'s splice binds the seed state"
+			).to.equal(n);
+			const other = (1 - from) as 0 | 1;
+			const second = await startAssetEraSplice(
+				r,
+				'K3 (a) ' + label + ' second',
+				{ from: other }
+			);
+			expect(
+				second.out,
+				label +
+					': side ' +
+					other +
+					"'s second start at the seed while the splice is pending"
+			).to.equal('throws: ' + LOCK_5C2B1_TEXTS.idle);
+			const refusals = [
+				second.out,
+				...r.p.errors[0].slice(marks[0]),
+				...r.p.errors[1].slice(marks[1])
+			];
+			expect(
+				refusals.filter((x): boolean => x.includes(REMOVED_SEED_TEXT)),
+				label +
+					': no refusal at the seed, started or reported on either side, carries the removed seed text (NIT-8)'
+			).to.deep.equal([]);
 		}
 	});
 
-	it("K3 (b). the committed window (v1.1 item 13): while round N + 1 is secured on side 0 and the peer's revocation is held, side 0's start still gets the seed text; once the round completes the splice goes, on P3 and P4", async () => {
-		for (const [label, r] of await seeded()) {
+	it("K3 (b), flipped by 5c2b2. the committed window (v1.1 item 13 of 5c2b1): while round N + 1 is secured on side 0 and the peer's revocation is held, side 0's start gets the update in progress text; once the round completes the splice goes and binds N + 1, on P3 and P4", async (): Promise<void> => {
+		for (const label of ['P3', 'P4'] as const) {
+			const r = await seedShape(s, label, 'K3 (b) ' + label);
 			const n = recordsOf(r, 0).at(-1)!.stateNumber;
 			const held = (m: { from: number; type: number }): boolean =>
 				m.from === 1 && m.type === MessageType.REVOKE_AND_ACK;
 			r.p.link.hold(held);
-			const htlc = await addAssetHtlc(r, 0, 'K3 (b) ' + label);
+			await addAssetHtlc(r, 0, 'K3 (b) ' + label);
 			const head = assetSpliceUpdateHead(r.p.stores[0], r.p.id);
 			expect(
 				{
@@ -311,35 +291,27 @@ describe('Asset splices on a converted channel 2 (#2151 Step 5c2b1, sections 1 a
 			const { out } = await startAssetEraSplice(r, 'K3 (b) window ' + label);
 			expect(
 				out,
-				label + ": side 0's start in the window gets the seed text"
-			).to.equal(SEED);
+				label +
+					": side 0's start in the window gets the update in progress text"
+			).to.equal('throws: ' + LOCK_5C2B1_TEXTS.inProgress);
 			r.p.link.clearRules();
 			r.p.link.release();
 			await settleLong(r.p);
-			let fulfil: string | undefined;
-			try {
-				await r.p.managers[1].startAssetSpliceUpdate(r.p.channelId, [
-					{
-						kind: 'fulfill',
-						offeredBy: 'peer',
-						id: htlc.id,
-						preimage: htlc.preimage
-					}
-				] as never);
-			} catch (e) {
-				fulfil = e instanceof Error ? e.message : String(e);
-			}
-			await settleLong(r.p);
-			expect(fulfil, label + ': side 1 fulfils the HTLC').to.equal(undefined);
+			const next = String(BigInt(n) + 1n);
+			for (const i of [0, 1] as const)
+				expect(
+					committedHeightOf(r, i),
+					label + ': side ' + i + ' completes round N + 1'
+				).to.equal(next);
 			const child = await fundAssetEraSplice(r, 'K3 (b) ' + label);
 			expect(
-				BigInt(child.state) > BigInt(n),
-				label + ": side 0's splice binds a state past the record's N"
-			).to.equal(true);
+				child.state,
+				label + ": side 0's splice binds N + 1, the HTLC pending"
+			).to.equal(next);
 		}
 	});
 
-	it('K3 (c). a P3 record at N = 9 splices after one round, at state 10 (v1.2 item 3)', async () => {
+	it('K3 (c), flipped by 5c2b2. a P3 record at N = 9 splices at its seed, at state 9', async (): Promise<void> => {
 		const r = await lockRun(s, 'plain', { rounds: 9 });
 		await adoptBoth(r);
 		for (const i of [0, 1] as const)
@@ -347,14 +319,13 @@ describe('Asset splices on a converted channel 2 (#2151 Step 5c2b1, sections 1 a
 				recordsOf(r, i).at(-1)!.stateNumber,
 				'side ' + i + "'s record is at N = 9"
 			).to.equal('9');
-		const { out } = await startAssetEraSplice(r, 'K3 (c) at the seed');
-		expect(out, "side 0's start at the seed of N = 9").to.equal(SEED);
-		await assetFeeRound(r, 1100);
 		const child = await fundAssetEraSplice(r, 'K3 (c)');
-		expect(child.state, "side 0's splice binds state 10").to.equal('10');
+		expect(child.state, "side 0's splice at the seed binds state 9").to.equal(
+			'9'
+		);
 	});
 
-	it("K3 (d). the direct pins on P5 (v1.1 item 9, v1.2 item 2): on the plain record, our start, the signature round's constructor and retainAssetSpliceExitProofs keep 2a's text (expected green); on the asset record at its seed, the constructor and retainAssetSpliceExitProofs give the seed text", async () => {
+	it("K3 (d), flipped by 5c2b2. the direct pins on P5 (v1.1 item 9, v1.2 item 2): on the plain record, our start, the signature round's constructor and retainAssetSpliceExitProofs keep 2a's text (expected green); on the asset record at its seed of 0, the constructor and retainAssetSpliceExitProofs refuse era 0's receipt as no member of the seed state (5c2b2 v1.2 item 1)", async (): Promise<void> => {
 		const { plain, direct } = await sharedP5();
 		for (const i of [0, 1] as const)
 			expect(
@@ -364,8 +335,10 @@ describe('Asset splices on a converted channel 2 (#2151 Step 5c2b1, sections 1 a
 		for (const i of [0, 1] as const)
 			expect(
 				direct(i),
-				'side ' + i + "'s refusals on the asset record at its seed (record 2)"
-			).to.deep.equal({ round: SEED, retain: SEED });
+				'side ' +
+					i +
+					"'s refusals of era 0's receipt on the asset record at its seed of 0 (record 2)"
+			).to.deep.equal({ round: PREDECESSOR, retain: PREDECESSOR });
 	});
 
 	it("NOTE-3 (P3 then plain), diff review. on a plain record over a plain opening, the signature round's constructor and retainAssetSpliceExitProofs keep 2a's text (v1.2 item 2)", async () => {
