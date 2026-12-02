@@ -45,12 +45,14 @@ import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import {
+	ASSET_CONVERSION_CANCEL_TEXTS,
 	ASSET_CONVERSION_FUNDING_TEXTS,
 	AssetConversionTransport,
 	completeAssetConversionHost,
 	type IConversionRevertRefusal,
 	type IReleasedConversionExit
 } from './asset-conversion-transport';
+import type { IConversionCancelResult } from './asset-opening-provider';
 import {
 	CONVERSION_LOCK_TEXTS,
 	ConversionLockCoordinator,
@@ -1718,6 +1720,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				unwatchInputs: (id, candidate): void =>
 					conversionChainOf(this)?.unwatch(id, candidate),
+				// #2151 Step 6c1 (section 3, v1.1 items 4, 6 and 11): the cancel's
+				// check 6 and 6b, the void of our candidate's queued broadcasts,
+				// and the node's chain port for the added inputs' prevouts.
+				revertRefusal: (id): IConversionRevertRefusal | undefined =>
+					this.revertRefusal(id),
+				conflictHeld: (id, digest): boolean =>
+					!!this.conversionConflict?.held(id, digest),
+				voidBroadcast: (txids): void => {
+					this.emit('broadcast:void', txids);
+				},
+				chain: (): ReturnType<typeof conversionChainOf> =>
+					conversionChainOf(this),
 				conflict: {
 					established: (id, peer): void =>
 						this.conversionConflict?.established(id, peer),
@@ -2086,6 +2100,28 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				? 'closing'
 				: 'other';
 		return { kind, text };
+	}
+
+	/**
+	 * Cancel the channel's released conversion (#2151 Step 6c1, section 3):
+	 * the host signs this side's own double-spend of its reserved input,
+	 * which is checked, recorded, then broadcast. Both sides revert once it
+	 * is 6 blocks deep. A repeat answers the recorded cancel, `repeated`,
+	 * and broadcasts it again; the host is never asked twice for one
+	 * record. Without `feeratePerKw` the conversion feerate estimate is the
+	 * target. A refusal throws its text (`ASSET_CONVERSION_CANCEL_TEXTS`).
+	 */
+	async cancelConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<Omit<IConversionCancelResult, 'broadcastOk' | 'broadcastError'>> {
+		const conversion = this.assetConversion;
+		if (!conversion) throw new Error(ASSET_CONVERSION_CANCEL_TEXTS.notOffered);
+		return conversion.cancel(
+			Buffer.isBuffer(channelId) ? channelId.toString('hex') : '',
+			options.feeratePerKw,
+			'operator'
+		);
 	}
 
 	/**

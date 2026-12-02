@@ -84,10 +84,12 @@ import {
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ConversionLockCoordinator } from './asset-conversion-lock';
 import type {
+	IConversionChain,
 	IConversionConflictHooks,
 	IConversionConflictView,
 	IConversionInputWatch
 } from './asset-conversion-conflict';
+import { SPLICE_CONFLICT_DEPTH } from '../chain/chain-watcher';
 import {
 	decodeChannelReestablishMessage,
 	encodeChannelReestablishMessage
@@ -95,6 +97,7 @@ import {
 import {
 	conversionFundingFacts,
 	CONVERSION_REVERT_TEXTS,
+	type IConversionCancelled,
 	type IFinalConversionFunding,
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
@@ -121,10 +124,13 @@ import type {
 	AssetOpenPair,
 	IAssetConversionBitcoin,
 	IAssetConversionContext,
+	IAssetConversionCancel,
+	IAssetConversionCancelSigned,
 	IAssetConversionFunding,
 	IAssetConversionHost,
 	IAssetConversionPlan,
-	IAssetConversionRevert
+	IAssetConversionRevert,
+	IConversionCancelResult
 } from './asset-opening-provider';
 import {
 	CONVERSION_SIGNING_TEXTS,
@@ -241,6 +247,126 @@ export type ConversionRevertKind =
 export interface IConversionRevertRefusal {
 	kind: ConversionRevertKind;
 	text: string;
+}
+/**
+ * The cancel's refusals, each an Error's message, and its reports (#2151
+ * Step 6c1, section 9 and v1.1 item 11). The four that end in ': ' take
+ * a suffix: the error, the host's message or the invalid answer's reason.
+ */
+export const ASSET_CONVERSION_CANCEL_TEXTS = {
+	notOffered: 'Asset conversion is not offered by this node',
+	noReleased: 'This channel has no released asset conversion to cancel',
+	/** 6a's `CONVERSION_REVERT_TEXTS.typeReverted`. */
+	reverted: CONVERSION_REVERT_TEXTS.typeReverted,
+	unreadable: F.unreadable,
+	noInput:
+		'This side added no input to the conversion, so only the peer can cancel it',
+	lockOnDisk: 'Asset conversion cannot be cancelled once its lock is on disk',
+	exitRequested:
+		'Asset conversion cannot be cancelled once an exit is requested',
+	closeStarted: 'Asset conversion cannot be cancelled once a close started',
+	inBlock: 'Asset conversion cannot be cancelled: its candidate is in a block',
+	closedChannel: 'Asset conversion cannot be cancelled on a closed channel',
+	conflicted:
+		'Asset conversion is already conflicted; it reverts once the peer agrees',
+	noChain: 'Asset conversion cannot be cancelled without a chain backend',
+	noFeerate: 'Asset conversion requires a feerate estimate',
+	hostFailed: 'Asset conversion host could not sign the cancel: ',
+	invalid: 'Asset conversion host returned an invalid cancel: ',
+	/** The reports, as `node:error CHANNEL_ERROR`. */
+	cancelled:
+		'Asset conversion cancelled; the channel reverts once the cancel is 6 blocks deep',
+	timeoutCancel:
+		'Asset conversion funding is unanswered and not on chain; cancelling it',
+	cancelLost: 'Asset conversion cancel lost: its candidate is in a block',
+	lookupFailed: 'Asset conversion candidate lookup failed: '
+} as const;
+const C = ASSET_CONVERSION_CANCEL_TEXTS;
+/** Why the host's cancel is invalid (section 3 step 4, v1.1 items 8 and 20). */
+const CANCEL_REASONS = {
+	prevouts: 'its prevouts do not match its inputs',
+	none: "it spends none of this side's reserved inputs",
+	shared: 'it spends the shared input or a peer input',
+	another: 'it spends another reserved input',
+	twice: 'it spends an input twice or an output of the candidate',
+	witness: 'a witness does not verify',
+	final: 'it is not final',
+	feerate: "its feerate is not above the candidate's",
+	weight: 'its weight is not standard',
+	/** A fetch that throws, after `hostFailed` (v1.2 item 4). */
+	fetchFailed: 'its prevouts could not be fetched: ',
+	/** The host call's 15 s bound (v1.3 item 1). */
+	timedOut: 'timed out'
+} as const;
+const CR = CANCEL_REASONS;
+/**
+ * The timeout's own refusals (v1.1 items 2 and 7): logged, never
+ * reported, and never an operator's answer (v1.2 item 2).
+ */
+const TIMEOUT_FUNDED = 'Asset conversion candidate is funded';
+const TIMEOUT_REFUSED =
+	'Asset conversion host refused the timeout cancel in this process';
+/** The manager's cancel: section 4's result without the node's broadcast fields (v1.1 item 17). */
+export type IConversionCancelRecord = Omit<
+	IConversionCancelResult,
+	'broadcastOk' | 'broadcastError'
+>;
+/** A cancel's end: its result, or its refusal's text. */
+type CancelOutcome =
+	| { ok: true; result: IConversionCancelRecord; recorded: boolean }
+	| { ok: false; error: string };
+/** The host's answer fails a check of section 3 step 4: its reason. */
+class InvalidCancel extends Error {}
+/** A fetch of an added input's prevout threw (v1.2 item 4): not the host's refusal. */
+class CancelFetchFailed extends Error {}
+/** `<txid>:<vout>`, the txid in display order. */
+const outpointOf = (input: { hash: Buffer; index: number }): string =>
+	Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index;
+const sumOf = (values: readonly bigint[]): bigint =>
+	values.reduce((a, v): bigint => a + v, 0n);
+const outputsOf = (tx: Transaction): bigint =>
+	sumOf(tx.outs.map((o): bigint => BigInt(o.value)));
+/**
+ * Section 3 step 2's request, built afresh from the release at each use:
+ * the candidate with no witnesses, this side's reserved inputs with their
+ * outpoints (txid in display order), scripts and values, and the
+ * candidate's whole fee.
+ */
+function cancelRequest(
+	f: IFinalConversionFunding
+): Pick<IAssetConversionCancel, 'unsigned' | 'inputs' | 'candidateFeeSats'> {
+	const unsigned = Transaction.fromHex(f.unsigned);
+	const values = f.values.map((v): bigint => BigInt(v));
+	return {
+		unsigned,
+		inputs: f.localInputs.map(
+			(i): IAssetConversionCancel['inputs'][number] => ({
+				inputIndex: i,
+				txid: Buffer.from(unsigned.ins[i].hash).reverse().toString('hex'),
+				vout: unsigned.ins[i].index,
+				script: Buffer.from(f.scripts[i], 'hex'),
+				value: values[i]
+			})
+		),
+		candidateFeeSats: sumOf(values) - outputsOf(unsigned)
+	};
+}
+/** A revert refusal in the cancel's words (section 3 check 6, v1.1 item 6). */
+function cancelRefusal(r: IConversionRevertRefusal): string {
+	switch (r.kind) {
+		case 'lock':
+			return C.lockOnDisk;
+		case 'exit':
+			return C.exitRequested;
+		case 'closing':
+			return C.closeStarted;
+		case 'inBlock':
+			return C.inBlock;
+		case 'closed':
+			return C.closedChannel;
+		default:
+			return C.unreadable + r.text;
+	}
 }
 /** The side's own funding step: the unspent schedule's 12 s, the host bound and the phase bound (section 5.1a). */
 const FUNDING_STEP_MS = 42_000;
@@ -421,6 +547,8 @@ interface IReleased {
 	reestablished?: boolean;
 	/** The report of an entry whose scope did not read, which the conflict exchange answers with (#2151 Step 6b, section 3 check 3). */
 	unread?: string;
+	/** The host refused or threw for the timeout's cancel: the timeout does not ask again in this process (#2151 Step 6c1, v1.1 item 7). */
+	hostRefused?: boolean;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -629,6 +757,14 @@ export interface IAssetConversionDeps {
 	unwatchInputs?: (id: string, candidate: string) => void;
 	/** The conflict exchange (#2151 Step 6b, sections 2 and 7). */
 	conflict?: IConversionConflictHooks;
+	/** The revert hook's dry refusal with its kind: the cancel's check 6 (#2151 Step 6c1, v1.1 item 6). */
+	revertRefusal?: (id: string) => IConversionRevertRefusal | undefined;
+	/** A verdict is held for the digest, in memory or as its row: the cancel's check 6b (v1.1 item 11). */
+	conflictHeld?: (id: string, digest: string) => boolean;
+	/** The chain watcher forgets these txids' queued broadcasts (v1.1 item 4). */
+	voidBroadcast?: (txids: string[]) => void;
+	/** The node's chain port, read at each use (#2151 Step 6b, section 1). */
+	chain?: () => IConversionChain | undefined;
 }
 
 const message = (error: unknown): string =>
@@ -834,6 +970,8 @@ export class AssetConversionTransport {
 		string,
 		{ peer: string; warned: boolean; disconnected: boolean }
 	>();
+	/** Cancels in flight, by channel and digest (#2151 Step 6c1, v1.1 item 7). */
+	private readonly cancelling = new Map<string, Promise<CancelOutcome>>();
 
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime | undefined,
@@ -1746,6 +1884,481 @@ export class AssetConversionTransport {
 				.some((r): boolean => r.candidate === txid);
 		} catch {
 			return false;
+		}
+	}
+
+	// ---- The cancel (#2151 Step 6c1, sections 3 to 5) ----
+
+	/**
+	 * Cancel the channel's released conversion (section 3): the host signs
+	 * this side's own double-spend of its reserved input, which is checked,
+	 * recorded and broadcast. Both sides revert once it is 6 blocks deep
+	 * (6b's exchange). A repeat answers the recorded cancel and broadcasts
+	 * it again; it never asks the host. A refusal throws its text.
+	 */
+	async cancel(
+		id: string,
+		feeratePerKw: number | undefined,
+		cause: 'operator' | 'timeout'
+	): Promise<IConversionCancelRecord> {
+		const out = await this.cancelOutcome(id, feeratePerKw, cause);
+		if (!out.ok) throw new Error(out.error);
+		return out.result;
+	}
+
+	/**
+	 * One cancel per digest at a time (v1.1 item 7, v1.2 item 2): a caller
+	 * that finds one in flight awaits it, and takes its result only when it
+	 * recorded the row. Otherwise it runs its own steps with its own cause,
+	 * so an operator never receives a timeout's own refusal.
+	 */
+	private async cancelOutcome(
+		id: string,
+		feeratePerKw: number | undefined,
+		cause: 'operator' | 'timeout'
+	): Promise<CancelOutcome> {
+		for (;;) {
+			const key = this.cancelKey(id);
+			const flight = key === undefined ? undefined : this.cancelling.get(key);
+			if (!flight) break;
+			const settled = await flight;
+			if (settled.ok && settled.recorded)
+				return {
+					ok: true,
+					result: { ...settled.result, repeated: true },
+					recorded: false
+				};
+		}
+		const key = this.cancelKey(id);
+		const run = this.cancelSteps(id, feeratePerKw, cause).catch(
+			(error: unknown): CancelOutcome => ({ ok: false, error: message(error) })
+		);
+		if (key !== undefined) {
+			this.cancelling.set(key, run);
+			void run.then((): void => {
+				if (this.cancelling.get(key) === run) this.cancelling.delete(key);
+			});
+		}
+		return run;
+	}
+
+	/** The in-flight key: the channel and its released digest. Never throws. */
+	private cancelKey(id: string): string | undefined {
+		try {
+			const digest = this.releasedFor(id)?.digest;
+			return digest ? id + ':' + digest : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Section 3 step 1's checks 1.1 to 1.8 with 6b (v1.1 item 11), in order,
+	 * with nothing written: the first refusal, or the recorded cancel
+	 * (check 7, after checks 6 and 6b), or the entry to cancel.
+	 */
+	private cancelChecks(
+		id: string
+	):
+		| { refusal: string }
+		| { e: IReleased; recorded: IConversionCancelled }
+		| { e: IReleased; f: IFinalConversionFunding } {
+		if (!this.offered) return { refusal: C.notOffered };
+		let e: IReleased | undefined;
+		try {
+			e = this.releasedFor(id);
+		} catch (error) {
+			return { refusal: C.unreadable + message(error) };
+		}
+		if (!e)
+			return { refusal: this.anyReverted(id) ? C.reverted : C.noReleased };
+		const f = e.funding;
+		// An entry whose scope did not read carries its report, which is
+		// this text with the error.
+		if (!f) return { refusal: e.unread ?? C.unreadable };
+		if (!f.localInputs.length) return { refusal: C.noInput };
+		// A cancel our own revert would refuse would leave us quiet for
+		// good: this check is the cancel's safety bound.
+		const refusal = this.deps.revertRefusal?.(id);
+		if (refusal) return { refusal: cancelRefusal(refusal) };
+		if (this.deps.conflictHeld?.(id, e.digest))
+			return { refusal: C.conflicted };
+		const recorded = this.recordedCancel(id, e.digest);
+		if (recorded) return { e, recorded };
+		// With no port no verdict would ever come.
+		if (!this.deps.chain?.()) return { refusal: C.noChain };
+		return { e, f };
+	}
+
+	/** Section 3's steps: the checks, the request, the host, its answer's checks, then the checks again with the row and the broadcast in one turn. */
+	private async cancelSteps(
+		id: string,
+		feeratePerKw: number | undefined,
+		cause: 'operator' | 'timeout'
+	): Promise<CancelOutcome> {
+		const refuse = (error: string): CancelOutcome => ({ ok: false, error });
+		const timeout = cause === 'timeout';
+		let checked = this.cancelChecks(id);
+		if ('refusal' in checked) return refuse(checked.refusal);
+		if ('recorded' in checked)
+			return this.repeat(id, checked.e, checked.recorded);
+		// A funded candidate is on its way: the timeout never cancels it
+		// (v1.1 item 2). The operator may, on purpose.
+		if (timeout && checked.e.funded) return refuse(TIMEOUT_FUNDED);
+		if (timeout && checked.e.hostRefused) return refuse(TIMEOUT_REFUSED);
+		let feerate = feeratePerKw;
+		if (feerate === undefined) {
+			feerate = await this.feerateEstimate();
+			// The checks again after the await (v1.1 item 18).
+			checked = this.cancelChecks(id);
+			if ('refusal' in checked) return refuse(checked.refusal);
+			if ('recorded' in checked)
+				return this.repeat(id, checked.e, checked.recorded);
+			if (timeout && checked.e.funded) return refuse(TIMEOUT_FUNDED);
+		}
+		if (feerate === undefined || !Number.isFinite(feerate) || feerate <= 0)
+			return refuse(C.noFeerate);
+		const { e, f } = checked;
+		const target = Math.ceil(feerate);
+		const ctx = this.cancelContext(id, e, f, target, cause);
+		const host = this.host!;
+		const answer = await this.hostCall(
+			(): Promise<IAssetConversionCancelSigned> =>
+				host.signConversionCancel(ctx)
+		);
+		if (!answer.ok) {
+			if (timeout) e.hostRefused = true;
+			return refuse(C.hostFailed + (answer.error ?? CR.timedOut));
+		}
+		let tx: Transaction;
+		let fee: bigint;
+		try {
+			({ tx, fee } = await this.checkedCancel(e, f, target, answer.value));
+		} catch (error) {
+			if (error instanceof CancelFetchFailed)
+				return refuse(C.hostFailed + error.message);
+			if (!(error instanceof InvalidCancel)) return refuse(message(error));
+			if (timeout) e.hostRefused = true;
+			return refuse(C.invalid + error.message);
+		}
+		// Step 5, in one synchronous turn with the row, the void and the
+		// broadcast (v1.1 item 18): the checks again, the same digest, and
+		// the added inputs' reservations again, since the fetch awaited
+		// (v1.2 item 4). A cancel recorded meanwhile is the answer.
+		checked = this.cancelChecks(id);
+		if ('refusal' in checked) return refuse(checked.refusal);
+		if ('recorded' in checked)
+			return this.repeat(id, checked.e, checked.recorded);
+		if (checked.e.digest !== e.digest) return refuse(C.noReleased);
+		if (timeout && checked.e.funded) return refuse(TIMEOUT_FUNDED);
+		try {
+			this.checkAddedUnheld(f, tx);
+		} catch (error) {
+			if (!(error instanceof InvalidCancel)) return refuse(message(error));
+			if (timeout) e.hostRefused = true;
+			return refuse(C.invalid + error.message);
+		}
+		// The commit point: the row before any byte leaves (section 3 step 6).
+		try {
+			this.records!.recordConversionCancelled(id, e.digest, {
+				transaction: tx.toHex(),
+				cause,
+				fee: fee.toString()
+			});
+		} catch (error) {
+			return refuse(C.unreadable + message(error));
+		}
+		// The watcher drops any queued copy of our candidate (v1.1 item 4).
+		this.contained(id, (): void => this.deps.voidBroadcast?.([e.candidate]));
+		this.contained(id, (): void => this.deps.broadcast?.(tx.toBuffer()));
+		this.contained(id, (): void =>
+			this.deps.report(id, timeout ? C.timeoutCancel : C.cancelled)
+		);
+		return {
+			ok: true,
+			result: this.cancelResult(id, e, f, tx, fee, false),
+			recorded: true
+		};
+	}
+
+	/** The local estimate in sat/kw under the host bound, or undefined. */
+	private async feerateEstimate(): Promise<number | undefined> {
+		const estimate = this.deps.feerateEstimate;
+		if (!estimate) return undefined;
+		const answer = await this.hostCall(estimate);
+		const value = answer.ok ? answer.value : undefined;
+		return typeof value === 'number' && Number.isFinite(value) && value > 0
+			? value
+			: undefined;
+	}
+
+	/** Member 15's context (section 3 step 2). */
+	private cancelContext(
+		id: string,
+		e: IReleased,
+		f: IFinalConversionFunding,
+		feeratePerKw: number,
+		cause: 'operator' | 'timeout'
+	): IAssetConversionCancel {
+		return {
+			channelId: id,
+			peer: e.peer,
+			attempt: Buffer.from(f.attempt, 'hex'),
+			direction: this.directionOf(id, e.digest),
+			finalDigest: e.digest,
+			candidateTxid: e.candidate,
+			...cancelRequest(f),
+			feeratePerKw,
+			cause
+		};
+	}
+
+	/** The conversion's direction, read as the restore reads it for the lock. */
+	private directionOf(id: string, digest: string): 'to-asset' | 'to-bitcoin' {
+		try {
+			return this.records?.finalConversion(id, digest)?.candidate.type ===
+				'asset'
+				? 'to-asset'
+				: 'to-bitcoin';
+		} catch {
+			return 'to-bitcoin';
+		}
+	}
+
+	/**
+	 * Section 3 step 4: the host's answer checked against the release and
+	 * the chain, in this order. It throws `InvalidCancel` with its reason,
+	 * or `CancelFetchFailed`; the cancel and its fee otherwise.
+	 */
+	private async checkedCancel(
+		e: IReleased,
+		f: IFinalConversionFunding,
+		feeratePerKw: number,
+		signed: IAssetConversionCancelSigned
+	): Promise<{ tx: Transaction; fee: bigint }> {
+		// A copy, so a host that keeps its object cannot change what is
+		// checked and recorded.
+		let tx: Transaction;
+		try {
+			tx = Transaction.fromBuffer(signed.transaction.toBuffer());
+		} catch {
+			throw new InvalidCancel(CR.prevouts);
+		}
+		const pv = signed.prevouts;
+		if (
+			!pv ||
+			!Array.isArray(pv.scripts) ||
+			!Array.isArray(pv.values) ||
+			pv.scripts.length !== tx.ins.length ||
+			pv.values.length !== tx.ins.length
+		)
+			throw new InvalidCancel(CR.prevouts);
+		let scripts: Buffer[];
+		let values: bigint[];
+		try {
+			scripts = pv.scripts.map((b): Buffer => Buffer.from(b));
+			values = pv.values.map((v): bigint => BigInt(v));
+		} catch {
+			throw new InvalidCancel(CR.prevouts);
+		}
+		// The engine's own copy of the request: the host may have changed
+		// the context it was handed.
+		const { unsigned, inputs, candidateFeeSats } = cancelRequest(f);
+		const candidate = new Set(unsigned.ins.map(outpointOf));
+		const mine = new Map(
+			inputs.map((i): [string, IAssetConversionCancel['inputs'][number]] => [
+				i.txid + ':' + i.vout,
+				i
+			])
+		);
+		const spends = tx.ins.map(outpointOf);
+		if (
+			new Set(spends).size !== spends.length ||
+			tx.ins.some(
+				(i): boolean =>
+					Buffer.from(i.hash).reverse().toString('hex') === e.candidate
+			)
+		)
+			throw new InvalidCancel(CR.twice);
+		spends.forEach((o, n): void => {
+			if (!candidate.has(o)) return;
+			const reserved = mine.get(o);
+			if (!reserved) throw new InvalidCancel(CR.shared);
+			// The release's own prevout, never the host's claim, is what a
+			// reserved input spends.
+			if (!scripts[n].equals(reserved.script) || values[n] !== reserved.value)
+				throw new InvalidCancel(CR.prevouts);
+		});
+		if (!spends.some((o): boolean => mine.has(o)))
+			throw new InvalidCancel(CR.none);
+		const added = spends.flatMap((o, n): number[] =>
+			candidate.has(o) ? [] : [n]
+		);
+		if (added.length) {
+			this.checkAddedUnheld(f, tx);
+			await this.checkAddedPrevouts(tx, added, scripts, values);
+		}
+		// Every prevout is known now, as a taproot sighash needs.
+		spends.forEach((o, n): void => {
+			if (!mine.has(o)) return;
+			if (validateFundingWitness(tx, n, tx.ins[n].witness, { scripts, values }))
+				throw new InvalidCancel(CR.witness);
+		});
+		if (tx.locktime !== 0 && tx.locktime > this.deps.height())
+			throw new InvalidCancel(CR.final);
+		if (
+			tx.version >= 2 &&
+			tx.ins.some(
+				(i): boolean =>
+					(i.sequence & 0x80000000) === 0 && (i.sequence & 0xffff) > 0
+			)
+		)
+			throw new InvalidCancel(CR.final);
+		const fee = sumOf(values) - outputsOf(tx);
+		const vsize = tx.virtualSize();
+		const weight = tx.weight();
+		const relay = candidateFeeSats + BigInt(vsize);
+		const target = BigInt(Math.ceil((feeratePerKw * weight) / 1000));
+		const floor = relay > target ? relay : target;
+		if (fee < floor)
+			throw new InvalidCancel('its fee is below ' + floor.toString() + ' sats');
+		// The candidate's feerate on its signed bytes when this side holds
+		// them, its unsigned ones otherwise (a higher rate, so a stricter
+		// check).
+		const held = e.role === 'taker' ? e.transaction : e.funded;
+		let candidateVsize = unsigned.virtualSize();
+		try {
+			if (held) candidateVsize = Transaction.fromBuffer(held).virtualSize();
+		} catch {
+			candidateVsize = unsigned.virtualSize();
+		}
+		if (fee * BigInt(candidateVsize) <= candidateFeeSats * BigInt(vsize))
+			throw new InvalidCancel(CR.feerate);
+		if (weight > MAX_STANDARD_TX_WEIGHT) throw new InvalidCancel(CR.weight);
+		return { tx, fee };
+	}
+
+	/**
+	 * No input the host added is held by another conversion or a splice
+	 * (v1.1 item 8). The strict read's own throw is the records' text.
+	 */
+	private checkAddedUnheld(f: IFinalConversionFunding, tx: Transaction): void {
+		const unsigned = Transaction.fromHex(f.unsigned);
+		const candidate = new Set(unsigned.ins.map(outpointOf));
+		const added = tx.ins
+			.map(outpointOf)
+			.filter((o): boolean => !candidate.has(o));
+		if (!added.length) return;
+		let held: Set<string>;
+		try {
+			held = this.deps.storage!.loadFinalSpliceWalletOutpoints();
+		} catch (error) {
+			throw new Error(C.unreadable + message(error));
+		}
+		if (added.some((o): boolean => held.has(o)))
+			throw new InvalidCancel(CR.another);
+	}
+
+	/** Each added input's prevout, fetched, equals the host's claim (v1.1 item 8, v1.2 item 4). */
+	private async checkAddedPrevouts(
+		tx: Transaction,
+		added: number[],
+		scripts: Buffer[],
+		values: bigint[]
+	): Promise<void> {
+		const chain = this.deps.chain?.();
+		if (!chain?.fetch) throw new InvalidCancel(CR.prevouts);
+		for (const n of added) {
+			const input = tx.ins[n];
+			let raw: Buffer | null;
+			try {
+				raw = await chain.fetch(
+					Buffer.from(input.hash).reverse().toString('hex')
+				);
+			} catch (error) {
+				throw new CancelFetchFailed(CR.fetchFailed + message(error));
+			}
+			let out: { script: Buffer; value: number } | undefined;
+			try {
+				out = raw ? Transaction.fromBuffer(raw).outs[input.index] : undefined;
+			} catch {
+				out = undefined;
+			}
+			if (
+				!out ||
+				!Buffer.from(out.script).equals(scripts[n]) ||
+				BigInt(out.value) !== values[n]
+			)
+				throw new InvalidCancel(CR.prevouts);
+		}
+	}
+
+	/** A recorded cancel again (check 7): broadcast, the stored fee answered, and the host not asked. */
+	private repeat(
+		id: string,
+		e: IReleased,
+		recorded: IConversionCancelled
+	): CancelOutcome {
+		const tx = Transaction.fromHex(recorded.transaction);
+		this.contained(id, (): void => this.deps.broadcast?.(tx.toBuffer()));
+		return {
+			ok: true,
+			result: this.cancelResult(
+				id,
+				e,
+				e.funding!,
+				tx,
+				BigInt(recorded.fee),
+				true
+			),
+			recorded: false
+		};
+	}
+
+	/** Section 4's result, without the node's broadcast fields. */
+	private cancelResult(
+		id: string,
+		e: IReleased,
+		f: IFinalConversionFunding,
+		tx: Transaction,
+		fee: bigint,
+		repeated: boolean
+	): IConversionCancelRecord {
+		const unsigned = Transaction.fromHex(f.unsigned);
+		const reserved = new Set(
+			f.localInputs.map((i): string => outpointOf(unsigned.ins[i]))
+		);
+		return {
+			cancelled: true,
+			repeated,
+			channelId: id,
+			candidateTxid: e.candidate,
+			cancelTxid: tx.getId(),
+			spends: tx.ins.map(outpointOf).filter((o): boolean => reserved.has(o)),
+			feeSats: Number(fee),
+			satsPerVbyte: Math.round((Number(fee) / tx.virtualSize()) * 10) / 10,
+			revertsAtDepth: SPLICE_CONFLICT_DEPTH
+		};
+	}
+
+	/** Whether the channel has a reverted conversion. Never throws. */
+	private anyReverted(id: string): boolean {
+		try {
+			return !!this.records?.revertedConversions(id).length;
+		} catch {
+			return false;
+		}
+	}
+
+	/** The digest's recorded cancel. Never throws: a scope that does not read is refused elsewhere. */
+	private recordedCancel(
+		id: string,
+		digest: string
+	): IConversionCancelled | undefined {
+		try {
+			return this.records?.conversionCancelled(id, digest);
+		} catch {
+			return undefined;
 		}
 	}
 

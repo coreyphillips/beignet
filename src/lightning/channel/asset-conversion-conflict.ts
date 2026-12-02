@@ -105,6 +105,12 @@ export interface IConversionChain {
 	): Promise<ConversionConflictCheck>;
 	/** The node's structured log, for what the exchange logs and does not report. */
 	log?(action: string, data: Record<string, unknown>): void;
+	/**
+	 * A raw transaction by txid (display order), or null: the prevouts of
+	 * the inputs a host adds to its cancel (#2151 Step 6c1, v1.1 item 8).
+	 * A throw is a transport failure. Without it, such a cancel is refused.
+	 */
+	fetch?(txid: string): Promise<Buffer | null>;
 }
 
 /** The handle `attachConversionChain` returns: the chain watcher's verdicts enter here. */
@@ -445,6 +451,21 @@ export class AssetConversionConflict {
 		this.unverdicted.delete(key);
 		for (const memoKey of [...this.memo.keys()])
 			if (memoKey.startsWith(id + ':')) this.memo.delete(memoKey);
+	}
+
+	/**
+	 * Whether a verdict is held for the digest (#2151 Step 6c1, v1.1 item
+	 * 11): in memory, or as its `conversion-conflict` row, read tolerantly.
+	 * A cancel then is futile: the revert waits only for the peer. Never
+	 * throws.
+	 */
+	held(id: string, digest: string): boolean {
+		if (this.exchanges.has(exchangeKey(id, digest))) return true;
+		try {
+			return !!this.deps.readers()?.conversionConflict(id, digest);
+		} catch {
+			return false;
+		}
 	}
 
 	/** Every timer stops, and nothing is sent or reverted from here on (v1.1 item 23). */
