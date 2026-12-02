@@ -1144,6 +1144,16 @@ async function handleChannel(): Promise<void> {
 					channelId: filteredArgs[2]
 				})
 			);
+		case 'conversion-cancel': {
+			// #2151 Step 6c1: without the flag the node's estimate is used.
+			const rate = parseFlag('--sats-per-vbyte');
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-cancel', {
+					channelId: filteredArgs[2],
+					...(rate !== undefined && { satsPerVbyte: Number(rate) })
+				})
+			);
+		}
 		case 'list':
 			return outputResult(await httpRequest('GET', '/channels'));
 		case 'get':
@@ -3662,6 +3672,11 @@ Channels:
                                          BEIGNET_MNEMONIC, waits for the
                                          broadcast, prints the commitment txid
   channel rebroadcast-close <id>         Rebroadcast recorded close tx
+  channel conversion-cancel <id> [--sats-per-vbyte N]
+                                         Cancel a released asset conversion by
+                                         double-spending this side's own input;
+                                         both sides go back to the channel's
+                                         old type once that is 6 blocks deep
   channel funding-quote <pubkey> [satsPerVbyte]
                                          Peer-aware max open preview: v1 or
                                          v2 decided like openChannel would

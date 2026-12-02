@@ -2018,6 +2018,12 @@ beignet channel forceclose <channelId> --offline [--network <network>] [--accept
 # then prints the commitment txid. Run it again on a channel already force
 # closed and it rebroadcasts the commitment.
 beignet channel rebroadcast-close <channelId>
+beignet channel conversion-cancel <channelId> [--sats-per-vbyte <n>]
+# Cancels the channel's released asset conversion: the host signs this
+# side's own double-spend of its reserved input, and both sides go back to
+# the channel's old type once it is 6 blocks deep. Without the flag the
+# node's conversion feerate estimate is used. A repeat answers the recorded
+# cancel (repeated: true) and broadcasts it again; it never signs another.
 beignet channel splice-in <channelId> <sats> <feeratePerkw>
 beignet channel splice-out <channelId> <sats> <feeratePerkw> [address]
 # [address] pays the spliced-out funds to an external address directly (one
@@ -2950,6 +2956,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/channel/close` | `{ channelId, acceptStaleStateRisk? }` | Coop close; the payout goes to the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/forceclose` | `{ channelId, acceptStaleStateRisk? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/rebroadcast-close` | `{ channelId }` | Rebroadcast the recorded close tx of a force-closed channel (or an unconfirmed mutual close); idempotent, always rebuilds from the latest state |
+| POST | `/channel/conversion-cancel` | `{ channelId, satsPerVbyte? }` | Cancel the channel's released asset conversion with this side's own double-spend of its reserved input; a repeat answers the recorded cancel (`repeated: true`). A refusal is 409 `CONVERSION_CANCEL_REFUSED` |
 | POST | `/channel/asset-splice` | `{ channelId, fundingFeeratePerkw, minimumDepth }` | Start a private regtest asset splice. Watch `splice:complete` for adoption |
 | POST | `/channel/splice-in` | `{ channelId, amountSats, feeratePerkw }` | Splice-in funds. A 2xx means the splice started; a refusal is a failure envelope (404 `CHANNEL_NOT_FOUND`, 409 `SPLICING_NOT_NEGOTIATED` / `FUNDING_PROVIDER_REQUIRED` / `SPLICE_REFUSED`, 503 `SPLICE_BUSY`, 400 `INVALID_PARAMS`) |
 | POST | `/channel/splice-out` | `{ channelId, amountSats, feeratePerkw, address? }` | Splice-out funds, optionally to an external address. Same refusal codes, plus 409 `INSUFFICIENT_BALANCE` |
