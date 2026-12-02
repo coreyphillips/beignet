@@ -330,7 +330,11 @@ export class AssetConversionConflict {
 			!releaseInputs(e.funding).includes(inputIndex)
 		)
 			return;
-		const next: IConversionConflict = { txid: conflictTxid, inputIndex, height };
+		const next: IConversionConflict = {
+			txid: conflictTxid,
+			inputIndex,
+			height
+		};
 		let x = this.exchangeOf(id, e);
 		if (!x) {
 			x = {
@@ -414,7 +418,8 @@ export class AssetConversionConflict {
 
 	/** The peer's connection went: a pending request ends with no backoff, so the reconnect asks at once. */
 	disconnected(peer: string): void {
-		for (const x of this.exchanges.values()) if (x.peer === peer) this.settle(x);
+		for (const x of this.exchanges.values())
+			if (x.peer === peer) this.settle(x);
 	}
 
 	/**
@@ -604,7 +609,9 @@ export class AssetConversionConflict {
 		if (e && !e.funding) return refuse(e.unreadable ?? '');
 		// 2. The released candidate, else the late answer (section 8).
 		if (!e || e.candidate !== candidate) {
-			if (this.deps.reverted(id).some((r): boolean => r.candidate === candidate))
+			if (
+				this.deps.reverted(id).some((r): boolean => r.candidate === candidate)
+			)
 				return agree();
 			return refuse(T.unknown);
 		}

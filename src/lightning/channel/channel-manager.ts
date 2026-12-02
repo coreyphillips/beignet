@@ -1712,7 +1712,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// the node's chain port, and the conflict exchange, built below.
 				watchInputs: (id, candidate, inputs): void => {
 					const chain = conversionChainOf(this);
-					if (chain) for (const input of inputs) chain.watch(id, candidate, input);
+					if (chain)
+						for (const input of inputs) chain.watch(id, candidate, input);
 				},
 				unwatchInputs: (id, candidate): void =>
 					conversionChainOf(this)?.unwatch(id, candidate),
