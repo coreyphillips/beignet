@@ -1201,6 +1201,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	>();
 	/** Contained exit switch failures reported, by channel and text, until a switch succeeds (#2151 Step 4c2, 1.4). */
 	private readonly exitSwitchReports = new Map<string, Set<string>>();
+	/**
+	 * Reverted candidates a report showed leaving the chain, by channel and
+	 * txid, until one shows them at a height again (#2151 Step 6a, v1.4 item
+	 * 3): until then a confirmed one counts as present.
+	 */
+	private readonly revertedLeft = new Set<string>();
 	private readonly finalPeerComplete = new WeakMap<
 		Channel,
 		{ tx: string; payload: Buffer; localSent: boolean }
@@ -12097,6 +12103,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		else seen.set(txid, { height, parentAtDepth });
 		if (seen.size) this.finalObservedFunding.set(id, seen);
 		else this.finalObservedFunding.delete(id);
+		// A reverted candidate leaves the chain, or is back at a height
+		// (#2151 Step 6a, v1.4 item 3).
+		if (
+			(height === undefined || height > 0) &&
+			this.revertedCandidate(id, txid)
+		) {
+			if (height === undefined) this.revertedLeft.add(id + ':' + txid);
+			else this.revertedLeft.delete(id + ':' + txid);
+		}
 		this.updateFinalDepth(id);
 		if (height !== undefined && height > 0) {
 			const current = (): boolean =>
@@ -12111,33 +12126,69 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			height !== undefined &&
 			(storage?.canUpdateFinalCommitments || storage?.canSpliceDualFundedAssets)
 		) {
+			const closed = this.finalObservedClose.get(id);
 			if (!released) {
-				this.switchFinalExit(id, storage);
+				// v1.1 item 11's state follows the released rule below (#2151
+				// Step 6a, v1.2 item 1 and v1.3 item 2): no switch while a
+				// confirmed close is set, and a throw contained.
+				if (!this.offeredRevertedCandidate(id)) {
+					this.switchFinalExit(id, storage);
+					return;
+				}
+				if (closed && ChannelManager.confirmedClose(closed)) return;
+				this.switchFinalExitContained(id, storage);
 				return;
 			}
 			// #2151 Step 4c2, 1.4: no switch while a confirmed close is set, nor
 			// on a candidate report in the mempool while any close is set; a
 			// throw is contained, so the chain watcher's later steps run.
-			const closed = this.finalObservedClose.get(id);
 			if (
 				closed &&
 				(ChannelManager.confirmedClose(closed) ||
 					(candidateReport && height <= 0))
 			)
 				return;
-			try {
-				if (this.switchFinalExit(id, storage))
-					this.exitSwitchReports.delete(id);
-			} catch (error) {
-				const text =
-					'Asset conversion exit switch failed: ' +
-					(error instanceof Error ? error.message : String(error));
-				const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
-				if (reported.has(text)) return;
-				reported.add(text);
-				this.exitSwitchReports.set(id, reported);
-				this.emitContained('error', Buffer.from(id, 'hex'), text);
-			}
+			this.switchFinalExitContained(id, storage);
+		}
+	}
+
+	/** `switchFinalExit` with a throw contained and reported once per text, until a switch succeeds (#2151 Step 4c2, 1.4). */
+	private switchFinalExitContained(id: string, storage: SqliteStorage): void {
+		try {
+			if (this.switchFinalExit(id, storage)) this.exitSwitchReports.delete(id);
+		} catch (error) {
+			const text =
+				'Asset conversion exit switch failed: ' +
+				(error instanceof Error ? error.message : String(error));
+			const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
+			if (reported.has(text)) return;
+			reported.add(text);
+			this.exitSwitchReports.set(id, reported);
+			this.emitContained('error', Buffer.from(id, 'hex'), text);
+		}
+	}
+
+	/**
+	 * The reverted candidate whose exit the store offers (#2151 Step 6a,
+	 * v1.1 item 11 and v1.2 item 1): one with its residual on disk, offered
+	 * only while our parent local height is still its N. The exits are read
+	 * only when a residual exists. Never throws.
+	 */
+	private offeredRevertedCandidate(id: string): string | undefined {
+		const confirmed = this.revertedConversions(id).filter(
+			(r): boolean => !!r.residual
+		);
+		if (!confirmed.length) return undefined;
+		try {
+			const offered = this.config
+				.finalOpening!.storage.loadFinalFundingExits(id)
+				.map((e): string =>
+					Buffer.from(e.fundingTxid).reverse().toString('hex')
+				);
+			return confirmed.find((r): boolean => offered.includes(r.candidate))
+				?.candidate;
+		} catch {
+			return undefined;
 		}
 	}
 
@@ -12160,10 +12211,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private observedFinalExit(id: string): Buffer | undefined {
 		const storage = this.config.finalOpening?.storage;
 		// From a conversion's release on, an observed candidate wins on either
-		// kind; else the parent, by the kind's rule (#2151 Step 4c2, 1.3).
+		// kind; else the parent, by the kind's rule (#2151 Step 4c2, 1.3). In
+		// v1.1 item 11's state a reverted candidate is taken the same way
+		// (#2151 Step 6a, v1.2 item 1), and with its residual on disk it
+		// counts as observed until a report shows it left the chain (v1.4
+		// item 3), so a restart's first report of the parent keeps it.
 		const released = this.releasedConversion(id);
-		const candidate = released?.candidate || undefined;
-		if (candidate && this.candidateObserved(id, candidate))
+		const reverted = released ? undefined : this.offeredRevertedCandidate(id);
+		const candidate = released?.candidate || reverted;
+		if (
+			candidate &&
+			(this.candidateObserved(id, candidate) ||
+				(!!reverted && !this.revertedLeft.has(id + ':' + reverted)))
+		)
 			return Buffer.from(candidate, 'hex').reverse();
 		// A plain channel of a wallet that also runs asset channels takes the plain branch.
 		if (

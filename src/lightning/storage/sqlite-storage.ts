@@ -6216,12 +6216,27 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * The exits of the channel's released, undropped, unadopted conversion
 	 * candidates, hex, from the tolerant read behind the row count: none
-	 * when the conversion scope does not read (#2151 Step 4c2).
+	 * when the conversion scope does not read (#2151 Step 4c2). Since #2151
+	 * Step 6a (v1.1 item 11, v1.2 item 1) also a reverted candidate's, in
+	 * one state only: its residual is on disk, so the parent's output is
+	 * spent, and our parent local height is still its N, so our commitment
+	 * there is unrevoked. Every caller then treats it as a released
+	 * candidate's: offered, chosen only by name, its bytes stored once
+	 * chosen. The offer is never filtered for an asset round's revocation
+	 * check (v1.3 item 1): while it is offered, `revocation()` refuses
+	 * before N's secret leaves.
 	 */
 	private releasedConversionExits(channelId: string): string[] {
-		return this.pendingFinalConversions(channelId, true)
+		const exits = this.pendingFinalConversions(channelId, true)
 			.filter((c) => c.released)
 			.map((c) => c.candidate.localCommitment);
+		for (const c of this.finalConversions(channelId, true))
+			if (
+				c.revertedConfirmed &&
+				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber))
+			)
+				exits.push(c.candidate.localCommitment);
+		return exits;
 	}
 
 	private availableFundingExits(
