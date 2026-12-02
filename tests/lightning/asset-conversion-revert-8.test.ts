@@ -50,6 +50,45 @@ function candidateCommitments(
 	) as [bitcoin.Transaction, bitcoin.Transaction];
 }
 
+/**
+ * Make side i's read behind our-commitment-revoked throw, and only that
+ * read: the plain parent's update status, or the asset parent's update
+ * journal, when `candidateOwnRevoked` asks. Returns the count of throws.
+ */
+function failRevocationRead(x: IExitPair, i: 0 | 1): () => number {
+	type Read = (...args: unknown[]) => unknown;
+	const store = x.p.stores[i] as unknown as Record<string, Read>;
+	const name =
+		x.kind === 'plain' ? 'loadFinalUpdateStatus' : 'readAssetSpliceJournal';
+	const original = store[name].bind(store);
+	let thrown = 0;
+	sinon.stub(store, name).callsFake((...args: unknown[]): unknown => {
+		if (String(new Error().stack).includes('candidateOwnRevoked')) {
+			thrown++;
+			throw new Error('revocation read failed');
+		}
+		return original(...args);
+	});
+	return (): number => thrown;
+}
+
+/** Side i's claim of its own candidate commitment is one output, after its delay. */
+function expectOwnClaim(
+	r: Awaited<ReturnType<typeof claimsOnCandidate>>,
+	commit: bitcoin.Transaction,
+	when: string
+): void {
+	expect(r.handled, when + ': the commitment is handled').to.deep.equal([
+		commit.getId()
+	]);
+	expect(r.claimed.length, when + ': our output is claimed').to.equal(1);
+	expect(r.values, when + ': among its value outputs').to.include(r.claimed[0]);
+	expect(
+		r.claims.every((c): boolean => c.delay > 0),
+		when + ': our own output, after its delay'
+	).to.equal(true);
+}
+
 describe('Asset conversion revert 8 (#2151 Step 6a, V6: claims on the reverted candidate)', function () {
 	this.timeout(150000);
 	const s = scratch('conversion-revert-8-');
@@ -162,6 +201,25 @@ describe('Asset conversion revert 8 (#2151 Step 6a, V6: claims on the reverted c
 						'no claim of a revoked commitment of ours'
 					).to.deep.equal([]);
 				});
+
+			it('C6. on a released channel, not reverted, our own candidate commitment is claimed when the read of its revocation fails: one output, after its delay (v1.5 item 1)', async () => {
+				const x = await releasedPair(s, kind);
+				const commits = candidateCommitments(x);
+				const thrown = failRevocationRead(x, x.G);
+				const r = await claimsOnCandidate(x, x.G, commits[x.G]);
+				expect(thrown(), 'the read failed').to.be.above(0);
+				expectOwnClaim(r, commits[x.G], 'released');
+			});
+
+			it("C7. in C2's state, reverted with no parent round, our own candidate commitment is claimed when the read of its revocation fails: one output, after its delay (v1.5 item 1)", async () => {
+				const x = await releasedPair(s, kind);
+				const commits = candidateCommitments(x);
+				await revertBoth(x);
+				const thrown = failRevocationRead(x, x.G);
+				const r = await claimsOnCandidate(x, x.G, commits[x.G]);
+				expect(thrown(), 'the read failed').to.be.above(0);
+				expectOwnClaim(r, commits[x.G], 'reverted');
+			});
 
 			it('C3. a commitment on the reverted candidate is recorded as a close, FORCE_CLOSED, after the hold of its late confirmation, which it outranks in the listing (P3, v1.1 item 8)', async () => {
 				const x = await releasedPair(s, kind);
