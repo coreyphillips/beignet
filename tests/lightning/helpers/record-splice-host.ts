@@ -30,7 +30,10 @@
 import { createHash } from 'crypto';
 import { Transaction } from 'bitcoinjs-lib';
 import type { AssetSpliceHost } from '../../../src/lightning/channel/asset-splice-transport';
-import type { IAssetSpliceContext } from '../../../src/lightning/channel/asset-splice-agreement';
+import type {
+	IAssetSpliceContext,
+	IAssetSpliceDescription
+} from '../../../src/lightning/channel/asset-splice-agreement';
 import type {
 	IAssetSpliceExitEvidence,
 	IAssetSpliceHostExitViews
@@ -169,14 +172,19 @@ export type ExitAnswer = (exits: RecordSpliceExits) => RecordSpliceExits;
 
 /**
  * The host of one side over `store`, splicing in from `coin`; `answer`
- * changes its `verifySpliceExits` answer.
+ * changes its `verifySpliceExits` answer. The child's funding output
+ * follows its change output (serial ids 4 and 6), so it is at index 1;
+ * with `fundingFirst` it comes first (serial ids 4 and 6 swapped), at
+ * index 0, the index of a conversion's funding output (#2151 Step 5c2b2,
+ * the survivors Q10 and R4).
  */
 export function recordSpliceHost(
 	store: SqliteStorage,
 	id: string,
 	coin: Transaction,
 	calls: RecordSpliceCalls = [],
-	answer?: ExitAnswer
+	answer?: ExitAnswer,
+	fundingFirst = false
 ): AssetSpliceHost {
 	let depth = 0;
 	const plan = (
@@ -192,6 +200,22 @@ export function recordSpliceHost(
 		const m = parentMember(store, id, ctx.oldOutpoint);
 		const parent = Transaction.fromHex(m.funding.fundingTxHex);
 		const value = BigInt(parent.outs[m.outputIndex].value);
+		type Output = Parameters<typeof buildFinalSpliceCandidate>[2][number];
+		const change = (serialId: bigint): Output => ({
+			serialId,
+			scriptPubkey: stubCoinScript(),
+			amountSats: RECORD_SPLICE.change
+		});
+		const funding = (serialId: bigint): Output => ({
+			serialId,
+			scriptPubkey: createTaprootFundingScript(
+				keys[0],
+				keys[1],
+				undefined,
+				RECORD_SPLICE.candidateRoot
+			).p2trOutput,
+			amountSats: value + RECORD_SPLICE.delta
+		});
 		return {
 			m,
 			parent,
@@ -212,23 +236,9 @@ export function recordSpliceHost(
 					sequence: 0xfffffffd
 				}
 			],
-			outputs: [
-				{
-					serialId: 4n,
-					scriptPubkey: stubCoinScript(),
-					amountSats: RECORD_SPLICE.change
-				},
-				{
-					serialId: 6n,
-					scriptPubkey: createTaprootFundingScript(
-						keys[0],
-						keys[1],
-						undefined,
-						RECORD_SPLICE.candidateRoot
-					).p2trOutput,
-					amountSats: value + RECORD_SPLICE.delta
-				}
-			]
+			outputs: fundingFirst
+				? [funding(4n), change(6n)]
+				: [change(4n), funding(6n)]
 		};
 	};
 	const leaves = (
@@ -289,12 +299,19 @@ export function recordSpliceHost(
 					isShared: !!i.isShared,
 					prevTx: i.prevTx
 				})),
-				outputs: p.outputs.map((o, j) => ({
-					serialId: o.serialId,
-					kind: j === 1 ? 'funding' : 'change',
-					valueSats: o.amountSats,
-					descriptorHash: Buffer.alloc(32, 79 + j)
-				})),
+				// In serial order; the change output's descriptor is 79, the
+				// funding output's 80, whichever comes first.
+				outputs: p.outputs.map(
+					(o): IAssetSpliceDescription['outputs'][number] => {
+						const change = o.scriptPubkey.equals(stubCoinScript());
+						return {
+							serialId: o.serialId,
+							kind: change ? 'change' : 'funding',
+							valueSats: o.amountSats,
+							descriptorHash: Buffer.alloc(32, change ? 79 : 80)
+						};
+					}
+				),
 				movements: [],
 				parentBalances: {
 					issuances: [
@@ -478,20 +495,29 @@ export function recordSpliceHost(
 /**
  * Install a record splice host on both sides of `p`, splicing in from a
  * coin of `label`, side i's `verifySpliceExits` answer changed by
- * `answers[i]` when given; returns each side's call log. The pair keeps
- * the host across restarts.
+ * `answers[i]` when given, the child's funding output first with
+ * `fundingFirst`; returns each side's call log. The pair keeps the host
+ * across restarts.
  */
 export function installRecordSplice(
 	p: IConversionPair,
 	label: string,
-	answers: readonly [ExitAnswer?, ExitAnswer?] = []
+	answers: readonly [ExitAnswer?, ExitAnswer?] = [],
+	fundingFirst = false
 ): [RecordSpliceCalls, RecordSpliceCalls] {
 	const coin = spliceCoin(label);
 	const calls: [RecordSpliceCalls, RecordSpliceCalls] = [[], []];
 	for (const i of [0, 1] as const)
 		Object.assign(
 			p.dualFunding[i],
-			recordSpliceHost(p.stores[i], p.id, coin, calls[i], answers[i])
+			recordSpliceHost(
+				p.stores[i],
+				p.id,
+				coin,
+				calls[i],
+				answers[i],
+				fundingFirst
+			)
 		);
 	return calls;
 }

@@ -1844,13 +1844,16 @@ export interface IAssetEraChild extends IEraChild {
 }
 
 /**
- * The options of an asset splice start: the side, the lock depth, and a
- * change to each side's exit evidence answer (#2151 Step 5c2b2, M3).
+ * The options of an asset splice start: the side, the lock depth, a
+ * change to each side's exit evidence answer (#2151 Step 5c2b2, M3), and
+ * the child's funding output at index 0, a conversion funding's index
+ * (`fundingFirst`, the 5c2b2 survivors Q10 and R4).
  */
 export interface IAssetSpliceStart {
 	from?: 0 | 1;
 	depth?: number;
 	answers?: readonly [ExitAnswer?, ExitAnswer?];
+	fundingFirst?: boolean;
 }
 
 /**
@@ -1864,7 +1867,12 @@ export async function startAssetEraSplice(
 	label: string,
 	options: IAssetSpliceStart = {}
 ): Promise<{ out: string; calls: [RecordSpliceCalls, RecordSpliceCalls] }> {
-	const calls = installRecordSplice(r.p, label, options.answers);
+	const calls = installRecordSplice(
+		r.p,
+		label,
+		options.answers,
+		options.fundingFirst
+	);
 	let out = 'ok';
 	try {
 		await r.p.managers[options.from ?? 0].startAssetSplice(r.p.channelId, {
@@ -2329,14 +2337,16 @@ export async function firstRoundInOrder(
  * 1 funds, its parent's HTLC signatures answered from child 1's frame at N
  * >= 1 (none at 0, where none are checked); a payment while it is pending
  * signs child 1 and candidate 2, both non-seed sources (v1.1 item 8); it
- * locks and adopts; a payment signs child 2 alone.
+ * locks and adopts; a payment signs child 2 alone. `start.fundingFirst`
+ * puts both children's funding outputs at index 0, the record funding's.
  */
 export async function secondSpliceAtSeed(
 	r: ILockRun,
 	n: number,
-	label: string
+	label: string,
+	start: Pick<IAssetSpliceStart, 'fundingFirst'> = {}
 ): Promise<void> {
-	const first = await assetEraSplice(r, label + ' first');
+	const first = await assetEraSplice(r, label + ' first', start);
 	const parentAnswers: (string | undefined)[][] = [[], []];
 	const record =
 		(i: 0 | 1): ExitAnswer =>
@@ -2348,6 +2358,7 @@ export async function secondSpliceAtSeed(
 			return exits;
 		};
 	const second = await fundAssetEraSplice(r, label + ' second', {
+		...start,
 		answers: [record(0), record(1)]
 	});
 	expect(
