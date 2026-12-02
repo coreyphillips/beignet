@@ -57,16 +57,9 @@ import {
 /** The candidate's block height in these cases. */
 const H = PAIR_HEIGHT + 20;
 
-/** Side i's `conversion-reverted-confirmed` rows, the block hash checked for form only. */
+/** Side i's `conversion-reverted-confirmed` rows, as written (no block hash, v1.4 item 1). */
 function residualRows(x: IExitPair, i: 0 | 1): Record<string, unknown>[] {
-	return revertRows(x, i, 'conversion-reverted-confirmed').map(
-		(r): Record<string, unknown> => ({
-			...r,
-			blockHash: /^[0-9a-f]{64}$/.test(String(r.blockHash))
-				? 'a block hash'
-				: r.blockHash
-		})
-	);
+	return revertRows(x, i, 'conversion-reverted-confirmed');
 }
 const expectedResidual = (
 	x: IExitPair,
@@ -76,7 +69,6 @@ const expectedResidual = (
 	kind: 'conversion-reverted-confirmed',
 	digest: digestOf(x, i),
 	txid: x.cand,
-	blockHash: 'a block hash',
 	height
 });
 

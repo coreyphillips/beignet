@@ -129,7 +129,6 @@ function sideRows(x: IExitPair, i: 0 | 1): ISideRows {
 			kind: 'conversion-reverted-confirmed',
 			digest,
 			txid: x.cand,
-			blockHash: OTHER_BLOCK,
 			height: PAIR_HEIGHT + 30,
 			...fields
 		})
@@ -380,6 +379,10 @@ describe('Asset conversion revert 1 (#2151 Step 6a, V1: the row and its parser)'
 						[
 							'the residual with an extra key',
 							[...reverted, r.residual({ extra: 1 })]
+						],
+						[
+							'the residual with a block hash (v1.4 item 1)',
+							[...reverted, r.residual({ blockHash: OTHER_BLOCK })]
 						],
 						['told with an extra key', [...reverted, { ...r.told, extra: 1 }]]
 					] as const)
