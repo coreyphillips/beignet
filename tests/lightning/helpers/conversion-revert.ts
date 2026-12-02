@@ -95,7 +95,7 @@ export const REVERT_TEXTS = {
 export const REVERT_BASE_TEXTS = {
 	invalidExits: 'Invalid conversion exits',
 	releasedClose:
-		'This channel cannot close while its asset conversion funding is released',
+		'This channel cannot close while its asset conversion funding is released; cancel the conversion or wait for it to confirm',
 	cannotDrop:
 		'Asset conversion withdrawal could not be recorded: Released conversion exits cannot be dropped',
 	restart: 'Asset conversion ended by a restart',

@@ -56,7 +56,7 @@ export const FUNDING_TEXTS = {
 	releasedUpdate:
 		'Peer updated a channel whose asset conversion funding is released',
 	releasedClose:
-		'This channel cannot close while its asset conversion funding is released',
+		'This channel cannot close while its asset conversion funding is released; cancel the conversion or wait for it to confirm',
 	unknownCandidate: 'Asset conversion candidate is not funded here',
 	retransmit: 'Asset conversion does not retransmit candidate commitments',
 	reserved: 'Asset conversion funding input is already reserved',
