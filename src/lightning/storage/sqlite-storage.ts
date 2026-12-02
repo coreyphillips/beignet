@@ -35,6 +35,7 @@ import {
 	checkedFinalConversions,
 	conversionRecoveryView,
 	conversionViewContext,
+	CONVERSION_REVERT_TEXTS,
 	FINAL_CONVERSION_TEXTS,
 	releasedFinalConversion,
 	verifyPlainBranchWitness,
@@ -54,6 +55,7 @@ import {
 import {
 	CONVERSION_ADOPTED_REASON,
 	CONVERSION_ATTEMPT_TEXTS,
+	CONVERSION_REVERTED_REASON,
 	canonicalConversionAttempt,
 	checkedConversionAttempts,
 	isCanonicalConversionReason,
@@ -71,10 +73,12 @@ import {
 import {
 	registerFinalBranchReaders,
 	type IAssetConversionParent,
+	type IConversionConflict,
 	type IConversionOfFunding,
 	type IFinalBranchReaders,
 	type IFinalChannelFunding,
-	type IFinalFundingSource
+	type IFinalFundingSource,
+	type IRevertedConversion
 } from './final-branch-readers';
 import {
 	buildAssetSpliceCommitment,
@@ -1332,6 +1336,17 @@ export class SqliteStorage implements IStorageBackend {
 				this.recordFinalConversionConfirmed(id, digest, txid, blockHash),
 			closeAdoptedConversionAttempt: (id, sequence): void =>
 				this.closeAdoptedConversionAttempt(id, sequence),
+			// #2151 Step 6a (v1.1 items 3 and 6): the revert's writers and reader.
+			revertFinalConversion: (id, digest, conflict): void =>
+				this.revertFinalConversion(id, digest, conflict),
+			closeRevertedConversionAttempt: (id, sequence): void =>
+				this.closeRevertedConversionAttempt(id, sequence),
+			revertedConversions: (id): IRevertedConversion[] =>
+				this.revertedConversions(id),
+			recordConversionRevertTold: (id, digest): boolean =>
+				this.recordConversionRevertTold(id, digest),
+			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
+				this.recordConversionRevertedConfirmed(id, digest, txid, height),
 			conversionLockState: (
 				id,
 				digest
@@ -2446,6 +2461,16 @@ export class SqliteStorage implements IStorageBackend {
 		} catch {
 			throw new Error('Invalid channel type record');
 		}
+		// The last line (#2151 Step 6a, v1.1 item 6): no record's funding is
+		// on a reverted candidate. The parser cannot see a record, and lock
+		// rows are refused after a revert, so no production path reaches this.
+		const adopting = outpointOf(canonical.funding).txid;
+		if (
+			this.finalConversions(channelId, true).some(
+				(c): boolean => !!c.reverted && c.candidate.fundingTxid === adopting
+			)
+		)
+			throw new Error(CONVERSION_REVERT_TEXTS.typeReverted);
 		const current = state.current;
 		if (
 			JSON.stringify(canonical) !== JSON.stringify(input) ||
@@ -3870,6 +3895,8 @@ export class SqliteStorage implements IStorageBackend {
 			throw new Error('Invalid conversion exits');
 		const retained = this.finalConversions(channelId);
 		const same = retained.find((c) => c.digest === canonical.digest);
+		// A reverted digest is retained no more (#2151 Step 6a, v1.1 item 6).
+		if (same?.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
 		if (same?.dropped) throw new Error('Conversion exits were dropped');
 		if (same) {
 			// Only the exits are compared, never the state fields.
@@ -3998,6 +4025,10 @@ export class SqliteStorage implements IStorageBackend {
 		localOutpoints: string[]
 	): void {
 		const found = this.conversionForWrite(channelId, digest);
+		// Every writer of a row the parser refuses after a revert refuses it
+		// first (#2151 Step 6a, v1.1 item 2), so no write leaves the scope
+		// unreadable.
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
 		if (found.dropped) throw new Error('Conversion exits were dropped');
 		if (
 			!Array.isArray(localOutpoints) ||
@@ -4040,6 +4071,9 @@ export class SqliteStorage implements IStorageBackend {
 		funding: IFinalConversionFunding
 	): void {
 		const found = this.conversionForWrite(channelId, digest);
+		// Before the repeat's no-op, so a reverted release is never taken
+		// for a live one (#2151 Step 6a, v1.1 item 2).
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
 		if (found.dropped) throw new Error('Conversion exits were dropped');
 		if (found.released) return;
 		if (!found.reserved) throw new Error('Invalid conversion exits');
@@ -4067,6 +4101,7 @@ export class SqliteStorage implements IStorageBackend {
 		transaction: string
 	): boolean {
 		const found = this.conversionForWrite(channelId, digest);
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
 		if (!found.released || found.funding?.role !== 'giver')
 			throw new Error('Conversion exits were not released');
 		if (found.funded !== undefined) return false;
@@ -4088,6 +4123,7 @@ export class SqliteStorage implements IStorageBackend {
 	/** The giver's timer or a taker tx_abort after release (section 9): once per released digest; false when already. */
 	recordFinalConversionUnanswered(channelId: string, digest: string): boolean {
 		const found = this.conversionForWrite(channelId, digest);
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
 		if (!found.released || found.funding?.role !== 'giver')
 			throw new Error('Conversion exits were not released');
 		if (found.unanswered) return false;
@@ -4131,12 +4167,15 @@ export class SqliteStorage implements IStorageBackend {
 	// @internal: the conversion's lock coordinator reaches these through
 	// storage/final-branch-readers.ts.
 
-	/** A released, undropped conversion of the digest for the 5a writers, or a throw. */
+	/** A released, undropped, unreverted conversion of the digest for the 5a writers, or a throw. */
 	private releasedForWrite(
 		channelId: string,
 		digest: string
 	): IFinalConversionState & { funding: IFinalConversionFunding } {
 		const found = this.conversionForWrite(channelId, digest);
+		// No lock row and no confirmation after a revert (#2151 Step 6a,
+		// v1.1 item 2).
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
 		if (found.dropped) throw new Error('Conversion exits were dropped');
 		if (!found.released || !found.funding)
 			throw new Error('Conversion exits were not released');
@@ -4291,6 +4330,160 @@ export class SqliteStorage implements IStorageBackend {
 			attempt: open.attempt,
 			reason: CONVERSION_ADOPTED_REASON
 		});
+	}
+
+	// ---- The revert (#2151 Step 6a) ----
+	// @internal: the manager's revert hook, the transport and the claim
+	// builders reach these through storage/final-branch-readers.ts.
+
+	/**
+	 * Revert a released candidate (#2151 Step 6a, section 1 and v1.1 item
+	 * 4): `conversion-reverted` with its conflict, on disk facts only.
+	 * Refused for a reverted digest, once our own `local`, a `reconcile`,
+	 * the confirmation or an adoption is on disk (Q4), while an exit is
+	 * requested and once a simple close started; the scope's strict read
+	 * refuses an unreleased digest and a conflict that is not one. The chain
+	 * view's refusals are the hook's, in the same synchronous turn, and the
+	 * attempt record's close is a separate append (v1.1 item 1).
+	 */
+	private revertFinalConversion(
+		channelId: string,
+		digest: string,
+		conflict: IConversionConflict
+	): void {
+		const T = CONVERSION_REVERT_TEXTS;
+		const found = this.conversionForWrite(channelId, digest);
+		if (found.reverted) throw new Error(T.reverted);
+		// A `peer` row alone does not refuse it: the peer adopts only after
+		// our `local` (N7).
+		if (
+			found.confirmed ||
+			found.locks.some(
+				(l): boolean => l.kind === 'local' || l.kind === 'reconcile'
+			) ||
+			this.conversionAdopted(channelId, found)
+		)
+			throw new Error(T.locked);
+		if (
+			this.finalExitRequested(
+				channelId,
+				this.finalOpeningRecord(channelId)!.nonces
+			)
+		)
+			throw new Error(T.exitRequested);
+		if (this.finalSimpleCloseStarted(channelId)) throw new Error(T.closing);
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-reverted',
+			digest,
+			conflictTxid: conflict.txid,
+			inputIndex: conflict.inputIndex,
+			height: conflict.height
+		});
+	}
+
+	/**
+	 * Close a reverted conversion's open attempt record at `sequence` (#2151
+	 * Step 6a, section 1 and v1.1 item 1), the twin of
+	 * closeAdoptedConversionAttempt: its withdrawal with the reason "Asset
+	 * conversion reverted", and no drop. Refused unless a reverted release
+	 * names the open record's attempt.
+	 */
+	private closeRevertedConversionAttempt(
+		channelId: string,
+		sequence: number
+	): void {
+		this.requireConversionAttemptWriter();
+		const refused = 'Asset conversion attempt record is not the reverted one';
+		const journal = this.finalJournal();
+		const { events, head } = this.readConversionAttempts(journal, channelId);
+		const open = events.at(-1);
+		if (sequence !== events.length || open?.kind !== 'conversion-attempt')
+			throw new Error(refused);
+		if (
+			!this.finalConversions(channelId).some(
+				(c): boolean => !!c.reverted && c.funding?.attempt === open.attempt
+			)
+		)
+			throw new Error(refused);
+		this.appendConversionAttemptEvent(journal, channelId, head, {
+			kind: 'conversion-withdrawn',
+			attempt: open.attempt,
+			reason: CONVERSION_REVERTED_REASON
+		});
+	}
+
+	/**
+	 * The channel's reverted conversions (#2151 Step 6a, v1.1 item 6), read
+	 * tolerantly behind the row count, so a channel with no `conversion`
+	 * rows costs one count: what the splice_locked drop, the late
+	 * confirmation and its hold, the start's watch and the host's replay
+	 * read. None when the scope does not read.
+	 */
+	private revertedConversions(channelId: string): IRevertedConversion[] {
+		return this.finalConversions(channelId, true).flatMap(
+			(c): IRevertedConversion[] => {
+				const f = c.funding;
+				if (!c.reverted || !f) return [];
+				return [
+					{
+						digest: c.digest,
+						candidate: c.candidate.fundingTxid,
+						candidateIndex: c.candidate.outputIndex,
+						stateNumber: c.stateNumber,
+						attempt: f.attempt,
+						direction: c.candidate.type === 'asset' ? 'to-asset' : 'to-bitcoin',
+						conflict: {
+							txid: c.reverted.conflictTxid,
+							inputIndex: c.reverted.inputIndex,
+							height: c.reverted.height
+						},
+						localInput: f.localInputs.includes(c.reverted.inputIndex),
+						told: !!c.revertTold,
+						...(c.revertedConfirmed && {
+							residual: { ...c.revertedConfirmed }
+						})
+					}
+				];
+			}
+		);
+	}
+
+	/** The host heard of the revert (#2151 Step 6a, section 4): once per reverted digest; false when already. */
+	private recordConversionRevertTold(
+		channelId: string,
+		digest: string
+	): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (!found.reverted) throw new Error('Conversion exits were not reverted');
+		if (found.revertTold) return false;
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-revert-told',
+			digest
+		});
+		return true;
+	}
+
+	/**
+	 * The reverted candidate seen at a block height (#2151 Step 6a, section
+	 * 5 and v1.4 item 1): the residual, with the candidate's txid and that
+	 * height, once per reverted digest; false when already.
+	 */
+	private recordConversionRevertedConfirmed(
+		channelId: string,
+		digest: string,
+		txid: string,
+		height: number
+	): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (!found.reverted) throw new Error('Conversion exits were not reverted');
+		if (found.revertedConfirmed) return false;
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-reverted-confirmed',
+			digest,
+			txid,
+			height
+		});
+		return true;
 	}
 
 	/**
@@ -4452,7 +4645,8 @@ export class SqliteStorage implements IStorageBackend {
 	 * built only from what is on disk: the candidate branch, the release's
 	 * `peerCommit` and N + 1 nonces, and the old ledger at N. Refused with
 	 * "Asset conversion adoption needs its released records" when any is
-	 * missing.
+	 * missing, and since #2151 Step 6a (v1.1 item 6) with "Asset conversion
+	 * was reverted" for a reverted candidate.
 	 */
 	private conversionTypeInput(
 		channelId: string,
@@ -4465,6 +4659,7 @@ export class SqliteStorage implements IStorageBackend {
 			const c = this.finalConversions(channelId).find(
 				(x): boolean => x.digest === digest
 			);
+			if (c?.reverted) throw new Error(CONVERSION_REVERT_TEXTS.typeReverted);
 			const f = c?.funding;
 			const opening = this.finalOpeningRecord(channelId);
 			const state = this.channelTypeState(channelId);
@@ -4553,7 +4748,12 @@ export class SqliteStorage implements IStorageBackend {
 			);
 			return canonicalFinalChannelTypeInput(input);
 		} catch (error) {
-			if (error instanceof Error && error.message === needs) throw error;
+			if (
+				error instanceof Error &&
+				(error.message === needs ||
+					error.message === CONVERSION_REVERT_TEXTS.typeReverted)
+			)
+				throw error;
 			throw new Error(needs);
 		}
 	}

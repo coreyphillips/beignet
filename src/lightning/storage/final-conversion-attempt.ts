@@ -84,6 +84,13 @@ export const CONVERSION_ATTEMPT_TEXTS = {
  */
 export const CONVERSION_ADOPTED_REASON = 'Asset conversion adopted';
 
+/**
+ * The withdrawal reason of a reverted conversion's attempt record (#2151
+ * Step 6a, section 1 and v1.4 item 5): the record is closed, nothing is
+ * dropped, and no host hears `abandonConversion`.
+ */
+export const CONVERSION_REVERTED_REASON = 'Asset conversion reverted';
+
 /** A canonical reason's limit in bytes, the conversion's REASON_LIMIT. */
 export const CONVERSION_REASON_LIMIT = 200;
 

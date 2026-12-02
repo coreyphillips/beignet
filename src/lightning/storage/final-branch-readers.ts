@@ -191,6 +191,28 @@ export interface IFinalBranchReaders {
 	): boolean;
 	/** Close an adopted conversion's open attempt record at `sequence` (section 4.2). */
 	closeAdoptedConversionAttempt(channelId: string, sequence: number): void;
+	/**
+	 * Revert a released candidate (#2151 Step 6a, section 1): its
+	 * `conversion-reverted` row, refused on disk facts only (v1.1 item 4).
+	 */
+	revertFinalConversion(
+		channelId: string,
+		digest: string,
+		conflict: IConversionConflict
+	): void;
+	/** Close a reverted conversion's open attempt record at `sequence` with the revert's reason (v1.1 item 1). */
+	closeRevertedConversionAttempt(channelId: string, sequence: number): void;
+	/** The channel's reverted conversions, read tolerantly behind the row count (v1.1 item 6). */
+	revertedConversions(channelId: string): IRevertedConversion[];
+	/** Append `conversion-revert-told` (section 4); false when already written. */
+	recordConversionRevertTold(channelId: string, digest: string): boolean;
+	/** Append the residual, `conversion-reverted-confirmed` (section 5, v1.4 item 1); false when already written. */
+	recordConversionRevertedConfirmed(
+		channelId: string,
+		digest: string,
+		txid: string,
+		height: number
+	): boolean;
 	/** A released conversion's lock events, confirmation, lock depth and adoption, read strictly; null when not released. */
 	conversionLockState(
 		channelId: string,
@@ -256,6 +278,34 @@ export interface IConversionOfFunding {
 	direction: 'to-asset' | 'to-bitcoin';
 	/** The signed candidate this side holds, hex, when it has one. */
 	transaction?: string;
+}
+
+/** The conflict a revert records (#2151 Step 6a, section 1): its txid, display order, the candidate's input it spends and its block height. */
+export interface IConversionConflict {
+	txid: string;
+	inputIndex: number;
+	height: number;
+}
+
+/** A reverted conversion, read tolerantly (#2151 Step 6a, v1.1 item 6). */
+export interface IRevertedConversion {
+	/** The conversion's final digest, lowercase hex. */
+	digest: string;
+	/** The candidate's txid, display order, and its funding output. */
+	candidate: string;
+	candidateIndex: number;
+	/** The conversion's state number N, decimal. */
+	stateNumber: string;
+	/** The released attempt's id, lowercase hex. */
+	attempt: string;
+	direction: 'to-asset' | 'to-bitcoin';
+	conflict: IConversionConflict;
+	/** The conflict spends one of our own inputs. */
+	localInput: boolean;
+	/** `conversion-revert-told` is on disk. */
+	told: boolean;
+	/** `conversion-reverted-confirmed`: the candidate seen at a block height after the revert. */
+	residual?: { txid: string; height: number };
 }
 
 /** One funding output a channel has had, with its reference (#2151 Step 5b). */
