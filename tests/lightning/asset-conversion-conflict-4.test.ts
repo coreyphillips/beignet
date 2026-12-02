@@ -7,18 +7,35 @@
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
+import {
+	BeignetCustomSubtype,
+	decodeCustomMessage
+} from '../../src/lightning/message/custom';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { scratch } from './helpers/channel-type-pairs';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
-import { settleLong } from './helpers/conversion-two-exits';
-import { deferred, DIRECTION, PAIRS, quietOf } from './helpers/conversion-lock';
-import { revertCallsOf } from './helpers/conversion-revert';
+import {
+	report,
+	settleLong,
+	type IExitPair
+} from './helpers/conversion-two-exits';
+import {
+	adoptBoth,
+	deferred,
+	DIRECTION,
+	PAIRS,
+	quietOf
+} from './helpers/conversion-lock';
+import { revertCallsOf, revertSide } from './helpers/conversion-revert';
 import {
 	acksFrom,
 	blockBoth,
 	blockOn,
+	CONFLICT_CONSTANTS,
 	CONFLICT_HEIGHT,
 	CONFLICT_TEXTS,
 	CONFLICT_TIP,
+	conflictLockRun,
 	conflictPair,
 	conflictRows,
 	conflictTx,
@@ -32,12 +49,25 @@ import {
 	isRequest,
 	marksNow,
 	portOf,
+	requestPayload,
+	requestsFrom,
 	revertedRows,
 	twoCoins,
 	verdictOn,
 	type ConflictVerdict,
 	type IAckView
 } from './helpers/conversion-conflict';
+
+/** Side i's conversion transport, for its reconnect seam. */
+const seamsOf = (
+	x: Pick<IExitPair, 'p'>,
+	i: 0 | 1
+): { reconnectEstablished(id: string, peer: string): void } =>
+	(
+		x.p.managers[i] as unknown as {
+			assetConversion: { reconnectEstablished(id: string, peer: string): void };
+		}
+	).assetConversion;
 
 const brief = (a: IAckView): [string, boolean, string] => [
 	a.candidate,
@@ -314,6 +344,291 @@ describe('Asset conversion conflict 4 (#2151 Step 6b, V10 to V13, D1, D3 and D4:
 							height: CONFLICT_HEIGHT
 						}
 					]);
+			});
+
+			it("D4b. on one conflict, a verdict on the higher index and then one on the lower: the requester's last row names the lower (v1.1 item 1)", async () => {
+				const x = await conflictPair(s, kind, {}, [true, true], twoCoins);
+				x.p.link.drop(isRequest);
+				const [low, high] = inputsOf(x, x.K);
+				expect(high, 'fixture: two non-shared inputs').to.be.a('number');
+				const tx = conflictTx(x, [low, high]);
+				verdictOn(x, x.K, tx.getId(), high);
+				verdictOn(x, x.K, tx.getId(), low);
+				await settleLong(x.p);
+				expect(
+					conflictRows(x, x.K).map((r): unknown => r.inputIndex),
+					'the rows, the last naming the lower index'
+				).to.deep.equal([high, low]);
+			});
+
+			it('D4c. on one conflict, a verdict on the lower index and then one on the higher keeps the lower: one row and one request, both naming it (v1.1 item 1)', async () => {
+				const x = await conflictPair(s, kind, {}, [true, true], twoCoins);
+				x.p.link.drop(isRequest);
+				const [low, high] = inputsOf(x, x.K);
+				expect(high, 'fixture: two non-shared inputs').to.be.a('number');
+				const tx = conflictTx(x, [low, high]);
+				const mark = marksNow(x);
+				verdictOn(x, x.K, tx.getId(), low);
+				verdictOn(x, x.K, tx.getId(), high);
+				await settleLong(x.p);
+				expect(
+					conflictRows(x, x.K).map((r): unknown => r.inputIndex),
+					'one row'
+				).to.deep.equal([low]);
+				expect(
+					requestsFrom(x, x.K, mark.sent).map((r): number => r.inputIndex),
+					'one request'
+				).to.deep.equal([low]);
+			});
+
+			it("D5. an agreed = 0 stops its request's timer: once the timeout has passed, no backoff holds the next block's request (section 5, section 6)", async () => {
+				const x = await conflictPair(s, kind);
+				x.p.link.drop(isRequest);
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				const clock = sinon.useFakeTimers({
+					now: Date.now(),
+					toFake: ['Date', 'setTimeout', 'clearTimeout']
+				});
+				const mark = marksNow(x);
+				verdictOn(x, x.K, tx.getId(), index);
+				await settleLong(x.p);
+				injectAck(x, x.G, x.cand, false, 'not yet');
+				await settleLong(x.p);
+				await clock.tickAsync(
+					CONFLICT_CONSTANTS.CONVERSION_CONFLICT_TIMEOUT_MS + 1000
+				);
+				await settleLong(x.p);
+				await blockOn(x, x.K, CONFLICT_TIP);
+				expect(
+					requestsFrom(x, x.K, mark.sent).map((r): string => r.conflict),
+					'asked again at the next block'
+				).to.deep.equal([tx.getId(), tx.getId()]);
+			});
+
+			it("D3b. refused strips DEL and C1 controls from the peer's reason too (section 5, v1.1 item 6)", async () => {
+				const x = await conflictPair(s, kind);
+				x.p.link.drop(isRequest);
+				verdictOn(x, x.K, conflictTx(x).getId(), inputsOf(x, x.K)[0]);
+				await settleLong(x.p);
+				const mark = marksNow(x);
+				const del = String.fromCharCode(0x7f);
+				const c1 = String.fromCharCode(0x85);
+				injectAck(x, x.G, x.cand, false, 'reason' + del + ' D' + c1);
+				await settleLong(x.p);
+				expect(x.p.errors[x.K].slice(mark.errors[x.K])).to.deep.equal([
+					CONFLICT_TEXTS.refused + 'reason D'
+				]);
+			});
+
+			it('V11b. a refuted claim is fetched again once 30 s have passed, within the same block (section 3 check 7)', async () => {
+				const x = await conflictPair(s, kind);
+				const port = portOf(x, x.K);
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				const clock = sinon.useFakeTimers({
+					now: Date.now(),
+					toFake: ['Date']
+				});
+				const fetches: number[] = [];
+				for (const wait of [
+					0,
+					1000,
+					CONFLICT_CONSTANTS.CONVERSION_CONFLICT_REFUTATION_TTL_MS
+				]) {
+					clock.tick(wait);
+					const mark = marksNow(x);
+					injectRequest(x, x.G, x.cand, tx.getId(), index);
+					await settleLong(x.p);
+					expect(
+						acksFrom(x, x.K, mark.sent).map(brief),
+						'answered notDeep'
+					).to.deep.equal([[x.cand, false, CONFLICT_TEXTS.notDeep]]);
+					fetches.push(port.verifies.length);
+				}
+				expect(
+					fetches,
+					'fetched, answered from memory 1 s on, fetched again 31 s on'
+				).to.deep.equal([1, 1, 2]);
+			});
+
+			it('V11c. a claim refuted at a height is fetched again when the tip leaves that height and comes back to it (section 3 check 7)', async () => {
+				const x = await conflictPair(s, kind);
+				const port = portOf(x, x.K);
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				const fetches: number[] = [];
+				for (const height of [
+					PAIR_HEIGHT + 2,
+					PAIR_HEIGHT + 2,
+					PAIR_HEIGHT + 1,
+					PAIR_HEIGHT + 2
+				]) {
+					await blockOn(x, x.K, height);
+					if (height === PAIR_HEIGHT + 1) continue;
+					injectRequest(x, x.G, x.cand, tx.getId(), index);
+					await settleLong(x.p);
+					fetches.push(port.verifies.length);
+				}
+				expect(
+					fetches,
+					'fetched, answered from memory at the same block, fetched again after the tip moved away and back'
+				).to.deep.equal([1, 1, 2]);
+			});
+
+			it('V12b. while a check is in flight, a second request gets no answer even once our own revert would be refused; the first is answered when its check ends (section 3 checks 5 and 8, v1.1 item 18)', async () => {
+				const x = await conflictPair(s, kind);
+				const port = portOf(x, x.K);
+				const pending = deferred<ConflictVerdict>();
+				port.answer = (): Promise<ConflictVerdict> => pending.promise;
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				const mark = marksNow(x);
+				injectRequest(x, x.G, x.cand, tx.getId(), index);
+				await settleLong(x.p);
+				report(x, x.K, x.cand, PAIR_HEIGHT + 1, false);
+				await settleLong(x.p);
+				injectRequest(x, x.G, x.cand, tx.getId(), index);
+				await settleLong(x.p);
+				expect(
+					acksFrom(x, x.K, mark.sent),
+					'no answer while the check is out'
+				).to.deep.equal([]);
+				pending.resolve(null);
+				await settleLong(x.p);
+				expect(
+					acksFrom(x, x.K, mark.sent).map(brief),
+					'the first answered once its check ends'
+				).to.deep.equal([[x.cand, false, CONFLICT_TEXTS.notDeep]]);
+			});
+
+			it('N11b. a check that fails after the exchange is destroyed sends nothing (v1.1 item 23)', async () => {
+				const x = await conflictPair(s, kind);
+				const port = portOf(x, x.K);
+				const pending = deferred<ConflictVerdict>();
+				port.answer = (): Promise<ConflictVerdict> => pending.promise;
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				const mark = marksNow(x);
+				injectRequest(x, x.G, x.cand, tx.getId(), index);
+				await settleLong(x.p);
+				expect(
+					port.verifies,
+					'the check is out (positive control)'
+				).to.have.length(1);
+				x.p.managers[x.K].stopAssetOpenings();
+				pending.reject(new Error('the chain server went away'));
+				await settleLong(x.p);
+				expect(acksFrom(x, x.K, mark.sent), 'no answer').to.deep.equal([]);
+			});
+
+			it('N12. once the exchange is destroyed, a verdict, a block, an establishment and a frame write, send and report nothing (v1.1 item 23)', async () => {
+				const x = await conflictPair(s, kind);
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				expect(
+					await revertSide(x, x.G),
+					'the giver reverts by the hook'
+				).to.equal('ok');
+				await settleLong(x.p);
+				// The taker's verdict, its request lost and its row unwritten, so a
+				// block would write the row.
+				x.p.link.drop({ from: x.K, name: 'custom:64' });
+				const readers = finalBranchReaders(
+					x.p.stores[x.K]
+				) as unknown as Record<string, unknown>;
+				const original = readers.recordConversionConflict;
+				readers.recordConversionConflict = (): never => {
+					throw new Error('the disk is full');
+				};
+				try {
+					verdictOn(x, x.K, tx.getId(), index);
+					await settleLong(x.p);
+				} finally {
+					readers.recordConversionConflict = original;
+				}
+				expect(conflictRows(x, x.K), 'fixture: no row yet').to.deep.equal([]);
+				const raw = decodeCustomMessage(
+					requestPayload(x, x.cand, tx.getId(), index)
+				).payload;
+				let mark = marksNow(x);
+				x.p.link.drop({ from: x.G, name: 'custom:65' }, true);
+				x.p.managers[x.G].handleAssetOpenFrame(
+					x.p.nodeIds[x.K],
+					BeignetCustomSubtype.SPLICE_CONFLICT,
+					raw
+				);
+				await settleLong(x.p);
+				expect(
+					acksFrom(x, x.G, mark.sent).map((a): boolean => a.agreed),
+					'the late answer before (positive control)'
+				).to.deep.equal([true]);
+				for (const m of x.p.managers) m.stopAssetOpenings();
+				mark = marksNow(x);
+				verdictOn(x, x.K, conflictTx(x, undefined, 1).getId(), index);
+				await blockOn(x, x.K, CONFLICT_TIP);
+				seamsOf(x, x.G).reconnectEstablished(x.p.id, x.p.nodeIds[x.K]);
+				x.p.managers[x.G].handleAssetOpenFrame(
+					x.p.nodeIds[x.K],
+					BeignetCustomSubtype.SPLICE_CONFLICT,
+					raw
+				);
+				await settleLong(x.p);
+				expect(conflictRows(x, x.K), 'nothing written').to.deep.equal([]);
+				expect(
+					x.p.link.sent
+						.slice(mark.sent)
+						.filter((m): boolean => isRequest(m) || isAck(m)),
+					'nothing sent'
+				).to.deep.equal([]);
+				for (const i of [0, 1] as const)
+					expect(
+						x.p.errors[i].slice(mark.errors[i]),
+						'side ' + i + ' reports nothing'
+					).to.deep.equal([]);
+			});
+
+			it('V15. a check that ends after the candidate was reverted meanwhile answers agreed = 1 with no second revert; one that ends after an adoption answers unknown (section 3 check 11)', async () => {
+				const x = await conflictPair(s, kind);
+				const pending = deferred<ConflictVerdict>();
+				portOf(x, x.K).answer = (): Promise<ConflictVerdict> => pending.promise;
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				const mark = marksNow(x);
+				injectRequest(x, x.G, x.cand, tx.getId(), index);
+				await settleLong(x.p);
+				expect(
+					await revertSide(x, x.K),
+					'the taker reverts meanwhile by the hook'
+				).to.equal('ok');
+				await settleLong(x.p);
+				pending.resolve({
+					inputIndex: index,
+					height: CONFLICT_HEIGHT,
+					depth: 6
+				});
+				await settleLong(x.p);
+				expect(
+					acksFrom(x, x.K, mark.sent).map(brief),
+					'reverted meanwhile'
+				).to.deep.equal([[x.cand, true, '']]);
+				expect(revertCallsOf(x, x.K), 'the host once').to.have.length(1);
+
+				const r = await conflictLockRun(s, kind);
+				const held = deferred<ConflictVerdict>();
+				portOf(r, r.K).answer = (): Promise<ConflictVerdict> => held.promise;
+				const rtx = conflictTx(r);
+				const rindex = inputsOf(r, r.K)[0];
+				const rmark = marksNow(r);
+				injectRequest(r, r.G, r.cand, rtx.getId(), rindex);
+				await settleLong(r.p);
+				await adoptBoth(r);
+				held.resolve({ inputIndex: rindex, height: CONFLICT_HEIGHT, depth: 6 });
+				await settleLong(r.p);
+				expect(
+					acksFrom(r, r.K, rmark.sent).map(brief),
+					'adopted meanwhile'
+				).to.deep.equal([[r.cand, false, CONFLICT_TEXTS.unknown]]);
 			});
 		});
 });

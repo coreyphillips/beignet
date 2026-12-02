@@ -42,6 +42,7 @@ import {
 	conflictPair,
 	conflictReader,
 	conflictRows,
+	conflictModule,
 	conflictTx,
 	factsOf,
 	FakeChainPort,
@@ -180,6 +181,27 @@ describe('Asset conversion conflict 1 (#2151 Step 6b, A and B5: the input watche
 	const s = scratch('conversion-conflict-1-');
 	after(() => s.release());
 	afterEach(() => sinon.restore());
+
+	it('A6. the chain port is kept on the manager under one symbol that is not enumerable (section 1)', () => {
+		const manager: object = {};
+		conflictModule().attachConversionChain(
+			manager as never,
+			new FakeChainPort()
+		);
+		const slots = Object.getOwnPropertySymbols(manager);
+		expect(
+			slots.map(
+				(k): boolean | undefined =>
+					Object.getOwnPropertyDescriptor(manager, k)?.enumerable
+			),
+			'one slot, not enumerable'
+		).to.deep.equal([false]);
+		expect(Object.keys(manager), 'no key').to.deep.equal([]);
+		expect(
+			Object.getOwnPropertySymbols({ ...manager }),
+			'a spread copies no slot'
+		).to.deep.equal([]);
+	});
 
 	for (const kind of PAIRS)
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
@@ -452,6 +474,27 @@ describe('Asset conversion conflict 1 (#2151 Step 6b, A and B5: the input watche
 					writeConflict(x, x.G, { ...conflict, height: CONFLICT_HEIGHT + 2 }),
 					'a reverted digest'
 				).to.equal('throws: Conversion exits were reverted');
+			});
+
+			it('A5. with no chain port attached, the hand-off, a restart and restoreFinalOpeningBroadcasts report nothing (section 1, section 11)', async () => {
+				let marks: [number, number] = [0, 0];
+				const x = await conflictPair(s, kind, {}, [false, false], (p): void => {
+					marks = [p.errors[0].length, p.errors[1].length];
+				});
+				expect(x.ports, 'fixture: no port on either side').to.deep.equal([
+					undefined,
+					undefined
+				]);
+				for (const i of [x.G, x.K]) {
+					await x.p.restart(i);
+					x.p.managers[i].restoreFinalOpeningBroadcasts();
+					await settleLong(x.p);
+				}
+				for (const i of [0, 1] as const)
+					expect(
+						x.p.errors[i].slice(marks[i]),
+						'side ' + i + ' reports nothing'
+					).to.deep.equal([]);
 			});
 		});
 });

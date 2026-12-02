@@ -11,6 +11,10 @@
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
+import {
+	BeignetCustomSubtype,
+	decodeCustomMessage
+} from '../../src/lightning/message/custom';
 import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { scratch } from './helpers/channel-type-pairs';
 import { settleLong } from './helpers/conversion-two-exits';
@@ -23,6 +27,7 @@ import {
 } from './helpers/conversion-lock';
 import { revertCallsOf, revertSide } from './helpers/conversion-revert';
 import {
+	ackPayload,
 	blockOn,
 	CONFLICT_HEIGHT,
 	CONFLICT_TEXTS,
@@ -44,6 +49,8 @@ import {
 	verdictOn,
 	type IConflictPair
 } from './helpers/conversion-conflict';
+
+const STRANGER = '02' + '5e'.repeat(32);
 
 /** Side i wrote no row, reported nothing and sent no request since `mark`. */
 function nothingFrom(
@@ -310,6 +317,34 @@ describe('Asset conversion conflict 2 (#2151 Step 6b, B1 to B4 and G2: the verdi
 				expect(revertCallsOf(x, x.K), 'the host hears it once').to.have.length(
 					1
 				);
+			});
+
+			it("G6. with its verdict held, an agreed = 1 from a node other than the channel's peer changes nothing; the same ack from the peer reverts (section 3 check 1, section 4)", async () => {
+				const x = await conflictPair(s, kind);
+				x.p.link.drop(isRequest);
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				verdictOn(x, x.K, tx.getId(), index);
+				await settleLong(x.p);
+				const mark = marksNow(x);
+				x.p.managers[x.K].handleAssetOpenFrame(
+					STRANGER,
+					BeignetCustomSubtype.SPLICE_CONFLICT_ACK,
+					decodeCustomMessage(ackPayload(x, x.cand, true)).payload
+				);
+				await settleLong(x.p);
+				expect(quietOf(x, x.K), 'a stranger: still released').to.equal(true);
+				expect(revertedRows(x, x.K), 'a stranger: no row').to.deep.equal([]);
+				expect(
+					x.p.errors[x.K].slice(mark.errors[x.K]),
+					'a stranger: no report'
+				).to.deep.equal([]);
+				injectAck(x, x.G, x.cand, true);
+				await settleLong(x.p);
+				expect(
+					revertedRows(x, x.K),
+					'the peer (positive control)'
+				).to.have.length(1);
 			});
 		});
 });

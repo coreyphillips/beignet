@@ -9,6 +9,7 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { scratch } from './helpers/channel-type-pairs';
 import { internalHash } from './helpers/conversion-funding';
 import { PAIR_HEIGHT, STUB_COIN } from './helpers/conversion-managers';
@@ -41,6 +42,7 @@ import {
 	CONFLICT_TEXTS,
 	CONFLICT_TIP,
 	conflictLockRun,
+	conflictModule,
 	conflictPair,
 	conflictRows,
 	conflictTx,
@@ -99,6 +101,75 @@ describe('Asset conversion conflict 5 (#2151 Step 6b, G3 to G5, R1 to R4 and R6:
 	afterEach(() => {
 		sinon.restore();
 		STUB_COIN.salt = '';
+	});
+
+	it("R8. a disconnect of one peer ends only that peer's pending request: the next block asks its channel again, and not the other's (section 6)", () => {
+		interface IUnitExchange {
+			verdict(
+				id: string,
+				candidate: string,
+				conflictTxid: string,
+				inputIndex: number,
+				height: number
+			): void;
+			disconnected(peer: string): void;
+			block(height: number): void;
+			destroy(): void;
+		}
+		const mod = conflictModule() as unknown as {
+			AssetConversionConflict: new (
+				deps: Record<string, unknown>
+			) => IUnitExchange;
+		};
+		const ids = ['a1'.repeat(32), 'b2'.repeat(32)];
+		const peers = ['02' + '11'.repeat(32), '02' + '22'.repeat(32)];
+		const candidates = ['c3'.repeat(32), 'd4'.repeat(32)];
+		const funding = { sharedIndex: 0, localInputs: [1], peerInputs: [] };
+		const sent: string[] = [];
+		const exchange = new mod.AssetConversionConflict({
+			send: (peer: string): void => {
+				sent.push(peer);
+			},
+			connected: (): boolean => true,
+			report: (): void => undefined,
+			height: (): number => PAIR_HEIGHT,
+			revert: (): void => undefined,
+			refusal: (): undefined => undefined,
+			released: (id: string): Record<string, unknown> | undefined => {
+				const n = ids.indexOf(id);
+				return n < 0
+					? undefined
+					: {
+							peer: peers[n],
+							digest: 'e5'.repeat(32),
+							candidate: candidates[n],
+							funding
+					  };
+			},
+			reverted: (): [] => [],
+			peerOf: (id: string): string | undefined => peers[ids.indexOf(id)],
+			readers: (): undefined => undefined,
+			chain: (): undefined => undefined
+		});
+		try {
+			for (const n of [0, 1])
+				exchange.verdict(
+					ids[n],
+					candidates[n],
+					'f6'.repeat(32),
+					1,
+					PAIR_HEIGHT
+				);
+			expect(sent, 'one request on each channel').to.deep.equal(peers);
+			exchange.disconnected(peers[1]);
+			exchange.block(PAIR_HEIGHT + 1);
+			expect(
+				sent,
+				"only the disconnected peer's channel asks again"
+			).to.deep.equal([...peers, peers[1]]);
+		} finally {
+			exchange.destroy();
+		}
 	});
 
 	for (const kind of PAIRS)
@@ -438,6 +509,48 @@ describe('Asset conversion conflict 5 (#2151 Step 6b, G3 to G5, R1 to R4 and R6:
 				expect(writeRevert(x, x.K), 'reverted: the writer').to.equal(
 					'throws: ' + REVERT.reverted
 				);
+			});
+
+			it('G3c. a revert whose row the store fails to write after the dry check passed: cannotRevert once, then no request at the next block, and neither a later agreed = 0 nor a second agreed = 1 reports or reverts anything (section 4)', async () => {
+				const x = await conflictPair(s, kind);
+				x.p.link.drop(isRequest);
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				verdictOn(x, x.K, tx.getId(), index);
+				await settleLong(x.p);
+				const mark = marksNow(x);
+				const readers = finalBranchReaders(
+					x.p.stores[x.K]
+				) as unknown as Record<string, unknown>;
+				const original = readers.revertFinalConversion;
+				readers.revertFinalConversion = (): never => {
+					throw new Error('the disk is full');
+				};
+				try {
+					injectAck(x, x.G, x.cand, true);
+					await settleLong(x.p);
+				} finally {
+					readers.revertFinalConversion = original;
+				}
+				expect(
+					revertRefusalOf(x.p.managers[x.K], x.p.id),
+					'fixture: the dry refusal passes'
+				).to.equal(undefined);
+				injectAck(x, x.G, x.cand, false, 'late refusal');
+				await settleLong(x.p);
+				await blockOn(x, x.K, CONFLICT_TIP);
+				injectAck(x, x.G, x.cand, true);
+				await settleLong(x.p);
+				expect(
+					x.p.errors[x.K].slice(mark.errors[x.K]),
+					'cannotRevert once, nothing else'
+				).to.deep.equal([CONFLICT_TEXTS.cannotRevert + 'the disk is full']);
+				expect(
+					requestsFrom(x, x.K, mark.sent),
+					'no further request'
+				).to.deep.equal([]);
+				expect(revertedRows(x, x.K), 'no revert').to.deep.equal([]);
+				expect(quietOf(x, x.K), 'still released').to.equal(true);
 			});
 		});
 });

@@ -12,17 +12,21 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import { decodeCustomMessage } from '../../src/lightning/message/custom';
 import { BeignetCustomSubtype } from '../../src/lightning/message/custom';
+import { encodeSpliceConflict } from '../../src/lightning/message/splice-conflict';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { scratch } from './helpers/channel-type-pairs';
 import { eventOf, plant } from './helpers/conversion-funding';
-import { PAIR_HEIGHT } from './helpers/conversion-managers';
+import { conversionPair, PAIR_HEIGHT } from './helpers/conversion-managers';
 import { report, settleLong } from './helpers/conversion-two-exits';
 import { DIRECTION, PAIRS, quietOf } from './helpers/conversion-lock';
 import {
 	acksFrom,
 	CONFLICT_BASE_TEXTS,
+	CONFLICT_HEIGHT,
 	CONFLICT_TEXTS,
 	conflictPair,
 	conflictTx,
+	deep,
 	factsOf,
 	injectRequest,
 	inputsOf,
@@ -244,6 +248,97 @@ describe('Asset conversion conflict 3 (#2151 Step 6b, V1 to V9: the receiver ref
 						sharedIndex: factsOf(x, x.K).sharedIndex
 					}
 				]);
+			});
+
+			it('V8b. a check that throws a message of 3-byte characters answers chainFailed cut on a character boundary, within 256 bytes (section 3 check 10, v1.1 item 7)', async () => {
+				const x = await pair();
+				const port = portOf(x, x.K);
+				const euro = String.fromCodePoint(0x20ac);
+				const long = 'x' + euro.repeat(133);
+				expect(
+					Buffer.byteLength(long, 'utf8'),
+					'fixture: a 400-byte message'
+				).to.equal(400);
+				port.answer = async (): Promise<never> => {
+					throw new Error(long);
+				};
+				try {
+					const tx = conflictTx(x, undefined, 11);
+					const acks = await ask(x, tx.getId(), inputsOf(x, x.K)[0]);
+					const reason = CONFLICT_TEXTS.chainFailed + 'x' + euro.repeat(71);
+					expect(acks.map(view)).to.deep.equal([answer(x.cand, false, reason)]);
+					expect(
+						Buffer.byteLength(acks[0].reason, 'utf8'),
+						'its bytes: the character that would cross 256 is left out'
+					).to.equal(254);
+				} finally {
+					port.answer = async (): Promise<null> => null;
+				}
+			});
+
+			it("V16. a revert the store's writer refuses after the dry check passed answers agreed = 0 with the writer's text, and reports and writes nothing (section 3 check 12)", async () => {
+				const x = await conflictPair(s, kind);
+				const tx = conflictTx(x, undefined, 12);
+				const index = inputsOf(x, x.K)[0];
+				portOf(x, x.K).answer = deep(index, CONFLICT_HEIGHT);
+				const readers = finalBranchReaders(
+					x.p.stores[x.K]
+				) as unknown as Record<string, unknown>;
+				const original = readers.revertFinalConversion;
+				readers.revertFinalConversion = (): never => {
+					throw new Error('the disk is full');
+				};
+				const mark = marksNow(x);
+				let acks: IAckView[];
+				try {
+					acks = await ask(x, tx.getId(), index);
+				} finally {
+					readers.revertFinalConversion = original;
+				}
+				expect(acks.map(view)).to.deep.equal([
+					answer(x.cand, false, 'the disk is full')
+				]);
+				expect(
+					x.p.errors[x.K].slice(mark.errors[x.K]),
+					'no report'
+				).to.deep.equal([]);
+			});
+
+			it('N13. a manager whose store cannot convert drops a request for its final channel silently; one that can answers it (section 3)', async () => {
+				const request = (channelId: Buffer): Buffer =>
+					encodeSpliceConflict({
+						channelId,
+						spliceTxid: Buffer.alloc(32, 0xc3),
+						conflictTxid: Buffer.alloc(32, 0xd4),
+						inputIndex: 1
+					});
+				const old = await conversionPair(s, kind, { generations: [5, 5] });
+				const at = old.link.sent.length;
+				old.managers[1].handleAssetOpenFrame(
+					old.nodeIds[0],
+					BeignetCustomSubtype.SPLICE_CONFLICT,
+					request(old.channelId)
+				);
+				await old.settle();
+				expect(
+					old.link.sent.slice(at).filter((m): boolean => m.from === 1),
+					'a store that cannot convert: nothing answered'
+				).to.deep.equal([]);
+				const x = await pair();
+				const mark = marksNow(x);
+				x.p.managers[x.K].handleAssetOpenFrame(
+					x.p.nodeIds[x.G],
+					BeignetCustomSubtype.SPLICE_CONFLICT,
+					request(x.p.channelId)
+				);
+				await settleLong(x.p);
+				expect(
+					acksFrom(x, x.K, mark.sent).map((a): [boolean, string] => [
+						a.agreed,
+						a.reason
+					]),
+					'a store that can convert answers (positive control)'
+				).to.deep.equal([[false, CONFLICT_TEXTS.unknown]]);
 			});
 		});
 });

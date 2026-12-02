@@ -24,10 +24,12 @@ import {
 import {
 	acksFrom,
 	CONFLICT_HEIGHT,
+	CONFLICT_TEXTS,
 	conflictPair,
 	conflictTx,
 	deep,
 	injectAck,
+	injectRequest,
 	inputsOf,
 	marksNow,
 	portOf,
@@ -193,6 +195,33 @@ describe('Asset conversion conflict 7 (#2151 Step 6b, O5 to O7, L1 and L2: the u
 						'side ' + i + ' reports nothing'
 					).to.deep.equal([]);
 				}
+			});
+
+			it('L3. on a channel with a reverted conversion, a request naming a candidate neither released nor reverted answers unknown; one naming the reverted candidate, agreed = 1 (section 3 check 2, section 8)', async () => {
+				const x = await conflictPair(s, kind);
+				expect(
+					await revertSide(x, x.G),
+					'the giver reverts by the hook'
+				).to.equal('ok');
+				await settleLong(x.p);
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.G)[0];
+				const other = conflictTx(x, undefined, 1).getId();
+				const mark = marksNow(x);
+				injectRequest(x, x.K, other, tx.getId(), index);
+				await settleLong(x.p);
+				injectRequest(x, x.K, x.cand, tx.getId(), index);
+				await settleLong(x.p);
+				expect(
+					acksFrom(x, x.G, mark.sent).map((a): unknown[] => [
+						a.candidate,
+						a.agreed,
+						a.reason
+					])
+				).to.deep.equal([
+					[other, false, CONFLICT_TEXTS.unknown],
+					[x.cand, true, '']
+				]);
 			});
 		});
 });
