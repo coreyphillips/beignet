@@ -213,9 +213,12 @@ export const ASSET_CONVERSION_FUNDING_TEXTS = {
 		'Asset conversion funding is unanswered; the channel stays quiet until the conversion is cancelled',
 	releasedUpdate:
 		'Peer updated a channel whose asset conversion funding is released',
-	/** Since #2151 Step 4c2 it refuses only the cooperative close (2.2). */
+	/**
+	 * Since #2151 Step 4c2 it refuses only the cooperative close (2.2).
+	 * Since Step 6c1 (section 8) it names the two ways out.
+	 */
 	releasedClose:
-		'This channel cannot close while its asset conversion funding is released',
+		'This channel cannot close while its asset conversion funding is released; cancel the conversion or wait for it to confirm',
 	/** A force close of a released entry whose scope did not read (#2151 Step 4c2, 2.3). */
 	unreadableClose:
 		'This channel cannot force close while its asset conversion records do not read',
