@@ -206,6 +206,12 @@ export interface IFinalBranchReaders {
 	revertedConversions(channelId: string): IRevertedConversion[];
 	/** Append `conversion-revert-told` (section 4); false when already written. */
 	recordConversionRevertTold(channelId: string, digest: string): boolean;
+	/**
+	 * Our own commitment at `height` on a conversion candidate is revoked:
+	 * the parent's current local commitment height is past it (#2151 Step
+	 * 6a, v1.1 item 10). A read that throws counts as revoked.
+	 */
+	candidateOwnRevoked(channelId: string, height: bigint): boolean;
 	/** Append the residual, `conversion-reverted-confirmed` (section 5, v1.4 item 1); false when already written. */
 	recordConversionRevertedConfirmed(
 		channelId: string,
@@ -248,7 +254,8 @@ export interface IFinalBranchReaders {
 	): IConversionOfFunding | undefined;
 	/**
 	 * Whether the latest record's conversion holds `reconcile` after its
-	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7): one count of the
+	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7), or a reverted
+	 * candidate's residual is on disk (#2151 Step 6a, v1.1 item 8): one count of the
 	 * channel's `channel-type` and `conversion` rows, generation 6 only, and
 	 * the scope read again only when that count changed. It throws when the
 	 * channel has a record and `conversion` rows whose scope does not read

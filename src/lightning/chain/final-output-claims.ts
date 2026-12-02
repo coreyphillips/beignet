@@ -329,6 +329,16 @@ export function finalOpeningOutputClaims(
 				readers.finalConversion(channelId, branch.digest ?? ''),
 				'candidate'
 			);
+			// A candidate branch at N is revoked as the parent's commitments
+			// at N are (#2151 Step 6a, v1.1 item 10): the peer's by the store's
+			// secret at N, ours once the parent's local height passed N. While
+			// a candidate is released no round passes N, and an adopted one is
+			// claimed as its record's branch.
+			peerSecret = (s): Buffer | undefined =>
+				readers.loadFinalPeerSecret(channelId, s.height, s.point).secret ??
+				undefined;
+			ownRevoked = (height): boolean =>
+				readers.candidateOwnRevoked(channelId, height);
 		} else {
 			const era = branch.era ?? 0;
 			ledger = readers.loadFinalEraResolutionStates(channelId, era);

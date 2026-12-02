@@ -1350,6 +1350,8 @@ export class SqliteStorage implements IStorageBackend {
 				this.recordConversionRevertTold(id, digest),
 			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
 				this.recordConversionRevertedConfirmed(id, digest, txid, height),
+			candidateOwnRevoked: (id, height): boolean =>
+				this.candidateOwnRevoked(id, height),
 			conversionLockState: (
 				id,
 				digest
@@ -4457,6 +4459,33 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
+	/**
+	 * Our own commitment at `height` on a conversion candidate is revoked
+	 * (#2151 Step 6a, v1.1 item 10): the parent's current local commitment
+	 * height is past it. On a plain ledger that is its update status's
+	 * local height; on an asset one its committed round, or before the peer
+	 * revoked, our own `(height + 1)/local-revoke`. Never
+	 * `finalOwnCommitmentRevoked`, which answers false in the current era. A
+	 * read that throws counts as revoked, so such a commitment is never
+	 * offered nor claimed as ours.
+	 */
+	private candidateOwnRevoked(channelId: string, height: bigint): boolean {
+		try {
+			if (!this.assetChannel(channelId))
+				return (
+					BigInt(this.loadFinalUpdateStatus(channelId)?.localHeight ?? 0) >
+					height
+				);
+			return (
+				assetUpdateHistory(this, channelId).stages.has(
+					height + 1n + '/local-revoke'
+				) || assetSpliceUpdateHead(this, channelId).nextNumber - 1n > height
+			);
+		} catch {
+			return true;
+		}
+	}
+
 	/** The host heard of the revert (#2151 Step 6a, section 4): once per reverted digest; false when already. */
 	private recordConversionRevertTold(
 		channelId: string,
@@ -4613,7 +4642,8 @@ export class SqliteStorage implements IStorageBackend {
 
 	/**
 	 * Whether the latest record's conversion holds `reconcile` after its
-	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7). One row count, in
+	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7), or since #2151 Step 6a
+	 * (v1.1 item 8) a reverted candidate's residual is on disk. One row count, in
 	 * generation 6 only; the scope is read again only when the count
 	 * changed, so an update gate does not parse it on each call. A record
 	 * with `conversion` rows whose scope does not read strictly throws, and
@@ -4637,6 +4667,18 @@ export class SqliteStorage implements IStorageBackend {
 
 	private readConversionHeld(channelId: string): boolean {
 		if (!this.finalBranchRows(channelId, 'conversion')) return false;
+		// A reverted candidate seen at a block height after its revert holds
+		// the channel, recorded or not (#2151 Step 6a, v1.1 item 8): its spend
+		// of the parent took the parent's output. It stays held if the
+		// candidate later leaves the chain again (N5). Read tolerantly, so an
+		// unrecorded channel's unreadable scope keeps its answer; a recorded
+		// one's throws below.
+		if (
+			this.finalConversions(channelId, true).some(
+				(c): boolean => !!c.revertedConfirmed
+			)
+		)
+			return true;
 		const record = this.channelTypeState(channelId)?.records.at(-1);
 		if (!record) return false;
 		const funding = outpointOf(record.funding);
