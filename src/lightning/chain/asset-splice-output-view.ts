@@ -2,6 +2,7 @@ import { decodeRevokeAndAckMessage } from '../message/channel-commitment';
 import {
 	assetUpdateHistory,
 	inFlightAssetUpdates,
+	spliceBoundDigest,
 	type IAssetUpdatePeerExit
 } from '../storage/asset-update-history';
 import { Transaction } from 'bitcoinjs-lib';
@@ -583,8 +584,15 @@ function branchPayoutViews(
 				holder === 'local' ? b.localCommitment : b.remoteCommitment
 			);
 			if (tx.getId() !== parent.getId()) continue;
+			// A receipt at the era's seed of 0 has no digest and matches the
+			// seed with none; one with a digest there is refused (#2151 Step
+			// 5c2b2, v1.1 item 1). The era's own seed height keys it, so a
+			// past era reads it as the current one does.
 			const state = history.states.get(BigInt(e.stateNumber));
-			if (!state || state.digest !== e.priorDigest)
+			if (
+				!state ||
+				spliceBoundDigest(history.seedHeight, state) !== e.priorDigest
+			)
 				throw Error(
 					'Historical asset splice is missing its signed predecessor'
 				);

@@ -2,7 +2,9 @@ import { deserialize, serialize } from 'v8';
 import { channelTypeRecordsOf } from '../storage/final-channel-type';
 import {
 	assetUpdateHistory,
-	refuseRecordedAssetSplice
+	currentAssetSeedHeight,
+	refuseRecordedAssetSplice,
+	spliceBoundDigest
 } from '../storage/asset-update-history';
 import type {
 	IAssetUpdateHtlcSigner,
@@ -412,9 +414,14 @@ export class AssetSpliceSignatureRound {
 		if (this.authority.exitRequest(this.id))
 			throw new Error('Asset splice channel is closing');
 		const head = this.store.assetSpliceUpdateHead(this.id);
+		// An asset record's seed of 0 reads as state 0, with no ledger and no
+		// digest (#2151 Step 5c2b2, decision 1).
 		if (
 			head.inProgress ||
-			(head.committed?.digest ?? undefined) !== this.ledger?.digest
+			spliceBoundDigest(
+				currentAssetSeedHeight(this.store, this.id),
+				head.committed
+			) !== this.ledger?.digest
 		)
 			throw new Error('Signed asset funding parent has changed');
 		if (!ctx) return;

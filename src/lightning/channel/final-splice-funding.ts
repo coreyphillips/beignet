@@ -18,6 +18,10 @@ import {
 	recordAssetSpliceFundingPhase,
 	type IAssetSpliceReleaseContext
 } from '../storage/asset-splice-exit-proofs';
+import {
+	currentAssetSeedHeight,
+	spliceBoundDigest
+} from '../storage/asset-update-history';
 import type { FinalOpeningAuthority } from '../storage/final-opening-authority';
 import type { FinalFundingWitnessSigner } from '../storage/final-opening-funding';
 import {
@@ -233,10 +237,15 @@ function prepareFinalSpliceFunding(
 		if (!proofContext || !receipt) return;
 		const channel = id.toString('hex'),
 			head = proofContext.store.assetSpliceUpdateHead(channel);
+		// A receipt at an asset record's seed of 0 has no digest, as at an
+		// opening's state 0 (#2151 Step 5c2b2, decision 1).
 		if (
 			head.inProgress ||
 			(head.committed?.height ?? '0') !== receipt.stateNumber ||
-			head.committed?.digest !== receipt.priorDigest
+			spliceBoundDigest(
+				currentAssetSeedHeight(proofContext.store, channel),
+				head.committed
+			) !== receipt.priorDigest
 		)
 			throw new Error(
 				'Asset funding requires the current irrevocable update state'

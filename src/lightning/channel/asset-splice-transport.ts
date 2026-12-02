@@ -6,7 +6,8 @@ import { channelTypeRecordsOf } from '../storage/final-channel-type';
 import { assetUpdateFundingMembers } from '../storage/asset-splice-exit-proofs';
 import {
 	assetUpdateHistory,
-	refuseRecordedAssetSplice
+	refuseRecordedAssetSplice,
+	spliceBoundDigest
 } from '../storage/asset-update-history';
 import { INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER } from '../node/config';
 import { Transaction } from 'bitcoinjs-lib';
@@ -350,6 +351,12 @@ export class AssetSpliceTransport {
 			adopted?.candidate.fundingRoot ??
 			opening.session.assetEvidence?.fundingRoot;
 		if (!root) return;
+		// An asset record's seed of 0 binds no digest, as an opening's state 0
+		// (#2151 Step 5c2b2, decision 1); the record is asset here.
+		const priorDigest = spliceBoundDigest(
+			record && BigInt(record.stateNumber),
+			secured
+		);
 
 		return {
 			parent,
@@ -358,7 +365,7 @@ export class AssetSpliceTransport {
 			root,
 			state: secured?.height ?? adopted?.stateNumber ?? '0',
 			htlcDeadline: this.htlcDeadline(secured?.htlcs ?? []),
-			...(secured && { priorDigest: secured.digest })
+			...(priorDigest && { priorDigest })
 		};
 	}
 	private selected(id: string): FundingParent | undefined {

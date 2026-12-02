@@ -89,6 +89,12 @@ export interface IAssetSpliceChannelTerms {
 	dust: bigint;
 }
 
+/**
+ * The context still names the device's current parent. Its rule, a prior
+ * digest at every state above 0 and none at state 0, is the host contract;
+ * an asset record's seed at 0 follows it as an opening's state 0 does
+ * (#2151 Step 5c2b2, decision 1).
+ */
 function fresh(ctx: IAssetSpliceContext): void {
 	const current = ctx.currentParent();
 	if (

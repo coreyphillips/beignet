@@ -309,17 +309,43 @@ export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 }
 
 /**
+ * The prior digest an asset splice binds at a secured state (#2151 Step
+ * 5c2b2, decision 1): none at an asset record's seed of 0, as at an
+ * opening's state 0, else the state's own. The record keeps its seed's
+ * digest, and a conversion over the seed, the first update round and the
+ * claim views of the record's own commitments still bind it (v1.2 item 4);
+ * only what an asset splice binds and checks at state 0 changes. The rule
+ * keys on the era's seed height, not on the state's height alone (v1.1
+ * item 12), so a past era's history reads it as the current one does.
+ */
+export function spliceBoundDigest(
+	seedHeight: bigint | undefined,
+	state: Pick<IAssetUpdateSecured, 'height' | 'digest'> | undefined
+): string | undefined {
+	if (!state || (seedHeight === 0n && state.height === '0')) return undefined;
+	return state.digest;
+}
+
+/** The current asset record's state number N, the seed height of `assetUpdateHistory`; none with no asset record. */
+export function currentAssetSeedHeight(
+	store: SqliteStorage,
+	id: string
+): bigint | undefined {
+	const record = currentAssetRecord(store, id);
+	return record && BigInt(record.stateNumber);
+}
+
+/**
  * The asset splice refusal of a converted channel, by its current type
  * (#2151 Step 5c2b1, section 1 with v1.1 items 9 and 13 and v1.2 items 2
  * and 3), at every site that refused a record in #2151 step 2a: the
  * transport's start, the peer's STFU and its binding, the signature round
  * and the proof retention. A record whose type is plain keeps step 2a's
- * text. An asset record splices once the state a splice binds, the
- * committed state, is past the record's own N: at N, its seed, the parent
- * holds commitment transactions and no wires, which only Step 5c2b2 reads.
- * While round N + 1 is secured but not acknowledged the committed state is
- * still N, so the seed text holds. The state numbers are strings, so they
- * compare as numbers. A channel with no record is not refused here.
+ * text. An asset record splices at any secured state, its seed included
+ * (#2151 Step 5c2b2, section 1): at the seed the parent is a member the
+ * conversion created, whose commitments are transactions and hold no HTLC
+ * (section 3), and at a seed of 0 the splice binds no prior digest
+ * (decision 1). A channel with no record is not refused here.
  */
 export function refuseRecordedAssetSplice(
 	store: SqliteStorage,
@@ -330,14 +356,8 @@ export function refuseRecordedAssetSplice(
 			? store.loadFinalChannelTypeRecords(id)
 			: []
 	).at(-1);
-	if (!record) return;
-	if (record.type !== 'asset')
+	if (record && record.type !== 'asset')
 		throw new Error(
 			'Splices of a channel with a recorded type change are not supported yet'
-		);
-	const committed = assetSpliceUpdateHead(store, id).committed;
-	if (!committed || BigInt(committed.height) <= BigInt(record.stateNumber))
-		throw new Error(
-			'Asset splice of a converted channel needs an update round since its conversion'
 		);
 }
