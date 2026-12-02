@@ -344,7 +344,9 @@ export type ConversionHostCallName =
 	// #2151 Step 5b (contract 6.5): member 13.
 	| 'retractConversionFunding'
 	// #2151 Step 6a (contract section 4, v1.1 item 16): member 14.
-	| 'revertConversionFunding';
+	| 'revertConversionFunding'
+	// #2151 Step 6c1 (contract section 1): member 15.
+	| 'signConversionCancel';
 
 export interface IConversionHostCall {
 	side: 0 | 1;
@@ -470,6 +472,15 @@ export class ConversionHostStub {
 	 * revertConversionFunding, the same way.
 	 */
 	lockRevert: (ctx: IConversionRevertContext) => unknown = () => undefined;
+	/**
+	 * #2151 Step 6c1 (contract section 1): answers signConversionCancel. By
+	 * default `stubSignCancel`, P6's recipe: every input of the context to
+	 * one stub coin output, signed with the stub coins' key. Throw, reject or
+	 * return `never()` to decline or hang; return a promise to delay.
+	 */
+	signCancel: (ctx: IConversionCancelContext) => unknown = (
+		ctx
+	): IConversionCancelSigned => stubSignCancel(ctx);
 	/** Side i's store, which the pair sets (the stub's receipt reads the opening from it). */
 	storeOf?: () => SqliteStorage;
 	/** The description this host's describeConversion returned, by the attempt. */
@@ -733,6 +744,20 @@ export class ConversionHostStub {
 			revertConversionFunding: (ctx: IConversionRevertContext) =>
 				this.record('revertConversionFunding', [ctx], () =>
 					Promise.resolve().then(() => this.lockRevert(ctx) as void)
+				),
+			// #2151 Step 6c1 (contract section 1): member 15, recorded with
+			// its context as member 14 is.
+			signConversionCancel: (
+				ctx: IConversionCancelContext
+			): Promise<IConversionCancelSigned> =>
+				this.record(
+					'signConversionCancel',
+					[ctx],
+					(): Promise<IConversionCancelSigned> =>
+						Promise.resolve().then(
+							(): IConversionCancelSigned =>
+								this.signCancel(ctx) as IConversionCancelSigned
+						)
 				)
 		};
 	}
@@ -764,6 +789,37 @@ export interface IConversionRevertContext {
 }
 
 /**
+ * The context of member 15 (#2151 Step 6c1, section 1), mirrored from the
+ * contract as `IAssetConversionCancel`. The source type does not exist on
+ * the base.
+ */
+export interface IConversionCancelContext {
+	channelId: string;
+	peer: string;
+	attempt: Buffer;
+	direction: 'to-asset' | 'to-bitcoin';
+	finalDigest: string;
+	candidateTxid: string;
+	unsigned: Transaction;
+	inputs: {
+		inputIndex: number;
+		txid: string;
+		vout: number;
+		script: Buffer;
+		value: bigint;
+	}[];
+	candidateFeeSats: bigint;
+	feeratePerKw: number;
+	cause: 'operator' | 'timeout';
+}
+
+/** What member 15 returns (#2151 Step 6c1, section 1): `IAssetConversionCancelSigned`. */
+export interface IConversionCancelSigned {
+	transaction: Transaction;
+	prevouts: { scripts: Buffer[]; values: bigint[] };
+}
+
+/**
  * The context of members 11 and 12 (#2151 Step 5a, section 8), mirrored
  * from the contract: `IAssetSpliceConfirmation` plus `peer`, `attempt` and
  * `direction`. The source type does not exist on the base.
@@ -791,6 +847,9 @@ export interface IConversionLockHost {
 	confirmConversionFunding(ctx: IConversionFundingContext): Promise<void>;
 	retractConversionFunding(ctx: IConversionFundingContext): Promise<void>;
 	revertConversionFunding(ctx: IConversionRevertContext): Promise<void>;
+	signConversionCancel(
+		ctx: IConversionCancelContext
+	): Promise<IConversionCancelSigned>;
 }
 
 /** The tenth member as the stub supplies it (#2151 Step 4c1, section 4). */
@@ -2508,6 +2567,103 @@ export function stubCoinWitnesses(
 		);
 		return [Buffer.from(ecc.signSchnorr(hash, secret))];
 	});
+}
+
+/** One input a stub cancel spends: its outpoint, its prevout and how it is signed. */
+export interface IStubCancelInput {
+	txid: string;
+	vout: number;
+	script: Buffer;
+	value: bigint;
+	/** Sign it with the stub coins' key (default true); false leaves a 64-byte zero witness. */
+	sign?: boolean;
+	sequence?: number;
+}
+
+/**
+ * A signed stub cancel (#2151 Step 6c1, P6's `cancelOf`): `inputs` in
+ * order, one P2TR output of the stub key (or `outputScript`), and `fee`,
+ * by default the larger of the candidate's fee plus 1 sat per vbyte of the
+ * cancel's own size and `feeratePerKw` over its weight. Each input is
+ * signed key-path with SIGHASH_DEFAULT over every input's prevout.
+ */
+export function stubCancelTransaction(
+	inputs: readonly IStubCancelInput[],
+	options: {
+		candidateFeeSats: bigint;
+		feeratePerKw: number;
+		fee?: (tx: Transaction) => bigint;
+		outputScript?: Buffer;
+		version?: number;
+		locktime?: number;
+	}
+): IConversionCancelSigned {
+	const { secret, script } = stubCoinKey();
+	const tx = new Transaction();
+	tx.version = options.version ?? 2;
+	tx.locktime = options.locktime ?? 0;
+	for (const input of inputs)
+		tx.addInput(
+			Buffer.from(input.txid, 'hex').reverse(),
+			input.vout,
+			input.sequence ?? 0xfffffffd
+		);
+	const total = inputs.reduce((a, i): bigint => a + i.value, 0n);
+	tx.addOutput(options.outputScript ?? Buffer.from(script), 0);
+	const scripts = inputs.map((i): Buffer => Buffer.from(i.script));
+	const values = inputs.map((i): bigint => i.value);
+	const sign = (): void => {
+		inputs.forEach((input, k): void => {
+			if (input.sign === false) {
+				tx.setWitness(k, [Buffer.alloc(64)]);
+				return;
+			}
+			const hash = tx.hashForWitnessV1(
+				k,
+				scripts,
+				values.map((v): number => Number(v)),
+				Transaction.SIGHASH_DEFAULT
+			);
+			tx.setWitness(k, [Buffer.from(ecc.signSchnorr(hash, secret))]);
+		});
+	};
+	sign();
+	const floor = (t: Transaction): bigint => {
+		const relay = options.candidateFeeSats + BigInt(t.virtualSize());
+		const target = BigInt(
+			Math.ceil((options.feeratePerKw * t.weight()) / 1000)
+		);
+		return relay > target ? relay : target;
+	};
+	const fee = (options.fee ?? floor)(tx);
+	tx.outs[0].value = Number(total - fee);
+	sign();
+	return { transaction: tx, prevouts: { scripts, values } };
+}
+
+/** The stub host's member 15: every input of the context, at the floor (P6's `cancelOf`). */
+export function stubSignCancel(
+	ctx: IConversionCancelContext
+): IConversionCancelSigned {
+	if (!ctx.inputs.length)
+		throw new Error('The stub host has no input to cancel');
+	for (const input of ctx.inputs)
+		if (!Buffer.from(input.script).equals(stubCoinKey().script))
+			throw new Error('The stub signs only its own coins');
+	return stubCancelTransaction(
+		ctx.inputs.map(
+			(i): IStubCancelInput => ({
+				txid: i.txid,
+				vout: i.vout,
+				script: Buffer.from(i.script),
+				value: BigInt(i.value)
+			})
+		),
+		{
+			candidateFeeSats: BigInt(ctx.candidateFeeSats),
+			feeratePerKw: ctx.feeratePerKw
+		}
+	);
 }
 
 /**

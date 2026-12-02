@@ -1,0 +1,326 @@
+/**
+ * #2151 Step 6c1, contract section 13 C1 and C3 to C12, and X1: the
+ * cancel's refusals (section 3 step 1, v1.1 items 6 and 11) and the close
+ * text (section 8). Each refusal is asserted by its text, with nothing
+ * written, broadcast or asked of the host, and each case runs on both
+ * pairs: the plain parent (a conversion to an asset) and the asset parent
+ * (to bitcoin). C2 has no engine site (NIT-7): it is the CLI's L2.
+ */
+import { expect } from 'chai';
+import sinon from 'sinon';
+import { scratch } from './helpers/channel-type-pairs';
+import { PAIR_HEIGHT } from './helpers/conversion-managers';
+import {
+	adoptBoth,
+	DIRECTION,
+	lockRunOf,
+	PAIRS,
+	plantClose
+} from './helpers/conversion-lock';
+import { revertSide } from './helpers/conversion-revert';
+import {
+	eventOf,
+	fundingPair,
+	giverSide,
+	internalHash,
+	plant
+} from './helpers/conversion-funding';
+import {
+	report,
+	SCRIPT,
+	settleLong,
+	type IExitPair
+} from './helpers/conversion-two-exits';
+import {
+	conflictOptions,
+	conflictTx,
+	factsOf,
+	inputsOf,
+	plantSimpleClose,
+	verdictOn,
+	writeLocalLockRow,
+	type IConflictPair
+} from './helpers/conversion-conflict';
+import {
+	CANCEL_BASE_TEXTS,
+	CANCEL_TEXTS,
+	CancelPort,
+	cancelCallsOf,
+	cancelOn,
+	cancelPair,
+	cancelRows,
+	cancelled,
+	castsOf,
+	refusalKindOf,
+	type ICancelPair
+} from './helpers/conversion-cancel';
+
+/** Side i's cancel is refused with `text`; nothing is written, broadcast or asked. */
+async function refused(
+	x: ICancelPair,
+	i: 0 | 1,
+	text: string,
+	what: string
+): Promise<void> {
+	const rows = cancelRows(x, i).length;
+	const calls = cancelCallsOf(x, i).length;
+	const casts = x.p.broadcasts[i].length;
+	const out = await cancelOn(x, i);
+	expect(out, what).to.deep.equal({ error: text });
+	await settleLong(x.p);
+	expect(cancelRows(x, i).length, what + ': no row').to.equal(rows);
+	expect(cancelCallsOf(x, i).length, what + ': no host call').to.equal(calls);
+	expect(x.p.broadcasts[i].length, what + ': no broadcast').to.equal(casts);
+}
+
+/** A planted close leaves side i's view. */
+function unplantClose(x: Pick<IExitPair, 'p'>, i: 0 | 1): void {
+	(
+		x.p.managers[i] as unknown as {
+			finalObservedClose: Map<string, unknown>;
+		}
+	).finalObservedClose.delete(x.p.id);
+}
+
+/** The candidate leaves side i's view again: no sighting, no depth. */
+function unsee(x: IExitPair, i: 0 | 1): void {
+	report(x, i, x.cand, undefined);
+	x.p.managers[i].forgetFinalFundingConfirmation(x.p.channelId, x.cand);
+}
+
+describe('Asset conversion cancel 2 (#2151 Step 6c1, C and X1: the refusals and the close text)', function () {
+	this.timeout(150000);
+	const s = scratch('conversion-cancel-2-');
+	after(() => s.release());
+	afterEach(() => sinon.restore());
+
+	for (const kind of PAIRS)
+		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
+			it('C1. a manager whose host lacks the conversion members refuses with notOffered (section 3 check 1)', async () => {
+				const x = await cancelPair(s, kind);
+				x.p.crash(x.G, { conversion: false });
+				await x.p.reconnect();
+				await settleLong(x.p);
+				await refused(x, x.G, CANCEL_TEXTS.notOffered, 'no complete host');
+			});
+
+			it('C3. an unknown channel, a channel never released and an adopted conversion answer noReleased; a reverted one "Asset conversion was reverted" (section 3 check 3)', async () => {
+				const x = await cancelPair(s, kind);
+				const other = 'ee'.repeat(32);
+				const unknown = {
+					p: { ...x.p, id: other, channelId: Buffer.from(other, 'hex') }
+				};
+				expect(
+					await cancelOn(unknown, x.G),
+					'an unknown channel'
+				).to.deep.equal({ error: CANCEL_TEXTS.noReleased });
+				const ports: IConflictPair['ports'] = [
+					new CancelPort(),
+					new CancelPort()
+				];
+				const fresh = await fundingPair(
+					s,
+					kind,
+					conflictOptions(ports, [undefined, undefined], {})
+				);
+				expect(
+					await cancelOn({ p: fresh }, giverSide(fresh)),
+					'a channel never released'
+				).to.deep.equal({ error: CANCEL_TEXTS.noReleased });
+				expect(await revertSide(x, x.G), 'the giver reverts').to.equal('ok');
+				await settleLong(x.p);
+				await refused(x, x.G, CANCEL_TEXTS.reverted, 'reverted');
+				const y = await cancelPair(s, kind);
+				const r = await lockRunOf(y.p);
+				await adoptBoth(r);
+				for (const i of [y.G, y.K])
+					await refused(
+						y,
+						i,
+						CANCEL_TEXTS.noReleased,
+						'side ' + i + ', adopted'
+					);
+			});
+
+			it("C4. a released entry whose scope does not read refuses with ACT's unreadable text, passed through (section 3 check 4)", async () => {
+				const x = await cancelPair(s, kind);
+				const digest = String(
+					eventOf(x.p.stores[x.G], x.p.id, 'conversion-exits')!.digest
+				);
+				plant(x.p.stores[x.G], x.p.id, { kind: 'conversion-other', digest });
+				x.p.crash(x.G);
+				await x.p.reconnect();
+				await settleLong(x.p);
+				await refused(
+					x,
+					x.G,
+					CANCEL_TEXTS.unreadable + CANCEL_BASE_TEXTS.invalidExits,
+					'unreadable'
+				);
+			});
+
+			it('C5. a side with no reserved input refuses with noInput: the taker of the one-coin layout (section 3 check 5)', async () => {
+				const x = await cancelPair(s, kind);
+				expect(factsOf(x, x.K).localInputs, 'fixture').to.deep.equal([]);
+				await refused(x, x.K, CANCEL_TEXTS.noInput, 'the taker');
+			});
+
+			it("C6. each of check 6's kinds refuses in the cancel's words: a sighting at a height, a confirmed close, an exit requested, our local on disk, and (plain) a simple close started (section 3 check 6, v1.1 item 6)", async () => {
+				const x = await cancelPair(s, kind);
+				report(x, x.G, x.cand, PAIR_HEIGHT + 1, false);
+				await settleLong(x.p);
+				await refused(x, x.G, CANCEL_TEXTS.inBlock, 'a sighting at a height');
+				unsee(x, x.G);
+				plantClose(x, x.G, x.parent + ':' + x.parentIndex);
+				await refused(x, x.G, CANCEL_TEXTS.closedChannel, 'a confirmed close');
+				unplantClose(x, x.G);
+				x.p.stores[x.G].requestFinalOpeningExit(x.p.id, internalHash(x.parent));
+				await refused(x, x.G, CANCEL_TEXTS.exitRequested, 'an exit requested');
+				const y = await cancelPair(s, kind);
+				writeLocalLockRow(y, y.G);
+				await refused(y, y.G, CANCEL_TEXTS.lockOnDisk, 'our local on disk');
+				if (kind === 'plain') {
+					const z = await cancelPair(s, kind);
+					plantSimpleClose(z, z.G);
+					await refused(z, z.G, CANCEL_TEXTS.closeStarted, 'a simple close');
+				}
+			});
+
+			it('C7. a recorded cancel is answered again, after check 6: with the candidate since seen at a height the repeat answers inBlock (section 3 check 7)', async () => {
+				const x = await cancelPair(s, kind);
+				const first = await cancelled(x, x.G);
+				const again = await cancelOn(x, x.G);
+				expect(again, 'the repeat').to.deep.equal({
+					result: { ...first, repeated: true }
+				});
+				expect(cancelCallsOf(x, x.G), 'the host asked once').to.have.length(1);
+				report(x, x.G, x.cand, PAIR_HEIGHT + 1, false);
+				await settleLong(x.p);
+				const casts = castsOf(x, x.G, first.cancelTxid);
+				expect(await cancelOn(x, x.G), 'a lost cancel').to.deep.equal({
+					error: CANCEL_TEXTS.inBlock
+				});
+				expect(
+					castsOf(x, x.G, first.cancelTxid),
+					'not broadcast again'
+				).to.equal(casts);
+			});
+
+			it('C8. a manager with no chain port refuses with noChain (section 3 check 8)', async () => {
+				const x = await cancelPair(s, kind, {}, { ports: ['none', 'none'] });
+				await refused(x, x.G, CANCEL_TEXTS.noChain, 'no port');
+			});
+
+			it('C9. no feerate option and no estimate refuses with noFeerate; the option alone goes (section 3 check 9, v1.1 item 24)', async () => {
+				const x = await cancelPair(s, kind);
+				x.p.feerateEstimates[x.G] = async (): Promise<undefined> => undefined;
+				await refused(x, x.G, CANCEL_TEXTS.noFeerate, 'no estimate');
+				const out = await cancelOn(x, x.G, { feeratePerKw: 1000 });
+				expect(out.error, 'the option alone').to.equal(undefined);
+			});
+
+			it('C10. two refusals at once answer the earlier check: noInput before lockOnDisk, lockOnDisk before conflicted, noChain before noFeerate (section 3 step 1)', async () => {
+				const x = await cancelPair(s, kind);
+				writeLocalLockRow(x, x.K);
+				await refused(x, x.K, CANCEL_TEXTS.noInput, 'noInput and lockOnDisk');
+				const y = await cancelPair(s, kind);
+				y.p.link.drop((m): boolean => m.name === 'custom:64');
+				verdictOn(y, y.G, conflictTx(y).getId(), inputsOf(y, y.G)[0]);
+				await settleLong(y.p);
+				writeLocalLockRow(y, y.G);
+				await refused(
+					y,
+					y.G,
+					CANCEL_TEXTS.lockOnDisk,
+					'lockOnDisk and conflicted'
+				);
+				const z = await cancelPair(s, kind, {}, { ports: ['none', 'none'] });
+				z.p.feerateEstimates[z.G] = async (): Promise<undefined> => undefined;
+				await refused(z, z.G, CANCEL_TEXTS.noChain, 'noChain and noFeerate');
+			});
+
+			it("C11. revertRefusal answers each kind with 6a's text unchanged, and an unexpected throw is other, which the cancel answers as unreadable (v1.1 item 6)", async () => {
+				const x = await cancelPair(s, kind);
+				const m = x.p.managers[x.G];
+				expect(refusalKindOf(m, x.p.id), 'none').to.equal(undefined);
+				report(x, x.G, x.cand, PAIR_HEIGHT + 1, false);
+				await settleLong(x.p);
+				expect(refusalKindOf(m, x.p.id), 'inBlock').to.deep.equal({
+					kind: 'inBlock',
+					text: CANCEL_BASE_TEXTS.revertInBlock
+				});
+				unsee(x, x.G);
+				plantClose(x, x.G, x.parent + ':' + x.parentIndex);
+				expect(refusalKindOf(m, x.p.id), 'closed').to.deep.equal({
+					kind: 'closed',
+					text: CANCEL_BASE_TEXTS.revertClosed
+				});
+				unplantClose(x, x.G);
+				const checks = m as unknown as { revertChecks?: unknown };
+				expect(
+					checks.revertChecks,
+					'not implemented: ChannelManager.revertChecks'
+				).to.be.a('function');
+				sinon
+					.stub(checks as { revertChecks: () => unknown }, 'revertChecks')
+					.throws(new Error('disk I/O error'));
+				expect(refusalKindOf(m, x.p.id), 'other').to.deep.equal({
+					kind: 'other',
+					text: 'disk I/O error'
+				});
+				await refused(
+					x,
+					x.G,
+					CANCEL_TEXTS.unreadable + 'disk I/O error',
+					'other'
+				);
+				sinon.restore();
+				x.p.stores[x.G].requestFinalOpeningExit(x.p.id, internalHash(x.parent));
+				expect(refusalKindOf(m, x.p.id), 'exit').to.deep.equal({
+					kind: 'exit',
+					text: CANCEL_BASE_TEXTS.revertExit
+				});
+				const y = await cancelPair(s, kind);
+				writeLocalLockRow(y, y.G);
+				expect(refusalKindOf(y.p.managers[y.G], y.p.id), 'lock').to.deep.equal({
+					kind: 'lock',
+					text: CANCEL_BASE_TEXTS.revertLocked
+				});
+				if (kind === 'plain') {
+					plantSimpleClose(y, y.K);
+					expect(
+						refusalKindOf(y.p.managers[y.K], y.p.id),
+						'closing'
+					).to.deep.equal({
+						kind: 'closing',
+						text: CANCEL_BASE_TEXTS.revertClosing
+					});
+				}
+			});
+
+			it('C12. a verdict held refuses with conflicted, in memory and read back from its row after a restart (section 3 check 6b, v1.1 item 11)', async () => {
+				const x = await cancelPair(s, kind);
+				x.p.link.drop((m): boolean => m.name === 'custom:64');
+				verdictOn(x, x.G, conflictTx(x).getId(), inputsOf(x, x.G)[0]);
+				await settleLong(x.p);
+				await refused(x, x.G, CANCEL_TEXTS.conflicted, 'in memory');
+				await x.p.restart(x.G);
+				await settleLong(x.p);
+				await refused(x, x.G, CANCEL_TEXTS.conflicted, 'its row');
+			});
+
+			it('X1. initiateShutdown on a released channel answers the new close text on both sides (section 8)', async () => {
+				const x = await cancelPair(s, kind);
+				for (const i of [x.G, x.K]) {
+					x.p.managers[i].setMonitorDestinationScript(SCRIPT);
+					expect(
+						x.p.managers[i].initiateShutdown(x.p.channelId, SCRIPT),
+						'side ' + i
+					).to.deep.include({
+						ok: false,
+						error: CANCEL_BASE_TEXTS.releasedClose
+					});
+				}
+			});
+		});
+});

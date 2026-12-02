@@ -788,18 +788,23 @@ export function writeConflict(
 	}
 }
 
-/** The manager's private dry refusal (section 6), asserted present. */
+/**
+ * The manager's private dry refusal (section 6), asserted present: its
+ * text. Since #2151 Step 6c1 (v1.1 item 6) the member answers `{ kind,
+ * text }`; either shape gives the text here, so 6b's pins read the same.
+ */
 export function revertRefusalOf(
 	m: ChannelManager,
 	id: string
 ): string | undefined {
-	const fn = (
-		m as unknown as { revertRefusal?: (id: string) => string | undefined }
-	).revertRefusal;
+	const fn = (m as unknown as { revertRefusal?: (id: string) => unknown })
+		.revertRefusal;
 	expect(fn, 'not implemented: ChannelManager.revertRefusal').to.be.a(
 		'function'
 	);
-	return fn!.call(m, id);
+	const out = fn!.call(m, id);
+	if (out && typeof out === 'object') return (out as { text?: string }).text;
+	return out as string | undefined;
 }
 
 interface IExchangeView {

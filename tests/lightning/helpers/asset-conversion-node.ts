@@ -54,18 +54,23 @@ export const CONVERSION_LOCK_MEMBERS = [
 	'revertConversionFunding'
 ] as const;
 
+/** The cancel member of #2151 Step 6c1 (contract section 1): member 15. */
+export const CONVERSION_CANCEL_MEMBERS = ['signConversionCancel'] as const;
+
 /**
- * The fourteen conversion members of a host, which
+ * The fifteen conversion members of a host, which
  * completeAssetConversionHost requires beside its version and margin
- * since Step 6a (6a contract section 4; thirteen since Step 5b, contract
- * 6.5; ten since Step 4c1, contract section 4; nine since Step 4b,
- * contract 9.5).
+ * since Step 6c1 (6c1 contract section 1; fourteen since Step 6a, 6a
+ * contract section 4; thirteen since Step 5b, contract 6.5; ten since Step
+ * 4c1, contract section 4; nine since Step 4b, contract 9.5). On a base
+ * before 6c1 the fifteenth is an extra member, which no gate reads.
  */
 export const CONVERSION_HOST_MEMBERS = [
 	...CONVERSION_3B_MEMBERS,
 	...CONVERSION_SIGNING_MEMBERS,
 	...CONVERSION_FUNDING_MEMBERS,
-	...CONVERSION_LOCK_MEMBERS
+	...CONVERSION_LOCK_MEMBERS,
+	...CONVERSION_CANCEL_MEMBERS
 ] as const;
 
 /** Every key of the conversion surface: the six members, the version and the margin. */
