@@ -159,6 +159,17 @@ one funding on one side and two on the other.
    request about it, from a durable list, so a restart on one side cannot
    leave the other mid-splice.
 
+A released asset conversion ([Asset conversion splice](ASSET-CONVERSION-SPLICE.md))
+rides the same two messages directly on its channel, with no `stfu`: its
+quiet already refuses every update on both sides, so none can cross between
+the two reverts. Each side watches all of the candidate's own inputs, its own
+coins included. A request unanswered in 60 seconds sets the backoff with no
+disconnect, since there is no quiescence session to reset. The requester
+takes an `agreed = 1` on its own recorded verdict also with no request
+pending, and a side that has reverted sends one unprompted `agreed = 1` at
+each reconnect until a round of the parent channel passes the conversion's
+state number.
+
 Reverting: drop the in-flight record and session, return to the pre-splice
 state, drop the splice's pre-splice spend watch and rebroadcast obligation,
 re-arm the funding watch on the old outpoint (a splice watch replaces it),
