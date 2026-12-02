@@ -57,9 +57,12 @@ import {
 } from './asset-conversion-lock';
 import {
 	finalBranchReaders,
+	type IConversionConflict,
 	type IFinalChannelFunding,
-	type IFinalFundingSource
+	type IFinalFundingSource,
+	type IRevertedConversion
 } from '../storage/final-branch-readers';
+import { CONVERSION_REVERT_TEXTS } from '../storage/final-conversion-exits';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
 import { FinalOpeningTransport } from './final-opening-transport';
@@ -1698,6 +1701,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// an earlier process left open is withdrawn here, before anything can
 		// dial or accept a peer. It never throws.
 		this.assetConversion.sweep();
+		// The revert's hook has no caller in this build: tests reach it by a
+		// cast until 6b's conflict exchange calls it (#2151 Step 6a, section
+		// 8 and v1.1 item 3).
+		void this.revertConversion;
 	}
 
 	/**
@@ -1913,6 +1920,112 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// reconnects once to retransmit it (v2.4 item 8).
 			recycle();
 			report(error);
+		}
+	}
+
+	/**
+	 * Revert the channel's released conversion (#2151 Step 6a, section 8 and
+	 * v1.1 items 3 and 4), on a conflict that reached its depth: a private
+	 * hook, reached only by tests in this build. In one synchronous turn,
+	 * before any write, it refuses by a throw a candidate seen at a block
+	 * height or at depth on our chain view, or sampled at one by its lock
+	 * entry (Q4), and an observed close other than a mempool-only close of
+	 * the parent; the store's writer then refuses on disk facts. The row is
+	 * the commit point (v1.2 item 3): after it the attempt record's close,
+	 * the transport's revert, the lock's unregister, the depth and the host
+	 * each run, a failure reported, and the next start's sweep closes a
+	 * record left open.
+	 */
+	private revertConversion(id: string, conflict: IConversionConflict): void {
+		const storage = this.config.finalOpening?.storage;
+		const readers = storage && finalBranchReaders(storage);
+		if (!storage?.canConvertAssetChannels || !readers)
+			throw new Error('Conversion exits require an original conversion wallet');
+		const found = storage.releasedFinalConversions(id)[0];
+		if (!found) throw new Error('Conversion exits were not released');
+		const T = CONVERSION_REVERT_TEXTS;
+		const txid = found.candidate;
+		const seen = this.finalObservedFunding.get(id)?.get(txid);
+		if (
+			(seen && seen.height > 0) ||
+			this.finalDepthByChannel.get(id)?.has(txid) ||
+			this.conversionLock?.sampled(id, txid)
+		)
+			throw new Error(T.inBlock);
+		// Only a mempool-only close of the parent leaves the revert open: the
+		// candidate and that close spend one output.
+		const close = this.finalObservedClose.get(id);
+		const parent =
+			bitcoin.Transaction.fromHex(found.funding.terms.parent).getId() +
+			':' +
+			found.funding.terms.parentIndex;
+		if (
+			close &&
+			(ChannelManager.confirmedClose(close) || !close.spends?.includes(parent))
+		)
+			throw new Error(T.closed);
+		readers.revertFinalConversion(id, found.digest, conflict);
+		const report = (error: unknown): void =>
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				error instanceof Error ? error.message : String(error)
+			);
+		try {
+			const open = readers.openConversionAttempt(id);
+			if (open && open.attempt === found.funding.attempt)
+				readers.closeRevertedConversionAttempt(id, open.sequence);
+		} catch (error) {
+			report(error);
+		}
+		this.assetConversion?.revert(id);
+		this.conversionLock?.unregister(id, txid);
+		try {
+			this.updateFinalDepth(id);
+		} catch (error) {
+			report(error);
+		}
+	}
+
+	/** The channel's reverted conversions, read tolerantly; none on a store that cannot convert (#2151 Step 6a). */
+	private revertedConversions(id: string): IRevertedConversion[] {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage?.canConvertAssetChannels) return [];
+		try {
+			return finalBranchReaders(storage)?.revertedConversions(id) ?? [];
+		} catch {
+			return [];
+		}
+	}
+
+	/** The reverted conversion whose candidate is `txid`, display order. */
+	private revertedCandidate(
+		id: string,
+		txid: string
+	): IRevertedConversion | undefined {
+		return this.revertedConversions(id).find(
+			(r): boolean => r.candidate === txid
+		);
+	}
+
+	/**
+	 * A splice_locked naming a reverted candidate, from the channel's peer
+	 * (#2151 Step 6a, v1.1 item 5): dropped with no report and no warning,
+	 * since the peer may lock before it hears of the revert. Never throws.
+	 */
+	private revertedConversionLock(peer: string, payload: Buffer): boolean {
+		try {
+			if (payload.length !== 64) return false;
+			const storage = this.config.finalOpening?.storage;
+			if (!storage?.canConvertAssetChannels) return false;
+			const id = payload.subarray(0, 32).toString('hex');
+			if (storage.loadFinalOpeningSession(id)?.peer !== peer) return false;
+			const txid = Buffer.from(payload.subarray(32, 64))
+				.reverse()
+				.toString('hex');
+			return !!this.revertedCandidate(id, txid);
+		} catch {
+			return false;
 		}
 	}
 
@@ -6538,11 +6651,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// 4c1, 10.2).
 			if (this.assetConversion?.observe(peerPubkey, type, payload)) return;
 			// A released candidate's lock from its peer (#2151 Step 5a, 2.5),
-			// and a late copy of it once the adopted record is the funding.
+			// a late copy of it once the adopted record is the funding, and a
+			// late one naming a reverted candidate (#2151 Step 6a, v1.1 item 5).
 			if (
 				type === MessageType.SPLICE_LOCKED &&
 				(this.conversionLock?.receive(peerPubkey, payload) ||
-					this.adoptedConversionLock(peerPubkey, payload))
+					this.adoptedConversionLock(peerPubkey, payload) ||
+					this.revertedConversionLock(peerPubkey, payload))
 			)
 				return;
 			if (
@@ -11834,11 +11949,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// 5b, v1.1 item 3 and v1.2 item 9): a report at a height sets it and
 		// clears a close; one of another funding changes nothing.
 		const recordReport = !!collateral?.record && collateral.record === txid;
+		// A reverted candidate's report clears no close either (#2151 Step 6a,
+		// N4): its watch stays armed, and it can be a commitment's funding.
 		if (
 			collateral &&
 			height !== undefined &&
 			!candidateReport &&
-			(!collateral.record || recordReport)
+			(!collateral.record || recordReport) &&
+			!this.revertedCandidate(id, txid)
 		) {
 			this.finalObservedClose.delete(id);
 			delete collateral.spentPayoutParent;

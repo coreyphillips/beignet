@@ -1613,6 +1613,24 @@ export class AssetConversionTransport {
 		return { parked, reconnect };
 	}
 
+	/**
+	 * The channel's released conversion was reverted (#2151 Step 6a, section
+	 * 3), the twin of `confirmedAdoption`, called only once the revert's row
+	 * is on disk: the released entry goes with its giver reply timer and its
+	 * reconnect entry, and what it parked is dropped silently. Quiet, the
+	 * depth hold and the reconnect fields end with the entry; the manager
+	 * reads the depth again.
+	 */
+	revert(id: string): void {
+		const e = this.released.get(id);
+		if (!e) return;
+		if (e.timer) clearTimeout(e.timer);
+		e.timer = undefined;
+		e.parked = undefined;
+		this.released.delete(id);
+		this.reconnects.delete(id);
+	}
+
 	/** Refused once per connection: a warning, then a disconnect (10.2). */
 	private refuseReleased(id: string, e: IReleased): void {
 		if (e.refused) return;
