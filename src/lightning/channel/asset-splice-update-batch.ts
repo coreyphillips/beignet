@@ -415,14 +415,27 @@ export class AssetSpliceUpdateBatch {
 					.nextLocalNonces
 			: undefined;
 		for (const [i, n] of nonces.entries()) {
-			const hash = Transaction.fromHex(
-				this.sources[i].funding.fundingTxHex
-			).getHash();
+			const funding = this.sources[i].funding;
+			const tx = Transaction.fromHex(funding.fundingTxHex),
+				hash = tx.getHash(),
+				txid = tx.getId();
+			// The first round after a record (#2151 Step 5c2b2, section 4 with
+			// v1.1 item 8): the seed's member, matched by txid and output
+			// index wherever the outpoint order puts it, takes the seed's
+			// nonce; any other source is an in-era splice of the seed state,
+			// pending or adopted, whose promise is its construction's, as after
+			// a round.
+			const seedAt =
+				!local && this.seed
+					? this.seed.members.findIndex(
+							(m): boolean =>
+								m.fundingTxid === txid &&
+								m.outputIndex === funding.fundingOutputIndex
+					  )
+					: -1;
+			const spliced = !local && !!this.seed && seedAt < 0;
 			let expected = promised?.find((e) => e.fundingTxid.equals(hash))?.nonce;
-			if (previous && !expected) {
-				const txid = Transaction.fromHex(
-					this.sources[i].funding.fundingTxHex
-				).getId();
+			if ((previous && !expected) || spliced) {
 				const frames =
 					this.store.readAssetSpliceJournal<AssetSpliceConstructionEvent>(
 						this.id
@@ -456,8 +469,8 @@ export class AssetSpliceUpdateBatch {
 			if (
 				reconnect
 					? reconnect.pub !== n
-					: (!local && this.seed && this.seed.peerNonces[i] !== n) ||
-					  (previous && (!expected || hex(expected) !== n))
+					: (seedAt >= 0 && this.seed?.peerNonces[seedAt] !== n) ||
+					  ((previous || spliced) && (!expected || hex(expected) !== n))
 			)
 				throw new Error(
 					'Peer changed the previously promised asset update funding nonce'
