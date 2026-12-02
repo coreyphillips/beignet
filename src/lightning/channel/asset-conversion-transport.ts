@@ -310,13 +310,13 @@ const TIMEOUT_FUNDED = 'Asset conversion candidate is funded';
 const TIMEOUT_REFUSED =
 	'Asset conversion host refused the timeout cancel in this process';
 /** The manager's cancel: section 4's result without the node's broadcast fields (v1.1 item 17). */
-export type IConversionCancelRecord = Omit<
+export type ConversionCancelRecord = Omit<
 	IConversionCancelResult,
 	'broadcastOk' | 'broadcastError'
 >;
 /** A cancel's end: its result, or its refusal's text. */
 type CancelOutcome =
-	| { ok: true; result: IConversionCancelRecord; recorded: boolean }
+	| { ok: true; result: ConversionCancelRecord; recorded: boolean }
 	| { ok: false; error: string };
 /** The host's answer fails a check of section 3 step 4: its reason. */
 class InvalidCancel extends Error {}
@@ -1918,7 +1918,7 @@ export class AssetConversionTransport {
 		id: string,
 		feeratePerKw: number | undefined,
 		cause: 'operator' | 'timeout'
-	): Promise<IConversionCancelRecord> {
+	): Promise<ConversionCancelRecord> {
 		const out = await this.cancelOutcome(id, feeratePerKw, cause);
 		if (!out.ok) throw new Error(out.error);
 		return out.result;
@@ -2025,6 +2025,8 @@ export class AssetConversionTransport {
 		if (timeout && checked.e.funded) return refuse(TIMEOUT_FUNDED);
 		if (timeout && checked.e.hostRefused) return refuse(TIMEOUT_REFUSED);
 		let feerate = feeratePerKw;
+		// The timeout passes its own estimate, so only an operator awaits
+		// here.
 		if (feerate === undefined) {
 			feerate = await this.feerateEstimate();
 			// The checks again after the await (v1.1 item 18).
@@ -2032,7 +2034,6 @@ export class AssetConversionTransport {
 			if ('refusal' in checked) return refuse(checked.refusal);
 			if ('recorded' in checked)
 				return this.repeat(id, checked.e, checked.recorded);
-			if (timeout && checked.e.funded) return refuse(TIMEOUT_FUNDED);
 		}
 		if (feerate === undefined || !Number.isFinite(feerate) || feerate <= 0)
 			return refuse(C.noFeerate);
@@ -2341,7 +2342,7 @@ export class AssetConversionTransport {
 		tx: Transaction,
 		fee: bigint,
 		repeated: boolean
-	): IConversionCancelRecord {
+	): ConversionCancelRecord {
 		const unsigned = Transaction.fromHex(f.unsigned);
 		const reserved = new Set(
 			f.localInputs.map((i): string => outpointOf(unsigned.ins[i]))
