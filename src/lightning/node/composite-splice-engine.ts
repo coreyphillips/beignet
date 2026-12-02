@@ -843,10 +843,9 @@ export class CompositeSpliceEngine {
 	}
 
 	/**
-	 * The largest debit this channel admits with the given fee share: the
-	 * single-channel splice-out predicate (reserve priced at the post-splice
-	 * capacity, commitment cost, commitment refusal) over a binary search,
-	 * as LightningNode.spliceQuote solves it.
+	 * The largest debit this channel admits with its proportional fee share.
+	 * Each probe prices its own fee, checks the post-splice funding output and
+	 * reserve, and verifies that the resulting commitments remain spendable.
 	 */
 	private maxDebit(channel: Channel, feeFor: (d: bigint) => bigint): bigint {
 		const state = channel.getFullState();

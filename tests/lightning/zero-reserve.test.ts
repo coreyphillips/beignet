@@ -593,6 +593,111 @@ describe('Zero reserve amount and commitment checks', () => {
 		}
 	});
 
+	it('quotes a 300,000 sat wallet with only the zero and maximum commitment checks', () => {
+		const { primary, wallet, client, id } = fundedPair(false);
+		try {
+			const paid = primary.sendPayment(
+				wallet.createInvoice({
+					description: 'fund the wallet',
+					amountMsat: 300_000_000n
+				}).bolt11
+			);
+			expect(paid.status).to.equal('COMPLETED');
+			const withdrawals: bigint[] = [];
+			const check = client.spliceOutCommitmentRefusal.bind(client);
+			client.spliceOutCommitmentRefusal = (withdrawal): string | null => {
+				withdrawals.push(withdrawal);
+				return check(withdrawal);
+			};
+			const quote = wallet.spliceQuote(id, 'out');
+			expect(quote.maxAmountSats).to.equal(300_000 - quote.feeSats);
+			expect(quote.spendableSats).to.equal(300_000);
+			expect(quote.reserveSats).to.equal(0);
+			expect(quote.commitmentCostSats).to.equal(0);
+			expect(withdrawals).to.deep.equal([BigInt(quote.feeSats), 300_000n]);
+		} finally {
+			primary.destroy();
+			wallet.destroy();
+		}
+	});
+
+	for (const [walletDust, primaryDust] of [
+		[546n, 546n],
+		[1000n, 354n],
+		[354n, 1000n]
+	]) {
+		it(`quotes the last untrimmed output within four commitment checks with dust limits ${walletDust}/${primaryDust}`, () => {
+			const { primary, wallet, client, id } = fundedPair(
+				true,
+				walletDust,
+				primaryDust
+			);
+			try {
+				const check = client.spliceOutCommitmentRefusal.bind(client);
+				let checks = 0;
+				client.spliceOutCommitmentRefusal = (debit): string | null => {
+					++checks;
+					return check(debit);
+				};
+				const quote = wallet.spliceQuote(id, 'out');
+				const maxDebit = BigInt(quote.maxAmountSats + quote.feeSats);
+				const balanceLimit =
+					client.getBalances().localMsat / 1000n -
+					client.spliceOutCommitmentCostSats();
+				expect(maxDebit).to.equal(
+					balanceLimit - (walletDust > primaryDust ? walletDust : primaryDust)
+				);
+				expect(check(maxDebit)).to.equal(null);
+				expect(check(maxDebit + 1n)).to.include('no outputs');
+				expect(checks).to.be.within(1, 4);
+			} finally {
+				primary.destroy();
+				wallet.destroy();
+			}
+		});
+	}
+
+	it('finds the exact withdrawal when a pending fee makes the dust estimate too conservative', () => {
+		const { primary, wallet, client, id } = fundedPair(true, 1000n, 354n);
+		try {
+			// The peer commitment uses our proposed fee while our local commitment
+			// still uses the old fee. The larger dust limit alone understates max.
+			writableState(client).pendingFeeratePerKw = 550;
+			const quote = wallet.spliceQuote(id, 'out');
+			const debit = BigInt(quote.maxAmountSats + quote.feeSats);
+			const balanceLimit =
+				client.getBalances().localMsat / 1000n -
+				client.spliceOutCommitmentCostSats();
+			expect(debit > balanceLimit - 1000n).to.equal(true);
+			expect(debit < balanceLimit - 354n).to.equal(true);
+			expect(client.spliceOutCommitmentRefusal(debit)).to.equal(null);
+			expect(client.spliceOutCommitmentRefusal(debit + 1n)).to.include(
+				'no outputs'
+			);
+		} finally {
+			primary.destroy();
+			wallet.destroy();
+		}
+	});
+
+	it('quotes zero when even the fee would leave an unfunded commitment', () => {
+		const { primary, wallet, client, id } = fundedPair(false);
+		try {
+			const state = writableState(client);
+			state.localBalanceMsat = state.fundingSatoshis * 1000n;
+			state.remoteBalanceMsat = 0n;
+			const quote = wallet.spliceQuote(id, 'out');
+			expect(quote.spendableSats).to.equal(Number(state.fundingSatoshis));
+			expect(
+				client.spliceOutCommitmentRefusal(BigInt(quote.feeSats))
+			).to.include('commitment cost');
+			expect(quote.maxAmountSats).to.equal(0);
+		} finally {
+			primary.destroy();
+			wallet.destroy();
+		}
+	});
+
 	it('refuses a splice candidate whose peer opener cannot fund its commitment', () => {
 		const { primary, wallet, server, client } = fundedPair(true);
 		try {
