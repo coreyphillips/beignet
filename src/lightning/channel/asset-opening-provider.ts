@@ -484,7 +484,7 @@ export interface IAssetConversionRevert {
 	fundingOutputIndex: number;
 	/** The conflict's txid, display order. */
 	conflictTxid: string;
-	/** The block height at which the conflict reached its depth. */
+	/** The conflict's block height: the block that holds it (#2151 Step 6b, section 2). */
 	conflictHeight: number;
 	/** The candidate's input the conflict spends. */
 	inputIndex: number;

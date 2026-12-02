@@ -175,12 +175,28 @@ export type FinalConversionEvent =
 	  }
 	/**
 	 * The released candidate was reverted (#2151 Step 6a, section 1): a
-	 * conflict spending one of its non-shared inputs reached its depth at
-	 * `height`, a block height, on our chain view. Not a drop: a deeper
-	 * reorganisation can still confirm the candidate.
+	 * conflict spending one of its non-shared inputs reached its depth on
+	 * our chain view; `height` is the conflict's block height (#2151 Step
+	 * 6b, section 2). Not a drop: a deeper reorganisation can still confirm
+	 * the candidate.
 	 */
 	| {
 			kind: 'conversion-reverted';
+			digest: string;
+			/** The conflict's txid, display order. */
+			conflictTxid: string;
+			/** The candidate's input the conflict spends. */
+			inputIndex: number;
+			height: number;
+	  }
+	/**
+	 * Our own chain view's verdict on the released candidate (#2151 Step 6b,
+	 * section 2): a conflict spending one of its non-shared inputs reached
+	 * its depth; `height` is the conflict's block height. Kept so a
+	 * restarted requester still holds it; a later row replaces it.
+	 */
+	| {
+			kind: 'conversion-conflict';
 			digest: string;
 			/** The conflict's txid, display order. */
 			conflictTxid: string;
@@ -222,6 +238,8 @@ export type IFinalConversionState = IFinalConversionExits & {
 	lockHeights: (number | undefined)[];
 	/** The host's confirmation of the adopted candidate (4.3). */
 	confirmed?: { txid: string; blockHash: string };
+	/** The last `conversion-conflict`, our own verdict (#2151 Step 6b, section 2). */
+	conflict?: { conflictTxid: string; inputIndex: number; height: number };
 	/** The revert's conflict (#2151 Step 6a, section 1). */
 	reverted?: { conflictTxid: string; inputIndex: number; height: number };
 	/** The host heard of the revert (section 4). */
@@ -551,7 +569,10 @@ export function canonicalFinalExitBranch(
  * `conversion-reverted`, naming a conflict other than the candidate on
  * one of the release's non-shared inputs at a block height; after it only
  * `conversion-revert-told` and `conversion-reverted-confirmed` (naming the
- * candidate), each at most once, in either order. The shapes are checked,
+ * candidate), each at most once, in either order. Since Step 6b (section
+ * 2) a release with no revert and no confirmation may be followed by any
+ * number of `conversion-conflict` rows, each naming a conflict as the
+ * revert does; the last one is kept. The shapes are checked,
  * not the signatures, and the channel id is the writer's to check. Anything
  * else, and any other kind, throws "Invalid conversion exits".
  */
@@ -685,6 +706,25 @@ export function checkedFinalConversions(
 				invalid();
 			if (!Number.isSafeInteger(event.height) || event.height < 1) invalid();
 			c.reverted = {
+				conflictTxid: event.conflictTxid,
+				inputIndex: event.inputIndex,
+				height: event.height
+			};
+		} else if (event.kind === 'conversion-conflict') {
+			keysOf(event, ['kind', 'digest', 'conflictTxid', 'inputIndex', 'height']);
+			const c = retained(event.digest);
+			// After the release only, and never once reverted or confirmed: the
+			// verdict is what a revert would record (#2151 Step 6b, section 2).
+			const f = c.funding;
+			if (!f || c.reverted || c.confirmed) invalid();
+			if (hex(event.conflictTxid, 32) === c.candidate.fundingTxid) invalid();
+			if (
+				event.inputIndex === f.sharedIndex ||
+				![...f.localInputs, ...f.peerInputs].includes(event.inputIndex)
+			)
+				invalid();
+			if (!Number.isSafeInteger(event.height) || event.height < 1) invalid();
+			c.conflict = {
 				conflictTxid: event.conflictTxid,
 				inputIndex: event.inputIndex,
 				height: event.height

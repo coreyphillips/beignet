@@ -207,6 +207,25 @@ export interface IFinalBranchReaders {
 	/** Append `conversion-revert-told` (section 4); false when already written. */
 	recordConversionRevertTold(channelId: string, digest: string): boolean;
 	/**
+	 * Append our own verdict, `conversion-conflict` (#2151 Step 6b, section
+	 * 2); false when the digest's last row says the same.
+	 */
+	recordConversionConflict(
+		channelId: string,
+		digest: string,
+		conflict: IConversionConflict
+	): boolean;
+	/** The digest's last `conversion-conflict`, read tolerantly (#2151 Step 6b, section 2). */
+	conversionConflict(
+		channelId: string,
+		digest: string
+	): IConversionConflict | undefined;
+	/** `revertFinalConversion`'s refusal on disk facts, dry: its text, or undefined (#2151 Step 6b, section 6). */
+	revertFinalConversionRefusal(
+		channelId: string,
+		digest: string
+	): string | undefined;
+	/**
 	 * Our own commitment at `height` on a conversion candidate is revoked:
 	 * the parent's current local commitment height is past it (#2151 Step
 	 * 6a, v1.1 item 10). The claims' read: one that throws counts as
