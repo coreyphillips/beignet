@@ -1,6 +1,7 @@
 /**
  * #2151 Step 6c1, contract section 13 M2, K1, K2 and K4 to K8: the cancel
- * itself (sections 3 and 4), and K9, the operator's feerate. Each case runs on both pairs: the plain
+ * itself (sections 3 and 4), K9, the operator's feerate, and K10, a
+ * repeat's recorded fee (v1.3 item 4). Each case runs on both pairs: the plain
  * parent (a conversion to an asset) and the asset parent (to bitcoin).
  * The giver cancels its own coin; K4 is the taker's cancel in the two-coin
  * layout. K8 is the node's `broadcastOk`, on a node built with
@@ -41,9 +42,15 @@ import {
 	cancelCallsOf,
 	cancelOn,
 	cancelPair,
+	cancelFor,
+	cancelPortOf,
 	cancelRows,
 	cancelled,
 	candidateFee,
+	coinInput,
+	contextInputs,
+	hostAnswers,
+	hostCoin,
 	nodeCancelOf,
 	castsOf,
 	readCancel,
@@ -52,6 +59,7 @@ import {
 	spendsOf,
 	type ICancelPair
 } from './helpers/conversion-cancel';
+import type { IConversionCancelSigned } from './helpers/conversion-managers';
 
 /** The fee the recorded cancel pays, from the release's prevouts. */
 function feeOf(x: ICancelPair, i: 0 | 1, tx: bitcoin.Transaction): number {
@@ -261,6 +269,46 @@ describe('Asset conversion cancel 4 (#2151 Step 6c1, M2 and K: the cancel)', fun
 					),
 					'no other cancel report'
 				).to.deep.equal([CANCEL_REPORTS.cancelled]);
+			});
+
+			it("K10. a repeat of a cancel with a host-added input answers the fee recorded with it, and fetches nothing: with the port's fetch throwing, the result is the first one, repeated (v1.3 item 4)", async () => {
+				const x = await cancelPair(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const coin = hostCoin('k10 ' + kind, 50_000n);
+				port.offer(coin);
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						cancelFor(ctx, [...contextInputs(ctx), coinInput(coin)])
+				);
+				const first = await cancelled(x, x.G);
+				const tx = recordedCancel(x, x.G);
+				expect(spendsOf(tx), 'fixture: it spends the host coin').to.include(
+					coin.getId() + ':0'
+				);
+				const reserved = factsOf(x, x.G).localInputs.reduce(
+					(a, n): number => a + Number(factsOf(x, x.G).values[n]),
+					0
+				);
+				const fee =
+					reserved + 50_000 - tx.outs.reduce((a, o): number => a + o.value, 0);
+				expect(first.feeSats, 'the first counts the host coin').to.equal(fee);
+				expect(cancelRows(x, x.G)[0].fee, 'the row keeps it').to.equal(
+					String(fee)
+				);
+				const fetches = port.fetches.length;
+				port.fetchAnswer = (): Promise<Buffer | null> =>
+					Promise.reject(new Error('the backend is down'));
+				const again = await cancelled(x, x.G);
+				expect(again, 'the recorded fee, repeated').to.deep.equal({
+					...first,
+					repeated: true
+				});
+				expect(port.fetches.length, 'a repeat fetches nothing').to.equal(
+					fetches
+				);
+				expect(cancelCallsOf(x, x.G), 'the host asked once').to.have.length(1);
 			});
 
 			it('K6. after the row both sides restart: the canceller broadcasts its cancel and never its candidate, the taker its candidate (section 5, v1.1 item 3, NIT-7)', async () => {
