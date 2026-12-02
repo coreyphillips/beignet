@@ -177,6 +177,15 @@ export class AssetSpliceSignatureRound {
 	private readonly session;
 	private readonly funding: Record<Branch, IFinalFundingReference>;
 	private readonly parentBranch: IAssetSpliceExitBranch | undefined;
+	/**
+	 * Whether the parent is a member a conversion created, at the record's
+	 * own state N >= 1 (#2151 Step 5c2b2, section 3 with v1.1 items 2 and 3):
+	 * the ledger is the record's seed and the parent one of its members. Its
+	 * commitments are the conversion's transactions, which hold no HTLC, so
+	 * it has no HTLC signatures. An earlier splice's child at that state is
+	 * no seed member: it keeps its splice's record, as after any round.
+	 */
+	private readonly seedParent: boolean;
 	private readonly oldSigned: Buffer;
 	private readonly ledger;
 	private readonly commitmentTerms;
@@ -298,6 +307,15 @@ export class AssetSpliceSignatureRound {
 		)
 			throw new Error('Splice layout differs from the signed HTLC obligations');
 		this.parentBranch = parent;
+		this.seedParent =
+			!!parent &&
+			!!this.ledger &&
+			record?.stateNumber === this.ledger.height &&
+			this.ledger.members.some(
+				(m): boolean =>
+					m.fundingTxid === parent.fundingTxid &&
+					m.outputIndex === parent.outputIndex
+			);
 		const old = parent?.funding ?? {
 			fundingTxHex: this.opening.fundingTxHex,
 			fundingOutputIndex: this.opening.fundingOutputIndex,
@@ -724,6 +742,15 @@ export class AssetSpliceSignatureRound {
 				if (!/^(?:[a-f0-9]{2})+$/.test(copy[name][h].proofs))
 					throw new Error('Missing verified holder asset proofs');
 				const holder = copy[name][h];
+				// A parent a conversion created has no HTLC signatures, and the
+				// host answers none (#2151 Step 5c2b2, decision 2 with v1.1
+				// items 2 and 3): any value, the empty string included, is
+				// refused, and the absent answer passes the record checks.
+				const none = name === 'parent' && this.seedParent;
+				if (none && holder.htlcSignatures !== undefined)
+					throw new Error(
+						'Asset splice parent from a conversion has no HTLC signatures'
+					);
 				const required = (this.ledger?.htlcs ?? []).filter(
 					(v) => v.allocations.length
 				);
@@ -736,6 +763,7 @@ export class AssetSpliceSignatureRound {
 							)
 					) ||
 					(this.ledger &&
+						!none &&
 						!/^(?:[0-9a-f]{2})+$/.test(holder.htlcSignatures ?? ''))
 				)
 					throw new Error(
@@ -745,7 +773,7 @@ export class AssetSpliceSignatureRound {
 				if (
 					this.ledger &&
 					(!rebuilt.v.tx.outs.length ||
-						Buffer.from(holder.htlcSignatures!, 'hex').length >
+						Buffer.from(holder.htlcSignatures ?? '', 'hex').length >
 							(this.layout.commitmentRecordLimits[
 								(h === 'local') === this.terms.localIsSpliceInitiator ? 0 : 1
 							].find((r) => r.type === 65537n)?.maxBytes ?? 0))
@@ -785,11 +813,17 @@ export class AssetSpliceSignatureRound {
 										'hex'
 								  )
 								: this.parentCommitmentRecord(local);
+						// A seed member's commitments are the conversion's
+						// transactions, not commitment_signed wires: its answer
+						// was checked absent above.
 						if (
-							!original ||
-							decodeCommitmentSignedMessage(original, { customRecords: true })
-								.customRecords?.get(65537n)
-								?.toString('hex') !== holder.htlcSignatures ||
+							(!none &&
+								(!original ||
+									decodeCommitmentSignedMessage(original, {
+										customRecords: true
+									})
+										.customRecords?.get(65537n)
+										?.toString('hex') !== holder.htlcSignatures)) ||
 							!expected.getHash().equals(rebuilt.v.tx.getHash()) ||
 							!isDeepStrictEqual(priorLeaves, holder.htlcs ?? [])
 						)
