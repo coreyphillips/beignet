@@ -717,7 +717,9 @@ export async function classifyAnnouncedChannelFunding(
  *   another transaction, confirmed SPLICE_CONFLICT_DEPTH deep while the
  *   splice itself is unconfirmed, so the splice can never confirm (issue
  *   #760). Once per watched input; again only if the spender changes. A
- *   mempool-only conflict is not reported
+ *   mempool-only conflict is not reported. A released asset conversion's
+ *   candidate watches all its non-shared inputs, its own included (#2151
+ *   Step 6b), and `height` is the conflict's block height
  * - 'announcement:depth' (channelId: Buffer, height: number, txIndex: number)
  * - 'output:spent' (txid: string, outputIndex: number)
  * - 'output:unspent' (txid: string, outputIndex: number)

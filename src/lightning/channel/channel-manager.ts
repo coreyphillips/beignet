@@ -55,6 +55,7 @@ import {
 	ConversionLockCoordinator,
 	type ConversionInclusionLookup
 } from './asset-conversion-lock';
+import { conversionChainOf } from './asset-conversion-conflict';
 import {
 	finalBranchReaders,
 	type IConversionConflict,
@@ -1695,7 +1696,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				held: (id): boolean => this.conversionHeld(id),
 				refuseHeld: (peer, id, disconnect): void =>
 					this.refuseHeldPeer(peer, id, disconnect),
-				heldFulfil: (id, payload): void => this.heldFulfil(id, payload)
+				heldFulfil: (id, payload): void => this.heldFulfil(id, payload),
+				// #2151 Step 6b (section 1): the input watches through the node's
+				// chain port.
+				watchInputs: (id, candidate, inputs): void => {
+					const chain = conversionChainOf(this);
+					if (chain) for (const input of inputs) chain.watch(id, candidate, input);
+				},
+				unwatchInputs: (id, candidate): void =>
+					conversionChainOf(this)?.unwatch(id, candidate)
 			}
 		);
 		// The conversion's reconnect hooks (#2151 Step 4c1, section 11).

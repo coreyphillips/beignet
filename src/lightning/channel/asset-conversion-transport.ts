@@ -83,6 +83,7 @@ import {
 } from '../storage/final-conversion-attempt';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ConversionLockCoordinator } from './asset-conversion-lock';
+import type { IConversionInputWatch } from './asset-conversion-conflict';
 import {
 	decodeChannelReestablishMessage,
 	encodeChannelReestablishMessage
@@ -590,6 +591,14 @@ export interface IAssetConversionDeps {
 	heldFulfil?: (id: string, payload: Buffer) => void;
 	/** Test only: the giver's reply timer (section 9). */
 	giverReplyMs?: number;
+	/** Watch a released candidate's own inputs for a spend elsewhere (#2151 Step 6b, section 1). */
+	watchInputs?: (
+		id: string,
+		candidate: string,
+		inputs: IConversionInputWatch[]
+	) => void;
+	/** Drop a candidate's input watches (section 1). */
+	unwatchInputs?: (id: string, candidate: string) => void;
 }
 
 const message = (error: unknown): string =>
@@ -1615,6 +1624,9 @@ export class AssetConversionTransport {
 		e.timer = undefined;
 		this.released.delete(id);
 		this.reconnects.delete(id);
+		// The candidate confirmed: its input watches go (#2151 Step 6b,
+		// section 1).
+		this.dropConflict(id, e);
 		const reconnect = !!e.reestablished;
 		const parked = reconnect ? [] : e.parked ?? [];
 		e.parked = undefined;
@@ -1637,6 +1649,39 @@ export class AssetConversionTransport {
 		e.parked = undefined;
 		this.released.delete(id);
 		this.reconnects.delete(id);
+		// Every path to a revert runs here (#2151 Step 6b, section 1).
+		this.dropConflict(id, e);
+	}
+
+	/** A released entry went: its input watches go with it. */
+	private dropConflict(id: string, e: IReleased): void {
+		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
+	}
+
+	/**
+	 * The candidate's own inputs, watched for a spend elsewhere (#2151 Step
+	 * 6b, section 1): every index of the release's two wallet lists, with its
+	 * coin's outpoint (txid in display order, v1.1 item 12) and script. Our
+	 * own coins are watched too, so our own cancel reaches the exchange. The
+	 * shared input is in neither list, so it is never watched.
+	 */
+	private armInputs(id: string, e: IReleased): void {
+		const f = e.funding;
+		const watch = this.deps.watchInputs;
+		if (!f || !watch) return;
+		const unsigned = Transaction.fromHex(f.unsigned);
+		watch(
+			id,
+			e.candidate,
+			[...f.localInputs, ...f.peerInputs].map(
+				(i): IConversionInputWatch => ({
+					txid: Buffer.from(unsigned.ins[i].hash).reverse().toString('hex'),
+					vout: unsigned.ins[i].index,
+					script: Buffer.from(f.scripts[i], 'hex'),
+					inputIndex: i
+				})
+			)
+		);
 	}
 
 	/**
@@ -2163,6 +2208,7 @@ export class AssetConversionTransport {
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
 		this.contained(id, () => this.watchCandidate(id, e));
+		this.contained(id, () => this.armInputs(id, e));
 		const raw = e.role === 'taker' ? e.transaction : e.funded;
 		if (raw && !this.parentExitRecorded(id, e))
 			this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
@@ -4054,6 +4100,7 @@ export class AssetConversionTransport {
 			this.deps.send(e.peer, M.TX_SIGNATURES, Buffer.from(e.wire!))
 		);
 		this.contained(id, () => this.watchCandidate(id, e));
+		this.contained(id, () => this.armInputs(id, e));
 		this.armGiverTimer(id, e);
 	}
 
