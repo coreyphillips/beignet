@@ -285,6 +285,8 @@ export const ASSET_CONVERSION_CANCEL_TEXTS = {
 	lookupFailed: 'Asset conversion candidate lookup failed: '
 } as const;
 const C = ASSET_CONVERSION_CANCEL_TEXTS;
+/** What every records-cannot-be-read text starts with, `unreadable` and `walletHeld` alike. */
+const UNREADABLE_STEM = 'Asset conversion records cannot be read';
 /** Why the host's cancel is invalid (section 3 step 4, v1.1 items 8 and 20). */
 const CANCEL_REASONS = {
 	prevouts: 'its prevouts do not match its inputs',
@@ -2272,7 +2274,12 @@ export class AssetConversionTransport {
 		try {
 			held = this.deps.storage!.loadFinalSpliceWalletOutpoints();
 		} catch (error) {
-			throw new Error(C.unreadable + message(error));
+			// The strict read's own text (walletHeld) already says the records
+			// cannot be read, so it is not prefixed again.
+			const text = message(error);
+			throw new Error(
+				text.startsWith(UNREADABLE_STEM) ? text : C.unreadable + text
+			);
 		}
 		if (added.some((o): boolean => held.has(o)))
 			throw new InvalidCancel(CR.another);
