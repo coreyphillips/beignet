@@ -6356,6 +6356,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// A conversion's conflict asks again, and a refuted claim may be
 		// fetched again (#2151 Step 6b, section 6).
 		this.conversionConflict?.block(blockHeight);
+		// A recorded conversion cancel goes again (#2151 Step 6c1, section 5).
+		this.assetConversion?.block();
 		this._applyChannelIndexTipFloor(blockHeight);
 		// Update block height on all channels for CLTV validation
 		for (const channel of this.channels.values()) {

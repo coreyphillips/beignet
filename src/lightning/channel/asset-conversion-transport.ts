@@ -549,6 +549,8 @@ interface IReleased {
 	unread?: string;
 	/** The host refused or threw for the timeout's cancel: the timeout does not ask again in this process (#2151 Step 6c1, v1.1 item 7). */
 	hostRefused?: boolean;
+	/** Our cancel lost to the candidate, reported once in this process (#2151 Step 6c1, section 5). */
+	cancelLost?: boolean;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -1611,7 +1613,9 @@ export class AssetConversionTransport {
 		e.funded = Buffer.from(funded, 'hex');
 		if (e.timer) clearTimeout(e.timer);
 		e.timer = undefined;
-		if (broadcast)
+		// After our own cancel our candidate stays down, whichever caller
+		// funds it (#2151 Step 6c1, section 5 and v1.1 item 4).
+		if (broadcast && !this.cancelledHere(id, e))
 			this.contained(id, () => this.deps.broadcast?.(Buffer.from(e.funded!)));
 	}
 
@@ -2350,6 +2354,42 @@ export class AssetConversionTransport {
 		}
 	}
 
+	/** Our own cancel is recorded for the entry's candidate (section 5): our candidate is never broadcast again. Never throws. */
+	private cancelledHere(id: string, e: IReleased): boolean {
+		return !!e.digest && this.recordedCancel(id, e.digest) !== undefined;
+	}
+
+	/**
+	 * Our recorded cancel again (section 5, v1.1 item 3), at a start and at
+	 * each block: only while no verdict is held and our revert is not
+	 * refused for our lock or a sighting of the candidate. A lock stops it
+	 * for good. A sighting holds it back, reported once per process as
+	 * cancelLost, and it goes again if the candidate leaves the chain before
+	 * our `local`. The revert ends the entry, and with it this.
+	 */
+	private rebroadcastCancel(id: string, e: IReleased): void {
+		if (!e.digest) return;
+		const recorded = this.recordedCancel(id, e.digest);
+		if (!recorded) return;
+		if (this.deps.conflictHeld?.(id, e.digest)) return;
+		const refusal = this.deps.revertRefusal?.(id);
+		if (refusal?.kind === 'lock') return;
+		if (refusal?.kind === 'inBlock') {
+			if (!e.cancelLost) {
+				e.cancelLost = true;
+				this.deps.report(id, C.cancelLost);
+			}
+			return;
+		}
+		this.deps.broadcast?.(Buffer.from(recorded.transaction, 'hex'));
+	}
+
+	/** At each block (#2151 Step 6c1, section 5): every recorded cancel again, under its gate. */
+	block(): void {
+		for (const [id, e] of [...this.released])
+			this.contained(id, (): void => this.rebroadcastCancel(id, e));
+	}
+
 	/** The digest's recorded cancel. Never throws: a scope that does not read is refused elsewhere. */
 	private recordedCancel(
 		id: string,
@@ -2850,6 +2890,9 @@ export class AssetConversionTransport {
 		const e = this.releasedFor(id);
 		if (e && e.peer === peer && !e.wire) return;
 		if (e && e.peer === peer && e.candidate === r.txid) {
+			// A side that cancelled replays nothing (#2151 Step 6c1, v1.1 item
+			// 10): its tx_signatures would hand the peer the candidate.
+			if (this.cancelledHere(id, e)) return;
 			if (!e.replayed) {
 				e.replayed = true;
 				this.contained(id, () =>
@@ -2909,6 +2952,12 @@ export class AssetConversionTransport {
 		if (!e.wire) return;
 		this.contained(id, () => this.watchCandidate(id, e));
 		this.contained(id, (): void => this.armInputs(id, e));
+		// Our recorded cancel goes instead of our candidate, under its gate
+		// (#2151 Step 6c1, section 5 and v1.1 item 3).
+		if (this.cancelledHere(id, e)) {
+			this.contained(id, (): void => this.rebroadcastCancel(id, e));
+			return;
+		}
 		const raw = e.role === 'taker' ? e.transaction : e.funded;
 		if (raw && !this.parentExitRecorded(id, e))
 			this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
@@ -4792,7 +4841,10 @@ export class AssetConversionTransport {
 		const id = a.id;
 		if (failure !== undefined)
 			this.contained(id, () => this.deps.report(id, message(failure)));
-		if (e.role === 'taker' && e.transaction)
+		// A cancel needs this release on disk first, so none is recorded
+		// here; the guard keeps section 5's rule at every broadcast of our
+		// candidate (#2151 Step 6c1).
+		if (e.role === 'taker' && e.transaction && !this.cancelledHere(id, e))
 			this.contained(
 				id,
 				() => this.deps.broadcast?.(Buffer.from(e.transaction!))
