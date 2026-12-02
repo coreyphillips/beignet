@@ -48,6 +48,7 @@ import {
 	ASSET_CONVERSION_FUNDING_TEXTS,
 	AssetConversionTransport,
 	completeAssetConversionHost,
+	type IConversionRevertRefusal,
 	type IReleasedConversionExit
 } from './asset-conversion-transport';
 import {
@@ -1759,7 +1760,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.emitContained('error', Buffer.from(id, 'hex'), reason),
 				height: (): number => this._currentBlockHeight,
 				revert: (id, conflict): void => this.revertConversion(id, conflict),
-				refusal: (id): string | undefined => this.revertRefusal(id),
+				refusal: (id): string | undefined => this.revertRefusal(id)?.text,
 				released: (id): IConversionConflictView | undefined =>
 					conversion.conflictView(id),
 				reverted: (id): IRevertedConversion[] => this.revertedConversions(id),
@@ -2045,15 +2046,46 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * strands us only through a change of our own between the ask and the
 	 * ack, or Q4's deep reorganisation (v1.1 item 13). It does not check
 	 * that a named candidate is the released one; the receiver checks that
-	 * first. Never throws.
+	 * first. Since #2151 Step 6c1 (v1.1 item 6) the text comes with its
+	 * kind, for the cancel's own wording; the texts are unchanged. Never
+	 * throws.
 	 */
-	private revertRefusal(id: string): string | undefined {
+	private revertRefusal(id: string): IConversionRevertRefusal | undefined {
+		const T = CONVERSION_REVERT_TEXTS;
+		let checked: ReturnType<ChannelManager['revertChecks']>;
 		try {
-			const { readers, found } = this.revertChecks(id);
-			return readers.revertFinalConversionRefusal(id, found.digest);
+			checked = this.revertChecks(id);
 		} catch (error) {
-			return error instanceof Error ? error.message : String(error);
+			// The hook's own refusals are its chain view's; anything else it
+			// throws (no wallet, no release) has no kind of its own.
+			const text = error instanceof Error ? error.message : String(error);
+			const kind =
+				text === T.inBlock ? 'inBlock' : text === T.closed ? 'closed' : 'other';
+			return { kind, text };
 		}
+		let text: string | undefined;
+		try {
+			text = checked.readers.revertFinalConversionRefusal(
+				id,
+				checked.found.digest
+			);
+		} catch (error) {
+			return {
+				kind: 'other',
+				text: error instanceof Error ? error.message : String(error)
+			};
+		}
+		if (text === undefined) return undefined;
+		// The store's disk checks, by their exported texts.
+		const kind =
+			text === T.locked
+				? 'lock'
+				: text === T.exitRequested
+				? 'exit'
+				: text === T.closing
+				? 'closing'
+				: 'other';
+		return { kind, text };
 	}
 
 	/**

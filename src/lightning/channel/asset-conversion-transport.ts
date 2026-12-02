@@ -223,6 +223,25 @@ export const ASSET_CONVERSION_FUNDING_TEXTS = {
 	unreadable: 'Asset conversion records cannot be read: '
 } as const;
 const F = ASSET_CONVERSION_FUNDING_TEXTS;
+/**
+ * Why the revert hook would refuse, by kind (#2151 Step 6c1, v1.1 item 6):
+ * our own lock, an exit requested or a simple close started (the store's
+ * disk checks), the candidate seen in a block or a closed channel (the
+ * hook's chain view), or anything else, such as a scope that does not
+ * read. The cancel words each kind its own way.
+ */
+export type ConversionRevertKind =
+	| 'lock'
+	| 'exit'
+	| 'closing'
+	| 'inBlock'
+	| 'closed'
+	| 'other';
+/** The revert hook's dry refusal: its kind and its own text. */
+export interface IConversionRevertRefusal {
+	kind: ConversionRevertKind;
+	text: string;
+}
 /** The side's own funding step: the unspent schedule's 12 s, the host bound and the phase bound (section 5.1a). */
 const FUNDING_STEP_MS = 42_000;
 /** The giver waits this long for the taker's packet after its release (section 9). */
