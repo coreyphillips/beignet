@@ -521,10 +521,16 @@ export class AssetSpliceTransport {
 		for (const { channelId: id } of this.store.loadFinalOpenings()) {
 			try {
 				// A record's era begins expire too (#2151 Step 5c2b1, section 3);
-				// the opening's evidence decides with no record only.
+				// the opening's evidence decides with no record only. A plain
+				// current type has no asset splice begin in its era, since the
+				// start, the peer's STFU and its binding refuse it, so its begins
+				// are not read each block (#2151 Step 5c2b2, v1.1 item 11 and
+				// v1.2 item 5). A type that does not read still reports here.
+				const latest = channelTypeRecordsOf(this.store, id).at(-1);
 				if (
-					(!channelTypeRecordsOf(this.store, id).length &&
-						!this.store.loadFinalOpeningSession(id)?.assetEvidence) ||
+					(latest
+						? latest.type === 'plain'
+						: !this.store.loadFinalOpeningSession(id)?.assetEvidence) ||
 					this.store.loadFinalDaemonOpening(id)?.exitToBroadcast
 				)
 					continue;
