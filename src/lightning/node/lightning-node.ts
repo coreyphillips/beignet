@@ -72,6 +72,11 @@ import {
 	encodeSpliceConflict,
 	encodeSpliceConflictAck
 } from '../message/splice-conflict';
+import {
+	attachConversionChain,
+	type ConversionConflictCheck,
+	type IConversionChainHandle
+} from '../channel/asset-conversion-conflict';
 import { TypedEmitter } from '../../utils/typed-emitter';
 import type { TxidHex } from '../../utils/identifiers';
 import type { LightningNodeEvents, NodeErrorCode } from './events';
@@ -1444,6 +1449,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the same one is never wired twice.
 	 */
 	private _wiredChainWatcher: ChainWatcher | null = null;
+	/**
+	 * A final channel's conversion verdicts go here (#2151 Step 6b, v1.1
+	 * item 5): the handle of the chain port attached to the manager.
+	 */
+	private conversionChain?: IConversionChainHandle;
 	private currentBlockHeight = 0;
 	/** Composite splice-out engine (issue #1922); built once the manager exists. */
 	private compositeSplices: CompositeSpliceEngine | null = null;
@@ -6379,7 +6389,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					// Diagnostics are public too and cannot gate the terminal signal.
 				}
 				this.notifySpliceAbortedObservers(channelId, reason);
-				this.chainWatcher?.unwatchSpliceInputs(channelId);
+				// A legacy splice's own watches only: a final channel's input
+				// watches are a released conversion's, which its revert or
+				// confirmation drops (#2151 Step 6b, v1.2 item 3).
+				if (this.channelManager.getChannel(channelId))
+					this.chainWatcher?.unwatchSpliceInputs(channelId);
 				this.fulfillSettledReceivedHtlcsAfterSplice(channelId);
 			}
 		);
@@ -11282,6 +11296,35 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 		this._wiredChainWatcher = this.chainWatcher;
+		// A released conversion's chain port (#2151 Step 6b, section 1): the
+		// watcher is read at each call, so a replacement is the one used.
+		this.conversionChain = attachConversionChain(this.channelManager, {
+			watch: (id, candidate, input): void =>
+				this.chainWatcher?.watchSpliceInput(
+					Buffer.from(id, 'hex'),
+					candidate,
+					input
+				),
+			unwatch: (id, candidate): void =>
+				this.chainWatcher?.unwatchSpliceInputs(
+					Buffer.from(id, 'hex'),
+					candidate
+				),
+			verify: async (
+				unsigned,
+				conflictTxid,
+				sharedIndex
+			): Promise<ConversionConflictCheck> => {
+				if (!this.chainWatcher) throw new Error('No chain watcher');
+				return this.chainWatcher.verifySpliceInputConflict(
+					unsigned,
+					conflictTxid,
+					sharedIndex
+				);
+			},
+			log: (action, data): void =>
+				this.emitStructuredLog('splice', action, data)
+		});
 
 		this.chainWatcher.on('block', (height: number) => {
 			this.currentBlockHeight = height;
@@ -37298,7 +37341,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		height: number
 	): void {
 		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) return;
+		if (!channel) {
+			// A final channel has no legacy Channel: its released conversion's
+			// exchange takes the verdict (#2151 Step 6b, section 2).
+			this.conversionChain?.verdict(
+				channelId.toString('hex'),
+				spliceTxid,
+				conflictTxid,
+				inputIndex,
+				height
+			);
+			return;
+		}
 		const inflight = channel.getFullState().spliceInFlight;
 		if (
 			!inflight ||
@@ -37520,6 +37574,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		subtype: number;
 		payload: Buffer;
 	}): void {
+		// A final channel has no legacy Channel, so the legacy handlers would
+		// drop its frames: the manager's conversion exchange takes them raw
+		// (#2151 Step 6b, section 3), and a legacy channel's are untouched.
+		if (
+			(msg.subtype === BeignetCustomSubtype.SPLICE_CONFLICT ||
+				msg.subtype === BeignetCustomSubtype.SPLICE_CONFLICT_ACK) &&
+			!this.channelManager.getChannel(msg.payload.subarray(0, 32))
+		) {
+			this.channelManager.handleAssetOpenFrame(
+				msg.peerPubkey,
+				msg.subtype,
+				msg.payload
+			);
+			return;
+		}
 		if (msg.subtype === BeignetCustomSubtype.SPLICE_CONFLICT) {
 			const req = decodeSpliceConflict(msg.payload);
 			this.handleSpliceConflict(msg.peerPubkey, req).catch((err) => {
