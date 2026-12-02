@@ -207,6 +207,14 @@ export type FinalConversionEvent =
 	/** The host heard of the revert (#2151 Step 6a, section 4). */
 	| { kind: 'conversion-revert-told'; digest: string }
 	/**
+	 * This side's own signed cancel of the released candidate (#2151 Step
+	 * 6c1, section 2): the first one recorded, which every broadcast of a
+	 * cancel reads. `fee` is its fee in sats, decimal, from the prevouts
+	 * checked at the record, so a repeat needs no fetch of added inputs
+	 * (v1.3 item 4).
+	 */
+	| ({ kind: 'conversion-cancelled'; digest: string } & IConversionCancelled)
+	/**
 	 * The reverted candidate was seen at a block height after all (#2151
 	 * Step 6a, section 5 and v1.4 item 1): the residual. `txid` is the
 	 * candidate's, display order.
@@ -217,6 +225,15 @@ export type FinalConversionEvent =
 			txid: string;
 			height: number;
 	  };
+
+/** A recorded cancel (#2151 Step 6c1, section 2 and v1.3 item 4). */
+export interface IConversionCancelled {
+	/** The signed cancel, lowercase hex. */
+	transaction: string;
+	cause: 'operator' | 'timeout';
+	/** Its fee in sats, decimal. */
+	fee: string;
+}
 
 /** A retained conversion with whether it was released or dropped, and what followed. */
 export type IFinalConversionState = IFinalConversionExits & {
@@ -244,6 +261,8 @@ export type IFinalConversionState = IFinalConversionExits & {
 	reverted?: { conflictTxid: string; inputIndex: number; height: number };
 	/** The host heard of the revert (section 4). */
 	revertTold?: boolean;
+	/** This side's recorded cancel (#2151 Step 6c1, section 2). */
+	cancelled?: IConversionCancelled;
 	/** The reverted candidate's later confirmation, the residual (section 5). */
 	revertedConfirmed?: { txid: string; height: number };
 };
@@ -728,6 +747,52 @@ export function checkedFinalConversions(
 				conflictTxid: event.conflictTxid,
 				inputIndex: event.inputIndex,
 				height: event.height
+			};
+		} else if (event.kind === 'conversion-cancelled') {
+			keysOf(event, ['kind', 'digest', 'transaction', 'cause', 'fee']);
+			const c = retained(event.digest);
+			const f = c.funding;
+			if (!f || !c.released || c.dropped) invalid();
+			// The first cancel is the one every broadcast reads: a second,
+			// even an identical one, is refused (its writer skips a repeat).
+			if (c.cancelled) invalid();
+			// A cancel after the revert or our own lock could never undo
+			// anything: the revert refuses from our `local` on (Q4). A
+			// `peer` row alone does not refuse it (N7).
+			if (
+				c.reverted ||
+				c.confirmed ||
+				c.locks.some(
+					(l): boolean => l.kind === 'local' || l.kind === 'reconcile'
+				)
+			)
+				invalid();
+			if (event.cause !== 'operator' && event.cause !== 'timeout') invalid();
+			decimal(event.fee);
+			const tx = transaction(event.transaction);
+			// It spends one of this side's reserved coins, so 6b's input watch
+			// sees it, and no other input of the candidate: the shared input
+			// and the peer's inputs are not ours to spend.
+			const unsigned = Transaction.fromHex(f.unsigned);
+			const candidate = new Set(
+				conversionInputOutpoints(
+					unsigned,
+					unsigned.ins.map((_i, n): number => n)
+				)
+			);
+			const local = new Set(conversionInputOutpoints(unsigned, f.localInputs));
+			const spends = conversionInputOutpoints(
+				tx,
+				tx.ins.map((_i, n): number => n)
+			);
+			if (!spends.some((o): boolean => (c.reserved ?? []).includes(o)))
+				invalid();
+			if (spends.some((o): boolean => candidate.has(o) && !local.has(o)))
+				invalid();
+			c.cancelled = {
+				transaction: event.transaction,
+				cause: event.cause,
+				fee: event.fee
 			};
 		} else if (event.kind === 'conversion-revert-told') {
 			keysOf(event, ['kind', 'digest']);

@@ -41,6 +41,7 @@ import {
 	verifyPlainBranchWitness,
 	type FinalConversionEvent,
 	type IAssetExitBranch,
+	type IConversionCancelled,
 	type IFinalConversionExits,
 	type IFinalConversionFunding,
 	type IFinalConversionState,
@@ -1173,9 +1174,22 @@ export class SqliteStorage implements IStorageBackend {
 			}
 			// A reverted conversion's reservations are released at its row
 			// (#2151 Step 6a, Q9): the conflict spends one of its inputs.
-			for (const c of conversions)
+			for (const c of conversions) {
 				if (!c.dropped && !c.reverted)
 					for (const o of c.reserved ?? []) reserved.add(o);
+				// A recorded cancel may be broadcast at any block while its
+				// digest is released, so the inputs the host added to it stay
+				// held until the revert or the confirmation (#2151 Step 6c1,
+				// v1.1 item 8). The parser takes a cancel only after the
+				// release, and a released digest is never dropped.
+				if (c.cancelled && !c.reverted && !c.confirmed)
+					for (const input of Transaction.fromHex(c.cancelled.transaction).ins)
+						reserved.add(
+							Buffer.from(input.hash).reverse().toString('hex') +
+								':' +
+								input.index
+						);
+			}
 		}
 	}
 
@@ -1356,6 +1370,11 @@ export class SqliteStorage implements IStorageBackend {
 				this.conversionConflict(id, digest),
 			revertFinalConversionRefusal: (id, digest): string | undefined =>
 				this.revertFinalConversionRefusal(id, digest),
+			// #2151 Step 6c1 (section 2): the cancel's row and its reader.
+			recordConversionCancelled: (id, digest, cancel): boolean =>
+				this.recordConversionCancelled(id, digest, cancel),
+			conversionCancelled: (id, digest): IConversionCancelled | undefined =>
+				this.conversionCancelled(id, digest),
 			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
 				this.recordConversionRevertedConfirmed(id, digest, txid, height),
 			// The claims' read: a failure counts as unrevoked (v1.5 item 1).
@@ -4451,6 +4470,50 @@ export class SqliteStorage implements IStorageBackend {
 			height: conflict.height
 		});
 		return true;
+	}
+
+	/**
+	 * This side's cancel (#2151 Step 6c1, section 2): `conversion-cancelled`,
+	 * checked as the parser checks it, refused for a reverted digest. False,
+	 * with nothing appended, for an identical repeat; a different second
+	 * cancel is refused, since every broadcast reads the first.
+	 */
+	private recordConversionCancelled(
+		channelId: string,
+		digest: string,
+		cancel: IConversionCancelled
+	): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		const known = found.cancelled;
+		if (
+			known &&
+			known.transaction === cancel.transaction &&
+			known.cause === cancel.cause &&
+			known.fee === cancel.fee
+		)
+			return false;
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-cancelled',
+			digest,
+			transaction: cancel.transaction,
+			cause: cancel.cause,
+			fee: cancel.fee
+		});
+		return true;
+	}
+
+	/** The digest's recorded cancel, read tolerantly (#2151 Step 6c1, section 2). */
+	private conversionCancelled(
+		channelId: string,
+		digest: string
+	): IConversionCancelled | undefined {
+		const c = this.finalConversions(channelId, true).find(
+			(r): boolean => r.digest === digest
+		)?.cancelled;
+		return c
+			? { transaction: c.transaction, cause: c.cause, fee: c.fee }
+			: undefined;
 	}
 
 	/** The digest's last `conversion-conflict`, read tolerantly (#2151 Step 6b, section 2). */

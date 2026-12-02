@@ -8,7 +8,10 @@
  * writes and reads its attempt records (#2151 Step 4a).
  */
 import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
-import type { IFinalConversionExits } from './final-conversion-exits';
+import type {
+	IConversionCancelled,
+	IFinalConversionExits
+} from './final-conversion-exits';
 import type {
 	IConversionAttemptFields,
 	IOpenConversionAttempt,
@@ -220,6 +223,22 @@ export interface IFinalBranchReaders {
 		channelId: string,
 		digest: string
 	): IConversionConflict | undefined;
+	/**
+	 * Append this side's cancel, `conversion-cancelled` (#2151 Step 6c1,
+	 * section 2), checked as the parser checks it and refused for a
+	 * reverted digest; false, with nothing appended, for an identical
+	 * repeat. A different second cancel is refused.
+	 */
+	recordConversionCancelled(
+		channelId: string,
+		digest: string,
+		cancel: IConversionCancelled
+	): boolean;
+	/** The digest's recorded cancel, read tolerantly: none when the scope does not read (#2151 Step 6c1, section 2). */
+	conversionCancelled(
+		channelId: string,
+		digest: string
+	): IConversionCancelled | undefined;
 	/** `revertFinalConversion`'s refusal on disk facts, dry: its text, or undefined (#2151 Step 6b, section 6). */
 	revertFinalConversionRefusal(
 		channelId: string,
