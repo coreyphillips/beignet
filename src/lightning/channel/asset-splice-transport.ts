@@ -559,7 +559,7 @@ export class AssetSpliceTransport {
 		// opening's evidence decides with no record only. A channel whose
 		// begin does not read (an import awaited, a reconciliation or a hold)
 		// counts as active, as `negotiating` reads it, so one channel never
-		// stops every other channel's start.
+		// stops every other channel's start (#2177).
 		const active = this.store.loadFinalOpenings().filter((c): boolean => {
 			if (
 				!channelTypeRecordsOf(this.store, c.channelId).length &&
@@ -1448,7 +1448,7 @@ export class AssetSpliceTransport {
 				continue;
 			// One channel's begin that does not read (an import awaited, a
 			// reconciliation or a hold) is reported and the next is read, so
-			// the peer's other channels still reconnect.
+			// the peer's other channels still reconnect (#2177).
 			try {
 				const b = this.pending(id);
 				const init = b && this.saved(id, b, 'init');
@@ -1551,8 +1551,8 @@ export class AssetSpliceTransport {
 	}
 	resume(peer: string, id: string) {
 		if (!this.eligible(peer, id)) return;
-		// A begin that does not read is reported, and the channel's other
-		// resumes still run.
+		// A begin that does not read is reported, and the asset update
+		// transport's resume still runs (#2177).
 		let b: Begin | undefined;
 		try {
 			b = this.pending(id);

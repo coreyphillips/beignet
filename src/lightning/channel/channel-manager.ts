@@ -4679,7 +4679,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	handlePeerReconnected(peerPubkey: string): void {
 		// Each reconnect handler runs in its own containment: one that throws
 		// is reported and never skips the others, so the coordinator's import
-		// retry, the final transport and every channel_reestablish still run.
+		// retry, the final transport and every channel_reestablish still run
+		// (#2177).
 		const contained = (run: () => void): void => {
 			try {
 				run();
