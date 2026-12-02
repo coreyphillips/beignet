@@ -452,7 +452,10 @@ const HOST_MEMBERS = [
 	// #2151 Step 5b (6.5): the retraction after a reorganisation.
 	'retractConversionFunding',
 	// #2151 Step 6a (section 4, Q3): the revert, so bit 463 needs it.
-	'revertConversionFunding'
+	'revertConversionFunding',
+	// #2151 Step 6c1 (section 1): the cancel. A released conversion whose
+	// host cannot sign one has no way back but a force close.
+	'signConversionCancel'
 ] as const;
 
 /** The states after equal layout_acks (#2151 Step 4b). */
@@ -536,7 +539,7 @@ const validMargin = (margin: unknown): margin is number =>
 	(margin as number) >= 0 &&
 	(margin as number) <= MAX_SPLICE_FEERATE_PERKW;
 
-/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the fourteen members. */
+/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the fifteen members. */
 export function completeAssetConversionHost(
 	host: unknown
 ): host is IAssetConversionHost {
