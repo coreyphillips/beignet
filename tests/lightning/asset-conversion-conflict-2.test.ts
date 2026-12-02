@@ -346,5 +346,34 @@ describe('Asset conversion conflict 2 (#2151 Step 6b, B1 to B4 and G2: the verdi
 					'the peer (positive control)'
 				).to.have.length(1);
 			});
+
+			it('B10. a verdict written while disconnected is reported at its write: after a restart before the first ask, the request leaves at the reestablish, and conflicted is reported exactly once, before the refusal (section 2, v1.5 item 1)', async () => {
+				const x = await conflictPair(s, kind);
+				const tx = conflictTx(x);
+				const index = inputsOf(x, x.K)[0];
+				x.p.disconnect();
+				await settleLong(x.p);
+				const mark = marksNow(x);
+				verdictOn(x, x.K, tx.getId(), index);
+				await settleLong(x.p);
+				expect(conflictRows(x, x.K), 'the row').to.have.length(1);
+				expect(
+					requestsFrom(x, x.K, mark.sent),
+					'no request while disconnected'
+				).to.deep.equal([]);
+				await x.p.restart(x.K);
+				await settleLong(x.p);
+				expect(
+					requestsFrom(x, x.K, mark.sent).map((r): string => r.conflict),
+					'the request at the reestablish'
+				).to.deep.equal([tx.getId()]);
+				expect(
+					x.p.errors[x.K].slice(mark.errors[x.K]),
+					"the taker's reports"
+				).to.deep.equal([
+					CONFLICT_TEXTS.conflicted,
+					CONFLICT_TEXTS.refused + CONFLICT_TEXTS.notDeep
+				]);
+			});
 		});
 });

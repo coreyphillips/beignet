@@ -2273,7 +2273,7 @@ export class AssetConversionTransport {
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
 		this.contained(id, () => this.watchCandidate(id, e));
-		this.contained(id, () => this.armInputs(id, e));
+		this.contained(id, (): void => this.armInputs(id, e));
 		const raw = e.role === 'taker' ? e.transaction : e.funded;
 		if (raw && !this.parentExitRecorded(id, e))
 			this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
@@ -4166,7 +4166,7 @@ export class AssetConversionTransport {
 			this.deps.send(e.peer, M.TX_SIGNATURES, Buffer.from(e.wire!))
 		);
 		this.contained(id, () => this.watchCandidate(id, e));
-		this.contained(id, () => this.armInputs(id, e));
+		this.contained(id, (): void => this.armInputs(id, e));
 		this.armGiverTimer(id, e);
 	}
 

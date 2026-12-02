@@ -310,8 +310,8 @@ export class AssetConversionConflict {
 
 	/**
 	 * The chain watcher's verdict (section 2): only for the channel's
-	 * released candidate, on one of its own inputs. It is kept, written and
-	 * asked. Among verdicts on one conflict the lowest input index is kept
+	 * released candidate, on one of its own inputs. It is kept, written,
+	 * reported and asked. Among verdicts on one conflict the lowest input index is kept
 	 * (v1.1 item 1); another conflict replaces the kept one only when it is
 	 * reported on the kept one's own input, its spender changed (v1.2 item 6).
 	 */
@@ -336,7 +336,18 @@ export class AssetConversionConflict {
 			height
 		};
 		let x = this.exchangeOf(id, e);
-		if (!x) {
+		if (x) {
+			const kept = x.verdict;
+			if (
+				kept.txid === conflictTxid
+					? inputIndex >= kept.inputIndex
+					: inputIndex !== kept.inputIndex
+			)
+				return;
+			x.verdict = next;
+			x.unwritten = true;
+			this.write(x);
+		} else {
 			x = {
 				id,
 				digest: e.digest,
@@ -351,18 +362,16 @@ export class AssetConversionConflict {
 				refused: new Set()
 			};
 			this.exchanges.set(exchangeKey(id, e.digest), x);
-		} else {
-			const kept = x.verdict;
-			if (
-				kept.txid === conflictTxid
-					? inputIndex >= kept.inputIndex
-					: inputIndex !== kept.inputIndex
-			)
-				return;
-			x.verdict = next;
-			x.unwritten = true;
+			this.write(x);
+			// Reported at its first write, whether or not a request can leave
+			// now, so a restart before the first ask does not lose it (v1.5
+			// item 1). One the dry refusal holds is reported at its first ask
+			// instead (v1.2 item 5).
+			if (this.deps.refusal(id) === undefined) {
+				x.reported = true;
+				this.report(id, T.conflicted);
+			}
 		}
-		this.write(x);
 		this.ask(x);
 	}
 
@@ -480,8 +489,10 @@ export class AssetConversionConflict {
 			row = undefined;
 		}
 		if (!row) return undefined;
-		// A row on disk was written with its verdict, so it was asked and
-		// reported in an earlier process (section 2): not reported again.
+		// A row on disk was reported at its write (v1.5 item 1), or, held then
+		// by the dry refusal, at its first ask: not reported again. A held
+		// verdict whose process ended before that ask is never reported, a
+		// named limit; its request still leaves and its outcome is reported.
 		const x: IExchange = {
 			id,
 			digest: e.digest,
@@ -521,8 +532,10 @@ export class AssetConversionConflict {
 	/**
 	 * Put the verdict to the peer (section 6): the released entry still of
 	 * the digest, the connection established, no request pending, outside
-	 * the backoff, and our own revert not refused, so the peer's agreed = 1
-	 * finds us able to revert. Reported once, at the first request.
+	 * the backoff, and our own revert not refused, so a peer's agreed = 1
+	 * strands us only through a change of our own between the ask and the
+	 * ack, or Q4's deep reorganisation (v1.1 item 13). A verdict the dry
+	 * refusal held at its write is reported here, at its first request.
 	 */
 	private ask(x: IExchange): void {
 		if (this.destroyed || x.stopped || x.pending) return;

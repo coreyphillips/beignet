@@ -2042,8 +2042,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * 6b, section 6): its own checks, then the store writer's disk checks,
 	 * dry, each the same code as the hook's, so the two cannot drift. The
 	 * exchange asks only while this is undefined, so a peer's agreed = 1
-	 * finds us able to revert. It does not check that a named candidate is
-	 * the released one; the receiver checks that first. Never throws.
+	 * strands us only through a change of our own between the ask and the
+	 * ack, or Q4's deep reorganisation (v1.1 item 13). It does not check
+	 * that a named candidate is the released one; the receiver checks that
+	 * first. Never throws.
 	 */
 	private revertRefusal(id: string): string | undefined {
 		try {
