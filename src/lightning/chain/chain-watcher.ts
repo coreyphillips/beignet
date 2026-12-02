@@ -55,7 +55,12 @@ export interface IChainBackend {
 		scriptHash: string,
 		onChange: () => void
 	): Promise<void>;
-	/** Get transaction history for a script hash. Returns array of {txid, height}. height=0 means unconfirmed. */
+	/**
+	 * Get transaction history for a script hash. Returns array of {txid,
+	 * height}. height=0 means unconfirmed. It lists mempool transactions
+	 * (height 0 or below): a released conversion's timeout reads a candidate
+	 * missing from it as absent and cancels it (#2151 Step 6c1, section 7).
+	 */
 	getScriptHashHistory(
 		scriptHash: string
 	): Promise<Array<{ txid: string; height: number }>>;

@@ -106,6 +106,21 @@ export interface IConversionChain {
 	/** The node's structured log, for what the exchange logs and does not report. */
 	log?(action: string, data: Record<string, unknown>): void;
 	/**
+	 * The giver's timeout lookup (#2151 Step 6c1, section 7, v1.1 item 1):
+	 * `script` is the parent's funding output script, which every candidate
+	 * spends, and `parent` its txid (display order). It answers the raw
+	 * candidate when the script's history lists it at any height, mempool
+	 * included; null only when that history lists the parent and not the
+	 * candidate. A history without the parent, and any transport failure,
+	 * throws: a failed lookup, never an absence. Without it the giver's
+	 * timeout cancels nothing.
+	 */
+	find?(
+		candidate: string,
+		parent: string,
+		script: Buffer
+	): Promise<Buffer | null>;
+	/**
 	 * A raw transaction by txid (display order), or null: the prevouts of
 	 * the inputs a host adds to its cancel (#2151 Step 6c1, v1.1 item 8).
 	 * A throw is a transport failure. Without it, such a cancel is refused.

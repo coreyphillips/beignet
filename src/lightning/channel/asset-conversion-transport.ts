@@ -551,6 +551,14 @@ interface IReleased {
 	hostRefused?: boolean;
 	/** Our cancel lost to the candidate, reported once in this process (#2151 Step 6c1, section 5). */
 	cancelLost?: boolean;
+	/** The giver's timeout lookup is out (#2151 Step 6c1, section 7): one at a time. */
+	looking?: boolean;
+	/** The block height of the last lookup: one per block. */
+	lookedAt?: number;
+	/** lookupFailed was reported since the last lookup that read an answer (v1.1 item 16). */
+	lookupReported?: boolean;
+	/** The lookup found a candidate that does not check: never cancelled automatically. */
+	lookupStopped?: boolean;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -1592,6 +1600,9 @@ export class AssetConversionTransport {
 		e.unanswered = true;
 		this.deps.storage!.recordFinalConversionUnanswered(id, e.digest);
 		this.deps.report(id, F.unanswered);
+		// The giver's timeout (#2151 Step 6c1, section 7): the candidate is
+		// looked up now, after a peer tx_abort too, and at each block after.
+		void this.lookup(id, e);
 	}
 
 	/** The giver records the funded candidate once, and broadcasts it unless it is already out (5.5, 7.3). */
@@ -2384,10 +2395,133 @@ export class AssetConversionTransport {
 		this.deps.broadcast?.(Buffer.from(recorded.transaction, 'hex'));
 	}
 
-	/** At each block (#2151 Step 6c1, section 5): every recorded cancel again, under its gate. */
+	/**
+	 * At each block (#2151 Step 6c1, sections 5 and 7): every recorded
+	 * cancel again, under its gate, and each unanswered giver's lookup,
+	 * also the first block after a start.
+	 */
 	block(): void {
-		for (const [id, e] of [...this.released])
+		for (const [id, e] of [...this.released]) {
 			this.contained(id, (): void => this.rebroadcastCancel(id, e));
+			if (e.unanswered) void this.lookup(id, e);
+		}
+	}
+
+	/**
+	 * Whether the giver's timeout goes on (v1.1 item 16, v1.2 item 9): the
+	 * entry is live (not reverted or adopted), unanswered and unfunded,
+	 * with no cancel recorded, no verdict held, our revert not refused and
+	 * the host not refused in this process. Never throws.
+	 */
+	private timeoutLive(id: string, e: IReleased): boolean {
+		try {
+			return (
+				this.released.get(id) === e &&
+				!!e.unanswered &&
+				!e.funded &&
+				!e.hostRefused &&
+				!e.lookupStopped &&
+				!this.recordedCancel(id, e.digest) &&
+				!this.deps.conflictHeld?.(id, e.digest) &&
+				!this.deps.revertRefusal?.(id)
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * The giver's timeout lookup (section 7, v1.1 item 1): the candidate,
+	 * looked up by the parent's funding output script, which every
+	 * candidate spends. Found, it is checked and recorded as funded; absent,
+	 * the giver cancels with cause timeout; a failed lookup is reported
+	 * once and tried again at the next block. With no port or no `find` the
+	 * timeout does what it did before. One lookup at a time and one per
+	 * block; never throws.
+	 */
+	private async lookup(id: string, e: IReleased): Promise<void> {
+		const chain = this.deps.chain?.();
+		if (!chain?.find || e.looking) return;
+		const height = this.deps.height();
+		if (e.lookedAt === height || !this.timeoutLive(id, e)) return;
+		e.looking = true;
+		e.lookedAt = height;
+		try {
+			// The estimate first, so nothing awaits between the lookup's
+			// answer and the cancel's checks and host call.
+			const feerate = await this.feerateEstimate();
+			if (feerate === undefined) {
+				chain.log?.('conversion_cancel_no_estimate', { channelId: id });
+				return;
+			}
+			const f = e.funding;
+			if (!f || !this.timeoutLive(id, e)) return;
+			let raw: Buffer | null;
+			try {
+				raw = await chain.find(
+					e.candidate,
+					Transaction.fromHex(f.terms.parent).getId(),
+					Buffer.from(f.scripts[f.sharedIndex], 'hex')
+				);
+			} catch (error) {
+				if (e.lookupReported)
+					chain.log?.('conversion_lookup_failed', {
+						channelId: id,
+						error: message(error)
+					});
+				else {
+					e.lookupReported = true;
+					this.deps.report(id, C.lookupFailed + message(error));
+				}
+				return;
+			}
+			e.lookupReported = false;
+			if (raw) {
+				this.foundCandidate(id, e, f, raw);
+				return;
+			}
+			const out = await this.cancelOutcome(id, feerate, 'timeout');
+			// Logged, not reported: the next block checks again.
+			if (!out.ok)
+				chain.log?.('conversion_cancel_refused', {
+					channelId: id,
+					error: out.error
+				});
+		} catch (error) {
+			chain.log?.('conversion_lookup_error', {
+				channelId: id,
+				error: message(error)
+			});
+		} finally {
+			e.looking = false;
+		}
+	}
+
+	/**
+	 * The lookup found the candidate (section 7): checked as a seen
+	 * candidate is, then recorded as funded and broadcast, as the taker's
+	 * packet would be. One that does not check is today's invalid packet,
+	 * and is never cancelled automatically.
+	 */
+	private foundCandidate(
+		id: string,
+		e: IReleased,
+		f: IFinalConversionFunding,
+		raw: Buffer
+	): void {
+		let tx: Transaction;
+		try {
+			tx = Transaction.fromBuffer(raw);
+			checkConversionWitnesses(conversionFundingFacts(f), tx);
+		} catch (error) {
+			e.lookupStopped = true;
+			if (!e.takerReported) {
+				e.takerReported = true;
+				this.deps.report(id, F.takerFunding + message(error));
+			}
+			return;
+		}
+		this.contained(id, (): void => this.recordFunded(id, e, tx, true));
 	}
 
 	/** The digest's recorded cancel. Never throws: a scope that does not read is refused elsewhere. */

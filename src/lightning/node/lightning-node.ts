@@ -11327,6 +11327,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			},
 			log: (action, data): void =>
 				this.emitStructuredLog('splice', action, data),
+			// The giver's timeout lookup (#2151 Step 6c1, section 7, v1.1 item
+			// 1): an absence only from a history that lists the parent, so a
+			// backend that drops an entry's error to an empty history (as
+			// Electrum's batch read does) reads as a failed lookup.
+			find: async (candidate, parent, script): Promise<Buffer | null> => {
+				const backend = this._chainBackend;
+				if (!backend) throw new Error('No chain backend');
+				const history = await backend.getScriptHashHistory(
+					computeScriptHash(script)
+				);
+				if (history.some((h): boolean => h.txid === candidate))
+					return backend.getTransaction(candidate);
+				if (!history.some((h): boolean => h.txid === parent))
+					throw new Error('The history does not list the parent');
+				return null;
+			},
 			// The prevouts of the inputs a host adds to its cancel (#2151 Step
 			// 6c1, v1.1 item 8).
 			fetch: async (txid): Promise<Buffer | null> => {
