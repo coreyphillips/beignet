@@ -1985,6 +1985,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		} catch (error) {
 			report(error);
 		}
+		// The host last (section 4): it never throws here.
+		this.assetConversion?.tellRevert(id, found.digest);
 	}
 
 	/** The channel's reverted conversions, read tolerantly; none on a store that cannot convert (#2151 Step 6a). */
