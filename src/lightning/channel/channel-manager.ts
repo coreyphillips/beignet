@@ -1721,9 +1721,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				unwatchInputs: (id, candidate): void =>
 					conversionChainOf(this)?.unwatch(id, candidate),
-				// #2151 Step 6c1 (section 3, v1.1 items 4, 6 and 11): the cancel's
-				// check 6 and 6b, the void of our candidate's queued broadcasts,
-				// and the node's chain port for the added inputs' prevouts.
+				// #2151 Step 6c1 (sections 3 and 7, v1.1 items 4, 6 and 11): the
+				// cancel's checks 6 and 6b, the void of our candidate's queued
+				// broadcasts, and the node's chain port for the added inputs'
+				// prevouts and the giver's lookup.
 				revertRefusal: (id): IConversionRevertRefusal | undefined =>
 					this.revertRefusal(id),
 				conflictHeld: (id, digest): boolean =>
@@ -6347,7 +6348,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// A conversion's conflict asks again, and a refuted claim may be
 		// fetched again (#2151 Step 6b, section 6).
 		this.conversionConflict?.block(blockHeight);
-		// A recorded conversion cancel goes again (#2151 Step 6c1, section 5).
+		// A recorded conversion cancel goes again, and an unanswered giver
+		// looks its candidate up (#2151 Step 6c1, sections 5 and 7).
 		this.assetConversion?.block();
 		this._applyChannelIndexTipFloor(blockHeight);
 		// Update block height on all channels for CLTV validation
