@@ -1,0 +1,266 @@
+/**
+ * #2151 Step 6a, contract section 9 V6 as amended by v1.1 item 11, v1.2
+ * item 1 and v1.3 item 2: our candidate exit in the one state that allows
+ * it, `conversion-reverted-confirmed` on disk with our parent local height
+ * still N. Each case runs on both pairs: the plain parent (a conversion to
+ * an asset candidate) and the asset parent (to a plain candidate). Both
+ * sides revert at N; the candidate's spend of the parent is then seen at a
+ * height by the parent's watch (`observeConversionSpend`), and the
+ * candidate is reported at that height.
+ *
+ * - X1: the exit offered, and the default force close takes it (the
+ *   offer, `observedFinalExit`).
+ * - X2 and X3: outside that state it stays withheld: a mempool sighting
+ *   writes no residual (X2), and one parent round revokes N (X3).
+ * - X4: a chosen candidate exit survives the parent's next report and a
+ *   restart, and its bytes are stored; the asset switch does not throw.
+ * - X5: once the candidate leaves the chain the exit moves back to the
+ *   parent's, and the hold stays (N5).
+ * - X6: a parent exit requested after the revert moves to the candidate
+ *   once it confirms (`switchFinalExit`).
+ * - X7 (v1.3 item 2, N12): it does not move while the peer's candidate
+ *   commitment is a confirmed close.
+ */
+import { expect } from 'chai';
+import sinon from 'sinon';
+import * as bitcoin from 'bitcoinjs-lib';
+import { scratch } from './helpers/channel-type-pairs';
+import { internalHash } from './helpers/conversion-funding';
+import { PAIR_HEIGHT } from './helpers/conversion-managers';
+import {
+	branchOf,
+	candidateOutpoint,
+	candidateTx,
+	closeOf,
+	dropCandidate,
+	dropParent,
+	exitBroadcasts,
+	exitOn,
+	forceExit,
+	recordedBranch,
+	releasedPair,
+	report,
+	settleLong,
+	spent,
+	storedExitBytes,
+	type IExitPair
+} from './helpers/conversion-two-exits';
+import {
+	DIRECTION,
+	expectPayment,
+	PAIRS,
+	reportsOf
+} from './helpers/conversion-lock';
+import {
+	conversionSpend,
+	holdRefusal,
+	REVERT_TEXTS,
+	revertBoth,
+	revertRows
+} from './helpers/conversion-revert';
+
+/** The candidate's block height in these cases. */
+const H = PAIR_HEIGHT + 20;
+const SWITCH_FAILED = 'Asset conversion exit switch failed: ';
+
+/** The branches of side i's offered exits. */
+const offered = (x: IExitPair, i: 0 | 1): string[] =>
+	x.p.stores[i]
+		.loadFinalFundingExits(x.p.id)
+		.map((e): string => branchOf(x, e.exit));
+
+/** The reverted candidate's spend of the parent seen at `height` on side i, and the candidate reported there. */
+async function confirmsLate(x: IExitPair, i: 0 | 1, height = H): Promise<void> {
+	expect(
+		conversionSpend(x, i, candidateTx(x), height),
+		'side ' + i + ': a reverted successor'
+	).to.equal('true');
+	if (height > 0) report(x, i, x.cand, height, false);
+	await settleLong(x.p);
+}
+
+/** A released pair both sides reverted, with each side's own candidate exit taken while released. */
+async function reverted(
+	s: ReturnType<typeof scratch>,
+	kind: (typeof PAIRS)[number]
+): Promise<{ x: IExitPair; own: [string, string] }> {
+	const x = await releasedPair(s, kind);
+	const own = [0, 1].map((i): string =>
+		exitOn(x, i as 0 | 1, x.cand).toString('hex')
+	) as [string, string];
+	await revertBoth(x);
+	return { x, own };
+}
+
+describe('Asset conversion revert 9 (#2151 Step 6a, V6: our candidate exit after a late confirmation)', function () {
+	this.timeout(150000);
+	const s = scratch('conversion-revert-9-');
+	after(() => s.release());
+	afterEach(() => sinon.restore());
+
+	for (const kind of PAIRS)
+		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
+			it('X1. with the residual on disk and our parent local height still N, our candidate exit is offered, and the default force close takes it (v1.1 item 11, v1.2 item 1)', async () => {
+				const { x } = await reverted(s, kind);
+				expect(offered(x, x.G), 'before the confirmation').to.deep.equal([
+					'parent'
+				]);
+				await confirmsLate(x, x.G);
+				expect(
+					revertRows(x, x.G, 'conversion-reverted-confirmed'),
+					'the residual'
+				).to.have.length(1);
+				expect(offered(x, x.G), 'offered in that state').to.have.members([
+					'parent',
+					'candidate'
+				]);
+				expect(forceExit(x, x.G), 'the default force close').to.deep.include({
+					ok: true,
+					branch: 'candidate'
+				});
+				expect(recordedBranch(x, x.G), 'the recorded exit').to.equal(
+					'candidate'
+				);
+			});
+
+			it('X2. our candidate exit stays withheld after a mempool sighting, which writes no residual (v1.1 item 11, v1.2 item 2)', async () => {
+				const { x } = await reverted(s, kind);
+				await confirmsLate(x, x.G, 0);
+				expect(
+					revertRows(x, x.G, 'conversion-reverted-confirmed'),
+					'no residual in the mempool'
+				).to.deep.equal([]);
+				expect(offered(x, x.G), 'in the mempool').to.deep.equal(['parent']);
+			});
+
+			it('X3. our candidate exit stays withheld once one parent round revoked N, with the residual on disk (v1.1 items 10 and 11)', async () => {
+				const { x } = await reverted(s, kind);
+				await expectPayment(x, x.G, 'x3');
+				await confirmsLate(x, x.G);
+				expect(
+					revertRows(x, x.G, 'conversion-reverted-confirmed'),
+					'the residual'
+				).to.have.length(1);
+				expect(offered(x, x.G), 'after a parent round').to.deep.equal([
+					'parent'
+				]);
+				expect(
+					forceExit(x, x.G).branch,
+					'the force close never takes the candidate'
+				).to.not.equal('candidate');
+			});
+
+			it("X4. a chosen candidate exit is stored, survives the parent's next report and a restart, and the switch does not throw (v1.2 item 1)", async () => {
+				const { x, own } = await reverted(s, kind);
+				const G = x.G;
+				await confirmsLate(x, G);
+				x.p.stores[G].requestFinalOpeningExit(x.p.id, internalHash(x.cand));
+				expect(recordedBranch(x, G), 'the chosen exit').to.equal('candidate');
+				expect(
+					storedExitBytes(x.p.stores[G], x.p.id),
+					'its bytes stored'
+				).to.equal(own[G]);
+				const errors = x.p.errors[G].length;
+				report(x, G, x.parent, PAIR_HEIGHT, false);
+				await settleLong(x.p);
+				expect(recordedBranch(x, G), "after the parent's report").to.equal(
+					'candidate'
+				);
+				expect(
+					x.p.errors[G].slice(errors).filter((e): boolean =>
+						e.startsWith(SWITCH_FAILED)
+					),
+					'no switch failure'
+				).to.deep.equal([]);
+				const mark = x.p.broadcasts[G].length;
+				await x.p.restart(G);
+				x.p.managers[G].handleNewBlock(H + 5);
+				x.p.managers[G].restoreFinalOpeningBroadcasts();
+				await settleLong(x.p);
+				expect(recordedBranch(x, G), 'after a restart').to.equal('candidate');
+				expect(
+					exitBroadcasts(x, G, mark),
+					'the start rebroadcasts the candidate exit'
+				).to.deep.equal(['candidate']);
+				// The start's watches report the candidate, then the parent.
+				report(x, G, x.cand, H, false);
+				report(x, G, x.parent, PAIR_HEIGHT, false);
+				await settleLong(x.p);
+				expect(recordedBranch(x, G), "after the start's reports").to.equal(
+					'candidate'
+				);
+				expect(
+					exitBroadcasts(x, G, mark),
+					'never the parent exit'
+				).to.not.include('parent');
+			});
+
+			it("X5. once the candidate leaves the chain the chosen exit moves back to the parent's, unrevoked at N, and the hold stays (v1.2 item 1, N5)", async () => {
+				const { x } = await reverted(s, kind);
+				const G = x.G;
+				await confirmsLate(x, G);
+				x.p.stores[G].requestFinalOpeningExit(x.p.id, internalHash(x.cand));
+				expect(recordedBranch(x, G), 'the chosen exit').to.equal('candidate');
+				const mark = x.p.broadcasts[G].length;
+				dropCandidate(x, G);
+				report(x, G, x.parent, PAIR_HEIGHT, false);
+				await settleLong(x.p);
+				expect(recordedBranch(x, G), 'back to the parent').to.equal('parent');
+				expect(
+					exitBroadcasts(x, G, mark),
+					'the parent exit broadcast'
+				).to.include('parent');
+				expect(holdRefusal(x, G), 'the hold stays').to.equal(
+					REVERT_TEXTS.confirmedLate
+				);
+			});
+
+			it('X6. a parent exit requested after the revert moves to our candidate exit once the candidate confirms (v1.2 item 1)', async () => {
+				const { x } = await reverted(s, kind);
+				const G = x.G;
+				x.p.stores[G].requestFinalOpeningExit(x.p.id, internalHash(x.parent));
+				expect(recordedBranch(x, G), 'the parent exit').to.equal('parent');
+				const mark = x.p.broadcasts[G].length;
+				await confirmsLate(x, G);
+				expect(recordedBranch(x, G), 'moved to the candidate').to.equal(
+					'candidate'
+				);
+				expect(
+					exitBroadcasts(x, G, mark),
+					'the candidate exit broadcast'
+				).to.include('candidate');
+				expect(
+					reportsOf(x, G, SWITCH_FAILED),
+					'no switch failure'
+				).to.deep.equal([]);
+			});
+
+			it("X7. a parent exit request does not move to our candidate exit while the peer's candidate commitment is a confirmed close (v1.3 item 2)", async () => {
+				const x = await releasedPair(s, kind);
+				const peer = bitcoin.Transaction.fromBuffer(exitOn(x, x.K, x.cand));
+				await revertBoth(x);
+				const G = x.G;
+				x.p.stores[G].requestFinalOpeningExit(x.p.id, internalHash(x.parent));
+				expect(
+					conversionSpend(x, G, candidateTx(x), H),
+					'a reverted successor'
+				).to.equal('true');
+				// The parent's watch saw its output spent: its observation and depth go.
+				dropParent(x, G);
+				spent(x, G, peer, H + 1, candidateOutpoint(x));
+				await settleLong(x.p);
+				expect(
+					closeOf(x.p.managers[G], x.p.id)?.txid,
+					"the peer's candidate commitment is the close"
+				).to.equal(peer.getId());
+				const mark = x.p.broadcasts[G].length;
+				report(x, G, x.cand, H, false);
+				await settleLong(x.p);
+				expect(recordedBranch(x, G), 'no switch').to.equal('parent');
+				expect(
+					exitBroadcasts(x, G, mark),
+					'no candidate exit broadcast'
+				).to.not.include('candidate');
+			});
+		});
+});
