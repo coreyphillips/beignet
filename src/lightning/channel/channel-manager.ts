@@ -1717,10 +1717,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				unwatchInputs: (id, candidate): void =>
 					conversionChainOf(this)?.unwatch(id, candidate),
 				conflict: {
+					established: (id, peer): void =>
+						this.conversionConflict?.established(id, peer),
 					disconnected: (peer): void =>
 						this.conversionConflict?.disconnected(peer),
 					cleared: (id, digest): void =>
-						this.conversionConflict?.cleared(id, digest)
+						this.conversionConflict?.cleared(id, digest),
+					lockedReverted: (id): void =>
+						this.conversionConflict?.lockedReverted(id)
 				}
 			}
 		);

@@ -189,9 +189,13 @@ export interface IConversionConflictView {
 
 /** What the transport tells the exchange (sections 2 and 7). */
 export interface IConversionConflictHooks {
+	/** The final connection is established, before channel_ready and the retransmissions. */
+	established(id: string, peer: string): void;
 	disconnected(peer: string): void;
 	/** The released entry went: reverted or adopted. */
 	cleared(id: string, digest: string): void;
+	/** A peer's TLV 5 named a reverted candidate and was stripped. */
+	lockedReverted(id: string): void;
 }
 
 export interface IConversionConflictDeps {
@@ -296,6 +300,8 @@ export class AssetConversionConflict {
 	>();
 	/** The channel's verification in flight, each its own token (v1.2 item 10). */
 	private readonly checking = new Map<string, object>();
+	/** The channels whose `lockedReverted` was reported in this process. */
+	private readonly lockedReported = new Set<string>();
 	/** The digests whose unverdicted ack was logged in this process, keyed as the exchanges are. */
 	private readonly unverdicted = new Set<string>();
 	private destroyed = false;
@@ -365,6 +371,45 @@ export class AssetConversionConflict {
 			this.write(x);
 			this.ask(x);
 		}
+	}
+
+	/**
+	 * The final connection is established (section 7 item 3), called before
+	 * channel_ready and the retransmissions, and synchronous (v1.1 item 8):
+	 * whatever it sends is ahead of them in the stream.
+	 * - The reverted side sends one unprompted agreed = 1 for each reverted
+	 *   conversion of the channel while our parent has not passed its N.
+	 *   While the peer is released it refuses every update, so a completed
+	 *   parent round past N proves the peer reverted; a failed read keeps
+	 *   the ack going, which costs only a frame the peer ignores.
+	 * - The released side with a verdict asks again.
+	 * FOT refuses a second channel_reestablish on a connection, so this runs
+	 * once per connection.
+	 */
+	established(id: string, peer: string): void {
+		if (this.destroyed) return;
+		for (const r of this.deps.reverted(id)) {
+			let passed = false;
+			try {
+				passed = !!this.deps
+					.readers()
+					?.candidateOwnRevoked(id, BigInt(r.stateNumber));
+			} catch {
+				passed = false;
+			}
+			if (!passed) this.answer(peer, id, r.candidate, true, '');
+		}
+		const e = this.deps.released(id);
+		if (!e) return;
+		const x = this.exchangeOf(id, e);
+		if (x) this.ask(x);
+	}
+
+	/** A peer's TLV 5 named a reverted candidate (section 7 item 1): reported once per process. */
+	lockedReverted(id: string): void {
+		if (this.lockedReported.has(id)) return;
+		this.lockedReported.add(id);
+		this.report(id, T.lockedReverted);
 	}
 
 	/** The peer's connection went: a pending request ends with no backoff, so the reconnect asks at once. */

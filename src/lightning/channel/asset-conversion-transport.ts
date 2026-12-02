@@ -1716,6 +1716,17 @@ export class AssetConversionTransport {
 		);
 	}
 
+	/** Whether `txid` (display order) is a reverted candidate of the channel (#2151 Step 6b, section 7). Never throws. */
+	private revertedCandidate(id: string, txid: string): boolean {
+		try {
+			return !!this.records
+				?.revertedConversions(id)
+				.some((r): boolean => r.candidate === txid);
+		} catch {
+			return false;
+		}
+	}
+
 	/**
 	 * Tell the host of a revert (#2151 Step 6a, section 4 and v1.2 item 4),
 	 * with a complete host only, the context rebuilt from disk: the row, the
@@ -1919,6 +1930,20 @@ export class AssetConversionTransport {
 		// stripped before the branch's validator reads it.
 		const mixed = this.mixedState(id, peer);
 		let changed = false;
+		// Naming a reverted candidate it is a lock only a reorganisation
+		// deeper than the lock depth allows (#2151 Step 6b, section 7 item 1
+		// and Q4): stripped too, so the reestablish completes on the parent,
+		// and reported once.
+		const locked = msg.myCurrentFundingLocked?.txid;
+		if (
+			locked &&
+			this.revertedCandidate(id, Buffer.from(locked).reverse().toString('hex'))
+		) {
+			const { myCurrentFundingLocked: _reverted, ...without } = msg;
+			msg = without;
+			changed = true;
+			this.contained(id, (): void => this.deps.conflict?.lockedReverted(id));
+		}
 		if (
 			this.peerFundingLocked(id, peer, msg.myCurrentFundingLocked?.txid, mixed)
 		) {
@@ -2180,6 +2205,10 @@ export class AssetConversionTransport {
 
 	/** The connection is established (11.2): our packet again, or tx_abort for a candidate not funded here. */
 	reconnectEstablished(id: string, peer: string): void {
+		// The conflict exchange first (#2151 Step 6b, section 7 item 3): FOT
+		// calls this before channel_ready and the retransmissions, so its
+		// unprompted ack or its request is ahead of them.
+		this.contained(id, (): void => this.deps.conflict?.established(id, peer));
 		const r = this.reconnects.get(id);
 		if (!r || r.peer !== peer) return;
 		this.reconnects.delete(id);
@@ -2199,6 +2228,10 @@ export class AssetConversionTransport {
 			}
 			return;
 		}
+		// A reverted candidate is funded nowhere now (section 7 item 2): the
+		// released peer hears our unprompted ack instead, and a tx_abort
+		// would make an unfunded giver record `conversion-unanswered`.
+		if (this.revertedCandidate(id, r.txid)) return;
 		this.unknownSent.set(id, { peer });
 		this.contained(id, () =>
 			this.deps.send(
