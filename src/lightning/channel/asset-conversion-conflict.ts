@@ -750,6 +750,26 @@ export class AssetConversionConflict {
 		if (!m.agreed) {
 			if (!x?.pending) return;
 			this.settle(x);
+			// The unreleased peer (#2151 Step 6c1, section 6): it never
+			// released, so it has nothing to revert and answers unknown. Our
+			// own verdict at depth means the candidate cannot confirm short of
+			// a reorganisation deeper than the conflict's 6 blocks, and the
+			// peer adopts only after our `local`, which refuses the revert: we
+			// revert alone, through 6a's hook as on agreed = 1.
+			if (m.reason === T.unknown && this.deps.refusal(id) === undefined)
+				try {
+					this.deps.revert(id, { ...x.verdict });
+					this.report(id, T.reverted);
+					return;
+				} catch (error) {
+					// Not cannotRevert: that peer never reverted. The refusal is
+					// reported below and the next block asks again, so a store
+					// failure can heal with no restart (v1.2 item 1).
+					this.log('conversion_conflict_revert_failed', {
+						channelId: id,
+						error: message(error)
+					});
+				}
 			// The verdict stays: the next block asks again, with no backoff.
 			const reason = printable(m.reason);
 			if (x.refused.has(reason) || x.refused.size >= MAX_REFUSED_REASONS)
