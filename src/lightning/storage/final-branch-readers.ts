@@ -209,7 +209,8 @@ export interface IFinalBranchReaders {
 	/**
 	 * Our own commitment at `height` on a conversion candidate is revoked:
 	 * the parent's current local commitment height is past it (#2151 Step
-	 * 6a, v1.1 item 10). A read that throws counts as revoked.
+	 * 6a, v1.1 item 10). The claims' read: one that throws counts as
+	 * unrevoked, so our claims are still built (v1.5 item 1).
 	 */
 	candidateOwnRevoked(channelId: string, height: bigint): boolean;
 	/** Append the residual, `conversion-reverted-confirmed` (section 5, v1.4 item 1); false when already written. */

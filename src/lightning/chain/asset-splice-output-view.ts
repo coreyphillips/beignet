@@ -416,6 +416,7 @@ function branchPayoutViews(
 			const built = conversionRecoveryView(ctx, b, holder, exits.stateNumber);
 			if (built.type !== 'asset') return [];
 			const n = BigInt(exits.stateNumber);
+			// A failed read counts as unrevoked: our claim is built (v1.5 item 1).
 			if (local && readers.candidateOwnRevoked(id, n)) return [];
 			const revoked = local
 				? undefined

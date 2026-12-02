@@ -337,6 +337,7 @@ export function finalOpeningOutputClaims(
 			peerSecret = (s): Buffer | undefined =>
 				readers.loadFinalPeerSecret(channelId, s.height, s.point).secret ??
 				undefined;
+			// A failed read counts as unrevoked: our claim is built (v1.5 item 1).
 			ownRevoked = (height): boolean =>
 				readers.candidateOwnRevoked(channelId, height);
 		} else {

@@ -1350,8 +1350,9 @@ export class SqliteStorage implements IStorageBackend {
 				this.recordConversionRevertTold(id, digest),
 			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
 				this.recordConversionRevertedConfirmed(id, digest, txid, height),
+			// The claims' read: a failure counts as unrevoked (v1.5 item 1).
 			candidateOwnRevoked: (id, height): boolean =>
-				this.candidateOwnRevoked(id, height),
+				this.candidateOwnRevoked(id, height, false),
 			conversionLockState: (
 				id,
 				digest
@@ -4466,10 +4467,15 @@ export class SqliteStorage implements IStorageBackend {
 	 * local height; on an asset one its committed round, or before the peer
 	 * revoked, our own `(height + 1)/local-revoke`. Never
 	 * `finalOwnCommitmentRevoked`, which answers false in the current era. A
-	 * read that throws counts as revoked, so such a commitment is never
-	 * offered nor claimed as ours.
+	 * read that throws answers `unread`: revoked for the offer, so such an
+	 * exit is never offered, and unrevoked for the claims (#2151 Step 6a,
+	 * v1.5 item 1), so our own outputs are still swept.
 	 */
-	private candidateOwnRevoked(channelId: string, height: bigint): boolean {
+	private candidateOwnRevoked(
+		channelId: string,
+		height: bigint,
+		unread: boolean
+	): boolean {
 		try {
 			if (!this.assetChannel(channelId))
 				return (
@@ -4482,7 +4488,7 @@ export class SqliteStorage implements IStorageBackend {
 				) || assetSpliceUpdateHead(this, channelId).nextNumber - 1n > height
 			);
 		} catch {
-			return true;
+			return unread;
 		}
 	}
 
@@ -6233,7 +6239,7 @@ export class SqliteStorage implements IStorageBackend {
 		for (const c of this.finalConversions(channelId, true))
 			if (
 				c.revertedConfirmed &&
-				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber))
+				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber), true)
 			)
 				exits.push(c.candidate.localCommitment);
 		return exits;
