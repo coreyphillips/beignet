@@ -2057,7 +2057,14 @@ export class AssetConversionTransport {
 			return refuse(C.noFeerate);
 		const { e, f } = checked;
 		const target = Math.ceil(feerate);
-		const ctx = this.cancelContext(id, e, f, target, cause);
+		let ctx: IAssetConversionCancel;
+		try {
+			ctx = this.cancelContext(id, e, f, target, cause);
+		} catch (error) {
+			// Never a guessed direction: the host re-anchors an asset input's
+			// units by it (section 1).
+			return refuse(C.unreadable + message(error));
+		}
 		const host = this.host!;
 		const answer = await this.hostCall(
 			(): Promise<IAssetConversionCancelSigned> =>
@@ -2150,16 +2157,15 @@ export class AssetConversionTransport {
 		};
 	}
 
-	/** The conversion's direction, read as the restore reads it for the lock. */
+	/**
+	 * The conversion's direction, from its exits. A read that throws, or
+	 * the tolerant read's null for a scope that does not read, throws, so
+	 * the cancel refuses unreadable instead of guessing.
+	 */
 	private directionOf(id: string, digest: string): 'to-asset' | 'to-bitcoin' {
-		try {
-			return this.records?.finalConversion(id, digest)?.candidate.type ===
-				'asset'
-				? 'to-asset'
-				: 'to-bitcoin';
-		} catch {
-			return 'to-bitcoin';
-		}
+		const exits = this.records!.finalConversion(id, digest);
+		if (!exits) throw new Error('Invalid conversion exits');
+		return exits.candidate.type === 'asset' ? 'to-asset' : 'to-bitcoin';
 	}
 
 	/**
