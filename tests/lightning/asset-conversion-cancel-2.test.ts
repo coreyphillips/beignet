@@ -198,6 +198,29 @@ describe('Asset conversion cancel 2 (#2151 Step 6c1, C and X1: the refusals and 
 				);
 			});
 
+			it("C4b. a read of the conversion's exits that fails, or finds none, refuses unreadable before the host is asked, never a guessed direction (section 1, the diff review's NOTE-5)", async () => {
+				const x = await cancelPair(s, kind);
+				const exits = sinon
+					.stub(
+						x.p.stores[x.G] as unknown as Record<string, () => unknown>,
+						'finalConversion'
+					)
+					.returns(null);
+				await refused(
+					x,
+					x.G,
+					CANCEL_TEXTS.unreadable + CANCEL_BASE_TEXTS.invalidExits,
+					'none found'
+				);
+				exits.throws(new Error('disk I/O error'));
+				await refused(
+					x,
+					x.G,
+					CANCEL_TEXTS.unreadable + 'disk I/O error',
+					'a read that throws'
+				);
+			});
+
 			it('C5. a side with no reserved input refuses with noInput: the taker of the one-coin layout (section 3 check 5)', async () => {
 				const x = await cancelPair(s, kind);
 				expect(factsOf(x, x.K).localInputs, 'fixture').to.deep.equal([]);
