@@ -1375,6 +1375,8 @@ export class SqliteStorage implements IStorageBackend {
 				this.recordConversionCancelled(id, digest, cancel),
 			conversionCancelled: (id, digest): IConversionCancelled | undefined =>
 				this.conversionCancelled(id, digest),
+			latestConversionReverted: (id): boolean =>
+				this.latestConversionReverted(id),
 			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
 				this.recordConversionRevertedConfirmed(id, digest, txid, height),
 			// The claims' read: a failure counts as unrevoked (v1.5 item 1).
@@ -4501,6 +4503,18 @@ export class SqliteStorage implements IStorageBackend {
 			fee: cancel.fee
 		});
 		return true;
+	}
+
+	/**
+	 * Whether the channel's latest released conversion, in the scope's
+	 * order, was reverted, read tolerantly (#2151 Step 6c1, the cancel's
+	 * check 3): a later conversion, adopted or released, answers false.
+	 */
+	private latestConversionReverted(channelId: string): boolean {
+		const released = this.finalConversions(channelId, true).filter(
+			(c): boolean => c.released
+		);
+		return !!released.at(-1)?.reverted;
 	}
 
 	/** The digest's recorded cancel, read tolerantly (#2151 Step 6c1, section 2). */

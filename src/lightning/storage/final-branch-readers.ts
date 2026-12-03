@@ -234,6 +234,12 @@ export interface IFinalBranchReaders {
 		digest: string,
 		cancel: IConversionCancelled
 	): boolean;
+	/**
+	 * Whether the channel's latest released conversion, in the scope's
+	 * order, was reverted, read tolerantly: false when none was or the scope
+	 * does not read (#2151 Step 6c1, the cancel's check 3).
+	 */
+	latestConversionReverted(channelId: string): boolean;
 	/** The digest's recorded cancel, read tolerantly: none when the scope does not read (#2151 Step 6c1, section 2). */
 	conversionCancelled(
 		channelId: string,

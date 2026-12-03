@@ -2000,7 +2000,9 @@ export class AssetConversionTransport {
 			return { refusal: C.unreadable + message(error) };
 		}
 		if (!e)
-			return { refusal: this.anyReverted(id) ? C.reverted : C.noReleased };
+			return {
+				refusal: this.latestReverted(id) ? C.reverted : C.noReleased
+			};
 		const f = e.funding;
 		// An entry whose scope did not read carries its report, which is
 		// this text with the error.
@@ -2381,10 +2383,14 @@ export class AssetConversionTransport {
 		};
 	}
 
-	/** Whether the channel has a reverted conversion. Never throws. */
-	private anyReverted(id: string): boolean {
+	/**
+	 * Whether the channel's latest released conversion was reverted (check
+	 * 3): a later one adopted answers noReleased, not reverted. Never
+	 * throws.
+	 */
+	private latestReverted(id: string): boolean {
 		try {
-			return !!this.records?.revertedConversions(id).length;
+			return !!this.records?.latestConversionReverted(id);
 		} catch {
 			return false;
 		}
