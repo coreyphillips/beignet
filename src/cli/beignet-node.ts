@@ -2353,11 +2353,6 @@ export function jitInvoiceError(err: unknown): unknown {
 }
 
 /**
- * A 32-byte channel id as hex. Buffer.from(x, 'hex') silently truncates at the
- * first non-hex character, so an unchecked id reaches the engine as a short
- * buffer and reads as a malformed-argument fault rather than a bad request.
- */
-/**
  * Whether an engine error is a refusal of the conversion cancel (#2151
  * Step 6c1, section 9): one of its exact texts, or one of the three that
  * take a suffix. The reservation read's own unreadable text (walletHeld)
@@ -2387,6 +2382,11 @@ function isConversionCancelRefusal(message: string): boolean {
 	);
 }
 
+/**
+ * A 32-byte channel id as hex. Buffer.from(x, 'hex') silently truncates at the
+ * first non-hex character, so an unchecked id reaches the engine as a short
+ * buffer and reads as a malformed-argument fault rather than a bad request.
+ */
 function requireChannelIdHex(value: unknown, field = 'channelId'): Buffer {
 	if (typeof value !== 'string' || !/^[0-9a-fA-F]{64}$/.test(value)) {
 		throw new BeignetError(
