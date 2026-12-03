@@ -13,26 +13,36 @@ import * as bitcoin from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	PAIR_HEIGHT,
+	STUB_COIN,
 	stubSignCancel,
 	txAbort,
-	type IConversionCancelSigned
+	type IConversionCancelSigned,
+	type IConversionPair
 } from './helpers/conversion-managers';
 import { kindsOf, MessageType } from './helpers/conversion-funding';
 import {
 	DIRECTION,
 	expectPayment,
 	PAIRS,
-	quietOf
+	quietOf,
+	startAgain
 } from './helpers/conversion-lock';
-import { revertCallsOf, revertCtxOf } from './helpers/conversion-revert';
+import {
+	revertBoth,
+	revertCallsOf,
+	revertCtxOf
+} from './helpers/conversion-revert';
 import { candidateTx, settleLong } from './helpers/conversion-two-exits';
 import {
 	CONFLICT_HEIGHT,
 	blockOn,
+	conflictTx,
 	countOf,
 	factsOf,
+	inputsOf,
 	revertedRows,
-	verdictOn
+	verdictOn,
+	writeLocalLockRow
 } from './helpers/conversion-conflict';
 import {
 	CANCEL_BASE_TEXTS,
@@ -84,6 +94,32 @@ async function deliverPacket(x: ICancelPair): Promise<void> {
 	x.p.link.clearRules();
 	x.p.link.release();
 	await settleLong(x.p);
+}
+
+/**
+ * Both hosts describe the layout with the shared input's serial id moved
+ * from 0 to 10, still the initiator's (even), so the candidate's shared
+ * input comes after the giver's coin: the layout check requires one shared
+ * input of the initiator and ascending serials, and fixes no position.
+ */
+function sharedLast(p: IConversionPair): void {
+	for (const h of p.hosts) {
+		const describe = h.describe;
+		h.describe = (ctx, proposals, facts): unknown => {
+			const d = describe(ctx, proposals, facts) as {
+				inputs: { serialId: bigint; isShared: boolean }[];
+			};
+			return {
+				...d,
+				// The layout lists its inputs in ascending serial order.
+				inputs: d.inputs
+					.map((i): { serialId: bigint; isShared: boolean } =>
+						i.isShared ? { ...i, serialId: 10n } : i
+					)
+					.sort((a, b): number => (a.serialId < b.serialId ? -1 : 1))
+			};
+		};
+	}
 }
 
 /** The cause of side i's recorded cancel. */
@@ -286,6 +322,14 @@ describe("Asset conversion cancel 7 (#2151 Step 6c1, T: the giver's timeout)", f
 				).to.equal(1);
 				expect(cancelCallsOf(x, x.G), 'no cancel asked').to.deep.equal([]);
 				expect(cancelRows(x, x.G)).to.deep.equal([]);
+				// The 6c1 code worker's pin of t6-find: no lookup is tried, so
+				// nothing else is reported.
+				expect(
+					x.p.errors[x.G].filter((e): boolean =>
+						e.startsWith(CANCEL_REPORTS.lookupFailed)
+					),
+					'no lookupFailed'
+				).to.deep.equal([]);
 				const y = await unfunded(s, kind);
 				open(y);
 				expect(
@@ -470,6 +514,383 @@ describe("Asset conversion cancel 7 (#2151 Step 6c1, T: the giver's timeout)", f
 				).to.equal(true);
 				expect(cancelCallsOf(x, x.G), 'asked twice').to.have.length(2);
 				expect(causeOf(x, x.G)).to.equal('timeout');
+			});
+
+			// The 6c1 code worker's pins of the mutation check's survivors.
+
+			it('T1b. after the lookup found and funded the candidate, a block makes no lookup (v1.1 item 2, mutant t-live-funded)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				port.findAnswer = async (): Promise<Buffer> =>
+					candidateTx(x).toBuffer();
+				open(x);
+				expect(
+					await until(x, (): boolean =>
+						kindsOf(x.p, x.G).includes('conversion-funded')
+					),
+					'funded'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				const finds = port.finds.length;
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				await blockOn(x, x.G, PAIR_HEIGHT + 2);
+				expect(port.finds.length, 'no lookup').to.equal(finds);
+			});
+
+			it("T1c. a layout whose shared input is not first: the lookup still reads the shared input's script, the parent's funding output (v1.1 item 1, mutant t-key-script)", async () => {
+				const x = await cancelPair(
+					s,
+					kind,
+					{},
+					{
+						shape: 'taker-held',
+						giverReplyMs: REPLY_MS,
+						holdFinds: true,
+						prepare: sharedLast
+					}
+				);
+				const f = factsOf(x, x.G);
+				expect(
+					f.sharedIndex,
+					'fixture: the shared input is not first'
+				).to.not.equal(0);
+				const port = cancelPortOf(x, x.G);
+				port.findAnswer = async (): Promise<Buffer> =>
+					candidateTx(x).toBuffer();
+				open(x);
+				expect(
+					await until(x, (): boolean =>
+						kindsOf(x.p, x.G).includes('conversion-funded')
+					),
+					'funded'
+				).to.equal(true);
+				expect(port.finds, 'one lookup').to.deep.equal([
+					{
+						candidate: x.cand,
+						parent: x.parent,
+						script: f.scripts[f.sharedIndex]
+					}
+				]);
+			});
+
+			it("T2b. after the timeout's cancel, a block makes no lookup (mutant t-live-cancelled)", async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				open(x);
+				expect(
+					await until(x, (): boolean => cancelRows(x, x.G).length === 1),
+					'cancelled'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				const finds = port.finds.length;
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(port.finds.length, 'no lookup').to.equal(finds);
+			});
+
+			it('T2c. with a verdict held, a block makes no lookup (v1.1 item 16, mutant t-live-verdict)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				port.findAnswer = async (): Promise<never> => {
+					throw new Error('electrum down');
+				};
+				open(x);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'the timer looks up'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				x.p.link.drop((m): boolean => m.name === 'custom:64');
+				verdictOn(x, x.G, conflictTx(x).getId(), inputsOf(x, x.G)[0]);
+				await settleLong(x.p);
+				const finds = port.finds.length;
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(port.finds.length, 'no lookup').to.equal(finds);
+				expect(cancelCallsOf(x, x.G), 'no cancel asked').to.deep.equal([]);
+			});
+
+			it('T2d. with our local on disk, so our revert is refused, a block makes no lookup (v1.1 item 16, mutant t-live-refusal)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				port.findAnswer = async (): Promise<never> => {
+					throw new Error('electrum down');
+				};
+				open(x);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'the timer looks up'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				writeLocalLockRow(x, x.G);
+				const finds = port.finds.length;
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(port.finds.length, 'no lookup').to.equal(finds);
+			});
+
+			it('T3b. lookupFailed is reported again after a lookup that read an answer: a throw, an absence whose cancel fails at its fetch, a throw again (v1.1 item 16, mutant t3-reset)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const coin = hostCoin('t3b ' + kind, 50_000n);
+				port.fetchAnswer = async (): Promise<Buffer | null> => {
+					throw new Error('connection reset');
+				};
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						cancelFor(ctx, [...contextInputs(ctx), coinInput(coin)])
+				);
+				let n = 0;
+				port.findAnswer = async (): Promise<Buffer | null> => {
+					n += 1;
+					if (n === 2) return null;
+					throw new Error('electrum down ' + n);
+				};
+				open(x);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'the timer looks up'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(
+					await until(x, (): boolean => port.fetches.length === 1),
+					'the absence asks the host, whose coin is fetched'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				await blockOn(x, x.G, PAIR_HEIGHT + 2);
+				expect(port.finds, 'three lookups').to.have.length(3);
+				expect(
+					x.p.errors[x.G].filter((e): boolean =>
+						e.startsWith(CANCEL_REPORTS.lookupFailed)
+					),
+					'reported again after the lookup that read'
+				).to.deep.equal([
+					CANCEL_REPORTS.lookupFailed + 'electrum down 1',
+					CANCEL_REPORTS.lookupFailed + 'electrum down 3'
+				]);
+				expect(cancelRows(x, x.G), 'no row').to.deep.equal([]);
+			});
+
+			it('T4b. two blocks at the same height make one lookup (section 7, mutant t-looked-at)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				port.findAnswer = async (): Promise<never> => {
+					throw new Error('electrum down');
+				};
+				open(x);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'the timer looks up'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(port.finds, 'the block looks up').to.have.length(2);
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(port.finds, 'the same height again: no lookup').to.have.length(
+					2
+				);
+			});
+
+			it('T6b. with no feerate estimate the lookup makes no find, and the next block tries again (section 7, mutant t-estimate)', async () => {
+				// The default 120 s timer, so the taker's tx_abort starts the
+				// lookup after the estimate is gone.
+				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
+				const port = cancelPortOf(x, x.G);
+				x.p.feerateEstimates[x.G] = async (): Promise<undefined> => undefined;
+				x.p.link.inject(
+					x.K,
+					MessageType.TX_ABORT,
+					txAbort(x.p.channelId, 'taker gives up')
+				);
+				await settleLong(x.p);
+				expect(kindsOf(x.p, x.G), 'unanswered').to.include(
+					'conversion-unanswered'
+				);
+				await sleep(20);
+				await settleLong(x.p);
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(port.finds, 'no find with no estimate').to.deep.equal([]);
+				x.p.feerateEstimates[x.G] = async (): Promise<number> => 1000;
+				await blockOn(x, x.G, PAIR_HEIGHT + 2);
+				expect(
+					await until(x, (): boolean => cancelRows(x, x.G).length === 1),
+					'the next block looks up and cancels'
+				).to.equal(true);
+				expect(port.finds).to.have.length(1);
+			});
+
+			it('T7b. after a found candidate that does not check, a block whose lookup would answer an absence makes no lookup and no cancel (section 7, mutants t-live-stopped and t7-stop)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const bad = candidateTx(x);
+				const shared = factsOf(x, x.G).sharedIndex;
+				const w = Buffer.from(bad.ins[shared].witness[0]);
+				w[3] ^= 1;
+				bad.setWitness(shared, [w]);
+				port.findAnswer = async (): Promise<Buffer> => bad.toBuffer();
+				open(x);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'looked up'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				port.findAnswer = async (): Promise<null> => null;
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(port.finds, 'no lookup').to.have.length(1);
+				expect(cancelCallsOf(x, x.G), 'no cancel').to.deep.equal([]);
+				expect(cancelRows(x, x.G)).to.deep.equal([]);
+			});
+
+			it('T10b. a block while the lookup is out makes no second lookup (section 7, mutant t-looking)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const found = held<Buffer | null>();
+				port.findAnswer = (): Promise<Buffer | null> => found.promise;
+				open(x);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'the lookup is out'
+				).to.equal(true);
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				expect(port.finds, 'one lookup out').to.have.length(1);
+				found.resolve(null);
+				await sleep(20);
+				await settleLong(x.p);
+			});
+
+			it("T10c. the taker's packet funds the giver while the lookup's estimate is out: no find (v1.1 item 2, mutant t-live-second)", async () => {
+				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
+				const port = cancelPortOf(x, x.G);
+				const estimate = held<number | undefined>();
+				x.p.feerateEstimates[x.G] = (): Promise<number | undefined> =>
+					estimate.promise;
+				// The taker's tx_abort starts the lookup, which waits on the
+				// estimate.
+				x.p.link.inject(
+					x.K,
+					MessageType.TX_ABORT,
+					txAbort(x.p.channelId, 'taker gives up')
+				);
+				await settleLong(x.p);
+				expect(kindsOf(x.p, x.G), 'unanswered').to.include(
+					'conversion-unanswered'
+				);
+				await deliverPacket(x);
+				expect(kindsOf(x.p, x.G), 'funded').to.include('conversion-funded');
+				estimate.resolve(1000);
+				await sleep(20);
+				await settleLong(x.p);
+				expect(port.finds, 'no find').to.deep.equal([]);
+				expect(cancelCallsOf(x, x.G), 'no cancel asked').to.deep.equal([]);
+			});
+
+			it("T10d. the conversion reverted and a later one released while the lookup's estimate is out: no find for the old candidate (v1.1 item 16, mutant t-live-released)", async () => {
+				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
+				const port = cancelPortOf(x, x.G);
+				const estimate = held<number | undefined>();
+				x.p.feerateEstimates[x.G] = (): Promise<number | undefined> =>
+					estimate.promise;
+				x.p.link.inject(
+					x.K,
+					MessageType.TX_ABORT,
+					txAbort(x.p.channelId, 'taker gives up')
+				);
+				await settleLong(x.p);
+				expect(kindsOf(x.p, x.G), 'unanswered').to.include(
+					'conversion-unanswered'
+				);
+				try {
+					// The taker's packets stay held: the later giver is released
+					// and unfunded, with its own 120 s timer.
+					await revertBoth(x);
+					// The later conversion asks the estimate for its floor.
+					x.p.feerateEstimates[x.G] = async (): Promise<number> => 1000;
+					const later = await startAgain(x.p, 'cancel-7-t10d-' + kind);
+					for (const i of [x.G, x.K])
+						expect(
+							later.kinds[i],
+							'side ' + i + ' releases the later conversion'
+						).to.include('conversion-released');
+					estimate.resolve(1000);
+					await sleep(20);
+					await settleLong(x.p);
+					expect(
+						port.finds.filter((f): boolean => f.candidate === x.cand),
+						'no find for the old candidate'
+					).to.deep.equal([]);
+					expect(cancelCallsOf(x, x.G), 'no cancel asked').to.deep.equal([]);
+				} finally {
+					STUB_COIN.salt = '';
+				}
+			});
+
+			it('H12b. after a host throw the timeout asks nothing more in this process: no host call and no lookup at the next blocks (v1.1 item 7, mutant h8-refused-set)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				hostAnswers(x, x.G, (): never => {
+					throw new Error('The stub host declines');
+				});
+				open(x);
+				expect(
+					await until(x, (): boolean => cancelCallsOf(x, x.G).length === 1),
+					'the host is asked'
+				).to.equal(true);
+				await sleep(20);
+				await settleLong(x.p);
+				const finds = port.finds.length;
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				await blockOn(x, x.G, PAIR_HEIGHT + 2);
+				expect(cancelCallsOf(x, x.G), 'asked once').to.have.length(1);
+				expect(port.finds.length, 'no lookup').to.equal(finds);
+				expect(cancelRows(x, x.G)).to.deep.equal([]);
+			});
+
+			it("H13b at the timeout. a host input that another reservation takes while the timeout's fetch is out: refused at step 5, and the timeout asks nothing more (v1.1 item 7, v1.2 item 4, mutant step5-held-set)", async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const coin = hostCoin('h13b-t ' + kind, 50_000n);
+				const fetched = held<Buffer | null>();
+				port.fetchAnswer = (): Promise<Buffer | null> => fetched.promise;
+				let taken = false;
+				const store = x.p.stores[x.G];
+				const original = store.loadFinalSpliceWalletOutpoints.bind(store);
+				sinon
+					.stub(store, 'loadFinalSpliceWalletOutpoints')
+					.callsFake((o?: Parameters<typeof original>[0]): Set<string> => {
+						const set = original(o);
+						if (taken) set.add(coin.getId() + ':0');
+						return set;
+					});
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						cancelFor(ctx, [...contextInputs(ctx), coinInput(coin)])
+				);
+				open(x);
+				expect(
+					await until(x, (): boolean => port.fetches.length === 1),
+					"the timeout's fetch is out"
+				).to.equal(true);
+				taken = true;
+				fetched.resolve(coin.toBuffer());
+				await sleep(20);
+				await settleLong(x.p);
+				expect(cancelRows(x, x.G), 'refused at step 5').to.deep.equal([]);
+				const finds = port.finds.length;
+				await blockOn(x, x.G, PAIR_HEIGHT + 1);
+				await blockOn(x, x.G, PAIR_HEIGHT + 2);
+				expect(cancelCallsOf(x, x.G), 'asked once').to.have.length(1);
+				expect(port.finds.length, 'no lookup').to.equal(finds);
+				expect(cancelRows(x, x.G)).to.deep.equal([]);
 			});
 		});
 });
