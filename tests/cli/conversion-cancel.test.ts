@@ -326,6 +326,39 @@ describe('Conversion cancel (#2151 Step 6c1, L1 to L7: the route, the node and t
 		});
 	});
 
+	it("L1e. the node method refuses a rate of Infinity or NaN, which JSON cannot carry to the route, with INVALID_PARAMS, and the engine is not asked (the 6c1 code worker's pin of mutant l1-rate-finite)", async () => {
+		const seen: unknown[] = [];
+		const bn = nodeOver({
+			getChannel: (): Record<string, unknown> => ({}),
+			cancelConversion: async (): Promise<unknown> => {
+				seen.push(1);
+				return engineResult();
+			}
+		});
+		for (const rate of [Infinity, NaN]) {
+			let thrown: unknown;
+			try {
+				await cancelOf(bn)(CHANNEL, rate);
+			} catch (e) {
+				thrown = e;
+			}
+			expect(thrown, String(rate) + ': a BeignetError').to.be.instanceOf(
+				BeignetError
+			);
+			expect(
+				{
+					code: (thrown as BeignetError).code,
+					message: (thrown as Error).message
+				},
+				String(rate)
+			).to.deep.equal({
+				code: 'INVALID_PARAMS',
+				message: 'satsPerVbyte must be a positive number'
+			});
+		}
+		expect(seen, 'the engine is not asked').to.deep.equal([]);
+	});
+
 	it('L2. an unknown channel answers 404 CHANNEL_NOT_FOUND "Channel not found: <id>", and the engine is not asked (section 10, v1.1 item 22: C2 is here)', async () => {
 		const res = await request(port, ROUTE, { channelId: UNKNOWN });
 		expect(res.status).to.equal(404);
