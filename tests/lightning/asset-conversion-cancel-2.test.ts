@@ -23,6 +23,7 @@ import {
 	fundingPair,
 	giverSide,
 	internalHash,
+	kindsOf,
 	plant
 } from './helpers/conversion-funding';
 import {
@@ -51,6 +52,7 @@ import {
 	cancelRows,
 	cancelled,
 	castsOf,
+	held,
 	refusalKindOf,
 	type ICancelPair
 } from './helpers/conversion-cancel';
@@ -307,6 +309,79 @@ describe('Asset conversion cancel 2 (#2151 Step 6c1, C and X1: the refusals and 
 				await x.p.restart(x.G);
 				await settleLong(x.p);
 				await refused(x, x.G, CANCEL_TEXTS.conflicted, 'its row');
+			});
+
+			// The 6c1 code worker's pins of the mutation check's survivors.
+
+			it('C8b. a port with no fetch does not stop a cancel that adds no input: it records (mutant h-added-guard)', async () => {
+				const x = await cancelPair(s, kind, {}, { ports: ['plain', 'plain'] });
+				const r = await cancelled(x, x.G);
+				expect(r.repeated, 'it records').to.equal(false);
+				expect(cancelRows(x, x.G), 'one row').to.have.length(1);
+			});
+
+			it('C9b. a feeratePerKw that is not a positive finite number (NaN, Infinity, 0 or -1) refuses with noFeerate and asks no host (mutants c9-finite and c9-positive)', async () => {
+				const x = await cancelPair(s, kind);
+				for (const feeratePerKw of [NaN, Infinity, 0, -1]) {
+					const out = await cancelOn(x, x.G, { feeratePerKw });
+					expect(out, String(feeratePerKw)).to.deep.equal({
+						error: CANCEL_TEXTS.noFeerate
+					});
+				}
+				await settleLong(x.p);
+				expect(cancelCallsOf(x, x.G), 'no host call').to.deep.equal([]);
+				expect(cancelRows(x, x.G), 'no row').to.deep.equal([]);
+			});
+
+			it('C9c. the candidate seen at a height while the estimate is out: the checks run again after it and refuse inBlock, and no host is asked (v1.1 item 18, mutant c9-rechecks)', async () => {
+				const x = await cancelPair(s, kind);
+				const estimate = held<number | undefined>();
+				x.p.feerateEstimates[x.G] = (): Promise<number | undefined> =>
+					estimate.promise;
+				const out = cancelOn(x, x.G);
+				await settleLong(x.p);
+				report(x, x.G, x.cand, PAIR_HEIGHT + 1, false);
+				await settleLong(x.p);
+				estimate.resolve(1000);
+				expect(await out, 'refused at the re-check').to.deep.equal({
+					error: CANCEL_TEXTS.inBlock
+				});
+				expect(cancelCallsOf(x, x.G), 'no host call').to.deep.equal([]);
+				expect(cancelRows(x, x.G), 'no row').to.deep.equal([]);
+			});
+
+			it('C12b. a verdict held in memory alone, its row unwritten, refuses with conflicted (v1.1 item 11, mutant acc-held-memory)', async () => {
+				const x = await cancelPair(s, kind);
+				x.p.link.drop((m): boolean => m.name === 'custom:64');
+				// The verdict's write fails: the exchange keeps it in memory.
+				sinon
+					.stub(
+						x.p.stores[x.G] as unknown as Record<string, () => boolean>,
+						'recordConversionConflict'
+					)
+					.throws(new Error('disk I/O error'));
+				verdictOn(x, x.G, conflictTx(x).getId(), inputsOf(x, x.G)[0]);
+				await settleLong(x.p);
+				expect(kindsOf(x.p, x.G), 'fixture: no verdict row').to.not.include(
+					'conversion-conflict'
+				);
+				await refused(x, x.G, CANCEL_TEXTS.conflicted, 'in memory alone');
+			});
+
+			it('C12c. after a restart, before the reestablish re-forms the exchange, the verdict row alone refuses with conflicted (v1.1 item 11, mutant acc-held-row)', async () => {
+				const x = await cancelPair(s, kind);
+				x.p.link.drop((m): boolean => m.name === 'custom:64');
+				verdictOn(x, x.G, conflictTx(x).getId(), inputsOf(x, x.G)[0]);
+				await settleLong(x.p);
+				expect(kindsOf(x.p, x.G), 'fixture: the verdict row').to.include(
+					'conversion-conflict'
+				);
+				// No reestablish, so the restarted exchange holds nothing in
+				// memory.
+				x.p.link.drop((m): boolean => m.name === 'CHANNEL_REESTABLISH');
+				await x.p.restart(x.G);
+				await settleLong(x.p);
+				await refused(x, x.G, CANCEL_TEXTS.conflicted, 'its row alone');
 			});
 
 			it('X1. initiateShutdown on a released channel answers the new close text on both sides (section 8)', async () => {
