@@ -2133,9 +2133,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * report and the host each run, a failure reported, and the next
 	 * start's sweep closes a record left open. The depth is not read again
 	 * here: the close branch of `handleFundingSpent` turned it off in this
-	 * same turn, and `updateFinalDepth` would take the parent's earlier
-	 * sighting as confirmed and clear the close just recorded, so the
-	 * channel would list open with its depth on until the next report.
+	 * same turn. In the node, LN's `funding:depth-lost` listener has
+	 * already forgotten the parent's depth mark, so `updateFinalDepth`
+	 * would change nothing; a manager driven without that listener would
+	 * take the parent's earlier sighting as confirmed and clear the close
+	 * just recorded, listing the channel open until the next report.
 	 */
 	private endOnParentClose(
 		id: string,

@@ -451,9 +451,10 @@ export interface IAssetConversionHost {
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
 	/**
-	 * #2151 Step 6a: a released conversion ended, and the context's `cause`
-	 * says how (#2151 Step 6c2); `localInput` says whether the input the
-	 * conflict spends is this side's own, as after this side's cancel.
+	 * #2151 Step 6a: a released or adopted conversion ended, and the
+	 * context's `cause` says how (#2151 Step 6c2); `localInput` says whether
+	 * the input the conflict spends is this side's own, as after this side's
+	 * cancel.
 	 * - `'conflict'`: The released candidate was reverted: a conflict 6
 	 *   blocks deep spends one of its inputs. Release what you reserved for
 	 *   the conversion, and keep the candidate's exits, its proofs and, to
@@ -464,8 +465,9 @@ export interface IAssetConversionHost {
 	 *   released conversion. `conflictTxid` and `conflictHeight` are the
 	 *   close's, `inputIndex` is the candidate's shared input and
 	 *   `localInput` is false. Release what you reserved, and keep the
-	 *   candidate's exits, proofs and receipts. The channel is closed: it
-	 *   goes on in neither type.
+	 *   candidate's exits, proofs and receipts and, from an asset parent,
+	 *   what `recoverOutput` needs for the close's outputs. The channel is
+	 *   closed: it goes on in neither type.
 	 * - `'stuck'`: The adopted candidate left the chain after its adoption
 	 *   (after `retractConversionFunding`; `confirmConversionFunding` may
 	 *   never have come), and a conflict 6 blocks deep spends one of its
@@ -474,8 +476,9 @@ export interface IAssetConversionHost {
 	 *   it, the inputs you signed (`signConversionFunding`) are yours again
 	 *   now: the conflict spends one of them, and the candidate can never
 	 *   confirm. Keep the parent's exits and, from an asset parent, what
-	 *   `recoverOutput` needs for this side's parent commitment at N. The
-	 *   channel stays held; it does not go back to the parent's type.
+	 *   `recoverOutput` needs for the parent's commitments: this side's and
+	 *   the peer's at N, and the peer's revoked ones. The channel stays
+	 *   held; it does not go back to the parent's type.
 	 *
 	 * It is called once per ended conversion, and again on each start until
 	 * the engine records that it answered; a throw is reported and retried
