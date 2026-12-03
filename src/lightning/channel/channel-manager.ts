@@ -1070,6 +1070,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private auxiliarySpendsHeld: Map<string, Map<string, Buffer>> = new Map();
 	// Latest block height seen (for stamping when a force-close CPFP was broadcast).
 	private _currentBlockHeight = 0;
+	/**
+	 * Every handleNewBlock, counted (#2151 Step 6c2, v1.3 item 1): a
+	 * conversion receiver's chain check that crossed a header is no answer.
+	 */
+	private _tipSeq = 0;
 	// Channels whose channel_announcement is signed by both sides but whose
 	// SCID is not yet 6 blocks deep (BOLT 7). Rebuilt and released by the block
 	// that takes it there.
@@ -1790,7 +1795,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				readers: (): ReturnType<typeof finalBranchReaders> =>
 					finalBranchReaders(conversionStore),
 				chain: (): ReturnType<typeof conversionChainOf> =>
-					conversionChainOf(this)
+					conversionChainOf(this),
+				// #2151 Step 6c2 (v1.3 item 1): the receiver's check across a header.
+				tipSeq: (): number => this._tipSeq
 			});
 			bindConversionConflict(this, this.conversionConflict);
 		}
@@ -6348,6 +6355,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	handleNewBlock(blockHeight: number): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
+		// First, before anything this block starts, so no check started in
+		// this block sees its own block's increment (#2151 Step 6c2, v1.3
+		// item 1).
+		this._tipSeq++;
 		// A conversion's conflict asks again, and a refuted claim may be
 		// fetched again (#2151 Step 6b, section 6).
 		this.conversionConflict?.block(blockHeight);

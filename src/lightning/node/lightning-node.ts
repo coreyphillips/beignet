@@ -11568,14 +11568,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				spliceTxid: string,
 				conflictTxid: string,
 				inputIndex: number,
-				height: number
+				height: number,
+				current?: boolean
 			) => {
+				// `current` is passed on as it comes, undefined included, so an
+				// embedder's five-argument emit keeps today's meaning (#2151 Step
+				// 6c2, v1.4 item 7).
 				this.onSpliceInputConflict(
 					channelId,
 					spliceTxid,
 					conflictTxid,
 					inputIndex,
-					height
+					height,
+					current
 				);
 			}
 		);
@@ -37420,25 +37425,32 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * The chain watcher's verdict: an input of our in-flight splice was spent
 	 * elsewhere, SPLICE_CONFLICT_DEPTH deep, while the splice is unconfirmed.
-	 * Recorded durably first, then reported, then put to the peer.
+	 * Recorded durably first, then reported, then put to the peer. A legacy
+	 * splice takes a stale emit (`current` false) as before: the watcher
+	 * emits it again until it is current, and `markSpliceConflicted` takes
+	 * the repeat as a no-op.
 	 */
 	private onSpliceInputConflict(
 		channelId: Buffer,
 		spliceTxid: string,
 		conflictTxid: string,
 		inputIndex: number,
-		height: number
+		height: number,
+		current?: boolean
 	): void {
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel) {
 			// A final channel has no legacy Channel: its released conversion's
-			// exchange takes the verdict (#2151 Step 6b, section 2).
+			// exchange takes the verdict (#2151 Step 6b, section 2), with
+			// whether the watcher's reads began at its tip (#2151 Step 6c2,
+			// v1.3 item 1).
 			this.conversionChain?.verdict(
 				channelId.toString('hex'),
 				spliceTxid,
 				conflictTxid,
 				inputIndex,
-				height
+				height,
+				current
 			);
 			return;
 		}

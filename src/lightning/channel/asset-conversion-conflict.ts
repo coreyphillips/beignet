@@ -60,6 +60,8 @@ export const ASSET_CONVERSION_CONFLICT_TEXTS = {
 	noChain: 'Asset conversion cannot verify a conflict without a chain backend',
 	/** The chain backend's message follows. */
 	chainFailed: 'Asset conversion conflict check failed: ',
+	/** After `chainFailed`: a check whose reads crossed a header (#2151 Step 6c2, v1.2 item 1). */
+	tipMoved: 'the chain tip moved during the check',
 	notDeep: 'Asset conversion conflict is not confirmed at depth here',
 	conflicted:
 		'Asset conversion funding was spent elsewhere; asking the peer to revert',
@@ -130,12 +132,18 @@ export interface IConversionChain {
 
 /** The handle `attachConversionChain` returns: the chain watcher's verdicts enter here. */
 export interface IConversionChainHandle {
+	/**
+	 * `current` is false when a header arrived during the watcher's reads
+	 * (#2151 Step 6c2, v1.3 item 1); undefined counts as current, as an
+	 * emit with five arguments always did.
+	 */
 	verdict(
 		id: string,
 		candidate: string,
 		conflictTxid: string,
 		inputIndex: number,
-		height: number
+		height: number,
+		current?: boolean
 	): void;
 }
 
@@ -176,8 +184,15 @@ export function attachConversionChain(
 	const slot = slotOf(cm);
 	slot.chain = chain;
 	return {
-		verdict: (id, candidate, conflictTxid, inputIndex, height): void =>
-			slot.exchange?.verdict(id, candidate, conflictTxid, inputIndex, height)
+		verdict: (id, candidate, conflictTxid, inputIndex, height, current): void =>
+			slot.exchange?.verdict(
+				id,
+				candidate,
+				conflictTxid,
+				inputIndex,
+				height,
+				current
+			)
 	};
 }
 
@@ -242,6 +257,11 @@ export interface IConversionConflictDeps {
 	timeoutMs?: number;
 	/** Test only: the backoff after a timeout, read when it is set. */
 	backoffMs?: number;
+	/**
+	 * The manager's block count (#2151 Step 6c2, v1.3 item 1): read around
+	 * the receiver's chain check, so a check across a header is no answer.
+	 */
+	tipSeq?: () => number;
 }
 
 /** One (channel, digest)'s requester state (v1.1 item 2); it exists only with a verdict. */
@@ -335,15 +355,20 @@ export class AssetConversionConflict {
 	 * reported and asked. Among verdicts on one conflict the lowest input index is kept
 	 * (v1.1 item 1); another conflict replaces the kept one only when it is
 	 * reported on the kept one's own input, its spender changed (v1.2 item 6).
+	 * A stale verdict, read across a header, takes nothing (#2151 Step 6c2,
+	 * v1.3 item 1): the watcher latched nothing for it and emits it again
+	 * at the next block while it is still at depth.
 	 */
 	verdict(
 		id: string,
 		candidate: string,
 		conflictTxid: string,
 		inputIndex: number,
-		height: number
+		height: number,
+		current?: boolean
 	): void {
 		if (this.destroyed) return;
+		if (current === false) return;
 		const e = this.deps.released(id);
 		if (
 			!e?.funding ||
@@ -694,6 +719,9 @@ export class AssetConversionConflict {
 			const token = {};
 			this.checking.set(id, token);
 			let checked: ConversionConflictCheck;
+			// The manager's block count around the fetch (#2151 Step 6c2, v1.3
+			// item 1): a check whose reads crossed a header is no answer.
+			const seq = this.deps.tipSeq?.();
 			try {
 				checked = await chain.verify(f.unsigned, conflict, f.sharedIndex);
 			} catch (error) {
@@ -704,7 +732,11 @@ export class AssetConversionConflict {
 				if (this.checking.get(id) === token) this.checking.delete(id);
 			}
 			if (this.destroyed) return;
+			const crossed = seq !== undefined && this.deps.tipSeq?.() !== seq;
 			if (!checked) {
+				// Never kept in the memo, so the requester asks again at the
+				// next block and is answered from a read inside one tip.
+				if (crossed) return refuse(T.chainFailed + T.tipMoved);
 				this.memo.set(memoKey, {
 					height: this.deps.height(),
 					at: Date.now(),
@@ -719,6 +751,10 @@ export class AssetConversionConflict {
 					return agree();
 				return refuse(T.unknown);
 			}
+			// After check 11, whose answers read the disk, not the chain: an
+			// adoption in the same block keeps its answer (#2151 Step 6c2,
+			// v1.4 item 6).
+			if (crossed) return refuse(T.chainFailed + T.tipMoved);
 		}
 		// 12. Our own view is recorded: our verdict's when we hold one.
 		try {

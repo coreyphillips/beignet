@@ -7,6 +7,7 @@
  */
 
 import { collectFinalPeerSecretConflicts } from '../storage/final-peer-secrets';
+import { clearReportMark, markReportCurrent } from './report-tip';
 import { EventEmitter } from 'events';
 import type { IAssetSpliceInclusionRecovery } from './asset-splice-inclusion';
 import type {
@@ -717,14 +718,18 @@ export async function classifyAnnouncedChannelFunding(
  *   outputIndex: number): a superseded pre-splice outpoint was seen spent by
  *   the splice, so its extra watch and the durable record behind it retire
  * - 'splice:input-conflict' (channelId: Buffer, spliceTxid: string,
- *   conflictTxid: string, inputIndex: number, height: number): an input of
+ *   conflictTxid: string, inputIndex: number, height: number, current:
+ *   boolean): an input of
  *   an in-flight splice that this node does not vouch for was spent by
  *   another transaction, confirmed SPLICE_CONFLICT_DEPTH deep while the
  *   splice itself is unconfirmed, so the splice can never confirm (issue
  *   #760). Once per watched input; again only if the spender changes. A
  *   mempool-only conflict is not reported. A released asset conversion's
  *   candidate watches all its non-shared inputs, its own included (#2151
- *   Step 6b), and `height` is the conflict's block height
+ *   Step 6b), and `height` is the conflict's block height. The sixth
+ *   argument, `current`, is false when a header arrived during the check's
+ *   reads. Such an emit is not latched, and comes again at the next block
+ *   while the conflict is still at depth (#2151 Step 6c2)
  * - 'announcement:depth' (channelId: Buffer, height: number, txIndex: number)
  * - 'output:spent' (txid: string, outputIndex: number)
  * - 'output:unspent' (txid: string, outputIndex: number)
@@ -1617,6 +1622,10 @@ export class ChainWatcher extends EventEmitter {
 		watched: IWatchedSpliceInput,
 		generation: number
 	): Promise<void> {
+		// The tip this check's reads begin at, taken before the first await:
+		// a header during them makes its emit stale (#2151 Step 6c2, v1.3
+		// item 1).
+		const tip = this.tipObservation;
 		// No height, no depth: the first header has not arrived.
 		if (this.currentBlockHeight <= 0) return;
 		if (watched.scriptHash === undefined) {
@@ -1665,14 +1674,20 @@ export class ChainWatcher extends EventEmitter {
 			const depth = this.currentBlockHeight - entry.height + 1;
 			if (depth < SPLICE_CONFLICT_DEPTH) continue;
 			if (watched.reportedConflictTxid === entry.txid) return;
-			watched.reportedConflictTxid = entry.txid;
+			// Latched only on a current emit: a stale one may come from a
+			// chain the new header replaced, so the next block's check reads
+			// again and emits it again while it is still at depth. Both
+			// listeners take a repeat of a conflict they took as a no-op.
+			const current = this.tipObservation === tip;
+			if (current) watched.reportedConflictTxid = entry.txid;
 			this.emit(
 				'splice:input-conflict',
 				watched.channelId,
 				watched.spliceTxid,
 				entry.txid,
 				watched.inputIndex,
-				entry.height
+				entry.height,
+				current
 			);
 			return;
 		}
@@ -3476,6 +3491,10 @@ export class ChainWatcher extends EventEmitter {
 		};
 		const outKey = `${outpoint.txid}:${outpoint.outputIndex}`;
 		const ticket = this.beginSpendScan(idHex);
+		// The tip this scan's reads begin at, with its ticket: a final
+		// watch's report carries whether it is still the tip (#2151 Step 6c2,
+		// v1.2 item 1).
+		const scanObservation = this.tipObservation;
 		const superseded = (): boolean =>
 			!this.isCurrentGeneration(generation) ||
 			this.watchedFundings.get(key) !== watched ||
@@ -3569,22 +3588,37 @@ export class ChainWatcher extends EventEmitter {
 			const height = entry.height > 0 ? entry.height : 0;
 			this.recordSpendVerdict(idHex, ticket);
 			this.recordScanCompleted(idHex, outKey, ticket);
-			this.channelManager.handleFundingSpent(
-				watched.channelId,
-				spendingTx,
-				height,
-				this.destinationScript,
-				this.getSweepFeeRatePerVbyte?.() ?? 10,
-				undefined,
-				undefined,
-				undefined,
-				// WHICH outpoint this spends is what the monitor records as its
-				// own durable ownership of the channel's spend verdict, and the
-				// only thing that lets a retraction be scoped correctly after a
-				// restart (issue #479). Last in the list because the arguments
-				// before it are a published API this must not renumber.
-				{ txid: outpoint.txid, outputIndex: outpoint.outputIndex }
-			);
+			// A final watch's scan always reads its own history, so whether
+			// its reads began at this tip is known here: the manager ends a
+			// released conversion at its parent's close only on a current
+			// report (#2151 Step 6c2, v1.2 item 1). The mark lives for this
+			// synchronous call only.
+			const finalWatch = watched.finalFundingValueSat !== undefined;
+			if (finalWatch)
+				markReportCurrent(
+					this.channelManager,
+					scanObservation === this.tipObservation
+				);
+			try {
+				this.channelManager.handleFundingSpent(
+					watched.channelId,
+					spendingTx,
+					height,
+					this.destinationScript,
+					this.getSweepFeeRatePerVbyte?.() ?? 10,
+					undefined,
+					undefined,
+					undefined,
+					// WHICH outpoint this spends is what the monitor records as its
+					// own durable ownership of the channel's spend verdict, and the
+					// only thing that lets a retraction be scoped correctly after a
+					// restart (issue #479). Last in the list because the arguments
+					// before it are a published API this must not renumber.
+					{ txid: outpoint.txid, outputIndex: outpoint.outputIndex }
+				);
+			} finally {
+				if (finalWatch) clearReportMark(this.channelManager);
+			}
 			this.emit('funding:spent', watched.channelId, spendingTx);
 			if (
 				watched.finalFundingValueSat !== undefined &&
