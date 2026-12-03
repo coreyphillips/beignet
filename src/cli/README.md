@@ -2022,8 +2022,10 @@ beignet channel conversion-cancel <channelId> [--sats-per-vbyte <n>]
 # Cancels the channel's released asset conversion: the host signs this
 # side's own double-spend of its reserved input, and both sides go back to
 # the channel's old type once it is 6 blocks deep. Without the flag the
-# node's conversion feerate estimate is used. The rate is at most 1000
-# sat/vB: a larger flag is refused, and the engine caps its estimate there.
+# node's conversion feerate estimate is used. The target rate is at most
+# 1000 sat/vB: a larger flag is refused, and the engine caps its estimate
+# there. The fee floor (the candidate's whole fee plus 1 sat/vB) is not
+# capped, so against a large candidate the cancel may pay more.
 # A repeat answers the recorded cancel (repeated: true) and broadcasts it
 # again; it never signs another.
 beignet channel splice-in <channelId> <sats> <feeratePerkw>
