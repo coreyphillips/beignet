@@ -560,6 +560,7 @@ import {
 	TAPROOT_OVERLAY_DEPENDENCIES
 } from '../features/flags';
 import {
+	ChainBackendUnavailableError,
 	ChainWatcher,
 	classifyAnnouncedChannelFunding,
 	classifyRemoteFundingInput,
@@ -11348,7 +11349,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			fetch: async (txid): Promise<Buffer | null> => {
 				const backend = this._chainBackend;
 				if (!backend) throw new Error('No chain backend');
-				return backend.getTransaction(txid);
+				try {
+					return await backend.getTransaction(txid);
+				} catch (error) {
+					// The backend's unavailability is a failed fetch; any other
+					// answer is the server saying it has no such transaction,
+					// an absence (the invalid answer's prevouts reason).
+					if (error instanceof ChainBackendUnavailableError) throw error;
+					return null;
+				}
 			}
 		});
 
