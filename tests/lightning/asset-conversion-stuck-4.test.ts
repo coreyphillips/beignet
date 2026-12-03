@@ -5,9 +5,9 @@
  * amended by v1.1 item 3), on lists built from each side's own scope as
  * 6c1's W cases do, and their writers (sections 2.2 and 3.2), each refusal
  * by its text. PC1b also covers section 2.2's table of writers that refuse
- * a parent-closed digest (v1.1 item 7). Each case runs on both pairs: the
- * plain parent (a conversion to an asset) and the asset parent (to
- * bitcoin).
+ * a parent-closed digest (v1.1 item 7). S4b, S4c and S4d are the code
+ * worker's survivor pins. Each case runs on both pairs: the plain parent
+ * (a conversion to an asset) and the asset parent (to bitcoin).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -179,6 +179,24 @@ function sideRows(x: IExitPair, i: 0 | 1, close: string): ISideRows {
 			blockHash: BLOCK
 		}
 	};
+}
+
+/** Append one lock event of side i through its branch readers' writer, as the lock does. */
+function writeLock(x: IExitPair, i: 0 | 1, row: Row): void {
+	const readers = finalBranchReaders(x.p.stores[i]) as unknown as {
+		recordFinalConversionLock(
+			id: string,
+			digest: string,
+			event: unknown,
+			blockHeight?: number
+		): void;
+	};
+	readers.recordFinalConversionLock(
+		x.p.id,
+		String(row.digest),
+		row.event,
+		row.blockHeight as number | undefined
+	);
 }
 
 const without = (row: Row, key: string): Row => {
@@ -651,6 +669,89 @@ describe('Asset conversion stuck 4 (#2151 Step 6c2, PC1, PC1b, PC2 and S4: the r
 				expect(writeStuck(a, a.G, c), 'adopted, not reconciled').to.equal(
 					'throws: ' + STUCK_TEXTS.notStuck
 				);
+			});
+
+			it('S4b. the stuck writer refuses a released digest with a reconcile on disk that no record adopts, by its text, and writes nothing (section 3.2; the survivor pin of w-stuck-adopted)', async () => {
+				const y = await cancelPair(s, kind);
+				const rows = sideRows(y, y.G, 'cd'.repeat(32));
+				for (const row of [rows.local, rows.peer, rows.reconcile])
+					writeLock(y, y.G, row);
+				expect(
+					scopeKinds(y, y.G).filter((k): boolean => k === 'conversion-lock'),
+					'fixture: local, peer and reconcile on disk'
+				).to.have.length(3);
+				const conflict = stuckConflict(y);
+				expect(
+					writeStuck(y, y.G, {
+						txid: conflict.tx.getId(),
+						inputIndex: conflict.index,
+						height: conflict.height
+					}),
+					'reconciled, not adopted'
+				).to.equal('throws: ' + STUCK_TEXTS.notStuck);
+				expect(stuckRows(y, y.G), 'nothing written').to.deep.equal([]);
+			});
+
+			it("S4c. after the stuck row the giver's unanswered writer, which appends unchecked, refuses with the parser's text, and the scope still reads (section 3.2, the code worker's deviation 2; the survivor pin of w-funded-stuck)", async () => {
+				const r = await stuckRun(s, kind);
+				const G = r.G;
+				const conflict = stuckConflict(r);
+				expect(
+					writeStuck(r, G, {
+						txid: conflict.tx.getId(),
+						inputIndex: conflict.index,
+						height: conflict.height
+					}),
+					'fixture: the stuck row'
+				).to.equal('ok: true');
+				let answer: string;
+				try {
+					answer =
+						'ok: ' +
+						String(
+							r.p.stores[G].recordFinalConversionUnanswered(
+								r.p.id,
+								digestOf(r, G)
+							)
+						);
+				} catch (e) {
+					answer = 'throws: ' + (e instanceof Error ? e.message : String(e));
+				}
+				expect(answer, 'unanswered after the stuck row').to.equal(INVALID);
+				expect(scopeReads(r, G), 'the scope still reads').to.equal('ok');
+				expect(
+					scopeKinds(r, G).filter(
+						(k): boolean => k === 'conversion-unanswered'
+					),
+					'nothing written'
+				).to.deep.equal([]);
+			});
+
+			it("S4d. the stuck row's input rule refuses the shared input even when a release's peerInputs names it: a built release lists its own shared index, and a stuck row naming it is invalid while one naming a wallet input reads (section 3.2; the survivor pin of s-p-shared)", async () => {
+				const r = await stuckRun(s, kind);
+				const G = r.G;
+				const rows = sideRows(r, G, 'cd'.repeat(32));
+				const f = factsOf(r, G);
+				const base = rows.base.map((row): Row => {
+					if (row.kind !== 'conversion-released') return row;
+					const funding = row.funding as { peerInputs: number[] };
+					return {
+						...row,
+						funding: {
+							...funding,
+							peerInputs: [...funding.peerInputs, f.sharedIndex]
+						}
+					};
+				});
+				const scope = [...base, rows.local, rows.peer, rows.reconcile];
+				expect(
+					reads([...scope, rows.stuck()]),
+					'control: a wallet input'
+				).to.equal('ok');
+				expect(
+					reads([...scope, rows.stuck({ inputIndex: f.sharedIndex })]),
+					'the shared input, though listed'
+				).to.equal(INVALID);
 			});
 		});
 });
