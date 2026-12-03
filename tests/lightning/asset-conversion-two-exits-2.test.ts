@@ -103,8 +103,11 @@ describe('Asset conversion two exits 2: the switch and the readers (#2151 Step 4
 			}
 		});
 
+	// Since #2151 Step 6c2 (v1.1 item 2, v1.2 item 3, v1.4 item 10) the
+	// report at a height clears the confirmed close of the parent, and that
+	// clearing report switches nothing.
 	for (const pair of THREE_PAIRS)
-		it(`E3c (${pair.label}). after a confirmed close of the parent, candidate reports in the mempool and at a height leave the parent exit recorded, broadcast no candidate exit and keep the close (S1, V2-S6)`, async () => {
+		it(`E3c (${pair.label}). after a confirmed close of the parent, candidate reports in the mempool and at a height leave the parent exit recorded, broadcast no candidate exit and clear the close (S1, V2-S6)`, async () => {
 			const x = await releasedPair(s, pair.kind, pair.options);
 			parentExitAsked(x);
 			const marks = x.p.broadcasts.map((b) => b.length);
@@ -120,8 +123,8 @@ describe('Asset conversion two exits 2: the switch and the readers (#2151 Step 4
 				expect(exitBroadcasts(x, i, marks[i]), 'broadcast ' + i).to.deep.equal(
 					[]
 				);
-				expect(closeOf(x.p.managers[i], x.p.id)?.txid, 'close ' + i).to.equal(
-					peer.getId()
+				expect(closeOf(x.p.managers[i], x.p.id), 'close ' + i).to.equal(
+					undefined
 				);
 			}
 		});
