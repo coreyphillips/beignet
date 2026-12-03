@@ -9,8 +9,9 @@
  * watcher, whose verdicts reach the side's handle with `current`, as LN
  * routes them (CV0 pins LN's routing on a node). A check's read of a coin's
  * history is held while a header lands. CV1b runs in P8's stuck state; CV2
- * over a fake port. Each case runs on both pairs: the plain parent (a
- * conversion to an asset) and the asset parent (to bitcoin).
+ * over a fake port, and CV2b, the code worker's survivor pin, too. Each
+ * case runs on both pairs: the plain parent (a conversion to an asset) and
+ * the asset parent (to bitcoin).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -542,6 +543,45 @@ describe('Asset conversion stuck 12 (#2151 Step 6c2, CV0 to CV3: a verdict read 
 					).to.deep.equal([]);
 				await blockBoth(x, PAIR_HEIGHT + 9);
 				expect(port.verifies, 'checked again: no memo').to.have.length(2);
+				for (const i of [0, 1] as const)
+					expect(revertedRows(x, i), 'side ' + i + ' reverts').to.have.length(
+						1
+					);
+			});
+
+			it('CV2b. a receiver\'s check that answers not deep across a header answers chainFailed with "the chain tip moved during the check", not the refutation; the requester\'s next request is checked again and reverts both sides (v1.2 item 1, v1.4 item 6; the survivor pin of cv-seq-null)', async () => {
+				const x = await conflictPair(s, kind);
+				const index = factsOf(x, x.G).localInputs[0];
+				const conflict = conflictTx(x, [index]);
+				const port = portOf(x, x.K);
+				let open: () => void = (): void => undefined;
+				const gate = new Promise<void>((done): void => {
+					open = done;
+				});
+				let first = true;
+				port.answer = async (): Promise<ConflictVerdict> => {
+					if (first) {
+						first = false;
+						await gate;
+						return null;
+					}
+					return { inputIndex: index, height: PAIR_HEIGHT + 2, depth: 6 };
+				};
+				const mark = x.p.link.sent.length;
+				verdictOn(x, x.G, conflict.getId(), index);
+				await settleLong(x.p);
+				expect(port.verifies, 'fixture: the check is out').to.have.length(1);
+				x.p.managers[x.K].handleNewBlock(PAIR_HEIGHT + 8);
+				open();
+				await settleLong(x.p);
+				expect(
+					acksFrom(x, x.K, mark).map((a): unknown[] => [a.agreed, a.reason]),
+					"the receiver's answer"
+				).to.deep.equal([
+					[false, STUCK_BASE_TEXTS.chainFailed + STUCK_TEXTS.tipMoved]
+				]);
+				await blockBoth(x, PAIR_HEIGHT + 9);
+				expect(port.verifies, 'checked again').to.have.length(2);
 				for (const i of [0, 1] as const)
 					expect(revertedRows(x, i), 'side ' + i + ' reverts').to.have.length(
 						1

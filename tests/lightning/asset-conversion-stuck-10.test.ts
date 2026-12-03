@@ -5,7 +5,8 @@
  * revocation read failing, the claims after it (P10, probe D2), an asset
  * round's revocation while the parent exit is offered (6a X8's model, the
  * plain parent only), and what the stuck row releases. S13b is a guard,
- * green at base, with S13 its control in the same run. Each case runs on
+ * green at base, with S13 its control in the same run. S15b is the code
+ * worker's survivor pin of the stuck row's told row. Each case runs on
  * both pairs unless noted: the plain parent (a conversion to an asset) and
  * the asset parent (to bitcoin).
  */
@@ -39,6 +40,7 @@ import {
 	parentCommitmentOf,
 	reservedHeld,
 	revertContexts,
+	rowsOf,
 	settleLong,
 	stuckConflict,
 	stuckRows,
@@ -274,6 +276,34 @@ describe('Asset conversion stuck 10 (#2151 Step 6c2, S9 to S15: the parent exit,
 						}
 					]);
 				}
+			});
+
+			it("S15b. once the host answered the stuck row's member 14 call, conversion-revert-told is on disk on each side, no refusal of it is reported, and a restart calls member 14 no more (section 2.4's told row for the stuck case; the survivor pin of w-told-stuck)", async () => {
+				const r = await stuckRun(s, kind);
+				const marks = [0, 1].map((i): number => r.p.errors[i].length);
+				await stuckBoth(r);
+				await settleLong(r.p);
+				const calls = (i: 0 | 1): number =>
+					revertContexts(r, i).filter((c): boolean => c.cause === 'stuck')
+						.length;
+				for (const i of [0, 1] as const) {
+					expect(calls(i), 'side ' + i + ': member 14 once').to.equal(1);
+					expect(
+						rowsOf(r, i, 'conversion-revert-told'),
+						'side ' + i + ': told'
+					).to.have.length(1);
+					expect(
+						r.p.errors[i]
+							.slice(marks[i])
+							.filter(
+								(e): boolean => e === 'Conversion exits were not reverted'
+							),
+						'side ' + i + ': no refusal of the told row'
+					).to.deep.equal([]);
+				}
+				await r.p.restart(r.G);
+				await settleLong(r.p);
+				expect(calls(r.G), 'no call after a restart').to.equal(1);
 			});
 		});
 
