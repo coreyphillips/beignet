@@ -99,8 +99,11 @@ describe('Asset conversion conflict 9 (#2151 Step 6b, B7, V14 and R5: the node)'
 			}
 		});
 		node.onSpliceInputConflict(FINAL, SPLICE, CONFLICT, 1, 600_002);
+		// Since #2151 Step 6c2 (v1.4 item 7) the node passes the emit's
+		// sixth argument, current, as it comes: undefined from this
+		// five-argument call.
 		expect(verdicts, 'a final channel').to.deep.equal([
-			[FINAL.toString('hex'), SPLICE, CONFLICT, 1, 600_002]
+			[FINAL.toString('hex'), SPLICE, CONFLICT, 1, 600_002, undefined]
 		]);
 		node.onSpliceInputConflict(LEGACY, SPLICE, CONFLICT, 1, 600_002);
 		expect(verdicts, 'a legacy channel').to.have.length(1);
