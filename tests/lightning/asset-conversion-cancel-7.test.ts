@@ -929,6 +929,44 @@ describe("Asset conversion cancel 7 (#2151 Step 6c1, T: the giver's timeout)", f
 				expect(causeOf(x, x.G), 'the row').to.equal('operator');
 			});
 
+			it("T6c. a read that throws in the timeout's checks stops the lookup quietly: no find and no unhandled rejection (section 7, the diff review's NOTE-1)", async () => {
+				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
+				const port = cancelPortOf(x, x.G);
+				const rejections: unknown[] = [];
+				const onRejection = (reason: unknown): void => {
+					rejections.push(reason);
+				};
+				process.on('unhandledRejection', onRejection);
+				try {
+					sinon
+						.stub(
+							x.p.stores[x.G] as unknown as Record<string, () => unknown>,
+							'conversionConflict'
+						)
+						.throws(new Error('disk I/O error'));
+					x.p.link.inject(
+						x.K,
+						MessageType.TX_ABORT,
+						txAbort(x.p.channelId, 'taker gives up')
+					);
+					await settleLong(x.p);
+					expect(kindsOf(x.p, x.G), 'unanswered').to.include(
+						'conversion-unanswered'
+					);
+					await blockOn(x, x.G, PAIR_HEIGHT + 1);
+					await sleep(50);
+					expect(port.finds, 'no find').to.deep.equal([]);
+					expect(
+						rejections.map((r): string =>
+							r instanceof Error ? r.message : String(r)
+						),
+						'no unhandled rejection'
+					).to.deep.equal([]);
+				} finally {
+					process.off('unhandledRejection', onRejection);
+				}
+			});
+
 			it('H12b. after a host throw the timeout asks nothing more in this process: no host call and no lookup at the next blocks (v1.1 item 7, mutant h8-refused-set)', async () => {
 				const x = await unfunded(s, kind);
 				const port = cancelPortOf(x, x.G);

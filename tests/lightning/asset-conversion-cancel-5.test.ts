@@ -173,6 +173,24 @@ describe('Asset conversion cancel 5 (#2151 Step 6c1, D: the candidate stays down
 				expect(countOf(x, x.G, CANCEL_REPORTS.cancelLost), 'once').to.equal(1);
 			});
 
+			it("D1b. a row read that throws at a restart counts as no cancel: the restore goes on and broadcasts our funded candidate (section 5, the diff review's NOTE-1)", async () => {
+				const x = await cancelPair(s, kind);
+				expect(kindsOf(x.p, x.G), 'fixture: funded').to.include(
+					'conversion-funded'
+				);
+				await x.p.restart(x.G);
+				sinon
+					.stub(
+						x.p.stores[x.G] as unknown as Record<string, () => unknown>,
+						'conversionCancelled'
+					)
+					.throws(new Error('disk I/O error'));
+				const casts = castsOf(x, x.G, x.cand);
+				x.p.managers[x.G].restoreFinalOpeningBroadcasts();
+				await settleLong(x.p);
+				expect(castsOf(x, x.G, x.cand) - casts, 'our candidate').to.equal(1);
+			});
+
 			it('D7. the taker, which did not cancel, still broadcasts its candidate at its restart (section 5, positive control)', async () => {
 				const x = await cancelPair(s, kind);
 				const r = await cancelled(x, x.G);
