@@ -9,15 +9,18 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 import { scratch } from './helpers/channel-type-pairs';
-import { PAIR_HEIGHT } from './helpers/conversion-managers';
+import { PAIR_HEIGHT, STUB_COIN } from './helpers/conversion-managers';
 import {
 	adoptBoth,
+	convertAgain,
 	DIRECTION,
+	lockRun,
 	lockRunOf,
 	PAIRS,
-	plantClose
+	plantClose,
+	startAgain
 } from './helpers/conversion-lock';
-import { revertSide } from './helpers/conversion-revert';
+import { revertBoth, revertSide } from './helpers/conversion-revert';
 import {
 	eventOf,
 	fundingPair,
@@ -106,7 +109,7 @@ describe('Asset conversion cancel 2 (#2151 Step 6c1, C and X1: the refusals and 
 				await refused(x, x.G, CANCEL_TEXTS.notOffered, 'no complete host');
 			});
 
-			it('C3. an unknown channel, a channel never released and an adopted conversion answer noReleased; a reverted one "Asset conversion was reverted" (section 3 check 3)', async () => {
+			it('C3. an unknown channel, a channel never released, an adopted conversion and one adopted after a reverted one answer noReleased; a reverted one "Asset conversion was reverted" (section 3 check 3)', async () => {
 				const x = await cancelPair(s, kind);
 				const other = 'ee'.repeat(32);
 				const unknown = {
@@ -142,6 +145,40 @@ describe('Asset conversion cancel 2 (#2151 Step 6c1, C and X1: the refusals and 
 						CANCEL_TEXTS.noReleased,
 						'side ' + i + ', adopted'
 					);
+				// A conversion reverted, then a later one adopted: the latest is
+				// not the reverted one, so noReleased (the diff review's P2,
+				// SHOULD-1).
+				const z = await lockRun(s, kind);
+				await revertBoth(z);
+				try {
+					const { r2 } = await convertAgain(z, 'cancel-2-c3-' + kind);
+					await adoptBoth(r2);
+				} finally {
+					STUB_COIN.salt = '';
+				}
+				for (const i of [z.G, z.K])
+					expect(
+						await cancelOn(z, i),
+						'side ' + i + ', reverted then a later one adopted'
+					).to.deep.equal({ error: CANCEL_TEXTS.noReleased });
+				// A later attempt dropped before its release: the latest released
+				// conversion is still the reverted one.
+				const w = await cancelPair(s, kind);
+				await revertBoth(w);
+				w.p.hosts[w.G].fundingSigner = 'decline';
+				try {
+					const later = await startAgain(w.p, 'cancel-2-c3-dropped-' + kind);
+					expect(later.kinds[w.G], 'fixture: dropped').to.include(
+						'conversion-dropped'
+					);
+				} finally {
+					STUB_COIN.salt = '';
+				}
+				for (const i of [w.G, w.K])
+					expect(
+						await cancelOn(w, i),
+						'side ' + i + ', reverted then a later attempt dropped'
+					).to.deep.equal({ error: CANCEL_TEXTS.reverted });
 			});
 
 			it("C4. a released entry whose scope does not read refuses with ACT's unreadable text, passed through (section 3 check 4)", async () => {
