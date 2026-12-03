@@ -73,7 +73,8 @@ import {
 	finalBranchReaders,
 	type IAssetConversionParent,
 	type IEndedConversion,
-	type IFinalBranchReaders
+	type IFinalBranchReaders,
+	type IReconciledConversion
 } from '../storage/final-branch-readers';
 import {
 	CONVERSION_ATTEMPT_TEXTS,
@@ -1941,13 +1942,52 @@ export class AssetConversionTransport {
 	 * shared input is in neither list, so it is never watched.
 	 */
 	private armInputs(id: string, e: IReleased): void {
-		const f = e.funding;
+		if (e.funding) this.watchRelease(id, e.candidate, e.funding);
+	}
+
+	/**
+	 * The channel's reconciled conversion's inputs watched again (#2151 Step
+	 * 6c2, section 3.1), as `armInputs` watches a release's, for the stuck
+	 * case: at the reconcile, at each start, and when its candidate leaves
+	 * the chain again (v1.1 item 15). Only while no stuck row is on disk,
+	 * and never beside a live released entry of the same candidate, which
+	 * watches them already (v1.1 item 3 change 3). Never throws.
+	 */
+	armReconciled(id: string): void {
+		let r: IReconciledConversion | undefined;
+		try {
+			r = this.records?.reconciledConversion(id);
+		} catch {
+			return;
+		}
+		if (!r || r.stuck) return;
+		if (this.released.get(id)?.candidate === r.candidate) return;
+		const { candidate, funding } = r;
+		this.contained(id, (): void => this.watchRelease(id, candidate, funding));
+	}
+
+	/** Whether the channel's reconciled conversion of `candidate` has its stuck row on disk; a read that throws counts as none (#2151 Step 6c2, v1.2 item 6). */
+	private stuckOnDisk(id: string, candidate: string): boolean {
+		try {
+			const r = this.records?.reconciledConversion(id);
+			return !!r?.stuck && r.candidate === candidate;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Each of the release's own inputs watched under `candidate`, in 6b's byte order (v1.1 item 12). */
+	private watchRelease(
+		id: string,
+		candidate: string,
+		f: IFinalConversionFunding
+	): void {
 		const watch = this.deps.watchInputs;
-		if (!f || !watch) return;
+		if (!watch) return;
 		const unsigned = Transaction.fromHex(f.unsigned);
 		watch(
 			id,
-			e.candidate,
+			candidate,
 			[...f.localInputs, ...f.peerInputs].map(
 				(i): IConversionInputWatch => ({
 					txid: Buffer.from(unsigned.ins[i].hash).reverse().toString('hex'),
@@ -3188,6 +3228,9 @@ export class AssetConversionTransport {
 			// A side that cancelled replays nothing (#2151 Step 6c1, v1.1 item
 			// 10): its tx_signatures would hand the peer the candidate.
 			if (this.cancelledHere(id, e)) return;
+			// Nor after a stuck row (#2151 Step 6c2, v1.2 item 7): the
+			// candidate can never confirm.
+			if (this.stuckOnDisk(id, e.candidate)) return;
 			if (!e.replayed) {
 				e.replayed = true;
 				this.contained(id, () =>
@@ -3246,6 +3289,10 @@ export class AssetConversionTransport {
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
 		this.contained(id, () => this.watchCandidate(id, e));
+		// After a stuck row no input is watched and nothing is sent: the
+		// candidate can never confirm (#2151 Step 6c2, v1.1 item 3 change 7
+		// and item 9). A read that throws counts as none (v1.2 item 6).
+		if (this.stuckOnDisk(id, e.candidate)) return;
 		this.contained(id, (): void => this.armInputs(id, e));
 		// Our recorded cancel goes instead of our candidate, under its gate
 		// (#2151 Step 6c1, section 5 and v1.1 item 3).

@@ -1237,8 +1237,11 @@ export class SqliteStorage implements IStorageBackend {
 			for (const c of conversions) {
 				// So are a parent-closed one's, its recorded cancel's inputs
 				// included (#2151 Step 6c2, Q9): with the parent's output spent
-				// 6 deep the candidate can never confirm.
-				if (c.parentClosed) continue;
+				// 6 deep the candidate can never confirm. And a stuck one's
+				// (section 3.5): the conflict spends one of its inputs, as a
+				// revert's does, and a confirmation releases only a cancel's
+				// added inputs, so nothing else would free the others.
+				if (c.parentClosed || c.stuck) continue;
 				if (!c.dropped && !c.reverted)
 					for (const o of c.reserved ?? []) reserved.add(o);
 				// A recorded cancel may be broadcast at any block while its
@@ -6720,18 +6723,27 @@ export class SqliteStorage implements IStorageBackend {
 	 * candidate's: offered, chosen only by name, its bytes stored once
 	 * chosen. The offer is never filtered for an asset round's revocation
 	 * check (v1.3 item 1): while it is offered, `revocation()` refuses
-	 * before N's secret leaves.
+	 * before N's secret leaves. Since #2151 Step 6c2 (section 3.3, Q8) our
+	 * parent commitment at N too, in the stuck state only: a stuck row is
+	 * on disk and no round in the new type passed N, so that commitment is
+	 * still unrevoked. A revocation read that throws withholds both.
 	 */
 	private releasedConversionExits(channelId: string): string[] {
 		const exits = this.pendingFinalConversions(channelId, true)
 			.filter((c) => c.released)
 			.map((c) => c.candidate.localCommitment);
-		for (const c of this.finalConversions(channelId, true))
+		for (const c of this.finalConversions(channelId, true)) {
 			if (
 				c.revertedConfirmed &&
 				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber), true)
 			)
 				exits.push(c.candidate.localCommitment);
+			if (
+				c.stuck &&
+				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber), true)
+			)
+				exits.push(c.parent.localCommitment);
+		}
 		return exits;
 	}
 
