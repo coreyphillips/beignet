@@ -28,8 +28,10 @@ import {
 } from './helpers/conversion-conflict';
 import {
 	CANCEL_REPORTS,
+	cancelCallsOf,
 	cancelPair,
 	cancelPortOf,
+	cancelRows,
 	cancelled,
 	castsOf,
 	held,
@@ -180,6 +182,36 @@ describe('Asset conversion cancel 5 (#2151 Step 6c1, D: the candidate stays down
 				await settleLong(x.p);
 				expect(castsOf(x, x.K, x.cand) - casts, 'its candidate').to.equal(1);
 				expect(castsOf(x, x.K, r.cancelTxid), 'never our cancel').to.equal(0);
+			});
+
+			it("D7b. a released taker never looks up or cancels on its own: in the two-coin layout, released and funded on both sides, blocks make no lookup and no cancel at either side (section 7, the 6c1 code worker's pin of mutant t-block-unanswered)", async () => {
+				const x = await cancelPair(s, kind, {}, { prepare: twoCoins });
+				expect(
+					factsOf(x, x.K).localInputs,
+					'fixture: the taker holds a coin'
+				).to.have.length(1);
+				expect(kindsOf(x.p, x.G), 'fixture: the giver is funded').to.include(
+					'conversion-funded'
+				);
+				for (const h of [PAIR_HEIGHT + 1, PAIR_HEIGHT + 2])
+					for (const i of [x.K, x.G]) await blockOn(x, i, h);
+				for (const i of [x.G, x.K]) {
+					expect(
+						cancelPortOf(x, i).finds,
+						'side ' + i + ': no lookup'
+					).to.deep.equal([]);
+					expect(cancelRows(x, i), 'side ' + i + ': no cancel').to.deep.equal(
+						[]
+					);
+					expect(
+						cancelCallsOf(x, i),
+						'side ' + i + ': no host call'
+					).to.deep.equal([]);
+					expect(
+						countOf(x, i, CANCEL_REPORTS.timeoutCancel),
+						'side ' + i + ': no timeout report'
+					).to.equal(0);
+				}
 			});
 
 			it('D8. a restart with our cancel and our local on disk broadcasts nothing, at the start or at a block (v1.1 item 3)', async () => {
