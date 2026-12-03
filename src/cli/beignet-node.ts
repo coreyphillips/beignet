@@ -10812,8 +10812,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * reserved input, and both sides go back to the channel's old type once
 	 * it is 6 blocks deep. A repeat answers the recorded cancel, repeated,
 	 * and broadcasts it again; it never signs another. Without
-	 * `satsPerVbyte` the node's conversion feerate estimate is the target.
-	 * The engine's refusals throw CONVERSION_CANCEL_REFUSED with its text.
+	 * `satsPerVbyte` the node's conversion feerate estimate is the target,
+	 * which the engine caps at 1,000 sat/vB; a `satsPerVbyte` above 1000 is
+	 * INVALID_PARAMS. The engine's refusals throw CONVERSION_CANCEL_REFUSED
+	 * with its text.
 	 */
 	async cancelConversion(
 		channelId: ChannelIdHex,

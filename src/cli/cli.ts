@@ -3677,6 +3677,7 @@ Channels:
                                          double-spending this side's own input;
                                          both sides go back to the channel's
                                          old type once that is 6 blocks deep
+                                         (N at most 1000)
   channel funding-quote <pubkey> [satsPerVbyte]
                                          Peer-aware max open preview: v1 or
                                          v2 decided like openChannel would

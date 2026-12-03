@@ -1132,10 +1132,21 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					summary:
 						"Cancel the channel's released asset conversion (#2151 Step 6c1): the host signs this side's own double-spend of its reserved input, and both sides go back to the channel's old type once it is 6 blocks deep. A repeat answers the recorded cancel with repeated: true and broadcasts it again; it never signs another. Without satsPerVbyte the node's conversion feerate estimate is the target; the cancel always pays at least the candidate's whole fee plus 1 sat per vbyte of its own size.",
 					tags: ['Channels'],
-					requestBody: bodyContent({
-						channelId: 'string',
-						satsPerVbyte: 'number?'
-					}),
+					// bodyContent with satsPerVbyte's cap (the owner's 6c decision).
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										satsPerVbyte: { type: 'number', maximum: 1000 }
+									},
+									required: ['channelId']
+								}
+							}
+						}
+					},
 					responses: {
 						'200': {
 							description: 'The recorded cancel',
@@ -1193,7 +1204,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						},
 						'400': {
 							description:
-								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number'
+								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number or above 1000'
 						},
 						'404': { description: 'CHANNEL_NOT_FOUND' },
 						'409': {

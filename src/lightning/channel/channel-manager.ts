@@ -2101,7 +2101,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * is 6 blocks deep. A repeat answers the recorded cancel, `repeated`,
 	 * and broadcasts it again; the host is never asked twice for one
 	 * record. Without `feeratePerKw` the conversion feerate estimate is the
-	 * target. A refusal throws its text (`ASSET_CONVERSION_CANCEL_TEXTS`).
+	 * target. The target is capped at 250,000 sat/kw (1,000 sat/vB), whatever
+	 * its source. A refusal throws its text (`ASSET_CONVERSION_CANCEL_TEXTS`).
 	 */
 	async cancelConversion(
 		channelId: Buffer,
