@@ -287,6 +287,15 @@ export const ASSET_CONVERSION_CANCEL_TEXTS = {
 const C = ASSET_CONVERSION_CANCEL_TEXTS;
 /** What every records-cannot-be-read text starts with, `unreadable` and `walletHeld` alike. */
 const UNREADABLE_STEM = 'Asset conversion records cannot be read';
+/**
+ * The cancel's target feerate cap, 250,000 sat/kw (1,000 sat/vB), the
+ * owner's 6c decision: whatever the target's source, an operator's rate
+ * or the timeout's estimate, so a typo cannot make the host pay a fee it
+ * can never sign again. A candidate's feerate is at most
+ * MAX_SPLICE_FEERATE_PERKW (100,000 sat/kw, its terms' bound), so a cancel
+ * at the cap still outbids every candidate.
+ */
+const MAX_CANCEL_FEERATE_PER_KW = 250_000;
 /** Why the host's cancel is invalid (section 3 step 4, v1.1 items 8 and 20). */
 const CANCEL_REASONS = {
 	prevouts: 'its prevouts do not match its inputs',
@@ -2056,7 +2065,9 @@ export class AssetConversionTransport {
 		if (feerate === undefined || !Number.isFinite(feerate) || feerate <= 0)
 			return refuse(C.noFeerate);
 		const { e, f } = checked;
-		const target = Math.ceil(feerate);
+		// Capped before the host is asked and before the fee checks, so the
+		// host's target and the floor agree.
+		const target = Math.min(Math.ceil(feerate), MAX_CANCEL_FEERATE_PER_KW);
 		let ctx: IAssetConversionCancel;
 		try {
 			ctx = this.cancelContext(id, e, f, target, cause);

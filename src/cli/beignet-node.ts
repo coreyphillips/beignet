@@ -2352,6 +2352,9 @@ export function jitInvoiceError(err: unknown): unknown {
 	return err;
 }
 
+/** The operator's cancel rate cap, the owner's 6c decision: 1,000 sat/vB (#2151 Step 6c1). */
+const MAX_CONVERSION_CANCEL_SATS_PER_VBYTE = 1000;
+
 /**
  * Whether an engine error is a refusal of the conversion cancel (#2151
  * Step 6c1, section 9): one of its exact texts, or one of the three that
@@ -10826,6 +10829,14 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			throw new BeignetError(
 				BeignetErrorCode.INVALID_PARAMS,
 				'satsPerVbyte must be a positive number'
+			);
+		if (
+			satsPerVbyte !== undefined &&
+			satsPerVbyte > MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
+		)
+			throw new BeignetError(
+				BeignetErrorCode.INVALID_PARAMS,
+				'satsPerVbyte must be at most ' + MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
 			);
 		if (!this.node.getChannel(id))
 			throw new BeignetError(
