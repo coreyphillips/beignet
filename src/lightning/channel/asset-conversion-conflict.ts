@@ -32,9 +32,13 @@ import {
 import type {
 	IConversionConflict,
 	IFinalBranchReaders,
+	IReconciledConversion,
 	IRevertedConversion
 } from '../storage/final-branch-readers';
-import type { IFinalConversionFunding } from '../storage/final-conversion-exits';
+import {
+	CONVERSION_STUCK_TEXTS,
+	type IFinalConversionFunding
+} from '../storage/final-conversion-exits';
 
 /**
  * The request's timeout, the backoff after one and the refutation memo's
@@ -60,6 +64,8 @@ export const ASSET_CONVERSION_CONFLICT_TEXTS = {
 	noChain: 'Asset conversion cannot verify a conflict without a chain backend',
 	/** The chain backend's message follows. */
 	chainFailed: 'Asset conversion conflict check failed: ',
+	/** After `chainFailed`: a check whose reads crossed a header (#2151 Step 6c2, v1.2 item 1). */
+	tipMoved: 'the chain tip moved during the check',
 	notDeep: 'Asset conversion conflict is not confirmed at depth here',
 	conflicted:
 		'Asset conversion funding was spent elsewhere; asking the peer to revert',
@@ -130,12 +136,18 @@ export interface IConversionChain {
 
 /** The handle `attachConversionChain` returns: the chain watcher's verdicts enter here. */
 export interface IConversionChainHandle {
+	/**
+	 * `current` is false when a header arrived during the watcher's reads
+	 * (#2151 Step 6c2, v1.3 item 1); undefined counts as current, as an
+	 * emit with five arguments always did.
+	 */
 	verdict(
 		id: string,
 		candidate: string,
 		conflictTxid: string,
 		inputIndex: number,
-		height: number
+		height: number,
+		current?: boolean
 	): void;
 }
 
@@ -176,8 +188,15 @@ export function attachConversionChain(
 	const slot = slotOf(cm);
 	slot.chain = chain;
 	return {
-		verdict: (id, candidate, conflictTxid, inputIndex, height): void =>
-			slot.exchange?.verdict(id, candidate, conflictTxid, inputIndex, height)
+		verdict: (id, candidate, conflictTxid, inputIndex, height, current): void =>
+			slot.exchange?.verdict(
+				id,
+				candidate,
+				conflictTxid,
+				inputIndex,
+				height,
+				current
+			)
 	};
 }
 
@@ -242,6 +261,13 @@ export interface IConversionConflictDeps {
 	timeoutMs?: number;
 	/** Test only: the backoff after a timeout, read when it is set. */
 	backoffMs?: number;
+	/**
+	 * The manager's block count (#2151 Step 6c2, v1.3 item 1): read around
+	 * the receiver's chain check, so a check across a header is no answer.
+	 */
+	tipSeq?: () => number;
+	/** Tell the host a conversion ended: the stuck row's member 14 call (#2151 Step 6c2, section 3.5). */
+	ended?: (id: string, digest: string) => void;
 }
 
 /** One (channel, digest)'s requester state (v1.1 item 2); it exists only with a verdict. */
@@ -335,15 +361,28 @@ export class AssetConversionConflict {
 	 * reported and asked. Among verdicts on one conflict the lowest input index is kept
 	 * (v1.1 item 1); another conflict replaces the kept one only when it is
 	 * reported on the kept one's own input, its spender changed (v1.2 item 6).
+	 * A stale verdict, read across a header, takes nothing (#2151 Step 6c2,
+	 * v1.3 item 1): the watcher latched nothing for it and emits it again
+	 * at the next block while it is still at depth. A verdict on the
+	 * candidate the latest record adopted with `reconcile` on disk takes
+	 * the stuck branch, released entry or not (#2151 Step 6c2, section 3.2
+	 * and v1.1 item 3), and never this exchange.
 	 */
 	verdict(
 		id: string,
 		candidate: string,
 		conflictTxid: string,
 		inputIndex: number,
-		height: number
+		height: number,
+		current?: boolean
 	): void {
 		if (this.destroyed) return;
+		if (current === false) return;
+		const reconciled = this.reconciledOf(id);
+		if (reconciled?.candidate === candidate) {
+			this.stuck(id, reconciled, { txid: conflictTxid, inputIndex, height });
+			return;
+		}
 		const e = this.deps.released(id);
 		if (
 			!e?.funding ||
@@ -394,6 +433,70 @@ export class AssetConversionConflict {
 			}
 		}
 		this.ask(x);
+	}
+
+	/**
+	 * The stuck case (#2151 Step 6c2, section 3.2): a conflict 6 deep on one
+	 * of the reconciled candidate's own inputs, so it can never confirm.
+	 * Each side records its own verdict, `conversion-stuck`, with no
+	 * exchange: nothing on the parent ledger changes and no update round is
+	 * open. Then its input watches go, the report says whether this side's
+	 * parent exit is open (our commitment at N unrevoked, revoked, or its
+	 * revocation unread), and the host hears member 14 once with cause
+	 * 'stuck' (section 3.5). Nothing once a stuck row is on disk.
+	 */
+	private stuck(
+		id: string,
+		r: IReconciledConversion,
+		conflict: IConversionConflict
+	): void {
+		if (r.stuck) return;
+		if (!releaseInputs(r.funding).includes(conflict.inputIndex)) return;
+		const readers = this.deps.readers();
+		if (!readers) return;
+		try {
+			if (!readers.recordConversionStuck(id, r.digest, conflict)) return;
+		} catch (error) {
+			this.log('conversion_stuck_write_failed', {
+				channelId: id,
+				error: message(error)
+			});
+			return;
+		}
+		try {
+			this.deps.chain()?.unwatch(id, r.candidate);
+		} catch {
+			// The watches end with the process; a start arms none after the row.
+		}
+		let revocation: ReturnType<IFinalBranchReaders['candidateOwnRevocation']>;
+		try {
+			revocation = readers.candidateOwnRevocation(id, BigInt(r.stateNumber));
+		} catch {
+			revocation = 'unread';
+		}
+		const S = CONVERSION_STUCK_TEXTS;
+		this.report(
+			id,
+			revocation === 'unrevoked'
+				? S.stuck
+				: revocation === 'revoked'
+				? S.stuckRevoked
+				: S.stuckUnread
+		);
+		try {
+			this.deps.ended?.(id, r.digest);
+		} catch {
+			// The start's told pass tells it again.
+		}
+	}
+
+	/** The channel's reconciled conversion, read tolerantly. Never throws. */
+	private reconciledOf(id: string): IReconciledConversion | undefined {
+		try {
+			return this.deps.readers()?.reconciledConversion(id);
+		} catch {
+			return undefined;
+		}
 	}
 
 	/** Each block (section 6): a refuted claim is fetched again, and every verdict is written and asked. */
@@ -694,6 +797,9 @@ export class AssetConversionConflict {
 			const token = {};
 			this.checking.set(id, token);
 			let checked: ConversionConflictCheck;
+			// The manager's block count around the fetch (#2151 Step 6c2, v1.3
+			// item 1): a check whose reads crossed a header is no answer.
+			const seq = this.deps.tipSeq?.();
 			try {
 				checked = await chain.verify(f.unsigned, conflict, f.sharedIndex);
 			} catch (error) {
@@ -704,7 +810,11 @@ export class AssetConversionConflict {
 				if (this.checking.get(id) === token) this.checking.delete(id);
 			}
 			if (this.destroyed) return;
+			const crossed = seq !== undefined && this.deps.tipSeq?.() !== seq;
 			if (!checked) {
+				// Never kept in the memo, so the requester asks again at the
+				// next block and is answered from a read inside one tip.
+				if (crossed) return refuse(T.chainFailed + T.tipMoved);
 				this.memo.set(memoKey, {
 					height: this.deps.height(),
 					at: Date.now(),
@@ -719,6 +829,10 @@ export class AssetConversionConflict {
 					return agree();
 				return refuse(T.unknown);
 			}
+			// After check 11, whose answers read the disk, not the chain: an
+			// adoption in the same block keeps its answer (#2151 Step 6c2,
+			// v1.4 item 6).
+			if (crossed) return refuse(T.chainFailed + T.tipMoved);
 		}
 		// 12. Our own view is recorded: our verdict's when we hold one.
 		try {

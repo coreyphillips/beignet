@@ -74,9 +74,12 @@ import {
 	type IRevertedConversion
 } from '../storage/final-branch-readers';
 import {
+	CONVERSION_PARENT_CLOSE_TEXTS,
 	CONVERSION_REVERT_TEXTS,
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
+import { SPLICE_CONFLICT_DEPTH } from '../chain/chain-watcher';
+import { reportCurrent } from '../chain/report-tip';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
 import { FinalOpeningTransport } from './final-opening-transport';
@@ -1070,6 +1073,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private auxiliarySpendsHeld: Map<string, Map<string, Buffer>> = new Map();
 	// Latest block height seen (for stamping when a force-close CPFP was broadcast).
 	private _currentBlockHeight = 0;
+	/**
+	 * Every handleNewBlock, counted (#2151 Step 6c2, v1.3 item 1): a
+	 * conversion receiver's chain check that crossed a header is no answer.
+	 */
+	private _tipSeq = 0;
+	/** Channels whose failed parent-close write was logged in this process (#2151 Step 6c2, section 2.3 step 2). */
+	private readonly parentCloseLogged = new Set<string>();
 	// Channels whose channel_announcement is signed by both sides but whose
 	// SCID is not yet 6 blocks deep (BOLT 7). Rebuilt and released by the block
 	// that takes it there.
@@ -1657,6 +1667,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				reconciled: (id): void => {
 					this.conversionHolds.delete(id);
+					// The candidate's inputs watched again, for the stuck case
+					// (#2151 Step 6c2, section 3.1).
+					this.assetConversion?.armReconciled(id);
 				},
 				// The new era's asset splice entries alone, as at a start (#2151
 				// Step 5c2b1, v1.1 item 18).
@@ -1734,6 +1747,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				chain: (): ReturnType<typeof conversionChainOf> =>
 					conversionChainOf(this),
+				// #2151 Step 6c2 (section 1, v1.1 item 1): the dropped candidate's
+				// guards 6 and 7a.
+				closeObserved: (id): boolean => this.finalObservedClose.has(id),
+				exitOrClosing: (id): boolean => {
+					const storage = this.config.finalOpening?.storage;
+					const readers = storage && finalBranchReaders(storage);
+					return readers ? readers.conversionExitOrClosing(id) : true;
+				},
 				conflict: {
 					established: (id, peer): void =>
 						this.conversionConflict?.established(id, peer),
@@ -1790,7 +1811,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				readers: (): ReturnType<typeof finalBranchReaders> =>
 					finalBranchReaders(conversionStore),
 				chain: (): ReturnType<typeof conversionChainOf> =>
-					conversionChainOf(this)
+					conversionChainOf(this),
+				// #2151 Step 6c2 (v1.3 item 1, section 3.5): the receiver's check
+				// across a header, and the stuck row's host call.
+				tipSeq: (): number => this._tipSeq,
+				ended: (id, digest): void => this.assetConversion?.tellEnded(id, digest)
 			});
 			bindConversionConflict(this, this.conversionConflict);
 		}
@@ -2051,7 +2076,129 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			report(error);
 		}
 		// The host last (section 4): it never throws here.
-		this.assetConversion?.tellRevert(id, found.digest);
+		this.assetConversion?.tellEnded(id, found.digest);
+	}
+
+	/**
+	 * A close of the channel just reported on a released branch of
+	 * `handleFundingSpent` (#2151 Step 6c2, section 2.3 as amended by v1.1
+	 * items 2 and 3 and v1.2 item 1). It ends the released conversion when
+	 * the close spends the candidate's parent output and is 6 deep at the
+	 * manager's tip, from a report whose reads began at that tip, while the
+	 * candidate is neither observed at a height or at depth nor sampled by
+	 * its lock entry. Only a report counts: a close the map holds and no
+	 * report repeats is never read for depth, since a reorganisation that
+	 * put the candidate where the close was leaves it stale. Never throws;
+	 * `handleFundingSpent`'s answer is unchanged.
+	 */
+	private parentCloseReported(id: string, blockHeight: number): void {
+		if (blockHeight <= 0) return;
+		try {
+			// A stale report counts nothing: the next block's scan, which
+			// starts at the new tip, reports again.
+			if (reportCurrent(this) === false) return;
+			const e = this.releasedConversion(id);
+			const close = this.finalObservedClose.get(id);
+			if (
+				!e?.candidate ||
+				!close ||
+				!ChannelManager.closeSpendsParent(close, e)
+			)
+				return;
+			if (this._currentBlockHeight - blockHeight + 1 < SPLICE_CONFLICT_DEPTH)
+				return;
+			if (
+				this.candidateObserved(id, e.candidate)?.confirmed ||
+				this.conversionLock?.sampled(id, e.candidate)
+			)
+				return;
+			this.endOnParentClose(id, e.candidate, {
+				txid: close.txid,
+				height: blockHeight
+			});
+		} catch {
+			// Contained: the next report tries again.
+		}
+	}
+
+	/**
+	 * End the channel's released conversion at a close of its parent
+	 * (#2151 Step 6c2, sections 2.3 to 2.5), in one synchronous turn. The
+	 * conversion is read strictly and bound to the released entry's
+	 * candidate, so a conversion released since is never ended by an older
+	 * close; one a record adopts writes nothing (v1.1 item 3). The row is
+	 * the commit point: a throw before it is logged once per process and
+	 * the next report tries again. After it the attempt record's close, the
+	 * transport's entry, the voided broadcasts, the lock's unregister, the
+	 * report and the host each run, a failure reported, and the next
+	 * start's sweep closes a record left open. The depth is not read again
+	 * here: the close branch of `handleFundingSpent` turned it off in this
+	 * same turn. In the node, LN's `funding:depth-lost` listener has
+	 * already forgotten the parent's depth mark, so `updateFinalDepth`
+	 * would change nothing; a manager driven without that listener would
+	 * take the parent's earlier sighting as confirmed and clear the close
+	 * just recorded, listing the channel open until the next report.
+	 */
+	private endOnParentClose(
+		id: string,
+		candidate: string,
+		close: { txid: string; height: number }
+	): void {
+		const storage = this.config.finalOpening?.storage;
+		const readers = storage && finalBranchReaders(storage);
+		if (!storage?.canConvertAssetChannels || !readers) return;
+		let found: IReleasedFinalConversion | undefined;
+		try {
+			found = storage.releasedFinalConversions(id)[0];
+			if (found?.candidate !== candidate) return;
+			if (readers.conversionRebroadcastState(id, found.digest).adopted) return;
+			// False only for a row already on disk, which releasedFinalConversions
+			// would not have listed.
+			readers.recordConversionParentClosed(id, found.digest, close);
+		} catch (error) {
+			if (this.parentCloseLogged.has(id)) return;
+			this.parentCloseLogged.add(id);
+			try {
+				conversionChainOf(this)?.log?.('conversion_parent_close_failed', {
+					channelId: id,
+					error: error instanceof Error ? error.message : String(error)
+				});
+			} catch {
+				// A log is a diagnostic only.
+			}
+			return;
+		}
+		const report = (text: unknown): void =>
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				text instanceof Error ? text.message : String(text)
+			);
+		try {
+			const open = readers.openConversionAttempt(id);
+			if (open && open.attempt === found.funding.attempt)
+				readers.closeParentClosedConversionAttempt(id, open.sequence);
+		} catch (error) {
+			report(error);
+		}
+		this.assetConversion?.parentClosed(id);
+		// The watcher stops retrying our candidate and our recorded cancel,
+		// neither of which can confirm now.
+		let cancel: string | undefined;
+		try {
+			const recorded = readers.conversionCancelled(id, found.digest);
+			if (recorded)
+				cancel = bitcoin.Transaction.fromHex(recorded.transaction).getId();
+		} catch {
+			cancel = undefined;
+		}
+		this.emitContained('broadcast:void', [
+			found.candidate,
+			...(cancel ? [cancel] : [])
+		]);
+		this.conversionLock?.unregister(id, found.candidate);
+		report(CONVERSION_PARENT_CLOSE_TEXTS.parentClosed);
+		this.assetConversion?.tellEnded(id, found.digest);
 	}
 
 	/**
@@ -5994,6 +6141,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						height: blockHeight
 					});
 					this.finalTransport?.assetFundingSpendable(channelIdHex, false);
+					// A close of the released candidate's parent 6 deep ends the
+					// conversion (#2151 Step 6c2, v1.1 item 2).
+					this.parentCloseReported(channelIdHex, blockHeight);
 				}
 				return [];
 			}
@@ -6053,6 +6203,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					...((released || assetCurrent) && { spends })
 				});
 				this.finalTransport?.fundingDepth(channelIdHex, false);
+				// A close of the released candidate's parent 6 deep ends the
+				// conversion (#2151 Step 6c2, v1.1 item 2).
+				this.parentCloseReported(channelIdHex, blockHeight);
 			}
 			return [];
 		}
@@ -6348,6 +6501,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	handleNewBlock(blockHeight: number): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
+		// First, before anything this block starts, so no check started in
+		// this block sees its own block's increment (#2151 Step 6c2, v1.3
+		// item 1).
+		this._tipSeq++;
 		// A conversion's conflict asks again, and a refuted claim may be
 		// fetched again (#2151 Step 6b, section 6).
 		this.conversionConflict?.block(blockHeight);
@@ -11711,6 +11868,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		fresh: () => boolean,
 		tip?: number
 	): Promise<void> {
+		// A clean absence (no height) sends our signed candidate again,
+		// before the lock's await (#2151 Step 6c2, section 1). It never
+		// throws.
+		if (height === undefined)
+			this.assetConversion?.candidateAbsent(
+				id,
+				txid,
+				tip ?? this._currentBlockHeight,
+				fresh
+			);
 		await this.conversionLock?.observe(
 			id,
 			txid,
@@ -11904,6 +12071,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							error instanceof Error ? error.message : String(error)
 						);
 					}
+				// The reconciled conversion's inputs, watched until its candidate
+				// is reported at a height (#2151 Step 6c2, section 3.1 and v1.1
+				// item 15).
+				this.assetConversion?.armReconciled(candidate.channelId);
 				if (this.releasedConversion(candidate.channelId)?.candidate !== txid)
 					this.watchFinalSplice(candidate.channelId, record.funding);
 				this.watchEarlierFundings(candidate.channelId, record);
@@ -12253,21 +12424,27 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			collateral.present = true;
 			collateral.confirmed = height > 0;
 		}
-		// A released candidate's report at a height clears only a mempool-only
-		// close of the parent: the two spend one output (#2151 Step 4c2, the
-		// Invariant, 1.4 and section 5).
+		// A released candidate's report at a height clears a close of the
+		// parent: the two spend one output (#2151 Step 4c2, the Invariant,
+		// 1.4 and section 5). Since #2151 Step 6c2 (v1.1 item 2) a confirmed
+		// one too: a reorganisation put the candidate where the close was,
+		// and the parent's spend scan, which finds the candidate, never
+		// reports again to replace it. A real close is set again at that
+		// scan's next report.
 		const close = this.finalObservedClose.get(id);
+		let clearedConfirmed = false;
 		if (
 			candidateReport &&
 			height !== undefined &&
 			height > 0 &&
 			close &&
-			!ChannelManager.confirmedClose(close) &&
 			ChannelManager.closeSpendsParent(close, released!)
 		) {
+			clearedConfirmed = ChannelManager.confirmedClose(close);
 			this.finalObservedClose.delete(id);
 			if (collateral) delete collateral.spentPayoutParent;
 		}
+		this.followReconciled(id, txid, height);
 		const seen = this.finalObservedFunding.get(id) ?? new Map();
 		if (height === undefined) seen.delete(txid);
 		else seen.set(txid, { height, parentAtDepth });
@@ -12300,8 +12477,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (!released) {
 				// v1.1 item 11's state follows the released rule below (#2151
 				// Step 6a, v1.2 item 1 and v1.3 item 2): no switch while a
-				// confirmed close is set, and a throw contained.
-				if (!this.offeredRevertedCandidate(id)) {
+				// confirmed close is set, and a throw contained. So does the
+				// stuck state with our parent exit offered (#2151 Step 6c2,
+				// section 3.3).
+				if (
+					!this.offeredRevertedCandidate(id) &&
+					!this.offeredStuckParent(id)
+				) {
 					this.switchFinalExit(id, storage);
 					return;
 				}
@@ -12311,7 +12493,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			}
 			// #2151 Step 4c2, 1.4: no switch while a confirmed close is set, nor
 			// on a candidate report in the mempool while any close is set; a
-			// throw is contained, so the chain watcher's later steps run.
+			// throw is contained, so the chain watcher's later steps run. The
+			// report that cleared a confirmed close of the parent switches
+			// nothing either (#2151 Step 6c2, v1.2 item 3): it may be a read
+			// answered from the old chain, and nothing would move a recorded
+			// parent exit back. A later report that still sees the candidate
+			// at a height, with no close set, switches.
+			if (clearedConfirmed) return;
 			if (
 				closed &&
 				(ChannelManager.confirmedClose(closed) ||
@@ -12362,6 +12550,61 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
+	/**
+	 * The reconciled candidate's input watches follow its presence (#2151
+	 * Step 6c2, v1.1 item 15): dropped at its report at a height, armed
+	 * again at a report with no height, while no stuck row is on disk. A
+	 * channel that is not held reads nothing, and a live released entry of
+	 * the candidate keeps its own watches. Never throws.
+	 */
+	private followReconciled(
+		id: string,
+		txid: string,
+		height: number | undefined
+	): void {
+		if (height !== undefined && height <= 0) return;
+		try {
+			if (!this.conversionHeld(id)) return;
+			const storage = this.config.finalOpening?.storage;
+			const r =
+				storage && finalBranchReaders(storage)?.reconciledConversion(id);
+			if (!r || r.stuck || r.candidate !== txid) return;
+			if (this.releasedConversion(id)?.candidate === txid) return;
+			if (height === undefined) this.assetConversion?.armReconciled(id);
+			else conversionChainOf(this)?.unwatch(id, txid);
+		} catch {
+			// The watches stay as they are until the next report.
+		}
+	}
+
+	/**
+	 * Our parent commitment at N, when the store offers it in the stuck
+	 * state (#2151 Step 6c2, section 3.3): the parent's txid, display
+	 * order. The scope is read only while the hold holds, and the exits as
+	 * `offeredRevertedCandidate` reads them. Never throws.
+	 */
+	private offeredStuckParent(id: string): string | undefined {
+		try {
+			const storage = this.config.finalOpening?.storage;
+			if (!storage || !this.conversionHeld(id)) return undefined;
+			const r = finalBranchReaders(storage)?.reconciledConversion(id);
+			if (!r?.stuck) return undefined;
+			const parent = bitcoin.Transaction.fromHex(
+				r.funding.terms.parent
+			).getId();
+			return storage
+				.loadFinalFundingExits(id)
+				.some(
+					(e): boolean =>
+						Buffer.from(e.fundingTxid).reverse().toString('hex') === parent
+				)
+				? parent
+				: undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
 	/** With an exit requested, request and broadcast the one of a newly observed branch; true when it did. */
 	private switchFinalExit(id: string, storage: SqliteStorage): boolean {
 		const close = storage.loadFinalDaemonOpening(id)?.exitToBroadcast;
@@ -12379,6 +12622,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return false;
 	}
 	private observedFinalExit(id: string): Buffer | undefined {
+		// In the stuck state with our parent exit offered, the parent's,
+		// before every other rule, a live released entry's included (#2151
+		// Step 6c2, section 3.3 and v1.1 item 3 change 5): the record's
+		// funding can never confirm, and nothing moves the exit back.
+		const stuck = this.offeredStuckParent(id);
+		if (stuck) return Buffer.from(stuck, 'hex').reverse();
 		const storage = this.config.finalOpening?.storage;
 		// From a conversion's release on, an observed candidate wins on either
 		// kind; else the parent, by the kind's rule (#2151 Step 4c2, 1.3). In

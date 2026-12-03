@@ -72,7 +72,9 @@ import { MessageType as M } from '../message/types';
 import {
 	finalBranchReaders,
 	type IAssetConversionParent,
-	type IFinalBranchReaders
+	type IEndedConversion,
+	type IFinalBranchReaders,
+	type IReconciledConversion
 } from '../storage/final-branch-readers';
 import {
 	CONVERSION_ATTEMPT_TEXTS,
@@ -577,6 +579,8 @@ interface IReleased {
 	lookupReported?: boolean;
 	/** The lookup found a candidate that does not check: never cancelled automatically. */
 	lookupStopped?: boolean;
+	/** The tip at which a clean absence last sent our candidate: once per tip (#2151 Step 6c2, section 1). */
+	absentAt?: number;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -793,10 +797,30 @@ export interface IAssetConversionDeps {
 	voidBroadcast?: (txids: string[]) => void;
 	/** The node's chain port, read at each use (#2151 Step 6b, section 1). */
 	chain?: () => IConversionChain | undefined;
+	/** A close of the channel is observed, a mempool-only one included (#2151 Step 6c2, section 1 guard 6). */
+	closeObserved?: (id: string) => boolean;
+	/**
+	 * An exit is requested or a simple close started, read directly; true
+	 * when the read throws (#2151 Step 6c2, v1.1 item 1, guard 7a).
+	 */
+	exitOrClosing?: (id: string) => boolean;
 }
 
 const message = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
+/**
+ * The end that settles a release's attempt record (#2151 Steps 6a and
+ * 6c2): a revert or a parent close. A stuck conversion was adopted first,
+ * so its record is the adoption's.
+ */
+const settledEnd = (
+	ended: readonly IEndedConversion[],
+	attempt: string
+): 'conflict' | 'parent-close' | undefined => {
+	for (const r of ended)
+		if (r.attempt === attempt && r.cause !== 'stuck') return r.cause;
+	return undefined;
+};
 const roleOf = (opener: boolean): 'opener' | 'acceptor' =>
 	opener ? 'opener' : 'acceptor';
 const unref = (timer: ReturnType<typeof setTimeout>): void => {
@@ -1085,7 +1109,9 @@ export class AssetConversionTransport {
 	 * orphan met. Reports and host calls run in one microtask, outside any
 	 * update path. True once nothing is open at `count`. Since #2151 Step 6a
 	 * (v1.1 item 1) a reverted release's record is closed with the revert's
-	 * reason instead, and its host never hears `abandonConversion`.
+	 * reason instead, and its host never hears `abandonConversion`; since
+	 * #2151 Step 6c2 (section 2.2) a parent-closed release's the same way,
+	 * with its own reason.
 	 */
 	private orphan(id: string, count: number): boolean {
 		const known = this.unwithdrawn.get(id);
@@ -1100,7 +1126,7 @@ export class AssetConversionTransport {
 		let record: IConversionAttemptFields | undefined;
 		let failure: string | undefined;
 		let withdrawn = false;
-		let reverted = false;
+		let ended = false;
 		try {
 			const records = this.records!;
 			if (attempt === undefined || tell) {
@@ -1114,13 +1140,18 @@ export class AssetConversionTransport {
 			}
 			// A reverted release is settled (#2151 Step 6a, v1.1 item 1): the
 			// row is on disk and its record's close is not, as after a crash
-			// between the two or a failed close.
-			reverted =
-				attempt !== undefined &&
-				records
-					.revertedConversions(id)
-					.some((r): boolean => r.attempt === attempt);
-			if (reverted) records.closeRevertedConversionAttempt(id, count);
+			// between the two or a failed close. So is a parent-closed one,
+			// closed with its own reason (#2151 Step 6c2, section 2.2). A
+			// stuck one was adopted, and its record closed as such.
+			const end =
+				attempt !== undefined
+					? settledEnd(records.endedConversions(id), attempt)
+					: undefined;
+			ended = end !== undefined;
+			if (end === 'parent-close')
+				records.closeParentClosedConversionAttempt(id, count);
+			else if (end === 'conflict')
+				records.closeRevertedConversionAttempt(id, count);
 			// No open record: the read pulled in its withdrawal from the device.
 			else if (attempt !== undefined)
 				records.withdrawConversionAttempt(id, count, attempt, reason);
@@ -1144,10 +1175,10 @@ export class AssetConversionTransport {
 			this.toldDrops(id, attempt);
 		const listing = unswept?.error;
 		if (unswept) unswept.error = undefined;
-		// A reverted release's host hears nothing here: it is told of the
-		// revert instead (section 4).
-		const host = tell && record && !reverted ? this.host : undefined;
-		if (host || reverted) this.untold.set(id, undefined);
+		// An ended release's host hears nothing here: it is told of the
+		// revert or the parent close instead (section 4).
+		const host = tell && record && !ended ? this.host : undefined;
+		if (host || ended) this.untold.set(id, undefined);
 		if (listing === undefined && failure === undefined && !host)
 			return withdrawn;
 		queueMicrotask(() => {
@@ -1298,7 +1329,8 @@ export class AssetConversionTransport {
 	 * A swept channel with a released candidate: its entry, read strictly,
 	 * or its first use (8.3, 8.4). A swept record of a reverted release is
 	 * settled (#2151 Step 6a, v1.1 item 1): the sweep closed it, or left it
-	 * to the orphan guard, so it has no entry and no first use.
+	 * to the orphan guard, so it has no entry and no first use; so is one of
+	 * a parent-closed release (#2151 Step 6c2, section 2.2).
 	 */
 	private restoreSwept(s: ISweptConversionAttempt): void {
 		const storage = this.deps.storage!;
@@ -1310,9 +1342,8 @@ export class AssetConversionTransport {
 			if (
 				!found &&
 				attempt !== undefined &&
-				this.records
-					?.revertedConversions(s.channelId)
-					.some((r): boolean => r.attempt === attempt)
+				this.records &&
+				settledEnd(this.records.endedConversions(s.channelId), attempt)
 			)
 				return;
 			if (!found || peer === undefined) throw new Error(NOT_RELEASED);
@@ -1856,6 +1887,26 @@ export class AssetConversionTransport {
 		this.dropConflict(id, e);
 	}
 
+	/**
+	 * A close of the parent ended the channel's released conversion (#2151
+	 * Step 6c2, section 2.3 step 4), the twin of `revert`, called only once
+	 * the row is on disk: the giver's reply timer is cleared, what the
+	 * entry parked is dropped, the entry and its reconnect entry go, and
+	 * with them the input watches and the conflict exchange. The cancel's
+	 * rebroadcast, the timeout's lookup and the candidate's rebroadcast end
+	 * with the entry.
+	 */
+	parentClosed(id: string): void {
+		const e = this.released.get(id);
+		if (!e) return;
+		if (e.timer) clearTimeout(e.timer);
+		e.timer = undefined;
+		e.parked = undefined;
+		this.released.delete(id);
+		this.reconnects.delete(id);
+		this.dropConflict(id, e);
+	}
+
 	/** A released entry went: its input watches and its conflict exchange go with it. */
 	private dropConflict(id: string, e: IReleased): void {
 		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
@@ -1891,13 +1942,52 @@ export class AssetConversionTransport {
 	 * shared input is in neither list, so it is never watched.
 	 */
 	private armInputs(id: string, e: IReleased): void {
-		const f = e.funding;
+		if (e.funding) this.watchRelease(id, e.candidate, e.funding);
+	}
+
+	/**
+	 * The channel's reconciled conversion's inputs watched again (#2151 Step
+	 * 6c2, section 3.1), as `armInputs` watches a release's, for the stuck
+	 * case: at the reconcile, at each start, and when its candidate leaves
+	 * the chain again (v1.1 item 15). Only while no stuck row is on disk,
+	 * and never beside a live released entry of the same candidate, which
+	 * watches them already (v1.1 item 3 change 3). Never throws.
+	 */
+	armReconciled(id: string): void {
+		let r: IReconciledConversion | undefined;
+		try {
+			r = this.records?.reconciledConversion(id);
+		} catch {
+			return;
+		}
+		if (!r || r.stuck) return;
+		if (this.released.get(id)?.candidate === r.candidate) return;
+		const { candidate, funding } = r;
+		this.contained(id, (): void => this.watchRelease(id, candidate, funding));
+	}
+
+	/** Whether the channel's reconciled conversion of `candidate` has its stuck row on disk; a read that throws counts as none (#2151 Step 6c2, v1.2 item 6). */
+	private stuckOnDisk(id: string, candidate: string): boolean {
+		try {
+			const r = this.records?.reconciledConversion(id);
+			return !!r?.stuck && r.candidate === candidate;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Each of the release's own inputs watched under `candidate`, in 6b's byte order (v1.1 item 12). */
+	private watchRelease(
+		id: string,
+		candidate: string,
+		f: IFinalConversionFunding
+	): void {
 		const watch = this.deps.watchInputs;
-		if (!f || !watch) return;
+		if (!watch) return;
 		const unsigned = Transaction.fromHex(f.unsigned);
 		watch(
 			id,
-			e.candidate,
+			candidate,
 			[...f.localInputs, ...f.peerInputs].map(
 				(i): IConversionInputWatch => ({
 					txid: Buffer.from(unsigned.ins[i].hash).reverse().toString('hex'),
@@ -2448,6 +2538,55 @@ export class AssetConversionTransport {
 	}
 
 	/**
+	 * Our signed candidate again after a clean absence (#2151 Step 6c2,
+	 * section 1 as amended by v1.1 items 1, 3 and 6): the watcher reports
+	 * one only once its unspent list and the script history both answered
+	 * without the candidate. At most once per tip, and only while every
+	 * guard holds: the report is fresh; it names the released entry's own
+	 * candidate, whose bytes are sent (the digest binding); this side holds
+	 * it signed (the taker's assembled candidate, the giver's funded one);
+	 * no record adopts it, no cancel of ours and no verdict is recorded,
+	 * read strictly once, and no verdict is held in memory; no close is
+	 * observed; no exit is requested and no simple close started; and our
+	 * revert's dry refusal is none, `lock` (a candidate our `local` locked
+	 * and a reorganisation removed must come back) or `inBlock` (the
+	 * sighting it reads is the previous block's). Nothing is reported or
+	 * logged. Never throws.
+	 */
+	candidateAbsent(
+		id: string,
+		txid: string,
+		tip: number,
+		fresh: () => boolean
+	): void {
+		try {
+			if (!fresh()) return;
+			const e = this.released.get(id);
+			if (!e?.wire || !e.funding || e.candidate !== txid) return;
+			const raw = e.role === 'taker' ? e.transaction : e.funded;
+			if (!raw) return;
+			const records = this.records;
+			if (!records) return;
+			// Guards 4 and 5, and the adoption, from one strict read: a read
+			// that throws sends nothing, and the next absence asks again.
+			const state = records.conversionRebroadcastState(id, e.digest);
+			if (state.adopted || state.cancelled || state.conflict) return;
+			if (this.deps.conflictHeld?.(id, e.digest)) return;
+			if (this.deps.closeObserved?.(id)) return;
+			// With no reader, as if an exit were requested: fail closed.
+			if (this.deps.exitOrClosing?.(id) ?? true) return;
+			const refusal = this.deps.revertRefusal?.(id);
+			if (refusal && refusal.kind !== 'lock' && refusal.kind !== 'inBlock')
+				return;
+			if (e.absentAt === tip) return;
+			e.absentAt = tip;
+			this.deps.broadcast?.(Buffer.from(raw));
+		} catch {
+			// Nothing is sent; the next absence asks again.
+		}
+	}
+
+	/**
 	 * At each block (#2151 Step 6c1, sections 5 and 7): every recorded
 	 * cancel again, under its gate, and each unanswered giver's lookup,
 	 * also the first block after a start.
@@ -2596,14 +2735,16 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * Tell the host of a revert (#2151 Step 6a, section 4 and v1.2 item 4),
-	 * with a complete host only, the context rebuilt from disk: the row, the
+	 * Tell the host of an ended conversion (#2151 Step 6a, section 4 and
+	 * v1.2 item 4; since #2151 Step 6c2, section 2.4, any end), with a
+	 * complete host only, the context rebuilt from disk by its cause: the
+	 * row (a revert's or a stuck row's conflict, or a parent close), the
 	 * release's attempt and inputs, the exits' direction and candidate, and
-	 * the opening session's peer. One call per revert is out at a time in a
+	 * the opening session's peer. One call per digest is out at a time in a
 	 * process. Once the host answers `conversion-revert-told` is written; a
 	 * throw is reported, and the next start tells again. Never throws.
 	 */
-	tellRevert(id: string, digest: string): void {
+	tellEnded(id: string, digest: string): void {
 		// The host is set only when the conversion is offered: complete.
 		const host = this.host;
 		const records = this.records;
@@ -2612,7 +2753,7 @@ export class AssetConversionTransport {
 		let ctx: IAssetConversionRevert;
 		try {
 			const r = records
-				.revertedConversions(id)
+				.endedConversions(id)
 				.find((c): boolean => c.digest === digest);
 			const peer = this.deps.storage?.loadFinalOpeningSession(id)?.peer;
 			if (!r || r.told || peer === undefined) return;
@@ -2620,6 +2761,7 @@ export class AssetConversionTransport {
 				channelId: id,
 				peer,
 				attempt: Buffer.from(r.attempt, 'hex'),
+				cause: r.cause,
 				direction: r.direction,
 				finalDigest: r.digest,
 				fundingTxid: r.candidate,
@@ -2654,9 +2796,9 @@ export class AssetConversionTransport {
 
 	/**
 	 * The revert's told pass (#2151 Step 6a, v1.2 item 4), queued by the
-	 * sweep beside section 12's, in its own microtask: every revert is
-	 * offered to `tellRevert`, which tells again each one with no
-	 * `conversion-revert-told` on disk.
+	 * sweep beside section 12's, in its own microtask: every ended
+	 * conversion (#2151 Step 6c2, section 2.4) is offered to `tellEnded`,
+	 * which tells again each one with no `conversion-revert-told` on disk.
 	 */
 	private queueRevertTold(): void {
 		if (!this.offered) return;
@@ -2665,8 +2807,8 @@ export class AssetConversionTransport {
 				const records = this.records;
 				if (!records) return;
 				for (const id of records.conversionChannels())
-					for (const r of records.revertedConversions(id))
-						this.tellRevert(id, r.digest);
+					for (const r of records.endedConversions(id))
+						this.tellEnded(id, r.digest);
 			} catch {
 				// Contained: the next start tells again.
 			}
@@ -3086,6 +3228,9 @@ export class AssetConversionTransport {
 			// A side that cancelled replays nothing (#2151 Step 6c1, v1.1 item
 			// 10): its tx_signatures would hand the peer the candidate.
 			if (this.cancelledHere(id, e)) return;
+			// Nor after a stuck row (#2151 Step 6c2, v1.2 item 7): the
+			// candidate can never confirm.
+			if (this.stuckOnDisk(id, e.candidate)) return;
 			if (!e.replayed) {
 				e.replayed = true;
 				this.contained(id, () =>
@@ -3144,6 +3289,10 @@ export class AssetConversionTransport {
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
 		this.contained(id, () => this.watchCandidate(id, e));
+		// After a stuck row no input is watched and nothing is sent: the
+		// candidate can never confirm (#2151 Step 6c2, v1.1 item 3 change 7
+		// and item 9). A read that throws counts as none (v1.2 item 6).
+		if (this.stuckOnDisk(id, e.candidate)) return;
 		this.contained(id, (): void => this.armInputs(id, e));
 		// Our recorded cancel goes instead of our candidate, under its gate
 		// (#2151 Step 6c1, section 5 and v1.1 item 3).

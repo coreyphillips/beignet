@@ -786,6 +786,12 @@ export interface IConversionRevertContext {
 	conflictHeight: number;
 	inputIndex: number;
 	localInput: boolean;
+	/**
+	 * Why the conversion ended (#2151 Step 6c2, section 2.4 and v1.1 item
+	 * 5): a revert, a close of the parent 6 deep, or the stuck case.
+	 * Optional here, since the base's context has none.
+	 */
+	cause?: 'conflict' | 'parent-close' | 'stuck';
 }
 
 /**

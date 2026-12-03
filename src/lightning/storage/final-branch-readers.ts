@@ -10,7 +10,8 @@
 import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import type {
 	IConversionCancelled,
-	IFinalConversionExits
+	IFinalConversionExits,
+	IFinalConversionFunding
 } from './final-conversion-exits';
 import type {
 	IConversionAttemptFields,
@@ -313,6 +314,56 @@ export interface IFinalBranchReaders {
 	 * Step 5b, v1.1 item 5 and v1.2 item 9): the watches armed at a start.
 	 */
 	finalFundingReferences(channelId: string): IFinalFundingSource[];
+	/**
+	 * #2151 Step 6c2 (section 1, v1.1 item 1): an exit is requested or a
+	 * simple close started, the revert writer's two checks read directly;
+	 * true when the read throws.
+	 */
+	conversionExitOrClosing(channelId: string): boolean;
+	/**
+	 * #2151 Step 6c2 (v1.1 items 3 and 6): the digest's recorded cancel,
+	 * its `conversion-conflict` and whether a record adopts it, read
+	 * strictly: it throws when the scope or the record does not read.
+	 */
+	conversionRebroadcastState(
+		channelId: string,
+		digest: string
+	): { cancelled: boolean; conflict: boolean; adopted: boolean };
+	/**
+	 * #2151 Step 6c2 (section 2.2): append `conversion-parent-closed`,
+	 * refused for a reverted or adopted digest and for anything the parser
+	 * refuses; false, with nothing appended, for an identical repeat.
+	 */
+	recordConversionParentClosed(
+		channelId: string,
+		digest: string,
+		close: { txid: string; height: number }
+	): boolean;
+	/** #2151 Step 6c2 (section 2.2): close a parent-closed conversion's open attempt record at `sequence` with its reason. */
+	closeParentClosedConversionAttempt(channelId: string, sequence: number): void;
+	/** #2151 Step 6c2 (section 2.4): the channel's reverted, parent-closed and stuck conversions, read tolerantly. */
+	endedConversions(channelId: string): IEndedConversion[];
+	/**
+	 * #2151 Step 6c2 (section 3.1): the conversion the latest record adopts
+	 * with `reconcile` on disk, with its stuck row when one is; read
+	 * tolerantly, so none when the scope does not read.
+	 */
+	reconciledConversion(channelId: string): IReconciledConversion | undefined;
+	/**
+	 * #2151 Step 6c2 (section 3.2): append `conversion-stuck`, refused for
+	 * a digest no record adopts with `reconcile` on disk; false, with
+	 * nothing appended, once a stuck row is on disk.
+	 */
+	recordConversionStuck(
+		channelId: string,
+		digest: string,
+		conflict: IConversionConflict
+	): boolean;
+	/** #2151 Step 6c2 (v1.1 item 12): our own commitment at `height` in the current type, revoked, unrevoked, or unread when the read throws. */
+	candidateOwnRevocation(
+		channelId: string,
+		height: bigint
+	): 'revoked' | 'unrevoked' | 'unread';
 }
 
 /** A released conversion of a funding, read tolerantly (#2151 Steps 5a and 5b). */
@@ -358,6 +409,45 @@ export interface IRevertedConversion {
 	told: boolean;
 	/** `conversion-reverted-confirmed`: the candidate seen at a block height after the revert. */
 	residual?: { txid: string; height: number };
+}
+
+/**
+ * A conversion that ended (#2151 Step 6c2, section 2.4): reverted (cause
+ * `conflict`), ended by a close of its parent (`parent-close`), or
+ * double-spent after its adoption (`stuck`). Read tolerantly.
+ */
+export interface IEndedConversion {
+	/** The conversion's final digest, lowercase hex. */
+	digest: string;
+	/** The candidate's txid, display order, and its funding output. */
+	candidate: string;
+	candidateIndex: number;
+	/** The conversion's state number N, decimal. */
+	stateNumber: string;
+	/** The released attempt's id, lowercase hex. */
+	attempt: string;
+	direction: 'to-asset' | 'to-bitcoin';
+	cause: 'conflict' | 'parent-close' | 'stuck';
+	/** The revert's or the stuck row's conflict; for a parent close, the close's txid and height and the candidate's shared input. */
+	conflict: IConversionConflict;
+	/** The conflict spends one of our own inputs; false for a parent close. */
+	localInput: boolean;
+	/** `conversion-revert-told` is on disk. */
+	told: boolean;
+}
+
+/** The conversion the latest record adopts with `reconcile` on disk (#2151 Step 6c2, section 3.1). */
+export interface IReconciledConversion {
+	/** The conversion's final digest, lowercase hex. */
+	digest: string;
+	/** The candidate's txid, display order, and its funding output. */
+	candidate: string;
+	candidateIndex: number;
+	/** The conversion's state number N, decimal. */
+	stateNumber: string;
+	funding: IFinalConversionFunding;
+	/** Its `conversion-stuck` row, once on disk. */
+	stuck?: { conflictTxid: string; inputIndex: number; height: number };
 }
 
 /** One funding output a channel has had, with its reference (#2151 Step 5b). */

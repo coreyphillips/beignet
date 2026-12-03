@@ -718,11 +718,22 @@ export class ConversionLockCoordinator {
 		this.retract(e);
 	}
 
-	/** The candidate as this side holds it signed, once per process (6.3, v1.1 item 9); a side with none sends nothing. */
+	/**
+	 * The candidate as this side holds it signed, once per process (6.3,
+	 * v1.1 item 9); a side with none sends nothing, and none goes once its
+	 * stuck row is on disk, since one of its inputs is spent 6 deep (#2151
+	 * Step 6c2, v1.1 item 9). A stuck read that throws counts as none.
+	 */
 	private rebroadcast(e: IEntry): void {
 		if (e.rebroadcast) return;
 		e.rebroadcast = true;
 		let raw: string | undefined;
+		try {
+			const r = this.readers().reconciledConversion(e.id);
+			if (r?.stuck && r.candidate === e.terms.txid) return;
+		} catch {
+			// Sent as before.
+		}
 		try {
 			raw = this.readers().conversionOfFunding(e.id, e.terms.txid)?.transaction;
 		} catch {

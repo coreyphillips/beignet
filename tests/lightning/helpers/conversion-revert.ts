@@ -322,12 +322,18 @@ export const revertCallsOf = (
 	i: 0 | 1
 ): IConversionHostCall[] => x.p.hosts[i].calls('revertConversionFunding');
 
-/** A member 14 call's context, its attempt as hex. */
+/**
+ * A member 14 call's context, its attempt as hex. With `withCause` (#2151
+ * Step 6c2, H2) it carries `cause` too; without it the fields are 6a's, so
+ * the 6a, 6b and 6c1 pins read the same before and after `cause` exists.
+ */
 export function revertCtxOf(
-	call: IConversionHostCall
+	call: IConversionHostCall,
+	withCause = false
 ): Record<string, unknown> {
 	const ctx = call.args[0] as IConversionRevertContext;
 	return {
+		...(withCause && { cause: ctx.cause }),
 		channelId: ctx.channelId,
 		peer: ctx.peer,
 		attempt: Buffer.isBuffer(ctx.attempt)

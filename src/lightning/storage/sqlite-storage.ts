@@ -35,7 +35,9 @@ import {
 	checkedFinalConversions,
 	conversionRecoveryView,
 	conversionViewContext,
+	CONVERSION_PARENT_CLOSE_TEXTS,
 	CONVERSION_REVERT_TEXTS,
+	CONVERSION_STUCK_TEXTS,
 	FINAL_CONVERSION_TEXTS,
 	releasedFinalConversion,
 	verifyPlainBranchWitness,
@@ -56,6 +58,7 @@ import {
 import {
 	CONVERSION_ADOPTED_REASON,
 	CONVERSION_ATTEMPT_TEXTS,
+	CONVERSION_PARENT_CLOSED_REASON,
 	CONVERSION_REVERTED_REASON,
 	canonicalConversionAttempt,
 	checkedConversionAttempts,
@@ -76,9 +79,11 @@ import {
 	type IAssetConversionParent,
 	type IConversionConflict,
 	type IConversionOfFunding,
+	type IEndedConversion,
 	type IFinalBranchReaders,
 	type IFinalChannelFunding,
 	type IFinalFundingSource,
+	type IReconciledConversion,
 	type IRevertedConversion
 } from './final-branch-readers';
 import {
@@ -412,6 +417,61 @@ interface IChannelTypeState {
 /** The plain final Taproot type without the SCID alias bit, the only plain type after an asset one. */
 const PLAIN_TYPE_WITHOUT_ALIAS = '0100000000000000000000';
 const copyJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+/**
+ * A released conversion's end as the host hears it (#2151 Step 6c2,
+ * section 2.4): a revert's conflict, a parent close (the close's txid and
+ * height, and the candidate's shared input it spent) or a stuck row's
+ * conflict; undefined while it has not ended.
+ */
+function endedConversion(
+	c: IFinalConversionState
+): IEndedConversion | undefined {
+	const f = c.funding;
+	if (!f) return undefined;
+	const conflict = (
+		cause: IEndedConversion['cause'],
+		txid: string,
+		inputIndex: number,
+		height: number,
+		localInput = f.localInputs.includes(inputIndex)
+	): IEndedConversion => ({
+		digest: c.digest,
+		candidate: c.candidate.fundingTxid,
+		candidateIndex: c.candidate.outputIndex,
+		stateNumber: c.stateNumber,
+		attempt: f.attempt,
+		direction: c.candidate.type === 'asset' ? 'to-asset' : 'to-bitcoin',
+		cause,
+		conflict: { txid, inputIndex, height },
+		localInput,
+		told: !!c.revertTold
+	});
+	if (c.reverted)
+		return conflict(
+			'conflict',
+			c.reverted.conflictTxid,
+			c.reverted.inputIndex,
+			c.reverted.height
+		);
+	// The close spent the shared input, which is no one's own.
+	if (c.parentClosed)
+		return conflict(
+			'parent-close',
+			c.parentClosed.closeTxid,
+			f.sharedIndex,
+			c.parentClosed.height,
+			false
+		);
+	if (c.stuck)
+		return conflict(
+			'stuck',
+			c.stuck.conflictTxid,
+			c.stuck.inputIndex,
+			c.stuck.height
+		);
+	return undefined;
+}
 
 interface IFinalOpeningRow {
 	channel_id: string;
@@ -1175,6 +1235,13 @@ export class SqliteStorage implements IStorageBackend {
 			// A reverted conversion's reservations are released at its row
 			// (#2151 Step 6a, Q9): the conflict spends one of its inputs.
 			for (const c of conversions) {
+				// So are a parent-closed one's, its recorded cancel's inputs
+				// included (#2151 Step 6c2, Q9): with the parent's output spent
+				// 6 deep the candidate can never confirm. And a stuck one's
+				// (section 3.5): the conflict spends one of its inputs, as a
+				// revert's does, and a confirmation releases only a cancel's
+				// added inputs, so nothing else would free the others.
+				if (c.parentClosed || c.stuck) continue;
 				if (!c.dropped && !c.reverted)
 					for (const o of c.reserved ?? []) reserved.add(o);
 				// A recorded cancel may be broadcast at any block while its
@@ -1422,7 +1489,31 @@ export class SqliteStorage implements IStorageBackend {
 			},
 			conversionAssetParent: (id) => this.conversionAssetParent(id),
 			finalConversionCandidates: (id) =>
-				this.finalConversions(id, true).map((c) => c.candidate.fundingTxid)
+				this.finalConversions(id, true).map((c) => c.candidate.fundingTxid),
+			// #2151 Step 6c2: the two ends' rows, their readers, and the
+			// rebroadcast's and the stuck case's reads. Each calls the store's
+			// own method, so a stub of that method is what the reader runs.
+			conversionExitOrClosing: (id): boolean =>
+				this.conversionExitOrClosing(id),
+			conversionRebroadcastState: (
+				id,
+				digest
+			): ReturnType<IFinalBranchReaders['conversionRebroadcastState']> =>
+				this.conversionRebroadcastState(id, digest),
+			recordConversionParentClosed: (id, digest, close): boolean =>
+				this.recordConversionParentClosed(id, digest, close),
+			closeParentClosedConversionAttempt: (id, sequence): void =>
+				this.closeParentClosedConversionAttempt(id, sequence),
+			endedConversions: (id): IEndedConversion[] => this.endedConversions(id),
+			reconciledConversion: (id): IReconciledConversion | undefined =>
+				this.reconciledConversion(id),
+			recordConversionStuck: (id, digest, conflict): boolean =>
+				this.recordConversionStuck(id, digest, conflict),
+			candidateOwnRevocation: (
+				id,
+				height
+			): ReturnType<IFinalBranchReaders['candidateOwnRevocation']> =>
+				this.candidateOwnRevocation(id, height)
 		});
 	}
 
@@ -2506,6 +2597,14 @@ export class SqliteStorage implements IStorageBackend {
 			)
 		)
 			throw new Error(CONVERSION_REVERT_TEXTS.typeReverted);
+		// Nor on a candidate a parent close ended (#2151 Step 6c2, v1.1 item
+		// 7): the lock's unregister stops its adoption in the same process.
+		if (
+			this.finalConversions(channelId, true).some(
+				(c): boolean => !!c.parentClosed && c.candidate.fundingTxid === adopting
+			)
+		)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		const current = state.current;
 		if (
 			JSON.stringify(canonical) !== JSON.stringify(input) ||
@@ -3930,8 +4029,11 @@ export class SqliteStorage implements IStorageBackend {
 			throw new Error('Invalid conversion exits');
 		const retained = this.finalConversions(channelId);
 		const same = retained.find((c) => c.digest === canonical.digest);
-		// A reverted digest is retained no more (#2151 Step 6a, v1.1 item 6).
+		// A reverted digest is retained no more (#2151 Step 6a, v1.1 item 6),
+		// nor a parent-closed one (#2151 Step 6c2, section 2.2).
 		if (same?.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		if (same?.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		if (same?.dropped) throw new Error('Conversion exits were dropped');
 		if (same) {
 			// Only the exits are compared, never the state fields.
@@ -4062,8 +4164,11 @@ export class SqliteStorage implements IStorageBackend {
 		const found = this.conversionForWrite(channelId, digest);
 		// Every writer of a row the parser refuses after a revert refuses it
 		// first (#2151 Step 6a, v1.1 item 2), so no write leaves the scope
-		// unreadable.
+		// unreadable. So does every writer after a parent close (#2151 Step
+		// 6c2, section 2.2).
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		if (found.dropped) throw new Error('Conversion exits were dropped');
 		if (
 			!Array.isArray(localOutpoints) ||
@@ -4107,8 +4212,11 @@ export class SqliteStorage implements IStorageBackend {
 	): void {
 		const found = this.conversionForWrite(channelId, digest);
 		// Before the repeat's no-op, so a reverted release is never taken
-		// for a live one (#2151 Step 6a, v1.1 item 2).
+		// for a live one (#2151 Step 6a, v1.1 item 2), nor a parent-closed one
+		// (#2151 Step 6c2, section 2.2).
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		if (found.dropped) throw new Error('Conversion exits were dropped');
 		if (found.released) return;
 		if (!found.reserved) throw new Error('Invalid conversion exits');
@@ -4137,6 +4245,7 @@ export class SqliteStorage implements IStorageBackend {
 	): boolean {
 		const found = this.conversionForWrite(channelId, digest);
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		this.refuseEndedFundingStep(found);
 		if (!found.released || found.funding?.role !== 'giver')
 			throw new Error('Conversion exits were not released');
 		if (found.funded !== undefined) return false;
@@ -4159,6 +4268,7 @@ export class SqliteStorage implements IStorageBackend {
 	recordFinalConversionUnanswered(channelId: string, digest: string): boolean {
 		const found = this.conversionForWrite(channelId, digest);
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		this.refuseEndedFundingStep(found);
 		if (!found.released || found.funding?.role !== 'giver')
 			throw new Error('Conversion exits were not released');
 		if (found.unanswered) return false;
@@ -4191,11 +4301,17 @@ export class SqliteStorage implements IStorageBackend {
 		if (typeof channelId !== 'string' || !/^[0-9a-f]{64}$/.test(channelId))
 			return [];
 		// A confirmed candidate is the channel's funding (#2151 Step 5a, 4.1),
-		// and a reverted one is not released (#2151 Step 6a, section 2).
+		// and a reverted one is not released (#2151 Step 6a, section 2), nor
+		// one a parent close ended (#2151 Step 6c2, section 2.2).
 		return this.finalConversions(channelId)
 			.filter(
 				(c): boolean =>
-					c.released && !c.dropped && !!c.funding && !c.confirmed && !c.reverted
+					c.released &&
+					!c.dropped &&
+					!!c.funding &&
+					!c.confirmed &&
+					!c.reverted &&
+					!c.parentClosed
 			)
 			.map(releasedFinalConversion);
 	}
@@ -4211,8 +4327,10 @@ export class SqliteStorage implements IStorageBackend {
 	): IFinalConversionState & { funding: IFinalConversionFunding } {
 		const found = this.conversionForWrite(channelId, digest);
 		// No lock row and no confirmation after a revert (#2151 Step 6a,
-		// v1.1 item 2).
+		// v1.1 item 2) or a parent close (#2151 Step 6c2, section 2.2).
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		if (found.dropped) throw new Error('Conversion exits were dropped');
 		if (!found.released || !found.funding)
 			throw new Error('Conversion exits were not released');
@@ -4246,8 +4364,9 @@ export class SqliteStorage implements IStorageBackend {
 
 	/**
 	 * A settled conversion (#2151 Step 5c1, 3.3): released, not dropped, and
-	 * adopted by a record or, since #2151 Step 6a (section 2), reverted. It
-	 * never blocks, withdraws, drops or replays for a later attempt; the one
+	 * adopted by a record or, since #2151 Step 6a (section 2), reverted, or
+	 * since #2151 Step 6c2 (section 2.2) ended by a parent close. It never
+	 * blocks, withdraws, drops or replays for a later attempt; the one
 	 * predicate of the pending conversions, the drop and the startup sweep.
 	 */
 	private conversionSettled(
@@ -4257,8 +4376,20 @@ export class SqliteStorage implements IStorageBackend {
 		return (
 			c.released &&
 			!c.dropped &&
-			(!!c.reverted || this.conversionAdopted(channelId, c))
+			(!!c.reverted || !!c.parentClosed || this.conversionAdopted(channelId, c))
 		);
+	}
+
+	/**
+	 * The funding step's writers append unchecked, so each refuses a digest
+	 * the parser closes to them first (#2151 Step 6c2, sections 2.2 and
+	 * 3.2): after a parent close with its text, after a stuck row as the
+	 * parser would.
+	 */
+	private refuseEndedFundingStep(found: IFinalConversionState): void {
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
+		if (found.stuck) throw new Error('Invalid conversion exits');
 	}
 
 	/** Append one conversion event once the scope, with it, still reads strictly. */
@@ -4424,6 +4555,8 @@ export class SqliteStorage implements IStorageBackend {
 		const T = CONVERSION_REVERT_TEXTS;
 		const found = this.conversionForWrite(channelId, digest);
 		if (found.reverted) throw new Error(T.reverted);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		// A `peer` row alone does not refuse it: the peer adopts only after
 		// our `local` (N7).
 		if (
@@ -4457,6 +4590,8 @@ export class SqliteStorage implements IStorageBackend {
 	): boolean {
 		const found = this.conversionForWrite(channelId, digest);
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		const last = found.conflict;
 		if (
 			last?.conflictTxid === conflict.txid &&
@@ -4487,6 +4622,8 @@ export class SqliteStorage implements IStorageBackend {
 	): boolean {
 		const found = this.conversionForWrite(channelId, digest);
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		const known = found.cancelled;
 		if (
 			known &&
@@ -4554,8 +4691,44 @@ export class SqliteStorage implements IStorageBackend {
 		channelId: string,
 		sequence: number
 	): void {
+		this.closeEndedConversionAttempt(
+			channelId,
+			sequence,
+			'Asset conversion attempt record is not the reverted one',
+			(c): boolean => !!c.reverted,
+			CONVERSION_REVERTED_REASON
+		);
+	}
+
+	/**
+	 * Close a parent-closed conversion's open attempt record at `sequence`
+	 * (#2151 Step 6c2, section 2.2), the revert's twin: its withdrawal with
+	 * the reason "Asset conversion ended by a parent close", and no drop.
+	 * Refused unless a parent-closed release names the open record's
+	 * attempt.
+	 */
+	private closeParentClosedConversionAttempt(
+		channelId: string,
+		sequence: number
+	): void {
+		this.closeEndedConversionAttempt(
+			channelId,
+			sequence,
+			'Asset conversion attempt record is not the parent-closed one',
+			(c): boolean => !!c.parentClosed,
+			CONVERSION_PARENT_CLOSED_REASON
+		);
+	}
+
+	/** The open attempt record at `sequence` withdrawn with `reason`, when an ended release `ended` names its attempt; else `refused`. */
+	private closeEndedConversionAttempt(
+		channelId: string,
+		sequence: number,
+		refused: string,
+		ended: (c: IFinalConversionState) => boolean,
+		reason: string
+	): void {
 		this.requireConversionAttemptWriter();
-		const refused = 'Asset conversion attempt record is not the reverted one';
 		const journal = this.finalJournal();
 		const { events, head } = this.readConversionAttempts(journal, channelId);
 		const open = events.at(-1);
@@ -4563,14 +4736,14 @@ export class SqliteStorage implements IStorageBackend {
 			throw new Error(refused);
 		if (
 			!this.finalConversions(channelId).some(
-				(c): boolean => !!c.reverted && c.funding?.attempt === open.attempt
+				(c): boolean => ended(c) && c.funding?.attempt === open.attempt
 			)
 		)
 			throw new Error(refused);
 		this.appendConversionAttemptEvent(journal, channelId, head, {
 			kind: 'conversion-withdrawn',
 			attempt: open.attempt,
-			reason: CONVERSION_REVERTED_REASON
+			reason
 		});
 	}
 
@@ -4584,28 +4757,32 @@ export class SqliteStorage implements IStorageBackend {
 	private revertedConversions(channelId: string): IRevertedConversion[] {
 		return this.finalConversions(channelId, true).flatMap(
 			(c): IRevertedConversion[] => {
-				const f = c.funding;
-				if (!c.reverted || !f) return [];
+				const ended = endedConversion(c);
+				if (ended?.cause !== 'conflict') return [];
+				const { cause: _cause, ...reverted } = ended;
 				return [
 					{
-						digest: c.digest,
-						candidate: c.candidate.fundingTxid,
-						candidateIndex: c.candidate.outputIndex,
-						stateNumber: c.stateNumber,
-						attempt: f.attempt,
-						direction: c.candidate.type === 'asset' ? 'to-asset' : 'to-bitcoin',
-						conflict: {
-							txid: c.reverted.conflictTxid,
-							inputIndex: c.reverted.inputIndex,
-							height: c.reverted.height
-						},
-						localInput: f.localInputs.includes(c.reverted.inputIndex),
-						told: !!c.revertTold,
+						...reverted,
 						...(c.revertedConfirmed && {
 							residual: { ...c.revertedConfirmed }
 						})
 					}
 				];
+			}
+		);
+	}
+
+	/**
+	 * The channel's ended conversions (#2151 Step 6c2, section 2.4), read
+	 * tolerantly behind the row count: the reverted ones as
+	 * `revertedConversions` reads them, the parent-closed ones and the
+	 * stuck ones, each with its cause. What the host's told pass reads.
+	 */
+	private endedConversions(channelId: string): IEndedConversion[] {
+		return this.finalConversions(channelId, true).flatMap(
+			(c): IEndedConversion[] => {
+				const ended = endedConversion(c);
+				return ended ? [ended] : [];
 			}
 		);
 	}
@@ -4648,7 +4825,9 @@ export class SqliteStorage implements IStorageBackend {
 		digest: string
 	): boolean {
 		const found = this.conversionForWrite(channelId, digest);
-		if (!found.reverted) throw new Error('Conversion exits were not reverted');
+		// Since #2151 Step 6c2 (section 2.4) any ended conversion.
+		if (!found.reverted && !found.parentClosed && !found.stuck)
+			throw new Error('Conversion exits were not reverted');
 		if (found.revertTold) return false;
 		this.appendCheckedConversionEvent(channelId, {
 			kind: 'conversion-revert-told',
@@ -4669,6 +4848,8 @@ export class SqliteStorage implements IStorageBackend {
 		height: number
 	): boolean {
 		const found = this.conversionForWrite(channelId, digest);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		if (!found.reverted) throw new Error('Conversion exits were not reverted');
 		if (found.revertedConfirmed) return false;
 		this.appendCheckedConversionEvent(channelId, {
@@ -4678,6 +4859,117 @@ export class SqliteStorage implements IStorageBackend {
 			height
 		});
 		return true;
+	}
+
+	/**
+	 * A close of the released candidate's parent reached 6 blocks deep
+	 * (#2151 Step 6c2, section 2.2): `conversion-parent-closed`, read
+	 * strictly and refused for a reverted or adopted digest and for anything
+	 * the parser refuses (another close once one is on disk among them).
+	 * False, with nothing appended, for an identical repeat.
+	 */
+	private recordConversionParentClosed(
+		channelId: string,
+		digest: string,
+		close: { txid: string; height: number }
+	): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		if (this.conversionAdopted(channelId, found))
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.parentAdopted);
+		const known = found.parentClosed;
+		if (known?.closeTxid === close.txid && known.height === close.height)
+			return false;
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-parent-closed',
+			digest,
+			closeTxid: close.txid,
+			height: close.height
+		});
+		return true;
+	}
+
+	/**
+	 * After an adoption a reorganisation undid, a conflict 6 blocks deep on
+	 * one of the candidate's own inputs (#2151 Step 6c2, section 3.2):
+	 * `conversion-stuck`, refused for a digest no record adopts with
+	 * `reconcile` on disk and for anything the parser refuses. False, with
+	 * nothing appended, once a stuck row is on disk.
+	 */
+	private recordConversionStuck(
+		channelId: string,
+		digest: string,
+		conflict: IConversionConflict
+	): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (
+			!found.locks.some((l): boolean => l.kind === 'reconcile') ||
+			!this.conversionAdopted(channelId, found)
+		)
+			throw new Error(CONVERSION_STUCK_TEXTS.notStuck);
+		if (found.stuck) return false;
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-stuck',
+			digest,
+			conflictTxid: conflict.txid,
+			inputIndex: conflict.inputIndex,
+			height: conflict.height
+		});
+		return true;
+	}
+
+	/**
+	 * Our own commitment at `height` in the current type (#2151 Step 6c2,
+	 * v1.1 item 12), through `candidateOwnRevoked`: it answers its third
+	 * argument only when its read throws, so two answers that differ name
+	 * the unread case.
+	 */
+	private candidateOwnRevocation(
+		channelId: string,
+		height: bigint
+	): 'revoked' | 'unrevoked' | 'unread' {
+		const failClosed = this.candidateOwnRevoked(channelId, height, true);
+		const failOpen = this.candidateOwnRevoked(channelId, height, false);
+		if (failClosed !== failOpen) return 'unread';
+		return failClosed ? 'revoked' : 'unrevoked';
+	}
+
+	/**
+	 * An exit requested or a simple close started (#2151 Step 6c2, section 1
+	 * and v1.1 item 1): the revert writer's two checks, read directly, since
+	 * its first refusal can hide them. A read that throws answers true.
+	 */
+	private conversionExitOrClosing(channelId: string): boolean {
+		try {
+			const opening = this.finalOpeningRecord(channelId);
+			if (!opening) return true;
+			return (
+				this.finalExitRequested(channelId, opening.nonces) ||
+				this.finalSimpleCloseStarted(channelId)
+			);
+		} catch {
+			return true;
+		}
+	}
+
+	/**
+	 * The digest's cancel, verdict and adoption, read strictly once (#2151
+	 * Step 6c2, v1.1 items 3 and 6): a scope or record that does not read
+	 * throws, so the rebroadcast it gates sends nothing.
+	 */
+	private conversionRebroadcastState(
+		channelId: string,
+		digest: string
+	): { cancelled: boolean; conflict: boolean; adopted: boolean } {
+		const c = this.finalConversions(channelId).find(
+			(x): boolean => x.digest === digest
+		);
+		if (!c) throw new Error('Conversion exits were not retained');
+		return {
+			cancelled: !!c.cancelled,
+			conflict: !!c.conflict,
+			adopted: this.conversionAdopted(channelId, c)
+		};
 	}
 
 	/**
@@ -4711,7 +5003,9 @@ export class SqliteStorage implements IStorageBackend {
 				})
 			),
 			...(c.confirmed && { confirmed: { ...c.confirmed } }),
-			dropped: c.dropped || !!c.reverted,
+			// A parent-closed one reads as dropped too (#2151 Step 6c2,
+			// section 2.2).
+			dropped: c.dropped || !!c.reverted || !!c.parentClosed,
 			minimumDepth: c.candidate.minimumDepth,
 			adopted: this.conversionAdopted(channelId, c)
 		};
@@ -4720,14 +5014,20 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * The released, undropped conversions' attempt ids with whether a record
 	 * adopts each, confirmed or not (section 4.4), read strictly. A reverted
-	 * one is settled and holds no untold drop (#2151 Step 6a, section 2).
+	 * one is settled and holds no untold drop (#2151 Step 6a, section 2), and
+	 * so is a parent-closed one (#2151 Step 6c2, section 2.2).
 	 */
 	private releasedConversionAttempts(
 		channelId: string
 	): { attempt: string; adopted: boolean }[] {
 		return this.finalConversions(channelId)
 			.filter(
-				(c): boolean => c.released && !c.dropped && !!c.funding && !c.reverted
+				(c): boolean =>
+					c.released &&
+					!c.dropped &&
+					!!c.funding &&
+					!c.reverted &&
+					!c.parentClosed
 			)
 			.map((c): { attempt: string; adopted: boolean } => ({
 				attempt: c.funding!.attempt,
@@ -4835,8 +5135,19 @@ export class SqliteStorage implements IStorageBackend {
 			)
 		)
 			return true;
+		return !!this.reconciledState(channelId);
+	}
+
+	/**
+	 * The conversion the latest record adopts with `reconcile` on disk, read
+	 * strictly: the hold's (#2151 Step 5b, 6.4) and the stuck case's (#2151
+	 * Step 6c2, section 3.1). None with no record.
+	 */
+	private reconciledState(
+		channelId: string
+	): IFinalConversionState | undefined {
 		const record = this.channelTypeState(channelId)?.records.at(-1);
-		if (!record) return false;
+		if (!record) return undefined;
 		const funding = outpointOf(record.funding);
 		const c = this.finalConversions(channelId).find(
 			(x): boolean =>
@@ -4845,11 +5156,36 @@ export class SqliteStorage implements IStorageBackend {
 				x.candidate.fundingTxid === funding.txid &&
 				x.candidate.outputIndex === funding.outputIndex
 		);
-		return (
-			!!c &&
+		return c &&
 			c.locks.some((l): boolean => l.kind === 'reconcile') &&
 			this.conversionAdopted(channelId, c)
-		);
+			? c
+			: undefined;
+	}
+
+	/**
+	 * The reconciled conversion (#2151 Step 6c2, section 3.1), read
+	 * tolerantly behind the row count: its candidate, its release's funding
+	 * and its stuck row once on disk; none when the scope does not read.
+	 */
+	private reconciledConversion(
+		channelId: string
+	): IReconciledConversion | undefined {
+		try {
+			if (!this.finalBranchRows(channelId, 'conversion')) return undefined;
+			const c = this.reconciledState(channelId);
+			if (!c?.funding) return undefined;
+			return {
+				digest: c.digest,
+				candidate: c.candidate.fundingTxid,
+				candidateIndex: c.candidate.outputIndex,
+				stateNumber: c.stateNumber,
+				funding: copyJson(c.funding),
+				...(c.stuck && { stuck: { ...c.stuck } })
+			};
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
@@ -4872,6 +5208,8 @@ export class SqliteStorage implements IStorageBackend {
 				(x): boolean => x.digest === digest
 			);
 			if (c?.reverted) throw new Error(CONVERSION_REVERT_TEXTS.typeReverted);
+			// Nor one a parent close ended (#2151 Step 6c2, section 2.2).
+			if (c?.parentClosed) throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 			const f = c?.funding;
 			const opening = this.finalOpeningRecord(channelId);
 			const state = this.channelTypeState(channelId);
@@ -4963,7 +5301,8 @@ export class SqliteStorage implements IStorageBackend {
 			if (
 				error instanceof Error &&
 				(error.message === needs ||
-					error.message === CONVERSION_REVERT_TEXTS.typeReverted)
+					error.message === CONVERSION_REVERT_TEXTS.typeReverted ||
+					error.message === CONVERSION_PARENT_CLOSE_TEXTS.ended)
 			)
 				throw error;
 			throw new Error(needs);
@@ -5258,9 +5597,13 @@ export class SqliteStorage implements IStorageBackend {
 				// A reverted release's is closed with the revert's reason,
 				// and reported released all the same, so the transport tells
 				// no host either; a failure leaves it to the orphan guard
-				// (#2151 Step 6a, v1.1 item 1).
+				// (#2151 Step 6a, v1.1 item 1). A parent-closed release's is
+				// closed with its own reason, never RESTART (#2151 Step 6c2,
+				// section 2.2).
 				try {
 					if (own.reverted) this.closeRevertedConversionAttempt(id, sequence);
+					else if (own.parentClosed)
+						this.closeParentClosedConversionAttempt(id, sequence);
 					else if (this.conversionSettled(id, own))
 						this.closeAdoptedConversionAttempt(id, sequence);
 				} catch {
@@ -6380,18 +6723,27 @@ export class SqliteStorage implements IStorageBackend {
 	 * candidate's: offered, chosen only by name, its bytes stored once
 	 * chosen. The offer is never filtered for an asset round's revocation
 	 * check (v1.3 item 1): while it is offered, `revocation()` refuses
-	 * before N's secret leaves.
+	 * before N's secret leaves. Since #2151 Step 6c2 (section 3.3, Q8) our
+	 * parent commitment at N too, in the stuck state only: a stuck row is
+	 * on disk and no round in the new type passed N, so that commitment is
+	 * still unrevoked. A revocation read that throws withholds both.
 	 */
 	private releasedConversionExits(channelId: string): string[] {
 		const exits = this.pendingFinalConversions(channelId, true)
 			.filter((c) => c.released)
 			.map((c) => c.candidate.localCommitment);
-		for (const c of this.finalConversions(channelId, true))
+		for (const c of this.finalConversions(channelId, true)) {
 			if (
 				c.revertedConfirmed &&
 				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber), true)
 			)
 				exits.push(c.candidate.localCommitment);
+			if (
+				c.stuck &&
+				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber), true)
+			)
+				exits.push(c.parent.localCommitment);
+		}
 		return exits;
 	}
 
