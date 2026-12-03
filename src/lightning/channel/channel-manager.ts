@@ -2102,7 +2102,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * and broadcasts it again; the host is never asked twice for one
 	 * record. Without `feeratePerKw` the conversion feerate estimate is the
 	 * target. The target is capped at 250,000 sat/kw (1,000 sat/vB), whatever
-	 * its source. A refusal throws its text (`ASSET_CONVERSION_CANCEL_TEXTS`).
+	 * its source; the fee floor (the candidate's whole fee plus 1 sat per
+	 * vbyte) is not, so the host may pay more than the cap. A refusal throws
+	 * its text (`ASSET_CONVERSION_CANCEL_TEXTS`).
 	 */
 	async cancelConversion(
 		channelId: Buffer,

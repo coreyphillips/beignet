@@ -291,9 +291,13 @@ const UNREADABLE_STEM = 'Asset conversion records cannot be read';
  * The cancel's target feerate cap, 250,000 sat/kw (1,000 sat/vB), the
  * owner's 6c decision: whatever the target's source, an operator's rate
  * or the timeout's estimate, so a typo cannot make the host pay a fee it
- * can never sign again. A candidate's feerate is at most
- * MAX_SPLICE_FEERATE_PERKW (100,000 sat/kw, its terms' bound), so a cancel
- * at the cap still outbids every candidate.
+ * can never sign again. It bounds the target only, the rate the host is
+ * asked for. The fee floor (the candidate's whole fee plus 1 sat per vbyte
+ * of the cancel's own size) is not capped and still applies above it, so
+ * a cancel always outbids the candidate's own fee and rate, and against a
+ * large candidate the host may have to pay more than the cap: the terms'
+ * MAX_SPLICE_FEERATE_PERKW (100,000 sat/kw) bounds the candidate's fee
+ * from below only, and outbidding needs its whole fee.
  */
 const MAX_CANCEL_FEERATE_PER_KW = 250_000;
 /** Why the host's cancel is invalid (section 3 step 4, v1.1 items 8 and 20). */
@@ -2066,7 +2070,8 @@ export class AssetConversionTransport {
 			return refuse(C.noFeerate);
 		const { e, f } = checked;
 		// Capped before the host is asked and before the fee checks, so the
-		// host's target and the floor agree.
+		// host's target and the floor's rate term agree; the floor's
+		// candidate term is not capped.
 		const target = Math.min(Math.ceil(feerate), MAX_CANCEL_FEERATE_PER_KW);
 		let ctx: IAssetConversionCancel;
 		try {

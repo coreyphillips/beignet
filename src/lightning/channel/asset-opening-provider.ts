@@ -479,7 +479,8 @@ export interface IAssetConversionHost {
 	 * On a reserved input the engine accepts a key-path spend with
 	 * SIGHASH_DEFAULT or SIGHASH_ALL (P2TR), SIGHASH_ALL (P2WPKH) or the
 	 * bare 2-of-2; a script path is refused. The cancel must be final at the
-	 * node's own height: version 2 or 3, a locktime of 0 or at most the
+	 * node's own height: version 1 or 2 (version 3 brings TRUC's limits,
+	 * which the engine does not check), a locktime of 0 or at most the
 	 * node's tip (not one block ahead of it), and no BIP 68 lock on any
 	 * input.
 	 *
