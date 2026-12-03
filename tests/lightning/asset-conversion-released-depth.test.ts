@@ -57,6 +57,7 @@ import {
 	watchCandidateOutput,
 	type IExitPair
 } from './helpers/conversion-two-exits';
+import { revertRefusalOf } from './helpers/conversion-conflict';
 
 const SPLICE_PLAN = {
 	localDelta: '-10000',
@@ -315,10 +316,15 @@ describe('Asset conversion released depth (#2151 Step 4c2, 11.5)', function () {
 		});
 
 	describe('D3c. the reorg residual (4.4b, V2-N4)', () => {
+		// Since #2151 Step 6c2 (v1.1 item 2, v1.4 item 10) the candidate's
+		// report at a height clears a confirmed close of the parent too: a
+		// reorganisation put the candidate where the close was. The listing
+		// is the parent's again and the revert refusal is no longer the
+		// close's.
 		for (const pair of THREE_PAIRS)
 			it(`D3c (${pair.label}${
 				pair.kind === 'plain' ? ', pin' : ''
-			}). a confirmed parent close, then a candidate report at a height: the close stays`, async () => {
+			}). a confirmed parent close, then a candidate report at a height: the close is cleared`, async () => {
 				const x = await releasedPair(s, pair.kind, pair.options);
 				for (const i of [x.G, x.K]) {
 					const peer = bitcoin.Transaction.fromBuffer(
@@ -326,10 +332,23 @@ describe('Asset conversion released depth (#2151 Step 4c2, 11.5)', function () {
 					);
 					dropParent(x, i);
 					spent(x, i, peer, PAIR_HEIGHT + 1, parentOutpoint(x));
+					expect(
+						closeOf(x.p.managers[i], x.p.id)?.txid,
+						'fixture: close ' + i
+					).to.equal(peer.getId());
 					report(x, i, x.cand, PAIR_HEIGHT + 1);
-					expect(closeOf(x.p.managers[i], x.p.id)?.txid, 'close ' + i).to.equal(
-						peer.getId()
+					expect(closeOf(x.p.managers[i], x.p.id), 'close ' + i).to.equal(
+						undefined
 					);
+					expect(listedState(x, i), 'listing ' + i).to.equal(
+						pair.kind === 'plain'
+							? ChannelState.NORMAL
+							: ChannelState.CHANNEL_READY
+					);
+					expect(
+						revertRefusalOf(x.p.managers[i], x.p.id),
+						'revert refusal ' + i
+					).to.not.equal('Asset conversion cannot revert a closed channel');
 				}
 			});
 
