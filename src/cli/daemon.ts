@@ -2157,7 +2157,7 @@ async function bootDaemon(
 		// the id and the rate (INVALID_PARAMS) and the channel
 		// (CHANNEL_NOT_FOUND); the engine's refusals are
 		// CONVERSION_CANCEL_REFUSED. A repeat answers the recorded cancel.
-		'POST /channel/conversion-cancel': async (body) => {
+		'POST /channel/conversion-cancel': async (body): Promise<unknown> => {
 			const { channelId, satsPerVbyte } = body as {
 				channelId?: string;
 				satsPerVbyte?: unknown;
