@@ -5,8 +5,9 @@
  * stops it. The absent report is driven by hand as the watcher's
  * conversion case gives it (P7): the manager's block, then
  * `observeConversionFunding` with no height and the watcher's tip, then the
- * funding report with none. R2, R4, R4b, R5, R6, R6b, R6c and R7 here;
- * the rest of R in asset-conversion-stuck-2 and -3. Each case runs on both
+ * funding report with none. R2, R4, R4b, R5, R6, R6b, R6c and R7 here,
+ * with the code worker's survivor pins R5b, R6d and R6e; the rest of R in
+ * asset-conversion-stuck-2 and -3. Each case runs on both
  * pairs: the plain parent (a conversion to an asset) and the asset parent
  * (to bitcoin).
  */
@@ -158,6 +159,32 @@ describe('Asset conversion stuck 1 (#2151 Step 6c2, R: a dropped candidate and i
 				expect(sendsSince(x, x.cand, mark)[x.K], 'the peer sends').to.equal(1);
 			});
 
+			it("R5b. a verdict held in memory only, its row unwritten (the verdict writer failing), stops the side's sends; the peer sends (section 1, guard 5; the survivor pin of r-verdict-mem)", async () => {
+				const x = await cancelPair(s, kind);
+				await controlBoth(x, T, 'control');
+				x.p.link.drop((m): boolean => m.name === 'custom:64');
+				sinon
+					.stub(
+						x.p.stores[x.G] as unknown as Record<string, () => unknown>,
+						'recordConversionConflict'
+					)
+					.throws(new Error('disk I/O error'));
+				const index = factsOf(x, x.G).localInputs[0];
+				verdictOn(x, x.G, 'cd'.repeat(32), index, CONFLICT_HEIGHT);
+				await settleLong(x.p);
+				expect(
+					x.p.stores[x.G].releasedFinalConversions(x.p.id),
+					'fixture: still released'
+				).to.have.length(1);
+				const mark = markOf(x, x.cand);
+				await absentBoth(x, T + 1);
+				expect(
+					sendsSince(x, x.cand, mark)[x.G],
+					'in memory only: nothing'
+				).to.equal(0);
+				expect(sendsSince(x, x.cand, mark)[x.K], 'the peer sends').to.equal(1);
+			});
+
 			it("R6. an exit requested on the parent's branch, and on the candidate's while it was seen at a height, stops the sends (section 1, guard 7a, v1.1 item 1)", async () => {
 				const x = await cancelPair(s, kind);
 				await controlBoth(x, T, 'control');
@@ -202,6 +229,42 @@ describe('Asset conversion stuck 1 (#2151 Step 6c2, R: a dropped candidate and i
 					sendsSince(x, x.cand, mark),
 					'nothing on either side'
 				).to.deep.equal([0, 0]);
+			});
+
+			it("R6d. a simple close started with our local on disk stops the side's sends, though the revert refusal reads lock; the peer sends (v1.1 item 1, guard 7a's close half; the survivor pin of ss-exit-closing)", async () => {
+				const x = await cancelPair(s, kind);
+				await controlBoth(x, T, 'control');
+				writeLocalLockRow(x, x.G);
+				sinon
+					.stub(
+						x.p.stores[x.G] as unknown as Record<string, () => unknown>,
+						'finalSimpleCloseStarted'
+					)
+					.returns(true);
+				const mark = markOf(x, x.cand);
+				await absentBoth(x, T + 1);
+				expect(sendsSince(x, x.cand, mark)[x.G], 'the giver: nothing').to.equal(
+					0
+				);
+				expect(sendsSince(x, x.cand, mark)[x.K], 'the peer sends').to.equal(1);
+			});
+
+			it("R6e. with our local on disk, an exit read that throws stops the side's sends: guard 7a fails closed though the revert refusal reads lock; the peer sends (v1.1 item 1; the survivor pin of ss-exit-catch)", async () => {
+				const x = await cancelPair(s, kind);
+				await controlBoth(x, T, 'control');
+				writeLocalLockRow(x, x.G);
+				sinon
+					.stub(
+						x.p.stores[x.G] as unknown as Record<string, () => unknown>,
+						'finalExitRequested'
+					)
+					.throws(new Error('disk I/O error'));
+				const mark = markOf(x, x.cand);
+				await absentBoth(x, T + 1);
+				expect(sendsSince(x, x.cand, mark)[x.G], 'the giver: nothing').to.equal(
+					0
+				);
+				expect(sendsSince(x, x.cand, mark)[x.K], 'the peer sends').to.equal(1);
 			});
 
 			it("R6c. a revert refusal of another kind (the hook's check throwing) stops the sends; the peer sends (section 1, guard 7b)", async () => {
