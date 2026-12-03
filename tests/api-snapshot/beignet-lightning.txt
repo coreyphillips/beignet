@@ -2127,6 +2127,7 @@ property channel.IAssetConversionPlan.digest: Buffer
 method channel.IAssetConversionPlan.finalize(consents: channel.AssetOpenPair<Buffer>, authorizations: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetConversionFunding>
 interface channel.IAssetConversionRevert
 property channel.IAssetConversionRevert.attempt: Buffer
+property channel.IAssetConversionRevert.cause: 'conflict' | 'parent-close' | 'stuck'
 property channel.IAssetConversionRevert.channelId: string
 property channel.IAssetConversionRevert.conflictHeight: number
 property channel.IAssetConversionRevert.conflictTxid: string
