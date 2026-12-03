@@ -700,6 +700,46 @@ describe('Asset conversion cancel 3 (#2151 Step 6c1, H: the host answers)', func
 				}
 			});
 
+			it("H10d. a cancel that joined one in flight, when the conversion reverted and a later one was released meanwhile: refused noReleased at its first check, and no host asked for the later one (the diff review's MUST-1, mutant m1-first-bind)", async () => {
+				const x = await cancelPair(s, kind);
+				const gate = held<void>();
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): Promise<IConversionCancelSigned> =>
+						gate.promise.then(
+							(): IConversionCancelSigned => stubSignCancel(ctx)
+						)
+				);
+				const first = cancelOn(x, x.G);
+				expect(
+					await until(x, (): boolean => cancelCallsOf(x, x.G).length === 1),
+					'the first is at the host'
+				).to.equal(true);
+				// With a rate, so no estimate's re-check: only the first check reads
+				// the digest before the host.
+				const second = cancelOn(x, x.G, { feeratePerKw: 1000 });
+				try {
+					await revertBoth(x);
+					const later = await startAgain(x.p, 'cancel-3-h10d-' + kind);
+					for (const i of [x.G, x.K])
+						expect(
+							later.kinds[i],
+							'side ' + i + ' releases the later conversion'
+						).to.include('conversion-released');
+					gate.resolve();
+					expect(await first, 'the first, at step 5').to.deep.equal({
+						error: CANCEL_TEXTS.noReleased
+					});
+					expect(await second, 'the second, at its first check').to.deep.equal({
+						error: CANCEL_TEXTS.noReleased
+					});
+					expect(cancelCallsOf(x, x.G), 'one host call').to.have.length(1);
+				} finally {
+					STUB_COIN.salt = '';
+				}
+			});
+
 			// The 6c1 code worker's pins of the mutation check's survivors.
 
 			it('H1c. an answer whose transaction is not a Transaction, or with no prevouts, is refused for its prevouts (mutants h-decode and h1-shape)', async () => {

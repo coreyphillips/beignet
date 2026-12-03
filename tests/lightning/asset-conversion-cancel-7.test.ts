@@ -832,6 +832,29 @@ describe("Asset conversion cancel 7 (#2151 Step 6c1, T: the giver's timeout)", f
 				}
 			});
 
+			it('T1d. a found candidate whose funded row fails to write is not cancelled: the lookup ends at the found path (section 7, mutant t1-found-return)', async () => {
+				const x = await unfunded(s, kind);
+				const port = cancelPortOf(x, x.G);
+				port.findAnswer = async (): Promise<Buffer> =>
+					candidateTx(x).toBuffer();
+				sinon
+					.stub(x.p.stores[x.G], 'recordFinalConversionFunded')
+					.throws(new Error('disk I/O error'));
+				open(x);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'looked up'
+				).to.equal(true);
+				await sleep(50);
+				await settleLong(x.p);
+				expect(cancelCallsOf(x, x.G), 'no cancel asked').to.deep.equal([]);
+				expect(cancelRows(x, x.G), 'no row').to.deep.equal([]);
+				expect(
+					countOf(x, x.G, 'disk I/O error'),
+					"the write's failure, reported"
+				).to.equal(1);
+			});
+
 			it("T10e. a lookup whose find is out while the conversion reverts and a later one is released cancels nothing: no host asked and no row for the later conversion (the diff review's MUST-1 and P1)", async () => {
 				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
 				const port = cancelPortOf(x, x.G);

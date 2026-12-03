@@ -198,6 +198,18 @@ describe('Asset conversion cancel 2 (#2151 Step 6c1, C and X1: the refusals and 
 				);
 			});
 
+			it('C3c. a read of the latest conversion that throws answers noReleased, never the raw error (section 3 check 3, mutant s1-catch)', async () => {
+				const x = await cancelPair(s, kind);
+				await revertBoth(x);
+				sinon
+					.stub(
+						x.p.stores[x.G] as unknown as Record<string, () => unknown>,
+						'latestConversionReverted'
+					)
+					.throws(new Error('disk I/O error'));
+				await refused(x, x.G, CANCEL_TEXTS.noReleased, 'a read that throws');
+			});
+
 			it("C4b. a read of the conversion's exits that fails, or finds none, refuses unreadable before the host is asked, never a guessed direction (section 1, the diff review's NOTE-5)", async () => {
 				const x = await cancelPair(s, kind);
 				const exits = sinon
