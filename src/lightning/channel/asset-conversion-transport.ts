@@ -1930,16 +1930,29 @@ export class AssetConversionTransport {
 	 * One cancel per digest at a time (v1.1 item 7, v1.2 item 2): a caller
 	 * that finds one in flight awaits it, and takes its result only when it
 	 * recorded the row. Otherwise it runs its own steps with its own cause,
-	 * so an operator never receives a timeout's own refusal.
+	 * so an operator never receives a timeout's own refusal. Each cancel is
+	 * bound to one digest, the timeout's to the entry it looked up for and
+	 * the operator's to the one released when it asked, so a conversion
+	 * released during one of its awaits is never cancelled by it.
 	 */
 	private async cancelOutcome(
 		id: string,
 		feeratePerKw: number | undefined,
-		cause: 'operator' | 'timeout'
+		cause: 'operator' | 'timeout',
+		digest = this.releasedDigest(id)
 	): Promise<CancelOutcome> {
+		// No released entry, or one whose scope did not read: the checks
+		// answer its refusal.
+		if (digest === undefined) {
+			const checked = this.cancelChecks(id);
+			return {
+				ok: false,
+				error: 'refusal' in checked ? checked.refusal : C.noReleased
+			};
+		}
+		const key = id + ':' + digest;
 		for (;;) {
-			const key = this.cancelKey(id);
-			const flight = key === undefined ? undefined : this.cancelling.get(key);
+			const flight = this.cancelling.get(key);
 			if (!flight) break;
 			const settled = await flight;
 			if (settled.ok && settled.recorded)
@@ -1949,24 +1962,20 @@ export class AssetConversionTransport {
 					recorded: false
 				};
 		}
-		const key = this.cancelKey(id);
-		const run = this.cancelSteps(id, feeratePerKw, cause).catch(
+		const run = this.cancelSteps(id, feeratePerKw, cause, digest).catch(
 			(error: unknown): CancelOutcome => ({ ok: false, error: message(error) })
 		);
-		if (key !== undefined) {
-			this.cancelling.set(key, run);
-			void run.then((): void => {
-				if (this.cancelling.get(key) === run) this.cancelling.delete(key);
-			});
-		}
+		this.cancelling.set(key, run);
+		void run.then((): void => {
+			if (this.cancelling.get(key) === run) this.cancelling.delete(key);
+		});
 		return run;
 	}
 
-	/** The in-flight key: the channel and its released digest. Never throws. */
-	private cancelKey(id: string): string | undefined {
+	/** The channel's released digest, or undefined. Never throws. */
+	private releasedDigest(id: string): string | undefined {
 		try {
-			const digest = this.releasedFor(id)?.digest;
-			return digest ? id + ':' + digest : undefined;
+			return this.releasedFor(id)?.digest || undefined;
 		} catch {
 			return undefined;
 		}
@@ -2014,12 +2023,15 @@ export class AssetConversionTransport {
 	private async cancelSteps(
 		id: string,
 		feeratePerKw: number | undefined,
-		cause: 'operator' | 'timeout'
+		cause: 'operator' | 'timeout',
+		digest: string
 	): Promise<CancelOutcome> {
 		const refuse = (error: string): CancelOutcome => ({ ok: false, error });
 		const timeout = cause === 'timeout';
 		let checked = this.cancelChecks(id);
 		if ('refusal' in checked) return refuse(checked.refusal);
+		// Another conversion released since: not this cancel's to cancel.
+		if (checked.e.digest !== digest) return refuse(C.noReleased);
 		if ('recorded' in checked)
 			return this.repeat(id, checked.e, checked.recorded);
 		// A funded candidate is on its way: the timeout never cancels it
@@ -2031,9 +2043,11 @@ export class AssetConversionTransport {
 		// here.
 		if (feerate === undefined) {
 			feerate = await this.feerateEstimate();
-			// The checks again after the await (v1.1 item 18).
+			// The checks again after the await (v1.1 item 18), on the same
+			// digest.
 			checked = this.cancelChecks(id);
 			if ('refusal' in checked) return refuse(checked.refusal);
+			if (checked.e.digest !== digest) return refuse(C.noReleased);
 			if ('recorded' in checked)
 				return this.repeat(id, checked.e, checked.recorded);
 		}
@@ -2068,9 +2082,9 @@ export class AssetConversionTransport {
 		// (v1.2 item 4). A cancel recorded meanwhile is the answer.
 		checked = this.cancelChecks(id);
 		if ('refusal' in checked) return refuse(checked.refusal);
+		if (checked.e.digest !== digest) return refuse(C.noReleased);
 		if ('recorded' in checked)
 			return this.repeat(id, checked.e, checked.recorded);
-		if (checked.e.digest !== e.digest) return refuse(C.noReleased);
 		if (timeout && checked.e.funded) return refuse(TIMEOUT_FUNDED);
 		try {
 			this.checkAddedUnheld(f, tx);
@@ -2487,10 +2501,17 @@ export class AssetConversionTransport {
 			}
 			e.lookupReported = false;
 			if (raw) {
-				this.foundCandidate(id, e, f, raw);
+				// Only for the entry looked up, which a revert or an adoption
+				// may have ended while the find was out. Not timeoutLive: our
+				// own cancel recorded meanwhile still records funded.
+				if (this.released.get(id) === e) this.foundCandidate(id, e, f, raw);
 				return;
 			}
-			const out = await this.cancelOutcome(id, feerate, 'timeout');
+			// The find was an await: the loop's conditions again, and the
+			// cancel bound to the digest looked up for, so a conversion
+			// released meanwhile is never cancelled by this lookup.
+			if (!this.timeoutLive(id, e)) return;
+			const out = await this.cancelOutcome(id, feerate, 'timeout', e.digest);
 			// Logged, not reported: the next block checks again.
 			if (!out.ok)
 				chain.log?.('conversion_cancel_refused', {
