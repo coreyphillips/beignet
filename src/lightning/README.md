@@ -1347,6 +1347,8 @@ node.handleFundingSpent(channelId, Transaction.fromHex(rawHex), blockHeight, des
 node.handleNewBlock(blockHeight);
 ```
 
+A spend reported through `handleFundingSpent` should come from a read made after the latest `handleNewBlock`, since it counts at that tip (a parent close of a released conversion ends it 6 deep).
+
 ### Watchtowers
 
 Ship an encrypted justice kit to remote altruist towers at every revocation, so a breach is punished even while this node is offline. Towers speak LND's `wtwire` protocol; sessions are `reward = 0`. Legacy and anchor channels only (taproot is not backed up yet), client side only.
