@@ -72,6 +72,7 @@ import { MessageType as M } from '../message/types';
 import {
 	finalBranchReaders,
 	type IAssetConversionParent,
+	type IEndedConversion,
 	type IFinalBranchReaders
 } from '../storage/final-branch-readers';
 import {
@@ -806,6 +807,19 @@ export interface IAssetConversionDeps {
 
 const message = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
+/**
+ * The end that settles a release's attempt record (#2151 Steps 6a and
+ * 6c2): a revert or a parent close. A stuck conversion was adopted first,
+ * so its record is the adoption's.
+ */
+const settledEnd = (
+	ended: readonly IEndedConversion[],
+	attempt: string
+): 'conflict' | 'parent-close' | undefined => {
+	for (const r of ended)
+		if (r.attempt === attempt && r.cause !== 'stuck') return r.cause;
+	return undefined;
+};
 const roleOf = (opener: boolean): 'opener' | 'acceptor' =>
 	opener ? 'opener' : 'acceptor';
 const unref = (timer: ReturnType<typeof setTimeout>): void => {
@@ -1094,7 +1108,9 @@ export class AssetConversionTransport {
 	 * orphan met. Reports and host calls run in one microtask, outside any
 	 * update path. True once nothing is open at `count`. Since #2151 Step 6a
 	 * (v1.1 item 1) a reverted release's record is closed with the revert's
-	 * reason instead, and its host never hears `abandonConversion`.
+	 * reason instead, and its host never hears `abandonConversion`; since
+	 * #2151 Step 6c2 (section 2.2) a parent-closed release's the same way,
+	 * with its own reason.
 	 */
 	private orphan(id: string, count: number): boolean {
 		const known = this.unwithdrawn.get(id);
@@ -1109,7 +1125,7 @@ export class AssetConversionTransport {
 		let record: IConversionAttemptFields | undefined;
 		let failure: string | undefined;
 		let withdrawn = false;
-		let reverted = false;
+		let ended = false;
 		try {
 			const records = this.records!;
 			if (attempt === undefined || tell) {
@@ -1123,13 +1139,18 @@ export class AssetConversionTransport {
 			}
 			// A reverted release is settled (#2151 Step 6a, v1.1 item 1): the
 			// row is on disk and its record's close is not, as after a crash
-			// between the two or a failed close.
-			reverted =
-				attempt !== undefined &&
-				records
-					.revertedConversions(id)
-					.some((r): boolean => r.attempt === attempt);
-			if (reverted) records.closeRevertedConversionAttempt(id, count);
+			// between the two or a failed close. So is a parent-closed one,
+			// closed with its own reason (#2151 Step 6c2, section 2.2). A
+			// stuck one was adopted, and its record closed as such.
+			const end =
+				attempt !== undefined
+					? settledEnd(records.endedConversions(id), attempt)
+					: undefined;
+			ended = end !== undefined;
+			if (end === 'parent-close')
+				records.closeParentClosedConversionAttempt(id, count);
+			else if (end === 'conflict')
+				records.closeRevertedConversionAttempt(id, count);
 			// No open record: the read pulled in its withdrawal from the device.
 			else if (attempt !== undefined)
 				records.withdrawConversionAttempt(id, count, attempt, reason);
@@ -1153,10 +1174,10 @@ export class AssetConversionTransport {
 			this.toldDrops(id, attempt);
 		const listing = unswept?.error;
 		if (unswept) unswept.error = undefined;
-		// A reverted release's host hears nothing here: it is told of the
-		// revert instead (section 4).
-		const host = tell && record && !reverted ? this.host : undefined;
-		if (host || reverted) this.untold.set(id, undefined);
+		// An ended release's host hears nothing here: it is told of the
+		// revert or the parent close instead (section 4).
+		const host = tell && record && !ended ? this.host : undefined;
+		if (host || ended) this.untold.set(id, undefined);
 		if (listing === undefined && failure === undefined && !host)
 			return withdrawn;
 		queueMicrotask(() => {
@@ -1307,7 +1328,8 @@ export class AssetConversionTransport {
 	 * A swept channel with a released candidate: its entry, read strictly,
 	 * or its first use (8.3, 8.4). A swept record of a reverted release is
 	 * settled (#2151 Step 6a, v1.1 item 1): the sweep closed it, or left it
-	 * to the orphan guard, so it has no entry and no first use.
+	 * to the orphan guard, so it has no entry and no first use; so is one of
+	 * a parent-closed release (#2151 Step 6c2, section 2.2).
 	 */
 	private restoreSwept(s: ISweptConversionAttempt): void {
 		const storage = this.deps.storage!;
@@ -1319,9 +1341,8 @@ export class AssetConversionTransport {
 			if (
 				!found &&
 				attempt !== undefined &&
-				this.records
-					?.revertedConversions(s.channelId)
-					.some((r): boolean => r.attempt === attempt)
+				this.records &&
+				settledEnd(this.records.endedConversions(s.channelId), attempt)
 			)
 				return;
 			if (!found || peer === undefined) throw new Error(NOT_RELEASED);
@@ -1862,6 +1883,26 @@ export class AssetConversionTransport {
 		this.reconnects.delete(id);
 		// Every path to a revert runs here, the exchange's and 6a's hook
 		// reached by cast alike (#2151 Step 6b, v1.1 item 2).
+		this.dropConflict(id, e);
+	}
+
+	/**
+	 * A close of the parent ended the channel's released conversion (#2151
+	 * Step 6c2, section 2.3 step 4), the twin of `revert`, called only once
+	 * the row is on disk: the giver's reply timer is cleared, what the
+	 * entry parked is dropped, the entry and its reconnect entry go, and
+	 * with them the input watches and the conflict exchange. The cancel's
+	 * rebroadcast, the timeout's lookup and the candidate's rebroadcast end
+	 * with the entry.
+	 */
+	parentClosed(id: string): void {
+		const e = this.released.get(id);
+		if (!e) return;
+		if (e.timer) clearTimeout(e.timer);
+		e.timer = undefined;
+		e.parked = undefined;
+		this.released.delete(id);
+		this.reconnects.delete(id);
 		this.dropConflict(id, e);
 	}
 
