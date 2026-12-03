@@ -57,6 +57,11 @@ import {
 
 const R = CANCEL_REASONS;
 const INVALID = CANCEL_TEXTS.invalid;
+/** A P2TR script no stub coin pays, for a claimed prevout that differs. */
+const OTHER_SCRIPT = Buffer.from('5120' + '11'.repeat(32), 'hex');
+/** The strict reservation read's own text (FCE's walletHeld). */
+const WALLET_HELD =
+	'Asset conversion records cannot be read; wallet funding is held';
 
 /** A host answer built from the engine's context, the pair and side i's port. */
 type Variant = (
@@ -245,6 +250,46 @@ describe('Asset conversion cancel 3 (#2151 Step 6c1, H: the host answers)', func
 						},
 						INVALID + R.prevouts
 					],
+					// The 6c1 code worker's pins of the mutation check's survivors.
+					[
+						'H1d. one value more than the inputs (mutant h1-values)',
+						(ctx): IConversionCancelSigned => {
+							const c = valid(ctx, x, cancelPortOf(x, G));
+							c.prevouts.values.push(c.prevouts.values[0]);
+							return c;
+						},
+						INVALID + R.prevouts
+					],
+					[
+						'H1e. a value that is not an integer (mutant h1-convert)',
+						(ctx): IConversionCancelSigned => {
+							const c = valid(ctx, x, cancelPortOf(x, G));
+							(c.prevouts.values as unknown[])[0] = 1.5;
+							return c;
+						},
+						INVALID + R.prevouts
+					],
+					[
+						"H1b2. a reserved input's claimed script differs from the release's (H1b's script variant, mutant h1b-script)",
+						(ctx): IConversionCancelSigned => {
+							const ins = contextInputs(ctx);
+							ins[0] = { ...ins[0], script: OTHER_SCRIPT };
+							return cancelFor(ctx, ins);
+						},
+						INVALID + R.prevouts
+					],
+					[
+						"H14d. a host input's claimed script differs from its fetched prevout (H14's script variant, mutant h14-script)",
+						(ctx, _x, port): IConversionCancelSigned => {
+							const coin = hostCoin('h14d ' + kind, 50_000n);
+							port.offer(coin);
+							return cancelFor(ctx, [
+								...contextInputs(ctx),
+								{ ...coinInput(coin), script: OTHER_SCRIPT }
+							]);
+						},
+						INVALID + R.prevouts
+					],
 					[
 						'H17. a reserved input spent twice',
 						(ctx): IConversionCancelSigned => {
@@ -307,7 +352,11 @@ describe('Asset conversion cancel 3 (#2151 Step 6c1, H: the host answers)', func
 				'H17. a reserved input spent twice',
 				'H17b. an output of the candidate spent',
 				'H18. a locktime past the tip',
-				'H18b. a BIP 68 lock of one block on version 2'
+				'H18b. a BIP 68 lock of one block on version 2',
+				'H1d. one value more than the inputs (mutant h1-values)',
+				'H1e. a value that is not an integer (mutant h1-convert)',
+				"H1b2. a reserved input's claimed script differs from the release's (H1b's script variant, mutant h1b-script)",
+				"H14d. a host input's claimed script differs from its fetched prevout (H14's script variant, mutant h14-script)"
 			];
 			for (const name of NAMES)
 				it(
@@ -319,6 +368,13 @@ describe('Asset conversion cancel 3 (#2151 Step 6c1, H: the host answers)', func
 						expect(found, 'fixture: the variant').to.not.equal(undefined);
 						const [what, variant, text] = found!;
 						await refusedWith(x, x.G, variant, text, what);
+						// The 6c1 code worker's pin of h13-step4: step 4's check
+						// refuses before any fetch (step 5's would refuse too).
+						if (name.startsWith('H13.'))
+							expect(
+								cancelPortOf(x, x.G).fetches,
+								'H13: the held coin is never fetched'
+							).to.not.include(hostCoin('h13 ' + kind, 50_000n).getId());
 					}
 				);
 
@@ -606,6 +662,211 @@ describe('Asset conversion cancel 3 (#2151 Step 6c1, H: the host answers)', func
 				} finally {
 					STUB_COIN.salt = '';
 				}
+			});
+
+			// The 6c1 code worker's pins of the mutation check's survivors.
+
+			it('H1c. an answer whose transaction is not a Transaction, or with no prevouts, is refused for its prevouts (mutants h-decode and h1-shape)', async () => {
+				// A fresh pair: H0 records a cancel on the shared one.
+				const x = await cancelPair(s, kind);
+				await refusedWith(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						({
+							transaction: {},
+							prevouts: valid(ctx, x, cancelPortOf(x, x.G)).prevouts
+						}) as unknown as IConversionCancelSigned,
+					INVALID + R.prevouts,
+					'not a Transaction'
+				);
+				await refusedWith(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						({
+							transaction: valid(ctx, x, cancelPortOf(x, x.G)).transaction
+						}) as unknown as IConversionCancelSigned,
+					INVALID + R.prevouts,
+					'no prevouts'
+				);
+			});
+
+			it('H14c2. a fetch that answers bytes that are not a transaction is refused for its prevouts (mutant h14-decode)', async () => {
+				// A fresh pair: H0 records a cancel on the shared one.
+				const x = await cancelPair(s, kind);
+				const port = cancelPortOf(x, x.G);
+				port.fetchAnswer = async (): Promise<Buffer | null> =>
+					Buffer.from('0102', 'hex');
+				try {
+					await refusedWith(
+						x,
+						x.G,
+						(ctx): IConversionCancelSigned =>
+							cancelFor(ctx, [
+								...contextInputs(ctx),
+								coinInput(hostCoin('h14c2 ' + kind, 50_000n))
+							]),
+						INVALID + R.prevouts,
+						'not a transaction'
+					);
+				} finally {
+					port.fetchAnswer = undefined;
+				}
+			});
+
+			it('H13c. a reservation read that throws: its own walletHeld text alone, any other error after the unreadable prefix (v1.2 item 4, mutants h-invalid-other, h13-unreadable and h13-stem)', async () => {
+				// A fresh pair: H0 records a cancel on the shared one.
+				const x = await cancelPair(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const coin = hostCoin('h13c ' + kind, 50_000n);
+				port.offer(coin);
+				const store = x.p.stores[x.G];
+				const read = sinon
+					.stub(store, 'loadFinalSpliceWalletOutpoints')
+					.throws(new Error(WALLET_HELD));
+				const added: Variant = (ctx): IConversionCancelSigned =>
+					cancelFor(ctx, [...contextInputs(ctx), coinInput(coin)]);
+				await refusedWith(x, x.G, added, WALLET_HELD, 'walletHeld');
+				read.throws(new Error('disk I/O error'));
+				await refusedWith(
+					x,
+					x.G,
+					added,
+					CANCEL_TEXTS.unreadable + 'disk I/O error',
+					'another error'
+				);
+			});
+
+			it('H5b. with a target of 5000 sat/kw, a fee at the relay floor but under the target is refused at the target (mutant h5-target)', async () => {
+				// A fresh pair: H0 records a cancel on the shared one.
+				const x = await cancelPair(s, kind);
+				let answer: IConversionCancelSigned | undefined;
+				hostAnswers(x, x.G, (ctx): IConversionCancelSigned => {
+					answer = cancelFor(ctx, contextInputs(ctx), {
+						fee: (t): bigint =>
+							BigInt(ctx.candidateFeeSats) + BigInt(t.virtualSize())
+					});
+					return answer;
+				});
+				const out = await cancelOn(x, x.G, { feeratePerKw: 5000 });
+				const ctx = cancelCallsOf(x, x.G).at(-1)!;
+				const t = answer!.transaction;
+				expect(
+					Math.ceil((5000 * t.weight()) / 1000),
+					'fixture: the target is above the relay floor'
+				).to.be.above(Number(ctx.candidateFeeSats) + t.virtualSize());
+				expect(out).to.deep.equal({
+					error: INVALID + R.feeBelow(floorOf(ctx, t))
+				});
+				expect(cancelRows(x, x.G), 'no row').to.deep.equal([]);
+			});
+
+			it('H11b. two operator cancels in one turn after the row: both answer it repeated and each broadcasts it (v1.2 item 2, mutant join-recorded)', async () => {
+				const x = await cancelPair(s, kind);
+				const first = await cancelled(x, x.G);
+				const casts = castsOf(x, x.G, first.cancelTxid);
+				const [a, b] = await Promise.all([cancelOn(x, x.G), cancelOn(x, x.G)]);
+				for (const out of [a, b])
+					expect(out, 'repeated').to.deep.equal({
+						result: { ...first, repeated: true }
+					});
+				expect(
+					castsOf(x, x.G, first.cancelTxid) - casts,
+					'each repeat broadcasts it'
+				).to.equal(2);
+				expect(cancelCallsOf(x, x.G), 'the host asked once').to.have.length(1);
+			});
+
+			it("H4b. a host input's own witness is not the engine's to check: one that does not verify still records (mutant h4-mine)", async () => {
+				const x = await cancelPair(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const coin = hostCoin('h4b ' + kind, 50_000n);
+				port.offer(coin);
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						cancelFor(ctx, [
+							...contextInputs(ctx),
+							{ ...coinInput(coin), sign: false }
+						])
+				);
+				const r = await cancelled(x, x.G);
+				expect(r.repeated, 'it records').to.equal(false);
+			});
+
+			it('H18c. a version 1 cancel whose sequence would be a BIP 68 lock on version 2 is final and records (mutant h18b-version)', async () => {
+				const x = await cancelPair(s, kind);
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						cancelFor(
+							ctx,
+							contextInputs(ctx).map(
+								(i): IStubCancelInput => ({ ...i, sequence: 1 })
+							),
+							{ version: 1 }
+						)
+				);
+				const r = await cancelled(x, x.G);
+				expect(r.repeated, 'it records').to.equal(false);
+			});
+
+			it('H18d. a version 2 cancel with sequence 0 (a relative lock of 0 blocks) is final and records (mutant h18b-value)', async () => {
+				const x = await cancelPair(s, kind);
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						cancelFor(
+							ctx,
+							contextInputs(ctx).map(
+								(i): IStubCancelInput => ({ ...i, sequence: 0 })
+							)
+						)
+				);
+				const r = await cancelled(x, x.G);
+				expect(r.repeated, 'it records').to.equal(false);
+			});
+
+			it("H6b. at a funded giver, a cancel whose feerate is above the signed candidate's and not above the unsigned one's records: the candidate's rate is read on its signed bytes (mutant h6-signed)", async () => {
+				const x = await cancelPair(s, kind);
+				const port = cancelPortOf(x, x.G);
+				const cand = candidateFee(x);
+				expect(cand.vsize, 'fixture: signed bytes are larger').to.be.above(
+					cand.unsignedVsize
+				);
+				hostAnswers(x, x.G, (ctx): IConversionCancelSigned => {
+					for (let k = 1; k < 40; k++) {
+						const added = Array.from(
+							{ length: k },
+							(_v, n): IStubCancelInput => {
+								const coin = hostCoin('h6b ' + kind + ' ' + n, 20_000n);
+								port.offer(coin);
+								return coinInput(coin);
+							}
+						);
+						let fits = false;
+						const c = cancelFor(ctx, [...contextInputs(ctx), ...added], {
+							fee: (t): bigint => {
+								const v = BigInt(t.virtualSize());
+								// The largest fee whose rate is not above the unsigned
+								// candidate's.
+								const fee = (cand.fee * v) / BigInt(cand.unsignedVsize);
+								fits =
+									fee >= floorOf(ctx, t) &&
+									fee * BigInt(cand.vsize) > cand.fee * v;
+								return fee;
+							}
+						});
+						if (fits) return c;
+					}
+					throw new Error('fixture: no cancel between the two rates');
+				});
+				const r = await cancelled(x, x.G);
+				expect(r.repeated, 'it records').to.equal(false);
 			});
 		});
 });
