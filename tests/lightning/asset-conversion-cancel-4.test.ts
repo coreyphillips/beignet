@@ -38,6 +38,7 @@ import {
 } from './helpers/conversion-conflict';
 import {
 	CANCEL_REPORTS,
+	CANCEL_TEXTS,
 	REVERTS_AT_DEPTH,
 	cancelCallsOf,
 	cancelOn,
@@ -294,6 +295,12 @@ describe('Asset conversion cancel 4 (#2151 Step 6c1, M2 and K: the cancel)', fun
 				const fee =
 					reserved + 50_000 - tx.outs.reduce((a, o): number => a + o.value, 0);
 				expect(first.feeSats, 'the first counts the host coin').to.equal(fee);
+				// The 6c1 code worker's pin of k2-spends: the host coin is not
+				// listed.
+				expect(
+					first.spends,
+					"spends: this side's reserved inputs only"
+				).to.deep.equal(reservedOutpoints(x, x.G));
 				expect(cancelRows(x, x.G)[0].fee, 'the row keeps it').to.equal(
 					String(fee)
 				);
@@ -309,6 +316,78 @@ describe('Asset conversion cancel 4 (#2151 Step 6c1, M2 and K: the cancel)', fun
 					fetches
 				);
 				expect(cancelCallsOf(x, x.G), 'the host asked once').to.have.length(1);
+			});
+
+			// The 6c1 code worker's pins of the mutation check's survivors.
+
+			it('K1b. a row writer that throws refuses after the unreadable prefix, with no void, no broadcast and no report (mutant row-throw)', async () => {
+				const x = await cancelPair(s, kind);
+				const m = x.p.managers[x.G];
+				const voids: string[][] = [];
+				m.on('broadcast:void', (txids: string[]): void => {
+					voids.push(txids);
+				});
+				const casts = x.p.broadcasts[x.G].length;
+				sinon
+					.stub(
+						x.p.stores[x.G] as unknown as Record<string, () => boolean>,
+						'recordConversionCancelled'
+					)
+					.throws(new Error('disk I/O error'));
+				expect(await cancelOn(x, x.G)).to.deep.equal({
+					error: CANCEL_TEXTS.unreadable + 'disk I/O error'
+				});
+				await settleLong(x.p);
+				expect(voids, 'no void').to.deep.equal([]);
+				expect(x.p.broadcasts[x.G].length, 'no broadcast').to.equal(casts);
+				expect(countOf(x, x.G, CANCEL_REPORTS.cancelled), 'no report').to.equal(
+					0
+				);
+			});
+
+			it('K2b. a cancel that adds no input makes no reservation read: with that read throwing walletHeld, it still records (mutant h13-none-added)', async () => {
+				const x = await cancelPair(s, kind);
+				sinon
+					.stub(x.p.stores[x.G], 'loadFinalSpliceWalletOutpoints')
+					.throws(
+						new Error(
+							'Asset conversion records cannot be read; wallet funding is held'
+						)
+					);
+				const r = await cancelled(x, x.G);
+				expect(r.repeated, 'it records').to.equal(false);
+				expect(r.spends).to.deep.equal(reservedOutpoints(x, x.G));
+			});
+
+			it('K9b. a fractional feeratePerKw reaches the host rounded up: 1000.5 is 1001 (mutant ceil)', async () => {
+				const x = await cancelPair(s, kind);
+				const r = await cancelOn(x, x.G, { feeratePerKw: 1000.5 });
+				expect(r.error, 'the cancel goes').to.equal(undefined);
+				expect(cancelCallsOf(x, x.G)[0].feeratePerKw).to.equal(1001);
+			});
+
+			it('K8b. a node with no chain watcher sends through its chain backend for broadcastOk (section 4, mutant k8-backend)', async () => {
+				const x = await cancelPair(s, kind);
+				const sends: string[] = [];
+				const node = Object.assign(Object.create(LightningNode.prototype), {
+					channelManager: x.p.managers[x.G],
+					storage: x.p.stores[x.G],
+					chainWatcher: null,
+					_chainBackend: {
+						broadcastTransaction: async (hex: string): Promise<string> => {
+							const txid = bitcoin.Transaction.fromHex(hex).getId();
+							sends.push(txid);
+							return txid;
+						}
+					}
+				});
+				const r = await nodeCancelOf(node)(x.p.channelId);
+				expect(r, 'sent').to.deep.include({
+					repeated: false,
+					broadcastOk: true
+				});
+				expect(r).to.not.have.property('broadcastError');
+				expect(sends, 'through the backend').to.deep.equal([r.cancelTxid]);
 			});
 
 			it('K6. after the row both sides restart: the canceller broadcasts its cancel and never its candidate, the taker its candidate (section 5, v1.1 item 3, NIT-7)', async () => {
