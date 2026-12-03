@@ -664,6 +664,42 @@ describe('Asset conversion cancel 3 (#2151 Step 6c1, H: the host answers)', func
 				}
 			});
 
+			it("H10c. the operator's cancel while its estimate is out, the conversion reverted and a later one released: refused noReleased, no host asked, no row for either (the diff review's MUST-1, the operator's twin)", async () => {
+				const x = await cancelPair(s, kind);
+				const normal = x.p.feerateEstimates[x.G];
+				const estimate = held<number | undefined>();
+				x.p.feerateEstimates[x.G] = (): Promise<number | undefined> =>
+					estimate.promise;
+				const out = cancelOn(x, x.G);
+				// The cancel asked for its estimate; the later conversion asks
+				// its own.
+				x.p.feerateEstimates[x.G] = normal;
+				const before = digestOf(x, x.G);
+				try {
+					await revertBoth(x);
+					const later = await startAgain(x.p, 'cancel-3-h10c-' + kind);
+					for (const i of [x.G, x.K])
+						expect(
+							later.kinds[i],
+							'side ' + i + ' releases the later conversion'
+						).to.include('conversion-released');
+					expect(digestOf(x, x.G), 'a new digest').to.not.equal(before);
+					estimate.resolve(1000);
+					expect(await out, 'bound to the digest it asked for').to.deep.equal({
+						error: CANCEL_TEXTS.noReleased
+					});
+					await settleLong(x.p);
+					expect(cancelCallsOf(x, x.G), 'no host asked').to.deep.equal([]);
+					for (const i of [x.G, x.K])
+						expect(
+							kindsOf(x.p, i),
+							'side ' + i + ': no cancel row'
+						).to.not.include('conversion-cancelled');
+				} finally {
+					STUB_COIN.salt = '';
+				}
+			});
+
 			// The 6c1 code worker's pins of the mutation check's survivors.
 
 			it('H1c. an answer whose transaction is not a Transaction, or with no prevouts, is refused for its prevouts (mutants h-decode and h1-shape)', async () => {

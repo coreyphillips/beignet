@@ -832,6 +832,103 @@ describe("Asset conversion cancel 7 (#2151 Step 6c1, T: the giver's timeout)", f
 				}
 			});
 
+			it("T10e. a lookup whose find is out while the conversion reverts and a later one is released cancels nothing: no host asked and no row for the later conversion (the diff review's MUST-1 and P1)", async () => {
+				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
+				const port = cancelPortOf(x, x.G);
+				const found = held<Buffer | null>();
+				port.findAnswer = (): Promise<Buffer | null> => found.promise;
+				x.p.link.inject(
+					x.K,
+					MessageType.TX_ABORT,
+					txAbort(x.p.channelId, 'taker gives up')
+				);
+				await settleLong(x.p);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'the lookup is out'
+				).to.equal(true);
+				try {
+					await revertBoth(x);
+					const later = await startAgain(x.p, 'cancel-7-t10e-' + kind);
+					for (const i of [x.G, x.K])
+						expect(
+							later.kinds[i],
+							'side ' + i + ' releases the later conversion'
+						).to.include('conversion-released');
+					expect(
+						later.kinds[x.G],
+						'fixture: the later giver is not unanswered'
+					).to.not.include('conversion-unanswered');
+					found.resolve(null);
+					await sleep(50);
+					await settleLong(x.p);
+					expect(cancelCallsOf(x, x.G), 'no host asked').to.deep.equal([]);
+					expect(cancelRows(x, x.G), 'no cancel row').to.deep.equal([]);
+				} finally {
+					STUB_COIN.salt = '';
+				}
+			});
+
+			it("T10f. a lookup whose find is out while the conversion reverts answers the old candidate: nothing is recorded or reported for the reverted digest (the diff review's MUST-1, the found path)", async () => {
+				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
+				const port = cancelPortOf(x, x.G);
+				const old = candidateTx(x);
+				const found = held<Buffer | null>();
+				port.findAnswer = (): Promise<Buffer | null> => found.promise;
+				x.p.link.inject(
+					x.K,
+					MessageType.TX_ABORT,
+					txAbort(x.p.channelId, 'taker gives up')
+				);
+				await settleLong(x.p);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'the lookup is out'
+				).to.equal(true);
+				await revertBoth(x);
+				const reports = x.p.errors[x.G].length;
+				found.resolve(old.toBuffer());
+				await sleep(50);
+				await settleLong(x.p);
+				expect(
+					x.p.errors[x.G].slice(reports),
+					'nothing reported'
+				).to.deep.equal([]);
+				expect(kindsOf(x.p, x.G), 'not funded').to.not.include(
+					'conversion-funded'
+				);
+			});
+
+			it("T10g. our own cancel recorded while the lookup's find is out, then an absence: the lookup asks nothing and broadcasts nothing more (section 7, the diff review's MUST-1, D11's absent twin)", async () => {
+				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
+				const port = cancelPortOf(x, x.G);
+				const found = held<Buffer | null>();
+				port.findAnswer = (): Promise<Buffer | null> => found.promise;
+				x.p.link.inject(
+					x.K,
+					MessageType.TX_ABORT,
+					txAbort(x.p.channelId, 'taker gives up')
+				);
+				await settleLong(x.p);
+				expect(
+					await until(x, (): boolean => port.finds.length === 1),
+					'the lookup is out'
+				).to.equal(true);
+				const out = await cancelOn(x, x.G);
+				expect(out.error, "the operator's cancel").to.equal(undefined);
+				await settleLong(x.p);
+				const casts = castsOf(x, x.G, out.result!.cancelTxid);
+				found.resolve(null);
+				await sleep(50);
+				await settleLong(x.p);
+				expect(
+					castsOf(x, x.G, out.result!.cancelTxid) - casts,
+					'no repeat'
+				).to.equal(0);
+				expect(cancelCallsOf(x, x.G), 'the host asked once').to.have.length(1);
+				expect(causeOf(x, x.G), 'the row').to.equal('operator');
+			});
+
 			it('H12b. after a host throw the timeout asks nothing more in this process: no host call and no lookup at the next blocks (v1.1 item 7, mutant h8-refused-set)', async () => {
 				const x = await unfunded(s, kind);
 				const port = cancelPortOf(x, x.G);
