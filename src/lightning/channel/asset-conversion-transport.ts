@@ -2596,14 +2596,16 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * Tell the host of a revert (#2151 Step 6a, section 4 and v1.2 item 4),
-	 * with a complete host only, the context rebuilt from disk: the row, the
+	 * Tell the host of an ended conversion (#2151 Step 6a, section 4 and
+	 * v1.2 item 4; since #2151 Step 6c2, section 2.4, any end), with a
+	 * complete host only, the context rebuilt from disk by its cause: the
+	 * row (a revert's or a stuck row's conflict, or a parent close), the
 	 * release's attempt and inputs, the exits' direction and candidate, and
-	 * the opening session's peer. One call per revert is out at a time in a
+	 * the opening session's peer. One call per digest is out at a time in a
 	 * process. Once the host answers `conversion-revert-told` is written; a
 	 * throw is reported, and the next start tells again. Never throws.
 	 */
-	tellRevert(id: string, digest: string): void {
+	tellEnded(id: string, digest: string): void {
 		// The host is set only when the conversion is offered: complete.
 		const host = this.host;
 		const records = this.records;
@@ -2612,7 +2614,7 @@ export class AssetConversionTransport {
 		let ctx: IAssetConversionRevert;
 		try {
 			const r = records
-				.revertedConversions(id)
+				.endedConversions(id)
 				.find((c): boolean => c.digest === digest);
 			const peer = this.deps.storage?.loadFinalOpeningSession(id)?.peer;
 			if (!r || r.told || peer === undefined) return;
@@ -2620,6 +2622,7 @@ export class AssetConversionTransport {
 				channelId: id,
 				peer,
 				attempt: Buffer.from(r.attempt, 'hex'),
+				cause: r.cause,
 				direction: r.direction,
 				finalDigest: r.digest,
 				fundingTxid: r.candidate,
@@ -2654,9 +2657,9 @@ export class AssetConversionTransport {
 
 	/**
 	 * The revert's told pass (#2151 Step 6a, v1.2 item 4), queued by the
-	 * sweep beside section 12's, in its own microtask: every revert is
-	 * offered to `tellRevert`, which tells again each one with no
-	 * `conversion-revert-told` on disk.
+	 * sweep beside section 12's, in its own microtask: every ended
+	 * conversion (#2151 Step 6c2, section 2.4) is offered to `tellEnded`,
+	 * which tells again each one with no `conversion-revert-told` on disk.
 	 */
 	private queueRevertTold(): void {
 		if (!this.offered) return;
@@ -2665,8 +2668,8 @@ export class AssetConversionTransport {
 				const records = this.records;
 				if (!records) return;
 				for (const id of records.conversionChannels())
-					for (const r of records.revertedConversions(id))
-						this.tellRevert(id, r.digest);
+					for (const r of records.endedConversions(id))
+						this.tellEnded(id, r.digest);
 			} catch {
 				// Contained: the next start tells again.
 			}

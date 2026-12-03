@@ -451,16 +451,36 @@ export interface IAssetConversionHost {
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
 	/**
-	 * #2151 Step 6a: the released candidate was reverted, since a conflict
-	 * spending one of its inputs reached its depth; `localInput` says whether
-	 * that input is this side's own, as after this side's cancel. The host
-	 * releases what it reserved for the conversion, and keeps the
-	 * candidate's exits, its proofs and, to bitcoin, the buyer's withdrawal
-	 * receipts, since a deeper reorganisation can still confirm the
-	 * candidate. It is called once per revert, and again on each start
-	 * until the engine records that it answered; a throw is reported and
-	 * retried at the next start. It must accept a repeat: idempotent per
-	 * final digest. The channel goes on in the parent's type.
+	 * #2151 Step 6a: a released conversion ended, and the context's `cause`
+	 * says how (#2151 Step 6c2); `localInput` says whether the input the
+	 * conflict spends is this side's own, as after this side's cancel.
+	 * - `'conflict'`: The released candidate was reverted: a conflict 6
+	 *   blocks deep spends one of its inputs. Release what you reserved for
+	 *   the conversion, and keep the candidate's exits, its proofs and, to
+	 *   bitcoin, the buyer's withdrawal receipts, since a deeper
+	 *   reorganisation can still confirm it. The channel goes on in the
+	 *   parent's type.
+	 * - `'parent-close'`: A close of the parent, 6 blocks deep, ended the
+	 *   released conversion. `conflictTxid` and `conflictHeight` are the
+	 *   close's, `inputIndex` is the candidate's shared input and
+	 *   `localInput` is false. Release what you reserved, and keep the
+	 *   candidate's exits, proofs and receipts. The channel is closed: it
+	 *   goes on in neither type.
+	 * - `'stuck'`: The adopted candidate left the chain after its adoption
+	 *   (after `retractConversionFunding`; `confirmConversionFunding` may
+	 *   never have come), and a conflict 6 blocks deep spends one of its
+	 *   inputs, so it can never confirm. Release anything you still hold
+	 *   for the conversion. If `confirmConversionFunding` never came for
+	 *   it, the inputs you signed (`signConversionFunding`) are yours again
+	 *   now: the conflict spends one of them, and the candidate can never
+	 *   confirm. Keep the parent's exits and, from an asset parent, what
+	 *   `recoverOutput` needs for this side's parent commitment at N. The
+	 *   channel stays held; it does not go back to the parent's type.
+	 *
+	 * It is called once per ended conversion, and again on each start until
+	 * the engine records that it answered; a throw is reported and retried
+	 * at the next start. It must accept a repeat: idempotent per final
+	 * digest.
 	 */
 	revertConversionFunding(ctx: IAssetConversionRevert): Promise<void>;
 	/**
@@ -568,28 +588,39 @@ export interface IConversionCancelResult {
 
 /**
  * The context of `revertConversionFunding` (#2151 Step 6a, section 4 and
- * v1.1 item 15): the channel, the peer, the released attempt, the
- * direction and final digest, the candidate's funding output, and the
- * conflict: its txid, its block height and the candidate's input it spends.
+ * v1.1 item 15): the channel, the peer, the released attempt, how the
+ * conversion ended (#2151 Step 6c2), the direction and final digest, the
+ * candidate's funding output, and the conflict: its txid, its block height
+ * and the candidate's input it spends. For a parent close the conflict is
+ * the close.
  */
 export interface IAssetConversionRevert {
 	channelId: string;
 	peer: string;
 	/** The released attempt's 32-byte id. */
 	attempt: Buffer;
+	/**
+	 * How the conversion ended (#2151 Step 6c2): reverted on a conflict, a
+	 * close of its parent 6 blocks deep, or a conflict after an adoption a
+	 * reorganisation undid.
+	 */
+	cause: 'conflict' | 'parent-close' | 'stuck';
 	direction: 'to-asset' | 'to-bitcoin';
 	/** Lowercase hex. */
 	finalDigest: string;
 	/** The candidate's txid, display order. */
 	fundingTxid: string;
 	fundingOutputIndex: number;
-	/** The conflict's txid, display order. */
+	/** The conflict's txid, display order; for `'parent-close'` the close's. */
 	conflictTxid: string;
-	/** The conflict's block height: the block that holds it (#2151 Step 6b, section 2). */
+	/**
+	 * The conflict's block height: the block that holds it (#2151 Step 6b,
+	 * section 2); for `'parent-close'` the close's.
+	 */
 	conflictHeight: number;
-	/** The candidate's input the conflict spends. */
+	/** The candidate's input the conflict spends; for `'parent-close'` its shared input, which the close spent. */
 	inputIndex: number;
-	/** That input is this side's own wallet input. */
+	/** That input is this side's own wallet input; false for `'parent-close'`. */
 	localInput: boolean;
 }
 

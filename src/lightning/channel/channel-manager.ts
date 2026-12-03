@@ -2058,7 +2058,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			report(error);
 		}
 		// The host last (section 4): it never throws here.
-		this.assetConversion?.tellRevert(id, found.digest);
+		this.assetConversion?.tellEnded(id, found.digest);
 	}
 
 	/**
