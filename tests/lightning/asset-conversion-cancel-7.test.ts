@@ -726,6 +726,26 @@ describe("Asset conversion cancel 7 (#2151 Step 6c1, T: the giver's timeout)", f
 				expect(port.finds).to.have.length(1);
 			});
 
+			it("T6d. a timeout estimate of 400,000 sat/kw asks the host at the cap, 250,000 (the owner's cap)", async () => {
+				const x = await cancelPair(s, kind, {}, { shape: 'taker-held' });
+				x.p.feerateEstimates[x.G] = async (): Promise<number> => 400_000;
+				x.p.link.inject(
+					x.K,
+					MessageType.TX_ABORT,
+					txAbort(x.p.channelId, 'taker gives up')
+				);
+				await settleLong(x.p);
+				expect(
+					await until(x, (): boolean => cancelCallsOf(x, x.G).length === 1),
+					'the timeout asks the host'
+				).to.equal(true);
+				const ctx = cancelCallsOf(x, x.G)[0];
+				expect(
+					{ cause: ctx.cause, feeratePerKw: ctx.feeratePerKw },
+					'at the cap'
+				).to.deep.equal({ cause: 'timeout', feeratePerKw: 250_000 });
+			});
+
 			it('T7b. after a found candidate that does not check, a block whose lookup would answer an absence makes no lookup and no cancel (section 7, mutants t-live-stopped and t7-stop)', async () => {
 				const x = await unfunded(s, kind);
 				const port = cancelPortOf(x, x.G);

@@ -390,6 +390,39 @@ describe('Asset conversion cancel 4 (#2151 Step 6c1, M2 and K: the cancel)', fun
 				expect(sends, 'through the backend').to.deep.equal([r.cancelTxid]);
 			});
 
+			it("K9c. a feeratePerKw of 300,000 asks the host at the cap, 250,000, and the cancel reports 1000 sat/vB (the owner's cap)", async () => {
+				const x = await cancelPair(s, kind);
+				const port = cancelPortOf(x, x.G);
+				// Two host coins pay a fee at the cap, and make three P2TR inputs,
+				// whose weight is a whole number of vbytes.
+				const coins = [0, 1].map((n): ReturnType<typeof hostCoin> => {
+					const coin = hostCoin('k9c ' + kind + ' ' + n, 500_000n);
+					port.offer(coin);
+					return coin;
+				});
+				hostAnswers(
+					x,
+					x.G,
+					(ctx): IConversionCancelSigned =>
+						cancelFor(ctx, [
+							...contextInputs(ctx),
+							...coins.map((c): ReturnType<typeof coinInput> => coinInput(c))
+						])
+				);
+				const r = await cancelOn(x, x.G, { feeratePerKw: 300_000 });
+				expect(r.error, 'the cancel goes').to.equal(undefined);
+				expect(
+					cancelCallsOf(x, x.G)[0].feeratePerKw,
+					'the host is asked at the cap'
+				).to.equal(250_000);
+				const tx = recordedCancel(x, x.G);
+				expect(tx.weight() % 4, 'fixture: whole vbytes').to.equal(0);
+				expect(r.result!.feeSats, 'the fee at the cap').to.equal(
+					250 * tx.weight()
+				);
+				expect(r.result!.satsPerVbyte, '1000 sat/vB').to.equal(1000);
+			});
+
 			it('K6. after the row both sides restart: the canceller broadcasts its cancel and never its candidate, the taker its candidate (section 5, v1.1 item 3, NIT-7)', async () => {
 				const x = await cancelPair(s, kind);
 				const r = await cancelled(x, x.G);

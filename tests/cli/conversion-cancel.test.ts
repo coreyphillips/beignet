@@ -362,6 +362,51 @@ describe('Conversion cancel (#2151 Step 6c1, L1 to L7: the route, the node and t
 		expect(seen, 'the engine is not asked').to.deep.equal([]);
 	});
 
+	it("L1f. the node method refuses a rate above 1000 sat/vB (1000.5 and 5000) with INVALID_PARAMS and asks nothing of the engine; 1000 reaches it as 250,000 sat/kw (the owner's cap)", async () => {
+		const seen: IEngineCall[] = [];
+		const bn = nodeOver({
+			getChannel: (): Record<string, unknown> => ({}),
+			cancelConversion: async (
+				id: Buffer,
+				options?: Record<string, unknown>
+			): Promise<unknown> => {
+				seen.push({
+					channelId: Buffer.from(id).toString('hex'),
+					options: options === undefined ? undefined : { ...options }
+				});
+				return engineResult();
+			}
+		});
+		for (const rate of [1000.5, 5000]) {
+			let thrown: unknown;
+			try {
+				await cancelOf(bn)(CHANNEL, rate);
+			} catch (e) {
+				thrown = e;
+			}
+			expect(thrown, String(rate) + ': a BeignetError').to.be.instanceOf(
+				BeignetError
+			);
+			expect(
+				{
+					code: (thrown as BeignetError).code,
+					message: (thrown as Error).message
+				},
+				String(rate)
+			).to.deep.equal({
+				code: 'INVALID_PARAMS',
+				message: 'satsPerVbyte must be at most 1000'
+			});
+		}
+		expect(seen, 'the engine is not asked').to.deep.equal([]);
+		expect(await cancelOf(bn)(CHANNEL, 1000), 'the cap itself').to.deep.equal(
+			engineResult()
+		);
+		expect(seen).to.deep.equal([
+			{ channelId: CHANNEL, options: { feeratePerKw: 250000 } }
+		]);
+	});
+
 	it('L2. an unknown channel answers 404 CHANNEL_NOT_FOUND "Channel not found: <id>", and the engine is not asked (section 10, v1.1 item 22: C2 is here)', async () => {
 		const res = await request(port, ROUTE, { channelId: UNKNOWN });
 		expect(res.status).to.equal(404);
@@ -527,6 +572,23 @@ describe('Conversion cancel (#2151 Step 6c1, L1 to L7: the route, the node and t
 			expect(calls).to.deep.equal([
 				{ channelId: CHANNEL, options: { feeratePerKw: 4300 } }
 			]);
+		});
+
+		it('L6d. `--sats-per-vbyte 5000` answers INVALID_PARAMS "satsPerVbyte must be at most 1000", exit 1, and the engine is not asked (the owner\'s cap)', async () => {
+			const { stdout, code } = await runCli(home, [
+				'channel',
+				'conversion-cancel',
+				CHANNEL,
+				'--sats-per-vbyte',
+				'5000'
+			]);
+			expect(code).to.equal(1);
+			expect(JSON.parse(stdout)).to.deep.include({ ok: false });
+			expect(errorOf(JSON.parse(stdout))).to.deep.include({
+				code: 'INVALID_PARAMS',
+				message: 'satsPerVbyte must be at most 1000'
+			});
+			expect(calls).to.deep.equal([]);
 		});
 
 		it('L6c. with no flag it sends no satsPerVbyte; a refusal prints the 409 envelope and exits 1', async () => {
