@@ -1739,6 +1739,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				chain: (): ReturnType<typeof conversionChainOf> =>
 					conversionChainOf(this),
+				// #2151 Step 6c2 (section 1, v1.1 item 1): the dropped candidate's
+				// guards 6 and 7a.
+				closeObserved: (id): boolean => this.finalObservedClose.has(id),
+				exitOrClosing: (id): boolean => {
+					const storage = this.config.finalOpening?.storage;
+					const readers = storage && finalBranchReaders(storage);
+					return readers ? readers.conversionExitOrClosing(id) : true;
+				},
 				conflict: {
 					established: (id, peer): void =>
 						this.conversionConflict?.established(id, peer),
@@ -11722,6 +11730,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		fresh: () => boolean,
 		tip?: number
 	): Promise<void> {
+		// A clean absence (no height) sends our signed candidate again,
+		// before the lock's await (#2151 Step 6c2, section 1). It never
+		// throws.
+		if (height === undefined)
+			this.assetConversion?.candidateAbsent(
+				id,
+				txid,
+				tip ?? this._currentBlockHeight,
+				fresh
+			);
 		await this.conversionLock?.observe(
 			id,
 			txid,

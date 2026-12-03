@@ -577,6 +577,8 @@ interface IReleased {
 	lookupReported?: boolean;
 	/** The lookup found a candidate that does not check: never cancelled automatically. */
 	lookupStopped?: boolean;
+	/** The tip at which a clean absence last sent our candidate: once per tip (#2151 Step 6c2, section 1). */
+	absentAt?: number;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -793,6 +795,13 @@ export interface IAssetConversionDeps {
 	voidBroadcast?: (txids: string[]) => void;
 	/** The node's chain port, read at each use (#2151 Step 6b, section 1). */
 	chain?: () => IConversionChain | undefined;
+	/** A close of the channel is observed, a mempool-only one included (#2151 Step 6c2, section 1 guard 6). */
+	closeObserved?: (id: string) => boolean;
+	/**
+	 * An exit is requested or a simple close started, read directly; true
+	 * when the read throws (#2151 Step 6c2, v1.1 item 1, guard 7a).
+	 */
+	exitOrClosing?: (id: string) => boolean;
 }
 
 const message = (error: unknown): string =>
@@ -2445,6 +2454,55 @@ export class AssetConversionTransport {
 			return;
 		}
 		this.deps.broadcast?.(Buffer.from(recorded.transaction, 'hex'));
+	}
+
+	/**
+	 * Our signed candidate again after a clean absence (#2151 Step 6c2,
+	 * section 1 as amended by v1.1 items 1, 3 and 6): the watcher reports
+	 * one only once its unspent list and the script history both answered
+	 * without the candidate. At most once per tip, and only while every
+	 * guard holds: the report is fresh; it names the released entry's own
+	 * candidate, whose bytes are sent (the digest binding); this side holds
+	 * it signed (the taker's assembled candidate, the giver's funded one);
+	 * no record adopts it, no cancel of ours and no verdict is recorded,
+	 * read strictly once, and no verdict is held in memory; no close is
+	 * observed; no exit is requested and no simple close started; and our
+	 * revert's dry refusal is none, `lock` (a candidate our `local` locked
+	 * and a reorganisation removed must come back) or `inBlock` (the
+	 * sighting it reads is the previous block's). Nothing is reported or
+	 * logged. Never throws.
+	 */
+	candidateAbsent(
+		id: string,
+		txid: string,
+		tip: number,
+		fresh: () => boolean
+	): void {
+		try {
+			if (!fresh()) return;
+			const e = this.released.get(id);
+			if (!e?.wire || !e.funding || e.candidate !== txid) return;
+			const raw = e.role === 'taker' ? e.transaction : e.funded;
+			if (!raw) return;
+			const records = this.records;
+			if (!records) return;
+			// Guards 4 and 5, and the adoption, from one strict read: a read
+			// that throws sends nothing, and the next absence asks again.
+			const state = records.conversionRebroadcastState(id, e.digest);
+			if (state.adopted || state.cancelled || state.conflict) return;
+			if (this.deps.conflictHeld?.(id, e.digest)) return;
+			if (this.deps.closeObserved?.(id)) return;
+			// With no reader, as if an exit were requested: fail closed.
+			if (this.deps.exitOrClosing?.(id) ?? true) return;
+			const refusal = this.deps.revertRefusal?.(id);
+			if (refusal && refusal.kind !== 'lock' && refusal.kind !== 'inBlock')
+				return;
+			if (e.absentAt === tip) return;
+			e.absentAt = tip;
+			this.deps.broadcast?.(Buffer.from(raw));
+		} catch {
+			// Nothing is sent; the next absence asks again.
+		}
 	}
 
 	/**
