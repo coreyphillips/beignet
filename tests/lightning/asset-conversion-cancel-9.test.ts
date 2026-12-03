@@ -13,6 +13,7 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
 import {
+	ChainBackendUnavailableError,
 	ChainWatcher,
 	computeScriptHash
 } from '../../src/lightning/chain/chain-watcher';
@@ -42,8 +43,18 @@ interface INodeView {
 	wireChainWatcherEvents(): void;
 }
 
+/**
+ * How the client answers a transaction: its hex; a definite miss (an
+ * entry without hex that the client says is no transaction); or no answer
+ * (the backend is unavailable).
+ */
+type TxAnswer = 'hex' | 'miss' | 'down';
+
 /** A node whose watcher and backend are an ElectrumBackend over a client answering `entry`. */
-function nodeOver(entry: () => Entry): {
+function nodeOver(
+	entry: () => Entry,
+	tx: () => TxAnswer = (): TxAnswer => 'hex'
+): {
 	port: unknown;
 	asked: string[][];
 	stop(): void;
@@ -66,19 +77,28 @@ function nodeOver(entry: () => Entry): {
 		}: {
 			txHashes: { tx_hash: string }[];
 		}): Promise<unknown> =>
-			ok({
-				error: false,
-				data: txHashes.map(
-					(t): Record<string, unknown> => ({
-						id: 1,
-						jsonrpc: '2.0',
-						param: t.tx_hash,
-						data: { tx_hash: t.tx_hash },
-						result: { txid: t.tx_hash, hex: RAW.toString('hex') }
-					})
-				)
-			}),
-		transactionExists: (): boolean => true
+			tx() === 'down'
+				? {
+						isErr: (): boolean => true,
+						isOk: (): boolean => false,
+						error: 'socket closed'
+				  }
+				: ok({
+						error: false,
+						data: txHashes.map(
+							(t): Record<string, unknown> => ({
+								id: 1,
+								jsonrpc: '2.0',
+								param: t.tx_hash,
+								data: { tx_hash: t.tx_hash },
+								result:
+									tx() === 'miss'
+										? { txid: t.tx_hash }
+										: { txid: t.tx_hash, hex: RAW.toString('hex') }
+							})
+						)
+				  }),
+		transactionExists: (): boolean => tx() !== 'miss'
 	};
 	const backend = new ElectrumBackend(client as never, 1000);
 	const cm = Object.assign(new EventEmitter(), {
@@ -156,6 +176,35 @@ describe("Asset conversion cancel 9 (#2151 Step 6c1, T8 and T9: the node's find)
 			expect(
 				(await fetch(OTHER))?.toString('hex'),
 				"fetch: the backend's transaction"
+			).to.equal(RAW.toString('hex'));
+		} finally {
+			n.stop();
+		}
+	});
+
+	it("T9b. fetch answers null when the server says it has no such transaction, and throws when the backend cannot answer (v1.1 item 8, the diff review's SHOULD-2)", async () => {
+		let answer: TxAnswer = 'miss';
+		const n = nodeOver(
+			(): Entry => ({ result: [] }),
+			(): TxAnswer => answer
+		);
+		try {
+			const fetch = fetchOf(n.port);
+			expect(await fetch(OTHER), 'a definite miss').to.equal(null);
+			answer = 'down';
+			let thrown: unknown;
+			try {
+				await fetch(OTHER);
+			} catch (e) {
+				thrown = e;
+			}
+			expect(thrown, 'the backend is unavailable').to.be.instanceOf(
+				ChainBackendUnavailableError
+			);
+			answer = 'hex';
+			expect(
+				(await fetch(OTHER))?.toString('hex'),
+				'positive control: the transaction'
 			).to.equal(RAW.toString('hex'));
 		} finally {
 			n.stop();
