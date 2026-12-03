@@ -363,7 +363,7 @@ describe('Asset conversion cancel 1 (#2151 Step 6c1, M1 and W: member 15 and the
 					).to.equal('ok');
 			});
 
-			it('W3. the cancel after a revert, a confirmation, our local or a reconcile is refused, by the parser and by the writer (section 2)', async () => {
+			it('W3. the cancel after a revert, a confirmation, our local or a reconcile, also a lone reconcile, is refused, by the parser and by the writer (section 2)', async () => {
 				const x = await cancelPair(s, kind);
 				const tx = cancelTx(x, x.G);
 				const r = sideRows(x, x.G, tx);
@@ -379,6 +379,17 @@ describe('Asset conversion cancel 1 (#2151 Step 6c1, M1 and W: member 15 and the
 						[...r.base, r.local, r.peer, r.confirmed, r.reconcile, r.cancel()]
 					]
 				];
+				// The 6c1 code worker's pin of w-after-reconcile: a reconcile with no
+				// `local` before it (W3's other reconcile carries one, which
+				// refuses first).
+				expect(
+					reads([...r.base, r.reconcile]),
+					'fixture: a lone reconcile reads'
+				).to.equal('ok');
+				bad.push([
+					'after a lone reconcile',
+					[...r.base, r.reconcile, r.cancel()]
+				]);
 				for (const [what, rows] of bad)
 					expect(reads(rows), what).to.equal(INVALID);
 				const row = {
