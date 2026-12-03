@@ -1127,6 +1127,93 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					}
 				}
 			},
+			'/channel/conversion-cancel': {
+				post: {
+					summary:
+						"Cancel the channel's released asset conversion (#2151 Step 6c1): the host signs this side's own double-spend of its reserved input, and both sides go back to the channel's old type once it is 6 blocks deep. A repeat answers the recorded cancel with repeated: true and broadcasts it again; it never signs another. Without satsPerVbyte the node's conversion feerate estimate is the target; the cancel always pays at least the candidate's whole fee plus 1 sat per vbyte of its own size.",
+					tags: ['Channels'],
+					// bodyContent with satsPerVbyte's cap (the owner's 6c decision).
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										satsPerVbyte: { type: 'number', maximum: 1000 }
+									},
+									required: ['channelId']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The recorded cancel',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'cancelled',
+									'repeated',
+									'channelId',
+									'candidateTxid',
+									'cancelTxid',
+									'spends',
+									'feeSats',
+									'satsPerVbyte',
+									'broadcastOk',
+									'revertsAtDepth'
+								],
+								properties: {
+									cancelled: { type: 'boolean', enum: [true] },
+									repeated: {
+										type: 'boolean',
+										description:
+											'A cancel was already recorded; this is that one, broadcast again'
+									},
+									channelId: { type: 'string' },
+									candidateTxid: { type: 'string' },
+									cancelTxid: { type: 'string' },
+									spends: {
+										type: 'array',
+										items: { type: 'string' },
+										description:
+											"<txid>:<vout> of this side's reserved inputs the cancel spends"
+									},
+									feeSats: { type: 'integer' },
+									satsPerVbyte: {
+										type: 'number',
+										description: 'The fee over the vsize, to one decimal'
+									},
+									broadcastOk: {
+										type: 'boolean',
+										description:
+											'Whether the broadcast reached the network (a duplicate rejection counts as success); the cancel is rebroadcast each block either way'
+									},
+									broadcastError: {
+										type: 'string',
+										description:
+											"The backend's reason when broadcastOk is false"
+									},
+									revertsAtDepth: {
+										type: 'integer',
+										description: 'The depth at which both sides revert'
+									}
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number or above 1000'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_CANCEL_REFUSED: the engine would not cancel; the message says why'
+						}
+					}
+				}
+			},
 			'/channel/update-commitment-feerate': {
 				post: {
 					summary:

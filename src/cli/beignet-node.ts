@@ -130,6 +130,9 @@ import {
 	MAX_SPLICE_FEERATE_PERKW,
 	spliceFeeSats
 } from '../lightning/channel/splice-weight';
+import { ASSET_CONVERSION_CANCEL_TEXTS } from '../lightning/channel/asset-conversion-transport';
+import { FINAL_CONVERSION_TEXTS } from '../lightning/storage/final-conversion-exits';
+import type { IConversionCancelResult } from '../lightning/channel/asset-opening-provider';
 import {
 	COMPOSITE_SPLICE_RETENTION_MS,
 	CompositeSpliceRefusalCode
@@ -2347,6 +2350,39 @@ export function jitInvoiceError(err: unknown): unknown {
 		return new BeignetError(BeignetErrorCode.PEER_NOT_CONNECTED, err.message);
 	}
 	return err;
+}
+
+/** The operator's cancel rate cap, the owner's 6c decision: 1,000 sat/vB (#2151 Step 6c1). */
+const MAX_CONVERSION_CANCEL_SATS_PER_VBYTE = 1000;
+
+/**
+ * Whether an engine error is a refusal of the conversion cancel (#2151
+ * Step 6c1, section 9): one of its exact texts, or one of the three that
+ * take a suffix. The reservation read's own unreadable text (walletHeld)
+ * is the unreadable refusal too (v1.2 item 4).
+ */
+function isConversionCancelRefusal(message: string): boolean {
+	const T = ASSET_CONVERSION_CANCEL_TEXTS;
+	const exact: string[] = [
+		T.notOffered,
+		T.noReleased,
+		T.reverted,
+		T.noInput,
+		T.lockOnDisk,
+		T.exitRequested,
+		T.closeStarted,
+		T.inBlock,
+		T.closedChannel,
+		T.conflicted,
+		T.noChain,
+		T.noFeerate,
+		FINAL_CONVERSION_TEXTS.walletHeld
+	];
+	const prefixed: string[] = [T.unreadable, T.hostFailed, T.invalid];
+	return (
+		exact.includes(message) ||
+		prefixed.some((p): boolean => message.startsWith(p))
+	);
 }
 
 /**
@@ -10768,6 +10804,65 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		broadcastOk?: boolean;
 	}> {
 		return this.node.rebroadcastClose(requireChannelIdHex(channelId));
+	}
+
+	/**
+	 * Cancel the channel's released asset conversion (#2151 Step 6c1,
+	 * section 10): the host signs this side's own double-spend of its
+	 * reserved input, and both sides go back to the channel's old type once
+	 * it is 6 blocks deep. A repeat answers the recorded cancel, repeated,
+	 * and broadcasts it again; it never signs another. Without
+	 * `satsPerVbyte` the node's conversion feerate estimate is the target,
+	 * which the engine caps at 1,000 sat/vB; a `satsPerVbyte` above 1000 is
+	 * INVALID_PARAMS. The engine's refusals throw CONVERSION_CANCEL_REFUSED
+	 * with its text.
+	 */
+	async cancelConversion(
+		channelId: ChannelIdHex,
+		satsPerVbyte?: number
+	): Promise<IConversionCancelResult> {
+		const id = requireChannelIdHex(channelId);
+		if (
+			satsPerVbyte !== undefined &&
+			(typeof satsPerVbyte !== 'number' ||
+				!Number.isFinite(satsPerVbyte) ||
+				satsPerVbyte <= 0)
+		)
+			throw new BeignetError(
+				BeignetErrorCode.INVALID_PARAMS,
+				'satsPerVbyte must be a positive number'
+			);
+		if (
+			satsPerVbyte !== undefined &&
+			satsPerVbyte > MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
+		)
+			throw new BeignetError(
+				BeignetErrorCode.INVALID_PARAMS,
+				'satsPerVbyte must be at most ' + MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
+			);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.cancelConversion(
+				id,
+				// Only a missing rate falls back to the estimate; ceil, so a
+				// small positive rate never rounds to 0 (v1.1 item 24).
+				satsPerVbyte === undefined
+					? {}
+					: { feeratePerKw: Math.ceil(satsPerVbyte * 250) }
+			);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionCancelRefusal(message))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_CANCEL_REFUSED,
+					message
+				);
+			throw err;
+		}
 	}
 
 	listChannels(): ChannelInfo[] {

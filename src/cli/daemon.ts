@@ -489,6 +489,10 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// channel can spare. None is a node fault and none changes on a retry.
 	SPLICE_REFUSED: 409,
 	SPLICING_NOT_NEGOTIATED: 409,
+	// A conversion cancel the engine refused (#2151 Step 6c1): the
+	// conversion's state, or the host's answer. A conflict with the
+	// channel's state, as a refused splice is.
+	CONVERSION_CANCEL_REFUSED: 409,
 	// Its transient sibling (issue #633): the splice was held off by a state
 	// that ends on its own, so waiting genuinely changes the answer.
 	SPLICE_BUSY: 503,
@@ -2147,6 +2151,24 @@ async function bootDaemon(
 					result.error || 'Rebroadcast failed'
 				);
 			return success({ txid: result.txid, broadcastOk: result.broadcastOk });
+		},
+		// Cancel the channel's released asset conversion (#2151 Step 6c1):
+		// this side's own double-spend of its reserved input. The node checks
+		// the id and the rate (INVALID_PARAMS) and the channel
+		// (CHANNEL_NOT_FOUND); the engine's refusals are
+		// CONVERSION_CANCEL_REFUSED. A repeat answers the recorded cancel.
+		'POST /channel/conversion-cancel': async (body): Promise<unknown> => {
+			const { channelId, satsPerVbyte } = body as {
+				channelId?: string;
+				satsPerVbyte?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.cancelConversion(
+					channelId,
+					satsPerVbyte as number | undefined
+				)
+			);
 		},
 		// Sets the channel's COMMITMENT transaction feerate (BOLT 2 update_fee).
 		// This is not the routing fee policy (base fee / proportional millionths);

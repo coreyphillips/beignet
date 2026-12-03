@@ -105,6 +105,27 @@ export interface IConversionChain {
 	): Promise<ConversionConflictCheck>;
 	/** The node's structured log, for what the exchange logs and does not report. */
 	log?(action: string, data: Record<string, unknown>): void;
+	/**
+	 * The giver's timeout lookup (#2151 Step 6c1, section 7, v1.1 item 1):
+	 * `script` is the parent's funding output script, which every candidate
+	 * spends, and `parent` its txid (display order). It answers the raw
+	 * candidate when the script's history lists it at any height, mempool
+	 * included; null only when that history lists the parent and not the
+	 * candidate. A history without the parent, and any transport failure,
+	 * throws: a failed lookup, never an absence. Without it the giver's
+	 * timeout cancels nothing.
+	 */
+	find?(
+		candidate: string,
+		parent: string,
+		script: Buffer
+	): Promise<Buffer | null>;
+	/**
+	 * A raw transaction by txid (display order), or null: the prevouts of
+	 * the inputs a host adds to its cancel (#2151 Step 6c1, v1.1 item 8).
+	 * A throw is a transport failure. Without it, such a cancel is refused.
+	 */
+	fetch?(txid: string): Promise<Buffer | null>;
 }
 
 /** The handle `attachConversionChain` returns: the chain watcher's verdicts enter here. */
@@ -447,6 +468,19 @@ export class AssetConversionConflict {
 			if (memoKey.startsWith(id + ':')) this.memo.delete(memoKey);
 	}
 
+	/**
+	 * Whether a verdict is held for the digest (#2151 Step 6c1, v1.1 item
+	 * 11): in memory, or as its `conversion-conflict` row, read tolerantly.
+	 * A cancel then is futile: the revert waits only for the peer.
+	 */
+	held(id: string, digest: string): boolean {
+		return (
+			this.exchanges.has(exchangeKey(id, digest)) ||
+			// The row reader is tolerant: a scope that does not read gives none.
+			!!this.deps.readers()?.conversionConflict(id, digest)
+		);
+	}
+
 	/** Every timer stops, and nothing is sent or reverted from here on (v1.1 item 23). */
 	destroy(): void {
 		this.destroyed = true;
@@ -729,6 +763,26 @@ export class AssetConversionConflict {
 		if (!m.agreed) {
 			if (!x?.pending) return;
 			this.settle(x);
+			// The unreleased peer (#2151 Step 6c1, section 6): it never
+			// released, so it has nothing to revert and answers unknown. Our
+			// own verdict at depth means the candidate cannot confirm short of
+			// a reorganisation deeper than the conflict's 6 blocks, and the
+			// peer adopts only after our `local`, which refuses the revert: we
+			// revert alone, through 6a's hook as on agreed = 1.
+			if (m.reason === T.unknown && this.deps.refusal(id) === undefined)
+				try {
+					this.deps.revert(id, { ...x.verdict });
+					this.report(id, T.reverted);
+					return;
+				} catch (error) {
+					// Not cannotRevert: that peer never reverted. The refusal is
+					// reported below and the next block asks again, so a store
+					// failure can heal with no restart (v1.2 item 1).
+					this.log('conversion_conflict_revert_failed', {
+						channelId: id,
+						error: message(error)
+					});
+				}
 			// The verdict stays: the next block asks again, with no backoff.
 			const reason = printable(m.reason);
 			if (x.refused.has(reason) || x.refused.size >= MAX_REFUSED_REASONS)

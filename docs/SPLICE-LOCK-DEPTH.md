@@ -168,7 +168,11 @@ disconnect, since there is no quiescence session to reset. The requester
 takes an `agreed = 1` on its own recorded verdict also with no request
 pending, and a side that has reverted sends one unprompted `agreed = 1` at
 each reconnect until a round of the parent channel passes the conversion's
-state number.
+state number. A peer that never released answers `agreed = 0` with "Asset
+conversion candidate is not released here"; a requester holding its own
+verdict, whose own revert would not be refused, then reverts alone, since its
+verdict means the candidate cannot confirm short of a reorganisation deeper
+than the conflict's depth.
 
 Reverting: drop the in-flight record and session, return to the pre-splice
 state, drop the splice's pre-splice spend watch and rebroadcast obligation,

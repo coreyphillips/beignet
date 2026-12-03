@@ -45,11 +45,15 @@ import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import {
+	ASSET_CONVERSION_CANCEL_TEXTS,
 	ASSET_CONVERSION_FUNDING_TEXTS,
 	AssetConversionTransport,
 	completeAssetConversionHost,
+	type ConversionRevertKind,
+	type IConversionRevertRefusal,
 	type IReleasedConversionExit
 } from './asset-conversion-transport';
+import type { IConversionCancelResult } from './asset-opening-provider';
 import {
 	CONVERSION_LOCK_TEXTS,
 	ConversionLockCoordinator,
@@ -1717,6 +1721,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				},
 				unwatchInputs: (id, candidate): void =>
 					conversionChainOf(this)?.unwatch(id, candidate),
+				// #2151 Step 6c1 (sections 3 and 7, v1.1 items 4, 6 and 11): the
+				// cancel's checks 6 and 6b, the void of our candidate's queued
+				// broadcasts, and the node's chain port for the added inputs'
+				// prevouts and the giver's lookup.
+				revertRefusal: (id): IConversionRevertRefusal | undefined =>
+					this.revertRefusal(id),
+				conflictHeld: (id, digest): boolean =>
+					!!this.conversionConflict?.held(id, digest),
+				voidBroadcast: (txids): void => {
+					this.emit('broadcast:void', txids);
+				},
+				chain: (): ReturnType<typeof conversionChainOf> =>
+					conversionChainOf(this),
 				conflict: {
 					established: (id, peer): void =>
 						this.conversionConflict?.established(id, peer),
@@ -1759,7 +1776,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.emitContained('error', Buffer.from(id, 'hex'), reason),
 				height: (): number => this._currentBlockHeight,
 				revert: (id, conflict): void => this.revertConversion(id, conflict),
-				refusal: (id): string | undefined => this.revertRefusal(id),
+				refusal: (id): string | undefined => this.revertRefusal(id)?.text,
 				released: (id): IConversionConflictView | undefined =>
 					conversion.conflictView(id),
 				reverted: (id): IRevertedConversion[] => this.revertedConversions(id),
@@ -2045,15 +2062,61 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * strands us only through a change of our own between the ask and the
 	 * ack, or Q4's deep reorganisation (v1.1 item 13). It does not check
 	 * that a named candidate is the released one; the receiver checks that
-	 * first. Never throws.
+	 * first. Since #2151 Step 6c1 (v1.1 item 6) the text comes with its
+	 * kind, for the cancel's own wording; the texts are unchanged. Never
+	 * throws.
 	 */
-	private revertRefusal(id: string): string | undefined {
+	private revertRefusal(id: string): IConversionRevertRefusal | undefined {
+		let text: string | undefined;
 		try {
 			const { readers, found } = this.revertChecks(id);
-			return readers.revertFinalConversionRefusal(id, found.digest);
+			text = readers.revertFinalConversionRefusal(id, found.digest);
 		} catch (error) {
-			return error instanceof Error ? error.message : String(error);
+			text = error instanceof Error ? error.message : String(error);
 		}
+		if (text === undefined) return undefined;
+		// Each kind by its exported text: the store's disk checks give lock,
+		// exit and closing, the hook's chain view inBlock and closed; any
+		// other throw has no kind of its own.
+		const T = CONVERSION_REVERT_TEXTS;
+		const kind: ConversionRevertKind =
+			text === T.locked
+				? 'lock'
+				: text === T.exitRequested
+				? 'exit'
+				: text === T.closing
+				? 'closing'
+				: text === T.inBlock
+				? 'inBlock'
+				: text === T.closed
+				? 'closed'
+				: 'other';
+		return { kind, text };
+	}
+
+	/**
+	 * Cancel the channel's released conversion (#2151 Step 6c1, section 3):
+	 * the host signs this side's own double-spend of its reserved input,
+	 * which is checked, recorded, then broadcast. Both sides revert once it
+	 * is 6 blocks deep. A repeat answers the recorded cancel, `repeated`,
+	 * and broadcasts it again; the host is never asked twice for one
+	 * record. Without `feeratePerKw` the conversion feerate estimate is the
+	 * target. The target is capped at 250,000 sat/kw (1,000 sat/vB), whatever
+	 * its source; the fee floor (the candidate's whole fee plus 1 sat per
+	 * vbyte) is not, so the host may pay more than the cap. A refusal throws
+	 * its text (`ASSET_CONVERSION_CANCEL_TEXTS`).
+	 */
+	async cancelConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<Omit<IConversionCancelResult, 'broadcastOk' | 'broadcastError'>> {
+		const conversion = this.assetConversion;
+		if (!conversion) throw new Error(ASSET_CONVERSION_CANCEL_TEXTS.notOffered);
+		return conversion.cancel(
+			channelId.toString('hex'),
+			options.feeratePerKw,
+			'operator'
+		);
 	}
 
 	/**
@@ -6288,6 +6351,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// A conversion's conflict asks again, and a refuted claim may be
 		// fetched again (#2151 Step 6b, section 6).
 		this.conversionConflict?.block(blockHeight);
+		// A recorded conversion cancel goes again, and an unanswered giver
+		// looks its candidate up (#2151 Step 6c1, sections 5 and 7).
+		this.assetConversion?.block();
 		this._applyChannelIndexTipFloor(blockHeight);
 		// Update block height on all channels for CLTV validation
 		for (const channel of this.channels.values()) {

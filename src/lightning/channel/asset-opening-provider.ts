@@ -463,6 +463,107 @@ export interface IAssetConversionHost {
 	 * final digest. The channel goes on in the parent's type.
 	 */
 	revertConversionFunding(ctx: IAssetConversionRevert): Promise<void>;
+	/**
+	 * #2151 Step 6c1: cancel a released conversion. The host builds and
+	 * signs a transaction that spends at least one entry of `inputs`, this
+	 * side's reserved inputs, and no input of the candidate other than
+	 * those. Its outputs are the host's own; to an asset, an asset input's
+	 * units are re-anchored there with their proofs. It may add wallet inputs
+	 * of its own, with their prevouts. Inputs it adds must be confirmed
+	 * (Core refuses a replacement that adds an unconfirmed input). It pays
+	 * at least `candidateFeeSats` plus 1 sat per vbyte of its own size, and
+	 * at least `feeratePerKw`. The candidate's fee is a floor: Core also
+	 * counts every descendant of the candidate, which a cancel that wins
+	 * evicts. A throw is a decline.
+	 *
+	 * On a reserved input the engine accepts a key-path spend with
+	 * SIGHASH_DEFAULT or SIGHASH_ALL (P2TR), SIGHASH_ALL (P2WPKH) or the
+	 * bare 2-of-2; a script path is refused. The cancel must be final at the
+	 * node's own height: version 1 or 2 (version 3 brings TRUC's limits,
+	 * which the engine does not check), a locktime of 0 or at most the
+	 * node's tip (not one block ahead of it), and no BIP 68 lock on any
+	 * input.
+	 *
+	 * From its return, the host keeps the spent inputs for this transaction,
+	 * since the engine may broadcast it at any time. The engine broadcasts
+	 * only a transaction it records, and records at most one per digest. It
+	 * may ask again after an answer it refused or did not record, or after a
+	 * restart. An answer that is not recorded is never broadcast, and its
+	 * inputs are the host's again once a later call answers or the
+	 * conversion ends (`confirmConversionFunding` or
+	 * `revertConversionFunding`). After a revert whose conflict is not your
+	 * cancel (`localInput: false`), a cancel you returned stays valid and
+	 * spends your reserved input. Spend that input again, or keep it for the
+	 * cancel, before treating it as free.
+	 */
+	signConversionCancel(
+		ctx: IAssetConversionCancel
+	): Promise<IAssetConversionCancelSigned>;
+}
+
+/**
+ * The context of `signConversionCancel` (#2151 Step 6c1, section 1): the
+ * released candidate, unsigned, this side's reserved inputs and the fee the
+ * cancel must beat.
+ */
+export interface IAssetConversionCancel {
+	channelId: string;
+	peer: string;
+	/** The released attempt's 32-byte id. */
+	attempt: Buffer;
+	direction: 'to-asset' | 'to-bitcoin';
+	/** Lowercase hex. */
+	finalDigest: string;
+	/** The candidate's txid, display order. */
+	candidateTxid: string;
+	/** The candidate, with no witnesses. */
+	unsigned: Transaction;
+	/** This side's reserved inputs of the candidate: their outpoints (txid in display order), scripts and values. */
+	inputs: {
+		inputIndex: number;
+		txid: string;
+		vout: number;
+		script: Buffer;
+		value: bigint;
+	}[];
+	/** The candidate's whole fee. */
+	candidateFeeSats: bigint;
+	/** The target feerate. */
+	feeratePerKw: number;
+	/** The operator asked, or the giver's taker never answered. */
+	cause: 'operator' | 'timeout';
+}
+
+/** What `signConversionCancel` returns (#2151 Step 6c1, section 1). */
+export interface IAssetConversionCancelSigned {
+	/** Fully signed. */
+	transaction: Transaction;
+	/** One script and one value per input, in input order. */
+	prevouts: { scripts: Buffer[]; values: bigint[] };
+}
+
+/**
+ * A recorded cancel (#2151 Step 6c1, section 4). A repeat answers the one
+ * recorded first, with `repeated` set, and never signs another.
+ */
+export interface IConversionCancelResult {
+	cancelled: true;
+	repeated: boolean;
+	channelId: string;
+	/** Display order. */
+	candidateTxid: string;
+	/** Display order. */
+	cancelTxid: string;
+	/** `<txid>:<vout>` of this side's reserved inputs the cancel spends. */
+	spends: string[];
+	feeSats: number;
+	/** The fee over the cancel's vsize, to one decimal. */
+	satsPerVbyte: number;
+	broadcastOk: boolean;
+	/** The backend's reason when `broadcastOk` is false. */
+	broadcastError?: string;
+	/** The cancel's depth at which both sides revert. */
+	revertsAtDepth: number;
 }
 
 /**
@@ -645,4 +746,8 @@ export interface IAuxiliaryDualFunding
 	): Promise<void>;
 	/** See `IAssetConversionHost.revertConversionFunding` (#2151 Step 6a). */
 	revertConversionFunding?(ctx: IAssetConversionRevert): Promise<void>;
+	/** See `IAssetConversionHost.signConversionCancel` (#2151 Step 6c1). */
+	signConversionCancel?(
+		ctx: IAssetConversionCancel
+	): Promise<IAssetConversionCancelSigned>;
 }

@@ -339,6 +339,10 @@ const ROUTE_TABLE = [
 	{ method: 'POST', path: '/channel/close-quote', scopes: ['readonly'] },
 	{ method: 'POST', path: '/channel/forceclose', scopes: [] },
 	{ method: 'POST', path: '/channel/rebroadcast-close', scopes: [] },
+	// #2151 Step 6c1: it spends this side's own coin, so admin only, as a
+	// force close. The engine answers a repeat with the recorded cancel, so
+	// it needs no idempotency key.
+	{ method: 'POST', path: '/channel/conversion-cancel', scopes: [] },
 	{ method: 'POST', path: '/channel/funding-quote', scopes: ['readonly'] },
 	{ method: 'POST', path: '/channel/splice-quote', scopes: ['readonly'] },
 	{

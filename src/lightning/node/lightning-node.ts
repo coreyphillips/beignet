@@ -77,6 +77,9 @@ import {
 	type ConversionConflictCheck,
 	type IConversionChainHandle
 } from '../channel/asset-conversion-conflict';
+import type { IConversionCancelResult } from '../channel/asset-opening-provider';
+import { finalBranchReaders } from '../storage/final-branch-readers';
+import type { SqliteStorage } from '../storage/sqlite-storage';
 import { TypedEmitter } from '../../utils/typed-emitter';
 import type { TxidHex } from '../../utils/identifiers';
 import type { LightningNodeEvents, NodeErrorCode } from './events';
@@ -557,6 +560,7 @@ import {
 	TAPROOT_OVERLAY_DEPENDENCIES
 } from '../features/flags';
 import {
+	ChainBackendUnavailableError,
 	ChainWatcher,
 	classifyAnnouncedChannelFunding,
 	classifyRemoteFundingInput,
@@ -11323,7 +11327,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				);
 			},
 			log: (action, data): void =>
-				this.emitStructuredLog('splice', action, data)
+				this.emitStructuredLog('splice', action, data),
+			// The giver's timeout lookup (#2151 Step 6c1, section 7, v1.1 item
+			// 1): an absence only from a history that lists the parent, so a
+			// backend that drops an entry's error to an empty history (as
+			// Electrum's batch read does) reads as a failed lookup.
+			find: async (candidate, parent, script): Promise<Buffer | null> => {
+				const backend = this._chainBackend;
+				if (!backend) throw new Error('No chain backend');
+				const history = await backend.getScriptHashHistory(
+					computeScriptHash(script)
+				);
+				if (history.some((h): boolean => h.txid === candidate))
+					return backend.getTransaction(candidate);
+				if (!history.some((h): boolean => h.txid === parent))
+					throw new Error('The history does not list the parent');
+				return null;
+			},
+			// The prevouts of the inputs a host adds to its cancel (#2151 Step
+			// 6c1, v1.1 item 8).
+			fetch: async (txid): Promise<Buffer | null> => {
+				const backend = this._chainBackend;
+				if (!backend) throw new Error('No chain backend');
+				try {
+					return await backend.getTransaction(txid);
+				} catch (error) {
+					// The backend's unavailability is a failed fetch; any other
+					// answer is the server saying it has no such transaction,
+					// an absence (the invalid answer's prevouts reason).
+					if (error instanceof ChainBackendUnavailableError) throw error;
+					return null;
+				}
+			}
 		});
 
 		this.chainWatcher.on('block', (height: number) => {
@@ -15214,6 +15249,60 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		return { ok: false, error: `Channel is not closed (state ${state})` };
+	}
+
+	/**
+	 * Cancel the channel's released asset conversion (#2151 Step 6c1,
+	 * section 4): the manager checks, records and broadcasts it, then the
+	 * node sends the recorded cancel once more, awaited, for `broadcastOk`.
+	 * The second send is benign: a duplicate rejection counts as sent, and
+	 * the per-block rebroadcast covers a failure. `broadcastError` carries
+	 * the backend's reason. A refusal throws its text.
+	 */
+	async cancelConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<IConversionCancelResult> {
+		const result = await this.channelManager.cancelConversion(
+			channelId,
+			options
+		);
+		let broadcastOk = false;
+		let broadcastError: string | undefined;
+		try {
+			const raw = this.recordedConversionCancel(
+				result.channelId,
+				result.cancelTxid
+			);
+			if (this.chainWatcher) await this.chainWatcher.broadcastTransaction(raw);
+			else if (this._chainBackend)
+				await this._chainBackend.broadcastTransaction(raw.toString('hex'));
+			else throw new Error('No chain backend');
+			broadcastOk = true;
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			// Only the known duplicate rejections count as sent (#921).
+			broadcastOk = isDuplicateBroadcastRejection(msg);
+			if (!broadcastOk) broadcastError = msg;
+		}
+		return {
+			...result,
+			broadcastOk,
+			...(broadcastError !== undefined && { broadcastError })
+		};
+	}
+
+	/** The recorded cancel whose txid is `txid`, read back from the row: what is sent is what is recorded. */
+	private recordedConversionCancel(id: string, txid: string): Buffer {
+		const storage = this.storage as unknown as SqliteStorage | null;
+		const readers = storage ? finalBranchReaders(storage) : undefined;
+		if (!storage || !readers) throw new Error('The cancel is not recorded');
+		for (const r of storage.releasedFinalConversions(id)) {
+			const row = readers.conversionCancelled(id, r.digest);
+			if (row && bitcoin.Transaction.fromHex(row.transaction).getId() === txid)
+				return Buffer.from(row.transaction, 'hex');
+		}
+		throw new Error('The cancel is not recorded');
 	}
 
 	/**
