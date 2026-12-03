@@ -91,6 +91,14 @@ export const CONVERSION_ADOPTED_REASON = 'Asset conversion adopted';
  */
 export const CONVERSION_REVERTED_REASON = 'Asset conversion reverted';
 
+/**
+ * The withdrawal reason of a conversion a close of its parent ended (#2151
+ * Step 6c2, section 2.2), the revert's twin: the record is closed, nothing
+ * is dropped, and no host hears `abandonConversion`.
+ */
+export const CONVERSION_PARENT_CLOSED_REASON =
+	'Asset conversion ended by a parent close';
+
 /** A canonical reason's limit in bytes, the conversion's REASON_LIMIT. */
 export const CONVERSION_REASON_LIMIT = 200;
 
