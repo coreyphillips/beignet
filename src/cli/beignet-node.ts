@@ -131,6 +131,7 @@ import {
 	spliceFeeSats
 } from '../lightning/channel/splice-weight';
 import { ASSET_CONVERSION_CANCEL_TEXTS } from '../lightning/channel/asset-conversion-transport';
+import { FINAL_CONVERSION_TEXTS } from '../lightning/storage/final-conversion-exits';
 import type { IConversionCancelResult } from '../lightning/channel/asset-opening-provider';
 import {
 	COMPOSITE_SPLICE_RETENTION_MS,
@@ -2359,7 +2360,8 @@ export function jitInvoiceError(err: unknown): unknown {
 /**
  * Whether an engine error is a refusal of the conversion cancel (#2151
  * Step 6c1, section 9): one of its exact texts, or one of the three that
- * take a suffix.
+ * take a suffix. The reservation read's own unreadable text (walletHeld)
+ * is the unreadable refusal too (v1.2 item 4).
  */
 function isConversionCancelRefusal(message: string): boolean {
 	const T = ASSET_CONVERSION_CANCEL_TEXTS;
@@ -2375,7 +2377,8 @@ function isConversionCancelRefusal(message: string): boolean {
 		T.closedChannel,
 		T.conflicted,
 		T.noChain,
-		T.noFeerate
+		T.noFeerate,
+		FINAL_CONVERSION_TEXTS.walletHeld
 	];
 	const prefixed: string[] = [T.unreadable, T.hostFailed, T.invalid];
 	return (
