@@ -9,9 +9,11 @@
  * arrives as one header at H + 5; and a spend scan of the parent read from
  * chain A at H + 1 answers after the header H + 5 of chain B (the report
  * mark). PC20b: the stale close is cleared at the candidate's report at a
- * height, and a recorded exit switches only at the next report. Each case
- * runs on both pairs: the plain parent (a conversion to an asset) and the
- * asset parent (to bitcoin).
+ * height, and a recorded exit switches only at the next report. PC20f and
+ * PC20g are the code worker's survivor pins: the listing at the row, and a
+ * stale report's mark that ends with its call. Each case runs on both
+ * pairs: the plain parent (a conversion to an asset) and the asset parent
+ * (to bitcoin).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -25,9 +27,12 @@ import {
 	candidateTx,
 	closeOf,
 	exitOn,
+	hasDepth,
 	listedState,
+	parentOutpoint,
 	parentTx,
 	recordedBranch,
+	spent,
 	watchCandidateOutput,
 	type IWatchedCandidate
 } from './helpers/conversion-two-exits';
@@ -60,6 +65,14 @@ interface IBWorld {
 	block(t: number): Promise<void>;
 	/** The next spend scan of the parent holds its read until `release`. */
 	hold(): () => void;
+	/** From now on each spend scan of the parent holds its read, per side, until released in order. */
+	queue(): void;
+	/** Side i's held scans. */
+	queued(i: 0 | 1): number;
+	/** Release side i's oldest held scan. */
+	releaseFirst(i: 0 | 1): void;
+	/** Stop holding, and release every held scan. */
+	releaseAll(): void;
 	stop(): void;
 }
 
@@ -77,6 +90,8 @@ async function bWorld(
 	const ws: IWatchedCandidate[] = [];
 	let armed = false;
 	let gate: Promise<void> = Promise.resolve();
+	let queueing = false;
+	const queues: (() => void)[][] = [[], []];
 	for (const i of [0, 1] as const) {
 		const w = await watchCandidateOutput(x, i, 0, {
 			parentHeight: P,
@@ -90,6 +105,17 @@ async function bWorld(
 			.stub(w.backend, 'getScriptHashHistory')
 			.callsFake(
 				async (sh: string): Promise<{ txid: string; height: number }[]> => {
+					if (
+						queueing &&
+						sh === psh &&
+						(new Error().stack ?? '').includes('checkFundingSpent')
+					) {
+						const snap = await read(sh);
+						await new Promise<void>((done): void => {
+							queues[i].push(done);
+						});
+						return snap;
+					}
 					if (
 						armed &&
 						sh === psh &&
@@ -164,6 +190,15 @@ async function bWorld(
 				armed = false;
 				open();
 			};
+		},
+		queue: (): void => {
+			queueing = true;
+		},
+		queued: (i): number => queues[i].length,
+		releaseFirst: (i): void => queues[i].shift()?.(),
+		releaseAll: (): void => {
+			queueing = false;
+			for (const q of queues) for (const done of q.splice(0)) done();
 		},
 		stop: (): void => {
 			for (const w of ws) w.stop();
@@ -280,6 +315,79 @@ describe('Asset conversion stuck 7 (#2151 Step 6c2, PC20 and PC20b: the stale cl
 					await w.block(H + 6);
 					expectNothingEnded(w, 'in flight');
 				} finally {
+					w.stop();
+				}
+			});
+
+			it('PC20f. at its row each side still lists the channel FORCE_CLOSED, holds the close and has no depth, and so at the next report (section 2.3 step 7, left out; the survivor pin of pc-depth-update)', async () => {
+				const w = await bWorld(s, kind);
+				try {
+					w.chainA();
+					for (let t = H; t <= H + 5; t++) await w.block(t);
+					const at = (what: string): void => {
+						for (const i of [0, 1] as const) {
+							expect(
+								parentClosedRows(w.x, i),
+								what + ': side ' + i + "'s row"
+							).to.have.length(1);
+							expect(
+								listedState(w.x, i),
+								what + ': side ' + i + ', listed'
+							).to.equal(ChannelState.FORCE_CLOSED);
+							expect(
+								closeOf(w.x.p.managers[i], w.x.p.id)?.txid,
+								what + ': side ' + i + ', the close'
+							).to.equal(w.close.getId());
+							expect(
+								hasDepth(w.x, i),
+								what + ': side ' + i + ', no depth'
+							).to.equal(false);
+						}
+					};
+					at('the row');
+					await w.block(H + 6);
+					at('the next report');
+				} finally {
+					w.stop();
+				}
+			});
+
+			it('PC20g. a spend scan of the parent read at H + 4 answers after the header H + 5, while the H + 5 scan is still out: its stale report writes nothing, and a direct report of the same close, with no mark, then writes the row (v1.2 item 1, the mark lives for one call; the survivor pin of pc-mark-clear)', async () => {
+				const w = await bWorld(s, kind);
+				try {
+					w.chainA();
+					for (let t = H; t <= H + 3; t++) await w.block(t);
+					w.queue();
+					for (const v of w.ws) v.backend.newBlock(H + 4);
+					await settleLong(w.x.p);
+					for (const v of w.ws) v.backend.newBlock(H + 5);
+					await settleLong(w.x.p);
+					for (const i of [0, 1] as const)
+						expect(
+							w.queued(i),
+							'fixture: side ' + i + "'s two scans held"
+						).to.equal(2);
+					for (const i of [0, 1] as const) w.releaseFirst(i);
+					await settleLong(w.x.p);
+					expectNothingEnded(w, 'the stale report');
+					for (const i of [0, 1] as const)
+						expect(
+							closeOf(w.x.p.managers[i], w.x.p.id)?.txid,
+							'fixture: side ' + i + ' saw the close'
+						).to.equal(w.close.getId());
+					for (const i of [0, 1] as const)
+						spent(w.x, i, w.close, H, parentOutpoint(w.x));
+					await settleLong(w.x.p);
+					for (const i of [0, 1] as const)
+						expect(
+							parentClosedRows(w.x, i).map((r): unknown => [
+								r.closeTxid,
+								r.height
+							]),
+							'side ' + i + ': the direct report writes the row'
+						).to.deep.equal([[w.close.getId(), H]]);
+				} finally {
+					w.releaseAll();
 					w.stop();
 				}
 			});

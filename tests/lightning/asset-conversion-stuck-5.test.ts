@@ -6,11 +6,13 @@
  * the parent does (first in the mempool, then confirmed). These reports
  * carry no report mark, so they count at the manager's tip (v1.2 item 1).
  * PC3 is a guard, green at base, with PC4 its positive control in the same
- * run. Each case runs on both pairs: the plain parent (a conversion to an
- * asset) and the asset parent (to bitcoin).
+ * run. PC4b is the code worker's survivor pin of section 2.3's step 7,
+ * which the code leaves out. Each case runs on both pairs: the plain parent
+ * (a conversion to an asset) and the asset parent (to bitcoin).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
+import { ChannelState } from '../../src/lightning/channel/types';
 import { scratch } from './helpers/channel-type-pairs';
 import { refusesClose } from './helpers/conversion-funding';
 import {
@@ -19,7 +21,12 @@ import {
 	PAIRS,
 	quietOf
 } from './helpers/conversion-lock';
-import { branchOf } from './helpers/conversion-two-exits';
+import {
+	branchOf,
+	closeOf,
+	hasDepth,
+	listedState
+} from './helpers/conversion-two-exits';
 import {
 	digestOf,
 	lastAttemptRow,
@@ -141,6 +148,24 @@ describe('Asset conversion stuck 5 (#2151 Step 6c2, PC3 to PC12: the parent clos
 							height: w.H
 						}
 					]);
+			});
+
+			it('PC4b. at the row each side still lists the channel FORCE_CLOSED, holds the close and has no depth: nothing reads the depth again there (section 2.3 step 7, left out; the survivor pin of pc-depth-update)', async () => {
+				const w = await p9World(s, kind, 'timer');
+				await toTheRow(w);
+				for (const i of [0, 1] as const) {
+					expect(parentClosedRows(w.x, i), 'fixture: side ' + i).to.have.length(
+						1
+					);
+					expect(listedState(w.x, i), 'side ' + i + ': listed').to.equal(
+						ChannelState.FORCE_CLOSED
+					);
+					expect(
+						closeOf(w.x.p.managers[i], w.x.p.id)?.txid,
+						'side ' + i + ': the close'
+					).to.equal(w.close.getId());
+					expect(hasDepth(w.x, i), 'side ' + i + ': no depth').to.equal(false);
+				}
 			});
 
 			it('PC5. at the row each side closes its attempt record with "Asset conversion ended by a parent close" (section 2.3 step 3)', async () => {
