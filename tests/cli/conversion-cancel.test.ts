@@ -47,6 +47,9 @@ const REFUSALS = [
 	'This channel has no released asset conversion to cancel',
 	'Asset conversion was reverted',
 	'Asset conversion records cannot be read: Invalid conversion exits',
+	// The reservation read's own text, the unreadable refusal alone (v1.2
+	// item 4, the diff review's MUST-2).
+	'Asset conversion records cannot be read; wallet funding is held',
 	'This side added no input to the conversion, so only the peer can cancel it',
 	'Asset conversion cannot be cancelled once its lock is on disk',
 	'Asset conversion cannot be cancelled once an exit is requested',
