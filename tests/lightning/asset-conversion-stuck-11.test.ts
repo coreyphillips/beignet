@@ -1,7 +1,8 @@
 /**
  * #2151 Step 6c2, contract section 8, the probe-E forms (v1.1 item 3, v1.2
  * items 2, 5, 6 and 7): S1-E, S2-E, S3-E, S6-E, S7-E, S8-E, S12-E, S15-E,
- * S16-E, S17-E (a start and a reconnect after the stuck row) and S17b.
+ * S16-E, S17-E (a start and a reconnect after the stuck row) and S17b,
+ * with the code worker's survivor pin S18-E.
  * Probe E's world with v1.2 item 2's two-coin recipe: both hosts'
  * confirmation throws, both lock, absences at three rising tips, then
  * `dropCandidate` on each side. Only the taker adopts, with no
@@ -145,6 +146,28 @@ describe('Asset conversion stuck 11 (#2151 Step 6c2, the probe-E forms: an adopt
 					watchCalls(x, x.K, mark),
 					'after a restart, one per input'
 				).to.equal(indices.length);
+			});
+
+			it("S18-E. after the reconcile the taker's candidate reported at a height leaves its live entry's input watches: the reconciled watches' follow rule drops none it did not arm (v1.1 items 3 and 15; the survivor pin of s-follow-live)", async () => {
+				const x = await eWorld(s, kind);
+				expect(entryOf(x, x.K), "fixture: the taker's entry").to.not.equal(
+					undefined
+				);
+				const indices = releaseIndices(x, x.K);
+				const armed = (): number[] =>
+					portOf(x, x.K)
+						.armedFor(x.p.id)
+						.filter((w): boolean => w.candidate === x.cand)
+						.map((w): number => w.inputIndex);
+				expect(armed(), 'fixture: armed').to.deep.equal(indices);
+				const unwatches = portOf(x, x.K).unwatches.length;
+				report(x, x.K, x.cand, PAIR_HEIGHT + 2);
+				await settleLong(x.p);
+				expect(armed(), 'kept').to.deep.equal(indices);
+				expect(
+					portOf(x, x.K).unwatches.length - unwatches,
+					'no unwatch'
+				).to.equal(0);
 			});
 
 			it('S2-E. after the stuck row a start of the taker arms no input watch (v1.1 item 3, change 7)', async () => {

@@ -5,7 +5,8 @@
  * 5): every revert's member 14 call carries `cause: 'conflict'`, through
  * 6a's hook by cast, 6b's exchange and 6c1's unreleased-peer rule. S12 has
  * the stuck row's offer as its positive control in the same run; S16 is a
- * guard, green at base. Each case runs on both pairs: the plain parent (a
+ * guard, green at base. S18b is the code worker's survivor pin of the
+ * watches' follow rule. Each case runs on both pairs: the plain parent (a
  * conversion to an asset) and the asset parent (to bitcoin).
  */
 import { expect } from 'chai';
@@ -206,6 +207,48 @@ describe('Asset conversion stuck 9 (#2151 Step 6c2, S8, S12, S16 to S18 and H1)'
 							(a, b): number => a - b
 						)
 					);
+			});
+
+			it("S18b. the reconciled candidate's input watches stay at its report in the mempool and at another funding's report at a height; its own report at a height then drops them (v1.1 item 15; the survivor pins of s-follow-mempool and s-follow-candidate)", async () => {
+				const r = await stuckRun(s, kind);
+				const armed = [0, 1].map((i): number[] => armedOf(r, i as 0 | 1));
+				for (const i of [0, 1] as const)
+					expect(
+						armed[i],
+						'fixture: side ' + i + ' armed'
+					).to.have.length.greaterThan(0);
+				const unwatches = [0, 1].map(
+					(i): number => portOf(r, i as 0 | 1).unwatches.length
+				);
+				for (const i of [0, 1] as const) report(r, i, r.cand, 0, true);
+				for (const i of [0, 1] as const) {
+					expect(
+						armedOf(r, i),
+						'side ' + i + ': kept in the mempool'
+					).to.deep.equal(armed[i]);
+					expect(
+						portOf(r, i).unwatches.length - unwatches[i],
+						'side ' + i + ': no unwatch in the mempool'
+					).to.equal(0);
+				}
+				for (const i of [0, 1] as const)
+					report(r, i, r.parent, PAIR_HEIGHT - 10);
+				for (const i of [0, 1] as const) {
+					expect(
+						armedOf(r, i),
+						'side ' + i + ": kept at the parent's report"
+					).to.deep.equal(armed[i]);
+					expect(
+						portOf(r, i).unwatches.length - unwatches[i],
+						'side ' + i + ": no unwatch at the parent's report"
+					).to.equal(0);
+				}
+				for (const i of [0, 1] as const) report(r, i, r.cand, PAIR_HEIGHT + 1);
+				for (const i of [0, 1] as const)
+					expect(
+						armedOf(r, i),
+						'side ' + i + ': control, dropped'
+					).to.deep.equal([]);
 			});
 
 			it("H1. every revert's member 14 call carries cause conflict: 6a's hook by cast, 6b's exchange, and 6c1's unreleased-peer rule (section 2.4, v1.1 item 5)", async () => {
