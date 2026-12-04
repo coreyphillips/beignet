@@ -422,6 +422,7 @@ export async function finalForwardWorld(
 			) => unknown,
 			minimum: cm.finalRemoteHtlcMinimum.bind(cm) as (id: Buffer) => bigint,
 			peer: cm.getPeerForChannel.bind(cm) as (id: Buffer) => string | undefined,
+			count: cm.countChannelsWithPeer.bind(cm) as (pubkey: string) => number,
 			add: cm.addHtlc.bind(cm) as (...args: unknown[]) => ChannelResult,
 			fulfil: cm.fulfillHtlc.bind(cm) as (...args: unknown[]) => ChannelResult,
 			fail: cm.failHtlc.bind(cm) as (...args: unknown[]) => ChannelResult,
@@ -527,6 +528,12 @@ export async function finalForwardWorld(
 			},
 			finalRemoteHtlcMinimum: (id: Buffer): bigint =>
 				findLane(side, id) ? 1000n : orig.minimum(id),
+			// The manager counts its final channels with a peer, as the final
+			// transport tracks them.
+			countChannelsWithPeer: (pubkey: string): number =>
+				orig.count(pubkey) +
+				mine.filter((l) => nodes[peerOf(l, side)].getNodeId() === pubkey)
+					.length,
 			getPeerForChannel: (id: Buffer): string | undefined => {
 				const l = findLane(side, id);
 				return l ? nodes[peerOf(l, side)].getNodeId() : orig.peer(id);
