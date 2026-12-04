@@ -10,7 +10,10 @@ const phases = [
 	'construction_checkpoint',
 	// An asset conversion's terms and its reply (#2151), on subtype 98 only.
 	'conversion_terms',
-	'conversion_reply'
+	'conversion_reply',
+	// A refused update layout and its reason (#2187 Step 3a, 5.1), on
+	// subtype 100 only.
+	'layout_refused'
 ] as const;
 type Phase = (typeof phases)[number];
 /** The phases that carry a chunked object. */
@@ -29,6 +32,8 @@ export const ASSET_OPEN_OBJECT_LIMIT = 4 * 1024 * 1024;
 const CONVERSION_TERMS_LIMIT = 65568;
 /** A conversion_reply: a one-byte verdict and a reason of at most 200 bytes. */
 const CONVERSION_REPLY_LIMIT = 201;
+/** A layout_refused reason: 1 to 256 bytes (#2187 Step 3a, 5.1). */
+const LAYOUT_REFUSED_LIMIT = 256;
 
 export interface IAssetOpenConsent {
 	attempt: Buffer;
@@ -93,6 +98,16 @@ function validateFrame(frame: IAssetOpenFrame): void {
 	)
 		throw new Error('Invalid asset conversion frame');
 	if (phase === 'conversion_reply') return;
+	if (phase === 'layout_refused') {
+		if (
+			offset !== 0 ||
+			total !== bytes.length ||
+			total < 1 ||
+			total > LAYOUT_REFUSED_LIMIT
+		)
+			throw new Error('Invalid asset update refusal frame');
+		return;
+	}
 	if (
 		phase === 'layout_ack' ||
 		phase === 'final_ack' ||

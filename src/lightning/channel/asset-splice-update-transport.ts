@@ -2,7 +2,13 @@ import {
 	encodeStartBatchMessage,
 	decodeStartBatchMessage
 } from '../message/splice';
-import { assetUpdateHistory } from '../storage/asset-update-history';
+import {
+	assetUpdateHistory,
+	rememberedAssetUpdate,
+	type AssetUpdateEndRecord,
+	type IAssetUpdatePeerRecord
+} from '../storage/asset-update-history';
+import { declineReason, encodeBolt1String } from '../message/field-rules';
 import { sha256 } from '../crypto/provider';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import {
@@ -21,16 +27,20 @@ import {
 import { MessageType as M } from '../message/types';
 import {
 	AssetUpdateFundingUnavailable,
+	AssetUpdateRefused,
 	type AssetSpliceUpdateBatch
 } from './asset-splice-update-batch';
+import { AssetUpdateFundingBusy } from './asset-splice-update-ledger';
 import { completeAssetOpeningHost } from './asset-opening-coordinator';
 import { completeAssetSpliceHost } from './asset-splice-transport';
 import type { IAuxiliaryDualFunding } from './asset-opening-provider';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import {
-	decodeAssetUpdateIntent,
-	encodeAssetUpdateIntent
+	encodeAssetUpdateIntent,
+	malformedAsAssetUpdateFail,
+	readAssetUpdateIntent,
+	type AssetUpdateIntentVersion
 } from './asset-splice-update-intent';
 import type {
 	IAssetSpliceUpdateHost,
@@ -38,17 +48,13 @@ import type {
 } from './asset-splice-update-provider';
 
 type Phase = 'layout' | 'layout_ack' | 'authorization' | 'exit' | 'final';
-type Entry = {
-	kind: 'asset-update-peer';
-	height: string;
-	attempt: string;
-	origin: boolean;
-	bytes: string;
-};
+type Entry = IAssetUpdatePeerRecord;
 type Session = {
 	id: string;
 	peer: string;
 	entry: Entry;
+	/** The intent's version, for a batch built after a reconnect (#2187 Step 3a, v1.1 SHOULD-6). */
+	version: AssetUpdateIntentVersion;
 	changes: AssetUpdateChange[];
 	ack: boolean;
 	batch?: AssetSpliceUpdateBatch;
@@ -74,6 +80,14 @@ interface Params {
 	 */
 	payments?: boolean;
 }
+/** The update host, with the payments declaration and pre-check it may have (#2187 Step 3a, section 2). */
+type UpdateHost = IAssetSpliceUpdateHost &
+	Partial<
+		Pick<
+			IAuxiliaryDualFunding,
+			'assetSplicePaymentsVersion' | 'checkAssetUpdate'
+		>
+	>;
 const limit = 20;
 const phaseLimit = (phase: Phase) =>
 	phase === 'layout'
@@ -86,6 +100,25 @@ const heightBytes = (n: bigint) => {
 	b.writeBigUInt64BE(n);
 	return b;
 };
+/** The longest `layout_refused` reason (#2187 Step 3a, 5.1). */
+const REFUSAL_LIMIT = 256;
+/**
+ * A refusal's text as `layout_refused` carries it (#2187 Step 3a, 5.1 with
+ * v1.1 SHOULD-3): under BOLT 1's string rules, else escaped as the
+ * conversion's reply escapes its reason, cut at 256 bytes on a code point
+ * boundary; never empty.
+ */
+function refusalReason(text: string): Buffer {
+	let b: Buffer;
+	try {
+		b = encodeBolt1String(text, 'layout_refused reason');
+	} catch {
+		b = Buffer.from(declineReason(Buffer.from(text, 'utf8')), 'utf8');
+	}
+	let n = Math.min(b.length, REFUSAL_LIMIT);
+	while (n > 0 && n < b.length && (b[n] & 0xc0) === 0x80) n--;
+	return n ? b.subarray(0, n) : Buffer.from('Asset update refused');
+}
 function attempt(id: string, height: bigint, intent: Buffer) {
 	return sha256(
 		Buffer.concat([
@@ -174,9 +207,13 @@ export class AssetSpliceUpdateTransport {
 	>();
 	private connections = new Map<string, symbol>();
 	private queues = new Map<string, { tail: Promise<void>; pending: number }>();
+	/** Heights whose round failed at or after this side's offer (#2187 Step 3a, 5.5). */
+	private stuck = new Map<string, bigint>();
+	/** Channels whose dropped intent's replacement waits (#2187 Step 3a, 4.7 and 4.8). */
+	private replacing = new Set<string>();
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime,
-		private readonly host: IAssetSpliceUpdateHost,
+		private readonly host: UpdateHost,
 		private readonly channel: (id: string) => Params | undefined,
 		private readonly currentHeight: (id: string) => number | undefined,
 		private readonly send: (peer: string, type: number, raw: Buffer) => void,
@@ -228,18 +265,58 @@ export class AssetSpliceUpdateTransport {
 	private head(id: string) {
 		return this.runtime.storage.assetSpliceUpdateHead(id);
 	}
+	/** The standing record at a height: refused and dropped attempts are skipped (#2187 Step 3a, 3.6). */
 	private remembered(id: string, height: bigint) {
+		return rememberedAssetUpdate(this.runtime.storage, id, height);
+	}
+	/** An intent stage of either version at a height, read from the history (#2187 Step 3a, 4.6). */
+	private staged(id: string, height: bigint): boolean {
+		const stages = assetUpdateHistory(this.runtime.storage, id).stages;
+		return stages.has(height + '/intent') || stages.has(height + '/intent-v2');
+	}
+	/** Any record of an attempt at a height, refused or not (#2187 Step 3a, 5.2). */
+	private recorded(id: string, height: bigint, digest: string): boolean {
 		return this.runtime.storage
 			.readAssetSpliceJournal<Entry>(id)
+			.records.some(
+				(r): boolean =>
+					r.kind === 'asset-update-peer' &&
+					r.height === String(height) &&
+					r.attempt === digest
+			);
+	}
+	/**
+	 * This side's own intent at a height when an `asset-update-dropped` of
+	 * it follows it, the last record there (#2187 Step 3a, 4.7 with v1.1
+	 * SHOULD-1): the trigger of its replacement, read from the journal.
+	 */
+	private droppedAt(id: string, height: bigint): Entry | undefined {
+		const records = this.runtime.storage
+			.readAssetSpliceJournal<Entry | AssetUpdateEndRecord>(id)
 			.records.filter(
-				(r) => r.kind === 'asset-update-peer' && r.height === String(height)
-			)
-			.pop();
+				(r): boolean =>
+					(r.kind === 'asset-update-peer' ||
+						r.kind === 'asset-update-dropped') &&
+					r.height === String(height)
+			);
+		let last = -1;
+		for (const [i, r] of records.entries())
+			if (r.kind === 'asset-update-peer') last = i;
+		const entry = records[last] as Entry | undefined;
+		return entry?.origin &&
+			records
+				.slice(last + 1)
+				.some(
+					(r): boolean =>
+						r.kind === 'asset-update-dropped' && r.attempt === entry.attempt
+				)
+			? entry
+			: undefined;
 	}
 	private session(id: string, p: Params, entry: Entry) {
 		const existing = this.sessions.get(id);
 		if (existing?.entry.attempt === entry.attempt) return existing;
-		const changes = decodeAssetUpdateIntent(
+		const { version, changes } = readAssetUpdateIntent(
 			id,
 			p.originalInitiator,
 			Buffer.from(entry.bytes, 'hex')
@@ -249,6 +326,7 @@ export class AssetSpliceUpdateTransport {
 			id,
 			peer: p.peer,
 			entry,
+			version,
 			changes,
 			ack: false,
 			sent: new Set(),
@@ -277,7 +355,11 @@ export class AssetSpliceUpdateTransport {
 			origin,
 			bytes: bytes.toString('hex')
 		};
-		const changes = decodeAssetUpdateIntent(id, p.originalInitiator, bytes);
+		const { version, changes } = readAssetUpdateIntent(
+			id,
+			p.originalInitiator,
+			bytes
+		);
 		checkAuthor(changes, origin, p.originalInitiator);
 		let session: Session | null = null;
 		const batch = this.runtime.storage.assetSpliceUpdateBatch(
@@ -288,22 +370,35 @@ export class AssetSpliceUpdateTransport {
 			() =>
 				!session || this.sessions.get(id) === session
 					? this.currentHeight(id)
-					: undefined
+					: undefined,
+			version
 		);
-		if (existing?.attempt !== digest) {
+		if (existing?.entry.attempt !== digest) {
 			// Crossed unsigned requests are sequenced by the original channel opener. Published offers can only replay.
+			// The stage is read directly, since the head also counts a peer's
+			// standing version 2 record (#2187 Step 3a, 4.5 and 4.6). The
+			// acceptor takes the opener's next layout over the opener's own
+			// unstaged version 2 record, which the opener dropped (4.7).
 			if (
 				existing &&
-				(this.head(id).inProgress || existing.origin === p.originalInitiator)
+				(this.staged(id, height) ||
+					(existing.entry.origin === p.originalInitiator &&
+						!(!p.originalInitiator && !origin && existing.version === 2)))
 			)
 				throw Error('Another asset update has priority at this height');
+			// The host judges each new attempt before its record (#2187 Step 3a, section 2).
+			batch.check(this.host);
 			this.runtime.storage.appendAssetSpliceEvent(
 				id,
 				this.runtime.storage.readAssetSpliceJournal(id),
 				e
 			);
 		}
-		session = this.session(id, p, existing?.attempt === digest ? existing : e);
+		session = this.session(
+			id,
+			p,
+			existing?.entry.attempt === digest ? existing.entry : e
+		);
 		session.batch ??= batch;
 		session.awaitingAdmission = false;
 		return session;
@@ -352,6 +447,32 @@ export class AssetSpliceUpdateTransport {
 		s.sent.add(phase);
 	}
 	async start(id: string, changes: readonly AssetUpdateChange[]) {
+		const p = this.ready(id);
+		// With the payments pair the payment layer owns every HTLC and its
+		// ids, and a fee round is version 2 (#2187 Step 3a, 4.1).
+		if (p.payments && changes.some((c): boolean => c.kind !== 'fee'))
+			throw Error(
+				'Asset update starts take fee changes only with the payments pair'
+			);
+		await this.begin(id, p, changes, p.payments ? 2 : 1);
+	}
+	/**
+	 * A round of the payment layer (#2187 Step 3a, 4.1): with the payments
+	 * pair version 2 and any change; without it version 1, with no add, and
+	 * each malformed fail as its 34-byte fail. Internal: tests call it now
+	 * and the outbox will.
+	 */
+	async startPaymentRound(
+		id: string,
+		changes: readonly AssetUpdateChange[]
+	): Promise<void> {
+		const p = this.ready(id);
+		if (!p.payments && changes.some((c): boolean => c.kind === 'add'))
+			throw Error('Asset HTLC adds need the payments pair with the peer');
+		await this.begin(id, p, ...this.versioned(p, changes));
+	}
+	/** A local start's channel and funding (UT:336-345 at the base). */
+	private ready(id: string): Params {
 		const p = this.channel(id);
 		if (!p)
 			throw Error('Asset update requires an established enrolled channel');
@@ -362,25 +483,106 @@ export class AssetSpliceUpdateTransport {
 			throw Error(
 				this.refusal(id) ?? 'Asset update is waiting for verified live funding'
 			);
+		return p;
+	}
+	/** The version the pair gives, and a malformed fail without it as its 34-byte fail (#2187 Step 3a, 4.1). */
+	private versioned(
+		p: Params,
+		changes: readonly AssetUpdateChange[]
+	): [readonly AssetUpdateChange[], AssetUpdateIntentVersion] {
+		return p.payments
+			? [changes, 2]
+			: [
+					changes.map(
+						(c): AssetUpdateChange =>
+							c.kind === 'malformed' ? malformedAsAssetUpdateFail(c) : c
+					),
+					1
+			  ];
+	}
+	private async begin(
+		id: string,
+		p: Params,
+		changes: readonly AssetUpdateChange[],
+		version: AssetUpdateIntentVersion
+	): Promise<void> {
 		checkAuthor(changes, true, p.originalInitiator);
-		const raw = encodeAssetUpdateIntent(id, p.originalInitiator, changes);
+		const raw = encodeAssetUpdateIntent(
+			id,
+			p.originalInitiator,
+			changes,
+			version
+		);
 		const current = this.connectionCurrent(id, p.peer);
-		await this.run(id, async () => {
-			const refused = this.refusal(id);
-			if (refused) throw Error(refused);
-			if (
-				this.held(id) &&
-				changes.some((c) => c.kind === 'add' || c.kind === 'fee')
-			)
-				throw Error(ASSET_CONVERSION_TEXTS.held);
-			if (!current())
-				throw Error('Asset update channel disconnected before admission');
-			const h = this.head(id);
-			if (h.inProgress)
-				throw Error('Another asset update is awaiting settlement');
-			const s = this.remember(id, p, h.nextNumber, true, raw);
-			await this.drive(s, p);
-		});
+		await this.run(id, () => this.local(id, p, raw, changes, current));
+	}
+	/** A local round's admission in the channel's queue (UT:350-363 at the base). */
+	private async local(
+		id: string,
+		p: Params,
+		raw: Buffer,
+		changes: readonly AssetUpdateChange[],
+		current: () => boolean
+	): Promise<void> {
+		const refused = this.refusal(id);
+		if (refused) throw Error(refused);
+		if (
+			this.held(id) &&
+			changes.some((c): boolean => c.kind === 'add' || c.kind === 'fee')
+		)
+			throw Error(ASSET_CONVERSION_TEXTS.held);
+		if (!current())
+			throw Error('Asset update channel disconnected before admission');
+		const h = this.head(id);
+		if (h.inProgress)
+			throw Error('Another asset update is awaiting settlement');
+		const s = this.remember(id, p, h.nextNumber, true, raw);
+		await this.drive(s, p);
+	}
+	/**
+	 * The replacement of this side's dropped version 2 intent at the head's
+	 * next height (#2187 Step 3a, 4.7 with v1.1 SHOULD-1): its fulfils,
+	 * fails and fee, else a fee round at the committed feerate, formed as
+	 * `startPaymentRound` would. Read from the journal, so a restart still
+	 * forms it; a head past that height ends it. Runs in the queue.
+	 */
+	private async replace(
+		id: string,
+		p: Params,
+		current: () => boolean
+	): Promise<void> {
+		const head = this.head(id);
+		const dropped = this.droppedAt(id, head.nextNumber);
+		if (!dropped) {
+			this.replacing.delete(id);
+			return;
+		}
+		this.replacing.add(id);
+		const kept = readAssetUpdateIntent(
+			id,
+			p.originalInitiator,
+			Buffer.from(dropped.bytes, 'hex')
+		).changes.filter((c): boolean => c.kind !== 'add');
+		const feeratePerKw =
+			head.committed?.feerate ??
+			this.runtime.storage.loadFinalOpeningSession(id)!.terms
+				.commitmentFeeratePerKw;
+		if (!this.currentHeight(id))
+			throw Error(
+				this.refusal(id) ?? 'Asset update is waiting for verified live funding'
+			);
+		const [changes, version] = this.versioned(
+			p,
+			kept.length ? kept : [{ kind: 'fee', feeratePerKw }]
+		);
+		const raw = encodeAssetUpdateIntent(
+			id,
+			p.originalInitiator,
+			changes,
+			version
+		);
+		await this.local(id, p, raw, changes, current);
+		this.replacing.delete(id);
 	}
 	private sendCommitments(s: Session, wires: Buffer[]) {
 		this.emit(
@@ -419,8 +621,128 @@ export class AssetSpliceUpdateTransport {
 				await this.drive(s, p);
 		}).catch((error) => {
 			if (s.fundingRetry === retry) s.fundingRetry = undefined;
-			this.report(id, String(error));
+			this.failed(id, error);
 		});
+	}
+	/**
+	 * A peer layout this side does not take now (#2187 Step 3a, 5.2), at the
+	 * intake or at a deferred admission (v1.1 MUST-1). A passing reason keeps
+	 * it: an expired funding sample, and with the payments pair a busy
+	 * funding. Otherwise it throws, after answering a lasting refusal with
+	 * `layout_refused` when the peer reads one (the pair, or a version 2
+	 * layout) and this side recorded and staged nothing of it there.
+	 */
+	private declined(
+		id: string,
+		p: Params,
+		height: bigint,
+		digest: Buffer,
+		version: AssetUpdateIntentVersion | undefined,
+		error: unknown,
+		lasting: boolean
+	): void {
+		if (
+			error instanceof AssetUpdateFundingUnavailable ||
+			(p.payments && error instanceof AssetUpdateFundingBusy)
+		)
+			return;
+		const identity = digest.toString('hex');
+		if (
+			(lasting || error instanceof AssetUpdateRefused) &&
+			(p.payments || version === 2) &&
+			!this.recorded(id, height, identity) &&
+			!this.staged(id, height)
+		) {
+			// Sent with no session, in object()'s framing (v1.1 NIT-3).
+			const reason = refusalReason((error as Error).message);
+			this.send(
+				p.peer,
+				BEIGNET_CUSTOM_MESSAGE_TYPE,
+				encodeCustomMessage(
+					BeignetCustomSubtype.ASSET_UPDATE,
+					Buffer.concat([
+						Buffer.from(id, 'hex'),
+						heightBytes(height),
+						encodeAssetOpenFrame({
+							phase: 'layout_refused',
+							attempt: digest,
+							digest,
+							total: reason.length,
+							offset: 0,
+							bytes: reason
+						})
+					])
+				)
+			);
+			if (this.sessions.get(id)?.entry.attempt === identity)
+				this.sessions.delete(id);
+		}
+		throw error;
+	}
+	/**
+	 * The origin's reading of a peer's `layout_refused` (#2187 Step 3a, 5.3):
+	 * taken for this side's own standing record of that attempt, version 2
+	 * or with the pair, before its acknowledgement and any stage. Returns
+	 * the report.
+	 */
+	private refused(
+		id: string,
+		p: Params,
+		height: bigint,
+		f: IAssetOpenFrame
+	): string {
+		const digest = f.attempt.toString('hex');
+		const e = this.remembered(id, height);
+		if (
+			!e?.entry.origin ||
+			e.entry.attempt !== digest ||
+			(!p.payments && e.version !== 2)
+		)
+			return 'Unmatched asset update refusal';
+		const s = this.sessions.get(id);
+		if ((s?.entry.attempt === digest && s.ack) || this.staged(id, height))
+			return 'Asset update refusal after its acknowledgement';
+		this.runtime.storage.appendAssetSpliceEvent(
+			id,
+			this.runtime.storage.readAssetSpliceJournal(id),
+			{
+				kind: 'asset-update-refused',
+				height: String(height),
+				attempt: digest,
+				reason: f.bytes.toString('hex')
+			} satisfies AssetUpdateEndRecord
+		);
+		if (s?.entry.attempt === digest) this.sessions.delete(id);
+		return 'Asset update refused by the peer: ' + declineReason(f.bytes);
+	}
+	/**
+	 * A failed step is reported; one at or after this side's offer marks its
+	 * height as stuck (#2187 Step 3a, 5.5).
+	 */
+	private failed(id: string, error: unknown): void {
+		const s = this.sessions.get(id);
+		if (
+			s &&
+			assetUpdateHistory(this.runtime.storage, id).stages.has(
+				s.entry.height + '/offer'
+			)
+		)
+			this.stuck.set(id, BigInt(s.entry.height));
+		this.report(id, String(error));
+	}
+	/**
+	 * The height whose round failed at or after this side's offer, until the
+	 * head passes it (#2187 Step 3a, 5.5). In memory: unset after a restart
+	 * until the replay fails again.
+	 */
+	roundStuck(id: string): bigint | undefined {
+		const height = this.stuck.get(id);
+		if (height === undefined) return undefined;
+		if (this.head(id).nextNumber > height) {
+			this.stuck.delete(id);
+			return undefined;
+		}
+		return height;
 	}
 	private async drive(s: Session, p: Params): Promise<void> {
 		if (
@@ -440,13 +762,30 @@ export class AssetSpliceUpdateTransport {
 					height !== head.inProgress?.stateNumber
 				)
 					throw Error('Invalid deferred asset update height');
-				this.remember(
-					s.id,
-					p,
-					height,
-					false,
-					Buffer.from(s.entry.bytes, 'hex')
-				);
+				try {
+					this.remember(
+						s.id,
+						p,
+						height,
+						false,
+						Buffer.from(s.entry.bytes, 'hex')
+					);
+				} catch (error) {
+					// Classified as at the intake (#2187 Step 3a, v1.1 MUST-1).
+					this.declined(
+						s.id,
+						p,
+						height,
+						Buffer.from(s.entry.attempt, 'hex'),
+						s.version,
+						error,
+						false
+					);
+					// Kept: a busy funding waits for the next block.
+					if (error instanceof AssetUpdateFundingUnavailable)
+						s.waitingForFunding = true;
+					return;
+				}
 			}
 			if (!s.retained) await this.advance(s, p);
 			const batch = s.batch;
@@ -473,13 +812,19 @@ export class AssetSpliceUpdateTransport {
 			this.object(s, 'layout', Buffer.from(s.entry.bytes, 'hex'));
 		else this.object(s, 'layout_ack', Buffer.from(s.entry.attempt, 'hex'));
 		if (s.entry.origin && !s.ack) return;
+		// A version 2 receiver stages nothing until the origin's offer
+		// arrives, so an origin with no stage knows its peer has none
+		// (#2187 Step 3a, 4.4).
+		if (!s.entry.origin && s.version === 2 && !s.received.get('authorization'))
+			return;
 		s.batch ??= this.runtime.storage.assetSpliceUpdateBatch(
 			s.id,
 			this.runtime.root,
 			BigInt(s.entry.height),
 			s.changes,
 			() =>
-				this.sessions.get(s.id) === s ? this.currentHeight(s.id) : undefined
+				this.sessions.get(s.id) === s ? this.currentHeight(s.id) : undefined,
+			s.version
 		);
 		const b = s.batch;
 		this.object(s, 'authorization', b.offer());
@@ -528,8 +873,10 @@ export class AssetSpliceUpdateTransport {
 	): boolean {
 		const digest = frame.attempt;
 		const head = this.head(id);
-		if (head.inProgress || head.nextNumber !== height + 1n) return false;
-		const entry = this.remembered(id, height);
+		// The stage, not a peer's standing record (#2187 Step 3a, 4.5).
+		if (this.staged(id, head.nextNumber) || head.nextNumber !== height + 1n)
+			return false;
+		const entry = this.remembered(id, height)?.entry;
 		if (!entry || entry.attempt !== digest.toString('hex')) return false;
 		const history = assetUpdateHistory(this.runtime.storage, id),
 			state = history.states.get(height);
@@ -618,6 +965,11 @@ export class AssetSpliceUpdateTransport {
 			current = this.connectionCurrent(id, peer);
 		void this.run(id, async () => {
 			if (!current()) return;
+			// Before a settled replay and the phase check (#2187 Step 3a, v1.1 NIT-3).
+			if (f.phase === 'layout_refused') {
+				this.report(id, String(Error(this.refused(id, p, height, f))));
+				return;
+			}
 			if (this.replaySettled(id, p, height, f)) return;
 			if (
 				f.phase !== 'layout' &&
@@ -661,7 +1013,7 @@ export class AssetSpliceUpdateTransport {
 					height !== head.nextNumber &&
 					height !== head.inProgress?.stateNumber
 				) {
-					if (known?.attempt === f.attempt.toString('hex')) return;
+					if (known?.entry.attempt === f.attempt.toString('hex')) return;
 					// A reconnected peer may have received our revocation before we
 					// received theirs. Its next layout follows the missing revoke again.
 					if (
@@ -674,16 +1026,27 @@ export class AssetSpliceUpdateTransport {
 						return;
 					throw Error('Invalid asset update height');
 				}
-				const decoded = decodeAssetUpdateIntent(
-					id,
-					p.originalInitiator,
-					intent
-				);
-				checkAuthor(decoded, false, p.originalInitiator);
+				let version: AssetUpdateIntentVersion | undefined,
+					lasting = true;
 				try {
+					const read = readAssetUpdateIntent(id, p.originalInitiator, intent);
+					version = read.version;
+					checkAuthor(read.changes, false, p.originalInitiator);
+					// A version 2 intent needs the pair, unless it replays the
+					// standing record (#2187 Step 3a, 4.2).
+					if (version === 2 && !p.payments && known?.entry.attempt !== identity)
+						throw Error(
+							'Asset update intent version 2 needs the payments pair'
+						);
+					// The conversion's refusal, only where a refusal is answered
+					// (#2187 Step 3a, 5.2 with v1.1 SHOULD-2).
+					const refused =
+						p.payments || version === 2 ? this.refusal(id) : undefined;
+					if (refused) throw Error(refused);
+					lasting = false;
 					s = this.remember(id, p, height, false, Buffer.from(intent));
 				} catch (error) {
-					if (!(error instanceof AssetUpdateFundingUnavailable)) throw error;
+					this.declined(id, p, height, f.attempt, version, error, lasting);
 					if (s && !s.completed && s.entry.attempt !== identity)
 						throw Error('Overlapping asset update intents');
 					// Keep at most one authenticated layout in memory. Recheck its
@@ -698,6 +1061,17 @@ export class AssetSpliceUpdateTransport {
 					s.awaitingAdmission = true;
 					s.waitingForFunding = true;
 					return;
+				}
+				// With the pair, a layout it remembers and has not staged is
+				// acked again: its ack may have been lost (#2187 Step 3a, 4.4
+				// with v1.1 MUST-1).
+				if (
+					p.payments &&
+					known?.entry.attempt === identity &&
+					!this.staged(id, height)
+				) {
+					s.sent.delete('layout_ack');
+					s.sent.delete('layout_ack/0');
 				}
 			}
 			if (
@@ -740,7 +1114,7 @@ export class AssetSpliceUpdateTransport {
 				}
 			}
 			await this.drive(s, p);
-		}).catch((e) => this.report(id, String(e)));
+		}).catch((e) => this.failed(id, e));
 	}
 	/** Called for every peer frame, before channel routing can hide an interleaved message. */
 	collect(peer: string, type: number, raw: Buffer): boolean {
@@ -788,7 +1162,7 @@ export class AssetSpliceUpdateTransport {
 					s.peerFrames = active.parts;
 					const p = this.channel(id);
 					if (p?.peer === peer) await this.drive(s, p);
-				}).catch((err) => this.report(id, String(err)));
+				}).catch((err) => this.failed(id, err));
 			}
 			return true;
 		}
@@ -869,7 +1243,7 @@ export class AssetSpliceUpdateTransport {
 				throw Error(
 					'Asset commitment signature arrived outside its declared batch'
 				);
-		}).catch((e) => this.report(id, String(e)));
+		}).catch((e) => this.failed(id, e));
 		return true;
 	}
 	disconnected(peer: string) {
@@ -892,17 +1266,81 @@ export class AssetSpliceUpdateTransport {
 		void this.run(id, async () => {
 			if (!current()) return;
 			const head = this.head(id),
-				e = this.remembered(
+				height = head.inProgress?.stateNumber ?? head.nextNumber,
+				e = this.remembered(id, height);
+			// The opener drops its own unacknowledged version 2 intent when
+			// the pair is not negotiated: with no stage here, the peer staged
+			// nothing of it (#2187 Step 3a, 4.4 and 4.7).
+			if (
+				e &&
+				p.originalInitiator &&
+				e.entry.origin &&
+				e.version === 2 &&
+				!p.payments &&
+				!this.staged(id, height)
+			) {
+				this.runtime.storage.appendAssetSpliceEvent(
 					id,
-					head.inProgress?.stateNumber ?? head.nextNumber
+					this.runtime.storage.readAssetSpliceJournal(id),
+					{
+						kind: 'asset-update-dropped',
+						height: e.entry.height,
+						attempt: e.entry.attempt
+					} satisfies AssetUpdateEndRecord
 				);
-			if (e) await this.drive(this.session(id, p, e), p);
+				this.report(
+					id,
+					String(
+						Error(
+							'Asset update version 2 intent dropped: the payments pair is not negotiated'
+						)
+					)
+				);
+			} else if (e) await this.drive(this.session(id, p, e.entry), p);
+			if (!current()) return;
+			await this.replace(id, p, current).catch((error): void =>
+				this.failed(id, error)
+			);
 			if (!current()) return;
 			const early = this.early.get(id);
 			if (early?.peer === peer) {
 				this.early.delete(id);
 				for (const frame of early.frames) this.custom(peer, frame);
 			}
-		}).catch((e) => this.report(id, String(e)));
+		}).catch((e) => this.failed(id, e));
+	}
+	/**
+	 * Each block (#2187 Step 3a, 4.8 with v1.1 MUST-1): with the payments
+	 * pair, an origin's layout with no ack goes again and a kept peer layout
+	 * is admitted again; a dropped intent's replacement is tried again.
+	 */
+	block(): void {
+		// Only a session that waits, or a waiting replacement, takes a step,
+		// so a channel without the pair runs as before.
+		const waits = (s: Session | undefined): boolean =>
+			!!s &&
+			!s.completed &&
+			((s.entry.origin && !s.ack) || !!s.awaitingAdmission);
+		for (const id of new Set([...this.sessions.keys(), ...this.replacing])) {
+			if (!this.replacing.has(id) && !waits(this.sessions.get(id))) continue;
+			const p = this.channel(id);
+			if (!p || !(this.replacing.has(id) || p.payments)) continue;
+			const current = this.connectionCurrent(id, p.peer);
+			void this.run(id, async (): Promise<void> => {
+				if (!current()) return;
+				const s = this.sessions.get(id);
+				if (p.payments && s?.peer === p.peer && waits(s)) {
+					if (s.entry.origin) {
+						// object() returns on the bare phase key and emit() on
+						// each phase/offset key (v1.1 MUST-1).
+						for (const key of s.sent)
+							if (key === 'layout' || key.startsWith('layout/'))
+								s.sent.delete(key);
+						this.object(s, 'layout', Buffer.from(s.entry.bytes, 'hex'));
+					} else await this.drive(s, p);
+				}
+				if (this.replacing.has(id)) await this.replace(id, p, current);
+			}).catch((e) => this.failed(id, e));
+		}
 	}
 }

@@ -6610,6 +6610,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// A recorded conversion cancel goes again, and an unanswered giver
 		// looks its candidate up (#2151 Step 6c1, sections 5 and 7).
 		this.assetConversion?.block();
+		// An unacknowledged or kept update layout goes again, and a dropped
+		// intent's replacement is tried again (#2187 Step 3a, 4.8).
+		this.assetUpdates?.block();
 		this._applyChannelIndexTipFloor(blockHeight);
 		// Update block height on all channels for CLTV validation
 		for (const channel of this.channels.values()) {

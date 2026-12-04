@@ -53,7 +53,7 @@ import {
 	BeignetCustomSubtype,
 	encodeCustomMessage
 } from '../message/custom';
-import { decodeBolt1String, encodeBolt1String } from '../message/field-rules';
+import { declineReason, encodeBolt1String } from '../message/field-rules';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import {
 	decodeTxAbortMessage,
@@ -976,19 +976,6 @@ function recordContext(
 /** The key of a withdrawn attempt: its channel and its attempt id. */
 const withdrawnKey = (id: string, attempt: Buffer): string =>
 	id + ':' + attempt.toString('hex');
-
-/** A received decline reason, or its bytes escaped when the BOLT 1 rules refuse it. */
-function declineReason(bytes: Buffer): string {
-	try {
-		return decodeBolt1String(bytes, 'conversion_reply reason');
-	} catch {
-		return Array.from(bytes, (b) =>
-			b >= 0x20 && b < 0x7f && b !== 0x5c
-				? String.fromCharCode(b)
-				: '\\x' + b.toString(16).padStart(2, '0')
-		).join('');
-	}
-}
 
 /** A seen candidate's witnesses against the released facts (7.3): the shared key-path spend and every wallet witness. */
 function checkConversionWitnesses(
