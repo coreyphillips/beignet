@@ -151,6 +151,8 @@ describe('#2187 P0 final forwards: the manager, the ledger and the claims', func
 								heard[i].push(id.toString('hex'));
 							}) as never
 						);
+					// A reconnect follows a disconnect.
+					p.disconnect();
 					await p.reconnect();
 					for (const i of [0, 1] as const) {
 						expect(heard[i].length, 'side ' + i).to.be.greaterThan(0);
@@ -502,6 +504,7 @@ describe('#2187 P0 final forwards: the manager, the ledger and the claims', func
 						heard.push(id.toString('hex'));
 					}) as never
 				);
+			asset.disconnect();
 			await asset.reconnect();
 			expect(heard, 'asset reconnect').to.deep.equal([]);
 			const r = await lockRun(s, 'asset');
