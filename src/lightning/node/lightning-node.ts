@@ -32482,10 +32482,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			forward.inHtlcId
 		);
 		if (!entry?.paymentHash.equals(preimageHash)) return false;
-		// NIT 5: toward an away peer, nothing is written each block.
+		// #2187 Step 1, NIT 5: toward an away peer, nothing is written each
+		// block. A shutdown still settles its HTLCs off the chain (section 9,
+		// the diff review's MUST-2): the close waits for them.
+		const inState = this.channelManager.finalOpeningInfo(forward.inChannelId)[0]
+			?.state;
 		if (
-			this.channelManager.finalOpeningInfo(forward.inChannelId)[0]?.state !==
-			ChannelState.NORMAL
+			inState !== ChannelState.NORMAL &&
+			inState !== ChannelState.SHUTTING_DOWN
 		)
 			return false;
 		const [outHex, outPart] = outKey.split(':');
