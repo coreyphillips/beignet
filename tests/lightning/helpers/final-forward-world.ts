@@ -75,7 +75,9 @@ export type AddMode =
 	/** The ledger's next id moves before the add is judged. */
 	| { kind: 'bump' }
 	/** The process stops: nothing of the add is staged. */
-	| { kind: 'stop' };
+	| { kind: 'stop' }
+	/** The add throws, as a transport fault would. */
+	| { kind: 'throw' };
 
 /** How a side's removals (fulfil, fail) of the peer's HTLCs go. */
 export type RemovalMode =
@@ -123,6 +125,17 @@ export interface ILane {
 	undeliveredFulfils: Set<string>;
 	adds: IAddRecord[];
 	log: string[];
+	/** `${offerer}:${id}` of offers that timed out on the chain. */
+	terminal: Set<string>;
+	/** The update status throws (an unreadable ledger). */
+	statusThrows: boolean;
+	/** Malformed fails each side sent: their sha256_of_onion and code. */
+	malformed: Array<{
+		by: Name;
+		id: bigint;
+		sha256OfOnion: Buffer;
+		code: number;
+	}>;
 }
 
 export interface IWorldOptions {
@@ -139,6 +152,8 @@ export interface IWorldOptions {
 	localReady?: boolean;
 	/** Run before B's restore, on every B built (first and restarted). */
 	beforeRestoreB?: (node: LightningNode) => void;
+	/** Every node's acceptable chain hashes (default none: any chain). */
+	chainHashes?: Buffer[];
 }
 
 /** B's forwarding defaults in this world, apart from every other node's. */
@@ -231,7 +246,11 @@ export async function finalForwardWorld(
 	};
 	let current = openStorage();
 	const seed: Record<Name, number> = { A: 1, B: 2, C: 3, D: 4 };
+	const chains: Partial<INodeConfig> = options.chainHashes
+		? { chainHashes: options.chainHashes }
+		: {};
 	const bConfig: Partial<INodeConfig> = {
+		...chains,
 		forwarding: {
 			feeBaseMsat: B_POLICY.feeBaseMsat,
 			feePropMillionths: B_POLICY.feePropMillionths,
@@ -264,7 +283,10 @@ export async function finalForwardWorld(
 		held: [],
 		undeliveredFulfils: new Set(),
 		adds: [],
-		log: []
+		log: [],
+		terminal: new Set(),
+		statusThrows: false,
+		malformed: []
 	});
 	const lanes = {
 		F: lane('F', 'C', options.nextIds?.BF ?? 5n, options.nextIds?.C ?? 9n),
@@ -476,6 +498,7 @@ export async function finalForwardWorld(
 			finalUpdateStatus: (id: string): unknown => {
 				const l = findLane(side, id);
 				if (!l) return orig.status(id);
+				if (l.statusThrows) throw new Error('world: status unreadable');
 				if (!l.plain) return null;
 				return {
 					nextLocalHtlcId: l.next[side],
@@ -518,7 +541,7 @@ export async function finalForwardWorld(
 							amountMsat: h.amountMsat,
 							cltvExpiry: h.cltvExpiry,
 							onChain: false,
-							terminal: false
+							terminal: l.terminal.has(side + ':' + htlcId)
 					  }
 					: null;
 			},
@@ -591,6 +614,7 @@ export async function finalForwardWorld(
 				)
 					return refused('Final HTLC parameters cannot be admitted');
 				if (mode.kind === 'refuse') return refused(mode.error);
+				if (mode.kind === 'throw') throw new Error('world: the add threw');
 				const htlcId = l.next[side]++;
 				const bytes = Buffer.from(onion);
 				if (l.corrupt[side]) {
@@ -663,6 +687,7 @@ export async function finalForwardWorld(
 			): ChannelResult => {
 				const l = findLane(side, id);
 				if (!l) return orig.malformed(id, htlcId, sha256OfOnion, code);
+				l.malformed.push({ by: side, id: htlcId, sha256OfOnion, code });
 				return removal(
 					l,
 					side,
@@ -689,7 +714,7 @@ export async function finalForwardWorld(
 							options.beforeRestoreB?.(built);
 						}
 				  })
-				: createNode(tag, seed[n]);
+				: createNode(tag, seed[n], undefined, chains);
 		if (n !== 'B') node.on('node:error', () => undefined);
 		nodes[n] = node;
 		if (n !== 'B') install(n, node);
