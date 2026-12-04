@@ -34,7 +34,7 @@ import {
 	decodeCustomMessage,
 	encodeCustomMessage
 } from '../../../src/lightning/message/custom';
-import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
+import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import {
 	assetUpdateTestHost,
 	setupFundedAssetUpdatePair
@@ -553,7 +553,7 @@ export interface IPaymentsWorld {
 	reconnect(): Promise<void>;
 	restart(i: number): void;
 	inject(from: number, payload: Buffer): void;
-	snapshot(target: string): Promise<void>;
+	handOff(target: string): Promise<void>;
 	close(): void;
 }
 export type PaymentsWorld = IPaymentsWorld;
@@ -644,6 +644,8 @@ export async function paymentsWorld(
 		}
 	};
 	const store = (i: number): SqliteStorage => f.devices[i].store;
+	/** The stores were handed off and stay on disk. */
+	let kept = false;
 	const journal = (i: number): IJournalRecord[] =>
 		store(i).readAssetSpliceJournal<{
 			kind: string;
@@ -752,25 +754,27 @@ export async function paymentsWorld(
 			sides[1 - from].custom(peerOf(1 - from), payload);
 		},
 		/**
-		 * G2 (section 11): copy both stores, closed, into `target` with a
-		 * world.json naming each wallet's file, mnemonic and binding, so an
-		 * earlier build can open them; then reopen them here and build both
-		 * transports again.
+		 * G2 (section 11): hand both stores, closed and in place, to an
+		 * earlier build. An original wallet opens only from its own file
+		 * (its location and inode bind the signer), so the stores stay where
+		 * they are and `target`'s world.json names each wallet's path,
+		 * mnemonic and binding. The world is done after this; `close` keeps
+		 * the stores.
 		 */
-		async snapshot(target: string): Promise<void> {
+		async handOff(target: string): Promise<void> {
 			await drain();
 			pending.length = 0;
 			for (const i of [0, 1]) sides[i].disconnected(peerOf(i));
 			for (const d of f.devices) d.store.close();
+			kept = true;
 			fs.mkdirSync(target, { recursive: true });
-			fs.cpSync(dir, target, { recursive: true });
 			fs.writeFileSync(
 				path.join(target, 'world.json'),
 				JSON.stringify(
 					{
 						id,
 						devices: f.devices.map((d) => ({
-							file: path.basename(d.file),
+							file: d.file,
 							mnemonic: d.mnemonic,
 							binding: {
 								...d.party.binding,
@@ -784,12 +788,6 @@ export async function paymentsWorld(
 					1
 				)
 			);
-			for (const [i, d] of f.devices.entries()) {
-				d.store = SqliteStorage.openFinalWallet(d.file, d.party.binding);
-				sides[i] = build(i);
-			}
-			for (const i of [0, 1]) sides[i].resume(peerOf(i), id);
-			await drain();
 		},
 		close(): void {
 			for (const d of f.devices) {
@@ -799,7 +797,7 @@ export async function paymentsWorld(
 					// already closed
 				}
 			}
-			if (!process.env.ASSET_PAYMENTS_KEEP)
+			if (!kept && !process.env.ASSET_PAYMENTS_KEEP)
 				fs.rmSync(dir, { recursive: true, force: true });
 		}
 	};

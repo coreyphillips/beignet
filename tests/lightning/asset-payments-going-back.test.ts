@@ -12,9 +12,10 @@
  *   opener's head is free, the acceptor's counts the standing record, and
  *   the replacement commits on the next block once the funding verifies.
  *
- * G2 runs outside the suite: with ASSET_PAYMENTS_G2_DIR set, each world's
- * two stores are copied there before its next round, for the earlier
- * build's probe (the worker's going-back log).
+ * G2 runs outside the suite: with ASSET_PAYMENTS_G2_DIR set, each world
+ * stops before its next round and hands its two stores, closed and in
+ * place, to the earlier build's probe (the worker's going-back log); its
+ * world.json there names them.
  */
 import path from 'path';
 import { expect } from 'chai';
@@ -102,7 +103,7 @@ describe('Routed asset payments: going back, this build (#2187 Step 3a, section 
 					claims: i === 0 ? '3' : '1'
 				});
 			}
-			if (snapshotTo) await w.snapshot(path.join(snapshotTo, 'A'));
+			if (snapshotTo) return w.handOff(path.join(snapshotTo, 'A'));
 			expect(await w.pay(1, [v2Add(0n, 4)]), 'the next round').to.equal(
 				'resolved'
 			);
@@ -128,7 +129,7 @@ describe('Routed asset payments: going back, this build (#2187 Step 3a, section 
 			expect(w.remembered(0, 2)).to.equal(undefined);
 			expect(w.headText(0)).to.equal('next=2 inProgress=false');
 			expect(w.headText(1)).to.equal('next=2 inProgress=true');
-			if (snapshotTo) await w.snapshot(path.join(snapshotTo, 'B'));
+			if (snapshotTo) return w.handOff(path.join(snapshotTo, 'B'));
 			w.heights[0] = 600900;
 			w.block(0);
 			await w.drain();
