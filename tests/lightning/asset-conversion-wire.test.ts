@@ -408,7 +408,7 @@ describe('Asset conversion envelope phases (#2151 step 3a, test 9)', function ()
 		}
 	});
 
-	it('decodes phase bytes 7 and 8 as the conversion phases and refuses 9', () => {
+	it('decodes phase bytes 7 and 8 as the conversion phases and refuses 10', () => {
 		const terms = Buffer.from('{"version":1}');
 		const t = encodeAssetOpenFrame(frame(TERMS, terms));
 		expect(t[1]).to.equal(7);
@@ -416,9 +416,11 @@ describe('Asset conversion envelope phases (#2151 step 3a, test 9)', function ()
 		const r = encodeAssetOpenFrame(frame(REPLY, Buffer.of(0)));
 		expect(r[1]).to.equal(8);
 		expect(decodeAssetOpenFrame(r).phase).to.equal('conversion_reply');
-		const nine = Buffer.from(t);
-		nine[1] = 9;
-		expect(() => decodeAssetOpenFrame(nine)).to.throw();
+		// Phase 9 is layout_refused since #2187 Step 3a (contract 5.1); the
+		// first unknown phase byte is 10.
+		const ten = Buffer.from(t);
+		ten[1] = 10;
+		expect(() => decodeAssetOpenFrame(ten)).to.throw();
 	});
 
 	it('bounds conversion_reply to one frame at offset 0 of 1 to 201 bytes', () => {

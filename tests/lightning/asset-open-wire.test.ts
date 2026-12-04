@@ -110,10 +110,12 @@ describe('Asset opening wire version 1', function () {
 		for (let n = 0; n < raw.length; n++) {
 			expect(() => decodeAssetOpenFrame(raw.subarray(0, n))).to.throw();
 		}
+		// Phase 9 is layout_refused since #2187 Step 3a (contract 5.1); the
+		// first unknown phase byte is 10.
 		for (const [position, value] of [
 			[0, 0],
 			[0, 2],
-			[1, 9],
+			[1, 10],
 			[1, 255]
 		]) {
 			const copy = Buffer.from(raw);
