@@ -77,7 +77,10 @@ import {
 	type ConversionConflictCheck,
 	type IConversionChainHandle
 } from '../channel/asset-conversion-conflict';
-import type { IConversionCancelResult } from '../channel/asset-opening-provider';
+import type {
+	IConversionBumpResult,
+	IConversionCancelResult
+} from '../channel/asset-opening-provider';
 import { finalBranchReaders } from '../storage/final-branch-readers';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { TypedEmitter } from '../../utils/typed-emitter';
@@ -15295,6 +15298,91 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			broadcastOk,
 			...(broadcastError !== undefined && { broadcastError })
 		};
+	}
+
+	/**
+	 * Raise the fee of the channel's released asset conversion with a child
+	 * of this side's own candidate output (#2151 Step 6d, section 5): the
+	 * manager checks, records and sends both, then the node sends our
+	 * candidate, read back from disk, and the recorded child once more,
+	 * awaited, for `broadcastOk`. A duplicate rejection counts as sent
+	 * (#921). `broadcastOk` and `broadcastError` are the child's, unless the
+	 * candidate's send failed: then `broadcastOk` is false and
+	 * `broadcastError` is "candidate: " and its reason (S5), and the child is
+	 * still sent. A refusal throws its text.
+	 */
+	async bumpConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<IConversionBumpResult> {
+		const result = await this.channelManager.bumpConversion(channelId, options);
+		const send = async (raw: Buffer): Promise<string | undefined> => {
+			try {
+				if (this.chainWatcher)
+					await this.chainWatcher.broadcastTransaction(raw);
+				else if (this._chainBackend)
+					await this._chainBackend.broadcastTransaction(raw.toString('hex'));
+				else throw new Error('No chain backend');
+				return undefined;
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				// Only the known duplicate rejections count as sent (#921).
+				return isDuplicateBroadcastRejection(msg) ? undefined : msg;
+			}
+		};
+		let candidateError: string | undefined;
+		let childError: string | undefined;
+		try {
+			const sent = this.recordedConversionBump(
+				result.channelId,
+				result.candidateTxid,
+				result.childTxid
+			);
+			candidateError = await send(sent.candidate);
+			childError = await send(sent.child);
+		} catch (err) {
+			childError = err instanceof Error ? err.message : String(err);
+		}
+		const broadcastError =
+			candidateError !== undefined
+				? 'candidate: ' + candidateError
+				: childError;
+		return {
+			...result,
+			broadcastOk: broadcastError === undefined,
+			...(broadcastError !== undefined && { broadcastError })
+		};
+	}
+
+	/**
+	 * Our candidate as this side holds it signed (the taker's release, the
+	 * giver's funded row) and the recorded child whose txid is `childTxid`,
+	 * read back from disk: what is sent is what is recorded (#2151 Step 6d,
+	 * section 5).
+	 */
+	private recordedConversionBump(
+		id: string,
+		candidateTxid: string,
+		childTxid: string
+	): { candidate: Buffer; child: Buffer } {
+		const storage = this.storage as unknown as SqliteStorage | null;
+		const readers = storage ? finalBranchReaders(storage) : undefined;
+		if (!storage || !readers) throw new Error('The bump is not recorded');
+		for (const r of storage.releasedFinalConversions(id)) {
+			if (r.candidate !== candidateTxid) continue;
+			const row = readers.conversionBumped(id, r.digest);
+			const raw = r.funding.role === 'taker' ? r.funding.transaction : r.funded;
+			if (
+				row &&
+				raw &&
+				bitcoin.Transaction.fromHex(row.transaction).getId() === childTxid
+			)
+				return {
+					candidate: Buffer.from(raw, 'hex'),
+					child: Buffer.from(row.transaction, 'hex')
+				};
+		}
+		throw new Error('The bump is not recorded');
 	}
 
 	/** The recorded cancel whose txid is `txid`, read back from the row: what is sent is what is recorded. */
