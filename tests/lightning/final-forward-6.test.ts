@@ -1,8 +1,9 @@
 /**
  * #2187 Step 1 (P0), the diff review's pins: MUST-1, a staged add whose
  * signing throws behind an earlier waiting update, and its fix's add-only
- * rule, on real plain ledgers of generations 2 and 6; and MUST-2, a forward
- * in over a shutting down F, in the three-node world.
+ * rule, on real plain ledgers of generations 2 and 6; MUST-2, a forward in
+ * over a shutting down F, in the three-node world; and NOTE-4, the final fail
+ * gate that keeps an ordinary inbound's refusal quiet.
  */
 import { expect } from 'chai';
 import { ChannelState } from '../../src/lightning/channel/types';
@@ -11,8 +12,10 @@ import { PaymentStatus } from '../../src/lightning/node/types';
 import { scratch } from './helpers/channel-type-pairs';
 import { conversionPair, PAIR_HEIGHT } from './helpers/conversion-managers';
 import {
+	field,
 	finalForwardWorld,
 	hopsFromWallet,
+	member,
 	pay,
 	settle,
 	type IWorld
@@ -131,6 +134,37 @@ describe('final forward 6: the diff review pins', function () {
 				PaymentStatus.COMPLETED
 			);
 			expect(w.links()).to.deep.equal([]);
+		});
+
+		it('NOTE-4. a fail back to an ordinary inbound whose channel is gone is refused quietly, as before', async () => {
+			w = await finalForwardWorld({ tag: 'ff6-gone' });
+			const managerErrors: string[] = [];
+			field<{
+				on: (e: 'error', f: (id: Buffer, error: string) => void) => void;
+			}>(w.B, 'channelManager').on('error', (_id, error): void => {
+				managerErrors.push(error);
+			});
+			const failed = member<
+				(
+					outKey: string,
+					forward: { inChannelId: Buffer; inHtlcId: bigint },
+					outChannelId: Buffer,
+					outHtlcId: bigint,
+					reason: Buffer,
+					preWrapped: boolean
+				) => boolean
+			>(w.B, 'failForwardUpstream')(
+				w.F.id.toString('hex') + ':offered-4',
+				{ inChannelId: Buffer.alloc(32, 7), inHtlcId: 77n },
+				w.F.id,
+				4n,
+				Buffer.alloc(32),
+				true
+			);
+			await settle();
+			expect(failed).to.equal(false);
+			expect(managerErrors).to.deep.equal([]);
+			expect(w.errors).to.deep.equal([]);
 		});
 	});
 });
