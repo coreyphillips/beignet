@@ -2652,10 +2652,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const pending = this.finalUpdateStatus(id)?.pending;
 			// Once admitted, a send or signer failure is recoverable through reestablish.
 			// The node must retain the payment record and mapping to this HTLC.
+			// `pending` is the oldest waiting update, so an add staged behind
+			// another is found by its id instead: the id is the ledger's next,
+			// read in this same turn, so an offer at it is this add (#2187
+			// Step 1, the diff review's MUST-1).
 			if (
-				pending?.direction === 'local' &&
-				pending.type === type &&
-				pending.payload.equals(payload)
+				(pending?.direction === 'local' &&
+					pending.type === type &&
+					pending.payload.equals(payload)) ||
+				(type === MessageType.UPDATE_ADD_HTLC &&
+					!!this.config.finalOpening?.storage.loadFinalOfferedHtlc(
+						id,
+						payload.readBigUInt64BE(32)
+					))
 			)
 				return { ok: true, actions: [], sendsWithheld: true };
 			return {
