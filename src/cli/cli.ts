@@ -1154,6 +1154,16 @@ async function handleChannel(): Promise<void> {
 				})
 			);
 		}
+		case 'conversion-bump': {
+			// #2151 Step 6d: without the flag the node's estimate is used.
+			const rate = parseFlag('--sats-per-vbyte');
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-bump', {
+					channelId: filteredArgs[2],
+					...(rate !== undefined && { satsPerVbyte: Number(rate) })
+				})
+			);
+		}
 		case 'list':
 			return outputResult(await httpRequest('GET', '/channels'));
 		case 'get':
@@ -3677,6 +3687,11 @@ Channels:
                                          double-spending this side's own input;
                                          both sides go back to the channel's
                                          old type once that is 6 blocks deep
+                                         (N at most 1000)
+  channel conversion-bump <id> [--sats-per-vbyte N]
+                                         Raise a released asset conversion's
+                                         fee with a child of this side's own
+                                         candidate output; fee payer only
                                          (N at most 1000)
   channel funding-quote <pubkey> [satsPerVbyte]
                                          Peer-aware max open preview: v1 or

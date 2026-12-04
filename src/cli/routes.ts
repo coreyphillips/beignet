@@ -343,6 +343,10 @@ const ROUTE_TABLE = [
 	// force close. The engine answers a repeat with the recorded cancel, so
 	// it needs no idempotency key.
 	{ method: 'POST', path: '/channel/conversion-cancel', scopes: [] },
+	// #2151 Step 6d: it spends this side's own candidate output, so admin
+	// only, as the cancel. A repeat answers the recorded child, so it needs
+	// no idempotency key.
+	{ method: 'POST', path: '/channel/conversion-bump', scopes: [] },
 	{ method: 'POST', path: '/channel/funding-quote', scopes: ['readonly'] },
 	{ method: 'POST', path: '/channel/splice-quote', scopes: ['readonly'] },
 	{
