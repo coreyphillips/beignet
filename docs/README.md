@@ -50,6 +50,7 @@ The option and event tables in the two READMEs above are generated from the code
 | [SPLICE-LOCK-DEPTH.md](SPLICE-LOCK-DEPTH.md) | Depth-locked splices and conflicted-splice revert, two BOLT 2 extensions |
 | [ASSET-SPLICING.md](ASSET-SPLICING.md) | Proposed asset splice protocol covering funding proofs, commitments, HTLCs and fee replacements |
 | [ASSET-CONVERSION-SPLICE.md](ASSET-CONVERSION-SPLICE.md) | Proposed conversion splice: one transaction that turns an asset channel into a plain channel or the reverse, trading the balance at agreed figures |
+| [ASSET-SPLICE-PAYMENTS.md](ASSET-SPLICE-PAYMENTS.md) | Proposed routed asset payments on the private splice profile: the version 2 update intent, the outbox and delivery to the payment layer, the hook fields, deadline exits, sponsor coins, conversions and splices in flight, and going back |
 | [MULTI-CHANNEL-SPLICE-OUT.md](MULTI-CHANNEL-SPLICE-OUT.md) | Design note: one transaction that splices out of several channels and pays an address once, with session composition, signatures, abort, restart, fees and peer support |
 | [DIRECT-FUNDING-OWNERSHIP-PROOFS.md](DIRECT-FUNDING-OWNERSHIP-PROOFS.md) | How a direct-funding receiver proves control of its named input |
 
