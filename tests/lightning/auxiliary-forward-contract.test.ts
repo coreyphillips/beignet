@@ -191,8 +191,12 @@ describe('a forward with an asset leg, under the declared contract (issue #2098,
 	it('is named among the surfaces of AUXILIARY_CHANNELS_API from the build that runs it, and not declared (step 5)', () => {
 		const api = lightningChannel.AUXILIARY_CHANNELS_API;
 		expect(api.version).to.equal(1);
-		// #2151 step 3b declares the conversion, which runs only in part.
-		expect([...api.declared]).to.deep.equal(['assetConversion:v1']);
+		// #2151 step 3b declares the conversion, which runs only in part, and
+		// #2187 Step 3a the version 2 round, behind its switch.
+		expect([...api.declared]).to.deep.equal([
+			'assetConversion:v1',
+			'assetSplicePayments:v1'
+		]);
 		expect(Object.isFrozen(api.declared)).to.equal(true);
 		const surface: lightningChannel.AuxiliaryChannelsSurface = 'prepareForward';
 		expect((api.surfaces as readonly string[]).includes(surface)).to.equal(

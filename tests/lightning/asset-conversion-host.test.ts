@@ -234,9 +234,11 @@ describe('The manager offers conversion only to a host with the signing members 
 });
 
 describe('What the build declares (#2151 step 3b, section 1)', () => {
-	it('H6. keeps declared and assetConversionVersion as they were (guard, green at base)', () => {
+	it('H6. keeps assetConversionVersion as it was, and declared names the conversion first (guard, green at base)', () => {
+		// #2187 Step 3a declares the version 2 round after the conversion.
 		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1'
+			'assetConversion:v1',
+			'assetSplicePayments:v1'
 		]);
 		expect(completeRecoveryHost().assetConversionVersion).to.equal(1);
 		expect(
@@ -248,8 +250,10 @@ describe('What the build declares (#2151 step 3b, section 1)', () => {
 	});
 
 	it('declares assetConversion:v1, frozen, under the amended rule', () => {
+		// #2187 Step 3a declares the version 2 round after the conversion.
 		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1'
+			'assetConversion:v1',
+			'assetSplicePayments:v1'
 		]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.declared)).to.equal(true);
 		expect(
