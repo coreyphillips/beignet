@@ -134,6 +134,12 @@ export interface IConversionFundingFacts {
 	finalDigest: Buffer;
 	/** Each branch's retained local commitment and the round's own rebuilt view of it, not the signed bytes. */
 	exits: Record<Branch, { signed: Transaction; expected: Transaction }>;
+	/**
+	 * This side's own outputs of the candidate that carry no asset units, in
+	 * output order (#2151 Step 6d, section 2 as M1 amends it): the outputs a
+	 * fee payer's child may spend.
+	 */
+	localOutputs: number[];
 }
 
 /** The verified evidence of one attempt's exits. */
@@ -861,8 +867,30 @@ export class ConversionSignatureRound {
 					signed: Transaction.fromBuffer(this.signedLocal),
 					expected: this.candidateView('local', leaves.candidate?.local).v.tx
 				}
-			}
+			},
+			localOutputs: this.localOutputs()
 		};
+	}
+
+	/**
+	 * #2151 Step 6d (section 2, M1): the indices of the layout's outputs,
+	 * which are in the candidate's output order, that are this side's change
+	 * by serial parity and that no movement credits. A withdrawal, and a
+	 * change a movement credits, carry asset units: a child that spent them
+	 * as plain bitcoin would burn those units.
+	 */
+	private localOutputs(): number[] {
+		const own = this.f.isInitiator ? 0n : 1n;
+		const credited = new Set(
+			this.f.layout.movements.map((m): bigint => m.outputSerial)
+		);
+		return this.f.layout.outputs.flatMap((o, i): number[] =>
+			o.role === 'change' &&
+			(o.serialId & 1n ? 1n : 0n) === own &&
+			!credited.has(o.serialId)
+				? [i]
+				: []
+		);
 	}
 
 	/** The receipt against the engine's own branches and the layout's withdrawals (9.4). */

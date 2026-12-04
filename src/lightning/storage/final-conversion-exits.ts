@@ -133,6 +133,12 @@ export interface IFinalConversionFunding {
 	/** The released attempt's 32-byte id, hex (#2151 Step 5a, section 1). */
 	attempt: string;
 	terms: IFinalConversionFundingTerms;
+	/**
+	 * This side's own outputs of the candidate with no asset units, by
+	 * index (#2151 Step 6d, section 2): the outputs a fee payer's child may
+	 * spend. A release written before Step 6d has none and is never bumped.
+	 */
+	localOutputs?: number[];
 }
 
 export type FinalConversionEvent =
@@ -215,6 +221,14 @@ export type FinalConversionEvent =
 	 */
 	| ({ kind: 'conversion-cancelled'; digest: string } & IConversionCancelled)
 	/**
+	 * This side's own child of the released candidate, the fee payer's
+	 * CPFP (#2151 Step 6d, section 3): at most one per digest, which every
+	 * broadcast of the child reads. `fee` is its fee in sats, decimal, from
+	 * the prevouts checked at the record, so a repeat needs no read of them;
+	 * `feeratePerKw` is the target it was signed for.
+	 */
+	| ({ kind: 'conversion-bumped'; digest: string } & IConversionBumped)
+	/**
 	 * The reverted candidate was seen at a block height after all (#2151
 	 * Step 6a, section 5 and v1.4 item 1): the residual. `txid` is the
 	 * candidate's, display order.
@@ -262,6 +276,16 @@ export interface IConversionCancelled {
 	fee: string;
 }
 
+/** A recorded bump (#2151 Step 6d, section 3). */
+export interface IConversionBumped {
+	/** The signed child, lowercase hex. */
+	transaction: string;
+	/** Its fee in sats, decimal. */
+	fee: string;
+	/** The target it was signed for. */
+	feeratePerKw: number;
+}
+
 /** A retained conversion with whether it was released or dropped, and what followed. */
 export type IFinalConversionState = IFinalConversionExits & {
 	released: boolean;
@@ -296,6 +320,8 @@ export type IFinalConversionState = IFinalConversionExits & {
 	parentClosed?: { closeTxid: string; height: number };
 	/** The adopted candidate's input was spent elsewhere after its reconcile (#2151 Step 6c2, section 3.2). */
 	stuck?: { conflictTxid: string; inputIndex: number; height: number };
+	/** This side's recorded bump, its last row (#2151 Step 6d, section 3). */
+	bumped?: IConversionBumped;
 };
 
 /** A released, undropped candidate as the transport's released entries read it (section 6.3). */
@@ -491,6 +517,15 @@ export function checkedConversionFunding(
 	decimal(t.dust);
 	count(t.feerate);
 	count(t.locktime);
+	// #2151 Step 6d (section 2): this side's own outputs, when the release
+	// names them, are distinct outputs of the candidate other than its
+	// funding output.
+	const own: unknown = f.localOutputs;
+	if (own !== undefined) {
+		if (!Array.isArray(own) || new Set(own).size !== own.length) invalid();
+		for (const n of own)
+			if (index(n, tx.outs.length) === f.fundingIndex) invalid();
+	}
 	return { ...f, tx };
 }
 
@@ -654,7 +689,13 @@ export function canonicalFinalExitBranch(
  * close other than the candidate and the parent at a block height; and a
  * release with a `reconcile` by one `conversion-stuck`, naming a conflict
  * as the revert does. After either only `conversion-revert-told`, once.
- * The shapes are checked,
+ * Since Step 6d (section 3) a release whose funding names this side's own
+ * outputs, at a giver once funded, with no revert, confirmation, end, cancel
+ * of ours, verdict, `local` or `reconcile`, may be followed by one
+ * `conversion-bumped`: a child that spends no outpoint twice, no input of
+ * the candidate and at least one candidate output, each of them this side's
+ * own, with a canonical fee and a target of 1 to 250,000 sat/kw. It adds no
+ * rule to any other row. The shapes are checked,
  * not the signatures, and the channel id is the writer's to check. Anything
  * else, and any other kind, throws "Invalid conversion exits".
  */
@@ -868,6 +909,77 @@ export function checkedFinalConversions(
 				transaction: event.transaction,
 				cause: event.cause,
 				fee: event.fee
+			};
+		} else if (event.kind === 'conversion-bumped') {
+			keysOf(event, ['kind', 'digest', 'transaction', 'fee', 'feeratePerKw']);
+			const c = retained(event.digest);
+			// After a release that names this side's own outputs (#2151 Step
+			// 6d, section 2): one written before 6d is never bumped. Only the
+			// release sets the funding, and a released digest is never
+			// dropped.
+			const f = c.funding;
+			const own = f?.localOutputs;
+			if (!f || !own) invalid();
+			// A giver holds its candidate signed from its funded row.
+			if (f.role === 'giver' && c.funded === undefined) invalid();
+			// One child per digest (M3): every broadcast reads it. None after an
+			// end, our cancel or our verdict, which a child could only make
+			// dearer, nor once our lock or a reconcile is on disk. A `peer` row
+			// alone is no bar, as for the cancel.
+			if (
+				c.bumped ||
+				c.reverted ||
+				c.confirmed ||
+				ended(c) ||
+				c.cancelled ||
+				c.conflict ||
+				c.locks.some(
+					(l): boolean => l.kind === 'local' || l.kind === 'reconcile'
+				)
+			)
+				invalid();
+			decimal(event.fee);
+			// The bump's target is capped as the cancel's is, at 250,000 sat/kw.
+			const rate: unknown = event.feeratePerKw;
+			if (
+				!Number.isSafeInteger(rate) ||
+				(rate as number) < 1 ||
+				(rate as number) > 250_000
+			)
+				invalid();
+			const tx = transaction(event.transaction);
+			const unsigned = Transaction.fromHex(f.unsigned);
+			const candidate = unsigned.getId();
+			const inputs = new Set(
+				conversionInputOutpoints(
+					unsigned,
+					unsigned.ins.map((_i, n): number => n)
+				)
+			);
+			const spends = conversionInputOutpoints(
+				tx,
+				tx.ins.map((_i, n): number => n)
+			);
+			// A child spends no outpoint twice and no input of the candidate:
+			// that would be a cancel or a conflict, never a bump.
+			if (
+				new Set(spends).size !== spends.length ||
+				spends.some((o): boolean => inputs.has(o))
+			)
+				invalid();
+			// At least one candidate output, each of them this side's own.
+			const outputs = tx.ins
+				.filter(
+					(i): boolean =>
+						Buffer.from(i.hash).reverse().toString('hex') === candidate
+				)
+				.map((i): number => i.index);
+			if (!outputs.length || outputs.some((n): boolean => !own.includes(n)))
+				invalid();
+			c.bumped = {
+				transaction: event.transaction,
+				fee: event.fee,
+				feeratePerKw: event.feeratePerKw
 			};
 		} else if (event.kind === 'conversion-revert-told') {
 			keysOf(event, ['kind', 'digest']);
