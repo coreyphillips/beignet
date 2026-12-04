@@ -9,6 +9,7 @@
  */
 import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import type {
+	IConversionBumped,
 	IConversionCancelled,
 	IFinalConversionExits,
 	IFinalConversionFunding
@@ -246,6 +247,22 @@ export interface IFinalBranchReaders {
 		channelId: string,
 		digest: string
 	): IConversionCancelled | undefined;
+	/**
+	 * Append this side's bump, `conversion-bumped` (#2151 Step 6d, section
+	 * 3), checked as the parser checks it and refused for a reverted or
+	 * parent-closed digest; false, with nothing appended, for an identical
+	 * repeat. A different second row is refused (M3).
+	 */
+	recordConversionBumped(
+		channelId: string,
+		digest: string,
+		bump: IConversionBumped
+	): boolean;
+	/** The digest's recorded bump, read tolerantly: none when the scope does not read (#2151 Step 6d, section 3). */
+	conversionBumped(
+		channelId: string,
+		digest: string
+	): IConversionBumped | undefined;
 	/** `revertFinalConversion`'s refusal on disk facts, dry: its text, or undefined (#2151 Step 6b, section 6). */
 	revertFinalConversionRefusal(
 		channelId: string,
@@ -323,12 +340,19 @@ export interface IFinalBranchReaders {
 	/**
 	 * #2151 Step 6c2 (v1.1 items 3 and 6): the digest's recorded cancel,
 	 * its `conversion-conflict` and whether a record adopts it, read
-	 * strictly: it throws when the scope or the record does not read.
+	 * strictly: it throws when the scope or the record does not read. Since
+	 * #2151 Step 6d (section 3) also `child`, the recorded bump's
+	 * transaction, lowercase hex, from the same read.
 	 */
 	conversionRebroadcastState(
 		channelId: string,
 		digest: string
-	): { cancelled: boolean; conflict: boolean; adopted: boolean };
+	): {
+		cancelled: boolean;
+		conflict: boolean;
+		adopted: boolean;
+		child?: string;
+	};
 	/**
 	 * #2151 Step 6c2 (section 2.2): append `conversion-parent-closed`,
 	 * refused for a reverted or adopted digest and for anything the parser

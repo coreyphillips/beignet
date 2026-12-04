@@ -45,6 +45,7 @@ import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import {
+	ASSET_CONVERSION_BUMP_TEXTS,
 	ASSET_CONVERSION_CANCEL_TEXTS,
 	ASSET_CONVERSION_FUNDING_TEXTS,
 	AssetConversionTransport,
@@ -53,7 +54,10 @@ import {
 	type IConversionRevertRefusal,
 	type IReleasedConversionExit
 } from './asset-conversion-transport';
-import type { IConversionCancelResult } from './asset-opening-provider';
+import type {
+	IConversionBumpResult,
+	IConversionCancelResult
+} from './asset-opening-provider';
 import {
 	CONVERSION_LOCK_TEXTS,
 	ConversionLockCoordinator,
@@ -2264,6 +2268,25 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			options.feeratePerKw,
 			'operator'
 		);
+	}
+
+	/**
+	 * Raise the fee of the channel's released conversion with a child of
+	 * this side's own candidate output (#2151 Step 6d, section 4): the fee
+	 * payer's host signs it, and it is checked, recorded, then sent after
+	 * our candidate. A repeat answers the recorded child, `repeated`, and
+	 * sends both again; once a child is recorded the host is not asked again.
+	 * Without `feeratePerKw` the conversion feerate estimate is the target,
+	 * capped at 250,000 sat/kw (1,000 sat/vB) as the cancel's is. A refusal
+	 * throws its text (`ASSET_CONVERSION_BUMP_TEXTS`).
+	 */
+	async bumpConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<Omit<IConversionBumpResult, 'broadcastOk' | 'broadcastError'>> {
+		const conversion = this.assetConversion;
+		if (!conversion) throw new Error(ASSET_CONVERSION_BUMP_TEXTS.notOffered);
+		return conversion.bump(channelId.toString('hex'), options.feeratePerKw);
 	}
 
 	/**

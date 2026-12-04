@@ -1214,6 +1214,97 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					}
 				}
 			},
+			'/channel/conversion-bump': {
+				post: {
+					summary:
+						"Raise the fee of the channel's released asset conversion with a child transaction (#2151 Step 6d): the host signs a spend of this side's own output of the candidate, so the candidate and the child together pay the target. Only the side that pays the conversion's funding fee may bump. A repeat answers the recorded child (repeated: true) and broadcasts it again. Without satsPerVbyte the node's conversion feerate estimate is the target.",
+					tags: ['Channels'],
+					// bodyContent with satsPerVbyte's cap, the cancel's.
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										satsPerVbyte: { type: 'number', maximum: 1000 }
+									},
+									required: ['channelId']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The recorded child',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'bumped',
+									'repeated',
+									'channelId',
+									'candidateTxid',
+									'childTxid',
+									'spends',
+									'feeSats',
+									'packageFeeSats',
+									'packageSatsPerVbyte',
+									'broadcastOk'
+								],
+								properties: {
+									bumped: { type: 'boolean', enum: [true] },
+									repeated: {
+										type: 'boolean',
+										description:
+											'A child was already recorded; this is that one, broadcast again after the candidate'
+									},
+									channelId: { type: 'string' },
+									candidateTxid: { type: 'string' },
+									childTxid: { type: 'string' },
+									spends: {
+										type: 'array',
+										items: { type: 'string' },
+										description:
+											'<txid>:<vout> of the candidate outputs the child spends'
+									},
+									feeSats: {
+										type: 'integer',
+										description: "The child's fee"
+									},
+									packageFeeSats: {
+										type: 'integer',
+										description: "The candidate's fee plus the child's"
+									},
+									packageSatsPerVbyte: {
+										type: 'number',
+										description:
+											'packageFeeSats over both vsizes, to one decimal'
+									},
+									broadcastOk: {
+										type: 'boolean',
+										description:
+											"Whether the child's broadcast reached the network (a duplicate rejection counts as success), and the candidate's before it"
+									},
+									broadcastError: {
+										type: 'string',
+										description:
+											"The backend's reason when broadcastOk is false; the candidate's after 'candidate: '"
+									}
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number or above 1000'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_BUMP_REFUSED: the engine would not bump; the message says why'
+						}
+					}
+				}
+			},
 			'/channel/update-commitment-feerate': {
 				post: {
 					summary:

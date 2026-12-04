@@ -493,6 +493,10 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// conversion's state, or the host's answer. A conflict with the
 	// channel's state, as a refused splice is.
 	CONVERSION_CANCEL_REFUSED: 409,
+	// A conversion bump the engine refused (#2151 Step 6d): the
+	// conversion's state, the side's role, or the host's answer, as the
+	// cancel's.
+	CONVERSION_BUMP_REFUSED: 409,
 	// Its transient sibling (issue #633): the splice was held off by a state
 	// that ends on its own, so waiting genuinely changes the answer.
 	SPLICE_BUSY: 503,
@@ -2168,6 +2172,21 @@ async function bootDaemon(
 					channelId,
 					satsPerVbyte as number | undefined
 				)
+			);
+		},
+		// Raise the fee of the channel's released asset conversion with a
+		// child of this side's own candidate output (#2151 Step 6d). The node
+		// checks the id and the rate (INVALID_PARAMS) and the channel
+		// (CHANNEL_NOT_FOUND); the engine's refusals are
+		// CONVERSION_BUMP_REFUSED. A repeat answers the recorded child.
+		'POST /channel/conversion-bump': async (body): Promise<unknown> => {
+			const { channelId, satsPerVbyte } = body as {
+				channelId?: string;
+				satsPerVbyte?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.bumpConversion(channelId, satsPerVbyte as number | undefined)
 			);
 		},
 		// Sets the channel's COMMITMENT transaction feerate (BOLT 2 update_fee).

@@ -47,7 +47,9 @@ const ENGINE_METHODS = [
 	'listChannels',
 	'rebalanceChannel',
 	// #2151 Step 6c1 (v1.1 item 23).
-	'cancelConversion'
+	'cancelConversion',
+	// #2151 Step 6d (section 9).
+	'bumpConversion'
 ];
 
 /** A BeignetNode whose engine fails the test if the id guard is skipped. */
@@ -61,6 +63,18 @@ function guardedNode(): BeignetNode {
 		node: engine,
 		networkName: 'regtest'
 	}) as unknown as BeignetNode;
+}
+
+/**
+ * #2151 Step 6d (section 9): BeignetNode.bumpConversion, reached through a
+ * narrow cast that names it while it does not exist.
+ */
+function bumpConversionOf(bn: BeignetNode): (id: string) => unknown {
+	const fn = (bn as unknown as { bumpConversion?: (id: string) => unknown })
+		.bumpConversion;
+	if (typeof fn !== 'function')
+		throw new Error('not implemented: BeignetNode.bumpConversion');
+	return fn.bind(bn);
 }
 
 /**
@@ -98,7 +112,8 @@ const METHODS: Array<[string, (bn: BeignetNode, id: string) => unknown]> = [
 		'rebalanceChannel (to)',
 		(bn, id): unknown => bn.rebalanceChannel(CHANNEL_ID, id, 1000, 10)
 	],
-	['cancelConversion', (bn, id): unknown => cancelConversionOf(bn)(id)]
+	['cancelConversion', (bn, id): unknown => cancelConversionOf(bn)(id)],
+	['bumpConversion', (bn, id): unknown => bumpConversionOf(bn)(id)]
 ];
 
 describe('Issue #1603: channel methods refuse a malformed channel id', () => {
@@ -300,7 +315,9 @@ describe('Issue #1603: channel routes answer a malformed id with 400', function 
 		['GET /channel/policy'],
 		['POST /channel/wait-ready', { timeoutMs: 10 }],
 		// #2151 Step 6c1 (v1.1 item 23).
-		['POST /channel/conversion-cancel', {}]
+		['POST /channel/conversion-cancel', {}],
+		// #2151 Step 6d (section 9).
+		['POST /channel/conversion-bump', {}]
 	];
 
 	for (const [route, rest] of ROUTES) {

@@ -329,6 +329,7 @@ property IFinalConversionFunding.attempt: string
 property IFinalConversionFunding.fundingIndex: number
 property IFinalConversionFunding.localInputs: number[]
 property IFinalConversionFunding.localNonce: string
+property IFinalConversionFunding.localOutputs?: number[]
 property IFinalConversionFunding.localTxComplete: string
 property IFinalConversionFunding.peerCommit: string
 property IFinalConversionFunding.peerInputs: number[]

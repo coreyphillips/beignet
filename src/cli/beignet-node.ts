@@ -130,9 +130,15 @@ import {
 	MAX_SPLICE_FEERATE_PERKW,
 	spliceFeeSats
 } from '../lightning/channel/splice-weight';
-import { ASSET_CONVERSION_CANCEL_TEXTS } from '../lightning/channel/asset-conversion-transport';
+import {
+	ASSET_CONVERSION_BUMP_TEXTS,
+	ASSET_CONVERSION_CANCEL_TEXTS
+} from '../lightning/channel/asset-conversion-transport';
 import { FINAL_CONVERSION_TEXTS } from '../lightning/storage/final-conversion-exits';
-import type { IConversionCancelResult } from '../lightning/channel/asset-opening-provider';
+import type {
+	IConversionBumpResult,
+	IConversionCancelResult
+} from '../lightning/channel/asset-opening-provider';
 import {
 	COMPOSITE_SPLICE_RETENTION_MS,
 	CompositeSpliceRefusalCode
@@ -2352,37 +2358,112 @@ export function jitInvoiceError(err: unknown): unknown {
 	return err;
 }
 
-/** The operator's cancel rate cap, the owner's 6c decision: 1,000 sat/vB (#2151 Step 6c1). */
+/**
+ * The operator's cancel rate cap, the owner's 6c decision: 1,000 sat/vB
+ * (#2151 Step 6c1). It caps the bump's rate too (#2151 Step 6d, section 9).
+ */
 const MAX_CONVERSION_CANCEL_SATS_PER_VBYTE = 1000;
 
+/** A conversion command's engine refusals: its exact texts, and those that take a suffix. */
+interface IConversionRefusals {
+	exact: readonly string[];
+	prefixed: readonly string[];
+}
+
+/** The cancel's refusals (#2151 Step 6c1, section 9). */
+const CANCEL_REFUSALS: IConversionRefusals = {
+	exact: [
+		ASSET_CONVERSION_CANCEL_TEXTS.notOffered,
+		ASSET_CONVERSION_CANCEL_TEXTS.noReleased,
+		ASSET_CONVERSION_CANCEL_TEXTS.reverted,
+		ASSET_CONVERSION_CANCEL_TEXTS.noInput,
+		ASSET_CONVERSION_CANCEL_TEXTS.lockOnDisk,
+		ASSET_CONVERSION_CANCEL_TEXTS.exitRequested,
+		ASSET_CONVERSION_CANCEL_TEXTS.closeStarted,
+		ASSET_CONVERSION_CANCEL_TEXTS.inBlock,
+		ASSET_CONVERSION_CANCEL_TEXTS.closedChannel,
+		ASSET_CONVERSION_CANCEL_TEXTS.conflicted,
+		ASSET_CONVERSION_CANCEL_TEXTS.noChain,
+		ASSET_CONVERSION_CANCEL_TEXTS.noFeerate
+	],
+	prefixed: [
+		ASSET_CONVERSION_CANCEL_TEXTS.unreadable,
+		ASSET_CONVERSION_CANCEL_TEXTS.hostFailed,
+		ASSET_CONVERSION_CANCEL_TEXTS.invalid
+	]
+};
+
+/** The bump's refusals (#2151 Step 6d, sections 9 and 12.1). */
+const BUMP_REFUSALS: IConversionRefusals = {
+	exact: [
+		ASSET_CONVERSION_BUMP_TEXTS.notOffered,
+		ASSET_CONVERSION_BUMP_TEXTS.noMember,
+		ASSET_CONVERSION_BUMP_TEXTS.noReleased,
+		ASSET_CONVERSION_BUMP_TEXTS.reverted,
+		ASSET_CONVERSION_BUMP_TEXTS.notPayer,
+		ASSET_CONVERSION_BUMP_TEXTS.noOutput,
+		ASSET_CONVERSION_BUMP_TEXTS.notSigned,
+		ASSET_CONVERSION_BUMP_TEXTS.lockOnDisk,
+		ASSET_CONVERSION_BUMP_TEXTS.exitRequested,
+		ASSET_CONVERSION_BUMP_TEXTS.closeStarted,
+		ASSET_CONVERSION_BUMP_TEXTS.inBlock,
+		ASSET_CONVERSION_BUMP_TEXTS.closedChannel,
+		ASSET_CONVERSION_BUMP_TEXTS.cancelled,
+		ASSET_CONVERSION_BUMP_TEXTS.conflicted,
+		ASSET_CONVERSION_BUMP_TEXTS.noFeerate,
+		ASSET_CONVERSION_BUMP_TEXTS.notAbove
+	],
+	prefixed: [
+		ASSET_CONVERSION_BUMP_TEXTS.unreadable,
+		ASSET_CONVERSION_BUMP_TEXTS.hostFailed,
+		ASSET_CONVERSION_BUMP_TEXTS.invalid
+	]
+};
+
 /**
- * Whether an engine error is a refusal of the conversion cancel (#2151
- * Step 6c1, section 9): one of its exact texts, or one of the three that
- * take a suffix. The reservation read's own unreadable text (walletHeld)
- * is the unreadable refusal too (v1.2 item 4).
+ * Whether an engine error is one of a conversion command's refusals
+ * (#2151 Step 6c1, section 9, and Step 6d, section 9): one of its exact
+ * texts, or one of those that take a suffix. The reservation read's own
+ * unreadable text (walletHeld) is the unreadable refusal too (v1.2 item 4,
+ * and N2 for the bump).
  */
-function isConversionCancelRefusal(message: string): boolean {
-	const T = ASSET_CONVERSION_CANCEL_TEXTS;
-	const exact: string[] = [
-		T.notOffered,
-		T.noReleased,
-		T.reverted,
-		T.noInput,
-		T.lockOnDisk,
-		T.exitRequested,
-		T.closeStarted,
-		T.inBlock,
-		T.closedChannel,
-		T.conflicted,
-		T.noChain,
-		T.noFeerate,
-		FINAL_CONVERSION_TEXTS.walletHeld
-	];
-	const prefixed: string[] = [T.unreadable, T.hostFailed, T.invalid];
+function isConversionRefusal(
+	message: string,
+	refusals: IConversionRefusals
+): boolean {
 	return (
-		exact.includes(message) ||
-		prefixed.some((p): boolean => message.startsWith(p))
+		message === FINAL_CONVERSION_TEXTS.walletHeld ||
+		refusals.exact.includes(message) ||
+		refusals.prefixed.some((p): boolean => message.startsWith(p))
 	);
+}
+
+/**
+ * The operator's rate for a conversion command, as the engine's option
+ * (#2151 Steps 6c1 and 6d): none without a rate, so only a missing rate
+ * falls back to the estimate; else ceil(satsPerVbyte * 250) sat/kw, so a
+ * small positive rate never rounds to 0 (v1.1 item 24). A rate that is not
+ * a positive finite number, or is above the cap, is INVALID_PARAMS.
+ */
+function conversionRateOption(satsPerVbyte?: number): {
+	feeratePerKw?: number;
+} {
+	if (satsPerVbyte === undefined) return {};
+	if (
+		typeof satsPerVbyte !== 'number' ||
+		!Number.isFinite(satsPerVbyte) ||
+		satsPerVbyte <= 0
+	)
+		throw new BeignetError(
+			BeignetErrorCode.INVALID_PARAMS,
+			'satsPerVbyte must be a positive number'
+		);
+	if (satsPerVbyte > MAX_CONVERSION_CANCEL_SATS_PER_VBYTE)
+		throw new BeignetError(
+			BeignetErrorCode.INVALID_PARAMS,
+			'satsPerVbyte must be at most ' + MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
+		);
+	return { feeratePerKw: Math.ceil(satsPerVbyte * 250) };
 }
 
 /**
@@ -10822,43 +10903,54 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		satsPerVbyte?: number
 	): Promise<IConversionCancelResult> {
 		const id = requireChannelIdHex(channelId);
-		if (
-			satsPerVbyte !== undefined &&
-			(typeof satsPerVbyte !== 'number' ||
-				!Number.isFinite(satsPerVbyte) ||
-				satsPerVbyte <= 0)
-		)
-			throw new BeignetError(
-				BeignetErrorCode.INVALID_PARAMS,
-				'satsPerVbyte must be a positive number'
-			);
-		if (
-			satsPerVbyte !== undefined &&
-			satsPerVbyte > MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
-		)
-			throw new BeignetError(
-				BeignetErrorCode.INVALID_PARAMS,
-				'satsPerVbyte must be at most ' + MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
-			);
+		const option = conversionRateOption(satsPerVbyte);
 		if (!this.node.getChannel(id))
 			throw new BeignetError(
 				BeignetErrorCode.CHANNEL_NOT_FOUND,
 				`Channel not found: ${id.toString('hex')}`
 			);
 		try {
-			return await this.node.cancelConversion(
-				id,
-				// Only a missing rate falls back to the estimate; ceil, so a
-				// small positive rate never rounds to 0 (v1.1 item 24).
-				satsPerVbyte === undefined
-					? {}
-					: { feeratePerKw: Math.ceil(satsPerVbyte * 250) }
-			);
+			return await this.node.cancelConversion(id, option);
 		} catch (err) {
 			const message = err instanceof Error ? err.message : String(err);
-			if (isConversionCancelRefusal(message))
+			if (isConversionRefusal(message, CANCEL_REFUSALS))
 				throw new BeignetError(
 					BeignetErrorCode.CONVERSION_CANCEL_REFUSED,
+					message
+				);
+			throw err;
+		}
+	}
+
+	/**
+	 * Raise the fee of the channel's released asset conversion with a child
+	 * of this side's own candidate output (#2151 Step 6d, section 9): the
+	 * fee payer's host signs it, so the candidate and the child together
+	 * pay the target (CPFP). A repeat answers the recorded child, repeated,
+	 * and broadcasts it again; it never signs another. Without
+	 * `satsPerVbyte` the node's conversion feerate estimate is the target,
+	 * which the engine caps at 1,000 sat/vB; a `satsPerVbyte` above 1000 is
+	 * INVALID_PARAMS. The engine's refusals throw CONVERSION_BUMP_REFUSED
+	 * with its text.
+	 */
+	async bumpConversion(
+		channelId: ChannelIdHex,
+		satsPerVbyte?: number
+	): Promise<IConversionBumpResult> {
+		const id = requireChannelIdHex(channelId);
+		const option = conversionRateOption(satsPerVbyte);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.bumpConversion(id, option);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, BUMP_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_BUMP_REFUSED,
 					message
 				);
 			throw err;

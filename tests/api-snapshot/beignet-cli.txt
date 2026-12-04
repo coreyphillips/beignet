@@ -156,6 +156,7 @@ member BeignetErrorCode.CLOSE_UNAVAILABLE = "CLOSE_UNAVAILABLE"
 member BeignetErrorCode.CLTV_EXCEEDS_MAX = "CLTV_EXCEEDS_MAX"
 member BeignetErrorCode.CONNECT_FAILED = "CONNECT_FAILED"
 member BeignetErrorCode.CONNECT_TIMEOUT = "CONNECT_TIMEOUT"
+member BeignetErrorCode.CONVERSION_BUMP_REFUSED = "CONVERSION_BUMP_REFUSED"
 member BeignetErrorCode.CONVERSION_CANCEL_REFUSED = "CONVERSION_CANCEL_REFUSED"
 member BeignetErrorCode.CROSS_SITE_REQUEST_REFUSED = "CROSS_SITE_REQUEST_REFUSED"
 member BeignetErrorCode.DESCRIPTOR_EXPORT_FAILED = "DESCRIPTOR_EXPORT_FAILED"
@@ -294,6 +295,7 @@ method BeignetNode.backupAssetChannelFrame(channelId: string, destPath: string):
 method BeignetNode.boostOnchain(txid: TxidHex, satsPerVbyte?: number): Promise<BoostResult>
 method BeignetNode.bootstrapPeers(): Promise<BootstrapPeerInfo[]>
 method BeignetNode.buildPsbt(outputs: Array<{ address: string; amountSats: number; }>, satsPerVbyte?: number): Promise<PsbtBuildInfo>
+method BeignetNode.bumpConversion(channelId: ChannelIdHex, satsPerVbyte?: number): Promise<beignet/lightning#channel.IConversionBumpResult>
 method BeignetNode.bumpFeeOnchain(txid: TxidHex, satsPerVbyte: number): Promise<BoostResult>
 method BeignetNode.canReceive(amountSats: number): { canReceive: boolean; bestChannelId?: string; availableSats: number; }
 method BeignetNode.canSend(amountSats: number): { canSend: boolean; bestChannelId?: string; availableSats: number; }

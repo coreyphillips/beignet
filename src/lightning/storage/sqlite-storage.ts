@@ -43,6 +43,7 @@ import {
 	verifyPlainBranchWitness,
 	type FinalConversionEvent,
 	type IAssetExitBranch,
+	type IConversionBumped,
 	type IConversionCancelled,
 	type IFinalConversionExits,
 	type IFinalConversionFunding,
@@ -1256,6 +1257,25 @@ export class SqliteStorage implements IStorageBackend {
 								':' +
 								input.index
 						);
+				// Our recorded child may be sent after our candidate at any start
+				// or absent tip while the digest is released, so its inputs, this
+				// side's candidate outputs, stay held; so do its outputs, since a
+				// spend of them is a descendant our cancel must outbid (#2151 Step
+				// 6d, section 3 and S3). The revert and the confirmation free them,
+				// as they free a cancel's added inputs.
+				if (c.bumped && !c.reverted && !c.confirmed) {
+					const child = Transaction.fromHex(c.bumped.transaction);
+					for (const input of child.ins)
+						reserved.add(
+							Buffer.from(input.hash).reverse().toString('hex') +
+								':' +
+								input.index
+						);
+					const txid = child.getId();
+					child.outs.forEach((_o, n): void => {
+						reserved.add(txid + ':' + n);
+					});
+				}
 			}
 		}
 	}
@@ -1442,6 +1462,11 @@ export class SqliteStorage implements IStorageBackend {
 				this.recordConversionCancelled(id, digest, cancel),
 			conversionCancelled: (id, digest): IConversionCancelled | undefined =>
 				this.conversionCancelled(id, digest),
+			// #2151 Step 6d (section 3): the bump's row and its reader.
+			recordConversionBumped: (id, digest, bump): boolean =>
+				this.recordConversionBumped(id, digest, bump),
+			conversionBumped: (id, digest): IConversionBumped | undefined =>
+				this.conversionBumped(id, digest),
 			latestConversionReverted: (id): boolean =>
 				this.latestConversionReverted(id),
 			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
@@ -4643,6 +4668,53 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	/**
+	 * This side's bump (#2151 Step 6d, section 3): `conversion-bumped`,
+	 * checked as the parser checks it, refused for a reverted or
+	 * parent-closed digest. False, with nothing appended, for an identical
+	 * repeat; a different second row is refused, since every send of the
+	 * child reads the one recorded (M3).
+	 */
+	private recordConversionBumped(
+		channelId: string,
+		digest: string,
+		bump: IConversionBumped
+	): boolean {
+		const found = this.conversionForWrite(channelId, digest);
+		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
+		const known = found.bumped;
+		if (
+			known &&
+			known.transaction === bump.transaction &&
+			known.fee === bump.fee &&
+			known.feeratePerKw === bump.feeratePerKw
+		)
+			return false;
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-bumped',
+			digest,
+			transaction: bump.transaction,
+			fee: bump.fee,
+			feeratePerKw: bump.feeratePerKw
+		});
+		return true;
+	}
+
+	/** The digest's recorded bump, read tolerantly (#2151 Step 6d, section 3). */
+	private conversionBumped(
+		channelId: string,
+		digest: string
+	): IConversionBumped | undefined {
+		const b = this.finalConversions(channelId, true).find(
+			(r): boolean => r.digest === digest
+		)?.bumped;
+		return b
+			? { transaction: b.transaction, fee: b.fee, feeratePerKw: b.feeratePerKw }
+			: undefined;
+	}
+
+	/**
 	 * Whether the channel's latest released conversion, in the scope's
 	 * order, was reverted, read tolerantly (#2151 Step 6c1, the cancel's
 	 * check 3): a later conversion, adopted or released, answers false.
@@ -4955,12 +5027,18 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * The digest's cancel, verdict and adoption, read strictly once (#2151
 	 * Step 6c2, v1.1 items 3 and 6): a scope or record that does not read
-	 * throws, so the rebroadcast it gates sends nothing.
+	 * throws, so the rebroadcast it gates sends nothing. Since #2151 Step 6d
+	 * (section 3) also our recorded child, from the same read.
 	 */
 	private conversionRebroadcastState(
 		channelId: string,
 		digest: string
-	): { cancelled: boolean; conflict: boolean; adopted: boolean } {
+	): {
+		cancelled: boolean;
+		conflict: boolean;
+		adopted: boolean;
+		child?: string;
+	} {
 		const c = this.finalConversions(channelId).find(
 			(x): boolean => x.digest === digest
 		);
@@ -4968,7 +5046,8 @@ export class SqliteStorage implements IStorageBackend {
 		return {
 			cancelled: !!c.cancelled,
 			conflict: !!c.conflict,
-			adopted: this.conversionAdopted(channelId, c)
+			adopted: this.conversionAdopted(channelId, c),
+			...(c.bumped && { child: c.bumped.transaction })
 		};
 	}
 

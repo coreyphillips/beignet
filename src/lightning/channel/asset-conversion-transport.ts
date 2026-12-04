@@ -99,6 +99,7 @@ import {
 import {
 	conversionFundingFacts,
 	CONVERSION_REVERT_TEXTS,
+	type IConversionBumped,
 	type IConversionCancelled,
 	type IFinalConversionFunding,
 	type IReleasedFinalConversion
@@ -125,6 +126,8 @@ import {
 import type {
 	AssetOpenPair,
 	IAssetConversionBitcoin,
+	IAssetConversionBump,
+	IAssetConversionBumpSigned,
 	IAssetConversionContext,
 	IAssetConversionCancel,
 	IAssetConversionCancelSigned,
@@ -132,6 +135,7 @@ import type {
 	IAssetConversionHost,
 	IAssetConversionPlan,
 	IAssetConversionRevert,
+	IConversionBumpResult,
 	IConversionCancelResult
 } from './asset-opening-provider';
 import {
@@ -299,7 +303,9 @@ const UNREADABLE_STEM = 'Asset conversion records cannot be read';
  * a cancel always outbids the candidate's own fee and rate, and against a
  * large candidate the host may have to pay more than the cap: the terms'
  * MAX_SPLICE_FEERATE_PERKW (100,000 sat/kw) bounds the candidate's fee
- * from below only, and outbidding needs its whole fee.
+ * from below only, and outbidding needs its whole fee. Since #2151 Step 6d
+ * it caps the bump's target too (section 4.2 check 11), and so the
+ * `feeratePerKw` its row records.
  */
 const MAX_CANCEL_FEERATE_PER_KW = 250_000;
 /** Why the host's cancel is invalid (section 3 step 4, v1.1 items 8 and 20). */
@@ -320,6 +326,52 @@ const CANCEL_REASONS = {
 } as const;
 const CR = CANCEL_REASONS;
 /**
+ * The bump's refusals, each an Error's message (#2151 Step 6d, section
+ * 12.1 as amended by v1.1). The three that end in ': ' take a suffix: the
+ * error, the host's message or the invalid answer's reason. Those the
+ * cancel already words alike are its strings.
+ */
+export const ASSET_CONVERSION_BUMP_TEXTS = {
+	notOffered: C.notOffered,
+	noMember: 'Asset conversion host cannot bump a conversion',
+	noReleased: 'This channel has no released asset conversion to bump',
+	reverted: C.reverted,
+	unreadable: C.unreadable,
+	notPayer:
+		"This side does not pay the conversion's funding fee, so only the peer can bump it",
+	noOutput:
+		'This side has no output of the candidate without asset units to bump it with',
+	notSigned: 'Asset conversion candidate is not fully signed on this side yet',
+	lockOnDisk: 'Asset conversion cannot be bumped once its lock is on disk',
+	exitRequested: 'Asset conversion cannot be bumped once an exit is requested',
+	closeStarted: 'Asset conversion cannot be bumped once a close started',
+	inBlock: 'Asset conversion cannot be bumped: its candidate is in a block',
+	closedChannel: 'Asset conversion cannot be bumped on a closed channel',
+	cancelled:
+		'Asset conversion was cancelled on this side; it reverts once the cancel is 6 blocks deep',
+	conflicted: C.conflicted,
+	noFeerate: C.noFeerate,
+	notAbove: 'Asset conversion candidate already pays at least that feerate',
+	hostFailed: 'Asset conversion host could not sign the bump: ',
+	invalid: 'Asset conversion host returned an invalid bump: '
+} as const;
+const B = ASSET_CONVERSION_BUMP_TEXTS;
+/** Why the host's bump is invalid (section 4.4 as amended by v1.1, S7 and S8). */
+const BUMP_REASONS = {
+	prevouts: CR.prevouts,
+	twice: 'it spends an input twice',
+	input: 'it spends an input of the candidate',
+	foreign: 'it spends the funding output or a peer output',
+	none: "it spends none of this side's candidate outputs",
+	another: CR.another,
+	other: "it spends an input other than this side's candidate outputs",
+	witness: CR.witness,
+	final: CR.final,
+	weight: CR.weight,
+	timedOut: CR.timedOut
+} as const;
+const BR = BUMP_REASONS;
+/**
  * The timeout's own refusals (v1.1 items 2 and 7): logged, never
  * reported, and never an operator's answer (v1.2 item 2).
  */
@@ -339,6 +391,17 @@ type CancelOutcome =
 class InvalidCancel extends Error {}
 /** A fetch of an added input's prevout threw (v1.2 item 4): not the host's refusal. */
 class CancelFetchFailed extends Error {}
+/** The manager's bump: section 5's result without the node's broadcast fields (#2151 Step 6d). */
+export type ConversionBumpRecord = Omit<
+	IConversionBumpResult,
+	'broadcastOk' | 'broadcastError'
+>;
+/** A bump's end: its result, or its refusal's text. */
+type BumpOutcome =
+	| { ok: true; result: ConversionBumpRecord; recorded: boolean }
+	| { ok: false; error: string };
+/** The host's answer fails a check of section 4.4: its reason. */
+class InvalidBump extends Error {}
 /** `<txid>:<vout>`, the txid in display order. */
 const outpointOf = (input: { hash: Buffer; index: number }): string =>
 	Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index;
@@ -346,14 +409,24 @@ const sumOf = (values: readonly bigint[]): bigint =>
 	values.reduce((a, v): bigint => a + v, 0n);
 const outputsOf = (tx: Transaction): bigint =>
 	sumOf(tx.outs.map((o): bigint => BigInt(o.value)));
+/** The candidate's own fee: its prevouts less its outputs (#2151 Step 6d, N6). */
+function candidateFeeOf(f: IFinalConversionFunding): bigint {
+	return (
+		sumOf(f.values.map((v): bigint => BigInt(v))) -
+		outputsOf(Transaction.fromHex(f.unsigned))
+	);
+}
 /**
  * Section 3 step 2's request, built afresh from the release at each use:
  * the candidate with no witnesses, this side's reserved inputs with their
  * outpoints (txid in display order), scripts and values, and the
- * candidate's whole fee.
+ * candidate's whole fee. Since #2151 Step 6d (section 7) that fee counts
+ * this side's recorded child, which the cancel evicts with the candidate
+ * (Core's replacement rules 3 and 4).
  */
 function cancelRequest(
-	f: IFinalConversionFunding
+	f: IFinalConversionFunding,
+	child?: IConversionBumped
 ): Pick<IAssetConversionCancel, 'unsigned' | 'inputs' | 'candidateFeeSats'> {
 	const unsigned = Transaction.fromHex(f.unsigned);
 	const values = f.values.map((v): bigint => BigInt(v));
@@ -368,7 +441,8 @@ function cancelRequest(
 				value: values[i]
 			})
 		),
-		candidateFeeSats: sumOf(values) - outputsOf(unsigned)
+		candidateFeeSats:
+			sumOf(values) - outputsOf(unsigned) + (child ? BigInt(child.fee) : 0n)
 	};
 }
 /** A revert refusal in the cancel's words (section 3 check 6, v1.1 item 6). */
@@ -386,6 +460,23 @@ function cancelRefusal(r: IConversionRevertRefusal): string {
 			return C.closedChannel;
 		default:
 			return C.unreadable + r.text;
+	}
+}
+/** A revert refusal in the bump's words (#2151 Step 6d, section 4.2 check 7). */
+function bumpRefusal(r: IConversionRevertRefusal): string {
+	switch (r.kind) {
+		case 'lock':
+			return B.lockOnDisk;
+		case 'exit':
+			return B.exitRequested;
+		case 'closing':
+			return B.closeStarted;
+		case 'inBlock':
+			return B.inBlock;
+		case 'closed':
+			return B.closedChannel;
+		default:
+			return B.unreadable + r.text;
 	}
 }
 /** The side's own funding step: the unspent schedule's 12 s, the host bound and the phase bound (section 5.1a). */
@@ -718,7 +809,11 @@ const validMargin = (margin: unknown): margin is number =>
 	(margin as number) >= 0 &&
 	(margin as number) <= MAX_SPLICE_FEERATE_PERKW;
 
-/** Whether a host has the whole conversion surface: version 1, a margin in bounds and the fifteen members. */
+/**
+ * Whether a host has the whole conversion surface: version 1, a margin in
+ * bounds and the fifteen members. `signConversionBump` (Step 6d) is
+ * optional.
+ */
 export function completeAssetConversionHost(
 	host: unknown
 ): host is IAssetConversionHost {
@@ -1024,6 +1119,8 @@ export class AssetConversionTransport {
 	>();
 	/** Cancels in flight, by channel and digest (#2151 Step 6c1, v1.1 item 7). */
 	private readonly cancelling = new Map<string, Promise<CancelOutcome>>();
+	/** Bumps in flight, by channel and digest (#2151 Step 6d, section 4.5). */
+	private readonly bumping = new Map<string, Promise<BumpOutcome>>();
 
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime | undefined,
@@ -1907,10 +2004,24 @@ export class AssetConversionTransport {
 		this.dropConflict(id, e);
 	}
 
-	/** A released entry went: its input watches and its conflict exchange go with it. */
+	/**
+	 * A released entry went: its input watches and its conflict exchange go
+	 * with it. Since #2151 Step 6d (section 6) the watcher also forgets any
+	 * queued send of our recorded child, read tolerantly: the adoption, the
+	 * revert and the parent close all end here.
+	 */
 	private dropConflict(id: string, e: IReleased): void {
 		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
 		this.contained(id, (): void => this.deps.conflict?.cleared(id, e.digest));
+		const child = this.recordedBump(id, e.digest);
+		if (child)
+			this.contained(
+				id,
+				(): void =>
+					this.deps.voidBroadcast?.([
+						Transaction.fromHex(child.transaction).getId()
+					])
+			);
 	}
 
 	/**
@@ -2055,6 +2166,13 @@ export class AssetConversionTransport {
 		}
 		const key = id + ':' + digest;
 		for (;;) {
+			// A bump of the digest goes first (#2151 Step 6d, section 4.5): the
+			// cancel's request then counts its child.
+			const bumping = this.bumping.get(key);
+			if (bumping) {
+				await bumping;
+				continue;
+			}
 			const flight = this.cancelling.get(key);
 			if (!flight) break;
 			const settled = await flight;
@@ -2163,9 +2281,13 @@ export class AssetConversionTransport {
 		// host's target and the floor's rate term agree; the floor's
 		// candidate term is not capped.
 		const target = Math.min(Math.ceil(feerate), MAX_CANCEL_FEERATE_PER_KW);
+		// Our recorded child is part of what the cancel evicts (#2151 Step 6d,
+		// section 7). No bump runs while this cancel does (section 4.5), so
+		// it is the same at the record.
+		const child = this.recordedBump(id, e.digest);
 		let ctx: IAssetConversionCancel;
 		try {
-			ctx = this.cancelContext(id, e, f, target, cause);
+			ctx = this.cancelContext(id, e, f, target, cause, child);
 		} catch (error) {
 			// Never a guessed direction: the host re-anchors an asset input's
 			// units by it (section 1).
@@ -2183,7 +2305,13 @@ export class AssetConversionTransport {
 		let tx: Transaction;
 		let fee: bigint;
 		try {
-			({ tx, fee } = await this.checkedCancel(e, f, target, answer.value));
+			({ tx, fee } = await this.checkedCancel(
+				e,
+				f,
+				target,
+				answer.value,
+				child
+			));
 		} catch (error) {
 			if (error instanceof CancelFetchFailed)
 				return refuse(C.hostFailed + error.message);
@@ -2218,8 +2346,17 @@ export class AssetConversionTransport {
 		} catch (error) {
 			return refuse(C.unreadable + message(error));
 		}
-		// The watcher drops any queued copy of our candidate (v1.1 item 4).
-		this.contained(id, (): void => this.deps.voidBroadcast?.([e.candidate]));
+		// The watcher drops any queued copy of our candidate (v1.1 item 4), and
+		// of our child, which the cancel evicts with it (#2151 Step 6d,
+		// section 6).
+		this.contained(
+			id,
+			(): void =>
+				this.deps.voidBroadcast?.([
+					e.candidate,
+					...(child ? [Transaction.fromHex(child.transaction).getId()] : [])
+				])
+		);
 		this.contained(id, (): void => this.deps.broadcast?.(tx.toBuffer()));
 		this.contained(id, (): void =>
 			this.deps.report(id, timeout ? C.timeoutCancel : C.cancelled)
@@ -2242,13 +2379,14 @@ export class AssetConversionTransport {
 			: undefined;
 	}
 
-	/** Member 15's context (section 3 step 2). */
+	/** Member 15's context (section 3 step 2), with our recorded child since #2151 Step 6d (S4). */
 	private cancelContext(
 		id: string,
 		e: IReleased,
 		f: IFinalConversionFunding,
 		feeratePerKw: number,
-		cause: 'operator' | 'timeout'
+		cause: 'operator' | 'timeout',
+		child?: IConversionBumped
 	): IAssetConversionCancel {
 		return {
 			channelId: id,
@@ -2257,9 +2395,10 @@ export class AssetConversionTransport {
 			direction: this.directionOf(id, e.digest),
 			finalDigest: e.digest,
 			candidateTxid: e.candidate,
-			...cancelRequest(f),
+			...cancelRequest(f, child),
 			feeratePerKw,
-			cause
+			cause,
+			...(child && { child: Transaction.fromHex(child.transaction) })
 		};
 	}
 
@@ -2283,7 +2422,8 @@ export class AssetConversionTransport {
 		e: IReleased,
 		f: IFinalConversionFunding,
 		feeratePerKw: number,
-		signed: IAssetConversionCancelSigned
+		signed: IAssetConversionCancelSigned,
+		child?: IConversionBumped
 	): Promise<{ tx: Transaction; fee: bigint }> {
 		// A copy, so a host that keeps its object cannot change what is
 		// checked and recorded.
@@ -2311,8 +2451,9 @@ export class AssetConversionTransport {
 			throw new InvalidCancel(CR.prevouts);
 		}
 		// The engine's own copy of the request: the host may have changed
-		// the context it was handed.
-		const { unsigned, inputs, candidateFeeSats } = cancelRequest(f);
+		// the context it was handed. Its fee counts our child (#2151 Step 6d,
+		// section 7).
+		const { unsigned, inputs, candidateFeeSats } = cancelRequest(f, child);
 		const candidate = new Set(unsigned.ins.map(outpointOf));
 		const mine = new Map(
 			inputs.map((i): [string, IAssetConversionCancel['inputs'][number]] => [
@@ -2381,7 +2522,18 @@ export class AssetConversionTransport {
 		} catch {
 			candidateVsize = unsigned.virtualSize();
 		}
-		if (fee * BigInt(candidateVsize) <= candidateFeeSats * BigInt(vsize))
+		// Against the candidate alone, its direct conflict (Core's rule 6),
+		// and against the candidate and our child together, the package the
+		// cancel evicts (#2151 Step 6d, section 7): vsize rounding can put the
+		// package's rate under the candidate's own.
+		const childVsize = child
+			? Transaction.fromHex(child.transaction).virtualSize()
+			: 0;
+		if (
+			fee * BigInt(candidateVsize) <= candidateFeeOf(f) * BigInt(vsize) ||
+			fee * BigInt(candidateVsize + childVsize) <=
+				candidateFeeSats * BigInt(vsize)
+		)
 			throw new InvalidCancel(CR.feerate);
 		if (weight > MAX_STANDARD_TX_WEIGHT) throw new InvalidCancel(CR.weight);
 		return { tx, fee };
@@ -2551,7 +2703,8 @@ export class AssetConversionTransport {
 	 * revert's dry refusal is none, `lock` (a candidate our `local` locked
 	 * and a reorganisation removed must come back) or `inBlock` (the
 	 * sighting it reads is the previous block's). Nothing is reported or
-	 * logged. Never throws.
+	 * logged. Since #2151 Step 6d (section 6) our recorded child follows the
+	 * candidate. Never throws.
 	 */
 	candidateAbsent(
 		id: string,
@@ -2580,7 +2733,9 @@ export class AssetConversionTransport {
 				return;
 			if (e.absentAt === tip) return;
 			e.absentAt = tip;
-			this.deps.broadcast?.(Buffer.from(raw));
+			// Our recorded child follows, from the same strict read (#2151 Step
+			// 6d, section 6).
+			this.sendCandidate(raw, state.child);
 		} catch {
 			// Nothing is sent; the next absence asks again.
 		}
@@ -2792,6 +2947,460 @@ export class AssetConversionTransport {
 					)
 				);
 		});
+	}
+
+	// ---- The bump (#2151 Step 6d, sections 4 to 6) ----
+
+	/**
+	 * Raise the fee of the channel's released conversion (section 4): the
+	 * host signs a child of this side's own candidate outputs, which is
+	 * checked, recorded, then sent after our candidate. A repeat answers the
+	 * recorded child and sends both again; it never asks the host (M3). A
+	 * refusal throws its text.
+	 */
+	async bump(
+		id: string,
+		feeratePerKw: number | undefined
+	): Promise<ConversionBumpRecord> {
+		const out = await this.bumpOutcome(id, feeratePerKw);
+		if (!out.ok) throw new Error(out.error);
+		return out.result;
+	}
+
+	/**
+	 * One bump per digest at a time, and never beside a cancel of the
+	 * digest (section 4.5): a caller awaits any cancel in flight, then any
+	 * bump, taking a bump's result only when it recorded the child, and
+	 * registers its own flight in the same turn as its last look. Each bump
+	 * is bound to the digest released when it asked (section 4.6).
+	 */
+	private async bumpOutcome(
+		id: string,
+		feeratePerKw: number | undefined
+	): Promise<BumpOutcome> {
+		// Checks 1 and 2 before anything is read (section 1).
+		const gate = this.bumpGate();
+		if (gate !== undefined) return { ok: false, error: gate };
+		const digest = this.releasedDigest(id);
+		// No released entry, or one whose scope did not read: the checks
+		// answer its refusal.
+		if (digest === undefined) {
+			const checked = this.bumpChecks(id);
+			return {
+				ok: false,
+				error: 'refusal' in checked ? checked.refusal : B.noReleased
+			};
+		}
+		const key = id + ':' + digest;
+		for (;;) {
+			const cancelling = this.cancelling.get(key);
+			if (cancelling) {
+				await cancelling;
+				continue;
+			}
+			const flight = this.bumping.get(key);
+			if (!flight) break;
+			const settled = await flight;
+			if (settled.ok && settled.recorded)
+				return {
+					ok: true,
+					result: { ...settled.result, repeated: true },
+					recorded: false
+				};
+		}
+		const run = this.bumpSteps(id, feeratePerKw, digest).catch(
+			(error: unknown): BumpOutcome => ({ ok: false, error: message(error) })
+		);
+		this.bumping.set(key, run);
+		void run.then((): void => {
+			if (this.bumping.get(key) === run) this.bumping.delete(key);
+		});
+		return run;
+	}
+
+	/** Section 4.2's checks 1 and 2: the conversion offered, and member 16. */
+	private bumpGate(): string | undefined {
+		if (!this.offered) return B.notOffered;
+		if (typeof this.host!.signConversionBump !== 'function') return B.noMember;
+		return undefined;
+	}
+
+	/**
+	 * Section 4.2's checks 1 to 10 and 12 (M3), in order, with nothing
+	 * written: the first refusal, or the recorded child, or the entry with
+	 * this side's signed candidate and its own outputs.
+	 */
+	private bumpChecks(id: string):
+		| { refusal: string }
+		| {
+				e: IReleased;
+				f: IFinalConversionFunding;
+				raw: Buffer;
+				recorded: IConversionBumped;
+		  }
+		| { e: IReleased; f: IFinalConversionFunding; raw: Buffer; own: number[] } {
+		const gate = this.bumpGate();
+		if (gate !== undefined) return { refusal: gate };
+		let e: IReleased | undefined;
+		try {
+			e = this.releasedFor(id);
+		} catch (error) {
+			return { refusal: B.unreadable + message(error) };
+		}
+		if (!e)
+			return {
+				refusal: this.latestReverted(id) ? B.reverted : B.noReleased
+			};
+		const f = e.funding;
+		// An entry whose scope did not read carries its report.
+		if (!f) return { refusal: e.unread ?? B.unreadable };
+		// Check 4 (section 4.1): only a side whose budget pays the funding
+		// fee; a side held to a fee of 0 would pay what the terms gave the
+		// peer.
+		if (BigInt(f.terms.localFeeBudget) <= 0n) return { refusal: B.notPayer };
+		const own = f.localOutputs;
+		if (!own?.length) return { refusal: B.noOutput };
+		// Check 6 (N1): a taker's release always holds its candidate, a giver
+		// holds it once funded.
+		const raw = e.role === 'taker' ? e.transaction : e.funded;
+		if (!raw) return { refusal: B.notSigned };
+		const refusal = this.deps.revertRefusal?.(id);
+		if (refusal) return { refusal: bumpRefusal(refusal) };
+		// Check 8: check 7 lets a mempool-only close of the parent through,
+		// and our candidate is never pushed against a close.
+		if (this.deps.closeObserved?.(id)) return { refusal: B.closeStarted };
+		if (this.recordedCancel(id, e.digest)) return { refusal: B.cancelled };
+		if (this.deps.conflictHeld?.(id, e.digest))
+			return { refusal: B.conflicted };
+		const recorded = this.recordedBump(id, e.digest);
+		if (recorded) return { e, f, raw, recorded };
+		return { e, f, raw, own };
+	}
+
+	/**
+	 * Section 4's steps: the checks, the target, the host, then in one
+	 * synchronous turn the checks again, the answer's checks, the row and
+	 * the sends.
+	 */
+	private async bumpSteps(
+		id: string,
+		feeratePerKw: number | undefined,
+		digest: string
+	): Promise<BumpOutcome> {
+		const refuse = (error: string): BumpOutcome => ({ ok: false, error });
+		let checked = this.bumpChecks(id);
+		if ('refusal' in checked) return refuse(checked.refusal);
+		// Another conversion released since: not this bump's (section 4.6).
+		if (checked.e.digest !== digest) return refuse(B.noReleased);
+		// Check 12 before check 11 (M3): a repeat needs no estimate.
+		if ('recorded' in checked) return this.bumpRepeat(id, checked);
+		let feerate = feeratePerKw;
+		if (feerate === undefined) {
+			feerate = await this.feerateEstimate();
+			// The checks again after the await, on the same digest.
+			checked = this.bumpChecks(id);
+			if ('refusal' in checked) return refuse(checked.refusal);
+			if (checked.e.digest !== digest) return refuse(B.noReleased);
+			if ('recorded' in checked) return this.bumpRepeat(id, checked);
+		}
+		if (feerate === undefined || !Number.isFinite(feerate) || feerate <= 0)
+			return refuse(B.noFeerate);
+		const { e, f, raw, own } = checked;
+		// The cancel's cap bounds the bump's target too (check 11).
+		const target = Math.min(Math.ceil(feerate), MAX_CANCEL_FEERATE_PER_KW);
+		const candidate = Transaction.fromBuffer(raw);
+		const candidateFee = candidateFeeOf(f);
+		// Check 13, on the signed bytes: a child cannot raise a candidate that
+		// already pays the target.
+		if (BigInt(target) * BigInt(candidate.weight()) <= candidateFee * 1000n)
+			return refuse(B.notAbove);
+		let ctx: IAssetConversionBump;
+		try {
+			ctx = this.bumpContext(id, e, f, candidate, candidateFee, target);
+		} catch (error) {
+			// Never a guessed direction, as for the cancel.
+			return refuse(B.unreadable + message(error));
+		}
+		const host = this.host!;
+		const answer = await this.hostCall(
+			(): Promise<IAssetConversionBumpSigned> => host.signConversionBump!(ctx)
+		);
+		if (!answer.ok) return refuse(B.hostFailed + (answer.error ?? BR.timedOut));
+		// From here to the sends nothing awaits (section 4.6): the checks
+		// again on the same digest, the answer's checks with the held set,
+		// the row and the sends share one turn.
+		checked = this.bumpChecks(id);
+		if ('refusal' in checked) return refuse(checked.refusal);
+		if (checked.e.digest !== digest) return refuse(B.noReleased);
+		if ('recorded' in checked) return this.bumpRepeat(id, checked);
+		let tx: Transaction;
+		let fee: bigint;
+		try {
+			({ tx, fee } = this.checkedBump(
+				f,
+				own,
+				candidate,
+				candidateFee,
+				target,
+				answer.value
+			));
+		} catch (error) {
+			if (!(error instanceof InvalidBump)) return refuse(message(error));
+			return refuse(B.invalid + error.message);
+		}
+		// The commit point: the row before any byte leaves.
+		try {
+			this.records!.recordConversionBumped(id, e.digest, {
+				transaction: tx.toHex(),
+				fee: fee.toString(),
+				feeratePerKw: target
+			});
+		} catch (error) {
+			return refuse(B.unreadable + message(error));
+		}
+		this.contained(id, (): void => this.sendCandidate(raw, tx.toHex()));
+		return {
+			ok: true,
+			result: this.bumpResult(id, e, f, candidate, tx, fee, false),
+			recorded: true
+		};
+	}
+
+	/**
+	 * Member 16's context (section 4.3): the release's own outputs with
+	 * the unsigned candidate's scripts and values, a copy of the signed
+	 * candidate, and the candidate's own fee (N6), never the cancel's.
+	 */
+	private bumpContext(
+		id: string,
+		e: IReleased,
+		f: IFinalConversionFunding,
+		candidate: Transaction,
+		candidateFee: bigint,
+		feeratePerKw: number
+	): IAssetConversionBump {
+		const unsigned = Transaction.fromHex(f.unsigned);
+		return {
+			channelId: id,
+			peer: e.peer,
+			attempt: Buffer.from(f.attempt, 'hex'),
+			direction: this.directionOf(id, e.digest),
+			finalDigest: e.digest,
+			candidateTxid: e.candidate,
+			candidate: Transaction.fromBuffer(candidate.toBuffer()),
+			outputs: (f.localOutputs ?? []).map(
+				(i): IAssetConversionBump['outputs'][number] => ({
+					outputIndex: i,
+					script: Buffer.from(unsigned.outs[i].script),
+					value: BigInt(unsigned.outs[i].value)
+				})
+			),
+			candidateFeeSats: candidateFee,
+			feeratePerKw
+		};
+	}
+
+	/**
+	 * Section 4.4: the host's answer checked against the release, in this
+	 * order (v1.1: no step 6; step 7 is S7's held set over every input and
+	 * S8's refusal of any input but this side's candidate outputs). It
+	 * throws `InvalidBump` with its reason, or the held-set read's own
+	 * error; the child and its fee otherwise. It awaits nothing.
+	 */
+	private checkedBump(
+		f: IFinalConversionFunding,
+		own: number[],
+		candidate: Transaction,
+		candidateFee: bigint,
+		feeratePerKw: number,
+		signed: IAssetConversionBumpSigned
+	): { tx: Transaction; fee: bigint } {
+		// Step 1, on a copy, so a host that keeps its object cannot change
+		// what is checked and recorded.
+		let tx: Transaction;
+		try {
+			tx = Transaction.fromBuffer(signed.transaction.toBuffer());
+		} catch {
+			throw new InvalidBump(BR.prevouts);
+		}
+		const pv = signed.prevouts;
+		if (
+			!pv ||
+			!Array.isArray(pv.scripts) ||
+			!Array.isArray(pv.values) ||
+			pv.scripts.length !== tx.ins.length ||
+			pv.values.length !== tx.ins.length
+		)
+			throw new InvalidBump(BR.prevouts);
+		let scripts: Buffer[];
+		let values: bigint[];
+		try {
+			scripts = pv.scripts.map((b): Buffer => Buffer.from(b));
+			values = pv.values.map((v): bigint => BigInt(v));
+		} catch {
+			throw new InvalidBump(BR.prevouts);
+		}
+		const unsigned = Transaction.fromHex(f.unsigned);
+		const txid = unsigned.getId();
+		const spends = tx.ins.map(outpointOf);
+		if (new Set(spends).size !== spends.length) throw new InvalidBump(BR.twice);
+		// Step 3: an input of the candidate would make it a cancel or a
+		// conflict, never a bump.
+		const inputs = new Set(unsigned.ins.map(outpointOf));
+		if (spends.some((o): boolean => inputs.has(o)))
+			throw new InvalidBump(BR.input);
+		// Step 4: each candidate output it spends is this side's own, and the
+		// candidate's own prevout, never the host's claim, is what it spends.
+		const outputs = tx.ins.flatMap((i, n): number[] =>
+			Buffer.from(i.hash).reverse().toString('hex') === txid ? [n] : []
+		);
+		for (const n of outputs) {
+			const index = tx.ins[n].index;
+			if (!own.includes(index)) throw new InvalidBump(BR.foreign);
+			const out = unsigned.outs[index];
+			if (!scripts[n].equals(out.script) || values[n] !== BigInt(out.value))
+				throw new InvalidBump(BR.prevouts);
+		}
+		if (!outputs.length) throw new InvalidBump(BR.none);
+		// Step 7: no input is held by another conversion or a splice, which an
+		// unconfirmed candidate output may fund (S7); and the child adds no
+		// input of its own (S8).
+		this.checkBumpUnheld(spends);
+		if (outputs.length !== tx.ins.length) throw new InvalidBump(BR.other);
+		// Step 8: every prevout is known now, as a taproot sighash needs.
+		tx.ins.forEach((input, n): void => {
+			if (validateFundingWitness(tx, n, input.witness, { scripts, values }))
+				throw new InvalidBump(BR.witness);
+		});
+		// Step 9: final at the node's own height.
+		if (
+			(tx.version !== 1 && tx.version !== 2) ||
+			(tx.locktime !== 0 && tx.locktime > this.deps.height())
+		)
+			throw new InvalidBump(BR.final);
+		if (
+			tx.version === 2 &&
+			tx.ins.some(
+				(i): boolean =>
+					(i.sequence & 0x80000000) === 0 && (i.sequence & 0xffff) > 0
+			)
+		)
+			throw new InvalidBump(BR.final);
+		// Step 10: 1 sat per vbyte of its own, and the package at the target.
+		const fee = sumOf(values) - outputsOf(tx);
+		const vsize = BigInt(tx.virtualSize());
+		const pkg =
+			BigInt(
+				Math.ceil((feeratePerKw * (candidate.weight() + tx.weight())) / 1000)
+			) - candidateFee;
+		const floor = vsize > pkg ? vsize : pkg;
+		if (fee < floor)
+			throw new InvalidBump('its fee is below ' + floor.toString() + ' sats');
+		if (tx.weight() > MAX_STANDARD_TX_WEIGHT) throw new InvalidBump(BR.weight);
+		return { tx, fee };
+	}
+
+	/**
+	 * No input of the child is held by another conversion or a splice
+	 * (S7). The strict read's own throw is the records' text.
+	 */
+	private checkBumpUnheld(spends: string[]): void {
+		let held: Set<string>;
+		try {
+			held = this.deps.storage!.loadFinalSpliceWalletOutpoints();
+		} catch (error) {
+			// The strict read's own text (walletHeld) already says the records
+			// cannot be read, so it is not prefixed again.
+			const text = message(error);
+			throw new Error(
+				text.startsWith(UNREADABLE_STEM) ? text : B.unreadable + text
+			);
+		}
+		if (spends.some((o): boolean => held.has(o)))
+			throw new InvalidBump(BR.another);
+	}
+
+	/**
+	 * A recorded child again (check 12, M3): our candidate and the child
+	 * sent again, the stored fee answered, and the host not asked.
+	 */
+	private bumpRepeat(
+		id: string,
+		checked: {
+			e: IReleased;
+			f: IFinalConversionFunding;
+			raw: Buffer;
+			recorded: IConversionBumped;
+		}
+	): BumpOutcome {
+		const { e, f, raw, recorded } = checked;
+		this.contained(id, (): void =>
+			this.sendCandidate(raw, recorded.transaction)
+		);
+		return {
+			ok: true,
+			result: this.bumpResult(
+				id,
+				e,
+				f,
+				Transaction.fromBuffer(raw),
+				Transaction.fromHex(recorded.transaction),
+				BigInt(recorded.fee),
+				true
+			),
+			recorded: false
+		};
+	}
+
+	/** Section 5's result, without the node's broadcast fields. */
+	private bumpResult(
+		id: string,
+		e: IReleased,
+		f: IFinalConversionFunding,
+		candidate: Transaction,
+		tx: Transaction,
+		fee: bigint,
+		repeated: boolean
+	): ConversionBumpRecord {
+		const pkg = candidateFeeOf(f) + fee;
+		return {
+			bumped: true,
+			repeated,
+			channelId: id,
+			candidateTxid: e.candidate,
+			childTxid: tx.getId(),
+			spends: tx.ins
+				.map(outpointOf)
+				.filter((o): boolean => o.startsWith(e.candidate + ':')),
+			feeSats: Number(fee),
+			packageFeeSats: Number(pkg),
+			packageSatsPerVbyte:
+				Math.round(
+					(Number(pkg) / (candidate.virtualSize() + tx.virtualSize())) * 10
+				) / 10
+		};
+	}
+
+	/**
+	 * Our signed candidate, then our recorded child when there is one
+	 * (section 6): the watcher hands them to the backend in that order, and
+	 * a child refused for its missing parent waits in the retry queue.
+	 */
+	private sendCandidate(raw: Buffer, child: string | undefined): void {
+		this.deps.broadcast?.(Buffer.from(raw));
+		if (child !== undefined) this.deps.broadcast?.(Buffer.from(child, 'hex'));
+	}
+
+	/** The digest's recorded child. Never throws: a scope that does not read is refused elsewhere. */
+	private recordedBump(
+		id: string,
+		digest: string
+	): IConversionBumped | undefined {
+		try {
+			return this.records?.conversionBumped(id, digest);
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
@@ -3284,7 +3893,8 @@ export class AssetConversionTransport {
 	/**
 	 * A released entry's startup actions (8.3): its watch, and a funded
 	 * candidate rebroadcast, each contained. After a force close on the
-	 * parent the candidate is not rebroadcast (#2151 Step 4c2, 2.4).
+	 * parent the candidate is not rebroadcast (#2151 Step 4c2, 2.4). Since
+	 * #2151 Step 6d (section 6) our recorded child follows it.
 	 */
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
@@ -3302,7 +3912,21 @@ export class AssetConversionTransport {
 		}
 		const raw = e.role === 'taker' ? e.transaction : e.funded;
 		if (raw && !this.parentExitRecorded(id, e))
-			this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
+			this.contained(id, (): void =>
+				this.sendCandidate(raw, this.startChild(id, e))
+			);
+	}
+
+	/**
+	 * Our recorded child at a start (#2151 Step 6d, section 6), read
+	 * tolerantly: only while no close is observed and no exit is requested
+	 * and no simple close started (S2, 6c2's guards 6 and 7a), since a child
+	 * would only raise what a close must outbid. Never throws.
+	 */
+	private startChild(id: string, e: IReleased): string | undefined {
+		if (this.deps.closeObserved?.(id)) return undefined;
+		if (this.deps.exitOrClosing?.(id) ?? true) return undefined;
+		return this.recordedBump(id, e.digest)?.transaction;
 	}
 
 	/** The channel's recorded exit spends the release's parent output (2.4). Never throws. */
@@ -5100,7 +5724,10 @@ export class AssetConversionTransport {
 				feerate: terms.feerate,
 				dust: String(terms.dust),
 				locktime: terms.locktime
-			}
+			},
+			// #2151 Step 6d (section 2, M1): this side's own outputs with no
+			// asset units, which a fee payer's child may spend.
+			localOutputs: [...f.localOutputs]
 		};
 	}
 
