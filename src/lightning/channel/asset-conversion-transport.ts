@@ -420,10 +420,13 @@ function candidateFeeOf(f: IFinalConversionFunding): bigint {
  * Section 3 step 2's request, built afresh from the release at each use:
  * the candidate with no witnesses, this side's reserved inputs with their
  * outpoints (txid in display order), scripts and values, and the
- * candidate's whole fee.
+ * candidate's whole fee. Since #2151 Step 6d (section 7) that fee counts
+ * this side's recorded child, which the cancel evicts with the candidate
+ * (Core's replacement rules 3 and 4).
  */
 function cancelRequest(
-	f: IFinalConversionFunding
+	f: IFinalConversionFunding,
+	child?: IConversionBumped
 ): Pick<IAssetConversionCancel, 'unsigned' | 'inputs' | 'candidateFeeSats'> {
 	const unsigned = Transaction.fromHex(f.unsigned);
 	const values = f.values.map((v): bigint => BigInt(v));
@@ -438,7 +441,8 @@ function cancelRequest(
 				value: values[i]
 			})
 		),
-		candidateFeeSats: sumOf(values) - outputsOf(unsigned)
+		candidateFeeSats:
+			sumOf(values) - outputsOf(unsigned) + (child ? BigInt(child.fee) : 0n)
 	};
 }
 /** A revert refusal in the cancel's words (section 3 check 6, v1.1 item 6). */
@@ -2277,9 +2281,13 @@ export class AssetConversionTransport {
 		// host's target and the floor's rate term agree; the floor's
 		// candidate term is not capped.
 		const target = Math.min(Math.ceil(feerate), MAX_CANCEL_FEERATE_PER_KW);
+		// Our recorded child is part of what the cancel evicts (#2151 Step 6d,
+		// section 7). No bump runs while this cancel does (section 4.5), so
+		// it is the same at the record.
+		const child = this.recordedBump(id, e.digest);
 		let ctx: IAssetConversionCancel;
 		try {
-			ctx = this.cancelContext(id, e, f, target, cause);
+			ctx = this.cancelContext(id, e, f, target, cause, child);
 		} catch (error) {
 			// Never a guessed direction: the host re-anchors an asset input's
 			// units by it (section 1).
@@ -2297,7 +2305,13 @@ export class AssetConversionTransport {
 		let tx: Transaction;
 		let fee: bigint;
 		try {
-			({ tx, fee } = await this.checkedCancel(e, f, target, answer.value));
+			({ tx, fee } = await this.checkedCancel(
+				e,
+				f,
+				target,
+				answer.value,
+				child
+			));
 		} catch (error) {
 			if (error instanceof CancelFetchFailed)
 				return refuse(C.hostFailed + error.message);
@@ -2332,8 +2346,17 @@ export class AssetConversionTransport {
 		} catch (error) {
 			return refuse(C.unreadable + message(error));
 		}
-		// The watcher drops any queued copy of our candidate (v1.1 item 4).
-		this.contained(id, (): void => this.deps.voidBroadcast?.([e.candidate]));
+		// The watcher drops any queued copy of our candidate (v1.1 item 4), and
+		// of our child, which the cancel evicts with it (#2151 Step 6d,
+		// section 6).
+		this.contained(
+			id,
+			(): void =>
+				this.deps.voidBroadcast?.([
+					e.candidate,
+					...(child ? [Transaction.fromHex(child.transaction).getId()] : [])
+				])
+		);
 		this.contained(id, (): void => this.deps.broadcast?.(tx.toBuffer()));
 		this.contained(id, (): void =>
 			this.deps.report(id, timeout ? C.timeoutCancel : C.cancelled)
@@ -2356,13 +2379,14 @@ export class AssetConversionTransport {
 			: undefined;
 	}
 
-	/** Member 15's context (section 3 step 2). */
+	/** Member 15's context (section 3 step 2), with our recorded child since #2151 Step 6d (S4). */
 	private cancelContext(
 		id: string,
 		e: IReleased,
 		f: IFinalConversionFunding,
 		feeratePerKw: number,
-		cause: 'operator' | 'timeout'
+		cause: 'operator' | 'timeout',
+		child?: IConversionBumped
 	): IAssetConversionCancel {
 		return {
 			channelId: id,
@@ -2371,9 +2395,10 @@ export class AssetConversionTransport {
 			direction: this.directionOf(id, e.digest),
 			finalDigest: e.digest,
 			candidateTxid: e.candidate,
-			...cancelRequest(f),
+			...cancelRequest(f, child),
 			feeratePerKw,
-			cause
+			cause,
+			...(child && { child: Transaction.fromHex(child.transaction) })
 		};
 	}
 
@@ -2397,7 +2422,8 @@ export class AssetConversionTransport {
 		e: IReleased,
 		f: IFinalConversionFunding,
 		feeratePerKw: number,
-		signed: IAssetConversionCancelSigned
+		signed: IAssetConversionCancelSigned,
+		child?: IConversionBumped
 	): Promise<{ tx: Transaction; fee: bigint }> {
 		// A copy, so a host that keeps its object cannot change what is
 		// checked and recorded.
@@ -2425,8 +2451,9 @@ export class AssetConversionTransport {
 			throw new InvalidCancel(CR.prevouts);
 		}
 		// The engine's own copy of the request: the host may have changed
-		// the context it was handed.
-		const { unsigned, inputs, candidateFeeSats } = cancelRequest(f);
+		// the context it was handed. Its fee counts our child (#2151 Step 6d,
+		// section 7).
+		const { unsigned, inputs, candidateFeeSats } = cancelRequest(f, child);
 		const candidate = new Set(unsigned.ins.map(outpointOf));
 		const mine = new Map(
 			inputs.map((i): [string, IAssetConversionCancel['inputs'][number]] => [
@@ -2495,7 +2522,15 @@ export class AssetConversionTransport {
 		} catch {
 			candidateVsize = unsigned.virtualSize();
 		}
-		if (fee * BigInt(candidateVsize) <= candidateFeeSats * BigInt(vsize))
+		// Against the candidate and our child together, the package the
+		// cancel evicts (#2151 Step 6d, section 7).
+		const childVsize = child
+			? Transaction.fromHex(child.transaction).virtualSize()
+			: 0;
+		if (
+			fee * BigInt(candidateVsize + childVsize) <=
+			candidateFeeSats * BigInt(vsize)
+		)
 			throw new InvalidCancel(CR.feerate);
 		if (weight > MAX_STANDARD_TX_WEIGHT) throw new InvalidCancel(CR.weight);
 		return { tx, fee };
