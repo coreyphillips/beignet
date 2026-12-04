@@ -1,8 +1,8 @@
 /**
  * #2187 Step 1 (P0), the diff review's pins: MUST-1, a staged add whose
- * signing throws behind an earlier waiting update, on real plain ledgers of
- * generations 2 and 6; and MUST-2, a forward in over a shutting down F, in
- * the three-node world.
+ * signing throws behind an earlier waiting update, and its fix's add-only
+ * rule, on real plain ledgers of generations 2 and 6; and MUST-2, a forward
+ * in over a shutting down F, in the three-node world.
  */
 import { expect } from 'chai';
 import { ChannelState } from '../../src/lightning/channel/types';
@@ -55,6 +55,44 @@ describe('final forward 6: the diff review pins', function () {
 						.not.be.null;
 					expect(r.ok, 'add ' + id).to.equal(true);
 					expect(r.sendsWithheld, 'add ' + id).to.equal(true);
+				}
+			} finally {
+				s.release();
+			}
+		});
+	}
+
+	for (const generation of [2, 6] as const) {
+		it(`O2c (generation ${generation}). a removal refused before its stage answers refused, though this side offered an HTLC at the same id`, async () => {
+			const s = scratch('ff6-o2c-');
+			try {
+				const p = await conversionPair(s, 'plain', {
+					generations: [generation, generation]
+				});
+				const m = p.managers[0];
+				const id = m.finalUpdateStatus(p.id)!.nextLocalHtlcId;
+				const add = m.addHtlc(
+					p.channelId,
+					1_000_000n,
+					sha256(WIRE_PREIMAGE),
+					PAIR_HEIGHT + 100,
+					Buffer.alloc(1366),
+					undefined,
+					undefined,
+					{ expectedHtlcId: id }
+				);
+				expect(add.ok, 'add').to.equal(true);
+				expect(p.stores[0].loadFinalOfferedHtlc(p.id, id), 'offered').to.not.be
+					.null;
+				// The peer offered nothing, so no received HTLC has this id: the
+				// ledger refuses each removal before staging it.
+				const removals = [
+					m.fulfillHtlc(p.channelId, id, WIRE_PREIMAGE),
+					m.failHtlc(p.channelId, id, Buffer.alloc(32))
+				];
+				for (const [i, r] of removals.entries()) {
+					expect(r.ok, 'removal ' + i).to.equal(false);
+					expect(r.sendsWithheld, 'removal ' + i).to.not.equal(true);
 				}
 			} finally {
 				s.release();
