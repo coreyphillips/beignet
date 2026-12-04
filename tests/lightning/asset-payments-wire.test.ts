@@ -198,6 +198,35 @@ describe('Routed asset payments: the version 2 wire (#2187 Step 3a, section 11, 
 		expect(bad(65536), 'code 65,536').to.equal(
 			'Unknown or malformed asset update operation'
 		);
+		// Mutation pins: a code that is not an integer, a sixth field and a
+		// 31-byte onion hash.
+		expect(bad(40000.5), 'code 40,000.5').to.equal(
+			'Unknown or malformed asset update operation'
+		);
+		expect(
+			thrown(() =>
+				readIntent(
+					ID,
+					true,
+					json([2, ID, [['malformed', 'acceptor', '1', hex(SHA), 49157, 0]]])
+				)
+			),
+			'a 6-field malformed'
+		).to.equal('Unknown or malformed asset update operation');
+		expect(
+			thrown(() =>
+				readIntent(
+					ID,
+					true,
+					json([
+						2,
+						ID,
+						[['malformed', 'acceptor', '1', hex(SHA).slice(2), 49157]]
+					])
+				)
+			),
+			'a 31-byte onion hash'
+		).to.equal('Invalid asset update value');
 		// The change count.
 		const fees = (n: number): AssetUpdateChange[] =>
 			Array.from({ length: n }, () => fee(300));
