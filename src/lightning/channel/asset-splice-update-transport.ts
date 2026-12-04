@@ -1329,25 +1329,32 @@ export class AssetSpliceUpdateTransport {
 			!s.completed &&
 			((s.entry.origin && !s.ack) || !!s.awaitingAdmission);
 		for (const id of new Set([...this.sessions.keys(), ...this.replacing])) {
-			if (!this.replacing.has(id) && !waits(this.sessions.get(id))) continue;
-			const p = this.channel(id);
-			if (!p || !(this.replacing.has(id) || p.payments)) continue;
-			const current = this.connectionCurrent(id, p.peer);
-			void this.run(id, async (): Promise<void> => {
-				if (!current()) return;
-				const s = this.sessions.get(id);
-				if (p.payments && s?.peer === p.peer && waits(s)) {
-					if (s.entry.origin) {
-						// object() returns on the bare phase key and emit() on
-						// each phase/offset key (v1.1 MUST-1).
-						for (const key of s.sent)
-							if (key === 'layout' || key.startsWith('layout/'))
-								s.sent.delete(key);
-						this.object(s, 'layout', Buffer.from(s.entry.bytes, 'hex'));
-					} else await this.drive(s, p);
-				}
-				if (this.replacing.has(id)) await this.replace(id, p, current);
-			}).catch((e) => this.failed(id, e));
+			// The manager calls this before every channel's block work, so one
+			// channel whose callback throws is reported and the others go on
+			// (#2187 Step 3a, 4.8).
+			try {
+				if (!this.replacing.has(id) && !waits(this.sessions.get(id))) continue;
+				const p = this.channel(id);
+				if (!p || !(this.replacing.has(id) || p.payments)) continue;
+				const current = this.connectionCurrent(id, p.peer);
+				void this.run(id, async (): Promise<void> => {
+					if (!current()) return;
+					const s = this.sessions.get(id);
+					if (p.payments && s?.peer === p.peer && waits(s)) {
+						if (s.entry.origin) {
+							// object() returns on the bare phase key and emit() on
+							// each phase/offset key (v1.1 MUST-1).
+							for (const key of s.sent)
+								if (key === 'layout' || key.startsWith('layout/'))
+									s.sent.delete(key);
+							this.object(s, 'layout', Buffer.from(s.entry.bytes, 'hex'));
+						} else await this.drive(s, p);
+					}
+					if (this.replacing.has(id)) await this.replace(id, p, current);
+				}).catch((e): void => this.failed(id, e));
+			} catch (error) {
+				this.failed(id, error);
+			}
 		}
 	}
 }
