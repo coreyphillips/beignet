@@ -17,10 +17,28 @@ export interface IAssetUpdateHtlc extends IFinalCommitmentHtlc {
 	allocations: readonly IAssetUpdateAmount[];
 }
 type Offerer = IAssetUpdateHtlc['offeredBy'];
+/**
+ * One change of an update round. A version 2 round (#2187 Step 3a, 3.1)
+ * carries each add's onion and host record on the change, never on its
+ * HTLC, so the secured record keeps neither, and a malformed fail as its
+ * own change.
+ */
 export type AssetUpdateChange =
-	| { kind: 'add'; htlc: IAssetUpdateHtlc }
+	| {
+			kind: 'add';
+			htlc: IAssetUpdateHtlc;
+			onion?: Buffer;
+			hostRecord?: Buffer;
+	  }
 	| { kind: 'fulfill'; offeredBy: Offerer; id: bigint; preimage: Buffer }
 	| { kind: 'fail'; offeredBy: Offerer; id: bigint; reason: Buffer }
+	| {
+			kind: 'malformed';
+			offeredBy: Offerer;
+			id: bigint;
+			sha256OfOnion: Buffer;
+			failureCode: number;
+	  }
 	| { kind: 'fee'; feeratePerKw: number };
 
 export interface IAssetUpdateHolderView extends IFinalBalances {
