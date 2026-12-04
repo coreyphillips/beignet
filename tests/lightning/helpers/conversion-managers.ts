@@ -346,7 +346,9 @@ export type ConversionHostCallName =
 	// #2151 Step 6a (contract section 4, v1.1 item 16): member 14.
 	| 'revertConversionFunding'
 	// #2151 Step 6c1 (contract section 1): member 15.
-	| 'signConversionCancel';
+	| 'signConversionCancel'
+	// #2151 Step 6d (contract section 1): member 16, optional.
+	| 'signConversionBump';
 
 export interface IConversionHostCall {
 	side: 0 | 1;
@@ -481,6 +483,16 @@ export class ConversionHostStub {
 	signCancel: (ctx: IConversionCancelContext) => unknown = (
 		ctx
 	): IConversionCancelSigned => stubSignCancel(ctx);
+	/**
+	 * #2151 Step 6d (contract section 1): answers signConversionBump. By
+	 * default `stubSignBump`: every stub-key entry of the context's
+	 * `outputs` to one stub coin output, at the floor of section 4.4 step
+	 * 10, signed with the stub coins' key. Throw, reject or return `never()`
+	 * to decline or hang; return a promise to delay.
+	 */
+	signBump: (ctx: IConversionBumpContext) => unknown = (
+		ctx
+	): IConversionBumpSigned => stubSignBump(ctx);
 	/** Side i's store, which the pair sets (the stub's receipt reads the opening from it). */
 	storeOf?: () => SqliteStorage;
 	/** The description this host's describeConversion returned, by the attempt. */
@@ -758,6 +770,21 @@ export class ConversionHostStub {
 							(): IConversionCancelSigned =>
 								this.signCancel(ctx) as IConversionCancelSigned
 						)
+				),
+			// #2151 Step 6d (contract section 1): member 16, optional,
+			// recorded with its context as member 15 is. No gate reads it on
+			// a base before 6d.
+			signConversionBump: (
+				ctx: IConversionBumpContext
+			): Promise<IConversionBumpSigned> =>
+				this.record(
+					'signConversionBump',
+					[ctx],
+					(): Promise<IConversionBumpSigned> =>
+						Promise.resolve().then(
+							(): IConversionBumpSigned =>
+								this.signBump(ctx) as IConversionBumpSigned
+						)
 				)
 		};
 	}
@@ -826,6 +853,32 @@ export interface IConversionCancelSigned {
 }
 
 /**
+ * The context of member 16 (#2151 Step 6d, section 1 as amended by v1.1:
+ * no `replaces`), mirrored from the contract as `IAssetConversionBump`.
+ * The source type does not exist on the base.
+ */
+export interface IConversionBumpContext {
+	channelId: string;
+	peer: string;
+	attempt: Buffer;
+	direction: 'to-asset' | 'to-bitcoin';
+	finalDigest: string;
+	candidateTxid: string;
+	/** Fully signed, as this side holds it. */
+	candidate: Transaction;
+	/** This side's own outputs of the candidate (section 2, M1). */
+	outputs: { outputIndex: number; script: Buffer; value: bigint }[];
+	candidateFeeSats: bigint;
+	feeratePerKw: number;
+}
+
+/** What member 16 returns (#2151 Step 6d, section 1): `IAssetConversionBumpSigned`. */
+export interface IConversionBumpSigned {
+	transaction: Transaction;
+	prevouts: { scripts: Buffer[]; values: bigint[] };
+}
+
+/**
  * The context of members 11 and 12 (#2151 Step 5a, section 8), mirrored
  * from the contract: `IAssetSpliceConfirmation` plus `peer`, `attempt` and
  * `direction`. The source type does not exist on the base.
@@ -856,6 +909,10 @@ export interface IConversionLockHost {
 	signConversionCancel(
 		ctx: IConversionCancelContext
 	): Promise<IConversionCancelSigned>;
+	/** #2151 Step 6d: member 16, optional in the engine, always in the stub. */
+	signConversionBump(
+		ctx: IConversionBumpContext
+	): Promise<IConversionBumpSigned>;
 }
 
 /** The tenth member as the stub supplies it (#2151 Step 4c1, section 4). */
@@ -2667,6 +2724,71 @@ export function stubSignCancel(
 		),
 		{
 			candidateFeeSats: BigInt(ctx.candidateFeeSats),
+			feeratePerKw: ctx.feeratePerKw
+		}
+	);
+}
+
+/**
+ * A signed stub child (#2151 Step 6d, section 15): `inputs` in order, one
+ * P2TR output of the stub key (or `outputScript`), and `fee`, by default
+ * the floor of section 4.4 step 10: the larger of the child's vsize and
+ * `feeratePerKw` over the candidate's and the child's weight less the
+ * candidate's fee. Each input is signed key-path with SIGHASH_DEFAULT
+ * over every input's prevout, as `stubCancelTransaction` signs.
+ */
+export function stubBumpTransaction(
+	inputs: readonly IStubCancelInput[],
+	options: {
+		candidateFeeSats: bigint;
+		candidateWeight: number;
+		feeratePerKw: number;
+		fee?: (tx: Transaction) => bigint;
+		outputScript?: Buffer;
+		version?: number;
+		locktime?: number;
+	}
+): IConversionBumpSigned {
+	const floor = (t: Transaction): bigint => {
+		const own = BigInt(t.virtualSize());
+		const pkg =
+			BigInt(
+				Math.ceil(
+					(options.feeratePerKw * (options.candidateWeight + t.weight())) / 1000
+				)
+			) - options.candidateFeeSats;
+		return own > pkg ? own : pkg;
+	};
+	return stubCancelTransaction(inputs, {
+		candidateFeeSats: 0n,
+		feeratePerKw: 0,
+		fee: options.fee ?? floor,
+		...(options.outputScript && { outputScript: options.outputScript }),
+		...(options.version !== undefined && { version: options.version }),
+		...(options.locktime !== undefined && { locktime: options.locktime })
+	});
+}
+
+/** The stub host's member 16: every stub-key entry of the context's outputs, at the floor. */
+export function stubSignBump(
+	ctx: IConversionBumpContext
+): IConversionBumpSigned {
+	const own = ctx.outputs.filter((o): boolean =>
+		Buffer.from(o.script).equals(stubCoinKey().script)
+	);
+	if (!own.length) throw new Error('The stub host has no output to bump with');
+	return stubBumpTransaction(
+		own.map(
+			(o): IStubCancelInput => ({
+				txid: ctx.candidateTxid,
+				vout: o.outputIndex,
+				script: Buffer.from(o.script),
+				value: BigInt(o.value)
+			})
+		),
+		{
+			candidateFeeSats: BigInt(ctx.candidateFeeSats),
+			candidateWeight: ctx.candidate.weight(),
 			feeratePerKw: ctx.feeratePerKw
 		}
 	);
