@@ -1446,7 +1446,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.assetUpdates?.resume(peer, id);
 				},
 				(id) => !!this.assetConversion?.held(id),
-				(id): string | undefined => this.conversionRefusal(id)
+				(id): string | undefined => this.conversionRefusal(id),
+				// #2187 Step 1, section 1: the node enters the alias and sends its policy.
+				(_peer, id): void =>
+					this.emitContained('channel:final-usable', Buffer.from(id, 'hex'))
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -1676,8 +1679,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.assetConversion?.armReconciled(id);
 				},
 				// The new era's asset splice entries alone, as at a start (#2151
-				// Step 5c2b1, v1.1 item 18).
-				adopted: (id): void => this.restoreAssetSpliceWatches(id)
+				// Step 5c2b1, v1.1 item 18). An adoption to plain while connected
+				// sends no new ready, so the channel is told usable here (#2187
+				// Step 1, section 1).
+				adopted: (id): void => {
+					this.restoreAssetSpliceWatches(id);
+					if (this.finalTransport?.updatesReady(id))
+						this.emitContained('channel:final-usable', Buffer.from(id, 'hex'));
+				}
 			});
 		}
 		this.assetConversion = new AssetConversionTransport(
@@ -2643,10 +2652,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const pending = this.finalUpdateStatus(id)?.pending;
 			// Once admitted, a send or signer failure is recoverable through reestablish.
 			// The node must retain the payment record and mapping to this HTLC.
+			// `pending` is the oldest waiting update, so an add staged behind
+			// another is found by its id instead: the id is the ledger's next,
+			// read in this same turn, so an offer at it is this add (#2187
+			// Step 1, the diff review's MUST-1).
 			if (
-				pending?.direction === 'local' &&
-				pending.type === type &&
-				pending.payload.equals(payload)
+				(pending?.direction === 'local' &&
+					pending.type === type &&
+					pending.payload.equals(payload)) ||
+				(type === MessageType.UPDATE_ADD_HTLC &&
+					!!this.config.finalOpening?.storage.loadFinalOfferedHtlc(
+						id,
+						payload.readBigUInt64BE(32)
+					))
 			)
 				return { ok: true, actions: [], sendsWithheld: true };
 			return {
@@ -2698,6 +2716,59 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				!!storage.loadFinalDaemonOpening(id)?.exitToBroadcast,
 			terminal
 		};
+	}
+
+	/**
+	 * Whether the peer's fulfil of our offered HTLC `htlcId` is locked and
+	 * not yet delivered (#2187 Step 1, MUST 1): the offer has left the ledger,
+	 * and only that delivery tells the node the preimage.
+	 */
+	finalFulfilUndelivered(id: string, htlcId: bigint): boolean {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage?.canUpdateFinalCommitments) return false;
+		return storage
+			.loadFinalUpdateDeliveries(id)
+			.some(
+				(d): boolean =>
+					d.direction === 'peer' &&
+					d.type === MessageType.UPDATE_FULFILL_HTLC &&
+					d.payload.readBigUInt64BE(32) === htlcId
+			);
+	}
+
+	/**
+	 * Each final opening's (or the one's) short channel id aliases, from its
+	 * stored channel_ready messages (#2187 Step 1, section 1): `local` is the
+	 * alias this node sent and resolves, `peer` the one the peer sent.
+	 */
+	finalAliases(
+		id?: Buffer
+	): { channelId: Buffer; local?: Buffer; peer?: Buffer }[] {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage) return [];
+		const opening = id && storage.loadFinalDaemonOpening(id.toString('hex'));
+		const openings = id
+			? opening
+				? [opening]
+				: []
+			: storage.loadFinalDaemonOpenings();
+		const aliasOf = (ready: Buffer | null): Buffer | undefined =>
+			ready ? decodeChannelReadyMessage(ready).shortChannelId : undefined;
+		return openings.map(
+			({ candidate }): { channelId: Buffer; local?: Buffer; peer?: Buffer } => {
+				const local = aliasOf(
+					storage.loadFinalLocalChannelReady(candidate.channelId)
+				);
+				const peer = aliasOf(
+					storage.loadFinalPeerChannelReady(candidate.channelId)
+				);
+				return {
+					channelId: Buffer.from(candidate.channelId, 'hex'),
+					...(local && { local }),
+					...(peer && { peer })
+				};
+			}
+		);
 	}
 
 	finalReceivedHtlc(id: Buffer, htlcId: bigint): IHtlcEntry | undefined {
@@ -13195,7 +13266,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	checkFinalHtlcDeadlines(
 		height: number,
 		claimMargin: number,
-		offeredGrace: number
+		offeredGrace: number,
+		/** A forward's preimage owed on a received HTLC (#2187 Step 1, section 5). */
+		owedPreimage?: (
+			id: string,
+			htlcId: bigint,
+			hash: Buffer
+		) => Buffer | undefined
 	): void {
 		this.assetSplice?.checkHtlcDeadlines(height, claimMargin);
 		const storage = this.config.finalOpening?.storage;
@@ -13225,7 +13302,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						htlc.offeredBy === 'local'
 							? height >= htlc.cltvExpiry + offeredGrace
 							: height >= htlc.cltvExpiry - claimMargin &&
-							  known.has(htlc.paymentHash.toString('hex'))
+							  (known.has(htlc.paymentHash.toString('hex')) ||
+									!!owedPreimage?.(id, htlc.id, htlc.paymentHash))
 					);
 					if (!atDeadline) continue;
 					const exit = storage.requestFinalOpeningExit(id, funding);

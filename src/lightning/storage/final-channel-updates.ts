@@ -502,6 +502,17 @@ export function stageFinalLedgerUpdate(
 			),
 			'Multiple resolutions for one HTLC'
 		);
+		// An add this node resolved is never delivered again, whoever resolved
+		// it, in the same journal write (#2187 Step 1, MUST 2).
+		if (dir === 'local')
+			s.deliveries = s.deliveries.filter(
+				(d): boolean =>
+					!(
+						d.update.direction === 'peer' &&
+						d.update.type === MessageType.UPDATE_ADD_HTLC &&
+						rawAdd(d.update.payload).id === resolvedId
+					)
+			);
 	}
 	s.nextUpdate++;
 	s.waiting.push(update);
