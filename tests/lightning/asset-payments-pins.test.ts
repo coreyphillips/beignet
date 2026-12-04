@@ -531,6 +531,44 @@ describe('Routed asset payments: mutation pins (#2187 Step 3a)', function () {
 		});
 	});
 
+	it('a failure before the offer marks no height stuck', async () => {
+		await withPaymentsSwitch(async () => {
+			w = await paymentsWorld({ payments: [true, true] });
+			w.dropPhases(1);
+			expect(await w.pay(0, [v2Add(0n, 25)])).to.equal('resolved');
+			await w.drain();
+			// A layout_ack whose digest is not its attempt fails the origin's step.
+			const attempt = Buffer.from(w.remembered(0, 1)!.entry.attempt, 'hex');
+			const h = Buffer.alloc(8);
+			h.writeBigUInt64BE(1n);
+			const frame = Buffer.alloc(74);
+			frame[0] = 1;
+			frame[1] = PHASE.layout_ack;
+			attempt.copy(frame, 2);
+			Buffer.alloc(32, 0x42).copy(frame, 34);
+			w.inject(1, Buffer.concat([Buffer.from(w.id, 'hex'), h, frame]));
+			await w.drain();
+			expect(w.errors[0]).to.deep.equal([
+				'Error: Unmatched asset update acknowledgement'
+			]);
+			expect(w.stuck(0)).to.equal(undefined);
+		});
+	});
+
+	it('with the pair, a layout still busy at a block is kept, unanswered and unacknowledged', async () => {
+		await withPaymentsSwitch(async () => {
+			w = await paymentsWorld({ payments: [true, true] });
+			w.append(1, { kind: 'peer-splice', index: 78 });
+			expect(await w.pay(0, [v2Add(0n, 26)])).to.equal('resolved');
+			await w.drain();
+			w.block(1);
+			await w.drain();
+			expect(w.sent.filter((m) => m.from === 1)).to.deep.equal([]);
+			expect(w.errors[1]).to.deep.equal([]);
+			expect(w.records(1, 'asset-update-peer')).to.deep.equal([]);
+		});
+	});
+
 	it('after a refusal the block sends no layout of the refused attempt, and a refused height is not stuck on either side', async () => {
 		await withPaymentsSwitch(async () => {
 			w = await paymentsWorld({
@@ -591,6 +629,57 @@ describe('Routed asset payments: mutation pins (#2187 Step 3a)', function () {
 			]);
 			expect(w.errors[0]).to.deep.equal([
 				'Error: Another asset update has priority at this height'
+			]);
+			// The crossing is reported only, never answered (5.2).
+			expect(
+				w.sent.filter((m) => m.phase === PHASE.layout_refused),
+				'no layout_refused'
+			).to.deep.equal([]);
+			expect(w.errors[1]).to.deep.equal([]);
+		});
+	});
+
+	it("a replacement fee round takes the committed feerate, not the terms'", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await paymentsWorld({ payments: [true, true] });
+			expect(await w.start(0, [fee(400)])).to.equal('resolved');
+			await w.drain();
+			w.dropPhases(1);
+			expect(await w.pay(0, [v2Add(0n, 23)])).to.equal('resolved');
+			await w.drain();
+			w.payments.splice(0, 2, false, false);
+			w.deliverAll();
+			await w.reconnect();
+			expect([w.headText(0), w.headText(1)]).to.deep.equal([
+				'next=3 inProgress=false',
+				'next=3 inProgress=false'
+			]);
+			expect(w.remembered(1, 2)!.changes).to.deep.equal([
+				{ kind: 'fee', feeratePerKw: 400 }
+			]);
+		});
+	});
+
+	it('a kept layout answered at its deferred admission is answered once: the next block finds no session', async () => {
+		await withPaymentsSwitch(async () => {
+			w = await paymentsWorld({
+				payments: [true, true],
+				heights: [600900, undefined]
+			});
+			expect(
+				await w.pay(0, [v2Add(0n, 24, undefined, { cltvExpiry: 601000 })])
+			).to.equal('resolved');
+			await w.drain();
+			w.heights[1] = 600990;
+			w.block(1);
+			await w.drain();
+			w.block(1);
+			await w.drain();
+			expect(
+				w.sent.filter((m) => m.from === 1 && m.phase === PHASE.layout_refused)
+			).to.have.length(1);
+			expect(w.errors[0]).to.deep.equal([
+				'Error: Asset update refused by the peer: Invalid or near-expiry asset HTLC'
 			]);
 		});
 	});
