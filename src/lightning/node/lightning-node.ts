@@ -813,11 +813,6 @@ export const ASSET_FORWARD_MIN_CLTV_DELTA = 40;
 export const ASSET_FORWARD_FAIL_BACK_DEPTH = 6;
 
 /**
- * #2187 Step 1 (section 10, MUST 3): the texts of a forward over a plain
- * final channel. Not exported, since the node's barrel re-exports this
- * module and the public surface stays as section 11 names it.
- */
-/**
  * #2187 Step 1, SHOULD 1: the listed states in which a plain final channel
  * is hinted: usable now, in a plain splice's quiet window, or with its peer
  * away (a wallet offline at invoice time keeps its hint).
@@ -828,6 +823,11 @@ const FINAL_HINT_STATES: ReadonlySet<ChannelState> = new Set([
 	ChannelState.AWAITING_REESTABLISH
 ]);
 
+/**
+ * #2187 Step 1 (section 10, MUST 3): the texts of a forward over a plain
+ * final channel. Not exported, since the node's barrel re-exports this
+ * module and the public surface stays as section 11 names it.
+ */
 const FINAL_FORWARD_TEXTS = {
 	linkNotRetained: 'Forward link could not be retained; nothing was offered',
 	idLinked: 'The outgoing HTLC id is still linked; nothing was offered',
@@ -14961,7 +14961,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 	}
 
-	/** Take the peer's held private update once we assign the SCID it names. */
 	/**
 	 * A final peer's direct update can arrive before our alias is entered:
 	 * the transport's queue takes the peer's channel_ready after the update's
@@ -14983,6 +14982,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		);
 	}
 
+	/** Take the peer's held private update once we assign the SCID it names. */
 	private adoptEarlyPeerUpdate(channelId: Buffer, scid: Buffer): void {
 		const peer = this.channelManager.getPeerForChannel(channelId);
 		const held = peer ? this.earlyPeerUpdates.get(peer) : undefined;
@@ -18160,14 +18160,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
-	 * Register every short_channel_id by which a peer may address this channel when
-	 * asking us to FORWARD: both SCID aliases and, for announced channels, the real
-	 * confirmed SCID. Senders route from the public gossip graph, which carries the
-	 * real SCID, so without that entry every forward through us fails the lookup in
-	 * handleForward() and is failed back as unknown_next_peer while direct payments
-	 * (whose final hop payload has no short_channel_id at all) still succeed.
-	 */
-	/**
 	 * Enter a final channel's local alias in the index (#2187 Step 1,
 	 * section 1), and return it.
 	 */
@@ -18188,6 +18180,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			: undefined;
 	}
 
+	/**
+	 * Register every short_channel_id by which a peer may address this channel when
+	 * asking us to FORWARD: both SCID aliases and, for announced channels, the real
+	 * confirmed SCID. Senders route from the public gossip graph, which carries the
+	 * real SCID, so without that entry every forward through us fails the lookup in
+	 * handleForward() and is failed back as unknown_next_peer while direct payments
+	 * (whose final hop payload has no short_channel_id at all) still succeed.
+	 */
 	private registerChannelScids(channelId: Buffer): void {
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel) return;
@@ -21454,8 +21454,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			);
 		}
 		const htlcKey = `${channelId.toString('hex')}:offered-${htlcId}`;
-		// MUST 3: a forward's link held at a final channel's next id would take
-		// this payment's fulfil; nothing is sent until the block pass drops it.
+		// #2187 Step 1, MUST 3: a forward's link held at a final channel's next
+		// id would take this payment's fulfil; nothing is sent until the block
+		// pass drops it.
 		if (final && this.forwardedHtlcs.has(htlcKey))
 			throw new Error(FINAL_FORWARD_TEXTS.idLinked);
 		if (assetPayment) {
@@ -32450,10 +32451,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
-	 * MUST 3: a link at or above its final outgoing channel's next id names
-	 * nothing offered (the id moves only when an add is staged), and would
-	 * take the next add's fulfil. Each is dropped; a status that throws keeps
-	 * it.
+	 * #2187 Step 1, MUST 3: a link at or above its final outgoing channel's
+	 * next id names nothing offered (the id moves only when an add is
+	 * staged), and would take the next add's fulfil. Each is dropped; a
+	 * status that throws keeps it.
 	 */
 	private dropUnofferedFinalLinks(): void {
 		for (const [outKey, forward] of [...this.forwardedHtlcs]) {
