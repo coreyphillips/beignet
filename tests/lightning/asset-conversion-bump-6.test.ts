@@ -9,13 +9,21 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
+import * as ecc from '@bitcoinerlab/secp256k1';
+import { createHash } from 'crypto';
+import type { IAssetConversionTerms } from '../../src/lightning/channel/asset-conversion-terms';
+import { LightningNode } from '../../src/lightning/node/lightning-node';
 import { checkedFinalConversions } from '../../src/lightning/storage/final-conversion-exits';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	PAIR_HEIGHT,
 	STUB_COIN,
+	stubCoinKey,
+	stubCoinScript,
 	stubSignBump,
+	type IConversionBumpContext,
 	type IConversionBumpSigned,
+	type IConversionPair,
 	type IConversionCancelContext,
 	type IConversionCancelSigned,
 	type IStubCancelInput
@@ -26,6 +34,7 @@ import { startAgain } from './helpers/conversion-lock';
 import { digestOf, revertBoth } from './helpers/conversion-revert';
 import { report, settleLong } from './helpers/conversion-two-exits';
 import { cancelOn, held, until } from './helpers/conversion-cancel';
+import { twoCoins } from './helpers/conversion-conflict';
 import {
 	BUMP_BASE_TEXTS,
 	BUMP_FEERATE,
@@ -43,6 +52,8 @@ import {
 	contextOutputs,
 	hostBumps,
 	localOutputsOf,
+	nodeBumpOf,
+	recordedChild,
 	sendsSince,
 	signedCandidate,
 	writeBump
@@ -84,6 +95,98 @@ function editRelease(
 	);
 }
 
+/**
+ * A child of the context's first output to one stub-key output at the
+ * floor of section 4.4 step 10, signed key-path with an explicit
+ * SIGHASH_ALL byte (65 bytes), which the engine accepts: its weight is
+ * then not a multiple of 4.
+ */
+function explicitAllChild(ctx: IConversionBumpContext): IConversionBumpSigned {
+	const { secret, script } = stubCoinKey();
+	const o = ctx.outputs[0];
+	const tx = new bitcoin.Transaction();
+	tx.version = 2;
+	tx.addInput(
+		Buffer.from(ctx.candidateTxid, 'hex').reverse(),
+		o.outputIndex,
+		0xfffffffd
+	);
+	tx.addOutput(Buffer.from(script), 0);
+	const scripts = [Buffer.from(o.script)];
+	const values = [BigInt(o.value)];
+	const sign = (): void => {
+		const hash = tx.hashForWitnessV1(
+			0,
+			scripts,
+			[Number(values[0])],
+			bitcoin.Transaction.SIGHASH_ALL
+		);
+		tx.setWitness(0, [
+			Buffer.concat([
+				Buffer.from(ecc.signSchnorr(hash, secret)),
+				Buffer.from([bitcoin.Transaction.SIGHASH_ALL])
+			])
+		]);
+	};
+	sign();
+	const fee =
+		BigInt(
+			Math.ceil(
+				(ctx.feeratePerKw * (ctx.candidate.weight() + tx.weight())) / 1000
+			)
+		) - BigInt(ctx.candidateFeeSats);
+	tx.outs[0].value = Number(values[0] - fee);
+	sign();
+	return { transaction: tx, prevouts: { scripts, values } };
+}
+
+/**
+ * S1's world (section 4.1 as v1.1 amends it): both fee budgets positive,
+ * and with `twoCoins` the taker's change pays the stub coins' key, so the
+ * taker is a fee payer with an output of its own. startFunding's
+ * agreeOnTerms sets the hook later, so whatever it sets is wrapped.
+ */
+function takerAlsoPays(p: IConversionPair): void {
+	const takerChange = createHash('sha256')
+		.update('stub conversion taker change')
+		.digest();
+	for (const h of p.hosts) {
+		let inner = h.terms;
+		const wrapped = async (
+			ctx: Parameters<typeof inner>[0],
+			request: Parameters<typeof inner>[1]
+		): Promise<IAssetConversionTerms> => {
+			const t = await inner(ctx, request);
+			return {
+				...t,
+				fees: { ...t.fees, budgets: { opener: '2000', acceptor: '2000' } }
+			};
+		};
+		Object.defineProperty(h, 'terms', {
+			configurable: true,
+			get: (): typeof inner => wrapped,
+			set: (f: typeof inner): void => {
+				inner = f;
+			}
+		});
+		const describe = h.describe;
+		h.describe = (ctx, proposals, facts): unknown =>
+			Promise.resolve(describe(ctx, proposals, facts)).then(
+				(d): IConversionDescription => {
+					const out = d as IConversionDescription;
+					return {
+						...out,
+						outputs: out.outputs.map((o) =>
+							Buffer.from(o.descriptorHash).equals(takerChange)
+								? { ...o, descriptorHash: stubCoinScript().subarray(2) }
+								: o
+						)
+					};
+				}
+			);
+	}
+}
+
 describe('Asset conversion bump 6 (#2151 Step 6d: the mutation pins)', function () {
 	this.timeout(150000);
 	const s = scratch('conversion-bump-6-');
@@ -91,6 +194,55 @@ describe('Asset conversion bump 6 (#2151 Step 6d: the mutation pins)', function 
 	afterEach(() => sinon.restore());
 
 	describe('plain parent (to-asset)', () => {
+		it("S1b. with both budgets positive the taker is a payer: it bumps from its own change with its assembled candidate, and the node sends that candidate and the child read back from the taker's release and row (section 4.1, S1; mutant a-signed-taker, and LN's taker read)", async () => {
+			const x = await bumpPair(
+				s,
+				'plain',
+				{},
+				{
+					prepare: (p): void => {
+						twoCoins(p);
+						takerAlsoPays(p);
+					}
+				}
+			);
+			expect(
+				localOutputsOf(x, x.K),
+				"fixture: the taker's change"
+			).to.deep.equal([2]);
+			const r = await bumped(x, x.K);
+			expect(r.spends, "the taker's change").to.deep.equal([x.cand + ':2']);
+			expect(bumpRows(x, x.K).length, 'one row at the taker').to.equal(1);
+			expect(bumpCallsOf(x, x.K).length, 'one member 16 call').to.equal(1);
+			const sends: string[] = [];
+			const node = Object.assign(Object.create(LightningNode.prototype), {
+				channelManager: x.p.managers[x.K],
+				storage: x.p.stores[x.K],
+				_chainBackend: null,
+				chainWatcher: {
+					broadcastTransaction: async (raw: Buffer): Promise<string> => {
+						const id = bitcoin.Transaction.fromBuffer(raw).getId();
+						sends.push(
+							id === x.cand ? 'candidate' : id === r.childTxid ? 'child' : id
+						);
+						return id;
+					}
+				}
+			}) as object;
+			const again = await nodeBumpOf(node)(x.p.channelId, {
+				feeratePerKw: BUMP_FEERATE
+			});
+			expect(again, 'the repeat, sent').to.deep.include({
+				repeated: true,
+				childTxid: r.childTxid,
+				broadcastOk: true
+			});
+			expect(sends, 'the candidate, then the child').to.deep.equal([
+				'candidate',
+				'child'
+			]);
+		});
+
 		it("O1b. to an asset, a change of the giver that a movement credits with units is not listed: the giver's localOutputs is empty and its bump refuses noOutput (section 2, M1; mutant r-credited)", async () => {
 			const x = await bumpPair(
 				s,
@@ -402,6 +554,43 @@ describe('Asset conversion bump 6 (#2151 Step 6d: the mutation pins)', function 
 				'fixture: between the package rate and the candidate-alone rate'
 			).to.equal(true);
 			expect(out.error, 'it records').to.equal(undefined);
+		});
+
+		it("F2c. after a child whose weight is not a multiple of 4, bumped just above the candidate's own rate, a cancel above the package's rate but not above the candidate's own over its vsize is refused for its feerate: Core's rule 6 compares the cancel with the candidate alone, its direct conflict (section 7)", async () => {
+			const x = await bumpPair(s, 'plain');
+			const cand = signedCandidate(x, x.G);
+			const target = Math.floor((1800 * 1000) / cand.weight()) + 1;
+			hostBumps(
+				x,
+				x.G,
+				(ctx): IConversionBumpSigned =>
+					explicitAllChild(ctx as IConversionBumpContext)
+			);
+			const r = await bumped(x, x.G, { feeratePerKw: target });
+			const child = recordedChild(x, x.G);
+			const pkgFee = 1800 + r.feeSats;
+			const pkgVsize = cand.virtualSize() + child.virtualSize();
+			let vsize = 0n;
+			let fee = 0n;
+			x.p.hosts[x.G].signCancel = (ctx): IConversionCancelSigned =>
+				// The least fee above the package's rate, at least the floor.
+				cancelWithOutputs(ctx as IConversionCancelContext, 7, (t): bigint => {
+					vsize = BigInt(t.virtualSize());
+					const least = (BigInt(pkgFee) * vsize) / BigInt(pkgVsize) + 1n;
+					const floor = BigInt(pkgFee) + vsize;
+					fee = least > floor ? least : floor;
+					return fee;
+				});
+			const out = await cancelOn(x, x.G, { feeratePerKw: 1000 });
+			expect(
+				fee * BigInt(pkgVsize) > BigInt(pkgFee) * vsize,
+				"fixture: above the package's rate"
+			).to.equal(true);
+			expect(
+				fee * BigInt(cand.virtualSize()) > 1800n * vsize,
+				"fixture: not above the candidate's own rate"
+			).to.equal(false);
+			expect(out).to.deep.equal({ error: BUMP_BASE_TEXTS.cancelFeerate });
 		});
 
 		it("H17. a host that changes the context's candidate cannot change the floor the engine checks: a child at the floor of the stripped candidate is refused (mutant a-ctx-copy)", async () => {
