@@ -2000,10 +2000,24 @@ export class AssetConversionTransport {
 		this.dropConflict(id, e);
 	}
 
-	/** A released entry went: its input watches and its conflict exchange go with it. */
+	/**
+	 * A released entry went: its input watches and its conflict exchange go
+	 * with it. Since #2151 Step 6d (section 6) the watcher also forgets any
+	 * queued send of our recorded child, read tolerantly: the adoption, the
+	 * revert and the parent close all end here.
+	 */
 	private dropConflict(id: string, e: IReleased): void {
 		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
 		this.contained(id, (): void => this.deps.conflict?.cleared(id, e.digest));
+		const child = this.recordedBump(id, e.digest);
+		if (child)
+			this.contained(
+				id,
+				(): void =>
+					this.deps.voidBroadcast?.([
+						Transaction.fromHex(child.transaction).getId()
+					])
+			);
 	}
 
 	/**
@@ -2651,7 +2665,8 @@ export class AssetConversionTransport {
 	 * revert's dry refusal is none, `lock` (a candidate our `local` locked
 	 * and a reorganisation removed must come back) or `inBlock` (the
 	 * sighting it reads is the previous block's). Nothing is reported or
-	 * logged. Never throws.
+	 * logged. Since #2151 Step 6d (section 6) our recorded child follows the
+	 * candidate. Never throws.
 	 */
 	candidateAbsent(
 		id: string,
@@ -2680,7 +2695,9 @@ export class AssetConversionTransport {
 				return;
 			if (e.absentAt === tip) return;
 			e.absentAt = tip;
-			this.deps.broadcast?.(Buffer.from(raw));
+			// Our recorded child follows, from the same strict read (#2151 Step
+			// 6d, section 6).
+			this.sendCandidate(raw, state.child);
 		} catch {
 			// Nothing is sent; the next absence asks again.
 		}
@@ -3838,7 +3855,8 @@ export class AssetConversionTransport {
 	/**
 	 * A released entry's startup actions (8.3): its watch, and a funded
 	 * candidate rebroadcast, each contained. After a force close on the
-	 * parent the candidate is not rebroadcast (#2151 Step 4c2, 2.4).
+	 * parent the candidate is not rebroadcast (#2151 Step 4c2, 2.4). Since
+	 * #2151 Step 6d (section 6) our recorded child follows it.
 	 */
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
@@ -3856,7 +3874,21 @@ export class AssetConversionTransport {
 		}
 		const raw = e.role === 'taker' ? e.transaction : e.funded;
 		if (raw && !this.parentExitRecorded(id, e))
-			this.contained(id, () => this.deps.broadcast?.(Buffer.from(raw)));
+			this.contained(id, (): void =>
+				this.sendCandidate(raw, this.startChild(id, e))
+			);
+	}
+
+	/**
+	 * Our recorded child at a start (#2151 Step 6d, section 6), read
+	 * tolerantly: only while no close is observed and no exit is requested
+	 * and no simple close started (S2, 6c2's guards 6 and 7a), since a child
+	 * would only raise what a close must outbid. Never throws.
+	 */
+	private startChild(id: string, e: IReleased): string | undefined {
+		if (this.deps.closeObserved?.(id)) return undefined;
+		if (this.deps.exitOrClosing?.(id) ?? true) return undefined;
+		return this.recordedBump(id, e.digest)?.transaction;
 	}
 
 	/** The channel's recorded exit spends the release's parent output (2.4). Never throws. */
