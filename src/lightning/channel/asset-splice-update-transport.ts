@@ -721,13 +721,20 @@ export class AssetSpliceUpdateTransport {
 	 */
 	private failed(id: string, error: unknown): void {
 		const s = this.sessions.get(id);
-		if (
-			s &&
-			assetUpdateHistory(this.runtime.storage, id).stages.has(
-				s.entry.height + '/offer'
+		try {
+			if (
+				s &&
+				assetUpdateHistory(this.runtime.storage, id).stages.has(
+					s.entry.height + '/offer'
+				)
 			)
-		)
-			this.stuck.set(id, BigInt(s.entry.height));
+				this.stuck.set(id, BigInt(s.entry.height));
+		} catch {
+			// An unreadable history marks nothing, and the step's own error is
+			// still reported once: this runs inside every step's catch, so a
+			// throw here would be an unhandled rejection (#2187 Step 3a, 5.2
+			// and 5.5).
+		}
 		this.report(id, String(error));
 	}
 	/**
