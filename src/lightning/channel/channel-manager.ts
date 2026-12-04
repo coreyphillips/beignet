@@ -18,6 +18,7 @@ import {
 	type IStartAssetSplice
 } from './asset-splice-transport';
 import { assetSpliceNegotiated } from '../features/asset-splice';
+import { assetSplicePaymentsNegotiated } from '../features/asset-splice-payments';
 import {
 	AssetSpliceConfirmationCoordinator,
 	type AssetSpliceInclusionLookup,
@@ -1543,6 +1544,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								config.finalOpening!.storage.loadFinalDaemonOpening(id);
 							const peer = opening?.session.peer,
 								features = config.localFeatures;
+							const remote = peer
+								? this.peerManager?.getPeer(peer)?.getRemoteInit()?.features
+								: undefined;
 							if (
 								!peer ||
 								!opening?.readyExchanged ||
@@ -1550,14 +1554,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								!this.currentAssetType(id, !!opening.session.assetEvidence) ||
 								!this.finalTransport?.connected(id) ||
 								!features ||
-								!assetSpliceNegotiated(
-									assetType,
-									features,
-									this.peerManager?.getPeer(peer)?.getRemoteInit()?.features
-								)
+								!assetSpliceNegotiated(assetType, features, remote)
 							)
 								return;
-							return { peer, originalInitiator: opening.candidate.isInitiator };
+							// The inits are read when a round starts (#2187 Step 3a, section 1).
+							return {
+								peer,
+								originalInitiator: opening.candidate.isInitiator,
+								payments: assetSplicePaymentsNegotiated(features, remote)
+							};
 						},
 						(id) => this.assetUpdateHeight(id),
 						(peer, type, raw) => this.sendMessage(peer, type, raw),

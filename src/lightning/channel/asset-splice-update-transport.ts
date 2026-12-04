@@ -67,6 +67,12 @@ type Session = {
 interface Params {
 	peer: string;
 	originalInitiator: boolean;
+	/**
+	 * Both live inits carry bit 465 with the build switch on (#2187 Step 3a,
+	 * section 1): new rounds are version 2. Read at each start, layout,
+	 * refusal, resume and block; absent is false.
+	 */
+	payments?: boolean;
 }
 const limit = 20;
 const phaseLimit = (phase: Phase) =>
@@ -98,6 +104,19 @@ export function hasAssetUpdateHost(h: unknown): h is IAssetSpliceUpdateHost {
 		typeof a.signAssetUpdateHtlcs === 'function' &&
 		typeof a.verifyAssetUpdateViews === 'function' &&
 		typeof a.retainAssetUpdateViews === 'function'
+	);
+}
+/**
+ * Advertise routed asset payments only for a host complete for recovery
+ * that declares the payments version and judges rounds (#2187 Step 3a,
+ * section 1).
+ */
+export function completeAssetSplicePaymentsHost(host: unknown): boolean {
+	const h = host as Partial<IAuxiliaryDualFunding> | undefined;
+	return (
+		completeAssetSpliceRecoveryHost(host) &&
+		h?.assetSplicePaymentsVersion === 1 &&
+		typeof h.checkAssetUpdate === 'function'
 	);
 }
 /** Advertise the recovery profile only when the wallet can resolve every negotiated output. */
