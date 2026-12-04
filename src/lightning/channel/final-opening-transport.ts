@@ -130,7 +130,9 @@ export class FinalOpeningTransport {
 		private readonly resumeAssetSplice?: (peer: string, id: string) => void,
 		held?: (id: string) => boolean,
 		/** Why a conversion refuses every local update, or nothing (#2151 Steps 4a and 5b). */
-		refusal?: (id: string) => string | undefined
+		refusal?: (id: string) => string | undefined,
+		/** The channel's updates are ready again (#2187 Step 1, section 1). */
+		private readonly usable?: (peer: string, id: string) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
@@ -345,7 +347,11 @@ export class FinalOpeningTransport {
 		const deferred = connection.deferred;
 		delete connection.deferred;
 		for (const msg of deferred ?? []) this.queue(connection.peer, id, msg);
-		if (this.updatesReady(id)) this.commitments.deliverLocked(id);
+		if (this.updatesReady(id)) {
+			this.commitments.deliverLocked(id);
+			// Told after the locked deliveries, so a listener reads them applied.
+			this.usable?.(connection.peer, id);
+		}
 	}
 
 	peers(): IterableIterator<string> {

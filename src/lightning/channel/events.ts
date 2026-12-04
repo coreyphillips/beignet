@@ -36,6 +36,8 @@ export interface ChannelManagerEvents {
 	'channel:restore-ready': (channelId: Buffer) => void;
 	/** A channel completed reestablishment back to NORMAL. Fires on EVERY reconnect, so listeners must gate on durable facts. */
 	'channel:reestablished': (channelId: Buffer) => void;
+	/** A plain final channel's commitment updates are ready: after channel_ready, after each reestablish, and at a conversion's adoption to plain. Fires on every such event. */
+	'channel:final-usable': (channelId: Buffer) => void;
 	/** The connection to a peer ended; its channels are being marked for reestablish. Emitted before any of them is. */
 	'peer:disconnected': (peerPubkey: string) => void;
 	/** A protocol violation was answered with a warning and the connection must close. Emitted only when no PeerManager holds the peer's connection. */
