@@ -380,10 +380,11 @@ describe('#2187 P0 final forwards, part 1: the index and the forward out', funct
 		);
 		expect(w.F.adds).to.deep.equal([]);
 		w.F.addMode.B = { kind: 'withhold' };
+		// A-B ids 0 and 1 went to the two refused forwards.
 		const withheld = await holdToC(w);
 		expect(withheld.status()).to.equal(PaymentStatus.PENDING);
-		expect(w.links()).to.deep.equal(['F:offered-5 <- AB:0']);
-		expect(w.storedLinks()).to.deep.equal(['F:offered-5 <- AB:0']);
+		expect(w.links()).to.deep.equal(['F:offered-5 <- AB:2']);
+		expect(w.storedLinks()).to.deep.equal(['F:offered-5 <- AB:2']);
 		w.release('F');
 		await settle();
 		expect(w.C.settleHeldHtlc(withheld.hash)).to.equal(true);
