@@ -521,8 +521,8 @@ export interface IAssetConversionHost {
 	 *
 	 * A child of a bump this side recorded counts as part of the candidate:
 	 * its fee is in `candidateFeeSats`, and the cancel's feerate must be
-	 * above the candidate's and the child's (`child`) together (#2151 Step
-	 * 6d).
+	 * above the candidate's own and above the candidate's and the child's
+	 * (`child`) together (#2151 Step 6d).
 	 */
 	signConversionCancel(
 		ctx: IAssetConversionCancel
@@ -544,8 +544,8 @@ export interface IAssetConversionHost {
 	 * alone at least 1 sat per vbyte. A throw is a decline.
 	 *
 	 * On a candidate output the engine accepts a key-path spend with
-	 * SIGHASH_DEFAULT or SIGHASH_ALL (P2TR) or SIGHASH_ALL (P2WPKH); a script
-	 * path is refused. The child must be final at the node's own height:
+	 * SIGHASH_DEFAULT or SIGHASH_ALL (P2TR), SIGHASH_ALL (P2WPKH) or the
+	 * bare 2-of-2; a script path is refused. The child must be final at the node's own height:
 	 * version 1 or 2, a locktime of 0 or at most the node's tip, and no BIP
 	 * 68 lock on any input.
 	 *

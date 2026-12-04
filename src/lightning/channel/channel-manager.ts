@@ -2275,7 +2275,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * this side's own candidate output (#2151 Step 6d, section 4): the fee
 	 * payer's host signs it, and it is checked, recorded, then sent after
 	 * our candidate. A repeat answers the recorded child, `repeated`, and
-	 * sends both again; the host is never asked twice for one digest.
+	 * sends both again; once a child is recorded the host is not asked again.
 	 * Without `feeratePerKw` the conversion feerate estimate is the target,
 	 * capped at 250,000 sat/kw (1,000 sat/vB) as the cancel's is. A refusal
 	 * throws its text (`ASSET_CONVERSION_BUMP_TEXTS`).

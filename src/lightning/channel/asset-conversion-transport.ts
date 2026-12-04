@@ -2522,14 +2522,17 @@ export class AssetConversionTransport {
 		} catch {
 			candidateVsize = unsigned.virtualSize();
 		}
-		// Against the candidate and our child together, the package the
-		// cancel evicts (#2151 Step 6d, section 7).
+		// Against the candidate alone, its direct conflict (Core's rule 6),
+		// and against the candidate and our child together, the package the
+		// cancel evicts (#2151 Step 6d, section 7): vsize rounding can put the
+		// package's rate under the candidate's own.
 		const childVsize = child
 			? Transaction.fromHex(child.transaction).virtualSize()
 			: 0;
 		if (
+			fee * BigInt(candidateVsize) <= candidateFeeOf(f) * BigInt(vsize) ||
 			fee * BigInt(candidateVsize + childVsize) <=
-			candidateFeeSats * BigInt(vsize)
+				candidateFeeSats * BigInt(vsize)
 		)
 			throw new InvalidCancel(CR.feerate);
 		if (weight > MAX_STANDARD_TX_WEIGHT) throw new InvalidCancel(CR.weight);
