@@ -1698,6 +1698,7 @@ method channel.ChannelManager.auxiliaryHtlcDecision(channelId: Buffer, htlcId: b
 method channel.ChannelManager.auxiliaryRowWritten(channel: channel.Channel): void
 method channel.ChannelManager.beginFinalFundingObservation(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
 method channel.ChannelManager.bumpCloseFee(channelId: Buffer, feeSatoshis: bigint): channel.ChannelResult
+method channel.ChannelManager.bumpConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<Omit<channel.IConversionBumpResult, 'broadcastOk' | 'broadcastError'>>
 method channel.ChannelManager.canForgetPreimage(paymentHash: Buffer, held: ReadonlyArray<{ channelId: Buffer; htlcId: bigint; }>): boolean
 method channel.ChannelManager.canOpenZeroConfTo(pubkeyHex: string): boolean
 method channel.ChannelManager.cancelConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<Omit<channel.IConversionCancelResult, 'broadcastOk' | 'broadcastError'>>
@@ -2035,12 +2036,27 @@ property channel.IAssetConversionBitcoin.fundingKeys: channel.AssetOpenPair<Buff
 property channel.IAssetConversionBitcoin.lockTime: number
 property channel.IAssetConversionBitcoin.minimumDepth: number
 property channel.IAssetConversionBitcoin.parent: { type: 'plain' | 'asset'; channelType: string; valueSats: bigint; fundingKeys: channel.AssetOpenPair<Buffer>; root?: Buffer; }
+interface channel.IAssetConversionBump
+property channel.IAssetConversionBump.attempt: Buffer
+property channel.IAssetConversionBump.candidate: bitcoinjs-lib#Transaction
+property channel.IAssetConversionBump.candidateFeeSats: bigint
+property channel.IAssetConversionBump.candidateTxid: string
+property channel.IAssetConversionBump.channelId: string
+property channel.IAssetConversionBump.direction: 'to-asset' | 'to-bitcoin'
+property channel.IAssetConversionBump.feeratePerKw: number
+property channel.IAssetConversionBump.finalDigest: string
+property channel.IAssetConversionBump.outputs: { outputIndex: number; script: Buffer; value: bigint; }[]
+property channel.IAssetConversionBump.peer: string
+interface channel.IAssetConversionBumpSigned
+property channel.IAssetConversionBumpSigned.prevouts: { scripts: Buffer[]; values: bigint[]; }
+property channel.IAssetConversionBumpSigned.transaction: bitcoinjs-lib#Transaction
 interface channel.IAssetConversionCancel
 property channel.IAssetConversionCancel.attempt: Buffer
 property channel.IAssetConversionCancel.candidateFeeSats: bigint
 property channel.IAssetConversionCancel.candidateTxid: string
 property channel.IAssetConversionCancel.cause: 'operator' | 'timeout'
 property channel.IAssetConversionCancel.channelId: string
+property channel.IAssetConversionCancel.child?: bitcoinjs-lib#Transaction
 property channel.IAssetConversionCancel.direction: 'to-asset' | 'to-bitcoin'
 property channel.IAssetConversionCancel.feeratePerKw: number
 property channel.IAssetConversionCancel.finalDigest: string
@@ -2098,6 +2114,7 @@ method channel.IAssetConversionHost.proposeConversion(ctx: channel.IAssetConvers
 method channel.IAssetConversionHost.retainConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, exact: Record<'parent' | 'candidate', Record<'local' | 'remote', bitcoinjs-lib#Transaction>>): Promise<channel.IAssetConversionExitReceipt>
 method channel.IAssetConversionHost.retractConversionFunding(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
 method channel.IAssetConversionHost.revertConversionFunding(ctx: channel.IAssetConversionRevert): Promise<void>
+method channel.IAssetConversionHost.signConversionBump?(ctx: channel.IAssetConversionBump): Promise<channel.IAssetConversionBumpSigned>
 method channel.IAssetConversionHost.signConversionCancel(ctx: channel.IAssetConversionCancel): Promise<channel.IAssetConversionCancelSigned>
 method channel.IAssetConversionHost.signConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews): Promise<Buffer>
 method channel.IAssetConversionHost.signConversionFunding(ctx: channel.IAssetConversionContext, finalDigest: Buffer, unsigned: bitcoinjs-lib#Transaction, indices: number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
@@ -2455,6 +2472,7 @@ method channel.IAuxiliaryDualFunding.retainConversionExits?(ctx: channel.IAssetC
 method channel.IAuxiliaryDualFunding.retractConversionFunding?(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
 method channel.IAuxiliaryDualFunding.retractFunding(candidate: IFinalOpeningCandidate): Promise<void>
 method channel.IAuxiliaryDualFunding.revertConversionFunding?(ctx: channel.IAssetConversionRevert): Promise<void>
+method channel.IAuxiliaryDualFunding.signConversionBump?(ctx: channel.IAssetConversionBump): Promise<channel.IAssetConversionBumpSigned>
 method channel.IAuxiliaryDualFunding.signConversionCancel?(ctx: channel.IAssetConversionCancel): Promise<channel.IAssetConversionCancelSigned>
 method channel.IAuxiliaryDualFunding.signConversionExits?(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews): Promise<Buffer>
 method channel.IAuxiliaryDualFunding.signConversionFunding?(ctx: channel.IAssetConversionContext, finalDigest: Buffer, unsigned: bitcoinjs-lib#Transaction, indices: number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
@@ -2925,6 +2943,18 @@ property channel.ICompositeSpliceRecord.stage: channel.CompositeSpliceStage
 property channel.ICompositeSpliceRecord.txHex?: string
 property channel.ICompositeSpliceRecord.txid?: string
 property channel.ICompositeSpliceRecord.updatedAt: number
+interface channel.IConversionBumpResult
+property channel.IConversionBumpResult.broadcastError?: string
+property channel.IConversionBumpResult.broadcastOk: boolean
+property channel.IConversionBumpResult.bumped: true
+property channel.IConversionBumpResult.candidateTxid: string
+property channel.IConversionBumpResult.channelId: string
+property channel.IConversionBumpResult.childTxid: string
+property channel.IConversionBumpResult.feeSats: number
+property channel.IConversionBumpResult.packageFeeSats: number
+property channel.IConversionBumpResult.packageSatsPerVbyte: number
+property channel.IConversionBumpResult.repeated: boolean
+property channel.IConversionBumpResult.spends: string[]
 interface channel.IConversionCancelResult
 property channel.IConversionCancelResult.broadcastError?: string
 property channel.IConversionCancelResult.broadcastOk: boolean
@@ -7087,6 +7117,7 @@ method node.LightningNode.addWatchtower(uri: string): void
 method node.LightningNode.awaitPaymentResolution(paymentHash: Buffer, timeoutMs?: number): Promise<node.IOutgoingPaymentResolution>
 method node.LightningNode.bootstrapPeers(config?: bootstrap.IBootstrapConfig): Promise<bootstrap.IPeerAddress[]>
 method node.LightningNode.buildStaticChannelBackupData(): { network: string; channels: backup.IScbChannelEntry[]; }
+method node.LightningNode.bumpConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<channel.IConversionBumpResult>
 method node.LightningNode.cancelConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<channel.IConversionCancelResult>
 method node.LightningNode.cancelHeldHtlc(paymentHash: Buffer, failureCode?: number, cancelReason?: node.HoldCancelReason, bindWhenRefused?: boolean): boolean
 method node.LightningNode.cancelHoldInvoice(paymentHash: Buffer): { htlcsFailed: number; } | null
