@@ -52,7 +52,10 @@ import {
 } from '../storage/asset-splice-recovery';
 import type { IAssetSpliceExitBranch } from '../storage/asset-splice-exit-proofs';
 import { buildAssetSpliceCommitment } from './final-opening-commitment';
-import type { AssetOpenPair } from './asset-opening-provider';
+import type {
+	AssetOpenPair,
+	IAuxiliaryDualFunding
+} from './asset-opening-provider';
 import type {
 	AssetUpdateChange,
 	IAssetUpdateMemberEvidence,
@@ -64,6 +67,7 @@ import type {
 } from './asset-splice-update-provider';
 import { currentAssetRecord } from '../storage/asset-update-history';
 import {
+	AssetUpdateFundingBusy,
 	assetUpdateSources,
 	applyAssetChanges,
 	fundingPoint,
@@ -148,6 +152,13 @@ export class AssetUpdateFundingUnavailable extends Error {
 	}
 }
 
+/**
+ * A round its ledger, its limits or its host refuses for a lasting reason
+ * (#2187 Step 3a, 3.4 and section 2): the receiver answers it with
+ * `layout_refused` (5.2), and the origin's start rejects with it (5.4).
+ */
+export class AssetUpdateRefused extends Error {}
+
 export class AssetSpliceUpdateBatch {
 	private readonly opening;
 	private readonly limits;
@@ -176,7 +187,9 @@ export class AssetSpliceUpdateBatch {
 		root: BIP32Interface,
 		private readonly height: bigint,
 		changes: readonly AssetUpdateChange[],
-		private readonly currentHeight: () => number | undefined
+		private readonly currentHeight: () => number | undefined,
+		/** The round's intent version (#2187 Step 3a, 3.4). */
+		private readonly version: 1 | 2 = 1
 	) {
 		store.assertAssetSpliceAuthority(authority);
 		if (typeof height !== 'bigint' || height < 1n || height >= MAX_INDEX)
@@ -238,17 +251,30 @@ export class AssetSpliceUpdateBatch {
 		this.operations = decodeAssetUpdateIntent(
 			id,
 			opening.candidate.isInitiator,
-			encodeAssetUpdateIntent(id, opening.candidate.isInitiator, changes)
+			encodeAssetUpdateIntent(
+				id,
+				opening.candidate.isInitiator,
+				changes,
+				version
+			)
 		);
-		this.next = applyAssetChanges(
-			this.operations,
-			this.prior,
-			sources,
-			opening.candidate,
-			this.base,
-			this.limits,
-			this.block()
-		);
+		try {
+			this.next = applyAssetChanges(
+				this.operations,
+				this.prior,
+				sources,
+				opening.candidate,
+				this.base,
+				this.limits,
+				this.block(),
+				version
+			);
+		} catch (error) {
+			// The ledger and its limits refuse for a lasting reason; an
+			// expired funding sample waits (#2187 Step 3a, 3.4).
+			if (error instanceof AssetUpdateFundingUnavailable) throw error;
+			throw new AssetUpdateRefused((error as Error).message);
+		}
 		const op = opening.candidate.isInitiator;
 		const members = sources.map((s) => [
 			fundingPoint(s.funding),
@@ -260,7 +286,9 @@ export class AssetSpliceUpdateBatch {
 		]);
 		this.digest = hex(
 			tagHash(
-				'asset-update-batch/v1',
+				// The version 2 digest binds each add's onion and record
+				// hashes (#2187 Step 3a, 3.4).
+				version === 2 ? 'asset-update-batch/v2' : 'asset-update-batch/v1',
 				pack([
 					id,
 					String(height),
@@ -299,12 +327,12 @@ export class AssetSpliceUpdateBatch {
 				.map((r) => r.index)
 		);
 		if (history.some((r) => r.kind === 'peer-splice' && !ended.has(r.index)))
-			throw new Error(
+			throw new AssetUpdateFundingBusy(
 				'Asset update requires all splice construction and signing rounds to finish'
 			);
 		const info = this.store.loadAssetSpliceFundingInfo(this.id);
 		if (info.reconciliation || info.awaitingImport)
-			throw new Error('Asset funding is not settled');
+			throw new AssetUpdateFundingBusy('Asset funding is not settled');
 		return JSON.stringify([
 			info.active?.finalDigest ?? '',
 			info.pending.map((e) => e.finalDigest).sort()
@@ -498,12 +526,15 @@ export class AssetSpliceUpdateBatch {
 		return value;
 	}
 	offer(): Buffer {
+		// A version 2 round's intent stage is `intent-v2`, which an earlier
+		// build's head and claims never read (#2187 Step 3a, 3.4 and 3.5).
 		this.save(
-			'intent',
+			this.version === 2 ? 'intent-v2' : 'intent',
 			encodeAssetUpdateIntent(
 				this.id,
 				this.opening.candidate.isInitiator,
-				this.operations
+				this.operations,
+				this.version
 			)
 		);
 		const old = this.stage('offer');
@@ -564,6 +595,38 @@ export class AssetSpliceUpdateBatch {
 			},
 			this.typeAs
 		);
+	}
+	/**
+	 * The host's judgement of the round before either side records it
+	 * (#2187 Step 3a, section 2): only for a host that declares the
+	 * payments version and supplies `checkAssetUpdate`, on every round.
+	 */
+	check(
+		host: Pick<
+			IAuxiliaryDualFunding,
+			'assetSplicePaymentsVersion' | 'checkAssetUpdate'
+		>
+	): void {
+		if (
+			host.assetSplicePaymentsVersion !== 1 ||
+			typeof host.checkAssetUpdate !== 'function'
+		)
+			return;
+		let answer: unknown;
+		try {
+			answer = host.checkAssetUpdate(this.request());
+		} catch (error) {
+			throw new AssetUpdateRefused(
+				(error instanceof Error ? error.message : '') ||
+					'Asset update refused by its host'
+			);
+		}
+		if (answer === undefined) return;
+		// A promise's later rejection must not go unhandled.
+		const then = (answer as { then?: unknown } | null)?.then;
+		if (typeof then === 'function')
+			then.call(answer, undefined, (): void => undefined);
+		throw new AssetUpdateRefused('Asset update check must be synchronous');
 	}
 	private request(): IAssetUpdateRound {
 		const members = this.sources.map((s) => {

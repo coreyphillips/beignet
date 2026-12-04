@@ -818,6 +818,23 @@ export interface IAuxiliaryDualFunding
 	): void | Promise<void>;
 	/** The conversion surface's version (#2151 step 3b). */
 	assetConversionVersion?: 1;
+	/**
+	 * Routed asset payments on the private splice profile (#2187): the
+	 * host's update members, its hooks and `checkAssetUpdate` read version 2
+	 * rounds, a malformed fail, and an asset era a conversion made.
+	 */
+	assetSplicePaymentsVersion?: 1;
+	/**
+	 * Synchronous. Judges a round before either side records it: each add's
+	 * allocations against the host's units, each host record, and that the
+	 * host can sign rounds of this channel's era. A throw refuses the round
+	 * with its message (at most 256 bytes are sent to the peer). Called once
+	 * per attempt, by its origin and by its receiver; never after the round
+	 * is recorded.
+	 */
+	checkAssetUpdate?(
+		round: import('./asset-splice-update-provider').IAssetUpdateRound
+	): void;
 	/** See `IAssetConversionHost.conversionFeerateMarginPerKw`. */
 	conversionFeerateMarginPerKw?: number;
 	/** See `IAssetConversionHost.proposeConversion`. */

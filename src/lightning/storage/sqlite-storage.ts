@@ -848,7 +848,8 @@ export class SqliteStorage implements IStorageBackend {
 		root: BIP32Interface,
 		height: bigint,
 		changes: readonly AssetUpdateChange[],
-		currentHeight: () => number | undefined
+		currentHeight: () => number | undefined,
+		version: 1 | 2 = 1
 	) {
 		return new AssetSpliceUpdateBatch(
 			this,
@@ -857,7 +858,8 @@ export class SqliteStorage implements IStorageBackend {
 			root,
 			height,
 			changes,
-			currentHeight
+			currentHeight,
+			version
 		);
 	}
 
