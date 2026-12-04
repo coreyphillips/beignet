@@ -518,10 +518,82 @@ export interface IAssetConversionHost {
 	 * cancel (`localInput: false`), a cancel you returned stays valid and
 	 * spends your reserved input. Spend that input again, or keep it for the
 	 * cancel, before treating it as free.
+	 *
+	 * A child of a bump this side recorded counts as part of the candidate:
+	 * its fee is in `candidateFeeSats`, and the cancel's feerate must be
+	 * above the candidate's and the child's (`child`) together (#2151 Step
+	 * 6d).
 	 */
 	signConversionCancel(
 		ctx: IAssetConversionCancel
 	): Promise<IAssetConversionCancelSigned>;
+	/**
+	 * #2151 Step 6d: raise a released conversion's fee with a child of this
+	 * side's own candidate output (CPFP). Optional: a host without it keeps
+	 * bit 463, and the engine refuses a bump. It is asked only on the side
+	 * that pays the funding fee (a positive fee budget) and holds the
+	 * candidate fully signed. The host builds and signs a transaction that
+	 * spends at least one entry of `outputs`, this side's own outputs of the
+	 * candidate, and no other output or input of the candidate. It spends
+	 * only entries of `outputs`: it must not add inputs of its own. Its
+	 * outputs are its own. `outputs` lists only this side's change outputs
+	 * that the layout credits with no asset units; a withdrawal is never
+	 * listed. An entry that carries units the layout does not name (the
+	 * host's own) must not be spent. The candidate and the child together
+	 * pay at least `feeratePerKw` over their combined weight, and the child
+	 * alone at least 1 sat per vbyte. A throw is a decline.
+	 *
+	 * On a candidate output the engine accepts a key-path spend with
+	 * SIGHASH_DEFAULT or SIGHASH_ALL (P2TR) or SIGHASH_ALL (P2WPKH); a script
+	 * path is refused. The child must be final at the node's own height:
+	 * version 1 or 2, a locktime of 0 or at most the node's tip, and no BIP
+	 * 68 lock on any input.
+	 *
+	 * From its return the host keeps the child's inputs for it, since the
+	 * engine may broadcast it after the candidate at any start or block until
+	 * the conversion ends. Until the conversion ends, do not spend the
+	 * child's outputs: a spend of them is a descendant this side's cancel
+	 * must outbid, which the engine does not count. The engine broadcasts
+	 * only a child it records, and records at most one per digest. It may
+	 * ask again after an answer it refused or did not record, or after a
+	 * restart. The inputs of an answer it did not record are the host's
+	 * again once a later call answers or the conversion ends
+	 * (`confirmConversionFunding` or `revertConversionFunding`). A cancel
+	 * the engine records (`signConversionCancel`) evicts the child with the
+	 * candidate.
+	 */
+	signConversionBump?(
+		ctx: IAssetConversionBump
+	): Promise<IAssetConversionBumpSigned>;
+}
+
+/** The context of `signConversionBump` (#2151 Step 6d, section 1). */
+export interface IAssetConversionBump {
+	channelId: string;
+	peer: string;
+	/** The released attempt's 32-byte id. */
+	attempt: Buffer;
+	direction: 'to-asset' | 'to-bitcoin';
+	/** Lowercase hex. */
+	finalDigest: string;
+	/** The candidate's txid, display order. */
+	candidateTxid: string;
+	/** Fully signed, as this side holds it. */
+	candidate: Transaction;
+	/** This side's own outputs of the candidate (section 2): their index, script and value. */
+	outputs: { outputIndex: number; script: Buffer; value: bigint }[];
+	/** The candidate's whole fee. */
+	candidateFeeSats: bigint;
+	/** The target for the candidate and the child together. */
+	feeratePerKw: number;
+}
+
+/** What `signConversionBump` returns (#2151 Step 6d, section 1). */
+export interface IAssetConversionBumpSigned {
+	/** Fully signed. */
+	transaction: Transaction;
+	/** One script and one value per input, in input order. */
+	prevouts: { scripts: Buffer[]; values: bigint[] };
 }
 
 /**
@@ -549,12 +621,14 @@ export interface IAssetConversionCancel {
 		script: Buffer;
 		value: bigint;
 	}[];
-	/** The candidate's whole fee. */
+	/** The candidate's whole fee, with this side's recorded bump child's fee. */
 	candidateFeeSats: bigint;
 	/** The target feerate. */
 	feeratePerKw: number;
 	/** The operator asked, or the giver's taker never answered. */
 	cause: 'operator' | 'timeout';
+	/** This side's recorded bump child, fully signed, which the cancel evicts (#2151 Step 6d). */
+	child?: Transaction;
 }
 
 /** What `signConversionCancel` returns (#2151 Step 6c1, section 1). */
@@ -587,6 +661,32 @@ export interface IConversionCancelResult {
 	broadcastError?: string;
 	/** The cancel's depth at which both sides revert. */
 	revertsAtDepth: number;
+}
+
+/**
+ * A recorded bump (#2151 Step 6d, section 5). A repeat answers the one
+ * recorded, with `repeated` set, and never signs another.
+ */
+export interface IConversionBumpResult {
+	bumped: true;
+	repeated: boolean;
+	channelId: string;
+	/** Display order. */
+	candidateTxid: string;
+	/** Display order. */
+	childTxid: string;
+	/** `<txid>:<vout>` of the candidate outputs the child spends. */
+	spends: string[];
+	/** The child's fee. */
+	feeSats: number;
+	/** The candidate's fee plus the child's. */
+	packageFeeSats: number;
+	/** `packageFeeSats` over both vsizes, to one decimal. */
+	packageSatsPerVbyte: number;
+	/** The child's send; false also when the candidate's failed (S5). */
+	broadcastOk: boolean;
+	/** The backend's reason when `broadcastOk` is false; the candidate's after "candidate: ". */
+	broadcastError?: string;
 }
 
 /**
@@ -784,4 +884,8 @@ export interface IAuxiliaryDualFunding
 	signConversionCancel?(
 		ctx: IAssetConversionCancel
 	): Promise<IAssetConversionCancelSigned>;
+	/** See `IAssetConversionHost.signConversionBump` (#2151 Step 6d). */
+	signConversionBump?(
+		ctx: IAssetConversionBump
+	): Promise<IAssetConversionBumpSigned>;
 }
