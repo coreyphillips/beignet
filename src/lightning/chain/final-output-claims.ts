@@ -174,7 +174,9 @@ export function finalChannelOutputClaims(
 		plain?: typeof finalOpeningOutputClaims;
 		asset?: AssetClaimBuilder;
 	} = {},
-	branch?: IFinalChannelFunding | null
+	branch?: IFinalChannelFunding | null,
+	/** A forward's preimage owed on a received HTLC (#2187 Step 1, section 5). */
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined
 ): IFinalOutputClaim[] {
 	const channelId = id.toString('hex');
 	const spend =
@@ -198,7 +200,8 @@ export function finalChannelOutputClaims(
 				destination,
 				feeRate,
 				provider,
-				trimmed
+				trimmed,
+				owedPreimage
 			)
 		);
 	return dispatch(
@@ -211,7 +214,8 @@ export function finalChannelOutputClaims(
 		destination,
 		feeRate,
 		provider,
-		trimmed
+		trimmed,
+		owedPreimage
 	);
 }
 
@@ -230,10 +234,13 @@ function dispatch(
 	provider: IAuxiliaryDualFunding | undefined,
 	trimmed:
 		| ((hash: Buffer, htlcId: bigint, preimage?: Buffer) => void)
-		| undefined
+		| undefined,
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined
 ): IFinalOutputClaim[] {
 	const kind = spend ? spend.type : kindOf(id.toString('hex'));
 	const branchArgs: [] | [IFinalChannelFunding] = spend ? [spend] : [];
+	// The branch goes positionally, possibly undefined, so the owed preimage
+	// never lands in it (#2187 Step 1, NIT 3).
 	if (kind === 'plain')
 		return (builders.plain ?? finalOpeningOutputClaims)(
 			runtime,
@@ -242,7 +249,8 @@ function dispatch(
 			destination,
 			feeRate,
 			trimmed,
-			...branchArgs
+			spend,
+			owedPreimage
 		);
 	if (kind === 'asset')
 		return (
@@ -290,7 +298,9 @@ export function finalOpeningOutputClaims(
 	destination: Buffer,
 	feeRate: number,
 	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
-	branch?: IFinalChannelFunding
+	branch?: IFinalChannelFunding,
+	/** A forward's preimage owed on a received HTLC (#2187 Step 1, section 5). */
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined
 ): IFinalOutputClaim[] {
 	const storage = runtime.storage;
 	if (
@@ -543,9 +553,14 @@ export function finalOpeningOutputClaims(
 		local?.commitmentSigned &&
 		decodeCommitmentSignedMessage(local.commitmentSigned).htlcSignatures;
 	for (const [n, h] of view.htlcs.entries()) {
-		const preimage = states.preimages.find((p) =>
-			sha256(p).equals(h.htlc.paymentHash)
-		);
+		// A received HTLC also takes a preimage owed upstream on it.
+		const preimage =
+			states.preimages.find((p): boolean =>
+				sha256(p).equals(h.htlc.paymentHash)
+			) ??
+			(h.htlc.offeredBy === 'peer'
+				? owedPreimage?.(h.htlc.paymentHash, h.htlc.id)
+				: undefined);
 		const claim = finalHtlcClaim({
 			h,
 			parent,
