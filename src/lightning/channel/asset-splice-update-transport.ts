@@ -471,7 +471,7 @@ export class AssetSpliceUpdateTransport {
 			throw Error('Asset HTLC adds need the payments pair with the peer');
 		await this.begin(id, p, ...this.versioned(p, changes));
 	}
-	/** A local start's channel and funding (UT:336-345 at the base). */
+	/** A local start's channel and funding (#2187 Step 3a, 4.1). */
 	private ready(id: string): Params {
 		const p = this.channel(id);
 		if (!p)
@@ -514,9 +514,12 @@ export class AssetSpliceUpdateTransport {
 			version
 		);
 		const current = this.connectionCurrent(id, p.peer);
-		await this.run(id, () => this.local(id, p, raw, changes, current));
+		await this.run(
+			id,
+			(): Promise<void> => this.local(id, p, raw, changes, current)
+		);
 	}
-	/** A local round's admission in the channel's queue (UT:350-363 at the base). */
+	/** A local round's admission in the channel's queue (#2187 Step 3a, 4.1). */
 	private async local(
 		id: string,
 		p: Params,
@@ -1121,7 +1124,7 @@ export class AssetSpliceUpdateTransport {
 				}
 			}
 			await this.drive(s, p);
-		}).catch((e) => this.failed(id, e));
+		}).catch((e): void => this.failed(id, e));
 	}
 	/** Called for every peer frame, before channel routing can hide an interleaved message. */
 	collect(peer: string, type: number, raw: Buffer): boolean {
@@ -1169,7 +1172,7 @@ export class AssetSpliceUpdateTransport {
 					s.peerFrames = active.parts;
 					const p = this.channel(id);
 					if (p?.peer === peer) await this.drive(s, p);
-				}).catch((err) => this.failed(id, err));
+				}).catch((err): void => this.failed(id, err));
 			}
 			return true;
 		}
@@ -1250,7 +1253,7 @@ export class AssetSpliceUpdateTransport {
 				throw Error(
 					'Asset commitment signature arrived outside its declared batch'
 				);
-		}).catch((e) => this.failed(id, e));
+		}).catch((e): void => this.failed(id, e));
 		return true;
 	}
 	disconnected(peer: string) {
@@ -1314,7 +1317,7 @@ export class AssetSpliceUpdateTransport {
 				this.early.delete(id);
 				for (const frame of early.frames) this.custom(peer, frame);
 			}
-		}).catch((e) => this.failed(id, e));
+		}).catch((e): void => this.failed(id, e));
 	}
 	/**
 	 * Each block (#2187 Step 3a, 4.8 with v1.1 MUST-1): with the payments
