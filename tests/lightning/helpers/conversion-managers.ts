@@ -1055,6 +1055,11 @@ export interface IPairOptions {
 	conversionFeerateMarginPerKw?: [number | undefined, number | undefined];
 	/** Side i's live init lacks 463. */
 	without463?: [boolean, boolean];
+	/**
+	 * #2187 Step 3a (contract section 11): both live inits carry bit 465,
+	 * the routed asset payments pair. Opt-in; the hosts are as before.
+	 */
+	payments?: boolean;
 	/** How each host's signConversionFunding answers (default 'decline'). */
 	fundingSigner?: FundingSigner | [FundingSigner, FundingSigner];
 	/** config.quiescenceTimeoutMs for both managers. */
@@ -1392,6 +1397,7 @@ export async function conversionPair(
 		conversionInit(!options.without463?.[0]),
 		conversionInit(!options.without463?.[1])
 	];
+	if (options.payments) for (const flags of inits) flags.setBit(465);
 	const errors: [string[], string[]] = [[], []];
 	const recycled: [string[], string[]] = [[], []];
 	const broadcasts: [Buffer[], Buffer[]] = [[], []];

@@ -174,6 +174,8 @@ export function finalTestNode(
 		host?: IAuxiliaryDualFunding | null;
 		wallet?: { db: SqliteStorage; mnemonic: string };
 		localFeatures?: FeatureFlags;
+		/** #2187 Step 3a: more fields of `auxiliaryChannels` (valueIncomingHtlc, for instance). Opt-in. */
+		auxiliary?: Record<string, unknown>;
 	} = {}
 ): IFinalTestNode {
 	const dir = mkdtempSync(join(tmpdir(), 'asset-conversion-node-'));
@@ -221,7 +223,8 @@ export function finalTestNode(
 		auxiliaryChannels: {
 			provider: referenceProvider(),
 			resolveIncoming: () => undefined,
-			...(host && { dualFunding: host })
+			...(host && { dualFunding: host }),
+			...options.auxiliary
 		}
 	});
 	const errors: string[] = [];
