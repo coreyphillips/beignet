@@ -150,6 +150,20 @@ describe('#2187 P0 final forwards, part 5: pins of the mutation check', function
 			expect(w.storedLinks()).to.deep.equal([]);
 		});
 
+		it('a refused add whose link delete is refused keeps the link on disk as in memory', async () => {
+			w = await finalForwardWorld({ tag: 'ff5-staged' });
+			commitsOf(w.B, (types) =>
+				types.join() === 'delete_forwarded_htlc'
+					? new Error('world: refused')
+					: undefined
+			);
+			w.F.addMode.B = { kind: 'refuse', error: 'world: away' };
+			const hash = await holdToC(w);
+			expect(w.A.getPayment(hash)?.status).to.equal(PaymentStatus.FAILED);
+			expect(w.links()).to.deep.equal(['F:offered-5 <- AB:0']);
+			expect(w.storedLinks()).to.deep.equal(['F:offered-5 <- AB:0']);
+		});
+
 		it('an offer that timed out on the chain fails its inbound back at the next block', async () => {
 			w = await finalForwardWorld({ tag: 'ff5-terminal' });
 			const hash = await holdToC(w);
@@ -325,6 +339,33 @@ describe('#2187 P0 final forwards, part 5: pins of the mutation check', function
 			member<(id: Buffer) => void>(w.B, 'settleForwardsOwedUpstream')(w.F.id);
 			await settle();
 			expect(w.links()).to.deep.equal(['AB:offered-0 <- F:9']);
+		});
+
+		it('the owed pass drops no link of an ordinary inbound whose entry is gone', async () => {
+			w = await finalForwardWorld({ tag: 'ff5-ordinary' });
+			linksOf(w).set(w.F.id.toString('hex') + ':offered-4', {
+				inChannelId: w.ab,
+				inHtlcId: 77n
+			});
+			member<(id: Buffer) => void>(w.B, 'settleForwardsOwedUpstream')(w.ab);
+			await settle();
+			expect(w.links()).to.deep.equal(['F:offered-4 <- AB:77']);
+			expect(w.logs.map((l) => l.action)).to.not.include(
+				'forward_link_dropped'
+			);
+		});
+
+		it("a fail back in over F waits for the outgoing leg's removal round (the hash is read off the final entry)", async () => {
+			w = await finalForwardWorld({ tag: 'ff5-deferred', bOpens: true });
+			pay(
+				w.C,
+				hopsFromWallet(w, 'C', 100_000n),
+				crypto.randomBytes(32),
+				crypto.randomBytes(32)
+			);
+			await settle();
+			expect(w.logs.map((l) => l.action)).to.include('forward_fail_deferred');
+			expect(w.F.log).to.include('B fail F id=9');
 		});
 
 		it('a stale final link whose delete is refused stays in memory', async () => {
