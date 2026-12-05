@@ -27744,11 +27744,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				.map((h): string => `${h.channelId.toString('hex')}:${h.htlcId}`)
 		);
 		const record = this.payments.get(hashHex);
-		const decided =
+		const completedHash =
 			profileKeys.size > 0 && record?.status === PaymentStatus.COMPLETED;
 		let decision: IPaymentInfo | undefined;
 		let markedInvoice: IInvoiceInfo | undefined;
-		if (profileKeys.size > 0 && !decided) {
+		if (profileKeys.size > 0 && !completedHash) {
 			const byChannel = new Map<
 				string,
 				{ channelId: Buffer; parts: { htlcId: bigint; paymentHash: Buffer }[] }
@@ -27802,7 +27802,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Persist the preimage and deliver it to the chain monitors before
 		// fulfilling, so a force-close mid-settle can still claim on-chain.
 		if (
-			!decided &&
+			!completedHash &&
 			!this.commitMutations(
 				'savePreimage',
 				[
