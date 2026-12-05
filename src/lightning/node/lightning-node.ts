@@ -37821,7 +37821,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** The forwards with a link that hold this channel at either end (issue #2098). */
 	private forwardsInFlightOn(channelId: Buffer): number {
 		return [...this.forwardedHtlcs].filter(
-			([outKey, forward]) =>
+			([outKey, forward]): boolean =>
 				forward.inChannelId.equals(channelId) ||
 				outKey.startsWith(`${channelId.toString('hex')}:`)
 		).length;
