@@ -1,0 +1,324 @@
+import { Channel } from './channel';
+import {
+	applyAssetChanges,
+	assetUpdateSources,
+	type UpdateSource
+} from './asset-splice-update-ledger';
+import {
+	encodeAssetUpdateIntent,
+	malformedAsAssetUpdateFail,
+	type AssetUpdateIntentVersion
+} from './asset-splice-update-intent';
+import type { AssetUpdateChange } from './asset-splice-update-provider';
+import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
+import type {
+	AssetUpdateCloseCause,
+	assetUpdateOutbox
+} from '../storage/asset-update-outbox';
+import type { SqliteStorage } from '../storage/sqlite-storage';
+
+/** What the outbox takes: an add of this side, or its resolution of a peer HTLC (#2187 Step 3b, section 2). */
+export type AssetUpdateOutboxChange = Exclude<
+	AssetUpdateChange,
+	{ kind: 'fee' }
+>;
+/** The manager's answer to an admission (#2187 Step 3b, section 2). */
+export type AssetUpdateAdmission = { ok: true } | { ok: false; error: string };
+/** One delivery to the payment layer (#2187 Step 3b, section 5); 3b2 adds the rounds'. */
+export interface IAssetUpdateDelivery {
+	kind: 'never-offered';
+	htlcId: bigint;
+}
+/**
+ * The manager's side of the outbox (#2187 Step 3b, section 4 with v1.1
+ * NIT-2 and SHOULD-6): its predicate for a channel of the profile, its block
+ * height, its own HTLC bound and the payment layer's consumer.
+ */
+export interface IAssetUpdatePaymentsPort {
+	enabled(id: string): boolean;
+	tip(): number;
+	maxHtlcs(): number;
+	deliver(id: string, d: IAssetUpdateDelivery): void;
+}
+/** The outbox's own texts (#2187 Step 3b, section 12). */
+export const ASSET_UPDATE_OUTBOX_TEXTS = {
+	parameters: 'Asset HTLC parameters cannot be admitted',
+	ids: 'Asset HTLC ids wait for never-offered deliveries',
+	exit: 'Asset channel exit requested: no change is admitted',
+	notIncoming: 'Asset HTLC is not incoming',
+	barred: 'Asset update carries an add closed as never offered',
+	neverOffered: 'Asset HTLC never-offered delivery failed: ',
+	/** The ledger's window text, which closes nothing (v1.1 SHOULD-2). */
+	window: 'A pending asset HTLC needs a timely chain exit',
+	pair: 'Asset HTLC adds need the payments pair with the peer',
+	twice: 'Multiple resolutions for one HTLC'
+} as const;
+const TEXTS = ASSET_UPDATE_OUTBOX_TEXTS;
+/** The onion of a version 2 add (#2187 Step 3a, 3.2). */
+const ONION_BYTES = 1366;
+/** The largest host record of a version 2 add (#2187 Step 3a, 3.2). */
+const HOST_RECORD_LIMIT = 1024;
+/** A round's change bound, as the intent's. */
+const ROUND_CHANGES = 967;
+/** An add needs more than 24 blocks: the ledger's 18 and 6 for a round (the note, "Limits"). */
+const ADD_MARGIN = 24;
+/** The ledger's window. */
+const WINDOW = 18;
+export type AssetUpdateOutbox = ReturnType<typeof assetUpdateOutbox>;
+
+/** The manager-side facts admission reads (#2187 Step 3b, section 2). */
+export interface IAssetUpdateAdmissionContext {
+	/** The pair on the current connection. */
+	paired: boolean;
+	/** The conversion's refusal of every local change. */
+	refusal?: string;
+	/** The conversion's hold of adds. */
+	held: boolean;
+	tip: number;
+	maxHtlcs: number;
+}
+
+const isAdd = (
+	c: AssetUpdateChange
+): c is Extract<AssetUpdateChange, { kind: 'add' }> => c.kind === 'add';
+/** Fresh sources for each ledger run: the ledger moves their balances (v1.1 SHOULD-5). */
+const fresh = (sources: readonly UpdateSource[]): UpdateSource[] =>
+	sources.map((s): UpdateSource => ({ ...s, funding: { ...s.funding } }));
+
+/** The same resolution (#2187 Step 3b, section 2 check 8): a malformed also equals its 34-byte fail. */
+function sameResolution(a: AssetUpdateChange, b: AssetUpdateChange): boolean {
+	const plain = (c: AssetUpdateChange): AssetUpdateChange =>
+		c.kind === 'malformed' ? malformedAsAssetUpdateFail(c) : c;
+	const x = plain(a),
+		y = plain(b);
+	if (x.kind !== y.kind) return false;
+	if (x.kind === 'fulfill' && y.kind === 'fulfill')
+		return x.preimage.equals(y.preimage);
+	if (x.kind === 'fail' && y.kind === 'fail') return x.reason.equals(y.reason);
+	return false;
+}
+
+/**
+ * Admission's checks 1 to 8 (#2187 Step 3b, section 2 with v1.1 NIT-1), in
+ * order: the first failure answers with its text. 'known' is a resolution
+ * this side already holds (check 8), answered ok with nothing written.
+ */
+export function assetUpdateAdmissionRefusal(
+	store: SqliteStorage,
+	id: string,
+	outbox: AssetUpdateOutbox,
+	change: AssetUpdateOutboxChange,
+	expectedHtlcId: bigint | undefined,
+	ctx: IAssetUpdateAdmissionContext
+): string | 'known' | undefined {
+	const adding = change.kind === 'add';
+	// 1. Every caller prepares its record by the id (Step 1's lesson).
+	if (adding && expectedHtlcId !== outbox.nextLocalHtlcId)
+		return TEXTS.parameters;
+	// 4, before 2 (v1.1 NIT-1): no round can carry a change after an exit.
+	const opening = store.loadFinalDaemonOpening(id);
+	if (opening?.exitToBroadcast) return TEXTS.exit;
+	// 2. Resolutions go as version 1 without the pair.
+	if (adding && !ctx.paired) return TEXTS.pair;
+	// 3. The conversion's quiet window and holds.
+	if (ctx.refusal) return ctx.refusal;
+	if (adding && ctx.held) return ASSET_CONVERSION_TEXTS.held;
+	if (change.kind !== 'add') {
+		// 8. One resolution per HTLC, idempotent.
+		const known = outbox.ownResolutions.get('peer/' + change.id);
+		if (known) return sameResolution(known, change) ? 'known' : TEXTS.twice;
+		return undefined;
+	}
+	// 5. Ids are reused only once every close is delivered (section 5).
+	if (outbox.undelivered.length) return TEXTS.ids;
+	// 6. The add's own parameters, the count of issuances among them: the
+	// ledger below runs at block 0, and takes an add with none.
+	const h = change.htlc,
+		terms = opening!.session.terms,
+		c = h.cltvExpiry,
+		tip = ctx.tip;
+	if (
+		h.allocations.length < 1 ||
+		h.allocations.length > 483 ||
+		change.onion?.length !== ONION_BYTES ||
+		(change.hostRecord?.length ?? 0) > HOST_RECORD_LIMIT ||
+		h.amountMsat / 1000n <
+			BigInt(
+				Math.max(terms.localDustLimitSatoshis, terms.remoteDustLimitSatoshis)
+			) ||
+		tip < 1 ||
+		!Number.isSafeInteger(c) ||
+		c <= tip + ADD_MARGIN ||
+		c >= 500000000 ||
+		c > tip + Channel.MAX_HTLC_CLTV_EXPIRY_DELTA
+	)
+		return TEXTS.parameters;
+	// 7. The node's own HTLCs, committed and pending.
+	const own =
+		(outbox.head.committed?.htlcs ?? []).filter(
+			(v): boolean => v.offeredBy === 'local'
+		).length + outbox.adds.length;
+	if (own >= ctx.maxHtlcs)
+		return `This node has ${own} asset HTLCs of its own open on the channel and offers no more than ${ctx.maxHtlcs} at once: the payment can be sent once one of them has ended`;
+	return undefined;
+}
+
+/**
+ * Admission's check 9 (#2187 Step 3b, section 2 with v1.1 SHOULD-3 and
+ * SHOULD-5): the ledger after every pending change, at block 0, since its
+ * window test runs before the reserves and another HTLC's window must not
+ * refuse an add. A resolution runs after the pending resolutions only:
+ * formation sends every resolution first. Throws the ledger's text, or
+ * `AssetUpdateFundingBusy`'s.
+ */
+export function assetUpdateAdmissionLedger(
+	store: SqliteStorage,
+	id: string,
+	outbox: AssetUpdateOutbox,
+	change: AssetUpdateOutboxChange
+): void {
+	const { sources, opening } = assetUpdateSources(
+		store,
+		id,
+		outbox.head.committed
+	);
+	applyAssetChanges(
+		[
+			...outbox.resolutions.map((e): AssetUpdateChange => e.change),
+			...(isAdd(change)
+				? outbox.adds.map((e): AssetUpdateChange => e.change)
+				: []),
+			change
+		],
+		outbox.head.committed,
+		fresh(sources),
+		opening.candidate,
+		opening.session.terms,
+		opening.session.updateLimits!,
+		0,
+		2
+	);
+}
+
+/** Whether a version 2 round can never be staged: an add within the ledger's window of the tip (#2187 Step 3b, v1.1 MUST-5). */
+export function stalledAssetUpdate(
+	changes: readonly AssetUpdateChange[],
+	tip: number
+): boolean {
+	return changes.some(
+		(c): boolean => isAdd(c) && c.htlc.cltvExpiry <= tip + WINDOW
+	);
+}
+
+/** What the pump's formation gives (#2187 Step 3b, section 4 steps 5 to 7). */
+export type AssetUpdateFormation =
+	| {
+			kind: 'round';
+			changes: readonly AssetUpdateChange[];
+			version: AssetUpdateIntentVersion;
+	  }
+	| { kind: 'close'; from: bigint; cause: AssetUpdateCloseCause }
+	| undefined;
+
+/**
+ * The pump's candidates, bounds and longest prefix (#2187 Step 3b, section 4
+ * steps 5 to 7 as renumbered by v1.1 MUST-1, with MUST-2 and MUST-4): the
+ * pending resolutions in journal order, then the pending adds in id order;
+ * the longest prefix within a round's bounds that the ledger accepts at
+ * the tip. A close is returned for the pump to write before it forms again.
+ */
+export function formAssetUpdateRound(
+	store: SqliteStorage,
+	id: string,
+	outbox: AssetUpdateOutbox,
+	options: {
+		payments: boolean;
+		held: boolean;
+		block: number;
+		initiator: boolean;
+	}
+): AssetUpdateFormation {
+	// Without the pair the peer reads no version 2 intent, and such a channel
+	// carries no routed payment: its adds close (v1.1 MUST-2).
+	if (!options.payments && outbox.adds.length)
+		return {
+			kind: 'close',
+			from: outbox.adds[0].change.htlc.id,
+			cause: 'dropped'
+		};
+	const version: AssetUpdateIntentVersion = options.payments ? 2 : 1;
+	const candidates = [
+		...outbox.resolutions.map(
+			(e): AssetUpdateChange =>
+				!options.payments && e.change.kind === 'malformed'
+					? malformedAsAssetUpdateFail(e.change)
+					: e.change
+		),
+		...(options.held ? [] : outbox.adds.map((e): AssetUpdateChange => e.change))
+	];
+	if (!candidates.length) return undefined;
+	// The longest prefix within 967 changes and the intent's bytes.
+	const fits = (n: number): boolean => {
+		try {
+			encodeAssetUpdateIntent(
+				id,
+				options.initiator,
+				candidates.slice(0, n),
+				version
+			);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	let lo = 1,
+		hi = Math.min(candidates.length, ROUND_CHANGES);
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		if (fits(mid)) lo = mid;
+		else hi = mid - 1;
+	}
+	const bounded = lo;
+	const { sources, opening } = assetUpdateSources(
+		store,
+		id,
+		outbox.head.committed
+	);
+	const accepts = (
+		changes: readonly AssetUpdateChange[],
+		block: number
+	): boolean => {
+		try {
+			applyAssetChanges(
+				changes,
+				outbox.head.committed,
+				fresh(sources),
+				opening.candidate,
+				opening.session.terms,
+				opening.session.updateLimits!,
+				block,
+				version
+			);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	// The longest prefix first: the ledger refuses a round that removes one
+	// of two HTLCs inside its window and commits one that removes both.
+	let accepted = bounded;
+	while (accepted > 0 && !accepts(candidates.slice(0, accepted), options.block))
+		accepted--;
+	// An add next to the accepted prefix, or a lone first add, is refused
+	// by itself when the ledger refuses it at block 0 too (v1.1 MUST-4); a
+	// cut only by another HTLC's window waits.
+	const next = candidates[accepted];
+	if (
+		accepted < bounded &&
+		isAdd(next) &&
+		!accepts(candidates.slice(0, accepted + 1), 0)
+	)
+		return { kind: 'close', from: next.htlc.id, cause: 'ledger' };
+	if (!accepted) return undefined;
+	return { kind: 'round', changes: candidates.slice(0, accepted), version };
+}
