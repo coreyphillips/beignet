@@ -114,7 +114,13 @@ function keepPrefix(
 		journals.delete(journals.keys().next().value as string);
 }
 
-/** Only the original device can extend these logs. A copied wallet can inspect its authenticated prefix. */
+/**
+ * Only the original device can extend these logs. A copied wallet can inspect its authenticated prefix.
+ * Each handle keeps an `asset-splice` journal's verified prefix (#2187, the cached journal reader): a
+ * read compares its rows with it byte for byte and asks the device only past its end, since a lifecycle
+ * slot is written once and a prefix is used only under the authority that verified it, which holds the
+ * signer's exclusive lock (G1).
+ */
 export class FinalDeviceJournal {
 	constructor(
 		private readonly db: Database.Database,
