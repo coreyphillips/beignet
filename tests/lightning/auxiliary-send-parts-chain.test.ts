@@ -159,7 +159,7 @@ const endOf = (outcome: string, part: IAssetPartSent): string =>
 	`${outcome}:${hex(part.channelId)}:${part.htlcId}`;
 
 const unitsOf = (host: IAssetHost, channelId: Buffer): bigint =>
-	host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance;
+	host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance!;
 
 const plain = (value: unknown): unknown =>
 	JSON.parse(

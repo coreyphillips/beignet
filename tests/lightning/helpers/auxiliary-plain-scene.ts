@@ -68,7 +68,7 @@ export function plainValuer(log: IPlainHostLog): {
 			if (context.auxiliaryAmount !== undefined) {
 				return context.auxiliaryAmount * 1000n;
 			}
-			if (context.state.auxiliaryState !== undefined && context.invoice) {
+			if (context.state!.auxiliaryState !== undefined && context.invoice) {
 				return context.wireAmountMsat;
 			}
 			return undefined;
@@ -304,7 +304,7 @@ export const unitsOn = (
 	channelId: Buffer
 ): [bigint, bigint] => {
 	const info = host.node.getAuxiliaryChannelInfo(channelId)!;
-	return [info.localAssetBalance, info.remoteAssetBalance];
+	return [info.localAssetBalance!, info.remoteAssetBalance!];
 };
 
 /** The parts of a hold invoice a host has parked. */

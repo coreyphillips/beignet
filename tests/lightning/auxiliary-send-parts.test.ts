@@ -272,7 +272,7 @@ const endOf = (outcome: string, part: IAssetPartSent): string =>
 	`${outcome}:${hex(part.channelId)}:${part.htlcId}`;
 
 const unitsOf = (host: IAssetHost, channelId: Buffer): bigint =>
-	host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance;
+	host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance!;
 
 /** The HTLCs of a hash Carol holds under a hold invoice. */
 const heldAtCarol = (s: ISendScene, paymentHash: Buffer): number =>
