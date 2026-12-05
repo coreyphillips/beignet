@@ -170,6 +170,70 @@ describe('Routed asset payments: stalled rounds and reports (#2187 Step 3b1, sec
 		});
 	});
 
+	it("C8c. the acceptor's stalled record closes its adds once: a new add at the reused id is not closed again, and goes over that record at its height (v1.1 MUST-5)", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await outboxWorld({ payments: [true, true] });
+			w.dropNext(0, (m) => m.phase === PHASE.layout_ack);
+			expect(w.admit(1, add(0n, 1, { cltvExpiry: 600925 }), 0n)).to.deep.equal({
+				ok: true
+			});
+			await w.drain();
+			w.heights[0] = w.heights[1] = 600907;
+			await w.reconnect();
+			for (const i of [0, 1]) w.block(i);
+			await w.drain();
+			expect(w.closes(1)).to.deep.equal([
+				{ serial: 1, ids: ['0'], cause: 'expiry', height: '1' }
+			]);
+			expect(w.admit(1, add(0n, 2, { cltvExpiry: 601500 }), 0n)).to.deep.equal({
+				ok: true
+			});
+			await w.drain();
+			expect(w.closes(1)).to.have.length(1);
+			expect(w.deliveries[1]).to.deep.equal(never(0n));
+			expect(roundAt(w, 1, 1)).to.deep.equal(['add 0']);
+			expect(heads(w)).to.deep.equal([
+				'next=2 inProgress=false',
+				'next=2 inProgress=false'
+			]);
+			expect(
+				w.head(1).committed?.htlcs.map((h): number => h.cltvExpiry)
+			).to.deep.equal([601500]);
+		});
+	});
+
+	it("C8d. while the acceptor's stalled record stands, a new add at the reused id that a conversion holds back still closes at its own expiry margin (v1.1 MUST-5, section 4 step 1)", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await outboxWorld({ payments: [true, true] });
+			w.dropNext(0, (m) => m.phase === PHASE.layout_ack);
+			expect(w.admit(1, add(0n, 1, { cltvExpiry: 600925 }), 0n)).to.deep.equal({
+				ok: true
+			});
+			await w.drain();
+			w.heights[0] = w.heights[1] = 600907;
+			await w.reconnect();
+			for (const i of [0, 1]) w.block(i);
+			await w.drain();
+			expect(w.admit(1, add(0n, 2, { cltvExpiry: 600940 }), 0n)).to.deep.equal({
+				ok: true
+			});
+			// The hold comes before the admission's pump step runs.
+			w.holds[1] = true;
+			await w.drain();
+			expect(w.closes(1)).to.have.length(1);
+			expect(w.queued(1)).to.deep.equal(['add 0']);
+			w.heights[0] = w.heights[1] = 600916;
+			for (const i of [0, 1]) w.block(i);
+			await w.drain();
+			expect(w.closes(1)).to.deep.equal([
+				{ serial: 1, ids: ['0'], cause: 'expiry', height: '1' },
+				{ serial: 2, ids: ['0'], cause: 'expiry', height: '1' }
+			]);
+			expect(w.deliveries[1]).to.deep.equal(never(0n, 0n));
+			expect(w.queued(1)).to.deep.equal([]);
+		});
+	});
+
 	it("C8b. the opener as the receiver of the acceptor's stalled record: its fee start is not held by it, and replaces it on both sides (v1.1 MUST-5)", async () => {
 		await withPaymentsSwitch(async () => {
 			w = await outboxWorld({ payments: [true, true] });

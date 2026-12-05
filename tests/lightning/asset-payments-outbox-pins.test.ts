@@ -1,6 +1,6 @@
 /**
  * #2187 Step 3b1: pins for the mutation checks' survivors that a case can
- * kill (engine/2187/step3/3b/3b1/mutants-<head>.log), between two update
+ * kill (the worker's mutants-<head>.log names each), between two update
  * transports with an outbox port each (helpers/asset-payments-outbox.ts),
  * generation 5, side 0 the opener.
  */

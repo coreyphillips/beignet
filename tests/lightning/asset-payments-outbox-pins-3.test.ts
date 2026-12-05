@@ -1,6 +1,6 @@
 /**
  * #2187 Step 3b1: pins for the mutation checks' survivors that a case can
- * kill (engine/2187/step3/3b/3b1/mutants-<head>.log), between two update
+ * kill (the worker's mutants-<head>.log names each), between two update
  * transports with an outbox port each (helpers/asset-payments-outbox.ts),
  * generation 5, side 0 the opener: the pump's gates, closes and stalled
  * rounds.
@@ -69,6 +69,57 @@ describe('Routed asset payments: pins of the outbox, the pump and its closes (#2
 				error: 'Asset HTLC adds need the payments pair with the peer'
 			});
 			expect(w.journal(0).length).to.equal(before);
+		});
+	});
+
+	it('off the profile a version 1 add round reads the journal as at the base: the bar reads it only for version 2 (v1.1 NIT-4)', async () => {
+		w = await outboxWorld({ payments: [false, false] });
+		w.enabled[0] = w.enabled[1] = false;
+		let reads = 0;
+		for (const i of [0, 1]) {
+			const store = w.store(i);
+			const read = store.readAssetSpliceJournal.bind(store);
+			store.readAssetSpliceJournal = ((id: string) => {
+				reads++;
+				return read(id);
+			}) as typeof store.readAssetSpliceJournal;
+		}
+		expect(await w.start(0, [v1Add(0n, 1)])).to.equal('resolved');
+		await w.drain();
+		// Measured at 99902cac in the same world, with no port there.
+		expect(reads).to.equal(815);
+		expect(heads(w)).to.deep.equal([
+			'next=2 inProgress=false',
+			'next=2 inProgress=false'
+		]);
+	});
+
+	it("a predicate that throws after admit's write is reported, admit still answers ok, and the add goes at the next trigger (diff review NOTE-2)", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await outboxWorld({ payments: [true, true] });
+			let calls = 0,
+				broken = true;
+			// The first call is admit's own check; the second is the pump's
+			// trigger after the write.
+			Object.defineProperty(w.enabled, 0, {
+				configurable: true,
+				get: (): boolean => {
+					calls++;
+					if (broken && calls === 2) throw new Error('store gone');
+					return true;
+				}
+			});
+			expect(w.admit(0, add(0n, 1), 0n)).to.deep.equal({ ok: true });
+			expect(w.errors[0]).to.deep.equal(['Error: store gone']);
+			expect(w.queued(0)).to.deep.equal(['add 0']);
+			broken = false;
+			w.block(0);
+			await w.drain();
+			expect(w.queued(0)).to.deep.equal([]);
+			expect(heads(w)).to.deep.equal([
+				'next=2 inProgress=false',
+				'next=2 inProgress=false'
+			]);
 		});
 	});
 

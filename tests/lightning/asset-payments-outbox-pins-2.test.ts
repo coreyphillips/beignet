@@ -1,6 +1,6 @@
 /**
  * #2187 Step 3b1: pins for the mutation checks' survivors that a case can
- * kill (engine/2187/step3/3b/3b1/mutants-<head>.log), between two channel
+ * kill (the worker's mutants-<head>.log names each), between two channel
  * managers (helpers/conversion-managers.ts): the manager's predicate for a
  * channel of the profile, and the fulfil's preimage.
  */
