@@ -365,7 +365,9 @@ describe('Routed asset payments: mutation pins of the view, the info and the sen
 			);
 			await wn.block();
 			await wn.block();
-			expect(paymentText(wn, 2)).to.equal(`FAILED mapped=[offered-${k + 1n}]`);
+			// The part never added ends at the same block (the diff review's
+			// SHOULD-1), so its mapping no longer holds the id.
+			expect(paymentText(wn, 2)).to.equal('FAILED mapped=[]');
 			expect(payment(wn, 2)!.failureReason).to.equal(NEVER_SENT);
 			wn.close();
 		});
@@ -455,6 +457,97 @@ describe('Routed asset payments: mutation pins of the view, the info and the sen
 			alice.node.handleNewBlock(800);
 			alice.node.handleNewBlock(801);
 			expect(told.filter((c) => c.outcome === 'never-sent')).to.deep.equal([]);
+		});
+	});
+
+	it("the diff review's SHOULD-1 and SHOULD-2: a part whose add answered ok with nothing written ends as never sent at the next block, freeing the id; a host that retries from payment:failed after a never-offered close finds the id free", async () => {
+		await withPaymentsSwitch(async () => {
+			const wn = await profileNodeWorld(s, { generation: 5 });
+			const store = wn.store(wn.N);
+			const st = store as unknown as Record<string, unknown>;
+			const append = (
+				st.appendAssetSpliceEvent as (...a: unknown[]) => unknown
+			).bind(store);
+			const read = (
+				st.readAssetSpliceJournal as (...a: unknown[]) => unknown
+			).bind(store);
+			// The outbox record's append throws, and so does the read after it.
+			let readFails = false;
+			st.appendAssetSpliceEvent = (...a: unknown[]): unknown => {
+				if ((a[2] as { kind?: string })?.kind === 'asset-update-outbox') {
+					readFails = true;
+					throw new Error('disk I/O error (test)');
+				}
+				return append(...a);
+			};
+			st.readAssetSpliceJournal = (...a: unknown[]): unknown => {
+				if (readFails) {
+					readFails = false;
+					throw new Error('disk I/O error (test)');
+				}
+				return read(...a);
+			};
+			expect(attempt(() => sendProfile(wn, 1))).to.equal('returned PENDING');
+			delete st.appendAssetSpliceEvent;
+			delete st.readAssetSpliceJournal;
+			expect(nextIdOf(store, wn.p.id)).to.equal(0n);
+			expect(attempt(() => sendProfile(wn, 2))).to.equal(ID_LINKED);
+			await wn.block();
+			expect(paymentText(wn, 1)).to.equal('FAILED mapped=[]');
+			expect(payment(wn, 1)!.failureReason).to.equal(NEVER_SENT);
+			expect(
+				wn.outcomes
+					.filter((o) => o.outcome === 'never-sent')
+					.map((o) => (o.paymentHash as Buffer).toString('hex').slice(0, 8))
+			).to.deep.equal([h8(1)]);
+			expect(attempt(() => sendProfile(wn, 2))).to.equal('returned PENDING');
+			expect(paymentText(wn, 2)).to.equal('PENDING mapped=[offered-0]');
+			await wn.settle();
+			// A retry from payment:failed after a never-offered close.
+			const retried: string[] = [];
+			wn.node.on('payment:failed', (p: IPaymentInfo) => {
+				if (p.paymentHash.equals(hashOf(3)))
+					retried.push(attempt(() => sendProfile(wn, 4)));
+			});
+			expect(attempt(() => sendProfile(wn, 3, { cltvDelta: 26 }))).to.equal(
+				'returned PENDING'
+			);
+			wn.cut();
+			await wn.block();
+			await wn.block();
+			expect(paymentText(wn, 3)).to.equal('FAILED mapped=[]');
+			expect(retried).to.deep.equal(['returned FAILED']);
+			expect(payment(wn, 4)!.failureReason).to.equal(
+				'Asset HTLC adds need the payments pair with the peer'
+			);
+			wn.close();
+		});
+	});
+
+	it("the diff review's NOTE-4: a never-sent part owed to a host with no onHtlcResolved holds no id", async () => {
+		await withPaymentsSwitch(async () => {
+			const wn = await profileNodeWorld(s, {
+				generation: 5,
+				auxiliary: { onHtlcResolved: undefined }
+			});
+			// A part at the channel's next id owed its 'never-sent' report, as
+			// a restore under a host that had the callback leaves it.
+			const key = `${wn.p.channelId.toString('hex')}:offered-0`;
+			internals(wn.node).payments.set(hashOf(80).toString('hex'), {
+				paymentHash: hashOf(80),
+				amountMsat: 5_000n,
+				status: 'FAILED',
+				direction: 'OUTGOING',
+				createdAt: Date.now(),
+				auxiliary: true,
+				metadata: {
+					_auxiliaryChannelId: wn.p.channelId.toString('hex'),
+					_auxiliaryNeverSent: JSON.stringify({ [key]: '5000' })
+				}
+			} as unknown as IPaymentInfo);
+			expect(attempt(() => sendProfile(wn, 1))).to.equal('returned PENDING');
+			expect(paymentText(wn, 1)).to.equal('PENDING mapped=[offered-0]');
+			wn.close();
 		});
 	});
 });
