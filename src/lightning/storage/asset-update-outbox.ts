@@ -1,6 +1,18 @@
-import { readAssetUpdateIntent } from '../channel/asset-splice-update-intent';
+import {
+	assetUpdateMalformedOf,
+	readAssetUpdateIntent
+} from '../channel/asset-splice-update-intent';
 import type { AssetUpdateChange } from '../channel/asset-splice-update-provider';
-import { assetSpliceUpdateHead } from './asset-update-history';
+import type {
+	IAssetUpdateDelivery,
+	IAssetUpdateOutcome
+} from '../channel/asset-splice-update-outbox';
+import { HtlcDirection } from '../channel/types';
+import {
+	assetSpliceUpdateHead,
+	assetUpdateHistory,
+	type IAssetUpdateSavedHtlc
+} from './asset-update-history';
 import type { SqliteStorage } from './sqlite-storage';
 
 /** Why a never-offered close ended its adds (#2187 Step 3b, section 1). */
@@ -36,10 +48,33 @@ export interface IAssetUpdateDeliveredRecord {
 	closed: number;
 	index: number;
 }
+/**
+ * The start of a delivery stream (#2187 Step 3b, sections 1 and 8 with
+ * v1.1 MUST-7 and NIT-6): rounds below its height are never delivered on
+ * it. With `stream` the host's, which starts only with a host that takes
+ * outcomes.
+ */
+export interface IAssetUpdateDeliveryStartRecord {
+	kind: 'asset-update-delivery-start';
+	height: string;
+	stream?: 'outcomes';
+}
+/**
+ * The ack of the delivery of a round's change at `index` (#2187 Step 3b,
+ * section 8): to the payment layer, or with `stream` to the host.
+ */
+export interface IAssetUpdateRoundDeliveredRecord {
+	kind: 'asset-update-delivered';
+	height: string;
+	index: number;
+	stream?: 'outcomes';
+}
 export type AssetUpdateOutboxEvent =
 	| IAssetUpdateOutboxRecord
 	| IAssetUpdateClosedRecord
-	| IAssetUpdateDeliveredRecord;
+	| IAssetUpdateDeliveredRecord
+	| IAssetUpdateDeliveryStartRecord
+	| IAssetUpdateRoundDeliveredRecord;
 /** A change of the outbox, with its journal sequence. */
 export interface IAssetUpdateOutboxEntry {
 	seq: number;
@@ -61,6 +96,7 @@ type JournalRecord = { kind: string } & Partial<
 		Omit<IAssetUpdateDeliveredRecord, 'kind'> & {
 			bytes: string;
 			origin: boolean;
+			stream: string;
 		}
 >;
 
@@ -95,6 +131,12 @@ export function assetUpdateOutbox(
 	undelivered: IAssetUpdateNeverOffered[];
 	/** Pending changes. */
 	outbox: number;
+	/** The payment stream's start (#2187 Step 3b, section 8), if written. */
+	start?: bigint;
+	/** The host stream's start (v1.1 NIT-6), if written. */
+	outcomeStart?: bigint;
+	/** The acks of rounds' deliveries, in journal order. */
+	delivered: IAssetUpdateRoundDeliveredRecord[];
 } {
 	const opening = store.loadFinalOpening(id);
 	if (!opening) throw new Error('Missing original asset update wallet');
@@ -106,6 +148,8 @@ export function assetUpdateOutbox(
 	const entries: IAssetUpdateOutboxEntry[] = [];
 	const closes: (IAssetUpdateClosedRecord & { seq: number })[] = [];
 	const acks: IAssetUpdateDeliveredRecord[] = [];
+	const delivered: IAssetUpdateRoundDeliveredRecord[] = [];
+	let start: bigint | undefined, outcomeStart: bigint | undefined;
 	const ownResolutions = new Map<string, AssetUpdateChange>();
 	// The first resolution of an HTLC is its own; admission refuses any other.
 	const own = (change: AssetUpdateChange): void => {
@@ -124,6 +168,13 @@ export function assetUpdateOutbox(
 			closes.push({ ...(r as IAssetUpdateClosedRecord), seq: i + 1 });
 		else if (r.kind === 'asset-update-delivered' && r.closed !== undefined)
 			acks.push(r as IAssetUpdateDeliveredRecord);
+		else if (r.kind === 'asset-update-delivered')
+			delivered.push(r as unknown as IAssetUpdateRoundDeliveredRecord);
+		// The first start of each stream holds; the pass writes one.
+		else if (r.kind === 'asset-update-delivery-start' && r.stream)
+			outcomeStart ??= BigInt(r.height!);
+		else if (r.kind === 'asset-update-delivery-start')
+			start ??= BigInt(r.height!);
 	}
 	const acked = new Set(acks.map((a): string => a.closed + '/' + a.index));
 	const committedPeer = new Set(
@@ -170,6 +221,247 @@ export function assetUpdateOutbox(
 		ownResolutions,
 		nextLocalHtlcId: head.nextLocalId + BigInt(adds.length),
 		undelivered,
-		outbox: resolutions.length + adds.length
+		outbox: resolutions.length + adds.length,
+		start,
+		outcomeStart,
+		delivered
+	};
+}
+
+/**
+ * One delivery a round owes the payment layer (#2187 Step 3b, section 8),
+ * until its ack: an event, MUST 2's skip of an add this side resolved
+ * before its delivery, or a peer's version 1 add to fail back.
+ */
+export type AssetUpdateRoundDelivery = { height: bigint; index: number } & (
+	| { kind: 'deliver'; delivery: IAssetUpdateDelivery }
+	| { kind: 'skip' }
+	| { kind: 'fail-back'; htlcId: bigint }
+);
+/** One outcome a round owes the host (#2187 Step 3b, section 8), until its ack. */
+export interface IAssetUpdateRoundOutcome {
+	height: bigint;
+	index: number;
+	outcome: IAssetUpdateOutcome;
+}
+
+/** What a round's change owes the payment layer (section 8): only the peer's changes. */
+function paymentOf(
+	c: AssetUpdateChange,
+	own: ReadonlyMap<string, AssetUpdateChange>
+):
+	| { kind: 'deliver'; delivery: IAssetUpdateDelivery }
+	| { kind: 'skip' }
+	| { kind: 'fail-back'; htlcId: bigint }
+	| undefined {
+	if (c.kind === 'add') {
+		const h = c.htlc;
+		if (h.offeredBy !== 'peer') return undefined;
+		// MUST 2: this side resolved it, in its outbox or a remembered
+		// intent, so the payment layer is never told of it.
+		if (own.has('peer/' + h.id)) return { kind: 'skip' };
+		// A version 1 add carries no onion: it never reaches a hook.
+		if (!c.onion) return { kind: 'fail-back', htlcId: h.id };
+		return {
+			kind: 'deliver',
+			delivery: {
+				kind: 'forwarded',
+				htlcId: h.id,
+				amountMsat: h.amountMsat,
+				paymentHash: h.paymentHash
+			}
+		};
+	}
+	if (c.kind === 'fee' || c.offeredBy !== 'local') return undefined;
+	const deliver = (
+		delivery: IAssetUpdateDelivery
+	): { kind: 'deliver'; delivery: IAssetUpdateDelivery } => ({
+		kind: 'deliver',
+		delivery
+	});
+	if (c.kind === 'fulfill')
+		return deliver({ kind: 'fulfilled', htlcId: c.id, preimage: c.preimage });
+	if (c.kind === 'malformed')
+		return deliver({
+			kind: 'malformed',
+			htlcId: c.id,
+			sha256OfOnion: c.sha256OfOnion,
+			failureCode: c.failureCode
+		});
+	// A version 1 fail may carry a malformed fail (34 bytes).
+	const bad = assetUpdateMalformedOf(c.reason);
+	return deliver(
+		bad
+			? { kind: 'malformed', htlcId: c.id, ...bad }
+			: { kind: 'failed', htlcId: c.id, reason: c.reason }
+	);
+}
+
+/** What a round's change owes the host (section 8): each removal, of either author, read from the state before it. */
+function outcomeOf(
+	c: AssetUpdateChange,
+	prior: readonly IAssetUpdateSavedHtlc[]
+): IAssetUpdateOutcome | undefined {
+	if (c.kind === 'add' || c.kind === 'fee') return undefined;
+	const htlc = prior.find(
+		(x): boolean => x.offeredBy === c.offeredBy && x.id === String(c.id)
+	);
+	// The ledger resolves only an HTLC of the state before the round.
+	if (!htlc) throw new Error('Inconsistent original asset update journal');
+	return {
+		htlcId: c.id,
+		direction:
+			c.offeredBy === 'local' ? HtlcDirection.OFFERED : HtlcDirection.RECEIVED,
+		paymentHash: Buffer.from(htlc.paymentHash, 'hex'),
+		auxiliaryAmount: htlc.allocations.reduce(
+			(sum, a): bigint => sum + BigInt(a.units),
+			0n
+		),
+		outcome: c.kind === 'fulfill' ? 'fulfilled' : 'failed'
+	};
+}
+
+/**
+ * The two streams a channel of the private splice profile owes (#2187 Step
+ * 3b, sections 1 and 8 with v1.1 SHOULD-7), not yet acked, in order: every
+ * round of the current era at or above a stream's start with both
+ * revocations on disk, its intent read from its own stage in the one
+ * history read (the batch's canonical intent, byte for byte the remembered
+ * record's). Nothing before a start is written.
+ */
+export function assetUpdateDeliveries(
+	store: SqliteStorage,
+	id: string,
+	outbox: ReturnType<typeof assetUpdateOutbox> = assetUpdateOutbox(store, id)
+): {
+	outbox: ReturnType<typeof assetUpdateOutbox>;
+	start?: bigint;
+	outcomeStart?: bigint;
+	payments: AssetUpdateRoundDelivery[];
+	outcomes: IAssetUpdateRoundOutcome[];
+} {
+	const { start, outcomeStart } = outbox;
+	const payments: AssetUpdateRoundDelivery[] = [];
+	const outcomes: IAssetUpdateRoundOutcome[] = [];
+	if (start === undefined && outcomeStart === undefined)
+		return { outbox, start, outcomeStart, payments, outcomes };
+	const isInitiator = store.loadFinalOpening(id)!.isInitiator;
+	const history = assetUpdateHistory(store, id);
+	const key = (a: { height: string | bigint; index: number }): string =>
+		a.height + '/' + a.index;
+	const paid = new Set(
+		outbox.delivered.filter((a): boolean => !a.stream).map(key)
+	);
+	const told = new Set(
+		outbox.delivered.filter((a): boolean => !!a.stream).map(key)
+	);
+	const floor = (history.seedHeight ?? 0n) + 1n;
+	const heights = [...history.states.keys()]
+		.filter((h): boolean => h >= floor)
+		.sort((a, b): number => (a < b ? -1 : a > b ? 1 : 0));
+	for (const height of heights) {
+		const toPay = start !== undefined && height >= start;
+		const toTell = outcomeStart !== undefined && height >= outcomeStart;
+		const stage = (name: string): string | undefined =>
+			history.stages.get(height + '/' + name);
+		if ((!toPay && !toTell) || !stage('local-revoke') || !stage('peer-revoke'))
+			continue;
+		const intent = stage('intent') ?? stage('intent-v2');
+		if (!intent) throw new Error('Inconsistent original asset update journal');
+		const { changes } = readAssetUpdateIntent(
+			id,
+			isInitiator,
+			Buffer.from(intent, 'hex')
+		);
+		const prior = history.states.get(height - 1n)?.htlcs ?? [];
+		for (const [index, c] of changes.entries()) {
+			const at = { height, index };
+			const owed =
+				toPay && !paid.has(key(at)) && paymentOf(c, outbox.ownResolutions);
+			if (owed) payments.push({ ...at, ...owed });
+			const tell = toTell && !told.has(key(at)) && outcomeOf(c, prior);
+			if (tell) outcomes.push({ ...at, outcome: tell });
+		}
+	}
+	return { outbox, start, outcomeStart, payments, outcomes };
+}
+
+/**
+ * Whether the peer's fulfil of this side's add `htlcId` is in an
+ * irrevocable round at or above the start and not yet delivered (#2187
+ * Step 3b, section 8): the twin of Step 1's finalFulfilUndelivered, so
+ * nothing reads the add as failed meanwhile.
+ */
+export function assetUpdateFulfilUndelivered(
+	store: SqliteStorage,
+	id: string,
+	htlcId: bigint
+): boolean {
+	return assetUpdateDeliveries(store, id).payments.some(
+		(p): boolean =>
+			p.kind === 'deliver' &&
+			p.delivery.kind === 'fulfilled' &&
+			p.delivery.htlcId === htlcId
+	);
+}
+
+/** A peer's HTLC of the latest acknowledged state, with its add's onion and host record (#2187 Step 3b, section 1). */
+export interface IAssetUpdateReceivedHtlc {
+	id: bigint;
+	amountMsat: bigint;
+	paymentHash: Buffer;
+	cltvExpiry: number;
+	allocations: { assetId: string; units: bigint }[];
+	/** Absent for a version 1 add. */
+	onion?: Buffer;
+	hostRecord?: Buffer;
+}
+/**
+ * The profile twin of the manager's finalReceivedHtlc (#2187 Step 3b,
+ * section 1): the latest acknowledged state's peer HTLC `htlcId`, with the
+ * onion and host record of the round that added it, read from that
+ * round's intent stage.
+ */
+export function assetUpdateReceivedHtlc(
+	store: SqliteStorage,
+	id: string,
+	htlcId: bigint
+): IAssetUpdateReceivedHtlc | undefined {
+	const htlc = assetSpliceUpdateHead(store, id).committed?.htlcs.find(
+		(h): boolean => h.offeredBy === 'peer' && h.id === String(htlcId)
+	);
+	if (!htlc) return undefined;
+	const isInitiator = store.loadFinalOpening(id)!.isInitiator;
+	const history = assetUpdateHistory(store, id);
+	let add: Extract<AssetUpdateChange, { kind: 'add' }> | undefined;
+	for (const height of history.states.keys()) {
+		const intent =
+			history.stages.get(height + '/intent') ??
+			history.stages.get(height + '/intent-v2');
+		const found =
+			intent &&
+			readAssetUpdateIntent(id, isInitiator, Buffer.from(intent, 'hex'))
+				.changes.filter(
+					(c): c is Extract<AssetUpdateChange, { kind: 'add' }> =>
+						c.kind === 'add'
+				)
+				.find(
+					(c): boolean => c.htlc.offeredBy === 'peer' && c.htlc.id === htlcId
+				);
+		if (found) add = found;
+	}
+	return {
+		id: htlcId,
+		amountMsat: BigInt(htlc.amountMsat),
+		paymentHash: Buffer.from(htlc.paymentHash, 'hex'),
+		cltvExpiry: htlc.cltvExpiry,
+		allocations: htlc.allocations.map(
+			(a): { assetId: string; units: bigint } => ({
+				assetId: a.assetId,
+				units: BigInt(a.units)
+			})
+		),
+		...(add?.onion && { onion: add.onion }),
+		...(add?.hostRecord && { hostRecord: add.hostRecord })
 	};
 }

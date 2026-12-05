@@ -11,6 +11,7 @@ import {
 } from './asset-splice-update-intent';
 import type { AssetUpdateChange } from './asset-splice-update-provider';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
+import type { HtlcDirection } from './types';
 import type {
 	AssetUpdateCloseCause,
 	assetUpdateOutbox
@@ -24,21 +25,54 @@ export type AssetUpdateOutboxChange = Exclude<
 >;
 /** The manager's answer to an admission (#2187 Step 3b, section 2). */
 export type AssetUpdateAdmission = { ok: true } | { ok: false; error: string };
-/** One delivery to the payment layer (#2187 Step 3b, section 5); 3b2 adds the rounds'. */
-export interface IAssetUpdateDelivery {
-	kind: 'never-offered';
+/**
+ * One delivery to the payment layer (#2187 Step 3b, sections 5 and 8): an
+ * add of this side never offered, or what a round committed for the peer,
+ * each as the manager's event of that kind.
+ */
+export type IAssetUpdateDelivery =
+	| { kind: 'never-offered'; htlcId: bigint }
+	| {
+			kind: 'forwarded';
+			htlcId: bigint;
+			amountMsat: bigint;
+			paymentHash: Buffer;
+	  }
+	| { kind: 'fulfilled'; htlcId: bigint; preimage: Buffer }
+	| { kind: 'failed'; htlcId: bigint; reason: Buffer }
+	| {
+			kind: 'malformed';
+			htlcId: bigint;
+			sha256OfOnion: Buffer;
+			failureCode: number;
+	  };
+/**
+ * One removal of an asset HTLC for the host (#2187 Step 3b, section 8):
+ * the overlay's outcome, its amount the sum of the HTLC's units.
+ */
+export interface IAssetUpdateOutcome {
 	htlcId: bigint;
+	direction: HtlcDirection;
+	paymentHash: Buffer;
+	auxiliaryAmount: bigint;
+	outcome: 'fulfilled' | 'failed';
 }
 /**
  * The manager's side of the outbox (#2187 Step 3b, section 4 with v1.1
  * NIT-2 and SHOULD-6): its predicate for a channel of the profile, its block
- * height, its own HTLC bound and the payment layer's consumer.
+ * height, its own HTLC bound, the payment layer's consumer and the host's.
  */
 export interface IAssetUpdatePaymentsPort {
 	enabled(id: string): boolean;
 	tip(): number;
 	maxHtlcs(): number;
 	deliver(id: string, d: IAssetUpdateDelivery): void;
+	/**
+	 * The host's consumer of outcomes (#2187 Step 3b, section 8), read at
+	 * each pass: none for a host without onHtlcResolved, which is owed none
+	 * (v1.1 NIT-6).
+	 */
+	outcome?(id: string, o: IAssetUpdateOutcome): void;
 }
 /** The outbox's own texts (#2187 Step 3b, section 12). */
 export const ASSET_UPDATE_OUTBOX_TEXTS = {
@@ -51,9 +85,17 @@ export const ASSET_UPDATE_OUTBOX_TEXTS = {
 	/** The ledger's window text, which closes nothing (v1.1 SHOULD-2). */
 	window: 'A pending asset HTLC needs a timely chain exit',
 	pair: 'Asset HTLC adds need the payments pair with the peer',
-	twice: 'Multiple resolutions for one HTLC'
+	twice: 'Multiple resolutions for one HTLC',
+	delivery: 'Asset update delivery failed: ',
+	outcome: 'Asset HTLC outcome not taken by the host: '
 } as const;
 const TEXTS = ASSET_UPDATE_OUTBOX_TEXTS;
+/**
+ * A peer's version 1 add's fail-back (#2187 Step 3b, section 8):
+ * temporary_channel_failure with an empty channel_update, bare, since an
+ * add with no onion gives no shared secret to wrap it under.
+ */
+export const ASSET_UPDATE_FAIL_BACK = Buffer.from('10070000', 'hex');
 /** The onion of a version 2 add (#2187 Step 3a, 3.2). */
 const ONION_BYTES = 1366;
 /** The largest host record of a version 2 add (#2187 Step 3a, 3.2). */
@@ -76,6 +118,8 @@ export interface IAssetUpdateAdmissionContext {
 	held: boolean;
 	tip: number;
 	maxHtlcs: number;
+	/** The host's outcomes not yet taken, read only for an add (section 8). */
+	outcomes(): number;
 }
 
 const isAdd = (
@@ -99,9 +143,10 @@ function sameResolution(a: AssetUpdateChange, b: AssetUpdateChange): boolean {
 }
 
 /**
- * Admission's checks 1 to 8 (#2187 Step 3b, section 2 with v1.1 NIT-1), in
- * order: the first failure answers with its text. 'known' is a resolution
- * this side already holds (check 8), answered ok with nothing written.
+ * Admission's checks 1 to 8 (#2187 Step 3b, section 2 with v1.1 NIT-1), and
+ * section 8's bound after check 7, in order: the first failure answers
+ * with its text. 'known' is a resolution this side already holds (check
+ * 8), answered ok with nothing written.
  */
 export function assetUpdateAdmissionRefusal(
 	store: SqliteStorage,
@@ -160,6 +205,11 @@ export function assetUpdateAdmissionRefusal(
 		).length + outbox.adds.length;
 	if (own >= ctx.maxHtlcs)
 		return `This node has ${own} asset HTLCs of its own open on the channel and offers no more than ${ctx.maxHtlcs} at once: the payment can be sent once one of them has ended`;
+	// The host's outcomes not taken bound the node's adds, as the overlay's
+	// (#2187 Step 3b, section 8).
+	const outcomes = ctx.outcomes();
+	if (outcomes > Channel.AUXILIARY_MAX_UNDELIVERED_OUTCOMES)
+		return `The channel holds ${outcomes} outcomes of asset HTLCs that its host has not taken (onHtlcResolved), and offers no further asset HTLC until it has`;
 	return undefined;
 }
 

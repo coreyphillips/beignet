@@ -17,7 +17,9 @@ import type {
 import {
 	ASSET_UPDATE_OUTBOX_TEXTS,
 	type AssetUpdateOutboxChange,
-	type IAssetUpdateDelivery
+	type IAssetUpdateDelivery,
+	type IAssetUpdateOutcome,
+	type IAssetUpdatePaymentsPort
 } from './asset-splice-update-outbox';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
@@ -1544,6 +1546,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					(id): string | undefined => this.conversionRefusal(id, true)
 				);
 				if (hasAssetUpdateHost(host)) {
+					// The host's outcomes, while it has the callback (#2187 Step 3b,
+					// section 8).
+					const outcomes = (): IAssetUpdatePaymentsPort['outcome'] =>
+						this.config.auxiliaryChannels?.onHtlcResolved
+							? (id, o): void => this.assetOutcome(Buffer.from(id, 'hex'), o)
+							: undefined;
 					this.assetUpdates = new AssetSpliceUpdateTransport(
 						config.finalOpening,
 						host,
@@ -1603,7 +1611,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							maxHtlcs: (): number =>
 								auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs),
 							deliver: (id, d): void =>
-								this.deliverAssetUpdate(Buffer.from(id, 'hex'), d)
+								this.deliverAssetUpdate(Buffer.from(id, 'hex'), d),
+							// Read at each pass: a host without onHtlcResolved
+							// takes no outcome and is owed none (#2187 Step 3b,
+							// section 8 with v1.1 NIT-6).
+							get outcome(): IAssetUpdatePaymentsPort['outcome'] {
+								return outcomes();
+							}
 						}
 					);
 				}
@@ -2749,21 +2763,80 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * A delivery of the outbox to the payment layer (#2187 Step 3b, section
-	 * 5 and v1.1 SHOULD-1): an add of this node that ended before it was
-	 * offered. 3b2 adds the rounds' deliveries.
+	 * A delivery of the outbox to the payment layer (#2187 Step 3b, sections
+	 * 5 and 8 with v1.1 SHOULD-1): an add of this node that ended before it
+	 * was offered, or what an irrevocable round committed for the peer, each
+	 * as the final branch's event of that kind (deliverFinalUpdate).
 	 */
 	private deliverAssetUpdate(
 		channelId: Buffer,
 		delivery: IAssetUpdateDelivery
 	): void {
-		this.emit('htlc:never-offered', channelId, delivery.htlcId);
+		switch (delivery.kind) {
+			case 'never-offered':
+				this.emit('htlc:never-offered', channelId, delivery.htlcId);
+				return;
+			case 'forwarded':
+				this.emit(
+					'htlc:forwarded',
+					channelId,
+					delivery.htlcId,
+					delivery.amountMsat,
+					delivery.paymentHash
+				);
+				return;
+			case 'fulfilled':
+				// The preimage before the event, as the final branch.
+				this.recordPreimage(sha256(delivery.preimage), delivery.preimage);
+				this.emit(
+					'htlc:fulfilled',
+					channelId,
+					delivery.htlcId,
+					delivery.preimage,
+					true
+				);
+				return;
+			case 'failed':
+				this.emit(
+					'htlc:failed',
+					channelId,
+					delivery.htlcId,
+					delivery.reason,
+					undefined
+				);
+				return;
+			case 'malformed':
+				this.emit(
+					'htlc:failed',
+					channelId,
+					delivery.htlcId,
+					delivery.sha256OfOnion,
+					delivery.failureCode
+				);
+		}
 	}
 
 	/**
-	 * Run each asset channel's never-offered closes and deliveries of the
-	 * private splice profile at start, before any peer connects (#2187 Step
-	 * 3b, v1.1 SHOULD-1). The node calls it once its links are loaded.
+	 * Tell the host one removal of an asset HTLC on a channel of the private
+	 * splice profile (#2187 Step 3b, section 8). Only a host that declares
+	 * the payments version is called, and only with the switch on (the
+	 * port's predicate). Its context has no `state` until Step 4 makes it
+	 * optional and adds the allocations: hence the one cast.
+	 */
+	private assetOutcome(channelId: Buffer, outcome: IAssetUpdateOutcome): void {
+		const callback = this.config.auxiliaryChannels?.onHtlcResolved;
+		callback?.({
+			...outcome,
+			channelId,
+			peerPubkey: this.getPeerForChannel(channelId)
+		} as unknown as Parameters<NonNullable<typeof callback>>[0]);
+	}
+
+	/**
+	 * Run each asset channel's deliveries of the private splice profile at
+	 * start, before any peer connects: its rounds' (#2187 Step 3b, section
+	 * 8), then its never-offered closes and theirs (v1.1 SHOULD-1). The node
+	 * calls it once its links are loaded.
 	 */
 	deliverAssetSpliceUpdates(): void {
 		const storage = this.config.finalOpening?.storage;

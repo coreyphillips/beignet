@@ -47,6 +47,7 @@ import type {
 	AssetUpdateChange
 } from './asset-splice-update-provider';
 import {
+	ASSET_UPDATE_FAIL_BACK,
 	ASSET_UPDATE_OUTBOX_TEXTS,
 	assetUpdateAdmissionLedger,
 	assetUpdateAdmissionRefusal,
@@ -57,11 +58,14 @@ import {
 	type IAssetUpdatePaymentsPort
 } from './asset-splice-update-outbox';
 import {
+	assetUpdateDeliveries,
 	assetUpdateOutbox,
 	type AssetUpdateCloseCause,
 	type IAssetUpdateClosedRecord,
 	type IAssetUpdateDeliveredRecord,
-	type IAssetUpdateOutboxRecord
+	type IAssetUpdateDeliveryStartRecord,
+	type IAssetUpdateOutboxRecord,
+	type IAssetUpdateRoundDeliveredRecord
 } from '../storage/asset-update-outbox';
 
 type Phase = 'layout' | 'layout_ack' | 'authorization' | 'exit' | 'final';
@@ -253,6 +257,14 @@ export class AssetSpliceUpdateTransport {
 	>();
 	/** Never-offered passes running, against reentry (section 5). */
 	private delivering = new Set<string>();
+	/** Round passes running, against reentry (#2187 Step 3b, section 8). */
+	private passes = new Set<string>();
+	/** Channels whose last round pass left a delivery or an outcome unacked: each block tries again (section 8). */
+	private unacked = new Set<string>();
+	/** The refusal last reported for each fail-back, by channel, height and index (section 8 with v1.1 SHOULD-4 (b)). */
+	private failBacks = new Map<string, string>();
+	/** The height of a round that ended while its pass failed, by channel: the next pass's start when none is written (v1.1 MUST-7). */
+	private ended = new Map<string, bigint>();
 	/** The last pump report of each channel, with its height (v1.1 NIT-8). */
 	private reported = new Map<string, string>();
 	constructor(
@@ -886,6 +898,10 @@ export class AssetSpliceUpdateTransport {
 					throw error;
 				}
 				s.completed = true;
+				// Irrevocable here: its deliveries first, from this round's
+				// height when the channel has no start (#2187 Step 3b, section
+				// 8 with v1.1 MUST-7).
+				this.deliverRounds(s.id, BigInt(s.entry.height));
 				await this.afterSettlement(s.id);
 				this.roundEnded(s.id, s.peer, BigInt(s.entry.height));
 			}
@@ -1364,6 +1380,9 @@ export class AssetSpliceUpdateTransport {
 		if (p?.peer !== peer) return;
 		const current = this.connectionCurrent(id, peer);
 		void this.run(id, async () => {
+			// What irrevocable rounds owe goes first, whatever the connection
+			// (#2187 Step 3b, section 8).
+			this.deliverRounds(id);
 			if (!current()) return;
 			const head = this.head(id),
 				height = head.inProgress?.stateNumber ?? head.nextNumber,
@@ -1467,8 +1486,15 @@ export class AssetSpliceUpdateTransport {
 		}
 		// The outbox's closes run whatever the connection, and its rounds
 		// form when they can (#2187 Step 3b, section 4 with v1.1 MUST-1).
+		// A round delivery or an outcome left unacked goes again: the host's
+		// retries (section 8).
 		for (const id of this.outboxed) {
 			try {
+				if (this.unacked.has(id))
+					void this.run(
+						id,
+						async (): Promise<void> => this.deliverRounds(id)
+					).catch((e): void => this.failed(id, e));
 				this.queuePump(id);
 			} catch (error) {
 				this.failed(id, error);
@@ -1504,7 +1530,9 @@ export class AssetSpliceUpdateTransport {
 					refusal: this.refusal(id),
 					held: this.held(id),
 					tip: port.tip(),
-					maxHtlcs: port.maxHtlcs()
+					maxHtlcs: port.maxHtlcs(),
+					outcomes: (): number =>
+						assetUpdateDeliveries(store, id, outbox).outcomes.length
 				}
 			);
 			if (refused === 'known') return { ok: true };
@@ -1549,14 +1577,16 @@ export class AssetSpliceUpdateTransport {
 		return { ok: true };
 	}
 	/**
-	 * The start pass of a channel of the profile (#2187 Step 3b, v1.1
-	 * SHOULD-1): the pump's closes and their deliveries, in the channel's
-	 * queue, whatever the connection. The channel then runs at each block.
+	 * The start pass of a channel of the profile (#2187 Step 3b, section 8
+	 * and v1.1 SHOULD-1): the rounds' deliveries, then the pump's closes and
+	 * their deliveries, in the channel's queue, whatever the connection. The
+	 * channel then runs at each block.
 	 */
 	deliver(id: string): void {
 		if (!this.payments?.enabled(id)) return;
 		this.outboxed.add(id);
 		void this.run(id, async (): Promise<void> => {
+			this.deliverRounds(id);
 			this.closes(id);
 		}).catch((e): void => this.failed(id, e));
 	}
@@ -1676,7 +1706,7 @@ export class AssetSpliceUpdateTransport {
 	private closes(id: string): boolean {
 		const store = this.runtime.storage;
 		const outbox = assetUpdateOutbox(store, id);
-		if (!outbox.outbox && !outbox.undelivered.length) {
+		if (!outbox.outbox && !outbox.undelivered.length && !this.unacked.has(id)) {
 			this.outboxed.delete(id);
 			return true;
 		}
@@ -1855,6 +1885,145 @@ export class AssetSpliceUpdateTransport {
 		} finally {
 			this.delivering.delete(id);
 		}
+	}
+	/**
+	 * The rounds' deliveries (#2187 Step 3b, section 8), in the channel's
+	 * queue: at a round's end, at the start pass, at each reestablish and at
+	 * each block while something is left. Never throws: the node's start and
+	 * each round's end call it, so a fault is reported and the channel's
+	 * next block tries again.
+	 */
+	private deliverRounds(id: string, roundEnd?: bigint): void {
+		const port = this.payments;
+		if (!port || this.passes.has(id)) return;
+		this.passes.add(id);
+		// A round this process completed is this build's even when its own
+		// pass failed before the start was written (v1.1 MUST-7).
+		const end = this.ended.get(id) ?? roundEnd;
+		try {
+			const left = port.enabled(id) && this.roundDeliveries(id, port, end);
+			this.ended.delete(id);
+			if (!left) {
+				this.unacked.delete(id);
+				return;
+			}
+		} catch (error) {
+			if (end !== undefined) this.ended.set(id, end);
+			this.report(id, String(error));
+		} finally {
+			this.passes.delete(id);
+		}
+		this.unacked.add(id);
+		this.outboxed.add(id);
+	}
+	/**
+	 * One round pass (#2187 Step 3b, section 8 with v1.1 MUST-7, SHOULD-4,
+	 * SHOULD-7 and NIT-6), from one read of the two streams. True when a
+	 * delivery or an outcome is left unacked.
+	 */
+	private roundDeliveries(
+		id: string,
+		port: IAssetUpdatePaymentsPort,
+		roundEnd?: bigint
+	): boolean {
+		const store = this.runtime.storage;
+		const append = (
+			e: IAssetUpdateDeliveryStartRecord | IAssetUpdateRoundDeliveredRecord
+		): void => {
+			// Each write reads the head just before it: a consumer may have
+			// written meanwhile (v1.1 SHOULD-4 (a)).
+			store.appendAssetSpliceEvent(id, store.readAssetSpliceJournal(id), e);
+		};
+		let owed = assetUpdateDeliveries(store, id);
+		// 1. The starts. Rounds below are never delivered; at a round's end it
+		// is that round's height, since every round a running process
+		// completes is this build's (v1.1 MUST-7). The host's stream starts
+		// only with a host that takes outcomes (v1.1 NIT-6).
+		const height = String(roundEnd ?? owed.outbox.head.nextNumber);
+		const pay = owed.start === undefined;
+		const tell = !!port.outcome && owed.outcomeStart === undefined;
+		if (pay) append({ kind: 'asset-update-delivery-start', height });
+		if (tell)
+			append({
+				kind: 'asset-update-delivery-start',
+				height,
+				stream: 'outcomes'
+			});
+		if (pay || tell) owed = assetUpdateDeliveries(store, id);
+		const ack = (h: bigint, index: number, stream?: 'outcomes'): void =>
+			append({
+				kind: 'asset-update-delivered',
+				height: String(h),
+				index,
+				...(stream && { stream })
+			});
+		let left = false;
+		// 2. The payment stream, in order: a consumer's throw stops this
+		// stream only, and it is delivered again at the next pass.
+		for (const p of owed.payments) {
+			if (p.kind === 'deliver')
+				try {
+					port.deliver(id, p.delivery);
+				} catch (error) {
+					this.report(
+						id,
+						String(Error(ASSET_UPDATE_OUTBOX_TEXTS.delivery + errorText(error)))
+					);
+					left = true;
+					break;
+				}
+			else if (p.kind === 'fail-back' && !this.failedBack(id, p)) {
+				left = true;
+				continue;
+			}
+			ack(p.height, p.index);
+		}
+		// The host stream: a throw is reported once a pass and the pass goes
+		// on, so a host never holds the payment layer back. A host that no
+		// longer takes outcomes has each acked at once.
+		let refused = false;
+		for (const o of owed.outcomes) {
+			try {
+				port.outcome?.(id, o.outcome);
+			} catch (error) {
+				if (!refused)
+					this.report(
+						id,
+						String(Error(ASSET_UPDATE_OUTBOX_TEXTS.outcome + errorText(error)))
+					);
+				refused = left = true;
+				continue;
+			}
+			ack(o.height, o.index, 'outcomes');
+		}
+		return left;
+	}
+	/**
+	 * A peer's version 1 add, failed back through admit (#2187 Step 3b,
+	 * section 8 with v1.1 SHOULD-4 (b) and MUST-6): done once admit answers
+	 * ok (written, or already resolved) or T4 (the chain resolves it). Any
+	 * other refusal is reported once and tried again at the next pass.
+	 */
+	private failedBack(
+		id: string,
+		p: { height: bigint; index: number; htlcId: bigint }
+	): boolean {
+		const r = this.admit(id, {
+			kind: 'fail',
+			offeredBy: 'peer',
+			id: p.htlcId,
+			reason: ASSET_UPDATE_FAIL_BACK
+		});
+		const key = id + '/' + p.height + '/' + p.index;
+		if (r.ok || r.error === ASSET_UPDATE_OUTBOX_TEXTS.exit) {
+			this.failBacks.delete(key);
+			return true;
+		}
+		if (this.failBacks.get(key) !== r.error) {
+			this.failBacks.set(key, r.error);
+			this.report(id, String(Error(r.error)));
+		}
+		return false;
 	}
 	/**
 	 * Whether a session's version 2 intent carries a local add that a close
