@@ -78,6 +78,10 @@ describe('Routed asset payments: the pump (#2187 Step 3b1, section 15, B1 to B5)
 				[fail(1n), undefined]
 			] as const)
 				expect(w.admit(0, change, id)).to.deep.equal({ ok: true });
+			// The admissions' pump steps run while the funding is unverified,
+			// so the block is what forms the round.
+			await w.drain();
+			expect(w.records(0, 'asset-update-peer', 4)).to.deep.equal([]);
 			w.heights[0] = 600900;
 			w.block(0);
 			await w.drain();
