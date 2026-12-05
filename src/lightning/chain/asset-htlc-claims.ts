@@ -72,8 +72,12 @@ export function assetHtlcClaims(
 				? inFlightAssetUpdates(history).get(state)
 				: undefined);
 	if (!ledger) throw Error('Missing signed asset HTLC state');
+	// A version 2 round's intent is staged as `intent-v2` (#2187 Step 3a, 3.5).
 	const disclosures = [...history.stages]
-		.filter(([stage]) => stage.endsWith('/intent'))
+		.filter(
+			([stage]): boolean =>
+				stage.endsWith('/intent') || stage.endsWith('/intent-v2')
+		)
 		.flatMap(([, bytes]) =>
 			decodeAssetUpdateIntent(
 				id,

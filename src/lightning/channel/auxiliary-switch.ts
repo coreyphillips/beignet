@@ -59,3 +59,12 @@ export const auxiliaryPartsReceived = { enabled: true };
  * else may, and the package does not export it.
  */
 export const auxiliaryPartsSent = { enabled: true };
+
+/**
+ * Whether this build carries routed asset payments over asset channels of
+ * the private splice profile (issue #2187). Off until Step 6, when an HTLC
+ * of such a channel is defended on the chain. While off no init carries bit
+ * 465, so every update round is version 1. Tests turn it on to reach
+ * version 2 rounds; nothing else may, and the package does not export it.
+ */
+export const assetSplicePayments = { enabled: false };

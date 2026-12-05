@@ -20,6 +20,15 @@ import type {
 	IAssetUpdateHtlc
 } from './asset-splice-update-provider';
 import type { AssetSpliceConstructionEvent } from './asset-splice-construction';
+import type { AssetUpdateIntentVersion } from './asset-splice-update-intent';
+
+/**
+ * A round that waits on the funding, not on its changes (#2187 Step 3a,
+ * 3.4): a splice being built, funding not settled or under reconciliation,
+ * an unreleased candidate. With the payments pair a receiver keeps such a
+ * layout until the cause clears (5.2).
+ */
+export class AssetUpdateFundingBusy extends Error {}
 
 export function saveUpdateHtlc(h: IAssetUpdateHtlc): IAssetUpdateSavedHtlc {
 	return {
@@ -95,7 +104,9 @@ export function assetUpdateSources(
 		);
 	const info = store.loadAssetSpliceFundingInfo(id);
 	if (info.reconciliation || info.awaitingImport)
-		throw new Error('Asset funding membership is under reconciliation');
+		throw new AssetUpdateFundingBusy(
+			'Asset funding membership is under reconciliation'
+		);
 	const source = (b: IAssetSpliceExitBranch): UpdateSource => ({
 		minimumDepth: b.minimumDepth,
 		funding: { ...b.funding },
@@ -138,7 +149,9 @@ export function assetUpdateSources(
 					candidate.finalDigest
 				)
 			)
-				throw new Error('Incomplete funding exchange freezes asset updates');
+				throw new AssetUpdateFundingBusy(
+					'Incomplete funding exchange freezes asset updates'
+				);
 			return source(candidate.candidate);
 		})
 	].sort((a, b) =>
@@ -174,7 +187,8 @@ export function applyAssetChanges(
 	candidate: IFinalOpeningCandidate,
 	terms: IFinalOpeningTerms,
 	limits: IFinalUpdateLimits,
-	block: number
+	block: number,
+	version: AssetUpdateIntentVersion = 1
 ) {
 	if (
 		!changes.length ||
@@ -256,7 +270,14 @@ export function applyAssetChanges(
 				String(h.amountMsat),
 				h.paymentHash.toString('hex'),
 				h.cltvExpiry,
-				h.allocations.map((a) => [a.assetId, String(a.units)]).sort()
+				h.allocations.map((a) => [a.assetId, String(a.units)]).sort(),
+				// A version 2 add binds its onion and host record by their
+				// hashes (#2187 Step 3a, 3.3).
+				...(version === 2
+					? [change.onion, change.hostRecord].map((b): string =>
+							sha256(b ?? Buffer.alloc(0)).toString('hex')
+					  )
+					: [])
 			]);
 		} else {
 			if (index < 0 || !prior.delete(dir + '/' + id))
@@ -268,20 +289,38 @@ export function applyAssetChanges(
 					? !Buffer.isBuffer(change.preimage) ||
 					  change.preimage.length !== 32 ||
 					  !sha256(change.preimage).equals(h.paymentHash)
+					: change.kind === 'malformed'
+					? // An onion hash and a BADONION code (#2187 Step 3a, 3.3).
+					  !Buffer.isBuffer(change.sha256OfOnion) ||
+					  change.sha256OfOnion.length !== 32 ||
+					  !Number.isSafeInteger(change.failureCode) ||
+					  change.failureCode < 0x8000 ||
+					  change.failureCode > 0xffff
 					: change.kind !== 'fail' ||
 					  !Buffer.isBuffer(change.reason) ||
 					  !change.reason.length ||
 					  change.reason.length > 65533
 			)
 				throw new Error('Invalid asset HTLC resolution');
-			signedChanges.push([
-				change.kind,
-				participant(dir),
-				String(id),
-				(change.kind === 'fulfill' ? change.preimage : change.reason).toString(
-					'hex'
-				)
-			]);
+			signedChanges.push(
+				change.kind === 'malformed'
+					? [
+							'malformed',
+							participant(dir),
+							String(id),
+							change.sha256OfOnion.toString('hex'),
+							change.failureCode
+					  ]
+					: [
+							change.kind,
+							participant(dir),
+							String(id),
+							(change.kind === 'fulfill'
+								? change.preimage
+								: change.reason
+							).toString('hex')
+					  ]
+			);
 		}
 		for (const s of sources) {
 			const local =

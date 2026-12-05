@@ -3,7 +3,11 @@ import {
 	canonicalSpliceFunding,
 	canonicalSpliceHolder
 } from './asset-splice-recovery';
-import { decodeAssetUpdateIntent } from '../channel/asset-splice-update-intent';
+import {
+	readAssetUpdateIntent,
+	type AssetUpdateIntentVersion
+} from '../channel/asset-splice-update-intent';
+import type { AssetUpdateChange } from '../channel/asset-splice-update-provider';
 import type { SqliteStorage } from './sqlite-storage';
 import type {
 	IFinalAssetSeed,
@@ -58,6 +62,8 @@ export type AssetUpdateEvent =
 			digest: string;
 			stage:
 				| 'intent'
+				// A version 2 round's intent (#2187 Step 3a, 3.5).
+				| 'intent-v2'
 				| 'offer'
 				| 'peer-offer'
 				| 'local-shares'
@@ -275,6 +281,81 @@ export function inFlightAssetUpdates(
 	return pending;
 }
 
+/** A remembered round intent, kept before its layout leaves or is answered. */
+export interface IAssetUpdatePeerRecord {
+	kind: 'asset-update-peer';
+	height: string;
+	attempt: string;
+	origin: boolean;
+	bytes: string;
+}
+/**
+ * The records that end an attempt without a round (#2187 Step 3a, section
+ * 7): the peer's `layout_refused`, and the opener's drop of a version 2
+ * intent when the payments pair is not negotiated.
+ */
+export type AssetUpdateEndRecord =
+	| {
+			kind: 'asset-update-refused';
+			height: string;
+			attempt: string;
+			reason: string;
+	  }
+	| { kind: 'asset-update-dropped'; height: string; attempt: string };
+
+/**
+ * The last `asset-update-peer` record at a height, or none when an
+ * `asset-update-refused` or `asset-update-dropped` of that height and
+ * attempt follows it (#2187 Step 3a, 3.6 with v1.1 NIT-1), decoded in the
+ * store's orientation.
+ */
+export function rememberedAssetUpdate(
+	store: SqliteStorage,
+	id: string,
+	height: bigint
+):
+	| {
+			entry: IAssetUpdatePeerRecord;
+			version: AssetUpdateIntentVersion;
+			changes: AssetUpdateChange[];
+	  }
+	| undefined {
+	const at = String(height);
+	const records = store
+		.readAssetSpliceJournal<IAssetUpdatePeerRecord | AssetUpdateEndRecord>(id)
+		.records.filter(
+			(r): boolean =>
+				(r.kind === 'asset-update-peer' ||
+					r.kind === 'asset-update-refused' ||
+					r.kind === 'asset-update-dropped') &&
+				r.height === at
+		);
+	let last = -1;
+	for (const [i, r] of records.entries())
+		if (r.kind === 'asset-update-peer') last = i;
+	if (last < 0) return undefined;
+	const entry = records[last] as IAssetUpdatePeerRecord;
+	if (
+		records
+			.slice(last + 1)
+			.some(
+				(r): boolean =>
+					r.kind !== 'asset-update-peer' && r.attempt === entry.attempt
+			)
+	)
+		return undefined;
+	const opening = store.loadFinalOpening(id);
+	if (!opening) throw new Error('Missing original asset update wallet');
+	return {
+		entry,
+		...readAssetUpdateIntent(
+			id,
+			opening.isInitiator,
+			Buffer.from(entry.bytes, 'hex')
+		)
+	};
+}
+
 export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 	const opening = store.loadFinalOpening(id);
 	if (!opening || !store.canSpliceDualFundedAssets)
@@ -289,20 +370,30 @@ export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 				history.stages.has(last + '/peer-revoke')));
 	const current = acknowledged ? newest : history.states.get(last - 1n);
 	const nextNumber = current ? BigInt(current.height) + 1n : 1n;
-	const intent = history.stages.get(nextNumber + '/intent');
+	const intent =
+		history.stages.get(nextNumber + '/intent') ??
+		history.stages.get(nextNumber + '/intent-v2');
+	// A version 2 round's receiver stages only once the origin's offer
+	// arrives (#2187 Step 3a, 4.4), so until then the peer's standing
+	// version 2 record is the round in progress (4.5).
+	const standing = intent
+		? undefined
+		: rememberedAssetUpdate(store, id, nextNumber);
+	const changes = intent
+		? readAssetUpdateIntent(id, opening.isInitiator, Buffer.from(intent, 'hex'))
+				.changes
+		: standing && !standing.entry.origin && standing.version === 2
+		? standing.changes
+		: undefined;
 	return {
 		nextNumber,
 		nextLocalId: BigInt(current?.nextLocalId ?? 0),
 		nextPeerId: BigInt(current?.nextPeerId ?? 0),
 		committed: current,
-		...(intent && {
+		...(changes && {
 			inProgress: {
 				stateNumber: nextNumber,
-				changes: decodeAssetUpdateIntent(
-					id,
-					opening.isInitiator,
-					Buffer.from(intent, 'hex')
-				)
+				changes
 			}
 		})
 	};

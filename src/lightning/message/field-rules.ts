@@ -62,6 +62,24 @@ export function assertBolt1String(
 	}
 }
 
+/**
+ * A received reason under the BOLT 1 reader rule, or its bytes escaped when
+ * the rule refuses them: printable ASCII as is, every other byte as `\xNN`.
+ * The conversion's reply reads its reason so (#2151), and an asset update's
+ * `layout_refused` too (#2187 Step 3a, v1.1 SHOULD-3).
+ */
+export function declineReason(bytes: Buffer): string {
+	try {
+		return decodeBolt1String(bytes, 'reason');
+	} catch {
+		return Array.from(bytes, (b): string =>
+			b >= 0x20 && b < 0x7f && b !== 0x5c
+				? String.fromCharCode(b)
+				: '\\x' + b.toString(16).padStart(2, '0')
+		).join('');
+	}
+}
+
 /** {@link assertBolt1String}, then the UTF-8 bytes. */
 export function encodeBolt1String(
 	value: string,

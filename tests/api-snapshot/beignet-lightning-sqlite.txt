@@ -22,9 +22,10 @@ method AssetSpliceSignatureRound.transaction(): bitcoinjs-lib#Transaction | unde
 method AssetSpliceSignatureRound.txComplete(): Buffer
 method AssetSpliceSignatureRound.verifyExitShares(host: IAssetSpliceSigningHost, ctx: beignet/lightning#channel.IAssetSpliceContext, shares: beignet/lightning#channel.AssetOpenPair<Buffer>, htlcShares?: beignet/lightning#channel.AssetOpenPair<Buffer>): Promise<VerifiedSpliceExitLeaves>
 unexported class AssetSpliceUpdateBatch
-constructor AssetSpliceUpdateBatch(store: SqliteStorage, authority: FinalOpeningAuthority, id: string, root: bip32#BIP32Interface, height: bigint, changes: readonly beignet/lightning#channel.AssetUpdateChange[], currentHeight: () => number | undefined)
+constructor AssetSpliceUpdateBatch(store: SqliteStorage, authority: FinalOpeningAuthority, id: string, root: bip32#BIP32Interface, height: bigint, changes: readonly beignet/lightning#channel.AssetUpdateChange[], currentHeight: () => number | undefined, version?: 1 | 2)
 method AssetSpliceUpdateBatch.acceptCommitments(host: beignet/lightning#channel.IAssetSpliceUpdateHost, supplied: readonly Buffer[]): Promise<void>
 method AssetSpliceUpdateBatch.acceptOffer(raw: Buffer): void
+method AssetSpliceUpdateBatch.check(host: Pick<beignet/lightning#channel.IAuxiliaryDualFunding, 'assetSplicePaymentsVersion' | 'checkAssetUpdate'>): void
 method AssetSpliceUpdateBatch.commitments(): Buffer[]
 get AssetSpliceUpdateBatch.fundingCount(): number
 method AssetSpliceUpdateBatch.offer(): Buffer
@@ -677,7 +678,7 @@ method SqliteStorage.assetOpeningPayout(id: string, parent: string, raw?: Buffer
 method SqliteStorage.assetOpeningPayoutReceipt(id: string, parent: string, outputIndex: number): { transaction: Buffer; receipt: Buffer; } | null
 method SqliteStorage.assetSpliceReconnect(id: string, root: bip32#BIP32Interface, reportLock: boolean): beignet/lightning#message.IChannelReestablishMessage
 method SqliteStorage.assetSpliceSignatureRound(root: bip32#BIP32Interface, layout: IAssetSpliceLayout, verified: ReturnType<typeof verifyAssetSpliceCandidate>, localFundingKeyIndex: number): AssetSpliceSignatureRound
-method SqliteStorage.assetSpliceUpdateBatch(id: string, root: bip32#BIP32Interface, height: bigint, changes: readonly beignet/lightning#channel.AssetUpdateChange[], currentHeight: () => number | undefined): AssetSpliceUpdateBatch
+method SqliteStorage.assetSpliceUpdateBatch(id: string, root: bip32#BIP32Interface, height: bigint, changes: readonly beignet/lightning#channel.AssetUpdateChange[], currentHeight: () => number | undefined, version?: 1 | 2): AssetSpliceUpdateBatch
 method SqliteStorage.assetSpliceUpdateHead(id: string): { inProgress?: { stateNumber: bigint; changes: beignet/lightning#channel.AssetUpdateChange[]; } | undefined; nextNumber: bigint; nextLocalId: bigint; nextPeerId: bigint; committed: IAssetUpdateSecured | undefined; }
 method SqliteStorage.auxiliaryRevokedCommitmentsSize(channelId: string): { rows: number; bytes: number; }
 method SqliteStorage.backup(destPath: string): Promise<void>

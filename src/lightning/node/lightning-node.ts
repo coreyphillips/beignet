@@ -1,4 +1,7 @@
-import { completeAssetSpliceRecoveryHost } from '../channel/asset-splice-update-transport';
+import {
+	completeAssetSplicePaymentsHost,
+	completeAssetSpliceRecoveryHost
+} from '../channel/asset-splice-update-transport';
 import { completeAssetConversionHost } from '../channel/asset-conversion-transport';
 import type { AssetUpdateChange } from '../channel/asset-splice-update-provider';
 import {
@@ -132,6 +135,7 @@ import type {
 	IAuxiliaryForwardTerms
 } from '../channel/auxiliary-forward';
 import {
+	assetSplicePayments,
 	auxiliaryForwards,
 	auxiliaryPartsReceived,
 	auxiliaryPartsSent
@@ -1239,12 +1243,22 @@ class NodeFeatureFlags extends FeatureFlags {
 		private readonly assetOpening: boolean,
 		private readonly assetSplice: boolean,
 		private readonly assetRecovery: boolean,
-		private readonly assetConversion: boolean
+		private readonly assetConversion: boolean,
+		private readonly assetPayments: boolean
 	) {
 		super();
 	}
 
 	private masksFinalBit(bit: number): boolean {
+		// 465 needs the build switch, read live, and 461 (#2187 Step 3a, section 1).
+		if (bit === Feature.OPTION_ASSET_SPLICE_PAYMENTS) return true;
+		if (bit === Feature.OPTION_ASSET_SPLICE_PAYMENTS + 1)
+			return (
+				!this.assetPayments ||
+				!assetSplicePayments.enabled ||
+				this.masksFinalBit(Feature.OPTION_ASSET_SPLICE_RECOVERY + 1) ||
+				!this.configured.hasFeature(Feature.OPTION_ASSET_SPLICE_RECOVERY)
+			);
 		if (bit === Feature.OPTION_ASSET_CONVERSION) return true;
 		// 463 also stands for the plain final type, so it needs what that type needs.
 		if (bit === Feature.OPTION_ASSET_CONVERSION + 1)
@@ -1303,6 +1317,8 @@ class NodeFeatureFlags extends FeatureFlags {
 
 	private advertised(): FeatureFlags {
 		const masked = [
+			Feature.OPTION_ASSET_SPLICE_PAYMENTS,
+			Feature.OPTION_ASSET_SPLICE_PAYMENTS + 1,
 			Feature.OPTION_ASSET_CONVERSION,
 			Feature.OPTION_ASSET_CONVERSION + 1,
 			Feature.OPTION_ASSET_SPLICE_RECOVERY,
@@ -2409,6 +2425,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			!!finalDaemon?.storage.canConvertAssetChannels &&
 			recoveryHost &&
 			completeAssetConversionHost(config.auxiliaryChannels?.dualFunding);
+		// Bit 465 needs a host complete for payments (#2187 Step 3a, section 1).
+		const paymentsHost =
+			recoveryHost &&
+			completeAssetSplicePaymentsHost(config.auxiliaryChannels?.dualFunding) &&
+			typeof config.auxiliaryChannels?.valueIncomingHtlc === 'function';
 		const localFeatures = new NodeFeatureFlags(
 			config.localFeatures ?? LightningNode.defaultFeatures(),
 			Boolean(finalDaemon),
@@ -2417,7 +2438,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			!!finalDaemon?.storage.canSpliceDualFundedAssets &&
 				completeAssetSpliceHost(config.auxiliaryChannels?.dualFunding),
 			recoveryHost,
-			conversionHost
+			conversionHost,
+			paymentsHost
 		);
 		// Advertise anchor support whenever anchors are preferred (the default).
 		if (
@@ -2592,6 +2614,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			localFeatures.setOptional(Feature.OPTION_ASSET_SPLICE_RECOVERY);
 		if (conversionHost)
 			localFeatures.setOptional(Feature.OPTION_ASSET_CONVERSION);
+		if (paymentsHost)
+			localFeatures.setOptional(Feature.OPTION_ASSET_SPLICE_PAYMENTS);
 		this.localFeatures = localFeatures;
 
 		// An asset channel is not accepted by a node whose wallet refused the

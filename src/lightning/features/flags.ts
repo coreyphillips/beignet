@@ -87,9 +87,9 @@ export enum Feature {
 	 */
 	OPTION_WILL_FUND = 112,
 	// beignet's own experimental bits sit in the 440-445 block, on the
-	// 454/455 pair and in the 456-463 block of private regtest asset channel
-	// profiles and conversion (446-453 are reserved for the taproot asset
-	// channel work).
+	// 454/455 pair and in the 456-465 block of private regtest asset channel
+	// profiles, conversion and payments (446-453 are reserved for the taproot
+	// asset channel work).
 	// None may share a bit with another implementation or the bLIP-2 registry: a peer that
 	// reads our bit as its own feature sends messages we do not know, and we
 	// disconnect (560-563 collided with eclair's on-the-fly funding, #1886).
@@ -161,7 +161,13 @@ export enum Feature {
 	 * generation 6 peers it also stands for the plain final type and its
 	 * simple close.
 	 */
-	OPTION_ASSET_CONVERSION = 462
+	OPTION_ASSET_CONVERSION = 462,
+	/**
+	 * Private regtest routed asset payments (#2187), optional bit 465:
+	 * version 2 update rounds carry an onion and a host record. Requires bit
+	 * 461, and so 459 and 457, with quiescence and splicing.
+	 */
+	OPTION_ASSET_SPLICE_PAYMENTS = 464
 }
 
 /**

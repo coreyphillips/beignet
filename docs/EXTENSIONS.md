@@ -586,6 +586,10 @@ After the channel is funded and ready, export an encrypted local recovery frame 
 
 On the enrolled original device, stop the daemon and run `beignet restore asset-channel <channelId> <backupFile>` with the original wallet, signer and device journal present. The engine authenticates the saved opening and the splice journal prefix against that device. Its current journal supplies later funding and exit records. Restoring the extension's payout locators lets the host observe the confirmed exit and import its verified payouts while the peer is offline. Signing authority stays on the enrolled device.
 
+### Routed asset payments (in progress)
+
+With a build switch that is off in this release, generation 5 and 6 nodes whose dual-funding host declares `assetSplicePaymentsVersion` 1 and supplies `checkAssetUpdate` and `valueIncomingHtlc` advertise optional init bit 465 (pair 464/465, which needs 461). Between two such peers every update round is version 2: its adds carry the BOLT 4 onion and a host record of at most 1,024 bytes, a malformed fail is its own change, and `startAssetSpliceUpdate` takes fee changes only. `checkAssetUpdate` judges each round, synchronously, before either side records it, version 1 rounds included; a lasting refusal is answered with `layout_refused` (phase 9 of subtype 100) and frees the height on both sides. `AUXILIARY_CHANNELS_API.declared` names it `assetSplicePayments:v1`. No payment uses it yet.
+
 ## Plain and asset channels in one regtest wallet
 
 For a fresh regtest wallet, `beignet init --network regtest --asset-conversion` enrolls the original device in generation 6. The profiles the regtest wallets enroll are:

@@ -106,7 +106,12 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 	// assetConversion:v1 runs the agreement on the terms and on the layout,
 	// with no signing: every attempt stops at a fence before its layout is
 	// signed (#2151).
-	declared: Object.freeze(['assetConversion:v1'] as const)
+	// assetSplicePayments:v1 is the version 2 round of routed asset payments
+	// (#2187), behind a build switch until Step 6, when it moves to surfaces.
+	declared: Object.freeze([
+		'assetConversion:v1',
+		'assetSplicePayments:v1'
+	] as const)
 });
 
 /** A name in `AUXILIARY_CHANNELS_API.surfaces`. */

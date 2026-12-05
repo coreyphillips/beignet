@@ -417,8 +417,13 @@ export class AssetOpeningSession {
 				const f = decodeAssetOpenFrame(raw);
 				if (!f.attempt.equals(this.ctx.attempt))
 					throw new Error('Asset opening attempt mismatch');
-				// The conversion phases (#2151) belong to subtype 98 alone.
-				if (f.phase === 'conversion_terms' || f.phase === 'conversion_reply')
+				// The conversion phases (#2151) belong to subtype 98 alone, and
+				// a refused update layout (#2187 Step 3a, 5.1) to subtype 100.
+				if (
+					f.phase === 'conversion_terms' ||
+					f.phase === 'conversion_reply' ||
+					f.phase === 'layout_refused'
+				)
 					throw new Error('Unexpected asset opening phase');
 				if (f.phase === 'construction_checkpoint') {
 					if (!this.read('our/authorization'))

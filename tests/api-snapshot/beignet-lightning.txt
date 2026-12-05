@@ -1313,12 +1313,12 @@ function chain.signP2wpkhInput(tx: bitcoinjs-lib#Transaction, inputIndex: number
 function chain.signSweepInput(tx: bitcoinjs-lib#Transaction, inputIndex: number, witnessScript: Buffer, value: number, privateKey: Buffer, sighashType?: number): Buffer
 function chain.sweepVbytes(witness: readonly Buffer[], destinationScript: Buffer): number
 namespace channel
-const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1" ]; declared: readonly [ "assetConversion:v1" ]; }>
+const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1" ]; declared: readonly [ "assetConversion:v1", "assetSplicePayments:v1" ]; }>
 const channel.AUXILIARY_CHANNEL_DUST_LIMIT = 354n
 const channel.AUXILIARY_CLOSE_ASSET_OUTPUT_MINIMUM = 330n
 type channel.AssetOpenPair<T> = readonly [ initiator: T, acceptor: T ]
 type channel.AssetSpliceHost = IAssetSplicePlanner & IAssetSpliceSigningHost & IAssetSpliceConfirmationProvider
-type channel.AssetUpdateChange = { kind: 'add'; htlc: IAssetUpdateHtlc; } | { kind: 'fulfill'; offeredBy: Offerer; id: bigint; preimage: Buffer; } | { kind: 'fail'; offeredBy: Offerer; id: bigint; reason: Buffer; } | { kind: 'fee'; feeratePerKw: number; }
+type channel.AssetUpdateChange = { kind: 'add'; htlc: IAssetUpdateHtlc; onion?: Buffer; hostRecord?: Buffer; } | { kind: 'fulfill'; offeredBy: Offerer; id: bigint; preimage: Buffer; } | { kind: 'fail'; offeredBy: Offerer; id: bigint; reason: Buffer; } | { kind: 'malformed'; offeredBy: Offerer; id: bigint; sha256OfOnion: Buffer; failureCode: number; } | { kind: 'fee'; feeratePerKw: number; }
 class channel.AuxiliaryChannelUnsupportedError extends beignet#CodedError<'ASSET_CHANNEL_UNSUPPORTED'>
 constructor channel.AuxiliaryChannelUnsupportedError(channelId: string, operation: channel.AuxiliaryUnsupportedOperation)
 readonly property channel.AuxiliaryChannelUnsupportedError.channelId: string
@@ -2455,7 +2455,9 @@ interface channel.IAuxiliaryDualFunding extends Partial<channel.AssetSpliceHost>
 method channel.IAuxiliaryDualFunding.abandon(ctx: channel.IAssetOpenContext): Promise<void>
 method channel.IAuxiliaryDualFunding.abandonConversion?(ctx: channel.IAssetConversionContext, reason: string): void | Promise<void>
 property channel.IAuxiliaryDualFunding.assetConversionVersion?: 1
+property channel.IAuxiliaryDualFunding.assetSplicePaymentsVersion?: 1
 property channel.IAuxiliaryDualFunding.assetSpliceRecoveryVersion?: 1
+method channel.IAuxiliaryDualFunding.checkAssetUpdate?(round: channel.IAssetUpdateRound): void
 method channel.IAuxiliaryDualFunding.confirmConversionFunding?(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
 method channel.IAuxiliaryDualFunding.confirmFunding(candidate: IFinalOpeningCandidate, fundingProofs: Buffer): Promise<void>
 method channel.IAuxiliaryDualFunding.contribution(peer: string, isInitiator: boolean, openerSats: bigint): bigint | undefined
@@ -4308,6 +4310,7 @@ member features.Feature.OPTION_ASSET_CHILD_CUSTODY = 452
 member features.Feature.OPTION_ASSET_CONVERSION = 462
 member features.Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS = 450
 member features.Feature.OPTION_ASSET_SPLICE = 458
+member features.Feature.OPTION_ASSET_SPLICE_PAYMENTS = 464
 member features.Feature.OPTION_ASSET_SPLICE_RECOVERY = 460
 member features.Feature.OPTION_COMPOSITE_SPLICE_INPUTS = 454
 member features.Feature.OPTION_DUAL_FUNDED_ASSETS = 456
