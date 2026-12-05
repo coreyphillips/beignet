@@ -453,21 +453,25 @@ export function assetUpdateReceivedHtlc(
 	const isInitiator = store.loadFinalOpening(id)!.isInitiator;
 	const history = assetUpdateHistory(store, id);
 	let add: Extract<AssetUpdateChange, { kind: 'add' }> | undefined;
-	for (const height of history.states.keys()) {
+	// Newest height first, stopping at the add, as the view's record walk
+	// does: a peer id is added once per era (#2187 Step 4b, section 1).
+	const heights = [...history.states.keys()].sort((a, b): number =>
+		a > b ? -1 : a < b ? 1 : 0
+	);
+	for (const height of heights) {
 		const intent =
 			history.stages.get(height + '/intent') ??
 			history.stages.get(height + '/intent-v2');
-		const found =
-			intent &&
-			readAssetUpdateIntent(id, isInitiator, Buffer.from(intent, 'hex'))
-				.changes.filter(
-					(c): c is Extract<AssetUpdateChange, { kind: 'add' }> =>
-						c.kind === 'add'
-				)
-				.find(
-					(c): boolean => c.htlc.offeredBy === 'peer' && c.htlc.id === htlcId
-				);
-		if (found) add = found;
+		if (!intent) continue;
+		add = readAssetUpdateIntent(id, isInitiator, Buffer.from(intent, 'hex'))
+			.changes.filter(
+				(c): c is Extract<AssetUpdateChange, { kind: 'add' }> =>
+					c.kind === 'add'
+			)
+			.find(
+				(c): boolean => c.htlc.offeredBy === 'peer' && c.htlc.id === htlcId
+			);
+		if (add) break;
 	}
 	return {
 		id: htlcId,

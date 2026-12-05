@@ -282,6 +282,12 @@ export class AssetSpliceUpdateTransport {
 	private delivering = new Set<string>();
 	/** Round passes running, against reentry (#2187 Step 3b, section 8). */
 	private passes = new Set<string>();
+	/**
+	 * The peer HTLCs admit resolved while a round pass runs, by channel: a
+	 * later delivery of their adds in that pass is acked with no event
+	 * (#2187 Step 4b, section 8: MUST 2 within one pass).
+	 */
+	private passResolved = new Map<string, Set<bigint>>();
 	/** Channels whose last round pass left a delivery or an outcome unacked: each block tries again (section 8). */
 	private unacked = new Set<string>();
 	/** The refusal last reported for each fail-back, by channel, height and index (section 8 with v1.1 SHOULD-4 (b)). */
@@ -1589,7 +1595,7 @@ export class AssetSpliceUpdateTransport {
 						assetUpdateDeliveries(store, id, outbox).outcomes.length
 				}
 			);
-			if (refused === 'known') return { ok: true };
+			if (refused === 'known') return this.resolvedInPass(id, change);
 			if (refused) return { ok: false, error: refused };
 			const initiator = store.loadFinalOpening(id)!.isInitiator;
 			checkAuthor([change], true, initiator);
@@ -1628,6 +1634,19 @@ export class AssetSpliceUpdateTransport {
 		}
 		this.outboxed.add(id);
 		this.queuePump(id);
+		return this.resolvedInPass(id, change);
+	}
+	/**
+	 * An admission answered ok: a resolution of a peer HTLC is noted for
+	 * the round pass running on the channel, if any (#2187 Step 4b, section
+	 * 8).
+	 */
+	private resolvedInPass(
+		id: string,
+		change: AssetUpdateOutboxChange
+	): AssetUpdateAdmission {
+		if (change.kind !== 'add' && change.offeredBy === 'peer')
+			this.passResolved.get(id)?.add(change.id);
 		return { ok: true };
 	}
 	/**
@@ -1954,6 +1973,7 @@ export class AssetSpliceUpdateTransport {
 		// A round this process completed is this build's even when its own
 		// pass failed before the start was written (v1.1 MUST-7).
 		const end = this.ended.get(id) ?? roundEnd;
+		this.passResolved.set(id, new Set());
 		try {
 			const left = port.enabled(id) && this.roundDeliveries(id, port, end);
 			this.ended.delete(id);
@@ -1966,6 +1986,7 @@ export class AssetSpliceUpdateTransport {
 			this.report(id, String(error));
 		} finally {
 			this.passes.delete(id);
+			this.passResolved.delete(id);
 		}
 		this.unacked.add(id);
 		this.outboxed.add(id);
@@ -2014,7 +2035,19 @@ export class AssetSpliceUpdateTransport {
 		let left = false;
 		// 2. The payment stream, in order: a consumer's throw stops this
 		// stream only, and it is delivered again at the next pass.
+		const resolved = this.passResolved.get(id);
 		for (const p of owed.payments) {
+			// MUST 2 within one pass (#2187 Step 4b, section 8): an add a
+			// consumer of this pass resolved is acked with no event, as the
+			// walk skips one resolved before the pass.
+			if (
+				p.kind === 'deliver' &&
+				p.delivery.kind === 'forwarded' &&
+				resolved?.has(p.delivery.htlcId)
+			) {
+				ack(p.height, p.index);
+				continue;
+			}
 			if (p.kind === 'deliver')
 				try {
 					port.deliver(id, p.delivery);

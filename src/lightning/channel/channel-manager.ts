@@ -23,7 +23,8 @@ import {
 } from './asset-splice-update-outbox';
 import {
 	assetUpdateChannelView,
-	assetUpdateOutbox
+	assetUpdateOutbox,
+	assetUpdateReceivedHtlc
 } from '../storage/asset-update-outbox';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
@@ -1232,6 +1233,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	>();
 	private readonly finalDepthByChannel = new Map<string, Set<string>>();
 	/**
+	 * The channels of the private splice profile whose deliveries the start
+	 * pass ran, until their first reestablish emits `channel:restore-ready`
+	 * (#2187 Step 4b, section 1).
+	 */
+	private readonly assetPaymentsRestored = new Set<string>();
+	/**
 	 * The close seen for a channel; `spends` lists the outpoints an asset
 	 * channel's close spent, or a released conversion's channel's (#2151
 	 * Step 4c2), as `txid:index`; `height` is the height the spend was
@@ -1461,6 +1468,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(peer, id) => {
 					this.assetSplice?.resume(peer, id);
 					this.assetUpdates?.resume(peer, id);
+					// A channel of the private splice profile restored at start
+					// has finished its first reestablish, as a restored Channel
+					// reports it (#2187 Step 4b, section 1 with v1.1 MUST-2).
+					if (this.assetPaymentsRestored.delete(id))
+						this.emitContained('channel:restore-ready', Buffer.from(id, 'hex'));
 				},
 				(id) => !!this.assetConversion?.held(id),
 				(id): string | undefined => this.conversionRefusal(id),
@@ -2837,6 +2849,92 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * A peer's HTLC of a channel of the private splice profile as the
+	 * acknowledged state lists it, with its add's onion and host record, and
+	 * how this side resolved it in its outbox or a remembered intent (#2187
+	 * Step 4b, section 1): one received-HTLC read and one outbox read.
+	 * Undefined off the profile, before any read, and when the state lists
+	 * no peer HTLC at that id. The node's final hop, its sets and its hold
+	 * sweeper read it, since no public view carries the onion.
+	 */
+	assetPaymentsReceivedHtlc(
+		channelId: Buffer,
+		htlcId: bigint
+	):
+		| {
+				amountMsat: bigint;
+				paymentHash: Buffer;
+				cltvExpiry: number;
+				allocations: IAssetUpdateAmount[];
+				onion?: Buffer;
+				hostRecord?: Buffer;
+				resolved?: 'fulfill' | 'fail';
+		  }
+		| undefined {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return undefined;
+		const storage = this.config.finalOpening!.storage;
+		const htlc = assetUpdateReceivedHtlc(storage, idHex, htlcId);
+		if (!htlc) return undefined;
+		const own = assetUpdateOutbox(storage, idHex).ownResolutions.get(
+			'peer/' + htlcId
+		);
+		return {
+			amountMsat: htlc.amountMsat,
+			paymentHash: Buffer.from(htlc.paymentHash),
+			cltvExpiry: htlc.cltvExpiry,
+			allocations: htlc.allocations.map(
+				(a): IAssetUpdateAmount => ({ assetId: a.assetId, units: a.units })
+			),
+			...(htlc.onion && { onion: Buffer.from(htlc.onion) }),
+			...(htlc.hostRecord?.length && {
+				hostRecord: Buffer.from(htlc.hostRecord)
+			}),
+			// A malformed fail is a fail.
+			...(own && {
+				resolved:
+					own.kind === 'fulfill' ? ('fulfill' as const) : ('fail' as const)
+			})
+		};
+	}
+
+	/**
+	 * Whether a channel of the private splice profile takes the fulfils of
+	 * a received HTLC now, or once its peer is back, and how many HTLCs it
+	 * holds toward this node at once (#2187 Step 4b, section 1). Undefined
+	 * off the profile, before any read. Ready is the opening's exchanged
+	 * ready, no close or exit, no conversion refusal or hold, and its
+	 * funding verified; now adds the pair on the connection, later the peer
+	 * away. The count is the fewer of the HTLCs either side accepts, 0
+	 * without negotiated limits. No journal is read.
+	 */
+	assetPaymentsReceiving(
+		channelId: Buffer
+	): { now: boolean; later: boolean; maxHtlcs: number } | undefined {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return undefined;
+		const opening =
+			this.config.finalOpening!.storage.loadFinalDaemonOpening(idHex);
+		const ready =
+			!!opening?.readyExchanged &&
+			!this.finalChannelClosing(idHex) &&
+			this.conversionRefusal(idHex) === undefined &&
+			!this.assetConversion?.held(idHex) &&
+			this.assetUpdateHeight(idHex) !== undefined;
+		const limits = opening?.session.updateLimits;
+		return {
+			now: ready && this.assetUpdates!.takesAdds(idHex),
+			later: ready && !this.finalTransport?.connected(idHex),
+			maxHtlcs: limits
+				? Math.min(
+						limits.local.maxAcceptedHtlcs,
+						limits.remote.maxAcceptedHtlcs
+				  )
+				: 0
+		};
+	}
+
+	/**
 	 * An asset channel of the private splice profile in the shape of
 	 * `IAuxiliaryChannelInfo` (#2187 Step 4a, section 1 with v1.1 SHOULD-2),
 	 * from one read of its view: undefined unless the switch is on and the
@@ -3002,8 +3100,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (!assetSplicePayments.enabled || !this.assetUpdates || !storage) return;
 		for (const { candidate } of storage.loadFinalDaemonOpenings())
 			try {
-				if (this.assetPaymentsChannel(candidate.channelId))
+				if (this.assetPaymentsChannel(candidate.channelId)) {
+					// Its first reestablish tells the node (#2187 Step 4b, section 1).
+					this.assetPaymentsRestored.add(candidate.channelId);
 					this.assetUpdates.deliver(candidate.channelId);
+				}
 			} catch (err) {
 				// It runs inside the node's restore: one unreadable channel is
 				// reported, and the others and the start go on (#2187 Step 3b).
