@@ -22,6 +22,7 @@ import os from 'os';
 import path from 'path';
 import sinon from 'sinon';
 import { isDeepStrictEqual } from 'util';
+import { sha256 } from '../../src/lightning/crypto/provider';
 import { encryptValue } from '../../src/lightning/storage/encryption';
 import {
 	FinalDeviceJournal,
@@ -920,5 +921,102 @@ describe('The cached journal reader (#2187, contract section 15 with v1.1)', fun
 		const cold = store.readAssetSpliceJournal(id);
 		expect(c.take(), 'after 8 more').to.deep.equal(counts(5, 6));
 		expect(cold).to.deep.equal(uncachedRead(store, id));
+	});
+
+	// Pins of the mutation check's survivors (the worker's mutants-<head>.log
+	// names each): one case per survivor a case can kill without a race.
+
+	/** Read `count` empty journals of `scope`, ids from `from` (no rows). */
+	function readOthers(
+		store: SqliteStorage,
+		from: number,
+		count: number,
+		scope: 'asset-splice' | 'splice' = 'asset-splice',
+		checkpointed = false
+	): void {
+		const journal = inside(store).finalJournal();
+		for (let k = from; k < from + count; k++) {
+			const other = k.toString(16).padStart(64, '0');
+			const checkpoint = checkpointed
+				? {
+						sequence: 0,
+						hash: sha256(Buffer.from(scope + '/' + other)).toString('hex')
+				  }
+				: undefined;
+			expect(journal.read(scope, other, checkpoint).sequence).to.equal(0);
+		}
+	}
+
+	it('J4 pin: rows renumbered past a gap, their bytes in the held order, are missing records', () => {
+		const { store, id } = fresh(5);
+		fill(store, id, 5);
+		store.readAssetSpliceJournal(id);
+		const rows = rowsOf(store, id);
+		restoreRows(
+			store,
+			id,
+			rows.map((r) =>
+				r.sequence < 3 ? r : { sequence: r.sequence + 1, record: r.record }
+			)
+		);
+		expect(textOf(same(store, id, 'rows 3 to 5 moved to 4 to 6'))).to.equal(
+			'Final journal has missing records'
+		);
+		restoreRows(store, id, rows);
+		expect(textOf(same(store, id, 'put back'))).to.equal('ok 5');
+	});
+
+	it('J11 pin: a hit makes the journal the most recently used, though its read then throws', () => {
+		const { store, id } = fresh(5);
+		fill(store, id, 5);
+		store.readAssetSpliceJournal(id);
+		const edit = rowsAt(store, id);
+		readOthers(store, 1, 7);
+		edit.set(6, edit.at(1));
+		expect(outcomeOf(() => store.readAssetSpliceJournal(id))).to.deep.equal({
+			error: 'Final journal differs from the original device'
+		});
+		edit.drop(6);
+		readOthers(store, 8, 1);
+		const c = counted(store, id);
+		const read = store.readAssetSpliceJournal(id);
+		expect(c.take(), 'still held').to.deep.equal(counts(0, 1));
+		expect(read).to.deep.equal(uncachedRead(store, id));
+	});
+
+	it('J11 pin: a read that replaces a held journal makes it the most recently used', () => {
+		const { store, id } = fresh(5);
+		fill(store, id, 5);
+		store.readAssetSpliceJournal(id);
+		readOthers(store, 1, 7);
+		// No authority is another authority object: it misses the held
+		// prefix, reads in full and replaces it.
+		const bare = new FinalDeviceJournal(
+			inside(store).db,
+			inside(store).encryptionKey,
+			inside(store).walletIdentity,
+			null
+		);
+		expect(bare.read('asset-splice', id).sequence).to.equal(5);
+		readOthers(store, 8, 1);
+		const c = counted(store, id);
+		const read = bare.read('asset-splice', id);
+		expect(c.take().decrypts, 'still held').to.equal(0);
+		expect(read).to.deep.equal(uncachedRead(store, id, { authority: null }));
+	});
+
+	it('J11 pin: reads of another scope and checkpoint reads keep nothing, so they evict no journal (section 7)', () => {
+		const { store, id } = fresh(5);
+		fill(store, id, 5);
+		store.readAssetSpliceJournal(id);
+		const c = counted(store, id);
+		readOthers(store, 1, 8, 'splice');
+		c.take();
+		store.readAssetSpliceJournal(id);
+		expect(c.take(), 'after 8 splice journals').to.deep.equal(counts(0, 1));
+		readOthers(store, 9, 8, 'asset-splice', true);
+		c.take();
+		store.readAssetSpliceJournal(id);
+		expect(c.take(), 'after 8 checkpoint reads').to.deep.equal(counts(0, 1));
 	});
 });
