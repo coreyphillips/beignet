@@ -346,6 +346,38 @@ describe('Routed asset payments: pins of the outbox (#2187 Step 3b1, the mutatio
 		});
 	});
 
+	it("the opener's stalled round is replaced at its height first: a fulfil queued after it goes at the next height", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await outboxWorld({ payments: [true, true] });
+			await adds(w, 1, [0n, 1n]);
+			w.heights[0] = undefined;
+			expect(w.admit(0, fulfil(0n, 200))).to.deep.equal({ ok: true });
+			expect(w.admit(0, add(0n, 1, { cltvExpiry: 600925 }), 0n)).to.deep.equal({
+				ok: true
+			});
+			await w.drain();
+			w.dropNext(1, (m) => m.phase === PHASE.layout_ack);
+			w.heights[0] = 600900;
+			w.block(0);
+			await w.drain();
+			expect(roundAt(w, 0, 3)).to.deep.equal(['fulfill 0', 'add 0']);
+			expect(w.admit(0, fulfil(1n, 201))).to.deep.equal({ ok: true });
+			await w.drain();
+			w.heights[0] = w.heights[1] = 600907;
+			w.block(0);
+			await w.drain();
+			expect(w.records(0, 'asset-update-dropped', 3)).to.have.length(1);
+			w.block(0);
+			await w.drain();
+			expect(roundAt(w, 0, 3)).to.deep.equal(['fulfill 0']);
+			expect(roundAt(w, 0, 4)).to.deep.equal(['fulfill 1']);
+			expect(heads(w)).to.deep.equal([
+				'next=5 inProgress=false',
+				'next=5 inProgress=false'
+			]);
+		});
+	});
+
 	it("off the profile the opener's start is still held by the acceptor's stalled record, as before", async () => {
 		await withPaymentsSwitch(async () => {
 			w = await outboxWorld({ payments: [true, true] });
