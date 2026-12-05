@@ -11,6 +11,7 @@ import {
 } from './asset-splice-update-intent';
 import type { AssetUpdateChange } from './asset-splice-update-provider';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
+import type { HtlcDirection } from './types';
 import type {
 	AssetUpdateCloseCause,
 	assetUpdateOutbox
@@ -24,21 +25,54 @@ export type AssetUpdateOutboxChange = Exclude<
 >;
 /** The manager's answer to an admission (#2187 Step 3b, section 2). */
 export type AssetUpdateAdmission = { ok: true } | { ok: false; error: string };
-/** One delivery to the payment layer (#2187 Step 3b, section 5); 3b2 adds the rounds'. */
-export interface IAssetUpdateDelivery {
-	kind: 'never-offered';
+/**
+ * One delivery to the payment layer (#2187 Step 3b, sections 5 and 8): an
+ * add of this side never offered, or what a round committed for the peer,
+ * each as the manager's event of that kind.
+ */
+export type IAssetUpdateDelivery =
+	| { kind: 'never-offered'; htlcId: bigint }
+	| {
+			kind: 'forwarded';
+			htlcId: bigint;
+			amountMsat: bigint;
+			paymentHash: Buffer;
+	  }
+	| { kind: 'fulfilled'; htlcId: bigint; preimage: Buffer }
+	| { kind: 'failed'; htlcId: bigint; reason: Buffer }
+	| {
+			kind: 'malformed';
+			htlcId: bigint;
+			sha256OfOnion: Buffer;
+			failureCode: number;
+	  };
+/**
+ * One removal of an asset HTLC for the host (#2187 Step 3b, section 8):
+ * the overlay's outcome, its amount the sum of the HTLC's units.
+ */
+export interface IAssetUpdateOutcome {
 	htlcId: bigint;
+	direction: HtlcDirection;
+	paymentHash: Buffer;
+	auxiliaryAmount: bigint;
+	outcome: 'fulfilled' | 'failed';
 }
 /**
  * The manager's side of the outbox (#2187 Step 3b, section 4 with v1.1
  * NIT-2 and SHOULD-6): its predicate for a channel of the profile, its block
- * height, its own HTLC bound and the payment layer's consumer.
+ * height, its own HTLC bound, the payment layer's consumer and the host's.
  */
 export interface IAssetUpdatePaymentsPort {
 	enabled(id: string): boolean;
 	tip(): number;
 	maxHtlcs(): number;
 	deliver(id: string, d: IAssetUpdateDelivery): void;
+	/**
+	 * The host's consumer of outcomes (#2187 Step 3b, section 8), read at
+	 * each pass: none for a host without onHtlcResolved, which is owed none
+	 * (v1.1 NIT-6).
+	 */
+	outcome?(id: string, o: IAssetUpdateOutcome): void;
 }
 /** The outbox's own texts (#2187 Step 3b, section 12). */
 export const ASSET_UPDATE_OUTBOX_TEXTS = {
