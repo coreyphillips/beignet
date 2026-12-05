@@ -234,6 +234,72 @@ describe('Routed asset payments: stalled rounds and reports (#2187 Step 3b1, sec
 		});
 	});
 
+	it("C8e. the acceptor's stalled close delivers an earlier unacked never-offered event once, with the new one (v1.1 MUST-5, section 5)", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await outboxWorld({ payments: [true, true] });
+			w.dropNext(0, (m) => m.phase === PHASE.layout_ack);
+			expect(w.admit(1, add(0n, 1, { cltvExpiry: 600925 }), 0n)).to.deep.equal({
+				ok: true
+			});
+			await w.drain();
+			expect(w.admit(1, add(1n, 2, { cltvExpiry: 600926 }), 1n)).to.deep.equal({
+				ok: true
+			});
+			await w.drain();
+			// Add 1 reaches its own margin first, and its delivery throws.
+			w.heights[0] = w.heights[1] = 600902;
+			w.throwNext(1);
+			w.deliver(1);
+			await w.drain();
+			expect(w.closes(1)).to.deep.equal([
+				{ serial: 1, ids: ['1'], cause: 'expiry', height: '1' }
+			]);
+			expect(w.deliveries[1]).to.deep.equal([]);
+			// Then add 0's round stalls: its close delivers both, once each.
+			w.heights[0] = w.heights[1] = 600907;
+			w.deliver(1);
+			await w.drain();
+			expect(w.closes(1)).to.deep.equal([
+				{ serial: 1, ids: ['1'], cause: 'expiry', height: '1' },
+				{ serial: 2, ids: ['0'], cause: 'expiry', height: '1' }
+			]);
+			expect(w.deliveries[1]).to.deep.equal(never(1n, 0n));
+			expect(w.acks(1)).to.have.length(2);
+		});
+	});
+
+	it("C8f. a refusal of the acceptor's stalled attempt after its close closes nothing more: a new add at the reused id stays pending (v1.1 MUST-5, section 5)", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await outboxWorld({ payments: [true, true] });
+			// The opener never records the layout, so a later resend meets
+			// its ledger at its tip and is refused.
+			w.dropNext(1, (m) => m.phase === PHASE.layout);
+			expect(w.admit(1, add(0n, 1, { cltvExpiry: 600925 }), 0n)).to.deep.equal({
+				ok: true
+			});
+			await w.drain();
+			w.heights[0] = w.heights[1] = 600907;
+			w.deliver(1);
+			await w.drain();
+			expect(w.closes(1)).to.deep.equal([
+				{ serial: 1, ids: ['0'], cause: 'expiry', height: '1' }
+			]);
+			expect(w.admit(1, add(0n, 2, { cltvExpiry: 601500 }), 0n)).to.deep.equal({
+				ok: true
+			});
+			// The hold comes before the admission's pump step runs.
+			w.holds[1] = true;
+			await w.drain();
+			w.block(1);
+			await w.drain();
+			expect(w.errors[1].some((e): boolean => e.includes('refused'))).to.equal(
+				true
+			);
+			expect(w.closes(1)).to.have.length(1);
+			expect(w.deliveries[1]).to.deep.equal(never(0n));
+			expect(w.queued(1)).to.deep.equal(['add 0']);
+		});
+	});
 	it("C8b. the opener as the receiver of the acceptor's stalled record: its fee start is not held by it, and replaces it on both sides (v1.1 MUST-5)", async () => {
 		await withPaymentsSwitch(async () => {
 			w = await outboxWorld({ payments: [true, true] });
