@@ -311,6 +311,54 @@ describe('Routed asset payments: the never-offered close between managers (#2187
 		});
 	});
 
+	it("S3. the start pass reports a channel it cannot read and goes on to the next: one channel never stops the node's start (diff review recheck NOTE-2)", async () => {
+		await withPaymentsSwitch(async () => {
+			const p = await conversionPair(s, 'asset', {
+				generations: [5, 5],
+				payments: true
+			});
+			declare(p);
+			const m = p.managers[p.opener];
+			const store = p.stores[p.opener];
+			const real = store.loadFinalDaemonOpenings();
+			const broken = 'ee'.repeat(32);
+			const stubs = [
+				sinon.stub(store, 'loadFinalDaemonOpenings').returns([
+					{
+						...real[0],
+						candidate: { ...real[0].candidate, channelId: broken }
+					},
+					...real
+				]),
+				sinon
+					.stub(
+						m as unknown as Record<string, (id: string) => boolean>,
+						'assetPaymentsChannel'
+					)
+					.callsFake((id: string): boolean => {
+						if (id === broken) throw new Error('channel unreadable');
+						return id === p.id;
+					})
+			];
+			const transport = (
+				m as unknown as { assetUpdates: { deliver(id: string): void } }
+			).assetUpdates;
+			const deliver = sinon.stub(transport, 'deliver');
+			const seen: string[] = [];
+			m.on('error', (id: Buffer | null, reason: string): void => {
+				seen.push(String(id?.toString('hex')) + ' ' + reason);
+			});
+			try {
+				expect((): void => m.deliverAssetSpliceUpdates()).to.not.throw();
+			} finally {
+				for (const x of stubs) x.restore();
+				deliver.restore();
+			}
+			expect(seen).to.deep.equal([broken + ' channel unreadable']);
+			expect(deliver.args).to.deep.equal([[p.id]]);
+		});
+	});
+
 	it('S2. the node calls the start pass once at its restore, after the async payments reconcile and before any peer', () => {
 		const order: string[] = [];
 		const reconcile = AsyncPaymentManager.prototype.reconcile;
