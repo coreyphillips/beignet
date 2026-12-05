@@ -161,13 +161,56 @@ export interface IDelivered {
 	kind: string;
 	htlcId: bigint;
 }
+const hex8 = (b: unknown): string =>
+	Buffer.isBuffer(b) ? b.toString('hex').slice(0, 8) : String(b);
+/**
+ * #2187 Step 3b2: a round's delivery as text: "forwarded <id> <msat>
+ * <hash8>", "fulfilled <id> <preimage8>", "failed <id> <reason bytes>",
+ * "malformed <id> <sha8> <code>".
+ */
+export function roundText(d: Record<string, unknown>): string {
+	const id = String(d.htlcId);
+	if (d.kind === 'forwarded')
+		return `forwarded ${id} ${String(d.amountMsat)} ${hex8(d.paymentHash)}`;
+	if (d.kind === 'fulfilled') return `fulfilled ${id} ${hex8(d.preimage)}`;
+	if (d.kind === 'failed')
+		return `failed ${id} ${String((d.reason as Buffer | undefined)?.length)}`;
+	if (d.kind === 'malformed')
+		return `malformed ${id} ${hex8(d.sha256OfOnion)} ${String(d.failureCode)}`;
+	return `${String(d.kind)} ${id}`;
+}
+/**
+ * #2187 Step 3b2: a host outcome as text: "<outcome> <direction> <id>
+ * <units> <hash8>".
+ */
+export function outcomeText(o: Record<string, unknown>): string {
+	return `${String(o.outcome)} ${String(o.direction)} ${String(
+		o.htlcId
+	)} ${String(o.auxiliaryAmount)} ${hex8(o.paymentHash)}`;
+}
 export interface IOutboxWorldOptions extends IPaymentsWorldOptions {
 	/** The port's maxHtlcs on both sides (default 20, the world's limit). */
 	maxHtlcs?: number;
+	/**
+	 * #2187 Step 3b2: the port takes the host's outcomes (`outcome`), as a
+	 * host with `onHtlcResolved` does. Opt-in: absent, the port has none.
+	 */
+	outcomes?: boolean;
 }
 export interface IOutboxWorld extends IPaymentsWorld {
-	/** The deliveries each side's port took, in order. */
+	/** The never-offered deliveries each side's port took, in order. */
 	deliveries: IDelivered[][];
+	/**
+	 * #2187 Step 3b2: the rounds' deliveries each side's port took, as
+	 * `roundText`, in order. `throwNext` and `onDeliver` do not see them.
+	 */
+	rounds: string[][];
+	/** #2187 Step 3b2: the outcomes each side's port took, as `outcomeText`. */
+	outcomes: string[][];
+	/** #2187 Step 3b2: side i's payment layer throws "payment layer down" while true. */
+	roundsDown: boolean[];
+	/** #2187 Step 3b2: side i's host throws "host down" at each outcome while true. */
+	outcomesDown: boolean[];
 	/** The port's tip per side; undefined follows the side's height. */
 	tips: (number | undefined)[];
 	/** The manager's profile predicate per side (default true). */
@@ -208,6 +251,10 @@ export async function outboxWorld(
 		undefined,
 		undefined
 	];
+	const rounds: string[][] = [[], []];
+	const outcomes: string[][] = [[], []];
+	const roundsDown = [false, false];
+	const outcomesDown = [false, false];
 	const w = await paymentsWorld({
 		...options,
 		heights,
@@ -218,17 +265,35 @@ export async function outboxWorld(
 			tip: (): number => tips[i] ?? heights[i] ?? 600900,
 			maxHtlcs: (): number => maxHtlcs[i],
 			deliver: (_id: string, d: IDelivered): void => {
+				// #2187 Step 3b2: a round's delivery is recorded apart, so the
+				// never-offered list, `throwNext` and `onDeliver` stay as at
+				// the base, whose port sees no other kind.
+				if (d.kind !== 'never-offered') {
+					if (roundsDown[i]) throw new Error('payment layer down');
+					rounds[i].push(roundText(d as unknown as Record<string, unknown>));
+					return;
+				}
 				if (throws[i] > 0) {
 					throws[i]--;
 					throw new Error('consumer down');
 				}
 				deliveries[i].push({ kind: d.kind, htlcId: d.htlcId });
 				onDeliver[i]?.(d);
-			}
+			},
+			...(options.outcomes && {
+				outcome: (_id: string, o: Record<string, unknown>): void => {
+					if (outcomesDown[i]) throw new Error('host down');
+					outcomes[i].push(outcomeText(o));
+				}
+			})
 		})
 	});
 	const ow: IOutboxWorld = Object.assign(w, {
 		deliveries,
+		rounds,
+		outcomes,
+		roundsDown,
+		outcomesDown,
 		tips,
 		enabled,
 		away,
