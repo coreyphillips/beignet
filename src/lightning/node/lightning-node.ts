@@ -22592,11 +22592,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * Whether an HTLC key of a channel of the private splice profile is held
 	 * (#2187 Step 4a, section 7 step 8 with v1.1 SHOULD-3): a forward's
 	 * link, a payment's mapping, or a never-sent part the host has not been
-	 * told of. An id there is reused after a close, so each holds it.
+	 * told of. An id there is reused after a close, so each holds it. A
+	 * host with no onHtlcResolved is told nothing, so no report holds an id
+	 * for it (the diff review's NOTE-4).
 	 */
 	private assetPartIdHeld(htlcKey: string): boolean {
 		if (this.forwardedHtlcs.has(htlcKey) || this.htlcPaymentMap.has(htlcKey))
 			return true;
+		if (!this.auxiliaryChannels?.onHtlcResolved) return false;
 		for (const payment of this.payments.values())
 			if (
 				payment.metadata?._auxiliaryNeverSent &&
@@ -31375,12 +31378,62 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 		const paymentHash = Buffer.from(hashHex, 'hex');
-		this.dropAuxiliaryPartsNeverSent(paymentHash, payment, key);
-		// After the ack, as the restore's payment:failed: a host that retries
-		// from its callback finds the id free.
+		// After the ack, and before the payment:failed the write below
+		// queues: a host that retries from either finds the id free (the
+		// diff review's SHOULD-2). The record is read again then, since a
+		// retry may have replaced it.
 		setImmediate((): void => {
-			if (!this._destroyed) this.reportNeverSentContained(paymentHash, payment);
+			const current = this.payments.get(hashHex);
+			if (!this._destroyed && current)
+				this.reportNeverSentContained(paymentHash, current);
 		});
+		this.dropAuxiliaryPartsNeverSent(paymentHash, payment, key);
+	}
+
+	/**
+	 * Each block, a mapped part on a channel of the private splice profile
+	 * whose add is in no outbox (admission answered ok while its append and
+	 * the read after it threw) ends as the never-offered listener ends one,
+	 * by the restore's rule (#2187 Step 4a, section 11, the diff review's
+	 * SHOULD-1): the outbox lists no offered HTLC at its id and hash and has
+	 * not handed the id out. Its mapping then no longer holds the channel's
+	 * next id. Never throws.
+	 */
+	private endProfilePartsNeverSent(): void {
+		const offered = new Map<
+			string,
+			ReturnType<ChannelManager['assetPaymentsOffered']>
+		>();
+		for (const [key, hashHex] of [...this.htlcPaymentMap]) {
+			const [channelHex, rest] = key.split(':offered-');
+			if (!channelHex || rest === undefined) continue;
+			try {
+				const channelId = Buffer.from(channelHex, 'hex');
+				if (this.channelManager.getChannel(channelId)) continue;
+				if (!offered.has(channelHex))
+					offered.set(
+						channelHex,
+						this.channelManager.assetPaymentsOffered(channelId)
+					);
+				const view = offered.get(channelHex);
+				const id = BigInt(rest);
+				if (
+					!view ||
+					view.nextLocalHtlcId > id ||
+					view.htlcs.some(
+						(h): boolean =>
+							h.id === id && h.paymentHash.toString('hex') === hashHex
+					)
+				)
+					continue;
+				this.endAssetPartNeverOffered(channelId, id);
+			} catch (err) {
+				this.emitStructuredLog('payment', 'asset_never_sent_pass_failed', {
+					paymentHash: hashHex,
+					error: err instanceof Error ? err.message : String(err)
+				});
+			}
+		}
 	}
 
 	/**
@@ -40386,6 +40439,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// step 8).
 		this.retryAuxiliaryOwed();
 		this.writeOwedAssetSetDecisions();
+		this.endProfilePartsNeverSent();
 		this.reportProfilePartsNeverSent();
 		this.channelManager.checkFinalHtlcDeadlines(
 			blockHeight,
