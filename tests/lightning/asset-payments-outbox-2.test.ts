@@ -122,6 +122,8 @@ describe('Routed asset payments: ids, done and crossings of the outbox (#2187 St
 			expect(w.stages(0, 1)).to.include('peer-revoke');
 			expect(w.queued(0)).to.deep.equal([]);
 			expect(w.nextId(0)).to.equal(1n);
+			// No record for "done"; the reestablish's first delivery pass
+			// writes the delivery start (#2187 Step 3b2, section 8 step 1).
 			expect([
 				...new Set(
 					w
@@ -132,7 +134,8 @@ describe('Routed asset payments: ids, done and crossings of the outbox (#2187 St
 			]).to.have.members([
 				'asset-update-peer',
 				'asset-update-stage',
-				'asset-update-secured'
+				'asset-update-secured',
+				'asset-update-delivery-start'
 			]);
 		});
 	});
