@@ -207,6 +207,11 @@ export interface IOutboxWorld extends IPaymentsWorld {
 	rounds: string[][];
 	/** #2187 Step 3b2: the outcomes each side's port took, as `outcomeText`. */
 	outcomes: string[][];
+	/**
+	 * #2187 Step 4a: every outcome each side's port was offered, taken or
+	 * refused, as `outcomeText`, in order.
+	 */
+	tried: string[][];
 	/** #2187 Step 3b2: side i's payment layer throws "payment layer down" while true. */
 	roundsDown: boolean[];
 	/** #2187 Step 3b2: side i's host throws "host down" at each outcome while true. */
@@ -253,6 +258,7 @@ export async function outboxWorld(
 	];
 	const rounds: string[][] = [[], []];
 	const outcomes: string[][] = [[], []];
+	const tried: string[][] = [[], []];
 	const roundsDown = [false, false];
 	const outcomesDown = [false, false];
 	const w = await paymentsWorld({
@@ -282,6 +288,7 @@ export async function outboxWorld(
 			},
 			...(options.outcomes && {
 				outcome: (_id: string, o: Record<string, unknown>): void => {
+					tried[i].push(outcomeText(o));
 					if (outcomesDown[i]) throw new Error('host down');
 					outcomes[i].push(outcomeText(o));
 				}
@@ -292,6 +299,7 @@ export async function outboxWorld(
 		deliveries,
 		rounds,
 		outcomes,
+		tried,
 		roundsDown,
 		outcomesDown,
 		tips,
