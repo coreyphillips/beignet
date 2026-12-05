@@ -29,6 +29,7 @@ import {
 	assetSpliceUpdateHead,
 	assetUpdateHistory
 } from './asset-update-history';
+import { assetUpdateOutbox } from './asset-update-outbox';
 import {
 	branchCommitmentType,
 	canonicalFinalConversionExits,
@@ -3202,6 +3203,19 @@ export class SqliteStorage implements IStorageBackend {
 		}
 		if (htlcs)
 			throw new Error('Asset conversion requires a channel with no HTLC');
+		// The pass reads the current era only, so nothing of the outbox may
+		// be left behind (#2187 Step 3b, section 10).
+		if (current.type === 'asset') {
+			const outbox = assetUpdateOutbox(this, channelId);
+			if (outbox.outbox)
+				throw new Error(
+					'Asset conversion requires no pending asset payment change'
+				);
+			if (outbox.undelivered.length)
+				throw new Error(
+					'Asset conversion requires every asset update delivered'
+				);
+		}
 		if (ledger.pending)
 			throw new Error('Asset conversion requires a quiescent channel');
 		if (this.channelSpliceInProgress(channelId, current))
