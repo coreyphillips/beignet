@@ -194,8 +194,9 @@ export class FinalDeviceJournal {
 			? verified.hashes[m - 1]
 			: sha256(Buffer.from(prefix)).toString('hex');
 		// Slots inside the prefix are not asked again (section 2, G1): a
-		// lifecycle slot is written once, under the authority whose exclusive
-		// lock verified it. Every read still asks past the end.
+		// lifecycle slot is written once, and a held prefix is used only under
+		// the authority that verified it, which holds the signer's exclusive
+		// lock. Every read still asks past the end.
 		for (let seq = m + 1; ; seq++) {
 			const row = rows[seq - 1],
 				slot = prefix + '/' + seq;
