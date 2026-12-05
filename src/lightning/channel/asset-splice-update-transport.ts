@@ -1572,8 +1572,9 @@ export class AssetSpliceUpdateTransport {
 		} catch (error) {
 			// A trigger never throws: admit's change is written by now, and the
 			// yield's timer has no caller. The channel stays outboxed, so the
-			// next block tries again (#2187 Step 3b, section 4).
-			this.failed(id, error);
+			// next block tries again (#2187 Step 3b, section 4). No step ran,
+			// so no round is marked stuck.
+			this.report(id, String(error));
 			return;
 		}
 		if (!enabled) {

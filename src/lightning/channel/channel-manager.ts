@@ -2769,8 +2769,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		if (!assetSplicePayments.enabled || !this.assetUpdates || !storage) return;
 		for (const { candidate } of storage.loadFinalDaemonOpenings())
-			if (this.assetPaymentsChannel(candidate.channelId))
-				this.assetUpdates.deliver(candidate.channelId);
+			try {
+				if (this.assetPaymentsChannel(candidate.channelId))
+					this.assetUpdates.deliver(candidate.channelId);
+			} catch (err) {
+				// It runs inside the node's restore: one unreadable channel is
+				// reported, and the others and the start go on (#2187 Step 3b).
+				this.emitContained(
+					'error',
+					Buffer.from(candidate.channelId, 'hex'),
+					err instanceof Error ? err.message : String(err)
+				);
+			}
 	}
 
 	finalRemoteHtlcMinimum(id: Buffer): bigint {
