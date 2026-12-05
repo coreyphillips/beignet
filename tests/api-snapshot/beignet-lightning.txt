@@ -1684,7 +1684,7 @@ method channel.ChannelManager.abortDualFundedOpen(channelId: Buffer, reason?: st
 method channel.ChannelManager.abortFforEpoch(channelId: Buffer, reason?: ffor.FforAbortReason, text?: string): channel.ChannelResult
 method channel.ChannelManager.abortPendingOpen(channel: channel.Channel, reason: string): void
 method channel.ChannelManager.abortSplice(channelId: Buffer, reason?: string): channel.ChannelResult
-method channel.ChannelManager.addHtlc(channelId: Buffer, amountMsat: bigint, paymentHash: Buffer, cltvExpiry: number, onionRoutingPacket: Buffer, blindingPoint?: Buffer, skimmedFeeMsat?: bigint, options?: { emitRefusal?: boolean; customRecords?: message.CustomRecords; expectedHtlcId?: bigint; forwardOf?: { channelId: Buffer; htlcId: bigint; }; forwardTerms?: channel.IHtlcForwardTerms; }): channel.ChannelResult
+method channel.ChannelManager.addHtlc(channelId: Buffer, amountMsat: bigint, paymentHash: Buffer, cltvExpiry: number, onionRoutingPacket: Buffer, blindingPoint?: Buffer, skimmedFeeMsat?: bigint, options?: { emitRefusal?: boolean; customRecords?: message.CustomRecords; expectedHtlcId?: bigint; forwardOf?: { channelId: Buffer; htlcId: bigint; }; forwardTerms?: channel.IHtlcForwardTerms; allocations?: readonly IAssetUpdateAmount[]; hostRecord?: Buffer; }): channel.ChannelResult
 method channel.ChannelManager.addTrustedPeer(pubkeyHex: string): void
 method channel.ChannelManager.armChannelIndexTipFloor(knownTipHeight?: number): void
 method channel.ChannelManager.assetOpeningAnchor(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
@@ -1709,6 +1709,7 @@ method channel.ChannelManager.closeFforEpoch(channelId: Buffer): channel.Channel
 method channel.ChannelManager.countChannelsWithPeer(pubkey: string): number
 method channel.ChannelManager.createDualFundedChannel(peerPubkey: string, params: channel.IDualFundingParams, opts?: { trusted?: boolean; contribution?: { inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }; }): channel.Channel
 method channel.ChannelManager.createFunding(channel: channel.Channel, fundingTxid: Buffer, fundingOutputIndex: number, signature: Buffer): Buffer | null
+method channel.ChannelManager.deliverAssetSpliceUpdates(): void
 method channel.ChannelManager.detachFromPeerManager(): void
 method channel.ChannelManager.failHtlc(channelId: Buffer, htlcId: bigint, reason: Buffer, direction?: channel.HtlcDirection): channel.ChannelResult
 method channel.ChannelManager.failMalformedHtlc(channelId: Buffer, htlcId: bigint, sha256OfOnion: Buffer, failureCode: number): channel.ChannelResult
@@ -1889,6 +1890,7 @@ property channel.ChannelManagerEvents.'htlc:failed': (channelId: Buffer, htlcId:
 property channel.ChannelManagerEvents.'htlc:forwarded': (channelId: Buffer, htlcId: bigint, amountMsat: bigint, paymentHash: Buffer) => void
 property channel.ChannelManagerEvents.'htlc:fulfilled': (channelId: Buffer, htlcId: bigint, preimage: Buffer, replay: boolean) => void
 property channel.ChannelManagerEvents.'htlc:local-add-abandoned': (channelId: Buffer, adds: channel.IAbandonedLocalAdd[]) => void
+property channel.ChannelManagerEvents.'htlc:never-offered': (channelId: Buffer, htlcId: bigint) => void
 property channel.ChannelManagerEvents.'message:outbound': (peerPubkey: string, type: message.MessageType, payload: Buffer) => void
 property channel.ChannelManagerEvents.'monitor:updated': (channelIdHex: string, monitor: chain.ChainMonitor) => void
 property channel.ChannelManagerEvents.'outbox:sent': (ids: Array<number | null>) => void

@@ -46,6 +46,23 @@ import type {
 	IAssetSpliceUpdateHost,
 	AssetUpdateChange
 } from './asset-splice-update-provider';
+import {
+	ASSET_UPDATE_OUTBOX_TEXTS,
+	assetUpdateAdmissionLedger,
+	assetUpdateAdmissionRefusal,
+	formAssetUpdateRound,
+	stalledAssetUpdate,
+	type AssetUpdateAdmission,
+	type AssetUpdateOutboxChange,
+	type IAssetUpdatePaymentsPort
+} from './asset-splice-update-outbox';
+import {
+	assetUpdateOutbox,
+	type AssetUpdateCloseCause,
+	type IAssetUpdateClosedRecord,
+	type IAssetUpdateDeliveredRecord,
+	type IAssetUpdateOutboxRecord
+} from '../storage/asset-update-outbox';
 
 type Phase = 'layout' | 'layout_ack' | 'authorization' | 'exit' | 'final';
 type Entry = IAssetUpdatePeerRecord;
@@ -184,6 +201,18 @@ function checkAuthor(
 			throw Error('Peer cannot authorize another wallet commitment change');
 	}
 }
+/** An add needs more than 24 blocks: the ledger's 18 and 6 for a round (#2187 Step 3b, section 4). */
+const ADD_MARGIN = 24;
+/** The winner's yield (#2187 Step 3b, section 6). */
+const YIELD_MS = 1000;
+const errorText = (error: unknown): string =>
+	error instanceof Error ? error.message : String(error);
+/** The ids of this side's adds among a round's changes. */
+function localAdds(changes: readonly AssetUpdateChange[]): bigint[] {
+	return changes.flatMap((c): bigint[] =>
+		c.kind === 'add' && c.htlc.offeredBy === 'local' ? [c.htlc.id] : []
+	);
+}
 
 /** Peer-authenticated private control messages precede a standard ordered commitment_signed batch and revoke_and_ack. */
 export class AssetSpliceUpdateTransport {
@@ -211,6 +240,21 @@ export class AssetSpliceUpdateTransport {
 	private stuck = new Map<string, bigint>();
 	/** Channels whose dropped intent's replacement waits (#2187 Step 3a, 4.7 and 4.8). */
 	private replacing = new Set<string>();
+	/** Channels the pump runs for at each block (#2187 Step 3b, section 4). */
+	private outboxed = new Set<string>();
+	/** Channels with a pump step queued: one step reads everything again. */
+	private pumps = new Set<string>();
+	/** The opener's crossing wins, by height (#2187 Step 3b, section 6). */
+	private won = new Map<string, bigint>();
+	/** The winner's yield after that height's round (section 6). */
+	private yields = new Map<
+		string,
+		{ peer: string; until: number; timer: ReturnType<typeof setTimeout> }
+	>();
+	/** Never-offered passes running, against reentry (section 5). */
+	private delivering = new Set<string>();
+	/** The last pump report of each channel, with its height (v1.1 NIT-8). */
+	private reported = new Map<string, string>();
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime,
 		private readonly host: UpdateHost,
@@ -231,7 +275,12 @@ export class AssetSpliceUpdateTransport {
 		 */
 		private readonly refusal: (id: string) => string | undefined = ():
 			| string
-			| undefined => undefined
+			| undefined => undefined,
+		/**
+		 * The outbox's port to the manager (#2187 Step 3b, section 4). Absent,
+		 * nothing is admitted or delivered.
+		 */
+		private readonly payments?: IAssetUpdatePaymentsPort
 	) {}
 	/** Resolves once the channel's queue has run what it held when called. Side-effect free. */
 	settled(id: string): Promise<void> {
@@ -449,8 +498,13 @@ export class AssetSpliceUpdateTransport {
 	async start(id: string, changes: readonly AssetUpdateChange[]) {
 		const p = this.ready(id);
 		// With the payments pair the payment layer owns every HTLC and its
-		// ids, and a fee round is version 2 (#2187 Step 3a, 4.1).
-		if (p.payments && changes.some((c): boolean => c.kind !== 'fee'))
+		// ids, and a fee round is version 2 (#2187 Step 3a, 4.1). On a channel
+		// of the profile the outbox is the only author of this side's adds
+		// and resolutions, pair or not (#2187 Step 3b, v1.1 MUST-3).
+		if (
+			(p.payments || !!this.payments?.enabled(id)) &&
+			changes.some((c): boolean => c.kind !== 'fee')
+		)
 			throw Error(
 				'Asset update starts take fee changes only with the payments pair'
 			);
@@ -537,7 +591,9 @@ export class AssetSpliceUpdateTransport {
 		if (!current())
 			throw Error('Asset update channel disconnected before admission');
 		const h = this.head(id);
-		if (h.inProgress)
+		// The opener forms over the acceptor's stalled record (#2187 Step 3b,
+		// v1.1 MUST-5).
+		if (h.inProgress && !this.stalledPeer(id, p, h.nextNumber))
 			throw Error('Another asset update is awaiting settlement');
 		const s = this.remember(id, p, h.nextNumber, true, raw);
 		await this.drive(s, p);
@@ -695,6 +751,9 @@ export class AssetSpliceUpdateTransport {
 		f: IAssetOpenFrame
 	): string {
 		const digest = f.attempt.toString('hex');
+		// The frame matches its definition first, as the ack's reader does
+		// (#2187 Step 3b, section 7, NOTE-3): a refusal now closes adds.
+		if (!f.digest.equals(f.attempt)) return 'Unmatched asset update refusal';
 		const e = this.remembered(id, height);
 		if (
 			!e?.entry.origin ||
@@ -716,6 +775,16 @@ export class AssetSpliceUpdateTransport {
 			} satisfies AssetUpdateEndRecord
 		);
 		if (s?.entry.attempt === digest) this.sessions.delete(id);
+		// The refused round's adds close, with every later one; its
+		// resolutions go next at the freed height. A refusal for another
+		// HTLC's window only waits (#2187 Step 3b, section 5 with v1.1
+		// SHOULD-2), and the next trigger forms again.
+		if (
+			this.payments?.enabled(id) &&
+			!f.bytes.equals(Buffer.from(ASSET_UPDATE_OUTBOX_TEXTS.window)) &&
+			!this.closedSince(id, e.entry, e.changes)
+		)
+			this.closeAdds(id, e.changes, 'refused');
 		return 'Asset update refused by the peer: ' + declineReason(f.bytes);
 	}
 	/**
@@ -761,6 +830,13 @@ export class AssetSpliceUpdateTransport {
 			this.channel(s.id)?.peer !== s.peer
 		)
 			return;
+		// The bar (#2187 Step 3b, section 5): no stage of a round that carries
+		// an add closed as never offered.
+		if (this.barred(s)) {
+			this.sessions.delete(s.id);
+			this.report(s.id, String(Error(ASSET_UPDATE_OUTBOX_TEXTS.barred)));
+			return;
+		}
 		s.waitingForFunding = !this.currentHeight(s.id);
 		if (s.waitingForFunding) return;
 		try {
@@ -811,6 +887,7 @@ export class AssetSpliceUpdateTransport {
 				}
 				s.completed = true;
 				await this.afterSettlement(s.id);
+				this.roundEnded(s.id, s.peer, BigInt(s.entry.height));
 			}
 		} catch (error) {
 			if (!(error instanceof AssetUpdateFundingUnavailable)) throw error;
@@ -1054,7 +1131,19 @@ export class AssetSpliceUpdateTransport {
 						p.payments || version === 2 ? this.refusal(id) : undefined;
 					if (refused) throw Error(refused);
 					lasting = false;
+					// The opener's own record stands here for another attempt:
+					// it wins this crossing, and yields the next height (#2187
+					// Step 3b, section 6).
+					if (
+						p.originalInitiator &&
+						known?.entry.origin &&
+						known.entry.attempt !== identity &&
+						this.payments?.enabled(id)
+					)
+						this.won.set(id, height);
 					s = this.remember(id, p, height, false, Buffer.from(intent));
+					// A peer layout at the next height ends the yield.
+					this.endYield(id);
 				} catch (error) {
 					this.declined(id, p, height, f.attempt, version, error, lasting);
 					if (s && !s.completed && s.entry.attempt !== identity)
@@ -1257,6 +1346,7 @@ export class AssetSpliceUpdateTransport {
 		return true;
 	}
 	disconnected(peer: string) {
+		for (const [id, y] of this.yields) if (y.peer === peer) this.endYield(id);
 		this.connections.delete(peer);
 		this.batches.delete(peer);
 		for (const [id, intent] of this.intents)
@@ -1298,6 +1388,10 @@ export class AssetSpliceUpdateTransport {
 						attempt: e.entry.attempt
 					} satisfies AssetUpdateEndRecord
 				);
+				// Its adds close; its fulfils and fails go in the replacement
+				// (#2187 Step 3b, section 5).
+				if (this.payments?.enabled(id))
+					this.closeAdds(id, e.changes, 'dropped');
 				this.report(
 					id,
 					String(
@@ -1316,6 +1410,11 @@ export class AssetSpliceUpdateTransport {
 			if (early?.peer === peer) {
 				this.early.delete(id);
 				for (const frame of early.frames) this.custom(peer, frame);
+			}
+			// After the replay and the replacement (#2187 Step 3b, section 4).
+			if (this.payments?.enabled(id)) {
+				this.outboxed.add(id);
+				this.queuePump(id);
 			}
 		}).catch((e): void => this.failed(id, e));
 	}
@@ -1338,7 +1437,14 @@ export class AssetSpliceUpdateTransport {
 			try {
 				if (!this.replacing.has(id) && !waits(this.sessions.get(id))) continue;
 				const p = this.channel(id);
-				if (!p || !(this.replacing.has(id) || p.payments)) continue;
+				// A channel gone from the manager leaves the replacements; its
+				// reestablish reads the trigger again (#2187 Step 3b, section
+				// 7, NOTE-7).
+				if (!p) {
+					this.replacing.delete(id);
+					continue;
+				}
+				if (!(this.replacing.has(id) || p.payments)) continue;
 				const current = this.connectionCurrent(id, p.peer);
 				void this.run(id, async (): Promise<void> => {
 					if (!current()) return;
@@ -1359,5 +1465,482 @@ export class AssetSpliceUpdateTransport {
 				this.failed(id, error);
 			}
 		}
+		// The outbox's closes run whatever the connection, and its rounds
+		// form when they can (#2187 Step 3b, section 4 with v1.1 MUST-1).
+		for (const id of this.outboxed) {
+			try {
+				this.queuePump(id);
+			} catch (error) {
+				this.failed(id, error);
+			}
+		}
+	}
+	/**
+	 * Admit one change of this side to the outbox (#2187 Step 3b, section 2
+	 * with v1.1 NIT-1, SHOULD-3 and MUST-6): checked, then written as one
+	 * `asset-update-outbox` record, and ok only once that write has
+	 * committed. A refusal writes nothing. The pump then forms its round.
+	 */
+	admit(
+		id: string,
+		change: AssetUpdateOutboxChange,
+		expectedHtlcId?: bigint
+	): AssetUpdateAdmission {
+		const port = this.payments;
+		if (!port?.enabled(id))
+			return { ok: false, error: ASSET_UPDATE_OUTBOX_TEXTS.pair };
+		const store = this.runtime.storage;
+		let bytes: string;
+		try {
+			const outbox = assetUpdateOutbox(store, id);
+			const refused = assetUpdateAdmissionRefusal(
+				store,
+				id,
+				outbox,
+				change,
+				expectedHtlcId,
+				{
+					paired: !!this.channel(id)?.payments,
+					refusal: this.refusal(id),
+					held: this.held(id),
+					tip: port.tip(),
+					maxHtlcs: port.maxHtlcs()
+				}
+			);
+			if (refused === 'known') return { ok: true };
+			if (refused) return { ok: false, error: refused };
+			const initiator = store.loadFinalOpening(id)!.isInitiator;
+			checkAuthor([change], true, initiator);
+			assetUpdateAdmissionLedger(store, id, outbox, change);
+			bytes = encodeAssetUpdateIntent(id, initiator, [change], 2).toString(
+				'hex'
+			);
+		} catch (error) {
+			return { ok: false, error: errorText(error) };
+		}
+		const record: IAssetUpdateOutboxRecord = {
+			kind: 'asset-update-outbox',
+			bytes
+		};
+		try {
+			store.appendAssetSpliceEvent(
+				id,
+				store.readAssetSpliceJournal(id),
+				record
+			);
+		} catch (error) {
+			// The device may have committed before the wallet's insert threw: the
+			// next read copies its entry (v1.1 MUST-6). Refused only when a read
+			// shows the record absent.
+			let last: { kind?: string; bytes?: string } | undefined = record;
+			try {
+				last = store
+					.readAssetSpliceJournal<{ kind?: string; bytes?: string }>(id)
+					.records.at(-1);
+			} catch {
+				// Unread, the record may exist; a link without one is dropped at
+				// the next block (the note's restart row 1).
+			}
+			if (last?.kind !== record.kind || last.bytes !== bytes)
+				return { ok: false, error: errorText(error) };
+		}
+		this.outboxed.add(id);
+		this.queuePump(id);
+		return { ok: true };
+	}
+	/**
+	 * The start pass of a channel of the profile (#2187 Step 3b, v1.1
+	 * SHOULD-1): the pump's closes and their deliveries, in the channel's
+	 * queue, whatever the connection. The channel then runs at each block.
+	 */
+	deliver(id: string): void {
+		if (!this.payments?.enabled(id)) return;
+		this.outboxed.add(id);
+		void this.run(id, async (): Promise<void> => {
+			this.closes(id);
+		}).catch((e): void => this.failed(id, e));
+	}
+	/**
+	 * Queue one pump step (#2187 Step 3b, section 4): none for a channel off
+	 * the profile, which leaves the block's set before any read (v1.1
+	 * SHOULD-6). A step queued already reads everything again.
+	 */
+	private queuePump(id: string): void {
+		let enabled: boolean;
+		try {
+			enabled = !!this.payments?.enabled(id);
+		} catch (error) {
+			// A trigger never throws: admit's change is written by now, and the
+			// yield's timer has no caller. The channel stays outboxed, so the
+			// next block tries again (#2187 Step 3b, section 4). No step ran,
+			// so no round is marked stuck.
+			this.report(id, String(error));
+			return;
+		}
+		if (!enabled) {
+			this.outboxed.delete(id);
+			return;
+		}
+		if (this.pumps.has(id)) return;
+		this.pumps.add(id);
+		void this.run(id, async (): Promise<void> => {
+			this.pumps.delete(id);
+			await this.pump(id);
+		}).catch((e): void => {
+			this.pumps.delete(id);
+			this.failed(id, e);
+		});
+	}
+	/** One pump step (#2187 Step 3b, section 4 as renumbered by v1.1 MUST-1). */
+	private async pump(id: string): Promise<void> {
+		if (!this.payments?.enabled(id)) {
+			this.outboxed.delete(id);
+			return;
+		}
+		// 1. The closes, whatever the connection or the funding.
+		if (this.closes(id)) return;
+		// 2. Connected, with its funding verified.
+		const p = this.channel(id);
+		if (!p || !this.currentHeight(id)) return;
+		const current = this.connectionCurrent(id, p.peer);
+		const store = this.runtime.storage;
+		for (;;) {
+			const outbox = assetUpdateOutbox(store, id);
+			if (!outbox.outbox) return;
+			const height = outbox.head.nextNumber;
+			// 3. No round over a standing record of either origin or version
+			// (3a's carried item 9), nor before 3a's replacement, which its own
+			// triggers form.
+			if (
+				this.droppedAt(id, height) ||
+				this.waits(id, p, height, !!outbox.head.inProgress)
+			)
+				return;
+			// 4. The winner's yield.
+			const y = this.yields.get(id);
+			if (y && Date.now() < y.until) return;
+			// 5 to 7. The candidates, the bounds and the longest prefix. A busy
+			// funding passes, as at step 8.
+			let formed: ReturnType<typeof formAssetUpdateRound>;
+			try {
+				formed = formAssetUpdateRound(store, id, outbox, {
+					payments: !!p.payments,
+					held: this.held(id),
+					block: this.currentHeight(id)!,
+					initiator: p.originalInitiator
+				});
+			} catch (error) {
+				if (!this.passing(id, error)) this.reportOnce(id, height, error);
+				return;
+			}
+			if (!formed) return;
+			if (formed.kind === 'close') {
+				this.close(id, formed.from, formed.cause);
+				continue;
+			}
+			// 8. The round, as startPaymentRound forms one. The own host's
+			// refusal closes its adds (v1.1 NIT-3); a passing throw leaves
+			// everything pending for the next trigger (v1.1 NIT-8).
+			try {
+				await this.local(
+					id,
+					p,
+					encodeAssetUpdateIntent(
+						id,
+						p.originalInitiator,
+						formed.changes,
+						formed.version
+					),
+					formed.changes,
+					current
+				);
+			} catch (error) {
+				const refused = error instanceof AssetUpdateRefused;
+				if (refused) this.closeAdds(id, formed.changes, 'host');
+				if (refused || !this.passing(id, error))
+					this.reportOnce(id, height, error);
+			}
+			return;
+		}
+	}
+	/**
+	 * The pump's step 1 (#2187 Step 3b, section 4 with v1.1 MUST-1 and
+	 * MUST-5), whatever the connection or the funding. An exit closes every
+	 * pending add outside a round this side signed for the peer, and ends
+	 * the step. This side's own stalled version 2 record closes its adds, and
+	 * the opener drops it for 3a's replacement. Otherwise the lowest add
+	 * whose expiry reaches the tip plus 24 closes, unless a record standing
+	 * at the next height carries it. Unacked deliveries then go again. True
+	 * when the step ends here: an exit, or nothing pending or unacked.
+	 */
+	private closes(id: string): boolean {
+		const store = this.runtime.storage;
+		const outbox = assetUpdateOutbox(store, id);
+		if (!outbox.outbox && !outbox.undelivered.length) {
+			this.outboxed.delete(id);
+			return true;
+		}
+		const head = outbox.head,
+			height = head.nextNumber;
+		const opening = store.loadFinalDaemonOpening(id);
+		if (opening?.exitToBroadcast) {
+			// The round at the next height may be on a commitment the peer holds
+			// once this side signed it; the chain resolves its adds (Step 6).
+			const signed =
+				head.inProgress &&
+				assetUpdateHistory(store, id).stages.has(height + '/local-commits')
+					? localAdds(head.inProgress.changes)
+					: [];
+			const first = outbox.adds.find(
+				(e): boolean => !signed.includes(e.change.htlc.id)
+			);
+			if (first) this.close(id, first.change.htlc.id, 'exit');
+			else this.deliverCloses(id, outbox.undelivered);
+			return true;
+		}
+		const standing = this.remembered(id, height);
+		const own = standing?.entry.origin ? standing : undefined;
+		const stalled = !!own && this.stalled(id, height, own);
+		// A record of this side whose adds a close already names carries
+		// none of the pending ones: the acceptor's stalled record stands
+		// until its next round, and the ids it names may since carry new
+		// adds, which close only by their own causes.
+		const closed = !!own && this.closedSince(id, own.entry, own.changes);
+		// A pending add's round past its margin can never be staged; no stage
+		// here means none at the peer (3a 4.4). Its adds and every later one
+		// are the pending tail, so nothing is left to expire.
+		if (stalled && !closed) this.closeAdds(id, own!.changes, 'expiry');
+		if (stalled && opening?.candidate.isInitiator) {
+			store.appendAssetSpliceEvent(id, store.readAssetSpliceJournal(id), {
+				kind: 'asset-update-dropped',
+				height: own!.entry.height,
+				attempt: own!.entry.attempt
+			} satisfies AssetUpdateEndRecord);
+			this.replacing.add(id);
+			return false;
+		}
+		if (stalled && !closed) return false;
+		const carried = own && !closed ? localAdds(own.changes) : [];
+		const tip = this.payments!.tip();
+		const expiring = outbox.adds.find(
+			(e): boolean =>
+				e.change.htlc.cltvExpiry <= tip + ADD_MARGIN &&
+				!carried.includes(e.change.htlc.id)
+		);
+		if (expiring) this.close(id, expiring.change.htlc.id, 'expiry');
+		else this.deliverCloses(id, outbox.undelivered);
+		return false;
+	}
+	/**
+	 * The pump's step 3 (#2187 Step 3b, section 4 with v1.1 MUST-5): a round
+	 * in progress or a standing record holds the height. A stalled version 2
+	 * record is passed over by its acceptor origin, and by the opener as its
+	 * receiver, whose next round then replaces it on both sides.
+	 */
+	private waits(
+		id: string,
+		p: Params,
+		height: bigint,
+		inProgress: boolean
+	): boolean {
+		const standing = this.remembered(id, height);
+		if (!standing) return inProgress;
+		return !(
+			standing.entry.origin !== p.originalInitiator &&
+			this.stalled(id, height, standing)
+		);
+	}
+	/**
+	 * A version 2 record with no stage on this side and an add within the
+	 * ledger's window of the tip, which can never be staged (#2187 Step 3b,
+	 * v1.1 MUST-5).
+	 */
+	private stalled(
+		id: string,
+		height: bigint,
+		standing: {
+			version: AssetUpdateIntentVersion;
+			changes: AssetUpdateChange[];
+		}
+	): boolean {
+		return (
+			standing.version === 2 &&
+			!this.staged(id, height) &&
+			stalledAssetUpdate(standing.changes, this.payments!.tip())
+		);
+	}
+	/** The opener's own start passes over the acceptor's stalled record (#2187 Step 3b, v1.1 MUST-5). */
+	private stalledPeer(id: string, p: Params, height: bigint): boolean {
+		if (!p.originalInitiator || !this.payments?.enabled(id)) return false;
+		const standing = this.remembered(id, height);
+		return (
+			!!standing && !standing.entry.origin && this.stalled(id, height, standing)
+		);
+	}
+	/** Close the lowest of these changes' local adds and every later pending add (#2187 Step 3b, section 5). */
+	private closeAdds(
+		id: string,
+		changes: readonly AssetUpdateChange[],
+		cause: AssetUpdateCloseCause
+	): void {
+		const ids = localAdds(changes);
+		if (ids.length)
+			this.close(
+				id,
+				ids.reduce((a, b): bigint => (b < a ? b : a)),
+				cause
+			);
+	}
+	/**
+	 * The never-offered close (#2187 Step 3b, section 5): one record names
+	 * every pending add from `from` up, ascending, and each is delivered in
+	 * the same step.
+	 */
+	private close(id: string, from: bigint, cause: AssetUpdateCloseCause): void {
+		const store = this.runtime.storage;
+		const outbox = assetUpdateOutbox(store, id);
+		const ids = outbox.adds
+			.map((e): bigint => e.change.htlc.id)
+			.filter((k): boolean => k >= from);
+		if (ids.length) {
+			const record: IAssetUpdateClosedRecord = {
+				kind: 'asset-update-closed',
+				serial: outbox.closes.length + 1,
+				ids: ids.map(String),
+				cause,
+				height: String(outbox.head.nextNumber)
+			};
+			store.appendAssetSpliceEvent(
+				id,
+				store.readAssetSpliceJournal(id),
+				record
+			);
+		}
+		this.deliverCloses(id);
+	}
+	/**
+	 * The never-offered deliveries not yet acked, in order (#2187 Step 3b,
+	 * section 5 with v1.1 SHOULD-4 (a)): each acked once its consumer
+	 * returns, with the head read just before. A throw stops the pass and is
+	 * reported; the pass runs again at the next trigger.
+	 */
+	private deliverCloses(
+		id: string,
+		list?: readonly { serial: number; index: number; htlcId: bigint }[]
+	): void {
+		const port = this.payments;
+		if (!port || this.delivering.has(id)) return;
+		this.delivering.add(id);
+		try {
+			const store = this.runtime.storage;
+			for (const d of list ?? assetUpdateOutbox(store, id).undelivered) {
+				try {
+					port.deliver(id, { kind: 'never-offered', htlcId: d.htlcId });
+				} catch (error) {
+					this.report(
+						id,
+						String(
+							Error(ASSET_UPDATE_OUTBOX_TEXTS.neverOffered + errorText(error))
+						)
+					);
+					return;
+				}
+				const ack: IAssetUpdateDeliveredRecord = {
+					kind: 'asset-update-delivered',
+					closed: d.serial,
+					index: d.index
+				};
+				store.appendAssetSpliceEvent(id, store.readAssetSpliceJournal(id), ack);
+			}
+		} finally {
+			this.delivering.delete(id);
+		}
+	}
+	/**
+	 * Whether a session's version 2 intent carries a local add that a close
+	 * after its record names: the bar (#2187 Step 3b, section 5 with v1.1
+	 * NIT-4). Every close is written in the channel's queue.
+	 */
+	private barred(s: Session): boolean {
+		return s.version === 2 && this.closedSince(s.id, s.entry, s.changes);
+	}
+	/**
+	 * Whether a close after this record names one of its local adds (#2187
+	 * Step 3b, section 5): its adds are closed already, and an id it names
+	 * may since carry a new add.
+	 */
+	private closedSince(
+		id: string,
+		entry: Entry,
+		changes: readonly AssetUpdateChange[]
+	): boolean {
+		const adds = localAdds(changes).map(String);
+		if (!adds.length) return false;
+		const records = this.runtime.storage.readAssetSpliceJournal<{
+			kind: string;
+			height?: string;
+			attempt?: string;
+			ids?: string[];
+		}>(id).records;
+		let at = -1;
+		for (const [i, r] of records.entries())
+			if (
+				r.kind === 'asset-update-peer' &&
+				r.height === entry.height &&
+				r.attempt === entry.attempt
+			)
+				at = i;
+		return records
+			.slice(at + 1)
+			.some(
+				(r): boolean =>
+					r.kind === 'asset-update-closed' &&
+					!!r.ids?.some((k): boolean => adds.includes(k))
+			);
+	}
+	/** A passing throw at the pump's round (v1.1 NIT-8): the next trigger tries again. */
+	private passing(id: string, error: unknown): boolean {
+		const text = errorText(error);
+		return (
+			error instanceof AssetUpdateFundingBusy ||
+			error instanceof AssetUpdateFundingUnavailable ||
+			text === this.refusal(id) ||
+			text === ASSET_CONVERSION_TEXTS.held ||
+			text === 'Asset update channel disconnected before admission' ||
+			text === 'Another asset update is awaiting settlement' ||
+			text === 'Another asset update has priority at this height'
+		);
+	}
+	/** The pump's report of a host refusal or a lasting throw, once per height (v1.1 NIT-8). */
+	private reportOnce(id: string, height: bigint, error: unknown): void {
+		const key = height + '/' + String(error);
+		if (this.reported.get(id) === key) return;
+		this.reported.set(id, key);
+		this.report(id, String(error));
+	}
+	/**
+	 * A round's end (#2187 Step 3b, sections 4 and 6): the opener that won a
+	 * crossing at this height yields the next for up to a second, then the
+	 * pump runs.
+	 */
+	private roundEnded(id: string, peer: string, height: bigint): void {
+		if (this.won.get(id) === height) {
+			this.won.delete(id);
+			this.endYield(id);
+			const timer = setTimeout((): void => {
+				if (this.yields.get(id)?.timer === timer) this.yields.delete(id);
+				this.queuePump(id);
+			}, YIELD_MS);
+			timer.unref?.();
+			this.yields.set(id, { peer, until: Date.now() + YIELD_MS, timer });
+		}
+		this.queuePump(id);
+	}
+	/** The yield ends at the peer's layout or a disconnect (#2187 Step 3b, section 6). */
+	private endYield(id: string): void {
+		const y = this.yields.get(id);
+		if (!y) return;
+		clearTimeout(y.timer);
+		this.yields.delete(id);
 	}
 }

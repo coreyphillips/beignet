@@ -511,6 +511,18 @@ export interface IPaymentsWorldOptions {
 	payments?: boolean[];
 	/** Each side's host (default `assetUpdateTestHost(i)`). */
 	hosts?: (i: number) => PaymentsHost;
+	/**
+	 * #2187 Step 3b1: each side's outbox port, passed as the transport's
+	 * trailing parameter. Opt-in: absent, the transports are built as before.
+	 */
+	port?: (i: number) => unknown;
+	/** #2187 Step 3b1: whether a conversion holds side i (default never). Opt-in. */
+	held?: (i: number) => boolean;
+	/**
+	 * #2187 Step 3b1: side i's manager sees no channel (its peer away, or an
+	 * exit) while `away[i]` is true. Opt-in; the test may change the array.
+	 */
+	away?: boolean[];
 }
 
 /** The funded pair of `setupFundedAssetUpdatePair`. */
@@ -597,18 +609,25 @@ export async function paymentsWorld(
 		(i): PaymentsHost => options.hosts?.(i) ?? assetUpdateTestHost(i)
 	);
 	const peerOf = (i: number): string => f.devices[1 - i].party.binding.nodeId;
+	// The port is a trailing parameter of the transport's constructor that
+	// an earlier build does not have (#2187 Step 3b1).
+	const Transport = AssetSpliceUpdateTransport as unknown as new (
+		...args: unknown[]
+	) => AssetSpliceUpdateTransport;
 	const build = (i: number): AssetSpliceUpdateTransport =>
-		new AssetSpliceUpdateTransport(
+		new Transport(
 			{ storage: f.devices[i].store, root: f.devices[i].party.root },
 			hosts[i],
 			() =>
-				({
-					peer: peerOf(i),
-					originalInitiator: i === 0,
-					payments: payments[i]
-				}) as never,
+				options.away?.[i]
+					? undefined
+					: ({
+							peer: peerOf(i),
+							originalInitiator: i === 0,
+							payments: payments[i]
+					  } as never),
 			() => heights[i],
-			(_p, type, wire) => {
+			(_p: string, type: number, wire: Buffer) => {
 				const m: IUpdateFrame = { from: i, type, wire };
 				if (type === BEIGNET_CUSTOM_MESSAGE_TYPE) {
 					m.payload = decodeCustomMessage(wire).payload;
@@ -618,10 +637,11 @@ export async function paymentsWorld(
 				if (!drop[i](m)) pending.push(m);
 			},
 			async () => undefined,
-			(_id, e) => errors[i].push(e),
+			(_id: string, e: string) => errors[i].push(e),
 			() => false,
-			() => false,
-			() => refusals[i]
+			(): boolean => options.held?.(i) ?? false,
+			() => refusals[i],
+			...(options.port ? [options.port(i)] : [])
 		);
 	const sides = [build(0), build(1)];
 	const idle = (): boolean =>

@@ -68,7 +68,7 @@ Each row was read at `e768e977`, and those marked "checked" were run on a scratc
   - **The head counts the peer's standing version 2 record** as the round in progress until the receiver stages, so its starts and asset splices wait during that window.
   - **An acceptor drops nothing.** Its own next round at that height replaces its own record (`:274-281`). An acceptor drop with nothing to send would leave the opener's starts refused for good.
   - **The one version 2 replay to a peer without 465** is the acceptor's own unacknowledged version 2 intent. An opener of this build takes it (it remembers it) or answers it with `layout_refused`, and an earlier build refuses it before recording it (`asset-splice-update-transport.ts:261`). Every new version 2 intent needs the pair.
-- With the pair negotiated, `startAssetSpliceUpdate` takes fee changes only. Adds, fulfils and fails belong to the payment layer and to the ids of its outbox.
+- With the pair negotiated, `startAssetSpliceUpdate` takes fee changes only. With the switch on it does so on every channel of the profile, pair or not, so the outbox is the only author of the node's adds and resolutions there. Adds, fulfils and fails belong to the payment layer and to the ids of its outbox.
 
 **The intent.** Version 2 keeps version 1's canonical JSON, re-encoded on decode and compared byte for byte (`asset-splice-update-intent.ts:157`): `[2, channelId, changes]`, at most 967 changes and 65,533 bytes (`:35`, `:70-72`). "Offerer" is the role (`initiator` or `acceptor`) of the side that offered the HTLC.
 
@@ -110,8 +110,8 @@ Between two peers with the pair, subtype 100 gains a phase, `layout_refused`: th
 **One author per round.** Every change in a round is its author's: its own adds, its fulfils and fails of HTLCs the other side offered, and fee changes from the opener only (`asset-splice-update-transport.ts:118-134`). Unchanged.
 
 **The outbox.** On a channel of the profile, `addHtlc`, `fulfillHtlc`, `failHtlc` and `failMalformedHtlc` do not start a round. Each writes one record, `asset-update-outbox`, to the channel's asset journal and returns. The transport drains the outbox into rounds.
-- **Admitted means written.** The call answers `{ ok: true }` once that write has committed, and `{ ok: false }` only when nothing was written. An admitted change is never answered refused later: it commits, or an add ends as never offered and is delivered so (below). (Step 1's diff review, MUST-1: an add answered refused while the ledger held it.)
-- **Checked at admission,** against the ledger after every change still pending in the outbox: the author, the HTLC id, every limit above, the reserve, the conversion's refusal and hold (`asset-splice-update-transport.ts:350-356`), a requested exit, the pair and the switch. A refusal here leaves nothing behind. Units are not checked here, since the engine holds none: the hosts check them (`checkAssetUpdate`, below).
+- **Admitted means written.** The call answers `{ ok: true }` once that write has committed, and `{ ok: false }` only when nothing was written. An admitted change is never answered refused later: it commits, or an add ends as never offered and is delivered so (below). (Step 1's diff review, MUST-1: an add answered refused while the ledger held it.) If the write throws, a fresh read decides, since the signer's entry commits before the wallet row and the next read copies it in: the record found, or a read that throws too, answers ok.
+- **Checked at admission,** against the ledger after every change still pending in the outbox: the author, the HTLC id, every limit above, the reserve, the conversion's refusal and hold (`asset-splice-update-transport.ts:350-356`), a requested exit, the pair and the switch. A refusal here leaves nothing behind. The ledger runs at block 0, since its window test comes before the reserve and another HTLC's window must not refuse an add that can wait. The add's own expiry is checked apart: more than 24 blocks past the tip, and at most 5,040. An add carries 1 to 483 allocations, since the ledger takes one with none. A resolution runs after the pending resolutions only, so no pending add refuses a settle. Units are not checked here, since the engine holds none: the hosts check them (`checkAssetUpdate`, below).
 - **The id of an add** is fixed at admission: the latest committed `nextLocalId` plus the adds still pending in the outbox. The ledger takes this side's adds only in id order (ledger `:225`), so no id is ever skipped.
   - The caller passes the id it prepared for as `expectedHtlcId`. It reads that id from this view, never from a `Channel` or the plain final ledger (Step 1's lesson: an outgoing id from the wrong ledger).
   - A different id is refused ("Asset HTLC parameters cannot be admitted").
@@ -119,20 +119,25 @@ Between two peers with the pair, subtype 100 gains a phase, `layout_refused`: th
 - **Idempotent per HTLC.** A second fulfil of one HTLC with the same preimage, or a second identical fail, answers ok and writes nothing. A fulfil after a fail, or the reverse, is refused ("Multiple resolutions for one HTLC").
 - **Batching.** A round takes the outbox's fulfils, fails and malformed fails first, oldest first, then its adds in id order, while the intent stays within its bounds and the ledger accepts it.
   - It tries the longest such prefix first, since the ledger refuses a round that removes one of two HTLCs inside 18 blocks and commits one that removes both (checked).
-  - An add the ledger refuses when its round is formed (its reserve after a fee change or a splice, its expiry) is closed as never offered, never left at the head of the outbox.
+  - An add the ledger refuses when its round is formed (its reserve after a fee change or a splice, its expiry) is closed as never offered, never left at the head of the outbox. A lone first add that the ledger refuses at block 0 (its reserve) closes too, so it never holds back the sends behind it.
+  - Without the pair, a round carries resolutions only, each malformed fail as its 34-byte fail, and the pending adds close as never offered, since such a peer reads no version 2 intent.
   - A round starts when the outbox holds a change, the channel is connected with its funding verified, and no round is in progress.
-- **Done** once a round that carries the change is bilaterally irrevocable: both revocations are on disk (`asset-splice-update-batch.ts:189-194`). That is read from the journal, with no second write. Done records stay in the journal: "pending" below means not yet done.
+- **Done** once a round that carries the change is bilaterally irrevocable: both revocations are on disk (`asset-splice-update-batch.ts:189-194`). That is derived from the acknowledged head, with no second write: an add once the head's next local id passes it, a resolution once the head's committed state no longer holds that peer HTLC. Done records stay in the journal: "pending" below means not yet done.
 - **Never offered.** An admitted add can end before it is offered:
   - **When.** Its round has not reached this side's `commitment_signed` (the round's `local-commits` stage), and one of these holds:
-    - an exit is requested;
+    - an exit is requested, checked at each trigger whatever the connection;
+    - its expiry comes within 24 blocks of the tip while it waits, checked at each trigger whatever the connection, unless a record of this side standing at the next height carries it;
+    - the peer loses the pair;
     - the ledger refuses the add itself when its round is formed (its reserve, or its expiry within 24 blocks). A refusal only because of another HTLC's window does not count: the add waits;
     - its round is refused (`layout_refused`, or this side's own `checkAssetUpdate` or ledger before the round is recorded).
 
-    An add whose round this side remembered and the peer has not refused waits for that round, or for an exit.
-  - **How.** The add is closed by a journal record together with every later add of the outbox, in id order, and each is delivered like a peer change as `htlc:never-offered`.
-  - **The id again.** The next add is admitted at the lowest closed id, and only once every closed add's delivery is acked and its link deleted. Until then an add on the channel is refused (`ASSET_HTLC_NOT_ADMITTED`).
+    A `layout_refused` for another HTLC's window ("A pending asset HTLC needs a timely chain exit") closes nothing: the round's changes wait for the next trigger. An add whose round this side remembered and the peer has not refused waits for that round, or for an exit.
+  - **How.** The add is closed by a journal record (`asset-update-closed`) together with every later add of the outbox, in id order, and each is delivered like a peer change as `htlc:never-offered`, then acked (`asset-update-delivered`). The closes and their deliveries run at start (`deliverAssetSpliceUpdates`), after each admission, at each round's end, at each block and at each reestablish.
+  - **The id again.** The next add is admitted at the lowest closed id, and only once every closed add's delivery is acked and its link deleted. Until then an add on the channel is refused (`ASSET_HTLC_NOT_ADMITTED`). The link's half is the node's: its listener deletes the part's mapping or the forward's link before it returns, and Step 1's held-link refusal covers a delete that failed.
   - **The bar.** This side never writes a stage of a round that carries a closed add, so a reorganisation that lowers the tip cannot commit it after its payment failed.
   - **Otherwise.** An add whose round did reach `commitment_signed` may be on a commitment the peer holds (`inFlightAssetUpdates`), so the chain resolves it.
+
+**A stalled round.** A version 2 record at the next height, with no stage on this side and an add within 18 blocks of the tip, can never be staged, so it would hold the height for good. Both sides drop it, since a version 2 receiver stages nothing before the origin's offer. Its origin closes its adds and every later one, once: an id it names may then carry a new add, which closes only by its own causes. An opener origin also writes `asset-update-dropped` for 3a's replacement, and an acceptor origin's next round replaces its record on both sides. The opener as its receiver forms its next round over it, which replaces it on both sides. A round past its offer cannot be taken back: if its add comes within 18 blocks of the tip, the channel's rounds stop until a force close, so Step 6's deadline arm must request that exit too.
 
 **A round that cannot run**
 - **The host checks first.** A host that declares `assetSplicePaymentsVersion: 1` supplies `checkAssetUpdate(round)`, synchronous, which judges each add's allocations against its units and each host record. Each side calls it when it forms a round and when a peer's layout arrives, before the round's record and its `intent` and `offer` stages are written (`asset-splice-update-batch.ts:500-534`). A host without its era lookups for a conversion-created era refuses here, before the offer, never inside the round.
@@ -144,6 +149,8 @@ Between two peers with the pair, subtype 100 gains a phase, `layout_refused`: th
 - **The opener wins.** Two intents at one height: the opener's wins, as today (`asset-splice-update-transport.ts:275-281`). The other side's intent is replaced in its journal. Its outbox changes stay and go at the next height under the same ids.
 - **The winner yields.** The side whose intent won a crossing starts no round at the next height until the other side's intent arrives, or for one second after its own round completes. Without this, a busy opener would win every crossing and hold the other side's fulfils back. The opener is usually the primary, since it opens the wallet's channel. The rule is local, so the wire does not change.
 - **Nothing recorded twice.** The outbox retries, not the caller, and the HTLC is recorded once, in the round that commits it.
+
+**The journal's cost.** One round already makes about 400 whole-journal reads and 13 appends on each side, each read about 0.05 ms per record, and adds about 29 KB to the journal (54 KB with an add). So a round's cost grows with the journal: 3.2 s a side at 146 records. A cached journal reader, which decrypts only the records after its last one, comes before Step 4's fund-relevant work.
 
 **Messages outside the round.** A peer's `update_add_htlc` on such a channel is still dropped (`channel-manager.ts:7244-7258`). A peer that sets the pair never sends one there.
 
@@ -452,6 +459,8 @@ Each step is a pull request into `feat/profile-payments`, with tests first. "Sur
 
 H1 and H2 test against a stand-in of the engine's hooks until Step 6, since the switch is internal and off until then (`src/lightning/channel/auxiliary-switch.ts`, "the package does not export it"). Their integration against a packed engine runs once Step 6 turns the switch on, before H3. No step turns payments on early.
 
+A cached journal reader lands as its own pull request after Step 3 and before Step 4 ("The journal's cost", above).
+
 The engine's total is 5,650 to 9,350 source lines. Corrections to the survey's split:
 - Step 3 grows by the outbox, the refusal phase, the never-offered close, the version rules and the two delivery streams, which the survey did not size.
 - Step 6 gains the claim by decision, the fail back at 6 blocks, and the sponsor inputs, reservation and raises.
@@ -501,6 +510,7 @@ Decided here:
 35. A profile leg's ask mark, terms and leg ends go in a node row with its link; history uses the existing column, with no schema change.
 36. H1 and H2 run against a stand-in until Step 6; Step 7's regtest runs on the wallet host after H3, since a stand-in cannot show quotes or values.
 37. Step 3a: the receiver of a version 2 layout stages only after the origin's offer, and only the opener drops, with no stage on its side and the pair not negotiated, then forms a replacement at that height, since an acceptor's stages cannot be taken back and an acceptor drop could freeze the opener.
+38. Step 3b: the outbox's closes and their deliveries run at each trigger whatever the connection; without the pair the adds close and the resolutions go as version 1; a stalled version 2 round with no stage on this side is dropped by both sides; and with the switch on, `startAssetSpliceUpdate` takes fees only on a channel of the profile, pair or not, so the outbox is the only author of the node's changes there.
 
 **Open questions for the owner**
 

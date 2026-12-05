@@ -3558,6 +3558,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Channels and forward linkage are loaded: settle every held
 		// forward whose outcome those durable facts already decide.
 		this.asyncPaymentManager.reconcile();
+		// Links, payments and preimages are loaded, and no peer is dialled
+		// yet: each asset channel of the private splice profile runs its
+		// never-offered closes and deliveries (#2187 Step 3b, v1.1 SHOULD-1).
+		this.channelManager.deliverAssetSpliceUpdates();
 		// One-time snapshot-content repair: heads compacted by an older
 		// release omitted deleted channels' key-index rows, and a quiet
 		// upgraded node might never write a replacement frame. Forcing a
