@@ -781,7 +781,8 @@ export class AssetSpliceUpdateTransport {
 		// SHOULD-2), and the next trigger forms again.
 		if (
 			this.payments?.enabled(id) &&
-			!f.bytes.equals(Buffer.from(ASSET_UPDATE_OUTBOX_TEXTS.window))
+			!f.bytes.equals(Buffer.from(ASSET_UPDATE_OUTBOX_TEXTS.window)) &&
+			!this.closedSince(id, e.entry, e.changes)
 		)
 			this.closeAdds(id, e.changes, 'refused');
 		return 'Asset update refused by the peer: ' + declineReason(f.bytes);
@@ -1565,7 +1566,17 @@ export class AssetSpliceUpdateTransport {
 	 * SHOULD-6). A step queued already reads everything again.
 	 */
 	private queuePump(id: string): void {
-		if (!this.payments?.enabled(id)) {
+		let enabled: boolean;
+		try {
+			enabled = !!this.payments?.enabled(id);
+		} catch (error) {
+			// A trigger never throws: admit's change is written by now, and the
+			// yield's timer has no caller. The channel stays outboxed, so the
+			// next block tries again (#2187 Step 3b, section 4).
+			this.failed(id, error);
+			return;
+		}
+		if (!enabled) {
 			this.outboxed.delete(id);
 			return;
 		}
@@ -1687,22 +1698,28 @@ export class AssetSpliceUpdateTransport {
 			return true;
 		}
 		const standing = this.remembered(id, height);
-		if (standing?.entry.origin && this.stalled(id, height, standing)) {
-			// A pending add's round past its margin can never be staged; no
-			// stage here means none at the peer (3a 4.4). Its adds and every
-			// later one are the pending tail, so nothing is left to expire.
-			this.closeAdds(id, standing.changes, 'expiry');
-			if (opening?.candidate.isInitiator) {
-				store.appendAssetSpliceEvent(id, store.readAssetSpliceJournal(id), {
-					kind: 'asset-update-dropped',
-					height: standing.entry.height,
-					attempt: standing.entry.attempt
-				} satisfies AssetUpdateEndRecord);
-				this.replacing.add(id);
-			}
+		const own = standing?.entry.origin ? standing : undefined;
+		const stalled = !!own && this.stalled(id, height, own);
+		// A record of this side whose adds a close already names carries
+		// none of the pending ones: the acceptor's stalled record stands
+		// until its next round, and the ids it names may since carry new
+		// adds, which close only by their own causes.
+		const closed = !!own && this.closedSince(id, own.entry, own.changes);
+		// A pending add's round past its margin can never be staged; no stage
+		// here means none at the peer (3a 4.4). Its adds and every later one
+		// are the pending tail, so nothing is left to expire.
+		if (stalled && !closed) this.closeAdds(id, own!.changes, 'expiry');
+		if (stalled && opening?.candidate.isInitiator) {
+			store.appendAssetSpliceEvent(id, store.readAssetSpliceJournal(id), {
+				kind: 'asset-update-dropped',
+				height: own!.entry.height,
+				attempt: own!.entry.attempt
+			} satisfies AssetUpdateEndRecord);
+			this.replacing.add(id);
 			return false;
 		}
-		const carried = standing?.entry.origin ? localAdds(standing.changes) : [];
+		if (stalled && !closed) return false;
+		const carried = own && !closed ? localAdds(own.changes) : [];
 		const tip = this.payments!.tip();
 		const expiring = outbox.adds.find(
 			(e): boolean =>
@@ -1844,21 +1861,32 @@ export class AssetSpliceUpdateTransport {
 	 * NIT-4). Every close is written in the channel's queue.
 	 */
 	private barred(s: Session): boolean {
-		if (s.version !== 2) return false;
-		const adds = localAdds(s.changes).map(String);
+		return s.version === 2 && this.closedSince(s.id, s.entry, s.changes);
+	}
+	/**
+	 * Whether a close after this record names one of its local adds (#2187
+	 * Step 3b, section 5): its adds are closed already, and an id it names
+	 * may since carry a new add.
+	 */
+	private closedSince(
+		id: string,
+		entry: Entry,
+		changes: readonly AssetUpdateChange[]
+	): boolean {
+		const adds = localAdds(changes).map(String);
 		if (!adds.length) return false;
 		const records = this.runtime.storage.readAssetSpliceJournal<{
 			kind: string;
 			height?: string;
 			attempt?: string;
 			ids?: string[];
-		}>(s.id).records;
+		}>(id).records;
 		let at = -1;
 		for (const [i, r] of records.entries())
 			if (
 				r.kind === 'asset-update-peer' &&
-				r.height === s.entry.height &&
-				r.attempt === s.entry.attempt
+				r.height === entry.height &&
+				r.attempt === entry.attempt
 			)
 				at = i;
 		return records
