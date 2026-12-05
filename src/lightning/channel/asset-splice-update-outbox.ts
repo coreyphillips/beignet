@@ -55,6 +55,8 @@ export interface IAssetUpdateOutcome {
 	direction: HtlcDirection;
 	paymentHash: Buffer;
 	auxiliaryAmount: bigint;
+	/** The removed HTLC's units by issuance (#2187 Step 4a, section 5). */
+	allocations: { assetId: string; units: bigint }[];
 	outcome: 'fulfilled' | 'failed';
 }
 /**

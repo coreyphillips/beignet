@@ -2977,18 +2977,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 
 	/**
 	 * Tell the host one removal of an asset HTLC on a channel of the private
-	 * splice profile (#2187 Step 3b, section 8). Only a host that declares
-	 * the payments version is called, and only with the switch on (the
-	 * port's predicate). Its context has no `state` until Step 4 makes it
-	 * optional and adds the allocations: hence the one cast.
+	 * splice profile (#2187 Step 3b, section 8), with its allocations and no
+	 * `state` (#2187 Step 4a, section 5). Only a host that declares the
+	 * payments version is called, and only with the switch on (the port's
+	 * predicate). The peer falls back to the stored session, so a channel of
+	 * the profile always has one; with none the outcome stays unacked
+	 * (v1.1 NIT-2).
 	 */
 	private assetOutcome(channelId: Buffer, outcome: IAssetUpdateOutcome): void {
 		const callback = this.config.auxiliaryChannels?.onHtlcResolved;
-		callback?.({
-			...outcome,
-			channelId,
-			peerPubkey: this.getPeerForChannel(channelId)
-		} as unknown as Parameters<NonNullable<typeof callback>>[0]);
+		const peerPubkey = this.getPeerForChannel(channelId);
+		if (!peerPubkey) throw new Error('Missing original asset update wallet');
+		callback?.({ ...outcome, channelId, peerPubkey });
 	}
 
 	/**

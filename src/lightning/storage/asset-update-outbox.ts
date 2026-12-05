@@ -327,6 +327,13 @@ function outcomeOf(
 			(sum, a): bigint => sum + BigInt(a.units),
 			0n
 		),
+		// The removed HTLC's units by issuance (#2187 Step 4a, section 5).
+		allocations: htlc.allocations.map(
+			(a): { assetId: string; units: bigint } => ({
+				assetId: a.assetId,
+				units: BigInt(a.units)
+			})
+		),
 		outcome: c.kind === 'fulfill' ? 'fulfilled' : 'failed'
 	};
 }
