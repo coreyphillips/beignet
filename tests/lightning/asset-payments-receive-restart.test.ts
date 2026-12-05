@@ -5,7 +5,9 @@
  * block: false }`, v1.1 SHOULD-6).
  *
  * - R4 (5, 6): a stop between the decision and the fulfil's admission:
- *   at start, before any block or connection, the outbox lists the fulfil.
+ *   at start, before any block or connection, the outbox lists the fulfil
+ *   (read the moment the node's construction returns, before its chain
+ *   watcher's first header runs its block work).
  *   For one HTLC, a set (M3's second part) and a hold (D1, held through
  *   the stop: v1.1 MUST-3's held re-drive).
  * - R5: a set part dispatched again at the first reestablish after a
@@ -101,10 +103,15 @@ describe('Routed asset payments: receives across a stop (#2187 Step 4b, section 
 					w.receiver.store.loadPayment(inv.paymentHash.toString('hex'))?.status
 				).to.equal('COMPLETED');
 				expect(pendingOf(w.receiver.store, w.p.id)).to.deep.equal([]);
-				await w.crash(R, { connect: false, block: false });
-				expect(pendingOf(w.receiver.store, w.p.id)).to.deep.equal([
-					'fulfill 0'
-				]);
+				let atStart: string[] = [];
+				await w.crash(R, {
+					connect: false,
+					block: false,
+					onBuilt: (): void => {
+						atStart = pendingOf(w.receiver.store, w.p.id);
+					}
+				});
+				expect(atStart).to.deep.equal(['fulfill 0']);
 				w.align(R);
 				await w.reconnect();
 				await w.settle();
@@ -145,8 +152,15 @@ describe('Routed asset payments: receives across a stop (#2187 Step 4b, section 
 				'COMPLETED',
 				[w.p.id + ':0', w.p.id + ':1']
 			]);
-			await w.crash(R, { connect: false, block: false });
-			expect(pendingOf(w.receiver.store, w.p.id)).to.include('fulfill 1');
+			let atStart: string[] = [];
+			await w.crash(R, {
+				connect: false,
+				block: false,
+				onBuilt: (): void => {
+					atStart = pendingOf(w.receiver.store, w.p.id);
+				}
+			});
+			expect(atStart).to.include('fulfill 1');
 			w.align(R);
 			await w.reconnect();
 			await w.settle();
@@ -185,8 +199,15 @@ describe('Routed asset payments: receives across a stop (#2187 Step 4b, section 
 			);
 			expect(w.receiver.store.loadPayment(hex)?.status).to.equal('COMPLETED');
 			expect(pendingOf(w.receiver.store, w.p.id)).to.deep.equal([]);
-			await w.crash(R, { connect: false, block: false });
-			expect(pendingOf(w.receiver.store, w.p.id)).to.deep.equal(['fulfill 0']);
+			let atStart: string[] = [];
+			await w.crash(R, {
+				connect: false,
+				block: false,
+				onBuilt: (): void => {
+					atStart = pendingOf(w.receiver.store, w.p.id);
+				}
+			});
+			expect(atStart).to.deep.equal(['fulfill 0']);
 			const settled: string[] = [];
 			w.receiver.node.on('hold:settled', () => settled.push('settled'));
 			w.align(R);

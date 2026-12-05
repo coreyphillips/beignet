@@ -36,6 +36,7 @@ import {
 } from './conversion-managers';
 import { finalTestNode, type IFinalTestNode } from './asset-conversion-node';
 import { settleLong } from './conversion-two-exits';
+import { TestChainBackend } from './auxiliary-chain';
 import { ASSET, hashOf } from './asset-payments-round';
 import { nextIdOf } from './asset-payments-outbox';
 
@@ -632,6 +633,12 @@ export interface IComeBackOptions {
 	connect?: boolean;
 	/** Give the new node the pair's tip with its block work (default true). */
 	block?: boolean;
+	/**
+	 * Called with the new node the moment its construction returns; the
+	 * chain's headers its construction subscribed to are held until then,
+	 * so it sees the start pass before any block work (opt-in).
+	 */
+	onBuilt?: (node: LightningNode) => void;
 }
 export interface IProfileNodePair {
 	p: IConversionPair;
@@ -720,7 +727,11 @@ export async function profileNodePair(
 		);
 		expect(internals(n.node).currentBlockHeight).to.equal(height);
 	};
-	const build = (i: 0 | 1, block: boolean): void => {
+	const build = (
+		i: 0 | 1,
+		block: boolean,
+		onBuilt?: (node: LightningNode) => void
+	): void => {
 		const auxiliary = {
 			receiveInParts: true,
 			valueIncomingHtlc: (c: Record<string, unknown>): unknown => {
@@ -733,11 +744,38 @@ export async function profileNodePair(
 			...options.auxiliary,
 			...(i === R ? options.receiverAuxiliary : {})
 		};
-		const n = finalTestNode(gen, {
-			wallet: { db: p.stores[i], mnemonic: tp.p.f.devices[i].mnemonic },
-			host: p.dualFunding[i],
-			auxiliary
-		});
+		// With onBuilt, the chain's headers that the node's construction
+		// subscribes to are held until onBuilt returns, so it sees the start
+		// pass alone, before any block work.
+		const proto = TestChainBackend.prototype as unknown as {
+			subscribeToHeaders(cb: (height: number) => void): Promise<void>;
+		};
+		const subscribe = proto.subscribeToHeaders;
+		const held: (() => void)[] = [];
+		let holding = !!onBuilt;
+		if (onBuilt)
+			proto.subscribeToHeaders = function (
+				this: unknown,
+				cb: (height: number) => void
+			): Promise<void> {
+				return subscribe.call(this, (tip: number): void => {
+					if (holding) held.push((): void => cb(tip));
+					else cb(tip);
+				});
+			};
+		let n: IFinalTestNode;
+		try {
+			n = finalTestNode(gen, {
+				wallet: { db: p.stores[i], mnemonic: tp.p.f.devices[i].mnemonic },
+				host: p.dualFunding[i],
+				auxiliary
+			});
+		} finally {
+			proto.subscribeToHeaders = subscribe;
+		}
+		onBuilt?.(n.node);
+		holding = false;
+		for (const header of held.splice(0)) header();
 		const m = n.node.getChannelManager() as ChannelManager;
 		(m as unknown as { peerManager: unknown }).peerManager = {
 			sendToPeer: (_peer: string, type: number, payload: Buffer): void =>
@@ -828,14 +866,14 @@ export async function profileNodePair(
 		async restart(i: 0 | 1, o: IComeBackOptions = {}): Promise<void> {
 			p.disconnect();
 			teardown(i, false);
-			build(i, o.block !== false);
+			build(i, o.block !== false, o.onBuilt);
 			if (o.connect === false) return;
 			await p.reconnect();
 			await settleLong(p);
 		},
 		async crash(i: 0 | 1, o: IComeBackOptions = {}): Promise<void> {
 			teardown(i, true);
-			build(i, o.block !== false);
+			build(i, o.block !== false, o.onBuilt);
 			p.managers[1 - i].handlePeerDisconnected(p.nodeIds[i]);
 			if (o.connect === false) return;
 			await p.reconnect();
