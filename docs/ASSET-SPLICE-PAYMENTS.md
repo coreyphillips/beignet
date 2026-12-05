@@ -172,7 +172,15 @@ Nothing is delivered before both revocations: "a committed add is acted on only 
 - **A fulfil is never read as a fail** (the same review, MUST 1). The node reads an offered HTLC as failed only from its delivered fail, or on the chain. While a peer's fulfil of it is undelivered, the node's terminal-failure test finds nothing, whatever the latest round lists.
 - **Two streams, each with its own acks.** One goes to the payment layer, as above. The other goes to the host's outcomes and is retried until `onHtlcResolved` returns, so a host that throws never holds a payment back. Outcomes not yet taken count toward the bound of 1,000.
 
-**When.** At the end of each round (the transport's `afterSettlement`, `asset-splice-update-transport.ts:445`, which today only retries splice locks, `channel-manager.ts:1564`), at each start before any peer connects, and at each reestablish (the transport's `resume`, `channel-manager.ts:1446-1449`).
+**When.** At the end of each round (the transport's `afterSettlement`, `asset-splice-update-transport.ts:445`, which today only retries splice locks, `channel-manager.ts:1564`), at each start before any peer connects, and at each reestablish (the transport's `resume`, `channel-manager.ts:1446-1449`). A channel with a delivery or an outcome left unacked goes again at each block: the host's retries.
+
+**As Step 3b built it**
+- **The gate.** Deliveries run only with the switch on and a host that declares `assetSplicePaymentsVersion: 1`, the manager's predicate for a channel of the profile. Without both, no record is written and nothing is delivered, so a version 1 round with the switch off runs as before. Read without the gate, "whatever its version" would fail back every version 1 add of today's rounds.
+- **The version 1 add's fail.** Its reason is the bare failure message `10 07 00 00` (`temporary_channel_failure` with an empty `channel_update`): an add with no onion gives no shared secret to wrap it under. It goes through the outbox's admission and is acked once admitted (or already resolved), or once an exit leaves it to the chain; any other refusal is reported once and tried again at the next pass.
+- **The start.** The first pass writes `asset-update-delivery-start` at the head's next height, except at a round's end, where it is that round's height: every round a running process completes is this build's, and a channel that becomes ready after the start pass has no reestablish before its first round.
+- **The read.** A pass reads each round's intent from its `intent` or `intent-v2` stage in one history read (the batch's canonical intent, byte for byte the remembered record's), and walks every round from the start.
+- **The host's call before Step 4.** `onHtlcResolved` gets each outcome with the channel and the peer but no `state`, through one cast: Step 4 makes `state` optional and adds the allocations. A host without the callback is owed no outcome: the host's stream has its own start (`stream: 'outcomes'`), written only at a pass with a host that takes outcomes, so nothing is written or counted for one that never does.
+- **The conversion's count.** A conversion of an asset era also waits for every round delivery and every host outcome to be acked, since a pass reads the current era only.
 
 ## The node and the hooks
 
@@ -511,6 +519,7 @@ Decided here:
 36. H1 and H2 run against a stand-in until Step 6; Step 7's regtest runs on the wallet host after H3, since a stand-in cannot show quotes or values.
 37. Step 3a: the receiver of a version 2 layout stages only after the origin's offer, and only the opener drops, with no stage on its side and the pair not negotiated, then forms a replacement at that height, since an acceptor's stages cannot be taken back and an acceptor drop could freeze the opener.
 38. Step 3b: the outbox's closes and their deliveries run at each trigger whatever the connection; without the pair the adds close and the resolutions go as version 1; a stalled version 2 round with no stage on this side is dropped by both sides; and with the switch on, `startAssetSpliceUpdate` takes fees only on a channel of the profile, pair or not, so the outbox is the only author of the node's changes there.
+39. Step 3b2: deliveries are gated by the switch and the host's version; a version 1 add is failed back with the bare `10 07 00 00`; at a round's end the delivery start is that round's height; the host's stream starts only with a host that takes outcomes, and its call omits `state` until Step 4; and a conversion waits for every delivery and outcome.
 
 **Open questions for the owner**
 
