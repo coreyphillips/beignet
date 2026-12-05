@@ -263,6 +263,8 @@ export class AssetSpliceUpdateTransport {
 	private unacked = new Set<string>();
 	/** The refusal last reported for each fail-back, by channel, height and index (section 8 with v1.1 SHOULD-4 (b)). */
 	private failBacks = new Map<string, string>();
+	/** The height of a round that ended while its pass failed, by channel: the next pass's start when none is written (v1.1 MUST-7). */
+	private ended = new Map<string, bigint>();
 	/** The last pump report of each channel, with its height (v1.1 NIT-8). */
 	private reported = new Map<string, string>();
 	constructor(
@@ -1895,12 +1897,18 @@ export class AssetSpliceUpdateTransport {
 		const port = this.payments;
 		if (!port || this.passes.has(id)) return;
 		this.passes.add(id);
+		// A round this process completed is this build's even when its own
+		// pass failed before the start was written (v1.1 MUST-7).
+		const end = this.ended.get(id) ?? roundEnd;
 		try {
-			if (!port.enabled(id) || !this.roundDeliveries(id, port, roundEnd)) {
+			const left = port.enabled(id) && this.roundDeliveries(id, port, end);
+			this.ended.delete(id);
+			if (!left) {
 				this.unacked.delete(id);
 				return;
 			}
 		} catch (error) {
+			if (end !== undefined) this.ended.set(id, end);
 			this.report(id, String(error));
 		} finally {
 			this.passes.delete(id);
