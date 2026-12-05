@@ -137,6 +137,12 @@ export function assetUpdateOutbox(
 	outcomeStart?: bigint;
 	/** The acks of rounds' deliveries, in journal order. */
 	delivered: IAssetUpdateRoundDeliveredRecord[];
+	/**
+	 * An `asset-update-peer` record of either origin at the head's next
+	 * height, whatever follows it (#2187 Step 4a, section 1): a refused or
+	 * dropped attempt there still counts as a round in progress.
+	 */
+	standing: boolean;
 } {
 	const opening = store.loadFinalOpening(id);
 	if (!opening) throw new Error('Missing original asset update wallet');
@@ -150,6 +156,8 @@ export function assetUpdateOutbox(
 	const acks: IAssetUpdateDeliveredRecord[] = [];
 	const delivered: IAssetUpdateRoundDeliveredRecord[] = [];
 	let start: bigint | undefined, outcomeStart: bigint | undefined;
+	let standing = false;
+	const next = String(head.nextNumber);
 	const ownResolutions = new Map<string, AssetUpdateChange>();
 	// The first resolution of an HTLC is its own; admission refuses any other.
 	const own = (change: AssetUpdateChange): void => {
@@ -158,6 +166,7 @@ export function assetUpdateOutbox(
 		if (!ownResolutions.has(key)) ownResolutions.set(key, change);
 	};
 	for (const [i, r] of records.entries()) {
+		if (r.kind === 'asset-update-peer' && r.height === next) standing = true;
 		if (r.kind === 'asset-update-outbox') {
 			const [change] = read(r.bytes!);
 			entries.push({ seq: i + 1, change });
@@ -224,7 +233,8 @@ export function assetUpdateOutbox(
 		outbox: resolutions.length + adds.length,
 		start,
 		outcomeStart,
-		delivered
+		delivered,
+		standing
 	};
 }
 
@@ -317,6 +327,13 @@ function outcomeOf(
 			(sum, a): bigint => sum + BigInt(a.units),
 			0n
 		),
+		// The removed HTLC's units by issuance (#2187 Step 4a, section 5).
+		allocations: htlc.allocations.map(
+			(a): { assetId: string; units: bigint } => ({
+				assetId: a.assetId,
+				units: BigInt(a.units)
+			})
+		),
 		outcome: c.kind === 'fulfill' ? 'fulfilled' : 'failed'
 	};
 }
@@ -332,7 +349,9 @@ function outcomeOf(
 export function assetUpdateDeliveries(
 	store: SqliteStorage,
 	id: string,
-	outbox: ReturnType<typeof assetUpdateOutbox> = assetUpdateOutbox(store, id)
+	outbox: ReturnType<typeof assetUpdateOutbox> = assetUpdateOutbox(store, id),
+	/** A history read the caller shares (#2187 Step 4a, section 1); read here when absent. */
+	shared?: ReturnType<typeof assetUpdateHistory>
 ): {
 	outbox: ReturnType<typeof assetUpdateOutbox>;
 	start?: bigint;
@@ -346,7 +365,7 @@ export function assetUpdateDeliveries(
 	if (start === undefined && outcomeStart === undefined)
 		return { outbox, start, outcomeStart, payments, outcomes };
 	const isInitiator = store.loadFinalOpening(id)!.isInitiator;
-	const history = assetUpdateHistory(store, id);
+	const history = shared ?? assetUpdateHistory(store, id);
 	const key = (a: { height: string | bigint; index: number }): string =>
 		a.height + '/' + a.index;
 	const paid = new Set(
@@ -463,5 +482,149 @@ export function assetUpdateReceivedHtlc(
 		),
 		...(add?.onion && { onion: add.onion }),
 		...(add?.hostRecord && { hostRecord: add.hostRecord })
+	};
+}
+
+/** One HTLC of a channel of the private splice profile as the node reads it (#2187 Step 4a, section 1). */
+export interface IAssetUpdateViewHtlc {
+	id: bigint;
+	offeredBy: 'local' | 'peer';
+	amountMsat: bigint;
+	paymentHash: Buffer;
+	cltvExpiry: number;
+	allocations: { assetId: string; units: bigint }[];
+	/** Present when its add carried a non-empty one. */
+	hostRecord?: Buffer;
+}
+/** What the node reads of a channel of the private splice profile (#2187 Step 4a, section 1). */
+export interface IAssetUpdateChannelView {
+	/**
+	 * The acknowledged state's HTLCs, less each peer HTLC this side has
+	 * resolved in its outbox or a remembered intent, then this side's
+	 * pending adds in id order.
+	 */
+	htlcs: IAssetUpdateViewHtlc[];
+	nextLocalHtlcId: bigint;
+	/** Pending changes of the outbox. */
+	outbox: number;
+	/** Never-offered and round deliveries to the payment layer not acked. */
+	undelivered: number;
+	/** Outcomes the host has not taken. */
+	outcomes: number;
+	/** A round at the next height, or a record of one there of either origin. */
+	roundInProgress: boolean;
+}
+
+const savedHtlc = (
+	h: IAssetUpdateSavedHtlc
+): Omit<IAssetUpdateViewHtlc, 'hostRecord'> => ({
+	id: BigInt(h.id),
+	offeredBy: h.offeredBy,
+	amountMsat: BigInt(h.amountMsat),
+	paymentHash: Buffer.from(h.paymentHash, 'hex'),
+	cltvExpiry: h.cltvExpiry,
+	allocations: h.allocations.map((a): { assetId: string; units: bigint } => ({
+		assetId: a.assetId,
+		units: BigInt(a.units)
+	}))
+});
+const withRecord = (record: Buffer | undefined): { hostRecord?: Buffer } =>
+	record?.length ? { hostRecord: Buffer.from(record) } : {};
+
+/**
+ * A channel of the private splice profile in one read (#2187 Step 4a,
+ * section 1): one outbox read with its head, then one history read that
+ * the deliveries and the peer HTLCs' records share.
+ */
+export function assetUpdateChannelView(
+	store: SqliteStorage,
+	id: string
+): IAssetUpdateChannelView {
+	const outbox = assetUpdateOutbox(store, id);
+	const history = assetUpdateHistory(store, id);
+	const owed = assetUpdateDeliveries(store, id, outbox, history);
+	const committed = (outbox.head.committed?.htlcs ?? []).filter(
+		(h): boolean =>
+			h.offeredBy === 'local' || !outbox.ownResolutions.has('peer/' + h.id)
+	);
+	// This side's committed add takes its record from the last outbox add
+	// of that id and hash: an id is reused only after a close.
+	const ownRecord = (h: IAssetUpdateSavedHtlc): Buffer | undefined => {
+		let found: Buffer | undefined;
+		for (const e of outbox.entries)
+			if (
+				e.change.kind === 'add' &&
+				e.change.htlc.id === BigInt(h.id) &&
+				e.change.htlc.paymentHash.toString('hex') === h.paymentHash
+			)
+				found = e.change.hostRecord;
+		return found;
+	};
+	// A peer HTLC's record is in the intent stage of the round that added
+	// it: newest height first, until every listed one is found.
+	const peerRecords = new Map<string, Buffer | undefined>();
+	const wanted = new Set(
+		committed
+			.filter((h): boolean => h.offeredBy === 'peer')
+			.map((h): string => h.id)
+	);
+	if (wanted.size) {
+		const isInitiator = store.loadFinalOpening(id)!.isInitiator;
+		const heights = [...history.states.keys()].sort((a, b): number =>
+			a > b ? -1 : a < b ? 1 : 0
+		);
+		for (const height of heights) {
+			if (peerRecords.size === wanted.size) break;
+			const intent =
+				history.stages.get(height + '/intent') ??
+				history.stages.get(height + '/intent-v2');
+			if (!intent) continue;
+			for (const c of readAssetUpdateIntent(
+				id,
+				isInitiator,
+				Buffer.from(intent, 'hex')
+			).changes)
+				if (
+					c.kind === 'add' &&
+					c.htlc.offeredBy === 'peer' &&
+					wanted.has(String(c.htlc.id)) &&
+					!peerRecords.has(String(c.htlc.id))
+				)
+					peerRecords.set(String(c.htlc.id), c.hostRecord);
+		}
+	}
+	const htlcs: IAssetUpdateViewHtlc[] = [
+		...committed.map(
+			(h): IAssetUpdateViewHtlc => ({
+				...savedHtlc(h),
+				...withRecord(
+					h.offeredBy === 'local' ? ownRecord(h) : peerRecords.get(h.id)
+				)
+			})
+		),
+		...outbox.adds.map(
+			(e): IAssetUpdateViewHtlc => ({
+				id: e.change.htlc.id,
+				offeredBy: 'local',
+				amountMsat: e.change.htlc.amountMsat,
+				paymentHash: Buffer.from(e.change.htlc.paymentHash),
+				cltvExpiry: e.change.htlc.cltvExpiry,
+				allocations: e.change.htlc.allocations.map(
+					(a): { assetId: string; units: bigint } => ({
+						assetId: a.assetId,
+						units: a.units
+					})
+				),
+				...withRecord(e.change.hostRecord)
+			})
+		)
+	];
+	return {
+		htlcs,
+		nextLocalHtlcId: outbox.nextLocalHtlcId,
+		outbox: outbox.outbox,
+		undelivered: outbox.undelivered.length + owed.payments.length,
+		outcomes: owed.outcomes.length,
+		roundInProgress: !!outbox.head.inProgress || outbox.standing
 	};
 }

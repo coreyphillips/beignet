@@ -235,7 +235,7 @@ describe('Asset payments (issue #2093, step 8)', function () {
 
 	const units = (host: IAssetHost, channelId: Buffer): [bigint, bigint] => {
 		const info = host.node.getAuxiliaryChannelInfo(channelId)!;
-		return [info.localAssetBalance, info.remoteAssetBalance];
+		return [info.localAssetBalance!, info.remoteAssetBalance!];
 	};
 	const same = (value: unknown, expected: Buffer): boolean =>
 		Buffer.isBuffer(value) && value.equals(expected);

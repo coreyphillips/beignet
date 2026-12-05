@@ -52,6 +52,7 @@ export * from './auxiliary-forward';
 
 export type {
 	AssetUpdateChange,
+	IAssetUpdateAmount,
 	IAssetSpliceUpdateHost,
 	IAssetUpdateRound,
 	IAssetUpdateMemberEvidence,

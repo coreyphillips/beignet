@@ -209,6 +209,14 @@ function checkAuthor(
 const ADD_MARGIN = 24;
 /** The winner's yield (#2187 Step 3b, section 6). */
 const YIELD_MS = 1000;
+/** The host refusals that stop a pass of its stream, as the overlay's (#2187 Step 4a, section 5). */
+const OUTCOME_REFUSALS = 8;
+/** This side's stages of a round at a height, from a history read (#2187 Step 4a, section 6). */
+const stagesAt = (
+	stages: ReadonlyMap<string, string>,
+	height: string
+): number =>
+	[...stages.keys()].filter((k): boolean => k.startsWith(height + '/')).length;
 const errorText = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
 /** The ids of this side's adds among a round's changes. */
@@ -240,14 +248,29 @@ export class AssetSpliceUpdateTransport {
 	>();
 	private connections = new Map<string, symbol>();
 	private queues = new Map<string, { tail: Promise<void>; pending: number }>();
-	/** Heights whose round failed at or after this side's offer (#2187 Step 3a, 5.5). */
-	private stuck = new Map<string, bigint>();
+	/**
+	 * Heights whose round failed at or after this side's offer (#2187 Step
+	 * 3a, 5.5), with this side's stages there when marked: a later stage
+	 * there is progress, which clears the mark (#2187 Step 4a, section 6).
+	 */
+	private stuck = new Map<string, { height: bigint; stages: number }>();
 	/** Channels whose dropped intent's replacement waits (#2187 Step 3a, 4.7 and 4.8). */
 	private replacing = new Set<string>();
 	/** Channels the pump runs for at each block (#2187 Step 3b, section 4). */
 	private outboxed = new Set<string>();
 	/** Channels with a pump step queued: one step reads everything again. */
 	private pumps = new Set<string>();
+	/**
+	 * Channels with a block's round pass queued and not yet started: one
+	 * pass reads both streams again (#2187 Step 4a, section 5).
+	 */
+	private roundPasses = new Set<string>();
+	/**
+	 * The last outcome a host stream's pass tried, as `height/index`, when
+	 * eight refusals stopped it: the next pass starts behind it (#2187 Step
+	 * 4a, section 5).
+	 */
+	private outcomeTriedLast = new Map<string, string>();
 	/** The opener's crossing wins, by height (#2187 Step 3b, section 6). */
 	private won = new Map<string, bigint>();
 	/** The winner's yield after that height's round (section 6). */
@@ -806,13 +829,12 @@ export class AssetSpliceUpdateTransport {
 	private failed(id: string, error: unknown): void {
 		const s = this.sessions.get(id);
 		try {
-			if (
-				s &&
-				assetUpdateHistory(this.runtime.storage, id).stages.has(
-					s.entry.height + '/offer'
-				)
-			)
-				this.stuck.set(id, BigInt(s.entry.height));
+			const stages = s && assetUpdateHistory(this.runtime.storage, id).stages;
+			if (stages && stages.has(s.entry.height + '/offer'))
+				this.stuck.set(id, {
+					height: BigInt(s.entry.height),
+					stages: stagesAt(stages, s.entry.height)
+				});
 		} catch {
 			// An unreadable history marks nothing, and the step's own error is
 			// still reported once: this runs inside every step's catch, so a
@@ -823,17 +845,40 @@ export class AssetSpliceUpdateTransport {
 	}
 	/**
 	 * The height whose round failed at or after this side's offer, until the
-	 * head passes it (#2187 Step 3a, 5.5). In memory: unset after a restart
-	 * until the replay fails again.
+	 * head passes it (#2187 Step 3a, 5.5) or the round writes another stage
+	 * of this side there (#2187 Step 4a, section 6). In memory: unset after a
+	 * restart until the replay fails again. A read that throws keeps the
+	 * mark (v1.1 NIT-7).
 	 */
 	roundStuck(id: string): bigint | undefined {
-		const height = this.stuck.get(id);
-		if (height === undefined) return undefined;
-		if (this.head(id).nextNumber > height) {
-			this.stuck.delete(id);
-			return undefined;
+		const mark = this.stuck.get(id);
+		if (mark === undefined) return undefined;
+		try {
+			if (
+				this.head(id).nextNumber > mark.height ||
+				stagesAt(
+					assetUpdateHistory(this.runtime.storage, id).stages,
+					String(mark.height)
+				) > mark.stages
+			) {
+				this.stuck.delete(id);
+				return undefined;
+			}
+		} catch {
+			// Unread, the round may still be stuck.
 		}
-		return height;
+		return mark.height;
+	}
+	/**
+	 * Whether the channel takes an add now (#2187 Step 4a, v1.1 SHOULD-2):
+	 * the pair on the connection, and no conversion refusal or hold.
+	 */
+	takesAdds(id: string): boolean {
+		return (
+			!!this.channel(id)?.payments &&
+			this.refusal(id) === undefined &&
+			!this.held(id)
+		);
 	}
 	private async drive(s: Session, p: Params): Promise<void> {
 		if (
@@ -1490,11 +1535,18 @@ export class AssetSpliceUpdateTransport {
 		// retries (section 8).
 		for (const id of this.outboxed) {
 			try {
-				if (this.unacked.has(id))
-					void this.run(
-						id,
-						async (): Promise<void> => this.deliverRounds(id)
-					).catch((e): void => this.failed(id, e));
+				// One pass queued per channel, until it starts: it reads both
+				// streams again (#2187 Step 4a, section 5).
+				if (this.unacked.has(id) && !this.roundPasses.has(id)) {
+					this.roundPasses.add(id);
+					void this.run(id, async (): Promise<void> => {
+						this.roundPasses.delete(id);
+						this.deliverRounds(id);
+					}).catch((e): void => {
+						this.roundPasses.delete(id);
+						this.failed(id, e);
+					});
+				}
 				this.queuePump(id);
 			} catch (error) {
 				this.failed(id, error);
@@ -1513,11 +1565,13 @@ export class AssetSpliceUpdateTransport {
 		expectedHtlcId?: bigint
 	): AssetUpdateAdmission {
 		const port = this.payments;
-		if (!port?.enabled(id))
-			return { ok: false, error: ASSET_UPDATE_OUTBOX_TEXTS.pair };
 		const store = this.runtime.storage;
 		let bytes: string;
 		try {
+			// Inside the try: a predicate that throws answers a refusal, with
+			// nothing written (#2187 Step 4a, v1.1 MUST-2).
+			if (!port?.enabled(id))
+				return { ok: false, error: ASSET_UPDATE_OUTBOX_TEXTS.pair };
 			const outbox = assetUpdateOutbox(store, id);
 			const refused = assetUpdateAdmissionRefusal(
 				store,
@@ -1980,18 +2034,35 @@ export class AssetSpliceUpdateTransport {
 		}
 		// The host stream: a throw is reported once a pass and the pass goes
 		// on, so a host never holds the payment layer back. A host that no
-		// longer takes outcomes has each acked at once.
-		let refused = false;
-		for (const o of owed.outcomes) {
+		// longer takes outcomes has each acked at once. Eight refusals stop
+		// the pass, and the next starts behind the last outcome it tried and
+		// goes round, as the overlay's (#2187 Step 4a, section 5).
+		const outcomes = owed.outcomes;
+		const last = this.outcomeTriedLast.get(id);
+		const first =
+			last === undefined
+				? 0
+				: outcomes.findIndex(
+						(o): boolean => o.height + '/' + o.index === last
+				  ) + 1;
+		this.outcomeTriedLast.delete(id);
+		let refused = 0;
+		for (let tried = 0; tried < outcomes.length; tried++) {
+			const o = outcomes[(first + tried) % outcomes.length];
 			try {
 				port.outcome?.(id, o.outcome);
 			} catch (error) {
-				if (!refused)
+				if (refused++ === 0)
 					this.report(
 						id,
 						String(Error(ASSET_UPDATE_OUTBOX_TEXTS.outcome + errorText(error)))
 					);
-				refused = left = true;
+				left = true;
+				if (refused >= OUTCOME_REFUSALS) {
+					if (tried + 1 < outcomes.length)
+						this.outcomeTriedLast.set(id, o.height + '/' + o.index);
+					break;
+				}
 				continue;
 			}
 			ack(o.height, o.index, 'outcomes');

@@ -251,8 +251,8 @@ describe('The released 0.42.0 over a database that holds an asset channel (#2093
 		await settle();
 		const info = alice.node.getAuxiliaryChannelInfo(assetId)!;
 		const units: [bigint, bigint] = [
-			info.localAssetBalance,
-			info.remoteAssetBalance
+			info.localAssetBalance!,
+			info.remoteAssetBalance!
 		];
 		expect(units).to.deep.equal([4000n, 6000n]);
 		alice.node.destroy();

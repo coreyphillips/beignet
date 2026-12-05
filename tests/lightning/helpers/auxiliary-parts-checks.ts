@@ -100,7 +100,7 @@ export const partsOf = (
 };
 
 export const unitsOf = (host: IAssetHost, channelId: Buffer): bigint =>
-	host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance;
+	host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance!;
 
 /** The settle decisions and fulfils and fails a host's channel manager was asked for. */
 export interface IWatch {
