@@ -1565,11 +1565,13 @@ export class AssetSpliceUpdateTransport {
 		expectedHtlcId?: bigint
 	): AssetUpdateAdmission {
 		const port = this.payments;
-		if (!port?.enabled(id))
-			return { ok: false, error: ASSET_UPDATE_OUTBOX_TEXTS.pair };
 		const store = this.runtime.storage;
 		let bytes: string;
 		try {
+			// Inside the try: a predicate that throws answers a refusal, with
+			// nothing written (#2187 Step 4a, v1.1 MUST-2).
+			if (!port?.enabled(id))
+				return { ok: false, error: ASSET_UPDATE_OUTBOX_TEXTS.pair };
 			const outbox = assetUpdateOutbox(store, id);
 			const refused = assetUpdateAdmissionRefusal(
 				store,

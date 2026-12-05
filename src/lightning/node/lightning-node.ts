@@ -127,9 +127,11 @@ import type {
 	IAuxiliaryFundingOptions,
 	IAuxiliaryChannelHtlc,
 	IAuxiliaryChannelInfo,
+	IAuxiliaryPayment,
 	IAuxiliaryPaymentHtlc,
 	IAuxiliaryFundingDescriptor
 } from '../channel/auxiliary-funding';
+import type { IAssetUpdateAmount } from '../channel/asset-splice-update-provider';
 import type {
 	IAuxiliaryForwardRequest,
 	IAuxiliaryForwardTerms
@@ -838,6 +840,22 @@ const FINAL_FORWARD_TEXTS = {
 	neverOffered: 'the outgoing HTLC was never offered',
 	incomingLeft: 'the incoming HTLC has left its final channel'
 } as const;
+/**
+ * #2187 Step 4a (section 13): the texts of an asset payment over a channel
+ * of the private splice profile. Not exported, as FINAL_FORWARD_TEXTS.
+ */
+const PROFILE_PAYMENT_TEXTS = {
+	/** N1, ASSET_PAYMENT_INVALID for a profile payment's form. */
+	form: 'An asset payment over a channel of the private splice profile carries allocations, at most a 1,024-byte host record and a bitcoin amount above zero, and no custom records',
+	/** N2, ASSET_PAYMENT_INVALID for allocations or a host record over any other channel. */
+	elsewhere:
+		'An asset payment carries allocations and a host record only over a channel of the private splice profile',
+	/** N3, the never-offered listener's throw. */
+	neverOffered: 'Could not record an asset payment part that was never offered'
+} as const;
+/** The bounds of a profile payment's form (#2187 Step 4a, section 7 step 2). */
+const PROFILE_MAX_ALLOCATIONS = 483;
+const PROFILE_MAX_HOST_RECORD = 1024;
 /** awaitPaymentResolution re-reads the HTLC view on this clock (#737). */
 const PAYMENT_RESOLUTION_POLL_MS = 250;
 /**
@@ -7074,6 +7092,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				for (const add of adds) this.failAbandonedLocalAdd(channelId, add);
 				this.persistChannel(channelId);
 			}
+		);
+
+		// An add of this node on a channel of the private splice profile that
+		// ended before it was offered (#2187 Step 4a, section 10). The
+		// channel acks the delivery once this returns.
+		this.channelManager.on(
+			'htlc:never-offered',
+			(channelId: Buffer, htlcId: bigint): void =>
+				this.endAssetPartNeverOffered(channelId, htlcId)
 		);
 
 		this.channelManager.on(
@@ -21127,6 +21154,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// attempt of one names it again: the node chooses no channel for it
 		// and retries nothing.
 		let assetPayment = options?.assetPayment;
+		// A channel of the private splice profile, from its view (#2187 Step
+		// 4a, section 7 step 1).
+		let profile: IAuxiliaryChannelInfo | undefined;
 		const priorAssetChannel = this.payments.get(paymentHash.toString('hex'))
 			?.metadata?._auxiliaryChannelId;
 		if (
@@ -21148,19 +21178,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			) {
 				throw new InvalidRequestError('Invalid asset payment channel id');
 			}
-			if (
-				typeof assetPayment.wireAmountMsat !== 'bigint' ||
-				assetPayment.wireAmountMsat <= 0n ||
-				assetPayment.wireAmountMsat > U64_MAX ||
-				!(assetPayment.customRecords instanceof Map) ||
-				assetPayment.customRecords.size === 0
-			) {
-				throw new AuxiliaryPaymentError(
-					'ASSET_PAYMENT_INVALID',
-					assetPayment.channelId,
-					'An asset payment carries custom records and a bitcoin amount above zero'
-				);
-			}
+			profile = this.channelManager.assetPaymentsChannelInfo(
+				assetPayment.channelId
+			);
+			const form = this.assetPaymentForm(assetPayment, !!profile);
 			if (payAll) {
 				throw new AuxiliaryPaymentError(
 					'ASSET_PAYMENT_UNSUPPORTED',
@@ -21177,7 +21198,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			let records: Map<bigint, Buffer>;
 			try {
-				records = copyCustomRecords(assetPayment.customRecords)!;
+				// A profile payment carries no custom records (#2187 Step 4a).
+				records = form
+					? new Map()
+					: copyCustomRecords(assetPayment.customRecords)!;
 			} catch (err) {
 				throw new AuxiliaryPaymentError(
 					'ASSET_PAYMENT_INVALID',
@@ -21188,7 +21212,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			assetPayment = {
 				...assetPayment,
 				channelId: Buffer.from(assetPayment.channelId),
-				customRecords: records
+				customRecords: records,
+				...(form && {
+					allocations: form.allocations,
+					hostRecord: form.hostRecord
+				})
 			};
 			// Whoever runs this node may refuse asset payments altogether, or
 			// one at a time (a wallet whose spending limits cannot count an
@@ -21221,15 +21249,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					);
 				}
 			}
-			const assetChannelState = this.channelManager
-				.getChannel(assetPayment.channelId)
-				?.getFullState();
+			const assetChannelState = profile
+				? undefined
+				: this.channelManager
+						.getChannel(assetPayment.channelId)
+						?.getFullState();
 			// The node offers no more asset HTLCs at once than it accepts,
 			// whatever the peer would take: each one open is an output to
 			// spend in time, with a fee input of its own, if the channel goes
 			// to the chain. Counted as the channel counts them, and asked
-			// before anything is recorded or sent.
-			const offeredNow = assetChannelState
+			// before anything is recorded or sent. On a channel of the private
+			// splice profile, its view's offered HTLCs, committed and pending
+			// (#2187 Step 4a, section 9).
+			const offeredNow = profile
+				? LightningNode.profileOffered(profile)
+				: assetChannelState
 				? countPendingHtlcs(assetChannelState, HtlcDirection.OFFERED)
 				: 0;
 			const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
@@ -21240,8 +21274,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					`This node has ${offeredNow} asset HTLCs of its own open on the channel and offers no more than ${offeredMost} at once: the payment can be sent once one of them has ended`
 				);
 			}
-			const undelivered =
-				assetChannelState?.auxiliaryState?.resolvedHtlcs?.size ?? 0;
+			const undelivered = profile
+				? profile.undeliveredOutcomes ?? 0
+				: assetChannelState?.auxiliaryState?.resolvedHtlcs?.size ?? 0;
 			if (undelivered > ChannelManager.AUXILIARY_MAX_UNDELIVERED_OUTCOMES) {
 				throw new AuxiliaryPaymentError(
 					'ASSET_OUTCOMES_UNDELIVERED',
@@ -21363,10 +21398,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			!assetPayment && !selfIntro && !payAll
 				? this.finalFirstHop(firstHopPubkey, hops[0].shortChannelId)
 				: undefined;
+		// A channel of the private splice profile has no `Channel` (#2187
+		// Step 4a, section 7 step 6).
 		const outChannel = final
 			? undefined
 			: assetPayment
-			? this.channelManager.getChannel(assetPayment.channelId)
+			? profile
+				? undefined
+				: this.channelManager.getChannel(assetPayment.channelId)
 			: selfIntro?.outChannel ??
 			  this.findLocalChannelByScid(hops[0].shortChannelId, firstHopPubkey) ??
 			  (payAll
@@ -21377,9 +21416,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					  ));
 		if (assetPayment) {
 			if (
-				!outChannel?.getFullState().auxiliaryState ||
-				this.channelManager.getPeerForChannel(assetPayment.channelId) !==
-					firstHopPubkey
+				profile
+					? profile.peerPubkey !== firstHopPubkey
+					: !outChannel?.getFullState().auxiliaryState ||
+					  this.channelManager.getPeerForChannel(assetPayment.channelId) !==
+							firstHopPubkey
 			) {
 				throw new AuxiliaryPaymentError(
 					'ASSET_PAYMENT_CHANNEL_MISMATCH',
@@ -21396,14 +21437,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				'An asset channel carries only asset payments'
 			);
 		}
-		if (!outChannel && !final) {
+		if (!outChannel && !final && !profile) {
 			throw new LightningPaymentError(
 				LightningErrorCode.NO_CHANNEL_TO_HOP,
 				`No channel to first hop ${firstHopPubkey}`
 			);
 		}
 
-		const channelId = final?.channelId ?? outChannel!.getChannelId()!;
+		const channelId =
+			final?.channelId ??
+			(profile ? profile.channelId : outChannel!.getChannelId()!);
 		const cltvExpiry =
 			(selfIntro?.wireCltvRel ?? hops[0].outgoingCltvValue) + baseHeight;
 		// The HTLC of an asset payment carries its units in custom records and
@@ -21467,7 +21510,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			createdAt: Date.now(),
 			...(metadata && { metadata: { ...metadata } })
 		};
-		const htlcId = final
+		// A channel of the private splice profile gives the id its view read
+		// (#2187 Step 4a, section 7 step 7).
+		const htlcId = profile
+			? profile.nextLocalHtlcId
+			: final
 			? this.channelManager.finalUpdateStatus(channelId.toString('hex'))!
 					.nextLocalHtlcId
 			: outChannel!.getFullState().localHtlcCounter;
@@ -21487,6 +21534,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// pass drops it.
 		if (final && this.forwardedHtlcs.has(htlcKey))
 			throw new Error(FINAL_FORWARD_TEXTS.idLinked);
+		// #2187 Step 4a (section 7 step 8 with v1.1 SHOULD-3 and NIT-1): a
+		// profile id is reused after a close, so a link, a mapping or a
+		// never-sent report owed at it holds it.
+		if (profile && this.assetPartIdHeld(htlcKey))
+			throw new AuxiliaryPaymentError(
+				'ASSET_HTLC_NOT_ADMITTED',
+				channelId,
+				FINAL_FORWARD_TEXTS.idLinked
+			);
 		if (assetPayment) {
 			// What each HTLC of an asset payment is worth is kept beside the
 			// payment: the HTLC's own amount is only its carrier, so the parts
@@ -21575,7 +21631,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		// Add HTLC to channel (may trigger synchronous fulfillment via loopback)
-		const result = assetPayment
+		const result = profile
+			? this.addProfileHtlc(
+					channelId,
+					amount,
+					paymentHash,
+					cltvExpiry,
+					onionBuf,
+					assetPayment!,
+					htlcId
+			  )
+			: assetPayment
 			? this.channelManager.addHtlc(
 					channelId,
 					amount,
@@ -21945,19 +22011,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (!Buffer.isBuffer(given.channelId) || given.channelId.length !== 32) {
 			throw new InvalidRequestError('Invalid asset payment channel id');
 		}
-		if (
-			typeof given.wireAmountMsat !== 'bigint' ||
-			given.wireAmountMsat <= 0n ||
-			given.wireAmountMsat > U64_MAX ||
-			!(given.customRecords instanceof Map) ||
-			given.customRecords.size === 0
-		) {
-			throw new AuxiliaryPaymentError(
-				'ASSET_PAYMENT_INVALID',
-				given.channelId,
-				'An asset payment carries custom records and a bitcoin amount above zero'
-			);
-		}
+		// A channel of the private splice profile, from its view, before the
+		// form (#2187 Step 4a, section 8 step 1).
+		const profile = this.channelManager.assetPaymentsChannelInfo(
+			given.channelId
+		);
+		const form = this.assetPaymentForm(given, !!profile);
 		if (payAll) {
 			throw new AuxiliaryPaymentError(
 				'ASSET_PAYMENT_UNSUPPORTED',
@@ -21978,9 +22037,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				'Retry this payment through pay-all with its persisted budget'
 			);
 		}
-		let records: Map<bigint, Buffer>;
+		let records: Map<bigint, Buffer> | undefined;
 		try {
-			records = copyCustomRecords(given.customRecords)!;
+			// An overlay channel's only (#2187 Step 4a, section 8 step 1).
+			records = form ? undefined : copyCustomRecords(given.customRecords)!;
 		} catch (err) {
 			throw new AuxiliaryPaymentError(
 				'ASSET_PAYMENT_INVALID',
@@ -22128,10 +22188,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		// The node's bound on its own asset HTLCs, and the outcomes its host
-		// has not taken.
-		const outChannel = this.channelManager.getChannel(channelId);
+		// has not taken: on a channel of the private splice profile, from its
+		// view (#2187 Step 4a, section 8 step 2).
+		const outChannel = profile
+			? undefined
+			: this.channelManager.getChannel(channelId);
 		const state = outChannel?.getFullState();
-		const offeredNow = state
+		const offeredNow = profile
+			? LightningNode.profileOffered(profile)
+			: state
 			? countPendingHtlcs(state, HtlcDirection.OFFERED)
 			: 0;
 		const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
@@ -22142,7 +22207,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				`This node has ${offeredNow} asset HTLCs of its own open on the channel and offers no more than ${offeredMost} at once: the payment can be sent once one of them has ended`
 			);
 		}
-		const undelivered = state?.auxiliaryState?.resolvedHtlcs?.size ?? 0;
+		const undelivered = profile
+			? profile.undeliveredOutcomes ?? 0
+			: state?.auxiliaryState?.resolvedHtlcs?.size ?? 0;
 		if (undelivered > ChannelManager.AUXILIARY_MAX_UNDELIVERED_OUTCOMES) {
 			throw new AuxiliaryPaymentError(
 				'ASSET_OUTCOMES_UNDELIVERED',
@@ -22160,7 +22227,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			);
 		}
 		const firstHopPubkey = hops[0].pubkey.toString('hex');
-		if (!outChannel || !state?.auxiliaryState || peer !== firstHopPubkey) {
+		// On a channel of the private splice profile `peer` is its view's
+		// (#2187 Step 4a, section 8 step 3).
+		if (
+			peer !== firstHopPubkey ||
+			(!profile && (!outChannel || !state?.auxiliaryState))
+		) {
 			throw new AuxiliaryPaymentError(
 				'ASSET_PAYMENT_CHANNEL_MISMATCH',
 				channelId,
@@ -22170,13 +22242,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// The channel's own check of the carrier, before anything is
 		// recorded: the peer's bound on HTLCs and on value in flight, the
-		// reserve and dust.
+		// reserve and dust. A channel of the private splice profile checks
+		// it at admission, after the record (#2187 Step 4a, section 8 step 4).
 		const baseHeight = this.cltvBaseHeight(paymentHash);
 		const cltvExpiry = hops[0].outgoingCltvValue + baseHeight;
-		const refusals = outChannel.validateOutgoingHtlc(
-			wireAmountMsat,
-			cltvExpiry
-		);
+		const refusals = outChannel
+			? outChannel.validateOutgoingHtlc(wireAmountMsat, cltvExpiry)
+			: [];
 		if (refusals.length > 0) {
 			throw new AuxiliaryPaymentError(
 				'ASSET_HTLC_NOT_ADMITTED',
@@ -22200,7 +22272,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			paymentMetadata
 		);
 		this.assertWithinCltvCeiling(paymentHash, cltvExpiry);
-		const htlcId = state.localHtlcCounter;
+		const htlcId = profile ? profile.nextLocalHtlcId : state!.localHtlcCounter;
 		if (given.expectedHtlcId !== undefined && given.expectedHtlcId !== htlcId) {
 			throw new AuxiliaryPaymentError(
 				'ASSET_PAYMENT_CIRCUIT_CHANGED',
@@ -22214,6 +22286,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// another part is out and otherwise starts afresh, carrying the
 		// engine's keys forward.
 		const htlcKey = `${channelHex}:offered-${htlcId}`;
+		// A held profile id refuses before the gate (#2187 Step 4a, section 8
+		// step 5 with v1.1 NIT-1).
+		if (profile && this.assetPartIdHeld(htlcKey))
+			throw new AuxiliaryPaymentError(
+				'ASSET_HTLC_NOT_ADMITTED',
+				channelId,
+				FINAL_FORWARD_TEXTS.idLinked
+			);
 		const joins =
 			priorAsset && prior.status === PaymentStatus.PENDING && inFlight;
 		const sets = Object.values(sentBefore).map((part) => part.set);
@@ -22384,22 +22464,188 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			sharedSecrets
 		});
 
-		const result = this.channelManager.addHtlc(
-			channelId,
-			wireAmountMsat,
-			paymentHash,
-			cltvExpiry,
-			onionBuf,
-			undefined,
-			undefined,
-			{ customRecords: records, expectedHtlcId: htlcId }
-		);
+		const result = form
+			? this.addProfileHtlc(
+					channelId,
+					wireAmountMsat,
+					paymentHash,
+					cltvExpiry,
+					onionBuf,
+					form,
+					htlcId
+			  )
+			: this.channelManager.addHtlc(
+					channelId,
+					wireAmountMsat,
+					paymentHash,
+					cltvExpiry,
+					onionBuf,
+					undefined,
+					undefined,
+					{ customRecords: records, expectedHtlcId: htlcId }
+			  );
 		if (!result.ok && result.admissionRejected) {
 			this.refuseAssetPart(paymentHash, channelId, htlcKey, result.error);
 		}
 		// An add that went through writes nothing more: the part is out, and
 		// whatever ended it inside the add has written its own end.
 		return payment;
+	}
+
+	/**
+	 * The form of an asset payment's HTLC (#2187 Step 4a, section 7 step 2
+	 * with v1.1 NIT-1), for both send paths. Over a channel of the private
+	 * splice profile: allocations, at most a 1,024-byte host record, a
+	 * carrier above zero and no custom records, answered as copies. Over any
+	 * other channel: neither allocations nor a host record (checked first),
+	 * then custom records and a carrier, as before; undefined.
+	 */
+	private assetPaymentForm(
+		given: IAuxiliaryPayment,
+		profile: boolean
+	): { allocations: IAssetUpdateAmount[]; hostRecord?: Buffer } | undefined {
+		const carrier =
+			typeof given.wireAmountMsat === 'bigint' &&
+			given.wireAmountMsat > 0n &&
+			given.wireAmountMsat <= U64_MAX;
+		if (profile) {
+			const form = carrier && LightningNode.profileForm(given);
+			if (!form)
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_INVALID',
+					given.channelId,
+					PROFILE_PAYMENT_TEXTS.form
+				);
+			return form;
+		}
+		if (given.allocations !== undefined || given.hostRecord !== undefined)
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				given.channelId,
+				PROFILE_PAYMENT_TEXTS.elsewhere
+			);
+		if (
+			!carrier ||
+			!(given.customRecords instanceof Map) ||
+			given.customRecords.size === 0
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				given.channelId,
+				'An asset payment carries custom records and a bitcoin amount above zero'
+			);
+		}
+		return undefined;
+	}
+
+	/**
+	 * A profile payment's allocations and record, copied, or undefined when
+	 * they break section 7 step 2's bounds (#2187 Step 4a): 1 to 483
+	 * issuances, each a distinct 32-byte asset ID in lowercase hex with 1 to
+	 * 2^64 - 1 units; a record of at most 1,024 bytes; custom records absent
+	 * or empty.
+	 */
+	private static profileForm(
+		given: IAuxiliaryPayment
+	): { allocations: IAssetUpdateAmount[]; hostRecord?: Buffer } | undefined {
+		const { allocations, hostRecord, customRecords } = given;
+		if (
+			!Array.isArray(allocations) ||
+			allocations.length < 1 ||
+			allocations.length > PROFILE_MAX_ALLOCATIONS ||
+			(hostRecord !== undefined &&
+				(!Buffer.isBuffer(hostRecord) ||
+					hostRecord.length > PROFILE_MAX_HOST_RECORD)) ||
+			(customRecords !== undefined &&
+				(!(customRecords instanceof Map) || customRecords.size > 0))
+		)
+			return undefined;
+		const seen = new Set<string>();
+		const copied: IAssetUpdateAmount[] = [];
+		for (const a of allocations as readonly unknown[]) {
+			const { assetId, units } = (a ?? {}) as Partial<IAssetUpdateAmount>;
+			if (
+				typeof assetId !== 'string' ||
+				!/^[0-9a-f]{64}$/.test(assetId) ||
+				seen.has(assetId) ||
+				typeof units !== 'bigint' ||
+				units < 1n ||
+				units > U64_MAX
+			)
+				return undefined;
+			seen.add(assetId);
+			copied.push({ assetId, units });
+		}
+		return {
+			allocations: copied,
+			...(hostRecord?.length && { hostRecord: Buffer.from(hostRecord) })
+		};
+	}
+
+	/** A channel of the private splice profile's offered HTLCs, committed and pending, in its view (#2187 Step 4a, section 9). */
+	private static profileOffered(profile: IAuxiliaryChannelInfo): number {
+		return profile.htlcs.filter((h): boolean => h.direction === 'offered')
+			.length;
+	}
+
+	/**
+	 * Whether an HTLC key of a channel of the private splice profile is held
+	 * (#2187 Step 4a, section 7 step 8 with v1.1 SHOULD-3): a forward's
+	 * link, a payment's mapping, or a never-sent part the host has not been
+	 * told of. An id there is reused after a close, so each holds it.
+	 */
+	private assetPartIdHeld(htlcKey: string): boolean {
+		if (this.forwardedHtlcs.has(htlcKey) || this.htlcPaymentMap.has(htlcKey))
+			return true;
+		for (const payment of this.payments.values())
+			if (
+				payment.metadata?._auxiliaryNeverSent &&
+				this.auxiliaryNeverSentParts(payment)[htlcKey] !== undefined
+			)
+				return true;
+		return false;
+	}
+
+	/**
+	 * The add of an HTLC over a channel of the private splice profile
+	 * (#2187 Step 4a, section 7 step 10 with v1.1 MUST-2): its allocations,
+	 * its record when non-empty, and the id its record and mapping were
+	 * written for. A throw answers a refusal: neither throw site of the
+	 * manager's branch follows an outbox write, and admission judges its own
+	 * append by a fresh read, so nothing was written.
+	 */
+	private addProfileHtlc(
+		channelId: Buffer,
+		amountMsat: bigint,
+		paymentHash: Buffer,
+		cltvExpiry: number,
+		onion: Buffer,
+		form: { allocations?: readonly IAssetUpdateAmount[]; hostRecord?: Buffer },
+		htlcId: bigint
+	): ChannelResult {
+		try {
+			return this.channelManager.addHtlc(
+				channelId,
+				amountMsat,
+				paymentHash,
+				cltvExpiry,
+				onion,
+				undefined,
+				undefined,
+				{
+					allocations: form.allocations,
+					expectedHtlcId: htlcId,
+					...(form.hostRecord?.length && { hostRecord: form.hostRecord })
+				}
+			);
+		} catch (err) {
+			return {
+				ok: false,
+				actions: [],
+				admissionRejected: true,
+				error: err instanceof Error ? err.message : String(err)
+			};
+		}
 	}
 
 	/**
@@ -30923,10 +31169,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 	}
 
-	/** The first half of endAuxiliaryPaymentsNeverSent, for one PENDING record. */
+	/**
+	 * The first half of endAuxiliaryPaymentsNeverSent, for one PENDING
+	 * record. With `only`, the never-offered listener's (#2187 Step 4a,
+	 * section 10 step 2): that one key ends as never sent without its
+	 * channel's tests, the other keys still decide whether the payment is
+	 * live, memory changes only once the write has committed, and a write
+	 * that does not commit throws N3.
+	 */
 	private dropAuxiliaryPartsNeverSent(
 		paymentHash: Buffer,
-		payment: IPaymentInfo
+		payment: IPaymentInfo,
+		only?: string
 	): void {
 		const hashHex = paymentHash.toString('hex');
 		const neverSent: Record<string, string> = {};
@@ -30936,14 +31190,49 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// fail is not yet irrevocable as live, as the in-flight view does, and
 		// is not failed while a preimage of it is stored or it is unresolved.
 		const inParts = this.auxiliaryPartsSent(payment);
+		// A channel of the private splice profile, read once (#2187 Step 4a,
+		// section 11 with v1.1 SHOULD-1).
+		const offered = new Map<
+			string,
+			ReturnType<ChannelManager['assetPaymentsOffered']>
+		>();
 		for (const [key, amount] of Object.entries(
 			this.auxiliaryPartAmounts(payment)
 		)) {
+			if (key === only) {
+				neverSent[key] = amount;
+				continue;
+			}
 			const [channelHex, htlcKey] = key.split(':');
 			const id = BigInt(htlcKey.slice('offered-'.length));
-			const state = this.channelManager
-				.getChannel(Buffer.from(channelHex, 'hex'))
-				?.getFullState();
+			const channelId = Buffer.from(channelHex, 'hex');
+			const state = this.channelManager.getChannel(channelId)?.getFullState();
+			if (!state && !offered.has(channelHex))
+				offered.set(
+					channelHex,
+					this.channelManager.assetPaymentsOffered(channelId)
+				);
+			const view = state ? undefined : offered.get(channelHex);
+			if (view) {
+				// v1.1 MUST-1: never sent when the view lists no offered HTLC
+				// at that id and hash and has not handed the id out; a listed
+				// one is live; any other was offered and is live while its
+				// mapping stands, since every delivered end deletes the mapping
+				// first, while an irrevocable fulfil leaves the view before its
+				// preimage reaches the node.
+				const listed = view.htlcs.some(
+					(h): boolean => h.id === id && h.paymentHash.equals(paymentHash)
+				);
+				const never = !listed && view.nextLocalHtlcId <= id;
+				if (never && only === undefined) {
+					neverSent[key] = amount;
+					continue;
+				}
+				kept[key] = amount;
+				if (listed || (!never && this.htlcPaymentMap.get(key) === hashHex))
+					live = true;
+				continue;
+			}
 			const entry = state?.htlcs.get(htlcKey);
 			const inChannel =
 				entry !== undefined && entry.paymentHash.equals(paymentHash);
@@ -30953,6 +31242,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const reported =
 				outcome !== undefined && outcome.paymentHash.equals(paymentHash);
 			if (
+				only === undefined &&
 				state?.auxiliaryState &&
 				!inChannel &&
 				!reported &&
@@ -30975,7 +31265,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		const dropped = Object.keys(neverSent);
 		if (dropped.length === 0) return;
-		const metadata: Record<string, string> = { ...payment.metadata };
+		// The listener's write is staged on a copy until it commits.
+		const target: IPaymentInfo = only === undefined ? payment : { ...payment };
+		const metadata: Record<string, string> = { ...target.metadata };
 		if (Object.keys(kept).length > 0) {
 			metadata._auxiliaryPartAmounts = JSON.stringify(kept);
 		} else {
@@ -30992,35 +31284,51 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				...neverSent
 			});
 		}
-		payment.metadata = metadata;
-		if (inParts && payment.status !== PaymentStatus.COMPLETED) {
-			this.applyAssetPartsFigures(payment);
+		target.metadata = metadata;
+		if (inParts && target.status !== PaymentStatus.COMPLETED) {
+			this.applyAssetPartsFigures(target);
 		}
 		const mutations: RecoveryMutation[] = [];
 		for (const key of dropped) {
 			if (this.htlcPaymentMap.get(key) !== hashHex) continue;
-			this.htlcPaymentMap.delete(key);
+			if (only === undefined) this.htlcPaymentMap.delete(key);
 			mutations.push({ type: 'delete_htlc_payment_mapping', htlcKey: key });
 		}
-		const fails = inParts
-			? !live &&
-			  payment.status === PaymentStatus.PENDING &&
-			  !this.preimages.has(hashHex) &&
-			  payment.unresolved === undefined
-			: !live;
+		// The listener's record may have ended meanwhile: it fails only while
+		// PENDING, as a part sent in parts does.
+		const fails =
+			inParts || only !== undefined
+				? !live &&
+				  target.status === PaymentStatus.PENDING &&
+				  !this.preimages.has(hashHex) &&
+				  target.unresolved === undefined
+				: !live;
 		if (fails) {
-			payment.status = PaymentStatus.FAILED;
-			payment.completedAt = Date.now();
-			payment.failureReason = boundedFailureReason(
+			target.status = PaymentStatus.FAILED;
+			target.completedAt = Date.now();
+			target.failureReason = boundedFailureReason(
 				'The asset payment was recorded and never sent: its HTLC did not enter the channel'
 			);
 		}
-		mutations.push({ type: 'payment_state', paymentHash: hashHex, payment });
-		this.commitMutations(
+		mutations.push({
+			type: 'payment_state',
+			paymentHash: hashHex,
+			payment: target
+		});
+		const committed = this.commitMutations(
 			'end an asset payment that never left',
 			mutations,
 			RecoveryCriticality.SafetyCritical
 		);
+		if (only !== undefined) {
+			if (!committed) throw new Error(PROFILE_PAYMENT_TEXTS.neverOffered);
+			Object.assign(payment, target);
+			for (const key of dropped) {
+				if (this.htlcPaymentMap.get(key) === hashHex)
+					this.htlcPaymentMap.delete(key);
+				this.assetPartSends.delete(key);
+			}
+		}
 		this.emitStructuredLog('payment', 'asset_payment_never_sent', {
 			paymentHash: hashHex,
 			parts: dropped.join(','),
@@ -31031,6 +31339,92 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// whoever subscribes as soon as it is.
 			setImmediate(() => {
 				if (!this._destroyed) this.emit('payment:failed', payment);
+			});
+		}
+	}
+
+	/**
+	 * The never-offered listener (#2187 Step 4a, section 10 with v1.1
+	 * SHOULD-3): the part at `htlcId` ends as never sent, by the restore's
+	 * write, and its mapping goes in that write; the host is told once the
+	 * delivery is acked. With no mapping it is a delivery again after a
+	 * crash, or the close of an add the node never recorded, and nothing is
+	 * written. A mapping with no outgoing payment that lists the part is
+	 * deleted. It returns only once the mapping is gone on disk, and throws
+	 * N3 otherwise, so the delivery is tried again and the id stays held.
+	 */
+	private endAssetPartNeverOffered(channelId: Buffer, htlcId: bigint): void {
+		const key = `${channelId.toString('hex')}:offered-${htlcId}`;
+		const hashHex = this.htlcPaymentMap.get(key);
+		if (hashHex === undefined) return;
+		const payment = this.payments.get(hashHex);
+		if (
+			!payment ||
+			payment.direction !== PaymentDirection.OUTGOING ||
+			this.auxiliaryPartAmounts(payment)[key] === undefined
+		) {
+			if (
+				!this.commitMutations(
+					'release a never-offered asset part',
+					[{ type: 'delete_htlc_payment_mapping', htlcKey: key }],
+					RecoveryCriticality.SafetyCritical
+				)
+			)
+				throw new Error(PROFILE_PAYMENT_TEXTS.neverOffered);
+			this.htlcPaymentMap.delete(key);
+			return;
+		}
+		const paymentHash = Buffer.from(hashHex, 'hex');
+		this.dropAuxiliaryPartsNeverSent(paymentHash, payment, key);
+		// After the ack, as the restore's payment:failed: a host that retries
+		// from its callback finds the id free.
+		setImmediate((): void => {
+			if (!this._destroyed) this.reportNeverSentContained(paymentHash, payment);
+		});
+	}
+
+	/**
+	 * Each block, tell the host of the never-sent parts of a channel of the
+	 * private splice profile it has not been told of (#2187 Step 4a, v1.1
+	 * SHOULD-3): their ids are reused once it has. Never throws.
+	 */
+	private reportProfilePartsNeverSent(): void {
+		if (!this.auxiliaryChannels?.onHtlcResolved) return;
+		for (const [hashHex, payment] of [...this.payments]) {
+			if (!payment.metadata?._auxiliaryNeverSent) continue;
+			this.reportNeverSentContained(Buffer.from(hashHex, 'hex'), payment, true);
+		}
+	}
+
+	/**
+	 * reportAuxiliaryPartsNeverSent, with a fault logged as the restore's
+	 * pass logs one. With `profileOnly`, only for a payment with a part owed
+	 * on a channel of the private splice profile.
+	 */
+	private reportNeverSentContained(
+		paymentHash: Buffer,
+		payment: IPaymentInfo,
+		profileOnly = false
+	): void {
+		try {
+			if (
+				profileOnly &&
+				!Object.keys(this.auxiliaryNeverSentParts(payment)).some(
+					(key): boolean => {
+						const channelHex = key.split(':')[0];
+						return (
+							!this.channelManager.getChannel(Buffer.from(channelHex, 'hex')) &&
+							this.channelManager['assetProfileChannel'](channelHex)
+						);
+					}
+				)
+			)
+				return;
+			this.reportAuxiliaryPartsNeverSent(paymentHash, payment);
+		} catch (err) {
+			this.emitStructuredLog('payment', 'asset_never_sent_pass_failed', {
+				paymentHash: paymentHash.toString('hex'),
+				error: err instanceof Error ? err.message : String(err)
 			});
 		}
 	}
@@ -31049,7 +31443,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const channelId = Buffer.from(channelHex, 'hex');
 			const state = this.channelManager.getChannel(channelId)?.getFullState();
 			const peerPubkey = this.channelManager.getPeerForChannel(channelId);
-			if (!state || !peerPubkey) continue;
+			// A channel of the private splice profile has no state to give
+			// (#2187 Step 4a, section 11).
+			const profile =
+				!state &&
+				this.channelManager.assetPaymentsOffered(channelId) !== undefined;
+			if ((!state && !profile) || !peerPubkey) continue;
 			try {
 				callback({
 					htlcId: BigInt(htlcKey.slice('offered-'.length)),
@@ -31057,7 +31456,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					paymentHash: Buffer.from(paymentHash),
 					auxiliaryAmount: 0n,
 					outcome: 'never-sent',
-					state,
+					...(state && { state }),
 					peerPubkey,
 					channelId
 				});
@@ -37632,15 +38031,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const payment = this.payments.get(paymentHash.toString('hex'));
 		if (!payment || payment.direction !== PaymentDirection.OUTGOING) return [];
 		const sent = this.auxiliaryPartsSent(payment);
+		const infos = new Map<string, IAuxiliaryChannelInfo | undefined>();
 		return Object.entries(this.auxiliaryPartAmounts(payment)).map(
 			([key, amount]) => {
 				const [channelHex, htlcKey] = key.split(':');
 				const part = sent?.[key];
 				const channelId = Buffer.from(channelHex, 'hex');
-				const entry = this.channelManager
-					.getChannel(channelId)
-					?.getFullState()
-					.htlcs.get(htlcKey);
+				const channel = this.channelManager.getChannel(channelId);
+				const entry = channel?.getFullState().htlcs.get(htlcKey);
 				const live =
 					entry &&
 					entry.paymentHash.equals(paymentHash) &&
@@ -37648,6 +38046,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					entry.state !== HtlcState.FAILED
 						? entry
 						: undefined;
+				// A part on a channel of the private splice profile is its
+				// view's offered HTLC while there (#2187 Step 4a, section 10).
+				if (!channel && !infos.has(channelHex))
+					infos.set(
+						channelHex,
+						this.channelManager.assetPaymentsChannelInfo(channelId)
+					);
+				const id = BigInt(htlcKey.slice('offered-'.length));
+				const profile = channel
+					? undefined
+					: infos
+							.get(channelHex)
+							?.htlcs.find(
+								(h): boolean =>
+									h.direction === 'offered' &&
+									h.htlcId === id &&
+									h.paymentHash.equals(paymentHash)
+							);
 				return {
 					channelId,
 					htlcId: BigInt(htlcKey.slice('offered-'.length)),
@@ -37659,7 +38075,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								...(part.failed ? { failed: true as const } : {})
 						  }
 						: {}),
-					...(live ? { htlc: LightningNode.auxiliaryHtlcView(live) } : {})
+					...(live ? { htlc: LightningNode.auxiliaryHtlcView(live) } : {}),
+					...(profile && { htlc: profile })
 				};
 			}
 		);
@@ -39969,6 +40386,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// step 8).
 		this.retryAuxiliaryOwed();
 		this.writeOwedAssetSetDecisions();
+		this.reportProfilePartsNeverSent();
 		this.channelManager.checkFinalHtlcDeadlines(
 			blockHeight,
 			Math.max(INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER, this.htlcSafetyMargin),
@@ -43657,6 +44075,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Mapped HTLCs the channel no longer carries: the channel went to
 		// chain (its monitor answers) or is gone entirely (fully resolved, so
 		// no further outcome is possible).
+		const offered = new Map<
+			string,
+			ReturnType<ChannelManager['assetPaymentsOffered']>
+		>();
 		for (const [key, mappedHash] of this.htlcPaymentMap) {
 			if (mappedHash !== hashHex || views.has(key)) continue;
 			const [channelIdHex, rest] = key.split(':offered-');
@@ -43669,6 +44091,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			const channelId = Buffer.from(channelIdHex, 'hex');
 			const channel = this.channelManager.getChannel(channelId);
+			const profile =
+				!channel &&
+				this.profileOutgoingView(channelId, htlcId, paymentHash, key, offered);
+			if (profile) {
+				views.set(key, profile);
+				continue;
+			}
 			const final =
 				!channel &&
 				this.channelManager.finalOfferedHtlc(channelIdHex, htlcId, paymentHash);
@@ -43762,6 +44191,70 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				? { unresolved: payment.unresolved }
 				: {})
 		};
+	}
+
+	/**
+	 * A mapped part on a channel of the private splice profile, by its stored
+	 * opening whatever the switch (#2187 Step 4a, section 10 with v1.1 MUST-3
+	 * and SHOULD-1), or undefined for any other channel. It is never terminal
+	 * until fulfilled: 'fulfilled' with its preimage stored, else
+	 * 'onchain-pending' once the channel goes to the chain (Step 6 resolves
+	 * it), else 'offered'. Every other end deletes the mapping first, so a
+	 * fulfil is never read as a fail. A read that throws reads 'offered' and
+	 * is not rethrown: this view runs inside each block and
+	 * awaitPaymentResolution's timer.
+	 */
+	private profileOutgoingView(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer,
+		key: string,
+		offered: Map<string, ReturnType<ChannelManager['assetPaymentsOffered']>>
+	): IOutgoingHtlcView | undefined {
+		const hex = channelId.toString('hex');
+		const hashHex = paymentHash.toString('hex');
+		// What the part's record says it carries, when the outbox cannot.
+		const recorded = (): bigint => {
+			const payment = this.payments.get(hashHex);
+			try {
+				const wire = this.auxiliaryPartsSent(payment)?.[key]?.wire;
+				return wire !== undefined ? BigInt(wire) : payment?.amountMsat ?? 0n;
+			} catch {
+				return payment?.amountMsat ?? 0n;
+			}
+		};
+		try {
+			if (!this.channelManager['assetProfileChannel'](hex)) return undefined;
+			if (!offered.has(hex))
+				offered.set(hex, this.channelManager.assetPaymentsOffered(channelId));
+			const htlc = offered
+				.get(hex)
+				?.htlcs.find(
+					(h): boolean => h.id === htlcId && h.paymentHash.equals(paymentHash)
+				);
+			const fulfilled = this.preimages.has(hashHex);
+			return {
+				channelId,
+				htlcId,
+				amountMsat: htlc?.amountMsat ?? recorded(),
+				cltvExpiry: htlc?.cltvExpiry ?? 0,
+				state: fulfilled
+					? 'fulfilled'
+					: this.channelManager['finalChannelClosing'](hex)
+					? 'onchain-pending'
+					: 'offered',
+				terminal: fulfilled
+			};
+		} catch {
+			return {
+				channelId,
+				htlcId,
+				amountMsat: recorded(),
+				cltvExpiry: 0,
+				state: 'offered',
+				terminal: false
+			};
+		}
 	}
 
 	/**
