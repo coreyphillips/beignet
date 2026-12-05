@@ -27864,8 +27864,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		this.channelManager.recordPreimage(paymentHash, pre);
 
-		this.resolvingHeldHtlcs.add(hashHex);
+		// Read before the set is marked resolving: a channel of the private
+		// splice profile answers from its info, and a read that throws must
+		// leave nothing marked, so the settle is asked again (#2187 Step 4b,
+		// section 6).
 		const prior = this.heldResolutions.get(hashHex);
+		const carriesUnits =
+			prior?.auxiliary === true || this.heldSetCarriesUnits(held);
+		this.resolvingHeldHtlcs.add(hashHex);
 		const refused: typeof held = [];
 		let takenOnChain = 0;
 		// Asset channels: a part the asset provider refused, and whether the
@@ -27875,8 +27881,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// written. The settle stays bound, and the decision is written when
 		// the set is driven again (retryHeldResolutions).
 		let decisionUnwritten = false;
-		const carriesUnits =
-			prior?.auxiliary === true || this.heldSetCarriesUnits(held);
 		try {
 			// Bound before the first fulfil leaves: a block handled on this stack,
 			// or a restart after it, must not fail back a part still to come.
@@ -28250,9 +28254,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					}
 					const channel = this.channelManager.getChannel(h.channelId);
 					// #2187 Step 4b, v1.1 MUST-3: a part on a channel of the
-					// private splice profile waits for no reestablish.
+					// private splice profile waits for no reestablish. A read
+					// that throws is not a wait: the retry below is contained,
+					// and the rest of the block's work goes on (the diff
+					// review's NOTE-1).
+					let gone = false;
+					try {
+						gone = !channel && !this.profileChannel(h.channelId);
+					} catch {
+						gone = false;
+					}
 					return (
-						(!channel && !this.profileChannel(h.channelId)) ||
+						gone ||
 						channel?.getState() === ChannelState.AWAITING_REESTABLISH ||
 						this.channelManager.auxiliaryChannelOnChain(h.channelId)
 					);
@@ -28324,6 +28337,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (this.resolvingHeldHtlcs.has(hashHex)) return false;
 		const chosen = this.heldResolutions.get(hashHex);
 		if (chosen?.outcome === 'settle') return false;
+		// #2187 Step 4b, v1.1 MUST-3: a hash already COMPLETED is not
+		// cancelled, whoever asks; the settle is driven again at each block.
+		if (this.profileHoldDecided(hashHex)) return false;
 		// Asset channels: a part whose settle is decided binds the set to its
 		// settle, also where the record of the chosen outcome was lost. A
 		// cancel already chosen over one (given up by a build before this
@@ -28348,12 +28364,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 
+		// Asset channels: read before a fail leaves, as the settle reads it,
+		// and before the set is marked resolving, so a read that throws
+		// leaves nothing marked (#2187 Step 4b, section 9).
+		const carriesUnits =
+			chosen?.auxiliary === true || this.heldSetCarriesUnits(held);
 		this.resolvingHeldHtlcs.add(hashHex);
 		const refused: typeof held = [];
 		let providerRefused = false;
-		// Asset channels: read before a fail leaves, as the settle reads it.
-		const carriesUnits =
-			chosen?.auxiliary === true || this.heldSetCarriesUnits(held);
 		try {
 			// Bound before the first fail leaves, as in settleHeldHtlc.
 			this.heldResolutions.set(hashHex, {
@@ -31239,11 +31257,30 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.channelManager.recordPreimage(paymentHash, preimage);
 		for (const part of parts) {
 			part.status = PaymentStatus.COMPLETED;
-			const result = this.channelManager.fulfillHtlc(
-				part.channelId,
-				part.htlcId,
-				preimage
-			);
+			let result: ChannelResult;
+			try {
+				result = this.channelManager.fulfillHtlc(
+					part.channelId,
+					part.htlcId,
+					preimage
+				);
+			} catch (err) {
+				// #2187 Step 4b, section 5 (as section 6 step 3, v1.1 MUST-3): a
+				// part with no Channel, on a channel of the private splice
+				// profile, whose admission throws is refused; the record is its
+				// decision and the block's re-drive admits it. A Channel's throw,
+				// and any with the switch off, is as before.
+				if (
+					!assetSplicePayments.enabled ||
+					this.channelManager.getChannel(part.channelId)
+				)
+					throw err;
+				result = {
+					ok: false,
+					actions: [],
+					error: err instanceof Error ? err.message : String(err)
+				};
+			}
 			if (result.ok) {
 				this.cleanupHtlcSharedSecret(keyOf(part));
 			} else {
@@ -33470,13 +33507,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				continue;
 			}
 			const htlc = channel?.getFullState().htlcs.get(`received-${htlcId}`);
+			// #2187 Step 4b: with no Channel, a channel of the private splice
+			// profile owes the fail while it lists the HTLC unresolved; a read
+			// that throws keeps it owed.
+			let profileOwed = false;
+			if (!channel && assetSplicePayments.enabled)
+				try {
+					const read = this.channelManager.assetPaymentsReceivedHtlc(
+						Buffer.from(chanHex, 'hex'),
+						BigInt(htlcId)
+					);
+					profileOwed = read !== undefined && read.resolved === undefined;
+				} catch {
+					profileOwed = true;
+				}
 			// FAILED is still asked: memory has the fail, but its persist may
 			// have failed, and the fail closure is what says it reached disk.
 			const stillOwed =
-				htlc !== undefined &&
-				(htlc.state === HtlcState.COMMITTED ||
-					htlc.state === HtlcState.PENDING ||
-					htlc.state === HtlcState.FAILED);
+				profileOwed ||
+				(htlc !== undefined &&
+					(htlc.state === HtlcState.COMMITTED ||
+						htlc.state === HtlcState.PENDING ||
+						htlc.state === HtlcState.FAILED));
 			if (!stillOwed) {
 				// Resolved, so no fail will ever need the secret. A fail that
 				// left through the quiescence queue lands here, not below.
