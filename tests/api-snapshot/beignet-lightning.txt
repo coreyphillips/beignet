@@ -100,9 +100,6 @@ property IAssetSpliceUnitMovement.withdrawals: bigint
 unexported interface IAssetSpliceWireRecordLimit
 property IAssetSpliceWireRecordLimit.maxBytes: number
 property IAssetSpliceWireRecordLimit.type: bigint
-unexported interface IAssetUpdateAmount
-property IAssetUpdateAmount.assetId: string
-property IAssetUpdateAmount.units: bigint
 unexported interface IAssetUpdateHolderEvidence
 property IAssetUpdateHolderEvidence.htlcSignatures: Buffer
 property IAssetUpdateHolderEvidence.htlcs: readonly { id: bigint; offeredBy: Offerer; output: channel.ITaprootAuxLeaf; secondLevel: channel.ITaprootAuxLeaf; }[]
@@ -118,7 +115,7 @@ property IAssetUpdateHolderView.point: Buffer
 property IAssetUpdateHolderView.toSelfDelay: number
 property IAssetUpdateHolderView.tx: bitcoinjs-lib#Transaction
 unexported interface IAssetUpdateHtlc extends IFinalCommitmentHtlc
-property IAssetUpdateHtlc.allocations: readonly IAssetUpdateAmount[]
+property IAssetUpdateHtlc.allocations: readonly channel.IAssetUpdateAmount[]
 unexported interface IAssetUpdateMemberView
 property IAssetUpdateMemberView.funding: IFinalFundingReference
 property IAssetUpdateMemberView.fundingProofs: Buffer
@@ -1684,11 +1681,13 @@ method channel.ChannelManager.abortDualFundedOpen(channelId: Buffer, reason?: st
 method channel.ChannelManager.abortFforEpoch(channelId: Buffer, reason?: ffor.FforAbortReason, text?: string): channel.ChannelResult
 method channel.ChannelManager.abortPendingOpen(channel: channel.Channel, reason: string): void
 method channel.ChannelManager.abortSplice(channelId: Buffer, reason?: string): channel.ChannelResult
-method channel.ChannelManager.addHtlc(channelId: Buffer, amountMsat: bigint, paymentHash: Buffer, cltvExpiry: number, onionRoutingPacket: Buffer, blindingPoint?: Buffer, skimmedFeeMsat?: bigint, options?: { emitRefusal?: boolean; customRecords?: message.CustomRecords; expectedHtlcId?: bigint; forwardOf?: { channelId: Buffer; htlcId: bigint; }; forwardTerms?: channel.IHtlcForwardTerms; allocations?: readonly IAssetUpdateAmount[]; hostRecord?: Buffer; }): channel.ChannelResult
+method channel.ChannelManager.addHtlc(channelId: Buffer, amountMsat: bigint, paymentHash: Buffer, cltvExpiry: number, onionRoutingPacket: Buffer, blindingPoint?: Buffer, skimmedFeeMsat?: bigint, options?: { emitRefusal?: boolean; customRecords?: message.CustomRecords; expectedHtlcId?: bigint; forwardOf?: { channelId: Buffer; htlcId: bigint; }; forwardTerms?: channel.IHtlcForwardTerms; allocations?: readonly channel.IAssetUpdateAmount[]; hostRecord?: Buffer; }): channel.ChannelResult
 method channel.ChannelManager.addTrustedPeer(pubkeyHex: string): void
 method channel.ChannelManager.armChannelIndexTipFloor(knownTipHeight?: number): void
 method channel.ChannelManager.assetOpeningAnchor(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
 method channel.ChannelManager.assetOpeningCollateral(id: Buffer): { funded: boolean; payoutSpent: boolean; } | undefined
+method channel.ChannelManager.assetPaymentsChannelInfo(channelId: Buffer): channel.IAuxiliaryChannelInfo | undefined
+method channel.ChannelManager.assetPaymentsOffered(channelId: Buffer): { htlcs: { id: bigint; paymentHash: Buffer; amountMsat: bigint; cltvExpiry: number; }[]; nextLocalHtlcId: bigint; } | undefined
 method channel.ChannelManager.attachToPeerManager(peerManager: transport.PeerManager): void
 method channel.ChannelManager.autoSignAndSendCommitment(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.auxiliaryChannelOnChain(channelId: Buffer): boolean
@@ -2334,6 +2333,9 @@ method channel.IAssetSpliceUpdateHost.signAssetUpdateViews(round: channel.IAsset
 method channel.IAssetSpliceUpdateHost.verifyAssetUpdateViews(round: channel.IAssetUpdateRound, jointShares: channel.AssetOpenPair<Buffer>, htlcShares: channel.AssetOpenPair<Buffer>): Promise<readonly channel.IAssetUpdateMemberEvidence[]>
 interface channel.IAssetSpliceWalletPlan extends channel.IAssetOpenPlan
 method channel.IAssetSpliceWalletPlan.finalize(consents: ./channel/asset-splice-agreement#Pair<Buffer>, authorizations: ./channel/asset-splice-agreement#Pair<Buffer>): Promise<channel.IAssetOpenFunding & { layoutDigest: Buffer; }>
+interface channel.IAssetUpdateAmount
+property channel.IAssetUpdateAmount.assetId: string
+property channel.IAssetUpdateAmount.units: bigint
 interface channel.IAssetUpdateHtlcSigner
 method channel.IAssetUpdateHtlcSigner.signHtlc(hash: Buffer, point: Buffer, htlcBasepoint: Buffer, outpoint: string, offeredBy: IAssetUpdateHtlc['offeredBy'], htlcId: bigint, assetId: string): Buffer
 interface channel.IAssetUpdateMemberEvidence
@@ -2382,7 +2384,7 @@ property channel.IAuxiliaryChannelConfig.maxHtlcs?: number
 method channel.IAuxiliaryChannelConfig.onAccepted?(channel: channel.Channel, peerPubkey: string): void
 method channel.IAuxiliaryChannelConfig.onForwardLegResolved?(resolution: channel.IAuxiliaryForwardLegResolution): void
 method channel.IAuxiliaryChannelConfig.onFundingSigned?(context: channel.IAuxiliaryFundingSigned): void
-method channel.IAuxiliaryChannelConfig.onHtlcResolved?(context: Omit<channel.IAuxiliaryHtlcResolution, 'outcome'> & { outcome: channel.IAuxiliaryHtlcResolution['outcome'] | 'never-sent'; state: channel.IChannelState; peerPubkey: string; channelId: Buffer; }): void
+method channel.IAuxiliaryChannelConfig.onHtlcResolved?(context: Omit<channel.IAuxiliaryHtlcResolution, 'outcome'> & { outcome: channel.IAuxiliaryHtlcResolution['outcome'] | 'never-sent'; state?: channel.IChannelState; peerPubkey: string; channelId: Buffer; }): void
 method channel.IAuxiliaryChannelConfig.openingCsvPolicy?(peerPubkey: string): channel.IAuxiliaryOpeningCsvPolicy | undefined
 method channel.IAuxiliaryChannelConfig.prepareForward?(request: channel.IAuxiliaryForwardRequest): channel.IAuxiliaryForwardTerms | undefined
 property channel.IAuxiliaryChannelConfig.provider: channel.IChannelAuxiliaryProvider
@@ -2392,10 +2394,12 @@ method channel.IAuxiliaryChannelConfig.resolveIncoming(peerPubkey: string, tempo
 property channel.IAuxiliaryChannelConfig.sendInParts?: boolean
 method channel.IAuxiliaryChannelConfig.valueIncomingHtlc?(context: channel.IAuxiliaryIncomingHtlc): bigint | undefined
 interface channel.IAuxiliaryChannelHtlc
+property channel.IAuxiliaryChannelHtlc.allocations?: readonly channel.IAssetUpdateAmount[]
 property channel.IAuxiliaryChannelHtlc.auxiliaryAmount?: bigint
 property channel.IAuxiliaryChannelHtlc.cltvExpiry: number
 property channel.IAuxiliaryChannelHtlc.customRecords: message.CustomRecords
 property channel.IAuxiliaryChannelHtlc.direction: 'offered' | 'received'
+property channel.IAuxiliaryChannelHtlc.hostRecord?: Buffer
 property channel.IAuxiliaryChannelHtlc.htlcId: bigint
 property channel.IAuxiliaryChannelHtlc.paymentHash: Buffer
 property channel.IAuxiliaryChannelHtlc.wireAmountMsat: bigint
@@ -2405,16 +2409,21 @@ property channel.IAuxiliaryChannelInfo.channelId: Buffer
 property channel.IAuxiliaryChannelInfo.dustLimitSatoshis: bigint
 property channel.IAuxiliaryChannelInfo.forwardsInFlight?: number
 property channel.IAuxiliaryChannelInfo.htlcs: channel.IAuxiliaryChannelHtlc[]
-property channel.IAuxiliaryChannelInfo.localAssetBalance: bigint
+property channel.IAuxiliaryChannelInfo.kind?: 'profile'
+property channel.IAuxiliaryChannelInfo.localAssetBalance?: bigint
 property channel.IAuxiliaryChannelInfo.localBalanceMsat: bigint
 property channel.IAuxiliaryChannelInfo.nextLocalHtlcId: bigint
+property channel.IAuxiliaryChannelInfo.outbox?: number
 property channel.IAuxiliaryChannelInfo.peerPubkey: string
-property channel.IAuxiliaryChannelInfo.remoteAssetBalance: bigint
+property channel.IAuxiliaryChannelInfo.remoteAssetBalance?: bigint
 property channel.IAuxiliaryChannelInfo.remoteBalanceMsat: bigint
 property channel.IAuxiliaryChannelInfo.revokedViews?: { rows: number; bytes: number; }
+property channel.IAuxiliaryChannelInfo.roundInProgress?: true
+property channel.IAuxiliaryChannelInfo.roundStuck?: true
 property channel.IAuxiliaryChannelInfo.shortChannelId?: Buffer
 property channel.IAuxiliaryChannelInfo.state: channel.ChannelState
 property channel.IAuxiliaryChannelInfo.temporaryChannelId: Buffer
+property channel.IAuxiliaryChannelInfo.undelivered?: number
 property channel.IAuxiliaryChannelInfo.undeliveredForwardLegEnds?: number
 property channel.IAuxiliaryChannelInfo.undeliveredOutcomes?: number
 interface channel.IAuxiliaryCloseContext
@@ -2544,6 +2553,7 @@ property channel.IAuxiliaryFundingSigned.peerPubkey: string
 property channel.IAuxiliaryFundingSigned.temporaryChannelId: Buffer
 type channel.IAuxiliaryHtlcDecision = { outcome: 'settle'; preimage: Buffer; } | { outcome: 'fail'; }
 interface channel.IAuxiliaryHtlcResolution
+property channel.IAuxiliaryHtlcResolution.allocations?: readonly channel.IAssetUpdateAmount[]
 property channel.IAuxiliaryHtlcResolution.auxiliaryAmount: bigint
 property channel.IAuxiliaryHtlcResolution.customRecords?: message.CustomRecords
 property channel.IAuxiliaryHtlcResolution.direction: channel.HtlcDirection
@@ -2553,16 +2563,18 @@ property channel.IAuxiliaryHtlcResolution.paymentHash: Buffer
 property channel.IAuxiliaryHtlcResolution.preimageRevealed?: true
 interface channel.IAuxiliaryIncomingHtlc
 property channel.IAuxiliaryIncomingHtlc.acceptedHtlcs: readonly { channelId: Buffer; htlcId: bigint; amountMsat: bigint; }[]
+property channel.IAuxiliaryIncomingHtlc.allocations?: readonly channel.IAssetUpdateAmount[]
 property channel.IAuxiliaryIncomingHtlc.auxiliaryAmount?: bigint
 property channel.IAuxiliaryIncomingHtlc.channelId: Buffer
 property channel.IAuxiliaryIncomingHtlc.customRecords: message.CustomRecords
 property channel.IAuxiliaryIncomingHtlc.hopPayload: onion.IHopPayload
+property channel.IAuxiliaryIncomingHtlc.hostRecord?: Buffer
 property channel.IAuxiliaryIncomingHtlc.htlcId: bigint
 property channel.IAuxiliaryIncomingHtlc.invoice?: node.IInvoiceInfo
 property channel.IAuxiliaryIncomingHtlc.isFinalHop: boolean
 property channel.IAuxiliaryIncomingHtlc.paymentHash: Buffer
 property channel.IAuxiliaryIncomingHtlc.peerPubkey: string
-property channel.IAuxiliaryIncomingHtlc.state: channel.IChannelState
+property channel.IAuxiliaryIncomingHtlc.state?: channel.IChannelState
 property channel.IAuxiliaryIncomingHtlc.wireAmountMsat: bigint
 interface channel.IAuxiliaryOpeningCsvPolicy
 property channel.IAuxiliaryOpeningCsvPolicy.maximumDelay?: number
@@ -2585,9 +2597,11 @@ property channel.IAuxiliaryOutput.outputIndex: number
 property channel.IAuxiliaryOutput.role: 'to_local' | 'to_remote' | 'offered_htlc' | 'received_htlc' | 'anchor_local' | 'anchor_remote'
 property channel.IAuxiliaryOutput.script: Buffer
 interface channel.IAuxiliaryPayment
+property channel.IAuxiliaryPayment.allocations?: readonly channel.IAssetUpdateAmount[]
 property channel.IAuxiliaryPayment.channelId: Buffer
 property channel.IAuxiliaryPayment.customRecords: message.CustomRecords
 property channel.IAuxiliaryPayment.expectedHtlcId?: bigint
+property channel.IAuxiliaryPayment.hostRecord?: Buffer
 property channel.IAuxiliaryPayment.wireAmountMsat: bigint
 interface channel.IAuxiliaryPaymentHtlc
 property channel.IAuxiliaryPaymentHtlc.amountMsat: bigint

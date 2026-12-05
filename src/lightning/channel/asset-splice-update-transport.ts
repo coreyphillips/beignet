@@ -835,6 +835,17 @@ export class AssetSpliceUpdateTransport {
 		}
 		return height;
 	}
+	/**
+	 * Whether the channel takes an add now (#2187 Step 4a, v1.1 SHOULD-2):
+	 * the pair on the connection, and no conversion refusal or hold.
+	 */
+	takesAdds(id: string): boolean {
+		return (
+			!!this.channel(id)?.payments &&
+			this.refusal(id) === undefined &&
+			!this.held(id)
+		);
+	}
 	private async drive(s: Session, p: Params): Promise<void> {
 		if (
 			this.sessions.get(s.id) !== s ||

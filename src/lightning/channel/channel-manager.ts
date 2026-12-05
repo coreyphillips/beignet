@@ -21,6 +21,10 @@ import {
 	type IAssetUpdateOutcome,
 	type IAssetUpdatePaymentsPort
 } from './asset-splice-update-outbox';
+import {
+	assetUpdateChannelView,
+	assetUpdateOutbox
+} from '../storage/asset-update-outbox';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
 	AssetSpliceTransport,
@@ -269,6 +273,8 @@ import {
 } from './auxiliary-csv';
 import type {
 	IAuxiliaryChannelConfig,
+	IAuxiliaryChannelHtlc,
+	IAuxiliaryChannelInfo,
 	IAuxiliaryFundingDescriptor
 } from './auxiliary-funding';
 import {
@@ -2732,20 +2738,173 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (
 			!assetSplicePayments.enabled ||
 			!this.assetUpdates ||
-			this.channels.has(idHex)
-		)
-			return false;
-		const storage = this.config.finalOpening?.storage;
-		if (
 			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
-				1 ||
-			!storage?.canRecoverAssetSplice
+				1
 		)
 			return false;
+		return this.assetProfileChannel(idHex);
+	}
+
+	/**
+	 * An asset channel of the private splice profile by its stored opening
+	 * alone, whatever the switch and the host (#2187 Step 4a, v1.1 MUST-3):
+	 * no `Channel`, and an opening whose current type is asset. The node's
+	 * outgoing view reads a mapped part on one as offered until its end is
+	 * delivered, never as gone.
+	 */
+	private assetProfileChannel(idHex: string): boolean {
+		if (this.channels.has(idHex)) return false;
+		const storage = this.config.finalOpening?.storage;
+		if (!storage?.canRecoverAssetSplice) return false;
 		const opening = storage.loadFinalDaemonOpening(idHex);
 		return (
 			!!opening && this.currentAssetType(idHex, !!opening.session.assetEvidence)
 		);
+	}
+
+	/**
+	 * Whether a final channel is going to the chain: a close was observed,
+	 * or its opening holds an exit. The node reads it for an offered part of
+	 * a channel of the private splice profile too (#2187 Step 4a, v1.1
+	 * MUST-3).
+	 */
+	private finalChannelClosing(idHex: string): boolean {
+		return (
+			this.finalObservedClose.has(idHex) ||
+			!!this.config.finalOpening?.storage.loadFinalDaemonOpening(idHex)
+				?.exitToBroadcast
+		);
+	}
+
+	/**
+	 * This side's offered HTLCs of a channel of the private splice profile,
+	 * committed and pending, and its next HTLC id, from one outbox read
+	 * (#2187 Step 4a, v1.1 SHOULD-1); undefined off the profile. No delivery,
+	 * intent stage or listing row is read. The node's outgoing view and its
+	 * never-sent pass read it, not the whole info.
+	 */
+	assetPaymentsOffered(channelId: Buffer):
+		| {
+				htlcs: {
+					id: bigint;
+					paymentHash: Buffer;
+					amountMsat: bigint;
+					cltvExpiry: number;
+				}[];
+				nextLocalHtlcId: bigint;
+		  }
+		| undefined {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return undefined;
+		const outbox = assetUpdateOutbox(this.config.finalOpening!.storage, idHex);
+		return {
+			htlcs: [
+				...(outbox.head.committed?.htlcs ?? [])
+					.filter((h): boolean => h.offeredBy === 'local')
+					.map(
+						(
+							h
+						): {
+							id: bigint;
+							paymentHash: Buffer;
+							amountMsat: bigint;
+							cltvExpiry: number;
+						} => ({
+							id: BigInt(h.id),
+							paymentHash: Buffer.from(h.paymentHash, 'hex'),
+							amountMsat: BigInt(h.amountMsat),
+							cltvExpiry: h.cltvExpiry
+						})
+					),
+				...outbox.adds.map(
+					(
+						e
+					): {
+						id: bigint;
+						paymentHash: Buffer;
+						amountMsat: bigint;
+						cltvExpiry: number;
+					} => ({
+						id: e.change.htlc.id,
+						paymentHash: Buffer.from(e.change.htlc.paymentHash),
+						amountMsat: e.change.htlc.amountMsat,
+						cltvExpiry: e.change.htlc.cltvExpiry
+					})
+				)
+			],
+			nextLocalHtlcId: outbox.nextLocalHtlcId
+		};
+	}
+
+	/**
+	 * An asset channel of the private splice profile in the shape of
+	 * `IAuxiliaryChannelInfo` (#2187 Step 4a, section 1 with v1.1 SHOULD-2),
+	 * from one read of its view: undefined unless the switch is on and the
+	 * host declares the payments version, and for any other channel. It
+	 * reports no asset balances, which the host keeps from the views it
+	 * signed. It throws what the store throws: every send path reads it
+	 * before anything is written.
+	 */
+	assetPaymentsChannelInfo(
+		channelId: Buffer
+	): IAuxiliaryChannelInfo | undefined {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return undefined;
+		const storage = this.config.finalOpening!.storage;
+		const view = assetUpdateChannelView(storage, idHex);
+		const row = this.finalOpeningInfo(channelId)[0];
+		const peerPubkey = this.getPeerForChannel(channelId);
+		const terms = storage.loadFinalDaemonOpening(idHex)?.session.terms;
+		if (!row || !peerPubkey || !terms) return undefined;
+		const alias = this.finalAliases(channelId)[0]?.local;
+		const dust = Math.max(
+			terms.localDustLimitSatoshis,
+			terms.remoteDustLimitSatoshis
+		);
+		return {
+			kind: 'profile',
+			channelId: Buffer.from(channelId),
+			temporaryChannelId: Buffer.from(channelId),
+			peerPubkey,
+			// NORMAL while the channel takes an add now, as the overlay's
+			// (v1.1 SHOULD-2); the listing row's state otherwise.
+			state:
+				row.state === ChannelState.CHANNEL_READY &&
+				this.assetUpdates!.takesAdds(idHex)
+					? ChannelState.NORMAL
+					: row.state,
+			channelData: Buffer.alloc(0),
+			nextLocalHtlcId: view.nextLocalHtlcId,
+			localBalanceMsat: row.localBalanceMsat,
+			remoteBalanceMsat: row.remoteBalanceMsat,
+			dustLimitSatoshis: BigInt(dust),
+			...(alias && { shortChannelId: Buffer.from(alias) }),
+			...(view.outcomes > 0 && { undeliveredOutcomes: view.outcomes }),
+			...(view.outbox > 0 && { outbox: view.outbox }),
+			...(view.undelivered > 0 && { undelivered: view.undelivered }),
+			...(view.roundInProgress && { roundInProgress: true as const }),
+			...(this.assetUpdates!.roundStuck(idHex) !== undefined && {
+				roundStuck: true as const
+			}),
+			htlcs: view.htlcs.map(
+				(h): IAuxiliaryChannelHtlc => ({
+					htlcId: h.id,
+					direction: h.offeredBy === 'local' ? 'offered' : 'received',
+					paymentHash: Buffer.from(h.paymentHash),
+					wireAmountMsat: h.amountMsat,
+					cltvExpiry: h.cltvExpiry,
+					auxiliaryAmount: h.allocations.reduce(
+						(sum, a): bigint => sum + a.units,
+						0n
+					),
+					customRecords: new Map(),
+					allocations: h.allocations.map(
+						(a): IAssetUpdateAmount => ({ assetId: a.assetId, units: a.units })
+					),
+					...(h.hostRecord && { hostRecord: Buffer.from(h.hostRecord) })
+				})
+			)
+		};
 	}
 
 	/** An outbox admission's answer (#2187 Step 3b, section 3): no 'error' event, and admitted means written. */
@@ -2881,10 +3040,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return {
 			amountMsat: offer.amountMsat,
 			cltvExpiry: offer.cltvExpiry,
-			onChain:
-				terminal ||
-				this.finalObservedClose.has(id) ||
-				!!storage.loadFinalDaemonOpening(id)?.exitToBroadcast,
+			onChain: terminal || this.finalChannelClosing(id),
 			terminal
 		};
 	}
@@ -13670,8 +13826,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					!close &&
 					!held &&
 					this.finalTransport?.updatesReady(candidate.channelId);
+				// A channel of the private splice profile lists its local alias
+				// too, behind the switch (#2187 Step 4a, section 3).
 				const localReady =
-					status && storage.loadFinalLocalChannelReady(candidate.channelId);
+					(status || this.assetPaymentsChannel(candidate.channelId)) &&
+					storage.loadFinalLocalChannelReady(candidate.channelId);
 				const alias =
 					localReady && decodeChannelReadyMessage(localReady).shortChannelId;
 				return {

@@ -37346,6 +37346,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	getAuxiliaryChannelInfo(
 		channelId: Buffer
 	): IAuxiliaryChannelInfo | undefined {
+		// A channel of the private splice profile answers from its view
+		// (#2187 Step 4a, section 2), behind the switch.
+		const profile = this.channelManager.assetPaymentsChannelInfo(channelId);
+		if (profile) {
+			const inFlight = this.forwardsInFlightOn(channelId);
+			return {
+				...profile,
+				...(inFlight > 0 && { forwardsInFlight: inFlight })
+			};
+		}
 		const channel = this.channelManager.getChannel(channelId);
 		const state = channel?.getFullState();
 		const auxiliary = state?.auxiliaryState;
@@ -37386,11 +37396,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				: {}),
 			...((inFlight: number): { forwardsInFlight?: number } =>
 				inFlight > 0 ? { forwardsInFlight: inFlight } : {})(
-				[...this.forwardedHtlcs].filter(
-					([outKey, forward]) =>
-						forward.inChannelId.equals(channelId) ||
-						outKey.startsWith(`${channelId.toString('hex')}:`)
-				).length
+				this.forwardsInFlightOn(channelId)
 			),
 			...(state.forwardLegEnds && state.forwardLegEnds.size > 0
 				? { undeliveredForwardLegEnds: state.forwardLegEnds.size }
@@ -37411,6 +37417,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				)
 				.map((entry) => LightningNode.auxiliaryHtlcView(entry))
 		};
+	}
+
+	/** The forwards with a link that hold this channel at either end (issue #2098). */
+	private forwardsInFlightOn(channelId: Buffer): number {
+		return [...this.forwardedHtlcs].filter(
+			([outKey, forward]) =>
+				forward.inChannelId.equals(channelId) ||
+				outKey.startsWith(`${channelId.toString('hex')}:`)
+		).length;
 	}
 
 	/** One HTLC of an asset channel as its host reads it: copies, never the entry. */

@@ -23,6 +23,7 @@ import type {
 	IAuxiliaryForwardTerms
 } from './auxiliary-forward';
 import type { ChannelState } from './types';
+import type { IAssetUpdateAmount } from './asset-splice-update-provider';
 import {
 	AUXILIARY_CHANNEL_DUST_LIMIT,
 	DEFAULT_AUXILIARY_MAX_HTLCS,
@@ -42,22 +43,35 @@ export interface IAuxiliaryFundingDescriptor {
 
 /** Public asset balances and routing identity of one channel, without key material. */
 export interface IAuxiliaryChannelInfo {
+	/**
+	 * #2187 Step 4a: 'profile' for an asset channel of the private splice
+	 * profile, whose payments ride its update rounds. Absent for the
+	 * overlay's asset channels.
+	 */
+	kind?: 'profile';
 	channelId: Buffer;
 	temporaryChannelId: Buffer;
 	peerPubkey: string;
+	/**
+	 * For a channel of the private splice profile (#2187 Step 4a), NORMAL
+	 * while it takes an asset HTLC now, else the state its listing row reads.
+	 */
 	state: ChannelState;
 	channelData: Buffer;
 	/**
 	 * This node's units outside HTLCs, summed across the channel's asset IDs. An
 	 * HTLC this node offers leaves this balance when added. Its units stay
 	 * in `htlcs` while in flight and return to this balance if it fails.
+	 * Absent for a channel of the private splice profile (#2187 Step 4a),
+	 * whose units the host keeps from the views it signed.
 	 */
-	localAssetBalance: bigint;
+	localAssetBalance?: bigint;
 	/**
 	 * The peer's units outside HTLCs, summed across the channel's asset IDs. An
-	 * HTLC the peer offered left this balance when it arrived.
+	 * HTLC the peer offered left this balance when it arrived. Absent for a
+	 * channel of the private splice profile (#2187 Step 4a).
 	 */
-	remoteAssetBalance: bigint;
+	remoteAssetBalance?: bigint;
 	nextLocalHtlcId: bigint;
 	localBalanceMsat: bigint;
 	remoteBalanceMsat: bigint;
@@ -96,6 +110,34 @@ export interface IAuxiliaryChannelInfo {
 	 * the node's storage keeps that store, which the SQLite backend does.
 	 */
 	revokedViews?: { rows: number; bytes: number };
+	/**
+	 * #2187 Step 4a: how many of this node's changes (adds, fulfils and
+	 * fails) a channel of the private splice profile holds in its outbox,
+	 * not yet carried by a round both sides revoked for. Present only when
+	 * there are some.
+	 */
+	outbox?: number;
+	/**
+	 * #2187 Step 4a: how many deliveries to the payment layer a channel of
+	 * the private splice profile holds that have not been acked: what its
+	 * rounds committed for the peer, and this node's adds never offered.
+	 * Present only when there are some.
+	 */
+	undelivered?: number;
+	/**
+	 * #2187 Step 4a: on a channel of the private splice profile, a round at
+	 * the next height, or a record of one there. Also true after a refused or
+	 * dropped attempt at the next height, until the next round there (the
+	 * going-back rule), so an idle channel can read it. Present only when
+	 * true.
+	 */
+	roundInProgress?: true;
+	/**
+	 * #2187 Step 4a: on a channel of the private splice profile, a round
+	 * past this node's offer failed and has made no progress since. The
+	 * round is replayed at each reestablish. Present only when true.
+	 */
+	roundStuck?: true;
 	/** The HTLCs in flight on the channel, each side's, with what they carry. */
 	htlcs: IAuxiliaryChannelHtlc[];
 }
@@ -111,8 +153,23 @@ export interface IAuxiliaryChannelHtlc {
 	cltvExpiry: number;
 	/** The asset units the HTLC carries. Absent for a plain bitcoin HTLC. */
 	auxiliaryAmount?: bigint;
-	/** The custom records the HTLC was added with. Empty for a plain HTLC. */
+	/**
+	 * The custom records the HTLC was added with. Empty for a plain HTLC,
+	 * and for an HTLC of a channel of the private splice profile.
+	 */
 	customRecords: CustomRecords;
+	/**
+	 * #2187 Step 4a: the HTLC's units by asset ID. Present only for an HTLC
+	 * of a channel of the private splice profile; `auxiliaryAmount` is
+	 * their sum.
+	 */
+	allocations?: readonly IAssetUpdateAmount[];
+	/**
+	 * #2187 Step 4a: the host's record its add carried, on a channel of the
+	 * private splice profile. Present only when the add carried a non-empty
+	 * one.
+	 */
+	hostRecord?: Buffer;
 }
 
 /** One HTLC an asset payment went out as. */
@@ -165,7 +222,19 @@ export interface IAuxiliaryPayment {
 	expectedHtlcId?: bigint;
 	channelId: Buffer;
 	wireAmountMsat: bigint;
+	/** Empty over a channel of the private splice profile (#2187 Step 4a). */
 	customRecords: CustomRecords;
+	/**
+	 * #2187 Step 4a: the HTLC's units by asset ID, 1 to 483 distinct
+	 * issuances, over a channel of the private splice profile only, where
+	 * they are required.
+	 */
+	allocations?: readonly IAssetUpdateAmount[];
+	/**
+	 * #2187 Step 4a: the host's record of the HTLC, at most 1,024 bytes, over
+	 * a channel of the private splice profile only.
+	 */
+	hostRecord?: Buffer;
 }
 
 /**
@@ -173,7 +242,8 @@ export interface IAuxiliaryPayment {
  * need not be an asset HTLC, nor have arrived on an asset channel.
  */
 export interface IAuxiliaryIncomingHtlc {
-	state: IChannelState;
+	/** Absent for an HTLC of a channel of the private splice profile (#2187 Step 4a). */
+	state?: IChannelState;
 	peerPubkey: string;
 	channelId: Buffer;
 	htlcId: bigint;
@@ -181,8 +251,22 @@ export interface IAuxiliaryIncomingHtlc {
 	wireAmountMsat: bigint;
 	/** The asset units the HTLC carries. Absent for a plain bitcoin HTLC. */
 	auxiliaryAmount?: bigint;
-	/** Empty for a plain bitcoin HTLC. */
+	/**
+	 * Empty for a plain bitcoin HTLC, and for an HTLC of a channel of the
+	 * private splice profile.
+	 */
 	customRecords: CustomRecords;
+	/**
+	 * #2187 Step 4a: the HTLC's units by asset ID. Present only for an HTLC
+	 * of a channel of the private splice profile.
+	 */
+	allocations?: readonly IAssetUpdateAmount[];
+	/**
+	 * #2187 Step 4a: the host's record its add carried, on a channel of the
+	 * private splice profile. Present only when the add carried a non-empty
+	 * one.
+	 */
+	hostRecord?: Buffer;
 	hopPayload: IHopPayload;
 	isFinalHop: boolean;
 	/**
@@ -382,11 +466,18 @@ export interface IAuxiliaryChannelConfig {
 	 * restored, with the HTLC id the part was prepared for, no units
 	 * (auxiliaryAmount is 0) and no custom records: nothing left the
 	 * channel, which gives that id to its next HTLC.
+	 *
+	 * #2187 Step 4a: on a channel of the private splice profile the context
+	 * has no `state`, and a fulfilled or failed outcome carries
+	 * `allocations`. 'never-sent' is told when the close is delivered, and
+	 * an HTLC id is reused after it, so a host matches an outcome by
+	 * channel, HTLC id and payment hash.
 	 */
 	onHtlcResolved?(
 		context: Omit<IAuxiliaryHtlcResolution, 'outcome'> & {
 			outcome: IAuxiliaryHtlcResolution['outcome'] | 'never-sent';
-			state: IChannelState;
+			/** Absent on a channel of the private splice profile (#2187 Step 4a). */
+			state?: IChannelState;
 			peerPubkey: string;
 			channelId: Buffer;
 		}
