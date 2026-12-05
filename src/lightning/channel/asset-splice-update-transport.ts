@@ -1597,14 +1597,13 @@ export class AssetSpliceUpdateTransport {
 			if (!outbox.outbox) return;
 			const height = outbox.head.nextNumber;
 			// 3. No round over a standing record of either origin or version
-			// (3a's carried item 9), and 3a's replacement goes first.
-			if (this.droppedAt(id, height)) {
-				await this.replace(id, p, current).catch((error): void =>
-					this.failed(id, error)
-				);
+			// (3a's carried item 9), nor before 3a's replacement, which its own
+			// triggers form.
+			if (
+				this.droppedAt(id, height) ||
+				this.waits(id, p, height, !!outbox.head.inProgress)
+			)
 				return;
-			}
-			if (this.waits(id, p, height, !!outbox.head.inProgress)) return;
 			// 4. The winner's yield.
 			const y = this.yields.get(id);
 			if (y && Date.now() < y.until) return;
