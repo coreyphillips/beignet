@@ -10,7 +10,15 @@ import {
 } from '../storage/final-channel-type';
 import { releasedAssetUpdateFunding } from './asset-splice-update-ledger';
 import { publishableAssetSpliceEvidence } from '../storage/asset-splice-exit-proofs';
-import type { AssetUpdateChange } from './asset-splice-update-provider';
+import type {
+	AssetUpdateChange,
+	IAssetUpdateAmount
+} from './asset-splice-update-provider';
+import {
+	ASSET_UPDATE_OUTBOX_TEXTS,
+	type AssetUpdateOutboxChange,
+	type IAssetUpdateDelivery
+} from './asset-splice-update-outbox';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
 	AssetSpliceTransport,
@@ -114,7 +122,7 @@ import { AuxiliaryOpenError } from './auxiliary-guard';
 import { holdAuxiliaryRevokedView } from './auxiliary-revoked';
 import { classifyCommitmentTx } from '../chain/output-resolver';
 import { applyAuxiliaryClose } from './auxiliary-close';
-import { auxiliaryChannelOpens } from './auxiliary-switch';
+import { auxiliaryChannelOpens, assetSplicePayments } from './auxiliary-switch';
 import type { CustomRecords } from '../message/custom-records';
 import { TypedEmitter } from '../../utils/typed-emitter';
 import type { TxidHex } from '../../utils/identifiers';
@@ -1586,7 +1594,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							);
 						},
 						(id) => !!this.assetConversion?.held(id),
-						(id): string | undefined => this.conversionRefusal(id)
+						(id): string | undefined => this.conversionRefusal(id),
+						// The outbox's port (#2187 Step 3b, section 4 with v1.1
+						// NIT-2 and SHOULD-6).
+						{
+							enabled: (id): boolean => this.assetPaymentsChannel(id),
+							tip: (): number => this._currentBlockHeight,
+							maxHtlcs: (): number =>
+								auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs),
+							deliver: (id, d): void =>
+								this.deliverAssetUpdate(Buffer.from(id, 'hex'), d)
+						}
 					);
 				}
 			}
@@ -2688,6 +2706,71 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						: String(err)
 			};
 		}
+	}
+
+	/**
+	 * An asset channel of the private splice profile whose HTLCs go through
+	 * the outbox (#2187 Step 3b, section 3): the switch, read live, and a
+	 * host that declares the payments version. False otherwise, and every
+	 * method runs as before.
+	 */
+	private assetPaymentsChannel(idHex: string): boolean {
+		if (
+			!assetSplicePayments.enabled ||
+			!this.assetUpdates ||
+			this.channels.has(idHex)
+		)
+			return false;
+		const storage = this.config.finalOpening?.storage;
+		if (
+			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
+				1 ||
+			!storage?.canRecoverAssetSplice
+		)
+			return false;
+		const opening = storage.loadFinalDaemonOpening(idHex);
+		return (
+			!!opening && this.currentAssetType(idHex, !!opening.session.assetEvidence)
+		);
+	}
+
+	/** An outbox admission's answer (#2187 Step 3b, section 3): no 'error' event, and admitted means written. */
+	private admitAssetPayment(
+		idHex: string,
+		change: AssetUpdateOutboxChange,
+		expectedHtlcId?: bigint
+	): ChannelResult {
+		const r = this.assetUpdates!.admit(idHex, change, expectedHtlcId);
+		return r.ok ? { ok: true, actions: [] } : this.assetPaymentRefusal(r.error);
+	}
+
+	private assetPaymentRefusal(error: string): ChannelResult {
+		return { ok: false, actions: [], error, admissionRejected: true };
+	}
+
+	/**
+	 * A delivery of the outbox to the payment layer (#2187 Step 3b, section
+	 * 5 and v1.1 SHOULD-1): an add of this node that ended before it was
+	 * offered. 3b2 adds the rounds' deliveries.
+	 */
+	private deliverAssetUpdate(
+		channelId: Buffer,
+		delivery: IAssetUpdateDelivery
+	): void {
+		this.emit('htlc:never-offered', channelId, delivery.htlcId);
+	}
+
+	/**
+	 * Run each asset channel's never-offered closes and deliveries of the
+	 * private splice profile at start, before any peer connects (#2187 Step
+	 * 3b, v1.1 SHOULD-1). The node calls it once its links are loaded.
+	 */
+	deliverAssetSpliceUpdates(): void {
+		const storage = this.config.finalOpening?.storage;
+		if (!assetSplicePayments.enabled || !this.assetUpdates || !storage) return;
+		for (const { candidate } of storage.loadFinalDaemonOpenings())
+			if (this.assetPaymentsChannel(candidate.channelId))
+				this.assetUpdates.deliver(candidate.channelId);
 	}
 
 	finalRemoteHtlcMinimum(id: Buffer): bigint {
@@ -4014,11 +4097,52 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			 * (IHtlcEntry.forwardTerms).
 			 */
 			forwardTerms?: IHtlcForwardTerms;
+			/**
+			 * #2187 Step 3b: the units of an add on an asset channel of the
+			 * private splice profile, by asset ID. Every other channel ignores
+			 * them.
+			 */
+			allocations?: readonly IAssetUpdateAmount[];
+			/**
+			 * #2187 Step 3b: the host's record of such an add, 0 to 1,024
+			 * bytes. Every other channel ignores it.
+			 */
+			hostRecord?: Buffer;
 		}
 	): ChannelResult {
 		const emitRefusal = options?.emitRefusal !== false;
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
+		// An asset channel of the private splice profile takes the add into
+		// its outbox (#2187 Step 3b, section 3). Its id is the caller's
+		// prepared one, checked at admission.
+		if (this.assetPaymentsChannel(idHex)) {
+			if (
+				blindingPoint ||
+				skimmedFeeMsat !== undefined ||
+				options?.customRecords ||
+				options?.forwardOf ||
+				options?.forwardTerms
+			)
+				return this.assetPaymentRefusal(ASSET_UPDATE_OUTBOX_TEXTS.parameters);
+			return this.admitAssetPayment(
+				idHex,
+				{
+					kind: 'add',
+					htlc: {
+						id: options?.expectedHtlcId ?? -1n,
+						offeredBy: 'local',
+						amountMsat,
+						paymentHash,
+						cltvExpiry,
+						allocations: options?.allocations ?? []
+					},
+					onion: onionRoutingPacket,
+					hostRecord: options?.hostRecord ?? Buffer.alloc(0)
+				},
+				options?.expectedHtlcId
+			);
+		}
 		const update = !channel && this.finalUpdateStatus(idHex);
 		if (update) {
 			if (
@@ -4122,6 +4246,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): ChannelResult {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
+		// The preimage first, as the final branch (#2187 Step 3b, section 3).
+		if (this.assetPaymentsChannel(idHex)) {
+			this.recordPreimage(sha256(preimage), preimage);
+			return this.admitAssetPayment(idHex, {
+				kind: 'fulfill',
+				offeredBy: 'peer',
+				id: htlcId,
+				preimage
+			});
+		}
 		if (!channel && this.finalUpdateStatus(idHex)) {
 			this.recordPreimage(sha256(preimage), preimage);
 			return this.sendFinalUpdate(
@@ -4399,6 +4533,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): ChannelResult {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
+		// #2187 Step 3b, section 3.
+		if (this.assetPaymentsChannel(idHex)) {
+			if (direction !== HtlcDirection.RECEIVED)
+				return this.assetPaymentRefusal(ASSET_UPDATE_OUTBOX_TEXTS.notIncoming);
+			return this.admitAssetPayment(idHex, {
+				kind: 'fail',
+				offeredBy: 'peer',
+				id: htlcId,
+				reason
+			});
+		}
 		if (!channel && this.finalUpdateStatus(idHex)) {
 			if (direction !== HtlcDirection.RECEIVED)
 				return { ok: false, actions: [], error: 'Final HTLC is not incoming' };
@@ -4467,6 +4612,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): ChannelResult {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
+		// #2187 Step 3b, section 3.
+		if (this.assetPaymentsChannel(idHex))
+			return this.admitAssetPayment(idHex, {
+				kind: 'malformed',
+				offeredBy: 'peer',
+				id: htlcId,
+				sha256OfOnion,
+				failureCode
+			});
 		if (!channel && this.finalUpdateStatus(idHex)) {
 			return this.sendFinalUpdate(
 				idHex,

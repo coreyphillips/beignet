@@ -202,6 +202,8 @@ export interface ChannelManagerEvents {
 		channelId: Buffer,
 		adds: IAbandonedLocalAdd[]
 	) => void;
+	/** One of this node's own asset HTLCs on a channel of the private splice profile ended before it was offered: its round never reached this side's commitment_signed (#2187). Delivered once, after the close is on disk. */
+	'htlc:never-offered': (channelId: Buffer, htlcId: bigint) => void;
 	/** Preimage recorded. */
 	'preimage:learned': (paymentHash: Buffer, preimage: Buffer) => void;
 
