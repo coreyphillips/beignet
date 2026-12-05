@@ -18,6 +18,8 @@
  *   era's seed.
  * - A payment consumer that writes inside its delivery: each ack reads the
  *   head just before it (v1.1 SHOULD-4 (a)).
+ * - A round's end pass that fails before it writes the start leaves the
+ *   next pass to start at that round (v1.1 MUST-7).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -199,6 +201,56 @@ describe('Routed asset payments: pins of the delivery (#2187 Step 3b2)', functio
 			expect(deliveryRecordsOf(store, w.id)).to.deep.equal([
 				'start 1',
 				'ack 1/0'
+			]);
+		});
+	});
+
+	it("a round's end pass that fails before it writes the start: the next pass starts at that round, so the next round's end delivers both (v1.1 MUST-7)", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await outboxWorld({ payments: [true, true] });
+			const store = w.store(0);
+			const append = store.appendAssetSpliceEvent.bind(
+				store
+			) as SqliteStorage['appendAssetSpliceEvent'];
+			const read = store.readAssetSpliceJournal.bind(store);
+			let armed = false,
+				fired = false;
+			sinon.stub(store, 'appendAssetSpliceEvent').callsFake(((
+				id: string,
+				head: never,
+				e: { kind: string; stage?: string }
+			) => {
+				const r = append(id, head, e);
+				// The first round is irrevocable here: the next read, its end's
+				// pass before any start, fails once.
+				if (
+					!fired &&
+					e.kind === 'asset-update-stage' &&
+					e.stage === 'peer-revoke'
+				)
+					armed = true;
+				return r;
+			}) as unknown as SqliteStorage['appendAssetSpliceEvent']);
+			sinon.stub(store, 'readAssetSpliceJournal').callsFake(((id: string) => {
+				if (armed) {
+					armed = false;
+					fired = true;
+					throw new Error('disk I/O error');
+				}
+				return read(id);
+			}) as typeof store.readAssetSpliceJournal);
+			await round(w, 1, [add(0n, 100)]);
+			expect(w.errors[0]).to.deep.equal(['Error: disk I/O error']);
+			expect(deliveryRecordsOf(store, w.id)).to.deep.equal([]);
+			await round(w, 1, [add(1n, 101)]);
+			expect(w.rounds[0]).to.deep.equal([
+				`forwarded 0 1000000 ${hex8(hashOf(100))}`,
+				`forwarded 1 1000000 ${hex8(hashOf(101))}`
+			]);
+			expect(deliveryRecordsOf(store, w.id)).to.deep.equal([
+				'start 1',
+				'ack 1/0',
+				'ack 2/0'
 			]);
 		});
 	});
