@@ -34734,13 +34734,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.endProfileOut(outKey, forward, 'never-offered', { tell: true });
 	}
 
-	/** #2187 Step 5a (section 2 with v1.1 MUST-1): whether a row has nothing left to keep. */
+	/**
+	 * #2187 Step 5a (section 2 with v1.1 MUST-1): whether a row has nothing
+	 * left to keep. A row the host took stays while its inbound is held and
+	 * the inbound's own end is not recorded (section 4): a refusal that tells
+	 * never-offered before the inbound's fail is staged leaves that end owed.
+	 */
 	private forwardRowRetires(row: IAssetForwardRow): boolean {
 		return (
 			!row.ends?.incoming &&
 			!row.ends?.outgoing &&
 			(!row.out || row.out.ended !== undefined) &&
-			!this.linkedForward(row.inChannelId, row.inHtlcId)
+			!this.linkedForward(row.inChannelId, row.inHtlcId) &&
+			(!row.taken ||
+				this.receivedEntryOf(row.inChannelId, row.inHtlcId) === undefined)
 		);
 	}
 
