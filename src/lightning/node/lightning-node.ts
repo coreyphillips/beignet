@@ -33771,7 +33771,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// HTLC's own end is kept too.
 			this.tellForwardNeverOffered(paymentHash, channelId, htlcId);
 		}
-		fail();
+		const failed = fail();
+		// #2187 Step 5a (section 4): a plain final inbound's own end, once its
+		// fail is staged.
+		if (
+			askedBefore &&
+			(failed === true || (failed as { ok?: unknown } | undefined)?.ok === true)
+		)
+			this.recordFinalIncomingEnd(channelId, htlcId, 'failed');
 	}
 
 	/**
@@ -34736,8 +34743,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	/**
 	 * #2187 Step 5a (section 2 with v1.1 MUST-1): whether a row has nothing
-	 * left to keep. A row the host took stays while its inbound is held and
-	 * the inbound's own end is not recorded (section 4): a refusal that tells
+	 * left to keep. A row with an ask mark or one the host took stays while
+	 * its inbound is held: the mark is what tells a dispatch after a stop
+	 * that the host was asked (section 4), and a refusal that tells
 	 * never-offered before the inbound's fail is staged leaves that end owed.
 	 */
 	private forwardRowRetires(row: IAssetForwardRow): boolean {
@@ -34746,7 +34754,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			!row.ends?.outgoing &&
 			(!row.out || row.out.ended !== undefined) &&
 			!this.linkedForward(row.inChannelId, row.inHtlcId) &&
-			(!row.taken ||
+			((!row.ask && !row.taken) ||
 				this.receivedEntryOf(row.inChannelId, row.inHtlcId) === undefined)
 		);
 	}
@@ -35199,6 +35207,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			declined(PROFILE_FORWARD_TEXTS.notKept);
 			return;
 		}
+		// An earlier try's never-offered end kept in memory because its write
+		// failed is not told either (the diff review's NOTE-1).
+		this.forwardRowEndsUnwritten.delete(id);
 		// Step 5: the link, committed on its own, as Step 1's.
 		const link: RecoveryMutation = {
 			type: 'forwarded_htlc',
