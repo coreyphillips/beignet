@@ -22,6 +22,8 @@
  *   contained.
  * - N23 (section 5): the scan's arm at the claim buffer plus one with G
  *   still offered writes no decision and tells no end.
+ * - N25 (section 4): failForwardUpstream with G still offered fails
+ *   nothing: the fail judges the outgoing leg itself.
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
@@ -82,6 +84,14 @@ interface IPinInternals {
 	isOutgoingLegTerminallyFailed(outKey: string, hash: Buffer): boolean;
 	redispatchUnresolvedReceivedHtlcs(id: Buffer): void;
 	scanProfileForwardTimeouts(height: number): void;
+	failForwardUpstream(
+		outKey: string,
+		forward: Link,
+		outChannelId: Buffer,
+		outHtlcId: bigint,
+		reason: Buffer,
+		preWrapped?: boolean
+	): boolean;
 }
 const pin = (w: IProfileForwardWorld): IPinInternals =>
 	internals(w.B.node) as unknown as IPinInternals;
@@ -131,7 +141,7 @@ function resolutionWritesThrow(w: IProfileForwardWorld): {
 	return state;
 }
 
-describe('Routed asset payments: forwards in over the private splice profile, pins (#2187 Step 5b1, N9 to N18, N23)', function () {
+describe('Routed asset payments: forwards in over the private splice profile, pins (#2187 Step 5b1, N9 to N18, N23, N25)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-in-pins-2-');
@@ -425,6 +435,35 @@ describe('Routed asset payments: forwards in over the private splice profile, pi
 			).to.equal(undefined);
 			expect(w.ends).to.deep.equal([]);
 			expect(w.links().length).to.equal(1);
+			w.close();
+		});
+	});
+
+	it("N25 (section 4). failForwardUpstream with G still offered and no preimage fails nothing, the link kept: the fail judges the outgoing leg itself; D's fail then fails C once", async () => {
+		await withPaymentsSwitch(async () => {
+			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
+			const n = pin(w);
+			const a = w.cAdd({ scid: w.outLane.alias, preimage: preimageOf(123) });
+			await w.settle();
+			const outKey = `${hex(w.outLane.id)}:offered-0`;
+			const forward = n.forwardedHtlcs.get(outKey);
+			expect(forward, 'the link on G').to.not.equal(undefined);
+			expect(
+				n.failForwardUpstream(
+					outKey,
+					forward!,
+					w.outLane.id,
+					0n,
+					Buffer.alloc(256),
+					true
+				)
+			).to.equal(false);
+			expect(pendingOf(w.B.store, w.p.id)).to.deep.equal([]);
+			expect(w.links().length).to.equal(1);
+			w.outLane.fail(0n);
+			await w.settle();
+			expect(w.cFailed.length).to.equal(1);
+			expect(w.cFailed[0].startsWith(`${a.id} origin 1`)).to.equal(true);
 			w.close();
 		});
 	});
