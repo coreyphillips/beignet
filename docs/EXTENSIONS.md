@@ -612,8 +612,16 @@ With the switch on, such a node also forwards a bitcoin HTLC out over the channe
 - The forward's terms are kept in a node row, and its link is written before the outbox add, each on its own; a stop between the two ends the forward as never offered at the next start, and its inbound is forwarded again.
 - The outgoing leg reads failed only once its fail is delivered or its add is closed as never offered: a fulfil not yet delivered, or one whose preimage missed the disk, never reads as a fail.
 - `onForwardLegResolved` hears the outgoing leg's end with `allocations`, retried until it returns (a plain final inbound's own end too), and `undeliveredForwardLegEnds` counts what it has not taken.
-- Forwarding history carries `outAllocations` (and `inAllocations` for an incoming leg of the profile, from a later step).
+- Forwarding history carries `outAllocations` (and `inAllocations` for an incoming leg of the profile, below).
 - A forward between an asset channel of the overlay and one of the profile is refused, and so is one from a plain final channel to the overlay.
+
+With the switch on, such a node also forwards an asset HTLC that comes in over the channel toward bitcoin (#2187 Step 5b1):
+- The host's `prepareForward` is asked with `incoming.kind: 'profile'`, `allocations`, `hostRecord` when the add carried one and an empty `customRecords`, when the onion names an ordinary channel or a plain final channel's alias, and the host answers `incomingValueMsat`. An onion naming a channel of the profile, the incoming one or another, takes the quote path for now.
+- The node writes the ask mark and the incoming leg in the forward's row before it asks. The fee is the node's default and the delta at least 40.
+- The incoming HTLC is settled only after the preimage is on disk, and failed only once the outgoing leg reads failed, both through the outbox; a stored preimage of its hash settles it instead of a fail.
+- A host with `onForwardLegResolved` hears the incoming leg's end, with `allocations`, at the first block after its removal is irrevocable, and each leg's end once. No outcome stream is started for it.
+- Forwarding history carries `inAllocations`, and the forward gate sees the incoming leg as an asset leg.
+- A forward toward an asset channel of the overlay is refused, and one toward another channel of the profile is refused until a later step.
 
 ## Plain and asset channels in one regtest wallet
 
