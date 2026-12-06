@@ -83,6 +83,8 @@ export interface ILaneAdd {
 	cltv?: number;
 	/** The outgoing expiry (default the tip plus 144). */
 	outgoingCltv?: number;
+	/** Opt-in (the mutation pins): false holds the add back from B. */
+	deliver?: boolean;
 }
 /** The stand-in plain final channel F from A to B. */
 export interface ILane {
@@ -99,6 +101,8 @@ export interface ILane {
 	failed: string[];
 	/** What a delivery of an add threw. */
 	threw: string[];
+	/** Opt-in (the mutation pins): B's next fulfils and fails refused, this many. */
+	refuseRemovals: number;
 	/** A's add over F, delivered to B; returns its id. */
 	add(o: ILaneAdd): bigint;
 	/** Deliver A's add `id` to B again, as an unacked delivery is. */
@@ -366,7 +370,7 @@ export async function profileForwardWorld(
 			cltvExpiry: a.cltv ?? outgoingCltv + 40,
 			onion
 		});
-		lane.redeliver(id);
+		if (a.deliver !== false) lane.redeliver(id);
 		return id;
 	};
 	lane.redeliver = (id: bigint): void => {
@@ -396,6 +400,7 @@ function newLane(): ILane {
 		fulfilled: [],
 		failed: [],
 		threw: [],
+		refuseRemovals: 0,
 		add: (): bigint => missing('lane.add'),
 		redeliver: (): void => missing('lane.redeliver')
 	};
@@ -451,6 +456,10 @@ function installLane(
 		addRemotelyRevoked: true
 	});
 	const removal = (id: bigint, what: () => string): ChannelResult => {
+		if (lane.refuseRemovals > 0) {
+			lane.refuseRemovals--;
+			return { ok: false, actions: [], error: 'lane: refused' };
+		}
 		if (!lane.htlcs.has(id))
 			return {
 				ok: false,
