@@ -262,7 +262,10 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 					})
 				);
 				// The row (ask, in), the row (taken, worth), the link, G's add.
-				expect(order.slice(0, order.indexOf('G add 0') + 1)).to.deep.equal([
+				// From the first row write: the shared secret's commit before it
+				// is the dispatch's own.
+				const first = order.findIndex((x) => x.startsWith('row'));
+				expect(order.slice(first, order.indexOf('G add 0') + 1)).to.deep.equal([
 					'row +ask +in.allocations +in.hostRecord +in.wireAmountMsat',
 					'row +in.valueMsat +taken',
 					'commit forwarded_htlc',

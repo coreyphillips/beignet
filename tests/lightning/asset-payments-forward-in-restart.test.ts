@@ -138,7 +138,21 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 				w.B.store.loadPreimage(a.hash.toString('hex'))?.equals(p1)
 			).to.equal(true);
 			stop.lift();
-			await w.crash({ block: false, connect: false });
+			// The test chain hands each build its tip's header once onBuilt
+			// returns, which runs the block's work: B's block work is held
+			// until the reconnect, so that no block runs the owed pass first.
+			let atStart = -1;
+			let held: { runPerBlockWork?: unknown } = {};
+			await w.crash({
+				block: false,
+				connect: false,
+				onBuilt: (built): void => {
+					atStart = fulfilsOf(w, a.id);
+					held = built as unknown as { runPerBlockWork?: unknown };
+					held.runPerBlockWork = (): void => undefined;
+				}
+			});
+			expect(atStart).to.equal(0);
 			expect(fulfilsOf(w, a.id)).to.equal(0);
 			expect(w.links().length).to.equal(1);
 			await w.reconnect();
@@ -146,6 +160,10 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 			expect(w.cFulfilled).to.deep.equal([`${a.id} ${hex8(p1)}`]);
 			expect(w.links()).to.deep.equal([]);
 			expect(w.history().length).to.equal(1);
+			// The block work back, and a block: a channel restored at start
+			// is dispatched again at a block until it takes fulfils (4b).
+			delete held.runPerBlockWork;
+			await w.block();
 			// At the first block, with no reconnect.
 			const p2 = preimageOf(93);
 			const b = w.cAdd({ scid: w.outLane.alias, preimage: p2 });
