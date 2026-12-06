@@ -11,7 +11,10 @@
  *   9 full checks the second time, the bound's cliff;
  *   (d) (pin, after the code; control B3) after a1..a8, a1's nonce cell
  *   rewritten under a new IV: a1's read checks in full and keeps a1 as the
- *   most recently used, so a9 evicts a2: a1 (1), a9 (1), a1 (0), a2 (1).
+ *   most recently used, so a9 evicts a2: a1 (1), a9 (1), a1 (0), a2 (1);
+ *   (e) (pin; control B7, an eviction before the keep) after a1..a8, a5's
+ *   nonce cell rewritten under a new IV: a5's full check replaces its own
+ *   entry and evicts none, so a5 (1), a1 (0), a9 (1, evicts a2), a2 (1).
  * - O4 (guard; control M5): a gen 6 store with one asset and eight plain
  *   openings: read the asset one, then each plain one once, then the asset
  *   one again; that last read makes 0 full checks.
@@ -105,6 +108,25 @@ describe('The opening memo holds at most 8 openings per kind, least recently use
 				).to.deep.equal([1, 1, 0, 1]);
 			} finally {
 				writeCells(store, a[0], cells);
+			}
+		});
+
+		it("O3 (e) (pin; control B7). after a1..a8, a5's nonce cell under a new IV: a5's full check replaces its own entry and evicts none: a5 (1), a1 (0), a9 (1), a2 (1)", () => {
+			a.slice(0, 8).forEach(read);
+			const cells = cellsOf(store, a[4])!;
+			const outpoint = rowOf(store, a[4]).funding_outpoint;
+			writeCells(store, a[4], {
+				nonces: newIv(store, a[4], outpoint, cells)
+			});
+			try {
+				expect(
+					[a[4], a[0], a[8], a[1]].map(
+						(id): number => checksOf(store, (): void => read(id)).checks
+					),
+					'a5, a1, a9, a2'
+				).to.deep.equal([1, 0, 1, 1]);
+			} finally {
+				writeCells(store, a[4], cells);
 			}
 		});
 	});

@@ -358,7 +358,9 @@ function emptyMemo(store: SqliteStorage): () => void {
 
 /**
  * Run `f` with the store's memo emptied and its counter paused, then put the
- * memo back exactly (the oracle for any read, a scan included).
+ * memo back exactly: the oracle for a call that reads each opening at most
+ * once (a read, or `loadFinalOpenings()`). A call that reads one twice, as
+ * `loadFinalDaemonOpenings()` does, may hit what its own first read kept.
  */
 export function uncached(store: SqliteStorage, f: () => unknown): Outcome {
 	const state = counters.get(store);
