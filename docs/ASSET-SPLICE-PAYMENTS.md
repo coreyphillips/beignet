@@ -191,7 +191,7 @@ Nothing is delivered before both revocations: "a committed add is acted on only 
   - It gains `outbox` and `undelivered` (changes pending and deliveries not acked), `roundInProgress` (an intent stage at the head's next height, or a remembered intent there of either origin) and `roundStuck`, each present only when not zero or false.
   - `localAssetBalance` and `remoteAssetBalance` are absent for a channel of the profile: the engine keeps no unit balances there, and the host reads them from the views it signed. `channelData` is empty, and `temporaryChannelId` is the channel id.
 - **Listing.** The row keeps `auxiliary: true` and `htlcUsable: false`, so no bitcoin route and no first hop picks it (`channel-manager.ts:13512`, `lightning-node.ts:20350-20359`). It gains its local alias as `shortChannelId`.
-- **Ids in the forwarding map.** Step 1 enters every final opening's local alias at restore, whatever its type. The lookup resolves an asset type only on an asset path: an asset incoming leg, or the host's request and terms. A cleartext bitcoin leg never resolves one (`lightning-node.ts:31442-31449`, unchanged for it).
+- **Ids in the forwarding map.** Step 1 enters every final opening's local alias at restore, whatever its type. The lookup resolves an asset type only on an asset path: an asset incoming leg, or the host's request and terms. A cleartext bitcoin leg never resolves one but to ask its host (`lightning-node.ts:31442-31449`; Step 5a, departure 9).
 - **`maxHtlcs`.** The node's own asset HTLCs on the channel, in the ledger and the outbox, stay within `maxHtlcs`.
 - **Invoices and hints**
   - The asset invoice's hint check (`lightning-node.ts:20160-20165`, `:20222-20230`) and its basic_mpp count also take a channel of the profile that takes asset HTLCs now or once its peer is back, with the HTLC limits its opening negotiated.
@@ -210,9 +210,9 @@ Nothing is delivered before both revocations: "a committed add is acted on only 
 - **Forwards, in all three directions**
   - The directions: bitcoin in (ordinary or plain final) and asset out (the profile); asset in (the profile) and bitcoin out; asset in and asset out between two channels of the profile, and from Step 7 between an overlay channel and one of the profile.
   - The outgoing leg's link is committed before its outbox add, by Step 1's rule (`lightning-node.ts:34290-34305`).
-  - A link at an id with no outbox record and no HTLC in the ledger is dropped at restore and at each block, and its inbound fails back (Step 1's contract review, MUST 3).
-  - A channel of the profile has no HTLC entries, so for a leg of the profile the ask mark, the host's terms, the worth and the next hop go in the node row that keeps its leg ends, written with the forward's link in one commit before the outbox add, and so does an incoming asset leg's decision to fail. A stop between the mark and the answer delivers the incoming add again (it was not acked), and the host is asked again, as on the overlay.
-- **Outcomes.** `onHtlcResolved` and `onForwardLegResolved` come from the outcome stream. A profile leg's end is kept in that node row until the host returns, since a channel of the profile has no channel row.
+  - A link at an id with no outbox record and no HTLC in the ledger is dropped at restore and at each block (Step 1's contract review, MUST 3). At restore its inbound is dispatched or delivered again; at a block it fails back (Step 5a).
+  - A channel of the profile has no HTLC entries, so for a leg of the profile the ask mark, the host's terms, the worth and the next hop go in the node row that keeps its leg ends, and so does an incoming asset leg's decision to fail. The row is written before the forward's link and the link before the outbox add, each on its own (Step 5a: no row can ride the link's commit). A stop between the mark and the answer delivers the incoming add again (it was not acked), and the host is asked again, as on the overlay.
+- **Outcomes.** `onHtlcResolved` comes from the outcome stream, and so does `onForwardLegResolved` for an incoming profile leg. An outgoing profile leg's end comes from the payment stream's delivery, where the node acts on it (Step 5a). A profile leg's end is kept in that node row until the host returns, since a channel of the profile has no channel row.
 - **History.** A row with a profile leg is an asset forward's row (`auxiliary: true`, values rather than carriers). Each profile leg's allocations go in the existing `auxiliary_json` column, with no schema change.
 
 **As Step 4a built it**
@@ -233,6 +233,15 @@ Nothing is delivered before both revocations: "a committed add is acted on only 
 - **Invoices.** The hint check and basic_mpp count a channel of the profile taking HTLCs now or later, with the fewer of the HTLCs either side accepts, and such a hint needs a `minFinalCltvExpiry` above 24.
 - **Not here:** the walks' bound, which moves to a later performance pull request with 3a's NOTE-2 and #2193's NOTE-3; a chain exit for a decided receive, sponsor coins and the drained stop (Step 6).
 
+**As Step 5a built it**
+- **The rows.** A forward with a leg that has no `Channel` entry (an outgoing leg of the profile, or a plain final inbound's marks) keeps a node row in the `metadata` table, under `asset_forward:row:<inChannel>:<inHtlcId>`, found by key scan, loaded on first use with the switch on: the ask mark, `taken`, the outgoing leg (`out`, with `ended` once it ends, whatever the hooks) and the ends owed to the host. A new recovery mutation type or column would break going back, so the row is written before the link and the link before the outbox add, two durable writes; a row with no link is ended at the restore and each block from the manager's read. A row retires once it has no ends, no link names its incoming HTLC, and its outgoing leg is absent or ended. A row write that throws in a delivery handler or a pass is logged (`asset_forward_row_failed`) and left to the next pass; a consumer of the payment stream never waits for a row.
+- **The lookup.** A bitcoin leg resolves the profile's alias, after Step 1's plain final lookup, only to ask its host: `forwardHtlcOnto` refuses a profile out, so nothing goes out over the profile without the host's terms. An asset incoming leg resolves no profile alias (Step 5b).
+- **The terms.** `outgoingChannel` may name a channel of the profile. `outgoingHtlc` is read by the outgoing channel's kind: allocations of 1 to 483 issuances, an optional record of at most 1,024 bytes, a carrier above zero and an empty or absent map for the profile; custom records only for the overlay. The fee is the node's default.
+- **The pre-checks** (before the ask for a named channel, after the terms for a quote): the channel takes an HTLC now, the node's own offered HTLCs under `maxHtlcs`, the outcomes and leg ends not taken, and an outgoing expiry more than 24 and at most 5,040 blocks past the tip. The carrier, the peer's limits and the reserve are the admission's, which writes nothing when it refuses.
+- **The outgoing end.** One manager read, `assetPaymentsOfferedEnd`, from the outbox and the history: offered, a fulfil not delivered, fulfilled (with its preimage, read from the round that removed the add), failed, closed as never offered, or no add of that id and hash. The terminal-failure arm fails the leg only on failed or closed, and the owed pass commits a fulfilled leg's preimage before it settles upstream, so a fulfil whose preimage missed the disk is never read as a fail. The leg's end is recorded from the payment stream's delivery, by the never-offered listener, and by the owed pass and the scans.
+- **The ends and counts.** Each end is told until a call returns, eight refusals a pass (`forward_leg_end_refused`), never inside the restore; a new placement drops an untold never-offered end of an earlier try. `undeliveredForwardLegEnds` adds the rows' ends on the channel, and `forwardsInFlight` counts its links. Forwarding history carries the outgoing leg's `outAllocations` (`auxiliary_json` and the frame, units as decimal strings).
+- **Refused** (Step 7's mixes): a forward between an overlay channel and one of the profile, and one from a plain final channel to the overlay.
+
 **The hook fields** (`src/lightning/channel/auxiliary-funding.ts:44`, `:104`, `:163`, `:175`, `:386`; `src/lightning/channel/auxiliary-forward.ts:23`, `:39`, `:99`, `:106`)
 
 | Type | Gains | Becomes optional |
@@ -242,7 +251,7 @@ Nothing is delivered before both revocations: "a committed add is acted on only 
 | `IAuxiliaryPayment` | `allocations`, `hostRecord` | `customRecords` |
 | `IAuxiliaryForwardIncoming` | `kind`, `allocations`, `hostRecord` | `customRecords` stays required and is empty for a leg of the profile |
 | `IAuxiliaryForwardChannel` | `kind` | |
-| `IAuxiliaryForwardTerms.outgoingHtlc` | `allocations`, `hostRecord` | `customRecords` |
+| `IAuxiliaryForwardTerms.outgoingHtlc` | `allocations`, `hostRecord` | none: `customRecords` stays required and is empty for a leg of the profile (Step 5a) |
 | `IAuxiliaryForwardLegResolution`, `IAuxiliaryHtlcResolution` | `allocations` | |
 | the `onHtlcResolved` context | | `state` |
 | `IAuxiliaryChannelInfo`, `IAuxiliaryChannelHtlc` | `kind`, `outbox`, `undelivered`, `roundInProgress`, `roundStuck`; `allocations`, `hostRecord` | `localAssetBalance`, `remoteAssetBalance` |
@@ -375,7 +384,8 @@ Rounds wait while the splice is built (`asset-splice-update-batch.ts:296-304`), 
 
 | Stop after | On disk | After the restart |
 | --- | --- | --- |
-| Out: the link, before the outbox add | the link | No outbox record and no HTLC at its id: the link is dropped before the channel resumes, and the inbound fails back |
+| Out: the row, before the link | the row | Its outgoing leg is ended never offered (Step 5a), and the inbound is dispatched or delivered again |
+| Out: the link, before the outbox add | the row and the link | No outbox add of its id and hash: the link is dropped before the channel resumes, and the inbound is dispatched or delivered again (Step 5a) |
 | Out: the outbox add, before a round, or in a lost crossing | the link and the outbox record | the outbox sends it in the next round, under the same id |
 | Out: a round secured, without both revocations | the outbox and the secured round | reestablish replays the round |
 | Out: the peer's fulfil irrevocable and not delivered | the link and the round | delivered at start: the preimage, then the settle upstream. The node reads no failure meanwhile |
@@ -541,6 +551,7 @@ Decided here:
 40. The cached journal reader: the `asset-splice` scope only, a verified prefix per database handle checked against the rows on every read, the device asked only past it, fresh objects from the kept plaintext, and at most 8 journals per handle; the walk's low-water mark goes to Step 4.
 41. Step 4a: the view is `IAuxiliaryChannelInfo`'s shape from one manager read; a mapped profile part is never terminal before its delivered end; the hook table's forward rows and `scanForwardTimeouts` go to Step 5; the delivery walks' bound goes to a later performance pull request (Step 4b).
 42. Step 4b: the final hop writes the COMPLETED record before the fulfil and throws when it does not commit; sets and held settles need the channel to take a fulfil now and no other HTLC in the window, while a single HTLC does not; undecided HTLCs are dispatched again at the first reestablish after a start, and a decided fulfil at start and each block; a peer's add with no allocations is failed back unasked.
+43. Step 5a: a forward's node row lives in the metadata table, written before its link, and the link before the outbox add; the outgoing profile leg reads failed only from its delivered fail or a never-offered close; its end comes from the payment stream's delivery; a plain final inbound keeps its ask mark in the row; forwards between the overlay and the profile, and from a plain final channel to the overlay, are refused.
 
 **Open questions for the owner**
 

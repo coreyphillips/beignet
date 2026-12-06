@@ -605,6 +605,16 @@ With the switch on, such a node also receives over the channel (#2187 Step 4b):
 - An HTLC with no decision is failed back 19 blocks before its expiry, and a parked one is cancelled then.
 - An asset invoice may end its routing hints at the peer of such a channel; it then needs a `minFinalCltvExpiry` above 24 (`ASSET_INVOICE_INVALID`), and its basic_mpp counts the HTLCs either side of that channel accepts.
 
+With the switch on, such a node also forwards a bitcoin HTLC out over the channel (#2187 Step 5a):
+- The host's `prepareForward` is asked as for the overlay: with `outgoing.kind: 'profile'` when the onion names the channel's alias, which the node resolves for a bitcoin leg only to ask its host (without a host `prepareForward` the forward is refused), or, for a quote, the host may name the channel as `outgoingChannel`. The overlay's request has no `kind`.
+- The host answers `outgoingHtlc` with `allocations` (1 to 483 issuances) and an optional `hostRecord` of at most 1,024 bytes instead of custom records. `customRecords` stays in the type, and is an empty map for such a channel (an absent one is taken too).
+- The fee is the node's default and the delta at least 40.
+- The forward's terms are kept in a node row, and its link is written before the outbox add, each on its own; a stop between the two ends the forward as never offered at the next start, and its inbound is forwarded again.
+- The outgoing leg reads failed only once its fail is delivered or its add is closed as never offered: a fulfil not yet delivered, or one whose preimage missed the disk, never reads as a fail.
+- `onForwardLegResolved` hears the outgoing leg's end with `allocations`, retried until it returns (a plain final inbound's own end too), and `undeliveredForwardLegEnds` counts what it has not taken.
+- Forwarding history carries `outAllocations` (and `inAllocations` for an incoming leg of the profile, from a later step).
+- A forward between an asset channel of the overlay and one of the profile is refused, and so is one from a plain final channel to the overlay.
+
 ## Plain and asset channels in one regtest wallet
 
 For a fresh regtest wallet, `beignet init --network regtest --asset-conversion` enrolls the original device in generation 6. The profiles the regtest wallets enroll are:
