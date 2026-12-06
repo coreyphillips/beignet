@@ -16,12 +16,18 @@
 import { expect } from 'chai';
 import type { ChannelManager } from '../../../src/lightning/channel/channel-manager';
 import type { LightningNode } from '../../../src/lightning/node/lightning-node';
+import type { ChannelResult } from '../../../src/lightning/channel/types';
 import type {
 	IPaymentInfo,
 	ISendToRouteOptions
 } from '../../../src/lightning/node/types';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { RecoveryCriticality } from '../../../src/lightning/recovery/types';
+import {
+	constructOnionPacket,
+	encodeOnionPacket
+} from '../../../src/lightning/onion/construct';
+import * as admissionModule from '../../../src/lightning/channel/asset-splice-update-outbox';
 import { assetTypePair, type Scratch } from './channel-type-pairs';
 import {
 	PAIR_HEIGHT,
@@ -30,7 +36,9 @@ import {
 } from './conversion-managers';
 import { finalTestNode, type IFinalTestNode } from './asset-conversion-node';
 import { settleLong } from './conversion-two-exits';
+import { TestChainBackend } from './auxiliary-chain';
 import { ASSET, hashOf } from './asset-payments-round';
+import { nextIdOf } from './asset-payments-outbox';
 
 /** Fail cleanly where the build lacks a member of the step. */
 function missing(name: string): never {
@@ -157,6 +165,12 @@ export interface IProfileNodeWorldOptions {
 	auxiliary?: Record<string, unknown>;
 	/** Called with both pair hosts after they declare the payments version. */
 	host?: (h: Record<string, unknown>, i: 0 | 1) => void;
+	/**
+	 * #2187 Step 4b, opt-in: each build of the node has its funding
+	 * verified before any reconnect, as profileNodePair's, so its first
+	 * reestablish finds the channel taking fulfils.
+	 */
+	verifyAtBuild?: boolean;
 }
 export interface IProfileNodeWorld {
 	p: IConversionPair;
@@ -181,10 +195,13 @@ export interface IProfileNodeWorld {
 	/** A block on both sides: the node's (with its per-block work) and the peer's. */
 	block(): Promise<void>;
 	settle(): Promise<void>;
-	/** The node goes away and comes back over its store, with a teardown. */
-	restart(): Promise<void>;
-	/** The node stops with no teardown, and comes back over its store. */
-	crash(): Promise<void>;
+	/**
+	 * The node goes away and comes back over its store, with a teardown.
+	 * #2187 Step 4b, opt-in: `{ connect: false }` returns before the reconnect.
+	 */
+	restart(o?: IComeBackOptions): Promise<void>;
+	/** The node stops with no teardown, and comes back over its store (opt-in options as restart's). */
+	crash(o?: IComeBackOptions): Promise<void>;
 	/** The link goes down (both sides see a disconnect). */
 	cut(): void;
 	reconnect(): Promise<void>;
@@ -271,6 +288,11 @@ export async function profileNodeWorld(
 		expect(internals(n.node).cltvBaseHeight(hashOf(0))).to.equal(
 			(m as unknown as { _currentBlockHeight: number })._currentBlockHeight
 		);
+		if (options.verifyAtBuild) {
+			m.observeAssetOpeningAnchor(p.id, true, undefined, PAIR_HEIGHT - 10);
+			m.observeFinalFunding(p.id, p.fundingTxid, PAIR_HEIGHT - 10, false);
+			m.handleFundingConfirmed(p.channelId, p.fundingTxid);
+		}
 		return { n, m };
 	};
 	let { n, m } = build();
@@ -311,17 +333,19 @@ export async function profileNodeWorld(
 			await settleLong(p);
 		},
 		settle: (): Promise<void> => settleLong(p),
-		async restart(): Promise<void> {
+		async restart(o: IComeBackOptions = {}): Promise<void> {
 			p.disconnect();
 			teardown(false);
 			({ n, m } = build());
+			if (o.connect === false) return;
 			await p.reconnect();
 			await settleLong(p);
 		},
-		async crash(): Promise<void> {
+		async crash(o: IComeBackOptions = {}): Promise<void> {
 			teardown(true);
 			({ n, m } = build());
 			p.managers[P].handlePeerDisconnected(p.nodeIds[N]);
+			if (o.connect === false) return;
 			await p.reconnect();
 			await settleLong(p);
 		},
@@ -493,4 +517,546 @@ export function recordByHand(
 			RecoveryCriticality.SafetyCritical
 		)
 	).to.equal(true);
+}
+
+// ---------------------------------------------------------------------------
+// #2187 Step 4b: receives (contract section 18 with v1.1)
+// ---------------------------------------------------------------------------
+
+/** What `ChannelManager.assetPaymentsReceivedHtlc` gives (section 1). */
+export interface IProfileReceived {
+	amountMsat: bigint;
+	paymentHash: Buffer;
+	cltvExpiry: number;
+	allocations: { assetId: string; units: bigint }[];
+	onion?: Buffer;
+	hostRecord?: Buffer;
+	resolved?: 'fulfill' | 'fail';
+}
+/** `ChannelManager.assetPaymentsReceivedHtlc` (section 1). */
+export function receivedOf(
+	m: ChannelManager,
+	id: Buffer,
+	htlcId: bigint
+): IProfileReceived | undefined {
+	const fn = (
+		m as unknown as {
+			assetPaymentsReceivedHtlc?: (
+				i: Buffer,
+				h: bigint
+			) => IProfileReceived | undefined;
+		}
+	).assetPaymentsReceivedHtlc;
+	if (typeof fn !== 'function') missing('assetPaymentsReceivedHtlc');
+	return fn.call(m, id, htlcId);
+}
+/** What `ChannelManager.assetPaymentsReceiving` gives (section 1). */
+export interface IProfileReceiving {
+	now: boolean;
+	later: boolean;
+	maxHtlcs: number;
+}
+/** `ChannelManager.assetPaymentsReceiving` (section 1). */
+export function receivingOf(
+	m: ChannelManager,
+	id: Buffer
+): IProfileReceiving | undefined {
+	const fn = (
+		m as unknown as {
+			assetPaymentsReceiving?: (i: Buffer) => IProfileReceiving | undefined;
+		}
+	).assetPaymentsReceiving;
+	if (typeof fn !== 'function') missing('assetPaymentsReceiving');
+	return fn.call(m, id);
+}
+/**
+ * Replace `assetPaymentsReceiving` on one manager (a stub of section 1's
+ * read). The original, if the build has one, is given to `f`.
+ */
+export function stubReceiving(
+	m: ChannelManager,
+	f: (
+		id: Buffer,
+		original: (i: Buffer) => IProfileReceiving | undefined
+	) => IProfileReceiving | undefined
+): void {
+	const own = m as unknown as {
+		assetPaymentsReceiving?: (i: Buffer) => IProfileReceiving | undefined;
+	};
+	const original = own.assetPaymentsReceiving?.bind(m);
+	own.assetPaymentsReceiving = (id: Buffer): IProfileReceiving | undefined =>
+		f(id, original ?? ((): never => missing('assetPaymentsReceiving')));
+}
+
+/** One structured log of a node, as the pair records it. */
+export interface ILogged {
+	category: string;
+	action: string;
+	data: Record<string, unknown>;
+}
+/** Record a node's `htlc` and `payment` structured logs into `into`. */
+export function recordLogs(node: LightningNode, into: ILogged[]): void {
+	const own = node as unknown as {
+		emitStructuredLog(c: string, a: string, d: Record<string, unknown>): void;
+	};
+	const original = own.emitStructuredLog.bind(node);
+	own.emitStructuredLog = (
+		category: string,
+		action: string,
+		data: Record<string, unknown>
+	): void => {
+		if (category === 'htlc' || category === 'payment')
+			into.push({ category, action, data });
+		original(category, action, data);
+	};
+}
+
+/** One side of a node pair. */
+export interface IPairSide {
+	/** The pair's index of this side. */
+	readonly side: 0 | 1;
+	readonly n: IFinalTestNode;
+	readonly node: LightningNode;
+	readonly manager: ChannelManager;
+	readonly store: SqliteStorage;
+}
+export interface IProfileNodePairOptions {
+	generation: 5 | 6;
+	/** More fields of both nodes' `auxiliaryChannels`. */
+	auxiliary?: Record<string, unknown>;
+	/** More fields of the receiver's `auxiliaryChannels`, after `auxiliary`. */
+	receiverAuxiliary?: Record<string, unknown>;
+}
+/** How a side comes back (v1.1 SHOULD-6). */
+export interface IComeBackOptions {
+	/** Reconnect once built (default true). */
+	connect?: boolean;
+	/** Give the new node the pair's tip with its block work (default true). */
+	block?: boolean;
+	/**
+	 * Called with the new node the moment its construction returns; the
+	 * chain's headers its construction subscribed to are held until then,
+	 * so it sees the start pass before any block work (opt-in).
+	 */
+	onBuilt?: (node: LightningNode) => void;
+}
+export interface IProfileNodePair {
+	p: IConversionPair;
+	/** The opener's side. */
+	readonly sender: IPairSide;
+	/** The acceptor's side. */
+	readonly receiver: IPairSide;
+	/** Each side's valueIncomingHtlc contexts, by side index, across builds. */
+	asked: [Record<string, unknown>[], Record<string, unknown>[]];
+	/** What each side's host answers when asked (default the onion's amount). */
+	valuation: { value: (c: Record<string, unknown>) => unknown };
+	/** Each side's onHtlcResolved contexts, by side index, across builds. */
+	outcomes: [Record<string, unknown>[], Record<string, unknown>[]];
+	/** Each side's node:error messages, by side index, across builds. */
+	nodeErrors: [string[], string[]];
+	/** Each side's manager 'error' messages, by side index, across builds. */
+	managerErrors: [string[], string[]];
+	/** Each side's htlc and payment structured logs, by side index, across builds. */
+	logs: [ILogged[], ILogged[]];
+	/** Each side's payment:received hashes (8 hex digits), across builds. */
+	received: [string[], string[]];
+	tip(): number;
+	/** A block on both sides, with their block work. */
+	block(): Promise<void>;
+	settle(): Promise<void>;
+	/** Give side `i`'s node the pair's tip with its block work, and assert it. */
+	align(i: 0 | 1): void;
+	/** Side `i` goes away with a teardown and comes back over its store. */
+	restart(i: 0 | 1, o?: IComeBackOptions): Promise<void>;
+	/** Side `i` stops with no teardown and comes back over its store. */
+	crash(i: 0 | 1, o?: IComeBackOptions): Promise<void>;
+	cut(): void;
+	reconnect(): Promise<void>;
+	close(): void;
+}
+
+/**
+ * Probe 4b-1's world as a helper (section 18): probe 4-1's recipe applied
+ * to both sides, so both are nodes over their stores. The opener sends and
+ * the acceptor receives. Both nodes' heights are the pair's tip, asserted
+ * as 4a's MUST-4.
+ */
+export async function profileNodePair(
+	s: Scratch,
+	options: IProfileNodePairOptions
+): Promise<IProfileNodePair> {
+	const gen = options.generation;
+	const tp = await assetTypePair(s, 0, gen);
+	const p = await conversionPair(s, 'asset', {
+		generations: [gen, gen],
+		payments: true,
+		existing: {
+			id: tp.id,
+			stores: tp.devices.map((d) => d.store),
+			roots: tp.devices.map((d) => d.root),
+			nodeIds: [tp.bindings[0].nodeId, tp.bindings[1].nodeId]
+		}
+	});
+	for (const h of p.dualFunding)
+		Object.assign(h, {
+			assetSplicePaymentsVersion: 1,
+			checkAssetUpdate: (): undefined => undefined
+		});
+	const S = p.opener;
+	const R = (1 - S) as 0 | 1;
+	const asked: IProfileNodePair['asked'] = [[], []];
+	const outcomes: IProfileNodePair['outcomes'] = [[], []];
+	const nodeErrors: IProfileNodePair['nodeErrors'] = [[], []];
+	const managerErrors: IProfileNodePair['managerErrors'] = [[], []];
+	const logs: IProfileNodePair['logs'] = [[], []];
+	const received: IProfileNodePair['received'] = [[], []];
+	const valuation: IProfileNodePair['valuation'] = {
+		value: (c: Record<string, unknown>): unknown =>
+			(c.hopPayload as { amountToForwardMsat: bigint }).amountToForwardMsat
+	};
+	let height = PAIR_HEIGHT;
+	p.disconnect();
+	const built: [
+		{ n: IFinalTestNode; m: ChannelManager } | undefined,
+		{ n: IFinalTestNode; m: ChannelManager } | undefined
+	] = [undefined, undefined];
+	const assert = (i: 0 | 1): void => {
+		const { n, m } = built[i]!;
+		expect(internals(n.node).cltvBaseHeight(hashOf(0))).to.equal(
+			(m as unknown as { _currentBlockHeight: number })._currentBlockHeight
+		);
+		expect(internals(n.node).currentBlockHeight).to.equal(height);
+	};
+	const build = (
+		i: 0 | 1,
+		block: boolean,
+		onBuilt?: (node: LightningNode) => void
+	): void => {
+		const auxiliary = {
+			receiveInParts: true,
+			valueIncomingHtlc: (c: Record<string, unknown>): unknown => {
+				asked[i].push(c);
+				return valuation.value(c);
+			},
+			onHtlcResolved: (c: Record<string, unknown>): void => {
+				outcomes[i].push(c);
+			},
+			...options.auxiliary,
+			...(i === R ? options.receiverAuxiliary : {})
+		};
+		// With onBuilt, the chain's headers that the node's construction
+		// subscribes to are held until onBuilt returns, so it sees the start
+		// pass alone, before any block work.
+		const proto = TestChainBackend.prototype as unknown as {
+			subscribeToHeaders(cb: (height: number) => void): Promise<void>;
+		};
+		const subscribe = proto.subscribeToHeaders;
+		const held: (() => void)[] = [];
+		let holding = !!onBuilt;
+		if (onBuilt)
+			proto.subscribeToHeaders = function (
+				this: unknown,
+				cb: (height: number) => void
+			): Promise<void> {
+				return subscribe.call(this, (tip: number): void => {
+					if (holding) held.push((): void => cb(tip));
+					else cb(tip);
+				});
+			};
+		let n: IFinalTestNode;
+		try {
+			n = finalTestNode(gen, {
+				wallet: { db: p.stores[i], mnemonic: tp.p.f.devices[i].mnemonic },
+				host: p.dualFunding[i],
+				auxiliary
+			});
+		} finally {
+			proto.subscribeToHeaders = subscribe;
+		}
+		onBuilt?.(n.node);
+		holding = false;
+		for (const header of held.splice(0)) header();
+		const m = n.node.getChannelManager() as ChannelManager;
+		(m as unknown as { peerManager: unknown }).peerManager = {
+			sendToPeer: (_peer: string, type: number, payload: Buffer): void =>
+				p.link.push(i, type, payload),
+			getPeer: (peer: string): unknown =>
+				peer === p.nodeIds[1 - i] && p.link.connected
+					? { getRemoteInit: () => ({ features: p.inits[1 - i] }) }
+					: undefined,
+			recyclePeer: (): void => undefined,
+			disconnectPeer: (): void => undefined
+		};
+		n.node.on('node:error', (e: { message?: string }) =>
+			nodeErrors[i].push(String(e.message))
+		);
+		m.on('error', (_id: unknown, message: string) =>
+			managerErrors[i].push(message)
+		);
+		n.node.on('payment:received', (x: IPaymentInfo) =>
+			received[i].push(x.paymentHash.toString('hex').slice(0, 8))
+		);
+		recordLogs(n.node, logs[i]);
+		p.managers[i] = m;
+		built[i] = { n, m };
+		if (block) {
+			n.node.handleNewBlock(height);
+			assert(i);
+		}
+		// The funding verified before any reconnect, as the chain watcher
+		// reports it at start, so the first reestablish finds the channel
+		// taking fulfils (section 7).
+		m.observeAssetOpeningAnchor(p.id, true, undefined, PAIR_HEIGHT - 10);
+		m.observeFinalFunding(p.id, p.fundingTxid, PAIR_HEIGHT - 10, false);
+		m.handleFundingConfirmed(p.channelId, p.fundingTxid);
+	};
+	for (const i of [0, 1] as const) {
+		const old = p.managers[i];
+		old.removeAllListeners();
+		(old as unknown as { peerManager: unknown }).peerManager = SINK;
+		build(i, true);
+	}
+	await p.reconnect();
+	await settleLong(p);
+	const teardown = (i: 0 | 1, crashed: boolean): void => {
+		const { n, m } = built[i]!;
+		n.node.removeAllListeners();
+		m.removeAllListeners();
+		(m as unknown as { peerManager: unknown }).peerManager = SINK;
+		if (crashed) p.link.lose();
+		n.node.destroy();
+	};
+	const side = (i: 0 | 1): IPairSide => ({
+		side: i,
+		get n(): IFinalTestNode {
+			return built[i]!.n;
+		},
+		get node(): LightningNode {
+			return built[i]!.n.node;
+		},
+		get manager(): ChannelManager {
+			return built[i]!.m;
+		},
+		store: p.stores[i]
+	});
+	const sender = side(S);
+	const receiver = side(R);
+	return {
+		p,
+		sender,
+		receiver,
+		asked,
+		valuation,
+		outcomes,
+		nodeErrors,
+		managerErrors,
+		logs,
+		received,
+		tip: (): number => height,
+		async block(): Promise<void> {
+			height++;
+			for (const i of [0, 1] as const) built[i]!.n.node.handleNewBlock(height);
+			await settleLong(p);
+		},
+		settle: (): Promise<void> => settleLong(p),
+		align(i: 0 | 1): void {
+			built[i]!.n.node.handleNewBlock(height);
+			assert(i);
+		},
+		async restart(i: 0 | 1, o: IComeBackOptions = {}): Promise<void> {
+			p.disconnect();
+			teardown(i, false);
+			build(i, o.block !== false, o.onBuilt);
+			if (o.connect === false) return;
+			await p.reconnect();
+			await settleLong(p);
+		},
+		async crash(i: 0 | 1, o: IComeBackOptions = {}): Promise<void> {
+			teardown(i, true);
+			build(i, o.block !== false, o.onBuilt);
+			p.managers[1 - i].handlePeerDisconnected(p.nodeIds[i]);
+			if (o.connect === false) return;
+			await p.reconnect();
+			await settleLong(p);
+		},
+		cut(): void {
+			p.disconnect();
+		},
+		async reconnect(): Promise<void> {
+			await p.reconnect();
+			await settleLong(p);
+		},
+		close(): void {
+			for (const i of [0, 1] as const) {
+				built[i]!.n.node.removeAllListeners();
+				built[i]!.n.node.destroy();
+			}
+		}
+	};
+}
+
+export interface IPayInvoiceOptions {
+	allocations?: { assetId: string; units: bigint }[];
+	hostRecord?: Buffer;
+	/** What the final hop receives (default 5,000 msat). */
+	amountMsat?: bigint;
+	totalMsat?: bigint;
+	/** The route's relative CLTV (default 144). */
+	cltvDelta?: number;
+	/** The carrier (default 1,000,000 msat). */
+	wireAmountMsat?: bigint;
+}
+/**
+ * The sender's send in the profile's form to the receiver's invoice
+ * (section 18): its hash and secret, one hop over the pair's channel.
+ */
+export function payInvoice(
+	pair: IProfileNodePair,
+	invoice: { paymentHash: Buffer; paymentSecret: Buffer },
+	o: IPayInvoiceOptions = {}
+): IPaymentInfo {
+	const delta = o.cltvDelta ?? 144;
+	return pair.sender.node.sendPaymentToRoute(
+		{
+			hops: [
+				{
+					pubkey: Buffer.from(pair.p.nodeIds[pair.receiver.side], 'hex'),
+					shortChannelId: Buffer.alloc(8, 1),
+					amountToForwardMsat: o.amountMsat ?? 5_000n,
+					outgoingCltvValue: delta
+				}
+			]
+		},
+		invoice.paymentHash,
+		delta,
+		invoice.paymentSecret,
+		o.totalMsat,
+		undefined,
+		undefined,
+		undefined,
+		{
+			assetPayment: {
+				channelId: pair.p.channelId,
+				wireAmountMsat: o.wireAmountMsat ?? 1_000_000n,
+				customRecords: new Map(),
+				allocations: o.allocations ?? [{ assetId: ASSET, units: 7n }],
+				...(o.hostRecord && { hostRecord: o.hostRecord })
+			}
+		} as unknown as ISendToRouteOptions
+	);
+}
+
+export interface IPeerAddOptions {
+	hash: Buffer;
+	secret?: Buffer;
+	/** The onion's amount to the final hop (default 5,000 msat). */
+	amountMsat?: bigint;
+	totalMsat?: bigint;
+	/** The HTLC's absolute expiry (default the tip plus 144). */
+	cltvExpiry?: number;
+	/** The carrier (default 1,000,000 msat). */
+	wireAmountMsat?: bigint;
+	/** Default 3 units of ASSET; `[]` stubs the peer's admission check 6 for this call. */
+	allocations?: { assetId: string; units: bigint }[];
+	hostRecord?: Buffer;
+	/** An onion as given (onionOf(n) for one that does not peel). */
+	onion?: Buffer;
+	/** A next hop, so the node is not the final one. */
+	nextHop?: Buffer;
+}
+/**
+ * In 4a's node world, the node receiving (section 18): the peer manager's
+ * addHtlc with a one-hop onion for the node's key, at the peer's next id.
+ */
+/**
+ * The onion peerAdd gives the node (section 18): one hop for the node's
+ * key, or two with `nextHop`, under the session key 32 bytes of 0x42.
+ */
+export function nodeOnion(w: IProfileNodeWorld, o: IPeerAddOptions): Buffer {
+	const cltvExpiry = o.cltvExpiry ?? w.tip() + 144;
+	const amountMsat = o.amountMsat ?? 5_000n;
+	const nodeKey = Buffer.from(w.p.nodeIds[w.N], 'hex');
+	const final = {
+		amountToForwardMsat: amountMsat,
+		outgoingCltvValue: cltvExpiry,
+		...(o.secret && { paymentSecret: o.secret }),
+		...(o.totalMsat !== undefined && { totalMsat: o.totalMsat })
+	};
+	return encodeOnionPacket(
+		constructOnionPacket(
+			Buffer.alloc(32, 0x42),
+			o.nextHop
+				? [
+						{
+							pubkey: nodeKey,
+							payload: {
+								amountToForwardMsat: amountMsat,
+								outgoingCltvValue: cltvExpiry - 40,
+								shortChannelId: Buffer.alloc(8, 7)
+							}
+						},
+						{ pubkey: o.nextHop, payload: final }
+				  ]
+				: [{ pubkey: nodeKey, payload: final }],
+			o.hash
+		)
+	);
+}
+export function peerAdd(
+	w: IProfileNodeWorld,
+	o: IPeerAddOptions
+): ChannelResult {
+	const cltvExpiry = o.cltvExpiry ?? w.tip() + 144;
+	const onion = o.onion ?? nodeOnion(w, o);
+	const allocations = o.allocations ?? [{ assetId: ASSET, units: 3n }];
+	const add = (): ChannelResult =>
+		(
+			w.peer.addHtlc.bind(w.peer) as unknown as (
+				...a: unknown[]
+			) => ChannelResult
+		)(
+			w.p.channelId,
+			o.wireAmountMsat ?? 1_000_000n,
+			o.hash,
+			cltvExpiry,
+			onion,
+			undefined,
+			undefined,
+			{
+				expectedHtlcId: nextIdOf(w.store(w.P), w.p.id),
+				allocations,
+				...(o.hostRecord && { hostRecord: o.hostRecord })
+			}
+		);
+	if (allocations.length > 0) return add();
+	// The peer's admission check 6 takes 1 to 483 allocations: for this one
+	// call, it judges the add as if it carried one.
+	const mod = admissionModule as unknown as Record<string, unknown>;
+	const original = mod.assetUpdateAdmissionRefusal as (
+		...a: unknown[]
+	) => unknown;
+	mod.assetUpdateAdmissionRefusal = (...a: unknown[]): unknown => {
+		const change = a[3] as {
+			kind: string;
+			htlc?: { allocations: unknown[] };
+		};
+		return original(
+			...a.slice(0, 3),
+			change.kind === 'add' && change.htlc?.allocations.length === 0
+				? {
+						...change,
+						htlc: {
+							...change.htlc,
+							allocations: [{ assetId: ASSET, units: 1n }]
+						}
+				  }
+				: change,
+			...a.slice(4)
+		);
+	};
+	try {
+		return add();
+	} finally {
+		mod.assetUpdateAdmissionRefusal = original;
+	}
 }

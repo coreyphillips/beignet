@@ -856,6 +856,31 @@ const PROFILE_PAYMENT_TEXTS = {
 /** The bounds of a profile payment's form (#2187 Step 4a, section 7 step 2). */
 const PROFILE_MAX_ALLOCATIONS = 483;
 const PROFILE_MAX_HOST_RECORD = 1024;
+/**
+ * #2187 Step 4b (section 14 with v1.1 item 7): the texts of a receive over
+ * a channel of the private splice profile. Not exported, as
+ * PROFILE_PAYMENT_TEXTS.
+ */
+const PROFILE_RECEIVE_TEXTS = {
+	/** Q1, ASSET_INVOICE_INVALID for the option minFinalCltvExpiry. */
+	finalCltv:
+		'An asset invoice whose routing hint ends at a peer with a channel of the private splice profile takes a minFinalCltvExpiry above 24',
+	/** Q2, settleHeldHtlc's throw. */
+	notNow:
+		'settleHeldHtlc: a part on a channel of the private splice profile cannot take its fulfil now; the parts stay held',
+	/** Q3, the final hop's throw when the decision does not commit. */
+	decision: "Could not record an asset payment's settlement before its fulfil",
+	/** Q7, the refusal of a peer add with no allocations. */
+	plain:
+		'an HTLC of a channel of the private splice profile carries allocations'
+} as const;
+/**
+ * The ledger's window: no round commits while an HTLC it leaves is within
+ * this many blocks of its expiry (#2187 Step 4b, section 4).
+ */
+const PROFILE_LEDGER_WINDOW = 18;
+/** The admission bound an asset invoice's final CLTV must pass (#2187 Step 4b, section 10). */
+const PROFILE_MIN_FINAL_CLTV = 24;
 /** awaitPaymentResolution re-reads the HTLC view on this clock (#737). */
 const PAYMENT_RESOLUTION_POLL_MS = 250;
 /**
@@ -1930,6 +1955,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private _reconnectTimers: Set<ReturnType<typeof setTimeout>> = new Set();
 	private _activeWaitCleanups: Set<() => void> = new Set();
 	private _destroyed = false;
+	/**
+	 * Channels of the private splice profile restored at start whose
+	 * received HTLCs wait for their first reestablish, when each undecided
+	 * one is dispatched again (#2187 Step 4b, section 7 with v1.1 MUST-2).
+	 */
+	private readonly profileAwaitingRestore = new Set<string>();
+	/**
+	 * While a dispatch of a profile HTLC runs: each channel's received HTLC
+	 * ids that carry units, from one info read per channel (#2187 Step 4b,
+	 * v1.1 NIT-8).
+	 */
+	private profileUnits: Map<string, Set<bigint>> | undefined;
 	/**
 	 * Bumped by destroy() and by each startChainWatcher(). The chain startup
 	 * sequence is a long chain of awaits (watcher start, then a restore loop
@@ -3579,7 +3616,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Links, payments and preimages are loaded, and no peer is dialled
 		// yet: each asset channel of the private splice profile runs its
 		// never-offered closes and deliveries (#2187 Step 3b, v1.1 SHOULD-1).
+		// Their received HTLCs wait for the channel's first reestablish, and
+		// a decided fulfil is admitted at once (#2187 Step 4b, section 7).
+		for (const channelId of this.profileCandidatesContained())
+			try {
+				if (this.profileChannel(channelId))
+					this.profileAwaitingRestore.add(channelId.toString('hex'));
+			} catch {
+				this.profileAwaitingRestore.add(channelId.toString('hex'));
+			}
 		this.channelManager.deliverAssetSpliceUpdates();
+		this.fulfillSettledProfileHtlcs();
 		// One-time snapshot-content repair: heads compacted by an older
 		// release omitted deleted channels' key-index rows, and a quiet
 		// upgraded node might never write a replacement frame. Forcing a
@@ -4687,7 +4734,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private redispatchUnresolvedReceivedHtlcs(channelId: Buffer): void {
 		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) return;
+		if (!channel) {
+			// #2187 Step 4b, section 7 with v1.1 MUST-2: a channel of the
+			// private splice profile, deferred out of the transport's
+			// callback, as channel:final-usable's pass is.
+			try {
+				if (!this.profileChannel(channelId)) return;
+			} catch (err) {
+				this.reportProfileFault(channelId, err);
+				return;
+			}
+			setImmediate((): void => {
+				if (!this._destroyed) this.dispatchRestoredProfileHtlcs(channelId);
+			});
+			return;
+		}
 
 		for (const [key, htlc] of channel.getFullState().htlcs) {
 			if (!key.startsWith('received-')) continue;
@@ -4787,11 +4848,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * otherwise, even when the fulfill is refused: the part is owed a
 	 * fulfill, never a dispatch. A refused part keeps its shared secret for
 	 * the retry on the next reestablish.
+	 *
+	 * With `cltvExpiry`, a received HTLC of a channel of the private splice
+	 * profile: none is fulfilled once its expiry has passed, as the
+	 * overlay's retry rule (#2187 Step 4b, v1.1 SHOULD-2).
 	 */
 	private fulfillSettledReceivedHtlc(
 		channelId: Buffer,
 		htlcId: bigint,
-		paymentHash: Buffer
+		paymentHash: Buffer,
+		cltvExpiry?: number
 	): boolean {
 		const hashHex = paymentHash.toString('hex');
 		const htlcKey = `${channelId.toString('hex')}:${htlcId}`;
@@ -4802,6 +4868,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		) {
 			return false;
 		}
+		if (
+			cltvExpiry !== undefined &&
+			this.currentBlockHeight > 0 &&
+			cltvExpiry <= this.currentBlockHeight
+		)
+			return true;
 		const preimage = this.preimages.get(hashHex) ?? payment.preimage;
 		if (!preimage) return false;
 		if (this.channelManager.fulfillHtlc(channelId, htlcId, preimage).ok) {
@@ -4871,6 +4943,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const [channelHex, htlcId] = htlcKey.split(':');
 			const channelId = Buffer.from(channelHex, 'hex');
 			const channel = this.channelManager.getChannel(channelId);
+			// #2187 Step 4b, section 7: a channel of the private splice
+			// profile that lists it unresolved still owes its fulfil, and a
+			// read that throws keeps the record.
+			if (!channel && assetSplicePayments.enabled) {
+				try {
+					if (
+						this.profileListsReceived(
+							channelId,
+							BigInt(htlcId),
+							payment.paymentHash
+						)
+					)
+						return true;
+				} catch {
+					return true;
+				}
+				continue;
+			}
 			if (!channel || this.channelManager.getMonitor(channelId)) continue;
 			const state = channel.getState();
 			if (
@@ -4893,6 +4983,471 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * Whether this node receives over channels of the private splice
+	 * profile: the switch, read live, and a host that declares the payments
+	 * version (#2187 Step 4b). Nothing is read.
+	 */
+	private profilePaymentsOn(): boolean {
+		return (
+			assetSplicePayments.enabled &&
+			this.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion === 1
+		);
+	}
+
+	/**
+	 * A channel of the private splice profile, by the manager's predicate:
+	 * no Channel, and its receive read answers (#2187 Step 4b, section 1).
+	 * No journal is read. Throws what the store throws.
+	 */
+	private profileChannel(channelId: Buffer): boolean {
+		return (
+			!this.channelManager.getChannel(channelId) &&
+			this.channelManager.assetPaymentsReceiving(channelId) !== undefined
+		);
+	}
+
+	/** The final channels' ids, behind the switch and the host's version (#2187 Step 4b). */
+	private profileCandidates(): Buffer[] {
+		if (!this.profilePaymentsOn()) return [];
+		return this.channelManager
+			.finalAliases()
+			.map((row): Buffer => row.channelId)
+			.filter((id): boolean => !this.channelManager.getChannel(id));
+	}
+
+	/**
+	 * Whether a held part is on a channel of the private splice profile; a
+	 * read that throws answers yes, the earlier cancel (#2187 Step 4b,
+	 * section 9).
+	 */
+	private heldOnProfile(h: { channelId: Buffer; auxiliary?: true }): boolean {
+		if (h.auxiliary !== true || !assetSplicePayments.enabled) return false;
+		try {
+			return this.profileChannel(h.channelId);
+		} catch {
+			return true;
+		}
+	}
+
+	/**
+	 * Whether a held hash's incoming payment is already COMPLETED, with the
+	 * switch on: no give-up or cancel meets that decision (#2187 Step 4b,
+	 * v1.1 MUST-3).
+	 */
+	private profileHoldDecided(hashHex: string): boolean {
+		return (
+			assetSplicePayments.enabled &&
+			this.payments.get(hashHex)?.status === PaymentStatus.COMPLETED
+		);
+	}
+
+	/** profileCandidates, with a read that throws read as none. */
+	private profileCandidatesContained(): Buffer[] {
+		try {
+			return this.profileCandidates();
+		} catch {
+			return [];
+		}
+	}
+
+	/** Whether a COMPLETED record of the hash lists this received HTLC. */
+	private settledByRecord(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const payment = this.payments.get(paymentHash.toString('hex'));
+		return (
+			payment?.status === PaymentStatus.COMPLETED &&
+			!!payment.settledHtlcs?.includes(`${channelId.toString('hex')}:${htlcId}`)
+		);
+	}
+
+	/**
+	 * Whether a channel of the private splice profile lists a received HTLC
+	 * of this hash that this side has not resolved (#2187 Step 4b, sections
+	 * 2, 7 and 9). Throws what the store throws.
+	 */
+	private profileListsReceived(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const htlc = this.channelManager.assetPaymentsReceivedHtlc(
+			channelId,
+			htlcId
+		);
+		return (
+			!!htlc &&
+			htlc.resolved === undefined &&
+			htlc.paymentHash.equals(paymentHash)
+		);
+	}
+
+	/** A fault of a pass over a channel of the private splice profile, reported and contained. */
+	private reportProfileFault(channelId: Buffer, err: unknown): void {
+		try {
+			this.emit('node:error', {
+				code: 'CHANNEL_ERROR',
+				channelId,
+				message: err instanceof Error ? err.message : String(err),
+				timestamp: Date.now()
+			});
+		} catch {
+			// A listener's throw is not the pass's to stop on.
+		}
+	}
+
+	/**
+	 * At start, before any peer connects, and at each block: the fulfil of
+	 * each received HTLC of a channel of the private splice profile whose
+	 * COMPLETED record lists it is admitted (#2187 Step 4b, section 7 with
+	 * v1.1 MUST-3, SHOULD-1 and SHOULD-2). The info leaves out an HTLC this
+	 * side resolved, so a fulfil already in the outbox or a remembered
+	 * intent is not made again. A held part is its hold's: a held hash
+	 * whose COMPLETED record lists one is settled again, once a pass. No
+	 * reestablish arm: a fulfil's admission needs no connection. Never
+	 * throws: each channel and each HTLC is contained.
+	 */
+	private fulfillSettledProfileHtlcs(): void {
+		let ids: Buffer[];
+		try {
+			ids = this.profileCandidates();
+		} catch {
+			return;
+		}
+		const heldHashes = new Set<string>();
+		for (const channelId of ids) {
+			try {
+				const info = this.channelManager.assetPaymentsChannelInfo(channelId);
+				for (const h of info?.htlcs ?? []) {
+					if (h.direction !== 'received') continue;
+					if (this.isHeldHtlc(channelId, h.htlcId)) {
+						if (this.settledByRecord(channelId, h.htlcId, h.paymentHash))
+							heldHashes.add(h.paymentHash.toString('hex'));
+						continue;
+					}
+					try {
+						this.fulfillSettledReceivedHtlc(
+							channelId,
+							h.htlcId,
+							h.paymentHash,
+							h.cltvExpiry
+						);
+					} catch (err) {
+						// A throwing admission is a refusal: the next block tries again.
+						this.emitStructuredLog('htlc', 'asset_fulfill_not_admitted', {
+							paymentHash: h.paymentHash.toString('hex'),
+							channelId: channelId.toString('hex'),
+							htlcId: h.htlcId.toString(),
+							error: err instanceof Error ? err.message : String(err)
+						});
+					}
+				}
+			} catch (err) {
+				this.reportProfileFault(channelId, err);
+			}
+		}
+		for (const hashHex of heldHashes) {
+			try {
+				this.settleHeldHtlc(Buffer.from(hashHex, 'hex'));
+			} catch (error) {
+				this.emitStructuredLog('htlc', 'held_resolution_retry_failed', {
+					paymentHash: hashHex,
+					outcome: 'settle',
+					error: error instanceof Error ? error.message : String(error)
+				});
+			}
+		}
+	}
+
+	/**
+	 * The first dispatch after a start of a channel of the private splice
+	 * profile (#2187 Step 4b, section 7 with v1.1 MUST-2): each received
+	 * HTLC its info lists that has no link, is not held, is owed no fail and
+	 * that no COMPLETED record lists goes to the final hop again, as the
+	 * overlay's restart redispatch does. Only while the channel takes a
+	 * fulfil now, from the deferred `channel:restore-ready` and from each
+	 * block while the channel waits. One try: the channel waits again on a
+	 * throw, reported, and the dedupes keep a repeat from counting.
+	 */
+	private dispatchRestoredProfileHtlcs(channelId: Buffer): void {
+		const hex = channelId.toString('hex');
+		if (this._destroyed || !this.profileAwaitingRestore.has(hex)) return;
+		try {
+			if (!this.channelManager.assetPaymentsReceiving(channelId)?.now) return;
+			// Out of the set while the final hop runs, which holds back the
+			// HTLCs of a channel in it; back in on a throw.
+			this.profileAwaitingRestore.delete(hex);
+			const info = this.channelManager.assetPaymentsChannelInfo(channelId);
+			for (const h of info?.htlcs ?? []) {
+				if (
+					h.direction !== 'received' ||
+					this.findOutgoingLeg(channelId, h.htlcId) ||
+					this.isHeldHtlc(channelId, h.htlcId) ||
+					this.owedHeldForwardFailures.has(`${hex}:${h.htlcId}`) ||
+					this.fulfillSettledReceivedHtlc(
+						channelId,
+						h.htlcId,
+						h.paymentHash,
+						h.cltvExpiry
+					)
+				)
+					continue;
+				this.handleIncomingHtlc(
+					channelId,
+					h.htlcId,
+					h.wireAmountMsat,
+					h.paymentHash
+				);
+			}
+		} catch (err) {
+			this.profileAwaitingRestore.add(hex);
+			this.reportProfileFault(channelId, err);
+		}
+	}
+
+	/**
+	 * Why parts on one channel of the private splice profile cannot take
+	 * their fulfils at once, or undefined when they can: "able to fulfil
+	 * now" (#2187 Step 4b, section 4). The channel takes a fulfil now; each
+	 * part is listed unresolved with its hash and owed no fail, more than
+	 * the claim buffer from its expiry; and no other HTLC the info lists is
+	 * within the ledger's window, which no round can leave. A splice under
+	 * construction is not read: rounds wait for it. A read that throws is
+	 * 'channel'.
+	 */
+	private profileFulfilRefusal(
+		channelId: Buffer,
+		parts: readonly { htlcId: bigint; paymentHash: Buffer }[]
+	): { reason: string; failureCode: number } | undefined {
+		const channel = { reason: 'channel', failureCode: TEMPORARY_NODE_FAILURE };
+		try {
+			if (!this.channelManager.assetPaymentsReceiving(channelId)?.now)
+				return channel;
+			const info = this.channelManager.assetPaymentsChannelInfo(channelId);
+			if (!info) return channel;
+			const hex = channelId.toString('hex');
+			const listed = parts.map((part): IAuxiliaryChannelHtlc | undefined =>
+				this.owedHeldForwardFailures.has(`${hex}:${part.htlcId}`)
+					? undefined
+					: info.htlcs.find(
+							(h): boolean =>
+								h.direction === 'received' &&
+								h.htlcId === part.htlcId &&
+								h.paymentHash.equals(part.paymentHash)
+					  )
+			);
+			if (listed.some((h): boolean => h === undefined))
+				return { reason: 'part', failureCode: TEMPORARY_NODE_FAILURE };
+			const height = this.currentBlockHeight;
+			if (height <= 0) return undefined;
+			const claimBuffer = Math.max(
+				INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+				this.htlcSafetyMargin
+			);
+			if (listed.some((h): boolean => h!.cltvExpiry - height <= claimBuffer))
+				return {
+					reason: 'expiry',
+					failureCode: INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+				};
+			if (
+				info.htlcs.some(
+					(h): boolean =>
+						!listed.includes(h) &&
+						h.cltvExpiry - height <= PROFILE_LEDGER_WINDOW
+				)
+			)
+				return { reason: 'window', failureCode: TEMPORARY_NODE_FAILURE };
+			return undefined;
+		} catch {
+			return channel;
+		}
+	}
+
+	/**
+	 * The decision before the fulfil of one received HTLC of a channel of
+	 * the private splice profile (#2187 Step 4b, section 3 with v1.1
+	 * SHOULD-1 and SHOULD-7), the profile twin of fulfillPayment's final
+	 * branch. The payment's COMPLETED record naming the HTLC commits first,
+	 * safety critical; one that does not commit throws with nothing in
+	 * memory changed and nothing revealed, so the delivery is tried again.
+	 * Then the fulfil is admitted to the outbox. A refused or throwing
+	 * admission is logged and leaves the decision standing: the block's
+	 * re-drive admits it. A single HTLC takes no "able to fulfil now"
+	 * check: its fulfil waits in the outbox across a disconnect.
+	 */
+	private settleProfilePayment(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer,
+		preimage: Buffer,
+		declaredMsat: bigint,
+		htlcMsat: bigint
+	): void {
+		const hashHex = paymentHash.toString('hex');
+		const key = `${channelId.toString('hex')}:${htlcId}`;
+		const payment = this.payments.get(hashHex);
+		// 1. No record to write the decision in: failed back.
+		if (payment?.direction !== PaymentDirection.INCOMING) {
+			const sharedSecret = this.receivedHtlcSharedSecrets.get(key);
+			const reason = sharedSecret
+				? createFailureMessage(
+						sharedSecret,
+						INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS,
+						this.incorrectPaymentDetailsData(htlcMsat)
+				  )
+				: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
+			if (this.channelManager.failHtlc(channelId, htlcId, reason).ok)
+				this.cleanupHtlcSharedSecret(key);
+			return;
+		}
+		// 2. The decision, on a copy.
+		const carriesUnits = this.receivedHtlcCarriesUnits(channelId, htlcId);
+		const completed: IPaymentInfo = {
+			...payment,
+			status: PaymentStatus.COMPLETED,
+			preimage,
+			completedAt: Date.now(),
+			settledHtlcs: [key],
+			...(carriesUnits ? { auxiliary: true as const } : {})
+		};
+		delete completed.unresolved;
+		if (completed.amountMsat === 0n) completed.amountMsat = declaredMsat;
+		recordReceivedMsat(completed, htlcMsat);
+		const invoice = this.invoices.get(hashHex);
+		const markedInvoice: IInvoiceInfo | undefined =
+			carriesUnits && invoice && invoice.auxiliary !== true
+				? { ...invoice, auxiliary: true }
+				: undefined;
+		// 3. On disk before anything leaves.
+		if (
+			!this.commitMutations(
+				'asset channel receive settlement',
+				[
+					...(markedInvoice
+						? [
+								{
+									type: 'invoice_state' as const,
+									paymentHash: hashHex,
+									invoice: markedInvoice
+								}
+						  ]
+						: []),
+					{ type: 'delete_payment_secret', paymentHash: hashHex },
+					{ type: 'payment_state', paymentHash: hashHex, payment: completed }
+				],
+				RecoveryCriticality.SafetyCritical
+			)
+		)
+			throw new Error(PROFILE_RECEIVE_TEXTS.decision);
+		// 4. Memory takes the decision.
+		Object.assign(payment, completed);
+		delete payment.unresolved;
+		if (invoice && markedInvoice) invoice.auxiliary = true;
+		this.preimages.set(hashHex, preimage);
+		this.paymentSecrets.delete(hashHex);
+		this.clearJitSkim(hashHex);
+		this.channelManager.recordPreimage(paymentHash, preimage);
+		// 5. The fulfil, admitted to the outbox.
+		let result: ChannelResult;
+		try {
+			result = this.channelManager.fulfillHtlc(channelId, htlcId, preimage);
+		} catch (err) {
+			result = {
+				ok: false,
+				actions: [],
+				error: err instanceof Error ? err.message : String(err)
+			};
+		}
+		if (result.ok) this.cleanupHtlcSharedSecret(key);
+		else
+			this.emitStructuredLog('htlc', 'asset_fulfill_not_admitted', {
+				paymentHash: hashHex,
+				channelId: channelId.toString('hex'),
+				htlcId: htlcId.toString(),
+				error: result.error ?? 'refused'
+			});
+		// 6. Received at the decision.
+		this.emit('payment:received', payment);
+		this.emitInvoiceSettled(paymentHash, payment);
+		this.emitStructuredLog('payment', 'received', {
+			paymentHash: hashHex,
+			amountMsat: Number(payment.amountMsat),
+			status: payment.status
+		});
+	}
+
+	/**
+	 * Each block, the received HTLCs of channels of the private splice
+	 * profile with no decision are failed by time at the claim buffer plus
+	 * one, outside the ledger's window (#2187 Step 4b, section 9 with v1.1
+	 * SHOULD-3 and NIT-5). One a COMPLETED record lists, a held one, one
+	 * with a link and one owed a fail are left to their own. The shared
+	 * secret goes only once the fail is admitted; a refused admission is
+	 * tried again at the next block. Never throws: each channel is
+	 * contained.
+	 */
+	private scanExpiringProfileHtlcs(height: number, claimBuffer: number): void {
+		if (height <= 0) return;
+		let ids: Buffer[];
+		try {
+			ids = this.profileCandidates();
+		} catch {
+			return;
+		}
+		for (const channelId of ids) {
+			try {
+				const info = this.channelManager.assetPaymentsChannelInfo(channelId);
+				const hex = channelId.toString('hex');
+				for (const h of info?.htlcs ?? []) {
+					const key = `${hex}:${h.htlcId}`;
+					if (
+						h.direction !== 'received' ||
+						h.cltvExpiry - height > claimBuffer + 1 ||
+						this.settledByRecord(channelId, h.htlcId, h.paymentHash) ||
+						this.isHeldHtlc(channelId, h.htlcId) ||
+						this.findOutgoingLeg(channelId, h.htlcId) ||
+						this.owedHeldForwardFailures.has(key)
+					)
+						continue;
+					const secret = this.receivedHtlcSharedSecrets.get(key);
+					const reason = secret
+						? createFailureMessage(
+								secret,
+								EXPIRY_TOO_SOON,
+								this.updateFlaggedFailureData(EXPIRY_TOO_SOON)
+						  )
+						: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
+					if (this.channelManager.failHtlc(channelId, h.htlcId, reason).ok)
+						this.cleanupHtlcSharedSecret(key);
+				}
+			} catch (err) {
+				this.reportProfileFault(channelId, err);
+			}
+		}
+	}
+
+	/**
+	 * The channels of the private splice profile with a peer that take
+	 * HTLCs now or once the peer is back, and how many each holds at once
+	 * (#2187 Step 4b, section 10).
+	 */
+	private profileChannelsTakingHtlcs(peerHex: string): number[] {
+		const taking: number[] = [];
+		for (const channelId of this.profileCandidates()) {
+			const receiving = this.channelManager.assetPaymentsReceiving(channelId);
+			if (
+				receiving &&
+				(receiving.now || receiving.later) &&
+				this.channelManager.getPeerForChannel(channelId) === peerHex
+			)
+				taking.push(receiving.maxHtlcs);
+		}
+		return taking;
 	}
 
 	// ─────────────── Storage Persist Helpers ───────────────
@@ -13102,6 +13657,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	destroy(): void {
 		this._destroyed = true;
+		this.profileAwaitingRestore.clear();
 		this.channelManager.stopAssetOpenings();
 		this.compositeSplices?.detach();
 		// A restore of the stored map ends here, before its storage closes.
@@ -20213,11 +20769,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			const last = (hint as IRoutingHintHop[])[hint.length - 1];
 			const peerHex = last.pubkey.toString('hex');
-			if (this.assetChannelsTakingHtlcs(peerHex).length === 0) {
+			// #2187 Step 4b, section 10: a channel of the private splice
+			// profile counts, and then the final CLTV is above admission's.
+			const profile = this.profileChannelsTakingHtlcs(peerHex);
+			if (
+				this.assetChannelsTakingHtlcs(peerHex).length === 0 &&
+				profile.length === 0
+			) {
 				throw invalid(
 					'extraRoutingHints',
 					`A routing hint of an asset invoice ends at ${peerHex}, which has no asset channel with this node that takes HTLCs`
 				);
+			}
+			if (
+				profile.length > 0 &&
+				options.minFinalCltvExpiry !== undefined &&
+				options.minFinalCltvExpiry <= PROFILE_MIN_FINAL_CLTV
+			) {
+				throw invalid('minFinalCltvExpiry', PROFILE_RECEIVE_TEXTS.finalCltv);
 			}
 			const ordinary = this.channelManager
 				.getChannelsByScid(last.shortChannelId)
@@ -20318,6 +20887,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				state.remoteConfig.maxAcceptedHtlcs
 			);
 		}
+		// A channel of the private splice profile holds the fewer of the
+		// HTLCs either side accepts (#2187 Step 4b, section 10).
+		for (const maxHtlcs of this.profileChannelsTakingHtlcs(peerHex))
+			heldAtOnce += maxHtlcs;
 		return heldAtOnce >= 2;
 	}
 
@@ -23823,6 +24396,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		amountMsat: bigint,
 		paymentHash: Buffer
 	): void {
+		// #2187 Step 4b, v1.1 NIT-8: while a dispatch runs, a channel of the
+		// private splice profile's units are read once (receivedHtlcCarriesUnits).
+		const owner = this.profileUnits === undefined;
+		if (owner) this.profileUnits = new Map();
+		try {
+			this.dispatchIncomingHtlc(channelId, htlcId, amountMsat, paymentHash);
+		} finally {
+			if (owner) this.profileUnits = undefined;
+		}
+	}
+
+	private dispatchIncomingHtlc(
+		channelId: Buffer,
+		htlcId: bigint,
+		amountMsat: bigint,
+		paymentHash: Buffer
+	): void {
 		this.emitStructuredLog('htlc', 'received', {
 			channelId: channelId.toString('hex'),
 			htlcId: htlcId.toString(),
@@ -23832,14 +24422,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const channel = this.channelManager.getChannel(channelId);
 		const final =
 			!channel && this.channelManager.finalReceivedHtlc(channelId, htlcId);
-		if (!channel && !final) return;
+		// #2187 Step 4b, section 2: a peer add of a channel of the private
+		// splice profile, with its onion, allocations and host record. One
+		// this side resolved, a version 1 add (whose fail-back the transport
+		// owns) and another hash are not dispatched.
+		const profile =
+			!channel && !final
+				? this.channelManager.assetPaymentsReceivedHtlc(channelId, htlcId)
+				: undefined;
+		if (!channel && !final && !profile) return;
+		if (
+			profile &&
+			(profile.resolved !== undefined ||
+				!profile.onion ||
+				!profile.paymentHash.equals(paymentHash))
+		)
+			return;
 		// #2187 Step 1, section 4: a final add delivered again after its
 		// forward was linked (a stop before the delivery's ack) is not
 		// dispatched a second time.
-		if (final && this.findOutgoingLeg(channelId, htlcId)) return;
+		if ((final || profile) && this.findOutgoingLeg(channelId, htlcId)) return;
 		if (
-			final &&
-			this.fulfillSettledReceivedHtlc(channelId, htlcId, paymentHash)
+			(final || profile) &&
+			this.fulfillSettledReceivedHtlc(
+				channelId,
+				htlcId,
+				paymentHash,
+				profile?.cltvExpiry
+			)
 		)
 			return;
 
@@ -23859,6 +24469,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// settle is fulfilled, whoever dispatches it, and never failed: the
 		// set's preimage may already have left with another part.
 		if (this.fulfillCommittedSetPart(channelId, htlcId, paymentHash)) return;
+		// #2187 Step 4b, section 7: after a start, a channel of the private
+		// splice profile dispatches its received HTLCs at its first
+		// reestablish, so a set is collected only while it can settle. The
+		// start pass's delivery is acked, undecided.
+		if (profile && this.profileAwaitingRestore.has(channelId.toString('hex')))
+			return;
 
 		// Issue #2098: the incoming leg of a forward whose end this node
 		// already decided is driven to that decision, whoever dispatches it.
@@ -23897,8 +24513,27 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 
-		// Get the onion routing packet from the HTLC entry
-		const htlcEntry = final || decided;
+		// Get the onion routing packet from the HTLC entry. A profile add's
+		// entry is built from its read, committed both ways (#2187 Step 4b,
+		// section 2).
+		const profileEntry: IHtlcEntry | undefined = profile && {
+			id: htlcId,
+			direction: HtlcDirection.RECEIVED,
+			state: HtlcState.COMMITTED,
+			amountMsat: profile.amountMsat,
+			paymentHash: profile.paymentHash,
+			cltvExpiry: profile.cltvExpiry,
+			onionRoutingPacket: profile.onion!,
+			addLocallyRevoked: true,
+			addRemotelyRevoked: true,
+			...(profile.allocations.length > 0 && {
+				auxiliaryAmount: profile.allocations.reduce(
+					(sum, a): bigint => sum + a.units,
+					0n
+				)
+			})
+		};
+		const htlcEntry = final || decided || profileEntry;
 		if (!htlcEntry) return;
 
 		const onionBuf = htlcEntry.onionRoutingPacket;
@@ -24211,9 +24846,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// node writes for it. One of a hash this node is paying is failed
 		// back without asking the host.
 		const carriesAssets = htlcEntry.auxiliaryAmount !== undefined;
-		const onAssetChannel = channel?.getFullState().auxiliaryState !== undefined;
+		const onAssetChannel =
+			channel?.getFullState().auxiliaryState !== undefined || !!profile;
+		// A profile HTLC is never forwarded in #2187 Step 4b (Step 5's).
 		const assetForward =
-			!finalHop && carriesAssets && onAssetChannel
+			channel && !finalHop && carriesAssets && onAssetChannel
 				? this.assetInForwardable(paymentHash, processed, htlcEntry)
 				: undefined;
 		if (assetForward) {
@@ -24230,7 +24867,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 		if (
-			channel &&
+			(channel || profile) &&
 			this.auxiliaryChannels &&
 			(finalHop || carriesAssets || onAssetChannel)
 		) {
@@ -24243,9 +24880,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				?.find((h) => h.htlcId === htlcId && h.channelId.equals(channelId))
 				?.amountMsat;
 			let refusal: string | undefined;
+			// A refusal's failure code where it is not the hop's default.
+			let refusalCode: number | undefined;
 			try {
 				if (!finalHop) {
 					throw new Error('an HTLC of an asset channel is never forwarded');
+				}
+				// #2187 Step 4b, v1.1 SHOULD-4: a peer add of the private splice
+				// profile carries allocations; one with none is failed back
+				// before the host is asked.
+				if (profile && profile.allocations.length === 0) {
+					refusalCode = TEMPORARY_CHANNEL_FAILURE;
+					throw new Error(PROFILE_RECEIVE_TEXTS.plain);
 				}
 				if (parkedValue !== undefined) {
 					amountMsat = parkedValue;
@@ -24266,7 +24912,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					if (!peerPubkey) throw new Error('the channel has no peer');
 					const valued = LightningNode.auxiliaryIncomingValue(
 						ask({
-							state: channel.getFullState(),
+							// A channel of the private splice profile has no state
+							// to give; its allocations and record come from its
+							// round (#2187 Step 4b, section 2).
+							...(channel ? { state: channel.getFullState() } : {}),
 							peerPubkey,
 							channelId,
 							htlcId,
@@ -24275,7 +24924,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							...(carriesAssets
 								? { auxiliaryAmount: htlcEntry.auxiliaryAmount }
 								: {}),
-							customRecords: htlcEntry.customRecords ?? new Map(),
+							customRecords: channel
+								? htlcEntry.customRecords ?? new Map()
+								: new Map(),
+							...(profile && {
+								allocations: profile.allocations.map(
+									(a): IAssetUpdateAmount => ({
+										assetId: a.assetId,
+										units: a.units
+									})
+								),
+								...(profile.hostRecord && {
+									hostRecord: Buffer.from(profile.hostRecord)
+								})
+							}),
 							hopPayload: processed.hopPayload,
 							isFinalHop: finalHop,
 							acceptedHtlcs: this.acceptedAuxiliaryHtlcs(
@@ -24324,18 +24986,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					return;
 				}
 				this.cleanupHtlcSharedSecret(htlcSecretKey);
+				const code =
+					refusalCode ??
+					(finalHop
+						? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+						: TEMPORARY_CHANNEL_FAILURE);
 				this.failAskedForward(channelId, htlcId, paymentHash, askedBefore, () =>
 					this.channelManager.failHtlc(
 						channelId,
 						htlcId,
 						createFailureMessage(
 							onionSecret,
-							finalHop
-								? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
-								: TEMPORARY_CHANNEL_FAILURE,
-							finalHop
+							code,
+							code === INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
 								? this.incorrectPaymentDetailsData(amountMsat)
-								: this.updateFlaggedFailureData(TEMPORARY_CHANNEL_FAILURE)
+								: this.updateFlaggedFailureData(code)
 						)
 					)
 				);
@@ -24452,15 +25117,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			) {
 				continue;
 			}
-			const entry = this.channelManager
-				.getChannel(part.channelId)
+			const channel = this.channelManager.getChannel(part.channelId);
+			const entry = channel
 				?.getFullState()
 				.htlcs.get(`received-${part.htlcId}`);
+			// #2187 Step 4b, section 2 step 8: a part with no Channel counts
+			// while a channel of the private splice profile lists it
+			// unresolved under this hash.
+			const listed =
+				!channel &&
+				this.profileListsReceived(part.channelId, part.htlcId, paymentHash);
 			if (
-				!entry ||
-				entry.state !== HtlcState.COMMITTED ||
-				entry.direction !== HtlcDirection.RECEIVED ||
-				!entry.paymentHash.equals(paymentHash) ||
+				(!listed &&
+					(!entry ||
+						entry.state !== HtlcState.COMMITTED ||
+						entry.direction !== HtlcDirection.RECEIVED ||
+						!entry.paymentHash.equals(paymentHash))) ||
 				part.amountMsat <= 0n
 			) {
 				continue;
@@ -26949,12 +27621,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private heldSetCarriesUnits(
 		held: ReadonlyArray<{ channelId: Buffer; htlcId: bigint }>
 	): boolean {
-		return held.some(
-			(h) =>
-				this.channelManager
-					.getChannel(h.channelId)
-					?.getFullState()
-					.htlcs.get(`received-${h.htlcId}`)?.auxiliaryAmount !== undefined
+		// #2187 Step 4b, section 5: the same answer for a Channel, and a
+		// channel of the private splice profile's from its info.
+		return held.some((h): boolean =>
+			this.receivedHtlcCarriesUnits(h.channelId, h.htlcId)
 		);
 	}
 
@@ -27063,16 +27733,109 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			);
 		}
 
+		// #2187 Step 4b, section 6 with v1.1 MUST-3 and MUST-4: parts on a
+		// channel of the private splice profile. Step 0: a hash already
+		// COMPLETED goes to the fulfils. Step 1: each such channel takes its
+		// parts' fulfils now, or the parts stay held. Step 2: the COMPLETED
+		// record is their decision, written with the preimage.
+		const profileKeys = new Set(
+			held
+				.filter((h): boolean => this.profileChannel(h.channelId))
+				.map((h): string => `${h.channelId.toString('hex')}:${h.htlcId}`)
+		);
+		const record = this.payments.get(hashHex);
+		const completedHash =
+			profileKeys.size > 0 && record?.status === PaymentStatus.COMPLETED;
+		let decision: IPaymentInfo | undefined;
+		let markedInvoice: IInvoiceInfo | undefined;
+		if (profileKeys.size > 0 && !completedHash) {
+			const byChannel = new Map<
+				string,
+				{ channelId: Buffer; parts: { htlcId: bigint; paymentHash: Buffer }[] }
+			>();
+			for (const h of held) {
+				const hex = h.channelId.toString('hex');
+				if (!profileKeys.has(`${hex}:${h.htlcId}`)) continue;
+				const group = byChannel.get(hex) ?? {
+					channelId: h.channelId,
+					parts: []
+				};
+				group.parts.push({ htlcId: h.htlcId, paymentHash });
+				byChannel.set(hex, group);
+			}
+			for (const { channelId, parts } of byChannel.values())
+				if (this.profileFulfilRefusal(channelId, parts))
+					throw new Error(PROFILE_RECEIVE_TEXTS.notNow);
+			if (record) {
+				const bound = this.heldResolutions.get(hashHex);
+				const units =
+					bound?.auxiliary === true || this.heldSetCarriesUnits(held);
+				const settled = [...(bound?.resolved ?? []), ...held];
+				const settledMsat = settled.reduce(
+					(sum, h): bigint => sum + h.amountMsat,
+					0n
+				);
+				decision = {
+					...record,
+					status: PaymentStatus.COMPLETED,
+					preimage: pre,
+					completedAt: Date.now(),
+					settledHtlcs: [
+						...new Set([
+							...settled.flatMap((h): string[] =>
+								h.channelId && h.htlcId !== undefined
+									? [`${h.channelId.toString('hex')}:${h.htlcId}`]
+									: []
+							)
+						])
+					],
+					...(units ? { auxiliary: true as const } : {})
+				};
+				delete decision.unresolved;
+				if (decision.amountMsat === 0n) decision.amountMsat = settledMsat;
+				recordReceivedMsat(decision, settledMsat);
+				const invoice = this.invoices.get(hashHex);
+				if (units && invoice && invoice.auxiliary !== true)
+					markedInvoice = { ...invoice, auxiliary: true };
+			}
+		}
 		// Persist the preimage and deliver it to the chain monitors before
 		// fulfilling, so a force-close mid-settle can still claim on-chain.
 		if (
+			!completedHash &&
 			!this.commitMutations(
 				'savePreimage',
-				[{ type: 'payment_preimage', paymentHash: hashHex, preimage: pre }],
+				[
+					{ type: 'payment_preimage', paymentHash: hashHex, preimage: pre },
+					...(markedInvoice
+						? [
+								{
+									type: 'invoice_state' as const,
+									paymentHash: hashHex,
+									invoice: markedInvoice
+								}
+						  ]
+						: []),
+					...(decision
+						? [
+								{
+									type: 'payment_state' as const,
+									paymentHash: hashHex,
+									payment: decision
+								}
+						  ]
+						: [])
+				],
 				RecoveryCriticality.SafetyCritical
 			)
 		) {
 			throw new Error('settleHeldHtlc: failed to persist preimage');
+		}
+		// Memory takes the decision at once (v1.1 MUST-4).
+		if (record && decision) {
+			Object.assign(record, decision);
+			delete record.unresolved;
+			if (markedInvoice) this.invoices.get(hashHex)!.auxiliary = true;
 		}
 		// Persistence callbacks can resolve the hold on this same stack. Do
 		// not reveal the preimage or report settlement for a set they removed.
@@ -27101,8 +27864,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		this.channelManager.recordPreimage(paymentHash, pre);
 
-		this.resolvingHeldHtlcs.add(hashHex);
+		// Read before the set is marked resolving: a channel of the private
+		// splice profile answers from its info, and a read that throws must
+		// leave nothing marked, so the settle is asked again (#2187 Step 4b,
+		// section 6).
 		const prior = this.heldResolutions.get(hashHex);
+		const carriesUnits =
+			prior?.auxiliary === true || this.heldSetCarriesUnits(held);
+		this.resolvingHeldHtlcs.add(hashHex);
 		const refused: typeof held = [];
 		let takenOnChain = 0;
 		// Asset channels: a part the asset provider refused, and whether the
@@ -27112,8 +27881,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// written. The settle stays bound, and the decision is written when
 		// the set is driven again (retryHeldResolutions).
 		let decisionUnwritten = false;
-		const carriesUnits =
-			prior?.auxiliary === true || this.heldSetCarriesUnits(held);
 		try {
 			// Bound before the first fulfil leaves: a block handled on this stack,
 			// or a restart after it, must not fail back a part still to come.
@@ -27129,14 +27896,45 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				// (the rule of ChannelManager.retryAuxiliaryOwed). The preimage
 				// is not revealed for an HTLC the peer can already take back
 				// on chain.
+				const profilePart = profileKeys.has(key);
 				if (
 					this.currentBlockHeight > 0 &&
 					h.cltvExpiry > 0 &&
 					h.cltvExpiry <= this.currentBlockHeight &&
-					this.channelManager.getChannel(h.channelId)?.getFullState()
-						.auxiliaryState !== undefined
+					(profilePart ||
+						this.channelManager.getChannel(h.channelId)?.getFullState()
+							.auxiliaryState !== undefined)
 				) {
 					refused.push(h);
+					continue;
+				}
+				// #2187 Step 4b, section 6 step 3 with v1.1 MUST-3: a profile
+				// part's fulfil goes to the outbox. Refused or thrown, the
+				// record is its decision and the block's re-drive admits it,
+				// so it counts as resolved.
+				if (profilePart) {
+					let admitted: ChannelResult;
+					try {
+						admitted = this.channelManager.fulfillHtlc(
+							h.channelId,
+							h.htlcId,
+							pre
+						);
+					} catch (err) {
+						admitted = {
+							ok: false,
+							actions: [],
+							error: err instanceof Error ? err.message : String(err)
+						};
+					}
+					if (admitted.ok) this.cleanupHtlcSharedSecret(key);
+					else
+						this.emitStructuredLog('htlc', 'asset_fulfill_not_admitted', {
+							paymentHash: hashHex,
+							channelId: h.channelId.toString('hex'),
+							htlcId: h.htlcId.toString(),
+							error: admitted.error ?? 'refused'
+						});
 					continue;
 				}
 
@@ -27455,9 +28253,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						return this.channelManager.auxiliaryChannelOnChain(h.channelId);
 					}
 					const channel = this.channelManager.getChannel(h.channelId);
+					// #2187 Step 4b, v1.1 MUST-3: a part on a channel of the
+					// private splice profile waits for no reestablish. A read
+					// that throws is not a wait: the retry below is contained,
+					// and the rest of the block's work goes on (the diff
+					// review's NOTE-1).
+					let gone = false;
+					try {
+						gone = !channel && !this.profileChannel(h.channelId);
+					} catch {
+						gone = false;
+					}
 					return (
-						!channel ||
-						channel.getState() === ChannelState.AWAITING_REESTABLISH ||
+						gone ||
+						channel?.getState() === ChannelState.AWAITING_REESTABLISH ||
 						this.channelManager.auxiliaryChannelOnChain(h.channelId)
 					);
 				})
@@ -27528,6 +28337,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (this.resolvingHeldHtlcs.has(hashHex)) return false;
 		const chosen = this.heldResolutions.get(hashHex);
 		if (chosen?.outcome === 'settle') return false;
+		// #2187 Step 4b, v1.1 MUST-3: a hash already COMPLETED is not
+		// cancelled, whoever asks; the settle is driven again at each block.
+		if (this.profileHoldDecided(hashHex)) return false;
 		// Asset channels: a part whose settle is decided binds the set to its
 		// settle, also where the record of the chosen outcome was lost. A
 		// cancel already chosen over one (given up by a build before this
@@ -27552,12 +28364,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 
+		// Asset channels: read before a fail leaves, as the settle reads it,
+		// and before the set is marked resolving, so a read that throws
+		// leaves nothing marked (#2187 Step 4b, section 9).
+		const carriesUnits =
+			chosen?.auxiliary === true || this.heldSetCarriesUnits(held);
 		this.resolvingHeldHtlcs.add(hashHex);
 		const refused: typeof held = [];
 		let providerRefused = false;
-		// Asset channels: read before a fail leaves, as the settle reads it.
-		const carriesUnits =
-			chosen?.auxiliary === true || this.heldSetCarriesUnits(held);
 		try {
 			// Bound before the first fail leaves, as in settleHeldHtlc.
 			this.heldResolutions.set(hashHex, {
@@ -27898,6 +28712,27 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				const state = this.channelManager
 					.getChannel(h.channelId)
 					?.getFullState();
+				// #2187 Step 4b, section 9: a part on a channel of the private
+				// splice profile is read from its channel's received HTLC; a
+				// read that throws keeps it.
+				if (!state && h.auxiliary === true && assetSplicePayments.enabled) {
+					let profile: { present: boolean; fulfilled: boolean } | undefined;
+					try {
+						const read = this.channelManager.assetPaymentsReceivedHtlc(
+							h.channelId,
+							h.htlcId
+						);
+						const same = !!read && read.paymentHash.equals(paymentHash);
+						if (read !== undefined || this.profileChannel(h.channelId))
+							profile = {
+								present: same && read!.resolved === undefined,
+								fulfilled: same && read!.resolved === 'fulfill'
+							};
+					} catch {
+						profile = { present: true, fulfilled: false };
+					}
+					if (profile) return { h, asset: true, ...profile };
+				}
 				const entry = state?.htlcs.get(`received-${h.htlcId}`);
 				const same =
 					entry !== undefined && entry.paymentHash.equals(paymentHash);
@@ -27955,6 +28790,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (
 				resolution?.outcome === 'settle' &&
 				resolution.resolved.length === 0 &&
+				// #2187 Step 4b, v1.1 MUST-3: a hash already COMPLETED is never
+				// given up.
+				!this.profileHoldDecided(hashHex) &&
 				remaining.some(
 					(h) =>
 						h.cltvExpiry > 0 && h.cltvExpiry - height <= HELD_HTLC_EXPIRY_MARGIN
@@ -28161,14 +28999,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.retryHeldResolutions();
 		for (const [hashHex, held] of this.heldHtlcs) {
 			if (this.heldResolutions.has(hashHex)) continue;
+			// #2187 Step 4b, v1.1 MUST-3: a hash already COMPLETED is not
+			// cancelled.
+			if (this.profileHoldDecided(hashHex)) continue;
 			// Asset channels: a hold whose channel is on chain follows the
 			// same clock. At the margin the node ends it itself: the decision
 			// not to claim its HTLC is written down and the invoice ends
 			// cancelled (cancelHeldHtlc), so a settle can no longer be asked
-			// for when a claim could not be in a block in time.
+			// for when a claim could not be in a block in time. A part on a
+			// channel of the private splice profile is cancelled one block
+			// earlier, outside the ledger's window (#2187 Step 4b, section 9).
 			const soon = held.some(
 				(h) =>
-					h.cltvExpiry > 0 && h.cltvExpiry - height <= HELD_HTLC_EXPIRY_MARGIN
+					h.cltvExpiry > 0 &&
+					h.cltvExpiry - height <=
+						HELD_HTLC_EXPIRY_MARGIN + (this.heldOnProfile(h) ? 1 : 0)
 			);
 			if (soon) {
 				this.cancelHeldHtlc(
@@ -29701,14 +30546,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		);
 	}
 
-	/** Whether a received HTLC of a channel carries asset units. */
+	/**
+	 * Whether a received HTLC of a channel carries asset units. With no
+	 * Channel, a channel of the private splice profile answers from its
+	 * info, read once per channel while a dispatch runs (#2187 Step 4b,
+	 * section 5 with v1.1 NIT-8).
+	 */
 	private receivedHtlcCarriesUnits(channelId: Buffer, htlcId: bigint): boolean {
-		return (
-			this.channelManager
-				.getChannel(channelId)
-				?.getFullState()
-				.htlcs.get(`received-${htlcId}`)?.auxiliaryAmount !== undefined
-		);
+		const channel = this.channelManager.getChannel(channelId);
+		if (channel || !assetSplicePayments.enabled) {
+			return (
+				channel?.getFullState().htlcs.get(`received-${htlcId}`)
+					?.auxiliaryAmount !== undefined
+			);
+		}
+		const hex = channelId.toString('hex');
+		let units = this.profileUnits?.get(hex);
+		if (!units) {
+			units = new Set(
+				(this.channelManager.assetPaymentsChannelInfo(channelId)?.htlcs ?? [])
+					.filter(
+						(h): boolean =>
+							h.direction === 'received' && (h.allocations?.length ?? 0) > 0
+					)
+					.map((h): bigint => h.htlcId)
+			);
+			this.profileUnits?.set(hex, units);
+		}
+		return units.has(htlcId);
 	}
 
 	/**
@@ -30392,11 +31257,30 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.channelManager.recordPreimage(paymentHash, preimage);
 		for (const part of parts) {
 			part.status = PaymentStatus.COMPLETED;
-			const result = this.channelManager.fulfillHtlc(
-				part.channelId,
-				part.htlcId,
-				preimage
-			);
+			let result: ChannelResult;
+			try {
+				result = this.channelManager.fulfillHtlc(
+					part.channelId,
+					part.htlcId,
+					preimage
+				);
+			} catch (err) {
+				// #2187 Step 4b, section 5 (as section 6 step 3, v1.1 MUST-3): a
+				// part with no Channel, on a channel of the private splice
+				// profile, whose admission throws is refused; the record is its
+				// decision and the block's re-drive admits it. A Channel's throw,
+				// and any with the switch off, is as before.
+				if (
+					!assetSplicePayments.enabled ||
+					this.channelManager.getChannel(part.channelId)
+				)
+					throw err;
+				result = {
+					ok: false,
+					actions: [],
+					error: err instanceof Error ? err.message : String(err)
+				};
+			}
 			if (result.ok) {
 				this.cleanupHtlcSharedSecret(keyOf(part));
 			} else {
@@ -30464,8 +31348,33 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.htlcSafetyMargin
 		);
 		const byChannel = new Map<string, { channel: Channel; ids: bigint[] }>();
+		// #2187 Step 4b, section 5: parts on a channel of the private splice
+		// profile, judged by "able to fulfil now" for their channel.
+		const profileParts = new Map<
+			string,
+			{ channelId: Buffer; parts: { htlcId: bigint; paymentHash: Buffer }[] }
+		>();
 		for (const part of parts) {
 			const channel = this.channelManager.getChannel(part.channelId);
+			let profile = false;
+			try {
+				profile =
+					!channel &&
+					part.status === PaymentStatus.PENDING &&
+					this.profileChannel(part.channelId);
+			} catch {
+				return { reason: 'channel', failureCode: TEMPORARY_NODE_FAILURE };
+			}
+			if (profile) {
+				const hex = part.channelId.toString('hex');
+				const group = profileParts.get(hex) ?? {
+					channelId: part.channelId,
+					parts: []
+				};
+				group.parts.push({ htlcId: part.htlcId, paymentHash });
+				profileParts.set(hex, group);
+				continue;
+			}
 			const entry = channel
 				?.getFullState()
 				.htlcs.get(`received-${part.htlcId}`);
@@ -30520,6 +31429,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const group = byChannel.get(hex) ?? { channel, ids: [] };
 			group.ids.push(part.htlcId);
 			byChannel.set(hex, group);
+		}
+		for (const { channelId, parts: group } of profileParts.values()) {
+			const refusal = this.profileFulfilRefusal(channelId, group);
+			if (refusal) return refusal;
 		}
 		for (const { channel, ids } of byChannel.values()) {
 			if (channel.auxiliaryFulfilRefusal(ids) !== null) {
@@ -30798,6 +31711,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		declaredMsat: bigint,
 		htlcMsat: bigint
 	): void {
+		// #2187 Step 4b, section 3: a channel of the private splice profile
+		// writes its decision before its fulfil.
+		if (this.profileChannel(channelId)) {
+			this.settleProfilePayment(
+				channelId,
+				htlcId,
+				paymentHash,
+				preimage,
+				declaredMsat,
+				htlcMsat
+			);
+			return;
+		}
 		// An asset channel's provider can refuse the settlement: there the
 		// invoice is paid only once the channel has taken the fulfil.
 		if (
@@ -31199,6 +32125,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			string,
 			ReturnType<ChannelManager['assetPaymentsOffered']>
 		>();
+		const unread = new Set<string>();
 		for (const [key, amount] of Object.entries(
 			this.auxiliaryPartAmounts(payment)
 		)) {
@@ -31210,11 +32137,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const id = BigInt(htlcKey.slice('offered-'.length));
 			const channelId = Buffer.from(channelHex, 'hex');
 			const state = this.channelManager.getChannel(channelId)?.getFullState();
+			// #2187 Step 4b, section 12 (4a's NOTE-8): a read that throws
+			// keeps that channel's keys this pass, counted live, once per
+			// channel, and the payment's other keys go on.
+			if (unread.has(channelHex)) {
+				kept[key] = amount;
+				live = true;
+				continue;
+			}
 			if (!state && !offered.has(channelHex))
-				offered.set(
-					channelHex,
-					this.channelManager.assetPaymentsOffered(channelId)
-				);
+				try {
+					offered.set(
+						channelHex,
+						this.channelManager.assetPaymentsOffered(channelId)
+					);
+				} catch {
+					unread.add(channelHex);
+					kept[key] = amount;
+					live = true;
+					continue;
+				}
 			const view = state ? undefined : offered.get(channelHex);
 			if (view) {
 				// v1.1 MUST-1: never sent when the view lists no offered HTLC
@@ -31497,10 +32439,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const state = this.channelManager.getChannel(channelId)?.getFullState();
 			const peerPubkey = this.channelManager.getPeerForChannel(channelId);
 			// A channel of the private splice profile has no state to give
-			// (#2187 Step 4a, section 11).
-			const profile =
-				!state &&
-				this.channelManager.assetPaymentsOffered(channelId) !== undefined;
+			// (#2187 Step 4a, section 11). A read that throws skips the key,
+			// owed for the next pass (#2187 Step 4b, section 12).
+			let profile = false;
+			try {
+				profile =
+					!state &&
+					this.channelManager.assetPaymentsOffered(channelId) !== undefined;
+			} catch {
+				continue;
+			}
 			if ((!state && !profile) || !peerPubkey) continue;
 			try {
 				callback({
@@ -32559,13 +33507,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				continue;
 			}
 			const htlc = channel?.getFullState().htlcs.get(`received-${htlcId}`);
+			// #2187 Step 4b: with no Channel, a channel of the private splice
+			// profile owes the fail while it lists the HTLC unresolved; a read
+			// that throws keeps it owed.
+			let profileOwed = false;
+			if (!channel && assetSplicePayments.enabled)
+				try {
+					const read = this.channelManager.assetPaymentsReceivedHtlc(
+						Buffer.from(chanHex, 'hex'),
+						BigInt(htlcId)
+					);
+					profileOwed = read !== undefined && read.resolved === undefined;
+				} catch {
+					profileOwed = true;
+				}
 			// FAILED is still asked: memory has the fail, but its persist may
 			// have failed, and the fail closure is what says it reached disk.
 			const stillOwed =
-				htlc !== undefined &&
-				(htlc.state === HtlcState.COMMITTED ||
-					htlc.state === HtlcState.PENDING ||
-					htlc.state === HtlcState.FAILED);
+				profileOwed ||
+				(htlc !== undefined &&
+					(htlc.state === HtlcState.COMMITTED ||
+						htlc.state === HtlcState.PENDING ||
+						htlc.state === HtlcState.FAILED));
 			if (!stillOwed) {
 				// Resolved, so no fail will ever need the secret. A fail that
 				// left through the quiescence queue lands here, not below.
@@ -40439,6 +41402,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// step 8).
 		this.retryAuxiliaryOwed();
 		this.writeOwedAssetSetDecisions();
+		// #2187 Step 4b, section 7 with v1.1 MUST-2: decided fulfils, then
+		// the channels still waiting for their first dispatch after a start.
+		this.fulfillSettledProfileHtlcs();
+		for (const hex of [...this.profileAwaitingRestore])
+			this.dispatchRestoredProfileHtlcs(Buffer.from(hex, 'hex'));
 		this.endProfilePartsNeverSent();
 		this.reportProfilePartsNeverSent();
 		this.channelManager.checkFinalHtlcDeadlines(
@@ -41867,6 +42835,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				}
 			}
 		}
+		// #2187 Step 4b, section 9: the channels of the private splice
+		// profile, behind the switch and the host's version.
+		this.scanExpiringProfileHtlcs(blockHeight, claimBuffer);
 	}
 
 	/**

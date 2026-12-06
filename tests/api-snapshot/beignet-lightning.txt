@@ -1688,6 +1688,8 @@ method channel.ChannelManager.assetOpeningAnchor(id: string, txid?: string): { m
 method channel.ChannelManager.assetOpeningCollateral(id: Buffer): { funded: boolean; payoutSpent: boolean; } | undefined
 method channel.ChannelManager.assetPaymentsChannelInfo(channelId: Buffer): channel.IAuxiliaryChannelInfo | undefined
 method channel.ChannelManager.assetPaymentsOffered(channelId: Buffer): { htlcs: { id: bigint; paymentHash: Buffer; amountMsat: bigint; cltvExpiry: number; }[]; nextLocalHtlcId: bigint; } | undefined
+method channel.ChannelManager.assetPaymentsReceivedHtlc(channelId: Buffer, htlcId: bigint): { amountMsat: bigint; paymentHash: Buffer; cltvExpiry: number; allocations: channel.IAssetUpdateAmount[]; onion?: Buffer; hostRecord?: Buffer; resolved?: 'fulfill' | 'fail'; } | undefined
+method channel.ChannelManager.assetPaymentsReceiving(channelId: Buffer): { now: boolean; later: boolean; maxHtlcs: number; } | undefined
 method channel.ChannelManager.attachToPeerManager(peerManager: transport.PeerManager): void
 method channel.ChannelManager.autoSignAndSendCommitment(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.auxiliaryChannelOnChain(channelId: Buffer): boolean
