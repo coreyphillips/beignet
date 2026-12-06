@@ -8,7 +8,10 @@
  *   (b) (red) after a1..a8: a1 (a hit), a9 (a full check that evicts a2),
  *   a1 (a hit), then a2 (a full check, equal to the oracle);
  *   (c) (guard, green at the base; control M6) `loadFinalOpenings()` twice:
- *   9 full checks the second time, the bound's cliff.
+ *   9 full checks the second time, the bound's cliff;
+ *   (d) (pin, after the code; control B3) after a1..a8, a1's nonce cell
+ *   rewritten under a new IV: a1's read checks in full and keeps a1 as the
+ *   most recently used, so a9 evicts a2: a1 (1), a9 (1), a1 (0), a2 (1).
  * - O4 (guard; control M5): a gen 6 store with one asset and eight plain
  *   openings: read the asset one, then each plain one once, then the asset
  *   one again; that last read makes 0 full checks.
@@ -22,10 +25,14 @@ import sinon from 'sinon';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	assetOpenings,
+	cellsOf,
 	checksOf,
 	memoWorld,
+	newIv,
 	readOutcome,
+	rowOf,
 	uncachedRead,
+	writeCells,
 	type Outcome
 } from './helpers/final-opening-memo';
 import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
@@ -80,6 +87,25 @@ describe('The opening memo holds at most 8 openings per kind, least recently use
 				}),
 				'the second scan'
 			).to.deep.equal({ reads: 9, checks: 9 });
+		});
+
+		it("O3 (d) (pin; control B3). after a1..a8, a1's nonce cell under a new IV: a1's full check keeps it as the most recently used, so a9 evicts a2: a1 (1), a9 (1), a1 (0), a2 (1)", () => {
+			a.slice(0, 8).forEach(read);
+			const cells = cellsOf(store, a[0])!;
+			const outpoint = rowOf(store, a[0]).funding_outpoint;
+			writeCells(store, a[0], {
+				nonces: newIv(store, a[0], outpoint, cells)
+			});
+			try {
+				expect(
+					[a[0], a[8], a[0], a[1]].map(
+						(id): number => checksOf(store, (): void => read(id)).checks
+					),
+					'a1, a9, a1, a2'
+				).to.deep.equal([1, 1, 0, 1]);
+			} finally {
+				writeCells(store, a[0], cells);
+			}
 		});
 	});
 
