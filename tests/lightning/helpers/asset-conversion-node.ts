@@ -176,6 +176,8 @@ export function finalTestNode(
 		localFeatures?: FeatureFlags;
 		/** #2187 Step 3a: more fields of `auxiliaryChannels` (valueIncomingHtlc, for instance). Opt-in. */
 		auxiliary?: Record<string, unknown>;
+		/** #2187 Step 5a: the node's `beforeRestore`, called before it restores. Opt-in. */
+		beforeRestore?: (node: LightningNode) => void;
 	} = {}
 ): IFinalTestNode {
 	const dir = mkdtempSync(join(tmpdir(), 'asset-conversion-node-'));
@@ -225,7 +227,8 @@ export function finalTestNode(
 			resolveIncoming: () => undefined,
 			...(host && { dualFunding: host }),
 			...options.auxiliary
-		}
+		},
+		...(options.beforeRestore && { beforeRestore: options.beforeRestore })
 	});
 	const errors: string[] = [];
 	node.getChannelManager().on('error', (_id, message) => errors.push(message));

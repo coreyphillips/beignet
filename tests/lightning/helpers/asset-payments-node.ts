@@ -626,6 +626,12 @@ export interface IProfileNodePairOptions {
 	auxiliary?: Record<string, unknown>;
 	/** More fields of the receiver's `auxiliaryChannels`, after `auxiliary`. */
 	receiverAuxiliary?: Record<string, unknown>;
+	/**
+	 * #2187 Step 5a, opt-in: called with each build of either side's node
+	 * before it restores (the node's `beforeRestore`), so a stand-in its
+	 * restore reads is in place first.
+	 */
+	beforeRestore?: (node: LightningNode, side: 0 | 1) => void;
 }
 /** How a side comes back (v1.1 SHOULD-6). */
 export interface IComeBackOptions {
@@ -768,7 +774,11 @@ export async function profileNodePair(
 			n = finalTestNode(gen, {
 				wallet: { db: p.stores[i], mnemonic: tp.p.f.devices[i].mnemonic },
 				host: p.dualFunding[i],
-				auxiliary
+				auxiliary,
+				...(options.beforeRestore && {
+					beforeRestore: (node: LightningNode): void =>
+						options.beforeRestore!(node, i)
+				})
 			});
 		} finally {
 			proto.subscribeToHeaders = subscribe;
