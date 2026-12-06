@@ -21,6 +21,9 @@
  *   once, no history row; then, with G's history read throwing at the
  *   settle (v1.1 MUST-2): no outgoing end, one P9, no history row, C
  *   fulfilled once.
+ * - H8 (the diff review's SHOULD-1): a link on G at G's next id (Step 1's
+ *   block drop) while B holds the hash's preimage: the drop's fail settles
+ *   C instead; outgoing never-offered once and no history row.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -147,7 +150,7 @@ const outEnded = (w: IProfileForwardWorld): unknown =>
 const outEndedIn = (w: IProfileForwardWorld, id: bigint): unknown =>
 	(cRowOf(w, id) as { in?: { outEnded?: unknown } } | undefined)?.in?.outEnded;
 
-describe("Routed asset payments: an outgoing leg's end only for the forward's own hash, by its channel's read, toward and from the private splice profile (#2187 Before Step 6, the ends PR, sections 2 and 7 with v1.1, H3 to H7)", function () {
+describe("Routed asset payments: an outgoing leg's end only for the forward's own hash, by its channel's read, toward and from the private splice profile (#2187 Before Step 6, the ends PR, sections 2 and 7 with v1.1, H3 to H8)", function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-own-hash-2-');
@@ -353,6 +356,30 @@ describe("Routed asset payments: an outgoing leg's end only for the forward's ow
 			expect(w.cFailed).to.deep.equal([]);
 			expect(w.history()).to.deep.equal([]);
 			w.outLane.ledgerThrows = false;
+			w.close();
+		});
+	});
+
+	it("H8. a link on G at G's next id (Step 1's block drop) while B holds the hash's preimage, committed: C fulfilled once, never failed; outgoing never-offered (G) once; no history row", async () => {
+		await withPaymentsSwitch(async () => {
+			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
+			const preimage = preimageOf(95);
+			const out = w.outLane.next;
+			const add = w.cAdd({ scid: w.outLane.alias, preimage });
+			await w.settle();
+			expect(w.links().length).to.equal(1);
+			holdPreimage(w, add.hash, preimage);
+			w.outLane.forget(out);
+			await w.block();
+			await w.settle();
+			await w.block();
+			expect(w.links()).to.deep.equal([]);
+			expect(w.cFulfilled).to.deep.equal([`${add.id} ${hex8(preimage)}`]);
+			expect(w.cFailed).to.deep.equal([]);
+			expect(
+				endsText(w).filter((e): boolean => e.startsWith('outgoing'))
+			).to.deep.equal([`outgoing never-offered ${hex8(w.outLane.id)}`]);
+			expect(w.history()).to.deep.equal([]);
 			w.close();
 		});
 	});

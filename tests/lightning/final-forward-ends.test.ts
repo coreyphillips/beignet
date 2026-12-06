@@ -18,6 +18,9 @@
  *   block runs whole; lifted, the next block settles A.
  * - N1 (pin, green at the base): no history read while an offer stands or
  *   a fulfil is undelivered (Step 1's R4).
+ * - N2 (pin, the diff review's NOTE-2): with the switch off, a settled
+ *   forward logs no asset_forward_row_failed (the settle's end returns
+ *   before any read).
  * - M1 (2, 6): ChannelManager.finalLedgerPreimage on real plain final
  *   ledgers, after the acks and four later settled adds.
  *
@@ -161,7 +164,7 @@ function ledgerReads(node: LightningNode): { n: number } {
 const P = Buffer.alloc(32, 234);
 const Q = Buffer.alloc(32, 77);
 
-describe("#2187 Before Step 6, the ends PR: Step 1's plain final arm reads the fulfil its ledger kept (sections 1 and 7 with v1.1, G1, E1 to E4, N1, M1)", function () {
+describe("#2187 Before Step 6, the ends PR: Step 1's plain final arm reads the fulfil its ledger kept (sections 1 and 7 with v1.1, G1, E1 to E4, N1, N2, M1)", function () {
 	this.timeout(150_000);
 	let w: IWorld | undefined;
 	afterEach(() => {
@@ -341,6 +344,19 @@ describe("#2187 Before Step 6, the ends PR: Step 1's plain final arm reads the f
 		await settle();
 		expect(w.A.getPayment(hash)?.status).to.equal(PaymentStatus.COMPLETED);
 		expect(w.links()).to.deep.equal([]);
+	});
+
+	it('N2 (pin). with the switch off, A pays C over F and C settles: A completes and B logs no asset_forward_row_failed', async () => {
+		w = await finalForwardWorld({ tag: 'ffe-n2' });
+		const p9: unknown[] = [];
+		w.B.on('log', (l: { action?: string }): void => {
+			if (l.action === 'asset_forward_row_failed') p9.push(l);
+		});
+		const hash = await holdToC(w);
+		expect(w.C.settleHeldHtlc(hash)).to.equal(true);
+		await settle();
+		expect(w.A.getPayment(hash)?.status).to.equal(PaymentStatus.COMPLETED);
+		expect(p9).to.deep.equal([]);
 	});
 
 	describe('M1: the manager reads a peer fulfil of our add from the ledger history', () => {
