@@ -520,7 +520,7 @@ Each step is a pull request into `feat/profile-payments`, with tests first. "Sur
 
 H1 and H2 test against a stand-in of the engine's hooks until Step 6, since the switch is internal and off until then (`src/lightning/channel/auxiliary-switch.ts`, "the package does not export it"). Their integration against a packed engine runs once Step 6 turns the switch on, before H3. No step turns payments on early.
 
-A cached journal reader landed as its own pull request after Step 3 and before Step 4 (#2193, "The journal's cost", above); the delivery walk's bound moves to a later performance pull request (Step 4b). The ends PR landed before Step 6: Step 1's plain final arm reads a fulfil from the ledger, and an outgoing end is written only for the forward's own hash. Step 6 ends a profile out whose add went to the chain: the ends PR leaves that end to the chain's read.
+A cached journal reader landed as its own pull request after Step 3 and before Step 4 (#2193, "The journal's cost", above); the delivery walk's bound moves to a later performance pull request (Step 4b). The ends PR landed before Step 6: Step 1's plain final arm reads a fulfil from the ledger, and an outgoing end is written only for the forward's own hash. Step 6 ends a profile out whose add went to the chain: the ends PR leaves that end to the chain's read. The verified-opening memo, one entry per channel and kind and at most 8 of each per store, landed as its own pull request before Step 6.
 
 The engine's total is 5,650 to 9,350 source lines. Corrections to the survey's split:
 - Step 3 grows by the outbox, the refusal phase, the never-offered close, the version rules and the two delivery streams, which the survey did not size.
@@ -580,6 +580,7 @@ Decided here:
 44. Step 5b1: a profile incoming leg's ask mark, incoming leg, worth and decision to fail live in its forward row; its fulfil is admitted only after the preimage commits, and its fail only once the outgoing leg reads failed, a stored preimage settling instead; its end comes from the node's own admission and the manager's read once the removal is irrevocable, with no new event or outcome stream; forwards from the profile toward the overlay are refused, and toward the profile until 5b2.
 45. Step 5b2: an asset forward between two channels of the profile resolves the other channel's alias (the incoming one's refused before the ask), passes the gate and 5a's profile add, and keeps both legs in one row, each end written over the row as stored; the block drop of a profile out fails a profile inbound at once; forwards with the overlay stay refused (Step 7).
 46. The ends PR: Step 1's plain final arm reads a fulfil from the ledger's history (the plain claims' read), never as a fail, and the owed pass commits its preimage before it settles; an outgoing leg's end is written for the forward's own hash only, by its channel's read, a stored preimage being no end of it; a profile out or a plain final out not ended fulfilled writes no history row.
+47. The opening memo keeps one verified opening per channel and kind, at most 8 of each per store, least recently used out. Every read still compares both cells' digests, the locator and the live index.
 
 **Open questions for the owner**
 
