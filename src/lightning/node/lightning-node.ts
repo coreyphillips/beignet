@@ -34919,38 +34919,42 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		o: { tell: boolean }
 	): void {
 		const rows = this.forwardRows();
-		if (!rows || row.ends?.incoming) return;
+		// #2187 Step 5b2 (section 4): written over the row as stored, never
+		// the close pass's copy, whose out an end in the same pass changed.
+		const kept = rows?.get(row.id);
+		if (!rows || !kept?.in || kept.in.ended || kept.ends?.incoming) return;
+		const inLeg = kept.in;
 		try {
 			rows.put({
-				...row,
-				in: { ...row.in, ended: outcome },
+				...kept,
+				in: { ...inLeg, ended: outcome },
 				ends: {
-					...row.ends,
+					...kept.ends,
 					incoming: {
-						paymentHash: Buffer.from(row.paymentHash),
-						incomingChannelId: Buffer.from(row.inChannelId),
-						incomingHtlcId: row.inHtlcId,
+						paymentHash: Buffer.from(kept.paymentHash),
+						incomingChannelId: Buffer.from(kept.inChannelId),
+						incomingHtlcId: kept.inHtlcId,
 						leg: 'incoming',
-						channelId: Buffer.from(row.inChannelId),
-						htlcId: row.inHtlcId,
+						channelId: Buffer.from(kept.inChannelId),
+						htlcId: kept.inHtlcId,
 						outcome,
 						onChain: false,
-						auxiliaryAmount: row.in.allocations.reduce(
+						auxiliaryAmount: inLeg.allocations.reduce(
 							(sum, a): bigint => sum + a.units,
 							0n
 						),
-						allocations: row.in.allocations.map(
+						allocations: inLeg.allocations.map(
 							(a): IAssetUpdateAmount => ({
 								assetId: a.assetId,
 								units: a.units
 							})
 						),
 						customRecords: new Map(),
-						...(row.ask && {
-							shortChannelId: Buffer.from(row.ask.shortChannelId)
+						...(kept.ask && {
+							shortChannelId: Buffer.from(kept.ask.shortChannelId)
 						}),
-						...(row.in.valueMsat !== undefined && {
-							valueMsat: row.in.valueMsat
+						...(inLeg.valueMsat !== undefined && {
+							valueMsat: inLeg.valueMsat
 						})
 					}
 				}
