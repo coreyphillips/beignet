@@ -403,6 +403,13 @@ interface IFinalOpeningRecord {
 	nonceKey: Buffer;
 }
 
+/**
+ * The verified openings each store keeps per kind, least recently used first
+ * out (#2187 Before Step 6, the memo PR, section 2), as the journals of
+ * `final-device-journal.ts`.
+ */
+const HELD_OPENINGS = 8;
+
 /** What a fully verified opening read depended on: both stored rows, the locator and the live key index. */
 interface IVerifiedOpeningKey {
 	record: string;
@@ -2315,19 +2322,21 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
-	// Each read still authenticates and decodes both rows, reads the live key index, checks the locator and returns fresh objects.
+	// Each read still decrypts and decodes both rows, reads the live key index, compares both cells' digests, the locator and the index with its channel's entry, and returns fresh objects.
 	// The same funded opening is consulted many times during one splice proof exchange, and a plain parent during one conversion.
-	// Each kind keeps its own last fully verified opening, so plain reads never evict the asset one.
-	private verifiedAssetOpening?: IVerifiedOpeningKey;
-	private verifiedPlainOpening?: IVerifiedOpeningKey;
+	// Each kind keeps one verified opening per channel, at most `HELD_OPENINGS`, least recently used out, so plain reads never evict an asset one (#2187 Before Step 6, the memo PR, sections 2 and 6).
+	private readonly verifiedOpenings = {
+		asset: new Map<string, IVerifiedOpeningKey>(),
+		plain: new Map<string, IVerifiedOpeningKey>()
+	};
 	/** The memo a read may reuse: an asset opening, or a generation 6 plain one with its session and signing record. */
 	private openingMemo(
 		nonces: IFinalOpeningNonces
-	): 'verifiedAssetOpening' | 'verifiedPlainOpening' | undefined {
+	): 'asset' | 'plain' | undefined {
 		if (!nonces.session || !nonces.signing) return undefined;
 		if (nonces.session.assetEvidence)
-			return this.assetSpliceWallet ? 'verifiedAssetOpening' : undefined;
-		return this.finalGeneration === 6 ? 'verifiedPlainOpening' : undefined;
+			return this.assetSpliceWallet ? 'asset' : undefined;
+		return this.finalGeneration === 6 ? 'plain' : undefined;
 	}
 	private readFinalOpening(
 		row: IFinalOpeningRow,
@@ -2354,8 +2363,14 @@ export class SqliteStorage implements IStorageBackend {
 					index
 			  }
 			: undefined;
-		if (memo && isDeepStrictEqual(proofKey, this[memo]))
+		const held = memo && this.verifiedOpenings[memo];
+		if (held && isDeepStrictEqual(proofKey, held.get(row.channel_id))) {
+			// A hit compares the whole key with this channel's entry, and makes
+			// the channel the most recently used of its kind (section 2).
+			held.delete(row.channel_id);
+			held.set(row.channel_id, proofKey!);
 			return { candidate, nonces, nonceKey };
+		}
 		const evidence = nonces.session?.assetEvidence;
 		if (evidence !== undefined) {
 			if (
@@ -2425,7 +2440,15 @@ export class SqliteStorage implements IStorageBackend {
 				Buffer.from(candidate.channelType, 'hex')
 			).hasFeature(Feature.SCID_ALIAS)
 		);
-		if (memo) this[memo] = proofKey;
+		if (held) {
+			// Kept only once every check passed, as the most recently used; a
+			// ninth entry evicts the least recently used, whose next read checks
+			// in full, as every read did before the memo (section 2).
+			held.delete(row.channel_id);
+			held.set(row.channel_id, proofKey!);
+			if (held.size > HELD_OPENINGS)
+				held.delete(held.keys().next().value as string);
+		}
 		return { candidate, nonces, nonceKey };
 	}
 
