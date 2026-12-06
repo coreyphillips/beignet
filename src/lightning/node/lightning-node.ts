@@ -35125,7 +35125,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		outChannelId: Buffer,
 		outHtlcId: bigint,
 		reason: Buffer,
-		preWrapped: boolean
+		preWrapped: boolean,
+		dropped: boolean
 	): boolean {
 		const secretKey = `${forward.inChannelId.toString('hex')}:${
 			forward.inHtlcId
@@ -35138,7 +35139,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (
 				!read ||
 				read.resolved === 'fulfill' ||
-				!this.isOutgoingLegTerminallyFailed(outKey, read.paymentHash)
+				(!this.isOutgoingLegTerminallyFailed(outKey, read.paymentHash) &&
+					// #2187 Step 5b2 (section 5): the block's drop of a profile
+					// out, its link's delete committed, reads failed too: no add of
+					// that id and hash was offered and no preimage is held.
+					!(
+						dropped &&
+						!this.forwardedHtlcs.has(outKey) &&
+						!this.preimages.has(read.paymentHash.toString('hex')) &&
+						this.channelManager.assetPaymentsOfferedEnd(
+							outChannelId,
+							outHtlcId,
+							read.paymentHash
+						)?.end === 'none'
+					))
 			)
 				return false;
 			const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
@@ -35569,6 +35583,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// next pass.
 			if (this.forwardedHtlcs.has(outKey)) return;
 			this.endProfileOut(outKey, forward, 'never-offered', { tell: !restore });
+			// A profile inbound reads this drop as its out failed (#2187 Step
+			// 5b2, section 5).
 			if (!restore)
 				this.failForwardUpstream(
 					outKey,
@@ -35576,6 +35592,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					outChannelId,
 					outHtlcId,
 					this.synthesizedForwardFailure(forward),
+					true,
 					true
 				);
 		} catch (err) {
@@ -38783,7 +38800,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		outChannelId: Buffer,
 		outHtlcId: bigint,
 		reason: Buffer,
-		preWrapped = false
+		preWrapped = false,
+		/** The block's drop of a profile out (#2187 Step 5b2, section 5). */
+		dropped = false
 	): boolean {
 		// #2187 Step 5a (section 7 with v1.1 MUST-1 and MUST-5): an outgoing
 		// leg on a channel of the profile is ended first, by the manager's
@@ -38848,7 +38867,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				outChannelId,
 				outHtlcId,
 				reason,
-				preWrapped
+				preWrapped,
+				dropped
 			);
 		}
 		// #2187 Step 1, section 4: an incoming HTLC on a plain final channel.
