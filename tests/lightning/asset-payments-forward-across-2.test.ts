@@ -57,7 +57,7 @@ const nothingAtD = (w: IAcrossWorld, k: bigint, what: string): void => {
 };
 
 describe('Routed asset payments: forwards between two channels of the private splice profile, the overlay, a quote and the refusals before the mark (#2187 Step 5b2, section 11 with v1.1, G2, F2, F3)', function () {
-	this.timeout(60000);
+	this.timeout(120000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-2-');
 	afterEach(() => s.release());

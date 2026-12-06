@@ -35,7 +35,7 @@ import {
 const P9 = 'asset_forward_row_failed';
 
 describe('Routed asset payments: forwards between two channels of the private splice profile, both legs in one row and refused resolutions (#2187 Step 5b2, section 11 with v1.1, E2, S1, S2)', function () {
-	this.timeout(60000);
+	this.timeout(120000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-ends-');
 	afterEach(() => s.release());

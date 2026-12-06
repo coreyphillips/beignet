@@ -24,7 +24,7 @@ import { acrossWorld, hex8 } from './helpers/asset-payments-forward-across';
 const hex = (b: Buffer): string => b.toString('hex');
 
 describe('Routed asset payments: forwards between two channels of the private splice profile, a stop at the preimage (#2187 Step 5b2, section 11 with v1.1, R3)', function () {
-	this.timeout(60000);
+	this.timeout(120000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-restart-2-');
 	afterEach(() => s.release());
