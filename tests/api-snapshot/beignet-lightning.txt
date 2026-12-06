@@ -1688,6 +1688,7 @@ method channel.ChannelManager.assetOpeningAnchor(id: string, txid?: string): { m
 method channel.ChannelManager.assetOpeningCollateral(id: Buffer): { funded: boolean; payoutSpent: boolean; } | undefined
 method channel.ChannelManager.assetPaymentsChannelInfo(channelId: Buffer): channel.IAuxiliaryChannelInfo | undefined
 method channel.ChannelManager.assetPaymentsOffered(channelId: Buffer): { htlcs: { id: bigint; paymentHash: Buffer; amountMsat: bigint; cltvExpiry: number; }[]; nextLocalHtlcId: bigint; } | undefined
+method channel.ChannelManager.assetPaymentsOfferedEnd(channelId: Buffer, htlcId: bigint, paymentHash?: Buffer): { end: 'offered' | 'fulfil-undelivered' | 'fulfilled' | 'failed' | 'closed' | 'none'; preimage?: Buffer; } | undefined
 method channel.ChannelManager.assetPaymentsReceivedHtlc(channelId: Buffer, htlcId: bigint): { amountMsat: bigint; paymentHash: Buffer; cltvExpiry: number; allocations: channel.IAssetUpdateAmount[]; onion?: Buffer; hostRecord?: Buffer; resolved?: 'fulfill' | 'fail'; } | undefined
 method channel.ChannelManager.assetPaymentsReceiving(channelId: Buffer): { now: boolean; later: boolean; maxHtlcs: number; } | undefined
 method channel.ChannelManager.attachToPeerManager(peerManager: transport.PeerManager): void
@@ -2504,17 +2505,22 @@ property channel.IAuxiliaryDualFunding.version: 1
 interface channel.IAuxiliaryForwardChannel
 property channel.IAuxiliaryForwardChannel.auxiliaryChannel: boolean
 property channel.IAuxiliaryForwardChannel.channelId: Buffer
+property channel.IAuxiliaryForwardChannel.kind?: 'profile'
 property channel.IAuxiliaryForwardChannel.peerPubkey: string
 interface channel.IAuxiliaryForwardIncoming
+property channel.IAuxiliaryForwardIncoming.allocations?: readonly channel.IAssetUpdateAmount[]
 property channel.IAuxiliaryForwardIncoming.auxiliaryAmount?: bigint
 property channel.IAuxiliaryForwardIncoming.auxiliaryChannel: boolean
 property channel.IAuxiliaryForwardIncoming.channelId: Buffer
 property channel.IAuxiliaryForwardIncoming.cltvExpiry: number
 property channel.IAuxiliaryForwardIncoming.customRecords: message.CustomRecords
+property channel.IAuxiliaryForwardIncoming.hostRecord?: Buffer
 property channel.IAuxiliaryForwardIncoming.htlcId: bigint
+property channel.IAuxiliaryForwardIncoming.kind?: 'profile'
 property channel.IAuxiliaryForwardIncoming.peerPubkey: string
 property channel.IAuxiliaryForwardIncoming.wireAmountMsat: bigint
 interface channel.IAuxiliaryForwardLegResolution
+property channel.IAuxiliaryForwardLegResolution.allocations?: readonly channel.IAssetUpdateAmount[]
 property channel.IAuxiliaryForwardLegResolution.auxiliaryAmount?: bigint
 property channel.IAuxiliaryForwardLegResolution.channelId?: Buffer
 property channel.IAuxiliaryForwardLegResolution.customRecords: message.CustomRecords
@@ -2538,7 +2544,7 @@ property channel.IAuxiliaryForwardRequest.shortChannelId: Buffer
 interface channel.IAuxiliaryForwardTerms
 property channel.IAuxiliaryForwardTerms.incomingValueMsat?: bigint
 property channel.IAuxiliaryForwardTerms.outgoingChannel?: { channelId: Buffer; peerPubkey: string; }
-property channel.IAuxiliaryForwardTerms.outgoingHtlc?: { customRecords: message.CustomRecords; wireAmountMsat: bigint; }
+property channel.IAuxiliaryForwardTerms.outgoingHtlc?: { customRecords: message.CustomRecords; wireAmountMsat: bigint; allocations?: readonly channel.IAssetUpdateAmount[]; hostRecord?: Buffer; }
 interface channel.IAuxiliaryFundingDescriptor
 property channel.IAuxiliaryFundingDescriptor.channelData: Buffer
 property channel.IAuxiliaryFundingDescriptor.fundingTaprootMerkleRoot: Buffer
@@ -7414,7 +7420,7 @@ property node.LightningNodeEvents.'htlc:failed': (data: { channelId: Buffer; htl
 property node.LightningNodeEvents.'htlc:forward': (inChannelId: Buffer, outChannelId: Buffer, amountMsat: bigint, paymentHash: Buffer) => void
 property node.LightningNodeEvents.'htlc:forward-failed': (data: { inChannelId: Buffer; outChannelId: Buffer; }) => void
 property node.LightningNodeEvents.'htlc:forward-refused': (data: { inChannelId: Buffer; outChannelId: Buffer; amountMsat: bigint; paymentHash: Buffer; reason: string; channelErrorCode?: channel.ChannelErrorCode; auxiliary?: true; }) => void
-property node.LightningNodeEvents.'htlc:forwarded': (data: { inChannelId: Buffer; outChannelId: Buffer; amountInMsat: bigint; amountOutMsat: bigint; feeMsat: bigint; auxiliary?: true; inAuxiliaryAmount?: bigint; inWireAmountMsat?: bigint; outAuxiliaryAmount?: bigint; outWireAmountMsat?: bigint; nextHopScid?: Buffer; }) => void
+property node.LightningNodeEvents.'htlc:forwarded': (data: { inChannelId: Buffer; outChannelId: Buffer; amountInMsat: bigint; amountOutMsat: bigint; feeMsat: bigint; auxiliary?: true; inAuxiliaryAmount?: bigint; inWireAmountMsat?: bigint; outAuxiliaryAmount?: bigint; outWireAmountMsat?: bigint; nextHopScid?: Buffer; inAllocations?: readonly { assetId: string; units: bigint; }[]; outAllocations?: readonly { assetId: string; units: bigint; }[]; }) => void
 property node.LightningNodeEvents.'htlc:fulfilled': (data: { channelId: Buffer; htlcId: bigint; }) => void
 property node.LightningNodeEvents.'htlc:held': (data: { paymentHash: Buffer; amountMsat: bigint; }) => void
 property node.LightningNodeEvents.'htlc:held-forward': (data: { holdId: Buffer; paymentHash: Buffer; amountMsat: bigint; cutoffHeight: number; }) => void
@@ -9174,11 +9180,13 @@ property storage.IForwardingEvent.amountOutMsat: bigint
 property storage.IForwardingEvent.auxiliary?: true
 property storage.IForwardingEvent.feeMsat: bigint
 property storage.IForwardingEvent.id: number
+property storage.IForwardingEvent.inAllocations?: readonly { assetId: string; units: bigint; }[]
 property storage.IForwardingEvent.inAuxiliaryAmount?: bigint
 property storage.IForwardingEvent.inChannelId: string
 property storage.IForwardingEvent.inScid?: string
 property storage.IForwardingEvent.inWireAmountMsat?: bigint
 property storage.IForwardingEvent.nextHopScid?: string
+property storage.IForwardingEvent.outAllocations?: readonly { assetId: string; units: bigint; }[]
 property storage.IForwardingEvent.outAuxiliaryAmount?: bigint
 property storage.IForwardingEvent.outChannelId: string
 property storage.IForwardingEvent.outScid?: string

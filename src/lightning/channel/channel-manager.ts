@@ -23,6 +23,7 @@ import {
 } from './asset-splice-update-outbox';
 import {
 	assetUpdateChannelView,
+	assetUpdateOfferedEnd,
 	assetUpdateOutbox,
 	assetUpdateReceivedHtlc
 } from '../storage/asset-update-outbox';
@@ -2846,6 +2847,41 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			],
 			nextLocalHtlcId: outbox.nextLocalHtlcId
 		};
+	}
+
+	/**
+	 * How this side's add `htlcId` of a channel of the private splice
+	 * profile ended (#2187 Step 5a, section 7 with v1.1 MUST-4 and
+	 * SHOULD-1), from one outbox read and one history read: 'offered',
+	 * 'fulfil-undelivered', 'fulfilled' with its preimage, 'failed', 'closed'
+	 * (never offered) or 'none' (no add of it with `paymentHash`). Undefined
+	 * off the profile, before any read. The node reads a forward's outgoing
+	 * leg by it, never by an absence.
+	 */
+	assetPaymentsOfferedEnd(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash?: Buffer
+	):
+		| {
+				end:
+					| 'offered'
+					| 'fulfil-undelivered'
+					| 'fulfilled'
+					| 'failed'
+					| 'closed'
+					| 'none';
+				preimage?: Buffer;
+		  }
+		| undefined {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return undefined;
+		return assetUpdateOfferedEnd(
+			this.config.finalOpening!.storage,
+			idHex,
+			htlcId,
+			paymentHash
+		);
 	}
 
 	/**

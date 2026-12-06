@@ -8,6 +8,7 @@ import type {
 	IAssetUpdateOutcome
 } from '../channel/asset-splice-update-outbox';
 import { HtlcDirection } from '../channel/types';
+import { sha256 } from '../crypto/provider';
 import {
 	assetSpliceUpdateHead,
 	assetUpdateHistory,
@@ -422,6 +423,120 @@ export function assetUpdateFulfilUndelivered(
 			p.delivery.kind === 'fulfilled' &&
 			p.delivery.htlcId === htlcId
 	);
+}
+
+/**
+ * How this side's add `htlcId` of a channel of the private splice profile
+ * ended, as the node reads a forward's outgoing leg (#2187 Step 5a, section
+ * 7 with v1.1 MUST-4 and SHOULD-1). The first that holds:
+ * - 'offered': the acknowledged state lists it, or a pending add is at it;
+ * - 'fulfil-undelivered': a peer's fulfil of it is owed the payment layer;
+ * - 'fulfilled' (with its preimage) or 'failed': the round that removed it
+ *   is in the history, at or below the acknowledged height;
+ * - 'closed': a never-offered close names it after its last add;
+ * - 'none': the outbox has no add of it (of this hash, when given).
+ * An add whose end the journal does not show yet reads 'offered', so a
+ * leg is never read failed or never offered on an absence.
+ */
+export interface IAssetUpdateOfferedEnd {
+	end:
+		| 'offered'
+		| 'fulfil-undelivered'
+		| 'fulfilled'
+		| 'failed'
+		| 'closed'
+		| 'none';
+	preimage?: Buffer;
+}
+export function assetUpdateOfferedEnd(
+	store: SqliteStorage,
+	id: string,
+	htlcId: bigint,
+	paymentHash?: Buffer
+): IAssetUpdateOfferedEnd {
+	const outbox = assetUpdateOutbox(store, id);
+	const history = assetUpdateHistory(store, id);
+	const hashHex = paymentHash?.toString('hex');
+	const ofHash = (hex: string): boolean =>
+		hashHex === undefined || hex === hashHex;
+	// SHOULD-1: an id is reused only after a close, so each answer is of
+	// the add of this hash.
+	if (
+		(outbox.head.committed?.htlcs ?? []).some(
+			(h): boolean =>
+				h.offeredBy === 'local' &&
+				BigInt(h.id) === htlcId &&
+				ofHash(h.paymentHash)
+		) ||
+		outbox.adds.some(
+			(e): boolean =>
+				e.change.htlc.id === htlcId &&
+				ofHash(e.change.htlc.paymentHash.toString('hex'))
+		)
+	)
+		return { end: 'offered' };
+	// MUST 1: a fulfil not yet delivered is never read as a fail.
+	if (
+		assetUpdateDeliveries(store, id, outbox, history).payments.some(
+			(p): boolean =>
+				p.kind === 'deliver' &&
+				p.delivery.kind === 'fulfilled' &&
+				p.delivery.htlcId === htlcId &&
+				ofHash(sha256(p.delivery.preimage).toString('hex'))
+		)
+	)
+		return { end: 'fulfil-undelivered' };
+	// MUST-4: the removal itself, read as outcomeOf reads one, so a fulfil
+	// whose preimage missed the node's disk still reads fulfilled.
+	const acknowledged = outbox.head.nextNumber - 1n;
+	const floor = (history.seedHeight ?? 0n) + 1n;
+	const lists = (h: bigint): boolean =>
+		(history.states.get(h)?.htlcs ?? []).some(
+			(x): boolean =>
+				x.offeredBy === 'local' &&
+				BigInt(x.id) === htlcId &&
+				ofHash(x.paymentHash)
+		);
+	if (htlcId < outbox.head.nextLocalId)
+		for (const height of [...history.states.keys()].sort((a, b): number =>
+			a < b ? -1 : a > b ? 1 : 0
+		)) {
+			if (height < floor || height > acknowledged) continue;
+			if (!lists(height - 1n) || lists(height)) continue;
+			const intent =
+				history.stages.get(height + '/intent') ??
+				history.stages.get(height + '/intent-v2');
+			if (!intent) continue;
+			const isInitiator = store.loadFinalOpening(id)!.isInitiator;
+			for (const c of readAssetUpdateIntent(
+				id,
+				isInitiator,
+				Buffer.from(intent, 'hex')
+			).changes) {
+				if (c.kind === 'add' || c.kind === 'fee') continue;
+				if (c.offeredBy !== 'local' || c.id !== htlcId) continue;
+				return c.kind === 'fulfill'
+					? { end: 'fulfilled', preimage: Buffer.from(c.preimage) }
+					: { end: 'failed' };
+			}
+		}
+	let last: number | undefined;
+	for (const e of outbox.entries)
+		if (
+			e.change.kind === 'add' &&
+			e.change.htlc.id === htlcId &&
+			ofHash(e.change.htlc.paymentHash.toString('hex'))
+		)
+			last = e.seq;
+	if (last === undefined) return { end: 'none' };
+	const after = last;
+	if (
+		outbox.closes.some(
+			(c): boolean => c.seq > after && c.ids.includes(String(htlcId))
+		)
+	)
+		return { end: 'closed' };
+	return { end: 'offered' };
 }
 
 /** A peer's HTLC of the latest acknowledged state, with its add's onion and host record (#2187 Step 3b, section 1). */

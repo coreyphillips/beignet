@@ -524,7 +524,43 @@ type ForwardingAuxiliaryFields = Pick<
 	| 'outAuxiliaryAmount'
 	| 'outWireAmountMsat'
 	| 'nextHopScid'
+	| 'inAllocations'
+	| 'outAllocations'
 >;
+
+/** #2187 Step 5a: a leg's allocations with their units as decimal strings. */
+function allocationsToJson(
+	allocations: IForwardingEvent['outAllocations']
+): { assetId: string; units: string }[] | undefined {
+	return allocations?.map((a): { assetId: string; units: string } => ({
+		assetId: a.assetId,
+		units: a.units.toString()
+	}));
+}
+
+/**
+ * #2187 Step 5a (section 9): a leg's allocations read back, only as an
+ * array of a 64-hex asset id and a decimal units string each; anything
+ * else is left out, so the row always reads.
+ */
+function allocationsFromJson(
+	value: unknown
+): { assetId: string; units: bigint }[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const read: { assetId: string; units: bigint }[] = [];
+	for (const a of value as unknown[]) {
+		const { assetId, units } = (a ?? {}) as Record<string, unknown>;
+		if (
+			typeof assetId !== 'string' ||
+			!/^[0-9a-f]{64}$/.test(assetId) ||
+			typeof units !== 'string' ||
+			!/^(?:0|[1-9][0-9]*)$/.test(units)
+		)
+			return undefined;
+		read.push({ assetId, units: BigInt(units) });
+	}
+	return read;
+}
 
 /**
  * Issue #2098, step 7: what marks a forward with an asset leg, as the
@@ -540,7 +576,9 @@ function forwardingAuxiliaryToJson(
 		inWireAmountMsat: event.inWireAmountMsat?.toString(),
 		outAuxiliaryAmount: event.outAuxiliaryAmount?.toString(),
 		outWireAmountMsat: event.outWireAmountMsat?.toString(),
-		nextHopScid: event.nextHopScid
+		nextHopScid: event.nextHopScid,
+		inAllocations: allocationsToJson(event.inAllocations),
+		outAllocations: allocationsToJson(event.outAllocations)
 	});
 }
 
@@ -564,6 +602,10 @@ function forwardingAuxiliaryFromJson(
 	if (typeof stored.nextHopScid === 'string') {
 		fields.nextHopScid = stored.nextHopScid;
 	}
+	const inAllocations = allocationsFromJson(stored.inAllocations);
+	if (inAllocations) fields.inAllocations = inAllocations;
+	const outAllocations = allocationsFromJson(stored.outAllocations);
+	if (outAllocations) fields.outAllocations = outAllocations;
 	return fields;
 }
 

@@ -148,6 +148,17 @@ const FORWARDING_EVENT_AUXILIARY_AMOUNTS = [
 	'outWireAmountMsat'
 ] as const;
 
+/**
+ * #2187 Step 5a (section 9): a leg's allocations of the private splice
+ * profile, their units as decimal strings, since the frame's JSON cannot
+ * carry a bigint inside an array. A decoder that does not know them spreads
+ * them as they are, and its storage ignores them.
+ */
+const FORWARDING_EVENT_ALLOCATIONS = [
+	'inAllocations',
+	'outAllocations'
+] as const;
+
 function encodeForwardingEvent(
 	event: Omit<IForwardingEvent, 'id'>
 ): IEncodedForwardingEvent {
@@ -160,6 +171,14 @@ function encodeForwardingEvent(
 	for (const key of FORWARDING_EVENT_AUXILIARY_AMOUNTS) {
 		const value = event[key];
 		if (value !== undefined) encoded[key] = value.toString();
+	}
+	for (const key of FORWARDING_EVENT_ALLOCATIONS) {
+		const value = event[key];
+		if (value !== undefined)
+			encoded[key] = value.map((a): { assetId: string; units: string } => ({
+				assetId: a.assetId,
+				units: a.units.toString()
+			}));
 	}
 	return encoded as unknown as IEncodedForwardingEvent;
 }
@@ -176,6 +195,19 @@ function decodeForwardingEvent(
 	for (const key of FORWARDING_EVENT_AUXILIARY_AMOUNTS) {
 		const value = (encoded as unknown as Record<string, unknown>)[key];
 		if (typeof value === 'string') decoded[key] = BigInt(value);
+	}
+	for (const key of FORWARDING_EVENT_ALLOCATIONS) {
+		const value = (encoded as unknown as Record<string, unknown>)[key];
+		if (Array.isArray(value))
+			decoded[key] = value.map(
+				(a: {
+					assetId: string;
+					units: string;
+				}): {
+					assetId: string;
+					units: bigint;
+				} => ({ assetId: a.assetId, units: BigInt(a.units) })
+			);
 	}
 	return decoded as unknown as Omit<IForwardingEvent, 'id'>;
 }
