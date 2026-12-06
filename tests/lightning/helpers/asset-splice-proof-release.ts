@@ -80,15 +80,23 @@ type AlternateContext = {
 	parentRemote: Transaction;
 	candidateRemote: Transaction;
 };
+/** A device of the fixture: a party, its seed and mnemonic, and its store. */
+export type AssetSpliceDevice = ReturnType<typeof device>;
 export function setupAssetSpliceProofs(
 	dir: string,
 	updateLimits?: import('../../../src/lightning/storage/final-channel-updates').IFinalUpdateLimits,
-	generation: AssetSpliceGeneration = 4
+	generation: AssetSpliceGeneration = 4,
+	/**
+	 * #2187 Step 5b2, opt-in: the left device and its channel key index, so
+	 * that a store already holding an opening takes a second one.
+	 */
+	left?: { device: AssetSpliceDevice; keyIndex: number }
 ) {
 	const devices = [
-		device(dir, 'left', generation),
+		left?.device ?? device(dir, 'left', generation),
 		device(dir, 'right', generation)
 	];
+	const keyIndex = (i: number): number => (i === 0 ? left?.keyIndex ?? 1 : 1);
 	const parties = devices.map((d) => d.party);
 	const oldKeys = parties.map((p) => p.keys);
 	const newKeys = parties.map((p) => deriveChannelKeys(p.root, 1, 2));
@@ -125,12 +133,12 @@ export function setupAssetSpliceProofs(
 		proofs
 	});
 	for (const [i, d] of devices.entries()) {
-		d.store.allocateFinalChannelKeyIndex(1);
+		d.store.allocateFinalChannelKeyIndex(keyIndex(i));
 		d.store.rememberAssetOpeningSession(
 			openingViews[i].candidate,
 			parties[1 - i].binding.nodeId,
 			openingViews[i].terms,
-			1,
+			keyIndex(i),
 			getPublicKey(
 				generateFromSeed(parties[1 - i].keys.perCommitmentSeed, MAX_INDEX - 1n)
 			).toString('hex'),
@@ -169,7 +177,7 @@ export function setupAssetSpliceProofs(
 				id,
 				openingViews[i].terms,
 				parties[i].root,
-				1
+				keyIndex(i)
 			)
 		);
 		for (const [i, { store }] of devices.entries())
@@ -177,7 +185,7 @@ export function setupAssetSpliceProofs(
 				id,
 				openingViews[i].terms,
 				parties[i].root,
-				1,
+				keyIndex(i),
 				shares[1 - i]
 			);
 		for (const [i, { store }] of devices.entries()) {

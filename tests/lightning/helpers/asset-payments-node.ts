@@ -28,7 +28,11 @@ import {
 	encodeOnionPacket
 } from '../../../src/lightning/onion/construct';
 import * as admissionModule from '../../../src/lightning/channel/asset-splice-update-outbox';
-import { assetTypePair, type Scratch } from './channel-type-pairs';
+import {
+	assetTypePair,
+	type IAssetTypePair,
+	type Scratch
+} from './channel-type-pairs';
 import {
 	PAIR_HEIGHT,
 	conversionPair,
@@ -632,6 +636,16 @@ export interface IProfileNodePairOptions {
 	 * restore reads is in place first.
 	 */
 	beforeRestore?: (node: LightningNode, side: 0 | 1) => void;
+	/**
+	 * #2187 Step 5b2, opt-in: called with the type pair right after it is
+	 * made, before any node is built (a second opening in a store).
+	 */
+	afterTypePair?: (tp: IAssetTypePair) => void;
+	/**
+	 * #2187 Step 5b2, opt-in: called at the end of each build of a side,
+	 * after its peerManager is set and its funding observed.
+	 */
+	onBuild?: (side: 0 | 1, node: LightningNode, manager: ChannelManager) => void;
 }
 /** How a side comes back (v1.1 SHOULD-6). */
 export interface IComeBackOptions {
@@ -669,6 +683,11 @@ export interface IProfileNodePair {
 	tip(): number;
 	/** A block on both sides, with their block work. */
 	block(): Promise<void>;
+	/**
+	 * #2187 Step 5b2, opt-in: the pair's tip moves to `height`, and each
+	 * node takes it once with its block work, then the pair settles.
+	 */
+	jump(height: number): Promise<void>;
 	settle(): Promise<void>;
 	/** Give side `i`'s node the pair's tip with its block work, and assert it. */
 	align(i: 0 | 1): void;
@@ -693,6 +712,7 @@ export async function profileNodePair(
 ): Promise<IProfileNodePair> {
 	const gen = options.generation;
 	const tp = await assetTypePair(s, 0, gen);
+	options.afterTypePair?.(tp);
 	const p = await conversionPair(s, 'asset', {
 		generations: [gen, gen],
 		payments: true,
@@ -819,6 +839,7 @@ export async function profileNodePair(
 		m.observeAssetOpeningAnchor(p.id, true, undefined, PAIR_HEIGHT - 10);
 		m.observeFinalFunding(p.id, p.fundingTxid, PAIR_HEIGHT - 10, false);
 		m.handleFundingConfirmed(p.channelId, p.fundingTxid);
+		options.onBuild?.(i, n.node, m);
 	};
 	for (const i of [0, 1] as const) {
 		const old = p.managers[i];
@@ -865,6 +886,11 @@ export async function profileNodePair(
 		tip: (): number => height,
 		async block(): Promise<void> {
 			height++;
+			for (const i of [0, 1] as const) built[i]!.n.node.handleNewBlock(height);
+			await settleLong(p);
+		},
+		async jump(to: number): Promise<void> {
+			height = to;
 			for (const i of [0, 1] as const) built[i]!.n.node.handleNewBlock(height);
 			await settleLong(p);
 		},
