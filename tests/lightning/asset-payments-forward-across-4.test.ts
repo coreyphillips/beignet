@@ -41,7 +41,7 @@ const NEVER_OFFERED = 'the outgoing HTLC was never offered';
 const hex = (b: Buffer): string => b.toString('hex');
 
 describe('Routed asset payments: forwards between two channels of the private splice profile, a stored preimage, the block drop and an unacked delivery (#2187 Step 5b2, section 11 with v1.1, S3, D1, R1)', function () {
-	this.timeout(120000);
+	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-4-');
 	afterEach(() => s.release());

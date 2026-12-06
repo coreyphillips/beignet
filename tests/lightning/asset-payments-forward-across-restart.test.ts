@@ -40,7 +40,7 @@ const storedLinks = (w: IAcrossWorld): string[] =>
 	w.B.store.loadAllForwardedHtlcs().map((l) => l.outKey.split(':')[1]);
 
 describe('Routed asset payments: forwards between two channels of the private splice profile, restarts (#2187 Step 5b2, section 11 with v1.1, R1, R2)', function () {
-	this.timeout(120000);
+	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-restart-');
 	afterEach(() => s.release());

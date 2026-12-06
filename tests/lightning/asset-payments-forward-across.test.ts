@@ -55,7 +55,7 @@ const kept = (h: IForwardingEvent): unknown => {
 };
 
 describe('Routed asset payments: forwards between two channels of the private splice profile (#2187 Step 5b2, section 11 with v1.1, G1, F1)', function () {
-	this.timeout(120000);
+	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-');
 	afterEach(() => s.release());
