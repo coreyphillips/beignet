@@ -142,16 +142,33 @@ describe('Routed asset payments: restarts and store faults with a forward out ov
 				endText(offeredEndOf(w.B.manager, w.p.channelId, k, inv.paymentHash))
 			).to.equal(`fulfilled ${hex8(preimage)}`);
 			delete node.commitMutations;
-			await w.restart({ block: false });
-			expect(internals(w.B.node).preimages.has(hex(inv.paymentHash))).to.equal(
-				false
-			);
+			// At the restore the node holds no preimage of the hash, and the
+			// leg does not read failed; the test chain's header, held until
+			// then, runs the owed pass, which reads the round's fulfil.
+			let atBuilt = '';
+			await w.restart({
+				block: false,
+				onBuilt: (built): void => {
+					const n = internals(built) as unknown as Record<
+						string,
+						(...a: unknown[]) => unknown
+					>;
+					atBuilt = [
+						internals(built).preimages.has(hex(inv.paymentHash)),
+						n.isOutgoingLegTerminallyFailed(
+							`${w.p.id}:offered-${k}`,
+							inv.paymentHash
+						)
+					].join(' ');
+				}
+			});
+			expect(atBuilt).to.equal('false false');
+			// The preimage is committed by the owed pass; F waits for its channel.
 			expect(
-				nodeB(w).isOutgoingLegTerminallyFailed(
-					`${w.p.id}:offered-${k}`,
-					inv.paymentHash
-				)
-			).to.equal(false);
+				w.B.store.loadPreimage(hex(inv.paymentHash))?.equals(preimage)
+			).to.equal(true);
+			expect(w.lane.fulfilled).to.deep.equal([]);
+			expect(w.lane.failed).to.deep.equal([]);
 			w.lane.state = ChannelState.NORMAL;
 			await w.block();
 			expect(w.lane.fulfilled).to.deep.equal([`0 ${hex8(preimage)}`]);

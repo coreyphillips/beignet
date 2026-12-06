@@ -97,31 +97,38 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 				w.B.manager as unknown as { assetUpdates: Record<string, unknown> }
 			).assetUpdates;
 			const held = t.held;
-			const cases: [string, () => void, string][] = [
+			// The hold begins while the host is asked: the pre-checks of a
+			// named channel come before the ask and refuse a hold already
+			// standing (P5), so it reaches the add only then.
+			const cases: [string, () => void, string, Buffer][] = [
 				[
 					'a carrier of 300 sat',
 					(): void => {
 						w.answer.terms = (r): unknown =>
 							w.terms(r, { wireAmountMsat: 300_000n });
 					},
-					PARAMETERS
+					PARAMETERS,
+					QUOTE
 				],
 				[
-					"a conversion's hold",
+					"a conversion's hold, begun while the host is asked",
 					(): void => {
-						w.answer.terms = (r): unknown => w.terms(r);
-						t.held = (): boolean => true;
+						w.answer.terms = (r): unknown => {
+							t.held = (): boolean => true;
+							return w.terms(r);
+						};
 					},
-					HELD
+					HELD,
+					w.alias()
 				]
 			];
-			for (const [i, [label, arrange, text]] of cases.entries()) {
+			for (const [i, [label, arrange, text, scid]] of cases.entries()) {
 				arrange();
 				const writes = writesOf(w);
 				const appended = outboxCount(w);
 				const n0 = w.logs.length;
 				const told = w.ends.length;
-				w.lane.add({ scid: QUOTE, hash: hashOf(i + 1) });
+				w.lane.add({ scid, hash: hashOf(i + 1) });
 				await w.settle();
 				const refused = w.logs
 					.slice(n0)
@@ -377,11 +384,15 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 			await w.settle();
 			expect(w.lane.fulfilled).to.deep.equal([]);
 			expect(w.links()).to.deep.equal(['offered-0 <- F:0']);
-			// Back without the payments pair: C's init loses 465.
+			// Back without the payments pair: C's init loses 465, as B reads it,
+			// and C, which no longer sets it, takes no pair either (each side's
+			// pair is read from the other side's init in this world).
 			w.cut();
-			const lacking = FeatureFlags.fromBuffer(w.p.inits[w.C.side].toBuffer());
-			lacking.clearBit(PAYMENTS_BIT);
-			w.p.inits[w.C.side] = lacking;
+			for (const side of [w.C.side, w.B.side]) {
+				const lacking = FeatureFlags.fromBuffer(w.p.inits[side].toBuffer());
+				lacking.clearBit(PAYMENTS_BIT);
+				w.p.inits[side] = lacking;
+			}
 			await w.reconnect();
 			holding = false;
 			await w.block();

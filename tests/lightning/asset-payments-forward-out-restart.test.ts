@@ -182,8 +182,12 @@ describe('Routed asset payments: stops with a forward out over a channel of the 
 				secret: inv.paymentSecret
 			});
 			expect(outboxCount(w)).to.equal(appended + 1);
-			await w.crash();
+			// The restart keeps the link and the outbox add; the round goes
+			// once the peer is back.
+			await w.crash({ connect: false });
 			expect(w.links()).to.deep.equal([`offered-${k} <- F:0`]);
+			expect(w.lane.fulfilled).to.deep.equal([]);
+			await w.reconnect();
 			await w.settle();
 			await w.settle();
 			expect(outboxCount(w)).to.equal(appended + 1);
@@ -218,18 +222,17 @@ describe('Routed asset payments: stops with a forward out over a channel of the 
 			).to.equal('fulfil-undelivered');
 			expect(w.lane.fulfilled).to.deep.equal([]);
 			expect(w.lane.failed).to.deep.equal([]);
-			let atBuilt = '';
-			await w.crash({
-				connect: false,
-				onBuilt: (built: LightningNode): void => {
-					atBuilt = [
-						internals(built).preimages.has(hex(inv.paymentHash)),
-						w.lane.fulfilled.length,
-						w.lane.failed.length
-					].join(' ');
-				}
-			});
-			expect(atBuilt).to.equal('true 1 0');
+			// The start pass's deliveries run once the node is built, before any
+			// peer connects (a block of the test chain's header is held off).
+			await w.crash({ connect: false, block: false });
+			await w.settle();
+			expect(
+				[
+					internals(w.B.node).preimages.has(hex(inv.paymentHash)),
+					w.lane.fulfilled.length,
+					w.lane.failed.length
+				].join(' ')
+			).to.equal('true 1 0');
 			await w.reconnect();
 			await w.block();
 			expect(w.lane.fulfilled.length).to.equal(1);
