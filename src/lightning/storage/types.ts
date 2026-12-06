@@ -789,6 +789,16 @@ export interface IForwardingEvent {
 	 * channel id its host claimed for it. A forward with an asset leg only.
 	 */
 	nextHopScid?: string;
+	/**
+	 * #2187 Step 5a: the units the incoming HTLC carried by issuance, present
+	 * only for an incoming leg of the private splice profile.
+	 */
+	inAllocations?: readonly { assetId: string; units: bigint }[];
+	/**
+	 * #2187 Step 5a: the units the outgoing HTLC carried by issuance, present
+	 * only for an outgoing leg of the private splice profile.
+	 */
+	outAllocations?: readonly { assetId: string; units: bigint }[];
 }
 
 export interface IForwardingEventFilter {
