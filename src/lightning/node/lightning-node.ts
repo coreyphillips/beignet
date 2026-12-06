@@ -39001,7 +39001,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// amounts are what each leg was worth as the node kept them with the
 		// outgoing add (IHtlcEntry.forwardTerms), never a carrier, so a
 		// forward whose terms were not kept writes none either.
-		const inAsset = inState?.auxiliaryState !== undefined || !!profileIn;
+		// A profile inbound is an asset leg with its row gone or unread too
+		// (#2187 Step 5b1, section 7): its entry carries units, which a plain
+		// final one never does, so it writes no row at its carrier.
+		const inAsset =
+			inState?.auxiliaryState !== undefined ||
+			!!profileIn ||
+			(!inState && inHtlc.auxiliaryAmount !== undefined);
 		const outAsset = outState?.auxiliaryState !== undefined || !!profileOut;
 		// A plain final out keeps no terms (its add refuses them): a profile
 		// inbound's row keeps them (Step 5b1, section 7).
