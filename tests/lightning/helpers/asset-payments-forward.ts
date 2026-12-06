@@ -914,6 +914,14 @@ export interface IOutLane {
 	trace?: string[];
 	/** D's shared secret of each of C's onions, by payment hash hex (cAdd). */
 	secrets: Map<string, Buffer>;
+	/**
+	 * #2187 Before Step 6, the ends PR: the preimage of each of D's fulfils,
+	 * by payment hash hex, as G's ledger history keeps it (`fulfil` records
+	 * it before its emit); B's manager reads it for G.
+	 */
+	ledger: Map<string, Buffer>;
+	/** While true, B's history read of G throws. */
+	ledgerThrows: boolean;
 	/** D fulfils `id`: B's manager records the preimage, then emits htlc:fulfilled. */
 	fulfil(id: bigint, preimage: Buffer): void;
 	/** D fails `id` under D's key (default PAYEE_FAILURE): the offer removed, then htlc:failed. */
@@ -968,6 +976,8 @@ function newOutLane(): IOutLane {
 		offered: new Map(),
 		state: ChannelState.NORMAL,
 		secrets: new Map(),
+		ledger: new Map(),
+		ledgerThrows: false,
 		fulfil: (): void => missing('outLane (profileForwardWorld outLane)'),
 		fail: (): void => missing('outLane (profileForwardWorld outLane)'),
 		refuse: (): void => missing('outLane (profileForwardWorld outLane)'),
@@ -1005,7 +1015,15 @@ function installOutLane(node: LightningNode, lane: IOutLane): void {
 		undelivered: cm.finalFulfilUndelivered.bind(cm) as (
 			id: string,
 			htlcId: bigint
-		) => boolean
+		) => boolean,
+		// The manager's own history read, when the build has one.
+		ledger:
+			typeof cm.finalLedgerPreimage === 'function'
+				? (cm.finalLedgerPreimage.bind(cm) as (
+						id: string,
+						hash: Buffer
+				  ) => Buffer | undefined)
+				: undefined
 	};
 	const isG = (id: Buffer | string): boolean =>
 		typeof id === 'string'
@@ -1080,6 +1098,11 @@ function installOutLane(node: LightningNode, lane: IOutLane): void {
 		},
 		finalFulfilUndelivered: (id: string, htlcId: bigint): boolean =>
 			isG(id) ? false : orig.undelivered(id, htlcId),
+		finalLedgerPreimage: (id: string, hash: Buffer): Buffer | undefined => {
+			if (!isG(id)) return orig.ledger?.(id, hash);
+			if (lane.ledgerThrows) throw new Error('outLane: ledger unreadable');
+			return lane.ledger.get(hash.toString('hex'));
+		},
 		addHtlc: (
 			id: Buffer,
 			amountMsat: bigint,
@@ -1133,6 +1156,7 @@ function installOutLane(node: LightningNode, lane: IOutLane): void {
 	};
 	Object.assign(cm, stubs);
 	lane.fulfil = (id: bigint, preimage: Buffer): void => {
+		lane.ledger.set(sha256(preimage).toString('hex'), preimage);
 		lane.offered.delete(id);
 		cm.recordPreimage(sha256(preimage), preimage);
 		cm.emit('htlc:fulfilled', Buffer.from(lane.id), id, preimage, true);

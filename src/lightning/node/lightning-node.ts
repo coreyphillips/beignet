@@ -35292,6 +35292,60 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * #2187 Before Step 6, the ends PR (section 2 with v1.1 MUST-2): at a
+	 * settle, the outgoing leg's end, written only for the forward's own
+	 * hash, by its channel's read: another hash's preimage (one learned on
+	 * the chain) or a stored preimage of the hash is no end of the leg. A
+	 * profile out ends as the manager reads it, and one still offered is
+	 * left to the close pass. A profile inbound's plain final out ends failed
+	 * when it reads failed, else fulfilled. A read or write that throws is
+	 * logged (P9) and ends nothing; never throws.
+	 */
+	private endOutSettled(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		hash: Buffer
+	): void {
+		const rows = this.forwardRows();
+		if (!rows) return;
+		const id = assetForwardRowId(forward.inChannelId, forward.inHtlcId);
+		try {
+			const row = rows.get(id);
+			if (!row?.paymentHash.equals(hash)) return;
+			const [outHex, part] = outKey.split(':');
+			const out = rows.ofLink(outKey, forward)?.out;
+			if (out) {
+				if (out.ended) return;
+				const end = this.channelManager.assetPaymentsOfferedEnd(
+					out.channelId,
+					out.htlcId,
+					row.paymentHash
+				)?.end;
+				const ended: AssetForwardEnded | undefined =
+					end === 'fulfilled' || end === 'fulfil-undelivered'
+						? 'fulfilled'
+						: end === 'failed'
+						? 'failed'
+						: end === 'closed' || end === 'none'
+						? 'never-offered'
+						: undefined;
+				if (ended) this.endProfileOut(outKey, forward, ended, { tell: true });
+			} else if (row.in && !row.in.outEnded && this.finalStatusOf(outHex)) {
+				// Uncontained: a read that throws ends nothing (P9 below).
+				const failed = this.finalOutFailed(
+					outHex,
+					BigInt(part.slice('offered-'.length)),
+					row.paymentHash,
+					false
+				);
+				this.endFinalOut(outKey, forward, failed ? 'failed' : 'fulfilled');
+			}
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+		}
+	}
+
+	/**
 	 * #2187 Step 5a (section 2 with v1.1 MUST-1): whether a row has nothing
 	 * left to keep. A row with an ask mark or one the host took stays while
 	 * its inbound is held: the mark is what tells a dispatch after a stop
@@ -35462,11 +35516,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * #2187 Step 5a (section 2 with v1.1 MUST-1 and MUST-3): at restore and at
 	 * each block, a row whose outgoing leg has no end and no link is ended by
-	 * the manager's read: 'offered' and 'fulfil-undelivered' keep it; a
-	 * stored preimage or 'fulfilled' gives 'fulfilled', 'failed' 'failed',
-	 * 'closed' and 'none' never offered. Then every row that has nothing
-	 * left to keep retires. Ends recorded at restore are told at a block
-	 * (v1.1 MUST-2). Each row is contained (P9); never throws.
+	 * the manager's read alone (#2187 Before Step 6, the ends PR, section
+	 * 2): 'offered' and 'fulfil-undelivered' keep it; 'fulfilled' gives
+	 * 'fulfilled', 'failed' 'failed', 'closed' and 'none' never offered.
+	 * Then every row that has nothing left to keep retires. Ends recorded at
+	 * restore are told at a block (v1.1 MUST-2). Each row is contained (P9);
+	 * never throws.
 	 */
 	private closeAssetForwardRows(restore: boolean): void {
 		const rows = this.forwardRows();
@@ -35488,13 +35543,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						out.htlcId,
 						row.paymentHash
 					)?.end;
+					// A stored preimage of the hash is no end of this leg (#2187
+					// Before Step 6, the ends PR, section 2).
 					const ended: AssetForwardEnded | undefined =
 						read === undefined ||
 						read === 'offered' ||
 						read === 'fulfil-undelivered'
 							? undefined
-							: read === 'fulfilled' ||
-							  this.preimages.has(row.paymentHash.toString('hex'))
+							: read === 'fulfilled'
 							? 'fulfilled'
 							: read === 'failed'
 							? 'failed'
@@ -35648,16 +35704,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	/**
 	 * #2187 Step 5a (section 7 with v1.1 MUST-4): the preimage of a forward's
-	 * outgoing leg on a channel of the profile whose round shows the peer's
-	 * fulfil, once it is committed (payment_preimage, safety critical), for a
-	 * preimage that missed the disk. Undefined otherwise, and when the read
-	 * throws or the commit does not hold.
+	 * outgoing leg whose channel shows the peer's fulfil, once it is
+	 * committed (payment_preimage, safety critical), for a preimage that
+	 * missed the disk: on a channel of the profile, from its round; on a
+	 * plain final channel, from its ledger's history (#2187 Before Step 6,
+	 * the ends PR, section 1), only once the offer has left the ledger and
+	 * no fulfil waits for its delivery. Those gates keep the history read off
+	 * every link in flight at each block, and leave a locked fulfil to its
+	 * delivery. Undefined otherwise, and when a read throws or the commit
+	 * does not hold.
 	 */
-	private profileFulfilPreimage(
-		outKey: string,
-		hash: Buffer
-	): Buffer | undefined {
-		if (!this.profilePaymentsOn()) return undefined;
+	private fulfilPreimageOf(outKey: string, hash: Buffer): Buffer | undefined {
 		const [outHex, part] = outKey.split(':');
 		const outChannelId = Buffer.from(outHex, 'hex');
 		if (
@@ -35665,14 +35722,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.channelManager.getChannel(outChannelId)
 		)
 			return undefined;
+		const outHtlcId = BigInt(part.slice('offered-'.length));
 		let preimage: Buffer | undefined;
 		try {
-			const read = this.channelManager.assetPaymentsOfferedEnd(
-				outChannelId,
-				BigInt(part.slice('offered-'.length)),
-				hash
-			);
-			preimage = read?.end === 'fulfilled' ? read.preimage : undefined;
+			// Off the profile the read answers undefined before any read.
+			const read = this.profilePaymentsOn()
+				? this.channelManager.assetPaymentsOfferedEnd(
+						outChannelId,
+						outHtlcId,
+						hash
+				  )
+				: undefined;
+			if (read) preimage = read.end === 'fulfilled' ? read.preimage : undefined;
+			else if (
+				this.finalStatusOf(outHex) &&
+				!this.channelManager.finalOfferedHtlc(outHex, outHtlcId, hash) &&
+				!this.channelManager.finalFulfilUndelivered(outHex, outHtlcId)
+			)
+				preimage = this.channelManager.finalLedgerPreimage(outHex, hash);
 		} catch {
 			return undefined;
 		}
@@ -38427,11 +38494,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		preimage: Buffer,
 		preimageHash: Buffer
 	): boolean {
-		// #2187 Step 5a (section 7 with v1.1 MUST-1 and MUST-5): an outgoing
-		// leg on a channel of the profile is ended fulfilled first, best effort;
-		// so is a profile inbound's plain final out (Step 5b1, section 4).
-		this.endProfileOut(outKey, forward, 'fulfilled', { tell: true });
-		this.endFinalOut(outKey, forward, 'fulfilled');
+		// #2187 Before Step 6, the ends PR (section 2): the outgoing leg's
+		// end first, for the forward's own hash only, by its channel's read,
+		// best effort.
+		this.endOutSettled(outKey, forward, preimageHash);
 		// Issue #2098: an incoming leg that came in on an asset channel has its
 		// decision to settle written first (again, when handleHtlcFulfilled
 		// wrote it: the same decision stands). Its monitor takes the preimage
@@ -38578,10 +38644,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (!entry || entry.state !== HtlcState.COMMITTED) continue;
 			// #2187 Step 5a (section 7 with v1.1 MUST-4): a fulfil on a channel
 			// of the profile whose preimage missed the disk is read from its
-			// round, committed, then settled.
+			// round, committed, then settled; one on a plain final channel
+			// from its ledger's history (#2187 Before Step 6, the ends PR,
+			// section 1), so it is never read as a fail.
 			const preimage =
 				this.preimages.get(entry.paymentHash.toString('hex')) ??
-				this.profileFulfilPreimage(outKey, entry.paymentHash);
+				this.fulfilPreimageOf(outKey, entry.paymentHash);
 			if (preimage) {
 				// A forward the witness barrier holds is released only by the
 				// service; one it has not recorded yet (a crash before step
@@ -39071,6 +39139,40 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					amountToForwardMsat: inRow.ask.amountToForwardMsat,
 					incomingValueMsat: profileIn?.valueMsat
 			  };
+		// #2187 Before Step 6, the ends PR (section 2 with v1.1 MUST-1): no
+		// row unless the outgoing leg ended fulfilled, as the overlay's asset
+		// rule. An end not written (a read that answered offered or threw, a
+		// row write that threw) is read again; a read that throws counts as
+		// not fulfilled, as the callers call this outside any try.
+		if (profileOut && profileOut.ended !== 'fulfilled') {
+			if (profileOut.ended !== undefined) return null;
+			let end: string | undefined;
+			try {
+				end = this.channelManager.assetPaymentsOfferedEnd(
+					profileOut.channelId,
+					profileOut.htlcId,
+					inHtlc.paymentHash
+				)?.end;
+			} catch {
+				end = undefined;
+			}
+			if (end !== 'fulfilled' && end !== 'fulfil-undelivered') return null;
+		}
+		if (profileIn && !profileOut && !outState) {
+			if (
+				profileIn.outEnded !== undefined &&
+				profileIn.outEnded !== 'fulfilled'
+			)
+				return null;
+			const outHex = outChannelId.toString('hex');
+			if (profileIn.outEnded === undefined && this.finalStatusOf(outHex))
+				try {
+					if (this.finalOutFailed(outHex, outHtlcId, inHtlc.paymentHash, false))
+						return null;
+				} catch {
+					return null;
+				}
+		}
 		// A profile leg's or a plain final out's fulfil was delivered, so it
 		// is not read off an entry.
 		if (
@@ -45238,6 +45340,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * #2187 Step 1, section 3 and MUST 1: a final outgoing leg failed when
+	 * its offer timed out on the chain, or left the ledger with no fulfil
+	 * waiting for its delivery or in the ledger's history (which settles the
+	 * forward instead; #2187 Before Step 6, the ends PR, section 1). With
+	 * `contained` (the predicate's call), a history read that throws reads
+	 * not failed: the inbound waits rather than be failed while the payee may
+	 * have been paid. Without it the throw reaches the caller (v1.1 MUST-2),
+	 * so a fault is never read as an end.
+	 */
+	private finalOutFailed(
+		outHex: string,
+		outHtlcId: bigint,
+		hash: Buffer,
+		contained = true
+	): boolean {
+		const offer = this.channelManager.finalOfferedHtlc(outHex, outHtlcId, hash);
+		if (offer) return offer.terminal;
+		if (this.channelManager.finalFulfilUndelivered(outHex, outHtlcId))
+			return false;
+		try {
+			return !this.channelManager.finalLedgerPreimage(outHex, hash);
+		} catch (err) {
+			if (!contained) throw err;
+			return false;
+		}
+	}
+
+	/**
 	 * Whether a forward's OUTGOING leg is irrevocably resolved as failed, the
 	 * only condition under which refunding the inbound leg upstream is safe.
 	 *
@@ -45278,23 +45408,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// exists to prevent.
 		if (this.preimages.has(inboundPaymentHash.toString('hex'))) return false;
 
-		// #2187 Step 1, section 3 and MUST 1: a final outgoing leg failed when
-		// its offer timed out on the chain, or left the ledger with no fulfil
-		// waiting for its delivery (which settles the forward instead).
 		const outHtlcId = BigInt(outEntryKey.slice('offered-'.length));
-		if (!outState && this.finalStatusOf(outChannelIdHex)) {
-			const offer = this.channelManager.finalOfferedHtlc(
+		if (!outState && this.finalStatusOf(outChannelIdHex))
+			return this.finalOutFailed(
 				outChannelIdHex,
 				outHtlcId,
 				inboundPaymentHash
 			);
-			return offer
-				? offer.terminal
-				: !this.channelManager.finalFulfilUndelivered(
-						outChannelIdHex,
-						outHtlcId
-				  );
-		}
 
 		// #2187 Step 5a (section 7 with v1.1 MUST-4): a leg on a channel of
 		// the private splice profile reads failed only from its delivered fail
