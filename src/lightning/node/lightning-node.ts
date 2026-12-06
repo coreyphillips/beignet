@@ -39159,7 +39159,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (end !== 'fulfilled' && end !== 'fulfil-undelivered') return null;
 		}
 		if (profileIn && !profileOut && !outState) {
-			if (profileIn.outEnded === 'failed') return null;
+			if (
+				profileIn.outEnded !== undefined &&
+				profileIn.outEnded !== 'fulfilled'
+			)
+				return null;
 			const outHex = outChannelId.toString('hex');
 			if (profileIn.outEnded === undefined && this.finalStatusOf(outHex))
 				try {
