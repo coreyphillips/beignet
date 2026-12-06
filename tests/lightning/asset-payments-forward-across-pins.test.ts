@@ -26,7 +26,7 @@ const infoOf = (w: IAcrossWorld, id: Buffer): Record<string, unknown> =>
 	w.B.node.getAuxiliaryChannelInfo(id) as unknown as Record<string, unknown>;
 
 describe('Routed asset payments: forwards between two channels of the private splice profile, mutation pins (#2187 Step 5b2, N1)', function () {
-	this.timeout(120000);
+	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-pins-');
 	afterEach(() => s.release());

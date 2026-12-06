@@ -2,8 +2,9 @@
  * #2187 Step 5b2, contract section 11 with v1.1 (MUST-1): a forward from C
  * over ch1 through B toward ch2, a second channel of the private splice
  * profile to D (helpers/asset-payments-forward-across.ts), near C's
- * expiry. The heights are jumped (`w.jump`): a block costs B about 1.5 s
- * in this world.
+ * expiry. The heights are jumped (`w.jump`): a block cost B about 1.5 s
+ * in this world before the opening memo kept each channel's opening (#2187
+ * Before Step 6, the memo PR), and about 70 ms since.
  *
  * C's expiry is the least the bounds allow: the outgoing expiry 25 past
  * the tip (P6) and C's 40 above it.
@@ -55,7 +56,7 @@ async function shortAdd(
 }
 
 describe('Routed asset payments: forwards between two channels of the private splice profile near the incoming expiry (#2187 Step 5b2, section 11 with v1.1, T1, T2)', function () {
-	this.timeout(120000);
+	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-time-');
 	afterEach(() => s.release());
