@@ -9,12 +9,13 @@
  *   channel's stand-in is refused at the incoming channel's mark (4103, the
  *   host not asked; v1.1 NIT-2), and a restart and a block read and write
  *   no `asset_forward:` key.
- * - G2 (rewritten by #2187 Step 5b1, contract section 13: an onion naming
- *   a channel of the profile takes the quote path until 5b2, and the
- *   unasked half is asset-payments-forward-in's G2): with asset forwards
- *   on, a host prepareForward and the lane as a second channel, C's add
- *   naming B's alias is asked about as a quote and refused after the
- *   terms, which name the channel it came in on.
+ * - G2 (rewritten by #2187 Step 5b1, contract section 13, and by Step
+ *   5b2, section 11: a profile incoming leg resolves a profile alias, and
+ *   the incoming channel's own is refused before the host is asked; the
+ *   other unasked half is asset-payments-forward-in's G2): with asset
+ *   forwards on, a host prepareForward and the lane as a second channel,
+ *   C's add naming B's alias of the channel it came in on is refused
+ *   unasked, 4103 at C.
  * - O1 (5, 6): a quote; the row, the link and the outbox add in order, the
  *   view's next id, C asked with the host's allocations and record, F
  *   fulfilled, the link and the row gone, one history row.
@@ -67,7 +68,8 @@ const MARK = 'the incoming channel could not write that its host is asked';
 const OTHER_PEER =
 	'outgoingChannel is not an asset channel of this node with the peer it names';
 const NOTHING_OVER = 'nothing is forwarded over an asset channel';
-const CAME_IN_ON = 'outgoingChannel is the asset channel the HTLC came in on';
+/** The before-ask text of an onion naming the incoming channel (#2187 Step 5b2). */
+const OWN_ALIAS = 'the onion names the asset channel the HTLC came in on';
 const TCF = 0x1000 | 7;
 const ASSET_B = '4d'.repeat(32);
 const TWO = [
@@ -179,7 +181,7 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 		w.close();
 	});
 
-	it("G2 (rewritten by #2187 Step 5b1). with asset forwards on, a host prepareForward and the lane as a second channel, C's add naming B's alias takes the quote path: the host is asked, and the terms naming the channel it came in on are refused, 4103 at C", async () => {
+	it("G2 (rewritten by #2187 Step 5b1 and Step 5b2). with asset forwards on, a host prepareForward and the lane as a second channel, C's add naming B's alias of the channel it came in on is refused before the host is asked, 4103 at C", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5 });
 			const keyB = Buffer.from(w.p.nodeIds[w.B.side], 'hex');
@@ -242,10 +244,9 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 			await w.settle();
 			await w.block();
 			expect(failed).to.deep.equal([`0 origin 0 code ${TCF}`]);
-			// Asked as a quote: the request names no outgoing channel.
-			expect(w.asks.length).to.equal(1);
-			expect(w.asks[0].outgoing).to.equal(undefined);
-			expect(declinedSince(w, n0)).to.deep.equal([CAME_IN_ON]);
+			// Refused before the ask (#2187 Step 5b2): the host is not asked.
+			expect(w.asks).to.deep.equal([]);
+			expect(declinedSince(w, n0)).to.deep.equal([OWN_ALIAS]);
 			expect(
 				w.logs.slice(n0).filter((l) => l.action === 'refused_by_asset_provider')
 			).to.deep.equal([]);

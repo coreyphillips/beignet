@@ -909,10 +909,7 @@ const PROFILE_FORWARD_TEXTS = {
 	expiry:
 		'the outgoing HTLC of a channel of the private splice profile expires 24 blocks or fewer past the tip, more than 5,040 past it, or at or above 500,000,000',
 	/** P7. */
-	notKept: 'the terms of the forward could not be kept; nothing was offered',
-	/** P10: profile in, profile out (#2187 Step 5b1, section 2; 5b2's). */
-	profileToProfile:
-		'a forward between two channels of the private splice profile is not taken'
+	notKept: 'the terms of the forward could not be kept; nothing was offered'
 } as const;
 /** Whether two optional buffers hold the same bytes, or both are absent. */
 function sameOptionalBuffer(a?: Buffer, b?: Buffer): boolean {
@@ -32968,19 +32965,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// section 2). A channel of the private splice profile's alias, for a
 		// bitcoin leg too, only to ask its host (#2187 Step 5a, section 3):
 		// forwardHtlcOnto refuses it without the host's terms. A profile
-		// incoming leg takes the quote path for one until 5b2.
+		// incoming leg resolves one too (#2187 Step 5b2, section 1).
 		let profileOut = false;
 		const outChannelId =
 			peerChannelId ??
 			this.scidToChannelId.get(scidHex) ??
 			((!assetIncoming || assetIncoming.kind === 'profile') && !isBlindedForward
 				? this.finalForwardChannel(scidHex) ??
-				  (!assetIncoming
-						? ((id: Buffer | undefined): Buffer | undefined => {
-								profileOut = id !== undefined;
-								return id;
-						  })(this.profileForwardChannel(scidHex))
-						: undefined)
+				  ((id: Buffer | undefined): Buffer | undefined => {
+						profileOut = id !== undefined;
+						return id;
+				  })(this.profileForwardChannel(scidHex))
 				: undefined);
 		if (!outChannelId && assetIncoming) {
 			// Issue #2098, step 4: a short channel id no channel of this node
@@ -34924,38 +34919,42 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		o: { tell: boolean }
 	): void {
 		const rows = this.forwardRows();
-		if (!rows || row.ends?.incoming) return;
+		// #2187 Step 5b2 (section 4): written over the row as stored, never
+		// the close pass's copy, whose out an end in the same pass changed.
+		const kept = rows?.get(row.id);
+		if (!rows || !kept?.in || kept.in.ended || kept.ends?.incoming) return;
+		const inLeg = kept.in;
 		try {
 			rows.put({
-				...row,
-				in: { ...row.in, ended: outcome },
+				...kept,
+				in: { ...inLeg, ended: outcome },
 				ends: {
-					...row.ends,
+					...kept.ends,
 					incoming: {
-						paymentHash: Buffer.from(row.paymentHash),
-						incomingChannelId: Buffer.from(row.inChannelId),
-						incomingHtlcId: row.inHtlcId,
+						paymentHash: Buffer.from(kept.paymentHash),
+						incomingChannelId: Buffer.from(kept.inChannelId),
+						incomingHtlcId: kept.inHtlcId,
 						leg: 'incoming',
-						channelId: Buffer.from(row.inChannelId),
-						htlcId: row.inHtlcId,
+						channelId: Buffer.from(kept.inChannelId),
+						htlcId: kept.inHtlcId,
 						outcome,
 						onChain: false,
-						auxiliaryAmount: row.in.allocations.reduce(
+						auxiliaryAmount: inLeg.allocations.reduce(
 							(sum, a): bigint => sum + a.units,
 							0n
 						),
-						allocations: row.in.allocations.map(
+						allocations: inLeg.allocations.map(
 							(a): IAssetUpdateAmount => ({
 								assetId: a.assetId,
 								units: a.units
 							})
 						),
 						customRecords: new Map(),
-						...(row.ask && {
-							shortChannelId: Buffer.from(row.ask.shortChannelId)
+						...(kept.ask && {
+							shortChannelId: Buffer.from(kept.ask.shortChannelId)
 						}),
-						...(row.in.valueMsat !== undefined && {
-							valueMsat: row.in.valueMsat
+						...(inLeg.valueMsat !== undefined && {
+							valueMsat: inLeg.valueMsat
 						})
 					}
 				}
@@ -35126,7 +35125,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		outChannelId: Buffer,
 		outHtlcId: bigint,
 		reason: Buffer,
-		preWrapped: boolean
+		preWrapped: boolean,
+		dropped: boolean
 	): boolean {
 		const secretKey = `${forward.inChannelId.toString('hex')}:${
 			forward.inHtlcId
@@ -35139,7 +35139,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (
 				!read ||
 				read.resolved === 'fulfill' ||
-				!this.isOutgoingLegTerminallyFailed(outKey, read.paymentHash)
+				(!this.isOutgoingLegTerminallyFailed(outKey, read.paymentHash) &&
+					// #2187 Step 5b2 (section 5): the block's drop of a profile
+					// out, its link's delete committed, reads failed too: no add of
+					// that id and hash was offered and no preimage is held.
+					!(
+						dropped &&
+						!this.forwardedHtlcs.has(outKey) &&
+						!this.preimages.has(read.paymentHash.toString('hex')) &&
+						this.channelManager.assetPaymentsOfferedEnd(
+							outChannelId,
+							outHtlcId,
+							read.paymentHash
+						)?.end === 'none'
+					))
 			)
 				return false;
 			const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
@@ -35570,6 +35583,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// next pass.
 			if (this.forwardedHtlcs.has(outKey)) return;
 			this.endProfileOut(outKey, forward, 'never-offered', { tell: !restore });
+			// A profile inbound reads this drop as its out failed (#2187 Step
+			// 5b2, section 5).
 			if (!restore)
 				this.failForwardUpstream(
 					outKey,
@@ -35577,6 +35592,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					outChannelId,
 					outHtlcId,
 					this.synthesizedForwardFailure(forward),
+					true,
 					true
 				);
 		} catch (err) {
@@ -36734,6 +36750,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				failureCode: number,
 				fields?: { htlcMsat?: bigint; cltvExpiry?: number }
 			) => boolean;
+			/** An asset incoming leg's (forwardAssetIntoAsset). */
+			incoming?: IAssetIncomingLeg;
 		},
 		terms: {
 			outChannelId: Buffer;
@@ -36750,13 +36768,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const outChannelId = terms.outChannelId;
 		// Issue #2098, step 7: whoever wraps the node may refuse the forward
 		// now, before anything of it is offered or linked. Refused, it fails
-		// back as a refused add does, and its host is told.
+		// back as a refused add does, and its host is told. A profile inbound
+		// has no Channel, so its units and kind are passed, as toward bitcoin
+		// (#2187 Step 5b2, section 3).
 		if (
 			this.forwardGateRefuses(ctx, {
 				channelId: outChannelId,
 				wireAmountMsat: terms.wireAmountMsat,
 				incomingValueMsat: terms.incomingValueMsat,
-				profile: terms.allocations !== undefined
+				profile: terms.allocations !== undefined,
+				...(ctx.incoming?.kind === 'profile' && {
+					incomingUnits: ctx.incoming.auxiliaryAmount,
+					incomingProfile: true
+				})
 			})
 		) {
 			if (!ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE)) {
@@ -36920,7 +36944,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the HTLC came in on. The outgoing HTLC is then added with the link to
 	 * the incoming one in one write (addForwardOverAssetChannel). A host that
 	 * answered with terms is told when the forward is refused after that; one
-	 * that threw or answered undefined is told nothing.
+	 * that threw or answered undefined is told nothing. A profile incoming leg
+	 * goes on over another channel of the profile (#2187 Step 5b2).
 	 */
 	private forwardAssetIntoAsset(ctx: {
 		inChannelId: Buffer;
@@ -36954,8 +36979,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			});
 		};
 		// #2187 Step 5b1 (section 2): a profile inbound named onto the
-		// overlay is Step 7's, refused before anything is written.
-		if (ctx.named && ctx.incoming.kind === 'profile') {
+		// overlay is Step 7's, refused before anything is written. One named
+		// onto the profile takes 5a's pre-check below (#2187 Step 5b2,
+		// section 2).
+		if (
+			ctx.named &&
+			ctx.incoming.kind === 'profile' &&
+			this.channelManager.getChannel(ctx.named)
+		) {
 			log(PROFILE_FORWARD_TEXTS.mixed);
 			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
 			return;
@@ -36985,6 +37016,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 		ctx.onMarked();
+		// #2187 Step 5b2 (section 2): a named channel of the profile, as 5a
+		// asks it. A read that throws answers no; the pre-check above, which
+		// makes the same read, has then refused already.
+		const namedProfile =
+			ctx.named !== undefined &&
+			!this.channelManager.getChannel(ctx.named) &&
+			this.profileOutChannel(ctx.named);
 		const request: IAuxiliaryForwardRequest = {
 			paymentHash: Buffer.from(ctx.paymentHash),
 			incoming: this.forwardIncomingOf(ctx),
@@ -36997,7 +37035,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							channelId: Buffer.from(ctx.named),
 							peerPubkey:
 								this.channelManager.getPeerForChannel(ctx.named) ?? '',
-							auxiliaryChannel: true
+							auxiliaryChannel: true,
+							...(namedProfile && { kind: 'profile' as const })
 						}
 				  }
 				: {})
@@ -37093,21 +37132,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			);
 		};
 		// #2187 Step 5b1 (section 2): a profile inbound's quote leads back
-		// over its own channel, to the overlay (Step 7's) or to another
-		// channel of the profile (5b2's); each is refused after the terms.
-		if (ctx.incoming.kind === 'profile') {
+		// over its own channel or to the overlay (Step 7's); each is refused
+		// after the terms. Another channel of the profile goes on (#2187 Step
+		// 5b2, section 2).
+		if (
+			ctx.incoming.kind === 'profile' &&
+			(outChannelId.equals(ctx.inChannelId) ||
+				this.channelManager.getChannel(outChannelId))
+		) {
 			refuseAfterTerms(
 				outChannelId.equals(ctx.inChannelId)
 					? 'outgoingChannel is the asset channel the HTLC came in on'
-					: this.channelManager.getChannel(outChannelId)
-					? PROFILE_FORWARD_TEXTS.mixed
-					: PROFILE_FORWARD_TEXTS.profileToProfile,
+					: PROFILE_FORWARD_TEXTS.mixed,
 				TEMPORARY_CHANNEL_FAILURE
 			);
 			return;
 		}
 		// #2187 Step 5a (section 10): overlay in, profile out is Step 7's.
-		if (read.outgoingHtlc?.allocations) {
+		if (ctx.incoming.kind !== 'profile' && read.outgoingHtlc?.allocations) {
 			refuseAfterTerms(PROFILE_FORWARD_TEXTS.mixed, TEMPORARY_CHANNEL_FAILURE);
 			return;
 		}
@@ -38758,7 +38800,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		outChannelId: Buffer,
 		outHtlcId: bigint,
 		reason: Buffer,
-		preWrapped = false
+		preWrapped = false,
+		/** The block's drop of a profile out (#2187 Step 5b2, section 5). */
+		dropped = false
 	): boolean {
 		// #2187 Step 5a (section 7 with v1.1 MUST-1 and MUST-5): an outgoing
 		// leg on a channel of the profile is ended first, by the manager's
@@ -38823,7 +38867,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				outChannelId,
 				outHtlcId,
 				reason,
-				preWrapped
+				preWrapped,
+				dropped
 			);
 		}
 		// #2187 Step 1, section 4: an incoming HTLC on a plain final channel.
@@ -38977,6 +39022,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			  )?.out;
 		// #2187 Step 5b1 (section 7): a profile incoming leg's row, with its
 		// worth and allocations (`in`) and the next hop it was asked with.
+		// With a profile out, it is the row that holds `out` too (#2187 Step
+		// 5b2, section 6).
 		const inRow = inState
 			? undefined
 			: this.forwardRows()?.get(

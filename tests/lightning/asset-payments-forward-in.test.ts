@@ -18,7 +18,9 @@
  *   leg's end once; the row retires; B's default fee.
  * - I2: the mixes: an onion naming an overlay channel (P3 before the ask),
  *   a quote naming it (P3 after the terms), naming the profile channel
- *   itself, naming a second channel of the profile (P10).
+ *   itself, naming a stand-in second channel of the profile (rewritten by
+ *   #2187 Step 5b2, section 11: no longer P10, but P5 after the terms, as
+ *   the stand-in has no channel info).
  * - I3: refusals before the mark: a delta of 39, G not usable, the
  *   profile's leg ends full, the rows unread.
  *
@@ -53,8 +55,8 @@ import { sha256 } from '../../src/lightning/crypto/provider';
 const NEVER_FORWARDED = 'an HTLC of an asset channel is never forwarded';
 const P3 =
 	'a forward between an asset channel of the overlay and a channel of the private splice profile is not taken';
-const P10 =
-	'a forward between two channels of the private splice profile is not taken';
+const P5 =
+	'the outgoing channel of the private splice profile takes no new HTLC now';
 const CAME_IN_ON = 'outgoingChannel is the asset channel the HTLC came in on';
 const TAKES_NONE = 'the outgoing channel takes no new HTLC now';
 const MARK = 'the incoming channel could not write that its host is asked';
@@ -383,7 +385,7 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 			});
 		});
 
-	it('I2. the mixes: an onion naming an overlay channel, P3 before the ask; a quote naming it, P3 after the terms with the decision before the fail; a quote naming the profile channel itself; one naming a second channel of the profile, P10; each 4103', async () => {
+	it('I2 (rewritten by #2187 Step 5b2). the mixes: an onion naming an overlay channel, P3 before the ask; a quote naming it, P3 after the terms with the decision before the fail; a quote naming the profile channel itself; one naming a stand-in second channel of the profile, P5 after the terms; each 4103', async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			const overlay = standInOverlay(w);
@@ -460,7 +462,9 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 			told = w.ends.length;
 			const d = w.cAdd({ scid: QUOTE, preimage: preimageOf(24) });
 			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([P10]);
+			// #2187 Step 5b2: no longer P10; the pre-check after the terms reads
+			// the stand-in, which has no channel info.
+			expect(reasonsSince(w, n0)).to.deep.equal([P5]);
 			expect(endsText(w, told)).to.include(
 				`outgoing never-offered ${hex8(second.id)}`
 			);

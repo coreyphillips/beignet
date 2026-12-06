@@ -46,7 +46,8 @@ import {
 	type IComeBackOptions,
 	type ILogged,
 	type IPairSide,
-	type IProfileNodePair
+	type IProfileNodePair,
+	type IProfileNodePairOptions
 } from './asset-payments-node';
 
 /** Fail cleanly where the build lacks a member of the step. */
@@ -138,6 +139,9 @@ export interface IProfileForwardWorldOptions {
 	 * B to a payee D, installed with the lane F on every build of B.
 	 */
 	outLane?: boolean;
+	/** #2187 Step 5b2, opt-in: profileNodePair's, passed through. */
+	afterTypePair?: IProfileNodePairOptions['afterTypePair'];
+	onBuild?: IProfileNodePairOptions['onBuild'];
 }
 export interface IProfileForwardWorld {
 	pair: IProfileNodePair;
@@ -274,6 +278,8 @@ export async function profileForwardWorld(
 	};
 	const pair: IProfileNodePair = await profileNodePair(s, {
 		generation: o.generation,
+		afterTypePair: o.afterTypePair,
+		onBuild: o.onBuild,
 		auxiliary: { ...o.auxiliary, ...hooks },
 		// The payee forwards nothing.
 		receiverAuxiliary: {
@@ -660,12 +666,13 @@ export const endText = (e: IOfferedEnd | undefined): string =>
  * The stop recipe of Step 1's R3 (v1.1 MUST-6): from the stop on, every
  * commit of B's node fails and every write of an `asset_forward:` key
  * throws; at `link` the link's commit throws "stop", at `add` the outbox
- * add over the profile channel does. `lift` puts the store back before a
- * crash.
+ * add over the profile channel does (or over `channelId`, #2187 Step 5b2).
+ * `lift` puts the store back before a crash.
  */
 export function stopB(
 	w: IProfileForwardWorld,
-	at: 'link' | 'add'
+	at: 'link' | 'add',
+	channelId: Buffer = w.p.channelId
 ): { dead: { value: boolean }; lift(): void } {
 	const dead = { value: false };
 	const node = w.B.node as unknown as {
@@ -709,7 +716,7 @@ export function stopB(
 		};
 		const add = m.addHtlc.bind(w.B.manager);
 		m.addHtlc = (id: Buffer, ...a: unknown[]): unknown => {
-			if (Buffer.isBuffer(id) && id.equals(w.p.channelId)) {
+			if (Buffer.isBuffer(id) && id.equals(channelId)) {
 				dead.value = true;
 				throw new Error('stop');
 			}
@@ -1283,7 +1290,9 @@ export function cRowOf(
  * "+in.resolution", "+in.outEnded", "+in.ended", "+ends.incoming",
  * "-ends.outgoing", ...), "row delete", "commit <types>" for each recovery
  * commit B's node makes (committed or not), "outbox <change>" for each
- * outbox record of the profile channel, and "G add <id>". Opt-in.
+ * outbox record of the profile channel, and "G add <id>". Opt-in. With a
+ * second channel of the profile (#2187 Step 5b2), its outbox records are
+ * "outbox2 <change>".
  */
 export function orderOf(w: IProfileForwardWorld): string[] {
 	const into: string[] = [];
@@ -1334,16 +1343,21 @@ export function orderOf(w: IProfileForwardWorld): string[] {
 		return out;
 	};
 	const append = store.appendAssetSpliceEvent.bind(w.B.store);
+	const second = (w as { second?: { id: string } }).second?.id;
 	store.appendAssetSpliceEvent = (id: unknown, ...a: unknown[]): unknown => {
 		const record = a[1] as { kind?: string } | undefined;
-		if (id !== w.p.id || record?.kind !== 'asset-update-outbox')
+		if (
+			(id !== w.p.id && (second === undefined || id !== second)) ||
+			record?.kind !== 'asset-update-outbox'
+		)
 			return append(id, ...a);
-		const before = pendingOf(w.B.store, w.p.id);
+		const before = pendingOf(w.B.store, String(id));
 		const out = append(id, ...a);
-		const added = pendingOf(w.B.store, w.p.id).filter(
+		const added = pendingOf(w.B.store, String(id)).filter(
 			(c) => !before.includes(c)
 		);
-		into.push(`outbox ${added.join(' ')}`.trim());
+		const tag = id === w.p.id ? 'outbox' : 'outbox2';
+		into.push(`${tag} ${added.join(' ')}`.trim());
 		return out;
 	};
 	const recovery = (
