@@ -1727,6 +1727,7 @@ method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
 method channel.ChannelManager.finalFulfilUndelivered(id: string, htlcId: bigint): boolean
+method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
 method channel.ChannelManager.finalOpeningInfo(id?: Buffer): node.IChannelInfo[]
 method channel.ChannelManager.finalOpeningPeers(): string[]

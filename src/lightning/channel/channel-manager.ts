@@ -3183,6 +3183,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * A preimage of `hash` that a fulfil in this plain final channel's
+	 * ledger history carried, as the plain claims and the deadline exit read
+	 * it (#2187 Before Step 6, the ends PR, section 1): a peer's fulfil of
+	 * our add stays there after its delivery is acked, whether or not its
+	 * preimage reached the node's disk. Undefined with no plain update
+	 * status.
+	 */
+	finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage?.canUpdateFinalCommitments) return undefined;
+		return storage
+			.loadFinalResolutionStates(id)
+			?.preimages.find((p): boolean => sha256(p).equals(hash));
+	}
+
+	/**
 	 * Whether the peer's fulfil of our offered HTLC `htlcId` is locked and
 	 * not yet delivered (#2187 Step 1, MUST 1): the offer has left the ledger,
 	 * and only that delivery tells the node the preimage.
