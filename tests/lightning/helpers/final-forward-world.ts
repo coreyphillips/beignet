@@ -123,6 +123,14 @@ export interface ILane {
 	held: Array<() => void>;
 	/** Fulfils of `${to}:${id}` locked and not yet delivered to `to`. */
 	undeliveredFulfils: Set<string>;
+	/**
+	 * #2187 Before Step 6, the ends PR (opt-in): the preimage of every
+	 * fulfil that locked on the lane, by payment hash hex, as both ledgers'
+	 * histories keep it after the delivery is acked.
+	 */
+	ledger: Map<string, Buffer>;
+	/** While true, the ledger's history read throws (an unreadable journal). */
+	ledgerThrows: boolean;
 	adds: IAddRecord[];
 	log: string[];
 	/** `${offerer}:${id}` of offers that timed out on the chain. */
@@ -282,6 +290,8 @@ export async function finalForwardWorld(
 		corrupt: {},
 		held: [],
 		undeliveredFulfils: new Set(),
+		ledger: new Map(),
+		ledgerThrows: false,
 		adds: [],
 		log: [],
 		terminal: new Set(),
@@ -389,7 +399,8 @@ export async function finalForwardWorld(
 		id: bigint,
 		what: string,
 		run: (peerCm: ReturnType<typeof cmOf>) => void,
-		fulfil: boolean
+		fulfil: boolean,
+		preimage?: Buffer
 	): ChannelResult => {
 		const mode = l.removalMode[side] ?? { kind: 'deliver' };
 		l.log.push(`${side} ${what} ${l.name} id=${id}`);
@@ -405,6 +416,10 @@ export async function finalForwardWorld(
 				error: 'Multiple resolutions for one HTLC'
 			};
 		const lock = (): void => {
+			const h = l.htlcs.get(key);
+			// The ledgers' histories keep a locked fulfil's preimage.
+			if (fulfil && h && preimage)
+				l.ledger.set(h.paymentHash.toString('hex'), preimage);
 			l.htlcs.delete(key);
 		};
 		const send = (): void => {
@@ -443,6 +458,14 @@ export async function finalForwardWorld(
 				hash: Buffer
 			) => unknown,
 			minimum: cm.finalRemoteHtlcMinimum.bind(cm) as (id: Buffer) => bigint,
+			// The manager's own history read, when the build has one.
+			ledger:
+				typeof cm.finalLedgerPreimage === 'function'
+					? (cm.finalLedgerPreimage.bind(cm) as (
+							id: string,
+							hash: Buffer
+					  ) => Buffer | undefined)
+					: undefined,
 			peer: cm.getPeerForChannel.bind(cm) as (id: Buffer) => string | undefined,
 			count: cm.countChannelsWithPeer.bind(cm) as (pubkey: string) => number,
 			add: cm.addHtlc.bind(cm) as (...args: unknown[]) => ChannelResult,
@@ -548,6 +571,12 @@ export async function finalForwardWorld(
 			finalFulfilUndelivered: (id: string, htlcId: bigint): boolean => {
 				const l = findLane(side, id);
 				return !!l && l.undeliveredFulfils.has(side + ':' + htlcId);
+			},
+			finalLedgerPreimage: (id: string, hash: Buffer): Buffer | undefined => {
+				const l = findLane(side, id);
+				if (!l) return orig.ledger?.(id, hash);
+				if (l.ledgerThrows) throw new Error('world: ledger unreadable');
+				return l.ledger.get(hash.toString('hex'));
 			},
 			finalRemoteHtlcMinimum: (id: Buffer): bigint =>
 				findLane(side, id) ? 1000n : orig.minimum(id),
@@ -657,7 +686,8 @@ export async function finalForwardWorld(
 						peerCm.recordPreimage(sha256(preimage), preimage);
 						peerCm.emit('htlc:fulfilled', l.id, htlcId, preimage, true);
 					},
-					true
+					true,
+					preimage
 				);
 			},
 			failHtlc: (
