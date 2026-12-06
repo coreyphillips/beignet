@@ -9,9 +9,12 @@
  *   channel's stand-in is refused at the incoming channel's mark (4103, the
  *   host not asked; v1.1 NIT-2), and a restart and a block read and write
  *   no `asset_forward:` key.
- * - G2 guard (green at base; 4b's NOTE-3; control: O1): with asset forwards
+ * - G2 (rewritten by #2187 Step 5b1, contract section 13: an onion naming
+ *   a channel of the profile takes the quote path until 5b2, and the
+ *   unasked half is asset-payments-forward-in's G2): with asset forwards
  *   on, a host prepareForward and the lane as a second channel, C's add
- *   naming B's alias next is refused unasked.
+ *   naming B's alias is asked about as a quote and refused after the
+ *   terms, which name the channel it came in on.
  * - O1 (5, 6): a quote; the row, the link and the outbox add in order, the
  *   view's next id, C asked with the host's allocations and record, F
  *   fulfilled, the link and the row gone, one history row.
@@ -64,7 +67,7 @@ const MARK = 'the incoming channel could not write that its host is asked';
 const OTHER_PEER =
 	'outgoingChannel is not an asset channel of this node with the peer it names';
 const NOTHING_OVER = 'nothing is forwarded over an asset channel';
-const NEVER_FORWARDED = 'an HTLC of an asset channel is never forwarded';
+const CAME_IN_ON = 'outgoingChannel is the asset channel the HTLC came in on';
 const TCF = 0x1000 | 7;
 const ASSET_B = '4d'.repeat(32);
 const TWO = [
@@ -176,7 +179,7 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 		w.close();
 	});
 
-	it("G2 guard (green at base; 4b's NOTE-3; control: O1). with asset forwards on, a host prepareForward and the lane as a second channel, C's add naming B's alias next is refused unasked, 4103 at C", async () => {
+	it("G2 (rewritten by #2187 Step 5b1). with asset forwards on, a host prepareForward and the lane as a second channel, C's add naming B's alias takes the quote path: the host is asked, and the terms naming the channel it came in on are refused, 4103 at C", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5 });
 			const keyB = Buffer.from(w.p.nodeIds[w.B.side], 'hex');
@@ -239,13 +242,13 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 			await w.settle();
 			await w.block();
 			expect(failed).to.deep.equal([`0 origin 0 code ${TCF}`]);
-			expect(w.asks).to.deep.equal([]);
+			// Asked as a quote: the request names no outgoing channel.
+			expect(w.asks.length).to.equal(1);
+			expect(w.asks[0].outgoing).to.equal(undefined);
+			expect(declinedSince(w, n0)).to.deep.equal([CAME_IN_ON]);
 			expect(
-				w.logs
-					.slice(n0)
-					.filter((l) => l.action === 'refused_by_asset_provider')
-					.map((l) => l.data.reason)
-			).to.deep.equal([NEVER_FORWARDED]);
+				w.logs.slice(n0).filter((l) => l.action === 'refused_by_asset_provider')
+			).to.deep.equal([]);
 			w.close();
 		});
 	});

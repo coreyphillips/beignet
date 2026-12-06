@@ -30,11 +30,16 @@ import {
 	encodeOnionPacket
 } from '../../../src/lightning/onion/construct';
 import { computeSharedSecrets } from '../../../src/lightning/onion/sphinx-crypto';
-import { decryptFailureMessage } from '../../../src/lightning/onion/failures';
+import {
+	createFailureMessage,
+	decryptFailureMessage
+} from '../../../src/lightning/onion/failures';
+import { getPublicKey } from '../../../src/lightning/crypto/ecdh';
+import { sha256 } from '../../../src/lightning/crypto/provider';
 import type { Scratch } from './channel-type-pairs';
 import type { IConversionPair } from './conversion-managers';
 import { ASSET } from './asset-payments-round';
-import { nextIdOf } from './asset-payments-outbox';
+import { nextIdOf, pendingOf } from './asset-payments-outbox';
 import {
 	internals,
 	profileNodePair,
@@ -128,6 +133,11 @@ export interface IProfileForwardWorldOptions {
 	legEnds?: boolean;
 	/** B's host without prepareForward (default with it). */
 	prepareForward?: boolean;
+	/**
+	 * #2187 Step 5b1, opt-in: the stand-in outgoing plain final lane G from
+	 * B to a payee D, installed with the lane F on every build of B.
+	 */
+	outLane?: boolean;
 }
 export interface IProfileForwardWorld {
 	pair: IProfileNodePair;
@@ -174,6 +184,16 @@ export interface IProfileForwardWorld {
 	cut(): void;
 	reconnect(): Promise<void>;
 	close(): void;
+	/** #2187 Step 5b1: the outgoing plain final lane G (installed with `outLane`). */
+	outLane: IOutLane;
+	/** #2187 Step 5b1: C's add to B over the profile, its onion naming `scid` at B, then D. */
+	cAdd(o: ICAdd): ICAdded;
+	/** C's htlc:fulfilled events: "<id> <preimage8>". */
+	cFulfilled: string[];
+	/** C's htlc:failed events, read under C's session key: "<id> origin <i> code <c>". */
+	cFailed: string[];
+	/** The same failures, with their data. */
+	cFailures: ICFailure[];
 }
 
 const hex8 = (b: Buffer): string => b.toString('hex').slice(0, 8);
@@ -192,6 +212,10 @@ export async function profileForwardWorld(
 	const endsDown = { value: false };
 	const logs: ILogged[] = [];
 	const lane = newLane();
+	const outLane = newOutLane();
+	const cFulfilled: string[] = [];
+	const cFailed: string[] = [];
+	const cFailures: ICFailure[] = [];
 	let B: 0 | 1 = 0;
 	// The pair, once built: read lazily, never inside its construction.
 	const world = (): IProfileNodePair => pair;
@@ -200,7 +224,21 @@ export async function profileForwardWorld(
 		x: Record<string, unknown> = {}
 	): unknown => {
 		const w = world();
+		// #2187 Step 5b1: an asset incoming leg is valued at the amount to
+		// forward and B's default fee; toward bitcoin that is the whole answer.
+		const amount = r.amountToForwardMsat as bigint;
+		const value =
+			(r.incoming as { auxiliaryChannel?: boolean } | undefined)
+				?.auxiliaryChannel === true
+				? { incomingValueMsat: amount + feeOf(amount) }
+				: {};
+		if (
+			(r.outgoing as { auxiliaryChannel?: boolean } | undefined)
+				?.auxiliaryChannel === false
+		)
+			return { ...value, ...x };
 		return {
+			...value,
 			...(r.outgoing
 				? {}
 				: {
@@ -252,9 +290,18 @@ export async function profileForwardWorld(
 						storage.loadFinalOpening(x.candidate.channelId)?.isInitiator ===
 						true
 				);
-			if (!opener) return;
+			if (!opener) {
+				// #2187 Step 5b1: C's view of its adds' ends, read under its session key.
+				listenC(node, (): IConversionPair => world().p, side, {
+					cFulfilled,
+					cFailed,
+					cFailures
+				});
+				return;
+			}
 			B = side;
 			installLane(node, lane, (): IConversionPair => world().p, side);
+			if (o.outLane) installOutLane(node, outLane);
 			const ownLogs = node as unknown as {
 				emitStructuredLog(
 					c: string,
@@ -330,7 +377,12 @@ export async function profileForwardWorld(
 		crash: (x?: IComeBackOptions): Promise<void> => world().crash(B, x),
 		cut: (): void => world().cut(),
 		reconnect: (): Promise<void> => world().reconnect(),
-		close: (): void => world().close()
+		close: (): void => world().close(),
+		outLane,
+		cAdd: (x: ICAdd): ICAdded => cAddOf(w, x),
+		cFulfilled,
+		cFailed,
+		cFailures
 	};
 	lane.add = (a: ILaneAdd): bigint => {
 		const tip = w.tip();
@@ -808,4 +860,607 @@ export function rowsApiOf(w: IProfileForwardWorld): IRowsApi {
 		.assetForwardRows;
 	if (!rows || typeof rows.put !== 'function') missing('assetForwardRows');
 	return rows;
+}
+
+// ---------------------------------------------------------------------------
+// #2187 Step 5b1 (contract section 13 with v1.1): C pays through B toward a
+// stand-in outgoing plain final lane G from B to a payee D. Opt-in: the
+// lane is installed only with `outLane`, and nothing above changes for a
+// world without it.
+// ---------------------------------------------------------------------------
+
+/** D's identity key, the payee behind G. */
+export const PAYEE_KEY = Buffer.alloc(32, 0xd4);
+/** D's node id. */
+export const PAYEE = getPublicKey(PAYEE_KEY).toString('hex');
+/** The session key of C's onions. */
+export const C_SESSION = Buffer.alloc(32, 0x5c);
+/** D's failure code by default: temporary_node_failure (NODE, no data). */
+export const PAYEE_FAILURE = 0x2000 | 2;
+
+/** One add B made over G, as G recorded it. */
+export interface IOutLaneAdd {
+	/** The id G gave it, or -1 for a refused add. */
+	id: bigint;
+	amountMsat: bigint;
+	paymentHash: Buffer;
+	cltvExpiry: number;
+	onion: Buffer;
+	options?: Record<string, unknown>;
+	/** What G answered: "ok", or the refusal's text. */
+	answer: string;
+}
+/** The stand-in outgoing plain final channel G from B to D. */
+export interface IOutLane {
+	id: Buffer;
+	/** B's local alias of G, in B's forwarding map from its restore. */
+	alias: Buffer;
+	/** G's next local id at B. */
+	next: bigint;
+	/** Every add B made over G, answered or refused. */
+	adds: IOutLaneAdd[];
+	/** The offered HTLCs G lists, by id. */
+	offered: Map<bigint, IOutLaneAdd>;
+	/** The listing row's state at B (NORMAL unless a test moves it). */
+	state: ChannelState;
+	/** Opt-in: "G add <id>" pushed here at each add G takes. */
+	trace?: string[];
+	/** D's shared secret of each of C's onions, by payment hash hex (cAdd). */
+	secrets: Map<string, Buffer>;
+	/** D fulfils `id`: B's manager records the preimage, then emits htlc:fulfilled. */
+	fulfil(id: bigint, preimage: Buffer): void;
+	/** D fails `id` under D's key (default PAYEE_FAILURE): the offer removed, then htlc:failed. */
+	fail(id: bigint, code?: number): void;
+	/** The next add over G is refused with `error`. */
+	refuse(error: string): void;
+	/** G forgets `id`, as if its add never staged: the offer goes and the next id is `id` again (S5). */
+	forget(id: bigint): void;
+}
+/** C's add to B (`cAdd`). */
+export interface ICAdd {
+	/** The next hop the onion names at B. */
+	scid: Buffer;
+	preimage: Buffer;
+	/** Default 7 units of ASSET. */
+	allocations?: { assetId: string; units: bigint }[];
+	hostRecord?: Buffer;
+	/** What the onion asks B to forward (default 5,000 msat). */
+	amountMsat?: bigint;
+	/** The carrier of C's HTLC (default 1,000,000 msat). */
+	carrierMsat?: bigint;
+	/** C's HTLC's expiry (default the outgoing one plus 40). */
+	cltv?: number;
+	/** The outgoing expiry (default the tip plus 144). */
+	outgoingCltv?: number;
+}
+/** What C's add was. */
+export interface ICAdded {
+	/** C's id of the HTLC. */
+	id: bigint;
+	hash: Buffer;
+	/** C's admission answered ok. */
+	ok: boolean;
+	cltv: number;
+	outgoingCltv: number;
+}
+/** One failure C read. */
+export interface ICFailure {
+	id: bigint;
+	origin?: number;
+	code?: number;
+	data?: Buffer;
+	malformed?: number;
+}
+
+function newOutLane(): IOutLane {
+	return {
+		id: Buffer.alloc(32, 0xd1),
+		alias: Buffer.alloc(8, 0x2d),
+		next: 0n,
+		adds: [],
+		offered: new Map(),
+		state: ChannelState.NORMAL,
+		secrets: new Map(),
+		fulfil: (): void => missing('outLane (profileForwardWorld outLane)'),
+		fail: (): void => missing('outLane (profileForwardWorld outLane)'),
+		refuse: (): void => missing('outLane (profileForwardWorld outLane)'),
+		forget: (): void => missing('outLane (profileForwardWorld outLane)')
+	};
+}
+
+/**
+ * Step 1's seams for an outgoing plain final channel G at B
+ * (final-forward-world.ts's lanes): its update status, alias, listing row
+ * and peer, its offers, and B's adds over it, refusing what a final add
+ * refuses. D's fulfils and fails reach B's node through B's manager.
+ */
+function installOutLane(node: LightningNode, lane: IOutLane): void {
+	const cm = node.getChannelManager() as unknown as Record<
+		string,
+		(...a: never[]) => unknown
+	> & {
+		emit(...a: unknown[]): boolean;
+		recordPreimage(h: Buffer, p: Buffer): void;
+	};
+	const orig = {
+		info: cm.finalOpeningInfo.bind(cm) as (id?: Buffer) => IChannelInfo[],
+		status: cm.finalUpdateStatus.bind(cm) as (id: string) => unknown,
+		aliases: cm.finalAliases.bind(cm) as (
+			id?: Buffer
+		) => { channelId: Buffer; local?: Buffer; peer?: Buffer }[],
+		peer: cm.getPeerForChannel.bind(cm) as (id: Buffer) => string | undefined,
+		add: cm.addHtlc.bind(cm) as (...a: unknown[]) => ChannelResult,
+		offered: cm.finalOfferedHtlc.bind(cm) as (
+			id: string,
+			htlcId: bigint,
+			hash: Buffer
+		) => unknown,
+		undelivered: cm.finalFulfilUndelivered.bind(cm) as (
+			id: string,
+			htlcId: bigint
+		) => boolean
+	};
+	const isG = (id: Buffer | string): boolean =>
+		typeof id === 'string'
+			? id === lane.id.toString('hex')
+			: Buffer.isBuffer(id) && id.equals(lane.id);
+	let refusal: string | undefined;
+	const row = (): { channelId: Buffer; local: Buffer } => ({
+		channelId: Buffer.from(lane.id),
+		local: Buffer.from(lane.alias)
+	});
+	const stubs: Record<string, unknown> = {
+		finalOpeningInfo: (id?: Buffer): IChannelInfo[] =>
+			id && isG(id)
+				? [
+						{
+							channelId: Buffer.from(lane.id),
+							channelType: Buffer.from('0100000000000000000000', 'hex'),
+							peerPubkey: PAYEE,
+							state: lane.state,
+							localBalanceMsat: 50_000_000n,
+							remoteBalanceMsat: 50_000_000n,
+							fundingSatoshis: 100_000n,
+							shortChannelId: lane.alias.toString('hex'),
+							htlcUsable: lane.state === ChannelState.NORMAL,
+							spendableOutboundMsat: 40_000_000n,
+							isPrivate: true,
+							htlcCount: lane.offered.size
+						} as unknown as IChannelInfo
+				  ]
+				: id
+				? orig.info(id)
+				: orig.info(),
+		finalAliases: (
+			id?: Buffer
+		): { channelId: Buffer; local?: Buffer; peer?: Buffer }[] =>
+			id ? (isG(id) ? [row()] : orig.aliases(id)) : [...orig.aliases(), row()],
+		finalUpdateStatus: (id: string): unknown =>
+			isG(id)
+				? {
+						nextLocalHtlcId: lane.next,
+						nextPeerHtlcId: 0n,
+						localHeight: 1n,
+						remoteHeight: 1n,
+						localBalanceMsat: 50_000_000n,
+						remoteBalanceMsat: 50_000_000n,
+						spendableOutboundMsat: 40_000_000n,
+						pending: null,
+						needsPeerCommitment: false,
+						htlcs: [...lane.offered.values()].map((h) => ({
+							id: h.id,
+							offeredBy: 'local',
+							amountMsat: h.amountMsat,
+							paymentHash: h.paymentHash,
+							cltvExpiry: h.cltvExpiry,
+							onionPacket: h.onion
+						}))
+				  }
+				: orig.status(id),
+		getPeerForChannel: (id: Buffer): string | undefined =>
+			isG(id) ? PAYEE : orig.peer(id),
+		finalOfferedHtlc: (id: string, htlcId: bigint, hash: Buffer): unknown => {
+			if (!isG(id)) return orig.offered(id, htlcId, hash);
+			const h = lane.offered.get(htlcId);
+			return h && h.paymentHash.equals(hash)
+				? {
+						amountMsat: h.amountMsat,
+						cltvExpiry: h.cltvExpiry,
+						onChain: false,
+						terminal: false
+				  }
+				: null;
+		},
+		finalFulfilUndelivered: (id: string, htlcId: bigint): boolean =>
+			isG(id) ? false : orig.undelivered(id, htlcId),
+		addHtlc: (
+			id: Buffer,
+			amountMsat: bigint,
+			paymentHash: Buffer,
+			cltvExpiry: number,
+			onion: Buffer,
+			...rest: unknown[]
+		): ChannelResult => {
+			if (!isG(id))
+				return orig.add(
+					id,
+					amountMsat,
+					paymentHash,
+					cltvExpiry,
+					onion,
+					...rest
+				);
+			const options = rest[2] as Record<string, unknown> | undefined;
+			const add: IOutLaneAdd = {
+				id: -1n,
+				amountMsat,
+				paymentHash: Buffer.from(paymentHash),
+				cltvExpiry,
+				onion: Buffer.from(onion),
+				...(options && { options: { ...options } }),
+				answer: 'ok'
+			};
+			lane.adds.push(add);
+			const refused = (error: string): ChannelResult => {
+				add.answer = error;
+				return { ok: false, actions: [], error, admissionRejected: true };
+			};
+			if (
+				options?.customRecords ||
+				options?.forwardOf ||
+				options?.forwardTerms ||
+				(options?.expectedHtlcId !== undefined &&
+					options.expectedHtlcId !== lane.next)
+			)
+				return refused('Final HTLC parameters cannot be admitted');
+			if (refusal !== undefined) {
+				const error = refusal;
+				refusal = undefined;
+				return refused(error);
+			}
+			add.id = lane.next++;
+			lane.offered.set(add.id, add);
+			lane.trace?.push(`G add ${add.id}`);
+			return { ok: true, actions: [] };
+		}
+	};
+	Object.assign(cm, stubs);
+	lane.fulfil = (id: bigint, preimage: Buffer): void => {
+		lane.offered.delete(id);
+		cm.recordPreimage(sha256(preimage), preimage);
+		cm.emit('htlc:fulfilled', Buffer.from(lane.id), id, preimage, true);
+	};
+	lane.fail = (id: bigint, code = PAYEE_FAILURE): void => {
+		const h = lane.offered.get(id);
+		if (!h) throw new Error('outLane: no such offer to fail');
+		// D's failure under D's shared secret of C's onion (cAdd keeps it).
+		const secret = lane.secrets.get(h.paymentHash.toString('hex'));
+		if (!secret) throw new Error('outLane: no onion of C for this hash');
+		lane.offered.delete(id);
+		cm.emit(
+			'htlc:failed',
+			Buffer.from(lane.id),
+			id,
+			createFailureMessage(secret, code),
+			undefined
+		);
+	};
+	lane.refuse = (error: string): void => {
+		refusal = error;
+	};
+	lane.forget = (id: bigint): void => {
+		lane.offered.delete(id);
+		lane.next = id;
+	};
+}
+
+/** C's manager's ends of its adds, read under C's session key toward B and D. */
+function listenC(
+	node: LightningNode,
+	pairOf: () => IConversionPair,
+	side: 0 | 1,
+	into: { cFulfilled: string[]; cFailed: string[]; cFailures: ICFailure[] }
+): void {
+	const m = node.getChannelManager() as unknown as {
+		on(e: string, f: (...a: never[]) => void): void;
+	};
+	m.on(
+		'htlc:fulfilled',
+		(_id: Buffer, htlcId: bigint, preimage: Buffer): void => {
+			into.cFulfilled.push(`${htlcId} ${hex8(preimage)}`);
+		}
+	);
+	m.on(
+		'htlc:failed',
+		(_id: Buffer, htlcId: bigint, reason: Buffer, malformed?: number): void => {
+			if (malformed !== undefined) {
+				into.cFailures.push({ id: htlcId, malformed });
+				into.cFailed.push(`${htlcId} malformed ${malformed}`);
+				return;
+			}
+			const p = pairOf();
+			const read = decryptFailureMessage(
+				computeSharedSecrets(C_SESSION, [
+					Buffer.from(p.nodeIds[(1 - side) as 0 | 1], 'hex'),
+					getPublicKey(PAYEE_KEY)
+				]).sharedSecrets,
+				reason
+			);
+			into.cFailures.push({
+				id: htlcId,
+				origin: read?.originIndex,
+				code: read?.failure.failureCode,
+				data: read?.failure.failureData
+			});
+			into.cFailed.push(
+				`${htlcId} origin ${String(read?.originIndex)} code ${String(
+					read?.failure.failureCode
+				)}`
+			);
+		}
+	);
+}
+
+/**
+ * C's add to B over the profile (contract section 13): C's manager admits
+ * it at C's next id with its allocations and record, its onion naming
+ * `scid` at B, then D. D's shared secret is kept for `outLane.fail`.
+ */
+function cAddOf(w: IProfileForwardWorld, o: ICAdd): ICAdded {
+	const tip = w.tip();
+	const amountMsat = o.amountMsat ?? 5_000n;
+	const outgoingCltv = o.outgoingCltv ?? tip + 144;
+	const cltv = o.cltv ?? outgoingCltv + 40;
+	const hash = sha256(o.preimage);
+	const keys = [
+		Buffer.from(w.p.nodeIds[w.B.side], 'hex'),
+		getPublicKey(PAYEE_KEY)
+	];
+	const onion = encodeOnionPacket(
+		constructOnionPacket(
+			C_SESSION,
+			[
+				{
+					pubkey: keys[0],
+					payload: {
+						amountToForwardMsat: amountMsat,
+						outgoingCltvValue: outgoingCltv,
+						shortChannelId: o.scid
+					}
+				},
+				{
+					pubkey: keys[1],
+					payload: {
+						amountToForwardMsat: amountMsat,
+						outgoingCltvValue: outgoingCltv,
+						paymentSecret: Buffer.alloc(32, 7),
+						totalMsat: amountMsat
+					}
+				}
+			],
+			hash
+		)
+	);
+	w.outLane.secrets.set(
+		hash.toString('hex'),
+		computeSharedSecrets(C_SESSION, keys).sharedSecrets[1]
+	);
+	const id = nextIdOf(w.C.store, w.p.id);
+	const result = (
+		w.C.manager.addHtlc.bind(w.C.manager) as unknown as (
+			...a: unknown[]
+		) => ChannelResult
+	)(
+		w.p.channelId,
+		o.carrierMsat ?? 1_000_000n,
+		hash,
+		cltv,
+		onion,
+		undefined,
+		undefined,
+		{
+			expectedHtlcId: id,
+			allocations: o.allocations ?? [{ assetId: ASSET, units: 7n }],
+			...(o.hostRecord && { hostRecord: o.hostRecord })
+		}
+	);
+	return { id, hash, ok: result.ok === true, cltv, outgoingCltv };
+}
+
+/** B's row of C's HTLC `id`, decoded, or undefined. */
+export function cRowOf(
+	w: IProfileForwardWorld,
+	id: bigint
+): IStoredRow['row'] | undefined {
+	return w.rows().find((r) => r.key === `asset_forward:row:${w.p.id}:${id}`)
+		?.row;
+}
+
+/**
+ * B's writes and admissions in order (sections 3 and 4): "row <changes>"
+ * for each `asset_forward:row:` put, its changed fields against what the
+ * store held ("+ask", "+in", "+taken", "+in.valueMsat", "+in.decision",
+ * "+in.resolution", "+in.outEnded", "+in.ended", "+ends.incoming",
+ * "-ends.outgoing", ...), "row delete", "commit <types>" for each recovery
+ * commit B's node makes (committed or not), "outbox <change>" for each
+ * outbox record of the profile channel, and "G add <id>". Opt-in.
+ */
+export function orderOf(w: IProfileForwardWorld): string[] {
+	const into: string[] = [];
+	const store = w.B.store as unknown as Record<
+		string,
+		(...a: unknown[]) => unknown
+	>;
+	const read = (key: string): Record<string, unknown> | undefined => {
+		const hit = w.B.store.loadMetadataByPrefix(key).find((r) => r.key === key);
+		return hit && (JSON.parse(hit.value) as Record<string, unknown>);
+	};
+	const fields = (
+		r: Record<string, unknown> | undefined
+	): Map<string, string> => {
+		const out = new Map<string, string>();
+		for (const k of ['ask', 'taken', 'out'])
+			if (r?.[k] !== undefined) out.set(k, JSON.stringify(r[k]));
+		for (const k of ['in', 'ends'])
+			for (const [k2, v2] of Object.entries(
+				(r?.[k] as Record<string, unknown> | undefined) ?? {}
+			))
+				out.set(`${k}.${k2}`, JSON.stringify(v2));
+		return out;
+	};
+	const save = store.saveMetadata.bind(w.B.store);
+	store.saveMetadata = (
+		key: unknown,
+		value: unknown,
+		...a: unknown[]
+	): unknown => {
+		const k = String(key);
+		if (!k.startsWith('asset_forward:row:')) return save(key, value, ...a);
+		const before = fields(read(k));
+		const out = save(key, value, ...a);
+		const after = fields(JSON.parse(String(value)) as Record<string, unknown>);
+		const changes: string[] = [];
+		for (const [f, v] of after)
+			if (!before.has(f)) changes.push('+' + f);
+			else if (before.get(f) !== v) changes.push('~' + f);
+		for (const f of before.keys()) if (!after.has(f)) changes.push('-' + f);
+		into.push(`row ${changes.sort().join(' ')}`.trim());
+		return out;
+	};
+	const del = store.deleteMetadata.bind(w.B.store);
+	store.deleteMetadata = (key: unknown, ...a: unknown[]): unknown => {
+		const out = del(key, ...a);
+		if (String(key).startsWith('asset_forward:row:')) into.push('row delete');
+		return out;
+	};
+	const append = store.appendAssetSpliceEvent.bind(w.B.store);
+	store.appendAssetSpliceEvent = (id: unknown, ...a: unknown[]): unknown => {
+		const record = a[1] as { kind?: string } | undefined;
+		if (id !== w.p.id || record?.kind !== 'asset-update-outbox')
+			return append(id, ...a);
+		const before = pendingOf(w.B.store, w.p.id);
+		const out = append(id, ...a);
+		const added = pendingOf(w.B.store, w.p.id).filter(
+			(c) => !before.includes(c)
+		);
+		into.push(`outbox ${added.join(' ')}`.trim());
+		return out;
+	};
+	const recovery = (
+		w.B.node as unknown as {
+			recovery: {
+				commit: (input: { mutations: { type: string }[] }) => unknown;
+			};
+		}
+	).recovery;
+	const commit = recovery.commit.bind(recovery);
+	recovery.commit = (input): unknown => {
+		into.push(`commit ${input.mutations.map((m) => m.type).join(',')}`);
+		return commit(input);
+	};
+	w.outLane.trace = into;
+	return into;
+}
+
+/**
+ * A stop of B at the profile channel (v1.1 MUST-2): while `dead`, every
+ * recovery commit of B's node is refused, every write of an
+ * `asset_forward:` key throws "stop", and B's manager's fulfillHtlc and
+ * failHtlc on the profile channel throw "stop" (the outbox's admission is a
+ * journal append, which the commits do not cover). `at` sets the flag:
+ * `fulfil` at the profile fulfillHtlc itself, `commit` when a commit's
+ * types answer true (that commit refused), `row` right after a row write
+ * that answers true. `lift` puts the store back before a crash.
+ */
+export function stopProfileB(
+	w: IProfileForwardWorld,
+	at: {
+		fulfil?: boolean;
+		commit?: (types: string[]) => boolean;
+		row?: (row: Record<string, unknown>) => boolean;
+	} = {}
+): { dead: { value: boolean }; lift(): void } {
+	const dead = { value: false };
+	const recovery = (
+		w.B.node as unknown as {
+			recovery: {
+				commit: (input: { mutations: { type: string }[] }) => unknown;
+			};
+		}
+	).recovery;
+	const commit = recovery.commit.bind(recovery);
+	recovery.commit = (input): unknown => {
+		if (!dead.value && at.commit?.(input.mutations.map((m) => m.type)))
+			dead.value = true;
+		if (dead.value)
+			return { committed: false, error: new Error('stop'), released: [] };
+		return commit(input);
+	};
+	const store = w.B.store as unknown as Record<string, unknown>;
+	const kept = ['saveMetadata', 'deleteMetadata'].map(
+		(name): [string, boolean, unknown] => [
+			name,
+			Object.prototype.hasOwnProperty.call(store, name),
+			store[name]
+		]
+	);
+	for (const [name, , before] of kept) {
+		const call = (before as (...a: unknown[]) => unknown).bind(w.B.store);
+		store[name] = (key: string, ...a: unknown[]): unknown => {
+			if (dead.value && key.startsWith('asset_forward:'))
+				throw new Error('stop');
+			const out = call(key, ...a);
+			if (
+				name === 'saveMetadata' &&
+				key.startsWith('asset_forward:row:') &&
+				at.row?.(JSON.parse(String(a[0])) as Record<string, unknown>)
+			)
+				dead.value = true;
+			return out;
+		};
+	}
+	const m = w.B.manager as unknown as Record<
+		string,
+		(id: Buffer, ...a: unknown[]) => unknown
+	>;
+	for (const name of ['fulfillHtlc', 'failHtlc']) {
+		const call = m[name].bind(w.B.manager);
+		m[name] = (id: Buffer, ...a: unknown[]): unknown => {
+			if (Buffer.isBuffer(id) && id.equals(w.p.channelId)) {
+				if (name === 'fulfillHtlc' && at.fulfil) dead.value = true;
+				if (dead.value) throw new Error('stop');
+			}
+			return call(id, ...a);
+		};
+	}
+	return {
+		dead,
+		lift(): void {
+			for (const [name, has, before] of kept)
+				if (has) store[name] = before;
+				else delete store[name];
+		}
+	};
+}
+
+/** B's manager refuses its next `n` fulfils or fails on the profile channel (S3, S4, T1). */
+export function refuseProfileB(
+	w: IProfileForwardWorld,
+	what: 'fulfillHtlc' | 'failHtlc',
+	n = 1
+): { refused: number } {
+	const count = { refused: 0 };
+	const m = w.B.manager as unknown as Record<
+		string,
+		(id: Buffer, ...a: unknown[]) => unknown
+	>;
+	const call = m[what].bind(w.B.manager);
+	m[what] = (id: Buffer, ...a: unknown[]): unknown => {
+		if (Buffer.isBuffer(id) && id.equals(w.p.channelId) && count.refused < n) {
+			count.refused++;
+			return { ok: false, actions: [], error: 'refused by the test' };
+		}
+		return call(id, ...a);
+	};
+	return count;
 }

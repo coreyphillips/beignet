@@ -42,6 +42,27 @@ export interface IAssetForwardOut {
 	ended?: AssetForwardEnded;
 }
 
+/**
+ * The incoming leg of a forward on a channel of the profile (#2187 Step
+ * 5b1, section 3 with v1.1 MUST-1 and SHOULD-1).
+ */
+export interface IAssetForwardIn {
+	/** The incoming HTLC's carrier. */
+	wireAmountMsat: bigint;
+	allocations: IAssetUpdateAmount[];
+	hostRecord?: Buffer;
+	/** The host's worth of it, whatever the hooks (history needs it). */
+	valueMsat?: bigint;
+	/** Written before its fail is admitted. */
+	decision?: 'fail';
+	/** What this node admitted for it. */
+	resolution?: 'fulfill' | 'fail';
+	/** How a plain final outgoing leg ended, whatever the hooks. */
+	outEnded?: AssetForwardEnded;
+	/** Written with its own end, once its removal is irrevocable. */
+	ended?: 'fulfilled' | 'failed';
+}
+
 /** One forward's row, by its incoming HTLC (section 2). */
 export interface IAssetForwardRow extends ILedgerRecord {
 	/** `<inChannelHex>:<inHtlcId>`. */
@@ -50,11 +71,12 @@ export interface IAssetForwardRow extends ILedgerRecord {
 	paymentHash: Buffer;
 	inChannelId: Buffer;
 	inHtlcId: bigint;
-	/** A plain final inbound's ask mark. */
+	/** A plain final or profile inbound's ask mark. */
 	ask?: { shortChannelId: Buffer; amountToForwardMsat: bigint };
 	/** The host answered with terms (a host with onForwardLegResolved only). */
 	taken?: { incomingValueMsat?: bigint };
 	out?: IAssetForwardOut;
+	in?: IAssetForwardIn;
 	/** Leg ends owed to the host, one a leg for one try (v1.1 MUST-2). */
 	ends?: {
 		incoming?: IAuxiliaryForwardLegResolution;
@@ -98,6 +120,13 @@ const obj = (v: unknown): Json =>
 		: fail();
 const opt = <T>(v: unknown, read: (x: unknown) => T): T | undefined =>
 	v === undefined ? undefined : read(v);
+/** One of `values`, or absent; anything else is unreadable. */
+function oneOf<T extends string>(
+	...values: T[]
+): (v: unknown) => T | undefined {
+	return (v: unknown): T | undefined =>
+		v === undefined ? undefined : values.includes(v as T) ? (v as T) : fail();
+}
 
 const encodeAllocations = (a: readonly IAssetUpdateAmount[]): Json[] =>
 	a.map((x): Json => ({ assetId: x.assetId, units: x.units.toString() }));
@@ -176,6 +205,39 @@ function decodeEnd(v: unknown): IAuxiliaryForwardLegResolution {
 	};
 }
 
+function encodeIn(i: IAssetForwardIn): Json {
+	return {
+		wireAmountMsat: i.wireAmountMsat.toString(),
+		allocations: encodeAllocations(i.allocations),
+		...(i.hostRecord && { hostRecord: i.hostRecord.toString('hex') }),
+		...(i.valueMsat !== undefined && { valueMsat: i.valueMsat.toString() }),
+		...(i.decision && { decision: i.decision }),
+		...(i.resolution && { resolution: i.resolution }),
+		...(i.outEnded && { outEnded: i.outEnded }),
+		...(i.ended && { ended: i.ended })
+	};
+}
+
+function decodeIn(v: unknown): IAssetForwardIn {
+	const o = obj(v);
+	const hostRecord = opt(o.hostRecord, buf);
+	const valueMsat = opt(o.valueMsat, big);
+	const decision = oneOf('fail')(o.decision);
+	const resolution = oneOf('fulfill', 'fail')(o.resolution);
+	const outEnded = oneOf('fulfilled', 'failed', 'never-offered')(o.outEnded);
+	const ended = oneOf('fulfilled', 'failed')(o.ended);
+	return {
+		wireAmountMsat: big(o.wireAmountMsat),
+		allocations: decodeAllocations(o.allocations),
+		...(hostRecord && { hostRecord }),
+		...(valueMsat !== undefined && { valueMsat }),
+		...(decision && { decision }),
+		...(resolution && { resolution }),
+		...(outEnded && { outEnded }),
+		...(ended && { ended })
+	};
+}
+
 /**
  * The rows' codec: JSON with bigints as decimal strings and Buffers as hex.
  * A row decodes with every field it knows read exactly, or not at all
@@ -218,6 +280,7 @@ export const assetForwardCodec: ILedgerCodec<IAssetForwardRow> = {
 					...(out.ended && { ended: out.ended })
 				}
 			}),
+			...(r.in && { in: encodeIn(r.in) }),
 			...(r.ends &&
 				(r.ends.incoming || r.ends.outgoing) && {
 					ends: {
@@ -246,6 +309,7 @@ export const assetForwardCodec: ILedgerCodec<IAssetForwardRow> = {
 			const outgoing = ends && opt(ends.outgoing, decodeEnd);
 			const takenValue = taken && opt(taken.incomingValueMsat, big);
 			const hostRecord = out && opt(out.hostRecord, buf);
+			const inLeg = opt(o.in, decodeIn);
 			return {
 				id: text(o.id),
 				state: o.state === 'open' ? 'open' : fail(),
@@ -276,6 +340,7 @@ export const assetForwardCodec: ILedgerCodec<IAssetForwardRow> = {
 						...(ended && { ended })
 					}
 				}),
+				...(inLeg && { in: inLeg }),
 				...((incoming || outgoing) && {
 					ends: {
 						...(incoming && { incoming }),
