@@ -2857,7 +2857,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * 'fulfil-undelivered', 'fulfilled' with its preimage, 'failed', 'closed'
 	 * (never offered) or 'none' (no add of it with `paymentHash`). Undefined
 	 * off the profile, before any read. The node reads a forward's outgoing
-	 * leg by it, never by an absence.
+	 * leg by it, never by an absence. An add still offered that the chain
+	 * timed out reads 'timed-out' (#2187 Step 6a, section 4.4).
 	 */
 	assetPaymentsOfferedEnd(
 		channelId: Buffer,
@@ -2871,18 +2872,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					| 'fulfilled'
 					| 'failed'
 					| 'closed'
-					| 'none';
+					| 'none'
+					| 'timed-out';
 				preimage?: Buffer;
 		  }
 		| undefined {
 		const idHex = channelId.toString('hex');
 		if (!this.assetPaymentsChannel(idHex)) return undefined;
-		return assetUpdateOfferedEnd(
-			this.config.finalOpening!.storage,
-			idHex,
-			htlcId,
-			paymentHash
-		);
+		const storage = this.config.finalOpening!.storage;
+		const read = assetUpdateOfferedEnd(storage, idHex, htlcId, paymentHash);
+		// The chain's record, the existing htlc-timeout key, read with no write.
+		return read.end === 'offered' &&
+			paymentHash &&
+			storage.finalHtlcTimedOut(idHex, paymentHash, htlcId)
+			? { end: 'timed-out' }
+			: read;
 	}
 
 	/**
@@ -2906,6 +2910,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				onion?: Buffer;
 				hostRecord?: Buffer;
 				resolved?: 'fulfill' | 'fail';
+				onChain?: true;
 		  }
 		| undefined {
 		const idHex = channelId.toString('hex');
@@ -2931,7 +2936,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			...(own && {
 				resolved:
 					own.kind === 'fulfill' ? ('fulfill' as const) : ('fail' as const)
-			})
+			}),
+			// The channel is going to the chain (#2187 Step 6a, section 6).
+			...(this.finalChannelClosing(idHex) && { onChain: true as const })
 		};
 	}
 

@@ -194,6 +194,7 @@ property IFinalOutputClaim.assetBalanceOutput?: boolean
 property IFinalOutputClaim.child?: (tx: bitcoinjs-lib#Transaction, inputIndex: number) => IFinalOutputClaim | null
 property IFinalOutputClaim.confirmAssetPayout?: (spend: bitcoinjs-lib#Transaction) => Promise<boolean>
 property IFinalOutputClaim.confirmedOnly?: boolean
+property IFinalOutputClaim.failBackDepth?: number
 property IFinalOutputClaim.htlcId?: bigint
 property IFinalOutputClaim.matchesAssetPayout?: (spend: bitcoinjs-lib#Transaction) => boolean
 property IFinalOutputClaim.outputIndex: number
@@ -1031,7 +1032,9 @@ property chain.IChainWatcherConfig.backend: chain.IChainBackend
 property chain.IChainWatcherConfig.channelManager: chain.IChainWatcherChannelManager
 property chain.IChainWatcherConfig.confirmedTxCacheBytes?: number
 property chain.IChainWatcherConfig.destinationScript?: Buffer
-property chain.IChainWatcherConfig.finalOutputClaims?: (channelId: Buffer, parent: bitcoinjs-lib#Transaction, destination: Buffer, feeRate: number, trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void) => IFinalOutputClaim[]
+property chain.IChainWatcherConfig.finalAssetClaimed?: (id: Buffer, hash: Buffer, htlcId: bigint, preimage: Buffer) => void
+property chain.IChainWatcherConfig.finalAssetTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void
+property chain.IChainWatcherConfig.finalOutputClaims?: (channelId: Buffer, parent: bitcoinjs-lib#Transaction, destination: Buffer, feeRate: number, trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void, absent?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void) => IFinalOutputClaim[]
 property chain.IChainWatcherConfig.finalPreimage?: (hash: Buffer, preimage: Buffer) => void
 property chain.IChainWatcherConfig.finalTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void
 property chain.IChainWatcherConfig.getSweepFeeRatePerVbyte?: () => number
@@ -1688,8 +1691,8 @@ method channel.ChannelManager.assetOpeningAnchor(id: string, txid?: string): { m
 method channel.ChannelManager.assetOpeningCollateral(id: Buffer): { funded: boolean; payoutSpent: boolean; } | undefined
 method channel.ChannelManager.assetPaymentsChannelInfo(channelId: Buffer): channel.IAuxiliaryChannelInfo | undefined
 method channel.ChannelManager.assetPaymentsOffered(channelId: Buffer): { htlcs: { id: bigint; paymentHash: Buffer; amountMsat: bigint; cltvExpiry: number; }[]; nextLocalHtlcId: bigint; } | undefined
-method channel.ChannelManager.assetPaymentsOfferedEnd(channelId: Buffer, htlcId: bigint, paymentHash?: Buffer): { end: 'offered' | 'fulfil-undelivered' | 'fulfilled' | 'failed' | 'closed' | 'none'; preimage?: Buffer; } | undefined
-method channel.ChannelManager.assetPaymentsReceivedHtlc(channelId: Buffer, htlcId: bigint): { amountMsat: bigint; paymentHash: Buffer; cltvExpiry: number; allocations: channel.IAssetUpdateAmount[]; onion?: Buffer; hostRecord?: Buffer; resolved?: 'fulfill' | 'fail'; } | undefined
+method channel.ChannelManager.assetPaymentsOfferedEnd(channelId: Buffer, htlcId: bigint, paymentHash?: Buffer): { end: 'offered' | 'fulfil-undelivered' | 'fulfilled' | 'failed' | 'closed' | 'none' | 'timed-out'; preimage?: Buffer; } | undefined
+method channel.ChannelManager.assetPaymentsReceivedHtlc(channelId: Buffer, htlcId: bigint): { amountMsat: bigint; paymentHash: Buffer; cltvExpiry: number; allocations: channel.IAssetUpdateAmount[]; onion?: Buffer; hostRecord?: Buffer; resolved?: 'fulfill' | 'fail'; onChain?: true; } | undefined
 method channel.ChannelManager.assetPaymentsReceiving(channelId: Buffer): { now: boolean; later: boolean; maxHtlcs: number; } | undefined
 method channel.ChannelManager.attachToPeerManager(peerManager: transport.PeerManager): void
 method channel.ChannelManager.autoSignAndSendCommitment(channelId: Buffer): channel.ChannelResult

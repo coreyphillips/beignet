@@ -40,6 +40,13 @@ type AssetClaimBuilder =
 	typeof import('./asset-opening-claims').assetOpeningOutputClaims;
 type ProfileClaims = import('./asset-htlc-claims').IProfileClaims;
 
+/**
+ * The depth at which an offered asset HTLC of the private splice profile
+ * ends failed on the chain (#2187 Step 6a, section 4.1): the node's
+ * ASSET_FORWARD_FAIL_BACK_DEPTH.
+ */
+export const ASSET_HTLC_FAIL_BACK_DEPTH = 6;
+
 export interface IFinalOutputClaim {
 	outputIndex: number;
 	relativeDelay: number;
@@ -59,6 +66,8 @@ export interface IFinalOutputClaim {
 	sponsor?: boolean;
 	paymentHash?: Buffer;
 	htlcId?: bigint;
+	/** The depth at which a spend of this offered asset HTLC's output that shows no preimage ends it failed (#2187 Step 6a). */
+	failBackDepth?: number;
 	child?: (tx: Transaction, inputIndex: number) => IFinalOutputClaim | null;
 }
 
