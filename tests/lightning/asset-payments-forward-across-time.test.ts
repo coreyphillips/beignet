@@ -13,8 +13,11 @@
  *   jumped to 20 blocks from C's expiry, nothing; jumped to 19, the scan
  *   fails C, 4110.
  * - T2: D holds: jumped to 20, 19 and 18 blocks from C's expiry, no fail of
- *   C, no FORWARD_TIMEOUT_FORCE_CLOSE, both channels listed CHANNEL_READY
- *   (no close, no exit), the link and the row kept.
+ *   C, no FORWARD_TIMEOUT_FORCE_CLOSE, the link and the row kept. Since
+ *   #2187 Step 6a (contract section 2) the deadline arm exits ch2 at the
+ *   out's expiry plus 6, so it is listed FORCE_CLOSED from 20, and ch1 at
+ *   C's expiry less the claim buffer, so from 18; before 6a both were
+ *   listed CHANNEL_READY at all three heights.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -87,7 +90,7 @@ describe('Routed asset payments: forwards between two channels of the private sp
 		});
 	});
 
-	it("T2 (v1.1 MUST-1). D holds: jumped to 20, 19 and 18 blocks from C's expiry, no fail of C, no FORWARD_TIMEOUT_FORCE_CLOSE, both channels CHANNEL_READY, the link and the row kept", async () => {
+	it("T2 (v1.1 MUST-1). D holds: jumped to 20, 19 and 18 blocks from C's expiry, no fail of C, no FORWARD_TIMEOUT_FORCE_CLOSE, ch2 exited (Step 6a) and ch1 at 18, the link and the row kept", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			const { id, cltv, k } = await shortAdd(w, 102);
@@ -95,10 +98,15 @@ describe('Routed asset payments: forwards between two channels of the private sp
 			w.B.node.on('node:error', (e: { code?: string }) =>
 				errors.push(String(e.code))
 			);
-			const listed = [
-				`${hex8(w.p.channelId)} CHANNEL_READY`,
-				`${hex8(w.second.channelId)} CHANNEL_READY`
-			].sort();
+			// Step 6a's deadline arm: ch2 at the out's expiry plus 6 (C's
+			// expiry less 34), ch1 at C's expiry less 18.
+			const listed = (left: number): string[] =>
+				[
+					`${hex8(w.p.channelId)} ${
+						left <= 18 ? 'FORCE_CLOSED' : 'CHANNEL_READY'
+					}`,
+					`${hex8(w.second.channelId)} FORCE_CLOSED`
+				].sort();
 			for (const left of [20, 19, 18]) {
 				await w.jump(cltv - left);
 				expect(w.cFailed, String(left)).to.deep.equal([]);
@@ -115,7 +123,7 @@ describe('Routed asset payments: forwards between two channels of the private sp
 						.map((c) => `${hex8(c.channelId)} ${String(c.state)}`)
 						.sort(),
 					String(left)
-				).to.deep.equal(listed);
+				).to.deep.equal(listed(left));
 			}
 			w.close();
 		});
