@@ -637,6 +637,14 @@ export class AssetSpliceUpdateTransport {
 		if (h.inProgress && !this.stalledPeer(id, p, h.nextNumber))
 			throw Error('Another asset update is awaiting settlement');
 		const s = this.remember(id, p, h.nextNumber, true, raw);
+		// #2187 Step 6a (v1.1 SHOULD-4): the pump's block step reads this
+		// side's record until it stages, so a stalled one is dropped
+		// whatever the outbox holds.
+		try {
+			if (s.version === 2 && this.payments?.enabled(id)) this.outboxed.add(id);
+		} catch {
+			// A predicate that throws leaves the channel to its next trigger.
+		}
 		await this.drive(s, p);
 	}
 	/**
@@ -1779,13 +1787,20 @@ export class AssetSpliceUpdateTransport {
 	private closes(id: string): boolean {
 		const store = this.runtime.storage;
 		const outbox = assetUpdateOutbox(store, id);
-		if (!outbox.outbox && !outbox.undelivered.length && !this.unacked.has(id)) {
-			this.outboxed.delete(id);
-			return true;
-		}
 		const head = outbox.head,
 			height = head.nextNumber;
 		const opening = store.loadFinalDaemonOpening(id);
+		// This side's unstaged record keeps the channel (#2187 Step 6a, v1.1
+		// SHOULD-4), unless an exit ends every round.
+		if (
+			!outbox.outbox &&
+			!outbox.undelivered.length &&
+			!this.unacked.has(id) &&
+			(opening?.exitToBroadcast || !this.ownUnstaged(id, height))
+		) {
+			this.outboxed.delete(id);
+			return true;
+		}
 		if (opening?.exitToBroadcast) {
 			// The round at the next height may be on a commitment the peer holds
 			// once this side signed it; the chain resolves its adds (Step 6).
@@ -1869,8 +1884,18 @@ export class AssetSpliceUpdateTransport {
 		return (
 			standing.version === 2 &&
 			!this.staged(id, height) &&
-			stalledAssetUpdate(standing.changes, this.payments!.tip())
+			stalledAssetUpdate(
+				standing.changes,
+				this.payments!.tip(),
+				// Any committed HTLC the record keeps (#2187 Step 6a, v1.1 SHOULD-4).
+				this.head(id).committed?.htlcs
+			)
 		);
+	}
+	/** This side's version 2 record at a height, with no stage here (#2187 Step 6a, v1.1 SHOULD-4). */
+	private ownUnstaged(id: string, height: bigint): boolean {
+		const own = this.remembered(id, height);
+		return !!own?.entry.origin && own.version === 2 && !this.staged(id, height);
 	}
 	/** The opener's own start passes over the acceptor's stalled record (#2187 Step 3b, v1.1 MUST-5). */
 	private stalledPeer(id: string, p: Params, height: bigint): boolean {

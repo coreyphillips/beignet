@@ -16,6 +16,7 @@ import type {
 } from './asset-splice-update-provider';
 import {
 	ASSET_UPDATE_OUTBOX_TEXTS,
+	assetUpdateExitDue,
 	type AssetUpdateOutboxChange,
 	type IAssetUpdateDelivery,
 	type IAssetUpdateOutcome,
@@ -6490,18 +6491,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		const finalSession = storage?.loadFinalOpeningSession(idHex);
 		if (storage && finalSession) {
-			// A released conversion takes the observed branch's exit (#2151
-			// Step 4c2, 2.1), or answers why it cannot.
-			const lifted = this.conversionForceExit(idHex);
-			if (lifted && 'error' in lifted)
-				return { ok: false, actions: [], error: lifted.error };
 			let exit: Buffer;
 			try {
-				exit =
-					lifted?.exit ??
-					storage.requestFinalOpeningExit(idHex, this.observedFinalExit(idHex));
-				this.finalTransport?.closed(finalSession.peer, idHex);
-				this.assetConversion?.closed(idHex);
+				exit = this.requestFinalExit(idHex, finalSession.peer);
 			} catch (err) {
 				return {
 					ok: false,
@@ -13816,6 +13808,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		);
 	}
 
+	/**
+	 * A final channel's exit, as `forceClose` requests it: a released
+	 * conversion takes the observed branch's exit (#2151 Step 4c2, 2.1) or
+	 * throws why it cannot, else the observed funding's; the sessions close.
+	 */
+	private requestFinalExit(idHex: string, peer: string): Buffer {
+		const storage = this.config.finalOpening!.storage;
+		const lifted = this.conversionForceExit(idHex);
+		if (lifted && 'error' in lifted) throw new Error(lifted.error);
+		const exit =
+			lifted?.exit ??
+			storage.requestFinalOpeningExit(idHex, this.observedFinalExit(idHex));
+		this.finalTransport?.closed(peer, idHex);
+		this.assetConversion?.closed(idHex);
+		return exit;
+	}
+
 	/** Act on the latest signed exit for an outpoint with live funding depth, even while disconnected. */
 	checkFinalHtlcDeadlines(
 		height: number,
@@ -13826,9 +13835,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			id: string,
 			htlcId: bigint,
 			hash: Buffer
-		) => Buffer | undefined
+		) => Buffer | undefined,
+		/** Whether the node settles a received asset HTLC of the private splice profile (#2187 Step 6a, section 2). */
+		profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean
 	): void {
 		this.assetSplice?.checkHtlcDeadlines(height, claimMargin);
+		this.checkProfileHtlcDeadlines(
+			height,
+			claimMargin,
+			offeredGrace,
+			profileExitDue
+		);
 		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canUpdateFinalCommitments) return;
 		for (const id of new Set([
@@ -13869,6 +13886,59 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				this.emit(
 					'error',
 					channelId,
+					err instanceof Error ? err.message : String(err)
+				);
+			}
+		}
+	}
+
+	/**
+	 * #2187 Step 6a (section 2 with v1.1 SHOULD-1): the asset arm, before the
+	 * plain gate, since a generation 5 store has no plain update wallet. A
+	 * channel of the private splice profile whose deadline has come exits
+	 * once, as forceClose's final branch does; each channel is contained.
+	 */
+	private checkProfileHtlcDeadlines(
+		height: number,
+		claimMargin: number,
+		offeredGrace: number,
+		profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean
+	): void {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage) return;
+		for (const id of new Set([
+			...this.finalDepthByChannel.keys(),
+			...this.finalObservedFunding.keys()
+		])) {
+			try {
+				// The switch and the host's version first: no read with it off.
+				if (!this.assetPaymentsChannel(id) || this.finalObservedClose.has(id))
+					continue;
+				const opening = storage.loadFinalDaemonOpening(id);
+				if (!opening || opening.exitToBroadcast) continue;
+				const outbox = assetUpdateOutbox(storage, id);
+				if (!outbox.head.committed?.htlcs.length && !outbox.head.inProgress)
+					continue;
+				if (
+					!assetUpdateExitDue(
+						storage,
+						id,
+						outbox,
+						height,
+						claimMargin,
+						offeredGrace,
+						(htlcId, hash): boolean => !!profileExitDue?.(id, htlcId, hash)
+					)
+				)
+					continue;
+				this.emit(
+					'broadcast:tx',
+					this.requestFinalExit(id, opening.session.peer)
+				);
+			} catch (err) {
+				this.emit(
+					'error',
+					Buffer.from(id, 'hex'),
 					err instanceof Error ? err.message : String(err)
 				);
 			}

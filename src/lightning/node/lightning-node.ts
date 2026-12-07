@@ -97,6 +97,7 @@ import {
 	sponsorFinalClaim
 } from '../chain/final-output-claims';
 import { assetOpeningOutputClaims } from '../chain/asset-opening-claims';
+import type { IProfileClaims } from '../chain/asset-htlc-claims';
 import { finalDaemonForNode } from '../storage/final-daemon-admission';
 import { requireLegacyWallet } from '../storage/wallet-format-guard';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
@@ -3469,7 +3470,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								undefined,
 								// #2187 Step 1, section 5: a forward's owed preimage.
 								(hash, htlcId): Buffer | undefined =>
-									this.owedFinalPreimage(id.toString('hex'), htlcId, hash)
+									this.owedFinalPreimage(id.toString('hex'), htlcId, hash),
+								// #2187 Step 6a, section 3: the profile's claim rules.
+								this.profileClaims(id)
 							)
 					: finalDaemon?.storage.canOpenDualFundedAssets
 					? (id, parent, destination, rate, trimmed) =>
@@ -3480,7 +3483,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								destination,
 								rate,
 								config.auxiliaryChannels?.dualFunding,
-								trimmed
+								trimmed,
+								undefined,
+								// #2187 Step 6a, section 3: the profile's claim rules.
+								this.profileClaims(id)
 							)
 					: finalDaemon?.storage.canUpdateFinalCommitments
 					? (id, parent, destination, rate, trimmed) =>
@@ -34082,6 +34088,61 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * #2187 Step 6a (section 3): the node's decision to settle a received
+	 * HTLC of the private splice profile: a COMPLETED receive that lists it,
+	 * with its preimage, else a forward's owed preimage. Both are durable.
+	 */
+	private decidedProfilePreimage(
+		channelHex: string,
+		htlcId: bigint,
+		hash: Buffer
+	): Buffer | undefined {
+		const hashHex = hash.toString('hex');
+		const payment = this.payments.get(hashHex);
+		if (
+			payment?.status === PaymentStatus.COMPLETED &&
+			payment.settledHtlcs?.includes(`${channelHex}:${htlcId}`)
+		) {
+			const preimage = this.preimages.get(hashHex) ?? payment.preimage;
+			if (preimage && sha256(preimage).equals(hash)) return preimage;
+		}
+		return this.owedFinalPreimage(channelHex, htlcId, hash);
+	}
+
+	/**
+	 * #2187 Step 6a (section 3): the claim rules the watcher's builders take
+	 * for a channel, read at each build: none unless the switch is on and the
+	 * host declares the payments version.
+	 */
+	private profileClaims(id: Buffer): IProfileClaims | undefined {
+		if (!this.profilePaymentsOn()) return undefined;
+		const hex = id.toString('hex');
+		return {
+			decided: (hash, htlcId): Buffer | undefined =>
+				this.decidedProfilePreimage(hex, htlcId, hash)
+		};
+	}
+
+	/**
+	 * #2187 Step 6a (section 2): whether a received HTLC of the private
+	 * splice profile goes to the chain at its claim buffer: a decision to
+	 * settle it, or a forward's incoming leg whose outgoing leg has not
+	 * failed. A read that throws answers yes: a needless close costs less
+	 * than a lost HTLC.
+	 */
+	private profileExitDue(id: string, htlcId: bigint, hash: Buffer): boolean {
+		try {
+			if (this.decidedProfilePreimage(id, htlcId, hash)) return true;
+			const linked = this.linkedForward(Buffer.from(id, 'hex'), htlcId);
+			return (
+				!!linked && !this.isOutgoingLegTerminallyFailed(linked.outKey, hash)
+			);
+		} catch {
+			return true;
+		}
+	}
+
+	/**
 	 * #2187 Step 1, section 3: a final outgoing leg's amount, the incoming
 	 * onion's amt_to_forward peeled again (a final out is cleartext only, so
 	 * that is the add's amount). Undefined when the channel is not final or
@@ -43558,7 +43619,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			Math.max(INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER, this.htlcSafetyMargin),
 			LightningNode.OFFERED_HTLC_FORCE_CLOSE_GRACE_BLOCKS,
 			(id, htlcId, hash): Buffer | undefined =>
-				this.owedFinalPreimage(id, htlcId, hash)
+				this.owedFinalPreimage(id, htlcId, hash),
+			(id, htlcId, hash): boolean => this.profileExitDue(id, htlcId, hash)
 		);
 		this.scanExpiringHtlcs(blockHeight);
 		// Invariant keeper for HTLC dispatches parked during quiescence: the

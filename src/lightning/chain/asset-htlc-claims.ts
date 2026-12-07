@@ -26,6 +26,7 @@ import {
 	assetUpdateHistory,
 	inFlightAssetUpdates
 } from '../storage/asset-update-history';
+import { assetUpdateOutbox } from '../storage/asset-update-outbox';
 import {
 	publishableAssetSpliceEvidence,
 	type AssetSpliceExitEvent
@@ -43,6 +44,16 @@ type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
 
 type Purpose = IAssetOpeningHtlcPayout['kind'];
 
+/**
+ * The private splice profile's claim rule for asset HTLCs (#2187 Step 6a,
+ * section 3), given only with the switch on and a host that declares the
+ * payments version.
+ */
+export interface IProfileClaims {
+	/** The preimage this node decided to settle a received HTLC with. */
+	decided(hash: Buffer, htlcId: bigint): Buffer | undefined;
+}
+
 export function assetHtlcClaims(
 	runtime: IFinalOpeningRuntime,
 	id: string,
@@ -51,7 +62,8 @@ export function assetHtlcClaims(
 	rate: number,
 	match: Match,
 	provider?: IAuxiliaryDualFunding,
-	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
+	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
+	payments?: IProfileClaims
 ): IFinalOutputClaim[] {
 	const { storage } = runtime,
 		{ view, point, state, holder } = match;
@@ -181,6 +193,32 @@ export function assetHtlcClaims(
 		)
 			throw Error('Peer HTLC signatures differ from the observed commitment');
 	}
+	// #2187 Step 6a (section 3): with the profile's rules a received HTLC is
+	// claimed only by this side's fulfil or the node's decision, never by a
+	// stored invoice preimage. Either read that throws reads as none.
+	let own: ReturnType<typeof assetUpdateOutbox>['ownResolutions'] | undefined;
+	const decidedPreimage = (
+		rules: IProfileClaims,
+		hash: Buffer,
+		htlcId: bigint
+	): Buffer | undefined => {
+		const matches = (p: Buffer | undefined): p is Buffer =>
+			!!p && p.length === 32 && sha256(p).equals(hash);
+		try {
+			own ??= assetUpdateOutbox(storage, id).ownResolutions;
+		} catch {
+			own = new Map();
+		}
+		const fulfil = own.get('peer/' + htlcId);
+		if (fulfil?.kind === 'fulfill' && matches(fulfil.preimage))
+			return fulfil.preimage;
+		try {
+			const decided = rules.decided(hash, htlcId);
+			return matches(decided) ? decided : undefined;
+		} catch {
+			return undefined;
+		}
+	};
 	return view.htlcs.flatMap((h, i) => {
 		const { htlc } = h,
 			offered = htlc.offeredBy === 'local';
@@ -213,7 +251,10 @@ export function assetHtlcClaims(
 			undefined,
 			aux ? { finalLeaf: aux.secondLevel } : 'final'
 		);
-		const preimage = preimageFor(htlc.paymentHash);
+		const preimage =
+			payments && !offered
+				? decidedPreimage(payments, htlc.paymentHash, htlc.id)
+				: preimageFor(htlc.paymentHash);
 		const claim = finalHtlcClaim({
 			h,
 			parent,

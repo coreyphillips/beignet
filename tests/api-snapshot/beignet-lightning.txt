@@ -1706,7 +1706,7 @@ method channel.ChannelManager.canOpenZeroConfTo(pubkeyHex: string): boolean
 method channel.ChannelManager.cancelConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<Omit<channel.IConversionCancelResult, 'broadcastOk' | 'broadcastError'>>
 get channel.ChannelManager.channelIndexTipFloorArmed(): boolean
 method channel.ChannelManager.channelsAwaitingDurability(): Set<string>
-method channel.ChannelManager.checkFinalHtlcDeadlines(height: number, claimMargin: number, offeredGrace: number, owedPreimage?: (id: string, htlcId: bigint, hash: Buffer) => Buffer | undefined): void
+method channel.ChannelManager.checkFinalHtlcDeadlines(height: number, claimMargin: number, offeredGrace: number, owedPreimage?: (id: string, htlcId: bigint, hash: Buffer) => Buffer | undefined, profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean): void
 method channel.ChannelManager.closeFforEpoch(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.countChannelsWithPeer(pubkey: string): number
 method channel.ChannelManager.createDualFundedChannel(peerPubkey: string, params: channel.IDualFundingParams, opts?: { trusted?: boolean; contribution?: { inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }; }): channel.Channel

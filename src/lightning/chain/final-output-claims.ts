@@ -38,6 +38,7 @@ import {
 
 type AssetClaimBuilder =
 	typeof import('./asset-opening-claims').assetOpeningOutputClaims;
+type ProfileClaims = import('./asset-htlc-claims').IProfileClaims;
 
 export interface IFinalOutputClaim {
 	outputIndex: number;
@@ -176,7 +177,9 @@ export function finalChannelOutputClaims(
 	} = {},
 	branch?: IFinalChannelFunding | null,
 	/** A forward's preimage owed on a received HTLC (#2187 Step 1, section 5). */
-	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined,
+	/** The profile's claim by decision and absent report (#2187 Step 6a, section 3). */
+	payments?: ProfileClaims
 ): IFinalOutputClaim[] {
 	const channelId = id.toString('hex');
 	const spend =
@@ -201,7 +204,8 @@ export function finalChannelOutputClaims(
 				feeRate,
 				provider,
 				trimmed,
-				owedPreimage
+				owedPreimage,
+				payments
 			)
 		);
 	return dispatch(
@@ -215,7 +219,8 @@ export function finalChannelOutputClaims(
 		feeRate,
 		provider,
 		trimmed,
-		owedPreimage
+		owedPreimage,
+		payments
 	);
 }
 
@@ -235,12 +240,12 @@ function dispatch(
 	trimmed:
 		| ((hash: Buffer, htlcId: bigint, preimage?: Buffer) => void)
 		| undefined,
-	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined,
+	payments?: ProfileClaims
 ): IFinalOutputClaim[] {
 	const kind = spend ? spend.type : kindOf(id.toString('hex'));
-	const branchArgs: [] | [IFinalChannelFunding] = spend ? [spend] : [];
 	// The branch goes positionally, possibly undefined, so the owed preimage
-	// never lands in it (#2187 Step 1, NIT 3).
+	// and the profile's claims never land in it (#2187 Step 1, NIT 3).
 	if (kind === 'plain')
 		return (builders.plain ?? finalOpeningOutputClaims)(
 			runtime,
@@ -267,7 +272,8 @@ function dispatch(
 			feeRate,
 			provider,
 			trimmed,
-			...branchArgs
+			spend,
+			payments
 		);
 	return [];
 }

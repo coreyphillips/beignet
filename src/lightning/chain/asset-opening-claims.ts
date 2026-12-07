@@ -3,7 +3,7 @@ import {
 	detached,
 	retainAssetPayout
 } from './asset-payout-receipt';
-import { assetHtlcClaims } from './asset-htlc-claims';
+import { assetHtlcClaims, type IProfileClaims } from './asset-htlc-claims';
 import { ecc } from '../../utils/ecc';
 import { getPublicKey, privateAdd } from '../crypto/ecdh';
 import { Transaction } from 'bitcoinjs-lib';
@@ -43,7 +43,9 @@ export function assetOpeningOutputClaims(
 	feeRate: number,
 	provider?: IAuxiliaryDualFunding,
 	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
-	branch?: IFinalChannelFunding
+	branch?: IFinalChannelFunding,
+	/** The private splice profile's claim rules (#2187 Step 6a, section 3). */
+	payments?: IProfileClaims
 ): IFinalOutputClaim[] {
 	const { storage, root } = runtime,
 		id = channelId.toString('hex');
@@ -406,7 +408,8 @@ export function assetOpeningOutputClaims(
 			feeRate,
 			match,
 			provider,
-			trimmed
+			trimmed,
+			payments
 		)
 	);
 }
