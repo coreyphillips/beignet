@@ -21,6 +21,9 @@
  * - H7: a revoked commitment carrying an HTLC a later delivered round
  *   fulfilled, its output stood in with the preimage: no chain end and no
  *   fault.
+ * - D1 (diff review MUST-1): the funding lineage read throws once, right
+ *   after the selection: the claim is still broadcast within the next
+ *   blocks (the coin path's one-call mark is not left set).
  *
  * Texts are literals.
  */
@@ -49,7 +52,13 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W3, R5, H6, H7)', function () {
+// The lineage reader, replaced by D1 for one throw.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const view = require('../../src/lightning/chain/asset-splice-output-view') as {
+	retainedAssetFundingLineage: (...a: unknown[]) => unknown;
+};
+
+describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W3, R5, H6, H7, D1)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-sponsor-pins-');
@@ -267,5 +276,47 @@ describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W
 				)
 			).to.deep.equal([]);
 		});
+	});
+
+	it('D1 (diff review MUST-1). the lineage read throws once right after the selection: the claim is still broadcast within the next blocks', async () => {
+		const real = view.retainedAssetFundingLineage;
+		try {
+			await withPaymentsSwitch(async () => {
+				c = await sponsorWorld(s, { generation: 5, coins: { R: [50_000] } });
+				const R = c.R;
+				c.refuseFulfils(R);
+				await pay(c, 0);
+				const p = (c.node(R) as Any).fundingProvider;
+				const select = p.selectFeeBumpInputs.bind(p);
+				let armed = false;
+				p.selectFeeBumpInputs = async (...a: unknown[]): Promise<unknown> => {
+					const r = await select(...a);
+					armed = true;
+					return r;
+				};
+				let thrown = 0;
+				view.retainedAssetFundingLineage = (...a: unknown[]): unknown => {
+					if (armed) {
+						armed = false;
+						thrown++;
+						throw new Error('test: lineage read failed once');
+					}
+					return real(...a);
+				};
+				const parent = c.exit(c.S);
+				const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+				const h = await c.mine(parent);
+				for (let k = 1; k <= 3; k++) await c.advanceTo(h + k);
+				expect(thrown).to.equal(1);
+				expect(c.selections(R)).to.have.length(1);
+				expect(c.host[R].contexts).to.have.length(1);
+				expect(
+					c.spends(R, at),
+					'the claim is broadcast'
+				).to.have.length.at.least(1);
+			});
+		} finally {
+			view.retainedAssetFundingLineage = real;
+		}
 	});
 });
