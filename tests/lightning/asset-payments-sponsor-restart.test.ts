@@ -17,6 +17,10 @@
  *   is kept, B's first selection refused; `crash()` with the clock 11
  *   minutes on, B first in the pass: B's selection names the other coin;
  *   both payouts taken.
+ * - D4 (the diff review's fold, round 3): R4 with A's sponsored payout
+ *   retained and broadcast before the crash: the start renewal still
+ *   pledges A's coin (its retained payout spends it), so B's selection
+ *   names the other coin.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -41,7 +45,7 @@ const key = (o: IOutpoint): string => `${o.txid}:${o.index}`;
 const inputOf = (tx: Transaction): string =>
 	Buffer.from(tx.ins[0].hash).reverse().toString('hex') + ':' + tx.ins[0].index;
 
-describe('Routed asset payments: the coin and the payout kept across a restart (#2187 Step 6b, section 12 with v1.1, R1, R2, R3, R4)', function () {
+describe('Routed asset payments: the coin and the payout kept across a restart (#2187 Step 6b, section 12 with v1.1, R1, R2, R3, R4, D4)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-sponsor-restart-');
@@ -173,6 +177,36 @@ describe('Routed asset payments: the coin and the payout kept across a restart (
 			expect(coinOf(b[b.length - 1])).to.not.equal(coinA);
 			await w.mineSpend(R, A);
 			await w.mineSpend(R, B);
+		});
+	});
+
+	it("D4 (the fold, round 3). R4 with A's sponsored payout retained before the crash: A's coin is still pledged at start, so B's selection names the other coin", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await sponsorWorld(s, {
+				generation: 5,
+				coins: { R: [50_000, 40_000] }
+			});
+			const w = c;
+			const R = w.R;
+			w.refuseFulfils(R);
+			await pay(w, 0);
+			await pay(w, 1);
+			const parent = w.exit(w.S);
+			const [B, A] = [0, 1]
+				.map((n) => outpointOf(parent, outputOfValue(parent, carrierSat(n))))
+				.sort((x, y) => x.index - y.index);
+			// Before the crash: B's selection refused, A's payout retained.
+			w.failSelects[R] = 1;
+			await w.mine(parent);
+			const a = w.spends(R, A);
+			expect(a, "A's payout").to.have.length(1);
+			expect(a[0].ins).to.have.length(2);
+			const coinA = coinOf(a[0]);
+			Date.now = (): number => realNow() + 11 * 60_000;
+			await w.crash(R);
+			const b = w.spends(R, B);
+			expect(b, "B's payout").to.have.length.at.least(1);
+			expect(coinOf(b[b.length - 1])).to.not.equal(coinA);
 		});
 	});
 });
