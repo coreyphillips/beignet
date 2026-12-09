@@ -28,6 +28,9 @@
  * - P10 (pin): a wallet that lists nothing: refused, then restored once it
  *   lists again.
  * - P11 (pin): the server's lookup refused: the base's text.
+ * - P12 (pin, the 6b2 diff review's MUST-1): X spent by A, A gone from the
+ *   mempool but still served (a server's transaction cache), X spent by D
+ *   since: refused, so a replacement of A cannot evict D.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -364,6 +367,25 @@ describe("Wallet fee inputs: a coin the wallet's own unconfirmed transaction spe
 				isOk: (): boolean => false,
 				error: { message: 'test: no lookup' }
 			});
+		expect(
+			await refusal(
+				x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] })
+			)
+		).to.equal(NOT_OWNED);
+	});
+
+	it('P12 (pin). X spent by A, A gone from the mempool but still served, X spent by D since: refused', async () => {
+		const x = world('p12');
+		const X = x.w.fund(20_000);
+		x.w.fund(30_000);
+		const A = await spentInPool(x, X, x.w.script);
+		await prune(x);
+		const chain = x.chain as Any;
+		chain.mempool.delete(A.getId());
+		chain.spentBy.delete(`${X.getId()}:0`);
+		x.known.set(A.getId(), A.toHex());
+		const D = await spentInPool(x, X, FOREIGN, 1_500);
+		expect(x.chain.mempool.has(D.getId())).to.equal(true);
 		expect(
 			await refusal(
 				x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] })
