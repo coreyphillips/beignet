@@ -34244,7 +34244,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					for (const raw of assetHtlcSelections(
 						readers?.finalOutputClaimRecords(o.candidate.channelId) ?? []
 					))
-						found.push({ id, raw });
+						if (!this.endedWithoutCoin(storage!, o.candidate.channelId, raw))
+							found.push({ id, raw });
 				} catch (err) {
 					this.reportProfileFault(id, err);
 				}
@@ -34253,6 +34254,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.reportProfileFault(Buffer.alloc(32), err);
 		}
 		return found;
+	}
+
+	/**
+	 * #2187 Step 6b, diff review SHOULD-1: whether a kept selection's claim
+	 * ended without its coin, through the one-input path (v1.1 MUST-2): its
+	 * outpoint holds a retained payout of exactly one input. Such a coin is
+	 * not pledged again at start. A read that throws keeps the selection,
+	 * the conservative reading.
+	 */
+	private endedWithoutCoin(
+		storage: SqliteStorage,
+		channelHex: string,
+		raw: string
+	): boolean {
+		try {
+			const input = bitcoin.Transaction.fromHex(raw).ins[0];
+			const payout = storage.assetOpeningPayout(
+				channelHex,
+				Buffer.from(input.hash).reverse().toString('hex'),
+				undefined,
+				input.index
+			);
+			return (
+				!!payout && bitcoin.Transaction.fromBuffer(payout).ins.length === 1
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
