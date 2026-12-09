@@ -1941,12 +1941,16 @@ export class WalletFundingProvider implements IFundingProvider {
 		const listed = this.wallet.listUtxos?.() ?? [];
 		if (!listed.length) throw refused();
 		const live = new Set(listed.map((u): string => `${u.tx_hash}:${u.tx_pos}`));
+		// #2187 Step 6b2 (diff review NOTE-6): only the transactions named,
+		// whatever else the server's answer carries.
+		const ids = new Set(spentBy.map((txid): string => txid.toLowerCase()));
 		let named: bitcoin.Transaction[];
 		try {
 			named = [...(await this.previousTransactions(spentBy)).values()]
 				.map((hex): bitcoin.Transaction => bitcoin.Transaction.fromHex(hex))
 				.filter(
 					(tx): boolean =>
+						ids.has(tx.getId()) &&
 						tx.outs.every((o): boolean => owned(o.script)) &&
 						// A server may still serve a transaction that left the
 						// mempool; the wallet lists an output of one that stands.
