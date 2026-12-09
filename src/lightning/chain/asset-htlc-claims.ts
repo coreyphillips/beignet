@@ -26,6 +26,7 @@ import {
 	assetUpdateHistory,
 	inFlightAssetUpdates
 } from '../storage/asset-update-history';
+import { assetUpdateOutbox } from '../storage/asset-update-outbox';
 import {
 	publishableAssetSpliceEvidence,
 	type AssetSpliceExitEvent
@@ -37,11 +38,112 @@ import {
 	type matchedAssetPayoutViews,
 	retainedAssetFundingLineage
 } from './asset-splice-output-view';
-import { finalHtlcClaim, type IFinalOutputClaim } from './final-output-claims';
+import {
+	ASSET_HTLC_FAIL_BACK_DEPTH,
+	finalHtlcClaim,
+	type IFinalOutputClaim
+} from './final-output-claims';
 
 type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
 
 type Purpose = IAssetOpeningHtlcPayout['kind'];
+type History = ReturnType<typeof assetUpdateHistory>;
+
+/**
+ * The private splice profile's chain rules for asset HTLCs (#2187 Step 6a,
+ * sections 3 and 4.2), given only with the switch on and a host that
+ * declares the payments version.
+ */
+export interface IProfileClaims {
+	/** The preimage this node decided to settle a received HTLC with. */
+	decided(hash: Buffer, htlcId: bigint): Buffer | undefined;
+	/** An offered HTLC with no output on the commitment, with a disclosed preimage. */
+	absent?(hash: Buffer, htlcId: bigint, preimage?: Buffer): void;
+}
+
+/** The fulfils of every intent stage, either version (#2187 Step 3a, 3.5). */
+function disclosedPreimages(
+	history: History,
+	id: string,
+	initiator: boolean
+): Buffer[] {
+	return [...history.stages]
+		.filter(
+			([stage]): boolean =>
+				stage.endsWith('/intent') || stage.endsWith('/intent-v2')
+		)
+		.flatMap(
+			([, bytes]): ReturnType<typeof decodeAssetUpdateIntent> =>
+				decodeAssetUpdateIntent(id, initiator, Buffer.from(bytes, 'hex'))
+		)
+		.flatMap((change): Buffer[] =>
+			change.kind === 'fulfill' ? [change.preimage] : []
+		);
+}
+
+/**
+ * #2187 Step 6a (section 4.2 with v1.1 MUST-1): the offered HTLCs with
+ * allocations of the acknowledged state and of the one state above it
+ * (secured, or in flight once this side signed it) that have no output on
+ * the commitment, each with a preimage a fulfil disclosed. A peer that
+ * broadcasts the state above the acknowledged one may have taken an HTLC
+ * there, so its preimage ends it fulfilled, not failed.
+ */
+function absentOffered(
+	storage: IFinalOpeningRuntime['storage'],
+	id: string,
+	match: Match
+): { hash: Buffer; htlcId: bigint; preimage?: Buffer }[] {
+	const history = match.history ?? assetUpdateHistory(storage, id);
+	// The acknowledged state, by assetSpliceUpdateHead's rule.
+	const newest = history.latest;
+	const last = newest ? BigInt(newest.height) : 0n;
+	const acknowledged =
+		newest &&
+		(history.seedHeight === last ||
+			(history.stages.has(last + '/local-revoke') &&
+				history.stages.has(last + '/peer-revoke')));
+	const current = acknowledged ? newest : history.states.get(last - 1n);
+	const above = current ? BigInt(current.height) + 1n : 1n;
+	const next =
+		history.states.get(above) ??
+		(history.stages.has(above + '/local-commits')
+			? inFlightAssetUpdates(history).get(above)
+			: undefined);
+	const outputs = new Set(
+		match.view.htlcs
+			.filter((h): boolean => h.htlc.offeredBy === 'local')
+			.map((h): string => String(h.htlc.id))
+	);
+	const opening = storage.loadFinalDaemonOpening(id)!;
+	const disclosed = disclosedPreimages(
+		history,
+		id,
+		opening.candidate.isInitiator
+	);
+	const found = new Map<
+		string,
+		{ hash: Buffer; htlcId: bigint; preimage?: Buffer }
+	>();
+	for (const h of [...(current?.htlcs ?? []), ...(next?.htlcs ?? [])]) {
+		if (
+			h.offeredBy !== 'local' ||
+			!h.allocations.length ||
+			outputs.has(h.id) ||
+			found.has(h.id)
+		)
+			continue;
+		const hash = Buffer.from(h.paymentHash, 'hex');
+		found.set(h.id, {
+			hash,
+			htlcId: BigInt(h.id),
+			preimage: [...disclosed, storage.loadPreimage(h.paymentHash)].find(
+				(p): p is Buffer => !!p && p.length === 32 && sha256(p).equals(hash)
+			)
+		});
+	}
+	return [...found.values()];
+}
 
 export function assetHtlcClaims(
 	runtime: IFinalOpeningRuntime,
@@ -51,12 +153,30 @@ export function assetHtlcClaims(
 	rate: number,
 	match: Match,
 	provider?: IAuxiliaryDualFunding,
-	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
+	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
+	payments?: IProfileClaims
 ): IFinalOutputClaim[] {
 	const { storage } = runtime,
 		{ view, point, state, holder } = match;
 	// A pending conversion's candidate has an empty HTLC ledger (#2151 step 2b).
 	if (match.conversion) return [];
+	// #2187 Step 6a (section 4.2): before the early returns, since a
+	// commitment with no HTLC output can still end one. A throw reports
+	// nothing and builds every claim.
+	if (payments?.absent && storage.canRecoverAssetSplice) {
+		let absent: ReturnType<typeof absentOffered> = [];
+		try {
+			absent = absentOffered(storage, id, match);
+		} catch {
+			absent = [];
+		}
+		for (const a of absent)
+			try {
+				payments.absent(a.hash, a.htlcId, a.preimage);
+			} catch {
+				// The watcher's report is contained; no claim is lost to it.
+			}
+	}
 	if (
 		!storage.canRecoverAssetSplice ||
 		(!view.htlcs.length && (!trimmed || state === 0n))
@@ -73,19 +193,11 @@ export function assetHtlcClaims(
 				: undefined);
 	if (!ledger) throw Error('Missing signed asset HTLC state');
 	// A version 2 round's intent is staged as `intent-v2` (#2187 Step 3a, 3.5).
-	const disclosures = [...history.stages]
-		.filter(
-			([stage]): boolean =>
-				stage.endsWith('/intent') || stage.endsWith('/intent-v2')
-		)
-		.flatMap(([, bytes]) =>
-			decodeAssetUpdateIntent(
-				id,
-				opening.candidate.isInitiator,
-				Buffer.from(bytes, 'hex')
-			)
-		)
-		.flatMap((change) => (change.kind === 'fulfill' ? [change.preimage] : []));
+	const disclosures = disclosedPreimages(
+		history,
+		id,
+		opening.candidate.isInitiator
+	);
 	const preimageFor = (hash: Buffer): Buffer | undefined =>
 		[...disclosures, storage.loadPreimage(hash.toString('hex'))].find(
 			(p): p is Buffer => !!p && p.length === 32 && sha256(p).equals(hash)
@@ -181,6 +293,32 @@ export function assetHtlcClaims(
 		)
 			throw Error('Peer HTLC signatures differ from the observed commitment');
 	}
+	// #2187 Step 6a (section 3): with the profile's rules a received HTLC is
+	// claimed only by this side's fulfil or the node's decision, never by a
+	// stored invoice preimage. Either read that throws reads as none.
+	let own: ReturnType<typeof assetUpdateOutbox>['ownResolutions'] | undefined;
+	const decidedPreimage = (
+		rules: IProfileClaims,
+		hash: Buffer,
+		htlcId: bigint
+	): Buffer | undefined => {
+		const matches = (p: Buffer | undefined): p is Buffer =>
+			!!p && p.length === 32 && sha256(p).equals(hash);
+		try {
+			own ??= assetUpdateOutbox(storage, id).ownResolutions;
+		} catch {
+			own = new Map();
+		}
+		const fulfil = own.get('peer/' + htlcId);
+		if (fulfil?.kind === 'fulfill' && matches(fulfil.preimage))
+			return fulfil.preimage;
+		try {
+			const decided = rules.decided(hash, htlcId);
+			return matches(decided) ? decided : undefined;
+		} catch {
+			return undefined;
+		}
+	};
 	return view.htlcs.flatMap((h, i) => {
 		const { htlc } = h,
 			offered = htlc.offeredBy === 'local';
@@ -213,7 +351,10 @@ export function assetHtlcClaims(
 			undefined,
 			aux ? { finalLeaf: aux.secondLevel } : 'final'
 		);
-		const preimage = preimageFor(htlc.paymentHash);
+		const preimage =
+			payments && !offered
+				? decidedPreimage(payments, htlc.paymentHash, htlc.id)
+				: preimageFor(htlc.paymentHash);
 		const claim = finalHtlcClaim({
 			h,
 			parent,
@@ -415,6 +556,13 @@ export function assetHtlcClaims(
 			return wrapped;
 		};
 		const resolved = bind(claim, parent, kind);
+		// #2187 Step 6a (section 4.1): the profile's offered HTLC ends on the
+		// chain at 6 blocks, whatever its claim's tx, and a penalty's spend
+		// ends it too.
+		if (payments && offered) {
+			resolved.failBackDepth = ASSET_HTLC_FAIL_BACK_DEPTH;
+			resolved.htlcId = htlc.id;
+		}
 		if (claim.child)
 			resolved.child = (spend, index) => {
 				const input = spend.ins[index];

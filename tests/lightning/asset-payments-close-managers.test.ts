@@ -6,6 +6,8 @@
  *
  * - C1 (5, 6): an exit closes every pending add outside a round this side
  *   signed for the peer, while the peer is away; one in such a round stays.
+ *   Since #2187 Step 6a (section 1) only an add is refused after the exit:
+ *   a fulfil takes the rest of the checks.
  * - B4 (5, 6), the expiry half: an add whose expiry reaches tip + 24 while
  *   it waits, the peer away, closes with every later add, never-offered in
  *   id order, and a fulfil behind them commits.
@@ -152,10 +154,22 @@ describe('Routed asset payments: the never-offered close between managers (#2187
 				expect(events).to.deep.equal(tag(p, 1, 2));
 				expect(acksOf(p.stores[O], p.id)).to.have.length(2);
 				expect(pendingOf(p.stores[O], p.id)).to.deep.equal(['add 0']);
-				// Every change is refused after the exit.
+				// After the exit an add is refused T4, and a resolution takes the
+				// rest of the checks (#2187 Step 6a, section 1): add 0 is this
+				// side's own, never committed, so no peer HTLC 0 is there to end.
+				expect(
+					profileAdd(
+						p.managers[O],
+						p.channelId,
+						nextIdOf(p.stores[O], p.id),
+						4,
+						{ cltvExpiry: PAIR_HEIGHT + 400 }
+					).error
+				).to.equal('Asset channel exit requested: no change is admitted');
 				expect(
 					p.managers[O].fulfillHtlc(p.channelId, 0n, preimageOf(1)).error
-				).to.equal('Asset channel exit requested: no change is admitted');
+				).to.equal('Unknown or uncommitted asset HTLC removal');
+				expect(pendingOf(p.stores[O], p.id)).to.deep.equal(['add 0']);
 			});
 		});
 

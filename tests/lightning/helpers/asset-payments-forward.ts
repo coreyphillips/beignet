@@ -142,6 +142,11 @@ export interface IProfileForwardWorldOptions {
 	/** #2187 Step 5b2, opt-in: profileNodePair's, passed through. */
 	afterTypePair?: IProfileNodePairOptions['afterTypePair'];
 	onBuild?: IProfileNodePairOptions['onBuild'];
+	/**
+	 * #2187 Step 6a, opt-in: called on each build of either node before it
+	 * restores, after the world's own (the chain world's replay).
+	 */
+	beforeRestore?: IProfileNodePairOptions['beforeRestore'];
 }
 export interface IProfileForwardWorld {
 	pair: IProfileNodePair;
@@ -303,6 +308,7 @@ export async function profileForwardWorld(
 					cFailed,
 					cFailures
 				});
+				o.beforeRestore?.(node, side);
 				return;
 			}
 			B = side;
@@ -320,6 +326,7 @@ export async function profileForwardWorld(
 				logs.push({ category: c, action: a, data: d });
 				original(c, a, d);
 			};
+			o.beforeRestore?.(node, side);
 		}
 	});
 	B = pair.sender.side;

@@ -16,6 +16,11 @@ import type {
 	AssetUpdateCloseCause,
 	assetUpdateOutbox
 } from '../storage/asset-update-outbox';
+import {
+	assetUpdateHistory,
+	inFlightAssetUpdates,
+	type IAssetUpdateSavedHtlc
+} from '../storage/asset-update-history';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 
 /** What the outbox takes: an add of this side, or its resolution of a peer HTLC (#2187 Step 3b, section 2). */
@@ -75,6 +80,12 @@ export interface IAssetUpdatePaymentsPort {
 	 * (v1.1 NIT-6).
 	 */
 	outcome?(id: string, o: IAssetUpdateOutcome): void;
+	/**
+	 * Whether a close of the channel is observed, on the chain or in the
+	 * mempool, with no exit of this side (#2187 Step 6a, diff review MUST-1):
+	 * no round runs again, so the adds no commitment holds close as at an exit.
+	 */
+	closing?(id: string): boolean;
 }
 /** The outbox's own texts (#2187 Step 3b, section 12). */
 export const ASSET_UPDATE_OUTBOX_TEXTS = {
@@ -163,8 +174,10 @@ export function assetUpdateAdmissionRefusal(
 	if (adding && expectedHtlcId !== outbox.nextLocalHtlcId)
 		return TEXTS.parameters;
 	// 4, before 2 (v1.1 NIT-1): no round can carry a change after an exit.
+	// A resolution is still written, never sent, so the claim reads this
+	// side's decision from the journal (#2187 Step 6a, section 1).
 	const opening = store.loadFinalDaemonOpening(id);
-	if (opening?.exitToBroadcast) return TEXTS.exit;
+	if (opening?.exitToBroadcast && adding) return TEXTS.exit;
 	// 2. Resolutions go as version 1 without the pair.
 	if (adding && !ctx.paired) return TEXTS.pair;
 	// 3. The conversion's quiet window and holds.
@@ -252,13 +265,102 @@ export function assetUpdateAdmissionLedger(
 	);
 }
 
-/** Whether a version 2 round can never be staged: an add within the ledger's window of the tip (#2187 Step 3b, v1.1 MUST-5). */
+/** The committed HTLCs a round's changes leave in its next state (#2187 Step 6a, section 2). */
+function keptAssetHtlcs(
+	committed: readonly IAssetUpdateSavedHtlc[],
+	changes: readonly AssetUpdateChange[]
+): IAssetUpdateSavedHtlc[] {
+	return committed.filter(
+		(h): boolean =>
+			!changes.some(
+				(c): boolean =>
+					c.kind !== 'add' &&
+					c.kind !== 'fee' &&
+					c.offeredBy === h.offeredBy &&
+					String(c.id) === h.id
+			)
+	);
+}
+
+/**
+ * Whether a version 2 round can never be staged (#2187 Step 3b, v1.1
+ * MUST-5): an add within the ledger's window of the tip, or, since #2187
+ * Step 6a (v1.1 SHOULD-4), any committed HTLC its changes keep there, as
+ * the batch's stage check refuses it.
+ */
 export function stalledAssetUpdate(
 	changes: readonly AssetUpdateChange[],
-	tip: number
+	tip: number,
+	committed: readonly IAssetUpdateSavedHtlc[] = []
 ): boolean {
-	return changes.some(
-		(c): boolean => isAdd(c) && c.htlc.cltvExpiry <= tip + WINDOW
+	return (
+		changes.some(
+			(c): boolean => isAdd(c) && c.htlc.cltvExpiry <= tip + WINDOW
+		) ||
+		keptAssetHtlcs(committed, changes).some(
+			(h): boolean => h.cltvExpiry <= tip + WINDOW
+		)
+	);
+}
+
+/**
+ * #2187 Step 6a (section 2 with v1.1): whether a channel of the private
+ * splice profile goes to the chain at `tip`, whatever the connection, from
+ * its outbox and, with a round in progress, its history:
+ * - a received HTLC at its expiry less the claim buffer, which this side
+ *   fulfilled or `decided` settles (one it failed the payer takes back);
+ * - an offered HTLC at its expiry plus the grace, of the acknowledged
+ *   state or of any state above it, which one side can still broadcast;
+ * - a round past this side's offer whose next state keeps an HTLC within
+ *   the ledger's window: no later stage of it can run.
+ */
+export function assetUpdateExitDue(
+	store: SqliteStorage,
+	id: string,
+	outbox: AssetUpdateOutbox,
+	tip: number,
+	claimMargin: number,
+	offeredGrace: number,
+	decided: (htlcId: bigint, hash: Buffer) => boolean
+): boolean {
+	const head = outbox.head;
+	const committed = head.committed?.htlcs ?? [];
+	for (const h of committed) {
+		if (h.offeredBy !== 'peer' || tip < h.cltvExpiry - claimMargin) continue;
+		const own = outbox.ownResolutions.get('peer/' + h.id);
+		if (
+			own
+				? own.kind === 'fulfill'
+				: decided(BigInt(h.id), Buffer.from(h.paymentHash, 'hex'))
+		)
+			return true;
+	}
+	const offeredDue = (htlcs: readonly IAssetUpdateSavedHtlc[]): boolean =>
+		htlcs.some(
+			(h): boolean =>
+				h.offeredBy === 'local' && tip >= h.cltvExpiry + offeredGrace
+		);
+	if (offeredDue(committed)) return true;
+	const round = head.inProgress;
+	if (!round) return false;
+	const history = assetUpdateHistory(store, id);
+	if (
+		[...history.states.values()].some(
+			(s): boolean => BigInt(s.height) >= head.nextNumber && offeredDue(s.htlcs)
+		) ||
+		[...inFlightAssetUpdates(history).values()].some((s): boolean =>
+			offeredDue(s.htlcs)
+		)
+	)
+		return true;
+	return (
+		history.stages.has(head.nextNumber + '/offer') &&
+		[
+			...keptAssetHtlcs(committed, round.changes),
+			...round.changes.flatMap((c): { cltvExpiry: number }[] =>
+				isAdd(c) ? [c.htlc] : []
+			)
+		].some((h): boolean => h.cltvExpiry <= tip + WINDOW)
 	);
 }
 

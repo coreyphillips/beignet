@@ -29,7 +29,16 @@ import { decodeShortChannelId } from '../gossip/types';
 import type { IFinalOutputClaim } from './final-output-claims';
 import type { IFundingSpendScan } from './types';
 import { IRREVOCABLE_DEPTH } from './types';
+
 import { isDuplicateBroadcastRejection } from './broadcast-rejection';
+
+/**
+ * The depth at which an offered asset HTLC of the private splice profile
+ * with no output on a confirmed commitment ends failed (#2187 Step 6a,
+ * section 4.2): the claims' failBackDepth, kept here since this module
+ * imports only types from the claims.
+ */
+const ASSET_FAIL_BACK_DEPTH = 6;
 
 bitcoin.initEccLib(ecc);
 
@@ -503,7 +512,8 @@ export interface IChainWatcherConfig {
 		parent: bitcoin.Transaction,
 		destination: Buffer,
 		feeRate: number,
-		trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
+		trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
+		absent?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
 	) => IFinalOutputClaim[];
 	sponsorFinalClaim?: (
 		id: Buffer,
@@ -512,6 +522,15 @@ export interface IChainWatcherConfig {
 	) => Promise<bitcoin.Transaction>;
 	finalPreimage?: (hash: Buffer, preimage: Buffer) => void;
 	finalTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void;
+	/** An offered asset HTLC of the private splice profile ended failed on the chain (#2187 Step 6a). */
+	finalAssetTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void;
+	/** An offered asset HTLC of the private splice profile claimed with its preimage (#2187 Step 6a). */
+	finalAssetClaimed?: (
+		id: Buffer,
+		hash: Buffer,
+		htlcId: bigint,
+		preimage: Buffer
+	) => void;
 	backend: IChainBackend;
 	channelManager: IChainWatcherChannelManager;
 	/** Destination script for sweep outputs (P2WPKH). Falls back to zeros if not set. */
@@ -941,8 +960,12 @@ export class ChainWatcher extends EventEmitter {
 	private readonly sponsorFinalClaim?: IChainWatcherConfig['sponsorFinalClaim'];
 	private readonly finalPreimage?: IChainWatcherConfig['finalPreimage'];
 	private readonly finalTimeout?: IChainWatcherConfig['finalTimeout'];
+	private readonly finalAssetTimeout?: IChainWatcherConfig['finalAssetTimeout'];
+	private readonly finalAssetClaimed?: IChainWatcherConfig['finalAssetClaimed'];
 	private readonly observedFinalTimeouts = new Set<string>();
 	private readonly observedFinalPreimages = new Set<string>();
+	/** Offered asset HTLC outputs already reported claimed (#2187 Step 6a, v1.1 MUST-2). */
+	private readonly observedFinalAssetClaims = new Set<string>();
 
 	private getSweepFeeRatePerVbyte?: () => number;
 	private readonly missingDebounceMs: number;
@@ -958,6 +981,8 @@ export class ChainWatcher extends EventEmitter {
 		this.sponsorFinalClaim = config.sponsorFinalClaim;
 		this.finalPreimage = config.finalPreimage;
 		this.finalTimeout = config.finalTimeout;
+		this.finalAssetTimeout = config.finalAssetTimeout;
+		this.finalAssetClaimed = config.finalAssetClaimed;
 		this.missingDebounceMs =
 			config.missingDebounceMs ?? DEFAULT_MISSING_DEBOUNCE_MS;
 		this.confirmedTxCacheBytes =
@@ -1144,6 +1169,7 @@ export class ChainWatcher extends EventEmitter {
 	stop(): void {
 		this.observedFinalTimeouts.clear();
 		this.observedFinalPreimages.clear();
+		this.observedFinalAssetClaims.clear();
 		// Refuses new work as well as retiring work already in flight: an outer
 		// operation that began before stop() can still call in for the first
 		// time afterwards, and it would otherwise be handed this new generation.
@@ -2442,6 +2468,29 @@ export class ChainWatcher extends EventEmitter {
 			else this.finalTimeout?.(channelId, hash, htlcId);
 			this.observedFinalTimeouts.add(key);
 		};
+		// #2187 Step 6a (section 4.2 with v1.1 MUST-1 and MUST-2): an offered
+		// asset HTLC of the profile with no output on this confirmed
+		// commitment ends claimed at once by a disclosed preimage, else failed
+		// at 6 blocks, at a tip this session has seen.
+		const absent = (hash: Buffer, htlcId: bigint, preimage?: Buffer): void => {
+			const key = parent.getId() + ':absent:' + htlcId;
+			if (
+				height <= 0 ||
+				this.tipGeneration !== this.lifecycleGeneration ||
+				this.observedFinalTimeouts.has(key)
+			)
+				return;
+			if (preimage) {
+				this.finalAssetClaimed?.(channelId, hash, htlcId, preimage);
+				if (!this.observedFinalPreimages.has(hash.toString('hex'))) {
+					this.finalPreimage?.(hash, preimage);
+					this.observedFinalPreimages.add(hash.toString('hex'));
+				}
+			} else if (this.currentBlockHeight - height >= ASSET_FAIL_BACK_DEPTH)
+				this.finalAssetTimeout?.(channelId, hash, htlcId);
+			else return;
+			this.observedFinalTimeouts.add(key);
+		};
 		const build = this.finalOutputClaims;
 		const { value: claims, conflicts } = collectFinalPeerSecretConflicts(() =>
 			build(
@@ -2449,7 +2498,8 @@ export class ChainWatcher extends EventEmitter {
 				parent,
 				this.destinationScript,
 				rate,
-				irrevocable ? trimmed : undefined
+				irrevocable ? trimmed : undefined,
+				absent
 			)
 		);
 		// Disagreeing peer secrets never stop a claim: they are reported once
@@ -2615,6 +2665,18 @@ export class ChainWatcher extends EventEmitter {
 				const preimage = spend.ins[index].witness.find(
 					(w) => w.length === 32 && sha256(w).equals(hash)
 				);
+				const key = parent.getId() + ':' + claim.outputIndex;
+				// #2187 Step 6a (section 4.2 with v1.1 MUST-2): the out's end
+				// before the settle that reads it.
+				if (
+					preimage &&
+					claim.failBackDepth !== undefined &&
+					claim.htlcId !== undefined &&
+					!this.observedFinalAssetClaims.has(key)
+				) {
+					this.finalAssetClaimed?.(id, hash, claim.htlcId, preimage);
+					this.observedFinalAssetClaims.add(key);
+				}
 				if (
 					preimage &&
 					!this.observedFinalPreimages.has(hash.toString('hex'))
@@ -2623,11 +2685,25 @@ export class ChainWatcher extends EventEmitter {
 					this.observedFinalPreimages.add(hash.toString('hex'));
 				} else if (
 					!preimage &&
+					claim.failBackDepth !== undefined &&
+					claim.htlcId !== undefined &&
+					entry.height > 0 &&
+					this.currentBlockHeight - entry.height >= claim.failBackDepth &&
+					this.tipGeneration === this.lifecycleGeneration
+				) {
+					// #2187 Step 6a (section 4.2): the profile's offered HTLC ends
+					// at its own depth, and the 100-deep arm below skips it.
+					if (!this.observedFinalTimeouts.has(key)) {
+						this.finalAssetTimeout?.(id, hash, claim.htlcId);
+						this.observedFinalTimeouts.add(key);
+					}
+				} else if (
+					!preimage &&
+					claim.failBackDepth === undefined &&
 					claim.htlcId !== undefined &&
 					entry.height > 0 &&
 					this.currentBlockHeight - entry.height >= IRREVOCABLE_DEPTH
 				) {
-					const key = parent.getId() + ':' + claim.outputIndex;
 					if (!this.observedFinalTimeouts.has(key)) {
 						this.finalTimeout?.(id, hash, claim.htlcId);
 						this.observedFinalTimeouts.add(key);

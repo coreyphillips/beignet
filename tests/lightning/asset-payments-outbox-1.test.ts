@@ -5,7 +5,9 @@
  *
  * - O1: each refusal of section 2 (checks 1 to 9, one case each) answers
  *   its text and leaves the journal as it was; an admitted add answers ok
- *   only with its record on disk (v1.1 MUST-6).
+ *   only with its record on disk (v1.1 MUST-6). Since #2187 Step 6a
+ *   (section 1) check 4 refuses adds only: a fulfil, a fail and a
+ *   malformed fail of a peer HTLC are admitted after an exit.
  * - O1b: the wallet insert throws after the device commit: ok, and the add
  *   commits under its id (v1.1 MUST-6).
  * - O3: a repeated fulfil, fail and malformed fail is ok and writes
@@ -99,16 +101,27 @@ describe('Routed asset payments: admission to the outbox (#2187 Step 3b1, sectio
 			});
 		});
 
-		it('check 4 (before check 2, v1.1 NIT-1): with an exit requested every change is refused T4', async () => {
+		it('check 4 (before check 2, v1.1 NIT-1): with an exit requested an add is refused T4 and a resolution is admitted (#2187 Step 6a, section 1)', async () => {
 			await withPaymentsSwitch(async () => {
 				w = await outboxWorld({ payments: [true, true] });
-				await peerAdds(w, 0n);
+				await peerAdds(w, 0n, 1n, 2n);
 				requestExit(w.store(0), w.id);
 				w.payments[0] = false;
 				refused(w, add(0n, 1), 0n, T4);
-				refused(w, fulfil(0n, 100), undefined, T4);
-				refused(w, fail(0n), undefined, T4);
-				refused(w, malformed('peer', 0n, SHA, 0x8000 | 4), undefined, T4);
+				// Step 6a, section 1: each resolution on its own peer HTLC is
+				// admitted and written after the exit.
+				expect(w.admit(0, fulfil(0n, 100))).to.deep.equal({ ok: true });
+				expect(w.queued(0)).to.deep.equal(['fulfill 0']);
+				expect(w.admit(0, fail(1n))).to.deep.equal({ ok: true });
+				expect(w.queued(0)).to.deep.equal(['fulfill 0', 'fail 1']);
+				expect(
+					w.admit(0, malformed('peer', 2n, SHA, 0x8000 | 4))
+				).to.deep.equal({ ok: true });
+				expect(w.queued(0)).to.deep.equal([
+					'fulfill 0',
+					'fail 1',
+					'malformed 2'
+				]);
 			});
 		});
 

@@ -631,6 +631,17 @@ With the switch on, such a node also forwards an asset HTLC that comes in over o
 - `onForwardLegResolved` hears each leg's end once, with `allocations`.
 - Forwarding history carries `inAllocations` and `outAllocations`, and the forward gate sees both legs as asset legs.
 
+With the switch on, such a channel goes to the chain at each HTLC's deadline, whether or not the peer is connected (#2187 Step 6a):
+- a received HTLC this node decided to settle, or the incoming leg of a forward whose outgoing leg is unresolved, at its expiry less the claim buffer;
+- an offered HTLC at its expiry plus 6;
+- a round that can no longer complete, once an HTLC it keeps is within 18 blocks of its expiry.
+
+On the chain:
+- A received HTLC is claimed only with this node's fulfil or its decision, never with an invoice's stored preimage.
+- An offered HTLC ends failed once a spend of its output with no preimage, or its absence from the confirmed commitment, is 6 blocks deep, which fails a forward's incoming leg back in its channel; a spend that shows the preimage, or a fulfil the peer disclosed in a round it never acknowledged, ends it fulfilled.
+- `onForwardLegResolved` then hears `onChain: true`. A profile inbound on a closing channel is told its end by this node's decision.
+- A fulfil or a fail is still admitted after an exit, and written for the claim to read, and adds are not.
+
 ## Plain and asset channels in one regtest wallet
 
 For a fresh regtest wallet, `beignet init --network regtest --asset-conversion` enrolls the original device in generation 6. The profiles the regtest wallets enroll are:
