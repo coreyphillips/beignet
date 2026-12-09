@@ -17,7 +17,10 @@
  *   refused once: nothing at 20 blocks from C's expiry; at 19 the scan
  *   fails C, 4110.
  * - T2 (v1.1 NIT-4): G still offered at 19 and 18 blocks from C's expiry:
- *   no fail, no force close, no exit, the link and the row kept.
+ *   no fail, no force close, the link and the row kept. Since #2187 Step 6a
+ *   (contract section 2 a) the deadline arm exits the profile channel, the
+ *   forward's incoming leg with its outgoing leg unresolved, at C's expiry
+ *   less the claim buffer, so at 18; before 6a it had no exit at either.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -204,7 +207,7 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 		});
 	});
 
-	it("T2 (v1.1 NIT-4). G still offered at 19 and 18 blocks from C's expiry: no fail, no FORWARD_TIMEOUT_FORCE_CLOSE, no exit on the profile channel, the link and the row kept", async () => {
+	it("T2 (v1.1 NIT-4). G still offered at 19 and 18 blocks from C's expiry: no fail, no FORWARD_TIMEOUT_FORCE_CLOSE, the profile channel exited at 18 (Step 6a), the link and the row kept", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			const cltv = w.tip() + SHORT;
@@ -231,10 +234,12 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 				expect(errors, String(left)).to.not.include(
 					'FORWARD_TIMEOUT_FORCE_CLOSE'
 				);
-				expect(
-					w.B.store.loadFinalDaemonOpening(w.p.id)?.exitToBroadcast,
-					String(left)
-				).to.equal(undefined);
+				// Step 6a's deadline arm (section 2 a): the incoming leg exits at
+				// C's expiry less the claim buffer (18), none at 19.
+				const exit = w.B.store.loadFinalDaemonOpening(w.p.id)?.exitToBroadcast;
+				if (left === 18)
+					expect(Buffer.isBuffer(exit), String(left)).to.equal(true);
+				else expect(exit, String(left)).to.equal(undefined);
 				if (left === 19) await w.block();
 			}
 			expect(w.outLane.offered.has(0n)).to.equal(true);
