@@ -31,6 +31,9 @@
  * - P12 (pin, the 6b2 diff review's MUST-1): X spent by A, A gone from the
  *   mempool but still served (a server's transaction cache), X spent by D
  *   since: refused, so a replacement of A cannot evict D.
+ * - P13 (pin, the 6b2 diff review's NOTE-6): X spent by A in the mempool,
+ *   `spentBy` naming only Y's funding, the server's answer carrying A as
+ *   well: refused; A named, restored.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -391,5 +394,33 @@ describe("Wallet fee inputs: a coin the wallet's own unconfirmed transaction spe
 				x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] })
 			)
 		).to.equal(NOT_OWNED);
+	});
+
+	it("P13 (pin). spentBy naming Y's funding only, the server's answer carrying A too: refused; A named, restored", async () => {
+		const x = world('p13');
+		const X = x.w.fund(20_000);
+		const Y = x.w.fund(30_000);
+		const A = await spentInPool(x, X, x.w.script);
+		await prune(x);
+		const electrum = x.w.wallet.electrum as Any;
+		const lookup = electrum.getTransactions.bind(electrum);
+		electrum.getTransactions = async (a: Any): Promise<Any> => {
+			const got = await lookup(a);
+			got.value.data.push({
+				data: { tx_hash: A.getId() },
+				result: { txid: A.getId(), hex: A.toHex() }
+			});
+			return got;
+		};
+		expect(
+			await refusal(
+				x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [Y.getId()] })
+			)
+		).to.equal(NOT_OWNED);
+		expect(
+			await refusal(
+				x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] })
+			)
+		).to.equal('restored');
 	});
 });
