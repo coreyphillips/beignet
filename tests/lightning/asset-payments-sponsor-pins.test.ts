@@ -27,6 +27,9 @@
  * - D2 (diff review SHOULD-3): S's offered HTLC 0 timed out 6 deep, the
  *   chain-end append throwing once: the fault is reported and the send
  *   still reads FAILED (the leg's fail back is not skipped).
+ * - D5 (diff review recheck R-1): a held HTLC on S's commitment timed out
+ *   6 deep while the manager's received read throws once: the chain end
+ *   is still written, read as revealed (round 3's F-3).
  *
  * Texts are literals.
  */
@@ -46,6 +49,7 @@ import {
 	INVALID_TEMPLATE,
 	T1,
 	T4,
+	chainEndText,
 	expiryOf,
 	outpointOf,
 	pay,
@@ -62,7 +66,7 @@ const view = require('../../src/lightning/chain/asset-splice-output-view') as {
 	retainedAssetFundingLineage: (...a: unknown[]) => unknown;
 };
 
-describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W3, R5, H6, H7, D1, D2)', function () {
+describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W3, R5, H6, H7, D1, D2, D5)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-sponsor-pins-');
@@ -358,6 +362,40 @@ describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W
 			expect(thrown).to.equal(1);
 			expect(c.w.nodeErrors[S]).to.include('test: store fault');
 			expect(c.w.sender.node.getPayment(x.hash)?.status).to.equal('FAILED');
+		});
+	});
+
+	it("D5 (diff review recheck R-1). a held HTLC timed out 6 deep while the manager's received read throws once: the chain end is still written, revealed", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await sponsorWorld(s, { generation: 5 });
+			const R = c.R;
+			await pay(c, 0, true);
+			const E = expiryOf(c, 0);
+			const parent = c.exit(c.S);
+			await c.mine(parent);
+			await c.advanceTo(E);
+			const h = await c.standIn(parent, outputOfValue(parent, carrierSat(0)));
+			await c.advanceTo(h + 5);
+			expect(c.chainEnds(R)).to.deep.equal([]);
+			const m = c.manager(R) as unknown as Record<
+				string,
+				(...a: unknown[]) => unknown
+			>;
+			let thrown = 0;
+			m.assetPaymentsReceivedHtlc = (): never => {
+				delete m.assetPaymentsReceivedHtlc;
+				thrown++;
+				throw new Error('test: received read fails once');
+			};
+			try {
+				await c.advanceTo(h + 6);
+			} finally {
+				delete m.assetPaymentsReceivedHtlc;
+			}
+			expect(thrown).to.equal(1);
+			expect(c.chainEnds(R).map(chainEndText)).to.deep.equal([
+				'peer 0 failed revealed=true'
+			]);
 		});
 	});
 });
