@@ -24,6 +24,9 @@
  * - D1 (diff review MUST-1): the funding lineage read throws once, right
  *   after the selection: the claim is still broadcast within the next
  *   blocks (the coin path's one-call mark is not left set).
+ * - D2 (diff review SHOULD-3): S's offered HTLC 0 timed out 6 deep, the
+ *   chain-end append throwing once: the fault is reported and the send
+ *   still reads FAILED (the leg's fail back is not skipped).
  *
  * Texts are literals.
  */
@@ -43,6 +46,7 @@ import {
 	INVALID_TEMPLATE,
 	T1,
 	T4,
+	expiryOf,
 	outpointOf,
 	pay,
 	sponsorWorld,
@@ -58,7 +62,7 @@ const view = require('../../src/lightning/chain/asset-splice-output-view') as {
 	retainedAssetFundingLineage: (...a: unknown[]) => unknown;
 };
 
-describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W3, R5, H6, H7, D1)', function () {
+describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W3, R5, H6, H7, D1, D2)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-sponsor-pins-');
@@ -318,5 +322,42 @@ describe('Routed asset payments: pins of the coin path (#2187 Step 6b, S2, P2, W
 		} finally {
 			view.retainedAssetFundingLineage = real;
 		}
+	});
+
+	it('D2 (diff review SHOULD-3). the chain-end append throws once at the timeout 6 deep: reported, and the send still reads FAILED', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await sponsorWorld(s, { generation: 5 });
+			const S = c.S;
+			const x = await pay(c, 0, true);
+			const E = expiryOf(c, 0);
+			const parent = c.exit(c.R);
+			await c.mine(parent);
+			const store = c.store(S) as unknown as Record<
+				string,
+				(...a: unknown[]) => unknown
+			>;
+			const append = store.appendAssetSpliceEvent.bind(store);
+			let thrown = 0;
+			store.appendAssetSpliceEvent = (...a: unknown[]): unknown => {
+				if (
+					!thrown &&
+					(a[2] as { kind?: string }).kind === 'asset-update-chain-end'
+				) {
+					thrown++;
+					throw new Error('test: store fault');
+				}
+				return append(...a);
+			};
+			try {
+				await c.advanceTo(E);
+				const h = await c.standIn(parent, outputOfValue(parent, carrierSat(0)));
+				await c.advanceTo(h + 7);
+			} finally {
+				delete store.appendAssetSpliceEvent;
+			}
+			expect(thrown).to.equal(1);
+			expect(c.w.nodeErrors[S]).to.include('test: store fault');
+			expect(c.w.sender.node.getPayment(x.hash)?.status).to.equal('FAILED');
+		});
 	});
 });
