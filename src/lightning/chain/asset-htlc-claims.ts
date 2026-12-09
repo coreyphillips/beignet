@@ -35,14 +35,16 @@ import {
 } from '../storage/asset-splice-exit-proofs';
 import { assetSpliceSignatureFrame } from '../storage/asset-splice-release-replay';
 import {
+	ASSET_HTLC_CHANGE_OUTPUT,
 	assetHtlcSweepSigner,
 	checkSponsoredHtlc,
 	fundAssetHtlcClaim,
 	type IAssetHtlcFee
 } from './asset-htlc-bitcoin';
+import { isDustOutput } from './closing';
 import type { ISpliceWalletInput } from '../channel/channel';
 import type { IFundingProvider } from '../node/types';
-import { satPerVbyteToSatPerKw } from './types';
+import { FIXED_OUTPUT_FEE_TIMING, satPerVbyteToSatPerKw } from './types';
 import { assetHtlcVirtualSigner } from './asset-htlc-signing';
 import {
 	type matchedAssetPayoutViews,
@@ -59,13 +61,109 @@ type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
 type Purpose = IAssetOpeningHtlcPayout['kind'];
 type History = ReturnType<typeof assetUpdateHistory>;
 
-/** The texts of a claim that waits for a wallet coin (#2187 Step 6b, section 8). */
+/**
+ * The texts of a claim that waits for a wallet coin (#2187 Step 6b, section
+ * 8), and of a raise that waits (#2187 Step 6b2, section 4).
+ */
 export const ASSET_HTLC_CLAIM_TEXTS = {
 	waits: 'Asset HTLC claim waits for a wallet coin: ',
 	change: 'the wallet coin leaves change below the dust limit',
 	noWallet: 'the node has no fee wallet',
-	coinGone: "the wallet coin selected for the claim is no longer the wallet's"
+	coinGone: "the wallet coin selected for the claim is no longer the wallet's",
+	raiseWaits: 'Asset HTLC claim raise waits: ',
+	atCap: 'the claim and its child pay their cap',
+	changeAbsent: "the claim's change is not in the wallet yet",
+	unpriced: "the claim's coins are not on record"
 } as const;
+
+/** The `output-claim` key of a sponsored claim's child n (#2187 Step 6b2, 2.6). */
+export function assetHtlcChildKey(txid: string, n: number): string {
+	return sha256(Buffer.from('asset-htlc-fee-child/' + txid + '/' + n)).toString(
+		'hex'
+	);
+}
+
+/**
+ * #2187 Step 6b2 (2.2 with v1.1 SHOULD-1): whether a sponsored claim in the
+ * mempool is due a raise at `tip`, counted `since` its top child's
+ * locktime, else the height this process sent it, else its due height.
+ * Within 18 blocks of its deadline every 2 blocks, else every 6, as the
+ * overlay raises a spend that waits. The deadline is the HTLC's expiry for
+ * a success claim, the peer's delayed path for a penalty of its
+ * second-level output, and the due height for a forward's outgoing
+ * timeout, whose inbound can expire behind it; the others lose nothing to
+ * time: the node's own payment's timeout pays it if the peer's preimage
+ * spend wins, and a penalty that loses leaves the second-level one.
+ */
+export function assetHtlcRaiseDue(o: {
+	kind: string;
+	since: number;
+	tip: number;
+	due: number;
+	sourceHeight: number;
+	cltvExpiry: number;
+	toSelfDelay: number;
+	forwarded?: boolean;
+}): boolean {
+	const deadline =
+		o.kind === 'htlc_success'
+			? o.cltvExpiry
+			: o.kind === 'second_level_revocation'
+			? o.sourceHeight + o.toSelfDelay
+			: o.kind === 'htlc_timeout' && o.forwarded
+			? o.due
+			: undefined;
+	const interval =
+		deadline !== undefined &&
+		deadline - o.tip <= FIXED_OUTPUT_FEE_TIMING.nearDeadlineBlocks
+			? FIXED_OUTPUT_FEE_TIMING.splitRaiseBlocksNearDeadline
+			: FIXED_OUTPUT_FEE_TIMING.splitRaiseBlocks;
+	return o.tip - o.since >= interval;
+}
+
+/**
+ * #2187 Step 6b2 (2.3): the package rate a raise brings a claim and its
+ * child to: 1.5 times the package's current rate (the overlay's bump
+ * factor) or the node's deadline rate, whichever is larger, capped at 10
+ * times the claim's first rate or the deadline rate, whichever is larger.
+ * Null at the cap.
+ */
+export function assetHtlcRaiseTarget(o: {
+	first: number;
+	current: number;
+	rate: number;
+}): number | null {
+	const cap = Math.max(10 * o.first, o.rate);
+	const target = Math.min(cap, Math.max(o.rate, 1.5 * o.current));
+	return target <= o.current ? null : target;
+}
+
+/**
+ * #2187 Step 6b2 (2.4): a child's fee: the package of the claim and the
+ * child at `target`, at least the child's vsize (the relay floor), and
+ * over every recorded child, whichever is in the mempool, the largest fee
+ * plus the vsize and a higher rate than each (BIP 125, as the chain judges
+ * a replacement).
+ */
+export function assetHtlcChildFee(o: {
+	target: number;
+	claimFee: number;
+	claimVsize: number;
+	vsize: number;
+	children: readonly { fee: number; vsize: number }[];
+}): number {
+	let fee = Math.max(
+		Math.ceil(o.target * (o.claimVsize + o.vsize)) - o.claimFee,
+		o.vsize
+	);
+	for (const k of o.children)
+		fee = Math.max(
+			fee,
+			k.fee + o.vsize,
+			Math.floor((k.fee * o.vsize) / k.vsize) + 1
+		);
+	return fee;
+}
 
 /** The `output-claim` key of an HTLC outpoint's coin selection (#2187 Step 6b, 2.4). */
 export function assetHtlcSelectionKey(txid: string, index: number): string {
