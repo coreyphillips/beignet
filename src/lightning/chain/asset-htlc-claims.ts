@@ -62,7 +62,6 @@ type History = ReturnType<typeof assetUpdateHistory>;
 /** The texts of a claim that waits for a wallet coin (#2187 Step 6b, section 8). */
 export const ASSET_HTLC_CLAIM_TEXTS = {
 	waits: 'Asset HTLC claim waits for a wallet coin: ',
-	oneCoin: 'no single confirmed wallet coin pays the claim',
 	change: 'the wallet coin leaves change below the dust limit',
 	noWallet: 'the node has no fee wallet',
 	coinGone: "the wallet coin selected for the claim is no longer the wallet's"

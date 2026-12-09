@@ -40,7 +40,6 @@ export const HOST_OUTPUT = Buffer.concat([
 
 /** The texts of section 8, as literals. */
 export const T1 = 'Asset HTLC claim waits for a wallet coin: ';
-export const T2 = 'no single confirmed wallet coin pays the claim';
 export const T3 = 'the wallet coin leaves change below the dust limit';
 export const T4 = 'the node has no fee wallet';
 export const T5 =
