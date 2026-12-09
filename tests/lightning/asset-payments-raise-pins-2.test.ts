@@ -6,6 +6,9 @@
  *   serving child 1 after it left the mempool, and another spend D of the
  *   6,000 coin child 1 held: child 2 at h + 18 does not take the coin back,
  *   and D stays in the mempool.
+ * - D2 (diff review NOTE-2): the backend refuses child 1, so child 0
+ *   stands; 61 minutes on, at a pass that is not due, a direct selection
+ *   (unconfirmed coins allowed) is not given child 0's output 0.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -35,7 +38,7 @@ const FOREIGN = Buffer.from(
 	'hex'
 );
 
-describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 6b2, D1)', function () {
+describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 6b2, D1, D2)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-raise-pins-2-');
@@ -100,5 +103,42 @@ describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 
 			]);
 			expect(pooled(c, R, D), 'D still in the mempool').to.equal(true);
 		});
+	});
+
+	it("D2 (diff review NOTE-2). the backend refuses child 1, child 0 stands; 61 minutes on, at a pass not due, a direct selection is not given child 0's output 0", async () => {
+		const realNow = Date.now;
+		try {
+			await withPaymentsSwitch(async () => {
+				c = await raiseWorld(s, { generation: 5, coins: { R: [50_000] } });
+				const R = c.R;
+				const { claim, h } = await stalledClaim(c);
+				await stall(c, h + 6, { skip: true });
+				const [k0] = children(c, R, claim);
+				expect(k0, 'child 0').to.not.equal(undefined);
+				const backend = (c.node(R) as Any)._chainBackend;
+				const send = backend.broadcastTransaction.bind(backend);
+				backend.broadcastTransaction = async (hex: string): Promise<string> => {
+					const tx = Transaction.fromHex(hex);
+					if (
+						tx.getId() !== k0.getId() &&
+						tx.ins.some((i) => pointOf(i) === `${claim.getId()}:1`)
+					)
+						throw new Error('test: the backend refuses child 1');
+					return send(hex);
+				};
+				await stall(c, h + 12, { skip: true });
+				const kids = children(c, R, claim);
+				expect(kids).to.have.length(2);
+				expect(pooled(c, R, kids[1])).to.equal(false);
+				expect(pooled(c, R, k0)).to.equal(true);
+				Date.now = (): number => realNow() + 61 * 60_000;
+				await stall(c, h + 13);
+				const took = await selectDirect(c, R, 1_000n, 2_500);
+				expect(took).to.have.length(1);
+				expect(took[0]).to.match(/^refused: /);
+			});
+		} finally {
+			Date.now = realNow;
+		}
 	});
 });
