@@ -80,6 +80,12 @@ export interface IAssetUpdatePaymentsPort {
 	 * (v1.1 NIT-6).
 	 */
 	outcome?(id: string, o: IAssetUpdateOutcome): void;
+	/**
+	 * Whether a close of the channel is observed, on the chain or in the
+	 * mempool, with no exit of this side (#2187 Step 6a, diff review MUST-1):
+	 * no round runs again, so the adds no commitment holds close as at an exit.
+	 */
+	closing?(id: string): boolean;
 }
 /** The outbox's own texts (#2187 Step 3b, section 12). */
 export const ASSET_UPDATE_OUTBOX_TEXTS = {

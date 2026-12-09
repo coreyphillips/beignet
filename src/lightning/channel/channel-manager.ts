@@ -1632,6 +1632,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs),
 							deliver: (id, d): void =>
 								this.deliverAssetUpdate(Buffer.from(id, 'hex'), d),
+							// A close seen with no exit of this side (#2187 Step 6a,
+							// diff review MUST-1).
+							closing: (id): boolean => this.finalObservedClose.has(id),
 							// Read at each pass: a host without onHtlcResolved
 							// takes no outcome and is owed none (#2187 Step 3b,
 							// section 8 with v1.1 NIT-6).

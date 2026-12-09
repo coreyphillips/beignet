@@ -72,10 +72,13 @@ function disclosedPreimages(
 			([stage]): boolean =>
 				stage.endsWith('/intent') || stage.endsWith('/intent-v2')
 		)
-		.flatMap(([, bytes]) =>
-			decodeAssetUpdateIntent(id, initiator, Buffer.from(bytes, 'hex'))
+		.flatMap(
+			([, bytes]): ReturnType<typeof decodeAssetUpdateIntent> =>
+				decodeAssetUpdateIntent(id, initiator, Buffer.from(bytes, 'hex'))
 		)
-		.flatMap((change) => (change.kind === 'fulfill' ? [change.preimage] : []));
+		.flatMap((change): Buffer[] =>
+			change.kind === 'fulfill' ? [change.preimage] : []
+		);
 }
 
 /**

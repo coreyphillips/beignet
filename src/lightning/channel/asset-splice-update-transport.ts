@@ -1790,18 +1790,22 @@ export class AssetSpliceUpdateTransport {
 		const head = outbox.head,
 			height = head.nextNumber;
 		const opening = store.loadFinalDaemonOpening(id);
+		// An observed close ends every round as an exit does (#2187 Step 6a,
+		// diff review MUST-1).
+		const exiting =
+			!!opening?.exitToBroadcast || !!this.payments?.closing?.(id);
 		// This side's unstaged record keeps the channel (#2187 Step 6a, v1.1
 		// SHOULD-4), unless an exit ends every round.
 		if (
 			!outbox.outbox &&
 			!outbox.undelivered.length &&
 			!this.unacked.has(id) &&
-			(opening?.exitToBroadcast || !this.ownUnstaged(id, height))
+			(exiting || !this.ownUnstaged(id, height))
 		) {
 			this.outboxed.delete(id);
 			return true;
 		}
-		if (opening?.exitToBroadcast) {
+		if (exiting) {
 			// The round at the next height may be on a commitment the peer holds
 			// once this side signed it; the chain resolves its adds (Step 6).
 			const signed =
