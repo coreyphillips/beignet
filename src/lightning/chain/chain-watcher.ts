@@ -513,7 +513,12 @@ export interface IChainWatcherConfig {
 		destination: Buffer,
 		feeRate: number,
 		trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
-		absent?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
+		absent?: (
+			hash: Buffer,
+			htlcId: bigint,
+			preimage?: Buffer,
+			received?: true
+		) => void
 	) => IFinalOutputClaim[];
 	sponsorFinalClaim?: (
 		id: Buffer,
@@ -530,6 +535,19 @@ export interface IChainWatcherConfig {
 		hash: Buffer,
 		htlcId: bigint,
 		preimage: Buffer
+	) => void;
+	/**
+	 * A received asset HTLC of the private splice profile ended on the
+	 * chain (#2187 Step 6b), 6 deep: fulfilled by a spend that shows its
+	 * preimage, failed by one that does not, or failed with no output on
+	 * the confirmed commitment. On a revoked commitment every received HTLC
+	 * ends failed.
+	 */
+	finalAssetReceived?: (
+		id: Buffer,
+		hash: Buffer,
+		htlcId: bigint,
+		outcome: 'fulfilled' | 'failed'
 	) => void;
 	backend: IChainBackend;
 	channelManager: IChainWatcherChannelManager;
@@ -962,6 +980,7 @@ export class ChainWatcher extends EventEmitter {
 	private readonly finalTimeout?: IChainWatcherConfig['finalTimeout'];
 	private readonly finalAssetTimeout?: IChainWatcherConfig['finalAssetTimeout'];
 	private readonly finalAssetClaimed?: IChainWatcherConfig['finalAssetClaimed'];
+	private readonly finalAssetReceived?: IChainWatcherConfig['finalAssetReceived'];
 	private readonly observedFinalTimeouts = new Set<string>();
 	private readonly observedFinalPreimages = new Set<string>();
 	/** Offered asset HTLC outputs already reported claimed (#2187 Step 6a, v1.1 MUST-2). */
@@ -983,6 +1002,7 @@ export class ChainWatcher extends EventEmitter {
 		this.finalTimeout = config.finalTimeout;
 		this.finalAssetTimeout = config.finalAssetTimeout;
 		this.finalAssetClaimed = config.finalAssetClaimed;
+		this.finalAssetReceived = config.finalAssetReceived;
 		this.missingDebounceMs =
 			config.missingDebounceMs ?? DEFAULT_MISSING_DEBOUNCE_MS;
 		this.confirmedTxCacheBytes =
@@ -2472,15 +2492,31 @@ export class ChainWatcher extends EventEmitter {
 		// asset HTLC of the profile with no output on this confirmed
 		// commitment ends claimed at once by a disclosed preimage, else failed
 		// at 6 blocks, at a tip this session has seen.
-		const absent = (hash: Buffer, htlcId: bigint, preimage?: Buffer): void => {
-			const key = parent.getId() + ':absent:' + htlcId;
+		const absent = (
+			hash: Buffer,
+			htlcId: bigint,
+			preimage?: Buffer,
+			received?: true
+		): void => {
+			const key =
+				parent.getId() + (received ? ':absent-received:' : ':absent:') + htlcId;
 			if (
 				height <= 0 ||
 				this.tipGeneration !== this.lifecycleGeneration ||
 				this.observedFinalTimeouts.has(key)
 			)
 				return;
-			if (preimage) {
+			// #2187 Step 6b (5.3 with v1.1 MUST-3): a received HTLC ends 6
+			// deep, fulfilled by this side's own fulfil of it, else failed.
+			if (received) {
+				if (this.currentBlockHeight - height < ASSET_FAIL_BACK_DEPTH) return;
+				this.finalAssetReceived?.(
+					channelId,
+					hash,
+					htlcId,
+					preimage ? 'fulfilled' : 'failed'
+				);
+			} else if (preimage) {
 				this.finalAssetClaimed?.(channelId, hash, htlcId, preimage);
 				if (!this.observedFinalPreimages.has(hash.toString('hex'))) {
 					this.finalPreimage?.(hash, preimage);
@@ -2660,7 +2696,31 @@ export class ChainWatcher extends EventEmitter {
 				}
 				continue;
 			}
-			if (claim.paymentHash) {
+			if (claim.paymentHash && claim.received) {
+				// #2187 Step 6b (5.2): a received HTLC of the profile ends at its
+				// depth by the spend itself, at a tip this session has seen.
+				const hash = claim.paymentHash;
+				const key = parent.getId() + ':' + claim.outputIndex + ':received';
+				if (
+					claim.htlcId !== undefined &&
+					claim.failBackDepth !== undefined &&
+					entry.height > 0 &&
+					this.currentBlockHeight - entry.height >= claim.failBackDepth &&
+					this.tipGeneration === this.lifecycleGeneration &&
+					!this.observedFinalTimeouts.has(key)
+				) {
+					const preimage = spend.ins[index].witness.some(
+						(w): boolean => w.length === 32 && sha256(w).equals(hash)
+					);
+					this.finalAssetReceived?.(
+						id,
+						hash,
+						claim.htlcId,
+						preimage ? 'fulfilled' : 'failed'
+					);
+					this.observedFinalTimeouts.add(key);
+				}
+			} else if (claim.paymentHash) {
 				const hash = claim.paymentHash;
 				const preimage = spend.ins[index].witness.find(
 					(w) => w.length === 32 && sha256(w).equals(hash)

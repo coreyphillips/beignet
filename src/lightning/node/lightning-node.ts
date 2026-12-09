@@ -3538,6 +3538,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				},
 				finalAssetClaimed: (id, hash, htlcId, preimage): void =>
 					this.finalAssetClaimed(id, hash, htlcId, preimage),
+				// #2187 Step 6b, section 5: the profile's received HTLCs' chain ends.
+				finalAssetReceived: (id, hash, htlcId, outcome): void =>
+					this.finalAssetReceived(id, hash, htlcId, outcome),
 				finalTimeout: (id, hash, htlcId) => {
 					if (
 						finalDaemon?.storage.finalHtlcTimedOut(
@@ -34340,6 +34343,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * #2187 Step 6b (section 5.4): a received asset HTLC of the profile
+	 * ended on the chain, 6 deep. A forward whose inbound it is ends that
+	 * leg exactly, told. Never throws.
+	 */
+	private finalAssetReceived(
+		id: Buffer,
+		hash: Buffer,
+		htlcId: bigint,
+		outcome: 'fulfilled' | 'failed'
+	): void {
+		if (!this.profilePaymentsOn() || !this.profileOutChannel(id)) return;
+		try {
+			const row = this.forwardRows()?.get(`${id.toString('hex')}:${htlcId}`);
+			if (
+				row?.in &&
+				row.taken &&
+				!row.in.ended &&
+				row.paymentHash.equals(hash) &&
+				this.auxiliaryChannels?.onForwardLegResolved
+			)
+				this.endProfileIncoming({ ...row, in: row.in }, outcome, {
+					tell: true,
+					onChain: true
+				});
+		} catch (err) {
+			this.reportProfileFault(id, err);
+		}
+	}
+
+	/**
 	 * #2187 Step 1, section 3: a final outgoing leg's amount, the incoming
 	 * onion's amt_to_forward peeled again (a final out is cleartext only, so
 	 * that is the add's amount). Undefined when the channel is not final or
@@ -35862,17 +35895,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					);
 					const kept =
 						inLeg.resolution ?? this.forwardRowResolutionsUnwritten.get(row.id);
-					// #2187 Step 6a (section 6): on a closing channel the
-					// removal never comes, so the end is this node's resolution,
-					// once known; until then the row waits for it.
-					const resolution = read?.onChain ? kept ?? read.resolved : undefined;
-					if (resolution)
-						this.endProfileIncoming(
-							{ ...row, in: inLeg },
-							resolution === 'fulfill' ? 'fulfilled' : 'failed',
-							{ tell: !restore, onChain: true }
-						);
-					else if (read?.resolved && !inLeg.resolution)
+					// #2187 Step 6b (section 5.5): on a closing channel the
+					// removal never comes, so the row waits for the inbound's
+					// exact chain end (finalAssetReceived), not its resolution.
+					if (read?.resolved && !inLeg.resolution)
 						this.recordProfileResolution(
 							row.inChannelId,
 							row.inHtlcId,
