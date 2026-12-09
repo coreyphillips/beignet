@@ -1885,9 +1885,124 @@ export class WalletFundingProvider implements IFundingProvider {
 			prevTx: Buffer;
 			prevOutputIndex: number;
 			sequence: number;
-		}[]
+		}[],
+		opts?: { spentBy?: readonly string[] }
 	): Promise<ISpliceWalletInput[]> {
+		const spentBy = opts?.spentBy;
+		// #2187 Step 6b2 (section 3, v1.1 SHOULD-2): an empty list is as none.
+		if (spentBy?.length)
+			return this.runSelection(() =>
+				this.restoreSpentFeeBumpInputsLocked(inputs, spentBy)
+			);
 		return this.runSelection(() => this.restoreFeeBumpInputsLocked(inputs));
+	}
+
+	/**
+	 * #2187 Step 6b2 (section 3 with v1.1 MUST-1 and SHOULD-2): the inputs a
+	 * named unconfirmed wallet transaction already spends, so the caller can
+	 * sign a replacement of it. Only a coin the wallet does not list, spent
+	 * by a named transaction (as the server returns it) whose every output
+	 * pays a P2WPKH the wallet derives; an owned pledge is not taken here.
+	 * Nothing is pledged or renewed: the next prune would drop a coin the
+	 * wallet does not list.
+	 */
+	private async restoreSpentFeeBumpInputsLocked(
+		inputs: readonly {
+			prevTx: Buffer;
+			prevOutputIndex: number;
+			sequence: number;
+		}[],
+		spentBy: readonly string[]
+	): Promise<ISpliceWalletInput[]> {
+		const derive = this.wallet.getAddressFromScriptHash;
+		if (!derive || !this.wallet.getPrivateKey)
+			throw new Error('Wallet fee input restoration is unavailable');
+		const refused = (): Error =>
+			new Error('Replacement fee input is not an owned pledge');
+		const owned = (script: Buffer): boolean => {
+			if (scriptKind(script) !== 'p2wpkh') return false;
+			const found = derive(
+				Buffer.from(bitcoin.crypto.sha256(script)).reverse().toString('hex')
+			);
+			try {
+				return (
+					!!found &&
+					bitcoin.address
+						.toOutputScript(found.address, this.bitcoinJsNetwork())
+						.equals(script)
+				);
+			} catch {
+				return false;
+			}
+		};
+		// A wallet that lists nothing has not loaded: it cannot say a coin left.
+		const listed = this.wallet.listUtxos?.() ?? [];
+		if (!listed.length) throw refused();
+		const live = new Set(listed.map((u) => `${u.tx_hash}:${u.tx_pos}`));
+		let named: bitcoin.Transaction[];
+		try {
+			named = [...(await this.previousTransactions(spentBy)).values()]
+				.map((hex) => bitcoin.Transaction.fromHex(hex))
+				.filter((tx) => tx.outs.every((o) => owned(o.script)));
+		} catch {
+			throw refused();
+		}
+		const unique = new Set<string>();
+		return inputs.map((input) => {
+			if (
+				!Number.isInteger(input.prevOutputIndex) ||
+				input.prevOutputIndex < 0 ||
+				!Number.isInteger(input.sequence) ||
+				input.sequence < 0 ||
+				input.sequence > 0xffffffff
+			)
+				throw new Error('Invalid replacement fee input');
+			const transaction = bitcoin.Transaction.fromBuffer(input.prevTx),
+				txid = transaction.getId(),
+				key = `${txid}:${input.prevOutputIndex}`,
+				previous = transaction.outs[input.prevOutputIndex];
+			if (unique.has(key)) throw new Error('Duplicate replacement fee input');
+			unique.add(key);
+			if (!previous || scriptKind(previous.script) !== 'p2wpkh')
+				throw new Error('Replacement fee input is not P2WPKH');
+			if (
+				live.has(key) ||
+				!named.some((tx) =>
+					tx.ins.some(
+						(i) =>
+							i.index === input.prevOutputIndex &&
+							Buffer.from(i.hash).reverse().toString('hex') === txid
+					)
+				)
+			)
+				throw refused();
+			const descriptor = derive(
+				Buffer.from(bitcoin.crypto.sha256(previous.script))
+					.reverse()
+					.toString('hex')
+			);
+			if (!descriptor || !owned(previous.script))
+				throw new Error('Replacement fee input has no owned derivation');
+			const signer = this.walletInput(
+				{
+					...descriptor,
+					tx_hash: txid,
+					tx_pos: input.prevOutputIndex,
+					value: previous.value,
+					height: 0
+				},
+				transaction.toHex(),
+				'replacement fee',
+				input.sequence
+			);
+			if (
+				!bitcoin.payments
+					.p2wpkh({ pubkey: Buffer.from(descriptor.publicKey, 'hex') })
+					.output!.equals(previous.script)
+			)
+				throw new Error('Replacement fee input key does not match its prevout');
+			return signer;
+		});
 	}
 
 	private async restoreFeeBumpInputsLocked(

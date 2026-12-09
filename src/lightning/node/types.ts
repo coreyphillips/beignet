@@ -381,13 +381,25 @@ export interface IFundingProvider {
 		/** Required independent no-change fee cap for fixed-output HTLCs. */
 		maxFeeSatoshis?: bigint;
 	}>;
-	/** Restore owned, still-pledged P2WPKH signers without releasing their reservations. */
+	/**
+	 * Restore owned, still-pledged P2WPKH signers without releasing their
+	 * reservations.
+	 *
+	 * With `opts.spentBy` (#2187 Step 6b2), the mode restores instead the
+	 * coins that a named unconfirmed wallet transaction already spends, so
+	 * the caller can sign a replacement of it: only a coin the wallet does
+	 * not list, spent by a named transaction whose every output pays a
+	 * P2WPKH script the wallet derives, and never an owned pledge. Such a
+	 * coin is not pledged. It trusts the wallet's server, as the wallet's
+	 * listing does. An empty `spentBy` is as none.
+	 */
 	restoreFeeBumpInputs?(
 		inputs: readonly {
 			prevTx: Buffer;
 			prevOutputIndex: number;
 			sequence: number;
-		}[]
+		}[],
+		opts?: { spentBy?: readonly string[] }
 	): Promise<import('../channel/channel').ISpliceWalletInput[]>;
 }
 
