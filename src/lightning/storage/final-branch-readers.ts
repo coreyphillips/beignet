@@ -70,6 +70,10 @@ export type FinalResolutionStates = ReturnType<
 >;
 
 export interface IFinalBranchReaders {
+	/** The channel's `output-claim` records, oldest first (#2187 Step 6b, 2.7). */
+	finalOutputClaimRecords(
+		channelId: string
+	): { template: string; raw: string }[];
 	/** The channel's `channel-type` and `conversion` rows: one count, generation 6 only. */
 	finalBranchRows(channelId: string): number;
 	finalChannelFundings(channelId: string): IFinalChannelFunding[];

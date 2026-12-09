@@ -5610,3 +5610,85 @@ describe('Phase 4: Chain Watcher', () => {
 		});
 	});
 });
+
+// #2187 Step 6b diff review (CW-6): offered and received HTLC ids are
+// separate counters, so an offered HTLC 0 and a received HTLC 0 both absent
+// from one confirmed commitment (a revoked commitment older than both) is
+// ordinary. Each ends at 6 deep under its own key, in either order.
+describe('Final asset HTLCs absent from a confirmed commitment: one id on each side', () => {
+	for (const order of ['offered first', 'received first'] as const)
+		it(`the offered one times out and the received one fails, ${order}`, async () => {
+			const backend = new MockChainBackend();
+			const channelManager = new ChannelManager({
+				localBasepoints: makeBasepoints(crypto.randomBytes(32)),
+				localPerCommitmentSeed: crypto.randomBytes(32),
+				localFundingPrivkey: crypto.randomBytes(32),
+				persistence: COMMIT_ALL
+			});
+			channelManager.on('error', (): void => {});
+			const offered = crypto.randomBytes(32),
+				received = crypto.randomBytes(32);
+			const ends: string[] = [];
+			const funding = new bitcoin.Transaction(),
+				script = Buffer.from('5120' + '71'.repeat(32), 'hex');
+			funding.addInput(crypto.randomBytes(32), 0);
+			funding.addOutput(script, 50000);
+			const parent = new bitcoin.Transaction();
+			parent.addInput(funding.getHash(), 0);
+			parent.addOutput(Buffer.from('5120' + '92'.repeat(32), 'hex'), 49000);
+			Object.assign(backend, { listUnspent: async (): Promise<[]> => [] });
+			backend.setHistory(computeScriptHash(script), [
+				{ txid: parent.getId(), height: 100 }
+			]);
+			backend.setTransaction(parent.getId(), parent.toBuffer());
+			const watcher = new ChainWatcher({
+				backend,
+				channelManager,
+				missingDebounceMs: 0,
+				finalOutputClaims: (_id, _p, _d, _r, _t, absent): [] => {
+					const a = (): void => absent?.(offered, 0n);
+					const b = (): void => absent?.(received, 0n, undefined, true);
+					if (order === 'offered first') {
+						a();
+						b();
+					} else {
+						b();
+						a();
+					}
+					return [];
+				},
+				finalAssetTimeout: (_id, hash, htlcId): void => {
+					ends.push(`offered ${htlcId} ${hash.equals(offered)}`);
+				},
+				finalAssetReceived: (_id, hash, htlcId, outcome): void => {
+					ends.push(`received ${htlcId} ${hash.equals(received)} ${outcome}`);
+				}
+			});
+			await watcher.start();
+			const tick = (): Promise<void> =>
+				new Promise<void>((resolve) => setImmediate(resolve));
+			try {
+				backend.simulateNewBlock(101);
+				await watcher.watchFinalFundingOutput(
+					crypto.randomBytes(32),
+					funding.getId(),
+					0,
+					1,
+					script,
+					50000
+				);
+				for (let h = 102; h <= 108; h++) {
+					backend.simulateNewBlock(h);
+					for (let i = 0; i < 5; i++) await tick();
+					if (h === 105)
+						expect(ends, 'nothing before 6 deep').to.deep.equal([]);
+				}
+				expect([...ends].sort()).to.deep.equal([
+					'offered 0 true',
+					'received 0 true failed'
+				]);
+			} finally {
+				watcher.stop();
+			}
+		});
+});

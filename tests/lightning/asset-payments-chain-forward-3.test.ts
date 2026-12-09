@@ -9,7 +9,8 @@
  *   with the preimage on the chain: B's fulfil of C's HTLC is admitted
  *   after ch1's exit, the link deleted, one history row; B's claim on its
  *   ch1 commitment takes that fulfil; the incoming end 'fulfilled',
- *   onChain; the row retired.
+ *   onChain, since #2187 Step 6b (5.5) at B's claim of the inbound 6 deep
+ *   (ch1 mined and the claim stood in); the row retired.
  * - F6 (v1.1 MUST-1 and MUST-2): D fulfils the out in D's round, D's
  *   revoke_and_ack to B dropped; D's commitment of that round, with no
  *   output of it, mined: B settles C's inbound in ch1, the out's end
@@ -92,15 +93,37 @@ describe('Routed asset payments: a forward across the private splice profile set
 			).to.include(`fulfill ${add.id}`);
 			expect(w.links()).to.deep.equal([]);
 			expect(w.history()).to.have.length(1);
+			// #2187 Step 6b (5.1): the received claim now carries its mark.
 			const claims = claimsOfNode(w.B.node, w.p.channelId, ch1, 1).filter(
 				(c) =>
-					c.paymentHash === undefined &&
+					c.received === true &&
 					c.tx?.ins[0].witness.some((x) => x.equals(preimage))
 			);
 			expect(claims).to.have.length(1);
 			await book.advanceTo(h + 3);
-			expect(endsOf(w.ends)).to.include('incoming fulfilled onChain=true');
 			expect(endsOf(w.ends)).to.include('outgoing fulfilled onChain=true');
+			// #2187 Step 6b (5.5): the incoming end waits for B's claim of the
+			// inbound 6 deep, not this node's resolution: ch1 mined, and the
+			// claim stood in with the preimage.
+			expect(endsOf(w.ends)).to.not.include('incoming fulfilled onChain=true');
+			// B's own chain mined its exit already: the book takes it there.
+			const at = book.chains
+				.get(String(w.B.side))!
+				.confirmed.get(ch1.getId())!.height;
+			book.confirmed.push({ tx: ch1, height: at });
+			for (const chain of book.chains.values())
+				if (!chain.confirmed.has(ch1.getId()))
+					(
+						book as unknown as {
+							seedAt(c: typeof chain, t: typeof ch1, h: number): void;
+						}
+					).seedAt(chain, ch1, at);
+			const k = await book.mine(
+				standIn(ch1, outputOfValue(ch1, 1_000), { preimage }),
+				PERMISSIVE
+			);
+			await book.advanceTo(k + 6);
+			expect(endsOf(w.ends)).to.include('incoming fulfilled onChain=true');
 			expect(w.rows()).to.deep.equal([]);
 		});
 	});

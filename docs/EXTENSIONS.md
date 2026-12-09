@@ -639,7 +639,9 @@ With the switch on, such a channel goes to the chain at each HTLC's deadline, wh
 On the chain:
 - A received HTLC is claimed only with this node's fulfil or its decision, never with an invoice's stored preimage.
 - An offered HTLC ends failed once a spend of its output with no preimage, or its absence from the confirmed commitment, is 6 blocks deep, which fails a forward's incoming leg back in its channel; a spend that shows the preimage, or a fulfil the peer disclosed in a round it never acknowledged, ends it fulfilled.
-- `onForwardLegResolved` then hears `onChain: true`. A profile inbound on a closing channel is told its end by this node's decision.
+- `onForwardLegResolved` then hears `onChain: true`. A profile inbound on a closing channel is told its exact end: this node's claim 6 deep, or the payer's timeout 6 deep (#2187 Step 6b).
+- A claim whose HTLC output cannot pay its own fee at the node's sweep rate takes the fee wallet's confirmed coins as extra inputs, which pay the fee and take a P2WPKH change, chosen before this node signs, kept with the claim across a restart and signed once at the node's deadline rate. The host's `recoverHtlc` then gets `feeInputs` (#2187 Step 6b). A claim with no coin waits, reported once a block.
+- Each HTLC that ends on the chain is told to the host through `onHtlcResolved` as a round's removal is, a failed one that this node had decided with `preimageRevealed`, retried until the host takes it (#2187 Step 6b).
 - A fulfil or a fail is still admitted after an exit, and written for the claim to read, and adds are not.
 
 ## Plain and asset channels in one regtest wallet

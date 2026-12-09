@@ -11,9 +11,11 @@
  *   time: the held HTLC's claim is built from the stored preimage, as at
  *   the base.
  * - C1 (5, 6): R's own commitment: the decided HTLC's second-level success
- *   is built with its preimage; the held one has no claim.
+ *   is built with its preimage; the held one has no claim but, since #2187
+ *   Step 6b (5.1), its tracking claim (no tx, marked received).
  * - C2 (5, 6): S's commitment at 1 sat/vB, R claiming: the decided HTLC's
- *   success claim only.
+ *   success claim, marked received since Step 6b, and the held one's
+ *   tracking claim only.
  * - P1: each offered claim of S on R's commitment is marked with
  *   ASSET_FORWARD_FAIL_BACK_DEPTH, and the claims' constant equals it.
  *
@@ -100,6 +102,12 @@ const onHtlc = (
 ): IFinalOutputClaim[] =>
 	claims.filter((c) => parent.outs[c.outputIndex].value === carrierSat(n));
 
+/** A tracking claim as text: its tx, its received mark and its HTLC id. */
+const tracking = (claims: IFinalOutputClaim[]): string[] =>
+	claims.map(
+		(c) => `${String(c.tx)} ${String(c.received)} ${String(c.htlcId)}`
+	);
+
 describe('Routed asset payments: the claim by decision on a channel of the private splice profile (#2187 Step 6a, section 13 with v1.1, G2, C1, C2, P1)', function () {
 	this.timeout(60000);
 	withAssetOpens();
@@ -126,7 +134,7 @@ describe('Routed asset payments: the claim by decision on a channel of the priva
 	});
 
 	for (const g of [5, 6] as const)
-		it(`C1 (${g}). R's own commitment: the decided HTLC's second-level success is built with its preimage; the held one has no claim`, async () => {
+		it(`C1 (${g}). R's own commitment: the decided HTLC's second-level success is built with its preimage; the held one has only its tracking claim`, async () => {
 			await withPaymentsSwitch(async () => {
 				const x = await world(s, g);
 				w = x.w;
@@ -140,12 +148,15 @@ describe('Routed asset payments: the claim by decision on a channel of the priva
 						x2.equals(x.preimage(x.decided))
 					)
 				).to.equal(true);
-				expect(onHtlc(claims, parent, 0)).to.deep.equal([]);
+				// #2187 Step 6b (5.1): the held HTLC has one tracking claim.
+				expect(tracking(onHtlc(claims, parent, 0))).to.deep.equal([
+					'null true 0'
+				]);
 			});
 		});
 
 	for (const g of [5, 6] as const)
-		it(`C2 (${g}). S's commitment at 1 sat/vB, R claiming: the decided HTLC's success claim only`, async () => {
+		it(`C2 (${g}). S's commitment at 1 sat/vB, R claiming: the decided HTLC's success claim, marked received, and the held one's tracking claim only`, async () => {
 			await withPaymentsSwitch(async () => {
 				const x = await world(s, g);
 				w = x.w;
@@ -153,9 +164,14 @@ describe('Routed asset payments: the claim by decision on a channel of the priva
 				const claims = claimsOfNode(w.receiver.node, w.p.channelId, parent, 1);
 				const decided = onHtlc(claims, parent, 1);
 				expect(decided).to.have.length(1);
-				expect(decided[0].paymentHash).to.equal(undefined);
+				// #2187 Step 6b (5.1): the decided claim carries the received
+				// mark, and the held HTLC has one tracking claim.
+				expect(decided[0].paymentHash).to.deep.equal(x.decided);
+				expect(decided[0].received).to.equal(true);
 				expect(decided[0].absoluteHeight).to.equal(0);
-				expect(onHtlc(claims, parent, 0)).to.deep.equal([]);
+				expect(tracking(onHtlc(claims, parent, 0))).to.deep.equal([
+					'null true 0'
+				]);
 			});
 		});
 

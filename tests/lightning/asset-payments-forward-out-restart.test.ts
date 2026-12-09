@@ -20,6 +20,7 @@
  * worker's mutants-<head>.log names each).
  */
 import { expect } from 'chai';
+import { createHash } from 'crypto';
 import { scratch } from './helpers/channel-type-pairs';
 import { ASSET, withPaymentsSwitch } from './helpers/asset-payments-round';
 import { internals } from './helpers/asset-payments-node';
@@ -217,9 +218,24 @@ describe('Routed asset payments: stops with a forward out over a channel of the 
 			});
 			await w.settle();
 			await w.settle();
+			// #2187 Step 6b (section 7, NOTE-5): the answer carries the
+			// delivery's preimage, C's own for the hash.
+			const preimage = internals(w.C.node).preimages.get(
+				inv.paymentHash.toString('hex')
+			)!;
 			expect(
-				endText(offeredEndOf(w.B.manager, w.p.channelId, k, inv.paymentHash))
-			).to.equal('fulfil-undelivered');
+				createHash('sha256').update(preimage).digest().equals(inv.paymentHash)
+			).to.equal(true);
+			const undelivered = offeredEndOf(
+				w.B.manager,
+				w.p.channelId,
+				k,
+				inv.paymentHash
+			);
+			expect(endText(undelivered)).to.equal(
+				`fulfil-undelivered ${hex8(preimage)}`
+			);
+			expect(undelivered?.preimage).to.deep.equal(preimage);
 			expect(w.lane.fulfilled).to.deep.equal([]);
 			expect(w.lane.failed).to.deep.equal([]);
 			// The start pass's deliveries run once the node is built, before any
