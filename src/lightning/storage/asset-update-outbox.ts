@@ -606,17 +606,19 @@ export function assetUpdateOfferedEnd(
 		)
 	)
 		return { end: 'offered' };
-	// MUST 1: a fulfil not yet delivered is never read as a fail.
-	if (
-		assetUpdateDeliveries(store, id, outbox, history).payments.some(
-			(p): boolean =>
-				p.kind === 'deliver' &&
-				p.delivery.kind === 'fulfilled' &&
-				p.delivery.htlcId === htlcId &&
-				ofHash(sha256(p.delivery.preimage).toString('hex'))
+	// MUST 1: a fulfil not yet delivered is never read as a fail. #2187
+	// Step 6b (section 7, NOTE-5): with its preimage, from an irrevocable round.
+	for (const p of assetUpdateDeliveries(store, id, outbox, history).payments)
+		if (
+			p.kind === 'deliver' &&
+			p.delivery.kind === 'fulfilled' &&
+			p.delivery.htlcId === htlcId &&
+			ofHash(sha256(p.delivery.preimage).toString('hex'))
 		)
-	)
-		return { end: 'fulfil-undelivered' };
+			return {
+				end: 'fulfil-undelivered',
+				preimage: Buffer.from(p.delivery.preimage)
+			};
 	// MUST-4: the removal itself, read as outcomeOf reads one, so a fulfil
 	// whose preimage missed the node's disk still reads fulfilled.
 	const acknowledged = outbox.head.nextNumber - 1n;

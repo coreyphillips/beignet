@@ -34175,6 +34175,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const preimage = this.preimages.get(hashHex) ?? payment.preimage;
 			if (preimage && sha256(preimage).equals(hash)) return preimage;
 		}
+		// #2187 Step 6b (section 7, NOTE-5): a forward's out fulfilled in an
+		// irrevocable round, delivered or not, is as durable as a stored
+		// preimage, so the inbound's claim need not wait for the delivery.
+		const out = /^([0-9a-f]{64}):offered-(\d+)$/.exec(
+			this.linkedForward(Buffer.from(channelHex, 'hex'), htlcId)?.outKey ?? ''
+		);
+		if (out) {
+			const end = this.channelManager.assetPaymentsOfferedEnd(
+				Buffer.from(out[1], 'hex'),
+				BigInt(out[2]),
+				hash
+			);
+			if (
+				(end?.end === 'fulfil-undelivered' || end?.end === 'fulfilled') &&
+				end.preimage &&
+				sha256(end.preimage).equals(hash)
+			)
+				return end.preimage;
+		}
 		return this.owedFinalPreimage(channelHex, htlcId, hash);
 	}
 
