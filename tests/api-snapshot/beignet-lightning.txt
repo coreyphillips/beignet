@@ -199,6 +199,7 @@ property IFinalOutputClaim.htlcId?: bigint
 property IFinalOutputClaim.matchesAssetPayout?: (spend: bitcoinjs-lib#Transaction) => boolean
 property IFinalOutputClaim.outputIndex: number
 property IFinalOutputClaim.paymentHash?: Buffer
+property IFinalOutputClaim.raise?: (spend: bitcoinjs-lib#Transaction, at: { sourceHeight: number; tip: number; }) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.received?: true
 property IFinalOutputClaim.recover?: (sponsored?: bitcoinjs-lib#Transaction) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.relativeDelay: number
@@ -6749,7 +6750,7 @@ method node.IFundingProvider.releaseInputPledges?(outpoints: Array<{ txid: strin
 method node.IFundingProvider.renewFinalOpeningPledges?(): Promise<void>
 method node.IFundingProvider.resolveFinalOpeningInputs?(candidate: IFinalOpeningCandidate, terms?: IFinalOpeningTerms): Promise<FinalFundingWitnessSigner>
 method node.IFundingProvider.resolveFinalSpliceInputs?(request: ISpliceSignatureRequest): Promise<FinalFundingWitnessSigner>
-method node.IFundingProvider.restoreFeeBumpInputs?(inputs: readonly { prevTx: Buffer; prevOutputIndex: number; sequence: number; }[]): Promise<channel.ISpliceWalletInput[]>
+method node.IFundingProvider.restoreFeeBumpInputs?(inputs: readonly { prevTx: Buffer; prevOutputIndex: number; sequence: number; }[], opts?: { spentBy?: readonly string[]; }): Promise<channel.ISpliceWalletInput[]>
 method node.IFundingProvider.retireFixedOutputFeeAction?(feeActionId: string, resolution?: wallet.IFixedOutputFeeResolution): Promise<void>
 method node.IFundingProvider.selectDualFundingInputs?(amountSats: bigint, feeratePerKw: number, initiator: boolean, topUp?: boolean, opts?: node.IUtxoSelectionOpts): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }>
 method node.IFundingProvider.selectFeeBumpInputs?(targetFeeSats: bigint, feeratePerKw: number, opts?: node.IFeeBumpSelectionOpts): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; maxFeeSatoshis?: bigint; }>
@@ -11090,7 +11091,7 @@ method wallet.WalletFundingProvider.releaseInputPledges(outpoints: Array<{ txid:
 method wallet.WalletFundingProvider.renewFinalOpeningPledges(): Promise<void>
 method wallet.WalletFundingProvider.resolveFinalOpeningInputs(candidate: IFinalOpeningCandidate, terms?: IFinalOpeningTerms): Promise<FinalFundingWitnessSigner>
 method wallet.WalletFundingProvider.resolveFinalSpliceInputs(request: ISpliceSignatureRequest): Promise<FinalFundingWitnessSigner>
-method wallet.WalletFundingProvider.restoreFeeBumpInputs(inputs: readonly { prevTx: Buffer; prevOutputIndex: number; sequence: number; }[]): Promise<channel.ISpliceWalletInput[]>
+method wallet.WalletFundingProvider.restoreFeeBumpInputs(inputs: readonly { prevTx: Buffer; prevOutputIndex: number; sequence: number; }[], opts?: { spentBy?: readonly string[]; }): Promise<channel.ISpliceWalletInput[]>
 method wallet.WalletFundingProvider.retireFixedOutputFeeAction(feeActionId: string, resolution?: wallet.IFixedOutputFeeResolution): Promise<void>
 method wallet.WalletFundingProvider.selectDualFundingInputs(amountSats: bigint, feeratePerKw: number, initiator: boolean, topUp?: boolean, opts?: node.IUtxoSelectionOpts): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }>
 method wallet.WalletFundingProvider.selectFeeBumpInputs(targetFeeSats: bigint, feeratePerKw: number, opts?: node.IFeeBumpSelectionOpts): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; maxFeeSatoshis?: bigint; }>

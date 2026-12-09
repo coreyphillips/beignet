@@ -2780,6 +2780,25 @@ export class ChainWatcher extends EventEmitter {
 					rate,
 					superseded
 				);
+			// #2187 Step 6b2 (section 1 with v1.1 NIT-2): a claim in the mempool
+			// is raised by a wallet child of its change; a fault is reported as
+			// the claims pass reports one, and the loop goes on.
+			if (
+				claim.raise &&
+				entry.height <= 0 &&
+				!superseded() &&
+				this.tipGeneration === this.lifecycleGeneration
+			)
+				try {
+					const raised = await claim.raise(spend, {
+						sourceHeight: height,
+						tip: this.currentBlockHeight
+					});
+					if (superseded()) return;
+					if (raised) await this.broadcastTransaction(raised.toBuffer());
+				} catch (err) {
+					if (!this.isDuplicateRejection(err)) this.emitError(err);
+				}
 		}
 	}
 
