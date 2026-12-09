@@ -85,6 +85,7 @@ import type {
 	IConversionCancelResult
 } from '../channel/asset-opening-provider';
 import { finalBranchReaders } from '../storage/final-branch-readers';
+import { assetUpdateChainEnd } from '../storage/asset-update-outbox';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { TypedEmitter } from '../../utils/typed-emitter';
 import type { TxidHex } from '../../utils/identifiers';
@@ -34282,6 +34283,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const known = storage.finalHtlcTimedOut(idHex, hash, htlcId);
 			if (!known && !storage.finalHtlcTimedOut(idHex, hash, htlcId, true))
 				return;
+			// #2187 Step 6b (section 6): the host hears the chain end.
+			this.profileChainEnd(id, 'local', htlcId, hash, 'failed');
 			this.handleOnChainOutputResolved(
 				id,
 				OutputType.OFFERED_HTLC,
@@ -34324,6 +34327,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			)
 				return;
 			this.preimages.set(hashHex, preimage);
+			// #2187 Step 6b (section 6): the host hears the chain end.
+			this.profileChainEnd(id, 'local', htlcId, hash, 'fulfilled');
 			const row = this.forwardRows()?.byOut(outKey);
 			if (row?.paymentHash.equals(hash))
 				this.endProfileOut(outKey, row, 'fulfilled', {
@@ -34343,6 +34348,43 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * #2187 Step 6b (section 6 with v1.1 SHOULD-5): write the chain end of
+	 * an HTLC of a channel of the private splice profile, then tell it. The
+	 * manager's predicate (the switch and the host's version) is read here,
+	 * so no caller writes one with the switch off. False when written
+	 * already, not found or off. Kept off the manager's public surface.
+	 */
+	private profileChainEnd(
+		id: Buffer,
+		offeredBy: 'local' | 'peer',
+		htlcId: bigint,
+		paymentHash: Buffer,
+		outcome: 'fulfilled' | 'failed',
+		preimageRevealed?: true
+	): boolean {
+		const hex = id.toString('hex');
+		if (!this.channelManager['assetPaymentsChannel'](hex)) return false;
+		const storage = (
+			this.channelManager['config'] as {
+				finalOpening?: { storage: SqliteStorage };
+			}
+		).finalOpening?.storage;
+		if (
+			!storage ||
+			!assetUpdateChainEnd(storage, hex, {
+				offeredBy,
+				htlcId,
+				paymentHash,
+				outcome,
+				...(preimageRevealed && { preimageRevealed })
+			})
+		)
+			return false;
+		this.channelManager['assetUpdates']?.deliver(hex);
+		return true;
+	}
+
+	/**
 	 * #2187 Step 6b (section 5.4): a received asset HTLC of the profile
 	 * ended on the chain, 6 deep. A forward whose inbound it is ends that
 	 * leg exactly, told. Never throws.
@@ -34355,6 +34397,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	): void {
 		if (!this.profilePaymentsOn() || !this.profileOutChannel(id)) return;
 		try {
+			// 5.4 step 1: the chain end, with preimageRevealed when it failed
+			// though the node decided it or this side's outbox fulfils it.
+			const revealed =
+				outcome === 'failed' &&
+				(!!this.decidedProfilePreimage(id.toString('hex'), htlcId, hash) ||
+					this.channelManager.assetPaymentsReceivedHtlc(id, htlcId)
+						?.resolved === 'fulfill');
+			this.profileChainEnd(
+				id,
+				'peer',
+				htlcId,
+				hash,
+				outcome,
+				...(revealed ? [true as const] : [])
+			);
 			const row = this.forwardRows()?.get(`${id.toString('hex')}:${htlcId}`);
 			if (
 				row?.in &&

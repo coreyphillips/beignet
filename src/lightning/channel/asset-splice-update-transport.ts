@@ -55,6 +55,7 @@ import {
 	stalledAssetUpdate,
 	type AssetUpdateAdmission,
 	type AssetUpdateOutboxChange,
+	type IAssetUpdateOutcome,
 	type IAssetUpdatePaymentsPort
 } from './asset-splice-update-outbox';
 import {
@@ -65,7 +66,8 @@ import {
 	type IAssetUpdateDeliveredRecord,
 	type IAssetUpdateDeliveryStartRecord,
 	type IAssetUpdateOutboxRecord,
-	type IAssetUpdateRoundDeliveredRecord
+	type IAssetUpdateRoundDeliveredRecord,
+	type IAssetUpdateChainToldRecord
 } from '../storage/asset-update-outbox';
 
 type Phase = 'layout' | 'layout_ack' | 'authorization' | 'exit' | 'final';
@@ -2032,7 +2034,10 @@ export class AssetSpliceUpdateTransport {
 	): boolean {
 		const store = this.runtime.storage;
 		const append = (
-			e: IAssetUpdateDeliveryStartRecord | IAssetUpdateRoundDeliveredRecord
+			e:
+				| IAssetUpdateDeliveryStartRecord
+				| IAssetUpdateRoundDeliveredRecord
+				| IAssetUpdateChainToldRecord
 		): void => {
 			// Each write reads the head just before it: a consumer may have
 			// written meanwhile (v1.1 SHOULD-4 (a)).
@@ -2099,14 +2104,35 @@ export class AssetSpliceUpdateTransport {
 		// longer takes outcomes has each acked at once. Eight refusals stop
 		// the pass, and the next starts behind the last outcome it tried and
 		// goes round, as the overlay's (#2187 Step 4a, section 5).
-		const outcomes = owed.outcomes;
+		// #2187 Step 6b (section 6 with v1.1 SHOULD-5): the chain ends follow
+		// the round outcomes, keyed chain/<offeredBy>/<htlcId> in the
+		// rotation, each acked by its own record.
+		const outcomes = [
+			...owed.outcomes.map(
+				(o): { key: string; outcome: IAssetUpdateOutcome; ack(): void } => ({
+					key: o.height + '/' + o.index,
+					outcome: o.outcome,
+					ack: (): void => ack(o.height, o.index, 'outcomes')
+				})
+			),
+			...owed.chainEnds.map(
+				(e): { key: string; outcome: IAssetUpdateOutcome; ack(): void } => ({
+					key: 'chain/' + e.offeredBy + '/' + e.htlcId,
+					outcome: e.outcome,
+					ack: (): void =>
+						append({
+							kind: 'asset-update-chain-told',
+							offeredBy: e.offeredBy,
+							htlcId: e.htlcId
+						})
+				})
+			)
+		];
 		const last = this.outcomeTriedLast.get(id);
 		const first =
 			last === undefined
 				? 0
-				: outcomes.findIndex(
-						(o): boolean => o.height + '/' + o.index === last
-				  ) + 1;
+				: outcomes.findIndex((o): boolean => o.key === last) + 1;
 		this.outcomeTriedLast.delete(id);
 		let refused = 0;
 		for (let tried = 0; tried < outcomes.length; tried++) {
@@ -2121,13 +2147,12 @@ export class AssetSpliceUpdateTransport {
 					);
 				left = true;
 				if (refused >= OUTCOME_REFUSALS) {
-					if (tried + 1 < outcomes.length)
-						this.outcomeTriedLast.set(id, o.height + '/' + o.index);
+					if (tried + 1 < outcomes.length) this.outcomeTriedLast.set(id, o.key);
 					break;
 				}
 				continue;
 			}
-			ack(o.height, o.index, 'outcomes');
+			o.ack();
 		}
 		return left;
 	}

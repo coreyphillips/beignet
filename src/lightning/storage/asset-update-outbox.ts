@@ -10,6 +10,7 @@ import type {
 import { HtlcDirection } from '../channel/types';
 import { sha256 } from '../crypto/provider';
 import {
+	acknowledgedAndAbove,
 	assetSpliceUpdateHead,
 	assetUpdateHistory,
 	type IAssetUpdateSavedHtlc
@@ -70,12 +71,34 @@ export interface IAssetUpdateRoundDeliveredRecord {
 	index: number;
 	stream?: 'outcomes';
 }
+/**
+ * An HTLC of the private splice profile that ended on the chain (#2187
+ * Step 6b, section 6), once per `offeredBy/htlcId`: a closed channel
+ * reuses no id. Told to the host as a round's outcome is.
+ */
+export interface IAssetUpdateChainEndRecord {
+	kind: 'asset-update-chain-end';
+	offeredBy: 'local' | 'peer';
+	htlcId: string;
+	paymentHash: string;
+	outcome: 'fulfilled' | 'failed';
+	allocations: { assetId: string; units: string }[];
+	preimageRevealed?: true;
+}
+/** The ack of a chain end: told, or owed none (#2187 Step 6b, section 6). */
+export interface IAssetUpdateChainToldRecord {
+	kind: 'asset-update-chain-told';
+	offeredBy: 'local' | 'peer';
+	htlcId: string;
+}
 export type AssetUpdateOutboxEvent =
 	| IAssetUpdateOutboxRecord
 	| IAssetUpdateClosedRecord
 	| IAssetUpdateDeliveredRecord
 	| IAssetUpdateDeliveryStartRecord
-	| IAssetUpdateRoundDeliveredRecord;
+	| IAssetUpdateRoundDeliveredRecord
+	| IAssetUpdateChainEndRecord
+	| IAssetUpdateChainToldRecord;
 /** A change of the outbox, with its journal sequence. */
 export interface IAssetUpdateOutboxEntry {
 	seq: number;
@@ -144,6 +167,9 @@ export function assetUpdateOutbox(
 	 * dropped attempt there still counts as a round in progress.
 	 */
 	standing: boolean;
+	/** The chain ends, in journal order, and the acked ones' keys (#2187 Step 6b, section 6). */
+	chainEnds: IAssetUpdateChainEndRecord[];
+	chainTold: Set<string>;
 } {
 	const opening = store.loadFinalOpening(id);
 	if (!opening) throw new Error('Missing original asset update wallet');
@@ -158,6 +184,8 @@ export function assetUpdateOutbox(
 	const delivered: IAssetUpdateRoundDeliveredRecord[] = [];
 	let start: bigint | undefined, outcomeStart: bigint | undefined;
 	let standing = false;
+	const chainEnds: IAssetUpdateChainEndRecord[] = [];
+	const chainTold = new Set<string>();
 	const next = String(head.nextNumber);
 	const ownResolutions = new Map<string, AssetUpdateChange>();
 	// The first resolution of an HTLC is its own; admission refuses any other.
@@ -185,6 +213,12 @@ export function assetUpdateOutbox(
 			outcomeStart ??= BigInt(r.height!);
 		else if (r.kind === 'asset-update-delivery-start')
 			start ??= BigInt(r.height!);
+		else if (r.kind === 'asset-update-chain-end')
+			chainEnds.push(r as unknown as IAssetUpdateChainEndRecord);
+		else if (r.kind === 'asset-update-chain-told') {
+			const told = r as unknown as IAssetUpdateChainToldRecord;
+			chainTold.add(told.offeredBy + '/' + told.htlcId);
+		}
 	}
 	const acked = new Set(acks.map((a): string => a.closed + '/' + a.index));
 	const committedPeer = new Set(
@@ -235,7 +269,9 @@ export function assetUpdateOutbox(
 		start,
 		outcomeStart,
 		delivered,
-		standing
+		standing,
+		chainEnds,
+		chainTold
 	};
 }
 
@@ -359,12 +395,52 @@ export function assetUpdateDeliveries(
 	outcomeStart?: bigint;
 	payments: AssetUpdateRoundDelivery[];
 	outcomes: IAssetUpdateRoundOutcome[];
+	/** #2187 Step 6b (section 6): each chain end with no ack, whatever the starts. */
+	chainEnds: {
+		offeredBy: 'local' | 'peer';
+		htlcId: string;
+		outcome: IAssetUpdateOutcome;
+	}[];
 } {
 	const { start, outcomeStart } = outbox;
 	const payments: AssetUpdateRoundDelivery[] = [];
 	const outcomes: IAssetUpdateRoundOutcome[] = [];
+	const chainEnds = outbox.chainEnds
+		.filter((e): boolean => !outbox.chainTold.has(e.offeredBy + '/' + e.htlcId))
+		.map(
+			(
+				e
+			): {
+				offeredBy: 'local' | 'peer';
+				htlcId: string;
+				outcome: IAssetUpdateOutcome;
+			} => ({
+				offeredBy: e.offeredBy,
+				htlcId: e.htlcId,
+				outcome: {
+					htlcId: BigInt(e.htlcId),
+					direction:
+						e.offeredBy === 'local'
+							? HtlcDirection.OFFERED
+							: HtlcDirection.RECEIVED,
+					paymentHash: Buffer.from(e.paymentHash, 'hex'),
+					auxiliaryAmount: e.allocations.reduce(
+						(sum, a): bigint => sum + BigInt(a.units),
+						0n
+					),
+					allocations: e.allocations.map(
+						(a): { assetId: string; units: bigint } => ({
+							assetId: a.assetId,
+							units: BigInt(a.units)
+						})
+					),
+					outcome: e.outcome,
+					...(e.preimageRevealed && { preimageRevealed: true as const })
+				}
+			})
+		);
 	if (start === undefined && outcomeStart === undefined)
-		return { outbox, start, outcomeStart, payments, outcomes };
+		return { outbox, start, outcomeStart, payments, outcomes, chainEnds };
 	const isInitiator = store.loadFinalOpening(id)!.isInitiator;
 	const history = shared ?? assetUpdateHistory(store, id);
 	const key = (a: { height: string | bigint; index: number }): string =>
@@ -403,7 +479,62 @@ export function assetUpdateDeliveries(
 			if (tell) outcomes.push({ ...at, outcome: tell });
 		}
 	}
-	return { outbox, start, outcomeStart, payments, outcomes };
+	return { outbox, start, outcomeStart, payments, outcomes, chainEnds };
+}
+
+/**
+ * #2187 Step 6b (section 6 with v1.1 SHOULD-5): write the chain end of an
+ * HTLC of the acknowledged state or the one state above it, with its
+ * allocations there. One a delivered round removed is in neither, so it
+ * gets none. False when it is written already or not found.
+ */
+export function assetUpdateChainEnd(
+	store: SqliteStorage,
+	id: string,
+	end: {
+		offeredBy: 'local' | 'peer';
+		htlcId: bigint;
+		paymentHash: Buffer;
+		outcome: 'fulfilled' | 'failed';
+		preimageRevealed?: true;
+	}
+): boolean {
+	const journal = store.readAssetSpliceJournal<JournalRecord>(id);
+	const htlcId = String(end.htlcId);
+	if (
+		journal.records.some(
+			(r): boolean =>
+				r.kind === 'asset-update-chain-end' &&
+				(r as unknown as IAssetUpdateChainEndRecord).offeredBy ===
+					end.offeredBy &&
+				(r as unknown as IAssetUpdateChainEndRecord).htlcId === htlcId
+		)
+	)
+		return false;
+	const { current, next } = acknowledgedAndAbove(assetUpdateHistory(store, id));
+	const htlc = [...(current?.htlcs ?? []), ...(next?.htlcs ?? [])].find(
+		(h): boolean =>
+			h.offeredBy === end.offeredBy &&
+			h.id === htlcId &&
+			h.paymentHash === end.paymentHash.toString('hex')
+	);
+	if (!htlc) return false;
+	const record: IAssetUpdateChainEndRecord = {
+		kind: 'asset-update-chain-end',
+		offeredBy: end.offeredBy,
+		htlcId,
+		paymentHash: htlc.paymentHash,
+		outcome: end.outcome,
+		allocations: htlc.allocations.map(
+			(a): { assetId: string; units: string } => ({
+				assetId: a.assetId,
+				units: String(a.units)
+			})
+		),
+		...(end.preimageRevealed && { preimageRevealed: true as const })
+	};
+	store.appendAssetSpliceEvent(id, journal, record);
+	return true;
 }
 
 /**
@@ -743,7 +874,8 @@ export function assetUpdateChannelView(
 		nextLocalHtlcId: outbox.nextLocalHtlcId,
 		outbox: outbox.outbox,
 		undelivered: outbox.undelivered.length + owed.payments.length,
-		outcomes: owed.outcomes.length,
+		// #2187 Step 6b (v1.1 SHOULD-5): untold chain ends count.
+		outcomes: owed.outcomes.length + owed.chainEnds.length,
 		roundInProgress: !!outbox.head.inProgress || outbox.standing
 	};
 }

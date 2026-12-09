@@ -63,6 +63,11 @@ export interface IAssetUpdateOutcome {
 	/** The removed HTLC's units by issuance (#2187 Step 4a, section 5). */
 	allocations: { assetId: string; units: bigint }[];
 	outcome: 'fulfilled' | 'failed';
+	/**
+	 * A chain end's failed HTLC whose preimage this node had decided or
+	 * fulfilled with (#2187 Step 6b, section 6), as the overlay's.
+	 */
+	preimageRevealed?: true;
 }
 /**
  * The manager's side of the outbox (#2187 Step 3b, section 4 with v1.1
