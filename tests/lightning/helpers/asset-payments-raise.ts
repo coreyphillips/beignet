@@ -137,6 +137,8 @@ export async function raiseWorld(
 					releases[i].push(outpoints.map((x) => x.txid + ':' + x.vout));
 					return release(outpoints);
 				};
+			// #2187 Step 6c1: a caller's own wrap after these, opt-in.
+			o.wrap?.(p, i);
 		}
 	});
 	return Object.assign(c, { restores, releases });

@@ -1,0 +1,220 @@
+/**
+ * #2187 Step 6c1, contract section 10 with v1.1 (MUST-3, MUST-6,
+ * SHOULD-3): the provider's kept set across reads, a rule or a freeze
+ * that fails, and T1 at a directed selection and a funding build, through
+ * the real `WalletFundingProvider` over `chainWallet` (no node).
+ *
+ * - W9: four reads in a row keep the same two coins, with no freeze or
+ *   unfreeze write after the first.
+ * - W10: a rule that throws first, and a wallet that refuses the kept
+ *   freeze once: a fee bump and a splice-in answer as without a rule; the
+ *   next read keeps the coin; a rule that throws after an answer counts
+ *   as that answer.
+ * - W11: a directed splice-in naming a kept coin: T1 naming the outpoint.
+ * - W12: `buildFundingTransaction` of the free balance plus one sat with
+ *   two coins kept: T1 with need and free; beyond the kept coins too, the
+ *   wallet's own text.
+ *
+ * Texts are literals. Mutants are listed in the worker's mutants log (the
+ * worker's mutants-<head>.log names each).
+ */
+import { expect } from 'chai';
+import * as bitcoin from 'bitcoinjs-lib';
+import { Transaction } from 'bitcoinjs-lib';
+import { TestChain, TestChainBackend } from '../helpers/auxiliary-chain';
+import { chainWallet, type IChainWallet } from '../helpers/auxiliary-fee-wallet';
+import { member } from '../helpers/asset-payments-held';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+const key = (t: Transaction, n = 0): string => `${t.getId()}:${n}`;
+const err = (message: string): Any => ({
+	isErr: (): boolean => true,
+	isOk: (): boolean => false,
+	error: { message }
+});
+
+interface IRule {
+	held: Set<string>;
+	spends: number;
+	coinSatoshis: bigint;
+}
+
+interface IWorld {
+	w: IChainWallet;
+	p: Any;
+	coins: Record<string, Transaction>;
+	/** Freeze writes that added an entry, and unfreezes that lifted one. */
+	writes: string[];
+	/** Outpoints whose next freeze the wallet refuses, once. */
+	refuse: Set<string>;
+}
+
+function world(tag: string, values: number[]): IWorld {
+	const chain = new TestChain();
+	const w = chainWallet(chain, tag);
+	w.attach(new TestChainBackend(chain));
+	const coins: Record<string, Transaction> = {};
+	for (const v of values) coins[v] = w.fund(v);
+	const writes: string[] = [];
+	const refuse = new Set<string>();
+	const freeze = w.wallet.freezeUtxoIfUnfrozen!.bind(w.wallet);
+	w.wallet.freezeUtxoIfUnfrozen = async (o: Any): Promise<Any> => {
+		const k = `${o.txid}:${o.index}`;
+		if (refuse.delete(k)) return err('test: the freeze is refused');
+		const res: Any = await freeze(o);
+		if (res.isOk() && res.value.created) writes.push('freeze ' + k);
+		return res;
+	};
+	const unfreeze = w.wallet.unfreezeUtxoIfTagged!.bind(w.wallet);
+	w.wallet.unfreezeUtxoIfTagged = async (o: Any): Promise<Any> => {
+		const res: Any = await unfreeze(o);
+		if (res.isOk() && res.value.unfrozen)
+			writes.push(`unfreeze ${o.txid}:${o.index}`);
+		return res;
+	};
+	return { w, p: w.provider(), coins, writes, refuse };
+}
+
+const give = (p: Any, r: () => IRule | undefined): void =>
+	member<(rule: () => IRule | undefined) => void>(p, 'keepSponsorCoins')(r);
+
+const frozen = (x: IWorld, t: Transaction): boolean =>
+	x.w.wallet.isUtxoFrozen!(t.getId(), 0);
+
+async function took(p: Any, sel: Promise<Any>): Promise<string[]> {
+	return sel.then(
+		async (v: Any): Promise<string[]> => {
+			const pts = (v.inputs ?? []).map((i: Any) => ({
+				txid: Transaction.fromBuffer(i.prevTx).getId(),
+				vout: i.prevOutputIndex
+			}));
+			await p.releaseInputPledges(pts);
+			return pts.map((x: Any) => `${x.txid}:${x.vout}`);
+		},
+		(e: Error): string[] => ['refused: ' + e.message]
+	);
+}
+
+const T1 = (n: number): string =>
+	`SPONSOR_COINS_RESERVED: the wallet keeps ${n} confirmed coin(s) of at least 3330 sat for asset HTLC claims on the chain; `;
+
+describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W12)', function () {
+	this.timeout(60000);
+
+	it('W9. four reads in a row keep the same two coins, with no freeze or unfreeze write after the first', async () => {
+		const x = world('w9', [2_000, 4_000, 5_000, 60_000]);
+		give(x.p, () => ({
+			held: new Set<string>(),
+			spends: 2,
+			coinSatoshis: 3_330n
+		}));
+		await x.p.prunePledges();
+		const first = [...x.writes];
+		expect(first.sort()).to.deep.equal(
+			['freeze ' + key(x.coins[4_000]), 'freeze ' + key(x.coins[5_000])].sort()
+		);
+		for (let n = 0; n < 3; n++) {
+			await x.p.prunePledges();
+			expect([...member<Set<string>>(x.p, 'sponsorKept')].sort()).to.deep.equal(
+				[key(x.coins[4_000]), key(x.coins[5_000])].sort()
+			);
+		}
+		await x.p.renewFinalOpeningPledges();
+		expect(x.writes.sort()).to.deep.equal(first);
+	});
+
+	it('W10. a throwing rule and a refused kept freeze fail no selection; the next read keeps the coin; a throw after an answer counts as that answer', async () => {
+		const x = world('w10', [2_000, 4_000, 60_000]);
+		let mode: 'throw' | 'answer' = 'throw';
+		give(x.p, (): IRule => {
+			if (mode === 'throw') throw new Error('test: the rule is down');
+			return { held: new Set<string>(), spends: 1, coinSatoshis: 3_330n };
+		});
+		expect(
+			await took(
+				x.p,
+				x.p.selectFeeBumpInputs(1_000n, 2_500, { confirmedOnly: true })
+			)
+		).to.deep.equal([key(x.coins[60_000])]);
+		expect(await took(x.p, x.p.selectSpliceInputs(50_000n, 2_500))).to.deep.equal([
+			key(x.coins[60_000])
+		]);
+		expect(frozen(x, x.coins[4_000])).to.equal(false);
+		// The rule answers; the wallet refuses the kept freeze once.
+		mode = 'answer';
+		x.refuse.add(key(x.coins[4_000]));
+		expect(
+			await took(
+				x.p,
+				x.p.selectFeeBumpInputs(1_000n, 2_500, { confirmedOnly: true })
+			)
+		).to.deep.equal([key(x.coins[60_000])]);
+		expect(frozen(x, x.coins[4_000])).to.equal(false);
+		await x.p.renewFinalOpeningPledges();
+		expect(frozen(x, x.coins[4_000])).to.equal(true);
+		expect([...member<Set<string>>(x.p, 'sponsorKept')]).to.deep.equal([
+			key(x.coins[4_000])
+		]);
+		// A throw now counts as the last answer: the coin stays kept.
+		mode = 'throw';
+		await x.p.prunePledges();
+		expect(frozen(x, x.coins[4_000])).to.equal(true);
+		expect([...member<Set<string>>(x.p, 'sponsorKept')]).to.deep.equal([
+			key(x.coins[4_000])
+		]);
+	});
+
+	it('W11. a directed splice-in naming a kept coin is refused with T1 naming the outpoint', async () => {
+		const x = world('w11', [2_000, 4_000, 5_000, 60_000]);
+		give(x.p, () => ({
+			held: new Set<string>(),
+			spends: 2,
+			coinSatoshis: 3_330n
+		}));
+		const c4 = x.coins[4_000];
+		expect(
+			await took(
+				x.p,
+				x.p.selectSpliceInputs(1_000n, 2_500, {
+					utxos: [{ txid: c4.getId(), vout: 0 }]
+				})
+			)
+		).to.deep.equal(['refused: ' + T1(2) + 'splice-in names ' + key(c4)]);
+		// Control: a directed splice-in naming a free coin takes it.
+		expect(
+			await took(
+				x.p,
+				x.p.selectSpliceInputs(1_000n, 2_500, {
+					utxos: [{ txid: x.coins[60_000].getId(), vout: 0 }]
+				})
+			)
+		).to.deep.equal([key(x.coins[60_000])]);
+	});
+
+	it("W12. a funding build of the free balance plus one sat with two coins kept: T1; beyond the kept coins, the wallet's text", async () => {
+		const x = world('w12', [2_000, 4_000, 5_000, 60_000]);
+		give(x.p, () => ({
+			held: new Set<string>(),
+			spends: 2,
+			coinSatoshis: 3_330n
+		}));
+		x.w.wallet.send = async (): Promise<Any> =>
+			err('test: not enough unfrozen funds');
+		const address = bitcoin.payments.p2wsh({
+			hash: Buffer.alloc(32, 5),
+			network: bitcoin.networks.regtest
+		}).address!;
+		const build = (sat: bigint): Promise<string> =>
+			x.p.buildFundingTransaction(address, sat).then(
+				(): string => 'built',
+				(e: Error): string => e.message
+			);
+		expect(await build(62_001n)).to.equal(
+			T1(2) + 'funding needs 62001 sat and 62000 sat are free'
+		);
+		expect(await build(80_000n)).to.equal(
+			'Wallet send failed: test: not enough unfrozen funds'
+		);
+	});
+});
