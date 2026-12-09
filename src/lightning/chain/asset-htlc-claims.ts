@@ -743,6 +743,17 @@ export function assetHtlcClaims(
 					secret,
 					leaf
 				);
+				// Read before the coin path's mark, which only the host call's
+				// finally clears: a read that throws must not leave it set.
+				const fundingLineage =
+					match.lineage?.map((e): typeof e => ({ ...e })) ??
+					retainedAssetFundingLineage(
+						storage,
+						id,
+						opening.candidate,
+						Buffer.from(parent.ins[0].hash).reverse().toString('hex'),
+						parent.ins[0].index
+					);
 				// #2187 Step 6b (2.2, 2.3 step 2): the coin path, one call at a time.
 				let sponsoring: Awaited<ReturnType<typeof withCoins>> | undefined;
 				const busy = id + ':' + outpoint;
@@ -765,15 +776,7 @@ export function assetHtlcClaims(
 				}
 				const context = {
 					walletGeneration: 5 as const,
-					fundingLineage:
-						match.lineage?.map((e) => ({ ...e })) ??
-						retainedAssetFundingLineage(
-							storage,
-							id,
-							opening.candidate,
-							Buffer.from(parent.ins[0].hash).reverse().toString('hex'),
-							parent.ins[0].index
-						),
+					fundingLineage,
 					candidate: JSON.parse(
 						JSON.stringify(opening.candidate)
 					) as typeof opening.candidate,
