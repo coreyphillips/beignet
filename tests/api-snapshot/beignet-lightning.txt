@@ -199,6 +199,7 @@ property IFinalOutputClaim.htlcId?: bigint
 property IFinalOutputClaim.matchesAssetPayout?: (spend: bitcoinjs-lib#Transaction) => boolean
 property IFinalOutputClaim.outputIndex: number
 property IFinalOutputClaim.paymentHash?: Buffer
+property IFinalOutputClaim.received?: true
 property IFinalOutputClaim.recover?: (sponsored?: bitcoinjs-lib#Transaction) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.relativeDelay: number
 property IFinalOutputClaim.sponsor?: boolean
@@ -1033,8 +1034,9 @@ property chain.IChainWatcherConfig.channelManager: chain.IChainWatcherChannelMan
 property chain.IChainWatcherConfig.confirmedTxCacheBytes?: number
 property chain.IChainWatcherConfig.destinationScript?: Buffer
 property chain.IChainWatcherConfig.finalAssetClaimed?: (id: Buffer, hash: Buffer, htlcId: bigint, preimage: Buffer) => void
+property chain.IChainWatcherConfig.finalAssetReceived?: (id: Buffer, hash: Buffer, htlcId: bigint, outcome: 'fulfilled' | 'failed') => void
 property chain.IChainWatcherConfig.finalAssetTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void
-property chain.IChainWatcherConfig.finalOutputClaims?: (channelId: Buffer, parent: bitcoinjs-lib#Transaction, destination: Buffer, feeRate: number, trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void, absent?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void) => IFinalOutputClaim[]
+property chain.IChainWatcherConfig.finalOutputClaims?: (channelId: Buffer, parent: bitcoinjs-lib#Transaction, destination: Buffer, feeRate: number, trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void, absent?: (hash: Buffer, htlcId: bigint, preimage?: Buffer, received?: true) => void) => IFinalOutputClaim[]
 property chain.IChainWatcherConfig.finalPreimage?: (hash: Buffer, preimage: Buffer) => void
 property chain.IChainWatcherConfig.finalTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void
 property chain.IChainWatcherConfig.getSweepFeeRatePerVbyte?: () => number
@@ -2244,6 +2246,7 @@ property channel.IAssetOpeningHtlcPayout.childSignatureIndex: number
 property channel.IAssetOpeningHtlcPayout.commitment: bitcoinjs-lib#Transaction
 property channel.IAssetOpeningHtlcPayout.commitmentOutputIndex: number
 property channel.IAssetOpeningHtlcPayout.exitProofs: Buffer
+property channel.IAssetOpeningHtlcPayout.feeInputs?: { hash: Buffer; index: number; sequence: number; script: Buffer; value: bigint; }[]
 property channel.IAssetOpeningHtlcPayout.fundingLineage?: readonly channel.IAssetFundingLineageEntry[]
 property channel.IAssetOpeningHtlcPayout.fundingProofs: Buffer
 property channel.IAssetOpeningHtlcPayout.holder: 'local' | 'remote'
