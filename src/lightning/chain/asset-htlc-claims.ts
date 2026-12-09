@@ -213,7 +213,11 @@ export interface IProfileClaims {
 		preimage?: Buffer,
 		received?: true
 	): void;
-	/** The fee wallet whose coins pay the claims the carrier cannot (#2187 Step 6b, 2.5). */
+	/**
+	 * The fee wallet whose coins pay the claims the carrier cannot (#2187
+	 * Step 6b, 2.5), and whose children of their change raise them in the
+	 * mempool (#2187 Step 6b2).
+	 */
 	wallet?: Pick<
 		IFundingProvider,
 		'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'restoreFeeBumpInputs'
