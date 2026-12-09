@@ -1891,8 +1891,9 @@ export class WalletFundingProvider implements IFundingProvider {
 		const spentBy = opts?.spentBy;
 		// #2187 Step 6b2 (section 3, v1.1 SHOULD-2): an empty list is as none.
 		if (spentBy?.length)
-			return this.runSelection(() =>
-				this.restoreSpentFeeBumpInputsLocked(inputs, spentBy)
+			return this.runSelection(
+				(): Promise<ISpliceWalletInput[]> =>
+					this.restoreSpentFeeBumpInputsLocked(inputs, spentBy)
 			);
 		return this.runSelection(() => this.restoreFeeBumpInputsLocked(inputs));
 	}
@@ -1938,17 +1939,19 @@ export class WalletFundingProvider implements IFundingProvider {
 		// A wallet that lists nothing has not loaded: it cannot say a coin left.
 		const listed = this.wallet.listUtxos?.() ?? [];
 		if (!listed.length) throw refused();
-		const live = new Set(listed.map((u) => `${u.tx_hash}:${u.tx_pos}`));
+		const live = new Set(listed.map((u): string => `${u.tx_hash}:${u.tx_pos}`));
 		let named: bitcoin.Transaction[];
 		try {
 			named = [...(await this.previousTransactions(spentBy)).values()]
-				.map((hex) => bitcoin.Transaction.fromHex(hex))
-				.filter((tx) => tx.outs.every((o) => owned(o.script)));
+				.map((hex): bitcoin.Transaction => bitcoin.Transaction.fromHex(hex))
+				.filter((tx): boolean =>
+					tx.outs.every((o): boolean => owned(o.script))
+				);
 		} catch {
 			throw refused();
 		}
 		const unique = new Set<string>();
-		return inputs.map((input) => {
+		return inputs.map((input): ISpliceWalletInput => {
 			if (
 				!Number.isInteger(input.prevOutputIndex) ||
 				input.prevOutputIndex < 0 ||
@@ -1967,9 +1970,9 @@ export class WalletFundingProvider implements IFundingProvider {
 				throw new Error('Replacement fee input is not P2WPKH');
 			if (
 				live.has(key) ||
-				!named.some((tx) =>
+				!named.some((tx): boolean =>
 					tx.ins.some(
-						(i) =>
+						(i): boolean =>
 							i.index === input.prevOutputIndex &&
 							Buffer.from(i.hash).reverse().toString('hex') === txid
 					)
