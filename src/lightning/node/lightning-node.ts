@@ -2031,6 +2031,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private readonly assetClaimsLogged = new Set<string>();
 	/** #2187 Step 6b (2.3 step 2, v1.1 NIT-1): the coin path calls under way. */
 	private readonly profileClaimCalls = new Set<string>();
+	/** #2187 Step 6b2 (v1.1 NIT-1): the heights the claims the coins paid went out. */
+	private readonly profileClaimSent = new Map<string, number>();
 	/**
 	 * #2187 Step 5a (section 2): the forward rows of legs that have no
 	 * `Channel` entry, over the metadata table, loaded on first use with the
@@ -34219,7 +34221,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// #2187 Step 6b (2.5): the fee wallet's coins pay what a carrier cannot.
 			wallet: this.fundingProvider ?? undefined,
 			running: this.profileClaimCalls,
-			report: (error): void => this.reportProfileFault(id, error)
+			report: (error): void => this.reportProfileFault(id, error),
+			// #2187 Step 6b2 (v1.1 SHOULD-1 and NIT-1): a forward's outgoing
+			// leg, and the heights the claims went out.
+			forwarded: (htlcId): boolean =>
+				this.forwardedHtlcs.has(hex + ':offered-' + htlcId),
+			sent: this.profileClaimSent,
+			tip: (): number | undefined => this.chainWatcher?.getCurrentBlockHeight()
 		};
 	}
 

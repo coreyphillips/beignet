@@ -76,6 +76,17 @@ export interface IFinalOutputClaim {
 	 * not marked: they end failed, absent, 6 deep.
 	 */
 	received?: true;
+	/**
+	 * Raises a claim the wallet's coins paid while it waits in the mempool
+	 * (#2187 Step 6b2): given the claim as the watcher reads it from the
+	 * output's history, the height of the output's transaction and the tip,
+	 * the wallet child of the claim's change to broadcast, or null. Called
+	 * only for a spend at height 0 or below.
+	 */
+	raise?: (
+		spend: Transaction,
+		at: { sourceHeight: number; tip: number }
+	) => Promise<Transaction | null>;
 	child?: (tx: Transaction, inputIndex: number) => IFinalOutputClaim | null;
 }
 
