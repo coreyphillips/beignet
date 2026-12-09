@@ -12932,10 +12932,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		if (this.chainWatcher) {
 			this.wireChainWatcherEvents();
-			// #2187 Step 6b (2.7): only with the switch, so a start without it
-			// keeps its timing.
-			if (this.profilePaymentsOn() && this.fundingProvider) {
-				await this.renewProfileClaimCoins();
+			// #2187 Step 6b (2.7): only with the switch and a kept selection,
+			// so any other start keeps its timing.
+			const kept =
+				this.profilePaymentsOn() && this.fundingProvider
+					? this.profileClaimSelections()
+					: [];
+			if (kept.length) {
+				await this.renewProfileClaimCoins(kept);
 				if (!this.isCurrentChainStartup(generation)) return;
 			}
 			await this.chainWatcher.start();
@@ -34220,43 +34224,53 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
-	 * #2187 Step 6b (2.7 with v1.1 MUST-1): at start, before the chain
-	 * watcher's first pass, every kept coin selection of a channel of the
-	 * profile is pledged again. The provider adopts an earlier process's
-	 * pledge at the wallet's first freeze time, so after a long stop the
-	 * first selection would free the coin for another claim; a renewed
-	 * pledge is one no selection takes. Never throws: a fault is reported
-	 * and the start goes on.
+	 * #2187 Step 6b (2.7 with v1.1 MUST-1): the kept coin selections of the
+	 * channels of the profile, read at start, each with its channel. Never
+	 * throws: a channel whose read throws is reported and left out.
 	 */
-	private async renewProfileClaimCoins(): Promise<void> {
-		const wallet = this.fundingProvider;
-		if (!this.profilePaymentsOn() || !wallet) return;
-		let storage: SqliteStorage | undefined;
-		let ids: string[] = [];
+	private profileClaimSelections(): { id: Buffer; raw: string }[] {
+		const found: { id: Buffer; raw: string }[] = [];
 		try {
-			storage = (
+			const storage = (
 				this.channelManager['config'] as {
 					finalOpening?: { storage: SqliteStorage };
 				}
 			).finalOpening?.storage;
-			ids = (storage?.loadFinalDaemonOpenings() ?? [])
-				.map((o): string => o.candidate.channelId)
-				.filter((id): boolean =>
-					this.profileOutChannel(Buffer.from(id, 'hex'))
-				);
+			const readers = storage ? finalBranchReaders(storage) : undefined;
+			for (const o of storage?.loadFinalDaemonOpenings() ?? []) {
+				const id = Buffer.from(o.candidate.channelId, 'hex');
+				try {
+					if (!this.profileOutChannel(id)) continue;
+					for (const raw of assetHtlcSelections(
+						readers?.finalOutputClaimRecords(o.candidate.channelId) ?? []
+					))
+						found.push({ id, raw });
+				} catch (err) {
+					this.reportProfileFault(id, err);
+				}
+			}
 		} catch (err) {
 			this.reportProfileFault(Buffer.alloc(32), err);
-			return;
 		}
-		const readers = storage ? finalBranchReaders(storage) : undefined;
-		for (const id of ids)
+		return found;
+	}
+
+	/**
+	 * #2187 Step 6b (2.7 with v1.1 MUST-1): at start, before the chain
+	 * watcher's first pass, every kept coin selection is pledged again. The
+	 * provider adopts an earlier process's pledge at the wallet's first
+	 * freeze time, so after a long stop the first selection would free the
+	 * coin for another claim; a renewed pledge is one no selection takes.
+	 * Never throws: a fault is reported and the start goes on.
+	 */
+	private async renewProfileClaimCoins(
+		kept: readonly { id: Buffer; raw: string }[]
+	): Promise<void> {
+		for (const { id, raw } of kept)
 			try {
-				for (const raw of assetHtlcSelections(
-					readers?.finalOutputClaimRecords(id) ?? []
-				))
-					await wallet.pledgeTransactionInputs?.(raw);
+				await this.fundingProvider?.pledgeTransactionInputs?.(raw);
 			} catch (err) {
-				this.reportProfileFault(Buffer.from(id, 'hex'), err);
+				this.reportProfileFault(id, err);
 			}
 	}
 
