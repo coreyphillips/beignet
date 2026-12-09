@@ -361,9 +361,10 @@ describe('Routed asset payments: chain exits, resolutions after an exit and the 
 			);
 			const claims = claimsOfNode(w.receiver.node, w.p.channelId, exit, 1);
 			const preimage = preimageOfHash(w, hash);
+			// #2187 Step 6b (5.1): the received claim now carries its mark.
 			const success = claims.filter(
 				(c) =>
-					c.paymentHash === undefined &&
+					c.received === true &&
 					c.tx?.ins[0].witness.some((x) => x.equals(preimage))
 			);
 			expect(success).to.have.length(1);
