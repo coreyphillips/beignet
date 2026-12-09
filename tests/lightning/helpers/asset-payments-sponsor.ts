@@ -200,6 +200,11 @@ export interface ISponsorWorld extends IProfileChainWorld {
 	pledges: [string[], string[]];
 	/** Each side's next selections that throw "test: no selection". */
 	failSelects: [number, number];
+	/** A pledge of side i that this answers true for throws "test: no pledge", once. */
+	failPledge: [
+		((raw: string) => boolean) | undefined,
+		((raw: string) => boolean) | undefined
+	];
 	/** Each side's host `onHtlcResolved` contexts, across builds. */
 	outcomes: [Record<string, unknown>[], Record<string, unknown>[]];
 	/** While true, side i's host `onHtlcResolved` throws "host down". */
@@ -261,6 +266,7 @@ export async function sponsorWorld(
 	const selects: ISponsorWorld['selects'] = [[], []];
 	const pledges: ISponsorWorld['pledges'] = [[], []];
 	const failSelects: [number, number] = [0, 0];
+	const failPledge: ISponsorWorld['failPledge'] = [undefined, undefined];
 	const outcomes: ISponsorWorld['outcomes'] = [[], []];
 	const down: [boolean, boolean] = [false, false];
 	const rate: ISponsorWorld['rate'] = [undefined, undefined];
@@ -298,8 +304,12 @@ export async function sponsorWorld(
 			return select(target, ...a);
 		};
 		const pledge = p.pledgeTransactionInputs.bind(p);
-		p.pledgeTransactionInputs = (raw: string): unknown => {
+		p.pledgeTransactionInputs = async (raw: string): Promise<unknown> => {
 			pledges[i].push(raw);
+			if (failPledge[i]?.(raw)) {
+				failPledge[i] = undefined;
+				throw new Error('test: no pledge');
+			}
 			return pledge(raw);
 		};
 		(node as Any).fundingProvider = p;
@@ -400,6 +410,7 @@ export async function sponsorWorld(
 		selects,
 		pledges,
 		failSelects,
+		failPledge,
 		outcomes,
 		down,
 		giveWallet(i, now): void {
