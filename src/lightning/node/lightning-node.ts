@@ -34396,25 +34396,32 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		preimageRevealed?: true
 	): boolean {
 		const hex = id.toString('hex');
-		if (!this.channelManager['assetPaymentsChannel'](hex)) return false;
-		const storage = (
-			this.channelManager['config'] as {
-				finalOpening?: { storage: SqliteStorage };
-			}
-		).finalOpening?.storage;
-		if (
-			!storage ||
-			!assetUpdateChainEnd(storage, hex, {
-				offeredBy,
-				htlcId,
-				paymentHash,
-				outcome,
-				...(preimageRevealed && { preimageRevealed })
-			})
-		)
+		// Contained: a store fault here never skips what its caller does
+		// next (the leg's fail back, the out's fulfilled end, the row).
+		try {
+			if (!this.channelManager['assetPaymentsChannel'](hex)) return false;
+			const storage = (
+				this.channelManager['config'] as {
+					finalOpening?: { storage: SqliteStorage };
+				}
+			).finalOpening?.storage;
+			if (
+				!storage ||
+				!assetUpdateChainEnd(storage, hex, {
+					offeredBy,
+					htlcId,
+					paymentHash,
+					outcome,
+					...(preimageRevealed && { preimageRevealed })
+				})
+			)
+				return false;
+			this.channelManager['assetUpdates']?.deliver(hex);
+			return true;
+		} catch (err) {
+			this.reportProfileFault(id, err);
 			return false;
-		this.channelManager['assetUpdates']?.deliver(hex);
-		return true;
+		}
 	}
 
 	/**
@@ -34432,11 +34439,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		try {
 			// 5.4 step 1: the chain end, with preimageRevealed when it failed
 			// though the node decided it or this side's outbox fulfils it.
-			const revealed =
-				outcome === 'failed' &&
-				(!!this.decidedProfilePreimage(id.toString('hex'), htlcId, hash) ||
-					this.channelManager.assetPaymentsReceivedHtlc(id, htlcId)
-						?.resolved === 'fulfill');
+			let revealed = false;
+			if (outcome === 'failed')
+				try {
+					revealed =
+						!!this.decidedProfilePreimage(id.toString('hex'), htlcId, hash) ||
+						this.channelManager.assetPaymentsReceivedHtlc(id, htlcId)
+							?.resolved === 'fulfill';
+				} catch {
+					// A read that throws reads as revealed, the conservative
+					// reading, and the end is still written.
+					revealed = true;
+				}
 			this.profileChainEnd(
 				id,
 				'peer',
