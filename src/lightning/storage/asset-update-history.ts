@@ -233,6 +233,35 @@ const isHex = (v: unknown, bytes?: number): v is string =>
 	/^[0-9a-f]+$/.test(v);
 
 /**
+ * The acknowledged state, by assetSpliceUpdateHead's rule, and the one
+ * state above it, secured or in flight once this side signed it (#2187
+ * Step 6a, section 4.2): the states whose HTLCs a confirmed commitment can
+ * still end, and the ones a chain end is written for (Step 6b, section 6).
+ */
+export function acknowledgedAndAbove(
+	history: ReturnType<typeof assetUpdateHistory>
+): {
+	current?: IAssetUpdateSecured;
+	next?: { htlcs: IAssetUpdateSavedHtlc[] };
+} {
+	const newest = history.latest;
+	const last = newest ? BigInt(newest.height) : 0n;
+	const acknowledged =
+		newest &&
+		(history.seedHeight === last ||
+			(history.stages.has(last + '/local-revoke') &&
+				history.stages.has(last + '/peer-revoke')));
+	const current = acknowledged ? newest : history.states.get(last - 1n);
+	const above = current ? BigInt(current.height) + 1n : 1n;
+	const next =
+		history.states.get(above) ??
+		(history.stages.has(above + '/local-commits')
+			? inFlightAssetUpdates(history).get(above)
+			: undefined);
+	return { current, next };
+}
+
+/**
  * Peer commitments this device has signed in a round it has not secured yet.
  * The peer can publish one before it returns its own signatures.
  */

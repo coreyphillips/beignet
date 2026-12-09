@@ -1467,6 +1467,13 @@ export class SqliteStorage implements IStorageBackend {
 		if (!this.walletIdentity) this._restrictFileModes();
 		// The claim builders reach the private branch readers here (#2151).
 		registerFinalBranchReaders(this, {
+			finalOutputClaimRecords: (id): { template: string; raw: string }[] =>
+				this.finalJournal()
+					.read<{ template: string; raw: string }>('output-claim', id)
+					.records.map((r): { template: string; raw: string } => ({
+						template: r.template,
+						raw: r.raw
+					})),
 			finalBranchRows: (id) => this.finalBranchRows(id),
 			finalChannelFundings: (id) => this.finalChannelFundings(id),
 			loadFinalEraResolutionStates: (id, era) =>

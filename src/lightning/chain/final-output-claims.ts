@@ -68,10 +68,23 @@ export interface IFinalOutputClaim {
 	htlcId?: bigint;
 	/** The depth at which a spend of this offered asset HTLC's output that shows no preimage ends it failed (#2187 Step 6a). */
 	failBackDepth?: number;
+	/**
+	 * A received asset HTLC of the private splice profile on a commitment
+	 * that is not revoked (#2187 Step 6b, section 5.1): a spend of its
+	 * output ends it, fulfilled with the preimage or failed without, at
+	 * `failBackDepth` (6) deep. A revoked commitment's received HTLCs are
+	 * not marked: they end failed, absent, 6 deep.
+	 */
+	received?: true;
 	child?: (tx: Transaction, inputIndex: number) => IFinalOutputClaim | null;
 }
 
-/** Price the exact witness and destination before signing a wallet-owned leaf. */
+/**
+ * Price the exact witness and destination before signing a wallet-owned
+ * leaf. With `whole` (#2187 Step 6b, section 2.1) an output that cannot pay
+ * its own fee gives the unsigned template at its whole value, for a wallet
+ * coin to pay.
+ */
 export function finalLeafClaim(
 	parent: Transaction,
 	index: number,
@@ -82,7 +95,8 @@ export function finalLeafClaim(
 	feeRate: number,
 	delay: number,
 	height = 0,
-	stack: Buffer[] = []
+	stack: Buffer[] = [],
+	whole = false
 ): IFinalOutputClaim | null {
 	const output = parent.outs[index];
 	if (
@@ -104,7 +118,9 @@ export function finalLeafClaim(
 		amount <= 0 ||
 		isDustOutput(destination, BigInt(amount))
 	)
-		return null;
+		return whole
+			? { outputIndex: index, relativeDelay: delay, absoluteHeight: height, tx }
+			: null;
 	tx.outs[0].value = amount;
 	const digest = tx.hashForWitnessV1(
 		0,
@@ -122,14 +138,16 @@ export function finalLeafClaim(
 	};
 }
 
-/** Sweep a breached HTLC or its delayed child through the Taproot internal revocation key. */
+/** Sweep a breached HTLC or its delayed child through the Taproot internal
+ * revocation key; with `whole`, as finalLeafClaim's (#2187 Step 6b, 2.1). */
 function keyPathClaim(
 	parent: Transaction,
 	index: number,
 	output: { output: Buffer; merkleRoot: Buffer },
 	secret: Buffer,
 	destination: Buffer,
-	feeRate: number
+	feeRate: number,
+	whole = false
 ): IFinalOutputClaim | null {
 	const coin = parent.outs[index];
 	if (!coin?.script.equals(output.output)) return null;
@@ -144,7 +162,9 @@ function keyPathClaim(
 		amount <= 0 ||
 		isDustOutput(destination, BigInt(amount))
 	)
-		return null;
+		return whole
+			? { outputIndex: index, relativeDelay: 0, absoluteHeight: 0, tx }
+			: null;
 	tx.outs[0].value = amount;
 	const key = tweakTaprootKeyPathPrivkey(secret, output.merkleRoot);
 	const digest = tx.hashForWitnessV1(
@@ -672,6 +692,8 @@ export function finalHtlcClaim(params: {
 	peerSignature?: Buffer;
 	second: ReturnType<typeof buildTaprootSecondLevelOutput>;
 	toSelfDelay: number;
+	/** #2187 Step 6b (2.1): a claim the output cannot pay is the whole template. */
+	whole?: boolean;
 }): IFinalOutputClaim | null {
 	const {
 		h,
@@ -685,7 +707,8 @@ export function finalHtlcClaim(params: {
 		preimage,
 		peerSignature,
 		second,
-		toSelfDelay
+		toSelfDelay,
+		whole = false
 	} = params;
 	const { outputIndex, htlc, tree } = h;
 	const offered = htlc.offeredBy === 'local';
@@ -697,7 +720,8 @@ export function finalHtlcClaim(params: {
 			tree,
 			revoked,
 			destination,
-			feeRate
+			feeRate,
+			whole
 		);
 	} else if (!offered && !preimage) {
 		return null;
@@ -713,7 +737,8 @@ export function finalHtlcClaim(params: {
 			feeRate,
 			1,
 			offered ? htlc.cltvExpiry : 0,
-			offered ? [] : [preimage!]
+			offered ? [] : [preimage!],
+			whole
 		);
 	} else {
 		if (!peerSignature)
@@ -761,7 +786,8 @@ export function finalHtlcClaim(params: {
 						second,
 						revoked,
 						destination,
-						feeRate
+						feeRate,
+						whole
 				  )
 				: finalLeafClaim(
 						spender,
@@ -771,7 +797,10 @@ export function finalHtlcClaim(params: {
 						delayedKey,
 						destination,
 						feeRate,
-						toSelfDelay
+						toSelfDelay,
+						0,
+						[],
+						whole
 				  );
 		};
 	return claim;

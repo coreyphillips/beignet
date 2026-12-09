@@ -10,6 +10,7 @@ import type {
 } from '../channel/asset-opening-provider';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
 import { decodeAssetUpdateIntent } from '../channel/asset-splice-update-intent';
+import type { AssetUpdateChange } from '../channel/asset-splice-update-provider';
 import type { IAssetSpliceLeaves } from '../channel/final-opening-commitment';
 import { sha256 } from '../crypto/provider';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
@@ -23,6 +24,7 @@ import {
 } from '../script/commitment-taproot';
 import { verifyTaprootHtlcLeaf } from '../script/htlc-taproot';
 import {
+	acknowledgedAndAbove,
 	assetUpdateHistory,
 	inFlightAssetUpdates
 } from '../storage/asset-update-history';
@@ -32,7 +34,15 @@ import {
 	type AssetSpliceExitEvent
 } from '../storage/asset-splice-exit-proofs';
 import { assetSpliceSignatureFrame } from '../storage/asset-splice-release-replay';
-import { assetHtlcSweepSigner, checkSponsoredHtlc } from './asset-htlc-bitcoin';
+import {
+	assetHtlcSweepSigner,
+	checkSponsoredHtlc,
+	fundAssetHtlcClaim,
+	type IAssetHtlcFee
+} from './asset-htlc-bitcoin';
+import type { ISpliceWalletInput } from '../channel/channel';
+import type { IFundingProvider } from '../node/types';
+import { satPerVbyteToSatPerKw } from './types';
 import { assetHtlcVirtualSigner } from './asset-htlc-signing';
 import {
 	type matchedAssetPayoutViews,
@@ -49,6 +59,45 @@ type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
 type Purpose = IAssetOpeningHtlcPayout['kind'];
 type History = ReturnType<typeof assetUpdateHistory>;
 
+/** The texts of a claim that waits for a wallet coin (#2187 Step 6b, section 8). */
+export const ASSET_HTLC_CLAIM_TEXTS = {
+	waits: 'Asset HTLC claim waits for a wallet coin: ',
+	oneCoin: 'no single confirmed wallet coin pays the claim',
+	change: 'the wallet coin leaves change below the dust limit',
+	noWallet: 'the node has no fee wallet',
+	coinGone: "the wallet coin selected for the claim is no longer the wallet's"
+} as const;
+
+/** The `output-claim` key of an HTLC outpoint's coin selection (#2187 Step 6b, 2.4). */
+export function assetHtlcSelectionKey(txid: string, index: number): string {
+	return sha256(
+		Buffer.from('asset-htlc-fee-input/' + txid + ':' + index)
+	).toString('hex');
+}
+
+/**
+ * #2187 Step 6b (2.7 with v1.1 MUST-1): the coin selections among a
+ * channel's `output-claim` records, each keyed by its own HTLC input's
+ * outpoint, raw: the node renews them at start, before any claim pass.
+ */
+export function assetHtlcSelections(
+	records: readonly { template: string; raw: string }[]
+): string[] {
+	return records
+		.filter((r): boolean => {
+			const input = Transaction.fromHex(r.raw).ins[0];
+			return (
+				!!input &&
+				r.template ===
+					assetHtlcSelectionKey(
+						Buffer.from(input.hash).reverse().toString('hex'),
+						input.index
+					)
+			);
+		})
+		.map((r): string => r.raw);
+}
+
 /**
  * The private splice profile's chain rules for asset HTLCs (#2187 Step 6a,
  * sections 3 and 4.2), given only with the switch on and a host that
@@ -57,8 +106,25 @@ type History = ReturnType<typeof assetUpdateHistory>;
 export interface IProfileClaims {
 	/** The preimage this node decided to settle a received HTLC with. */
 	decided(hash: Buffer, htlcId: bigint): Buffer | undefined;
-	/** An offered HTLC with no output on the commitment, with a disclosed preimage. */
-	absent?(hash: Buffer, htlcId: bigint, preimage?: Buffer): void;
+	/**
+	 * An HTLC with no output on the commitment, with a disclosed preimage:
+	 * an offered one, or (#2187 Step 6b, 5.3) a received one, `received`.
+	 */
+	absent?(
+		hash: Buffer,
+		htlcId: bigint,
+		preimage?: Buffer,
+		received?: true
+	): void;
+	/** The fee wallet whose coins pay the claims the carrier cannot (#2187 Step 6b, 2.5). */
+	wallet?: Pick<
+		IFundingProvider,
+		'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'restoreFeeBumpInputs'
+	>;
+	/** The node's coin path calls under way, keyed `<channel>:<txid>:<index>` (v1.1 NIT-1). */
+	running?: Set<string>;
+	/** A fault the claim reports and goes on past (v1.1 SHOULD-3). */
+	report?(error: Error): void;
 }
 
 /** The fulfils of every intent stage, either version (#2187 Step 3a, 3.5). */
@@ -88,32 +154,23 @@ function disclosedPreimages(
  * the commitment, each with a preimage a fulfil disclosed. A peer that
  * broadcasts the state above the acknowledged one may have taken an HTLC
  * there, so its preimage ends it fulfilled, not failed.
+ *
+ * #2187 Step 6b (section 5.3 with v1.1 MUST-3): the received ones too. One
+ * of the acknowledged state with no output on a commitment that is not
+ * revoked was removed by this side in the round above: with this side's
+ * own fulfil of it, or a disclosed one, it ends fulfilled. One of the
+ * state above with no output, and every one on a revoked commitment (the
+ * overlay's rule), end failed.
  */
 function absentOffered(
 	storage: IFinalOpeningRuntime['storage'],
 	id: string,
 	match: Match
-): { hash: Buffer; htlcId: bigint; preimage?: Buffer }[] {
+): { hash: Buffer; htlcId: bigint; preimage?: Buffer; received?: true }[] {
 	const history = match.history ?? assetUpdateHistory(storage, id);
-	// The acknowledged state, by assetSpliceUpdateHead's rule.
-	const newest = history.latest;
-	const last = newest ? BigInt(newest.height) : 0n;
-	const acknowledged =
-		newest &&
-		(history.seedHeight === last ||
-			(history.stages.has(last + '/local-revoke') &&
-				history.stages.has(last + '/peer-revoke')));
-	const current = acknowledged ? newest : history.states.get(last - 1n);
-	const above = current ? BigInt(current.height) + 1n : 1n;
-	const next =
-		history.states.get(above) ??
-		(history.stages.has(above + '/local-commits')
-			? inFlightAssetUpdates(history).get(above)
-			: undefined);
+	const { current, next } = acknowledgedAndAbove(history);
 	const outputs = new Set(
-		match.view.htlcs
-			.filter((h): boolean => h.htlc.offeredBy === 'local')
-			.map((h): string => String(h.htlc.id))
+		match.view.htlcs.map((h): string => h.htlc.offeredBy + '/' + h.htlc.id)
 	);
 	const opening = storage.loadFinalDaemonOpening(id)!;
 	const disclosed = disclosedPreimages(
@@ -123,24 +180,49 @@ function absentOffered(
 	);
 	const found = new Map<
 		string,
-		{ hash: Buffer; htlcId: bigint; preimage?: Buffer }
+		{ hash: Buffer; htlcId: bigint; preimage?: Buffer; received?: true }
 	>();
+	const acknowledgedIds = new Set(
+		(current?.htlcs ?? []).map((h): string => h.offeredBy + '/' + h.id)
+	);
+	let own: Map<string, AssetUpdateChange> | undefined;
 	for (const h of [...(current?.htlcs ?? []), ...(next?.htlcs ?? [])]) {
+		const key = h.offeredBy + '/' + h.id;
 		if (
-			h.offeredBy !== 'local' ||
 			!h.allocations.length ||
-			outputs.has(h.id) ||
-			found.has(h.id)
+			found.has(key) ||
+			(outputs.has(key) && !(h.offeredBy === 'peer' && match.revoked))
 		)
 			continue;
 		const hash = Buffer.from(h.paymentHash, 'hex');
-		found.set(h.id, {
-			hash,
-			htlcId: BigInt(h.id),
-			preimage: [...disclosed, storage.loadPreimage(h.paymentHash)].find(
-				(p): p is Buffer => !!p && p.length === 32 && sha256(p).equals(hash)
-			)
-		});
+		const matches = (p: Buffer | null | undefined): p is Buffer =>
+			!!p && p.length === 32 && sha256(p).equals(hash);
+		if (h.offeredBy === 'local') {
+			found.set(key, {
+				hash,
+				htlcId: BigInt(h.id),
+				preimage: [...disclosed, storage.loadPreimage(h.paymentHash)].find(
+					matches
+				)
+			});
+			continue;
+		}
+		// Never the node's decision or a stored preimage alone: only a
+		// fulfil of this side's that removed it from the acknowledged state.
+		let preimage: Buffer | undefined;
+		if (!match.revoked && acknowledgedIds.has(key)) {
+			try {
+				own ??= assetUpdateOutbox(storage, id).ownResolutions;
+			} catch {
+				own = new Map();
+			}
+			const fulfil = own.get('peer/' + h.id);
+			preimage = [
+				fulfil?.kind === 'fulfill' ? fulfil.preimage : undefined,
+				...disclosed
+			].find(matches);
+		}
+		found.set(key, { hash, htlcId: BigInt(h.id), preimage, received: true });
 	}
 	return [...found.values()];
 }
@@ -172,7 +254,8 @@ export function assetHtlcClaims(
 		}
 		for (const a of absent)
 			try {
-				payments.absent(a.hash, a.htlcId, a.preimage);
+				if (a.received) payments.absent(a.hash, a.htlcId, a.preimage, true);
+				else payments.absent(a.hash, a.htlcId, a.preimage);
 			} catch {
 				// The watcher's report is contained; no claim is lost to it.
 			}
@@ -369,8 +452,25 @@ export function assetHtlcClaims(
 			preimage,
 			peerSignature: signed?.htlcSignatures[i],
 			second,
-			toSelfDelay: view.toSelfDelay
+			toSelfDelay: view.toSelfDelay,
+			// #2187 Step 6b (2.2): the claim a wallet coin pays keeps the carrier whole.
+			whole: !!payments && !!aux
 		});
+		// #2187 Step 6b (5.1): a received HTLC with no decision is watched,
+		// so the payer's timeout of it is seen.
+		if (!claim && payments && aux && !offered && !revoked)
+			return [
+				{
+					outputIndex: h.outputIndex,
+					relativeDelay: 0,
+					absoluteHeight: 0,
+					tx: null,
+					paymentHash: htlc.paymentHash,
+					htlcId: htlc.id,
+					failBackDepth: ASSET_HTLC_FAIL_BACK_DEPTH,
+					received: true as const
+				}
+			];
 		if (!claim) return [];
 		if (!aux) return [claim];
 		const kind: Purpose = revoked
@@ -414,6 +514,197 @@ export function assetHtlcClaims(
 				wrapped.tx = detached(template);
 				wrapped.sponsor = true;
 			}
+			// #2187 Step 6b (2.2): with the profile's rules a claim the carrier
+			// cannot pay takes the wallet coin path, and a kept selection keeps it.
+			const fees = !!payments && !!aux && !sponsored;
+			const outpoint = source.getId() + ':' + plain.outputIndex;
+			const selectionKey = assetHtlcSelectionKey(
+				source.getId(),
+				plain.outputIndex
+			);
+			const wait = (reason: string): Error =>
+				Error(
+					ASSET_HTLC_CLAIM_TEXTS.waits +
+						reason +
+						' (channel ' +
+						id +
+						', output ' +
+						outpoint +
+						')'
+				);
+			const reason = (e: unknown): string =>
+				e instanceof Error ? e.message : String(e);
+			// v1.1 SHOULD-3: a renewal that throws is reported, never a stop.
+			const renew = async (tx: Transaction): Promise<void> => {
+				try {
+					await payments?.wallet?.pledgeTransactionInputs?.(tx.toHex());
+				} catch (e) {
+					payments?.report?.(wait(reason(e)));
+				}
+			};
+			/**
+			 * #2187 Step 6b (2.3 with v1.1 MUST-2, SHOULD-1 and SHOULD-3): the
+			 * coins are chosen and kept before this node signs, so the HTLC
+			 * input is signed over every prevout once the coins and the change
+			 * are in place, and the wallet signs its inputs before the whole is
+			 * retained. The kept selection is the template, whatever the rate.
+			 */
+			const withCoins = async (
+				kept: Transaction | undefined,
+				secret: Buffer,
+				leaf: Parameters<typeof assetHtlcSweepSigner>[3]
+			): Promise<{
+				bitcoin: ReturnType<typeof assetHtlcSweepSigner>;
+				transaction: Transaction;
+				feeInputs: NonNullable<IAssetOpeningHtlcPayout['feeInputs']>;
+				finish: (payout: Transaction) => Transaction;
+			}> => {
+				const wallet = payments!.wallet;
+				if (
+					!wallet?.selectFeeBumpInputs ||
+					!wallet.pledgeTransactionInputs ||
+					!wallet.restoreFeeBumpInputs
+				)
+					throw wait(ASSET_HTLC_CLAIM_TEXTS.noWallet);
+				let selection = kept;
+				let signers: ISpliceWalletInput[] | undefined;
+				if (!selection) {
+					let chosen: Awaited<
+						ReturnType<NonNullable<IFundingProvider['selectFeeBumpInputs']>>
+					>;
+					try {
+						chosen = await wallet.selectFeeBumpInputs(
+							BigInt(Math.ceil(template!.virtualSize() * rate)),
+							satPerVbyteToSatPerKw(rate),
+							{ confirmedOnly: true, excludeTxids: [source.getId()] }
+						);
+					} catch (e) {
+						throw wait(reason(e));
+					}
+					const funded = chosen.inputs.length
+						? fundAssetHtlcClaim(
+								template!,
+								chosen.inputs,
+								chosen.changeScript,
+								rate
+						  )
+						: null;
+					if (!funded) throw wait(ASSET_HTLC_CLAIM_TEXTS.change);
+					// The coins' previous transactions first, so a restart can
+					// restore their signers; the first record of a key holds.
+					for (const input of chosen.inputs) {
+						const prev = Transaction.fromBuffer(input.prevTx);
+						storage.finalSponsoredClaim(id, prev.getId(), prev.toHex());
+					}
+					const raw = storage.finalSponsoredClaim(
+						id,
+						selectionKey,
+						funded.toHex()
+					)!;
+					selection = Transaction.fromBuffer(raw);
+					if (raw.equals(funded.toBuffer())) signers = chosen.inputs;
+				}
+				// 2.3 step 4: renewed at every call while the claim is due.
+				await renew(selection);
+				if (!signers)
+					try {
+						signers = await wallet.restoreFeeBumpInputs(
+							selection.ins.slice(1).map(
+								(
+									input
+								): {
+									prevTx: Buffer;
+									prevOutputIndex: number;
+									sequence: number;
+								} => {
+									const prevTx = storage.finalSponsoredClaim(
+										id,
+										Buffer.from(input.hash).reverse().toString('hex')
+									);
+									if (!prevTx) throw Error(ASSET_HTLC_CLAIM_TEXTS.coinGone);
+									return {
+										prevTx,
+										prevOutputIndex: input.index,
+										sequence: input.sequence
+									};
+								}
+							)
+						);
+					} catch {
+						// v1.1 SHOULD-2: the coin left the wallet; no new one is chosen.
+						throw wait(ASSET_HTLC_CLAIM_TEXTS.coinGone);
+					}
+				const coins = signers;
+				if (coins.length !== selection.ins.length - 1)
+					throw wait(ASSET_HTLC_CLAIM_TEXTS.coinGone);
+				const carrier = source.outs[plain.outputIndex];
+				const fee: IAssetHtlcFee = {
+					inputs: selection.ins
+						.slice(1)
+						.map((input, n): IAssetHtlcFee['inputs'][number] => ({
+							hash: Buffer.from(input.hash),
+							index: input.index,
+							sequence: input.sequence,
+							script: Buffer.from(
+								Transaction.fromBuffer(coins[n].prevTx).outs[
+									coins[n].prevOutputIndex
+								].script
+							),
+							value: Number(coins[n].value)
+						})),
+					change: {
+						script: Buffer.from(selection.outs[1].script),
+						value: selection.outs[1].value
+					}
+				};
+				const bitcoin = assetHtlcSweepSigner(
+					selection,
+					carrier,
+					secret,
+					leaf,
+					fee
+				);
+				// MUST-2: a host that kept a one-input payout of the outpoint.
+				const single = assetHtlcSweepSigner(selection, carrier, secret, leaf);
+				const transaction = detached(selection);
+				transaction.setWitness(0, []);
+				return {
+					bitcoin,
+					transaction,
+					feeInputs: fee.inputs.map(
+						(f): NonNullable<IAssetOpeningHtlcPayout['feeInputs']>[number] => ({
+							hash: Buffer.from(f.hash),
+							index: f.index,
+							sequence: f.sequence,
+							script: Buffer.from(f.script),
+							value: BigInt(f.value)
+						})
+					),
+					finish: (payout: Transaction): Transaction => {
+						const both = bitcoin.accepts(payout);
+						if (!both && !single.accepts(payout))
+							throw Error(
+								'Wallet returned an unauthorized asset HTLC transaction'
+							);
+						// 2.3 step 8: the wallet signs after the HTLC input, then the
+						// whole is retained, as the receipt row needs every input.
+						if (both)
+							for (const [n, coin] of coins.entries())
+								payout.setWitness(
+									n + 1,
+									coin.signWitness(payout, n + 1, coin.value)
+								);
+						return retainAssetPayout(
+							storage,
+							provider,
+							id,
+							source.getId(),
+							plain.outputIndex,
+							payout
+						);
+					}
+				};
+			};
 			wrapped.recover = async (feeTx) => {
 				const retained = storage.assetOpeningPayout(
 					id,
@@ -421,7 +712,12 @@ export function assetHtlcClaims(
 					undefined,
 					plain.outputIndex
 				);
-				if (retained) return Transaction.fromBuffer(retained);
+				if (retained) {
+					const kept = Transaction.fromBuffer(retained);
+					// 2.3 step 1: a sponsored payout's coins are pledged again.
+					if (fees && kept.ins.length > 1) await renew(kept);
+					return kept;
+				}
 				const draft = detached(template);
 				if (sponsored) checkSponsoredHtlc(template, feeTx);
 				else draft.setWitness(0, []);
@@ -447,6 +743,26 @@ export function assetHtlcClaims(
 					secret,
 					leaf
 				);
+				// #2187 Step 6b (2.2, 2.3 step 2): the coin path, one call at a time.
+				let sponsoring: Awaited<ReturnType<typeof withCoins>> | undefined;
+				const busy = id + ':' + outpoint;
+				if (fees) {
+					const raw = storage.finalSponsoredClaim(id, selectionKey);
+					const kept = raw ? Transaction.fromBuffer(raw) : undefined;
+					if (
+						kept ||
+						template.outs[0].value === source.outs[plain.outputIndex].value
+					) {
+						if (payments!.running?.has(busy)) return null;
+						payments!.running?.add(busy);
+						try {
+							sponsoring = await withCoins(kept, secret, leaf);
+						} catch (e) {
+							payments!.running?.delete(busy);
+							throw e;
+						}
+					}
+				}
 				const context = {
 					walletGeneration: 5 as const,
 					fundingLineage:
@@ -501,7 +817,9 @@ export function assetHtlcClaims(
 					peerHtlcSignatures: signed?.customRecords?.get(65537n),
 					childSignatureIndex: i,
 					secondLevelTemplate: detached(h.secondLevelTx),
-					transaction: detached(sponsored ? feeTx! : draft)
+					transaction:
+						sponsoring?.transaction ?? detached(sponsored ? feeTx! : draft),
+					...(sponsoring && { feeInputs: sponsoring.feeInputs })
 				};
 				let active = true;
 				const virtual = assetHtlcVirtualSigner(
@@ -522,13 +840,15 @@ export function assetHtlcClaims(
 						signSweep(tx) {
 							if (sponsored || !active)
 								throw Error('Invalid HTLC signing stage');
-							return bitcoin.sign(tx);
+							return (sponsoring?.bitcoin ?? bitcoin).sign(tx);
 						}
 					});
 				} finally {
 					active = false;
+					if (sponsoring) payments!.running?.delete(busy);
 				}
 				if (!payout) return null;
+				if (sponsoring) return sponsoring.finish(payout);
 				if (
 					sponsored
 						? !feeTx!.toBuffer().equals(payout.toBuffer())
@@ -562,6 +882,12 @@ export function assetHtlcClaims(
 		if (payments && offered) {
 			resolved.failBackDepth = ASSET_HTLC_FAIL_BACK_DEPTH;
 			resolved.htlcId = htlc.id;
+		} else if (payments && !revoked) {
+			// #2187 Step 6b (5.1): a received HTLC ends at 6 deep, either way.
+			resolved.paymentHash = htlc.paymentHash;
+			resolved.htlcId = htlc.id;
+			resolved.failBackDepth = ASSET_HTLC_FAIL_BACK_DEPTH;
+			resolved.received = true;
 		}
 		if (claim.child)
 			resolved.child = (spend, index) => {

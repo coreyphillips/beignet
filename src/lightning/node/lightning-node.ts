@@ -97,7 +97,10 @@ import {
 	sponsorFinalClaim
 } from '../chain/final-output-claims';
 import { assetOpeningOutputClaims } from '../chain/asset-opening-claims';
-import type { IProfileClaims } from '../chain/asset-htlc-claims';
+import {
+	assetHtlcSelections,
+	type IProfileClaims
+} from '../chain/asset-htlc-claims';
 import { finalDaemonForNode } from '../storage/final-daemon-admission';
 import { requireLegacyWallet } from '../storage/wallet-format-guard';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
@@ -2025,6 +2028,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private chainTipSeen = false;
 	/** Offered asset HTLCs whose chain claim was logged (#2187 Step 6a, T2). */
 	private readonly assetClaimsLogged = new Set<string>();
+	/** #2187 Step 6b (2.3 step 2, v1.1 NIT-1): the coin path calls under way. */
+	private readonly profileClaimCalls = new Set<string>();
 	/**
 	 * #2187 Step 5a (section 2): the forward rows of legs that have no
 	 * `Channel` entry, over the metadata table, loaded on first use with the
@@ -12923,6 +12928,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		if (this.chainWatcher) {
 			this.wireChainWatcherEvents();
+			// #2187 Step 6b (2.7): only with the switch, so a start without it
+			// keeps its timing.
+			if (this.profilePaymentsOn() && this.fundingProvider) {
+				await this.renewProfileClaimCoins();
+				if (!this.isCurrentChainStartup(generation)) return;
+			}
 			await this.chainWatcher.start();
 			if (!this.isCurrentChainStartup(generation)) return;
 			// Re-watch funding outputs for all restored channels.
@@ -34170,15 +34181,60 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private profileClaims(
 		id: Buffer,
-		absent?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
+		absent?: IProfileClaims['absent']
 	): IProfileClaims | undefined {
 		if (!this.profilePaymentsOn()) return undefined;
 		const hex = id.toString('hex');
 		return {
 			decided: (hash, htlcId): Buffer | undefined =>
 				this.decidedProfilePreimage(hex, htlcId, hash),
-			absent
+			absent,
+			// #2187 Step 6b (2.5): the fee wallet's coins pay what a carrier cannot.
+			wallet: this.fundingProvider ?? undefined,
+			running: this.profileClaimCalls,
+			report: (error): void => this.reportProfileFault(id, error)
 		};
+	}
+
+	/**
+	 * #2187 Step 6b (2.7 with v1.1 MUST-1): at start, before the chain
+	 * watcher's first pass, every kept coin selection of a channel of the
+	 * profile is pledged again. The provider adopts an earlier process's
+	 * pledge at the wallet's first freeze time, so after a long stop the
+	 * first selection would free the coin for another claim; a renewed
+	 * pledge is one no selection takes. Never throws: a fault is reported
+	 * and the start goes on.
+	 */
+	private async renewProfileClaimCoins(): Promise<void> {
+		const wallet = this.fundingProvider;
+		if (!this.profilePaymentsOn() || !wallet) return;
+		let storage: SqliteStorage | undefined;
+		let ids: string[] = [];
+		try {
+			storage = (
+				this.channelManager['config'] as {
+					finalOpening?: { storage: SqliteStorage };
+				}
+			).finalOpening?.storage;
+			ids = (storage?.loadFinalDaemonOpenings() ?? [])
+				.map((o): string => o.candidate.channelId)
+				.filter((id): boolean =>
+					this.profileOutChannel(Buffer.from(id, 'hex'))
+				);
+		} catch (err) {
+			this.reportProfileFault(Buffer.alloc(32), err);
+			return;
+		}
+		const readers = storage ? finalBranchReaders(storage) : undefined;
+		for (const id of ids)
+			try {
+				for (const raw of assetHtlcSelections(
+					readers?.finalOutputClaimRecords(id) ?? []
+				))
+					await wallet.pledgeTransactionInputs?.(raw);
+			} catch (err) {
+				this.reportProfileFault(Buffer.from(id, 'hex'), err);
+			}
 	}
 
 	/**

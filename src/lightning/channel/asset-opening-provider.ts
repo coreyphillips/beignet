@@ -143,6 +143,22 @@ export interface IAssetOpeningHtlcPayout {
 	childSignatureIndex: number;
 	secondLevelTemplate: Transaction;
 	transaction: Transaction;
+	/**
+	 * The wallet coins that pay the claim's fee, present only when the
+	 * carrier cannot pay it (#2187 Step 6b, sections 1 and 9): inputs 1 to n
+	 * of `transaction`, `hash` in the order of `Transaction.ins`. Output 0
+	 * is the carrier whole and output 1 the wallet's P2WPKH change. The host
+	 * sets output 0's script, calls `signSweep`, keeps every other input and
+	 * output as given (their witnesses empty: the wallet signs them after)
+	 * and accounts no units to output 1.
+	 */
+	feeInputs?: {
+		hash: Buffer;
+		index: number;
+		sequence: number;
+		script: Buffer;
+		value: bigint;
+	}[];
 	signSweep(tx: Transaction): Buffer[];
 	signVirtual(spend: IAssetHtlcVirtualSpend): Buffer;
 }
@@ -783,7 +799,12 @@ export interface IAuxiliaryDualFunding
 	retractFunding(candidate: IFinalOpeningCandidate): Promise<void>;
 	/** Retain the sweep's proof material before returning its broadcastable transaction. */
 	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null>;
-	/** Preserve a confirmed HTLC's asset proofs while resolving its selected spend branch. */
+	/**
+	 * Preserve a confirmed HTLC's asset proofs while resolving its selected
+	 * spend branch. With `ctx.feeInputs` (#2187 Step 6b) the transaction has
+	 * the wallet's inputs and change after the HTLC's: the host keeps them
+	 * as given, and keeps its first payout of an outpoint to return again.
+	 */
 	recoverHtlc?(ctx: IAssetOpeningHtlcPayout): Promise<Transaction | null>;
 	/** Locators and proofs for the completed terminal sweep, exported before broadcast. */
 	outputRecoveryReceipt?(
