@@ -25,6 +25,7 @@
  * worker's mutants-<head>.log names each).
  */
 import { expect } from 'chai';
+import { createHash } from 'crypto';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	ASSET,
@@ -274,9 +275,24 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 			await w.settle();
 			await w.settle();
 			expect(once).to.equal(false);
+			// #2187 Step 6b (section 7, NOTE-5): the answer carries the
+			// delivery's preimage, C's own for the hash.
+			const preimage = internals(w.C.node).preimages.get(
+				two.paymentHash.toString('hex')
+			)!;
 			expect(
-				endText(offeredEndOf(w.B.manager, w.p.channelId, k, two.paymentHash))
-			).to.equal('fulfil-undelivered');
+				createHash('sha256').update(preimage).digest().equals(two.paymentHash)
+			).to.equal(true);
+			const undelivered = offeredEndOf(
+				w.B.manager,
+				w.p.channelId,
+				k,
+				two.paymentHash
+			);
+			expect(endText(undelivered)).to.equal(
+				`fulfil-undelivered ${hex8(preimage)}`
+			);
+			expect(undelivered?.preimage).to.deep.equal(preimage);
 			expect(
 				node.isOutgoingLegTerminallyFailed(
 					`${w.p.id}:offered-${k}`,

@@ -366,7 +366,12 @@ describe('Routed asset payments: forward leg ends, history and the offered end (
 			expect(w.peer.fulfillHtlc(ch, 0n, preimageOf(1)).ok).to.equal(true);
 			await w.settle();
 			expect(once).to.equal(false);
-			expect(end(0n, 1)).to.equal('fulfil-undelivered');
+			// #2187 Step 6b (section 7, NOTE-5): the answer carries the
+			// delivery's preimage, the peer's fulfil's.
+			expect(end(0n, 1)).to.equal(`fulfil-undelivered ${hex8(preimageOf(1))}`);
+			expect(offeredEndOf(m, ch, 0n, hashOf(1))?.preimage).to.deep.equal(
+				preimageOf(1)
+			);
 			await w.block();
 			expect(end(0n, 1)).to.equal(`fulfilled ${hex8(preimageOf(1))}`);
 			// The peer's fail.
