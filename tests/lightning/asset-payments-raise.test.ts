@@ -12,7 +12,7 @@
  *   carry no `raise`.
  * - G2 (guard, green at base): switch on, R at 1 sat/vB: the one-input
  *   payout stalled 8 blocks: no child, no child record, no pledge of a
- *   transaction spending its outputs.
+ *   transaction spending its outputs, no fault (the pin of mutant O-2).
  * - C1 (5, 6): R's sponsored claim stalled: h + 1 to h + 5 no child and the
  *   change pledged at each pass; at h + 6 child 0: input `<claim>:1` at
  *   sequence 0xfffffffd, one output to the claim's change script, locktime
@@ -119,7 +119,14 @@ describe('Routed asset payments: a wallet child raises a sponsored asset HTLC cl
 			expect(sent).to.have.length.at.least(1);
 			const payout = sent[sent.length - 1];
 			expect(payout.ins).to.have.length(1);
+			const errors = c.w.nodeErrors[R].length;
 			await stall(c, h + 8);
+			// The raise neither runs nor faults on a payout with no change.
+			expect(
+				c.w.nodeErrors[R].slice(errors).filter(
+					(m) => !m.startsWith('Stub asset host was asked to')
+				)
+			).to.deep.equal([]);
 			expect(pooled(c, R, payout)).to.equal(true);
 			expect(spendsOutputOf(c.published(R), payout)).to.equal(false);
 			expect(

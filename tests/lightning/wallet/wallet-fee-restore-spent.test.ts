@@ -23,6 +23,11 @@
  *   only coins the wallet does not list); restored without options.
  * - P8: X spent by A whose output pays a foreign P2WPKH: refused; W spent
  *   by A2 paying the wallet, beside it: restored.
+ * - P9 (pin): X with two outputs, A spending X:0 and B X:1: X:1 with
+ *   `spentBy: [A]` refused; with B, restored.
+ * - P10 (pin): a wallet that lists nothing: refused, then restored once it
+ *   lists again.
+ * - P11 (pin): the server's lookup refused: the base's text.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -290,5 +295,79 @@ describe("Wallet fee inputs: a coin the wallet's own unconfirmed transaction spe
 				})
 			)
 		).to.equal('restored');
+	});
+
+	it('P9 (pin). X:1 with spentBy [A] where A spends X:0 only: refused; with B, restored', async () => {
+		const x = world('p9');
+		x.w.fund(30_000);
+		const X = new Transaction();
+		X.version = 2;
+		X.addInput(Buffer.alloc(32, 9), 0);
+		X.addOutput(x.w.script, 20_000);
+		X.addOutput(x.w.script, 21_000);
+		x.chain.seed(X);
+		const spend = async (index: number): Promise<Transaction> => {
+			const t = new Transaction();
+			t.version = 2;
+			t.addInput(X.getHash(), index, RBF);
+			t.addOutput(x.w.script, X.outs[index].value - 2_000);
+			await x.p.pledgeTransactionInputs(t.toHex());
+			const [signer] = await x.p.restoreFeeBumpInputs([specOf(X, index)]);
+			await send(x, t, signer);
+			return t;
+		};
+		const A = await spend(0);
+		const B = await spend(1);
+		await prune(x);
+		expect(
+			await refusal(
+				x.p.restoreFeeBumpInputs([specOf(X, 1)], { spentBy: [A.getId()] })
+			)
+		).to.equal(NOT_OWNED);
+		expect(
+			await refusal(
+				x.p.restoreFeeBumpInputs([specOf(X, 1)], { spentBy: [B.getId()] })
+			)
+		).to.equal('restored');
+	});
+
+	it('P10 (pin). a wallet that lists nothing: refused; listed again: restored', async () => {
+		const x = world('p10');
+		const X = x.w.fund(20_000);
+		x.w.fund(30_000);
+		const A = await spentInPool(x, X, x.w.script);
+		await prune(x);
+		const wallet = x.w.wallet as Any;
+		const list = wallet.listUtxos;
+		wallet.listUtxos = (): unknown[] => [];
+		const empty = await refusal(
+			x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] })
+		);
+		wallet.listUtxos = list;
+		expect(empty).to.equal(NOT_OWNED);
+		expect(
+			await refusal(
+				x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] })
+			)
+		).to.equal('restored');
+	});
+
+	it("P11 (pin). the server's lookup refused: the base's text", async () => {
+		const x = world('p11');
+		const X = x.w.fund(20_000);
+		x.w.fund(30_000);
+		const A = await spentInPool(x, X, x.w.script);
+		await prune(x);
+		(x.w.wallet.electrum as Any).getTransactions =
+			async (): Promise<unknown> => ({
+				isErr: (): boolean => true,
+				isOk: (): boolean => false,
+				error: { message: 'test: no lookup' }
+			});
+		expect(
+			await refusal(
+				x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] })
+			)
+		).to.equal(NOT_OWNED);
 	});
 });

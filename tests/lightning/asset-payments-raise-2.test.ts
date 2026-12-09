@@ -16,7 +16,8 @@
  *   the world's delay).
  * - R1: R's coins 50,000 and 25,000; R's rate 40 at h + 6: package 40;
  *   back to 10: 60 at h + 12, 90 at h + 18, 100 at h + 24 (the cap); at
- *   h + 30 no child and T6 + T7; the rate at 150: 150 at h + 36 with the
+ *   h + 30 no child, T6 + T7 and the top sent again; the rate at 150:
+ *   150 at h + 36 with the
  *   25,000 sat coin as input 1. (Not section 9's 20,000: the wallet's
  *   selection prices its own input and a change output at the target
  *   rate, and refuses 20,000 at 150 sat/vB, needing 20,494.)
@@ -303,9 +304,16 @@ describe('Routed asset payments: the raise by kind and its rate (#2187 Step 6b2,
 					r * 1.005 + 0.01
 				);
 			}
+			const sent = c.spends(R, { txid: claim.getId(), index: 1 }).length;
 			await stall(c, h + 30, { skip: true });
 			expect(children(c, R, claim)).to.have.length(4);
 			expect(raiseLines(c, R, T7)).to.have.length(1);
+			// At the cap the top is still sent (the pin of mutants T-8, T-9).
+			const again = c.spends(R, { txid: claim.getId(), index: 1 });
+			expect(again).to.have.length(sent + 1);
+			expect(again[again.length - 1].getId()).to.equal(
+				children(c, R, claim)[3].getId()
+			);
 			c.rate[R] = 150;
 			await stall(c, h + 36, { skip: true });
 			const kids = children(c, R, claim);
