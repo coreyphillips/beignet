@@ -186,6 +186,8 @@ export interface ISponsorWorldOptions {
 	noWallet?: 'S' | 'R';
 	/** The side whose host has no onHtlcResolved. */
 	noOutcomes?: 'S' | 'R';
+	/** Called with each provider side i's node is given, before the node holds it (#2187 Step 6b2). */
+	wrap?: (provider: Any, i: 0 | 1) => void;
 }
 
 export interface ISponsorWorld extends IProfileChainWorld {
@@ -311,6 +313,7 @@ export async function sponsorWorld(
 			}
 			return pledge(raw);
 		};
+		o.wrap?.(p, i);
 		(node as Any).fundingProvider = p;
 	};
 	const tell =
