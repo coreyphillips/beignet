@@ -389,9 +389,10 @@ export interface IFundingProvider {
 	 * coins that a named unconfirmed wallet transaction already spends, so
 	 * the caller can sign a replacement of it: only a coin the wallet does
 	 * not list, spent by a named transaction whose every output pays a
-	 * P2WPKH script the wallet derives, and never an owned pledge. Such a
-	 * coin is not pledged. It trusts the wallet's server, as the wallet's
-	 * listing does. An empty `spentBy` is as none.
+	 * P2WPKH script the wallet derives and of which the wallet lists an
+	 * output, and never an owned pledge. Such a coin is not pledged. It
+	 * trusts the wallet's server, as the wallet's listing does. An empty
+	 * `spentBy` is as none.
 	 */
 	restoreFeeBumpInputs?(
 		inputs: readonly {

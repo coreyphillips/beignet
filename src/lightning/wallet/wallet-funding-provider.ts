@@ -1903,7 +1903,8 @@ export class WalletFundingProvider implements IFundingProvider {
 	 * named unconfirmed wallet transaction already spends, so the caller can
 	 * sign a replacement of it. Only a coin the wallet does not list, spent
 	 * by a named transaction (as the server returns it) whose every output
-	 * pays a P2WPKH the wallet derives; an owned pledge is not taken here.
+	 * pays a P2WPKH the wallet derives and of which the wallet lists an
+	 * output; an owned pledge is not taken here.
 	 * Nothing is pledged or renewed: the next prune would drop a coin the
 	 * wallet does not list.
 	 */
@@ -1944,8 +1945,12 @@ export class WalletFundingProvider implements IFundingProvider {
 		try {
 			named = [...(await this.previousTransactions(spentBy)).values()]
 				.map((hex): bitcoin.Transaction => bitcoin.Transaction.fromHex(hex))
-				.filter((tx): boolean =>
-					tx.outs.every((o): boolean => owned(o.script))
+				.filter(
+					(tx): boolean =>
+						tx.outs.every((o): boolean => owned(o.script)) &&
+						// A server may still serve a transaction that left the
+						// mempool; the wallet lists an output of one that stands.
+						tx.outs.some((_, n): boolean => live.has(`${tx.getId()}:${n}`))
 				);
 		} catch {
 			throw refused();
