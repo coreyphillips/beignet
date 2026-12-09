@@ -9,12 +9,13 @@
  *   manager's fulfil of a hold); only a COMPLETED record (HTLC 1, the
  *   admission refusing); only a forward link with the preimage stored
  *   (HTLC 2, a link written by hand); an invoice's preimage alone (HTLC 3)
- *   gives none. A remembered own intent is read by the same
+ *   gives none, only (since #2187 Step 6b, 5.1) its tracking claim with no
+ *   tx. A remembered own intent is read by the same
  *   ownResolutions as the outbox.
  * - C4 (v1.1 SHOULD-6): the builder's outbox read throwing, the decision
  *   still claims; the decision's read throwing, the own fulfil still
- *   claims; the balance claims are there and the held HTLC 0 has none, in
- *   both.
+ *   claims; the balance claims are there and the held HTLC 0 has none
+ *   that spends, only its tracking claim (Step 6b, 5.1), in both.
  * - C5: the deadline arm and the claim agree: for each source of C3, an
  *   exit at E - 18 exactly when the claim is built.
  *
@@ -123,11 +124,30 @@ async function world(
 	};
 }
 
-/** The HTLCs with a claim on R's commitment, by carrier, as their indexes. */
+/**
+ * The HTLCs with a claim on R's commitment that spends, by carrier, as
+ * their indexes: since #2187 Step 6b (5.1) an undecided received HTLC also
+ * has a tracking claim with no transaction, read apart (`tracking`).
+ */
 function claimed(claims: IFinalOutputClaim[], parent: Transaction): number[] {
 	return claims
-		.filter((c) => !c.assetBalanceOutput)
+		.filter((c) => !c.assetBalanceOutput && (c.tx || c.recover))
 		.map((c) => (parent.outs[c.outputIndex].value - 1000) / 100)
+		.sort();
+}
+
+/** #2187 Step 6b (5.1): the tracking claims, as "<index> <tx> <received> <htlcId> <relativeDelay> <absoluteHeight>". */
+function tracking(claims: IFinalOutputClaim[], parent: Transaction): string[] {
+	return claims
+		.filter((c) => !c.assetBalanceOutput && !c.tx && !c.recover)
+		.map(
+			(c) =>
+				`${(parent.outs[c.outputIndex].value - 1000) / 100} ${String(
+					c.tx
+				)} ${String(c.received)} ${String(c.htlcId)} ${c.relativeDelay} ${
+					c.absoluteHeight
+				}`
+		)
 		.sort();
 }
 
@@ -152,9 +172,10 @@ describe('Routed asset payments: the claim by decision, its sources, containment
 					.map((o) => o.value)
 					.filter((v) => v >= carrierSat(0) && v <= carrierSat(3))
 			).to.have.length(4);
-			expect(
-				claimed(claimsOfNode(w.receiver.node, w.p.channelId, parent, 1), parent)
-			).to.deep.equal([0, 1, 2]);
+			const claims = claimsOfNode(w.receiver.node, w.p.channelId, parent, 1);
+			expect(claimed(claims, parent)).to.deep.equal([0, 1, 2]);
+			// #2187 Step 6b (5.1): HTLC 3, undecided, is watched by one tracking claim.
+			expect(tracking(claims, parent)).to.deep.equal(['3 null true 3 0 0']);
 		});
 	});
 
@@ -194,6 +215,10 @@ describe('Routed asset payments: the claim by decision, its sources, containment
 				mod.assetUpdateOutbox = real;
 			}
 			expect(claimed(outboxDown, parent), 'outbox down').to.deep.equal([1]);
+			// #2187 Step 6b (5.1): the held HTLC 0 has only its tracking claim.
+			expect(tracking(outboxDown, parent), 'outbox down').to.deep.equal([
+				'0 null true 0 0 0'
+			]);
 			expect(outboxDown.filter((c) => c.assetBalanceOutput).length).to.equal(
 				balances
 			);
@@ -207,6 +232,9 @@ describe('Routed asset payments: the claim by decision, its sources, containment
 				restore();
 			}
 			expect(claimed(decisionDown, parent), 'decision down').to.deep.equal([1]);
+			expect(tracking(decisionDown, parent), 'decision down').to.deep.equal([
+				'0 null true 0 0 0'
+			]);
 			expect(decisionDown.filter((c) => c.assetBalanceOutput).length).to.equal(
 				balances
 			);

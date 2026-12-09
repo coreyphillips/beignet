@@ -10,14 +10,16 @@
  *   fulfilled: its penalty, stood in 6 deep, writes no key and no T1, and
  *   the payment stays COMPLETED.
  * - K3: a COMPLETED record of the hash that names another channel's HTLC
- *   decides nothing: R's claim of its held HTLC is not built.
+ *   decides nothing: R's claim of its held HTLC is not built (since #2187
+ *   Step 6b, 5.1, the HTLC has only its tracking claim, with no tx).
  * - K4 (section 7): R's decided fulfil not admitted until E - 15: at the
  *   next block, the tip seen, it is admitted.
  * - K5 (section 7, the boundary): stopped at a stored height of exactly E -
  *   18: no admission at start.
  * - K6 (section 3): a decision whose preimage is not the hash's builds no
  *   claim of R's held HTLC; the same decision with the hash's preimage
- *   builds it (the control).
+ *   builds it (the control). Since Step 6b (5.1) the held HTLC without a
+ *   claim has its one tracking claim, with no tx.
  *
  * Texts are literals. The comment above each pin names the mutants it
  * kills.
@@ -151,7 +153,7 @@ describe('Routed asset payments: pins of the Step 6a chain arms (#2187 Step 6a, 
 	});
 
 	// D12 (any COMPLETED record of the hash decides).
-	it("K3. a COMPLETED record of the hash naming another channel's HTLC decides nothing: R's held HTLC has no claim", async () => {
+	it("K3. a COMPLETED record of the hash naming another channel's HTLC decides nothing: R's held HTLC has no claim that spends, only its tracking claim", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await profileChainWorld(s, { generation: 5 });
 			const x = await pay(c.w, 0, { hold: true });
@@ -170,7 +172,13 @@ describe('Routed asset payments: pins of the Step 6a chain arms (#2187 Step 6a, 
 				parent,
 				1
 			).filter((cl) => parent.outs[cl.outputIndex].value === carrierSat(0));
-			expect(claims).to.deep.equal([]);
+			// #2187 Step 6b (5.1): no claim that spends; one tracking claim.
+			expect(claims.filter((cl) => cl.tx || cl.recover)).to.deep.equal([]);
+			expect(
+				claims.map(
+					(cl) => `${String(cl.tx)} ${String(cl.received)} ${String(cl.htlcId)}`
+				)
+			).to.deep.equal(['null true 0']);
 		});
 	});
 
@@ -211,20 +219,31 @@ describe('Routed asset payments: pins of the Step 6a chain arms (#2187 Step 6a, 
 	});
 
 	// D4 (the decision's preimage not checked against the hash).
-	it("K6. a decision whose preimage is not the hash's builds no claim of R's held HTLC; the hash's own preimage builds it", async () => {
+	it("K6. a decision whose preimage is not the hash's builds no claim of R's held HTLC, only its tracking claim; the hash's own preimage builds it", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await profileChainWorld(s, { generation: 5 });
 			const x = await pay(c.w, 0, { hold: true });
 			const parent = c.exit(c.R);
-			const held = (): number =>
-				claimsOfNode(c!.w.receiver.node, c!.w.p.channelId, parent, 1).filter(
+			// #2187 Step 6b (5.1): the claims that spend, and the tracking claims
+			// (no transaction) an undecided HTLC now has.
+			const held = (): string => {
+				const on = claimsOfNode(
+					c!.w.receiver.node,
+					c!.w.p.channelId,
+					parent,
+					1
+				).filter(
 					(cl) =>
 						!cl.assetBalanceOutput &&
 						parent.outs[cl.outputIndex].value === carrierSat(0)
-				).length;
+				);
+				const spends = on.filter((cl) => cl.tx || cl.recover).length;
+				const tracks = on.filter((cl) => cl.tx === null && !cl.recover).length;
+				return `spends ${spends} tracking ${tracks}`;
+			};
 			for (const [preimage, built] of [
-				[Buffer.alloc(32, 7), 0],
-				[x.preimage, 1]
+				[Buffer.alloc(32, 7), 'spends 0 tracking 1'],
+				[x.preimage, 'spends 1 tracking 0']
 			] as const) {
 				const restore = stubDecided(
 					c.w.receiver.node,
