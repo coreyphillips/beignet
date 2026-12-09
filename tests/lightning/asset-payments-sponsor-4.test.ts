@@ -17,6 +17,10 @@
  *   `crash()` with the clock 2 hours on: the start renewal leaves the
  *   selection out, so a direct selection of R's provider is given the
  *   coin.
+ * - D6 (diff review recheck R-1): a kept sponsored selection whose claim
+ *   the peer's timeout took, then `crash()` 2 hours on with the start's
+ *   payout read throwing once: the selection is still pledged (a read that
+ *   throws keeps it), so a direct selection is refused its coin.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -30,6 +34,7 @@ import { carrierSat, outputOfValue } from './helpers/asset-payments-chain';
 import { Transaction } from 'bitcoinjs-lib';
 import { satPerVbyteToSatPerKw } from '../../src/lightning/chain/types';
 import {
+	expiryOf,
 	outpointOf,
 	pay,
 	sponsorWorld,
@@ -64,7 +69,7 @@ async function oneInputEnd(
 	return { at, h };
 }
 
-describe('Routed asset payments: a fee rate change never wedges a claim between its two paths (#2187 Step 6b, section 12 with v1.1 MUST-2, L2, L3, D3)', function () {
+describe('Routed asset payments: a fee rate change never wedges a claim between its two paths (#2187 Step 6b, section 12 with v1.1 MUST-2, L2, L3, D3, D6)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-sponsor-4-');
@@ -149,6 +154,61 @@ describe('Routed asset payments: a fee rate change never wedges a claim between 
 			});
 		} finally {
 			Date.now = realNow;
+		}
+	});
+
+	it("D6 (diff review recheck R-1). a kept selection the peer's timeout beat, crash() 2 hours on with the start's payout read throwing once: still pledged, a direct selection is refused its coin", async () => {
+		const realNow = Date.now;
+		const store = (): Record<string, (...a: unknown[]) => unknown> =>
+			c!.store(c!.R) as unknown as Record<string, (...a: unknown[]) => unknown>;
+		try {
+			await withPaymentsSwitch(async () => {
+				c = await sponsorWorld(s, { generation: 5, coins: { R: [50_000] } });
+				const R = c.R;
+				c.refuseFulfils(R);
+				await pay(c, 0);
+				const E = expiryOf(c, 0);
+				c.host[R].nullWhen = (): boolean => true;
+				const parent = c.exit(c.S);
+				const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+				await c.mine(parent);
+				expect(c.selections(R)).to.have.length(1);
+				await c.advanceTo(E);
+				const h = await c.standIn(parent, at.index);
+				await c.advanceTo(h + 7);
+				// The start renewal's read of the outpoint's payout throws once.
+				const st = store();
+				const read = st.assetOpeningPayout.bind(st);
+				let thrown = 0;
+				st.assetOpeningPayout = (...a: unknown[]): unknown => {
+					if (
+						!thrown &&
+						a[1] === at.txid &&
+						a[2] === undefined &&
+						a[3] === at.index
+					) {
+						thrown++;
+						throw new Error('test: payout read fails once');
+					}
+					return read(...a);
+				};
+				Date.now = (): number => realNow() + 2 * 3600_000;
+				await c.crash(R);
+				delete st.assetOpeningPayout;
+				expect(thrown).to.equal(1);
+				const got = await (c.node(R) as Any).fundingProvider
+					.selectFeeBumpInputs(1_000n, satPerVbyteToSatPerKw(10), {
+						confirmedOnly: true
+					})
+					.then(
+						(x: { inputs: unknown[] }) => 'given ' + x.inputs.length,
+						(e: Error) => 'refused: ' + e.message
+					);
+				expect(got.startsWith('refused'), got).to.equal(true);
+			});
+		} finally {
+			Date.now = realNow;
+			if (c) delete store().assetOpeningPayout;
 		}
 	});
 });
