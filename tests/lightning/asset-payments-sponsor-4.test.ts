@@ -13,6 +13,10 @@
  *   rule. Deviation from the review's text: 2.3's order selects a coin
  *   before the host is asked, so one selection is made; its coin goes when
  *   its pledge expires, as MUST-2's own text says.
+ * - D3 (diff review SHOULD-1): L3, its one-input payout mined, then
+ *   `crash()` with the clock 2 hours on: the start renewal leaves the
+ *   selection out, so a direct selection of R's provider is given the
+ *   coin.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -23,14 +27,44 @@ import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { payInvoice } from './helpers/asset-payments-node';
 import { carrierSat, outputOfValue } from './helpers/asset-payments-chain';
+import { Transaction } from 'bitcoinjs-lib';
+import { satPerVbyteToSatPerKw } from '../../src/lightning/chain/types';
 import {
 	outpointOf,
 	pay,
 	sponsorWorld,
+	type IOutpoint,
 	type ISponsorWorld
 } from './helpers/asset-payments-sponsor';
 
-describe('Routed asset payments: a fee rate change never wedges a claim between its two paths (#2187 Step 6b, section 12 with v1.1 MUST-2, L2, L3)', function () {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+/** L3's world: R's 2,500 sat carrier claimed by the host's kept one-input payout after a selection was made. */
+async function oneInputEnd(
+	c: ISponsorWorld
+): Promise<{ at: IOutpoint; h: number }> {
+	const R = c.R;
+	c.refuseFulfils(R);
+	const inv = c.w.receiver.node.createInvoice({
+		amountMsat: 5000n,
+		description: 'sponsor L3'
+	});
+	payInvoice(c.w, inv, { wireAmountMsat: 2_500_000n });
+	await c.w.settle();
+	const parent = c.exit(c.S);
+	const at = outpointOf(parent, outputOfValue(parent, 2_500));
+	c.host[R].receiptThrowsOnce = true;
+	const h = await c.mine(parent);
+	expect(c.host[R].contexts.map((x) => x.ins)).to.deep.equal([1]);
+	expect(c.spends(R, at)).to.deep.equal([]);
+	c.rate[R] = 20;
+	await c.crash(R);
+	await c.advanceTo(h + 1);
+	return { at, h };
+}
+
+describe('Routed asset payments: a fee rate change never wedges a claim between its two paths (#2187 Step 6b, section 12 with v1.1 MUST-2, L2, L3, D3)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-sponsor-4-');
@@ -69,22 +103,7 @@ describe('Routed asset payments: a fee rate change never wedges a claim between 
 		await withPaymentsSwitch(async () => {
 			c = await sponsorWorld(s, { generation: 5, coins: { R: [50_000] } });
 			const R = c.R;
-			c.refuseFulfils(R);
-			const inv = c.w.receiver.node.createInvoice({
-				amountMsat: 5000n,
-				description: 'sponsor L3'
-			});
-			payInvoice(c.w, inv, { wireAmountMsat: 2_500_000n });
-			await c.w.settle();
-			const parent = c.exit(c.S);
-			const at = outpointOf(parent, outputOfValue(parent, 2_500));
-			c.host[R].receiptThrowsOnce = true;
-			const h = await c.mine(parent);
-			expect(c.host[R].contexts.map((x) => x.ins)).to.deep.equal([1]);
-			expect(c.spends(R, at)).to.deep.equal([]);
-			c.rate[R] = 20;
-			await c.crash(R);
-			await c.advanceTo(h + 1);
+			const { at } = await oneInputEnd(c);
 			const sent = c.spends(R, at);
 			expect(sent).to.have.length.at.least(1);
 			const payout = sent[sent.length - 1];
@@ -95,5 +114,41 @@ describe('Routed asset payments: a fee rate change never wedges a claim between 
 			expect(c.selects[R]).to.have.length(1);
 			await c.mineSpend(R, at);
 		});
+	});
+
+	it('D3 (diff review SHOULD-1). L3, its one-input payout mined, then crash() 2 hours on: the selection is not pledged again, so a direct selection is given the coin', async () => {
+		const realNow = Date.now;
+		try {
+			await withPaymentsSwitch(async () => {
+				c = await sponsorWorld(s, { generation: 5, coins: { R: [50_000] } });
+				const R = c.R;
+				const { at } = await oneInputEnd(c);
+				expect(c.selections(R)).to.have.length(1);
+				const coin = c.selections(R)[0].ins[1];
+				const h = await c.mineSpend(R, at);
+				Date.now = (): number => realNow() + 2 * 3600_000;
+				await c.crash(R);
+				await c.advanceTo(h + 1);
+				const given = await (c.node(R) as Any).fundingProvider
+					.selectFeeBumpInputs(1_000n, satPerVbyteToSatPerKw(10), {
+						confirmedOnly: true
+					})
+					.then(
+						(x: { inputs: { prevTx: Buffer; prevOutputIndex: number }[] }) =>
+							x.inputs.map(
+								(i) =>
+									`${Transaction.fromBuffer(i.prevTx).getId()}:${
+										i.prevOutputIndex
+									}`
+							),
+						(e: Error) => ['refused: ' + e.message]
+					);
+				expect(given).to.deep.equal([
+					`${Buffer.from(coin.hash).reverse().toString('hex')}:${coin.index}`
+				]);
+			});
+		} finally {
+			Date.now = realNow;
+		}
 	});
 });
