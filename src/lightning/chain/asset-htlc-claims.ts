@@ -1048,7 +1048,11 @@ export function assetHtlcClaims(
 				);
 				const draft = new Transaction();
 				draft.addInput(payout.getHash(), ASSET_HTLC_CHANGE_OUTPUT);
-				if (top) draft.addInput(top.getHash(), 0);
+				// #2187 Step 6b2 (diff review NOTE-2): every recorded child's
+				// output 0, so whichever child stands keeps its output pledged
+				// when the top never reached the mempool; the wallet skips the
+				// outputs it does not list.
+				for (const k of kids) draft.addInput(k.getHash(), 0);
 				draft.addOutput(script, 0);
 				try {
 					await wallet.pledgeTransactionInputs(draft.toHex());
