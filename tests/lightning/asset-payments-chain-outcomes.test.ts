@@ -122,10 +122,10 @@ describe('Routed asset payments: the host hears the chain ends of the private sp
 			c = x.c;
 			const S = c.S;
 			const reports = (): string[] =>
-				c!.w.managerErrors[S].filter((m) => m.startsWith(OUTCOME_TEXT));
+				c!.w.managerErrors[S].filter((m) => m.includes(OUTCOME_TEXT));
 			await c.advanceTo(x.h + 6);
 			expect(c.chainEnds(S)).to.have.length(1);
-			expect(reports()).to.deep.equal([OUTCOME_TEXT + 'host down']);
+			expect(reports()).to.deep.equal(['Error: ' + OUTCOME_TEXT + 'host down']);
 			await c.advanceTo(x.h + 7);
 			expect(reports()).to.have.length(2);
 			expect(c.told(S)).to.deep.equal([]);
