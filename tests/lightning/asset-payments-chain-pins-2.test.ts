@@ -22,6 +22,9 @@
  *   signed (the signing throws) is no state above the acknowledged one:
  *   with R's acknowledged commitment mined, S's add in it is not ended
  *   absent at 6 deep.
+ * - D1 (diff review MUST-1): the same add with R's acknowledged commitment
+ *   mined and no exit of S: at the next block S's transport closes it never
+ *   offered, as an exit does, and the payment is FAILED; no key, no T1.
  *
  * Texts are literals.
  */
@@ -332,6 +335,37 @@ describe('Routed asset payments: more pins of the Step 6a chain arms (#2187 Step
 			const h = await c.mine(parent);
 			await c.advanceTo(h + 7);
 			expect(c.exitOf(S)).to.equal(undefined);
+			expect(c.timedOut(S, x.hash, 0n)).to.equal(false);
+			expect(c.logsOf(S, T1)).to.deep.equal([]);
+		});
+	});
+
+	it("D1. S's add in a round S never signed, R's acknowledged commitment mined with no exit of S: at the next block the add is closed and the payment FAILED", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await profileChainWorld(s, { generation: 5 });
+			const S = c.S;
+			const proto = AssetSpliceUpdateBatch.prototype as unknown as Record<
+				string,
+				Hook
+			>;
+			const sign = proto.commitments;
+			proto.commitments = (): never => {
+				throw new Error('test: no signature');
+			};
+			let x: ISent;
+			try {
+				x = await send(c);
+			} finally {
+				proto.commitments = sign;
+			}
+			const parent = c.exit(c.R);
+			const h = await c.mine(parent);
+			await c.advanceTo(h + 1);
+			expect(c.exitOf(S)).to.equal(undefined);
+			expect(
+				c.manager(S).assetPaymentsOfferedEnd(c.w.p.channelId, 0n, x.hash)?.end
+			).to.equal('closed');
+			expect(c.w.sender.node.getPayment(x.hash)?.status).to.equal('FAILED');
 			expect(c.timedOut(S, x.hash, 0n)).to.equal(false);
 			expect(c.logsOf(S, T1)).to.deep.equal([]);
 		});
