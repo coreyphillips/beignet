@@ -53,7 +53,8 @@ import {
 import {
 	ASSET_HTLC_FAIL_BACK_DEPTH,
 	finalHtlcClaim,
-	type IFinalOutputClaim
+	type IFinalOutputClaim,
+	sponsorFinalClaim
 } from './final-output-claims';
 
 type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
@@ -169,31 +170,71 @@ export function assetHtlcChildFee(o: {
 	return fee;
 }
 
-/** The `output-claim` key of an HTLC outpoint's coin selection (#2187 Step 6b, 2.4). */
-export function assetHtlcSelectionKey(txid: string, index: number): string {
+/**
+ * The `output-claim` key of an HTLC outpoint's coin selection (#2187 Step
+ * 6b, 2.4). From generation `g` 1 (#2187 Step 6c3, 2.1) it keeps either
+ * form's selection, a sponsored spend's too, under a key of its own.
+ */
+export function assetHtlcSelectionKey(
+	txid: string,
+	index: number,
+	g?: number
+): string {
 	return sha256(
-		Buffer.from('asset-htlc-fee-input/' + txid + ':' + index)
+		Buffer.from(
+			'asset-htlc-fee-input/' + txid + ':' + index + (g ? '/' + g : '')
+		)
 	).toString('hex');
+}
+
+/**
+ * #2187 Step 6c3 (2.1): the `output-claim` key of an HTLC outpoint's
+ * retirement of generation `k`, raw the retired payout (or its selection
+ * or spend when none was retained). An outpoint's generation is the count
+ * of these from 0; the first record wins.
+ */
+export function assetHtlcRetiredKey(
+	txid: string,
+	index: number,
+	k: number
+): string {
+	return sha256(
+		Buffer.from('asset-htlc-retired/' + txid + ':' + index + '/' + k)
+	).toString('hex');
+}
+
+/** The generation of `txid:index` among `keys` (#2187 Step 6c3, 2.1). */
+function generationIn(
+	keys: ReadonlySet<string>,
+	txid: string,
+	index: number
+): number {
+	let g = 0;
+	while (keys.has(assetHtlcRetiredKey(txid, index, g))) g++;
+	return g;
 }
 
 /**
  * #2187 Step 6b (2.7 with v1.1 MUST-1): the coin selections among a
  * channel's `output-claim` records, each keyed by its own HTLC input's
  * outpoint, raw: the node renews them at start, before any claim pass.
+ * #2187 Step 6c3 (2.4 with v1.1 MUST-1): the current generation's, and
+ * the next one's whose retirement record is not yet written; a retired
+ * one is never pledged again.
  */
 export function assetHtlcSelections(
 	records: readonly { template: string; raw: string }[]
 ): string[] {
+	const keys = new Set(records.map((r): string => r.template));
 	return records
 		.filter((r): boolean => {
 			const input = Transaction.fromHex(r.raw).ins[0];
+			if (!input) return false;
+			const txid = Buffer.from(input.hash).reverse().toString('hex'),
+				g = generationIn(keys, txid, input.index);
 			return (
-				!!input &&
-				r.template ===
-					assetHtlcSelectionKey(
-						Buffer.from(input.hash).reverse().toString('hex'),
-						input.index
-					)
+				r.template === assetHtlcSelectionKey(txid, input.index, g) ||
+				r.template === assetHtlcSelectionKey(txid, input.index, g + 1)
 			);
 		})
 		.map((r): string => r.raw);
@@ -220,15 +261,19 @@ export function assetSponsorCoinSatoshis(rate: number): number {
 /**
  * #2187 Step 6c1 (1.4 with v1.1 Q2 (b) and NIT-6): the coins a claim of
  * the profile may still take, the spend with a deadline and its child
- * coin, one less once its own coin is kept. The node's own payment's
- * timeout and the delayed claim lose nothing to time, and a carrier that
- * pays its own fee takes none.
+ * coin, one less once its own coin is kept, and two less once its first
+ * raise is recorded too (#2187 Step 6c3, 1.5: a later raise takes no kept
+ * coin), never below 0. The node's own payment's timeout and the delayed
+ * claim lose nothing to time, and a carrier that pays its own fee takes
+ * none.
  */
 export function assetSponsorNeed(o: {
 	kind: string;
 	kept: boolean;
 	forwarded: boolean;
 	carrierPays: boolean;
+	/** Its first raise's child is recorded (#2187 Step 6c3, 1.5). */
+	raised?: boolean;
 }): number {
 	if (o.carrierPays) return 0;
 	const need =
@@ -242,7 +287,7 @@ export function assetSponsorNeed(o: {
 					o.forwarded)
 			? 2
 			: 0;
-	return need > 0 && o.kept ? need - 1 : need;
+	return need > 0 && o.kept ? Math.max(0, need - (o.raised ? 2 : 1)) : need;
 }
 
 /** An HTLC of a channel's ledger, as the sponsor count reads it (#2187 Step 6c1, 1.3). */
@@ -292,10 +337,13 @@ export function assetHtlcEndedKey(txid: string, index: number): string {
  * retained payout's coins and change, every recorded child's output 0 and
  * inputs, and a sponsored second-level spend's coins and change. A group
  * with an ended record, or whose payout pays its own fee, holds nothing.
+ * #2187 Step 6c3 (2.4 with v1.1 MUST-1): only the current generation's
+ * group and the next one's pending its retirement record; a retired
+ * group's coins are freed. `payoutOf` reads generation `g`'s slot.
  */
 export function assetHtlcHeldOutpoints(
 	records: readonly { template: string; raw: string }[],
-	payoutOf: (txid: string, index: number) => Buffer | undefined
+	payoutOf: (txid: string, index: number, g: number) => Buffer | undefined
 ): Set<string> {
 	const held = new Set<string>();
 	const byKey = new Map<string, Transaction>();
@@ -308,27 +356,42 @@ export function assetHtlcHeldOutpoints(
 	};
 	const ended = (txid: string, index: number): boolean =>
 		byKey.has(assetHtlcEndedKey(txid, index));
+	const keys = new Set(byKey.keys());
+	const children = (txid: string): void => {
+		for (let n = 0; ; n++) {
+			const child = byKey.get(assetHtlcChildKey(txid, n));
+			if (!child) break;
+			held.add(child.getId() + ':0');
+			inputs(child, 0);
+		}
+	};
 	for (const [key, tx] of byKey) {
 		const input = tx.ins[0];
 		// A coin's previous transaction is keyed by its own txid.
 		if (!input || !tx.outs.length || key === tx.getId()) continue;
 		const txid = idOf(input);
 		if (ended(txid, input.index)) continue;
-		if (key === assetHtlcSelectionKey(txid, input.index)) {
-			const raw = payoutOf(txid, input.index);
+		const g = generationIn(keys, txid, input.index);
+		const at = [g, g + 1].find(
+			(k): boolean =>
+				k > 0 && key === assetHtlcSelectionKey(txid, input.index, k)
+		);
+		if (at === undefined && g > 0) continue;
+		if (at !== undefined || key === assetHtlcSelectionKey(txid, input.index)) {
+			const raw = payoutOf(txid, input.index, at ?? 0);
 			const payout = raw && Transaction.fromBuffer(raw);
 			// The host's one-input payout pays its own fee (6b's MUST-2 end).
 			if (payout && payout.ins.length === 1) continue;
 			inputs(tx, 1);
-			if (!payout) continue;
+			if (!payout) {
+				// A generation's sponsored spend before its slot is written.
+				if (at !== undefined && tx.outs.length > 1)
+					held.add(tx.getId() + ':' + (tx.outs.length - 1));
+				continue;
+			}
 			inputs(payout, 1);
 			held.add(payout.getId() + ':' + ASSET_HTLC_CHANGE_OUTPUT);
-			for (let n = 0; ; n++) {
-				const child = byKey.get(assetHtlcChildKey(payout.getId(), n));
-				if (!child) break;
-				held.add(child.getId() + ':0');
-				inputs(child, 0);
-			}
+			children(payout.getId());
 			continue;
 		}
 		// A sponsored zero-fee second-level spend, keyed by its template.
@@ -341,12 +404,7 @@ export function assetHtlcHeldOutpoints(
 		inputs(tx, 1);
 		if (tx.outs.length > 1) held.add(tx.getId() + ':' + (tx.outs.length - 1));
 		// #2187 Step 6c2 (4.5): its raises' children, as a payout's.
-		for (let n = 0; ; n++) {
-			const child = byKey.get(assetHtlcChildKey(tx.getId(), n));
-			if (!child) break;
-			held.add(child.getId() + ':0');
-			inputs(child, 0);
-		}
+		children(tx.getId());
 	}
 	return held;
 }
@@ -402,6 +460,12 @@ export interface IProfileClaims {
 	sent?: Map<string, number>;
 	/** The watcher's tip, for `sent` (#2187 Step 6b2, v1.1 NIT-1). */
 	tip?(): number | undefined;
+	/**
+	 * The tip at which this process first read a claim's coin gone, keyed
+	 * `<channel>:<txid>:<index>` (#2187 Step 6c3, 2.2 with v1.1 SHOULD-2):
+	 * the claim is retired only at a later tip that reads it gone again.
+	 */
+	gone?: Map<string, number>;
 	/**
 	 * Whether the start's first block renewal has run (#2187 Step 6c1, diff
 	 * review R2-a): before it, an ended claim leaves the release to it.
@@ -784,6 +848,46 @@ export function assetHtlcClaims(
 			purpose: Purpose
 		): IFinalOutputClaim => {
 			const template = plain.tx && detached(plain.tx);
+			// #2187 Step 6c3 (2.1, 2.4 with v1.1 NIT-3): the outpoint's
+			// generation, read only with the switch on; a read that throws
+			// reads the last one found.
+			const generation = (): number => {
+				let g = 0;
+				if (payments)
+					try {
+						while (
+							storage.finalSponsoredClaim(
+								id,
+								assetHtlcRetiredKey(source.getId(), plain.outputIndex, g)
+							)
+						)
+							g++;
+					} catch {
+						// The last generation found.
+					}
+				return g;
+			};
+			const payoutAt = (g: number): Buffer | null =>
+				g
+					? storage.assetOpeningPayout(
+							id,
+							source.getId(),
+							undefined,
+							plain.outputIndex,
+							undefined,
+							g
+					  )
+					: storage.assetOpeningPayout(
+							id,
+							source.getId(),
+							undefined,
+							plain.outputIndex
+					  );
+			/** Generation g's kept selection, or sponsored spend's, key. */
+			const keptKey = (g: number): string =>
+				g || !plain.sponsor
+					? assetHtlcSelectionKey(source.getId(), plain.outputIndex, g)
+					: template!.getId();
 			const wrapped: IFinalOutputClaim = {
 				...plain,
 				confirmedOnly: true,
@@ -797,7 +901,8 @@ export function assetHtlcClaims(
 					provider,
 					id,
 					source.getId(),
-					plain.outputIndex
+					plain.outputIndex,
+					payments ? generation : undefined
 				);
 			// #2187 Step 6c1 (1.4, 2.1): every claim of the profile counts the
 			// coins it may still take and marks the end of its output.
@@ -815,17 +920,28 @@ export function assetHtlcClaims(
 							return 0;
 						// A read that throws counts the coin as not kept: too many
 						// coins kept, never too few.
+						const g = generation();
 						let kept = false;
 						try {
-							kept = !!storage.finalSponsoredClaim(
-								id,
-								plain.sponsor
-									? template.getId()
-									: assetHtlcSelectionKey(source.getId(), plain.outputIndex)
-							);
+							kept = !!storage.finalSponsoredClaim(id, keptKey(g));
 						} catch {
 							kept = false;
 						}
+						// #2187 Step 6c3 (1.5): two less once its first raise's
+						// child is recorded; a read that throws reads not raised.
+						let raised = false;
+						if (kept)
+							try {
+								const raw = payoutAt(g);
+								raised =
+									!!raw &&
+									!!storage.finalSponsoredClaim(
+										id,
+										assetHtlcChildKey(Transaction.fromBuffer(raw).getId(), 0)
+									);
+							} catch {
+								raised = false;
+							}
 						let forwarded = false;
 						if (
 							purpose === 'htlc_timeout' ||
@@ -839,6 +955,7 @@ export function assetHtlcClaims(
 						return assetSponsorNeed({
 							kind: purpose,
 							kept,
+							raised,
 							forwarded,
 							carrierPays:
 								!plain.sponsor &&
@@ -888,16 +1005,16 @@ export function assetHtlcClaims(
 			const sponsored = plain.sponsor;
 			if (sponsored) {
 				wrapped.tx = detached(template);
-				wrapped.sponsor = true;
+				// #2187 Step 6c3 (2.4 with v1.1 SHOULD-3): from generation 1 the
+				// watcher selects nothing for it, so a retired spend's coins are
+				// not pledged again; recover takes its generation's spend.
+				wrapped.sponsor = !(payments && generation());
 			}
 			// #2187 Step 6b (2.2): with the profile's rules a claim the carrier
 			// cannot pay takes the wallet coin path, and a kept selection keeps it.
 			const fees = !!payments && !!aux && !sponsored;
 			const outpoint = source.getId() + ':' + plain.outputIndex;
-			const selectionKey = assetHtlcSelectionKey(
-				source.getId(),
-				plain.outputIndex
-			);
+			const busy = id + ':' + outpoint;
 			const wait = (reason: string): Error =>
 				Error(
 					ASSET_HTLC_CLAIM_TEXTS.waits +
@@ -910,6 +1027,13 @@ export function assetHtlcClaims(
 				);
 			const reason = (e: unknown): string =>
 				e instanceof Error ? e.message : String(e);
+			// #2187 Step 6c3 (2.2): T5 for a kept selection's coin read gone.
+			const gone = (): Error =>
+				Object.assign(wait(ASSET_HTLC_CLAIM_TEXTS.coinGone), {
+					coinGone: true
+				});
+			const isGone = (e: unknown): boolean =>
+				(e as { coinGone?: boolean } | null)?.coinGone === true;
 			// v1.1 SHOULD-3: a renewal that throws is reported, never a stop.
 			const renew = async (tx: Transaction): Promise<void> => {
 				try {
@@ -928,7 +1052,8 @@ export function assetHtlcClaims(
 			const withCoins = async (
 				kept: Transaction | undefined,
 				secret: Buffer,
-				leaf: Parameters<typeof assetHtlcSweepSigner>[3]
+				leaf: Parameters<typeof assetHtlcSweepSigner>[3],
+				gen: number
 			): Promise<{
 				bitcoin: ReturnType<typeof assetHtlcSweepSigner>;
 				transaction: Transaction;
@@ -952,7 +1077,12 @@ export function assetHtlcClaims(
 						chosen = await wallet.selectFeeBumpInputs(
 							BigInt(Math.ceil(template!.virtualSize() * rate)),
 							satPerVbyteToSatPerKw(rate),
-							{ confirmedOnly: true, excludeTxids: [source.getId()] }
+							// #2187 Step 6c3 (1.3): the smallest kept coin that pays alone.
+							{
+								confirmedOnly: true,
+								excludeTxids: [source.getId()],
+								sponsorCoins: 'first'
+							}
 						);
 					} catch (e) {
 						throw wait(reason(e));
@@ -974,7 +1104,7 @@ export function assetHtlcClaims(
 					}
 					const raw = storage.finalSponsoredClaim(
 						id,
-						selectionKey,
+						assetHtlcSelectionKey(source.getId(), plain.outputIndex, gen),
 						funded.toHex()
 					)!;
 					selection = Transaction.fromBuffer(raw);
@@ -1004,15 +1134,18 @@ export function assetHtlcClaims(
 										sequence: input.sequence
 									};
 								}
-							)
+							),
+							// #2187 Step 6c3 (2.2): by name, so a coin another spend
+							// took reads gone and a held one restores (1.4).
+							{ spentBy: [selection.getId()] }
 						);
 					} catch {
-						// v1.1 SHOULD-2: the coin left the wallet; no new one is chosen.
-						throw wait(ASSET_HTLC_CLAIM_TEXTS.coinGone);
+						// 6b's v1.1 SHOULD-2: the coin left the wallet. A new one is
+						// chosen only by a retirement (#2187 Step 6c3, 2.3).
+						throw gone();
 					}
 				const coins = signers;
-				if (coins.length !== selection.ins.length - 1)
-					throw wait(ASSET_HTLC_CLAIM_TEXTS.coinGone);
+				if (coins.length !== selection.ins.length - 1) throw gone();
 				const carrier = source.outs[plain.outputIndex];
 				const fee: IAssetHtlcFee = {
 					inputs: selection.ins
@@ -1076,27 +1209,107 @@ export function assetHtlcClaims(
 							id,
 							source.getId(),
 							plain.outputIndex,
-							payout
+							payout,
+							gen
 						);
 					}
 				};
 			};
-			wrapped.recover = async (feeTx) => {
-				const retained = storage.assetOpeningPayout(
-					id,
-					source.getId(),
-					undefined,
-					plain.outputIndex
-				);
-				if (retained) {
-					const kept = Transaction.fromBuffer(retained);
-					// 2.3 step 1: a sponsored payout's coins are pledged again.
-					if (fees && kept.ins.length > 1) await renew(kept);
-					return kept;
+			// #2187 Step 6c3 (2.2 with v1.1 SHOULD-1): whether the coins of `tx`
+			// whose previous transactions are on record are still the
+			// wallet's, restored by name in one call. A coin with no record, a
+			// wallet that cannot restore and a read that throws say nothing.
+			const alive = async (tx: Transaction): Promise<boolean> => {
+				const wallet = payments?.wallet;
+				const specs: {
+					prevTx: Buffer;
+					prevOutputIndex: number;
+					sequence: number;
+				}[] = [];
+				try {
+					for (const input of tx.ins.slice(1)) {
+						const prevTx = storage.finalSponsoredClaim(
+							id,
+							Buffer.from(input.hash).reverse().toString('hex')
+						);
+						if (prevTx)
+							specs.push({
+								prevTx,
+								prevOutputIndex: input.index,
+								sequence: input.sequence
+							});
+					}
+				} catch {
+					return true;
 				}
+				if (!specs.length || !wallet?.restoreFeeBumpInputs) return true;
+				try {
+					await wallet.restoreFeeBumpInputs(specs, { spentBy: [tx.getId()] });
+					return true;
+				} catch {
+					return false;
+				}
+			};
+			// v1.1 SHOULD-2: gone only when a later tip reads it gone again; the
+			// first reading marks it, after the read.
+			const goneAgain = (): boolean => {
+				let tip: number | undefined;
+				try {
+					tip = payments?.tip?.();
+				} catch {
+					tip = undefined;
+				}
+				const marks = payments?.gone;
+				if (!marks || tip === undefined) return false;
+				const first = marks.get(busy);
+				if (first === undefined) {
+					marks.set(busy, tip);
+					return false;
+				}
+				return tip > first;
+			};
+			// 2.3 step 2: the host's slot; a throw keeps the old payout.
+			const retireHost = async (): Promise<void> => {
+				try {
+					await provider.retireHtlcPayout!(
+						id,
+						source.getId(),
+						plain.outputIndex
+					);
+				} catch (e) {
+					throw wait(reason(e));
+				}
+			};
+			// 2.3 step 4: the engine's record, after the new coins; the first
+			// record wins, and the next generation reads its coins anew.
+			const retireRecord = (g: number, dead: Transaction): void => {
+				try {
+					storage.finalSponsoredClaim(
+						id,
+						assetHtlcRetiredKey(source.getId(), plain.outputIndex, g),
+						dead.toHex()
+					);
+				} catch (e) {
+					throw wait(reason(e));
+				}
+				payments?.gone?.delete(busy);
+			};
+			/**
+			 * One claim of generation `gen`, the base's at 0. With `dead`
+			 * (#2187 Step 6c3, 2.3 with v1.1 MUST-1), generation gen - 1 is
+			 * retired first, `dead` its raw, in order: the host's slot, the new
+			 * coins (an interrupted retirement's stored ones as they are), the
+			 * engine's record, then the claim. A step that throws is redone at
+			 * the next pass.
+			 */
+			const claimAt = async (
+				gen: number,
+				feeTx: Transaction | undefined,
+				dead?: Transaction
+			): Promise<Transaction | null> => {
 				const draft = detached(template);
-				if (sponsored) checkSponsoredHtlc(template, feeTx);
-				else draft.setWitness(0, []);
+				if (!sponsored) draft.setWitness(0, []);
+				else if (!gen) checkSponsoredHtlc(template, feeTx);
 				const childSpend = purpose.startsWith('second_level_');
 				const secret = revoked
 					? tweakTaprootKeyPathPrivkey(
@@ -1132,22 +1345,69 @@ export function assetHtlcClaims(
 					);
 				// #2187 Step 6b (2.2, 2.3 step 2): the coin path, one call at a time.
 				let sponsoring: Awaited<ReturnType<typeof withCoins>> | undefined;
-				const busy = id + ':' + outpoint;
+				let spendTx = feeTx,
+					holding = false;
 				if (fees) {
-					const raw = storage.finalSponsoredClaim(id, selectionKey);
+					const raw = storage.finalSponsoredClaim(id, keptKey(gen));
 					const kept = raw ? Transaction.fromBuffer(raw) : undefined;
 					if (
 						kept ||
+						dead ||
 						template.outs[0].value === source.outs[plain.outputIndex].value
 					) {
 						if (payments!.running?.has(busy)) return null;
 						payments!.running?.add(busy);
 						try {
-							sponsoring = await withCoins(kept, secret, leaf);
+							if (dead) await retireHost();
+							// v1.1 MUST-1: an interrupted retirement's coins as they are.
+							if (dead && kept) retireRecord(gen - 1, dead);
+							sponsoring = await withCoins(kept, secret, leaf, gen);
+							if (dead && !kept) retireRecord(gen - 1, dead);
+							if (kept) payments!.gone?.delete(busy);
 						} catch (e) {
 							payments!.running?.delete(busy);
+							// #2187 Step 6c3 (2.2, 2.3 with v1.1 SHOULD-2): a kept
+							// selection whose coin reads gone at two tips is retired.
+							if (
+								isGone(e) &&
+								kept &&
+								goneAgain() &&
+								!dead &&
+								provider.retireHtlcPayout
+							)
+								return claimAt(gen + 1, feeTx, kept);
 							throw e;
 						}
+					}
+				} else if (sponsored && gen) {
+					// #2187 Step 6c3 (2.3, 2.4): a generation's spend, under its key.
+					if (payments!.running?.has(busy)) return null;
+					payments!.running?.add(busy);
+					holding = true;
+					try {
+						if (dead) await retireHost();
+						const had = storage.finalSponsoredClaim(id, keptKey(gen));
+						if (dead && had) retireRecord(gen - 1, dead);
+						if (had) spendTx = Transaction.fromBuffer(had);
+						else
+							try {
+								spendTx = await sponsorFinalClaim(
+									runtime,
+									payments!.wallet ?? null,
+									Buffer.from(id, 'hex'),
+									template,
+									rate,
+									true,
+									keptKey(gen)
+								);
+							} catch (e) {
+								throw wait(reason(e));
+							}
+						if (dead && !had) retireRecord(gen - 1, dead);
+						checkSponsoredHtlc(template, spendTx);
+					} catch (e) {
+						payments!.running?.delete(busy);
+						throw e;
 					}
 				}
 				const context = {
@@ -1197,7 +1457,7 @@ export function assetHtlcClaims(
 					childSignatureIndex: i,
 					secondLevelTemplate: detached(h.secondLevelTx),
 					transaction:
-						sponsoring?.transaction ?? detached(sponsored ? feeTx! : draft),
+						sponsoring?.transaction ?? detached(sponsored ? spendTx! : draft),
 					...(sponsoring && { feeInputs: sponsoring.feeInputs })
 				};
 				let active = true;
@@ -1224,7 +1484,7 @@ export function assetHtlcClaims(
 					});
 				} finally {
 					active = false;
-					if (sponsoring) payments!.running?.delete(busy);
+					if (sponsoring || holding) payments!.running?.delete(busy);
 				}
 				if (!payout) return null;
 				if (sponsoring) {
@@ -1242,7 +1502,7 @@ export function assetHtlcClaims(
 				}
 				if (
 					sponsored
-						? !feeTx!.toBuffer().equals(payout.toBuffer())
+						? !spendTx!.toBuffer().equals(payout.toBuffer())
 						: !bitcoin.accepts(payout)
 				)
 					throw Error('Wallet returned an unauthorized asset HTLC transaction');
@@ -1255,13 +1515,23 @@ export function assetHtlcClaims(
 						plain.outputIndex,
 						payout
 					);
+				// v1.1 SHOULD-4: a generation's spend with no receipt, as at 0.
 				const spendKept = Transaction.fromBuffer(
-					storage.assetOpeningPayout(
-						id,
-						source.getId(),
-						payout.toBuffer(),
-						plain.outputIndex
-					)!
+					(gen
+						? storage.assetOpeningPayout(
+								id,
+								source.getId(),
+								payout.toBuffer(),
+								plain.outputIndex,
+								undefined,
+								gen
+						  )
+						: storage.assetOpeningPayout(
+								id,
+								source.getId(),
+								payout.toBuffer(),
+								plain.outputIndex
+						  ))!
 				);
 				// #2187 Step 6c2 (4.3 with v1.1 NIT-4): its first raise counts
 				// from here; a read that throws leaves the due height to count.
@@ -1274,6 +1544,34 @@ export function assetHtlcClaims(
 						// The due height counts.
 					}
 				return spendKept;
+			};
+			wrapped.recover = async (feeTx): Promise<Transaction | null> => {
+				const g = generation();
+				const retained = payoutAt(g);
+				if (!retained) return claimAt(g, feeTx);
+				const kept = Transaction.fromBuffer(retained);
+				if (!(fees || (sponsored && !!payments)) || kept.ins.length < 2)
+					return kept;
+				// 2.3 step 1: a sponsored payout's coins are pledged again, and a
+				// sponsored spend's (#2187 Step 6c3, 2.2).
+				await renew(kept);
+				// #2187 Step 6c3 (2.2, 2.3 with v1.1 SHOULD-2): a payout whose coin
+				// reads gone at two tips is retired, and sent until then, and
+				// whenever the retirement waits.
+				if (await alive(kept)) {
+					payments!.gone?.delete(busy);
+					return kept;
+				}
+				if (!goneAgain() || !provider.retireHtlcPayout) {
+					payments!.report?.(wait(ASSET_HTLC_CLAIM_TEXTS.coinGone));
+					return kept;
+				}
+				try {
+					return (await claimAt(g + 1, undefined, kept)) ?? kept;
+				} catch (e) {
+					payments!.report?.(e instanceof Error ? e : Error(String(e)));
+					return kept;
+				}
 			};
 			/**
 			 * #2187 Step 6b2 (2.4 and 2.5 with v1.1 MUST-1 to MUST-3): one raise
@@ -1473,12 +1771,44 @@ export function assetHtlcClaims(
 				const dust = (value: number): boolean =>
 					value <= 0 || isDustOutput(script, BigInt(value));
 				let built = make(coins);
+				// #2187 Step 6c3 (1.4): before a new coin, the older children's
+				// coins, each restored by name as the top's are; a coin another
+				// spend took does not restore.
+				if (dust(built.value)) {
+					const taken = new Set(
+						coins.map(
+							(c): string =>
+								Transaction.fromBuffer(c.prevTx).getId() +
+								':' +
+								c.prevOutputIndex
+						)
+					);
+					for (const k of kids.slice(0, -1))
+						for (const input of k.ins.slice(1)) {
+							const coinAt =
+								Buffer.from(input.hash).reverse().toString('hex') +
+								':' +
+								input.index;
+							if (taken.has(coinAt)) continue;
+							const again = await restore(input, true);
+							if (!again) continue;
+							coins.push(again);
+							taken.add(coinAt);
+						}
+					built = make(coins);
+				}
 				if (dust(built.value)) {
 					try {
 						const chosen = await wallet.selectFeeBumpInputs(
 							BigInt(Math.max(1, -built.value)),
 							satPerVbyteToSatPerKw(target),
-							{ confirmedOnly: true, excludeTxids: [txid] }
+							// 1.4: the first raise takes kept coins first, a later
+							// one free coins only, never another HTLC's.
+							{
+								confirmedOnly: true,
+								excludeTxids: [txid],
+								sponsorCoins: kids.length ? 'never' : 'first'
+							}
 						);
 						coins.push(...chosen.inputs);
 					} catch (e) {
@@ -1515,12 +1845,8 @@ export function assetHtlcClaims(
 			// folded into its fee has nothing to raise.
 			if (fees || (sponsored && !!payments))
 				wrapped.raise = async (spend, at): Promise<Transaction | null> => {
-					const retained = storage.assetOpeningPayout(
-						id,
-						source.getId(),
-						undefined,
-						plain.outputIndex
-					);
+					// #2187 Step 6c3 (2.4): the current generation's payout.
+					const retained = payoutAt(generation());
 					if (!retained) return null;
 					const payout = Transaction.fromBuffer(retained);
 					if (
