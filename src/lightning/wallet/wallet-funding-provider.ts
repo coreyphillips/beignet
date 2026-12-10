@@ -1697,8 +1697,13 @@ export class WalletFundingProvider implements IFundingProvider {
 				if (!match) {
 					// #2187 Step 6c1 (3.5 with v1.1 SHOULD-3 (b)).
 					const named = `${wantedTxid}:${wanted.vout}`;
-					if (this.sponsorKept.has(named) || this.sponsorHeld.has(named))
+					if (this.sponsorKept.has(named))
 						throw this.sponsorReserved(`${purpose} names ${named}`);
+					// Diff review NOTE-3: a held coin is named as held.
+					if (this.sponsorHeld.has(named))
+						throw new Error(
+							`SPONSOR_COINS_RESERVED: the wallet holds ${named} for an asset HTLC claim on the chain; ${purpose} names it`
+						);
 					throw new Error(
 						`requested funding utxo not spendable: ${wantedTxid}:${wanted.vout}`
 					);

@@ -15,6 +15,8 @@
  *   two coins kept: T1 with need and free, then the wallet's own text
  *   (diff review NOTE-2, also for a send that fails for another reason);
  *   beyond the kept coins too, the wallet's own text alone.
+ * - W15 (diff review NOTE-3): a directed splice-in naming a held coin with
+ *   nothing kept: T1 names the coin as held.
  * - W14 (diff review MUST-1): a coin a transaction still owes, adopted by
  *   a new provider at a restart, is not kept for a fee bump queued before
  *   the first block renewal (refused, as without a rule); after that
@@ -110,7 +112,7 @@ async function took(p: Any, sel: Promise<Any>): Promise<string[]> {
 const T1 = (n: number): string =>
 	`SPONSOR_COINS_RESERVED: the wallet keeps ${n} confirmed coin(s) of at least 3330 sat for asset HTLC claims on the chain; `;
 
-describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W14)', function () {
+describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W15)', function () {
 	this.timeout(60000);
 
 	it('W9. four reads in a row keep the same two coins, with no freeze or unfreeze write after the first', async () => {
@@ -275,6 +277,29 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 				})
 			)
 		).to.deep.equal([key(x.coins[60_000])]);
+	});
+
+	it('W15 (diff review NOTE-3). a directed splice-in naming a held coin, nothing kept: T1 names the coin as held', async () => {
+		const x = world('w15', [20_000, 30_000]);
+		const X = x.coins[20_000];
+		give(x.p, () => ({
+			held: new Set([key(X)]),
+			spends: 0,
+			coinSatoshis: 3_330n
+		}));
+		await x.p.prunePledges();
+		expect(
+			await took(
+				x.p,
+				x.p.selectSpliceInputs(1_000n, 2_500, {
+					utxos: [{ txid: X.getId(), vout: 0 }]
+				})
+			)
+		).to.deep.equal([
+			'refused: SPONSOR_COINS_RESERVED: the wallet holds ' +
+				key(X) +
+				' for an asset HTLC claim on the chain; splice-in names it'
+		]);
 	});
 
 	it("W12. a funding build of the free balance plus one sat with two coins kept: T1; beyond the kept coins, the wallet's text", async () => {
