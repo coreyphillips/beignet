@@ -15,16 +15,17 @@
  * - C5: R's penalty of S's second-level output (6b's K5 world) stalled from
  *   h2: a child at h2 + 6, at D - 20, then every 2 from D - 18 (D = h2 plus
  *   the world's delay).
- * - R1: R's coins 50,000 and 25,000; R's rate 40 at h + 6: package 40;
- *   back to 10: 60 at h + 12, 90 at h + 18, 100 at h + 24 (the cap); at
- *   h + 30 no child, T6 + T7 and the top sent again; the rate at 150:
- *   150 at h + 36 with the
- *   50,000 sat coin as input 1: since #2187 Step 6c3 (1.2) the claim
- *   takes the 25,000 coin, the smallest kept that pays alone, and the
- *   50,000 coin is left (was the 25,000, the claim taking the 50,000).
- *   (Not section 9's 20,000: the wallet's selection prices its own input
- *   and a change output at the target rate, and refuses 20,000 at 150
- *   sat/vB, needing 20,494.)
+ * - R1: R's coins 60,000 and 50,000 (50,000 and 25,000 until #2187 Step
+ *   6c3); R's rate 40 at h + 6: package 40; back to 10: 60 at h + 12, 90
+ *   at h + 18, 100 at h + 24 (the cap); at h + 30 no child, T6 + T7 and
+ *   the top sent again; the rate at 150: 150 at h + 36 with the 60,000 sat
+ *   coin as input 1. Since #2187 Step 6c3 (1.2) the claim takes the
+ *   smaller kept coin that pays alone, the 50,000, and leaves the 60,000:
+ *   with 50,000 and 25,000 it took the 25,000, so from 90 sat/vB the
+ *   children took the 50,000 coin and the top at the cap had two inputs,
+ *   which is never sent again. (Not section 9's 20,000: the wallet's
+ *   selection prices its own input and a change output at the target
+ *   rate, and refuses 20,000 at 150 sat/vB, needing 20,494.)
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -283,18 +284,22 @@ describe('Routed asset payments: the raise by kind and its rate (#2187 Step 6b2,
 		});
 	});
 
-	it('R1. the rate: 40 at h + 6 at a rate of 40; 60, 90, 100 at a rate of 10; at h + 30 the cap (T7); 150 at h + 36 at a rate of 150 with the 50,000 sat coin as input 1', async () => {
+	it('R1. the rate: 40 at h + 6 at a rate of 40; 60, 90, 100 at a rate of 10; at h + 30 the cap (T7); 150 at h + 36 at a rate of 150 with the 60,000 sat coin as input 1', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
-				coins: { R: [50_000, 25_000] }
+				coins: { R: [60_000, 50_000] }
 			});
 			const R = c.R;
+			const fifty = c.wallet[R].coins().find((u) => u.value === 50_000)!;
 			const { claim, h } = await stalledClaim(c);
-			// #2187 Step 6c3 (1.2): the claim takes the smallest kept coin that
-			// pays alone, 25,000, and leaves the 50,000 coin.
-			const coin = c.wallet[R].coins().find((u) => u.value === 50_000)!;
-			expect(coin, 'the 50,000 sat coin left to R').to.not.equal(undefined);
+			// #2187 Step 6c3 (1.2): the claim takes the smaller kept coin that
+			// pays alone, the 50,000, and leaves the 60,000 coin.
+			expect(pointOf(claim.ins[1])).to.equal(
+				`${fifty.tx_hash}:${fifty.tx_pos}`
+			);
+			const coin = c.wallet[R].coins().find((u) => u.value === 60_000)!;
+			expect(coin, 'the 60,000 sat coin left to R').to.not.equal(undefined);
 			const Fc = claimFee(c, R, claim);
 			const rateAt = (n: number): number => {
 				const k = children(c!, R, claim)[n];
