@@ -21,6 +21,9 @@
  *   counts 2 before, the watcher 4 after.
  * - M4b (diff review MUST-4): as M4 with the forward read throwing for
  *   HTLC 1: it counts as a forward's in, 4.
+ * - M4c (recheck R-c): M4 through the node's own `forwardIn`, its
+ *   `linkedForward` naming a forward for HTLC 1 whose out key no offered
+ *   end reads (so nothing decides it): 4 by the ledger, 4 by the watcher.
  * - N10b (recheck R-a): a new provider's first block renewal finds an
  *   empty listing, so adopted pledges stay unkeepable; the owed swap
  *   funding is renewed behind each renewal until one has found a listing,
@@ -180,6 +183,28 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 			node.retryPendingFundingBroadcasts();
 			node.retryPendingFundingBroadcasts();
 			expect(order).to.deep.equal(['renew', 'swap', 'renew']);
+		});
+	});
+
+	it("M4c (recheck R-c). M4 through the node's own forwardIn: the undecided HTLC 1 linked to a forward whose out decides nothing, 4 by the ledger and 4 by the watcher", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
+			const R = c.R;
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			await pay(c, 1, true);
+			const node = c.node(R) as Any;
+			const linked = node.linkedForward.bind(node);
+			// An out key no offered end reads: the link decides nothing.
+			node.linkedForward = (ch: Buffer, id: bigint): unknown =>
+				id === 1n
+					? { outKey: 'not-an-out', forward: { inChannelId: ch, inHtlcId: id } }
+					: linked(ch, id);
+			expect(status(c, R).needed, 'the ledger').to.equal(4);
+			c.failSelects[R] = 1;
+			const parent = c.exit(c.S);
+			await c.mine(parent);
+			expect(status(c, R).needed, 'the watcher').to.equal(4);
 		});
 	});
 
