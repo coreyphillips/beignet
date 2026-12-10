@@ -837,6 +837,12 @@ export interface IAssetConversionDeps {
 	hasDepth: (id: string) => boolean;
 	/** A plain splice is quiescent or an asset splice is negotiating. */
 	busy: (id: string) => boolean;
+	/**
+	 * #2187 Step 6c2 (3.1): why the channel's asset payments hold a
+	 * conversion now (an asset update round in flight or standing, or a
+	 * settle or fail owed upstream for a forward over it), or undefined.
+	 */
+	paymentsHold?: (id: string) => string | undefined;
 	/** Resolves once the final and asset update queues ran what they held. */
 	settled: (id: string) => Promise<void>;
 	height: () => number;
@@ -6456,6 +6462,9 @@ export class AssetConversionTransport {
 			throw new Error('Asset conversion requires a confirmed live funding');
 		if (this.deps.busy(id))
 			throw new Error('Asset conversion requires no pending splice');
+		// #2187 Step 6c2 (3.1): after the store's texts, at every call.
+		const hold = this.deps.paymentsHold?.(id);
+		if (hold) throw new Error(hold);
 		return parent;
 	}
 

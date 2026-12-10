@@ -285,7 +285,10 @@ export interface IFundingProvider {
 	/**
 	 * How many confirmed P2WPKH coins of at least `coinSatoshis` the wallet
 	 * lists that no other spend holds, the kept ones included (#2187 Step
-	 * 6c1, section 3.4).
+	 * 6c1, section 3.4). A provider without it reads 0 ready: with the
+	 * switch on, every forward with a leg on a channel of the private
+	 * splice profile is then refused, and with requireFeeCoinsToSettle
+	 * every settle on one (#2187 Step 6c2).
 	 */
 	sponsorCoinsReady?(coinSatoshis: bigint): number;
 

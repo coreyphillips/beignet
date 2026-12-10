@@ -28,6 +28,7 @@ import {
 	assetUpdateOutbox,
 	assetUpdateReceivedHtlc
 } from '../storage/asset-update-outbox';
+import { rememberedAssetUpdate } from '../storage/asset-update-history';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
 	AssetSpliceTransport,
@@ -513,6 +514,13 @@ const NAMESPACE_LOST_REFUSAL =
  * emits, where the operator and the daemon's log can read it.
  */
 const NEW_CHANNEL_FENCE_WIRE_REASON = 'new channels are temporarily refused';
+/** #2187 Step 6c2 (section 5): the conversion's two payment preconditions. */
+const CONVERSION_PAYMENTS_TEXTS = {
+	/** T5. */
+	round: 'Asset conversion requires no asset update round in progress',
+	/** T6. */
+	owed: 'Asset conversion requires no settle or fail owed upstream for a forward over the channel'
+} as const;
 
 /** One channel's held batches, released strictly in order. */
 interface IBarrierQueue {
@@ -1189,6 +1197,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/** A released conversion's conflict exchange (#2151 Step 6b). */
 	private readonly conversionConflict?: AssetConversionConflict;
 	/**
+	 * #2187 Step 6c2 (3.3): whether a forward whose outgoing leg is over the
+	 * channel owes its upstream settle or fail, from the node's links. The
+	 * node writes it once, after the manager is built; none reads false.
+	 */
+	private conversionForwardOwed?: (id: string) => boolean;
+	/**
 	 * The hold of each channel read in this process (#2151 Step 5b, 6.4 and
 	 * v1.1 item 7), so the update gates do not read the conversion scope on
 	 * each call; a `reconcile` written here drops the channel's entry.
@@ -1761,6 +1775,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				hasDepth: (id): boolean => !!this.finalTransport?.hasDepth(id),
 				busy: (id): boolean =>
 					this.finalSpliceQuiescent(id) || !!this.assetSplice?.negotiating(id),
+				paymentsHold: (id): string | undefined =>
+					this.conversionPaymentsHold(id),
 				settled: async (id): Promise<void> => {
 					await Promise.all([
 						this.finalTransport?.settled(id),
@@ -2743,6 +2759,42 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						: String(err)
 			};
 		}
+	}
+
+	/**
+	 * #2187 Step 6c2 (3.2 with v1.1 MUST-1): why the channel's asset
+	 * payments hold a conversion now, behind the switch, a host that
+	 * declares the payments version and a final opening store: T5 while
+	 * its asset update round is in flight, or a record of one stands at its
+	 * next height that no refusal or drop of its attempt follows (the
+	 * outbox's `standing` is not read: it stays true on an idle channel
+	 * after a refused round); T6 while a forward over it owes its upstream
+	 * settle or fail. A read that throws answers its message.
+	 */
+	private conversionPaymentsHold(id: string): string | undefined {
+		const storage = this.config.finalOpening?.storage;
+		if (
+			!assetSplicePayments.enabled ||
+			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
+				1 ||
+			!storage
+		)
+			return undefined;
+		try {
+			if (this.assetProfileChannel(id)) {
+				const head = storage.assetSpliceUpdateHead(id);
+				if (
+					head.inProgress ||
+					rememberedAssetUpdate(storage, id, head.nextNumber)
+				)
+					return CONVERSION_PAYMENTS_TEXTS.round;
+			}
+			if (this.conversionForwardOwed?.(id))
+				return CONVERSION_PAYMENTS_TEXTS.owed;
+		} catch (err) {
+			return err instanceof Error ? err.message : String(err);
+		}
+		return undefined;
 	}
 
 	/**

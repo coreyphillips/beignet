@@ -9,7 +9,7 @@
  *   failing: 4 for HTLC 0's output, 3 once R's penalty is selected.
  * - S5: R's own commitment (6b's K3): the zero-fee second-level spend
  *   counts 2 at the pass that sends it (read before `sponsorFinalClaim`);
- *   0 while it waits in the mempool (no raise until 6c2, v1.1 MUST-2);
+ *   1 while it waits in the mempool (its raise, #2187 Step 6c2, 4.6);
  *   dropped from the mempool after it, 1 at the next pass.
  * - S6 (MUST-2): R's claim in the mempool for 2 blocks, `needed` 1 at
  *   each; in another world, R's commitment in the mempool, then dropped
@@ -105,9 +105,10 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 			expect(second[0].ins.length).to.equal(2);
 			// Read at the pass, before sponsorFinalClaim kept its coin.
 			expect(status(c, R).needed, 'before sponsorFinalClaim').to.equal(2);
-			// In the mempool it has no raise until 6c2, so it counts nothing.
+			// In the mempool it keeps its count: its raise may take the child
+			// coin (#2187 Step 6c2, 4.6).
 			await stall(c, h + 1);
-			expect(status(c, R).needed, 'in the mempool').to.equal(0);
+			expect(status(c, R).needed, 'in the mempool').to.equal(1);
 			c.drop(R, second[0].getId());
 			await stall(c, h + 2);
 			expect(status(c, R).needed, 'after sponsorFinalClaim').to.equal(1);

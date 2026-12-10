@@ -8,7 +8,8 @@
  *   throwing (read as forwarded), the next at E + 14; S's node reads a
  *   forward's link of HTLC 0 as forwarded.
  * - C4: R's own commitment (6b's K3 world): the zero-fee second-level
- *   success stalled 8 blocks: no child of it; the delayed claim of its
+ *   success stalled 8 blocks: child 0 at h + 6 and no other spend of it
+ *   (#2187 Step 6c2 raises it); the delayed claim of its
  *   output, then a crash: its child at its due height + 6 (none from + 1 to
  *   + 5), its due height read from the second-level transaction's.
  * - C5: R's penalty of S's second-level output (6b's K5 world) stalled from
@@ -167,15 +168,21 @@ describe('Routed asset payments: the raise by kind and its rate (#2187 Step 6b2,
 			const sent = c.spends(R, at);
 			expect(sent, 'the second-level success').to.have.length.at.least(1);
 			const second = sent[sent.length - 1];
+			// #2187 Step 6c2 (4.1): the spend is raised; child 0 at h + 6 is
+			// the only spend of it by h + 8.
 			await stall(c, h + 8);
-			expect(children(c, R, second)).to.deep.equal([]);
-			expect(
-				c
-					.published(R)
-					.filter((t) =>
-						t.ins.some((i) => pointOf(i).startsWith(second.getId()))
-					)
-			).to.deep.equal([]);
+			const kids = children(c, R, second);
+			expect(kids.map((k) => k.locktime)).to.deep.equal([h + 6]);
+			expect([
+				...new Set(
+					c
+						.published(R)
+						.filter((t) =>
+							t.ins.some((i) => pointOf(i).startsWith(second.getId()))
+						)
+						.map((t) => t.getId())
+				)
+			]).to.deep.equal([kids[0].getId()]);
 			const h2 = await c.mineSpend(R, at);
 			const delay = c.store(R).loadFinalDaemonOpening(c.w.p.id)!.session.terms
 				.remoteToSelfDelay;

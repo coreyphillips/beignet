@@ -204,7 +204,10 @@ export function finalTestNode(
 		buildFundingTransaction: unexpected,
 		broadcastTransaction: async (hex) => chainBackend.broadcastTransaction(hex),
 		resolveFinalOpeningInputs: unexpected,
-		supportsFixedOutputFees: () => true
+		supportsFixedOutputFees: () => true,
+		// #2187 Step 6c2 (section 10): the forward worlds test forwards, not
+		// coins; a refusal case sets its own number (readyAt).
+		sponsorCoinsReady: (): number => 1_000_000
 	};
 	bindFinalDaemonView(
 		storage,

@@ -340,6 +340,14 @@ export interface IAuxiliaryChannelConfig {
 	 * with FEE_COINS_SHORT and keeps its parts held. Off when left out: such
 	 * an HTLC is taken as before, and a shortfall shows in
 	 * getFixedOutputFeeStatus().reserve.
+	 *
+	 * On a channel of the private splice profile, on any node, an asset HTLC
+	 * that ends at this node is taken only while the sponsor coins ready
+	 * (getFinalSponsorStatus) pay for every spend with a deadline, 2 more
+	 * for each undecided part: a payment of one HTLC or a keysend is failed
+	 * back on arrival with temporary_node_failure, settleHeldHtlc throws
+	 * FEE_COINS_SHORT and keeps the parts held, and a set is failed back.
+	 * A decided HTLC is never refused (#2187 Step 6c2).
 	 */
 	requireFeeCoinsToSettle?: boolean;
 	/**

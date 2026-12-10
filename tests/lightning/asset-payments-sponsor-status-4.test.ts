@@ -12,7 +12,13 @@
  *   channel's last read, the floor would answer 4).
  * - F9b (the rule's floor): ch2's read faults from its first read; the
  *   forward counts 2 (ch1); D fails it, and with ch2 still faulting the
- *   count does not shrink below 2 (without the floor, 0).
+ *   count does not shrink below 2 (without the floor, 0). Since #2187
+ *   Step 6c2 (2.1, 2.2) the forward's check reads ch2 before its out add,
+ *   so F9b first forgets that read, as a restart leaves it.
+ * - F9b (6c2's reading, diff review MUST-1): without forgetting it, ch2
+ *   faulting keeps that last good 0 with the 2 its out add took since:
+ *   4 while the forward is live (as F9a reads it), 2 after it failed;
+ *   both reads faulting first count each leg's 2 taken since: 4.
  *
  * Mutants are listed in the worker's mutants log (the worker's
  * mutants-<head>.log names each).
@@ -45,6 +51,16 @@ function needed(w: IAcrossWorld, faulty: string[] = []): number {
 	} finally {
 		delete node.profileChannel;
 	}
+}
+
+/** B forgets channel `id`'s last good read, as a restart leaves it. */
+function forget(w: IAcrossWorld, id: string): void {
+	const node = w.B.node as unknown as {
+		sponsorChannels: Map<string, unknown>;
+		sponsorTakenSince: Map<string, number>;
+	};
+	node.sponsorChannels.delete(id);
+	node.sponsorTakenSince.delete(id);
 }
 
 /** A forward across B, held by D: its out id at D's side. */
@@ -94,10 +110,28 @@ describe('Routed asset payments: the sponsor count fault arms with two channels 
 			const w = await acrossWorld(s, { generation: 5 });
 			close = (): void => w.close();
 			const k = await forward(w);
+			// #2187 Step 6c2 (2.1, 2.2): the forward's check read ch2 before
+			// its out add; forgotten, ch2 faults from its first read again.
+			forget(w, w.second.id);
 			expect(needed(w, [w.second.id])).to.equal(2);
 			expect(w.second.fail(k).ok).to.equal(true);
 			await w.settle();
 			expect(needed(w, [w.second.id])).to.equal(2);
+		});
+	});
+
+	it("F9b (6c2's reading, diff review MUST-1). ch2 read at the forward's check before its out add, then faulting: its last good 0 and the 2 taken since count, 4 while the forward is live and 2 after it failed", async () => {
+		await withPaymentsSwitch(async () => {
+			const w = await acrossWorld(s, { generation: 5 });
+			close = (): void => w.close();
+			const k = await forward(w);
+			// Both reads faulting count each leg's 2 taken since (a round 3
+			// pin): ch1's in and ch2's out.
+			expect(needed(w, [w.p.id, w.second.id]), 'both faulting').to.equal(4);
+			expect(needed(w, [w.second.id]), 'the forward live').to.equal(4);
+			expect(w.second.fail(k).ok).to.equal(true);
+			await w.settle();
+			expect(needed(w, [w.second.id]), 'after it failed').to.equal(2);
 		});
 	});
 });

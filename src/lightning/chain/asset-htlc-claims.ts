@@ -90,11 +90,13 @@ export function assetHtlcChildKey(txid: string, n: number): string {
  * locktime, else the height this process sent it, else its due height.
  * Within 18 blocks of its deadline every 2 blocks, else every 6, as the
  * overlay raises a spend that waits. The deadline is the HTLC's expiry for
- * a success claim, the peer's delayed path for a penalty of its
- * second-level output, and the due height for a forward's outgoing
- * timeout, whose inbound can expire behind it; the others lose nothing to
- * time: the node's own payment's timeout pays it if the peer's preimage
- * spend wins, and a penalty that loses leaves the second-level one.
+ * a success claim, first-level or second-level (where the peer's timeout
+ * path opens, #2187 Step 6c2, 4.4), the peer's delayed path for a penalty
+ * of its second-level output, and the due height for a forward's outgoing
+ * timeout, first-level or second-level, whose inbound can expire behind
+ * it; the others lose nothing to time: the node's own payment's timeout
+ * pays it if the peer's preimage spend wins, and a penalty that loses
+ * leaves the second-level one.
  */
 export function assetHtlcRaiseDue(o: {
 	kind: string;
@@ -107,11 +109,12 @@ export function assetHtlcRaiseDue(o: {
 	forwarded?: boolean;
 }): boolean {
 	const deadline =
-		o.kind === 'htlc_success'
+		o.kind === 'htlc_success' || o.kind === 'htlc_second_level_success'
 			? o.cltvExpiry
 			: o.kind === 'second_level_revocation'
 			? o.sourceHeight + o.toSelfDelay
-			: o.kind === 'htlc_timeout' && o.forwarded
+			: (o.kind === 'htlc_timeout' || o.kind === 'htlc_second_level_timeout') &&
+			  o.forwarded
 			? o.due
 			: undefined;
 	const interval =
@@ -337,6 +340,13 @@ export function assetHtlcHeldOutpoints(
 		if (key !== template.getId()) continue;
 		inputs(tx, 1);
 		if (tx.outs.length > 1) held.add(tx.getId() + ':' + (tx.outs.length - 1));
+		// #2187 Step 6c2 (4.5): its raises' children, as a payout's.
+		for (let n = 0; ; n++) {
+			const child = byKey.get(assetHtlcChildKey(tx.getId(), n));
+			if (!child) break;
+			held.add(child.getId() + ':0');
+			inputs(child, 0);
+		}
 	}
 	return held;
 }
@@ -1245,7 +1255,7 @@ export function assetHtlcClaims(
 						plain.outputIndex,
 						payout
 					);
-				return Transaction.fromBuffer(
+				const spendKept = Transaction.fromBuffer(
 					storage.assetOpeningPayout(
 						id,
 						source.getId(),
@@ -1253,6 +1263,17 @@ export function assetHtlcClaims(
 						plain.outputIndex
 					)!
 				);
+				// #2187 Step 6c2 (4.3 with v1.1 NIT-4): its first raise counts
+				// from here; a read that throws leaves the due height to count.
+				if (payments)
+					try {
+						const tip = payments.tip?.();
+						if (tip !== undefined)
+							payments.sent?.set(id + ':' + spendKept.getId(), tip);
+					} catch {
+						// The due height counts.
+					}
+				return spendKept;
 			};
 			/**
 			 * #2187 Step 6b2 (2.4 and 2.5 with v1.1 MUST-1 to MUST-3): one raise
@@ -1321,7 +1342,12 @@ export function assetHtlcClaims(
 					at.sourceHeight
 				);
 				let forwarded = false;
-				if (purpose === 'htlc_timeout')
+				// #2187 Step 6c2 (4.4 with v1.1 MUST-2): both timeout kinds, as
+				// the claim's need reads them.
+				if (
+					purpose === 'htlc_timeout' ||
+					purpose === 'htlc_second_level_timeout'
+				)
 					try {
 						forwarded = !!payments!.forwarded?.(htlc.id);
 					} catch {
@@ -1484,7 +1510,10 @@ export function assetHtlcClaims(
 			// #2187 Step 6b2 (2.1, 2.5 step 0 and 1 with v1.1 NIT-3 and
 			// NIT-4): only the outpoint's retained payout of two inputs or
 			// more, as the watcher reads it in the mempool, one call at a time.
-			if (fees)
+			// #2187 Step 6c2 (4.1): a sponsored zero-fee second-level spend
+			// too, its retained payout the spend itself; one whose change was
+			// folded into its fee has nothing to raise.
+			if (fees || (sponsored && !!payments))
 				wrapped.raise = async (spend, at): Promise<Transaction | null> => {
 					const retained = storage.assetOpeningPayout(
 						id,
@@ -1494,7 +1523,11 @@ export function assetHtlcClaims(
 					);
 					if (!retained) return null;
 					const payout = Transaction.fromBuffer(retained);
-					if (payout.ins.length < 2 || spend.getId() !== payout.getId())
+					if (
+						payout.ins.length < 2 ||
+						payout.outs.length < 2 ||
+						spend.getId() !== payout.getId()
+					)
 						return null;
 					const key = id + ':' + payout.getId() + ':raise';
 					if (payments!.running?.has(key)) return null;
