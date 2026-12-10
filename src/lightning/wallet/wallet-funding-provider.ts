@@ -37,7 +37,8 @@ import { getECPair } from '../../utils/ecc-apis';
 import type {
 	IFundingProvider,
 	IUtxoSelectionOpts,
-	IFeeBumpSelectionOpts
+	IFeeBumpSelectionOpts,
+	ISponsorCoinRule
 } from '../node/types';
 import type { ISpliceWalletInput } from '../channel/channel';
 import {
@@ -51,6 +52,12 @@ import {
 } from '../channel/splice-weight';
 
 bitcoin.initEccLib(ecc);
+
+/**
+ * #2187 Step 6c1 (section 5, T1): an open, splice or funding the coins kept
+ * for the private splice profile's chain spends would have covered.
+ */
+const SPONSOR_COINS_RESERVED = 'SPONSOR_COINS_RESERVED: the wallet keeps ';
 
 /** Classify a scriptPubKey as one of the spendable kinds, or null. */
 export function scriptKind(script: Buffer): 'p2wpkh' | 'p2tr' | null {
@@ -254,6 +261,16 @@ export class WalletFundingProvider implements IFundingProvider {
 	 */
 	private ownedFreezes = new Set<string>();
 	private adoptedStale = false;
+	/** #2187 Step 6c1 (3.1): the node's sponsor rule, read at every prune. */
+	private sponsorRule?: () => ISponsorCoinRule | undefined;
+	/** The rule's last answer, which a read that throws counts as (v1.1 MUST-6). */
+	private sponsorLast?: ISponsorCoinRule;
+	/** The last answered coin size, for T1. */
+	private sponsorCoin = 0n;
+	/** The outpoints the rule held at its last read, kept from every release (3.3). */
+	private sponsorHeld = new Set<string>();
+	/** The coins kept for the rule, frozen from every selection but a fee bump's (3.4). */
+	private sponsorKept = new Set<string>();
 	private static readonly PLEDGE_TTL_MS = 10 * 60_000;
 	/**
 	 * Expiry for a renewed pledge. Renewals arrive once per block, and a block
@@ -760,22 +777,260 @@ export class WalletFundingProvider implements IFundingProvider {
 	}
 
 	renewFinalOpeningPledges(): Promise<void> {
-		if (!this.finalOpeningCandidates) return Promise.resolve();
-		return this.runSelection(() => this.renewLiveFinalPledges());
+		if (!this.finalOpeningCandidates && !this.sponsorRule)
+			return Promise.resolve();
+		return this.runSelection(async (): Promise<void> => {
+			// #2187 Step 6c1 (3.2 with v1.1 SHOULD-1): a rule that answers
+			// runs the whole prune at every block.
+			const rule = this.readSponsorRule();
+			if (rule) return this.prunePledges(undefined, false, rule);
+			if (this.finalOpeningCandidates) await this.renewLiveFinalPledges();
+		});
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.1): the node's rule for the coins its chain spends
+	 * of the private splice profile keep, read at every prune.
+	 */
+	keepSponsorCoins(rule: () => ISponsorCoinRule | undefined): void {
+		this.sponsorRule = rule;
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.4 with v1.1 MUST-3): the coins a sponsor coin of
+	 * `coinSatoshis` may be, the kept ones included. Never throws.
+	 */
+	sponsorCoinsReady(coinSatoshis: bigint): number {
+		try {
+			return this.sponsorCoins(
+				coinSatoshis,
+				this.sponsorHeld,
+				this.finalOpeningOutpoints()
+			).length;
+		} catch {
+			return 0;
+		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.2 with v1.1 MUST-6): the rule's answer; a throw or
+	 * an answer that is not an object counts as the last one. An undefined
+	 * answer holds nothing.
+	 */
+	private readSponsorRule(): ISponsorCoinRule | undefined {
+		if (!this.sponsorRule) return undefined;
+		let answer: unknown;
+		try {
+			answer = this.sponsorRule();
+		} catch {
+			return this.sponsorLast;
+		}
+		if (answer !== undefined && (typeof answer !== 'object' || answer === null))
+			return this.sponsorLast;
+		this.sponsorLast = answer as ISponsorCoinRule | undefined;
+		if (this.sponsorLast) this.sponsorCoin = this.sponsorLast.coinSatoshis;
+		else this.sponsorHeld = new Set();
+		return this.sponsorLast;
+	}
+
+	/** Each frozen coin's freeze tag, keyed txid:vout. */
+	private frozenTags(): Map<string, string | undefined> {
+		const tags = new Map<string, string | undefined>();
+		for (const f of this.wallet.listFrozenUtxos?.() ?? [])
+			tags.set(f.tx_hash + ':' + f.tx_pos, f.freezeTag);
+		return tags;
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.4 with v1.1 MUST-3): the confirmed P2WPKH coins of
+	 * at least `coinSatoshis` that nothing else holds, each free or kept
+	 * by this provider under its own freeze, smallest first.
+	 */
+	private sponsorCoins(
+		coinSatoshis: bigint,
+		held: ReadonlySet<string>,
+		final: ReadonlySet<string>,
+		utxos: readonly ISpliceUtxo[] = this.wallet.listUtxos?.() ?? []
+	): ISpliceUtxo[] {
+		const tags = this.frozenTags();
+		const network = this.bitcoinJsNetwork();
+		const key = (u: ISpliceUtxo): string => u.tx_hash + ':' + u.tx_pos;
+		return utxos
+			.filter((u): boolean => {
+				const k = key(u);
+				if (
+					!(u.height > 0) ||
+					BigInt(u.value) < coinSatoshis ||
+					held.has(k) ||
+					final.has(k) ||
+					this.fixedOutputFeePool?.isReserved(u.tx_hash, u.tx_pos)
+				)
+					return false;
+				const frozen = this.wallet.isUtxoFrozen?.(u.tx_hash, u.tx_pos) === true;
+				// A kept coin whose freeze another freezer took over is theirs.
+				const kept =
+					this.sponsorKept.has(k) &&
+					(!frozen ||
+						(this.wallet.listFrozenUtxos
+							? tags.get(k) ===
+							  (this.fixedOutputFeePool?.reservationTag(u.tx_hash, u.tx_pos) ??
+									WalletFundingProvider.PLEDGE_TAG)
+							: this.ownedFreezes.has(k)));
+				if (!kept && (frozen || this.pledged.has(k))) return false;
+				try {
+					return (
+						scriptKind(bitcoin.address.toOutputScript(u.address, network)) ===
+						'p2wpkh'
+					);
+				} catch {
+					return false;
+				}
+			})
+			.sort(
+				(a, b): number =>
+					a.value - b.value || (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)
+			);
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.3 with v1.1 MUST-3): lift a pledge the rule no
+	 * longer names, only one this provider placed that nothing else names.
+	 * False when the wallet refused, so the next read retries it.
+	 */
+	private async releaseSponsorPledge(
+		key: string,
+		held: ReadonlySet<string>,
+		final: ReadonlySet<string>
+	): Promise<boolean> {
+		const sep = key.lastIndexOf(':');
+		const txid = key.slice(0, sep),
+			vout = Number(key.slice(sep + 1));
+		if (
+			!this.pledged.has(key) ||
+			!this.ownedFreezes.has(key) ||
+			held.has(key) ||
+			final.has(key) ||
+			this.fixedOutputFeePool?.isReserved(txid, vout)
+		)
+			return true;
+		try {
+			if (!(await this.releasePledge(txid, vout))) return false;
+		} catch {
+			return false;
+		}
+		this.pledged.delete(key);
+		this.renewedPledges.delete(key);
+		return true;
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.3 and 3.4 with v1.1 MUST-3, MUST-6 and SHOULD-1):
+	 * the held outpoints the wallet lists pledged as renewals and the ones
+	 * the last read held released, then the kept coins released and
+	 * chosen. Nothing here throws: a refused pledge or release is tried
+	 * again at the next read.
+	 */
+	private async applySponsorRule(
+		rule: ISponsorCoinRule,
+		utxos: readonly ISpliceUtxo[]
+	): Promise<void> {
+		const live = new Set(utxos.map((u): string => u.tx_hash + ':' + u.tx_pos));
+		const renew = async (key: string): Promise<void> => {
+			const sep = key.lastIndexOf(':');
+			try {
+				await this.pledge(key.slice(0, sep), Number(key.slice(sep + 1)), true);
+			} catch {
+				// The next read renews it.
+			}
+		};
+		for (const key of rule.held) if (live.has(key)) await renew(key);
+		let final: Set<string>;
+		try {
+			final = this.finalOpeningOutpoints();
+		} catch {
+			// Unread reservations: nothing is released or newly kept.
+			this.sponsorHeld = new Set([...this.sponsorHeld, ...rule.held]);
+			return;
+		}
+		const chosen = new Set(
+			this.sponsorCoins(rule.coinSatoshis, rule.held, final, utxos)
+				.slice(0, Math.max(0, rule.spends))
+				.map((u): string => u.tx_hash + ':' + u.tx_pos)
+		);
+		const held = new Set(rule.held);
+		for (const key of this.sponsorHeld)
+			if (
+				!rule.held.has(key) &&
+				!chosen.has(key) &&
+				!(await this.releaseSponsorPledge(key, rule.held, final))
+			)
+				held.add(key);
+		this.sponsorHeld = held;
+		for (const key of [...this.sponsorKept])
+			if (
+				!chosen.has(key) &&
+				(rule.held.has(key) ||
+					(await this.releaseSponsorPledge(key, rule.held, final)))
+			)
+				this.sponsorKept.delete(key);
+		for (const key of chosen) {
+			await renew(key);
+			this.sponsorKept.add(key);
+		}
+	}
+
+	/** The listed coins kept for the rule, in a selection's order. */
+	private sponsorKeptCoins(): ISpliceUtxo[] {
+		if (!this.sponsorKept.size) return [];
+		let final: Set<string>;
+		try {
+			final = this.finalOpeningOutpoints(true);
+		} catch {
+			return [];
+		}
+		return this.sponsorCoins(0n, this.sponsorHeld, final)
+			.filter((u): boolean => this.sponsorKept.has(u.tx_hash + ':' + u.tx_pos))
+			.sort((a, b): number => b.value - a.value);
+	}
+
+	/** Each listed coin kept for the rule, value summed. */
+	private sponsorKeptValue(): bigint {
+		let sum = 0n;
+		for (const u of this.wallet.listUtxos?.() ?? [])
+			if (this.sponsorKept.has(u.tx_hash + ':' + u.tx_pos))
+				sum += BigInt(u.value);
+		return sum;
+	}
+
+	/** T1, naming the kept coins and what was asked of the wallet. */
+	private sponsorReserved(asked: string): Error {
+		return new Error(
+			SPONSOR_COINS_RESERVED +
+				this.sponsorKept.size +
+				' confirmed coin(s) of at least ' +
+				this.sponsorCoin +
+				' sat for asset HTLC claims on the chain; ' +
+				asked
+		);
 	}
 
 	/** Unfreeze pledges whose funding tx spent them or that timed out. */
 	private async prunePledges(
 		protectedInputs?: ReadonlySet<string>,
-		tolerant = false
+		tolerant = false,
+		read?: ISponsorCoinRule
 	): Promise<void> {
+		this.adoptStalePledges();
+		// #2187 Step 6c1 (3.2 with v1.1 SHOULD-1): the rule, before any early
+		// return; its held outpoints are kept from the spent and expired arms.
+		const rule = read ?? this.readSponsorRule();
 		protectedInputs = new Set([
 			...(protectedInputs ?? []),
-			...(this.fixedOutputFeePool?.reservedOutpoints() ?? [])
+			...(this.fixedOutputFeePool?.reservedOutpoints() ?? []),
+			...(rule?.held ?? [])
 		]);
-		this.adoptStalePledges();
 		if (
-			(!this.finalOpeningCandidates && this.pledged.size === 0) ||
+			(!this.finalOpeningCandidates && this.pledged.size === 0 && !rule) ||
 			!this.wallet.listUtxos
 		)
 			return;
@@ -816,6 +1071,9 @@ export class WalletFundingProvider implements IFundingProvider {
 				this.renewedPledges.delete(key);
 			}
 		}
+		for (const key of this.sponsorKept)
+			if (!this.pledged.has(key)) this.sponsorKept.delete(key);
+		if (rule) await this.applySponsorRule(rule, utxos);
 	}
 
 	/**
@@ -849,6 +1107,7 @@ export class WalletFundingProvider implements IFundingProvider {
 			if (
 				!this.pledged.has(key) ||
 				final.has(key) ||
+				this.sponsorHeld.has(key) ||
 				this.fixedOutputFeePool?.isReserved(txid, vout)
 			)
 				continue;
@@ -922,8 +1181,9 @@ export class WalletFundingProvider implements IFundingProvider {
 			result = await this.wallet.send(sendParams);
 		}
 		if (result.isErr()) {
-			throw new Error(
-				`Wallet send failed: ${(result as IResultErr).error.message}`
+			throw (
+				this.fundingReserved(amountSats) ??
+				new Error(`Wallet send failed: ${(result as IResultErr).error.message}`)
 			);
 		}
 
@@ -968,6 +1228,8 @@ export class WalletFundingProvider implements IFundingProvider {
 		// aborts the open cleanly.
 		const fundedValue = tx.outs[outputIndex].value;
 		if (fundedValue !== Number(amountSats)) {
+			const reserved = this.fundingReserved(amountSats);
+			if (reserved) throw reserved;
 			throw new Error(
 				`Funding output (${fundedValue} sats) does not match committed funding amount (${amountSats} sats); ${
 					max
@@ -981,6 +1243,27 @@ export class WalletFundingProvider implements IFundingProvider {
 		const txid = Buffer.from(tx.getHash());
 
 		return { txHex, txid, outputIndex };
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.5 with v1.1 SHOULD-3 (c)): T1 for a funding the
+	 * wallet refused or altered that the kept coins would have covered.
+	 */
+	private fundingReserved(amountSats: bigint): Error | undefined {
+		if (!this.sponsorKept.size) return undefined;
+		let free = 0n;
+		for (const u of this.wallet.listUtxos?.() ?? [])
+			if (
+				u.height > 0 &&
+				this.wallet.isUtxoFrozen?.(u.tx_hash, u.tx_pos) !== true &&
+				!this.pledged.has(u.tx_hash + ':' + u.tx_pos)
+			)
+				free += BigInt(u.value);
+		return amountSats <= free + this.sponsorKeptValue()
+			? this.sponsorReserved(
+					`funding needs ${amountSats} sat and ${free} sat are free`
+			  )
+			: undefined;
 	}
 
 	async broadcastTransaction(txHex: string): Promise<string> {
@@ -1328,7 +1611,12 @@ export class WalletFundingProvider implements IFundingProvider {
 			: [];
 		const reusedSum = reused.reduce((sum, input) => sum + input.value, 0n);
 		const eligible = (): ISpliceUtxo[] =>
-			this.spendableP2wpkhUtxos(p2wpkhOnly).filter(
+			[
+				...this.spendableP2wpkhUtxos(p2wpkhOnly),
+				// #2187 Step 6c1 (3.4 with v1.1 SHOULD-2): a fee bump may take a
+				// kept coin, after the free ones.
+				...(purpose === 'fee-bump' ? this.sponsorKeptCoins() : [])
+			].filter(
 				(input) =>
 					!excluded.has(input.tx_hash.toLowerCase()) &&
 					!protectedInputs.has(`${input.tx_hash}:${input.tx_pos}`) &&
@@ -1386,6 +1674,10 @@ export class WalletFundingProvider implements IFundingProvider {
 					(u) => u.tx_hash === wantedTxid && u.tx_pos === wanted.vout
 				);
 				if (!match) {
+					// #2187 Step 6c1 (3.5 with v1.1 SHOULD-3 (b)).
+					const named = `${wantedTxid}:${wanted.vout}`;
+					if (this.sponsorKept.has(named) || this.sponsorHeld.has(named))
+						throw this.sponsorReserved(`${purpose} names ${named}`);
 					throw new Error(
 						`requested funding utxo not spendable: ${wantedTxid}:${wanted.vout}`
 					);
@@ -1415,6 +1707,16 @@ export class WalletFundingProvider implements IFundingProvider {
 			const have =
 				candidates.reduce((s, u) => s + BigInt(u.value), 0n) +
 				(opts?.utxos?.length ? selectedSum : 0n);
+			// #2187 Step 6c1 (3.5 with v1.1 SHOULD-3 (a)): a refusal the kept
+			// coins would have covered names them.
+			if (
+				purpose !== 'fee-bump' &&
+				this.sponsorKept.size &&
+				target <= have + this.sponsorKeptValue()
+			)
+				throw this.sponsorReserved(
+					`${purpose} needs ${target} sat and ${have} sat are free`
+				);
 			throw new Error(
 				`insufficient wallet funds for ${purpose}: need ${
 					target > 0n ? target : 0n
@@ -1491,6 +1793,10 @@ export class WalletFundingProvider implements IFundingProvider {
 			for (const coin of selected) {
 				await this.pledgeOrThrow(coin.tx_hash, coin.tx_pos);
 				acquired.push({ txid: coin.tx_hash, vout: coin.tx_pos });
+				// #2187 Step 6c1 (3.4 with v1.1 SHOULD-2): a kept coin a fee bump
+				// took is an ordinary selection pledge now.
+				if (this.sponsorKept.delete(`${coin.tx_hash}:${coin.tx_pos}`))
+					this.renewedPledges.delete(`${coin.tx_hash}:${coin.tx_pos}`);
 			}
 		} catch (error) {
 			// Selection still owns the lock. Reused inputs were never added to this list.
