@@ -34599,10 +34599,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				needed += read?.count ?? 0;
 				for (const x of read?.held ?? []) held.add(x);
 			}
-			// Diff review recheck R-a: a channel gone from the openings takes
-			// nothing more, so its coins cannot raise a whole fault's sum.
+			// Diff review recheck R-a: a channel gone from the openings is
+			// counted by no good read, so its last good count and its coins
+			// taken cannot raise a whole fault's sum either.
 			for (const hex of [...this.sponsorTakenSince.keys()])
 				if (!listed.has(hex)) this.sponsorTakenSince.delete(hex);
+			for (const hex of [...this.sponsorChannels.keys()])
+				if (!listed.has(hex)) this.sponsorChannels.delete(hex);
 		} catch (err) {
 			fault('', Buffer.alloc(32), err);
 			short = true;
