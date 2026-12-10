@@ -8025,7 +8025,9 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * The payout retained for an output, with its receipt; `generation`
 	 * (#2187 Step 6c3, 2.6) names an HTLC outpoint's payout after a
-	 * retirement, from 1 to 65,535 (0 or none is the first).
+	 * retirement, from 1 to 65,535 (0 or none is the first). A host that
+	 * proxies this method or assetOpeningPayoutReceipt passes every
+	 * argument through: a fixed parameter list reads generation 0.
 	 */
 	assetOpeningPayout(
 		id: string,

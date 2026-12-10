@@ -814,7 +814,10 @@ export interface IAuxiliaryDualFunding
 	 * on its old payout. Drops only the kept payout: a retired payout may still
 	 * confirm, so restoreOutputReceipt still imports any payout of the outpoint
 	 * with the receipt outputRecoveryReceipt gave for it, and
-	 * outputRecoveryReceipt answers for each new payout of the outpoint.
+	 * outputRecoveryReceipt answers for each new payout of the outpoint. A
+	 * host that proxies the store's assetOpeningPayout or
+	 * assetOpeningPayoutReceipt passes every argument through, the
+	 * generation included.
 	 */
 	retireHtlcPayout?(
 		channelId: string,
