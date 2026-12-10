@@ -162,13 +162,22 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 		expect([...member<Set<string>>(x.p, 'sponsorKept')]).to.deep.equal([
 			key(x.coins[4_000])
 		]);
-		// A throw now counts as the last answer: the coin stays kept.
+		// A throw now counts as the last answer: the coin stays kept, its
+		// pledge renewed past the renewed pledge's 60 minutes.
 		mode = 'throw';
 		await x.p.prunePledges();
 		expect(frozen(x, x.coins[4_000])).to.equal(true);
 		expect([...member<Set<string>>(x.p, 'sponsorKept')]).to.deep.equal([
 			key(x.coins[4_000])
 		]);
+		const realNow = Date.now;
+		Date.now = (): number => realNow() + 61 * 60_000;
+		try {
+			await x.p.prunePledges();
+		} finally {
+			Date.now = realNow;
+		}
+		expect(frozen(x, x.coins[4_000]), '61 minutes on').to.equal(true);
 	});
 
 	it('W13 (pin). a kept coin an owed transaction renews leaves the kept set; the next read keeps another', async () => {
