@@ -3582,7 +3582,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 									this.fundingProvider,
 									id,
 									tx,
-									rate
+									rate,
+									this.sponsorCoinRecords(id)
 								)
 						: undefined,
 				finalPreimage: (hash, preimage) =>
@@ -42203,6 +42204,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			coinSatoshis: rule.coinSatoshis,
 			ratePerVbyte
 		};
+	}
+
+	/**
+	 * #2187 Step 6c2 (4.2 with v1.1 SHOULD-3): whether a sponsored spend of
+	 * `channelId` records its coins' previous transactions: with the switch
+	 * on, a channel of the private splice profile, a read that throws
+	 * answering yes (a record is inert on a plain final channel, and one
+	 * missing leaves the spend unraised for good).
+	 */
+	private sponsorCoinRecords(channelId: Buffer): boolean {
+		if (!this.profilePaymentsOn()) return false;
+		try {
+			return this.profileChannel(channelId);
+		} catch {
+			return true;
+		}
 	}
 
 	/**

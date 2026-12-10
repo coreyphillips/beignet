@@ -831,12 +831,20 @@ export function finalHtlcClaim(params: {
 	return claim;
 }
 
+/**
+ * A zero-fee HTLC spend of a final channel funded by a wallet coin and
+ * retained under its template's key, the first record winning. With
+ * `record` (#2187 Step 6c2, 4.2: a channel of the private splice profile),
+ * each selected coin's previous transaction is written first under its own
+ * txid, the first record winning, so the spend's raises can price it.
+ */
 export async function sponsorFinalClaim(
 	runtime: IFinalOpeningRuntime,
 	wallet: IFundingProvider | null,
 	id: Buffer,
 	child: Transaction,
-	rate: number
+	rate: number,
+	record?: boolean
 ): Promise<Transaction> {
 	const key = child.getId(),
 		channel = id.toString('hex');
@@ -862,6 +870,11 @@ export async function sponsorFinalClaim(
 		changeScript,
 		feeratePerVbyte: rate
 	});
+	if (record)
+		for (const input of inputs) {
+			const prev = Transaction.fromBuffer(input.prevTx);
+			runtime.storage.finalSponsoredClaim(channel, prev.getId(), prev.toHex());
+		}
 	const raw = runtime.storage.finalSponsoredClaim(channel, key, tx.toHex());
 	if (!raw) throw new Error('Could not retain signed final HTLC child');
 	return Transaction.fromBuffer(raw);
