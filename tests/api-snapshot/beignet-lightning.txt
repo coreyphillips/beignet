@@ -6723,6 +6723,7 @@ property node.IFeeBumpSelectionOpts.fixedOutputs?: boolean
 property node.IFeeBumpSelectionOpts.maxFeeSatoshis?: bigint
 property node.IFeeBumpSelectionOpts.replacedTxid?: string
 property node.IFeeBumpSelectionOpts.replacementInputs?: readonly { txid: string; vout: number; sequence: number; }[]
+property node.IFeeBumpSelectionOpts.sponsorCoins?: 'first' | 'never'
 interface node.IFeeEstimator
 method node.IFeeEstimator.estimateFee(targetBlocks: number): Promise<number>
 interface node.IFinalSponsorStatus

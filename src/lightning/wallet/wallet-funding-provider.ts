@@ -1659,8 +1659,11 @@ export class WalletFundingProvider implements IFundingProvider {
 			[
 				...this.spendableP2wpkhUtxos(p2wpkhOnly),
 				// #2187 Step 6c1 (3.4 with v1.1 SHOULD-2): a fee bump may take a
-				// kept coin, after the free ones.
-				...(purpose === 'fee-bump' ? this.sponsorKeptCoins() : [])
+				// kept coin, after the free ones; none under 'never' (#2187 Step
+				// 6c3, 1.2), so a raise after the first takes no other HTLC's.
+				...(purpose === 'fee-bump' && feeOpts?.sponsorCoins !== 'never'
+					? this.sponsorKeptCoins()
+					: [])
 			].filter(
 				(input) =>
 					!excluded.has(input.tx_hash.toLowerCase()) &&
@@ -1742,6 +1745,27 @@ export class WalletFundingProvider implements IFundingProvider {
 			candidates = opts.allowTopUp
 				? candidates.filter((u) => !selected.includes(u))
 				: [];
+		}
+		// #2187 Step 6c3 (1.2 with v1.1 NIT-1): the smallest kept coin that
+		// pays alone is the whole selection, its change above the dust limit
+		// the target counts; with none, or with reused inputs, as without.
+		if (
+			feeOpts?.sponsorCoins === 'first' &&
+			!opts?.utxos?.length &&
+			!specs.length
+		) {
+			const alone = candidates
+				.filter((u): boolean =>
+					this.sponsorKept.has(`${u.tx_hash}:${u.tx_pos}`)
+				)
+				.sort((a, b): number => a.value - b.value)
+				.find((u): boolean => BigInt(u.value) >= computeTarget(1));
+			if (alone) {
+				selected.push(alone);
+				selectedSum += BigInt(alone.value);
+				target = computeTarget(selected.length);
+				candidates = [];
+			}
 		}
 		for (const utxo of candidates) {
 			if (selectedSum >= target && selected.length + reused.length > 0) break;
@@ -2260,7 +2284,7 @@ export class WalletFundingProvider implements IFundingProvider {
 	 * sign a replacement of it. Only a coin the wallet does not list, spent
 	 * by a named transaction (as the server returns it) whose every output
 	 * pays a P2WPKH the wallet derives and of which the wallet lists an
-	 * output; an owned pledge is not taken here.
+	 * output; an owned pledge only when the rule holds it (#2187 Step 6c3).
 	 * Nothing is pledged or renewed: the next prune would drop a coin the
 	 * wallet does not list.
 	 */
@@ -2297,26 +2321,47 @@ export class WalletFundingProvider implements IFundingProvider {
 		const listed = this.wallet.listUtxos?.() ?? [];
 		if (!listed.length) throw refused();
 		const live = new Set(listed.map((u): string => `${u.tx_hash}:${u.tx_pos}`));
+		// #2187 Step 6c3 (1.4 with v1.1 SHOULD-1): a listed coin restores only
+		// as this provider's owned pledge the rule holds for an asset HTLC
+		// claim (a dropped child's coin). Decided before the server's lookup,
+		// which only the other inputs need, so a server fault never reads a
+		// held coin as gone.
+		const held = inputs.map((input): boolean => {
+			try {
+				const txid = bitcoin.Transaction.fromBuffer(input.prevTx).getId(),
+					key = `${txid}:${input.prevOutputIndex}`;
+				return (
+					live.has(key) &&
+					this.sponsorHeld.has(key) &&
+					this.pledged.has(key) &&
+					this.ownedFreezes.has(key) &&
+					this.wallet.isUtxoFrozen?.(txid, input.prevOutputIndex) === true
+				);
+			} catch {
+				return false;
+			}
+		});
 		// #2187 Step 6b2 (diff review NOTE-6): only the transactions named,
 		// whatever else the server's answer carries.
 		const ids = new Set(spentBy.map((txid): string => txid.toLowerCase()));
-		let named: bitcoin.Transaction[];
-		try {
-			named = [...(await this.previousTransactions(spentBy)).values()]
-				.map((hex): bitcoin.Transaction => bitcoin.Transaction.fromHex(hex))
-				.filter(
-					(tx): boolean =>
-						ids.has(tx.getId()) &&
-						tx.outs.every((o): boolean => owned(o.script)) &&
-						// A server may still serve a transaction that left the
-						// mempool; the wallet lists an output of one that stands.
-						tx.outs.some((_, n): boolean => live.has(`${tx.getId()}:${n}`))
-				);
-		} catch {
-			throw refused();
-		}
+		let named: bitcoin.Transaction[] = [];
+		if (held.includes(false))
+			try {
+				named = [...(await this.previousTransactions(spentBy)).values()]
+					.map((hex): bitcoin.Transaction => bitcoin.Transaction.fromHex(hex))
+					.filter(
+						(tx): boolean =>
+							ids.has(tx.getId()) &&
+							tx.outs.every((o): boolean => owned(o.script)) &&
+							// A server may still serve a transaction that left the
+							// mempool; the wallet lists an output of one that stands.
+							tx.outs.some((_, n): boolean => live.has(`${tx.getId()}:${n}`))
+					);
+			} catch {
+				throw refused();
+			}
 		const unique = new Set<string>();
-		return inputs.map((input): ISpliceWalletInput => {
+		return inputs.map((input, n): ISpliceWalletInput => {
 			if (
 				!Number.isInteger(input.prevOutputIndex) ||
 				input.prevOutputIndex < 0 ||
@@ -2334,14 +2379,15 @@ export class WalletFundingProvider implements IFundingProvider {
 			if (!previous || scriptKind(previous.script) !== 'p2wpkh')
 				throw new Error('Replacement fee input is not P2WPKH');
 			if (
-				live.has(key) ||
-				!named.some((tx): boolean =>
-					tx.ins.some(
-						(i): boolean =>
-							i.index === input.prevOutputIndex &&
-							Buffer.from(i.hash).reverse().toString('hex') === txid
-					)
-				)
+				!held[n] &&
+				(live.has(key) ||
+					!named.some((tx): boolean =>
+						tx.ins.some(
+							(i): boolean =>
+								i.index === input.prevOutputIndex &&
+								Buffer.from(i.hash).reverse().toString('hex') === txid
+						)
+					))
 			)
 				throw refused();
 			const descriptor = derive(
