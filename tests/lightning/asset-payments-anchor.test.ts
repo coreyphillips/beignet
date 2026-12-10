@@ -29,8 +29,9 @@
  *   its fee at least child 0's plus its vsize at a higher rate; child 1
  *   stands, child 0 is gone. At h + 12 with the rate unchanged: no child,
  *   no line.
- * - N4 (6): within 18 blocks of HTLC 0's expiry a re-bid every 2 blocks
- *   while the rate rises (20, then 30).
+ * - N4 (6): child 0 at the commitment's entry; within 18 blocks of HTLC
+ *   0's expiry a re-bid every 2 blocks while the rate rises: children at
+ *   E - 18 (20 sat/vB), E - 16 (30) and E - 14 (45), none in between.
  * - N5 (5, v1.1 MUST-1): child 0 dropped from R's mempool: at the next
  *   pass child 0 again, its coins restored by name through 6c3's
  *   exception, no new coin and no child 1.

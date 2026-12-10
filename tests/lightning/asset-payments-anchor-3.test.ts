@@ -16,8 +16,9 @@
  *   and child 0 not: the first pass sends child 0 again, no child 1.
  * - N13 (5): two HTLCs, HTLC 1 paid 10 blocks after HTLC 0: `needed` 6
  *   before and in the mempool (the first selection refused), one child,
- *   4 after it; the cadence's deadline is the earlier expiry: at 20 sat/vB
- *   child 1 two blocks after child 0 at 18 blocks before HTLC 0's expiry.
+ *   4 after it; the cadence's deadline is the earlier expiry: child 1 at
+ *   20 sat/vB 18 blocks before HTLC 0's expiry, and child 2 at 30 sat/vB
+ *   two blocks later (by HTLC 1's expiry it would wait 6).
  * - N14 (6, v1.1 MUST-1): child 0's broadcast throws once after its
  *   record: `needed` 2 after the pass; at the next pass child 0 is sent
  *   again and stands, no child 1.
