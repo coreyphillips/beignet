@@ -10621,8 +10621,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			});
 	}
 
-	/** #2187 Step 6c1 (diff review NOTE-10): once a process; a read that throws is retried. */
+	/**
+	 * #2187 Step 6c1 (diff review NOTE-10 and recheck R-a): until the
+	 * provider has let adopted pledges be kept (its first block renewal that
+	 * found a listing, recheck R-1), so the renewal right behind that one
+	 * is among these; a read that throws is retried.
+	 */
 	private renewOwedSwapFundings(): void {
+		const opened =
+			(this.fundingProvider as { adoptedKeepable?: boolean } | null)
+				?.adoptedKeepable !== false;
 		try {
 			for (const record of this.swapLedger?.unresolved() ?? [])
 				if (
@@ -10632,7 +10640,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					record.fundingTxHex
 				)
 					this.renewTransactionPledges(record.fundingTxHex);
-			this.swapFundingsRenewed = true;
+			this.swapFundingsRenewed = opened;
 		} catch (error) {
 			this.emitStructuredLog('chain', 'input_pledge_renewal_failed', {
 				error: (error as Error)?.message ?? String(error)
