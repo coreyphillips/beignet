@@ -75,7 +75,9 @@ export const ASSET_HTLC_CLAIM_TEXTS = {
 	atCap: 'the claim and its child pay their cap',
 	changeAbsent: "the claim's change is not in the wallet yet",
 	unpriced: "the claim's coins are not on record",
-	endUnrecorded: 'Asset HTLC claim end could not be recorded: '
+	endUnrecorded: 'Asset HTLC claim end could not be recorded: ',
+	/** #2187 Step 6c4 (section 6, T1): an anchor child that waits. */
+	anchorWaits: 'Asset HTLC anchor child waits: '
 } as const;
 
 /** The `output-claim` key of a sponsored claim's child n (#2187 Step 6b2, 2.6). */
@@ -83,6 +85,27 @@ export function assetHtlcChildKey(txid: string, n: number): string {
 	return sha256(Buffer.from('asset-htlc-fee-child/' + txid + '/' + n)).toString(
 		'hex'
 	);
+}
+
+/**
+ * #2187 Step 6c4 (4.1): the `output-claim` key of child n of this node's
+ * anchor on the commitment `txid`.
+ */
+export function assetAnchorChildKey(txid: string, n: number): string {
+	return sha256(Buffer.from('asset-anchor-child/' + txid + '/' + n)).toString(
+		'hex'
+	);
+}
+
+/**
+ * #2187 Step 6c4 (4.1, 4.3): the `output-claim` key of the end of the
+ * anchor children of every commitment of the funding outpoint
+ * `txid:index`, raw the commitment that won, 6 deep.
+ */
+export function assetAnchorEndedKey(txid: string, index: number): string {
+	return sha256(
+		Buffer.from('asset-anchor-ended/' + txid + ':' + index)
+	).toString('hex');
 }
 
 /**
@@ -258,6 +281,47 @@ export function assetSponsorCoinSatoshis(rate: number): number {
 	return Math.ceil(ASSET_SPONSOR_COIN_VBYTES * rate) + 330;
 }
 
+/** #2187 Step 6c4 (5.1): a commitment's vbytes with no HTLC output (probe 6c4-1). */
+export const ASSET_ANCHOR_COMMITMENT_VBYTES = 240;
+/** #2187 Step 6c4 (5.1): the vbytes each taproot HTLC output adds. */
+export const ASSET_ANCHOR_HTLC_VBYTES = 43;
+/** #2187 Step 6c4 (5.1): an anchor child with the anchor alone, its output included. */
+export const ASSET_ANCHOR_CHILD_VBYTES = 99;
+/**
+ * #2187 Step 6c4 (5.1 with v1.1 MUST-2): the change output the wallet's
+ * selection adds on top of the child's own, so the count pays it twice.
+ */
+export const ASSET_ANCHOR_CHANGE_VBYTES = 31;
+
+/**
+ * #2187 Step 6c4 (5.1 with v1.1 MUST-2): the coins of the size an anchor
+ * child needs to bring a commitment of `htlcs` HTLC outputs, as if it paid
+ * no fee, to `rate`, its output above the P2WPKH dust limit; 0 with no
+ * HTLC. The smallest n with n coins, the anchor's 330 less the child of
+ * the anchor alone, less n coins' 68 vB and the change output the
+ * selection adds, at least 294.
+ */
+export function assetAnchorCoins(htlcs: number, rate: number): number {
+	if (htlcs <= 0) return 0;
+	const coin = assetSponsorCoinSatoshis(rate);
+	const alone = Math.ceil(
+		rate *
+			(ASSET_ANCHOR_COMMITMENT_VBYTES +
+				ASSET_ANCHOR_HTLC_VBYTES * htlcs +
+				ASSET_ANCHOR_CHILD_VBYTES)
+	);
+	let n = 1;
+	while (
+		n * coin +
+			330 -
+			alone -
+			Math.ceil(rate * (68 * n + ASSET_ANCHOR_CHANGE_VBYTES)) <
+		294
+	)
+		n++;
+	return n;
+}
+
 /**
  * #2187 Step 6c1 (1.4 with v1.1 Q2 (b) and NIT-6): the coins a claim of
  * the profile may still take, the spend with a deadline and its child
@@ -405,6 +469,20 @@ export function assetHtlcHeldOutpoints(
 		if (tx.outs.length > 1) held.add(tx.getId() + ':' + (tx.outs.length - 1));
 		// #2187 Step 6c2 (4.5): its raises' children, as a payout's.
 		children(tx.getId());
+	}
+	// #2187 Step 6c4 (4.2): a stored transaction of one input may be a
+	// commitment with anchor children: each child's output 0 and its coins
+	// (never the anchor) until the end of the funding outpoint.
+	for (const [key, tx] of byKey) {
+		if (key !== tx.getId() || tx.ins.length !== 1) continue;
+		const input = tx.ins[0];
+		if (byKey.has(assetAnchorEndedKey(idOf(input), input.index))) continue;
+		for (let n = 0; ; n++) {
+			const child = byKey.get(assetAnchorChildKey(key, n));
+			if (!child) break;
+			held.add(child.getId() + ':0');
+			inputs(child, 1);
+		}
 	}
 	return held;
 }
