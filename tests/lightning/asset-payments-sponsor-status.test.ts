@@ -36,8 +36,6 @@ import {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
-const pointOf = (i: { hash: Buffer; index: number }): string =>
-	Buffer.from(i.hash).reverse().toString('hex') + ':' + i.index;
 
 describe('Routed asset payments: the sponsor rule behind the switch, and the ledger count (#2187 Step 6c1, section 10 with v1.1, G1, G2, S1 at 5)', function () {
 	this.timeout(60000);
