@@ -277,6 +277,13 @@ export class WalletFundingProvider implements IFundingProvider {
 	 * rule may keep them again at once instead of after their expiry.
 	 */
 	private adoptedOnly = new Set<string>();
+	/**
+	 * Whether an adopted pledge may be kept yet: from the first block
+	 * renewal on, as the node queues every owed transaction's renewal right
+	 * behind it, so a selection queued before it (the start's restored
+	 * watches) never takes a coin a signed transaction still owes.
+	 */
+	private adoptedKeepable = false;
 	private static readonly PLEDGE_TTL_MS = 10 * 60_000;
 	/**
 	 * Expiry for a renewed pledge. Renewals arrive once per block, and a block
@@ -790,6 +797,7 @@ export class WalletFundingProvider implements IFundingProvider {
 		if (!this.finalOpeningCandidates && !this.sponsorRule)
 			return Promise.resolve();
 		return this.runSelection(async (): Promise<void> => {
+			this.adoptedKeepable = true;
 			// #2187 Step 6c1 (3.2 with v1.1 SHOULD-1): a rule that answers
 			// runs the whole prune at every block.
 			const rule = this.readSponsorRule();
@@ -880,7 +888,8 @@ export class WalletFundingProvider implements IFundingProvider {
 				// A kept coin whose freeze another freezer took over is theirs; an
 				// earlier provider's, adopted, may be kept again.
 				const kept =
-					(this.sponsorKept.has(k) || this.adoptedOnly.has(k)) &&
+					(this.sponsorKept.has(k) ||
+						(this.adoptedKeepable && this.adoptedOnly.has(k))) &&
 					(!frozen ||
 						(this.wallet.listFrozenUtxos
 							? tags.get(k) ===

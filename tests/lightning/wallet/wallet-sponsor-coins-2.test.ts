@@ -14,6 +14,10 @@
  * - W12: `buildFundingTransaction` of the free balance plus one sat with
  *   two coins kept: T1 with need and free; beyond the kept coins too, the
  *   wallet's own text.
+ * - W14 (diff review MUST-1): a coin a transaction still owes, adopted by
+ *   a new provider at a restart, is not kept for a fee bump queued before
+ *   the first block renewal (refused, as without a rule); after that
+ *   renewal an adopted pledge nothing renewed may be kept and taken.
  * - W13 (pin): a kept coin an owed transaction renews through
  *   `pledgeTransactionInputs` leaves the kept set, and the next read keeps
  *   another; the renewed coin stays pledged.
@@ -105,7 +109,7 @@ async function took(p: Any, sel: Promise<Any>): Promise<string[]> {
 const T1 = (n: number): string =>
 	`SPONSOR_COINS_RESERVED: the wallet keeps ${n} confirmed coin(s) of at least 3330 sat for asset HTLC claims on the chain; `;
 
-describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W13)', function () {
+describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W14)', function () {
 	this.timeout(60000);
 
 	it('W9. four reads in a row keep the same two coins, with no freeze or unfreeze write after the first', async () => {
@@ -202,6 +206,47 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 		]);
 		expect(frozen(x, x.coins[4_000])).to.equal(true);
 		expect(x.p.pledged.has(key(x.coins[4_000]))).to.equal(true);
+	});
+
+	it('W14 (diff review MUST-1). an owed coin adopted at a restart is not kept for a fee bump queued before the first block renewal; after that renewal it may be', async () => {
+		const run = async (
+			rule: boolean,
+			renewFirst: boolean
+		): Promise<string[]> => {
+			const x = world(`w14-${rule}-${renewFirst}`, [2_000, 5_000]);
+			const X = x.coins[5_000];
+			// Provider A selects X for a transaction it signs and still owes.
+			const a = x.p;
+			const sel: Any = await a.selectSpliceInputs(1_000n, 2_500);
+			expect(
+				sel.inputs.map(
+					(i: Any): string =>
+						Transaction.fromBuffer(i.prevTx).getId() + ':' + i.prevOutputIndex
+				)
+			).to.deep.equal([key(X)]);
+			// The restart: provider B over the same wallet.
+			const b: Any = x.w.provider();
+			if (rule)
+				give(b, () => ({
+					held: new Set<string>(),
+					spends: 1,
+					coinSatoshis: 3_330n
+				}));
+			if (renewFirst) await b.renewFinalOpeningPledges();
+			return took(
+				b,
+				b.selectFeeBumpInputs(3_000n, 2_500, { confirmedOnly: true })
+			);
+		};
+		const refused = /^refused: insufficient wallet funds for fee-bump: /;
+		// Before the first block renewal: refused, as at base (no rule).
+		const [on] = await run(true, false);
+		expect(on).to.match(refused);
+		const [off] = await run(false, false);
+		expect(off).to.match(refused);
+		// From the first block renewal on, an adopted pledge nothing renewed may be kept.
+		const after = await run(true, true);
+		expect(after[0]).to.not.match(refused);
 	});
 
 	it('W11. a directed splice-in naming a kept coin is refused with T1 naming the outpoint', async () => {
