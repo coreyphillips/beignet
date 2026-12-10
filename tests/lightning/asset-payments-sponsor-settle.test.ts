@@ -17,6 +17,12 @@
  *   option off, ready 0: fulfilled, shortfall 2, no asset_settle_declined.
  * - A4 (5, 6): a hold at ready 1: settleHeldHtlc throws FEE_COINS_SHORT,
  *   wait, T2; the part stays held; at ready 2 it settles.
+ * - A1b (a mutant pin): the profile read throwing at the settle check
+ *   refuses with T1.
+ * - A4b (a mutant pin): a held part whose hash is COMPLETED already (as a
+ *   stop between the decision and the fulfils leaves it), at ready 0:
+ *   settleHeldHtlc fulfils it, as a COMPLETED hash is never refused, by
+ *   the profile's check or the overlay's.
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -249,4 +255,64 @@ describe('Routed asset payments: the settle refusals of the sponsor coins (#2187
 				expect(statusOf(node, hash)).to.equal('COMPLETED');
 			});
 		});
+
+	it('A1b (1.2, mutant pin). the profile read throwing at the settle check refuses: T1, no COMPLETED record', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5 });
+			const node = c.node(c.R);
+			option(node, true);
+			readyAt(node, 100);
+			const n = node as Any;
+			const own = n.profileChannel.bind(node);
+			let thrown = 0;
+			n.profileChannel = (id: Buffer): boolean => {
+				if (String(new Error().stack).includes('feeCoinsShortForSettle')) {
+					thrown++;
+					throw new Error('test: the predicate throws');
+				}
+				return own(id);
+			};
+			const reasons = declined(node, 'asset_settle_declined');
+			const { hash } = await pay(c, 0);
+			expect(thrown).to.be.at.least(1);
+			expect(reasons).to.deep.equal([T1]);
+			expect(statusOf(node, hash)).to.not.equal('COMPLETED');
+		});
+	});
+
+	it('A4b (1.4, mutant pin). a held part whose hash is COMPLETED already (as a stop between the decision and the fulfils leaves it), at ready 0: settleHeldHtlc fulfils it, a COMPLETED hash never refused', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5 });
+			const R = c.R;
+			const node = c.node(R);
+			const { hash, preimage } = await pay(c, 0, true);
+			const n = internals(node) as Any;
+			const hex0 = hex(hash);
+			const record = n.payments.get(hex0);
+			Object.assign(record, {
+				status: 'COMPLETED',
+				preimage,
+				completedAt: Date.now(),
+				settledHtlcs: [c.w.p.id + ':0'],
+				auxiliary: true
+			});
+			expect(
+				n.commitMutations('test record', [
+					{ type: 'payment_preimage', paymentHash: hex0, preimage },
+					{ type: 'payment_state', paymentHash: hex0, payment: record }
+				])
+			).to.equal(true);
+			option(node, true);
+			readyAt(node, 0);
+			let error = 'none';
+			try {
+				node.settleHeldHtlc(hash);
+			} catch (e) {
+				error = (e as Error).message;
+			}
+			expect(error).to.equal('none');
+			await c.w.settle();
+			expect(c.w.sender.node.getPayment(hash)?.status).to.equal('COMPLETED');
+		});
+	});
 });

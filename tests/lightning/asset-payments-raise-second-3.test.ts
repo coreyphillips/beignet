@@ -69,7 +69,12 @@ describe('Routed asset payments: the limits of the second-level raises (#2187 St
 			expect(spend.outs).to.have.length(1);
 			await stall(c, h + 1);
 			expect(status(c, R).needed).to.equal(1);
+			const errors = c.w.nodeErrors[R].length;
 			await stall(c, h + 8);
+			expect(
+				c.w.nodeErrors[R].slice(errors),
+				'no error by h + 8'
+			).to.deep.equal([]);
 			expect(children(c, R, spend)).to.deep.equal([]);
 			expect(
 				c.records(R).filter((r) => r.template === childKey(spend.getId(), 0))

@@ -15,6 +15,9 @@
  *   spend's selection.
  * - L2b (v1.1 SHOULD-3): the profile predicate throwing once at the
  *   selection: the record written all the same, and child 0 at h + 6.
+ * - L1b (4.3, a mutant pin): the spend retained after its due height (its
+ *   coin funded after h): child 0 six blocks after it was sent, none
+ *   before.
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -138,6 +141,36 @@ describe('Routed asset payments: the raise of the second-level spends from the o
 			expect(coinRecords(c)).to.deep.equal([idOf(spend.ins[1].hash)]);
 			await stall(c, h + 6);
 			expect(children(c, R, spend)).to.have.length(1);
+		});
+	});
+
+	it('L1b (4.3, mutant pin). the spend retained later than its due height (its coin funded after h): child 0 six blocks after it was sent, none before', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5 });
+			const R = c.R;
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			const parent = c.exit(R);
+			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+			const h = await c.mine(parent);
+			expect(c.spends(R, at), 'no coin at h').to.deep.equal([]);
+			c.fund(R, 50_000);
+			let sentAt = 0;
+			for (let x = h + 1; x <= h + 4 && !sentAt; x++) {
+				await stall(c, x);
+				if (c.spends(R, at).length) sentAt = x;
+			}
+			expect(sentAt, 'the spend sent after h').to.be.above(h);
+			const spend = c.spends(R, at).slice(-1)[0];
+			await stall(c, sentAt + 5, { skip: true });
+			expect(
+				children(c, R, spend),
+				'none before its sent height + 6'
+			).to.deep.equal([]);
+			await stall(c, sentAt + 6);
+			expect(children(c, R, spend).map((k) => k.locktime)).to.deep.equal([
+				sentAt + 6
+			]);
 		});
 	});
 });

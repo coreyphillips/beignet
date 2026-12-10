@@ -12,10 +12,11 @@
  * - F7: B's `assetPaymentsReceiving` throws once for ch1 when the in leg
  *   is judged: refused with T4.
  * - F8 (v1.1 SHOULD-4): a forward taken across B: one renewal, made once
- *   the link exists. Profile in, bitcoin out at ready 2, the count falling
- *   to ready 1 before the forward is placed (as at the release of a
+ *   the link exists; profile in, bitcoin out, taken: one renewal once the
+ *   link exists (a mutant pin). Then the count falling by one before the
+ *   forward is placed (as at the release of a
  *   forward the async receive hold parked, which is placed through
- *   forwardHtlcOnto): refused at the placement with T3 (1 and 2).
+ *   forwardHtlcOnto): refused at the placement with T3.
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -133,7 +134,7 @@ describe('Routed asset payments: the forward refusal from a bitcoin in, the own 
 		});
 	});
 
-	it('F8 (v1.1 SHOULD-4). a forward taken: one renewal, once the link exists; the count falling before the placement: refused there with T3 (1 and 2)', async () => {
+	it('F8 (v1.1 SHOULD-4). a forward taken: one renewal, once the link exists, across B and from a profile in to a bitcoin out; the count falling before the placement: refused there with T3', async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			const order = renewals(w.B.node, () => 'links=' + w.links().length);
@@ -146,13 +147,26 @@ describe('Routed asset payments: the forward refusal from a bitcoin in, the own 
 			expect(w.links()).to.have.length(1);
 			expect(renewsOf(order)).to.deep.equal(['renew links=1']);
 			w.close();
-			// The placement judged again (forwardHtlcOnto).
+			// Profile in, bitcoin out, taken: one renewal once the link exists
+			// (forwardHtlcOnto's).
 			const v = await profileForwardWorld(s, { generation: 5, outLane: true });
-			readyAt(v.B.node, 2);
+			const outOrder = renewals(v.B.node, () => 'links=' + v.links().length);
+			v.cAdd({
+				scid: v.outLane.alias,
+				preimage: preimageOf(74),
+				allocations: TWO
+			});
+			await v.settle();
+			expect(v.outLane.adds.map((x) => x.answer)).to.deep.equal(['ok']);
+			expect(renewsOf(outOrder)).to.deep.equal(['renew links=1']);
+			// The placement judged again (forwardHtlcOnto): the count falls by
+			// one between the in leg's check and the placement.
+			const needed = (v.B.node as Any).getFinalSponsorStatus().needed as number;
+			readyAt(v.B.node, needed + 2);
 			const node = v.B.node as Any;
 			const onto = node.forwardHtlcOnto.bind(node);
 			node.forwardHtlcOnto = (...a: unknown[]): unknown => {
-				readyAt(v.B.node, 1);
+				readyAt(v.B.node, needed + 1);
 				return onto(...a);
 			};
 			const n0 = v.logs.length;
@@ -162,10 +176,10 @@ describe('Routed asset payments: the forward refusal from a bitcoin in, the own 
 				allocations: TWO
 			});
 			await v.settle();
-			expect(v.asks.length).to.equal(1);
-			expect(reasonsSince(v, n0)).to.deep.equal([T3(1, 2)]);
+			expect(v.asks.length).to.equal(2);
+			expect(reasonsSince(v, n0)).to.deep.equal([T3(needed + 1, needed + 2)]);
 			expect(v.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
-			expect(v.outLane.adds).to.have.length(0);
+			expect(v.outLane.adds).to.have.length(1);
 			v.close();
 		});
 	});
