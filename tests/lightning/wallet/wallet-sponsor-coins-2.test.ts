@@ -12,8 +12,9 @@
  *   as that answer.
  * - W11: a directed splice-in naming a kept coin: T1 naming the outpoint.
  * - W12: `buildFundingTransaction` of the free balance plus one sat with
- *   two coins kept: T1 with need and free; beyond the kept coins too, the
- *   wallet's own text.
+ *   two coins kept: T1 with need and free, then the wallet's own text
+ *   (diff review NOTE-2, also for a send that fails for another reason);
+ *   beyond the kept coins too, the wallet's own text alone.
  * - W14 (diff review MUST-1): a coin a transaction still owes, adopted by
  *   a new provider at a restart, is not kept for a fee bump queued before
  *   the first block renewal (refused, as without a rule); after that
@@ -295,8 +296,17 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 				(e: Error): string => e.message
 			);
 		expect(await build(62_001n)).to.equal(
-			T1(2) + 'funding needs 62001 sat and 62000 sat are free'
+			T1(2) +
+				'funding needs 62001 sat and 62000 sat are free: Wallet send failed: test: not enough unfrozen funds'
 		);
+		// Diff review NOTE-2: a send that fails for another reason still says why.
+		x.w.wallet.send = async (): Promise<Any> => err('test: bad fee rate');
+		expect(await build(1_000n)).to.equal(
+			T1(2) +
+				'funding needs 1000 sat and 62000 sat are free: Wallet send failed: test: bad fee rate'
+		);
+		x.w.wallet.send = async (): Promise<Any> =>
+			err('test: not enough unfrozen funds');
 		expect(await build(80_000n)).to.equal(
 			'Wallet send failed: test: not enough unfrozen funds'
 		);

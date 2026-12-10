@@ -1201,10 +1201,10 @@ export class WalletFundingProvider implements IFundingProvider {
 			result = await this.wallet.send(sendParams);
 		}
 		if (result.isErr()) {
-			throw (
-				this.fundingReserved(amountSats) ??
-				new Error(`Wallet send failed: ${(result as IResultErr).error.message}`)
-			);
+			const failed = `Wallet send failed: ${
+				(result as IResultErr).error.message
+			}`;
+			throw this.fundingReserved(amountSats, failed) ?? new Error(failed);
 		}
 
 		const txHex = (result as IResultOk<string>).value;
@@ -1248,15 +1248,12 @@ export class WalletFundingProvider implements IFundingProvider {
 		// aborts the open cleanly.
 		const fundedValue = tx.outs[outputIndex].value;
 		if (fundedValue !== Number(amountSats)) {
-			const reserved = this.fundingReserved(amountSats);
-			if (reserved) throw reserved;
-			throw new Error(
-				`Funding output (${fundedValue} sats) does not match committed funding amount (${amountSats} sats); ${
-					max
-						? 'on-chain balance changed since the amount was quoted'
-						: 'the wallet altered the send amount (likely insufficient balance for amount + fee)'
-				}`
-			);
+			const altered = `Funding output (${fundedValue} sats) does not match committed funding amount (${amountSats} sats); ${
+				max
+					? 'on-chain balance changed since the amount was quoted'
+					: 'the wallet altered the send amount (likely insufficient balance for amount + fee)'
+			}`;
+			throw this.fundingReserved(amountSats, altered) ?? new Error(altered);
 		}
 
 		// getHash() returns txid in internal byte order (per BOLT 2)
@@ -1269,7 +1266,10 @@ export class WalletFundingProvider implements IFundingProvider {
 	 * #2187 Step 6c1 (3.5 with v1.1 SHOULD-3 (c)): T1 for a funding the
 	 * wallet refused or altered that the kept coins would have covered.
 	 */
-	private fundingReserved(amountSats: bigint): Error | undefined {
+	private fundingReserved(
+		amountSats: bigint,
+		cause: string
+	): Error | undefined {
 		if (!this.sponsorKept.size) return undefined;
 		let free = 0n;
 		for (const u of this.wallet.listUtxos?.() ?? [])
@@ -1281,7 +1281,8 @@ export class WalletFundingProvider implements IFundingProvider {
 				free += BigInt(u.value);
 		return amountSats <= free + this.sponsorKeptValue()
 			? this.sponsorReserved(
-					`funding needs ${amountSats} sat and ${free} sat are free`
+					// Diff review NOTE-2: the wallet's own reason follows T1.
+					`funding needs ${amountSats} sat and ${free} sat are free: ${cause}`
 			  )
 			: undefined;
 	}
