@@ -23,7 +23,8 @@
  *   HTLC 1: it counts as a forward's in, 4.
  * - M4c (recheck R-c): M4 through the node's own `forwardIn`, its
  *   `linkedForward` naming a forward for HTLC 1 whose out key no offered
- *   end reads (so nothing decides it): 4 by the ledger, 4 by the watcher.
+ *   end reads, and R without HTLC 1's preimage (so the owed path decides
+ *   nothing either): 4 by the ledger, 4 by the watcher.
  * - N10b (recheck R-a): a new provider's first block renewal finds an
  *   empty listing, so adopted pledges stay unkeepable; the owed swap
  *   funding is renewed behind each renewal until one has found a listing,
@@ -192,8 +193,10 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 			const R = c.R;
 			c.refuseFulfils(R);
 			await pay(c, 0);
-			await pay(c, 1, true);
+			const { hash } = await pay(c, 1, true);
 			const node = c.node(R) as Any;
+			// Without its preimage at R, the forward's owed path decides nothing.
+			node.preimages.delete(hash.toString('hex'));
 			const linked = node.linkedForward.bind(node);
 			// An out key no offered end reads: the link decides nothing.
 			node.linkedForward = (ch: Buffer, id: bigint): unknown =>
