@@ -2994,6 +2994,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// (zero-fee second-level HTLC txs and commitment CPFP).
 		this.channelManager.setFundingProvider(this.fundingProvider);
 		this.giveSponsorRule();
+		// #2187 Step 6c2 (3.3): a link lives until its upstream settle or
+		// fail is done, and keys its outgoing channel first.
+		this.channelManager['conversionForwardOwed'] = (id: string): boolean =>
+			[...this.forwardedHtlcs.keys()].some((k): boolean =>
+				k.startsWith(id + ':')
+			);
 		// Issue #2098, step 6: a node whose host forwards asset HTLCs keeps
 		// fee coins for the spends of its asset channels that have a deadline.
 		// A node that does not forward funds its spends as before.
