@@ -2479,7 +2479,9 @@ export class ChainWatcher extends EventEmitter {
 		channelId: Buffer,
 		parent: bitcoin.Transaction,
 		height: number,
-		superseded: () => boolean
+		superseded: () => boolean,
+		/** The funding output's value (#2187 Step 6c4, 2.2). */
+		fundingValue?: number
 	): Promise<void> {
 		if (!this.backend.listUnspent || !this.finalOutputClaims || superseded())
 			return;
@@ -2576,16 +2578,27 @@ export class ChainWatcher extends EventEmitter {
 		const last = this.finalSponsorNeeds.get(channelId.toString('hex'));
 		for (const claim of claims) {
 			try {
-				await this.claimFinalOutput(
-					channelId,
-					parent,
-					height,
-					claim,
-					rate,
-					superseded,
-					() => confirmed.add(claim.outputIndex),
-					needs
-				);
+				// #2187 Step 6c4 (2.2): this node's anchor takes its own arm.
+				if (claim.anchor)
+					await this.claimFinalAnchor(
+						parent,
+						height,
+						claim,
+						fundingValue,
+						superseded,
+						needs
+					);
+				else
+					await this.claimFinalOutput(
+						channelId,
+						parent,
+						height,
+						claim,
+						rate,
+						superseded,
+						() => confirmed.add(claim.outputIndex),
+						needs
+					);
 			} catch (err) {
 				if (!this.isDuplicateRejection(err)) this.emitError(err);
 				// #2187 Step 6c1 (1.5): an output whose pass threw keeps its
@@ -2607,6 +2620,58 @@ export class ChainWatcher extends EventEmitter {
 				parent.getId(),
 				confirmed.size === balances.size
 			);
+	}
+
+	/**
+	 * #2187 Step 6c4 (2.2 with v1.1 MUST-1 and NIT-1): this node's anchor on
+	 * a commitment of the profile. Above height 0 it counts nothing and, 6
+	 * deep at a current tip, ends once a process. At height 0, at a current
+	 * tip with the funding value, its hook gives a new child, or the top
+	 * again, to broadcast; the count is read after it, so child 0's coins
+	 * are not counted once it is recorded. A superseded pass broadcasts
+	 * nothing; the child stays recorded and the next pass sends it.
+	 */
+	private async claimFinalAnchor(
+		parent: bitcoin.Transaction,
+		height: number,
+		claim: IFinalOutputClaim,
+		fundingValue: number | undefined,
+		superseded: () => boolean,
+		needs?: Map<string, number>
+	): Promise<void> {
+		if (superseded()) return;
+		const at = parent.getId() + ':' + claim.outputIndex;
+		if (height > 0) {
+			if (needs && 'need' in claim) needs.set(at, 0);
+			const ended = at + ':ended';
+			if (
+				claim.ended &&
+				this.currentBlockHeight - height >= ASSET_FAIL_BACK_DEPTH &&
+				this.tipGeneration === this.lifecycleGeneration &&
+				!this.observedFinalTimeouts.has(ended)
+			)
+				try {
+					claim.ended(parent);
+					this.observedFinalTimeouts.add(ended);
+				} catch {
+					// Reported by the claim (T2); the next pass writes it.
+				}
+			return;
+		}
+		if (
+			this.tipGeneration !== this.lifecycleGeneration ||
+			fundingValue === undefined
+		) {
+			if (needs && claim.need !== undefined) needs.set(at, claim.need);
+			return;
+		}
+		const tx = await claim.anchor!({
+			tip: this.currentBlockHeight,
+			fundingValue
+		});
+		if (needs && claim.need !== undefined) needs.set(at, claim.need);
+		if (superseded()) return;
+		if (tx) await this.broadcastTransaction(tx.toBuffer());
 	}
 
 	private async claimFinalOutput(
@@ -3847,7 +3912,8 @@ export class ChainWatcher extends EventEmitter {
 					watched.channelId,
 					spendingTx,
 					height,
-					superseded
+					superseded,
+					watched.finalFundingValueSat
 				);
 			}
 			return;

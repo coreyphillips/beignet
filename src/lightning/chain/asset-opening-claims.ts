@@ -4,6 +4,7 @@ import {
 	retainAssetPayout
 } from './asset-payout-receipt';
 import { assetHtlcClaims, type IProfileClaims } from './asset-htlc-claims';
+import { assetAnchorClaim } from './asset-anchor-child';
 import { ecc } from '../../utils/ecc';
 import { getPublicKey, privateAdd } from '../crypto/ecdh';
 import { Transaction } from 'bitcoinjs-lib';
@@ -399,17 +400,31 @@ export function assetOpeningOutputClaims(
 			return [{ ...claim, recover }];
 		}
 	);
-	return balances.concat(
-		assetHtlcClaims(
-			runtime,
-			id,
-			parent,
-			destination,
-			feeRate,
-			match,
-			provider,
-			trimmed,
-			payments
-		)
+	const htlcs = assetHtlcClaims(
+		runtime,
+		id,
+		parent,
+		destination,
+		feeRate,
+		match,
+		provider,
+		trimmed,
+		payments
 	);
+	// #2187 Step 6c4 (1.1): this node's anchor, after the HTLC claims whose
+	// `need` it reads.
+	const anchor =
+		payments && storage.canRecoverAssetSplice && !match.conversion
+			? assetAnchorClaim({
+					storage,
+					id,
+					parent,
+					match,
+					keys,
+					rate: feeRate,
+					payments,
+					claims: htlcs
+			  })
+			: undefined;
+	return balances.concat(htlcs, anchor ? [anchor] : []);
 }

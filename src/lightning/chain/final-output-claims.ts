@@ -102,6 +102,17 @@ export interface IFinalOutputClaim {
 	 * watcher calls it again at its next pass.
 	 */
 	ended?: (spend: Transaction) => void;
+	/**
+	 * #2187 Step 6c4: a wallet child of this node's anchor on a commitment
+	 * of the private splice profile in the mempool (CPFP): given the tip
+	 * and the funding output's value, a new child, or the top again, to
+	 * broadcast, or null. Called once a pass while the commitment is at
+	 * height 0; at a height above, the claim's `ended` marks the end.
+	 */
+	anchor?: (at: {
+		tip: number;
+		fundingValue: number;
+	}) => Promise<Transaction | null>;
 }
 
 /**
