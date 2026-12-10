@@ -10,7 +10,8 @@
  *   settled: started.
  * - C2: the owed read answering true for the channel: the opener's start
  *   refused T6, and with the acceptor's own read true the acceptor's
- *   assess refuses it too; both false: started.
+ *   assess refuses it too (after the opener's start is taken), ending the
+ *   attempt; both false: started.
  * - C3: the node's owed read across B: D fulfils, B's upstream fulfil
  *   refused by ch1: true for ch2 and false for ch1; the fulfil admitted at
  *   a block: false.
@@ -36,7 +37,13 @@ import {
 } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { TWO, acrossWorld } from './helpers/asset-payments-forward-across';
-import { T5, T6, owe, owedOf } from './helpers/asset-payments-refusals';
+import {
+	T5,
+	T6,
+	holdAnswers,
+	owe,
+	owedOf
+} from './helpers/asset-payments-refusals';
 import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -135,11 +142,16 @@ describe('Routed asset payments: the conversion waits for a standing round and a
 			owe(p.managers[O], (id) => id === p.id);
 			owe(p.managers[A], () => false);
 			expect(await start(p)).to.equal(T6);
+			// The acceptor's own read: its assess refuses after the opener's
+			// start is taken; the attempt ends, so the next start is taken.
 			owe(p.managers[O], () => false);
 			owe(p.managers[A], (id) => id === p.id);
-			expect(await start(p)).to.include(T6);
+			const answers = holdAnswers(p.managers[A]);
+			expect(await start(p)).to.equal(undefined);
+			expect(answers).to.deep.equal([T6]);
 			owe(p.managers[A], () => false);
 			expect(await start(p)).to.equal(undefined);
+			expect(answers.slice(1).every((a) => a === undefined)).to.equal(true);
 		});
 	});
 

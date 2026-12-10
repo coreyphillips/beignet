@@ -5,8 +5,10 @@
  * - C4 (guard, green at base, v1.1 NIT-8; its mutant: the hold read
  *   before the store's texts): a pending add and a standing round: T14
  *   first.
- * - C5: the acceptor's own round standing, the opener's hold passing: the
- *   acceptor's assess refuses T5, and the opener's attempt ends with it.
+ * - C5: the acceptor's hold answering T5 (stubbed: a live round keeps an
+ *   assess at its barrier, so the hold is reached there only once the
+ *   round's queues are idle): its assess refuses T5, and the attempt ends
+ *   with it, so the next start is taken.
  * - C6: the switch on and a forward link over another channel: the
  *   conversion starts; the hold answers undefined at every call, on both
  *   sides.
@@ -113,19 +115,19 @@ describe('Routed asset payments: the conversion preconditions, their order and b
 		});
 	});
 
-	it("C5. the acceptor's own round standing, the opener's hold passing: the acceptor's assess refuses T5 and the opener's attempt ends with it", async () => {
+	it("C5. the acceptor's hold answering T5 (stubbed: a live round keeps its assess at the barrier): its assess refuses T5, and the attempt ends with it, so the next start is taken", async () => {
 		await withPaymentsSwitch(async () => {
 			const p = await pair(s);
-			const O = p.opener,
-				A = (1 - O) as 0 | 1;
-			await standingRound(p);
+			const A = (1 - p.opener) as 0 | 1;
+			let hold: string | undefined = T5;
+			(p.managers[A] as Any).conversionPaymentsHold = (): string | undefined =>
+				hold;
 			const answers = holdAnswers(p.managers[A]);
-			(p.managers[O] as Any).conversionPaymentsHold = (): undefined =>
-				undefined;
-			const error = await start(p);
-			expect(answers).to.include(T5);
-			expect(error).to.be.a('string');
-			expect(error).to.include(T5);
+			expect(await start(p)).to.equal(undefined);
+			expect(answers).to.deep.equal([T5]);
+			hold = undefined;
+			expect(await start(p)).to.equal(undefined);
+			expect(answers.slice(1).every((a) => a === undefined)).to.equal(true);
 		});
 	});
 
