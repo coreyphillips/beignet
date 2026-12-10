@@ -10,8 +10,10 @@
  *   20,000 coin funded: child 0 at the next pass.
  * - N7 (5): R with no fee wallet: T1 `the node has no fee wallet` once a
  *   pass, `needed` keeps the child's 2 (4).
- * - N8 (6): the rate set to 1, below the commitment's own (1.018): no
- *   child, no line; `needed` counts `assetAnchorCoins(1, 1)`, 1 (3).
+ * - N8 (6): the rate set to 1, below the commitment's own (1.018), R's own
+ *   commitment (whose sponsored second-level spend counts 2 at any rate;
+ *   at 1 sat/vB a 1,000 sat carrier pays S's commitment's success claim):
+ *   no child, no line; `needed` counts `assetAnchorCoins(1, 1)`, 1 (3).
  * - N9 (5): child 0, then a block mines the commitment and child 0: the
  *   anchor counts 0 at once; 6 deep the end of the funding outpoint
  *   (`assetAnchorEndedKey`, raw the commitment): its first write throws,
@@ -31,7 +33,7 @@ import { scratch } from './helpers/channel-type-pairs';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { pay } from './helpers/asset-payments-sponsor';
-import { pooled, stall } from './helpers/asset-payments-raise';
+import { pooled } from './helpers/asset-payments-raise';
 import {
 	heldWorld,
 	held,
@@ -49,7 +51,9 @@ import {
 	anchorKids,
 	anchorOf,
 	anchorSpends,
+	block,
 	inMempool,
+	passes,
 	inputText
 } from './helpers/asset-payments-anchor';
 
@@ -98,8 +102,7 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			c = await heldWorld(s, { generation: 6, coins: { R: [4_100] } });
 			const R = c.R;
 			const { parent } = await staged(c, 'S');
-			await stall(c, c.book.tip + 1);
-			await stall(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			const lines = linesOf(c, R, ANCHOR_WAITS);
 			expect(lines, 'once a pass').to.have.length(2);
 			for (const line of lines) {
@@ -111,7 +114,7 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			expect(anchorKids(c, R, parent)).to.deep.equal([]);
 			expect(status(c, R).needed, "the child's 2 kept").to.equal(4);
 			c.fund(R, 20_000);
-			await stall(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			const [k0] = anchorKids(c, R, parent);
 			expect(k0, 'child 0').to.not.equal(undefined);
 			expect(pooled(c, R, k0)).to.equal(true);
@@ -124,8 +127,7 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			c = await heldWorld(s, { generation: 5, noWallet: 'R' });
 			const R = c.R;
 			const { parent } = await staged(c, 'S');
-			await stall(c, c.book.tip + 1);
-			await stall(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			expect(linesOf(c, R, ANCHOR_WAITS)).to.deep.equal([
 				ANCHOR_WAITS + 'the node has no fee wallet' + suffix(c, parent),
 				ANCHOR_WAITS + 'the node has no fee wallet' + suffix(c, parent)
@@ -139,10 +141,16 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			c = await heldWorld(s, { generation: 6, coins: { R: [50_000] } });
 			const R = c.R;
 			c.rate[R] = 1;
-			const { parent, index } = await staged(c, 'S');
+			c.refuseFulfils(R);
+			await pay(c, 0);
 			expect(status(c, R).needed, 'the ledger').to.equal(3);
-			await stall(c, c.book.tip + 1);
-			await stall(c, c.book.tip + 1);
+			// R's own commitment: its sponsored second-level spend counts 2 at
+			// any rate, where at 1 sat/vB the carrier pays a success claim.
+			const parent = await inMempool(c, R);
+			const { index } = anchorOf(c, R, parent);
+			expect(status(c, R).needed, 'in the mempool').to.equal(3);
+			await block(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			expect(anchorKids(c, R, parent)).to.deep.equal([]);
 			expect(anchorSpends(c, R, parent, index)).to.deep.equal([]);
 			expect(linesOf(c, R, ANCHOR_WAITS)).to.deep.equal([]);
@@ -159,10 +167,10 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			});
 			const R = c.R;
 			const { parent, index } = await staged(c, 'S');
-			await stall(c, c.book.tip + 1);
 			const [k0] = anchorKids(c, R, parent);
 			expect(k0, 'child 0').to.not.equal(undefined);
 			const H = await c.mine(parent);
+			await passes(c);
 			expect(
 				needsOf(c, R).get(parent.getId() + ':' + index),
 				'at once'
@@ -193,18 +201,18 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 					.records(R)
 					.filter((r) => r.template === key)
 					.map((r) => r.raw);
-			await stall(c, H + 5);
+			await block(c, H + 5);
 			expect(ended(), 'not before 6 deep').to.deep.equal([]);
-			await stall(c, H + 6);
+			await block(c, H + 6);
 			expect(linesOf(c, R, T2)).to.deep.equal([
 				`${T2}test: no end (channel ${c.w.p.id}, output ${funding})`
 			]);
 			expect(ended()).to.deep.equal([]);
-			await stall(c, H + 7);
+			await block(c, H + 7);
 			expect(ended(), 'written at the next pass').to.deep.equal([
 				parent.toHex()
 			]);
-			await stall(c, H + 8);
+			await block(c, H + 8);
 			expect(writes, 'once').to.equal(2);
 			await turns();
 			const out = k0.getId() + ':0';
@@ -223,7 +231,6 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			});
 			const R = c.R;
 			const { parent } = await staged(c, 'S');
-			await stall(c, c.book.tip + 1);
 			const [k0] = anchorKids(c, R, parent);
 			expect(k0, 'child 0').to.not.equal(undefined);
 			const coins = k0.ins.slice(1).map(inputText);
@@ -234,7 +241,7 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			const funding = inputText(own.ins[0]);
 			expect(funding).to.equal(inputText(parent.ins[0]));
 			const [ftxid, fvout] = funding.split(':');
-			await stall(c, H + 6);
+			await block(c, H + 6);
 			expect(
 				c
 					.records(R)

@@ -4,7 +4,8 @@
  * test chain (helpers/asset-payments-anchor.ts). S pays R HTLC 0 (a 1,000
  * sat carrier), R decides it and S's host refuses the fulfil; the
  * commitment is broadcast through R's backend and stays in R's mempool
- * across blocks (`stall`). The watcher's rate is 10 sat/vB unless set.
+ * across blocks (`stall`). Its entry in the mempool starts the first
+ * pass. The watcher's rate is 10 sat/vB unless set.
  *
  * - G1 (5, 6) (guard, green at base; control N1): the switch off after
  *   the payment: S's commitment in R's mempool two blocks; the builder's
@@ -45,7 +46,7 @@ import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { chainOf } from './helpers/asset-payments-chain';
 import { expiryOf, pay } from './helpers/asset-payments-sponsor';
-import { paid, pooled, stall } from './helpers/asset-payments-raise';
+import { paid, pooled } from './helpers/asset-payments-raise';
 import {
 	heldWorld,
 	held,
@@ -61,6 +62,7 @@ import {
 	anchorKids,
 	anchorOf,
 	anchorSpends,
+	block,
 	builderClaims,
 	commitmentFee,
 	fundingValueOf,
@@ -143,8 +145,8 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 			const R = w.R;
 			const parent = await inMempool(w, w.S);
 			const { index } = anchorOf(w, R, parent);
-			await stall(w, w.book.tip + 1);
-			await stall(w, w.book.tip + 1);
+			await block(w, w.book.tip + 1);
+			await block(w, w.book.tip + 1);
 			expect(
 				builderClaims(w, R, parent).filter((x) => 'anchor' in x)
 			).to.deep.equal([]);
@@ -161,7 +163,10 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 				wrap: rec.wrap
 			});
 			const R = c.R;
-			const { parent, index, holder } = await staged(c, 'S');
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			const parent = c.exit(c.S);
+			const { index, holder } = anchorOf(c, R, parent);
 			expect(holder).to.equal('remote');
 			expect(status(c, R).needed, 'before the pass').to.equal(4);
 			await prune(c, R);
@@ -185,8 +190,8 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 				}
 				return send(raw);
 			};
-			await stall(c, c.book.tip + 1);
 			const tip = c.book.tip;
+			expect((await inMempool(c, c.S)).getId()).to.equal(parent.getId());
 			const kids = anchorKids(c, R, parent);
 			expect(kids, 'child 0 recorded').to.have.length(1);
 			const [k0] = kids;
@@ -233,7 +238,6 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 			const R = c.R;
 			const { parent, index, holder } = await staged(c, 'R');
 			expect(holder).to.equal('local');
-			await stall(c, c.book.tip + 1);
 			const [k0] = anchorKids(c, R, parent);
 			expect(k0, 'child 0').to.not.equal(undefined);
 			expect(inputText(k0.ins[0])).to.equal(parent.getId() + ':' + index);
@@ -255,17 +259,16 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 			});
 			const R = c.R;
 			const { parent } = await staged(c, 'S');
-			await stall(c, c.book.tip + 1);
 			const h = c.book.tip;
 			const [k0] = anchorKids(c, R, parent);
 			expect(k0.ins).to.have.length(3);
 			c.rate[R] = 20;
 			for (let x = h + 1; x <= h + 5; x++) {
-				await stall(c, x);
+				await block(c, x);
 				expect(anchorKids(c, R, parent), 'no child at ' + x).to.have.length(1);
 			}
 			expect(linesOf(c, R, ANCHOR_WAITS)).to.deep.equal([]);
-			await stall(c, h + 6);
+			await block(c, h + 6);
 			const kids = anchorKids(c, R, parent);
 			expect(kids, 'child 1').to.have.length(2);
 			const k1 = kids[1];
@@ -292,7 +295,7 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 			expect(f1 / k1.virtualSize()).to.be.above(f0 / k0.virtualSize());
 			expect(pooled(c, R, k1)).to.equal(true);
 			expect(pooled(c, R, k0)).to.equal(false);
-			await stall(c, h + 12);
+			await block(c, h + 12);
 			expect(anchorKids(c, R, parent)).to.have.length(2);
 			expect(linesOf(c, R, ANCHOR_WAITS)).to.deep.equal([]);
 			expect(pooled(c, R, k1)).to.equal(true);
@@ -311,25 +314,27 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 			const R = c.R;
 			const { parent } = await staged(c, 'S');
 			const E = expiryOf(c, 0);
-			await stall(c, E - 18, { skip: true });
 			expect(anchorKids(c, R, parent), 'child 0').to.have.length(1);
 			c.rate[R] = 20;
-			await stall(c, E - 17);
-			expect(anchorKids(c, R, parent), 'not due at 1 block').to.have.length(1);
-			await stall(c, E - 16);
-			expect(anchorKids(c, R, parent), 'child 1 at 2 blocks').to.have.length(2);
+			await block(c, E - 18, { skip: true });
+			expect(anchorKids(c, R, parent), 'child 1').to.have.length(2);
 			c.rate[R] = 30;
-			await stall(c, E - 15);
-			expect(anchorKids(c, R, parent)).to.have.length(2);
-			await stall(c, E - 14);
+			await block(c, E - 17);
+			expect(anchorKids(c, R, parent), 'not due at 1 block').to.have.length(2);
+			await block(c, E - 16);
+			expect(anchorKids(c, R, parent), 'child 2 at 2 blocks').to.have.length(3);
+			c.rate[R] = 45;
+			await block(c, E - 15);
+			expect(anchorKids(c, R, parent)).to.have.length(3);
+			await block(c, E - 14);
 			const kids = anchorKids(c, R, parent);
-			expect(kids, 'child 2 at 2 blocks').to.have.length(3);
-			expect(kids.map((k) => k.locktime)).to.deep.equal([
+			expect(kids, 'child 3 at 2 blocks').to.have.length(4);
+			expect(kids.slice(1).map((k) => k.locktime)).to.deep.equal([
 				E - 18,
 				E - 16,
 				E - 14
 			]);
-			expect(pooled(c, R, kids[2])).to.equal(true);
+			expect(pooled(c, R, kids[3])).to.equal(true);
 		});
 	});
 
@@ -341,7 +346,6 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 			});
 			const R = c.R;
 			const { parent, index } = await staged(c, 'S');
-			await stall(c, c.book.tip + 1);
 			const [k0] = anchorKids(c, R, parent);
 			c.drop(R, k0.getId());
 			expect(pooled(c, R, k0)).to.equal(false);
@@ -350,7 +354,7 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 			const selects = c.selects[R].length;
 			const sent = anchorSpends(c, R, parent, index).length;
 			const restores = c.restores[R].length;
-			await stall(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			expect(anchorKids(c, R, parent), 'no child 1').to.have.length(1);
 			expect(pooled(c, R, k0), 'child 0 again').to.equal(true);
 			expect(anchorSpends(c, R, parent, index).length).to.be.above(sent);

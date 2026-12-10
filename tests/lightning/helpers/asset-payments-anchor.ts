@@ -9,9 +9,9 @@ import { createHash } from 'crypto';
 import { Transaction } from 'bitcoinjs-lib';
 import type { IFinalOutputClaim } from '../../../src/lightning/chain/final-output-claims';
 import { matchedAssetPayoutViews } from '../../../src/lightning/chain/asset-splice-output-view';
-import { DESTINATION } from './asset-payments-chain';
+import { DESTINATION, chainOf } from './asset-payments-chain';
 import { notImplemented, type ISponsorWorld } from './asset-payments-sponsor';
-import { RBF } from './asset-payments-raise';
+import { RBF, stall } from './asset-payments-raise';
 import { member } from './asset-payments-held';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -31,7 +31,37 @@ export const anchorChildKey = (txid: string, n: number): string =>
 export const anchorEndedKey = (txid: string, index: number): string =>
 	sha('asset-anchor-ended/' + txid + ':' + index);
 
-/** Side `holder`'s commitment, broadcast through side i's backend (R by default). */
+/**
+ * Settles until no claim call of the profile runs on either side (the
+ * node's `profileClaimCalls`, the anchor's hook among them) for two
+ * rounds: their wallet calls outlast a block's settle.
+ */
+export async function passes(c: ISponsorWorld): Promise<void> {
+	let quiet = 0;
+	for (let n = 0; n < 60 && quiet < 2; n++) {
+		await c.w.settle();
+		const busy = ([0, 1] as const).some(
+			(i) =>
+				(((c.node(i) as Any).profileClaimCalls as Set<string>)?.size ?? 0) > 0
+		);
+		quiet = busy ? 0 : quiet + 1;
+	}
+}
+
+/** `stall` (helpers/asset-payments-raise.ts), then the anchor's passes settled. */
+export async function block(
+	c: ISponsorWorld,
+	to: number,
+	o: { skip?: boolean } = {}
+): Promise<void> {
+	await stall(c, to, o);
+	await passes(c);
+}
+
+/**
+ * Side `holder`'s commitment, broadcast through side i's backend (R by
+ * default); the pass its entry starts settled.
+ */
 export async function inMempool(
 	c: ISponsorWorld,
 	holder: 0 | 1,
@@ -39,6 +69,7 @@ export async function inMempool(
 ): Promise<Transaction> {
 	const parent = c.exit(holder);
 	await (c.node(i) as Any)._chainBackend.broadcastTransaction(parent.toHex());
+	await passes(c);
 	return parent;
 }
 
@@ -190,4 +221,15 @@ export function anchorModule(): { assetAnchorClaim: (...a: Any[]) => unknown } {
 	if (typeof found?.assetAnchorClaim !== 'function')
 		notImplemented('assetAnchorClaim');
 	return found;
+}
+
+/**
+ * `drop` (helpers/asset-payments-sponsor.ts), and side i's chain forgets
+ * the transaction's history too, as a server forgets an evicted one, so
+ * the funding scan reads the spend that stands.
+ */
+export function evict(c: ISponsorWorld, i: 0 | 1, txid: string): void {
+	c.drop(i, txid);
+	const chain = chainOf(c.node(i)) as Any;
+	for (const set of chain.byScript.values()) set.delete(txid);
 }

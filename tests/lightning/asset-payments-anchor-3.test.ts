@@ -32,7 +32,7 @@ import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { chainOf, PERMISSIVE } from './helpers/asset-payments-chain';
 import { expiryOf, pay } from './helpers/asset-payments-sponsor';
-import { pooled, stall } from './helpers/asset-payments-raise';
+import { pooled } from './helpers/asset-payments-raise';
 import {
 	heldWorld,
 	held,
@@ -47,7 +47,9 @@ import {
 	anchorClaimOf,
 	anchorKids,
 	anchorOf,
+	block,
 	builderClaims,
+	passes,
 	inMempool,
 	inputText
 } from './helpers/asset-payments-anchor';
@@ -67,7 +69,6 @@ async function childZero(c: IHeldWorld): Promise<{
 	c.refuseFulfils(c.R);
 	await pay(c, 0);
 	const parent = await inMempool(c, c.S);
-	await stall(c, c.book.tip + 1);
 	const [k0] = anchorKids(c, c.R, parent);
 	if (!k0) throw new Error('anchor: no child 0');
 	return { parent, k0, h: c.book.tip };
@@ -93,14 +94,14 @@ describe('Routed asset payments: the anchor child of a revoked commitment, acros
 			const revoked = revokedOfS(c);
 			const { index, holder } = anchorOf(c, R, revoked);
 			expect(holder).to.equal('remote');
-			// R's view of S's commitment, unsigned: admitted as 6b's K4 mines it.
-			chainOf(c.node(R)).admit(revoked, PERMISSIVE);
 			const needs = builderClaims(c, R, revoked)
 				.filter((x) => !('anchor' in x) && (x.need ?? 0) > 0)
 				.map((x) => x.need);
 			expect(needs, 'the penalty').to.deep.equal([4]);
 			expect(anchorClaimOf(c, R, revoked).need, 'the anchor').to.equal(2);
-			await stall(c, c.book.tip + 1);
+			// R's view of S's commitment, unsigned: admitted as 6b's K4 mines it.
+			chainOf(c.node(R)).admit(revoked, PERMISSIVE);
+			await passes(c);
 			const [k0] = anchorKids(c, R, revoked);
 			expect(k0, 'child 0').to.not.equal(undefined);
 			expect(inputText(k0.ins[0])).to.equal(revoked.getId() + ':' + index);
@@ -121,16 +122,17 @@ describe('Routed asset payments: the anchor child of a revoked commitment, acros
 			// The network's mempool still holds both.
 			await backendOf(c, R).broadcastTransaction(parent.toHex());
 			await backendOf(c, R).broadcastTransaction(k0.toHex());
+			await passes(c);
 			await prune(c, R);
 			const first = held(c, R);
 			for (const x of [...k0.ins.slice(1).map(inputText), k0.getId() + ':0'])
 				expect(first.has(x), 'held at the first read ' + x).to.equal(true);
 			c.rate[R] = 20;
 			for (let x = h + 1; x <= h + 5; x++) {
-				await stall(c, x);
+				await block(c, x);
 				expect(anchorKids(c, R, parent), 'no child at ' + x).to.have.length(1);
 			}
-			await stall(c, h + 6);
+			await block(c, h + 6);
 			const kids = anchorKids(c, R, parent);
 			expect(kids, 'child 1 at h + 6').to.have.length(2);
 			expect(kids[1].ins.slice(1, 3).map(inputText)).to.deep.equal(
@@ -152,8 +154,9 @@ describe('Routed asset payments: the anchor child of a revoked commitment, acros
 			await c.restart(R);
 			await backendOf(c, R).broadcastTransaction(parent.toHex());
 			expect(pooled(c, R, k0)).to.equal(false);
+			await passes(c);
 			await prune(c, R);
-			await stall(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			expect(pooled(c, R, k0), 'child 0 again').to.equal(true);
 			expect(anchorKids(c, R, parent)).to.have.length(1);
 		});
@@ -170,28 +173,30 @@ describe('Routed asset payments: the anchor child of a revoked commitment, acros
 			const R = c.R;
 			c.refuseFulfils(R);
 			await pay(c, 0);
-			await stall(c, c.book.tip + 10);
+			await block(c, c.book.tip + 10);
 			await pay(c, 1);
 			const E = expiryOf(c, 0);
 			expect(expiryOf(c, 1)).to.equal(E + 10);
 			expect(status(c, R).needed, 'before').to.equal(6);
-			const parent = await inMempool(c, c.S);
 			c.failSelects[R] = 1;
-			await stall(c, E - 19, { skip: true });
+			const parent = await inMempool(c, c.S);
 			expect(anchorKids(c, R, parent)).to.deep.equal([]);
 			expect(linesOf(c, R, ANCHOR_WAITS)).to.have.length(1);
 			expect(status(c, R).needed, 'in the mempool').to.equal(6);
-			await stall(c, E - 18);
+			await block(c, c.book.tip + 1);
 			expect(anchorKids(c, R, parent), 'one child').to.have.length(1);
 			expect(status(c, R).needed, 'after it').to.equal(4);
 			c.rate[R] = 20;
-			await stall(c, E - 17);
-			expect(anchorKids(c, R, parent)).to.have.length(1);
-			await stall(c, E - 16);
+			await block(c, E - 18, { skip: true });
+			expect(anchorKids(c, R, parent), 'child 1').to.have.length(2);
+			c.rate[R] = 30;
+			await block(c, E - 17);
+			expect(anchorKids(c, R, parent)).to.have.length(2);
+			await block(c, E - 16);
 			expect(
 				anchorKids(c, R, parent),
-				'child 1 two blocks on, by the earlier expiry'
-			).to.have.length(2);
+				'child 2 two blocks on, by the earlier expiry'
+			).to.have.length(3);
 		});
 	});
 
@@ -204,7 +209,7 @@ describe('Routed asset payments: the anchor child of a revoked commitment, acros
 			const R = c.R;
 			c.refuseFulfils(R);
 			await pay(c, 0);
-			const parent = await inMempool(c, c.S);
+			const parent = c.exit(c.S);
 			const { index } = anchorOf(c, R, parent);
 			const backend = backendOf(c, R);
 			const send = backend.broadcastTransaction.bind(backend);
@@ -220,14 +225,14 @@ describe('Routed asset payments: the anchor child of a revoked commitment, acros
 				}
 				return send(raw);
 			};
-			await stall(c, c.book.tip + 1);
+			await inMempool(c, c.S);
 			const [k0] = anchorKids(c, R, parent);
 			expect(k0, 'child 0 recorded').to.not.equal(undefined);
 			expect(throwOnce).to.equal(false);
 			expect(pooled(c, R, k0)).to.equal(false);
 			expect(status(c, R).needed, 'after the record').to.equal(2);
 			await prune(c, R);
-			await stall(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			expect(pooled(c, R, k0), 'sent again').to.equal(true);
 			expect(anchorKids(c, R, parent), 'no child 1').to.have.length(1);
 		});

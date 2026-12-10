@@ -32,13 +32,14 @@ import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { chainOf, PERMISSIVE } from './helpers/asset-payments-chain';
 import { pay } from './helpers/asset-payments-sponsor';
-import { paid, pooled, stall } from './helpers/asset-payments-raise';
+import { paid, pooled } from './helpers/asset-payments-raise';
 import {
 	heldWorld,
 	held,
 	kept,
 	linesOf,
 	prune,
+	status,
 	turns,
 	type IHeldWorld
 } from './helpers/asset-payments-held';
@@ -48,7 +49,9 @@ import {
 	anchorKids,
 	anchorOf,
 	anchorSpends,
+	block,
 	commitmentFee,
+	evict,
 	fundingValueOf,
 	inMempool,
 	inputText,
@@ -68,7 +71,6 @@ async function childZero(c: IHeldWorld): Promise<{
 	c.refuseFulfils(c.R);
 	await pay(c, 0);
 	const parent = await inMempool(c, c.S);
-	await stall(c, c.book.tip + 1);
 	const [k0] = anchorKids(c, c.R, parent);
 	if (!k0) throw new Error('anchor: no child 0');
 	return { parent, index: anchorOf(c, c.R, parent).index, k0, h: c.book.tip };
@@ -99,7 +101,7 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			const R = c.R;
 			const { parent, index, k0, h } = await childZero(c);
 			c.rate[R] = 20;
-			await stall(c, h + 5, { skip: true });
+			await block(c, h + 5, { skip: true });
 			const backend = (c.node(R) as Any)._chainBackend;
 			const send = backend.broadcastTransaction.bind(backend);
 			let throwOnce = true;
@@ -115,7 +117,7 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 				}
 				return send(raw);
 			};
-			await stall(c, h + 6);
+			await block(c, h + 6);
 			const kids = anchorKids(c, R, parent);
 			expect(kids, 'child 1 recorded').to.have.length(2);
 			const k1 = kids[1];
@@ -123,10 +125,10 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			expect(pooled(c, R, k1)).to.equal(false);
 			expect(pooled(c, R, k0), 'child 0 stands').to.equal(true);
 			await prune(c, R);
-			await stall(c, h + 7);
+			await block(c, h + 7);
 			expect(pooled(c, R, k1), 'child 1 sent').to.equal(true);
 			expect(pooled(c, R, k0), 'replaced').to.equal(false);
-			await stall(c, h + 12);
+			await block(c, h + 12);
 			expect(anchorKids(c, R, parent)).to.have.length(2);
 			expect(linesOf(c, R, ANCHOR_WAITS)).to.deep.equal([]);
 			expect(pooled(c, R, k1)).to.equal(true);
@@ -166,7 +168,7 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			);
 			chainOf(c.node(R)).admit(other, PERMISSIVE);
 			const sent = anchorSpends(c, R, parent, index).length;
-			for (let x = h + 1; x <= h + 5; x++) await stall(c, x);
+			for (let x = h + 1; x <= h + 5; x++) await block(c, x);
 			expect(
 				anchorKids(c, R, parent),
 				'no child before the due pass'
@@ -175,7 +177,7 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 				anchorSpends(c, R, parent, index).length,
 				'not sent again'
 			).to.equal(sent);
-			await stall(c, h + 6);
+			await block(c, h + 6);
 			const kids = anchorKids(c, R, parent);
 			expect(kids, 'child 1').to.have.length(2);
 			const k1 = kids[1];
@@ -199,8 +201,8 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			const R = c.R;
 			const { parent, k0 } = await childZero(c);
 			const coins = k0.ins.slice(1).map(inputText);
-			c.drop(R, k0.getId());
-			c.drop(R, parent.getId());
+			evict(c, R, k0.getId());
+			evict(c, R, parent.getId());
 			await prune(c, R);
 			const keptBefore = [...kept(c, R)].sort();
 			const selects = c.selects[R].length;
@@ -208,28 +210,28 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			const own = await inMempool(c, c.R);
 			const { index, holder } = anchorOf(c, R, own);
 			expect(holder).to.equal('local');
-			await stall(c, c.book.tip + 1);
 			const [mine] = anchorKids(c, R, own);
 			expect(mine, "child 0 of R's own").to.not.equal(undefined);
 			expect(inputText(mine.ins[0])).to.equal(own.getId() + ':' + index);
 			expect(mine.ins.slice(1).map(inputText)).to.deep.equal(coins);
 			expect(c.selects[R].length, 'no selection').to.equal(selects);
-			expect(
-				c.restores[R].slice(restores).some(
-					(r) =>
-						r.ok &&
-						r.spentBy?.includes(k0.getId()) &&
-						coins.every((x) => r.inputs.includes(x))
-				),
-				'restored by name'
-			).to.equal(true);
+			for (const x of coins)
+				expect(
+					c.restores[R]
+						.slice(restores)
+						.some(
+							(r) =>
+								r.ok && r.spentBy?.includes(k0.getId()) && r.inputs.includes(x)
+						),
+					'restored by name ' + x
+				).to.equal(true);
 			expect(pooled(c, R, mine)).to.equal(true);
 			await prune(c, R);
 			expect([...kept(c, R)].sort(), 'kept unchanged').to.deep.equal(
 				keptBefore
 			);
 			const H = await c.mine(own);
-			await stall(c, H + 6);
+			await block(c, H + 6);
 			const funding = point(inputText(own.ins[0]));
 			expect(
 				c
@@ -254,6 +256,7 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			const R = c.R;
 			c.refuseFulfils(R);
 			await pay(c, 0);
+			expect(status(c, R).needed).to.equal(4);
 			await prune(c, R);
 			const keptBefore = kept(c, R);
 			expect(keptBefore.size).to.equal(4);
@@ -261,7 +264,6 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			const bigAt = big.tx_hash + ':' + big.tx_pos;
 			expect(keptBefore.has(bigAt)).to.equal(false);
 			const parent = await inMempool(c, c.S);
-			await stall(c, c.book.tip + 1);
 			const [k0] = anchorKids(c, R, parent);
 			expect(k0, 'child 0').to.not.equal(undefined);
 			const coins = k0.ins.slice(1).map(inputText);

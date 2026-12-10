@@ -35,7 +35,7 @@ import { preimageOf, withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { internals } from './helpers/asset-payments-node';
 import { pay } from './helpers/asset-payments-sponsor';
-import { stall } from './helpers/asset-payments-raise';
+
 import {
 	heldWorld,
 	held,
@@ -61,7 +61,9 @@ import {
 	anchorModule,
 	anchorOf,
 	anchorSpends,
-	inMempool
+	block,
+	inMempool,
+	passes
 } from './helpers/asset-payments-anchor';
 import { ChannelManager } from '../../src/lightning/channel/channel-manager';
 import { Channel } from '../../src/lightning/channel/channel';
@@ -231,8 +233,8 @@ describe("Routed asset payments: the anchor child's guards, count and refusals (
 			await pay(c, 0);
 			const parent = await inMempool(c, S, S);
 			const { index } = anchorOf(c, S, parent);
-			await stall(c, c.book.tip + 1);
-			await stall(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			expect(anchorSpends(c, S, parent, index)).to.deep.equal([]);
 			expect(status(c, S).needed).to.equal(0);
 			await prune(c, S);
@@ -274,15 +276,15 @@ describe("Routed asset payments: the anchor child's guards, count and refusals (
 			c.refuseFulfils(R);
 			await pay(c, 0);
 			expect(status(c, R).needed, 'before the broadcast').to.equal(4);
-			const parent = await inMempool(c, c.S);
 			c.failSelects[R] = 1;
-			await stall(c, c.book.tip + 1);
+			const parent = await inMempool(c, c.S);
 			expect(anchorKids(c, R, parent)).to.deep.equal([]);
 			expect(status(c, R).needed, 'the selection refused').to.equal(4);
-			await stall(c, c.book.tip + 1);
+			await block(c, c.book.tip + 1);
 			expect(anchorKids(c, R, parent)).to.have.length(1);
 			expect(status(c, R).needed, 'after child 0').to.equal(2);
 			await c.mine(parent);
+			await passes(c);
 			expect(status(c, R).needed, 'mined').to.equal(2);
 		});
 	});
