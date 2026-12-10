@@ -14,6 +14,9 @@
  * - W12: `buildFundingTransaction` of the free balance plus one sat with
  *   two coins kept: T1 with need and free; beyond the kept coins too, the
  *   wallet's own text.
+ * - W13 (pin): a kept coin an owed transaction renews through
+ *   `pledgeTransactionInputs` leaves the kept set, and the next read keeps
+ *   another; the renewed coin stays pledged.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -22,7 +25,10 @@ import { expect } from 'chai';
 import * as bitcoin from 'bitcoinjs-lib';
 import { Transaction } from 'bitcoinjs-lib';
 import { TestChain, TestChainBackend } from '../helpers/auxiliary-chain';
-import { chainWallet, type IChainWallet } from '../helpers/auxiliary-fee-wallet';
+import {
+	chainWallet,
+	type IChainWallet
+} from '../helpers/auxiliary-fee-wallet';
 import { member } from '../helpers/asset-payments-held';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -99,7 +105,7 @@ async function took(p: Any, sel: Promise<Any>): Promise<string[]> {
 const T1 = (n: number): string =>
 	`SPONSOR_COINS_RESERVED: the wallet keeps ${n} confirmed coin(s) of at least 3330 sat for asset HTLC claims on the chain; `;
 
-describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W12)', function () {
+describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W13)', function () {
 	this.timeout(60000);
 
 	it('W9. four reads in a row keep the same two coins, with no freeze or unfreeze write after the first', async () => {
@@ -137,9 +143,9 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 				x.p.selectFeeBumpInputs(1_000n, 2_500, { confirmedOnly: true })
 			)
 		).to.deep.equal([key(x.coins[60_000])]);
-		expect(await took(x.p, x.p.selectSpliceInputs(50_000n, 2_500))).to.deep.equal([
-			key(x.coins[60_000])
-		]);
+		expect(
+			await took(x.p, x.p.selectSpliceInputs(50_000n, 2_500))
+		).to.deep.equal([key(x.coins[60_000])]);
 		expect(frozen(x, x.coins[4_000])).to.equal(false);
 		// The rule answers; the wallet refuses the kept freeze once.
 		mode = 'answer';
@@ -163,6 +169,30 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 		expect([...member<Set<string>>(x.p, 'sponsorKept')]).to.deep.equal([
 			key(x.coins[4_000])
 		]);
+	});
+
+	it('W13 (pin). a kept coin an owed transaction renews leaves the kept set; the next read keeps another', async () => {
+		const x = world('w13', [2_000, 4_000, 5_000, 60_000]);
+		give(x.p, () => ({
+			held: new Set<string>(),
+			spends: 1,
+			coinSatoshis: 3_330n
+		}));
+		await x.p.prunePledges();
+		expect([...member<Set<string>>(x.p, 'sponsorKept')]).to.deep.equal([
+			key(x.coins[4_000])
+		]);
+		const draft = new Transaction();
+		draft.addInput(x.coins[4_000].getHash(), 0);
+		draft.addOutput(x.w.script, 0);
+		await x.p.pledgeTransactionInputs(draft.toHex());
+		expect(member<Set<string>>(x.p, 'sponsorKept').size).to.equal(0);
+		await x.p.prunePledges();
+		expect([...member<Set<string>>(x.p, 'sponsorKept')]).to.deep.equal([
+			key(x.coins[5_000])
+		]);
+		expect(frozen(x, x.coins[4_000])).to.equal(true);
+		expect(x.p.pledged.has(key(x.coins[4_000]))).to.equal(true);
 	});
 
 	it('W11. a directed splice-in naming a kept coin is refused with T1 naming the outpoint', async () => {

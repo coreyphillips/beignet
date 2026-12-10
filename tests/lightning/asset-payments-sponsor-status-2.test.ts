@@ -9,7 +9,9 @@
  * - S2: S's commitment mined, R's first selection failing: `needed` 2
  *   for R's claim with no coin kept, 1 once its selection is kept and the
  *   claim waits in the mempool, 0 once its output is spent 6 deep.
- * - S3: the ledger read throws twice: T3 once, the last count answered.
+ * - S3: the ledger read throws twice: T3 once, the last count answered;
+ *   pin (NIT-5): at the watcher's rate of 20 sat/vB the status says 20
+ *   and a coin of 7,730 sat.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -96,6 +98,13 @@ describe('Routed asset payments: the sponsor count from the chain and its faults
 				T3 + 'test: the ledger read fails'
 			]);
 			expect(status(c, R).needed).to.equal(2);
+			// Pin (v1.1 NIT-5): the rate and the coin are the watcher's.
+			c.rate[R] = 20;
+			const at20 = status(c, R);
+			expect([at20.ratePerVbyte, at20.coinSatoshis]).to.deep.equal([
+				20,
+				7_730n
+			]);
 		});
 	});
 });
