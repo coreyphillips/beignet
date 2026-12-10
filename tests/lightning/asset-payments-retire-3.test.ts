@@ -21,6 +21,16 @@
  *   its coin listed (6b's R5 world): at the restart's pass and the next,
  *   alive (restored through `spentBy`), the payout sent byte for byte; no
  *   host retirement, no record, no T5.
+ * - D13 (pin of the worker's mutant R-SAMETIP, v1.1 SHOULD-2): the coin
+ *   gone at T0, then the watcher's recheck at the same tip reads it gone
+ *   again: nothing retired until T0 + 1.
+ * - D14 (pin of the worker's mutant R-NOCLEAR, v1.1 SHOULD-2): the coin
+ *   hidden from R's listing for one pass, listed at the next, hidden again
+ *   at the third: T5 at the first and third, alive at the second, nothing
+ *   retired.
+ * - D15 (pin of the worker's mutant R-RECCLEAR, v1.1 SHOULD-2): D1 to
+ *   generation 1, then generation 1's coin gone too: T5 at its first gone
+ *   pass, still generation 1; generation 2 at the pass after.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -42,12 +52,14 @@ import {
 	held,
 	point,
 	prune,
+	turns,
 	type IHeldWorld
 } from './helpers/asset-payments-held';
 import {
 	generationOf,
 	goneClaim,
 	goneCoin,
+	hideCoins,
 	recordOf,
 	restoresOf,
 	retiredKey,
@@ -242,6 +254,84 @@ describe('Routed asset payments: the interrupted retirement and the start order 
 			expect(host.calls).to.deep.equal([]);
 			expect(c.waits(R).slice(w)).to.deep.equal([]);
 			expect(generationOf(c, R, at)).to.equal(0);
+		});
+	});
+
+	it('D13 (SHOULD-2). the coin gone at T0, a recheck at the same tip: still generation 0, retired at T0 + 1', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 6,
+				coins: { R: [50_000, 40_000] }
+			});
+			const R = c.R;
+			const host = retiring(c, R);
+			const g = await goneClaim(c);
+			expect(c.waits(R).slice(g.w)).to.deep.equal([t5(c.w.p.id, g.at)]);
+			(
+				c.node(R) as unknown as {
+					chainWatcher: { recheckAllWatches(): void };
+				}
+			).chainWatcher.recheckAllWatches();
+			await turns();
+			await turns();
+			expect(host.calls).to.deep.equal([]);
+			expect(generationOf(c, R, g.at)).to.equal(0);
+			await stall(c, g.T0 + 1);
+			expect(host.calls).to.have.length(1);
+			expect(generationOf(c, R, g.at)).to.equal(1);
+		});
+	});
+
+	it('D14 (SHOULD-2). gone, alive, gone at three passes: T5 at the first and third, nothing retired', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 6,
+				coins: { R: [50_000, 40_000] }
+			});
+			const R = c.R;
+			const id = c.w.p.id;
+			const host = retiring(c, R);
+			const hidden = hideCoins(c, R);
+			const { claim, at } = await stalledClaim(c);
+			const first = pointOf(claim.ins[1]);
+			await prune(c, R);
+			expect(held(c, R).has(first)).to.equal(true);
+			const w = c.waits(R).length;
+			for (const hide of [true, false, true]) {
+				if (hide) hidden.add(first);
+				else hidden.delete(first);
+				c.drop(R, claim.getId());
+				await stall(c, c.book.tip + 1);
+			}
+			expect(c.waits(R).slice(w)).to.deep.equal([t5(id, at), t5(id, at)]);
+			expect(host.calls).to.deep.equal([]);
+			expect(generationOf(c, R, at)).to.equal(0);
+		});
+	});
+
+	it("D15 (SHOULD-2). retired to generation 1, then generation 1's coin gone: T5 at its first pass, generation 2 at the next", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 6,
+				coins: { R: [50_000, 40_000, 30_000] }
+			});
+			const R = c.R;
+			const id = c.w.p.id;
+			const host = retiring(c, R);
+			const g = await goneClaim(c);
+			await stall(c, g.T0 + 1);
+			expect(generationOf(c, R, g.at)).to.equal(1);
+			const p1 = Transaction.fromBuffer(slotOf(c, R, g.at, 1)!);
+			await prune(c, R);
+			expect(held(c, R).has(pointOf(p1.ins[1]))).to.equal(true);
+			const w = c.waits(R).length;
+			await goneCoin(c, p1);
+			expect(c.waits(R).slice(w)).to.deep.equal([t5(id, g.at)]);
+			expect(generationOf(c, R, g.at)).to.equal(1);
+			expect(host.calls).to.have.length(1);
+			await stall(c, c.book.tip + 1);
+			expect(generationOf(c, R, g.at)).to.equal(2);
+			expect(host.calls).to.have.length(2);
 		});
 	});
 });

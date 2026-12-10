@@ -24,6 +24,9 @@
  *   frozen): refused; a listed coin that is no owned pledge: refused.
  * - W8 (v1.1 SHOULD-6, MUST-1's premise): a selected coin the rule does
  *   not hold: refused by the `spentBy` form; held, restored.
+ * - W9 (pin of the worker's mutant W-REUSED, v1.1 NIT-1): 'first' with
+ *   `replacementInputs` selects as without it: the reused 5,000 coin and
+ *   the free 100,000, not the kept 4,100 coin alone.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -123,7 +126,7 @@ async function restore(x: IWorld, t: Transaction): Promise<string> {
 	);
 }
 
-describe('Routed asset payments: the coin order and the restore of a held coin (#2187 Step 6c3, section 8 with v1.1, GW, W1 to W8)', function () {
+describe('Routed asset payments: the coin order and the restore of a held coin (#2187 Step 6c3, section 8 with v1.1, GW, W1 to W9)', function () {
 	this.timeout(60000);
 
 	it('GW (guard; control W1). no option: the free coins largest first, then the kept ones largest first', async () => {
@@ -253,5 +256,37 @@ describe('Routed asset payments: the coin order and the restore of a held coin (
 		expect(await restore(x, coin)).to.equal('refused: ' + NOT_OWNED);
 		await keep(x, 0, 4_030, new Set([key(coin)]));
 		expect(await restore(x, coin)).to.equal('restored 1');
+	});
+
+	it("W9 (NIT-1). 'first' with replacementInputs selects as without it: the reused coin alone, not a kept coin", async () => {
+		const x = world('w9', [5_000, 4_100, 50_000, 100_000]);
+		const reused = await pledged(x, 1_000n);
+		expect(reused.getId()).to.equal(x.coins[100_000].getId());
+		await keep(x, 2, 4_030);
+		expect(keptOf(x)).to.deep.equal(
+			[key(x.coins[4_100]), key(x.coins[5_000])].sort()
+		);
+		// The reused coin keeps its pledge between the two selections.
+		const pick = async (o: Any): Promise<string[]> => {
+			const v = await x.p.selectFeeBumpInputs(1_000n, RATE, {
+				confirmedOnly: true,
+				replacementInputs: [
+					{ txid: reused.getId(), vout: 0, sequence: 0xfffffffd }
+				],
+				...o
+			});
+			const got = (v.inputs as Any[]).map(
+				(i: Any): string =>
+					`${Transaction.fromBuffer(i.prevTx).getId()}:${i.prevOutputIndex}`
+			);
+			await x.p.releaseInputPledges(
+				got
+					.filter((g): boolean => g !== key(reused))
+					.map((g): Any => ({ txid: g.split(':')[0], vout: 0 }))
+			);
+			return got;
+		};
+		expect(await pick({})).to.deep.equal([key(reused)]);
+		expect(await pick({ sponsorCoins: 'first' })).to.deep.equal([key(reused)]);
 	});
 });

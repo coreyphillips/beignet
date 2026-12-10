@@ -19,6 +19,10 @@
  *   selection passing 'first'.
  * - O3: O1 to h + 6: child 0 is the change and the 50,000 coin (48,445
  *   out); one pass later `needed` 0 and nothing kept.
+ * - G1 also counts the reads of the retirement record: none with the switch
+ *   off (v1.1 NIT-3, the pin of the worker's mutant G-NIT3).
+ * - O3b (pin of the worker's mutant N-READ): O3 with the read of child
+ *   0's record throwing at h + 7: needed reads 1, too many, never too few.
  * - O4: R's coins 6,000, 6,000 and 20,000, the two 6,000 coins kept: the
  *   claim takes a 6,000 coin (change 3,410); child 0 is the change alone;
  *   one pass later `needed` 0 and nothing kept: the other 6,000 and the
@@ -38,6 +42,7 @@ import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { carrierSat, outputOfValue } from './helpers/asset-payments-chain';
 import { outpointOf, pay } from './helpers/asset-payments-sponsor';
 import {
+	childKey,
 	children,
 	pointOf,
 	selectDirect,
@@ -116,6 +121,20 @@ describe('Routed asset payments: the coin a claim of the profile takes and the c
 		const big = coinOf(w, R, 100_000);
 		const parent = w.exit(w.S);
 		const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+		// v1.1 NIT-3 (pin of the worker's mutant G-NIT3): no generation read.
+		const store = w.store(R) as unknown as {
+			finalSponsoredClaim(id: string, key: string, raw?: string): unknown;
+		};
+		const read = store.finalSponsoredClaim.bind(store);
+		let generationReads = 0;
+		store.finalSponsoredClaim = (
+			id: string,
+			key: string,
+			raw?: string
+		): unknown => {
+			if (key === retiredKey(at, 0)) generationReads++;
+			return read(id, key, raw);
+		};
 		const h = await w.mine(parent);
 		const sent = w.spends(R, at);
 		expect(sent, 'the claim at h').to.have.length.at.least(1);
@@ -132,6 +151,7 @@ describe('Routed asset payments: the coin a claim of the profile takes and the c
 			w.records(R).filter((r) => r.template === retiredKey(at, 0))
 		).to.deep.equal([]);
 		expect(w.restores[R]).to.deep.equal([]);
+		expect(generationReads).to.equal(0);
 	});
 
 	it("O1. R's coins 100,000, 50,000 and 5,000, S's commitment mined: R's claim takes the 5,000 coin (change 2,410) with 'first'; after the next pass and prune the 50,000 coin kept, the 100,000 coin free", async () => {
@@ -218,6 +238,50 @@ describe('Routed asset payments: the coin a claim of the profile takes and the c
 			await prune(c, R);
 			expect([...kept(c, R)]).to.deep.equal([]);
 			expect(frozen(c, R, big)).to.equal(false);
+		});
+	});
+
+	it("O3b (pin of the worker's mutant N-READ). O3 with the read of child 0's record throwing at h + 7: needed reads 1, too many, never too few", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [100_000, 50_000, 5_000] }
+			});
+			const R = c.R;
+			const mid = coinOf(c, R, 50_000);
+			const big = coinOf(c, R, 100_000);
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			await prune(c, R);
+			const parent = c.exit(c.S);
+			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+			const h = await c.mine(parent);
+			const claim: Transaction = c.spends(R, at).slice(-1)[0];
+			await stall(c, h + 6, { skip: true });
+			const kids = children(c, R, claim);
+			expect(kids).to.have.length(1);
+			expect(kids[0].ins.map(pointOf)).to.deep.equal([
+				`${claim.getId()}:1`,
+				mid
+			]);
+			// 1.5: a read of child 0's record that throws reads not raised.
+			const store = c.store(R) as unknown as {
+				finalSponsoredClaim(id: string, key: string, raw?: string): unknown;
+			};
+			const read = store.finalSponsoredClaim.bind(store);
+			const k0 = childKey(claim.getId(), 0);
+			store.finalSponsoredClaim = (
+				id: string,
+				key: string,
+				raw?: string
+			): unknown => {
+				if (key === k0 && raw === undefined)
+					throw new Error('test: the child record read throws');
+				return read(id, key, raw);
+			};
+			await stall(c, h + 7);
+			expect(status(c, R).needed).to.equal(1);
+			expect(big).to.not.equal(undefined);
 		});
 	});
 

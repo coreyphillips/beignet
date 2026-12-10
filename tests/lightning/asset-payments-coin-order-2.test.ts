@@ -24,6 +24,8 @@
  *   `[change, B]`; child 1 dropped and a free 50,000 coin funded; at
  *   h + 18 child 2, still dust with B, reuses A before any new coin:
  *   `[change, B, A]`, A restored through `spentBy`.
+ * - O6b (pin of the worker's mutant C-OLDER-ALWAYS): O6 with B 40,000:
+ *   at h + 18 child 2 `[change, B]` is not dust, so A is not reused.
  * - O7: a penalty of S's revoked commitment's HTLC output: once its first
  *   raise is recorded, R's `needed` reads 2 (4 less the kept coin and the
  *   first raise).
@@ -375,6 +377,62 @@ describe('Routed asset payments: the coins of the raises and the selections with
 					(r) => r.ok && r.inputs.includes(A) && !!r.spentBy?.length
 				)
 			).to.equal(true);
+		});
+	});
+
+	it("O6b (pin of the worker's mutant C-OLDER-ALWAYS). O6 with B 40,000: at h + 18 child 2 is not dust with B, so A is not reused", async () => {
+		const refuse = new Set<string>();
+		await withPaymentsSwitch(async () => {
+			c = await raiseWorld(s, {
+				generation: 6,
+				coins: { R: [4_100, 6_000, 40_000] },
+				wrap: (p: Any): void => {
+					const restore = p.restoreFeeBumpInputs.bind(p);
+					p.restoreFeeBumpInputs = async (
+						inputs: { prevTx: Buffer; prevOutputIndex: number }[],
+						o?: unknown
+					): Promise<unknown> => {
+						for (const x of inputs) {
+							const point =
+								Transaction.fromBuffer(x.prevTx).getId() +
+								':' +
+								x.prevOutputIndex;
+							if (refuse.delete(point))
+								throw new Error('test: the restore is refused once');
+						}
+						return restore(inputs, o);
+					};
+				}
+			});
+			const R = c.R;
+			const A = coinOf(c, R, 6_000);
+			const B = coinOf(c, R, 40_000);
+			const small = coinOf(c, R, 4_100);
+			const { claim, h } = await stalledClaim(c);
+			const change = `${claim.getId()}:1`;
+			expect(pointOf(claim.ins[1])).to.equal(small);
+			await stall(c, h + 6, { skip: true });
+			const [k0] = children(c, R, claim);
+			expect(k0.ins.map(pointOf)).to.deep.equal([change, A]);
+			c.drop(R, k0.getId());
+			await stall(c, h + 7);
+			refuse.add(A);
+			await stall(c, h + 12, { skip: true });
+			const k1 = children(c, R, claim)[1];
+			expect(k1, 'child 1').to.not.equal(undefined);
+			expect(k1.ins.map(pointOf)).to.deep.equal([change, B]);
+			expect(refuse.size, 'A refused once').to.equal(0);
+			c.drop(R, k1.getId());
+			const restored = c.restores[R].length;
+			c.fund(R, 50_000);
+			await stall(c, h + 18, { skip: true });
+			const kids = children(c, R, claim);
+			expect(kids).to.have.length(3);
+			// 1.4: the older children's coins only before a new coin, when dust.
+			expect(kids[2].ins.map(pointOf)).to.deep.equal([change, B]);
+			expect(
+				c.restores[R].slice(restored).some((r) => r.inputs.includes(A))
+			).to.equal(false);
 		});
 	});
 
