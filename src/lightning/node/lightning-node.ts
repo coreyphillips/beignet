@@ -2055,6 +2055,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	>();
 	/** The channels (and '' for the whole read) whose fault was reported (T3). */
 	private readonly sponsorFaults = new Set<string>();
+	/** #2187 Step 6c1 (diff review NOTE-10): the owed swap fundings renewed once. */
+	private swapFundingsRenewed = false;
 	/** The sponsor rule's last answer (v1.1 MUST-6). */
 	private sponsorLast?: ISponsorCoinRule & { held: Set<string> };
 	/**
@@ -10638,6 +10640,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * a provider failure must not break block processing, and the next block
 	 * renews again.
 	 */
+	/** #2187 Step 6c1 (diff review NOTE-10): once a process; a read that throws is retried. */
+	private renewOwedSwapFundings(): void {
+		try {
+			for (const record of this.swapLedger?.unresolved() ?? [])
+				if (
+					record.direction === 'reverse' &&
+					(record.state === 'FUNDING' ||
+						record.state === 'FUNDING_BROADCAST') &&
+					record.fundingTxHex
+				)
+					this.renewTransactionPledges(record.fundingTxHex);
+			this.swapFundingsRenewed = true;
+		} catch (error) {
+			this.emitStructuredLog('chain', 'input_pledge_renewal_failed', {
+				error: (error as Error)?.message ?? String(error)
+			});
+		}
+	}
+
 	private renewTransactionPledges(txHex: string): void {
 		const provider = this.fundingProvider;
 		if (!provider?.pledgeTransactionInputs) return;
@@ -10721,6 +10742,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				error: (error as Error)?.message ?? String(error)
 			});
 		});
+		// #2187 Step 6c1 (diff review NOTE-10): the reverse swap fundings still
+		// owed are renewed right behind the first block renewal, as the owed
+		// fundings and splices are, so no coin of theirs adopted at a restart
+		// is kept for a fee bump.
+		if (!this.swapFundingsRenewed && this.profilePaymentsOn())
+			this.renewOwedSwapFundings();
 		// Self-heal the runtime index first. A disconnect purges a channel's
 		// barrier-held batch, and for a v2 open that suffix can be the
 		// TX_SIGNATURES release plus the funding broadcast: the fully signed

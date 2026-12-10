@@ -15,10 +15,15 @@
  *   each; in another world, R's commitment in the mempool, then dropped
  *   and S's mined: the tally holds only S's commitment's outputs.
  *
+ * - N10 (diff review NOTE-10): the first block renewal queues the
+ *   renewal of an owed reverse swap funding right behind it (a FUNDED
+ *   one is not), once a process.
+ *
  * Mutants are listed in the worker's mutants log (the worker's
  * mutants-<head>.log names each).
  */
 import { expect } from 'chai';
+import { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
@@ -91,6 +96,44 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 			c.drop(R, second[0].getId());
 			await stall(c, h + 2);
 			expect(status(c, R).needed, 'after sponsorFinalClaim').to.equal(1);
+		});
+	});
+
+	it('N10 (diff review NOTE-10). the first block renewal queues an owed reverse swap funding right behind it; once a process', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
+			const R = c.R;
+			const node = c.node(R) as Any;
+			const p = node.fundingProvider;
+			const order: string[] = [];
+			const renew = p.renewFinalOpeningPledges.bind(p);
+			p.renewFinalOpeningPledges = (): Promise<void> => {
+				order.push('renew');
+				return renew();
+			};
+			const owed = c.wallet[R].coins()[0];
+			const draft = new Transaction();
+			draft.addInput(Buffer.from(owed.tx_hash, 'hex').reverse(), owed.tx_pos);
+			draft.addOutput(c.wallet[R].script, 1_000);
+			const pledge = p.pledgeTransactionInputs.bind(p);
+			p.pledgeTransactionInputs = (raw: string): Promise<void> => {
+				if (raw === draft.toHex()) order.push('swap');
+				return pledge(raw);
+			};
+			node.swapLedger = {
+				unresolved: (): Any[] => [
+					{
+						direction: 'reverse',
+						state: 'FUNDING_BROADCAST',
+						fundingTxHex: draft.toHex()
+					},
+					{ direction: 'reverse', state: 'FUNDED', fundingTxHex: '00' }
+				]
+			};
+			node.swapFundingsRenewed = false;
+			node.retryPendingFundingBroadcasts();
+			node.retryPendingFundingBroadcasts();
+			expect(order).to.deep.equal(['renew', 'swap', 'renew']);
 		});
 	});
 
