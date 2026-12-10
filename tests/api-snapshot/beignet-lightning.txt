@@ -194,9 +194,11 @@ property IFinalOutputClaim.assetBalanceOutput?: boolean
 property IFinalOutputClaim.child?: (tx: bitcoinjs-lib#Transaction, inputIndex: number) => IFinalOutputClaim | null
 property IFinalOutputClaim.confirmAssetPayout?: (spend: bitcoinjs-lib#Transaction) => Promise<boolean>
 property IFinalOutputClaim.confirmedOnly?: boolean
+property IFinalOutputClaim.ended?: (spend: bitcoinjs-lib#Transaction) => void
 property IFinalOutputClaim.failBackDepth?: number
 property IFinalOutputClaim.htlcId?: bigint
 property IFinalOutputClaim.matchesAssetPayout?: (spend: bitcoinjs-lib#Transaction) => boolean
+property IFinalOutputClaim.need?: number
 property IFinalOutputClaim.outputIndex: number
 property IFinalOutputClaim.paymentHash?: Buffer
 property IFinalOutputClaim.raise?: (spend: bitcoinjs-lib#Transaction, at: { sourceHeight: number; tip: number; }) => Promise<bitcoinjs-lib#Transaction | null>
@@ -6723,6 +6725,12 @@ property node.IFeeBumpSelectionOpts.replacedTxid?: string
 property node.IFeeBumpSelectionOpts.replacementInputs?: readonly { txid: string; vout: number; sequence: number; }[]
 interface node.IFeeEstimator
 method node.IFeeEstimator.estimateFee(targetBlocks: number): Promise<number>
+interface node.IFinalSponsorStatus
+property node.IFinalSponsorStatus.coinSatoshis: bigint
+property node.IFinalSponsorStatus.needed: number
+property node.IFinalSponsorStatus.ratePerVbyte: number
+property node.IFinalSponsorStatus.ready: number
+property node.IFinalSponsorStatus.shortfall: number
 interface node.IForwardablePart
 property node.IForwardablePart.failIncoming: (failureCode: number) => boolean
 property node.IForwardablePart.forwardAmountMsat: bigint
@@ -6741,6 +6749,7 @@ method node.IFundingProvider.buildFundingTransaction(address: string, amountSats
 method node.IFundingProvider.getFixedOutputFeeActionIds?(channelId: Buffer): readonly string[]
 method node.IFundingProvider.getFixedOutputFeeBudget?(): wallet.IFixedOutputFeeBudget | undefined
 method node.IFundingProvider.getFixedOutputFeeStatus?(forFeeSatoshis?: bigint): wallet.IFixedOutputFeeStatus | undefined
+method node.IFundingProvider.keepSponsorCoins?(rule: () => node.ISponsorCoinRule | undefined): void
 method node.IFundingProvider.pledgeTransactionInputs?(txHex: string): Promise<void>
 method node.IFundingProvider.prepareFixedOutputFees?(request: wallet.IFixedOutputFeePreparationRequest): Promise<wallet.IFixedOutputFeePreparation | undefined>
 method node.IFundingProvider.quoteDualFundingMax?(feeratePerKw: number): { fundingSatoshis: bigint; spendableSats: bigint; feeSats: bigint; inputCount: number; }
@@ -6756,6 +6765,7 @@ method node.IFundingProvider.selectDualFundingInputs?(amountSats: bigint, feerat
 method node.IFundingProvider.selectFeeBumpInputs?(targetFeeSats: bigint, feeratePerKw: number, opts?: node.IFeeBumpSelectionOpts): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; maxFeeSatoshis?: bigint; }>
 method node.IFundingProvider.selectMaxDualFundingInputs?(): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }>
 method node.IFundingProvider.selectSpliceInputs?(amountSats: bigint, feeratePerKw: number, opts?: node.IUtxoSelectionOpts, taprootSharedInput?: boolean): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }>
+method node.IFundingProvider.sponsorCoinsReady?(coinSatoshis: bigint): number
 method node.IFundingProvider.supportsFixedOutputFees?(): boolean
 interface node.IGraphRestoreStats
 property node.IGraphRestoreStats.busyMs: number
@@ -7102,6 +7112,10 @@ property node.ISpliceRefusal.code: node.SpliceRefusalCode
 property node.ISpliceRefusal.error: string
 interface node.ISpliceRequestResult extends Partial<node.ISpliceRefusal>
 property node.ISpliceRequestResult.ok: boolean
+interface node.ISponsorCoinRule
+property node.ISponsorCoinRule.coinSatoshis: bigint
+property node.ISponsorCoinRule.held: ReadonlySet<string>
+property node.ISponsorCoinRule.spends: number
 interface node.IStructuredLog
 property node.IStructuredLog.action: string
 property node.IStructuredLog.category: 'payment' | 'channel' | 'htlc' | 'fee' | 'peer' | 'chain' | 'watchtower' | 'splice' | 'error'
@@ -7223,6 +7237,7 @@ method node.LightningNode.getFforEpoch(channelIdHex: string): ffor.IFforEpochRec
 method node.LightningNode.getFforIssuerService(): ffor.FforIssuerService | null
 method node.LightningNode.getFforVoucherReceipts(channelIdHex?: string): { channelId: string; epochId: string; slot: number; paymentHash: string; receiptIds: string[]; creditedReceiptId?: string; uncreditedReceiptIds: string[]; reconciliationRequired: boolean; }[]
 method node.LightningNode.getFforWitnessService(): ffor.FforWitnessService | null
+method node.LightningNode.getFinalSponsorStatus(): node.IFinalSponsorStatus
 method node.LightningNode.getFixedOutputFeeStatus(forFeeSatoshis?: bigint): wallet.IFixedOutputFeeStatus | undefined
 method node.LightningNode.getForwardingSummary(options?: { since?: number; }): storage.IForwardingSummary
 method node.LightningNode.getFundingAddress(): string
@@ -11082,6 +11097,7 @@ method wallet.WalletFundingProvider.buildFundingTransaction(address: string, amo
 method wallet.WalletFundingProvider.getFixedOutputFeeActionIds(channelId: Buffer): readonly string[]
 method wallet.WalletFundingProvider.getFixedOutputFeeBudget(): wallet.IFixedOutputFeeBudget | undefined
 method wallet.WalletFundingProvider.getFixedOutputFeeStatus(forFeeSatoshis?: bigint): wallet.IFixedOutputFeeStatus | undefined
+method wallet.WalletFundingProvider.keepSponsorCoins(rule: () => node.ISponsorCoinRule | undefined): void
 method wallet.WalletFundingProvider.pledgeTransactionInputs(txHex: string): Promise<void>
 method wallet.WalletFundingProvider.prepareFixedOutputFees(request: wallet.IFixedOutputFeePreparationRequest): Promise<wallet.IFixedOutputFeePreparation | undefined>
 method wallet.WalletFundingProvider.quoteDualFundingMax(feeratePerKw: number): { fundingSatoshis: bigint; spendableSats: bigint; feeSats: bigint; inputCount: number; }
@@ -11097,6 +11113,7 @@ method wallet.WalletFundingProvider.selectDualFundingInputs(amountSats: bigint, 
 method wallet.WalletFundingProvider.selectFeeBumpInputs(targetFeeSats: bigint, feeratePerKw: number, opts?: node.IFeeBumpSelectionOpts): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; maxFeeSatoshis?: bigint; }>
 method wallet.WalletFundingProvider.selectMaxDualFundingInputs(): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }>
 method wallet.WalletFundingProvider.selectSpliceInputs(amountSats: bigint, feeratePerKw: number, opts?: node.IUtxoSelectionOpts, taprootSharedInput?: boolean): Promise<{ inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }>
+method wallet.WalletFundingProvider.sponsorCoinsReady(coinSatoshis: bigint): number
 method wallet.WalletFundingProvider.supportsFixedOutputFees(): boolean
 function wallet.fixedOutputFeePolicyRefusal(provider: { getFixedOutputFeeStatus?(): wallet.IFixedOutputFeeStatus | undefined; } | null | undefined): wallet.FixedOutputFeeError | undefined
 namespace watchtower
