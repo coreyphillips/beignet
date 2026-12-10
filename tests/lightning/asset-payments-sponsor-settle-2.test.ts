@@ -30,6 +30,10 @@
  *   truth 4 once the read is back, and 4 again on a fault after that good
  *   read. Its hold and set forms read the count at the settle's renewal
  *   with the read faulting: 4 each.
+ * - A9 whole (diff review recheck R-1): as A9, the whole read (the
+ *   openings) faulting from the renewal on: needed 4 and kept 4, each
+ *   channel's last good read with the coins taken since, not the last
+ *   answer alone (2).
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -388,6 +392,42 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			faulty = true;
 			expect(status(c, R).needed, 'a fault after a good read').to.equal(4);
 			faulty = false;
+		});
+	});
+
+	it('A9 whole (diff review recheck R-1). HTLC 1 taken, then the whole read faults from its renewal on: needed 4 and kept 4', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [50_000, 40_000, 30_000, 20_000] }
+			});
+			const R = c.R;
+			const node = c.node(R) as Any;
+			option(c.node(R), true);
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			await turns();
+			expect(kept(c, R).size, 'kept for HTLC 0').to.equal(2);
+			let faulty = false;
+			const store = node.channelManager['config'].finalOpening.storage;
+			const load = store.loadFinalDaemonOpenings.bind(store);
+			// Only the sponsor count's whole read fails.
+			store.loadFinalDaemonOpenings = (): unknown => {
+				if (faulty && (new Error().stack ?? '').includes('sponsorCount'))
+					throw new Error('test: the openings read fails');
+				return load();
+			};
+			const renew = node.renewSponsorCoins.bind(node);
+			node.renewSponsorCoins = (id: Buffer): void => {
+				faulty = true;
+				renew(id);
+			};
+			await pay(c, 1);
+			await turns();
+			const read = `needed ${status(c, R).needed} kept ${kept(c, R).size}`;
+			faulty = false;
+			expect(status(c, R).needed, 'the truth').to.equal(4);
+			expect(read, 'while the whole read faults').to.equal('needed 4 kept 4');
 		});
 	});
 

@@ -34600,6 +34600,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		} catch (err) {
 			fault('', Buffer.alloc(32), err);
 			short = true;
+			// Diff review recheck R-1: the whole read lost, at least each
+			// channel's last good read with the coins it took since; the
+			// floor alone is the last answer, read before those coins.
+			let each = 0;
+			for (const read of this.sponsorChannels.values()) each += read.count;
+			for (const coins of this.sponsorTakenSince.values()) each += coins;
+			needed = Math.max(needed, each);
 		}
 		if (short && this.sponsorLast) {
 			needed = Math.max(needed, this.sponsorLast.spends);
