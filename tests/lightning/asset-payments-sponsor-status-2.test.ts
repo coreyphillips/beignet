@@ -15,6 +15,9 @@
  * - S8 (diff review MUST-2): R's claim in the mempool, needed 1 and a coin
  *   kept; one pass whose listUnspent of the HTLC output throws: needed
  *   still 1 and the same coin kept.
+ * - S10 (diff review MUST-2): R's claim confirmed, then the server lists a
+ *   later entry of the HTLC output whose fetch throws: the confirmed spend
+ *   wrote 0, so the count is 0, not the carried 1.
  * - S9 (diff review MUST-3): S's commitment confirmed with the HTLC's claim
  *   left out (as for a commitment that lacks the HTLC): 0 at 10 deep, not
  *   the ledger's 2.
@@ -44,7 +47,7 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-describe('Routed asset payments: the sponsor count from the chain and its faults (#2187 Step 6c1, section 10 with v1.1, S1 at 6, S2, S3, S8, S9)', function () {
+describe('Routed asset payments: the sponsor count from the chain and its faults (#2187 Step 6c1, section 10 with v1.1, S1 at 6, S2, S3, S8, S9, S10)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-sponsor-status-2-');
@@ -158,6 +161,48 @@ describe('Routed asset payments: the sponsor count from the chain and its faults
 			expect(status(c, R).needed, 'after the faulted pass').to.equal(1);
 			await prune(c, R);
 			expect([...kept(c, R)]).to.deep.equal(keptBefore);
+		});
+	});
+
+	it('S10 (diff review MUST-2). the claim confirmed, then a later history entry of its output whose fetch throws: 0, not the carried count', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
+			const R = c.R;
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			const parent = c.exit(c.S);
+			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+			const h = await c.mine(parent);
+			await stall(c, h + 1);
+			await stall(c, h + 2);
+			expect(status(c, R).needed, 'the claim in the mempool').to.equal(1);
+			const m = await c.mineSpend(R, at);
+			// A later entry the server lists that cannot be fetched.
+			const cw: Any = (c.node(R) as Any).chainWatcher;
+			const target = Buffer.from(
+				createHash('sha256').update(parent.outs[at.index].script).digest()
+			)
+				.reverse()
+				.toString('hex');
+			const bogus = 'ee'.repeat(32);
+			const history = cw.backend.getScriptHashHistory.bind(cw.backend);
+			cw.backend.getScriptHashHistory = async (
+				sh: string
+			): Promise<unknown> => {
+				const got = (await history(sh)) as unknown[];
+				return sh === target ? [...got, { txid: bogus, height: 0 }] : got;
+			};
+			const fetch = cw.getHistoryTransaction.bind(cw);
+			cw.getHistoryTransaction = async (
+				txid: string,
+				height: number
+			): Promise<unknown> => {
+				if (txid === bogus)
+					throw new Error('test: the entry cannot be fetched');
+				return fetch(txid, height);
+			};
+			await c.advanceTo(m + 1);
+			expect(status(c, R).needed).to.equal(0);
 		});
 	});
 

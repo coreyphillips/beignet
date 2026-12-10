@@ -19,6 +19,8 @@
  *   (its first selection failing) and an undecided HTLC 1 that stands for
  *   a forward's in (`forwardIn` stubbed, deciding nothing): the ledger
  *   counts 2 before, the watcher 4 after.
+ * - M4b (diff review MUST-4): as M4 with the forward read throwing for
+ *   HTLC 1: it counts as a forward's in, 4.
  * - N10 (diff review NOTE-10): the first block renewal queues the
  *   renewal of an owed reverse swap funding right behind it (a FUNDED
  *   one is not), once a process.
@@ -103,7 +105,7 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 		});
 	});
 
-	it("M4 (diff review MUST-4). S's commitment mined with R's decided HTLC 0 and an undecided forward's in HTLC 1: the watcher counts 4, not 2", async () => {
+	async function m4(forwardIn: (id: bigint) => boolean): Promise<void> {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
 			const R = c.R;
@@ -115,13 +117,24 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 			const claims = node.profileClaims.bind(node);
 			node.profileClaims = (...a: unknown[]): unknown => {
 				const got = claims(...a);
-				return got && { ...got, forwardIn: (id: bigint): boolean => id === 1n };
+				return got && { ...got, forwardIn };
 			};
 			expect(status(c, R).needed, 'the ledger').to.equal(2);
 			c.failSelects[R] = 1;
 			const parent = c.exit(c.S);
 			await c.mine(parent);
 			expect(status(c, R).needed, 'the watcher').to.equal(4);
+		});
+	}
+
+	it("M4 (diff review MUST-4). S's commitment mined with R's decided HTLC 0 and an undecided forward's in HTLC 1: the watcher counts 4, not 2", async () => {
+		await m4((id: bigint): boolean => id === 1n);
+	});
+
+	it('M4b (diff review MUST-4). as M4 with the forward read throwing for HTLC 1: counted, 4', async () => {
+		await m4((id: bigint): boolean => {
+			if (id === 1n) throw new Error('test: the forward read fails');
+			return false;
 		});
 	});
 
