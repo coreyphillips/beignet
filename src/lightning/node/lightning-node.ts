@@ -31785,8 +31785,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				firstProfile.channelId,
 				2 * profileCount,
 				// #2187 Step 6c4 (5.3): one entry a part of the profile.
-				[...profileParts.values()].flatMap(
-					(g): Buffer[] => g.parts.map((): Buffer => g.channelId)
+				[...profileParts.values()].flatMap((g): Buffer[] =>
+					g.parts.map((): Buffer => g.channelId)
 				)
 			)
 		)

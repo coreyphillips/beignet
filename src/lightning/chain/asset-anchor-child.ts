@@ -121,10 +121,7 @@ export function assetAnchorClaim(o: {
 		const raw = storage.finalSponsoredClaim(id, prev);
 		return raw ? Transaction.fromBuffer(raw) : undefined;
 	};
-	const specOf = (input: {
-		hash: Buffer;
-		index: number;
-	}): Spec | undefined => {
+	const specOf = (input: { hash: Buffer; index: number }): Spec | undefined => {
 		const prev = prevOf(input);
 		return prev
 			? { prevTx: prev.toBuffer(), prevOutputIndex: input.index, sequence: RBF }
@@ -195,8 +192,8 @@ export function assetAnchorClaim(o: {
 		const expiry = Math.min(
 			...needs.map(
 				(c): number =>
-					view.htlcs.find((h): boolean => h.outputIndex === c.outputIndex)
-						?.htlc.cltvExpiry ?? Number.POSITIVE_INFINITY
+					view.htlcs.find((h): boolean => h.outputIndex === c.outputIndex)?.htlc
+						.cltvExpiry ?? Number.POSITIVE_INFINITY
 			)
 		);
 		if (

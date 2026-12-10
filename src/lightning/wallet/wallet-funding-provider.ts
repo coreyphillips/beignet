@@ -1777,9 +1777,7 @@ export class WalletFundingProvider implements IFundingProvider {
 					.sort(
 						(a, b): number =>
 							a.value - b.value ||
-							(`${a.tx_hash}:${a.tx_pos}` < `${b.tx_hash}:${b.tx_pos}`
-								? -1
-								: 1)
+							(`${a.tx_hash}:${a.tx_pos}` < `${b.tx_hash}:${b.tx_pos}` ? -1 : 1)
 					);
 				const sum = (coins: readonly ISpliceUtxo[]): bigint =>
 					coins.reduce((s, u): bigint => s + BigInt(u.value), 0n);
