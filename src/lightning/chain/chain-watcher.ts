@@ -2567,10 +2567,13 @@ export class ChainWatcher extends EventEmitter {
 		);
 		const confirmed = new Set<number>();
 		// #2187 Step 6c1 (1.4 with v1.1 MUST-2): built afresh at each pass,
-		// so a lost commitment's outputs go with it.
-		const needs = claims.some((claim): boolean => 'need' in claim)
-			? new Map<string, number>()
-			: undefined;
+		// so a lost commitment's outputs go with it; a confirmed commitment
+		// with no claim of the profile needs nothing.
+		const needs =
+			height > 0 || claims.some((claim): boolean => 'need' in claim)
+				? new Map<string, number>()
+				: undefined;
+		const last = this.finalSponsorNeeds.get(channelId.toString('hex'));
 		for (const claim of claims) {
 			try {
 				await this.claimFinalOutput(
@@ -2585,6 +2588,11 @@ export class ChainWatcher extends EventEmitter {
 				);
 			} catch (err) {
 				if (!this.isDuplicateRejection(err)) this.emitError(err);
+				// #2187 Step 6c1 (1.5): an output whose pass threw keeps its
+				// last count, or its own with none: too many, never too few.
+				const at = parent.getId() + ':' + claim.outputIndex;
+				const was = needs?.has(at) ? undefined : last?.get(at) ?? claim.need;
+				if (needs && was !== undefined) needs.set(at, was);
 			}
 		}
 		if (needs && !superseded())
@@ -2692,9 +2700,12 @@ export class ChainWatcher extends EventEmitter {
 			);
 			if (index < 0) continue;
 			// #2187 Step 6c1 (v1.1 MUST-2): while a spend waits in the mempool
-			// its raise may take the child coin.
-			if (needs && claim.raise && entry.height <= 0 && claim.need !== undefined)
-				needs.set(at, claim.need);
+			// its raise may take the child coin; a confirmed spend needs
+			// nothing, whatever a later entry of the history reads.
+			if (needs && claim.need !== undefined) {
+				if (entry.height > 0) needs.set(at, 0);
+				else if (claim.raise && needs.get(at) !== 0) needs.set(at, claim.need);
+			}
 			let imported = !claim.confirmAssetPayout;
 			if (
 				claim.confirmAssetPayout &&

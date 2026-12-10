@@ -12,6 +12,12 @@
  * - S3: the ledger read throws twice: T3 once, the last count answered;
  *   pin (NIT-5): at the watcher's rate of 20 sat/vB the status says 20
  *   and a coin of 7,730 sat.
+ * - S8 (diff review MUST-2): R's claim in the mempool, needed 1 and a coin
+ *   kept; one pass whose listUnspent of the HTLC output throws: needed
+ *   still 1 and the same coin kept.
+ * - S9 (diff review MUST-3): S's commitment confirmed with the HTLC's claim
+ *   left out (as for a commitment that lacks the HTLC): 0 at 10 deep, not
+ *   the ledger's 2.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -23,16 +29,22 @@ import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { carrierSat, outputOfValue } from './helpers/asset-payments-chain';
 import { outpointOf, pay } from './helpers/asset-payments-sponsor';
 import { stall } from './helpers/asset-payments-raise';
+import { createHash } from 'crypto';
 import {
 	heldWorld,
+	kept,
 	linesOf,
+	prune,
 	s1Case,
 	status,
 	T3,
 	type IHeldWorld
 } from './helpers/asset-payments-held';
 
-describe('Routed asset payments: the sponsor count from the chain and its faults (#2187 Step 6c1, section 10 with v1.1, S1 at 6, S2, S3)', function () {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+describe('Routed asset payments: the sponsor count from the chain and its faults (#2187 Step 6c1, section 10 with v1.1, S1 at 6, S2, S3, S8, S9)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-sponsor-status-2-');
@@ -105,6 +117,66 @@ describe('Routed asset payments: the sponsor count from the chain and its faults
 				20,
 				7_730n
 			]);
+		});
+	});
+
+	it('S8 (diff review MUST-2). a claims pass whose read of the HTLC output throws keeps that output counted and its coin kept', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [50_000, 20_000, 9_000] }
+			});
+			const R = c.R;
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			const parent = c.exit(c.S);
+			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+			const h = await c.mine(parent);
+			await stall(c, h + 1);
+			expect(c.spends(R, at), 'the claim').to.have.length(1);
+			await stall(c, h + 2);
+			expect(status(c, R).needed).to.equal(1);
+			await prune(c, R);
+			const keptBefore = [...kept(c, R)];
+			expect(keptBefore).to.have.length(1);
+			const cw: Any = (c.node(R) as Any).chainWatcher;
+			const target = Buffer.from(
+				createHash('sha256').update(parent.outs[at.index].script).digest()
+			)
+				.reverse()
+				.toString('hex');
+			const listUnspent = cw.backend.listUnspent.bind(cw.backend);
+			cw.backend.listUnspent = async (sh: string): Promise<unknown> => {
+				if (sh === target) throw new Error('test: listUnspent fails');
+				return listUnspent(sh);
+			};
+			try {
+				await stall(c, h + 3);
+			} finally {
+				cw.backend.listUnspent = listUnspent;
+			}
+			expect(status(c, R).needed, 'after the faulted pass').to.equal(1);
+			await prune(c, R);
+			expect([...kept(c, R)]).to.deep.equal(keptBefore);
+		});
+	});
+
+	it('S9 (diff review MUST-3). a confirmed commitment with no claim of the profile counts 0, not the ledger', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
+			const R = c.R;
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			expect(status(c, R).needed, 'from the ledger').to.equal(2);
+			// The HTLC's claim left out, as for a commitment that lacks the HTLC.
+			const cw: Any = (c.node(R) as Any).chainWatcher;
+			const build = cw.finalOutputClaims;
+			cw.finalOutputClaims = (...a: unknown[]): unknown[] =>
+				build(...a).filter((x: object): boolean => !('need' in x));
+			const parent = c.exit(c.S);
+			const h = await c.mine(parent);
+			await c.advanceTo(h + 10);
+			expect(status(c, R).needed).to.equal(0);
 		});
 	});
 });
