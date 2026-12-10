@@ -74,12 +74,11 @@ describe('Routed asset payments: a raise across a restart and a refused child (#
 				const k2 = children(c, R, claim)[2];
 				expect(k2, 'child 2').to.not.equal(undefined);
 				expect(k2.ins.map(pointOf)).to.deep.equal([`${claim.getId()}:1`]);
+				// #2187 Step 6c1 (3.3): the held change keeps its pledge, so it
+				// is restored as an owned pledge, not through spentBy.
 				expect(
 					c.restores[R].some(
-						(x) =>
-							x.ok &&
-							!!x.spentBy?.length &&
-							x.inputs[0] === `${claim.getId()}:1`
+						(x) => x.ok && !x.spentBy && x.inputs[0] === `${claim.getId()}:1`
 					)
 				).to.equal(true);
 				expect(pooled(c, R, k2)).to.equal(true);

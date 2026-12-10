@@ -85,7 +85,10 @@ import type {
 	IConversionCancelResult
 } from '../channel/asset-opening-provider';
 import { finalBranchReaders } from '../storage/final-branch-readers';
-import { assetUpdateChainEnd } from '../storage/asset-update-outbox';
+import {
+	assetUpdateChainEnd,
+	assetUpdateOutbox
+} from '../storage/asset-update-outbox';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { TypedEmitter } from '../../utils/typed-emitter';
 import type { TxidHex } from '../../utils/identifiers';
@@ -99,7 +102,12 @@ import {
 } from '../chain/final-output-claims';
 import { assetOpeningOutputClaims } from '../chain/asset-opening-claims';
 import {
+	assetHtlcEndedKey,
+	assetHtlcHeldOutpoints,
 	assetHtlcSelections,
+	assetSponsorCoinSatoshis,
+	assetSponsorLedgerCount,
+	type IAssetSponsorLedgerHtlc,
 	type IProfileClaims
 } from '../chain/asset-htlc-claims';
 import { finalDaemonForNode } from '../storage/final-daemon-admission';
@@ -452,6 +460,8 @@ import type {
 	ILightningError,
 	ILightningBalance,
 	IFundingProvider,
+	IFinalSponsorStatus,
+	ISponsorCoinRule,
 	IUtxoSelectionOpts,
 	IFeeEstimator,
 	IPaymentRetryContext,
@@ -1452,6 +1462,9 @@ class NodeFeatureFlags extends FeatureFlags {
 	}
 }
 
+/** #2187 Step 6c1 (section 5, T3): a sponsor count that threw. */
+const SPONSOR_UNCOUNTED = 'Sponsor coins could not be counted: ';
+
 /**
  * Top-level Lightning node orchestrator. Its events and their listener
  * signatures are LightningNodeEvents (./events.ts).
@@ -2033,6 +2046,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private readonly profileClaimCalls = new Set<string>();
 	/** #2187 Step 6b2 (v1.1 NIT-1): the heights the claims the coins paid went out. */
 	private readonly profileClaimSent = new Map<string, number>();
+	/** #2187 Step 6c1 (3.1 with v1.1 MUST-4): the provider last given the sponsor rule. */
+	private sponsorRuleGiven?: IFundingProvider;
+	/** #2187 Step 6c1 (1.5 with v1.1 SHOULD-4): each channel's last good read. */
+	private readonly sponsorChannels = new Map<
+		string,
+		{ count: number; held: Set<string> }
+	>();
+	/** The channels (and '' for the whole read) whose fault was reported (T3). */
+	private readonly sponsorFaults = new Set<string>();
+	/** #2187 Step 6c1 (diff review NOTE-10): the owed swap fundings renewed once. */
+	private swapFundingsRenewed = false;
+	/** #2187 Step 6c1 (diff review recheck R-e): a throwing rule setter reported. */
+	private sponsorSetterReported = false;
+	/** #2187 Step 6c1 (diff review R2-a): the start's first block renewal has run. */
+	private blockRenewalRan = false;
+	/** The sponsor rule's last answer (v1.1 MUST-6). */
+	private sponsorLast?: ISponsorCoinRule & { held: Set<string> };
 	/**
 	 * #2187 Step 5a (section 2): the forward rows of legs that have no
 	 * `Channel` entry, over the metadata table, loaded on first use with the
@@ -2947,6 +2977,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Let the channel manager attach wallet inputs for anchor fee bumps
 		// (zero-fee second-level HTLC txs and commitment CPFP).
 		this.channelManager.setFundingProvider(this.fundingProvider);
+		this.giveSponsorRule();
 		// Issue #2098, step 6: a node whose host forwards asset HTLCs keeps
 		// fee coins for the spends of its asset channels that have a deadline.
 		// A node that does not forward funds its spends as before.
@@ -10595,6 +10626,33 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * #2187 Step 6c1 (diff review NOTE-10 and recheck R-a): until the
+	 * provider has let adopted pledges be kept (its first block renewal that
+	 * found a listing, recheck R-1), so the renewal right behind that one
+	 * is among these; a read that throws is retried.
+	 */
+	private renewOwedSwapFundings(): void {
+		const opened =
+			(this.fundingProvider as { adoptedKeepable?: boolean } | null)
+				?.adoptedKeepable !== false;
+		try {
+			for (const record of this.swapLedger?.unresolved() ?? [])
+				if (
+					record.direction === 'reverse' &&
+					(record.state === 'FUNDING' ||
+						record.state === 'FUNDING_BROADCAST') &&
+					record.fundingTxHex
+				)
+					this.renewTransactionPledges(record.fundingTxHex);
+			this.swapFundingsRenewed = opened;
+		} catch (error) {
+			this.emitStructuredLog('chain', 'input_pledge_renewal_failed', {
+				error: (error as Error)?.message ?? String(error)
+			});
+		}
+	}
+
+	/**
 	 * Keep the wallet coins a retained transaction spends reserved for it.
 	 *
 	 * The pledge taken when the inputs were selected is released on a timeout,
@@ -10690,11 +10748,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * block and once at startup after channels are restored.
 	 */
 	private retryPendingFundingBroadcasts(): void {
+		this.giveSponsorRule();
 		this.fundingProvider?.renewFinalOpeningPledges?.().catch((error) => {
 			this.emitStructuredLog('chain', 'input_pledge_renewal_failed', {
 				error: (error as Error)?.message ?? String(error)
 			});
 		});
+		// #2187 Step 6c1 (diff review NOTE-10): the reverse swap fundings still
+		// owed are renewed right behind the first block renewal, as the owed
+		// fundings and splices are, so no coin of theirs adopted at a restart
+		// is kept for a fee bump.
+		if (!this.swapFundingsRenewed && this.profilePaymentsOn())
+			this.renewOwedSwapFundings();
+		this.blockRenewalRan = true;
 		// Self-heal the runtime index first. A disconnect purges a channel's
 		// barrier-held batch, and for a v2 open that suffix can be the
 		// TX_SIGNATURES release plus the funding broadcast: the fully signed
@@ -34213,6 +34279,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		absent?: IProfileClaims['absent']
 	): IProfileClaims | undefined {
 		if (!this.profilePaymentsOn()) return undefined;
+		this.giveSponsorRule();
 		const hex = id.toString('hex');
 		return {
 			decided: (hash, htlcId): Buffer | undefined =>
@@ -34226,8 +34293,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// leg, and the heights the claims went out.
 			forwarded: (htlcId): boolean =>
 				this.forwardedHtlcs.has(hex + ':offered-' + htlcId),
+			forwardIn: (htlcId): boolean => !!this.linkedForward(id, htlcId),
 			sent: this.profileClaimSent,
-			tip: (): number | undefined => this.chainWatcher?.getCurrentBlockHeight()
+			tip: (): number | undefined => this.chainWatcher?.getCurrentBlockHeight(),
+			blockRenewed: (): boolean => this.blockRenewalRan
 		};
 	}
 
@@ -34252,7 +34321,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					for (const raw of assetHtlcSelections(
 						readers?.finalOutputClaimRecords(o.candidate.channelId) ?? []
 					))
-						if (!this.endedWithoutCoin(storage!, o.candidate.channelId, raw))
+						if (
+							!this.endedWithoutCoin(storage!, o.candidate.channelId, raw) &&
+							!this.endedOutput(storage!, o.candidate.channelId, raw)
+						)
 							found.push({ id, raw });
 				} catch (err) {
 					this.reportProfileFault(id, err);
@@ -34290,6 +34362,173 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		} catch {
 			return false;
 		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (2.3): whether a kept selection's HTLC output is spent
+	 * 6 deep, by its ended record: its coin is not pledged again at start.
+	 * A read that throws keeps the selection.
+	 */
+	private endedOutput(
+		storage: SqliteStorage,
+		channelHex: string,
+		raw: string
+	): boolean {
+		try {
+			const input = bitcoin.Transaction.fromHex(raw).ins[0];
+			return !!storage.finalSponsoredClaim(
+				channelHex,
+				assetHtlcEndedKey(
+					Buffer.from(input.hash).reverse().toString('hex'),
+					input.index
+				)
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.1 with v1.1 MUST-4 and NIT-1): the sponsor rule,
+	 * given once to whichever provider the node holds; it answers nothing
+	 * with the switch off. Never throws.
+	 */
+	private giveSponsorRule(): void {
+		const provider = this.fundingProvider;
+		if (!provider || provider === this.sponsorRuleGiven) return;
+		try {
+			provider.keepSponsorCoins?.((): ISponsorCoinRule | undefined =>
+				this.profilePaymentsOn() ? this.sponsorCount().rule : undefined
+			);
+			// Diff review NOTE-5: only once taken, so a setter that throws is
+			// given the rule again at the next block.
+			this.sponsorRuleGiven = provider;
+		} catch (err) {
+			// Diff review recheck R-e: tried at every block, reported once a
+			// process, marked only after the report.
+			if (!this.sponsorSetterReported) {
+				this.reportProfileFault(Buffer.alloc(32), err);
+				this.sponsorSetterReported = true;
+			}
+		}
+	}
+
+	/** #2187 Step 6c1 (1.2 with v1.1 NIT-5): the rate the claims are signed at. */
+	private sponsorRate(): number {
+		try {
+			return this.chainWatcher?.['getSweepFeeRatePerVbyte']?.() ?? 10;
+		} catch {
+			return 10;
+		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (1.3 to 1.5 and 2.2 with v1.1 MUST-1, MUST-6 and
+	 * SHOULD-4): what the channels of the profile need and hold. A channel
+	 * whose read throws is reported once a process (T3) and answers its last
+	 * good read; with none, the rule does not shrink below its last answer.
+	 * Never throws: a fault of the whole read answers the last rule.
+	 */
+	private sponsorCount(): {
+		rule: ISponsorCoinRule;
+		ratePerVbyte: number;
+	} {
+		const ratePerVbyte = this.sponsorRate();
+		const coinSatoshis = BigInt(assetSponsorCoinSatoshis(ratePerVbyte));
+		const fault = (key: string, id: Buffer, err: unknown): void => {
+			if (this.sponsorFaults.has(key)) return;
+			this.sponsorFaults.add(key);
+			this.reportProfileFault(
+				id,
+				new Error(
+					SPONSOR_UNCOUNTED + (err instanceof Error ? err.message : String(err))
+				)
+			);
+		};
+		let needed = 0,
+			short = false;
+		const held = new Set<string>();
+		try {
+			const storage = (
+				this.channelManager['config'] as {
+					finalOpening?: { storage: SqliteStorage };
+				}
+			).finalOpening?.storage;
+			const readers = storage && finalBranchReaders(storage);
+			for (const o of storage?.loadFinalDaemonOpenings() ?? []) {
+				const hex = o.candidate.channelId;
+				const id = Buffer.from(hex, 'hex');
+				let read = this.sponsorChannels.get(hex);
+				try {
+					if (!this.profileChannel(id)) continue;
+					read = {
+						count: this.sponsorChannelCount(storage!, id, hex),
+						held: assetHtlcHeldOutpoints(
+							readers!.finalOutputClaimRecords(hex),
+							(txid, index): Buffer | undefined =>
+								storage!.assetOpeningPayout(hex, txid, undefined, index) ??
+								undefined
+						)
+					};
+					this.sponsorChannels.set(hex, read);
+				} catch (err) {
+					fault(hex, id, err);
+					if (!read) short = true;
+				}
+				needed += read?.count ?? 0;
+				for (const x of read?.held ?? []) held.add(x);
+			}
+		} catch (err) {
+			fault('', Buffer.alloc(32), err);
+			short = true;
+		}
+		if (short && this.sponsorLast) {
+			needed = Math.max(needed, this.sponsorLast.spends);
+			for (const x of this.sponsorLast.held) held.add(x);
+		}
+		this.sponsorLast = { held, spends: needed, coinSatoshis };
+		return { rule: { held, spends: needed, coinSatoshis }, ratePerVbyte };
+	}
+
+	/**
+	 * #2187 Step 6c1 (1.3 with v1.1 MUST-1, 1.4): a channel's count, from
+	 * the watcher once it has passed the channel's commitment, else from
+	 * both commitments' HTLCs and the pending adds of its ledger.
+	 */
+	private sponsorChannelCount(
+		storage: SqliteStorage,
+		id: Buffer,
+		hex: string
+	): number {
+		const onChain = this.chainWatcher?.['finalSponsorNeed'](hex);
+		if (onChain !== undefined) return onChain;
+		const box = assetUpdateOutbox(storage, hex);
+		const htlcs = [
+			...(box.head.committed?.htlcs ?? []).map(
+				(h): IAssetSponsorLedgerHtlc => ({
+					offeredBy: h.offeredBy,
+					id: BigInt(h.id),
+					paymentHash: Buffer.from(h.paymentHash, 'hex'),
+					resolution:
+						h.offeredBy === 'peer'
+							? box.ownResolutions.get('peer/' + h.id)?.kind
+							: undefined
+				})
+			),
+			...box.adds.map(
+				(a): IAssetSponsorLedgerHtlc => ({
+					offeredBy: 'local',
+					id: a.change.htlc.id,
+					paymentHash: a.change.htlc.paymentHash
+				})
+			)
+		];
+		return assetSponsorLedgerCount(
+			htlcs,
+			(h): boolean => !!this.decidedProfilePreimage(hex, h.id, h.paymentHash),
+			(h): boolean => !!this.linkedForward(id, h.id),
+			(h): boolean => this.forwardedHtlcs.has(hex + ':offered-' + h.id)
+		);
 	}
 
 	/**
@@ -41740,6 +41979,45 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		const reserve = this.fixedOutputReserveOf(status);
 		return reserve ? { ...status, reserve } : status;
+	}
+
+	/**
+	 * The fee wallet's readiness for the chain spends of the private splice
+	 * profile's channels (#2187 Step 6c1, section 1.1): `needed`, the coins
+	 * the spends with a deadline may still take (2 for each received HTLC
+	 * this node settles or forwards and each forward's outgoing HTLC, from
+	 * the watcher's claims once a commitment is on the chain); `ready`, the
+	 * confirmed coins of at least `coinSatoshis` the wallet lists that no
+	 * other spend holds; the shortfall; the coin size; and the rate the
+	 * claims are signed at. With the switch off nothing is read and
+	 * nothing is needed. Asking changes nothing.
+	 */
+	getFinalSponsorStatus(): IFinalSponsorStatus {
+		if (!this.profilePaymentsOn()) {
+			const ratePerVbyte = this.sponsorRate();
+			return {
+				needed: 0,
+				ready: 0,
+				shortfall: 0,
+				coinSatoshis: BigInt(assetSponsorCoinSatoshis(ratePerVbyte)),
+				ratePerVbyte
+			};
+		}
+		this.giveSponsorRule();
+		const { rule, ratePerVbyte } = this.sponsorCount();
+		let ready = 0;
+		try {
+			ready = this.fundingProvider?.sponsorCoinsReady?.(rule.coinSatoshis) ?? 0;
+		} catch {
+			ready = 0;
+		}
+		return {
+			needed: rule.spends,
+			ready,
+			shortfall: Math.max(0, rule.spends - ready),
+			coinSatoshis: rule.coinSatoshis,
+			ratePerVbyte
+		};
 	}
 
 	/**

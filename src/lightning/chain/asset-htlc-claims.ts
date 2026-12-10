@@ -73,7 +73,8 @@ export const ASSET_HTLC_CLAIM_TEXTS = {
 	raiseWaits: 'Asset HTLC claim raise waits: ',
 	atCap: 'the claim and its child pay their cap',
 	changeAbsent: "the claim's change is not in the wallet yet",
-	unpriced: "the claim's coins are not on record"
+	unpriced: "the claim's coins are not on record",
+	endUnrecorded: 'Asset HTLC claim end could not be recorded: '
 } as const;
 
 /** The `output-claim` key of a sponsored claim's child n (#2187 Step 6b2, 2.6). */
@@ -196,6 +197,151 @@ export function assetHtlcSelections(
 }
 
 /**
+ * #2187 Step 6c1 (1.2 with v1.1 MUST-5): the vbytes one sponsor coin pays
+ * for, so that two coins of the size pay the largest sponsored spend and
+ * its child's first raise. The larger of S, the largest sponsored spend
+ * with one coin and its change (284, the second-level success, at both
+ * generations), and ceil(0.75 (S + K + 99)) with K the child of the change
+ * alone (110), rounded up to 10.
+ */
+export const ASSET_SPONSOR_COIN_VBYTES = 370;
+
+/**
+ * #2187 Step 6c1 (1.2): the size of one sponsor coin at `rate` sat/vB, its
+ * change above the P2WPKH dust limit so no claim refuses it.
+ */
+export function assetSponsorCoinSatoshis(rate: number): number {
+	return Math.ceil(ASSET_SPONSOR_COIN_VBYTES * rate) + 330;
+}
+
+/**
+ * #2187 Step 6c1 (1.4 with v1.1 Q2 (b) and NIT-6): the coins a claim of
+ * the profile may still take, the spend with a deadline and its child
+ * coin, one less once its own coin is kept. The node's own payment's
+ * timeout and the delayed claim lose nothing to time, and a carrier that
+ * pays its own fee takes none.
+ */
+export function assetSponsorNeed(o: {
+	kind: string;
+	kept: boolean;
+	forwarded: boolean;
+	carrierPays: boolean;
+}): number {
+	if (o.carrierPays) return 0;
+	const need =
+		o.kind === 'htlc_revocation'
+			? 4
+			: o.kind === 'htlc_success' ||
+			  o.kind === 'htlc_second_level_success' ||
+			  o.kind === 'second_level_revocation' ||
+			  ((o.kind === 'htlc_timeout' ||
+					o.kind === 'htlc_second_level_timeout') &&
+					o.forwarded)
+			? 2
+			: 0;
+	return need > 0 && o.kept ? need - 1 : need;
+}
+
+/** An HTLC of a channel's ledger, as the sponsor count reads it (#2187 Step 6c1, 1.3). */
+export interface IAssetSponsorLedgerHtlc {
+	offeredBy: 'local' | 'peer';
+	id: bigint;
+	paymentHash: Buffer;
+	/** This side's own resolution of a peer HTLC, by its kind. */
+	resolution?: string;
+}
+
+/**
+ * #2187 Step 6c1 (1.3 with v1.1 MUST-1 and Q2 (b)): 2 coins for each
+ * received HTLC this side fulfils or decided or forwards, and for each
+ * offered one that is a forward's out; nothing for the node's own
+ * payment, an undecided one or one this side fails.
+ */
+export function assetSponsorLedgerCount(
+	htlcs: readonly IAssetSponsorLedgerHtlc[],
+	decided: (h: IAssetSponsorLedgerHtlc) => boolean,
+	forwardIn: (h: IAssetSponsorLedgerHtlc) => boolean,
+	forwardOut: (h: IAssetSponsorLedgerHtlc) => boolean
+): number {
+	let count = 0;
+	for (const h of htlcs)
+		if (
+			h.offeredBy === 'local'
+				? forwardOut(h)
+				: h.resolution === 'fulfill' ||
+				  (h.resolution === undefined && (decided(h) || forwardIn(h)))
+		)
+			count += 2;
+	return count;
+}
+
+/** The `output-claim` key of an HTLC output's end, spent 6 deep (#2187 Step 6c1, 2.1). */
+export function assetHtlcEndedKey(txid: string, index: number): string {
+	return sha256(Buffer.from('asset-htlc-ended/' + txid + ':' + index)).toString(
+		'hex'
+	);
+}
+
+/**
+ * #2187 Step 6c1 (2.2 with v1.1 NIT-2): the outpoints a channel's claims
+ * hold until the HTLC output they serve is spent 6 deep, from its
+ * `output-claim` records read by key: each selection's coins, the
+ * retained payout's coins and change, every recorded child's output 0 and
+ * inputs, and a sponsored second-level spend's coins and change. A group
+ * with an ended record, or whose payout pays its own fee, holds nothing.
+ */
+export function assetHtlcHeldOutpoints(
+	records: readonly { template: string; raw: string }[],
+	payoutOf: (txid: string, index: number) => Buffer | undefined
+): Set<string> {
+	const held = new Set<string>();
+	const byKey = new Map<string, Transaction>();
+	for (const r of records) byKey.set(r.template, Transaction.fromHex(r.raw));
+	const idOf = (input: { hash: Buffer }): string =>
+		Buffer.from(input.hash).reverse().toString('hex');
+	const inputs = (tx: Transaction, from: number): void => {
+		for (const input of tx.ins.slice(from))
+			held.add(idOf(input) + ':' + input.index);
+	};
+	const ended = (txid: string, index: number): boolean =>
+		byKey.has(assetHtlcEndedKey(txid, index));
+	for (const [key, tx] of byKey) {
+		const input = tx.ins[0];
+		// A coin's previous transaction is keyed by its own txid.
+		if (!input || !tx.outs.length || key === tx.getId()) continue;
+		const txid = idOf(input);
+		if (ended(txid, input.index)) continue;
+		if (key === assetHtlcSelectionKey(txid, input.index)) {
+			const raw = payoutOf(txid, input.index);
+			const payout = raw && Transaction.fromBuffer(raw);
+			// The host's one-input payout pays its own fee (6b's MUST-2 end).
+			if (payout && payout.ins.length === 1) continue;
+			inputs(tx, 1);
+			if (!payout) continue;
+			inputs(payout, 1);
+			held.add(payout.getId() + ':' + ASSET_HTLC_CHANGE_OUTPUT);
+			for (let n = 0; ; n++) {
+				const child = byKey.get(assetHtlcChildKey(payout.getId(), n));
+				if (!child) break;
+				held.add(child.getId() + ':0');
+				inputs(child, 0);
+			}
+			continue;
+		}
+		// A sponsored zero-fee second-level spend, keyed by its template.
+		const template = new Transaction();
+		template.version = tx.version;
+		template.locktime = tx.locktime;
+		template.addInput(Buffer.from(input.hash), input.index, input.sequence);
+		template.addOutput(Buffer.from(tx.outs[0].script), tx.outs[0].value);
+		if (key !== template.getId()) continue;
+		inputs(tx, 1);
+		if (tx.outs.length > 1) held.add(tx.getId() + ':' + (tx.outs.length - 1));
+	}
+	return held;
+}
+
+/**
  * The private splice profile's chain rules for asset HTLCs (#2187 Step 6a,
  * sections 3 and 4.2), given only with the switch on and a host that
  * declares the payments version.
@@ -220,10 +366,18 @@ export interface IProfileClaims {
 	 */
 	wallet?: Pick<
 		IFundingProvider,
-		'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'restoreFeeBumpInputs'
+		| 'selectFeeBumpInputs'
+		| 'pledgeTransactionInputs'
+		| 'restoreFeeBumpInputs'
+		| 'renewFinalOpeningPledges'
 	>;
 	/** The node's coin path calls under way, keyed `<channel>:<txid>:<index>` (v1.1 NIT-1). */
 	running?: Set<string>;
+	/**
+	 * Whether a received HTLC is a forward's incoming leg (#2187 Step 6c1,
+	 * 1.3): undecided, it still counts its claim's 2 coins on the chain.
+	 */
+	forwardIn?(htlcId: bigint): boolean;
 	/** A fault the claim reports and goes on past (v1.1 SHOULD-3). */
 	report?(error: Error): void;
 	/**
@@ -238,6 +392,11 @@ export interface IProfileClaims {
 	sent?: Map<string, number>;
 	/** The watcher's tip, for `sent` (#2187 Step 6b2, v1.1 NIT-1). */
 	tip?(): number | undefined;
+	/**
+	 * Whether the start's first block renewal has run (#2187 Step 6c1, diff
+	 * review R2-a): before it, an ended claim leaves the release to it.
+	 */
+	blockRenewed?(): boolean;
 }
 
 /** The fulfils of every intent stage, either version (#2187 Step 3a, 3.5). */
@@ -571,19 +730,33 @@ export function assetHtlcClaims(
 		});
 		// #2187 Step 6b (5.1): a received HTLC with no decision is watched,
 		// so the payer's timeout of it is seen.
-		if (!claim && payments && aux && !offered && !revoked)
-			return [
-				{
-					outputIndex: h.outputIndex,
-					relativeDelay: 0,
-					absoluteHeight: 0,
-					tx: null,
-					paymentHash: htlc.paymentHash,
-					htlcId: htlc.id,
-					failBackDepth: ASSET_HTLC_FAIL_BACK_DEPTH,
-					received: true as const
+		if (!claim && payments && aux && !offered && !revoked) {
+			const watched: IFinalOutputClaim = {
+				outputIndex: h.outputIndex,
+				relativeDelay: 0,
+				absoluteHeight: 0,
+				tx: null,
+				paymentHash: htlc.paymentHash,
+				htlcId: htlc.id,
+				failBackDepth: ASSET_HTLC_FAIL_BACK_DEPTH,
+				received: true as const
+			};
+			// #2187 Step 6c1 (1.3, 1.4): a forward's in counts its claim's 2
+			// coins until it is decided, as the ledger counted it; a read
+			// that throws counts it.
+			Object.defineProperty(watched, 'need', {
+				enumerable: true,
+				configurable: true,
+				get: (): number => {
+					try {
+						return payments.forwardIn?.(htlc.id) ? 2 : 0;
+					} catch {
+						return 2;
+					}
 				}
-			];
+			});
+			return [watched];
+		}
 		if (!claim) return [];
 		if (!aux) return [claim];
 		const kind: Purpose = revoked
@@ -616,6 +789,86 @@ export function assetHtlcClaims(
 					source.getId(),
 					plain.outputIndex
 				);
+			// #2187 Step 6c1 (1.4, 2.1): every claim of the profile counts the
+			// coins it may still take and marks the end of its output.
+			if (payments) {
+				const at = source.getId() + ':' + plain.outputIndex;
+				Object.defineProperty(wrapped, 'need', {
+					enumerable: true,
+					configurable: true,
+					get: (): number => {
+						if (
+							!template ||
+							provider?.assetSpliceRecoveryVersion !== 1 ||
+							!provider.recoverHtlc
+						)
+							return 0;
+						// A read that throws counts the coin as not kept: too many
+						// coins kept, never too few.
+						let kept = false;
+						try {
+							kept = !!storage.finalSponsoredClaim(
+								id,
+								plain.sponsor
+									? template.getId()
+									: assetHtlcSelectionKey(source.getId(), plain.outputIndex)
+							);
+						} catch {
+							kept = false;
+						}
+						let forwarded = false;
+						if (
+							purpose === 'htlc_timeout' ||
+							purpose === 'htlc_second_level_timeout'
+						)
+							try {
+								forwarded = !!payments.forwarded?.(htlc.id);
+							} catch {
+								forwarded = true;
+							}
+						return assetSponsorNeed({
+							kind: purpose,
+							kept,
+							forwarded,
+							carrierPays:
+								!plain.sponsor &&
+								template.outs[0].value !== source.outs[plain.outputIndex].value
+						});
+					}
+				});
+				// v1.1 NIT-3: the first record wins; the release lands at once.
+				wrapped.ended = (spend): void => {
+					try {
+						storage.finalSponsoredClaim(
+							id,
+							assetHtlcEndedKey(source.getId(), plain.outputIndex),
+							spend.toHex()
+						);
+					} catch (e) {
+						const error = Error(
+							ASSET_HTLC_CLAIM_TEXTS.endUnrecorded +
+								(e instanceof Error ? e.message : String(e)) +
+								' (channel ' +
+								id +
+								', output ' +
+								at +
+								')'
+						);
+						payments.report?.(error);
+						throw error;
+					}
+					// #2187 Step 6c1 (diff review R2-a): only after the start's
+					// first block renewal, which the owed renewals follow; before
+					// it the release lands at that renewal.
+					if (payments.blockRenewed?.() !== false)
+						void payments.wallet
+							?.renewFinalOpeningPledges?.()
+							.catch(
+								(e: unknown): void =>
+									payments.report?.(e instanceof Error ? e : Error(String(e)))
+							);
+				};
+			}
 			if (
 				!template ||
 				provider?.assetSpliceRecoveryVersion !== 1 ||

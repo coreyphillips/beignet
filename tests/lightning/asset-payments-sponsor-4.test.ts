@@ -19,8 +19,10 @@
  *   coin.
  * - D6 (diff review recheck R-1): a kept sponsored selection whose claim
  *   the peer's timeout took, then `crash()` 2 hours on with the start's
- *   payout read throwing once: the selection is still pledged (a read that
- *   throws keeps it), so a direct selection is refused its coin.
+ *   payout read throwing once, the peer's timeout 5 deep: the selection is
+ *   still pledged (a read that throws keeps it, and #2187 Step 6c1 holds
+ *   it), so a direct selection is refused its coin; at 6 deep the ended
+ *   record is written and the coin given.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -157,7 +159,7 @@ describe('Routed asset payments: a fee rate change never wedges a claim between 
 		}
 	});
 
-	it("D6 (diff review recheck R-1). a kept selection the peer's timeout beat, crash() 2 hours on with the start's payout read throwing once: still pledged, a direct selection is refused its coin", async () => {
+	it("D6 (diff review recheck R-1). a kept selection the peer's timeout beat, crash() 2 hours on at 5 deep with the start's payout read throwing once: still pledged, a direct selection is refused its coin; at 6 deep given", async () => {
 		const realNow = Date.now;
 		const store = (): Record<string, (...a: unknown[]) => unknown> =>
 			c!.store(c!.R) as unknown as Record<string, (...a: unknown[]) => unknown>;
@@ -175,7 +177,9 @@ describe('Routed asset payments: a fee rate change never wedges a claim between 
 				expect(c.selections(R)).to.have.length(1);
 				await c.advanceTo(E);
 				const h = await c.standIn(parent, at.index);
-				await c.advanceTo(h + 7);
+				// #2187 Step 6c1 (2.1, 2.3): before 6 deep, where the coin is held
+				// whatever the read.
+				await c.advanceTo(h + 5);
 				// The start renewal's read of the outpoint's payout throws once.
 				const st = store();
 				const read = st.assetOpeningPayout.bind(st);
@@ -205,6 +209,18 @@ describe('Routed asset payments: a fee rate change never wedges a claim between 
 						(e: Error) => 'refused: ' + e.message
 					);
 				expect(got.startsWith('refused'), got).to.equal(true);
+				// #2187 Step 6c1 (2.1): at h + 6 the ended record is written and
+				// the coin given.
+				await c.advanceTo(h + 6);
+				const given = await (c.node(R) as Any).fundingProvider
+					.selectFeeBumpInputs(1_000n, satPerVbyteToSatPerKw(10), {
+						confirmedOnly: true
+					})
+					.then(
+						(x: { inputs: unknown[] }) => 'given ' + x.inputs.length,
+						(e: Error) => 'refused: ' + e.message
+					);
+				expect(given).to.equal('given 1');
 			});
 		} finally {
 			Date.now = realNow;

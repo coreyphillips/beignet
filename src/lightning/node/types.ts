@@ -144,6 +144,36 @@ export interface IFeeBumpSelectionOpts {
 	replacedTxid?: string;
 }
 
+/**
+ * What the funding provider keeps for the chain spends of the private
+ * splice profile's channels (#2187 Step 6c1, section 3.1).
+ */
+export interface ISponsorCoinRule {
+	/** The outpoints the claims hold (`txid:vout`), frozen until their HTLC output is spent 6 deep. */
+	held: ReadonlySet<string>;
+	/** How many coins to keep for the spends with a deadline. */
+	spends: number;
+	/** The smallest coin kept or counted. */
+	coinSatoshis: bigint;
+}
+
+/**
+ * The fee wallet's readiness for the chain spends of the private splice
+ * profile's channels (#2187 Step 6c1, section 1.1).
+ */
+export interface IFinalSponsorStatus {
+	/** The coins the spends with a deadline may still take. */
+	needed: number;
+	/** The coins of at least `coinSatoshis` the wallet lists that no other spend holds. */
+	ready: number;
+	/** `max(0, needed - ready)`. */
+	shortfall: number;
+	/** The size of one coin at `ratePerVbyte`. */
+	coinSatoshis: bigint;
+	/** The rate the claims are signed at, sat/vB. */
+	ratePerVbyte: number;
+}
+
 export interface IFundingProvider {
 	resolveFinalSpliceInputs?(
 		request: import('../channel/final-splice-session').ISpliceSignatureRequest
@@ -236,6 +266,28 @@ export interface IFundingProvider {
 	pledgeTransactionInputs?(txHex: string): Promise<void>;
 	/** Renew locally owned inputs assigned to durable final opening candidates. */
 	renewFinalOpeningPledges?(): Promise<void>;
+	/**
+	 * Keep coins for the chain spends of the private splice profile's
+	 * channels (#2187 Step 6c1, section 3). The node gives the rule once
+	 * to each provider it holds; the provider reads it at every selection
+	 * and every renewal, under its selection lock. While the rule answers,
+	 * the provider keeps the `held` outpoints frozen whether or not the
+	 * wallet lists them, and keeps `spends` confirmed P2WPKH coins of at
+	 * least `coinSatoshis`, smallest first, frozen from every selection but
+	 * a fee bump's. A rule that throws counts as its last answer. One that
+	 * answers undefined holds nothing: as with the switch off, the held
+	 * outpoints lose their protection and the kept coins their renewal, as
+	 * at the base (diff review NOTE-1); the node answers undefined only with
+	 * the switch off or no payments host, which do not change while it runs.
+	 * No selection fails for the rule.
+	 */
+	keepSponsorCoins?(rule: () => ISponsorCoinRule | undefined): void;
+	/**
+	 * How many confirmed P2WPKH coins of at least `coinSatoshis` the wallet
+	 * lists that no other spend holds, the kept ones included (#2187 Step
+	 * 6c1, section 3.4).
+	 */
+	sponsorCoinsReady?(coinSatoshis: bigint): number;
 
 	/**
 	 * Release the pledges holding these exact outpoints (optional). Called when

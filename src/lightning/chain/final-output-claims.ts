@@ -88,6 +88,20 @@ export interface IFinalOutputClaim {
 		at: { sourceHeight: number; tip: number }
 	) => Promise<Transaction | null>;
 	child?: (tx: Transaction, inputIndex: number) => IFinalOutputClaim | null;
+	/**
+	 * The coins this claim of the private splice profile may still take
+	 * from the fee wallet (#2187 Step 6c1, section 1.4): the spend with a
+	 * deadline and its child coin, one less once its own coin is kept. Read
+	 * when the watcher passes the output.
+	 */
+	need?: number;
+	/**
+	 * Marks the end of a claim of the private splice profile (#2187 Step
+	 * 6c1, section 2.1): given a spend of its output 6 deep, the coins its
+	 * claims hold are released. Throws when the mark is not written; the
+	 * watcher calls it again at its next pass.
+	 */
+	ended?: (spend: Transaction) => void;
 }
 
 /**
