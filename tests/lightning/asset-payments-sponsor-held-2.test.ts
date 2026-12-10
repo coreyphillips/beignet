@@ -12,6 +12,9 @@
  *   closed); released at t + 6.
  * - H6 (generations 5 and 6): H2 with `crash(R)` at h + 10: held after
  *   the restart, released at h + 13.
+ * - R2a (diff review R2-a): as at a restart, before the start's first
+ *   block renewal, the claim's ended hook writes its record and queues no
+ *   renewal; the next block renewal releases the coins.
  * - H7: the ended write throws once at h + 13: T2 reported; at h + 14
  *   written and the release lands.
  * - H8: H2: one ended record, raw the claim, through h + 15; the earlier
@@ -44,6 +47,9 @@ import {
 	turns,
 	type IHeldWorld
 } from './helpers/asset-payments-held';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
 
 describe('Routed asset payments: the held coins across an eviction and a restart, and the ended record (#2187 Step 6c1, section 10 with v1.1, H5 to H8)', function () {
 	this.timeout(60000);
@@ -121,6 +127,42 @@ describe('Routed asset payments: the held coins across an eviction and a restart
 
 	it('H6 (generation 6). as at 5', async () => {
 		await h6(6);
+	});
+
+	it("R2a (diff review R2-a). an ended claim before the start's first block renewal queues no renewal; the next block renewal releases its coins", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [50_000, 20_000] }
+			});
+			const R = c.R;
+			const { claim, h, at, k0, group } = await minedAtSeven(c);
+			await c.advanceTo(h + 12);
+			const node = c.node(R) as Any;
+			const p = node.fundingProvider;
+			let renewals = 0;
+			const renew = p.renewFinalOpeningPledges.bind(p);
+			p.renewFinalOpeningPledges = (): Promise<void> => {
+				renewals++;
+				return renew();
+			};
+			// As at a restart, before the start's first block renewal.
+			node.blockRenewalRan = false;
+			const parent = c.exit(c.S);
+			const [own] = c
+				.claimsOf(R, parent, 10)
+				.filter((x: Any) => x.outputIndex === at.index);
+			(own as Any).ended(claim);
+			await turns();
+			expect(endedOf(c, R, at), 'the ended record').to.equal(claim.toHex());
+			expect(renewals, 'no renewal from the ended hook').to.equal(0);
+			expect([...held(c, R)]).to.include.members(group);
+			node.retryPendingFundingBroadcasts();
+			await turns();
+			expect(renewals).to.equal(1);
+			for (const g of group) expect([...held(c, R)]).to.not.include(g);
+			expect(c.frozen(R, outpointOf(k0, 0))).to.equal(false);
+		});
 	});
 
 	it('H7. the ended write throws once at h + 13: T2 reported; at h + 14 written and the release lands', async () => {

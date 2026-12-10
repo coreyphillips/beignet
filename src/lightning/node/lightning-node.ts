@@ -2059,6 +2059,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private swapFundingsRenewed = false;
 	/** #2187 Step 6c1 (diff review recheck R-e): a throwing rule setter reported. */
 	private sponsorSetterReported = false;
+	/** #2187 Step 6c1 (diff review R2-a): the start's first block renewal has run. */
+	private blockRenewalRan = false;
 	/** The sponsor rule's last answer (v1.1 MUST-6). */
 	private sponsorLast?: ISponsorCoinRule & { held: Set<string> };
 	/**
@@ -10758,6 +10760,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// is kept for a fee bump.
 		if (!this.swapFundingsRenewed && this.profilePaymentsOn())
 			this.renewOwedSwapFundings();
+		this.blockRenewalRan = true;
 		// Self-heal the runtime index first. A disconnect purges a channel's
 		// barrier-held batch, and for a v2 open that suffix can be the
 		// TX_SIGNATURES release plus the funding broadcast: the fully signed
@@ -34292,7 +34295,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.forwardedHtlcs.has(hex + ':offered-' + htlcId),
 			forwardIn: (htlcId): boolean => !!this.linkedForward(id, htlcId),
 			sent: this.profileClaimSent,
-			tip: (): number | undefined => this.chainWatcher?.getCurrentBlockHeight()
+			tip: (): number | undefined => this.chainWatcher?.getCurrentBlockHeight(),
+			blockRenewed: (): boolean => this.blockRenewalRan
 		};
 	}
 

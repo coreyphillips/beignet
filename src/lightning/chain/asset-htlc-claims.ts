@@ -392,6 +392,11 @@ export interface IProfileClaims {
 	sent?: Map<string, number>;
 	/** The watcher's tip, for `sent` (#2187 Step 6b2, v1.1 NIT-1). */
 	tip?(): number | undefined;
+	/**
+	 * Whether the start's first block renewal has run (#2187 Step 6c1, diff
+	 * review R2-a): before it, an ended claim leaves the release to it.
+	 */
+	blockRenewed?(): boolean;
 }
 
 /** The fulfils of every intent stage, either version (#2187 Step 3a, 3.5). */
@@ -852,12 +857,16 @@ export function assetHtlcClaims(
 						payments.report?.(error);
 						throw error;
 					}
-					void payments.wallet
-						?.renewFinalOpeningPledges?.()
-						.catch(
-							(e: unknown): void =>
-								payments.report?.(e instanceof Error ? e : Error(String(e)))
-						);
+					// #2187 Step 6c1 (diff review R2-a): only after the start's
+					// first block renewal, which the owed renewals follow; before
+					// it the release lands at that renewal.
+					if (payments.blockRenewed?.() !== false)
+						void payments.wallet
+							?.renewFinalOpeningPledges?.()
+							.catch(
+								(e: unknown): void =>
+									payments.report?.(e instanceof Error ? e : Error(String(e)))
+							);
 				};
 			}
 			if (
