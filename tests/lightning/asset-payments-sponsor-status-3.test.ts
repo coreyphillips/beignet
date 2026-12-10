@@ -18,13 +18,15 @@
  * - M4 (diff review MUST-4): S's commitment mined with R's decided HTLC 0
  *   (its first selection failing) and an undecided HTLC 1 that stands for
  *   a forward's in (`forwardIn` stubbed, deciding nothing): the ledger
- *   counts 2 before, the watcher 4 after.
+ *   counts 4 before (2 and, from #2187 Step 6c4, the anchor child's 2),
+ *   the watcher 4 after.
  * - M4b (diff review MUST-4): as M4 with the forward read throwing for
  *   HTLC 1: it counts as a forward's in, 4.
  * - M4c (recheck R-c): M4 through the node's own `forwardIn`, its
  *   `linkedForward` naming a forward for HTLC 1 whose out key no offered
  *   end reads, and R without HTLC 1's preimage (so the owed path decides
- *   nothing either): 4 by the ledger, 4 by the watcher.
+ *   nothing either): 6 by the ledger (4 and the anchor child's 2, from
+ *   Step 6c4), 4 by the watcher.
  * - N10b (recheck R-a): a new provider's first block renewal finds an
  *   empty listing, so adopted pledges stay unkeepable; the owed swap
  *   funding is renewed behind each renewal until one has found a listing,
@@ -129,7 +131,8 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 				const got = claims(...a);
 				return got && { ...got, forwardIn };
 			};
-			expect(status(c, R).needed, 'the ledger').to.equal(2);
+			// #2187 Step 6c4 (5.2): the ledger adds the anchor child's 2.
+			expect(status(c, R).needed, 'the ledger').to.equal(4);
 			c.failSelects[R] = 1;
 			const parent = c.exit(c.S);
 			await c.mine(parent);
@@ -188,7 +191,7 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 		});
 	});
 
-	it("M4c (recheck R-c). M4 through the node's own forwardIn: the undecided HTLC 1 linked to a forward whose out decides nothing, 4 by the ledger and 4 by the watcher", async () => {
+	it("M4c (recheck R-c). M4 through the node's own forwardIn: the undecided HTLC 1 linked to a forward whose out decides nothing, 6 by the ledger and 4 by the watcher", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
 			const R = c.R;
@@ -204,7 +207,8 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 				id === 1n
 					? { outKey: 'not-an-out', forward: { inChannelId: ch, inHtlcId: id } }
 					: linked(ch, id);
-			expect(status(c, R).needed, 'the ledger').to.equal(4);
+			// #2187 Step 6c4 (5.2): the ledger adds the anchor child's 2.
+			expect(status(c, R).needed, 'the ledger').to.equal(6);
 			c.failSelects[R] = 1;
 			const parent = c.exit(c.S);
 			await c.mine(parent);
