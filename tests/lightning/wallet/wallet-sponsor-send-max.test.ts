@@ -96,7 +96,10 @@ describe('Routed asset payments: the wallet sends and send max leave the kept co
 		const made = await walletWith(name, [10_000, 20_000, 100_000]);
 		wallet = made.wallet;
 		const p: Any = new WalletFundingProvider(wallet as never);
-		member<(r: () => unknown) => void>(p, 'keepSponsorCoins')(() => ({
+		member<(r: () => unknown) => void>(
+			p,
+			'keepSponsorCoins'
+		)(() => ({
 			held: new Set<string>(),
 			spends: 1,
 			coinSatoshis: 4_030n

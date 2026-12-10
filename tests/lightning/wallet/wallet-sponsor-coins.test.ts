@@ -35,7 +35,10 @@ import { expect } from 'chai';
 import * as bitcoin from 'bitcoinjs-lib';
 import { Transaction } from 'bitcoinjs-lib';
 import { TestChain, TestChainBackend } from '../helpers/auxiliary-chain';
-import { chainWallet, type IChainWallet } from '../helpers/auxiliary-fee-wallet';
+import {
+	chainWallet,
+	type IChainWallet
+} from '../helpers/auxiliary-fee-wallet';
 import { member, unconfirmed } from '../helpers/asset-payments-held';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -76,7 +79,11 @@ const frozen = (x: IWorld, t: Transaction): boolean =>
 	x.w.wallet.isUtxoFrozen!(t.getId(), 0);
 
 /** The outpoints a selection took, or its refusal; its own pledges released after. */
-async function took(p: Any, sel: Promise<Any>, release = true): Promise<string[]> {
+async function took(
+	p: Any,
+	sel: Promise<Any>,
+	release = true
+): Promise<string[]> {
 	return sel.then(
 		async (v: Any): Promise<string[]> => {
 			const pts = (v.inputs ?? []).map((i: Any) => ({
@@ -175,12 +182,14 @@ describe('Routed asset payments: the provider keeps sponsor coins and holds the 
 		expect(frozen(x, x.coins[5_000])).to.equal(true);
 		expect(frozen(x, x.coins[60_000])).to.equal(false);
 		expect(frozen(x, x.coins[2_000])).to.equal(false);
-		expect(member<(c: bigint) => number>(x.p, 'sponsorCoinsReady')(3_330n)).to.equal(3);
+		expect(
+			member<(c: bigint) => number>(x.p, 'sponsorCoinsReady')(3_330n)
+		).to.equal(3);
 		// The user's freeze is still the user's.
 		expect(
-			x.w.wallet
-				.listFrozenUtxos!()
-				.find((f) => f.tx_hash === x.coins[3_500].getId())?.freezeTag
+			x.w.wallet.listFrozenUtxos!().find(
+				(f) => f.tx_hash === x.coins[3_500].getId()
+			)?.freezeTag
 		).to.equal(undefined);
 	});
 
@@ -191,12 +200,14 @@ describe('Routed asset payments: the provider keeps sponsor coins and holds the 
 			spends: 2,
 			coinSatoshis: 3_330n
 		}));
-		expect(await took(x.p, x.p.selectSpliceInputs(62_000n, 2_500))).to.deep.equal([
+		expect(
+			await took(x.p, x.p.selectSpliceInputs(62_000n, 2_500))
+		).to.deep.equal([
 			'refused: ' + T1 + 'splice-in needs 65170 sat and 62000 sat are free'
 		]);
-		expect(await took(x.p, x.p.selectSpliceInputs(50_000n, 2_500))).to.deep.equal([
-			key(x.coins[60_000])
-		]);
+		expect(
+			await took(x.p, x.p.selectSpliceInputs(50_000n, 2_500))
+		).to.deep.equal([key(x.coins[60_000])]);
 		expect(x.p.quoteDualFundingMax(2_500).spendableSats).to.equal(62_000n);
 		// Control: a splice-in beyond the kept coins too is the wallet's funds text.
 		const [far] = await took(x.p, x.p.selectSpliceInputs(80_000n, 2_500));
@@ -269,14 +280,18 @@ describe('Routed asset payments: the provider keeps sponsor coins and holds the 
 		const c = x.chain as Any;
 		c.mempool.delete(T.getId());
 		c.spentBy.delete(key(X));
-		expect(x.w.coins().some((u) => `${u.tx_hash}:${u.tx_pos}` === key(X))).to.equal(true);
+		expect(
+			x.w.coins().some((u) => `${u.tx_hash}:${u.tx_pos}` === key(X))
+		).to.equal(true);
 		expect(frozen(x, X)).to.equal(true);
 		// 30,000 + 40,000 fall short; only X would cover it.
 		const [refused] = await took(
 			x.p,
 			x.p.selectFeeBumpInputs(72_000n, 2_500, { confirmedOnly: true })
 		);
-		expect(refused).to.match(/^refused: insufficient wallet funds for fee-bump: /);
+		expect(refused).to.match(
+			/^refused: insufficient wallet funds for fee-bump: /
+		);
 		await x.p.releaseInputPledges([{ txid: X.getId(), vout: 0 }]);
 		expect(x.p.pledged.has(key(X))).to.equal(true);
 		expect(frozen(x, X)).to.equal(true);

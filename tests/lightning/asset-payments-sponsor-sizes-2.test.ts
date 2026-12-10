@@ -14,10 +14,7 @@
  */
 import { scratch } from './helpers/channel-type-pairs';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
-import {
-	checkSizes,
-	measureSponsored
-} from './helpers/asset-payments-held';
+import { checkSizes, measureSponsored } from './helpers/asset-payments-held';
 
 describe('Routed asset payments: the sponsor coin size (#2187 Step 6c1, section 10 with v1.1, F2 at 6)', function () {
 	this.timeout(120000);

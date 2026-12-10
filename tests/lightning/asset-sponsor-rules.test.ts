@@ -46,8 +46,7 @@ type Held = (
 	payoutOf: (txid: string, index: number) => Buffer | undefined
 ) => Set<string>;
 
-const sha = (s: string): string =>
-	createHash('sha256').update(s).digest('hex');
+const sha = (s: string): string => createHash('sha256').update(s).digest('hex');
 const hash = (s: string): Buffer => createHash('sha256').update(s).digest();
 const selectionKey = (txid: string, index: number): string =>
 	sha('asset-htlc-fee-input/' + txid + ':' + index);
@@ -217,9 +216,7 @@ describe('Routed asset payments: the sponsor rules (#2187 Step 6c1, section 10 w
 			...records,
 			{ template: endedKey(C, 2), raw: tx([[C, 2]], [900]).toHex() }
 		];
-		expect([...heldOf(ended2, payoutOf)].sort()).to.deep.equal(
-			[...one].sort()
-		);
+		expect([...heldOf(ended2, payoutOf)].sort()).to.deep.equal([...one].sort());
 	});
 
 	it('F4. the coin size at 1, 10 and 37.5 sat/vB: 700, 4,030 and 14,205', () => {

@@ -57,8 +57,7 @@ type Any = any;
 
 /** Side i's frozen outpoints. */
 const frozenSet = (c: IHeldWorld, i: 0 | 1): string[] =>
-	c.wallet[i].wallet
-		.listFrozenUtxos!()
+	c.wallet[i].wallet.listFrozenUtxos!()
 		.map((f) => f.tx_hash + ':' + f.tx_pos)
 		.sort();
 

@@ -194,9 +194,9 @@ describe('Routed asset payments: the held coins across an eviction and a restart
 			expect(after.filter((r) => r.template === key).map(show)).to.deep.equal([
 				key + ' ' + claim.toHex()
 			]);
-			expect(
-				after.filter((r) => r.template !== key).map(show)
-			).to.deep.equal(before);
+			expect(after.filter((r) => r.template !== key).map(show)).to.deep.equal(
+				before
+			);
 		});
 	});
 });

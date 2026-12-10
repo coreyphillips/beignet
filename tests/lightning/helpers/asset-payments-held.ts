@@ -27,11 +27,7 @@ import {
 	stalledClaim,
 	type IRaiseWorld
 } from './asset-payments-raise';
-import {
-	carrierSat,
-	outputOfValue,
-	PERMISSIVE
-} from './asset-payments-chain';
+import { carrierSat, outputOfValue, PERMISSIVE } from './asset-payments-chain';
 import type { TestChain } from './auxiliary-chain';
 import { assetUpdateHistory } from '../../../src/lightning/storage/asset-update-history';
 import { preimageOf, withPaymentsSwitch } from './asset-payments-round';
@@ -146,11 +142,8 @@ export const status = (c: ISponsorWorld, i: 0 | 1): ISponsorStatus =>
 	member<() => ISponsorStatus>(c.node(i), 'getFinalSponsorStatus')();
 
 /** Side i's node:error lines starting with `prefix`. */
-export const linesOf = (
-	c: ISponsorWorld,
-	i: 0 | 1,
-	prefix: string
-): string[] => c.w.nodeErrors[i].filter((m) => m.startsWith(prefix));
+export const linesOf = (c: ISponsorWorld, i: 0 | 1, prefix: string): string[] =>
+	c.w.nodeErrors[i].filter((m) => m.startsWith(prefix));
 
 /** Side i's ended record of `o`, raw, if written. */
 export const endedOf = (
@@ -172,7 +165,12 @@ export function unconfirmed(
 ): Transaction {
 	const tx = new Transaction();
 	tx.version = 2;
-	tx.addInput(createHash('sha256').update('unconfirmed ' + sat).digest(), 0);
+	tx.addInput(
+		createHash('sha256')
+			.update('unconfirmed ' + sat)
+			.digest(),
+		0
+	);
 	tx.addOutput(script, sat);
 	const c = chain as Any;
 	c.index(tx, 0);
@@ -371,9 +369,10 @@ export function checkSizes(sizes: Record<string, number>): void {
 	const shown = JSON.stringify(sizes);
 	expect(K).to.equal(110);
 	expect(S, 'S ' + shown).to.be.at.most(vbytes);
-	expect(Math.ceil(0.75 * (S + K + 99)), 'the first raise ' + shown).to.be.at.most(
-		vbytes
-	);
+	expect(
+		Math.ceil(0.75 * (S + K + 99)),
+		'the first raise ' + shown
+	).to.be.at.most(vbytes);
 	expect(vbytes % 10).to.equal(0);
 }
 
