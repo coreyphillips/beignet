@@ -12,6 +12,8 @@
  * - R2 (2.4, BIP 125): R's rate 99.72 at h + 6, back to 10 at h + 12: child
  *   1, at the cap, pays child 0's fee plus its own vsize at least, and is
  *   taken.
+ * - K1's world is 6,000, 6,000 and 4,100 with a pass at h + 7 since #2187
+ *   Step 6c3 (section 8's recipe).
  * - K4 (v1.1 MUST-1, 2.5 step 4): K1's world to child 1, a prune, the claim
  *   and child 1 dropped and the claim sent again, then a pass: the 6,000
  *   coin child 1 held is not pledged again, so a direct selection takes it.
@@ -60,7 +62,7 @@ describe('Routed asset payments: pins of the raise (#2187 Step 6b2, N1 to N3, R2
 		s.release();
 	});
 
-	/** K1's world (coins 6,000, 6,000 and 3,500) to child 1 at h + 12. */
+	/** K1's world (coins 6,000, 6,000 and 4,100 since #2187 Step 6c3) to child 1 at h + 12. */
 	async function toChildOne(w: IRaiseWorld): Promise<{
 		claim: Transaction;
 		h: number;
@@ -69,6 +71,8 @@ describe('Routed asset payments: pins of the raise (#2187 Step 6b2, N1 to N3, R2
 	}> {
 		const { claim, h } = await stalledClaim(w);
 		await stall(w, h + 6, { skip: true });
+		// #2187 Step 6c3 (1.5): the count falls a pass after child 0.
+		await stall(w, h + 7);
 		await stall(w, h + 12, { skip: true });
 		const kids = children(w, w.R, claim);
 		expect(kids, 'child 1').to.have.length(2);
@@ -166,7 +170,7 @@ describe('Routed asset payments: pins of the raise (#2187 Step 6b2, N1 to N3, R2
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
-				coins: { R: [6_000, 6_000, 3_500] }
+				coins: { R: [6_000, 6_000, 4_100] }
 			});
 			const R = c.R;
 			const { claim, h, six, k1 } = await toChildOne(c);
@@ -195,7 +199,7 @@ describe('Routed asset payments: pins of the raise (#2187 Step 6b2, N1 to N3, R2
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
-				coins: { R: [6_000, 6_000, 3_500] }
+				coins: { R: [6_000, 6_000, 4_100] }
 			});
 			const R = c.R;
 			const { claim, h } = await toChildOne(c);

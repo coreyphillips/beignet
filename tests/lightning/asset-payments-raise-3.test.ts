@@ -3,13 +3,16 @@
  * takes, and the wallet's waits (sections 2.4, 2.5 and 3), on the test
  * chain (helpers/asset-payments-raise.ts).
  *
- * - K1: R's coins 6,000, 6,000 and 3,500. Since #2187 Step 6c1 (section
- *   3.4 with v1.1 SHOULD-2) the HTLC counts 2 and both 6,000 coins, the
- *   only coins of the 4,030 sat size, are kept, so the claim takes the
- *   free 3,500 coin (change 910). Child 0 at h + 6 is of the change and a
- *   kept 6,000 coin (2,945 out): the change alone cannot pay the first
- *   raise, so no child of the change alone is made. Child 1 at h + 12
- *   `[change, 6,000, 6,000]` adds the other 6,000 coin (about 4,111 out,
+ * - K1: R's coins 6,000, 6,000 and 4,100 (3,500 until #2187 Step 6c3,
+ *   whose claim takes a kept 6,000 coin there and pays its first raise
+ *   from the change alone). The HTLC counts 2 and the 4,100 and a 6,000
+ *   coin, the smallest of the 4,030 sat size, are kept, so the claim
+ *   takes the 4,100 coin, the smallest kept that pays alone (change
+ *   1,510; #2187 Step 6c3, 1.2). Child 0 at h + 6 is of the change and the
+ *   kept 6,000 coin (3,545 out): the change alone cannot pay the first
+ *   raise, so no child of the change alone is made. One pass later the
+ *   count falls (1.5) and the other 6,000 coin is free. Child 1 at h + 12
+ *   `[change, 6,000, 6,000]` adds the other 6,000 coin (about 4,711 out,
  *   child 0's signatures moving it by a few vbytes); at h + 18 T6 with
  *   the wallet's refusal (have 0: no coin free or kept) and no child 2; R funded 20,000: at h + 19 child 2
  *   `[change, 6,000, 6,000, 20,000]`, the 6,000 coins restored through
@@ -19,8 +22,10 @@
  *   taken by another spend, is closed by the held list (#2187 Step 6c1,
  *   section 2): a direct selection is refused the held 6,000 coins; at the
  *   next two passes child 1 is not sent again; at h + 18 child 2 spends the
- *   change and a fresh coin only; the 6,000 coins still frozen and never
- *   restored after the eviction. 6b2's MUST-1 property (never restoring a
+ *   change, child 1's two 6,000 coins and a fresh coin: since #2187 Step
+ *   6c3 (1.4) a later raise reuses its own dropped children's held coins,
+ *   restored by name, before a new one (was the change and a fresh coin
+ *   only); the 6,000 coins stay frozen. 6b2's MUST-1 property (never restoring a
  *   coin another spend took) stays pinned at the provider by P12
  *   (wallet/wallet-fee-restore-spent.test.ts) and D1
  *   (asset-payments-raise-pins-2.test.ts).
@@ -71,23 +76,23 @@ describe('Routed asset payments: the coins of a raise and its waits (#2187 Step 
 		s.release();
 	});
 
-	it("K1. coins 6,000, 6,000, 3,500, both 6,000 coins kept: the claim takes 3,500 (change 910); child 0 [change, 6,000], child 1 [change, 6,000, 6,000], at h + 18 the wallet's refusal; funded 20,000: at h + 19 child 2 [change, 6,000, 6,000, 20,000], the 6,000 coins restored through spentBy", async () => {
+	it("K1. coins 6,000, 6,000, 4,100, 4,100 and a 6,000 coin kept: the claim takes 4,100 (change 1,510); child 0 [change, 6,000], child 1 [change, 6,000, 6,000], at h + 18 the wallet's refusal; funded 20,000: at h + 19 child 2 [change, 6,000, 6,000, 20,000], the 6,000 coins restored through spentBy", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
-				coins: { R: [6_000, 6_000, 3_500] }
+				coins: { R: [6_000, 6_000, 4_100] }
 			});
 			const R = c.R;
-			const small = c.wallet[R].coins().find((u) => u.value === 3_500)!;
+			const small = c.wallet[R].coins().find((u) => u.value === 4_100)!;
 			const sixes = c.wallet[R].coins()
 				.filter((u) => u.value === 6_000)
 				.map((u) => `${u.tx_hash}:${u.tx_pos}`);
 			const { claim, h, at } = await stalledClaim(c);
-			// #2187 Step 6c1 (3.4 with v1.1 SHOULD-2): the free coin first.
+			// #2187 Step 6c3 (1.2): the smallest kept coin that pays alone.
 			expect(pointOf(claim.ins[1])).to.equal(
 				`${small.tx_hash}:${small.tx_pos}`
 			);
-			expect(claim.outs[1].value).to.equal(910);
+			expect(claim.outs[1].value).to.equal(1_510);
 			await stall(c, h + 6, { skip: true });
 			let kids = children(c, R, claim);
 			expect(kids).to.have.length(1);
@@ -96,7 +101,9 @@ describe('Routed asset payments: the coins of a raise and its waits (#2187 Step 
 				`${claim.getId()}:1`,
 				sixA
 			]);
-			expect(kids[0].outs[0].value).to.equal(2_945);
+			expect(kids[0].outs[0].value).to.equal(3_545);
+			// #2187 Step 6c3 (1.5): the count falls a pass after child 0.
+			await stall(c, h + 7);
 			await stall(c, h + 12, { skip: true });
 			kids = children(c, R, claim);
 			expect(kids).to.have.length(2);
@@ -107,8 +114,8 @@ describe('Routed asset payments: the coins of a raise and its waits (#2187 Step 
 				sixB
 			]);
 			expect([sixA, sixB].sort()).to.deep.equal(sixes.sort());
-			// About 4,111: child 0's signatures move child 1's fee by a few vbytes.
-			expect(kids[1].outs[0].value).to.be.within(4_080, 4_150);
+			// About 4,711: child 0's signatures move child 1's fee by a few vbytes.
+			expect(kids[1].outs[0].value).to.be.within(4_680, 4_750);
 			expect(pooled(c, R, kids[1])).to.equal(true);
 			const before = raiseLines(c, R).length;
 			await stall(c, h + 18, { skip: true });
@@ -157,15 +164,17 @@ describe('Routed asset payments: the coins of a raise and its waits (#2187 Step 
 		});
 	});
 
-	it('K2 (v1.1 MUST-1). K1 to child 1, dropped with the claim, the claim back alone: a direct selection is refused the held 6,000 coins; child 1 not sent again; child 2 of the change and a fresh coin; the 6,000 coin still frozen, never restored after the eviction', async () => {
+	it("K2 (v1.1 MUST-1). K1 to child 1, dropped with the claim, the claim back alone: a direct selection is refused the held 6,000 coins; child 1 not sent again; child 2 of the change, child 1's 6,000 coins restored by name and a fresh coin; the 6,000 coins still frozen", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
-				coins: { R: [6_000, 6_000, 3_500] }
+				coins: { R: [6_000, 6_000, 4_100] }
 			});
 			const R = c.R;
 			const { claim, h, change } = await stalledClaim(c);
 			await stall(c, h + 6, { skip: true });
+			// #2187 Step 6c3 (1.5): the count falls a pass after child 0.
+			await stall(c, h + 7);
 			await stall(c, h + 12, { skip: true });
 			const [, k1] = children(c, R, claim);
 			expect(k1.ins).to.have.length(3);
@@ -193,8 +202,11 @@ describe('Routed asset payments: the coins of a raise and its waits (#2187 Step 
 			await stall(c, h + 18, { skip: true });
 			const kids = children(c, R, claim);
 			expect(kids).to.have.length(3);
+			// #2187 Step 6c3 (1.4): child 1's coins, by name, before the fresh one.
 			expect(kids[2].ins.map(pointOf)).to.deep.equal([
 				`${claim.getId()}:1`,
+				six,
+				other,
 				`${fresh.getId()}:0`
 			]);
 			expect(pooled(c, R, kids[2])).to.equal(true);
@@ -202,11 +214,12 @@ describe('Routed asset payments: the coins of a raise and its waits (#2187 Step 
 				const [txid, index] = x.split(':');
 				expect(c.frozen(R, { txid, index: Number(index) }), x).to.equal(true);
 			}
+			// Restored through spentBy as this provider's held pledge (1.4).
 			expect(
-				c.restores[R].slice(restored).filter(
-					(x) => x.ok && x.inputs.includes(six)
+				c.restores[R].slice(restored).some(
+					(x) => x.ok && x.inputs.includes(six) && !!x.spentBy?.length
 				)
-			).to.deep.equal([]);
+			).to.equal(true);
 		});
 	});
 

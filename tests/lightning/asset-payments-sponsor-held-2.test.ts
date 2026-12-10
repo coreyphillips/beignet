@@ -6,8 +6,9 @@
  * rate is its default 10 sat/vB. Claims and children a case confirms are
  * mined through `mineSpend`.
  *
- * - H5: 6b2's K1 world to child 1, the claim and child 1 dropped and a
- *   stand-in of the HTLC output mined at t: the 6,000 coin and the change
+ * - H5: 6b2's K1 world (6,000, 6,000 and 4,100 with a pass at h + 7
+ *   since #2187 Step 6c3, section 8's recipe) to child 1, the claim and
+ *   child 1 dropped and a stand-in of the HTLC output mined at t: the 6,000 coin and the change
  *   frozen to t + 5 and refused to a selection (6b2's eviction window
  *   closed); released at t + 6.
  * - H6 (generations 5 and 6): H2 with `crash(R)` at h + 10: held after
@@ -66,11 +67,13 @@ describe('Routed asset payments: the held coins across an eviction and a restart
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, {
 				generation: 5,
-				coins: { R: [6_000, 6_000, 3_500] }
+				coins: { R: [6_000, 6_000, 4_100] }
 			});
 			const R = c.R;
 			const { claim, h, parent, at, change } = await stalledClaim(c);
 			await stall(c, h + 6, { skip: true });
+			// #2187 Step 6c3 (1.5): the count falls a pass after child 0.
+			await stall(c, h + 7);
 			await stall(c, h + 12, { skip: true });
 			const [, k1] = children(c, R, claim);
 			expect(k1, 'child 1').to.not.equal(undefined);
