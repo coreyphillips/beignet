@@ -162,7 +162,7 @@ describe('Routed asset payments: pins of the raise (#2187 Step 6b2, N1 to N3, R2
 		});
 	});
 
-	it('K4 (v1.1 MUST-1). K1 to child 1, a prune, both dropped and the claim back alone, then a pass: the 6,000 coin is not pledged again, a direct selection takes it', async () => {
+	it('K4 (v1.1 MUST-1). K1 to child 1, a prune, both dropped and the claim back alone, then a pass: the 6,000 coin stays held (#2187 Step 6c1), a direct selection is refused it', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
@@ -177,9 +177,17 @@ describe('Routed asset payments: pins of the raise (#2187 Step 6b2, N1 to N3, R2
 				claim.toHex()
 			);
 			await stall(c, h + 13);
+			// #2187 Step 6c1 (2.2, 3.3): the top's other input stays held after
+			// the eviction, frozen and refused.
+			expect(
+				c.frozen(R, {
+					txid: six.split(':')[0],
+					index: Number(six.split(':')[1])
+				})
+			).to.equal(true);
 			expect(
 				await selectDirect(c, R, 2_000n, 2_500, { confirmedOnly: true })
-			).to.deep.equal([six]);
+			).to.not.include(six);
 		});
 	});
 

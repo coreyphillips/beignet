@@ -8,13 +8,13 @@
  * - E1: C1 to child 0, both mined at h + 7: from h + 7 to h + 9 nothing
  *   sent spending the claim's outputs, and no release.
  * - E2: child 0 dropped, the claim mined alone at h + 7: no child after;
- *   the change frozen at h + 7 and taken by a direct selection 61 minutes
- *   on.
+ *   the change frozen at h + 7, refused to a direct selection 61 minutes
+ *   on and taken after h + 13 (#2187 Step 6c1: held until 6 deep).
  * - E3: K1's world to child 1; the claim and child 1 dropped, a stand-in
  *   spend of the HTLC output mined at t: no child after, no release; the
- *   6,000 coin not frozen (its pledge went at the prune after child 1
- *   spent it) and taken by a direct selection; R's claim coin's freeze as
- *   it was before t.
+ *   6,000 coin held (the top's other input, #2187 Step 6c1), frozen and
+ *   refused to a direct selection at t + 2; R's claim coin's freeze as it
+ *   was before t.
  * - E4: E1, then a crash at h + 8: nothing sent after the restart.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
@@ -87,7 +87,7 @@ describe('Routed asset payments: the end of the raises of a sponsored asset HTLC
 		});
 	});
 
-	it('E2. child 0 dropped, the claim mined alone at h + 7: no child after; the change frozen, taken by a direct selection 61 minutes on', async () => {
+	it('E2. child 0 dropped, the claim mined alone at h + 7: no child after; the change frozen, refused to a direct selection 61 minutes on, taken after h + 13', async () => {
 		const realNow = Date.now;
 		try {
 			await withPaymentsSwitch(async () => {
@@ -106,6 +106,15 @@ describe('Routed asset payments: the end of the raises of a sponsored asset HTLC
 				expect(c.releases[R]).to.deep.equal([]);
 				expect(c.frozen(R, change)).to.equal(true);
 				Date.now = (): number => realNow() + 61 * 60_000;
+				// #2187 Step 6c1 (2.2, 3.3): the change is held until the HTLC
+				// output is 6 deep, its pledge's expiry notwithstanding.
+				const [held] = await selectDirect(c, R, 1_000n, 2_500, {
+					confirmedOnly: true
+				});
+				expect(held).to.match(
+					/^refused: insufficient wallet funds for fee-bump: /
+				);
+				await c.advanceTo(h + 13);
 				expect(
 					await selectDirect(c, R, 1_000n, 2_500, { confirmedOnly: true })
 				).to.deep.equal([`${claim.getId()}:1`]);
@@ -115,7 +124,7 @@ describe('Routed asset payments: the end of the raises of a sponsored asset HTLC
 		}
 	});
 
-	it("E3. K1's world to child 1, the claim and child 1 dropped, a stand-in mined at t: no child after, no release; the 6,000 coin free and taken; R's claim coin's freeze as before t", async () => {
+	it("E3. K1's world to child 1, the claim and child 1 dropped, a stand-in mined at t: no child after, no release; the 6,000 coin held and refused; R's claim coin's freeze as before t", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
@@ -140,10 +149,12 @@ describe('Routed asset payments: the end of the raises of a sponsored asset HTLC
 			expect(children(c, R, claim)).to.have.length(2);
 			expect(c.releases[R]).to.deep.equal([]);
 			expect(c.frozen(R, claimCoin)).to.equal(was);
-			expect(c.frozen(R, point(six))).to.equal(false);
+			// #2187 Step 6c1 (2.2, 3.3): the top's other input is held until
+			// the HTLC output is 6 deep, so it is frozen and refused at t + 2.
+			expect(c.frozen(R, point(six))).to.equal(true);
 			expect(
 				await selectDirect(c, R, 9_000n, 2_500, { confirmedOnly: true })
-			).to.include(six);
+			).to.not.include(six);
 		});
 	});
 
