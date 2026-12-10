@@ -23,6 +23,11 @@
  * - A8: the real wallet, coins 50,000 and 40,000: pay 0 taken and two
  *   coins kept before any block; pay 1 refused (4 > 2); 30,000 and 20,000
  *   funded and a block: pay 2 taken.
+ * - A9 (diff review MUST-1): the real wallet, four coins. HTLC 0 decided
+ *   (its fulfil refused), 2 kept; HTLC 1's check reads the channel at 2,
+ *   HTLC 1 is decided, and the channel's read faults from its renewal on:
+ *   needed 4 and kept 4 (the last good count plus the 2 taken since), the
+ *   truth 4 once the read is back.
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -42,6 +47,7 @@ import { pay } from './helpers/asset-payments-sponsor';
 import {
 	heldWorld,
 	kept,
+	status,
 	turns,
 	type IHeldWorld
 } from './helpers/asset-payments-held';
@@ -338,6 +344,43 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			const two = await pay(c, 2);
 			expect(reasons).to.deep.equal([T1]);
 			expect(statusOf(node, two.hash)).to.equal('COMPLETED');
+		});
+	});
+
+	it('A9 (diff review MUST-1). HTLC 1 taken, then the channel read faults from its renewal on: needed 4 and kept 4, the last good count plus the 2 taken since', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [50_000, 40_000, 30_000, 20_000] }
+			});
+			const R = c.R;
+			const node = c.node(R) as Any;
+			option(c.node(R), true);
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			await turns();
+			expect(kept(c, R).size, 'kept for HTLC 0').to.equal(2);
+			let faulty = false;
+			const count = node.sponsorChannelCount.bind(node);
+			node.sponsorChannelCount = (...a: unknown[]): number => {
+				if (faulty) throw new Error('test: the channel read fails');
+				return count(...a);
+			};
+			const renew = node.renewSponsorCoins.bind(node);
+			node.renewSponsorCoins = (id: Buffer): void => {
+				faulty = true;
+				renew(id);
+			};
+			await pay(c, 1);
+			await turns();
+			const read = `needed ${status(c, R).needed} kept ${kept(c, R).size}`;
+			faulty = false;
+			const truth = status(c, R).needed;
+			console.log(
+				'      A9: while the read faults ' + read + ', the truth ' + truth
+			);
+			expect(truth, 'the truth').to.equal(4);
+			expect(read, 'while the read faults').to.equal('needed 4 kept 4');
 		});
 	});
 });
