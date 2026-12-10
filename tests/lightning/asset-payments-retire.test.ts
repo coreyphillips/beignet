@@ -117,7 +117,10 @@ describe('Routed asset payments: the dead payout retired (#2187 Step 6c3, sectio
 			expect(p1.ins.map(pointOf)).to.deep.equal([at, g.other]);
 			const sent = c.spends(R, g.at);
 			expect(sent[sent.length - 1].toHex()).to.equal(p1.toHex());
-			expect(c.host[R].kept.get(at)?.toString('hex')).to.equal(p1.toHex());
+			// The host keeps its payout as it returned it, before the wallet signs.
+			expect(Transaction.fromBuffer(c.host[R].kept.get(at)!).getId()).to.equal(
+				p1.getId()
+			);
 			// Nothing more reported at the retirement's pass.
 			expect(c.waits(R).slice(g.w)).to.deep.equal([t5(id, g.at)]);
 			// 2.6: the base's call reads slot 0; T10 for a bad generation.

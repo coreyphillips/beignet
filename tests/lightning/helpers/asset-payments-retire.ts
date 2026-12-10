@@ -7,7 +7,7 @@
  */
 import { createHash } from 'crypto';
 import { Transaction } from 'bitcoinjs-lib';
-import { DESTINATION, PERMISSIVE } from './asset-payments-chain';
+import { chainOf, DESTINATION, PERMISSIVE } from './asset-payments-chain';
 import type { IOutpoint, ISponsorWorld } from './asset-payments-sponsor';
 import {
 	pointOf,
@@ -76,6 +76,13 @@ export async function goneCoin(
 ): Promise<Transaction> {
 	const input = tx.ins[o.n ?? 1];
 	c.drop(c.R, tx.getId());
+	// A server's history forgets a transaction its mempool dropped; the
+	// test chain's index keeps it, and the watcher's history loop would
+	// stop at its lookup.
+	const chain = chainOf(c.node(c.R)) as unknown as {
+		byScript: Map<string, Set<string>>;
+	};
+	for (const known of chain.byScript.values()) known.delete(tx.getId());
 	const other = new Transaction();
 	other.version = 2;
 	other.addInput(Buffer.from(input.hash), input.index);
