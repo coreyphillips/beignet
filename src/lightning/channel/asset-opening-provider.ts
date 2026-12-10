@@ -803,9 +803,27 @@ export interface IAuxiliaryDualFunding
 	 * Preserve a confirmed HTLC's asset proofs while resolving its selected
 	 * spend branch. With `ctx.feeInputs` (#2187 Step 6b) the transaction has
 	 * the wallet's inputs and change after the HTLC's: the host keeps them
-	 * as given, and keeps its first payout of an outpoint to return again.
+	 * as given, and keeps its first payout of an outpoint to return again,
+	 * until `retireHtlcPayout`.
 	 */
 	recoverHtlc?(ctx: IAssetOpeningHtlcPayout): Promise<Transaction | null>;
+	/**
+	 * #2187 Step 6c3: drop the payout kept for this HTLC outpoint: the node's
+	 * coin for it is gone, and the next recoverHtlc names new fee inputs, whose
+	 * payout the host keeps from then on. Idempotent; a throw keeps the claim
+	 * on its old payout. Drops only the kept payout: a retired payout may still
+	 * confirm, so restoreOutputReceipt still imports any payout of the outpoint
+	 * with the receipt outputRecoveryReceipt gave for it, and
+	 * outputRecoveryReceipt answers for each new payout of the outpoint. A
+	 * host that proxies the store's assetOpeningPayout or
+	 * assetOpeningPayoutReceipt passes every argument through, the
+	 * generation included.
+	 */
+	retireHtlcPayout?(
+		channelId: string,
+		parentTxid: string,
+		outputIndex: number
+	): void | Promise<void>;
 	/** Locators and proofs for the completed terminal sweep, exported before broadcast. */
 	outputRecoveryReceipt?(
 		channelId: string,

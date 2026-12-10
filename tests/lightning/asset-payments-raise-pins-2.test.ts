@@ -5,13 +5,17 @@
  * - D1 (diff review MUST-1): K2's world with the wallet's server still
  *   serving child 1 after it left the mempool: since #2187 Step 6c1 the
  *   6,000 coin child 1 held stays held, so a selection for another spend D
- *   is refused and D cannot be built; child 2 at h + 18 does not take the
- *   coin back.
+ *   is refused and D cannot be built. K1's world is 6,000, 6,000 and 4,100
+ *   since #2187 Step 6c3 (section 8's K1 recipe). Child 2 at h + 18 takes
+ *   both 6,000 coins back, restored by name as this claim's held pledges,
+ *   before the fresh coin (#2187 Step 6c3, 1.4; was the change and a fresh
+ *   coin only): no other spend took them.
  * - D1b (6c1 diff review NOTE-6): D1's world, with the held 6,000 coin
  *   unfrozen by hand (a visible change: the next renewal comes too late)
  *   and spent by the user's D signed with the wallet's key: child 2 at
- *   h + 18 takes the change and a fresh coin only, and D stays in the
- *   mempool, so 6b2's MUST-1 stays pinned at the node.
+ *   h + 18 does not take D's coin back: it takes the change, the other
+ *   6,000 coin (restored by name, #2187 Step 6c3, 1.4) and a fresh coin,
+ *   and D stays in the mempool, so 6b2's MUST-1 stays pinned at the node.
  * - D2 (diff review NOTE-2): the backend refuses child 1, so child 0
  *   stands; 61 minutes on, at a pass that is not due, a direct selection
  *   (unconfirmed coins allowed) is not given child 0's output 0.
@@ -61,15 +65,17 @@ describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 
 		s.release();
 	});
 
-	it('D1 (diff review MUST-1). the server still serves child 1 after the eviction: its 6,000 coin is held, so no selection gives it to D (#2187 Step 6c1); child 2 does not take it back', async () => {
+	it('D1 (diff review MUST-1). the server still serves child 1 after the eviction: its 6,000 coin is held, so no selection gives it to D (#2187 Step 6c1); child 2 takes it back by name (#2187 Step 6c3)', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
-				coins: { R: [6_000, 6_000, 3_500] }
+				coins: { R: [6_000, 6_000, 4_100] }
 			});
 			const R = c.R;
 			const { claim, h } = await stalledClaim(c);
 			await stall(c, h + 6, { skip: true });
+			// #2187 Step 6c3 (1.5): the count falls a pass after child 0.
+			await stall(c, h + 7);
 			await stall(c, h + 12, { skip: true });
 			const [, k1] = children(c, R, claim);
 			const six = pointOf(k1.ins[1]);
@@ -107,8 +113,11 @@ describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 
 			await stall(c, h + 18, { skip: true });
 			const kids = children(c, R, claim);
 			expect(kids).to.have.length(3);
+			// #2187 Step 6c3 (1.4): the held coins of child 1, by name, first.
 			expect(kids[2].ins.map(pointOf)).to.deep.equal([
 				`${claim.getId()}:1`,
+				six,
+				pointOf(k1.ins[2]),
 				`${fresh.getId()}:0`
 			]);
 		});
@@ -118,11 +127,13 @@ describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
-				coins: { R: [6_000, 6_000, 3_500] }
+				coins: { R: [6_000, 6_000, 4_100] }
 			});
 			const R = c.R;
 			const { claim, h } = await stalledClaim(c);
 			await stall(c, h + 6, { skip: true });
+			// #2187 Step 6c3 (1.5): the count falls a pass after child 0.
+			await stall(c, h + 7);
 			await stall(c, h + 12, { skip: true });
 			const [, k1] = children(c, R, claim);
 			const six = pointOf(k1.ins[1]);
@@ -181,8 +192,11 @@ describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 
 			await stall(c, h + 18, { skip: true });
 			const kids = children(c, R, claim);
 			expect(kids).to.have.length(3);
+			// D's coin not taken back; the other held 6,000 coin reused by name
+			// (#2187 Step 6c3, 1.4).
 			expect(kids[2].ins.map(pointOf)).to.deep.equal([
 				`${claim.getId()}:1`,
+				pointOf(k1.ins[2]),
 				`${fresh.getId()}:0`
 			]);
 			expect(pooled(c, R, D), 'D still in the mempool').to.equal(true);

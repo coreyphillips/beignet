@@ -104,6 +104,7 @@ import { assetOpeningOutputClaims } from '../chain/asset-opening-claims';
 import {
 	assetHtlcEndedKey,
 	assetHtlcHeldOutpoints,
+	assetHtlcRetiredKey,
 	assetHtlcSelections,
 	assetSponsorCoinSatoshis,
 	assetSponsorLedgerCount,
@@ -2062,6 +2063,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private readonly profileClaimCalls = new Set<string>();
 	/** #2187 Step 6b2 (v1.1 NIT-1): the heights the claims the coins paid went out. */
 	private readonly profileClaimSent = new Map<string, number>();
+	/** #2187 Step 6c3 (v1.1 SHOULD-2): the tips the claims' coins first read gone. */
+	private readonly profileClaimGone = new Map<string, number>();
 	/** #2187 Step 6c1 (3.1 with v1.1 MUST-4): the provider last given the sponsor rule. */
 	private sponsorRuleGiven?: IFundingProvider;
 	/** #2187 Step 6c1 (1.5 with v1.1 SHOULD-4): each channel's last good read. */
@@ -34411,6 +34414,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			forwardIn: (htlcId): boolean => !!this.linkedForward(id, htlcId),
 			sent: this.profileClaimSent,
 			tip: (): number | undefined => this.chainWatcher?.getCurrentBlockHeight(),
+			gone: this.profileClaimGone,
 			blockRenewed: (): boolean => this.blockRenewalRan
 		};
 	}
@@ -34456,7 +34460,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * ended without its coin, through the one-input path (v1.1 MUST-2): its
 	 * outpoint holds a retained payout of exactly one input. Such a coin is
 	 * not pledged again at start. A read that throws keeps the selection,
-	 * the conservative reading.
+	 * the conservative reading. #2187 Step 6c3 (2.4): the payout of the
+	 * outpoint's current generation.
 	 */
 	private endedWithoutCoin(
 		storage: SqliteStorage,
@@ -34465,12 +34470,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	): boolean {
 		try {
 			const input = bitcoin.Transaction.fromHex(raw).ins[0];
-			const payout = storage.assetOpeningPayout(
-				channelHex,
-				Buffer.from(input.hash).reverse().toString('hex'),
-				undefined,
-				input.index
-			);
+			const txid = Buffer.from(input.hash).reverse().toString('hex');
+			let g = 0;
+			while (
+				storage.finalSponsoredClaim(
+					channelHex,
+					assetHtlcRetiredKey(txid, input.index, g)
+				)
+			)
+				g++;
+			const payout = g
+				? storage.assetOpeningPayout(
+						channelHex,
+						txid,
+						undefined,
+						input.index,
+						undefined,
+						g
+				  )
+				: storage.assetOpeningPayout(channelHex, txid, undefined, input.index);
 			return (
 				!!payout && bitcoin.Transaction.fromBuffer(payout).ins.length === 1
 			);
@@ -34582,8 +34600,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						count: this.sponsorChannelCount(storage!, id, hex),
 						held: assetHtlcHeldOutpoints(
 							readers!.finalOutputClaimRecords(hex),
-							(txid, index): Buffer | undefined =>
-								storage!.assetOpeningPayout(hex, txid, undefined, index) ??
+							// #2187 Step 6c3 (2.4): generation g's slot.
+							(txid, index, g): Buffer | undefined =>
+								(g
+									? storage!.assetOpeningPayout(
+											hex,
+											txid,
+											undefined,
+											index,
+											undefined,
+											g
+									  )
+									: storage!.assetOpeningPayout(hex, txid, undefined, index)) ??
 								undefined
 						)
 					};

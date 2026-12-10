@@ -10,7 +10,9 @@
  * - E2: child 0 dropped, the claim mined alone at h + 7: no child after;
  *   the change frozen at h + 7, refused to a direct selection 61 minutes
  *   on and taken after h + 13 (#2187 Step 6c1: held until 6 deep).
- * - E3: K1's world to child 1; the claim and child 1 dropped, a stand-in
+ * - E3: K1's world to child 1 (coins 6,000, 6,000 and 4,100 and a pass
+ *   at h + 7 since #2187 Step 6c3, section 8's recipe); the claim and
+ *   child 1 dropped, a stand-in
  *   spend of the HTLC output mined at t: no child after, no release; the
  *   6,000 coin held (the top's other input, #2187 Step 6c1), frozen and
  *   refused to a direct selection at t + 2; R's claim coin's freeze as it
@@ -128,12 +130,14 @@ describe('Routed asset payments: the end of the raises of a sponsored asset HTLC
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
-				coins: { R: [6_000, 6_000, 3_500] }
+				coins: { R: [6_000, 6_000, 4_100] }
 			});
 			const R = c.R;
 			const { claim, h, parent, at } = await stalledClaim(c);
 			const claimCoin = point(pointOf(claim.ins[1]));
 			await stall(c, h + 6, { skip: true });
+			// #2187 Step 6c3 (1.5): the count falls a pass after child 0.
+			await stall(c, h + 7);
 			await stall(c, h + 12, { skip: true });
 			const [, k1] = children(c, R, claim);
 			expect(k1, 'child 1').to.not.equal(undefined);

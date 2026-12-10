@@ -836,18 +836,24 @@ export function finalHtlcClaim(params: {
  * retained under its template's key, the first record winning. With
  * `record` (#2187 Step 6c2, 4.2: a channel of the private splice profile),
  * each selected coin's previous transaction is written first under its own
- * txid, the first record winning, so the spend's raises can price it.
+ * txid, the first record winning, so the spend's raises can price it,
+ * and the smallest kept sponsor coin that pays alone is taken first
+ * (#2187 Step 6c3, 1.3). `key` is the record's key, the template's id
+ * unless a generation's (#2187 Step 6c3, 2.3 step 3).
  */
 export async function sponsorFinalClaim(
 	runtime: IFinalOpeningRuntime,
-	wallet: IFundingProvider | null,
+	wallet: Pick<
+		IFundingProvider,
+		'selectFeeBumpInputs' | 'pledgeTransactionInputs'
+	> | null,
 	id: Buffer,
 	child: Transaction,
 	rate: number,
-	record?: boolean
+	record?: boolean,
+	key = child.getId()
 ): Promise<Transaction> {
-	const key = child.getId(),
-		channel = id.toString('hex');
+	const channel = id.toString('hex');
 	const retained = runtime.storage.finalSponsoredClaim(channel, key);
 	if (retained) {
 		await wallet?.pledgeTransactionInputs?.(retained.toString('hex'));
@@ -860,7 +866,8 @@ export async function sponsorFinalClaim(
 		satPerVbyteToSatPerKw(rate),
 		{
 			confirmedOnly: true,
-			excludeTxids: [Buffer.from(child.ins[0].hash).reverse().toString('hex')]
+			excludeTxids: [Buffer.from(child.ins[0].hash).reverse().toString('hex')],
+			...(record && { sponsorCoins: 'first' as const })
 		}
 	);
 	const { tx } = attachFeeInputsToZeroFeeHtlcTx({

@@ -8,7 +8,10 @@
  *
  * - H1 (generations 5 and 6): R's sponsored claim stalled 8 blocks, then
  *   it and its child dropped 61 minutes on: its coin and change frozen
- *   throughout; a selection is refused the coin.
+ *   throughout; a selection is refused the coin. Since #2187 Step 6c3
+ *   (1.2, 1.5) the claim takes the kept 20,000 coin and, its first raise
+ *   recorded, no coin stays kept for it, so the selection of 30,000 takes
+ *   the free 50,000 coin, not the claim's.
  * - H2: the claim and child 0 mined at h + 7: the coin, the change and
  *   child 0's output 0 held to h + 12; at h + 13 (6 deep) the ended
  *   record written and those released, nothing else.
@@ -81,8 +84,12 @@ describe("Routed asset payments: the claims' held coins until the HTLC output is
 				coins: { R: [50_000, 20_000] }
 			});
 			const R = c.R;
+			const fifty = c.wallet[R].coins().find((u) => u.value === 50_000)!;
+			const twenty = c.wallet[R].coins().find((u) => u.value === 20_000)!;
 			const { claim, h, change } = await stalledClaim(c);
 			const coin = point(pointOf(claim.ins[1]));
+			// #2187 Step 6c3 (1.2): the smallest kept coin that pays alone.
+			expect(text(coin)).to.equal(`${twenty.tx_hash}:${twenty.tx_pos}`);
 			for (let x = h + 1; x <= h + 8; x++) {
 				await stall(c, x);
 				expect(c.frozen(R, coin), 'the coin at h + ' + (x - h)).to.equal(true);
@@ -97,7 +104,8 @@ describe("Routed asset payments: the claims' held coins until the HTLC output is
 				confirmedOnly: true
 			});
 			expect(got).to.not.include(text(coin));
-			expect(got[0]).to.match(/^refused: insufficient wallet funds/);
+			// #2187 Step 6c3 (1.5): nothing kept after the first raise.
+			expect(got).to.deep.equal([`${fifty.tx_hash}:${fifty.tx_pos}`]);
 			expect(c.frozen(R, coin)).to.equal(true);
 			expect(c.frozen(R, change)).to.equal(true);
 		});

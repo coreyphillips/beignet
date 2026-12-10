@@ -7979,7 +7979,8 @@ export class SqliteStorage implements IStorageBackend {
 	private assetPayoutSlot(
 		id: string,
 		parent: string,
-		outputIndex?: number
+		outputIndex?: number,
+		generation?: number
 	): string {
 		if (
 			!this.canOpenDualFundedAssets ||
@@ -7987,6 +7988,17 @@ export class SqliteStorage implements IStorageBackend {
 			!/^[0-9a-f]{64}$/.test(parent)
 		)
 			throw new Error('Asset payout requires the original wallet');
+		// #2187 Step 6c3 (2.6 with v1.1 NIT-2): a retired HTLC payout's next
+		// generation has a slot of its own, after an indexed one only.
+		if (
+			generation !== undefined &&
+			generation !== 0 &&
+			(!Number.isSafeInteger(generation) ||
+				generation < 1 ||
+				generation > 65_535 ||
+				outputIndex === undefined)
+		)
+			throw new Error('Asset payout requires a valid generation');
 		if (this.supportsAssetSpliceRecovery) {
 			if (
 				outputIndex === undefined ||
@@ -8005,18 +8017,27 @@ export class SqliteStorage implements IStorageBackend {
 			id +
 			'/' +
 			parent +
-			(outputIndex === undefined ? '' : '/' + outputIndex)
+			(outputIndex === undefined ? '' : '/' + outputIndex) +
+			(generation ? '/' + generation : '')
 		);
 	}
 
+	/**
+	 * The payout retained for an output, with its receipt; `generation`
+	 * (#2187 Step 6c3, 2.6) names an HTLC outpoint's payout after a
+	 * retirement, from 1 to 65,535 (0 or none is the first). A host that
+	 * proxies this method or assetOpeningPayoutReceipt passes every
+	 * argument through: a fixed parameter list reads generation 0.
+	 */
 	assetOpeningPayout(
 		id: string,
 		parent: string,
 		raw?: Buffer,
 		outputIndex?: number,
-		receipt?: Buffer
+		receipt?: Buffer,
+		generation?: number
 	): Buffer | null {
-		const slot = this.assetPayoutSlot(id, parent, outputIndex);
+		const slot = this.assetPayoutSlot(id, parent, outputIndex, generation);
 		const auth = this.requireOpeningAuthority();
 		if (
 			receipt !== undefined &&
@@ -8060,14 +8081,16 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
+	/** The receipt row of a payout's slot, of `generation` (#2187 Step 6c3, 2.6). */
 	assetOpeningPayoutReceipt(
 		id: string,
 		parent: string,
-		outputIndex: number
+		outputIndex: number,
+		generation?: number
 	): { transaction: Buffer; receipt: Buffer } | null {
 		if (!this.canRecoverAssetSplice)
 			throw Error('Asset payout receipt requires its original recovery wallet');
-		const slot = this.assetPayoutSlot(id, parent, outputIndex);
+		const slot = this.assetPayoutSlot(id, parent, outputIndex, generation);
 		const record = this.requireOpeningAuthority().lifecycleEntry(slot);
 		if (!record || record[0] !== '[') return null;
 		const [transaction, receipt] = JSON.parse(record) as [string, string];
