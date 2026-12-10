@@ -33140,6 +33140,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// mode is claimed on the chain with a fee coin, so the pool is looked
 		// at before the host is asked (assetForwardFeeRefusal).
 		const refuseIncomingFee = (): boolean => {
+			// #2187 Step 6c2 (2.1): an incoming leg of the private splice
+			// profile counts its 2 sponsor coins before the host is asked, on
+			// every node; a read that throws refuses.
+			const sponsorRefusal = this.profilePaymentsOn()
+				? this.profileInLeg(inChannelId, 0).refusal
+				: undefined;
+			if (sponsorRefusal) {
+				this.emitStructuredLog('htlc', 'asset_forward_declined', {
+					paymentHash: paymentHash.toString('hex'),
+					inChannelId: inChannelId.toString('hex'),
+					inHtlcId: Number(inHtlcId),
+					reason: sponsorRefusal
+				});
+				failIncoming(TEMPORARY_CHANNEL_FAILURE);
+				return true;
+			}
 			if (!assetIncoming) return false;
 			const inState = this.channelManager
 				.getChannel(inChannelId)
@@ -35139,12 +35155,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private assetForwardChannelRefusal(
 		channelId: Buffer,
-		forwardCltv?: number
+		forwardCltv?: number,
+		inChannelId?: Buffer
 	): string | undefined {
 		const channel = this.channelManager.getChannel(channelId);
 		// #2187 Step 5a (section 5): a channel of the private splice profile.
 		if (!channel && this.profileOutChannel(channelId))
-			return this.profileForwardChannelRefusal(channelId, forwardCltv);
+			return this.profileForwardChannelRefusal(
+				channelId,
+				forwardCltv,
+				inChannelId
+			);
 		const state = channel?.getFullState();
 		if (!channel || !state?.auxiliaryState) {
 			return 'the outgoing channel is not an asset channel of this node';
@@ -35324,7 +35345,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private profileForwardChannelRefusal(
 		channelId: Buffer,
-		forwardCltv?: number
+		forwardCltv?: number,
+		inChannelId?: Buffer
 	): string | undefined {
 		let info: IAuxiliaryChannelInfo | undefined;
 		try {
@@ -35353,7 +35375,39 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				forwardCltv >= 500_000_000)
 		)
 			return PROFILE_FORWARD_TEXTS.expiry;
-		return undefined;
+		// #2187 Step 6c2 (2.2): last, the sponsor coins of this leg's 2 and
+		// a profile incoming leg's 2, on every node.
+		if (!this.profilePaymentsOn()) return undefined;
+		return inChannelId
+			? this.profileInLeg(inChannelId, 2).refusal
+			: this.profileSponsorShort(2);
+	}
+
+	/**
+	 * #2187 Step 6c2 (2.1, 2.2): whether `inChannelId` is of the private
+	 * splice profile, and T3 when the sponsor coins ready do not pay for a
+	 * forward adding `adding` coins and 2 more for such a leg (nothing to
+	 * count, no refusal). A read that throws counts as such a leg and
+	 * answers T4. Read only with the switch on. Never throws.
+	 */
+	private profileInLeg(
+		inChannelId: Buffer,
+		adding: number
+	): { profile: boolean; refusal?: string } {
+		let profile: boolean;
+		try {
+			profile = this.profileChannel(inChannelId);
+		} catch (err) {
+			return {
+				profile: true,
+				refusal: PROFILE_SPONSOR_TEXTS.unread + describeThrown(err)
+			};
+		}
+		const count = adding + (profile ? 2 : 0);
+		return {
+			profile,
+			refusal: count ? this.profileSponsorShort(count) : undefined
+		};
 	}
 
 	/** #2187 Step 5a (section 2): a forward row with nothing written in it yet. */
@@ -36694,6 +36748,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		// Step 6.
 		this.pushForwardTimeoutDeadlines();
+		// #2187 Step 6c2 (1.6): the link is counted; the coins kept now.
+		this.renewSponsorCoins(outChannelId);
 		// Step 7: admission checks the id, every limit, the reserve, a
 		// conversion's refusal or hold, an exit and the pair.
 		let result: ChannelResult;
@@ -37389,7 +37445,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			const refusal = this.assetForwardChannelRefusal(
 				ctx.named,
-				ctx.forwardCltv
+				ctx.forwardCltv,
+				ctx.inChannelId
 			);
 			if (refusal) {
 				log(refusal);
@@ -37548,7 +37605,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// the node's fee on the amount to forward.
 			const refusal = this.assetForwardChannelRefusal(
 				terms.outChannelId,
-				ctx.forwardCltv
+				ctx.forwardCltv,
+				ctx.inChannelId
 			);
 			if (refusal) {
 				refuseAfterTerms(refusal, TEMPORARY_CHANNEL_FAILURE);
@@ -37684,6 +37742,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		});
 		// Issue #2098, step 6: its timeout has a deadline from now on.
 		this.pushForwardTimeoutDeadlines();
+		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
+		// coins kept now.
+		if (ctx.incoming?.kind === 'profile')
+			this.renewSponsorCoins(ctx.inChannelId);
 		// The host's records and carrier stay with the outgoing HTLC, which
 		// the link ties to the incoming one.
 		const link: RecoveryMutation = {
@@ -37856,7 +37918,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (ctx.named) {
 			const refusal = this.assetForwardChannelRefusal(
 				ctx.named,
-				ctx.forwardCltv
+				ctx.forwardCltv,
+				ctx.inChannelId
 			);
 			if (refusal) {
 				log(refusal);
@@ -38029,7 +38092,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			const refusal = this.assetForwardChannelRefusal(
 				outChannelId,
-				ctx.forwardCltv
+				ctx.forwardCltv,
+				ctx.inChannelId
 			);
 			if (refusal) {
 				refuseAfterTerms(refusal, TEMPORARY_CHANNEL_FAILURE);
@@ -38439,6 +38503,27 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return 'refused';
 		}
 
+		// #2187 Step 6c2 (2.1 with v1.1 SHOULD-4): a profile incoming leg is
+		// judged again at its placement, so a forward the async receive hold
+		// parked is judged on the count at its release.
+		const inLeg = this.profilePaymentsOn()
+			? this.profileInLeg(part.inChannelId, 0)
+			: undefined;
+		if (inLeg?.refusal) {
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: part.paymentHash.toString('hex'),
+				inChannelId: part.inChannelId.toString('hex'),
+				inHtlcId: Number(part.inHtlcId),
+				reason: inLeg.refusal
+			});
+			if (
+				!part.failIncoming(TEMPORARY_CHANNEL_FAILURE) &&
+				refundOwner === 'engine'
+			) {
+				this.jitReceiveManager?.owedUpstreamFailure(part);
+			}
+			return 'refused';
+		}
 		const outKey = `${outChannelId.toString('hex')}:offered-${outHtlcId}`;
 		// MUST 3: a link held at a final channel's next id names nothing
 		// offered yet, and would take this forward's fulfil. Refused before
@@ -38499,6 +38584,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			});
 			return 'refused';
 		}
+		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
+		// coins kept now.
+		if (inLeg?.profile) this.renewSponsorCoins(part.inChannelId);
 		let result: ChannelResult | null = null;
 		let linkWritten = !!this.recovery;
 		if (linkWritten && !final) this.stagedMutations.push(link);
