@@ -2498,6 +2498,7 @@ method channel.IAuxiliaryDualFunding.recoverHtlc?(ctx: channel.IAssetOpeningHtlc
 method channel.IAuxiliaryDualFunding.recoverOutput(ctx: channel.IAssetOpeningPayout): Promise<bitcoinjs-lib#Transaction | null>
 method channel.IAuxiliaryDualFunding.restoreOutputReceipt?(channelId: string, parentTxid: string, outputIndex: number, payout: bitcoinjs-lib#Transaction, receipt: Buffer): Promise<void>
 method channel.IAuxiliaryDualFunding.retainConversionExits?(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, exact: Record<'parent' | 'candidate', Record<'local' | 'remote', bitcoinjs-lib#Transaction>>): Promise<channel.IAssetConversionExitReceipt>
+method channel.IAuxiliaryDualFunding.retireHtlcPayout?(channelId: string, parentTxid: string, outputIndex: number): void | Promise<void>
 method channel.IAuxiliaryDualFunding.retractConversionFunding?(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
 method channel.IAuxiliaryDualFunding.retractFunding(candidate: IFinalOpeningCandidate): Promise<void>
 method channel.IAuxiliaryDualFunding.revertConversionFunding?(ctx: channel.IAssetConversionRevert): Promise<void>

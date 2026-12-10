@@ -674,8 +674,8 @@ method SqliteStorage.appendFinalChannelType(channelId: string, input: IFinalChan
 method SqliteStorage.assertAssetSpliceAuthority(authority: FinalOpeningAuthority): void
 method SqliteStorage.assertAssetSpliceCanStart(channelId: string): void
 method SqliteStorage.assertFinalDaemonIdentity(nodeId: string): void
-method SqliteStorage.assetOpeningPayout(id: string, parent: string, raw?: Buffer, outputIndex?: number, receipt?: Buffer): Buffer | null
-method SqliteStorage.assetOpeningPayoutReceipt(id: string, parent: string, outputIndex: number): { transaction: Buffer; receipt: Buffer; } | null
+method SqliteStorage.assetOpeningPayout(id: string, parent: string, raw?: Buffer, outputIndex?: number, receipt?: Buffer, generation?: number): Buffer | null
+method SqliteStorage.assetOpeningPayoutReceipt(id: string, parent: string, outputIndex: number, generation?: number): { transaction: Buffer; receipt: Buffer; } | null
 method SqliteStorage.assetSpliceReconnect(id: string, root: bip32#BIP32Interface, reportLock: boolean): beignet/lightning#message.IChannelReestablishMessage
 method SqliteStorage.assetSpliceSignatureRound(root: bip32#BIP32Interface, layout: IAssetSpliceLayout, verified: ReturnType<typeof verifyAssetSpliceCandidate>, localFundingKeyIndex: number): AssetSpliceSignatureRound
 method SqliteStorage.assetSpliceUpdateBatch(id: string, root: bip32#BIP32Interface, height: bigint, changes: readonly beignet/lightning#channel.AssetUpdateChange[], currentHeight: () => number | undefined, version?: 1 | 2): AssetSpliceUpdateBatch
