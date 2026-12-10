@@ -274,8 +274,12 @@ export interface IFundingProvider {
 	 * the provider keeps the `held` outpoints frozen whether or not the
 	 * wallet lists them, and keeps `spends` confirmed P2WPKH coins of at
 	 * least `coinSatoshis`, smallest first, frozen from every selection but
-	 * a fee bump's. A rule that answers undefined, or that throws, changes
-	 * nothing it has not already done; no selection fails for it.
+	 * a fee bump's. A rule that throws counts as its last answer. One that
+	 * answers undefined holds nothing: as with the switch off, the held
+	 * outpoints lose their protection and the kept coins their renewal, as
+	 * at the base (diff review NOTE-1); the node answers undefined only with
+	 * the switch off or no payments host, which do not change while it runs.
+	 * No selection fails for the rule.
 	 */
 	keepSponsorCoins?(rule: () => ISponsorCoinRule | undefined): void;
 	/**
