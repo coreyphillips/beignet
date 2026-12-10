@@ -10,8 +10,10 @@
  *   largest first, then the kept ones largest first.
  * - W1: 'first', kept 5,000 and 50,000, free 100,000: 5,000 alone.
  * - W2: 'first', kept 3,000 (below 3,284) and 50,000: 50,000.
- * - W3 (guard, green at base; control W1): 'first', kept 3,000 and 3,000,
- *   free 100,000: as without, 100,000.
+ * - W3 (guard, green at base; control W1): 'first', kept 1,500 and 1,500,
+ *   free 100,000 (two kept coins do not pay together either): as without,
+ *   100,000. From #2187 Step 6c4 (v1.1 item 4) kept 3,000 and 3,000, which
+ *   pay together though neither pays alone: the two kept coins.
  * - W4: 'never', kept 5,000 and 50,000, free 2,000: the wallet's refusal,
  *   have 2000 sats.
  * - W5: 'first' with `excludeTxids` naming the 5,000 coin: 50,000.
@@ -172,13 +174,24 @@ describe('Routed asset payments: the coin order and the restore of a held coin (
 		).to.deep.equal([key(x.coins[50_000])]);
 	});
 
-	it("W3 (guard; control W1). 'first', kept 3,000 and 3,000, free 100,000: as without, the 100,000 coin", async () => {
-		const x = world('w3', [3_000, 3_000, 100_000]);
-		await keep(x, 2, 3_000);
+	it("W3 (guard; control W1). 'first', kept 1,500 and 1,500, free 100,000: as without, the 100,000 coin; kept 3,000 and 3,000 (Step 6c4): the two together", async () => {
+		const x = world('w3', [1_500, 1_500, 100_000]);
+		await keep(x, 2, 1_500);
 		expect(keptOf(x)).to.have.length(2);
 		expect(
 			await took(x, 2_000n, { confirmedOnly: true, sponsorCoins: 'first' })
 		).to.deep.equal([key(x.coins[100_000])]);
+		// #2187 Step 6c4 (v1.1 item 4): no kept coin pays alone (3,284), two
+		// pay together (3,964): the two kept coins, not the free one.
+		const y = world('w3 together', [3_000, 3_000, 100_000]);
+		await keep(y, 2, 3_000);
+		const keptY = keptOf(y);
+		expect(keptY).to.have.length(2);
+		expect(
+			(
+				await took(y, 2_000n, { confirmedOnly: true, sponsorCoins: 'first' })
+			).sort()
+		).to.deep.equal(keptY);
 	});
 
 	it("W4. 'never', kept 5,000 and 50,000, free 2,000: the wallet's refusal, have 2000 sats", async () => {
