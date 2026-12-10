@@ -2071,6 +2071,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	>();
 	/** The channels (and '' for the whole read) whose fault was reported (T3). */
 	private readonly sponsorFaults = new Set<string>();
+	/**
+	 * #2187 Step 6c2 (diff review MUST-1): the coins each channel's settles
+	 * and forwards took since its last good read.
+	 */
+	private readonly sponsorTakenSince = new Map<string, number>();
 	/** #2187 Step 6c1 (diff review NOTE-10): the owed swap fundings renewed once. */
 	private swapFundingsRenewed = false;
 	/** #2187 Step 6c1 (diff review recheck R-e): a throwing rule setter reported. */
@@ -5557,6 +5562,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.clearJitSkim(hashHex);
 		this.channelManager.recordPreimage(paymentHash, preimage);
 		// #2187 Step 6c2 (1.6): the decision is counted; the coins kept now.
+		this.sponsorTaken(channelId, 2);
 		this.renewSponsorCoins(channelId);
 		// 5. The fulfil, admitted to the outbox.
 		let result: ChannelResult;
@@ -28146,8 +28152,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (markedInvoice) this.invoices.get(hashHex)!.auxiliary = true;
 		}
 		// #2187 Step 6c2 (1.6): the decision is counted; the coins kept now.
-		if (firstProfile && !completedHash)
+		if (firstProfile && !completedHash) {
+			for (const h of held)
+				if (profileKeys.has(keyOf(h))) this.sponsorTaken(h.channelId, 2);
 			this.renewSponsorCoins(firstProfile.channelId);
+		}
 		// Persistence callbacks can resolve the hold on this same stack. Do
 		// not reveal the preimage or report settlement for a set they removed.
 		if (this.heldHtlcs.get(hashHex) !== held) return false;
@@ -31569,10 +31578,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// #2187 Step 6c2 (1.6): the decision is counted; the coins kept now.
 		// A part with no Channel that passed the checks is of the profile.
 		if (this.profilePaymentsOn()) {
-			const profilePart = parts.find(
+			const profileOf = parts.filter(
 				(part): boolean => !this.channelManager.getChannel(part.channelId)
 			);
-			if (profilePart) this.renewSponsorCoins(profilePart.channelId);
+			for (const part of profileOf) this.sponsorTaken(part.channelId, 2);
+			if (profileOf.length) this.renewSponsorCoins(profileOf[0].channelId);
 		}
 		for (const part of parts) {
 			part.status = PaymentStatus.COMPLETED;
@@ -34576,9 +34586,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						)
 					};
 					this.sponsorChannels.set(hex, read);
+					this.sponsorTakenSince.delete(hex);
 				} catch (err) {
 					fault(hex, id, err);
 					if (!read) short = true;
+					// Diff review MUST-1: a check read the channel just before
+					// its add, so its last good read alone may lack the add.
+					needed += this.sponsorTakenSince.get(hex) ?? 0;
 				}
 				needed += read?.count ?? 0;
 				for (const x of read?.held ?? []) held.add(x);
@@ -36791,6 +36805,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 		// Step 10.
+		// #2187 Step 6c2 (diff review MUST-1): the out leg's add and a
+		// profile incoming leg's link, now where the count reads them; an
+		// incoming read that throws counts, as profileInLeg's.
+		this.sponsorTaken(outChannelId, 2);
+		let inProfile = true;
+		try {
+			inProfile = this.profileChannel(ctx.inChannelId);
+		} catch {
+			// Counted.
+		}
+		if (inProfile) this.sponsorTaken(ctx.inChannelId, 2);
 		this.emit(
 			'htlc:forward',
 			ctx.inChannelId,
@@ -37751,8 +37776,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.pushForwardTimeoutDeadlines();
 		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
 		// coins kept now.
-		if (ctx.incoming?.kind === 'profile')
+		if (ctx.incoming?.kind === 'profile') {
+			this.sponsorTaken(ctx.inChannelId, 2);
 			this.renewSponsorCoins(ctx.inChannelId);
+		}
 		// The host's records and carrier stay with the outgoing HTLC, which
 		// the link ties to the incoming one.
 		const link: RecoveryMutation = {
@@ -38706,6 +38733,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return placement;
 		}
 
+		// #2187 Step 6c2 (diff review MUST-1): a profile incoming leg's link,
+		// once its add is taken, so a refused add counts nothing.
+		if (inLeg?.profile) this.sponsorTaken(part.inChannelId, 2);
 		this.emit(
 			'htlc:forward',
 			part.inChannelId,
@@ -42255,6 +42285,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		} catch (err) {
 			this.reportProfileFault(channelId, err);
 		}
+	}
+
+	/**
+	 * #2187 Step 6c2 (diff review MUST-1): `coins` a settle or forward took
+	 * on `channelId`, once its decision, link or add is where the count
+	 * reads it. A read of the channel that faults counts them on top of its
+	 * last good read until the next good read, which reads them itself.
+	 */
+	private sponsorTaken(channelId: Buffer, coins: number): void {
+		if (!this.profilePaymentsOn()) return;
+		const hex = channelId.toString('hex');
+		this.sponsorTakenSince.set(
+			hex,
+			(this.sponsorTakenSince.get(hex) ?? 0) + coins
+		);
 	}
 
 	/**
