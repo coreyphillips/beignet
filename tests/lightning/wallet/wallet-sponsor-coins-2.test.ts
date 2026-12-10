@@ -15,6 +15,9 @@
  *   two coins kept: T1 with need and free, then the wallet's own text
  *   (diff review NOTE-2, also for a send that fails for another reason);
  *   beyond the kept coins too, the wallet's own text alone.
+ * - W16 (diff review NOTE-4): with no final opening, a rule answering
+ *   undefined (the switch off) queues no selection task at a block
+ *   renewal, as with no rule; a rule that answers queues one each.
  * - W15 (diff review NOTE-3): a directed splice-in naming a held coin with
  *   nothing kept: T1 names the coin as held.
  * - W14 (diff review MUST-1): a coin a transaction still owes, adopted by
@@ -112,7 +115,7 @@ async function took(p: Any, sel: Promise<Any>): Promise<string[]> {
 const T1 = (n: number): string =>
 	`SPONSOR_COINS_RESERVED: the wallet keeps ${n} confirmed coin(s) of at least 3330 sat for asset HTLC claims on the chain; `;
 
-describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W15)', function () {
+describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W16)', function () {
 	this.timeout(60000);
 
 	it('W9. four reads in a row keep the same two coins, with no freeze or unfreeze write after the first', async () => {
@@ -277,6 +280,26 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 				})
 			)
 		).to.deep.equal([key(x.coins[60_000])]);
+	});
+
+	it('W16 (diff review NOTE-4). with no final opening, a rule answering undefined queues nothing at a block renewal, as no rule; one that answers does', async () => {
+		const tasks = async (answer?: IRule): Promise<number> => {
+			const x = world('w16-' + !!answer, [20_000]);
+			if (answer !== undefined || typeof x.p.keepSponsorCoins === 'function')
+				give(x.p, () => answer);
+			let n = 0;
+			const run = x.p.runSelection.bind(x.p);
+			x.p.runSelection = (fn: () => Promise<unknown>): Promise<unknown> => {
+				n++;
+				return run(fn);
+			};
+			for (let k = 0; k < 3; k++) await x.p.renewFinalOpeningPledges();
+			return n;
+		};
+		expect(await tasks()).to.equal(0);
+		expect(
+			await tasks({ held: new Set<string>(), spends: 0, coinSatoshis: 3_330n })
+		).to.equal(3);
 	});
 
 	it('W15 (diff review NOTE-3). a directed splice-in naming a held coin, nothing kept: T1 names the coin as held', async () => {

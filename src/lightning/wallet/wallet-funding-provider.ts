@@ -796,11 +796,24 @@ export class WalletFundingProvider implements IFundingProvider {
 	renewFinalOpeningPledges(): Promise<void> {
 		if (!this.finalOpeningCandidates && !this.sponsorRule)
 			return Promise.resolve();
+		// #2187 Step 6c1 (diff review NOTE-4): with no final opening, nothing
+		// held or kept and no answer (the switch off), nothing runs, as at
+		// the base.
+		const call = this.callSponsorRule();
+		if (
+			!this.finalOpeningCandidates &&
+			!call.threw &&
+			call.answer === undefined &&
+			!this.sponsorLast &&
+			!this.sponsorHeld.size &&
+			!this.sponsorKept.size
+		)
+			return Promise.resolve();
 		return this.runSelection(async (): Promise<void> => {
 			this.adoptedKeepable = true;
 			// #2187 Step 6c1 (3.2 with v1.1 SHOULD-1): a rule that answers
 			// runs the whole prune at every block.
-			const rule = this.readSponsorRule();
+			const rule = this.readSponsorRule(call);
 			if (rule) return this.prunePledges(undefined, false, rule);
 			if (this.finalOpeningCandidates) await this.renewLiveFinalPledges();
 		});
@@ -835,20 +848,27 @@ export class WalletFundingProvider implements IFundingProvider {
 	 * an answer that is not an object counts as the last one. An undefined
 	 * answer holds nothing.
 	 */
-	private readSponsorRule(): ISponsorCoinRule | undefined {
+	private readSponsorRule(
+		call = this.callSponsorRule()
+	): ISponsorCoinRule | undefined {
 		if (!this.sponsorRule) return undefined;
-		let answer: unknown;
-		try {
-			answer = this.sponsorRule();
-		} catch {
-			return this.sponsorLast;
-		}
+		if (call.threw) return this.sponsorLast;
+		const answer = call.answer;
 		if (answer !== undefined && (typeof answer !== 'object' || answer === null))
 			return this.sponsorLast;
 		this.sponsorLast = answer as ISponsorCoinRule | undefined;
 		if (this.sponsorLast) this.sponsorCoin = this.sponsorLast.coinSatoshis;
 		else this.sponsorHeld = new Set();
 		return this.sponsorLast;
+	}
+
+	/** One call of the rule, contained (v1.1 MUST-6). */
+	private callSponsorRule(): { answer?: unknown; threw?: true } {
+		try {
+			return { answer: this.sponsorRule?.() };
+		} catch {
+			return { threw: true };
+		}
 	}
 
 	/** Each frozen coin's freeze tag, keyed txid:vout. */
