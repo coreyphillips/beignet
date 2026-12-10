@@ -14,6 +14,8 @@
  *   nothing frozen; a max selection takes all four.
  * - N5 (diff review NOTE-5): every provider's rule setter throws once:
  *   the node gives the rule again at the next block, and it is read.
+ * - N5b (recheck R-e): every provider's rule setter always throws: the
+ *   node tries it at every block and reports it once.
  * - S1 at generation 5: R's decided HTLC 2, two 4, an undecided hold 0;
  *   S's own payment 0; a forward across B 4; ready 2, shortfall 0 and 2.
  *
@@ -134,6 +136,35 @@ describe('Routed asset payments: the sponsor rule behind the switch, and the led
 			status(c, R);
 			await c.advanceTo(c.book.tip + 1);
 			expect(c.reads[R], 'the rule read after the retry').to.be.above(0);
+		});
+	});
+
+	it('N5b (recheck R-e). a provider whose rule setter always throws is tried at every block and reported once', async () => {
+		const calls: [number, number] = [0, 0];
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [50_000] },
+				wrap: (p: Any, i: 0 | 1): void => {
+					if (!p.keepSponsorCoins) return;
+					p.keepSponsorCoins = (): void => {
+						calls[i]++;
+						throw new Error('test: the setter always fails');
+					};
+				}
+			});
+			const R = c.R;
+			// The first report fell during the build: count from a fresh mark.
+			(c.node(R) as Any).sponsorSetterReported = false;
+			const lines = c.w.nodeErrors[R].length;
+			const before = calls[R];
+			for (let n = 1; n <= 3; n++) await c.advanceTo(c.book.tip + 1);
+			expect(calls[R] - before, 'tried at each block').to.be.at.least(3);
+			expect(
+				c.w.nodeErrors[R].slice(lines).filter(
+					(m) => m === 'test: the setter always fails'
+				)
+			).to.have.length(1);
 		});
 	});
 

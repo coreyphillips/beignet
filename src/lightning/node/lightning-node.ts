@@ -2057,6 +2057,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private readonly sponsorFaults = new Set<string>();
 	/** #2187 Step 6c1 (diff review NOTE-10): the owed swap fundings renewed once. */
 	private swapFundingsRenewed = false;
+	/** #2187 Step 6c1 (diff review recheck R-e): a throwing rule setter reported. */
+	private sponsorSetterReported = false;
 	/** The sponsor rule's last answer (v1.1 MUST-6). */
 	private sponsorLast?: ISponsorCoinRule & { held: Set<string> };
 	/**
@@ -34398,7 +34400,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// given the rule again at the next block.
 			this.sponsorRuleGiven = provider;
 		} catch (err) {
-			this.reportProfileFault(Buffer.alloc(32), err);
+			// Diff review recheck R-e: tried at every block, reported once a
+			// process, marked only after the report.
+			if (!this.sponsorSetterReported) {
+				this.reportProfileFault(Buffer.alloc(32), err);
+				this.sponsorSetterReported = true;
+			}
 		}
 	}
 
