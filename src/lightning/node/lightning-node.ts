@@ -10621,25 +10621,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			});
 	}
 
-	/**
-	 * Keep the wallet coins a retained transaction spends reserved for it.
-	 *
-	 * The pledge taken when the inputs were selected is released on a timeout,
-	 * and again the moment the wallet stops listing the coin, while the
-	 * obligation to broadcast runs until the transaction CONFIRMS. A broadcast
-	 * still failing after the pledge times out, or an eviction that hands the
-	 * inputs back unspent and unfrozen, puts them back in front of the next
-	 * coin selection (or an ordinary wallet send, which only respects the
-	 * freeze list). Whichever spends them first, the transaction we still owe
-	 * the network can never confirm again and the channel is voided: the
-	 * orphaned-channel outcome pledges exist to prevent, reached through the
-	 * seam between the two lifetimes.
-	 *
-	 * Renewed on the same cadence as the broadcast retry, so the reservation
-	 * lasts exactly as long as the obligation. Best effort and never awaited:
-	 * a provider failure must not break block processing, and the next block
-	 * renews again.
-	 */
 	/** #2187 Step 6c1 (diff review NOTE-10): once a process; a read that throws is retried. */
 	private renewOwedSwapFundings(): void {
 		try {
@@ -10659,6 +10640,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 	}
 
+	/**
+	 * Keep the wallet coins a retained transaction spends reserved for it.
+	 *
+	 * The pledge taken when the inputs were selected is released on a timeout,
+	 * and again the moment the wallet stops listing the coin, while the
+	 * obligation to broadcast runs until the transaction CONFIRMS. A broadcast
+	 * still failing after the pledge times out, or an eviction that hands the
+	 * inputs back unspent and unfrozen, puts them back in front of the next
+	 * coin selection (or an ordinary wallet send, which only respects the
+	 * freeze list). Whichever spends them first, the transaction we still owe
+	 * the network can never confirm again and the channel is voided: the
+	 * orphaned-channel outcome pledges exist to prevent, reached through the
+	 * seam between the two lifetimes.
+	 *
+	 * Renewed on the same cadence as the broadcast retry, so the reservation
+	 * lasts exactly as long as the obligation. Best effort and never awaited:
+	 * a provider failure must not break block processing, and the next block
+	 * renews again.
+	 */
 	private renewTransactionPledges(txHex: string): void {
 		const provider = this.fundingProvider;
 		if (!provider?.pledgeTransactionInputs) return;
