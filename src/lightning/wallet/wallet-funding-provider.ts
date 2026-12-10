@@ -799,21 +799,25 @@ export class WalletFundingProvider implements IFundingProvider {
 		// #2187 Step 6c1 (diff review NOTE-4): with no final opening, nothing
 		// held or kept and no answer (the switch off), nothing runs, as at
 		// the base.
-		const call = this.callSponsorRule();
 		if (
 			!this.finalOpeningCandidates &&
-			!call.threw &&
-			call.answer === undefined &&
 			!this.sponsorLast &&
 			!this.sponsorHeld.size &&
 			!this.sponsorKept.size
-		)
-			return Promise.resolve();
+		) {
+			const call = this.callSponsorRule();
+			if (!call.threw && call.answer === undefined) return Promise.resolve();
+		}
 		return this.runSelection(async (): Promise<void> => {
-			this.adoptedKeepable = true;
+			// The owed renewals queued behind this one pledge only what the
+			// wallet lists, so an empty listing (not loaded yet) leaves
+			// adopted pledges as they were (diff review recheck R-1).
+			if (this.wallet.listUtxos?.().length) this.adoptedKeepable = true;
 			// #2187 Step 6c1 (3.2 with v1.1 SHOULD-1): a rule that answers
-			// runs the whole prune at every block.
-			const rule = this.readSponsorRule(call);
+			// runs the whole prune at every block. Read under the lock: an
+			// answer from before a selection queued ahead of this one would
+			// undo that selection's fresher read (diff review recheck R-2).
+			const rule = this.readSponsorRule();
 			if (rule) return this.prunePledges(undefined, false, rule);
 			if (this.finalOpeningCandidates) await this.renewLiveFinalPledges();
 		});

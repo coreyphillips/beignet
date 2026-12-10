@@ -15,6 +15,12 @@
  *   two coins kept: T1 with need and free, then the wallet's own text
  *   (diff review NOTE-2, also for a send that fails for another reason);
  *   beyond the kept coins too, the wallet's own text alone.
+ * - W17, W18 (recheck R-2): a block renewal called before a queued
+ *   selection whose prune reads a fresher rule (two coins kept; X held)
+ *   does not undo that read when its task runs.
+ * - W19 (recheck R-1): the first block renewal finds an empty listing (a
+ *   wallet not loaded yet), so the owed renewal behind it pledges nothing:
+ *   a later fee bump does not keep and take the owed coin X.
  * - W16 (diff review NOTE-4): with no final opening, a rule answering
  *   undefined (the switch off) queues no selection task at a block
  *   renewal, as with no rule; a rule that answers queues one each.
@@ -115,7 +121,7 @@ async function took(p: Any, sel: Promise<Any>): Promise<string[]> {
 const T1 = (n: number): string =>
 	`SPONSOR_COINS_RESERVED: the wallet keeps ${n} confirmed coin(s) of at least 3330 sat for asset HTLC claims on the chain; `;
 
-describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W16)', function () {
+describe('Routed asset payments: the kept set across reads, faults and T1 sites (#2187 Step 6c1, section 10 with v1.1, W9 to W19)', function () {
 	this.timeout(60000);
 
 	it('W9. four reads in a row keep the same two coins, with no freeze or unfreeze write after the first', async () => {
@@ -280,6 +286,81 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 				})
 			)
 		).to.deep.equal([key(x.coins[60_000])]);
+	});
+
+	it('W17 (recheck R-2). a block renewal called before a selection that reads a fresher rule does not release the coins it kept', async () => {
+		const x = world('w17', [2_000, 4_000, 5_000, 60_000]);
+		let cur: IRule = {
+			held: new Set<string>(),
+			spends: 0,
+			coinSatoshis: 3_330n
+		};
+		give(x.p, () => cur);
+		const sel = x.p.selectSpliceInputs(1_000n, 2_500);
+		const renewal = x.p.renewFinalOpeningPledges();
+		cur = { held: new Set<string>(), spends: 2, coinSatoshis: 3_330n };
+		await sel;
+		const keptAfterSel = [...member<Set<string>>(x.p, 'sponsorKept')].sort();
+		expect(keptAfterSel).to.deep.equal(
+			[key(x.coins[4_000]), key(x.coins[5_000])].sort()
+		);
+		await renewal;
+		expect([...member<Set<string>>(x.p, 'sponsorKept')].sort()).to.deep.equal(
+			keptAfterSel
+		);
+		expect(frozen(x, x.coins[4_000])).to.equal(true);
+	});
+
+	it('W18 (recheck R-2). a block renewal called before a selection that reads a fresher rule does not release a coin it holds', async () => {
+		const x = world('w18', [6_000, 60_000]);
+		const X = x.coins[6_000];
+		let cur: IRule = {
+			held: new Set<string>(),
+			spends: 0,
+			coinSatoshis: 3_330n
+		};
+		give(x.p, () => cur);
+		const sel = x.p.selectSpliceInputs(1_000n, 2_500);
+		const renewal = x.p.renewFinalOpeningPledges();
+		cur = { held: new Set([key(X)]), spends: 0, coinSatoshis: 3_330n };
+		await sel;
+		await renewal;
+		expect(frozen(x, X), 'X still held').to.equal(true);
+		expect(x.p.pledged.has(key(X))).to.equal(true);
+	});
+
+	it('W19 (recheck R-1). the first block renewal on a wallet that lists nothing yet: a later fee bump does not take the owed coin X', async () => {
+		const x = world('w19', [2_000, 5_000]);
+		const X = x.coins[5_000];
+		const sel: Any = await x.p.selectSpliceInputs(1_000n, 2_500);
+		expect(
+			sel.inputs.map(
+				(i: Any): string =>
+					Transaction.fromBuffer(i.prevTx).getId() + ':' + i.prevOutputIndex
+			)
+		).to.deep.equal([key(X)]);
+		const owed = new Transaction();
+		owed.addInput(X.getHash(), 0);
+		owed.addOutput(x.w.script, 0);
+		const b: Any = x.w.provider();
+		give(b, () => ({
+			held: new Set<string>(),
+			spends: 1,
+			coinSatoshis: 3_330n
+		}));
+		const list = x.w.wallet.listUtxos!.bind(x.w.wallet);
+		x.w.wallet.listUtxos = (): Any[] => [];
+		try {
+			await b.renewFinalOpeningPledges();
+			await b.pledgeTransactionInputs(owed.toHex());
+		} finally {
+			x.w.wallet.listUtxos = list;
+		}
+		const got = await took(
+			b,
+			b.selectFeeBumpInputs(3_000n, 2_500, { confirmedOnly: true })
+		);
+		expect(got, 'X not taken').to.not.include(key(X));
 	});
 
 	it('W16 (diff review NOTE-4). with no final opening, a rule answering undefined queues nothing at a block renewal, as no rule; one that answers does', async () => {
