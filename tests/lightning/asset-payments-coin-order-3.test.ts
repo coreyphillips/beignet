@@ -11,7 +11,10 @@
  *   at the second pass that reads it gone the claim retires to generation
  *   1, whose selection passes 'first' and, nothing kept, takes the largest
  *   free coin (30,000); its payout is sent; the next pass and prune count
- *   1 and keep a free coin again, for generation 1's first raise.
+ *   1 and keep a free coin again, for generation 1's first raise. Then
+ *   (diff review MUST-1) a read of generation 0's retirement record that
+ *   throws counts generation 1's claim as not kept (2), never generation
+ *   0's raised claim (0), and the prune keeps two free coins, not none.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -38,6 +41,7 @@ import {
 	generationOf,
 	goneCoin,
 	recordOf,
+	retiredKey,
 	retiring,
 	selectionKeyAt
 } from './helpers/asset-payments-retire';
@@ -127,6 +131,23 @@ describe('Routed asset payments: the count after a retirement (#2187 Step 6c3, s
 			await prune(c, R);
 			expect(status(c, R).needed, "generation 1's first raise").to.equal(1);
 			expect([...kept(c, R)], 'a free coin kept again').to.have.length(1);
+			// Diff review MUST-1: the generation's read throws, too many.
+			const store = c.store(R) as Any;
+			const read = store.finalSponsoredClaim.bind(store);
+			const bad = retiredKey(at, 0);
+			store.finalSponsoredClaim = (
+				id: string,
+				key: string,
+				signed?: string
+			): Any => {
+				if (key === bad && signed === undefined) throw new Error('test: busy');
+				return read(id, key, signed);
+			};
+			await stall(c, c.book.tip + 1);
+			expect(status(c, R).needed, 'a generation read that throws').to.equal(2);
+			await prune(c, R);
+			expect([...kept(c, R)], 'two free coins kept').to.have.length(2);
+			store.finalSponsoredClaim = read;
 		});
 	});
 });

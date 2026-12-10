@@ -850,8 +850,8 @@ export function assetHtlcClaims(
 			const template = plain.tx && detached(plain.tx);
 			// #2187 Step 6c3 (2.1, 2.4 with v1.1 NIT-3): the outpoint's
 			// generation, read only with the switch on; a read that throws
-			// reads the last one found.
-			const generation = (): number => {
+			// reads the last one found, or with `strict` throws (the count).
+			const generation = (strict = false): number => {
 				let g = 0;
 				if (payments)
 					try {
@@ -862,8 +862,9 @@ export function assetHtlcClaims(
 							)
 						)
 							g++;
-					} catch {
+					} catch (e) {
 						// The last generation found.
+						if (strict) throw e;
 					}
 				return g;
 			};
@@ -919,10 +920,13 @@ export function assetHtlcClaims(
 						)
 							return 0;
 						// A read that throws counts the coin as not kept: too many
-						// coins kept, never too few.
-						const g = generation();
+						// coins kept, never too few. The generation's reads too
+						// (#2187 Step 6c3, 1.5 with the diff review's MUST-1): an
+						// older generation's first raise would count too few.
+						let g = 0;
 						let kept = false;
 						try {
+							g = generation(true);
 							kept = !!storage.finalSponsoredClaim(id, keptKey(g));
 						} catch {
 							kept = false;
