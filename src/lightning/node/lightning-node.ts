@@ -34280,6 +34280,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// leg, and the heights the claims went out.
 			forwarded: (htlcId): boolean =>
 				this.forwardedHtlcs.has(hex + ':offered-' + htlcId),
+			forwardIn: (htlcId): boolean => !!this.linkedForward(id, htlcId),
 			sent: this.profileClaimSent,
 			tip: (): number | undefined => this.chainWatcher?.getCurrentBlockHeight()
 		};

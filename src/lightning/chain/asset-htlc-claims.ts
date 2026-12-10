@@ -373,6 +373,11 @@ export interface IProfileClaims {
 	>;
 	/** The node's coin path calls under way, keyed `<channel>:<txid>:<index>` (v1.1 NIT-1). */
 	running?: Set<string>;
+	/**
+	 * Whether a received HTLC is a forward's incoming leg (#2187 Step 6c1,
+	 * 1.3): undecided, it still counts its claim's 2 coins on the chain.
+	 */
+	forwardIn?(htlcId: bigint): boolean;
 	/** A fault the claim reports and goes on past (v1.1 SHOULD-3). */
 	report?(error: Error): void;
 	/**
@@ -720,19 +725,33 @@ export function assetHtlcClaims(
 		});
 		// #2187 Step 6b (5.1): a received HTLC with no decision is watched,
 		// so the payer's timeout of it is seen.
-		if (!claim && payments && aux && !offered && !revoked)
-			return [
-				{
-					outputIndex: h.outputIndex,
-					relativeDelay: 0,
-					absoluteHeight: 0,
-					tx: null,
-					paymentHash: htlc.paymentHash,
-					htlcId: htlc.id,
-					failBackDepth: ASSET_HTLC_FAIL_BACK_DEPTH,
-					received: true as const
+		if (!claim && payments && aux && !offered && !revoked) {
+			const watched: IFinalOutputClaim = {
+				outputIndex: h.outputIndex,
+				relativeDelay: 0,
+				absoluteHeight: 0,
+				tx: null,
+				paymentHash: htlc.paymentHash,
+				htlcId: htlc.id,
+				failBackDepth: ASSET_HTLC_FAIL_BACK_DEPTH,
+				received: true as const
+			};
+			// #2187 Step 6c1 (1.3, 1.4): a forward's in counts its claim's 2
+			// coins until it is decided, as the ledger counted it; a read
+			// that throws counts it.
+			Object.defineProperty(watched, 'need', {
+				enumerable: true,
+				configurable: true,
+				get: (): number => {
+					try {
+						return payments.forwardIn?.(htlc.id) ? 2 : 0;
+					} catch {
+						return 2;
+					}
 				}
-			];
+			});
+			return [watched];
+		}
 		if (!claim) return [];
 		if (!aux) return [claim];
 		const kind: Purpose = revoked

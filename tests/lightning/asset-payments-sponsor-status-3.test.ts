@@ -15,6 +15,10 @@
  *   each; in another world, R's commitment in the mempool, then dropped
  *   and S's mined: the tally holds only S's commitment's outputs.
  *
+ * - M4 (diff review MUST-4): S's commitment mined with R's decided HTLC 0
+ *   (its first selection failing) and an undecided HTLC 1 that stands for
+ *   a forward's in (`forwardIn` stubbed, deciding nothing): the ledger
+ *   counts 2 before, the watcher 4 after.
  * - N10 (diff review NOTE-10): the first block renewal queues the
  *   renewal of an owed reverse swap funding right behind it (a FUNDED
  *   one is not), once a process.
@@ -96,6 +100,28 @@ describe("Routed asset payments: the watcher's sponsor tally (#2187 Step 6c1, se
 			c.drop(R, second[0].getId());
 			await stall(c, h + 2);
 			expect(status(c, R).needed, 'after sponsorFinalClaim').to.equal(1);
+		});
+	});
+
+	it("M4 (diff review MUST-4). S's commitment mined with R's decided HTLC 0 and an undecided forward's in HTLC 1: the watcher counts 4, not 2", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
+			const R = c.R;
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			await pay(c, 1, true);
+			// HTLC 1 stands for a forward's in: forwardIn alone, which decides nothing.
+			const node = c.node(R) as Any;
+			const claims = node.profileClaims.bind(node);
+			node.profileClaims = (...a: unknown[]): unknown => {
+				const got = claims(...a);
+				return got && { ...got, forwardIn: (id: bigint): boolean => id === 1n };
+			};
+			expect(status(c, R).needed, 'the ledger').to.equal(2);
+			c.failSelects[R] = 1;
+			const parent = c.exit(c.S);
+			await c.mine(parent);
+			expect(status(c, R).needed, 'the watcher').to.equal(4);
 		});
 	});
 
