@@ -27,6 +27,10 @@
  * - W9 (pin of the worker's mutant W-REUSED, v1.1 NIT-1): 'first' with
  *   `replacementInputs` selects as without it: the reused 5,000 coin and
  *   the free 100,000, not the kept 4,100 coin alone.
+ * - W10 (the diff review's NOTE-3): W6's held coin, unfrozen and frozen
+ *   again by the user under a tag of their own: the `spentBy` form refuses
+ *   it, as the base's owned-pledge restore does, and it stays frozen under
+ *   the user's tag.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -126,7 +130,7 @@ async function restore(x: IWorld, t: Transaction): Promise<string> {
 	);
 }
 
-describe('Routed asset payments: the coin order and the restore of a held coin (#2187 Step 6c3, section 8 with v1.1, GW, W1 to W9)', function () {
+describe('Routed asset payments: the coin order and the restore of a held coin (#2187 Step 6c3, section 8 with v1.1, GW, W1 to W10)', function () {
 	this.timeout(60000);
 
 	it('GW (guard; control W1). no option: the free coins largest first, then the kept ones largest first', async () => {
@@ -288,5 +292,29 @@ describe('Routed asset payments: the coin order and the restore of a held coin (
 		};
 		expect(await pick({})).to.deep.equal([key(reused)]);
 		expect(await pick({ sponsorCoins: 'first' })).to.deep.equal([key(reused)]);
+	});
+
+	it("W10 (NOTE-3). a held coin the user froze again under a tag of their own: refused by the spentBy form, still frozen under the user's tag", async () => {
+		const x = world('w10', [5_000, 100_000]);
+		const coin = await pledged(x, 2_000n);
+		await keep(x, 0, 4_030, new Set([key(coin)]));
+		expect(await restore(x, coin)).to.equal('restored 1');
+		const w = x.w.wallet as Any;
+		const tag = (
+			w.listFrozenUtxos() as { tx_hash: string; freezeTag?: string }[]
+		).find((f) => f.tx_hash === coin.getId())!.freezeTag;
+		await w.unfreezeUtxoIfTagged({ txid: coin.getId(), index: 0, tag });
+		await w.freezeUtxoIfUnfrozen({
+			txid: coin.getId(),
+			index: 0,
+			tag: 'the user'
+		});
+		expect(await restore(x, coin)).to.equal('refused: ' + NOT_OWNED);
+		expect(x.w.wallet.isUtxoFrozen!(coin.getId(), 0)).to.equal(true);
+		expect(
+			(w.listFrozenUtxos() as { tx_hash: string; freezeTag?: string }[]).find(
+				(f) => f.tx_hash === coin.getId()
+			)?.freezeTag
+		).to.equal('the user');
 	});
 });

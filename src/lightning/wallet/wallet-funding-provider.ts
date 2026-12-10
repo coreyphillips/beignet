@@ -2325,17 +2325,28 @@ export class WalletFundingProvider implements IFundingProvider {
 		// as this provider's owned pledge the rule holds for an asset HTLC
 		// claim (a dropped child's coin). Decided before the server's lookup,
 		// which only the other inputs need, so a server fault never reads a
-		// held coin as gone.
+		// held coin as gone. The diff review's NOTE-3: a freeze under another
+		// tag is the user's, honoured as the owned-pledge restore honours it.
 		const held = inputs.map((input): boolean => {
 			try {
 				const txid = bitcoin.Transaction.fromBuffer(input.prevTx).getId(),
-					key = `${txid}:${input.prevOutputIndex}`;
+					vout = input.prevOutputIndex,
+					key = `${txid}:${vout}`;
+				const frozen = this.wallet
+					.listFrozenUtxos?.()
+					.find(
+						(coin): boolean => coin.tx_hash === txid && coin.tx_pos === vout
+					);
 				return (
 					live.has(key) &&
 					this.sponsorHeld.has(key) &&
 					this.pledged.has(key) &&
 					this.ownedFreezes.has(key) &&
-					this.wallet.isUtxoFrozen?.(txid, input.prevOutputIndex) === true
+					this.wallet.isUtxoFrozen?.(txid, vout) === true &&
+					(!frozen ||
+						frozen.freezeTag ===
+							(this.fixedOutputFeePool?.reservationTag(txid, vout) ??
+								WalletFundingProvider.PLEDGE_TAG))
 				);
 			} catch {
 				return false;
