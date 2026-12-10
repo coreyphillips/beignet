@@ -9,8 +9,9 @@
  * - G5 (guard, green on the code; control A1): the same world with the
  *   switch on and the payments version read as declared: as at base; the
  *   status read 0 times.
- * - A5: a set of two parts at ready 3: failed temporary_node_failure
- *   (`fee-coins`); ready 4: settled. The contract's hold of two parts is
+ * - A5: a set of two parts at ready 5: failed temporary_node_failure
+ *   (`fee-coins`); ready 6: settled (from #2187 Step 6c4, 5.3, the two
+ *   parts on a fresh channel add the anchor child's 2). The contract's hold of two parts is
  *   not built: a hold never collects asset parts (assetSetPartRefusal's
  *   'hold'), so a hold has one part of the profile at most (A4).
  * - A6 (v1.1 MUST-3): the renewal once, before the fulfil, on a payment's
@@ -20,22 +21,26 @@
  * - A7 (guard, green at base, v1.1 NIT-8; its mutant: a decided HTLC
  *   refused): HTLC 0 decided with its fulfil refused, then ready 0 and the
  *   option on: the block's re-drive admits its fulfil; never failed back.
- * - A8: the real wallet, coins 50,000 and 40,000: pay 0 taken and two
- *   coins kept before any block; pay 1 refused (4 > 2); 30,000 and 20,000
- *   funded and a block: pay 2 taken.
- * - A9 (diff review MUST-1): the real wallet, four coins. HTLC 0 decided
- *   (its fulfil refused), 2 kept; HTLC 1's check reads the channel at 2,
- *   HTLC 1 is decided, and the channel's read faults from its renewal on:
- *   needed 4 and kept 4 (the last good count plus the 2 taken since), the
- *   truth 4 once the read is back, and 4 again on a fault after that good
- *   read. Its hold and set forms read the count at the settle's renewal
- *   with the read faulting: 4 each.
+ * - A8: the real wallet, coins 50,000, 40,000, 30,000 and 20,000 (two
+ *   more for Step 6c4's anchor child): pay 0 taken and four coins kept
+ *   before any block; pay 1 refused (6 > 4); 10,000 and 8,000 funded and a
+ *   block: pay 2 taken.
+ * - A9 (diff review MUST-1): the real wallet, six coins (two more for
+ *   #2187 Step 6c4's anchor child). HTLC 0 decided (its fulfil refused), 4
+ *   kept (its claim's 2 and the anchor child's 2); HTLC 1's check reads the
+ *   channel at 4, HTLC 1 is decided, and the channel's read faults from its
+ *   renewal on: needed 6 and kept 6 (the last good count plus the 2 taken
+ *   since; the child's coins already counted), the truth 6 once the read is
+ *   back, and 6 again on a fault after that good read. Its hold and set
+ *   forms read the count at the settle's renewal with the read faulting:
+ *   6 each (the hold's last good 4 and its 2; the set's last good 0, its 4
+ *   and the anchor child's 2, Step 6c4's SHOULD-5).
  * - A9 whole (diff review recheck R-1): as A9, the whole read (the
- *   openings) faulting from the renewal on: needed 4 and kept 4, each
+ *   openings) faulting from the renewal on: needed 6 and kept 6, each
  *   channel's last good read with the coins taken since, not the last
- *   answer alone (2). Then (R-a) the last good count and the coins of a
+ *   answer alone (4). Then (R-a) the last good count and the coins of a
  *   channel gone from the openings are dropped at the next good whole
- *   read: a whole fault after it reads 4, not 6 or 8.
+ *   read: a whole fault after it reads 6, not 8 or 10.
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -236,7 +241,7 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 		});
 	});
 
-	it('A5. a set of two parts at ready 3: failed temporary_node_failure (fee-coins), no record; at ready 4 settled', async () => {
+	it('A5. a set of two parts at ready 5: failed temporary_node_failure (fee-coins), no record; at ready 6 settled', async () => {
 		await withPaymentsSwitch(async () => {
 			n = await partsWorld();
 			const node = n.node;
@@ -246,7 +251,9 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			const failures = peerFailures(n);
 			// A set of two parts. (A hold of asset parts is never collected,
 			// assetSetPartRefusal's 'hold', so a hold has one part at most.)
-			readyAt(node, 3);
+			// #2187 Step 6c4 (5.3): the two parts on a fresh channel add its
+			// anchor child's 2, so the threshold is 6.
+			readyAt(node, 5);
 			const set = node.createInvoice({
 				amountMsat: 5_000n,
 				description: 'a5 set'
@@ -258,7 +265,7 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 				`failed 0 ${TEMPORARY_NODE_FAILURE}`,
 				`failed 1 ${TEMPORARY_NODE_FAILURE}`
 			]);
-			readyAt(node, 4);
+			readyAt(node, 6);
 			const again = node.createInvoice({
 				amountMsat: 5_000n,
 				description: 'a5 set 2'
@@ -330,9 +337,13 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 		});
 	});
 
-	it('A8. the real wallet, coins 50,000 and 40,000: pay 0 taken and two coins kept before any block; pay 1 refused (4 > 2); 30,000 and 20,000 funded and a block: pay 2 taken', async () => {
+	it('A8. the real wallet, coins 50,000, 40,000, 30,000 and 20,000: pay 0 taken and four coins kept before any block; pay 1 refused (6 > 4); 10,000 and 8,000 funded and a block: pay 2 taken', async () => {
 		await withPaymentsSwitch(async () => {
-			c = await heldWorld(s, { generation: 5, coins: { R: [50_000, 40_000] } });
+			// #2187 Step 6c4 (5.3): two more coins for HTLC 0's anchor child.
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [50_000, 40_000, 30_000, 20_000] }
+			});
 			const R = c.R;
 			const node = c.node(R);
 			option(node, true);
@@ -342,12 +353,12 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			const zero = await pay(c, 0);
 			await turns();
 			expect(statusOf(node, zero.hash)).to.equal('COMPLETED');
-			expect(kept(c, R).size, 'kept before any block').to.equal(2);
+			expect(kept(c, R).size, 'kept before any block').to.equal(4);
 			const one = await pay(c, 1);
 			expect(reasons).to.deep.equal([T1]);
 			expect(statusOf(node, one.hash)).to.not.equal('COMPLETED');
-			c.fund(R, 30_000);
-			c.fund(R, 20_000);
+			c.fund(R, 10_000);
+			c.fund(R, 8_000);
 			await c.advanceTo(c.book.tip + 1);
 			const two = await pay(c, 2);
 			expect(reasons).to.deep.equal([T1]);
@@ -355,11 +366,12 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 		});
 	});
 
-	it('A9 (diff review MUST-1). HTLC 1 taken, then the channel read faults from its renewal on: needed 4 and kept 4, the last good count plus the 2 taken since', async () => {
+	it('A9 (diff review MUST-1). HTLC 1 taken, then the channel read faults from its renewal on: needed 6 and kept 6, the last good count plus the 2 taken since', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, {
 				generation: 5,
-				coins: { R: [50_000, 40_000, 30_000, 20_000] }
+				// #2187 Step 6c4 (5.3): two more coins for HTLC 0's anchor child.
+				coins: { R: [50_000, 40_000, 30_000, 20_000, 10_000, 8_000] }
 			});
 			const R = c.R;
 			const node = c.node(R) as Any;
@@ -367,7 +379,7 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			c.refuseFulfils(R);
 			await pay(c, 0);
 			await turns();
-			expect(kept(c, R).size, 'kept for HTLC 0').to.equal(2);
+			expect(kept(c, R).size, 'kept for HTLC 0').to.equal(4);
 			let faulty = false;
 			const count = node.sponsorChannelCount.bind(node);
 			node.sponsorChannelCount = (...a: unknown[]): number => {
@@ -387,21 +399,22 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			console.log(
 				'      A9: while the read faults ' + read + ', the truth ' + truth
 			);
-			expect(truth, 'the truth').to.equal(4);
-			expect(read, 'while the read faults').to.equal('needed 4 kept 4');
+			expect(truth, 'the truth').to.equal(6);
+			expect(read, 'while the read faults').to.equal('needed 6 kept 6');
 			// A good read reads the taken coins itself and forgets them: a
-			// fault after it counts its last good 4 alone (a round 3 pin).
+			// fault after it counts its last good 6 alone (a round 3 pin).
 			faulty = true;
-			expect(status(c, R).needed, 'a fault after a good read').to.equal(4);
+			expect(status(c, R).needed, 'a fault after a good read').to.equal(6);
 			faulty = false;
 		});
 	});
 
-	it('A9 whole (diff review recheck R-1). HTLC 1 taken, then the whole read faults from its renewal on: needed 4 and kept 4', async () => {
+	it('A9 whole (diff review recheck R-1). HTLC 1 taken, then the whole read faults from its renewal on: needed 6 and kept 6', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, {
 				generation: 5,
-				coins: { R: [50_000, 40_000, 30_000, 20_000] }
+				// #2187 Step 6c4 (5.3): two more coins for HTLC 0's anchor child.
+				coins: { R: [50_000, 40_000, 30_000, 20_000, 10_000, 8_000] }
 			});
 			const R = c.R;
 			const node = c.node(R) as Any;
@@ -409,7 +422,7 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			c.refuseFulfils(R);
 			await pay(c, 0);
 			await turns();
-			expect(kept(c, R).size, 'kept for HTLC 0').to.equal(2);
+			expect(kept(c, R).size, 'kept for HTLC 0').to.equal(4);
 			let faulty = false;
 			const store = node.channelManager['config'].finalOpening.storage;
 			const load = store.loadFinalDaemonOpenings.bind(store);
@@ -435,15 +448,15 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			node.sponsorTakenSince.set(gone, 2);
 			node.sponsorChannels.set(gone, { count: 2, held: new Set<string>() });
 			faulty = false;
-			expect(status(c, R).needed, 'the truth').to.equal(4);
+			expect(status(c, R).needed, 'the truth').to.equal(6);
 			expect(node.sponsorTakenSince.has(gone), 'gone dropped').to.equal(false);
 			expect(node.sponsorChannels.has(gone), 'gone read dropped').to.equal(
 				false
 			);
 			faulty = true;
-			expect(status(c, R).needed, 'a whole fault after it').to.equal(4);
+			expect(status(c, R).needed, 'a whole fault after it').to.equal(6);
 			faulty = false;
-			expect(read, 'while the whole read faults').to.equal('needed 4 kept 4');
+			expect(read, 'while the whole read faults').to.equal('needed 6 kept 6');
 		});
 	});
 
@@ -466,7 +479,7 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 		return at;
 	};
 
-	it("A9 hold (diff review MUST-1, a round 3 pin). HTLC 0 decided, HTLC 1 held: at the hold's settle the channel's read faulting counts 4, its last good 2 and the 2 taken", async () => {
+	it("A9 hold (diff review MUST-1, a round 3 pin). HTLC 0 decided, HTLC 1 held: at the hold's settle the channel's read faulting counts 6, its last good 4 and the 2 taken", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, { generation: 5 });
 			const R = c.R;
@@ -478,11 +491,12 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			const { hash } = await pay(c, 1, true);
 			const at = neededAtRenewal(node);
 			expect(c.node(R).settleHeldHtlc(hash)).to.equal(true);
-			expect(at.needed).to.equal(4);
+			// #2187 Step 6c4: its last good count holds HTLC 0's anchor child.
+			expect(at.needed).to.equal(6);
 		});
 	});
 
-	it('A9 set (diff review MUST-1, a round 3 pin). a set of two parts: at its settle the channel read faulting counts 4, its last good 0 and the 4 taken', async () => {
+	it("A9 set (diff review MUST-1, a round 3 pin). a set of two parts: at its settle the channel read faulting counts 6, its last good 0, the 4 taken and the anchor child's 2", async () => {
 		await withPaymentsSwitch(async () => {
 			n = await partsWorld();
 			option(n.node, true);
@@ -493,7 +507,8 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			});
 			await parts(n, set);
 			expect(statusOf(n.node, set.paymentHash)).to.equal('COMPLETED');
-			expect(at.needed).to.equal(4);
+			// #2187 Step 6c4 (5.3, v1.1 SHOULD-5): the fault adds the child's 2.
+			expect(at.needed).to.equal(6);
 		});
 	});
 });
