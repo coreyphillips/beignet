@@ -17,7 +17,8 @@
  *   the commitment is mined the claim's own count, 2.
  * - C3 (5, v1.1 NIT-5): `requireFeeCoinsToSettle` on a fresh channel: at
  *   ready 3 the HTLC is refused (`asset_settle_declined`, 6c2's settle
- *   text), at 4 taken; a second HTLC then needs 6, and at 5 it is refused.
+ *   text), at 4 taken; a second HTLC then needs 6, and at 5 it is refused,
+ *   at 6 taken (a mutant pin).
  * - C4 (6): a forward across B, both legs on fresh channels of the
  *   profile: at ready 7 B refuses with T3 naming 7 and 8; at 8 it goes.
  * - C5 (5, v1.1 SHOULD-3): a part taken on a fresh channel, then its read
@@ -310,6 +311,13 @@ describe("Routed asset payments: the anchor child's guards, count and refusals (
 			const two = await pay(c, 2);
 			expect(reasons).to.deep.equal([SETTLE_T1, SETTLE_T1]);
 			expect(statusOf(c, two.hash)).to.not.equal('COMPLETED');
+			// A pin of the worker's mutant F-AGAIN: a channel that counts adds
+			// no anchor coins again, so ready 6 takes it.
+			readyAt(node, 6);
+			const three = await pay(c, 3);
+			expect(reasons).to.deep.equal([SETTLE_T1, SETTLE_T1]);
+			expect(statusOf(c, three.hash)).to.equal('COMPLETED');
+			expect(status(c, R).needed).to.equal(6);
 		});
 	});
 

@@ -13,7 +13,8 @@
  * - N8 (6): the rate set to 1, below the commitment's own (1.018), R's own
  *   commitment (whose sponsored second-level spend counts 2 at any rate;
  *   at 1 sat/vB a 1,000 sat carrier pays S's commitment's success claim):
- *   no child, no line; `needed` counts `assetAnchorCoins(1, 1)`, 1 (3).
+ *   no child, no line; `needed` counts `assetAnchorCoins(1, 1)`, 1 (3);
+ *   mined with no child recorded, the anchor counts 0 (a mutant pin).
  * - N9 (5): child 0, then a block mines the commitment and child 0: the
  *   anchor counts 0 at once; 6 deep the end of the funding outpoint
  *   (`assetAnchorEndedKey`, raw the commitment): its first write throws,
@@ -156,6 +157,11 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			expect(linesOf(c, R, ANCHOR_WAITS)).to.deep.equal([]);
 			expect(needsOf(c, R).get(parent.getId() + ':' + index)).to.equal(1);
 			expect(status(c, R).needed).to.equal(3);
+			// A pin of the worker's mutant N-CONFIRMED: mined with no child
+			// recorded, the anchor counts 0.
+			await c.mine(parent);
+			await passes(c);
+			expect(needsOf(c, R).get(parent.getId() + ':' + index)).to.equal(0);
 		});
 	});
 

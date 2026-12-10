@@ -34,7 +34,8 @@
  *   E - 18 (20 sat/vB), E - 16 (30) and E - 14 (45), none in between.
  * - N5 (5, v1.1 MUST-1): child 0 dropped from R's mempool: at the next
  *   pass child 0 again, its coins restored by name through 6c3's
- *   exception, no new coin and no child 1.
+ *   exception, no new coin and no child 1; at the due pass with the rate
+ *   unchanged no child either (a mutant pin).
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -370,6 +371,14 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 				),
 				'restored by name'
 			).to.equal(true);
+			expect(linesOf(c, R, ANCHOR_WAITS)).to.deep.equal([]);
+			// A pin of the worker's mutant P-FIRST: at the due pass with the
+			// rate unchanged the package pays the deadline rate: no child 1.
+			await block(c, k0.locktime + 6);
+			expect(anchorKids(c, R, parent), 'none at the due pass').to.have.length(
+				1
+			);
+			expect(pooled(c, R, k0)).to.equal(true);
 			expect(linesOf(c, R, ANCHOR_WAITS)).to.deep.equal([]);
 		});
 	});

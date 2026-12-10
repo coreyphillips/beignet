@@ -4,7 +4,8 @@
  *
  * - P1 (v1.1 MUST-2): `assetAnchorCoins` at (0, 10) 0; (1, 10) 2;
  *   (7, 10) 2; (8, 10) 3; (14, 10) 3; (15, 10) 4; (16, 10) 4; (1, 20) 2;
- *   (8, 20) 3; (6, 29) 2; (6, 30) 3; (7, 11) 3; each the smallest n (n - 1
+ *   (8, 20) 3; (6, 29) 2; (6, 30) 3; (7, 11) 3; (1, 1) 1 (a mutant pin);
+ *   each the smallest n (n - 1
  *   leaves less than 294 over the child and the change output's second
  *   31 vB); the named constants 240, 43, 99 and 31.
  * - P2: `assetAnchorChildKey(t, n)` is sha256("asset-anchor-child/<t>/<n>"),
@@ -65,7 +66,9 @@ describe('Routed asset payments: the anchor child, pure rules (#2187 Step 6c4, s
 			[8, 20, 3],
 			[6, 29, 2],
 			[6, 30, 3],
-			[7, 11, 3]
+			[7, 11, 3],
+			// A pin of the worker's mutant N-COINS-OFF: one coin at 1 sat/vB.
+			[1, 1, 1]
 		];
 		for (const [h, r, n] of table) {
 			expect(coins(h, r), `(${h}, ${r})`).to.equal(n);

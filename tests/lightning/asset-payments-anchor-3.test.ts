@@ -8,6 +8,10 @@
  * - N11 (5): a revoked commitment of S (6b's K4 state) in R's mempool:
  *   read before the pass, its penalty counts 4 and the anchor 2; child 0
  *   of `anchorRemote`; the anchor counts 0 after it.
+ * - N11b (5, a mutant pin): a revoked commitment of S with no HTLC output
+ *   (the state HTLC 0's failure left) in R's mempool: no tally opens at
+ *   height 0, so `needed` keeps the ledger's 4 for R's decided HTLC 1; no
+ *   child.
  * - N12 (6, v1.1 MUST-1): R restarts with child 0 in the mempool: the
  *   held list holds child 0's coins and output at the first read; no child
  *   before the due pass, counted from child 0's locktime (the rate 20 from
@@ -32,6 +36,7 @@ import { scratch } from './helpers/channel-type-pairs';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { chainOf, PERMISSIVE } from './helpers/asset-payments-chain';
+import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
 import { expiryOf, pay } from './helpers/asset-payments-sponsor';
 import { pooled } from './helpers/asset-payments-raise';
 import {
@@ -108,6 +113,34 @@ describe('Routed asset payments: the anchor child of a revoked commitment, acros
 			expect(inputText(k0.ins[0])).to.equal(revoked.getId() + ':' + index);
 			expect(pooled(c, R, k0)).to.equal(true);
 			expect(anchorClaimOf(c, R, revoked).need, 'after child 0').to.equal(0);
+		});
+	});
+
+	it("N11b (5, a pin of the worker's mutant N-ONLYBESIDE). a revoked commitment of S with no HTLC output in R's mempool: no tally opens at height 0, needed keeps the ledger's 4, no child", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
+			const R = c.R;
+			const { hash } = await pay(c, 0, true);
+			expect(c.node(R).cancelHoldInvoice(hash)).to.deep.equal({
+				htlcsFailed: 1
+			});
+			await c.w.settle();
+			c.refuseFulfils(R);
+			await pay(c, 1);
+			expect(status(c, R).needed, 'the ledger').to.equal(4);
+			// The state HTLC 0's failure left with no HTLC, revoked by HTLC 1's.
+			const history = assetUpdateHistory(c.store(R), c.w.p.id);
+			const n = [...history.states.keys()].find(
+				(k) => history.states.get(k)!.htlcs.length === 0
+			)!;
+			const revoked = Transaction.fromHex(
+				history.states.get(n)!.members[0].remoteCommitment
+			);
+			chainOf(c.node(R)).admit(revoked, PERMISSIVE);
+			await passes(c);
+			await block(c, c.book.tip + 1);
+			expect(status(c, R).needed, 'no tally at height 0').to.equal(4);
+			expect(anchorKids(c, R, revoked)).to.deep.equal([]);
 		});
 	});
 
@@ -198,6 +231,11 @@ describe('Routed asset payments: the anchor child of a revoked commitment, acros
 				anchorKids(c, R, parent),
 				'child 2 two blocks on, by the earlier expiry'
 			).to.have.length(3);
+			// A pin of the worker's mutant N-HTLCS: the count reads every HTLC
+			// output; at 3 sat/vB two need 2 coins where one needs 1. Read on
+			// R's own commitment, whose sponsored second-level spends count at
+			// any rate (at 3 sat/vB the carriers pay S's commitment's claims).
+			expect(anchorClaimOf(c, R, c.exit(R), 3).need).to.equal(2);
 		});
 	});
 

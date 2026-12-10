@@ -14,6 +14,16 @@
  *   due pass, the rate unchanged at 10, child 1 priced from the commitment
  *   alone above child 0 (BIP 125), on child 0's other coin and a free
  *   coin, without the taken one.
+ * - N3b (6, MUST-1's named limit, a mutant pin): the top's one-call
+ *   restore fails once at the due pass (a server fault) while child 0
+ *   stands: child 1, priced from the commitment alone, pays child 0's fee
+ *   and its own vsize on child 0's coins, each restored by name (spent by
+ *   the standing child 0; one of them unfrozen by hand, which the
+ *   owned-pledge restore would refuse), and replaces it.
+ * - N1b (5, NIT-1, a mutant pin): another scan of the funding output
+ *   starts while the first pass's hook selects child 0's coins: the
+ *   superseded pass records child 0 and broadcasts nothing; after the
+ *   provider's next read a later pass sends it.
  * - N16 (5, v1.1 SHOULD-1): child 0 on S's commitment, then both dropped;
  *   R's own commitment at height 0: child 0 of `anchorLocal` on S's child
  *   0's two coins restored by name (no selection), the kept coins
@@ -31,6 +41,7 @@ import { scratch } from './helpers/channel-type-pairs';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { chainOf, PERMISSIVE } from './helpers/asset-payments-chain';
+import { electrumScriptHash } from './helpers/auxiliary-chain';
 import { pay } from './helpers/asset-payments-sponsor';
 import { paid, pooled } from './helpers/asset-payments-raise';
 import {
@@ -55,7 +66,8 @@ import {
 	fundingValueOf,
 	inMempool,
 	inputText,
-	measuredChild
+	measuredChild,
+	passes
 } from './helpers/asset-payments-anchor';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -192,6 +204,112 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 		});
 	});
 
+	it("N3b (6, v1.1 MUST-1's named limit; a pin of the worker's mutant K-REUSE-NOSPENT). a server fault on the top's one-call restore at the due pass: child 1 priced from the commitment alone over child 0, on child 0's coins each restored by name while child 0 stands", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 6,
+				coins: { R: [4_100, 4_100, 4_100, 4_100, 8_000, 8_000, 50_000] }
+			});
+			const R = c.R;
+			const { parent, k0, h } = await childZero(c);
+			const p = (c.node(R) as Any).fundingProvider;
+			const restore = p.restoreFeeBumpInputs.bind(p);
+			let fault = false;
+			p.restoreFeeBumpInputs = (inputs: unknown[], o?: unknown): unknown => {
+				if (fault && inputs.length > 1) {
+					fault = false;
+					return Promise.reject(new Error('test: the server fails'));
+				}
+				return restore(inputs, o);
+			};
+			await block(c, h + 5, { skip: true });
+			expect(anchorKids(c, R, parent)).to.have.length(1);
+			// Child 0's first coin unfrozen by hand while child 0 stands: only
+			// its restore by name (spent by a recorded child that stands)
+			// gives it back, not the owned-pledge restore.
+			const [a] = k0.ins.slice(1).map(inputText);
+			const wallet = c.wallet[R].wallet as Any;
+			const entry = wallet
+				.listFrozenUtxos()
+				.find((f: Any) => f.tx_hash + ':' + f.tx_pos === a);
+			expect(entry, 'coin a frozen').to.not.equal(undefined);
+			await wallet.unfreezeUtxoIfTagged({
+				txid: point(a).txid,
+				index: point(a).index,
+				tag: entry.freezeTag
+			});
+			fault = true;
+			await block(c, h + 6);
+			expect(fault, 'the one-call restore failed').to.equal(false);
+			const kids = anchorKids(c, R, parent);
+			expect(kids, 'child 1').to.have.length(2);
+			const k1 = kids[1];
+			expect(k1.ins.slice(1).map(inputText)).to.deep.equal(
+				k0.ins.slice(1).map(inputText)
+			);
+			const f0 = paid(c, R, k0);
+			const f1 = paid(c, R, k1);
+			// BIP 125 over child 0, at the measured size (3.3).
+			expect(f1).to.equal(f0 + measuredChild(2));
+			expect(pooled(c, R, k1), 'replaces child 0').to.equal(true);
+			expect(pooled(c, R, k0)).to.equal(false);
+		});
+	});
+
+	it("N1b (5, v1.1 NIT-1; a pin of the worker's mutant W-SUPERSEDED). a pass superseded while its hook builds child 0: recorded, not broadcast; a later pass sends it", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [4_100, 4_100, 4_100, 4_100, 50_000] }
+			});
+			const R = c.R;
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			const p = (c.node(R) as Any).fundingProvider;
+			const select = p.selectFeeBumpInputs.bind(p);
+			let entered: () => void = (): void => undefined;
+			const reached = new Promise<void>((r): void => {
+				entered = r;
+			});
+			let release: () => void = (): void => undefined;
+			const gate = new Promise<void>((r): void => {
+				release = r;
+			});
+			p.selectFeeBumpInputs = async (...a: unknown[]): Promise<unknown> => {
+				entered();
+				await gate;
+				return select(...a);
+			};
+			const parent = c.exit(c.S);
+			const chain = chainOf(c.node(R)) as Any;
+			await (c.node(R) as Any)._chainBackend.broadcastTransaction(
+				parent.toHex()
+			);
+			await reached;
+			// Another scan of the funding output starts: the first is superseded.
+			const funding = parent.ins[0];
+			const prev = chain.transaction(
+				Buffer.from(funding.hash).reverse().toString('hex')
+			) as Transaction;
+			chain.announce(
+				[electrumScriptHash(prev.outs[funding.index].script)],
+				false
+			);
+			await c.w.settle();
+			release();
+			await passes(c);
+			const [k0] = anchorKids(c, R, parent);
+			expect(k0, 'child 0 recorded').to.not.equal(undefined);
+			expect(pooled(c, R, k0), 'not broadcast by the superseded pass').to.equal(
+				false
+			);
+			await prune(c, R);
+			await block(c, c.book.tip + 1);
+			expect(pooled(c, R, k0), 'a later pass sends it').to.equal(true);
+			expect(anchorKids(c, R, parent)).to.have.length(1);
+		});
+	});
+
 	it("N16 (5, v1.1 SHOULD-1). R's own commitment after S's and its child left: child 0 of anchorLocal on S's child's coins restored by name; the end frees both groups", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, {
@@ -217,12 +335,10 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			expect(c.selects[R].length, 'no selection').to.equal(selects);
 			for (const x of coins)
 				expect(
-					c.restores[R]
-						.slice(restores)
-						.some(
-							(r) =>
-								r.ok && r.spentBy?.includes(k0.getId()) && r.inputs.includes(x)
-						),
+					c.restores[R].slice(restores).some(
+						(r) =>
+							r.ok && r.spentBy?.includes(k0.getId()) && r.inputs.includes(x)
+					),
 					'restored by name ' + x
 				).to.equal(true);
 			expect(pooled(c, R, mine)).to.equal(true);
