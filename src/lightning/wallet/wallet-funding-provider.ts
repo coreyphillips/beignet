@@ -271,6 +271,12 @@ export class WalletFundingProvider implements IFundingProvider {
 	private sponsorHeld = new Set<string>();
 	/** The coins kept for the rule, frozen from every selection but a fee bump's (3.4). */
 	private sponsorKept = new Set<string>();
+	/**
+	 * Pledges adopted from an earlier run that nothing in this one pledged
+	 * since: an earlier provider's kept coins come back as these, so the
+	 * rule may keep them again at once instead of after their expiry.
+	 */
+	private adoptedOnly = new Set<string>();
 	private static readonly PLEDGE_TTL_MS = 10 * 60_000;
 	/**
 	 * Expiry for a renewed pledge. Renewals arrive once per block, and a block
@@ -512,6 +518,7 @@ export class WalletFundingProvider implements IFundingProvider {
 		renewed = false
 	): Promise<string | null> {
 		const key = `${txid}:${vout}`;
+		this.adoptedOnly.delete(key);
 		const params = {
 			txid,
 			index: vout,
@@ -699,6 +706,8 @@ export class WalletFundingProvider implements IFundingProvider {
 				const txid = Buffer.from(input.hash).reverse().toString('hex');
 				if (!live.has(`${txid}:${input.index}`)) continue;
 				const refusal = await this.pledge(txid, input.index, true);
+				// #2187 Step 6c1 (3.4): a coin a transaction still owes is not kept.
+				this.sponsorKept.delete(`${txid}:${input.index}`);
 				if (refusal !== null) {
 					refused.push(`${txid}:${input.index}: ${refusal}`);
 				}
@@ -737,6 +746,7 @@ export class WalletFundingProvider implements IFundingProvider {
 			this.ownedFreezes.add(key);
 			if (this.pledged.has(key)) continue;
 			this.pledged.set(key, f.frozenAt ?? 0);
+			this.adoptedOnly.add(key);
 		}
 	}
 
@@ -867,9 +877,10 @@ export class WalletFundingProvider implements IFundingProvider {
 				)
 					return false;
 				const frozen = this.wallet.isUtxoFrozen?.(u.tx_hash, u.tx_pos) === true;
-				// A kept coin whose freeze another freezer took over is theirs.
+				// A kept coin whose freeze another freezer took over is theirs; an
+				// earlier provider's, adopted, may be kept again.
 				const kept =
-					this.sponsorKept.has(k) &&
+					(this.sponsorKept.has(k) || this.adoptedOnly.has(k)) &&
 					(!frozen ||
 						(this.wallet.listFrozenUtxos
 							? tags.get(k) ===
