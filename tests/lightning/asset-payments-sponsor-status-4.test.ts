@@ -17,7 +17,8 @@
  *   so F9b first forgets that read, as a restart leaves it.
  * - F9b (6c2's reading, diff review MUST-1): without forgetting it, ch2
  *   faulting keeps that last good 0 with the 2 its out add took since:
- *   4 while the forward is live (as F9a reads it), 2 after it failed.
+ *   4 while the forward is live (as F9a reads it), 2 after it failed;
+ *   both reads faulting first count each leg's 2 taken since: 4.
  *
  * Mutants are listed in the worker's mutants log (the worker's
  * mutants-<head>.log names each).
@@ -124,6 +125,9 @@ describe('Routed asset payments: the sponsor count fault arms with two channels 
 			const w = await acrossWorld(s, { generation: 5 });
 			close = (): void => w.close();
 			const k = await forward(w);
+			// Both reads faulting count each leg's 2 taken since (a round 3
+			// pin): ch1's in and ch2's out.
+			expect(needed(w, [w.p.id, w.second.id]), 'both faulting').to.equal(4);
 			expect(needed(w, [w.second.id]), 'the forward live').to.equal(4);
 			expect(w.second.fail(k).ok).to.equal(true);
 			await w.settle();

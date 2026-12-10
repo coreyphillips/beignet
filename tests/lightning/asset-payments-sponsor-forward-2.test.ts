@@ -13,7 +13,8 @@
  *   is judged: refused with T4.
  * - F8 (v1.1 SHOULD-4): a forward taken across B: one renewal, made once
  *   the link exists; profile in, bitcoin out, taken: one renewal once the
- *   link exists (a mutant pin). Then the count falling by one before the
+ *   link exists (a mutant pin), and ch1's read faulting then counts its
+ *   in leg's 2 taken since (diff review MUST-1). Then the count falling by one before the
  *   forward is placed (as at the release of a
  *   forward the async receive hold parked, which is placed through
  *   forwardHtlcOnto): refused at the placement with T3.
@@ -159,6 +160,19 @@ describe('Routed asset payments: the forward refusal from a bitcoin in, the own 
 			await v.settle();
 			expect(v.outLane.adds.map((x) => x.answer)).to.deep.equal(['ok']);
 			expect(renewsOf(outOrder)).to.deep.equal(['renew links=1']);
+			// ch1's read faulting counts the in leg's 2 taken since its last
+			// good read at the placement (diff review MUST-1, a round 3 pin).
+			const b = v.B.node as Any;
+			const own = b.profileChannel.bind(b);
+			b.profileChannel = (id: Buffer): boolean => {
+				if (id.equals(v.p.channelId)) throw new Error('test: the read fails');
+				return own(id);
+			};
+			try {
+				expect(b.getFinalSponsorStatus().needed, 'ch1 faulting').to.equal(2);
+			} finally {
+				delete b.profileChannel;
+			}
 			// The placement judged again (forwardHtlcOnto): the count falls by
 			// one between the in leg's check and the placement.
 			const needed = (v.B.node as Any).getFinalSponsorStatus().needed as number;

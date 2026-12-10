@@ -27,7 +27,9 @@
  *   (its fulfil refused), 2 kept; HTLC 1's check reads the channel at 2,
  *   HTLC 1 is decided, and the channel's read faults from its renewal on:
  *   needed 4 and kept 4 (the last good count plus the 2 taken since), the
- *   truth 4 once the read is back.
+ *   truth 4 once the read is back, and 4 again on a fault after that good
+ *   read. Its hold and set forms read the count at the settle's renewal
+ *   with the read faulting: 4 each.
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -381,6 +383,61 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			);
 			expect(truth, 'the truth').to.equal(4);
 			expect(read, 'while the read faults').to.equal('needed 4 kept 4');
+			// A good read reads the taken coins itself and forgets them: a
+			// fault after it counts its last good 4 alone (a round 3 pin).
+			faulty = true;
+			expect(status(c, R).needed, 'a fault after a good read').to.equal(4);
+			faulty = false;
+		});
+	});
+
+	/** The node's count at its next renewal, with the channel's read faulting, and the renewal then made. */
+	const neededAtRenewal = (node: Any): { needed?: number } => {
+		const at: { needed?: number } = {};
+		let faulty = false;
+		const count = node.sponsorChannelCount.bind(node);
+		node.sponsorChannelCount = (...a: unknown[]): number => {
+			if (faulty) throw new Error('test: the channel read fails');
+			return count(...a);
+		};
+		const renew = node.renewSponsorCoins.bind(node);
+		node.renewSponsorCoins = (id: Buffer): void => {
+			faulty = true;
+			at.needed = node.getFinalSponsorStatus().needed;
+			faulty = false;
+			renew(id);
+		};
+		return at;
+	};
+
+	it("A9 hold (diff review MUST-1, a round 3 pin). HTLC 0 decided, HTLC 1 held: at the hold's settle the channel's read faulting counts 4, its last good 2 and the 2 taken", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5 });
+			const R = c.R;
+			const node = c.node(R) as Any;
+			option(c.node(R), true);
+			readyAt(c.node(R), 100);
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			const { hash } = await pay(c, 1, true);
+			const at = neededAtRenewal(node);
+			expect(c.node(R).settleHeldHtlc(hash)).to.equal(true);
+			expect(at.needed).to.equal(4);
+		});
+	});
+
+	it('A9 set (diff review MUST-1, a round 3 pin). a set of two parts: at its settle the channel read faulting counts 4, its last good 0 and the 4 taken', async () => {
+		await withPaymentsSwitch(async () => {
+			n = await partsWorld();
+			option(n.node, true);
+			const at = neededAtRenewal(n.node as Any);
+			const set = n.node.createInvoice({
+				amountMsat: 5_000n,
+				description: 'a9 set'
+			});
+			await parts(n, set);
+			expect(statusOf(n.node, set.paymentHash)).to.equal('COMPLETED');
+			expect(at.needed).to.equal(4);
 		});
 	});
 });
