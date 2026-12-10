@@ -3,9 +3,10 @@
  * (helpers/asset-payments-raise.ts).
  *
  * - D1 (diff review MUST-1): K2's world with the wallet's server still
- *   serving child 1 after it left the mempool, and another spend D of the
- *   6,000 coin child 1 held: child 2 at h + 18 does not take the coin back,
- *   and D stays in the mempool.
+ *   serving child 1 after it left the mempool: since #2187 Step 6c1 the
+ *   6,000 coin child 1 held stays held, so a selection for another spend D
+ *   is refused and D cannot be built; child 2 at h + 18 does not take the
+ *   coin back.
  * - D2 (diff review NOTE-2): the backend refuses child 1, so child 0
  *   stands; 61 minutes on, at a pass that is not due, a direct selection
  *   (unconfirmed coins allowed) is not given child 0's output 0.
@@ -32,12 +33,6 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-/** BIP 173's P2WPKH vector: a script the wallet does not derive. */
-const FOREIGN = Buffer.from(
-	'0014751e76e8199196d454941c45d1b3a323f1433bd6',
-	'hex'
-);
-
 describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 6b2, D1, D2)', function () {
 	this.timeout(60000);
 	withAssetOpens();
@@ -49,7 +44,7 @@ describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 
 		s.release();
 	});
 
-	it('D1 (diff review MUST-1). the server still serves child 1 after the eviction, D spends its 6,000 coin: child 2 does not take it back, D stays', async () => {
+	it('D1 (diff review MUST-1). the server still serves child 1 after the eviction: its 6,000 coin is held, so no selection gives it to D (#2187 Step 6c1); child 2 does not take it back', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await raiseWorld(s, {
 				generation: 5,
@@ -77,22 +72,20 @@ describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 
 			c.drop(R, claim.getId());
 			const backend = (c.node(R) as Any)._chainBackend;
 			await backend.broadcastTransaction(claim.toHex());
-			// Another spend selects the 6,000 coin and spends it: D.
-			const took = await (c.node(R) as Any).fundingProvider.selectFeeBumpInputs(
-				2_000n,
-				2_500,
-				{ confirmedOnly: true }
-			);
-			const coin = took.inputs[0];
-			const prev = Transaction.fromBuffer(coin.prevTx);
-			expect(`${prev.getId()}:${coin.prevOutputIndex}`).to.equal(six);
-			const D = new Transaction();
-			D.version = 2;
-			D.addInput(prev.getHash(), coin.prevOutputIndex, 0xfffffffd);
-			D.addOutput(FOREIGN, prev.outs[coin.prevOutputIndex].value - 1_500);
-			D.setWitness(0, coin.signWitness(D, 0, coin.value));
-			await backend.broadcastTransaction(D.toHex());
-			expect(pooled(c, R, D), 'D in the mempool').to.equal(true);
+			// #2187 Step 6c1 (2.2, 3.3): the 6,000 coin is held, so no other
+			// spend can select it and D cannot be built.
+			const got = await selectDirect(c, R, 2_000n, 2_500, {
+				confirmedOnly: true
+			});
+			expect(got).to.deep.equal([
+				'refused: insufficient wallet funds for fee-bump: need 3284 sats (amount + fee), have 0 sats in spendable P2WPKH UTXOs'
+			]);
+			expect(
+				c.frozen(R, {
+					txid: six.split(':')[0],
+					index: Number(six.split(':')[1])
+				})
+			).to.equal(true);
 			const fresh = c.fund(R, 20_000);
 			await stall(c, h + 18, { skip: true });
 			const kids = children(c, R, claim);
@@ -101,7 +94,6 @@ describe('Routed asset payments: pins of the raise, the diff review (#2187 Step 
 				`${claim.getId()}:1`,
 				`${fresh.getId()}:0`
 			]);
-			expect(pooled(c, R, D), 'D still in the mempool').to.equal(true);
 		});
 	});
 
