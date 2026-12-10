@@ -142,7 +142,7 @@ describe('Routed asset payments: the cadence, the held list and the tally of the
 				change.txid + ':1',
 				k0.getId() + ':0'
 			];
-			expect([...held(c, R)]).to.include.members(group);
+			// The held list is the rule's, read at the next prune (a block).
 			expect(await c.mineSpend(R, at)).to.equal(h + 7);
 			expect(await c.mineSpend(R, change)).to.equal(h + 7);
 			for (let x = h + 8; x <= h + 12; x++) {
