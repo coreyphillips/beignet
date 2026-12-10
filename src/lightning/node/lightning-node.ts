@@ -34382,11 +34382,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private giveSponsorRule(): void {
 		const provider = this.fundingProvider;
 		if (!provider || provider === this.sponsorRuleGiven) return;
-		this.sponsorRuleGiven = provider;
 		try {
 			provider.keepSponsorCoins?.((): ISponsorCoinRule | undefined =>
 				this.profilePaymentsOn() ? this.sponsorCount().rule : undefined
 			);
+			// Diff review NOTE-5: only once taken, so a setter that throws is
+			// given the rule again at the next block.
+			this.sponsorRuleGiven = provider;
 		} catch (err) {
 			this.reportProfileFault(Buffer.alloc(32), err);
 		}

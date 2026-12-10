@@ -12,6 +12,8 @@
  *   the profile (R's predicate answers no) and four coins, a decided HTLC
  *   on its channel: `needed` 0; the rule's `held` empty and `spends` 0;
  *   nothing frozen; a max selection takes all four.
+ * - N5 (diff review NOTE-5): every provider's rule setter throws once:
+ *   the node gives the rule again at the next block, and it is read.
  * - S1 at generation 5: R's decided HTLC 2, two 4, an undecided hold 0;
  *   S's own payment 0; a forward across B 4; ready 2, shortfall 0 and 2.
  *
@@ -107,6 +109,31 @@ describe('Routed asset payments: the sponsor rule behind the switch, and the led
 			expect(all.sort((a: number, b: number) => a - b)).to.deep.equal([
 				2_000, 5_000, 20_000, 50_000
 			]);
+		});
+	});
+
+	it('N5 (diff review NOTE-5). a provider whose rule setter throws once is given the rule at the next block', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [50_000] },
+				wrap: (p: Any): void => {
+					const keep = p.keepSponsorCoins?.bind(p);
+					if (!keep) return;
+					let thrown = false;
+					p.keepSponsorCoins = (given: unknown): void => {
+						if (!thrown) {
+							thrown = true;
+							throw new Error('test: the setter fails once');
+						}
+						keep(given);
+					};
+				}
+			});
+			const R = c.R;
+			status(c, R);
+			await c.advanceTo(c.book.tip + 1);
+			expect(c.reads[R], 'the rule read after the retry').to.be.above(0);
 		});
 	});
 
