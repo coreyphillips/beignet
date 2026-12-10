@@ -33,7 +33,9 @@
  * - A9 whole (diff review recheck R-1): as A9, the whole read (the
  *   openings) faulting from the renewal on: needed 4 and kept 4, each
  *   channel's last good read with the coins taken since, not the last
- *   answer alone (2).
+ *   answer alone (2). Then (R-a) the coins of a channel gone from the
+ *   openings are dropped at the next good whole read: a whole fault after
+ *   it reads 4, not 6.
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -425,8 +427,17 @@ describe('Routed asset payments: the settle refusals of sets and holds, the rene
 			await pay(c, 1);
 			await turns();
 			const read = `needed ${status(c, R).needed} kept ${kept(c, R).size}`;
+			// Diff review recheck R-a: the coins of a channel gone from the
+			// openings are dropped at the next good whole read, so a whole
+			// fault after it counts the last good 4 alone.
+			const gone = 'ff'.repeat(32);
+			node.sponsorTakenSince.set(gone, 2);
 			faulty = false;
 			expect(status(c, R).needed, 'the truth').to.equal(4);
+			expect(node.sponsorTakenSince.has(gone), 'gone dropped').to.equal(false);
+			faulty = true;
+			expect(status(c, R).needed, 'a whole fault after it').to.equal(4);
+			faulty = false;
 			expect(read, 'while the whole read faults').to.equal('needed 4 kept 4');
 		});
 	});

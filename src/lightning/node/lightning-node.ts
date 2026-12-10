@@ -34570,8 +34570,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				}
 			).finalOpening?.storage;
 			const readers = storage && finalBranchReaders(storage);
+			const listed = new Set<string>();
 			for (const o of storage?.loadFinalDaemonOpenings() ?? []) {
 				const hex = o.candidate.channelId;
+				listed.add(hex);
 				const id = Buffer.from(hex, 'hex');
 				let read = this.sponsorChannels.get(hex);
 				try {
@@ -34597,6 +34599,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				needed += read?.count ?? 0;
 				for (const x of read?.held ?? []) held.add(x);
 			}
+			// Diff review recheck R-a: a channel gone from the openings takes
+			// nothing more, so its coins cannot raise a whole fault's sum.
+			for (const hex of [...this.sponsorTakenSince.keys()])
+				if (!listed.has(hex)) this.sponsorTakenSince.delete(hex);
 		} catch (err) {
 			fault('', Buffer.alloc(32), err);
 			short = true;
