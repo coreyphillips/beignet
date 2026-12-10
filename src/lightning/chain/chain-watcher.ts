@@ -982,6 +982,11 @@ export class ChainWatcher extends EventEmitter {
 	private readonly finalAssetClaimed?: IChainWatcherConfig['finalAssetClaimed'];
 	private readonly finalAssetReceived?: IChainWatcherConfig['finalAssetReceived'];
 	private readonly observedFinalTimeouts = new Set<string>();
+	/**
+	 * #2187 Step 6c1 (1.4 with v1.1 MUST-2 and NIT-9): each channel's last
+	 * full claims pass, the coins each of its outputs' claims may still take.
+	 */
+	private readonly finalSponsorNeeds = new Map<string, Map<string, number>>();
 	private readonly observedFinalPreimages = new Set<string>();
 	/** Offered asset HTLC outputs already reported claimed (#2187 Step 6a, v1.1 MUST-2). */
 	private readonly observedFinalAssetClaims = new Set<string>();
@@ -2561,6 +2566,11 @@ export class ChainWatcher extends EventEmitter {
 				.map((claim) => claim.outputIndex)
 		);
 		const confirmed = new Set<number>();
+		// #2187 Step 6c1 (1.4 with v1.1 MUST-2): built afresh at each pass,
+		// so a lost commitment's outputs go with it.
+		const needs = claims.some((claim): boolean => 'need' in claim)
+			? new Map<string, number>()
+			: undefined;
 		for (const claim of claims) {
 			try {
 				await this.claimFinalOutput(
@@ -2570,12 +2580,15 @@ export class ChainWatcher extends EventEmitter {
 					claim,
 					rate,
 					superseded,
-					() => confirmed.add(claim.outputIndex)
+					() => confirmed.add(claim.outputIndex),
+					needs
 				);
 			} catch (err) {
 				if (!this.isDuplicateRejection(err)) this.emitError(err);
 			}
 		}
+		if (needs && !superseded())
+			this.finalSponsorNeeds.set(channelId.toString('hex'), needs);
 		if (
 			balances.size &&
 			!superseded() &&
@@ -2595,10 +2608,12 @@ export class ChainWatcher extends EventEmitter {
 		claim: IFinalOutputClaim,
 		rate: number,
 		superseded: () => boolean,
-		confirmedPayout?: () => void
+		confirmedPayout?: () => void,
+		needs?: Map<string, number>
 	): Promise<void> {
 		if (superseded()) return;
 		const out = parent.outs[claim.outputIndex];
+		const at = parent.getId() + ':' + claim.outputIndex;
 		const scriptHash = computeScriptHash(out.script);
 		const coins = await this.backend.listUnspent!(scriptHash);
 		if (superseded()) return;
@@ -2609,6 +2624,7 @@ export class ChainWatcher extends EventEmitter {
 				c.valueSat === out.value
 		);
 		if (coin) {
+			if (needs && claim.need !== undefined) needs.set(at, claim.need);
 			if (!claim.tx && !claim.recover) return;
 			if (claim.recover && this.tipGeneration !== this.lifecycleGeneration)
 				return;
@@ -2653,7 +2669,8 @@ export class ChainWatcher extends EventEmitter {
 			!claim.child &&
 			!claim.paymentHash &&
 			!claim.assetBalanceOutput &&
-			!claim.confirmAssetPayout
+			!claim.confirmAssetPayout &&
+			!claim.ended
 		)
 			return;
 		for (const entry of await this.backend.getScriptHashHistory(scriptHash)) {
@@ -2674,6 +2691,10 @@ export class ChainWatcher extends EventEmitter {
 				(i) => i.index === claim.outputIndex && i.hash.equals(parent.getHash())
 			);
 			if (index < 0) continue;
+			// #2187 Step 6c1 (v1.1 MUST-2): while a spend waits in the mempool
+			// its raise may take the child coin.
+			if (needs && claim.raise && entry.height <= 0 && claim.need !== undefined)
+				needs.set(at, claim.need);
 			let imported = !claim.confirmAssetPayout;
 			if (
 				claim.confirmAssetPayout &&
@@ -2778,7 +2799,9 @@ export class ChainWatcher extends EventEmitter {
 					Math.max(0, entry.height),
 					child,
 					rate,
-					superseded
+					superseded,
+					undefined,
+					needs
 				);
 			// #2187 Step 6b2 (section 1 with v1.1 NIT-2): a claim in the mempool
 			// is raised by a wallet child of its change; a fault is reported as
@@ -2799,7 +2822,37 @@ export class ChainWatcher extends EventEmitter {
 				} catch (err) {
 					if (!this.isDuplicateRejection(err)) this.emitError(err);
 				}
+			// #2187 Step 6c1 (2.1 with v1.1 NIT-3): a spend 6 deep at a current
+			// tip ends the claim's hold, once a process, marked only once
+			// written; a write that throws is the claim's to report.
+			const ended = at + ':ended';
+			if (
+				claim.ended &&
+				entry.height > 0 &&
+				this.currentBlockHeight - entry.height >= ASSET_FAIL_BACK_DEPTH &&
+				this.tipGeneration === this.lifecycleGeneration &&
+				!this.observedFinalTimeouts.has(ended)
+			)
+				try {
+					claim.ended(spend);
+					this.observedFinalTimeouts.add(ended);
+				} catch {
+					// Reported by the claim (T2); the next pass writes it.
+				}
 		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (1.4 with v1.1 NIT-9): the coins a channel's claims
+	 * may still take, from its last full claims pass; undefined for a
+	 * channel the watcher has not passed.
+	 */
+	private finalSponsorNeed(channelId: string): number | undefined {
+		const needs = this.finalSponsorNeeds.get(channelId);
+		if (!needs) return undefined;
+		let sum = 0;
+		for (const need of needs.values()) sum += need;
+		return sum;
 	}
 
 	private async checkFinalFundingDepth(
