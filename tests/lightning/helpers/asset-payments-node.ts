@@ -872,7 +872,11 @@ export async function profileNodePair(
 		get manager(): ChannelManager {
 			return built[i]!.m;
 		},
-		store: p.stores[i]
+		// #2187 Step 7 (section 9): read each time, so a store reopened after
+		// a repair is the one read.
+		get store(): SqliteStorage {
+			return p.stores[i];
+		}
 	});
 	const sender = side(S);
 	const receiver = side(R);

@@ -905,6 +905,8 @@ const PROFILE_RECEIVE_TEXTS = {
  * #2187 Step 5a (section 12 with v1.1): the texts of a forward whose
  * outgoing leg is an asset channel of the private splice profile, each an
  * asset_forward_declined reason. Not exported, as PROFILE_PAYMENT_TEXTS.
+ * P3 was retired by #2187 Step 7 (section 1.4): a forward between the
+ * overlay and the profile is taken both ways.
  */
 const PROFILE_FORWARD_TEXTS = {
 	/** P1, after "the terms are refused: ". */
@@ -913,9 +915,6 @@ const PROFILE_FORWARD_TEXTS = {
 	/** P2, the same, for an overlay leg. */
 	overlayTerms:
 		'outgoingHtlc carries allocations or a host record, which only a channel of the private splice profile takes',
-	/** P3: overlay in, profile out (Step 7's). */
-	mixed:
-		'a forward between an asset channel of the overlay and a channel of the private splice profile is not taken',
 	/** P4: a plain final inbound toward the overlay. */
 	plainFinal:
 		'a forward from a plain final channel goes on only over a channel of the private splice profile',
@@ -5493,19 +5492,66 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the claim buffer from its expiry; and no other HTLC the info lists is
 	 * within the ledger's window, which no round can leave. A splice under
 	 * construction is not read: rounds wait for it. A read that throws is
-	 * 'channel'.
+	 * 'channel'. With `closing` (settleHeldHtlc only), parts that each read
+	 * on the chain are judged by their own reads instead (#2187 Step 7,
+	 * section 3.1).
 	 */
 	private profileFulfilRefusal(
 		channelId: Buffer,
-		parts: readonly { htlcId: bigint; paymentHash: Buffer }[]
+		parts: readonly { htlcId: bigint; paymentHash: Buffer }[],
+		closing = false
 	): { reason: string; failureCode: number } | undefined {
 		const channel = { reason: 'channel', failureCode: TEMPORARY_NODE_FAILURE };
 		try {
+			// #2187 Step 7 (section 3.1 with v1.1 MUST-1): on a closing channel
+			// no round runs, so the window is not read; the claim by decision
+			// takes each part, so it needs the claim buffer at the chain's tip,
+			// which a start does not know before its first block (6a's rule).
+			const hex = channelId.toString('hex');
+			const reads = closing
+				? parts.map(
+						(part): ReturnType<ChannelManager['assetPaymentsReceivedHtlc']> =>
+							this.owedHeldForwardFailures.has(`${hex}:${part.htlcId}`)
+								? undefined
+								: this.channelManager.assetPaymentsReceivedHtlc(
+										channelId,
+										part.htlcId
+								  )
+				  )
+				: [];
+			if (
+				reads.length > 0 &&
+				reads.every((r): boolean => r?.onChain === true)
+			) {
+				if (
+					reads.some(
+						(r, i): boolean =>
+							!r ||
+							r.resolved !== undefined ||
+							!r.paymentHash.equals(parts[i].paymentHash)
+					)
+				)
+					return { reason: 'part', failureCode: TEMPORARY_NODE_FAILURE };
+				const height = this.currentBlockHeight;
+				const claimBuffer = Math.max(
+					INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+					this.htlcSafetyMargin
+				);
+				if (
+					!this.chainTipSeen ||
+					height <= 0 ||
+					reads.some((r): boolean => r!.cltvExpiry - height <= claimBuffer)
+				)
+					return {
+						reason: 'expiry',
+						failureCode: INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+					};
+				return undefined;
+			}
 			if (!this.channelManager.assetPaymentsReceiving(channelId)?.now)
 				return channel;
 			const info = this.channelManager.assetPaymentsChannelInfo(channelId);
 			if (!info) return channel;
-			const hex = channelId.toString('hex');
 			const listed = parts.map((part): IAuxiliaryChannelHtlc | undefined =>
 				this.owedHeldForwardFailures.has(`${hex}:${part.htlcId}`)
 					? undefined
@@ -28101,17 +28147,37 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// counted together, 2 each, unless their hash is decided; the parts
 		// stay held and the settle may be asked again.
 		const firstProfile = held.find((h): boolean => profileKeys.has(keyOf(h)));
+		// #2187 Step 6c4 (5.3): one entry a held part of the profile.
+		const profileParts = held
+			.filter((h): boolean => profileKeys.has(keyOf(h)))
+			.map((h): Buffer => h.channelId);
+		// #2187 Step 7 (section 3.3 with v1.1 MUST-3): on a closing channel
+		// the claim is the payment's only way in, so its coins are checked
+		// whatever requireFeeCoinsToSettle says. A read that throws counts as
+		// closing, which refuses rather than settles.
+		const closingPart = (): boolean =>
+			held.some((h): boolean => {
+				if (!profileKeys.has(keyOf(h))) return false;
+				try {
+					return (
+						this.channelManager.assetPaymentsReceivedHtlc(h.channelId, h.htlcId)
+							?.onChain === true
+					);
+				} catch {
+					return true;
+				}
+			});
 		if (
 			firstProfile &&
 			!completedHash &&
-			this.feeCoinsShortForSettle(
+			(this.feeCoinsShortForSettle(
 				firstProfile.channelId,
 				2 * profileKeys.size,
-				// #2187 Step 6c4 (5.3): one entry a held part of the profile.
-				held
-					.filter((h): boolean => profileKeys.has(keyOf(h)))
-					.map((h): Buffer => h.channelId)
-			)
+				profileParts
+			) ||
+				(closingPart() &&
+					this.profileSponsorShort(2 * profileKeys.size, profileParts) !==
+						undefined))
 		)
 			throw new FixedOutputFeeError(
 				'FEE_COINS_SHORT',
@@ -28151,8 +28217,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				group.parts.push({ htlcId: h.htlcId, paymentHash });
 				byChannel.set(hex, group);
 			}
+			// #2187 Step 7 (section 3.2): a part on a closing channel settles
+			// by decision, its fulfil written and claimed on the chain (6a).
 			for (const { channelId, parts } of byChannel.values())
-				if (this.profileFulfilRefusal(channelId, parts))
+				if (this.profileFulfilRefusal(channelId, parts, true))
 					throw new Error(PROFILE_RECEIVE_TEXTS.notNow);
 			if (record) {
 				const bound = this.heldResolutions.get(hashHex);
@@ -33309,18 +33377,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// section 2). A channel of the private splice profile's alias, for a
 		// bitcoin leg too, only to ask its host (#2187 Step 5a, section 3):
 		// forwardHtlcOnto refuses it without the host's terms. A profile
-		// incoming leg resolves one too (#2187 Step 5b2, section 1).
+		// incoming leg resolves one too (#2187 Step 5b2, section 1), and so
+		// does an overlay incoming leg, which never resolves a plain final
+		// alias (#2187 Step 7, section 1.1).
 		let profileOut = false;
+		const profileAlias = (): Buffer | undefined => {
+			const id = this.profileForwardChannel(scidHex);
+			profileOut = id !== undefined;
+			return id;
+		};
 		const outChannelId =
 			peerChannelId ??
 			this.scidToChannelId.get(scidHex) ??
-			((!assetIncoming || assetIncoming.kind === 'profile') && !isBlindedForward
-				? this.finalForwardChannel(scidHex) ??
-				  ((id: Buffer | undefined): Buffer | undefined => {
-						profileOut = id !== undefined;
-						return id;
-				  })(this.profileForwardChannel(scidHex))
-				: undefined);
+			(isBlindedForward
+				? undefined
+				: !assetIncoming || assetIncoming.kind === 'profile'
+				? this.finalForwardChannel(scidHex) ?? profileAlias()
+				: profileAlias());
 		if (!outChannelId && assetIncoming) {
 			// Issue #2098, step 4: a short channel id no channel of this node
 			// has may be one its host gave a quote, in the hint of an asset
@@ -37866,7 +37939,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * channel did not use, for a later HTLC of that id to inherit. Only when
 	 * a write inside the add took the link already is its delete staged with
 	 * the failure. Then the incoming HTLC fails back, and the host, which
-	 * answered with terms, is told the outgoing leg was never offered.
+	 * answered with terms, is told the outgoing leg was never offered. A
+	 * profile incoming leg's sponsor coins are counted only once the add
+	 * answered ok (#2187 Step 7, section 1.6).
 	 */
 	private addForwardOverAssetChannel(
 		ctx: {
@@ -37956,12 +38031,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		});
 		// Issue #2098, step 6: its timeout has a deadline from now on.
 		this.pushForwardTimeoutDeadlines();
-		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
-		// coins kept now.
-		if (ctx.incoming?.kind === 'profile') {
-			this.sponsorTaken(ctx.inChannelId, 2);
-			this.renewSponsorCoins(ctx.inChannelId);
-		}
 		// The host's records and carrier stay with the outgoing HTLC, which
 		// the link ties to the incoming one.
 		const link: RecoveryMutation = {
@@ -38055,6 +38124,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			);
 			return;
 		}
+		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
+		// coins kept now. Only after the add answered ok, as the profile
+		// branch counts, since a throw or a refusal above offers nothing
+		// (#2187 Step 7, section 1.6).
+		if (ctx.incoming?.kind === 'profile') {
+			this.sponsorTaken(ctx.inChannelId, 2);
+			this.renewSponsorCoins(ctx.inChannelId);
+		}
 		this.emit(
 			'htlc:forward',
 			ctx.inChannelId,
@@ -38085,7 +38162,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the incoming one in one write (addForwardOverAssetChannel). A host that
 	 * answered with terms is told when the forward is refused after that; one
 	 * that threw or answered undefined is told nothing. A profile incoming leg
-	 * goes on over another channel of the profile (#2187 Step 5b2).
+	 * goes on over another channel of the profile (#2187 Step 5b2) or of the
+	 * overlay, and an overlay incoming leg over a channel of the profile
+	 * (#2187 Step 7, sections 1.2 and 1.3).
 	 */
 	private forwardAssetIntoAsset(ctx: {
 		inChannelId: Buffer;
@@ -38118,19 +38197,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				reason
 			});
 		};
-		// #2187 Step 5b1 (section 2): a profile inbound named onto the
-		// overlay is Step 7's, refused before anything is written. One named
-		// onto the profile takes 5a's pre-check below (#2187 Step 5b2,
-		// section 2).
-		if (
-			ctx.named &&
-			ctx.incoming.kind === 'profile' &&
-			this.channelManager.getChannel(ctx.named)
-		) {
-			log(PROFILE_FORWARD_TEXTS.mixed);
-			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
-			return;
-		}
+		// #2187 Step 7 (section 1.2): a profile inbound named onto the
+		// overlay takes the overlay's pre-check, as an overlay inbound does;
+		// its sponsor coins were counted before the ask. One named onto the
+		// profile takes 5a's pre-check below (#2187 Step 5b2, section 2).
 		if (ctx.named) {
 			const refusal = this.assetForwardChannelRefusal(
 				ctx.named,
@@ -38272,33 +38342,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.askedTermsOf(ctx)
 			);
 		};
-		// #2187 Step 5b1 (section 2): a profile inbound's quote leads back
-		// over its own channel or to the overlay (Step 7's); each is refused
-		// after the terms. Another channel of the profile goes on (#2187 Step
-		// 5b2, section 2).
-		if (
-			ctx.incoming.kind === 'profile' &&
-			(outChannelId.equals(ctx.inChannelId) ||
-				this.channelManager.getChannel(outChannelId))
-		) {
-			refuseAfterTerms(
-				outChannelId.equals(ctx.inChannelId)
-					? 'outgoingChannel is the asset channel the HTLC came in on'
-					: PROFILE_FORWARD_TEXTS.mixed,
-				TEMPORARY_CHANNEL_FAILURE
-			);
-			return;
-		}
-		// #2187 Step 5a (section 10): overlay in, profile out is Step 7's.
-		if (ctx.incoming.kind !== 'profile' && read.outgoingHtlc?.allocations) {
-			refuseAfterTerms(PROFILE_FORWARD_TEXTS.mixed, TEMPORARY_CHANNEL_FAILURE);
-			return;
-		}
 		const outPolicy = this.getForwardingPolicyForChannel(outChannelId);
 		if (!ctx.named) {
 			// A quote leads to another asset channel of this node, never back
 			// over the one the HTLC came in on, and the forward passes the
-			// policy of the channel the host named, as any forward does.
+			// policy of the channel the host named, as any forward does. From
+			// #2187 Step 7 (section 1.3) a quote of either kind of inbound may
+			// name either kind of channel, so this is the profile inbound's
+			// refusal of its own channel too.
 			if (outChannelId.equals(ctx.inChannelId)) {
 				refuseAfterTerms(
 					'outgoingChannel is the asset channel the HTLC came in on',
@@ -46424,11 +46475,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				.getChannel(link.inChannelId)
 				?.getFullState();
 			const htlc = incoming?.htlcs.get(`received-${link.inHtlcId}`);
-			if (!incoming || !htlc) continue;
-			const deadline =
-				htlc.cltvExpiry -
-				this.forwardIncomingMargin(incoming) -
-				ASSET_FORWARD_FAIL_BACK_DEPTH;
+			let deadline: number | undefined =
+				incoming && htlc
+					? htlc.cltvExpiry -
+					  this.forwardIncomingMargin(incoming) -
+					  ASSET_FORWARD_FAIL_BACK_DEPTH
+					: undefined;
+			// #2187 Step 7 (section 1.7a): a profile inbound has no Channel; it
+			// goes to the chain at the claim buffer (6a's deadline arm), so its
+			// overlay out's timeout is due 6 blocks before that, as for an
+			// overlay inbound. A read that throws or answers none gives none.
+			if (!incoming && this.profileOutChannel(link.inChannelId)) {
+				let expiry: number | undefined;
+				try {
+					expiry = this.channelManager.assetPaymentsReceivedHtlc(
+						link.inChannelId,
+						link.inHtlcId
+					)?.cltvExpiry;
+				} catch {
+					expiry = undefined;
+				}
+				if (expiry !== undefined)
+					deadline =
+						expiry -
+						Math.max(
+							INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+							this.htlcSafetyMargin
+						) -
+						ASSET_FORWARD_FAIL_BACK_DEPTH;
+			}
+			if (deadline === undefined) continue;
 			let deadlines = byChannel.get(outHex);
 			if (!deadlines) {
 				deadlines = new Map();

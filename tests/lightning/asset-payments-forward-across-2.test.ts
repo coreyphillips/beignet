@@ -1,12 +1,11 @@
 /**
  * #2187 Step 5b2, contract section 11 with v1.1: forwards from C over ch1
  * through B toward ch2, a second channel of the private splice profile to
- * D (helpers/asset-payments-forward-across.ts): the overlay's refusals, a
- * quote naming ch2 that D fails, and the refusals before the mark.
+ * D (helpers/asset-payments-forward-across.ts): a quote naming ch2 that D
+ * fails, and the refusals before the mark. The G2 guard (the overlay's P3
+ * refusals) was retired by #2187 Step 7 (section 10): X2 and X4 carry its
+ * cases, and its control F1 stays.
  *
- * - G2 guard (green at base; control: F1): an onion naming a stand-in
- *   overlay channel is refused P3 before the ask, unasked, no row key; a
- *   quote naming it, P3 after the terms, the host told never-offered.
  * - F2: a quote naming ch2: no outgoing in the request; placed; D fails:
  *   the decision before ch1's outbox fail; C reads D's code from origin 1;
  *   both ends failed once each; the link goes; the row retires; no history.
@@ -26,9 +25,7 @@ import {
 	PAYEE_FAILURE,
 	QUOTE,
 	cRowOf,
-	feeOf,
-	orderOf,
-	standInOverlay
+	orderOf
 } from './helpers/asset-payments-forward';
 import {
 	TCF,
@@ -39,8 +36,6 @@ import {
 	type IAcrossWorld
 } from './helpers/asset-payments-forward-across';
 
-const P3 =
-	'a forward between an asset channel of the overlay and a channel of the private splice profile is not taken';
 const P5 =
 	'the outgoing channel of the private splice profile takes no new HTLC now';
 const P6 =
@@ -56,57 +51,11 @@ const nothingAtD = (w: IAcrossWorld, k: bigint, what: string): void => {
 	);
 };
 
-describe('Routed asset payments: forwards between two channels of the private splice profile, the overlay, a quote and the refusals before the mark (#2187 Step 5b2, section 11 with v1.1, G2, F2, F3)', function () {
+describe('Routed asset payments: forwards between two channels of the private splice profile, a quote and the refusals before the mark (#2187 Step 5b2, section 11 with v1.1, F2, F3)', function () {
 	this.timeout(120000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-across-2-');
 	afterEach(() => s.release());
-
-	it('G2 guard (green at base; control: F1). an onion naming a stand-in overlay channel: P3 before the ask, unasked, no row key; a quote naming it: P3 after the terms, the decision before the fail, the host told never-offered naming it; each 4103', async () => {
-		await withPaymentsSwitch(async () => {
-			const w = await acrossWorld(s, { generation: 5 });
-			const overlay = standInOverlay(w);
-			const k = w.second.nextId();
-			// The onion names the overlay channel: refused before the ask.
-			let n0 = w.logs.length;
-			const a = w.cAdd({ scid: overlay.alias, preimage: preimageOf(21) });
-			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([P3]);
-			expect(w.asks).to.deep.equal([]);
-			expect(cRowOf(w, a.id)).to.equal(undefined);
-			// A quote naming it: P3 after the terms.
-			const order = orderOf(w);
-			w.answer.terms = (): unknown => ({
-				outgoingChannel: {
-					channelId: Buffer.from(overlay.id),
-					peerPubkey: overlay.peer
-				},
-				incomingValueMsat: 5_000n + feeOf(5_000n),
-				outgoingHtlc: {
-					customRecords: new Map([[65543n, Buffer.from('aa', 'hex')]]),
-					wireAmountMsat: 1_000_000n
-				}
-			});
-			n0 = w.logs.length;
-			const b = w.cAdd({ scid: QUOTE, preimage: preimageOf(22) });
-			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([P3]);
-			expect(w.asks.length).to.equal(1);
-			expect(endsText(w)).to.include(
-				`outgoing never-offered ${hex8(overlay.id)}`
-			);
-			const decided = order.indexOf('row +in.decision');
-			expect(decided).to.be.greaterThan(-1);
-			expect(order.indexOf(`outbox fail ${b.id}`)).to.be.greaterThan(decided);
-			expect(w.cFailed).to.deep.equal([
-				`${a.id} origin 0 code ${TCF}`,
-				`${b.id} origin 0 code ${TCF}`
-			]);
-			nothingAtD(w, k, 'G2');
-			expect(w.links()).to.deep.equal([]);
-			w.close();
-		});
-	});
 
 	it("F2. a quote naming ch2: no outgoing in the request; placed; D fails: the decision before ch1's outbox fail; C reads origin 1 with D's code; both ends failed once each; the link goes; the row retires; no history row", async () => {
 		await withPaymentsSwitch(async () => {
