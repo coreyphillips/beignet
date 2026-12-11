@@ -29,7 +29,8 @@ import {
 	paymentsHost,
 	paymentsSwitch,
 	preimageOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import {
 	closesOf,
@@ -172,63 +173,68 @@ describe("Routed asset payments: the manager's branches (#2187 Step 3b1, section
 	});
 
 	it('O5 guard (green at base; control: O5 above). with the switch off each branch answers "Channel not found" and writes nothing, and a reestablish and a block read the journal no more than at the base (v1.1 SHOULD-6)', async () => {
-		const p = await conversionPair(s, 'asset', {
-			generations: [5, 5],
-			payments: true
-		});
-		declare(p);
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const O = p.opener;
-		const m = p.managers[O];
-		const missing = {
-			ok: false,
-			actions: [],
-			error: `Channel not found: ${p.id}`
-		};
-		const length = (): number =>
-			p.stores[O].readAssetSpliceJournal(p.id).records.length;
-		const before = length();
-		const r = profileAdd(m, p.channelId, 0n, 1, {
-			cltvExpiry: PAIR_HEIGHT + 400
-		});
-		expect({ ok: r.ok, actions: r.actions, error: r.error }).to.deep.equal(
-			missing
-		);
-		expect(m.fulfillHtlc(p.channelId, 0n, preimageOf(1))).to.deep.equal(
-			missing
-		);
-		expect(m.failHtlc(p.channelId, 0n, REASON)).to.deep.equal(missing);
-		expect(m.failMalformedHtlc(p.channelId, 0n, SHA, 0x8000 | 4)).to.deep.equal(
-			missing
-		);
-		expect(length()).to.equal(before);
-		// The journal reads of a reestablish and a block, on both sides.
-		let reads = 0;
-		const restore: (() => void)[] = [];
-		for (const store of p.stores) {
-			const read = store.readAssetSpliceJournal.bind(store);
-			store.readAssetSpliceJournal = ((id: string) => {
-				reads++;
-				return read(id);
-			}) as typeof store.readAssetSpliceJournal;
-			restore.push(() => {
-				delete (store as unknown as Record<string, unknown>)
-					.readAssetSpliceJournal;
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			const p = await conversionPair(s, 'asset', {
+				generations: [5, 5],
+				payments: true
 			});
-		}
-		try {
-			p.disconnect();
-			await p.reconnect();
-			await settleLong(p);
-			const resumeReads = reads;
-			for (const x of p.managers) x.handleNewBlock(PAIR_HEIGHT + 1);
-			await settleLong(p);
-			expect({ resume: resumeReads, block: reads - resumeReads }).to.deep.equal(
-				BASE_READS
+			declare(p);
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const O = p.opener;
+			const m = p.managers[O];
+			const missing = {
+				ok: false,
+				actions: [],
+				error: `Channel not found: ${p.id}`
+			};
+			const length = (): number =>
+				p.stores[O].readAssetSpliceJournal(p.id).records.length;
+			const before = length();
+			const r = profileAdd(m, p.channelId, 0n, 1, {
+				cltvExpiry: PAIR_HEIGHT + 400
+			});
+			expect({ ok: r.ok, actions: r.actions, error: r.error }).to.deep.equal(
+				missing
 			);
-		} finally {
-			for (const f of restore) f();
-		}
+			expect(m.fulfillHtlc(p.channelId, 0n, preimageOf(1))).to.deep.equal(
+				missing
+			);
+			expect(m.failHtlc(p.channelId, 0n, REASON)).to.deep.equal(missing);
+			expect(
+				m.failMalformedHtlc(p.channelId, 0n, SHA, 0x8000 | 4)
+			).to.deep.equal(missing);
+			expect(length()).to.equal(before);
+			// The journal reads of a reestablish and a block, on both sides.
+			let reads = 0;
+			const restore: (() => void)[] = [];
+			for (const store of p.stores) {
+				const read = store.readAssetSpliceJournal.bind(store);
+				store.readAssetSpliceJournal = ((id: string) => {
+					reads++;
+					return read(id);
+				}) as typeof store.readAssetSpliceJournal;
+				restore.push(() => {
+					delete (store as unknown as Record<string, unknown>)
+						.readAssetSpliceJournal;
+				});
+			}
+			try {
+				p.disconnect();
+				await p.reconnect();
+				await settleLong(p);
+				const resumeReads = reads;
+				for (const x of p.managers) x.handleNewBlock(PAIR_HEIGHT + 1);
+				await settleLong(p);
+				expect({
+					resume: resumeReads,
+					block: reads - resumeReads
+				}).to.deep.equal(BASE_READS);
+			} finally {
+				for (const f of restore) f();
+			}
+		});
 	});
 
 	it("C2 (6c). in the era, a layout refused by the peer's ledger with its tip ahead and by its checkAssetUpdate closes the round's adds, the height is free, and the fulfil commits at it", async () => {
