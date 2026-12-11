@@ -27,7 +27,8 @@ import {
 	paymentsSwitch,
 	preimageOf,
 	recordOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { receivedOf } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
@@ -67,17 +68,21 @@ describe('Routed asset payments: forwards between two channels of the private sp
 				auxiliary: { onHtlcResolved: undefined }
 			})
 		);
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const starts = [startsOf(w, w.p.id), startsOf(w, w.second.id)];
-		const calls = await forwardKeyCalls(w, async () => {
-			await w.block();
-			await w.restart();
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const starts = [startsOf(w, w.p.id), startsOf(w, w.second.id)];
+			const calls = await forwardKeyCalls(w, async () => {
+				await w.block();
+				await w.restart();
+			});
+			expect([startsOf(w, w.p.id), startsOf(w, w.second.id)]).to.deep.equal(
+				starts
+			);
+			expect(calls).to.deep.equal([]);
+			w.close();
 		});
-		expect([startsOf(w, w.p.id), startsOf(w, w.second.id)]).to.deep.equal(
-			starts
-		);
-		expect(calls).to.deep.equal([]);
-		w.close();
 	});
 
 	for (const gen of [5, 6] as const)

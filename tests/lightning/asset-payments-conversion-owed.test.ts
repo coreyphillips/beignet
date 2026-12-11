@@ -33,7 +33,8 @@ import { settleLong } from './helpers/conversion-two-exits';
 import {
 	PHASE,
 	preimageOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { TWO, acrossWorld } from './helpers/asset-payments-forward-across';
@@ -101,18 +102,22 @@ describe('Routed asset payments: the conversion waits for a standing round and a
 	afterEach(() => s.release());
 
 	it('G3 (guard, green at base; control C1). the switch off: the hold, where it exists, answers undefined with no head or journal read; a start goes as at base', async () => {
-		const p = await conversionPair(s, 'asset', {
-			generations: [6, 6],
-			payments: true
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// builds its world with the switch off itself, as at the base.
+		await withPaymentsSwitchOff(async () => {
+			const p = await conversionPair(s, 'asset', {
+				generations: [6, 6],
+				payments: true
+			});
+			declare(p);
+			const O = p.opener;
+			const m = p.managers[O] as Any;
+			const reads = readsOf(p.stores[O]);
+			if (typeof m.conversionPaymentsHold === 'function')
+				expect(m.conversionPaymentsHold(p.id)).to.equal(undefined);
+			expect(reads.count).to.equal(0);
+			expect(await start(p)).to.equal(undefined);
 		});
-		declare(p);
-		const O = p.opener;
-		const m = p.managers[O] as Any;
-		const reads = readsOf(p.stores[O]);
-		if (typeof m.conversionPaymentsHold === 'function')
-			expect(m.conversionPaymentsHold(p.id)).to.equal(undefined);
-		expect(reads.count).to.equal(0);
-		expect(await start(p)).to.equal(undefined);
 	});
 
 	it('C1 (v1.1 MUST-1). a fee round standing: the start refused T5; released and settled: started', async () => {

@@ -33,7 +33,8 @@ import { scratch } from './helpers/channel-type-pairs';
 import {
 	fee,
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { changeText, outboxOf } from './helpers/asset-payments-outbox';
 import {
@@ -95,42 +96,46 @@ describe('Routed asset payments: the chain exits of a channel of the private spl
 			w = await profileNodePair(s, { generation: 5 });
 			await pay(w, 0, { hold: true });
 		});
-		const pair = w!;
-		const offered = outboxOf(pair.p.stores[pair.sender.side], pair.p.id);
-		const htlc = offered.entries.find((e) => e.change.kind === 'add')!
-			.change as { htlc: { cltvExpiry: number } };
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const reads = [0, 0];
-		for (const i of [0, 1] as const) {
-			const store = pair.p.stores[i] as unknown as Record<string, unknown>;
-			const read = (
-				store.readAssetSpliceJournal as (...a: unknown[]) => unknown
-			).bind(pair.p.stores[i]);
-			store.readAssetSpliceJournal = (...a: unknown[]): unknown => {
-				reads[i]++;
-				return read(...a);
-			};
-		}
-		const at = htlc.htlc.cltvExpiry + 10;
-		for (const side of [pair.sender, pair.receiver]) {
-			const m = side.manager as unknown as {
-				assetSplice: { checkHtlcDeadlines: (...a: unknown[]) => void };
-			};
-			const was = m.assetSplice.checkHtlcDeadlines;
-			m.assetSplice.checkHtlcDeadlines = (): void => undefined;
-			try {
-				(
-					side.manager.checkFinalHtlcDeadlines.bind(side.manager) as (
-						...a: unknown[]
-					) => void
-				)(at, 18, 6, undefined, (): boolean => true);
-			} finally {
-				m.assetSplice.checkHtlcDeadlines = was;
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			const pair = w!;
+			const offered = outboxOf(pair.p.stores[pair.sender.side], pair.p.id);
+			const htlc = offered.entries.find((e) => e.change.kind === 'add')!
+				.change as { htlc: { cltvExpiry: number } };
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const reads = [0, 0];
+			for (const i of [0, 1] as const) {
+				const store = pair.p.stores[i] as unknown as Record<string, unknown>;
+				const read = (
+					store.readAssetSpliceJournal as (...a: unknown[]) => unknown
+				).bind(pair.p.stores[i]);
+				store.readAssetSpliceJournal = (...a: unknown[]): unknown => {
+					reads[i]++;
+					return read(...a);
+				};
 			}
-		}
-		expect(reads).to.deep.equal([0, 0]);
-		await pair.jump(at);
-		expect(exits(pair)).to.equal('S - R -');
+			const at = htlc.htlc.cltvExpiry + 10;
+			for (const side of [pair.sender, pair.receiver]) {
+				const m = side.manager as unknown as {
+					assetSplice: { checkHtlcDeadlines: (...a: unknown[]) => void };
+				};
+				const was = m.assetSplice.checkHtlcDeadlines;
+				m.assetSplice.checkHtlcDeadlines = (): void => undefined;
+				try {
+					(
+						side.manager.checkFinalHtlcDeadlines.bind(side.manager) as (
+							...a: unknown[]
+						) => void
+					)(at, 18, 6, undefined, (): boolean => true);
+				} finally {
+					m.assetSplice.checkHtlcDeadlines = was;
+				}
+			}
+			expect(reads).to.deep.equal([0, 0]);
+			await pair.jump(at);
+			expect(exits(pair)).to.equal('S - R -');
+		});
 	});
 
 	for (const g of [5, 6] as const)

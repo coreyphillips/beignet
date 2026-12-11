@@ -24,7 +24,10 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
-import { withPaymentsSwitch } from './helpers/asset-payments-round';
+import {
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
+} from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { carrierSat, outputOfValue } from './helpers/asset-payments-chain';
 import { outpointOf, pay } from './helpers/asset-payments-sponsor';
@@ -69,18 +72,22 @@ describe('Routed asset payments: the raise of the second-level spends from the o
 			c.refuseFulfils(c.R);
 			await pay(c, 0);
 		});
-		const w = c!;
-		const R = w.R;
-		const parent = w.exit(R);
-		const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
-		expect(w.claimsOf(R, parent, 10).filter((k) => !!k.raise)).to.deep.equal(
-			[]
-		);
-		const h = await w.mine(parent);
-		await stall(w, h + 8);
-		for (const spend of w.spends(R, at))
-			expect(children(w, R, spend)).to.deep.equal([]);
-		expect(coinRecords(w)).to.deep.equal([]);
+		// #2187 Step 6d (4.3, SHOULD-8): the switch is on by default, so the
+		// guard turns it off itself after the pay.
+		await withPaymentsSwitchOff(async () => {
+			const w = c!;
+			const R = w.R;
+			const parent = w.exit(R);
+			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+			expect(w.claimsOf(R, parent, 10).filter((k) => !!k.raise)).to.deep.equal(
+				[]
+			);
+			const h = await w.mine(parent);
+			await stall(w, h + 8);
+			for (const spend of w.spends(R, at))
+				expect(children(w, R, spend)).to.deep.equal([]);
+			expect(coinRecords(w)).to.deep.equal([]);
+		});
 	});
 
 	for (const gen of [5, 6] as const)

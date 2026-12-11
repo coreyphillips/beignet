@@ -36,6 +36,7 @@ import {
 	recordOf,
 	v2Add,
 	withPaymentsSwitch,
+	withPaymentsSwitchOff,
 	type IAddOptions
 } from './helpers/asset-payments-round';
 import {
@@ -113,63 +114,68 @@ describe('Routed asset payments: the view, the info, roundStuck and the outcome 
 
 	for (const gen of [5, 6] as const)
 		it(`V1 (${gen}). the manager's info is undefined with the switch off, for a host without the version and for a plain channel; with both it answers for the profile, NORMAL with the pair, CHANNEL_READY with the peer's init without 465 and AWAITING_REESTABLISH with the link cut`, async () => {
-			const p = await conversionPair(s, 'asset', {
-				generations: [gen, gen],
-				payments: true
-			});
-			const O = p.opener,
-				A = (1 - O) as 0 | 1;
-			const m = p.managers[O];
-			declare(p);
-			expect(profileInfoOf(m, p.channelId)).to.equal(undefined);
-			await withPaymentsSwitch(async () => {
-				for (const h of p.dualFunding)
-					delete (h as unknown as Record<string, unknown>)
-						.assetSplicePaymentsVersion;
-				expect(profileInfoOf(m, p.channelId)).to.equal(undefined);
+			// #2187 Step 6d (4.3): the switch is on by default, so the guard
+			// builds its world with the switch off itself, as at the base.
+			await withPaymentsSwitchOff(async () => {
+				const p = await conversionPair(s, 'asset', {
+					generations: [gen, gen],
+					payments: true
+				});
+				const O = p.opener,
+					A = (1 - O) as 0 | 1;
+				const m = p.managers[O];
 				declare(p);
-				const info = profileInfoOf(m, p.channelId)!;
-				const terms = p.stores[O].loadFinalDaemonOpening(p.id)!.session.terms;
-				expect(info.kind).to.equal('profile');
-				expect(info.channelId.equals(p.channelId)).to.equal(true);
-				expect(info.temporaryChannelId.equals(p.channelId)).to.equal(true);
-				expect(info.peerPubkey).to.equal(p.nodeIds[A]);
-				expect(info.channelData).to.deep.equal(Buffer.alloc(0));
-				expect(info).to.not.have.property('localAssetBalance');
-				expect(info).to.not.have.property('remoteAssetBalance');
-				expect(info.dustLimitSatoshis).to.equal(
-					BigInt(
-						Math.max(
-							terms.localDustLimitSatoshis,
-							terms.remoteDustLimitSatoshis
+				expect(profileInfoOf(m, p.channelId)).to.equal(undefined);
+				await withPaymentsSwitch(async () => {
+					for (const h of p.dualFunding)
+						delete (h as unknown as Record<string, unknown>)
+							.assetSplicePaymentsVersion;
+					expect(profileInfoOf(m, p.channelId)).to.equal(undefined);
+					declare(p);
+					const info = profileInfoOf(m, p.channelId)!;
+					const terms = p.stores[O].loadFinalDaemonOpening(p.id)!.session.terms;
+					expect(info.kind).to.equal('profile');
+					expect(info.channelId.equals(p.channelId)).to.equal(true);
+					expect(info.temporaryChannelId.equals(p.channelId)).to.equal(true);
+					expect(info.peerPubkey).to.equal(p.nodeIds[A]);
+					expect(info.channelData).to.deep.equal(Buffer.alloc(0));
+					expect(info).to.not.have.property('localAssetBalance');
+					expect(info).to.not.have.property('remoteAssetBalance');
+					expect(info.dustLimitSatoshis).to.equal(
+						BigInt(
+							Math.max(
+								terms.localDustLimitSatoshis,
+								terms.remoteDustLimitSatoshis
+							)
 						)
-					)
-				);
-				expect(info.nextLocalHtlcId).to.equal(nextIdOf(p.stores[O], p.id));
-				expect(
-					info.shortChannelId!.equals(m.finalAliases(p.channelId)[0].local!)
-				).to.equal(true);
-				const row = m.finalOpeningInfo(p.channelId)[0];
-				expect([info.localBalanceMsat, info.remoteBalanceMsat]).to.deep.equal([
-					row.localBalanceMsat,
-					row.remoteBalanceMsat
-				]);
-				expect(row.state).to.equal('CHANNEL_READY');
-				expect(info.state).to.equal('NORMAL');
-				p.inits[A].clearBit(465);
-				expect(profileInfoOf(m, p.channelId)!.state).to.equal('CHANNEL_READY');
-				p.inits[A].setBit(465);
-				p.disconnect();
-				expect(profileInfoOf(m, p.channelId)!.state).to.equal(
-					'AWAITING_REESTABLISH'
-				);
-				if (gen === 6) {
-					const plain = await conversionPair(s, 'plain', { payments: true });
-					declare(plain);
-					expect(profileInfoOf(plain.managers[0], plain.channelId)).to.equal(
-						undefined
 					);
-				}
+					expect(info.nextLocalHtlcId).to.equal(nextIdOf(p.stores[O], p.id));
+					expect(
+						info.shortChannelId!.equals(m.finalAliases(p.channelId)[0].local!)
+					).to.equal(true);
+					const row = m.finalOpeningInfo(p.channelId)[0];
+					expect([info.localBalanceMsat, info.remoteBalanceMsat]).to.deep.equal(
+						[row.localBalanceMsat, row.remoteBalanceMsat]
+					);
+					expect(row.state).to.equal('CHANNEL_READY');
+					expect(info.state).to.equal('NORMAL');
+					p.inits[A].clearBit(465);
+					expect(profileInfoOf(m, p.channelId)!.state).to.equal(
+						'CHANNEL_READY'
+					);
+					p.inits[A].setBit(465);
+					p.disconnect();
+					expect(profileInfoOf(m, p.channelId)!.state).to.equal(
+						'AWAITING_REESTABLISH'
+					);
+					if (gen === 6) {
+						const plain = await conversionPair(s, 'plain', { payments: true });
+						declare(plain);
+						expect(profileInfoOf(plain.managers[0], plain.channelId)).to.equal(
+							undefined
+						);
+					}
+				});
 			});
 		});
 

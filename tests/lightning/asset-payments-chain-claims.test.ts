@@ -28,7 +28,8 @@ import type { IFinalOutputClaim } from '../../src/lightning/chain/final-output-c
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { requestExit } from './helpers/asset-payments-outbox';
 import {
@@ -122,15 +123,19 @@ describe('Routed asset payments: the claim by decision on a channel of the priva
 	it('G2 (guard; control C1). the switch turned off at claim time: the held HTLC is claimed with the stored preimage, as at the base', async () => {
 		const x = await withPaymentsSwitch(() => world(s, 5));
 		w = x.w;
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const parent = x.exit(w.receiver.side);
-		const claims = claimsOfNode(w.receiver.node, w.p.channelId, parent, 1);
-		const held = onHtlc(claims, parent, 0);
-		expect(held).to.have.length(1);
-		expect(
-			held[0].tx?.ins[0].witness.some((x2) => x2.equals(x.preimage(x.held)))
-		).to.equal(true);
-		expect(onHtlc(claims, parent, 1)).to.have.length(1);
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const parent = x.exit(w.receiver.side);
+			const claims = claimsOfNode(w.receiver.node, w.p.channelId, parent, 1);
+			const held = onHtlc(claims, parent, 0);
+			expect(held).to.have.length(1);
+			expect(
+				held[0].tx?.ins[0].witness.some((x2) => x2.equals(x.preimage(x.held)))
+			).to.equal(true);
+			expect(onHtlc(claims, parent, 1)).to.have.length(1);
+		});
 	});
 
 	for (const g of [5, 6] as const)

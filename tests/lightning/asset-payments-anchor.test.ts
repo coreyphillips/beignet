@@ -44,7 +44,10 @@ import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { ecc } from '../../src/utils/ecc';
 import { scratch } from './helpers/channel-type-pairs';
-import { withPaymentsSwitch } from './helpers/asset-payments-round';
+import {
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
+} from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { chainOf } from './helpers/asset-payments-chain';
 import { expiryOf, pay } from './helpers/asset-payments-sponsor';
@@ -143,17 +146,21 @@ describe('Routed asset payments: the anchor child (#2187 Step 6c4, section 11 wi
 				c.refuseFulfils(c.R);
 				await pay(c, 0);
 			});
-			const w = c!;
-			const R = w.R;
-			const parent = await inMempool(w, w.S);
-			const { index } = anchorOf(w, R, parent);
-			await block(w, w.book.tip + 1);
-			await block(w, w.book.tip + 1);
-			expect(
-				builderClaims(w, R, parent).filter((x) => 'anchor' in x)
-			).to.deep.equal([]);
-			expect(anchorSpends(w, R, parent, index)).to.deep.equal([]);
-			expect(status(w, R).needed).to.equal(0);
+			// #2187 Step 6d (4.3): the switch is on by default, so the guard
+			// turns it off itself after the build.
+			await withPaymentsSwitchOff(async () => {
+				const w = c!;
+				const R = w.R;
+				const parent = await inMempool(w, w.S);
+				const { index } = anchorOf(w, R, parent);
+				await block(w, w.book.tip + 1);
+				await block(w, w.book.tip + 1);
+				expect(
+					builderClaims(w, R, parent).filter((x) => 'anchor' in x)
+				).to.deep.equal([]);
+				expect(anchorSpends(w, R, parent, index)).to.deep.equal([]);
+				expect(status(w, R).needed).to.equal(0);
+			});
 		});
 
 	it("N1 (5). child 0 of R's anchor on S's commitment: two kept coins, signed, priced at 10 sat/vB, recorded before its broadcast; needed 4 then 2; its coins and output held", async () => {

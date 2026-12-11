@@ -35,7 +35,8 @@ import {
 	hashOf,
 	paymentsSwitch,
 	preimageOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import {
 	deliverAllOf,
@@ -102,43 +103,47 @@ describe('Routed asset payments: delivery between managers (#2187 Step 3b2, sect
 	after(() => s.release());
 
 	it("D1 guard (green at base; control: D6 and D8). with the switch off a peer's version 1 add round writes no delivery record, emits no event and is not failed back", async () => {
-		const p = await conversionPair(s, 'asset', {
-			generations: [5, 5],
-			payments: true
-		});
-		declare(p);
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const O = p.opener,
-			A = (1 - O) as 0 | 1;
-		const events: string[] = [];
-		deliveryEvents(p.managers[O], events);
-		const add: AssetUpdateChange = {
-			kind: 'add',
-			htlc: {
-				id: 0n,
-				offeredBy: 'local',
-				amountMsat: 1_000_000n,
-				paymentHash: hashOf(1),
-				cltvExpiry: PAIR_HEIGHT + 400,
-				allocations: [{ assetId: ASSET, units: 3n }]
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// builds its world with the switch off itself, as at the base.
+		await withPaymentsSwitchOff(async () => {
+			const p = await conversionPair(s, 'asset', {
+				generations: [5, 5],
+				payments: true
+			});
+			declare(p);
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const O = p.opener,
+				A = (1 - O) as 0 | 1;
+			const events: string[] = [];
+			deliveryEvents(p.managers[O], events);
+			const add: AssetUpdateChange = {
+				kind: 'add',
+				htlc: {
+					id: 0n,
+					offeredBy: 'local',
+					amountMsat: 1_000_000n,
+					paymentHash: hashOf(1),
+					cltvExpiry: PAIR_HEIGHT + 400,
+					allocations: [{ assetId: ASSET, units: 3n }]
+				}
+			};
+			await p.managers[A].startAssetSpliceUpdate(p.channelId, [add]);
+			await settleLong(p);
+			deliverAllOf(p.managers[O])();
+			p.managers[O].handleNewBlock(PAIR_HEIGHT + 1);
+			await settleLong(p);
+			for (const i of [O, A]) {
+				expect(headOf(p, i)).to.equal('next=2 inProgress=false');
+				expect(deliveryRecordsOf(p.stores[i], p.id)).to.deep.equal([]);
 			}
-		};
-		await p.managers[A].startAssetSpliceUpdate(p.channelId, [add]);
-		await settleLong(p);
-		deliverAllOf(p.managers[O])();
-		p.managers[O].handleNewBlock(PAIR_HEIGHT + 1);
-		await settleLong(p);
-		for (const i of [O, A]) {
-			expect(headOf(p, i)).to.equal('next=2 inProgress=false');
-			expect(deliveryRecordsOf(p.stores[i], p.id)).to.deep.equal([]);
-		}
-		expect(
-			p.stores[O].assetSpliceUpdateHead(p.id).committed!.htlcs.map(
-				(h) => h.offeredBy + '/' + h.id
-			)
-		).to.deep.equal(['peer/0']);
-		expect(events).to.deep.equal([]);
-		expect(pendingOf(p.stores[O], p.id)).to.deep.equal([]);
+			expect(
+				p.stores[O].assetSpliceUpdateHead(p.id).committed!.htlcs.map(
+					(h) => h.offeredBy + '/' + h.id
+				)
+			).to.deep.equal(['peer/0']);
+			expect(events).to.deep.equal([]);
+			expect(pendingOf(p.stores[O], p.id)).to.deep.equal([]);
+		});
 	});
 
 	for (const g of [5, 6] as const)

@@ -31,7 +31,8 @@ import { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { carrierSat, outputOfValue } from './helpers/asset-payments-chain';
@@ -76,33 +77,37 @@ describe('Routed asset payments: a wallet child raises a sponsored asset HTLC cl
 			c.refuseFulfils(c.R);
 			await pay(c, 0);
 		});
-		const w = c!;
-		const R = w.R;
-		expect(paymentsSwitch().enabled).to.equal(false);
-		w.rate[R] = 1;
-		const parent = w.exit(w.S);
-		const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
-		const h = await w.mine(parent);
-		const sent = w.spends(R, at);
-		expect(sent, 'the claim at h').to.have.length.at.least(1);
-		const claim = sent[sent.length - 1];
-		expect(claim.ins).to.have.length(1);
-		await stall(w, h + 8);
-		expect(pooled(w, R, claim)).to.equal(true);
-		expect(w.spends(R, at).every((t) => t.getId() === claim.getId())).to.equal(
-			true
-		);
-		expect(spendsOutputOf(w.published(R), claim)).to.equal(false);
-		expect(w.restores[R].filter((x) => x.options)).to.deep.equal([]);
-		expect(w.releases[R]).to.deep.equal([]);
-		expect(w.records(R)).to.deep.equal([]);
-		expect(
-			w
-				.claimsOf(R, parent, 1)
-				.filter(
-					(x) => (x as unknown as { raise?: unknown }).raise !== undefined
-				)
-		).to.deep.equal([]);
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			const w = c!;
+			const R = w.R;
+			expect(paymentsSwitch().enabled).to.equal(false);
+			w.rate[R] = 1;
+			const parent = w.exit(w.S);
+			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+			const h = await w.mine(parent);
+			const sent = w.spends(R, at);
+			expect(sent, 'the claim at h').to.have.length.at.least(1);
+			const claim = sent[sent.length - 1];
+			expect(claim.ins).to.have.length(1);
+			await stall(w, h + 8);
+			expect(pooled(w, R, claim)).to.equal(true);
+			expect(
+				w.spends(R, at).every((t) => t.getId() === claim.getId())
+			).to.equal(true);
+			expect(spendsOutputOf(w.published(R), claim)).to.equal(false);
+			expect(w.restores[R].filter((x) => x.options)).to.deep.equal([]);
+			expect(w.releases[R]).to.deep.equal([]);
+			expect(w.records(R)).to.deep.equal([]);
+			expect(
+				w
+					.claimsOf(R, parent, 1)
+					.filter(
+						(x) => (x as unknown as { raise?: unknown }).raise !== undefined
+					)
+			).to.deep.equal([]);
+		});
 	});
 
 	it('G2 (guard). switch on, R at 1 sat/vB: the one-input payout stalled 8 blocks: no child, no child record, no pledge of a transaction spending its outputs', async () => {

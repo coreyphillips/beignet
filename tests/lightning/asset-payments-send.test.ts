@@ -27,7 +27,8 @@ import {
 	hashOf,
 	preimageOf,
 	recordOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { nextIdOf, outboxOf } from './helpers/asset-payments-outbox';
 import { receivedHtlcOf } from './helpers/asset-payments-delivery';
@@ -131,51 +132,55 @@ describe('Routed asset payments: sends of one HTLC from a node (#2187 Step 4a, s
 	afterEach(() => s.release());
 
 	it('G1 guard (green at base; control: S1). with the switch off the profile id has no info and no alias, and a send in the overlay form throws ASSET_PAYMENT_CHANNEL_MISMATCH with nothing recorded; neither reads the asset journal', async () => {
-		const w = await profileNodeWorld(s, { generation: 5 });
-		const store = w.store(w.N);
-		let info: unknown = 'unset';
-		let answer = '';
-		const reads = journalReads(store, () => {
-			info = w.node.getAuxiliaryChannelInfo(w.p.channelId);
-			answer = attempt(() =>
-				w.node.sendPaymentToRoute(
-					{
-						hops: [
-							{
-								pubkey: Buffer.from(w.p.nodeIds[w.P], 'hex'),
-								shortChannelId: Buffer.alloc(8, 1),
-								amountToForwardMsat: 5_000n,
-								outgoingCltvValue: 144
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// builds its world with the switch off itself, as at the base.
+		await withPaymentsSwitchOff(async () => {
+			const w = await profileNodeWorld(s, { generation: 5 });
+			const store = w.store(w.N);
+			let info: unknown = 'unset';
+			let answer = '';
+			const reads = journalReads(store, () => {
+				info = w.node.getAuxiliaryChannelInfo(w.p.channelId);
+				answer = attempt(() =>
+					w.node.sendPaymentToRoute(
+						{
+							hops: [
+								{
+									pubkey: Buffer.from(w.p.nodeIds[w.P], 'hex'),
+									shortChannelId: Buffer.alloc(8, 1),
+									amountToForwardMsat: 5_000n,
+									outgoingCltvValue: 144
+								}
+							]
+						},
+						hashOf(1),
+						144,
+						Buffer.alloc(32, 2),
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						{
+							assetPayment: {
+								channelId: w.p.channelId,
+								wireAmountMsat: 1_000_000n,
+								customRecords: new Map([[65536n, Buffer.alloc(8, 1)]])
 							}
-						]
-					},
-					hashOf(1),
-					144,
-					Buffer.alloc(32, 2),
-					undefined,
-					undefined,
-					undefined,
-					undefined,
-					{
-						assetPayment: {
-							channelId: w.p.channelId,
-							wireAmountMsat: 1_000_000n,
-							customRecords: new Map([[65536n, Buffer.alloc(8, 1)]])
 						}
-					}
-				)
-			);
+					)
+				);
+			});
+			expect(info).to.equal(undefined);
+			expect(answer).to.equal(MISMATCH);
+			expect(reads).to.equal(0);
+			expect(payment(w, 1)).to.equal(undefined);
+			expect(paymentText(w, 1)).to.equal('undefined mapped=[]');
+			const row = w.node
+				.listChannels()
+				.find((c) => c.channelId.equals(w.p.channelId))!;
+			expect(row.shortChannelId).to.equal(undefined);
+			w.close();
 		});
-		expect(info).to.equal(undefined);
-		expect(answer).to.equal(MISMATCH);
-		expect(reads).to.equal(0);
-		expect(payment(w, 1)).to.equal(undefined);
-		expect(paymentText(w, 1)).to.equal('undefined mapped=[]');
-		const row = w.node
-			.listChannels()
-			.find((c) => c.channelId.equals(w.p.channelId))!;
-		expect(row.shortChannelId).to.equal(undefined);
-		w.close();
 	});
 
 	it('V4 (5) and V5. the node reports the profile in its info and its listing row carries the local alias', async () => {

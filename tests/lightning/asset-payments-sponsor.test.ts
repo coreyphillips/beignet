@@ -27,7 +27,8 @@ import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { claimBytes } from './helpers/channel-type-record';
@@ -57,40 +58,44 @@ describe('Routed asset payments: a wallet coin pays the claim of an HTLC output 
 			c.refuseFulfils(c.R);
 			await pay(c, 0);
 		});
-		const w = c!;
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const parent = w.exit(w.S);
-		const at = outputOfValue(parent, carrierSat(0));
-		const on = (rate: number): unknown[] =>
-			claimBytes(
-				w.claimsOf(w.R, parent, rate).filter((x) => x.outputIndex === at)
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			const w = c!;
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const parent = w.exit(w.S);
+			const at = outputOfValue(parent, carrierSat(0));
+			const on = (rate: number): unknown[] =>
+				claimBytes(
+					w.claimsOf(w.R, parent, rate).filter((x) => x.outputIndex === at)
+				);
+			expect(on(10)).to.deep.equal([]);
+			expect(on(1)).to.deep.equal([
+				{
+					outputIndex: at,
+					relativeDelay: 1,
+					absoluteHeight: 0,
+					tx: null,
+					confirmedOnly: true,
+					assetBalanceOutput: false,
+					sponsor: false,
+					paymentHash: null,
+					htlcId: null,
+					recover: true,
+					matchesAssetPayout: false,
+					confirmAssetPayout: true,
+					child: false
+				}
+			]);
+			const coin = w.wallet[w.R].coins()[0];
+			const h = await w.mine(parent);
+			await w.advanceTo(h + 3);
+			expect(w.selects[w.R]).to.deep.equal([]);
+			expect(w.spends(w.R, outpointOf(parent, at))).to.deep.equal([]);
+			expect(w.wallet[w.R].coins().map((x) => x.tx_hash)).to.include(
+				coin.tx_hash
 			);
-		expect(on(10)).to.deep.equal([]);
-		expect(on(1)).to.deep.equal([
-			{
-				outputIndex: at,
-				relativeDelay: 1,
-				absoluteHeight: 0,
-				tx: null,
-				confirmedOnly: true,
-				assetBalanceOutput: false,
-				sponsor: false,
-				paymentHash: null,
-				htlcId: null,
-				recover: true,
-				matchesAssetPayout: false,
-				confirmAssetPayout: true,
-				child: false
-			}
-		]);
-		const coin = w.wallet[w.R].coins()[0];
-		const h = await w.mine(parent);
-		await w.advanceTo(h + 3);
-		expect(w.selects[w.R]).to.deep.equal([]);
-		expect(w.spends(w.R, outpointOf(parent, at))).to.deep.equal([]);
-		expect(w.wallet[w.R].coins().map((x) => x.tx_hash)).to.include(
-			coin.tx_hash
-		);
+		});
 	});
 
 	it("G2 (guard). switch on, R's watcher at 1 sat/vB: the host's context has one input and one output and no fee inputs; the wallet never asked; the payout taken", async () => {

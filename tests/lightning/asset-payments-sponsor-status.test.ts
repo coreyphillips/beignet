@@ -25,7 +25,10 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
-import { withPaymentsSwitch } from './helpers/asset-payments-round';
+import {
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
+} from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { pay } from './helpers/asset-payments-sponsor';
 import { selectDirect } from './helpers/asset-payments-raise';
@@ -63,29 +66,35 @@ describe('Routed asset payments: the sponsor rule behind the switch, and the led
 			c.refuseFulfils(c.R);
 			await pay(c, 0);
 		});
-		const w = c!;
-		const R = w.R;
-		const before = w.answers[R].length;
-		const parent = w.exit(w.S);
-		const h = await w.mine(parent);
-		await w.advanceTo(h + 1);
-		await w.advanceTo(h + 2);
-		const p = (w.node(R) as Any).fundingProvider;
-		if (typeof p.keepSponsorCoins === 'function') {
-			await prune(w, R);
-			expect(w.answers[R].length, 'read after the switch').to.be.above(before);
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			const w = c!;
+			const R = w.R;
+			const before = w.answers[R].length;
+			const parent = w.exit(w.S);
+			const h = await w.mine(parent);
+			await w.advanceTo(h + 1);
+			await w.advanceTo(h + 2);
+			const p = (w.node(R) as Any).fundingProvider;
+			if (typeof p.keepSponsorCoins === 'function') {
+				await prune(w, R);
+				expect(w.answers[R].length, 'read after the switch').to.be.above(
+					before
+				);
+				expect(
+					w.answers[R].slice(before).every((a) => a === undefined),
+					'the rule answers undefined'
+				).to.equal(true);
+				expect(p.sponsorKept.size).to.equal(0);
+				expect((w.node(R) as Any).getFinalSponsorStatus().needed).to.equal(0);
+			}
+			expect(w.wallet[R].wallet.listFrozenUtxos!()).to.deep.equal([]);
+			const coin = w.wallet[R].coins().find((x) => x.value === 50_000)!;
 			expect(
-				w.answers[R].slice(before).every((a) => a === undefined),
-				'the rule answers undefined'
-			).to.equal(true);
-			expect(p.sponsorKept.size).to.equal(0);
-			expect((w.node(R) as Any).getFinalSponsorStatus().needed).to.equal(0);
-		}
-		expect(w.wallet[R].wallet.listFrozenUtxos!()).to.deep.equal([]);
-		const coin = w.wallet[R].coins().find((x) => x.value === 50_000)!;
-		expect(
-			await selectDirect(w, R, 30_000n, 2_500, { confirmedOnly: true })
-		).to.deep.equal([coin.tx_hash + ':' + coin.tx_pos]);
+				await selectDirect(w, R, 30_000n, 2_500, { confirmedOnly: true })
+			).to.deep.equal([coin.tx_hash + ':' + coin.tx_pos]);
+		});
 	});
 
 	it('G2 (guard). switch on, no channel of the profile, four coins and a decided HTLC: needed 0, the rule empty, nothing frozen, a max selection takes all four', async () => {
