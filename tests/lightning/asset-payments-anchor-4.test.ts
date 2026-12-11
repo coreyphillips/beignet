@@ -4,9 +4,13 @@
  * (helpers/asset-payments-anchor.ts) and 6c2's settle and forward worlds.
  * Carriers are 1,000 sat; the rate is 10 sat/vB.
  *
- * - G2 (v1.1 NIT-4): the switch on, CM's CPFP of a taproot (overlay)
- *   commitment, as FS-4 drives it: one child, CM's; a spy on CA's
- *   `assetAnchorClaim` reads no call. Red at base only for want of CA.
+ * - G2 (v1.1 NIT-4, the diff review's NOTE-1; guard, green at base;
+ *   control FS-4): the switch on, CM's CPFP of a taproot (overlay)
+ *   commitment, as FS-4 drives it: one child, CM's. The node-level half
+ *   holds by structure, not by this case: the watcher builds final claims
+ *   only for a final watch (`claimFinalOutputs`), and CM's
+ *   `handleFundingSpent` returns before any monitor for an asset opening,
+ *   so CA is unreachable for a plain or overlay channel.
  * - G3 (guard, green at base; control N1): the switch on, S's own
  *   commitment in S's mempool whose only HTLC is S's own payment: two
  *   blocks, nothing spends S's anchor, `needed` 0, nothing held.
@@ -59,7 +63,6 @@ import {
 } from './helpers/asset-payments-forward-across';
 import {
 	anchorKids,
-	anchorModule,
 	anchorOf,
 	anchorSpends,
 	block,
@@ -137,90 +140,78 @@ describe("Routed asset payments: the anchor child's guards, count and refusals (
 		s.release();
 	});
 
-	it("G2 (v1.1 NIT-4). the switch on: CM's CPFP of a taproot commitment as at the base, one child; CA's claim never built", async () => {
-		const mod = anchorModule();
-		const was = mod.assetAnchorClaim;
-		let calls = 0;
-		mod.assetAnchorClaim = (...a: Any[]): unknown => {
-			calls++;
-			return was(...a);
-		};
-		try {
-			await withPaymentsSwitch(async () => {
-				const delayedSecret = sha('6c4-g2-delayed');
-				const p = (t: string): Buffer => getPublicKey(sha('6c4-g2-' + t));
-				const basepoints = {
-					fundingPubkey: p('funding'),
-					revocationBasepoint: p('revocation'),
-					paymentBasepoint: p('payment'),
-					delayedPaymentBasepoint: getPublicKey(delayedSecret),
-					htlcBasepoint: p('htlc'),
-					firstPerCommitmentPoint: p('first')
-				};
-				const seed = sha('6c4-g2-seed');
-				const cm = new ChannelManager({
-					localBasepoints: basepoints,
-					localPerCommitmentSeed: seed,
-					localFundingPrivkey: sha('6c4-g2-node-funding'),
-					delayedPaymentBasepointSecret: delayedSecret,
-					persistence: COMMIT_ALL
-				} as Any);
-				cm.on('error', () => undefined);
-				const changeScript = bitcoin.payments.p2wpkh({
-					pubkey: getPublicKey(sha('6c4-g2-change')),
-					network: bitcoin.networks.regtest
-				}).output!;
-				cm.setFundingProvider({
-					selectFeeBumpInputs: async () => ({
-						inputs: [walletInput(200_000, '6c4-g2-wallet')],
-						changeScript
-					})
-				} as Any);
-				const state = createOpenerState({
-					temporaryChannelId: sha('6c4-g2-temp'),
-					fundingSatoshis: 1_000_000n,
-					pushMsat: 0n,
-					localConfig: DEFAULT_CHANNEL_CONFIG,
-					localBasepoints: basepoints,
-					localPerCommitmentSeed: seed
-				});
-				state.state = ChannelState.NORMAL;
-				state.channelId = sha('6c4-g2-channel');
-				const flags = FeatureFlags.empty();
-				flags.setCompulsory(Feature.OPTION_TAPROOT);
-				state.channelType = flags.toBuffer();
-				cm.restoreChannel(new Channel(state), 'ab'.repeat(33));
-				const point = perCommitmentPointFromSecret(
-					generateFromSeed(seed, 0xffffffffffffn - state.localCommitmentNumber)
-				);
-				const anchor = buildTaprootAnchorOutput(
-					derivePublicKey(basepoints.delayedPaymentBasepoint, point)
-				);
-				const commitment = new bitcoin.Transaction();
-				commitment.version = 2;
-				commitment.addInput(sha('6c4-g2-funding'), 0);
-				commitment.addOutput(changeScript, 900_000);
-				commitment.addOutput(anchor.output, 330);
-				const broadcasts: Buffer[] = [];
-				cm.on('broadcast:tx', (tx: Buffer) => broadcasts.push(tx));
-				(cm as Any)._maybeCpfpAnchorCommitment(
-					state.channelId,
-					state,
-					[{ type: ChannelActionType.BROADCAST_TX, tx: commitment.toBuffer() }],
-					20
-				);
-				await new Promise((r) => setTimeout(r, 30));
-				expect(broadcasts, "one child, CM's").to.have.length(1);
-				const child = bitcoin.Transaction.fromBuffer(broadcasts[0]);
-				expect(
-					Buffer.from(child.ins[0].hash).reverse().toString('hex')
-				).to.equal(commitment.getId());
-				expect(child.ins[0].index).to.equal(1);
+	it("G2 (v1.1 NIT-4, the diff review's NOTE-1). the switch on: CM's CPFP of a taproot commitment as at the base, one child, CM's", async () => {
+		await withPaymentsSwitch(async () => {
+			const delayedSecret = sha('6c4-g2-delayed');
+			const p = (t: string): Buffer => getPublicKey(sha('6c4-g2-' + t));
+			const basepoints = {
+				fundingPubkey: p('funding'),
+				revocationBasepoint: p('revocation'),
+				paymentBasepoint: p('payment'),
+				delayedPaymentBasepoint: getPublicKey(delayedSecret),
+				htlcBasepoint: p('htlc'),
+				firstPerCommitmentPoint: p('first')
+			};
+			const seed = sha('6c4-g2-seed');
+			const cm = new ChannelManager({
+				localBasepoints: basepoints,
+				localPerCommitmentSeed: seed,
+				localFundingPrivkey: sha('6c4-g2-node-funding'),
+				delayedPaymentBasepointSecret: delayedSecret,
+				persistence: COMMIT_ALL
+			} as Any);
+			cm.on('error', () => undefined);
+			const changeScript = bitcoin.payments.p2wpkh({
+				pubkey: getPublicKey(sha('6c4-g2-change')),
+				network: bitcoin.networks.regtest
+			}).output!;
+			cm.setFundingProvider({
+				selectFeeBumpInputs: async () => ({
+					inputs: [walletInput(200_000, '6c4-g2-wallet')],
+					changeScript
+				})
+			} as Any);
+			const state = createOpenerState({
+				temporaryChannelId: sha('6c4-g2-temp'),
+				fundingSatoshis: 1_000_000n,
+				pushMsat: 0n,
+				localConfig: DEFAULT_CHANNEL_CONFIG,
+				localBasepoints: basepoints,
+				localPerCommitmentSeed: seed
 			});
-		} finally {
-			mod.assetAnchorClaim = was;
-		}
-		expect(calls, "CA's claim never built").to.equal(0);
+			state.state = ChannelState.NORMAL;
+			state.channelId = sha('6c4-g2-channel');
+			const flags = FeatureFlags.empty();
+			flags.setCompulsory(Feature.OPTION_TAPROOT);
+			state.channelType = flags.toBuffer();
+			cm.restoreChannel(new Channel(state), 'ab'.repeat(33));
+			const point = perCommitmentPointFromSecret(
+				generateFromSeed(seed, 0xffffffffffffn - state.localCommitmentNumber)
+			);
+			const anchor = buildTaprootAnchorOutput(
+				derivePublicKey(basepoints.delayedPaymentBasepoint, point)
+			);
+			const commitment = new bitcoin.Transaction();
+			commitment.version = 2;
+			commitment.addInput(sha('6c4-g2-funding'), 0);
+			commitment.addOutput(changeScript, 900_000);
+			commitment.addOutput(anchor.output, 330);
+			const broadcasts: Buffer[] = [];
+			cm.on('broadcast:tx', (tx: Buffer) => broadcasts.push(tx));
+			(cm as Any)._maybeCpfpAnchorCommitment(
+				state.channelId,
+				state,
+				[{ type: ChannelActionType.BROADCAST_TX, tx: commitment.toBuffer() }],
+				20
+			);
+			await new Promise((r) => setTimeout(r, 30));
+			expect(broadcasts, "one child, CM's").to.have.length(1);
+			const child = bitcoin.Transaction.fromBuffer(broadcasts[0]);
+			expect(Buffer.from(child.ins[0].hash).reverse().toString('hex')).to.equal(
+				commitment.getId()
+			);
+			expect(child.ins[0].index).to.equal(1);
+		});
 	});
 
 	it("G3 (guard, green at base; control N1). the switch on: S's own commitment whose only HTLC is S's own payment: nothing spends the anchor, needed 0, nothing held", async () => {

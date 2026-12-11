@@ -209,20 +209,6 @@ export const anchorSpends = (
 export const inputText = (input: { hash: Buffer; index: number }): string =>
 	Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index;
 
-/** CA's module (section 1.2), by its path: the base has none. */
-export function anchorModule(): { assetAnchorClaim: (...a: Any[]) => unknown } {
-	let found: Any;
-	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires
-		found = require('../../../src/lightning/chain/asset-anchor-child');
-	} catch {
-		found = undefined;
-	}
-	if (typeof found?.assetAnchorClaim !== 'function')
-		notImplemented('assetAnchorClaim');
-	return found;
-}
-
 /**
  * `drop` (helpers/asset-payments-sponsor.ts), and side i's chain forgets
  * the transaction's history too, as a server forgets an evicted one, so
