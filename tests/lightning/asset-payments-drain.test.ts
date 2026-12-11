@@ -46,8 +46,11 @@
  *   `move` recycles nothing and starts nothing. At the base no build has
  *   the read, so only its side effects are read there.
  *
- * Left to the mutation check: two channels with one peer recycled once a
- * read (no pair world holds two openings with one peer).
+ * - D1g (stub, diff review NOTE-7): two channels with one peer, on a node
+ *   made by `Object.create` with stubbed reads (no pair world holds two
+ *   openings with one peer): both channels' holds are read and listed
+ *   `['reconnect']`, `move` recycles the peer once, a second read recycles
+ *   nothing, and one channel's next height moving recycles it once more.
  *
  * Texts are literals (helpers/asset-payments-drain.ts). Mutants are listed
  * in the worker's mutants log (the worker's mutants-<head>.log names each).
@@ -77,7 +80,10 @@ import {
 	resumedAtOf,
 	updatesOf
 } from './helpers/asset-payments-drain';
-import type { LightningNode } from '../../src/lightning/node/lightning-node';
+import {
+	LightningNode as LightningNodeClass,
+	type LightningNode
+} from '../../src/lightning/node/lightning-node';
 
 type Changes = readonly { kind: string; feeratePerKw?: number }[];
 
@@ -272,6 +278,69 @@ describe("Routed asset payments: the drained stop's read (#2187 Step 6d, section
 			expect(both(w, true)).to.deep.equal([['reconnect'], ['reconnect']]);
 			expect(recycles(), 'a round later').to.deep.equal([2, 2]);
 		});
+	});
+
+	it("D1g (stub, diff review NOTE-7). two channels with one peer: both read and listed ['reconnect'], move recycles the peer once; a second read nothing; one channel's next height moved, once more", () => {
+		const [a, b] = [Buffer.alloc(32, 0xa1), Buffer.alloc(32, 0xb2)];
+		const heights = new Map<string, bigint>([
+			[a.toString('hex'), 3n],
+			[b.toString('hex'), 7n]
+		]);
+		const reads: string[] = [];
+		const recycles: string[] = [];
+		const node = Object.create(LightningNodeClass.prototype) as Record<
+			string,
+			unknown
+		>;
+		Object.assign(node, {
+			drainRecycled: new Map(),
+			profilePaymentsOn: (): boolean => true,
+			profileCandidates: (): Buffer[] => [a, b],
+			profileChannel: (): boolean => true,
+			getAuxiliaryChannelInfo: (): Record<string, unknown> => ({ htlcs: [] }),
+			channelManager: {
+				finalChannelClosing: (): boolean => false,
+				assetPaymentsDrainRead: (
+					id: Buffer
+				): { nextHeight: bigint; committed: boolean; behind: number } => {
+					reads.push(id.toString('hex'));
+					return {
+						nextHeight: heights.get(id.toString('hex'))!,
+						committed: true,
+						behind: 0
+					};
+				},
+				getPeerForChannel: (): string => 'the-peer',
+				peerManager: {
+					getPeer: (): object => ({}),
+					recyclePeer: (peer: string): void => {
+						recycles.push(peer);
+					}
+				}
+			}
+		});
+		const read = (): string[][] =>
+			(node as unknown as LightningNode)
+				.assetPaymentsDrain(true)
+				.map((e): string[] => [e.channelId.toString('hex'), ...e.holds]);
+		const listed = [
+			[a.toString('hex'), 'reconnect'],
+			[b.toString('hex'), 'reconnect']
+		];
+		expect(read(), 'both listed').to.deep.equal(listed);
+		expect(reads, 'both read').to.deep.equal([
+			a.toString('hex'),
+			b.toString('hex')
+		]);
+		expect(recycles, 'the peer once').to.deep.equal(['the-peer']);
+		expect(read()).to.deep.equal(listed);
+		expect(recycles, 'nothing more').to.have.length(1);
+		heights.set(b.toString('hex'), 8n);
+		expect(read()).to.deep.equal(listed);
+		expect(recycles, "b's next height moved").to.deep.equal([
+			'the-peer',
+			'the-peer'
+		]);
 	});
 
 	it("D1c (6, pin, v1.1 MUST-1; the worker's mutants log names its mutant). a resume task that throws before its replay leaves the reconnect held; the next resume clears it", async () => {

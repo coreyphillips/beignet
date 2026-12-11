@@ -2874,7 +2874,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * their decisions themselves, and no exit is left to request. Nothing
 	 * is read from the store. The node reads it by name.
 	 */
-	// @ts-ignore read only by the node, by name, so this file sees no read
+	// @ts-expect-error read only by the node, by name, so this file sees no read
 	private finalChannelClosed(idHex: string, tip: number): boolean {
 		const height = this.finalObservedClose.get(idHex)?.height;
 		return (
@@ -3156,7 +3156,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * Throws what the store throws. The node reads it by name (v1.1
 	 * NIT-1).
 	 */
-	// @ts-ignore read only by the node, by name, so this file sees no read
+	// @ts-expect-error read only by the node, by name, so this file sees no read
 	private assetPaymentsDrainRead(
 		channelId: Buffer,
 		move: boolean
