@@ -19,6 +19,7 @@ import {
 	assetAnchorCoins,
 	assetAnchorEndedKey,
 	assetHtlcChildFee,
+	assetHtlcHasDeadline,
 	assetHtlcRaiseDue,
 	assetHtlcRaiseTarget,
 	type IProfileClaims
@@ -85,11 +86,13 @@ export function assetAnchorClaim(o: {
 	const funding = parent.ins[0];
 	const fundingAt = idOf(funding) + ':' + funding.index;
 	const counted = o.claims.filter((c): boolean => 'need' in c);
-	// 1.2: the claims that count a coin; a read that throws counts.
+	// 1.2: the claims that count a coin; a read that throws counts. #2187
+	// Step 6d (3.2): so does a claim with a deadline whose carrier pays its
+	// own fee, since its commitment must still confirm before the expiry.
 	const needing = (): IFinalOutputClaim[] =>
 		counted.filter((c): boolean => {
 			try {
-				return (c.need ?? 0) > 0;
+				return (c.need ?? 0) > 0 || assetHtlcHasDeadline(c);
 			} catch {
 				return true;
 			}

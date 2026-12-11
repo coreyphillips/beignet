@@ -331,6 +331,23 @@ export function assetAnchorCoins(htlcs: number, rate: number): number {
  * claim lose nothing to time, and a carrier that pays its own fee takes
  * none.
  */
+/**
+ * #2187 Step 6d (3.2): the claims of the private splice profile with a
+ * deadline (a coin would be counted if their carrier did not pay), marked
+ * at their build.
+ */
+const deadlineClaims = new WeakSet<IFinalOutputClaim>();
+
+/**
+ * Whether a claim of the private splice profile has a deadline, whatever
+ * its carrier pays (#2187 Step 6d, 3.2): the anchor child reads it, so a
+ * commitment whose deadline claims pay their own fee is still brought to
+ * the deadline rate. Internal.
+ */
+export function assetHtlcHasDeadline(claim: IFinalOutputClaim): boolean {
+	return deadlineClaims.has(claim);
+}
+
 export function assetSponsorNeed(o: {
 	kind: string;
 	kept: boolean;
@@ -1045,6 +1062,35 @@ export function assetHtlcClaims(
 						});
 					}
 				});
+				// #2187 Step 6d (3.2 with v1.1 NIT-11): a claim with a deadline,
+				// whatever its carrier pays, so its commitment's anchor child is
+				// built; `forwarded` is read once more here for a timeout claim,
+				// at each build, and a read that throws reads forwarded.
+				if (
+					template &&
+					provider?.assetSpliceRecoveryVersion === 1 &&
+					provider.recoverHtlc
+				) {
+					let forwarded = false;
+					if (
+						purpose === 'htlc_timeout' ||
+						purpose === 'htlc_second_level_timeout'
+					)
+						try {
+							forwarded = !!payments.forwarded?.(htlc.id);
+						} catch {
+							forwarded = true;
+						}
+					if (
+						assetSponsorNeed({
+							kind: purpose,
+							kept: false,
+							forwarded,
+							carrierPays: false
+						}) > 0
+					)
+						deadlineClaims.add(wrapped);
+				}
 				// v1.1 NIT-3: the first record wins; the release lands at once.
 				wrapped.ended = (spend): void => {
 					try {
