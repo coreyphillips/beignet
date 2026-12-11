@@ -19,7 +19,8 @@ import {
 	carrierOf,
 	chainOf,
 	profileChainWorld,
-	type IProfileChainWorld
+	type IProfileChainWorld,
+	type IProfileChainWorldOptions
 } from './asset-payments-chain';
 import { internals, payInvoice } from './asset-payments-node';
 import { PAIR_HEIGHT } from './conversion-managers';
@@ -188,6 +189,8 @@ export interface ISponsorWorldOptions {
 	noOutcomes?: 'S' | 'R';
 	/** Called with each provider side i's node is given, before the node holds it (#2187 Step 6b2). */
 	wrap?: (provider: Any, i: 0 | 1) => void;
+	/** #2187 Step 7, opt-in: profileNodePair's, passed through (the restore). */
+	afterTypePair?: IProfileChainWorldOptions['afterTypePair'];
 }
 
 export interface ISponsorWorld extends IProfileChainWorld {
@@ -327,6 +330,7 @@ export async function sponsorWorld(
 		tell(() => i);
 	const c = await profileChainWorld(s, {
 		generation: o.generation,
+		afterTypePair: o.afterTypePair,
 		// The opener (S) takes `auxiliary`, the acceptor (R) the receiver's.
 		auxiliary: {
 			onHtlcResolved: (x: Record<string, unknown>): void => {

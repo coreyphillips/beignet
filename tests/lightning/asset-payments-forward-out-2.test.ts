@@ -16,8 +16,8 @@
  *   expiry, and the next forward at the same id once the ack is written.
  * - O9 (6): C's init loses 465 with the forward in flight; C's fulfil, in
  *   a version 1 round, settles F.
- * - M1: P3 (overlay in, profile out, by internals), P4 named (before the
- *   ask) and by a quote (after the terms), with a stand-in overlay channel.
+ * - M1: P4 named (before the ask) and by a quote (after the terms), with a
+ *   stand-in overlay channel (its P3 case moved to #2187 Step 7's X3).
  * - E1: the gate sees the outgoing leg as an asset leg with its carrier; a
  *   refusal places nothing.
  *
@@ -27,11 +27,7 @@
 import { expect } from 'chai';
 import { createHash } from 'crypto';
 import { scratch } from './helpers/channel-type-pairs';
-import {
-	ASSET,
-	hashOf,
-	withPaymentsSwitch
-} from './helpers/asset-payments-round';
+import { hashOf, withPaymentsSwitch } from './helpers/asset-payments-round';
 import { closesOf, requestExit } from './helpers/asset-payments-outbox';
 import { internals, payInvoice } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
@@ -49,8 +45,6 @@ import { FeatureFlags } from '../../src/lightning/features/flags';
 import { assetSpliceUpdateHead } from '../../src/lightning/storage/asset-update-history';
 import { rememberedOf } from './helpers/asset-payments-round';
 
-const P3 =
-	'a forward between an asset channel of the overlay and a channel of the private splice profile is not taken';
 const P4 =
 	'a forward from a plain final channel goes on only over a channel of the private splice profile';
 const PARAMETERS = 'Asset HTLC parameters cannot be admitted';
@@ -426,75 +420,18 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 		});
 	});
 
-	it('M1. with a stand-in overlay channel: a quote naming the profile for an overlay incoming leg is refused P3 after the terms; the lane naming the overlay channel is refused P4 before the ask, and a quote naming it P4 after the terms; nothing placed, the host told only after terms', async () => {
+	it('M1. with a stand-in overlay channel: the lane naming the overlay channel is refused P4 before the ask, and a quote naming it P4 after the terms; nothing placed, the host told only after terms (its P3 case moved to #2187 Step 7, X3)', async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5 });
 			const overlay = standInOverlay(w);
-			const m = w.B.manager as unknown as Record<string, unknown>;
-			const kept = [
-				'recordForwardAsk',
-				'recordForwardTaken',
-				'recordForwardNeverOffered'
-			].map((name): [string, unknown] => [name, m[name]]);
-			const told: string[] = [];
-			m.recordForwardAsk = (): boolean => true;
-			m.recordForwardTaken = (): boolean => true;
-			m.recordForwardNeverOffered = (...a: unknown[]): void => {
-				told.push(a[3] ? hex8(a[3] as Buffer) : '-');
-			};
-			w.answer.terms = (): unknown => ({
-				outgoingChannel: {
-					channelId: Buffer.from(w.p.channelId),
-					peerPubkey: w.p.nodeIds[w.C.side]
-				},
-				incomingValueMsat: 10_000n,
-				outgoingHtlc: {
-					customRecords: new Map(),
-					wireAmountMsat: 1_000_000n,
-					allocations: [{ assetId: ASSET, units: 7n }]
-				}
-			});
-			const failed: number[] = [];
 			const appended = outboxCount(w);
 			let n0 = w.logs.length;
-			nodeB(w).forwardAssetIntoAsset({
-				inChannelId: overlay.id,
-				inHtlcId: 0n,
-				paymentHash: hashOf(1),
-				incomingAmountMsat: 1_000_000n,
-				incomingCltvExpiry: w.tip() + 184,
-				incoming: {
-					auxiliaryAmount: 5n,
-					customRecords: new Map([[65543n, Buffer.from('aa', 'hex')]])
-				},
-				forwardAmountMsat: 5_000n,
-				forwardCltv: w.tip() + 144,
-				shortChannelId: QUOTE,
-				nextPacket: {
-					version: 0,
-					ephemeralKey: Buffer.alloc(33, 2),
-					routingInfo: Buffer.alloc(1300),
-					hmac: Buffer.alloc(32)
-				},
-				failIncoming: (code: number): boolean => {
-					failed.push(code);
-					return true;
-				},
-				onMarked: (): void => undefined,
-				onAsk: (): void => undefined
-			});
-			expect(declinedSince(w, n0)).to.deep.equal([P3]);
-			expect(failed).to.deep.equal([TCF]);
-			expect(told).to.deep.equal([hex8(w.p.channelId)]);
-			expect(w.asks.length).to.equal(1);
-			for (const [name, f] of kept) m[name] = f;
 			// The lane naming the overlay channel: P4 before the ask.
-			n0 = w.logs.length;
 			w.lane.add({ scid: overlay.alias, hash: hashOf(2) });
 			await w.settle();
 			expect(declinedSince(w, n0)).to.deep.equal([P4]);
 			expect(w.lane.failed).to.deep.equal([`0 origin 0 code ${TCF}`]);
-			expect(w.asks.length).to.equal(1);
+			expect(w.asks.length).to.equal(0);
 			expect(w.ends).to.deep.equal([]);
 			expect(w.rows()).to.deep.equal([]);
 			// A quote naming the overlay channel: P4 after the terms.
@@ -513,7 +450,7 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 			await w.settle();
 			expect(declinedSince(w, n0)).to.deep.equal([P4]);
 			expect(w.lane.failed[1]).to.equal(`1 origin 0 code ${TCF}`);
-			expect(w.asks.length).to.equal(2);
+			expect(w.asks.length).to.equal(1);
 			expect(endsText(w)).to.include(
 				`outgoing never-offered ${hex8(overlay.id)}`
 			);

@@ -16,11 +16,10 @@
  *   link, G's add with no forwardOf; D fulfils: the preimage, then the
  *   outbox's fulfil, then the link's delete with one history row; each
  *   leg's end once; the row retires; B's default fee.
- * - I2: the mixes: an onion naming an overlay channel (P3 before the ask),
- *   a quote naming it (P3 after the terms), naming the profile channel
- *   itself, naming a stand-in second channel of the profile (rewritten by
- *   #2187 Step 5b2, section 11: no longer P10, but P5 after the terms, as
- *   the stand-in has no channel info).
+ * - I2: a quote naming the profile channel itself, and one naming a
+ *   stand-in second channel of the profile (rewritten by #2187 Step 5b2,
+ *   section 11: no longer P10, but P5 after the terms, as the stand-in has
+ *   no channel info). Its overlay cases moved to #2187 Step 7's X2 and X4.
  * - I3: refusals before the mark: a delta of 39, G not usable, the
  *   profile's leg ends full, the rows unread.
  *
@@ -46,7 +45,6 @@ import {
 	feeOf,
 	orderOf,
 	profileForwardWorld,
-	standInOverlay,
 	type IProfileForwardWorld
 } from './helpers/asset-payments-forward';
 import { auxiliaryForwards } from '../../src/lightning/channel/auxiliary-switch';
@@ -54,8 +52,6 @@ import { ChannelState } from '../../src/lightning/channel/types';
 import { sha256 } from '../../src/lightning/crypto/provider';
 
 const NEVER_FORWARDED = 'an HTLC of an asset channel is never forwarded';
-const P3 =
-	'a forward between an asset channel of the overlay and a channel of the private splice profile is not taken';
 const P5 =
 	'the outgoing channel of the private splice profile takes no new HTLC now';
 const CAME_IN_ON = 'outgoingChannel is the asset channel the HTLC came in on';
@@ -390,47 +386,14 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 			});
 		});
 
-	it('I2 (rewritten by #2187 Step 5b2). the mixes: an onion naming an overlay channel, P3 before the ask; a quote naming it, P3 after the terms with the decision before the fail; a quote naming the profile channel itself; one naming a stand-in second channel of the profile, P5 after the terms; each 4103', async () => {
+	it('I2 (rewritten by #2187 Step 5b2; its overlay cases moved to #2187 Step 7, X2 and X4). a quote naming the profile channel itself; one naming a stand-in second channel of the profile, P5 after the terms; each 4103', async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
-			const overlay = standInOverlay(w);
 			const value = 5_000n + feeOf(5_000n);
-			// An onion naming the overlay channel: refused before the ask.
 			let n0 = w.logs.length;
-			const a = w.cAdd({ scid: overlay.alias, preimage: preimageOf(21) });
-			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([P3]);
-			expect(w.asks).to.deep.equal([]);
-			expect(cRowOf(w, a.id)).to.equal(undefined);
-			expect(w.cFailed).to.deep.equal([`${a.id} origin 0 code ${TCF}`]);
-			// A quote naming it: P3 after the terms, the decision before the fail.
-			const order = orderOf(w);
-			w.answer.terms = (): unknown => ({
-				outgoingChannel: {
-					channelId: Buffer.from(overlay.id),
-					peerPubkey: overlay.peer
-				},
-				incomingValueMsat: value,
-				outgoingHtlc: {
-					customRecords: new Map([[65543n, Buffer.from('aa', 'hex')]]),
-					wireAmountMsat: 1_000_000n
-				}
-			});
-			n0 = w.logs.length;
 			let told = w.ends.length;
-			const b = w.cAdd({ scid: QUOTE, preimage: preimageOf(22) });
-			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([P3]);
-			expect(w.asks.length).to.equal(1);
-			expect(endsText(w, told)).to.include(
-				`outgoing never-offered ${hex8(overlay.id)}`
-			);
-			const decided = order.indexOf('row +in.decision');
-			expect(decided).to.be.greaterThan(-1);
-			expect(order.indexOf(`outbox fail ${b.id}`)).to.be.greaterThan(decided);
 			// A quote naming the profile channel itself.
 			w.answer.terms = (r): unknown => w.terms(r);
-			n0 = w.logs.length;
 			const c = w.cAdd({ scid: QUOTE, preimage: preimageOf(23) });
 			await w.settle();
 			expect(reasonsSince(w, n0)).to.deep.equal([CAME_IN_ON]);
@@ -474,8 +437,6 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 				`outgoing never-offered ${hex8(second.id)}`
 			);
 			expect(w.cFailed).to.deep.equal([
-				`${a.id} origin 0 code ${TCF}`,
-				`${b.id} origin 0 code ${TCF}`,
 				`${c.id} origin 0 code ${TCF}`,
 				`${d.id} origin 0 code ${TCF}`
 			]);

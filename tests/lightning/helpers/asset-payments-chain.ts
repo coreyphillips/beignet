@@ -249,6 +249,8 @@ export interface IProfileChainWorldOptions {
 	receiverAuxiliary?: Record<string, unknown>;
 	/** #2187 Step 6b, opt-in: each build of side i, once the book is attached. */
 	afterAttach?: (node: LightningNode, i: 0 | 1) => void;
+	/** #2187 Step 7, opt-in: profileNodePair's, passed through (the restore). */
+	afterTypePair?: IProfileNodePairOptions['afterTypePair'];
 }
 export interface IProfileChainWorld {
 	w: IProfileNodePair;
@@ -349,6 +351,7 @@ export async function profileChainWorld(
 		auxiliary: o.auxiliary,
 		receiverAuxiliary: o.receiverAuxiliary,
 		onBuild: o.onBuild,
+		afterTypePair: o.afterTypePair,
 		beforeRestore: (node: LightningNode, i: 0 | 1): void => {
 			book.attach(node, String(i));
 			o.afterAttach?.(node, i);
