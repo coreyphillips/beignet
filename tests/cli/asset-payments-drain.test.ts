@@ -254,6 +254,20 @@ describe('Routed asset payments: the drained stop in the daemon (#2187 Step 6d, 
 			});
 		});
 
+		it("C1 (e) (pin, v1.1 SHOULD-1; the worker's mutants log names its mutant). timedOut is the last poll's answer: a read that clears after the first poll ends the wait clear", async () => {
+			let polls = 0;
+			stubDrain(gated(), (): IDrainEntry[] =>
+				polls++ === 0 ? [{ channelId: CHANNEL, holds: ['outbox'] }] : []
+			);
+			const result = await stopWith({ drain: true, drainTimeoutMs: 10_000 });
+			expect(result).to.deep.equal({
+				stopped: true,
+				drained: true,
+				timedOut: false,
+				held: []
+			});
+		});
+
 		it('C1 (d) (guard, green at base; control C1 (a)). without drain: neither held nor timedOut, and no read', async () => {
 			const read = stubDrain(gated(), (): IDrainEntry[] => [
 				{ channelId: CHANNEL, holds: ['htlcs'] }

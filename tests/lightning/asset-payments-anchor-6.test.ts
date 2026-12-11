@@ -48,7 +48,10 @@ import {
 	managerStore,
 	splicedChild
 } from './helpers/asset-payments-anchor-6d';
-import { endAnchorGroupsOf } from './helpers/asset-payments-drain';
+import {
+	countManagerEnds,
+	endAnchorGroupsOf
+} from './helpers/asset-payments-drain';
 
 /** Side i's ends of `funding` (`txid:index`), raw. */
 function endsOf(c: IHeldWorld, i: 0 | 1, funding: string): string[] {
@@ -142,14 +145,28 @@ describe('Routed asset payments: an anchor group ends on an asset splice of its 
 			evict(c, R, k0.getId());
 			evict(c, R, parent.getId());
 			const H = await c.mine(splice);
+			const calls = countManagerEnds(c.manager(R));
 			await block(c, H + 5);
 			expect(endsOf(c, R, funding), '5 deep').to.deep.equal([]);
 			await block(c, H + 6);
 			expect(endsOf(c, R, funding), '6 deep').to.deep.equal([splice.toHex()]);
+			const at6 = calls.get(funding) ?? 0;
+			expect(at6, "the scan's end at 6 deep").to.be.above(0);
 			await block(c, H + 7);
 			await turns();
 			for (const x of groupOf(k0))
 				expect(held(c, R).has(x), 'freed ' + x).to.equal(false);
+			// Pins (the worker's mutants log names each): the scan ends an
+			// outpoint once a process, and CA's end fetches nothing once the
+			// end is written.
+			await block(c, H + 8);
+			expect(calls.get(funding), 'no call after the end').to.equal(at6);
+			let again = 0;
+			await end(store, c.w.p.id, funding, async (): Promise<Buffer> => {
+				again++;
+				return splice.toBuffer();
+			});
+			expect(again, 'the end written: nothing fetched').to.equal(0);
 		});
 	});
 

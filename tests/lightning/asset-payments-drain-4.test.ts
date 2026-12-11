@@ -24,7 +24,10 @@
  * worker's mutants-<head>.log names each).
  */
 import { expect } from 'chai';
-import type { LightningNode } from '../../src/lightning/node/lightning-node';
+import {
+	LightningNode as LightningNodeClass,
+	type LightningNode
+} from '../../src/lightning/node/lightning-node';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	preimageOf,
@@ -144,6 +147,40 @@ describe('Routed asset payments: the drained stop on a closing channel and a for
 			expect(infoOf(c.node(R), id).undeliveredOutcomes).to.equal(undefined);
 			expect(readOf(c.node(R))).to.deep.equal({});
 		});
+	});
+
+	it("D7b (pin; the worker's mutants log names each mutant). a closing channel's chainClaims: held while its last good read counts a coin with nothing held, holds a coin with a count of 0, or has none, or while a settle took coins since; clear otherwise", () => {
+		const rule = (
+			LightningNodeClass.prototype as unknown as {
+				drainChainClaims(this: unknown, hex: string): boolean;
+			}
+		).drainChainClaims;
+		const hex = 'cd'.repeat(32);
+		const of = (
+			read: { count: number; held: string[] } | undefined,
+			taken = 0
+		): boolean =>
+			rule.call(
+				{
+					sponsorChannels: new Map(
+						read
+							? [
+									[
+										hex,
+										{ count: read.count, htlcs: 1, held: new Set(read.held) }
+									]
+							  ]
+							: []
+					),
+					sponsorTakenSince: new Map(taken ? [[hex, taken]] : [])
+				},
+				hex
+			);
+		expect(of({ count: 2, held: [] }), 'a coin counted').to.equal(true);
+		expect(of({ count: 0, held: ['ab:0'] }), 'a coin held').to.equal(true);
+		expect(of(undefined), 'no good read').to.equal(true);
+		expect(of({ count: 0, held: [] }, 2), 'coins taken since').to.equal(true);
+		expect(of({ count: 0, held: [] }), 'nothing').to.equal(false);
 	});
 
 	it("D8 (6). a forward in flight from ch1 to ch2: B holds ['htlcs', 'forwardsInFlight'] on both; once D fulfils and both commit, ['reconnect'] on both", async () => {

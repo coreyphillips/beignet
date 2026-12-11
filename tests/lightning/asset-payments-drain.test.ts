@@ -265,6 +265,52 @@ describe("Routed asset payments: the drained stop's read (#2187 Step 6d, section
 		});
 	});
 
+	it("D1c (6, pin, v1.1 MUST-1; the worker's mutants log names its mutant). a resume task that throws before its replay leaves the reconnect held; the next resume clears it", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await profileNodePair(s, { generation: 6 });
+			await paid(w, 'd1c');
+			expect(both(w), 'after a round').to.deep.equal([
+				['reconnect'],
+				['reconnect']
+			]);
+			const t = updatesOf(w.receiver.manager) as unknown as {
+				remembered: (...a: unknown[]) => unknown;
+			};
+			const remembered = t.remembered;
+			let throwing = true;
+			t.remembered = function (this: unknown, ...a: unknown[]): unknown {
+				if (throwing) throw new Error('test: no replay');
+				return remembered.apply(this, a);
+			};
+			w.cut();
+			await w.reconnect();
+			expect(both(w), "R's resume threw before its replay").to.deep.equal([
+				[],
+				['reconnect']
+			]);
+			throwing = false;
+			w.cut();
+			await w.reconnect();
+			expect(both(w), 'the next resume ran').to.deep.equal([[], []]);
+		});
+	});
+
+	it("D1d (5, pin, v1.1 MUST-1; the worker's mutants log names its mutant). a channel with no committed round holds no reconnect, though no resume ran in this process", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await profileNodePair(s, { generation: 5 });
+			expect(
+				w.receiver.store.assetSpliceUpdateHead(w.p.id).committed,
+				'no round'
+			).to.equal(undefined);
+			await w.restart(w.receiver.side, { connect: false });
+			expect(
+				resumedAtOf(w.receiver.manager, w.p.id),
+				'no resume in this process'
+			).to.equal(undefined);
+			expect(drainOf(w.receiver.node, true)).to.deep.equal([]);
+		});
+	});
+
 	it('D2 (6). a held hold-invoice HTLC holds htlcs on both sides; cancelled, and a second hold settled: clear of htlcs, then reconnect, then [] after a reconnect', async () => {
 		await withPaymentsSwitch(async () => {
 			w = await profileNodePair(s, { generation: 6 });
