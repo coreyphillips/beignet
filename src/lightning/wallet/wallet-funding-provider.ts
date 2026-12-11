@@ -1766,10 +1766,10 @@ export class WalletFundingProvider implements IFundingProvider {
 				target = computeTarget(selected.length);
 				candidates = [];
 			} else {
-				// #2187 Step 6c4 (v1.1 item 4): else the fewest smallest kept
-				// coins that pay together, since no kept coin of the size pays an
-				// anchor child alone: the first consecutive window, by value then
-				// outpoint, that pays. With none, as without the option.
+				// #2187 Step 6c4 (v1.1 item 4): else the fewest kept coins that
+				// pay together, the first such run in ascending order of value
+				// (then outpoint), since no kept coin of the size pays an anchor
+				// child alone. With none, as without the option.
 				const kept = candidates
 					.filter((u): boolean =>
 						this.sponsorKept.has(`${u.tx_hash}:${u.tx_pos}`)

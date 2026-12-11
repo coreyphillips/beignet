@@ -145,7 +145,8 @@ export interface IFeeBumpSelectionOpts {
 	/**
 	 * #2187 Step 6c3: the kept sponsor coins of the private splice profile
 	 * (Step 6c1). 'first' takes the smallest kept coin that pays alone, else
-	 * the fewest smallest kept coins that pay together (Step 6c4), else
+	 * the fewest kept coins that pay together, the first such run in
+	 * ascending order of value (Step 6c4), else
 	 * selects as without it; 'never' takes no kept coin. Without it a fee bump
 	 * takes the kept coins after the free ones.
 	 */
