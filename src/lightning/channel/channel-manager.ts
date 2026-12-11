@@ -521,6 +521,11 @@ const CONVERSION_PAYMENTS_TEXTS = {
 	/** T6. */
 	owed: 'Asset conversion requires no settle or fail owed upstream for a forward over the channel'
 } as const;
+/**
+ * #2187 Step 6d (2.3): a final channel whose observed close is this deep is
+ * closed, the depth every end of the private splice profile uses.
+ */
+const FINAL_CLOSED_DEPTH = 6;
 
 /** One channel's held batches, released strictly in order. */
 interface IBarrierQueue {
@@ -2842,6 +2847,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.finalObservedClose.has(idHex) ||
 			!!this.config.finalOpening?.storage.loadFinalDaemonOpening(idHex)
 				?.exitToBroadcast
+		);
+	}
+
+	/**
+	 * Whether a final channel's observed close is confirmed and 6 deep at
+	 * `tip` (#2187 Step 6d, 2.3): its commitment is fixed, the claims read
+	 * their decisions themselves, and no exit is left to request. Nothing
+	 * is read from the store. The node reads it by name.
+	 */
+	// @ts-ignore read only by the node, by name, so this file sees no read
+	private finalChannelClosed(idHex: string, tip: number): boolean {
+		const height = this.finalObservedClose.get(idHex)?.height;
+		return (
+			height !== undefined && height > 0 && tip - height >= FINAL_CLOSED_DEPTH
 		);
 	}
 

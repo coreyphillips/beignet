@@ -2079,6 +2079,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** The channels (and '' for the whole read) whose fault was reported (T3). */
 	private readonly sponsorFaults = new Set<string>();
 	/**
+	 * #2187 Step 6d (2.3 with v1.1 SHOULD-4): the closed channels the sponsor
+	 * walk passes over, once a good read on the watcher's count read 0 and
+	 * held nothing; a restart reads each once again.
+	 */
+	private readonly sponsorSettled = new Set<string>();
+	/** #2187 Step 6d (2.2): the profile's channels read at a height, for the two per-block scans. */
+	private profileBlockList?: { height: number; ids: Buffer[] };
+	/**
 	 * #2187 Step 6c2 (diff review MUST-1): the coins each channel's settles
 	 * and forwards took since its last good read.
 	 */
@@ -5269,6 +5277,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 	}
 
+	/**
+	 * profileCandidates for the two per-block scans, read once at a height
+	 * (#2187 Step 6d, 2.2 with v1.1 NIT-2: a block's or the restore's), less
+	 * the channels closed 6 deep at it (2.3): their commitment is fixed, the
+	 * claims read the decisions themselves, and no exit is left to request.
+	 * Throws what the store throws, and a throw is not kept.
+	 */
+	private profileCandidatesOfBlock(height: number): Buffer[] {
+		if (this.profileBlockList?.height === height)
+			return this.profileBlockList.ids;
+		const ids = this.profileCandidates().filter(
+			(id): boolean =>
+				!this.channelManager['finalChannelClosed'](id.toString('hex'), height)
+		);
+		this.profileBlockList = { height, ids };
+		return ids;
+	}
+
 	/** Whether a COMPLETED record of the hash lists this received HTLC. */
 	private settledByRecord(
 		channelId: Buffer,
@@ -5328,10 +5354,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * reestablish arm: a fulfil's admission needs no connection. Never
 	 * throws: each channel and each HTLC is contained.
 	 */
-	private fulfillSettledProfileHtlcs(): void {
+	private fulfillSettledProfileHtlcs(height?: number): void {
 		let ids: Buffer[];
 		try {
-			ids = this.profileCandidates();
+			// #2187 Step 6d (2.2 with v1.1 NIT-2): a block's list; the start's
+			// call reads the live one.
+			ids =
+				height === undefined
+					? this.profileCandidates()
+					: this.profileCandidatesOfBlock(height);
 		} catch {
 			return;
 		}
@@ -5614,7 +5645,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (height <= 0) return;
 		let ids: Buffer[];
 		try {
-			ids = this.profileCandidates();
+			// #2187 Step 6d (2.2): the list the block's first scan read.
+			ids = this.profileCandidatesOfBlock(height);
 		} catch {
 			return;
 		}
@@ -34610,6 +34642,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			for (const o of storage?.loadFinalDaemonOpenings() ?? []) {
 				const hex = o.candidate.channelId;
 				listed.add(hex);
+				// #2187 Step 6d (2.3 with v1.1 SHOULD-4): a settled closed
+				// channel adds nothing to either sum.
+				if (this.sponsorSettled.has(hex)) {
+					this.sponsorChannels.delete(hex);
+					this.sponsorTakenSince.delete(hex);
+					continue;
+				}
 				const id = Buffer.from(hex, 'hex');
 				let read = this.sponsorChannels.get(hex);
 				try {
@@ -34642,6 +34681,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					};
 					this.sponsorChannels.set(hex, read);
 					this.sponsorTakenSince.delete(hex);
+					// 2.3 with v1.1 SHOULD-4: closed 6 deep, and the watcher's
+					// count (never the ledger's, blind to penalties) reads 0
+					// with nothing held: passed over from the next walk.
+					if (
+						counted.chain &&
+						read.count === 0 &&
+						read.held.size === 0 &&
+						this.channelManager['finalChannelClosed'](
+							hex,
+							this.currentBlockHeight
+						)
+					)
+						this.sponsorSettled.add(hex);
 				} catch (err) {
 					fault(hex, id, err);
 					if (!read) short = true;
@@ -34689,16 +34741,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * both commitments' HTLCs and the pending adds of its ledger. #2187
 	 * Step 6c4 (5.2): on the ledger a count above 0 adds the anchor child's
 	 * coins for the HTLCs listed at `rate`, and `htlcs` names them (0 on
-	 * the chain, whose anchor claim counts the same coins).
+	 * the chain, whose anchor claim counts the same coins). `chain` says
+	 * the watcher counted (#2187 Step 6d, 2.3 with v1.1 SHOULD-4).
 	 */
 	private sponsorChannelCount(
 		storage: SqliteStorage,
 		id: Buffer,
 		hex: string,
 		rate: number
-	): { count: number; htlcs: number } {
+	): { count: number; htlcs: number; chain: boolean } {
 		const onChain = this.chainWatcher?.['finalSponsorNeed'](hex);
-		if (onChain !== undefined) return { count: onChain, htlcs: 0 };
+		if (onChain !== undefined) return { count: onChain, htlcs: 0, chain: true };
 		const box = assetUpdateOutbox(storage, hex);
 		const htlcs = [
 			...(box.head.committed?.htlcs ?? []).map(
@@ -34728,7 +34781,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		);
 		return {
 			count: count && count + assetAnchorCoins(htlcs.length, rate),
-			htlcs: htlcs.length
+			htlcs: htlcs.length,
+			chain: false
 		};
 	}
 
@@ -44700,7 +44754,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.writeOwedAssetSetDecisions();
 		// #2187 Step 4b, section 7 with v1.1 MUST-2: decided fulfils, then
 		// the channels still waiting for their first dispatch after a start.
-		this.fulfillSettledProfileHtlcs();
+		this.fulfillSettledProfileHtlcs(blockHeight);
 		for (const hex of [...this.profileAwaitingRestore])
 			this.dispatchRestoredProfileHtlcs(Buffer.from(hex, 'hex'));
 		this.endProfilePartsNeverSent();
