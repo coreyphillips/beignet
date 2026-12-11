@@ -1051,6 +1051,29 @@ export class AssetSpliceUpdateBatch {
 				nonce: this.nonce(i, this.height + 1n)
 			}))
 		});
+		// A reconnect renews this side's nonces for the next height
+		// (assetReconnectReservation), and the peer takes them from the
+		// channel_reestablish over this revocation's (checkOffer): a replay
+		// resends the revocation as first saved when only those nonces differ.
+		// Any other difference still conflicts in `save`.
+		const sent = this.stage('local-revoke');
+		if (sent) {
+			const m = decodeRevokeAndAckMessage(raw, { finalTaproot: true }),
+				kept =
+					decodeRevokeAndAckMessage(sent, { finalTaproot: true })
+						.nextLocalNonces ?? [];
+			if (
+				kept.length === m.nextLocalNonces!.length &&
+				encodeRevokeAndAckMessage({
+					...m,
+					nextLocalNonces: m.nextLocalNonces!.map((n, i): typeof n => ({
+						...n,
+						nonce: kept[i].nonce
+					}))
+				}).equals(sent)
+			)
+				return sent;
+		}
 		return this.save('local-revoke', raw);
 	}
 	receiveRevocation(raw: Buffer) {
