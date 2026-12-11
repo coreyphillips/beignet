@@ -23,7 +23,8 @@ import {
 	ASSET,
 	hashOf,
 	preimageOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { requestExit } from './helpers/asset-payments-outbox';
 import { deliveriesOf } from './helpers/asset-payments-delivery';
@@ -279,34 +280,41 @@ describe('Routed asset payments: pins of the Step 4b mutation check (#2187 Step 
 	});
 
 	it('P6. with the switch off, and with it on and a host without the version, a block calls neither assetPaymentsChannelInfo nor assetPaymentsReceiving', async () => {
-		const w = await profileNodeWorld(s, { generation: 5 });
-		const names = ['assetPaymentsChannelInfo', 'assetPaymentsReceiving'];
-		expect(await managerCalls(w.manager, names, () => w.block())).to.deep.equal(
-			{ assetPaymentsChannelInfo: 0, assetPaymentsReceiving: 0 }
-		);
-		await withPaymentsSwitch(async () => {
-			const host = w.p.dualFunding[w.N] as unknown as Record<string, unknown>;
-			const nodeHost = (
-				w.node as unknown as {
-					auxiliaryChannels: { dualFunding: Record<string, unknown> };
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// builds its world with the switch off itself, as at the base.
+		await withPaymentsSwitchOff(async () => {
+			const w = await profileNodeWorld(s, { generation: 5 });
+			const names = ['assetPaymentsChannelInfo', 'assetPaymentsReceiving'];
+			expect(
+				await managerCalls(w.manager, names, () => w.block())
+			).to.deep.equal({
+				assetPaymentsChannelInfo: 0,
+				assetPaymentsReceiving: 0
+			});
+			await withPaymentsSwitch(async () => {
+				const host = w.p.dualFunding[w.N] as unknown as Record<string, unknown>;
+				const nodeHost = (
+					w.node as unknown as {
+						auxiliaryChannels: { dualFunding: Record<string, unknown> };
+					}
+				).auxiliaryChannels.dualFunding;
+				const version = host.assetSplicePaymentsVersion;
+				delete host.assetSplicePaymentsVersion;
+				delete nodeHost.assetSplicePaymentsVersion;
+				try {
+					expect(
+						await managerCalls(w.manager, names, () => w.block())
+					).to.deep.equal({
+						assetPaymentsChannelInfo: 0,
+						assetPaymentsReceiving: 0
+					});
+				} finally {
+					host.assetSplicePaymentsVersion = version;
+					nodeHost.assetSplicePaymentsVersion = version;
 				}
-			).auxiliaryChannels.dualFunding;
-			const version = host.assetSplicePaymentsVersion;
-			delete host.assetSplicePaymentsVersion;
-			delete nodeHost.assetSplicePaymentsVersion;
-			try {
-				expect(
-					await managerCalls(w.manager, names, () => w.block())
-				).to.deep.equal({
-					assetPaymentsChannelInfo: 0,
-					assetPaymentsReceiving: 0
-				});
-			} finally {
-				host.assetSplicePaymentsVersion = version;
-				nodeHost.assetSplicePaymentsVersion = version;
-			}
+			});
+			w.close();
+			void ASSET;
 		});
-		w.close();
-		void ASSET;
 	});
 });

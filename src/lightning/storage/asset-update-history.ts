@@ -385,6 +385,41 @@ export function rememberedAssetUpdate(
 	};
 }
 
+/**
+ * This side's own record at a height when the peer refused it: the last
+ * `asset-update-peer` record there is this side's (`origin`) and an
+ * `asset-update-refused` of its attempt follows it (#2187 Step 6d, 1.2
+ * with v1.1 MUST-3). The drained stop's read; `droppedAt`, the outbox pump
+ * and the replacement of a dropped record read none of it.
+ */
+export function ownRefusedAt(
+	store: SqliteStorage,
+	id: string,
+	height: bigint
+): IAssetUpdatePeerRecord | undefined {
+	const at = String(height);
+	const records = store
+		.readAssetSpliceJournal<IAssetUpdatePeerRecord | AssetUpdateEndRecord>(id)
+		.records.filter(
+			(r): boolean =>
+				(r.kind === 'asset-update-peer' || r.kind === 'asset-update-refused') &&
+				r.height === at
+		);
+	let last = -1;
+	for (const [i, r] of records.entries())
+		if (r.kind === 'asset-update-peer') last = i;
+	const entry = records[last] as IAssetUpdatePeerRecord | undefined;
+	return entry?.origin &&
+		records
+			.slice(last + 1)
+			.some(
+				(r): boolean =>
+					r.kind === 'asset-update-refused' && r.attempt === entry.attempt
+			)
+		? entry
+		: undefined;
+}
+
 export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 	const opening = store.loadFinalOpening(id);
 	if (!opening || !store.canSpliceDualFundedAssets)

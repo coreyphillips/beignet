@@ -33,7 +33,8 @@ import {
 	onionOf,
 	readIntent,
 	recordOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { outboxOf, changeText } from './helpers/asset-payments-outbox';
 import {
@@ -203,73 +204,84 @@ describe('Routed asset payments: receives of one HTLC (#2187 Step 4b, section 18
 	afterEach(() => s.release());
 
 	it('G2 guard (green at base; control: F1). with the switch off, a restart, a block at the tip, the next block and createInvoice read the journal as at the base, and no channel:restore-ready comes for the profile at the reconnect', async () => {
-		const w = await profileNodePair(s, { generation: 5 });
-		const R = w.receiver.side;
-		const ready: string[] = [];
-		const reads = await callsOf(w.receiver.store, JOURNAL, async () => {
-			await w.restart(R, { connect: false, block: false });
-			w.receiver.manager.on('channel:restore-ready', (id: Buffer) =>
-				ready.push(id.toString('hex'))
-			);
-			w.align(R);
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// builds its world with the switch off itself, as at the base.
+		await withPaymentsSwitchOff(async () => {
+			const w = await profileNodePair(s, { generation: 5 });
+			const R = w.receiver.side;
+			const ready: string[] = [];
+			const reads = await callsOf(w.receiver.store, JOURNAL, async () => {
+				await w.restart(R, { connect: false, block: false });
+				w.receiver.manager.on('channel:restore-ready', (id: Buffer) =>
+					ready.push(id.toString('hex'))
+				);
+				w.align(R);
+				await w.block();
+				w.receiver.node.createInvoice({
+					amountMsat: 5_000n,
+					description: 'g2'
+				});
+				await w.settle();
+			});
+			expect(reads).to.equal(G2_BASE_READS);
+			await w.reconnect();
 			await w.block();
-			w.receiver.node.createInvoice({ amountMsat: 5_000n, description: 'g2' });
-			await w.settle();
+			expect(ready).to.deep.equal([]);
+			w.close();
 		});
-		expect(reads).to.equal(G2_BASE_READS);
-		await w.reconnect();
-		await w.block();
-		expect(ready).to.deep.equal([]);
-		w.close();
 	});
 
 	it('G3. with the switch off, and with it on and a host without the version, assetPaymentsReceivedHtlc and assetPaymentsReceiving answer undefined and read nothing', async () => {
-		const w = await profileNodePair(s, { generation: 5 });
-		const m = w.receiver.manager;
-		const store = w.receiver.store;
-		const both = ['readAssetSpliceJournal', 'loadFinalDaemonOpening'];
-		const answers: unknown[] = [];
-		const read = (): Promise<number> =>
-			callsOf(store, both, () => {
-				answers.push(receivedOf(m, w.p.channelId, 0n));
-				answers.push(receivingOf(m, w.p.channelId));
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// builds its world with the switch off itself, as at the base.
+		await withPaymentsSwitchOff(async () => {
+			const w = await profileNodePair(s, { generation: 5 });
+			const m = w.receiver.manager;
+			const store = w.receiver.store;
+			const both = ['readAssetSpliceJournal', 'loadFinalDaemonOpening'];
+			const answers: unknown[] = [];
+			const read = (): Promise<number> =>
+				callsOf(store, both, () => {
+					answers.push(receivedOf(m, w.p.channelId, 0n));
+					answers.push(receivingOf(m, w.p.channelId));
+				});
+			expect(await read()).to.equal(0);
+			const host = w.p.dualFunding[w.receiver.side] as unknown as Record<
+				string,
+				unknown
+			>;
+			await withPaymentsSwitch(async () => {
+				const version = host.assetSplicePaymentsVersion;
+				delete host.assetSplicePaymentsVersion;
+				try {
+					expect(await read()).to.equal(0);
+				} finally {
+					host.assetSplicePaymentsVersion = version;
+				}
+				expect(answers).to.deep.equal([
+					undefined,
+					undefined,
+					undefined,
+					undefined
+				]);
+				// The control: with both, the reads are made.
+				expect(await read()).to.be.greaterThan(0);
+				expect(answers[4]).to.equal(undefined);
+				const receiving = answers[5] as {
+					now: boolean;
+					later: boolean;
+					maxHtlcs: number;
+				};
+				// The pair took no payments pair at its connect, with the switch
+				// off then: neither now nor later.
+				expect(receiving).to.deep.equal({
+					now: false,
+					later: false,
+					maxHtlcs: 20
+				});
 			});
-		expect(await read()).to.equal(0);
-		const host = w.p.dualFunding[w.receiver.side] as unknown as Record<
-			string,
-			unknown
-		>;
-		await withPaymentsSwitch(async () => {
-			const version = host.assetSplicePaymentsVersion;
-			delete host.assetSplicePaymentsVersion;
-			try {
-				expect(await read()).to.equal(0);
-			} finally {
-				host.assetSplicePaymentsVersion = version;
-			}
-			expect(answers).to.deep.equal([
-				undefined,
-				undefined,
-				undefined,
-				undefined
-			]);
-			// The control: with both, the reads are made.
-			expect(await read()).to.be.greaterThan(0);
-			expect(answers[4]).to.equal(undefined);
-			const receiving = answers[5] as {
-				now: boolean;
-				later: boolean;
-				maxHtlcs: number;
-			};
-			// The pair took no payments pair at its connect, with the switch
-			// off then: neither now nor later.
-			expect(receiving).to.deep.equal({
-				now: false,
-				later: false,
-				maxHtlcs: 20
-			});
+			w.close();
 		});
-		w.close();
 	});
 
 	for (const gen of [5, 6] as const)

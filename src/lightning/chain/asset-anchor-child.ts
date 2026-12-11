@@ -19,6 +19,7 @@ import {
 	assetAnchorCoins,
 	assetAnchorEndedKey,
 	assetHtlcChildFee,
+	assetHtlcHasDeadline,
 	assetHtlcRaiseDue,
 	assetHtlcRaiseTarget,
 	type IProfileClaims
@@ -85,11 +86,13 @@ export function assetAnchorClaim(o: {
 	const funding = parent.ins[0];
 	const fundingAt = idOf(funding) + ':' + funding.index;
 	const counted = o.claims.filter((c): boolean => 'need' in c);
-	// 1.2: the claims that count a coin; a read that throws counts.
+	// 1.2: the claims that count a coin; a read that throws counts. #2187
+	// Step 6d (3.2): so does a claim with a deadline whose carrier pays its
+	// own fee, since its commitment must still confirm before the expiry.
 	const needing = (): IFinalOutputClaim[] =>
 		counted.filter((c): boolean => {
 			try {
-				return (c.need ?? 0) > 0;
+				return (c.need ?? 0) > 0 || assetHtlcHasDeadline(c);
 			} catch {
 				return true;
 			}
@@ -468,4 +471,52 @@ export function assetAnchorClaim(o: {
 			}
 		});
 	return claim;
+}
+
+/**
+ * #2187 Step 6d (3.1 with v1.1 MUST-4 and NIT-12): the end of the anchor
+ * groups of a funding outpoint that a transaction other than their
+ * commitment spent 6 deep (a splice, a conversion, a commitment with no
+ * output of this node's, or one whose builder throws). Nothing is fetched
+ * unless a stored commitment of the outpoint (a record keyed by its own
+ * txid, one input at the outpoint) has child 0 and no end is written; the
+ * spender must spend the outpoint; its raw is the end, the first record
+ * winning. Its release lands at the next block's renewal.
+ */
+export async function endAnchorGroups(
+	storage: IFinalOpeningRuntime['storage'],
+	id: string,
+	outpoint: string,
+	spender: () => Promise<Buffer>
+): Promise<void> {
+	const [fundingTxid, at] = outpoint.split(':');
+	const index = Number(at);
+	const ended = assetAnchorEndedKey(fundingTxid, index);
+	if (storage.finalSponsoredClaim(id, ended)) return;
+	const grouped = (
+		finalBranchReaders(storage)?.finalOutputClaimRecords(id) ?? []
+	)
+		.map((r): Transaction | undefined => {
+			const tx = Transaction.fromHex(r.raw);
+			return r.template === tx.getId() &&
+				tx.ins.length === 1 &&
+				idOf(tx.ins[0]) + ':' + tx.ins[0].index === outpoint
+				? tx
+				: undefined;
+		})
+		.some(
+			(tx): boolean =>
+				!!tx &&
+				!!storage.finalSponsoredClaim(id, assetAnchorChildKey(tx.getId(), 0))
+		);
+	if (!grouped) return;
+	const raw = await spender();
+	const spend = Transaction.fromBuffer(raw);
+	if (
+		!spend.ins.some(
+			(input): boolean => idOf(input) === fundingTxid && input.index === index
+		)
+	)
+		return;
+	storage.finalSponsoredClaim(id, ended, spend.toHex());
 }

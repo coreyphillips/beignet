@@ -326,6 +326,7 @@ method BeignetNode.describeExtensions(): IExtensionInfo[]
 method BeignetNode.describeGraph(limit?: number, offset?: number): GraphDescribeResult
 method BeignetNode.destroy(): Promise<void>
 method BeignetNode.disconnectPeer(pubkey: string): void
+method BeignetNode.drainHolds(): { channelId: string; holds: string[]; }[]
 method BeignetNode.enqueuePayment(bolt11: string, priority?: number, opts?: { amountSats?: number; maxFeeSats?: number; metadata?: Record<string, string>; }): QueuedPayment
 method BeignetNode.ensureMinimumChannels(count: number, satsPerChannel: number, _opts?: { timeoutMs?: number; }): Promise<ChannelInfo[]>
 method BeignetNode.estimatePayment(bolt11: string, amountSats?: number): PaymentEstimate | null

@@ -197,7 +197,9 @@ describe('Routed asset payments: mutation pins (#2187 Step 3a)', function () {
 				payments: [true, true],
 				hosts: (i) => ({
 					...assetUpdateTestHost(i),
-					assetSplicePaymentsVersion: 1
+					assetSplicePaymentsVersion: 1,
+					// #2187 Step 6d (section 5): required for bit 465.
+					retireHtlcPayout: (): undefined => undefined
 				})
 			});
 			expect(await w.pay(0, [v2Add(0n, 4)])).to.equal('resolved');
@@ -241,7 +243,9 @@ describe('Routed asset payments: mutation pins (#2187 Step 3a)', function () {
 			const h: Record<string, unknown> = {
 				...completeRecoveryHost(),
 				assetSplicePaymentsVersion: 1,
-				checkAssetUpdate: (): void => undefined
+				checkAssetUpdate: (): void => undefined,
+				// #2187 Step 6d (section 5): required for bit 465.
+				retireHtlcPayout: (): undefined => undefined
 			};
 			for (const key of omit) delete h[key];
 			return h as unknown as IAuxiliaryDualFunding;

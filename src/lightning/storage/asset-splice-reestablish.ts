@@ -271,12 +271,18 @@ export function assetSpliceReestablish(
 	}
 	return msg;
 }
+/**
+ * Checks a peer's reestablish of an asset channel and saves its offer. True
+ * when the peer holds this side's last revocation; false when it asks for
+ * it again (#2187 Step 6d, diff review MUST-1: the drained
+ * stop's reconnect).
+ */
 export function acceptAssetSpliceReestablish(
 	store: SqliteStorage,
 	id: string,
 	root: BIP32Interface,
 	msg: IChannelReestablishMessage
-) {
+): boolean {
 	const c = context(store, id),
 		localNext = c.secured + 1n,
 		remote = msg.nextCommitmentNumber;
@@ -406,4 +412,5 @@ export function acceptAssetSpliceReestablish(
 			throw Error('Asset reconnect changed a peer verification offer');
 	}
 	save(store, id, false, remote, values);
+	return msg.nextRevocationNumber === sentHeight;
 }

@@ -28,7 +28,10 @@ import {
 	assetUpdateOutbox,
 	assetUpdateReceivedHtlc
 } from '../storage/asset-update-outbox';
-import { rememberedAssetUpdate } from '../storage/asset-update-history';
+import {
+	ownRefusedAt,
+	rememberedAssetUpdate
+} from '../storage/asset-update-history';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
 	AssetSpliceTransport,
@@ -101,6 +104,7 @@ import {
 	CONVERSION_REVERT_TEXTS,
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
+import { endAnchorGroups } from '../chain/asset-anchor-child';
 import { SPLICE_CONFLICT_DEPTH } from '../chain/chain-watcher';
 import { reportCurrent } from '../chain/report-tip';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
@@ -521,6 +525,11 @@ const CONVERSION_PAYMENTS_TEXTS = {
 	/** T6. */
 	owed: 'Asset conversion requires no settle or fail owed upstream for a forward over the channel'
 } as const;
+/**
+ * #2187 Step 6d (2.3): a final channel whose observed close is this deep is
+ * closed, the depth every end of the private splice profile uses.
+ */
+const FINAL_CLOSED_DEPTH = 6;
 
 /** One channel's held batches, released strictly in order. */
 interface IBarrierQueue {
@@ -533,6 +542,9 @@ interface IBarrierQueue {
 const AUXILIARY_FUNDING_GATE_TIMEOUT_MS = 120_000;
 /** The most asset opening steps that may wait on the host at once. */
 const MAX_AUXILIARY_FUNDING_GATES = 64;
+/** #2187 Step 6d (1.2, T1): the drained stop's fee round could not start. */
+const DRAIN_ROUND_TEXT =
+	"Drained stop could not move past this side's asset update record: ";
 
 /**
  * A failure of the host's own callbacks, or of what they returned, while an
@@ -1255,6 +1267,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private readonly assetPaymentsRestored = new Set<string>();
 	/**
+	 * #2187 Step 6d (1.2): the next height at which the drained stop started
+	 * each channel's fee round, so a height takes one.
+	 */
+	private readonly drainRounds = new Map<string, bigint>();
+	/**
+	 * #2187 Step 6d (diff review NOTE-3): the next height at which each
+	 * channel's drained stop last reported its fee round's start rejected
+	 * (T1), so a height reports it once.
+	 */
+	private readonly drainRoundFaults = new Map<string, bigint>();
+	/**
 	 * The close seen for a channel; `spends` lists the outpoints an asset
 	 * channel's close spent, or a released conversion's channel's (#2151
 	 * Step 4c2), as `txid:index`; `height` is the height the spend was
@@ -1481,9 +1504,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(raw) => this.emit('broadcast:tx', raw),
 				this.finalSplice,
 				(peer) => this.peerManager?.recyclePeer(peer, 1000),
-				(peer, id) => {
+				(peer, id, peerCurrent): void => {
 					this.assetSplice?.resume(peer, id);
-					this.assetUpdates?.resume(peer, id);
+					this.assetUpdates?.resume(peer, id, peerCurrent);
 					// A channel of the private splice profile restored at start
 					// has finished its first reestablish, as a restored Channel
 					// reports it (#2187 Step 4b, section 1 with v1.1 MUST-2).
@@ -2846,6 +2869,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * Whether a final channel's observed close is confirmed and 6 deep at
+	 * `tip` (#2187 Step 6d, 2.3): its commitment is fixed, the claims read
+	 * their decisions themselves, and no exit is left to request. Nothing
+	 * is read from the store. The node reads it by name.
+	 */
+	// @ts-expect-error read only by the node, by name, so this file sees no read
+	private finalChannelClosed(idHex: string, tip: number): boolean {
+		const height = this.finalObservedClose.get(idHex)?.height;
+		return (
+			height !== undefined && height > 0 && tip - height >= FINAL_CLOSED_DEPTH
+		);
+	}
+
+	/**
 	 * This side's offered HTLCs of a channel of the private splice profile,
 	 * committed and pending, and its next HTLC id, from one outbox read
 	 * (#2187 Step 4a, v1.1 SHOULD-1); undefined off the profile. No delivery,
@@ -3104,6 +3141,98 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		};
 	}
 
+	/**
+	 * The drained stop's read of a channel of the private splice profile
+	 * (#2187 Step 6d, 1.2 with v1.1 MUST-1 and MUST-3): undefined off the
+	 * profile. `nextHeight` is the head's next height, `committed` whether
+	 * a round is committed at all, `resumedAt` the height the last resume
+	 * task of this process ended at, and `behind` how many of its resume
+	 * tasks found the peer behind (diff review MUST-1). `own` names
+	 * this side's role when no round is in progress and the last record at
+	 * the next height is this side's own, refused. With `move`, the
+	 * opener starts a fee round at the committed feerate there, once a
+	 * height a process, so an earlier build finds a committed round; its
+	 * throw is reported (T1), once a height, and a start that wrote no
+	 * record is started again at the next read (diff review NOTE-3).
+	 * Throws what the store throws. The node reads it by name (v1.1
+	 * NIT-1).
+	 */
+	// @ts-expect-error read only by the node, by name, so this file sees no read
+	private assetPaymentsDrainRead(
+		channelId: Buffer,
+		move: boolean
+	):
+		| {
+				own?: 'opener' | 'acceptor';
+				resumedAt?: bigint;
+				nextHeight: bigint;
+				committed: boolean;
+				behind: number;
+		  }
+		| undefined {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return undefined;
+		const storage = this.config.finalOpening!.storage;
+		const head = storage.assetSpliceUpdateHead(idHex);
+		const resumedAt = this.assetUpdates!.resumedAt(idHex);
+		const read = {
+			nextHeight: head.nextNumber,
+			committed: !!head.committed,
+			behind: this.assetUpdates!.resumedBehind(idHex),
+			...(resumedAt !== undefined && { resumedAt })
+		};
+		if (head.inProgress || !ownRefusedAt(storage, idHex, head.nextNumber))
+			return read;
+		const opening = storage.loadFinalOpening(idHex);
+		if (!opening) return read;
+		const own = opening.isInitiator
+			? ('opener' as const)
+			: ('acceptor' as const);
+		// The acceptor's record needs no round: its earlier build's next
+		// start replaces it (1.1).
+		if (
+			move &&
+			own === 'opener' &&
+			this.drainRounds.get(idHex) !== head.nextNumber
+		) {
+			const feeratePerKw =
+				head.committed?.feerate ??
+				storage.loadFinalOpeningSession(idHex)!.terms.commitmentFeeratePerKw;
+			const height = head.nextNumber;
+			const sequence = storage.readAssetSpliceJournal(idHex).sequence;
+			this.drainRounds.set(idHex, height);
+			this.startAssetSpliceUpdate(channelId, [
+				{ kind: 'fee', feeratePerKw }
+			]).catch((err: unknown): void => {
+				// #2187 Step 6d (diff review NOTE-3): a start that wrote no
+				// record formed no round (the peer offline, the funding not yet
+				// verified), so the next poll starts it again; one that formed a
+				// round stays once a height. A read that throws keeps the mark.
+				try {
+					if (
+						this.drainRounds.get(idHex) === height &&
+						storage.readAssetSpliceJournal(idHex).sequence === sequence
+					)
+						this.drainRounds.delete(idHex);
+				} catch {
+					// Once a height, as a round that formed.
+				}
+				if (this.drainRoundFaults.get(idHex) === height) return;
+				this.drainRoundFaults.set(idHex, height);
+				this.emitContained(
+					'error',
+					channelId,
+					DRAIN_ROUND_TEXT +
+						(err instanceof Error ? err.message : String(err)) +
+						' (channel ' +
+						idHex +
+						')'
+				);
+			});
+		}
+		return { ...read, own };
+	}
+
 	/** An outbox admission's answer (#2187 Step 3b, section 3): no 'error' event, and admitted means written. */
 	private admitAssetPayment(
 		idHex: string,
@@ -3196,7 +3325,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	deliverAssetSpliceUpdates(): void {
 		const storage = this.config.finalOpening?.storage;
-		if (!assetSplicePayments.enabled || !this.assetUpdates || !storage) return;
+		// #2187 Step 6d (diff review SHOULD-1): the host's version before any
+		// read, so a node whose host declares none reads nothing more.
+		if (
+			!assetSplicePayments.enabled ||
+			!this.assetUpdates ||
+			!storage ||
+			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
+				1
+		)
+			return;
 		for (const { candidate } of storage.loadFinalDaemonOpenings())
 			try {
 				if (this.assetPaymentsChannel(candidate.channelId)) {
@@ -12533,6 +12671,30 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.assetSpliceConfirmation?.fundingSpend(id, txid, [parentOutpoint]) ===
 			'splice'
 		);
+	}
+	/**
+	 * The chain watcher's call once a transaction spends a final funding
+	 * outpoint 6 deep (#2187 Step 6d, 3.1 with v1.1 MUST-4): the anchor
+	 * groups of that outpoint's commitments end with that spend. Behind the
+	 * switch and the host's version, for a store that recovers asset
+	 * splices and holds the channel's opening; the current type is not
+	 * read, since a conversion makes the channel plain at its adoption.
+	 */
+	async endAssetAnchorGroups(
+		id: string,
+		outpoint: string,
+		spender: () => Promise<Buffer>
+	): Promise<void> {
+		const storage = this.config.finalOpening?.storage;
+		if (
+			!assetSplicePayments.enabled ||
+			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
+				1 ||
+			!storage?.canRecoverAssetSplice ||
+			!storage.loadFinalDaemonOpening(id)
+		)
+			return;
+		await endAnchorGroups(storage, id, outpoint, spender);
 	}
 	async observeAssetSpliceFunding(
 		id: string,

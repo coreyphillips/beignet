@@ -165,14 +165,17 @@ export function hasAssetUpdateHost(h: unknown): h is IAssetSpliceUpdateHost {
 /**
  * Advertise routed asset payments only for a host complete for recovery
  * that declares the payments version and judges rounds (#2187 Step 3a,
- * section 1).
+ * section 1), and retires a dead payout (#2187 Step 6d, section 5: without
+ * it a claim whose coin another spend took keeps a dead payout, and its
+ * HTLC is lost at its deadline).
  */
 export function completeAssetSplicePaymentsHost(host: unknown): boolean {
 	const h = host as Partial<IAuxiliaryDualFunding> | undefined;
 	return (
 		completeAssetSpliceRecoveryHost(host) &&
 		h?.assetSplicePaymentsVersion === 1 &&
-		typeof h.checkAssetUpdate === 'function'
+		typeof h.checkAssetUpdate === 'function' &&
+		typeof h.retireHtlcPayout === 'function'
 	);
 }
 /** Advertise the recovery profile only when the wallet can resolve every negotiated output. */
@@ -298,6 +301,17 @@ export class AssetSpliceUpdateTransport {
 	private ended = new Map<string, bigint>();
 	/** The last pump report of each channel, with its height (v1.1 NIT-8). */
 	private reported = new Map<string, string>();
+	/**
+	 * #2187 Step 6d (1.2 with v1.1 MUST-1): the head's next height at the
+	 * end of each channel's last resume task in this process.
+	 */
+	private resumed = new Map<string, bigint>();
+	/**
+	 * The resume tasks of each channel that ended with the peer asking for
+	 * this side's last revocation again, in this process (#2187 Step 6d,
+	 * diff review MUST-1).
+	 */
+	private behind = new Map<string, number>();
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime,
 		private readonly host: UpdateHost,
@@ -1436,7 +1450,7 @@ export class AssetSpliceUpdateTransport {
 				this.intents.delete(id);
 			}
 	}
-	resume(peer: string, id: string) {
+	resume(peer: string, id: string, peerCurrent = true) {
 		const p = this.channel(id);
 		if (p?.peer !== peer) return;
 		const current = this.connectionCurrent(id, peer);
@@ -1495,8 +1509,44 @@ export class AssetSpliceUpdateTransport {
 			if (this.payments?.enabled(id)) {
 				this.outboxed.add(id);
 				this.queuePump(id);
+				// #2187 Step 6d (1.2 with v1.1 MUST-1): the replay ran on this
+				// connection, so a missing revocation went again; the drained
+				// stop clears its reconnect at this height. Only on a channel
+				// of the profile, the stop's, so no other channel reads more. A
+				// read that throws records nothing, so the stop holds.
+				// #2187 Step 6d (diff review MUST-1): only when the peer's
+				// reestablish showed it holds this side's last revocation; one
+				// that asked for it again gets it through its own replay, which
+				// this side cannot see end.
+				try {
+					const at = this.head(id).nextNumber;
+					if (peerCurrent) this.resumed.set(id, at);
+					else {
+						this.resumed.delete(id);
+						this.behind.set(id, (this.behind.get(id) ?? 0) + 1);
+					}
+				} catch {
+					// The next resume records it.
+				}
 			}
 		}).catch((e): void => this.failed(id, e));
+	}
+	/**
+	 * The head's next height when the channel's last resume task ended, in
+	 * this process (#2187 Step 6d, 1.2 with v1.1 MUST-1), on a reconnect
+	 * whose peer held this side's last revocation (diff review MUST-1): the
+	 * drained stop's reconnect is clear once it equals the next height with
+	 * no round in progress.
+	 */
+	resumedAt(id: string): bigint | undefined {
+		return this.resumed.get(id);
+	}
+	/**
+	 * How many resume tasks of the channel ended with the peer behind
+	 * (#2187 Step 6d, diff review MUST-1).
+	 */
+	resumedBehind(id: string): number {
+		return this.behind.get(id) ?? 0;
 	}
 	/**
 	 * Each block (#2187 Step 3a, 4.8 with v1.1 MUST-1): with the payments

@@ -27,7 +27,8 @@ import type { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { internals, payInvoice } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
@@ -118,16 +119,20 @@ describe('Routed asset payments: an offered HTLC of the private splice profile e
 			c = await profileChainWorld(s, { generation: 5 });
 			x = await send(c);
 		});
-		const w = c!;
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const parent = w.exit(w.R);
-		await w.mine(parent);
-		await w.advanceTo(x!.E);
-		const h = await w.standIn(parent, outputOfValue(parent, carrierSat(0)));
-		await w.advanceTo(h + 6);
-		expect(w.timedOut(w.S, x!.hash, 0n)).to.equal(false);
-		expect(w.w.sender.node.getPayment(x!.hash)?.status).to.equal('PENDING');
-		expect(w.logsOf(w.S, T1)).to.deep.equal([]);
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			const w = c!;
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const parent = w.exit(w.R);
+			await w.mine(parent);
+			await w.advanceTo(x!.E);
+			const h = await w.standIn(parent, outputOfValue(parent, carrierSat(0)));
+			await w.advanceTo(h + 6);
+			expect(w.timedOut(w.S, x!.hash, 0n)).to.equal(false);
+			expect(w.w.sender.node.getPayment(x!.hash)?.status).to.equal('PENDING');
+			expect(w.logsOf(w.S, T1)).to.deep.equal([]);
+		});
 	});
 
 	for (const g of [5, 6] as const)

@@ -31,7 +31,8 @@ import {
 	ASSET,
 	hashOf,
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { closesOf } from './helpers/asset-payments-outbox';
 import { internals } from './helpers/asset-payments-node';
@@ -178,66 +179,72 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 		const w = await withPaymentsSwitch(() =>
 			profileForwardWorld(s, { generation: 5 })
 		);
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const overlay = standInOverlay(w);
-		const inbound = Buffer.alloc(32, 0xb1);
-		const m = w.B.manager as unknown as Record<string, unknown>;
-		const getChannel = (m.getChannel as (id: Buffer) => unknown).bind(
-			w.B.manager
-		);
-		m.getChannel = (id: Buffer): unknown =>
-			Buffer.isBuffer(id) && id.equals(inbound)
-				? { getFullState: (): unknown => ({ htlcs: new Map() }) }
-				: getChannel(id);
-		m.recordForwardAsk = (): boolean => true;
-		m.recordForwardTaken = (): boolean => true;
-		m.recordForwardNeverOffered = (): void => undefined;
-		w.answer.terms = (): unknown => ({
-			outgoingChannel: {
-				channelId: Buffer.from(overlay.id),
-				peerPubkey: overlay.peer
-			},
-			outgoingHtlc: {
-				customRecords: new Map([[65543n, Buffer.from('aa', 'hex')]]),
-				wireAmountMsat: 1_000_000n,
-				allocations: [{ assetId: ASSET, units: 7n }]
-			}
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const overlay = standInOverlay(w);
+			const inbound = Buffer.alloc(32, 0xb1);
+			const m = w.B.manager as unknown as Record<string, unknown>;
+			const getChannel = (m.getChannel as (id: Buffer) => unknown).bind(
+				w.B.manager
+			);
+			m.getChannel = (id: Buffer): unknown =>
+				Buffer.isBuffer(id) && id.equals(inbound)
+					? { getFullState: (): unknown => ({ htlcs: new Map() }) }
+					: getChannel(id);
+			m.recordForwardAsk = (): boolean => true;
+			m.recordForwardTaken = (): boolean => true;
+			m.recordForwardNeverOffered = (): void => undefined;
+			w.answer.terms = (): unknown => ({
+				outgoingChannel: {
+					channelId: Buffer.from(overlay.id),
+					peerPubkey: overlay.peer
+				},
+				outgoingHtlc: {
+					customRecords: new Map([[65543n, Buffer.from('aa', 'hex')]]),
+					wireAmountMsat: 1_000_000n,
+					allocations: [{ assetId: ASSET, units: 7n }]
+				}
+			});
+			const failed: number[] = [];
+			const n0 = w.logs.length;
+			(
+				internals(w.B.node) as unknown as Record<
+					string,
+					(...a: unknown[]) => unknown
+				>
+			).forwardOverAssetChannel({
+				inChannelId: inbound,
+				inHtlcId: 0n,
+				paymentHash: hashOf(4),
+				incomingAmountMsat: 1_000_000n,
+				incomingCltvExpiry: w.tip() + 184,
+				forwardAmountMsat: 5_000n,
+				forwardCltv: w.tip() + 144,
+				shortChannelId: QUOTE,
+				nextPacket: {
+					version: 0,
+					ephemeralKey: Buffer.alloc(33, 2),
+					routingInfo: Buffer.alloc(1300),
+					hmac: Buffer.alloc(32)
+				},
+				failIncoming: (code: number): boolean => {
+					failed.push(code);
+					return true;
+				},
+				onAsk: (): void => undefined
+			});
+			expect(w.asks.length).to.equal(1);
+			expect(
+				declinedSince(w, n0).filter((r) =>
+					r.startsWith('the terms are refused')
+				)
+			).to.deep.equal([]);
+			expect(refusedSince(w, n0).length).to.equal(1);
+			expect(failed).to.deep.equal([TCF]);
+			w.close();
 		});
-		const failed: number[] = [];
-		const n0 = w.logs.length;
-		(
-			internals(w.B.node) as unknown as Record<
-				string,
-				(...a: unknown[]) => unknown
-			>
-		).forwardOverAssetChannel({
-			inChannelId: inbound,
-			inHtlcId: 0n,
-			paymentHash: hashOf(4),
-			incomingAmountMsat: 1_000_000n,
-			incomingCltvExpiry: w.tip() + 184,
-			forwardAmountMsat: 5_000n,
-			forwardCltv: w.tip() + 144,
-			shortChannelId: QUOTE,
-			nextPacket: {
-				version: 0,
-				ephemeralKey: Buffer.alloc(33, 2),
-				routingInfo: Buffer.alloc(1300),
-				hmac: Buffer.alloc(32)
-			},
-			failIncoming: (code: number): boolean => {
-				failed.push(code);
-				return true;
-			},
-			onAsk: (): void => undefined
-		});
-		expect(w.asks.length).to.equal(1);
-		expect(
-			declinedSince(w, n0).filter((r) => r.startsWith('the terms are refused'))
-		).to.deep.equal([]);
-		expect(refusedSince(w, n0).length).to.equal(1);
-		expect(failed).to.deep.equal([TCF]);
-		w.close();
 	});
 
 	it('N25, N26. the view read throwing at the placement refuses P5 after the ask; an unended row at the next id holds it (idLinked)', async () => {

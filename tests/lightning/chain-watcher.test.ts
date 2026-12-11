@@ -3540,6 +3540,48 @@ describe('Phase 4: Chain Watcher', () => {
 				'a registration landing after stop leaves nothing behind'
 			).to.have.length(0);
 		});
+
+		it('a plain leg takes no extra read at its expected spender (#2187 Step 6d, diff review NOTE-5)', async () => {
+			const { channelId, oldTxid, spliceTxid } = await armSplice();
+			const [key] = preSpliceKeys(channelId);
+			const w = watcher as unknown as {
+				watchedFundings: Map<string, { finalFundingValueSat?: bigint }>;
+				lifecycleGeneration: number;
+				isCurrentGeneration(generation: number): boolean;
+				checkFundingSpent(
+					watched: unknown,
+					generation: number,
+					key: string,
+					input: { history: { txid: string; height: number }[] }
+				): Promise<void>;
+			};
+			const leg = w.watchedFundings.get(key)!;
+			expect(leg.finalFundingValueSat, 'a plain watch').to.equal(undefined);
+			const real = w.isCurrentGeneration.bind(w);
+			let reads = 0;
+			w.isCurrentGeneration = (generation: number): boolean => {
+				reads++;
+				return real(generation);
+			};
+			const readsOf = async (
+				history: { txid: string; height: number }[]
+			): Promise<number> => {
+				reads = 0;
+				await w.checkFundingSpent(leg, w.lifecycleGeneration, key, {
+					history
+				});
+				return reads;
+			};
+			const without = await readsOf([{ txid: oldTxid, height: 90 }]);
+			const withSpender = await readsOf([
+				{ txid: oldTxid, height: 90 },
+				{ txid: spliceTxid, height: 0 }
+			]);
+			expect(without, 'the scan reads its guard').to.be.greaterThan(0);
+			expect(withSpender, 'the expected spender adds no read').to.equal(
+				without
+			);
+		});
 	});
 
 	describe('Transaction broadcast', () => {

@@ -36,7 +36,8 @@ import {
 	hashOf,
 	paymentsSwitch,
 	recordOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { nextIdOf } from './helpers/asset-payments-outbox';
 import { internals, payInvoice } from './helpers/asset-payments-node';
@@ -156,29 +157,33 @@ describe('Routed asset payments: forwards out over a channel of the private spli
 			profileForwardWorld(s, { generation: 5 })
 		);
 		// v1.1 NIT-7: built inside the switch, which is off before the adds.
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const overlay = standInOverlay(w);
-		const calls = await forwardKeyCalls(w, async () => {
-			const n0 = w.logs.length;
-			for (const scid of [w.alias(), QUOTE, overlay.alias])
-				w.lane.add({ scid, hash: hashOf(scid[0]) });
-			await w.settle();
-			expect(w.lane.failed).to.deep.equal([
-				`0 origin 0 code ${TCF}`,
-				`1 origin 0 code ${TCF}`,
-				`2 origin 0 code ${TCF}`
-			]);
-			expect(declinedSince(w, n0)).to.deep.equal([MARK, MARK, MARK]);
-			expect(w.asks).to.deep.equal([]);
-			await w.restart();
-			standInOverlay(w);
-			await w.block();
-			w.lane.add({ scid: w.alias(), hash: hashOf(77) });
-			await w.settle();
-			expect(w.lane.failed[3]).to.equal(`3 origin 0 code ${TCF}`);
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const overlay = standInOverlay(w);
+			const calls = await forwardKeyCalls(w, async () => {
+				const n0 = w.logs.length;
+				for (const scid of [w.alias(), QUOTE, overlay.alias])
+					w.lane.add({ scid, hash: hashOf(scid[0]) });
+				await w.settle();
+				expect(w.lane.failed).to.deep.equal([
+					`0 origin 0 code ${TCF}`,
+					`1 origin 0 code ${TCF}`,
+					`2 origin 0 code ${TCF}`
+				]);
+				expect(declinedSince(w, n0)).to.deep.equal([MARK, MARK, MARK]);
+				expect(w.asks).to.deep.equal([]);
+				await w.restart();
+				standInOverlay(w);
+				await w.block();
+				w.lane.add({ scid: w.alias(), hash: hashOf(77) });
+				await w.settle();
+				expect(w.lane.failed[3]).to.equal(`3 origin 0 code ${TCF}`);
+			});
+			expect(calls).to.deep.equal([]);
+			w.close();
 		});
-		expect(calls).to.deep.equal([]);
-		w.close();
 	});
 
 	it("G2 (rewritten by #2187 Step 5b1 and Step 5b2). with asset forwards on, a host prepareForward and the lane as a second channel, C's add naming B's alias of the channel it came in on is refused before the host is asked, 4103 at C", async () => {

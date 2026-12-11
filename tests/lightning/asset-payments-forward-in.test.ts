@@ -34,7 +34,8 @@ import {
 	paymentsSwitch,
 	preimageOf,
 	recordOf,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { internals } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
@@ -163,16 +164,20 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 				auxiliary: { onHtlcResolved: undefined }
 			})
 		);
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const starts = startsOf(w);
-		const calls = await forwardKeyCalls(w, async () => {
-			await w.block();
-			await w.restart();
-			await w.block();
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const starts = startsOf(w);
+			const calls = await forwardKeyCalls(w, async () => {
+				await w.block();
+				await w.restart();
+				await w.block();
+			});
+			expect(startsOf(w)).to.equal(starts);
+			expect(calls).to.deep.equal([]);
+			w.close();
 		});
-		expect(startsOf(w)).to.equal(starts);
-		expect(calls).to.deep.equal([]);
-		w.close();
 	});
 
 	it("G2 guard (green at base; control: I1). asset forwards off, then on with no host prepareForward: C's add naming G's alias is refused 'an HTLC of an asset channel is never forwarded', unasked, 4103 at C", async () => {

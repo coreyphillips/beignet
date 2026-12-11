@@ -127,7 +127,11 @@ export class FinalOpeningTransport {
 		private readonly broadcastClose?: (tx: Buffer) => void,
 		private readonly splice?: FinalSpliceTransport,
 		private readonly reconnectFunding?: (peer: string) => void,
-		private readonly resumeAssetSplice?: (peer: string, id: string) => void,
+		private readonly resumeAssetSplice?: (
+			peer: string,
+			id: string,
+			peerCurrent?: boolean
+		) => void,
 		held?: (id: string) => boolean,
 		/** Why a conversion refuses every local update, or nothing (#2151 Steps 4a and 5b). */
 		refusal?: (id: string) => string | undefined,
@@ -1091,7 +1095,12 @@ export class FinalOpeningTransport {
 								Transaction.fromHex(candidate.fundingTxHex).getHash()
 							)
 						) {
-							acceptAssetSpliceReestablish(storage, id, this.runtime.root, msg);
+							const current = acceptAssetSpliceReestablish(
+								storage,
+								id,
+								this.runtime.root,
+								msg
+							);
 							connection.peerReestablish = Buffer.from(message.payload);
 							connection.established = true;
 							this.conversion?.established(id, peer);
@@ -1100,10 +1109,11 @@ export class FinalOpeningTransport {
 								!storage.assetSpliceUpdateHead(id).committed
 							) {
 								this.sendReady(id);
-								if (!connection.readySent) this.resumeAssetSplice?.(peer, id);
+								if (!connection.readySent)
+									this.resumeAssetSplice?.(peer, id, current);
 							} else {
 								connection.readySent = true;
-								this.resumeAssetSplice?.(peer, id);
+								this.resumeAssetSplice?.(peer, id, current);
 							}
 							return;
 						}

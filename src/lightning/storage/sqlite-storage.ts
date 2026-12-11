@@ -406,9 +406,11 @@ interface IFinalOpeningRecord {
 /**
  * The verified openings each store keeps per kind, least recently used first
  * out (#2187 Before Step 6, the memo PR, section 2), as the journals of
- * `final-device-journal.ts`.
+ * `final-device-journal.ts`. 64 since #2187 Step 6d (2.1): at 8 the
+ * per-block scans of nine openings of a kind checked each in full at every
+ * pass. A module object, so a test can set the bound; no barrel exports it.
  */
-const HELD_OPENINGS = 8;
+export const openingMemo = { held: 64 };
 
 /** What a fully verified opening read depended on: both stored rows, the locator and the live key index. */
 interface IVerifiedOpeningKey {
@@ -2331,7 +2333,7 @@ export class SqliteStorage implements IStorageBackend {
 
 	// Each read still decrypts and decodes both rows, reads the live key index, compares both cells' digests, the locator and the index with its channel's entry, and returns fresh objects.
 	// The same funded opening is consulted many times during one splice proof exchange, and a plain parent during one conversion.
-	// Each kind keeps one verified opening per channel, at most `HELD_OPENINGS`, least recently used out, so plain reads never evict an asset one (#2187 Before Step 6, the memo PR, sections 2 and 6).
+	// Each kind keeps one verified opening per channel, at most `openingMemo.held`, least recently used out, so plain reads never evict an asset one (#2187 Before Step 6, the memo PR, sections 2 and 6).
 	private readonly verifiedOpenings = {
 		asset: new Map<string, IVerifiedOpeningKey>(),
 		plain: new Map<string, IVerifiedOpeningKey>()
@@ -2448,12 +2450,12 @@ export class SqliteStorage implements IStorageBackend {
 			).hasFeature(Feature.SCID_ALIAS)
 		);
 		if (held) {
-			// Kept only once every check passed, as the most recently used; a
-			// ninth entry evicts the least recently used, whose next read checks
-			// in full, as every read did before the memo (section 2).
+			// Kept only once every check passed, as the most recently used; an
+			// entry past the bound evicts the least recently used, whose next
+			// read checks in full, as every read did before the memo (section 2).
 			held.delete(row.channel_id);
 			held.set(row.channel_id, proofKey!);
-			if (held.size > HELD_OPENINGS)
+			if (held.size > openingMemo.held)
 				held.delete(held.keys().next().value as string);
 		}
 		return { candidate, nonces, nonceKey };

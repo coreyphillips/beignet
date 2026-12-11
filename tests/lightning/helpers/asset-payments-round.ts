@@ -70,6 +70,23 @@ export async function withPaymentsSwitch<T>(
 	}
 }
 
+/**
+ * Run `fn` with the switch off, restoring it after (#2187 Step 6d, 4.3):
+ * a guard that pins the earlier behavior turns the switch off itself.
+ */
+export async function withPaymentsSwitchOff<T>(
+	fn: () => Promise<T> | T
+): Promise<T> {
+	const s = paymentsSwitch();
+	const before = s.enabled;
+	s.enabled = false;
+	try {
+		return await fn();
+	} finally {
+		s.enabled = before;
+	}
+}
+
 /** `Feature.OPTION_ASSET_SPLICE_PAYMENTS` (section 1). */
 export function paymentsFeature(): number {
 	const bit = (Feature as unknown as Record<string, number | undefined>)
@@ -312,6 +329,8 @@ export interface IPaymentsHostOptions {
 export type PaymentsHost = IAssetSpliceUpdateHost & {
 	assetSplicePaymentsVersion?: 1;
 	checkAssetUpdate?(round: IAssetUpdateRound): unknown;
+	/** #2187 Step 6d (section 5): required for bit 465. */
+	retireHtlcPayout?(): undefined;
 };
 /**
  * `assetUpdateTestHost(i)` with the payments version and a
@@ -324,6 +343,8 @@ export function paymentsHost(
 	return {
 		...assetUpdateTestHost(i, [], options.expectedMembers ?? 2),
 		...(!options.withoutVersion && { assetSplicePaymentsVersion: 1 as const }),
+		// #2187 Step 6d (section 5): required for bit 465.
+		retireHtlcPayout: (): undefined => undefined,
 		checkAssetUpdate(round: IAssetUpdateRound): unknown {
 			const store = options.store?.();
 			const id = options.id?.();

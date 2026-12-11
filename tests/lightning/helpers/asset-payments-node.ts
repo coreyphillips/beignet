@@ -237,7 +237,9 @@ export async function profileNodeWorld(
 	for (const [i, h] of p.dualFunding.entries()) {
 		Object.assign(h, {
 			assetSplicePaymentsVersion: 1,
-			checkAssetUpdate: (): undefined => undefined
+			checkAssetUpdate: (): undefined => undefined,
+			// #2187 Step 6d (section 5): required for bit 465.
+			retireHtlcPayout: (): undefined => undefined
 		});
 		options.host?.(h as unknown as Record<string, unknown>, i as 0 | 1);
 	}
@@ -726,7 +728,9 @@ export async function profileNodePair(
 	for (const h of p.dualFunding)
 		Object.assign(h, {
 			assetSplicePaymentsVersion: 1,
-			checkAssetUpdate: (): undefined => undefined
+			checkAssetUpdate: (): undefined => undefined,
+			// #2187 Step 6d (section 5): required for bit 465.
+			retireHtlcPayout: (): undefined => undefined
 		});
 	const S = p.opener;
 	const R = (1 - S) as 0 | 1;

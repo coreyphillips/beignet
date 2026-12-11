@@ -36,7 +36,8 @@ import { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { carrierSat, outputOfValue } from './helpers/asset-payments-chain';
@@ -112,46 +113,50 @@ describe('Routed asset payments: the coin a claim of the profile takes and the c
 			c.refuseFulfils(c.R);
 			await pay(c, 0);
 		});
-		const w = c!;
-		const R = w.R;
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const retire = retiring(w, R);
-		// The carrier pays its own claim at 1 sat/vB (6b2's G1).
-		w.rate[R] = 1;
-		const big = coinOf(w, R, 100_000);
-		const parent = w.exit(w.S);
-		const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
-		// v1.1 NIT-3 (pin of the worker's mutant G-NIT3): no generation read.
-		const store = w.store(R) as unknown as {
-			finalSponsoredClaim(id: string, key: string, raw?: string): unknown;
-		};
-		const read = store.finalSponsoredClaim.bind(store);
-		let generationReads = 0;
-		store.finalSponsoredClaim = (
-			id: string,
-			key: string,
-			raw?: string
-		): unknown => {
-			if (key === retiredKey(at, 0)) generationReads++;
-			return read(id, key, raw);
-		};
-		const h = await w.mine(parent);
-		const sent = w.spends(R, at);
-		expect(sent, 'the claim at h').to.have.length.at.least(1);
-		// The carrier pays: no wallet coin.
-		expect(sent[sent.length - 1].ins).to.have.length(1);
-		await stall(w, h + 8);
-		expect(
-			await selectDirect(w, R, 2_000n, 2_500, { confirmedOnly: true })
-		).to.deep.equal([big]);
-		expect(opts[R].length).to.be.at.least(1);
-		expect(opts[R].filter((o) => 'sponsorCoins' in o)).to.deep.equal([]);
-		expect(retire.calls).to.deep.equal([]);
-		expect(
-			w.records(R).filter((r) => r.template === retiredKey(at, 0))
-		).to.deep.equal([]);
-		expect(w.restores[R]).to.deep.equal([]);
-		expect(generationReads).to.equal(0);
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			const w = c!;
+			const R = w.R;
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const retire = retiring(w, R);
+			// The carrier pays its own claim at 1 sat/vB (6b2's G1).
+			w.rate[R] = 1;
+			const big = coinOf(w, R, 100_000);
+			const parent = w.exit(w.S);
+			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
+			// v1.1 NIT-3 (pin of the worker's mutant G-NIT3): no generation read.
+			const store = w.store(R) as unknown as {
+				finalSponsoredClaim(id: string, key: string, raw?: string): unknown;
+			};
+			const read = store.finalSponsoredClaim.bind(store);
+			let generationReads = 0;
+			store.finalSponsoredClaim = (
+				id: string,
+				key: string,
+				raw?: string
+			): unknown => {
+				if (key === retiredKey(at, 0)) generationReads++;
+				return read(id, key, raw);
+			};
+			const h = await w.mine(parent);
+			const sent = w.spends(R, at);
+			expect(sent, 'the claim at h').to.have.length.at.least(1);
+			// The carrier pays: no wallet coin.
+			expect(sent[sent.length - 1].ins).to.have.length(1);
+			await stall(w, h + 8);
+			expect(
+				await selectDirect(w, R, 2_000n, 2_500, { confirmedOnly: true })
+			).to.deep.equal([big]);
+			expect(opts[R].length).to.be.at.least(1);
+			expect(opts[R].filter((o) => 'sponsorCoins' in o)).to.deep.equal([]);
+			expect(retire.calls).to.deep.equal([]);
+			expect(
+				w.records(R).filter((r) => r.template === retiredKey(at, 0))
+			).to.deep.equal([]);
+			expect(w.restores[R]).to.deep.equal([]);
+			expect(generationReads).to.equal(0);
+		});
 	});
 
 	it("O1. R's coins 100,000, 50,000 and 5,000, S's commitment mined: R's claim takes the 5,000 coin (change 2,410) with 'first'; after the next pass and prune the 50,000 coin kept, the 100,000 coin free", async () => {

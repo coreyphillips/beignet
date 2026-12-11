@@ -4563,7 +4563,24 @@ export function getOpenApiSpec(): Record<string, unknown> {
 								type: 'object',
 								properties: {
 									stopped: { type: 'boolean' },
-									drained: { type: 'boolean' }
+									drained: { type: 'boolean' },
+									timedOut: {
+										type: 'boolean',
+										description:
+											'With drain: the wait ended at drainTimeoutMs with work still pending'
+									},
+									held: {
+										type: 'array',
+										description:
+											'With drain: the channels of the private splice profile that still held the drain when it ended',
+										items: {
+											type: 'object',
+											properties: {
+												channelId: { type: 'string' },
+												holds: { type: 'array', items: { type: 'string' } }
+											}
+										}
+									}
 								}
 							})
 						}

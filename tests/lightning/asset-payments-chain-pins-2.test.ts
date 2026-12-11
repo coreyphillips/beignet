@@ -35,7 +35,8 @@ import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-his
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 import { internals, payInvoice } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
@@ -157,23 +158,27 @@ describe('Routed asset payments: more pins of the Step 6a chain arms (#2187 Step
 			c = await profileChainWorld(s, { generation: 5 });
 			x = await send(c);
 		});
-		expect(paymentsSwitch().enabled).to.equal(false);
-		const node = own(c!.w.sender.node);
-		const commit = node.commitMutations.bind(c!.w.sender.node);
-		const labels: string[] = [];
-		node.commitMutations = (...a: unknown[]): unknown => {
-			labels.push(String(a[0]));
-			return commit(...a);
-		};
-		node.finalAssetClaimed.call(
-			c!.w.sender.node,
-			c!.w.p.channelId,
-			x!.hash,
-			0n,
-			x!.preimage
-		);
-		expect(labels).to.deep.equal([]);
-		expect(c!.logsOf(c!.S, T2)).to.deep.equal([]);
+		// #2187 Step 6d (4.3): the switch is on by default, so the guard
+		// turns it off itself after the build.
+		await withPaymentsSwitchOff(async () => {
+			expect(paymentsSwitch().enabled).to.equal(false);
+			const node = own(c!.w.sender.node);
+			const commit = node.commitMutations.bind(c!.w.sender.node);
+			const labels: string[] = [];
+			node.commitMutations = (...a: unknown[]): unknown => {
+				labels.push(String(a[0]));
+				return commit(...a);
+			};
+			node.finalAssetClaimed.call(
+				c!.w.sender.node,
+				c!.w.p.channelId,
+				x!.hash,
+				0n,
+				x!.preimage
+			);
+			expect(labels).to.deep.equal([]);
+			expect(c!.logsOf(c!.S, T2)).to.deep.equal([]);
+		});
 	});
 
 	// X16 (the arm's exit bypasses forceClose's final branch).

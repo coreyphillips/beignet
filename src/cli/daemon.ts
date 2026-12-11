@@ -4256,19 +4256,33 @@ async function bootDaemon(
 					? ((stopBody as Record<string, unknown>).drainTimeoutMs as number)
 					: 60_000;
 
+			// #2187 Step 6d (1.4 with v1.1 SHOULD-1): the last poll's answer
+			// says whether the wait ended at its timeout, and `held` which
+			// channels of the private splice profile still held it.
+			let pending = false;
 			if (drainRequested) {
 				node.setDraining(true);
 				// Poll for pending payments to settle
 				const drainStart = Date.now();
-				while (
-					node.hasPendingPayments() &&
-					Date.now() - drainStart < drainTimeoutMs
-				) {
+				pending = node.hasPendingPayments();
+				while (pending && Date.now() - drainStart < drainTimeoutMs) {
 					await new Promise((r) => setTimeout(r, 2000));
+					pending = node.hasPendingPayments();
 				}
 			}
 			res.end(
-				JSON.stringify(success({ stopped: true, drained: drainRequested }))
+				JSON.stringify(
+					success(
+						drainRequested
+							? {
+									stopped: true,
+									drained: true,
+									timedOut: pending,
+									held: node.drainHolds()
+							  }
+							: { stopped: true, drained: false }
+					)
+				)
 			);
 			await stop();
 			return;
