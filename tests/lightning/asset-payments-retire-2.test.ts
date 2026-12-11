@@ -195,6 +195,11 @@ describe('Routed asset payments: the coin check, a kept selection and the reader
 				coins: { R: [50_000, 40_000] }
 			});
 			const R = c.R;
+			// #2187 Step 6d (MUST-5): the helper hosts gained a no-op
+			// retireHtlcPayout, and bit 465 is read at construction, so the
+			// case deletes R's member after the build.
+			delete (c.w.p.dualFunding[R] as unknown as Record<string, unknown>)
+				.retireHtlcPayout;
 			const id = c.w.p.id;
 			const g = await keptGone(c);
 			await stall(c, g.T0 + 1);
