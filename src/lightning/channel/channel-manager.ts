@@ -3299,7 +3299,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	deliverAssetSpliceUpdates(): void {
 		const storage = this.config.finalOpening?.storage;
-		if (!assetSplicePayments.enabled || !this.assetUpdates || !storage) return;
+		// #2187 Step 6d (diff review SHOULD-1): the host's version before any
+		// read, so a node whose host declares none reads nothing more.
+		if (
+			!assetSplicePayments.enabled ||
+			!this.assetUpdates ||
+			!storage ||
+			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
+				1
+		)
+			return;
 		for (const { candidate } of storage.loadFinalDaemonOpenings())
 			try {
 				if (this.assetPaymentsChannel(candidate.channelId)) {

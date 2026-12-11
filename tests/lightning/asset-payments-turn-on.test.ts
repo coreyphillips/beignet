@@ -23,6 +23,11 @@
  *   off (a COMPLETED hold reads undecided, and a part with no `Channel`
  *   whose admission throws is thrown); with version 1 both read the
  *   profile's way.
+ * - G5 (guard, diff review SHOULD-1; control: the version 1 host): switch
+ *   on, a host with no version: the start's delivery
+ *   (`deliverAssetSpliceUpdates`) reads no openings list, and a list that
+ *   throws is not reached, as with the switch off; with version 1 it reads
+ *   the list once.
  * - F1 (6, pin, green at base; control: the good read before the
  *   restart): after a restart R's journal read throws at every read: the
  *   status's `needed` reads the floor, 0, where the good read counted the
@@ -215,7 +220,7 @@ const htlcClaim = (
 		(c) => parent.outs[c.outputIndex].value === carrierSat(n)
 	);
 
-describe('Routed asset payments: the switch turned on, the host duty for bit 465 and a channel unreadable after a restart (#2187 Step 6d, section 11 with v1.1, T1 to T3, G4, F1)', function () {
+describe('Routed asset payments: the switch turned on, the host duty for bit 465 and a channel unreadable after a restart (#2187 Step 6d, section 11 with v1.1, T1 to T3, G4, G5, F1)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-turn-on-');
@@ -348,6 +353,37 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 				set: 'returned'
 			});
 		});
+	});
+
+	it("G5 (guard, diff review SHOULD-1; control: the version 1 host). switch on, a host with no version: the start's delivery reads no opening list and a throwing list does not reach it, as with the switch off", async () => {
+		w = await profileNodePair(s, { generation: 5 });
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any
+		const m = w.receiver.manager as any;
+		const store = m.config.finalOpening.storage;
+		const real = store.loadFinalDaemonOpenings.bind(store);
+		let reads = 0;
+		let throwing = false;
+		store.loadFinalDaemonOpenings = (...a: unknown[]): unknown => {
+			reads++;
+			if (throwing) throw new Error('test: the list cannot be read');
+			return real(...a);
+		};
+		const run = (): string => {
+			reads = 0;
+			try {
+				m.deliverAssetSpliceUpdates();
+				return 'returned, reads ' + reads;
+			} catch (e) {
+				return 'threw ' + (e as Error).message + ', reads ' + reads;
+			}
+		};
+		expect(run(), 'version 1, the control').to.equal('returned, reads 1');
+		delete m.config.auxiliaryChannels.dualFunding.assetSplicePaymentsVersion;
+		const off = await withPaymentsSwitchOff((): string => run());
+		expect(off, 'the switch off').to.equal('returned, reads 0');
+		expect(run(), 'switch on, no version').to.equal(off);
+		throwing = true;
+		expect(run(), 'switch on, no version, a throwing list').to.equal(off);
 	});
 
 	it("F1 (6, pin, green at base; control: the good read before the restart). R's journal read throws at every read after a restart: needed reads the floor, 0, and the fault is reported once; S's commitment mined, R's watcher reports the same fault and builds no claim", async () => {
