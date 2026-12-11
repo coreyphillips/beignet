@@ -158,10 +158,14 @@ export function assetAnchorClaim(o: {
 		return groups;
 	};
 
-	/** One pass of the hook (3.1 with v1.1 MUST-1), under its key. */
+	/**
+	 * One pass of the hook (3.1 with v1.1 MUST-1), under its key; `pass`
+	 * names the top once its coins restore by name.
+	 */
 	const childOnce = async (
 		tip: number,
-		fundingValue: number
+		fundingValue: number,
+		pass: { resend: Transaction | null }
 	): Promise<Transaction | null> => {
 		// 1. A claim that counts a coin, else nothing.
 		const needs = needing();
@@ -187,6 +191,7 @@ export function assetAnchorClaim(o: {
 				}
 		}
 		const resend = sendable ? top : null;
+		pass.resend = resend;
 		// 4. The cadence (3.2): child 0 at once, then 6b2's from the top's
 		// locktime, by the earliest expiry of the claims that count.
 		const expiry = Math.min(
@@ -397,8 +402,16 @@ export function assetAnchorClaim(o: {
 			const busy = id + ':' + txid + ':anchor';
 			if (payments.running?.has(busy)) return null;
 			payments.running?.add(busy);
+			const pass: { resend: Transaction | null } = { resend: null };
 			try {
-				return await childOnce(at.tip, at.fundingValue);
+				return await childOnce(at.tip, at.fundingValue, pass);
+			} catch (e) {
+				// 3.2 with the diff review's MUST-1: a pass that builds no child
+				// sends the top again once its coins restore; its reason is
+				// reported once (here, so the watcher does not report it too).
+				if (!pass.resend) throw e;
+				payments.report?.(e instanceof Error ? e : Error(reason(e)));
+				return pass.resend;
 			} finally {
 				payments.running?.delete(busy);
 			}

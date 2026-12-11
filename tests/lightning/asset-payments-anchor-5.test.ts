@@ -14,6 +14,10 @@
  *   due pass, the rate unchanged at 10, child 1 priced from the commitment
  *   alone above child 0 (BIP 125), on child 0's other coin and a free
  *   coin, without the taken one.
+ * - N15c (5, v1.1 MUST-1, 3.2; the diff review's MUST-1): child 0
+ *   dropped; at the due pass the rate is 20 and every selection is
+ *   refused, so no pass builds a child: T1 once a pass, and child 0, whose
+ *   coins restore by name, is sent again at each.
  * - N3b (6, MUST-1's named limit, a mutant pin): the top's one-call
  *   restore fails once at the due pass (a server fault) while child 0
  *   stands: child 1, priced from the commitment alone, pays child 0's fee
@@ -201,6 +205,37 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			expect(f1).to.be.at.least(f0 + k1.virtualSize());
 			expect(f1 / k1.virtualSize()).to.be.above(f0 / k0.virtualSize());
 			expect(pooled(c, R, k1)).to.equal(true);
+		});
+	});
+
+	it('N15c (5, v1.1 MUST-1, 3.2; the diff review MUST-1). child 0 dropped; at the due pass the rate 20 and every selection refused: T1 once a pass, and child 0 sent again at each', async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [4_100, 4_100, 4_100, 4_100, 50_000] }
+			});
+			const R = c.R;
+			const { parent, k0, h } = await childZero(c);
+			await block(c, h + 5, { skip: true });
+			expect(pooled(c, R, k0), 'child 0 stands').to.equal(true);
+			c.drop(R, k0.getId());
+			// A wallet spent down to its kept coins: a re-bid's 'never' finds
+			// no coin, so no pass builds a child.
+			c.rate[R] = 20;
+			c.failSelects[R] = 1_000;
+			const t1 = linesOf(c, R, ANCHOR_WAITS).length;
+			for (const x of [h + 6, h + 7]) {
+				await block(c, x);
+				expect(anchorKids(c, R, parent), 'no child 1 at ' + x).to.have.length(
+					1
+				);
+				expect(pooled(c, R, k0), 'child 0 sent again at ' + x).to.equal(true);
+				c.drop(R, k0.getId());
+			}
+			expect(
+				linesOf(c, R, ANCHOR_WAITS).length - t1,
+				'T1 once a pass'
+			).to.equal(2);
 		});
 	});
 
