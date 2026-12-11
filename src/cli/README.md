@@ -954,7 +954,8 @@ and `remainingSats` subtracts it, so it is what the next payment can pass.
 |--------|---------|-------------|
 | `setDraining(enabled)` | `void` | Enable/disable drain mode. When enabled, every payment entry point (`payInvoice()`, `sendPaymentAsync()`, `sendKeysend()`, `payOffer()`) throws `SERVICE_DRAINING`. `payOffer()` re-checks after the invoice request, so a drain that starts during it still stops the payment. |
 | `isDraining()` | `boolean` | Whether the node is currently draining |
-| `hasPendingPayments()` | `boolean` | Whether there are in-flight payments, or other work a drained stop waits for: a direct-funding send, a swap's funding, and on a node with asset channels a forward with an asset leg in flight or an end of one its host has not taken |
+| `hasPendingPayments()` | `boolean` | Whether there are in-flight payments, or other work a drained stop waits for: a direct-funding send, a swap's funding, and on a node with asset channels a forward with an asset leg in flight or an end of one its host has not taken, and a channel of the private splice profile that holds (`drainHolds()`); a read of those holds that throws answers true. It moves nothing unless the node drains |
+| `drainHolds()` | `{ channelId: string; holds: string[] }[]` | The channels of the private splice profile that would still hold a drained stop, each with its holds (`htlcs`, `undeliveredOutcomes`, `forwardsInFlight`, `undeliveredForwardLegEnds`, `outbox`, `undelivered`, `roundInProgress`, `chainClaims`, `reconnect`, `unreadable`); `[]` on a node without asset channels. `POST /stop` with `drain` answers it as `held`, beside `timedOut` |
 
 #### Lifecycle
 
@@ -3069,7 +3070,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/recovery/rotate-guardians` | `{ guardians: [3 entries], confirm: true }` | Move this wallet to a new guardian set (one member or all three) with the channels running (wire 5.9): register with the incoming set under the current lease at the next generation, backfill, switch, retire the outgoing set. The env keeps naming the old set until updated; the journal's set is in force and the status route reports `configuredSetStale` |
 | POST | `/recovery/resolve-guardian` | `{ uri }` | A beignet node's `<node id>@host:port` to a guardian entry `<guardianId>@bolt8://<node id>@host:port`, by asking its guardian over a bolt8 session. Adopts nothing |
 | POST | `/recovery/capsule-guardians` | `{ confirm: true }` | The guardian set the best retrieved capsule names, INCLUDING transport credentials, as config-file entries for `recoveryGuardians`. The status route redacts credentials; this admin handoff is how a seed restore whose guardians need authentication gets them back. Nothing is adopted or persisted |
-| POST | `/stop` | `{ drain?, drainTimeoutMs? }` | Stop daemon. `drain: true` waits for in-flight payments before shutting down. |
+| POST | `/stop` | `{ drain?, drainTimeoutMs? }` | Stop daemon. `drain: true` waits for in-flight payments before shutting down (up to `drainTimeoutMs`, 60 s by default), and answers `timedOut` (the wait ended at the timeout with work pending) and `held` (the channels of the private splice profile that still held it, with their holds: `drainHolds()`). |
 
 ### Server-Sent Events (SSE)
 
