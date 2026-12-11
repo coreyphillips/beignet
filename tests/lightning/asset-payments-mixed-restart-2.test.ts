@@ -27,12 +27,16 @@ const CASES: {
 	generations: (5 | 6)[];
 	stop: (m: IMixedWorld) => Stop;
 	/**
-	 * History rows: none once the preimage is committed before the stop.
-	 * The restart's owed settle (settleForwardsOwedUpstream) runs while the
-	 * rebuilt overlay entry is not yet FULFILLED (its channel's persist
-	 * follows the upstream settle), and #2098's rule writes no row for a
-	 * fulfil settled before its outgoing entry reads FULFILLED, as for a
-	 * forward between two overlay channels (buildForwardingEvent).
+	 * History rows: none once the preimage is committed before the stop, a
+	 * named limit (these pins flip when it is fixed). After the preimage
+	 * commit, the restart's owed settle (settleForwardsOwedUpstream) runs
+	 * while the rebuilt overlay entry is not yet FULFILLED (its channel's
+	 * persist follows the upstream settle), and #2098's rule writes no row
+	 * for a fulfil settled before its outgoing entry reads FULFILLED, as for
+	 * a forward between two overlay channels (buildForwardingEvent). After
+	 * the outbox fulfil, C is connected and takes it before the crash, so
+	 * the restart drops the link as the incoming HTLC has left (Step 5b1's
+	 * rule, whatever the outgoing leg) and no settle reads the entry.
 	 */
 	history: number;
 }[] = [
