@@ -1272,6 +1272,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private readonly drainRounds = new Map<string, bigint>();
 	/**
+	 * #2187 Step 6d (diff review NOTE-3): the next height at which each
+	 * channel's drained stop last reported its fee round's start rejected
+	 * (T1), so a height reports it once.
+	 */
+	private readonly drainRoundFaults = new Map<string, bigint>();
+	/**
 	 * The close seen for a channel; `spends` lists the outpoints an asset
 	 * channel's close spent, or a released conversion's channel's (#2151
 	 * Step 4c2), as `txid:index`; `height` is the height the spend was
@@ -3145,8 +3151,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * the next height is this side's own, refused. With `move`, the
 	 * opener starts a fee round at the committed feerate there, once a
 	 * height a process, so an earlier build finds a committed round; its
-	 * throw is reported (T1). Throws what the store throws. The node reads
-	 * it by name (v1.1 NIT-1).
+	 * throw is reported (T1), once a height, and a start that wrote no
+	 * record is started again at the next read (diff review NOTE-3).
+	 * Throws what the store throws. The node reads it by name (v1.1
+	 * NIT-1).
 	 */
 	// @ts-ignore read only by the node, by name, so this file sees no read
 	private assetPaymentsDrainRead(
@@ -3189,10 +3197,27 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const feeratePerKw =
 				head.committed?.feerate ??
 				storage.loadFinalOpeningSession(idHex)!.terms.commitmentFeeratePerKw;
-			this.drainRounds.set(idHex, head.nextNumber);
+			const height = head.nextNumber;
+			const sequence = storage.readAssetSpliceJournal(idHex).sequence;
+			this.drainRounds.set(idHex, height);
 			this.startAssetSpliceUpdate(channelId, [
 				{ kind: 'fee', feeratePerKw }
-			]).catch((err: unknown): void =>
+			]).catch((err: unknown): void => {
+				// #2187 Step 6d (diff review NOTE-3): a start that wrote no
+				// record formed no round (the peer offline, the funding not yet
+				// verified), so the next poll starts it again; one that formed a
+				// round stays once a height. A read that throws keeps the mark.
+				try {
+					if (
+						this.drainRounds.get(idHex) === height &&
+						storage.readAssetSpliceJournal(idHex).sequence === sequence
+					)
+						this.drainRounds.delete(idHex);
+				} catch {
+					// Once a height, as a round that formed.
+				}
+				if (this.drainRoundFaults.get(idHex) === height) return;
+				this.drainRoundFaults.set(idHex, height);
 				this.emitContained(
 					'error',
 					channelId,
@@ -3201,8 +3226,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						' (channel ' +
 						idHex +
 						')'
-				)
-			);
+				);
+			});
 		}
 		return { ...read, own };
 	}

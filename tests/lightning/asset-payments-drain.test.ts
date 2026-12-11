@@ -32,7 +32,10 @@
  *   `checkAssetUpdate` refuses the add once): S holds `roundInProgress`
  *   (CM's read `own: 'opener'`), R does not; `move` starts one fee round at
  *   the committed feerate, once a height, which commits, then `reconnect`,
- *   then `[]`. With the start rejecting: T1 once, as CM's `error`.
+ *   then `[]`. With the start rejecting: T1 once, as CM's `error`; a
+ *   start that wrote no record starts again at the next read (diff
+ *   review NOTE-3). D5c, the peer offline at the first start, is in
+ *   `asset-payments-drain-2.test.ts`.
  * - D5b (6, v1.1 MUST-3): S's own dropped record (the pair lost before R's
  *   ack, as B's world of `asset-payments-going-back.test.ts`), its
  *   replacement held back by unverified funding: S holds `roundInProgress`
@@ -441,7 +444,7 @@ describe("Routed asset payments: the drained stop's read (#2187 Step 6d, section
 		});
 	});
 
-	it("D5 (5). S's own refused record: S holds roundInProgress, R does not; move starts one fee round at the committed feerate, once a height, which commits, then reconnect, then []; a rejected start is T1 once", async () => {
+	it("D5 (5). S's own refused record: S holds roundInProgress, R does not; move starts one fee round at the committed feerate, once a height, which commits, then reconnect, then []; a rejected start is T1 once, and starts again at the next read when it formed no round", async () => {
 		await withPaymentsSwitch(async () => {
 			w = await profileNodePair(s, { generation: 5 });
 			const refusing = refuseAddOnce(w);
@@ -518,7 +521,12 @@ describe("Routed asset payments: the drained stop's read (#2187 Step 6d, section
 			expect(t1[0]).to.contain(
 				T1_DRAIN + 'start down (channel ' + w.p.id + ')'
 			);
-			expect(starts.calls, 'once a height').to.have.length(1);
+			// Diff review NOTE-3: the stub's rejection wrote no record, so the
+			// next read starts the round again; T1 stays once a height.
+			expect(
+				starts.calls,
+				'again at the next read, no round formed'
+			).to.have.length(2);
 			expect(both(w), 'still held').to.deep.equal([['roundInProgress'], []]);
 		});
 	});

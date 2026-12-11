@@ -4,6 +4,12 @@
  * the faults and the guards, over 4b's `profileNodePair` (the reads are
  * LN's `assetPaymentsDrain`, reached through helpers/asset-payments-drain.ts).
  *
+ * - D5c (6, pin, diff review NOTE-3; control D5): S's own refused record
+ *   at the next height with the link cut: `move`'s fee round start
+ *   rejects (the peer offline) and wrote no record, so T1 is reported
+ *   once and the next read starts it again; after the reconnect the next
+ *   read's round commits. A fee round that formed and that R's host
+ *   refused is not started again at its height.
  * - D6 (6): the acceptor's own refused record at the next height (the
  *   opener's host refuses its fulfil round): CM's read answers
  *   `own: 'acceptor'`, and the acceptor holds `['outbox']`, not
@@ -62,12 +68,14 @@ import { generateFinalGeneration } from './helpers/final-generation';
 import { boundParticipant } from './helpers/final-opening-signing';
 import { fundReadyPair } from './helpers/final-update-pair';
 import {
+	T1_DRAIN,
 	countDrainReads,
 	countRecycles,
 	drainOf,
 	drainReadOf,
 	holdsOf,
 	recycled,
+	updatesOf,
 	ZERO_ID
 } from './helpers/asset-payments-drain';
 
@@ -88,6 +96,41 @@ function infoOf(
 	};
 }
 
+/**
+ * R's host refuses the next round that carries a change of each kind set
+ * true, once a kind (as D5's `refuseAddOnce`).
+ */
+function refuseOnce(w: IProfileNodePair): Record<string, boolean> {
+	const host = w.p.dualFunding[w.receiver.side] as unknown as {
+		checkAssetUpdate?: (round: { changes: { kind: string }[] }) => unknown;
+	};
+	const was = host.checkAssetUpdate;
+	const refusing: Record<string, boolean> = {};
+	host.checkAssetUpdate = (round: { changes: { kind: string }[] }): unknown => {
+		const kind = round.changes.find((c): boolean => refusing[c.kind])?.kind;
+		if (kind) {
+			refusing[kind] = false;
+			throw new Error('No units');
+		}
+		return was?.(round);
+	};
+	return refusing;
+}
+
+/** The calls of a side's update transport `start`, passed through. */
+function countStarts(m: ChannelManager): { calls: number } {
+	const t = updatesOf(m) as unknown as {
+		start(id: string, changes: unknown): Promise<void>;
+	};
+	const count = { calls: 0 };
+	const start = t.start.bind(t);
+	t.start = (id: string, changes: unknown): Promise<void> => {
+		count.calls++;
+		return start(id, changes);
+	};
+	return count;
+}
+
 /** The drain read as plain entries: hex ids and holds. */
 const entriesOf = (
 	entries: { channelId: Buffer; holds: string[] }[]
@@ -97,7 +140,7 @@ const entriesOf = (
 		holds: [...e.holds]
 	}));
 
-describe("Routed asset payments: the drained stop's read, the acceptor's own record, faults and guards (#2187 Step 6d, section 11 with v1.1, D1f, D6, D9, D9b, G2, G3)", function () {
+describe("Routed asset payments: the drained stop's read, the acceptor's own record, faults and guards (#2187 Step 6d, section 11 with v1.1, D1f, D5c, D6, D9, D9b, G2, G3)", function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-drain-2-');
@@ -162,6 +205,72 @@ describe("Routed asset payments: the drained stop's read, the acceptor's own rec
 				expect(recycled(counts), 'no further recycle').to.equal(2);
 			});
 		});
+
+	it("D5c (6, pin, diff review NOTE-3; control D5). S's own refused record with the peer offline: move's fee round start rejects, T1 once, and starts again at the next read; reconnected, the next read's round commits; a round the peer refuses is started once a height", async () => {
+		await withPaymentsSwitch(async () => {
+			const w = await profileNodePair(s, { generation: 6 });
+			open.push(w);
+			const S = w.sender,
+				id = w.p.channelId;
+			const refusing = refuseOnce(w);
+			const pay = async (tag: string): Promise<string | undefined> => {
+				const inv = w.receiver.node.createInvoice({
+					amountMsat: 5_000n,
+					description: tag
+				});
+				payInvoice(w, inv);
+				await w.settle();
+				return internals(S.node).payments.get(inv.paymentHash.toString('hex'))
+					?.status;
+			};
+			expect(await pay('d5c-a')).to.equal('COMPLETED');
+			refusing.add = true;
+			expect(await pay('d5c-b'), 'refused').to.equal('FAILED');
+			const next = S.store.assetSpliceUpdateHead(w.p.id).nextNumber;
+			expect(holdsOf(S.node, id)).to.deep.equal(['roundInProgress']);
+			const starts = countStarts(S.manager);
+			const before = w.managerErrors[S.side].length;
+			const t1 = (): string[] =>
+				w.managerErrors[S.side]
+					.slice(before)
+					.filter((m): boolean => m.includes(T1_DRAIN));
+			w.cut();
+			holdsOf(S.node, id, true);
+			await w.settle();
+			holdsOf(S.node, id, true);
+			await w.settle();
+			expect(starts.calls, 'started again: no round formed').to.equal(2);
+			expect(t1(), 'T1 once').to.have.length(1);
+			expect(
+				S.store.assetSpliceUpdateHead(w.p.id).nextNumber,
+				'nothing formed'
+			).to.equal(next);
+			await w.reconnect();
+			expect(holdsOf(S.node, id, true)).to.deep.equal(['roundInProgress']);
+			await w.settle();
+			expect(starts.calls, 'the third start').to.equal(3);
+			expect(
+				S.store.assetSpliceUpdateHead(w.p.id).nextNumber,
+				'the fee round committed'
+			).to.equal(next + 1n);
+			expect(holdsOf(S.node, id)).to.deep.equal(['reconnect']);
+
+			// A round that formed and the peer refused: once a height.
+			refusing.add = true;
+			expect(await pay('d5c-c'), 'refused again').to.equal('FAILED');
+			expect(holdsOf(S.node, id)).to.deep.equal(['roundInProgress']);
+			refusing.fee = true;
+			holdsOf(S.node, id, true);
+			await w.settle();
+			expect(refusing.fee, 'the fee round formed and was refused').to.equal(
+				false
+			);
+			holdsOf(S.node, id, true);
+			await w.settle();
+			expect(starts.calls, 'once a height').to.equal(4);
+			expect(holdsOf(S.node, id)).to.deep.equal(['roundInProgress']);
+		});
+	});
 
 	it("D6 (6). the acceptor's own refused record at the next height: CM's read answers own 'acceptor', the acceptor holds ['outbox'] and not roundInProgress; once the fulfil commits, ['reconnect']", async () => {
 		await withPaymentsSwitch(async () => {
