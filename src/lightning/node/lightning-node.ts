@@ -5492,19 +5492,66 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the claim buffer from its expiry; and no other HTLC the info lists is
 	 * within the ledger's window, which no round can leave. A splice under
 	 * construction is not read: rounds wait for it. A read that throws is
-	 * 'channel'.
+	 * 'channel'. With `closing` (settleHeldHtlc only), parts that each read
+	 * on the chain are judged by their own reads instead (#2187 Step 7,
+	 * section 3.1).
 	 */
 	private profileFulfilRefusal(
 		channelId: Buffer,
-		parts: readonly { htlcId: bigint; paymentHash: Buffer }[]
+		parts: readonly { htlcId: bigint; paymentHash: Buffer }[],
+		closing = false
 	): { reason: string; failureCode: number } | undefined {
 		const channel = { reason: 'channel', failureCode: TEMPORARY_NODE_FAILURE };
 		try {
+			// #2187 Step 7 (section 3.1 with v1.1 MUST-1): on a closing channel
+			// no round runs, so the window is not read; the claim by decision
+			// takes each part, so it needs the claim buffer at the chain's tip,
+			// which a start does not know before its first block (6a's rule).
+			const hex = channelId.toString('hex');
+			const reads = closing
+				? parts.map(
+						(part): ReturnType<ChannelManager['assetPaymentsReceivedHtlc']> =>
+							this.owedHeldForwardFailures.has(`${hex}:${part.htlcId}`)
+								? undefined
+								: this.channelManager.assetPaymentsReceivedHtlc(
+										channelId,
+										part.htlcId
+								  )
+				  )
+				: [];
+			if (
+				reads.length > 0 &&
+				reads.every((r): boolean => r?.onChain === true)
+			) {
+				if (
+					reads.some(
+						(r, i): boolean =>
+							!r ||
+							r.resolved !== undefined ||
+							!r.paymentHash.equals(parts[i].paymentHash)
+					)
+				)
+					return { reason: 'part', failureCode: TEMPORARY_NODE_FAILURE };
+				const height = this.currentBlockHeight;
+				const claimBuffer = Math.max(
+					INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+					this.htlcSafetyMargin
+				);
+				if (
+					!this.chainTipSeen ||
+					height <= 0 ||
+					reads.some((r): boolean => r!.cltvExpiry - height <= claimBuffer)
+				)
+					return {
+						reason: 'expiry',
+						failureCode: INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+					};
+				return undefined;
+			}
 			if (!this.channelManager.assetPaymentsReceiving(channelId)?.now)
 				return channel;
 			const info = this.channelManager.assetPaymentsChannelInfo(channelId);
 			if (!info) return channel;
-			const hex = channelId.toString('hex');
 			const listed = parts.map((part): IAuxiliaryChannelHtlc | undefined =>
 				this.owedHeldForwardFailures.has(`${hex}:${part.htlcId}`)
 					? undefined
@@ -28100,17 +28147,37 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// counted together, 2 each, unless their hash is decided; the parts
 		// stay held and the settle may be asked again.
 		const firstProfile = held.find((h): boolean => profileKeys.has(keyOf(h)));
+		// #2187 Step 6c4 (5.3): one entry a held part of the profile.
+		const profileParts = held
+			.filter((h): boolean => profileKeys.has(keyOf(h)))
+			.map((h): Buffer => h.channelId);
+		// #2187 Step 7 (section 3.3 with v1.1 MUST-3): on a closing channel
+		// the claim is the payment's only way in, so its coins are checked
+		// whatever requireFeeCoinsToSettle says. A read that throws counts as
+		// closing, which refuses rather than settles.
+		const closingPart = (): boolean =>
+			held.some((h): boolean => {
+				if (!profileKeys.has(keyOf(h))) return false;
+				try {
+					return (
+						this.channelManager.assetPaymentsReceivedHtlc(h.channelId, h.htlcId)
+							?.onChain === true
+					);
+				} catch {
+					return true;
+				}
+			});
 		if (
 			firstProfile &&
 			!completedHash &&
-			this.feeCoinsShortForSettle(
+			(this.feeCoinsShortForSettle(
 				firstProfile.channelId,
 				2 * profileKeys.size,
-				// #2187 Step 6c4 (5.3): one entry a held part of the profile.
-				held
-					.filter((h): boolean => profileKeys.has(keyOf(h)))
-					.map((h): Buffer => h.channelId)
-			)
+				profileParts
+			) ||
+				(closingPart() &&
+					this.profileSponsorShort(2 * profileKeys.size, profileParts) !==
+						undefined))
 		)
 			throw new FixedOutputFeeError(
 				'FEE_COINS_SHORT',
@@ -28150,8 +28217,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				group.parts.push({ htlcId: h.htlcId, paymentHash });
 				byChannel.set(hex, group);
 			}
+			// #2187 Step 7 (section 3.2): a part on a closing channel settles
+			// by decision, its fulfil written and claimed on the chain (6a).
 			for (const { channelId, parts } of byChannel.values())
-				if (this.profileFulfilRefusal(channelId, parts))
+				if (this.profileFulfilRefusal(channelId, parts, true))
 					throw new Error(PROFILE_RECEIVE_TEXTS.notNow);
 			if (record) {
 				const bound = this.heldResolutions.get(hashHex);
