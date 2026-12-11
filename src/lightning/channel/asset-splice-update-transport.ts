@@ -1503,15 +1503,16 @@ export class AssetSpliceUpdateTransport {
 			if (this.payments?.enabled(id)) {
 				this.outboxed.add(id);
 				this.queuePump(id);
-			}
-			// #2187 Step 6d (1.2 with v1.1 MUST-1): the replay ran on this
-			// connection, so a missing revocation went again; the drained
-			// stop clears its reconnect at this height. A read that throws
-			// records nothing, so the stop holds (never reads clear).
-			try {
-				this.resumed.set(id, this.head(id).nextNumber);
-			} catch {
-				// The next resume records it.
+				// #2187 Step 6d (1.2 with v1.1 MUST-1): the replay ran on this
+				// connection, so a missing revocation went again; the drained
+				// stop clears its reconnect at this height. Only on a channel
+				// of the profile, the stop's, so no other channel reads more. A
+				// read that throws records nothing, so the stop holds.
+				try {
+					this.resumed.set(id, this.head(id).nextNumber);
+				} catch {
+					// The next resume records it.
+				}
 			}
 		}).catch((e): void => this.failed(id, e));
 	}
