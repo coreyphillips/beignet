@@ -5286,11 +5286,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * Whether a held hash's incoming payment is already COMPLETED, with the
 	 * switch on: no give-up or cancel meets that decision (#2187 Step 4b,
-	 * v1.1 MUST-3).
+	 * v1.1 MUST-3). Only for a host that declares the payments version, so
+	 * an overlay hold of any other node is given up as before (#2187 Step
+	 * 6d, 4.2).
 	 */
 	private profileHoldDecided(hashHex: string): boolean {
 		return (
-			assetSplicePayments.enabled &&
+			this.profilePaymentsOn() &&
 			this.payments.get(hashHex)?.status === PaymentStatus.COMPLETED
 		);
 	}
@@ -31671,9 +31673,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				// part with no Channel, on a channel of the private splice
 				// profile, whose admission throws is refused; the record is its
 				// decision and the block's re-drive admits it. A Channel's throw,
-				// and any with the switch off, is as before.
+				// and any with the switch off, is as before; so is any for a host
+				// that declares no payments version (#2187 Step 6d, 4.2).
 				if (
-					!assetSplicePayments.enabled ||
+					!this.profilePaymentsOn() ||
 					this.channelManager.getChannel(part.channelId)
 				)
 					throw err;

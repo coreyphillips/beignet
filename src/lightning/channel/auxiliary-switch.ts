@@ -62,9 +62,10 @@ export const auxiliaryPartsSent = { enabled: true };
 
 /**
  * Whether this build carries routed asset payments over asset channels of
- * the private splice profile (issue #2187). Off until Step 6, when an HTLC
- * of such a channel is defended on the chain. While off no init carries bit
- * 465, so every update round is version 1. Tests turn it on to reach
- * version 2 rounds; nothing else may, and the package does not export it.
+ * the private splice profile (issue #2187). On since Step 6d, once an HTLC
+ * of such a channel is defended on the chain and a drained stop can take a
+ * node back. A node uses it only with a host that declares
+ * `assetSplicePaymentsVersion` 1. Tests turn it off to reach the earlier
+ * behavior; nothing else may, and the package does not export it.
  */
-export const assetSplicePayments = { enabled: false };
+export const assetSplicePayments = { enabled: true };
