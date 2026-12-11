@@ -33,6 +33,10 @@
  *   starts while the first pass's hook selects child 0's coins: the
  *   superseded pass records child 0 and broadcasts nothing; after the
  *   provider's next read a later pass sends it.
+ * - N2b (5, the diff review's NOTE-4, a pin of the worker's mutant
+ *   A-SCRIPT): `assetAnchorClaim` with S's commitment's match and R's
+ *   keys builds R's anchor claim; over a copy of the commitment whose
+ *   anchor output is another key's anchor, it builds none.
  * - N16 (5, v1.1 SHOULD-1): child 0 on S's commitment, then both dropped;
  *   R's own commitment at height 0: child 0 of `anchorLocal` on S's child
  *   0's two coins restored by name (no selection), the kept coins
@@ -53,6 +57,12 @@ import { chainOf, PERMISSIVE } from './helpers/asset-payments-chain';
 import { electrumScriptHash } from './helpers/auxiliary-chain';
 import { pay } from './helpers/asset-payments-sponsor';
 import { paid, pooled } from './helpers/asset-payments-raise';
+import { assetAnchorClaim } from '../../src/lightning/chain/asset-anchor-child';
+import { matchedAssetPayoutViews } from '../../src/lightning/chain/asset-splice-output-view';
+import { deriveChannelKeys } from '../../src/lightning/keys/wallet-keys';
+import { getPublicKey } from '../../src/lightning/crypto/ecdh';
+import { buildTaprootAnchorOutput } from '../../src/lightning/script/commitment-taproot';
+import { createHash } from 'crypto';
 import {
 	heldWorld,
 	held,
@@ -398,6 +408,46 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			await block(c, c.book.tip + 1);
 			expect(pooled(c, R, k0), 'a later pass sends it').to.equal(true);
 			expect(anchorKids(c, R, parent)).to.have.length(1);
+		});
+	});
+
+	it("N2b (5, the diff review's NOTE-4; a pin of the worker's mutant A-SCRIPT). an anchor output of another key builds no anchor claim", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
+			const R = c.R;
+			c.refuseFulfils(R);
+			await pay(c, 0);
+			const parent = c.exit(c.S);
+			const store = c.store(R);
+			const id = c.w.p.id;
+			const [match] = matchedAssetPayoutViews(store, id, parent);
+			const opening = store.loadFinalDaemonOpening(id)!;
+			const keys = deriveChannelKeys(
+				(c.manager(R) as Any).config.finalOpening.root,
+				1,
+				opening.session.channelKeyIndex
+			);
+			const claim = (tx: Transaction): unknown =>
+				assetAnchorClaim({
+					storage: store,
+					id,
+					parent: tx,
+					match,
+					keys,
+					rate: 10,
+					payments: { decided: (): undefined => undefined },
+					claims: []
+				});
+			const { index } = anchorOf(c, R, parent);
+			expect(
+				(claim(parent) as { outputIndex?: number } | undefined)?.outputIndex,
+				"R's anchor"
+			).to.equal(index);
+			const other = Transaction.fromBuffer(parent.toBuffer());
+			other.outs[index].script = buildTaprootAnchorOutput(
+				getPublicKey(createHash('sha256').update('another key').digest())
+			).output;
+			expect(claim(other), "another key's anchor").to.equal(undefined);
 		});
 	});
 
