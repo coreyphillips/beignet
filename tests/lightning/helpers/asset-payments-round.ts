@@ -70,6 +70,23 @@ export async function withPaymentsSwitch<T>(
 	}
 }
 
+/**
+ * Run `fn` with the switch off, restoring it after (#2187 Step 6d, 4.3):
+ * a guard that pins the earlier behavior turns the switch off itself.
+ */
+export async function withPaymentsSwitchOff<T>(
+	fn: () => Promise<T> | T
+): Promise<T> {
+	const s = paymentsSwitch();
+	const before = s.enabled;
+	s.enabled = false;
+	try {
+		return await fn();
+	} finally {
+		s.enabled = before;
+	}
+}
+
 /** `Feature.OPTION_ASSET_SPLICE_PAYMENTS` (section 1). */
 export function paymentsFeature(): number {
 	const bit = (Feature as unknown as Record<string, number | undefined>)
