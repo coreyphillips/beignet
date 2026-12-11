@@ -905,6 +905,8 @@ const PROFILE_RECEIVE_TEXTS = {
  * #2187 Step 5a (section 12 with v1.1): the texts of a forward whose
  * outgoing leg is an asset channel of the private splice profile, each an
  * asset_forward_declined reason. Not exported, as PROFILE_PAYMENT_TEXTS.
+ * P3 was retired by #2187 Step 7 (section 1.4): a forward between the
+ * overlay and the profile is taken both ways.
  */
 const PROFILE_FORWARD_TEXTS = {
 	/** P1, after "the terms are refused: ". */
@@ -913,9 +915,6 @@ const PROFILE_FORWARD_TEXTS = {
 	/** P2, the same, for an overlay leg. */
 	overlayTerms:
 		'outgoingHtlc carries allocations or a host record, which only a channel of the private splice profile takes',
-	/** P3: overlay in, profile out (Step 7's). */
-	mixed:
-		'a forward between an asset channel of the overlay and a channel of the private splice profile is not taken',
 	/** P4: a plain final inbound toward the overlay. */
 	plainFinal:
 		'a forward from a plain final channel goes on only over a channel of the private splice profile',
@@ -33309,18 +33308,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// section 2). A channel of the private splice profile's alias, for a
 		// bitcoin leg too, only to ask its host (#2187 Step 5a, section 3):
 		// forwardHtlcOnto refuses it without the host's terms. A profile
-		// incoming leg resolves one too (#2187 Step 5b2, section 1).
+		// incoming leg resolves one too (#2187 Step 5b2, section 1), and so
+		// does an overlay incoming leg, which never resolves a plain final
+		// alias (#2187 Step 7, section 1.1).
 		let profileOut = false;
+		const profileAlias = (): Buffer | undefined => {
+			const id = this.profileForwardChannel(scidHex);
+			profileOut = id !== undefined;
+			return id;
+		};
 		const outChannelId =
 			peerChannelId ??
 			this.scidToChannelId.get(scidHex) ??
-			((!assetIncoming || assetIncoming.kind === 'profile') && !isBlindedForward
-				? this.finalForwardChannel(scidHex) ??
-				  ((id: Buffer | undefined): Buffer | undefined => {
-						profileOut = id !== undefined;
-						return id;
-				  })(this.profileForwardChannel(scidHex))
-				: undefined);
+			(isBlindedForward
+				? undefined
+				: !assetIncoming || assetIncoming.kind === 'profile'
+				? this.finalForwardChannel(scidHex) ?? profileAlias()
+				: profileAlias());
 		if (!outChannelId && assetIncoming) {
 			// Issue #2098, step 4: a short channel id no channel of this node
 			// has may be one its host gave a quote, in the hint of an asset
@@ -37866,7 +37870,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * channel did not use, for a later HTLC of that id to inherit. Only when
 	 * a write inside the add took the link already is its delete staged with
 	 * the failure. Then the incoming HTLC fails back, and the host, which
-	 * answered with terms, is told the outgoing leg was never offered.
+	 * answered with terms, is told the outgoing leg was never offered. A
+	 * profile incoming leg's sponsor coins are counted only once the add
+	 * answered ok (#2187 Step 7, section 1.6).
 	 */
 	private addForwardOverAssetChannel(
 		ctx: {
@@ -37956,12 +37962,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		});
 		// Issue #2098, step 6: its timeout has a deadline from now on.
 		this.pushForwardTimeoutDeadlines();
-		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
-		// coins kept now.
-		if (ctx.incoming?.kind === 'profile') {
-			this.sponsorTaken(ctx.inChannelId, 2);
-			this.renewSponsorCoins(ctx.inChannelId);
-		}
 		// The host's records and carrier stay with the outgoing HTLC, which
 		// the link ties to the incoming one.
 		const link: RecoveryMutation = {
@@ -38055,6 +38055,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			);
 			return;
 		}
+		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
+		// coins kept now. Only after the add answered ok, as the profile
+		// branch counts, since a throw or a refusal above offers nothing
+		// (#2187 Step 7, section 1.6).
+		if (ctx.incoming?.kind === 'profile') {
+			this.sponsorTaken(ctx.inChannelId, 2);
+			this.renewSponsorCoins(ctx.inChannelId);
+		}
 		this.emit(
 			'htlc:forward',
 			ctx.inChannelId,
@@ -38085,7 +38093,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the incoming one in one write (addForwardOverAssetChannel). A host that
 	 * answered with terms is told when the forward is refused after that; one
 	 * that threw or answered undefined is told nothing. A profile incoming leg
-	 * goes on over another channel of the profile (#2187 Step 5b2).
+	 * goes on over another channel of the profile (#2187 Step 5b2) or of the
+	 * overlay, and an overlay incoming leg over a channel of the profile
+	 * (#2187 Step 7, sections 1.2 and 1.3).
 	 */
 	private forwardAssetIntoAsset(ctx: {
 		inChannelId: Buffer;
@@ -38118,19 +38128,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				reason
 			});
 		};
-		// #2187 Step 5b1 (section 2): a profile inbound named onto the
-		// overlay is Step 7's, refused before anything is written. One named
-		// onto the profile takes 5a's pre-check below (#2187 Step 5b2,
-		// section 2).
-		if (
-			ctx.named &&
-			ctx.incoming.kind === 'profile' &&
-			this.channelManager.getChannel(ctx.named)
-		) {
-			log(PROFILE_FORWARD_TEXTS.mixed);
-			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
-			return;
-		}
+		// #2187 Step 7 (section 1.2): a profile inbound named onto the
+		// overlay takes the overlay's pre-check, as an overlay inbound does;
+		// its sponsor coins were counted before the ask. One named onto the
+		// profile takes 5a's pre-check below (#2187 Step 5b2, section 2).
 		if (ctx.named) {
 			const refusal = this.assetForwardChannelRefusal(
 				ctx.named,
@@ -38272,33 +38273,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.askedTermsOf(ctx)
 			);
 		};
-		// #2187 Step 5b1 (section 2): a profile inbound's quote leads back
-		// over its own channel or to the overlay (Step 7's); each is refused
-		// after the terms. Another channel of the profile goes on (#2187 Step
-		// 5b2, section 2).
-		if (
-			ctx.incoming.kind === 'profile' &&
-			(outChannelId.equals(ctx.inChannelId) ||
-				this.channelManager.getChannel(outChannelId))
-		) {
-			refuseAfterTerms(
-				outChannelId.equals(ctx.inChannelId)
-					? 'outgoingChannel is the asset channel the HTLC came in on'
-					: PROFILE_FORWARD_TEXTS.mixed,
-				TEMPORARY_CHANNEL_FAILURE
-			);
-			return;
-		}
-		// #2187 Step 5a (section 10): overlay in, profile out is Step 7's.
-		if (ctx.incoming.kind !== 'profile' && read.outgoingHtlc?.allocations) {
-			refuseAfterTerms(PROFILE_FORWARD_TEXTS.mixed, TEMPORARY_CHANNEL_FAILURE);
-			return;
-		}
 		const outPolicy = this.getForwardingPolicyForChannel(outChannelId);
 		if (!ctx.named) {
 			// A quote leads to another asset channel of this node, never back
 			// over the one the HTLC came in on, and the forward passes the
-			// policy of the channel the host named, as any forward does.
+			// policy of the channel the host named, as any forward does. From
+			// #2187 Step 7 (section 1.3) a quote of either kind of inbound may
+			// name either kind of channel, so this is the profile inbound's
+			// refusal of its own channel too.
 			if (outChannelId.equals(ctx.inChannelId)) {
 				refuseAfterTerms(
 					'outgoingChannel is the asset channel the HTLC came in on',
