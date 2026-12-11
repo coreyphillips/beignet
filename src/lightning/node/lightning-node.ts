@@ -2078,12 +2078,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	>();
 	/** The channels (and '' for the whole read) whose fault was reported (T3). */
 	private readonly sponsorFaults = new Set<string>();
-	/**
-	 * #2187 Step 6d (2.3 with v1.1 SHOULD-4): the closed channels the sponsor
-	 * walk passes over, once a good read on the watcher's count read 0 and
-	 * held nothing; a restart reads each once again.
-	 */
-	private readonly sponsorSettled = new Set<string>();
 	/** #2187 Step 6d (2.2): the profile's channels read at a height, for the two per-block scans. */
 	private profileBlockList?: { height: number; ids: Buffer[] };
 	/**
@@ -34672,13 +34666,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			for (const o of storage?.loadFinalDaemonOpenings() ?? []) {
 				const hex = o.candidate.channelId;
 				listed.add(hex);
-				// #2187 Step 6d (2.3 with v1.1 SHOULD-4): a settled closed
-				// channel adds nothing to either sum.
-				if (this.sponsorSettled.has(hex)) {
-					this.sponsorChannels.delete(hex);
-					this.sponsorTakenSince.delete(hex);
-					continue;
-				}
 				const id = Buffer.from(hex, 'hex');
 				let read = this.sponsorChannels.get(hex);
 				try {
@@ -34711,19 +34698,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					};
 					this.sponsorChannels.set(hex, read);
 					this.sponsorTakenSince.delete(hex);
-					// 2.3 with v1.1 SHOULD-4: closed 6 deep, and the watcher's
-					// count (never the ledger's, blind to penalties) reads 0
-					// with nothing held: passed over from the next walk.
-					if (
-						counted.chain &&
-						read.count === 0 &&
-						read.held.size === 0 &&
-						this.channelManager['finalChannelClosed'](
-							hex,
-							this.currentBlockHeight
-						)
-					)
-						this.sponsorSettled.add(hex);
+					// #2187 Step 6d (2.3): a closed channel is read here still.
+					// Its count can read 0 with nothing held while a claim is
+					// yet to come (the delayed claim of a second-level output
+					// after its delay, the penalty of a second-level spend the
+					// peer makes later), and that claim's coins must be held.
 				} catch (err) {
 					fault(hex, id, err);
 					if (!read) short = true;
@@ -34771,17 +34750,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * both commitments' HTLCs and the pending adds of its ledger. #2187
 	 * Step 6c4 (5.2): on the ledger a count above 0 adds the anchor child's
 	 * coins for the HTLCs listed at `rate`, and `htlcs` names them (0 on
-	 * the chain, whose anchor claim counts the same coins). `chain` says
-	 * the watcher counted (#2187 Step 6d, 2.3 with v1.1 SHOULD-4).
+	 * the chain, whose anchor claim counts the same coins).
 	 */
 	private sponsorChannelCount(
 		storage: SqliteStorage,
 		id: Buffer,
 		hex: string,
 		rate: number
-	): { count: number; htlcs: number; chain: boolean } {
+	): { count: number; htlcs: number } {
 		const onChain = this.chainWatcher?.['finalSponsorNeed'](hex);
-		if (onChain !== undefined) return { count: onChain, htlcs: 0, chain: true };
+		if (onChain !== undefined) return { count: onChain, htlcs: 0 };
 		const box = assetUpdateOutbox(storage, hex);
 		const htlcs = [
 			...(box.head.committed?.htlcs ?? []).map(
@@ -34811,8 +34789,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		);
 		return {
 			count: count && count + assetAnchorCoins(htlcs.length, rate),
-			htlcs: htlcs.length,
-			chain: false
+			htlcs: htlcs.length
 		};
 	}
 
@@ -42180,11 +42157,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * #2187 Step 6d (1.1 with v1.1 SHOULD-3): whether a closing channel's
 	 * chain claims hold the drained stop: its last good sponsor read counts
 	 * a coin or holds one, or it has no good read in this process, or a
-	 * settle or forward took coins for it since that read. A settled
-	 * channel holds nothing.
+	 * settle or forward took coins for it since that read.
 	 */
 	private drainChainClaims(hex: string): boolean {
-		if (this.sponsorSettled.has(hex)) return false;
 		const read = this.sponsorChannels.get(hex);
 		return (
 			!read ||
