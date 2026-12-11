@@ -27,12 +27,18 @@
  * - N19 (6) (guard, green at base; control N18): S's own payment's
  *   timeout only (R holds it): S's commitment in S's mempool: no child,
  *   S's `needed` 0.
+ * - N20 (5, pin, diff review NOTE-2; control N18): S's revoked commitment
+ *   at the state that held a paid HTLC with a 50,000 sat carrier, in R's
+ *   mempool: R's penalty of it pays its own fee and has no deadline mark
+ *   (the cheater's delay is its deadline, not the commitment's
+ *   confirmation), R's `needed` is 0 with a coin of 4,100, and no child
+ *   once a 20,000 coin is funded (red: `needed` 2, then child 0).
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
 import { expect } from 'chai';
-import type { Transaction } from 'bitcoinjs-lib';
+import { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	withPaymentsSwitch,
@@ -40,7 +46,8 @@ import {
 } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { outputOfValue, PERMISSIVE } from './helpers/asset-payments-chain';
-import { payInvoice } from './helpers/asset-payments-node';
+import { internals, payInvoice } from './helpers/asset-payments-node';
+import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
 import { pay } from './helpers/asset-payments-sponsor';
 import {
 	heldWorld,
@@ -80,7 +87,7 @@ function endsOf(c: IHeldWorld, i: 0 | 1, funding: string): string[] {
 		.map((r) => r.raw);
 }
 
-describe('Routed asset payments: the anchor groups end once and behind the switch, and a self-paying claim takes a child (#2187 Step 6d, section 11 with v1.1, A5, A6, N18, N19)', function () {
+describe('Routed asset payments: the anchor groups end once and behind the switch, and a self-paying claim takes a child (#2187 Step 6d, section 11 with v1.1, A5, A6, N18, N19, N20)', function () {
 	this.timeout(90000);
 	withAssetOpens();
 	const s = scratch('asset-payments-anchor-8-');
@@ -229,6 +236,50 @@ describe('Routed asset payments: the anchor groups end once and behind the switc
 			await block(c, c.book.tip + 1);
 			expect(anchorKids(c, S, parent), 'no child').to.deep.equal([]);
 			expect(status(c, S).needed, 'count 0').to.equal(0);
+		});
+	});
+
+	it("N20 (5, pin, diff review NOTE-2; control N18). S's revoked commitment whose HTLC's 50,000 sat carrier pays R's penalty, in R's mempool: the penalty has no deadline, R's needed 0 with a coin too small for a child, and no child once a coin is funded", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await heldWorld(s, { generation: 5, coins: { R: [4_100] } });
+			const R = c.R;
+			const inv = c.w.receiver.node.createInvoice({
+				amountMsat: 5000n,
+				description: 'n20'
+			});
+			payInvoice(c.w, inv, { wireAmountMsat: 50_000_000n });
+			await c.w.settle();
+			expect(
+				internals(c.w.sender.node).payments.get(inv.paymentHash.toString('hex'))
+					?.status,
+				'paid, so the state with the HTLC is revoked'
+			).to.equal('COMPLETED');
+			// R's copy of S's commitment at the state that holds the HTLC.
+			const history = assetUpdateHistory(c.store(R), c.w.p.id);
+			const n = [...history.states.keys()].find(
+				(k): boolean => history.states.get(k)!.htlcs.length === 1
+			)!;
+			const revoked = Transaction.fromHex(
+				history.states.get(n)!.members[0].remoteCommitment
+			);
+			c.book.admit(revoked, PERMISSIVE);
+			await passes(c);
+			await block(c, c.book.tip + 1);
+			// The penalty: the claim of the profile that is not the anchor's.
+			const penalties = builderClaims(c, R, revoked).filter(
+				(x): boolean => 'need' in x && !('anchor' in x)
+			);
+			expect(
+				penalties.map((x): number => revoked.outs[x.outputIndex].value),
+				"the penalty of the HTLC's carrier"
+			).to.deep.equal([50_000]);
+			expect(penalties[0].need, 'its carrier pays').to.equal(0);
+			expect(status(c, R).needed, 'count 0').to.equal(0);
+			c.fund(R, 20_000);
+			await block(c, c.book.tip + 1);
+			await passes(c);
+			expect(anchorKids(c, R, revoked), 'no child').to.deep.equal([]);
+			expect(hasDeadlineOf(penalties[0]), 'no deadline').to.equal(false);
 		});
 	});
 });

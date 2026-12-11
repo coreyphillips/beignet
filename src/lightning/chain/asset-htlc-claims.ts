@@ -1081,7 +1081,13 @@ export function assetHtlcClaims(
 						} catch {
 							forwarded = true;
 						}
+					// #2187 Step 6d (diff review NOTE-2): not a revoked
+					// commitment's penalties, whose deadline is the cheater's
+					// delay and not this commitment's confirmation, and for which
+					// the ledger counts no coin.
 					if (
+						purpose !== 'htlc_revocation' &&
+						purpose !== 'second_level_revocation' &&
 						assetSponsorNeed({
 							kind: purpose,
 							kept: false,
