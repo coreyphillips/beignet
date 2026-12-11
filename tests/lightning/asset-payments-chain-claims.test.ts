@@ -123,12 +123,18 @@ describe('Routed asset payments: the claim by decision on a channel of the priva
 	it('G2 (guard; control C1). the switch turned off at claim time: the held HTLC is claimed with the stored preimage, as at the base', async () => {
 		const x = await withPaymentsSwitch(() => world(s, 5));
 		w = x.w;
+		const pair = x.w;
 		// #2187 Step 6d (4.3): the switch is on by default, so the guard
 		// turns it off itself after the build.
 		await withPaymentsSwitchOff(async () => {
 			expect(paymentsSwitch().enabled).to.equal(false);
-			const parent = x.exit(w.receiver.side);
-			const claims = claimsOfNode(w.receiver.node, w.p.channelId, parent, 1);
+			const parent = x.exit(pair.receiver.side);
+			const claims = claimsOfNode(
+				pair.receiver.node,
+				pair.p.channelId,
+				parent,
+				1
+			);
 			const held = onHtlc(claims, parent, 0);
 			expect(held).to.have.length(1);
 			expect(

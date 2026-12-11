@@ -53,7 +53,9 @@ function nodeOver(w: IAssetOpenings): IFinalTestNode {
 			db: w.left.store,
 			mnemonic: (w.left as unknown as { mnemonic: string }).mnemonic
 		},
-		host: host as unknown as Parameters<typeof finalTestNode>[1]['host'],
+		host: host as unknown as NonNullable<
+			Parameters<typeof finalTestNode>[1]
+		>['host'],
 		auxiliary: { valueIncomingHtlc: (): bigint => 1000n }
 	});
 }

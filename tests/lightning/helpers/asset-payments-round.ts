@@ -329,6 +329,8 @@ export interface IPaymentsHostOptions {
 export type PaymentsHost = IAssetSpliceUpdateHost & {
 	assetSplicePaymentsVersion?: 1;
 	checkAssetUpdate?(round: IAssetUpdateRound): unknown;
+	/** #2187 Step 6d (section 5): required for bit 465. */
+	retireHtlcPayout?(): undefined;
 };
 /**
  * `assetUpdateTestHost(i)` with the payments version and a
