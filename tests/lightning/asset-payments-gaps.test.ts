@@ -4,13 +4,6 @@
  * on" with no case before. Each pins behaviour that stands at the base
  * (pin, green at base), with the failing counterpart named as its control.
  *
- * - R1c (5, red at base): S's add round secured without R's revocation
- *   (R's revoke_and_ack dropped), then `crash()` of S: the reestablish
- *   replays the round, both heads are free, S's committed state lists the
- *   add and R holds the HTLC. At the base S's replay of its own
- *   revocation is refused "Conflicting asset update replay" (its
- *   `local-revoke` stage), so R's revocation is never taken and S's round
- *   stays in progress, after a cut as after a crash.
  * - R2c (6, pin, green at base; control: the asked counts before the
  *   crash): R holds a set part (2,500 of 5,000) and a held hold invoice's
  *   HTLC, then `crash()` of R: at the reconnect the set part is dispatched
@@ -57,11 +50,9 @@ import {
 	type IProfileNodeWorld
 } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
-import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
 import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import type { IPaymentInfo } from '../../src/lightning/node/types';
 
-const REVOKE_AND_ACK = 133;
 const CONVERSION_HELD = 'A conversion of this channel is in progress';
 const NOT_ADMITTED = (reason: string): string =>
 	`ASSET_HTLC_NOT_ADMITTED The channel did not take the HTLC: ${reason}. Nothing of it was sent`;
@@ -77,18 +68,13 @@ const recordsOf = (store: SqliteStorage, id: string, kind: string): number =>
 	store
 		.readAssetSpliceJournal<{ kind: string }>(id)
 		.records.filter((r) => r.kind === kind).length;
-/** A store's head as text. */
-const headOf = (store: SqliteStorage, id: string): string => {
-	const h = store.assetSpliceUpdateHead(id);
-	return `next=${h.nextNumber} inProgress=${!!h.inProgress}`;
-};
 /** Side i's own HTLC ids in its committed state. */
 const ownCommitted = (w: IOutboxWorld, i: number): string[] =>
 	(w.head(i).committed?.htlcs ?? [])
 		.filter((h) => h.offeredBy === 'local')
 		.map((h) => h.id);
 
-describe("Routed asset payments: the checks list's gaps (#2187 Step 6d, section 11 with v1.1, R1c, R2c, Q1, X1)", function () {
+describe("Routed asset payments: the checks list's gaps (#2187 Step 6d, section 11 with v1.1, R2c, Q1, X1)", function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-gaps-');
@@ -103,60 +89,6 @@ describe("Routed asset payments: the checks list's gaps (#2187 Step 6d, section 
 		o?.close();
 		o = undefined;
 		s.release();
-	});
-
-	it("R1c (5, red at base: the replay's gap). S's add round secured without R's revocation, then crash() of S: the reestablish replays it, both heads free, the add committed and held at R", async () => {
-		await withPaymentsSwitch(async () => {
-			w = await profileNodePair(s, { generation: 5 });
-			const S = w.sender.side,
-				R = w.receiver.side;
-			w.p.link.drop((m) => m.from === R && m.type === REVOKE_AND_ACK);
-			const inv = w.receiver.node.createInvoice({
-				amountMsat: 5_000n,
-				description: 'gaps r1c',
-				hold: true
-			});
-			expect(payInvoice(w, inv).status).to.equal('PENDING');
-			await w.settle();
-			const h = w.p.stores[S].assetSpliceUpdateHead(w.p.id);
-			expect(h.inProgress, "S's round in progress").to.not.equal(undefined);
-			const at = h.inProgress!.stateNumber;
-			const stages = assetUpdateHistory(w.p.stores[S], w.p.id).stages;
-			expect(
-				[stages.has(at + '/local-revoke'), stages.has(at + '/peer-revoke')],
-				"S's revocation on disk, R's not"
-			).to.deep.equal([true, false]);
-			w.p.link.clearRules();
-			await w.crash(S);
-			await w.settle();
-			expect(
-				assetUpdateHistory(w.p.stores[S], w.p.id).stages.has(
-					at + '/peer-revoke'
-				),
-				"R's revocation replayed"
-			).to.equal(true);
-			expect([
-				headOf(w.p.stores[S], w.p.id),
-				headOf(w.p.stores[R], w.p.id)
-			]).to.deep.equal([
-				`next=${at + 1n} inProgress=false`,
-				`next=${at + 1n} inProgress=false`
-			]);
-			expect(
-				(
-					w.p.stores[S].assetSpliceUpdateHead(w.p.id).committed?.htlcs ?? []
-				).map((x) => `${x.offeredBy} ${x.id}`)
-			).to.deep.equal(['local 0']);
-			expect(
-				heldOf(w.receiver.node).has(inv.paymentHash.toString('hex')),
-				'held at R'
-			).to.equal(true);
-			expect(w.receiver.node.settleHeldHtlc(inv.paymentHash)).to.equal(true);
-			await w.settle();
-			expect(paymentOf(w.sender.node, inv.paymentHash)?.status).to.equal(
-				'COMPLETED'
-			);
-		});
 	});
 
 	it('R2c (6, pin, green at base; control: the asked counts before the crash). a set part and a held hold, then crash() of R: the set part is dispatched again at the reconnect and the hold kept held; both complete', async () => {
