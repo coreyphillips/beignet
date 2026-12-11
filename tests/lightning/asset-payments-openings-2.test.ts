@@ -15,12 +15,14 @@
  *   (b) While the end is held back the sponsor walk still reads the
  *   channel (`sponsorChannelCount`) and it is not settled.
  *   (c) Once the end is written, the watcher's count 0 and nothing held,
- *   it is settled (`sponsorSettled`), and the next walk does not read it.
+ *   the walk still reads it: a claim may yet come (the delayed claim of a
+ *   second-level output after its delay, 6c1's H4), so no closed channel
+ *   is passed over (the worker's deviation from 2.3's settled set).
  * - W2b (6, v1.1 SHOULD-4): R holds S's payment (a hold invoice, no
  *   decision: its ledger counts 0) and R's builder throws at every pass;
  *   S's commitment is mined: closed 6 deep and nothing held, the watcher
- *   has no count of the channel (`finalSponsorNeed` undefined), so it is
- *   never settled and every walk still reads it, through 9 deep.
+ *   has no count of the channel (`finalSponsorNeed` undefined), and every
+ *   walk still reads it, through 9 deep.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -45,10 +47,7 @@ import {
 	inMempool,
 	inputText
 } from './helpers/asset-payments-anchor';
-import {
-	finalChannelClosedOf,
-	sponsorSettledOf
-} from './helpers/asset-payments-drain';
+import { finalChannelClosedOf } from './helpers/asset-payments-drain';
 import { managerStore } from './helpers/asset-payments-anchor-6d';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -117,12 +116,11 @@ describe('Routed asset payments: a closed opening of the profile (#2187 Step 6d,
 		s.release();
 	});
 
-	it('W2 (5). closed 6 deep: the scans read it no more; the walk reads it while its anchor group has no end; settled once the end is written, the count 0 and nothing held, then passed over', async () => {
+	it('W2 (5). closed 6 deep: the scans read it no more; the walk reads it while its anchor group has no end, and still once the end is written, the count 0 and nothing held', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, { generation: 5, coins: { R: [50_000] } });
 			const R = c.R;
 			const hex = c.w.p.id;
-			const settled = sponsorSettledOf(c.node(R));
 			c.refuseFulfils(R);
 			const inv = c.w.receiver.node.createInvoice({
 				amountMsat: 5000n,
@@ -169,31 +167,31 @@ describe('Routed asset payments: a closed opening of the profile (#2187 Step 6d,
 				expect(at.scans, 'the scans pass over it').to.equal(0);
 				expect(ended(), 'the end held back').to.equal(false);
 				expect(at.walks, 'the walk reads it').to.be.greaterThan(0);
-				expect(settled.has(hex), 'not settled').to.equal(false);
 			}
 			holdEnd = false;
 			let h = H + 7;
-			while (!settled.has(hex) && h < H + 11) {
+			while (!ended() && h < H + 11) {
 				await block(c, ++h);
 				await turns();
 			}
 			expect(ended(), 'the end written').to.equal(true);
-			expect(settled.has(hex), 'settled').to.equal(true);
 			expect(status(c, R).needed, 'the count').to.equal(0);
 			expect(held(c, R).has(k0.getId() + ':0'), 'nothing held').to.equal(false);
 			take(reads);
 			await block(c, h + 1);
 			await turns();
-			expect(take(reads).walks, 'the next walk passes over it').to.equal(0);
+			expect(
+				take(reads).walks,
+				'the next walk still reads it'
+			).to.be.greaterThan(0);
 		});
 	});
 
-	it('W2b (6, v1.1 SHOULD-4). the builder throws at every pass, closed 6 deep with nothing held: the watcher has no count of it, so it is never settled and the walk keeps reading it', async () => {
+	it('W2b (6, v1.1 SHOULD-4). the builder throws at every pass, closed 6 deep with nothing held: the watcher has no count of it, and the walk keeps reading it', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, { generation: 6, coins: { R: [50_000] } });
 			const R = c.R;
 			const hex = c.w.p.id;
-			const settled = sponsorSettledOf(c.node(R));
 			await pay(c, 0, true);
 			expect(status(c, R).needed, 'the ledger counts 0').to.equal(0);
 			const watcher = (c.node(R) as Any).chainWatcher;
@@ -210,7 +208,6 @@ describe('Routed asset payments: a closed opening of the profile (#2187 Step 6d,
 				);
 				expect(watcher.finalSponsorNeed(hex), 'no count').to.equal(undefined);
 				expect(take(reads).walks, 'the walk reads it').to.be.greaterThan(0);
-				expect(settled.has(hex), 'never settled').to.equal(false);
 			}
 		});
 	});
