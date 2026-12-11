@@ -200,11 +200,18 @@ describe('Routed asset payments: the anchor groups end once and behind the switc
 			await passes(c);
 			const [k0] = anchorKids(c, R, parent);
 			expect(k0, 'child 0').to.not.equal(undefined);
+			// The received HTLC's claim, by its mark: R's balance output is
+			// 50,000 sat too, so the value alone finds the balance's claim.
 			const success = builderClaims(c, R, parent).find(
-				(x) => !('anchor' in x) && x.outputIndex === carrier
+				(x) =>
+					!('anchor' in x) && (x as { received?: boolean }).received === true
 			);
 			expect(success, 'the success claim').to.not.equal(undefined);
-			expect(success!.need ?? 0, 'the carrier pays').to.equal(0);
+			expect(parent.outs[success!.outputIndex].value, 'its carrier').to.equal(
+				parent.outs[carrier].value
+			);
+			expect('need' in success!, 'a claim of the profile').to.equal(true);
+			expect(success!.need, 'the carrier pays').to.equal(0);
 			expect(hasDeadlineOf(success!), 'its deadline').to.equal(true);
 		});
 	});
