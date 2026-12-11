@@ -161,7 +161,9 @@ export async function acrossWorld(
 	});
 	Object.assign(p2.dualFunding[1], {
 		assetSplicePaymentsVersion: 1,
-		checkAssetUpdate: (): undefined => undefined
+		checkAssetUpdate: (): undefined => undefined,
+		// #2187 Step 6d (section 5): required for bit 465.
+		retireHtlcPayout: (): undefined => undefined
 	});
 	p2.disconnect();
 	const old = p2.managers[0];

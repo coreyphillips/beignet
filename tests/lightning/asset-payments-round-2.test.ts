@@ -328,7 +328,9 @@ describe('Routed asset payments: the version 2 round between managers (#2187 Ste
 			Object.assign(p.dualFunding[A], {
 				assetSplicePaymentsVersion: 1,
 				checkAssetUpdate: paymentsHost(A, { refuse: () => refuse })
-					.checkAssetUpdate
+					.checkAssetUpdate,
+				// #2187 Step 6d (section 5): required for bit 465.
+				retireHtlcPayout: (): undefined => undefined
 			});
 			expect(await pay(p, A, [add(nextIdOf(p, A), 11)])).to.equal('resolved');
 			const theirs = p.stores[O].assetSpliceUpdateHead(p.id).nextPeerId - 1n;

@@ -2657,6 +2657,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			recoveryHost &&
 			completeAssetSplicePaymentsHost(config.auxiliaryChannels?.dualFunding) &&
 			typeof config.auxiliaryChannels?.valueIncomingHtlc === 'function';
+		// #2187 Step 6d (section 5 with v1.1 NIT-7): a host that declares the
+		// payments version but lacks a member gets no bit 465, and one log
+		// naming what it lacks.
+		const paymentsDeclared = config.auxiliaryChannels?.dualFunding as
+			| { assetSplicePaymentsVersion?: unknown; [member: string]: unknown }
+			| undefined;
+		if (paymentsDeclared?.assetSplicePaymentsVersion === 1 && !paymentsHost)
+			try {
+				this.emitStructuredLog('channel', 'asset_payments_not_advertised', {
+					missing: [
+						typeof paymentsDeclared.checkAssetUpdate !== 'function' &&
+							'checkAssetUpdate',
+						typeof config.auxiliaryChannels?.valueIncomingHtlc !== 'function' &&
+							'valueIncomingHtlc',
+						typeof paymentsDeclared.retireHtlcPayout !== 'function' &&
+							'retireHtlcPayout',
+						!recoveryHost && 'recovery'
+					].filter((m): m is string => typeof m === 'string')
+				});
+			} catch {
+				// A listener's throw does not stop the construction.
+			}
 		const localFeatures = new NodeFeatureFlags(
 			config.localFeatures ?? LightningNode.defaultFeatures(),
 			Boolean(finalDaemon),

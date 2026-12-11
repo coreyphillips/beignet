@@ -46,6 +46,8 @@ const host = (
 		...completeRecoveryHost(),
 		assetSplicePaymentsVersion: 1,
 		checkAssetUpdate: (): void => undefined,
+		// #2187 Step 6d (section 5): required for bit 465.
+		retireHtlcPayout: (): undefined => undefined,
 		...extra
 	};
 	for (const key of omit) delete h[key];

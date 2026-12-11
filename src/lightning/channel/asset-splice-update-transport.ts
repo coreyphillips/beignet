@@ -165,14 +165,17 @@ export function hasAssetUpdateHost(h: unknown): h is IAssetSpliceUpdateHost {
 /**
  * Advertise routed asset payments only for a host complete for recovery
  * that declares the payments version and judges rounds (#2187 Step 3a,
- * section 1).
+ * section 1), and retires a dead payout (#2187 Step 6d, section 5: without
+ * it a claim whose coin another spend took keeps a dead payout, and its
+ * HTLC is lost at its deadline).
  */
 export function completeAssetSplicePaymentsHost(host: unknown): boolean {
 	const h = host as Partial<IAuxiliaryDualFunding> | undefined;
 	return (
 		completeAssetSpliceRecoveryHost(host) &&
 		h?.assetSplicePaymentsVersion === 1 &&
-		typeof h.checkAssetUpdate === 'function'
+		typeof h.checkAssetUpdate === 'function' &&
+		typeof h.retireHtlcPayout === 'function'
 	);
 }
 /** Advertise the recovery profile only when the wallet can resolve every negotiated output. */

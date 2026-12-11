@@ -341,6 +341,8 @@ export function paymentsHost(
 	return {
 		...assetUpdateTestHost(i, [], options.expectedMembers ?? 2),
 		...(!options.withoutVersion && { assetSplicePaymentsVersion: 1 as const }),
+		// #2187 Step 6d (section 5): required for bit 465.
+		retireHtlcPayout: (): undefined => undefined,
 		checkAssetUpdate(round: IAssetUpdateRound): unknown {
 			const store = options.store?.();
 			const id = options.id?.();
