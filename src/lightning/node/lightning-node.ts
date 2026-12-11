@@ -2097,7 +2097,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * #2187 Step 6d (1.1 with v1.1 MUST-1): the next height at which each
 	 * channel's peer was recycled by the drained stop.
 	 */
-	private readonly drainRecycled = new Map<string, bigint>();
+	private readonly drainRecycled = new Map<
+		string,
+		{ at: bigint; behind: number }
+	>();
 	/**
 	 * #2187 Step 5a (section 2): the forward rows of legs that have no
 	 * `Channel` entry, over the metadata table, loaded on first use with the
@@ -42089,7 +42092,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return [{ channelId: Buffer.alloc(32), holds: ['unreadable'] }];
 		}
 		const listed: { channelId: Buffer; holds: string[] }[] = [];
-		const waiting = new Map<string, { hex: string; nextHeight: bigint }[]>();
+		const waiting = new Map<
+			string,
+			{ hex: string; nextHeight: bigint; behind: number }[]
+		>();
 		for (const id of ids) {
 			let holds: string[];
 			try {
@@ -42116,7 +42122,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private drainHoldsOn(
 		id: Buffer,
 		move: boolean,
-		waiting: Map<string, { hex: string; nextHeight: bigint }[]>
+		waiting: Map<string, { hex: string; nextHeight: bigint; behind: number }[]>
 	): string[] {
 		const hex = id.toString('hex');
 		const info = this.getAuxiliaryChannelInfo(id);
@@ -42148,7 +42154,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (peer)
 			waiting.set(peer, [
 				...(waiting.get(peer) ?? []),
-				{ hex, nextHeight: read.nextHeight }
+				{ hex, nextHeight: read.nextHeight, behind: read.behind }
 			]);
 		return ['reconnect'];
 	}
@@ -42176,20 +42182,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * left to its return. Never throws.
 	 */
 	private recycleForDrain(
-		waiting: Map<string, { hex: string; nextHeight: bigint }[]>
+		waiting: Map<string, { hex: string; nextHeight: bigint; behind: number }[]>
 	): void {
 		const peers = this.channelManager['peerManager'];
 		for (const [peer, channels] of waiting) {
 			try {
 				if (
 					!peers?.getPeer(peer) ||
-					channels.every(
-						(c): boolean => this.drainRecycled.get(c.hex) === c.nextHeight
-					)
+					channels.every((c): boolean => {
+						const r = this.drainRecycled.get(c.hex);
+						// #2187 Step 6d (diff review MUST-1): once more after a resume
+						// that found the peer behind, so its next reestablish can
+						// show it caught up.
+						return r?.at === c.nextHeight && r.behind === c.behind;
+					})
 				)
 					continue;
 				peers.recyclePeer(peer, 1000);
-				for (const c of channels) this.drainRecycled.set(c.hex, c.nextHeight);
+				for (const c of channels)
+					this.drainRecycled.set(c.hex, {
+						at: c.nextHeight,
+						behind: c.behind
+					});
 			} catch {
 				// The next poll asks again.
 			}

@@ -144,14 +144,14 @@ export function wrapResume(m: ChannelManager): {
 	idle(): Promise<void>;
 } {
 	const t = updatesOf(m) as Record<string, unknown> & {
-		resume(peer: string, id: string): void;
+		resume(peer: string, id: string, peerCurrent?: boolean): void;
 		queues: Map<string, { tail: Promise<void> }>;
 	};
 	const state = { calls: 0, ended: 0, pending: [] as Promise<void>[] };
 	const resume = t.resume.bind(t);
-	t.resume = (peer: string, id: string): void => {
+	t.resume = (peer: string, id: string, peerCurrent?: boolean): void => {
 		state.calls++;
-		resume(peer, id);
+		resume(peer, id, peerCurrent);
 		const tail = t.queues.get(id)?.tail ?? Promise.resolve();
 		state.pending.push(
 			tail.then((): void => {

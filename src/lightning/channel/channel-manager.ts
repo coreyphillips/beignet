@@ -1498,9 +1498,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(raw) => this.emit('broadcast:tx', raw),
 				this.finalSplice,
 				(peer) => this.peerManager?.recyclePeer(peer, 1000),
-				(peer, id) => {
+				(peer, id, peerCurrent) => {
 					this.assetSplice?.resume(peer, id);
-					this.assetUpdates?.resume(peer, id);
+					this.assetUpdates?.resume(peer, id, peerCurrent);
 					// A channel of the private splice profile restored at start
 					// has finished its first reestablish, as a restored Channel
 					// reports it (#2187 Step 4b, section 1 with v1.1 MUST-2).
@@ -3158,6 +3158,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				resumedAt?: bigint;
 				nextHeight: bigint;
 				committed: boolean;
+				behind: number;
 		  }
 		| undefined {
 		const idHex = channelId.toString('hex');
@@ -3168,6 +3169,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const read = {
 			nextHeight: head.nextNumber,
 			committed: !!head.committed,
+			behind: this.assetUpdates!.resumedBehind(idHex),
 			...(resumedAt !== undefined && { resumedAt })
 		};
 		if (head.inProgress || !ownRefusedAt(storage, idHex, head.nextNumber))

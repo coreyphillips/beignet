@@ -306,6 +306,12 @@ export class AssetSpliceUpdateTransport {
 	 * end of each channel's last resume task in this process.
 	 */
 	private resumed = new Map<string, bigint>();
+	/**
+	 * The resume tasks of each channel that ended with the peer asking for
+	 * this side's last revocation again, in this process (#2187 Step 6d,
+	 * diff review MUST-1).
+	 */
+	private behind = new Map<string, number>();
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime,
 		private readonly host: UpdateHost,
@@ -1444,7 +1450,7 @@ export class AssetSpliceUpdateTransport {
 				this.intents.delete(id);
 			}
 	}
-	resume(peer: string, id: string) {
+	resume(peer: string, id: string, peerCurrent = true) {
 		const p = this.channel(id);
 		if (p?.peer !== peer) return;
 		const current = this.connectionCurrent(id, peer);
@@ -1508,8 +1514,17 @@ export class AssetSpliceUpdateTransport {
 				// stop clears its reconnect at this height. Only on a channel
 				// of the profile, the stop's, so no other channel reads more. A
 				// read that throws records nothing, so the stop holds.
+				// #2187 Step 6d (diff review MUST-1): only when the peer's
+				// reestablish showed it holds this side's last revocation; one
+				// that asked for it again gets it through its own replay, which
+				// this side cannot see end.
 				try {
-					this.resumed.set(id, this.head(id).nextNumber);
+					const at = this.head(id).nextNumber;
+					if (peerCurrent) this.resumed.set(id, at);
+					else {
+						this.resumed.delete(id);
+						this.behind.set(id, (this.behind.get(id) ?? 0) + 1);
+					}
 				} catch {
 					// The next resume records it.
 				}
@@ -1524,6 +1539,13 @@ export class AssetSpliceUpdateTransport {
 	 */
 	resumedAt(id: string): bigint | undefined {
 		return this.resumed.get(id);
+	}
+	/**
+	 * How many resume tasks of the channel ended with the peer behind
+	 * (#2187 Step 6d, diff review MUST-1).
+	 */
+	resumedBehind(id: string): number {
+		return this.behind.get(id) ?? 0;
 	}
 	/**
 	 * Each block (#2187 Step 3a, 4.8 with v1.1 MUST-1): with the payments

@@ -12,6 +12,12 @@
  *   is `[]` and `resumedAt` is the head's next height. With `move` the
  *   peer is recycled once a next height (a second read recycles nothing
  *   more, a round later recycles again).
+ * - D1e (5, pin, diff review MUST-1): R's revocation of S's fee round
+ *   lost and S's resume a no-op, so S never gets it: after R's drain and a
+ *   reconnect, R still holds `['reconnect']` (S's reestablish asked for
+ *   that revocation again), R recycled S a second time, and a further
+ *   read recycles nothing more. D1f, with S's replay taking it, is in
+ *   `asset-payments-drain-2.test.ts`.
  * - D2 (6): a held hold-invoice HTLC holds `htlcs` on both sides;
  *   cancelled, then a second hold settled: clear of `htlcs`, then
  *   `reconnect` after the round, then `[]` after a reconnect.
@@ -110,12 +116,12 @@ async function held(w: IProfileNodePair, tag: string): Promise<Buffer> {
  */
 function holdsAtResume(side: IPairSide, id: Buffer): string[] {
 	const t = updatesOf(side.manager) as unknown as {
-		resume(peer: string, id: string): void;
+		resume(peer: string, id: string, peerCurrent?: boolean): void;
 	};
 	const into: string[] = [];
 	const resume = t.resume.bind(t);
-	t.resume = (peer: string, hex: string): void => {
-		resume(peer, hex);
+	t.resume = (peer: string, hex: string, peerCurrent?: boolean): void => {
+		resume(peer, hex, peerCurrent);
 		try {
 			into.push(holdsOf(side.node, id).join(','));
 		} catch (e) {
@@ -308,6 +314,49 @@ describe("Routed asset payments: the drained stop's read (#2187 Step 6d, section
 				'no resume in this process'
 			).to.equal(undefined);
 			expect(drainOf(w.receiver.node, true)).to.deep.equal([]);
+		});
+	});
+
+	it("D1e (5, pin, diff review MUST-1). R's revocation of S's fee round lost: after a reconnect R holds reconnect while S lacks it, and move recycles S again once a resume found it behind", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await profileNodePair(s, { generation: 5 });
+			const S = w.sender.side,
+				R = w.receiver.side;
+			await paid(w, 'd1e');
+			const feerate = w.p.stores[S].assetSpliceUpdateHead(w.p.id).committed!
+				.feerate;
+			w.p.link.drop((m): boolean => m.from === R && m.type === 133);
+			await w.sender.manager.startAssetSpliceUpdate(w.p.channelId, [
+				{ kind: 'fee', feeratePerKw: feerate }
+			]);
+			await w.settle();
+			const at = w.p.stores[S].assetSpliceUpdateHead(w.p.id).inProgress!
+				.stateNumber;
+			expect(both(w), "R's revocation lost").to.deep.equal([
+				['roundInProgress'],
+				['reconnect']
+			]);
+			w.p.link.clearRules();
+			// S replays nothing, so its round stays without R's revocation
+			// whatever R1c's replay does.
+			(
+				updatesOf(w.sender.manager) as unknown as { resume: () => void }
+			).resume = (): void => undefined;
+			const counts = countRecycles(w.receiver.manager);
+			drainOf(w.receiver.node, true);
+			expect(recycled(counts), 'the first recycle').to.equal(1);
+			w.cut();
+			await w.reconnect();
+			expect(
+				w.p.stores[S].assetSpliceUpdateHead(w.p.id).inProgress?.stateNumber,
+				"S still lacks R's revocation"
+			).to.equal(at);
+			expect(holdsOf(w.receiver.node, w.p.channelId, true)).to.deep.equal([
+				'reconnect'
+			]);
+			expect(recycled(counts), 'again, the peer was behind').to.equal(2);
+			drainOf(w.receiver.node, true);
+			expect(recycled(counts), 'once a resume behind').to.equal(2);
 		});
 	});
 

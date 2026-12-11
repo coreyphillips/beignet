@@ -11,6 +11,12 @@
  *   (the earlier build's next start replaces that record). Once the
  *   refusal lifts and the fulfil commits, it holds `['reconnect']` (a
  *   round since its last resume), and the opener's read has no `own`.
+ * - D1f (5 and 6, diff review MUST-1, with the revocation replay fixed):
+ *   R's revocation of S's fee round lost, then a drain with `move`
+ *   and a reconnect. S's replay takes R's revocation, but R's resume found
+ *   S asking for it, so R still holds `['reconnect']` and recycles S once
+ *   more; after that second reconnect both read `[]`, with no further
+ *   recycle.
  * - D9 (5): the node's info read stubbed to throw for the channel: the
  *   channel holds exactly `['unreadable']`; CM's drain read stubbed to
  *   throw: the same; neither stub, no `unreadable`.
@@ -41,6 +47,7 @@ import { FIT_TERMS, scratch } from './helpers/channel-type-pairs';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import {
+	internals,
 	payInvoice,
 	profileNodePair,
 	type IProfileNodePair
@@ -90,7 +97,7 @@ const entriesOf = (
 		holds: [...e.holds]
 	}));
 
-describe("Routed asset payments: the drained stop's read, the acceptor's own record, faults and guards (#2187 Step 6d, section 11 with v1.1, D6, D9, D9b, G2, G3)", function () {
+describe("Routed asset payments: the drained stop's read, the acceptor's own record, faults and guards (#2187 Step 6d, section 11 with v1.1, D1f, D6, D9, D9b, G2, G3)", function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-drain-2-');
@@ -99,6 +106,62 @@ describe("Routed asset payments: the drained stop's read, the acceptor's own rec
 		for (const w of open.splice(0)) w.close();
 		s.release();
 	});
+
+	for (const generation of [5, 6] as const)
+		it(`D1f (${generation}, diff review MUST-1, the replay fixed). R's revocation of S's fee round lost: the first reconnect's replay gives it to S while R holds reconnect; move recycles S once more, and the second reconnect clears both`, async () => {
+			await withPaymentsSwitch(async () => {
+				const w = await profileNodePair(s, { generation });
+				open.push(w);
+				const S = w.sender.side,
+					R = w.receiver.side,
+					id = w.p.channelId;
+				const inv = w.receiver.node.createInvoice({
+					amountMsat: 5_000n,
+					description: 'd1f'
+				});
+				expect(payInvoice(w, inv).status).to.equal('PENDING');
+				await w.settle();
+				expect(
+					internals(w.sender.node).payments.get(inv.paymentHash.toString('hex'))
+						?.status
+				).to.equal('COMPLETED');
+				const feerate = w.p.stores[S].assetSpliceUpdateHead(w.p.id).committed!
+					.feerate;
+				w.p.link.drop((m): boolean => m.from === R && m.type === 133);
+				await w.sender.manager.startAssetSpliceUpdate(id, [
+					{ kind: 'fee', feeratePerKw: feerate }
+				]);
+				await w.settle();
+				const at = w.p.stores[S].assetSpliceUpdateHead(w.p.id).inProgress!
+					.stateNumber;
+				const both = (): string[][] => [
+					holdsOf(w.sender.node, id),
+					holdsOf(w.receiver.node, id)
+				];
+				expect(both(), "R's revocation lost").to.deep.equal([
+					['roundInProgress'],
+					['reconnect']
+				]);
+				w.p.link.clearRules();
+				const counts = countRecycles(w.receiver.manager);
+				drainOf(w.receiver.node, true);
+				expect(recycled(counts), 'the first recycle').to.equal(1);
+				w.cut();
+				await w.reconnect();
+				const head = w.p.stores[S].assetSpliceUpdateHead(w.p.id);
+				expect(
+					[head.nextNumber, head.inProgress],
+					"S's replay took R's revocation"
+				).to.deep.equal([at + 1n, undefined]);
+				expect(holdsOf(w.receiver.node, id, true)).to.deep.equal(['reconnect']);
+				expect(recycled(counts), 'again, the peer was behind').to.equal(2);
+				w.cut();
+				await w.reconnect();
+				expect(both(), 'the second reconnect').to.deep.equal([[], []]);
+				drainOf(w.receiver.node, true);
+				expect(recycled(counts), 'no further recycle').to.equal(2);
+			});
+		});
 
 	it("D6 (6). the acceptor's own refused record at the next height: CM's read answers own 'acceptor', the acceptor holds ['outbox'] and not roundInProgress; once the fulfil commits, ['reconnect']", async () => {
 		await withPaymentsSwitch(async () => {
