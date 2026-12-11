@@ -1783,9 +1783,13 @@ export class WalletFundingProvider implements IFundingProvider {
 					coins.reduce((s, u): bigint => s + BigInt(u.value), 0n);
 				for (let n = 2; n <= kept.length; n++) {
 					if (sum(kept.slice(-n)) < computeTarget(n)) continue;
-					let at = 0;
-					while (sum(kept.slice(at, at + n)) < computeTarget(n)) at++;
-					const together = kept.slice(at, at + n);
+					// The diff review's NOTE-5: the search is bounded, so a later
+					// change to the guard above cannot loop.
+					let together: ISpliceUtxo[] | undefined;
+					for (let at = 0; at + n <= kept.length && !together; at++)
+						if (sum(kept.slice(at, at + n)) >= computeTarget(n))
+							together = kept.slice(at, at + n);
+					if (!together) continue;
 					selected.push(...together);
 					selectedSum += sum(together);
 					target = computeTarget(selected.length);
