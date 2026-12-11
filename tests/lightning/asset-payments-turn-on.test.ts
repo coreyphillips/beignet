@@ -10,8 +10,9 @@
  * - T2 (5, 6): with the switch on, a host complete for payments but for
  *   `retireHtlcPayout` advertises neither 464 nor 465, and its node logs
  *   `asset_payments_not_advertised` once at construction, naming the
- *   missing members; with a no-op `retireHtlcPayout`, 465 and no log; a
- *   host that declares no version logs nothing.
+ *   missing members, read from its action log (diff review NOTE-4); with
+ *   a no-op `retireHtlcPayout`, 465 and no log; a host that declares no
+ *   version logs nothing.
  * - T3 (5): R's decided HTLC committed, its fulfil refused by S's host,
  *   then R restarted with `retireHtlcPayout` deleted from its host: R no
  *   longer advertises 465, and still exits at E - 18 and builds the claim
@@ -46,7 +47,6 @@ import * as channelBarrel from '../../src/lightning/channel';
 import * as root from '../../src';
 import { AUXILIARY_CHANNELS_API } from '../../src/lightning/channel/auxiliary-api';
 import type { IAuxiliaryDualFunding } from '../../src/lightning/channel/asset-opening-provider';
-import { LightningNode } from '../../src/lightning/node/lightning-node';
 import {
 	PaymentDirection,
 	PaymentStatus,
@@ -111,35 +111,27 @@ interface ILogged {
 
 /**
  * A stub node of `generation` over host `h`: its bits 464 and 465 and the
- * `asset_payments_not_advertised` logs its construction made.
+ * `asset_payments_not_advertised` logs its construction made, read from
+ * the node's persisted action log, where the log lands: it is emitted in
+ * the constructor, before a host can listen (diff review NOTE-4).
  */
 function built(
 	generation: 5 | 6,
 	h: IAuxiliaryDualFunding,
 	auxiliary: object = valued
 ): { bits: [boolean, boolean]; logs: ILogged[] } {
-	const proto = LightningNode.prototype as unknown as {
-		emitStructuredLog(c: string, a: string, d: Record<string, unknown>): void;
-	};
-	const was = proto.emitStructuredLog;
-	const logs: ILogged[] = [];
-	proto.emitStructuredLog = function (
-		this: unknown,
-		category: string,
-		action: string,
-		data: Record<string, unknown>
-	): void {
-		if (action === NOT_ADVERTISED) logs.push({ category, data });
-		was.call(this, category, action, data);
-	};
-	let n: ReturnType<typeof finalTestNode>;
-	try {
-		n = finalTestNode(generation, { host: h, auxiliary: { ...auxiliary } });
-	} finally {
-		proto.emitStructuredLog = was;
-	}
+	const n = finalTestNode(generation, { host: h, auxiliary: { ...auxiliary } });
 	try {
 		const flags = n.node.getLocalFeatures();
+		const logs = n.node
+			.getActionLog()
+			.filter((l): boolean => l.action === NOT_ADVERTISED)
+			.map(
+				(l): ILogged => ({
+					category: l.category,
+					data: l.data as Record<string, unknown>
+				})
+			);
 		return { bits: [flags.hasBit(464), flags.hasBit(465)], logs };
 	} finally {
 		n.close();
