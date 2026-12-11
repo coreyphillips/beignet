@@ -431,6 +431,16 @@ export interface IChainWatcherChannelManager {
 		txid: string,
 		parentOutpoint: string
 	): boolean;
+	/**
+	 * A transaction spends a final funding outpoint 6 deep (#2187 Step 6d,
+	 * 3.1): the anchor groups of that outpoint's commitments end with it.
+	 * `spender` fetches its raw only when a group waits.
+	 */
+	endAssetAnchorGroups?(
+		id: string,
+		outpoint: string,
+		spender: () => Promise<Buffer>
+	): Promise<void>;
 	beginFinalFundingObservation?(
 		id: string,
 		txid: string,
@@ -982,6 +992,8 @@ export class ChainWatcher extends EventEmitter {
 	private readonly finalAssetClaimed?: IChainWatcherConfig['finalAssetClaimed'];
 	private readonly finalAssetReceived?: IChainWatcherConfig['finalAssetReceived'];
 	private readonly observedFinalTimeouts = new Set<string>();
+	/** #2187 Step 6d (3.1): the outpoints whose anchor groups' end threw, reported once. */
+	private readonly anchorEndFaults = new Set<string>();
 	/**
 	 * #2187 Step 6c1 (1.4 with v1.1 MUST-2 and NIT-9): each channel's last
 	 * full claims pass, the coins each of its outputs' claims may still take.
@@ -1193,6 +1205,7 @@ export class ChainWatcher extends EventEmitter {
 	 */
 	stop(): void {
 		this.observedFinalTimeouts.clear();
+		this.anchorEndFaults.clear();
 		this.observedFinalPreimages.clear();
 		this.observedFinalAssetClaims.clear();
 		// Refuses new work as well as retiring work already in flight: an outer
@@ -2482,9 +2495,9 @@ export class ChainWatcher extends EventEmitter {
 		superseded: () => boolean,
 		/** The funding output's value (#2187 Step 6c4, 2.2). */
 		fundingValue?: number
-	): Promise<void> {
+	): Promise<boolean> {
 		if (!this.backend.listUnspent || !this.finalOutputClaims || superseded())
-			return;
+			return false;
 		const rate = this.getSweepFeeRatePerVbyte?.() ?? 10;
 		const irrevocable =
 			height > 0 && this.currentBlockHeight - height >= IRREVOCABLE_DEPTH;
@@ -2620,6 +2633,9 @@ export class ChainWatcher extends EventEmitter {
 				parent.getId(),
 				confirmed.size === balances.size
 			);
+		// #2187 Step 6d (3.1): this node's anchor claim ends the outpoint's
+		// groups itself, 6 deep.
+		return claims.some((claim): boolean => !!claim.anchor);
 	}
 
 	/**
@@ -3811,6 +3827,47 @@ export class ChainWatcher extends EventEmitter {
 		// while it is very much alive. The leg vouches for the splice on behalf
 		// of every watch of the same outpoint.
 		let expectedSpender = this.expectedSpenderFor(watched);
+		// #2187 Step 6d (3.1 with v1.1 NIT-4): a spend of a final funding
+		// outpoint 6 deep, read at the tip this scan began at, ends the
+		// anchor groups of its commitments, once an outpoint a process: the
+		// expected spender, a successor, and a close whose claims hold no
+		// anchor claim of this node's (one that does ends them itself). A
+		// throw is reported once and tried again at the next block. True
+		// when the scan is superseded.
+		const endAnchorGroups = async (entry: {
+			txid: string;
+			height: number;
+		}): Promise<boolean> => {
+			const anchors = outKey + ':anchors';
+			if (superseded()) return true;
+			if (
+				watched.finalFundingValueSat === undefined ||
+				!this.channelManager.endAssetAnchorGroups ||
+				entry.height <= 0 ||
+				this.currentBlockHeight - entry.height < ASSET_FAIL_BACK_DEPTH ||
+				scanObservation !== this.tipObservation ||
+				this.observedFinalTimeouts.has(anchors)
+			)
+				return false;
+			try {
+				await this.channelManager.endAssetAnchorGroups(
+					idHex,
+					outKey,
+					(): Promise<Buffer> =>
+						this.getHistoryTransaction(entry.txid, entry.height)
+				);
+			} catch (err) {
+				if (superseded()) return true;
+				if (!this.anchorEndFaults.has(anchors)) {
+					this.anchorEndFaults.add(anchors);
+					this.emitError(err instanceof Error ? err : new Error(String(err)));
+				}
+				return false;
+			}
+			if (superseded()) return true;
+			this.observedFinalTimeouts.add(anchors);
+			return false;
+		};
 
 		for (const entry of history) {
 			if (entry.txid === outpoint.txid) continue;
@@ -3822,6 +3879,7 @@ export class ChainWatcher extends EventEmitter {
 				if (entry.height > 0 && entry.txid === watched.ignoreSpendTxid) {
 					ignoredSpend = { txid: entry.txid, height: entry.height };
 				}
+				if (await endAnchorGroups(entry)) return;
 				continue;
 			}
 
@@ -3865,6 +3923,8 @@ export class ChainWatcher extends EventEmitter {
 				// A known splice spends this outpoint without settling the channel.
 				// A sibling funding watch can still be recovering its closing payout.
 				expectedSpender = entry.txid;
+				// #2187 Step 6d (3.1): a successor ends the outpoint's groups.
+				if (await endAnchorGroups(entry)) return;
 				continue;
 			}
 
@@ -3904,17 +3964,25 @@ export class ChainWatcher extends EventEmitter {
 				if (finalWatch) clearReportMark(this.channelManager);
 			}
 			this.emit('funding:spent', watched.channelId, spendingTx);
-			if (
-				watched.finalFundingValueSat !== undefined &&
-				this.finalOutputClaims
-			) {
-				await this.claimFinalOutputs(
-					watched.channelId,
-					spendingTx,
-					height,
-					superseded,
-					watched.finalFundingValueSat
-				);
+			let anchored = false;
+			try {
+				if (
+					watched.finalFundingValueSat !== undefined &&
+					this.finalOutputClaims
+				) {
+					anchored = await this.claimFinalOutputs(
+						watched.channelId,
+						spendingTx,
+						height,
+						superseded,
+						watched.finalFundingValueSat
+					);
+				}
+			} finally {
+				// #2187 Step 6d (3.1): a close with no anchor claim of this
+				// node's (no output of its own, or a builder that throws) ends
+				// the outpoint's groups here, after the claims.
+				if (!anchored) await endAnchorGroups(entry);
 			}
 			return;
 		}

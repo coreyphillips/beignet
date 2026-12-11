@@ -104,6 +104,7 @@ import {
 	CONVERSION_REVERT_TEXTS,
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
+import { endAnchorGroups } from '../chain/asset-anchor-child';
 import { SPLICE_CONFLICT_DEPTH } from '../chain/chain-watcher';
 import { reportCurrent } from '../chain/report-tip';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
@@ -12633,6 +12634,30 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.assetSpliceConfirmation?.fundingSpend(id, txid, [parentOutpoint]) ===
 			'splice'
 		);
+	}
+	/**
+	 * The chain watcher's call once a transaction spends a final funding
+	 * outpoint 6 deep (#2187 Step 6d, 3.1 with v1.1 MUST-4): the anchor
+	 * groups of that outpoint's commitments end with that spend. Behind the
+	 * switch and the host's version, for a store that recovers asset
+	 * splices and holds the channel's opening; the current type is not
+	 * read, since a conversion makes the channel plain at its adoption.
+	 */
+	async endAssetAnchorGroups(
+		id: string,
+		outpoint: string,
+		spender: () => Promise<Buffer>
+	): Promise<void> {
+		const storage = this.config.finalOpening?.storage;
+		if (
+			!assetSplicePayments.enabled ||
+			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
+				1 ||
+			!storage?.canRecoverAssetSplice ||
+			!storage.loadFinalDaemonOpening(id)
+		)
+			return;
+		await endAnchorGroups(storage, id, outpoint, spender);
 	}
 	async observeAssetSpliceFunding(
 		id: string,
