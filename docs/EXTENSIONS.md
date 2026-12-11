@@ -584,7 +584,7 @@ For unresolved HTLCs the watcher uses the recorded preimage or the negotiated ex
 
 After the channel is funded and ready, export an encrypted local recovery frame with `beignet backup asset-channel <channelId> <destPath>` or `await beignetNode.backupAssetChannelFrame(channelId, destPath)`. Use a new file for each export. Frames for the same channel carry a sequence and the previous frame's hash. A full SQLite backup and its HMAC also support repair. Save the extension's matching payout locators with either format.
 
-On the enrolled original device, stop the daemon and run `beignet restore asset-channel <channelId> <backupFile>` with the original wallet, signer and device journal present. The engine authenticates the saved opening and the splice journal prefix against that device. Its current journal supplies later funding and exit records. Restoring the extension's payout locators lets the host observe the confirmed exit and import its verified payouts while the peer is offline. Signing authority stays on the enrolled device.
+On the enrolled original device, stop the daemon and run `beignet restore asset-channel <channelId> <backupFile>` with the original wallet, signer and device journal present. The engine authenticates the saved opening and the splice journal prefix against that device. Its current journal supplies later funding and exit records. Restoring the extension's payout locators lets the host observe the confirmed exit and import its verified payouts while the peer is offline. Signing authority stays on the enrolled device. Payments and forwards in flight across the repair carry on: the node's rows stay in the wallet, the journal comes back as it was, and a wallet with its opening missing does not open until it is repaired (#2187 Step 7).
 
 ### Routed asset payments
 
@@ -601,6 +601,7 @@ Such a node also receives over the channel (#2187 Step 4b):
 - The host's `valueIncomingHtlc` is asked for each HTLC that ends at the node (again after a decision that could not be written, or after a restart; the node settles it once), with `allocations`, `hostRecord` when the add carried one, an empty `customRecords` and no `state`. A peer's add with no allocations is failed back `temporary_channel_failure` before the host is asked, since no peer of this engine sends one: a plain HTLC is not taken over such a channel, unlike the overlay's.
 - The payment's record is written COMPLETED, naming the HTLC, before its fulfil leaves; `payment:received` and `invoice:settled` fire at that decision, before the fulfil is admitted (on the overlay they wait for the fulfil). A record that cannot be written fails nothing: the delivery is tried again.
 - A set (`receiveInParts`) or a held settle goes ahead only while the channel takes a fulfil now and no other HTLC on it is within 18 blocks of its expiry; otherwise the set is failed back with nothing written, and `settleHeldHtlc` throws with the parts held. A single HTLC is settled whatever the connection: its fulfil waits in the outbox.
+- On a closing channel `settleHeldHtlc` settles by decision while each part is more than 18 blocks from its expiry, judged at the chain's tip (never before the first block after a start), and while the sponsor coins ready pay its claim, whatever `requireFeeCoinsToSettle` says; the part is then claimed on the chain, and the events fire at the decision (#2187 Step 7).
 - After a stop, a decided fulfil is made again at start and at each block, and an HTLC with no decision is dispatched again at the channel's first reestablish, or at the next block once the channel takes fulfils.
 - An HTLC with no decision is failed back 19 blocks before its expiry, and a parked one is cancelled then.
 - An asset invoice may end its routing hints at the peer of such a channel; it then needs a `minFinalCltvExpiry` above 24 (`ASSET_INVOICE_INVALID`), and its basic_mpp counts the HTLCs either side of that channel accepts.
@@ -613,7 +614,7 @@ Such a node also forwards a bitcoin HTLC out over the channel (#2187 Step 5a):
 - The outgoing leg reads failed only once its fail is delivered or its add is closed as never offered: a fulfil not yet delivered, or one whose preimage missed the disk, never reads as a fail.
 - `onForwardLegResolved` hears the outgoing leg's end with `allocations`, retried until it returns (a plain final inbound's own end too), and `undeliveredForwardLegEnds` counts what it has not taken.
 - Forwarding history carries `outAllocations` (and `inAllocations` for an incoming leg of the profile, below).
-- A forward between an asset channel of the overlay and one of the profile is refused, and so is one from a plain final channel to the overlay.
+- A forward from a plain final channel to the overlay is refused. A forward between an asset channel of the overlay and one of the profile is taken from #2187 Step 7 (below).
 
 Such a node also forwards an asset HTLC that comes in over the channel toward bitcoin (#2187 Step 5b1):
 - The host's `prepareForward` is asked with `incoming.kind: 'profile'`, `allocations`, `hostRecord` when the add carried one and an empty `customRecords`, when the onion names an ordinary channel or a plain final channel's alias, and the host answers `incomingValueMsat`. An onion naming the incoming channel itself is refused before the host is asked.
@@ -621,7 +622,7 @@ Such a node also forwards an asset HTLC that comes in over the channel toward bi
 - The incoming HTLC is settled only after the preimage is on disk, and failed only once the outgoing leg reads failed, both through the outbox; a stored preimage of its hash settles it instead of a fail.
 - A host with `onForwardLegResolved` hears the incoming leg's end, with `allocations`, at the first block after its removal is irrevocable, and each leg's end once. No outcome stream is started for it.
 - Forwarding history carries `inAllocations`, and the forward gate sees the incoming leg as an asset leg.
-- A forward toward an asset channel of the overlay is refused.
+- A forward toward an asset channel of the overlay is taken from #2187 Step 7 (below).
 
 Such a node also forwards an asset HTLC that comes in over one channel of the profile out over another (#2187 Step 5b2):
 - The host's `prepareForward` is asked with `incoming.kind: 'profile'` and, when the onion names the other channel's alias, `outgoing.kind: 'profile'`; for a quote, the host names that channel as `outgoingChannel`.
@@ -630,6 +631,12 @@ Such a node also forwards an asset HTLC that comes in over one channel of the pr
 - Each leg follows the paragraphs above.
 - `onForwardLegResolved` hears each leg's end once, with `allocations`.
 - Forwarding history carries `inAllocations` and `outAllocations`, and the forward gate sees both legs as asset legs.
+
+Such a node also forwards between an asset channel of the overlay and one of the profile (#2187 Step 7), both ways:
+- For an overlay incoming leg, the host's `prepareForward` is asked with no `incoming.kind` and, when the onion names the channel's alias, `outgoing.kind: 'profile'`; the host answers `outgoingHtlc` with `allocations`. For a profile incoming leg, it is asked with `incoming.kind: 'profile'` and an overlay `outgoing`, and answers custom records. For a quote, the host names the channel as `outgoingChannel`.
+- Each leg keeps its own checks, marks, ends and chain arms, as the paragraphs above and the overlay's give them. The overlay leg's fee coins (fixed mode) and the profile leg's 2 sponsor coins are each counted; an overlay out of the fixed mode takes its timeout deadline from a profile inbound's expiry.
+- `onForwardLegResolved` hears each leg's end once, and forwarding history carries the profile leg's allocations.
+- An overlay peer can name a channel of the profile in its onion only by its alias, which it learns from a hint; the host decides.
 
 Such a node's channel goes to the chain at each HTLC's deadline, whether or not the peer is connected (#2187 Step 6a):
 - a received HTLC this node decided to settle, or the incoming leg of a forward whose outgoing leg is unresolved, at its expiry less the claim buffer;
