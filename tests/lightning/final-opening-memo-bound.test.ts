@@ -19,6 +19,9 @@
  *   openings: read the asset one, then each plain one once, then the asset
  *   one again; that last read makes 0 full checks.
  *
+ * The bound is 64 since #2187 Step 6d (2.1); the file sets it to 8 and
+ * restores it after.
+ *
  * The worlds take 15 to 21 s on a loaded machine, so the file sets 120 s
  * (v1.1 MUST-1). Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -38,13 +41,26 @@ import {
 	writeCells,
 	type Outcome
 } from './helpers/final-opening-memo';
-import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import {
+	openingMemo,
+	type SqliteStorage
+} from '../../src/lightning/storage/sqlite-storage';
 
 describe('The opening memo holds at most 8 openings per kind, least recently used out (#2187 Before Step 6, the memo PR, section 7 with v1.1: O3, O4)', function () {
 	this.timeout(120000);
 	const s = scratch('final-opening-memo-bound-');
 	afterEach(() => sinon.restore());
 	after(() => s.release());
+	// #2187 Step 6d (2.1) raised the bound to 64; these cases pin the rule
+	// at 8, so they set it and restore it.
+	let held = 0;
+	before(() => {
+		held = openingMemo.held;
+		openingMemo.held = 8;
+	});
+	after(() => {
+		openingMemo.held = held;
+	});
 
 	describe('O3: nine gen 5 asset openings on one store, a1..a9 by id', function () {
 		let store: SqliteStorage;
