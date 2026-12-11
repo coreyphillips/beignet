@@ -298,6 +298,11 @@ export class AssetSpliceUpdateTransport {
 	private ended = new Map<string, bigint>();
 	/** The last pump report of each channel, with its height (v1.1 NIT-8). */
 	private reported = new Map<string, string>();
+	/**
+	 * #2187 Step 6d (1.2 with v1.1 MUST-1): the head's next height at the
+	 * end of each channel's last resume task in this process.
+	 */
+	private resumed = new Map<string, bigint>();
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime,
 		private readonly host: UpdateHost,
@@ -1496,7 +1501,25 @@ export class AssetSpliceUpdateTransport {
 				this.outboxed.add(id);
 				this.queuePump(id);
 			}
+			// #2187 Step 6d (1.2 with v1.1 MUST-1): the replay ran on this
+			// connection, so a missing revocation went again; the drained
+			// stop clears its reconnect at this height. A read that throws
+			// records nothing, so the stop holds (never reads clear).
+			try {
+				this.resumed.set(id, this.head(id).nextNumber);
+			} catch {
+				// The next resume records it.
+			}
 		}).catch((e): void => this.failed(id, e));
+	}
+	/**
+	 * The head's next height when the channel's last resume task ended, in
+	 * this process (#2187 Step 6d, 1.2 with v1.1 MUST-1): the drained stop's
+	 * reconnect is clear once it equals the next height with no round in
+	 * progress.
+	 */
+	resumedAt(id: string): bigint | undefined {
+		return this.resumed.get(id);
 	}
 	/**
 	 * Each block (#2187 Step 3a, 4.8 with v1.1 MUST-1): with the payments

@@ -2100,6 +2100,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** The sponsor rule's last answer (v1.1 MUST-6). */
 	private sponsorLast?: ISponsorCoinRule & { held: Set<string> };
 	/**
+	 * #2187 Step 6d (1.1 with v1.1 MUST-1): the next height at which each
+	 * channel's peer was recycled by the drained stop.
+	 */
+	private readonly drainRecycled = new Map<string, bigint>();
+	/**
 	 * #2187 Step 5a (section 2): the forward rows of legs that have no
 	 * `Channel` entry, over the metadata table, loaded on first use with the
 	 * switch on (v1.1 NIT-3); absent without a store that scans and deletes.
@@ -42056,6 +42061,139 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				)
 				.map((entry) => LightningNode.auxiliaryHtlcView(entry))
 		};
+	}
+
+	/**
+	 * What still holds a drained stop on the channels of the private splice
+	 * profile (#2187 Step 6d, 1.1 with v1.1 MUST-1, MUST-2 and SHOULD-3):
+	 * each channel with a hold, with its holds named, in this order, from a
+	 * closed list: `htlcs`, `undeliveredOutcomes`, `forwardsInFlight`,
+	 * `undeliveredForwardLegEnds`, `outbox`, `undelivered`,
+	 * `roundInProgress`, `chainClaims`, `reconnect`, `unreadable`. `[]`
+	 * unless the switch is on and the host declares the payments version.
+	 * `move` is the drained stop's alone: it recycles a peer whose channel
+	 * waits for a reconnect after its last round, and lets the opener start
+	 * a fee round past its own refused record; without it nothing moves.
+	 * Never throws: a channel whose read throws holds `unreadable`, and a
+	 * throw of the whole read answers the zero id with `unreadable`.
+	 */
+	assetPaymentsDrain(move: boolean): { channelId: Buffer; holds: string[] }[] {
+		if (!this.profilePaymentsOn()) return [];
+		let ids: Buffer[];
+		try {
+			ids = this.profileCandidates();
+		} catch {
+			// v1.1 MUST-2: a read that cannot answer holds, never reads clear.
+			return [{ channelId: Buffer.alloc(32), holds: ['unreadable'] }];
+		}
+		const listed: { channelId: Buffer; holds: string[] }[] = [];
+		const waiting = new Map<string, { hex: string; nextHeight: bigint }[]>();
+		for (const id of ids) {
+			let holds: string[];
+			try {
+				if (!this.profileChannel(id)) continue;
+				holds = this.drainHoldsOn(id, move, waiting);
+			} catch {
+				holds = ['unreadable'];
+			}
+			if (holds.length) listed.push({ channelId: Buffer.from(id), holds });
+		}
+		if (move) this.recycleForDrain(waiting);
+		return listed;
+	}
+
+	/**
+	 * One channel's holds for the drained stop (#2187 Step 6d, 1.1). An open
+	 * channel holds from one info read and the manager's drain read; a
+	 * closing one holds only what an earlier build cannot finish, since its
+	 * HTLCs, outbox and round never clear and its deliveries are held by
+	 * the payment or forward they settle (NIT-9). A channel that holds
+	 * nothing else waits for a resume after its last round; it is added to
+	 * `waiting` by peer. Throws what the reads throw.
+	 */
+	private drainHoldsOn(
+		id: Buffer,
+		move: boolean,
+		waiting: Map<string, { hex: string; nextHeight: bigint }[]>
+	): string[] {
+		const hex = id.toString('hex');
+		const info = this.getAuxiliaryChannelInfo(id);
+		if (!info) return ['unreadable'];
+		const closing = this.channelManager['finalChannelClosing'](hex);
+		const holds: string[] = [];
+		if (!closing && info.htlcs.length > 0) holds.push('htlcs');
+		if ((info.undeliveredOutcomes ?? 0) > 0) holds.push('undeliveredOutcomes');
+		if ((info.forwardsInFlight ?? 0) > 0) holds.push('forwardsInFlight');
+		if ((info.undeliveredForwardLegEnds ?? 0) > 0)
+			holds.push('undeliveredForwardLegEnds');
+		if (closing) {
+			if (this.drainChainClaims(hex)) holds.push('chainClaims');
+			return holds;
+		}
+		if ((info.outbox ?? 0) > 0) holds.push('outbox');
+		if ((info.undelivered ?? 0) > 0) holds.push('undelivered');
+		const read = this.channelManager['assetPaymentsDrainRead'](id, move);
+		if (!read) return ['unreadable'];
+		// The acceptor's own refused record is not held: its earlier
+		// build's next start replaces it (1.1).
+		if (info.roundInProgress && read.own !== 'acceptor')
+			holds.push('roundInProgress');
+		if (holds.length || !read.committed) return holds;
+		// v1.1 MUST-1: clear once a resume ran at the current next height,
+		// after its replay sent any missing revocation again.
+		if (read.resumedAt === read.nextHeight) return holds;
+		const peer = this.channelManager.getPeerForChannel(id);
+		if (peer)
+			waiting.set(peer, [
+				...(waiting.get(peer) ?? []),
+				{ hex, nextHeight: read.nextHeight }
+			]);
+		return ['reconnect'];
+	}
+
+	/**
+	 * #2187 Step 6d (1.1 with v1.1 SHOULD-3): whether a closing channel's
+	 * chain claims hold the drained stop: its last good sponsor read counts
+	 * a coin or holds one, or it has no good read in this process, or a
+	 * settle or forward took coins for it since that read. A settled
+	 * channel holds nothing.
+	 */
+	private drainChainClaims(hex: string): boolean {
+		if (this.sponsorSettled.has(hex)) return false;
+		const read = this.sponsorChannels.get(hex);
+		return (
+			!read ||
+			read.count > 0 ||
+			read.held.size > 0 ||
+			(this.sponsorTakenSince.get(hex) ?? 0) > 0
+		);
+	}
+
+	/**
+	 * #2187 Step 6d (1.1 with v1.1 MUST-1): the drained stop recycles each
+	 * connected peer of `waiting` once, unless every one of its channels
+	 * was already recycled at its next height; a peer not connected is
+	 * left to its return. Never throws.
+	 */
+	private recycleForDrain(
+		waiting: Map<string, { hex: string; nextHeight: bigint }[]>
+	): void {
+		const peers = this.channelManager['peerManager'];
+		for (const [peer, channels] of waiting) {
+			try {
+				if (
+					!peers?.getPeer(peer) ||
+					channels.every(
+						(c): boolean => this.drainRecycled.get(c.hex) === c.nextHeight
+					)
+				)
+					continue;
+				peers.recyclePeer(peer, 1000);
+				for (const c of channels) this.drainRecycled.set(c.hex, c.nextHeight);
+			} catch {
+				// The next poll asks again.
+			}
+		}
 	}
 
 	/** The forwards with a link that hold this channel at either end (issue #2098). */

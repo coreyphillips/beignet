@@ -13443,8 +13443,41 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// forwards keeps none of them. Drain mode refuses new ones
 		// (admitAssetForward), so those in flight end.
 		if (this._gatesAssetPayments && this.assetForwardsInFlight()) return true;
+		// #2187 Step 6d (1.3 with v1.1 MUST-2): so does any channel of the
+		// private splice profile that an earlier build could not finish; a
+		// read that throws holds. Only the drain moves anything (`move`).
+		if (this._gatesAssetPayments) {
+			try {
+				if (this.node.assetPaymentsDrain(!!this._draining).length > 0)
+					return true;
+			} catch {
+				return true;
+			}
+		}
 		const payments = this.node.listPayments();
 		return payments.some((p) => p.status === 'PENDING');
+	}
+
+	/**
+	 * The channels of the private splice profile that still hold a drained
+	 * stop, each with its holds (#2187 Step 6d, 1.3 with v1.1 MUST-2): the
+	 * engine's `assetPaymentsDrain`, read without moving anything, with hex
+	 * ids. `[]` on a node without asset channels or without a node (a
+	 * pending restore); a read that throws answers the zero id with
+	 * `unreadable`.
+	 */
+	drainHolds(): { channelId: string; holds: string[] }[] {
+		if (!this._gatesAssetPayments || this._restorePending) return [];
+		try {
+			return this.node
+				.assetPaymentsDrain(false)
+				.map((e): { channelId: string; holds: string[] } => ({
+					channelId: e.channelId.toString('hex'),
+					holds: [...e.holds]
+				}));
+		} catch {
+			return [{ channelId: '00'.repeat(32), holds: ['unreadable'] }];
+		}
 	}
 
 	/**

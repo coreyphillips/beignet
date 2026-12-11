@@ -28,7 +28,10 @@ import {
 	assetUpdateOutbox,
 	assetUpdateReceivedHtlc
 } from '../storage/asset-update-outbox';
-import { rememberedAssetUpdate } from '../storage/asset-update-history';
+import {
+	ownRefusedAt,
+	rememberedAssetUpdate
+} from '../storage/asset-update-history';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
 	AssetSpliceTransport,
@@ -538,6 +541,9 @@ interface IBarrierQueue {
 const AUXILIARY_FUNDING_GATE_TIMEOUT_MS = 120_000;
 /** The most asset opening steps that may wait on the host at once. */
 const MAX_AUXILIARY_FUNDING_GATES = 64;
+/** #2187 Step 6d (1.2, T1): the drained stop's fee round could not start. */
+const DRAIN_ROUND_TEXT =
+	"Drained stop could not move past this side's asset update record: ";
 
 /**
  * A failure of the host's own callbacks, or of what they returned, while an
@@ -1259,6 +1265,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * (#2187 Step 4b, section 1).
 	 */
 	private readonly assetPaymentsRestored = new Set<string>();
+	/**
+	 * #2187 Step 6d (1.2): the next height at which the drained stop started
+	 * each channel's fee round, so a height takes one.
+	 */
+	private readonly drainRounds = new Map<string, bigint>();
 	/**
 	 * The close seen for a channel; `spends` lists the outpoints an asset
 	 * channel's close spent, or a released conversion's channel's (#2151
@@ -3121,6 +3132,76 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				})
 			)
 		};
+	}
+
+	/**
+	 * The drained stop's read of a channel of the private splice profile
+	 * (#2187 Step 6d, 1.2 with v1.1 MUST-1 and MUST-3): undefined off the
+	 * profile. `nextHeight` is the head's next height, `committed` whether
+	 * a round is committed at all, and `resumedAt` the height the last
+	 * resume task of this process ended at. `own` names
+	 * this side's role when no round is in progress and the last record at
+	 * the next height is this side's own, refused. With `move`, the
+	 * opener starts a fee round at the committed feerate there, once a
+	 * height a process, so an earlier build finds a committed round; its
+	 * throw is reported (T1). Throws what the store throws. The node reads
+	 * it by name (v1.1 NIT-1).
+	 */
+	// @ts-ignore read only by the node, by name, so this file sees no read
+	private assetPaymentsDrainRead(
+		channelId: Buffer,
+		move: boolean
+	):
+		| {
+				own?: 'opener' | 'acceptor';
+				resumedAt?: bigint;
+				nextHeight: bigint;
+				committed: boolean;
+		  }
+		| undefined {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return undefined;
+		const storage = this.config.finalOpening!.storage;
+		const head = storage.assetSpliceUpdateHead(idHex);
+		const resumedAt = this.assetUpdates!.resumedAt(idHex);
+		const read = {
+			nextHeight: head.nextNumber,
+			committed: !!head.committed,
+			...(resumedAt !== undefined && { resumedAt })
+		};
+		if (head.inProgress || !ownRefusedAt(storage, idHex, head.nextNumber))
+			return read;
+		const opening = storage.loadFinalOpening(idHex);
+		if (!opening) return read;
+		const own = opening.isInitiator
+			? ('opener' as const)
+			: ('acceptor' as const);
+		// The acceptor's record needs no round: its earlier build's next
+		// start replaces it (1.1).
+		if (
+			move &&
+			own === 'opener' &&
+			this.drainRounds.get(idHex) !== head.nextNumber
+		) {
+			const feeratePerKw =
+				head.committed?.feerate ??
+				storage.loadFinalOpeningSession(idHex)!.terms.commitmentFeeratePerKw;
+			this.drainRounds.set(idHex, head.nextNumber);
+			this.startAssetSpliceUpdate(channelId, [
+				{ kind: 'fee', feeratePerKw }
+			]).catch((err: unknown): void =>
+				this.emitContained(
+					'error',
+					channelId,
+					DRAIN_ROUND_TEXT +
+						(err instanceof Error ? err.message : String(err)) +
+						' (channel ' +
+						idHex +
+						')'
+				)
+			);
+		}
+		return { ...read, own };
 	}
 
 	/** An outbox admission's answer (#2187 Step 3b, section 3): no 'error' event, and admitted means written. */
