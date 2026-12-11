@@ -3145,8 +3145,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * The drained stop's read of a channel of the private splice profile
 	 * (#2187 Step 6d, 1.2 with v1.1 MUST-1 and MUST-3): undefined off the
 	 * profile. `nextHeight` is the head's next height, `committed` whether
-	 * a round is committed at all, and `resumedAt` the height the last
-	 * resume task of this process ended at. `own` names
+	 * a round is committed at all, `resumedAt` the height the last resume
+	 * task of this process ended at, and `behind` how many of its resume
+	 * tasks found the peer behind (diff review MUST-1). `own` names
 	 * this side's role when no round is in progress and the last record at
 	 * the next height is this side's own, refused. With `move`, the
 	 * opener starts a fee round at the committed feerate there, once a

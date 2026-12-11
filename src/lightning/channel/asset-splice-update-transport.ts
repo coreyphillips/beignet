@@ -1533,9 +1533,10 @@ export class AssetSpliceUpdateTransport {
 	}
 	/**
 	 * The head's next height when the channel's last resume task ended, in
-	 * this process (#2187 Step 6d, 1.2 with v1.1 MUST-1): the drained stop's
-	 * reconnect is clear once it equals the next height with no round in
-	 * progress.
+	 * this process (#2187 Step 6d, 1.2 with v1.1 MUST-1), on a reconnect
+	 * whose peer held this side's last revocation (diff review MUST-1): the
+	 * drained stop's reconnect is clear once it equals the next height with
+	 * no round in progress.
 	 */
 	resumedAt(id: string): bigint | undefined {
 		return this.resumed.get(id);

@@ -2095,7 +2095,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private sponsorLast?: ISponsorCoinRule & { held: Set<string> };
 	/**
 	 * #2187 Step 6d (1.1 with v1.1 MUST-1): the next height at which each
-	 * channel's peer was recycled by the drained stop.
+	 * channel's peer was recycled by the drained stop, and how many of the
+	 * channel's resumes had found the peer behind then (diff review
+	 * MUST-1).
 	 */
 	private readonly drainRecycled = new Map<
 		string,
@@ -42178,7 +42180,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * #2187 Step 6d (1.1 with v1.1 MUST-1): the drained stop recycles each
 	 * connected peer of `waiting` once, unless every one of its channels
-	 * was already recycled at its next height; a peer not connected is
+	 * was already recycled at its next height with no resume since that
+	 * found the peer behind (diff review MUST-1); a peer not connected is
 	 * left to its return. Never throws.
 	 */
 	private recycleForDrain(
