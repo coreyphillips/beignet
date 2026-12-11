@@ -190,6 +190,7 @@ property IFinalOpeningTerms.remoteDustLimitSatoshis: number
 property IFinalOpeningTerms.remoteToSelfDelay: number
 unexported interface IFinalOutputClaim
 property IFinalOutputClaim.absoluteHeight: number
+property IFinalOutputClaim.anchor?: (at: { tip: number; fundingValue: number; }) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.assetBalanceOutput?: boolean
 property IFinalOutputClaim.child?: (tx: bitcoinjs-lib#Transaction, inputIndex: number) => IFinalOutputClaim | null
 property IFinalOutputClaim.confirmAssetPayout?: (spend: bitcoinjs-lib#Transaction) => Promise<boolean>

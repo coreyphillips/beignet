@@ -1,0 +1,471 @@
+import { Transaction } from 'bitcoinjs-lib';
+import type { ISpliceWalletInput } from '../channel/channel';
+import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
+import { getPublicKey } from '../crypto/ecdh';
+import { derivePrivateKey } from '../keys/derivation';
+import type { deriveChannelKeys } from '../keys/wallet-keys';
+import {
+	buildTaprootAnchorOutput,
+	tweakTaprootKeyPathPrivkey
+} from '../script/commitment-taproot';
+import { signTaprootHtlcLeaf } from '../script/htlc-taproot';
+import { finalBranchReaders } from '../storage/final-branch-readers';
+import { isDustOutput } from './closing';
+import { satPerVbyteToSatPerKw } from './types';
+import type { matchedAssetPayoutViews } from './asset-splice-output-view';
+import {
+	ASSET_HTLC_CLAIM_TEXTS,
+	assetAnchorChildKey,
+	assetAnchorCoins,
+	assetAnchorEndedKey,
+	assetHtlcChildFee,
+	assetHtlcRaiseDue,
+	assetHtlcRaiseTarget,
+	type IProfileClaims
+} from './asset-htlc-claims';
+import type { IFinalOutputClaim } from './final-output-claims';
+
+type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
+type Spec = { prevTx: Buffer; prevOutputIndex: number; sequence: number };
+
+/** Every input of a child (BIP 125). */
+const RBF = 0xfffffffd;
+/** The wallet's change script, P2WPKH, for the size before it is known. */
+const P2WPKH_PLACEHOLDER = Buffer.concat([Buffer.of(0, 20), Buffer.alloc(20)]);
+
+const idOf = (input: { hash: Buffer }): string =>
+	Buffer.from(input.hash).reverse().toString('hex');
+const pointOf = (c: ISpliceWalletInput): string =>
+	Transaction.fromBuffer(c.prevTx).getId() + ':' + c.prevOutputIndex;
+const reason = (e: unknown): string =>
+	e instanceof Error ? e.message : String(e);
+
+/**
+ * #2187 Step 6c4 (sections 1 to 4 with v1.1 MUST-1 and SHOULD-1): this
+ * node's anchor on a commitment of the private splice profile, the
+ * peer's (revoked or not) or this node's own, as a claim. While the
+ * commitment waits at height 0 and one of `claims` counts a coin, its
+ * hook builds a wallet child of the anchor (CPFP) that brings the package
+ * to `rate`, re-bids it at 6b2's cadence and sends the top again while
+ * its coins restore by name; its `need` counts the coins child 0 takes
+ * until it is recorded; at 6 deep its `ended` writes the end of the
+ * funding outpoint, which frees every commitment's children. None when
+ * the commitment has no anchor of this node's key.
+ */
+export function assetAnchorClaim(o: {
+	storage: IFinalOpeningRuntime['storage'];
+	id: string;
+	parent: Transaction;
+	match: Match;
+	keys: ReturnType<typeof deriveChannelKeys>;
+	rate: number;
+	payments: IProfileClaims;
+	claims: readonly IFinalOutputClaim[];
+}): IFinalOutputClaim | undefined {
+	const { storage, id, parent, match, keys, payments } = o;
+	const { view } = match;
+	const remote = match.holder === 'remote';
+	const index = remote
+		? view.outputMap.anchorRemote
+		: view.outputMap.anchorLocal;
+	if (index === undefined) return undefined;
+	// 1.2: a script of another key, a local commitment of another device
+	// among them, builds nothing.
+	const secret = remote
+		? keys.paymentBasepointSecret
+		: derivePrivateKey(
+				keys.delayedPaymentBasepointSecret,
+				match.point,
+				keys.channelBasepoints.delayedPaymentBasepoint
+		  );
+	const anchor = buildTaprootAnchorOutput(getPublicKey(secret));
+	const out = parent.outs[index];
+	if (!out || !anchor.output.equals(out.script)) return undefined;
+	const txid = parent.getId();
+	const funding = parent.ins[0];
+	const fundingAt = idOf(funding) + ':' + funding.index;
+	const counted = o.claims.filter((c): boolean => 'need' in c);
+	// 1.2: the claims that count a coin; a read that throws counts.
+	const needing = (): IFinalOutputClaim[] =>
+		counted.filter((c): boolean => {
+			try {
+				return (c.need ?? 0) > 0;
+			} catch {
+				return true;
+			}
+		});
+	const kidsOf = (commitment: string): Transaction[] => {
+		const kids: Transaction[] = [];
+		for (;;) {
+			const raw = storage.finalSponsoredClaim(
+				id,
+				assetAnchorChildKey(commitment, kids.length)
+			);
+			if (!raw) return kids;
+			kids.push(Transaction.fromBuffer(raw));
+		}
+	};
+	const waits = (why: string): Error =>
+		Error(
+			ASSET_HTLC_CLAIM_TEXTS.anchorWaits +
+				why +
+				' (channel ' +
+				id +
+				', commitment ' +
+				txid +
+				')'
+		);
+	const prevOf = (input: { hash: Buffer }): Transaction | undefined => {
+		const prev = idOf(input);
+		if (prev === txid) return parent;
+		const raw = storage.finalSponsoredClaim(id, prev);
+		return raw ? Transaction.fromBuffer(raw) : undefined;
+	};
+	const specOf = (input: { hash: Buffer; index: number }): Spec | undefined => {
+		const prev = prevOf(input);
+		return prev
+			? { prevTx: prev.toBuffer(), prevOutputIndex: input.index, sequence: RBF }
+			: undefined;
+	};
+
+	/**
+	 * SHOULD-1: the recorded children of every other commitment of the
+	 * funding outpoint (stored under its own txid, one input) while its
+	 * end is not written.
+	 */
+	const otherGroups = (): Transaction[][] => {
+		if (
+			storage.finalSponsoredClaim(
+				id,
+				assetAnchorEndedKey(idOf(funding), funding.index)
+			)
+		)
+			return [];
+		const groups: Transaction[][] = [];
+		for (const r of finalBranchReaders(storage)?.finalOutputClaimRecords(id) ??
+			[]) {
+			const tx = Transaction.fromHex(r.raw);
+			if (
+				r.template !== tx.getId() ||
+				r.template === txid ||
+				tx.ins.length !== 1 ||
+				idOf(tx.ins[0]) + ':' + tx.ins[0].index !== fundingAt
+			)
+				continue;
+			const kids = kidsOf(r.template);
+			if (kids.length) groups.push(kids);
+		}
+		return groups;
+	};
+
+	/**
+	 * One pass of the hook (3.1 with v1.1 MUST-1), under its key; `pass`
+	 * names the top once its coins restore by name.
+	 */
+	const childOnce = async (
+		tip: number,
+		fundingValue: number,
+		pass: { resend: Transaction | null }
+	): Promise<Transaction | null> => {
+		// 1. A claim that counts a coin, else nothing.
+		const needs = needing();
+		if (!needs.length) return null;
+		// 2. The recorded children, the top last.
+		const kids = kidsOf(txid);
+		const top = kids[kids.length - 1];
+		const spentBy = kids.map((k): string => k.getId());
+		const wallet = payments.wallet;
+		// 3. MUST-1: the top can be sent when its coins restore by name in
+		// one call: listed and held (6c3's exception), or spent by a
+		// recorded child that stands (6b2's MUST-1).
+		let sendable: ISpliceWalletInput[] | undefined;
+		if (top && wallet?.restoreFeeBumpInputs) {
+			const specs = top.ins.slice(1).map(specOf);
+			if (specs.every((x): boolean => x !== undefined))
+				try {
+					sendable = await wallet.restoreFeeBumpInputs(specs as Spec[], {
+						spentBy
+					});
+				} catch {
+					sendable = undefined;
+				}
+		}
+		const resend = sendable ? top : null;
+		pass.resend = resend;
+		// 4. The cadence (3.2): child 0 at once, then 6b2's from the top's
+		// locktime, by the earliest expiry of the claims that count.
+		const expiry = Math.min(
+			...needs.map(
+				(c): number =>
+					view.htlcs.find((h): boolean => h.outputIndex === c.outputIndex)?.htlc
+						.cltvExpiry ?? Number.POSITIVE_INFINITY
+			)
+		);
+		if (
+			top &&
+			!assetHtlcRaiseDue({
+				kind: 'htlc_success',
+				since: top.locktime,
+				tip,
+				due: 0,
+				sourceHeight: 0,
+				cltvExpiry: expiry,
+				toSelfDelay: 0
+			})
+		)
+			return resend;
+		// 5. The price (3.3): the commitment's fee, and every recorded
+		// child's from its records; `current` with the top only when it can
+		// be sent.
+		const paid = (tx: Transaction): number =>
+			tx.ins.reduce((a, x): number => {
+				const prev = prevOf(x);
+				if (!prev) throw waits(ASSET_HTLC_CLAIM_TEXTS.unpriced);
+				return a + prev.outs[x.index].value;
+			}, 0) - tx.outs.reduce((a, y): number => a + y.value, 0);
+		const claimFee = Math.max(
+			0,
+			fundingValue - parent.outs.reduce((a, y): number => a + y.value, 0)
+		);
+		const claimVsize = parent.virtualSize();
+		const recorded = kids.map((k): { fee: number; vsize: number } => ({
+			fee: paid(k),
+			vsize: k.virtualSize()
+		}));
+		const last = sendable ? recorded[recorded.length - 1] : undefined;
+		const target = assetHtlcRaiseTarget({
+			first: 0,
+			current: last
+				? (claimFee + last.fee) / (claimVsize + last.vsize)
+				: claimFee / claimVsize,
+			rate: o.rate
+		});
+		if (target === null) return resend;
+		// 6. The wallet, then the coins (3.4 with v1.1 SHOULD-1).
+		if (!wallet?.selectFeeBumpInputs || !wallet.restoreFeeBumpInputs)
+			throw waits(ASSET_HTLC_CLAIM_TEXTS.noWallet);
+		const restore = wallet.restoreFeeBumpInputs.bind(wallet);
+		const named = async (
+			input: { hash: Buffer; index: number },
+			by: readonly string[]
+		): Promise<ISpliceWalletInput | undefined> => {
+			const spec = specOf(input);
+			if (!spec || !by.length) return undefined;
+			try {
+				return (await restore([spec], { spentBy: by }))[0];
+			} catch {
+				return undefined;
+			}
+		};
+		const coins: ISpliceWalletInput[] = [];
+		const taken = new Set<string>();
+		const add = (coin: ISpliceWalletInput | undefined): void => {
+			if (!coin || taken.has(pointOf(coin))) return;
+			taken.add(pointOf(coin));
+			coins.push(coin);
+		};
+		// A re-bid: the top's coins, by name; one that does not restore is
+		// left out.
+		if (sendable) sendable.forEach(add);
+		else
+			for (const input of top?.ins.slice(1) ?? [])
+				add(await named(input, spentBy));
+		let script = top ? Buffer.from(top.outs[0].script) : P2WPKH_PLACEHOLDER;
+		const make = (): { tx: Transaction; value: number } => {
+			const tx = new Transaction();
+			tx.version = 2;
+			tx.locktime = tip;
+			tx.addInput(parent.getHash(), index, RBF);
+			for (const coin of coins)
+				tx.addInput(
+					Transaction.fromBuffer(coin.prevTx).getHash(),
+					coin.prevOutputIndex,
+					RBF
+				);
+			tx.addOutput(script, 0);
+			tx.setWitness(0, [Buffer.alloc(64)]);
+			coins.forEach((_, n): void =>
+				tx.setWitness(n + 1, [Buffer.alloc(72), Buffer.alloc(33)])
+			);
+			const fee = assetHtlcChildFee({
+				target,
+				claimFee,
+				claimVsize,
+				vsize: tx.virtualSize(),
+				children: recorded
+			});
+			tx.ins.forEach((_, n): void => tx.setWitness(n, []));
+			return {
+				tx,
+				value:
+					out.value +
+					coins.reduce((a, c): number => a + Number(c.value), 0) -
+					fee
+			};
+		};
+		const dust = (value: number): boolean =>
+			value <= 0 || isDustOutput(script, BigInt(value));
+		let built = make();
+		if (dust(built.value)) {
+			if (top) {
+				// 6c3's 1.4: the older children's coins, by name, before a new one.
+				for (const k of kids.slice(0, -1))
+					for (const input of k.ins.slice(1))
+						if (!taken.has(idOf(input) + ':' + input.index))
+							add(await named(input, spentBy));
+			} else {
+				// SHOULD-1: child 0 first reuses the held coins of the children
+				// of every other commitment of the funding outpoint, each by name;
+				// at most one of the two commitments confirms.
+				let others: Transaction[][] = [];
+				try {
+					others = otherGroups();
+				} catch {
+					others = [];
+				}
+				for (const group of others) {
+					const by = group.map((k): string => k.getId());
+					for (const k of group)
+						for (const input of k.ins.slice(1))
+							if (!taken.has(idOf(input) + ':' + input.index))
+								add(await named(input, by));
+					if (coins.length && script === P2WPKH_PLACEHOLDER)
+						script = Buffer.from(group[group.length - 1].outs[0].script);
+				}
+			}
+			built = make();
+		}
+		if (dust(built.value)) {
+			try {
+				const chosen = await wallet.selectFeeBumpInputs(
+					BigInt(Math.max(1, -built.value)),
+					satPerVbyteToSatPerKw(target),
+					// 3.4: child 0 takes kept coins first (the owner's order), a
+					// re-bid free coins only.
+					{ confirmedOnly: true, sponsorCoins: kids.length ? 'never' : 'first' }
+				);
+				chosen.inputs.forEach(add);
+				if (!kids.length) script = Buffer.from(chosen.changeScript);
+			} catch (e) {
+				throw waits(reason(e));
+			}
+			built = make();
+			if (dust(built.value)) throw waits(ASSET_HTLC_CLAIM_TEXTS.change);
+		}
+		// 3.5: each coin signed by its signer, then the anchor by the key
+		// path over every prevout.
+		const child = built.tx;
+		child.outs[0].value = built.value;
+		coins.forEach((coin, n): void =>
+			child.setWitness(n + 1, coin.signWitness(child, n + 1, coin.value))
+		);
+		const digest = child.hashForWitnessV1(
+			0,
+			[
+				out.script,
+				...coins.map(
+					(c): Buffer =>
+						Transaction.fromBuffer(c.prevTx).outs[c.prevOutputIndex].script
+				)
+			],
+			[out.value, ...coins.map((c): number => Number(c.value))],
+			Transaction.SIGHASH_DEFAULT
+		);
+		child.setWitness(0, [
+			signTaprootHtlcLeaf(
+				digest,
+				tweakTaprootKeyPathPrivkey(secret, anchor.merkleRoot)
+			)
+		]);
+		// 3.6: the records before the broadcast: the commitment (child 0),
+		// each coin's previous transaction, then the child; the stored raw.
+		if (!kids.length) storage.finalSponsoredClaim(id, txid, parent.toHex());
+		for (const coin of coins) {
+			const prev = Transaction.fromBuffer(coin.prevTx);
+			storage.finalSponsoredClaim(id, prev.getId(), prev.toHex());
+		}
+		return Transaction.fromBuffer(
+			storage.finalSponsoredClaim(
+				id,
+				assetAnchorChildKey(txid, kids.length),
+				child.toHex()
+			)!
+		);
+	};
+
+	const claim: IFinalOutputClaim = {
+		outputIndex: index,
+		relativeDelay: 0,
+		absoluteHeight: 0,
+		tx: null,
+		anchor: async (at): Promise<Transaction | null> => {
+			const busy = id + ':' + txid + ':anchor';
+			if (payments.running?.has(busy)) return null;
+			payments.running?.add(busy);
+			const pass: { resend: Transaction | null } = { resend: null };
+			try {
+				return await childOnce(at.tip, at.fundingValue, pass);
+			} catch (e) {
+				// 3.2 with the diff review's MUST-1: a pass that builds no child
+				// sends the top again once its coins restore; its reason is
+				// reported once (here, so the watcher does not report it too).
+				if (!pass.resend) throw e;
+				payments.report?.(e instanceof Error ? e : Error(reason(e)));
+				return pass.resend;
+			} finally {
+				payments.running?.delete(busy);
+			}
+		},
+		// 4.3: the end of the funding outpoint, raw the commitment, the
+		// first record wins; the release as 6c1's ends land it.
+		ended: (): void => {
+			try {
+				storage.finalSponsoredClaim(
+					id,
+					assetAnchorEndedKey(idOf(funding), funding.index),
+					parent.toHex()
+				);
+			} catch (e) {
+				const error = Error(
+					ASSET_HTLC_CLAIM_TEXTS.endUnrecorded +
+						reason(e) +
+						' (channel ' +
+						id +
+						', output ' +
+						fundingAt +
+						')'
+				);
+				payments.report?.(error);
+				throw error;
+			}
+			if (payments.blockRenewed?.() !== false)
+				void payments.wallet
+					?.renewFinalOpeningPledges?.()
+					.catch(
+						(e: unknown): void =>
+							payments.report?.(e instanceof Error ? e : Error(String(e)))
+					);
+		}
+	};
+	// 1.3: the coins child 0 takes, until it is recorded; only beside a
+	// claim that counts, so no tally opens at height 0 for none. A read
+	// that throws counts them: too many, never too few.
+	if (counted.length)
+		Object.defineProperty(claim, 'need', {
+			enumerable: true,
+			configurable: true,
+			get: (): number => {
+				try {
+					if (
+						!needing().length ||
+						storage.finalSponsoredClaim(id, assetAnchorChildKey(txid, 0))
+					)
+						return 0;
+				} catch {
+					// Counted below.
+				}
+				return assetAnchorCoins(view.htlcs.length, o.rate);
+			}
+		});
+	return claim;
+}

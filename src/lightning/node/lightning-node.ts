@@ -102,6 +102,7 @@ import {
 } from '../chain/final-output-claims';
 import { assetOpeningOutputClaims } from '../chain/asset-opening-claims';
 import {
+	assetAnchorCoins,
 	assetHtlcEndedKey,
 	assetHtlcHeldOutpoints,
 	assetHtlcRetiredKey,
@@ -2067,10 +2068,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private readonly profileClaimGone = new Map<string, number>();
 	/** #2187 Step 6c1 (3.1 with v1.1 MUST-4): the provider last given the sponsor rule. */
 	private sponsorRuleGiven?: IFundingProvider;
-	/** #2187 Step 6c1 (1.5 with v1.1 SHOULD-4): each channel's last good read. */
+	/**
+	 * #2187 Step 6c1 (1.5 with v1.1 SHOULD-4): each channel's last good
+	 * read, with the HTLCs its ledger listed (#2187 Step 6c4, 5.2).
+	 */
 	private readonly sponsorChannels = new Map<
 		string,
-		{ count: number; held: Set<string> }
+		{ count: number; htlcs: number; held: Set<string> }
 	>();
 	/** The channels (and '' for the whole read) whose fault was reported (T3). */
 	private readonly sponsorFaults = new Set<string>();
@@ -28040,7 +28044,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (
 			firstProfile &&
 			!completedHash &&
-			this.feeCoinsShortForSettle(firstProfile.channelId, 2 * profileKeys.size)
+			this.feeCoinsShortForSettle(
+				firstProfile.channelId,
+				2 * profileKeys.size,
+				// #2187 Step 6c4 (5.3): one entry a held part of the profile.
+				held
+					.filter((h): boolean => profileKeys.has(keyOf(h)))
+					.map((h): Buffer => h.channelId)
+			)
 		)
 			throw new FixedOutputFeeError(
 				'FEE_COINS_SHORT',
@@ -31770,7 +31781,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const firstProfile = profileParts.values().next().value;
 		if (
 			firstProfile &&
-			this.feeCoinsShortForSettle(firstProfile.channelId, 2 * profileCount)
+			this.feeCoinsShortForSettle(
+				firstProfile.channelId,
+				2 * profileCount,
+				// #2187 Step 6c4 (5.3): one entry a part of the profile.
+				[...profileParts.values()].flatMap((g): Buffer[] =>
+					g.parts.map((): Buffer => g.channelId)
+				)
+			)
 		)
 			return { reason: 'fee-coins', failureCode: TEMPORARY_NODE_FAILURE };
 		for (const { channelId, parts: group } of profileParts.values()) {
@@ -34596,8 +34614,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				let read = this.sponsorChannels.get(hex);
 				try {
 					if (!this.profileChannel(id)) continue;
+					const counted = this.sponsorChannelCount(
+						storage!,
+						id,
+						hex,
+						ratePerVbyte
+					);
 					read = {
-						count: this.sponsorChannelCount(storage!, id, hex),
+						count: counted.count,
+						htlcs: counted.htlcs,
 						held: assetHtlcHeldOutpoints(
 							readers!.finalOutputClaimRecords(hex),
 							// #2187 Step 6c3 (2.4): generation g's slot.
@@ -34621,8 +34646,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					fault(hex, id, err);
 					if (!read) short = true;
 					// Diff review MUST-1: a check read the channel just before
-					// its add, so its last good read alone may lack the add.
-					needed += this.sponsorTakenSince.get(hex) ?? 0;
+					// its add, so its last good read alone may lack the add;
+					// #2187 Step 6c4 (5.3): with the anchor child's coins it adds.
+					const taken = this.sponsorTakenSince.get(hex) ?? 0;
+					needed += taken + this.anchorCoinsAdded(hex, taken / 2, ratePerVbyte);
 				}
 				needed += read?.count ?? 0;
 				for (const x of read?.held ?? []) held.add(x);
@@ -34642,7 +34669,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// floor alone is the last answer, read before those coins.
 			let each = 0;
 			for (const read of this.sponsorChannels.values()) each += read.count;
-			for (const coins of this.sponsorTakenSince.values()) each += coins;
+			// #2187 Step 6c4 (5.3 with v1.1 SHOULD-3): with the anchor
+			// child's coins each channel's taken parts add.
+			for (const [hex, coins] of this.sponsorTakenSince)
+				each += coins + this.anchorCoinsAdded(hex, coins / 2, ratePerVbyte);
 			needed = Math.max(needed, each);
 		}
 		if (short && this.sponsorLast) {
@@ -34656,15 +34686,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * #2187 Step 6c1 (1.3 with v1.1 MUST-1, 1.4): a channel's count, from
 	 * the watcher once it has passed the channel's commitment, else from
-	 * both commitments' HTLCs and the pending adds of its ledger.
+	 * both commitments' HTLCs and the pending adds of its ledger. #2187
+	 * Step 6c4 (5.2): on the ledger a count above 0 adds the anchor child's
+	 * coins for the HTLCs listed at `rate`, and `htlcs` names them (0 on
+	 * the chain, whose anchor claim counts the same coins).
 	 */
 	private sponsorChannelCount(
 		storage: SqliteStorage,
 		id: Buffer,
-		hex: string
-	): number {
+		hex: string,
+		rate: number
+	): { count: number; htlcs: number } {
 		const onChain = this.chainWatcher?.['finalSponsorNeed'](hex);
-		if (onChain !== undefined) return onChain;
+		if (onChain !== undefined) return { count: onChain, htlcs: 0 };
 		const box = assetUpdateOutbox(storage, hex);
 		const htlcs = [
 			...(box.head.committed?.htlcs ?? []).map(
@@ -34686,11 +34720,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				})
 			)
 		];
-		return assetSponsorLedgerCount(
+		const count = assetSponsorLedgerCount(
 			htlcs,
 			(h): boolean => !!this.decidedProfilePreimage(hex, h.id, h.paymentHash),
 			(h): boolean => !!this.linkedForward(id, h.id),
 			(h): boolean => this.forwardedHtlcs.has(hex + ':offered-' + h.id)
+		);
+		return {
+			count: count && count + assetAnchorCoins(htlcs.length, rate),
+			htlcs: htlcs.length
+		};
+	}
+
+	/**
+	 * #2187 Step 6c4 (5.3): the anchor child's coins that `parts` more
+	 * HTLCs on channel `hex` add to its last good read: the child's coins
+	 * for its HTLCs and the parts, less those it counts already; 0 for no
+	 * part, never below 0.
+	 */
+	private anchorCoinsAdded(
+		hex: string,
+		parts: number,
+		rate = this.sponsorRate()
+	): number {
+		if (parts <= 0) return 0;
+		const read = this.sponsorChannels.get(hex);
+		const htlcs = read?.htlcs ?? 0;
+		return Math.max(
+			0,
+			assetAnchorCoins(htlcs + parts, rate) -
+				(read && read.count > 0 ? assetAnchorCoins(htlcs, rate) : 0)
 		);
 	}
 
@@ -35443,9 +35502,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// #2187 Step 6c2 (2.2): last, the sponsor coins of this leg's 2 and
 		// a profile incoming leg's 2, on every node.
 		if (!this.profilePaymentsOn()) return undefined;
+		// #2187 Step 6c4 (5.3): with the anchor child's coins of this leg.
 		return inChannelId
-			? this.profileInLeg(inChannelId, 2).refusal
-			: this.profileSponsorShort(2);
+			? this.profileInLeg(inChannelId, 2, [channelId]).refusal
+			: this.profileSponsorShort(2, [channelId]);
 	}
 
 	/**
@@ -35457,7 +35517,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private profileInLeg(
 		inChannelId: Buffer,
-		adding: number
+		adding: number,
+		/** The legs of the profile `adding` counts (#2187 Step 6c4, 5.3). */
+		parts: readonly Buffer[] = []
 	): { profile: boolean; refusal?: string } {
 		let profile: boolean;
 		try {
@@ -35471,7 +35533,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const count = adding + (profile ? 2 : 0);
 		return {
 			profile,
-			refusal: count ? this.profileSponsorShort(count) : undefined
+			refusal: count
+				? this.profileSponsorShort(
+						count,
+						profile ? [...parts, inChannelId] : parts
+				  )
+				: undefined
 		};
 	}
 
@@ -37060,7 +37127,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * every spend with a deadline the node may have to fund, this HTLC's
 	 * among them. A channel or pool whose state cannot be read refuses.
 	 */
-	private feeCoinsShortForSettle(channelId: Buffer, adding = 2): boolean {
+	private feeCoinsShortForSettle(
+		channelId: Buffer,
+		adding = 2,
+		/** One entry a part of the profile (#2187 Step 6c4, 5.3). */
+		parts: readonly Buffer[] = [channelId]
+	): boolean {
 		if (this.auxiliaryChannels?.requireFeeCoinsToSettle !== true) return false;
 		// #2187 Step 6c2 (1.2): ahead of the overlay's gate, which a node
 		// with no fee coin pool fails.
@@ -37071,7 +37143,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			} catch {
 				return true;
 			}
-			if (profile) return this.profileSponsorShort(adding) !== undefined;
+			if (profile) return this.profileSponsorShort(adding, parts) !== undefined;
 		}
 		if (!this.keepsFixedOutputFeeReserve()) return false;
 		const state = this.channelManager.getChannel(channelId)?.getFullState();
@@ -42303,10 +42375,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * answers its last count on a fault, and a provider without
 	 * sponsorCoinsReady, or no provider, reads 0 ready.
 	 */
-	private profileSponsorShort(adding: number): string | undefined {
+	private profileSponsorShort(
+		adding: number,
+		/** One entry a part, by channel (#2187 Step 6c4, 5.3). */
+		parts: readonly Buffer[] = []
+	): string | undefined {
 		const { needed, ready } = this.getFinalSponsorStatus();
-		return needed + adding > ready
-			? PROFILE_SPONSOR_TEXTS.forward(ready, needed + adding)
+		// #2187 Step 6c4 (5.3): the anchor child's coins the parts add, so
+		// the first part on a channel is refused unless its child is paid.
+		const by = new Map<string, number>();
+		for (const p of parts)
+			by.set(p.toString('hex'), (by.get(p.toString('hex')) ?? 0) + 1);
+		let total = needed + adding;
+		for (const [hex, n] of by) total += this.anchorCoinsAdded(hex, n);
+		return total > ready
+			? PROFILE_SPONSOR_TEXTS.forward(ready, total)
 			: undefined;
 	}
 

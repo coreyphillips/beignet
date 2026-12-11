@@ -4,8 +4,9 @@
  * renewal at a forward (sections 1.6, 2.1 to 2.3). B's provider's
  * `sponsorCoinsReady` is stubbed (readyAt).
  * - F5: bitcoin in, profile out (5a's forward-out world): ready 1 refused
- *   at 2.2 (the named channel, before the ask) with T3 (1 and 2); ready 2
- *   forwarded.
+ *   at 2.2 (the named channel, before the ask) with T3 (1 and 4, the out
+ *   leg's 2 and, from #2187 Step 6c4, its fresh channel's anchor child's
+ *   2); ready 4 forwarded.
  * - F6 (guard, green at base, v1.1 NIT-8; its mutant: a send refused):
  *   B's own payment over the channel of the profile at ready 0: sent and
  *   settled.
@@ -14,7 +15,8 @@
  * - F8 (v1.1 SHOULD-4): a forward taken across B: one renewal, made once
  *   the link exists; profile in, bitcoin out, taken: one renewal once the
  *   link exists (a mutant pin), and ch1's read faulting then counts its
- *   in leg's 2 taken since (diff review MUST-1). Then the count falling by one before the
+ *   in leg's 2 taken since (diff review MUST-1) and, from Step 6c4 (v1.1
+ *   SHOULD-5), its anchor child's 2: 4. Then the count falling by one before the
  *   forward is placed (as at the release of a
  *   forward the async receive hold parked, which is placed through
  *   forwardHtlcOnto): refused at the placement with T3.
@@ -50,7 +52,7 @@ describe('Routed asset payments: the forward refusal from a bitcoin in, the own 
 	const s = scratch('asset-payments-sponsor-forward-2-');
 	afterEach(() => s.release());
 
-	it('F5. bitcoin in, profile out: at ready 1 refused at 2.2 with T3 (1 and 2), unasked; at ready 2 forwarded', async () => {
+	it('F5. bitcoin in, profile out: at ready 1 refused at 2.2 with T3 (1 and 4), unasked; at ready 4 forwarded', async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5 });
 			readyAt(w.B.node, 1);
@@ -63,10 +65,11 @@ describe('Routed asset payments: the forward refusal from a bitcoin in, the own 
 			});
 			await w.settle();
 			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([T3(1, 2)]);
+			// #2187 Step 6c4 (5.3): the out leg's fresh channel's anchor child.
+			expect(reasonsSince(w, n0)).to.deep.equal([T3(1, 4)]);
 			expect(w.asks.length).to.equal(0);
 			expect(w.lane.failed).to.deep.equal([`0 origin 0 code ${TCF}`]);
-			readyAt(w.B.node, 2);
+			readyAt(w.B.node, 4);
 			const n1 = w.logs.length;
 			const again = w.invoice();
 			w.lane.add({
@@ -169,7 +172,8 @@ describe('Routed asset payments: the forward refusal from a bitcoin in, the own 
 				return own(id);
 			};
 			try {
-				expect(b.getFinalSponsorStatus().needed, 'ch1 faulting').to.equal(2);
+				// #2187 Step 6c4 (5.3, v1.1 SHOULD-5): with its anchor child's 2.
+				expect(b.getFinalSponsorStatus().needed, 'ch1 faulting').to.equal(4);
 			} finally {
 				delete b.profileChannel;
 			}

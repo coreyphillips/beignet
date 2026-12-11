@@ -6,15 +6,18 @@
  * - G2 (guard, green at base; control F1): the switch off, Step 1's plain
  *   final forward world: A pays C across B; the forward goes; B's status
  *   read 0 times.
- * - F1 (5, 6): across B (profile in, profile out) at ready 3: refused at
+ * From #2187 Step 6c4 (5.3) a leg on a fresh channel of the profile adds
+ * that channel's anchor child's 2: the incoming leg's check (2.1) needs 4,
+ * and across B the outgoing leg's (2.2) 8.
+ * - F1 (5, 6): across B (profile in, profile out) at ready 7: refused at
  *   2.2 before the ask (the host not asked); C sees
- *   temporary_channel_failure; T3 names 3 and 4. At ready 4: forwarded.
- * - F2: across B at ready 1: refused at 2.1 (T3 with 1 and 2), unasked.
+ *   temporary_channel_failure; T3 names 7 and 8. At ready 8: forwarded.
+ * - F2: across B at ready 1: refused at 2.1 (T3 with 1 and 4), unasked.
  * - F3: a quote (the onion names a short channel id B's host claims for
- *   ch2) at ready 3: refused after the terms, the host told never-offered
- *   naming ch2, as for any later refusal; at ready 4 forwarded.
+ *   ch2) at ready 7: refused after the terms, the host told never-offered
+ *   naming ch2, as for any later refusal; at ready 8 forwarded.
  * - F4: profile in, bitcoin out (5b1's forward-in world): ready 1 refused
- *   at 2.1, unasked; ready 2 forwarded.
+ *   at 2.1 (T3 with 1 and 4), unasked; ready 4 forwarded.
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
@@ -67,10 +70,11 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 	});
 
 	for (const gen of [5, 6] as const)
-		it(`F1 (${gen}). across B at ready 3: refused at 2.2 before the ask, temporary_channel_failure at C, T3 with 3 and 4; at ready 4 forwarded`, async () => {
+		it(`F1 (${gen}). across B at ready 7: refused at 2.2 before the ask, temporary_channel_failure at C, T3 with 7 and 8; at ready 8 forwarded`, async () => {
 			await withPaymentsSwitch(async () => {
 				const w = await acrossWorld(s, { generation: gen });
-				readyAt(w.B.node, 3);
+				// #2187 Step 6c4 (5.3): 2.1 passes at 4, 2.2 needs 8.
+				readyAt(w.B.node, 7);
 				const n0 = w.logs.length;
 				const add = w.cAdd({
 					scid: w.second.alias(),
@@ -78,11 +82,11 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 					allocations: TWO
 				});
 				await w.settle();
-				expect(reasonsSince(w, n0)).to.deep.equal([T3(3, 4)]);
+				expect(reasonsSince(w, n0)).to.deep.equal([T3(7, 8)]);
 				expect(w.asks.length, 'the host not asked').to.equal(0);
 				expect(w.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
 				expect(w.links()).to.deep.equal([]);
-				readyAt(w.B.node, 4);
+				readyAt(w.B.node, 8);
 				const n1 = w.logs.length;
 				const k = w.second.nextId();
 				w.cAdd({
@@ -99,7 +103,7 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 			});
 		});
 
-	it('F2. across B at ready 1: refused at 2.1 with T3 (1 and 2), the host not asked', async () => {
+	it('F2. across B at ready 1: refused at 2.1 with T3 (1 and 4), the host not asked', async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			readyAt(w.B.node, 1);
@@ -110,19 +114,21 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 				allocations: TWO
 			});
 			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([T3(1, 2)]);
+			// #2187 Step 6c4 (5.3): the incoming leg's anchor child's 2 too.
+			expect(reasonsSince(w, n0)).to.deep.equal([T3(1, 4)]);
 			expect(w.asks.length).to.equal(0);
 			expect(w.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
 			w.close();
 		});
 	});
 
-	it('F3. a quote for ch2 at ready 3: refused after the terms with T3 (3 and 4), the host told never-offered naming ch2; at ready 4 forwarded', async () => {
+	it('F3. a quote for ch2 at ready 7: refused after the terms with T3 (7 and 8), the host told never-offered naming ch2; at ready 8 forwarded', async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			const ch2 = w.second.channelId;
 			w.answer.terms = (r): unknown => w.second.terms(r);
-			readyAt(w.B.node, 3);
+			// #2187 Step 6c4 (5.3): 2.1 passes at 4, the terms' check needs 8.
+			readyAt(w.B.node, 7);
 			const n0 = w.logs.length;
 			const told = w.ends.length;
 			const k = w.second.nextId();
@@ -132,14 +138,14 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 				allocations: TWO
 			});
 			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([T3(3, 4)]);
+			expect(reasonsSince(w, n0)).to.deep.equal([T3(7, 8)]);
 			expect(w.asks.length).to.equal(1);
 			expect(w.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
 			expect(endsText(w, told)).to.deep.equal([
 				`outgoing never-offered ${hex8(ch2)}`
 			]);
 			expect(w.second.nextId()).to.equal(k);
-			readyAt(w.B.node, 4);
+			readyAt(w.B.node, 8);
 			const n1 = w.logs.length;
 			w.cAdd({ scid: QUOTE, preimage: preimageOf(65), allocations: TWO });
 			await w.settle();
@@ -150,7 +156,7 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 		});
 	});
 
-	it('F4. profile in, bitcoin out: at ready 1 refused at 2.1 with T3 (1 and 2), unasked; at ready 2 forwarded', async () => {
+	it('F4. profile in, bitcoin out: at ready 1 refused at 2.1 with T3 (1 and 4), unasked; at ready 4 forwarded', async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			readyAt(w.B.node, 1);
@@ -161,11 +167,12 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 				allocations: TWO
 			});
 			await w.settle();
-			expect(reasonsSince(w, n0)).to.deep.equal([T3(1, 2)]);
+			// #2187 Step 6c4 (5.3): the incoming leg's anchor child's 2 too.
+			expect(reasonsSince(w, n0)).to.deep.equal([T3(1, 4)]);
 			expect(w.asks.length).to.equal(0);
 			expect(w.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
 			expect(w.outLane.adds).to.have.length(0);
-			readyAt(w.B.node, 2);
+			readyAt(w.B.node, 4);
 			const n1 = w.logs.length;
 			w.cAdd({
 				scid: w.outLane.alias,

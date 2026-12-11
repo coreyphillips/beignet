@@ -30,7 +30,8 @@
  *   raise is recorded, R's `needed` reads 2 (4 less the kept coin and the
  *   first raise).
  * - O8: S's two offered HTLCs, both a forward's out (A due at its expiry
- *   E0, B at E1, 20 blocks later), S's coins four of 4,100 (each claim's
+ *   E0, B at E1, 20 blocks later; 6 needed on the ledger, the anchor
+ *   child's 2 from #2187 Step 6c4), S's coins four of 4,100 (each claim's
  *   change too small for its first raise), no free coin. A's claim and
  *   child 0 each take a kept coin; at A's next due pass child 1 needs a
  *   coin: refused with the wallet's text (have 0 sats), 'never' passed,
@@ -494,7 +495,9 @@ describe('Routed asset payments: the coins of the raises and the selections with
 			const E1 = expiryOf(w, 1);
 			expect(E1 - E0).to.be.at.least(20);
 			await prune(w, S);
-			expect(status(w, S).needed, 'two forwards out').to.equal(4);
+			// #2187 Step 6c4 (5.2): the ledger adds the anchor child's 2; once
+			// R's commitment is mined the anchor counts 0.
+			expect(status(w, S).needed, 'two forwards out').to.equal(6);
 			const parent = w.exit(w.R);
 			const atA = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
 			const atB = outpointOf(parent, outputOfValue(parent, carrierSat(1)));

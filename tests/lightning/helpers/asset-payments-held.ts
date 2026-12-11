@@ -193,10 +193,12 @@ export function revokedOfS(c: ISponsorWorld): Transaction {
 /**
  * S1 at `generation` (section 10 with v1.1 MUST-1 and MUST-5): with
  * `refuseFulfils(R)`, R's decided HTLC counts 2, a second 4, an undecided
- * hold nothing; S's own offered HTLC 0. R's coins 2,000, 5,000 and
- * 50,000 (4,000 is below the coin size of 4,030 at 10 sat/vB): ready 2,
- * shortfall 0 at 2 and 2 at 4. A forward across B (5b2's `acrossWorld`)
- * counts 4 at B.
+ * hold nothing; S's own offered HTLC 0. From #2187 Step 6c4 (5.2) the
+ * ledger adds the anchor child's 2 to a channel's count above 0: 4, 6
+ * and 6. R's coins 2,000, 5,000 and 50,000 (4,000 is below the coin size
+ * of 4,030 at 10 sat/vB): ready 2, shortfall 2 at 4 and 4 at 6. A forward
+ * across B (5b2's `acrossWorld`) counts 8 at B, each channel's leg and
+ * its anchor child.
  */
 export async function s1Case(s: Scratch, generation: 5 | 6): Promise<void> {
 	await withPaymentsSwitch(async () => {
@@ -209,14 +211,15 @@ export async function s1Case(s: Scratch, generation: 5 | 6): Promise<void> {
 			c.refuseFulfils(R);
 			await pay(c, 0);
 			const one = status(c, R);
-			expect([one.needed, one.ready, one.shortfall]).to.deep.equal([2, 2, 0]);
+			// #2187 Step 6c4 (5.2): with the anchor child's 2.
+			expect([one.needed, one.ready, one.shortfall]).to.deep.equal([4, 2, 2]);
 			expect([one.coinSatoshis, one.ratePerVbyte]).to.deep.equal([4_030n, 10]);
 			expect(status(c, c.S).needed, "S's own payment").to.equal(0);
 			await pay(c, 1);
 			const two = status(c, R);
-			expect([two.needed, two.ready, two.shortfall]).to.deep.equal([4, 2, 2]);
+			expect([two.needed, two.ready, two.shortfall]).to.deep.equal([6, 2, 4]);
 			await pay(c, 2, true);
-			expect(status(c, R).needed, 'an undecided hold').to.equal(4);
+			expect(status(c, R).needed, 'an undecided hold').to.equal(6);
 		} finally {
 			c.close();
 		}
@@ -236,7 +239,7 @@ export async function s1Case(s: Scratch, generation: 5 | 6): Promise<void> {
 				member<() => ISponsorStatus>(w.B.node, 'getFinalSponsorStatus')()
 					.needed,
 				'a forward across B'
-			).to.equal(4);
+			).to.equal(8);
 		} finally {
 			w.close();
 		}

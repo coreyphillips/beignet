@@ -1765,6 +1765,37 @@ export class WalletFundingProvider implements IFundingProvider {
 				selectedSum += BigInt(alone.value);
 				target = computeTarget(selected.length);
 				candidates = [];
+			} else {
+				// #2187 Step 6c4 (v1.1 item 4): else the fewest kept coins that
+				// pay together, the first such run in ascending order of value
+				// (then outpoint), since no kept coin of the size pays an anchor
+				// child alone. With none, as without the option.
+				const kept = candidates
+					.filter((u): boolean =>
+						this.sponsorKept.has(`${u.tx_hash}:${u.tx_pos}`)
+					)
+					.sort(
+						(a, b): number =>
+							a.value - b.value ||
+							(`${a.tx_hash}:${a.tx_pos}` < `${b.tx_hash}:${b.tx_pos}` ? -1 : 1)
+					);
+				const sum = (coins: readonly ISpliceUtxo[]): bigint =>
+					coins.reduce((s, u): bigint => s + BigInt(u.value), 0n);
+				for (let n = 2; n <= kept.length; n++) {
+					if (sum(kept.slice(-n)) < computeTarget(n)) continue;
+					// The diff review's NOTE-5: the search is bounded, so a later
+					// change to the guard above cannot loop.
+					let together: ISpliceUtxo[] | undefined;
+					for (let at = 0; at + n <= kept.length && !together; at++)
+						if (sum(kept.slice(at, at + n)) >= computeTarget(n))
+							together = kept.slice(at, at + n);
+					if (!together) continue;
+					selected.push(...together);
+					selectedSum += sum(together);
+					target = computeTarget(selected.length);
+					candidates = [];
+					break;
+				}
 			}
 		}
 		for (const utxo of candidates) {

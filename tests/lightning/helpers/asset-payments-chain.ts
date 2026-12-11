@@ -316,14 +316,18 @@ export function claimsOfNode(
 	absent?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
 ): IFinalOutputClaim[] {
 	const watcher = (node as unknown as { chainWatcher: Any }).chainWatcher;
-	return watcher.finalOutputClaims(
-		channelId,
-		parent,
-		DESTINATION,
-		rate,
-		undefined,
-		absent
-	) as IFinalOutputClaim[];
+	// #2187 Step 6c4 (section 11): the anchor claim is read through
+	// helpers/asset-payments-anchor.ts, so the lists here stand.
+	return (
+		watcher.finalOutputClaims(
+			channelId,
+			parent,
+			DESTINATION,
+			rate,
+			undefined,
+			absent
+		) as IFinalOutputClaim[]
+	).filter((c) => !('anchor' in c));
 }
 
 /**

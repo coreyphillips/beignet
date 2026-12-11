@@ -6,10 +6,12 @@
  * are 1,000 sat; the watcher's rate is its default 10 sat/vB.
  *
  * - S1 at generation 6, as at 5.
- * - S2: S's commitment mined, R's first selection failing: `needed` 2
- *   for R's claim with no coin kept, 1 once its selection is kept and the
+ * - S2: from the ledger 4 (R's claim's 2 and, from #2187 Step 6c4, its
+ *   anchor child's 2); S's commitment mined, R's first selection failing:
+ *   `needed` 2 for R's claim with no coin kept, 1 once its selection is kept and the
  *   claim waits in the mempool, 0 once its output is spent 6 deep.
- * - S3: the ledger read throws twice: T3 once, the last count answered;
+ * - S3: the ledger read throws twice: T3 once, the last count answered
+ *   (4 with Step 6c4's anchor child);
  *   pin (NIT-5): at the watcher's rate of 20 sat/vB the status says 20
  *   and a coin of 7,730 sat.
  * - S8 (diff review MUST-2): R's claim in the mempool, needed 1 and a coin
@@ -20,7 +22,7 @@
  *   wrote 0, so the count is 0, not the carried 1.
  * - S9 (diff review MUST-3): S's commitment confirmed with the HTLC's claim
  *   left out (as for a commitment that lacks the HTLC): 0 at 10 deep, not
- *   the ledger's 2.
+ *   the ledger's 4 (2 before Step 6c4's anchor child).
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -68,7 +70,8 @@ describe('Routed asset payments: the sponsor count from the chain and its faults
 			const R = c.R;
 			c.refuseFulfils(R);
 			await pay(c, 0);
-			expect(status(c, R).needed, 'from the ledger').to.equal(2);
+			// #2187 Step 6c4 (5.2): the ledger adds the anchor child's 2.
+			expect(status(c, R).needed, 'from the ledger').to.equal(4);
 			const parent = c.exit(c.S);
 			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
 			// The first selection fails, so the claim waits a block for its coin.
@@ -95,7 +98,8 @@ describe('Routed asset payments: the sponsor count from the chain and its faults
 			const R = c.R;
 			c.refuseFulfils(R);
 			await pay(c, 0);
-			expect(status(c, R).needed).to.equal(2);
+			// #2187 Step 6c4 (5.2): the ledger adds the anchor child's 2.
+			expect(status(c, R).needed).to.equal(4);
 			const st = c.store(R) as unknown as Record<
 				string,
 				(...a: unknown[]) => unknown
@@ -104,15 +108,15 @@ describe('Routed asset payments: the sponsor count from the chain and its faults
 				throw new Error('test: the ledger read fails');
 			};
 			try {
-				expect(status(c, R).needed).to.equal(2);
-				expect(status(c, R).needed).to.equal(2);
+				expect(status(c, R).needed).to.equal(4);
+				expect(status(c, R).needed).to.equal(4);
 			} finally {
 				delete st.readAssetSpliceJournal;
 			}
 			expect(linesOf(c, R, T3)).to.deep.equal([
 				T3 + 'test: the ledger read fails'
 			]);
-			expect(status(c, R).needed).to.equal(2);
+			expect(status(c, R).needed).to.equal(4);
 			// Pin (v1.1 NIT-5): the rate and the coin are the watcher's.
 			c.rate[R] = 20;
 			const at20 = status(c, R);
@@ -212,7 +216,8 @@ describe('Routed asset payments: the sponsor count from the chain and its faults
 			const R = c.R;
 			c.refuseFulfils(R);
 			await pay(c, 0);
-			expect(status(c, R).needed, 'from the ledger').to.equal(2);
+			// #2187 Step 6c4 (5.2): the ledger adds the anchor child's 2.
+			expect(status(c, R).needed, 'from the ledger').to.equal(4);
 			// The HTLC's claim left out, as for a commitment that lacks the HTLC.
 			const cw: Any = (c.node(R) as Any).chainWatcher;
 			const build = cw.finalOutputClaims;

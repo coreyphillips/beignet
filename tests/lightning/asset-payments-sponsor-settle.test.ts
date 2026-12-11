@@ -8,15 +8,19 @@
  *   settled; C's status read 0 times.
  * - A1 (5, 6): ready 1, option on: the payment fails back
  *   temporary_node_failure at arrival, asset_settle_declined with T1, no
- *   COMPLETED record, no renewal; ready 2: the next payment fulfilled.
+ *   COMPLETED record, no renewal; ready 2: the next payment refused too,
+ *   ready 4: the next fulfilled (#2187 Step 6c4, 5.3: the first HTLC on a
+ *   fresh channel adds the anchor child's 2).
  * - A1 keysend (v1.1 SHOULD-1): a keysend over the channel at ready 1 is
  *   refused with T1 and writes no record.
- * - A2: HTLC 0 decided with its fulfil refused (needed 2): at ready 3
- *   HTLC 1 is refused; at ready 4 taken.
+ * - A2: HTLC 0 decided with its fulfil refused (needed 4 from Step 6c4,
+ *   taken at ready 4): at ready 5 HTLC 1 is refused; at ready 6 taken.
  * - A3 (guard, green at base, v1.1 NIT-8; its mutant: the option ignored):
- *   option off, ready 0: fulfilled, shortfall 2, no asset_settle_declined.
+ *   option off, ready 0: fulfilled, shortfall 4 (2 before Step 6c4), no
+ *   asset_settle_declined.
  * - A4 (5, 6): a hold at ready 1: settleHeldHtlc throws FEE_COINS_SHORT,
- *   wait, T2; the part stays held; at ready 2 it settles.
+ *   wait, T2; the part stays held; at ready 2 still (Step 6c4's anchor
+ *   child), at ready 4 it settles.
  * - A1b (a mutant pin): the profile read throwing at the settle check
  *   refuses with T1.
  * - A4b (a mutant pin): a held part whose hash is COMPLETED already (as a
@@ -119,7 +123,7 @@ describe('Routed asset payments: the settle refusals of the sponsor coins (#2187
 	});
 
 	for (const gen of [5, 6] as const)
-		it(`A1 (${gen}). ready 1, option on: failed back temporary_node_failure at arrival with T1, no COMPLETED record, no renewal; ready 2: the next payment fulfilled`, async () => {
+		it(`A1 (${gen}). ready 1, option on: failed back temporary_node_failure at arrival with T1, no COMPLETED record, no renewal; ready 2: the next refused too; ready 4: the next fulfilled`, async () => {
 			await withPaymentsSwitch(async () => {
 				c = await heldWorld(s, { generation: gen });
 				const node = c.node(c.R);
@@ -134,11 +138,17 @@ describe('Routed asset payments: the settle refusals of the sponsor coins (#2187
 				);
 				expect(statusOf(node, first.hash)).to.not.equal('COMPLETED');
 				expect(order).to.deep.equal([]);
+				// #2187 Step 6c4 (5.3): a fresh channel's first HTLC needs the
+				// anchor child's 2 too, so ready 2 refuses it and ready 4 takes it.
 				readyAt(node, 2);
 				const second = await pay(c, 1);
-				expect(reasons).to.deep.equal([T1]);
-				expect(statusOf(node, second.hash)).to.equal('COMPLETED');
-				expect(c.w.sender.node.getPayment(second.hash)?.status).to.equal(
+				expect(reasons).to.deep.equal([T1, T1]);
+				expect(statusOf(node, second.hash)).to.not.equal('COMPLETED');
+				readyAt(node, 4);
+				const third = await pay(c, 2);
+				expect(reasons).to.deep.equal([T1, T1]);
+				expect(statusOf(node, third.hash)).to.equal('COMPLETED');
+				expect(c.w.sender.node.getPayment(third.hash)?.status).to.equal(
 					'COMPLETED'
 				);
 			});
@@ -189,30 +199,33 @@ describe('Routed asset payments: the settle refusals of the sponsor coins (#2187
 		});
 	});
 
-	it('A2. HTLC 0 decided with its fulfil refused (needed 2): at ready 3 HTLC 1 is refused; at ready 4 taken', async () => {
+	it('A2. HTLC 0 decided with its fulfil refused (needed 4, its anchor child counted): at ready 5 HTLC 1 is refused; at ready 6 taken', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, { generation: 5 });
 			const node = c.node(c.R);
 			option(node, true);
-			readyAt(node, 2);
+			// #2187 Step 6c4 (5.3): HTLC 0 on a fresh channel needs its anchor
+			// child's 2 as well, so the world is raised to take it, and each
+			// threshold after it is 2 higher.
+			readyAt(node, 4);
 			c.refuseFulfils(c.R);
 			const zero = await pay(c, 0);
 			expect(statusOf(node, zero.hash)).to.equal('COMPLETED');
-			expect(status(c, c.R).needed).to.equal(2);
+			expect(status(c, c.R).needed).to.equal(4);
 			const reasons = declined(node, 'asset_settle_declined');
-			readyAt(node, 3);
+			readyAt(node, 5);
 			const one = await pay(c, 1);
 			expect(reasons).to.deep.equal([T1]);
 			expect(statusOf(node, one.hash)).to.not.equal('COMPLETED');
-			readyAt(node, 4);
+			readyAt(node, 6);
 			const two = await pay(c, 2);
 			expect(reasons).to.deep.equal([T1]);
 			expect(statusOf(node, two.hash)).to.equal('COMPLETED');
-			expect(status(c, c.R).needed).to.equal(4);
+			expect(status(c, c.R).needed).to.equal(6);
 		});
 	});
 
-	it('A3 (guard, green at base; its mutant: the option ignored). option off, ready 0: fulfilled, shortfall 2, no asset_settle_declined', async () => {
+	it('A3 (guard, green at base; its mutant: the option ignored). option off, ready 0: fulfilled, shortfall 4 with the anchor child, no asset_settle_declined', async () => {
 		await withPaymentsSwitch(async () => {
 			c = await heldWorld(s, { generation: 5 });
 			const node = c.node(c.R);
@@ -222,13 +235,14 @@ describe('Routed asset payments: the settle refusals of the sponsor coins (#2187
 			c.refuseFulfils(c.R);
 			const zero = await pay(c, 0);
 			expect(statusOf(node, zero.hash)).to.equal('COMPLETED');
-			expect(status(c, c.R).shortfall).to.equal(2);
+			// #2187 Step 6c4 (5.2): the anchor child's 2 beside the claim's 2.
+			expect(status(c, c.R).shortfall).to.equal(4);
 			expect(reasons).to.deep.equal([]);
 		});
 	});
 
 	for (const gen of [5, 6] as const)
-		it(`A4 (${gen}). a hold at ready 1: settleHeldHtlc throws FEE_COINS_SHORT, wait, T2; the part stays held; at ready 2 it settles`, async () => {
+		it(`A4 (${gen}). a hold at ready 1: settleHeldHtlc throws FEE_COINS_SHORT, wait, T2; the part stays held; at ready 2 still, at ready 4 it settles`, async () => {
 			await withPaymentsSwitch(async () => {
 				c = await heldWorld(s, { generation: gen });
 				const node = c.node(c.R);
@@ -249,7 +263,11 @@ describe('Routed asset payments: the settle refusals of the sponsor coins (#2187
 					(internals(node) as Any).heldHtlcs.get(hex(hash))
 				).to.have.length(1);
 				expect(statusOf(node, hash)).to.not.equal('COMPLETED');
+				// #2187 Step 6c4 (5.3): with the anchor child's 2, ready 2 still
+				// refuses and ready 4 settles.
 				readyAt(node, 2);
+				expect((): boolean => node.settleHeldHtlc(hash)).to.throw(T2);
+				readyAt(node, 4);
 				expect(node.settleHeldHtlc(hash)).to.equal(true);
 				await c.w.settle();
 				expect(statusOf(node, hash)).to.equal('COMPLETED');
