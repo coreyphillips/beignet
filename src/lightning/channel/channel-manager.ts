@@ -1504,7 +1504,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(raw) => this.emit('broadcast:tx', raw),
 				this.finalSplice,
 				(peer) => this.peerManager?.recyclePeer(peer, 1000),
-				(peer, id, peerCurrent) => {
+				(peer, id, peerCurrent): void => {
 					this.assetSplice?.resume(peer, id);
 					this.assetUpdates?.resume(peer, id, peerCurrent);
 					// A channel of the private splice profile restored at start
