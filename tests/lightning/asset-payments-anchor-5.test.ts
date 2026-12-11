@@ -24,6 +24,11 @@
  *   and its own vsize on child 0's coins, each restored by name (spent by
  *   the standing child 0; one of them unfrozen by hand, which the
  *   owned-pledge restore would refuse), and replaces it.
+ * - N3c (5, 3.4, a pin of the worker's mutant K-OLDER): child 0's
+ *   second coin fails to restore at child 1's due pass (a server fault),
+ *   so child 1 is built without it; at child 2's due pass the rate is 40,
+ *   the top's coins are dust, and that coin of child 0 is restored by
+ *   name before any new coin.
  * - N1b (5, NIT-1, a mutant pin): another scan of the funding output
  *   starts while the first pass's hook selects child 0's coins: the
  *   superseded pass records child 0 and broadcasts nothing; after the
@@ -288,6 +293,57 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 			expect(f1).to.equal(f0 + measuredChild(2));
 			expect(pooled(c, R, k1), 'replaces child 0').to.equal(true);
 			expect(pooled(c, R, k0)).to.equal(false);
+		});
+	});
+
+	it("N3c (5, 3.4's older children; a pin of the worker's mutant K-OLDER). child 0's second coin does not restore at child 1's pass (a server fault): child 1 without it; at child 2's pass, the top's coins dust at 40 sat/vB, that coin restored by name before any new one", async () => {
+		await withPaymentsSwitch(async () => {
+			let fault: string | undefined;
+			c = await heldWorld(s, {
+				generation: 5,
+				coins: { R: [4_100, 4_100, 4_100, 4_100, 9_000, 9_000] },
+				wrap: (p: Any): void => {
+					const restore = p.restoreFeeBumpInputs.bind(p);
+					p.restoreFeeBumpInputs = (
+						inputs: { prevTx: Buffer; prevOutputIndex: number }[],
+						o?: unknown
+					): Promise<unknown> =>
+						fault &&
+						inputs.some(
+							(x) =>
+								Transaction.fromBuffer(x.prevTx).getId() +
+									':' +
+									x.prevOutputIndex ===
+								fault
+						)
+							? Promise.reject(new Error('test: the server fails'))
+							: restore(inputs, o);
+				}
+			});
+			const R = c.R;
+			const { parent, k0, h } = await childZero(c);
+			const [a, b] = k0.ins.slice(1).map(inputText);
+			await block(c, h + 5, { skip: true });
+			c.rate[R] = 20;
+			fault = b;
+			await block(c, h + 6);
+			fault = undefined;
+			const k1 = anchorKids(c, R, parent)[1];
+			expect(k1, 'child 1').to.not.equal(undefined);
+			const one = k1.ins.slice(1).map(inputText);
+			expect(one).to.include(a);
+			expect(one, 'child 1 without the coin that failed').to.not.include(b);
+			expect(pooled(c, R, k1)).to.equal(true);
+			c.rate[R] = 40;
+			await block(c, h + 12);
+			const k2 = anchorKids(c, R, parent)[2];
+			expect(k2, 'child 2').to.not.equal(undefined);
+			const two = k2.ins.slice(1).map(inputText);
+			expect(two.slice(0, one.length), "the top's coins first").to.deep.equal(
+				one
+			);
+			expect(two[one.length], "child 0's coin, before any new one").to.equal(b);
+			expect(pooled(c, R, k2)).to.equal(true);
 		});
 	});
 
