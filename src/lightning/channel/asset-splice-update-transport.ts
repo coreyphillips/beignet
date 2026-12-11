@@ -1461,7 +1461,9 @@ export class AssetSpliceUpdateTransport {
 			if (!current()) return;
 			const head = this.head(id),
 				height = head.inProgress?.stateNumber ?? head.nextNumber,
-				e = this.remembered(id, height);
+				e = this.remembered(id, height),
+				// #2187 Step 7 (section 4): the head at the task's start.
+				startNext = head.nextNumber;
 			// The opener drops its own unacknowledged version 2 intent when
 			// the pair is not negotiated: with no stage here, the peer staged
 			// nothing of it (#2187 Step 3a, 4.4 and 4.7).
@@ -1518,10 +1520,15 @@ export class AssetSpliceUpdateTransport {
 				// reestablish showed it holds this side's last revocation; one
 				// that asked for it again gets it through its own replay, which
 				// this side cannot see end.
+				// #2187 Step 7 (section 4, NOTE-R1): a head that moved during the
+				// task names a round this replay did not cover, so nothing is
+				// recorded; an older entry names an older height and never clears
+				// the stop, and the next resume records.
 				try {
 					const at = this.head(id).nextNumber;
-					if (peerCurrent) this.resumed.set(id, at);
-					else {
+					if (peerCurrent) {
+						if (at === startNext) this.resumed.set(id, at);
+					} else {
 						this.resumed.delete(id);
 						this.behind.set(id, (this.behind.get(id) ?? 0) + 1);
 					}
