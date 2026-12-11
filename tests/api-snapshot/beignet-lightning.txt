@@ -1009,6 +1009,7 @@ property chain.IChainMonitorState.trackedOutputs: chain.ITrackedOutput[]
 interface chain.IChainWatcherChannelManager
 method chain.IChainWatcherChannelManager.assetOpeningAnchor?(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
 method chain.IChainWatcherChannelManager.beginFinalFundingObservation?(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
+method chain.IChainWatcherChannelManager.endAssetAnchorGroups?(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
 method chain.IChainWatcherChannelManager.finalSpliceParent?(id: string, txid: string): IFinalFundingReference | undefined
 method chain.IChainWatcherChannelManager.forgetFinalFundingConfirmation?(id: Buffer, txid?: string): void
 method chain.IChainWatcherChannelManager.fundingLineageSpend?(channelIdHex: string, spent: { txid: string; outputIndex: number; }, spendingTxid: string): boolean
@@ -1319,7 +1320,7 @@ function chain.signP2wpkhInput(tx: bitcoinjs-lib#Transaction, inputIndex: number
 function chain.signSweepInput(tx: bitcoinjs-lib#Transaction, inputIndex: number, witnessScript: Buffer, value: number, privateKey: Buffer, sighashType?: number): Buffer
 function chain.sweepVbytes(witness: readonly Buffer[], destinationScript: Buffer): number
 namespace channel
-const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1" ]; declared: readonly [ "assetConversion:v1", "assetSplicePayments:v1" ]; }>
+const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1" ]; declared: readonly [ "assetConversion:v1" ]; }>
 const channel.AUXILIARY_CHANNEL_DUST_LIMIT = 354n
 const channel.AUXILIARY_CLOSE_ASSET_OUTPUT_MINIMUM = 330n
 type channel.AssetOpenPair<T> = readonly [ initiator: T, acceptor: T ]
@@ -1722,6 +1723,7 @@ method channel.ChannelManager.createDualFundedChannel(peerPubkey: string, params
 method channel.ChannelManager.createFunding(channel: channel.Channel, fundingTxid: Buffer, fundingOutputIndex: number, signature: Buffer): Buffer | null
 method channel.ChannelManager.deliverAssetSpliceUpdates(): void
 method channel.ChannelManager.detachFromPeerManager(): void
+method channel.ChannelManager.endAssetAnchorGroups(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
 method channel.ChannelManager.failHtlc(channelId: Buffer, htlcId: bigint, reason: Buffer, direction?: channel.HtlcDirection): channel.ChannelResult
 method channel.ChannelManager.failMalformedHtlc(channelId: Buffer, htlcId: bigint, sha256OfOnion: Buffer, failureCode: number): channel.ChannelResult
 method channel.ChannelManager.fforAddPreimage(channelId: Buffer, preimage: Buffer): channel.ChannelResult
@@ -7169,6 +7171,7 @@ method node.LightningNode.abortDualFundedOpen(channelId: Buffer, reason?: string
 method node.LightningNode.abortFforEpoch(channelIdHex: string, reason?: ffor.FforAbortReason, text?: string): channel.ChannelResult
 method node.LightningNode.addTrustedPeer(pubkeyHex: string): void
 method node.LightningNode.addWatchtower(uri: string): void
+method node.LightningNode.assetPaymentsDrain(move: boolean): { channelId: Buffer; holds: string[]; }[]
 method node.LightningNode.awaitPaymentResolution(paymentHash: Buffer, timeoutMs?: number): Promise<node.IOutgoingPaymentResolution>
 method node.LightningNode.bootstrapPeers(config?: bootstrap.IBootstrapConfig): Promise<bootstrap.IPeerAddress[]>
 method node.LightningNode.buildStaticChannelBackupData(): { network: string; channels: backup.IScbChannelEntry[]; }
