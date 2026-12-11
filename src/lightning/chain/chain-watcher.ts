@@ -3879,7 +3879,13 @@ export class ChainWatcher extends EventEmitter {
 				if (entry.height > 0 && entry.txid === watched.ignoreSpendTxid) {
 					ignoredSpend = { txid: entry.txid, height: entry.height };
 				}
-				if (await endAnchorGroups(entry)) return;
+				// #2187 Step 6d (diff review NOTE-5): a final watch only, so a
+				// plain or overlay scan takes no new await here.
+				if (
+					watched.finalFundingValueSat !== undefined &&
+					(await endAnchorGroups(entry))
+				)
+					return;
 				continue;
 			}
 
@@ -3981,8 +3987,10 @@ export class ChainWatcher extends EventEmitter {
 			} finally {
 				// #2187 Step 6d (3.1): a close with no anchor claim of this
 				// node's (no output of its own, or a builder that throws) ends
-				// the outpoint's groups here, after the claims.
-				if (!anchored) await endAnchorGroups(entry);
+				// the outpoint's groups here, after the claims. A final watch
+				// only (diff review NOTE-5).
+				if (!anchored && watched.finalFundingValueSat !== undefined)
+					await endAnchorGroups(entry);
 			}
 			return;
 		}
