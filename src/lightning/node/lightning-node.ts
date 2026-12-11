@@ -46406,11 +46406,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				.getChannel(link.inChannelId)
 				?.getFullState();
 			const htlc = incoming?.htlcs.get(`received-${link.inHtlcId}`);
-			if (!incoming || !htlc) continue;
-			const deadline =
-				htlc.cltvExpiry -
-				this.forwardIncomingMargin(incoming) -
-				ASSET_FORWARD_FAIL_BACK_DEPTH;
+			let deadline: number | undefined =
+				incoming && htlc
+					? htlc.cltvExpiry -
+					  this.forwardIncomingMargin(incoming) -
+					  ASSET_FORWARD_FAIL_BACK_DEPTH
+					: undefined;
+			// #2187 Step 7 (section 1.7a): a profile inbound has no Channel; it
+			// goes to the chain at the claim buffer (6a's deadline arm), so its
+			// overlay out's timeout is due 6 blocks before that, as for an
+			// overlay inbound. A read that throws or answers none gives none.
+			if (!incoming && this.profileOutChannel(link.inChannelId)) {
+				let expiry: number | undefined;
+				try {
+					expiry = this.channelManager.assetPaymentsReceivedHtlc(
+						link.inChannelId,
+						link.inHtlcId
+					)?.cltvExpiry;
+				} catch {
+					expiry = undefined;
+				}
+				if (expiry !== undefined)
+					deadline =
+						expiry -
+						Math.max(
+							INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+							this.htlcSafetyMargin
+						) -
+						ASSET_FORWARD_FAIL_BACK_DEPTH;
+			}
+			if (deadline === undefined) continue;
 			let deadlines = byChannel.get(outHex);
 			if (!deadlines) {
 				deadlines = new Map();
