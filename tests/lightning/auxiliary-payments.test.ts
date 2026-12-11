@@ -1541,7 +1541,10 @@ describe('Asset payments (issue #2093, step 8)', function () {
 				'createInvoice:assetInvoice',
 				'dualFunding:v1',
 				'assetSplice:v1',
-				'assetSpliceRecovery:v1'
+				'assetSpliceRecovery:v1',
+				// #2187 Step 6d (section 12): the version 2 round of routed asset
+				// payments, a surface since its switch turned on.
+				'assetSplicePayments:v1'
 			]);
 			expect(Object.isFrozen(api)).to.equal(true);
 			expect(Object.isFrozen(api.surfaces)).to.equal(true);

@@ -235,10 +235,10 @@ describe('The manager offers conversion only to a host with the signing members 
 
 describe('What the build declares (#2151 step 3b, section 1)', () => {
 	it('H6. keeps assetConversionVersion as it was, and declared names the conversion first (guard, green at base)', () => {
-		// #2187 Step 3a declares the version 2 round after the conversion.
+		// #2187 Step 3a declared the version 2 round after the conversion;
+		// Step 6d (section 12) moved it to the surfaces.
 		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1',
-			'assetSplicePayments:v1'
+			'assetConversion:v1'
 		]);
 		expect(completeRecoveryHost().assetConversionVersion).to.equal(1);
 		expect(
@@ -250,10 +250,10 @@ describe('What the build declares (#2151 step 3b, section 1)', () => {
 	});
 
 	it('declares assetConversion:v1, frozen, under the amended rule', () => {
-		// #2187 Step 3a declares the version 2 round after the conversion.
+		// #2187 Step 3a declared the version 2 round after the conversion;
+		// Step 6d (section 12) moved it to the surfaces.
 		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1',
-			'assetSplicePayments:v1'
+			'assetConversion:v1'
 		]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.declared)).to.equal(true);
 		expect(
@@ -296,7 +296,10 @@ describe('What the build declares (#2151 step 3b, section 1)', () => {
 			'createInvoice:assetInvoice',
 			'dualFunding:v1',
 			'assetSplice:v1',
-			'assetSpliceRecovery:v1'
+			'assetSpliceRecovery:v1',
+			// #2187 Step 6d (section 12): the version 2 round, a surface since
+			// its switch turned on.
+			'assetSplicePayments:v1'
 		]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.surfaces)).to.equal(true);
 	});
