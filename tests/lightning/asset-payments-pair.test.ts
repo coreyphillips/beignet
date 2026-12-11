@@ -7,8 +7,9 @@
  *   each missing condition advertises neither.
  * - F2: the pair is 464/465 inside the beignet block (the collision file's
  *   own block test moves in its own commit).
- * - F3: the switch is off and not exported; `declared` names the version 2
- *   round.
+ * - F3: the switch is not exported; since #2187 Step 6d (section 12) it
+ *   is on, `declared` names assetConversion:v1 only and `surfaces` ends
+ *   with the version 2 round.
  * - F4: the transport's `payments` is true only with the switch on and 465
  *   on both inits (CM:1541-1561).
  */
@@ -34,7 +35,8 @@ import {
 	paymentsFeature,
 	paymentsNegotiated,
 	paymentsSwitch,
-	withPaymentsSwitch
+	withPaymentsSwitch,
+	withPaymentsSwitchOff
 } from './helpers/asset-payments-round';
 
 /** The recovery host of the stub node with the payments declaration and pre-check, less `omit`. */
@@ -113,16 +115,20 @@ describe('Routed asset payments: the pair, the switch and the surface (#2187 Ste
 	});
 
 	it('F1. each missing condition advertises neither: the switch off, generation 4, no version, no checkAssetUpdate, no valueIncomingHtlc, an incomplete recovery host', async () => {
-		const off = bits(6, host());
-		try {
-			expect(off.has(), 'the switch off when built').to.deep.equal([
-				false,
-				false
-			]);
-			expect(off.recovery, 'its recovery bit stays').to.equal(true);
-		} finally {
-			off.close();
-		}
+		// #2187 Step 6d (section 12): the switch is on by default, so the
+		// case turns it off itself to build and read the node.
+		await withPaymentsSwitchOff(() => {
+			const off = bits(6, host());
+			try {
+				expect(off.has(), 'the switch off when built').to.deep.equal([
+					false,
+					false
+				]);
+				expect(off.recovery, 'its recovery bit stays').to.equal(true);
+			} finally {
+				off.close();
+			}
+		});
 		await withPaymentsSwitch(() => {
 			const cases: [string, 4 | 5 | 6, IAuxiliaryDualFunding, object][] = [
 				['generation 4', 4, host(), valued],
@@ -175,8 +181,8 @@ describe('Routed asset payments: the pair, the switch and the surface (#2187 Ste
 		});
 	});
 
-	it('F3. the switch is off and no package barrel exports it; declared names assetConversion:v1 and assetSplicePayments:v1, frozen', () => {
-		expect(paymentsSwitch().enabled).to.equal(false);
+	it('F3 (#2187 Step 6d, section 12). the switch is on and no package barrel exports it; declared names assetConversion:v1 only, frozen, and surfaces ends with assetSplicePayments:v1', () => {
+		expect(paymentsSwitch().enabled).to.equal(true);
 		for (const [name, barrel] of [
 			['beignet', root],
 			['beignet/lightning', lightning],
@@ -184,20 +190,25 @@ describe('Routed asset payments: the pair, the switch and the surface (#2187 Ste
 		] as const)
 			expect(Object.keys(barrel), name).to.not.include('assetSplicePayments');
 		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1',
-			'assetSplicePayments:v1'
+			'assetConversion:v1'
 		]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.declared)).to.equal(true);
+		const surfaces = AUXILIARY_CHANNELS_API.surfaces as readonly string[];
+		expect(surfaces[surfaces.length - 1]).to.equal('assetSplicePayments:v1');
 		expect(
-			(AUXILIARY_CHANNELS_API.surfaces as readonly string[]).includes(
-				'assetSplicePayments:v1'
-			)
-		).to.equal(false);
+			surfaces.filter((x) => x === 'assetSplicePayments:v1')
+		).to.have.length(1);
 	});
 
 	it('F4. the negotiation: true only with the switch on and 465 on both inits', async () => {
 		const both = [initWith465(), initWith465()];
-		expect(paymentsNegotiated(both[0], both[1]), 'switch off').to.equal(false);
+		// #2187 Step 6d (section 12): the switch is on by default, so the
+		// case turns it off itself for the off reading.
+		await withPaymentsSwitchOff(() => {
+			expect(paymentsNegotiated(both[0], both[1]), 'switch off').to.equal(
+				false
+			);
+		});
 		await withPaymentsSwitch(() => {
 			expect(paymentsNegotiated(both[0], both[1]), 'switch on, both').to.equal(
 				true
@@ -237,10 +248,14 @@ describe('Routed asset payments: the pair, the switch and the surface (#2187 Ste
 					.assetUpdates;
 			const payments = (i: 0 | 1): boolean | undefined =>
 				paramsOf(transport(p.managers[i]), p.id)?.payments;
-			expect([payments(0), payments(1)], 'the switch off').to.deep.equal([
-				false,
-				false
-			]);
+			// #2187 Step 6d (section 12): the switch is on by default, so the
+			// case turns it off itself for the off reading.
+			await withPaymentsSwitchOff(() => {
+				expect([payments(0), payments(1)], 'the switch off').to.deep.equal([
+					false,
+					false
+				]);
+			});
 			await withPaymentsSwitch(() => {
 				expect([payments(0), payments(1)], 'the switch on').to.deep.equal([
 					true,
