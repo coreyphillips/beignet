@@ -212,7 +212,8 @@ export interface IAssetConversionExpectation {
 const UNSIGNED = /^(0|[1-9][0-9]*)$/;
 const SIGNED = /^(0|-?[1-9][0-9]*)$/;
 const ASSET_ID = /^[0-9a-f]{64}$/;
-const REFERENCE = /^([0-9a-f]{2}){1,64}$/;
+/** An agreement reference: 1 to 64 bytes in lowercase hex (also the start's bound, #2151 E1, A1.1). */
+export const REFERENCE = /^([0-9a-f]{2}){1,64}$/;
 const U64_MAX = 0xffffffffffffffffn;
 const MAX_ISSUANCES = 16;
 

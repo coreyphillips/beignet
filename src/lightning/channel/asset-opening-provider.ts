@@ -714,6 +714,19 @@ export interface IConversionCancelResult {
 }
 
 /**
+ * What `startConversion` returns (#2151 E1, A1.2): the attempt its terms
+ * were sent under, their digest and the direction, the ids in lowercase
+ * hex.
+ */
+export interface IConversionStartResult {
+	started: true;
+	channelId: string;
+	attempt: string;
+	termsDigest: string;
+	direction: 'to-plain' | 'to-asset';
+}
+
+/**
  * A recorded bump (#2151 Step 6d, section 5). A repeat answers the one
  * recorded, with `repeated` set, and never signs another.
  */

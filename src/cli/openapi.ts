@@ -1127,6 +1127,72 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					}
 				}
 			},
+			'/channel/conversion-start': {
+				post: {
+					summary:
+						"Start converting a generation 6 channel to its other type under the host's agreement (#2151 E1): the host proposes the terms, both engines check them and both hosts confirm them. It answers once the terms are sent, with the attempt id, the terms digest and the direction, and the conversion goes on with the peer. Either side may start.",
+					description:
+						'It answers once the terms are sent or the attempt ends: at most the 60 s deadline plus one 15 s host bound, and longer only while the channel\'s update queues are busy. The start is not cancelled when its caller goes away. A retry while it runs is refused with "A conversion of this channel is in progress" (409), and the first start goes on. A retry after the attempt ended starts a new attempt under the same reference.',
+					tags: ['Channels'],
+					// bodyContent with the reference's bound.
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										reference: {
+											type: 'string',
+											pattern: '^([0-9a-fA-F]{2}){1,64}$',
+											description:
+												"The host's agreement reference, 1 to 64 bytes in hex"
+										}
+									},
+									required: ['channelId', 'reference']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The terms were sent',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'started',
+									'channelId',
+									'attempt',
+									'termsDigest',
+									'direction'
+								],
+								properties: {
+									started: { type: 'boolean', enum: [true] },
+									channelId: { type: 'string' },
+									attempt: {
+										type: 'string',
+										description: 'The attempt id, lowercase hex'
+									},
+									termsDigest: {
+										type: 'string',
+										description: 'The digest of the terms sent, lowercase hex'
+									},
+									direction: { type: 'string', enum: ['to-plain', 'to-asset'] }
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or reference not 1 to 64 bytes in hex'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_START_REFUSED: the engine would not start, or the attempt ended before its terms were sent; the message says why'
+						}
+					}
+				}
+			},
 			'/channel/conversion-cancel': {
 				post: {
 					summary:
