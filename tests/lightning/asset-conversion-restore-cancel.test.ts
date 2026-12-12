@@ -34,7 +34,7 @@ import {
 	factsOf,
 	verdictOn
 } from './helpers/conversion-conflict';
-import { type IExitPair } from './helpers/conversion-two-exits';
+import { settleLong, type IExitPair } from './helpers/conversion-two-exits';
 import {
 	expectAsRestart,
 	feedOf,
@@ -204,6 +204,12 @@ describe('Restore by type: cancelled, timed out, conflicted and half-locked conv
 						let pay: unknown;
 						try {
 							await adoptBoth(run);
+							// After a reconnect while released, the adopted type's
+							// updates wait for the next reconnect, at a restart as at
+							// a restore (a gap of the base, not of the restore).
+							run.p.disconnect();
+							await run.p.reconnect();
+							await settleLong(run.p);
 							pay = await payAndSettle(run, run.G, 'after the lock');
 						} catch (e) {
 							adopted = (e as Error).message.split('\n')[0];
@@ -214,6 +220,7 @@ describe('Restore by type: cancelled, timed out, conflicted and half-locked conv
 			});
 			expectAsRestart(r, { types: [kind] });
 			expect(r.restore.after?.adopted).to.equal('ok');
+			expect(r.restore.after?.pay).to.deep.equal({ fulfil: undefined });
 		});
 	}
 });

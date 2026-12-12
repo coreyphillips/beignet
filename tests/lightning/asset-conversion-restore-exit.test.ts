@@ -16,14 +16,19 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
-import { conversionPair, STUB_COIN } from './helpers/conversion-managers';
+import {
+	conversionPair,
+	PAIR_HEIGHT,
+	STUB_COIN
+} from './helpers/conversion-managers';
 import { payAndSettle, PAIRS } from './helpers/conversion-lock';
 import {
 	candidateConfirmed,
 	exitOn,
 	forceExit,
 	releasedPair,
-	report
+	report,
+	type IExitPair
 } from './helpers/conversion-two-exits';
 import {
 	expectAsRestart,
@@ -77,25 +82,34 @@ function exitView(store: SqliteStorage, id: string, exit: Buffer): IExitView {
 
 /**
  * The restored start's exit, equal to the plain restart's (the state
- * proof's continuation): requested, broadcast, and on a plain parent the
- * branch requested. An asset parent's candidate exit is selected through
- * the asset views, so only its equality with the restart is pinned there.
+ * proof's continuation): requested, broadcast, and the branch requested.
  */
-function expectExit(
-	r: IStateReport,
-	conversionExit: string,
-	branch = true
-): void {
+function expectExit(r: IStateReport, conversionExit: string): void {
 	const after = r.restore.after as unknown as { exit: IExitView };
 	expect(after.exit.exitRequested, 'exitRequested').to.equal(true);
-	expect(after.exit.exitToBroadcast, 'the start broadcasts').to.not.equal(
-		'none'
-	);
-	if (!branch) return;
 	expect(after.exit.exitToBroadcast, 'the branch').to.equal(
 		'the requested exit'
 	);
 	expect(after.exit.conversionExit, 'conversionExit').to.equal(conversionExit);
+}
+
+/**
+ * The start's reports after the candidate confirmed: the tip, the startup
+ * restore and, on the asset pair, the opening's anchor, then the candidate
+ * at its height with the parent's coin gone, as candidateConfirmed reported
+ * it before the restart. releasedFeed's parent at a height would instead
+ * re-request the parent's exit at the start (two-exits-2 E3b), in the
+ * restart as in the restore.
+ */
+function candidateFeed(x: IExitPair): (i: 0 | 1) => void {
+	return (i: 0 | 1): void => {
+		const m = x.p.managers[i];
+		m.handleNewBlock(PAIR_HEIGHT);
+		m.restoreFinalOpeningBroadcasts();
+		if (x.kind === 'asset')
+			m.observeAssetOpeningAnchor(x.p.id, true, undefined, PAIR_HEIGHT);
+		candidateConfirmed(x, i);
+	};
 }
 
 describe('Restore by type: a requested exit restored from before the request (#2151 Step 7, file X)', function () {
@@ -128,7 +142,7 @@ describe('Restore by type: a requested exit restored from before the request (#2
 								[x.cand]: 'cand'
 							},
 							steps: [{ side: i, source: snap }],
-							feed: releasedFeed(x),
+							feed: candidateFeed(x),
 							reconnect: false,
 							after: async (): Promise<Record<string, unknown>> => ({
 								exit: exitView(x.p.stores[i], x.p.id, chosen)
@@ -137,7 +151,7 @@ describe('Restore by type: a requested exit restored from before the request (#2
 					}
 				);
 				expectAsRestart(r, { types: [kind] });
-				expectExit(r, 'the requested exit', kind === 'plain');
+				expectExit(r, 'the requested exit');
 			});
 
 	for (const side of [0, 1] as const)
