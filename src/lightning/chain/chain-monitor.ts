@@ -1361,9 +1361,7 @@ export class ChainMonitor {
 		if (this._channelState.auxiliaryState) {
 			output.resolutionTxHex = spendingTx.toHex();
 			selectAuxiliarySweep(output, spendingTx.getId());
-		} else if (this._carriesForwardLeg(output)) {
-			// Issue #2098, step 5: whose spend it was says how a forward's leg
-			// on this ordinary channel ended (forwardLegChainEndings).
+		} else if (this._keepsSpendTx(output)) {
 			output.resolutionTxHex = spendingTx.toHex();
 		}
 		output.confirmationHeight = blockHeight;
@@ -1593,7 +1591,7 @@ export class ChainMonitor {
 				spentTrackedOutput.resolutionTxHex = spendingTx.toHex();
 				selectAuxiliarySweep(spentTrackedOutput, spendingTx.getId());
 				delete spentTrackedOutput.auxiliaryFeeWait;
-			} else if (this._carriesForwardLeg(spentTrackedOutput)) {
+			} else if (this._keepsSpendTx(spentTrackedOutput)) {
 				spentTrackedOutput.resolutionTxHex = spendingTx.toHex();
 			}
 			spentTrackedOutput.confirmationHeight = blockHeight;
@@ -3132,27 +3130,36 @@ export class ChainMonitor {
 	}
 
 	/**
-	 * Asset channels: how each HTLC without units this node received ended
-	 * on the chain, once that is there for good, for a caller that keeps a
-	 * record of its own for such an HTLC (a hold parked for it). Read apart
-	 * from auxiliaryHtlcEndings, which serves the HTLCs with units and what
-	 * the host is told of them: the host is told of no HTLC without units,
-	 * and none of these is a claim lost.
+	 * How each HTLC without units this node received ended on the chain,
+	 * once that is there for good, for a caller that keeps a record of its
+	 * own for such an HTLC (a hold parked for it). Read apart from
+	 * auxiliaryHtlcEndings, which serves the HTLCs with units of an asset
+	 * channel and what the host is told of them: the host is told of no
+	 * HTLC without units, and none of these is a claim lost.
 	 *
 	 * An HTLC with an output on the commitment that confirmed, this node's
 	 * or the peer's, has ended once the spend of that output is there for
 	 * good: fulfilled when the spend shows the preimage of its hash (or,
-	 * for a spend that is not held, when it is one of this node's own),
-	 * failed otherwise. One this node will not claim (it decided to fail it, or
-	 * decided nothing) has failed once its expiry has passed and the
-	 * commitment is there for good. One on no output of that commitment
-	 * (under the dust limit, or not in it) has ended once the commitment is
-	 * there for good: fulfilled when its preimage had been given in the
-	 * channel, failed otherwise, whatever was decided for it, since nothing
-	 * on the chain pays it. A revoked commitment of the peer that is there
-	 * for good ends every such HTLC the channel holds by that same rule.
+	 * on an asset channel, for a spend that is not held, when it is one of
+	 * this node's own), failed otherwise. One this node will not claim has
+	 * failed once its expiry has passed and the commitment is there for
+	 * good: on an asset channel, one it decided to fail, or decided nothing
+	 * for; on a channel without units, one whose preimage its monitor does
+	 * not hold, since that preimage is what a claim there is made by. One on
+	 * no output of that commitment (under the dust limit, or not in it) has
+	 * ended once the commitment is there for good: fulfilled when its
+	 * preimage had been given in the channel, failed otherwise, whatever was
+	 * decided for it, since nothing on the chain pays it. A revoked
+	 * commitment of the peer that is there for good ends every such HTLC the
+	 * channel holds by that same rule.
+	 *
+	 * `tipHeight` is the chain's tip, read with this monitor's own height:
+	 * a monitor that is done no longer moves with the blocks (one of a
+	 * channel without units is done once its own outputs are, or at once
+	 * when it holds only the peer's), and an HTLC with no output ends by the
+	 * commitment's depth all the same.
 	 */
-	receivedPlainHtlcEndings(): Array<{
+	receivedPlainHtlcEndings(tipHeight = 0): Array<{
 		htlcId: bigint;
 		outcome: 'fulfilled' | 'failed';
 	}> {
@@ -3160,16 +3167,19 @@ export class ChainMonitor {
 		const type = broadcast?.commitmentType;
 		if (
 			!broadcast ||
-			!this._channelState.auxiliaryState ||
 			(type !== CommitmentType.OUR_COMMITMENT &&
 				type !== CommitmentType.THEIR_CURRENT_COMMITMENT &&
 				type !== CommitmentType.THEIR_REVOKED_COMMITMENT)
 		) {
 			return [];
 		}
+		// A channel without units: an HTLC it received is claimed on the
+		// chain by the preimage its monitor holds, and by nothing else.
+		const plain = !this._channelState.auxiliaryState;
+		const height = Math.max(this._currentBlockHeight, tipHeight);
 		const irrevocable =
 			broadcast.blockHeight > 0 &&
-			this._currentBlockHeight - broadcast.blockHeight >= IRREVOCABLE_DEPTH;
+			height - broadcast.blockHeight >= IRREVOCABLE_DEPTH;
 		const endings: ReturnType<ChainMonitor['receivedPlainHtlcEndings']> = [];
 		const onOutputs = new Set<bigint>();
 		if (type !== CommitmentType.THEIR_REVOKED_COMMITMENT) {
@@ -3188,22 +3198,36 @@ export class ChainMonitor {
 					output.status !== OutputStatus.IRREVOCABLY_RESOLVED ||
 					output.resolutionTxid === undefined
 				) {
+					const willClaim = plain
+						? output.paymentHash !== undefined &&
+						  this._knownPreimages.has(output.paymentHash.toString('hex'))
+						: auxiliaryHtlcDecisionOf(this._channelState, output.htlcId)
+								?.outcome === 'settle';
 					if (
 						irrevocable &&
 						output.cltvExpiry !== undefined &&
 						output.cltvExpiry > 0 &&
-						this._currentBlockHeight >= output.cltvExpiry &&
-						auxiliaryHtlcDecisionOf(this._channelState, output.htlcId)
-							?.outcome !== 'settle'
+						height >= output.cltvExpiry &&
+						!willClaim
 					) {
 						endings.push({ htlcId: output.htlcId, outcome: 'failed' });
 					}
 					continue;
 				}
 				const shown = this._spendShowsPreimage(output);
-				const fulfilled =
-					shown ??
-					output.auxiliarySweepAttempts?.[output.resolutionTxid] !== undefined;
+				// A channel without units keeps the spend from this build on
+				// (_keepsSpendTx); a row of an earlier build has at most the
+				// witness's proof (receivedHtlcSpend), and with neither the
+				// ending is not known.
+				const fulfilled = plain
+					? shown ??
+					  (output.receivedHtlcSpend?.txid === output.resolutionTxid
+							? output.receivedHtlcSpend.preimage !== undefined
+							: undefined)
+					: shown ??
+					  output.auxiliarySweepAttempts?.[output.resolutionTxid] !==
+							undefined;
+				if (fulfilled === undefined) continue;
 				endings.push({
 					htlcId: output.htlcId,
 					outcome: fulfilled ? 'fulfilled' : 'failed'
@@ -3333,6 +3357,21 @@ export class ChainMonitor {
 		return (
 			output === undefined ||
 			output.status === OutputStatus.IRREVOCABLY_RESOLVED
+		);
+	}
+
+	/**
+	 * Whether the spend of an output of an ordinary channel is kept with
+	 * it: whose spend it was says how a forward's leg ended
+	 * (forwardLegChainEndings, issue #2098 step 5), and whether the spend of
+	 * an HTLC this node received showed its preimage says how a hold parked
+	 * for it ended (receivedPlainHtlcEndings).
+	 */
+	private _keepsSpendTx(output: ITrackedOutput): boolean {
+		return (
+			this._carriesForwardLeg(output) ||
+			(output.outputType === OutputType.RECEIVED_HTLC &&
+				!output.isSecondLevelHtlc)
 		);
 	}
 

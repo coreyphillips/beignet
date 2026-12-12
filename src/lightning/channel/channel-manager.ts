@@ -14419,6 +14419,59 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		);
 	}
 
+	/**
+	 * Whether a channel without asset units has a commitment on the chain,
+	 * or is closing there: its monitor is there, and neither the channel nor,
+	 * once the channel is gone, the monitor's copy of its state is of an
+	 * asset channel. Such a channel takes no fail or fulfil any more.
+	 */
+	plainChannelOnChain(channelId: Buffer): boolean {
+		const hex = channelId.toString('hex');
+		const monitor = this.monitors.get(hex);
+		if (!monitor) return false;
+		const state =
+			this.channels.get(hex)?.getFullState() ??
+			(typeof monitor.getChannelState === 'function'
+				? monitor.getChannelState()
+				: undefined);
+		return state?.auxiliaryState === undefined;
+	}
+
+	/**
+	 * Whether this node can still claim on the chain an HTLC it received: the
+	 * commitment its monitor recorded is this node's or the peer's current
+	 * one, and holds an output for the HTLC whose spend is not settled for
+	 * good. An HTLC under the dust limit, or on a revoked commitment of the
+	 * peer, has no such output: nothing on the chain pays it.
+	 */
+	receivedHtlcClaimable(channelId: Buffer, htlcId: bigint): boolean {
+		const monitor = this.monitors.get(channelId.toString('hex'));
+		if (
+			!monitor ||
+			typeof monitor.getFullState !== 'function' ||
+			typeof monitor.getTrackedOutputs !== 'function'
+		) {
+			return false;
+		}
+		const broadcast = monitor.getFullState().commitmentBroadcast;
+		if (
+			broadcast?.commitmentType !== CommitmentType.OUR_COMMITMENT &&
+			broadcast?.commitmentType !== CommitmentType.THEIR_CURRENT_COMMITMENT
+		) {
+			return false;
+		}
+		return monitor
+			.getTrackedOutputs()
+			.some(
+				(output) =>
+					output.txid === broadcast.txid &&
+					output.outputType === OutputType.RECEIVED_HTLC &&
+					!output.isSecondLevelHtlc &&
+					output.htlcId === htlcId &&
+					output.status !== OutputStatus.IRREVOCABLY_RESOLVED
+			);
+	}
+
 	/** Whether an asset channel has a commitment on the chain, or is closing there. */
 	auxiliaryChannelOnChain(channelId: Buffer): boolean {
 		const hex = channelId.toString('hex');
@@ -14614,12 +14667,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * Asset channels: how an HTLC without units this node received ended on
-	 * the chain, or undefined while that is not there for good, for a
-	 * caller that keeps a record of its own for the HTLC (a hold parked for
-	 * it). Read apart from auxiliaryHtlcChainEnding: such an HTLC is never
-	 * told to the host, and is never a claim lost
-	 * (ChainMonitor.receivedPlainHtlcEndings).
+	 * How an HTLC without units this node received ended on the chain, or
+	 * undefined while that is not there for good, for a caller that keeps a
+	 * record of its own for the HTLC (a hold parked for it). Read apart from
+	 * auxiliaryHtlcChainEnding: such an HTLC is never told to the host, and
+	 * is never a claim lost. On a channel without units, one the monitor
+	 * holds the preimage for is claimed by it, and one it does not is left
+	 * to the payer's timeout (ChainMonitor.receivedPlainHtlcEndings, read at
+	 * this manager's tip).
 	 */
 	receivedPlainHtlcChainEnding(
 		channelId: Buffer,
@@ -14630,7 +14685,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			return undefined;
 		}
 		return monitor
-			.receivedPlainHtlcEndings()
+			.receivedPlainHtlcEndings(this._currentBlockHeight)
 			.find((ending) => ending.htlcId === htlcId)?.outcome;
 	}
 
