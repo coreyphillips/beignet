@@ -239,10 +239,10 @@ describe('Asset conversion start (#2151 E1a, A6 F1 to F4: the public start)', fu
 
 	describe('F3. refused with no host call', () => {
 		it('not offered: a generation 5 store, and a manager with no transport', async () => {
-			await refused(
-				await conversionPair(s, 'plain', { generations: [5, 5] }),
-				TEXTS.notOffered
-			);
+			const p5 = await conversionPair(s, 'plain', { generations: [5, 5] });
+			await refused(p5, TEXTS.notOffered);
+			// A1.1: the reference check runs right after the not-offered gate.
+			await refused(p5, TEXTS.notOffered, 0, Buffer.alloc(0));
 			const bare = Object.create(ChannelManager.prototype) as ChannelManager;
 			let error: string | undefined;
 			try {
