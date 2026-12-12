@@ -130,6 +130,8 @@ import type {
 	IAssetConversionBump,
 	IAssetConversionBumpSigned,
 	IAssetConversionContext,
+	IAssetConversionParentFacts,
+	IAssetConversionTermsContext,
 	IAssetConversionCancel,
 	IAssetConversionCancelSigned,
 	IAssetConversionFunding,
@@ -4090,9 +4092,12 @@ export class AssetConversionTransport {
 			this.live(a);
 			let parent = this.preconditions(id);
 			const base = this.context(a, parent);
+			// From the read the check below makes, so terms a host builds from
+			// the context alone pass it (E1, A3.2).
+			const facts = this.facts(id, parent);
 			const proposed = await this.hostCall(() =>
 				host.conversionTerms(
-					{ ...base, parent: { ...base.parent } },
+					{ ...base, parent: { ...base.parent }, facts },
 					{
 						reference: Buffer.from(request.reference)
 					}
@@ -4139,9 +4144,10 @@ export class AssetConversionTransport {
 			if (floor) throw new Error(floor);
 			a.ctx = { ...base, attempt: Buffer.from(a.attempt) };
 			a.verified = true;
+			const ctx = this.termsCtx(a, parent);
 			const verdict = await this.hostCall(() =>
 				host.verifyConversionTerms(
-					this.ctxCopy(a),
+					ctx,
 					JSON.parse(JSON.stringify(terms)) as IAssetConversionTerms,
 					Buffer.from(a.digest!)
 				)
@@ -4731,9 +4737,10 @@ export class AssetConversionTransport {
 			if (floor) throw new Error(floor);
 			a.ctx = { ...this.context(a, parent), attempt: Buffer.from(a.attempt!) };
 			a.verified = true;
+			const ctx = this.termsCtx(a, parent);
 			const verdict = await this.hostCall(() =>
 				host.verifyConversionTerms(
-					this.ctxCopy(a),
+					ctx,
 					JSON.parse(JSON.stringify(a.terms)) as IAssetConversionTerms,
 					Buffer.from(a.digest!)
 				)
@@ -6514,6 +6521,39 @@ export class AssetConversionTransport {
 			commitmentFeeratePerKw: parent.commitmentFeeratePerKw,
 			...(reference !== undefined && { reference })
 		};
+	}
+
+	/**
+	 * The parent's facts (E1, A3.2), from their own expectation of `parent`
+	 * with every pair copied, so no object is shared with a check's
+	 * expectation, `a.ctx` or the other terms call's facts. The value and
+	 * the balances are the read's own, by role.
+	 */
+	private facts(
+		id: string,
+		parent: IAssetConversionParent
+	): IAssetConversionParentFacts {
+		const x = this.expectation(id, parent);
+		const local = String(parent.localBalanceMsat);
+		const remote = String(parent.remoteBalanceMsat);
+		return {
+			targetType: x.targetType,
+			dustLimitSats: { ...x.dustLimitSats },
+			maxAcceptedHtlcs: { ...x.maxAcceptedHtlcs },
+			commitmentFeeratePerKw: x.commitmentFeeratePerKw,
+			parentValueSats: String(parent.parentValueSats),
+			balanceMsat: parent.opener
+				? { opener: local, acceptor: remote }
+				: { opener: remote, acceptor: local }
+		};
+	}
+
+	/** The verify call's context: a copy of `a.ctx` with its own facts (E1, A3.3). */
+	private termsCtx(
+		a: IAttempt,
+		parent: IAssetConversionParent
+	): IAssetConversionTermsContext {
+		return { ...this.ctxCopy(a), facts: this.facts(a.id, parent) };
 	}
 
 	private context(

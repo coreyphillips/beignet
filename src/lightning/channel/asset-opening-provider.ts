@@ -182,6 +182,40 @@ export interface IAssetConversionContext {
 	direction: 'to-plain' | 'to-asset';
 }
 
+/**
+ * The parent's facts the engine checks a conversion's terms against (#2151
+ * E1, A3.1), from the read its checks make, named by opening role in the
+ * terms' own forms: decimal strings by role, where `IAssetConversionBitcoin`
+ * gives the same limits as bigint pairs, initiator first.
+ */
+export interface IAssetConversionParentFacts {
+	/** Lowercase hex; the terms' `targetType` must equal it. */
+	targetType: string;
+	/** Decimal sats; the terms' `candidate.dustLimitSats` must equal it. */
+	dustLimitSats: { opener: string; acceptor: string };
+	/** The terms' `candidate.maxAcceptedHtlcs` must equal it. */
+	maxAcceptedHtlcs: { opener: number; acceptor: number };
+	/** The terms' `firstCommitment.commitmentFeeratePerKw` must equal it. */
+	commitmentFeeratePerKw: number;
+	/** Decimal sats: the parent funding output's value, which layout checks 6 and 8 add both contributions to. */
+	parentValueSats: string;
+	/**
+	 * Decimal msat: each role's balance at state N before the commitment fee
+	 * and the anchors. The engine reads them in two checks only: the
+	 * candidate's two balances must add up to `parentValueSats` plus both
+	 * contributions, times 1000 (layout check 8), and a role whose candidate
+	 * balance is below its fact here keeps its reserve on the candidate
+	 * (check 12's trade rule). How the trade splits them is the hosts'
+	 * agreement.
+	 */
+	balanceMsat: { opener: string; acceptor: string };
+}
+
+/** The context of the two terms calls (#2151 E1, A3.1): the attempt's, with the parent's facts. */
+export interface IAssetConversionTermsContext extends IAssetConversionContext {
+	facts: IAssetConversionParentFacts;
+}
+
 /** What the engine knows of a conversion's bitcoin side, initiator first where paired (#2151). */
 export interface IAssetConversionBitcoin {
 	/** The candidate funding keys, initiator first. */
@@ -366,12 +400,12 @@ export interface IAssetConversionHost {
 	conversionFeerateMarginPerKw: number;
 	/** The initiator's terms of a conversion under the host's agreement `reference`. */
 	conversionTerms(
-		ctx: Omit<IAssetConversionContext, 'attempt'>,
+		ctx: Omit<IAssetConversionTermsContext, 'attempt'>,
 		request: { reference: Buffer }
 	): Promise<IAssetConversionTerms>;
 	/** Confirm the exact canonical terms and their digest. Only `true` confirms. */
 	verifyConversionTerms(
-		ctx: IAssetConversionContext,
+		ctx: IAssetConversionTermsContext,
 		terms: IAssetConversionTerms,
 		digest: Buffer
 	): Promise<boolean>;
@@ -841,12 +875,12 @@ export interface IAuxiliaryDualFunding
 	): Promise<void>;
 	/** The initiator's terms of a conversion under the host's agreement `reference` (#2151). */
 	conversionTerms?(
-		ctx: Omit<IAssetConversionContext, 'attempt'>,
+		ctx: Omit<IAssetConversionTermsContext, 'attempt'>,
 		request: { reference: Buffer }
 	): Promise<IAssetConversionTerms>;
 	/** Confirm the exact canonical terms and their digest. Only `true` confirms. */
 	verifyConversionTerms?(
-		ctx: IAssetConversionContext,
+		ctx: IAssetConversionTermsContext,
 		terms: IAssetConversionTerms,
 		digest: Buffer
 	): Promise<boolean>;
