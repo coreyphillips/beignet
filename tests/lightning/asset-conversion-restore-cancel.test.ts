@@ -204,9 +204,10 @@ describe('Restore by type: cancelled, timed out, conflicted and half-locked conv
 						let pay: unknown;
 						try {
 							await adoptBoth(run);
-							// After a reconnect while released, the adopted type's
-							// updates wait for the next reconnect, at a restart as at
-							// a restore (a gap of the base, not of the restore).
+							// The adoption drops a connection reestablished while released,
+							// so the next reestablish renews the nonces in the new type. A
+							// node's peer manager redials it; this pair does not, so the
+							// test reconnects.
 							run.p.disconnect();
 							await run.p.reconnect();
 							await settleLong(run.p);
