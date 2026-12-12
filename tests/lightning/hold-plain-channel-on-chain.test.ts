@@ -34,6 +34,7 @@ import {
 	encodeShortChannelId
 } from '../../src/lightning/gossip/types';
 import { ITrackedOutput, OutputType } from '../../src/lightning/chain/types';
+import { serializeChainMonitorState } from '../../src/lightning/storage/serialization';
 import { ecc } from '../../src/utils/ecc';
 
 // ─────────────── Harness (as hold-invoices.test.ts) ───────────────
@@ -527,6 +528,29 @@ describe('A hold on a plain channel on the chain is left to the chain', function
 		expectCancelledByChain(s, s.expiry + 1);
 	});
 
+	it("H13: a settle taken after the close, then the payer's timeout wins the race: CANCELLED", async () => {
+		const s = scene(7651);
+		const [out] = receivedOutputs(s);
+		expect(s.bob.settleHeldHtlc(s.hash, s.preimage), 'settle').to.equal(true);
+		await settle();
+		expect(count(s.logs, 'held_settle_taken_on_chain')).to.equal(1);
+		// The claim never confirms; the payer's timeout does, after the expiry.
+		blocks(s, CLOSED_AT + 1, s.expiry + 1);
+		reportSpend(s, [out], spendOf([out]), s.expiry + 1);
+		// The commitment is over 100 deep and the expiry has passed, but the
+		// preimage is held: only the depth of the spend ends the part.
+		blocks(s, s.expiry + 2, s.expiry + 100);
+		expect(holdState(s), 'the spend 99 deep').to.equal('ACCEPTED');
+		expect(s.events).to.deep.equal([]);
+		blocks(s, s.expiry + 101, s.expiry + 130);
+		// The set was bound to its settle, and the chain says it failed.
+		expect(holdState(s)).to.equal('CANCELLED');
+		expect(s.bob.getPayment(s.hash)?.status).to.equal(PaymentStatus.FAILED);
+		expect(s.bob.listHeldHtlcs()).to.deep.equal([]);
+		expect(s.events).to.deep.equal(['hold:cancelled']);
+		expect(s.errors, 'node errors').to.deep.equal([]);
+	});
+
 	it('H7: a settle inside the cancel margin answers no, the sweeper leaves the set, and the claim settles it', async () => {
 		const s = scene(7571);
 		const [out] = receivedOutputs(s);
@@ -554,9 +578,12 @@ describe('A hold on a plain channel on the chain is left to the chain', function
 			const [out] = receivedOutputs(s);
 			const claim = await settleAndClaim(s, out);
 			reportSpend(s, [out], claim, CLOSED_AT + 2);
-			// A row of an earlier build: the spend's transaction not kept.
+			// A row of an earlier build: nothing of the spend kept but the
+			// witness's proof, where the script ends the witness.
 			const [recorded] = receivedOutputs(s);
 			delete recorded.resolutionTxHex;
+			delete (recorded as { receivedHtlcSpendShown?: unknown })
+				.receivedHtlcSpendShown;
 			if (!taproot) {
 				expect(recorded.receivedHtlcSpend?.preimage).to.equal(
 					s.preimage.toString('hex')
@@ -606,6 +633,43 @@ describe('A hold on a plain channel on the chain is left to the chain', function
 		const outs = receivedOutputs(s);
 		expect(outs).to.have.length(2);
 		reportSpend(s, outs, spendOf(outs, s.preimage), CLOSED_AT + 2);
+		expectSettledByChain(s, CLOSED_AT + 2 + 99);
+	});
+
+	it('H14 (taproot): one transaction claiming many parts leaves a record on each that does not grow with the batch', () => {
+		const parts = 12;
+		const s = scene(7661, {
+			closer: 'alice',
+			taproot: true,
+			parts: new Array<number>(parts).fill(0),
+			amountMsat: 24_000_000n
+		});
+		expect(s.bob.settleHeldHtlc(s.hash, s.preimage), 'settle').to.equal(true);
+		const outs = receivedOutputs(s);
+		expect(outs).to.have.length(parts);
+		const monitor = s.bob.getChannelManager().getMonitor(s.channelIds[0])!;
+		const rowBytes = (): number =>
+			serializeChainMonitorState(monitor.getFullState()).length;
+		const before = rowBytes();
+		// A peer's batch of script-path spends: each input carries a
+		// signature, the preimage, a script and a control block.
+		const batch = spendOf(outs, s.preimage);
+		batch.ins.forEach((input) => {
+			input.witness = [
+				Buffer.alloc(64, 1),
+				s.preimage,
+				Buffer.alloc(100, 2),
+				Buffer.alloc(65, 0xc0)
+			];
+		});
+		expect(batch.byteLength()).to.be.greaterThan(parts * 250);
+		reportSpend(s, outs, batch, CLOSED_AT + 2);
+		// Each spent output records its status, its spend's txid and what its
+		// own input showed: about 210 bytes of JSON, held twice in the row
+		// (the tracked outputs and the commitment's record of them). So at
+		// most 500 bytes a part, however many inputs the batch has; a copy of
+		// the batch on each part would be the batch's bytes, in hex, twice.
+		expect(rowBytes() - before, 'row growth').to.be.at.most(parts * 500);
 		expectSettledByChain(s, CLOSED_AT + 2 + 99);
 	});
 
