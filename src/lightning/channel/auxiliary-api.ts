@@ -106,9 +106,10 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 		// since Step 6d, when its build switch turned on.
 		'assetSplicePayments:v1'
 	] as const),
-	// assetConversion:v1 runs the agreement on the terms and on the layout,
-	// with no signing: every attempt stops at a fence before its layout is
-	// signed (#2151).
+	// assetConversion:v1 runs the whole conversion, from the agreement
+	// through signing, release, adoption, its ends and its restore (#2151
+	// Steps 1 to 7). It stays declared until Step 8's acceptance run makes it
+	// a surface.
 	declared: Object.freeze(['assetConversion:v1'] as const)
 });
 

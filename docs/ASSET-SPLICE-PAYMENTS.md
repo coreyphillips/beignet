@@ -507,11 +507,11 @@ Rounds wait while the splice is built (`asset-splice-update-batch.ts:296-304`), 
 - a forward from a plain final channel to the overlay stays refused (P4), and terms naming a plain final channel for an overlay inbound are refused.
 
 **Restore and #2151 Steps 7 and 8**
-- **#2187 Step 7** proves that today's `beignet restore asset-channel` carries payments, with no new code. That restore covers asset channels of generations 5 and 6 with no type record (`sqlite-storage.ts:1635-1695`).
+- **#2187 Step 7** proves that today's `beignet restore asset-channel` carries payments, with no new code. That restore covers asset channels of generations 5 and 6.
   - The outbox, the delivery acks and the intents are journal records, authenticated with the journal's prefix. The repair re-inserts the opening and its key index and reconciles the journal from the device's, which is never behind the node's rows; payments, links, preimages and forward rows stay in the wallet's database.
   - A wallet with an opening missing neither opens nor starts ("Original wallet is missing its authorized opening exit"), so nothing runs before the repair, and no payment or forward is marked unresolved: that path does not exist.
   - A delivery the restored records do not ack is delivered again, under the MUST 2 skip, and no HTLC id is reused; a sponsored claim takes its kept coin again.
-- **#2151 Step 7** extends restore to plain channels and to channels with a type record, with the same payment rules, so the restore covers the payment rows once (owner's order).
+- **#2151 Step 7** extended restore to plain channels and to channels with a type record, with the same payment rules, so the restore covers the payment rows once (owner's order).
 - **#2151 Step 8 tests:**
   - a routed payment in each direction after a conversion each way: to bitcoin by Step 1's routing, and to an asset by a version 2 round in the new era;
   - a conversion refused while there is an HTLC, an outbox change not yet done or an undelivered delivery, and started once they are gone;

@@ -79,6 +79,7 @@ method FinalOpeningAuthority.listAssetOpenStages(): string[]
 method FinalOpeningAuthority.loadAssetOpenStage(id: string, field: string): Buffer | null
 method FinalOpeningAuthority.nonceContext(candidateKey: Buffer): Buffer
 static method FinalOpeningAuthority.open(walletDb: Database.Database, file: string, key: Buffer, identity: string): FinalOpeningAuthority | null
+method FinalOpeningAuthority.reconnectPromise(slot: string): IFinalReestablishNonce | undefined
 method FinalOpeningAuthority.recordExitRequest(channelId: string, exit: string): void
 method FinalOpeningAuthority.recordFundingExitChoice(channelId: string, digest: string): void
 method FinalOpeningAuthority.requireAllocatedChannelKey(index: number): void
@@ -853,8 +854,8 @@ method SqliteStorage.rememberFinalPeerTxComplete(channelId: string, payload: Buf
 method SqliteStorage.rememberFinalPeerTxSignatures(channelId: string, payload: Buffer): void
 method SqliteStorage.rememberObservedAssetFunding(id: string, tx: bitcoinjs-lib#Transaction): void
 method SqliteStorage.renewFinalReestablishNonce(channelId: string, root: bip32#BIP32Interface): Buffer
-static method SqliteStorage.repairAssetChannelFrame(dbPath: string, binding: IFinalWalletBinding, frame: beignet/lightning#recovery.RecoveryFrame): { channelId: string; openingRestored: boolean; snapshotSequence: number; currentSequence: number; frameSequence: number; }
-static method SqliteStorage.repairAssetSpliceChannel(dbPath: string, binding: IFinalWalletBinding, snapshotPath: string, channelId: string): { channelId: string; openingRestored: boolean; snapshotSequence: number; currentSequence: number; }
+static method SqliteStorage.repairAssetChannelFrame(dbPath: string, binding: IFinalWalletBinding, frame: beignet/lightning#recovery.RecoveryFrame): { currentType?: "plain" | "asset" | undefined; streams?: Record<"channelType" | "conversion" | "update" | "splice", { snapshotSequence?: number | undefined; currentSequence: number; }> | undefined; unreadable?: string | undefined; channelId: string; openingRestored: boolean; snapshotSequence: number; currentSequence: number; frameSequence: number; }
+static method SqliteStorage.repairAssetSpliceChannel(dbPath: string, binding: IFinalWalletBinding, snapshotPath: string, channelId: string): { currentType?: "plain" | "asset" | undefined; streams?: Record<"channelType" | "conversion" | "update" | "splice", { snapshotSequence?: number | undefined; currentSequence: number; }> | undefined; unreadable?: string | undefined; channelId: string; openingRestored: boolean; snapshotSequence: number; currentSequence: number; }
 method SqliteStorage.requestFinalOpeningExit(channelId: string, fundingTxid?: Buffer, fundingOutputIndex?: number): Buffer
 method SqliteStorage.reserveAssetOpenSignature(id: string, field: string, digest: string | Buffer): void
 method SqliteStorage.reserveAssetSpliceWalletInputs(channelId: string, attempt: string, parent: string, selected: readonly string[]): void

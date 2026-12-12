@@ -8629,6 +8629,15 @@ property recovery.IOriginalDeviceAssetChannel.openingNonces: string
 property recovery.IOriginalDeviceAssetChannel.openingRecord: string
 property recovery.IOriginalDeviceAssetChannel.spliceHash: string
 property recovery.IOriginalDeviceAssetChannel.spliceSequence: number
+property recovery.IOriginalDeviceAssetChannel.streams?: recovery.IOriginalDeviceStreamHeads
+interface recovery.IOriginalDeviceStreamHead
+property recovery.IOriginalDeviceStreamHead.hash: string
+property recovery.IOriginalDeviceStreamHead.sequence: number
+interface recovery.IOriginalDeviceStreamHeads
+property recovery.IOriginalDeviceStreamHeads.channelType: recovery.IOriginalDeviceStreamHead
+property recovery.IOriginalDeviceStreamHeads.conversion: recovery.IOriginalDeviceStreamHead
+property recovery.IOriginalDeviceStreamHeads.splice: recovery.IOriginalDeviceStreamHead
+property recovery.IOriginalDeviceStreamHeads.update: recovery.IOriginalDeviceStreamHead
 interface recovery.IParsedGuardian
 property recovery.IParsedGuardian.auth?: recovery.GuardianAuth
 property recovery.IParsedGuardian.guardianId: Buffer
