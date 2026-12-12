@@ -870,6 +870,7 @@ class chain.ChainMonitor
 constructor chain.ChainMonitor(channelState: channel.IChannelState, destinationScript: Buffer, feeRatePerVbyte: number, revocationBasepointSecret: Buffer, paymentPrivkey: Buffer, network?: bitcoinjs-lib#Network, delayedPaymentBasepointSecret?: Buffer, htlcBasepointSecret?: Buffer)
 method chain.ChainMonitor.addPreimage(paymentHash: Buffer, preimage: Buffer): chain.ChainAction[]
 method chain.ChainMonitor.auxiliaryHtlcEndings(): Array<{ txid: string; outputIndex: number; htlcId: bigint; offered: boolean; outcome: 'fulfilled' | 'failed'; recorded: boolean; absent?: true; lost?: true; claimSigned?: true; }>
+method chain.ChainMonitor.deferRaises(on: boolean): void
 method chain.ChainMonitor.dropUnusedPreimages(heldElsewhere: ReadonlyMap<string, Buffer>): number
 method chain.ChainMonitor.fixedOutputFeeNeeds(): { spends: number; revoked: number; }
 method chain.ChainMonitor.fixedOutputFeeRaise(output: chain.ITrackedOutput, feeRatePerVbyte: number): chain.IFeeBumpAndBroadcastChainAction | undefined
@@ -900,14 +901,16 @@ method chain.ChainMonitor.noteFixedOutputFeeRetired(txid: string, outputIndex: n
 method chain.ChainMonitor.noteFixedOutputFeeWait(txid: string, outputIndex: number, wait: { code: string; remedy?: string; message?: string; }, height?: number): void
 method chain.ChainMonitor.offerAuxiliarySweep(transaction: Buffer): boolean
 method chain.ChainMonitor.offeredAuxiliaryHtlcAbsent(htlcId: bigint, depth: number): boolean
+method chain.ChainMonitor.raiseStuckSpends(tipHeight: number): chain.ChainAction[]
 method chain.ChainMonitor.rebuildSweep(output: chain.ITrackedOutput, feeRatePerVbyte: number): bitcoinjs-lib#Transaction | null
 method chain.ChainMonitor.rebuildSweeps(output: chain.ITrackedOutput, feeRatePerVbyte: number): bitcoinjs-lib#Transaction[]
-method chain.ChainMonitor.receivedPlainHtlcEndings(): Array<{ htlcId: bigint; outcome: 'fulfilled' | 'failed'; }>
+method chain.ChainMonitor.receivedPlainHtlcEndings(tipHeight?: number): Array<{ htlcId: bigint; outcome: 'fulfilled' | 'failed'; }>
 static method chain.ChainMonitor.restore(saved: chain.IChainMonitorState, channelState: channel.IChannelState, destinationScript: Buffer, feeRatePerVbyte: number, revocationBasepointSecret: Buffer, paymentPrivkey: Buffer, network?: bitcoinjs-lib#Network, delayedPaymentBasepointSecret?: Buffer, htlcBasepointSecret?: Buffer): chain.ChainMonitor
 method chain.ChainMonitor.setChannelState(channelState: channel.IChannelState): void
 method chain.ChainMonitor.setDestinationScript(destinationScript: Buffer): void
 method chain.ChainMonitor.setOfferedHtlcDeadlines(deadlines: ReadonlyMap<bigint, number>): void
 method chain.ChainMonitor.spendShowsPreimage(output: chain.ITrackedOutput): boolean | undefined
+method chain.ChainMonitor.stuckSpendsDue(): Array<{ txid: string; outputIndex: number; }>
 method chain.ChainMonitor.takeAuxiliaryClaimsPastExpiry(): Array<{ htlcId: bigint; cltvExpiry: number; }>
 method chain.ChainMonitor.updateFeeRate(feeRatePerKw: number): chain.ChainAction[]
 method chain.ChainMonitor.wantsPreimage(paymentHash: Buffer): boolean
@@ -1032,6 +1035,7 @@ method chain.IChainWatcherChannelManager.observeConversionSpend?(channelIdHex: s
 method chain.IChainWatcherChannelManager.observeFinalFunding?(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
 method chain.IChainWatcherChannelManager.off<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
 method chain.IChainWatcherChannelManager.on<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
+method chain.IChainWatcherChannelManager.setSpendCheck?(check: chain.SpendCheck | undefined): void
 method chain.IChainWatcherChannelManager.suspendAssetSpliceFunding?(id: string, txid: string): void
 interface chain.IChainWatcherConfig
 property chain.IChainWatcherConfig.backend: chain.IChainBackend
@@ -1229,6 +1233,7 @@ property chain.ITrackedOutput.outputIndex: number
 property chain.ITrackedOutput.outputType: chain.OutputType
 property chain.ITrackedOutput.paymentHash?: Buffer
 property chain.ITrackedOutput.receivedHtlcSpend?: { txid: string; preimage?: string; }
+property chain.ITrackedOutput.receivedHtlcSpendShown?: { txid: string; preimage: boolean; }
 property chain.ITrackedOutput.resolutionTxHex?: string
 property chain.ITrackedOutput.resolutionTxid?: string
 property chain.ITrackedOutput.secondLevelTxHex?: string
@@ -1271,6 +1276,7 @@ enum chain.SimpleCloseVariant
 member chain.SimpleCloseVariant.CLOSEE_OUTPUT_ONLY = 2
 member chain.SimpleCloseVariant.CLOSER_AND_CLOSEE = 3
 member chain.SimpleCloseVariant.CLOSER_OUTPUT_ONLY = 1
+type chain.SpendCheck = (check: { outputs: ReadonlyArray<{ txid: string; outputIndex: number; }>; channels: ReadonlyArray<Buffer>; }) => Promise<void>
 function chain.attachFeeInputsToZeroFeeHtlcTx(params: chain.IAttachFeeInputsParams): { tx: bitcoinjs-lib#Transaction; txid: string; }
 function chain.buildAnchorCpfpTx(params: chain.IAnchorCpfpParams): { tx: bitcoinjs-lib#Transaction; txid: string; }
 function chain.buildClosingTx(params: chain.IClosingTxParams): chain.IClosingTxResult
@@ -1812,6 +1818,7 @@ method channel.ChannelManager.openChannel(peerPubkey: string, fundingSatoshis: b
 method channel.ChannelManager.openZeroConfChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint): channel.Channel | null
 method channel.ChannelManager.owesAuxiliaryRemoval(channelId: Buffer, htlcId: bigint): boolean
 method channel.ChannelManager.peerNegotiatedFforConcurrent(peerPubkey: string): boolean
+method channel.ChannelManager.plainChannelOnChain(channelId: Buffer): boolean
 method channel.ChannelManager.proposeClosingFee(channelId: Buffer, signature: Buffer): channel.ChannelResult
 method channel.ChannelManager.provideSpliceExternalWitness(channelId: Buffer, prevTxid: Buffer, prevOutputIndex: number, witness: Buffer[]): channel.ChannelResult
 method channel.ChannelManager.provideTxSignatures(channelId: Buffer, txid: Buffer, outputIndex: number, witnesses: Buffer[][]): channel.ChannelResult
@@ -1824,6 +1831,7 @@ method channel.ChannelManager.reauthorizeFundingBroadcast(channelId: Buffer): bo
 method channel.ChannelManager.reauthorizeSpliceBroadcast(channelId: Buffer): boolean
 method channel.ChannelManager.rebuildForceCloseCommitment(channelId: Buffer, feeRatePerVbyte: number, noDeadlineFeeRatePerVbyte?: number): { ok: boolean; tx?: Buffer; error?: string; retryable?: boolean; }
 method channel.ChannelManager.receiveAssetSpliceLocked(peer: string, payload: Buffer): Promise<boolean>
+method channel.ChannelManager.receivedHtlcClaimable(channelId: Buffer, htlcId: bigint): boolean
 method channel.ChannelManager.receivedPlainHtlcChainEnding(channelId: Buffer, htlcId: bigint): 'fulfilled' | 'failed' | undefined
 method channel.ChannelManager.recordAuxiliaryHtlcDecision(channelId: Buffer, htlcId: bigint, outcome: 'settle' | 'fail', preimage?: Buffer): boolean
 method channel.ChannelManager.recordForwardAsk(channelId: Buffer, htlcId: bigint, terms?: Pick<channel.IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'>): boolean
@@ -1854,6 +1862,7 @@ method channel.ChannelManager.setFundingProvider(fundingProvider: node.IFundingP
 method channel.ChannelManager.setJitClients(pubkeyHexes: Iterable<string>): void
 method channel.ChannelManager.setMonitorDestinationScript(destinationScript: Buffer): void
 method channel.ChannelManager.setOfferedHtlcDeadlines(byChannel: ReadonlyMap<string, ReadonlyMap<bigint, number>>): void
+method channel.ChannelManager.setSpendCheck(check: chain.SpendCheck | undefined): void
 method channel.ChannelManager.signCommitment(channelId: Buffer, signature: Buffer, htlcSignatures: Buffer[]): channel.ChannelResult
 method channel.ChannelManager.startAssetSplice(id: Buffer, options: channel.IStartAssetSplice): Promise<void>
 method channel.ChannelManager.startAssetSpliceUpdate(channelId: Buffer, changes: readonly channel.AssetUpdateChange[]): Promise<void>
