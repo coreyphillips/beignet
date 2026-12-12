@@ -28437,6 +28437,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					refused.push(h);
 					continue;
 				}
+				// A channel without units that is on the chain takes no fulfil
+				// either: the preimage, given to its monitor above, is what the
+				// claim there is made by. Taken outside the cancel margin, as on
+				// an asset channel, when the part has an output to claim; the
+				// part stays parked until the chain has ended it
+				// (endAssetHoldsEndedOnChain).
+				if (this.channelManager.plainChannelOnChain(h.channelId)) {
+					if (
+						h.cltvExpiry - this.currentBlockHeight > HELD_HTLC_EXPIRY_MARGIN &&
+						this.channelManager.receivedHtlcClaimable(h.channelId, h.htlcId)
+					) {
+						takenOnChain++;
+					}
+					refused.push(h);
+					continue;
+				}
 
 				const result = this.channelManager.fulfillHtlc(
 					h.channelId,
@@ -28729,7 +28745,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				held.length > 0 &&
 				held.every((h) => {
 					if (h.auxiliary !== true) {
-						return this.channelManager.auxiliaryChannelOnChain(h.channelId);
+						return (
+							this.channelManager.auxiliaryChannelOnChain(h.channelId) ||
+							this.channelManager.plainChannelOnChain(h.channelId)
+						);
 					}
 					const channel = this.channelManager.getChannel(h.channelId);
 					// #2187 Step 4b, v1.1 MUST-3: a part on a channel of the
@@ -28880,6 +28899,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						continue;
 					}
 					this.cleanupHtlcSharedSecret(key);
+					continue;
+				}
+				// A channel without units that is on the chain takes no fail
+				// back either. Nothing is written for it: the payer takes its
+				// HTLC back on the chain at the expiry, or a claim with the
+				// preimage given before takes it, and the part stays parked
+				// until the chain has ended it (endAssetHoldsEndedOnChain).
+				if (this.channelManager.plainChannelOnChain(h.channelId)) {
+					refused.push(h);
 					continue;
 				}
 				// Asset channels: a part whose settle stands is not cancelled
@@ -29481,6 +29509,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// #2187 Step 4b, v1.1 MUST-3: a hash already COMPLETED is not
 			// cancelled.
 			if (this.profileHoldDecided(hashHex)) continue;
+			// Every part on a channel without units that is on the chain:
+			// nothing can be failed back, and the chain ends each part
+			// (endAssetHoldsEndedOnChain).
+			if (
+				held.every((h): boolean =>
+					this.channelManager.plainChannelOnChain(h.channelId)
+				)
+			) {
+				continue;
+			}
 			// Asset channels: a hold whose channel is on chain follows the
 			// same clock. At the margin the node ends it itself: the decision
 			// not to claim its HTLC is written down and the invoice ends
