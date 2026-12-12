@@ -146,7 +146,8 @@ import { ChainMonitor } from '../chain/chain-monitor';
 import type {
 	ChainAction,
 	IFeeBumpAndBroadcastChainAction,
-	IFundingSpendScan
+	IFundingSpendScan,
+	SpendCheck
 } from '../chain/types';
 import {
 	ChainActionType,
@@ -722,6 +723,13 @@ export interface IChannelManagerConfig {
 const COMMITMENT_CPFP_REBUMP_INTERVAL = 6;
 
 /**
+ * How long a raise, or a commitment CPFP re-bid, waits for the spend check
+ * that comes before it (ChannelManager.setSpendCheck): a read that never
+ * answers must not hold a raise back for good.
+ */
+const SPEND_CHECK_WAIT_MS = 60_000;
+
+/**
  * Nothing on our commitment has to confirm by a deadline: no HTLC is on it.
  * Every HTLC stays in `htlcs` until its removal is committed by both sides,
  * so an empty map means none is on the commitment, and none can be added
@@ -1069,6 +1077,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				txids: string[];
 				inputs: Array<{ txid: string; vout: number }>;
 			};
+			// A re-bid waits for the funding's spend to be read first
+			// (setSpendCheck): no second one is started meanwhile.
+			spendCheckPending?: boolean;
 		}
 	> = new Map();
 	// Learned payment preimages, retained so monitors created later (on
@@ -5253,10 +5264,43 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * Set by a chain watcher: reads the spends of these outputs, and of these
+	 * channels' funding outputs, from its backend and reports them, and
+	 * resolves once that is done (it never rejects). With one set, the spends
+	 * a block raises, and a commitment CPFP the block bids again, go out only
+	 * after it, and only for what is still unconfirmed: the block that
+	 * confirms a spend is the block its raise would be refused at, or its
+	 * child paid for nothing at. With none, as before.
+	 */
+	setSpendCheck(check: SpendCheck | undefined): void {
+		this._spendCheck = check;
+		for (const monitor of this.monitors.values()) {
+			monitor.deferRaises?.(check !== undefined);
+		}
+	}
+
+	private _spendCheck: SpendCheck | undefined;
+
+	/**
+	 * Counts the blocks handleNewBlock has taken, so that the raises of a
+	 * block whose spend check ends after the next header do nothing: that
+	 * header's own pass reads and raises everything due then.
+	 */
+	private _blockPass = 0;
+
+	/**
+	 * Per channel, the block raises waiting for their spend check. An asset
+	 * channel's among them make fixedOutputFeesWaiting true, as a raise made
+	 * in the block did.
+	 */
+	private readonly _raisesPending = new Map<string, number>();
+
+	/**
 	 * Forward new block to all active chain monitors.
 	 */
 	handleNewBlock(blockHeight: number): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
+		this._blockPass++;
 		this._applyChannelIndexTipFloor(blockHeight);
 		// Update block height on all channels for CLTV validation
 		for (const channel of this.channels.values()) {
@@ -5311,6 +5355,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// tracked sweep metadata. Persist that post-action state as well.
 				this.emit('monitor:updated', channelIdHex, monitor);
 			}
+			this.raiseAfterSpendCheck(channelIdHex, monitor);
 		}
 
 		// Once the monitors have taken the block: the fee pool's free coins go
@@ -5318,6 +5363,131 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.releaseFreeFixedOutputFeeCoins();
 
 		return allActions;
+	}
+
+	/**
+	 * The raises of a block, once the spends of the outputs they bid for
+	 * have been read (setSpendCheck): an output whose spend that read
+	 * recorded is not bid again, and the rest are raised at the tip then.
+	 * Contained: nothing here reaches the block's caller.
+	 */
+	private raiseAfterSpendCheck(
+		channelIdHex: string,
+		monitor: ChainMonitor
+	): void {
+		if (
+			!this._spendCheck ||
+			typeof monitor.stuckSpendsDue !== 'function' ||
+			typeof monitor.raiseStuckSpends !== 'function'
+		) {
+			return;
+		}
+		const channelId = Buffer.from(channelIdHex, 'hex');
+		const raise = (): void => {
+			const raises = monitor.raiseStuckSpends(this._currentBlockHeight);
+			if (raises.length === 0) return;
+			// Persist the raise's marks before routing it, then what routing
+			// changed, as handleNewBlock does.
+			this.emit('monitor:updated', channelIdHex, monitor);
+			this.processChainActions(channelId, raises);
+			this.emit('monitor:updated', channelIdHex, monitor);
+		};
+		let outputs: Array<{ txid: string; outputIndex: number }>;
+		try {
+			outputs = monitor.stuckSpendsDue();
+		} catch (err) {
+			// What is due could not be listed: raise as before the check.
+			this.reportSpendCheckFailure(channelId, err);
+			try {
+				raise();
+			} catch (raiseErr) {
+				this.reportSpendCheckFailure(channelId, raiseErr);
+			}
+			return;
+		}
+		if (outputs.length === 0) return;
+		const pass = this._blockPass;
+		this._raisesPending.set(
+			channelIdHex,
+			(this._raisesPending.get(channelIdHex) ?? 0) + 1
+		);
+		this.afterSpendCheck(
+			channelId,
+			{ outputs, channels: [] },
+			(): void => {
+				if (
+					this._blockPass !== pass ||
+					this.monitors.get(channelIdHex) !== monitor
+				) {
+					return;
+				}
+				raise();
+			},
+			(): void => {
+				const left = (this._raisesPending.get(channelIdHex) ?? 1) - 1;
+				if (left > 0) this._raisesPending.set(channelIdHex, left);
+				else this._raisesPending.delete(channelIdHex);
+			}
+		);
+	}
+
+	/**
+	 * `act` once the spend check of `what` has settled, or once it has run
+	 * SPEND_CHECK_WAIT_MS without settling: a read that never answers must
+	 * not hold a raise back for good. Nothing is done when the check that
+	 * was asked is no longer this manager's (the watcher stopped). Contained:
+	 * a throw of the check, of `act`, of an 'error' listener or of `settled`
+	 * never reaches the caller, and `settled` always runs.
+	 */
+	private afterSpendCheck(
+		channelId: Buffer,
+		what: Parameters<SpendCheck>[0],
+		act: () => void,
+		settled: () => void = (): void => undefined
+	): void {
+		const check = this._spendCheck;
+		let read: Promise<void> = Promise.resolve();
+		try {
+			if (check) read = Promise.resolve(check(what));
+		} catch {
+			// The check could not start: act as before it.
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const waited = new Promise<void>((resolve): void => {
+			timer = setTimeout(resolve, SPEND_CHECK_WAIT_MS);
+			timer.unref?.();
+		});
+		void Promise.race([read.catch((): undefined => undefined), waited])
+			.then((): void => {
+				clearTimeout(timer);
+				if (this._spendCheck !== check) return;
+				act();
+			})
+			.catch((err: unknown): void => {
+				this.reportSpendCheckFailure(channelId, err);
+			})
+			.finally((): void => {
+				try {
+					settled();
+				} catch {
+					// Nothing more to undo.
+				}
+			});
+	}
+
+	/** A contained failure of a spend check's follow-up, told as an error. */
+	private reportSpendCheckFailure(channelId: Buffer, err: unknown): void {
+		try {
+			this.emit(
+				'error',
+				channelId,
+				`spend check follow-up failed: ${
+					err instanceof Error ? err.message : String(err)
+				}`
+			);
+		} catch {
+			// A listener that throws: nothing more to tell.
+		}
 	}
 
 	/**
@@ -14249,6 +14419,59 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		);
 	}
 
+	/**
+	 * Whether a channel without asset units has a commitment on the chain,
+	 * or is closing there: its monitor is there, and neither the channel nor,
+	 * once the channel is gone, the monitor's copy of its state is of an
+	 * asset channel. Such a channel takes no fail or fulfil any more.
+	 */
+	plainChannelOnChain(channelId: Buffer): boolean {
+		const hex = channelId.toString('hex');
+		const monitor = this.monitors.get(hex);
+		if (!monitor) return false;
+		const state =
+			this.channels.get(hex)?.getFullState() ??
+			(typeof monitor.getChannelState === 'function'
+				? monitor.getChannelState()
+				: undefined);
+		return state?.auxiliaryState === undefined;
+	}
+
+	/**
+	 * Whether this node can still claim on the chain an HTLC it received: the
+	 * commitment its monitor recorded is this node's or the peer's current
+	 * one, and holds an output for the HTLC whose spend is not settled for
+	 * good. An HTLC under the dust limit, or on a revoked commitment of the
+	 * peer, has no such output: nothing on the chain pays it.
+	 */
+	receivedHtlcClaimable(channelId: Buffer, htlcId: bigint): boolean {
+		const monitor = this.monitors.get(channelId.toString('hex'));
+		if (
+			!monitor ||
+			typeof monitor.getFullState !== 'function' ||
+			typeof monitor.getTrackedOutputs !== 'function'
+		) {
+			return false;
+		}
+		const broadcast = monitor.getFullState().commitmentBroadcast;
+		if (
+			broadcast?.commitmentType !== CommitmentType.OUR_COMMITMENT &&
+			broadcast?.commitmentType !== CommitmentType.THEIR_CURRENT_COMMITMENT
+		) {
+			return false;
+		}
+		return monitor
+			.getTrackedOutputs()
+			.some(
+				(output): boolean =>
+					output.txid === broadcast.txid &&
+					output.outputType === OutputType.RECEIVED_HTLC &&
+					!output.isSecondLevelHtlc &&
+					output.htlcId === htlcId &&
+					output.status !== OutputStatus.IRREVOCABLY_RESOLVED
+			);
+	}
+
 	/** Whether an asset channel has a commitment on the chain, or is closing there. */
 	auxiliaryChannelOnChain(channelId: Buffer): boolean {
 		const hex = channelId.toString('hex');
@@ -14444,12 +14667,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * Asset channels: how an HTLC without units this node received ended on
-	 * the chain, or undefined while that is not there for good, for a
-	 * caller that keeps a record of its own for the HTLC (a hold parked for
-	 * it). Read apart from auxiliaryHtlcChainEnding: such an HTLC is never
-	 * told to the host, and is never a claim lost
-	 * (ChainMonitor.receivedPlainHtlcEndings).
+	 * How an HTLC without units this node received ended on the chain, or
+	 * undefined while that is not there for good, for a caller that keeps a
+	 * record of its own for the HTLC (a hold parked for it). Read apart from
+	 * auxiliaryHtlcChainEnding: such an HTLC is never told to the host, and
+	 * is never a claim lost. On a channel without units, one the monitor
+	 * holds the preimage for is claimed by it, and one it does not is left
+	 * to the payer's timeout (ChainMonitor.receivedPlainHtlcEndings, read at
+	 * this manager's tip).
 	 */
 	receivedPlainHtlcChainEnding(
 		channelId: Buffer,
@@ -14460,7 +14685,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			return undefined;
 		}
 		return monitor
-			.receivedPlainHtlcEndings()
+			.receivedPlainHtlcEndings(this._currentBlockHeight)
 			.find((ending) => ending.htlcId === htlcId)?.outcome;
 	}
 
@@ -15646,6 +15871,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/** Give a monitor this node's rules for the fee coins of its spends. */
 	private applyFixedOutputFeeRules(idHex: string, monitor: ChainMonitor): void {
 		monitor.keepDeadlineFeeCoins?.(this.fixedOutputFeeReserve);
+		monitor.deferRaises?.(this._spendCheck !== undefined);
 		monitor.setOfferedHtlcDeadlines?.(
 			this.offeredHtlcDeadlines.get(idHex) ?? new Map()
 		);
@@ -15699,6 +15925,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	fixedOutputFeesWaiting(): boolean {
 		if (this.fixedOutputFeesBusy.size > 0) return true;
+		// An asset channel's raise waiting for its spend check: made in the
+		// block, it would be busy already.
+		for (const idHex of this._raisesPending.keys()) {
+			const monitor = this.monitors.get(idHex);
+			if (
+				typeof monitor?.getChannelState === 'function' &&
+				monitor.getChannelState().auxiliaryState !== undefined
+			) {
+				return true;
+			}
+		}
 		for (const monitor of this.monitors.values()) {
 			for (const output of monitor.getTrackedOutputs?.() ?? []) {
 				const wait = output.auxiliaryFeeWait;
@@ -16832,20 +17069,51 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			}
 
 			const channelId = Buffer.from(channelIdHex, 'hex');
-			// Re-broadcast the PARENT commitment alongside the child. A fee spike can
-			// evict both parent and child; the CPFP child alone is an orphan
-			// (missing-inputs) and never re-enters the mempool, so bumping only the
-			// child left the commitment stuck forever while lastFeeRate advanced.
-			// Re-broadcasting an already-confirmed parent is rejected harmlessly.
-			this.emit('broadcast:tx', entry.action.tx);
-			// lastFeeRate / broadcastHeight / lastAttemptFailed are updated by
-			// _handleFeeBumpAndBroadcast ONLY once a child is actually emitted, so a
-			// failed attempt does not masquerade as a paid one.
-			void this._handleFeeBumpAndBroadcast(channelId, {
-				...entry.action,
-				feeratePerVbyte: rate,
-				description: 'anchor commitment CPFP (re-bump)'
-			});
+			const rebid = (): void => {
+				// Re-broadcast the PARENT commitment alongside the child. A fee spike can
+				// evict both parent and child; the CPFP child alone is an orphan
+				// (missing-inputs) and never re-enters the mempool, so bumping only the
+				// child left the commitment stuck forever while lastFeeRate advanced.
+				// Re-broadcasting an already-confirmed parent is rejected harmlessly.
+				this.emit('broadcast:tx', entry.action.tx);
+				// lastFeeRate / broadcastHeight / lastAttemptFailed are updated by
+				// _handleFeeBumpAndBroadcast ONLY once a child is actually emitted, so a
+				// failed attempt does not masquerade as a paid one.
+				void this._handleFeeBumpAndBroadcast(channelId, {
+					...entry.action,
+					feeratePerVbyte: rate,
+					description: 'anchor commitment CPFP (re-bump)'
+				});
+			};
+			// A re-bid after a stall waits for the funding's spend to be read
+			// (setSpendCheck): the block that confirms the commitment is the
+			// block its child would be paid for nothing at. A demoted package
+			// may be in no mempool at all, and goes out at once.
+			if (!demoted && this._spendCheck) {
+				if (entry.spendCheckPending) continue;
+				entry.spendCheckPending = true;
+				this.afterSpendCheck(
+					channelId,
+					{ outputs: [], channels: [channelId] },
+					(): void => {
+						const current = this.monitors.get(channelIdHex);
+						if (
+							this._pendingCommitmentCpfp.get(channelIdHex) !== entry ||
+							!current ||
+							current.isFullyResolved() ||
+							current.isCommitmentConfirmed()
+						) {
+							return;
+						}
+						rebid();
+					},
+					(): void => {
+						delete entry.spendCheckPending;
+					}
+				);
+				continue;
+			}
+			rebid();
 		}
 	}
 
