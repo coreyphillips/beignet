@@ -339,7 +339,9 @@ export const FINAL_CONVERSION_TEXTS = {
 	reserved: 'Asset conversion funding input is already reserved',
 	walletHeld: 'Asset conversion records cannot be read; wallet funding is held',
 	/** An exit asked of a channel with a released candidate names no funding (#2151 Step 4c2, 1.1). */
-	exitChoice: 'Asset conversion exit needs its funding outpoint named'
+	exitChoice: 'Asset conversion exit needs its funding outpoint named',
+	/** A scope that does not read, before its message: the start's report and a restore's result (#2151 Step 7, 4.2). */
+	unreadable: 'Asset conversion records cannot be read: '
 } as const;
 
 /**

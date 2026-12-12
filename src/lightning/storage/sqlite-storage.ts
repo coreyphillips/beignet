@@ -255,7 +255,8 @@ import {
 	localOpeningTxComplete,
 	recordPeerTxComplete,
 	type IFinalOpeningNonces,
-	type IFinalOpeningSession
+	type IFinalOpeningSession,
+	type IFinalReestablishNonce
 } from './final-opening-nonces';
 import {
 	FinalOpeningAuthority,
@@ -1825,13 +1826,6 @@ export class SqliteStorage implements IStorageBackend {
 								target.encryptionKey!,
 								target.walletIdentity!
 							);
-							SqliteStorage.refuseRecordedRepair(
-								source,
-								null,
-								channelId,
-								target.encryptionKey,
-								target.walletIdentity
-							);
 							const { row, index } = target.assetRepairSource(
 								source,
 								channelId
@@ -1892,14 +1886,6 @@ export class SqliteStorage implements IStorageBackend {
 			);
 			const authority = target.requireOpeningAuthority();
 			authority.assertDaemonEnrollment();
-			// Step 7 restores by type; a recorded channel is refused until then.
-			SqliteStorage.refuseRecordedRepair(
-				target.db,
-				authority,
-				channelId,
-				target.encryptionKey,
-				target.walletIdentity
-			);
 			return target.db.transaction(() => repair(target, authority)).immediate();
 		} finally {
 			target.close();
@@ -1930,15 +1916,19 @@ export class SqliteStorage implements IStorageBackend {
 		const id = row.channel_id;
 		const snapshot = this.readFinalOpening(row, () => index);
 		const { session, signing } = snapshot.nonces;
+		// In generation 6 the session, which the device's claim authenticates
+		// whole, decides the type, so a plain opening passes (#2151 Step 7, 1.1).
 		if (
-			!session?.assetEvidence ||
+			!(this.supportsAssetConversion ? session : session?.assetEvidence) ||
 			!signing?.exit ||
 			!signing.fundingTransaction ||
 			!snapshot.nonces.localReady ||
 			!snapshot.nonces.peerReady
 		)
 			throw new Error(
-				'A ready and funded asset opening is required in the backup'
+				this.supportsAssetConversion
+					? 'A ready and funded opening is required in the backup'
+					: 'A ready and funded asset opening is required in the backup'
 			);
 		authority.verifyAssetOpeningClaims(
 			id,
@@ -2120,17 +2110,23 @@ export class SqliteStorage implements IStorageBackend {
 			);
 	}
 
-	/** A generation 6 repair's result fields (#2151 Step 7, 9.1): each stream's source and device sequences. */
+	/** A generation 6 repair's result fields (#2151 Step 7, 9.1): the current type, each stream's source and device sequences, and a conversion scope that does not read. */
 	private restoredFields(
 		id: string,
 		source?: Record<RestoredStream, number | IOriginalDeviceStreamHead>
 	): {
+		currentType?: 'plain' | 'asset';
+		// The union spelled out, so the public result names no private alias.
 		streams?: Record<
-			RestoredStream,
+			'update' | 'splice' | 'channelType' | 'conversion',
 			{ snapshotSequence?: number; currentSequence: number }
 		>;
+		unreadable?: string;
 	} {
 		if (!this.supportsAssetConversion) return {};
+		// Last in the repair and inside its transaction (section 5): its pull
+		// of the plain log comes before the counts.
+		const { currentType, unreadable } = this.readRestoredByType(id);
 		const streams = {} as NonNullable<
 			ReturnType<SqliteStorage['restoredFields']>['streams']
 		>;
@@ -2146,7 +2142,55 @@ export class SqliteStorage implements IStorageBackend {
 					.get(id) as number
 			};
 		}
-		return { streams };
+		return {
+			currentType,
+			streams,
+			...(unreadable !== undefined && { unreadable })
+		};
+	}
+
+	/**
+	 * The read by type (#2151 Step 7, 4.2). A restore is never more
+	 * permissive than a restart of the same device, and never stricter
+	 * (4.3): the start's type read and the open's pull of the plain log
+	 * throw the texts a restart refuses the wallet with, and so does the
+	 * open's exit selection; a conversion scope that does not read is
+	 * reported, as a restart holds that channel alone.
+	 */
+	private readRestoredByType(id: string): {
+		currentType: 'plain' | 'asset';
+		unreadable?: string;
+	} {
+		const authority = this.requireOpeningAuthority();
+		const state = this.channelTypeState(id)!;
+		const record = this.finalOpeningRecord(id)!;
+		if (!record.nonces.session?.assetEvidence || state.records.length)
+			currentFinalJournal(this.db, authority, id, record.nonceKey);
+		let unreadable: string | undefined;
+		try {
+			this.finalConversions(id);
+		} catch (error) {
+			unreadable =
+				FINAL_CONVERSION_TEXTS.unreadable +
+				(error instanceof Error ? error.message : String(error));
+		}
+		// On the record the next open holds at its selection, F1's promises
+		// moved forward in memory, so nothing is written (MUST R1).
+		this.requestedFinalExit(
+			id,
+			{
+				...record,
+				nonces: {
+					...record.nonces,
+					...this.forwardReconnectPromises(id, record, authority)
+				}
+			},
+			authority
+		);
+		return {
+			currentType: state.current.type,
+			...(unreadable !== undefined && { unreadable })
+		};
 	}
 
 	/** Reopen a wallet with its authenticated node identity, chain and storage key. */
@@ -6277,61 +6321,6 @@ export class SqliteStorage implements IStorageBackend {
 		return this.loadAssetSpliceFundingInfo(id).pending.length > 0;
 	}
 
-	/** Restore and repair refuse a recorded channel: on the snapshot, in the wallet or ahead on the device. */
-	private static refuseRecordedRepair(
-		db: Database.Database,
-		authority: FinalOpeningAuthority | null,
-		channelId: string,
-		encryptionKey?: Buffer,
-		walletIdentity?: string
-	): void {
-		const rows = db
-			.prepare(
-				"SELECT COUNT(*) AS n FROM final_lifecycle_log WHERE scope = 'channel-type' AND channel_id = ?"
-			)
-			.get(channelId) as { n: number } | undefined;
-		if (
-			rows?.n ||
-			authority?.lifecycleEntry('channel-type/' + channelId + '/1')
-		)
-			throw new Error(
-				'Restore of a channel with a recorded type change is not supported yet'
-			);
-		// A pending conversion is refused the same way until Step 7 (#2151 step 2b).
-		const conversions = db
-			.prepare(
-				"SELECT COUNT(*) AS n FROM final_lifecycle_log WHERE scope = 'conversion' AND channel_id = ?"
-			)
-			.get(channelId) as { n: number } | undefined;
-		if (
-			!conversions?.n &&
-			!authority?.lifecycleEntry('conversion/' + channelId + '/1')
-		)
-			return;
-		// A channel whose every retained candidate was dropped restores
-		// (#2151 Step 4b). Any failure of this read refuses.
-		let settled = false;
-		try {
-			if (encryptionKey && walletIdentity) {
-				const all = checkedFinalConversions(
-					new FinalDeviceJournal(
-						db,
-						encryptionKey,
-						walletIdentity,
-						authority
-					).read<unknown>('conversion', channelId).records
-				);
-				settled = all.length > 0 && all.every((c) => c.dropped && !c.released);
-			}
-		} catch {
-			settled = false;
-		}
-		if (!settled)
-			throw new Error(
-				'Restore of a channel with a pending type conversion is not supported yet'
-			);
-	}
-
 	/** Only the live original of a recoverable asset wallet can authorize new records. */
 	get canRecoverAssetSplice(): boolean {
 		return this.supportsAssetSpliceRecovery && this.canSignFinalOpening;
@@ -7889,6 +7878,61 @@ export class SqliteStorage implements IStorageBackend {
 		return !!this.openingAuthority?.exitRequest(channelId);
 	}
 
+	/**
+	 * F1 (#2151 Step 7, 1.2): the reconnect promises a plain ready opening's
+	 * row takes from the device, forward only, as a pure read. A field moves
+	 * when the row holds none or a lower generation; it is left to the
+	 * per-channel checks when it is equal, ahead, beside or unparsed there.
+	 */
+	private forwardReconnectPromises(
+		id: string,
+		record: IFinalOpeningRecord,
+		authority: FinalOpeningAuthority
+	): Pick<IFinalOpeningNonces, 'localReconnect' | 'peerReconnect'> {
+		const moved: Pick<IFinalOpeningNonces, 'localReconnect' | 'peerReconnect'> =
+			{};
+		const { nonces } = record;
+		if (
+			nonces.session?.assetEvidence ||
+			!nonces.localReady ||
+			!nonces.peerReady
+		)
+			return moved;
+		for (const [field, side] of [
+			['localReconnect', 'local'],
+			['peerReconnect', 'peer']
+		] as const) {
+			let device: IFinalReestablishNonce | undefined;
+			try {
+				device = authority.reconnectPromise(
+					'channel-reestablish/' + side + '/' + id
+				);
+			} catch {
+				continue;
+			}
+			const row = nonces[field];
+			if (device && (!row || row.generation < device.generation))
+				moved[field] = device;
+		}
+		return moved;
+	}
+
+	/** F1's write at open: the moved promises in one write, none when nothing moves. */
+	private reconcileReconnectPromises(
+		id: string,
+		record: IFinalOpeningRecord
+	): void {
+		const moved = this.forwardReconnectPromises(
+			id,
+			record,
+			this.requireOpeningAuthority()
+		);
+		if (Object.keys(moved).length)
+			this.updateOpeningNonces(id, (nonces): void => {
+				Object.assign(nonces, moved);
+			});
+	}
+
 	/** A retained immutable opening makes device-repaired update states usable even after a much earlier wallet-only rollback. */
 	private reconcileFinalUpdateOpenings(): void {
 		if (!this.canUpdateFinalCommitments) return;
@@ -7897,6 +7941,7 @@ export class SqliteStorage implements IStorageBackend {
 			.all() as { channel_id: string }[];
 		for (const { channel_id: id } of ids) {
 			const record = this.finalOpeningRecord(id)!;
+			this.reconcileReconnectPromises(id, record);
 			if (this.hasChannelTypeRecord(id)) {
 				// A seeded chain has no opening to recover; pull device-ahead entries only.
 				currentFinalJournal(
@@ -7960,24 +8005,37 @@ export class SqliteStorage implements IStorageBackend {
 					currentFinalJournal(this.db, authority, id, record.nonceKey);
 				continue;
 			}
-			const exit = this.selectedFinalExit(
-				record,
-				authority.chosenFundingExit(id)
-			);
+			// The selection and compare the repair runs too (#2151 Step 7, 4.2).
+			const exit = this.requestedFinalExit(id, record, authority)!;
 			if (signing.exitRequested) {
 				if (!authority.exitRequest(id)) authority.recordExitRequest(id, exit);
-			} else {
-				const requested = authority.chosenFundingExit(id);
-				if (requested) {
-					if (requested !== sha256(Buffer.from(exit, 'hex')).toString('hex'))
-						throw new Error(
-							'Original exit request disagrees with its signed exit'
-						);
-					pending.push(id);
-				}
-			}
+			} else if (authority.chosenFundingExit(id)) pending.push(id);
 		}
 		for (const id of pending) this.requestFinalOpeningExit(id);
+	}
+
+	/**
+	 * The open's selection of a requested exit and its compare with the
+	 * device's choice (#2151 Step 7, 4.2 step 4): null where the open selects
+	 * nothing. The open keeps its own two early checks before the call.
+	 */
+	private requestedFinalExit(
+		id: string,
+		record: IFinalOpeningRecord,
+		authority: FinalOpeningAuthority
+	): string | null {
+		const signing = record.nonces.signing;
+		if (!signing?.exit || !signing.fundingLocal) return null;
+		if (!signing.exitRequested && !authority.exitRequest(id)) return null;
+		const requested = authority.chosenFundingExit(id);
+		const exit = this.selectedFinalExit(record, requested);
+		if (
+			!signing.exitRequested &&
+			requested &&
+			requested !== sha256(Buffer.from(exit, 'hex')).toString('hex')
+		)
+			throw new Error('Original exit request disagrees with its signed exit');
+		return exit;
 	}
 
 	/** Persist the operator's request before broadcasting the already signed exit. */
