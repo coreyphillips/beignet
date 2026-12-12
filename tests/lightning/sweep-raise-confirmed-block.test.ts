@@ -553,6 +553,56 @@ describe('A raise waits for the spends of its block to be read', function () {
 		});
 	}
 
+	it('P7 (anchors): a CPFP re-bid whose funding read runs past the next block starts no second one', async () => {
+		let hold = false;
+		const held: Array<() => void> = [];
+		const w = await world('anchors', 'p7', {
+			wrapCheck:
+				(check) =>
+				(what): Promise<void> => {
+					const read = check(what);
+					if (!hold || what.channels.length === 0) return read;
+					return new Promise<void>((resolve) =>
+						held.push(() => void read.then(resolve))
+					);
+				}
+		});
+		try {
+			// The commitment and every child stay out of the mempool.
+			w.stashIf = (): boolean => true;
+			await forceClose(w);
+			const commitment = w.commitment!;
+			const anchors = commitment.outs
+				.map((o, outputIndex) => (o.value === 330 ? outputIndex : -1))
+				.filter((outputIndex) => outputIndex >= 0)
+				.map((outputIndex) => ({ txid: commitment.getId(), outputIndex }));
+			const children = (): string[] =>
+				[...w.stash, ...w.backend.published].filter((hex) =>
+					anchors.some((anchor) =>
+						spends(bitcoin.Transaction.fromHex(hex), anchor)
+					)
+				);
+			const first = children().length;
+			hold = true;
+			// The stall's re-bid at a higher rate, then the next block's pass
+			// while its read still runs.
+			for (let block = 1; block <= 7; block++) {
+				w.chain.mine();
+				w.alice.reCpfpStuckCommitments(w.chain.height, block >= 6 ? 20 : 10);
+				await settle();
+			}
+			hold = false;
+			held.splice(0).forEach((release) => release());
+			await settle();
+			expect(
+				children().slice(first),
+				'children after the first'
+			).to.have.length(1);
+		} finally {
+			w.stop();
+		}
+	});
+
 	it("R7: a block's scripthash news heard before its header still leaves its spend unbid", async () => {
 		const w = await world('static_remotekey', 'r7');
 		try {
@@ -560,7 +610,14 @@ describe('A raise waits for the spends of its block to be read', function () {
 			const out = await sentOut(w, OutputType.TO_LOCAL);
 			// The block's news reaches Alice scripts first, then its header,
 			// in one go: the scans the scripts start are still reading when
-			// the header is handled.
+			// the header is handled, as reads from a server are.
+			const history = w.backend.getScriptHashHistory.bind(w.backend);
+			w.backend.getScriptHashHistory = async (
+				hash: string
+			): Promise<Array<{ txid: string; height: number }>> => {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				return history(hash);
+			};
 			const heldScripts: string[] = [];
 			const heldBlocks: number[] = [];
 			const announceBlock = w.backend.announceBlock.bind(w.backend);
