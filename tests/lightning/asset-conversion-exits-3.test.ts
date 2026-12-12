@@ -16,6 +16,8 @@
  */
 import { expect } from 'chai';
 import { randomBytes } from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import type Database from 'better-sqlite3';
@@ -26,6 +28,7 @@ import { BeignetCustomSubtype } from '../../src/lightning/message/custom';
 import { encodeAssetOpenConsent } from '../../src/lightning/message/asset-open';
 import { MessageType } from '../../src/lightning/message/types';
 import { deviceAuthority } from './helpers/channel-type-record';
+import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { checkedFinalConversions } from '../../src/lightning/storage/final-conversion-exits';
 import { giverSideOf, never } from './helpers/conversion-managers';
 import type { ConversionScopeEvent } from './helpers/conversion-signing';
@@ -64,7 +67,6 @@ import {
 	marks,
 	pendingConversionsOf,
 	plantConversionEvent,
-	refuseRepair,
 	scopeCounts,
 	toPhase,
 	walletDb,
@@ -87,7 +89,7 @@ import {
 
 describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, section 13, the exits file)', function () {
 	this.timeout(240000);
-	const { shared, fresh } = exitPairs();
+	const { s, shared, fresh } = exitPairs();
 	// #2151 Step 4c1 (15.6, V2-S9): a release needs its reservation and a
 	// `funding` object, so the tests that planted or wrote a bare release
 	// take the giver's two events of a real release from a signing pair.
@@ -252,18 +254,67 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			});
 	});
 
-	describe('Restore after a drop (A20)', () => {
-		const authority = deviceAuthority;
-		it('A20. lets the wallet and a copy taken after the drop restore, refuses a copy taken before the drop, a planted release, an unknown kind and a tampered row, and reads a device-only drop', async () => {
+	describe('Restore after a drop (A20, flipped by #2151 Step 7)', () => {
+		/** A copy of a snapshot with its conversion rows cut back to the first `keep`. */
+		const cut = (
+			snapshot: string,
+			id: string,
+			keep: number,
+			tag: string
+		): string => {
+			const file = snapshot + '.' + tag;
+			fs.copyFileSync(snapshot, file);
+			const db = new BetterSqlite(file);
+			try {
+				db.prepare(
+					"DELETE FROM final_lifecycle_log WHERE scope = 'conversion' AND channel_id = ? AND sequence > ?"
+				).run(id, keep);
+			} finally {
+				db.close();
+			}
+			return file;
+		};
+		/** Side 0's repair from each snapshot with its wallet closed: 'ok', 'unreadable: <text>' or the refusal. */
+		const repairs = (p: IConversionPair, files: string[]): string[] => {
+			const out: string[] = [];
+			const file = (p.stores[0] as unknown as { dbPath: string }).dbPath;
+			p.crash(0, {
+				afterCrash: () => {
+					p.stores[0].close();
+					for (const source of files)
+						try {
+							const r = SqliteStorage.repairAssetSpliceChannel(
+								file,
+								p.bindings![0],
+								source,
+								p.id
+							) as unknown as { unreadable?: string };
+							out.push(
+								r.unreadable === undefined
+									? 'ok'
+									: 'unreadable: ' + r.unreadable
+							);
+						} catch (e) {
+							out.push((e as Error).message);
+						}
+					p.stores[0] = SqliteStorage.openFinalWallet(file, p.bindings![0]);
+				}
+			});
+			return out;
+		};
+		const UNREADABLE =
+			'unreadable: Asset conversion records cannot be read: Invalid conversion exits';
+
+		it('A20. restores from a copy taken after the drop and one holding the rows before it, refuses a tampered row, and commits a planted release and an unknown kind with unreadable', async () => {
 			const p = await fresh('plain');
 			const store = p.stores[0];
-			let between: Buffer | undefined;
+			let between: number | undefined;
 			const retain = store.retainFinalConversionExits.bind(store);
 			sinon
 				.stub(store, 'retainFinalConversionExits')
 				.callsFake((...args: Parameters<typeof retain>) => {
 					const out = retain(...args);
-					between = walletDb(store).serialize();
+					between = conversionKinds(store, p.id).length;
 					return out;
 				});
 			await run(p, 0);
@@ -271,68 +322,58 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				conversionKinds(store, p.id),
 				'retained and dropped'
 			).to.deep.equal(endedKinds(p, 0));
-			expect(() =>
-				refuseRepair(walletDb(store), authority(store), p.id, store)
-			).to.not.throw();
-			// A serialized WAL database cannot be opened from memory: mark the
-			// copy's header as a rollback journal file (bytes 18 and 19).
-			const copy = (bytes: Buffer): Database.Database => {
-				const b = Buffer.from(bytes);
-				b[18] = 1;
-				b[19] = 1;
-				return new BetterSqlite(b);
-			};
-			expect(() =>
-				refuseRepair(copy(walletDb(store).serialize()), null, p.id, store)
-			).to.not.throw();
-			expect(between, 'a copy between the two rows').to.not.equal(undefined);
-			expect(() => refuseRepair(copy(between!), null, p.id, store)).to.throw(
-				R.restore
-			);
+			expect(between, 'the rows the retain wrote').to.be.a('number');
+			const dir = s.dir();
+			const after = path.join(dir, 'after.db');
+			await store.backup(after);
+			const before = cut(after, p.id, between!, 'before');
 			// A tampered row: one byte of the drop row's stored bytes.
-			const tampered = copy(walletDb(store).serialize());
-			const row = tampered
+			const tampered = after + '.tampered';
+			fs.copyFileSync(after, tampered);
+			const t = new BetterSqlite(tampered);
+			const row = t
 				.prepare(
-					"SELECT rowid AS r, record FROM final_lifecycle_log WHERE scope = 'conversion' AND channel_id = ? ORDER BY rowid DESC LIMIT 1"
+					"SELECT rowid AS r, record FROM final_lifecycle_log WHERE scope = 'conversion' AND channel_id = ? ORDER BY sequence DESC LIMIT 1"
 				)
 				.get(p.id) as { r: number; record: string };
 			const at = Math.floor(row.record.length / 2);
-			const changed =
+			t.prepare(
+				'UPDATE final_lifecycle_log SET record = ? WHERE rowid = ?'
+			).run(
 				row.record.slice(0, at) +
-				(row.record[at] === 'a' ? 'b' : 'a') +
-				row.record.slice(at + 1);
-			tampered
-				.prepare('UPDATE final_lifecycle_log SET record = ? WHERE rowid = ?')
-				.run(changed, row.r);
-			expect(() => refuseRepair(tampered, null, p.id, store)).to.throw(
-				R.restore
+					(row.record[at] === 'a' ? 'b' : 'a') +
+					row.record.slice(at + 1),
+				row.r
 			);
+			t.close();
+			expect(repairs(p, [after, before, tampered])).to.deep.equal([
+				'ok',
+				'ok',
+				'Backup conversion history differs from the original device'
+			]);
 			// A planted release of the dropped digest, then an unknown kind.
 			// Since Step 4c1 the planted release is well formed (a real one's
-			// events under this digest), so only its order refuses it.
-			const digest = conversionEvents(store, p.id)[0].digest;
+			// events under this digest), so only its order breaks the read.
+			const digest = conversionEvents(p.stores[0], p.id)[0].digest;
 			const { released } = await realRelease();
-			plantConversionEvent(store, p.id, { ...released, digest });
-			expect(() =>
-				refuseRepair(walletDb(store), authority(store), p.id, store)
-			).to.throw(R.restore);
+			plantConversionEvent(p.stores[0], p.id, { ...released, digest });
+			expect(repairs(p, [after]), 'the planted release').to.deep.equal([
+				UNREADABLE
+			]);
 			const q = await fresh('plain');
 			await run(q, 0);
+			const qAfter = path.join(dir, 'q.db');
+			await q.stores[0].backup(qAfter);
 			plantConversionEvent(q.stores[0], q.id, {
 				kind: 'conversion-other',
 				digest
 			});
-			expect(() =>
-				refuseRepair(
-					walletDb(q.stores[0]),
-					authority(q.stores[0]),
-					q.id,
-					q.stores[0]
-				)
-			).to.throw(R.restore);
+			expect(repairs(q, [qAfter]), 'the unknown kind').to.deep.equal([
+				UNREADABLE
+			]);
 		});
 
-		it('A20. reads a drop that is only on the device and lets the wallet restore', async () => {
+		it('A20. reads a drop that is only on the device and restores', async () => {
 			const p = await fresh('plain');
 			const store = p.stores[0];
 			// Since Step 4c1 a told host appends conversion-told after the
@@ -345,7 +386,9 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 				...(giver ? ['funding-reserved'] : []),
 				'conversion-dropped'
 			]);
-			// The wallet loses its drop row; the device slot keeps it.
+			const snapshot = path.join(s.dir(), 'with-drop.db');
+			await store.backup(snapshot);
+			// The wallet and the source lose the drop row; the device slot keeps it.
 			walletDb(store)
 				.prepare(
 					"DELETE FROM final_lifecycle_log WHERE rowid = (SELECT MAX(rowid) FROM final_lifecycle_log WHERE scope = 'conversion' AND channel_id = ?)"
@@ -354,9 +397,12 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			expect(conversionRowCount(store, p.id), 'device only').to.equal(
 				giver ? 2 : 1
 			);
-			expect(() =>
-				refuseRepair(walletDb(store), deviceAuthority(store), p.id, store)
-			).to.not.throw();
+			const source = cut(snapshot, p.id, giver ? 2 : 1, 'no-drop');
+			expect(repairs(p, [source])).to.deep.equal(['ok']);
+			expect(
+				conversionRowCount(p.stores[0], p.id),
+				'the drop back from the device'
+			).to.equal(giver ? 3 : 2);
 		});
 	});
 

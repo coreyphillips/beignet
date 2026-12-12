@@ -1,7 +1,7 @@
 /**
  * #2151 Step 4b (contract sections 1 to 13, V1 to V13, W1 to W7): the
  * readers, digests and phase drivers of the signing tests. The members the
- * step adds (the `conversion-dropped` event, `refuseRecordedRepair`'s new
+ * step adds (the `conversion-dropped` event, the restore check's new
  * arguments, the round's states) do not exist on the base, so each is
  * reached when a test runs, and a missing one fails that test with what the
  * contract expects instead of failing the file at load time.
@@ -16,7 +16,6 @@ import { encodeCommitmentSignedMessage } from '../../../src/lightning/message/ch
 import { MessageType } from '../../../src/lightning/message/types';
 import { finalBranchReaders } from '../../../src/lightning/storage/final-branch-readers';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
-import type { FinalOpeningAuthority } from '../../../src/lightning/storage/final-opening-authority';
 import {
 	attemptEvents,
 	attemptRowCount,
@@ -54,6 +53,7 @@ import type {
 	IConversionHostExitViews
 } from './conversion-modules';
 import { method } from './conversion-modules';
+import { restoredReadOf } from './conversion-restore';
 
 const sha256 = (b: Buffer): Buffer => createHash('sha256').update(b).digest();
 
@@ -102,8 +102,6 @@ export const REUSED_TEXTS = {
 	parameters: "Asset conversion channel parameters differ from the channel's",
 	invalidExits: 'Invalid conversion exits',
 	notRetained: 'Conversion exits were not retained',
-	restore:
-		'Restore of a channel with a pending type conversion is not supported yet',
 	disconnected: 'Peer disconnected',
 	closed: 'Asset conversion ended by a close',
 	restart: 'Asset conversion ended by a restart',
@@ -256,31 +254,9 @@ export function fundingsOf(
 export const branchRowsOf = (store: SqliteStorage, id: string): number =>
 	finalBranchReaders(store)!.finalBranchRows(id);
 
-/**
- * `SqliteStorage.refuseRecordedRepair` with its two #2151 Step 4b arguments,
- * the wallet's journal key and identity, after the channel id.
- */
-export function refuseRepair(
-	db: Database.Database,
-	authority: FinalOpeningAuthority | null,
-	id: string,
-	store: SqliteStorage
-): void {
-	const s = store as unknown as {
-		encryptionKey?: Buffer;
-		walletIdentity?: string;
-	};
-	(
-		store.constructor as unknown as {
-			refuseRecordedRepair(
-				db: Database.Database,
-				authority: FinalOpeningAuthority | null,
-				id: string,
-				key?: Buffer,
-				identity?: string
-			): void;
-		}
-	).refuseRecordedRepair(db, authority, id, s.encryptionKey, s.walletIdentity);
+/** The restore check of a channel on `store`: the read by type (#2151 Step 7, 4.2). */
+export function refuseRepair(store: SqliteStorage, id: string): string {
+	return restoredReadOf(store, id);
 }
 export const walletDb = rawDb;
 

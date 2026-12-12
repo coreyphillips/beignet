@@ -1,9 +1,9 @@
 /**
  * #2151 step 1, item 10: an asset channel of a generation 6 wallet restores
  * from a snapshot (withAssetChannelRepair) and from a recovery frame
- * (repairAssetChannelFrame) as a generation 5 one does, and a plain channel
- * of the same wallet is refused by that restore (Step 7 restores by type).
- * Uses only names that exist on the base.
+ * (repairAssetChannelFrame) as a generation 5 one does; since Step 7 a
+ * plain channel of the same wallet restores through the same command, by
+ * its type. Uses only names that exist on the base.
  */
 import { strict as assert } from 'assert';
 import Database from 'better-sqlite3';
@@ -111,7 +111,7 @@ describe('Asset channel restore in a generation 6 wallet (#2151 step 1, item 10)
 		}
 	});
 
-	it('refuses to restore a plain channel of the same wallet through the asset channel restore', async () => {
+	it('restores a plain channel of the same wallet through the asset channel restore, by its type (#2151 Step 7)', async () => {
 		const { spliced } = await splicedPair();
 		const { devices } = spliced.f;
 		// The splice took key index 2 at start; the plain channel takes 3.
@@ -128,31 +128,28 @@ describe('Asset channel restore in a generation 6 wallet (#2151 step 1, item 10)
 		const mac = Buffer.alloc(32, 79);
 		await devices[0].store.backup(snapshot);
 		await writeBackupMac(mac, snapshot);
+		const opening = devices[0].store.loadFinalDaemonOpening(plainId)!.candidate;
 		devices[0].store.close();
 		removeChannelRows(devices[0], plainId);
-		await assert.rejects(
-			performAssetChannelRestore(
-				snapshot,
-				devices[0].file,
-				join(dir, 'restore.lock'),
-				devices[0].party.binding,
-				plainId,
-				mac
-			),
-			/A ready and funded asset opening is required/
+		const result = (await performAssetChannelRestore(
+			snapshot,
+			devices[0].file,
+			join(dir, 'restore.lock'),
+			devices[0].party.binding,
+			plainId,
+			mac
+		)) as unknown as { openingRestored: boolean; currentType?: string };
+		assert.equal(result.openingRestored, true);
+		assert.equal(result.currentType, 'plain');
+		// The wallet opens, with the plain channel's opening and the splice's.
+		devices[0].store = SqliteStorage.openFinalWallet(
+			devices[0].file,
+			devices[0].party.binding
 		);
-		// The device still holds the plain channel's authorized exit, so the
-		// wallet without its rows is refused at open; read the rows directly.
-		const db = new Database(devices[0].file, { readonly: true });
-		try {
-			const opening = (id: string) =>
-				!!db
-					.prepare('SELECT 1 FROM final_opening_candidates WHERE channel_id=?')
-					.get(id);
-			assert.equal(opening(plainId), false);
-			assert.equal(opening(spliced.f.id), true);
-		} finally {
-			db.close();
-		}
+		assert.deepEqual(
+			devices[0].store.loadFinalDaemonOpening(plainId)!.candidate,
+			opening
+		);
+		assert(devices[0].store.loadFinalDaemonOpening(spliced.f.id));
 	});
 });

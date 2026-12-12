@@ -77,9 +77,7 @@ export function exportedExitTexts(): Record<keyof typeof EXIT_TEXTS, unknown> {
 
 /** The base's own texts these cases meet. */
 export const BASE_TEXTS = {
-	notMatching: 'Requested exit does not match a current funding commitment',
-	restore:
-		'Restore of a channel with a pending type conversion is not supported yet'
+	notMatching: 'Requested exit does not match a current funding commitment'
 } as const;
 
 export const SCRIPT = Buffer.from('0014' + '22'.repeat(20), 'hex');

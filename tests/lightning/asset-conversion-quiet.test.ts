@@ -25,6 +25,7 @@ import { FinalOpeningAuthority } from '../../src/lightning/storage/final-opening
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { plainTypePair, scratch } from './helpers/channel-type-pairs';
 import { deviceAuthority } from './helpers/channel-type-record';
+import { restoredReadOf } from './helpers/conversion-restore';
 import { generateFinalGeneration } from './helpers/final-generation';
 import {
 	ATTEMPT_SCOPE,
@@ -1449,30 +1450,8 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 					expect(
 						finalBranchReaders(store)!.finalBranchRows(p.id) - branchBase[i]
 					).to.equal(ended.length);
-					// Step 4b (7.4): with the wallet's journal key and identity.
-					const keyed = store as unknown as {
-						encryptionKey?: Buffer;
-						walletIdentity?: string;
-					};
-					expect(() =>
-						(
-							SqliteStorage as unknown as {
-								refuseRecordedRepair(
-									db: Database.Database,
-									authority: FinalOpeningAuthority | null,
-									id: string,
-									key?: Buffer,
-									identity?: string
-								): void;
-							}
-						).refuseRecordedRepair(
-							(store as unknown as { db: Database.Database }).db,
-							deviceAuthority(store),
-							p.id,
-							keyed.encryptionKey,
-							keyed.walletIdentity
-						)
-					).to.not.throw();
+					// The restore check, the read by type since #2151 Step 7 (4.2).
+					expect(restoredReadOf(store, p.id)).to.equal('ok');
 					const st = store as unknown as {
 						channelTypeState(id: string): { current: unknown } | null;
 						channelSpliceInProgress(id: string, current: unknown): boolean;

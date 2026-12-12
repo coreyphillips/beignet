@@ -1374,7 +1374,7 @@ describe('Channel type reader and memo (#2151 step 2a, item 2)', function () {
 		);
 	});
 
-	it('refuses restore and repair of a recorded channel, including a device-ahead record', async () => {
+	it('restores and repairs a recorded channel by its type from each source, including a device-ahead record (#2151 Step 7)', async () => {
 		const pair = await assetTypePair(s, 0);
 		const { id } = pair;
 		const dir = s.dir();
@@ -1422,20 +1422,25 @@ describe('Channel type reader and memo (#2151 step 2a, item 2)', function () {
 				)
 				.run(id);
 			raw.close();
-			let error: Error | undefined;
-			try {
-				await performAssetChannelRestore(
-					source.file,
-					d.file,
-					path.join(dir, 'restore.lock'),
-					d.party.binding,
-					id,
-					source.mac
-				);
-			} catch (e) {
-				error = e as Error;
-			}
-			expect(error?.message, source.why).to.equal(TEXT.restore);
+			const result = (await performAssetChannelRestore(
+				source.file,
+				d.file,
+				path.join(dir, 'restore.lock'),
+				d.party.binding,
+				id,
+				source.mac
+			)) as unknown as { openingRestored: boolean; currentType?: string };
+			expect(result.openingRestored, source.why).to.equal(false);
+			expect(result.currentType, source.why).to.equal('plain');
+			// The device's record is back in the wallet.
+			const back = new Database(d.file, { fileMustExist: true });
+			const rows = back
+				.prepare(
+					"SELECT COUNT(*) AS n FROM final_lifecycle_log WHERE channel_id=? AND scope='channel-type'"
+				)
+				.get(id) as { n: number };
+			back.close();
+			expect(rows.n, source.why).to.equal(1);
 		}
 		for (const i of [0, 1]) {
 			const store = pair.restart(i);

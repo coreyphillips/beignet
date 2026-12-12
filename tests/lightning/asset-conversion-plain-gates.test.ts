@@ -21,6 +21,7 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import fs from 'fs';
+import Database from 'better-sqlite3';
 import os from 'os';
 import path from 'path';
 import sinon from 'sinon';
@@ -70,7 +71,6 @@ import {
 	buildConversion,
 	conversionExits,
 	exitOf,
-	expectRejection,
 	openingParent,
 	retainBoth,
 	typed
@@ -979,7 +979,7 @@ describe('Restore of a channel with a conversion row (#2151 step 2b, amendment A
 	const s = scratch('conversion-restore-');
 	afterEach(() => s.release());
 
-	it('refuses restore from a backup that holds a pending conversion', async () => {
+	it('restores from a backup that holds a pending conversion, its conversion prefix checked (flipped by #2151 Step 7)', async () => {
 		const pair = await assetTypePair(s, 1);
 		const { id, devices } = pair;
 		const c = buildConversion(devices, id, {
@@ -1003,17 +1003,26 @@ describe('Restore of a channel with a conversion row (#2151 step 2b, amendment A
 		await writeBackupMac(mac, backup);
 		const d = pair.p.f.devices[0];
 		d.store.close();
-		await expectRejection(
-			() =>
-				performAssetChannelRestore(
-					backup,
-					d.file,
-					path.join(dir, 'restore.lock'),
-					d.party.binding,
-					id,
-					mac
-				),
-			/pending type conversion/
-		);
+		const source = new Database(backup, { readonly: true });
+		const rows = (
+			source
+				.prepare(
+					"SELECT COUNT(*) AS n FROM final_lifecycle_log WHERE scope='conversion' AND channel_id=?"
+				)
+				.get(id) as { n: number }
+		).n;
+		source.close();
+		expect(rows, 'the backup holds the conversion').to.be.above(0);
+		const result = (await performAssetChannelRestore(
+			backup,
+			d.file,
+			path.join(dir, 'restore.lock'),
+			d.party.binding,
+			id,
+			mac
+		)) as unknown as {
+			streams?: { conversion: { snapshotSequence?: number } };
+		};
+		expect(result.streams?.conversion.snapshotSequence).to.equal(rows);
 	});
 });

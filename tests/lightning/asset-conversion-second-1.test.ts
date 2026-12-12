@@ -13,8 +13,9 @@
  *   plain opening) name the record's root (3.2, v1.1 item 4).
  * - D4: eligibility follows the writer (v1.1 item 5): an asset opening
  *   converts back whatever its parameters, a plain opening with other
- *   parameters is still refused; restore of a twice-converted channel is
- *   still refused (3.7); splices after a record stay refused (3.1).
+ *   parameters is still refused; a twice-converted channel's restore
+ *   check reads by type since #2151 Step 7 (3.7); splices after a record
+ *   stay refused (3.1).
  *
  * Each later conversion has stub coins of its own and a candidate above
  * the earlier one on the same headers (v1.1 item 8).
@@ -123,7 +124,7 @@ describe('Asset conversion of a converted channel 1 (#2151 Step 5c1, sections 3.
 		}
 	});
 
-	describe('D4. eligibility follows the writer, and restore stays refused (3.1, 3.7, v1.1 item 5)', () => {
+	describe('D4. eligibility follows the writer, and restore reads by type (3.1, 3.7, v1.1 item 5; flipped by #2151 Step 7)', () => {
 		it('an asset opening whose parameters do not fit the asset type (the base asset pair) passes the storage reader once converted to plain: the old rule 3 and the parameter rule are both behind it', async () => {
 			const r = await lockRun(s, 'asset');
 			for (const i of [0, 1] as const) {
@@ -167,7 +168,7 @@ describe('Asset conversion of a converted channel 1 (#2151 Step 5c1, sections 3.
 
 		// The splice half flipped by #2151 Step 5c2a (section 3): a plain
 		// record opens a plain splice session.
-		it('a twice-converted channel: restore is still refused with the recorded text, and its plain record opens a plain splice session', async () => {
+		it('a twice-converted channel: its restore check reads by type (flipped by #2151 Step 7), and its plain record opens a plain splice session', async () => {
 			const r = await lockRun(s, 'plain');
 			await adoptBoth(r);
 			const { r2 } = await convertAgain(r, ' D4 second');
@@ -180,7 +181,7 @@ describe('Asset conversion of a converted channel 1 (#2151 Step 5c1, sections 3.
 				expect(
 					restoreRefusal(r2.p.stores[i], r2.p.id),
 					'side ' + i + "'s restore check"
-				).to.equal('throws: ' + LOCK_5C1_TEXTS.restore);
+				).to.equal('ok');
 				expect(
 					outcome(() =>
 						r2.p.stores[i].finalSpliceSession(r2.p.id, r2.p.roots[i])
