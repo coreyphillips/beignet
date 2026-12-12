@@ -12,8 +12,9 @@
  *   preimage on disk, the link kept; the next block's owed pass admits it;
  *   C fulfilled once, one history row, the outgoing end told once.
  * - S2: D fails while B's fail of C is refused once: the decision on the
- *   row, the link kept; the next block's owed pass fails C once with its
- *   own failure (origin 0, 4103); each end once.
+ *   row, the link kept; the next block's owed pass fails C once with D's
+ *   failure from origin 1 (#2187 Step 7, 7e: the reason is kept on the
+ *   link; before, B's own, origin 0, 4103); each end once.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -23,9 +24,12 @@ import { scratch } from './helpers/channel-type-pairs';
 import { preimageOf, withPaymentsSwitch } from './helpers/asset-payments-round';
 import { receivedOf } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
-import { cRowOf, refuseProfileB } from './helpers/asset-payments-forward';
 import {
-	TCF,
+	PAYEE_FAILURE,
+	cRowOf,
+	refuseProfileB
+} from './helpers/asset-payments-forward';
+import {
 	acrossWorld,
 	endsText,
 	hex8,
@@ -142,7 +146,7 @@ describe('Routed asset payments: forwards between two channels of the private sp
 		});
 	});
 
-	it("S2. D fails while B's fail of C is refused once: the decision on the row, the link kept; the next block's owed pass fails C once with its own failure (origin 0, 4103); each end once", async () => {
+	it("S2. D fails while B's fail of C is refused once: the decision on the row, the link kept; the next block's owed pass fails C once with D's failure from origin 1 (7e); each end once", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			const ch1 = w.p.channelId;
@@ -163,7 +167,9 @@ describe('Routed asset payments: forwards between two channels of the private sp
 			]);
 			expect(w.cFailed).to.deep.equal([]);
 			await w.block();
-			expect(w.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
+			expect(w.cFailed).to.deep.equal([
+				`${add.id} origin 1 code ${PAYEE_FAILURE}`
+			]);
 			expect(w.links()).to.deep.equal([]);
 			await w.block();
 			expect(w.cFailed.length).to.equal(1);
