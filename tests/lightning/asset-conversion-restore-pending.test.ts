@@ -135,9 +135,10 @@ describe('Restore by type: a pending and a released conversion (#2151 Step 7, fi
 										m.restoreFinalOpeningBroadcasts();
 									}
 									confirmFunding(lr.p, lr.cand, lr.height);
-									// After a reconnect while released, the adopted type's
-									// updates wait for the next reconnect, at a restart as
-									// at a restore (a gap of the base, not of the restore).
+									// The adoption drops a connection reestablished while released,
+									// so the next reestablish renews the nonces in the new type. A
+									// node's peer manager redials it; this pair does not, so the
+									// test reconnects.
 									lr.p.disconnect();
 									await lr.p.reconnect();
 									await settleLong(lr.p);
