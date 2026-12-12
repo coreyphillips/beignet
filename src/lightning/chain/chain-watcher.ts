@@ -27,7 +27,7 @@ import { createTaprootFundingScript } from '../script/funding-taproot';
 import { isTaprootChannel } from '../channel/types';
 import { decodeShortChannelId } from '../gossip/types';
 import type { IFinalOutputClaim } from './final-output-claims';
-import type { IFundingSpendScan } from './types';
+import type { IFundingSpendScan, SpendCheck } from './types';
 import { IRREVOCABLE_DEPTH } from './types';
 
 import { isDuplicateBroadcastRejection } from './broadcast-rejection';
@@ -297,6 +297,8 @@ interface IWatchedOutput {
 	rescanRequested: boolean;
 	activeScanInvalidated: boolean;
 	activeScanSequence?: number;
+	/** Settles when the scan running now, follow-ups included, has ended. */
+	scanSettled?: Promise<void>;
 }
 
 /**
@@ -449,6 +451,8 @@ export interface IChainWatcherChannelManager {
 		current: () => boolean
 	): (() => void) | undefined;
 	suspendAssetSpliceFunding?(id: string, txid: string): void;
+	/** Takes the watcher's spend check, or none (ChannelManager.setSpendCheck). */
+	setSpendCheck?(check: SpendCheck | undefined): void;
 	observeAssetSpliceFunding?(
 		id: string,
 		txid: string,
@@ -2150,6 +2154,8 @@ export class ChainWatcher extends EventEmitter {
 		this.channelManager.on('broadcast:void', this.onBroadcastVoid);
 		// Watch outputs (from chain monitor)
 		this.channelManager.on('watch:output', this.onWatchOutput);
+		// A raise reads the spends of what it bids for first.
+		this.channelManager.setSpendCheck?.(this.settleSpendScans);
 	}
 
 	private unwireChannelManagerEvents(): void {
@@ -2157,7 +2163,52 @@ export class ChainWatcher extends EventEmitter {
 		this.channelManager.off('broadcast:tx', this.onBroadcastTx);
 		this.channelManager.off('broadcast:void', this.onBroadcastVoid);
 		this.channelManager.off('watch:output', this.onWatchOutput);
+		this.channelManager.setSpendCheck?.(undefined);
 	}
+
+	/**
+	 * The spend check this watcher gives its channel manager: each watched
+	 * output's spend and each confirmed funding watch's spend read again
+	 * from the backend and reported, waiting out a scan already running
+	 * (which takes the call as a request for one more pass). A scan that
+	 * fails is reported as its other callers report it, and leaves the
+	 * caller to act as it would have: this never rejects.
+	 */
+	private settleSpendScans: SpendCheck = async ({
+		outputs,
+		channels
+	}): Promise<void> => {
+		const generation = this.lifecycleGeneration;
+		const reported = (scan: Promise<void>): Promise<void> =>
+			scan.catch((err: unknown): void => {
+				try {
+					this.emitError(err as Error);
+				} catch {
+					// A listener that throws: the scan's end is what counts here.
+				}
+			});
+		const scans: Array<Promise<void>> = [];
+		for (const { txid, outputIndex } of outputs) {
+			const key = `${txid}:${outputIndex}`;
+			const watched = this.watchedOutputs.get(key);
+			if (!watched) continue;
+			scans.push(
+				reported(
+					(async (): Promise<void> => {
+						await this.checkOutputSpend(key, generation);
+						if (watched.scanInFlight) await watched.scanSettled;
+					})()
+				)
+			);
+		}
+		for (const channelId of channels) {
+			const key = channelId.toString('hex');
+			const watched = this.watchedFundings.get(key);
+			if (!watched?.confirmed) continue;
+			scans.push(reported(this.checkFundingSpent(watched, generation, key)));
+		}
+		await Promise.allSettled(scans);
+	};
 
 	private handleNewBlock(height: number): void {
 		// A retained backend header callback can fire after teardown. Advancing
@@ -4363,6 +4414,10 @@ export class ChainWatcher extends EventEmitter {
 		}
 
 		watched.scanInFlight = true;
+		let scanEnded: () => void = (): void => undefined;
+		watched.scanSettled = new Promise<void>((resolve): void => {
+			scanEnded = resolve;
+		});
 		let retryAfterFailure = false;
 		try {
 			do {
@@ -4383,6 +4438,7 @@ export class ChainWatcher extends EventEmitter {
 		} finally {
 			watched.scanInFlight = false;
 			delete watched.activeScanSequence;
+			scanEnded();
 			if (retryAfterFailure) {
 				this.checkOutputSpend(key, generation).catch((err) => {
 					this.emitError(err);

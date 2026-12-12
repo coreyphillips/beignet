@@ -320,6 +320,17 @@ forgotten hold can never force an on-chain timeout. Typical uses: escrow-style
 flows, just-in-time inventory checks, atomic swaps (the reverse swap provider
 below mints them; the submarine provider pays a peer's ordinary invoice).
 
+A parked HTLC whose ordinary channel closes on the chain can no longer be
+failed back or fulfilled in the channel, so the sweeper leaves it and the hold
+ends with the chain. `cancelHoldInvoice` answers `HOLD_RESOLUTION_PENDING` and
+changes nothing: the payer takes the HTLC back at its expiry.
+`settleHoldInvoice` more than 18 blocks before the expiry hands the preimage to
+the claim on the chain and succeeds. An HTLC under the dust limit has no output
+to claim: its settle answers no, and the invoice ends CANCELLED once the
+commitment is 100 blocks deep. The invoice ends SETTLED once that claim is 100
+blocks deep, and CANCELLED once the payer's timeout is, or once the expiry has
+passed with the commitment 100 blocks deep and no preimage given.
+
 Hold progress fires events (`hold:accepted`, `hold:settled`, `hold:cancelled`),
 relayed over SSE and webhooks. `hold:accepted` fires for each new parked part,
 including partial MPP payments. Before funding a swap, compare

@@ -519,6 +519,16 @@ export enum MonitorState {
 /** Number of confirmations before an output is irrevocably resolved */
 export const IRREVOCABLE_DEPTH = 100;
 
+/**
+ * Reads the spends of outputs, and of channels' funding outputs, from a
+ * chain backend and reports them to the channel manager. Resolves once that
+ * is done, and never rejects (ChannelManager.setSpendCheck).
+ */
+export type SpendCheck = (check: {
+	outputs: ReadonlyArray<{ txid: string; outputIndex: number }>;
+	channels: ReadonlyArray<Buffer>;
+}) => Promise<void>;
+
 /** Minimum feerate per kw (BOLT 2 minimum) */
 export const MIN_FEERATE_PER_KW = 253;
 

@@ -1029,7 +1029,77 @@ export class ChainMonitor {
 			}
 		}
 
-		// Re-broadcast unconfirmed sweeps stuck in SPEND_BROADCAST
+		// Re-broadcast unconfirmed sweeps stuck in SPEND_BROADCAST, unless the
+		// manager asks for these itself once the spends they bid for are read
+		// (deferRaises).
+		if (!this._raisesDeferred) {
+			actions.push(...this.raiseStuckSpends(blockHeight));
+		}
+
+		// Retry claims that were declined as uneconomic. The loops above only ever
+		// rebuild a sweep that already reached SPEND_BROADCAST, so without this a
+		// claim skipped during a fee spike is never revisited even after the spike
+		// passes.
+		this._retryUnsweptRevokedSweeps(actions);
+		this._retryUnsweptPeerCommitmentClaims(actions);
+		this._retryUnsweptOurCommitmentSweeps(actions);
+		this._retryFixedOutputFees(actions);
+
+		// A retry can adopt a snapshot-reconstructed output after the scan above.
+		// Recompute from the current tracked set so a new in-flight claim cannot be
+		// followed by CHANNEL_FULLY_RESOLVED in the same block.
+		// Check if all outputs are irrevocably resolved
+		if (this._allTrackedOutputsResolved()) {
+			this._state = MonitorState.FULLY_RESOLVED;
+			if (this._channelState.channelId) {
+				actions.push({
+					type: ChainActionType.CHANNEL_FULLY_RESOLVED,
+					channelId: this._channelState.channelId
+				});
+			}
+		}
+
+		return actions;
+	}
+
+	/**
+	 * The outputs whose spend went out and has waited the blocks to a raise
+	 * at the current height: what raiseStuckSpends would raise or send
+	 * again. The manager has their spends read first
+	 * (ChannelManager.setSpendCheck), so that a spend in the block just
+	 * heard of is not bid again.
+	 */
+	stuckSpendsDue(): Array<{ txid: string; outputIndex: number }> {
+		if (!this._raisesAnything()) return [];
+		const blockHeight = this._currentBlockHeight;
+		return this._trackedOutputs
+			.filter(
+				(output): boolean =>
+					output.status === OutputStatus.SPEND_BROADCAST &&
+					output.broadcastHeight !== undefined &&
+					!this._awaitsFeeInput(output) &&
+					blockHeight - output.broadcastHeight >=
+						this._raiseInterval(output, blockHeight)
+			)
+			.map((output): { txid: string; outputIndex: number } => ({
+				txid: output.txid,
+				outputIndex: output.outputIndex
+			}));
+	}
+
+	/**
+	 * Raise, or send again, each spend that went out and has not confirmed
+	 * in the blocks to a raise, at the tip given. Part of every
+	 * handleNewBlock, unless the raises are deferred (deferRaises): the
+	 * manager then calls it once the spends are read, at the tip then,
+	 * since a spend found late may have set this monitor's height back to
+	 * its own block.
+	 */
+	raiseStuckSpends(tipHeight: number): ChainAction[] {
+		this._currentBlockHeight = tipHeight;
+		if (!this._raisesAnything()) return [];
+		const blockHeight = tipHeight;
+		const actions: ChainAction[] = [];
 		const handledSharedSweeps = new Set<string>();
 		for (const output of this._trackedOutputs) {
 			// A spend of an asset channel that still waits for its fee input
@@ -1178,30 +1248,17 @@ export class ChainMonitor {
 			}
 		}
 
-		// Retry claims that were declined as uneconomic. The loops above only ever
-		// rebuild a sweep that already reached SPEND_BROADCAST, so without this a
-		// claim skipped during a fee spike is never revisited even after the spike
-		// passes.
-		this._retryUnsweptRevokedSweeps(actions);
-		this._retryUnsweptPeerCommitmentClaims(actions);
-		this._retryUnsweptOurCommitmentSweeps(actions);
-		this._retryFixedOutputFees(actions);
-
-		// A retry can adopt a snapshot-reconstructed output after the scan above.
-		// Recompute from the current tracked set so a new in-flight claim cannot be
-		// followed by CHANNEL_FULLY_RESOLVED in the same block.
-		// Check if all outputs are irrevocably resolved
-		if (this._allTrackedOutputsResolved()) {
-			this._state = MonitorState.FULLY_RESOLVED;
-			if (this._channelState.channelId) {
-				actions.push({
-					type: ChainActionType.CHANNEL_FULLY_RESOLVED,
-					channelId: this._channelState.channelId
-				});
-			}
-		}
-
 		return actions;
+	}
+
+	/** handleNewBlock's own early cases: nothing is raised in them. */
+	private _raisesAnything(): boolean {
+		return (
+			this._state !== MonitorState.WATCHING &&
+			this._state !== MonitorState.FULLY_RESOLVED &&
+			this._commitmentBroadcast?.commitmentType !==
+				CommitmentType.COOPERATIVE_CLOSE
+		);
 	}
 
 	/**
@@ -1304,9 +1361,7 @@ export class ChainMonitor {
 		if (this._channelState.auxiliaryState) {
 			output.resolutionTxHex = spendingTx.toHex();
 			selectAuxiliarySweep(output, spendingTx.getId());
-		} else if (this._carriesForwardLeg(output)) {
-			// Issue #2098, step 5: whose spend it was says how a forward's leg
-			// on this ordinary channel ended (forwardLegChainEndings).
+		} else if (this._keepsSpendTx(output)) {
 			output.resolutionTxHex = spendingTx.toHex();
 		}
 		output.confirmationHeight = blockHeight;
@@ -1536,7 +1591,7 @@ export class ChainMonitor {
 				spentTrackedOutput.resolutionTxHex = spendingTx.toHex();
 				selectAuxiliarySweep(spentTrackedOutput, spendingTx.getId());
 				delete spentTrackedOutput.auxiliaryFeeWait;
-			} else if (this._carriesForwardLeg(spentTrackedOutput)) {
+			} else if (this._keepsSpendTx(spentTrackedOutput)) {
 				spentTrackedOutput.resolutionTxHex = spendingTx.toHex();
 			}
 			spentTrackedOutput.confirmationHeight = blockHeight;
@@ -2262,6 +2317,18 @@ export class ChainMonitor {
 				output.maturityHeight - FIXED_OUTPUT_FEE_TIMING.noDeadlineAskBlocks
 		);
 	}
+
+	/**
+	 * With true, handleNewBlock (and every call that runs it) raises
+	 * nothing: the manager asks for the raises (raiseStuckSpends) once it
+	 * has had the spends of the outputs due read (stuckSpendsDue). With
+	 * false, as before. Held in memory only.
+	 */
+	deferRaises(on: boolean): void {
+		this._raisesDeferred = on;
+	}
+
+	private _raisesDeferred = false;
 
 	/**
 	 * Keep fee coins for the spends with a deadline (step 6 of #2098): a
@@ -3063,27 +3130,36 @@ export class ChainMonitor {
 	}
 
 	/**
-	 * Asset channels: how each HTLC without units this node received ended
-	 * on the chain, once that is there for good, for a caller that keeps a
-	 * record of its own for such an HTLC (a hold parked for it). Read apart
-	 * from auxiliaryHtlcEndings, which serves the HTLCs with units and what
-	 * the host is told of them: the host is told of no HTLC without units,
-	 * and none of these is a claim lost.
+	 * How each HTLC without units this node received ended on the chain,
+	 * once that is there for good, for a caller that keeps a record of its
+	 * own for such an HTLC (a hold parked for it). Read apart from
+	 * auxiliaryHtlcEndings, which serves the HTLCs with units of an asset
+	 * channel and what the host is told of them: the host is told of no
+	 * HTLC without units, and none of these is a claim lost.
 	 *
 	 * An HTLC with an output on the commitment that confirmed, this node's
 	 * or the peer's, has ended once the spend of that output is there for
 	 * good: fulfilled when the spend shows the preimage of its hash (or,
-	 * for a spend that is not held, when it is one of this node's own),
-	 * failed otherwise. One this node will not claim (it decided to fail it, or
-	 * decided nothing) has failed once its expiry has passed and the
-	 * commitment is there for good. One on no output of that commitment
-	 * (under the dust limit, or not in it) has ended once the commitment is
-	 * there for good: fulfilled when its preimage had been given in the
-	 * channel, failed otherwise, whatever was decided for it, since nothing
-	 * on the chain pays it. A revoked commitment of the peer that is there
-	 * for good ends every such HTLC the channel holds by that same rule.
+	 * on an asset channel, for a spend that is not held, when it is one of
+	 * this node's own), failed otherwise. One this node will not claim has
+	 * failed once its expiry has passed and the commitment is there for
+	 * good: on an asset channel, one it decided to fail, or decided nothing
+	 * for; on a channel without units, one whose preimage its monitor does
+	 * not hold, since that preimage is what a claim there is made by. One on
+	 * no output of that commitment (under the dust limit, or not in it) has
+	 * ended once the commitment is there for good: fulfilled when its
+	 * preimage had been given in the channel, failed otherwise, whatever was
+	 * decided for it, since nothing on the chain pays it. A revoked
+	 * commitment of the peer that is there for good ends every such HTLC the
+	 * channel holds by that same rule.
+	 *
+	 * `tipHeight` is the chain's tip, read with this monitor's own height:
+	 * a monitor that is done no longer moves with the blocks (one of a
+	 * channel without units is done once its own outputs are, or at once
+	 * when it holds only the peer's), and an HTLC with no output ends by the
+	 * commitment's depth all the same.
 	 */
-	receivedPlainHtlcEndings(): Array<{
+	receivedPlainHtlcEndings(tipHeight = 0): Array<{
 		htlcId: bigint;
 		outcome: 'fulfilled' | 'failed';
 	}> {
@@ -3091,16 +3167,19 @@ export class ChainMonitor {
 		const type = broadcast?.commitmentType;
 		if (
 			!broadcast ||
-			!this._channelState.auxiliaryState ||
 			(type !== CommitmentType.OUR_COMMITMENT &&
 				type !== CommitmentType.THEIR_CURRENT_COMMITMENT &&
 				type !== CommitmentType.THEIR_REVOKED_COMMITMENT)
 		) {
 			return [];
 		}
+		// A channel without units: an HTLC it received is claimed on the
+		// chain by the preimage its monitor holds, and by nothing else.
+		const plain = !this._channelState.auxiliaryState;
+		const height = Math.max(this._currentBlockHeight, tipHeight);
 		const irrevocable =
 			broadcast.blockHeight > 0 &&
-			this._currentBlockHeight - broadcast.blockHeight >= IRREVOCABLE_DEPTH;
+			height - broadcast.blockHeight >= IRREVOCABLE_DEPTH;
 		const endings: ReturnType<ChainMonitor['receivedPlainHtlcEndings']> = [];
 		const onOutputs = new Set<bigint>();
 		if (type !== CommitmentType.THEIR_REVOKED_COMMITMENT) {
@@ -3119,22 +3198,36 @@ export class ChainMonitor {
 					output.status !== OutputStatus.IRREVOCABLY_RESOLVED ||
 					output.resolutionTxid === undefined
 				) {
+					const willClaim = plain
+						? output.paymentHash !== undefined &&
+						  this._knownPreimages.has(output.paymentHash.toString('hex'))
+						: auxiliaryHtlcDecisionOf(this._channelState, output.htlcId)
+								?.outcome === 'settle';
 					if (
 						irrevocable &&
 						output.cltvExpiry !== undefined &&
 						output.cltvExpiry > 0 &&
-						this._currentBlockHeight >= output.cltvExpiry &&
-						auxiliaryHtlcDecisionOf(this._channelState, output.htlcId)
-							?.outcome !== 'settle'
+						height >= output.cltvExpiry &&
+						!willClaim
 					) {
 						endings.push({ htlcId: output.htlcId, outcome: 'failed' });
 					}
 					continue;
 				}
 				const shown = this._spendShowsPreimage(output);
-				const fulfilled =
-					shown ??
-					output.auxiliarySweepAttempts?.[output.resolutionTxid] !== undefined;
+				// A channel without units keeps the spend from this build on
+				// (_keepsSpendTx); a row of an earlier build has at most the
+				// witness's proof (receivedHtlcSpend), and with neither the
+				// ending is not known.
+				const fulfilled = plain
+					? shown ??
+					  (output.receivedHtlcSpend?.txid === output.resolutionTxid
+							? output.receivedHtlcSpend.preimage !== undefined
+							: undefined)
+					: shown ??
+					  output.auxiliarySweepAttempts?.[output.resolutionTxid] !==
+							undefined;
+				if (fulfilled === undefined) continue;
 				endings.push({
 					htlcId: output.htlcId,
 					outcome: fulfilled ? 'fulfilled' : 'failed'
@@ -3264,6 +3357,21 @@ export class ChainMonitor {
 		return (
 			output === undefined ||
 			output.status === OutputStatus.IRREVOCABLY_RESOLVED
+		);
+	}
+
+	/**
+	 * Whether the spend of an output of an ordinary channel is kept with
+	 * it: whose spend it was says how a forward's leg ended
+	 * (forwardLegChainEndings, issue #2098 step 5), and whether the spend of
+	 * an HTLC this node received showed its preimage says how a hold parked
+	 * for it ended (receivedPlainHtlcEndings).
+	 */
+	private _keepsSpendTx(output: ITrackedOutput): boolean {
+		return (
+			this._carriesForwardLeg(output) ||
+			(output.outputType === OutputType.RECEIVED_HTLC &&
+				!output.isSecondLevelHtlc)
 		);
 	}
 
