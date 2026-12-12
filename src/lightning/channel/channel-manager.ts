@@ -5453,17 +5453,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// The check could not start: act as before it.
 		}
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const waited = new Promise<void>((resolve) => {
+		const waited = new Promise<void>((resolve): void => {
 			timer = setTimeout(resolve, SPEND_CHECK_WAIT_MS);
 			timer.unref?.();
 		});
-		void Promise.race([read.catch(() => undefined), waited])
+		void Promise.race([read.catch((): undefined => undefined), waited])
 			.then((): void => {
 				clearTimeout(timer);
 				if (this._spendCheck !== check) return;
 				act();
 			})
-			.catch((err: unknown) => {
+			.catch((err: unknown): void => {
 				this.reportSpendCheckFailure(channelId, err);
 			})
 			.finally((): void => {
@@ -14463,7 +14463,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return monitor
 			.getTrackedOutputs()
 			.some(
-				(output) =>
+				(output): boolean =>
 					output.txid === broadcast.txid &&
 					output.outputType === OutputType.RECEIVED_HTLC &&
 					!output.isSecondLevelHtlc &&

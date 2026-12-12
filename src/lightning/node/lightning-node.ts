@@ -27375,7 +27375,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// nothing can be failed back, and the chain ends each part
 			// (endAssetHoldsEndedOnChain).
 			if (
-				held.every((h) => this.channelManager.plainChannelOnChain(h.channelId))
+				held.every((h): boolean =>
+					this.channelManager.plainChannelOnChain(h.channelId)
+				)
 			) {
 				continue;
 			}

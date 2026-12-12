@@ -2055,7 +2055,7 @@ export class ChainWatcher extends EventEmitter {
 	}): Promise<void> => {
 		const generation = this.lifecycleGeneration;
 		const reported = (scan: Promise<void>): Promise<void> =>
-			scan.catch((err: unknown) => {
+			scan.catch((err: unknown): void => {
 				try {
 					this.emitError(err as Error);
 				} catch {
@@ -3863,8 +3863,8 @@ export class ChainWatcher extends EventEmitter {
 		}
 
 		watched.scanInFlight = true;
-		let scanEnded: () => void = () => undefined;
-		watched.scanSettled = new Promise<void>((resolve) => {
+		let scanEnded: () => void = (): void => undefined;
+		watched.scanSettled = new Promise<void>((resolve): void => {
 			scanEnded = resolve;
 		});
 		let retryAfterFailure = false;

@@ -1074,14 +1074,14 @@ export class ChainMonitor {
 		const blockHeight = this._currentBlockHeight;
 		return this._trackedOutputs
 			.filter(
-				(output) =>
+				(output): boolean =>
 					output.status === OutputStatus.SPEND_BROADCAST &&
 					output.broadcastHeight !== undefined &&
 					!this._awaitsFeeInput(output) &&
 					blockHeight - output.broadcastHeight >=
 						this._raiseInterval(output, blockHeight)
 			)
-			.map((output) => ({
+			.map((output): { txid: string; outputIndex: number } => ({
 				txid: output.txid,
 				outputIndex: output.outputIndex
 			}));

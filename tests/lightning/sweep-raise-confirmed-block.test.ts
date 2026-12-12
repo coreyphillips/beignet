@@ -214,7 +214,7 @@ async function world(
 			backend: backends[name],
 			channelManager: source,
 			destinationScript: dest(name === 'alice' ? 0x42 : 0x43),
-			getSweepFeeRatePerVbyte: () => 10
+			getSweepFeeRatePerVbyte: (): number => 10
 		});
 		watcher.on('error', (e: Error) =>
 			errors.push(`${name} watcher: ${e.message}`)
