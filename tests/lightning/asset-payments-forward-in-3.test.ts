@@ -9,8 +9,9 @@
  *   preimage on disk, the link kept; the next block admits it; C fulfilled
  *   once, one history row, the outgoing end told once.
  * - S4 (v1.1 MUST-1): B's profile fail refused once: the decision on the
- *   row, the link kept; the next block fails it once; the outgoing end told
- *   once.
+ *   row, the link kept; the next block fails it once, with D's failure from
+ *   origin 1 (#2187 Step 7, 7e: the reason is kept on the link; before, B's
+ *   4103); the outgoing end told once.
  * - S5 (v1.1 MUST-1): a link on G at G's next id at a block (Step 1's
  *   drop): never-offered told once, never failed; 4103 at C.
  * - T1 (v1.1 NIT-4): the owed pass stubbed, G failed while B's fail is
@@ -109,7 +110,7 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 		});
 	});
 
-	it("S4. B's profile fail refused once: the decision on the row, the link kept; the next block's owed pass fails it once; the outgoing end told once", async () => {
+	it("S4. B's profile fail refused once: the decision on the row, the link kept; the next block's owed pass fails it once with D's failure (7e); the outgoing end told once", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			const add = w.cAdd({ scid: w.outLane.alias, preimage: preimageOf(72) });
@@ -129,7 +130,9 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 			expect(w.cFailed).to.deep.equal([]);
 			await w.block();
 			await w.settle();
-			expect(w.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
+			expect(w.cFailed).to.deep.equal([
+				`${add.id} origin 1 code ${PAYEE_FAILURE}`
+			]);
 			expect(w.links()).to.deep.equal([]);
 			await w.block();
 			await w.block();

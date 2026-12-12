@@ -1566,8 +1566,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			inHtlcId: bigint;
 			/**
 			 * The downstream failure bytes held back while the outgoing leg's
-			 * removal round is still provisional (issue #623), replayed by
-			 * settleForwardsOwedUpstream once the leg is terminally failed.
+			 * removal round is still provisional (issue #623), or kept when
+			 * the leg was failed for good on arrival but the inbound refused
+			 * the fail (handleHtlcFailed names the refusals). Replayed by
+			 * settleForwardsOwedUpstream, and drainForwardsAwaitingRemoval,
+			 * once the leg is terminally failed and the inbound takes it.
 			 * Memory-only, and deliberately so: it hangs off the linkage row so
 			 * it cannot outlive it, and a restart falls back to the synthesized
 			 * temporary_channel_failure that pass already uses for a downstream
@@ -39889,9 +39892,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			// The fail side of the same debt (issue 297): the outgoing leg
 			// failed durably, but the fail owed upstream never became durable
-			// (killed process, the inbound peer was disconnected when the
-			// downstream fail arrived, or the fail was held back until the
-			// downstream removal round finished, issue #623).
+			// (killed process, the inbound refused the fail when the downstream
+			// fail arrived, for one of the reasons handleHtlcFailed lists, or
+			// the fail was held back until the downstream removal round
+			// finished, issue #623). Only the first loses the downstream's
+			// bytes.
 			// The on-chain arm of the predicate is exactly what
 			// handleOnChainOutputResolved acted on; a fail refused there
 			// (inbound quiescing) retries here.
@@ -39902,9 +39907,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				forward.inHtlcId
 			}`;
 			// The downstream's own bytes when they are still held (a deferred
-			// fail, so the payer learns the real reason and its culpable hop);
-			// otherwise they died with the process, and a synthesized
-			// temporary_channel_failure refunds the payer identically.
+			// fail, or one the inbound refused on arrival, so the payer learns
+			// the real reason and its culpable hop); otherwise they died with
+			// the process, and a synthesized temporary_channel_failure refunds
+			// the payer identically.
 			const held = forward.failReason;
 			const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
 			const reason =
@@ -39963,6 +39969,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * fulfill it owes us. A held reason is this session's own evidence that
 	 * THIS leg failed, so the arm is sound for it, and it is memory-only, so a
 	 * restart's replay window has nothing here to act on at all.
+	 *
+	 * A reason handleHtlcFailed kept because the inbound refused a fail that
+	 * read failed for good on arrival is the same evidence, and the predicate
+	 * is judged again here before it is used. For such a reason this is only
+	 * an earlier chance: its relay waits on the inbound, which the owed pass
+	 * watches.
 	 */
 	private drainForwardsAwaitingRemoval(outChannelId: Buffer): void {
 		const prefix = `${outChannelId.toString('hex')}:offered-`;
@@ -40742,14 +40754,31 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				});
 				return;
 			}
-			this.failForwardUpstream(
-				outKey,
-				forward,
-				channelId,
-				htlcId,
-				upstreamReason,
-				preWrapped
-			);
+			// A leg failed for good on arrival whose inbound refuses the fail
+			// for now keeps the downstream's bytes on the linkage, as the
+			// deferred branch above does. The refusals: an ordinary inbound
+			// whose peer is disconnected, whose channel is reestablishing or
+			// quiescing, or whose asset provider refuses the removal; a plain
+			// final inbound whose channel does not take the fail yet; a profile
+			// inbound whose read or outbox refuses it. The owed pass relays the
+			// bytes once the inbound takes the fail
+			// (drainForwardsAwaitingRemoval too, should the outgoing channel
+			// complete a round first), so the payer reads the downstream's own
+			// failure, not a synthesized temporary_channel_failure. Memory
+			// only, as there.
+			if (
+				!this.failForwardUpstream(
+					outKey,
+					forward,
+					channelId,
+					htlcId,
+					upstreamReason,
+					preWrapped
+				)
+			) {
+				forward.failReason = upstreamReason;
+				forward.failPreWrapped = preWrapped;
+			}
 			return;
 		}
 
