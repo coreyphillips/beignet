@@ -128,6 +128,7 @@ member BeignetErrorCode.CONNECT_FAILED = "CONNECT_FAILED"
 member BeignetErrorCode.CONNECT_TIMEOUT = "CONNECT_TIMEOUT"
 member BeignetErrorCode.CONVERSION_BUMP_REFUSED = "CONVERSION_BUMP_REFUSED"
 member BeignetErrorCode.CONVERSION_CANCEL_REFUSED = "CONVERSION_CANCEL_REFUSED"
+member BeignetErrorCode.CONVERSION_START_REFUSED = "CONVERSION_START_REFUSED"
 member BeignetErrorCode.CROSS_SITE_REQUEST_REFUSED = "CROSS_SITE_REQUEST_REFUSED"
 member BeignetErrorCode.DESCRIPTOR_EXPORT_FAILED = "DESCRIPTOR_EXPORT_FAILED"
 member BeignetErrorCode.DUPLICATE_PAYMENT = "DUPLICATE_PAYMENT"
@@ -463,6 +464,7 @@ method BeignetNode.spliceIn(channelId: ChannelIdHex, amountSats: number, feerate
 method BeignetNode.spliceOut(channelId: ChannelIdHex, amountSats: number, feeratePerkw: number, destinationAddress?: string): SpliceResult
 method BeignetNode.spliceQuote(channelId: ChannelIdHex, direction: 'in' | 'out', feeratePerkw: number, destinationAddress?: string): ReturnType<beignet/lightning#node.LightningNode['spliceQuote']>
 method BeignetNode.startAssetSplice(channelId: ChannelIdHex, fundingFeeratePerkw: number, minimumDepth: number): Promise<{ started: true; }>
+method BeignetNode.startConversion(channelId: ChannelIdHex, reference: string): Promise<beignet/lightning#channel.IConversionStartResult>
 method BeignetNode.storageFiles(): string[]
 method BeignetNode.submitOnchainSweep(requestId: string): Promise<OnchainSweepInfo>
 method BeignetNode.syncGossip(pubkey?: string): string[]
