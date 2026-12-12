@@ -6,8 +6,9 @@
  *
  * - I4: the host throws, answers undefined, a promise, incomingValueMsat 0
  *   or a value short of the amount and the fee: each refusal's text, the
- *   row keeping ask and in, the decision written before the outbox fail,
- *   the host told never-offered only after terms, 4103 from origin 0.
+ *   row keeping ask and in at the outbox fail, the decision written before
+ *   it, the host told never-offered only after terms, 4103 from origin 0;
+ *   at the fail's round (#2187 Step 7, 7c) incoming failed, the row gone.
  * - I5: the gate sees the profile's incoming leg; its refusal fails C,
  *   the host told.
  * - S1: D fails G: the decision, then the outbox fail; C reads D's code;
@@ -33,6 +34,7 @@ import {
 	PAYEE_FAILURE,
 	cRowOf,
 	feeOf,
+	onOutboxChange,
 	orderOf,
 	profileForwardWorld,
 	type IProfileForwardWorld
@@ -99,10 +101,18 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 	const s = scratch('asset-payments-forward-in-2-');
 	afterEach(() => s.release());
 
-	it('I4. the host throws, answers undefined, a promise, incomingValueMsat 0, a value short of the fee: each text; the row keeps ask and in; the decision before the outbox fail; the host told never-offered only after terms; 4103 from origin 0', async () => {
+	it("I4. the host throws, answers undefined, a promise, incomingValueMsat 0, a value short of the fee: each text; the row keeps ask and in at the outbox fail; the decision before it; the host told never-offered only after terms; 4103 from origin 0; at the fail's round (7c) incoming failed and the row gone", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			const order = orderOf(w);
+			// #2187 Step 7, 7c (v1.1 NIT-3): each row as B's outbox takes its
+			// fail, before the fail's round and its close pass.
+			const atFail = new Map<bigint, Record<string, unknown> | undefined>();
+			const lift = onOutboxChange(w, (c): void => {
+				if (!c.startsWith('fail ')) return;
+				const id = BigInt(c.slice('fail '.length));
+				atFail.set(id, cRowOf(w, id));
+			});
 			const cases: [string, () => unknown, boolean][] = [
 				[
 					'the host refused the forward: host down',
@@ -140,7 +150,7 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 				await w.settle();
 				expect(reasonsSince(w, n0), text).to.deep.equal([text]);
 				expect(w.cFailed[i], text).to.equal(`${add.id} origin 0 code ${TCF}`);
-				const row = cRowOf(w, add.id) as Record<string, unknown> | undefined;
+				const row = atFail.get(add.id);
 				expect(row?.ask, text).to.not.equal(undefined);
 				const inLeg = row?.in as Record<string, unknown> | undefined;
 				expect(inLeg?.wireAmountMsat, text).to.equal('1000000');
@@ -159,7 +169,17 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 				).to.deep.equal(
 					after ? [`outgoing never-offered ${hex8(w.outLane.id)}`] : []
 				);
+				// A forward the host took ends its inbound failed at the fail's
+				// round; one refused before the terms tells no incoming end.
+				expect(
+					endsText(w, told).filter((e) => e.startsWith('incoming')),
+					text
+				).to.deep.equal(
+					after ? [`incoming failed ${hex8(w.p.channelId)}`] : []
+				);
+				expect(cRowOf(w, add.id), text).to.equal(undefined);
 			}
+			lift();
 			expect(w.asks.length).to.equal(cases.length);
 			expect(w.outLane.adds).to.deep.equal([]);
 			expect(w.links()).to.deep.equal([]);

@@ -128,7 +128,7 @@ describe("Routed asset payments: an outgoing leg's end only for the forward's ow
 		});
 	});
 
-	it("H2 (5b2's S3 flow). B holds the hash's preimage, committed, when D fails: forward_fail_deferred; the next block tells outgoing failed (ch2) once, before C's fulfil is admitted, and fulfils C once, never failed; incoming fulfilled (ch1) once at the following block; no history row", async () => {
+	it("H2 (5b2's S3 flow). B holds the hash's preimage, committed, when D fails: forward_fail_deferred; the next block tells outgoing failed (ch2) once, before C's fulfil is admitted, and fulfils C once, never failed; incoming fulfilled (ch1) once at C's fulfil round (7c); no history row", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			const ch1 = w.p.channelId;
@@ -162,7 +162,12 @@ describe("Routed asset payments: an outgoing leg's end only for the forward's ow
 			expect(w.cFulfilled).to.deep.equal([]);
 			expect(w.cFailed).to.deep.equal([]);
 			await w.block();
-			expect(endsText(w)).to.deep.equal([`outgoing failed ${hex8(ch2)}`]);
+			// The incoming end at C's fulfil round, in that block's settle
+			// (#2187 Step 7, 7c, section 3).
+			expect(endsText(w)).to.deep.equal([
+				`outgoing failed ${hex8(ch2)}`,
+				`incoming fulfilled ${hex8(ch1)}`
+			]);
 			const told = order.indexOf('told outgoing failed');
 			const admitted = order.indexOf(`outbox fulfill ${add.id}`);
 			expect(told, JSON.stringify(order)).to.be.at.least(0);

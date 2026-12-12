@@ -42,6 +42,7 @@ import { withAssetOpens } from './helpers/auxiliary-nodes';
 import {
 	QUOTE,
 	cRowOf,
+	onOutboxChange,
 	profileForwardWorld,
 	type IProfileForwardWorld
 } from './helpers/asset-payments-forward';
@@ -300,7 +301,7 @@ describe("Routed asset payments: an outgoing leg's end only for the forward's ow
 		});
 	});
 
-	it("H7. B holds the hash's preimage when G fails: deferred; the next block tells outgoing failed (G) once and fulfils C once, no history row; incoming fulfilled once. Again with G's history read throwing at the settle: no outgoing end, in.outEnded absent, one P9, no history row, C fulfilled once", async () => {
+	it("H7. B holds the hash's preimage when G fails: deferred; the next block tells outgoing failed (G) once and fulfils C once, no history row; incoming fulfilled once, at C's fulfil round (7c). Again with G's history read throwing at the settle: no outgoing end, in.outEnded absent, one P9, no history row, C fulfilled once", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			const G = hex8(w.outLane.id);
@@ -318,7 +319,12 @@ describe("Routed asset payments: an outgoing leg's end only for the forward's ow
 			expect(endsText(w)).to.deep.equal([]);
 			expect(w.cFailed).to.deep.equal([]);
 			await w.block();
-			expect(endsText(w)).to.deep.equal([`outgoing failed ${G}`]);
+			// The incoming end at C's fulfil round, in that block's settle
+			// (#2187 Step 7, 7c, section 3).
+			expect(endsText(w)).to.deep.equal([
+				`outgoing failed ${G}`,
+				`incoming fulfilled ${ch}`
+			]);
 			expect(w.cFulfilled).to.deep.equal([`${add.id} ${hex8(preimage)}`]);
 			expect(w.history()).to.deep.equal([]);
 			await w.block();
@@ -337,15 +343,25 @@ describe("Routed asset payments: an outgoing leg's end only for the forward's ow
 			await w.settle();
 			expect(w.outLane.offered.has(out2)).to.equal(true);
 			holdPreimage(w, add2.hash, again);
+			// #2187 Step 7, 7c (v1.1 NIT-3): the row as B's outbox takes C's
+			// fulfil, after the settle's read and before the round's pass.
+			let atFulfil: Record<string, unknown> | undefined;
+			const lift = onOutboxChange(w, (c): void => {
+				if (c === `fulfill ${add2.id}`) atFulfil = cRowOf(w, add2.id);
+			});
 			w.outLane.fail(out2);
 			await w.settle();
 			expect(count(w, 'forward_fail_deferred') - deferred).to.equal(2);
 			w.outLane.ledgerThrows = true;
 			const p9 = count(w, P9);
 			await w.block();
-			expect(endsText(w, e0)).to.deep.equal([]);
-			expect(cRowOf(w, add2.id)).to.not.equal(undefined);
-			expect(outEndedIn(w, add2.id)).to.equal(undefined);
+			lift();
+			// No outgoing end; incoming fulfilled at C's fulfil round (7c).
+			expect(endsText(w, e0)).to.deep.equal([`incoming fulfilled ${ch}`]);
+			expect(atFulfil).to.not.equal(undefined);
+			expect(
+				(atFulfil as { in?: { outEnded?: unknown } }).in?.outEnded
+			).to.equal(undefined);
 			expect(count(w, P9) - p9).to.equal(1);
 			expect(w.cFulfilled).to.deep.equal([
 				`${add.id} ${hex8(preimage)}`,

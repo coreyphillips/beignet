@@ -63,7 +63,11 @@ type Private = {
 };
 const priv = (w: IProfileNodeWorld): Private => w.node as unknown as Private;
 
-/** A node world whose host is counted and values a part at its onion's amount. */
+/**
+ * A node world whose host is counted and values a part at its onion's
+ * amount. Without `verifyAtBuild` its restore pass is held (#2187 Step 7,
+ * 7c), so its first dispatch waits for a block.
+ */
 async function countedWorld(
 	s: Parameters<typeof profileNodeWorld>[0],
 	verifyAtBuild: boolean
@@ -72,6 +76,7 @@ async function countedWorld(
 	const w = await profileNodeWorld(s, {
 		generation: 5,
 		verifyAtBuild,
+		restoreHeld: !verifyAtBuild,
 		auxiliary: {
 			receiveInParts: true,
 			valueIncomingHtlc: (c: Record<string, unknown>): bigint => {
@@ -118,7 +123,7 @@ describe('Routed asset payments: more pins of the Step 4b mutation check (#2187 
 					peerAdd(w, { hash: inv.paymentHash, secret: inv.paymentSecret }).ok
 				).to.equal(true);
 			await w.settle();
-			// Built at start without its funding verified first: the adds wait.
+			// Built with its restore pass held: the adds wait.
 			expect(asked.length).to.equal(0);
 			priv(w).profileAwaitingRestore.clear();
 			expect(

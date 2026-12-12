@@ -98,9 +98,12 @@ describe('Routed asset payments: pins of the Step 4b mutation check (#2187 Step 
 
 	it("P2. assetPaymentsReceivedHtlc reads 'fulfill' after a fulfil's admission, and 'fail' after a fail and a malformed fail", async () => {
 		await withPaymentsSwitch(async () => {
-			// No verifyAtBuild: the first dispatch after the build waits for a
-			// block, so the adds stay undecided.
-			const w = await profileNodeWorld(s, { generation: 5 });
+			// The restore pass held (#2187 Step 7, 7c): the first dispatch
+			// after the build waits for a block, so the adds stay undecided.
+			const w = await profileNodeWorld(s, {
+				generation: 5,
+				restoreHeld: true
+			});
 			for (const n of [70, 71, 72])
 				expect(
 					peerAdd(w, { hash: hashOf(n), secret: Buffer.alloc(32, 9) }).ok

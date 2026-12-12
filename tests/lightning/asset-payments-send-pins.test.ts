@@ -255,7 +255,12 @@ describe('Routed asset payments: mutation pins of the view, the info and the sen
 
 	it("kills CM07: a peer HTLC at a part's id and hash is not the part, which a restart ends as never sent", async () => {
 		await withPaymentsSwitch(async () => {
-			const wn = await profileNodeWorld(s, { generation: 5 });
+			// The restore pass held (#2187 Step 7, 7c): the peer HTLC stays
+			// unresolved for the restart's never-sent read.
+			const wn = await profileNodeWorld(s, {
+				generation: 5,
+				restoreHeld: true
+			});
 			recordByHand(wn, 1, 0n);
 			const peerId = nextIdOf(wn.store(wn.P), wn.p.id);
 			expect(

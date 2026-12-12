@@ -40,7 +40,7 @@ describe('Routed asset payments: forwards between two channels of the private sp
 	const s = scratch('asset-payments-forward-across-ends-');
 	afterEach(() => s.release());
 
-	it("E2 (5b1's NOTE-1). the first row write with the out's fulfilled end throws once (P9): C fulfilled once, its round done before the next block, whose close pass ends both legs in one pass; the host hears each end once", async () => {
+	it("E2 (5b1's NOTE-1). the first row write with the out's fulfilled end throws once (P9): C fulfilled once, and its round's close pass (7c) ends both legs in one pass; the host hears each end once", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			const ch1 = w.p.channelId;
@@ -57,6 +57,7 @@ describe('Routed asset payments: forwards between two channels of the private sp
 			>;
 			const save = store.saveMetadata.bind(w.B.store);
 			let thrown = 0;
+			let endsAtThrow = -1;
 			store.saveMetadata = (
 				key: unknown,
 				value: unknown,
@@ -69,6 +70,7 @@ describe('Routed asset payments: forwards between two channels of the private sp
 						?.ended === 'fulfilled'
 				) {
 					thrown++;
+					endsAtThrow = w.ends.length;
 					throw new Error('store busy');
 				}
 				return save(key, value, ...a);
@@ -79,11 +81,12 @@ describe('Routed asset payments: forwards between two channels of the private sp
 			expect(thrown).to.equal(1);
 			expect(logsOf(w, P9).length).to.be.greaterThan(p9);
 			expect(w.cFulfilled).to.deep.equal([`${add.id} ${hex8(preimage)}`]);
-			expect(w.ends).to.deep.equal([]);
-			// C's round is done: B no longer lists C's HTLC.
+			// Nothing was told at the throw; C's round is done (B no longer
+			// lists C's HTLC), and its close pass ended both legs in one pass
+			// at the round's end, with no block (#2187 Step 7, 7c, section 3).
+			expect(endsAtThrow).to.equal(0);
 			expect(receivedOf(w.B.manager, ch1, add.id)).to.equal(undefined);
-			expect(cRowOf(w, add.id)?.out?.ended).to.equal(undefined);
-			await w.block();
+			expect(cRowOf(w, add.id)).to.equal(undefined);
 			expect(endsText(w).sort()).to.deep.equal([
 				`incoming fulfilled ${hex8(ch1)}`,
 				`outgoing fulfilled ${hex8(ch2)}`

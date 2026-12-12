@@ -175,6 +175,14 @@ export interface IProfileNodeWorldOptions {
 	 * reestablish finds the channel taking fulfils.
 	 */
 	verifyAtBuild?: boolean;
+	/**
+	 * #2187 Step 7, 7c (v1.1 SHOULD-2, as built), opt-in: each build of the
+	 * node has its `channel:restore-ready` pass taken away before any
+	 * reconnect, so a restored channel of the profile stays in
+	 * `profileAwaitingRestore`, its adds undecided, until a block. Its live
+	 * funding is verified as without it, so its rounds still complete.
+	 */
+	restoreHeld?: boolean;
 }
 export interface IProfileNodeWorld {
 	p: IConversionPair;
@@ -211,6 +219,31 @@ export interface IProfileNodeWorld {
 	reconnect(): Promise<void>;
 	store(i: 0 | 1): SqliteStorage;
 	close(): void;
+}
+
+/** The manager's funding observations, as the chain watcher and the builds make them. */
+const FUNDING_OBSERVATIONS = [
+	'observeAssetOpeningAnchor',
+	'observeFinalFunding',
+	'handleFundingConfirmed'
+] as const;
+/**
+ * #2187 Step 7, 7c: replace a manager's funding observations with
+ * recorders, so its live funding is not verified; the returned call puts
+ * them back and makes the recorded calls in order.
+ */
+function holdFunding(m: ChannelManager): () => void {
+	const own = m as unknown as Record<string, unknown>;
+	const calls: [string, unknown[]][] = [];
+	for (const k of FUNDING_OBSERVATIONS)
+		own[k] = (...a: unknown[]): void => {
+			calls.push([k, a]);
+		};
+	return (): void => {
+		for (const k of FUNDING_OBSERVATIONS) delete own[k];
+		for (const [k, a] of calls.splice(0))
+			(own[k] as (...x: unknown[]) => unknown).apply(m, a);
+	};
 }
 
 /**
@@ -269,6 +302,7 @@ export async function profileNodeWorld(
 			auxiliary
 		});
 		const m = n.node.getChannelManager() as ChannelManager;
+		if (options.restoreHeld) m.removeAllListeners('channel:restore-ready');
 		(m as unknown as { peerManager: unknown }).peerManager = {
 			sendToPeer: (_peer: string, type: number, payload: Buffer): void =>
 				p.link.push(N, type, payload),
@@ -661,6 +695,13 @@ export interface IComeBackOptions {
 	 * so it sees the start pass before any block work (opt-in).
 	 */
 	onBuilt?: (node: LightningNode) => void;
+	/**
+	 * #2187 Step 7, 7c, opt-in (profileNodePair only): the build's funding
+	 * observations, and the chain's, are held from the moment the node's
+	 * construction returns, so its first reestablish runs before its live
+	 * funding is verified (the regtest's order); `fund` makes them.
+	 */
+	fundingLate?: boolean;
 }
 export interface IProfileNodePair {
 	p: IConversionPair;
@@ -697,6 +738,12 @@ export interface IProfileNodePair {
 	restart(i: 0 | 1, o?: IComeBackOptions): Promise<void>;
 	/** Side `i` stops with no teardown and comes back over its store. */
 	crash(i: 0 | 1, o?: IComeBackOptions): Promise<void>;
+	/**
+	 * #2187 Step 7, 7c: side `i`'s funding observations are made: those its
+	 * `fundingLate` build held, in order, else the build's three again;
+	 * then the pair settles.
+	 */
+	fund(i: 0 | 1): Promise<void>;
 	cut(): void;
 	reconnect(): Promise<void>;
 	close(): void;
@@ -757,11 +804,32 @@ export async function profileNodePair(
 		);
 		expect(internals(n.node).currentBlockHeight).to.equal(height);
 	};
+	// #2187 Step 7, 7c: each side's held funding observations, if any.
+	const held: [(() => void) | undefined, (() => void) | undefined] = [
+		undefined,
+		undefined
+	];
+	const observeFunding = (m: ChannelManager): void => {
+		m.observeAssetOpeningAnchor(p.id, true, undefined, PAIR_HEIGHT - 10);
+		m.observeFinalFunding(p.id, p.fundingTxid, PAIR_HEIGHT - 10, false);
+		m.handleFundingConfirmed(p.channelId, p.fundingTxid);
+	};
+	const comeBack = (
+		i: 0 | 1,
+		o: IComeBackOptions
+	): ((node: LightningNode) => void) | undefined =>
+		o.fundingLate
+			? (node: LightningNode): void => {
+					held[i] = holdFunding(node.getChannelManager() as ChannelManager);
+					o.onBuilt?.(node);
+			  }
+			: o.onBuilt;
 	const build = (
 		i: 0 | 1,
 		block: boolean,
 		onBuilt?: (node: LightningNode) => void
 	): void => {
+		held[i] = undefined;
 		const auxiliary = {
 			receiveInParts: true,
 			valueIncomingHtlc: (c: Record<string, unknown>): unknown => {
@@ -781,7 +849,7 @@ export async function profileNodePair(
 			subscribeToHeaders(cb: (height: number) => void): Promise<void>;
 		};
 		const subscribe = proto.subscribeToHeaders;
-		const held: (() => void)[] = [];
+		const headers: (() => void)[] = [];
 		let holding = !!onBuilt;
 		if (onBuilt)
 			proto.subscribeToHeaders = function (
@@ -789,7 +857,7 @@ export async function profileNodePair(
 				cb: (height: number) => void
 			): Promise<void> {
 				return subscribe.call(this, (tip: number): void => {
-					if (holding) held.push((): void => cb(tip));
+					if (holding) headers.push((): void => cb(tip));
 					else cb(tip);
 				});
 			};
@@ -809,7 +877,7 @@ export async function profileNodePair(
 		}
 		onBuilt?.(n.node);
 		holding = false;
-		for (const header of held.splice(0)) header();
+		for (const header of headers.splice(0)) header();
 		const m = n.node.getChannelManager() as ChannelManager;
 		(m as unknown as { peerManager: unknown }).peerManager = {
 			sendToPeer: (_peer: string, type: number, payload: Buffer): void =>
@@ -839,10 +907,8 @@ export async function profileNodePair(
 		}
 		// The funding verified before any reconnect, as the chain watcher
 		// reports it at start, so the first reestablish finds the channel
-		// taking fulfils (section 7).
-		m.observeAssetOpeningAnchor(p.id, true, undefined, PAIR_HEIGHT - 10);
-		m.observeFinalFunding(p.id, p.fundingTxid, PAIR_HEIGHT - 10, false);
-		m.handleFundingConfirmed(p.channelId, p.fundingTxid);
+		// taking fulfils (section 7). With `fundingLate` these are held.
+		observeFunding(m);
 		options.onBuild?.(i, n.node, m);
 	};
 	for (const i of [0, 1] as const) {
@@ -910,17 +976,24 @@ export async function profileNodePair(
 		async restart(i: 0 | 1, o: IComeBackOptions = {}): Promise<void> {
 			p.disconnect();
 			teardown(i, false);
-			build(i, o.block !== false, o.onBuilt);
+			build(i, o.block !== false, comeBack(i, o));
 			if (o.connect === false) return;
 			await p.reconnect();
 			await settleLong(p);
 		},
 		async crash(i: 0 | 1, o: IComeBackOptions = {}): Promise<void> {
 			teardown(i, true);
-			build(i, o.block !== false, o.onBuilt);
+			build(i, o.block !== false, comeBack(i, o));
 			p.managers[1 - i].handlePeerDisconnected(p.nodeIds[i]);
 			if (o.connect === false) return;
 			await p.reconnect();
+			await settleLong(p);
+		},
+		async fund(i: 0 | 1): Promise<void> {
+			const release = held[i];
+			held[i] = undefined;
+			if (release) release();
+			else observeFunding(built[i]!.m);
 			await settleLong(p);
 		},
 		cut(): void {

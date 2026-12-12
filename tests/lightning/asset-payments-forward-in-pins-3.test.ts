@@ -153,6 +153,13 @@ describe('Routed asset payments: forwards in over the private splice profile, pi
 			const a = w.cAdd({ scid: w.outLane.alias, preimage });
 			await w.settle();
 			const spy = resolutionWritesThrow(w);
+			// A stop between the round's secured write and its deferred pass
+			// (#2187 Step 7, 7c, v1.1 MUST-3): the round completes, and only
+			// the round's own close pass is kept from running here; the
+			// crash's build registers its own.
+			w.B.manager.removeAllListeners(
+				'channel:asset-round-irrevocable' as never
+			);
 			w.outLane.fulfil(0n, preimage);
 			await w.settle();
 			spy.lift();

@@ -91,7 +91,7 @@ describe('Routed asset payments: forwards between two channels of the private sp
 		});
 	});
 
-	it('D1 (section 5). the add over ch2 answers ok once without admitting: at the next block the drop commits, never-offered told once, and C reads origin 0 code 4103 at that block; the link gone; the row retires after the incoming end', async () => {
+	it("D1 (section 5). the add over ch2 answers ok once without admitting: at the next block the drop commits, never-offered told once, and C reads origin 0 code 4103 at that block; the link gone; the incoming end told at the fail's round (7c) and the row retired", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			const ch1 = w.p.channelId;
@@ -123,10 +123,14 @@ describe('Routed asset payments: forwards between two channels of the private sp
 					.slice(dropped)
 					.map((d) => [d.outKey, d.reason])
 			).to.deep.equal([[`${w.second.id}:offered-${k}`, NEVER_OFFERED]]);
+			// The incoming end at the fail's round, in that block's settle
+			// (#2187 Step 7, 7c, section 3).
 			expect(endsText(w)).to.deep.equal([
-				`outgoing never-offered ${hex8(ch2)}`
+				`outgoing never-offered ${hex8(ch2)}`,
+				`incoming failed ${hex8(ch1)}`
 			]);
 			expect(w.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
+			expect(w.rows()).to.deep.equal([]);
 			await w.block();
 			expect(endsText(w).sort()).to.deep.equal([
 				`incoming failed ${hex8(ch1)}`,
