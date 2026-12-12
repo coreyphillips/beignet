@@ -13,7 +13,8 @@
  * - L10 (5, 6): a round in progress at a crash completes at the funding
  *   (v1.1 MUST-1).
  * - L11: fundingVerified runs one replacement step for a replacing
- *   channel, and none for another (v1.1 MUST-1).
+ *   channel, none for another, and none once the connection it was queued
+ *   under is gone (v1.1 MUST-1).
  *
  * Texts are literals. Mutants are listed in the worker's mutants log.
  */
@@ -342,7 +343,7 @@ describe('Routed asset payments: a restarted channel of the private splice profi
 			});
 		});
 
-	it("L11. fundingVerified for a replacing channel runs one replacement step in the channel's queue with its params, and none for a channel not replacing", async () => {
+	it("L11. fundingVerified for a replacing channel runs one replacement step in the channel's queue with its params; none for a channel not replacing, nor once the connection it was queued under is gone", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileNodePair(s, { generation: 5 });
 			const t = transportOf(w.sender.manager);
@@ -361,6 +362,21 @@ describe('Routed asset payments: a restarted channel of the private splice profi
 				expect(calls[0][1]).to.deep.equal(t.channel(w.p.id));
 				t.replacing.delete(w.p.id);
 				t.fundingVerified!(w.p.id);
+				await w.settle();
+				expect(calls.length).to.equal(1);
+				// Queued behind a step that waits, then the link drops: the
+				// step reads the connection again and replaces nothing.
+				t.replacing.add(w.p.id);
+				let open: () => void = (): void => undefined;
+				const gate = new Promise<void>((r): void => {
+					open = r;
+				});
+				void (
+					own.run as (id: string, a: () => Promise<void>) => Promise<void>
+				).call(t, w.p.id, (): Promise<void> => gate);
+				t.fundingVerified!(w.p.id);
+				w.cut();
+				open();
 				await w.settle();
 				expect(calls.length).to.equal(1);
 			} finally {

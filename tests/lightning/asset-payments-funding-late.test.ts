@@ -14,9 +14,11 @@
  * - L4 (guard of C's limit, green at base): F delivered again before the
  *   funding is refused (P5), 4103; after the funding a new add goes.
  * - L6: the funding verified while away: one emission at the next
- *   reestablish, and the outbox add goes.
+ *   reestablish (the manager's other triggers held), and the outbox add
+ *   goes.
  * - G1 (guard, green at base; control L2): funding before the reconnect:
- *   one emission at the reconnect, none at a later funding report or block.
+ *   one emission at the reconnect (the other triggers held), none at a
+ *   later funding report or block.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log.
  */
@@ -40,6 +42,7 @@ import {
 	awaitingOf,
 	forwardState,
 	hex8,
+	holdOtherTriggers,
 	outboxAtCrash,
 	readyCounter
 } from './helpers/asset-payments-funding-late';
@@ -238,7 +241,7 @@ describe('Routed asset payments: a restarted channel of the private splice profi
 		});
 	});
 
-	it('L6. the funding verified while the peer is away: no emission then; one channel:restore-ready at the next reestablish, and the outbox add goes', async () => {
+	it("L6. the funding verified while the peer is away: no emission then; one channel:restore-ready at the next reestablish, the manager's other triggers held, and the outbox add goes", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5 });
 			const { ready, onBuilt } = readyCounter();
@@ -248,8 +251,11 @@ describe('Routed asset payments: a restarted channel of the private splice profi
 			await w.settle();
 			await w.pair.fund(w.B.side);
 			const away = { ready: ready.length, ...forwardState(w, hash) };
+			// The reestablish alone can emit.
+			const lift = holdOtherTriggers(w.B.manager);
 			await w.reconnect();
 			await w.settle();
+			lift();
 			expect({
 				atReconnect,
 				away,
@@ -278,14 +284,17 @@ describe('Routed asset payments: a restarted channel of the private splice profi
 		});
 	});
 
-	it('G1 (guard, control L2). the funding verified before the reconnect: one channel:restore-ready at the reconnect, none at a later funding report or block', async () => {
+	it("G1 (guard, control L2). the funding verified before the reconnect: one channel:restore-ready at the reconnect (the manager's other triggers held), none at a later funding report or block", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileNodePair(s, { generation: 5 });
 			const R = w.receiver.side;
 			const { ready, onBuilt } = readyCounter();
 			await w.restart(R, { connect: false, onBuilt });
 			expect(ready.length, 'at start').to.equal(0);
+			// The reestablish alone can emit.
+			const lift = holdOtherTriggers(w.receiver.manager);
 			await w.reconnect();
+			lift();
 			expect(ready.length, 'at the reconnect').to.equal(1);
 			expect(awaitingOf(w.receiver.node)).to.deep.equal([]);
 			await w.fund(R);

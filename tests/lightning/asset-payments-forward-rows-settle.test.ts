@@ -17,6 +17,8 @@
  * - D6 (v1.1 NIT-2): the round's deferred pass throws outside its rows:
  *   contained and reported (P9 with the ledger's prefix), no uncaught
  *   exception; the next block retires the row.
+ * - D7: a node destroyed before the round's deferred pass runs: the pass
+ *   does nothing; the next block retires the row.
  * - D4 (guard, green at base): a stand-in row on the lane F whose out leg
  *   reads never offered is not read by the profile round's pass; the next
  *   block ends it.
@@ -99,7 +101,7 @@ async function forwardOffered(
 	return { id: add.id, out, preimage };
 }
 
-describe("Routed asset payments: a profile inbound's row closes at its round's end (#2187 Step 7, 7c, section 3 with v1.1, D1 to D6 and G2)", function () {
+describe("Routed asset payments: a profile inbound's row closes at its round's end (#2187 Step 7, 7c, section 3 with v1.1, D1 to D7 and G2)", function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-forward-rows-settle-');
@@ -247,6 +249,40 @@ describe("Routed asset payments: a profile inbound's row closes at its round's e
 			).to.deep.equal(['asset_forward rows down']);
 			expect(w.cFulfilled.length).to.equal(1);
 			expect(cRowOf(w, id), 'kept by the throw').to.not.equal(undefined);
+			await w.block();
+			expect(endsText(w, 'incoming')).to.deep.equal([
+				`incoming fulfilled ${hex8(w.p.channelId)}`
+			]);
+			expect(w.rows()).to.deep.equal([]);
+			w.close();
+		});
+	});
+
+	it("D7. a node destroyed before the round's deferred pass runs: the pass does nothing, no end is told and the row is kept; the next block retires it", async () => {
+		await withPaymentsSwitch(async () => {
+			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
+			const { id, out, preimage } = await forwardOffered(w, 98);
+			const node = w.B.node as unknown as { _destroyed: boolean };
+			// After the node's own listener has deferred its pass: destroyed
+			// until that pass has run (setImmediate keeps their order).
+			let armed = 0;
+			const listener = (): void => {
+				if (armed++ > 0) return;
+				node._destroyed = true;
+				setImmediate((): void => {
+					node._destroyed = false;
+				});
+			};
+			w.B.manager.on(EVENT as never, listener as never);
+			w.outLane.fulfil(out, preimage);
+			await w.settle();
+			await w.settle();
+			w.B.manager.removeListener(EVENT as never, listener as never);
+			expect(armed).to.be.greaterThan(0);
+			expect(node._destroyed).to.equal(false);
+			expect(w.cFulfilled.length).to.equal(1);
+			expect(endsText(w, 'incoming')).to.deep.equal([]);
+			expect(cRowOf(w, id), 'kept').to.not.equal(undefined);
 			await w.block();
 			expect(endsText(w, 'incoming')).to.deep.equal([
 				`incoming fulfilled ${hex8(w.p.channelId)}`

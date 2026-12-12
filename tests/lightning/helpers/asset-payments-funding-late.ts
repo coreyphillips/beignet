@@ -42,6 +42,26 @@ export const waitingOf = (m: ChannelManager, id: string): boolean | string => {
 /** The first 8 hex digits. */
 export const hex8 = (b: Buffer): string => b.toString('hex').slice(0, 8);
 
+/**
+ * The manager's other verification triggers held (#2187 Step 7, 7c, 1.4):
+ * the chain's funding reports and the coordinator's lock retry answer
+ * nothing, so only a reestablish can emit. Returns the call that puts them
+ * back.
+ */
+export function holdOtherTriggers(m: ChannelManager): () => void {
+	const own = m as unknown as Record<string, unknown>;
+	const names = [
+		'observeAssetOpeningAnchor',
+		'observeFinalFunding',
+		'handleFundingConfirmed'
+	];
+	for (const k of names) own[k] = (): void => undefined;
+	own.retryAssetSpliceLocks = (): Promise<void> => Promise.resolve();
+	return (): void => {
+		for (const k of [...names, 'retryAssetSpliceLocks']) delete own[k];
+	};
+}
+
 /** Count each build's channel:restore-ready, from the moment it is built. */
 export function readyCounter(): {
 	ready: string[];
