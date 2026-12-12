@@ -722,6 +722,32 @@ export class AssetSpliceUpdateTransport {
 		for (const [i, wire] of wires.entries())
 			this.emit(s, 'commit/' + i, M.COMMITMENT_SIGNED, wire);
 	}
+	/**
+	 * A restored channel of the profile has its live funding verified
+	 * (#2187 Step 7, 7c, 1.5 with v1.1 MUST-1): what waited for that funding
+	 * goes now, not at the next block: a round waiting for it, a dropped
+	 * intent's replacement, and the outbox's pump. Never throws.
+	 */
+	fundingVerified(id: string): void {
+		try {
+			this.fundingObserved(
+				id,
+				(): boolean => this.currentHeight(id) !== undefined
+			);
+			// The replacement step is block()'s own for one channel.
+			const p = this.replacing.has(id) ? this.channel(id) : undefined;
+			if (p) {
+				const current = this.connectionCurrent(id, p.peer);
+				void this.run(id, async (): Promise<void> => {
+					if (current() && this.replacing.has(id))
+						await this.replace(id, p, current);
+				}).catch((e): void => this.failed(id, e));
+			}
+			if (this.outboxed.has(id)) this.queuePump(id);
+		} catch (error) {
+			this.failed(id, error);
+		}
+	}
 	/** A current chain observation can wake an admitted round without another peer frame. */
 	fundingObserved(id: string, current: () => boolean): void {
 		const s = this.sessions.get(id);

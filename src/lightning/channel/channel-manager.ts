@@ -1262,10 +1262,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly finalDepthByChannel = new Map<string, Set<string>>();
 	/**
 	 * The channels of the private splice profile whose deliveries the start
-	 * pass ran, until their first reestablish emits `channel:restore-ready`
-	 * (#2187 Step 4b, section 1).
+	 * pass ran, until their first reestablish, which emits
+	 * `channel:restore-ready` then or once the live funding is verified
+	 * (#2187 Step 4b, section 1; Step 7, 7c).
 	 */
 	private readonly assetPaymentsRestored = new Set<string>();
+	/**
+	 * #2187 Step 7, 7c (1.1 with v1.1 MUST-2): a channel of the profile
+	 * restored at this start, from its first reestablish until its one
+	 * `channel:restore-ready`, at once when its live funding is verified
+	 * then. Memory only: a closed channel keeps its entry, read once a block.
+	 */
+	private readonly assetPaymentsAwaitingFunding = new Set<string>();
 	/**
 	 * #2187 Step 6d (1.2): the next height at which the drained stop started
 	 * each channel's fee round, so a height takes one.
@@ -1509,15 +1517,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.assetUpdates?.resume(peer, id, peerCurrent);
 					// A channel of the private splice profile restored at start
 					// has finished its first reestablish, as a restored Channel
-					// reports it (#2187 Step 4b, section 1 with v1.1 MUST-2).
+					// reports it (#2187 Step 4b, section 1 with v1.1 MUST-2),
+					// once its live funding is verified too (#2187 Step 7, 7c,
+					// 1.2). The resume queued the pump itself.
 					if (this.assetPaymentsRestored.delete(id))
-						this.emitContained('channel:restore-ready', Buffer.from(id, 'hex'));
+						this.assetPaymentsAwaitingFunding.add(id);
+					this.assetPaymentsFundingVerified(id, false);
 				},
 				(id) => !!this.assetConversion?.held(id),
 				(id): string | undefined => this.conversionRefusal(id),
 				// #2187 Step 1, section 1: the node enters the alias and sends its policy.
 				(_peer, id): void =>
-					this.emitContained('channel:final-usable', Buffer.from(id, 'hex'))
+					this.emitContained('channel:final-usable', Buffer.from(id, 'hex')),
+				// #2187 Step 7, 7c (1.4 (a)): the opening's depth.
+				(id): void => this.assetPaymentsFundingVerified(id, true)
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -7351,6 +7364,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// An unacknowledged or kept update layout goes again, and a dropped
 		// intent's replacement is tried again (#2187 Step 3a, 4.8).
 		this.assetUpdates?.block();
+		// A restored channel whose funding no other trigger reported
+		// (#2187 Step 7, 7c, 1.4 (c)).
+		for (const id of [...this.assetPaymentsAwaitingFunding])
+			this.assetPaymentsFundingVerified(id, true);
 		this._applyChannelIndexTipFloor(blockHeight);
 		// Update block height on all channels for CLTV validation
 		for (const channel of this.channels.values()) {
@@ -12501,6 +12518,33 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			Math.max(546, terms.localDustLimitSatoshis, terms.remoteDustLimitSatoshis)
 		);
 	}
+	/**
+	 * #2187 Step 7, 7c (1.3): a channel of the profile restored at this
+	 * start, reestablished, connected and with its live funding verified
+	 * emits its one `channel:restore-ready`; with `pump`, what waited in the
+	 * transport for that funding goes first (1.5). The entry goes only after
+	 * the reads that can throw. Never throws.
+	 */
+	private assetPaymentsFundingVerified(id: string, pump: boolean): void {
+		if (!this.assetPaymentsAwaitingFunding.has(id)) return;
+		try {
+			if (
+				!this.finalTransport?.connected(id) ||
+				this.assetUpdateHeight(id) === undefined
+			)
+				return;
+		} catch (err) {
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				err instanceof Error ? err.message : String(err)
+			);
+			return;
+		}
+		this.assetPaymentsAwaitingFunding.delete(id);
+		if (pump) this.assetUpdates?.fundingVerified(id);
+		this.emitContained('channel:restore-ready', Buffer.from(id, 'hex'));
+	}
 	private assetUpdateHeight(id: string): number | undefined {
 		const height = this._currentBlockHeight;
 		if (height < 1 || this.finalObservedClose.has(id)) return;
@@ -12609,6 +12653,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 	async retryAssetSpliceLocks(channelId: string): Promise<void> {
 		await this.assetSpliceConfirmation?.retry(channelId);
+		// An adopted splice's availability (#2187 Step 7, 7c, 1.4 (d)).
+		this.assetPaymentsFundingVerified(channelId, true);
 	}
 	restoreAssetSpliceWatches(channelId?: string): void {
 		this.assetSpliceConfirmation?.restore(channelId);
@@ -12755,9 +12801,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		peer: string,
 		payload: Buffer
 	): Promise<boolean> {
-		return (
-			(await this.assetSpliceConfirmation?.receive(peer, payload)) ?? false
-		);
+		const received =
+			(await this.assetSpliceConfirmation?.receive(peer, payload)) ?? false;
+		// An adopted splice's availability (#2187 Step 7, 7c, 1.4 (d)).
+		for (const id of [...this.assetPaymentsAwaitingFunding])
+			this.assetPaymentsFundingVerified(id, true);
+		return received;
 	}
 	private watchFinalSplice(
 		id: string,
@@ -13331,6 +13380,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					: this.finalTransport?.hasDepth(id) === true;
 			this.assetUpdates?.fundingObserved(id, current);
 			this.assetSplice?.fundingObserved(id, txid, current);
+			// The chain's report (#2187 Step 7, 7c, 1.4 (b)).
+			this.assetPaymentsFundingVerified(id, true);
 		}
 		const storage = this.config.finalOpening?.storage;
 		if (

@@ -136,7 +136,9 @@ export class FinalOpeningTransport {
 		/** Why a conversion refuses every local update, or nothing (#2151 Steps 4a and 5b). */
 		refusal?: (id: string) => string | undefined,
 		/** The channel's updates are ready again (#2187 Step 1, section 1). */
-		private readonly usable?: (peer: string, id: string) => void
+		private readonly usable?: (peer: string, id: string) => void,
+		/** The opening's depth is set (#2187 Step 7, 7c, 1.4 (a)). */
+		private readonly verified?: (id: string) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
@@ -560,6 +562,14 @@ export class FinalOpeningTransport {
 			this.confirmed.add(id);
 			this.sendReady(id);
 			this.resumeUpdates(id);
+			// Contained: in the import's tail a throw would read as a failed
+			// import, unset the depth and refuse the channel (#2187 Step 7,
+			// 7c, 1.4 (a)).
+			try {
+				this.verified?.(id);
+			} catch {
+				// The manager's call never throws; nothing more to do here.
+			}
 		} else {
 			this.confirmed.delete(id);
 			const connection = this.connections.get(id);

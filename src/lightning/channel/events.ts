@@ -32,7 +32,7 @@ export interface ChannelManagerEvents {
 	'channel:ready': (channelId: Buffer) => void;
 	/** A zero-conf channel is usable before its funding confirms. */
 	'channel:zero-conf-ready': (channelId: Buffer) => void;
-	/** A channel RESTORED FROM PERSISTENCE in this process completed reestablishment. Fires at most once per channel, never for a channel that stayed live. With the asset splice payments switch on, it also fires once per start for an asset channel of the private splice profile, which has no Channel, at its first reestablish (#2187 Step 4b). */
+	/** A channel RESTORED FROM PERSISTENCE in this process completed reestablishment. Fires at most once per channel, never for a channel that stayed live. With the asset splice payments switch on, it also fires once per start for an asset channel of the private splice profile, which has no Channel, at its first reestablish with its live funding verified, or once that funding is verified after it (#2187 Step 4b; Step 7, 7c). */
 	'channel:restore-ready': (channelId: Buffer) => void;
 	/** A channel completed reestablishment back to NORMAL. Fires on EVERY reconnect, so listeners must gate on durable facts. */
 	'channel:reestablished': (channelId: Buffer) => void;
