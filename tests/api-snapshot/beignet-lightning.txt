@@ -1233,6 +1233,7 @@ property chain.ITrackedOutput.outputIndex: number
 property chain.ITrackedOutput.outputType: chain.OutputType
 property chain.ITrackedOutput.paymentHash?: Buffer
 property chain.ITrackedOutput.receivedHtlcSpend?: { txid: string; preimage?: string; }
+property chain.ITrackedOutput.receivedHtlcSpendShown?: { txid: string; preimage: boolean; }
 property chain.ITrackedOutput.resolutionTxHex?: string
 property chain.ITrackedOutput.resolutionTxid?: string
 property chain.ITrackedOutput.secondLevelTxHex?: string

@@ -902,6 +902,70 @@ describe('A raise waits for the spends of its block to be read', function () {
 		}
 	});
 
+	it('P8: an output with no watch that cannot be read is raised at the first header after a start, as before', async () => {
+		const w = await world('static_remotekey', 'p8');
+		try {
+			await forceClose(w);
+			let toLocal: ITrackedOutput | undefined;
+			w.stashIf = (tx): boolean =>
+				!!toLocal && spends(tx, toLocal) && w.stash.length === 0;
+			await mineUntil(w, () => {
+				toLocal ??= tracked(w, OutputType.TO_LOCAL);
+				return toLocal?.status === OutputStatus.SPEND_BROADCAST;
+			});
+			const out = tracked(w, OutputType.TO_LOCAL)!;
+			const at = out.broadcastHeight!;
+			// Away while the sweep stays out of every block.
+			w.aliceWatcher.stop();
+			await mine(w, 6);
+			// Back, with a server that cannot give the commitment now.
+			const getTransaction = w.backend.getTransaction.bind(w.backend);
+			w.backend.getTransaction = async (txid: string): Promise<Buffer> => {
+				if (txid === out.txid) throw new Error('not available now');
+				return getTransaction(txid);
+			};
+			await w.aliceWatcher.start();
+			await settle();
+			expect(bidsOf(w, out), 'bids').to.have.length(2);
+			expect(tracked(w, OutputType.TO_LOCAL)!.broadcastHeight).to.equal(at + 6);
+			expect(w.errors).to.deep.equal([]);
+		} finally {
+			w.stop();
+		}
+	});
+
+	it('R9: a sweep that confirmed while the watcher was stopped is not bid again at the first header after the start', async () => {
+		const w = await world('static_remotekey', 'r9');
+		try {
+			await forceClose(w);
+			const out = await sentOut(w, OutputType.TO_LOCAL);
+			const at = out.broadcastHeight!;
+			// Away: the sweep confirms in the next block, unheard.
+			w.aliceWatcher.stop();
+			await mine(w, 6);
+			expect(w.chain.height - at).to.equal(6);
+			// Back: the first header comes inside start(); the node arms its
+			// output watches again after it (restoreChainWatches), with a
+			// server read first.
+			await w.aliceWatcher.start();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			for (const o of monitorOf(w.alice, w.id).getTrackedOutputs()) {
+				if (o.status === OutputStatus.IRREVOCABLY_RESOLVED) continue;
+				const seeded = o.status === OutputStatus.SPEND_CONFIRMED;
+				await w.aliceWatcher.watchOutputByTxid(
+					o.txid,
+					o.outputIndex,
+					seeded ? o.resolutionTxid : undefined,
+					seeded ? o.confirmationHeight : undefined
+				);
+			}
+			await settle();
+			await expectOneBid(w, OutputType.TO_LOCAL, out);
+		} finally {
+			w.stop();
+		}
+	});
+
 	it('the node prepares no fee coins while an asset channel raise waits for its read', async () => {
 		const seed = seedFor(4402);
 		const manager = new ChannelManager(configOf(seed, false));

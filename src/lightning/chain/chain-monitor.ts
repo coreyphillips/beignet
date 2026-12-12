@@ -1361,8 +1361,8 @@ export class ChainMonitor {
 		if (this._channelState.auxiliaryState) {
 			output.resolutionTxHex = spendingTx.toHex();
 			selectAuxiliarySweep(output, spendingTx.getId());
-		} else if (this._keepsSpendTx(output)) {
-			output.resolutionTxHex = spendingTx.toHex();
+		} else {
+			this._keepSpend(output, spendingTx);
 		}
 		output.confirmationHeight = blockHeight;
 		// A spend we had not recorded is live evidence as much as a re-report of
@@ -1591,8 +1591,8 @@ export class ChainMonitor {
 				spentTrackedOutput.resolutionTxHex = spendingTx.toHex();
 				selectAuxiliarySweep(spentTrackedOutput, spendingTx.getId());
 				delete spentTrackedOutput.auxiliaryFeeWait;
-			} else if (this._keepsSpendTx(spentTrackedOutput)) {
-				spentTrackedOutput.resolutionTxHex = spendingTx.toHex();
+			} else {
+				this._keepSpend(spentTrackedOutput, spendingTx);
 			}
 			spentTrackedOutput.confirmationHeight = blockHeight;
 			delete spentTrackedOutput.spendReverifyPending;
@@ -3027,24 +3027,36 @@ export class ChainMonitor {
 	 * by.
 	 */
 	private _spendShowsPreimage(output: ITrackedOutput): boolean | undefined {
-		const paymentHash = output.paymentHash;
-		if (!output.resolutionTxHex || !paymentHash) return undefined;
+		if (!output.resolutionTxHex) return undefined;
 		try {
 			const spend = bitcoin.Transaction.fromHex(output.resolutionTxHex);
 			if (spend.getId() !== output.resolutionTxid) return undefined;
-			const input = spend.ins.find(
-				(candidate) =>
-					candidate.index === output.outputIndex &&
-					Buffer.from(candidate.hash).reverse().toString('hex') === output.txid
-			);
-			if (!input) return undefined;
-			return input.witness.some(
-				(element) =>
-					element.length === 32 && sha256(element).equals(paymentHash)
-			);
+			return this._inputShowsPreimage(output, spend);
 		} catch {
 			return undefined;
 		}
+	}
+
+	/**
+	 * Whether the input of `spend` that takes the output shows the preimage
+	 * of the output's payment hash. Undefined with no such input or hash.
+	 */
+	private _inputShowsPreimage(
+		output: ITrackedOutput,
+		spend: bitcoin.Transaction
+	): boolean | undefined {
+		const paymentHash = output.paymentHash;
+		if (!paymentHash) return undefined;
+		const input = spend.ins.find(
+			(candidate): boolean =>
+				candidate.index === output.outputIndex &&
+				Buffer.from(candidate.hash).reverse().toString('hex') === output.txid
+		);
+		if (!input) return undefined;
+		return input.witness.some(
+			(element): boolean =>
+				element.length === 32 && sha256(element).equals(paymentHash)
+		);
 	}
 
 	/**
@@ -3215,12 +3227,16 @@ export class ChainMonitor {
 					continue;
 				}
 				const shown = this._spendShowsPreimage(output);
-				// A channel without units keeps the spend from this build on
-				// (_keepsSpendTx); a row of an earlier build has at most the
-				// witness's proof (receivedHtlcSpend), and with neither the
-				// ending is not known.
+				// A channel without units keeps what its own input showed from
+				// this build on (_keepSpend); a row of an earlier build has at
+				// most the witness's proof (receivedHtlcSpend), and with neither
+				// the ending is not known.
+				const kept = output.receivedHtlcSpendShown;
 				const fulfilled = plain
 					? shown ??
+					  (kept?.txid === output.resolutionTxid
+							? kept.preimage
+							: undefined) ??
 					  (output.receivedHtlcSpend?.txid === output.resolutionTxid
 							? output.receivedHtlcSpend.preimage !== undefined
 							: undefined)
@@ -3361,18 +3377,36 @@ export class ChainMonitor {
 	}
 
 	/**
-	 * Whether the spend of an output of an ordinary channel is kept with
-	 * it: whose spend it was says how a forward's leg ended
-	 * (forwardLegChainEndings, issue #2098 step 5), and whether the spend of
-	 * an HTLC this node received showed its preimage says how a hold parked
-	 * for it ended (receivedPlainHtlcEndings).
+	 * What an output of an ordinary channel keeps of the spend that took
+	 * it. A forward's leg keeps the transaction: whose spend it was says how
+	 * the leg ended (forwardLegChainEndings, issue #2098 step 5). An HTLC
+	 * this node received keeps only whether its own input showed the
+	 * preimage, which says how a hold parked for it ended
+	 * (receivedPlainHtlcEndings), so that a batch of spends does not leave a
+	 * copy of itself on each output it takes. That reading is made on this
+	 * node's commitment or the peer's current one only: on a revoked
+	 * commitment of the peer every such HTLC ends by the commitment's depth.
 	 */
-	private _keepsSpendTx(output: ITrackedOutput): boolean {
-		return (
-			this._carriesForwardLeg(output) ||
-			(output.outputType === OutputType.RECEIVED_HTLC &&
-				!output.isSecondLevelHtlc)
-		);
+	private _keepSpend(
+		output: ITrackedOutput,
+		spendingTx: bitcoin.Transaction
+	): void {
+		if (this._carriesForwardLeg(output)) {
+			output.resolutionTxHex = spendingTx.toHex();
+			return;
+		}
+		const type = this._commitmentBroadcast?.commitmentType;
+		if (
+			output.outputType !== OutputType.RECEIVED_HTLC ||
+			output.isSecondLevelHtlc ||
+			(type !== CommitmentType.OUR_COMMITMENT &&
+				type !== CommitmentType.THEIR_CURRENT_COMMITMENT)
+		) {
+			return;
+		}
+		const preimage = this._inputShowsPreimage(output, spendingTx);
+		if (preimage === undefined) return;
+		output.receivedHtlcSpendShown = { txid: spendingTx.getId(), preimage };
 	}
 
 	/**
