@@ -174,6 +174,12 @@ export interface ITrackedOutput {
 		txid: string;
 		preimage?: string;
 	};
+	/**
+	 * Of an HTLC an ordinary channel received, on a current commitment: the
+	 * spend's txid, and whether that output's own input showed the preimage
+	 * (ChainMonitor.receivedPlainHtlcEndings).
+	 */
+	receivedHtlcSpendShown?: { txid: string; preimage: boolean };
 	/** Block height when the sweep was broadcast */
 	broadcastHeight?: number;
 	/** Fee rate used for the initial broadcast (sat/vbyte) */

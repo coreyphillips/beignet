@@ -2045,7 +2045,8 @@ export class ChainWatcher extends EventEmitter {
 	 * The spend check this watcher gives its channel manager: each watched
 	 * output's spend and each confirmed funding watch's spend read again
 	 * from the backend and reported, waiting out a scan already running
-	 * (which takes the call as a request for one more pass). A scan that
+	 * (which takes the call as a request for one more pass). An output
+	 * with no watch yet is read once (readUnwatchedSpend). A scan that
 	 * fails is reported as its other callers report it, and leaves the
 	 * caller to act as it would have: this never rejects.
 	 */
@@ -2066,7 +2067,12 @@ export class ChainWatcher extends EventEmitter {
 		for (const { txid, outputIndex } of outputs) {
 			const key = `${txid}:${outputIndex}`;
 			const watched = this.watchedOutputs.get(key);
-			if (!watched) continue;
+			if (!watched) {
+				scans.push(
+					reported(this.readUnwatchedSpend(txid, outputIndex, generation))
+				);
+				continue;
+			}
 			scans.push(
 				reported(
 					(async (): Promise<void> => {
@@ -2084,6 +2090,59 @@ export class ChainWatcher extends EventEmitter {
 		}
 		await Promise.allSettled(scans);
 	};
+
+	/**
+	 * One read of the confirmed spend of an output this watcher does not
+	 * watch, reported as its watch would report it. A start hears its first
+	 * header before the node arms its output watches again
+	 * (restoreChainWatches), so without this a spend that confirmed while
+	 * the node was away is bid again at that header. An output that cannot
+	 * be read is left to the caller, as before; only a throw of the report
+	 * itself rejects, as a scan's does.
+	 */
+	private async readUnwatchedSpend(
+		txid: string,
+		outputIndex: number,
+		generation: number
+	): Promise<void> {
+		let found: { tx: bitcoin.Transaction; height: number } | undefined;
+		try {
+			const parent = bitcoin.Transaction.fromBuffer(
+				await this.backend.getTransaction(txid)
+			);
+			const out = parent.outs[outputIndex];
+			if (!out || !this.isCurrentGeneration(generation)) return;
+			const history = await this.backend.getScriptHashHistory(
+				computeScriptHash(Buffer.from(out.script))
+			);
+			for (const entry of history) {
+				if (entry.txid === txid || entry.height <= 0) continue;
+				const spend = bitcoin.Transaction.fromBuffer(
+					await this.getHistoryTransaction(entry.txid, entry.height)
+				);
+				if (spend.getId() !== entry.txid) continue;
+				const spendsOurs = spend.ins.some(
+					(input): boolean =>
+						input.index === outputIndex &&
+						Buffer.from(input.hash).reverse().toString('hex') === txid
+				);
+				if (spendsOurs) {
+					found = { tx: spend, height: entry.height };
+					break;
+				}
+			}
+		} catch {
+			// Unread: the raise goes out as it did before the check.
+			return;
+		}
+		if (!found || !this.isCurrentGeneration(generation)) return;
+		this.channelManager.handleOutputSpent(
+			txid,
+			outputIndex,
+			found.tx,
+			found.height
+		);
+	}
 
 	private handleNewBlock(height: number): void {
 		// A retained backend header callback can fire after teardown. Advancing
