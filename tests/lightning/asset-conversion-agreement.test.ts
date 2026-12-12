@@ -39,6 +39,7 @@ import {
 	type IConversionPair,
 	type IWireMessage,
 	FENCE,
+	parentFacts,
 	parentHeight,
 	updateRound,
 	sharedPair,
@@ -224,7 +225,10 @@ describe('Asset conversion agreement to the fence (#2151 step 3a, test 5)', func
 							type: kind,
 							channelType: current.channelType
 						},
-						direction: kind === 'plain' ? 'to-asset' : 'to-plain'
+						direction: kind === 'plain' ? 'to-asset' : 'to-plain',
+						// #2151 E1a (A3): the parent's facts, by role, from this
+						// side's own records.
+						facts: parentFacts(p, side)
 					});
 				}
 				expect(abandoned(p, 0)).to.deep.equal([FENCE]);

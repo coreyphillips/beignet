@@ -64,7 +64,8 @@ import {
 	type ICrashOptions,
 	type IConversionPair,
 	type IWireMessage,
-	sentTerms
+	sentTerms,
+	withoutFacts
 } from './helpers/conversion-managers';
 import { conversionKinds } from './helpers/conversion-signing';
 
@@ -912,9 +913,10 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 			const p = await fresh('plain');
 			const base = rowsOf(p)[0];
 			await toQuiet(p, 0);
-			const ctx = p.hosts[0].calls('verifyConversionTerms')[0].args[0] as {
-				attempt: Buffer;
-			};
+			// #2151 E1a (A3.3): the verify context without its facts.
+			const ctx = withoutFacts(
+				p.hosts[0].calls('verifyConversionTerms')[0].args[0]
+			) as unknown as { attempt: Buffer };
 			const calls = p.hostLog.length;
 			let survived = -1;
 			const atFirstBlock: number[] = [];
@@ -962,6 +964,7 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 					ctx,
 					RESTART
 				]);
+				expect(after[0].args[0], 'no facts').to.not.have.property('facts');
 			} else
 				expect(
 					after.map((c) => c.name),

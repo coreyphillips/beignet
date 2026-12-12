@@ -49,7 +49,9 @@ const ENGINE_METHODS = [
 	// #2151 Step 6c1 (v1.1 item 23).
 	'cancelConversion',
 	// #2151 Step 6d (section 9).
-	'bumpConversion'
+	'bumpConversion',
+	// #2151 E1a (A6).
+	'startConversion'
 ];
 
 /** A BeignetNode whose engine fails the test if the id guard is skipped. */
@@ -74,6 +76,23 @@ function bumpConversionOf(bn: BeignetNode): (id: string) => unknown {
 		.bumpConversion;
 	if (typeof fn !== 'function')
 		throw new Error('not implemented: BeignetNode.bumpConversion');
+	return fn.bind(bn);
+}
+
+/**
+ * #2151 E1a (A1.4): BeignetNode.startConversion, reached through a narrow
+ * cast that names it while it does not exist.
+ */
+function startConversionOf(
+	bn: BeignetNode
+): (id: string, reference: string) => unknown {
+	const fn = (
+		bn as unknown as {
+			startConversion?: (id: string, reference: string) => unknown;
+		}
+	).startConversion;
+	if (typeof fn !== 'function')
+		throw new Error('not implemented: BeignetNode.startConversion');
 	return fn.bind(bn);
 }
 
@@ -113,7 +132,11 @@ const METHODS: Array<[string, (bn: BeignetNode, id: string) => unknown]> = [
 		(bn, id): unknown => bn.rebalanceChannel(CHANNEL_ID, id, 1000, 10)
 	],
 	['cancelConversion', (bn, id): unknown => cancelConversionOf(bn)(id)],
-	['bumpConversion', (bn, id): unknown => bumpConversionOf(bn)(id)]
+	['bumpConversion', (bn, id): unknown => bumpConversionOf(bn)(id)],
+	[
+		'startConversion',
+		(bn, id): unknown => startConversionOf(bn)(id, '5e'.repeat(16))
+	]
 ];
 
 describe('Issue #1603: channel methods refuse a malformed channel id', () => {
@@ -317,7 +340,9 @@ describe('Issue #1603: channel routes answer a malformed id with 400', function 
 		// #2151 Step 6c1 (v1.1 item 23).
 		['POST /channel/conversion-cancel', {}],
 		// #2151 Step 6d (section 9).
-		['POST /channel/conversion-bump', {}]
+		['POST /channel/conversion-bump', {}],
+		// #2151 E1a (A6).
+		['POST /channel/conversion-start', { reference: '5e'.repeat(16) }]
 	];
 
 	for (const [route, rest] of ROUTES) {

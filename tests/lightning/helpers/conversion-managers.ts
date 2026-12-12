@@ -1991,6 +1991,52 @@ export function parentBalancesMsat(
 	};
 }
 
+/** IAssetConversionParentFacts (#2151 E1a, A3.1), mirrored for the tests. */
+export interface IParentFacts {
+	targetType: string;
+	dustLimitSats: { opener: string; acceptor: string };
+	maxAcceptedHtlcs: { opener: number; acceptor: number };
+	commitmentFeeratePerKw: number;
+	parentValueSats: string;
+	balanceMsat: { opener: string; acceptor: string };
+}
+
+/**
+ * The parent's facts as the two terms contexts carry them (#2151 E1a,
+ * A3.1), from side i's own records: the target, the parameters and the
+ * feerate as `storeTerms` reads them, the listing's funding value, and the
+ * parent's balances, by role.
+ */
+export function parentFacts(p: IConversionPair, i: 0 | 1): IParentFacts {
+	const store = p.stores[i];
+	const t = storeTerms(store, p.id);
+	const { local, remote } = parentBalancesMsat(store, p.id);
+	const opener = roleOf(store, p.id) === 'opener';
+	return {
+		targetType: t.targetType,
+		dustLimitSats: t.candidate.dustLimitSats,
+		maxAcceptedHtlcs: t.candidate.maxAcceptedHtlcs,
+		commitmentFeeratePerKw: t.firstCommitment.commitmentFeeratePerKw,
+		parentValueSats: String(
+			p.managers[i].finalOpeningInfo(p.channelId)[0].fundingSatoshis
+		),
+		balanceMsat: opener
+			? { opener: String(local), acceptor: String(remote) }
+			: { opener: String(remote), acceptor: String(local) }
+	};
+}
+
+/**
+ * A terms call's context without its facts (#2151 E1a, A3.3): only the two
+ * terms calls carry them, so a later or rebuilt context equals the verify
+ * context without them. Throws while the context has none.
+ */
+export function withoutFacts(ctx: unknown): Record<string, unknown> {
+	const { facts, ...rest } = ctx as Record<string, unknown>;
+	if (facts === undefined) throw new Error('the terms context has no facts');
+	return rest;
+}
+
 /**
  * Terms a correct engine accepts for the pair's channel, derived only from
  * `store` (one side's own records): roles from its opening record, the
