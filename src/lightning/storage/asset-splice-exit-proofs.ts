@@ -206,8 +206,10 @@ function verifyRecovery(
 	// there: the receipt binds none (decision 1, `canonical`) and the writer
 	// gives the seed at 0 none. An opening's state 0, with no record, has no
 	// signed predecessor. Keyed on the record's own N, the seed height.
+	// Under a record at N >= 1 a state 0 receipt finds no state 0 in the
+	// record's era and is refused (#2151 Step 7, NOTE-1).
 	const seedOfZero = stateNumber === '0' && record?.stateNumber === '0';
-	if (stateNumber !== '0' || seedOfZero) {
+	if (stateNumber !== '0' || record) {
 		const history = assetUpdateHistory(store, id),
 			state = history.states.get(BigInt(stateNumber));
 		if (

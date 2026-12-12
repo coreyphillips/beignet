@@ -51,7 +51,6 @@ import {
 	type Scratch
 } from './channel-type-pairs';
 import {
-	deviceAuthority,
 	openingParent,
 	typed,
 	type IChannelTypeRecord
@@ -79,6 +78,7 @@ import {
 import { plainUpdates, plainWire } from './final-plain-wire';
 import { method } from './conversion-modules';
 import { conversionEvents } from './conversion-signing';
+import { restoredReadOf } from './conversion-restore';
 import {
 	branchesOf,
 	exitBroadcasts,
@@ -855,8 +855,6 @@ export const LOCK_5C1_TEXTS = {
 	cannotDrop:
 		'Asset conversion withdrawal could not be recorded: Released conversion exits cannot be dropped',
 	restart: 'Asset conversion ended by a restart',
-	restore:
-		'Restore of a channel with a recorded type change is not supported yet',
 	splice:
 		'Splices of a channel with a recorded type change are not supported yet'
 } as const;
@@ -1409,26 +1407,9 @@ export function parentRootOf(call: IConversionHostCall): string {
 		: 'none';
 }
 
-/** The restore check of a channel on `store` (SS refuseRecordedRepair): 'ok' or 'throws: <text>'. */
+/** The restore check of a channel on `store`: the read by type (#2151 Step 7, 4.2), 'ok', 'unreadable: <text>' or 'throws: <text>'. */
 export function restoreRefusal(store: SqliteStorage, id: string): string {
-	const keyed = store as unknown as {
-		db: unknown;
-		encryptionKey?: Buffer;
-		walletIdentity?: string;
-	};
-	return outcome(() =>
-		(
-			SqliteStorageClass as unknown as {
-				refuseRecordedRepair(...a: unknown[]): void;
-			}
-		).refuseRecordedRepair(
-			keyed.db,
-			deviceAuthority(store),
-			id,
-			keyed.encryptionKey,
-			keyed.walletIdentity
-		)
-	);
+	return restoredReadOf(store, id);
 }
 
 /**

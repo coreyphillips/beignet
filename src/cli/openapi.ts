@@ -2335,7 +2335,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 			'/backup': {
 				post: {
 					summary:
-						'Export an authenticated database backup or an encrypted recovery frame for one funded generation 5 regtest channel. Admin access required. A relative destPath resolves against the daemon working directory. A database backup returns its macPath and accepts overwrite for existing backup files. With channelId, supply a new destination and omit overwrite. The daemon protects its live database, sidecars, instance lock, config.json and daemon.pid.',
+						'Export an authenticated database backup or an encrypted recovery frame for one funded regtest channel of a generation 5 wallet, or any channel of a generation 6 wallet. Admin access required. A relative destPath resolves against the daemon working directory. A database backup returns its macPath and accepts overwrite for existing backup files. With channelId, supply a new destination and omit overwrite. The daemon protects its live database, sidecars, instance lock, config.json and daemon.pid.',
 					tags: ['Node'],
 					requestBody: bodyContent({
 						destPath: 'string',

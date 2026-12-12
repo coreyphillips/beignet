@@ -17,7 +17,6 @@
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
-import type Database from 'better-sqlite3';
 import { ChannelManager } from '../../src/lightning/channel/channel-manager';
 import { encodeUpdateAddHtlcMessage } from '../../src/lightning/message/channel-update';
 import {
@@ -792,14 +791,7 @@ describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, s
 			expect(abandoned(p, 0).slice(-1), 'a new conversion').to.deep.equal([
 				FENCE
 			]);
-			expect(() =>
-				refuseRepair(
-					walletDb(p.stores[A]) as Database.Database,
-					deviceAuthority(p.stores[A]),
-					p.id,
-					p.stores[A]
-				)
-			).to.not.throw();
+			expect(refuseRepair(p.stores[A], p.id)).to.equal('ok');
 		});
 
 		it('B18. runs a plain splice construction to completion and a second identical attempt to the fence on the same connection after the fence (plain)', async () => {

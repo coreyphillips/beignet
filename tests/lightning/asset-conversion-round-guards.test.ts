@@ -22,7 +22,6 @@ import { encodeAssetOpenConsent } from '../../src/lightning/message/asset-open';
 import { BeignetCustomSubtype } from '../../src/lightning/message/custom';
 import { scratch } from './helpers/channel-type-pairs';
 import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
-import { deviceAuthority } from './helpers/channel-type-record';
 import { attemptEvents } from './helpers/conversion-attempts';
 import {
 	abandoned,
@@ -39,10 +38,10 @@ import {
 	fundingsOf,
 	pendingConversionsOf,
 	plantConversionEvent,
-	refuseRepair,
 	toPhase,
 	walletDb
 } from './helpers/conversion-signing';
+import { restoredReadOf } from './helpers/conversion-restore';
 
 interface IRoundView {
 	f: IConversionRoundFacts;
@@ -353,10 +352,8 @@ describe('The tolerant read of the conversion scope (#2151 step 4b, W6)', functi
 		expect(() => pendingConversionsOf(store, p.id)).to.throw(
 			'Invalid conversion exits'
 		);
-		expect(() =>
-			refuseRepair(walletDb(store), deviceAuthority(store), p.id, store)
-		).to.throw(
-			'Restore of a channel with a pending type conversion is not supported yet'
+		expect(restoredReadOf(store, p.id), 'the read by type').to.equal(
+			'unreadable: Asset conversion records cannot be read: Invalid conversion exits'
 		);
 	});
 });

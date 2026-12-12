@@ -90,8 +90,6 @@ export const TEXT = {
 	state: 'Channel type record names a different state',
 	splice:
 		'Splices of a channel with a recorded type change are not supported yet',
-	restore:
-		'Restore of a channel with a recorded type change is not supported yet',
 	behind: 'Peer reestablish is behind the channel type record',
 	missing: 'Missing preceding revocation secret',
 	mismatch: 'Revocation secret does not match previous commitment',

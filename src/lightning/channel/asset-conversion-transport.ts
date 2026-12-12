@@ -99,6 +99,7 @@ import {
 import {
 	conversionFundingFacts,
 	CONVERSION_REVERT_TEXTS,
+	FINAL_CONVERSION_TEXTS,
 	type IConversionBumped,
 	type IConversionCancelled,
 	type IFinalConversionFunding,
@@ -235,7 +236,7 @@ export const ASSET_CONVERSION_FUNDING_TEXTS = {
 	retransmit: 'Asset conversion does not retransmit candidate commitments',
 	reserved: 'Asset conversion funding input is already reserved',
 	walletHeld: 'Asset conversion records cannot be read; wallet funding is held',
-	unreadable: 'Asset conversion records cannot be read: '
+	unreadable: FINAL_CONVERSION_TEXTS.unreadable
 } as const;
 const F = ASSET_CONVERSION_FUNDING_TEXTS;
 /**

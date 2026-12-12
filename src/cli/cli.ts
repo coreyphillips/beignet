@@ -3580,6 +3580,7 @@ On-chain:
                                          replace existing files)
   backup asset-channel <channelId> <newFile>
                                          Export an encrypted regtest channel frame
+                                         (any channel of a generation 6 wallet)
   backup trigger                         Run the configured scheduled backup now
   backup scb [destPath]                  Export encrypted static channel backup
   backup peer-retrieved                  Show newest SCB returned by a peer
@@ -3588,7 +3589,9 @@ On-chain:
                                          recovery only: peers force-close and
                                          funds are swept to the wallet)
   restore asset-channel <channelId> <backupFile>
-                                         Repair a funded regtest asset channel on its original device
+                                         Repair a funded regtest channel on its
+                                         original device (an asset channel, or
+                                         any channel of a generation 6 wallet)
   restore db <backupFile> [--unauthenticated]
                                          Restore a database backup (full state;
                                          OFFLINE - stop the daemon first; needs

@@ -955,7 +955,7 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 		expect(abandoned(p, G).length - told, 'not told again').to.equal(1);
 	});
 
-	it('Restore (pin). an asset parent with a released conversion is refused by the snapshot and the frame repair with the restore text, and nothing changes on disk (#2151 Step 4c2, 7)', async () => {
+	it('Restore (pin, flipped by #2151 Step 7). an asset parent with a released conversion is repaired by the snapshot and the frame repair with nothing to restore, and nothing changes on disk (#2151 Step 4c2, 7)', async () => {
 		const t = await assetTypePair(s, 0, 6);
 		const p = await conversionPair(s, 'asset', {
 			fundingSigner: 'sign',
@@ -985,23 +985,23 @@ describe('Asset conversion release 1: fail closed (#2151 Step 4c1, 15.3)', funct
 					: 'absent'
 			);
 		const before = disk();
-		const RESTORE =
-			'Restore of a channel with a pending type conversion is not supported yet';
-		expect(() =>
+		const results = [
 			SqliteStorage.repairAssetSpliceChannel(
 				t.files[G],
 				t.bindings[G],
 				snapshot,
 				p.id
-			)
-		).to.throw(RESTORE);
-		expect(() =>
+			),
 			SqliteStorage.repairAssetChannelFrame(
 				t.files[G],
 				t.bindings[G],
 				frame as never
 			)
-		).to.throw(RESTORE);
+		] as unknown as { openingRestored: boolean; currentType?: string }[];
+		for (const result of results) {
+			expect(result.openingRestored).to.equal(false);
+			expect(result.currentType).to.equal('asset');
+		}
 		expect(disk(), 'nothing changed on disk').to.deep.equal(before);
 		p.stores[G] = t.restart(G);
 		p.crash(G);

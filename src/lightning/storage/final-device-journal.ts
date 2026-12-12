@@ -21,6 +21,13 @@ const conversionScopes: readonly Scope[] = [
 	'conversion-attempt'
 ];
 
+/** The stream a checkpoint's two texts name (#2151 Step 7, section 8): the asset splice journal keeps `splice`. */
+const checkpointNames: Partial<Record<Scope, string>> = {
+	splice: 'plain splice',
+	'channel-type': 'channel type',
+	conversion: 'conversion'
+};
+
 /** The scopes a wallet of this kind reconciles: the conversion scopes only in generation 6. */
 export function finalJournalScopes(conversion: boolean): readonly Scope[] {
 	return conversion
@@ -202,7 +209,9 @@ export class FinalDeviceJournal {
 				slot = prefix + '/' + seq;
 			if (checkpoint?.sequence === seq - 1 && checkpoint.hash !== hash)
 				throw new Error(
-					'Recovery frame splice history differs from the original device'
+					`Recovery frame ${
+						checkpointNames[scope] ?? 'splice'
+					} history differs from the original device`
 				);
 			const device = this.authority?.lifecycleEntry(slot);
 			if (row?.sequence !== undefined && row.sequence !== seq)
@@ -210,7 +219,9 @@ export class FinalDeviceJournal {
 			if (!row && !device) {
 				if (checkpoint && checkpoint.sequence >= seq)
 					throw new Error(
-						'Recovery frame splice history exceeds the original device'
+						`Recovery frame ${
+							checkpointNames[scope] ?? 'splice'
+						} history exceeds the original device`
 					);
 				// Kept at the loop's return, not after commit (section 4): a held
 				// prefix is a memo of verified bytes, compared with the rows of
