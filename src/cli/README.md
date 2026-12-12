@@ -331,7 +331,11 @@ Inside those 18 blocks the settle answers `HOLD_RESOLUTION_PENDING`, but the
 preimage still goes to the claim, so the invoice can still end SETTLED. An HTLC
 under the dust limit has no output to claim: its settle answers
 `HOLD_RESOLUTION_PENDING`, and the invoice ends CANCELLED once the commitment
-is 100 blocks deep.
+is 100 blocks deep. On a channel that is not taproot, a payer who knows the
+preimage can take the HTLC back after its expiry through the preimage branch of
+its own HTLC-timeout transaction, which carries this node's signature: that
+spend shows the preimage, and the invoice ends SETTLED although nothing was
+claimed.
 
 Hold progress fires events (`hold:accepted`, `hold:settled`, `hold:cancelled`),
 relayed over SSE and webhooks. `hold:accepted` fires for each new parked part,
