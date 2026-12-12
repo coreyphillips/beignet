@@ -7053,6 +7053,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.channelManager.on('channel:restore-ready', (channelId: Buffer) => {
 			this.redispatchUnresolvedReceivedHtlcs(channelId);
 		});
+		// #2187 Step 7, 7c (section 3 with v1.1 NIT-2): a round of a channel
+		// of the profile is irrevocable, so the rows whose inbound it carries
+		// close now, not at the next block; deferred out of the transport's
+		// queue, with no caller to take a throw.
+		this.channelManager.on(
+			'channel:asset-round-irrevocable',
+			(channelId: Buffer): void => {
+				setImmediate((): void => {
+					if (this._destroyed) return;
+					try {
+						this.closeAssetForwardRows(false, channelId);
+					} catch (err) {
+						this.reportForwardRowFailed(ASSET_FORWARD_LEDGER_PREFIX, err);
+					}
+				});
+			}
+		);
 		// A restored v2 open that could never be broadcast is disposed of in
 		// memory by ChannelManager.restoreChannel; this is what makes that
 		// durable (issue #387). Without it the unsafe row stays on disk in
@@ -36625,13 +36642,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * 'fulfilled', 'failed' 'failed', 'closed' and 'none' never offered.
 	 * Then every row that has nothing left to keep retires. Ends recorded at
 	 * restore are told at a block (v1.1 MUST-2). Each row is contained (P9);
-	 * never throws.
+	 * never throws. With `inChannelId`, only the rows whose inbound is that
+	 * channel, at its round's end (#2187 Step 7, 7c, section 3).
 	 */
-	private closeAssetForwardRows(restore: boolean): void {
+	private closeAssetForwardRows(restore: boolean, inChannelId?: Buffer): void {
 		const rows = this.forwardRows();
 		if (!rows) return;
 		for (const row of rows.all()) {
 			try {
+				if (inChannelId && !row.inChannelId.equals(inChannelId)) continue;
 				const out = row.out;
 				const outKey = out && outKeyOf(out);
 				// The link at its key, if any, is this forward's: an id is reused

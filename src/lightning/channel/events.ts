@@ -92,6 +92,8 @@ export interface ChannelManagerEvents {
 	'channel:resolved': (channelId: Buffer) => void;
 	/** A remote revoke_and_ack completed a commitment round. */
 	'commitment:revoked': (channelId: Buffer) => void;
+	/** A round of an asset channel of the private splice profile became irrevocable on both sides: its removals are final (#2187 Step 7, 7c). */
+	'channel:asset-round-irrevocable': (channelId: Buffer) => void;
 
 	// ─── Funding and chain ───
 

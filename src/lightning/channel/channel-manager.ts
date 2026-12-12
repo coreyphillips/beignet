@@ -1652,7 +1652,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						},
 						(id) => this.assetUpdateHeight(id),
 						(peer, type, raw) => this.sendMessage(peer, type, raw),
-						(id) => this.retryAssetSpliceLocks(id),
+						(id): Promise<void> => {
+							// #2187 Step 7, 7c (section 3): the round's removals are
+							// final, so the node closes its rows now. A throw of the
+							// predicate emits nothing: the block's pass covers it.
+							try {
+								if (this.assetPaymentsChannel(id))
+									this.emitContained(
+										'channel:asset-round-irrevocable',
+										Buffer.from(id, 'hex')
+									);
+							} catch {
+								// Contained: see above.
+							}
+							return this.retryAssetSpliceLocks(id);
+						},
 						(id, reason) =>
 							this.emitContained('error', Buffer.from(id, 'hex'), reason),
 						(id, peer) => {
