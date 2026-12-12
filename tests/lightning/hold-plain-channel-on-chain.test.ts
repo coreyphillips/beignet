@@ -651,16 +651,26 @@ describe('A hold on a plain channel on the chain is left to the chain', function
 		const rowBytes = (): number =>
 			serializeChainMonitorState(monitor.getFullState()).length;
 		const before = rowBytes();
-		// A peer's batch of script-path spends: each input carries a
-		// signature, the preimage, a script and a control block.
-		const batch = spendOf(outs, s.preimage);
-		batch.ins.forEach((input) => {
-			input.witness = [
-				Buffer.alloc(64, 1),
-				s.preimage,
-				Buffer.alloc(100, 2),
-				Buffer.alloc(65, 0xc0)
-			];
+		// A batch of script-path claims that pays its fee from a wallet
+		// coin, spent first: each claim's input carries a signature, the
+		// preimage, a script and a control block.
+		const batch = new bitcoin.Transaction();
+		batch.version = 2;
+		batch.addInput(sha('hold batch fee coin'), 0);
+		for (const out of outs) {
+			batch.addInput(Buffer.from(out.txid, 'hex').reverse(), out.outputIndex);
+		}
+		batch.addOutput(DEST, 1_000);
+		batch.ins.forEach((input, i) => {
+			input.witness =
+				i === 0
+					? [Buffer.alloc(72, 3), Buffer.alloc(33, 2)]
+					: [
+							Buffer.alloc(64, 1),
+							s.preimage,
+							Buffer.alloc(100, 2),
+							Buffer.alloc(65, 0xc0)
+					  ];
 		});
 		expect(batch.byteLength()).to.be.greaterThan(parts * 250);
 		reportSpend(s, outs, batch, CLOSED_AT + 2);
