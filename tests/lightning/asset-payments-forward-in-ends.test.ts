@@ -6,13 +6,14 @@
  * history.
  *
  * - E1: B's host takes leg ends only: no outcomes start is written; the
- *   incoming end is told once at the first block after the round,
+ *   incoming end is told once at the round's end (#2187 Step 7, 7c),
  *   fulfilled, with allocations.
  * - E2: with the host's hook throwing: forwardsInFlight while G's HTLC is
  *   out; after the round undeliveredForwardLegEnds 1 (the incoming end),
  *   one forward_leg_end_refused a block; lifted, told once, the key gone.
  * - E4: the resolution's row write throws (P9): the end is still told
- *   once at the next block, failed in S1's flow.
+ *   once, from the kept resolution, at the round's end (7c), failed in
+ *   S1's flow.
  * - H1 (5, 6): I1's history row after a restart: inAllocations with bigint
  *   units, its column's JSON with decimal strings, inAuxiliaryAmount and
  *   inWireAmountMsat; the frame round-trips.
@@ -103,17 +104,18 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 	const s = scratch('asset-payments-forward-in-ends-');
 	afterEach(() => s.release());
 
-	it("E1 (v1.1 SHOULD-1). B's host takes leg ends only: no outcomes start is written; the incoming end is told once at the first block after the round, fulfilled, with allocations", async () => {
+	it("E1 (v1.1 SHOULD-1). B's host takes leg ends only: no outcomes start is written; the incoming end is told once at the round's end (7c), fulfilled, with allocations", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, {
 				generation: 5,
 				outLane: true,
 				auxiliary: { onHtlcResolved: undefined }
 			});
+			const tip = w.tip();
 			const { id } = await forwardFulfilled(w, 81, { allocations: TWO });
 			expect(w.cFulfilled.length).to.equal(1);
-			expect(endsText(w, 'incoming')).to.deep.equal([]);
-			await w.block();
+			// At the round's end, with no block (#2187 Step 7, 7c, section 3).
+			expect(w.tip()).to.equal(tip);
 			expect(endsText(w, 'incoming')).to.deep.equal([
 				`incoming fulfilled ${hex8(w.p.channelId)}`
 			]);
@@ -170,7 +172,7 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 		});
 	});
 
-	it("E4 (v1.1 SHOULD-1). the resolution's row write throws (P9): the end is still told once at the next block, failed in S1's flow", async () => {
+	it("E4 (v1.1 SHOULD-1). the resolution's row write throws (P9): the end is still told once, from the kept resolution, at the round's end (7c), failed in S1's flow", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			const add = w.cAdd({ scid: w.outLane.alias, preimage: preimageOf(83) });
@@ -203,8 +205,7 @@ describe('Routed asset payments: forwards in over a channel of the private splic
 			expect(thrown).to.be.greaterThan(0);
 			expect(count(w, P9)).to.be.greaterThan(p9);
 			expect(w.cFailed.length).to.equal(1);
-			expect(endsText(w, 'incoming')).to.deep.equal([]);
-			await w.block();
+			// At the round's end, with no block (#2187 Step 7, 7c, section 3).
 			expect(endsText(w, 'incoming')).to.deep.equal([
 				`incoming failed ${hex8(w.p.channelId)}`
 			]);

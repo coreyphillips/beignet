@@ -5,11 +5,13 @@
  * the gate, and the counts.
  *
  * - F4: after the terms, each 4103 at C with the decision before ch1's
- *   outbox fail, the host told never-offered naming the out, nothing at D:
+ *   outbox fail, the host told never-offered naming the out and, at the
+ *   fail's round (#2187 Step 7, 7c), incoming failed, nothing at D:
  *   a quote naming ch1 and ch2 answered with custom records only (both
  *   order pins, green at base); a value short of 5,000 and the fee; a quote
  *   naming ch2 with D cut (P5); ch2's admission refusing the add once:
- *   forward_refused, the link deleted, the row's out removed.
+ *   forward_refused, the link deleted, the row's out removed (read at the
+ *   outbox fail; the row retires at the fail's round).
  * - F5: the gate sees both legs as asset legs; its refusal fails C, the
  *   host told never-offered naming ch2.
  * - E1: forwardsInFlight 1 on ch1 and on ch2 while D holds the add; with
@@ -29,6 +31,7 @@ import {
 	QUOTE,
 	cRowOf,
 	feeOf,
+	onOutboxChange,
 	orderOf
 } from './helpers/asset-payments-forward';
 import {
@@ -93,8 +96,11 @@ describe('Routed asset payments: forwards between two channels of the private sp
 				expect(mine.indexOf(`outbox fail ${add.id}`), what).to.be.greaterThan(
 					decided
 				);
+				// The incoming end joins it at the fail's round (#2187 Step 7,
+				// 7c, section 3).
 				expect(endsText(w, told), what).to.deep.equal([
-					`outgoing never-offered ${hex8(out)}`
+					`outgoing never-offered ${hex8(out)}`,
+					`incoming failed ${hex8(ch1)}`
 				]);
 				expect(w.second.nextId(), what).to.equal(k);
 				expect(receivedOf(w.second.D, ch2, k), what).to.equal(undefined);
@@ -137,6 +143,13 @@ describe('Routed asset payments: forwards between two channels of the private sp
 				(id: Buffer, ...a: unknown[]) => unknown
 			>;
 			const addHtlc = m.addHtlc.bind(w.B.manager);
+			// #2187 Step 7, 7c (v1.1 NIT-3): the row as B's outbox takes the
+			// fail, before the fail's round retires it.
+			const atFail = new Map<string, ReturnType<typeof cRowOf>>();
+			const lift = onOutboxChange(w, (c): void => {
+				if (c.startsWith('fail '))
+					atFail.set(c, cRowOf(w, BigInt(c.slice('fail '.length))));
+			});
 			let refuse = 1;
 			m.addHtlc = (id: Buffer, ...a: unknown[]): unknown =>
 				Buffer.isBuffer(id) && id.equals(ch2) && refuse-- > 0
@@ -159,9 +172,11 @@ describe('Routed asset payments: forwards between two channels of the private sp
 			).to.deep.equal([w.second.id]);
 			expect(w.links()).to.deep.equal([]);
 			expect(w.B.store.loadAllForwardedHtlcs()).to.deep.equal([]);
-			const row = cRowOf(w, id);
+			lift();
+			const row = atFail.get(`fail ${id}`);
 			expect(row?.ask).to.not.equal(undefined);
 			expect(row?.out).to.equal(undefined);
+			expect(cRowOf(w, id)).to.equal(undefined);
 			w.close();
 		});
 	});

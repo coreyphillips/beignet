@@ -122,7 +122,7 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 		});
 	});
 
-	it('F3. a quote for ch2 at ready 7: refused after the terms with T3 (7 and 8), the host told never-offered naming ch2; at ready 8 forwarded', async () => {
+	it("F3. a quote for ch2 at ready 7: refused after the terms with T3 (7 and 8), the host told never-offered naming ch2, and incoming failed at the fail's round (7c); at ready 8 forwarded", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await acrossWorld(s, { generation: 5 });
 			const ch2 = w.second.channelId;
@@ -141,8 +141,11 @@ describe('Routed asset payments: the forward refusal of the sponsor coins (#2187
 			expect(reasonsSince(w, n0)).to.deep.equal([T3(7, 8)]);
 			expect(w.asks.length).to.equal(1);
 			expect(w.cFailed).to.deep.equal([`${add.id} origin 0 code ${TCF}`]);
+			// The incoming end joins it at the fail's round (#2187 Step 7, 7c,
+			// section 3).
 			expect(endsText(w, told)).to.deep.equal([
-				`outgoing never-offered ${hex8(ch2)}`
+				`outgoing never-offered ${hex8(ch2)}`,
+				`incoming failed ${hex8(w.p.channelId)}`
 			]);
 			expect(w.second.nextId()).to.equal(k);
 			readyAt(w.B.node, 8);

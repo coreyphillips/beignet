@@ -1408,6 +1408,39 @@ export function orderOf(w: IProfileForwardWorld): string[] {
 }
 
 /**
+ * #2187 Step 7, 7c (v1.1 NIT-3), opt-in: `f` is called with each change
+ * B's outbox takes on the profile channel ("fail 3", "fulfill 2", "add 4"),
+ * right after its `asset-update-outbox` append, before that change's
+ * round can end. Returns the call that puts the store back.
+ */
+export function onOutboxChange(
+	w: IProfileForwardWorld,
+	f: (change: string) => void
+): () => void {
+	const store = w.B.store as unknown as Record<string, unknown>;
+	const has = Object.prototype.hasOwnProperty.call(
+		store,
+		'appendAssetSpliceEvent'
+	);
+	const before = store.appendAssetSpliceEvent;
+	const append = (before as (...a: unknown[]) => unknown).bind(w.B.store);
+	store.appendAssetSpliceEvent = (id: unknown, ...a: unknown[]): unknown => {
+		const record = a[1] as { kind?: string } | undefined;
+		if (id !== w.p.id || record?.kind !== 'asset-update-outbox')
+			return append(id, ...a);
+		const pending = pendingOf(w.B.store, w.p.id);
+		const out = append(id, ...a);
+		for (const c of pendingOf(w.B.store, w.p.id))
+			if (!pending.includes(c)) f(c);
+		return out;
+	};
+	return (): void => {
+		if (has) store.appendAssetSpliceEvent = before;
+		else delete store.appendAssetSpliceEvent;
+	};
+}
+
+/**
  * A stop of B at the profile channel (v1.1 MUST-2): while `dead`, every
  * recovery commit of B's node is refused, every write of an
  * `asset_forward:` key throws "stop", and B's manager's fulfillHtlc and

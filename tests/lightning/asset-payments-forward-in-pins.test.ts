@@ -8,11 +8,12 @@
  *   unasked, the secret goes and the resolution is written; a fail that
  *   throws there is contained.
  * - N2 (sections 3 and 6): a refusal after the terms tells the incoming end
- *   once, failed even with the hash's preimage stored.
+ *   once, at its round's end (#2187 Step 7, 7c), failed even with the
+ *   hash's preimage stored before that round ended.
  * - N3 (section 3): the outgoing end taken before the first block after
  *   the round; the incoming end is still told then.
  * - N4 (v1.1 SHOULD-2): a store fault in the retire rule's read keeps the
- *   row.
+ *   row at the round's pass (7c); the next block retires it.
  * - N5 (v1.1 MUST-1): a new answer clears an earlier try's out end, its
  *   untold never-offered end and one held in memory.
  * - N6 (section 3): failAskedForward writes the decision in a profile row.
@@ -30,6 +31,7 @@ import { internals } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import {
 	cRowOf,
+	onOutboxChange,
 	profileForwardWorld,
 	refuseProfileB,
 	rowsApiOf,
@@ -153,22 +155,33 @@ describe('Routed asset payments: forwards in over the private splice profile, pi
 		});
 	});
 
-	it('N2 (sections 3 and 6, v1.1 SHOULD-1). a refusal after the terms tells the incoming end once at the block after its round, failed although a later try of the hash stored its preimage', async () => {
+	it("N2 (sections 3 and 6, v1.1 SHOULD-1). a refusal after the terms tells the incoming end once at its round's end (7c), failed although the hash's preimage was stored before that round ended", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			w.answer.terms = (): unknown => ({ incomingValueMsat: 0n });
 			const preimage = preimageOf(103);
 			const a = w.cAdd({ scid: w.outLane.alias, preimage });
+			// #2187 Step 7, 7c (v1.1 NIT-3): the preimage is stored at B's
+			// outbox append of the fail, before the fail's round can end.
+			let stored = 0;
+			const lift = onOutboxChange(w, (c): void => {
+				if (c !== `fail ${a.id}`) return;
+				stored++;
+				storePreimage(w, preimage, a.hash);
+			});
 			await w.settle();
+			lift();
+			expect(stored).to.equal(1);
 			expect(w.cFailed).to.deep.equal([`${a.id} origin 0 code ${TCF}`]);
-			expect(endsText(w, 'incoming')).to.deep.equal([]);
-			storePreimage(w, preimage, a.hash);
+			expect(endsText(w, 'incoming')).to.deep.equal([
+				`incoming failed ${hex8(w.p.channelId)}`
+			]);
+			expect(w.rows()).to.deep.equal([]);
 			await w.block();
 			await w.block();
 			expect(endsText(w, 'incoming')).to.deep.equal([
 				`incoming failed ${hex8(w.p.channelId)}`
 			]);
-			expect(w.rows()).to.deep.equal([]);
 			w.close();
 		});
 	});
@@ -194,27 +207,33 @@ describe('Routed asset payments: forwards in over the private splice profile, pi
 		});
 	});
 
-	it("N4 (v1.1 SHOULD-2). a profile inbound's read that throws in the retire rule keeps a row with an ask mark (P9); the next block retires it", async () => {
+	it("N4 (v1.1 SHOULD-2). a profile inbound's read that throws in the retire rule keeps a row with an ask mark (P9) at the round's pass (7c); the next block retires it", async () => {
 		await withPaymentsSwitch(async () => {
 			const w = await profileForwardWorld(s, { generation: 5, outLane: true });
 			w.answer.terms = (): unknown => {
 				throw new Error('host down');
 			};
 			const a = w.cAdd({ scid: w.outLane.alias, preimage: preimageOf(105) });
-			await w.settle();
-			expect(w.cFailed.length).to.equal(1);
-			expect(cRowOf(w, a.id)?.ask).to.not.equal(undefined);
 			const m = w.B.manager as unknown as Record<
 				string,
 				(id: Buffer, ...x: unknown[]) => unknown
 			>;
-			const read = m.assetPaymentsReceivedHtlc;
-			m.assetPaymentsReceivedHtlc = (): unknown => {
-				throw new Error('store busy');
-			};
+			// #2187 Step 7, 7c (v1.1 NIT-3): armed at B's outbox append of
+			// the fail, before the fail's round and its close pass.
+			let armed = 0;
+			const lift = onOutboxChange(w, (c): void => {
+				if (c !== `fail ${a.id}`) return;
+				armed++;
+				m.assetPaymentsReceivedHtlc = (): unknown => {
+					throw new Error('store busy');
+				};
+			});
 			const p9 = count(w, P9);
-			await w.block();
-			m.assetPaymentsReceivedHtlc = read;
+			await w.settle();
+			lift();
+			delete m.assetPaymentsReceivedHtlc;
+			expect(armed).to.equal(1);
+			expect(w.cFailed.length).to.equal(1);
 			expect(count(w, P9)).to.be.greaterThan(p9);
 			expect(cRowOf(w, a.id)?.ask).to.not.equal(undefined);
 			await w.block();

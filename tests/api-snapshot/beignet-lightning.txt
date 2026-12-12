@@ -1884,6 +1884,7 @@ property channel.ChannelManagerEvents.'broadcast:void': (txids: string[]) => voi
 property channel.ChannelManagerEvents.'channel:abandoned': (channelId: Buffer, reason: string) => void
 property channel.ChannelManagerEvents.'channel:aborted': (temporaryChannelId: Buffer, reason: string) => void
 property channel.ChannelManagerEvents.'channel:accepted': (channel: channel.Channel, peerPubkey: string) => void
+property channel.ChannelManagerEvents.'channel:asset-round-irrevocable': (channelId: Buffer) => void
 property channel.ChannelManagerEvents.'channel:closed': (channelId: Buffer) => void
 property channel.ChannelManagerEvents.'channel:errored': (channelId: Buffer, reason: string) => void
 property channel.ChannelManagerEvents.'channel:final-usable': (channelId: Buffer) => void
