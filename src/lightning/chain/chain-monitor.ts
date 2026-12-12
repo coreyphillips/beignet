@@ -1029,7 +1029,77 @@ export class ChainMonitor {
 			}
 		}
 
-		// Re-broadcast unconfirmed sweeps stuck in SPEND_BROADCAST
+		// Re-broadcast unconfirmed sweeps stuck in SPEND_BROADCAST, unless the
+		// manager asks for these itself once the spends they bid for are read
+		// (deferRaises).
+		if (!this._raisesDeferred) {
+			actions.push(...this.raiseStuckSpends(blockHeight));
+		}
+
+		// Retry claims that were declined as uneconomic. The loops above only ever
+		// rebuild a sweep that already reached SPEND_BROADCAST, so without this a
+		// claim skipped during a fee spike is never revisited even after the spike
+		// passes.
+		this._retryUnsweptRevokedSweeps(actions);
+		this._retryUnsweptPeerCommitmentClaims(actions);
+		this._retryUnsweptOurCommitmentSweeps(actions);
+		this._retryFixedOutputFees(actions);
+
+		// A retry can adopt a snapshot-reconstructed output after the scan above.
+		// Recompute from the current tracked set so a new in-flight claim cannot be
+		// followed by CHANNEL_FULLY_RESOLVED in the same block.
+		// Check if all outputs are irrevocably resolved
+		if (this._allTrackedOutputsResolved()) {
+			this._state = MonitorState.FULLY_RESOLVED;
+			if (this._channelState.channelId) {
+				actions.push({
+					type: ChainActionType.CHANNEL_FULLY_RESOLVED,
+					channelId: this._channelState.channelId
+				});
+			}
+		}
+
+		return actions;
+	}
+
+	/**
+	 * The outputs whose spend went out and has waited the blocks to a raise
+	 * at the current height: what raiseStuckSpends would raise or send
+	 * again. The manager has their spends read first
+	 * (ChannelManager.setSpendCheck), so that a spend in the block just
+	 * heard of is not bid again.
+	 */
+	stuckSpendsDue(): Array<{ txid: string; outputIndex: number }> {
+		if (!this._raisesAnything()) return [];
+		const blockHeight = this._currentBlockHeight;
+		return this._trackedOutputs
+			.filter(
+				(output) =>
+					output.status === OutputStatus.SPEND_BROADCAST &&
+					output.broadcastHeight !== undefined &&
+					!this._awaitsFeeInput(output) &&
+					blockHeight - output.broadcastHeight >=
+						this._raiseInterval(output, blockHeight)
+			)
+			.map((output) => ({
+				txid: output.txid,
+				outputIndex: output.outputIndex
+			}));
+	}
+
+	/**
+	 * Raise, or send again, each spend that went out and has not confirmed
+	 * in the blocks to a raise, at the tip given. Part of every
+	 * handleNewBlock, unless the raises are deferred (deferRaises): the
+	 * manager then calls it once the spends are read, at the tip then,
+	 * since a spend found late may have set this monitor's height back to
+	 * its own block.
+	 */
+	raiseStuckSpends(tipHeight: number): ChainAction[] {
+		this._currentBlockHeight = tipHeight;
+		if (!this._raisesAnything()) return [];
+		const blockHeight = tipHeight;
+		const actions: ChainAction[] = [];
 		const handledSharedSweeps = new Set<string>();
 		for (const output of this._trackedOutputs) {
 			// A spend of an asset channel that still waits for its fee input
@@ -1178,30 +1248,17 @@ export class ChainMonitor {
 			}
 		}
 
-		// Retry claims that were declined as uneconomic. The loops above only ever
-		// rebuild a sweep that already reached SPEND_BROADCAST, so without this a
-		// claim skipped during a fee spike is never revisited even after the spike
-		// passes.
-		this._retryUnsweptRevokedSweeps(actions);
-		this._retryUnsweptPeerCommitmentClaims(actions);
-		this._retryUnsweptOurCommitmentSweeps(actions);
-		this._retryFixedOutputFees(actions);
-
-		// A retry can adopt a snapshot-reconstructed output after the scan above.
-		// Recompute from the current tracked set so a new in-flight claim cannot be
-		// followed by CHANNEL_FULLY_RESOLVED in the same block.
-		// Check if all outputs are irrevocably resolved
-		if (this._allTrackedOutputsResolved()) {
-			this._state = MonitorState.FULLY_RESOLVED;
-			if (this._channelState.channelId) {
-				actions.push({
-					type: ChainActionType.CHANNEL_FULLY_RESOLVED,
-					channelId: this._channelState.channelId
-				});
-			}
-		}
-
 		return actions;
+	}
+
+	/** handleNewBlock's own early cases: nothing is raised in them. */
+	private _raisesAnything(): boolean {
+		return (
+			this._state !== MonitorState.WATCHING &&
+			this._state !== MonitorState.FULLY_RESOLVED &&
+			this._commitmentBroadcast?.commitmentType !==
+				CommitmentType.COOPERATIVE_CLOSE
+		);
 	}
 
 	/**
@@ -2262,6 +2319,18 @@ export class ChainMonitor {
 				output.maturityHeight - FIXED_OUTPUT_FEE_TIMING.noDeadlineAskBlocks
 		);
 	}
+
+	/**
+	 * With true, handleNewBlock (and every call that runs it) raises
+	 * nothing: the manager asks for the raises (raiseStuckSpends) once it
+	 * has had the spends of the outputs due read (stuckSpendsDue). With
+	 * false, as before. Held in memory only.
+	 */
+	deferRaises(on: boolean): void {
+		this._raisesDeferred = on;
+	}
+
+	private _raisesDeferred = false;
 
 	/**
 	 * Keep fee coins for the spends with a deadline (step 6 of #2098): a
