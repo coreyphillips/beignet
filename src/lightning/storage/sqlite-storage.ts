@@ -1,5 +1,9 @@
 import { decodeFrame, encodeFrame, hashFrame } from '../recovery/frame-codec';
-import type { RecoveryFrame } from '../recovery/types';
+import type {
+	IOriginalDeviceStreamHead,
+	IOriginalDeviceStreamHeads,
+	RecoveryFrame
+} from '../recovery/types';
 import { assetSpliceReestablish } from './asset-splice-reestablish';
 import { encodeSpliceLockedMessage } from '../message/splice';
 import { Transaction } from 'bitcoinjs-lib';
@@ -886,6 +890,25 @@ function eraLiveFunding(
 	};
 }
 
+/**
+ * A generation 6 repair's streams beside the asset splice journal (#2151
+ * Step 7, 9.1): each result key, its device scope and its text name.
+ */
+type RestoredStream = 'update' | 'splice' | 'channelType' | 'conversion';
+const RESTORED_STREAMS: readonly (readonly [RestoredStream, string, string])[] =
+	[
+		['update', 'update', 'commitment'],
+		['splice', 'splice', 'plain splice'],
+		['channelType', 'channel-type', 'channel type'],
+		['conversion', 'conversion', 'conversion']
+	];
+
+/** One stream's rows: the plain update log, or a lifecycle scope's. */
+const streamRows = (scope: string): string =>
+	scope === 'update'
+		? 'final_channel_update_log WHERE'
+		: `final_lifecycle_log WHERE scope='${scope}' AND`;
+
 export class SqliteStorage implements IStorageBackend {
 	assetSpliceReconnect(id: string, root: BIP32Interface, reportLock: boolean) {
 		const authority = this.requireOpeningAuthority();
@@ -1682,7 +1705,11 @@ export class SqliteStorage implements IStorageBackend {
 						openingRecord: row.record_json,
 						openingNonces: row.nonces_json,
 						spliceSequence: splice.sequence,
-						spliceHash: splice.hash
+						spliceHash: splice.hash,
+						// Generation 6 frames head every stream (#2151 Step 7, 2.3).
+						...(this.supportsAssetConversion && {
+							streams: this.frameStreams(channelId, authority)
+						})
 					}
 				};
 				journal.append(
@@ -1738,6 +1765,8 @@ export class SqliteStorage implements IStorageBackend {
 					sequence: source.spliceSequence,
 					hash: source.spliceHash
 				});
+				if (source.streams)
+					target.checkFrameStreams(source.channelId, source.streams, authority);
 				const openingRestored = target.repairFundedAssetOpening(
 					{
 						channel_id: source.channelId,
@@ -1753,7 +1782,8 @@ export class SqliteStorage implements IStorageBackend {
 					openingRestored,
 					snapshotSequence: source.spliceSequence,
 					currentSequence: splice.sequence,
-					frameSequence
+					frameSequence,
+					...target.restoredFields(source.channelId, source.streams)
 				};
 			}
 		);
@@ -1811,13 +1841,14 @@ export class SqliteStorage implements IStorageBackend {
 								index,
 								authority
 							);
-							const { snapshotSequence, currentSequence } =
-								target.verifyBackupSpliceLog(source, channelId);
+							const { snapshotSequence, currentSequence, snapshot } =
+								target.verifyBackupStreams(source, channelId, authority);
 							return {
 								channelId,
 								openingRestored,
 								snapshotSequence,
-								currentSequence
+								currentSequence,
+								...target.restoredFields(channelId, snapshot)
 							};
 						})
 						.deferred();
@@ -1978,33 +2009,144 @@ export class SqliteStorage implements IStorageBackend {
 		return !current;
 	}
 
-	private verifyBackupSpliceLog(source: Database.Database, id: string) {
-		const currentLog = this.db
-			.prepare(
-				"SELECT record FROM final_lifecycle_log WHERE scope='asset-splice' AND channel_id=? AND sequence=?"
-			)
-			.pluck();
-		let snapshotSequence = 0;
-		for (const entry of source
-			.prepare(
-				"SELECT sequence,record FROM final_lifecycle_log WHERE scope='asset-splice' AND channel_id=? ORDER BY sequence"
-			)
-			.iterate(id) as Iterable<{ sequence: number; record: string }>) {
-			if (
-				entry.sequence !== ++snapshotSequence ||
-				currentLog.get(id, entry.sequence) !== entry.record
-			)
-				throw new Error(
-					'Backup splice history differs from the original device'
-				);
-		}
+	/**
+	 * The snapshot's rows of each stream are a prefix of the device's slots
+	 * (#2151 Step 7, section 3): the asset splice journal alone before
+	 * generation 6, with its one text; in generation 6 the plain update log
+	 * and the three lifecycle streams too, a row past the device's exceeding
+	 * it and any other mismatch or gap differing.
+	 */
+	private verifyBackupStreams(
+		source: Database.Database,
+		id: string,
+		authority: FinalOpeningAuthority
+	): {
+		snapshotSequence: number;
+		currentSequence: number;
+		snapshot?: Record<RestoredStream, number>;
+	} {
+		const prefix = (scope: string, name?: string): number => {
+			let n = 0;
+			for (const row of source
+				.prepare(
+					`SELECT sequence,record FROM ${streamRows(
+						scope
+					)} channel_id=? ORDER BY sequence`
+				)
+				.iterate(id) as Iterable<{ sequence: number; record: string }>) {
+				const device =
+					row.sequence === ++n
+						? authority.lifecycleEntry(scope + '/' + id + '/' + n)
+						: undefined;
+				if (device === null && name)
+					throw new Error(`Backup ${name} history exceeds the original device`);
+				if (device !== row.record)
+					throw new Error(
+						`Backup ${
+							name ?? 'splice'
+						} history differs from the original device`
+					);
+			}
+			return n;
+		};
+		const snapshotSequence = prefix('asset-splice');
 		const currentSequence = this.db
 			.prepare(
-				"SELECT COUNT(*) FROM final_lifecycle_log WHERE scope='asset-splice' AND channel_id=?"
+				`SELECT COUNT(*) FROM ${streamRows('asset-splice')} channel_id=?`
 			)
 			.pluck()
 			.get(id) as number;
-		return { snapshotSequence, currentSequence };
+		if (!this.supportsAssetConversion)
+			return { snapshotSequence, currentSequence };
+		const snapshot = {} as Record<RestoredStream, number>;
+		for (const [key, scope, name] of RESTORED_STREAMS)
+			snapshot[key] = prefix(scope, name);
+		return { snapshotSequence, currentSequence, snapshot };
+	}
+
+	/** The heads a generation 6 frame carries (#2151 Step 7, 2.2 and 2.4), the device-ahead rows pulled first. */
+	private frameStreams(
+		id: string,
+		authority: FinalOpeningAuthority
+	): IOriginalDeviceStreamHeads {
+		const journal = this.finalJournal();
+		const head = (
+			scope: 'splice' | 'channel-type' | 'conversion'
+		): IOriginalDeviceStreamHead => {
+			const { sequence, hash } = journal.read(scope, id);
+			return { sequence, hash };
+		};
+		const last = currentFinalJournal(
+			this.db,
+			authority,
+			id,
+			this.finalOpeningRecord(id)!.nonceKey
+		);
+		return {
+			// The last record's hash chains the whole plain log (2.2).
+			update: {
+				sequence: last?.sequence ?? 0,
+				hash: sha256(Buffer.from(last?.record ?? 'update/' + id)).toString(
+					'hex'
+				)
+			},
+			splice: head('splice'),
+			channelType: head('channel-type'),
+			conversion: head('conversion')
+		};
+	}
+
+	/** A new-form frame's heads against the device (#2151 Step 7, 2.5): each lifecycle prefix read, the plain log's head against its slot. */
+	private checkFrameStreams(
+		id: string,
+		streams: IOriginalDeviceStreamHeads,
+		authority: FinalOpeningAuthority
+	): void {
+		const journal = this.finalJournal();
+		journal.read('splice', id, streams.splice);
+		journal.read('channel-type', id, streams.channelType);
+		journal.read('conversion', id, streams.conversion);
+		const { sequence, hash } = streams.update;
+		const record = sequence
+			? authority.lifecycleEntry('update/' + id + '/' + sequence)
+			: 'update/' + id;
+		if (record === null)
+			throw new Error(
+				'Recovery frame commitment history exceeds the original device'
+			);
+		if (sha256(Buffer.from(record)).toString('hex') !== hash)
+			throw new Error(
+				'Recovery frame commitment history differs from the original device'
+			);
+	}
+
+	/** A generation 6 repair's result fields (#2151 Step 7, 9.1): each stream's source and device sequences. */
+	private restoredFields(
+		id: string,
+		source?: Record<RestoredStream, number | IOriginalDeviceStreamHead>
+	): {
+		streams?: Record<
+			RestoredStream,
+			{ snapshotSequence?: number; currentSequence: number }
+		>;
+	} {
+		if (!this.supportsAssetConversion) return {};
+		const streams = {} as NonNullable<
+			ReturnType<SqliteStorage['restoredFields']>['streams']
+		>;
+		for (const [key, scope] of RESTORED_STREAMS) {
+			const head = source?.[key];
+			streams[key] = {
+				...(head !== undefined && {
+					snapshotSequence: typeof head === 'number' ? head : head.sequence
+				}),
+				currentSequence: this.db
+					.prepare(`SELECT COUNT(*) FROM ${streamRows(scope)} channel_id=?`)
+					.pluck()
+					.get(id) as number
+			};
+		}
+		return { streams };
 	}
 
 	/** Reopen a wallet with its authenticated node identity, chain and storage key. */
