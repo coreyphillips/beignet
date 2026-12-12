@@ -7385,6 +7385,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// this block sees its own block's increment (#2151 Step 6c2, v1.3
 		// item 1).
 		this._tipSeq++;
+		// Before the feature's block hooks, as on master: a hook that throws
+		// leaves no earlier block's pending raise to act at this tip unread.
+		this._blockPass++;
 		// A conversion's conflict asks again, and a refuted claim may be
 		// fetched again (#2151 Step 6b, section 6).
 		this.conversionConflict?.block(blockHeight);
@@ -7394,7 +7397,6 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// An unacknowledged or kept update layout goes again, and a dropped
 		// intent's replacement is tried again (#2187 Step 3a, 4.8).
 		this.assetUpdates?.block();
-		this._blockPass++;
 		this._applyChannelIndexTipFloor(blockHeight);
 		// Update block height on all channels for CLTV validation
 		for (const channel of this.channels.values()) {
