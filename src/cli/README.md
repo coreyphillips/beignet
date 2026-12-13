@@ -2047,6 +2047,16 @@ beignet channel conversion-cancel <channelId> [--sats-per-vbyte <n>]
 # capped, so against a large candidate the cancel may pay more.
 # A repeat answers the recorded cancel (repeated: true) and broadcasts it
 # again; it never signs another.
+beignet channel conversion-start <channelId> <reference>
+# Starts converting a generation 6 channel to its other type under the host's
+# agreement <reference>, 1 to 64 bytes in hex. Either side may start. It
+# returns once the terms are sent, with the attempt id, the terms digest and
+# the direction, and the conversion goes on with the peer. A refusal is 409
+# CONVERSION_START_REFUSED with the engine's text.
+# The start is not cancelled when its caller goes away. A retry while it runs
+# is refused with "A conversion of this channel is in progress" (409), and the
+# first start goes on. A retry after the attempt ended starts a new attempt
+# under the same reference.
 beignet channel conversion-bump <channelId> [--sats-per-vbyte <n>]
 # Raises the fee of the channel's released asset conversion: the host signs a
 # child that spends this side's own output of the candidate, so the candidate
@@ -2986,6 +2996,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/channel/close` | `{ channelId, acceptStaleStateRisk? }` | Coop close; the payout goes to the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/forceclose` | `{ channelId, acceptStaleStateRisk? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/rebroadcast-close` | `{ channelId }` | Rebroadcast the recorded close tx of a force-closed channel (or an unconfirmed mutual close); idempotent, always rebuilds from the latest state |
+| POST | `/channel/conversion-start` | `{ channelId, reference }` | Start converting a generation 6 channel to its other type under the host's agreement `reference` (1 to 64 bytes in hex); it answers once the terms are sent, with `attempt`, `termsDigest` and `direction`. A retry while it runs is 409 with the in-progress text. A refusal is 409 `CONVERSION_START_REFUSED` |
 | POST | `/channel/conversion-cancel` | `{ channelId, satsPerVbyte? }` | Cancel the channel's released asset conversion with this side's own double-spend of its reserved input; a repeat answers the recorded cancel (`repeated: true`). `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_CANCEL_REFUSED` |
 | POST | `/channel/conversion-bump` | `{ channelId, satsPerVbyte? }` | Raise the released asset conversion's fee with a child of this side's own candidate output (CPFP, fee payer only). A repeat answers the recorded child (repeated: true) and broadcasts it again. `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_BUMP_REFUSED`. |
 | POST | `/channel/asset-splice` | `{ channelId, fundingFeeratePerkw, minimumDepth }` | Start a private regtest asset splice. Watch `splice:complete` for adoption |

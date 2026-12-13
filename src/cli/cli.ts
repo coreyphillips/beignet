@@ -1144,6 +1144,14 @@ async function handleChannel(): Promise<void> {
 					channelId: filteredArgs[2]
 				})
 			);
+		case 'conversion-start':
+			// #2151 E1: it answers once the terms are sent.
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-start', {
+					channelId: filteredArgs[2],
+					reference: filteredArgs[3]
+				})
+			);
 		case 'conversion-cancel': {
 			// #2151 Step 6c1: without the flag the node's estimate is used.
 			const rate = parseFlag('--sats-per-vbyte');
@@ -3685,6 +3693,11 @@ Channels:
                                          BEIGNET_MNEMONIC, waits for the
                                          broadcast, prints the commitment txid
   channel rebroadcast-close <id>         Rebroadcast recorded close tx
+  channel conversion-start <id> <reference>
+                                         Start converting a generation 6 channel
+                                         to its other type under the host's
+                                         agreement <reference> (1 to 64 bytes in
+                                         hex); returns once the terms are sent
   channel conversion-cancel <id> [--sats-per-vbyte N]
                                          Cancel a released asset conversion by
                                          double-spending this side's own input;

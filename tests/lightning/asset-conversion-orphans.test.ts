@@ -66,7 +66,8 @@ import {
 	track,
 	txAbort,
 	updateRound,
-	type IConversionPair
+	type IConversionPair,
+	withoutFacts
 } from './helpers/conversion-managers';
 import { releasedPair } from './helpers/conversion-two-exits';
 
@@ -199,7 +200,8 @@ async function strand(p: IConversionPair): Promise<{
 	expect((await run(p, 0)).error, 'start').to.equal(undefined);
 	expect(rows(p, side) - base, 'recorded').to.equal(1);
 	const verified = p.hosts[side].calls('verifyConversionTerms');
-	const ctx = verified[verified.length - 1].args[0];
+	// #2151 E1a (A3.3): the rebuilt context carries no facts.
+	const ctx = withoutFacts(verified[verified.length - 1].args[0]);
 	const told = abandoned(p, side).length;
 	const listing = failListing(p.stores[side]);
 	p.link.clearRules();
@@ -901,7 +903,8 @@ describe('Asset conversion orphans (#2151 step 4a, amendments B1 and B2)', funct
 			p.link.hold('asset_splice:4');
 			expect((await run(p, 0)).error, 'start').to.equal(undefined);
 			const verified = p.hosts[side].calls('verifyConversionTerms');
-			const ctx = verified[verified.length - 1].args[0];
+			// #2151 E1a (A3.3): the rebuilt context carries no facts.
+			const ctx = withoutFacts(verified[verified.length - 1].args[0]);
 			const told = abandoned(p, side).length;
 			p.link.clearRules();
 			p.link.held.splice(0);

@@ -82,7 +82,8 @@ import {
 } from '../channel/asset-conversion-conflict';
 import type {
 	IConversionBumpResult,
-	IConversionCancelResult
+	IConversionCancelResult,
+	IConversionStartResult
 } from '../channel/asset-opening-provider';
 import { finalBranchReaders } from '../storage/final-branch-readers';
 import {
@@ -16445,6 +16446,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		return { ok: false, error: `Channel is not closed (state ${state})` };
+	}
+
+	/**
+	 * Start converting a generation 6 channel to its other type under the
+	 * host's agreement `reference` (#2151 E1, A1.3): the manager's start,
+	 * with nothing to broadcast. It resolves once the terms are sent; a
+	 * refusal throws its text.
+	 */
+	startConversion(
+		channelId: Buffer,
+		request: { reference: Buffer }
+	): Promise<IConversionStartResult> {
+		return this.channelManager.startConversion(channelId, request);
 	}
 
 	/**

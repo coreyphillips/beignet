@@ -110,6 +110,7 @@ import {
 	assetConversionBytesDigest,
 	assetConversionTermsFailure,
 	canonicalAssetConversionTerms,
+	REFERENCE,
 	type IAssetConversionExpectation,
 	type IAssetConversionTerms
 } from './asset-conversion-terms';
@@ -130,6 +131,8 @@ import type {
 	IAssetConversionBump,
 	IAssetConversionBumpSigned,
 	IAssetConversionContext,
+	IAssetConversionParentFacts,
+	IAssetConversionTermsContext,
 	IAssetConversionCancel,
 	IAssetConversionCancelSigned,
 	IAssetConversionFunding,
@@ -357,6 +360,41 @@ export const ASSET_CONVERSION_BUMP_TEXTS = {
 	invalid: 'Asset conversion host returned an invalid bump: '
 } as const;
 const B = ASSET_CONVERSION_BUMP_TEXTS;
+/**
+ * Every fixed text a start can reject with that does not begin "Asset
+ * conversion requires " (#2151 E1, A2.2): the gates, the store's pending
+ * candidate, the terms' checks, the floor and the ends during an await. A
+ * caller types these, and every text that begins "Asset conversion
+ * requires ", as the start's refusals.
+ */
+export const ASSET_CONVERSION_START_TEXTS = {
+	notOffered: NOT_OFFERED,
+	reference: T.reference,
+	notNegotiated: NOT_NEGOTIATED,
+	held: T.held,
+	otherAttempt: OTHER_ATTEMPT,
+	/** The parent reader's own text for a retained candidate. */
+	pending: 'Another conversion of this channel is pending',
+	declined: DECLINED,
+	invalid: T.invalid,
+	version: T.version,
+	parent: T.parent,
+	target: T.target,
+	parameters: T.parameters,
+	units: T.units,
+	amounts: T.amounts,
+	feerate: T.feerate,
+	agreement: T.agreement,
+	expired: T.expired,
+	lockDepth: T.lockDepth,
+	tooSoon: TOO_SOON,
+	margin: MARGIN,
+	belowFloor: BELOW_FLOOR,
+	withdrawn: WITHDRAWN,
+	disconnected: DISCONNECTED,
+	closed: CLOSED,
+	peerFirst: PEER_GOES_FIRST
+} as const;
 /** Why the host's bump is invalid (section 4.4 as amended by v1.1, S7 and S8). */
 const BUMP_REASONS = {
 	prevouts: CR.prevouts,
@@ -4064,14 +4102,27 @@ export class AssetConversionTransport {
 	/**
 	 * Start a conversion of `channelId` (hex) under the host's agreement
 	 * `reference`. Rejects with the end's text when the attempt ends before
-	 * its terms are sent, and resolves once they are sent.
+	 * its terms are sent, and resolves once they are sent, with the attempt
+	 * id, the terms digest (both lowercase hex) and the direction (#2151 E1,
+	 * A1.1).
 	 */
 	async start(
 		channelId: string,
 		request: { reference: Buffer }
-	): Promise<void> {
+	): Promise<{
+		attempt: string;
+		termsDigest: string;
+		direction: IAssetConversionTerms['direction'];
+	}> {
 		const id = channelId;
 		if (!this.offered || !this.host) throw new Error(NOT_OFFERED);
+		// Before any gate, so a bad argument runs none (E1, A1.1): TERMS's
+		// bound, 1 to 64 bytes.
+		if (
+			!Buffer.isBuffer(request?.reference) ||
+			!REFERENCE.test(request.reference.toString('hex'))
+		)
+			throw new Error(T.reference);
 		const storage = this.runtime!.storage;
 		const session =
 			typeof id === 'string' && /^[0-9a-f]{64}$/.test(id)
@@ -4081,7 +4132,6 @@ export class AssetConversionTransport {
 		if (!this.negotiated(id, session.peer)) throw new Error(NOT_NEGOTIATED);
 		if (this.attempts.has(id)) throw new Error(T.held);
 		if (this.recordOpen(id)) throw new Error(OTHER_ATTEMPT);
-		if (!Buffer.isBuffer(request?.reference)) throw new Error(T.reference);
 		const a = this.open(id, session.peer, true);
 		a.reference = request.reference.toString('hex');
 		const host = this.host;
@@ -4090,9 +4140,12 @@ export class AssetConversionTransport {
 			this.live(a);
 			let parent = this.preconditions(id);
 			const base = this.context(a, parent);
+			// From the read the check below makes, so terms a host builds from
+			// the context alone pass it (E1, A3.2).
+			const facts = this.facts(id, parent);
 			const proposed = await this.hostCall(() =>
 				host.conversionTerms(
-					{ ...base, parent: { ...base.parent } },
+					{ ...base, parent: { ...base.parent }, facts },
 					{
 						reference: Buffer.from(request.reference)
 					}
@@ -4139,9 +4192,10 @@ export class AssetConversionTransport {
 			if (floor) throw new Error(floor);
 			a.ctx = { ...base, attempt: Buffer.from(a.attempt) };
 			a.verified = true;
+			const ctx = this.termsCtx(a, parent);
 			const verdict = await this.hostCall(() =>
 				host.verifyConversionTerms(
-					this.ctxCopy(a),
+					ctx,
 					JSON.parse(JSON.stringify(terms)) as IAssetConversionTerms,
 					Buffer.from(a.digest!)
 				)
@@ -4159,6 +4213,11 @@ export class AssetConversionTransport {
 					if (a.state === 'announced') this.fail(a, WITHDRAWN);
 				})
 			);
+			return {
+				attempt: a.attempt.toString('hex'),
+				termsDigest: a.digest!.toString('hex'),
+				direction: terms.direction
+			};
 		} catch (error) {
 			if (!a.ended) this.end(a, message(error));
 			throw new Error(a.endText);
@@ -4731,9 +4790,10 @@ export class AssetConversionTransport {
 			if (floor) throw new Error(floor);
 			a.ctx = { ...this.context(a, parent), attempt: Buffer.from(a.attempt!) };
 			a.verified = true;
+			const ctx = this.termsCtx(a, parent);
 			const verdict = await this.hostCall(() =>
 				host.verifyConversionTerms(
-					this.ctxCopy(a),
+					ctx,
 					JSON.parse(JSON.stringify(a.terms)) as IAssetConversionTerms,
 					Buffer.from(a.digest!)
 				)
@@ -6514,6 +6574,39 @@ export class AssetConversionTransport {
 			commitmentFeeratePerKw: parent.commitmentFeeratePerKw,
 			...(reference !== undefined && { reference })
 		};
+	}
+
+	/**
+	 * The parent's facts (E1, A3.2), from their own expectation of `parent`
+	 * with every pair copied, so no object is shared with a check's
+	 * expectation, `a.ctx` or the other terms call's facts. The value and
+	 * the balances are the read's own, by role.
+	 */
+	private facts(
+		id: string,
+		parent: IAssetConversionParent
+	): IAssetConversionParentFacts {
+		const x = this.expectation(id, parent);
+		const local = String(parent.localBalanceMsat);
+		const remote = String(parent.remoteBalanceMsat);
+		return {
+			targetType: x.targetType,
+			dustLimitSats: { ...x.dustLimitSats },
+			maxAcceptedHtlcs: { ...x.maxAcceptedHtlcs },
+			commitmentFeeratePerKw: x.commitmentFeeratePerKw,
+			parentValueSats: String(parent.parentValueSats),
+			balanceMsat: parent.opener
+				? { opener: local, acceptor: remote }
+				: { opener: remote, acceptor: local }
+		};
+	}
+
+	/** The verify call's context: a copy of `a.ctx` with its own facts (E1, A3.3). */
+	private termsCtx(
+		a: IAttempt,
+		parent: IAssetConversionParent
+	): IAssetConversionTermsContext {
+		return { ...this.ctxCopy(a), facts: this.facts(a.id, parent) };
 	}
 
 	private context(

@@ -132,12 +132,14 @@ import {
 } from '../lightning/channel/splice-weight';
 import {
 	ASSET_CONVERSION_BUMP_TEXTS,
-	ASSET_CONVERSION_CANCEL_TEXTS
+	ASSET_CONVERSION_CANCEL_TEXTS,
+	ASSET_CONVERSION_START_TEXTS
 } from '../lightning/channel/asset-conversion-transport';
 import { FINAL_CONVERSION_TEXTS } from '../lightning/storage/final-conversion-exits';
 import type {
 	IConversionBumpResult,
-	IConversionCancelResult
+	IConversionCancelResult,
+	IConversionStartResult
 } from '../lightning/channel/asset-opening-provider';
 import {
 	COMPOSITE_SPLICE_RETENTION_MS,
@@ -2419,6 +2421,19 @@ const BUMP_REFUSALS: IConversionRefusals = {
 		ASSET_CONVERSION_BUMP_TEXTS.invalid
 	]
 };
+
+/**
+ * The start's refusals (#2151 E1, A2.2): every fixed text the transport
+ * names, and every text that begins "Asset conversion requires ", which in
+ * the engine is always a refusal.
+ */
+const START_REFUSALS: IConversionRefusals = {
+	exact: Object.values(ASSET_CONVERSION_START_TEXTS),
+	prefixed: ['Asset conversion requires ']
+};
+
+/** A start's agreement reference: 1 to 64 bytes in hex, either case (#2151 E1, A1.4). */
+const CONVERSION_REFERENCE = /^(?:[0-9a-fA-F]{2}){1,64}$/;
 
 /**
  * Whether an engine error is one of a conversion command's refusals
@@ -10885,6 +10900,45 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		broadcastOk?: boolean;
 	}> {
 		return this.node.rebroadcastClose(requireChannelIdHex(channelId));
+	}
+
+	/**
+	 * Start converting a generation 6 channel to its other type under the
+	 * host's agreement `reference`, 1 to 64 bytes in hex (#2151 E1, A1.4).
+	 * It resolves once the terms are sent. The checks run in the cancel's
+	 * order: the id, the reference (INVALID_PARAMS), the channel
+	 * (CHANNEL_NOT_FOUND), then the engine, whose refusals throw
+	 * CONVERSION_START_REFUSED with its text. Any other engine error is
+	 * rethrown as it is.
+	 */
+	async startConversion(
+		channelId: ChannelIdHex,
+		reference: string
+	): Promise<IConversionStartResult> {
+		const id = requireChannelIdHex(channelId);
+		if (typeof reference !== 'string' || !CONVERSION_REFERENCE.test(reference))
+			throw new BeignetError(
+				BeignetErrorCode.INVALID_PARAMS,
+				'reference must be 1 to 64 bytes in hex'
+			);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.startConversion(id, {
+				reference: Buffer.from(reference, 'hex')
+			});
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, START_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_START_REFUSED,
+					message
+				);
+			throw err;
+		}
 	}
 
 	/**

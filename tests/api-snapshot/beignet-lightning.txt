@@ -1866,6 +1866,7 @@ method channel.ChannelManager.setSpendCheck(check: chain.SpendCheck | undefined)
 method channel.ChannelManager.signCommitment(channelId: Buffer, signature: Buffer, htlcSignatures: Buffer[]): channel.ChannelResult
 method channel.ChannelManager.startAssetSplice(id: Buffer, options: channel.IStartAssetSplice): Promise<void>
 method channel.ChannelManager.startAssetSpliceUpdate(channelId: Buffer, changes: readonly channel.AssetUpdateChange[]): Promise<void>
+method channel.ChannelManager.startConversion(channelId: Buffer, request: { reference: Buffer; }): Promise<channel.IConversionStartResult>
 method channel.ChannelManager.startFinalSplice(id: Buffer, plan: FinalSplicePlan): void
 method channel.ChannelManager.stopAssetOpenings(): void
 method channel.ChannelManager.suspendAssetSpliceFunding(id: string, txid: string): void
@@ -2136,7 +2137,7 @@ method channel.IAssetConversionHost.abandonConversion(ctx: channel.IAssetConvers
 property channel.IAssetConversionHost.assetConversionVersion: 1
 method channel.IAssetConversionHost.confirmConversionFunding(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
 property channel.IAssetConversionHost.conversionFeerateMarginPerKw: number
-method channel.IAssetConversionHost.conversionTerms(ctx: Omit<channel.IAssetConversionContext, 'attempt'>, request: { reference: Buffer; }): Promise<channel.IAssetConversionTerms>
+method channel.IAssetConversionHost.conversionTerms(ctx: Omit<channel.IAssetConversionTermsContext, 'attempt'>, request: { reference: Buffer; }): Promise<channel.IAssetConversionTerms>
 method channel.IAssetConversionHost.describeConversion(ctx: channel.IAssetConversionContext, proposals: channel.AssetOpenPair<Buffer>, bitcoin: channel.IAssetConversionBitcoin): Promise<channel.IAssetConversionDescription>
 method channel.IAssetConversionHost.prepareConversion(ctx: channel.IAssetConversionContext, proposals: channel.AssetOpenPair<Buffer>, bitcoin: channel.IAssetConversionBitcoin, layoutDigest: Buffer): Promise<channel.IAssetConversionPlan>
 method channel.IAssetConversionHost.proposeConversion(ctx: channel.IAssetConversionContext, terms: channel.IAssetConversionTerms): Promise<Buffer>
@@ -2149,7 +2150,7 @@ method channel.IAssetConversionHost.signConversionExits(ctx: channel.IAssetConve
 method channel.IAssetConversionHost.signConversionFunding(ctx: channel.IAssetConversionContext, finalDigest: Buffer, unsigned: bitcoinjs-lib#Transaction, indices: number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
 method channel.IAssetConversionHost.verifyConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, shares: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetConversionExitEvidence>
 method channel.IAssetConversionHost.verifyConversionFunding(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
-method channel.IAssetConversionHost.verifyConversionTerms(ctx: channel.IAssetConversionContext, terms: channel.IAssetConversionTerms, digest: Buffer): Promise<boolean>
+method channel.IAssetConversionHost.verifyConversionTerms(ctx: channel.IAssetConversionTermsContext, terms: channel.IAssetConversionTerms, digest: Buffer): Promise<boolean>
 type channel.IAssetConversionHostBranch = { type: 'plain'; channelType: string; funding: IFinalFundingReference; local: IAssetSpliceHostHolder; remote: IAssetSpliceHostHolder; } | { type: 'asset'; channelType: string; funding: IFinalFundingReference; fundingRoot: Buffer; local: IAssetSpliceHostHolder; remote: IAssetSpliceHostHolder; }
 interface channel.IAssetConversionHostExitViews
 property channel.IAssetConversionHostExitViews.candidate: channel.IAssetConversionHostBranch
@@ -2166,6 +2167,13 @@ property channel.IAssetConversionMovement.assetId: string
 property channel.IAssetConversionMovement.from: 'initiator' | 'acceptor'
 property channel.IAssetConversionMovement.outputSerial: bigint
 property channel.IAssetConversionMovement.units: bigint
+interface channel.IAssetConversionParentFacts
+property channel.IAssetConversionParentFacts.balanceMsat: { opener: string; acceptor: string; }
+property channel.IAssetConversionParentFacts.commitmentFeeratePerKw: number
+property channel.IAssetConversionParentFacts.dustLimitSats: { opener: string; acceptor: string; }
+property channel.IAssetConversionParentFacts.maxAcceptedHtlcs: { opener: number; acceptor: number; }
+property channel.IAssetConversionParentFacts.parentValueSats: string
+property channel.IAssetConversionParentFacts.targetType: string
 interface channel.IAssetConversionPlan
 method channel.IAssetConversionPlan.authorize(consents: channel.AssetOpenPair<Buffer>): Promise<Buffer>
 method channel.IAssetConversionPlan.consent(): Promise<Buffer>
@@ -2198,6 +2206,8 @@ property channel.IAssetConversionTerms.parent: { txid: string; outputIndex: numb
 property channel.IAssetConversionTerms.targetType: string
 property channel.IAssetConversionTerms.units: { holder: 'opener' | 'acceptor'; issuances: { assetId: string; amount: string; }[]; }
 property channel.IAssetConversionTerms.version: 1
+interface channel.IAssetConversionTermsContext extends channel.IAssetConversionContext
+property channel.IAssetConversionTermsContext.facts: channel.IAssetConversionParentFacts
 interface channel.IAssetConversionWithdrawal
 property channel.IAssetConversionWithdrawal.assetId: string
 property channel.IAssetConversionWithdrawal.from: 'initiator' | 'acceptor'
@@ -2499,7 +2509,7 @@ method channel.IAuxiliaryDualFunding.confirmConversionFunding?(ctx: channel.IAss
 method channel.IAuxiliaryDualFunding.confirmFunding(candidate: IFinalOpeningCandidate, fundingProofs: Buffer): Promise<void>
 method channel.IAuxiliaryDualFunding.contribution(peer: string, isInitiator: boolean, openerSats: bigint): bigint | undefined
 property channel.IAuxiliaryDualFunding.conversionFeerateMarginPerKw?: number
-method channel.IAuxiliaryDualFunding.conversionTerms?(ctx: Omit<channel.IAssetConversionContext, 'attempt'>, request: { reference: Buffer; }): Promise<channel.IAssetConversionTerms>
+method channel.IAuxiliaryDualFunding.conversionTerms?(ctx: Omit<channel.IAssetConversionTermsContext, 'attempt'>, request: { reference: Buffer; }): Promise<channel.IAssetConversionTerms>
 method channel.IAuxiliaryDualFunding.describe(ctx: channel.IAssetOpenContext, proposals: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetOpenDescription>
 method channel.IAuxiliaryDualFunding.describeConversion?(ctx: channel.IAssetConversionContext, proposals: channel.AssetOpenPair<Buffer>, bitcoin: channel.IAssetConversionBitcoin): Promise<channel.IAssetConversionDescription>
 method channel.IAuxiliaryDualFunding.outputRecoveryReceipt?(channelId: string, parentTxid: string, outputIndex: number, payout: bitcoinjs-lib#Transaction): Buffer | undefined
@@ -2523,7 +2533,7 @@ method channel.IAuxiliaryDualFunding.signExits(ctx: channel.IAssetOpenExitContex
 method channel.IAuxiliaryDualFunding.signFunding(candidate: IFinalOpeningCandidate, fundingProofs: Buffer, tx: bitcoinjs-lib#Transaction, indices: readonly number[], prevouts: { scripts: Buffer[]; values: bigint[]; }): Promise<Buffer[][]>
 method channel.IAuxiliaryDualFunding.verifyConversionExits?(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, shares: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetConversionExitEvidence>
 method channel.IAuxiliaryDualFunding.verifyConversionFunding?(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
-method channel.IAuxiliaryDualFunding.verifyConversionTerms?(ctx: channel.IAssetConversionContext, terms: channel.IAssetConversionTerms, digest: Buffer): Promise<boolean>
+method channel.IAuxiliaryDualFunding.verifyConversionTerms?(ctx: channel.IAssetConversionTermsContext, terms: channel.IAssetConversionTerms, digest: Buffer): Promise<boolean>
 method channel.IAuxiliaryDualFunding.verifyExits(ctx: channel.IAssetOpenExitContext, signatures: channel.AssetOpenPair<Buffer>): Promise<{ local: channel.IAssetOpenExit; remote: channel.IAssetOpenExit; }>
 property channel.IAuxiliaryDualFunding.version: 1
 interface channel.IAuxiliaryForwardChannel
@@ -3020,6 +3030,12 @@ property channel.IConversionCancelResult.repeated: boolean
 property channel.IConversionCancelResult.revertsAtDepth: number
 property channel.IConversionCancelResult.satsPerVbyte: number
 property channel.IConversionCancelResult.spends: string[]
+interface channel.IConversionStartResult
+property channel.IConversionStartResult.attempt: string
+property channel.IConversionStartResult.channelId: string
+property channel.IConversionStartResult.direction: 'to-plain' | 'to-asset'
+property channel.IConversionStartResult.started: true
+property channel.IConversionStartResult.termsDigest: string
 interface channel.IDisconnectPeerAction
 property channel.IDisconnectPeerAction.reason: string
 property channel.IDisconnectPeerAction.recycle?: boolean
@@ -7409,6 +7425,7 @@ method node.LightningNode.startAssetSplice(channelId: Buffer, options: channel.I
 method node.LightningNode.startAssetSpliceUpdate(channelId: Buffer, changes: readonly channel.AssetUpdateChange[]): Promise<void>
 method node.LightningNode.startChainWatcher(): Promise<void>
 method node.LightningNode.startCompositeSpliceOut(request: node.ICompositeSpliceOutRequest): Promise<node.ICompositeSpliceStartResult>
+method node.LightningNode.startConversion(channelId: Buffer, request: { reference: Buffer; }): Promise<channel.IConversionStartResult>
 method node.LightningNode.startDirectFunding(): Promise<void>
 method node.LightningNode.startFforEpoch(channelIdHex: string, request: { voucherAmountsMsat: bigint[]; minPaymentMsat: bigint; settlementDeadline: number; voucherExpiry: number; feeBaseMsat: number; feeProportionalMillionths: number; epochId?: Buffer; witnessPeers?: Buffer[]; hashChain?: boolean; concurrent?: boolean; concurrentVersion?: 1 | 2; }): channel.ChannelResult
 method node.LightningNode.startSwapProvider(): Promise<void>

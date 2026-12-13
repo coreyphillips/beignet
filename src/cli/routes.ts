@@ -339,6 +339,10 @@ const ROUTE_TABLE = [
 	{ method: 'POST', path: '/channel/close-quote', scopes: ['readonly'] },
 	{ method: 'POST', path: '/channel/forceclose', scopes: [] },
 	{ method: 'POST', path: '/channel/rebroadcast-close', scopes: [] },
+	// #2151 E1: it starts a conversion that ends with a funding transaction,
+	// so admin only, as the cancel and the bump. A retry while one runs is
+	// refused as in progress, so it needs no idempotency key.
+	{ method: 'POST', path: '/channel/conversion-start', scopes: [] },
 	// #2151 Step 6c1: it spends this side's own coin, so admin only, as a
 	// force close. The engine answers a repeat with the recorded cancel, so
 	// it needs no idempotency key.

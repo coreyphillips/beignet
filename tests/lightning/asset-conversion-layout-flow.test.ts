@@ -70,7 +70,8 @@ import {
 	type ITermsOptions,
 	type IWireMessage,
 	readTerms,
-	sentTerms
+	sentTerms,
+	withoutFacts
 } from './helpers/conversion-managers';
 
 const PROPOSE = 'Asset conversion host could not propose';
@@ -342,8 +343,9 @@ describe('Asset conversion to the fence after layout_ack (#2151 step 3b, section
 				const bitcoins: IConversionBitcoin[] = [];
 				for (const side of [I, A]) {
 					const propose = call(side, 'proposeConversion');
+					// #2151 E1a (A3.3): only the terms calls carry the facts.
 					expect(propose.args[0], 'propose ctx').to.deep.equal(
-						call(side, 'verifyConversionTerms').args[0]
+						withoutFacts(call(side, 'verifyConversionTerms').args[0])
 					);
 					expect(propose.args[1], 'propose terms').to.deep.equal(
 						JSON.parse(id.bytes.toString())
@@ -1653,10 +1655,36 @@ describe('Copies of what the host is given and gives back (#2151 step 3b, v2.4 i
 		const p = await shared();
 		clean(p);
 		let given: unknown;
+		let engineFacts: unknown;
 		const start = await startWith(p, () => {
 			const terms = p.hosts[0].terms;
 			p.hosts[0].terms = (ctx, request): ReturnType<typeof terms> => {
-				given = JSON.parse(JSON.stringify(ctx));
+				// #2151 E1a (A3.2, S2): given is the context without its facts,
+				// and the host then overwrites every field of the facts in place.
+				given = withoutFacts(JSON.parse(JSON.stringify(ctx)));
+				engineFacts = JSON.parse(
+					JSON.stringify((ctx as unknown as { facts: unknown }).facts)
+				);
+				const f = (
+					ctx as unknown as {
+						facts: {
+							targetType: string;
+							dustLimitSats: Record<string, string>;
+							maxAcceptedHtlcs: Record<string, number>;
+							commitmentFeeratePerKw: number;
+							parentValueSats: string;
+							balanceMsat: Record<string, string>;
+						};
+					}
+				).facts;
+				for (const role of ['opener', 'acceptor']) {
+					f.dustLimitSats[role] = '1';
+					f.maxAcceptedHtlcs[role] = 1;
+					f.balanceMsat[role] = '1';
+				}
+				f.targetType = 'ee';
+				f.commitmentFeeratePerKw = 1;
+				f.parentValueSats = '1';
 				const c = ctx as unknown as Record<string, unknown> & {
 					parent: Record<string, unknown>;
 				};
@@ -1675,9 +1703,17 @@ describe('Copies of what the host is given and gives back (#2151 step 3b, v2.4 i
 			(c) => c.side === 0 && c.name !== 'conversionTerms'
 		);
 		for (const c of later) {
-			const { attempt, ...rest } = c.args[0] as Ctx;
+			const { attempt, facts, ...rest } = c.args[0] as Ctx & {
+				facts?: unknown;
+			};
 			expect(attempt, c.name).to.not.equal(undefined);
 			expect(JSON.parse(JSON.stringify(rest)), c.name).to.deep.equal(given);
+			if (c.name === 'verifyConversionTerms')
+				expect(
+					JSON.parse(JSON.stringify(facts)),
+					"the engine's facts"
+				).to.deep.equal(engineFacts);
+			else expect(facts, c.name + ' has no facts').to.equal(undefined);
 		}
 		// Since #2151 Step 4c1 the giver (the default terms' opener) asks its
 		// host to sign its funding before it is told the end.

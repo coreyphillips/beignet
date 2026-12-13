@@ -70,6 +70,7 @@ import {
 	ASSET_CONVERSION_BUMP_TEXTS,
 	ASSET_CONVERSION_CANCEL_TEXTS,
 	ASSET_CONVERSION_FUNDING_TEXTS,
+	ASSET_CONVERSION_START_TEXTS,
 	AssetConversionTransport,
 	completeAssetConversionHost,
 	type ConversionRevertKind,
@@ -78,7 +79,8 @@ import {
 } from './asset-conversion-transport';
 import type {
 	IConversionBumpResult,
-	IConversionCancelResult
+	IConversionCancelResult,
+	IConversionStartResult
 } from './asset-opening-provider';
 import {
 	CONVERSION_LOCK_TEXTS,
@@ -2389,6 +2391,25 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				? 'closed'
 				: 'other';
 		return { kind, text };
+	}
+
+	/**
+	 * Start converting a generation 6 channel to its other type under the
+	 * host's agreement `reference`, 1 to 64 bytes (#2151 E1, A1.2). Either
+	 * side may start. It resolves once the terms are sent, with the attempt
+	 * they were sent under, and rejects with the end's text when the attempt
+	 * ends before (`ASSET_CONVERSION_START_TEXTS`, and every text that begins
+	 * "Asset conversion requires ", are its refusals).
+	 */
+	async startConversion(
+		channelId: Buffer,
+		request: { reference: Buffer }
+	): Promise<IConversionStartResult> {
+		const conversion = this.assetConversion;
+		if (!conversion) throw new Error(ASSET_CONVERSION_START_TEXTS.notOffered);
+		const id = channelId.toString('hex');
+		const started = await conversion.start(id, request);
+		return { started: true, channelId: id, ...started };
 	}
 
 	/**
