@@ -28,9 +28,12 @@ import {
 	FENCE,
 	gateBarrier,
 	readReply,
+	replyMessage,
 	roleOf,
+	sentTerms,
 	sharedPair,
 	startConversion,
+	STUB_COIN,
 	storeTerms,
 	termsFrames,
 	termsIdentity,
@@ -56,7 +59,8 @@ type Status = Record<string, unknown>;
 const TEXTS = {
 	declined: 'Asset conversion host declined the terms',
 	otherAttempt: 'Another conversion of this channel is in progress',
-	busy: 'Asset conversion requires no pending splice'
+	busy: 'Asset conversion requires no pending splice',
+	notRecorded: 'Conversion attempt was not recorded'
 } as const;
 
 /** The transport members a status read must never call (S5). */
@@ -221,7 +225,7 @@ function plantRaw(
 	journal.append(scope, id, { sequence, hash }, event);
 }
 
-describe('Asset conversion status 1 (#2151 E1b, B6 U1: the listing field, M1, S4, S5, S6)', function () {
+describe('Asset conversion status 1 (#2151 E1b, B6 U1: the listing field)', function () {
 	this.timeout(120000);
 	const s = scratch('conversion-status-1-');
 	const pairs = { plain: sharedPair(s, 'plain') };
@@ -340,6 +344,80 @@ describe('Asset conversion status 1 (#2151 E1b, B6 U1: the listing field, M1, S4
 			reason: FENCE
 		});
 		expect(recordFields(p, 0).attempt).to.not.equal(second);
+		// B3 step 2 ranks above the store's own withdrawn record.
+		const third = await decline();
+		expect(statusOf(p, 0), 'the memory end over the store').to.deep.equal({
+			state: 'withdrawn',
+			attempt: third,
+			direction: 'to-asset',
+			giver: 'opener',
+			isInitiator: true,
+			reason: TEXTS.declined
+		});
+	});
+
+	it("N4: a peer's decline reason is kept in the canonical form, as the store's reasons are", async () => {
+		const p = await conversionPair(s, 'plain');
+		agreeOnTerms(p);
+		p.link.hold({ from: 0, name: 'conversion_terms' });
+		const mark = p.link.sent.length;
+		const t = await runStart(p, 0);
+		expect(t.error, 'the terms were sent').to.equal(undefined);
+		const wire = sentTerms(p, 0, mark);
+		p.link.clearRules();
+		p.link.held.splice(0);
+		p.link.inject(
+			1,
+			BEIGNET_CUSTOM_MESSAGE_TYPE,
+			replyMessage(
+				Buffer.from(wire.attempt, 'hex'),
+				Buffer.alloc(32),
+				'Peer says \u00e9 \\'
+			)
+		);
+		await settleLong(p);
+		expect(statusOf(p, 0), 'the decline, escaped').to.deep.equal({
+			state: 'withdrawn',
+			attempt: wire.attempt,
+			direction: 'to-asset',
+			giver: 'opener',
+			isInitiator: true,
+			reason: 'Peer says \\xc3\\xa9 \\x5c'
+		});
+	});
+
+	it('R3: a live attempt whose record write failed shows no agreement digest, and neither does its memory end', async () => {
+		const p = await conversionPair(s, 'plain');
+		agreeOnTerms(p);
+		const write = sinon
+			.stub(
+				p.stores[0] as unknown as {
+					recordConversionAttempt: (...a: unknown[]) => number;
+				},
+				'recordConversionAttempt'
+			)
+			.throws(new Error('status probe: the record write failed'));
+		p.link.hold({ from: 1, name: 'TX_ABORT' });
+		const t = await runStart(p, 0);
+		expect(t.error, 'the terms were sent').to.equal(undefined);
+		expect(write.called, 'the record was tried').to.equal(true);
+		const live = statusOf(p, 0)!;
+		expect(
+			[live.state, 'agreementDigest' in live, typeof live.attempt],
+			'aborting, unrecorded'
+		).to.deep.equal(['pending', false, 'string']);
+		write.restore();
+		p.link.clearRules();
+		p.link.release();
+		await settleLong(p);
+		expect(statusOf(p, 0), 'the memory end').to.deep.equal({
+			state: 'withdrawn',
+			attempt: live.attempt,
+			direction: 'to-asset',
+			giver: 'opener',
+			isInitiator: true,
+			reason: TEXTS.notRecorded
+		});
 	});
 
 	it("M1 and S5: the peer's terms on a released pair, at each side, leave the giver released and the taker funded; unanswered on the released giver; listing them calls none of the five side-effecting members", async () => {
@@ -371,6 +449,15 @@ describe('Asset conversion status 1 (#2151 E1b, B6 U1: the listing field, M1, S4
 			state: 'released',
 			...released(x, x.G),
 			unanswered: true
+		});
+		// The taker's late packet funds the giver: unanswered is shown on
+		// released only.
+		x.p.link.clearRules();
+		x.p.link.release();
+		await settleLong(x.p);
+		expect(statusOf(x.p, x.G), 'funded, not unanswered').to.deep.equal({
+			state: 'funded',
+			...released(x, x.G)
 		});
 		const calls: string[] = [];
 		const undo = [watchMembers(x.p, 0, calls), watchMembers(x.p, 1, calls)];
@@ -413,6 +500,26 @@ describe('Asset conversion status 1 (#2151 E1b, B6 U1: the listing field, M1, S4
 				expected[i]
 			);
 		}
+		// A later attempt that records and ends at the fence is the one named,
+		// not the adopted conversion of an earlier attempt.
+		STUB_COIN.salt = ' E1b status fence';
+		for (const h of r.p.hosts) h.fundingSigner = 'decline';
+		try {
+			expect((await runStart(r.p, 0)).error, 'the later start').to.equal(
+				undefined
+			);
+		} finally {
+			STUB_COIN.salt = '';
+		}
+		for (const i of [0, 1] as const)
+			expect(statusOf(r.p, i), 'side ' + i + ' names it').to.deep.equal({
+				state: 'withdrawn',
+				...recordFields(r.p, i),
+				reason: FENCE
+			});
+		expect(recordFields(r.p, 0).attempt).to.not.equal(
+			(expected[0] as Status).attempt
+		);
 	});
 
 	it('funded at both roles; the bump child; a conflict verdict on a funded side; cancelled with its txid, also conflicted (B3 step 3.1, call 3, R2)', async () => {

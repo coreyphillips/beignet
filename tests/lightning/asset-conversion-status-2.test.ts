@@ -165,9 +165,11 @@ describe('Asset conversion status 2 (#2151 E1b, B6 U2: the later states, two con
 		});
 	});
 
-	it('reverted, with the cancel txid at the side that cancelled and without it at the other, then with revertedConfirmed', async () => {
+	it('reverted, with the cancel txid at the side that cancelled and without it at the other, never conflicted after a verdict (R2), then with revertedConfirmed', async () => {
 		const x = await cancelPair(s, 'plain');
 		const cancel = await cancelled(x, x.G);
+		// R2: a verdict the revert follows is not shown.
+		expect(verdict(x, x.K), 'fixture: the taker verdict').to.equal('ok: true');
 		for (const i of [x.G, x.K])
 			expect(writeRevert(x, i), 'fixture: side ' + i + ' reverts').to.equal(
 				'ok'
