@@ -139,7 +139,8 @@ import { FINAL_CONVERSION_TEXTS } from '../lightning/storage/final-conversion-ex
 import type {
 	IConversionBumpResult,
 	IConversionCancelResult,
-	IConversionStartResult
+	IConversionStartResult,
+	IConversionStatus
 } from '../lightning/channel/asset-opening-provider';
 import {
 	COMPOSITE_SPLICE_RETENTION_MS,
@@ -11214,6 +11215,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		reestablishSecretMissing?: boolean;
 		restoreRevokedRisk?: boolean;
 		auxiliary?: true;
+		conversion?: IConversionStatus;
 		fundingUnaccounted?: boolean;
 		payThroughSplice?: boolean;
 		revertedSplices?: Array<{
@@ -11327,6 +11329,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.restoreRevokedRisk) info.restoreRevokedRisk = ch.restoreRevokedRisk;
 		// An asset channel says so, and no other row has the key.
 		if (ch.auxiliary) info.auxiliary = true;
+		// #2151 E1b (B1): the engine's status, every field a JSON primitive.
+		if (ch.conversion) info.conversion = { ...ch.conversion };
 		if (ch.fundingUnaccounted) info.fundingUnaccounted = ch.fundingUnaccounted;
 		if (ch.payThroughSplice !== undefined)
 			info.payThroughSplice = ch.payThroughSplice;
