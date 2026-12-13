@@ -727,6 +727,52 @@ export interface IConversionStartResult {
 }
 
 /**
+ * A final channel's conversion status on its listing row (#2151 E1b, B2),
+ * of its newest attempt. Ids and txids are lowercase hex, the txids in
+ * display order.
+ */
+export interface IConversionStatus {
+	state:
+		| 'pending'
+		| 'withdrawn'
+		| 'released'
+		| 'funded'
+		| 'cancelled'
+		| 'adopted'
+		| 'reverted'
+		| 'parent-closed'
+		| 'stuck'
+		| 'unreadable';
+	/** Absent for `unreadable` and for a live start before its terms pass the engine's checks. */
+	attempt?: string;
+	/** Absent for `unreadable` and for a live attempt before its parent read. */
+	direction?: 'to-plain' | 'to-asset';
+	/** The terms' quote giver and this side's role, with the attempt. */
+	giver?: 'opener' | 'acceptor';
+	isInitiator?: boolean;
+	/** The agreement digest this side sent in its `layout_ack`, from its record only. */
+	agreementDigest?: string;
+	/** The candidate's txid, from the release on. */
+	candidateTxid?: string;
+	/** `withdrawn` only: the end's text. A peer's decline is the peer's own text, so it is untrusted. */
+	reason?: string;
+	/** `pending` from the store only: the record is open and no live attempt holds it. */
+	orphan?: true;
+	/** `released` at the giver once the taker's packet went unanswered. */
+	unanswered?: true;
+	/** `released`, `funded` or `cancelled` only: our verdict is on disk, so a cancel is refused; one held only in memory is not shown. */
+	conflicted?: true;
+	/** This side's recorded fee-bump child. */
+	bumpTxid?: string;
+	/** This side's recorded cancel, in any state after it. */
+	cancelTxid?: string;
+	/** `adopted` only: the channel is held, so it is listed ERRORED. An earlier candidate's residual also holds it. */
+	held?: true;
+	/** `reverted` only: the reverted candidate confirmed later. */
+	revertedConfirmed?: true;
+}
+
+/**
  * A recorded bump (#2151 Step 6d, section 5). A repeat answers the one
  * recorded, with `repeated` set, and never signs another.
  */

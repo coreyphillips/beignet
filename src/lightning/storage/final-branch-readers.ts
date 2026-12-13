@@ -7,6 +7,7 @@
  * transport reads a conversion's parent the same way (#2151 step 3a), and
  * writes and reads its attempt records (#2151 Step 4a).
  */
+import type { IConversionStatus } from '../channel/asset-opening-provider';
 import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import type {
 	IConversionBumped,
@@ -329,6 +330,13 @@ export interface IFinalBranchReaders {
 	 * strictly, so its callers fail closed.
 	 */
 	conversionHeld(channelId: string): boolean;
+	/**
+	 * #2151 E1b (B3 step 3): the store's conversion status of the channel,
+	 * none when it has no attempt row (one count). Memoized by the row
+	 * counts of `conversion-attempt`, `conversion` and `channel-type` (S6);
+	 * it throws when a scope does not read, also from the memo.
+	 */
+	conversionStatusRecords(channelId: string): IConversionStatus | undefined;
 	/**
 	 * The outputs `finalChannelFundings` lists, each with its funding
 	 * reference and whether it is an aborted plain splice attempt's (#2151

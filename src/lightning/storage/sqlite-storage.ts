@@ -8,6 +8,7 @@ import { assetSpliceReestablish } from './asset-splice-reestablish';
 import { encodeSpliceLockedMessage } from '../message/splice';
 import { Transaction } from 'bitcoinjs-lib';
 import { isDeepStrictEqual } from 'util';
+import type { IConversionStatus } from '../channel/asset-opening-provider';
 import { assetSpliceFundingExits } from './asset-splice-funding-exits';
 import {
 	assetUpdateFundingMembers,
@@ -1578,6 +1579,8 @@ export class SqliteStorage implements IStorageBackend {
 				this.conversionOfFunding(id, txid),
 			typeLedgerHeight: (id): number | undefined => this.typeLedgerHeight(id),
 			conversionHeld: (id): boolean => this.conversionHeld(id),
+			conversionStatusRecords: (id): IConversionStatus | undefined =>
+				this.conversionStatusRecords(id),
 			finalFundingReferences: (id): IFinalFundingSource[] =>
 				this.finalFundingReferences(id),
 			assetConversionParent: (id, digest) =>
@@ -5483,6 +5486,109 @@ export class SqliteStorage implements IStorageBackend {
 		}
 		if ('error' in memo) throw memo.error;
 		return memo.held;
+	}
+
+	/** Each channel's last status fold, keyed by its three scopes' row counts (#2151 E1b, S6). */
+	private readonly conversionStatuses = new Map<
+		string,
+		{ key: string; status: IConversionStatus } | { key: string; error: unknown }
+	>();
+
+	/**
+	 * The store's conversion status of the channel (#2151 E1b, B3 step 3):
+	 * none with no attempt row, at one count. The fold is read again only
+	 * when a row count of `conversion-attempt`, `conversion` or
+	 * `channel-type` changed, so the listing on the payment and forward
+	 * paths does not parse the scopes each time (S6). A scope that does not
+	 * read throws, from the memo too.
+	 */
+	private conversionStatusRecords(
+		channelId: string
+	): IConversionStatus | undefined {
+		const attempts = this.conversionAttemptRows(channelId);
+		if (!attempts) return undefined;
+		const key = attempts + '/' + this.finalBranchRows(channelId);
+		let memo = this.conversionStatuses.get(channelId);
+		if (memo?.key !== key) {
+			try {
+				memo = { key, status: this.readConversionStatus(channelId) };
+			} catch (error) {
+				memo = { key, error };
+			}
+			this.conversionStatuses.set(channelId, memo);
+		}
+		if ('error' in memo) throw memo.error;
+		return { ...memo.status };
+	}
+
+	/**
+	 * B3 step 3's fold: R is the scope's last record with its withdrawal,
+	 * and C the released, undropped conversion of R's attempt. C's state
+	 * goes first, in the order its later rows close it; then R open is an
+	 * orphan (S4), since step 1 answers for every live attempt; then R's
+	 * withdrawal.
+	 */
+	private readConversionStatus(channelId: string): IConversionStatus {
+		const { events } = this.readConversionAttempts(
+			this.finalJournal(),
+			channelId
+		);
+		// The scope alternates a record and its withdrawal.
+		const last = events.at(-1);
+		const end = last?.kind === 'conversion-withdrawn' ? last : undefined;
+		const r = end ? events.at(-2) : last;
+		if (r?.kind !== 'conversion-attempt')
+			throw new Error(CONVERSION_ATTEMPT_TEXTS.invalid);
+		const base = {
+			attempt: r.attempt,
+			direction: r.direction,
+			giver: r.giver,
+			isInitiator: r.isInitiator,
+			agreementDigest: r.agreement
+		};
+		const c = this.finalConversions(channelId)
+			.filter(
+				(x): boolean =>
+					x.released && !x.dropped && x.funding?.attempt === r.attempt
+			)
+			.at(-1);
+		if (c?.funding) {
+			const state: IConversionStatus['state'] = c.stuck
+				? 'stuck'
+				: c.parentClosed
+				? 'parent-closed'
+				: c.reverted
+				? 'reverted'
+				: this.conversionAdopted(channelId, c)
+				? 'adopted'
+				: c.cancelled
+				? 'cancelled'
+				: // This side holds the signed candidate: the taker from its
+				// release, the giver from `conversion-funded`.
+				c.funding.role === 'taker' || c.funded !== undefined
+				? 'funded'
+				: 'released';
+			const txid = (hex: string): string => Transaction.fromHex(hex).getId();
+			return {
+				state,
+				...base,
+				candidateTxid: c.candidate.fundingTxid,
+				...(state === 'released' && c.unanswered && { unanswered: true }),
+				// R2: a verdict shows only where a cancel or a revert is ahead.
+				...(c.conflict &&
+					(state === 'released' ||
+						state === 'funded' ||
+						state === 'cancelled') && { conflicted: true }),
+				...(c.bumped && { bumpTxid: txid(c.bumped.transaction) }),
+				...(c.cancelled && { cancelTxid: txid(c.cancelled.transaction) }),
+				...(state === 'adopted' &&
+					this.conversionHeld(channelId) && { held: true }),
+				...(state === 'reverted' &&
+					c.revertedConfirmed && { revertedConfirmed: true })
+			};
+		}
+		if (!end) return { state: 'pending', ...base, orphan: true };
+		return { state: 'withdrawn', ...base, reason: end.reason };
 	}
 
 	private readConversionHeld(channelId: string): boolean {

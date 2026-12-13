@@ -9,6 +9,7 @@
 import type { IRoutingHintHop, Network } from '../invoice/types';
 import type { IBolt12Invoice } from '../offer/types';
 import type { IChannelConfig, ChannelState } from '../channel/types';
+import type { IConversionStatus } from '../channel/asset-opening-provider';
 import type {
 	IAuxiliaryChannelConfig,
 	IAuxiliaryPayment
@@ -1595,6 +1596,12 @@ export interface IChannelInfo {
 	 * is read with `getAuxiliaryChannelInfo`.
 	 */
 	auxiliary?: true;
+	/**
+	 * A final channel's asset conversion status (#2151 E1b), absent while it
+	 * has no conversion attempt. It names the newest attempt only, and the
+	 * current type is `channelType`.
+	 */
+	conversion?: IConversionStatus;
 }
 
 /**
