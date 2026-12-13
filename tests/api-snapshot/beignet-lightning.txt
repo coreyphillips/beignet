@@ -1400,6 +1400,7 @@ method channel.Channel.closingBlockedBy(): 'pending HTLCs' | 'pending updates' |
 method channel.Channel.createFundingCreated(fundingTxid: Buffer, fundingOutputIndex: number, signature: Buffer, partialSignatureWithNonce?: Buffer): channel.ChannelAction[]
 method channel.Channel.createReestablish(): channel.ChannelAction[]
 method channel.Channel.dropAuxiliaryHtlcDecision(htlcId: bigint): void
+method channel.Channel.dropRefusedSpliceInInputs(inputs: channel.ISpliceWalletInput[]): void
 method channel.Channel.dropUnsignedHeldAdds(): channel.IAbandonedLocalAdd[]
 method channel.Channel.exitQuiescence(): channel.ChannelAction[]
 method channel.Channel.failFromMalformedPeerMessage(reason: string): channel.ChannelAction[]
@@ -1620,7 +1621,7 @@ method channel.Channel.setLocalNodeIdLower(lower: boolean): void
 method channel.Channel.setMaxFundingSatoshis(max: bigint): void
 method channel.Channel.setSigner(signer: keys.ISigner): void
 method channel.Channel.setSimpleClose(simple: boolean): void
-method channel.Channel.setSpliceInInputs(inputs: channel.ISpliceWalletInput[], changeScript: Buffer, options?: { lockAtDepth?: number; }): void
+method channel.Channel.setSpliceInInputs(inputs: channel.ISpliceWalletInput[], changeScript: Buffer, options?: { lockAtDepth?: number; pledged?: boolean; }): void
 method channel.Channel.setSpliceNegotiated(negotiated: boolean): void
 method channel.Channel.setSpliceOutDestination(script: Buffer, sats: bigint): void
 method channel.Channel.setTaprootClosingCache(cache: channel.ITaprootClosingCache | null): void

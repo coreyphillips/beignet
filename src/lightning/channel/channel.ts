@@ -1334,6 +1334,12 @@ export class Channel {
 		 * stfu answer was pending). Absent: the channel type decides.
 		 */
 		lockAtDepth?: number;
+		/**
+		 * Issue #2227: the funding provider pledged these inputs for this
+		 * request (spliceIn's own selection). Cleared once the set is handed
+		 * back, so a set reached through two references is released once.
+		 */
+		pledged?: boolean;
 	} | null = null;
 	/**
 	 * Issue #760: the depth the CURRENT splice negotiation locks at, on both
@@ -1411,8 +1417,8 @@ export class Channel {
 	/**
 	 * Wallet inputs selected to raise our funding contribution that no attempt
 	 * ended up spending (the request was refused, lost to a disconnect, or
-	 * rolled back). Drained by the manager, which asks the wallet to release
-	 * their pledges.
+	 * rolled back), and a dead splice-in's pledged inputs (issue #2227).
+	 * Drained by the manager, which asks the wallet to release their pledges.
 	 */
 	private _danglingV2TopUpInputs: ISpliceWalletInput[] = [];
 	// Our un-echoed tx_abort of a RECORDED v2 open. Connection scoped: the
@@ -11567,7 +11573,12 @@ export class Channel {
 		) {
 			return false;
 		}
-		// A failed channel can't be mid-splice or quiescent.
+		// A failed channel can't be mid-splice or quiescent. A splice-in that
+		// dies here before our tx_signatures leave hands its coins back
+		// (issue #2227). Read before the reset clears the sent flag; the
+		// in-flight record, which this keeps, says the same.
+		this._stashSpliceInPledges(this._pendingSplice?.spliceInInputs);
+		this._stashSpliceInPledges(this._spliceInInputs);
 		this._spliceSession?.abort('channel failed by peer error');
 		this._spliceSession = null;
 		this._resetSpliceDriver();
@@ -11820,8 +11831,10 @@ export class Channel {
 		}
 
 		// A disconnect aborts any quiescence handshake, so a splice we were waiting
-		// to start can never fire. Drop it rather than leave it dangling. The
-		// same for a conflict revert request (issue #760): the reconnect re-asks.
+		// to start can never fire. Drop it rather than leave it dangling, and
+		// hand its pledged coins back (issue #2227). The same for a conflict
+		// revert request (issue #760): the reconnect re-asks.
+		this._stashSpliceInPledges(this._pendingSplice?.spliceInInputs);
 		this._pendingSplice = null;
 		this._pendingConflictRequest = null;
 
@@ -11893,6 +11906,7 @@ export class Channel {
 			if (!keep) {
 				this._spliceSession?.abort('disconnect during splice negotiation');
 				this._spliceSession = null;
+				this._stashSpliceInPledges(this._spliceInInputs);
 				this._resetSpliceDriver();
 				this._state.state = this._state.preSpliceState ?? ChannelState.NORMAL;
 				this._state.preSpliceState = null;
@@ -14762,8 +14776,9 @@ export class Channel {
 			this._pendingSplice = null;
 			// The dead request's wallet configuration dies with it: stale
 			// splice-in inputs would otherwise leak into the contributions of
-			// a later splice (e.g. a splice-out), and clearing them lets the
-			// wallet's pledge TTL free the coins.
+			// a later splice (e.g. a splice-out). Its pledged coins go back to
+			// the wallet now rather than at the pledge TTL (issue #2227).
+			this._stashSpliceInPledges(lost.spliceInInputs);
 			this._resetSpliceDriver();
 			if (!lost.cancelled) {
 				actions.push({
@@ -15591,12 +15606,16 @@ export class Channel {
 	 * Record the wallet inputs + change script funding a splice-in. Called by the
 	 * node (which sourced the UTXOs from its on-chain wallet) before initiating.
 	 * Clears the other direction, and defers to a running splice, for the same
-	 * reasons as setSpliceOutDestination.
+	 * reasons as setSpliceOutDestination. `pledged`: the funding provider froze
+	 * these inputs for this request, so the channel hands them back if the
+	 * request or its session dies before our tx_signatures leave (issue
+	 * #2227). Caller-supplied inputs leave it unset: the host owns their
+	 * freezing.
 	 */
 	setSpliceInInputs(
 		inputs: ISpliceWalletInput[],
 		changeScript: Buffer,
-		options: { lockAtDepth?: number } = {}
+		options: { lockAtDepth?: number; pledged?: boolean } = {}
 	): void {
 		if (this._state.state !== ChannelState.NORMAL) return;
 		this._spliceOutDestination = null;
@@ -15612,9 +15631,45 @@ export class Channel {
 			changeScript,
 			...(options.lockAtDepth !== undefined
 				? { lockAtDepth: options.lockAtDepth }
-				: {})
+				: {}),
+			...(options.pledged ? { pledged: true } : {})
 		};
 		this._spliceLockAtDepth = null;
+	}
+
+	/**
+	 * Forget a splice-in request initiateSplice refused (issue #2227). Its
+	 * caller releases the coins, so the set must not stay where a later splice
+	 * could contribute it or a later drop hand it back twice. Only the set
+	 * holding exactly these inputs goes: a running or parked splice keeps its
+	 * own.
+	 */
+	dropRefusedSpliceInInputs(inputs: ISpliceWalletInput[]): void {
+		if (this._spliceInInputs?.inputs === inputs) this._spliceInInputs = null;
+	}
+
+	/**
+	 * Hand a dead request's pledged inputs to the dangling stash the manager
+	 * drains into releaseInputPledges (issue #2227), as a dropped v2 top-up
+	 * is. External inputs stay out: a third party owns them. Never once our
+	 * tx_signatures have left, when the splice tx may confirm, nor once the
+	 * peer's have arrived: a record holding them can still be completed.
+	 */
+	private _stashSpliceInPledges(
+		request?: { inputs: ISpliceWalletInput[]; pledged?: boolean } | null
+	): void {
+		if (
+			!request?.pledged ||
+			this._spliceSentTxSigs ||
+			this._state.spliceInFlight?.sentTxSignatures ||
+			this._state.spliceInFlight?.receivedTxSignatures
+		) {
+			return;
+		}
+		request.pledged = false;
+		this._stashTopUpInputs(
+			request.inputs.filter((input): boolean => !input.external)
+		);
 	}
 
 	/**
@@ -16589,6 +16644,8 @@ export class Channel {
 			if (this._pendingSplice) {
 				if (this._pendingSplice.cancelled) return [];
 				this._pendingSplice.cancelled = true;
+				// Its unwind never contributes an input, so the coins go back now.
+				this._stashSpliceInPledges(this._pendingSplice.spliceInInputs);
 				return [this._spliceAbortedAction(reason)];
 			}
 			// An unsigned in-flight record without a live session (restored from
@@ -16656,6 +16713,8 @@ export class Channel {
 		this._state.quiescenceState = QuiescenceState.NORMAL;
 		this._state.quiescenceInitiator = false;
 
+		// Our wallet witnesses never left, so nothing can spend the coins.
+		this._stashSpliceInPledges(this._spliceInInputs);
 		this._spliceSession = null;
 		this._resetSpliceDriver();
 		// An unsigned in-flight record (created at the commitment round for
@@ -23940,9 +23999,10 @@ export class Channel {
 
 	/**
 	 * Wallet inputs this channel selected for a contribution raise that never
-	 * became part of an attempt. The manager drains this and asks the wallet
-	 * to unfreeze them; the provider's pledge TTL is the backstop for windows
-	 * no drain reaches (a crash between selection and registration).
+	 * became part of an attempt, or for a splice-in that died before our
+	 * tx_signatures left (issue #2227). The manager drains this and asks the
+	 * wallet to unfreeze them; the provider's pledge TTL is the backstop for
+	 * windows no drain reaches (a crash between selection and registration).
 	 */
 	takeDanglingV2TopUpPledgeOutpoints(
 		clear = true
