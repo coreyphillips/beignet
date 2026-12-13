@@ -11573,7 +11573,12 @@ export class Channel {
 		) {
 			return false;
 		}
-		// A failed channel can't be mid-splice or quiescent.
+		// A failed channel can't be mid-splice or quiescent. A splice-in that
+		// dies here before our tx_signatures leave hands its coins back
+		// (issue #2227). Read before the reset clears the sent flag; the
+		// in-flight record, which this keeps, says the same.
+		this._stashSpliceInPledges(this._pendingSplice?.spliceInInputs);
+		this._stashSpliceInPledges(this._spliceInInputs);
 		this._spliceSession?.abort('channel failed by peer error');
 		this._spliceSession = null;
 		this._resetSpliceDriver();
@@ -15647,7 +15652,8 @@ export class Channel {
 	 * Hand a dead request's pledged inputs to the dangling stash the manager
 	 * drains into releaseInputPledges (issue #2227), as a dropped v2 top-up
 	 * is. External inputs stay out: a third party owns them. Never once our
-	 * tx_signatures have left, when the splice tx may confirm.
+	 * tx_signatures have left, when the splice tx may confirm, nor once the
+	 * peer's have arrived: a record holding them can still be completed.
 	 */
 	private _stashSpliceInPledges(
 		request?: { inputs: ISpliceWalletInput[]; pledged?: boolean } | null
@@ -15655,7 +15661,8 @@ export class Channel {
 		if (
 			!request?.pledged ||
 			this._spliceSentTxSigs ||
-			this._state.spliceInFlight?.sentTxSignatures
+			this._state.spliceInFlight?.sentTxSignatures ||
+			this._state.spliceInFlight?.receivedTxSignatures
 		) {
 			return;
 		}
