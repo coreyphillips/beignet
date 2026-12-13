@@ -1185,6 +1185,18 @@ interface ChannelInfo {
   pendingSpliceTxid?: string;              // the in-flight splice's txid, display order; present exactly when pendingSpliceLocalBalanceSats is (issue #1060)
   previousFundingTxids?: string[];         // fundings retired by adopted splices, oldest first, display order; absent when never spliced (issue #1060)
   lockedFundingTxids?: string[];           // fundings this channel locked (both channel_ready, or both splice_locked), oldest first, display order; kept through close. Not listed or absent means not known, not never locked: a channel from an earlier version is seeded only with what its stored state proves. On a zero-conf channel a lock comes before confirmation (issue #1899)
+  conversion?: {            // a final channel's asset conversion status, its newest attempt; absent with none (#2151 E1b)
+    state: 'pending' | 'withdrawn' | 'released' | 'funded' | 'cancelled'
+      | 'adopted' | 'reverted' | 'parent-closed' | 'stuck' | 'unreadable';
+    attempt?: string; direction?: 'to-plain' | 'to-asset';
+    giver?: 'opener' | 'acceptor'; isInitiator?: boolean;
+    agreementDigest?: string; candidateTxid?: string;
+    reason?: string;        // withdrawn only; a peer's decline is untrusted text
+    orphan?: true;          // pending only: an open record no attempt holds
+    unanswered?: true; conflicted?: true; bumpTxid?: string; cancelTxid?: string;
+    held?: true;            // adopted only: listed ERRORED
+    revertedConfirmed?: true;
+  };
   closeStatus?: {           // present for closing/closed channels
     closer: 'local' | 'remote' | 'cooperative' | 'unknown';
     reason?: string;        // 'user' or an automatic close code; absent for peer closes
@@ -2056,7 +2068,8 @@ beignet channel conversion-start <channelId> <reference>
 # The start is not cancelled when its caller goes away. A retry while it runs
 # is refused with "A conversion of this channel is in progress" (409), and the
 # first start goes on. A retry after the attempt ended starts a new attempt
-# under the same reference.
+# under the same reference. GET /channel's conversion is pending with its
+# attempt, and an end before its record is withdrawn with the reason.
 beignet channel conversion-bump <channelId> [--sats-per-vbyte <n>]
 # Raises the fee of the channel's released asset conversion: the host signs a
 # child that spends this side's own output of the candidate, so the candidate

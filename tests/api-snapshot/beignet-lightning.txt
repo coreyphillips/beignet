@@ -3036,6 +3036,22 @@ property channel.IConversionStartResult.channelId: string
 property channel.IConversionStartResult.direction: 'to-plain' | 'to-asset'
 property channel.IConversionStartResult.started: true
 property channel.IConversionStartResult.termsDigest: string
+interface channel.IConversionStatus
+property channel.IConversionStatus.agreementDigest?: string
+property channel.IConversionStatus.attempt?: string
+property channel.IConversionStatus.bumpTxid?: string
+property channel.IConversionStatus.cancelTxid?: string
+property channel.IConversionStatus.candidateTxid?: string
+property channel.IConversionStatus.conflicted?: true
+property channel.IConversionStatus.direction?: 'to-plain' | 'to-asset'
+property channel.IConversionStatus.giver?: 'opener' | 'acceptor'
+property channel.IConversionStatus.held?: true
+property channel.IConversionStatus.isInitiator?: boolean
+property channel.IConversionStatus.orphan?: true
+property channel.IConversionStatus.reason?: string
+property channel.IConversionStatus.revertedConfirmed?: true
+property channel.IConversionStatus.state: 'pending' | 'withdrawn' | 'released' | 'funded' | 'cancelled' | 'adopted' | 'reverted' | 'parent-closed' | 'stuck' | 'unreadable'
+property channel.IConversionStatus.unanswered?: true
 interface channel.IDisconnectPeerAction
 property channel.IDisconnectPeerAction.reason: string
 property channel.IDisconnectPeerAction.recycle?: boolean
@@ -6596,6 +6612,7 @@ property node.IChannelInfo.channelId: Buffer
 property node.IChannelInfo.channelType: Buffer | null
 property node.IChannelInfo.closeStatus?: node.ICloseStatus
 property node.IChannelInfo.cltvExpiryDelta?: number
+property node.IChannelInfo.conversion?: channel.IConversionStatus
 property node.IChannelInfo.feeBaseMsat?: number
 property node.IChannelInfo.feeProportionalMillionths?: number
 property node.IChannelInfo.feeratePerKw?: number

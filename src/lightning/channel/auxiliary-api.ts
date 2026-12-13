@@ -109,8 +109,9 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 	// assetConversion:v1 runs the whole conversion, from the agreement
 	// through signing, release, adoption, its ends and its restore (#2151
 	// Steps 1 to 7), started by the public `startConversion`, with the
-	// parent's facts in the terms contexts (E1). It stays declared until
-	// Step 8's acceptance run makes it a surface.
+	// parent's facts in the terms contexts and the listing's `conversion`
+	// status (E1). It stays declared until Step 8's acceptance run makes it
+	// a surface.
 	declared: Object.freeze(['assetConversion:v1'] as const)
 });
 
