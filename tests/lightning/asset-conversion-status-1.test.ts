@@ -386,6 +386,24 @@ describe('Asset conversion status 1 (#2151 E1b, B6 U1: the listing field)', func
 		});
 	});
 
+	it("R3: the acceptor's live attempt shows no attempt, giver or role at its barrier, while its id is still the peer's", async () => {
+		const p = await conversionPair(s, 'plain');
+		agreeOnTerms(p);
+		const barrier = gateBarrier(p, 1);
+		const start = track(
+			startConversion(p.managers[0], p.channelId, { reference: REF })
+		);
+		await p.settle();
+		await start.done;
+		expect(start.error, 'the terms were sent').to.equal(undefined);
+		expect(statusOf(p, 1), 'the acceptor at its barrier').to.deep.equal({
+			state: 'pending'
+		});
+		barrier();
+		await settleLong(p);
+		expect(statusOf(p, 1)?.state, 'it went on').to.equal('withdrawn');
+	});
+
 	it('R3: a live attempt whose record write failed shows no agreement digest, and neither does its memory end', async () => {
 		const p = await conversionPair(s, 'plain');
 		agreeOnTerms(p);

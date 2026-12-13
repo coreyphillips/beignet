@@ -108,7 +108,7 @@ describe('Asset conversion status 2 (#2151 E1b, B6 U2: the later states, two con
 		STUB_COIN.salt = '';
 	});
 
-	it('adopted with held after a reconcile, the giver still funded; then stuck, with the cancel txid the taker recorded (B3 step 3.1, N6)', async () => {
+	it('adopted with held after a reconcile, the giver still funded; then stuck, still held, with the cancel txid the taker recorded (B3 step 3.1, N6)', async () => {
 		const x = await eWorld(s, 'plain', {}, async (y): Promise<void> => {
 			await cancelled(y, y.K);
 		});
@@ -125,10 +125,11 @@ describe('Asset conversion status 2 (#2151 E1b, B6 U2: the later states, two con
 		});
 		stuckVerdict(x, x.K, stuckConflict(x, factsOf(x, x.G).localInputs[0]));
 		await settleLong(x.p);
-		expect(statusOf(x.p, x.K), 'stuck over adopted').to.deep.equal({
+		expect(statusOf(x.p, x.K), 'stuck over adopted, still held').to.deep.equal({
 			state: 'stuck',
 			...released(x, x.K),
-			cancelTxid: cancel
+			cancelTxid: cancel,
+			held: true
 		});
 	});
 
@@ -165,7 +166,7 @@ describe('Asset conversion status 2 (#2151 E1b, B6 U2: the later states, two con
 		});
 	});
 
-	it('reverted, with the cancel txid at the side that cancelled and without it at the other, never conflicted after a verdict (R2), then with revertedConfirmed', async () => {
+	it('reverted, with the cancel txid at the side that cancelled and without it at the other, never conflicted after a verdict (R2), then with revertedConfirmed and held (N6)', async () => {
 		const x = await cancelPair(s, 'plain');
 		const cancel = await cancelled(x, x.G);
 		// R2: a verdict the revert follows is not shown.
@@ -199,10 +200,11 @@ describe('Asset conversion status 2 (#2151 E1b, B6 U2: the later states, two con
 			PAIR_HEIGHT + 20
 		);
 		expect(residual, 'fixture: the residual row').to.equal(true);
-		expect(statusOf(x.p, x.K), 'the residual').to.deep.equal({
+		expect(statusOf(x.p, x.K), 'the residual holds the channel').to.deep.equal({
 			state: 'reverted',
 			...released(x, x.K),
-			revertedConfirmed: true
+			revertedConfirmed: true,
+			held: true
 		});
 	});
 

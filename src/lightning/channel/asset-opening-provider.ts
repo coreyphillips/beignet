@@ -743,7 +743,7 @@ export interface IConversionStatus {
 		| 'parent-closed'
 		| 'stuck'
 		| 'unreadable';
-	/** Absent for `unreadable` and for a live start before its terms pass the engine's checks. */
+	/** Absent for `unreadable` and for a live attempt before its terms pass the engine's checks. */
 	attempt?: string;
 	/** Absent for `unreadable` and for a live attempt before its parent read. */
 	direction?: 'to-plain' | 'to-asset';
@@ -766,7 +766,7 @@ export interface IConversionStatus {
 	bumpTxid?: string;
 	/** This side's recorded cancel, in any state after it. */
 	cancelTxid?: string;
-	/** `adopted` only: the channel is held, so it is listed ERRORED. An earlier candidate's residual also holds it. */
+	/** From the records: the conversion holds the channel, so it is listed ERRORED (after a reconcile, also once stuck, or a reverted candidate's residual, an earlier conversion's too). */
 	held?: true;
 	/** `reverted` only: the reverted candidate confirmed later. */
 	revertedConfirmed?: true;

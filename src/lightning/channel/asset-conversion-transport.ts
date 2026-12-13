@@ -1191,9 +1191,12 @@ export class AssetConversionTransport {
 			if (a && !a.ended)
 				return {
 					state: 'pending',
-					// R3: each field from the step that makes it.
+					// R3: each field from the step that makes it. An acceptor's id
+					// is the peer's until its parent read, which its id check
+					// follows in the same turn.
 					...(a.attempt &&
-						a.terms && {
+						a.terms &&
+						(a.initiator || a.direction) && {
 							attempt: a.attempt.toString('hex'),
 							giver: a.terms.giver,
 							isInitiator: a.initiator

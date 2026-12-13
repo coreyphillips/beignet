@@ -5544,7 +5544,11 @@ export class SqliteStorage implements IStorageBackend {
 			direction: r.direction,
 			giver: r.giver,
 			isInitiator: r.isInitiator,
-			agreementDigest: r.agreement
+			agreementDigest: r.agreement,
+			// N6: the hold lists the channel ERRORED whatever the newest
+			// attempt's state: a reconcile after its adoption, also once stuck,
+			// or a reverted candidate's residual, an earlier conversion's too.
+			...(this.conversionHeld(channelId) && { held: true as const })
 		};
 		const c = this.finalConversions(channelId)
 			.filter(
@@ -5581,8 +5585,6 @@ export class SqliteStorage implements IStorageBackend {
 						state === 'cancelled') && { conflicted: true }),
 				...(c.bumped && { bumpTxid: txid(c.bumped.transaction) }),
 				...(c.cancelled && { cancelTxid: txid(c.cancelled.transaction) }),
-				...(state === 'adopted' &&
-					this.conversionHeld(channelId) && { held: true }),
 				...(state === 'reverted' &&
 					c.revertedConfirmed && { revertedConfirmed: true })
 			};

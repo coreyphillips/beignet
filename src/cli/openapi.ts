@@ -6487,7 +6487,8 @@ export function getOpenApiSpec(): Record<string, unknown> {
 								cancelTxid: { type: 'string' },
 								held: {
 									type: 'boolean',
-									description: 'adopted only: the channel is listed ERRORED'
+									description:
+										"the conversion holds the channel, so it is listed ERRORED: after a reconcile, also once stuck, or a reverted candidate's residual"
 								},
 								revertedConfirmed: { type: 'boolean' }
 							}

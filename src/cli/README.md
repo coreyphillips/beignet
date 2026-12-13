@@ -1194,7 +1194,7 @@ interface ChannelInfo {
     reason?: string;        // withdrawn only; a peer's decline is untrusted text
     orphan?: true;          // pending only: an open record no attempt holds
     unanswered?: true; conflicted?: true; bumpTxid?: string; cancelTxid?: string;
-    held?: true;            // adopted only: listed ERRORED
+    held?: true;            // the conversion holds the channel: listed ERRORED
     revertedConfirmed?: true;
   };
   closeStatus?: {           // present for closing/closed channels
