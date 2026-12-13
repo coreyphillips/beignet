@@ -1,6 +1,6 @@
 # Converting a channel between an asset channel and a plain channel
 
-The design for two Beignet peers, issue [#2151](https://github.com/coreyphillips/beignet/issues/2151). It is implemented for regtest, where final wallets run, and its acceptance cases ran there in Step 8 ("Run in Step 8", below).
+The design for two Beignet peers, issue [#2151](https://github.com/coreyphillips/beignet/issues/2151). It is implemented for regtest, where final wallets run, and its acceptance run passed there in Step 8; "Run in Step 8", below, names what it left to unit tests and to the wallet host.
 
 A conversion splice spends a channel's funding output and creates a funding output of the other type in one transaction:
 - an asset channel becomes a plain Taproot channel; or
@@ -185,7 +185,7 @@ The five steps of [From proposal to a spendable splice](ASSET-SPLICING.md#from-p
 5. **Sign and broadcast.**
    - **Expiry.** Immediately before a peer releases its funding witness, its host checks again that the agreement has not expired, beside the existing currency check of the attempt. If it has, the peer sends `tx_abort`.
    - **The order.** The order of `tx_signatures` is fixed by role, not by contribution: the quote giver sends first. The taker then holds the complete transaction, broadcasts it at once and sends its own. Today the splice initiator, whose contribution includes the shared input, almost always sends second.
-   - **The giver's timeout.** It is longer than the taker's own work before it signs: today the second sender checks that the inputs are unspent only after the first sender's `tx_signatures` arrive, retrying for about 12 seconds (`src/lightning/channel/asset-splice-signature-round.ts`), then its host signs. A disconnect before the taker released ends the taker's attempt: at the reestablish the taker answers the giver's `channel_reestablish`, which names the candidate, with `tx_abort` ("Asset conversion candidate is not funded here"), and the giver cancels by its timeout. Once the taker has released, it replays its own packet at the reestablish, byte for byte (see "Replay" below; Step 8's regtest showed both, in each direction). When the timeout passes, the giver first looks for the candidate in its mempool and on chain, and takes the taker's witness from it if it is there. Only otherwise does it treat the candidate as publishable and cancel it (below).
+   - **The giver's timeout.** It is longer than the taker's own work before it signs: today the second sender checks that the inputs are unspent only after the first sender's `tx_signatures` arrive, retrying for about 12 seconds (`src/lightning/channel/asset-splice-signature-round.ts`), then its host signs. A disconnect before the taker released ends the taker's attempt: at the reestablish the taker answers the giver's `channel_reestablish`, which names the candidate, with `tx_abort` ("Asset conversion candidate is not funded here"), and the giver does not wait for its reply timer: at that `tx_abort` it records the conversion unanswered, finds the candidate neither in its mempool nor on chain, and cancels it, as at its timeout (Step 6c1, below). Once the taker has released, it replays its own packet at the reestablish, byte for byte (see "Replay" below; Step 8's regtest showed both, in each direction). When the timeout passes, the giver first looks for the candidate in its mempool and on chain, and takes the taker's witness from it if it is there. Only otherwise does it treat the candidate as publishable and cancel it (below).
    - **After a witness leaves.** The expiry has no force on chain, and hosts take a late confirmation as the trade agreed.
    - **In place (Step 4c1)** (`src/lightning/channel/asset-conversion-transport.ts`, `src/lightning/channel/final-splice-funding.ts`).
      - **The giver's input.** Layout check 14 refuses a layout with no wallet input of the quote giver ("Asset conversion layout has no input from the quote giver"), in both directions, at both sides, before `layout_ack`.
@@ -437,6 +437,7 @@ In every case, compare the actual outpoints, the per-issuance receipts and the s
 **Run in Step 8.** These cases ran on regtest in both directions, between two engine peers with the engine's test host, and passed. After each adoption, revert and close, the outpoints and the spendable balances of both peers were compared against the agreed terms. Two parts stay in unit tests: a peer of generation 4 or 5, since the test host cannot fund a generation 5 asset opening, and the carrier rule at the smallest balances to an asset. The test host keeps no receipts or backups, so the wallet host's own regtest, the gate before an app enables conversion, still proves:
 - the per-issuance receipts;
 - the withdrawal receipts;
+- the settling of withdrawals and asset inputs when a reverted candidate confirms;
 - its backup of receipts and era locators;
 - payments with a real host.
 

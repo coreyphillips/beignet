@@ -518,7 +518,7 @@ Rounds wait while the splice is built (`asset-splice-update-batch.ts:296-304`), 
   - an HTLC of the new era held across a hold after adoption;
   - a restore with an HTLC in flight on an asset era.
 
-  They ran in Step 8's acceptance, on regtest in both directions with the engine's payments test host, and passed. Three parts stay in unit tests: the three-node asset forward of the first, the second's outbox change and undelivered delivery on a plain parent, and the fourth after a conversion to bitcoin (an HTLC in flight on the plain era).
+  They ran in Step 8's acceptance, on regtest in both directions, and passed: the first, and the second's outbox change and undelivered delivery, with the engine's payments test host over its conversion test host, and the second's HTLC, the third and the fourth with the conversion test host alone. Three parts stay in unit tests: the three-node asset forward of the first, the second's outbox change and undelivered delivery on a plain parent, and the fourth after a conversion to bitcoin (an HTLC in flight on the plain era).
 
 ## Restart, backups and going back
 
