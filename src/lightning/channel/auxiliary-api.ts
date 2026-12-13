@@ -104,21 +104,28 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 		'assetSpliceRecovery:v1',
 		// The version 2 round of routed asset payments (#2187), a surface
 		// since Step 6d, when its build switch turned on.
-		'assetSplicePayments:v1'
+		'assetSplicePayments:v1',
+		// The conversion between an asset channel and a plain channel
+		// (#2151): the whole conversion, from the agreement through signing,
+		// release, adoption, its ends and its restore (Steps 1 to 7), started
+		// by the public `startConversion`, with the parent's facts in the
+		// terms contexts and the listing's `conversion` status (E1). Declared
+		// from Step 3b, it is a surface since Step 8's acceptance run passed
+		// on regtest in both directions.
+		'assetConversion:v1'
 	] as const),
-	// assetConversion:v1 runs the whole conversion, from the agreement
-	// through signing, release, adoption, its ends and its restore (#2151
-	// Steps 1 to 7), started by the public `startConversion`, with the
-	// parent's facts in the terms contexts and the listing's `conversion`
-	// status (E1). It stays declared until Step 8's acceptance run makes it
-	// a surface.
-	declared: Object.freeze(['assetConversion:v1'] as const)
+	// Nothing is declared and not run in this build. The list stays, empty,
+	// for a host that reads it.
+	declared: Object.freeze([] as const)
 });
 
 /** A name in `AUXILIARY_CHANNELS_API.surfaces`. */
 export type AuxiliaryChannelsSurface =
 	(typeof AUXILIARY_CHANNELS_API.surfaces)[number];
 
-/** A name in `AUXILIARY_CHANNELS_API.declared`. */
+/**
+ * A name in `AUXILIARY_CHANNELS_API.declared`: `never` while nothing is
+ * declared.
+ */
 export type AuxiliaryChannelsDeclared =
 	(typeof AUXILIARY_CHANNELS_API.declared)[number];
