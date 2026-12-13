@@ -12,6 +12,7 @@ import {
 	type IAssetSpliceInclusionRecovery
 } from './asset-splice-inclusion';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
+import * as bitcoin from 'bitcoinjs-lib';
 
 /** A get_merkle answer, in either the wrapped or the bare shape. */
 interface IMerkleAnswer {
@@ -26,6 +27,16 @@ function describeError(data: unknown): string {
 	return typeof message === 'string' ? message : String(data);
 }
 
+/** The block id an 80 byte header hex names, or undefined without one. */
+function headerHash(hex: unknown): string | undefined {
+	if (typeof hex !== 'string' || !hex) return undefined;
+	try {
+		return bitcoin.Block.fromHex(hex).getId();
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Wraps beignet's Electrum class to implement IChainBackend.
  *
@@ -36,6 +47,17 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	private electrum: Electrum;
 	private serverGeneration = 0;
 	private headerCallback: ((height: number) => void) | null = null;
+	/**
+	 * The header last handed on, by hash, with the callback it went to. The
+	 * callback carries a height alone, and a watcher reads a height at or
+	 * below its tip as a replaced tip (it forgets every final funding's
+	 * confirmation), so the same block must not reach the same callback
+	 * twice: every resubscribe answers with the current tip (issue #2228).
+	 */
+	private lastForwarded: {
+		onNewBlock: (height: number) => void;
+		hash: string;
+	} | null = null;
 	/**
 	 * Tracked subscriptions, keyed by script hash. Multiple watchers can share
 	 * one script (a funding output gets a confirmation watch and a spend
@@ -215,7 +237,13 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 					data.length > 0 &&
 					typeof data[0]?.height === 'number'
 				) {
-					this.notifyNewBlock(data[0].height);
+					if (this.headerCallback) {
+						this.forwardHeader(
+							this.headerCallback,
+							data[0].height,
+							headerHash(data[0].hex)
+						);
+					}
 				}
 			};
 			this._headerDelegates.set(electrum, {
@@ -225,10 +253,17 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			electrum.onReceive = delegate;
 		}
 
-		// Initial height from subscription result:
-		const header = result.value;
+		// Initial height from subscription result, or rather the wallet's
+		// stored tip: a server one block behind (where a failover often lands)
+		// answers with the tip's parent, which the wallet ignores, and a
+		// notification that lands while the answer is applied replaces it.
+		// Handed on, either answer steps the watcher's tip back below the
+		// block the wallet holds (issue #2228). A stand-in with no stored
+		// header, or none with a hash, hands on the answer.
+		const stored = electrum.getBlockHeader?.();
+		const header = stored?.hash && stored.height ? stored : result.value;
 		if (header && header.height) {
-			onNewBlock(header.height);
+			this.forwardHeader(onNewBlock, header.height, header.hash || undefined);
 		}
 
 		// Auto-start reconnect monitor after successful header subscription
@@ -323,9 +358,30 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	 * Call this from the Electrum onReceive callback when a new block arrives.
 	 */
 	notifyNewBlock(height: number): void {
+		// A height with no hash names no block, so whatever comes next is not
+		// a repeat of the header before it.
+		this.lastForwarded = null;
 		if (this.headerCallback) {
 			this.headerCallback(height);
 		}
+	}
+
+	/**
+	 * Hands a header to `onNewBlock` unless it is the block that callback was
+	 * handed last. A different block at the same height (a tip replaced at
+	 * its own height) has a different hash and goes through, so the watcher
+	 * still reads it as a replaced tip. A callback handed nothing yet (a
+	 * watcher started again, or another one) gets the tip, repeat or not.
+	 */
+	private forwardHeader(
+		onNewBlock: (height: number) => void,
+		height: number,
+		hash: string | undefined
+	): void {
+		const last = this.lastForwarded;
+		if (last?.onNewBlock === onNewBlock && last.hash === hash) return;
+		this.lastForwarded = hash === undefined ? null : { onNewBlock, hash };
+		onNewBlock(height);
 	}
 
 	/**

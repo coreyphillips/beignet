@@ -2611,36 +2611,66 @@ export class Electrum {
 		router.seq++;
 		// A failed reconciliation is owed inside applyHeader and retried by the
 		// next header, so there is nothing for a notification to report.
-		await this.applyHeader(header);
-		// The dispatch no longer runs the instances one at a time, so the
-		// withdrawal it used to honour by re-reading the map before each call
-		// is honoured here instead: disconnect() may have landed while the
-		// header write above was in flight, and a wallet that has stopped must
-		// not be refreshed or called back into. Checked after applyHeader, so a
-		// reconciliation this instance owes is still recorded in _reorgOwed.
-		if (this._disconnected) return;
-		// A coinbase coming of age changes no script's status, so no
-		// notification would bring it into the set.
-		if (
-			this._fullRefreshOwed ||
-			this._wallet.refreshFailed ||
-			this._wallet.coinbaseMatured
-		) {
-			this._fullRefreshOwed = false;
-			await refreshLiveWallet(this._wallet);
-		} else {
-			// Every script a refresh scans is subscribed, and a status change
-			// refreshes on its own, so a block that changed none of them only
-			// moves what is counted from the tip: the confirmations and reorgs of
-			// the transactions still observed. Fee estimates rode on the refresh.
-			void this._wallet.updateFeeEstimates();
-			if (Object.keys(this._wallet.getUnconfirmedTransactions()).length) {
-				await this._wallet.checkUnconfirmedTransactions();
+		try {
+			await this.applyHeader(header);
+			// The dispatch no longer runs the instances one at a time, so the
+			// withdrawal it used to honour by re-reading the map before each call
+			// is honoured here instead: disconnect() may have landed while the
+			// header write above was in flight, and a wallet that has stopped must
+			// not be refreshed or called back into. Checked after applyHeader, so a
+			// reconciliation this instance owes is still recorded in _reorgOwed.
+			if (this._disconnected) return;
+			// A coinbase coming of age changes no script's status, so no
+			// notification would bring it into the set.
+			if (
+				this._fullRefreshOwed ||
+				this._wallet.refreshFailed ||
+				this._wallet.coinbaseMatured
+			) {
+				this._fullRefreshOwed = false;
+				await refreshLiveWallet(this._wallet);
+			} else {
+				// Every script a refresh scans is subscribed, and a status change
+				// refreshes on its own, so a block that changed none of them only
+				// moves what is counted from the tip: the confirmations and reorgs of
+				// the transactions still observed. Fee estimates rode on the refresh.
+				void this._wallet.updateFeeEstimates();
+				if (Object.keys(this._wallet.getUnconfirmedTransactions()).length) {
+					await this._wallet.checkUnconfirmedTransactions();
+				}
+			}
+		} finally {
+			// Handed on only while this header is still the wallet's tip (issue
+			// #2228). The router does not wait for one header's handler before
+			// the next, so an earlier header whose wallet work ran longer
+			// finished last and stepped every listener's tip back below the
+			// block the wallet holds. An overtaken header is dropped, since the
+			// handler of the header that replaced it hands that one on. A
+			// rollback, to a lower or the same height, is the stored tip and
+			// goes through. By hash: a block replaced at its own height has the
+			// tip's height.
+			//
+			// In a finally, so a throw from the wallet's work (a storage write,
+			// a refresh, a transaction check) cannot silence the block feed a
+			// listener reads its deadlines from. A header write that threw has
+			// still replaced the in-memory tip (Wallet.updateHeader does that
+			// first), so that header is the tip by this rule. A stopped
+			// instance is not called back into either way.
+			if (!this._disconnected && this.isStoredTip(hash)) {
+				this.onReceive?.(data);
 			}
 		}
-		this.onReceive?.(data);
 		this.sendMessage(onMessageKeys.newBlock, data[0]);
 	};
+
+	/**
+	 * Whether `hash` names the header this instance's wallet holds now. A
+	 * stored hex with no hash (older storage) is hashed, as applyHeader does.
+	 */
+	private isStoredTip(hash: string): boolean {
+		const stored = this.getBlockHeader();
+		return (stored.hash || this.getBlockHashOf(stored.hex)) === hash;
+	}
 
 	/**
 	 * Subscribes to the current networks headers.
