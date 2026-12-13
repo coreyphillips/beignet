@@ -13392,10 +13392,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * Release the pledges of wallet inputs a channel selected to raise its v2
 	 * funding contribution, where the RBF that would have spent them never
-	 * took effect (refused, disconnected, or rolled back). The channel only
-	 * reports inputs no attempt of its own spends, so unlike the abandoned-open
-	 * release this is safe while the channel is very much alive. Best effort:
-	 * the wallet's pledge TTL is the backstop for windows no drain reaches.
+	 * took effect (refused, disconnected, or rolled back), and those of a
+	 * splice-in that died before our tx_signatures left (issue #2227). The
+	 * channel only reports inputs no attempt of its own spends, so unlike the
+	 * abandoned-open release this is safe while the channel is very much
+	 * alive. Best effort: the wallet's pledge TTL is the backstop for windows
+	 * no drain reaches.
 	 */
 	private releaseDanglingV2Pledges(channel: Channel): void {
 		if (!this.fundingProvider?.releaseInputPledges) return;
