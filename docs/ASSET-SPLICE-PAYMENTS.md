@@ -1,6 +1,6 @@
 # Routed asset payments on the private splice profile
 
-Proposed design for two Beignet peers, issue [#2187](https://github.com/coreyphillips/beignet/issues/2187) Step 2. Nothing here is implemented. Code is cited at `e768e977`, the integration branch after Step 1.
+The design for two Beignet peers, issue [#2187](https://github.com/coreyphillips/beignet/issues/2187), written at its Step 2. It is implemented for regtest, and its three-party regtest between a bitcoin payer, a primary and a wallet behind it passed in Step 7. Code in the sections written at Step 2 is cited at `e768e977`, the integration branch after Step 1.
 
 An asset channel of the private splice profile (a dual-funded asset opening, or the asset era of a [conversion](ASSET-CONVERSION-SPLICE.md)) changes its commitments only in update rounds of its own (`startAssetSpliceUpdate`, [EXTENSIONS.md](EXTENSIONS.md), "Private asset splices on regtest"). A round already carries HTLCs with allocations by asset ID, and the commitment already has their outputs, second-level spends and claims. What a routed payment needs above that is missing: an onion, a way into the node's payment layer, the node's asset rules, and a chain exit at each HTLC's deadline.
 

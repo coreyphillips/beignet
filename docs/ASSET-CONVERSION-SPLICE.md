@@ -1,6 +1,6 @@
 # Converting a channel between an asset channel and a plain channel
 
-Proposed design for two Beignet peers, issue [#2151](https://github.com/coreyphillips/beignet/issues/2151). Nothing here is implemented.
+The design for two Beignet peers, issue [#2151](https://github.com/coreyphillips/beignet/issues/2151). It is implemented for regtest, where final wallets run, and its acceptance cases ran there in Step 8 ("Run in Step 8", below).
 
 A conversion splice spends a channel's funding output and creates a funding output of the other type in one transaction:
 - an asset channel becomes a plain Taproot channel; or
