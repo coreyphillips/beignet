@@ -5,8 +5,8 @@
  * restart (3.5).
  *
  * - T1: the switch is on by default, no package barrel exports it,
- *   `surfaces` ends with `assetSplicePayments:v1` and `declared` names
- *   `assetConversion:v1` alone, both frozen.
+ *   `surfaces` ends with `assetSplicePayments:v1`, then (#2151 Step 8)
+ *   `assetConversion:v1`, and `declared` is empty, both frozen.
  * - T2 (5, 6): with the switch on, a host complete for payments but for
  *   `retireHtlcPayout` advertises neither 464 nor 465, and its node logs
  *   `asset_payments_not_advertised` once at construction, naming the
@@ -226,7 +226,7 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 		s.release();
 	});
 
-	it('T1. the switch is on, no package barrel exports it, surfaces ends with assetSplicePayments:v1 and declared names assetConversion:v1 alone, both frozen', () => {
+	it('T1. the switch is on, no package barrel exports it, surfaces ends with assetSplicePayments:v1 then assetConversion:v1 (#2151 Step 8) and declared is empty, both frozen', () => {
 		expect(paymentsSwitch().enabled, 'the switch, by default').to.equal(true);
 		for (const [name, barrel] of [
 			['beignet', root],
@@ -235,17 +235,16 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 		] as const)
 			expect(Object.keys(barrel), name).to.not.include('assetSplicePayments');
 		const surfaces = [...AUXILIARY_CHANNELS_API.surfaces] as string[];
-		expect(surfaces.slice(-2)).to.deep.equal([
+		expect(surfaces.slice(-3)).to.deep.equal([
 			'assetSpliceRecovery:v1',
-			'assetSplicePayments:v1'
+			'assetSplicePayments:v1',
+			'assetConversion:v1'
 		]);
 		expect(
 			surfaces.filter((x) => x === 'assetSplicePayments:v1'),
 			'listed once'
 		).to.have.length(1);
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1'
-		]);
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.surfaces)).to.equal(true);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.declared)).to.equal(true);
 	});
