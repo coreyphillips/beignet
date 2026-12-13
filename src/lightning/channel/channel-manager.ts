@@ -13038,8 +13038,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// half of the channel_state mutation.
 		const peerPubkey = this.findPeerForChannel(channel);
 		if (peerPubkey) {
+			let committed = false;
 			try {
-				this.persistence.persist({ channel, peerPubkey, channelId });
+				committed = this.persistence.persist({
+					channel,
+					peerPubkey,
+					channelId
+				}).committed;
 			} catch (err) {
 				// Escaping here would skip the close request for good: markErrored
 				// has latched, so every later error returns above. Contained, so
@@ -13051,6 +13056,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					`Channel state write threw: ${thrown}`
 				);
 			}
+			// As at a batch end, only once the failure is durable: a splice-in
+			// the error killed before our tx_signatures left hands its coins
+			// back now rather than at the pledge TTL (issue #2227).
+			if (committed) this.releaseDanglingV2Pledges(channel);
 		}
 		this.emit('channel:errored', channelId, reason);
 	}

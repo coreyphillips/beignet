@@ -15635,8 +15635,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					return;
 				}
 				// Pledged: the channel hands the coins back if the splice dies
-				// before our tx_signatures leave (issue #2227).
-				channel.setSpliceInInputs(inputs, changeScript, { pledged: true });
+				// before our tx_signatures leave (issue #2227). Only when the
+				// provider can release them, so a provider without
+				// releaseInputPledges never leaves a stash that nothing drains.
+				channel.setSpliceInInputs(inputs, changeScript, {
+					pledged:
+						typeof this.fundingProvider?.releaseInputPledges === 'function'
+				});
 				const result = this.channelManager.initiateSplice(
 					channelId,
 					amountSats,

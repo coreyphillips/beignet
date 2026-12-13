@@ -39,6 +39,7 @@ import { MessageType } from '../../src/lightning/message/types';
 import { encodeTxAbortMessage } from '../../src/lightning/message/interactive-tx';
 import { encodeStfuMessage } from '../../src/lightning/message/stfu';
 import { encodeSpliceAckMessage } from '../../src/lightning/message/splice';
+import { encodeErrorMessage } from '../../src/lightning/message/error';
 import { IChannelBasepoints } from '../../src/lightning/keys/derivation';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { WalletFundingProvider } from '../../src/lightning/wallet/wallet-funding-provider';
@@ -356,6 +357,14 @@ function peerStfu(env: Env, initiator = false): void {
 	);
 }
 
+function peerError(env: Env, why: string): void {
+	env.manager.handleMessage(
+		PEER,
+		MessageType.ERROR,
+		encodeErrorMessage({ channelId: env.channelId, data: Buffer.from(why) })
+	);
+}
+
 function peerTxAbort(env: Env, why: string): void {
 	env.manager.handleMessage(
 		PEER,
@@ -550,6 +559,35 @@ describe('Ordinary splice-in pledge release (issue #2227)', function () {
 				expect(env.channel.getState()).to.equal(
 					ChannelState.AWAITING_REESTABLISH
 				);
+				await expectReleased(env);
+				await expectSecondSpliceInGoes(env, env.other.channelId);
+			} finally {
+				env.node.destroy();
+			}
+		});
+
+		it('releases on a peer BOLT 1 error during negotiation', async function () {
+			const env = setup();
+			try {
+				await toSpliceInit(env);
+				peerSpliceAck(env);
+				await tick(5);
+				peerError(env, 'splice negotiation failed');
+				await tick(5);
+				expect(env.channel.getState()).to.not.equal(ChannelState.SPLICING);
+				await expectReleased(env);
+				await expectSecondSpliceInGoes(env, env.other.channelId);
+			} finally {
+				env.node.destroy();
+			}
+		});
+
+		it('releases on a peer BOLT 1 error while waiting for the peer stfu', async function () {
+			const env = setup();
+			try {
+				await toStfu(env);
+				peerError(env, 'no quiescence today');
+				await tick(5);
 				await expectReleased(env);
 				await expectSecondSpliceInGoes(env, env.other.channelId);
 			} finally {
@@ -838,6 +876,55 @@ describe('Ordinary splice-in pledge release (issue #2227)', function () {
 			}
 		});
 
+		it('releases on a peer tx_abort after a reconnect resumed the unsigned splice', async function () {
+			const p = await pair(22_320);
+			try {
+				await toCommitmentRound(p);
+				p.cut.val = true;
+				p.alice.getChannelManager().handlePeerDisconnected(p.bob.getNodeId());
+				p.bob.getChannelManager().handlePeerDisconnected(p.alice.getNodeId());
+				await settle();
+				expect(p.pledged(), 'kept across the disconnect').to.equal(true);
+				// Both reestablish messages cross, as on a real socket.
+				const queue: Array<() => void> = [];
+				const capture = { on: true };
+				p.alice.on('message:outbound', (pk: string, t: number, b: Buffer) => {
+					if (!capture.on || pk !== p.bob.getNodeId()) return;
+					p.fromAlice.push(t);
+					queue.push(() => p.bob.handlePeerMessage(p.alice.getNodeId(), t, b));
+				});
+				p.bob.on('message:outbound', (pk: string, t: number, b: Buffer) => {
+					if (!capture.on || pk !== p.alice.getNodeId()) return;
+					if (p.heldFromBob.has(t)) return;
+					queue.push(() => p.alice.handlePeerMessage(p.bob.getNodeId(), t, b));
+				});
+				p.alice.getChannelManager().handlePeerReconnected(p.bob.getNodeId());
+				p.bob.getChannelManager().handlePeerReconnected(p.alice.getNodeId());
+				capture.on = false;
+				p.cut.val = false;
+				for (const deliver of queue) deliver();
+				await settle();
+				const channel = p.alice.getRawChannel(p.channelId)!;
+				expect(channel.getState(), 'resumed').to.equal(ChannelState.SPLICING);
+				expect(p.fromAlice).to.include(MessageType.CHANNEL_REESTABLISH);
+				expect(p.fromAlice, 'ours never left').to.not.include(
+					MessageType.TX_SIGNATURES
+				);
+				expect(p.pledged(), 'kept after the reconnect').to.equal(true);
+				abortFromBob(p);
+				await settle();
+				expect(channel.getState()).to.equal(ChannelState.NORMAL);
+				expect(p.pledged(), 'pledge released').to.equal(false);
+				expect(
+					p.releases.filter((r) => r === p.w.coin),
+					'coin handed back exactly once'
+				).to.deep.equal([p.w.coin]);
+			} finally {
+				p.alice.destroy();
+				p.bob.destroy();
+			}
+		});
+
 		it('pin: keeps the pledge once our tx_signatures have left', async function () {
 			const p = await pair(22_280);
 			try {
@@ -849,6 +936,64 @@ describe('Ordinary splice-in pledge release (issue #2227)', function () {
 				);
 				await settle();
 				abortFromBob(p);
+				await settle();
+				expect(p.pledged(), 'pledge kept').to.equal(true);
+				expect(p.w.frozen.has(p.w.coin)).to.equal(true);
+				expect(p.releases).to.not.include(p.w.coin);
+			} finally {
+				p.alice.destroy();
+				p.bob.destroy();
+			}
+		});
+
+		it('releases on a peer BOLT 1 error after the commitment round, before our tx_signatures', async function () {
+			const p = await pair(22_300);
+			try {
+				await toCommitmentRound(p);
+				expect(
+					p.alice.getRawChannel(p.channelId)!.getFullState().spliceInFlight
+				).to.not.equal(null);
+				p.cut.val = true;
+				p.alice.handlePeerMessage(
+					p.bob.getNodeId(),
+					MessageType.ERROR,
+					encodeErrorMessage({
+						channelId: p.channelId,
+						data: Buffer.from('changed my mind')
+					})
+				);
+				await settle();
+				// The force close the error drives then takes the freed coin as
+				// its anchor CPFP fee input, so the pledge it holds is a new one.
+				expect(
+					p.releases.filter((r) => r === p.w.coin),
+					'coin handed back exactly once'
+				).to.deep.equal([p.w.coin]);
+			} finally {
+				p.alice.destroy();
+				p.bob.destroy();
+			}
+		});
+
+		it('pin: a peer BOLT 1 error keeps the pledge once our tx_signatures have left', async function () {
+			const p = await pair(22_310);
+			try {
+				p.heldFromAlice.add(MessageType.TX_SIGNATURES);
+				expect(p.alice.spliceIn(p.channelId, 100_000n, 253).ok).to.equal(true);
+				await waitFor(
+					() => p.fromAlice.includes(MessageType.TX_SIGNATURES),
+					'our tx_signatures'
+				);
+				await settle();
+				p.cut.val = true;
+				p.alice.handlePeerMessage(
+					p.bob.getNodeId(),
+					MessageType.ERROR,
+					encodeErrorMessage({
+						channelId: p.channelId,
+						data: Buffer.from('gone')
+					})
+				);
 				await settle();
 				expect(p.pledged(), 'pledge kept').to.equal(true);
 				expect(p.w.frozen.has(p.w.coin)).to.equal(true);
