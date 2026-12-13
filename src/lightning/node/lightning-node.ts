@@ -15634,13 +15634,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					});
 					return;
 				}
-				channel.setSpliceInInputs(inputs, changeScript);
+				// Pledged: the channel hands the coins back if the splice dies
+				// before our tx_signatures leave (issue #2227). Only when the
+				// provider can release them, so a provider without
+				// releaseInputPledges never leaves a stash that nothing drains.
+				channel.setSpliceInInputs(inputs, changeScript, {
+					pledged:
+						typeof this.fundingProvider?.releaseInputPledges === 'function'
+				});
 				const result = this.channelManager.initiateSplice(
 					channelId,
 					amountSats,
 					fundingFeeratePerkw
 				);
 				if (!result.ok) {
+					// Refused before any wire message: nothing will spend the
+					// selection. External inputs stay with their owner.
+					channel.dropRefusedSpliceInInputs(inputs);
+					this.releaseSelectionPledges(
+						inputs.filter((input): boolean => !input.external)
+					);
 					this.emit('node:error', {
 						code: 'SPLICE_IN_FAILED',
 						channelId,
