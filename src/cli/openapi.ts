@@ -1132,7 +1132,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					summary:
 						"Start converting a generation 6 channel to its other type under the host's agreement (#2151 E1): the host proposes the terms, both engines check them and both hosts confirm them. It answers once the terms are sent, with the attempt id, the terms digest and the direction, and the conversion goes on with the peer. Either side may start.",
 					description:
-						'It answers once the terms are sent or the attempt ends: at most the 60 s deadline plus one 15 s host bound, and longer only while the channel\'s update queues are busy. The start is not cancelled when its caller goes away. A retry while it runs is refused with "A conversion of this channel is in progress" (409), and the first start goes on. A retry after the attempt ended starts a new attempt under the same reference.',
+						'It answers once the terms are sent or the attempt ends: at most the 60 s deadline plus one 15 s host bound, and longer only while the channel\'s update queues are busy. The start is not cancelled when its caller goes away. A retry while it runs is refused with "A conversion of this channel is in progress" (409), and the first start goes on. A retry after the attempt ended starts a new attempt under the same reference. GET /channel\'s conversion is pending with its attempt, and an end before its record is withdrawn with the reason.',
 					tags: ['Channels'],
 					// bodyContent with the reference's bound.
 					requestBody: {
@@ -6435,6 +6435,63 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							type: 'boolean',
 							description:
 								'Present, and true, only on an asset channel. Its sats are not spendable or receivable as bitcoin over Lightning and no total counts them. Absent on every other channel.'
+						},
+						conversion: {
+							type: 'object',
+							description:
+								"A final channel's asset conversion status (#2151 E1b), of its newest attempt; absent while it has no conversion attempt. It is this node's live attempt (pending), else its last start that ended before its record (withdrawn), else read from the stored records, so it is right after a restart. Ids and txids are lowercase hex, the txids in display order; the current type is channelType.",
+							required: ['state'],
+							properties: {
+								state: {
+									type: 'string',
+									enum: [
+										'pending',
+										'withdrawn',
+										'released',
+										'funded',
+										'cancelled',
+										'adopted',
+										'reverted',
+										'parent-closed',
+										'stuck',
+										'unreadable'
+									],
+									description:
+										'funded: this side holds the signed candidate; unreadable: the records do not read'
+								},
+								attempt: { type: 'string' },
+								direction: { type: 'string', enum: ['to-plain', 'to-asset'] },
+								giver: { type: 'string', enum: ['opener', 'acceptor'] },
+								isInitiator: { type: 'boolean' },
+								agreementDigest: {
+									type: 'string',
+									description: 'The digest this side sent in its layout_ack'
+								},
+								candidateTxid: { type: 'string' },
+								reason: {
+									type: 'string',
+									description:
+										"withdrawn only; a peer's decline is untrusted text"
+								},
+								orphan: {
+									type: 'boolean',
+									description: 'pending only: an open record no attempt holds'
+								},
+								unanswered: { type: 'boolean' },
+								conflicted: {
+									type: 'boolean',
+									description:
+										'released, funded or cancelled only: a cancel is refused'
+								},
+								bumpTxid: { type: 'string' },
+								cancelTxid: { type: 'string' },
+								held: {
+									type: 'boolean',
+									description:
+										"the conversion holds the channel, so it is listed ERRORED: after a reconcile, also once stuck, or a reverted candidate's residual"
+								},
+								revertedConfirmed: { type: 'boolean' }
+							}
 						},
 						restoreRevokedRisk: {
 							type: 'boolean',

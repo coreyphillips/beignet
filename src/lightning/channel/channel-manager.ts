@@ -14538,6 +14538,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					storage.loadFinalLocalChannelReady(candidate.channelId);
 				const alias =
 					localReady && decodeChannelReadyMessage(localReady).shortChannelId;
+				// #2151 E1b (B1): a fold of stored rows, caught and memoized, so
+				// the HTLC and forward paths that list a channel pay one count.
+				const conversion = this.assetConversion?.status(candidate.channelId);
 				return {
 					...(kind === 'asset' && { auxiliary: true as const }),
 					channelId: Buffer.from(candidate.channelId, 'hex'),
@@ -14618,7 +14621,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						enabled && status && !status.pending
 							? status.spendableOutboundMsat
 							: 0n,
-					htlcUsable: !!enabled && !status?.pending
+					htlcUsable: !!enabled && !status?.pending,
+					...(conversion && { conversion })
 				};
 			}
 		);

@@ -140,7 +140,8 @@ import type {
 	IAssetConversionPlan,
 	IAssetConversionRevert,
 	IConversionBumpResult,
-	IConversionCancelResult
+	IConversionCancelResult,
+	IConversionStatus
 } from './asset-opening-provider';
 import {
 	CONVERSION_SIGNING_TEXTS,
@@ -604,6 +605,8 @@ interface IAttempt {
 	receiver?: AssetOpenObjectReceiver;
 	/** The parent read at the proposal point. */
 	snapshot?: IAssetConversionParent;
+	/** From the attempt's first parent read on (#2151 E1b, R3). */
+	direction?: IAssetConversionTerms['direction'];
 	layoutSent: boolean;
 	layoutDigest?: Buffer;
 	planDigest?: Buffer;
@@ -963,6 +966,10 @@ const settledEnd = (
 };
 const roleOf = (opener: boolean): 'opener' | 'acceptor' =>
 	opener ? 'opener' : 'acceptor';
+const directionOf = (
+	parent: IAssetConversionParent
+): IAssetConversionTerms['direction'] =>
+	parent.type === 'plain' ? 'to-asset' : 'to-plain';
 const unref = (timer: ReturnType<typeof setTimeout>): void => {
 	(timer as { unref?: () => void }).unref?.();
 };
@@ -1080,6 +1087,8 @@ export class AssetConversionTransport {
 		string,
 		{ sequence: number; attempt?: string; reason: string }
 	>();
+	/** The memory end of each channel (#2151 E1b, B3 step 2), until its next attempt opens. */
+	private readonly ends = new Map<string, IConversionStatus>();
 	/**
 	 * The startup sweep could not list the scope (amendment B1): its error,
 	 * until the first orphan met reports it.
@@ -1167,6 +1176,41 @@ export class AssetConversionTransport {
 	/** Whether local starts of adds, fee updates, splices and conversions are refused. */
 	held(id: string): boolean {
 		return !!this.attempts.get(id)?.held;
+	}
+
+	/**
+	 * The channel's conversion status for its listing row (#2151 E1b, B3):
+	 * the live attempt, then the memory end, then the store's fold. Only
+	 * those three are read, never a member that may withdraw, restore or
+	 * mark (S5), so a listing changes no transport state; a read that throws
+	 * gives `unreadable` and the listing still answers.
+	 */
+	status(id: string): IConversionStatus | undefined {
+		try {
+			const a = this.attempts.get(id);
+			if (a && !a.ended)
+				return {
+					state: 'pending',
+					// R3: each field from the step that makes it. An acceptor's id
+					// is the peer's until its parent read, which its id check
+					// follows in the same turn.
+					...(a.attempt &&
+						a.terms &&
+						(a.initiator || a.direction) && {
+							attempt: a.attempt.toString('hex'),
+							giver: a.terms.giver,
+							isInitiator: a.initiator
+						}),
+					...(a.direction && { direction: a.direction }),
+					...(a.recorded !== undefined &&
+						a.agreement && { agreementDigest: a.agreement.toString('hex') })
+				};
+			const end = this.ends.get(id);
+			if (end) return { ...end };
+			return this.records?.conversionStatusRecords(id);
+		} catch {
+			return { state: 'unreadable' };
+		}
 	}
 
 	/** The store's branch readers, for the attempt records. */
@@ -4139,6 +4183,7 @@ export class AssetConversionTransport {
 			await this.barrier(a);
 			this.live(a);
 			let parent = this.preconditions(id);
+			a.direction = directionOf(parent);
 			const base = this.context(a, parent);
 			// From the read the check below makes, so terms a host builds from
 			// the context alone pass it (E1, A3.2).
@@ -4758,6 +4803,7 @@ export class AssetConversionTransport {
 			await this.barrier(a);
 			this.live(a);
 			let parent = this.preconditions(a.id);
+			a.direction = directionOf(parent);
 			const failure = assetConversionTermsFailure(
 				a.terms!,
 				this.expectation(a.id, parent),
@@ -6309,6 +6355,18 @@ export class AssetConversionTransport {
 		if (this.attempts.get(a.id) === a) this.attempts.delete(a.id);
 		// A released attempt (8.1 step 3): no tombstone, no withdrawal, no tell.
 		if (released) return;
+		// B3 step 2 (M1): only a start of this side, past its attempt id, that
+		// wrote no record. An acceptor's end would hide a release the store
+		// shows, and a start refused before its id gave its caller the text.
+		if (a.initiator && a.attempt && a.terms && a.recorded === undefined)
+			this.ends.set(a.id, {
+				state: 'withdrawn',
+				attempt: a.attempt.toString('hex'),
+				direction: a.terms.direction,
+				giver: a.terms.giver,
+				isInitiator: true,
+				reason: canonicalConversionReason(text)
+			});
 		// A late commitment_signed naming the candidate is dropped (W1).
 		if (a.candidateHash)
 			this.tombstones.set(a.id, {
@@ -6406,6 +6464,8 @@ export class AssetConversionTransport {
 			ended: false
 		};
 		this.attempts.set(id, a);
+		// B3 step 2: the next attempt of either side clears the memory end.
+		this.ends.delete(id);
 		// The initiator's deadline runs from its start, the acceptor's from its accept.
 		if (initiator) this.armDeadline(a);
 		return a;
@@ -6625,7 +6685,7 @@ export class AssetConversionTransport {
 				type: parent.type,
 				channelType: parent.channelType
 			},
-			direction: parent.type === 'plain' ? 'to-asset' : 'to-plain'
+			direction: directionOf(parent)
 		};
 	}
 

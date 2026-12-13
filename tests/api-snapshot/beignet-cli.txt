@@ -729,6 +729,7 @@ property ChannelInfo.capacitySats: number
 property ChannelInfo.channelId: ChannelIdHex
 property ChannelInfo.closeStatus?: CloseStatus
 property ChannelInfo.cltvExpiryDelta?: number
+property ChannelInfo.conversion?: beignet/lightning#channel.IConversionStatus
 property ChannelInfo.feeBaseMsat?: number
 property ChannelInfo.feeProportionalMillionths?: number
 property ChannelInfo.feeratePerKw?: number
