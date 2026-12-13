@@ -638,6 +638,8 @@ export class Electrum {
 	 *  header that arrives too far away to be compared is read as a rollback
 	 *  rather than as growth: see applyHeader. */
 	private _tipUnverified = false;
+	/** A rollback header not handed to onReceive yet: see _onNewBlock. */
+	private _rollbackUnheard: INewBlock[] | null = null;
 	/** Whether the next block runs a full wallet refresh rather than the
 	 *  unconfirmed check alone. Owed from construction and after every connect,
 	 *  because a subscribe that first hears a status has nothing to compare it
@@ -2609,6 +2611,19 @@ export class Electrum {
 		const router = getHeaderRouter(this.electrumNetwork);
 		router.last = header;
 		router.seq++;
+		// A rollback, to a lower or the same height, is kept until a header is
+		// handed on. One that a later header overtakes goes just before that
+		// header: a listener reads a height at or below its tip as a replaced
+		// tip, and would read the later header alone as growth. The lowest is
+		// kept, since it replaced the most.
+		if (
+			header.height <= this.getBlockHeader().height &&
+			!this.isStoredTip(hash) &&
+			(!this._rollbackUnheard ||
+				header.height <= this._rollbackUnheard[0].height)
+		) {
+			this._rollbackUnheard = data;
+		}
 		// A failed reconciliation is owed inside applyHeader and retried by the
 		// next header, so there is nothing for a notification to report.
 		try {
@@ -2657,6 +2672,9 @@ export class Electrum {
 			// first), so that header is the tip by this rule. A stopped
 			// instance is not called back into either way.
 			if (!this._disconnected && this.isStoredTip(hash)) {
+				const rollback = this._rollbackUnheard;
+				this._rollbackUnheard = null;
+				if (rollback && rollback !== data) this.onReceive?.(rollback);
 				this.onReceive?.(data);
 			}
 		}
@@ -3390,6 +3408,9 @@ export class Electrum {
 		// hashes it names belong to the shared router, so whichever instance is
 		// still polling this network is the one that discharges them.
 		this._restoreOwed = null;
+		// A rollback this instance stopped before handing on is old news to
+		// whatever it is handed to after a reconnect.
+		this._rollbackUnheard = null;
 		// Merged rather than replaced, so a second disconnect before the
 		// reconnect re-subscribed everything keeps what the first one saved.
 		const router = scriptHashRouters.get(this.electrumNetwork);

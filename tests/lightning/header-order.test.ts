@@ -504,8 +504,8 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		await sleep(250);
 		expect(wallet.electrum.getBlockHeader().hash).to.equal(replacement.hash);
 		// Delivered once, for the replacement. The replaced block delivered
-		// after it would count as a replaced tip a second time, for a block the
-		// wallet no longer holds.
+		// after it would count as a replaced tip, for a block the wallet no
+		// longer holds.
 		expect(f.blocks).to.deep.equal([replacement.height]);
 		expect(f.managerHeights).to.deep.equal([replacement.height]);
 		expect(f.watcher.getCurrentBlockHeight()).to.equal(replacement.height);
@@ -555,6 +555,40 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		expect(f.blocks).to.deep.equal([replacement.height]);
 		expect(f.watcher.getCurrentBlockHeight()).to.equal(replacement.height);
 		expect(managerTip(f)).to.equal(replacement.height);
+	});
+
+	it('a reorganisation overtaken by the next block on it still reads as a replaced tip, and the watcher ends at that block', async function () {
+		const f = await setup();
+		const base = walletTip();
+		const finalTxid = await addFinalFunding(
+			f,
+			'overtaken-reorg-final',
+			base.height - 4
+		);
+		expect(f.fundingEvents.map((e): string => e.kind)).to.deep.equal([
+			'confirmed'
+		]);
+		clear(f);
+		// The tip replaced at its own height, and the next block on the
+		// replacement landing while the replacement's wallet work (a
+		// reconciliation and a full refresh) still runs.
+		const replacement = makeHead(parentOf(base), 'overtaken-reorg');
+		const next = makeHead(replacement, 'overtaken-reorg-next');
+		writes.set(replacement.hash, { ms: 60 });
+		void fire(replacement);
+		void fire(next);
+		await sleep(250);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(next.hash);
+		expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+		expect(f.fundingEvents[0]).to.deep.equal({
+			kind: 'lost',
+			txid: finalTxid,
+			tip: base.height
+		});
+		expectNeverBack('persisted height', f.blocks, next.height);
+		expect(f.blocks).to.deep.equal([base.height, next.height]);
+		expect(f.watcher.getCurrentBlockHeight()).to.equal(next.height);
+		expect(managerTip(f)).to.equal(next.height);
 	});
 
 	it('pin: a same-height replacement by a different block is still handled as a replaced tip', async function () {
@@ -670,6 +704,21 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 			quick.height
 		]);
 		expect(f.watcher.getCurrentBlockHeight()).to.equal(quick.height);
+	});
+
+	it('pin: after a height handed on through notifyNewBlock, the tip repeated is handed on again', async function () {
+		const f = await setup();
+		const tip = walletTip();
+		clear(f);
+		// An outside caller of the public entry hands on a height alone.
+		f.backend.notifyNewBlock(tip.height - 1);
+		expect(f.watcher.getCurrentBlockHeight()).to.equal(tip.height - 1);
+		// The resubscribe answers with the tip, the block this callback was
+		// handed last before that height: the watcher is no longer at it.
+		await f.backend.resubscribeAll();
+		await sleep(50);
+		expect(f.blocks).to.deep.equal([tip.height - 1, tip.height]);
+		expect(f.watcher.getCurrentBlockHeight()).to.equal(tip.height);
 	});
 
 	it('pin: a watcher started on the same backend after another stopped still gets the tip', async function () {
