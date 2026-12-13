@@ -80,21 +80,20 @@ describe('forwards with an asset leg as the build ships them (issue #2098, step 
 		}
 	};
 
-	it('says so itself: the switch is on, and the API names the part and the payments round among its surfaces, declaring the conversion', () => {
+	it('says so itself: the switch is on, and the API names the part, the payments round and the conversion among its surfaces, declaring nothing', () => {
 		expect(auxiliaryForwards.enabled).to.equal(true);
 		expect(AUXILIARY_CHANNELS_API.surfaces).to.include('prepareForward');
 		expect(AUXILIARY_CHANNELS_API.surfaces).to.include(
 			'getFixedOutputFeeStatus:splitCoins'
 		);
-		// #2151 step 3b declares the conversion, which runs only in part. The
-		// version 2 round #2187 Step 3a declared is a surface since Step 6d
-		// (section 12), its switch on.
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1'
-		]);
+		// The version 2 round #2187 Step 3a declared is a surface since Step
+		// 6d (section 12), its switch on. The conversion #2151 step 3b
+		// declared is a surface since Step 8's acceptance run passed.
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
 		expect(AUXILIARY_CHANNELS_API.surfaces).to.include(
 			'assetSplicePayments:v1'
 		);
+		expect(AUXILIARY_CHANNELS_API.surfaces).to.include('assetConversion:v1');
 	});
 
 	for (const shape of SHAPES) {

@@ -2,7 +2,8 @@
  * #2151 Step 3b, contract section 8 file 1: the host's conversion surface
  * and its gates (section 1). `completeAssetConversionHost` with each part
  * missing or out of bounds, the bit gate on it, the manager's wiring, and
- * what AUXILIARY_CHANNELS_API declares.
+ * how AUXILIARY_CHANNELS_API names the conversion: declared from Step 3b,
+ * a surface since Step 8's acceptance run passed.
  */
 import { expect } from 'chai';
 import { readFileSync } from 'fs';
@@ -233,13 +234,12 @@ describe('The manager offers conversion only to a host with the signing members 
 		});
 });
 
-describe('What the build declares (#2151 step 3b, section 1)', () => {
-	it('H6. keeps assetConversionVersion as it was, and declared names the conversion first (guard, green at base)', () => {
+describe('What the build names (#2151 step 3b, section 1, and Step 8)', () => {
+	it('H6. keeps assetConversionVersion as it was, and declares nothing once the conversion is a surface (Step 8)', () => {
 		// #2187 Step 3a declared the version 2 round after the conversion;
-		// Step 6d (section 12) moved it to the surfaces.
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1'
-		]);
+		// Step 6d (section 12) moved it to the surfaces. #2151 Step 8 moved
+		// the conversion there too, once its acceptance run passed.
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
 		expect(completeRecoveryHost().assetConversionVersion).to.equal(1);
 		expect(
 			completeAssetConversionHost()({
@@ -249,21 +249,20 @@ describe('What the build declares (#2151 step 3b, section 1)', () => {
 		).to.equal(false);
 	});
 
-	it('declares assetConversion:v1, frozen, under the amended rule', () => {
-		// #2187 Step 3a declared the version 2 round after the conversion;
-		// Step 6d (section 12) moved it to the surfaces.
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
-			'assetConversion:v1'
-		]);
+	it('lists assetConversion:v1 among the surfaces once, and keeps declared an empty frozen list (Step 8)', () => {
+		// Step 3b declared the conversion; Step 8's acceptance run, on
+		// regtest in both directions, made it a surface. declared stays, as
+		// an empty list, for a host that reads it.
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.declared)).to.equal(true);
 		expect(
-			(AUXILIARY_CHANNELS_API.surfaces as readonly string[]).includes(
-				'assetConversion:v1'
+			(AUXILIARY_CHANNELS_API.surfaces as readonly string[]).filter(
+				(name) => name === 'assetConversion:v1'
 			)
-		).to.equal(false);
+		).to.have.length(1);
 	});
 
-	it('leaves the surfaces as they were', () => {
+	it('lists the surfaces, the conversion last (Step 8)', () => {
 		expect([...AUXILIARY_CHANNELS_API.surfaces]).to.deep.equal([
 			'valueIncomingHtlc:three-outcome',
 			'sendPaymentToRoute:assetPayment',
@@ -299,7 +298,10 @@ describe('What the build declares (#2151 step 3b, section 1)', () => {
 			'assetSpliceRecovery:v1',
 			// #2187 Step 6d (section 12): the version 2 round, a surface since
 			// its switch turned on.
-			'assetSplicePayments:v1'
+			'assetSplicePayments:v1',
+			// #2151 Step 8: the conversion, a surface since its acceptance run
+			// passed.
+			'assetConversion:v1'
 		]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.surfaces)).to.equal(true);
 	});
