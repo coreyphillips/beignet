@@ -41,7 +41,7 @@ export function valuePlainHtlc(
 	if (context.auxiliaryAmount !== undefined) {
 		return context.auxiliaryAmount * 1000n;
 	}
-	return context.state.auxiliaryState !== undefined &&
+	return context.state!.auxiliaryState !== undefined &&
 		context.invoice !== undefined
 		? context.wireAmountMsat
 		: undefined;

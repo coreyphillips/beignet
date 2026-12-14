@@ -261,6 +261,9 @@ export interface LightningNodeEvents
 		outAuxiliaryAmount?: bigint;
 		outWireAmountMsat?: bigint;
 		nextHopScid?: Buffer;
+		/** #2187 Step 5a: a leg of the private splice profile's units by issuance. */
+		inAllocations?: readonly { assetId: string; units: bigint }[];
+		outAllocations?: readonly { assetId: string; units: bigint }[];
 	}) => void;
 	/** A forwarded HTLC failed downstream. */
 	'htlc:forward-failed': (data: {

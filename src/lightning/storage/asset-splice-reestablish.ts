@@ -2,7 +2,7 @@ import type { BIP32Interface } from 'bip32';
 import { Transaction } from 'bitcoinjs-lib';
 import type { SqliteStorage } from './sqlite-storage';
 import type { FinalOpeningAuthority } from './final-opening-authority';
-import { assetUpdateHistory } from './asset-update-history';
+import { assetUpdateHistory, currentAssetRecord } from './asset-update-history';
 import {
 	checkUpdateNonce,
 	spliceCommitmentNonceContext,
@@ -19,7 +19,7 @@ import type { IChannelReestablishMessage } from '../message/channel-reestablish'
 import type { AssetSpliceConstructionEvent } from '../channel/asset-splice-construction';
 import { assetSpliceSignatureFrame } from './asset-splice-release-replay';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
-import type { IAssetSpliceLockEvent } from '../channel/asset-splice-lock';
+import type { AssetEraRow } from './asset-splice-wallet-inputs';
 
 type NonceEntry = { txid: string; nonce: string; generation?: number };
 interface NonceEvent {
@@ -30,6 +30,22 @@ interface NonceEvent {
 }
 const hex = (s: Buffer) => s.toString('hex');
 const wireHash = (txid: string) => Buffer.from(txid, 'hex').reverse();
+
+/**
+ * The txid the asset reconnect validator compares a peer's
+ * next_funding_txid with: the last `construction-start` ever written, in
+ * wire order (#2151 Step 4c1, section 11.2), or none.
+ */
+export function assetSpliceReconnectStartTxid(
+	store: SqliteStorage,
+	id: string
+): Buffer | undefined {
+	const start = store
+		.readAssetSpliceJournal<AssetSpliceConstructionEvent>(id)
+		.records.filter((r) => r.kind === 'construction-start')
+		.at(-1) as { txid: string } | undefined;
+	return start ? wireHash(start.txid) : undefined;
+}
 function previous(
 	store: SqliteStorage,
 	id: string,
@@ -117,14 +133,17 @@ function context(store: SqliteStorage, id: string) {
 		)
 		.at(-1);
 	const expected = info.active?.candidate.fundingTxid ?? original;
-	const locks = store
-		.readAssetSpliceJournal<{
-			kind: 'asset-splice-lock';
-			event: IAssetSpliceLockEvent;
-		}>(id)
-		.records.filter(
-			(r) => r.kind === 'asset-splice-lock' && r.event.kind === 'local'
-		);
+	// Our last lock of the current asset era (#2151 Step 5c2b1, v1.1 item
+	// 17): an asset record's era's own lock rows, so an earlier era's lock
+	// never names its child; with no record, era 0's, the whole scope.
+	const record = currentAssetRecord(store, id);
+	const rows: readonly AssetEraRow[] = record
+		? store.loadAssetEraRows(id, record.funding)
+		: store.readAssetSpliceJournal<AssetEraRow>(id).records;
+	const locks = rows.filter(
+		(r): r is Extract<AssetEraRow, { kind: 'asset-splice-lock' }> =>
+			r.kind === 'asset-splice-lock' && r.event.kind === 'local'
+	);
 	const locked = locks.at(-1)?.event.terms.txid ?? expected;
 	const history = assetUpdateHistory(store, id),
 		secured = BigInt(history.latest?.height ?? 0);
@@ -252,12 +271,18 @@ export function assetSpliceReestablish(
 	}
 	return msg;
 }
+/**
+ * Checks a peer's reestablish of an asset channel and saves its offer. True
+ * when the peer holds this side's last revocation; false when it asks for
+ * it again (#2187 Step 6d, diff review MUST-1: the drained
+ * stop's reconnect).
+ */
 export function acceptAssetSpliceReestablish(
 	store: SqliteStorage,
 	id: string,
 	root: BIP32Interface,
 	msg: IChannelReestablishMessage
-) {
+): boolean {
 	const c = context(store, id),
 		localNext = c.secured + 1n,
 		remote = msg.nextCommitmentNumber;
@@ -291,6 +316,13 @@ export function acceptAssetSpliceReestablish(
 		throw Error(
 			'Asset reconnect commitment or revocation counter differs from the original device'
 		);
+	// Both sides completed round N before a record at N: the old era's
+	// revoke_and_ack names the old funding's nonce and cannot be resent.
+	if (
+		c.history.seedHeight !== undefined &&
+		msg.nextRevocationNumber < c.history.seedHeight
+	)
+		throw Error('Peer reestablish is behind the channel type record');
 	const prior = remote - 1n;
 	const priorRevoke = c.rev(prior - 1n, false);
 	const point =
@@ -380,4 +412,5 @@ export function acceptAssetSpliceReestablish(
 			throw Error('Asset reconnect changed a peer verification offer');
 	}
 	save(store, id, false, remote, values);
+	return msg.nextRevocationNumber === sentHeight;
 }

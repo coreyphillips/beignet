@@ -3,8 +3,16 @@ import {
 	canonicalSpliceFunding,
 	canonicalSpliceHolder
 } from './asset-splice-recovery';
-import { decodeAssetUpdateIntent } from '../channel/asset-splice-update-intent';
+import {
+	readAssetUpdateIntent,
+	type AssetUpdateIntentVersion
+} from '../channel/asset-splice-update-intent';
+import type { AssetUpdateChange } from '../channel/asset-splice-update-provider';
 import type { SqliteStorage } from './sqlite-storage';
+import type {
+	IFinalAssetSeed,
+	IFinalChannelTypeRecord
+} from './final-channel-type';
 
 export interface IAssetUpdateSavedHtlc {
 	id: string;
@@ -54,6 +62,8 @@ export type AssetUpdateEvent =
 			digest: string;
 			stage:
 				| 'intent'
+				// A version 2 round's intent (#2187 Step 3a, 3.5).
+				| 'intent-v2'
 				| 'offer'
 				| 'peer-offer'
 				| 'local-shares'
@@ -66,16 +76,117 @@ export type AssetUpdateEvent =
 				| 'peer-revoke';
 			bytes: string;
 	  };
-export function assetUpdateHistory(store: SqliteStorage, id: string) {
-	const all = store
-		.readAssetSpliceJournal<AssetUpdateEvent>(id)
-		.records.filter(
-			(e) =>
-				e.kind === 'asset-update-stage' || e.kind === 'asset-update-secured'
-		);
+/** The current asset record, whose seed starts the asset ledger at its state number (#2151). */
+export function currentAssetRecord(
+	store: SqliteStorage,
+	id: string
+): IFinalChannelTypeRecord | undefined {
+	// A store without records (a test double or an older surface) has none.
+	const records =
+		typeof store.loadFinalChannelTypeRecords === 'function'
+			? store.loadFinalChannelTypeRecords(id)
+			: [];
+	const latest = records.at(-1);
+	return latest?.type === 'asset' ? latest : undefined;
+}
+/** The seed of an asset record as the secured state at its N. */
+function seededState(
+	id: string,
+	r: IFinalChannelTypeRecord
+): IAssetUpdateSecured {
+	const seed = r.seed as IFinalAssetSeed;
+	return {
+		kind: 'asset-update-secured',
+		id,
+		height: r.stateNumber,
+		digest: seed.digest,
+		feerate: seed.feerate,
+		nextLocalId: seed.nextLocalId,
+		nextPeerId: seed.nextPeerId,
+		htlcs: [],
+		members: seed.members,
+		peerCommitments: seed.members.map((m) => m.remoteCommitment),
+		localCommitments: seed.members.map((m) => m.localCommitment)
+	};
+}
+export function assetUpdateHistory(
+	store: SqliteStorage,
+	id: string
+): ReturnType<typeof historyOf> {
+	return historyOf(store, id, currentAssetRecord(store, id));
+}
+
+/**
+ * The asset history of one era (#2151 step 2b), in the shape of
+ * assetUpdateHistory: for era 0, the opening's events up to the first
+ * record's N; for the era of an asset record, its seed at N and the events
+ * above N up to the next record's N. The current asset era is
+ * assetUpdateHistory itself. A plain era has no asset history.
+ */
+export function assetEraHistory(
+	store: SqliteStorage,
+	id: string,
+	era: number
+): ReturnType<typeof assetUpdateHistory> {
+	const records =
+		typeof store.loadFinalChannelTypeRecords === 'function'
+			? store.loadFinalChannelTypeRecords(id)
+			: [];
+	if (!Number.isSafeInteger(era) || era < 0 || era > records.length)
+		throw new Error('Unknown channel type era');
+	const record = era ? records[era - 1] : undefined;
+	const next = records[era];
+	const asset = record
+		? record.type === 'asset'
+		: !!store.loadAssetOpeningEvidence(id);
+	if (!asset) return emptyHistory();
+	// The last era is the current one.
+	if (!next) return assetUpdateHistory(store, id);
+	return historyOf(store, id, record, BigInt(next.stateNumber));
+}
+
+function emptyHistory(): ReturnType<typeof assetUpdateHistory> {
+	return {
+		states: new Map<bigint, IAssetUpdateSecured>(),
+		stages: new Map<string, string>(),
+		digests: new Map<bigint, string>(),
+		latest: undefined,
+		seedHeight: undefined,
+		seed: undefined
+	};
+}
+
+function historyOf(
+	store: SqliteStorage,
+	id: string,
+	record: IFinalChannelTypeRecord | undefined,
+	upTo?: bigint
+) {
+	const seedHeight = record ? BigInt(record.stateNumber) : undefined;
+	const all = store.readAssetSpliceJournal<AssetUpdateEvent>(id).records.filter(
+		(e) =>
+			(e.kind === 'asset-update-stage' || e.kind === 'asset-update-secured') &&
+			// The seed shadows every height at or below its N.
+			(seedHeight === undefined ||
+				!/^[0-9]+$/.test(e.height) ||
+				BigInt(e.height) > seedHeight) &&
+			// A later record ends the era at its N (#2151 step 2b).
+			(upTo === undefined ||
+				!/^[0-9]+$/.test(e.height) ||
+				BigInt(e.height) <= upTo)
+	);
 	const states = new Map<bigint, IAssetUpdateSecured>(),
 		stages = new Map<string, string>(),
 		digests = new Map<bigint, string>();
+	if (record && seedHeight !== undefined) {
+		const seed = record.seed as IFinalAssetSeed;
+		states.set(seedHeight, seededState(id, record));
+		digests.set(seedHeight, seed.digest);
+		if (seed.localRevoke)
+			stages.set(seedHeight + '/local-revoke', seed.localRevoke);
+		if (seed.peerRevoke)
+			stages.set(seedHeight + '/peer-revoke', seed.peerRevoke);
+	}
 	for (const e of all) {
 		const height = BigInt(e.height);
 		if (
@@ -104,7 +215,14 @@ export function assetUpdateHistory(store: SqliteStorage, id: string) {
 			throw new Error('Invalid asset update signing stage');
 		stages.set(key, e.bytes);
 	}
-	return { states, stages, digests, latest: [...states.values()].at(-1) };
+	return {
+		states,
+		stages,
+		digests,
+		latest: [...states.values()].at(-1),
+		seedHeight,
+		seed: record?.seed as IFinalAssetSeed | undefined
+	};
 }
 
 const isHex = (v: unknown, bytes?: number): v is string =>
@@ -113,6 +231,35 @@ const isHex = (v: unknown, bytes?: number): v is string =>
 	v.length % 2 === 0 &&
 	(bytes === undefined || v.length === bytes * 2) &&
 	/^[0-9a-f]+$/.test(v);
+
+/**
+ * The acknowledged state, by assetSpliceUpdateHead's rule, and the one
+ * state above it, secured or in flight once this side signed it (#2187
+ * Step 6a, section 4.2): the states whose HTLCs a confirmed commitment can
+ * still end, and the ones a chain end is written for (Step 6b, section 6).
+ */
+export function acknowledgedAndAbove(
+	history: ReturnType<typeof assetUpdateHistory>
+): {
+	current?: IAssetUpdateSecured;
+	next?: { htlcs: IAssetUpdateSavedHtlc[] };
+} {
+	const newest = history.latest;
+	const last = newest ? BigInt(newest.height) : 0n;
+	const acknowledged =
+		newest &&
+		(history.seedHeight === last ||
+			(history.stages.has(last + '/local-revoke') &&
+				history.stages.has(last + '/peer-revoke')));
+	const current = acknowledged ? newest : history.states.get(last - 1n);
+	const above = current ? BigInt(current.height) + 1n : 1n;
+	const next =
+		history.states.get(above) ??
+		(history.stages.has(above + '/local-commits')
+			? inFlightAssetUpdates(history).get(above)
+			: undefined);
+	return { current, next };
+}
 
 /**
  * Peer commitments this device has signed in a round it has not secured yet.
@@ -163,6 +310,116 @@ export function inFlightAssetUpdates(
 	return pending;
 }
 
+/** A remembered round intent, kept before its layout leaves or is answered. */
+export interface IAssetUpdatePeerRecord {
+	kind: 'asset-update-peer';
+	height: string;
+	attempt: string;
+	origin: boolean;
+	bytes: string;
+}
+/**
+ * The records that end an attempt without a round (#2187 Step 3a, section
+ * 7): the peer's `layout_refused`, and the opener's drop of a version 2
+ * intent when the payments pair is not negotiated.
+ */
+export type AssetUpdateEndRecord =
+	| {
+			kind: 'asset-update-refused';
+			height: string;
+			attempt: string;
+			reason: string;
+	  }
+	| { kind: 'asset-update-dropped'; height: string; attempt: string };
+
+/**
+ * The last `asset-update-peer` record at a height, or none when an
+ * `asset-update-refused` or `asset-update-dropped` of that height and
+ * attempt follows it (#2187 Step 3a, 3.6 with v1.1 NIT-1), decoded in the
+ * store's orientation.
+ */
+export function rememberedAssetUpdate(
+	store: SqliteStorage,
+	id: string,
+	height: bigint
+):
+	| {
+			entry: IAssetUpdatePeerRecord;
+			version: AssetUpdateIntentVersion;
+			changes: AssetUpdateChange[];
+	  }
+	| undefined {
+	const at = String(height);
+	const records = store
+		.readAssetSpliceJournal<IAssetUpdatePeerRecord | AssetUpdateEndRecord>(id)
+		.records.filter(
+			(r): boolean =>
+				(r.kind === 'asset-update-peer' ||
+					r.kind === 'asset-update-refused' ||
+					r.kind === 'asset-update-dropped') &&
+				r.height === at
+		);
+	let last = -1;
+	for (const [i, r] of records.entries())
+		if (r.kind === 'asset-update-peer') last = i;
+	if (last < 0) return undefined;
+	const entry = records[last] as IAssetUpdatePeerRecord;
+	if (
+		records
+			.slice(last + 1)
+			.some(
+				(r): boolean =>
+					r.kind !== 'asset-update-peer' && r.attempt === entry.attempt
+			)
+	)
+		return undefined;
+	const opening = store.loadFinalOpening(id);
+	if (!opening) throw new Error('Missing original asset update wallet');
+	return {
+		entry,
+		...readAssetUpdateIntent(
+			id,
+			opening.isInitiator,
+			Buffer.from(entry.bytes, 'hex')
+		)
+	};
+}
+
+/**
+ * This side's own record at a height when the peer refused it: the last
+ * `asset-update-peer` record there is this side's (`origin`) and an
+ * `asset-update-refused` of its attempt follows it (#2187 Step 6d, 1.2
+ * with v1.1 MUST-3). The drained stop's read; `droppedAt`, the outbox pump
+ * and the replacement of a dropped record read none of it.
+ */
+export function ownRefusedAt(
+	store: SqliteStorage,
+	id: string,
+	height: bigint
+): IAssetUpdatePeerRecord | undefined {
+	const at = String(height);
+	const records = store
+		.readAssetSpliceJournal<IAssetUpdatePeerRecord | AssetUpdateEndRecord>(id)
+		.records.filter(
+			(r): boolean =>
+				(r.kind === 'asset-update-peer' || r.kind === 'asset-update-refused') &&
+				r.height === at
+		);
+	let last = -1;
+	for (const [i, r] of records.entries())
+		if (r.kind === 'asset-update-peer') last = i;
+	const entry = records[last] as IAssetUpdatePeerRecord | undefined;
+	return entry?.origin &&
+		records
+			.slice(last + 1)
+			.some(
+				(r): boolean =>
+					r.kind === 'asset-update-refused' && r.attempt === entry.attempt
+			)
+		? entry
+		: undefined;
+}
+
 export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 	const opening = store.loadFinalOpening(id);
 	if (!opening || !store.canSpliceDualFundedAssets)
@@ -172,25 +429,90 @@ export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 	const last = newest ? BigInt(newest.height) : 0n;
 	const acknowledged =
 		newest &&
-		history.stages.has(last + '/local-revoke') &&
-		history.stages.has(last + '/peer-revoke');
+		(history.seedHeight === last ||
+			(history.stages.has(last + '/local-revoke') &&
+				history.stages.has(last + '/peer-revoke')));
 	const current = acknowledged ? newest : history.states.get(last - 1n);
 	const nextNumber = current ? BigInt(current.height) + 1n : 1n;
-	const intent = history.stages.get(nextNumber + '/intent');
+	const intent =
+		history.stages.get(nextNumber + '/intent') ??
+		history.stages.get(nextNumber + '/intent-v2');
+	// A version 2 round's receiver stages only once the origin's offer
+	// arrives (#2187 Step 3a, 4.4), so until then the peer's standing
+	// version 2 record is the round in progress (4.5).
+	const standing = intent
+		? undefined
+		: rememberedAssetUpdate(store, id, nextNumber);
+	const changes = intent
+		? readAssetUpdateIntent(id, opening.isInitiator, Buffer.from(intent, 'hex'))
+				.changes
+		: standing && !standing.entry.origin && standing.version === 2
+		? standing.changes
+		: undefined;
 	return {
 		nextNumber,
 		nextLocalId: BigInt(current?.nextLocalId ?? 0),
 		nextPeerId: BigInt(current?.nextPeerId ?? 0),
 		committed: current,
-		...(intent && {
+		...(changes && {
 			inProgress: {
 				stateNumber: nextNumber,
-				changes: decodeAssetUpdateIntent(
-					id,
-					opening.isInitiator,
-					Buffer.from(intent, 'hex')
-				)
+				changes
 			}
 		})
 	};
+}
+
+/**
+ * The prior digest an asset splice binds at a secured state (#2151 Step
+ * 5c2b2, decision 1): none at an asset record's seed of 0, as at an
+ * opening's state 0, else the state's own. The record keeps its seed's
+ * digest, and a conversion over the seed, the first update round and the
+ * claim views of the record's own commitments still bind it (v1.2 item 4);
+ * only what an asset splice binds and checks at state 0 changes. The rule
+ * keys on the era's seed height, not on the state's height alone (v1.1
+ * item 12), so a past era's history reads it as the current one does.
+ */
+export function spliceBoundDigest(
+	seedHeight: bigint | undefined,
+	state: Pick<IAssetUpdateSecured, 'height' | 'digest'> | undefined
+): string | undefined {
+	if (!state || (seedHeight === 0n && state.height === '0')) return undefined;
+	return state.digest;
+}
+
+/** The current asset record's state number N, the seed height of `assetUpdateHistory`; none with no asset record. */
+export function currentAssetSeedHeight(
+	store: SqliteStorage,
+	id: string
+): bigint | undefined {
+	const record = currentAssetRecord(store, id);
+	return record && BigInt(record.stateNumber);
+}
+
+/**
+ * The asset splice refusal of a converted channel, by its current type
+ * (#2151 Step 5c2b1, section 1 with v1.1 items 9 and 13 and v1.2 items 2
+ * and 3), at every site that refused a record in #2151 step 2a: the
+ * transport's start, the peer's STFU and its binding, the signature round
+ * and the proof retention. A record whose type is plain keeps step 2a's
+ * text. An asset record splices at any secured state, its seed included
+ * (#2151 Step 5c2b2, section 1): at the seed the parent is a member the
+ * conversion created, whose commitments are transactions and hold no HTLC
+ * (section 3), and at a seed of 0 the splice binds no prior digest
+ * (decision 1). A channel with no record is not refused here.
+ */
+export function refuseRecordedAssetSplice(
+	store: SqliteStorage,
+	id: string
+): void {
+	const record = (
+		typeof store.loadFinalChannelTypeRecords === 'function'
+			? store.loadFinalChannelTypeRecords(id)
+			: []
+	).at(-1);
+	if (record && record.type !== 'asset')
+		throw new Error(
+			'Splices of a channel with a recorded type change are not supported yet'
+		);
 }

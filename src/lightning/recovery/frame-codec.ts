@@ -44,6 +44,8 @@ import type {
 	IRecoveryOutboxMessage
 } from '../storage/types';
 import type {
+	IOriginalDeviceStreamHead,
+	IOriginalDeviceStreamHeads,
 	RecoveryDurability,
 	RecoveryFrame,
 	RecoveryMutation,
@@ -148,6 +150,17 @@ const FORWARDING_EVENT_AUXILIARY_AMOUNTS = [
 	'outWireAmountMsat'
 ] as const;
 
+/**
+ * #2187 Step 5a (section 9): a leg's allocations of the private splice
+ * profile, their units as decimal strings, since the frame's JSON cannot
+ * carry a bigint inside an array. A decoder that does not know them spreads
+ * them as they are, and its storage ignores them.
+ */
+const FORWARDING_EVENT_ALLOCATIONS = [
+	'inAllocations',
+	'outAllocations'
+] as const;
+
 function encodeForwardingEvent(
 	event: Omit<IForwardingEvent, 'id'>
 ): IEncodedForwardingEvent {
@@ -160,6 +173,14 @@ function encodeForwardingEvent(
 	for (const key of FORWARDING_EVENT_AUXILIARY_AMOUNTS) {
 		const value = event[key];
 		if (value !== undefined) encoded[key] = value.toString();
+	}
+	for (const key of FORWARDING_EVENT_ALLOCATIONS) {
+		const value = event[key];
+		if (value !== undefined)
+			encoded[key] = value.map((a): { assetId: string; units: string } => ({
+				assetId: a.assetId,
+				units: a.units.toString()
+			}));
 	}
 	return encoded as unknown as IEncodedForwardingEvent;
 }
@@ -176,6 +197,19 @@ function decodeForwardingEvent(
 	for (const key of FORWARDING_EVENT_AUXILIARY_AMOUNTS) {
 		const value = (encoded as unknown as Record<string, unknown>)[key];
 		if (typeof value === 'string') decoded[key] = BigInt(value);
+	}
+	for (const key of FORWARDING_EVENT_ALLOCATIONS) {
+		const value = (encoded as unknown as Record<string, unknown>)[key];
+		if (Array.isArray(value))
+			decoded[key] = value.map(
+				(a: {
+					assetId: string;
+					units: string;
+				}): {
+					assetId: string;
+					units: bigint;
+				} => ({ assetId: a.assetId, units: BigInt(a.units) })
+			);
 	}
 	return decoded as unknown as Omit<IForwardingEvent, 'id'>;
 }
@@ -719,6 +753,45 @@ export function frameVersionForContent(
 		: 1;
 }
 
+/** A generation 6 frame's stream heads in their one order (#2151 Step 7, 2.3). */
+const STREAM_KEYS = ['update', 'splice', 'channelType', 'conversion'] as const;
+
+/** The heads rebuilt in that order, each exactly `{ sequence, hash }`; any other shape is refused. */
+function originalDeviceStreams(value: unknown): IOriginalDeviceStreamHeads {
+	const heads = value as Record<string, Record<string, unknown> | null>;
+	if (
+		!heads ||
+		typeof heads !== 'object' ||
+		Array.isArray(heads) ||
+		Object.keys(heads).length !== STREAM_KEYS.length ||
+		STREAM_KEYS.some((key): boolean => {
+			const head = heads[key];
+			return (
+				!head ||
+				typeof head !== 'object' ||
+				Object.keys(head).length !== 2 ||
+				!Number.isSafeInteger(head.sequence) ||
+				(head.sequence as number) < 0 ||
+				typeof head.hash !== 'string' ||
+				!/^[a-f0-9]{64}$/.test(head.hash)
+			);
+		})
+	)
+		throw Error('Invalid original-device asset channel recovery frame');
+	const head = (
+		key: (typeof STREAM_KEYS)[number]
+	): IOriginalDeviceStreamHead => ({
+		sequence: heads[key]!.sequence as number,
+		hash: heads[key]!.hash as string
+	});
+	return {
+		update: head('update'),
+		splice: head('splice'),
+		channelType: head('channelType'),
+		conversion: head('conversion')
+	};
+}
+
 function originalDeviceCheckpoint(
 	frame: RecoveryFrame
 ): NonNullable<RecoveryFrame['originalDeviceChannel']> {
@@ -764,7 +837,12 @@ function originalDeviceCheckpoint(
 		openingRecord: row.openingRecord,
 		openingNonces: row.openingNonces,
 		spliceSequence: row.spliceSequence,
-		spliceHash: row.spliceHash
+		spliceHash: row.spliceHash,
+		// The key's presence tells the two forms apart (#2151 Step 7, 2.3):
+		// a frame without it encodes byte for byte as before.
+		...(row.streams !== undefined && {
+			streams: originalDeviceStreams(row.streams)
+		})
 	};
 }
 

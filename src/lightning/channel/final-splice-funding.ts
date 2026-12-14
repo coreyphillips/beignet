@@ -18,6 +18,10 @@ import {
 	recordAssetSpliceFundingPhase,
 	type IAssetSpliceReleaseContext
 } from '../storage/asset-splice-exit-proofs';
+import {
+	currentAssetSeedHeight,
+	spliceBoundDigest
+} from '../storage/asset-update-history';
 import type { FinalOpeningAuthority } from '../storage/final-opening-authority';
 import type { FinalFundingWitnessSigner } from '../storage/final-opening-funding';
 import {
@@ -32,6 +36,44 @@ import type {
 } from './final-splice-candidate';
 import { finalSpliceFeeError } from './final-splice-candidate';
 import { MAX_STANDARD_TX_WEIGHT } from '../interactive-tx/validation';
+
+/** #2151 Step 4c1: the conversion signer's texts. */
+export const CONVERSION_FUNDING_TEXTS = {
+	signedBefore: 'Asset conversion candidate was signed before'
+} as const;
+
+/**
+ * The parent's and the candidate's funding roots: an asset splice's pair,
+ * else a conversion's one root (#2151 Step 4c1), as the candidate builder
+ * reads them.
+ */
+function fundingRoots(terms: IFinalSpliceTerms): {
+	parentRoot?: Buffer;
+	candidateRoot?: Buffer;
+} {
+	return {
+		parentRoot:
+			terms.assetFundingRoots?.parent ?? terms.conversionRoots?.parent,
+		candidateRoot:
+			terms.assetFundingRoots?.candidate ?? terms.conversionRoots?.candidate
+	};
+}
+
+/** A conversion's roots: no asset splice pair and exactly one 32-byte root. */
+function validConversionRoots(terms: IFinalSpliceTerms): boolean {
+	const v = terms.conversionRoots;
+	if (v === undefined) return true;
+	const root32 = (r: unknown): boolean =>
+		r === undefined || (Buffer.isBuffer(r) && r.length === 32);
+	return (
+		terms.assetFundingRoots === undefined &&
+		!!v &&
+		typeof v === 'object' &&
+		(v.parent === undefined) !== (v.candidate === undefined) &&
+		root32(v.parent) &&
+		root32(v.candidate)
+	);
+}
 
 function nonceHandle(
 	c: IFinalSpliceCandidate,
@@ -94,7 +136,7 @@ export function verifyFinalSpliceContribution(
 		terms.oldPeerKey,
 		localNonce,
 		peerNonce,
-		terms.assetFundingRoots?.parent
+		fundingRoots(terms).parentRoot
 	);
 	const share = data.subarray(0, 32);
 	if (
@@ -147,6 +189,7 @@ function prepareFinalSpliceFunding(
 	const parent = terms.parent.outs[terms.parentIndex];
 	const shared = c.tx.ins[c.sharedIndex];
 	const roots = terms.assetFundingRoots;
+	const { parentRoot, candidateRoot } = fundingRoots(terms);
 	if (
 		!parent ||
 		!shared ||
@@ -159,17 +202,18 @@ function prepareFinalSpliceFunding(
 				roots.parent.length !== 32 ||
 				!Buffer.isBuffer(roots.candidate) ||
 				roots.candidate.length !== 32)) ||
+		!validConversionRoots(terms) ||
 		!createTaprootFundingScript(
 			terms.oldLocalKey,
 			terms.oldPeerKey,
 			undefined,
-			roots?.parent
+			parentRoot
 		).p2trOutput.equals(parent.script) ||
 		!createTaprootFundingScript(
 			terms.newLocalKey,
 			terms.newPeerKey,
 			undefined,
-			roots?.candidate
+			candidateRoot
 		).p2trOutput.equals(c.tx.outs[c.fundingIndex].script) ||
 		!taprootKeySpendSighash(c.tx, c.sharedIndex, c.scripts, c.values).equals(
 			c.digest
@@ -193,10 +237,15 @@ function prepareFinalSpliceFunding(
 		if (!proofContext || !receipt) return;
 		const channel = id.toString('hex'),
 			head = proofContext.store.assetSpliceUpdateHead(channel);
+		// A receipt at an asset record's seed of 0 has no digest, as at an
+		// opening's state 0 (#2151 Step 5c2b2, decision 1).
 		if (
 			head.inProgress ||
 			(head.committed?.height ?? '0') !== receipt.stateNumber ||
-			head.committed?.digest !== receipt.priorDigest
+			spliceBoundDigest(
+				currentAssetSeedHeight(proofContext.store, channel),
+				head.committed
+			) !== receipt.priorDigest
 		)
 			throw new Error(
 				'Asset funding requires the current irrevocable update state'
@@ -274,10 +323,21 @@ function prepareFinalSpliceFunding(
 						roots.candidate,
 						evidenceHash!
 				  ]
+				: terms.conversionRoots
+				? [
+						// Tagged, so it never equals an asset splice transcript.
+						Buffer.from('final-splice/conversion-root/v1'),
+						terms.oldLocalKey,
+						terms.oldPeerKey,
+						(parentRoot ?? candidateRoot)!
+				  ]
 				: [])
 		])
 	).toString('hex');
 	let signed = authority.claim(slot, transcript);
+	// The slot already held a result: the two splice wrappers ignore it, the
+	// conversion wrapper refuses (#2151 Step 4c1, section 3).
+	const signedBefore = !!signed;
 	if (!signed) {
 		const family = sha256(
 			Buffer.concat([
@@ -305,6 +365,8 @@ function prepareFinalSpliceFunding(
 			: undefined;
 	return {
 		request,
+		signed: signedBefore,
+		localOutpoints: localWalletInputs,
 		finish(witnesses: Buffer[][]): Buffer {
 			assertCurrentAssetState();
 			if (proofContext && authority.exitRequest(id.toString('hex')))
@@ -317,7 +379,7 @@ function prepareFinalSpliceFunding(
 					terms.oldPeerKey,
 					handle,
 					peerNonce,
-					terms.assetFundingRoots?.parent
+					parentRoot
 				);
 				const partial = partialSignCommitment(session, key, handle);
 				signed = encodeTxSignaturesMessage({
@@ -411,6 +473,51 @@ export async function signAssetSpliceFunding(
 	);
 }
 
+/**
+ * A conversion's funding signature (#2151 Step 4c1, section 3): the signer's
+ * claims, nonce slot and wallet input lock with no proof context, then the
+ * reservation before the host is asked, then the host's witnesses for the
+ * local wallet inputs (always asked, also with no input), checked with the
+ * shared partial before the packet is returned. A slot that already held a
+ * result is refused before anything is reserved or asked.
+ */
+export async function signConversionSpliceFunding(
+	c: IFinalSpliceCandidate,
+	terms: IFinalSpliceTerms,
+	id: Buffer,
+	key: Buffer,
+	localNonce: Buffer,
+	peerNonce: Buffer,
+	authority: FinalOpeningAuthority,
+	exits: Parameters<typeof validateFinalSpliceExits>[0],
+	reserve: (localOutpoints: string[]) => void,
+	sign: (...args: Parameters<FinalFundingWitnessSigner>) => Promise<Buffer[][]>
+): Promise<Buffer> {
+	if (!terms.conversionRoots || terms.assetFundingRoots)
+		throw new Error('Asset conversion funding requires one conversion root');
+	const prepared = prepareFinalSpliceFunding(
+		c,
+		terms,
+		id,
+		key,
+		localNonce,
+		peerNonce,
+		authority,
+		exits
+	);
+	if (prepared.signed) throw new Error(CONVERSION_FUNDING_TEXTS.signedBefore);
+	reserve([...prepared.localOutpoints]);
+	const witnesses = await sign(
+		Transaction.fromBuffer(c.tx.toBuffer()),
+		[...c.localInputs],
+		{
+			scripts: c.scripts.map((v) => Buffer.from(v)),
+			values: c.values.map(BigInt)
+		}
+	);
+	return prepared.finish(witnesses);
+}
+
 export function assembleFinalSplice(
 	c: IFinalSpliceCandidate,
 	terms: IFinalSpliceTerms,
@@ -444,7 +551,7 @@ export function assembleFinalSplice(
 		terms.oldPeerKey,
 		localNonce,
 		peerNonce,
-		terms.assetFundingRoots?.parent
+		fundingRoots(terms).parentRoot
 	);
 	const aggregate = aggregateCommitmentSig(session, a.share, b.share);
 	if (

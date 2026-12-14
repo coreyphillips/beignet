@@ -25,6 +25,20 @@ export type AssetWalletJournalEvent =
 	| AssetWalletInputEvent
 	| AssetSpliceExitEvent
 	| AssetSpliceLockJournalEvent;
+/** A begin row of the `asset-splice` scope: an asset splice attempt's parent funding. */
+export interface IAssetSpliceBeginRow {
+	kind: 'peer-splice';
+	parent: { fundingTxHex: string; fundingOutputIndex: number };
+}
+/**
+ * A row of the `asset-splice` scope that the asset era rule places (#2151
+ * Step 5c2b1, section 2): a begin, a funding receipt or its reservation
+ * or release, and a lock or an import.
+ */
+export type AssetEraRow =
+	| IAssetSpliceBeginRow
+	| AssetSpliceExitEvent
+	| AssetSpliceLockJournalEvent;
 const txid = /^[a-f0-9]{64}$/;
 export function assetSpliceAttemptId(id: string): void {
 	if (typeof id !== 'string' || id.length !== 64 || !txid.test(id))

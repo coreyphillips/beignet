@@ -3,7 +3,8 @@ import {
 	detached,
 	retainAssetPayout
 } from './asset-payout-receipt';
-import { assetHtlcClaims } from './asset-htlc-claims';
+import { assetHtlcClaims, type IProfileClaims } from './asset-htlc-claims';
+import { assetAnchorClaim } from './asset-anchor-child';
 import { ecc } from '../../utils/ecc';
 import { getPublicKey, privateAdd } from '../crypto/ecdh';
 import { Transaction } from 'bitcoinjs-lib';
@@ -14,6 +15,7 @@ import {
 } from './asset-splice-output-view';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
+import type { IFinalChannelFunding } from '../storage/final-branch-readers';
 import {
 	assetPayoutRevocationTweak,
 	type IAssetPayoutScope
@@ -27,7 +29,11 @@ import {
 } from '../script/commitment-taproot';
 import { tapleafHash, signTaprootHtlcLeaf } from '../script/htlc-taproot';
 import { MAX_STANDARD_TX_WEIGHT } from '../interactive-tx/validation';
-import { finalLeafClaim, type IFinalOutputClaim } from './final-output-claims';
+import {
+	finalLeafClaim,
+	type IFinalOutputClaim,
+	recordedChannelType
+} from './final-output-claims';
 
 /** Identify the wallet's output by reconstructing the complete signed commitment and its tree. */
 export function assetOpeningOutputClaims(
@@ -37,7 +43,10 @@ export function assetOpeningOutputClaims(
 	destination: Buffer,
 	feeRate: number,
 	provider?: IAuxiliaryDualFunding,
-	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void
+	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
+	branch?: IFinalChannelFunding,
+	/** The private splice profile's claim rules (#2187 Step 6a, section 3). */
+	payments?: IProfileClaims
 ): IFinalOutputClaim[] {
 	const { storage, root } = runtime,
 		id = channelId.toString('hex');
@@ -48,15 +57,22 @@ export function assetOpeningOutputClaims(
 	)
 		return [];
 	const opening = storage.loadFinalDaemonOpening(id);
+	// A branch (#2151 step 2b) carries its own asset base, also on a plain
+	// opening. Collateral stays keyed by the current asset markers: an old
+	// asset era after a record to plain has no marker and no listing
+	// consumer, and its commitments, revoked ones too, are claimed here by
+	// their branch's asset type (#2151 Step 5b, section 4).
 	if (
-		!opening?.session.assetEvidence ||
+		(!branch &&
+			(recordedChannelType(storage, id) || !opening?.session.assetEvidence)) ||
+		!opening ||
 		!storage.loadFinalLocalTxSignatures(id)
 	)
 		return [];
 	const { candidate, session } = opening;
 	const parent = detached(observed);
 	const keys = deriveChannelKeys(root, 1, session.channelKeyIndex);
-	const [match] = matchedAssetPayoutViews(storage, id, parent);
+	const [match] = matchedAssetPayoutViews(storage, id, parent, branch);
 	if (!match) return [];
 	const {
 		revoked,
@@ -282,13 +298,15 @@ export function assetOpeningOutputClaims(
 					tx = await provider.recoverOutput({
 						...(virtualPayout && {
 							walletGeneration: 5 as const,
-							fundingLineage: retainedAssetFundingLineage(
-								storage,
-								id,
-								candidate,
-								virtualPayout.fundingTxid,
-								virtualPayout.fundingOutputIndex
-							),
+							fundingLineage:
+								match.lineage?.map((e) => ({ ...e })) ??
+								retainedAssetFundingLineage(
+									storage,
+									id,
+									candidate,
+									virtualPayout.fundingTxid,
+									virtualPayout.fundingOutputIndex
+								),
 							virtualPayout: {
 								...virtualPayout,
 								revocationPubkey: Buffer.from(virtualPayout.revocationPubkey)
@@ -382,16 +400,31 @@ export function assetOpeningOutputClaims(
 			return [{ ...claim, recover }];
 		}
 	);
-	return balances.concat(
-		assetHtlcClaims(
-			runtime,
-			id,
-			parent,
-			destination,
-			feeRate,
-			match,
-			provider,
-			trimmed
-		)
+	const htlcs = assetHtlcClaims(
+		runtime,
+		id,
+		parent,
+		destination,
+		feeRate,
+		match,
+		provider,
+		trimmed,
+		payments
 	);
+	// #2187 Step 6c4 (1.1): this node's anchor, after the HTLC claims whose
+	// `need` it reads.
+	const anchor =
+		payments && storage.canRecoverAssetSplice && !match.conversion
+			? assetAnchorClaim({
+					storage,
+					id,
+					parent,
+					match,
+					keys,
+					rate: feeRate,
+					payments,
+					claims: htlcs
+			  })
+			: undefined;
+	return balances.concat(htlcs, anchor ? [anchor] : []);
 }

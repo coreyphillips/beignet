@@ -11,10 +11,11 @@
  * unsupported. `surfaces` names the optional parts of the contract that
  * are present, each by the member a host would otherwise have to probe.
  * `declared` names the parts whose types and documentation the build
- * already carries and which it does not run: a host may supply their
- * hooks, and the node calls none of them and does what it does without
- * them. A name leaves `declared` for `surfaces` in the build that runs its
- * part, and a host relies on a part only once `surfaces` names it.
+ * already carries and which it does not run, or runs only in the part its
+ * documentation names, with no effect a host may rely on: a host may
+ * supply their hooks, and the node does what it does without them. A name
+ * leaves `declared` for `surfaces` in the build that runs its part, and a
+ * host relies on a part only once `surfaces` names it.
  */
 export const AUXILIARY_CHANNELS_API = Object.freeze({
 	version: 1,
@@ -100,9 +101,21 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 		'createInvoice:assetInvoice',
 		'dualFunding:v1',
 		'assetSplice:v1',
-		'assetSpliceRecovery:v1'
+		'assetSpliceRecovery:v1',
+		// The version 2 round of routed asset payments (#2187), a surface
+		// since Step 6d, when its build switch turned on.
+		'assetSplicePayments:v1',
+		// The conversion between an asset channel and a plain channel
+		// (#2151): the whole conversion, from the agreement through signing,
+		// release, adoption, its ends and its restore (Steps 1 to 7), started
+		// by the public `startConversion`, with the parent's facts in the
+		// terms contexts and the listing's `conversion` status (E1). Declared
+		// from Step 3b, it is a surface since Step 8's acceptance run passed
+		// on regtest in both directions.
+		'assetConversion:v1'
 	] as const),
-	// Nothing is declared and not run in this build.
+	// Nothing is declared and not run in this build. The list stays, empty,
+	// for a host that reads it.
 	declared: Object.freeze([] as const)
 });
 
@@ -110,6 +123,9 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 export type AuxiliaryChannelsSurface =
 	(typeof AUXILIARY_CHANNELS_API.surfaces)[number];
 
-/** A name in `AUXILIARY_CHANNELS_API.declared`. */
+/**
+ * A name in `AUXILIARY_CHANNELS_API.declared`: `never` while nothing is
+ * declared.
+ */
 export type AuxiliaryChannelsDeclared =
 	(typeof AUXILIARY_CHANNELS_API.declared)[number];

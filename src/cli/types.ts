@@ -13,6 +13,7 @@ import type { TLogLevel } from '../logger';
 import type { IGuardianConfigEntry } from '../lightning/recovery/assembly';
 import type { IGraphRestoreStats } from '../lightning/node/types';
 import type { ChannelErrorCode } from '../lightning/channel/channel-actions';
+import type { IConversionStatus } from '../lightning/channel/asset-opening-provider';
 import type {
 	CompositeSpliceStage,
 	ICompositeSpliceRecord
@@ -368,6 +369,8 @@ export interface ChannelInfo {
 	 * them. Absent on every other channel.
 	 */
 	auxiliary?: true;
+	/** A final channel's asset conversion status (#2151 E1b), absent while it has no conversion attempt. */
+	conversion?: IConversionStatus;
 	/**
 	 * Neither mempool nor chain can account for the funding, so the channel is
 	 * quarantined: no new HTLCs, no router edge, no routing hint. Reversible
@@ -1218,6 +1221,8 @@ export interface BeignetConfig
 	assetSplice?: boolean;
 	/** Enroll a fresh regtest wallet for revocable asset payouts across splices. */
 	assetSpliceRecovery?: boolean;
+	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
+	assetConversion?: boolean;
 	/** option_wumbo: advertise large_channels and lift the 2^24 sat funding cap. */
 	largeChannels?: boolean;
 	/** Legacy single API bearer token. Still honored with implicit admin scope. */

@@ -235,7 +235,7 @@ describe('Asset payments (issue #2093, step 8)', function () {
 
 	const units = (host: IAssetHost, channelId: Buffer): [bigint, bigint] => {
 		const info = host.node.getAuxiliaryChannelInfo(channelId)!;
-		return [info.localAssetBalance, info.remoteAssetBalance];
+		return [info.localAssetBalance!, info.remoteAssetBalance!];
 	};
 	const same = (value: unknown, expected: Buffer): boolean =>
 		Buffer.isBuffer(value) && value.equals(expected);
@@ -1541,7 +1541,13 @@ describe('Asset payments (issue #2093, step 8)', function () {
 				'createInvoice:assetInvoice',
 				'dualFunding:v1',
 				'assetSplice:v1',
-				'assetSpliceRecovery:v1'
+				'assetSpliceRecovery:v1',
+				// #2187 Step 6d (section 12): the version 2 round of routed asset
+				// payments, a surface since its switch turned on.
+				'assetSplicePayments:v1',
+				// #2151 Step 8: the conversion, a surface since its acceptance
+				// run passed.
+				'assetConversion:v1'
 			]);
 			expect(Object.isFrozen(api)).to.equal(true);
 			expect(Object.isFrozen(api.surfaces)).to.equal(true);

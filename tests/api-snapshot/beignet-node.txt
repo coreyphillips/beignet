@@ -26,6 +26,7 @@ property BeignetConfig.alias?: string
 property BeignetConfig.announceAddresses?: string[]
 property BeignetConfig.apiKeys?: Array<{ name: string; key: string; scopes: Array<'readonly' | 'invoice' | 'admin'>; expiresAt?: string; }>
 property BeignetConfig.apiToken?: string
+property BeignetConfig.assetConversion?: boolean
 property BeignetConfig.assetSplice?: boolean
 property BeignetConfig.assetSpliceRecovery?: boolean
 property BeignetConfig.autoBootstrap?: boolean
@@ -125,6 +126,9 @@ member BeignetErrorCode.CLOSE_UNAVAILABLE = "CLOSE_UNAVAILABLE"
 member BeignetErrorCode.CLTV_EXCEEDS_MAX = "CLTV_EXCEEDS_MAX"
 member BeignetErrorCode.CONNECT_FAILED = "CONNECT_FAILED"
 member BeignetErrorCode.CONNECT_TIMEOUT = "CONNECT_TIMEOUT"
+member BeignetErrorCode.CONVERSION_BUMP_REFUSED = "CONVERSION_BUMP_REFUSED"
+member BeignetErrorCode.CONVERSION_CANCEL_REFUSED = "CONVERSION_CANCEL_REFUSED"
+member BeignetErrorCode.CONVERSION_START_REFUSED = "CONVERSION_START_REFUSED"
 member BeignetErrorCode.CROSS_SITE_REQUEST_REFUSED = "CROSS_SITE_REQUEST_REFUSED"
 member BeignetErrorCode.DESCRIPTOR_EXPORT_FAILED = "DESCRIPTOR_EXPORT_FAILED"
 member BeignetErrorCode.DUPLICATE_PAYMENT = "DUPLICATE_PAYMENT"
@@ -262,9 +266,11 @@ method BeignetNode.backupAssetChannelFrame(channelId: string, destPath: string):
 method BeignetNode.boostOnchain(txid: TxidHex, satsPerVbyte?: number): Promise<BoostResult>
 method BeignetNode.bootstrapPeers(): Promise<BootstrapPeerInfo[]>
 method BeignetNode.buildPsbt(outputs: Array<{ address: string; amountSats: number; }>, satsPerVbyte?: number): Promise<PsbtBuildInfo>
+method BeignetNode.bumpConversion(channelId: ChannelIdHex, satsPerVbyte?: number): Promise<beignet/lightning#channel.IConversionBumpResult>
 method BeignetNode.bumpFeeOnchain(txid: TxidHex, satsPerVbyte: number): Promise<BoostResult>
 method BeignetNode.canReceive(amountSats: number): { canReceive: boolean; bestChannelId?: string; availableSats: number; }
 method BeignetNode.canSend(amountSats: number): { canSend: boolean; bestChannelId?: string; availableSats: number; }
+method BeignetNode.cancelConversion(channelId: ChannelIdHex, satsPerVbyte?: number): Promise<beignet/lightning#channel.IConversionCancelResult>
 method BeignetNode.cancelHoldInvoice(paymentHash: PaymentHashHex): { paymentHash: PaymentHashHex; htlcsFailed: number; }
 method BeignetNode.cancelOnchainSweep(requestId: string): Promise<OnchainSweepInfo>
 method BeignetNode.cancelPayment(paymentHash: PaymentHashHex): { ok: true; }
@@ -291,6 +297,7 @@ method BeignetNode.describeExtensions(): IExtensionInfo[]
 method BeignetNode.describeGraph(limit?: number, offset?: number): GraphDescribeResult
 method BeignetNode.destroy(): Promise<void>
 method BeignetNode.disconnectPeer(pubkey: string): void
+method BeignetNode.drainHolds(): { channelId: string; holds: string[]; }[]
 method BeignetNode.enqueuePayment(bolt11: string, priority?: number, opts?: { amountSats?: number; maxFeeSats?: number; metadata?: Record<string, string>; }): QueuedPayment
 method BeignetNode.ensureMinimumChannels(count: number, satsPerChannel: number, _opts?: { timeoutMs?: number; }): Promise<ChannelInfo[]>
 method BeignetNode.estimatePayment(bolt11: string, amountSats?: number): PaymentEstimate | null
@@ -457,6 +464,7 @@ method BeignetNode.spliceIn(channelId: ChannelIdHex, amountSats: number, feerate
 method BeignetNode.spliceOut(channelId: ChannelIdHex, amountSats: number, feeratePerkw: number, destinationAddress?: string): SpliceResult
 method BeignetNode.spliceQuote(channelId: ChannelIdHex, direction: 'in' | 'out', feeratePerkw: number, destinationAddress?: string): ReturnType<beignet/lightning#node.LightningNode['spliceQuote']>
 method BeignetNode.startAssetSplice(channelId: ChannelIdHex, fundingFeeratePerkw: number, minimumDepth: number): Promise<{ started: true; }>
+method BeignetNode.startConversion(channelId: ChannelIdHex, reference: string): Promise<beignet/lightning#channel.IConversionStartResult>
 method BeignetNode.storageFiles(): string[]
 method BeignetNode.submitOnchainSweep(requestId: string): Promise<OnchainSweepInfo>
 method BeignetNode.syncGossip(pubkey?: string): string[]
@@ -582,6 +590,7 @@ property BeignetNodeOptions.addressType?: 'p2wpkh' | 'p2tr'
 property BeignetNodeOptions.alias?: string
 property BeignetNodeOptions.allowMultipleInstances?: boolean
 property BeignetNodeOptions.announceAddresses?: string[]
+property BeignetNodeOptions.assetConversion?: boolean
 property BeignetNodeOptions.assetSplice?: boolean
 property BeignetNodeOptions.assetSpliceRecovery?: boolean
 property BeignetNodeOptions.autoBootstrap?: boolean
@@ -690,6 +699,7 @@ property ChannelInfo.capacitySats: number
 property ChannelInfo.channelId: ChannelIdHex
 property ChannelInfo.closeStatus?: CloseStatus
 property ChannelInfo.cltvExpiryDelta?: number
+property ChannelInfo.conversion?: beignet/lightning#channel.IConversionStatus
 property ChannelInfo.feeBaseMsat?: number
 property ChannelInfo.feeProportionalMillionths?: number
 property ChannelInfo.feeratePerKw?: number

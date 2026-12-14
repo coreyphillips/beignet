@@ -15,6 +15,17 @@ export * from './dual-funding';
 export * from './auxiliary';
 export * from './auxiliary-funding';
 export * from './asset-opening-provider';
+// The receipt's branches (#2151 Step 4b, 9.2).
+export type {
+	IAssetExitBranch,
+	IFinalExitBranch,
+	IPlainExitBranch
+} from '../storage/final-conversion-exits';
+export {
+	assetConversionTermsDigest,
+	canonicalAssetConversionTerms,
+	type IAssetConversionTerms
+} from './asset-conversion-terms';
 export {
 	assetPayoutRevocationKey,
 	type IAssetPayoutScope
@@ -31,6 +42,8 @@ export type {
 } from './asset-splice-agreement';
 export type { IAssetSpliceHostExitViews } from './asset-splice-signature-round';
 export type { IAssetSpliceConfirmation } from './asset-splice-confirmation';
+export type { ConversionInclusionLookup } from './asset-conversion-lock';
+export type { IAssetSpliceAnchor } from './asset-splice-lock';
 export type { IAssetSpliceExitProofs } from '../storage/asset-splice-exit-proofs';
 export * from './auxiliary-guard';
 export * from './auxiliary-close';
@@ -39,6 +52,7 @@ export * from './auxiliary-forward';
 
 export type {
 	AssetUpdateChange,
+	IAssetUpdateAmount,
 	IAssetSpliceUpdateHost,
 	IAssetUpdateRound,
 	IAssetUpdateMemberEvidence,

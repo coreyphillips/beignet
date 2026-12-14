@@ -72,7 +72,7 @@ describe('a hold invoice paid over an asset channel (issue #2093 step 8)', funct
 		}));
 
 	const units = (host: IAssetHost, channelId: Buffer): bigint =>
-		host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance;
+		host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance!;
 
 	const paid = (host: IAssetHost): string[] => {
 		const received: string[] = [];

@@ -37,9 +37,21 @@ export interface IFinalOpeningSigning {
 	fundingPeer?: string;
 	fundingTransaction?: string;
 	exitRequested?: true;
+	/**
+	 * A released conversion candidate's exit, hex, committed before the
+	 * device records its choice and written once (#2151 Step 4c2, 1.2): the
+	 * choice's digest still finds its bytes when the conversion scope does
+	 * not read. It is not verified here, since its terms live in that scope.
+	 */
+	conversionExit?: string;
 }
 
 const WIRE_BYTES = 98 + 34 + 100;
+/**
+ * A standard transaction weighs at most 400,000 units, so its non-witness
+ * bytes are at most 100,000; a commitment's one key-path witness adds 68.
+ */
+const CONVERSION_EXIT_BYTES = 100_000 + 68;
 
 function assertIndex(index: number): void {
 	if (!Number.isSafeInteger(index) || index < 0 || index > 0x7fffffff)
@@ -234,7 +246,8 @@ export function verifyOpeningSigning(
 					'fundingLocal',
 					'fundingPeer',
 					'fundingTransaction',
-					'exitRequested'
+					'exitRequested',
+					'conversionExit'
 				].includes(k)
 		) ||
 		signing.channelKeyIndex !== storedIndex ||
@@ -247,6 +260,8 @@ export function verifyOpeningSigning(
 		(signing.exitRequested !== true || !signing.fundingLocal || !signing.exit)
 	)
 		throw new Error('Incomplete opening exit authorization');
+	if (signing.conversionExit !== undefined)
+		storedBytes(signing.conversionExit, CONVERSION_EXIT_BYTES);
 	assertIndex(signing.channelKeyIndex);
 	if (signing.outgoing !== undefined) {
 		if (!candidate.inputs.some((i) => i.isLocal) && signing.exit === undefined)

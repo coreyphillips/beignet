@@ -2,8 +2,13 @@ import {
 	receivedAdoptedSpliceSignature,
 	type AdoptedSpliceReplayEvent
 } from '../storage/asset-splice-release-replay';
+import { channelTypeRecordsOf } from '../storage/final-channel-type';
 import { assetUpdateFundingMembers } from '../storage/asset-splice-exit-proofs';
-import { assetUpdateHistory } from '../storage/asset-update-history';
+import {
+	assetUpdateHistory,
+	refuseRecordedAssetSplice,
+	spliceBoundDigest
+} from '../storage/asset-update-history';
 import { INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER } from '../node/config';
 import { Transaction } from 'bitcoinjs-lib';
 import { sha256 } from '../crypto/provider';
@@ -220,8 +225,37 @@ export class AssetSpliceTransport {
 		private watch: (id: string) => void,
 		private broadcast: (raw: Buffer) => void,
 		private report: (id: string, reason: string) => void,
-		private watchdog?: SpliceWatchdog
+		private watchdog?: SpliceWatchdog,
+		/**
+		 * Why a conversion refuses a local splice start, or nothing (#2151):
+		 * in memory, by its record on disk (Step 4a), or by its hold after a
+		 * reorganisation (Step 5b, 6.4).
+		 */
+		private refusal: (id: string) => string | undefined = ():
+			| string
+			| undefined => undefined
 	) {}
+	/**
+	 * Whether the channel has a splice under way: a durable begin record, an
+	 * inbound request, or queued work. Side-effect free.
+	 */
+	negotiating(id: string): boolean {
+		if (this.inbound.has(id) || this.queues.has(id)) return true;
+		// A plain opening with no record has no asset splice journal; once a
+		// record exists, the current era's begins are read on either opening
+		// (#2151 Step 5c2b1, v1.1 item 1), so an in-era begin on a plain
+		// opening is a splice under way too, and a plain record's era has none.
+		if (
+			!channelTypeRecordsOf(this.store, id).length &&
+			!this.store.loadFinalOpeningSession(id)?.assetEvidence
+		)
+			return false;
+		try {
+			return !!this.pending(id);
+		} catch {
+			return true;
+		}
+	}
 	private get store() {
 		return this.runtime.storage;
 	}
@@ -275,14 +309,20 @@ export class AssetSpliceTransport {
 	}
 	private parentBinding(id: string): FundingParent | undefined {
 		const opening = this.store.loadFinalDaemonOpening(id);
+		const record = channelTypeRecordsOf(this.store, id).at(-1);
 		if (
 			!opening?.readyExchanged ||
 			!opening.funding ||
 			opening.exitToBroadcast ||
-			!opening.session.assetEvidence ||
+			// The asset base (#2151 Step 5c2b1, section 3): an asset record's
+			// era on either opening, else the opening's evidence; a plain
+			// record has no asset splice parent.
+			(record ? record.type !== 'asset' : !opening.session.assetEvidence) ||
 			!opening.session.updateLimits
 		)
 			return;
+		// The era's adopted splice, which with an asset record is the
+		// record's member until an in-era splice is imported.
 		const adopted = this.store.loadAdoptedAssetSpliceReceipt(id);
 		const parent = adopted?.candidate.funding ?? {
 			fundingTxHex: opening.candidate.fundingTxHex,
@@ -305,17 +345,27 @@ export class AssetSpliceTransport {
 			)
 		)
 			return;
+		// The era's root: the receipt's, else the opening's own evidence,
+		// which only a channel with no record reads.
+		const root =
+			adopted?.candidate.fundingRoot ??
+			opening.session.assetEvidence?.fundingRoot;
+		if (!root) return;
+		// An asset record's seed of 0 binds no digest, as an opening's state 0
+		// (#2151 Step 5c2b2, decision 1); the record is asset here.
+		const priorDigest = spliceBoundDigest(
+			record && BigInt(record.stateNumber),
+			secured
+		);
 
 		return {
 			parent,
 			txid,
 			opening: !adopted,
-			root:
-				adopted?.candidate.fundingRoot ??
-				opening.session.assetEvidence.fundingRoot,
+			root,
 			state: secured?.height ?? adopted?.stateNumber ?? '0',
 			htlcDeadline: this.htlcDeadline(secured?.htlcs ?? []),
-			...(secured && { priorDigest: secured.digest })
+			...(priorDigest && { priorDigest })
 		};
 	}
 	private selected(id: string): FundingParent | undefined {
@@ -326,15 +376,24 @@ export class AssetSpliceTransport {
 	}
 	private pending(id: string): Begin | undefined {
 		const existing = this.live.get(id);
-		const head = this.store.readAssetSpliceJournal<Record>(id);
-		const last = head.records
-			.filter((r): r is Begin => r.kind === 'peer-splice')
-			.pop();
+		// The current era's begins (#2151 Step 5c2b1, section 2): a record's
+		// era's alone, so an earlier era's last begin neither blocks a start
+		// nor reads as pending; with no record, era 0's, the whole scope.
+		const record = channelTypeRecordsOf(this.store, id).at(-1);
+		const rows: readonly { kind: string }[] = record
+			? this.store.loadAssetEraRows(id, record.funding)
+			: this.store.readAssetSpliceJournal<Record>(id).records;
+		const last = rows.filter((r): r is Begin => r.kind === 'peer-splice').pop();
 		if (!last || this.saved(id, last, 'retired')) return undefined;
 		if (this.saved(id, last, 'assembled')) {
+			// An assembled begin ends at the era's real adoption of its parent's
+			// child. An asset record's member stands in for an adoption with one
+			// funding as parent and candidate, which no real receipt has, so it
+			// ends nothing: the era's candidate stays pending until imported.
 			const adopted = this.store.loadAdoptedAssetSpliceReceipt(id);
 			if (
 				adopted &&
+				adopted.parent.fundingTxid !== adopted.candidate.fundingTxid &&
 				adopted.parent.fundingTxid ===
 					Transaction.fromHex(last.parent.fundingTxHex).getId()
 			)
@@ -461,8 +520,17 @@ export class AssetSpliceTransport {
 		}
 		for (const { channelId: id } of this.store.loadFinalOpenings()) {
 			try {
+				// A record's era begins expire too (#2151 Step 5c2b1, section 3);
+				// the opening's evidence decides with no record only. A plain
+				// current type has no asset splice begin in its era, since the
+				// start, the peer's STFU and its binding refuse it, so its begins
+				// are not read each block (#2151 Step 5c2b2, v1.1 item 11 and
+				// v1.2 item 5). A type that does not read still reports here.
+				const latest = channelTypeRecordsOf(this.store, id).at(-1);
 				if (
-					!this.store.loadFinalOpeningSession(id)?.assetEvidence ||
+					(latest
+						? latest.type === 'plain'
+						: !this.store.loadFinalOpeningSession(id)?.assetEvidence) ||
 					this.store.loadFinalDaemonOpening(id)?.exitToBroadcast
 				)
 					continue;
@@ -487,11 +555,16 @@ export class AssetSpliceTransport {
 		}
 	}
 	private checkCapacity(): void {
-		// A channel whose begin does not read (an import awaited or a
-		// reconciliation) counts as active, so one channel never stops every
-		// other channel's start (#2177).
+		// A record's era begins count too (#2151 Step 5c2b1, section 3); the
+		// opening's evidence decides with no record only. A channel whose
+		// begin does not read (an import awaited, a reconciliation or a hold)
+		// counts as active, as `negotiating` reads it, so one channel never
+		// stops every other channel's start (#2177).
 		const active = this.store.loadFinalOpenings().filter((c): boolean => {
-			if (!this.store.loadFinalOpeningSession(c.channelId)?.assetEvidence)
+			if (
+				!channelTypeRecordsOf(this.store, c.channelId).length &&
+				!this.store.loadFinalOpeningSession(c.channelId)?.assetEvidence
+			)
 				return false;
 			try {
 				return !!this.pending(c.channelId);
@@ -560,7 +633,14 @@ export class AssetSpliceTransport {
 		return begin;
 	}
 	async start(id: string, options: IStartAssetSplice) {
+		// Before the queue as well (#2151 Step 4a): a refused start never makes
+		// the channel read as negotiating.
+		const refused = this.refusal(id);
+		if (refused) throw Error(refused);
 		await this.enqueue(id, async () => {
+			const again = this.refusal(id);
+			if (again) throw Error(again);
+			refuseRecordedAssetSplice(this.store, id);
 			const peer = this.store.loadFinalOpeningSession(id)?.peer;
 			validOptions(options.fundingFeeratePerkw, options.minimumDepth);
 			if (
@@ -692,6 +772,7 @@ export class AssetSpliceTransport {
 	// allocate the funding key only after both that observation and its state agree.
 	private receiveStfu(id: string, peer: string): void {
 		if (this.inbound.has(id)) return;
+		refuseRecordedAssetSplice(this.store, id);
 		this.store.assertAssetSpliceCanStart(id);
 		const parent = this.parentBinding(id);
 		if (!parent)
@@ -721,6 +802,7 @@ export class AssetSpliceTransport {
 		parent: ParentBinding & Pick<Begin, 'htlcDeadline'>,
 		deadline: number
 	): InboundStfu {
+		refuseRecordedAssetSplice(this.store, id);
 		const request: InboundStfu = {
 			peer,
 			parent,
@@ -1129,7 +1211,9 @@ export class AssetSpliceTransport {
 			!isValidPublicKey(msg.fundingPubkey) ||
 			msg.locktime > this.height() + 1 ||
 			!encodeSpliceMessage(msg).equals(payload) ||
-			msg.requireConfirmedInputs
+			msg.requireConfirmedInputs ||
+			// An asset conversion's proposal (#2151) is not an asset splice.
+			msg.conversion
 		)
 			throw Error('Unsupported asset splice proposal');
 	}
@@ -1307,6 +1391,7 @@ export class AssetSpliceTransport {
 						msg.lockDepth !== b.depth ||
 						!isValidPublicKey(msg.fundingPubkey) ||
 						msg.requireConfirmedInputs ||
+						msg.conversion ||
 						!encodeSpliceAckMessage(msg).equals(payload)
 					)
 						throw Error('Unmatched asset splice acknowledgement');
@@ -1352,10 +1437,18 @@ export class AssetSpliceTransport {
 	>();
 	reconnected(peer: string) {
 		for (const { channelId: id } of this.store.loadFinalOpenings()) {
-			if (this.store.loadFinalOpeningSession(id)?.peer !== peer) continue;
-			// One channel's begin that does not read (an import awaited or a
-			// reconciliation) is reported and the next is read, so the peer's
-			// other channels still reconnect (#2177).
+			const session = this.store.loadFinalOpeningSession(id);
+			// A plain opening with no record has no asset splice journal to
+			// read; a record's era's pending begin is read on either opening
+			// (#2151 Step 5c2b1, v1.1 item 3).
+			if (
+				session?.peer !== peer ||
+				(!channelTypeRecordsOf(this.store, id).length && !session.assetEvidence)
+			)
+				continue;
+			// One channel's begin that does not read (an import awaited, a
+			// reconciliation or a hold) is reported and the next is read, so
+			// the peer's other channels still reconnect (#2177).
 			try {
 				const b = this.pending(id);
 				const init = b && this.saved(id, b, 'init');

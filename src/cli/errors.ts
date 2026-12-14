@@ -99,6 +99,12 @@ export enum BeignetErrorCode {
 	SPLICE_BUSY = 'SPLICE_BUSY',
 	/** The channel exists but would not start the splice (state, peer, size). */
 	SPLICE_REFUSED = 'SPLICE_REFUSED',
+	/** The engine would not cancel the channel's released asset conversion (#2151 Step 6c1). */
+	CONVERSION_CANCEL_REFUSED = 'CONVERSION_CANCEL_REFUSED',
+	/** The engine would not bump the channel's released asset conversion (#2151 Step 6d). */
+	CONVERSION_BUMP_REFUSED = 'CONVERSION_BUMP_REFUSED',
+	/** The engine would not start converting the channel (#2151 E1). */
+	CONVERSION_START_REFUSED = 'CONVERSION_START_REFUSED',
 
 	// Budget
 	SPENDING_LIMIT_EXCEEDED = 'SPENDING_LIMIT_EXCEEDED',

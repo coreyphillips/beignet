@@ -406,7 +406,7 @@ describe('the released 0.44.0 over a payer that sent an asset payment in parts (
 			.filter(([, entry]) => entry.paymentHash.equals(paymentHash)).length;
 
 	const unitsOf = (host: IAssetHost, channelId: Buffer): bigint =>
-		host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance;
+		host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance!;
 
 	const carolPaid = (w: IPayerWorld, invoice: IInvoice): boolean => {
 		const record = w.hosts.carol.node.getPayment(invoice.paymentHash);

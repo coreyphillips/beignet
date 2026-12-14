@@ -1,17 +1,22 @@
 import {
 	assetUpdateHistory,
+	currentAssetRecord,
+	refuseRecordedAssetSplice,
+	spliceBoundDigest,
 	type IAssetUpdateSecured
 } from './asset-update-history';
 import { Transaction } from 'bitcoinjs-lib';
 import { isDeepStrictEqual } from 'util';
 import {
 	checkedWalletInputs,
-	assetWalletInputState
+	assetWalletInputState,
+	type AssetEraRow
 } from './asset-splice-wallet-inputs';
 import { sha256 } from '../crypto/provider';
 import { MAX_INDEX } from '../keys/shachain';
 import type { SqliteStorage } from './sqlite-storage';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
+import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import {
 	canonicalSpliceFunding,
 	canonicalSpliceHolder,
@@ -131,6 +136,13 @@ function branch(v: IAssetSpliceExitBranch): IAssetSpliceExitBranch {
 	};
 }
 
+/** The asset branch checks, for a conversion's asset branch (#2151 step 2b). */
+export function validateAssetExitBranch(
+	v: IAssetSpliceExitBranch
+): IAssetSpliceExitBranch {
+	return branch(v);
+}
+
 function canonical(
 	id: string,
 	v: IAssetSpliceExitProofs
@@ -148,6 +160,8 @@ function canonical(
 		candidate = branch(v.candidate);
 	if (positiveDepth(v.minimumDepth) !== candidate.minimumDepth)
 		throw new Error('Candidate splice depth differs from its approved receipt');
+	// State 0 binds no digest: an opening's, and an asset record's seed of 0
+	// (#2151 Step 5c2b2, decision 1).
 	if (v.stateNumber === '0' && v.priorDigest !== undefined)
 		throw new Error('Unexpected opening update digest');
 	if (parent.fundingTxid === candidate.fundingTxid)
@@ -174,17 +188,36 @@ function verifyRecovery(
 	const { channelId: id, parent, candidate, stateNumber } = evidence;
 	const opening = store.loadFinalOpening(id),
 		session = store.loadFinalOpeningSession(id);
-	if (!opening || !session?.assetEvidence)
+	// The opening's evidence is the asset base with no record only (#2151
+	// Step 5c2b1, section 4): an asset record's era builds its recovery
+	// views in the record's type.
+	const record = currentAssetRecord(store, id);
+	if (!opening || !session || (!record && !session.assetEvidence))
 		throw new Error('Missing enrolled asset opening');
+	const evidenceRoot = session.assetEvidence?.fundingRoot;
+	const as: IFinalCommitmentType | undefined = record && {
+		channelType: record.channelType,
+		...(evidenceRoot && { openingRoot: Buffer.from(evidenceRoot, 'hex') })
+	};
 	let terms = session.terms;
-	if (stateNumber !== '0') {
+	// An asset record's seed of 0 is a signed predecessor too (#2151 Step
+	// 5c2b2, v1.1 item 10 as v1.2 item 2 reads it): the parent is one of its
+	// members, at its feerate. The digest and the revocations do not apply
+	// there: the receipt binds none (decision 1, `canonical`) and the writer
+	// gives the seed at 0 none. An opening's state 0, with no record, has no
+	// signed predecessor. Keyed on the record's own N, the seed height.
+	// Under a record at N >= 1 a state 0 receipt finds no state 0 in the
+	// record's era and is refused (#2151 Step 7, NOTE-1).
+	const seedOfZero = stateNumber === '0' && record?.stateNumber === '0';
+	if (stateNumber !== '0' || record) {
 		const history = assetUpdateHistory(store, id),
 			state = history.states.get(BigInt(stateNumber));
 		if (
 			!state ||
-			state.digest !== evidence.priorDigest ||
-			!history.stages.has(stateNumber + '/local-revoke') ||
-			!history.stages.has(stateNumber + '/peer-revoke')
+			(!seedOfZero &&
+				(state.digest !== evidence.priorDigest ||
+					!history.stages.has(stateNumber + '/local-revoke') ||
+					!history.stages.has(stateNumber + '/peer-revoke')))
 		)
 			throw new Error('Asset splice needs its irrevocable signed predecessor');
 		const previous = assetUpdateFundingMembers(store, id, state).find(
@@ -210,10 +243,11 @@ function verifyRecovery(
 			spliceRecoveryView(
 				opening,
 				terms,
-				session.assetEvidence.fundingRoot,
+				evidenceRoot ?? '',
 				b,
 				holder,
-				stateNumber
+				stateNumber,
+				as
 			);
 	return evidence;
 }
@@ -226,6 +260,11 @@ export function retainAssetSpliceExitProofs(
 ): void {
 	if (!store.canSpliceDualFundedAssets)
 		throw new Error('Proof retention requires the original splice wallet');
+	// A converted channel retains its splices' proofs by its current type
+	// (#2151 Step 5c2b1, section 1): a plain record's none, and an asset
+	// record's at any secured state, its seed included (Step 5c2b2), verified
+	// against its own era.
+	refuseRecordedAssetSplice(store, id);
 	const evidence = verifyRecovery(store, canonical(id, supplied));
 	const head = store.readAssetSpliceJournal<AssetSpliceExitEvent>(id);
 	for (const row of head.records) {
@@ -269,9 +308,13 @@ function proofHash(evidence: IAssetSpliceExitProofs): Buffer {
 	return sha256(Buffer.from(JSON.stringify(evidence)));
 }
 
-/** Recover reservations even when a crash interrupted the wallet signature or its delivery. */
+/**
+ * Recover reservations even when a crash interrupted the wallet signature
+ * or its delivery. Rows of other kinds, as an era's rows carry, are
+ * skipped.
+ */
 export function publishableAssetSpliceEvidence(
-	records: readonly AssetSpliceExitEvent[],
+	records: readonly AssetEraRow[],
 	channelId: string
 ): IAssetSpliceExitProofs[] {
 	const proposals = new Map<string, IAssetSpliceExitProofs>();
@@ -389,13 +432,22 @@ export function assetUpdateFundingMembers(
 	const chosen = new Map(
 		state.members.map((m) => [m.fundingTxid + ':' + m.outputIndex, m])
 	);
+	// The current asset era's receipts (#2151 Step 5c2b1, section 2): an
+	// asset record's own, by the era rule from its funding; with none, era
+	// 0's, the whole scope.
+	const record = currentAssetRecord(store, id);
 	const receipts = publishableAssetSpliceEvidence(
-		store.readAssetSpliceJournal<AssetSpliceExitEvent>(id).records,
+		record
+			? store.loadAssetEraRows(id, record.funding)
+			: store.readAssetSpliceJournal<AssetSpliceExitEvent>(id).records,
 		id
 	);
+	// A receipt at an asset record's seed of 0 has no digest (#2151 Step
+	// 5c2b2, decision 1): with no digest it matches the seed at 0, within the
+	// record's era read above.
+	const bound = spliceBoundDigest(record && BigInt(record.stateNumber), state);
 	for (const e of receipts) {
-		if (e.priorDigest !== state.digest || e.stateNumber !== state.height)
-			continue;
+		if (e.priorDigest !== bound || e.stateNumber !== state.height) continue;
 		const parent = chosen.get(
 			e.parent.fundingTxid + ':' + e.parent.outputIndex
 		);

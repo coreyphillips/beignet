@@ -9,6 +9,7 @@
 import type { IRoutingHintHop, Network } from '../invoice/types';
 import type { IBolt12Invoice } from '../offer/types';
 import type { IChannelConfig, ChannelState } from '../channel/types';
+import type { IConversionStatus } from '../channel/asset-opening-provider';
 import type {
 	IAuxiliaryChannelConfig,
 	IAuxiliaryPayment
@@ -142,6 +143,45 @@ export interface IFeeBumpSelectionOpts {
 	 * action.
 	 */
 	replacedTxid?: string;
+	/**
+	 * #2187 Step 6c3: the kept sponsor coins of the private splice profile
+	 * (Step 6c1). 'first' takes the smallest kept coin that pays alone, else
+	 * the fewest kept coins that pay together, the first such run in
+	 * ascending order of value (Step 6c4), else
+	 * selects as without it; 'never' takes no kept coin. Without it a fee bump
+	 * takes the kept coins after the free ones.
+	 */
+	sponsorCoins?: 'first' | 'never';
+}
+
+/**
+ * What the funding provider keeps for the chain spends of the private
+ * splice profile's channels (#2187 Step 6c1, section 3.1).
+ */
+export interface ISponsorCoinRule {
+	/** The outpoints the claims hold (`txid:vout`), frozen until their HTLC output is spent 6 deep. */
+	held: ReadonlySet<string>;
+	/** How many coins to keep for the spends with a deadline. */
+	spends: number;
+	/** The smallest coin kept or counted. */
+	coinSatoshis: bigint;
+}
+
+/**
+ * The fee wallet's readiness for the chain spends of the private splice
+ * profile's channels (#2187 Step 6c1, section 1.1).
+ */
+export interface IFinalSponsorStatus {
+	/** The coins the spends with a deadline may still take. */
+	needed: number;
+	/** The coins of at least `coinSatoshis` the wallet lists that no other spend holds. */
+	ready: number;
+	/** `max(0, needed - ready)`. */
+	shortfall: number;
+	/** The size of one coin at `ratePerVbyte`. */
+	coinSatoshis: bigint;
+	/** The rate the claims are signed at, sat/vB. */
+	ratePerVbyte: number;
 }
 
 export interface IFundingProvider {
@@ -236,6 +276,31 @@ export interface IFundingProvider {
 	pledgeTransactionInputs?(txHex: string): Promise<void>;
 	/** Renew locally owned inputs assigned to durable final opening candidates. */
 	renewFinalOpeningPledges?(): Promise<void>;
+	/**
+	 * Keep coins for the chain spends of the private splice profile's
+	 * channels (#2187 Step 6c1, section 3). The node gives the rule once
+	 * to each provider it holds; the provider reads it at every selection
+	 * and every renewal, under its selection lock. While the rule answers,
+	 * the provider keeps the `held` outpoints frozen whether or not the
+	 * wallet lists them, and keeps `spends` confirmed P2WPKH coins of at
+	 * least `coinSatoshis`, smallest first, frozen from every selection but
+	 * a fee bump's. A rule that throws counts as its last answer. One that
+	 * answers undefined holds nothing: as with the switch off, the held
+	 * outpoints lose their protection and the kept coins their renewal, as
+	 * at the base (diff review NOTE-1); the node answers undefined only with
+	 * the switch off or no payments host, which do not change while it runs.
+	 * No selection fails for the rule.
+	 */
+	keepSponsorCoins?(rule: () => ISponsorCoinRule | undefined): void;
+	/**
+	 * How many confirmed P2WPKH coins of at least `coinSatoshis` the wallet
+	 * lists that no other spend holds, the kept ones included (#2187 Step
+	 * 6c1, section 3.4). A provider without it reads 0 ready: with the
+	 * switch on, every forward with a leg on a channel of the private
+	 * splice profile is then refused, and with requireFeeCoinsToSettle
+	 * every settle on one (#2187 Step 6c2).
+	 */
+	sponsorCoinsReady?(coinSatoshis: bigint): number;
 
 	/**
 	 * Release the pledges holding these exact outpoints (optional). Called when
@@ -381,13 +446,28 @@ export interface IFundingProvider {
 		/** Required independent no-change fee cap for fixed-output HTLCs. */
 		maxFeeSatoshis?: bigint;
 	}>;
-	/** Restore owned, still-pledged P2WPKH signers without releasing their reservations. */
+	/**
+	 * Restore owned, still-pledged P2WPKH signers without releasing their
+	 * reservations.
+	 *
+	 * With `opts.spentBy` (#2187 Step 6b2), the mode restores instead the
+	 * coins that a named unconfirmed wallet transaction already spends, so
+	 * the caller can sign a replacement of it: only a coin the wallet does
+	 * not list, spent by a named transaction whose every output pays a
+	 * P2WPKH script the wallet derives and of which the wallet lists an
+	 * output, and a listed coin only when it is the provider's owned pledge
+	 * held for an asset HTLC claim on the chain (`keepSponsorCoins`, #2187
+	 * Step 6c3). Such a coin is not pledged. It
+	 * trusts the wallet's server, as the wallet's listing does. An empty
+	 * `spentBy` is as none.
+	 */
 	restoreFeeBumpInputs?(
 		inputs: readonly {
 			prevTx: Buffer;
 			prevOutputIndex: number;
 			sequence: number;
-		}[]
+		}[],
+		opts?: { spentBy?: readonly string[] }
 	): Promise<import('../channel/channel').ISpliceWalletInput[]>;
 }
 
@@ -1516,6 +1596,12 @@ export interface IChannelInfo {
 	 * is read with `getAuxiliaryChannelInfo`.
 	 */
 	auxiliary?: true;
+	/**
+	 * A final channel's asset conversion status (#2151 E1b), absent while it
+	 * has no conversion attempt. It names the newest attempt only, and the
+	 * current type is `channelType`.
+	 */
+	conversion?: IConversionStatus;
 }
 
 /**

@@ -86,8 +86,7 @@ export function installOpeningAuthority(
 	try {
 		signer.pragma('synchronous = EXTRA');
 		const generation = JSON.parse(identity)[0];
-		if (generation === 3 || generation === 4 || generation === 5)
-			signer.pragma('auto_vacuum = FULL');
+		if ([3, 4, 5, 6].includes(generation)) signer.pragma('auto_vacuum = FULL');
 		const secret = randomBytes(32);
 		const origin = JSON.stringify([
 			descriptor(stageWallet, canonical),
@@ -523,6 +522,29 @@ export class FinalOpeningAuthority {
 			.immediate();
 	}
 
+	/**
+	 * The device's reconnect promise at `slot`, the high-water mark a plain
+	 * opening's row catches up to at open (#2151 Step 7, 1.2), or undefined
+	 * where the device holds none. A result of another shape throws.
+	 */
+	reconnectPromise(slot: string): IFinalReestablishNonce | undefined {
+		this.verifyFiles();
+		const result = this.read(slot)?.result;
+		if (!result) return undefined;
+		const value: IFinalReestablishNonce | null = JSON.parse(
+			Buffer.from(result, 'hex').toString()
+		);
+		if (
+			!value ||
+			!Number.isSafeInteger(value.generation) ||
+			value.generation < 1 ||
+			typeof value.nonce !== 'string' ||
+			!/^[0-9a-f]{132}$/.test(value.nonce)
+		)
+			throw new Error('Invalid device reconnect nonce');
+		return { generation: value.generation, nonce: value.nonce };
+	}
+
 	requireReconnectPromise(
 		slot: string,
 		promise: IFinalReestablishNonce | undefined
@@ -536,6 +558,12 @@ export class FinalOpeningAuthority {
 			throw new Error(
 				'Wallet requires a fresh authenticated reconnect before its first update'
 			);
+	}
+
+	/** Whether `slot` holds a claim, read only (#2151 Step 4c1, section 7.3). */
+	claimed(slot: string): boolean {
+		this.verifyFiles();
+		return !!this.read(slot);
 	}
 
 	/** Burn a key before its basepoints leave this device, even if the wallet rolls back. */

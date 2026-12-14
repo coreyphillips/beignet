@@ -24,6 +24,7 @@ import type {
 	IHtlcOutputWithMeta
 } from './commitment-builder';
 import type { HtlcDirection, IHtlcEntry } from './types';
+import type { IAssetUpdateAmount } from './asset-splice-update-provider';
 
 export type { ITaprootAuxLeaf } from '../script/commitment-taproot';
 
@@ -92,6 +93,12 @@ export interface IAuxiliaryHtlcResolution {
 	paymentHash: Buffer;
 	auxiliaryAmount: bigint;
 	customRecords?: CustomRecords;
+	/**
+	 * #2187 Step 4a: the HTLC's units by asset ID. Present only for an HTLC
+	 * of a channel of the private splice profile, and absent on
+	 * 'never-sent'.
+	 */
+	allocations?: readonly IAssetUpdateAmount[];
 	outcome: 'fulfilled' | 'failed';
 	/**
 	 * Only on a failed outcome of an HTLC this node received: the node had

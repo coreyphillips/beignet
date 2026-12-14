@@ -138,7 +138,7 @@ const refusalsIn = (logs: Log[], paymentHash: Buffer): Log[] =>
 	);
 
 const unitsOf = (host: IAssetHost, channelId: Buffer): bigint =>
-	host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance;
+	host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance!;
 
 /** The settle decisions and fulfils a host's channel manager was asked for, in order. */
 interface IWatch {

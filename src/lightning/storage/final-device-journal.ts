@@ -8,9 +8,32 @@ const scopes = [
 	'asset-splice',
 	'simple-close',
 	'output-claim',
-	'htlc-timeout'
+	'htlc-timeout',
+	'channel-type',
+	'conversion',
+	'conversion-attempt'
 ] as const;
 type Scope = (typeof scopes)[number] | 'asset-recovery-frame';
+/** The scopes a generation 6 wallet adds (#2151): reconciled only there. */
+const conversionScopes: readonly Scope[] = [
+	'channel-type',
+	'conversion',
+	'conversion-attempt'
+];
+
+/** The stream a checkpoint's two texts name (#2151 Step 7, section 8): the asset splice journal keeps `splice`. */
+const checkpointNames: Partial<Record<Scope, string>> = {
+	splice: 'plain splice',
+	'channel-type': 'channel type',
+	conversion: 'conversion'
+};
+
+/** The scopes a wallet of this kind reconciles: the conversion scopes only in generation 6. */
+export function finalJournalScopes(conversion: boolean): readonly Scope[] {
+	return conversion
+		? scopes
+		: scopes.filter((s) => !conversionScopes.includes(s));
+}
 interface JournalRow {
 	sequence: number;
 	record: string;
@@ -24,7 +47,87 @@ export interface IFinalJournalRead<T> extends IFinalJournalHead {
 	records: T[];
 }
 
-/** Only the original device can extend these logs. A copied wallet can inspect its authenticated prefix. */
+/**
+ * One journal's verified prefix on one handle (#2187, the cached journal
+ * reader, section 2): for each sequence 1..n the row's bytes, the decrypted
+ * plaintext and the chain hash after it, with the derived key and the
+ * authority object it was verified under.
+ */
+interface IVerifiedPrefix {
+	key: Buffer;
+	authority: FinalOpeningAuthority | null;
+	encoded: string[];
+	plain: string[];
+	hashes: string[];
+}
+
+/**
+ * The journals each handle keeps, least recently used first out (#2187, the
+ * cached journal reader, v1.1 item 6).
+ */
+const HELD_JOURNALS = 8;
+
+/**
+ * Verified prefixes by handle, then by journal prefix (#2187, the cached
+ * journal reader, section 3). SqliteStorage builds a journal object per
+ * call, so the handle is the key; its entries go with it, and a closed
+ * handle's transaction throws before a read reaches them.
+ */
+const verifiedPrefixes = new WeakMap<
+	Database.Database,
+	Map<string, IVerifiedPrefix>
+>();
+
+/**
+ * The prefix held for this journal, only under the same derived key and the
+ * same authority object (section 2 step 2); a hit becomes the most recently
+ * used (v1.1 item 6).
+ */
+function heldPrefix(
+	db: Database.Database,
+	prefix: string,
+	key: Buffer,
+	authority: FinalOpeningAuthority | null
+): IVerifiedPrefix | undefined {
+	const journals = verifiedPrefixes.get(db);
+	const held = journals?.get(prefix);
+	if (
+		!journals ||
+		!held ||
+		!held.key.equals(key) ||
+		held.authority !== authority
+	)
+		return undefined;
+	journals.delete(prefix);
+	journals.set(prefix, held);
+	return held;
+}
+
+/**
+ * Replace the held prefix with a read's (section 2 step 6), as the most
+ * recently used; a ninth journal evicts the least recently used, which then
+ * reads cold, as every read did before the cache (v1.1 item 6).
+ */
+function keepPrefix(
+	db: Database.Database,
+	prefix: string,
+	verified: IVerifiedPrefix
+): void {
+	let journals = verifiedPrefixes.get(db);
+	if (!journals) verifiedPrefixes.set(db, (journals = new Map()));
+	journals.delete(prefix);
+	journals.set(prefix, verified);
+	if (journals.size > HELD_JOURNALS)
+		journals.delete(journals.keys().next().value as string);
+}
+
+/**
+ * Only the original device can extend these logs. A copied wallet can inspect its authenticated prefix.
+ * Each handle keeps an `asset-splice` journal's verified prefix (#2187, the cached journal reader): a
+ * read compares its rows with it byte for byte and asks the device only past its end, since a lifecycle
+ * slot is written once and a prefix is used only under the authority that verified it, which holds the
+ * signer's exclusive lock (G1).
+ */
 export class FinalDeviceJournal {
 	constructor(
 		private readonly db: Database.Database,
@@ -64,14 +167,51 @@ export class FinalDeviceJournal {
 				'SELECT sequence,record FROM final_lifecycle_log WHERE scope=? AND channel_id=? ORDER BY sequence'
 			)
 			.all(scope, id) as JournalRow[];
-		const records: T[] = [];
-		let hash = sha256(Buffer.from(prefix)).toString('hex');
-		for (let seq = 1; ; seq++) {
+		// #2187, the cached journal reader (section 7): the asset-splice scope
+		// only, never with a checkpoint; any other read runs from slot 1 and
+		// neither reads nor keeps a prefix.
+		const cached = scope === 'asset-splice' && !checkpoint;
+		const held = cached
+			? heldPrefix(this.db, prefix, key, this.authority)
+			: undefined;
+		// Section 2 step 3: the held slots that this transaction's rows still
+		// hold byte for byte. The first row out of sequence or rewritten ends
+		// the prefix, and the loop below meets it as before.
+		let m = 0;
+		while (
+			held &&
+			m < held.encoded.length &&
+			rows[m]?.sequence === m + 1 &&
+			rows[m].record === held.encoded[m]
+		)
+			m++;
+		const verified: IVerifiedPrefix = {
+			key,
+			authority: this.authority,
+			encoded: held ? held.encoded.slice(0, m) : [],
+			plain: held ? held.plain.slice(0, m) : [],
+			hashes: held ? held.hashes.slice(0, m) : []
+		};
+		// Section 6: the kept plaintext parsed again, so each read returns
+		// fresh objects, the same as a decrypt would give.
+		const records: T[] = verified.plain.map(
+			(p): T => (JSON.parse(p) as { event: T }).event
+		);
+		let hash = m
+			? verified.hashes[m - 1]
+			: sha256(Buffer.from(prefix)).toString('hex');
+		// Slots inside the prefix are not asked again (section 2, G1): a
+		// lifecycle slot is written once, and a held prefix is used only under
+		// the authority that verified it, which holds the signer's exclusive
+		// lock. Every read still asks past the end.
+		for (let seq = m + 1; ; seq++) {
 			const row = rows[seq - 1],
 				slot = prefix + '/' + seq;
 			if (checkpoint?.sequence === seq - 1 && checkpoint.hash !== hash)
 				throw new Error(
-					'Recovery frame splice history differs from the original device'
+					`Recovery frame ${
+						checkpointNames[scope] ?? 'splice'
+					} history differs from the original device`
 				);
 			const device = this.authority?.lifecycleEntry(slot);
 			if (row?.sequence !== undefined && row.sequence !== seq)
@@ -79,14 +219,22 @@ export class FinalDeviceJournal {
 			if (!row && !device) {
 				if (checkpoint && checkpoint.sequence >= seq)
 					throw new Error(
-						'Recovery frame splice history exceeds the original device'
+						`Recovery frame ${
+							checkpointNames[scope] ?? 'splice'
+						} history exceeds the original device`
 					);
+				// Kept at the loop's return, not after commit (section 4): a held
+				// prefix is a memo of verified bytes, compared with the rows of
+				// each later read before any of it is used. A throw keeps the
+				// held prefix as it was.
+				if (cached) keepPrefix(this.db, prefix, verified);
 				return { records, sequence: seq - 1, hash };
 			}
 			const encoded = row?.record ?? device!;
 			if (this.authority && encoded !== device)
 				throw new Error('Final journal differs from the original device');
-			const entry = JSON.parse(decryptValue(key, encoded)) as {
+			const plain = decryptValue(key, encoded);
+			const entry = JSON.parse(plain) as {
 				sequence: number;
 				previous: string;
 				event: T;
@@ -105,14 +253,21 @@ export class FinalDeviceJournal {
 					.run(scope, id, seq, encoded);
 			hash = sha256(Buffer.from(encoded)).toString('hex');
 			records.push(entry.event);
+			verified.encoded.push(encoded);
+			verified.plain.push(plain);
+			verified.hashes.push(hash);
 		}
 	}
 
 	/** Copy every device-ahead byte before SQLite takes a portable wallet snapshot. */
-	reconcile(channelId: string, includeAssetFrames = false): void {
+	reconcile(
+		channelId: string,
+		includeAssetFrames = false,
+		reconciled: readonly Scope[] = scopes
+	): void {
 		this.db
 			.transaction(() => {
-				for (const scope of scopes) this.readPrefix(scope, channelId);
+				for (const scope of reconciled) this.readPrefix(scope, channelId);
 				if (includeAssetFrames)
 					this.readPrefix('asset-recovery-frame', channelId);
 			})
@@ -124,6 +279,8 @@ export class FinalDeviceJournal {
 		id: string,
 		checkpoint?: IFinalJournalHead
 	): IFinalJournalRead<T> {
+		// The transaction and its SELECT come before any held prefix (#2187,
+		// the cached journal reader, section 4): a closed handle throws first.
 		return this.db
 			.transaction(() => this.readPrefix<T>(scope, id, checkpoint))
 			.deferred();
@@ -140,6 +297,9 @@ export class FinalDeviceJournal {
 			throw new Error('Final journal requires the original wallet device');
 		return this.db
 			.transaction(() => {
+				// The cached reader inside this transaction (#2187, the cached
+				// journal reader, section 4, T3). The append keeps nothing: the
+				// next read decrypts the new record once (decision 6).
 				const prior = this.readPrefix(scope, id);
 				if (prior.sequence !== head.sequence || prior.hash !== head.hash)
 					throw new Error('Final journal head changed');

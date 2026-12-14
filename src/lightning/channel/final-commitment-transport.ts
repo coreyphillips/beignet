@@ -4,6 +4,7 @@ import type {
 } from './final-opening-runtime';
 import { signatureFrames } from '../storage/final-funding-updates';
 import { MessageType } from '../message/types';
+import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 
 export function isFinalCommitmentUpdate(type: MessageType): boolean {
 	return (
@@ -26,7 +27,18 @@ export class FinalCommitmentTransport {
 		private readonly deliver: (
 			id: string,
 			message: IFinalOpeningMessage
-		) => void
+		) => void,
+		/** A conversion holds the channel against local adds and fee updates (#2151). */
+		private readonly held: (id: string) => boolean = () => false,
+		/**
+		 * Why a conversion refuses every local update of the channel, or
+		 * nothing: the record of a live attempt keeps it quiet (#2151 Step
+		 * 4a), and a conversion whose funding left the chain after its
+		 * adoption holds it for good (#2151 Step 5b, 6.4).
+		 */
+		private readonly refusal: (id: string) => string | undefined = ():
+			| string
+			| undefined => undefined
 	) {}
 
 	private requireReady(id: string): void {
@@ -37,9 +49,19 @@ export class FinalCommitmentTransport {
 	}
 
 	local(id: string, type: MessageType, payload: Buffer): void {
+		// The conversion's refusal goes first, with its own text (#2151 Step
+		// 5b, v1.1 item 7).
+		const refused = this.refusal(id);
+		if (refused) throw new Error(refused);
 		this.requireReady(id);
 		if (!isFinalCommitmentUpdate(type))
 			throw new Error('Invalid final commitment update');
+		if (
+			(type === MessageType.UPDATE_ADD_HTLC ||
+				type === MessageType.UPDATE_FEE) &&
+			this.held(id)
+		)
+			throw new Error(ASSET_CONVERSION_TEXTS.held);
 		const { storage, root } = this.runtime;
 		storage.stageFinalHtlcUpdate(id, 'local', type, payload);
 		const signatures = storage.loadFinalUpdateStatus(id)?.needsPeerCommitment

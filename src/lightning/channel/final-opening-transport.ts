@@ -1,4 +1,12 @@
-import { acceptAssetSpliceReestablish } from '../storage/asset-splice-reestablish';
+import {
+	acceptAssetSpliceReestablish,
+	assetSpliceReconnectStartTxid
+} from '../storage/asset-splice-reestablish';
+import {
+	channelTypeRecordsOf,
+	currentKindOf,
+	type IFinalChannelTypeRecord
+} from '../storage/final-channel-type';
 import { decodeStartBatchMessage } from '../message/splice';
 import type { FinalSpliceTransport } from './final-splice-transport';
 import type { IFinalCloseRequest } from '../storage/final-simple-close';
@@ -50,6 +58,36 @@ interface IOpeningConnection {
 	deferredSplice?: IFinalOpeningMessage[];
 }
 
+/** The asset conversion's reconnect hooks (#2151 Step 4c1, section 11). */
+export interface IFinalConversionReconnect {
+	/** Our channel_reestablish's conversion fields (11.1), or none. */
+	fields(
+		id: string,
+		peer: string
+	):
+		| { nextFundingTxid: Buffer; nextFundingRetransmitFlags: number }
+		| undefined;
+	/**
+	 * A peer channel_reestablish (11.2): the payload the branch validates,
+	 * with a next_funding_txid the conversion takes stripped, or null once it
+	 * was refused. `known` says whether the branch's own validator reads a txid.
+	 */
+	reconnect(
+		id: string,
+		peer: string,
+		payload: Buffer,
+		known: (txid: Buffer) => boolean
+	): Buffer | null;
+	/** The connection is established: the conversion's answer goes out. */
+	established(id: string, peer: string): void;
+	/** Our TLV 5 in place of `current` while a released candidate is locked, or undefined to keep it (#2151 Step 5a). */
+	locked?(
+		id: string,
+		peer: string,
+		current: { txid: Buffer; retransmitFlags: number } | undefined
+	): { txid: Buffer; retransmitFlags: number } | undefined;
+}
+
 /** Bind the durable opening transcript to one peer and serialize wallet and chain lookups. */
 export class FinalOpeningTransport {
 	private readonly commitments: FinalCommitmentTransport;
@@ -89,14 +127,27 @@ export class FinalOpeningTransport {
 		private readonly broadcastClose?: (tx: Buffer) => void,
 		private readonly splice?: FinalSpliceTransport,
 		private readonly reconnectFunding?: (peer: string) => void,
-		private readonly resumeAssetSplice?: (peer: string, id: string) => void
+		private readonly resumeAssetSplice?: (
+			peer: string,
+			id: string,
+			peerCurrent?: boolean
+		) => void,
+		held?: (id: string) => boolean,
+		/** Why a conversion refuses every local update, or nothing (#2151 Steps 4a and 5b). */
+		refusal?: (id: string) => string | undefined,
+		/** The channel's updates are ready again (#2187 Step 1, section 1). */
+		private readonly usable?: (peer: string, id: string) => void,
+		/** The opening's depth is set (#2187 Step 7, 7c, 1.4 (a)). */
+		private readonly verified?: (id: string) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
 			(id) => this.updatesReady(id),
 			(id, msg) =>
 				this.send(this.connections.get(id)!.peer, msg.type, msg.payload),
-			deliver
+			deliver,
+			held,
+			refusal
 		);
 		for (const {
 			candidate,
@@ -110,6 +161,16 @@ export class FinalOpeningTransport {
 	connected(id: string): boolean {
 		return !!this.connections.get(id)?.established;
 	}
+	/** Resolves once the channel's queue has run what it held when called. Side-effect free. */
+	settled(id: string): Promise<void> {
+		const queue = this.queues.get(id);
+		return queue
+			? queue.tail.then(
+					() => undefined,
+					() => undefined
+			  )
+			: Promise.resolve();
+	}
 	updatesReady(id: string): boolean {
 		const connection = this.connections.get(id);
 		if (
@@ -121,7 +182,27 @@ export class FinalOpeningTransport {
 		)
 			return false;
 		const opening = this.runtime.storage.loadFinalDaemonOpening(id);
-		return !!opening?.readyExchanged && !opening.exitToBroadcast;
+		// An asset session stores updateLimits too: only a channel whose current
+		// type is plain takes plain updates.
+		return (
+			(!!opening?.readyExchanged || !!this.recordedType(id, 'plain')) &&
+			!!opening &&
+			!opening.exitToBroadcast &&
+			currentKindOf(
+				this.runtime.storage,
+				id,
+				opening.session.assetEvidence ? 'asset' : 'plain'
+			) === 'plain'
+		);
+	}
+
+	/** The channel's latest `channel-type` record when it is of `kind` (#2151). */
+	private recordedType(
+		id: string,
+		kind: 'plain' | 'asset'
+	): IFinalChannelTypeRecord | undefined {
+		const latest = channelTypeRecordsOf(this.runtime.storage, id).at(-1);
+		return latest?.type === kind ? latest : undefined;
 	}
 
 	private reconnectAfterFundingReplay(id: string): boolean {
@@ -218,7 +299,17 @@ export class FinalOpeningTransport {
 			return false;
 		const id = payload.subarray(0, 32).toString('hex');
 		const opening = this.runtime.storage.loadFinalDaemonOpening(id);
-		if (!opening?.readyExchanged || opening.session.peer !== peer) return false;
+		if (
+			!(opening?.readyExchanged || this.recordedType(id, 'plain')) ||
+			!opening ||
+			opening.session.peer !== peer ||
+			currentKindOf(
+				this.runtime.storage,
+				id,
+				opening.session.assetEvidence ? 'asset' : 'plain'
+			) !== 'plain'
+		)
+			return false;
 		try {
 			const msg = decodeStartBatchMessage(payload);
 			if (msg.batchSize > 20)
@@ -262,7 +353,11 @@ export class FinalOpeningTransport {
 		const deferred = connection.deferred;
 		delete connection.deferred;
 		for (const msg of deferred ?? []) this.queue(connection.peer, id, msg);
-		if (this.updatesReady(id)) this.commitments.deliverLocked(id);
+		if (this.updatesReady(id)) {
+			this.commitments.deliverLocked(id);
+			// Told after the locked deliveries, so a listener reads them applied.
+			this.usable?.(connection.peer, id);
+		}
 	}
 
 	peers(): IterableIterator<string> {
@@ -400,7 +495,12 @@ export class FinalOpeningTransport {
 		const { storage, dualFunding } = this.runtime;
 		if (!storage.canOpenDualFundedAssets || !dualFunding) return;
 		const opening = storage.loadFinalDaemonOpening(id);
-		if (!opening?.session.assetEvidence) return;
+		// The opening's anchor is the current era's only while no record exists.
+		if (
+			!opening?.session.assetEvidence ||
+			channelTypeRecordsOf(storage, id).length
+		)
+			return;
 		const { candidate, session } = opening;
 		const proof = Buffer.from(session.assetEvidence!.fundingProofs, 'hex');
 		const state = { atDepth, height, imported: false, tail: Promise.resolve() };
@@ -430,9 +530,11 @@ export class FinalOpeningTransport {
 	}
 
 	fundingDepth(id: string, confirmed: boolean): void {
+		// The asset anchor follows the current type: a channel recorded as plain takes the plain path.
 		if (
 			this.runtime.storage.canOpenDualFundedAssets &&
-			this.runtime.storage.loadAssetOpeningEvidence(id)
+			this.runtime.storage.loadAssetOpeningEvidence(id) &&
+			currentKindOf(this.runtime.storage, id, 'asset') === 'asset'
 		) {
 			this.assetFundingSpendable(id, confirmed);
 			this.assetFundingAnchor(id, confirmed);
@@ -442,11 +544,32 @@ export class FinalOpeningTransport {
 		this.setDepth(id, confirmed);
 	}
 
+	/**
+	 * The plain gate, whatever the current kind (#2151 Step 5c2a, v1.1 item
+	 * 1): the depth of a plain funding, chosen by that funding's own type, as
+	 * a plain record's or a plain release parent's on an asset opening. The
+	 * splice transport hears every evaluation, so it has its depth evidence
+	 * when a plain record lands on a depth an asset gate already set; the
+	 * channel's depth changes only on a change.
+	 */
+	plainFundingDepth(id: string, confirmed: boolean): void {
+		this.splice?.fundingDepth(id, confirmed);
+		if (this.hasDepth(id) !== confirmed) this.setDepth(id, confirmed);
+	}
+
 	private setDepth(id: string, confirmed: boolean): void {
 		if (confirmed) {
 			this.confirmed.add(id);
 			this.sendReady(id);
 			this.resumeUpdates(id);
+			// Contained: in the import's tail a throw would read as a failed
+			// import, unset the depth and refuse the channel (#2187 Step 7,
+			// 7c, 1.4 (a)).
+			try {
+				this.verified?.(id);
+			} catch {
+				// The manager's call never throws; nothing more to do here.
+			}
 		} else {
 			this.confirmed.delete(id);
 			const connection = this.connections.get(id);
@@ -482,7 +605,11 @@ export class FinalOpeningTransport {
 		if (!opening?.funding || opening.exitToBroadcast) return;
 		const status =
 			storage.canUpdateFinalCommitments && storage.loadFinalUpdateStatus(id);
-		if (status && (status.localHeight > 0n || status.remoteHeight > 0n)) {
+		// A recorded type change follows channel_ready: none is resent.
+		if (
+			(status && (status.localHeight > 0n || status.remoteHeight > 0n)) ||
+			channelTypeRecordsOf(storage, id).length
+		) {
 			connection.readySent = true;
 			return;
 		}
@@ -508,6 +635,34 @@ export class FinalOpeningTransport {
 		}
 	}
 
+	/** The asset conversion's reconnect hooks (#2151 Step 4c1, section 11), set once by the manager. */
+	private conversion?: IFinalConversionReconnect;
+	setConversionReconnect(hook: IFinalConversionReconnect): void {
+		this.conversion = hook;
+	}
+
+	/**
+	 * Our reestablish with the conversion's fields (11.1), unless another
+	 * sender already names a candidate, and its TLV 5 while a released
+	 * candidate is locked (#2151 Step 5a, 4.6).
+	 */
+	private withConversion<
+		T extends {
+			nextFundingTxid?: Buffer;
+			myCurrentFundingLocked?: { txid: Buffer; retransmitFlags: number };
+		}
+	>(id: string, peer: string, fields: T): T {
+		const extra = this.conversion?.fields(id, peer);
+		const out =
+			!extra || fields.nextFundingTxid ? fields : { ...fields, ...extra };
+		const locked = this.conversion?.locked?.(
+			id,
+			peer,
+			out.myCurrentFundingLocked
+		);
+		return locked ? { ...out, myCurrentFundingLocked: locked } : out;
+	}
+
 	reconnected(peer: string, onlyId?: string): void {
 		const { storage } = this.runtime;
 		for (const id of this.openingsByPeer.get(peer) ?? []) {
@@ -518,26 +673,35 @@ export class FinalOpeningTransport {
 			if (opening.exitToBroadcast || this.connections.has(id)) continue;
 			const update =
 				storage.canUpdateFinalCommitments && storage.loadFinalUpdateStatus(id);
+			// With a plain record the channel takes the plain path in the record's era.
+			const recorded = this.recordedType(id, 'plain');
 			if (
 				update &&
 				(update.pending ||
 					update.last ||
+					recorded ||
 					storage.loadFinalSpliceAttempts(id).length)
 			) {
 				const fields = storage.finalUpdateReestablish(id, this.runtime.root);
 				const attempts = storage.loadFinalSpliceAttempts(id);
 				const adopted = [...attempts].reverse().find((a) => a.adopted);
+				// TLV 5 names the live funding: the era's adopted splice, ahead of
+				// the record's funding it spent (#2151 Step 5c2a, section 7).
 				const fundingTxid = Transaction.fromHex(
-					adopted?.candidate?.funding.fundingTxHex ?? candidate.fundingTxHex
+					adopted?.candidate?.funding.fundingTxHex ??
+						recorded?.funding.fundingTxHex ??
+						candidate.fundingTxHex
 				).getHash();
 				const locked = this.confirmed.has(id) && this.negotiated(peer).splice;
-				const payload = encodeChannelReestablishMessage({
-					...fields,
-					...(locked && {
-						myCurrentFundingLocked: { txid: fundingTxid, retransmitFlags: 0 }
-					}),
-					...this.splice?.reconnectFields(id)
-				});
+				const payload = encodeChannelReestablishMessage(
+					this.withConversion(id, peer, {
+						...fields,
+						...(locked && {
+							myCurrentFundingLocked: { txid: fundingTxid, retransmitFlags: 0 }
+						}),
+						...this.splice?.reconnectFields(id)
+					})
+				);
 				this.connections.set(id, {
 					peer,
 					established: false,
@@ -546,8 +710,10 @@ export class FinalOpeningTransport {
 				this.send(peer, MessageType.CHANNEL_REESTABLISH, payload);
 				continue;
 			}
+			const recordedAsset = this.recordedType(id, 'asset');
 			if (
-				session.assetEvidence &&
+				(session.assetEvidence || recordedAsset) &&
+				currentKindOf(storage, id, 'asset') === 'asset' &&
 				storage.canSpliceDualFundedAssets &&
 				opening.funding &&
 				opening.readyExchanged &&
@@ -566,11 +732,15 @@ export class FinalOpeningTransport {
 				this.send(
 					peer,
 					MessageType.CHANNEL_REESTABLISH,
-					encodeChannelReestablishMessage(fields)
+					encodeChannelReestablishMessage(this.withConversion(id, peer, fields))
 				);
 				continue;
 			}
-			if (session.assetEvidence && storage.canOpenDualFundedAssets) {
+			if (
+				session.assetEvidence &&
+				!channelTypeRecordsOf(storage, id).length &&
+				storage.canOpenDualFundedAssets
+			) {
 				// Admission and nonce persistence can be separated by a power cut.
 				// Reestablish must carry the verification nonce promised during construction.
 				if (!storage.loadFinalLocalTxComplete(id)) {
@@ -599,7 +769,7 @@ export class FinalOpeningTransport {
 				this.confirmed.has(id) &&
 				this.negotiated(peer).splice &&
 				storage.loadFinalLocalChannelReady(id);
-			const payload = encodeChannelReestablishMessage({
+			const base = {
 				channelId: Buffer.from(id, 'hex'),
 				// Interactive retransmission is requested by the flag and TLV 24.
 				// The next update after commitment zero remains commitment one.
@@ -619,7 +789,11 @@ export class FinalOpeningTransport {
 				...(locked && {
 					myCurrentFundingLocked: { txid: fundingTxid, retransmitFlags: 0 }
 				})
-			});
+			};
+			// Only once the opening is funded: before, next_funding_txid names it.
+			const payload = encodeChannelReestablishMessage(
+				opening.funding ? this.withConversion(id, peer, base) : base
+			);
 			this.connections.set(id, { peer, established: false, readySent: false });
 			this.send(peer, MessageType.CHANNEL_REESTABLISH, payload);
 		}
@@ -772,7 +946,11 @@ export class FinalOpeningTransport {
 					}
 				}
 				const activeUpdate =
-					update && (update.pending || update.last || splicing);
+					update &&
+					(update.pending ||
+						update.last ||
+						splicing ||
+						!!this.recordedType(id, 'plain'));
 				if (
 					message &&
 					!message.signatureBatch &&
@@ -837,6 +1015,41 @@ export class FinalOpeningTransport {
 						throw new FinalChannelReadyProtocolError(
 							'Unexpected second final channel_reestablish'
 						);
+					// A next_funding_txid the asset conversion takes (#2151 Step
+					// 4c1, 11.2) is stripped before the branch validates; the
+					// original bytes are what the connection keeps.
+					const openingTxid = Transaction.fromHex(
+						candidate.fundingTxHex
+					).getHash();
+					// The branch is chosen once, here, and the hook's `known` and the
+					// choice below read the same value.
+					const assetBranch =
+						!activeUpdate &&
+						!!(
+							(session.assetEvidence || this.recordedType(id, 'asset')) &&
+							currentKindOf(storage, id, 'asset') === 'asset' &&
+							storage.canSpliceDualFundedAssets &&
+							opening.funding &&
+							opening.readyExchanged &&
+							this.negotiated(peer).splice
+						);
+					const reestablish = this.conversion
+						? this.conversion.reconnect(id, peer, message.payload, (txid) => {
+								if (txid.equals(openingTxid)) return true;
+								if (activeUpdate)
+									return (
+										!!splicing &&
+										(!!this.splice?.latestAborted(id) ||
+											!!this.splice?.reconnectTxid(id)?.equals(txid))
+									);
+								if (assetBranch)
+									return !!assetSpliceReconnectStartTxid(storage, id)?.equals(
+										txid
+									);
+								return false;
+						  })
+						: message.payload;
+					if (!reestablish) return;
 					if (activeUpdate) {
 						// Reconnect may regenerate an outstanding commitment signature.
 						if (!this.permitUpdates(id) && update.pending)
@@ -845,7 +1058,7 @@ export class FinalOpeningTransport {
 							);
 						let msg: ReturnType<typeof decodeChannelReestablishMessage>;
 						try {
-							msg = decodeChannelReestablishMessage(message.payload, {
+							msg = decodeChannelReestablishMessage(reestablish, {
 								finalTaproot: true
 							});
 						} catch {
@@ -868,6 +1081,7 @@ export class FinalOpeningTransport {
 						if (this.queues.get(id) !== active) return;
 						connection.peerReestablish = Buffer.from(message.payload);
 						connection.established = true;
+						this.conversion?.established(id, peer);
 						// BOLT 2 only retransmits channel_ready when both next counters are one.
 						if (msg.nextCommitmentNumber === 1n && update.localHeight === 0n)
 							this.sendReady(id);
@@ -881,14 +1095,8 @@ export class FinalOpeningTransport {
 						this.replayClose(id);
 						return;
 					}
-					if (
-						session.assetEvidence &&
-						storage.canSpliceDualFundedAssets &&
-						opening.funding &&
-						opening.readyExchanged &&
-						this.negotiated(peer).splice
-					) {
-						const msg = decodeChannelReestablishMessage(message.payload, {
+					if (assetBranch) {
+						const msg = decodeChannelReestablishMessage(reestablish, {
 							finalTaproot: true
 						});
 						// A peer still finishing the initial exchange can request the original witnesses.
@@ -897,18 +1105,25 @@ export class FinalOpeningTransport {
 								Transaction.fromHex(candidate.fundingTxHex).getHash()
 							)
 						) {
-							acceptAssetSpliceReestablish(storage, id, this.runtime.root, msg);
+							const current = acceptAssetSpliceReestablish(
+								storage,
+								id,
+								this.runtime.root,
+								msg
+							);
 							connection.peerReestablish = Buffer.from(message.payload);
 							connection.established = true;
+							this.conversion?.established(id, peer);
 							if (
 								msg.nextCommitmentNumber === 1n &&
 								!storage.assetSpliceUpdateHead(id).committed
 							) {
 								this.sendReady(id);
-								if (!connection.readySent) this.resumeAssetSplice?.(peer, id);
+								if (!connection.readySent)
+									this.resumeAssetSplice?.(peer, id, current);
 							} else {
 								connection.readySent = true;
-								this.resumeAssetSplice?.(peer, id);
+								this.resumeAssetSplice?.(peer, id, current);
 							}
 							return;
 						}
@@ -916,10 +1131,11 @@ export class FinalOpeningTransport {
 					const needsFunding = this.validateReestablish(
 						id,
 						candidate,
-						message.payload
+						reestablish
 					);
 					connection.peerReestablish = Buffer.from(message.payload);
 					connection.established = true;
+					this.conversion?.established(id, peer);
 					if (!needsFunding) {
 						this.sendReady(id);
 						this.replayClose(id);
@@ -989,6 +1205,15 @@ export class FinalOpeningTransport {
 					if (storage.finalSimpleCloseStarted(id)) this.driveClose(id);
 					return;
 				}
+				// A recorded channel's opening is settled: its replay arm replays nothing.
+				if (
+					message &&
+					channelTypeRecordsOf(storage, id).length &&
+					(message.type === MessageType.TX_COMPLETE ||
+						message.type === MessageType.COMMITMENT_SIGNED ||
+						message.type === MessageType.TX_SIGNATURES)
+				)
+					return;
 				if (
 					storage.canSpliceDualFundedAssets &&
 					opening.readyExchanged &&

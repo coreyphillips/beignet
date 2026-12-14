@@ -1408,13 +1408,18 @@ describe('an asset invoice (issue #2098, step 10)', function () {
 	});
 
 	describe('what the build says it offers a host', () => {
-		it('names createInvoice:assetInvoice immediately after sendInParts at version 1 with nothing declared', () => {
+		it('names createInvoice:assetInvoice immediately after sendInParts at version 1, the payments round and the conversion surfaces, declaring nothing', () => {
 			const api = lightningChannel.AUXILIARY_CHANNELS_API;
 			const send = api.surfaces.indexOf('sendInParts');
 			expect(send).to.be.at.least(0);
 			expect(api.surfaces[send + 1]).to.equal('createInvoice:assetInvoice');
 			expect(api.version).to.equal(1);
+			// The version 2 round #2187 Step 3a declared is a surface since Step
+			// 6d (section 12), its switch on. The conversion #2151 step 3b
+			// declared is a surface since Step 8's acceptance run passed.
 			expect([...api.declared]).to.deep.equal([]);
+			expect(api.surfaces).to.include('assetSplicePayments:v1');
+			expect(api.surfaces).to.include('assetConversion:v1');
 		});
 	});
 });

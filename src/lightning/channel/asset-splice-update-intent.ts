@@ -4,7 +4,14 @@ import type {
 	IAssetUpdateAmount
 } from './asset-splice-update-provider';
 
+/** An update round's intent version (#2187 Step 3a, 3.2): 2 carries onions and host records. */
+export type AssetUpdateIntentVersion = 1 | 2;
+
 const hash = /^[a-f0-9]{64}$/;
+/** The BOLT 4 onion of a version 2 add (#2187 Step 3a, 3.2). */
+const ONION_BYTES = 1366;
+/** The largest host record of a version 2 add (#2187 Step 3a, 3.2). */
+const HOST_RECORD_LIMIT = 1024;
 function decimal(value: unknown, positive = false): bigint {
 	if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(value))
 		throw new Error('Invalid asset update amount');
@@ -22,10 +29,24 @@ function raw(value: unknown, exact?: number) {
 		throw new Error('Invalid asset update value');
 	return Buffer.from(value, 'hex');
 }
+/** A version 2 host record: empty, or 1 to 1,024 bytes of lowercase hex. */
+function record(value: unknown): Buffer {
+	if (value === '') return Buffer.alloc(0);
+	const b = raw(value);
+	if (b.length > HOST_RECORD_LIMIT)
+		throw new Error('Invalid asset update value');
+	return b;
+}
+/** A BADONION failure code (#2187 Step 3a, 3.2): 32,768 to 65,535. */
+const badOnion = (code: unknown): boolean =>
+	Number.isSafeInteger(code) &&
+	(code as number) >= 0x8000 &&
+	(code as number) <= 0xffff;
 function stringify(
 	id: string,
 	initiator: boolean,
-	changes: readonly AssetUpdateChange[]
+	changes: readonly AssetUpdateChange[],
+	version: AssetUpdateIntentVersion
 ): Buffer {
 	if (
 		!hash.test(id) ||
@@ -40,10 +61,15 @@ function stringify(
 			throw new Error('Unknown asset update sender');
 		return (dir === 'local') === initiator ? 'initiator' : 'acceptor';
 	};
+	// Version 1 carries no onion, host record or malformed fail (#2187 Step 3a, 3.2).
+	const versionTwo = (): void => {
+		if (version !== 2)
+			throw new Error('Asset update change needs intent version 2');
+	};
 	const list = changes.map((change) => {
 		if (change.kind === 'add') {
 			const h = change.htlc;
-			return [
+			const fields: unknown[] = [
 				'add',
 				role(h.offeredBy),
 				String(h.id),
@@ -54,8 +80,26 @@ function stringify(
 					.map((a: IAssetUpdateAmount) => [a.assetId, String(a.units)])
 					.sort((a: string[], b: string[]) => a[0].localeCompare(b[0]))
 			];
+			if (change.onion !== undefined || change.hostRecord !== undefined)
+				versionTwo();
+			if (version === 2)
+				fields.push(
+					change.onion?.toString('hex') ?? '',
+					change.hostRecord?.toString('hex') ?? ''
+				);
+			return fields;
 		}
 		if (change.kind === 'fee') return ['fee', change.feeratePerKw];
+		if (change.kind === 'malformed') {
+			versionTwo();
+			return [
+				'malformed',
+				role(change.offeredBy),
+				String(change.id),
+				change.sha256OfOnion.toString('hex'),
+				change.failureCode
+			];
+		}
 		if (change.kind !== 'fulfill' && change.kind !== 'fail')
 			throw new Error('Unknown asset update operation');
 		return [
@@ -67,16 +111,20 @@ function stringify(
 			)
 		];
 	});
-	const bytes = Buffer.from(JSON.stringify([1, id, list]));
+	const bytes = Buffer.from(JSON.stringify([version, id, list]));
 	if (bytes.length > MAX_LIGHTNING_PAYLOAD)
 		throw new Error('Asset update intent exceeds its wire limit');
 	return bytes;
 }
-export function decodeAssetUpdateIntent(
+/**
+ * An intent of either version and its changes (#2187 Step 3a, 3.2): the
+ * canonical JSON re-encoded in its own version and compared byte for byte.
+ */
+export function readAssetUpdateIntent(
 	id: string,
 	isOriginalInitiator: boolean,
 	bytes: Buffer
-): AssetUpdateChange[] {
+): { version: AssetUpdateIntentVersion; changes: AssetUpdateChange[] } {
 	if (
 		!Buffer.isBuffer(bytes) ||
 		!bytes.length ||
@@ -87,13 +135,14 @@ export function decodeAssetUpdateIntent(
 	if (
 		!Array.isArray(v) ||
 		v.length !== 3 ||
-		v[0] !== 1 ||
+		(v[0] !== 1 && v[0] !== 2) ||
 		v[1] !== id ||
 		!Array.isArray(v[2]) ||
 		!v[2].length ||
 		v[2].length > 967
 	)
 		throw new Error('Wrong asset update intent or channel');
+	const version: AssetUpdateIntentVersion = v[0];
 	const ops: AssetUpdateChange[] = v[2].map((r: unknown): AssetUpdateChange => {
 		if (!Array.isArray(r)) throw new Error('Malformed asset update operation');
 		if (
@@ -111,7 +160,7 @@ export function decodeAssetUpdateIntent(
 			htlcId = decimal(r[2]);
 		if (
 			r[0] === 'add' &&
-			r.length === 7 &&
+			r.length === (version === 2 ? 9 : 7) &&
 			Number.isSafeInteger(r[5]) &&
 			r[5] > 0 &&
 			r[5] < 500000000 &&
@@ -140,7 +189,12 @@ export function decodeAssetUpdateIntent(
 					paymentHash: raw(r[4], 32),
 					cltvExpiry: r[5],
 					allocations
-				}
+				},
+				// A decoded version 2 add always has both (#2187 Step 3a, 3.1).
+				...(version === 2 && {
+					onion: raw(r[7], ONION_BYTES),
+					hostRecord: record(r[8])
+				})
 			};
 		}
 		if (r[0] === 'fulfill' && r.length === 4)
@@ -152,18 +206,68 @@ export function decodeAssetUpdateIntent(
 			};
 		if (r[0] === 'fail' && r.length === 4)
 			return { kind: 'fail', offeredBy, id: htlcId, reason: raw(r[3]) };
+		if (
+			version === 2 &&
+			r[0] === 'malformed' &&
+			r.length === 5 &&
+			badOnion(r[4])
+		)
+			return {
+				kind: 'malformed',
+				offeredBy,
+				id: htlcId,
+				sha256OfOnion: raw(r[3], 32),
+				failureCode: r[4]
+			};
 		throw new Error('Unknown or malformed asset update operation');
 	});
-	if (!stringify(id, isOriginalInitiator, ops).equals(bytes))
+	if (!stringify(id, isOriginalInitiator, ops, version).equals(bytes))
 		throw new Error('Noncanonical asset update intent');
-	return ops;
+	return { version, changes: ops };
+}
+export function decodeAssetUpdateIntent(
+	id: string,
+	isOriginalInitiator: boolean,
+	bytes: Buffer
+): AssetUpdateChange[] {
+	return readAssetUpdateIntent(id, isOriginalInitiator, bytes).changes;
 }
 export function encodeAssetUpdateIntent(
 	id: string,
 	isOriginalInitiator: boolean,
-	changes: readonly AssetUpdateChange[]
+	changes: readonly AssetUpdateChange[],
+	version: AssetUpdateIntentVersion = 1
 ): Buffer {
-	const exact = stringify(id, isOriginalInitiator, changes);
+	const exact = stringify(id, isOriginalInitiator, changes, version);
 	decodeAssetUpdateIntent(id, isOriginalInitiator, exact);
 	return exact;
+}
+/**
+ * A malformed fail as a version 1 fail (#2187 Step 3a, 3.2): its reason is
+ * the 32-byte `sha256_of_onion` and the 2-byte `failure_code`, 34 bytes,
+ * shorter than any BOLT 4 failure.
+ */
+export function malformedAsAssetUpdateFail(
+	change: Extract<AssetUpdateChange, { kind: 'malformed' }>
+): Extract<AssetUpdateChange, { kind: 'fail' }> {
+	const code = Buffer.alloc(2);
+	code.writeUInt16BE(change.failureCode);
+	return {
+		kind: 'fail',
+		offeredBy: change.offeredBy,
+		id: change.id,
+		reason: Buffer.concat([change.sha256OfOnion, code])
+	};
+}
+/**
+ * The malformed fail a version 1 fail's reason carries, if any (#2187 Step
+ * 3a, 3.2): exactly 34 bytes whose last two read a code with BADONION set.
+ */
+export function assetUpdateMalformedOf(
+	reason: Buffer
+): { sha256OfOnion: Buffer; failureCode: number } | undefined {
+	if (reason.length !== 34) return undefined;
+	const failureCode = reason.readUInt16BE(32);
+	if (!(failureCode & 0x8000)) return undefined;
+	return { sha256OfOnion: Buffer.from(reason.subarray(0, 32)), failureCode };
 }

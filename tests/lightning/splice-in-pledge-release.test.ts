@@ -375,7 +375,11 @@ function peerTxAbort(env: Env, why: string): void {
 
 function peerSpliceAck(
 	env: Env,
-	opts: { requireConfirmedInputs?: boolean; relativeSatoshis?: bigint } = {}
+	opts: {
+		requireConfirmedInputs?: boolean;
+		relativeSatoshis?: bigint;
+		conversion?: { termsDigest: Buffer; targetType: Buffer };
+	} = {}
 ): void {
 	env.manager.handleMessage(
 		PEER,
@@ -384,7 +388,8 @@ function peerSpliceAck(
 			channelId: env.channelId,
 			fundingPubkey: env.remote.fundingPubkey,
 			relativeSatoshis: opts.relativeSatoshis ?? 0n,
-			...(opts.requireConfirmedInputs ? { requireConfirmedInputs: true } : {})
+			...(opts.requireConfirmedInputs ? { requireConfirmedInputs: true } : {}),
+			...(opts.conversion ? { conversion: opts.conversion } : {})
 		})
 	);
 }
@@ -495,6 +500,28 @@ describe('Ordinary splice-in pledge release (issue #2227)', function () {
 			try {
 				await toSpliceInit(env);
 				peerSpliceAck(env, { relativeSatoshis: 16_000_000n });
+				await tick(5);
+				expect(env.channel.getState()).to.equal(ChannelState.NORMAL);
+				expect(env.outbound).to.include(MessageType.TX_ABORT);
+				await expectReleased(env);
+				await expectSecondSpliceInGoes(env);
+			} finally {
+				env.node.destroy();
+			}
+		});
+
+		it('releases on our own abort at splice_ack: the ack carries an asset conversion', async function () {
+			// The conversion arm (#2151) is for final channels only, so an
+			// ordinary splice unwinds through the same abort.
+			const env = setup();
+			try {
+				await toSpliceInit(env);
+				peerSpliceAck(env, {
+					conversion: {
+						termsDigest: crypto.randomBytes(32),
+						targetType: Buffer.from([0x02, 0x00])
+					}
+				});
 				await tick(5);
 				expect(env.channel.getState()).to.equal(ChannelState.NORMAL);
 				expect(env.outbound).to.include(MessageType.TX_ABORT);

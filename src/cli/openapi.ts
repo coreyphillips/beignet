@@ -1127,6 +1127,250 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					}
 				}
 			},
+			'/channel/conversion-start': {
+				post: {
+					summary:
+						"Start converting a generation 6 channel to its other type under the host's agreement (#2151 E1): the host proposes the terms, both engines check them and both hosts confirm them. It answers once the terms are sent, with the attempt id, the terms digest and the direction, and the conversion goes on with the peer. Either side may start.",
+					description:
+						'It answers once the terms are sent or the attempt ends: at most the 60 s deadline plus one 15 s host bound, and longer only while the channel\'s update queues are busy. The start is not cancelled when its caller goes away. A retry while it runs is refused with "A conversion of this channel is in progress" (409), and the first start goes on. A retry after the attempt ended starts a new attempt under the same reference. GET /channel\'s conversion is pending with its attempt, and an end before its record is withdrawn with the reason.',
+					tags: ['Channels'],
+					// bodyContent with the reference's bound.
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										reference: {
+											type: 'string',
+											pattern: '^([0-9a-fA-F]{2}){1,64}$',
+											description:
+												"The host's agreement reference, 1 to 64 bytes in hex"
+										}
+									},
+									required: ['channelId', 'reference']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The terms were sent',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'started',
+									'channelId',
+									'attempt',
+									'termsDigest',
+									'direction'
+								],
+								properties: {
+									started: { type: 'boolean', enum: [true] },
+									channelId: { type: 'string' },
+									attempt: {
+										type: 'string',
+										description: 'The attempt id, lowercase hex'
+									},
+									termsDigest: {
+										type: 'string',
+										description: 'The digest of the terms sent, lowercase hex'
+									},
+									direction: { type: 'string', enum: ['to-plain', 'to-asset'] }
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or reference not 1 to 64 bytes in hex'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_START_REFUSED: the engine would not start, or the attempt ended before its terms were sent; the message says why'
+						}
+					}
+				}
+			},
+			'/channel/conversion-cancel': {
+				post: {
+					summary:
+						"Cancel the channel's released asset conversion (#2151 Step 6c1): the host signs this side's own double-spend of its reserved input, and both sides go back to the channel's old type once it is 6 blocks deep. A repeat answers the recorded cancel with repeated: true and broadcasts it again; it never signs another. Without satsPerVbyte the node's conversion feerate estimate is the target; the cancel always pays at least the candidate's whole fee plus 1 sat per vbyte of its own size.",
+					tags: ['Channels'],
+					// bodyContent with satsPerVbyte's cap (the owner's 6c decision).
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										satsPerVbyte: { type: 'number', maximum: 1000 }
+									},
+									required: ['channelId']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The recorded cancel',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'cancelled',
+									'repeated',
+									'channelId',
+									'candidateTxid',
+									'cancelTxid',
+									'spends',
+									'feeSats',
+									'satsPerVbyte',
+									'broadcastOk',
+									'revertsAtDepth'
+								],
+								properties: {
+									cancelled: { type: 'boolean', enum: [true] },
+									repeated: {
+										type: 'boolean',
+										description:
+											'A cancel was already recorded; this is that one, broadcast again'
+									},
+									channelId: { type: 'string' },
+									candidateTxid: { type: 'string' },
+									cancelTxid: { type: 'string' },
+									spends: {
+										type: 'array',
+										items: { type: 'string' },
+										description:
+											"<txid>:<vout> of this side's reserved inputs the cancel spends"
+									},
+									feeSats: { type: 'integer' },
+									satsPerVbyte: {
+										type: 'number',
+										description: 'The fee over the vsize, to one decimal'
+									},
+									broadcastOk: {
+										type: 'boolean',
+										description:
+											'Whether the broadcast reached the network (a duplicate rejection counts as success); the cancel is rebroadcast each block either way'
+									},
+									broadcastError: {
+										type: 'string',
+										description:
+											"The backend's reason when broadcastOk is false"
+									},
+									revertsAtDepth: {
+										type: 'integer',
+										description: 'The depth at which both sides revert'
+									}
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number or above 1000'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_CANCEL_REFUSED: the engine would not cancel; the message says why'
+						}
+					}
+				}
+			},
+			'/channel/conversion-bump': {
+				post: {
+					summary:
+						"Raise the fee of the channel's released asset conversion with a child transaction (#2151 Step 6d): the host signs a spend of this side's own output of the candidate, so the candidate and the child together pay the target. Only the side that pays the conversion's funding fee may bump. A repeat answers the recorded child (repeated: true) and broadcasts it again. Without satsPerVbyte the node's conversion feerate estimate is the target.",
+					tags: ['Channels'],
+					// bodyContent with satsPerVbyte's cap, the cancel's.
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										satsPerVbyte: { type: 'number', maximum: 1000 }
+									},
+									required: ['channelId']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The recorded child',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'bumped',
+									'repeated',
+									'channelId',
+									'candidateTxid',
+									'childTxid',
+									'spends',
+									'feeSats',
+									'packageFeeSats',
+									'packageSatsPerVbyte',
+									'broadcastOk'
+								],
+								properties: {
+									bumped: { type: 'boolean', enum: [true] },
+									repeated: {
+										type: 'boolean',
+										description:
+											'A child was already recorded; this is that one, broadcast again after the candidate'
+									},
+									channelId: { type: 'string' },
+									candidateTxid: { type: 'string' },
+									childTxid: { type: 'string' },
+									spends: {
+										type: 'array',
+										items: { type: 'string' },
+										description:
+											'<txid>:<vout> of the candidate outputs the child spends'
+									},
+									feeSats: {
+										type: 'integer',
+										description: "The child's fee"
+									},
+									packageFeeSats: {
+										type: 'integer',
+										description: "The candidate's fee plus the child's"
+									},
+									packageSatsPerVbyte: {
+										type: 'number',
+										description:
+											'packageFeeSats over both vsizes, to one decimal'
+									},
+									broadcastOk: {
+										type: 'boolean',
+										description:
+											"Whether the child's broadcast reached the network (a duplicate rejection counts as success), and the candidate's before it"
+									},
+									broadcastError: {
+										type: 'string',
+										description:
+											"The backend's reason when broadcastOk is false; the candidate's after 'candidate: '"
+									}
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number or above 1000'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_BUMP_REFUSED: the engine would not bump; the message says why'
+						}
+					}
+				}
+			},
 			'/channel/update-commitment-feerate': {
 				post: {
 					summary:
@@ -2157,7 +2401,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 			'/backup': {
 				post: {
 					summary:
-						'Export an authenticated database backup or an encrypted recovery frame for one funded generation 5 regtest channel. Admin access required. A relative destPath resolves against the daemon working directory. A database backup returns its macPath and accepts overwrite for existing backup files. With channelId, supply a new destination and omit overwrite. The daemon protects its live database, sidecars, instance lock, config.json and daemon.pid.',
+						'Export an authenticated database backup or an encrypted recovery frame for one funded regtest channel of a generation 5 wallet, or any channel of a generation 6 wallet. Admin access required. A relative destPath resolves against the daemon working directory. A database backup returns its macPath and accepts overwrite for existing backup files. With channelId, supply a new destination and omit overwrite. The daemon protects its live database, sidecars, instance lock, config.json and daemon.pid.',
 					tags: ['Node'],
 					requestBody: bodyContent({
 						destPath: 'string',
@@ -4385,7 +4629,24 @@ export function getOpenApiSpec(): Record<string, unknown> {
 								type: 'object',
 								properties: {
 									stopped: { type: 'boolean' },
-									drained: { type: 'boolean' }
+									drained: { type: 'boolean' },
+									timedOut: {
+										type: 'boolean',
+										description:
+											'With drain: the wait ended at drainTimeoutMs with work still pending'
+									},
+									held: {
+										type: 'array',
+										description:
+											'With drain: the channels of the private splice profile that still held the drain when it ended',
+										items: {
+											type: 'object',
+											properties: {
+												channelId: { type: 'string' },
+												holds: { type: 'array', items: { type: 'string' } }
+											}
+										}
+									}
 								}
 							})
 						}
@@ -6174,6 +6435,63 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							type: 'boolean',
 							description:
 								'Present, and true, only on an asset channel. Its sats are not spendable or receivable as bitcoin over Lightning and no total counts them. Absent on every other channel.'
+						},
+						conversion: {
+							type: 'object',
+							description:
+								"A final channel's asset conversion status (#2151 E1b), of its newest attempt; absent while it has no conversion attempt. It is this node's live attempt (pending), else its last start that ended before its record (withdrawn), else read from the stored records, so it is right after a restart. Ids and txids are lowercase hex, the txids in display order; the current type is channelType.",
+							required: ['state'],
+							properties: {
+								state: {
+									type: 'string',
+									enum: [
+										'pending',
+										'withdrawn',
+										'released',
+										'funded',
+										'cancelled',
+										'adopted',
+										'reverted',
+										'parent-closed',
+										'stuck',
+										'unreadable'
+									],
+									description:
+										'funded: this side holds the signed candidate; unreadable: the records do not read'
+								},
+								attempt: { type: 'string' },
+								direction: { type: 'string', enum: ['to-plain', 'to-asset'] },
+								giver: { type: 'string', enum: ['opener', 'acceptor'] },
+								isInitiator: { type: 'boolean' },
+								agreementDigest: {
+									type: 'string',
+									description: 'The digest this side sent in its layout_ack'
+								},
+								candidateTxid: { type: 'string' },
+								reason: {
+									type: 'string',
+									description:
+										"withdrawn only; a peer's decline is untrusted text"
+								},
+								orphan: {
+									type: 'boolean',
+									description: 'pending only: an open record no attempt holds'
+								},
+								unanswered: { type: 'boolean' },
+								conflicted: {
+									type: 'boolean',
+									description:
+										'released, funded or cancelled only: a cancel is refused'
+								},
+								bumpTxid: { type: 'string' },
+								cancelTxid: { type: 'string' },
+								held: {
+									type: 'boolean',
+									description:
+										"the conversion holds the channel, so it is listed ERRORED: after a reconcile, also once stuck, or a reverted candidate's residual"
+								},
+								revertedConfirmed: { type: 'boolean' }
+							}
 						},
 						restoreRevokedRisk: {
 							type: 'boolean',

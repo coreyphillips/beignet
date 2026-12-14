@@ -489,6 +489,18 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// channel can spare. None is a node fault and none changes on a retry.
 	SPLICE_REFUSED: 409,
 	SPLICING_NOT_NEGOTIATED: 409,
+	// A conversion cancel the engine refused (#2151 Step 6c1): the
+	// conversion's state, or the host's answer. A conflict with the
+	// channel's state, as a refused splice is.
+	CONVERSION_CANCEL_REFUSED: 409,
+	// A conversion bump the engine refused (#2151 Step 6d): the
+	// conversion's state, the side's role, or the host's answer, as the
+	// cancel's.
+	CONVERSION_BUMP_REFUSED: 409,
+	// A conversion start the engine refused (#2151 E1): a gate, the
+	// channel's state, the host's terms or an end before they were sent,
+	// as the cancel's.
+	CONVERSION_START_REFUSED: 409,
 	// Its transient sibling (issue #633): the splice was held off by a state
 	// that ends on its own, so waiting genuinely changes the answer.
 	SPLICE_BUSY: 503,
@@ -2147,6 +2159,54 @@ async function bootDaemon(
 					result.error || 'Rebroadcast failed'
 				);
 			return success({ txid: result.txid, broadcastOk: result.broadcastOk });
+		},
+		// Start converting a generation 6 channel to its other type under the
+		// host's agreement (#2151 E1). The node checks the id and the
+		// reference (INVALID_PARAMS) and the channel (CHANNEL_NOT_FOUND); the
+		// engine's refusals are CONVERSION_START_REFUSED. It answers once the
+		// terms are sent.
+		'POST /channel/conversion-start': async (body): Promise<unknown> => {
+			const { channelId, reference } = body as {
+				channelId?: string;
+				reference?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.startConversion(channelId, reference as string)
+			);
+		},
+		// Cancel the channel's released asset conversion (#2151 Step 6c1):
+		// this side's own double-spend of its reserved input. The node checks
+		// the id and the rate (INVALID_PARAMS) and the channel
+		// (CHANNEL_NOT_FOUND); the engine's refusals are
+		// CONVERSION_CANCEL_REFUSED. A repeat answers the recorded cancel.
+		'POST /channel/conversion-cancel': async (body): Promise<unknown> => {
+			const { channelId, satsPerVbyte } = body as {
+				channelId?: string;
+				satsPerVbyte?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.cancelConversion(
+					channelId,
+					satsPerVbyte as number | undefined
+				)
+			);
+		},
+		// Raise the fee of the channel's released asset conversion with a
+		// child of this side's own candidate output (#2151 Step 6d). The node
+		// checks the id and the rate (INVALID_PARAMS) and the channel
+		// (CHANNEL_NOT_FOUND); the engine's refusals are
+		// CONVERSION_BUMP_REFUSED. A repeat answers the recorded child.
+		'POST /channel/conversion-bump': async (body): Promise<unknown> => {
+			const { channelId, satsPerVbyte } = body as {
+				channelId?: string;
+				satsPerVbyte?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.bumpConversion(channelId, satsPerVbyte as number | undefined)
+			);
 		},
 		// Sets the channel's COMMITMENT transaction feerate (BOLT 2 update_fee).
 		// This is not the routing fee policy (base fee / proportional millionths);
@@ -4215,19 +4275,33 @@ async function bootDaemon(
 					? ((stopBody as Record<string, unknown>).drainTimeoutMs as number)
 					: 60_000;
 
+			// #2187 Step 6d (1.4 with v1.1 SHOULD-1): the last poll's answer
+			// says whether the wait ended at its timeout, and `held` which
+			// channels of the private splice profile still held it.
+			let pending = false;
 			if (drainRequested) {
 				node.setDraining(true);
 				// Poll for pending payments to settle
 				const drainStart = Date.now();
-				while (
-					node.hasPendingPayments() &&
-					Date.now() - drainStart < drainTimeoutMs
-				) {
+				pending = node.hasPendingPayments();
+				while (pending && Date.now() - drainStart < drainTimeoutMs) {
 					await new Promise((r) => setTimeout(r, 2000));
+					pending = node.hasPendingPayments();
 				}
 			}
 			res.end(
-				JSON.stringify(success({ stopped: true, drained: drainRequested }))
+				JSON.stringify(
+					success(
+						drainRequested
+							? {
+									stopped: true,
+									drained: true,
+									timedOut: pending,
+									held: node.drainHolds()
+							  }
+							: { stopped: true, drained: false }
+					)
+				)
 			);
 			await stop();
 			return;

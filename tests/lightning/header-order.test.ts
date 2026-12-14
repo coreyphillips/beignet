@@ -740,6 +740,49 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		expect(blocks).to.deep.equal([tip.height]);
 	});
 
+	it('a resubscribe that repeats the tip keeps a released conversion candidate confirmed and its observation fresh', async function () {
+		const f = await setup();
+		const base = walletTip();
+		// A released conversion candidate (#2151): a final funding watch whose
+		// channel holds a conversion lock for it. The lock's observation runs
+		// apart from the watch and reads its freshness when it settles.
+		const observations: Array<{ tip: number | undefined; fresh?: boolean }> =
+			[];
+		let candidate = '';
+		f.channelManager.hasConversionLock = (_id: string, txid: string): boolean =>
+			txid === candidate;
+		f.channelManager.observeConversionFunding = async (
+			_id: string,
+			_txid: string,
+			_height: number | undefined,
+			_prove: unknown,
+			fresh: () => boolean,
+			tip?: number
+		): Promise<void> => {
+			const seen: { tip: number | undefined; fresh?: boolean } = { tip };
+			observations.push(seen);
+			await sleep(150);
+			seen.fresh = fresh();
+		};
+		candidate = sha256('tx-conversion-final').toString('hex');
+		const txid = await addFinalFunding(f, 'conversion-final', base.height - 2);
+		expect(txid).to.equal(candidate);
+		expect(f.fundingEvents).to.deep.equal([
+			{ kind: 'confirmed', txid, tip: base.height }
+		]);
+		expect(observations).to.have.length(1);
+		clear(f);
+		// The repeat lands while the lock's observation is still reading.
+		await f.backend.resubscribeAll();
+		await sleep(250);
+		expect(f.blocks).to.deep.equal([]);
+		expect(f.forgotten.count).to.equal(0);
+		expect(f.fundingEvents, 'no funding:depth-lost').to.deep.equal([]);
+		expect(observations, 'observed once, and still fresh').to.deep.equal([
+			{ tip: base.height, fresh: true }
+		]);
+	});
+
 	// Last: it stops the wallet's Electrum instance.
 	it('pin: a header still in flight when the instance stops is not delivered', async function () {
 		const f = await setup();

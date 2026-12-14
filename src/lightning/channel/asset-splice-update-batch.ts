@@ -52,7 +52,10 @@ import {
 } from '../storage/asset-splice-recovery';
 import type { IAssetSpliceExitBranch } from '../storage/asset-splice-exit-proofs';
 import { buildAssetSpliceCommitment } from './final-opening-commitment';
-import type { AssetOpenPair } from './asset-opening-provider';
+import type {
+	AssetOpenPair,
+	IAuxiliaryDualFunding
+} from './asset-opening-provider';
 import type {
 	AssetUpdateChange,
 	IAssetUpdateMemberEvidence,
@@ -62,7 +65,9 @@ import type {
 	IAssetUpdatePeerMember,
 	IAssetUpdateSignedMember
 } from './asset-splice-update-provider';
+import { currentAssetRecord } from '../storage/asset-update-history';
 import {
+	AssetUpdateFundingBusy,
 	assetUpdateSources,
 	applyAssetChanges,
 	fundingPoint,
@@ -147,10 +152,21 @@ export class AssetUpdateFundingUnavailable extends Error {
 	}
 }
 
+/**
+ * A round its ledger, its limits or its host refuses for a lasting reason
+ * (#2187 Step 3a, 3.4 and section 2): the receiver answers it with
+ * `layout_refused` (5.2), and the origin's start rejects with it (5.4).
+ */
+export class AssetUpdateRefused extends Error {}
+
 export class AssetSpliceUpdateBatch {
 	private readonly opening;
 	private readonly limits;
-	private readonly originalRoot: Buffer;
+	private readonly originalRoot: Buffer | undefined;
+	/** The current asset record's type, when a record changed it from the opening's. */
+	private readonly typeAs;
+	/** The seed of the current asset record, when this round follows it. */
+	private readonly seed;
 	private readonly base;
 	private readonly sources;
 	private readonly prior;
@@ -171,7 +187,9 @@ export class AssetSpliceUpdateBatch {
 		root: BIP32Interface,
 		private readonly height: bigint,
 		changes: readonly AssetUpdateChange[],
-		private readonly currentHeight: () => number | undefined
+		private readonly currentHeight: () => number | undefined,
+		/** The round's intent version (#2187 Step 3a, 3.4). */
+		private readonly version: 1 | 2 = 1
 	) {
 		store.assertAssetSpliceAuthority(authority);
 		if (typeof height !== 'bigint' || height < 1n || height >= MAX_INDEX)
@@ -191,7 +209,19 @@ export class AssetSpliceUpdateBatch {
 		this.opening = opening;
 		this.sources = sources;
 		this.membership = this.fundingMembership();
-		this.originalRoot = bytes(opening.session.assetEvidence!.fundingRoot);
+		// The opening's own root validates the opening's own funding script; a
+		// plain opening has none. The member's root travels in its source.
+		const evidence = opening.session.assetEvidence;
+		this.originalRoot = evidence ? bytes(evidence.fundingRoot) : undefined;
+		const record = currentAssetRecord(store, id);
+		this.typeAs = record && {
+			channelType: record.channelType,
+			...(this.originalRoot && { openingRoot: this.originalRoot })
+		};
+		this.seed =
+			history.seedHeight !== undefined && history.seedHeight === height - 1n
+				? history.seed
+				: undefined;
 		this.identity = deriveLightningKeys(root, 1);
 		store.assertFinalDaemonIdentity(hex(this.identity.nodePublicKey));
 		this.keys = deriveChannelKeys(root, 1, opening.session.channelKeyIndex);
@@ -207,7 +237,10 @@ export class AssetSpliceUpdateBatch {
 		this.base = opening.session.terms;
 		this.limits = opening.session.updateLimits!;
 		const previous = history.stages.get(height - 1n + '/peer-revoke');
-		const point = previous
+		// After a record, the peer's next point is the seed's.
+		const point = this.seed
+			? bytes(this.seed.peerNextPoint)
+			: previous
 			? decodeRevokeAndAckMessage(bytes(previous), { finalTaproot: true })
 					.nextPerCommitmentPoint
 			: bytes(opening.session.remoteSecondPerCommitmentPoint ?? '');
@@ -218,17 +251,30 @@ export class AssetSpliceUpdateBatch {
 		this.operations = decodeAssetUpdateIntent(
 			id,
 			opening.candidate.isInitiator,
-			encodeAssetUpdateIntent(id, opening.candidate.isInitiator, changes)
+			encodeAssetUpdateIntent(
+				id,
+				opening.candidate.isInitiator,
+				changes,
+				version
+			)
 		);
-		this.next = applyAssetChanges(
-			this.operations,
-			this.prior,
-			sources,
-			opening.candidate,
-			this.base,
-			this.limits,
-			this.block()
-		);
+		try {
+			this.next = applyAssetChanges(
+				this.operations,
+				this.prior,
+				sources,
+				opening.candidate,
+				this.base,
+				this.limits,
+				this.block(),
+				version
+			);
+		} catch (error) {
+			// The ledger and its limits refuse for a lasting reason; an
+			// expired funding sample waits (#2187 Step 3a, 3.4).
+			if (error instanceof AssetUpdateFundingUnavailable) throw error;
+			throw new AssetUpdateRefused((error as Error).message);
+		}
 		const op = opening.candidate.isInitiator;
 		const members = sources.map((s) => [
 			fundingPoint(s.funding),
@@ -240,7 +286,9 @@ export class AssetSpliceUpdateBatch {
 		]);
 		this.digest = hex(
 			tagHash(
-				'asset-update-batch/v1',
+				// The version 2 digest binds each add's onion and record
+				// hashes (#2187 Step 3a, 3.4).
+				version === 2 ? 'asset-update-batch/v2' : 'asset-update-batch/v1',
 				pack([
 					id,
 					String(height),
@@ -279,12 +327,12 @@ export class AssetSpliceUpdateBatch {
 				.map((r) => r.index)
 		);
 		if (history.some((r) => r.kind === 'peer-splice' && !ended.has(r.index)))
-			throw new Error(
+			throw new AssetUpdateFundingBusy(
 				'Asset update requires all splice construction and signing rounds to finish'
 			);
 		const info = this.store.loadAssetSpliceFundingInfo(this.id);
 		if (info.reconciliation || info.awaitingImport)
-			throw new Error('Asset funding is not settled');
+			throw new AssetUpdateFundingBusy('Asset funding is not settled');
 		return JSON.stringify([
 			info.active?.finalDigest ?? '',
 			info.pending.map((e) => e.finalDigest).sort()
@@ -383,8 +431,10 @@ export class AssetSpliceUpdateBatch {
 			!/^[0-9a-f]{128}$/.test(signature)
 		)
 			throw new Error('Asset update peer membership or holder point differs');
+		// The seed's revoke_and_ack names the old funding: its nonces are the seed's.
 		const previous =
 			!local &&
+			!this.seed &&
 			assetUpdateHistory(this.store, this.id).stages.get(
 				this.height - 1n + '/peer-revoke'
 			);
@@ -393,14 +443,27 @@ export class AssetSpliceUpdateBatch {
 					.nextLocalNonces
 			: undefined;
 		for (const [i, n] of nonces.entries()) {
-			const hash = Transaction.fromHex(
-				this.sources[i].funding.fundingTxHex
-			).getHash();
+			const funding = this.sources[i].funding;
+			const tx = Transaction.fromHex(funding.fundingTxHex),
+				hash = tx.getHash(),
+				txid = tx.getId();
+			// The first round after a record (#2151 Step 5c2b2, section 4 with
+			// v1.1 item 8): the seed's member, matched by txid and output
+			// index wherever the outpoint order puts it, takes the seed's
+			// nonce; any other source is an in-era splice of the seed state,
+			// pending or adopted, whose promise is its construction's, as after
+			// a round.
+			const seedAt =
+				!local && this.seed
+					? this.seed.members.findIndex(
+							(m): boolean =>
+								m.fundingTxid === txid &&
+								m.outputIndex === funding.fundingOutputIndex
+					  )
+					: -1;
+			const spliced = !local && !!this.seed && seedAt < 0;
 			let expected = promised?.find((e) => e.fundingTxid.equals(hash))?.nonce;
-			if (previous && !expected) {
-				const txid = Transaction.fromHex(
-					this.sources[i].funding.fundingTxHex
-				).getId();
+			if ((previous && !expected) || spliced) {
 				const frames =
 					this.store.readAssetSpliceJournal<AssetSpliceConstructionEvent>(
 						this.id
@@ -428,10 +491,14 @@ export class AssetSpliceUpdateBatch {
 					this.height,
 					hex(Buffer.from(hash).reverse())
 				);
+			// A reconnect's renewed nonce wins over the promise, also over the
+			// seed's in the first round after a record (#2151 Step 5a, v2.3
+			// item 2); our own nonce follows the same reservation (`nonce`).
 			if (
 				reconnect
 					? reconnect.pub !== n
-					: previous && (!expected || hex(expected) !== n)
+					: (seedAt >= 0 && this.seed?.peerNonces[seedAt] !== n) ||
+					  ((previous || spliced) && (!expected || hex(expected) !== n))
 			)
 				throw new Error(
 					'Peer changed the previously promised asset update funding nonce'
@@ -459,12 +526,15 @@ export class AssetSpliceUpdateBatch {
 		return value;
 	}
 	offer(): Buffer {
+		// A version 2 round's intent stage is `intent-v2`, which an earlier
+		// build's head and claims never read (#2187 Step 3a, 3.4 and 3.5).
 		this.save(
-			'intent',
+			this.version === 2 ? 'intent-v2' : 'intent',
 			encodeAssetUpdateIntent(
 				this.id,
 				this.opening.candidate.isInitiator,
-				this.operations
+				this.operations,
+				this.version
 			)
 		);
 		const old = this.stage('offer');
@@ -516,14 +586,47 @@ export class AssetSpliceUpdateBatch {
 			s,
 			this.next.htlcs,
 			s.funding,
-			this.originalRoot,
+			this.originalRoot as Buffer,
 			{
 				fundingRoot: bytes(s.root),
 				toLocal: e?.toLocal,
 				toRemote: e?.toRemote,
 				htlcs: e?.htlcs
-			}
+			},
+			this.typeAs
 		);
+	}
+	/**
+	 * The host's judgement of the round before either side records it
+	 * (#2187 Step 3a, section 2): only for a host that declares the
+	 * payments version and supplies `checkAssetUpdate`, on every round.
+	 */
+	check(
+		host: Pick<
+			IAuxiliaryDualFunding,
+			'assetSplicePaymentsVersion' | 'checkAssetUpdate'
+		>
+	): void {
+		if (
+			host.assetSplicePaymentsVersion !== 1 ||
+			typeof host.checkAssetUpdate !== 'function'
+		)
+			return;
+		let answer: unknown;
+		try {
+			answer = host.checkAssetUpdate(this.request());
+		} catch (error) {
+			throw new AssetUpdateRefused(
+				(error instanceof Error ? error.message : '') ||
+					'Asset update refused by its host'
+			);
+		}
+		if (answer === undefined) return;
+		// A promise's later rejection must not go unhandled.
+		const then = (answer as { then?: unknown } | null)?.then;
+		if (typeof then === 'function')
+			then.call(answer, undefined, (): void => undefined);
+		throw new AssetUpdateRefused('Asset update check must be synchronous');
 	}
 	private request(): IAssetUpdateRound {
 		const members = this.sources.map((s) => {
@@ -823,10 +926,11 @@ export class AssetSpliceUpdateBatch {
 			spliceRecoveryView(
 				this.opening.candidate,
 				{ ...this.base, commitmentFeeratePerKw: this.next.feerate },
-				hex(this.originalRoot),
+				this.originalRoot ? hex(this.originalRoot) : '',
 				b,
 				side,
-				String(this.height)
+				String(this.height),
+				this.typeAs
 			);
 		return b;
 	}
@@ -876,7 +980,8 @@ export class AssetSpliceUpdateBatch {
 					fundingRoot: bytes(s.root),
 					transcriptDigest: bytes(this.digest)
 				}
-			}
+			},
+			this.typeAs?.channelType
 		);
 	}
 	commitments(): Buffer[] {

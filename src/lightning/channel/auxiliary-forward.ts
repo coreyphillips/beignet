@@ -18,6 +18,7 @@
  */
 
 import type { CustomRecords } from '../message/custom-records';
+import type { IAssetUpdateAmount } from './asset-splice-update-provider';
 
 /** The HTLC a forward came in on, irrevocably committed on its channel. */
 export interface IAuxiliaryForwardIncoming {
@@ -29,10 +30,29 @@ export interface IAuxiliaryForwardIncoming {
 	cltvExpiry: number;
 	/** The asset units the HTLC carries. Absent for a plain bitcoin HTLC. */
 	auxiliaryAmount?: bigint;
-	/** The custom records it was added with. Empty for a plain bitcoin HTLC. */
+	/**
+	 * The custom records it was added with. Empty for a plain bitcoin HTLC,
+	 * and for an HTLC of a channel of the private splice profile.
+	 */
 	customRecords: CustomRecords;
 	/** It came in on an asset channel. */
 	auxiliaryChannel: boolean;
+	/**
+	 * #2187 Step 5a: 'profile' when it came in on an asset channel of the
+	 * private splice profile; absent otherwise, the overlay's included.
+	 */
+	kind?: 'profile';
+	/**
+	 * #2187 Step 5a: the units it carries by issuance, present only for an
+	 * HTLC of a channel of the private splice profile.
+	 */
+	allocations?: readonly IAssetUpdateAmount[];
+	/**
+	 * #2187 Step 5a: the record its add carried for the host, present only
+	 * for an HTLC of a channel of the private splice profile whose add
+	 * carried a non-empty one.
+	 */
+	hostRecord?: Buffer;
 }
 
 /** A channel of the node that a forward's next hop names. */
@@ -41,6 +61,11 @@ export interface IAuxiliaryForwardChannel {
 	peerPubkey: string;
 	/** It is an asset channel. */
 	auxiliaryChannel: boolean;
+	/**
+	 * #2187 Step 5a: 'profile' for an asset channel of the private splice
+	 * profile; absent otherwise, the overlay's included.
+	 */
+	kind?: 'profile';
 }
 
 /**
@@ -95,8 +120,20 @@ export interface IAuxiliaryForwardTerms {
 	 * type at or above 65536), made by the host to hold units worth
 	 * `amountToForwardMsat` at its own rate, and the bitcoin it carries on the
 	 * wire, its carrier.
+	 *
+	 * #2187 Step 5a: over an asset channel of the private splice profile
+	 * (`outgoing.kind: 'profile'`, or an `outgoingChannel` of the profile),
+	 * the units go in `allocations` instead: 1 to 483 distinct issuances,
+	 * each with 1 to 2^64 - 1 units, with an optional `hostRecord` of at
+	 * most 1,024 bytes for the peer's host, and `customRecords` an empty map
+	 * (absent is taken too). Never both forms.
 	 */
-	outgoingHtlc?: { customRecords: CustomRecords; wireAmountMsat: bigint };
+	outgoingHtlc?: {
+		customRecords: CustomRecords;
+		wireAmountMsat: bigint;
+		allocations?: readonly IAssetUpdateAmount[];
+		hostRecord?: Buffer;
+	};
 }
 
 /**
@@ -131,7 +168,16 @@ export interface IAuxiliaryForwardLegResolution {
 	onChain: boolean;
 	/** The asset units its HTLC carried. Absent for a bitcoin leg. */
 	auxiliaryAmount?: bigint;
-	/** The custom records its HTLC carried. Empty for a bitcoin leg. */
+	/**
+	 * #2187 Step 5a: the units of a leg of the private splice profile that
+	 * was offered, by issuance (`auxiliaryAmount` is their sum). Absent for a
+	 * leg never offered and for a bitcoin leg.
+	 */
+	allocations?: readonly IAssetUpdateAmount[];
+	/**
+	 * The custom records its HTLC carried. Empty for a bitcoin leg and for a
+	 * leg of the private splice profile.
+	 */
 	customRecords: CustomRecords;
 	/**
 	 * The next hop the onion named, as the request gave it

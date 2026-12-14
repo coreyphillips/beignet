@@ -454,11 +454,13 @@ function initializeConfig(file: string): void {
 	const requestedAssets = hasFlag('--dual-funded-assets');
 	const requestedSplice = hasFlag('--asset-splice');
 	const requestedRecovery = hasFlag('--asset-splice-recovery');
+	const requestedConversion = hasFlag('--asset-conversion');
 	const finalTaprootWallet =
 		requestedUpdates ||
 		requestedAssets ||
 		requestedSplice ||
 		requestedRecovery ||
+		requestedConversion ||
 		hasFlag('--final-taproot-wallet');
 	const pending = fs.lstatSync(
 		nodePath.join(nodePath.dirname(file), 'final-wallet-init.pending'),
@@ -472,10 +474,13 @@ function initializeConfig(file: string): void {
 	const assetSplice = requestedSplice || config.assetSplice === true;
 	const assetSpliceRecovery =
 		requestedRecovery || config.assetSpliceRecovery === true;
+	const assetConversion =
+		requestedConversion || config.assetConversion === true;
 	if (
 		finalTaprootWallet &&
-		[updates, assets, assetSplice, assetSpliceRecovery].filter(Boolean).length >
-			1
+		[updates, assets, assetSplice, assetSpliceRecovery, assetConversion].filter(
+			Boolean
+		).length > 1
 	)
 		throw new BeignetError(
 			'INVALID_PARAMS',
@@ -496,6 +501,7 @@ function initializeConfig(file: string): void {
 					(assets && config.dualFundedAssets !== true) ||
 					(assetSplice && config.assetSplice !== true) ||
 					(assetSpliceRecovery && config.assetSpliceRecovery !== true) ||
+					(assetConversion && config.assetConversion !== true) ||
 					typeof config.mnemonic !== 'string' ||
 					!bip39.validateMnemonic(config.mnemonic))) ||
 			(config.finalTaprootWallet === true && !config.mnemonic))
@@ -523,6 +529,7 @@ function initializeConfig(file: string): void {
 					...(assets && { dualFundedAssets: true }),
 					...(assetSplice && { assetSplice: true }),
 					...(assetSpliceRecovery && { assetSpliceRecovery: true }),
+					...(assetConversion && { assetConversion: true }),
 					...(alias ? { alias } : {})
 				};
 				apiToken = mintApiTokenIfAbsent(complete);
@@ -531,7 +538,8 @@ function initializeConfig(file: string): void {
 			updates,
 			assets,
 			assetSplice,
-			assetSpliceRecovery
+			assetSpliceRecovery,
+			assetConversion
 		);
 		if (config.mnemonic) {
 			apiToken = mintApiTokenIfAbsent(enrolled);
@@ -1136,6 +1144,34 @@ async function handleChannel(): Promise<void> {
 					channelId: filteredArgs[2]
 				})
 			);
+		case 'conversion-start':
+			// #2151 E1: it answers once the terms are sent.
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-start', {
+					channelId: filteredArgs[2],
+					reference: filteredArgs[3]
+				})
+			);
+		case 'conversion-cancel': {
+			// #2151 Step 6c1: without the flag the node's estimate is used.
+			const rate = parseFlag('--sats-per-vbyte');
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-cancel', {
+					channelId: filteredArgs[2],
+					...(rate !== undefined && { satsPerVbyte: Number(rate) })
+				})
+			);
+		}
+		case 'conversion-bump': {
+			// #2151 Step 6d: without the flag the node's estimate is used.
+			const rate = parseFlag('--sats-per-vbyte');
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-bump', {
+					channelId: filteredArgs[2],
+					...(rate !== undefined && { satsPerVbyte: Number(rate) })
+				})
+			);
+		}
 		case 'list':
 			return outputResult(await httpRequest('GET', '/channels'));
 		case 'get':
@@ -3373,7 +3409,9 @@ async function handleRestore(): Promise<void> {
 				if (
 					network !== 'regtest' ||
 					!config.finalTaprootWallet ||
-					(!config.assetSplice && !config.assetSpliceRecovery)
+					(!config.assetSplice &&
+						!config.assetSpliceRecovery &&
+						!config.assetConversion)
 				)
 					throw new Error(
 						'Asset channel repair requires the enrolled regtest splice wallet'
@@ -3384,7 +3422,7 @@ async function handleRestore(): Promise<void> {
 					lockPath,
 					finalWalletBinding(
 						config.mnemonic,
-						config.assetSpliceRecovery ? 5 : 4
+						config.assetConversion ? 6 : config.assetSpliceRecovery ? 5 : 4
 					),
 					channelId,
 					macKey
@@ -3478,6 +3516,7 @@ Setup:
     [--dual-funded-assets]               Enroll a fresh regtest wallet for dual-funded asset opening
     [--asset-splice]                     Enroll a fresh regtest wallet for asset channel splices
     [--asset-splice-recovery]            Enroll a fresh regtest wallet for revocable asset payouts
+    [--asset-conversion]                 Enroll a fresh regtest wallet for plain and asset channels side by side
   start [flags]                          Start node daemon
   stop                                   Stop daemon
 
@@ -3549,6 +3588,7 @@ On-chain:
                                          replace existing files)
   backup asset-channel <channelId> <newFile>
                                          Export an encrypted regtest channel frame
+                                         (any channel of a generation 6 wallet)
   backup trigger                         Run the configured scheduled backup now
   backup scb [destPath]                  Export encrypted static channel backup
   backup peer-retrieved                  Show newest SCB returned by a peer
@@ -3557,7 +3597,9 @@ On-chain:
                                          recovery only: peers force-close and
                                          funds are swept to the wallet)
   restore asset-channel <channelId> <backupFile>
-                                         Repair a funded regtest asset channel on its original device
+                                         Repair a funded regtest channel on its
+                                         original device (an asset channel, or
+                                         any channel of a generation 6 wallet)
   restore db <backupFile> [--unauthenticated]
                                          Restore a database backup (full state;
                                          OFFLINE - stop the daemon first; needs
@@ -3651,6 +3693,22 @@ Channels:
                                          BEIGNET_MNEMONIC, waits for the
                                          broadcast, prints the commitment txid
   channel rebroadcast-close <id>         Rebroadcast recorded close tx
+  channel conversion-start <id> <reference>
+                                         Start converting a generation 6 channel
+                                         to its other type under the host's
+                                         agreement <reference> (1 to 64 bytes in
+                                         hex); returns once the terms are sent
+  channel conversion-cancel <id> [--sats-per-vbyte N]
+                                         Cancel a released asset conversion by
+                                         double-spending this side's own input;
+                                         both sides go back to the channel's
+                                         old type once that is 6 blocks deep
+                                         (N at most 1000)
+  channel conversion-bump <id> [--sats-per-vbyte N]
+                                         Raise a released asset conversion's
+                                         fee with a child of this side's own
+                                         candidate output; fee payer only
+                                         (N at most 1000)
   channel funding-quote <pubkey> [satsPerVbyte]
                                          Peer-aware max open preview: v1 or
                                          v2 decided like openChannel would

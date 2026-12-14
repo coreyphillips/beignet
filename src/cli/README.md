@@ -94,6 +94,7 @@ await node.destroy();
 | `dualFundedAssets?` | `boolean` | Enroll a fresh regtest wallet for dual-funded asset channel opening. |
 | `assetSplice?` | `boolean` | Enroll a fresh regtest wallet for asset channel splices. |
 | `assetSpliceRecovery?` | `boolean` | Enroll a fresh regtest wallet for revocable asset payouts across splices. |
+| `assetConversion?` | `boolean` | Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. |
 | `largeChannels?` | `boolean` | option_wumbo (large_channels, default false): advertise the bit and lift the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it. |
 | `autoBootstrap?` | `boolean` | Connect to DNS seed peers (BOLT 10) at startup (default false). |
 | `autoReconnect?` | `boolean` | Enable auto-reconnection to peers (default true) |
@@ -452,7 +453,7 @@ Automatic execution is **off by default**: pass `autoRebalance: { enabled: true,
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `backup(destPath)` | `Promise<void>` | Create online backup of SQLite database, with its MAC in `<destPath>.hmac` |
-| `backupAssetChannelFrame(channelId, destPath)` | `Promise<void>` | Export an encrypted recovery frame for one funded generation 5 regtest channel to a new file |
+| `backupAssetChannelFrame(channelId, destPath)` | `Promise<void>` | Export an encrypted recovery frame for one funded regtest channel of a generation 5 wallet, or any channel of a generation 6 wallet, to a new file |
 | `storageFiles()` | `string[]` | The live database, its sidecars and the instance lock (paths `POST /backup` refuses to write over) |
 
 Storage encryption: the SQLite database is encrypted at rest by default with a
@@ -520,13 +521,15 @@ With `peerStorageEnabled` (default true) the node advertises
 |--------|---------|-------------|
 | `restoreFromScb(encoded)` | `Promise<{ recovering, skipped, channelCount }>` | Recover channels from an SCB blob (daemon: `POST /restore/scb` with `{ encoded }` or `{ path }`; CLI: `beignet restore scb <file>`) |
 | `beignet restore db <backupFile> [--unauthenticated]` | JSON result | Copy an authenticated database backup into place (OFFLINE, local CLI operation - no daemon call) |
-| `beignet restore asset-channel <channelId> <backupFile>` | JSON result | Repair one funded regtest asset channel on its enrolled original device while the daemon is stopped. |
+| `beignet restore asset-channel <channelId> <backupFile>` | JSON result | Repair one funded regtest channel on its enrolled original device while the daemon is stopped: an asset channel, or any channel of a generation 6 wallet. |
 | `restoreFromGuardians()` | `Promise<{ exact, framesApplied, guardiansRepaired, epoch }>` | Restore from guardian replicas and start the node on the restored state (daemon: `POST /recovery/restore` with `{ confirm: true }`; CLI: `beignet recovery restore`) |
 | `restoreFromCapsules({ unfenced?, omitAssetChannels? })` | `Promise<{ tier, channelCount, framesApplied, head, newestSeenHead, rejectedCandidates, restartRequired, unfenced?, recovering?, skipped?, omittedAssetChannels? }>` | Peer-storage mode: restore from the Recovery Capsules storage peers returned this session (daemon: `POST /recovery/restore-capsule` with `{ confirm: true }`; CLI: `beignet recovery restore-capsule`). Tier 2 installs the exact state into a fresh database and holds the daemon until a restart; Tier 1 recovers the embedded SCB on the live node. `omitAssetChannels: true` leaves the asset channels the capsule holds out in place of refusing the restore, and lists them in `omittedAssetChannels` as `{ channelId, peerPubkey, capacitySats }`; the payments that were in flight on one are listed by hash in `unresolvedPayments` and stay PENDING with `unresolved` on their rows ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)) |
 
 After a regtest channel enrolled with `--asset-splice-recovery` is funded and ready, run `beignet backup asset-channel <channelId> <destPath>` to save an encrypted local recovery frame. Choose a new filename for each export. Frames taken before and after a splice are hash-linked on the original device. Keep the asset extension's matching recovery backup alongside the engine backup.
 
-Both `--asset-splice` and `--asset-splice-recovery` wallets also support a full SQLite snapshot through `beignet backup <destPath>`. Keep its `.hmac` file. To repair one channel, stop the daemon on the enrolled device and run `beignet restore asset-channel <channelId> <backupFile>` with its original database, signer and device journal present. The command recognizes either supported format, restores missing opening records and checks the saved journal prefix against the device's current history. The result reports `snapshotSequence` and `currentSequence` for the splice journal, plus `frameSequence` for a channel frame. An earlier backup can recover later confirmed payouts using the records on that device. Guardian and peer-storage recovery have their own formats.
+Both `--asset-splice` and `--asset-splice-recovery` wallets also support a full SQLite snapshot through `beignet backup <destPath>`. Keep its `.hmac` file. To repair one channel, stop the daemon on the enrolled device and run `beignet restore asset-channel <channelId> <backupFile>` with its original database, signer and device journal present. The command recognizes either supported format, restores missing opening records and checks the saved journal prefix against the device's current history. The result reports `snapshotSequence` and `currentSequence` for the splice journal, plus `frameSequence` for a channel frame. A generation 6 repair also reports `currentType`, the per-stream `streams` sequences, and `unreadable` when the channel's conversion records do not read. The repair then commits, and the next start holds that channel as a restart would: one report, wallet funding held for sends, opens and splices, and a released entry's force close refused. Check `unreadable` even when `ok` is true. An earlier backup can recover later confirmed payouts using the records on that device. Guardian and peer-storage recovery have their own formats.
+
+A wallet initialized with `--asset-conversion` (generation 6) runs plain final Taproot channels and asset channels of the `--asset-splice-recovery` profile side by side. Its channels, plain and asset, take the same recovery frames, snapshots and `beignet restore asset-channel` repair, each by its recorded type. It opens and accepts a plain channel only with a peer that also advertises bit 463 ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)).
 
 
 - **SCB restore = on-chain recovery only.** The backup holds no commitment
@@ -969,7 +972,8 @@ and `remainingSats` subtracts it, so it is what the next payment can pass.
 |--------|---------|-------------|
 | `setDraining(enabled)` | `void` | Enable/disable drain mode. When enabled, every payment entry point (`payInvoice()`, `sendPaymentAsync()`, `sendKeysend()`, `payOffer()`) throws `SERVICE_DRAINING`. `payOffer()` re-checks after the invoice request, so a drain that starts during it still stops the payment. |
 | `isDraining()` | `boolean` | Whether the node is currently draining |
-| `hasPendingPayments()` | `boolean` | Whether there are in-flight payments, or other work a drained stop waits for: a direct-funding send, a swap's funding, and on a node with asset channels a forward with an asset leg in flight or an end of one its host has not taken |
+| `hasPendingPayments()` | `boolean` | Whether there are in-flight payments, or other work a drained stop waits for: a direct-funding send, a swap's funding, and on a node with asset channels a forward with an asset leg in flight or an end of one its host has not taken, and a channel of the private splice profile that holds (`drainHolds()`); a read of those holds that throws answers true. It moves nothing unless the node drains |
+| `drainHolds()` | `{ channelId: string; holds: string[] }[]` | The channels of the private splice profile that would still hold a drained stop, each with its holds (`htlcs`, `undeliveredOutcomes`, `forwardsInFlight`, `undeliveredForwardLegEnds`, `outbox`, `undelivered`, `roundInProgress`, `chainClaims`, `reconnect`, `unreadable`); `[]` on a node without asset channels. `POST /stop` with `drain` answers it as `held`, beside `timedOut` |
 
 #### Lifecycle
 
@@ -1181,6 +1185,18 @@ interface ChannelInfo {
   pendingSpliceTxid?: string;              // the in-flight splice's txid, display order; present exactly when pendingSpliceLocalBalanceSats is (issue #1060)
   previousFundingTxids?: string[];         // fundings retired by adopted splices, oldest first, display order; absent when never spliced (issue #1060)
   lockedFundingTxids?: string[];           // fundings this channel locked (both channel_ready, or both splice_locked), oldest first, display order; kept through close. Not listed or absent means not known, not never locked: a channel from an earlier version is seeded only with what its stored state proves. On a zero-conf channel a lock comes before confirmation (issue #1899)
+  conversion?: {            // a final channel's asset conversion status, its newest attempt; absent with none (#2151 E1b)
+    state: 'pending' | 'withdrawn' | 'released' | 'funded' | 'cancelled'
+      | 'adopted' | 'reverted' | 'parent-closed' | 'stuck' | 'unreadable';
+    attempt?: string; direction?: 'to-plain' | 'to-asset';
+    giver?: 'opener' | 'acceptor'; isInitiator?: boolean;
+    agreementDigest?: string; candidateTxid?: string;
+    reason?: string;        // withdrawn only; a peer's decline is untrusted text
+    orphan?: true;          // pending only: an open record no attempt holds
+    unanswered?: true; conflicted?: true; bumpTxid?: string; cancelTxid?: string;
+    held?: true;            // the conversion holds the channel: listed ERRORED
+    revertedConfirmed?: true;
+  };
   closeStatus?: {           // present for closing/closed channels
     closer: 'local' | 'remote' | 'cooperative' | 'unknown';
     reason?: string;        // 'user' or an automatic close code; absent for peer closes
@@ -1718,7 +1734,7 @@ All output is JSON. Add `--pretty` for indented output.
 ### Setup
 
 ```bash
-beignet init [--network regtest] [--alias mynode] [--final-taproot-wallet] [--final-commitment-updates | --dual-funded-assets | --asset-splice]
+beignet init [--network regtest] [--alias mynode] [--final-taproot-wallet] [--final-commitment-updates | --dual-funded-assets | --asset-splice | --asset-splice-recovery | --asset-conversion]
 beignet start [--port 2112] [--host 0.0.0.0] [--daemon] [--anchors] [--api-token <token>] \
   [--backup-path /path/to/backup.db] [--backup-interval 21600000] \
   [--daily-spend-limit 100000] [--tls-cert /path/cert.pem] [--tls-key /path/key.pem] \
@@ -1989,7 +2005,7 @@ For a private Bitcoin type-80 channel, initialize a fresh regtest wallet on each
 For a two-contributor asset opening, initialize both fresh regtest wallets with `beignet init --network regtest --dual-funded-assets`, attach an asset extension with the `dualFunding:v1` provider on both nodes, and configure the contributions in that extension. Run `beignet channel open-v2 <pubkey> <sats> --dual-funded-assets` or set `dualFundedAssets` to `true` in the HTTP request. The channel becomes ready after the configured confirmation depth and successful proof import on both wallets. See [the extension contract](../../docs/EXTENSIONS.md#dual-funded-asset-opening-on-regtest).
 
 
-Each original wallet saves its unilateral exit before sending funding witnesses. After the funding reaches the negotiated depth and the peers exchange `channel_ready`, `GET /channels` reports `NORMAL`. The daemon can then pay and receive invoices. After restart it checks the funding and reestablishes with the peer before sending another update. A reorg that removes the necessary funding depth suspends payments.
+Each original wallet saves its unilateral exit before sending funding witnesses. After the funding reaches the negotiated depth and the peers exchange `channel_ready`, `GET /channels` reports `NORMAL`. The daemon can then pay and receive invoices. It also forwards: a payment through this node to the peer of a plain final channel, or from that peer onward, is routed like an ordinary private channel's, by the alias this node sent in `channel_ready`. A node with no usable ordinary channel, such as a wallet behind its primary, puts a route hint for the channel in its invoices, with the fee and CLTV delta its peer sent it. The forwarding history lists these forwards. The channel's forwarding fee is the node's forwarding default; per-channel policies do not apply to it yet. Keep a confirmed wallet coin for fees: a forwarded payment's claim on the chain needs one. After restart it checks the funding and reestablishes with the peer before sending another update. A reorg that removes the necessary funding depth suspends payments.
 
 Use the ordinary splice-in and splice-out commands to change the channel capacity. Both parties retain enforceable commitments for the old and new funding while the splice awaits matching locks. Ordinary payments during that interval commit to each live funding outpoint. The daemon supports one pending splice per channel. It declines fee replacement during opening and splicing. Once both peers lock the new funding at the negotiated depth, subsequent updates spend the new outpoint. If a peer discards an unsigned splice on disconnect, the original wallet releases its selected inputs and a retry uses new funding keys.
 
@@ -2033,6 +2049,34 @@ beignet channel forceclose <channelId> --offline [--network <network>] [--accept
 # then prints the commitment txid. Run it again on a channel already force
 # closed and it rebroadcasts the commitment.
 beignet channel rebroadcast-close <channelId>
+beignet channel conversion-cancel <channelId> [--sats-per-vbyte <n>]
+# Cancels the channel's released asset conversion: the host signs this
+# side's own double-spend of its reserved input, and both sides go back to
+# the channel's old type once it is 6 blocks deep. Without the flag the
+# node's conversion feerate estimate is used. The target rate is at most
+# 1000 sat/vB: a larger flag is refused, and the engine caps its estimate
+# there. The fee floor (the candidate's whole fee plus 1 sat/vB) is not
+# capped, so against a large candidate the cancel may pay more.
+# A repeat answers the recorded cancel (repeated: true) and broadcasts it
+# again; it never signs another.
+beignet channel conversion-start <channelId> <reference>
+# Starts converting a generation 6 channel to its other type under the host's
+# agreement <reference>, 1 to 64 bytes in hex. Either side may start. It
+# returns once the terms are sent, with the attempt id, the terms digest and
+# the direction, and the conversion goes on with the peer. A refusal is 409
+# CONVERSION_START_REFUSED with the engine's text.
+# The start is not cancelled when its caller goes away. A retry while it runs
+# is refused with "A conversion of this channel is in progress" (409), and the
+# first start goes on. A retry after the attempt ended starts a new attempt
+# under the same reference. GET /channel's conversion is pending with its
+# attempt, and an end before its record is withdrawn with the reason.
+beignet channel conversion-bump <channelId> [--sats-per-vbyte <n>]
+# Raises the fee of the channel's released asset conversion: the host signs a
+# child that spends this side's own output of the candidate, so the candidate
+# and the child together pay the target rate (CPFP). Only the side that pays
+# the conversion's funding fee may bump. Without the flag the node's
+# conversion feerate estimate is used; the rate is at most 1000 sat/vB. A
+# repeat answers the recorded child (repeated: true) and broadcasts it again.
 beignet channel splice-in <channelId> <sats> <feeratePerkw>
 beignet channel splice-out <channelId> <sats> <feeratePerkw> [address]
 # [address] pays the spliced-out funds to an external address directly (one
@@ -2965,6 +3009,9 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/channel/close` | `{ channelId, acceptStaleStateRisk? }` | Coop close; the payout goes to the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/forceclose` | `{ channelId, acceptStaleStateRisk? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/rebroadcast-close` | `{ channelId }` | Rebroadcast the recorded close tx of a force-closed channel (or an unconfirmed mutual close); idempotent, always rebuilds from the latest state |
+| POST | `/channel/conversion-start` | `{ channelId, reference }` | Start converting a generation 6 channel to its other type under the host's agreement `reference` (1 to 64 bytes in hex); it answers once the terms are sent, with `attempt`, `termsDigest` and `direction`. A retry while it runs is 409 with the in-progress text. A refusal is 409 `CONVERSION_START_REFUSED` |
+| POST | `/channel/conversion-cancel` | `{ channelId, satsPerVbyte? }` | Cancel the channel's released asset conversion with this side's own double-spend of its reserved input; a repeat answers the recorded cancel (`repeated: true`). `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_CANCEL_REFUSED` |
+| POST | `/channel/conversion-bump` | `{ channelId, satsPerVbyte? }` | Raise the released asset conversion's fee with a child of this side's own candidate output (CPFP, fee payer only). A repeat answers the recorded child (repeated: true) and broadcasts it again. `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_BUMP_REFUSED`. |
 | POST | `/channel/asset-splice` | `{ channelId, fundingFeeratePerkw, minimumDepth }` | Start a private regtest asset splice. Watch `splice:complete` for adoption |
 | POST | `/channel/splice-in` | `{ channelId, amountSats, feeratePerkw }` | Splice-in funds. A 2xx means the splice started; a refusal is a failure envelope (404 `CHANNEL_NOT_FOUND`, 409 `SPLICING_NOT_NEGOTIATED` / `FUNDING_PROVIDER_REQUIRED` / `SPLICE_REFUSED`, 503 `SPLICE_BUSY`, 400 `INVALID_PARAMS`) |
 | POST | `/channel/splice-out` | `{ channelId, amountSats, feeratePerkw, address? }` | Splice-out funds, optionally to an external address. Same refusal codes, plus 409 `INSUFFICIENT_BALANCE` |
@@ -3065,7 +3112,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/recovery/rotate-guardians` | `{ guardians: [3 entries], confirm: true }` | Move this wallet to a new guardian set (one member or all three) with the channels running (wire 5.9): register with the incoming set under the current lease at the next generation, backfill, switch, retire the outgoing set. The env keeps naming the old set until updated; the journal's set is in force and the status route reports `configuredSetStale` |
 | POST | `/recovery/resolve-guardian` | `{ uri }` | A beignet node's `<node id>@host:port` to a guardian entry `<guardianId>@bolt8://<node id>@host:port`, by asking its guardian over a bolt8 session. Adopts nothing |
 | POST | `/recovery/capsule-guardians` | `{ confirm: true }` | The guardian set the best retrieved capsule names, INCLUDING transport credentials, as config-file entries for `recoveryGuardians`. The status route redacts credentials; this admin handoff is how a seed restore whose guardians need authentication gets them back. Nothing is adopted or persisted |
-| POST | `/stop` | `{ drain?, drainTimeoutMs? }` | Stop daemon. `drain: true` waits for in-flight payments before shutting down. |
+| POST | `/stop` | `{ drain?, drainTimeoutMs? }` | Stop daemon. `drain: true` waits for in-flight payments before shutting down (up to `drainTimeoutMs`, 60 s by default), and answers `timedOut` (the wait ended at the timeout with work pending) and `held` (the channels of the private splice profile that still held it, with their holds: `drainHolds()`). |
 
 ### Server-Sent Events (SSE)
 

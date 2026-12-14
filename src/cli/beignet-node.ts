@@ -131,6 +131,18 @@ import {
 	spliceFeeSats
 } from '../lightning/channel/splice-weight';
 import {
+	ASSET_CONVERSION_BUMP_TEXTS,
+	ASSET_CONVERSION_CANCEL_TEXTS,
+	ASSET_CONVERSION_START_TEXTS
+} from '../lightning/channel/asset-conversion-transport';
+import { FINAL_CONVERSION_TEXTS } from '../lightning/storage/final-conversion-exits';
+import type {
+	IConversionBumpResult,
+	IConversionCancelResult,
+	IConversionStartResult,
+	IConversionStatus
+} from '../lightning/channel/asset-opening-provider';
+import {
 	COMPOSITE_SPLICE_RETENTION_MS,
 	CompositeSpliceRefusalCode
 } from '../lightning/node/composite-splice-engine';
@@ -523,6 +535,8 @@ export interface BeignetNodeOptions
 	assetSplice?: boolean;
 	/** Enroll a fresh regtest wallet for revocable asset payouts across splices. */
 	assetSpliceRecovery?: boolean;
+	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
+	assetConversion?: boolean;
 	/**
 	 * option_wumbo (large_channels, default false): advertise the bit and lift
 	 * the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it.
@@ -2348,6 +2362,127 @@ export function jitInvoiceError(err: unknown): unknown {
 }
 
 /**
+ * The operator's cancel rate cap, the owner's 6c decision: 1,000 sat/vB
+ * (#2151 Step 6c1). It caps the bump's rate too (#2151 Step 6d, section 9).
+ */
+const MAX_CONVERSION_CANCEL_SATS_PER_VBYTE = 1000;
+
+/** A conversion command's engine refusals: its exact texts, and those that take a suffix. */
+interface IConversionRefusals {
+	exact: readonly string[];
+	prefixed: readonly string[];
+}
+
+/** The cancel's refusals (#2151 Step 6c1, section 9). */
+const CANCEL_REFUSALS: IConversionRefusals = {
+	exact: [
+		ASSET_CONVERSION_CANCEL_TEXTS.notOffered,
+		ASSET_CONVERSION_CANCEL_TEXTS.noReleased,
+		ASSET_CONVERSION_CANCEL_TEXTS.reverted,
+		ASSET_CONVERSION_CANCEL_TEXTS.noInput,
+		ASSET_CONVERSION_CANCEL_TEXTS.lockOnDisk,
+		ASSET_CONVERSION_CANCEL_TEXTS.exitRequested,
+		ASSET_CONVERSION_CANCEL_TEXTS.closeStarted,
+		ASSET_CONVERSION_CANCEL_TEXTS.inBlock,
+		ASSET_CONVERSION_CANCEL_TEXTS.closedChannel,
+		ASSET_CONVERSION_CANCEL_TEXTS.conflicted,
+		ASSET_CONVERSION_CANCEL_TEXTS.noChain,
+		ASSET_CONVERSION_CANCEL_TEXTS.noFeerate
+	],
+	prefixed: [
+		ASSET_CONVERSION_CANCEL_TEXTS.unreadable,
+		ASSET_CONVERSION_CANCEL_TEXTS.hostFailed,
+		ASSET_CONVERSION_CANCEL_TEXTS.invalid
+	]
+};
+
+/** The bump's refusals (#2151 Step 6d, sections 9 and 12.1). */
+const BUMP_REFUSALS: IConversionRefusals = {
+	exact: [
+		ASSET_CONVERSION_BUMP_TEXTS.notOffered,
+		ASSET_CONVERSION_BUMP_TEXTS.noMember,
+		ASSET_CONVERSION_BUMP_TEXTS.noReleased,
+		ASSET_CONVERSION_BUMP_TEXTS.reverted,
+		ASSET_CONVERSION_BUMP_TEXTS.notPayer,
+		ASSET_CONVERSION_BUMP_TEXTS.noOutput,
+		ASSET_CONVERSION_BUMP_TEXTS.notSigned,
+		ASSET_CONVERSION_BUMP_TEXTS.lockOnDisk,
+		ASSET_CONVERSION_BUMP_TEXTS.exitRequested,
+		ASSET_CONVERSION_BUMP_TEXTS.closeStarted,
+		ASSET_CONVERSION_BUMP_TEXTS.inBlock,
+		ASSET_CONVERSION_BUMP_TEXTS.closedChannel,
+		ASSET_CONVERSION_BUMP_TEXTS.cancelled,
+		ASSET_CONVERSION_BUMP_TEXTS.conflicted,
+		ASSET_CONVERSION_BUMP_TEXTS.noFeerate,
+		ASSET_CONVERSION_BUMP_TEXTS.notAbove
+	],
+	prefixed: [
+		ASSET_CONVERSION_BUMP_TEXTS.unreadable,
+		ASSET_CONVERSION_BUMP_TEXTS.hostFailed,
+		ASSET_CONVERSION_BUMP_TEXTS.invalid
+	]
+};
+
+/**
+ * The start's refusals (#2151 E1, A2.2): every fixed text the transport
+ * names, and every text that begins "Asset conversion requires ", which in
+ * the engine is always a refusal.
+ */
+const START_REFUSALS: IConversionRefusals = {
+	exact: Object.values(ASSET_CONVERSION_START_TEXTS),
+	prefixed: ['Asset conversion requires ']
+};
+
+/** A start's agreement reference: 1 to 64 bytes in hex, either case (#2151 E1, A1.4). */
+const CONVERSION_REFERENCE = /^(?:[0-9a-fA-F]{2}){1,64}$/;
+
+/**
+ * Whether an engine error is one of a conversion command's refusals
+ * (#2151 Step 6c1, section 9, and Step 6d, section 9): one of its exact
+ * texts, or one of those that take a suffix. The reservation read's own
+ * unreadable text (walletHeld) is the unreadable refusal too (v1.2 item 4,
+ * and N2 for the bump).
+ */
+function isConversionRefusal(
+	message: string,
+	refusals: IConversionRefusals
+): boolean {
+	return (
+		message === FINAL_CONVERSION_TEXTS.walletHeld ||
+		refusals.exact.includes(message) ||
+		refusals.prefixed.some((p): boolean => message.startsWith(p))
+	);
+}
+
+/**
+ * The operator's rate for a conversion command, as the engine's option
+ * (#2151 Steps 6c1 and 6d): none without a rate, so only a missing rate
+ * falls back to the estimate; else ceil(satsPerVbyte * 250) sat/kw, so a
+ * small positive rate never rounds to 0 (v1.1 item 24). A rate that is not
+ * a positive finite number, or is above the cap, is INVALID_PARAMS.
+ */
+function conversionRateOption(satsPerVbyte?: number): {
+	feeratePerKw?: number;
+} {
+	if (satsPerVbyte === undefined) return {};
+	if (
+		typeof satsPerVbyte !== 'number' ||
+		!Number.isFinite(satsPerVbyte) ||
+		satsPerVbyte <= 0
+	)
+		throw new BeignetError(
+			BeignetErrorCode.INVALID_PARAMS,
+			'satsPerVbyte must be a positive number'
+		);
+	if (satsPerVbyte > MAX_CONVERSION_CANCEL_SATS_PER_VBYTE)
+		throw new BeignetError(
+			BeignetErrorCode.INVALID_PARAMS,
+			'satsPerVbyte must be at most ' + MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
+		);
+	return { feeratePerKw: Math.ceil(satsPerVbyte * 250) };
+}
+
+/**
  * A 32-byte channel id as hex. Buffer.from(x, 'hex') silently truncates at the
  * first non-hex character, so an unchecked id reaches the engine as a short
  * buffer and reads as a malformed-argument fault rather than a bad request.
@@ -3158,6 +3293,20 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				'Asset splicing requires a separately enrolled final wallet'
 			);
 		if (
+			opts.assetConversion !== undefined &&
+			(typeof opts.assetConversion !== 'boolean' ||
+				(opts.assetConversion &&
+					(opts.finalTaprootWallet !== true ||
+						opts.finalCommitmentUpdates ||
+						opts.dualFundedAssets ||
+						opts.assetSplice ||
+						opts.assetSpliceRecovery)))
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Asset conversion requires a separately enrolled final wallet'
+			);
+		if (
 			opts.finalTaprootWallet !== undefined &&
 			typeof opts.finalTaprootWallet !== 'boolean'
 		)
@@ -3190,7 +3339,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						opts.finalCommitmentUpdates,
 						opts.dualFundedAssets,
 						opts.assetSplice,
-						opts.assetSpliceRecovery
+						opts.assetSpliceRecovery,
+						opts.assetConversion
 				  )
 				: undefined;
 		const mnemonic = fresh?.mnemonic ?? (opts.mnemonic || generateMnemonic());
@@ -3287,6 +3437,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						dualFundedAssets: opts.dualFundedAssets,
 						assetSplice: opts.assetSplice,
 						assetSpliceRecovery: opts.assetSpliceRecovery,
+						assetConversion: opts.assetConversion,
 						network: networkName,
 						nodeId
 				  });
@@ -3698,8 +3849,17 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const finalSpliceOutpoints =
 			this._bootOpts?.finalCommitmentUpdates ||
 			this._bootOpts?.assetSplice ||
-			this._bootOpts?.assetSpliceRecovery
-				? () => this.sqlite()!.loadFinalSpliceWalletOutpoints()
+			this._bootOpts?.assetSpliceRecovery ||
+			this._bootOpts?.assetConversion
+				? (options?: { tolerant?: boolean }): Set<string> =>
+						this.sqlite()!.loadFinalSpliceWalletOutpoints(
+							options?.tolerant
+								? {
+										tolerant: true,
+										report: (text): void => this.log('warn', text)
+								  }
+								: undefined
+						)
 				: undefined;
 		const fees: ExtensionFixedOutputFees | undefined = supply?.fixedOutputFees;
 		if (supply === undefined || fees === undefined) {
@@ -7988,6 +8148,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private assetChannelFigureOf(
 		ch: ReturnType<LightningNode['listChannels']>[number]
 	): 'assetChannelSats' | 'assetChannelClosingSats' | undefined {
+		// `auxiliary` and `channelType` are the channel's current type (#2151),
+		// as finalOpeningInfo reports them.
 		if (!ch.auxiliary || ch.fundingTxid === undefined) return undefined;
 		if (!this.node.isFundingBroadcastOrConfirmed(ch.channelId)) {
 			return undefined;
@@ -8379,7 +8541,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	): Promise<T> {
 		return this._runOnchainSend(() =>
 			this.wallet.withSendLock(async (locked) => {
-				if (this._bootOpts?.assetSplice || this._bootOpts?.assetSpliceRecovery)
+				if (
+					this._bootOpts?.assetSplice ||
+					this._bootOpts?.assetSpliceRecovery ||
+					this._bootOpts?.assetConversion
+				)
 					await this.walletFundingProvider(
 						undefined
 					).renewFinalOpeningPledges();
@@ -8560,7 +8726,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private async _broadcastRawTx(hex: string): Promise<TxInfo> {
 		const bitcoin = await import('bitcoinjs-lib');
 		const tx = bitcoin.Transaction.fromHex(hex);
-		if (this._bootOpts?.assetSplice || this._bootOpts?.assetSpliceRecovery) {
+		if (
+			this._bootOpts?.assetSplice ||
+			this._bootOpts?.assetSpliceRecovery ||
+			this._bootOpts?.assetConversion
+		) {
+			// A generation 6 wallet also reserves the inputs of its plain splices.
 			const reserved = this.sqlite()!.loadFinalSpliceWalletOutpoints();
 			if (
 				tx.ins.some((input) =>
@@ -8573,7 +8744,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			)
 				throw new BeignetError(
 					'INVALID_PARAMS',
-					'Input is reserved by an asset splice'
+					this._bootOpts?.assetConversion
+						? 'Input is reserved by a final channel splice'
+						: 'Input is reserved by an asset splice'
 				);
 		}
 		const broadcastRes = await this.wallet.electrum.broadcastTransaction({
@@ -9266,7 +9439,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (
 			(this._bootOpts?.finalCommitmentUpdates ||
 				this._bootOpts?.assetSplice ||
-				this._bootOpts?.assetSpliceRecovery) &&
+				this._bootOpts?.assetSpliceRecovery ||
+				this._bootOpts?.assetConversion) &&
 			this.sqlite()!
 				.loadFinalSpliceWalletOutpoints()
 				.has(txid.toLowerCase() + ':' + index)
@@ -10729,6 +10903,115 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		return this.node.rebroadcastClose(requireChannelIdHex(channelId));
 	}
 
+	/**
+	 * Start converting a generation 6 channel to its other type under the
+	 * host's agreement `reference`, 1 to 64 bytes in hex (#2151 E1, A1.4).
+	 * It resolves once the terms are sent. The checks run in the cancel's
+	 * order: the id, the reference (INVALID_PARAMS), the channel
+	 * (CHANNEL_NOT_FOUND), then the engine, whose refusals throw
+	 * CONVERSION_START_REFUSED with its text. Any other engine error is
+	 * rethrown as it is.
+	 */
+	async startConversion(
+		channelId: ChannelIdHex,
+		reference: string
+	): Promise<IConversionStartResult> {
+		const id = requireChannelIdHex(channelId);
+		if (typeof reference !== 'string' || !CONVERSION_REFERENCE.test(reference))
+			throw new BeignetError(
+				BeignetErrorCode.INVALID_PARAMS,
+				'reference must be 1 to 64 bytes in hex'
+			);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.startConversion(id, {
+				reference: Buffer.from(reference, 'hex')
+			});
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, START_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_START_REFUSED,
+					message
+				);
+			throw err;
+		}
+	}
+
+	/**
+	 * Cancel the channel's released asset conversion (#2151 Step 6c1,
+	 * section 10): the host signs this side's own double-spend of its
+	 * reserved input, and both sides go back to the channel's old type once
+	 * it is 6 blocks deep. A repeat answers the recorded cancel, repeated,
+	 * and broadcasts it again; it never signs another. Without
+	 * `satsPerVbyte` the node's conversion feerate estimate is the target,
+	 * which the engine caps at 1,000 sat/vB; a `satsPerVbyte` above 1000 is
+	 * INVALID_PARAMS. The engine's refusals throw CONVERSION_CANCEL_REFUSED
+	 * with its text.
+	 */
+	async cancelConversion(
+		channelId: ChannelIdHex,
+		satsPerVbyte?: number
+	): Promise<IConversionCancelResult> {
+		const id = requireChannelIdHex(channelId);
+		const option = conversionRateOption(satsPerVbyte);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.cancelConversion(id, option);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, CANCEL_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_CANCEL_REFUSED,
+					message
+				);
+			throw err;
+		}
+	}
+
+	/**
+	 * Raise the fee of the channel's released asset conversion with a child
+	 * of this side's own candidate output (#2151 Step 6d, section 9): the
+	 * fee payer's host signs it, so the candidate and the child together
+	 * pay the target (CPFP). A repeat answers the recorded child, repeated,
+	 * and broadcasts it again; it never signs another. Without
+	 * `satsPerVbyte` the node's conversion feerate estimate is the target,
+	 * which the engine caps at 1,000 sat/vB; a `satsPerVbyte` above 1000 is
+	 * INVALID_PARAMS. The engine's refusals throw CONVERSION_BUMP_REFUSED
+	 * with its text.
+	 */
+	async bumpConversion(
+		channelId: ChannelIdHex,
+		satsPerVbyte?: number
+	): Promise<IConversionBumpResult> {
+		const id = requireChannelIdHex(channelId);
+		const option = conversionRateOption(satsPerVbyte);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.bumpConversion(id, option);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, BUMP_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_BUMP_REFUSED,
+					message
+				);
+			throw err;
+		}
+	}
+
 	listChannels(): ChannelInfo[] {
 		return this.node.listChannels().map((ch) => this.toChannelInfo(ch));
 	}
@@ -10932,6 +11215,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		reestablishSecretMissing?: boolean;
 		restoreRevokedRisk?: boolean;
 		auxiliary?: true;
+		conversion?: IConversionStatus;
 		fundingUnaccounted?: boolean;
 		payThroughSplice?: boolean;
 		revertedSplices?: Array<{
@@ -11045,6 +11329,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.restoreRevokedRisk) info.restoreRevokedRisk = ch.restoreRevokedRisk;
 		// An asset channel says so, and no other row has the key.
 		if (ch.auxiliary) info.auxiliary = true;
+		// #2151 E1b (B1): the engine's status, every field a JSON primitive.
+		if (ch.conversion) info.conversion = { ...ch.conversion };
 		if (ch.fundingUnaccounted) info.fundingUnaccounted = ch.fundingUnaccounted;
 		if (ch.payThroughSplice !== undefined)
 			info.payThroughSplice = ch.payThroughSplice;
@@ -13215,8 +13501,41 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// forwards keeps none of them. Drain mode refuses new ones
 		// (admitAssetForward), so those in flight end.
 		if (this._gatesAssetPayments && this.assetForwardsInFlight()) return true;
+		// #2187 Step 6d (1.3 with v1.1 MUST-2): so does any channel of the
+		// private splice profile that an earlier build could not finish; a
+		// read that throws holds. Only the drain moves anything (`move`).
+		if (this._gatesAssetPayments) {
+			try {
+				if (this.node.assetPaymentsDrain(!!this._draining).length > 0)
+					return true;
+			} catch {
+				return true;
+			}
+		}
 		const payments = this.node.listPayments();
 		return payments.some((p) => p.status === 'PENDING');
+	}
+
+	/**
+	 * The channels of the private splice profile that still hold a drained
+	 * stop, each with its holds (#2187 Step 6d, 1.3 with v1.1 MUST-2): the
+	 * engine's `assetPaymentsDrain`, read without moving anything, with hex
+	 * ids. `[]` on a node without asset channels or without a node (a
+	 * pending restore); a read that throws answers the zero id with
+	 * `unreadable`.
+	 */
+	drainHolds(): { channelId: string; holds: string[] }[] {
+		if (!this._gatesAssetPayments || this._restorePending) return [];
+		try {
+			return this.node
+				.assetPaymentsDrain(false)
+				.map((e): { channelId: string; holds: string[] } => ({
+					channelId: e.channelId.toString('hex'),
+					holds: [...e.holds]
+				}));
+		} catch {
+			return [{ channelId: '00'.repeat(32), holds: ['unreadable'] }];
+		}
 	}
 
 	/**
@@ -15360,8 +15679,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// midnight reset, which errs on the safe side.
 		let externalSpendSats: number | undefined;
 		if (destinationScript !== undefined) {
+			// Only a plain final channel has an update status, also in generation 6.
 			const taprootSharedInput =
-				this._bootOpts?.finalCommitmentUpdates === true &&
+				(this._bootOpts?.finalCommitmentUpdates === true ||
+					this._bootOpts?.assetConversion === true) &&
 				!!this.node
 					.getChannelManager()
 					.finalUpdateStatus(idBuf.toString('hex'));

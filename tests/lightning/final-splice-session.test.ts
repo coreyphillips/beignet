@@ -255,6 +255,7 @@ describe('final splice negotiation and recovery', function () {
 									finalOpening: { storage: stores[i], root: peers[i].root }
 								},
 								assetCollateral: new Map(),
+								assetPaymentsAwaitingFunding: new Set(),
 								finalObservedFunding: new Map(),
 								finalDepthByChannel: new Map([[id, depths[i]]]),
 								finalObservedClose: new Map(),
