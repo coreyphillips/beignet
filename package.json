@@ -1,6 +1,6 @@
 {
   "name": "beignet",
-  "version": "0.46.3",
+  "version": "0.47.0",
   "description": "A self-custodial, JS Bitcoin wallet + Lightning Network management library.",
   "main": "dist/index.js",
   "bin": {
