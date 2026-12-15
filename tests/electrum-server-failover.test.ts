@@ -3148,6 +3148,36 @@ describe('Electrum reconnect after changes the socket missed (issue #808)', () =
 		expect(otherHeights).to.deep.equal([99]);
 	});
 
+	it('does not give a joining wallet a delayed tip the current server has not reported (issue #2231)', async () => {
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		const heights = listen(electrum);
+
+		const gate = createGate();
+		walletHeader.writeGate = gate;
+		socketIsDead = true;
+		nextHeaderHeight = 101;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		// A later reconnect reaches a server one block behind.
+		socketIsDead = true;
+		nextHeaderHeight = 100;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		expect(heights).to.deep.equal([]);
+		walletHeader.writeGate = null;
+		gate.release();
+		await flush();
+		expect(walletHeader.stored.height).to.equal(101);
+		expect(heights).to.deep.equal([101]);
+
+		const otherHeader = createWalletHeader();
+		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
+		await other.connectToElectrum({ servers: serverA });
+		await flush();
+		expect(otherHeader.stored.height).to.equal(100);
+	});
+
 	it('does not deliver a reported tip again once a notification replaced it', async () => {
 		await electrum.connectToElectrum({ servers: serverA });
 		await flush();

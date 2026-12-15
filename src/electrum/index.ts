@@ -2633,16 +2633,22 @@ export class Electrum {
 	 * shared per-network header router rather than to the client directly, so
 	 * every subscribed instance is reached by the one handler the client keeps.
 	 */
-	private readonly _onNewBlock = async (data: INewBlock[]): Promise<void> => {
+	private readonly _onNewBlock = async (
+		data: INewBlock[],
+		/** Not a notification: see replayHeader. */
+		replayed = false
+	): Promise<void> => {
 		const hex = data[0].hex;
 		const hash = this.getBlockHashFromHex({ blockHex: hex });
 		const header: IHeader = { ...data[0], hash };
 		// Recorded for the instances this notification does not reach: one that
 		// subscribes later is answered "Already Subscribed." and carries no
 		// header of its own to reconcile against.
-		const router = getHeaderRouter(this.electrumNetwork);
-		router.last = header;
-		router.seq++;
+		if (!replayed) {
+			const router = getHeaderRouter(this.electrumNetwork);
+			router.last = header;
+			router.seq++;
+		}
 		this.noteRollback(header, data);
 		// A failed reconciliation is owed inside applyHeader and retried by the
 		// next header, so there is nothing for a notification to report.
@@ -2730,13 +2736,13 @@ export class Electrum {
 	/**
 	 * Notes the rollback in a subscribe answer that a notification overtook.
 	 * `before` is the tip this wallet held when the subscribe went out. A
-	 * notification at or below it was read as a replaced tip by itself. One
-	 * above it reads as growth, so it has to follow the rollback, and is handed
-	 * on again when it already went out alone.
+	 * listener may still be below it, so a notification above the answer can
+	 * read as growth. That one has to follow the rollback, and is handed on
+	 * again when it already went out alone.
 	 */
 	private noteOvertakenRollback(header: IHeader, before: IHeader): void {
 		const { height, hex } = this.getBlockHeader();
-		if (height <= before.height || this.isStoredTipParent(header, before)) {
+		if (height <= header.height || this.isStoredTipParent(header, before)) {
 			return;
 		}
 		this.noteRollback(
@@ -2749,10 +2755,14 @@ export class Electrum {
 		}
 	}
 
-	/** Runs a header no notification will come for as if one had. */
+	/**
+	 * Runs a header no notification will come for as if one had. The router
+	 * has recorded it already, and may have heard a newer one since: a replay
+	 * waits for this wallet's header write.
+	 */
 	private replayHeader(data: INewBlock[]): void {
 		// Nothing awaits it, and a failure is owed as a notification's is.
-		this._onNewBlock(data).catch(() => undefined);
+		this._onNewBlock(data, true).catch(() => undefined);
 	}
 
 	/** Whether `header` is the block the stored tip was built on. */

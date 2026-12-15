@@ -812,6 +812,40 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		});
 	}
 
+	it('a rollback in a reconnect answer reaches a watcher one block behind the wallet, when the next block came in the same socket read', async function () {
+		const f = await setup();
+		// A parent to fork from, whatever ran before.
+		await fire(makeHead(walletTip(), 'reconnect-trailing-base'));
+		const base = walletTip();
+		const finalTxid = await addFinalFunding(
+			f,
+			'reconnect-trailing-final',
+			base.height - 4
+		);
+		clear(f);
+		// The wallet holds this block, but its write is still running, so the
+		// watcher has not been handed it.
+		const late = makeHead(base, 'reconnect-trailing-late');
+		writes.set(late.hash, { ms: 60 });
+		void fire(late);
+		const replacement = makeHead(parentOf(base), 'reconnect-trailing');
+		const next = makeHead(replacement, 'reconnect-trailing-next');
+		expect(next.height).to.equal(late.height);
+		sameRead = { head: next, answerMs: 0 };
+		await reconnect(replacement);
+		await sleep(100);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(next.hash);
+		expect(f.blocks).to.deep.equal([base.height, next.height]);
+		expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+		expect(f.fundingEvents[0]).to.deep.equal({
+			kind: 'lost',
+			txid: finalTxid,
+			tip: base.height
+		});
+		expect(f.watcher.getCurrentBlockHeight()).to.equal(next.height);
+		expect(managerTip(f)).to.equal(next.height);
+	});
+
 	it('a reconnect answer that repeats the tip, or is its parent, adds nothing to the next block from the same socket read', async function () {
 		const f = await setup();
 		for (const answerOf of [(h: IHead): IHead => h, parentOf]) {
