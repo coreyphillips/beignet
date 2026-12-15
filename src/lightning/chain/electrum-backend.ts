@@ -37,6 +37,19 @@ function headerHash(hex: unknown): string | undefined {
 	}
 }
 
+/** Whether the header `hex` names `hash` as its parent. */
+function buildsOn(hex: unknown, hash: string): boolean {
+	if (typeof hex !== 'string' || !hex) return false;
+	try {
+		const { prevHash } = bitcoin.Block.fromHex(hex);
+		return (
+			!!prevHash && Buffer.from(prevHash).reverse().toString('hex') === hash
+		);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Wraps beignet's Electrum class to implement IChainBackend.
  *
@@ -56,6 +69,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	 */
 	private lastForwarded: {
 		onNewBlock: (height: number) => void;
+		height: number;
 		hash: string;
 	} | null = null;
 	/**
@@ -83,8 +97,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	private _headerDelegates = new WeakMap<
 		Electrum,
 		{
-			delegate: (data: unknown) => void;
-			previous: ((data: unknown) => void) | undefined;
+			delegate: (data: unknown, rollback?: boolean) => void;
+			previous: ((data: unknown, rollback?: boolean) => void) | undefined;
 		}
 	>();
 	private _reconnectTimer: ReturnType<typeof setInterval> | null = null;
@@ -229,8 +243,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		const installed = this._headerDelegates.get(electrum);
 		if (!installed || electrum.onReceive !== installed.delegate) {
 			const previousOnReceive = electrum.onReceive;
-			const delegate = (data: unknown): void => {
-				previousOnReceive?.(data);
+			const delegate = (data: unknown, rollback?: boolean): void => {
+				previousOnReceive?.(data, rollback);
 				// Electrum header subscription data arrives as an array with { height, hex }
 				if (
 					Array.isArray(data) &&
@@ -238,11 +252,10 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 					typeof data[0]?.height === 'number'
 				) {
 					if (this.headerCallback) {
-						this.forwardHeader(
-							this.headerCallback,
-							data[0].height,
-							headerHash(data[0].hex)
-						);
+						const { height, hex } = data[0];
+						if (rollback)
+							this.forwardRollback(this.headerCallback, height, hex);
+						this.forwardHeader(this.headerCallback, height, headerHash(hex));
 					}
 				}
 			};
@@ -380,8 +393,26 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	): void {
 		const last = this.lastForwarded;
 		if (last?.onNewBlock === onNewBlock && last.hash === hash) return;
-		this.lastForwarded = hash === undefined ? null : { onNewBlock, hash };
+		this.lastForwarded =
+			hash === undefined ? null : { onNewBlock, height, hash };
 		onNewBlock(height);
+	}
+
+	/**
+	 * A callback that trails the wallet would read a rollback above its own
+	 * tip as growth. It is handed its own height again first, which it reads
+	 * as a replaced tip. Skipped when the rollback is built on that tip, which
+	 * is then still in the chain. Across a wider gap that cannot be told, and
+	 * a tip wrongly read as replaced only has its confirmations read again.
+	 */
+	private forwardRollback(
+		onNewBlock: (height: number) => void,
+		height: number,
+		hex: unknown
+	): void {
+		const last = this.lastForwarded;
+		if (last?.onNewBlock !== onNewBlock || last.height >= height) return;
+		if (!buildsOn(hex, last.hash)) onNewBlock(last.height);
 	}
 
 	/**

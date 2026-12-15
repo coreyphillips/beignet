@@ -853,6 +853,62 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		expect(managerTip(f)).to.equal(next.height);
 	});
 
+	for (const behind of [1, 2]) {
+		it(`a rollback in a reconnect answer, above a watcher ${behind} behind the wallet, reads as a replaced tip when the watcher's block is gone too`, async function () {
+			const f = await setup();
+			const label = `reconnect-above-${behind}`;
+			// A parent to fork from, whatever ran before.
+			await fire(makeHead(walletTip(), `${label}-base`));
+			const base = walletTip();
+			const finalTxid = await addFinalFunding(
+				f,
+				`${label}-final`,
+				base.height - 4
+			);
+			clear(f);
+			// The wallet holds these blocks, but their writes are still running,
+			// so the watcher stays at `base`. The fork replaces that one as well.
+			let late = base;
+			let replacement = makeHead(parentOf(base), `${label}-fork`);
+			for (let i = 1; i <= behind; i++) {
+				late = makeHead(late, `${label}-late-${i}`);
+				writes.set(late.hash, { ms: 60 });
+				void fire(late);
+				replacement = makeHead(replacement, `${label}-fork-${i}`);
+			}
+			expect(wallet.electrum.getBlockHeader().hash).to.equal(late.hash);
+			expect(replacement.height).to.equal(late.height);
+			await reconnect(replacement);
+			await sleep(100);
+			expect(wallet.electrum.getBlockHeader().hash).to.equal(replacement.hash);
+			expect(f.blocks).to.deep.equal([base.height, replacement.height]);
+			expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+			expect(f.fundingEvents[0]).to.deep.equal({
+				kind: 'lost',
+				txid: finalTxid,
+				tip: base.height
+			});
+			expect(f.watcher.getCurrentBlockHeight()).to.equal(replacement.height);
+			expect(managerTip(f)).to.equal(replacement.height);
+		});
+	}
+
+	it('a rollback in a reconnect answer that is built on the block a trailing watcher holds is growth to it', async function () {
+		const f = await setup();
+		const base = walletTip();
+		await addFinalFunding(f, 'reconnect-kept-final', base.height - 4);
+		clear(f);
+		const late = makeHead(base, 'reconnect-kept-late');
+		writes.set(late.hash, { ms: 60 });
+		void fire(late);
+		const replacement = makeHead(base, 'reconnect-kept');
+		await reconnect(replacement);
+		await sleep(100);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(replacement.hash);
+		expect(f.blocks).to.deep.equal([replacement.height]);
+		expect(f.forgotten.count).to.equal(0);
+	});
+
 	for (const work of ['reconciliation', 'refresh'] as const) {
 		for (const overtaken of [false, true]) {
 			it(`a rollback in a reconnect answer${

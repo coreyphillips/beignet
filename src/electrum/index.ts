@@ -662,7 +662,9 @@ export class Electrum {
 	public network: Network;
 	public electrumNetwork: EElectrumNetworks;
 	public connectedToElectrum: boolean;
-	public onReceive?: (data: unknown) => void;
+	/** `rollback` marks a header that replaced the wallet's tip. A listener
+	 *  still below that tip cannot tell from the height. */
+	public onReceive?: (data: unknown, rollback?: boolean) => void;
 	public batchLimit: number;
 	public batchDelay: number;
 
@@ -684,7 +686,7 @@ export class Electrum {
 		servers?: TServer | TServer[];
 		batchLimit?: number;
 		batchDelay?: number;
-		onReceive?: (data: unknown) => void;
+		onReceive?: (data: unknown, rollback?: boolean) => void;
 		/** False leaves the poll to an explicit startConnectionPolling(). */
 		pollConnection?: boolean;
 	}) {
@@ -2589,6 +2591,8 @@ export class Electrum {
 		// not keep the header, or the rollback in it, from the others.
 		await Promise.all(
 			[...router.handlers.keys()].map(async (instance) => {
+				// One ahead of it may have withdrawn it from its storage callback.
+				if (!router.handlers.has(instance)) return;
 				// Not for the first header of the process, which no listener has an
 				// older tip to compare with, nor for one applyHeader ignores.
 				if (
@@ -2724,8 +2728,9 @@ export class Electrum {
 		this._handedOn = hash;
 		try {
 			// By content: the noted payload is not the one built here.
-			if (rollback && rollback[0].hex !== hex) this.onReceive?.(rollback);
-			this.onReceive?.([{ height, hex }]);
+			const isRollback = rollback?.[0].hex === hex;
+			if (rollback && !isRollback) this.onReceive?.(rollback, true);
+			this.onReceive?.([{ height, hex }], isRollback);
 		} catch {
 			// A listener's throw must not cost the wallet work still to come.
 		}

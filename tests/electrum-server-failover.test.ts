@@ -3148,6 +3148,31 @@ describe('Electrum reconnect after changes the socket missed (issue #808)', () =
 		expect(otherHeights).to.deep.equal([99]);
 	});
 
+	it('does not write a reported header to a wallet that withdrew during another wallet write (issue #2231)', async () => {
+		const otherHeader = createWalletHeader();
+		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await other.connectToElectrum({ servers: serverA });
+		await flush();
+
+		let withdrawn: Promise<unknown> | undefined;
+		const { wallet } = electrum as unknown as { wallet: Wallet };
+		const write = wallet.updateHeader;
+		wallet.updateHeader = (header): Promise<void> => {
+			withdrawn ??= other.disconnect();
+			return write(header);
+		};
+		socketIsDead = true;
+		nextHeaderHeight = 96;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await withdrawn;
+
+		expect(walletHeader.stored.height).to.equal(96);
+		expect(otherHeader.stored.height).to.equal(100);
+	});
+
 	it('does not give a joining wallet a delayed tip the current server has not reported (issue #2231)', async () => {
 		await electrum.connectToElectrum({ servers: serverA });
 		await flush();

@@ -75,7 +75,7 @@ member EWalletErrorCode.FEE_EXCEEDS_HALF_OUTPUTS = "FEE_EXCEEDS_HALF_OUTPUTS"
 member EWalletErrorCode.REPLACEMENT_FEE_TOO_LOW = "REPLACEMENT_FEE_TOO_LOW"
 member EWalletErrorCode.UNSPECIFIED = "UNSPECIFIED"
 class Electrum
-constructor Electrum({ wallet, network, net, tls, servers, batchLimit, batchDelay, onReceive, pollConnection }: { wallet: Wallet; network: Network; net: Net; tls: Tls; servers?: TServer | TServer[]; batchLimit?: number; batchDelay?: number; onReceive?: (data: unknown) => void; pollConnection?: boolean; })
+constructor Electrum({ wallet, network, net, tls, servers, batchLimit, batchDelay, onReceive, pollConnection }: { wallet: Wallet; network: Network; net: Net; tls: Tls; servers?: TServer | TServer[]; batchLimit?: number; batchDelay?: number; onReceive?: (data: unknown, rollback?: boolean) => void; pollConnection?: boolean; })
 method Electrum.abandon(): Promise<void>
 method Electrum.answeredRecently(): boolean
 property Electrum.batchDelay: number
@@ -104,7 +104,7 @@ method Electrum.isConnected(): Promise<boolean>
 get Electrum.isDisconnected(): boolean
 method Electrum.listUnspentAddressScriptHashes({ addresses, rejectFailedEntries }: { addresses: TUnspentAddressScriptHashData; rejectFailedEntries?: boolean; }): Promise<Result<IGetUtxosResponse>>
 property Electrum.network: Network
-property Electrum.onReceive?: (data: unknown) => void
+property Electrum.onReceive?: (data: unknown, rollback?: boolean) => void
 method Electrum.pingHeaderSubscription(): Promise<Result<IHeader>>
 method Electrum.removeScriptHashCallback({ scriptHash, onReceive }: { scriptHash: string; onReceive: (data: TSubscribedReceive) => void; }): boolean
 get Electrum.rotationCount(): number
