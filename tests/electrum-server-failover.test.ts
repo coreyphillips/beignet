@@ -3178,6 +3178,27 @@ describe('Electrum reconnect after changes the socket missed (issue #808)', () =
 		expect(otherHeader.stored.height).to.equal(100);
 	});
 
+	it('delivers a reported tip when the notification that came meanwhile does not parse (issue #2231)', async () => {
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		const heights = listen(electrum);
+
+		// The reported tip is still being written when the bad header arrives.
+		const gate = createGate();
+		walletHeader.writeGate = gate;
+		socketIsDead = true;
+		nextHeaderHeight = 101;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await fireHeader(102, 'zz');
+		walletHeader.writeGate = null;
+		gate.release();
+		await flush();
+
+		expect(walletHeader.stored.height).to.equal(101);
+		expect(heights).to.deep.equal([101]);
+	});
+
 	it('does not deliver a reported tip again once a notification replaced it', async () => {
 		await electrum.connectToElectrum({ servers: serverA });
 		await flush();

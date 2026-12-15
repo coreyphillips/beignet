@@ -147,6 +147,9 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 	 *  header hash. */
 	const writes = new Map<string, { ms: number; fail?: boolean }>();
 	let failChecks = 0;
+	/** Holds the wallet's work on a rollback open, its reconciliation or its
+	 *  refresh, until the promise settles. */
+	const held: { reconciliation?: Promise<void>; refresh?: Promise<void> } = {};
 	const histories = new Map<string, Array<{ txid: string; height: number }>>();
 	const unspent = new Map<
 		string,
@@ -233,7 +236,8 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 			.returns({ ['ab'.repeat(32)]: {} } as never);
 		sinon
 			.stub(wallet, 'checkUnconfirmedTransactions')
-			.callsFake(async (): Promise<never> => {
+			.callsFake(async (reorgDetected = false): Promise<never> => {
+				if (reorgDetected) await held.reconciliation;
 				if (failChecks > 0) {
 					failChecks--;
 					throw new Error('transaction check failed');
@@ -245,7 +249,10 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 				wallet as unknown as { _refresh: () => Promise<unknown> },
 				'_refresh'
 			)
-			.callsFake(async (): Promise<unknown> => ok(true));
+			.callsFake(async (): Promise<unknown> => {
+				await held.refresh;
+				return ok(true);
+			});
 		const realUpdate = wallet.updateHeader.bind(wallet);
 		sinon
 			.stub(wallet, 'updateHeader')
@@ -845,6 +852,53 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		expect(f.watcher.getCurrentBlockHeight()).to.equal(next.height);
 		expect(managerTip(f)).to.equal(next.height);
 	});
+
+	for (const work of ['reconciliation', 'refresh'] as const) {
+		for (const overtaken of [false, true]) {
+			it(`a rollback in a reconnect answer${
+				overtaken ? ', overtaken in the same socket read,' : ''
+			} reaches the watcher while the wallet's ${work} is still running`, async function () {
+				const f = await setup();
+				const label = `reconnect-held-${work}-${overtaken}`;
+				// A parent to fork from, whatever ran before.
+				await fire(makeHead(walletTip(), `${label}-base`));
+				const base = walletTip();
+				const finalTxid = await addFinalFunding(
+					f,
+					`${label}-final`,
+					base.height - 4
+				);
+				clear(f);
+				let release = (): void => {};
+				held[work] = new Promise((resolve): void => {
+					release = resolve;
+				});
+				const replacement = makeHead(parentOf(base), label);
+				// Not built on the tip, so this block owes the same wallet work.
+				const next = makeHead(replacement, `${label}-next`);
+				if (overtaken) sameRead = { head: next, answerMs: 0 };
+				const heights = [base.height, ...(overtaken ? [next.height] : [])];
+				const restored = reconnect(replacement);
+				try {
+					await sleep(100);
+					expect(f.blocks, `before the ${work} ends`).to.deep.equal(heights);
+					expect(managerTip(f)).to.equal(heights[heights.length - 1]);
+					expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+					expect(f.fundingEvents[0]).to.deep.equal({
+						kind: 'lost',
+						txid: finalTxid,
+						tip: base.height
+					});
+				} finally {
+					delete held[work];
+					release();
+				}
+				await restored;
+				await sleep(100);
+				expect(f.blocks, 'and only once').to.deep.equal(heights);
+			});
+		}
+	}
 
 	it('a reconnect answer that repeats the tip, or is its parent, adds nothing to the next block from the same socket read', async function () {
 		const f = await setup();
