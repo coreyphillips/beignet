@@ -161,6 +161,48 @@ describe('Fix 1.1: Wire startReconnectMonitor in LightningNode', () => {
 		expect(reconnectMonitorStopped).to.equal(true);
 	});
 
+	it('a final opening restore that throws is reported and the startup goes on (#2222)', async () => {
+		let reconnectMonitorStarted = false;
+		const backend: IChainBackend & {
+			startReconnectMonitor: () => void;
+			stopReconnectMonitor: () => void;
+		} = {
+			subscribeToHeaders: async () => {},
+			subscribeToScriptHash: async () => {},
+			getScriptHashHistory: async () => [],
+			getTransaction: async () => Buffer.alloc(0),
+			getTransactionMerkleProof: async () => ({ blockHeight: 0, txIndex: 0 }),
+			broadcastTransaction: async () => '',
+			startReconnectMonitor: () => {
+				reconnectMonitorStarted = true;
+			},
+			stopReconnectMonitor: () => {}
+		};
+
+		const node = createTestNode({ chainBackend: backend });
+		const errors: string[] = [];
+		node.on('node:error', (e) => errors.push(e.code + ': ' + e.message));
+		node.getChannelManager().restoreFinalOpeningBroadcasts = (): void => {
+			throw new Error('disk I/O error');
+		};
+		await node.startChainWatcher();
+		expect(reconnectMonitorStarted).to.equal(true);
+		expect(errors).to.include(
+			'CHAIN_RESTORE_WATCH_FAILED: Failed to restore final opening watches: disk I/O error'
+		);
+		node.destroy();
+
+		// A listener that destroys the node on that report ends the startup.
+		reconnectMonitorStarted = false;
+		const ended = createTestNode({ chainBackend: backend });
+		ended.on('node:error', () => ended.destroy());
+		ended.getChannelManager().restoreFinalOpeningBroadcasts = (): void => {
+			throw new Error('disk I/O error');
+		};
+		await ended.startChainWatcher();
+		expect(reconnectMonitorStarted).to.equal(false);
+	});
+
 	it('reconnect monitor triggers resubscribeAll after ping failure', async () => {
 		let resubscribeCount = 0;
 		const { electrum } = createMockElectrum();

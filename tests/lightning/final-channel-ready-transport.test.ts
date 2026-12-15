@@ -69,6 +69,7 @@ function setup(): IReadyFixture {
 	const store: Partial<SqliteStorage> = {
 		loadFinalDaemonOpening: (key) => (key === id ? opening() : null),
 		loadFinalDaemonOpenings: () => [opening()],
+		loadFinalOpenings: () => [candidate],
 		loadFinalOpeningSession: (key) => (key === id ? session : null),
 		loadFinalOpening: (key) => (key === id ? candidate : null),
 		loadFinalSpliceAttempts: () => [],

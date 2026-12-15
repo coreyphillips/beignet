@@ -334,16 +334,12 @@ describe('Routed asset payments: the never-offered close between managers (#2187
 			declare(p);
 			const m = p.managers[p.opener];
 			const store = p.stores[p.opener];
-			const real = store.loadFinalDaemonOpenings();
+			const real = store.loadFinalOpenings();
 			const broken = 'ee'.repeat(32);
 			const stubs = [
-				sinon.stub(store, 'loadFinalDaemonOpenings').returns([
-					{
-						...real[0],
-						candidate: { ...real[0].candidate, channelId: broken }
-					},
-					...real
-				]),
+				sinon
+					.stub(store, 'loadFinalOpenings')
+					.returns([{ ...real[0], channelId: broken }, ...real]),
 				sinon
 					.stub(
 						m as unknown as Record<string, (id: string) => boolean>,
