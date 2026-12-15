@@ -333,12 +333,19 @@ function owesHoldCancel(record: ISwapRecord): boolean {
 	);
 }
 
+interface IClaimWatch {
+	off?: () => void;
+	reading: boolean;
+	changed: boolean;
+}
+
 export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 	readonly config: IReverseSwapProviderConfig;
 	private readonly unsubscribe: Array<() => void> = [];
 	private readonly requestBudget: PeerRateLimiter;
 	private queue: Promise<void> = Promise.resolve();
 	private stopped = false;
+	private readonly claimWatches = new Map<string, IClaimWatch>();
 
 	constructor(
 		private readonly deps: IReverseSwapProviderDeps,
@@ -419,6 +426,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 
 	stop(): void {
 		this.stopped = true;
+		for (const id of this.claimWatches.keys()) this.retireClaimWatch(id);
 		for (const off of this.unsubscribe) off();
 		this.unsubscribe.length = 0;
 		this.requestBudget.clear();
@@ -1116,6 +1124,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 					}
 				}
 			}
+			this.retireClaimWatch(record.id);
 		}
 	}
 
@@ -1227,7 +1236,107 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 				trigger,
 				error: err instanceof Error ? err.message : String(err)
 			});
+		} finally {
+			this.syncClaimWatch(swapIdHex);
 		}
+	}
+
+	private retireClaimWatch(id: string): void {
+		const watch = this.claimWatches.get(id);
+		this.claimWatches.delete(id);
+		try {
+			watch?.off?.();
+		} catch {
+			this.deps.log('swap_watch_cleanup_failed', { swapId: id });
+		}
+	}
+
+	/** Subscribe outside the work queue. Block processing remains authoritative
+	 * and retries a failed registration, including after a restart. */
+	private syncClaimWatch(id: string): void {
+		const current = this.deps.ledger.get(id);
+		if (this.stopped || !current || !CLAIMABLE_STATES.includes(current.state)) {
+			this.retireClaimWatch(id);
+			return;
+		}
+		if (this.claimWatches.has(id)) return;
+		const watch: IClaimWatch = { reading: false, changed: false };
+		this.claimWatches.set(id, watch);
+		const active = (): boolean =>
+			!this.stopped && this.claimWatches.get(id) === watch;
+		const changed = (): void => {
+			if (!active()) return;
+			// Coalesce changes received while this swap's history is in flight.
+			if (watch.reading) {
+				watch.changed = true;
+				return;
+			}
+			watch.reading = true;
+			watch.changed = false;
+			void this.readClaimHint(current, active)
+				.catch(() => {
+					if (active()) this.deps.log('swap_watch_read_failed', { swapId: id });
+				})
+				.finally(() => {
+					watch.reading = false;
+					if (watch.changed) changed();
+				});
+		};
+		// Subscribe first, then scan once to close the registration race.
+		void Promise.resolve()
+			.then(async () => {
+				if (!active()) return;
+				const registration = this.deps.resolver.watchOutput(
+					Buffer.from(current.outputScriptHex, 'hex'),
+					changed
+				);
+				if (!registration) {
+					this.claimWatches.delete(id);
+					return;
+				}
+				const off = await registration;
+				if (!active()) return off();
+				watch.off = off;
+				changed();
+			})
+			.catch(() => {
+				if (!active()) return;
+				this.claimWatches.delete(id);
+				this.deps.log('swap_watch_failed', { swapId: id });
+			});
+	}
+
+	/** A slow notification read must never delay the block and expiry queue.
+	 * Only a verified claim can enter it, and only for the same live outpoint. */
+	private async readClaimHint(
+		record: ISwapRecord,
+		active: () => boolean
+	): Promise<void> {
+		if (!record.fundingTxid || record.fundingVout === undefined) return;
+		const observation = await this.deps.resolver.observe({
+			htlc: htlcOf(record),
+			funding: { txid: record.fundingTxid, vout: record.fundingVout }
+		});
+		const claim = observation.spends.find(
+			(s) => s.kind === 'claim' && s.preimage
+		);
+		if (!claim || !active()) return;
+		await this.enqueue(async () => {
+			if (!active()) return;
+			const live = this.deps.ledger.get(record.id);
+			if (
+				!live ||
+				!CLAIMABLE_STATES.includes(live.state) ||
+				live.fundingTxid !== record.fundingTxid ||
+				live.fundingVout !== record.fundingVout
+			)
+				return;
+			try {
+				await this.onClaim(live, claim, observation);
+			} finally {
+				this.syncClaimWatch(record.id);
+			}
+		});
 	}
 
 	private async processCreated(record: ISwapRecord): Promise<void> {

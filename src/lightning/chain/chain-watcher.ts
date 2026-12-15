@@ -60,6 +60,11 @@ export class ChainBackendUnavailableError extends Error {
 export interface IChainBackend {
 	/** Subscribe to new block headers. Callback receives block height. */
 	subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>;
+	/** Changes, including the mempool. The returned disposer removes just this watch. */
+	watchScriptHash?(
+		scriptHash: string,
+		onChange: () => void
+	): Promise<() => void>;
 	/** Subscribe to activity on a script hash. Callback fires when status changes. */
 	subscribeToScriptHash(
 		scriptHash: string,

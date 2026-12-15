@@ -10,6 +10,7 @@
 import { expect } from 'chai';
 import crypto from 'crypto';
 import * as bitcoin from 'bitcoinjs-lib';
+import { computeScriptHash } from '../../src/lightning/chain/chain-watcher';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import {
@@ -225,6 +226,28 @@ async function tick(s: IScene, height: number): Promise<void> {
 	await s.bob.getSwapProvider()!.onBlock(height);
 }
 
+/** Hold a payment, then confirm only the funding transaction. */
+async function watchScene(
+	seed: number,
+	watchScriptHash: (
+		scriptHash: string,
+		onChange: () => void
+	) => Promise<() => void>
+): Promise<IScene & { swap: IClientSwap }> {
+	const s = scene(seed);
+	Object.assign(s.chain, { watchScriptHash });
+	await s.bob.startSwapProvider();
+	const swap = clientSwap();
+	const ack = await createSwap(s, swap);
+	expect(ack.accepted, ack.reasonText).to.equal(true);
+	s.alice.sendPayment(ack.terms!.bolt11);
+	await settle();
+	s.chain.confirm(s.bob.listSwaps()[0].fundingTxid!, 1001);
+	await tick(s, 1001);
+	expect(s.bob.listSwaps()[0].state).to.equal('FUNDED');
+	return { ...s, swap };
+}
+
 function receivedHtlcCount(bob: LightningNode, channelId: Buffer): number {
 	return [
 		...bob
@@ -334,6 +357,161 @@ describe('Reverse swap provider on LightningNode (issue #737)', function () {
 			false
 		);
 		expect(s.bob.listHoldInvoices()[0].state).to.equal('SETTLED');
+	});
+
+	describe('mempool claim notifications', function () {
+		it('settles a verified claim once without waiting for another block', async function () {
+			const watched: string[] = [];
+			let notify!: () => void;
+			let removed = 0;
+			const s = await watchScene(19, async (hash, changed) => {
+				watched.push(hash);
+				notify = changed;
+				return (): void => {
+					removed++;
+				};
+			});
+			const record = s.bob.listSwaps()[0];
+			expect(watched).to.deep.equal([
+				computeScriptHash(Buffer.from(record.outputScriptHex, 'hex'))
+			]);
+
+			// Neither a notification alone nor a spend with a different
+			// preimage can reveal the secret needed to release this hold.
+			notify();
+			await settle();
+			const invalid = claimTxFor(record, s.swap, 600n);
+			invalid.ins[0].witness[1] = Buffer.alloc(32);
+			s.chain.place(invalid, 0);
+			notify();
+			await settle();
+			expect(s.bob.listSwaps()[0].state).to.equal('FUNDED');
+			expect(s.alice.getPayment(s.swap.paymentHash)!.status).to.equal(
+				PaymentStatus.PENDING
+			);
+			expect(removed).to.equal(0);
+			s.chain.evict(invalid.getId());
+
+			const claim = claimTxFor(record, s.swap);
+			s.chain.place(claim, 0);
+			notify();
+			notify();
+			await settle();
+			const done = s.bob.listSwaps()[0];
+			expect(s.chain.height).to.equal(1001);
+			expect(done.state).to.equal('SETTLED');
+			expect(done.resolution?.txid).to.equal(claim.getId());
+			expect(done.resolution?.confirmations).to.equal(0);
+			expect(s.alice.getPayment(s.swap.paymentHash)!.status).to.equal(
+				PaymentStatus.COMPLETED
+			);
+			expect(s.alice.getPayment(s.swap.paymentHash)!.preimage).to.deep.equal(
+				s.swap.preimage
+			);
+			expect(removed).to.equal(1);
+
+			notify();
+			await settle();
+			s.bob.stopSwapProvider();
+			expect(removed).to.equal(1);
+			expect(s.events.filter((e) => e === 'swap:settled')).to.have.length(1);
+			expect(s.fp.builds).to.equal(1);
+		});
+
+		it('checks for a claim that arrived while registration was pending', async function () {
+			let ready!: (unsubscribe: () => void) => void;
+			const s = await watchScene(
+				21,
+				() =>
+					new Promise((resolve) => {
+						ready = resolve;
+					})
+			);
+			s.chain.place(claimTxFor(s.bob.listSwaps()[0], s.swap), 0);
+			let removed = false;
+			ready(() => {
+				removed = true;
+			});
+			await settle();
+			expect(s.bob.listSwaps()[0].state).to.equal('SETTLED');
+			expect(removed).to.equal(true);
+		});
+
+		it('keeps the block check when registration fails', async function () {
+			let attempts = 0;
+			const s = await watchScene(23, async () => {
+				attempts++;
+				throw new Error('subscription unavailable');
+			});
+			expect(attempts).to.be.greaterThan(0);
+			s.chain.place(claimTxFor(s.bob.listSwaps()[0], s.swap), 0);
+			await tick(s, 1002);
+			expect(s.bob.listSwaps()[0].state).to.equal('SETTLED');
+		});
+
+		it('processes the next block while a notification read is stuck', async function () {
+			let notify!: () => void;
+			let removed = 0;
+			const s = await watchScene(27, async (_hash, changed) => {
+				notify = changed;
+				return (): void => {
+					removed++;
+				};
+			});
+			const history = s.chain.getScriptHashHistory.bind(s.chain);
+			let release!: () => void;
+			let reads = 0;
+			s.chain.getScriptHashHistory = async (
+				hash
+			): ReturnType<typeof history> => {
+				if (++reads === 1) {
+					await new Promise<void>((resolve) => {
+						release = resolve;
+					});
+				}
+				return history(hash);
+			};
+			s.chain.place(claimTxFor(s.bob.listSwaps()[0], s.swap), 0);
+			notify();
+			notify();
+			await settle();
+			expect(reads).to.equal(1);
+			s.chain.height = 1002;
+			const block = s.bob.getSwapProvider()!.onBlock(1002);
+			await settle();
+			expect(s.bob.listSwaps()[0].state).to.equal('SETTLED');
+			expect(removed).to.equal(1);
+			release();
+			await block;
+			await settle();
+			expect(reads).to.equal(2);
+			expect(s.events.filter((e) => e === 'swap:settled')).to.have.length(1);
+		});
+
+		it('retires a late registration and ignores its callback after stop', async function () {
+			let ready!: (unsubscribe: () => void) => void;
+			let notify!: () => void;
+			const s = await watchScene(25, (_hash, changed) => {
+				notify = changed;
+				return new Promise((resolve) => {
+					ready = resolve;
+				});
+			});
+			s.bob.stopSwapProvider();
+			s.chain.place(claimTxFor(s.bob.listSwaps()[0], s.swap), 0);
+			let removed = 0;
+			ready(() => {
+				removed++;
+			});
+			await settle();
+			notify();
+			await settle();
+			expect(removed).to.equal(1);
+			expect(s.bob.listSwaps()[0].state).to.equal('FUNDED');
+			expect(s.alice.getPayment(s.swap.paymentHash)!.status).to.equal(
+				PaymentStatus.PENDING
+			);
+		});
 	});
 
 	it('funds only once both MPP parts are committed', async function () {

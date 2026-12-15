@@ -44512,6 +44512,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return {
 			currentHeight: () => this.currentBlockHeight,
 			getTransaction: (txid) => backend.getTransaction(txid),
+			watchScriptHash: backend.watchScriptHash?.bind(backend),
 			getScriptHashHistory: (scriptHash) =>
 				backend.getScriptHashHistory(scriptHash),
 			listUnspent: backend.listUnspent
@@ -44589,7 +44590,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	): void {
 		if (!this.swapLedger) return;
 		const chainSource = config.chainSource;
+		// The backend can be attached after the provider is constructed.
+		const watch = (): ISwapChainSource['watchScriptHash'] =>
+			this._chainBackend?.watchScriptHash?.bind(this._chainBackend);
 		const resolverSource: ISwapChainSource = chainSource ?? {
+			get watchScriptHash() {
+				return watch();
+			},
 			currentHeight: () => this.currentBlockHeight,
 			getTransaction: (txid) => this.swapChain().getTransaction(txid),
 			getScriptHashHistory: (scriptHash) =>

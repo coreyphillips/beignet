@@ -967,6 +967,7 @@ method chain.ElectrumBackend.stopReconnectMonitor(): void
 method chain.ElectrumBackend.subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>
 method chain.ElectrumBackend.subscribeToScriptHash(scriptHash: string, onChange: () => void): Promise<void>
 method chain.ElectrumBackend.unsubscribeScriptHash(scriptHash: string): boolean
+method chain.ElectrumBackend.watchScriptHash(scriptHash: string, onChange: () => void): Promise<() => void>
 const chain.FIXED_OUTPUT_FEE_TIMING: { readonly splitRaiseBlocks: 6; readonly splitRaiseBlocksNearDeadline: 2; readonly nearDeadlineBlocks: 18; readonly unconfirmedCoinBlocks: 6; readonly noDeadlineAskBlocks: 6; }
 interface chain.IAnchorCpfpParams
 property chain.IAnchorCpfpParams.anchorAmount: bigint
@@ -1001,6 +1002,7 @@ method chain.IChainBackend.getTransactionMerkleProof?(txid: string, height: numb
 method chain.IChainBackend.listUnspent?(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
 method chain.IChainBackend.subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>
 method chain.IChainBackend.subscribeToScriptHash(scriptHash: string, onChange: () => void): Promise<void>
+method chain.IChainBackend.watchScriptHash?(scriptHash: string, onChange: () => void): Promise<() => void>
 interface chain.IChainErrorAction
 property chain.IChainErrorAction.message: string
 property chain.IChainErrorAction.type: chain.ChainActionType.ERROR
@@ -10167,6 +10169,7 @@ method swaps.ISwapChainSource.currentHeight(): number
 method swaps.ISwapChainSource.getScriptHashHistory(scriptHash: string): Promise<Array<{ txid: string; height: number; }>>
 method swaps.ISwapChainSource.getTransaction(txid: string): Promise<Buffer>
 method swaps.ISwapChainSource.listUnspent?(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
+method swaps.ISwapChainSource.watchScriptHash?(scriptHash: string, onChange: () => void): Promise<() => void>
 interface swaps.ISwapConfirmationPolicy
 property swaps.ISwapConfirmationPolicy.fundingConfirmations: number
 property swaps.ISwapConfirmationPolicy.resolutionConfirmations: number
@@ -10454,6 +10457,7 @@ constructor swaps.SwapChainResolver(source: swaps.ISwapChainSource, policy: swap
 method swaps.SwapChainResolver.broadcast(rawTxHex: string): Promise<string>
 method swaps.SwapChainResolver.conflictingSpend(tx: bitcoinjs-lib#Transaction): Promise<string | undefined>
 method swaps.SwapChainResolver.observe(params: swaps.ISwapObserveParams): Promise<swaps.ISwapChainObservation>
+method swaps.SwapChainResolver.watchOutput(outputScript: Buffer, onChange: () => void): Promise<() => void> | undefined
 type swaps.SwapDirection = 'reverse' | 'submarine'
 type swaps.SwapExposureRefusal = 'below-min' | 'above-max' | 'exposure' | 'concurrency' | 'fee-rate' | 'insufficient-balance'
 type swaps.SwapFundingStatus = { kind: 'absent'; } | { kind: 'mempool'; tx: bitcoinjs-lib#Transaction; valueSat: bigint; } | { kind: 'confirmed'; tx: bitcoinjs-lib#Transaction; valueSat: bigint; height: number; confirmations: number; meetsPolicy: boolean; } | { kind: 'reorged-out'; previousHeight: number; tx?: bitcoinjs-lib#Transaction; }
