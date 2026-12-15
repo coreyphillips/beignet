@@ -3068,14 +3068,53 @@ describe('Electrum reconnect after changes the socket missed (issue #808)', () =
 		);
 	});
 
-	it('delivers a reported rollback only to the wallets it rolled back (issue #2231)', async () => {
-		const listen = (instance: Electrum): number[] => {
-			const heights: number[] = [];
-			instance.onReceive = (data): void => {
-				heights.push((data as Array<{ height: number }>)[0].height);
-			};
-			return heights;
+	/** Heights handed to this instance's header listener from here on. */
+	const listen = (instance: Electrum): number[] => {
+		const heights: number[] = [];
+		instance.onReceive = (data): void => {
+			heights.push((data as Array<{ height: number }>)[0].height);
 		};
+		return heights;
+	};
+
+	it('delivers a reported rollback while another wallet storage is stalled (issue #2231)', async () => {
+		const otherHeader = createWalletHeader();
+		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await other.connectToElectrum({ servers: serverA });
+		await flush();
+		const wallets = [
+			{ header: walletHeader, heights: listen(electrum) },
+			{ header: otherHeader, heights: listen(other) }
+		];
+
+		// Each in turn, so the stalled one is registered both before and after
+		// the healthy one.
+		for (const [stalled, healthy] of [wallets, [...wallets].reverse()]) {
+			const height = walletHeader.stored.height - 4;
+			stalled.heights.length = 0;
+			healthy.heights.length = 0;
+			const gate = createGate();
+			stalled.header.writeGate = gate;
+			socketIsDead = true;
+			nextHeaderHeight = height;
+			await electrum.connectToElectrum({ servers: serverA });
+			await flush();
+
+			expect(healthy.header.stored.height).to.equal(height);
+			expect(healthy.heights).to.deep.equal([height]);
+			expect(stalled.heights).to.deep.equal([]);
+
+			stalled.header.writeGate = null;
+			gate.release();
+			await flush();
+			expect(stalled.heights, 'once its write is done').to.deep.equal([height]);
+			expect(healthy.heights, 'and only once').to.deep.equal([height]);
+		}
+	});
+
+	it('delivers a reported rollback only to the wallets it rolled back (issue #2231)', async () => {
 		const otherHeader = createWalletHeader();
 		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
 		await electrum.connectToElectrum({ servers: serverA });
