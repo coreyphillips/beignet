@@ -10,12 +10,16 @@ import {
 	createConcurrentWorld
 } from './helpers/ffor-concurrent-world';
 import {
+	destScriptFor,
 	exposeAndLeave,
 	forceCloseAndObserve,
 	pay,
 	record,
+	REGTEST,
+	T_EXP,
 	TIP
 } from './helpers/ffor-world';
+import { ecc } from '../../src/utils/ecc';
 
 describe('FFOR version 2 durable chain receipts', function () {
 	this.timeout(30_000);
@@ -71,7 +75,17 @@ describe('FFOR version 2 durable chain receipts', function () {
 			storage
 				.loadAllFforVouchers()
 				.find((r) => r.paymentHash === hash.toString('hex'))!;
-		return { w, storage, hash, output, claim, report, archived };
+		return {
+			w,
+			storage,
+			hash,
+			preimage: paid.preimage!,
+			commitment: view.tx,
+			output,
+			claim,
+			report,
+			archived
+		};
 	}
 
 	it('credits a direct success once after finality, then survives loss of the live channel', () => {
@@ -158,6 +172,68 @@ describe('FFOR version 2 durable chain receipts', function () {
 		expect(completions).to.equal(1);
 		expect(w.r.getFforVoucherReceipts(w.srHex)[0].reconciliationRequired).to.be
 			.false;
+	});
+
+	it("does not credit a version 1 voucher from S's HTLC-timeout carrying the preimage", () => {
+		const { w, hash, preimage, commitment, output } = setup(
+			false,
+			undefined,
+			1
+		);
+		const paid: string[] = [];
+		for (const event of ['invoice:settled', 'payment:received']) {
+			w.r.on(event as 'payment:received', () => paid.push(event));
+		}
+		const s = w.s.getChannelManager();
+		s.handleFundingSpent(
+			w.srChannelId,
+			commitment,
+			TIP + 1,
+			destScriptFor(w.sConfig.fundingPrivkey!),
+			1,
+			undefined,
+			undefined,
+			REGTEST
+		);
+		const own = s
+			.getMonitor(w.srChannelId)!
+			.getTrackedOutputs()
+			.find(
+				(o) =>
+					o.outputType === OutputType.OFFERED_HTLC &&
+					o.txid === output.txid &&
+					o.outputIndex === output.outputIndex
+			);
+		expect(own?.sweepTxHex, "S's HTLC-timeout").to.be.a('string');
+		const timeout = bitcoin.Transaction.fromHex(own!.sweepTxHex!);
+		const index = timeout.ins.findIndex(
+			(input) =>
+				Buffer.from(input.hash).reverse().toString('hex') === output.txid &&
+				input.index === output.outputIndex
+		);
+		// <> <R's signature> <S's signature> <> <script>, and R's signature
+		// alone opens the preimage branch, with the output still going to S.
+		const [, rSignature, , , script] = timeout.ins[index].witness;
+		timeout.ins[index].witness = [rSignature, preimage, script];
+		const { signature, hashType } = bitcoin.script.signature.decode(rSignature);
+		const rHtlcKey = bitcoin.script
+			.decompile(script)!
+			.find(
+				(chunk): chunk is Buffer =>
+					Buffer.isBuffer(chunk) && chunk.length === 33
+			)!;
+		const digest = timeout.hashForWitnessV0(
+			index,
+			script,
+			Number(output.amount),
+			hashType
+		);
+		expect(ecc.verify(digest, rHtlcKey, signature), 'signature').to.equal(true);
+		w.r
+			.getChannelManager()
+			.handleOutputSpent(output.txid, output.outputIndex, timeout, T_EXP + 1);
+		expect(w.r.getPayment(hash)?.status).to.equal(PaymentStatus.PENDING);
+		expect(paid).to.deep.equal([]);
 	});
 
 	it('retains observations through an ordinary spend reorg and requires fresh evidence after restart', () => {

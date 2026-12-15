@@ -1324,7 +1324,7 @@ export class ChainMonitor {
 					!Buffer.from(witness[witness.length - 1]).equals(spent.witnessScript)
 				)
 					continue;
-				const preimage = this._isPeerHtlcTimeout(spent, input, spendingTx)
+				const preimage = this.isPeerHtlcTimeout(spent, input, spendingTx)
 					? undefined
 					: witness.find(
 							(el) => el.length === 32 && sha256(el).equals(spent.paymentHash!)
@@ -3049,7 +3049,7 @@ export class ChainMonitor {
 	 * Whether the input of `spend` that takes the output shows the preimage
 	 * of the output's payment hash. Undefined with no such input or hash.
 	 * The peer's HTLC-timeout shows none, even with the preimage in its
-	 * witness (_isPeerHtlcTimeout).
+	 * witness (isPeerHtlcTimeout).
 	 */
 	private _inputShowsPreimage(
 		output: ITrackedOutput,
@@ -3063,7 +3063,7 @@ export class ChainMonitor {
 				Buffer.from(candidate.hash).reverse().toString('hex') === output.txid
 		);
 		if (!input) return undefined;
-		if (this._isPeerHtlcTimeout(output, input, spend)) return false;
+		if (this.isPeerHtlcTimeout(output, input, spend)) return false;
 		return input.witness.some(
 			(element): boolean =>
 				element.length === 32 && sha256(element).equals(paymentHash)
@@ -3082,7 +3082,7 @@ export class ChainMonitor {
 	 * on an anchor channel, and elsewhere is the presigned transaction
 	 * itself (nLockTime at the expiry, sequence 0).
 	 */
-	private _isPeerHtlcTimeout(
+	isPeerHtlcTimeout(
 		output: ITrackedOutput,
 		input: bitcoin.Transaction['ins'][number],
 		spend: bitcoin.Transaction
