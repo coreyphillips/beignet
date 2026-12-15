@@ -961,6 +961,12 @@ const PROFILE_MIN_FINAL_CLTV = 24;
 /** awaitPaymentResolution re-reads the HTLC view on this clock (#737). */
 const PAYMENT_RESOLUTION_POLL_MS = 250;
 /**
+ * How long the restore's commitment CPFP re-arm waits for the funding
+ * watches to be armed: a backend that never answers must not hold back the
+ * re-broadcast of an unconfirmed commitment for good.
+ */
+const RESTORED_FUNDINGS_READ_WAIT_MS = 60_000;
+/**
  * How long the held-HTLC sweep waits for the swap provider's per-block
  * chain look before running anyway (#737 audit): long enough for an
  * Electrum round trip, short against an 18-block margin.
@@ -2151,6 +2157,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * it started in, which also retires a superseded startChainWatcher().
 	 */
 	private chainStartupGeneration = 0;
+	/**
+	 * With a chain watcher: settles once the constructor's start of it has
+	 * ended, restoreChainWatches included, however it ended. The restore's
+	 * commitment CPFP re-arm waits for it.
+	 */
+	private restoredFundingsRead: Promise<void> | undefined;
+	private settleRestoredFundingsRead: () => void = (): void => undefined;
 	private missionControlTimer: ReturnType<typeof setInterval> | null = null;
 	private onionMessageManager: OnionMessageManager;
 	private offerManager: OfferManager;
@@ -3673,6 +3686,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					this.resolveForceCloseFeeRatePerVbyte()
 			});
 			this.wireChainWatcherEvents();
+			this.restoredFundingsRead = new Promise<void>((resolve) => {
+				this.settleRestoredFundingsRead = resolve;
+			});
 		}
 
 		this.wireChannelManagerEvents();
@@ -4168,13 +4184,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Auto-start chain watcher if backend was provided
 		if (this.chainWatcher) {
-			this.startChainWatcher().catch((err) => {
-				this.emit('node:error', {
-					code: 'CHAIN_WATCHER_START_FAILED',
-					message: (err as Error).message,
-					timestamp: Date.now()
-				});
-			});
+			void this.startChainWatcher()
+				.catch((err) => {
+					this.emit('node:error', {
+						code: 'CHAIN_WATCHER_START_FAILED',
+						message: (err as Error).message,
+						timestamp: Date.now()
+					});
+				})
+				// Watches armed, or never to be by this start: the restore's
+				// commitment CPFP re-arm waits no longer.
+				.then(() => this.settleRestoredFundingsRead());
 		}
 	}
 
@@ -4837,14 +4857,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// rearmCommitmentCpfp resolves its own live-or-floored feerate, so this
 			// MUST run regardless of whether the estimator succeeded (a transient
 			// estimator error or a <=0 sample must not leave the package unbumped).
+			// It waits for the funding watches to be armed: until then a spend
+			// check reads nothing, and a commitment that confirmed while the node
+			// was away still reads unconfirmed.
 			const rearmAllCommitmentCpfp = (): void => {
-				for (const { channelId: monitorChannelId } of monitors) {
-					this.channelManager.rearmCommitmentCpfp(
-						Buffer.from(monitorChannelId, 'hex'),
-						this.resolveForceCloseFeeRatePerVbyte(),
-						this.resolveNoDeadlineFeeRatePerVbyte()
-					);
-				}
+				this.afterRestoredFundingsRead(() => {
+					for (const { channelId: monitorChannelId } of monitors) {
+						this.channelManager.rearmCommitmentCpfp(
+							Buffer.from(monitorChannelId, 'hex'),
+							this.resolveForceCloseFeeRatePerVbyte(),
+							this.resolveNoDeadlineFeeRatePerVbyte()
+						);
+					}
+				});
 			};
 
 			// Update restored chain monitors with current fee rate if estimator available
@@ -13149,6 +13174,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (channel.getState() === ChannelState.FORCE_CLOSED) {
 			void this.redriveSpliceAdoptedClose(channelId);
 		}
+	}
+
+	/**
+	 * `act` once the constructor's start of the chain watcher has armed the
+	 * restored channels' funding watches (restoredFundingsRead), or after
+	 * RESTORED_FUNDINGS_READ_WAIT_MS, whichever comes first. At once without
+	 * a chain watcher, and not at all once the node is destroyed.
+	 */
+	private afterRestoredFundingsRead(act: () => void): void {
+		const armed = this.restoredFundingsRead;
+		if (!armed) {
+			act();
+			return;
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const waited = new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, RESTORED_FUNDINGS_READ_WAIT_MS);
+			timer.unref?.();
+		});
+		void Promise.race([armed, waited]).then((): void => {
+			clearTimeout(timer);
+			if (this._destroyed) return;
+			try {
+				act();
+			} catch (err) {
+				this.emitStructuredLog('channel', 'commitment_cpfp_rearm_failed', {
+					error: err instanceof Error ? err.message : String(err)
+				});
+			}
+		});
 	}
 
 	async startChainWatcher(): Promise<void> {

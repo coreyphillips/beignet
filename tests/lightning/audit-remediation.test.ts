@@ -8,6 +8,7 @@
 
 import { expect } from 'chai';
 import crypto from 'crypto';
+import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
 import {
 	ChainWatcher,
@@ -643,5 +644,98 @@ describe('Audit MEDIUM-5: restore re-arms CPFP on estimator failure', function (
 		} finally {
 			ChannelManager.prototype.rearmCommitmentCpfp = origRearm;
 		}
+	});
+
+	// A commitment that confirmed while the node was away reads unconfirmed
+	// until the watcher has read its funding's spend, and the funding watches
+	// are armed only once the watcher has started (restoreChainWatches).
+	describe('with a chain watcher (issue #2213)', () => {
+		/** A backend whose header subscription answers only when told to. */
+		function heldBackend(): {
+			backend: IChainBackend;
+			answer: () => void;
+		} {
+			let answer: () => void = () => undefined;
+			const backend: IChainBackend = {
+				subscribeToHeaders: (onNewBlock): Promise<void> =>
+					new Promise<void>((resolve) => {
+						answer = (): void => {
+							onNewBlock(500);
+							resolve();
+						};
+					}),
+				subscribeToScriptHash: async (): Promise<void> => undefined,
+				getScriptHashHistory: async (): Promise<
+					Array<{ txid: string; height: number }>
+				> => [],
+				getTransaction: async (): Promise<Buffer> => {
+					throw new Error('none');
+				},
+				broadcastTransaction: async (hex: string): Promise<string> =>
+					bitcoin.Transaction.fromHex(hex).getId()
+			};
+			return { backend, answer: (): void => answer() };
+		}
+
+		async function withCountedRearms(
+			run: (calls: () => number) => Promise<void>
+		): Promise<void> {
+			const origRearm = ChannelManager.prototype.rearmCommitmentCpfp;
+			let rearmCalls = 0;
+			ChannelManager.prototype.rearmCommitmentCpfp = function (
+				...args: unknown[]
+			): void {
+				rearmCalls++;
+				return (origRearm as (...a: unknown[]) => void).apply(this, args);
+			};
+			try {
+				await run(() => rearmCalls);
+			} finally {
+				ChannelManager.prototype.rearmCommitmentCpfp = origRearm;
+			}
+		}
+
+		it('re-arms only once the watcher has started and armed its watches', async () => {
+			await withCountedRearms(async (calls) => {
+				const { backend, answer } = heldBackend();
+				const cfg = makeNodeConfig(62);
+				cfg.storage = stubStorage([{ channelId: 'aa'.repeat(32), state: {} }]);
+				cfg.chainBackend = backend;
+				const node = new LightningNode(cfg);
+				node.on('node:error', () => {});
+				try {
+					await new Promise((r) => setTimeout(r, 30));
+					expect(calls(), 'before the watcher has started').to.equal(0);
+					answer();
+					await new Promise((r) => setTimeout(r, 30));
+					expect(calls(), 'once it has').to.equal(1);
+				} finally {
+					node.destroy();
+				}
+			});
+		});
+
+		it('re-arms after 60 seconds when the watcher never starts', async () => {
+			await withCountedRearms(async (calls) => {
+				const clock = sinon.useFakeTimers({
+					toFake: ['setTimeout', 'clearTimeout']
+				});
+				const cfg = makeNodeConfig(63);
+				cfg.storage = stubStorage([{ channelId: 'aa'.repeat(32), state: {} }]);
+				cfg.chainBackend = heldBackend().backend;
+				let node: LightningNode | undefined;
+				try {
+					node = new LightningNode(cfg);
+					node.on('node:error', () => {});
+					await clock.tickAsync(59_000);
+					expect(calls(), 'within the wait').to.equal(0);
+					await clock.tickAsync(1_000);
+					expect(calls(), 'after it').to.equal(1);
+				} finally {
+					node?.destroy();
+					clock.restore();
+				}
+			});
+		});
 	});
 });

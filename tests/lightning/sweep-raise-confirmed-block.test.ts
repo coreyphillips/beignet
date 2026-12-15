@@ -506,6 +506,114 @@ describe('A raise waits for the spends of its block to be read', function () {
 		}
 	});
 
+	it("R10 (static_remotekey): the peer's claim made at the mempool sighting is dated from the tip and first raised six blocks after it (issue #2213)", async () => {
+		const w = await world('static_remotekey', 'r10');
+		try {
+			// Bob's spends stay out of the mempool for good: only his raises
+			// can show when he bid again.
+			const kept: string[] = [];
+			w.bobBackend.broadcastTransaction = async (
+				hex: string
+			): Promise<string> => {
+				kept.push(hex);
+				return txidOf(hex);
+			};
+			const sightedAt = w.chain.height;
+			await forceClose(w);
+			const claimOf = (): ITrackedOutput | undefined =>
+				monitorOf(w.bob, w.id)
+					.getTrackedOutputs()
+					.find((o) => o.outputType === OutputType.TO_REMOTE);
+			const claim = claimOf()!;
+			expect(claim.status).to.equal(OutputStatus.SPEND_BROADCAST);
+			expect(claim.broadcastHeight, 'dated from the tip').to.equal(sightedAt);
+			const bids = (): number =>
+				kept.filter((hex) => spends(bitcoin.Transaction.fromHex(hex), claim))
+					.length;
+			expect(bids(), 'at the sighting').to.equal(1);
+			// The commitment confirms in the first of these blocks.
+			await mine(w, 5);
+			expect(w.chain.confirmed.has(w.commitment!.getId())).to.equal(true);
+			expect(bids(), 'five blocks on').to.equal(1);
+			await mine(w);
+			expect(bids(), 'six blocks on').to.equal(2);
+			expect(claimOf()!.broadcastHeight).to.equal(sightedAt + 6);
+		} finally {
+			w.stop();
+		}
+	});
+
+	it('P9 (anchors): a re-armed CPFP waits for the funding spend to be read, and a commitment that confirmed unheard gets no child (issue #2213)', async () => {
+		const w = await world('anchors', 'p9');
+		try {
+			// The commitment and every child stay out of the mempool.
+			w.stashIf = (): boolean => true;
+			await forceClose(w);
+			const commitment = w.commitment!;
+			const anchors = commitment.outs
+				.map((o, outputIndex) => (o.value === 330 ? outputIndex : -1))
+				.filter((outputIndex) => outputIndex >= 0)
+				.map((outputIndex) => ({ txid: commitment.getId(), outputIndex }));
+			const children = (): string[] =>
+				[...w.stash, ...w.backend.published].filter((hex) =>
+					anchors.some((anchor) =>
+						spends(bitcoin.Transaction.fromHex(hex), anchor)
+					)
+				);
+			const first = children().length;
+			expect(first).to.be.greaterThan(0);
+			// Away: the commitment confirms in a block Alice hears nothing of.
+			w.backend.hold();
+			w.chain.admit(commitment);
+			w.chain.mine();
+			// Back: the CPFP tracking is memory only, and a start re-arms it.
+			(
+				w.alice as unknown as { _pendingCommitmentCpfp: Map<string, unknown> }
+			)._pendingCommitmentCpfp.delete(w.id.toString('hex'));
+			expect(monitorOf(w.alice, w.id).isCommitmentConfirmed()).to.equal(false);
+			w.alice.rearmCommitmentCpfp(w.id, 20);
+			await settle();
+			expect(children().slice(first), 'children re-armed').to.deep.equal([]);
+			expect(monitorOf(w.alice, w.id).isCommitmentConfirmed()).to.equal(true);
+			w.backend.release();
+			await settle();
+		} finally {
+			w.stop();
+		}
+	});
+
+	it('P10 (anchors): a re-armed CPFP for a commitment still in no block goes out once the funding spend is read', async () => {
+		const w = await world('anchors', 'p10');
+		try {
+			w.stashIf = (): boolean => true;
+			await forceClose(w);
+			const commitment = w.commitment!;
+			const anchors = commitment.outs
+				.map((o, outputIndex) => (o.value === 330 ? outputIndex : -1))
+				.filter((outputIndex) => outputIndex >= 0)
+				.map((outputIndex) => ({ txid: commitment.getId(), outputIndex }));
+			const children = (): string[] =>
+				[...w.stash, ...w.backend.published].filter((hex) =>
+					anchors.some((anchor) =>
+						spends(bitcoin.Transaction.fromHex(hex), anchor)
+					)
+				);
+			const first = children().length;
+			(
+				w.alice as unknown as { _pendingCommitmentCpfp: Map<string, unknown> }
+			)._pendingCommitmentCpfp.delete(w.id.toString('hex'));
+			w.alice.rearmCommitmentCpfp(w.id, 20);
+			await settle();
+			expect(children().slice(first), 'children re-armed').to.have.length(1);
+			expect(
+				w.stash.some((hex) => txidOf(hex) === commitment.getId()),
+				'the commitment sent again'
+			).to.equal(true);
+		} finally {
+			w.stop();
+		}
+	});
+
 	for (const [name, confirmIn, rebids] of [
 		['R6', 6, 0],
 		['P2', 5, 0]
