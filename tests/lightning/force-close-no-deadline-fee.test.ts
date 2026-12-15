@@ -356,9 +356,11 @@ describe('A force close bids by whether anything on the commitment has a deadlin
 			sampleFee(fx.alice, 1);
 			await forceClose(fx);
 
-			// The tracking is memory only: after a restart it is re-armed.
+			// The tracking is memory only: after a restart it is re-armed, once
+			// the watcher has read the funding's spend.
 			fx.cm._pendingCommitmentCpfp.delete(fx.idHex);
 			fx.cm.rearmCommitmentCpfp(fx.channelId, 10, 2);
+			await tick();
 			let entry = fx.cm._pendingCommitmentCpfp.get(fx.idHex);
 			expect(entry.noDeadline).to.equal(true);
 			expect(entry.lastFeeRate).to.equal(2);
@@ -374,10 +376,10 @@ describe('A force close bids by whether anything on the commitment has a deadlin
 			// A caller that gives no no-deadline rate prices it as before.
 			fx.cm._pendingCommitmentCpfp.delete(fx.idHex);
 			fx.cm.rearmCommitmentCpfp(fx.channelId, 10);
+			await tick();
 			entry = fx.cm._pendingCommitmentCpfp.get(fx.idHex);
 			expect(entry.noDeadline).to.equal(true);
 			expect(entry.lastFeeRate).to.equal(10);
-			await tick();
 		} finally {
 			fx.destroy();
 		}

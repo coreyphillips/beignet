@@ -225,6 +225,7 @@ import {
 	ChainActionType,
 	CommitmentType,
 	IRREVOCABLE_DEPTH,
+	MonitorState,
 	OutputStatus,
 	OutputType,
 	FIXED_OUTPUT_FEE_TIMING,
@@ -7191,6 +7192,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 
 		const wasCommitmentConfirmed = monitor.isCommitmentConfirmed();
+		if (blockHeight <= 0) this.startMonitorAtTip(monitor);
 		const chainActions = monitor.handleFundingSpent(
 			spendingTx,
 			blockHeight,
@@ -7347,7 +7349,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (entry && entry.action.commitmentTxid === broadcast.txid) {
 			entry.sawConfirmation = true;
 		}
-		this.rearmCommitmentCpfp(channelId, feeRatePerVbyte);
+		// The report that demoted it is the read the re-arm would wait for.
+		this._rearmCommitmentCpfpNow(channelId, feeRatePerVbyte);
 	}
 
 	/**
@@ -7396,10 +7399,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * Set by a chain watcher: reads the spends of these outputs, and of these
 	 * channels' funding outputs, from its backend and reports them, and
 	 * resolves once that is done (it never rejects). With one set, the spends
-	 * a block raises, and a commitment CPFP the block bids again, go out only
-	 * after it, and only for what is still unconfirmed: the block that
-	 * confirms a spend is the block its raise would be refused at, or its
-	 * child paid for nothing at. With none, as before.
+	 * a block raises, and a commitment CPFP the block bids again or a restart
+	 * re-arms (rearmCommitmentCpfp), go out only after it, and only for what
+	 * is still unconfirmed: the block that confirms a spend is the block its
+	 * raise would be refused at, or its child paid for nothing at. With none,
+	 * as before.
 	 */
 	setSpendCheck(check: SpendCheck | undefined): void {
 		this._spendCheck = check;
@@ -19251,6 +19255,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
+	/**
+	 * A monitor made since the last block has been told of none, and would
+	 * date a claim it sends at a mempool sighting of the close from height
+	 * 0, which makes the claim due a raise at the next block. Give a monitor
+	 * that has classified nothing yet the tip: one still WATCHING takes
+	 * nothing from a block but its height.
+	 */
+	private startMonitorAtTip(monitor: ChainMonitor): void {
+		if (
+			this._currentBlockHeight > 0 &&
+			typeof monitor.getState === 'function' &&
+			monitor.getState() === MonitorState.WATCHING
+		) {
+			monitor.handleNewBlock(this._currentBlockHeight);
+		}
+	}
+
 	/** Give a monitor this node's rules for the fee coins of its spends. */
 	private applyFixedOutputFeeRules(idHex: string, monitor: ChainMonitor): void {
 		monitor.keepDeadlineFeeCoins?.(this.fixedOutputFeeReserve);
@@ -20510,16 +20531,40 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * (deterministic signatures) and duplicate broadcasts are rejected
 	 * harmlessly by the network. The child is priced as forceClose prices it:
 	 * `noDeadlineFeeRatePerVbyte`, when given, for a commitment with no HTLC.
+	 * With a spend check set (setSpendCheck), this happens only once the
+	 * funding's spend has been read: a commitment that confirmed while the
+	 * node was away reads unconfirmed until then, and a child built before
+	 * it is paid for nothing.
 	 */
 	rearmCommitmentCpfp(
 		channelId: Buffer,
 		feeRatePerVbyte: number,
 		noDeadlineFeeRatePerVbyte?: number
 	): void {
+		if (!this._commitmentCpfpRearmable(channelId)) return;
+		const rearm = (): void =>
+			this._rearmCommitmentCpfpNow(
+				channelId,
+				feeRatePerVbyte,
+				noDeadlineFeeRatePerVbyte
+			);
+		if (!this._spendCheck) {
+			rearm();
+			return;
+		}
+		this.afterSpendCheck(
+			channelId,
+			{ outputs: [], channels: [channelId] },
+			rearm
+		);
+	}
+
+	/** rearmCommitmentCpfp's guards: whether there is a package to re-arm. */
+	private _commitmentCpfpRearmable(channelId: Buffer): boolean {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
 		const monitor = this.monitors.get(idHex);
-		if (!channel || !monitor) return;
+		if (!channel || !monitor) return false;
 		// Only OUR force-close broadcasts a commitment we can CPFP.
 		// markClosedOnChain(true) also sets FORCE_CLOSED for a REMOTE force-close,
 		// so gate on the monitor having classified OUR commitment as the spend —
@@ -20527,16 +20572,33 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// would re-broadcast our competing commitment over theirs, and if theirs
 		// was a revoked breach we would forgo the justice claim. isCommitmentConfirmed
 		// alone does not distinguish ours from theirs.
-		if (channel.getState() !== ChannelState.FORCE_CLOSED) return;
+		if (channel.getState() !== ChannelState.FORCE_CLOSED) return false;
 		const broadcast = monitor.getFullState().commitmentBroadcast;
 		if (
 			broadcast &&
 			broadcast.commitmentType !== CommitmentType.OUR_COMMITMENT
 		) {
-			return;
+			return false;
 		}
-		if (monitor.isFullyResolved() || monitor.isCommitmentConfirmed()) return;
-		if (this._pendingCommitmentCpfp.has(idHex)) return;
+		if (monitor.isFullyResolved() || monitor.isCommitmentConfirmed()) {
+			return false;
+		}
+		return !this._pendingCommitmentCpfp.has(idHex);
+	}
+
+	/**
+	 * rearmCommitmentCpfp without the wait for the spend check: for a caller
+	 * that has just read the funding's spend itself (a demotion).
+	 */
+	private _rearmCommitmentCpfpNow(
+		channelId: Buffer,
+		feeRatePerVbyte: number,
+		noDeadlineFeeRatePerVbyte?: number
+	): void {
+		if (!this._commitmentCpfpRearmable(channelId)) return;
+		const idHex = channelId.toString('hex');
+		const channel = this.channels.get(idHex)!;
+		const monitor = this.monitors.get(idHex)!;
 
 		const signer = this.signerFor(channel, true);
 		const actions = channel.forceClose(signer);
