@@ -388,7 +388,7 @@ export class FinalOpeningTransport {
 	opened(peer: string, id: string, reconnected = false): void {
 		this.track(peer, id);
 		if (reconnected) {
-			this.reconnected(peer, id);
+			this.reestablish(peer, id);
 			return;
 		}
 		this.connections.set(id, { peer, established: true, readySent: false });
@@ -664,139 +664,152 @@ export class FinalOpeningTransport {
 	}
 
 	reconnected(peer: string, onlyId?: string): void {
-		const { storage } = this.runtime;
-		for (const id of this.openingsByPeer.get(peer) ?? []) {
-			if (onlyId && id !== onlyId) continue;
-			const opening = storage.loadFinalDaemonOpening(id)!;
-			const { session, candidate } = opening;
-			if (session.peer !== peer) throw new Error('Final opening peer changed');
-			if (opening.exitToBroadcast || this.connections.has(id)) continue;
-			const update =
-				storage.canUpdateFinalCommitments && storage.loadFinalUpdateStatus(id);
-			// With a plain record the channel takes the plain path in the record's era.
-			const recorded = this.recordedType(id, 'plain');
-			if (
-				update &&
-				(update.pending ||
-					update.last ||
-					recorded ||
-					storage.loadFinalSpliceAttempts(id).length)
-			) {
-				const fields = storage.finalUpdateReestablish(id, this.runtime.root);
-				const attempts = storage.loadFinalSpliceAttempts(id);
-				const adopted = [...attempts].reverse().find((a) => a.adopted);
-				// TLV 5 names the live funding: the era's adopted splice, ahead of
-				// the record's funding it spent (#2151 Step 5c2a, section 7).
-				const fundingTxid = Transaction.fromHex(
-					adopted?.candidate?.funding.fundingTxHex ??
-						recorded?.funding.fundingTxHex ??
-						candidate.fundingTxHex
-				).getHash();
-				const locked = this.confirmed.has(id) && this.negotiated(peer).splice;
-				const payload = encodeChannelReestablishMessage(
-					this.withConversion(id, peer, {
-						...fields,
-						...(locked && {
-							myCurrentFundingLocked: { txid: fundingTxid, retransmitFlags: 0 }
-						}),
-						...this.splice?.reconnectFields(id)
-					})
-				);
-				this.connections.set(id, {
-					peer,
-					established: false,
-					readySent: false
-				});
-				this.send(peer, MessageType.CHANNEL_REESTABLISH, payload);
-				continue;
-			}
-			const recordedAsset = this.recordedType(id, 'asset');
-			if (
-				(session.assetEvidence || recordedAsset) &&
-				currentKindOf(storage, id, 'asset') === 'asset' &&
-				storage.canSpliceDualFundedAssets &&
-				opening.funding &&
-				opening.readyExchanged &&
-				this.negotiated(peer).splice
-			) {
-				const fields = storage.assetSpliceReconnect(
-					id,
-					this.runtime.root,
-					this.confirmed.has(id)
-				);
-				this.connections.set(id, {
-					peer,
-					established: false,
-					readySent: false
-				});
-				this.send(
-					peer,
-					MessageType.CHANNEL_REESTABLISH,
-					encodeChannelReestablishMessage(this.withConversion(id, peer, fields))
-				);
-				continue;
-			}
-			if (
-				session.assetEvidence &&
-				!channelTypeRecordsOf(storage, id).length &&
-				storage.canOpenDualFundedAssets
-			) {
-				// Admission and nonce persistence can be separated by a power cut.
-				// Reestablish must carry the verification nonce promised during construction.
-				if (!storage.loadFinalLocalTxComplete(id)) {
-					const keys = deriveChannelKeys(
-						this.runtime.root,
-						1,
-						session.channelKeyIndex
+		for (const id of this.openingsByPeer.get(peer) ?? [])
+			if (!onlyId || id === onlyId)
+				try {
+					this.reestablish(peer, id);
+				} catch (error) {
+					// Reported, and held to that channel: the peer's other openings
+					// still reestablish.
+					this.refuse(
+						Buffer.from(id, 'hex'),
+						error instanceof Error ? error.message : String(error)
 					);
-					storage.finalOpeningTxComplete(id, keys.fundingPrivkey);
 				}
-				if (!storage.loadFinalPeerTxComplete(id)) {
-					const promised = storage.loadAssetOpenStage(id, 'peerNonce');
-					if (promised) storage.rememberFinalPeerTxComplete(id, promised);
-				}
-			}
-			const nonce = storage.loadFinalLocalTxComplete(id);
-			const pair =
-				nonce && decodeTxCompleteMessage(nonce, { taproot: true }).commitNonces;
-			const fundingTxid = Transaction.fromHex(candidate.fundingTxHex).getHash();
-			const missingCommitment =
-				!opening.funding && !storage.loadFinalOpeningExit(id);
-			const next = opening.funding
-				? storage.renewFinalReestablishNonce(id, this.runtime.root)
-				: pair && pair.next;
-			const locked =
-				this.confirmed.has(id) &&
-				this.negotiated(peer).splice &&
-				storage.loadFinalLocalChannelReady(id);
-			const base = {
-				channelId: Buffer.from(id, 'hex'),
-				// Interactive retransmission is requested by the flag and TLV 24.
-				// The next update after commitment zero remains commitment one.
-				nextCommitmentNumber: 1n,
-				nextRevocationNumber: 0n,
-				yourLastPerCommitmentSecret: Buffer.alloc(32),
-				myCurrentPerCommitmentPoint: Buffer.from(
-					session.terms.localBasepoints.firstPerCommitmentPoint,
-					'hex'
-				),
-				...(!opening.funding && {
-					nextFundingTxid: fundingTxid,
-					nextFundingRetransmitFlags: missingCommitment && pair ? 1 : 0,
-					...(missingCommitment && pair && { currentCommitNonce: pair.current })
-				}),
-				...(next && { nextLocalNonces: [{ fundingTxid, nonce: next }] }),
-				...(locked && {
-					myCurrentFundingLocked: { txid: fundingTxid, retransmitFlags: 0 }
-				})
-			};
-			// Only once the opening is funded: before, next_funding_txid names it.
+	}
+
+	/** Our channel_reestablish for one opening, unless it is closing or already connected. */
+	private reestablish(peer: string, id: string): void {
+		const { storage } = this.runtime;
+		const opening = storage.loadFinalDaemonOpening(id)!;
+		const { session, candidate } = opening;
+		if (session.peer !== peer) throw new Error('Final opening peer changed');
+		if (opening.exitToBroadcast || this.connections.has(id)) return;
+		const update =
+			storage.canUpdateFinalCommitments && storage.loadFinalUpdateStatus(id);
+		// With a plain record the channel takes the plain path in the record's era.
+		const recorded = this.recordedType(id, 'plain');
+		if (
+			update &&
+			(update.pending ||
+				update.last ||
+				recorded ||
+				storage.loadFinalSpliceAttempts(id).length)
+		) {
+			const fields = storage.finalUpdateReestablish(id, this.runtime.root);
+			const attempts = storage.loadFinalSpliceAttempts(id);
+			const adopted = [...attempts].reverse().find((a) => a.adopted);
+			// TLV 5 names the live funding: the era's adopted splice, ahead of
+			// the record's funding it spent (#2151 Step 5c2a, section 7).
+			const fundingTxid = Transaction.fromHex(
+				adopted?.candidate?.funding.fundingTxHex ??
+					recorded?.funding.fundingTxHex ??
+					candidate.fundingTxHex
+			).getHash();
+			const locked = this.confirmed.has(id) && this.negotiated(peer).splice;
 			const payload = encodeChannelReestablishMessage(
-				opening.funding ? this.withConversion(id, peer, base) : base
+				this.withConversion(id, peer, {
+					...fields,
+					...(locked && {
+						myCurrentFundingLocked: { txid: fundingTxid, retransmitFlags: 0 }
+					}),
+					...this.splice?.reconnectFields(id)
+				})
 			);
-			this.connections.set(id, { peer, established: false, readySent: false });
+			this.connections.set(id, {
+				peer,
+				established: false,
+				readySent: false
+			});
 			this.send(peer, MessageType.CHANNEL_REESTABLISH, payload);
+			return;
 		}
+		const recordedAsset = this.recordedType(id, 'asset');
+		if (
+			(session.assetEvidence || recordedAsset) &&
+			currentKindOf(storage, id, 'asset') === 'asset' &&
+			storage.canSpliceDualFundedAssets &&
+			opening.funding &&
+			opening.readyExchanged &&
+			this.negotiated(peer).splice
+		) {
+			const fields = storage.assetSpliceReconnect(
+				id,
+				this.runtime.root,
+				this.confirmed.has(id)
+			);
+			this.connections.set(id, {
+				peer,
+				established: false,
+				readySent: false
+			});
+			this.send(
+				peer,
+				MessageType.CHANNEL_REESTABLISH,
+				encodeChannelReestablishMessage(this.withConversion(id, peer, fields))
+			);
+			return;
+		}
+		if (
+			session.assetEvidence &&
+			!channelTypeRecordsOf(storage, id).length &&
+			storage.canOpenDualFundedAssets
+		) {
+			// Admission and nonce persistence can be separated by a power cut.
+			// Reestablish must carry the verification nonce promised during construction.
+			if (!storage.loadFinalLocalTxComplete(id)) {
+				const keys = deriveChannelKeys(
+					this.runtime.root,
+					1,
+					session.channelKeyIndex
+				);
+				storage.finalOpeningTxComplete(id, keys.fundingPrivkey);
+			}
+			if (!storage.loadFinalPeerTxComplete(id)) {
+				const promised = storage.loadAssetOpenStage(id, 'peerNonce');
+				if (promised) storage.rememberFinalPeerTxComplete(id, promised);
+			}
+		}
+		const nonce = storage.loadFinalLocalTxComplete(id);
+		const pair =
+			nonce && decodeTxCompleteMessage(nonce, { taproot: true }).commitNonces;
+		const fundingTxid = Transaction.fromHex(candidate.fundingTxHex).getHash();
+		const missingCommitment =
+			!opening.funding && !storage.loadFinalOpeningExit(id);
+		const next = opening.funding
+			? storage.renewFinalReestablishNonce(id, this.runtime.root)
+			: pair && pair.next;
+		const locked =
+			this.confirmed.has(id) &&
+			this.negotiated(peer).splice &&
+			storage.loadFinalLocalChannelReady(id);
+		const base = {
+			channelId: Buffer.from(id, 'hex'),
+			// Interactive retransmission is requested by the flag and TLV 24.
+			// The next update after commitment zero remains commitment one.
+			nextCommitmentNumber: 1n,
+			nextRevocationNumber: 0n,
+			yourLastPerCommitmentSecret: Buffer.alloc(32),
+			myCurrentPerCommitmentPoint: Buffer.from(
+				session.terms.localBasepoints.firstPerCommitmentPoint,
+				'hex'
+			),
+			...(!opening.funding && {
+				nextFundingTxid: fundingTxid,
+				nextFundingRetransmitFlags: missingCommitment && pair ? 1 : 0,
+				...(missingCommitment && pair && { currentCommitNonce: pair.current })
+			}),
+			...(next && { nextLocalNonces: [{ fundingTxid, nonce: next }] }),
+			...(locked && {
+				myCurrentFundingLocked: { txid: fundingTxid, retransmitFlags: 0 }
+			})
+		};
+		// Only once the opening is funded: before, next_funding_txid names it.
+		const payload = encodeChannelReestablishMessage(
+			opening.funding ? this.withConversion(id, peer, base) : base
+		);
+		this.connections.set(id, { peer, established: false, readySent: false });
+		this.send(peer, MessageType.CHANNEL_REESTABLISH, payload);
 	}
 
 	private validateReestablish(

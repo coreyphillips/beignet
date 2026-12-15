@@ -514,11 +514,10 @@ describe('Restore by type: a plain channel of a generation 6 wallet (#2151 Step 
 						planted.device[0]
 					);
 					const before = rowBytes(p.stores[0], p.id);
-					// The reopened store lists the held channel last, so the
-					// unguarded loops (the start's restoreFinalOpeningBroadcasts
-					// and the final transport's reconnect, both as at c2d6d59a)
-					// reach the second channel before they throw on the held one,
-					// whatever order the database returns them in.
+					// The reopened store lists the held channel first, so the
+					// second channel is reached after the held one throws, in the
+					// start's restoreFinalOpeningBroadcasts and in the final
+					// transport's reconnect (#2222).
 					const file = fileOf(p.stores[0]);
 					clearCrashedTimers(p.managers[0]);
 					p.crash(0, {
@@ -526,22 +525,27 @@ describe('Restore by type: a plain channel of a generation 6 wallet (#2151 Step 
 							p.stores[0].close();
 							const store = SqliteStorage.openFinalWallet(file, p.bindings![0]);
 							const listed = store.loadFinalDaemonOpenings.bind(store);
-							const heldLast = (o: {
+							const heldFirst = (o: {
 								candidate: { channelId: string };
-							}): number => (o.candidate.channelId === p.id ? 1 : 0);
+							}): number => (o.candidate.channelId === p.id ? 0 : 1);
 							store.loadFinalDaemonOpenings = (): ReturnType<typeof listed> =>
-								listed().sort((a, b) => heldLast(a) - heldLast(b));
+								listed().sort((a, b) => heldFirst(a) - heldFirst(b));
 							p.stores[0] = store;
 						}
 					});
 					expect(rowBytes(p.stores[0], p.id), 'no row bytes').to.equal(before);
-					let loop: string | undefined;
-					try {
-						p.managers[0].restoreFinalOpeningBroadcasts();
-					} catch (e) {
-						loop = (e as Error).message;
-					}
-					expect(loop, 'the unguarded loop').to.equal(STALE);
+					const reports: string[] = [];
+					p.managers[0].on('error', (id: Buffer | null, message: string) =>
+						reports.push((id ? id.toString('hex') : 'none') + ': ' + message)
+					);
+					expect(
+						() => p.managers[0].restoreFinalOpeningBroadcasts(),
+						'the start goes on'
+					).to.not.throw();
+					expect(reports, 'the start reports the held channel').to.deep.equal([
+						p.id + ': ' + STALE
+					]);
+					reports.length = 0;
 					p.managers[0].handleNewBlock(PAIR_HEIGHT);
 					if (connect) await p.reconnect();
 					else {
@@ -566,6 +570,10 @@ describe('Restore by type: a plain channel of a generation 6 wallet (#2151 Step 
 								}
 					}
 					await settleLong(p);
+					expect(
+						reports,
+						'the reconnect reports the held channel by its id'
+					).to.include(p.id + ': ' + STALE);
 					const extra = {
 						...p,
 						id: p.extra!.id,

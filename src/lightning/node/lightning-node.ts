@@ -13259,7 +13259,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// eviction while we were down). Retries again on every new block.
 			// Channels are restored by now, so the payload that rode their
 			// frames can seed the runtime index before the sweep asks about it.
-			this.channelManager.restoreFinalOpeningBroadcasts();
+			// The manager reports each final opening's own throw; this guard is
+			// for a listing read that fails, which must not skip the rest.
+			try {
+				this.channelManager.restoreFinalOpeningBroadcasts();
+			} catch (err) {
+				this.emit('node:error', {
+					code: 'CHAIN_RESTORE_WATCH_FAILED',
+					message: `Failed to restore final opening watches: ${
+						(err as Error).message
+					}`,
+					timestamp: Date.now()
+				});
+			}
 			this.restorePendingFundingFromChannels();
 			this.retryPendingFundingBroadcasts();
 			this.retryPendingSpliceBroadcasts();

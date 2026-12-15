@@ -13158,85 +13158,103 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
+	/**
+	 * Each step and each final opening runs in its own containment and is
+	 * reported through 'error', so a channel that throws (a start refused
+	 * by its own checks) holds only itself: the channels after it still get
+	 * their watches, settlements and rebroadcasts.
+	 */
 	restoreFinalOpeningBroadcasts(): void {
-		this.restoreAssetSpliceWatches();
+		const contained = (id: string | null, run: () => void): void => {
+			try {
+				run();
+			} catch (error) {
+				this.emitContained(
+					'error',
+					id === null ? null : Buffer.from(id, 'hex'),
+					error instanceof Error ? error.message : String(error)
+				);
+			}
+		};
+		contained(null, (): void => this.restoreAssetSpliceWatches());
 		// Released conversion candidates (#2151 Step 4c1, 8.3): the watch, and
 		// the rebroadcast of a funded one.
-		this.assetConversion?.restoreReleased();
+		contained(null, (): void => this.assetConversion?.restoreReleased());
 		for (const {
 			candidate,
 			session,
 			funding,
 			exitToBroadcast
-		} of this.config.finalOpening?.storage.loadFinalDaemonOpenings() ?? []) {
-			this.watchFinalOpening(candidate);
-			const store = this.config.finalOpening!.storage;
-			// The latest record's funding (#2151 Step 5a, 6.1), once: a released
-			// entry that watches the same output keeps its own watch.
-			const record = channelTypeRecordsOf(store, candidate.channelId).at(-1);
-			if (record) {
-				const txid = bitcoin.Transaction.fromHex(
-					record.funding.fundingTxHex
-				).getId();
-				// The adopting conversion's lock entry, from disk, before the
-				// record funding's watch, so its first check observes it (#2151
-				// Step 5b, 6.1 and v1.1 item 6).
-				const lock = this.conversionLock;
-				if (lock)
-					try {
-						lock.restoreAdopted(
-							candidate.channelId,
-							session.peer,
-							txid,
-							this._currentBlockHeight
-						);
-					} catch (error) {
-						this.emitContained(
-							'error',
-							Buffer.from(candidate.channelId, 'hex'),
-							error instanceof Error ? error.message : String(error)
-						);
-					}
-				// The reconciled conversion's inputs, watched until its candidate
-				// is reported at a height (#2151 Step 6c2, section 3.1 and v1.1
-				// item 15).
-				this.assetConversion?.armReconciled(candidate.channelId);
-				if (this.releasedConversion(candidate.channelId)?.candidate !== txid)
-					this.watchFinalSplice(candidate.channelId, record.funding);
-				this.watchEarlierFundings(candidate.channelId, record);
-				// A record to an asset's marker, unobserved until its funding's
-				// report (#2151 Step 5b, section 4).
-				this.recordMarker(candidate.channelId);
-			} else {
-				// An unrecorded channel's reverted candidates (#2151 Step 6a,
-				// v1.1 item 9); a recorded channel's are among its earlier
-				// fundings.
-				this.watchRevertedCandidates(candidate.channelId);
-			}
-			if (
-				store.canUpdateFinalCommitments &&
-				currentKindOf(
-					store,
-					candidate.channelId,
-					session.assetEvidence ? 'asset' : 'plain'
-				) === 'plain'
-			) {
-				const id = candidate.channelId;
-				this.finalTransport?.restoreFinalSettlements(id);
-				for (const a of store.loadFinalSpliceAttempts(id)) {
-					if (a.aborted !== undefined) continue;
-					if (a.candidate) this.watchFinalSplice(id, a.candidate.funding);
-					if (a.funded && !a.adopted)
-						this.emit('broadcast:tx', Buffer.from(a.funded, 'hex'));
+		} of this.config.finalOpening?.storage.loadFinalDaemonOpenings() ?? [])
+			contained(candidate.channelId, (): void => {
+				this.watchFinalOpening(candidate);
+				const store = this.config.finalOpening!.storage;
+				// The latest record's funding (#2151 Step 5a, 6.1), once: a released
+				// entry that watches the same output keeps its own watch.
+				const record = channelTypeRecordsOf(store, candidate.channelId).at(-1);
+				if (record) {
+					const txid = bitcoin.Transaction.fromHex(
+						record.funding.fundingTxHex
+					).getId();
+					// The adopting conversion's lock entry, from disk, before the
+					// record funding's watch, so its first check observes it (#2151
+					// Step 5b, 6.1 and v1.1 item 6).
+					const lock = this.conversionLock;
+					if (lock)
+						try {
+							lock.restoreAdopted(
+								candidate.channelId,
+								session.peer,
+								txid,
+								this._currentBlockHeight
+							);
+						} catch (error) {
+							this.emitContained(
+								'error',
+								Buffer.from(candidate.channelId, 'hex'),
+								error instanceof Error ? error.message : String(error)
+							);
+						}
+					// The reconciled conversion's inputs, watched until its candidate
+					// is reported at a height (#2151 Step 6c2, section 3.1 and v1.1
+					// item 15).
+					this.assetConversion?.armReconciled(candidate.channelId);
+					if (this.releasedConversion(candidate.channelId)?.candidate !== txid)
+						this.watchFinalSplice(candidate.channelId, record.funding);
+					this.watchEarlierFundings(candidate.channelId, record);
+					// A record to an asset's marker, unobserved until its funding's
+					// report (#2151 Step 5b, section 4).
+					this.recordMarker(candidate.channelId);
+				} else {
+					// An unrecorded channel's reverted candidates (#2151 Step 6a,
+					// v1.1 item 9); a recorded channel's are among its earlier
+					// fundings.
+					this.watchRevertedCandidates(candidate.channelId);
 				}
-				for (const raw of store.finalSimpleCloseTransactions(id))
-					this.emit('broadcast:tx', raw);
-			}
-			// A later funding spent the opening's once a record exists: it is not
-			// handed to the backend again (#2151 Step 5b, section 8).
-			if (funding && !record) this.emit('broadcast:tx', funding);
-			if (exitToBroadcast) this.emit('broadcast:tx', exitToBroadcast);
-		}
+				if (
+					store.canUpdateFinalCommitments &&
+					currentKindOf(
+						store,
+						candidate.channelId,
+						session.assetEvidence ? 'asset' : 'plain'
+					) === 'plain'
+				) {
+					const id = candidate.channelId;
+					this.finalTransport?.restoreFinalSettlements(id);
+					for (const a of store.loadFinalSpliceAttempts(id)) {
+						if (a.aborted !== undefined) continue;
+						if (a.candidate) this.watchFinalSplice(id, a.candidate.funding);
+						if (a.funded && !a.adopted)
+							this.emit('broadcast:tx', Buffer.from(a.funded, 'hex'));
+					}
+					for (const raw of store.finalSimpleCloseTransactions(id))
+						this.emit('broadcast:tx', raw);
+				}
+				// A later funding spent the opening's once a record exists: it is not
+				// handed to the backend again (#2151 Step 5b, section 8).
+				if (funding && !record) this.emit('broadcast:tx', funding);
+				if (exitToBroadcast) this.emit('broadcast:tx', exitToBroadcast);
+			});
 	}
 
 	/**
