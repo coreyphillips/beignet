@@ -16,6 +16,7 @@ import {
 } from '../../src/lightning/storage/asset-splice-exit-proofs';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
+import { boundParticipant } from './helpers/final-opening-signing';
 
 describe('Splice lock, confirmed wallet receipt and offline recovery', function () {
 	this.timeout(30000);
@@ -432,6 +433,74 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			expect(verifies).to.equal(2);
 		});
 	});
+	for (const exit of [false, true])
+		it(`a start that cannot read one channel's splice journal${
+			exit ? ', its exit requested,' : ''
+		} reports that channel and restores the other (#2222)`, () => {
+			const { store, party } = f.devices[0];
+			const other = fs.mkdtempSync(path.join(dir, 'other-'));
+			const g = setupAssetSpliceProofs(other, undefined, 4, {
+				device: {
+					...f.devices[0],
+					party: boundParticipant(party.root, 3, party.binding)
+				},
+				keyIndex: 3
+			});
+			try {
+				g.fundOpening();
+				for (const x of [f, g]) {
+					x.retain(0);
+					x.sign(0, x.context(0));
+				}
+				// The channel listed first is the one that does not read.
+				const [held, live] =
+					store.loadFinalOpenings()[0].channelId === f.id ? [f, g] : [g, f];
+				if (exit)
+					store.requestFinalOpeningExit(
+						held.id,
+						held.terms[0].parent.getHash(),
+						held.terms[0].parentIndex
+					);
+				const manager = new ChannelManager({
+					finalOpening: { storage: store, root: party.root },
+					persistence: { persist: () => 'committed' }
+				} as unknown as IChannelManagerConfig);
+				const read = store.readAssetSpliceJournal.bind(store);
+				store.readAssetSpliceJournal = ((id: string) => {
+					if (id === held.id) throw new Error('disk I/O error');
+					return read(id);
+				}) as typeof store.readAssetSpliceJournal;
+				const reports: string[] = [],
+					watched: string[] = [];
+				manager.on('error', (id: Buffer | null, message: string) =>
+					reports.push(id?.toString('hex') + ': ' + message)
+				);
+				manager.on('watch:final-opening', (id: Buffer, txid: string) =>
+					watched.push(id.toString('hex') + ': ' + txid)
+				);
+				manager.restoreFinalOpeningBroadcasts();
+				expect(reports).to.deep.equal([held.id + ': disk I/O error']);
+				// The held channel's funding is not watched without its splice: a
+				// spend by that splice would be read as a close.
+				const { parent, candidate } = live.evidence(0);
+				expect(watched).to.have.members([
+					live.id + ': ' + parent.fundingTxid,
+					live.id + ': ' + candidate.fundingTxid
+				]);
+				const id = Buffer.from(live.id, 'hex');
+				manager.handleFundingSpent(
+					id,
+					Transaction.fromHex(candidate.funding.fundingTxHex),
+					20,
+					Buffer.alloc(0)
+				);
+				expect(manager.finalOpeningInfo(id)[0].state).not.to.equal(
+					ChannelState.FORCE_CLOSED
+				);
+			} finally {
+				g.devices[1].store.close();
+			}
+		});
 	it('treats an observed splice as funding and force closes the proven unspent candidate below lock depth', async () => {
 		const { store, party } = f.devices[0],
 			e = f.evidence(0);

@@ -13272,6 +13272,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					timestamp: Date.now()
 				});
 			}
+			// An error listener may have destroyed the node.
+			if (!this.isCurrentChainStartup(generation)) return;
 			this.restorePendingFundingFromChannels();
 			this.retryPendingFundingBroadcasts();
 			this.retryPendingSpliceBroadcasts();

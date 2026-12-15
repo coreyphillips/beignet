@@ -13165,30 +13165,38 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * their watches, settlements and rebroadcasts.
 	 */
 	restoreFinalOpeningBroadcasts(): void {
-		const contained = (id: string | null, run: () => void): void => {
+		const contained = (id: string | null, run: () => void): boolean => {
 			try {
 				run();
+				return true;
 			} catch (error) {
 				this.emitContained(
 					'error',
 					id === null ? null : Buffer.from(id, 'hex'),
 					error instanceof Error ? error.message : String(error)
 				);
+				return false;
 			}
 		};
-		contained(null, (): void => this.restoreAssetSpliceWatches());
+		const openings =
+			this.config.finalOpening?.storage.loadFinalOpenings() ?? [];
+		// A channel whose splice watches did not restore is left out below: with
+		// its funding watched alone, its own splice would be read as a close.
+		const ids = openings
+			.map((o) => o.channelId)
+			.filter((id) =>
+				contained(id, (): void => this.restoreAssetSpliceWatches(id))
+			);
 		// Released conversion candidates (#2151 Step 4c1, 8.3): the watch, and
 		// the rebroadcast of a funded one.
 		contained(null, (): void => this.assetConversion?.restoreReleased());
-		for (const {
-			candidate,
-			session,
-			funding,
-			exitToBroadcast
-		} of this.config.finalOpening?.storage.loadFinalDaemonOpenings() ?? [])
-			contained(candidate.channelId, (): void => {
-				this.watchFinalOpening(candidate);
+		for (const id of ids)
+			contained(id, (): void => {
 				const store = this.config.finalOpening!.storage;
+				const opening = store.loadFinalDaemonOpening(id);
+				if (!opening) return;
+				const { candidate, session, funding, exitToBroadcast } = opening;
+				this.watchFinalOpening(candidate);
 				// The latest record's funding (#2151 Step 5a, 6.1), once: a released
 				// entry that watches the same output keeps its own watch.
 				const record = channelTypeRecordsOf(store, candidate.channelId).at(-1);
@@ -13239,7 +13247,6 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						session.assetEvidence ? 'asset' : 'plain'
 					) === 'plain'
 				) {
-					const id = candidate.channelId;
 					this.finalTransport?.restoreFinalSettlements(id);
 					for (const a of store.loadFinalSpliceAttempts(id)) {
 						if (a.aborted !== undefined) continue;

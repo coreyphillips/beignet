@@ -524,12 +524,16 @@ describe('Restore by type: a plain channel of a generation 6 wallet (#2151 Step 
 						afterCrash: () => {
 							p.stores[0].close();
 							const store = SqliteStorage.openFinalWallet(file, p.bindings![0]);
+							const openings = store.loadFinalOpenings.bind(store);
 							const listed = store.loadFinalDaemonOpenings.bind(store);
-							const heldFirst = (o: {
-								candidate: { channelId: string };
-							}): number => (o.candidate.channelId === p.id ? 0 : 1);
+							const heldFirst = (o: { channelId: string }): number =>
+								o.channelId === p.id ? 0 : 1;
+							store.loadFinalOpenings = (): ReturnType<typeof openings> =>
+								openings().sort((a, b) => heldFirst(a) - heldFirst(b));
 							store.loadFinalDaemonOpenings = (): ReturnType<typeof listed> =>
-								listed().sort((a, b) => heldFirst(a) - heldFirst(b));
+								listed().sort(
+									(a, b) => heldFirst(a.candidate) - heldFirst(b.candidate)
+								);
 							p.stores[0] = store;
 						}
 					});

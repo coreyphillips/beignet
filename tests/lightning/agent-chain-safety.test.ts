@@ -191,6 +191,16 @@ describe('Fix 1.1: Wire startReconnectMonitor in LightningNode', () => {
 			'CHAIN_RESTORE_WATCH_FAILED: Failed to restore final opening watches: disk I/O error'
 		);
 		node.destroy();
+
+		// A listener that destroys the node on that report ends the startup.
+		reconnectMonitorStarted = false;
+		const ended = createTestNode({ chainBackend: backend });
+		ended.on('node:error', () => ended.destroy());
+		ended.getChannelManager().restoreFinalOpeningBroadcasts = (): void => {
+			throw new Error('disk I/O error');
+		};
+		await ended.startChainWatcher();
+		expect(reconnectMonitorStarted).to.equal(false);
 	});
 
 	it('reconnect monitor triggers resubscribeAll after ping failure', async () => {
