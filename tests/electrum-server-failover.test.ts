@@ -1681,9 +1681,10 @@ describe('Electrum reconnect header reorg reconciliation (issue #496)', () => {
 		socketIsDead = true;
 		await electrum.connectToElectrum({ servers: serverA });
 		await flush();
-		expect(walletHeader.reorgChecks, 'the rollback was noticed').to.deep.equal([
-			true
-		]);
+		expect(
+			walletHeader.reorgChecks,
+			'the rollback was noticed, and handing it on tried once more'
+		).to.deep.equal([true, true]);
 
 		// The header write already replaced the height the rollback was read
 		// from, so nothing else would ever notice it again: the restore has to
@@ -1695,12 +1696,12 @@ describe('Electrum reconnect header reorg reconciliation (issue #496)', () => {
 		expect(
 			walletHeader.reorgChecks,
 			'and is reconciled again until it succeeds'
-		).to.deep.equal([true, true]);
+		).to.deep.equal([true, true, true]);
 
 		// Settled now: a later healthy poll reconciles nothing.
 		await pollConnection(electrum);
 		await flush();
-		expect(walletHeader.reorgChecks).to.deep.equal([true, true]);
+		expect(walletHeader.reorgChecks).to.deep.equal([true, true, true]);
 	});
 
 	it('keeps a header notification that overtook the subscribe response', async () => {
@@ -3065,6 +3066,47 @@ describe('Electrum reconnect after changes the socket missed (issue #808)', () =
 		expect(walletHeader.reorgChecks, 'growth is not a rollback').to.deep.equal(
 			[]
 		);
+	});
+
+	it('delivers a reported rollback only to the wallets it rolled back (issue #2231)', async () => {
+		const listen = (instance: Electrum): number[] => {
+			const heights: number[] = [];
+			instance.onReceive = (data): void => {
+				heights.push((data as Array<{ height: number }>)[0].height);
+			};
+			return heights;
+		};
+		const otherHeader = createWalletHeader();
+		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await other.connectToElectrum({ servers: serverA });
+		await flush();
+		// The other wallet holds a different block 100, not built on this 99.
+		const otherTip = Buffer.alloc(80, 7).toString('hex');
+		otherHeader.stored = {
+			height: 100,
+			hash: Block.fromHex(otherTip).getId(),
+			hex: otherTip
+		};
+		const heights = listen(electrum);
+		const otherHeights = listen(other);
+		refreshSpy.resetHistory();
+		messageSpy.resetHistory();
+
+		socketIsDead = true;
+		nextHeaderHeight = 99;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+
+		// For this wallet the server is only one block behind its tip.
+		expect(walletHeader.stored.height).to.equal(100);
+		expect(heights).to.deep.equal([]);
+		expect(newBlockHeights()).to.deep.equal([]);
+		expect(refreshSpy.callCount).to.equal(0);
+		// For the other one its tip is gone.
+		expect(otherHeader.stored.height).to.equal(99);
+		expect(otherHeights).to.deep.equal([99]);
 	});
 
 	it('does not deliver a reported tip again once a notification replaced it', async () => {
