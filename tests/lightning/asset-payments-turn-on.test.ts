@@ -33,8 +33,8 @@
  *   restart): after a restart R's journal read throws at every read: the
  *   status's `needed` reads the floor, 0, where the good read counted the
  *   decided HTLC, and the count's fault is reported once; S's commitment
- *   mined, R's watcher reports the same journal fault at the block and
- *   builds no claim of the channel.
+ *   mined, R reports the same journal fault as the channel's, its
+ *   watcher's start goes on (#2222), and it builds no claim of the channel.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -351,10 +351,10 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const m = w.receiver.manager as any;
 		const store = m.config.finalOpening.storage;
-		const real = store.loadFinalDaemonOpenings.bind(store);
+		const real = store.loadFinalOpenings.bind(store);
 		let reads = 0;
 		let throwing = false;
-		store.loadFinalDaemonOpenings = (...a: unknown[]): unknown => {
+		store.loadFinalOpenings = (...a: unknown[]): unknown => {
 			reads++;
 			if (throwing) throw new Error('test: the list cannot be read');
 			return real(...a);
@@ -377,7 +377,7 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 		expect(run(), 'switch on, no version, a throwing list').to.equal(off);
 	});
 
-	it("F1 (6, pin, green at base; control: the good read before the restart). R's journal read throws at every read after a restart: needed reads the floor, 0, and the fault is reported once; S's commitment mined, R's watcher reports the same fault and builds no claim", async () => {
+	it("F1 (6, pin, green at base; control: the good read before the restart). R's journal read throws at every read after a restart: needed reads the floor, 0, and the fault is reported once; S's commitment mined, R reports the same fault as the channel's and builds no claim", async () => {
 		await withPaymentsSwitch(async () => {
 			c = await sponsorWorld(s, { generation: 6, coins: { R: [50_000] } });
 			const R = c.R;
@@ -424,16 +424,15 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 				]);
 				await c.mine(parent);
 				await c.advanceTo(c.w.tip() + 1);
-				// The watcher reads the journal at its start too, so here the
-				// same fault reaches the host as its start's.
-				const watcherLines = after().filter((x) =>
-					x.startsWith('CHAIN_WATCHER')
+				// The watcher's start reads the journal too: the fault is the
+				// channel's, and the start goes on (#2222).
+				expect(after(), "the channel's fault").to.include(
+					'CHANNEL_ERROR ' + JOURNAL_FAULT
 				);
 				expect(
-					watcherLines.length > 0 &&
-						watcherLines.every((x) => x.endsWith(' ' + JOURNAL_FAULT)),
-					"the watcher's fault: " + JSON.stringify(watcherLines)
-				).to.equal(true);
+					after().filter((x) => x.startsWith('CHAIN_WATCHER')),
+					'the start goes on'
+				).to.deep.equal([]);
 				expect(
 					() => claimsOfNode(c!.node(R), c!.w.p.channelId, parent, 10),
 					"the builder on S's mined commitment"

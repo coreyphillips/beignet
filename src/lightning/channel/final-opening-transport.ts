@@ -149,12 +149,19 @@ export class FinalOpeningTransport {
 			held,
 			refusal
 		);
-		for (const {
-			candidate,
-			session,
-			exitToBroadcast
-		} of runtime.storage.loadFinalDaemonOpenings()) {
-			if (!exitToBroadcast) this.track(session.peer, candidate.channelId);
+		const { storage } = runtime;
+		for (const { channelId: id } of storage.loadFinalOpenings()) {
+			const session = storage.loadFinalOpeningSession(id);
+			if (!session) continue;
+			let exiting = false;
+			try {
+				exiting = !!storage.loadFinalDaemonOpening(id)?.exitToBroadcast;
+			} catch {
+				// One unreadable exit must not stop the node's construction. The
+				// channel stays tracked: the start and its reconnect read it again
+				// and report it.
+			}
+			if (!exiting) this.track(session.peer, id);
 		}
 	}
 

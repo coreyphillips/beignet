@@ -8,14 +8,22 @@ import { ChannelState } from '../../src/lightning/channel/types';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import type { IAuxiliaryDualFunding } from '../../src/lightning/channel/asset-opening-provider';
 import { AssetSpliceConfirmationCoordinator } from '../../src/lightning/channel/asset-splice-confirmation';
+import { nodeStorageView } from '../../src/cli/node-storage-view';
+import { Network } from '../../src/lightning/invoice/types';
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
+import { LightningNode } from '../../src/lightning/node/lightning-node';
+import type { IFundingProvider } from '../../src/lightning/node/types';
+import { bindFinalDaemonView } from '../../src/lightning/storage/final-daemon-admission';
 import {
 	loadAssetSpliceExitProofs,
 	recordAssetSpliceFundingPhase
 } from '../../src/lightning/storage/asset-splice-exit-proofs';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
+import { TestChain, TestChainBackend } from './helpers/auxiliary-chain';
+import { referenceProvider } from './helpers/auxiliary-pair';
 import { boundParticipant } from './helpers/final-opening-signing';
 
 describe('Splice lock, confirmed wallet receipt and offline recovery', function () {
@@ -434,10 +442,10 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 		});
 	});
 	for (const exit of [false, true])
-		it(`a start that cannot read one channel's splice journal${
+		it(`a node that cannot read one channel's splice journal${
 			exit ? ', its exit requested,' : ''
-		} reports that channel and restores the other (#2222)`, () => {
-			const { store, party } = f.devices[0];
+		} starts, reports that channel and restores the other (#2222)`, async () => {
+			const { store, party, seed, mnemonic } = f.devices[0];
 			const other = fs.mkdtempSync(path.join(dir, 'other-'));
 			const g = setupAssetSpliceProofs(other, undefined, 4, {
 				device: {
@@ -446,6 +454,7 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 				},
 				keyIndex: 3
 			});
+			let node: LightningNode | undefined;
 			try {
 				g.fundOpening();
 				for (const x of [f, g]) {
@@ -461,15 +470,42 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 						held.terms[0].parent.getHash(),
 						held.terms[0].parentIndex
 					);
-				const manager = new ChannelManager({
-					finalOpening: { storage: store, root: party.root },
-					persistence: { persist: () => 'committed' }
-				} as unknown as IChannelManagerConfig);
 				const read = store.readAssetSpliceJournal.bind(store);
 				store.readAssetSpliceJournal = ((id: string) => {
 					if (id === held.id) throw new Error('disk I/O error');
 					return read(id);
 				}) as typeof store.readAssetSpliceJournal;
+				// The whole node: its construction lists the openings for the
+				// transport, the aliases and the payment deliveries.
+				const storage = nodeStorageView(store);
+				const chainBackend = new TestChainBackend(new TestChain());
+				const fundingProvider = {
+					resolveFinalOpeningInputs: async () => [],
+					supportsFixedOutputFees: () => true
+				} as unknown as IFundingProvider;
+				bindFinalDaemonView(storage, party.root, fundingProvider, chainBackend);
+				const versions: Record<PropertyKey, unknown> = {
+					version: 1,
+					assetSplicePaymentsVersion: 1
+				};
+				node = LightningNode.fromMnemonic(mnemonic, {
+					network: Network.REGTEST,
+					seed,
+					storage,
+					chainBackend,
+					fundingProvider,
+					peerStorageEnabled: false,
+					auxiliaryChannels: {
+						provider: referenceProvider(),
+						resolveIncoming: () => undefined,
+						// Every host method there is, none of which answers.
+						dualFunding: new Proxy(versions, {
+							get: (v, k): unknown =>
+								v[k] ?? (async (): Promise<void> => undefined)
+						}) as unknown as IAuxiliaryDualFunding
+					}
+				});
+				const manager = node.getChannelManager();
 				const reports: string[] = [],
 					watched: string[] = [];
 				manager.on('error', (id: Buffer | null, message: string) =>
@@ -478,7 +514,9 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 				manager.on('watch:final-opening', (id: Buffer, txid: string) =>
 					watched.push(id.toString('hex') + ': ' + txid)
 				);
-				manager.restoreFinalOpeningBroadcasts();
+				// The start runs on from the constructor.
+				for (let i = 0; i < 500 && watched.length < 2; i++)
+					await new Promise(setImmediate);
 				expect(reports).to.deep.equal([held.id + ': disk I/O error']);
 				// The held channel's funding is not watched without its splice: a
 				// spend by that splice would be read as a close.
@@ -498,6 +536,7 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 					ChannelState.FORCE_CLOSED
 				);
 			} finally {
+				node?.destroy();
 				g.devices[1].store.close();
 			}
 		});

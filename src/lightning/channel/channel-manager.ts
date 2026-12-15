@@ -3395,19 +3395,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				1
 		)
 			return;
-		for (const { candidate } of storage.loadFinalDaemonOpenings())
+		for (const { channelId } of storage.loadFinalOpenings())
 			try {
-				if (this.assetPaymentsChannel(candidate.channelId)) {
+				if (this.assetPaymentsChannel(channelId)) {
 					// Its first reestablish tells the node (#2187 Step 4b, section 1).
-					this.assetPaymentsRestored.add(candidate.channelId);
-					this.assetUpdates.deliver(candidate.channelId);
+					this.assetPaymentsRestored.add(channelId);
+					this.assetUpdates.deliver(channelId);
 				}
 			} catch (err) {
 				// It runs inside the node's restore: one unreadable channel is
 				// reported, and the others and the start go on (#2187 Step 3b).
 				this.emitContained(
 					'error',
-					Buffer.from(candidate.channelId, 'hex'),
+					Buffer.from(channelId, 'hex'),
 					err instanceof Error ? err.message : String(err)
 				);
 			}
@@ -3487,24 +3487,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): { channelId: Buffer; local?: Buffer; peer?: Buffer }[] {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage) return [];
-		const opening = id && storage.loadFinalDaemonOpening(id.toString('hex'));
-		const openings = id
-			? opening
-				? [opening]
-				: []
-			: storage.loadFinalDaemonOpenings();
+		// By session, with no exit read: the node's construction lists these, and
+		// one channel's unreadable exit must not stop it.
+		const ids = (
+			id
+				? [id.toString('hex')]
+				: storage.loadFinalOpenings().map((o) => o.channelId)
+		).filter((hex) => !!storage.loadFinalOpeningSession(hex));
 		const aliasOf = (ready: Buffer | null): Buffer | undefined =>
 			ready ? decodeChannelReadyMessage(ready).shortChannelId : undefined;
-		return openings.map(
-			({ candidate }): { channelId: Buffer; local?: Buffer; peer?: Buffer } => {
-				const local = aliasOf(
-					storage.loadFinalLocalChannelReady(candidate.channelId)
-				);
-				const peer = aliasOf(
-					storage.loadFinalPeerChannelReady(candidate.channelId)
-				);
+		return ids.map(
+			(hex): { channelId: Buffer; local?: Buffer; peer?: Buffer } => {
+				const local = aliasOf(storage.loadFinalLocalChannelReady(hex));
+				const peer = aliasOf(storage.loadFinalPeerChannelReady(hex));
 				return {
-					channelId: Buffer.from(candidate.channelId, 'hex'),
+					channelId: Buffer.from(hex, 'hex'),
 					...(local && { local }),
 					...(peer && { peer })
 				};
