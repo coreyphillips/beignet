@@ -7683,11 +7683,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 
 	/**
 	 * 'htlc:claimed-onchain' for each received HTLC output `spendingTx` spends
-	 * with the preimage in its witness. Only our own success path reveals it,
-	 * so this is our claim, confirmed. A preimage we already knew teaches the
-	 * monitor nothing, so no preimage:learned marks it. Runs on every report,
-	 * including the re-report each restart makes of a recorded spend, so a
-	 * listener must be idempotent and gets a second chance after a crash.
+	 * with the preimage in its witness, other than the peer's HTLC-timeout,
+	 * which can carry it too: what is left is our claim, confirmed. A
+	 * preimage we already knew teaches the monitor nothing, so no
+	 * preimage:learned marks it. Runs on every report, including the
+	 * re-report each restart makes of a recorded spend, so a listener must
+	 * be idempotent and gets a second chance after a crash.
 	 */
 	private _emitReceivedHtlcClaims(
 		channelId: Buffer,
@@ -7708,7 +7709,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const preimage = (input.witness ?? []).find(
 				(el) => el.length === 32 && sha256(el).equals(paymentHash)
 			);
-			if (!preimage) continue;
+			if (!preimage || monitor.isPeerHtlcTimeout(output!, input, spendingTx))
+				continue;
 			this.emit(
 				'htlc:claimed-onchain',
 				channelId,

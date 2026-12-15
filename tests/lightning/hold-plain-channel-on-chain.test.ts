@@ -74,12 +74,17 @@ function makeBasepoints(seed: Buffer): IChannelBasepoints {
 	};
 }
 
-function createNode(seedId: number, taproot: boolean): LightningNode {
+function createNode(
+	seedId: number,
+	taproot: boolean,
+	anchors = true
+): LightningNode {
 	const seed = makeSeed(seedId);
 	const keyed = (tag: Buffer): Buffer =>
 		crypto.createHash('sha256').update(seed).update(tag).digest();
 	const config: INodeConfig = {
 		preferTaproot: taproot,
+		preferAnchors: anchors,
 		nodePrivateKey: keyed(Buffer.from('node-identity')),
 		network: Network.REGTEST,
 		channelConfig: { ...DEFAULT_CHANNEL_CONFIG },
@@ -239,6 +244,8 @@ interface IScene {
 interface ISceneOptions {
 	closer?: 'alice' | 'bob';
 	taproot?: boolean;
+	/** False for a static_remotekey channel. */
+	anchors?: boolean;
 	amountMsat?: bigint;
 	/** The channel each part is paid over (index into the channels opened). */
 	parts?: number[];
@@ -248,8 +255,9 @@ function scene(seed: number, options: ISceneOptions = {}): IScene {
 	const parts = options.parts ?? [0];
 	const taproot = options.taproot === true;
 	const amountMsat = options.amountMsat ?? 5_000_000n;
-	const alice = createNode(seed, taproot);
-	const bob = createNode(seed + 1, taproot);
+	const anchors = options.anchors !== false;
+	const alice = createNode(seed, taproot, anchors);
+	const bob = createNode(seed + 1, taproot, anchors);
 	connectNodes(alice, bob);
 	alice.handleNewBlock(CLOSED_AT - 1);
 	bob.handleNewBlock(CLOSED_AT - 1);
@@ -462,6 +470,54 @@ async function settleAndClaim(
 	const claim = s.sent.find((tx) => spends(tx, out));
 	expect(claim, 'claim').to.not.equal(undefined);
 	return claim!;
+}
+
+/**
+ * Alice's own HTLC-timeout of the HTLC behind `out`, on her commitment,
+ * with the preimage in place of her signature. Bob's presigned signature
+ * alone opens the offered HTLC's preimage branch, and the output still
+ * goes to Alice's second-level output.
+ */
+function aliceTimeoutWithPreimage(
+	s: IScene,
+	out: ITrackedOutput
+): bitcoin.Transaction {
+	const own = s.alice
+		.getChannelManager()
+		.getMonitor(s.channelIds[0])!
+		.getTrackedOutputs()
+		.find(
+			(o) =>
+				o.outputType === OutputType.OFFERED_HTLC &&
+				o.txid === out.txid &&
+				o.outputIndex === out.outputIndex
+		);
+	expect(own?.sweepTxHex, "Alice's HTLC-timeout").to.be.a('string');
+	const tx = bitcoin.Transaction.fromHex(own!.sweepTxHex!);
+	const index = tx.ins.findIndex(
+		(input) =>
+			Buffer.from(input.hash).reverse().toString('hex') === out.txid &&
+			input.index === out.outputIndex
+	);
+	// <> <bob's signature> <alice's signature> <> <script>
+	const [, bobSignature, , , script] = tx.ins[index].witness;
+	tx.ins[index].witness = [bobSignature, s.preimage, script];
+	// Bob's signature is good for this spend under the preimage branch.
+	const { signature, hashType } = bitcoin.script.signature.decode(bobSignature);
+	const bobHtlcKey = bitcoin.script
+		.decompile(script)!
+		.find(
+			(chunk): chunk is Buffer => Buffer.isBuffer(chunk) && chunk.length === 33
+		)!;
+	const digest = tx.hashForWitnessV0(
+		index,
+		script,
+		Number(out.amount),
+		hashType
+	);
+	expect(ecc.verify(digest, bobHtlcKey, signature), 'signature').to.equal(true);
+	expect(tx.locktime).to.equal(out.cltvExpiry);
+	return tx;
 }
 
 // ─────────────── Tests ───────────────
@@ -682,6 +738,64 @@ describe('A hold on a plain channel on the chain is left to the chain', function
 		expect(rowBytes() - before, 'row growth').to.be.at.most(parts * 500);
 		expectSettledByChain(s, CLOSED_AT + 2 + 99);
 	});
+
+	for (const [name, anchors, seed] of [
+		['H15a', true, 7671],
+		['H15b', false, 7681]
+	] as const) {
+		it(`${name} (${
+			anchors ? 'anchors' : 'static_remotekey'
+		}): a cancel, then Alice's HTLC-timeout with the preimage in place of her signature: CANCELLED`, () => {
+			const s = scene(seed, { closer: 'alice', anchors });
+			const paid: string[] = [];
+			for (const event of ['invoice:settled', 'payment:received']) {
+				s.bob.on(event as 'payment:received', () => paid.push(event));
+			}
+			expect(s.bob.cancelHoldInvoice(s.hash)).to.equal(null);
+			const [out] = receivedOutputs(s);
+			const timeout = aliceTimeoutWithPreimage(s, out);
+			blocks(s, CLOSED_AT + 1, s.expiry + 1);
+			expect(holdState(s)).to.equal('ACCEPTED');
+			reportSpend(s, [out], timeout, s.expiry + 1);
+			// Both records of the spend say it showed Bob no preimage.
+			const [spent] = receivedOutputs(s);
+			expect(spent.receivedHtlcSpendShown).to.deep.equal({
+				txid: timeout.getId(),
+				preimage: false
+			});
+			expect(spent.receivedHtlcSpend).to.deep.equal({ txid: timeout.getId() });
+			blocks(s, s.expiry + 2, s.expiry + 100);
+			expect(holdState(s), 'the spend 99 deep').to.equal('ACCEPTED');
+			blocks(s, s.expiry + 101, s.expiry + 130);
+			expect(holdState(s)).to.equal('CANCELLED');
+			expect(s.bob.getPayment(s.hash)?.status).to.equal(PaymentStatus.FAILED);
+			expect(s.bob.listHeldHtlcs()).to.deep.equal([]);
+			expect(s.events).to.deep.equal(['hold:cancelled']);
+			expect(paid).to.deep.equal([]);
+			expect(s.errors, 'node errors').to.deep.equal([]);
+		});
+	}
+
+	for (const [name, anchors, seed] of [
+		['H16a', true, 7691],
+		['H16b', false, 7701]
+	] as const) {
+		it(`${name} (${
+			anchors ? 'anchors' : 'static_remotekey'
+		}): a settle after Alice's close, and Bob's own claim on her commitment: SETTLED`, async () => {
+			const s = scene(seed, { closer: 'alice', anchors });
+			const [out] = receivedOutputs(s);
+			expect(s.bob.settleHeldHtlc(s.hash, s.preimage), 'settle').to.equal(true);
+			await settle();
+			// On an anchor channel the claim waits a block for its CSV of 1.
+			s.bob.handleNewBlock(CLOSED_AT + 1);
+			await settle();
+			const claim = s.sent.find((tx) => spends(tx, out));
+			expect(claim, 'claim').to.not.equal(undefined);
+			reportSpend(s, [out], claim!, CLOSED_AT + 2);
+			expectSettledByChain(s, CLOSED_AT + 2 + 99);
+		});
+	}
 
 	for (const [name, how, seed] of [
 		['H11', 'settle', 7631],

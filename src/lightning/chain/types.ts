@@ -169,7 +169,10 @@ export interface ITrackedOutput {
 	resolutionTxid?: string;
 	/** The transaction that spent an output of an asset channel, as seen on chain. */
 	resolutionTxHex?: string;
-	/** Witness evidence bound to a spend of our received HTLC on a current commitment. */
+	/**
+	 * Witness evidence bound to a spend of our received HTLC on a current
+	 * commitment. No preimage for the peer's HTLC-timeout, which can carry it.
+	 */
 	receivedHtlcSpend?: {
 		txid: string;
 		preimage?: string;
@@ -177,7 +180,8 @@ export interface ITrackedOutput {
 	/**
 	 * Of an HTLC an ordinary channel received, on a current commitment: the
 	 * spend's txid, and whether that output's own input showed the preimage
-	 * (ChainMonitor.receivedPlainHtlcEndings).
+	 * (ChainMonitor.receivedPlainHtlcEndings). The peer's HTLC-timeout shows
+	 * none, even with the preimage in its witness.
 	 */
 	receivedHtlcSpendShown?: { txid: string; preimage: boolean };
 	/** Block height when the sweep was broadcast */

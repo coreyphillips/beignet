@@ -42,7 +42,12 @@ import {
 } from './output-resolver';
 import { csvFromToLocalScript } from '../script/commitment';
 import type { IChannelState } from '../channel/channel-state';
-import { HtlcDirection, HtlcState, isAnchorChannel } from '../channel/types';
+import {
+	HtlcDirection,
+	HtlcState,
+	isAnchorChannel,
+	isTaprootChannel
+} from '../channel/types';
 import {
 	auxiliaryCommitmentView,
 	auxiliarySweepDataOf,
@@ -1314,13 +1319,16 @@ export class ChainMonitor {
 				);
 				const witness = input?.witness ?? [];
 				if (
+					!input ||
 					!witness.length ||
 					!Buffer.from(witness[witness.length - 1]).equals(spent.witnessScript)
 				)
 					continue;
-				const preimage = witness.find(
-					(el) => el.length === 32 && sha256(el).equals(spent.paymentHash!)
-				);
+				const preimage = this.isPeerHtlcTimeout(spent, input, spendingTx)
+					? undefined
+					: witness.find(
+							(el) => el.length === 32 && sha256(el).equals(spent.paymentHash!)
+					  );
 				spent.receivedHtlcSpend = {
 					txid: spendingTx.getId(),
 					...(preimage
@@ -3040,6 +3048,8 @@ export class ChainMonitor {
 	/**
 	 * Whether the input of `spend` that takes the output shows the preimage
 	 * of the output's payment hash. Undefined with no such input or hash.
+	 * The peer's HTLC-timeout shows none, even with the preimage in its
+	 * witness (isPeerHtlcTimeout).
 	 */
 	private _inputShowsPreimage(
 		output: ITrackedOutput,
@@ -3053,9 +3063,53 @@ export class ChainMonitor {
 				Buffer.from(candidate.hash).reverse().toString('hex') === output.txid
 		);
 		if (!input) return undefined;
+		if (this.isPeerHtlcTimeout(output, input, spend)) return false;
 		return input.witness.some(
 			(element): boolean =>
 				element.length === 32 && sha256(element).equals(paymentHash)
+		);
+	}
+
+	/**
+	 * Whether `input` of `spend`, taking an HTLC this node received off the
+	 * peer's current commitment, is the peer's own HTLC-timeout. Off
+	 * taproot, the signature this node gave for that HTLC-timeout also
+	 * opens the preimage branch, so a peer that knows the preimage can show
+	 * it there while the output still goes to the peer.
+	 *
+	 * This node's own claim is signed SIGHASH_ALL with nLockTime 0. The
+	 * peer's HTLC-timeout carries this node's SINGLE|ANYONECANPAY signature
+	 * on an anchor channel, and elsewhere is the presigned transaction
+	 * itself (nLockTime at the expiry, sequence 0).
+	 */
+	isPeerHtlcTimeout(
+		output: ITrackedOutput,
+		input: bitcoin.Transaction['ins'][number],
+		spend: bitcoin.Transaction
+	): boolean {
+		if (
+			output.outputType !== OutputType.RECEIVED_HTLC ||
+			output.isSecondLevelHtlc ||
+			this._commitmentBroadcast?.commitmentType !==
+				CommitmentType.THEIR_CURRENT_COMMITMENT ||
+			isTaprootChannel(this._channelState.channelType)
+		) {
+			return false;
+		}
+		const signature = input.witness[0];
+		if (isAnchorChannel(this._channelState.channelType)) {
+			return (
+				signature !== undefined &&
+				signature.length > 0 &&
+				signature[signature.length - 1] ===
+					(bitcoin.Transaction.SIGHASH_SINGLE |
+						bitcoin.Transaction.SIGHASH_ANYONECANPAY)
+			);
+		}
+		return (
+			input.sequence === 0 &&
+			output.cltvExpiry !== undefined &&
+			spend.locktime === output.cltvExpiry
 		);
 	}
 

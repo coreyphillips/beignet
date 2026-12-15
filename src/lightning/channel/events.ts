@@ -192,7 +192,7 @@ export interface ChannelManagerEvents {
 		reason: Buffer,
 		malformedCode: number | undefined
 	) => void;
-	/** A confirmed spend of a received HTLC output revealed its preimage; repeats when the spend is re-reported. */
+	/** Our confirmed claim of a received HTLC output revealed its preimage; repeats when the spend is re-reported. */
 	'htlc:claimed-onchain': (
 		channelId: Buffer,
 		paymentHash: Buffer,

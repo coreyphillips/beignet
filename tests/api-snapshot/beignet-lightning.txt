@@ -894,6 +894,7 @@ method chain.ChainMonitor.htlcEndedOnChainForGood(direction: channel.HtlcDirecti
 method chain.ChainMonitor.isCommitmentConfirmed(): boolean
 method chain.ChainMonitor.isCommitmentReverifyPending(): boolean
 method chain.ChainMonitor.isFullyResolved(): boolean
+method chain.ChainMonitor.isPeerHtlcTimeout(output: chain.ITrackedOutput, input: bitcoinjs-lib#Transaction['ins'][number], spend: bitcoinjs-lib#Transaction): boolean
 method chain.ChainMonitor.keepDeadlineFeeCoins(on: boolean): void
 method chain.ChainMonitor.noteAuxiliaryAbsentHtlcRecorded(offered: boolean, htlcId: bigint): void
 method chain.ChainMonitor.noteAuxiliaryHtlcEndingRecorded(txid: string, outputIndex: number): void
