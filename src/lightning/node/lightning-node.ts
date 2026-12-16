@@ -1553,7 +1553,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	// an entry is never removed (the lookup asks the channel each time).
 	private finalScidToChannelId: Map<string, Buffer> = new Map();
 	// #2187 Step 1, section 7 and NIT 1: the policy each final channel's peer
-	// sent in its direct channel_update, by channel id hex. Memory only.
+	// sent in its direct channel_update, by channel id hex. Memory only: the
+	// peer sends it again at each reconnect.
 	private finalPeerPolicies: Map<
 		string,
 		{
@@ -5790,8 +5791,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * HTLCs now or once the peer is back, and how many each holds at once
 	 * (#2187 Step 4b, section 10).
 	 */
-	private profileChannelsTakingHtlcs(peerHex: string): number[] {
-		const taking: number[] = [];
+	private profileChannelsTakingHtlcs(
+		peerHex: string
+	): { channelId: Buffer; maxHtlcs: number }[] {
+		const taking: { channelId: Buffer; maxHtlcs: number }[] = [];
 		for (const channelId of this.profileCandidates()) {
 			const receiving = this.channelManager.assetPaymentsReceiving(channelId);
 			if (
@@ -5799,7 +5802,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				(receiving.now || receiving.later) &&
 				this.channelManager.getPeerForChannel(channelId) === peerHex
 			)
-				taking.push(receiving.maxHtlcs);
+				taking.push({ channelId, maxHtlcs: receiving.maxHtlcs });
 		}
 		return taking;
 	}
@@ -7153,13 +7156,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.channelManager.on(
 			'channel:final-usable',
 			(channelId: Buffer): void => {
-				const local = this.registerFinalChannelScid(channelId);
-				if (local) this.adoptEarlyFinalPeerUpdate(channelId, local);
-				this.sendPrivateChannelPolicy(channelId);
+				this.exchangeFinalPolicy(channelId);
 				setImmediate((): void => {
 					if (!this._destroyed) this.settleForwardsOwedUpstream(channelId);
 				});
 			}
+		);
+		// #2238: an asset channel of the private splice profile does the same.
+		this.channelManager.on('channel:asset-usable', (channelId: Buffer): void =>
+			this.exchangeFinalPolicy(channelId)
 		);
 		this.channelManager.on('channel:ready', (channelId: Buffer) => {
 			this.registerChannelScids(channelId);
@@ -16019,14 +16024,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return out;
 	}
 
+	/**
+	 * A final channel is usable on this connection: enter the alias its peer
+	 * names it by, take the update that may have come before it, and send ours.
+	 */
+	private exchangeFinalPolicy(channelId: Buffer): void {
+		const local = this.registerFinalChannelScid(channelId);
+		if (local) this.adoptEarlyFinalPeerUpdate(channelId, local);
+		this.sendPrivateChannelPolicy(channelId);
+	}
+
 	private sendPrivateChannelPolicy(channelId: Buffer): void {
 		const channel = this.channelManager.getChannel(channelId);
-		// A plain final channel's peer learns our policy the same way (#2187
-		// Step 1, section 7).
+		// A final channel's peer learns our policy the same way (#2187 Step 1,
+		// section 7; #2238 for an asset channel).
 		if (
 			channel
 				? !channel.getFullState().announceChannel
-				: !!this.finalStatusOf(channelId.toString('hex'))
+				: !!this.finalStatusOf(channelId.toString('hex')) ||
+				  this.profileOutChannel(channelId)
 		) {
 			// Private peers cannot learn our fees from public gossip. Send the
 			// signed policy when the channel first becomes usable and after each
@@ -16110,9 +16126,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
-	 * #2187 Step 1, section 7: what our direct channel_update over a plain
-	 * final channel says: the peer's alias (the id the peer resolves), the
-	 * peer's HTLC minimum, the capacity, and the node's forwarding policy.
+	 * #2187 Step 1, section 7: what our direct channel_update over a final
+	 * channel says: the peer's alias (the id the peer resolves), the peer's
+	 * HTLC minimum, the capacity, and the node's forwarding policy. An asset
+	 * channel of the private splice profile (#2238) says the CLTV delta a
+	 * forward with an asset leg is held to, which is never under
+	 * ASSET_FORWARD_MIN_CLTV_DELTA.
 	 */
 	private finalUpdateTerms(channelId: Buffer):
 		| {
@@ -16124,15 +16143,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				htlcMaximumMsat: bigint;
 		  }
 		| undefined {
-		if (!this.finalStatusOf(channelId.toString('hex'))) return undefined;
-		// An update status implies the opening, so its listing has one row.
+		const asset = this.profileOutChannel(channelId);
+		if (!asset && !this.finalStatusOf(channelId.toString('hex')))
+			return undefined;
+		// Either implies the opening, so its listing has one row.
 		const info = this.channelManager.finalOpeningInfo(channelId)[0]!;
 		const policy = this.getForwardingPolicyForChannel(channelId);
 		return {
 			scid: this.channelManager.finalAliases(channelId)[0]?.peer,
 			feeBaseMsat: policy.feeBaseMsat,
 			feeProportionalMillionths: policy.feeProportionalMillionths,
-			cltvExpiryDelta: policy.cltvExpiryDelta,
+			cltvExpiryDelta: asset
+				? Math.max(policy.cltvExpiryDelta, ASSET_FORWARD_MIN_CLTV_DELTA)
+				: policy.cltvExpiryDelta,
 			htlcMinimumMsat: this.channelManager.finalRemoteHtlcMinimum(channelId),
 			htlcMaximumMsat: info.fundingSatoshis * 1000n
 		};
@@ -16208,7 +16231,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	private buildDirectChannelUpdate(channelId: Buffer): Buffer | null {
 		const channel = this.channelManager.getChannel(channelId);
-		// #2187 Step 1, section 7: a plain final channel's terms.
+		// #2187 Step 1, section 7: a final channel's terms.
 		const final = channel ? undefined : this.finalUpdateTerms(channelId);
 		if (!channel && !final) return null;
 		const scid = final
@@ -21023,7 +21046,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			...(options.fforVoucher || assetInvoice
 				? []
 				: this.getPrivateChannelRoutingHints()),
-			...(options.extraRoutingHints ?? [])
+			...(assetInvoice?.hints ?? options.extraRoutingHints ?? [])
 		];
 
 		// Warn if we have a NORMAL channel that could receive (has inbound) but
@@ -21163,11 +21186,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * option at fault. The host's hints are the invoice's whole way in, so
 	 * each hop is checked as the encoder writes it, and each hint must end
 	 * over an asset channel of the node: a plain HTLC over an ordinary
-	 * channel is the host's to refuse.
+	 * channel is the host's to refuse. `hints` are the host's, with the terms
+	 * the peer signed where it sent some (withPeerTerms).
 	 */
 	private assetInvoiceTerms(
 		options: ICreateInvoiceOptions
-	): { inParts: boolean } | undefined {
+	): { inParts: boolean; hints: IRoutingHintHop[][] } | undefined {
 		const field: unknown = options.assetInvoice;
 		if (field === undefined || field === null || field === false) {
 			return undefined;
@@ -21291,7 +21315,61 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				);
 			}
 		}
-		return { inParts: inParts !== false };
+		return {
+			inParts: inParts !== false,
+			hints: (hints as IRoutingHintHop[][]).map((hint) =>
+				this.withPeerTerms(hint)
+			)
+		};
+	}
+
+	/**
+	 * Issue #2238: a hint of an asset invoice with the fee and CLTV delta of
+	 * the direct channel_update its last hop's peer sent over an asset channel
+	 * of the private splice profile, or as given when the peer sent none. The
+	 * peer's node holds a forward to that policy whatever its host quoted, so
+	 * the update's terms replace the host's, lower or higher. The short
+	 * channel id stays the host's, since a quote is recognised by it.
+	 */
+	private withPeerTerms(hint: IRoutingHintHop[]): IRoutingHintHop[] {
+		const last = hint[hint.length - 1];
+		// Over an overlay channel the host has that channel's own update.
+		if (this.channelManager.getChannelsByScid(last.shortChannelId).length > 0)
+			return hint;
+		const peerHex = last.pubkey.toString('hex');
+		const taking = this.profileChannelsTakingHtlcs(peerHex);
+		const named = taking.filter(
+			({ channelId }) =>
+				this.channelManager
+					.finalAliases(channelId)[0]
+					?.peer?.equals(last.shortChannelId)
+		);
+		const terms: IForwardingPolicyTerms[] = [];
+		for (const { channelId } of named.length > 0 ? named : taking) {
+			const kept = this.finalPeerPolicies.get(channelId.toString('hex'));
+			if (kept) terms.push(kept);
+		}
+		if (terms.length === 0) return hint;
+		// A quote's id does not say which of its channels the peer will take, so
+		// the hint covers each: terms too low are refused there.
+		if (named.length === 0 && this.assetChannelsTakingHtlcs(peerHex).length > 0)
+			terms.push(last);
+		const most = (field: keyof IForwardingPolicyTerms): number =>
+			Math.max(...terms.map((t) => t[field]));
+		return [
+			...hint.slice(0, -1),
+			{
+				...last,
+				feeBaseMsat: most('feeBaseMsat'),
+				feeProportionalMillionths: most('feeProportionalMillionths'),
+				// The kept update may be one from before a conversion to asset,
+				// which says the delta of a plain channel.
+				cltvExpiryDelta: Math.max(
+					most('cltvExpiryDelta'),
+					ASSET_FORWARD_MIN_CLTV_DELTA
+				)
+			}
+		];
 	}
 
 	/**
@@ -21378,7 +21456,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		// A channel of the private splice profile holds the fewer of the
 		// HTLCs either side accepts (#2187 Step 4b, section 10).
-		for (const maxHtlcs of this.profileChannelsTakingHtlcs(peerHex))
+		for (const { maxHtlcs } of this.profileChannelsTakingHtlcs(peerHex))
 			heldAtOnce += maxHtlcs;
 		return heldAtOnce >= 2;
 	}

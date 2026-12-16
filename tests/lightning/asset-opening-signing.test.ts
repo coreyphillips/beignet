@@ -256,6 +256,11 @@ describe('Original device dual-funded opening signatures', function () {
 				() => undefined,
 				(_id, error) => errors.push(error)
 			);
+			// #2238: told once both readies are in, and once a connection.
+			const usable: string[] = [];
+			Object.assign(wire, {
+				assetUsable: (channelId: string) => usable.push(channelId)
+			});
 			const tick = () => new Promise<void>((done) => setImmediate(done));
 			wire.opened(bob.binding.nodeId, id);
 			wire.queue(bob.binding.nodeId, id);
@@ -305,10 +310,12 @@ describe('Original device dual-funded opening signatures', function () {
 			expect(imports).to.deep.equal(['confirm']);
 			expect(sent).not.to.include(MessageType.CHANNEL_READY);
 			expect(!!a.loadFinalDaemonOpening(id)!.readyExchanged).to.equal(false);
+			expect(usable).to.deep.equal([]);
 			releaseImport!();
 			await tick();
 			expect(sent).to.include(MessageType.CHANNEL_READY);
 			expect(a.loadFinalDaemonOpening(id)!.readyExchanged).to.equal(true);
+			expect(usable).to.deep.equal([id]);
 			wire.invalidateAssetFundingAnchor(id);
 			wire.assetFundingAnchor(id, true, 200);
 			wire.assetFundingSpendable(id, true);
@@ -318,6 +325,7 @@ describe('Original device dual-funded opening signatures', function () {
 			releaseImport!();
 			await tick();
 			expect(wire.hasDepth(id)).to.equal(true);
+			expect(usable, 'the depth set again').to.deep.equal([id]);
 			wire.assetFundingAnchor(id, true, 199);
 			await tick();
 			expect(wire.hasDepth(id)).to.equal(false);

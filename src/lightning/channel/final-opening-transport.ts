@@ -56,6 +56,8 @@ interface IOpeningConnection {
 	peerReestablish?: Buffer;
 	deferred?: IFinalOpeningMessage[];
 	deferredSplice?: IFinalOpeningMessage[];
+	/** `assetUsable` was told on this connection. */
+	assetTold?: boolean;
 }
 
 /** The asset conversion's reconnect hooks (#2151 Step 4c1, section 11). */
@@ -138,7 +140,9 @@ export class FinalOpeningTransport {
 		/** The channel's updates are ready again (#2187 Step 1, section 1). */
 		private readonly usable?: (peer: string, id: string) => void,
 		/** The opening's depth is set (#2187 Step 7, 7c, 1.4 (a)). */
-		private readonly verified?: (id: string) => void
+		private readonly verified?: (id: string) => void,
+		/** An asset channel's ready is exchanged on this connection (#2238). */
+		private readonly assetUsable?: (id: string) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
@@ -201,6 +205,46 @@ export class FinalOpeningTransport {
 				opening.session.assetEvidence ? 'asset' : 'plain'
 			) === 'plain'
 		);
+	}
+
+	/** `updatesReady` for a channel whose current type is asset (#2238). */
+	private assetReady(id: string): boolean {
+		const connection = this.connections.get(id);
+		if (
+			!connection?.established ||
+			!connection.readySent ||
+			!this.confirmed.has(id)
+		)
+			return false;
+		const { storage } = this.runtime;
+		const opening = storage.loadFinalDaemonOpening(id);
+		return (
+			!!opening?.readyExchanged &&
+			!opening.exitToBroadcast &&
+			currentKindOf(
+				storage,
+				id,
+				opening.session.assetEvidence ? 'asset' : 'plain'
+			) === 'asset'
+		);
+	}
+
+	/**
+	 * Told once a connection, since a funding sample that expires and is
+	 * verified again sets the depth again.
+	 */
+	private tellAssetUsable(id: string): void {
+		const connection = this.connections.get(id);
+		if (!connection || connection.assetTold || !this.assetReady(id)) return;
+		connection.assetTold = true;
+		this.assetUsable?.(id);
+	}
+
+	/** A conversion adopted the channel's asset type on a live connection (#2238). */
+	assetAdopted(id: string): void {
+		const connection = this.connections.get(id);
+		if (connection) connection.assetTold = false;
+		this.tellAssetUsable(id);
 	}
 
 	/** The channel's latest `channel-type` record when it is of `kind` (#2151). */
@@ -364,7 +408,7 @@ export class FinalOpeningTransport {
 			this.commitments.deliverLocked(id);
 			// Told after the locked deliveries, so a listener reads them applied.
 			this.usable?.(connection.peer, id);
-		}
+		} else this.tellAssetUsable(id);
 	}
 
 	peers(): IterableIterator<string> {
@@ -1145,6 +1189,7 @@ export class FinalOpeningTransport {
 								connection.readySent = true;
 								this.resumeAssetSplice?.(peer, id, current);
 							}
+							this.tellAssetUsable(id);
 							return;
 						}
 					}

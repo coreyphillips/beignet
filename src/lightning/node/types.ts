@@ -1393,7 +1393,9 @@ export interface ICreateInvoiceOptions {
 	 * gives in `extraRoutingHints`. A build whose
 	 * `AUXILIARY_CHANNELS_API.surfaces` names `createInvoice:assetInvoice`
 	 * makes such an invoice carry only those hints, never one built from
-	 * the node's own channels, and offer basic_mpp only where its parts can
+	 * the node's own channels (a last hop over a channel of the private
+	 * splice profile at the fee and CLTV delta of the peer's channel_update,
+	 * once it sent one), and offer basic_mpp only where its parts can
 	 * be collected: the node collects the parts of an asset payment
 	 * (`IAuxiliaryChannelConfig.receiveInParts`), it is no hold invoice, its
 	 * hints all end at one peer whose asset channels can hold two HTLCs at

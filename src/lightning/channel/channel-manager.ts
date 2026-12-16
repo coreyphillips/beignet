@@ -1544,7 +1544,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(_peer, id): void =>
 					this.emitContained('channel:final-usable', Buffer.from(id, 'hex')),
 				// #2187 Step 7, 7c (1.4 (a)): the opening's depth.
-				(id): void => this.assetPaymentsFundingVerified(id, true)
+				(id): void => this.assetPaymentsFundingVerified(id, true),
+				(id): void => this.assetPaymentsUsable(id)
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -1824,6 +1825,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.restoreAssetSpliceWatches(id);
 					if (this.finalTransport?.updatesReady(id))
 						this.emitContained('channel:final-usable', Buffer.from(id, 'hex'));
+					else this.finalTransport?.assetAdopted(id);
 				}
 			});
 		}
@@ -12754,6 +12756,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.assetPaymentsAwaitingFunding.delete(id);
 		if (pump) this.assetUpdates?.fundingVerified(id);
 		this.emitContained('channel:restore-ready', Buffer.from(id, 'hex'));
+	}
+	/**
+	 * An asset channel of the private splice profile is ready on this
+	 * connection (#2238). Never throws: it runs inside the transport's queue,
+	 * where a throw would read as the peer's fault.
+	 */
+	private assetPaymentsUsable(id: string): void {
+		try {
+			if (!this.assetPaymentsChannel(id)) return;
+		} catch {
+			// Unreadable now: the next reconnect tells it.
+			return;
+		}
+		this.emitContained('channel:asset-usable', Buffer.from(id, 'hex'));
 	}
 	private assetUpdateHeight(id: string): number | undefined {
 		const height = this._currentBlockHeight;
