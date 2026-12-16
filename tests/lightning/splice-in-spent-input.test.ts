@@ -76,7 +76,14 @@ const outpoint = (coin: { tx_hash: string; tx_pos: number }): string =>
  * A wallet whose coin list is the stale cache, and a chain the server
  * answers from. Freezes are kept for real, so pledges can be read back.
  */
-function makeWallet(coins: Array<{ value: number; height?: number }>): {
+function makeWallet(
+	coins: Array<{
+		value: number;
+		height?: number;
+		/** Pay the script of the coin at this index (address reuse). */
+		sameScriptAs?: number;
+	}>
+): {
 	wallet: Record<string, unknown>;
 	cache: ICoin[];
 	frozen: Map<string, { freezeTag?: string }>;
@@ -100,13 +107,14 @@ function makeWallet(coins: Array<{ value: number; height?: number }>): {
 	const hexByTxid = new Map<string, string>();
 	const cache: ICoin[] = [];
 	coins.forEach((c, i): void => {
+		const k = c.sameScriptAs ?? i;
 		const key = ECPair.fromPrivateKey(
-			crypto.createHash('sha256').update(`spent-input-${i}`).digest(),
+			crypto.createHash('sha256').update(`spent-input-${k}`).digest(),
 			{ network }
 		);
 		const pubkey = Buffer.from(key.publicKey);
 		const payment = bitcoin.payments.p2wpkh({ pubkey, network });
-		const path = `m/84'/1'/0'/0/${i}`;
+		const path = `m/84'/1'/0'/0/${k}`;
 		wifByPath.set(path, key.toWIF());
 		const parent = new bitcoin.Transaction();
 		parent.version = 2;
@@ -236,14 +244,30 @@ function makeWallet(coins: Array<{ value: number; height?: number }>): {
 				addresses: Record<string, { scriptHash: string }>;
 				rejectFailedEntries?: boolean;
 			}): Promise<IResultLike> => {
-				const asked = Object.keys(params.addresses);
+				// The client asks for each entry's scriptHash field
+				// (key: 'scriptHash'); the record's keys only batch them.
+				const asked = Object.values(params.addresses).map(
+					(entry): string => entry.scriptHash
+				);
 				chain.reads.push(asked);
+				// A reselection that never ends only awaits resolved reads, so
+				// it would starve the timers and hang mocha: past any count of
+				// passes these wallets need, the read is refused instead.
+				if (chain.reads.length > 20)
+					return fail('more unspent-list reads than any selection needs');
 				// An entry the server did not answer is an Err only when the
 				// caller asks for that; otherwise it is left out of the list,
-				// as if the script held nothing.
+				// as if the script held nothing. The Err carries the failed
+				// entry as the client sent it (JSON.stringify of the batch
+				// entry, whose data is the address record).
 				if (chain.failWith)
 					return params.rejectFailedEntries
-						? fail(chain.failWith)
+						? fail(
+								JSON.stringify({
+									data: Object.values(params.addresses)[0],
+									result: { message: chain.failWith }
+								})
+						  )
 						: ok({ utxos: [], balance: 0 });
 				const utxos = [...unspent.values()].filter((u): boolean =>
 					asked.includes(u.scriptHash)
@@ -358,6 +382,9 @@ function injectChannel(manager: ChannelManager): {
 	return { channel, channelId: state.channelId };
 }
 
+/** What the read proves: the server does not list the outpoint unspent. */
+const NOT_LISTED = "no longer listed unspent by the wallet's server";
+
 const tick = (ms = 30): Promise<void> =>
 	new Promise((resolve): void => {
 		setTimeout(resolve, ms);
@@ -411,19 +438,43 @@ describe('Splice-in and a coin a confirmed anchor child spent (issue #2246)', fu
 			const message = await rejection(
 				provider.selectSpliceInputs(120_000n, 253)
 			);
-			expect(message).to.match(/insufficient wallet funds for splice-in/);
-			expect(message).to.include(outpoint(spent));
-			expect(message).to.match(/spent/);
+			expect(message).to.match(
+				/^insufficient wallet funds for splice-in: need \d+ sats \(amount \+ fee\), have 20000 sats/
+			);
+			expect(message).to.include(`; ${outpoint(spent)} ${NOT_LISTED}`);
+			expect([...w.frozen.keys()], 'nothing pledged').to.deep.equal([]);
+		});
+
+		it('says every spendable coin is spent, not "need 0 sats", when none is left', async function () {
+			const { provider, w, spent } = spentFixture([]);
+			const message = await rejection(
+				provider.selectSpliceInputs(120_000n, 253)
+			);
+			expect(message).to.equal(
+				`insufficient wallet funds for splice-in: the wallet's spendable coins are all spent: ${outpoint(
+					spent
+				)} ${NOT_LISTED}`
+			);
+			expect(message).not.to.include('need 0');
 			expect([...w.frozen.keys()], 'nothing pledged').to.deep.equal([]);
 		});
 
 		it('stops cleanly when the chain cannot be read, holding nothing', async function () {
-			const { provider, w } = spentFixture([300_000]);
+			const { provider, w, spent } = spentFixture([300_000]);
 			w.chain.failWith = 'server timed out';
 			const message = await rejection(
 				provider.selectSpliceInputs(120_000n, 253)
 			);
+			expect(message).to.match(
+				/^failed to check splice-in inputs against the chain: /
+			);
 			expect(message).to.include('server timed out');
+			// The failed entry rides in the error, which reaches node:error and
+			// the logs: it names the script hash only, never the coin's
+			// derivation path, address or public key.
+			expect(message).to.include(spent.scriptHash);
+			for (const secret of [spent.path, spent.address, spent.publicKey])
+				expect(message).not.to.include(secret);
 			expect([...w.frozen.keys()], 'nothing pledged').to.deep.equal([]);
 		});
 
@@ -435,6 +486,26 @@ describe('Splice-in and a coin a confirmed anchor child spent (issue #2246)', fu
 			const provider = new WalletFundingProvider(w.wallet as never);
 			const { inputs } = await provider.selectSpliceInputs(120_000n, 253);
 			expect(selected(inputs)).to.deep.equal([outpoint(w.cache[0])]);
+		});
+
+		it('judges each coin of a reused script by its own outpoint, at whatever height the server lists it', async function () {
+			// Coin 1 pays coin 0's script. The child spent coin 0 only, and
+			// the server lists coin 1 at another height than the cache holds
+			// (mined again after a reorg): it is unspent, and funds the splice.
+			const w = makeWallet([
+				{ value: 500_000 },
+				{ value: 300_000, sameScriptAs: 0 }
+			]);
+			const [spent, sibling] = w.cache;
+			expect(sibling.scriptHash).to.equal(spent.scriptHash);
+			w.chain.confirm(anchorChild(spent, w.changeScript), 120);
+			w.chain.unspent.get(outpoint(sibling))!.height = 101;
+			const provider = new WalletFundingProvider(w.wallet as never);
+			const { inputs } = await provider.selectSpliceInputs(120_000n, 253);
+			expect(selected(inputs)).to.deep.equal([outpoint(sibling)]);
+			expect(w.frozen.has(outpoint(spent)), 'spent coin not pledged').to.equal(
+				false
+			);
 		});
 	});
 
@@ -449,7 +520,11 @@ describe('Splice-in and a coin a confirmed anchor child spent (issue #2246)', fu
 					})
 				);
 				expect(message, `allowTopUp ${allowTopUp}`).to.include(outpoint(spent));
-				expect(message).to.match(/spent/);
+				expect(message, `allowTopUp ${allowTopUp}`).to.equal(
+					`requested funding utxo not spendable: ${outpoint(
+						spent
+					)} ${NOT_LISTED}`
+				);
 				expect([...w.frozen.keys()], 'nothing pledged').to.deep.equal([]);
 			}
 		});
@@ -464,7 +539,9 @@ describe('Splice-in and a coin a confirmed anchor child spent (issue #2246)', fu
 					]
 				})
 			);
-			expect(message).to.include(outpoint(spent));
+			expect(message).to.equal(
+				`requested funding utxo not spendable: ${outpoint(spent)} ${NOT_LISTED}`
+			);
 			expect(message).not.to.include(outpoint(w.cache[1]));
 			expect([...w.frozen.keys()], 'nothing pledged').to.deep.equal([]);
 		});

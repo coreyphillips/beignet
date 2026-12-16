@@ -169,6 +169,9 @@ export interface IWalletLike {
 		 * (blockchain.scripthash.listunspent), Ok with { utxos: Array<{
 		 * tx_hash, tx_pos }> }. With it a splice-in asks the chain whether the
 		 * coins it took from the cached list are still unspent (issue #2246).
+		 * Under rejectFailedEntries, a script whose read fails must make the
+		 * whole answer an Err, never an empty or missing entry: a script
+		 * left out reads as holding no coin, so its coins as spent.
 		 */
 		listUnspentAddressScriptHashes?(params: {
 			addresses: Record<
@@ -1844,15 +1847,23 @@ export class WalletFundingProvider implements IFundingProvider {
 				throw this.sponsorReserved(
 					`${purpose} needs ${target} sat and ${have} sat are free`
 				);
+			// Issue #2246: coins left out by the chain check are named, and with
+			// nothing left at all the refusal says so instead of "need 0 sats"
+			// (the target is still 0 with no coin selected).
+			const gone = spentOnChain.size
+				? `${[...spentOnChain].join(
+						', '
+				  )} no longer listed unspent by the wallet's server`
+				: '';
+			if (gone && have === 0n)
+				throw new Error(
+					`insufficient wallet funds for ${purpose}: the wallet's spendable coins are all spent: ${gone}`
+				);
 			throw new Error(
 				`insufficient wallet funds for ${purpose}: need ${
 					target > 0n ? target : 0n
 				} sats (amount + fee), have ${have} sats in spendable P2WPKH UTXOs${
-					spentOnChain.size
-						? `; the wallet lists ${[...spentOnChain].join(
-								', '
-						  )}, spent on chain`
-						: ''
+					gone ? `; ${gone}` : ''
 				}`
 			);
 		}
@@ -1876,7 +1887,7 @@ export class WalletFundingProvider implements IFundingProvider {
 					throw new Error(
 						`requested funding utxo not spendable: ${[...named].join(
 							', '
-						)} spent on chain`
+						)} no longer listed unspent by the wallet's server`
 					);
 				// Each pass leaves out at least one coin more, so this ends.
 				return this.gatherWalletInputsLocked(
@@ -1999,12 +2010,16 @@ export class WalletFundingProvider implements IFundingProvider {
 			const scriptHash = Buffer.from(bitcoin.crypto.sha256(script))
 				.reverse()
 				.toString('hex');
+			// Only the script hash is asked for. A failed entry comes back in
+			// the error text, which reaches node:error and the logs, so the
+			// coin's path, address and key are not sent (as
+			// ElectrumBackend.listUnspent does).
 			addresses[scriptHash] = {
 				index: 0,
-				path: u.path,
-				address: u.address,
+				path: '',
+				address: '',
 				scriptHash,
-				publicKey: u.publicKey
+				publicKey: ''
 			};
 		}
 		// Every entry must answer: a script left out would read as spent.
@@ -2030,10 +2045,15 @@ export class WalletFundingProvider implements IFundingProvider {
 		const unspent = new Set(
 			listed.map((u): string => `${u.tx_hash.toLowerCase()}:${u.tx_pos}`)
 		);
+		// Compared in lowercase, as the server answers, but returned in the
+		// cache's own form: the left-out filter matches on that form, which
+		// is what makes the reselection end.
 		return new Set(
 			confirmed
+				.filter(
+					(u): boolean => !unspent.has(`${u.tx_hash.toLowerCase()}:${u.tx_pos}`)
+				)
 				.map((u): string => `${u.tx_hash}:${u.tx_pos}`)
-				.filter((key): boolean => !unspent.has(key))
 		);
 	}
 
