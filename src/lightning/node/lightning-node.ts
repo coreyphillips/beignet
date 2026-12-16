@@ -50044,12 +50044,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						)
 					) {
 						try {
-							const destScript = bitcoin.payments.p2wpkh({
-								pubkey: this.fundingPubkey
-							}).output!;
+							// The wallet destination every other close pays
+							// (issue #2247). This built the funding-key script
+							// itself, so the monitor of the close swept to an
+							// address the wallet does not scan; the funding key
+							// stays the fallback for a node with no destination.
 							this._forceCloseWithReason(
 								channelId,
-								destScript,
+								this.getSweepDestinationScript(),
 								this.resolveForceCloseFeeRatePerVbyte(),
 								'REESTABLISH_TIMEOUT_FORCE_CLOSED'
 							);
@@ -50153,14 +50155,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							'STUCK_CHANNEL_FORCE_CLOSED'
 						)
 					) {
-						// Force close the stuck channel
+						// Force close the stuck channel, to the wallet destination
+						// as the reestablishment timeout above (issue #2247).
 						try {
-							const destScript = bitcoin.payments.p2wpkh({
-								pubkey: this.fundingPubkey
-							}).output!;
 							this._forceCloseWithReason(
 								channelId,
-								destScript,
+								this.getSweepDestinationScript(),
 								this.resolveForceCloseFeeRatePerVbyte(),
 								'STUCK_CHANNEL_FORCE_CLOSED'
 							);

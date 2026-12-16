@@ -8215,7 +8215,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * so a sweep the wallet drops again (evicted, replaced by a version it has
 	 * not seen, a restart before its first sync) puts the channel back here
 	 * in that read. SHUTTING_DOWN and NEGOTIATING_CLOSING are counted whole,
-	 * as before.
+	 * as before. A sweep that paid the funding-key fallback, which the wallet
+	 * never holds, ends the count once it is in a block instead (issue #2247,
+	 * isForceCloseBalanceSweptToFallback).
 	 */
 	private getPendingCloseBalanceSats(): number {
 		const recovering = new Set<ChannelState>([
@@ -8238,7 +8240,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			if (!recovering.has(effectiveState)) continue;
 			if (
 				effectiveState === ChannelState.FORCE_CLOSED &&
-				this.isForceCloseBalanceInWallet(ch.channelId)
+				(this.isForceCloseBalanceInWallet(ch.channelId) ||
+					this.isForceCloseBalanceSweptToFallback(ch.channelId))
 			) {
 				continue;
 			}
@@ -8278,6 +8281,48 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (!sweepTxid) return false;
 		const entry = this.wallet.transactions[sweepTxid];
 		return entry !== undefined && entry.exists !== false;
+	}
+
+	/**
+	 * True once the sweep of our balance output that the monitor built, and
+	 * that paid the funding-key fallback P2WPKH(fundingPubkey), is in a block
+	 * (issue #2247). The automatic timeout closes of earlier versions swept
+	 * there even with a wallet destination configured. The wallet does not
+	 * scan that script, so isForceCloseBalanceInWallet never holds for such a
+	 * sweep and the channel stayed in pendingCloseBalanceSats until it
+	 * resolved for good, while recoverFallbackFunds (at start, after a late
+	 * wallet address, or on demand) had already paid the same sats into the
+	 * wallet: counted twice. From the confirmation on the sats are at the
+	 * fallback, in no figure, until that recovery pays them to the wallet,
+	 * which counts them from then on. A block, not the mempool: a sweep
+	 * that is only published may still be replaced or evicted. Only the
+	 * sweep the monitor holds is read, and only when the spend it saw is
+	 * that sweep; any other spend is read as before.
+	 */
+	private isForceCloseBalanceSweptToFallback(channelId: Buffer): boolean {
+		const balanceOutput = this.forceCloseBalanceOutput(channelId);
+		if (
+			!balanceOutput?.sweepTxHex ||
+			!balanceOutput.resolutionTxid ||
+			(balanceOutput.status !== OutputStatus.SPEND_CONFIRMED &&
+				balanceOutput.status !== OutputStatus.IRREVOCABLY_RESOLVED)
+		) {
+			return false;
+		}
+		const bitcoin = require('bitcoinjs-lib');
+		try {
+			const sweep = bitcoin.Transaction.fromHex(balanceOutput.sweepTxHex);
+			if (sweep.getId() !== balanceOutput.resolutionTxid) return false;
+			const fallback: Buffer = bitcoin.address.toOutputScript(
+				this.node.getFundingAddress(),
+				this.getBitcoinNetwork()
+			);
+			return sweep.outs.some((out: { script: Buffer }): boolean =>
+				out.script.equals(fallback)
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
