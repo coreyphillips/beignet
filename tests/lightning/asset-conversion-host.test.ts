@@ -235,11 +235,14 @@ describe('The manager offers conversion only to a host with the signing members 
 });
 
 describe('What the build names (#2151 step 3b, section 1, and Step 8)', () => {
-	it('H6. keeps assetConversionVersion as it was, and declares nothing once the conversion is a surface (Step 8)', () => {
+	it('H6. keeps assetConversionVersion as it was, and declares only assetClose:v1 once the conversion is a surface (Step 8, #2226)', () => {
 		// #2187 Step 3a declared the version 2 round after the conversion;
 		// Step 6d (section 12) moved it to the surfaces. #2151 Step 8 moved
-		// the conversion there too, once its acceptance run passed.
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
+		// the conversion there too, once its acceptance run passed. #2226
+		// declares the cooperative close of the profile's asset channels.
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
+			'assetClose:v1'
+		]);
 		expect(completeRecoveryHost().assetConversionVersion).to.equal(1);
 		expect(
 			completeAssetConversionHost()({
@@ -249,11 +252,14 @@ describe('What the build names (#2151 step 3b, section 1, and Step 8)', () => {
 		).to.equal(false);
 	});
 
-	it('lists assetConversion:v1 among the surfaces once, and keeps declared an empty frozen list (Step 8)', () => {
+	it("lists assetConversion:v1 among the surfaces once, and keeps declared the frozen list ['assetClose:v1'] (Step 8, #2226)", () => {
 		// Step 3b declared the conversion; Step 8's acceptance run, on
-		// regtest in both directions, made it a surface. declared stays, as
-		// an empty list, for a host that reads it.
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
+		// regtest in both directions, made it a surface. declared holds
+		// only the cooperative close of #2226, not yet run against a wallet
+		// host on regtest.
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
+			'assetClose:v1'
+		]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.declared)).to.equal(true);
 		expect(
 			(AUXILIARY_CHANNELS_API.surfaces as readonly string[]).filter(
