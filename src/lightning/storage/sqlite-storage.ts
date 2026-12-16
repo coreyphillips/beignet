@@ -127,6 +127,11 @@ import {
 	type IFinalSimpleCloseState,
 	type IFinalCloseRequest
 } from './final-simple-close';
+import {
+	AssetCloseSteps,
+	assetCloseFunding,
+	assetCloseSigning
+} from './asset-close';
 /**
  * SQLite storage backend for Lightning node persistence.
  *
@@ -1182,6 +1187,50 @@ export class SqliteStorage implements IStorageBackend {
 			this.assetWalletInputHistory(channelId).records,
 			closingTxid
 		);
+	}
+
+	/** Whether this device may already have signed the agreed asset close (#2226). */
+	assetCloseSigning(id: string): boolean {
+		return assetCloseSigning(this.requireOpeningAuthority(), id);
+	}
+
+	/** One durable step of an asset channel's cooperative close (#2226). */
+	assetCloseStep<T>(
+		id: string,
+		root: BIP32Interface,
+		step: (close: AssetCloseSteps) => T
+	): T {
+		const authority = this.requireOpeningAuthority();
+		this.assertAssetSpliceAuthority(authority);
+		// Read before the commit: the asset journal's readers check the device
+		// outside a transaction, and nothing else runs in between.
+		const parent = assetCloseFunding(this, id);
+		return this.db
+			.transaction(() => {
+				const row = this.finalOpeningRecord(id);
+				if (!parent || !row || this.finalExitRequested(id, row.nonces))
+					throw new Error('Funding is unavailable for cooperative close');
+				const journal = this.finalJournal();
+				const head = journal.read<IFinalSimpleCloseState>('simple-close', id);
+				const previous = JSON.stringify(
+					head.records[head.records.length - 1] ?? {}
+				);
+				const state = JSON.parse(previous) as IFinalSimpleCloseState;
+				const result = step(
+					new AssetCloseSteps(
+						id,
+						parent,
+						authority,
+						authority.nonceContext(row.nonceKey),
+						root,
+						state
+					)
+				);
+				if (JSON.stringify(state) !== previous)
+					journal.append('simple-close', id, head, state);
+				return result;
+			})
+			.immediate();
 	}
 
 	assertAssetSpliceCanStart(channelId: string): void {
@@ -7794,7 +7843,9 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	loadFinalSimpleClose(id: string): IFinalSimpleCloseState | null {
-		if (!this.updateWallet || this.assetChannel(id)) return null;
+		// An asset channel's close (#2226) keeps the same record, so every
+		// reader of a started, signed or observed close covers both types.
+		if (!this.updateWallet && !this.assetChannel(id)) return null;
 		const { records } = this.finalJournal().read<IFinalSimpleCloseState>(
 			'simple-close',
 			id

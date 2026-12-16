@@ -103,6 +103,18 @@ interface Params {
 	 */
 	payments?: boolean;
 }
+/** What a recorded cooperative close forbids (#2226). */
+export interface IAssetUpdateShutdown {
+	/** The peer's `shutdown` is on record. */
+	peer: boolean;
+	/** This side signed the close. */
+	signed: boolean;
+}
+/** The texts of a closing channel (#2226). */
+export const ASSET_UPDATE_SHUTDOWN_TEXTS = {
+	adds: 'Asset channel is closing: no HTLC is added',
+	signed: 'Asset channel close is signed: no update is made'
+} as const;
 /** The update host, with the payments declaration and pre-check it may have (#2187 Step 3a, section 2). */
 type UpdateHost = IAssetSpliceUpdateHost &
 	Partial<
@@ -131,7 +143,7 @@ const REFUSAL_LIMIT = 256;
  * conversion's reply escapes its reason, cut at 256 bytes on a code point
  * boundary; never empty.
  */
-function refusalReason(text: string): Buffer {
+export function refusalReason(text: string): Buffer {
 	let b: Buffer;
 	try {
 		b = encodeBolt1String(text, 'layout_refused reason');
@@ -337,8 +349,28 @@ export class AssetSpliceUpdateTransport {
 		 * The outbox's port to the manager (#2187 Step 3b, section 4). Absent,
 		 * nothing is admitted or delivered.
 		 */
-		private readonly payments?: IAssetUpdatePaymentsPort
+		private readonly payments?: IAssetUpdatePaymentsPort,
+		/**
+		 * A cooperative close on record (#2226): this side adds nothing more,
+		 * the peer nothing once its `shutdown` is here, and a signed close
+		 * ends every round. Fulfils and fails go on until then.
+		 */
+		private readonly shutting: (
+			id: string
+		) => IAssetUpdateShutdown | undefined = ():
+			| IAssetUpdateShutdown
+			| undefined => undefined
 	) {}
+	/** A recorded close hands back this side's adds no commitment holds. Never throws. */
+	shutdown(id: string): void {
+		try {
+			if (!this.payments?.enabled(id)) return;
+			this.outboxed.add(id);
+			this.queuePump(id);
+		} catch (error) {
+			this.failed(id, error);
+		}
+	}
 	/** Resolves once the channel's queue has run what it held when called. Side-effect free. */
 	settled(id: string): Promise<void> {
 		const q = this.queues.get(id);
@@ -445,6 +477,20 @@ export class AssetSpliceUpdateTransport {
 		this.sessions.set(id, s);
 		return s;
 	}
+	/** Why a recorded close refuses a round of this author, if it does. */
+	private shutdownRefusal(
+		id: string,
+		changes: readonly AssetUpdateChange[],
+		local: boolean
+	): string | undefined {
+		const closing = this.shutting(id);
+		if (closing?.signed) return ASSET_UPDATE_SHUTDOWN_TEXTS.signed;
+		return closing &&
+			(local || closing.peer) &&
+			changes.some((c): boolean => c.kind === 'add')
+			? ASSET_UPDATE_SHUTDOWN_TEXTS.adds
+			: undefined;
+	}
 	private remember(
 		id: string,
 		p: Params,
@@ -480,6 +526,8 @@ export class AssetSpliceUpdateTransport {
 			version
 		);
 		if (existing?.entry.attempt !== digest) {
+			const closing = this.shutdownRefusal(id, changes, origin);
+			if (closing) throw new AssetUpdateRefused(closing);
 			// Crossed unsigned requests are sequenced by the original channel opener. Published offers can only replay.
 			// The stage is read directly, since the head also counts a peer's
 			// standing version 2 record (#2187 Step 3a, 4.5 and 4.6). The
@@ -933,7 +981,8 @@ export class AssetSpliceUpdateTransport {
 		return (
 			!!this.channel(id)?.payments &&
 			this.refusal(id) === undefined &&
-			!this.held(id)
+			!this.held(id) &&
+			!this.shutting(id)
 		);
 	}
 	private async drive(s: Session, p: Params): Promise<void> {
@@ -1680,7 +1729,7 @@ export class AssetSpliceUpdateTransport {
 				expectedHtlcId,
 				{
 					paired: !!this.channel(id)?.payments,
-					refusal: this.refusal(id),
+					refusal: this.refusal(id) ?? this.shutdownRefusal(id, [change], true),
 					held: this.held(id),
 					tip: port.tip(),
 					maxHtlcs: port.maxHtlcs(),
@@ -1821,7 +1870,7 @@ export class AssetSpliceUpdateTransport {
 			try {
 				formed = formAssetUpdateRound(store, id, outbox, {
 					payments: !!p.payments,
-					held: this.held(id),
+					held: this.held(id) || !!this.shutting(id),
 					block: this.currentHeight(id)!,
 					initiator: p.originalInitiator
 				});
@@ -1865,7 +1914,8 @@ export class AssetSpliceUpdateTransport {
 	 * pending add outside a round this side signed for the peer, and ends
 	 * the step. This side's own stalled version 2 record closes its adds, and
 	 * the opener drops it for 3a's replacement. Otherwise the lowest add
-	 * whose expiry reaches the tip plus 24 closes, unless a record standing
+	 * whose expiry reaches the tip plus 24 closes, or the lowest of all once
+	 * the channel is closing (#2226), unless a record standing
 	 * at the next height carries it. Unacked deliveries then go again. True
 	 * when the step ends here: an exit, or nothing pending or unacked.
 	 */
@@ -1929,12 +1979,14 @@ export class AssetSpliceUpdateTransport {
 		if (stalled && !closed) return false;
 		const carried = own && !closed ? localAdds(own.changes) : [];
 		const tip = this.payments!.tip();
+		const closing = !!this.shutting(id);
 		const expiring = outbox.adds.find(
 			(e): boolean =>
-				e.change.htlc.cltvExpiry <= tip + ADD_MARGIN &&
+				(closing || e.change.htlc.cltvExpiry <= tip + ADD_MARGIN) &&
 				!carried.includes(e.change.htlc.id)
 		);
-		if (expiring) this.close(id, expiring.change.htlc.id, 'expiry');
+		if (expiring)
+			this.close(id, expiring.change.htlc.id, closing ? 'exit' : 'expiry');
 		else this.deliverCloses(id, outbox.undelivered);
 		return false;
 	}

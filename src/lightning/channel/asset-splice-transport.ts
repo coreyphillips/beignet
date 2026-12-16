@@ -595,6 +595,7 @@ export class AssetSpliceTransport {
 		parent = this.parentBinding(id)
 	): Begin {
 		this.store.assertAssetSpliceCanStart(id);
+		this.refuseClosing(id);
 		if (!parent || !this.available(id, parent.txid, parent.opening))
 			throw Error(
 				'Asset splice requires an active, confirmed original wallet funding output'
@@ -767,12 +768,22 @@ export class AssetSpliceTransport {
 		return true;
 	}
 
+	/**
+	 * A started close takes no new splice (#2226). Only a start reads this: a
+	 * splice under way when the peer's `shutdown` arrives still finishes, and
+	 * the close waits for its funding.
+	 */
+	private refuseClosing(id: string): void {
+		if (this.store.finalSimpleCloseStarted(id))
+			throw Error('Asset splice refused: the channel is closing');
+	}
 	// A peer can request quiescence while the original wallet is refreshing its
 	// accepted funding observation. Bind the request to this connection and
 	// allocate the funding key only after both that observation and its state agree.
 	private receiveStfu(id: string, peer: string): void {
 		if (this.inbound.has(id)) return;
 		refuseRecordedAssetSplice(this.store, id);
+		this.refuseClosing(id);
 		this.store.assertAssetSpliceCanStart(id);
 		const parent = this.parentBinding(id);
 		if (!parent)

@@ -430,7 +430,7 @@ Acceptance cases, each in both directions:
   - updates of the new type with revocations, then a reorganisation deeper than lock depth in which the peer publishes a revoked parent commitment that the new type's revocation covers. It must be punished.
 - **Restore:**
   - from backups taken before the conversion, while it is pending in each direction, and after adoption and new-type updates, followed by a deep reorganisation;
-  - payments, a further asset splice after a conversion to an asset, a cooperative close in the plain type and a force close in the asset type. The asset type's cooperative close is #2226, kept out of this feature's scope by the owner.
+  - payments, a further asset splice after a conversion to an asset, a cooperative close in the plain type and a force close in the asset type. The asset type's cooperative close was kept out of this feature's scope by the owner and built in #2226.
 
 In every case, compare the actual outpoints, the per-issuance receipts and the spendable balances of both peers against the agreed terms.
 

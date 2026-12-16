@@ -1,8 +1,16 @@
 import {
 	AssetSpliceUpdateTransport,
 	completeAssetSpliceRecoveryHost,
-	hasAssetUpdateHost
+	hasAssetUpdateHost,
+	type IAssetUpdateShutdown
 } from './asset-splice-update-transport';
+import {
+	ASSET_CLOSE_TEXTS,
+	AssetCloseTransport,
+	type IAssetClosePorts
+} from './asset-close-transport';
+import { completeAssetCloseHost } from './asset-close-provider';
+import { assetCloseNegotiated } from '../features/asset-close';
 import {
 	channelTypeRecordsOf,
 	currentKindOf,
@@ -1217,6 +1225,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private fundingProvider: IFundingProvider | null = null;
 	private readonly assetSplice?: AssetSpliceTransport;
 	private readonly assetUpdates?: AssetSpliceUpdateTransport;
+	/** The cooperative close of the private splice profile's asset channels (#2226). */
+	private readonly assetClose?: AssetCloseTransport;
 	private readonly assetSpliceConfirmation?: AssetSpliceConfirmationCoordinator;
 	/** A released conversion candidate's lock and adoption (#2151 Step 5a). */
 	private readonly conversionLock?: ConversionLockCoordinator;
@@ -1529,6 +1539,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(peer, id, peerCurrent): void => {
 					this.assetSplice?.resume(peer, id);
 					this.assetUpdates?.resume(peer, id, peerCurrent);
+					this.assetClose?.resume(peer, id);
 					// A channel of the private splice profile restored at start
 					// has finished its first reestablish, as a restored Channel
 					// reports it (#2187 Step 4b, section 1 with v1.1 MUST-2),
@@ -1687,6 +1698,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							} catch {
 								// Contained: see above.
 							}
+							this.assetClose?.wake(id);
 							return this.retryAssetSpliceLocks(id);
 						},
 						(id, reason) =>
@@ -1727,8 +1739,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							get outcome(): IAssetUpdatePaymentsPort['outcome'] {
 								return outcomes();
 							}
+						},
+						(id): IAssetUpdateShutdown | undefined => {
+							const close =
+								config.finalOpening!.storage.loadFinalSimpleClose(id);
+							return close
+								? { peer: !!close.peerShutdown, signed: !!close.locked }
+								: undefined;
 						}
 					);
+					if (recovery && completeAssetCloseHost(host))
+						this.assetClose = new AssetCloseTransport(
+							config.finalOpening,
+							host,
+							this.assetClosePorts()
+						);
 				}
 			}
 			if (
@@ -2904,6 +2929,59 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		)
 			return false;
 		return this.assetProfileChannel(idHex);
+	}
+
+	/** What the asset close reads of the manager (#2226). */
+	private assetClosePorts(): IAssetClosePorts {
+		const storage = this.config.finalOpening!.storage;
+		return {
+			knownPeer: (id) => storage.loadFinalOpeningSession(id)?.peer,
+			peer: (id): string | undefined => {
+				const opening = storage.loadFinalDaemonOpening(id);
+				const peer = opening?.session.peer;
+				return peer &&
+					opening.readyExchanged &&
+					!opening.exitToBroadcast &&
+					!this.finalObservedClose.has(id) &&
+					this.assetProfileChannel(id) &&
+					this.finalTransport?.connected(id) &&
+					assetCloseNegotiated(
+						this.config.localFeatures,
+						this.peerManager?.getPeer(peer)?.getRemoteInit()?.features
+					)
+					? peer
+					: undefined;
+			},
+			live: (id): boolean => {
+				try {
+					return this.assetUpdateHeight(id) !== undefined;
+				} catch {
+					return false;
+				}
+			},
+			splicing: (id) => !!this.assetSplice?.negotiating(id),
+			busy: (id) =>
+				!!this.assetSplice?.negotiating(id) ||
+				this.conversionRefusal(id, true) !== undefined ||
+				this.assetConversion?.refusesClose(id) !== undefined ||
+				this.conversionPaymentsHold(id) !== undefined,
+			terms: () => ({
+				script: this.getDefaultShutdownScript(),
+				feeratePerKw:
+					this.config.getClosingFeeratePerKw?.() ??
+					this.config.localConfig?.feeratePerKw ??
+					1000
+			}),
+			height: () => this._currentBlockHeight,
+			send: (peer, type, payload): void =>
+				this.sendMessage(peer, type, payload),
+			broadcast: (raw): void => {
+				this.emit('broadcast:tx', raw);
+			},
+			report: (id, reason): void =>
+				this.emitContained('error', Buffer.from(id, 'hex'), reason),
+			closing: (id): void => this.assetUpdates?.shutdown(id)
+		};
 	}
 
 	/**
@@ -5572,6 +5650,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				return { ok: false, actions: [], error: String(err) };
 			}
 		}
+		// An asset channel of the private splice profile (#2226).
+		if (!channel && this.assetProfileChannel(idHex)) {
+			try {
+				if (!this.assetClose) throw new Error(ASSET_CLOSE_TEXTS.unsupported);
+				// A refused close leaves a conversion attempt alone; a started
+				// one ends it first (#2151).
+				this.assetClose.assertCanStart(idHex);
+				this.assetConversion?.closed(idHex);
+				this.assetClose.start(idHex, scriptPubkey);
+				return { ok: true, actions: [] };
+			} catch (err) {
+				return { ok: false, actions: [], error: String(err) };
+			}
+		}
 		if (!channel) {
 			const error = `Channel not found: ${idHex}`;
 			this.emit('error', channelId, error);
@@ -5904,6 +5996,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.assetOpening?.disconnect(peerPubkey);
 		this.assetSplice?.disconnected(peerPubkey);
 		this.assetUpdates?.disconnected(peerPubkey);
+		this.assetClose?.disconnected(peerPubkey);
 		this.assetSpliceConfirmation?.disconnected(peerPubkey);
 		this.conversionLock?.disconnected(peerPubkey);
 		this.finalTransport?.disconnected(peerPubkey);
@@ -6475,6 +6568,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.conversionConflict?.destroy();
 		this.assetConversion?.destroy();
 		this.assetOpening?.destroy();
+		this.assetClose?.destroy();
 		this.assetSplice?.destroy();
 	}
 
@@ -6486,6 +6580,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			subtype === BeignetCustomSubtype.SPLICE_CONFLICT_ACK
 		) {
 			this.conversionConflict?.frame(peer, subtype, raw);
+			return;
+		}
+		if (
+			subtype === BeignetCustomSubtype.ASSET_CLOSE ||
+			subtype === BeignetCustomSubtype.ASSET_CLOSE_CONSENT
+		) {
+			this.assetClose?.frame(peer, subtype, raw);
 			return;
 		}
 		if (subtype === BeignetCustomSubtype.ASSET_UPDATE) {
@@ -7039,7 +7140,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				) {
 					this.finalObservedClose.set(channelIdHex, {
 						txid: spendingTx.getId(),
-						state: ChannelState.FORCE_CLOSED,
+						state: runtime.storage.matchFinalSimpleCloseSpend(
+							channelIdHex,
+							spendingTx.toBuffer(),
+							runtime.root
+						)
+							? ChannelState.CLOSED
+							: ChannelState.FORCE_CLOSED,
 						spends,
 						height: blockHeight
 					});
@@ -7455,6 +7562,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// An unacknowledged or kept update layout goes again, and a dropped
 		// intent's replacement is tried again (#2187 Step 3a, 4.8).
 		this.assetUpdates?.block();
+		// A drained or refused close takes its next step (#2226).
+		this.assetClose?.block();
 		// A restored channel whose funding no other trigger reported
 		// (#2187 Step 7, 7c, 1.4 (c)).
 		for (const id of [...this.assetPaymentsAwaitingFunding])
@@ -8185,6 +8294,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (
 				this.assetUpdates?.handle(peerPubkey, type, payload) ||
 				this.assetSplice?.handle(peerPubkey, type, payload)
+			)
+				return;
+			if (
+				this.assetClose &&
+				type === MessageType.SHUTDOWN &&
+				payload.length >= 32 &&
+				this.assetClose.shutdown(
+					peerPubkey,
+					payload.subarray(0, 32).toString('hex'),
+					payload
+				)
 			)
 				return;
 			if (
@@ -12965,6 +13085,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		spender: () => Promise<Buffer>
 	): Promise<void> {
 		const storage = this.config.finalOpening?.storage;
+		await this.confirmAssetClose(id, spender);
 		if (
 			!assetSplicePayments.enabled ||
 			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
@@ -12974,6 +13095,40 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		)
 			return;
 		await endAnchorGroups(storage, id, outpoint, spender);
+	}
+	/**
+	 * A cooperative close of an asset channel 6 deep (#2226): the host imports
+	 * this side's outputs. A throw is tried again at the next block, as the
+	 * caller's other work is.
+	 */
+	private async confirmAssetClose(
+		id: string,
+		spender: () => Promise<Buffer>
+	): Promise<void> {
+		const storage = this.config.finalOpening?.storage;
+		const host = this.config.auxiliaryChannels?.dualFunding;
+		const close = storage?.loadFinalSimpleClose(id);
+		if (!storage || !close?.asset || !close.locked) return;
+		const raw = await spender();
+		if (
+			!storage.matchFinalSimpleCloseSpend(
+				id,
+				raw,
+				this.config.finalOpening!.root
+			)
+		)
+			return;
+		if (!completeAssetCloseHost(host))
+			throw new Error('Asset close confirmation requires its wallet host');
+		const { attempt, finalDigest } = close.asset.agreed;
+		await host.confirmClose({
+			channelId: id,
+			peer: storage.loadFinalOpeningSession(id)!.peer,
+			attempt: Buffer.from(attempt, 'hex'),
+			finalDigest,
+			txid: bitcoin.Transaction.fromBuffer(raw).getId(),
+			transaction: raw
+		});
 	}
 	async observeAssetSpliceFunding(
 		id: string,
@@ -13274,9 +13429,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						if (a.funded && !a.adopted)
 							this.emit('broadcast:tx', Buffer.from(a.funded, 'hex'));
 					}
+				}
+				// A signed close of either type goes out again (#2226).
+				if (store.canUpdateFinalCommitments || store.canRecoverAssetSplice)
 					for (const raw of store.finalSimpleCloseTransactions(id))
 						this.emit('broadcast:tx', raw);
-				}
 				// A later funding spent the opening's once a record exists: it is not
 				// handed to the backend again (#2151 Step 5b, section 8).
 				if (funding && !record) this.emit('broadcast:tx', funding);
@@ -14499,8 +14656,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					if (!(error instanceof FinalUpdateDataLossError)) throw error;
 					dataLoss = true;
 				}
-				const close =
-					status && storage.loadFinalSimpleClose(candidate.channelId);
+				const close = storage.loadFinalSimpleClose(candidate.channelId);
 				const adopted = storage.canUpdateFinalCommitments
 					? storage
 							.loadFinalSpliceAttempts(candidate.channelId)

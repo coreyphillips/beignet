@@ -114,18 +114,18 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 		// on regtest in both directions.
 		'assetConversion:v1'
 	] as const),
-	// Nothing is declared and not run in this build. The list stays, empty,
-	// for a host that reads it.
-	declared: Object.freeze([] as const)
+	// Built, and not yet run against a wallet host on regtest.
+	declared: Object.freeze([
+		// The cooperative close of an asset channel of the private splice
+		// profile (#2226): IAssetCloseHost.
+		'assetClose:v1'
+	] as const)
 });
 
 /** A name in `AUXILIARY_CHANNELS_API.surfaces`. */
 export type AuxiliaryChannelsSurface =
 	(typeof AUXILIARY_CHANNELS_API.surfaces)[number];
 
-/**
- * A name in `AUXILIARY_CHANNELS_API.declared`: `never` while nothing is
- * declared.
- */
+/** A name in `AUXILIARY_CHANNELS_API.declared`. */
 export type AuxiliaryChannelsDeclared =
 	(typeof AUXILIARY_CHANNELS_API.declared)[number];

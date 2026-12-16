@@ -1327,7 +1327,7 @@ function chain.signP2wpkhInput(tx: bitcoinjs-lib#Transaction, inputIndex: number
 function chain.signSweepInput(tx: bitcoinjs-lib#Transaction, inputIndex: number, witnessScript: Buffer, value: number, privateKey: Buffer, sighashType?: number): Buffer
 function chain.sweepVbytes(witness: readonly Buffer[], destinationScript: Buffer): number
 namespace channel
-const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]; declared: readonly [ ]; }>
+const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]; declared: readonly [ "assetClose:v1" ]; }>
 const channel.AUXILIARY_CHANNEL_DUST_LIMIT = 354n
 const channel.AUXILIARY_CLOSE_ASSET_OUTPUT_MINIMUM = 330n
 type channel.AssetOpenPair<T> = readonly [ initiator: T, acceptor: T ]
@@ -2062,6 +2062,56 @@ property channel.IAnnouncementReadyAction.channelAnnouncement: Buffer
 property channel.IAnnouncementReadyAction.channelId: Buffer
 property channel.IAnnouncementReadyAction.channelUpdate: Buffer
 property channel.IAnnouncementReadyAction.type: channel.ChannelActionType.ANNOUNCEMENT_READY
+interface channel.IAssetCloseBitcoin
+property channel.IAssetCloseBitcoin.balances: channel.AssetOpenPair<bigint>
+property channel.IAssetCloseBitcoin.feeratePerKw: number
+property channel.IAssetCloseBitcoin.fundingKeys: channel.AssetOpenPair<Buffer>
+property channel.IAssetCloseBitcoin.fundingRoot: Buffer
+property channel.IAssetCloseBitcoin.fundingSats: bigint
+property channel.IAssetCloseBitcoin.scripts: channel.AssetOpenPair<Buffer>
+interface channel.IAssetCloseContext extends channel.IAssetCloseParent
+property channel.IAssetCloseContext.attempt: Buffer
+property channel.IAssetCloseContext.channelId: string
+method channel.IAssetCloseContext.currentParent(): channel.IAssetCloseParent | undefined
+property channel.IAssetCloseContext.isInitiator: boolean
+property channel.IAssetCloseContext.peer: string
+property channel.IAssetCloseContext.walletGeneration: 5
+interface channel.IAssetCloseDescription
+property channel.IAssetCloseDescription.outputs: readonly channel.IAssetCloseOutput[]
+property channel.IAssetCloseDescription.parentUnits: readonly { assetId: string; initiator: bigint; acceptor: bigint; }[]
+interface channel.IAssetCloseFinal
+property channel.IAssetCloseFinal.layoutDigest: Buffer
+property channel.IAssetCloseFinal.proofDigest: Buffer
+property channel.IAssetCloseFinal.transaction: Buffer
+interface channel.IAssetCloseHost
+method channel.IAssetCloseHost.abandonClose(ctx: Pick<channel.IAssetCloseReceipt, 'channelId' | 'peer' | 'attempt'>, reason: string): void | Promise<void>
+property channel.IAssetCloseHost.assetCloseVersion: 1
+method channel.IAssetCloseHost.confirmClose(receipt: channel.IAssetCloseReceipt & { transaction: Buffer; }): Promise<void>
+method channel.IAssetCloseHost.describeClose(ctx: channel.IAssetCloseContext, proposals: channel.AssetOpenPair<Buffer>, bitcoin: channel.IAssetCloseBitcoin): Promise<channel.IAssetCloseDescription>
+method channel.IAssetCloseHost.prepareClose(ctx: channel.IAssetCloseContext, proposals: channel.AssetOpenPair<Buffer>, bitcoin: channel.IAssetCloseBitcoin, layoutDigest: Buffer): Promise<channel.IAssetClosePlan>
+method channel.IAssetCloseHost.proposeClose(ctx: channel.IAssetCloseContext): Promise<Buffer>
+method channel.IAssetCloseHost.retainClose(receipt: channel.IAssetCloseReceipt): Promise<void>
+interface channel.IAssetCloseOutput
+property channel.IAssetCloseOutput.descriptorHash: Buffer
+property channel.IAssetCloseOutput.kind: 'asset' | 'bitcoin'
+property channel.IAssetCloseOutput.owner: 'initiator' | 'acceptor'
+property channel.IAssetCloseOutput.units: readonly { assetId: string; units: bigint; }[]
+property channel.IAssetCloseOutput.valueSats: bigint
+interface channel.IAssetCloseParent
+property channel.IAssetCloseParent.oldOutpoint: { hash: Buffer; index: number; }
+property channel.IAssetCloseParent.priorDigest?: Buffer
+property channel.IAssetCloseParent.stateNumber: bigint
+interface channel.IAssetClosePlan
+method channel.IAssetClosePlan.authorize(consents: channel.AssetOpenPair<Buffer>): Promise<Buffer>
+method channel.IAssetClosePlan.consent(): Promise<Buffer>
+property channel.IAssetClosePlan.digest: Buffer
+method channel.IAssetClosePlan.finalize(consents: channel.AssetOpenPair<Buffer>, authorizations: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetCloseFinal>
+interface channel.IAssetCloseReceipt
+property channel.IAssetCloseReceipt.attempt: Buffer
+property channel.IAssetCloseReceipt.channelId: string
+property channel.IAssetCloseReceipt.finalDigest: string
+property channel.IAssetCloseReceipt.peer: string
+property channel.IAssetCloseReceipt.txid: string
 interface channel.IAssetConversionBitcoin
 property channel.IAssetConversionBitcoin.candidate: { type: 'plain' | 'asset'; channelType: string; maxAcceptedHtlcs: channel.AssetOpenPair<number>; dustLimitSats: channel.AssetOpenPair<bigint>; }
 property channel.IAssetConversionBitcoin.feeratePerKw: number
@@ -2501,7 +2551,7 @@ property channel.IAuxiliaryCommitmentData.secondLevelCommitmentTxid?: string
 property channel.IAuxiliaryCommitmentData.secondLevelLeaves: Map<string, channel.ITaprootAuxLeaf>
 property channel.IAuxiliaryCommitmentData.secondLevelRevocationBasepoint?: Buffer
 property channel.IAuxiliaryCommitmentData.secondLevelRevocationKey?: Buffer
-interface channel.IAuxiliaryDualFunding extends Partial<channel.AssetSpliceHost>, Partial<channel.IAssetSpliceUpdateHost>
+interface channel.IAuxiliaryDualFunding extends Partial<channel.AssetSpliceHost>, Partial<channel.IAssetSpliceUpdateHost>, Partial<channel.IAssetCloseHost>
 method channel.IAuxiliaryDualFunding.abandon(ctx: channel.IAssetOpenContext): Promise<void>
 method channel.IAuxiliaryDualFunding.abandonConversion?(ctx: channel.IAssetConversionContext, reason: string): void | Promise<void>
 property channel.IAuxiliaryDualFunding.assetConversionVersion?: 1
@@ -4390,6 +4440,7 @@ member features.Feature.KEYSEND = 54
 member features.Feature.LARGE_CHANNELS = 18
 member features.Feature.ONION_MESSAGES = 38
 member features.Feature.OPTION_ASSET_CHILD_CUSTODY = 452
+member features.Feature.OPTION_ASSET_CLOSE = 466
 member features.Feature.OPTION_ASSET_CONVERSION = 462
 member features.Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS = 450
 member features.Feature.OPTION_ASSET_SPLICE = 458
@@ -5999,6 +6050,8 @@ const message.BEIGNET_CUSTOM_MAX_PAYLOAD: number
 const message.BEIGNET_CUSTOM_MESSAGE_TYPE = 44069
 const message.BEIGNET_CUSTOM_PROTOCOL_VERSION = 1
 enum message.BeignetCustomSubtype
+member message.BeignetCustomSubtype.ASSET_CLOSE = 101
+member message.BeignetCustomSubtype.ASSET_CLOSE_CONSENT = 102
 member message.BeignetCustomSubtype.ASSET_OPEN = 96
 member message.BeignetCustomSubtype.ASSET_OPEN_CONSENT = 97
 member message.BeignetCustomSubtype.ASSET_SPLICE = 98

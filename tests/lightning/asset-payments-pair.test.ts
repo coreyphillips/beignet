@@ -8,7 +8,7 @@
  * - F2: the pair is 464/465 inside the beignet block (the collision file's
  *   own block test moves in its own commit).
  * - F3: the switch is not exported; since #2187 Step 6d (section 12) it
- *   is on. Since #2151 Step 8 `declared` is empty and `surfaces` ends with
+ *   is on. Since #2226 `declared` holds `assetClose:v1`; `surfaces` ends with
  *   the version 2 round, then the conversion.
  * - F4: the transport's `payments` is true only with the switch on and 465
  *   on both inits (CM:1541-1561).
@@ -181,7 +181,7 @@ describe('Routed asset payments: the pair, the switch and the surface (#2187 Ste
 		});
 	});
 
-	it('F3 (#2187 Step 6d, section 12; #2151 Step 8). the switch is on and no package barrel exports it; declared is empty, frozen, and surfaces ends with assetSplicePayments:v1, then assetConversion:v1', () => {
+	it('F3 (#2187 Step 6d, section 12; #2151 Step 8; #2226). the switch is on and no package barrel exports it; declared is assetClose:v1, frozen, and surfaces ends with assetSplicePayments:v1, then assetConversion:v1', () => {
 		expect(paymentsSwitch().enabled).to.equal(true);
 		for (const [name, barrel] of [
 			['beignet', root],
@@ -189,7 +189,9 @@ describe('Routed asset payments: the pair, the switch and the surface (#2187 Ste
 			['the channel barrel', channelBarrel]
 		] as const)
 			expect(Object.keys(barrel), name).to.not.include('assetSplicePayments');
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
+			'assetClose:v1'
+		]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.declared)).to.equal(true);
 		const surfaces = AUXILIARY_CHANNELS_API.surfaces as readonly string[];
 		expect(surfaces.slice(-2)).to.deep.equal([
