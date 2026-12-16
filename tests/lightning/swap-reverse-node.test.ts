@@ -437,6 +437,66 @@ describe('Reverse swap provider on LightningNode (issue #737)', function () {
 			expect(removed).to.equal(true);
 		});
 
+		it('watches again after a restart and settles a mempool claim before the next block', async function () {
+			this.timeout(20_000);
+			const dbPath = tempDb('swap-claim-watch');
+			const storage = new SqliteStorage(dbPath);
+			storage.open();
+			const link: ILink = {
+				cut: { val: false },
+				gate: { hold: false, queue: [] }
+			};
+			const s = scene(31, 1, storage, link);
+			await s.bob.startSwapProvider();
+			const swap = clientSwap();
+			const ack = await createSwap(s, swap);
+			expect(ack.accepted, ack.reasonText).to.equal(true);
+			s.alice.sendPayment(ack.terms!.bolt11);
+			await settle();
+			s.chain.confirm(s.bob.listSwaps()[0].fundingTxid!, 1001);
+			await tick(s, 1001);
+			expect(s.bob.listSwaps()[0].state).to.equal('FUNDED');
+
+			// The process goes away with the swap funded and unclaimed.
+			await disconnect(s.alice, s.bob, link.cut);
+			s.bob.destroy();
+			s.alice.removeAllListeners('message:outbound');
+			const watched: string[] = [];
+			let notify!: () => void;
+			Object.assign(s.chain, {
+				watchScriptHash: async (
+					hash: string,
+					changed: () => void
+				): Promise<() => void> => {
+					watched.push(hash);
+					notify = changed;
+					return (): void => undefined;
+				}
+			});
+			const disk = new SqliteStorage(dbPath);
+			disk.open();
+			const bob = providerNode(32, s.chain, s.fp, disk);
+			await bob.startSwapProvider();
+			await settle();
+			const record = bob.listSwaps()[0];
+			expect(watched).to.deep.equal([
+				computeScriptHash(Buffer.from(record.outputScriptHex, 'hex'))
+			]);
+			await reconnectRestarted(bob, s.alice);
+			await settle();
+
+			s.chain.place(claimTxFor(record, swap), 0);
+			notify();
+			await settle();
+			expect(s.chain.height).to.equal(1001);
+			expect(bob.listSwaps()[0].state).to.equal('SETTLED');
+			expect(s.alice.getPayment(swap.paymentHash)!.status).to.equal(
+				PaymentStatus.COMPLETED
+			);
+			s.alice.destroy();
+			bob.destroy();
+		});
+
 		it('keeps the block check when registration fails', async function () {
 			let attempts = 0;
 			const s = await watchScene(23, async () => {
@@ -510,6 +570,63 @@ describe('Reverse swap provider on LightningNode (issue #737)', function () {
 			expect(s.bob.listSwaps()[0].state).to.equal('FUNDED');
 			expect(s.alice.getPayment(s.swap.paymentHash)!.status).to.equal(
 				PaymentStatus.PENDING
+			);
+		});
+
+		it('does not settle on a claim a confirmed refund displaced while the read was out', async function () {
+			let notify!: () => void;
+			const s = await watchScene(29, async (_hash, changed) => {
+				notify = changed;
+				return (): void => undefined;
+			});
+			await tick(s, 1061);
+			const pending = s.bob.listSwaps()[0];
+			expect(pending.state).to.equal('REFUND_PENDING');
+
+			// A late claim replaces the refund in this server's mempool, and
+			// the notification read sees it, then stalls before it returns.
+			const claim = claimTxFor(pending, s.swap, 900n);
+			s.chain.evict(pending.refundTxid!);
+			s.chain.place(claim, 0);
+			const history = s.chain.getScriptHashHistory.bind(s.chain);
+			let release!: () => void;
+			let stall = true;
+			s.chain.getScriptHashHistory = async (
+				hash
+			): ReturnType<typeof history> => {
+				const seen = await history(hash);
+				if (stall) {
+					stall = false;
+					await new Promise<void>((resolve) => {
+						release = resolve;
+					});
+				}
+				return seen;
+			};
+			notify();
+			await settle();
+
+			// The next block mines the refund, so the claim can never confirm.
+			s.chain.evict(claim.getId());
+			s.chain.place(bitcoin.Transaction.fromHex(pending.refundTxHex!), 1062);
+			await tick(s, 1062);
+			expect(s.bob.listSwaps()[0].state).to.equal('REFUND_PENDING');
+			expect(s.bob.listSwaps()[0].resolution?.txid).to.equal(
+				pending.refundTxid
+			);
+
+			// The stale read must not settle what the block already saw refunded.
+			release();
+			await settle();
+			expect(s.bob.listSwaps()[0].state).to.equal('REFUND_PENDING');
+			expect(s.alice.getPayment(s.swap.paymentHash)!.status).to.equal(
+				PaymentStatus.PENDING
+			);
+
+			await tick(s, 1063);
+			expect(s.bob.listSwaps()[0].state).to.equal('REFUNDED');
+			expect(s.alice.getPayment(s.swap.paymentHash)!.status).to.equal(
+				PaymentStatus.FAILED
 			);
 		});
 	});
