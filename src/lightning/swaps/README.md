@@ -190,6 +190,14 @@ still without running a swap:
 
 ## Reverse swap provider
 
+With the Electrum backend, each funded reverse swap watches its contract
+script for changes. A notification triggers a fresh lookup of the exact
+outpoint and full claim verification. A valid mempool claim can therefore
+settle the held invoice between blocks. The provider scans again on
+subscription and reconnect. Block scans still handle deadlines, refunds
+and recovery when a backend lacks subscriptions or misses an event.
+The client still chooses how many funding confirmations to require.
+
 `ReverseSwapProvider` (`reverse-engine.ts`) serves the Lightning-to-on-chain
 direction. A node runs it with `INodeConfig.swaps.enabled` (daemon:
 `BEIGNET_SWAPS=true`); the engine takes a deps object of closures into the
