@@ -3148,6 +3148,30 @@ describe('Electrum reconnect after changes the socket missed (issue #808)', () =
 		expect(otherHeights).to.deep.equal([99]);
 	});
 
+	it('gives a reported tip nothing to a wallet that already held it, after a server one block behind (issue #2231)', async () => {
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		const heights = listen(electrum);
+		refreshSpy.resetHistory();
+		messageSpy.resetHistory();
+
+		// A server one block behind: heard, and ignored.
+		socketIsDead = true;
+		nextHeaderHeight = 99;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		// Then one at the block the wallet holds.
+		socketIsDead = true;
+		nextHeaderHeight = 100;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+
+		expect(walletHeader.stored.height).to.equal(100);
+		expect(newBlockHeights(), 'no newBlock for its own tip').to.deep.equal([]);
+		expect(heights).to.deep.equal([]);
+		expect(refreshSpy.callCount).to.equal(0);
+	});
+
 	it('does not write a reported header to a wallet that withdrew during another wallet write (issue #2231)', async () => {
 		const otherHeader = createWalletHeader();
 		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);

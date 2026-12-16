@@ -2602,6 +2602,8 @@ export class Electrum {
 					instance.noteRollback(header, data);
 				}
 				const rolledBack = instance._rollbackUnheard !== null;
+				// A wallet already on this block takes nothing from it.
+				const held = instance.getBlockHeader();
 				// Reported, so the caller keeps the restore owed and retries, which
 				// is what re-drives the reconciliation for every wallet here. One
 				// failing wallet must not stop the rest from being reconciled, and
@@ -2624,12 +2626,15 @@ export class Electrum {
 				// built on it ignored it, as the answer of a server one block
 				// behind, and would read the replay as a notification that its tip
 				// was undone. An answer that is not taller is news only to a wallet
-				// it rolled back.
+				// it rolled back. None to a wallet that already held it, which the
+				// last header heard can be below: an answer one block behind is
+				// heard, and ignored.
 				if (
 					lastHeard &&
 					header.hash !== lastHeard.hash &&
 					router.lastNotified === lastNotified &&
 					router.handlers.has(instance) &&
+					!instance.isStoredTip(header.hash, held) &&
 					instance.isStoredTip(header.hash) &&
 					(header.height > lastHeard.height || rolledBack)
 				) {
