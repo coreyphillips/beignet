@@ -8,7 +8,8 @@
  * where it is the figure it always was, and again with an asset channel
  * beside them, where it has not moved.
  *
- * The node is faked here, at the one place the daemon reads it.
+ * The node is faked here, at the one place the daemon reads it, and so are
+ * the two checks of a force-closed balance's sweep (#2247).
  */
 
 import { expect } from 'chai';
@@ -27,6 +28,7 @@ describe('The daemon and an asset channel: bitcoin figures (#2093)', () => {
 		const pending = (rows: Row[]): number =>
 			methods.getPendingCloseBalanceSats.call({
 				isForceCloseBalanceInWallet: (): boolean => false,
+				isForceCloseBalanceRecoveredFromFallback: (): boolean => false,
 				node: {
 					listChannels: (): Row[] => rows,
 					getChannelManager: (): unknown => ({
