@@ -32,6 +32,7 @@ import {
 	waitForEclairChannels,
 	waitForEclairPeerChannelNormal,
 	waitForEclairPayment,
+	waitForState,
 	restartEclairAndSync,
 	mineBlocks,
 	fundEclairWallet,
@@ -855,27 +856,46 @@ describe('Interop: Beignet ↔ Eclair (regtest)', function () {
 				pubkey: state.localBasepoints.fundingPubkey
 			}).output!;
 
+			// Eclair puts its tip in the locktime of closing_complete. This node has
+			// no chain backend, and without a tip to judge the locktime by it
+			// refuses the close and drops the connection.
+			node.handleNewBlock((await bitcoinRpc('getblockcount')) as number);
+
+			const errors: string[] = [];
+			node.on('node:error', (err: unknown) => errors.push(JSON.stringify(err)));
+			const broadcastTxs: Buffer[] = [];
+			node.on('broadcast:tx', (tx: Buffer) => {
+				broadcastTxs.push(tx);
+			});
+
 			// Beignet initiates shutdown
-			node.closeChannel(setup.channelId, shutdownScript);
+			const result = node.closeChannel(setup.channelId, shutdownScript);
+			expect(result.ok).to.equal(true);
 
-			await sleep(3000);
+			// Only CLOSED will do: a refused close can rest in the negotiating
+			// states.
+			const closed = await waitForState(
+				node,
+				setup.channelId,
+				ChannelState.CLOSED,
+				30_000
+			);
+			expect(
+				closed,
+				`state ${channel.getState()}, errors: ${errors.join('; ')}`
+			).to.equal(true);
 
-			// Mine blocks to confirm
+			// The close both sides signed is a valid spend of the funding output
+			expect(broadcastTxs.length).to.equal(1);
+			const closingTxid = (await bitcoinRpc('sendrawtransaction', [
+				broadcastTxs[0].toString('hex')
+			])) as string;
 			await mineBlocks(6);
-			await sleep(5000);
-
-			// Channel should be in closing or closed state
-			const updatedChannel = node
-				.getChannelManager()
-				.getChannel(setup.channelId);
-			if (updatedChannel) {
-				const chState = updatedChannel.getState();
-				expect([
-					ChannelState.SHUTTING_DOWN,
-					ChannelState.NEGOTIATING_CLOSING,
-					ChannelState.CLOSED
-				]).to.include(chState);
-			}
+			const closingTx = (await bitcoinRpc('getrawtransaction', [
+				closingTxid,
+				true
+			])) as { confirmations?: number };
+			expect(closingTx.confirmations).to.be.at.least(6);
 
 			expect(node.getNodeInfo().networkingEnabled).to.be.true;
 		});

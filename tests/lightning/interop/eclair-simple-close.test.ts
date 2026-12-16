@@ -28,6 +28,7 @@ import {
 	isEclairAvailable,
 	createEclairClient,
 	waitForEclairSync,
+	waitForState,
 	setupEclairChannel,
 	sleep,
 	mineBlocks,
@@ -99,21 +100,6 @@ function relayBroadcasts(node: LightningNode): Buffer[] {
 		});
 	});
 	return txs;
-}
-
-async function waitForState(
-	node: LightningNode,
-	channelId: Buffer,
-	state: ChannelState,
-	timeoutMs: number
-): Promise<boolean> {
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		const ch = node.getChannelManager().getChannel(channelId);
-		if (ch && ch.getState() === state) return true;
-		await sleep(500);
-	}
-	return false;
 }
 
 function defaultShutdownScript(node: LightningNode, channelId: Buffer): Buffer {
