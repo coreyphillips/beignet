@@ -27,6 +27,7 @@ import type {
 	IAssetConversionTerms
 } from '../../../src/lightning/channel';
 import type { IAuxiliaryDualFunding } from '../../../src/lightning/channel/asset-opening-provider';
+import { decodeAssetOpenFrame } from '../../../src/lightning/message/asset-open';
 import { Feature, FeatureFlags } from '../../../src/lightning/features/flags';
 import {
 	BEIGNET_CUSTOM_MESSAGE_TYPE,
@@ -102,7 +103,8 @@ export const CONVERSION_REPLY_PHASE = 8;
  * A short name for a wire message: the BOLT type's name (`STFU`, `SPLICE`,
  * `SPLICE_ACK`, `TX_ABORT`, ...), or for a beignet custom message
  * `conversion_terms`, `conversion_reply`, `asset_splice:<phase byte>`,
- * `asset_splice_consent`, `asset_update` or `custom:<subtype>`.
+ * `asset_splice_consent`, `asset_update`, `asset_close:<phase>`,
+ * `asset_close_consent` or `custom:<subtype>`.
  */
 export function wireName(type: number, payload: Buffer): string {
 	if (type !== BEIGNET_CUSTOM_MESSAGE_TYPE)
@@ -116,6 +118,10 @@ export function wireName(type: number, payload: Buffer): string {
 	if (subtype === BeignetCustomSubtype.ASSET_UPDATE) return 'asset_update';
 	if (subtype === BeignetCustomSubtype.ASSET_SPLICE_CONSENT)
 		return 'asset_splice_consent';
+	if (subtype === BeignetCustomSubtype.ASSET_CLOSE_CONSENT)
+		return 'asset_close_consent';
+	if (subtype === BeignetCustomSubtype.ASSET_CLOSE)
+		return 'asset_close:' + decodeAssetOpenFrame(inner.subarray(32)).phase;
 	if (subtype !== BeignetCustomSubtype.ASSET_SPLICE) return 'custom:' + subtype;
 	if (inner[1] === CONVERSION_TERMS_PHASE) return 'conversion_terms';
 	if (inner[1] === CONVERSION_REPLY_PHASE) return 'conversion_reply';
@@ -1060,6 +1066,11 @@ export interface IPairOptions {
 	 * the routed asset payments pair. Opt-in; the hosts are as before.
 	 */
 	payments?: boolean;
+	/**
+	 * #2226: side i's live init carries bit 467 and its host gets these close
+	 * members, before the managers are built.
+	 */
+	closeHosts?: [object?, object?];
 	/** How each host's signConversionFunding answers (default 'decline'). */
 	fundingSigner?: FundingSigner | [FundingSigner, FundingSigner];
 	/** config.quiescenceTimeoutMs for both managers. */
@@ -1398,6 +1409,8 @@ export async function conversionPair(
 		conversionInit(!options.without463?.[1])
 	];
 	if (options.payments) for (const flags of inits) flags.setBit(465);
+	for (const [i, flags] of inits.entries())
+		if (options.closeHosts?.[i]) flags.setBit(467);
 	const errors: [string[], string[]] = [[], []];
 	const recycled: [string[], string[]] = [[], []];
 	const broadcasts: [Buffer[], Buffer[]] = [[], []];
@@ -1429,6 +1442,8 @@ export async function conversionPair(
 				subtype === BeignetCustomSubtype.ASSET_SPLICE ||
 				subtype === BeignetCustomSubtype.ASSET_SPLICE_CONSENT ||
 				subtype === BeignetCustomSubtype.ASSET_UPDATE ||
+				subtype === BeignetCustomSubtype.ASSET_CLOSE ||
+				subtype === BeignetCustomSubtype.ASSET_CLOSE_CONSENT ||
 				// #2151 Step 6b (section 13): the conflict exchange's frames, as
 				// the node hands a final channel's to the manager.
 				subtype === BeignetCustomSubtype.SPLICE_CONFLICT ||
@@ -1453,6 +1468,8 @@ export async function conversionPair(
 			options.conversionFeerateMarginPerKw?.[i]
 		)
 	) as [IAuxiliaryDualFunding, IAuxiliaryDualFunding];
+	for (const [i, host] of dualFunding.entries())
+		if (options.closeHosts?.[i]) Object.assign(host, options.closeHosts[i]);
 	const fixed: FeerateEstimate = async () => PAIR_FEERATE_ESTIMATE;
 	const feerateEstimates: [FeerateEstimate, FeerateEstimate] = [
 		options.conversionFeerateEstimate?.[0] ?? fixed,

@@ -43,6 +43,11 @@ import type { SwapResolutionKind } from './ledger';
 export interface ISwapChainSource {
 	currentHeight(): number;
 	getTransaction(txid: string): Promise<Buffer>;
+	/** Changes, including the mempool. The returned disposer removes just this watch. */
+	watchScriptHash?(
+		scriptHash: string,
+		onChange: () => void
+	): Promise<() => void>;
 	/** Electrum shape: height 0 means the mempool. */
 	getScriptHashHistory(
 		scriptHash: string
@@ -171,6 +176,17 @@ export class SwapChainResolver {
 		private readonly network: bitcoin.Network = bitcoin.networks.bitcoin
 	) {
 		validateSwapConfirmationPolicy(policy);
+	}
+
+	/** Notifications are hints. Always read and verify the spend via observe. */
+	watchOutput(
+		outputScript: Buffer,
+		onChange: () => void
+	): Promise<() => void> | undefined {
+		return this.source.watchScriptHash?.(
+			computeScriptHash(outputScript),
+			onChange
+		);
 	}
 
 	/** Broadcast and insist the backend acknowledged these exact bytes. */

@@ -18,7 +18,10 @@ import { execSync } from 'child_process';
 import { EclairRestClient, IEclairChannel } from './eclair-client';
 import { LightningNode } from '../../../src/lightning/node/lightning-node';
 import { FeatureFlags, Feature } from '../../../src/lightning/features/flags';
-import { REGTEST_CHAIN_HASH } from '../../../src/lightning/channel/types';
+import {
+	ChannelState,
+	REGTEST_CHAIN_HASH
+} from '../../../src/lightning/channel/types';
 import { Network } from '../../../src/lightning/invoice/types';
 import {
 	deriveLightningKeysFromMnemonic,
@@ -273,6 +276,22 @@ export async function waitForEclairPeerChannelNormal(
 			16
 		)} did not reach NORMAL within timeout`
 	);
+}
+
+/** Poll beignet's side of a channel; false when the state is not reached. */
+export async function waitForState(
+	node: LightningNode,
+	channelId: Buffer,
+	state: ChannelState,
+	timeoutMs: number
+): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const ch = node.getChannelManager().getChannel(channelId);
+		if (ch && ch.getState() === state) return true;
+		await sleep(500);
+	}
+	return false;
 }
 
 /**

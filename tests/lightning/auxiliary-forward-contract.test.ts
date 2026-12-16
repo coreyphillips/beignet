@@ -195,7 +195,7 @@ describe('a forward with an asset leg, under the declared contract (issue #2098,
 		// 6d (section 12), its switch on, and the conversion #2151 step 3b
 		// declared is one since Step 8's acceptance run passed: nothing is
 		// left declared.
-		expect([...api.declared]).to.deep.equal([]);
+		expect([...api.declared]).to.deep.equal(['assetClose:v1']);
 		expect(Object.isFrozen(api.declared)).to.equal(true);
 		const surface: lightningChannel.AuxiliaryChannelsSurface = 'prepareForward';
 		expect((api.surfaces as readonly string[]).includes(surface)).to.equal(

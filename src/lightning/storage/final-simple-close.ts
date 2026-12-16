@@ -42,6 +42,8 @@ export interface IFinalSimpleCloseState {
 	peerTransaction?: string;
 	answered?: number;
 	priorTransactions?: string[];
+	/** An asset channel's close (#2226): the layout both hosts retained. */
+	asset?: { agreed: import('./asset-close').IAssetCloseAgreed };
 }
 
 export interface IFinalCloseView {

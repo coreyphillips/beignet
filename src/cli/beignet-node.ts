@@ -8735,11 +8735,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			const reserved = this.sqlite()!.loadFinalSpliceWalletOutpoints();
 			if (
 				tx.ins.some((input) =>
-					reserved.has(
-						Buffer.from(input.hash).reverse().toString('hex') +
-							':' +
-							input.index
-					)
+					reserved.has(txidToDisplayHex(input.hash) + ':' + input.index)
 				)
 			)
 				throw new BeignetError(

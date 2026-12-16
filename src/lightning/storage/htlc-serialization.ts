@@ -9,6 +9,11 @@ import {
 	deserializeCustomRecords
 } from './auxiliary-serialization';
 import type { SerializedCustomRecords } from './auxiliary-serialization';
+import {
+	decodeForwardingRow,
+	encodeForwardingRow
+} from './forwarding-row-serialization';
+import type { EncodedForwardingRow } from './forwarding-row-serialization';
 
 export interface ISerializedHtlcEntry {
 	key: string;
@@ -53,6 +58,8 @@ export interface ISerializedHtlcEntry {
 		amountToForwardMsat: string;
 		incomingValueMsat?: string;
 	};
+	/** The history row the forward this HTLC is the outgoing leg of still owes, or 'written' (see IHtlcEntry). */
+	forwardRowOwed?: EncodedForwardingRow | 'written';
 	/** Admission-time dust-exposure classification (see IHtlcEntry). */
 	dustExposureFailback?: boolean;
 	/** Admission-time expired-at-our-tip classification (see IHtlcEntry). */
@@ -142,6 +149,14 @@ export function serializeHtlcEntry(
 							  }
 							: {})
 					}
+			  }
+			: {}),
+		...(e.forwardRowOwed !== undefined
+			? {
+					forwardRowOwed:
+						e.forwardRowOwed === 'written'
+							? e.forwardRowOwed
+							: encodeForwardingRow(e.forwardRowOwed)
 			  }
 			: {}),
 		...(e.dustExposureFailback !== undefined
@@ -239,6 +254,14 @@ export function deserializeHtlcEntry(s: ISerializedHtlcEntry): {
 								  }
 								: {})
 						}
+				  }
+				: {}),
+			...(s.forwardRowOwed !== undefined
+				? {
+						forwardRowOwed:
+							s.forwardRowOwed === 'written'
+								? s.forwardRowOwed
+								: decodeForwardingRow(s.forwardRowOwed)
 				  }
 				: {}),
 			...(s.dustExposureFailback !== undefined

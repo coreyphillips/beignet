@@ -89,7 +89,9 @@ describe('forwards with an asset leg as the build ships them (issue #2098, step 
 		// The version 2 round #2187 Step 3a declared is a surface since Step
 		// 6d (section 12), its switch on. The conversion #2151 step 3b
 		// declared is a surface since Step 8's acceptance run passed.
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
+			'assetClose:v1'
+		]);
 		expect(AUXILIARY_CHANNELS_API.surfaces).to.include(
 			'assetSplicePayments:v1'
 		);

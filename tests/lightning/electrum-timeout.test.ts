@@ -128,6 +128,152 @@ function makeInstantElectrum(): Record<string, unknown> {
 	};
 }
 
+describe('ElectrumBackend scoped script watches', () => {
+	const hash = 'ab'.repeat(32);
+	let backend: ElectrumBackend;
+	let dispatch: () => void;
+	let removed: Array<() => void>;
+	let rejectSubscription: boolean;
+
+	function mockClient(): Electrum {
+		return {
+			subscribeToAddresses: async ({
+				scriptHashes,
+				onReceive
+			}: {
+				scriptHashes: string[];
+				onReceive: () => void;
+			}) => {
+				expect(scriptHashes).to.deep.equal([hash]);
+				dispatch = onReceive;
+				return {
+					isErr: (): boolean => rejectSubscription,
+					error: 'disconnected'
+				};
+			},
+			removeScriptHashCallback: ({ onReceive }: { onReceive: () => void }) => {
+				removed.push(onReceive);
+				return true;
+			}
+		} as unknown as Electrum;
+	}
+
+	beforeEach(() => {
+		removed = [];
+		rejectSubscription = false;
+		backend = new ElectrumBackend(mockClient());
+	});
+
+	it('rechecks only live scoped watches on reconnect and disposes each independently', async () => {
+		const events: string[] = [];
+		await backend.subscribeToScriptHash(hash, () => events.push('channel'));
+		const original = dispatch;
+		const listener = (): void => {
+			events.push('swap');
+		};
+		const disposeOne = await backend.watchScriptHash(hash, listener);
+		const disposeTwo = await backend.watchScriptHash(hash, listener);
+		dispatch();
+		expect(events.splice(0)).to.deep.equal(['channel', 'swap', 'swap']);
+		disposeOne();
+		disposeOne();
+		await backend.resubscribeAll();
+		expect(dispatch).to.equal(original);
+		expect(events.splice(0)).to.deep.equal(['swap']);
+		disposeTwo();
+		await backend.resubscribeAll();
+		dispatch();
+		expect(events).to.deep.equal(['channel']);
+		expect(removed).to.be.empty;
+		expect(backend.unsubscribeScriptHash(hash)).to.be.true;
+		expect(removed).to.deep.equal([original]);
+	});
+
+	it('ignores a retired dispatcher and disposer after the hash is reused', async () => {
+		const events: string[] = [];
+		const retire = await backend.watchScriptHash(hash, () =>
+			events.push('old')
+		);
+		const stale = dispatch;
+		expect(backend.unsubscribeScriptHash(hash)).to.be.true;
+		const dispose = await backend.watchScriptHash(hash, () =>
+			events.push('new')
+		);
+		const current = dispatch;
+		retire();
+		stale();
+		await backend.resubscribeAll();
+		current();
+		expect(events).to.deep.equal(['new', 'new']);
+		dispose();
+		dispose();
+		current();
+		await backend.resubscribeAll();
+		expect(events).to.deep.equal(['new', 'new']);
+		expect(removed).to.deep.equal([stale, current]);
+	});
+
+	it('detaches the previous client and ignores its queued notifications after failover', async () => {
+		const events: string[] = [];
+		await backend.subscribeToScriptHash(hash, () => events.push('channel'));
+		const dispose = await backend.watchScriptHash(hash, () =>
+			events.push('swap')
+		);
+		const previous = dispatch;
+		backend.setElectrum(mockClient());
+		expect(removed).to.deep.equal([previous]);
+		await backend.resubscribeAll();
+		previous();
+		expect(events.splice(0)).to.deep.equal(['swap']);
+		dispatch();
+		expect(events.splice(0)).to.deep.equal(['channel', 'swap']);
+		dispose();
+		dispatch();
+		expect(events).to.deep.equal(['channel']);
+		backend.unsubscribeScriptHash(hash);
+		expect(removed).to.deep.equal([previous, dispatch]);
+	});
+
+	it('rolls a failed registration back without removing an existing watch', async () => {
+		const events: string[] = [];
+		const dispose = await backend.watchScriptHash(hash, () =>
+			events.push('live')
+		);
+		rejectSubscription = true;
+		let error: unknown;
+		try {
+			await backend.watchScriptHash(hash, () => events.push('failed'));
+		} catch (err) {
+			error = err;
+		}
+		expect(String(error)).to.include('disconnected');
+		rejectSubscription = false;
+		dispatch();
+		await backend.resubscribeAll();
+		expect(events).to.deep.equal(['live', 'live']);
+		expect(removed).to.be.empty;
+		dispose();
+		expect(removed).to.deep.equal([dispatch]);
+	});
+
+	it('cannot revive a watch retired before registration resolves', async () => {
+		let calls = 0;
+		const pending = backend.watchScriptHash(hash, () => calls++);
+		expect(backend.unsubscribeScriptHash(hash)).to.be.true;
+		let error: unknown;
+		try {
+			await pending;
+		} catch (err) {
+			error = err;
+		}
+		expect(error).to.be.instanceOf(Error);
+		dispatch();
+		await backend.resubscribeAll();
+		expect(calls).to.equal(0);
+		expect(removed).to.deep.equal([dispatch]);
+	});
+});
+
 describe('ElectrumBackend — Call Timeouts', () => {
 	describe('constructor', () => {
 		it('should default callTimeoutMs to 30000', () => {

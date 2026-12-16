@@ -851,7 +851,8 @@ export interface IAssetConversionFundingConfirmation
 /** Explicit host support for private dual-funded asset openings on regtest. */
 export interface IAuxiliaryDualFunding
 	extends Partial<import('./asset-splice-transport').AssetSpliceHost>,
-		Partial<import('./asset-splice-update-provider').IAssetSpliceUpdateHost> {
+		Partial<import('./asset-splice-update-provider').IAssetSpliceUpdateHost>,
+		Partial<import('./asset-close-provider').IAssetCloseHost> {
 	version: 1;
 	assetSpliceRecoveryVersion?: 1;
 	/** Synchronous local policy. An absent answer declines before a key is allocated. */

@@ -136,11 +136,13 @@ export interface IProfileForwardWorldOptions {
 	prepareForward?: boolean;
 	/**
 	 * #2187 Step 5b1, opt-in: the stand-in outgoing plain final lane G from
-	 * B to a payee D, installed with the lane F on every build of B.
+	 * B to a payee D, installed with the lane F on every build of B. As a
+	 * function, called with it before the first build.
 	 */
-	outLane?: boolean;
+	outLane?: boolean | ((lane: IOutLane) => void);
 	/** #2187 Step 5b2, opt-in: profileNodePair's, passed through. */
 	afterTypePair?: IProfileNodePairOptions['afterTypePair'];
+	typePair?: IProfileNodePairOptions['typePair'];
 	onBuild?: IProfileNodePairOptions['onBuild'];
 	/**
 	 * #2187 Step 6a, opt-in: called on each build of either node before it
@@ -222,6 +224,7 @@ export async function profileForwardWorld(
 	const logs: ILogged[] = [];
 	const lane = newLane();
 	const outLane = newOutLane();
+	if (typeof o.outLane === 'function') o.outLane(outLane);
 	const cFulfilled: string[] = [];
 	const cFailed: string[] = [];
 	const cFailures: ICFailure[] = [];
@@ -284,6 +287,7 @@ export async function profileForwardWorld(
 	const pair: IProfileNodePair = await profileNodePair(s, {
 		generation: o.generation,
 		afterTypePair: o.afterTypePair,
+		typePair: o.typePair,
 		onBuild: o.onBuild,
 		auxiliary: { ...o.auxiliary, ...hooks },
 		// The payee forwards nothing.

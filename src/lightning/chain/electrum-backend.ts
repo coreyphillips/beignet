@@ -72,6 +72,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		height: number;
 		hash: string;
 	} | null = null;
+	private readonly scopedCallbacks = new Set<() => void>();
 	/**
 	 * Tracked subscriptions, keyed by script hash. Multiple watchers can share
 	 * one script (a funding output gets a confirmation watch and a spend
@@ -130,6 +131,13 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		if (electrum !== this.electrum) {
 			this.serverGeneration++;
 			this._detachHeaderDelegate(this.electrum);
+			for (const [scriptHash, entry] of this.subscribedScriptHashes) {
+				this.electrum.removeScriptHashCallback({
+					scriptHash,
+					onReceive: entry.dispatcher
+				});
+				entry.dispatcher = this.scriptDispatcher(entry.callbacks);
+			}
 		}
 		this.electrum = electrum;
 		this._consecutiveFailures = 0;
@@ -197,6 +205,16 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 				);
 			} catch {
 				// Swallow timeout errors — retry next interval
+			}
+		}
+
+		// A swap claim can arrive during a disconnect, with no further
+		// script change before the next block. Wake scoped watches now.
+		for (const callback of [...this.scopedCallbacks]) {
+			try {
+				callback();
+			} catch {
+				// A failed listener cannot block other watches.
 			}
 		}
 
@@ -427,6 +445,9 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			return false;
 		}
 		this.subscribedScriptHashes.delete(scriptHash);
+		for (const callback of entry.callbacks)
+			this.scopedCallbacks.delete(callback);
+		entry.callbacks.clear();
 		this.electrum.removeScriptHashCallback({
 			scriptHash,
 			onReceive: entry.dispatcher
@@ -459,6 +480,41 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		});
 	}
 
+	/** A disposable subscription safe to share with a channel or another swap. */
+	async watchScriptHash(
+		scriptHash: string,
+		onChange: () => void
+	): Promise<() => void> {
+		const callback = (): void => onChange();
+		await this.subscribeToScriptHash(scriptHash, callback);
+		const entry = this.subscribedScriptHashes.get(scriptHash);
+		if (!entry?.callbacks.has(callback))
+			throw new Error('Script watch retired');
+		this.scopedCallbacks.add(callback);
+		return () => {
+			this.scopedCallbacks.delete(callback);
+			if (this.subscribedScriptHashes.get(scriptHash) !== entry) return;
+			entry.callbacks.delete(callback);
+			if (!entry.callbacks.size) this.unsubscribeScriptHash(scriptHash);
+		};
+	}
+
+	private scriptDispatcher(callbacks: Set<() => void>): () => void {
+		const generation = this.serverGeneration;
+		return (): void => {
+			// A delivery already in flight can outlive a server replacement.
+			if (generation !== this.serverGeneration) return;
+			// Snapshot: a callback may retire watches mid-dispatch.
+			for (const callback of [...callbacks]) {
+				try {
+					callback();
+				} catch {
+					// One watcher must not starve the rest.
+				}
+			}
+		};
+	}
+
 	async subscribeToScriptHash(
 		scriptHash: string,
 		onChange: () => void
@@ -467,19 +523,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		let entry = this.subscribedScriptHashes.get(scriptHash);
 		if (!entry) {
 			const callbacks = new Set<() => void>();
-			entry = {
-				callbacks,
-				dispatcher: (): void => {
-					// Snapshot: a callback may retire watches mid-dispatch.
-					for (const callback of [...callbacks]) {
-						try {
-							callback();
-						} catch {
-							// One watcher must not starve the rest.
-						}
-					}
-				}
-			};
+			entry = { callbacks, dispatcher: this.scriptDispatcher(callbacks) };
 			this.subscribedScriptHashes.set(scriptHash, entry);
 		}
 		const hadCallback = entry.callbacks.has(onChange);
