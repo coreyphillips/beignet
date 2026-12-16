@@ -8215,7 +8215,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * so a sweep the wallet drops again (evicted, replaced by a version it has
 	 * not seen, a restart before its first sync) puts the channel back here
 	 * in that read. SHUTTING_DOWN and NEGOTIATING_CLOSING are counted whole,
-	 * as before.
+	 * as before. A sweep that paid the funding-key fallback, which the wallet
+	 * never holds, ends the count once the wallet history holds the recovery
+	 * that spends it instead (issue #2247,
+	 * isForceCloseBalanceRecoveredFromFallback).
 	 */
 	private getPendingCloseBalanceSats(): number {
 		const recovering = new Set<ChannelState>([
@@ -8238,7 +8241,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			if (!recovering.has(effectiveState)) continue;
 			if (
 				effectiveState === ChannelState.FORCE_CLOSED &&
-				this.isForceCloseBalanceInWallet(ch.channelId)
+				(this.isForceCloseBalanceInWallet(ch.channelId) ||
+					this.isForceCloseBalanceRecoveredFromFallback(ch.channelId))
 			) {
 				continue;
 			}
@@ -8262,22 +8266,64 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * still pending close.
 	 */
 	private isForceCloseBalanceInWallet(channelId: Buffer): boolean {
-		const balanceOutput = this.forceCloseBalanceOutput(channelId);
-		if (!balanceOutput) return false;
-		let sweepTxid = balanceOutput.resolutionTxid;
-		if (!sweepTxid && balanceOutput.sweepTxHex) {
-			const bitcoin = require('bitcoinjs-lib');
-			try {
-				sweepTxid = bitcoin.Transaction.fromHex(
-					balanceOutput.sweepTxHex
-				).getId();
-			} catch {
-				return false;
-			}
-		}
+		const sweepTxid = this.forceCloseBalanceSweepTxid(channelId);
 		if (!sweepTxid) return false;
 		const entry = this.wallet.transactions[sweepTxid];
 		return entry !== undefined && entry.exists !== false;
+	}
+
+	/**
+	 * True once the wallet history holds a transaction that spends the sweep
+	 * of our balance output (issue #2247): the fallback recovery of a sweep
+	 * that paid the funding key, P2WPKH(fundingPubkey). The automatic timeout
+	 * closes of earlier versions swept there even with a wallet destination
+	 * configured, and a node with no destination still does. The wallet does
+	 * not scan that script, so isForceCloseBalanceInWallet never holds for
+	 * such a sweep, and the sats stayed here until the close resolved for
+	 * good while recoverFallbackFunds (at start, after a late wallet address,
+	 * or on demand) had already paid them into the wallet: counted twice.
+	 * The wallet counts that recovery from its mempool sighting on, so the
+	 * same sighting ends the count here: while the channel is FORCE_CLOSED
+	 * the sats are in one figure, never in both and never in neither. Not the
+	 * sweep's confirmation: from there until the recovery runs (never, on a
+	 * node with no destination) the sats would be in no figure while they
+	 * sit at the fallback. And a spend of the sweep the monitor saw, else of
+	 * the one it built: a recovery can spend a sweep still in the mempool, or
+	 * an earlier version that confirmed after a fee bump rebuilt sweepTxHex.
+	 * A recovery the wallet drops again (exists false) puts the channel back
+	 * in that read. Only a transaction the wallet holds counts, and one that
+	 * spends this sweep pays the wallet: the sweep paid the wallet itself
+	 * (isForceCloseBalanceInWallet) or the funding key.
+	 */
+	private isForceCloseBalanceRecoveredFromFallback(channelId: Buffer): boolean {
+		const sweepTxid = this.forceCloseBalanceSweepTxid(channelId);
+		if (!sweepTxid) return false;
+		return Object.values(this.wallet.transactions).some(
+			(entry): boolean =>
+				entry.exists !== false &&
+				Array.isArray(entry.vin) &&
+				entry.vin.some(
+					(input): boolean => 'txid' in input && input.txid === sweepTxid
+				)
+		);
+	}
+
+	/**
+	 * The txid of the sweep of our balance output: the spend the monitor saw
+	 * (resolutionTxid), else the sweep it built (sweepTxHex). Undefined with
+	 * no balance output, no sweep yet, or a sweep that does not decode.
+	 */
+	private forceCloseBalanceSweepTxid(channelId: Buffer): string | undefined {
+		const balanceOutput = this.forceCloseBalanceOutput(channelId);
+		if (!balanceOutput) return undefined;
+		if (balanceOutput.resolutionTxid) return balanceOutput.resolutionTxid;
+		if (!balanceOutput.sweepTxHex) return undefined;
+		const bitcoin = require('bitcoinjs-lib');
+		try {
+			return bitcoin.Transaction.fromHex(balanceOutput.sweepTxHex).getId();
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
