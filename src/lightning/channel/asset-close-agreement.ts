@@ -246,13 +246,26 @@ function checkTransaction(
 	return tx;
 }
 
+/** The agreed close: its checked layout, its digests and the plan's steps. */
+export interface IAssetCloseAgreement {
+	description: IAssetCloseDescription;
+	layoutDigest: Buffer;
+	agreement: Buffer;
+	consent(): Promise<Buffer>;
+	authorize(consents: Pair<Buffer>): Promise<Buffer>;
+	finalize(
+		consents: Pair<Buffer>,
+		authorizations: Pair<Buffer>
+	): Promise<{ transaction: Transaction; finalDigest: Buffer }>;
+}
+
 /** Both hosts' proposals, checked by the engine and bound to one agreement digest. */
 export async function prepareAssetCloseAgreement(
 	host: IAssetCloseHost,
 	ctx: IAssetCloseContext,
 	facts: IAssetCloseBitcoin,
 	offered: Pair<Buffer>
-) {
+): Promise<IAssetCloseAgreement> {
 	fresh(ctx);
 	if (
 		!Number.isInteger(facts.feeratePerKw) ||

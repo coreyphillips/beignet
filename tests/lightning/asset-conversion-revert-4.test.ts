@@ -14,11 +14,13 @@
  * - T5: parent payments both ways, after a reconnect and after a restart
  *   of both sides (P1).
  * - T6: the cooperative close goes once the released entry is gone (ACT
- *   `refusesClose`).
+ *   `refusesClose`); an asset parent whose hosts do not close asset
+ *   channels is refused as an unconverted one is (#2226).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
 import { decodeChannelReestablishMessage } from '../../src/lightning/message/channel-reestablish';
+import { ASSET_CLOSE_TEXTS } from '../../src/lightning/channel/asset-close-transport';
 import { ChannelState } from '../../src/lightning/channel/types';
 import { scratch } from './helpers/channel-type-pairs';
 import {
@@ -270,7 +272,7 @@ describe('Asset conversion revert 4 (#2151 Step 6a, V3: the transport and the lo
 					).to.deep.equal([]);
 			});
 
-			it('T6. the cooperative close is refused while released and, after the revert, takes the ordinary final path: a plain parent sends its shutdown, an asset parent answers as an unconverted asset channel does (section 3)', async () => {
+			it('T6. the cooperative close is refused while released and, after the revert, takes the ordinary final path: a plain parent sends its shutdown, an asset parent answers as an unconverted asset channel does, refused since its hosts do not close asset channels (section 3; #2226)', async () => {
 				const x = await releasedPair(s, kind);
 				const m = x.p.managers[x.G];
 				// The pair's config has no local basepoints: the close's wallet script.
@@ -290,13 +292,15 @@ describe('Asset conversion revert 4 (#2151 Step 6a, V3: the transport and the lo
 					.slice(mark)
 					.filter((w): boolean => w.from === x.G)
 					.map((w): string => w.name);
+				// The pair's hosts lack IAssetCloseHost: an asset parent's close is
+				// refused, and a force close stays (#2226).
 				if (kind === 'plain') {
 					expect(r, 'the close goes').to.deep.include({ ok: true });
 					expect(sent, 'the shutdown is sent').to.include('SHUTDOWN');
 				} else
 					expect(r, "the asset parent's ordinary answer").to.deep.include({
 						ok: false,
-						error: 'Channel not found: ' + x.p.id
+						error: 'Error: ' + ASSET_CLOSE_TEXTS.unsupported
 					});
 			});
 		});

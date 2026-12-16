@@ -17,6 +17,7 @@ import {
 	ChainWatcher,
 	computeScriptHash
 } from '../../src/lightning/chain/chain-watcher';
+import { ASSET_CLOSE_TEXTS } from '../../src/lightning/channel/asset-close-transport';
 import { scratch } from './helpers/channel-type-pairs';
 import { PAIR_HEIGHT, stubGiverCoin } from './helpers/conversion-managers';
 import {
@@ -347,13 +348,16 @@ describe('Asset conversion conflict 8 (#2151 Step 6b, B6 and G1: end to end with
 						.slice(mark)
 						.filter((v): boolean => v.from === x.G)
 						.map((v): string => v.name);
+					// The pair's hosts lack IAssetCloseHost: an asset parent's close is
+					// refused, as an unconverted asset channel's is, and a force close
+					// stays (#2226).
 					if (kind === 'plain') {
 						expect(r, 'the close goes').to.deep.include({ ok: true });
 						expect(sent, 'the shutdown is sent').to.include('SHUTDOWN');
 					} else
 						expect(r, "the asset parent's ordinary answer").to.deep.include({
 							ok: false,
-							error: 'Channel not found: ' + x.p.id
+							error: 'Error: ' + ASSET_CLOSE_TEXTS.unsupported
 						});
 				} finally {
 					w.stop();

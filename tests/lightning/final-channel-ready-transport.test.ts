@@ -75,6 +75,7 @@ function setup(): IReadyFixture {
 		loadFinalSpliceAttempts: () => [],
 		loadFinalLocalTxComplete: () => null,
 		loadFinalPeerTxComplete: () => null,
+		loadFinalSimpleClose: () => null,
 		loadFinalOpeningExit: () => signed,
 		loadFinalPeerTxSignatures: () => signed,
 		loadFinalLocalTxSignatures: () => signed,
