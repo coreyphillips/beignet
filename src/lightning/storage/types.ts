@@ -801,6 +801,9 @@ export interface IForwardingEvent {
 	outAllocations?: readonly { assetId: string; units: bigint }[];
 }
 
+/** A forward's history row before its write gives it an id and a time. */
+export type ForwardingRow = Omit<IForwardingEvent, 'id' | 'settledAt'>;
+
 export interface IForwardingEventFilter {
 	/** Only events with settledAt >= since (ms). */
 	since?: number;

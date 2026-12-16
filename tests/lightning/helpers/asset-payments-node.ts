@@ -30,13 +30,16 @@ import {
 import * as admissionModule from '../../../src/lightning/channel/asset-splice-update-outbox';
 import {
 	assetTypePair,
+	nodeTypePair,
 	type IAssetTypePair,
+	type NodeTypePair,
 	type Scratch
 } from './channel-type-pairs';
 import {
 	PAIR_HEIGHT,
 	conversionPair,
-	type IConversionPair
+	type IConversionPair,
+	type IPairOptions
 } from './conversion-managers';
 import { finalTestNode, type IFinalTestNode } from './asset-conversion-node';
 import { settleLong } from './conversion-two-exits';
@@ -678,6 +681,11 @@ export interface IProfileNodePairOptions {
 	 */
 	afterTypePair?: (tp: IAssetTypePair) => void;
 	/**
+	 * Issue #2240, opt-in: the wallets of a pair another process ran, in
+	 * place of fresh ones. The first connection is the two nodes' own.
+	 */
+	typePair?: NodeTypePair;
+	/**
 	 * #2187 Step 5b2, opt-in: called at the end of each build of a side,
 	 * after its peerManager is set and its funding observed.
 	 */
@@ -760,9 +768,14 @@ export async function profileNodePair(
 	options: IProfileNodePairOptions
 ): Promise<IProfileNodePair> {
 	const gen = options.generation;
-	const tp = await assetTypePair(s, 0, gen);
-	options.afterTypePair?.(tp);
-	const p = await conversionPair(s, 'asset', {
+	let tp = options.typePair;
+	if (!tp) {
+		const fresh = await assetTypePair(s, 0, gen);
+		options.afterTypePair?.(fresh);
+		tp = nodeTypePair(fresh);
+	}
+	const { mnemonics } = tp;
+	const pairOptions: IPairOptions = {
 		generations: [gen, gen],
 		payments: true,
 		existing: {
@@ -770,8 +783,13 @@ export async function profileNodePair(
 			stores: tp.devices.map((d) => d.store),
 			roots: tp.devices.map((d) => d.root),
 			nodeIds: [tp.bindings[0].nodeId, tp.bindings[1].nodeId]
-		}
-	});
+		},
+		// The pair's own managers take nothing of a reopened channel: the
+		// nodes built below do, as at a start.
+		...(options.typePair && { connect: false })
+	};
+	const p = await conversionPair(s, 'asset', pairOptions);
+	delete pairOptions.connect;
 	for (const h of p.dualFunding)
 		Object.assign(h, {
 			assetSplicePaymentsVersion: 1,
@@ -864,7 +882,7 @@ export async function profileNodePair(
 		let n: IFinalTestNode;
 		try {
 			n = finalTestNode(gen, {
-				wallet: { db: p.stores[i], mnemonic: tp.p.f.devices[i].mnemonic },
+				wallet: { db: p.stores[i], mnemonic: mnemonics[i] },
 				host: p.dualFunding[i],
 				auxiliary,
 				...(options.beforeRestore && {

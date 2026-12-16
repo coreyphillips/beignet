@@ -71,6 +71,7 @@ import { deriveChannelKeys } from '../keys/wallet-keys';
 import { InteractiveTxState } from '../interactive-tx/types';
 import { v2ReserveWeKeep, v2ReserveWeEnforce } from './htlc-policy';
 import type { SqliteStorage } from '../storage/sqlite-storage';
+import type { ForwardingRow } from '../storage/types';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
@@ -3215,6 +3216,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				  )
 				: 0
 		};
+	}
+
+	/**
+	 * Whether this node fulfilled a peer's HTLC of `paymentHash` on a channel
+	 * of the private splice profile, read off its own resolution, which the
+	 * journal keeps after the HTLC has left the channel (issue #2240): one
+	 * outbox read. False off the profile, before any read.
+	 */
+	assetPaymentsReceivedFulfilled(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return false;
+		const own = assetUpdateOutbox(
+			this.config.finalOpening!.storage,
+			idHex
+		).ownResolutions.get('peer/' + htlcId);
+		return own?.kind === 'fulfill' && sha256(own.preimage).equals(paymentHash);
 	}
 
 	/**
@@ -17904,6 +17925,45 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (this._persistCommitted(channel, peerPubkey, inChannelId)) {
 			this._notifyForwardLegEnds(channel);
 		}
+	}
+
+	/**
+	 * Issue #2240: the history row a forward still owes, kept with its
+	 * outgoing HTLC (IHtlcEntry.forwardRowOwed). Undefined when none is.
+	 */
+	forwardRowOwed(channelId: Buffer, htlcId: bigint): ForwardingRow | undefined {
+		return this.channels.get(channelId.toString('hex'))?.forwardRowOwed(htlcId);
+	}
+
+	/**
+	 * Issue #2240: write down, with the row of the channel the outgoing HTLC
+	 * of a forward left on, the history row the forward owes until the peer
+	 * fulfils that HTLC, or with undefined that it owes none any more. A row
+	 * kept already stands, so a settle tried again writes nothing. True once
+	 * the channel's row says so; false, with nothing changed, when it does not
+	 * hold the HTLC or could not be written.
+	 *
+	 * Written here and now, with whatever the node has staged for its next
+	 * write, as recordForwardDecision is.
+	 */
+	recordForwardRowOwed(
+		channelId: Buffer,
+		htlcId: bigint,
+		row: ForwardingRow | undefined
+	): boolean {
+		const hex = channelId.toString('hex');
+		const channel = this.channels.get(hex);
+		const before = channel?.forwardRowOwed(htlcId);
+		if ((row === undefined) === (before === undefined)) return true;
+		const peerPubkey = this.channelPeers.get(hex);
+		if (!channel || !peerPubkey || !channel.setForwardRowOwed(htlcId, row)) {
+			return false;
+		}
+		if (!this._persistCommitted(channel, peerPubkey, channelId)) {
+			channel.setForwardRowOwed(htlcId, before);
+			return false;
+		}
+		return true;
 	}
 
 	/**

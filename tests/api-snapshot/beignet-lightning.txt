@@ -1,11 +1,13 @@
 # The exported API of beignet/lightning. Regenerate with npm run api:snapshot; do not edit.
 unexported type ./channel/asset-splice-agreement#Pair<T> = channel.AssetOpenPair<T>
 unexported type ./channel/asset-splice-manifest#Pair<T> = readonly [ initiator: T, acceptor: T ]
+unexported const AUXILIARY_AMOUNTS: readonly [ "inAuxiliaryAmount", "inWireAmountMsat", "outAuxiliaryAmount", "outWireAmountMsat" ]
 unexported type AssetSpliceInclusionLookup = (height: number, recovery: IAssetSpliceInclusionRecovery) => Promise<channel.IAssetSpliceAnchor>
 unexported type AssetSpliceParentLookup = (parent: IFinalFundingReference, recovery: IAssetSpliceInclusionRecovery) => Promise<boolean>
 unexported type Both<T> = Record<Branch, Record<Holder, T>>
 unexported type Branch = 'parent' | 'candidate'
 unexported type DeprecatedNodeConfigKey = 'forwardingEnabled' | 'forwardingCltvDelta' | 'forwardingFeeBaseMsat' | 'forwardingFeePropMillionths' | 'forwardingPolicyGraceMs' | 'fforSettle' | 'fforConcurrent' | 'fforWitness' | 'fforIssuer'
+unexported type EncodedForwardingRow<T extends storage.ForwardingRow = storage.ForwardingRow> = Omit<T, 'amountInMsat' | 'amountOutMsat' | 'feeMsat' | (typeof AUXILIARY_AMOUNTS)[number]> & { amountInMsat: string; amountOutMsat: string; feeMsat: string; inAuxiliaryAmount?: string; inWireAmountMsat?: string; outAuxiliaryAmount?: string; outWireAmountMsat?: string; }
 unexported type EventMap<E> = { [K in keyof E]: (...args: any[]) => void; }
 unexported type FinalFundingWitnessSigner = (unsigned: bitcoinjs-lib#Transaction, indices: readonly number[], prevouts: Prevouts) => Buffer[][]
 unexported type FinalSplicePlan = Pick<IFinalSpliceIntent, 'localDelta' | 'feeBudget' | 'feerate' | 'locktime' | 'inputs' | 'outputs'>
@@ -1430,6 +1432,7 @@ method channel.Channel.fforWitnessAcked(mailboxId: Buffer, retentionUntil: numbe
 method channel.Channel.forceClose(signer: keys.ISigner, chain?: channel.IForceCloseChainFacts): channel.ChannelAction[]
 method channel.Channel.forgetUnsentSplice(reason: string): channel.ChannelAction[]
 method channel.Channel.forwardAsked(htlcId: bigint): boolean
+method channel.Channel.forwardRowOwed(htlcId: bigint): storage.ForwardingRow | undefined
 method channel.Channel.forwardTaken(htlcId: bigint): boolean
 method channel.Channel.forwardTermsOf(htlcId: bigint): channel.IHtlcForwardTerms | undefined
 method channel.Channel.fulfillHtlc(htlcId: bigint, paymentPreimage: Buffer): channel.ChannelAction[]
@@ -1615,6 +1618,7 @@ method channel.Channel.setCompositeSpliceContribution(contribution: channel.ICom
 method channel.Channel.setDualFundingContribution(inputs: channel.ISpliceWalletInput[], changeScript: Buffer, contributionSats: bigint, feeratePerKw: number): void
 method channel.Channel.setFforCapabilities(concurrentNegotiated: boolean): void
 method channel.Channel.setFforContext(ctx: ffor.IFforChannelContext): void
+method channel.Channel.setForwardRowOwed(htlcId: bigint, row: storage.ForwardingRow | undefined): boolean
 method channel.Channel.setForwardTerms(htlcId: bigint, terms: channel.IHtlcForwardTerms | undefined): boolean
 method channel.Channel.setFundingOutpoint(fundingTxid: Buffer, fundingOutputIndex: number): void
 method channel.Channel.setFundingTxHex(txHex: string): boolean
@@ -1707,6 +1711,7 @@ method channel.ChannelManager.assetOpeningCollateral(id: Buffer): { funded: bool
 method channel.ChannelManager.assetPaymentsChannelInfo(channelId: Buffer): channel.IAuxiliaryChannelInfo | undefined
 method channel.ChannelManager.assetPaymentsOffered(channelId: Buffer): { htlcs: { id: bigint; paymentHash: Buffer; amountMsat: bigint; cltvExpiry: number; }[]; nextLocalHtlcId: bigint; } | undefined
 method channel.ChannelManager.assetPaymentsOfferedEnd(channelId: Buffer, htlcId: bigint, paymentHash?: Buffer): { end: 'offered' | 'fulfil-undelivered' | 'fulfilled' | 'failed' | 'closed' | 'none' | 'timed-out'; preimage?: Buffer; } | undefined
+method channel.ChannelManager.assetPaymentsReceivedFulfilled(channelId: Buffer, htlcId: bigint, paymentHash: Buffer): boolean
 method channel.ChannelManager.assetPaymentsReceivedHtlc(channelId: Buffer, htlcId: bigint): { amountMsat: bigint; paymentHash: Buffer; cltvExpiry: number; allocations: channel.IAssetUpdateAmount[]; onion?: Buffer; hostRecord?: Buffer; resolved?: 'fulfill' | 'fail'; onChain?: true; } | undefined
 method channel.ChannelManager.assetPaymentsReceiving(channelId: Buffer): { now: boolean; later: boolean; maxHtlcs: number; } | undefined
 method channel.ChannelManager.attachToPeerManager(peerManager: transport.PeerManager): void
@@ -1763,6 +1768,7 @@ method channel.ChannelManager.forgetFinalFundingConfirmation(id: Buffer, txid?: 
 method channel.ChannelManager.forgetPreimage(paymentHash: Buffer, held: ReadonlyArray<{ channelId: Buffer; htlcId: bigint; }>): boolean
 method channel.ChannelManager.forgetUnsentSplice(channelId: Buffer, reason: string): channel.ChannelResult
 method channel.ChannelManager.forwardAsked(channelId: Buffer, htlcId: bigint): boolean
+method channel.ChannelManager.forwardRowOwed(channelId: Buffer, htlcId: bigint): storage.ForwardingRow | undefined
 method channel.ChannelManager.fulfillHtlc(channelId: Buffer, htlcId: bigint, preimage: Buffer): channel.ChannelResult
 method channel.ChannelManager.fundingLineageSpend(idHex: string, spent: { txid: string; outputIndex: number; }, spendingTxid: string): boolean
 method channel.ChannelManager.getAuxiliaryHtlcMode(peerPubkey: string): 'fixed' | 'legacy'
@@ -1839,6 +1845,7 @@ method channel.ChannelManager.recordAuxiliaryHtlcDecision(channelId: Buffer, htl
 method channel.ChannelManager.recordForwardAsk(channelId: Buffer, htlcId: bigint, terms?: Pick<channel.IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'>): boolean
 method channel.ChannelManager.recordForwardDecision(channelId: Buffer, htlcId: bigint, outcome: 'settle' | 'fail', preimage?: Buffer): boolean
 method channel.ChannelManager.recordForwardNeverOffered(inChannelId: Buffer, inHtlcId: bigint, paymentHash: Buffer, channelId?: Buffer, terms?: Pick<channel.IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'>): void
+method channel.ChannelManager.recordForwardRowOwed(channelId: Buffer, htlcId: bigint, row: storage.ForwardingRow | undefined): boolean
 method channel.ChannelManager.recordForwardTaken(channelId: Buffer, htlcId: bigint, terms?: channel.IHtlcForwardTerms): boolean
 method channel.ChannelManager.recordPreimage(paymentHash: Buffer, preimage: Buffer): void
 method channel.ChannelManager.releaseCompositeSpliceCommitment(channelId: Buffer): channel.ChannelResult
@@ -3183,6 +3190,7 @@ property channel.IHtlcEntry.fforVoucher?: boolean
 property channel.IHtlcEntry.forwardAsked?: boolean
 property channel.IHtlcEntry.forwardEmitted?: boolean
 property channel.IHtlcEntry.forwardOf?: { channelId: Buffer; htlcId: bigint; }
+property channel.IHtlcEntry.forwardRowOwed?: storage.ForwardingRow
 property channel.IHtlcEntry.forwardTaken?: boolean
 property channel.IHtlcEntry.forwardTerms?: channel.IHtlcForwardTerms
 property channel.IHtlcEntry.funderFeeFailback?: boolean
@@ -9290,6 +9298,7 @@ namespace storage
 class storage.CorruptRecoveryRowError extends Error
 constructor storage.CorruptRecoveryRowError(message: string)
 const storage.ENC_PREFIX = "enc1:"
+type storage.ForwardingRow = Omit<storage.IForwardingEvent, 'id' | 'settledAt'>
 interface storage.IActionLogStorage
 method storage.IActionLogStorage.loadActionLog(options?: { category?: string; since?: number; limit?: number; }): Array<{ category: string; action: string; timestamp: number; data: string; }>
 method storage.IActionLogStorage.saveActionLog(entry: { category: string; action: string; timestamp: number; data: string; }): void
@@ -9665,6 +9674,7 @@ property storage.ISerializedHtlcEntry.fforVoucher?: boolean
 property storage.ISerializedHtlcEntry.forwardAsked?: boolean
 property storage.ISerializedHtlcEntry.forwardEmitted?: boolean
 property storage.ISerializedHtlcEntry.forwardOf?: { channelId: string; htlcId: string; }
+property storage.ISerializedHtlcEntry.forwardRowOwed?: EncodedForwardingRow
 property storage.ISerializedHtlcEntry.forwardTaken?: boolean
 property storage.ISerializedHtlcEntry.forwardTerms?: { shortChannelId: string; amountToForwardMsat: string; incomingValueMsat?: string; }
 property storage.ISerializedHtlcEntry.funderFeeFailback?: boolean

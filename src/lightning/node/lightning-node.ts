@@ -553,6 +553,7 @@ import type {
 	IPersistedChannelPolicy,
 	IForwardingEvent,
 	IForwardingEventFilter,
+	ForwardingRow,
 	IForwardingSummary
 } from '../storage/types';
 import { withStorageTransaction } from '../storage/transaction';
@@ -35393,11 +35394,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 	}
 
-	/** Delete a final forward's committed link on its own (#2187 Step 1, MUST 3). */
-	private deleteFinalLink(outKey: string): boolean {
+	/**
+	 * Delete a final forward's committed link on its own (#2187 Step 1, MUST
+	 * 3), or with the forward's history row (`row`).
+	 */
+	private deleteFinalLink(
+		outKey: string,
+		row?: RecoveryMutation | null
+	): boolean {
 		return this.commitMutations(
 			'final channel forward link',
-			[{ type: 'delete_forwarded_htlc', outKey }],
+			[{ type: 'delete_forwarded_htlc', outKey }, ...(row ? [row] : [])],
 			RecoveryCriticality.SafetyCritical
 		);
 	}
@@ -35405,14 +35412,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * Drop a final forward's link that has nothing left to drive, and log it
 	 * (#2187 Step 1, section 4 and MUST 3). The memory link goes once its
-	 * delete is on disk; no history row is written.
+	 * delete is on disk, with the history row of a forward that settled
+	 * (`ledger`), if one is given.
 	 */
 	private dropFinalLink(
 		outKey: string,
 		forward: { inChannelId: Buffer; inHtlcId: bigint },
-		reason: string
+		reason: string,
+		ledger: ReturnType<LightningNode['buildForwardingEvent']> = null
 	): void {
-		if (!this.deleteFinalLink(outKey)) return;
+		if (!this.deleteFinalLink(outKey, ledger?.mutation)) return;
 		this.forwardedHtlcs.delete(outKey);
 		this.emitStructuredLog('htlc', 'forward_link_dropped', {
 			outKey,
@@ -35420,6 +35429,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			inHtlcId: Number(forward.inHtlcId),
 			reason
 		});
+		ledger?.emit();
 	}
 
 	/**
@@ -35499,12 +35509,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			inState !== ChannelState.SHUTTING_DOWN
 		)
 			return false;
-		const [outHex, outPart] = outKey.split(':');
-		const ledger = this.buildForwardingEvent(
-			Buffer.from(outHex, 'hex'),
-			BigInt(outPart.slice('offered-'.length)),
-			forward
-		);
+		const ledger = this.takeForwardingRow(outKey, forward);
 		if (
 			!this.commitMutations(
 				'final channel forward settlement',
@@ -36381,14 +36386,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return false;
 		}
 		if (resolved === 'fail') return false;
-		const [outHex, outPart] = outKey.split(':');
 		let ledger: ReturnType<LightningNode['buildForwardingEvent']> = null;
 		try {
-			ledger = this.buildForwardingEvent(
-				Buffer.from(outHex, 'hex'),
-				BigInt(outPart.slice('offered-'.length)),
-				forward
-			);
+			ledger = this.takeForwardingRow(outKey, forward);
 		} catch (err) {
 			this.reportForwardRowFailed(rowId, err);
 		}
@@ -39579,6 +39579,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (
 				this.preimages.has(hashHex) &&
 				!this.forwardedHtlcs.has(outKey) &&
+				// Issue #2240: its forward settled upstream, its row is owed yet.
+				!this.channelManager.forwardRowOwed(channelId, htlcId) &&
 				!(
 					owed &&
 					owed.direction === PaymentDirection.OUTGOING &&
@@ -39655,6 +39657,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.persistChannel(channelId);
 			return true;
 		}
+		if (this.writeForwardRowOwed(channelId, htlcId, preimageHash)) return true;
 
 		// Hash preimage to find the payment
 		const paymentHash = sha256(preimage);
@@ -39950,10 +39953,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Both legs of the forward settle here: build the ledger entry now,
 		// while both HTLC entries still exist (they are dropped on revoke).
-		const outParts = outKey.split(':');
-		const outChannelId = Buffer.from(outParts[0], 'hex');
-		const outHtlcId = BigInt(outParts[1].replace('offered-', ''));
-		const ledger = this.buildForwardingEvent(outChannelId, outHtlcId, forward);
+		const ledger = this.takeForwardingRow(outKey, forward);
 
 		// The preimage, the closed-out linkage, the ledger row and the
 		// upstream fulfill are ONE transition: this is the preimage that lets
@@ -40038,6 +40038,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (!state && !entry) {
 				// A profile inbound's link goes only on a read that answers
 				// none: a store fault keeps it (Step 5b1, section 5, P9).
+				let ledger: ReturnType<LightningNode['buildForwardingEvent']> = null;
 				if (profile)
 					try {
 						if (
@@ -40047,11 +40048,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							)
 						)
 							continue;
+						ledger = this.forwardingRowOfSettled(outKey, forward);
 					} catch (err) {
 						this.reportForwardRowFailed(outKey, err);
 						continue;
 					}
-				this.dropFinalLink(outKey, forward, FINAL_FORWARD_TEXTS.incomingLeft);
+				this.dropFinalLink(
+					outKey,
+					forward,
+					FINAL_FORWARD_TEXTS.incomingLeft,
+					ledger
+				);
 				continue;
 			}
 			if (!entry || entry.state !== HtlcState.COMMITTED) continue;
@@ -40482,18 +40489,114 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * The history row a settling forward writes with its link's delete (issue
+	 * #2240). With an asset leg and an outgoing HTLC whose fulfil does not
+	 * stand in its channel yet, the row is kept with that HTLC instead, and
+	 * written when the peer fulfils it (writeForwardRowOwed): a restart settles
+	 * the incoming leg from the stored preimage, whose deadline cannot wait
+	 * for the outgoing peer to come back. Never both: a row kept by a settle
+	 * that was then refused is dropped before one is written here.
+	 */
+	private takeForwardingRow(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint }
+	): ReturnType<LightningNode['buildForwardingEvent']> {
+		const [outHex, outPart] = outKey.split(':');
+		const outChannelId = Buffer.from(outHex, 'hex');
+		const outHtlcId = BigInt(outPart.slice('offered-'.length));
+		const ledger = this.buildForwardingEvent(outChannelId, outHtlcId, forward);
+		const owed = ledger
+			? undefined
+			: this.buildForwardingEvent(outChannelId, outHtlcId, forward, true)?.row;
+		const recorded = this.channelManager.recordForwardRowOwed(
+			outChannelId,
+			outHtlcId,
+			owed
+		);
+		return recorded ? ledger : null;
+	}
+
+	/**
+	 * Issue #2240: the history row of a forward whose profile inbound has left
+	 * its channel with the link still here: the node stopped between the fulfil
+	 * and the link's delete. Null when this node did not fulfil the inbound.
+	 * Throws what the read throws.
+	 */
+	private forwardingRowOfSettled(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint }
+	): ReturnType<LightningNode['buildForwardingEvent']> {
+		const row = this.forwardRows()?.get(
+			assetForwardRowId(forward.inChannelId, forward.inHtlcId)
+		);
+		if (
+			!row ||
+			!this.channelManager.assetPaymentsReceivedFulfilled(
+				forward.inChannelId,
+				forward.inHtlcId,
+				row.paymentHash
+			)
+		)
+			return null;
+		return this.takeForwardingRow(outKey, forward);
+	}
+
+	/**
+	 * Issue #2240: the peer fulfilled the outgoing HTLC of a forward that
+	 * settled upstream before: write the history row kept with that HTLC, in
+	 * the write that no longer keeps it. False when none is kept. A write that
+	 * fails keeps it for the fulfil's replay.
+	 */
+	private writeForwardRowOwed(
+		outChannelId: Buffer,
+		outHtlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const row = this.channelManager.forwardRowOwed(outChannelId, outHtlcId);
+		if (!row) return false;
+		const mutation: RecoveryMutation = {
+			type: 'forwarding_event',
+			event: { settledAt: Date.now(), ...row }
+		};
+		this.stagedMutations.push(mutation);
+		if (
+			this.channelManager.recordForwardRowOwed(
+				outChannelId,
+				outHtlcId,
+				undefined
+			)
+		) {
+			this.emitForwarded(row, paymentHash);
+		} else {
+			const at = this.stagedMutations.indexOf(mutation);
+			if (at !== -1) this.stagedMutations.splice(at, 1);
+		}
+		return true;
+	}
+
+	/**
 	 * Build a forwarding-ledger entry for a forward whose downstream fulfill
 	 * arrived, as a stageable mutation plus the events to emit once the
 	 * settle actually happens. Amounts come from the live HTLC entries on
 	 * both legs; a forward whose entries are already gone (a replayed
 	 * fulfill settling after the removal rounds completed) yields null:
-	 * there is no accurate amount left to record.
+	 * there is no accurate amount left to record. A profile inbound that has
+	 * left its channel is read off its forward row instead (issue #2240).
 	 */
 	private buildForwardingEvent(
 		outChannelId: Buffer,
 		outHtlcId: bigint,
-		forward: { inChannelId: Buffer; inHtlcId: bigint }
-	): { mutation: RecoveryMutation | null; emit: () => void } | null {
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		/**
+		 * Issue #2240: build it only for an outgoing HTLC the peer has still to
+		 * fulfil in its channel, with no row for any other.
+		 */
+		awaited = false
+	): {
+		row: ForwardingRow;
+		mutation: RecoveryMutation | null;
+		emit: () => void;
+	} | null {
 		const outState = this.channelManager
 			.getChannel(outChannelId)
 			?.getFullState();
@@ -40523,18 +40626,30 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// #2187 Step 1, section 3: a final incoming leg's entry is its
 		// ledger's. A final outgoing leg left its ledger before its fulfil was
 		// delivered, so its amount is the incoming onion's, peeled again.
-		const inHtlc = this.receivedEntryOf(forward.inChannelId, forward.inHtlcId);
+		const inHtlc =
+			this.receivedEntryOf(forward.inChannelId, forward.inHtlcId) ??
+			(profileIn &&
+				LightningNode.profileEntryOf(forward.inHtlcId, {
+					amountMsat: profileIn.wireAmountMsat,
+					paymentHash: inRow!.paymentHash,
+					cltvExpiry: 0,
+					allocations: profileIn.allocations
+				}));
 		if (!inHtlc) return null;
 		const forwardedMsat =
 			outHtlc?.amountMsat ??
 			profileOut?.amountToForwardMsat ??
-			(outState ? undefined : this.peeledForwardAmount(outChannelId, inHtlc));
+			(outState || !this.finalStatusOf(outChannelId.toString('hex'))
+				? undefined
+				: inRow?.ask?.amountToForwardMsat ??
+				  this.peeledForwardAmount(outChannelId, inHtlc));
 		if (forwardedMsat === undefined) return null;
 		// Issue #2098, step 7: a forward with an asset leg is recorded marked
 		// `auxiliary`, where an ordinary forward is: its outgoing leg fulfilled
 		// in its channel. A preimage learned on the chain, a settle decision
 		// standing over a failed outgoing leg, and a fulfil retried after the
-		// outgoing entry is gone write none, as for an ordinary forward. Its
+		// outgoing entry is gone write none, as for an ordinary forward. One
+		// whose fulfil is still to come keeps its row till then (`awaited`). Its
 		// amounts are what each leg was worth as the node kept them with the
 		// outgoing add (IHtlcEntry.forwardTerms), never a carrier, so a
 		// forward whose terms were not kept writes none either.
@@ -40595,16 +40710,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					return null;
 				}
 		}
-		// A profile leg's or a plain final out's fulfil was delivered, so it
-		// is not read off an entry.
-		if (
-			(inAsset || outAsset) &&
-			((outState && outHtlc?.state !== HtlcState.FULFILLED) ||
-				kept === undefined ||
-				kept.incomingValueMsat === undefined)
-		) {
-			return null;
-		}
+		if (inAsset || outAsset) {
+			// A profile leg's or a plain final out's fulfil was delivered, so it
+			// is not read off an entry.
+			const outReady = awaited
+				? (outHtlc?.state === HtlcState.PENDING ||
+						outHtlc?.state === HtlcState.COMMITTED) &&
+				  !this.channelOnChain(outChannelId)
+				: !outState || outHtlc?.state === HtlcState.FULFILLED;
+			if (!outReady || kept?.incomingValueMsat === undefined) return null;
+		} else if (awaited) return null;
 		const marked =
 			inAsset || outAsset
 				? {
@@ -40648,89 +40763,100 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				: undefined;
 		const amountInMsat = marked ? kept!.incomingValueMsat! : inHtlc.amountMsat;
 		const amountOutMsat = marked ? kept!.amountToForwardMsat : forwardedMsat;
-		const nextHop = marked ? Buffer.from(kept!.shortChannelId) : undefined;
-		const emit = (): void => {
-			this.emit('htlc:forwarded', {
-				inChannelId: forward.inChannelId,
-				outChannelId,
-				amountInMsat,
-				amountOutMsat,
-				feeMsat: amountInMsat - amountOutMsat,
-				...(marked ? { ...marked, nextHopScid: Buffer.from(nextHop!) } : {})
-			});
-			// Resolution counterpart to the forward_attempt log, at the same
-			// level as a settled payment: a completed relay should leave a
-			// trace, not just an SSE event no log consumer sees.
-			this.emitStructuredLog('htlc', 'forwarded', {
-				paymentHash: inHtlc.paymentHash?.toString('hex'),
-				inChannelId: forward.inChannelId.toString('hex'),
-				outChannelId: outChannelId.toString('hex'),
-				amountInMsat: Number(amountInMsat),
-				amountOutMsat: Number(amountOutMsat),
-				feeMsat: Number(amountInMsat - amountOutMsat),
-				...(marked
-					? {
-							auxiliary: true,
-							...(marked.inAuxiliaryAmount !== undefined
-								? {
-										inAuxiliaryAmount: marked.inAuxiliaryAmount.toString(),
-										inWireAmountMsat: marked.inWireAmountMsat!.toString()
-								  }
-								: {}),
-							...(marked.outAuxiliaryAmount !== undefined
-								? {
-										outAuxiliaryAmount: marked.outAuxiliaryAmount.toString(),
-										outWireAmountMsat: marked.outWireAmountMsat!.toString()
-								  }
-								: {}),
-							...(marked.inAllocations && {
-								inAllocations: marked.inAllocations.map(
-									(a): { assetId: string; units: string } => ({
-										assetId: a.assetId,
-										units: a.units.toString()
-									})
-								)
-							}),
-							...(marked.outAllocations
-								? {
-										outAllocations: marked.outAllocations.map(
-											(a): { assetId: string; units: string } => ({
-												assetId: a.assetId,
-												units: a.units.toString()
-											})
-										)
-								  }
-								: {}),
-							nextHopScid: nextHop!.toString('hex')
-					  }
-					: {})
-			});
+		const row: ForwardingRow = {
+			inChannelId: forward.inChannelId.toString('hex'),
+			outChannelId: outChannelId.toString('hex'),
+			inScid: inState?.shortChannelId?.toString('hex'),
+			outScid: outState?.shortChannelId?.toString('hex'),
+			amountInMsat,
+			amountOutMsat,
+			feeMsat: amountInMsat - amountOutMsat,
+			...(marked
+				? { ...marked, nextHopScid: kept!.shortChannelId.toString('hex') }
+				: {})
 		};
-		if (
-			!this.storage ||
-			typeof this.storage.saveForwardingEvent !== 'function'
-		) {
-			return { mutation: null, emit };
-		}
 		return {
-			mutation: {
-				type: 'forwarding_event',
-				event: {
-					settledAt: Date.now(),
-					inChannelId: forward.inChannelId.toString('hex'),
-					outChannelId: outChannelId.toString('hex'),
-					inScid: inState?.shortChannelId?.toString('hex'),
-					outScid: outState?.shortChannelId?.toString('hex'),
-					amountInMsat,
-					amountOutMsat,
-					feeMsat: amountInMsat - amountOutMsat,
-					...(marked
-						? { ...marked, nextHopScid: nextHop!.toString('hex') }
-						: {})
-				}
-			},
-			emit
+			row,
+			mutation:
+				this.storage && typeof this.storage.saveForwardingEvent === 'function'
+					? {
+							type: 'forwarding_event',
+							event: { settledAt: Date.now(), ...row }
+					  }
+					: null,
+			emit: (): void => this.emitForwarded(row, inHtlc.paymentHash)
 		};
+	}
+
+	/** Tell a completed forward, by its history row: its event, and its log. */
+	private emitForwarded(row: ForwardingRow, paymentHash?: Buffer): void {
+		const {
+			inAuxiliaryAmount,
+			inWireAmountMsat,
+			outAuxiliaryAmount,
+			outWireAmountMsat,
+			inAllocations,
+			outAllocations
+		} = row;
+		this.emit('htlc:forwarded', {
+			inChannelId: Buffer.from(row.inChannelId, 'hex'),
+			outChannelId: Buffer.from(row.outChannelId, 'hex'),
+			amountInMsat: row.amountInMsat,
+			amountOutMsat: row.amountOutMsat,
+			feeMsat: row.feeMsat,
+			...(row.auxiliary
+				? {
+						auxiliary: true as const,
+						...(inAuxiliaryAmount !== undefined && {
+							inAuxiliaryAmount,
+							inWireAmountMsat
+						}),
+						...(inAllocations && { inAllocations }),
+						...(outAuxiliaryAmount !== undefined && {
+							outAuxiliaryAmount,
+							outWireAmountMsat
+						}),
+						...(outAllocations && { outAllocations }),
+						nextHopScid: Buffer.from(row.nextHopScid!, 'hex')
+				  }
+				: {})
+		});
+		const unitsText = (
+			a: NonNullable<ForwardingRow['inAllocations']>
+		): { assetId: string; units: string }[] =>
+			a.map((x): { assetId: string; units: string } => ({
+				assetId: x.assetId,
+				units: x.units.toString()
+			}));
+		// Resolution counterpart to the forward_attempt log, at the same
+		// level as a settled payment: a completed relay should leave a
+		// trace, not just an SSE event no log consumer sees.
+		this.emitStructuredLog('htlc', 'forwarded', {
+			paymentHash: paymentHash?.toString('hex'),
+			inChannelId: row.inChannelId,
+			outChannelId: row.outChannelId,
+			amountInMsat: Number(row.amountInMsat),
+			amountOutMsat: Number(row.amountOutMsat),
+			feeMsat: Number(row.feeMsat),
+			...(row.auxiliary
+				? {
+						auxiliary: true,
+						...(inAuxiliaryAmount !== undefined && {
+							inAuxiliaryAmount: inAuxiliaryAmount.toString(),
+							inWireAmountMsat: inWireAmountMsat!.toString()
+						}),
+						...(outAuxiliaryAmount !== undefined && {
+							outAuxiliaryAmount: outAuxiliaryAmount.toString(),
+							outWireAmountMsat: outWireAmountMsat!.toString()
+						}),
+						...(inAllocations && { inAllocations: unitsText(inAllocations) }),
+						...(outAllocations && {
+							outAllocations: unitsText(outAllocations)
+						}),
+						nextHopScid: row.nextHopScid
+				  }
+				: {})
+		});
 	}
 
 	/**

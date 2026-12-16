@@ -171,6 +171,7 @@ import {
 	addChildRevocationRecord
 } from './child-revocation';
 import type { CustomRecords } from '../message/custom-records';
+import type { ForwardingRow } from '../storage/types';
 import {
 	copyCustomRecords,
 	sameCustomRecords
@@ -4416,6 +4417,27 @@ export class Channel {
 		if (!entry) return false;
 		if (terms === undefined) delete entry.forwardTerms;
 		else entry.forwardTerms = copyForwardTerms(terms);
+		return true;
+	}
+
+	/**
+	 * Issue #2240: the history row its forward still owes, kept on the HTLC
+	 * offered with this id (IHtlcEntry.forwardRowOwed).
+	 */
+	forwardRowOwed(htlcId: bigint): ForwardingRow | undefined {
+		return this._state.htlcs.get(`offered-${htlcId}`)?.forwardRowOwed;
+	}
+
+	/**
+	 * Keeps, or with undefined drops, the history row its forward still owes
+	 * on the HTLC offered with this id. False when the channel holds no such
+	 * HTLC. The caller writes the row.
+	 */
+	setForwardRowOwed(htlcId: bigint, row: ForwardingRow | undefined): boolean {
+		const entry = this._state.htlcs.get(`offered-${htlcId}`);
+		if (!entry) return false;
+		if (row === undefined) delete entry.forwardRowOwed;
+		else entry.forwardRowOwed = row;
 		return true;
 	}
 
