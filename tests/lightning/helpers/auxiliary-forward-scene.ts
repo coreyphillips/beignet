@@ -22,9 +22,11 @@ import {
 	FORWARD_CARRIER_MSAT,
 	forwardHeld,
 	type ForwardChannelKind,
+	type forwardChainWorld,
 	type IForwardPayment,
 	type IForwardWorld,
-	type IForwardWorldOptions
+	type IForwardWorldOptions,
+	type ISavedForwardWorld
 } from './auxiliary-forward-world';
 import { settle } from './auxiliary-on-chain';
 import { amountRecord, hash } from './auxiliary-pair';
@@ -173,6 +175,45 @@ export function bobHooks(
 	};
 }
 
+const newScene = (shape: Shape): IScene =>
+	({
+		shape,
+		asked: [],
+		told: [],
+		logs: [],
+		forwarded: [],
+		refused: []
+	}) as unknown as IScene;
+
+/** The three hosts' hooks of a scene. */
+function hooksOf(
+	s: IScene,
+	options: ISceneOptions
+): NonNullable<IForwardWorldOptions['hooks']> {
+	const valued = (incoming: {
+		auxiliaryAmount?: bigint;
+	}): bigint | undefined =>
+		incoming.auxiliaryAmount === undefined
+			? undefined
+			: incoming.auxiliaryAmount * MSAT_PER_UNIT;
+	return {
+		alice: { valueIncomingHtlc: valued },
+		bob: bobHooks(s, options),
+		carol: { valueIncomingHtlc: valued }
+	};
+}
+
+/** A scene another process opened, its hosts started again from their files (issue #2240). */
+export async function reopenScene(
+	world: Pick<ReturnType<typeof forwardChainWorld>, 'reopen'>,
+	saved: ISavedForwardWorld
+): Promise<IScene> {
+	const s = newScene([saved.kinds.in, saved.kinds.out]);
+	s.w = await world.reopen(saved, { hooks: hooksOf(s, {}) });
+	listenBob(s);
+	return s;
+}
+
 /**
  * Open the world for `shape` and put Alice's payment in flight, held at
  * Carol. The onion names the outgoing channel by its alias, or a quote's
@@ -187,29 +228,12 @@ export async function openScene(
 	shape: Shape,
 	options: ISceneOptions = {}
 ): Promise<IScene> {
-	const valued = (incoming: {
-		auxiliaryAmount?: bigint;
-	}): bigint | undefined =>
-		incoming.auxiliaryAmount === undefined
-			? undefined
-			: incoming.auxiliaryAmount * MSAT_PER_UNIT;
-	const s = {
-		shape,
-		asked: [],
-		told: [],
-		logs: [],
-		forwarded: [],
-		refused: []
-	} as unknown as IScene;
+	const s = newScene(shape);
 	const w = await world.open(tag, {
 		kinds: { in: shape[0], out: shape[1] },
 		feeWallet: { alice: true, bob: true, carol: true },
 		...options.world,
-		hooks: {
-			alice: { valueIncomingHtlc: valued },
-			bob: bobHooks(s, options),
-			carol: { valueIncomingHtlc: valued }
-		}
+		hooks: hooksOf(s, options)
 	});
 	s.w = w;
 	for (const name of ['alice', 'bob', 'carol'] as const) {

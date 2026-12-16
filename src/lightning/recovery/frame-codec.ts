@@ -37,6 +37,11 @@ import {
 	hasReferencedAddOnions,
 	restoreAddOnion
 } from '../storage/add-onion';
+import {
+	decodeForwardingRow,
+	encodeForwardingRow
+} from '../storage/forwarding-row-serialization';
+import type { EncodedForwardingRow } from '../storage/forwarding-row-serialization';
 import { usesCompactHtlcHistory } from '../storage/htlc-history';
 import type {
 	IForwardingEvent,
@@ -105,24 +110,9 @@ type IEncodedInvoice = Omit<IInvoiceInfo, 'amountMsat'> & {
 	amountMsat?: string;
 };
 
-type IEncodedForwardingEvent = Omit<
-	Omit<IForwardingEvent, 'id'>,
-	| 'amountInMsat'
-	| 'amountOutMsat'
-	| 'feeMsat'
-	| 'inAuxiliaryAmount'
-	| 'inWireAmountMsat'
-	| 'outAuxiliaryAmount'
-	| 'outWireAmountMsat'
-> & {
-	amountInMsat: string;
-	amountOutMsat: string;
-	feeMsat: string;
-	inAuxiliaryAmount?: string;
-	inWireAmountMsat?: string;
-	outAuxiliaryAmount?: string;
-	outWireAmountMsat?: string;
-};
+type IEncodedForwardingEvent = EncodedForwardingRow<
+	Omit<IForwardingEvent, 'id'>
+>;
 
 function encodeInvoice(invoice: IInvoiceInfo): IEncodedInvoice {
 	const { amountMsat, ...rest } = invoice;
@@ -136,82 +126,6 @@ function decodeInvoice(encoded: IEncodedInvoice): IInvoiceInfo {
 	return amountMsat != null
 		? { ...rest, amountMsat: BigInt(amountMsat) }
 		: { ...rest };
-}
-
-/**
- * Issue #2098, step 7: the bigint fields of a forward with an asset leg,
- * written as decimal strings like the amounts. A decoder that does not know
- * them spreads them as strings, and its storage names its own columns.
- */
-const FORWARDING_EVENT_AUXILIARY_AMOUNTS = [
-	'inAuxiliaryAmount',
-	'inWireAmountMsat',
-	'outAuxiliaryAmount',
-	'outWireAmountMsat'
-] as const;
-
-/**
- * #2187 Step 5a (section 9): a leg's allocations of the private splice
- * profile, their units as decimal strings, since the frame's JSON cannot
- * carry a bigint inside an array. A decoder that does not know them spreads
- * them as they are, and its storage ignores them.
- */
-const FORWARDING_EVENT_ALLOCATIONS = [
-	'inAllocations',
-	'outAllocations'
-] as const;
-
-function encodeForwardingEvent(
-	event: Omit<IForwardingEvent, 'id'>
-): IEncodedForwardingEvent {
-	const encoded: Record<string, unknown> = {
-		...event,
-		amountInMsat: event.amountInMsat.toString(),
-		amountOutMsat: event.amountOutMsat.toString(),
-		feeMsat: event.feeMsat.toString()
-	};
-	for (const key of FORWARDING_EVENT_AUXILIARY_AMOUNTS) {
-		const value = event[key];
-		if (value !== undefined) encoded[key] = value.toString();
-	}
-	for (const key of FORWARDING_EVENT_ALLOCATIONS) {
-		const value = event[key];
-		if (value !== undefined)
-			encoded[key] = value.map((a): { assetId: string; units: string } => ({
-				assetId: a.assetId,
-				units: a.units.toString()
-			}));
-	}
-	return encoded as unknown as IEncodedForwardingEvent;
-}
-
-function decodeForwardingEvent(
-	encoded: IEncodedForwardingEvent
-): Omit<IForwardingEvent, 'id'> {
-	const decoded: Record<string, unknown> = {
-		...encoded,
-		amountInMsat: BigInt(encoded.amountInMsat),
-		amountOutMsat: BigInt(encoded.amountOutMsat),
-		feeMsat: BigInt(encoded.feeMsat)
-	};
-	for (const key of FORWARDING_EVENT_AUXILIARY_AMOUNTS) {
-		const value = (encoded as unknown as Record<string, unknown>)[key];
-		if (typeof value === 'string') decoded[key] = BigInt(value);
-	}
-	for (const key of FORWARDING_EVENT_ALLOCATIONS) {
-		const value = (encoded as unknown as Record<string, unknown>)[key];
-		if (Array.isArray(value))
-			decoded[key] = value.map(
-				(a: {
-					assetId: string;
-					units: string;
-				}): {
-					assetId: string;
-					units: bigint;
-				} => ({ assetId: a.assetId, units: BigInt(a.units) })
-			);
-	}
-	return decoded as unknown as Omit<IForwardingEvent, 'id'>;
 }
 
 interface IEncodedFrame {
@@ -339,7 +253,7 @@ function encodeMutation(
 		case 'forwarding_event':
 			return {
 				type: mutation.type,
-				event: encodeForwardingEvent(mutation.event)
+				event: encodeForwardingRow(mutation.event)
 			};
 		case 'channel_closed':
 			return { type: mutation.type, channelId: mutation.channelId };
@@ -451,7 +365,7 @@ function decodeMutation(encoded: IEncodedMutation): RecoveryMutation {
 		case 'forwarding_event':
 			return {
 				type: encoded.type,
-				event: decodeForwardingEvent(encoded.event as IEncodedForwardingEvent)
+				event: decodeForwardingRow(encoded.event as IEncodedForwardingEvent)
 			};
 		case 'channel_closed':
 			return { type: encoded.type, channelId: encoded.channelId as string };
@@ -551,7 +465,9 @@ function encodeSnapshot(
 			paymentHash: i.paymentHash,
 			pathId: i.pathId.toString('hex')
 		})),
-		forwardingEvents: snapshot.forwardingEvents.map(encodeForwardingEvent),
+		forwardingEvents: snapshot.forwardingEvents.map((event) =>
+			encodeForwardingRow(event)
+		),
 		outbox: snapshot.outbox.map((row) => {
 			const rest = version >= 4 ? outboxAddWithoutOnion(snapshot, row) : null;
 			return {
@@ -664,7 +580,9 @@ function decodeSnapshot(encoded: IEncodedSnapshot): RecoverySnapshot {
 			paymentHash: i.paymentHash,
 			pathId: Buffer.from(i.pathId, 'hex')
 		})),
-		forwardingEvents: encoded.forwardingEvents.map(decodeForwardingEvent),
+		forwardingEvents: encoded.forwardingEvents.map((event) =>
+			decodeForwardingRow(event)
+		),
 		outbox: encoded.outbox.map((row) => {
 			const message = decodeOutboundMessage(row);
 			if (row.onionFromHtlc === true) {

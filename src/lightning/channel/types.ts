@@ -4,6 +4,7 @@
 
 import { FeatureFlags, Feature } from '../features/flags';
 import type { CustomRecords } from '../message/custom-records';
+import type { ForwardingRow } from '../storage/types';
 
 /**
  * Check whether a negotiated channel_type includes option_anchors_zero_fee_htlc_tx.
@@ -541,6 +542,17 @@ export interface IHtlcEntry {
 	 * drops it.
 	 */
 	forwardTerms?: IHtlcForwardTerms;
+	/**
+	 * Issue #2240: on an offered HTLC, the forwarding history row of the
+	 * forward with an asset leg it is the outgoing leg of, kept when the
+	 * incoming leg settled before the peer's fulfil of this one stood here: a
+	 * restart settles from the stored preimage, and the peer sends its fulfil
+	 * again only at the reestablish. The row is written with that fulfil, in
+	 * the write that turns this into 'written', which stays until the HTLC
+	 * leaves: the incoming leg may still have to settle, and writes no second
+	 * row. A build that does not know the field drops it.
+	 */
+	forwardRowOwed?: ForwardingRow | 'written';
 	/**
 	 * FFOR Variant D (section 9.5.1 step 3): this HTLC is a voucher of the
 	 * channel's epoch, recognised from the book by (id, amount, hash, cltv).

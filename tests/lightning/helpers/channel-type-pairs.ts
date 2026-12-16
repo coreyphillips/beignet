@@ -7,6 +7,8 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { mnemonicToSeedSync } from 'bip39';
+import { bip32RootFromSeed } from '../../../src/lightning/keys/wallet-keys';
 import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { setupAssetSplicePeerTransport } from './asset-splice-peer-transport';
 import {
@@ -105,6 +107,63 @@ export async function assetTypePair(
 			remember(devices);
 			return d.store;
 		}
+	};
+}
+
+/**
+ * A type pair as another process needs it to open the same two wallets again
+ * (issue #2240): JSON, written before this one dies.
+ */
+export interface ISavedTypePair {
+	id: string;
+	devices: { file: string; mnemonic: string; binding: string }[];
+}
+export function saveTypePair(tp: IAssetTypePair): ISavedTypePair {
+	return {
+		id: tp.id,
+		devices: tp.p.f.devices.map((d) => ({
+			file: d.file,
+			mnemonic: d.mnemonic,
+			binding: JSON.stringify({
+				...d.party.binding,
+				encryptionKey: Buffer.from(d.party.binding.encryptionKey).toString(
+					'hex'
+				)
+			})
+		}))
+	};
+}
+/** What a pair of nodes is built from: a type pair, fresh or from its files. */
+export type NodeTypePair = Pick<
+	IAssetTypePair,
+	'id' | 'devices' | 'bindings'
+> & {
+	mnemonics: string[];
+};
+export function nodeTypePair(tp: IAssetTypePair): NodeTypePair {
+	return { ...tp, mnemonics: tp.p.f.devices.map((d) => d.mnemonic) };
+}
+export function reopenTypePair(
+	s: Scratch,
+	saved: ISavedTypePair
+): NodeTypePair {
+	const bindings = saved.devices.map(({ binding }): Side['binding'] => {
+		const read = JSON.parse(binding) as Side['binding'] & {
+			encryptionKey: string;
+		};
+		return { ...read, encryptionKey: Buffer.from(read.encryptionKey, 'hex') };
+	});
+	const devices = saved.devices.map((d, i) => {
+		const store = SqliteStorage.openFinalWallet(d.file, bindings[i]);
+		s.closing(() => store.close());
+		return { store, root: bip32RootFromSeed(mnemonicToSeedSync(d.mnemonic)) };
+	});
+	remember(devices);
+	return {
+		id: saved.id,
+		devices,
+		bindings,
+		mnemonics: saved.devices.map((d) => d.mnemonic)
 	};
 }
 

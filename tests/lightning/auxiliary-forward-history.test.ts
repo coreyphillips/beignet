@@ -22,7 +22,11 @@ import {
 	FORWARD_CARRIER_MSAT,
 	forwardChainWorld
 } from './helpers/auxiliary-forward-world';
-import { withAssetForwards, withAssetOpens } from './helpers/auxiliary-nodes';
+import {
+	failingProvider,
+	withAssetForwards,
+	withAssetOpens
+} from './helpers/auxiliary-nodes';
 import { amountRecord } from './helpers/auxiliary-pair';
 import {
 	FORWARD_MSAT,
@@ -30,6 +34,7 @@ import {
 	INCOMING_UNITS,
 	MSAT_PER_UNIT,
 	OUTGOING_UNITS,
+	bobHooks,
 	cancelAtCarol,
 	incomingWorth,
 	listenBob,
@@ -240,6 +245,87 @@ describe('a forward with an asset leg in the forwarding history and its events (
 			nextHopScid: s.next.toString('hex')
 		});
 	});
+
+	// Issue #2240: Bob stopped right after he committed the downstream
+	// preimage, and his provider refuses the settle upstream when he is back.
+	for (const stopped of [false, true]) {
+		it(`a settle upstream refused before and after the outgoing peer's fulfil still leaves one row${
+			stopped ? ', also when Bob stops again right after writing it' : ''
+		}`, async () => {
+			const tag = `fwd-hist-refused-settle${stopped ? '-stop' : ''}`;
+			const s = await openScene(world, tag, ['asset', 'ordinary']);
+			const { w } = s;
+			(
+				w.hosts.bob.node as unknown as {
+					commitMutations(label: string, mutations: object[]): boolean;
+				}
+			).commitMutations('savePreimage', [
+				{
+					type: 'payment_preimage',
+					paymentHash: s.held.paymentHash.toString('hex'),
+					preimage: s.held.preimage
+				}
+			]);
+			let down = true;
+			const hooks = bobHooks(s, {
+				bob: {
+					provider: failingProvider(
+						(method) => method === 'buildCommitment' && down
+					)
+				}
+			});
+			const refusals = (): number =>
+				w.hosts.bob.errors.filter((error) =>
+					error.includes('The asset provider refused the settlement of an HTLC')
+				).length;
+			const offered = (): unknown[] =>
+				[
+					...w.hosts.bob.node
+						.getChannelManager()
+						.getChannel(w.outChannel)!
+						.getFullState()
+						.htlcs.keys()
+				].filter((key) => key.startsWith('offered-'));
+			const paid = (): boolean =>
+				w.hosts.alice.node.getPayment(s.held.paymentHash)?.status ===
+				'COMPLETED';
+
+			await world.restartBob(w, tag, { hooks, reconnect: ['in'] });
+			listenBob(s);
+			expect(refusals()).to.equal(1);
+			expect(rowsOf(s)).to.have.length(0);
+
+			await world.reconnect(w, 'out');
+			// The stop comes before Carol hears from Bob that the HTLC may go.
+			if (stopped)
+				w.hosts.bob.node.once('htlc:forwarded', () => world.silence(w, 'out'));
+			w.hosts.carol.node.settleHeldHtlc(s.held.paymentHash, s.held.preimage);
+			await rounds('the second refusal', () => refusals() >= 2);
+			if (!stopped)
+				await rounds('the outgoing HTLC leaves', () => offered().length === 0);
+			expect(paid()).to.equal(false);
+
+			down = false;
+			if (stopped) {
+				expect(offered()).to.have.length(1);
+				await world.restartBob(w, tag, { hooks, reconnect: ['in'] });
+				listenBob(s);
+				await rounds('the settle reaches Alice', paid);
+				await world.reconnect(w, 'out');
+				await rounds('the outgoing HTLC leaves', () => offered().length === 0);
+			} else await world.mine(w, 1);
+			await rounds('the settle reaches Alice', paid);
+			expect(w.hosts.bob.storage!.loadAllForwardedHtlcs()).to.have.length(0);
+			expect(rowsOf(s)).to.have.length(1);
+			expect(rowsOf(s)[0]).to.deep.include({
+				auxiliary: true,
+				amountInMsat: INCOMING_UNITS * MSAT_PER_UNIT,
+				amountOutMsat: FORWARD_MSAT,
+				inAuxiliaryAmount: INCOMING_UNITS
+			});
+			expect(s.forwarded).to.have.length(1);
+		});
+	}
 
 	it('a host told nothing of the ends still has its forwards in the history', async () => {
 		const s = await openScene(

@@ -138,6 +138,47 @@ export interface IForwardWorldOptions {
 	nodes?: Partial<Record<ForwardHostName, Partial<INodeConfig>>>;
 }
 
+/**
+ * A world whose three hosts run from database files, as another process needs
+ * it to start them again (issue #2240): JSON, written before this one dies.
+ */
+export interface ISavedForwardWorld {
+	tag: string;
+	kinds: Record<ForwardLinkName, ForwardChannelKind>;
+	paths: Record<ForwardHostName, string>;
+	inChannel: string;
+	outChannel: string;
+	chain: { height: number; confirmed: Array<{ hex: string; height: number }> };
+}
+
+/** What `reopen` needs of a world beside `world`, opened with `tag`. */
+export function saveForwardWorld(
+	world: IForwardWorld,
+	tag: string
+): ISavedForwardWorld {
+	if (!world.alicePath || !world.carolPath) {
+		throw new Error('open the world with aliceOnFile and carolOnFile');
+	}
+	return {
+		tag,
+		kinds: world.kinds,
+		paths: {
+			alice: world.alicePath,
+			bob: world.bobPath,
+			carol: world.carolPath
+		},
+		inChannel: world.inChannel.toString('hex'),
+		outChannel: world.outChannel.toString('hex'),
+		chain: {
+			height: world.chain.height,
+			confirmed: [...world.chain.confirmed.values()].map((entry) => ({
+				hex: entry.tx.toHex(),
+				height: entry.height
+			}))
+		}
+	};
+}
+
 /** A payment from Alice to Carol through Bob, put in flight. */
 export interface IForwardPayment {
 	paymentHash: Buffer;
@@ -153,6 +194,14 @@ const seedOf = (name: ForwardHostName | 'dave'): number =>
 
 export function forwardChainWorld(): {
 	open(tag: string, options: IForwardWorldOptions): Promise<IForwardWorld>;
+	/**
+	 * Start the three hosts of a world another process ran, from their files
+	 * (issue #2240). Both links are down, and `given` is the options of `open`.
+	 */
+	reopen(
+		saved: ISavedForwardWorld,
+		given: Pick<IForwardWorldOptions, 'hooks'>
+	): Promise<IForwardWorld>;
 	mine(world: IForwardWorld, blocks: number): Promise<void>;
 	/** Let blocks pass up to a height, the watchers hearing only of the last. */
 	passTo(world: IForwardWorld, height: number): Promise<void>;
@@ -703,6 +752,55 @@ export function forwardChainWorld(): {
 					}
 				}
 			}
+			return world;
+		},
+		async reopen(saved, given): Promise<IForwardWorld> {
+			const chain = new TestChain();
+			chain.witnessScriptsOnTrust = true;
+			for (const { hex, height } of saved.chain.confirmed) {
+				chain.height = height;
+				chain.seed(bitcoin.Transaction.fromHex(hex));
+			}
+			chain.height = saved.chain.height;
+			const world: IForwardWorld = {
+				chain,
+				hosts: {} as Record<ForwardHostName, IAssetHost>,
+				backends: {} as Record<ForwardHostName, TestChainBackend>,
+				sweeps: { alice: [], bob: [], carol: [] },
+				wallets: {},
+				alicePath: saved.paths.alice,
+				bobPath: saved.paths.bob,
+				carolPath: saved.paths.carol,
+				inChannel: Buffer.from(saved.inChannel, 'hex'),
+				outChannel: Buffer.from(saved.outChannel, 'hex'),
+				kinds: saved.kinds,
+				links: {
+					in: { ends: ['alice', 'bob'], up: false },
+					out: { ends: ['bob', 'carol'], up: false }
+				}
+			};
+			for (const name of ['alice', 'bob', 'carol'] as const) {
+				const file = saved.paths[name];
+				files.push(file, `${file}-wal`, `${file}-shm`);
+				const { host, backend } = await chainHost(
+					saved.tag,
+					name,
+					chain,
+					world.sweeps[name],
+					undefined,
+					given.hooks?.[name],
+					file,
+					undefined
+				);
+				world.hosts[name] = host;
+				world.backends[name] = backend;
+			}
+			options.set(world, { kinds: saved.kinds, ...given });
+			wire(world, world.links.in, 'alice', 'bob');
+			wire(world, world.links.in, 'bob', 'alice');
+			wire(world, world.links.out, 'bob', 'carol');
+			wire(world, world.links.out, 'carol', 'bob');
+			await settle();
 			return world;
 		},
 		async restartCarol(world, tag, restart = {}): Promise<void> {
