@@ -11200,7 +11200,7 @@ property wallet.IFixedOutputFeeResolution.impossible?: true
 property wallet.IFixedOutputFeeResolution.spendingTransaction?: Buffer
 type wallet.IFixedOutputFeeStatus = wallet.IFixedOutputFeePoolState | wallet.IFixedOutputFeePoolUnavailable
 interface wallet.IWalletLike
-property wallet.IWalletLike.electrum: { broadcastTransaction(params: { rawTx: string; subscribeToOutputAddress?: boolean; }): Promise<IResult>; getTransactions?(params: { txHashes: Array<{ tx_hash: string; }>; }): Promise<IResult>; }
+property wallet.IWalletLike.electrum: { broadcastTransaction(params: { rawTx: string; subscribeToOutputAddress?: boolean; }): Promise<IResult>; getTransactions?(params: { txHashes: Array<{ tx_hash: string; }>; }): Promise<IResult>; listUnspentAddressScriptHashes?(params: { addresses: Record<string, { index: number; path: string; address: string; scriptHash: string; publicKey: string; }>; rejectFailedEntries?: boolean; }): Promise<IResult>; }
 method wallet.IWalletLike.freezeUtxo?(params: { txid: string; index: number; tag?: string; }): Promise<IResult>
 method wallet.IWalletLike.freezeUtxoIfUnfrozen?(params: { txid: string; index: number; tag?: string; }): Promise<IResult>
 method wallet.IWalletLike.getAddressFromScriptHash?(hash: string): { address: string; path: string; publicKey: string; } | undefined

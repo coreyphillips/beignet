@@ -164,6 +164,25 @@ export interface IWalletLike {
 		getTransactions?(params: {
 			txHashes: Array<{ tx_hash: string }>;
 		}): Promise<IResult>;
+		/**
+		 * The outputs the server lists unspent now for each script hash
+		 * (blockchain.scripthash.listunspent), Ok with { utxos: Array<{
+		 * tx_hash, tx_pos }> }. With it a splice-in asks the chain whether the
+		 * coins it took from the cached list are still unspent (issue #2246).
+		 */
+		listUnspentAddressScriptHashes?(params: {
+			addresses: Record<
+				string,
+				{
+					index: number;
+					path: string;
+					address: string;
+					scriptHash: string;
+					publicKey: string;
+				}
+			>;
+			rejectFailedEntries?: boolean;
+		}): Promise<IResult>;
 	};
 	listUtxos?(): ISpliceUtxo[];
 	/** Refresh Bitcoin change after another fee transaction consumes the available coin. */
@@ -1604,7 +1623,9 @@ export class WalletFundingProvider implements IFundingProvider {
 		computeTarget: (selectedCount: number) => bigint,
 		p2wpkhOnly = false,
 		opts?: IUtxoSelectionOpts,
-		feeOpts?: IFeeBumpSelectionOpts
+		feeOpts?: IFeeBumpSelectionOpts,
+		/** Coins an earlier pass of this selection found spent on chain. */
+		spentOnChain: ReadonlySet<string> = new Set()
 	): Promise<{ inputs: ISpliceWalletInput[]; changeScript: Buffer }> {
 		const wallet = this.wallet;
 		if (
@@ -1668,6 +1689,7 @@ export class WalletFundingProvider implements IFundingProvider {
 				(input) =>
 					!excluded.has(input.tx_hash.toLowerCase()) &&
 					!protectedInputs.has(`${input.tx_hash}:${input.tx_pos}`) &&
+					!spentOnChain.has(`${input.tx_hash}:${input.tx_pos}`) &&
 					(!(feeOpts?.confirmedOnly || specs.length > 0) || input.height > 0)
 			);
 		// A fee bump reads the conversion reservations tolerantly (section 6.3).
@@ -1825,8 +1847,47 @@ export class WalletFundingProvider implements IFundingProvider {
 			throw new Error(
 				`insufficient wallet funds for ${purpose}: need ${
 					target > 0n ? target : 0n
-				} sats (amount + fee), have ${have} sats in spendable P2WPKH UTXOs`
+				} sats (amount + fee), have ${have} sats in spendable P2WPKH UTXOs${
+					spentOnChain.size
+						? `; the wallet lists ${[...spentOnChain].join(
+								', '
+						  )}, spent on chain`
+						: ''
+				}`
 			);
+		}
+
+		// Issue #2246: the coins a splice-in takes go into a transaction the
+		// peer signs with us, and the list they come from is a cache that can
+		// still hold a coin the chain has seen spent (an anchor fee bump the
+		// lightning side broadcast, confirmed hours ago). Each coin is checked
+		// against the chain before anything is pledged. A named coin that is
+		// spent is refused by name, with no other coin put in its place; any
+		// other is left out and the selection runs again without it.
+		if (purpose === 'splice-in') {
+			const spent = await this.coinsSpentOnChain(purpose, selected);
+			if (spent.size > 0) {
+				const named = new Set(
+					(opts?.utxos ?? [])
+						.map((w): string => `${w.txid.toLowerCase()}:${w.vout}`)
+						.filter((key): boolean => spent.has(key))
+				);
+				if (named.size > 0)
+					throw new Error(
+						`requested funding utxo not spendable: ${[...named].join(
+							', '
+						)} spent on chain`
+					);
+				// Each pass leaves out at least one coin more, so this ends.
+				return this.gatherWalletInputsLocked(
+					purpose,
+					computeTarget,
+					p2wpkhOnly,
+					opts,
+					feeOpts,
+					new Set([...spentOnChain, ...spent])
+				);
+			}
 		}
 
 		// Fetch the raw previous transactions in one batch.
@@ -1910,6 +1971,70 @@ export class WalletFundingProvider implements IFundingProvider {
 		}
 
 		return { inputs, changeScript };
+	}
+
+	/**
+	 * Issue #2246: the coins of `coins` that the server no longer lists
+	 * unspent. Only a coin the wallet holds as confirmed is judged: servers
+	 * list mempool outputs inconsistently, so an unconfirmed coin's absence
+	 * proves nothing (the reading of #311's remote input check). A wallet
+	 * that cannot be asked judges none, as before. A read that fails throws,
+	 * as a prev tx fetch that fails does: the selection cannot vouch for
+	 * coins it could not check.
+	 */
+	private async coinsSpentOnChain(
+		purpose: string,
+		coins: readonly ISpliceUtxo[]
+	): Promise<Set<string>> {
+		const electrum = this.wallet.electrum;
+		const confirmed = coins.filter((u): boolean => u.height > 0);
+		if (!electrum.listUnspentAddressScriptHashes || confirmed.length === 0)
+			return new Set();
+		const network = this.bitcoinJsNetwork();
+		const addresses: Parameters<
+			NonNullable<IWalletLike['electrum']['listUnspentAddressScriptHashes']>
+		>[0]['addresses'] = {};
+		for (const u of confirmed) {
+			const script = bitcoin.address.toOutputScript(u.address, network);
+			const scriptHash = Buffer.from(bitcoin.crypto.sha256(script))
+				.reverse()
+				.toString('hex');
+			addresses[scriptHash] = {
+				index: 0,
+				path: u.path,
+				address: u.address,
+				scriptHash,
+				publicKey: u.publicKey
+			};
+		}
+		// Every entry must answer: a script left out would read as spent.
+		const read = await electrum.listUnspentAddressScriptHashes({
+			addresses,
+			rejectFailedEntries: true
+		});
+		const listed = read.isErr()
+			? undefined
+			: (
+					read as IResultOk<{
+						utxos?: Array<{ tx_hash: string; tx_pos: number }>;
+					}>
+			  ).value?.utxos;
+		if (!Array.isArray(listed))
+			throw new Error(
+				`failed to check ${purpose} inputs against the chain: ${
+					read.isErr()
+						? (read as IResultErr).error.message
+						: 'no unspent list in the answer'
+				}`
+			);
+		const unspent = new Set(
+			listed.map((u): string => `${u.tx_hash.toLowerCase()}:${u.tx_pos}`)
+		);
+		return new Set(
+			confirmed
+				.map((u): string => `${u.tx_hash}:${u.tx_pos}`)
+				.filter((key): boolean => !unspent.has(key))
+		);
 	}
 
 	/** Recover only the selected funding outpoints. Reading an existing outgoing message needs no wallet. */
