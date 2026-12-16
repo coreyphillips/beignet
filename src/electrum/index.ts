@@ -247,6 +247,9 @@ type THeaderRouter = {
 	/** The notification payload this dispatcher last accepted, compared by
 	 *  identity to swallow a duplicate registration: see the dispatch. */
 	lastDispatched: unknown;
+	/** The last notification whose header parsed. A malformed one reaches no
+	 *  wallet, so it replaces nothing. */
+	lastNotified: IHeader | null;
 };
 
 /**
@@ -378,6 +381,7 @@ function getHeaderRouter(network: EElectrumNetworks): THeaderRouter {
 			last: null,
 			seq: 0,
 			lastDispatched: null,
+			lastNotified: null,
 			dispatch: async (data: INewBlock[]): Promise<void> => {
 				// One notification, dispatched once, however many times the
 				// client holds this dispatcher.
@@ -638,8 +642,10 @@ export class Electrum {
 	 *  header that arrives too far away to be compared is read as a rollback
 	 *  rather than as growth: see applyHeader. */
 	private _tipUnverified = false;
-	/** A rollback header not handed to onReceive yet: see _onNewBlock. */
+	/** A rollback header not handed to onReceive yet: see noteRollback. */
 	private _rollbackUnheard: INewBlock[] | null = null;
+	/** Hash of the header last handed to onReceive. */
+	private _handedOn = '';
 	/** Whether the next block runs a full wallet refresh rather than the
 	 *  unconfirmed check alone. Owed from construction and after every connect,
 	 *  because a subscribe that first hears a status has nothing to compare it
@@ -656,7 +662,9 @@ export class Electrum {
 	public network: Network;
 	public electrumNetwork: EElectrumNetworks;
 	public connectedToElectrum: boolean;
-	public onReceive?: (data: unknown) => void;
+	/** `rollback` marks a header that replaced the wallet's tip. A listener
+	 *  still below that tip cannot tell from the height. */
+	public onReceive?: (data: unknown, rollback?: boolean) => void;
 	public batchLimit: number;
 	public batchDelay: number;
 
@@ -678,7 +686,7 @@ export class Electrum {
 		servers?: TServer | TServer[];
 		batchLimit?: number;
 		batchDelay?: number;
-		onReceive?: (data: unknown) => void;
+		onReceive?: (data: unknown, rollback?: boolean) => void;
 		/** False leaves the poll to an explicit startConnectionPolling(). */
 		pollConnection?: boolean;
 	}) {
@@ -2481,11 +2489,7 @@ export class Electrum {
 				reorgDetected = this.getPrevBlockHash(header.hex) !== storedHash;
 				// A block built on it is the same confirmation.
 				if (!reorgDetected) this._tipUnverified = false;
-			} else if (
-				reported &&
-				header.height === stored.height - 1 &&
-				this.getPrevBlockHash(stored.hex) === header.hash
-			) {
+			} else if (reported && this.isStoredTipParent(header)) {
 				// Exactly the stored tip's parent, on this very chain, and
 				// REPORTED rather than notified: the server is answering with
 				// the tip it currently holds, and after a failover that is
@@ -2544,6 +2548,10 @@ export class Electrum {
 		await this._wallet.updateHeader(header);
 		// The tip this doubt was about has been replaced.
 		this._tipUnverified = false;
+		// Ahead of the reconciliation and the refresh, which take as long as the
+		// server does: until a listener hears of the rollback it counts depths
+		// from a block the wallet no longer holds.
+		if (this._rollbackUnheard) this.handOn(header);
 		if (!reorgDetected) return ok('Header stored.');
 		const reconciled = await this._wallet.checkUnconfirmedTransactions(true);
 		if (reconciled.isErr()) return err(reconciled.error);
@@ -2573,26 +2581,67 @@ export class Electrum {
 		electrumNetwork: EElectrumNetworks
 	): Promise<Result<string>> {
 		const router = getHeaderRouter(electrumNetwork);
+		const lastHeard = router.last;
+		const lastNotified = router.lastNotified;
+		const data: INewBlock[] = [{ height: header.height, hex: header.hex }];
 		router.last = header;
 		router.seq++;
 		let failure = '';
-		for (const instance of [...router.handlers.keys()]) {
-			// Re-read rather than taken from the snapshot, as the dispatch does:
-			// an instance that withdrew while a wallet ahead of it was writing
-			// must not have a header applied to it after all.
-			if (!router.handlers.has(instance)) continue;
-			// Reported, so the caller keeps the restore owed and retries, which
-			// is what re-drives the reconciliation for every wallet here. One
-			// failing wallet must not stop the rest from being reconciled, and
-			// a wallet whose storage THROWS rather than answering an error must
-			// not either, which is what the catch is for.
-			try {
-				const applied = await instance.applyHeader(header, true);
-				if (applied.isErr()) failure = applied.error.message;
-			} catch (e) {
-				failure = e instanceof Error ? e.message : String(e);
-			}
-		}
+		// Concurrently, as the dispatch is: a wallet whose storage stalls must
+		// not keep the header, or the rollback in it, from the others.
+		await Promise.all(
+			[...router.handlers.keys()].map(async (instance) => {
+				// One ahead of it may have withdrawn it from its storage callback.
+				if (!router.handlers.has(instance)) return;
+				// Not for the first header of the process, which no listener has an
+				// older tip to compare with, nor for one applyHeader ignores.
+				if (
+					lastHeard &&
+					(instance._reorgOwed || !instance.isStoredTipParent(header))
+				) {
+					instance.noteRollback(header, data);
+				}
+				const rolledBack = instance._rollbackUnheard !== null;
+				// A wallet already on this block takes nothing from it.
+				const held = instance.getBlockHeader();
+				// Reported, so the caller keeps the restore owed and retries, which
+				// is what re-drives the reconciliation for every wallet here. One
+				// failing wallet must not stop the rest from being reconciled, and
+				// a wallet whose storage THROWS rather than answering an error must
+				// not either, which is what the catch is for.
+				try {
+					const applied = await instance.applyHeader(header, true);
+					if (applied.isErr()) failure = applied.error.message;
+				} catch (e) {
+					failure = e instanceof Error ? e.message : String(e);
+				}
+				// A tip other than the last one heard, taller or a rollback, was
+				// reached while the socket was down, and no notification will ever
+				// come for it: without one, this wallet does not refresh and nothing
+				// listening for blocks learns of it (a rollback already went out,
+				// from applyHeader). Not replayed once a notification was applied:
+				// that one did all of this.
+				//
+				// Only to a wallet that took it as its tip. One whose stored tip is
+				// built on it ignored it, as the answer of a server one block
+				// behind, and would read the replay as a notification that its tip
+				// was undone. An answer that is not taller is news only to a wallet
+				// it rolled back. None to a wallet that already held it, which the
+				// last header heard can be below: an answer one block behind is
+				// heard, and ignored.
+				if (
+					lastHeard &&
+					header.hash !== lastHeard.hash &&
+					router.lastNotified === lastNotified &&
+					router.handlers.has(instance) &&
+					!instance.isStoredTip(header.hash, held) &&
+					instance.isStoredTip(header.hash) &&
+					(header.height > lastHeard.height || rolledBack)
+				) {
+					instance.replayHeader(data);
+				}
+			})
+		);
 		return failure ? err(failure) : ok('Header applied.');
 	}
 
@@ -2601,29 +2650,24 @@ export class Electrum {
 	 * shared per-network header router rather than to the client directly, so
 	 * every subscribed instance is reached by the one handler the client keeps.
 	 */
-	private readonly _onNewBlock = async (data: INewBlock[]): Promise<void> => {
+	private readonly _onNewBlock = async (
+		data: INewBlock[],
+		/** Not a notification: see replayHeader. */
+		replayed = false
+	): Promise<void> => {
 		const hex = data[0].hex;
 		const hash = this.getBlockHashFromHex({ blockHex: hex });
 		const header: IHeader = { ...data[0], hash };
 		// Recorded for the instances this notification does not reach: one that
 		// subscribes later is answered "Already Subscribed." and carries no
 		// header of its own to reconcile against.
-		const router = getHeaderRouter(this.electrumNetwork);
-		router.last = header;
-		router.seq++;
-		// A rollback, to a lower or the same height, is kept until a header is
-		// handed on. One that a later header overtakes goes just before that
-		// header: a listener reads a height at or below its tip as a replaced
-		// tip, and would read the later header alone as growth. The lowest is
-		// kept, since it replaced the most.
-		if (
-			header.height <= this.getBlockHeader().height &&
-			!this.isStoredTip(hash) &&
-			(!this._rollbackUnheard ||
-				header.height <= this._rollbackUnheard[0].height)
-		) {
-			this._rollbackUnheard = data;
+		if (!replayed) {
+			const router = getHeaderRouter(this.electrumNetwork);
+			router.last = header;
+			router.lastNotified = header;
+			router.seq++;
 		}
+		this.noteRollback(header, data);
 		// A failed reconciliation is owed inside applyHeader and retried by the
 		// next header, so there is nothing for a notification to report.
 		try {
@@ -2671,22 +2715,101 @@ export class Electrum {
 			// still replaced the in-memory tip (Wallet.updateHeader does that
 			// first), so that header is the tip by this rule. A stopped
 			// instance is not called back into either way.
-			if (!this._disconnected && this.isStoredTip(hash)) {
-				const rollback = this._rollbackUnheard;
-				this._rollbackUnheard = null;
-				if (rollback && rollback !== data) this.onReceive?.(rollback);
-				this.onReceive?.(data);
-			}
+			this.handOn(header);
 		}
 		this.sendMessage(onMessageKeys.newBlock, data[0]);
 	};
 
 	/**
+	 * Gives a header to onReceive while it is still the wallet's tip, after a
+	 * rollback not heard yet. Once: a rollback goes out from applyHeader, and
+	 * its handler gets here again when the wallet work is done.
+	 */
+	private handOn({ height, hex, hash }: IHeader): void {
+		const rollback = this._rollbackUnheard;
+		if (this._disconnected || !this.isStoredTip(hash)) return;
+		if (hash === this._handedOn && !rollback) return;
+		this._rollbackUnheard = null;
+		this._handedOn = hash;
+		try {
+			// By content: the noted payload is not the one built here.
+			const isRollback = rollback?.[0].hex === hex;
+			if (rollback && !isRollback) this.onReceive?.(rollback, true);
+			this.onReceive?.([{ height, hex }], isRollback);
+		} catch {
+			// A listener's throw must not cost the wallet work still to come.
+		}
+	}
+
+	/**
+	 * Keeps a rollback, to a lower or the same height, until a header is handed
+	 * on. Called before the header is applied, while the tip it replaces is
+	 * still stored. One that a later header overtakes goes just before that
+	 * header: a listener reads a height at or below its tip as a replaced tip,
+	 * and would read the later header alone as growth. The lowest is kept,
+	 * since it replaced the most.
+	 */
+	private noteRollback(
+		header: IHeader,
+		data: INewBlock[],
+		stored = this.getBlockHeader()
+	): void {
+		if (
+			header.height <= stored.height &&
+			!this.isStoredTip(header.hash, stored) &&
+			(!this._rollbackUnheard ||
+				header.height <= this._rollbackUnheard[0].height)
+		) {
+			this._rollbackUnheard = data;
+		}
+	}
+
+	/**
+	 * Notes the rollback in a subscribe answer that a notification overtook.
+	 * `before` is the tip this wallet held when the subscribe went out. A
+	 * listener may still be below it, so a notification above the answer can
+	 * read as growth. That one has to follow the rollback, and is handed on
+	 * again when it already went out alone.
+	 */
+	private noteOvertakenRollback(header: IHeader, before: IHeader): void {
+		const tip = this.getBlockHeader();
+		if (tip.height <= header.height || this.isStoredTipParent(header, before)) {
+			return;
+		}
+		this.noteRollback(
+			header,
+			[{ height: header.height, hex: header.hex }],
+			before
+		);
+		if (this._rollbackUnheard) this.handOn(tip);
+	}
+
+	/**
+	 * Runs a header no notification will come for as if one had. The router
+	 * has recorded it already, and may have heard a newer one since: a replay
+	 * waits for this wallet's header write.
+	 */
+	private replayHeader(data: INewBlock[]): void {
+		// Nothing awaits it, and a failure is owed as a notification's is.
+		this._onNewBlock(data, true).catch(() => undefined);
+	}
+
+	/** Whether `header` is the block the stored tip was built on. */
+	private isStoredTipParent(
+		header: IHeader,
+		stored = this.getBlockHeader()
+	): boolean {
+		return (
+			header.height === stored.height - 1 &&
+			this.getPrevBlockHash(stored.hex) === header.hash
+		);
+	}
+
+	/**
 	 * Whether `hash` names the header this instance's wallet holds now. A
 	 * stored hex with no hash (older storage) is hashed, as applyHeader does.
 	 */
-	private isStoredTip(hash: string): boolean {
-		const stored = this.getBlockHeader();
+	private isStoredTip(hash: string, stored = this.getBlockHeader()): boolean {
 		return (stored.hash || this.getBlockHashOf(stored.hex)) === hash;
 	}
 
@@ -2763,6 +2886,8 @@ export class Electrum {
 		// behind another one, so the response below can be told apart from a
 		// header that overtook it: see THeaderRouter.seq.
 		let seenAt = router.seq;
+		/** Each wallet's tip at that moment, once a header has been heard. */
+		let tipsBefore = new Map<Electrum, IHeader>();
 		const run = async (): Promise<ISubscribeToHeader> => {
 			// Re-checked here, not only on the way in: this caller can sit
 			// queued behind another subscribe for as long as that one takes,
@@ -2778,6 +2903,14 @@ export class Electrum {
 				} as unknown as ISubscribeToHeader;
 			}
 			seenAt = router.seq;
+			if (router.last) {
+				tipsBefore = new Map(
+					[...router.handlers.keys()].map((instance) => [
+						instance,
+						instance.getBlockHeader()
+					])
+				);
+			}
 			return electrum.subscribeHeader({
 				network: electrumNetwork,
 				onReceive: router.dispatch
@@ -2877,22 +3010,17 @@ export class Electrum {
 		// happened.
 		if (router.seq !== seenAt) {
 			// The notification that overtook this response applied and owes its
-			// own reconciliation through _reorgOwed.
+			// own reconciliation through _reorgOwed. The client emits one that
+			// shares a socket read with the response before this await resumes, so
+			// a rollback in the response is noted here.
+			for (const [instance, before] of tipsBefore) {
+				if (router.handlers.has(instance)) {
+					instance.noteOvertakenRollback(header, before);
+				}
+			}
 			return { result: ok(this.getBlockHeader()), reconcileOwed: false };
 		}
-		const lastHeard = router.last;
 		const applied = await this.applyReportedHeader(header, electrumNetwork);
-		// A tip above the last one heard was found while the socket was down, and
-		// no notification will ever come for it: without one, no wallet here
-		// refreshes and nothing listening for blocks learns the height. Not
-		// replayed once a notification has replaced it, which did all of that.
-		if (
-			lastHeard &&
-			header.height > lastHeard.height &&
-			router.last === header
-		) {
-			void router.dispatch([{ height: header.height, hex }]);
-		}
 		// The restore reads this: a wallet left holding an unreconciled
 		// rollback has not been restored, whatever the subscription itself did.
 		// The header is stored either way, because applyHeader writes before it

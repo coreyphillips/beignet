@@ -139,11 +139,17 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 	/** A fresh answer for the next header subscribe, in place of "Already
 	 *  Subscribed.": a client that lost its subscription asks again. */
 	let nextAnswer: { height: number; hex: string } | null = null;
+	/** A block notified in the same socket read as that answer, and how long
+	 *  the answer takes to come back out of the client after it. */
+	let sameRead: { head: IHead; answerMs: number } | null = null;
 	let wallet: Wallet;
 	/** How long the wallet's header write takes, and whether it fails, by
 	 *  header hash. */
 	const writes = new Map<string, { ms: number; fail?: boolean }>();
 	let failChecks = 0;
+	/** Holds the wallet's work on a rollback open, its reconciliation or its
+	 *  refresh, until the promise settles. */
+	const held: { reconciliation?: Promise<void>; refresh?: Promise<void> } = {};
 	const histories = new Map<string, Array<{ txid: string; height: number }>>();
 	const unspent = new Map<
 		string,
@@ -179,6 +185,14 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 				if (nextAnswer) {
 					const answer = nextAnswer;
 					nextAnswer = null;
+					if (sameRead) {
+						// The client's parser emits the notification before anything
+						// awaiting the answer resumes.
+						const { head, answerMs } = sameRead;
+						sameRead = null;
+						void fire(head);
+						if (answerMs) await sleep(answerMs);
+					}
 					return { error: false, data: answer };
 				}
 				return { error: false, data: 'Already Subscribed.' };
@@ -222,7 +236,8 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 			.returns({ ['ab'.repeat(32)]: {} } as never);
 		sinon
 			.stub(wallet, 'checkUnconfirmedTransactions')
-			.callsFake(async (): Promise<never> => {
+			.callsFake(async (reorgDetected = false): Promise<never> => {
+				if (reorgDetected) await held.reconciliation;
 				if (failChecks > 0) {
 					failChecks--;
 					throw new Error('transaction check failed');
@@ -234,7 +249,10 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 				wallet as unknown as { _refresh: () => Promise<unknown> },
 				'_refresh'
 			)
-			.callsFake(async (): Promise<unknown> => ok(true));
+			.callsFake(async (): Promise<unknown> => {
+				await held.refresh;
+				return ok(true);
+			});
 		const realUpdate = wallet.updateHeader.bind(wallet);
 		sinon
 			.stub(wallet, 'updateHeader')
@@ -281,6 +299,18 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 
 	const fire = (head: IHead): Promise<void> =>
 		headerDispatch!([{ height: head.height, hex: head.hex }]);
+
+	/** A reconnect: the restore run after every successful connect, whose
+	 *  header subscribe a new client answers with the server's tip. */
+	const reconnect = async (head: IHead): Promise<void> => {
+		nextAnswer = { height: head.height, hex: head.hex };
+		const electrum = wallet.electrum as unknown as {
+			electrumNetwork: string;
+			restoreSubscriptions: (network: string) => Promise<void>;
+		};
+		await electrum.restoreSubscriptions(electrum.electrumNetwork);
+		expect(nextAnswer, 'answered fresh').to.equal(null);
+	};
 
 	const managerTip = (f: IFixture): number =>
 		(f.channelManager as unknown as { _currentBlockHeight: number })
@@ -667,6 +697,277 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		await fire(next);
 		await sleep(50);
 		expect(f.blocks).to.deep.equal([next.height]);
+	});
+
+	it('a reconnect answered by a different block at the tip height reads as a replaced tip (issue #2231)', async function () {
+		const f = await setup();
+		const base = walletTip();
+		const finalTxid = await addFinalFunding(
+			f,
+			'reconnect-same-final',
+			base.height - 4
+		);
+		clear(f);
+		const replacement = makeHead(parentOf(base), 'reconnect-same');
+		await reconnect(replacement);
+		await sleep(100);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(replacement.hash);
+		// Once, with no next header and no resubscribe.
+		expect(f.blocks).to.deep.equal([base.height]);
+		expect(f.managerHeights).to.deep.equal([base.height]);
+		expect(f.forgotten.count).to.equal(1);
+		expect(f.fundingEvents[0]).to.deep.equal({
+			kind: 'lost',
+			txid: finalTxid,
+			tip: base.height
+		});
+		// The same answer again is a repeat.
+		clear(f);
+		await reconnect(replacement);
+		await f.backend.resubscribeAll();
+		await sleep(100);
+		expect(f.blocks).to.deep.equal([]);
+		expect(f.forgotten.count).to.equal(0);
+	});
+
+	it('a reconnect answered by a block one below the tip, on another chain, reads as a replaced tip (issue #2231)', async function () {
+		const f = await setup();
+		// A parent and a grandparent to fork from, whatever ran before.
+		await fire(makeHead(walletTip(), 'reconnect-lower-1'));
+		await fire(makeHead(walletTip(), 'reconnect-lower-2'));
+		const base = walletTip();
+		const finalTxid = await addFinalFunding(
+			f,
+			'reconnect-lower-final',
+			base.height - 4
+		);
+		clear(f);
+		const lower = makeHead(parentOf(parentOf(base)), 'reconnect-lower');
+		expect(lower.height).to.equal(base.height - 1);
+		await reconnect(lower);
+		await sleep(100);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(lower.hash);
+		expect(f.blocks).to.deep.equal([lower.height]);
+		expect(f.managerHeights).to.deep.equal([lower.height]);
+		expect(f.watcher.getCurrentBlockHeight()).to.equal(lower.height);
+		expect(managerTip(f)).to.equal(lower.height);
+		expect(f.forgotten.count).to.equal(1);
+		expect(f.fundingEvents[0]).to.deep.equal({
+			kind: 'lost',
+			txid: finalTxid,
+			tip: lower.height
+		});
+	});
+
+	it('a rollback in a reconnect answer, overtaken by the next block on it, still reads as a replaced tip', async function () {
+		const f = await setup();
+		const base = walletTip();
+		await addFinalFunding(f, 'reconnect-overtaken-final', base.height - 4);
+		clear(f);
+		// The next block lands while the answer is still being written, so the
+		// answer itself is never replayed.
+		const replacement = makeHead(parentOf(base), 'reconnect-overtaken');
+		const next = makeHead(replacement, 'reconnect-overtaken-next');
+		writes.set(replacement.hash, { ms: 60 });
+		const restored = reconnect(replacement);
+		await sleep(20);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(replacement.hash);
+		void fire(next);
+		await restored;
+		await sleep(100);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(next.hash);
+		expect(f.blocks).to.deep.equal([base.height, next.height]);
+		expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+		expect(f.watcher.getCurrentBlockHeight()).to.equal(next.height);
+		expect(managerTip(f)).to.equal(next.height);
+	});
+
+	for (const answerMs of [0, 30]) {
+		it(`a rollback in a reconnect answer still reads as a replaced tip when the next block came in the same socket read${
+			answerMs ? ' and was handed on first' : ''
+		}`, async function () {
+			const f = await setup();
+			const label = `reconnect-same-read-${answerMs}`;
+			// A parent to fork from, whatever ran before.
+			await fire(makeHead(walletTip(), `${label}-base`));
+			const base = walletTip();
+			const finalTxid = await addFinalFunding(
+				f,
+				`${label}-final`,
+				base.height - 4
+			);
+			clear(f);
+			const replacement = makeHead(parentOf(base), label);
+			const next = makeHead(replacement, `${label}-next`);
+			sameRead = { head: next, answerMs };
+			await reconnect(replacement);
+			await sleep(100);
+			expect(wallet.electrum.getBlockHeader().hash).to.equal(next.hash);
+			expect(f.blocks).to.deep.equal([
+				...(answerMs ? [next.height] : []),
+				base.height,
+				next.height
+			]);
+			expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+			expect(f.fundingEvents[0]).to.deep.equal({
+				kind: 'lost',
+				txid: finalTxid,
+				tip: base.height
+			});
+			expect(f.watcher.getCurrentBlockHeight()).to.equal(next.height);
+			expect(managerTip(f)).to.equal(next.height);
+		});
+	}
+
+	it('a rollback in a reconnect answer reaches a watcher one block behind the wallet, when the next block came in the same socket read', async function () {
+		const f = await setup();
+		// A parent to fork from, whatever ran before.
+		await fire(makeHead(walletTip(), 'reconnect-trailing-base'));
+		const base = walletTip();
+		const finalTxid = await addFinalFunding(
+			f,
+			'reconnect-trailing-final',
+			base.height - 4
+		);
+		clear(f);
+		// The wallet holds this block, but its write is still running, so the
+		// watcher has not been handed it.
+		const late = makeHead(base, 'reconnect-trailing-late');
+		writes.set(late.hash, { ms: 60 });
+		void fire(late);
+		const replacement = makeHead(parentOf(base), 'reconnect-trailing');
+		const next = makeHead(replacement, 'reconnect-trailing-next');
+		expect(next.height).to.equal(late.height);
+		sameRead = { head: next, answerMs: 0 };
+		await reconnect(replacement);
+		await sleep(100);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(next.hash);
+		expect(f.blocks).to.deep.equal([base.height, next.height]);
+		expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+		expect(f.fundingEvents[0]).to.deep.equal({
+			kind: 'lost',
+			txid: finalTxid,
+			tip: base.height
+		});
+		expect(f.watcher.getCurrentBlockHeight()).to.equal(next.height);
+		expect(managerTip(f)).to.equal(next.height);
+	});
+
+	for (const behind of [1, 2]) {
+		it(`a rollback in a reconnect answer, above a watcher ${behind} behind the wallet, reads as a replaced tip when the watcher's block is gone too`, async function () {
+			const f = await setup();
+			const label = `reconnect-above-${behind}`;
+			// A parent to fork from, whatever ran before.
+			await fire(makeHead(walletTip(), `${label}-base`));
+			const base = walletTip();
+			const finalTxid = await addFinalFunding(
+				f,
+				`${label}-final`,
+				base.height - 4
+			);
+			clear(f);
+			// The wallet holds these blocks, but their writes are still running,
+			// so the watcher stays at `base`. The fork replaces that one as well.
+			let late = base;
+			let replacement = makeHead(parentOf(base), `${label}-fork`);
+			for (let i = 1; i <= behind; i++) {
+				late = makeHead(late, `${label}-late-${i}`);
+				writes.set(late.hash, { ms: 60 });
+				void fire(late);
+				replacement = makeHead(replacement, `${label}-fork-${i}`);
+			}
+			expect(wallet.electrum.getBlockHeader().hash).to.equal(late.hash);
+			expect(replacement.height).to.equal(late.height);
+			await reconnect(replacement);
+			await sleep(100);
+			expect(wallet.electrum.getBlockHeader().hash).to.equal(replacement.hash);
+			expect(f.blocks).to.deep.equal([base.height, replacement.height]);
+			expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+			expect(f.fundingEvents[0]).to.deep.equal({
+				kind: 'lost',
+				txid: finalTxid,
+				tip: base.height
+			});
+			expect(f.watcher.getCurrentBlockHeight()).to.equal(replacement.height);
+			expect(managerTip(f)).to.equal(replacement.height);
+		});
+	}
+
+	it('a rollback in a reconnect answer that is built on the block a trailing watcher holds is growth to it', async function () {
+		const f = await setup();
+		const base = walletTip();
+		await addFinalFunding(f, 'reconnect-kept-final', base.height - 4);
+		clear(f);
+		const late = makeHead(base, 'reconnect-kept-late');
+		writes.set(late.hash, { ms: 60 });
+		void fire(late);
+		const replacement = makeHead(base, 'reconnect-kept');
+		await reconnect(replacement);
+		await sleep(100);
+		expect(wallet.electrum.getBlockHeader().hash).to.equal(replacement.hash);
+		expect(f.blocks).to.deep.equal([replacement.height]);
+		expect(f.forgotten.count).to.equal(0);
+	});
+
+	for (const work of ['reconciliation', 'refresh'] as const) {
+		for (const overtaken of [false, true]) {
+			it(`a rollback in a reconnect answer${
+				overtaken ? ', overtaken in the same socket read,' : ''
+			} reaches the watcher while the wallet's ${work} is still running`, async function () {
+				const f = await setup();
+				const label = `reconnect-held-${work}-${overtaken}`;
+				// A parent to fork from, whatever ran before.
+				await fire(makeHead(walletTip(), `${label}-base`));
+				const base = walletTip();
+				const finalTxid = await addFinalFunding(
+					f,
+					`${label}-final`,
+					base.height - 4
+				);
+				clear(f);
+				let release = (): void => {};
+				held[work] = new Promise((resolve): void => {
+					release = resolve;
+				});
+				const replacement = makeHead(parentOf(base), label);
+				// Not built on the tip, so this block owes the same wallet work.
+				const next = makeHead(replacement, `${label}-next`);
+				if (overtaken) sameRead = { head: next, answerMs: 0 };
+				const heights = [base.height, ...(overtaken ? [next.height] : [])];
+				const restored = reconnect(replacement);
+				try {
+					await sleep(100);
+					expect(f.blocks, `before the ${work} ends`).to.deep.equal(heights);
+					expect(managerTip(f)).to.equal(heights[heights.length - 1]);
+					expect(f.forgotten.count, 'read as a replaced tip').to.equal(1);
+					expect(f.fundingEvents[0]).to.deep.equal({
+						kind: 'lost',
+						txid: finalTxid,
+						tip: base.height
+					});
+				} finally {
+					delete held[work];
+					release();
+				}
+				await restored;
+				await sleep(100);
+				expect(f.blocks, 'and only once').to.deep.equal(heights);
+			});
+		}
+	}
+
+	it('a reconnect answer that repeats the tip, or is its parent, adds nothing to the next block from the same socket read', async function () {
+		const f = await setup();
+		for (const answerOf of [(h: IHead): IHead => h, parentOf]) {
+			const base = walletTip();
+			clear(f);
+			const next = makeHead(base, 'same-read-growth');
+			sameRead = { head: next, answerMs: 0 };
+			await reconnect(answerOf(base));
+			await sleep(100);
+			expect(wallet.electrum.getBlockHeader().hash).to.equal(next.hash);
+			expect(f.blocks).to.deep.equal([next.height]);
+		}
 	});
 
 	it('a header whose wallet work throws is still delivered while it is the tip, and dropped once overtaken', async function () {

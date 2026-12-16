@@ -1681,9 +1681,10 @@ describe('Electrum reconnect header reorg reconciliation (issue #496)', () => {
 		socketIsDead = true;
 		await electrum.connectToElectrum({ servers: serverA });
 		await flush();
-		expect(walletHeader.reorgChecks, 'the rollback was noticed').to.deep.equal([
-			true
-		]);
+		expect(
+			walletHeader.reorgChecks,
+			'the rollback was noticed, and handing it on tried once more'
+		).to.deep.equal([true, true]);
 
 		// The header write already replaced the height the rollback was read
 		// from, so nothing else would ever notice it again: the restore has to
@@ -1695,12 +1696,12 @@ describe('Electrum reconnect header reorg reconciliation (issue #496)', () => {
 		expect(
 			walletHeader.reorgChecks,
 			'and is reconciled again until it succeeds'
-		).to.deep.equal([true, true]);
+		).to.deep.equal([true, true, true]);
 
 		// Settled now: a later healthy poll reconciles nothing.
 		await pollConnection(electrum);
 		await flush();
-		expect(walletHeader.reorgChecks).to.deep.equal([true, true]);
+		expect(walletHeader.reorgChecks).to.deep.equal([true, true, true]);
 	});
 
 	it('keeps a header notification that overtook the subscribe response', async () => {
@@ -3065,6 +3066,186 @@ describe('Electrum reconnect after changes the socket missed (issue #808)', () =
 		expect(walletHeader.reorgChecks, 'growth is not a rollback').to.deep.equal(
 			[]
 		);
+	});
+
+	/** Heights handed to this instance's header listener from here on. */
+	const listen = (instance: Electrum): number[] => {
+		const heights: number[] = [];
+		instance.onReceive = (data): void => {
+			heights.push((data as Array<{ height: number }>)[0].height);
+		};
+		return heights;
+	};
+
+	it('delivers a reported rollback while another wallet storage is stalled (issue #2231)', async () => {
+		const otherHeader = createWalletHeader();
+		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await other.connectToElectrum({ servers: serverA });
+		await flush();
+		const wallets = [
+			{ header: walletHeader, heights: listen(electrum) },
+			{ header: otherHeader, heights: listen(other) }
+		];
+
+		// Each in turn, so the stalled one is registered both before and after
+		// the healthy one.
+		for (const [stalled, healthy] of [wallets, [...wallets].reverse()]) {
+			const height = walletHeader.stored.height - 4;
+			stalled.heights.length = 0;
+			healthy.heights.length = 0;
+			const gate = createGate();
+			stalled.header.writeGate = gate;
+			socketIsDead = true;
+			nextHeaderHeight = height;
+			await electrum.connectToElectrum({ servers: serverA });
+			await flush();
+
+			expect(healthy.header.stored.height).to.equal(height);
+			expect(healthy.heights).to.deep.equal([height]);
+			expect(stalled.heights).to.deep.equal([]);
+
+			stalled.header.writeGate = null;
+			gate.release();
+			await flush();
+			expect(stalled.heights, 'once its write is done').to.deep.equal([height]);
+			expect(healthy.heights, 'and only once').to.deep.equal([height]);
+		}
+	});
+
+	it('delivers a reported rollback only to the wallets it rolled back (issue #2231)', async () => {
+		const otherHeader = createWalletHeader();
+		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await other.connectToElectrum({ servers: serverA });
+		await flush();
+		// The other wallet holds a different block 100, not built on this 99.
+		const otherTip = Buffer.alloc(80, 7).toString('hex');
+		otherHeader.stored = {
+			height: 100,
+			hash: Block.fromHex(otherTip).getId(),
+			hex: otherTip
+		};
+		const heights = listen(electrum);
+		const otherHeights = listen(other);
+		refreshSpy.resetHistory();
+		messageSpy.resetHistory();
+
+		socketIsDead = true;
+		nextHeaderHeight = 99;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+
+		// For this wallet the server is only one block behind its tip.
+		expect(walletHeader.stored.height).to.equal(100);
+		expect(heights).to.deep.equal([]);
+		expect(newBlockHeights()).to.deep.equal([]);
+		expect(refreshSpy.callCount).to.equal(0);
+		// For the other one its tip is gone.
+		expect(otherHeader.stored.height).to.equal(99);
+		expect(otherHeights).to.deep.equal([99]);
+	});
+
+	it('gives a reported tip nothing to a wallet that already held it, after a server one block behind (issue #2231)', async () => {
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		const heights = listen(electrum);
+		refreshSpy.resetHistory();
+		messageSpy.resetHistory();
+
+		// A server one block behind: heard, and ignored.
+		socketIsDead = true;
+		nextHeaderHeight = 99;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		// Then one at the block the wallet holds.
+		socketIsDead = true;
+		nextHeaderHeight = 100;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+
+		expect(walletHeader.stored.height).to.equal(100);
+		expect(newBlockHeights(), 'no newBlock for its own tip').to.deep.equal([]);
+		expect(heights).to.deep.equal([]);
+		expect(refreshSpy.callCount).to.equal(0);
+	});
+
+	it('does not write a reported header to a wallet that withdrew during another wallet write (issue #2231)', async () => {
+		const otherHeader = createWalletHeader();
+		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await other.connectToElectrum({ servers: serverA });
+		await flush();
+
+		let withdrawn: Promise<unknown> | undefined;
+		const { wallet } = electrum as unknown as { wallet: Wallet };
+		const write = wallet.updateHeader;
+		wallet.updateHeader = (header): Promise<void> => {
+			withdrawn ??= other.disconnect();
+			return write(header);
+		};
+		socketIsDead = true;
+		nextHeaderHeight = 96;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await withdrawn;
+
+		expect(walletHeader.stored.height).to.equal(96);
+		expect(otherHeader.stored.height).to.equal(100);
+	});
+
+	it('does not give a joining wallet a delayed tip the current server has not reported (issue #2231)', async () => {
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		const heights = listen(electrum);
+
+		const gate = createGate();
+		walletHeader.writeGate = gate;
+		socketIsDead = true;
+		nextHeaderHeight = 101;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		// A later reconnect reaches a server one block behind.
+		socketIsDead = true;
+		nextHeaderHeight = 100;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		expect(heights).to.deep.equal([]);
+		walletHeader.writeGate = null;
+		gate.release();
+		await flush();
+		expect(walletHeader.stored.height).to.equal(101);
+		expect(heights).to.deep.equal([101]);
+
+		const otherHeader = createWalletHeader();
+		const other = createElectrum(sinon.spy(), sinon.spy(), 'eeee', otherHeader);
+		await other.connectToElectrum({ servers: serverA });
+		await flush();
+		expect(otherHeader.stored.height).to.equal(100);
+	});
+
+	it('delivers a reported tip when the notification that came meanwhile does not parse (issue #2231)', async () => {
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		const heights = listen(electrum);
+
+		// The reported tip is still being written when the bad header arrives.
+		const gate = createGate();
+		walletHeader.writeGate = gate;
+		socketIsDead = true;
+		nextHeaderHeight = 101;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await fireHeader(102, 'zz');
+		walletHeader.writeGate = null;
+		gate.release();
+		await flush();
+
+		expect(walletHeader.stored.height).to.equal(101);
+		expect(heights).to.deep.equal([101]);
 	});
 
 	it('does not deliver a reported tip again once a notification replaced it', async () => {
