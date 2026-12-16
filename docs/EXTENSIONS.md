@@ -394,6 +394,11 @@ The node runs this part from the build whose `AUXILIARY_CHANNELS_API.surfaces` n
 
 An asset invoice is paid with asset units over the node's asset channels, through the routing hints its host gives: the hint of a quote, for instance, whose short channel id only the peer that gave the quote recognises. The host makes one with `createInvoice`, passing those hints in `extraRoutingHints` and `assetInvoice: {}`. The invoice then carries only those hints, never one the node builds from its own channels: a payer that took such a hint would send a plain HTLC, which is the host's to refuse. The engine records nothing of the mark. The invoice's record is any invoice's, its `auxiliary` is set only once asset HTLCs pay it, and a plain HTLC that pays it is still the host's to refuse through `valueIncomingHtlc`.
 
+A hint that ends at the peer of an asset channel of the private splice profile carries the fee and CLTV delta of the peer's own `channel_update` over that channel (#2238), in place of those the host gives, whether lower or higher:
+- the bitcoin side (the last hop's two fees and its delta) is the update's, since the peer's node holds the forward to it; the short channel id, and so the quote behind it, stays the host's;
+- with several such channels, or an overlay channel to the same peer, a quote's id does not say which one the peer will take, so each field is the largest of the updates and, with an overlay channel, the host's;
+- a hint over an overlay channel's own id, and any hint while the node holds no update from the peer (an earlier build sends none, and an update is kept in memory only, until the peer sends it at the next reconnect), keeps the host's terms. So a host goes on giving the best terms it knows.
+
 ### When it offers basic_mpp
 
 An asset invoice offers basic_mpp only where its parts can be collected, that is when all of these hold:
@@ -605,6 +610,8 @@ Such a node also receives over the channel (#2187 Step 4b):
 - After a stop, a decided fulfil is made again at start and at each block, and an HTLC with no decision is dispatched again at the channel's first reestablish, or at the next block once the channel takes fulfils.
 - An HTLC with no decision is failed back 19 blocks before its expiry, and a parked one is cancelled then.
 - An asset invoice may end its routing hints at the peer of such a channel; it then needs a `minFinalCltvExpiry` above 24 (`ASSET_INVOICE_INVALID`), and its basic_mpp counts the HTLCs either side of that channel accepts.
+
+Such a node also sends its peer a direct `channel_update` over the channel, with `dont_forward`, once the channel is ready, at each reconnect and at a conversion's adoption to asset (#2238). It is named by the alias the peer sent, and carries the node's forwarding fee and its CLTV delta, at least 40. The peer puts them in the hints of its asset invoices ([What an asset invoice advertises](#what-an-asset-invoice-advertises)). The channel manager emits `channel:asset-usable` each time.
 
 Such a node also forwards a bitcoin HTLC out over the channel (#2187 Step 5a):
 - The host's `prepareForward` is asked as for the overlay: with `outgoing.kind: 'profile'` when the onion names the channel's alias, which the node resolves for a bitcoin leg only to ask its host (without a host `prepareForward` the forward is refused), or, for a quote, the host may name the channel as `outgoingChannel`. The overlay's request has no `kind`.

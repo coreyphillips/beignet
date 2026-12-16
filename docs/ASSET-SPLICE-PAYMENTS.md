@@ -663,7 +663,7 @@ Taken by the owner:
 2. The steps go into `feat/profile-payments`, which reaches master with `feat/asset-conversion` after #2151 Step 8 (owner).
 3. A wallet's on-chain claim follows the overlay's rule: `requireFeeCoinsToSettle`, on for a forwarding primary, off by default on a wallet, with the app warning when no fee coin is ready (owner). It reuses that option, measured in sponsor coins, so a host sets one rule for both kinds of asset channel.
 4. Hints come only from a node with no usable ordinary channel (owner, 4 December). A channel of the profile is never in the node's own hints, since asset invoices carry the host's hints only.
-5. A final channel forwards at the node's default fee (owner, 4 December). Profile legs use the same default, with the asset delta of at least 40, and the quote's hint carries both, since `setChannelPolicy` refuses final ids.
+5. A final channel forwards at the node's default fee (owner, 4 December). Profile legs use the same default, with the asset delta of at least 40, and the quote's hint carries both, since `setChannelPolicy` refuses final ids. Since #2238 the node tells its peer both in a direct `channel_update`, and the peer's engine writes them into the hint over the host's terms; the quote's short channel id and price stay the host's.
 6. Wallet coins pay, as on the overlay (owner, 4 December). Carriers stay at the larger dust limit, and every claim the carrier cannot pay at the node's sweep rate takes a wallet coin as an extra input, counted in sponsor readiness.
 7. A cooperative close of an asset channel of the profile stays out of #2187 and is filed on its own after Step 7 (owner, 4 December).
 
