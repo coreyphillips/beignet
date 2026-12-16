@@ -548,10 +548,11 @@ export interface IHtlcEntry {
 	 * incoming leg settled before the peer's fulfil of this one stood here: a
 	 * restart settles from the stored preimage, and the peer sends its fulfil
 	 * again only at the reestablish. The row is written with that fulfil, in
-	 * the write that takes this away. A build that does not know the field
-	 * drops it.
+	 * the write that turns this into 'written', which stays until the HTLC
+	 * leaves: the incoming leg may still have to settle, and writes no second
+	 * row. A build that does not know the field drops it.
 	 */
-	forwardRowOwed?: ForwardingRow;
+	forwardRowOwed?: ForwardingRow | 'written';
 	/**
 	 * FFOR Variant D (section 9.5.1 step 3): this HTLC is a voucher of the
 	 * channel's epoch, recognised from the book by (id, amount, hash, cltv).

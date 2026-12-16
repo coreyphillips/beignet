@@ -1432,7 +1432,7 @@ method channel.Channel.fforWitnessAcked(mailboxId: Buffer, retentionUntil: numbe
 method channel.Channel.forceClose(signer: keys.ISigner, chain?: channel.IForceCloseChainFacts): channel.ChannelAction[]
 method channel.Channel.forgetUnsentSplice(reason: string): channel.ChannelAction[]
 method channel.Channel.forwardAsked(htlcId: bigint): boolean
-method channel.Channel.forwardRowOwed(htlcId: bigint): storage.ForwardingRow | undefined
+method channel.Channel.forwardRowOwed(htlcId: bigint): storage.ForwardingRow | 'written' | undefined
 method channel.Channel.forwardTaken(htlcId: bigint): boolean
 method channel.Channel.forwardTermsOf(htlcId: bigint): channel.IHtlcForwardTerms | undefined
 method channel.Channel.fulfillHtlc(htlcId: bigint, paymentPreimage: Buffer): channel.ChannelAction[]
@@ -1618,7 +1618,7 @@ method channel.Channel.setCompositeSpliceContribution(contribution: channel.ICom
 method channel.Channel.setDualFundingContribution(inputs: channel.ISpliceWalletInput[], changeScript: Buffer, contributionSats: bigint, feeratePerKw: number): void
 method channel.Channel.setFforCapabilities(concurrentNegotiated: boolean): void
 method channel.Channel.setFforContext(ctx: ffor.IFforChannelContext): void
-method channel.Channel.setForwardRowOwed(htlcId: bigint, row: storage.ForwardingRow | undefined): boolean
+method channel.Channel.setForwardRowOwed(htlcId: bigint, row: storage.ForwardingRow | 'written' | undefined): boolean
 method channel.Channel.setForwardTerms(htlcId: bigint, terms: channel.IHtlcForwardTerms | undefined): boolean
 method channel.Channel.setFundingOutpoint(fundingTxid: Buffer, fundingOutputIndex: number): void
 method channel.Channel.setFundingTxHex(txHex: string): boolean
@@ -1768,7 +1768,7 @@ method channel.ChannelManager.forgetFinalFundingConfirmation(id: Buffer, txid?: 
 method channel.ChannelManager.forgetPreimage(paymentHash: Buffer, held: ReadonlyArray<{ channelId: Buffer; htlcId: bigint; }>): boolean
 method channel.ChannelManager.forgetUnsentSplice(channelId: Buffer, reason: string): channel.ChannelResult
 method channel.ChannelManager.forwardAsked(channelId: Buffer, htlcId: bigint): boolean
-method channel.ChannelManager.forwardRowOwed(channelId: Buffer, htlcId: bigint): storage.ForwardingRow | undefined
+method channel.ChannelManager.forwardRowOwed(channelId: Buffer, htlcId: bigint): storage.ForwardingRow | 'written' | undefined
 method channel.ChannelManager.fulfillHtlc(channelId: Buffer, htlcId: bigint, preimage: Buffer): channel.ChannelResult
 method channel.ChannelManager.fundingLineageSpend(idHex: string, spent: { txid: string; outputIndex: number; }, spendingTxid: string): boolean
 method channel.ChannelManager.getAuxiliaryHtlcMode(peerPubkey: string): 'fixed' | 'legacy'
@@ -1845,7 +1845,7 @@ method channel.ChannelManager.recordAuxiliaryHtlcDecision(channelId: Buffer, htl
 method channel.ChannelManager.recordForwardAsk(channelId: Buffer, htlcId: bigint, terms?: Pick<channel.IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'>): boolean
 method channel.ChannelManager.recordForwardDecision(channelId: Buffer, htlcId: bigint, outcome: 'settle' | 'fail', preimage?: Buffer): boolean
 method channel.ChannelManager.recordForwardNeverOffered(inChannelId: Buffer, inHtlcId: bigint, paymentHash: Buffer, channelId?: Buffer, terms?: Pick<channel.IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'>): void
-method channel.ChannelManager.recordForwardRowOwed(channelId: Buffer, htlcId: bigint, row: storage.ForwardingRow | undefined): boolean
+method channel.ChannelManager.recordForwardRowOwed(channelId: Buffer, htlcId: bigint, row: storage.ForwardingRow | 'written'): boolean
 method channel.ChannelManager.recordForwardTaken(channelId: Buffer, htlcId: bigint, terms?: channel.IHtlcForwardTerms): boolean
 method channel.ChannelManager.recordPreimage(paymentHash: Buffer, preimage: Buffer): void
 method channel.ChannelManager.releaseCompositeSpliceCommitment(channelId: Buffer): channel.ChannelResult
@@ -3190,7 +3190,7 @@ property channel.IHtlcEntry.fforVoucher?: boolean
 property channel.IHtlcEntry.forwardAsked?: boolean
 property channel.IHtlcEntry.forwardEmitted?: boolean
 property channel.IHtlcEntry.forwardOf?: { channelId: Buffer; htlcId: bigint; }
-property channel.IHtlcEntry.forwardRowOwed?: storage.ForwardingRow
+property channel.IHtlcEntry.forwardRowOwed?: storage.ForwardingRow | 'written'
 property channel.IHtlcEntry.forwardTaken?: boolean
 property channel.IHtlcEntry.forwardTerms?: channel.IHtlcForwardTerms
 property channel.IHtlcEntry.funderFeeFailback?: boolean
@@ -9674,7 +9674,7 @@ property storage.ISerializedHtlcEntry.fforVoucher?: boolean
 property storage.ISerializedHtlcEntry.forwardAsked?: boolean
 property storage.ISerializedHtlcEntry.forwardEmitted?: boolean
 property storage.ISerializedHtlcEntry.forwardOf?: { channelId: string; htlcId: string; }
-property storage.ISerializedHtlcEntry.forwardRowOwed?: EncodedForwardingRow
+property storage.ISerializedHtlcEntry.forwardRowOwed?: EncodedForwardingRow | 'written'
 property storage.ISerializedHtlcEntry.forwardTaken?: boolean
 property storage.ISerializedHtlcEntry.forwardTerms?: { shortChannelId: string; amountToForwardMsat: string; incomingValueMsat?: string; }
 property storage.ISerializedHtlcEntry.funderFeeFailback?: boolean

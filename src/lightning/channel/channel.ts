@@ -4422,18 +4422,21 @@ export class Channel {
 
 	/**
 	 * Issue #2240: the history row its forward still owes, kept on the HTLC
-	 * offered with this id (IHtlcEntry.forwardRowOwed).
+	 * offered with this id, or that it is written (IHtlcEntry.forwardRowOwed).
 	 */
-	forwardRowOwed(htlcId: bigint): ForwardingRow | undefined {
+	forwardRowOwed(htlcId: bigint): ForwardingRow | 'written' | undefined {
 		return this._state.htlcs.get(`offered-${htlcId}`)?.forwardRowOwed;
 	}
 
 	/**
-	 * Keeps, or with undefined drops, the history row its forward still owes
-	 * on the HTLC offered with this id. False when the channel holds no such
-	 * HTLC. The caller writes the row.
+	 * Keeps the history row its forward still owes on the HTLC offered with
+	 * this id, or that it is written, or with undefined drops either. False
+	 * when the channel holds no such HTLC. The caller writes the row.
 	 */
-	setForwardRowOwed(htlcId: bigint, row: ForwardingRow | undefined): boolean {
+	setForwardRowOwed(
+		htlcId: bigint,
+		row: ForwardingRow | 'written' | undefined
+	): boolean {
 		const entry = this._state.htlcs.get(`offered-${htlcId}`);
 		if (!entry) return false;
 		if (row === undefined) delete entry.forwardRowOwed;

@@ -17929,19 +17929,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 
 	/**
 	 * Issue #2240: the history row a forward still owes, kept with its
-	 * outgoing HTLC (IHtlcEntry.forwardRowOwed). Undefined when none is.
+	 * outgoing HTLC, or that it is written (IHtlcEntry.forwardRowOwed).
+	 * Undefined when none was kept.
 	 */
-	forwardRowOwed(channelId: Buffer, htlcId: bigint): ForwardingRow | undefined {
+	forwardRowOwed(
+		channelId: Buffer,
+		htlcId: bigint
+	): ForwardingRow | 'written' | undefined {
 		return this.channels.get(channelId.toString('hex'))?.forwardRowOwed(htlcId);
 	}
 
 	/**
 	 * Issue #2240: write down, with the row of the channel the outgoing HTLC
 	 * of a forward left on, the history row the forward owes until the peer
-	 * fulfils that HTLC, or with undefined that it owes none any more. A row
-	 * kept already stands, so a settle tried again writes nothing. True once
-	 * the channel's row says so; false, with nothing changed, when it does not
-	 * hold the HTLC or could not be written.
+	 * fulfils that HTLC, or that the row is written. True once the channel's
+	 * row says so; false, with nothing changed, when it does not hold the HTLC
+	 * or could not be written.
 	 *
 	 * Written here and now, with whatever the node has staged for its next
 	 * write, as recordForwardDecision is.
@@ -17949,12 +17952,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	recordForwardRowOwed(
 		channelId: Buffer,
 		htlcId: bigint,
-		row: ForwardingRow | undefined
+		row: ForwardingRow | 'written'
 	): boolean {
 		const hex = channelId.toString('hex');
 		const channel = this.channels.get(hex);
 		const before = channel?.forwardRowOwed(htlcId);
-		if ((row === undefined) === (before === undefined)) return true;
 		const peerPubkey = this.channelPeers.get(hex);
 		if (!channel || !peerPubkey || !channel.setForwardRowOwed(htlcId, row)) {
 			return false;

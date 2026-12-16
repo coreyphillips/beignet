@@ -39580,7 +39580,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.preimages.has(hashHex) &&
 				!this.forwardedHtlcs.has(outKey) &&
 				// Issue #2240: its forward settled upstream, its row is owed yet.
-				!this.channelManager.forwardRowOwed(channelId, htlcId) &&
+				typeof this.channelManager.forwardRowOwed(channelId, htlcId) !==
+					'object' &&
 				!(
 					owed &&
 					owed.direction === PaymentDirection.OUTGOING &&
@@ -39619,6 +39620,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// before our revocation rolled the fail back, and the peer
 		// retransmitted a fulfil). The payment completes below, no retry.
 		this.retriesAwaitingRemoval.delete(outKey);
+		// Issue #2240: before the settle below, which the incoming channel may
+		// refuse again: the row kept goes with this HTLC, gone by the next try.
+		const rowKept = this.writeForwardRowOwed(channelId, htlcId, preimageHash);
 		const forward = this.forwardedHtlcs.get(outKey);
 		if (forward) {
 			// Issue #2098: the incoming leg of a forward that came in on an
@@ -39657,7 +39661,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.persistChannel(channelId);
 			return true;
 		}
-		if (this.writeForwardRowOwed(channelId, htlcId, preimageHash)) return true;
+		if (rowKept) return true;
 
 		// Hash preimage to find the payment
 		const paymentHash = sha256(preimage);
@@ -40494,8 +40498,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * stand in its channel yet, the row is kept with that HTLC instead, and
 	 * written when the peer fulfils it (writeForwardRowOwed): a restart settles
 	 * the incoming leg from the stored preimage, whose deadline cannot wait
-	 * for the outgoing peer to come back. Never both: a row kept by a settle
-	 * that was then refused is dropped before one is written here.
+	 * for the outgoing peer to come back. Never both: a settle that was refused
+	 * after it kept the row, and is tried again, writes none.
 	 */
 	private takeForwardingRow(
 		outKey: string,
@@ -40504,16 +40508,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const [outHex, outPart] = outKey.split(':');
 		const outChannelId = Buffer.from(outHex, 'hex');
 		const outHtlcId = BigInt(outPart.slice('offered-'.length));
+		if (this.channelManager.forwardRowOwed(outChannelId, outHtlcId))
+			return null;
 		const ledger = this.buildForwardingEvent(outChannelId, outHtlcId, forward);
-		const owed = ledger
-			? undefined
-			: this.buildForwardingEvent(outChannelId, outHtlcId, forward, true)?.row;
-		const recorded = this.channelManager.recordForwardRowOwed(
+		if (ledger) return ledger;
+		const owed = this.buildForwardingEvent(
 			outChannelId,
 			outHtlcId,
-			owed
-		);
-		return recorded ? ledger : null;
+			forward,
+			true
+		)?.row;
+		if (owed)
+			this.channelManager.recordForwardRowOwed(outChannelId, outHtlcId, owed);
+		return null;
 	}
 
 	/**
@@ -40542,10 +40549,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
-	 * Issue #2240: the peer fulfilled the outgoing HTLC of a forward that
-	 * settled upstream before: write the history row kept with that HTLC, in
-	 * the write that no longer keeps it. False when none is kept. A write that
-	 * fails keeps it for the fulfil's replay.
+	 * Issue #2240: the peer fulfilled the outgoing HTLC of a forward whose
+	 * settle upstream came before: write the history row kept with that HTLC,
+	 * in the write that marks it written. False when none is kept. A write
+	 * that fails keeps it for the fulfil's replay.
 	 */
 	private writeForwardRowOwed(
 		outChannelId: Buffer,
@@ -40553,7 +40560,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		paymentHash: Buffer
 	): boolean {
 		const row = this.channelManager.forwardRowOwed(outChannelId, outHtlcId);
-		if (!row) return false;
+		if (!row || row === 'written') return false;
 		const mutation: RecoveryMutation = {
 			type: 'forwarding_event',
 			event: { settledAt: Date.now(), ...row }
@@ -40563,7 +40570,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.channelManager.recordForwardRowOwed(
 				outChannelId,
 				outHtlcId,
-				undefined
+				'written'
 			)
 		) {
 			this.emitForwarded(row, paymentHash);
