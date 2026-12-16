@@ -1545,7 +1545,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.emitContained('channel:final-usable', Buffer.from(id, 'hex')),
 				// #2187 Step 7, 7c (1.4 (a)): the opening's depth.
 				(id): void => this.assetPaymentsFundingVerified(id, true),
-				(id): void => this.assetPaymentsUsable(id)
+				(id): void => this.assetPaymentsUsable(id),
+				(id): boolean => {
+					try {
+						return this.assetUpdateHeight(id) !== undefined;
+					} catch {
+						return false;
+					}
+				}
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -13633,6 +13640,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.assetSplice?.fundingObserved(id, txid, current);
 			// The chain's report (#2187 Step 7, 7c, 1.4 (b)).
 			this.assetPaymentsFundingVerified(id, true);
+			// A replacement mined after the reconnect sets no depth yet (#2238).
+			this.finalTransport?.tellAssetUsable(id);
 		}
 		const storage = this.config.finalOpening?.storage;
 		if (

@@ -10,6 +10,7 @@ import { adoptBoth, lockRun } from './helpers/conversion-lock';
 import { hashOf, withPaymentsSwitch } from './helpers/asset-payments-round';
 import {
 	profileNodePair,
+	receivingOf,
 	type IProfileNodePair,
 	type IProfileNodePairOptions
 } from './helpers/asset-payments-node';
@@ -18,6 +19,15 @@ import {
 	profileForwardWorld,
 	type IProfileForwardWorld
 } from './helpers/asset-payments-forward';
+import {
+	assembled,
+	installHtlcSplice,
+	seedBook,
+	startSplice
+} from './helpers/asset-payments-anchor-6d';
+import { pay, sponsorWorld } from './helpers/asset-payments-sponsor';
+import { HeaderChain } from './helpers/conversion-two-exits';
+import { spliceCoin } from './helpers/record-splice-host';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { hintsOf, type IHintHopView } from './helpers/auxiliary-invoice';
 import { decodeChannelUpdateMessage } from '../../src/lightning/gossip/messages';
@@ -126,11 +136,12 @@ function lastHop(
 			assetInvoice: {},
 			extraRoutingHints: [
 				[
-					{
+					// Inherited fields, as a hop whose class has getters.
+					Object.create({
 						pubkey: Buffer.from(primary, 'hex'),
 						shortChannelId: scid,
 						...terms
-					}
+					})
 				]
 			]
 		}).bolt11
@@ -232,6 +243,78 @@ describe('Routed asset payments: the peer policy over the private splice profile
 			w.close();
 		});
 	});
+
+	it('a connection made while a replacement funding waits for its lock sends the update once that funding is mined, and one made after that sends it at the reconnect', async () => {
+		await withPaymentsSwitch(async () => {
+			const c = await sponsorWorld(s, { generation: 6 });
+			const { w, S, R } = c;
+			const { p } = w;
+			for (const i of [S, R])
+				primaryAt({ terms: PRIMARY })(i, c.node(i), c.manager(i));
+			await pay(c, 0);
+			seedBook(c, spliceCoin('policy'));
+			installHtlcSplice(c, 'policy');
+			expect(await startSplice(c.manager(S), p.channelId)).to.equal('ok');
+			const child = (await assembled(c))!;
+			const headers = new HeaderChain();
+			headers.include(child.getId(), c.book.tip + 1);
+			for (const i of [S, R])
+				(
+					c.node(i) as unknown as {
+						_chainBackend: Record<string, unknown>;
+					}
+				)._chainBackend.getAssetSpliceInclusion = (
+					...a: Parameters<HeaderChain['prove']>
+				): unknown => {
+					headers.extend(c.book.tip);
+					return headers.prove(...a);
+				};
+			// The pair's own reconnect would report the opening at depth again.
+			const reconnect = async (): Promise<void> => {
+				w.cut();
+				p.link.connected = true;
+				for (const i of [S, R])
+					c.manager(i).handlePeerReconnected(p.nodeIds[1 - i]);
+				await w.settle();
+			};
+			const state = (): object => ({
+				locked: [S, R].map((i) =>
+					(
+						c.manager(i) as unknown as {
+							finalTransport: { hasDepth(id: string): boolean };
+						}
+					).finalTransport.hasDepth(p.id)
+				),
+				taking: [S, R].map((i) => receivingOf(c.manager(i), p.channelId)?.now),
+				sent: updatesOf(w, S).length - before
+			});
+			const hint = (): ITerms =>
+				termsOf(lastHop(c.node(R), p.nodeIds[S], GUESS, QUOTE));
+			const before = updatesOf(w, S).length;
+			await reconnect();
+			expect(state(), 'not mined').to.deep.equal({
+				locked: [false, false],
+				taking: [false, false],
+				sent: 0
+			});
+			await c.mine(child);
+			expect(state(), 'mined').to.deep.equal({
+				locked: [false, false],
+				taking: [true, true],
+				sent: 1
+			});
+			expect(hint()).to.deep.equal(PRIMARY);
+			Object.assign(c.node(S), { forwardingFeeBaseMsat: 3100 });
+			await reconnect();
+			expect(state(), 'reconnected').to.deep.equal({
+				locked: [false, false],
+				taking: [true, true],
+				sent: 2
+			});
+			expect(hint()).to.deep.equal({ ...PRIMARY, feeBaseMsat: 3100 });
+			c.close();
+		});
+	}).timeout(90000);
 
 	it("with an overlay channel to the same peer, a quote's hint covers both and a hint over the overlay stays the host's", async () => {
 		await withPaymentsSwitch(async () => {

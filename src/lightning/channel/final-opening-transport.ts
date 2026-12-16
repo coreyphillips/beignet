@@ -142,7 +142,9 @@ export class FinalOpeningTransport {
 		/** The opening's depth is set (#2187 Step 7, 7c, 1.4 (a)). */
 		private readonly verified?: (id: string) => void,
 		/** An asset channel's ready is exchanged on this connection (#2238). */
-		private readonly assetUsable?: (id: string) => void
+		private readonly assetUsable?: (id: string) => void,
+		/** Whether an asset channel's live funding takes updates now. Never throws. */
+		private readonly assetFunded: (id: string) => boolean = () => false
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
@@ -207,13 +209,16 @@ export class FinalOpeningTransport {
 		);
 	}
 
-	/** `updatesReady` for a channel whose current type is asset (#2238). */
+	/**
+	 * `updatesReady` for a channel whose current type is asset (#2238). A mined
+	 * replacement funding takes updates before its lock sets the depth again.
+	 */
 	private assetReady(id: string): boolean {
 		const connection = this.connections.get(id);
 		if (
 			!connection?.established ||
-			!connection.readySent ||
-			!this.confirmed.has(id)
+			(!(connection.readySent && this.confirmed.has(id)) &&
+				!this.assetFunded(id))
 		)
 			return false;
 		const { storage } = this.runtime;
@@ -233,7 +238,7 @@ export class FinalOpeningTransport {
 	 * Told once a connection, since a funding sample that expires and is
 	 * verified again sets the depth again.
 	 */
-	private tellAssetUsable(id: string): void {
+	tellAssetUsable(id: string): void {
 		const connection = this.connections.get(id);
 		if (!connection || connection.assetTold || !this.assetReady(id)) return;
 		connection.assetTold = true;

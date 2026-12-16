@@ -21359,7 +21359,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return [
 			...hint.slice(0, -1),
 			{
-				...last,
+				pubkey: last.pubkey,
+				shortChannelId: last.shortChannelId,
 				feeBaseMsat: most('feeBaseMsat'),
 				feeProportionalMillionths: most('feeProportionalMillionths'),
 				// The kept update may be one from before a conversion to asset,

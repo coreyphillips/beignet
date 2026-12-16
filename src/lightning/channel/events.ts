@@ -38,7 +38,7 @@ export interface ChannelManagerEvents {
 	'channel:reestablished': (channelId: Buffer) => void;
 	/** A plain final channel's commitment updates are ready: after channel_ready, after each reestablish, and at a conversion's adoption to plain. Fires on every such event. */
 	'channel:final-usable': (channelId: Buffer) => void;
-	/** An asset channel of the private splice profile is ready, with the asset splice payments switch on: after channel_ready, after each reestablish, and at a conversion's adoption to asset. Fires on every such event. */
+	/** An asset channel of the private splice profile is ready, with the asset splice payments switch on: after channel_ready, after each reestablish once its live funding takes updates, and at a conversion's adoption to asset. Fires on every such event. */
 	'channel:asset-usable': (channelId: Buffer) => void;
 	/** The connection to a peer ended; its channels are being marked for reestablish. Emitted before any of them is. */
 	'peer:disconnected': (peerPubkey: string) => void;
