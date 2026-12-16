@@ -44847,7 +44847,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const watch = (): ISwapChainSource['watchScriptHash'] =>
 			this._chainBackend?.watchScriptHash?.bind(this._chainBackend);
 		const resolverSource: ISwapChainSource = chainSource ?? {
-			get watchScriptHash() {
+			get watchScriptHash(): ISwapChainSource['watchScriptHash'] {
 				return watch();
 			},
 			currentHeight: () => this.currentBlockHeight,

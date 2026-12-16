@@ -1307,7 +1307,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 	}
 
 	/** A slow notification read must never delay the block and expiry queue.
-	 * Only a verified claim can enter it, and only for the same live outpoint. */
+	 * Only a seen claim can enter it, and only for the same live outpoint. */
 	private async readClaimHint(
 		record: ISwapRecord,
 		active: () => boolean
@@ -1331,11 +1331,11 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 				live.fundingVout !== record.fundingVout
 			)
 				return;
-			try {
-				await this.onClaim(live, claim, observation);
-			} finally {
-				this.syncClaimWatch(record.id);
-			}
+			// The read above ran outside the queue, so a block processed
+			// since may have mined a conflicting refund. It only says a
+			// claim is worth looking for: the pass that settles is the
+			// block path's own, on a fresh read.
+			await this.processRecord(record.id, 'claim notification');
 		});
 	}
 

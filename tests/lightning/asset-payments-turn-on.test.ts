@@ -6,7 +6,8 @@
  *
  * - T1: the switch is on by default, no package barrel exports it,
  *   `surfaces` ends with `assetSplicePayments:v1`, then (#2151 Step 8)
- *   `assetConversion:v1`, and `declared` is empty, both frozen.
+ *   `assetConversion:v1`, and `declared` is `['assetClose:v1']` (#2226),
+ *   both frozen.
  * - T2 (5, 6): with the switch on, a host complete for payments but for
  *   `retireHtlcPayout` advertises neither 464 nor 465, and its node logs
  *   `asset_payments_not_advertised` once at construction, naming the
@@ -226,7 +227,7 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 		s.release();
 	});
 
-	it('T1. the switch is on, no package barrel exports it, surfaces ends with assetSplicePayments:v1 then assetConversion:v1 (#2151 Step 8) and declared is empty, both frozen', () => {
+	it("T1. the switch is on, no package barrel exports it, surfaces ends with assetSplicePayments:v1 then assetConversion:v1 (#2151 Step 8) and declared is ['assetClose:v1'] (#2226), both frozen", () => {
 		expect(paymentsSwitch().enabled, 'the switch, by default').to.equal(true);
 		for (const [name, barrel] of [
 			['beignet', root],
@@ -244,7 +245,9 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 			surfaces.filter((x) => x === 'assetSplicePayments:v1'),
 			'listed once'
 		).to.have.length(1);
-		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([]);
+		expect([...AUXILIARY_CHANNELS_API.declared]).to.deep.equal([
+			'assetClose:v1'
+		]);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.surfaces)).to.equal(true);
 		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.declared)).to.equal(true);
 	});
