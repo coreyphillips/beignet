@@ -16,9 +16,9 @@
  * has passed.
  *
  * And a close an earlier version already swept to the funding key: the
- * channel leaves pendingCloseBalanceSats once that sweep is in a block, and
- * the existing fallback recovery pays the sats into the wallet, so every
- * figure counts them once.
+ * channel stays in pendingCloseBalanceSats until the wallet history holds the
+ * existing fallback recovery that spends that sweep and pays the sats into
+ * the wallet, so every figure counts them once and none hides them.
  */
 
 import { expect } from 'chai';
@@ -297,6 +297,21 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 	interface IWalletTx {
 		txid: string;
 		exists?: boolean;
+		vin?: Array<{ txid: string; vout: number; sequence: number }>;
+	}
+
+	/** A wallet history entry as the wallet formats it: its inputs. */
+	function walletEntry(tx: bitcoin.Transaction): IWalletTx {
+		return {
+			txid: tx.getId(),
+			vin: tx.ins.map(
+				(input): { txid: string; vout: number; sequence: number } => ({
+					txid: inputTxid(input),
+					vout: input.index,
+					sequence: input.sequence
+				})
+			)
+		};
 	}
 
 	/**
@@ -325,7 +340,7 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 		return { wallet, info: () => daemon.getInfo() };
 	}
 
-	it('leaves pendingCloseBalanceSats when the sweep confirms, and the fallback recovery brings the sats into the wallet once', async () => {
+	it('stays in pendingCloseBalanceSats when the sweep confirms, and leaves it when the fallback recovery brings the sats into the wallet', async () => {
 		const backend = new FallbackBackend();
 		const fx = scene(80, {
 			sweepDestinationScript: WALLET_SCRIPT,
@@ -354,8 +369,8 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 			expect(read.onchainBalanceSats).to.equal(0);
 
 			// The sweep confirms. The wallet does not scan the funding key, so
-			// its history never holds this sweep: the channel leaves the
-			// figure on the monitor's sighting of the sweep in a block.
+			// its history never holds this sweep: the sats sit at the fallback
+			// until the recovery, and the figure still shows them.
 			cm.handleOutputSpent(
 				commitment.getId(),
 				toLocal.outputIndex,
@@ -369,7 +384,7 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 					.find((output): boolean => output === toLocal)!.status
 			).to.equal(OutputStatus.SPEND_CONFIRMED);
 			read = info();
-			expect(read.pendingCloseBalanceSats).to.equal(0);
+			expect(read.pendingCloseBalanceSats).to.equal(localSats);
 			expect(read.onchainBalanceSats).to.equal(0);
 
 			// The existing fallback recovery finds the swept output at the
@@ -402,9 +417,9 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 			]);
 			expect(recovered!.amountSat).to.be.lessThan(Number(sweep.outs[0].value));
 
-			// The wallet counts the recovery from its mempool sighting on; the
-			// channel is not back in pending close, so the sats are counted once.
-			wallet.transactions[recovered!.txid] = { txid: recovered!.txid };
+			// The wallet counts the recovery from its mempool sighting on, and
+			// that sighting ends the count: the sats are counted once.
+			wallet.transactions[recovered!.txid] = walletEntry(recovery);
 			wallet.balance = recovered!.amountSat;
 			read = info();
 			expect(read.pendingCloseBalanceSats).to.equal(0);
@@ -414,6 +429,15 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 					read.lightningBalanceSats +
 					read.pendingCloseBalanceSats
 			).to.equal(recovered!.amountSat);
+
+			// The wallet drops the recovery again: the sats are back here.
+			wallet.transactions[recovered!.txid].exists = false;
+			wallet.balance = 0;
+			read = info();
+			expect(read.pendingCloseBalanceSats).to.equal(localSats);
+			expect(read.onchainBalanceSats).to.equal(0);
+			delete wallet.transactions[recovered!.txid].exists;
+			wallet.balance = recovered!.amountSat;
 
 			// The sweep reaching final depth changes nothing.
 			cm.handleNewBlock(height + 1 + 100);
@@ -431,28 +455,68 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 		}
 	});
 
-	it('only our own sweep to the funding key, in a block, ends the count; anything else is read as before', () => {
-		// The figure reads the outputs of the sweep the monitor holds, and
-		// only when the spend in the block is that sweep. Anything else (a
-		// version of the sweep it no longer holds, a spend by another party,
-		// a sweep to any other script, the wallet's included) is read as it
-		// was: pending until the wallet history holds it.
+	it('with no destination configured, a timeout close swept to the funding key stays pending once the sweep confirms', () => {
+		// An ordinary wallet with no address: its sweep pays the fallback and
+		// no recovery can run, so the figure is the only place the sats show.
+		const fx = scene(90);
+		try {
+			const cm = fx.alice.getChannelManager();
+			stall(fx, ChannelState.AWAITING_REESTABLISH, ChannelState.NORMAL);
+			scanPastTimeout(fx.alice);
+			const { commitment, toLocal, sweep, height } = maturedSweep(fx);
+			expect(scriptsOf(sweep)).to.deep.equal([
+				fundingKeyScript(fx.alice).toString('hex')
+			]);
+			const localSats = Number(
+				fx.alice.getChannel(fx.channelId)!.localBalanceMsat / 1000n
+			);
+			cm.handleOutputSpent(
+				commitment.getId(),
+				toLocal.outputIndex,
+				sweep,
+				height + 1
+			);
+			const read = daemonOver(fx.alice).info();
+			expect(read.pendingCloseBalanceSats).to.equal(localSats);
+			expect(read.onchainBalanceSats).to.equal(0);
+		} finally {
+			fx.destroy();
+		}
+	});
+
+	describe('only a live wallet transaction that spends the balance sweep ends the count', () => {
 		const channelId = Buffer.alloc(32, 7);
 		const commitmentTxid = 'aa'.repeat(32);
+		const recoveryTxid = 'cc'.repeat(32);
 		const fundingAddress = bitcoin.payments.p2wpkh({
 			hash: Buffer.alloc(20, 0x33),
 			network: NETWORK
 		}).address!;
 		const fallback = bitcoin.address.toOutputScript(fundingAddress, NETWORK);
-		const sweep = new bitcoin.Transaction();
-		sweep.version = 2;
-		sweep.addInput(Buffer.from(commitmentTxid, 'hex').reverse(), 0);
-		sweep.addOutput(fallback, 9_000);
-		const walletSweep = new bitcoin.Transaction();
-		walletSweep.version = 2;
-		walletSweep.addInput(Buffer.from(commitmentTxid, 'hex').reverse(), 0);
-		walletSweep.addOutput(WALLET_SCRIPT, 9_000);
-		const pending = (balanceOutput: Partial<ITrackedOutput>): number => {
+		const sweepAt = (value: number): bitcoin.Transaction => {
+			const tx = new bitcoin.Transaction();
+			tx.version = 2;
+			tx.addInput(Buffer.from(commitmentTxid, 'hex').reverse(), 0);
+			tx.addOutput(fallback, value);
+			return tx;
+		};
+		// The sweep the monitor published, and the fee bump that rebuilt it.
+		const sweep = sweepAt(9_000);
+		const bumped = sweepAt(8_000);
+		const recoveryOf = (
+			txid: string,
+			exists?: boolean
+		): Record<string, IWalletTx> => ({
+			[recoveryTxid]: {
+				txid: recoveryTxid,
+				vin: [{ txid, vout: 0, sequence: 0xffffffff }],
+				...(exists === undefined ? {} : { exists })
+			}
+		});
+		const pending = (
+			balanceOutput: Partial<ITrackedOutput>,
+			transactions: Record<string, IWalletTx> = {}
+		): number => {
 			const outputs = [
 				{
 					txid: commitmentTxid,
@@ -465,7 +529,7 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 			];
 			const daemon = Object.assign(Object.create(BeignetNode.prototype), {
 				networkName: 'regtest',
-				wallet: { transactions: {} },
+				wallet: { transactions },
 				node: {
 					getFundingAddress: (): string => fundingAddress,
 					listChannels: (): unknown[] => [
@@ -490,29 +554,75 @@ describe('A close already swept to the funding key is counted once (#2247)', fun
 			});
 			return daemon.getPendingCloseBalanceSats();
 		};
-		expect(pending({ resolutionTxid: 'bb'.repeat(32) })).to.equal(10_000);
-		expect(pending({ resolutionTxid: sweep.getId() })).to.equal(0);
-		// At final depth too, while other outputs of the close still resolve.
-		expect(
-			pending({
-				status: OutputStatus.IRREVOCABLY_RESOLVED,
-				resolutionTxid: sweep.getId()
-			})
-		).to.equal(0);
-		// The wallet's own sweep, confirmed before the wallet has synced.
-		expect(
-			pending({
-				sweepTxHex: walletSweep.toHex(),
-				resolutionTxid: walletSweep.getId()
-			})
-		).to.equal(10_000);
-		// In a block only, as the status says: published is not swept, and
-		// neither is a sweep whose status a reorg took back, whatever spend
-		// record is left on the output.
-		for (const resolutionTxid of [undefined, sweep.getId()]) {
+
+		it('our own sweep to the funding key in a block, with no recovery yet, is still pending', () => {
+			// The sats sit at the fallback: in no other figure until the recovery.
+			expect(pending({ resolutionTxid: sweep.getId() })).to.equal(10_000);
 			expect(
-				pending({ status: OutputStatus.SPEND_BROADCAST, resolutionTxid })
+				pending({
+					status: OutputStatus.IRREVOCABLY_RESOLVED,
+					resolutionTxid: sweep.getId()
+				})
 			).to.equal(10_000);
-		}
+		});
+
+		it('the recovery of the sweep ends the count, in a block or not, and a dropped one puts it back', () => {
+			expect(
+				pending({ resolutionTxid: sweep.getId() }, recoveryOf(sweep.getId()))
+			).to.equal(0);
+			expect(
+				pending(
+					{
+						status: OutputStatus.IRREVOCABLY_RESOLVED,
+						resolutionTxid: sweep.getId()
+					},
+					recoveryOf(sweep.getId())
+				)
+			).to.equal(0);
+			expect(
+				pending(
+					{ resolutionTxid: sweep.getId() },
+					recoveryOf(sweep.getId(), false)
+				)
+			).to.equal(10_000);
+		});
+
+		it('a recovery of a sweep still in the mempool ends the count (no double count)', () => {
+			expect(
+				pending(
+					{ status: OutputStatus.SPEND_BROADCAST },
+					recoveryOf(sweep.getId())
+				)
+			).to.equal(0);
+		});
+
+		it('a recovery of an earlier version that confirmed after a fee bump ends the count (no double count)', () => {
+			expect(
+				pending(
+					{ sweepTxHex: bumped.toHex(), resolutionTxid: sweep.getId() },
+					recoveryOf(sweep.getId())
+				)
+			).to.equal(0);
+		});
+
+		it('a wallet transaction that spends anything else does not', () => {
+			expect(
+				pending({ resolutionTxid: sweep.getId() }, recoveryOf('bb'.repeat(32)))
+			).to.equal(10_000);
+			// The spend the monitor saw is the sweep read, not the one it built.
+			expect(
+				pending(
+					{ sweepTxHex: bumped.toHex(), resolutionTxid: sweep.getId() },
+					recoveryOf(bumped.getId())
+				)
+			).to.equal(10_000);
+			// No sweep yet: nothing to spend.
+			expect(
+				pending(
+					{ status: OutputStatus.CONFIRMED, sweepTxHex: undefined },
+					recoveryOf(sweep.getId())
+				)
+			).to.equal(10_000);
+		});
 	});
 });
