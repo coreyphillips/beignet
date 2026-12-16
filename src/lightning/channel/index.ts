@@ -45,6 +45,17 @@ export type { IAssetSpliceConfirmation } from './asset-splice-confirmation';
 export type { ConversionInclusionLookup } from './asset-conversion-lock';
 export type { IAssetSpliceAnchor } from './asset-splice-lock';
 export type { IAssetSpliceExitProofs } from '../storage/asset-splice-exit-proofs';
+export type {
+	IAssetCloseBitcoin,
+	IAssetCloseContext,
+	IAssetCloseDescription,
+	IAssetCloseFinal,
+	IAssetCloseHost,
+	IAssetCloseOutput,
+	IAssetCloseParent,
+	IAssetClosePlan,
+	IAssetCloseReceipt
+} from './asset-close-provider';
 export * from './auxiliary-guard';
 export * from './auxiliary-close';
 export * from './auxiliary-api';

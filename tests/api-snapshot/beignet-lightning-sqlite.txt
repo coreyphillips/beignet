@@ -5,6 +5,13 @@ property ./storage/final-channel-updates#Funds.feeratePerKw?: number
 property ./storage/final-channel-updates#Funds.htlcs: { direction: Side; add: string; }[]
 property ./storage/final-channel-updates#Funds.local: string
 property ./storage/final-channel-updates#Funds.peer: string
+unexported class AssetCloseSteps
+constructor AssetCloseSteps(id: string, parent: IAssetCloseFunding, authority: FinalOpeningAuthority, context: Buffer, root: bip32#BIP32Interface, close: IFinalSimpleCloseState)
+method AssetCloseSteps.agree(agreed: IAssetCloseAgreed): void
+method AssetCloseSteps.answer(finalDigest: Buffer, proposal: Buffer): { reply: Buffer; transaction: Buffer; }
+method AssetCloseSteps.complete(finalDigest: Buffer, reply: Buffer): Buffer
+method AssetCloseSteps.offer(): Buffer
+method AssetCloseSteps.shutdown(req: { script: Buffer; start?: boolean; message?: Buffer; }): Buffer | undefined
 unexported type AssetEraRow = IAssetSpliceBeginRow | AssetSpliceExitEvent | AssetSpliceLockJournalEvent
 unexported type AssetSpliceExitEvent = { kind: 'exit-proofs'; evidence: beignet/lightning#channel.IAssetSpliceExitProofs; } | { kind: 'funding-reserved'; localInputs: string[]; finalDigest: string; stateNumber: string; evidenceHash: string; } | { kind: 'funding-released'; finalDigest: string; stateNumber: string; evidenceHash: string; wire: string; }
 unexported type AssetSpliceInputVerifier = (coin: { txid: Buffer; vout: number; scriptPubKey: Buffer; }) => Promise<'unspent' | 'spent-or-missing' | 'spent' | 'unknown'>
@@ -148,6 +155,27 @@ method GuardianStore.updateRegistrationReceipt(recoveryId: Buffer, issuedAt: Buf
 method GuardianStore.usageBytes(recoveryId?: Buffer): number
 method GuardianStore.write<T>(fn: () => T): T
 unexported type Holder = 'local' | 'remote'
+unexported interface IAssetCloseAgreed
+property IAssetCloseAgreed.attempt: string
+property IAssetCloseAgreed.finalDigest: string
+property IAssetCloseAgreed.priorDigest?: string
+property IAssetCloseAgreed.stateNumber: string
+property IAssetCloseAgreed.transaction: string
+unexported interface IAssetCloseFunding
+property IAssetCloseFunding.funding: IFinalFundingReference
+property IAssetCloseFunding.fundingRoot: string
+property IAssetCloseFunding.hash: Buffer
+property IAssetCloseFunding.htlcs: number
+property IAssetCloseFunding.isInitiator: boolean
+property IAssetCloseFunding.localBalanceMsat: bigint
+property IAssetCloseFunding.minimumDepth: number
+property IAssetCloseFunding.priorDigest?: string
+property IAssetCloseFunding.remoteBalanceMsat: bigint
+property IAssetCloseFunding.script: Buffer
+property IAssetCloseFunding.splicing: boolean
+property IAssetCloseFunding.stateNumber: string
+property IAssetCloseFunding.updating: boolean
+property IAssetCloseFunding.value: number
 unexported interface IAssetOpeningEvidence
 property IAssetOpeningEvidence.finalDigest: string
 property IAssetOpeningEvidence.fundingProofs: string
@@ -473,6 +501,7 @@ property IFinalReestablishNonce.generation: number
 property IFinalReestablishNonce.nonce: string
 unexported interface IFinalSimpleCloseState
 property IFinalSimpleCloseState.answered?: number
+property IFinalSimpleCloseState.asset?: { agreed: IAssetCloseAgreed; }
 property IFinalSimpleCloseState.funding?: { txid: string; index: number; script: string; value: number; }
 property IFinalSimpleCloseState.localProposal?: string
 property IFinalSimpleCloseState.localProposalTxids?: string[]
@@ -675,6 +704,8 @@ method SqliteStorage.appendFinalChannelType(channelId: string, input: IFinalChan
 method SqliteStorage.assertAssetSpliceAuthority(authority: FinalOpeningAuthority): void
 method SqliteStorage.assertAssetSpliceCanStart(channelId: string): void
 method SqliteStorage.assertFinalDaemonIdentity(nodeId: string): void
+method SqliteStorage.assetCloseSigning(id: string): boolean
+method SqliteStorage.assetCloseStep<T>(id: string, root: bip32#BIP32Interface, step: (close: AssetCloseSteps) => T): T
 method SqliteStorage.assetOpeningPayout(id: string, parent: string, raw?: Buffer, outputIndex?: number, receipt?: Buffer, generation?: number): Buffer | null
 method SqliteStorage.assetOpeningPayoutReceipt(id: string, parent: string, outputIndex: number, generation?: number): { transaction: Buffer; receipt: Buffer; } | null
 method SqliteStorage.assetSpliceReconnect(id: string, root: bip32#BIP32Interface, reportLock: boolean): beignet/lightning#message.IChannelReestablishMessage

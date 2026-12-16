@@ -27,7 +27,7 @@ Each row was read at `e768e977`, and those marked "checked" were run on a scratc
 | A final HTLC's timeout | Reported to the node at 100 blocks | `src/lightning/chain/chain-watcher.ts:2624-2634`, `src/lightning/chain/types.ts:520` |
 | An asset splice start | Refused only while the head reads a round in progress, from the `intent` stage | `src/lightning/storage/sqlite-storage.ts:1105-1109`, `asset-update-history.ts:292-304` |
 | This build reading a journal with record kinds it does not know | Its history, claims and next round run as before. It cannot decode a version 2 intent: under the `intent` stage its claim builder throws "Wrong asset update intent or channel", and a remembered one at its next height stops that height (checked) | `asset-htlc-claims.ts:74-83`, `asset-splice-update-transport.ts:261` |
-| A cooperative close of an asset type | None: `shutdown` is routed only for a plain current type | `src/lightning/channel/channel-manager.ts:7244-7258`, `:4745` |
+| A cooperative close of an asset type | None when this was written. Built since in #2226: [Closing an asset channel of the splice profile](EXTENSIONS.md#closing-an-asset-channel-of-the-splice-profile) | `src/lightning/channel/asset-close-transport.ts` |
 
 ## Scope
 
@@ -38,7 +38,7 @@ Each row was read at `e768e977`, and those marked "checked" were run on a scratc
   - holds for an offline receiver: `hold_htlc` rides a blinded path;
   - announcement: BOLT 7 cannot verify a Taproot funding output or say how many units cross it, and #2098 step 17 keeps the profile private.
 - **No bitcoin payment** takes an asset channel of the profile. The node offers no HTLC without units over one. A peer's plain HTLC that ends at the node is failed back `temporary_channel_failure` before the host is asked (Step 4b, decision 42): no peer of this engine sends one, since admission takes an add with 1 to 483 allocations.
-- **Not here:** payments on the overlay (#2098), interop with other implementations, a conversion of the overlay, the just-in-time open of a wallet's first channel (its own design, chicory#156), and a cooperative close of an asset type (owner, 4 December: filed on its own after Step 7).
+- **Not here:** payments on the overlay (#2098), interop with other implementations, a conversion of the overlay, the just-in-time open of a wallet's first channel (its own design, chicory#156), and a cooperative close of an asset type (owner, 4 December: filed on its own after Step 7, as #2226).
 
 ## The wire
 
@@ -495,7 +495,7 @@ Rounds wait while the splice is built (`asset-splice-update-batch.ts:296-304`), 
 
 **A close**
 - **A force close with HTLCs in flight** goes by the exits and claims above. Adds that were never offered are closed and fail upstream.
-- **There is no cooperative close of an asset type today:** `initiateShutdown` needs a plain update status (`channel-manager.ts:4745`), and `shutdown` is routed only for a plain current type. It stays out of #2187 and is filed on its own after Step 7 (owner, 4 December). When one is built, Step 1's diff review MUST-2 binds it:
+- **The cooperative close of an asset type** stayed out of #2187 (owner, 4 December) and was built in #2226 ([Closing an asset channel of the splice profile](EXTENSIONS.md#closing-an-asset-channel-of-the-splice-profile)). Step 1's diff review MUST-2 binds it:
   - a shutdown with HTLCs pending still takes fulfils and fails, and the outbox drains until none is left;
   - no owed settle waits for the state `NORMAL`.
 
@@ -665,7 +665,7 @@ Taken by the owner:
 4. Hints come only from a node with no usable ordinary channel (owner, 4 December). A channel of the profile is never in the node's own hints, since asset invoices carry the host's hints only.
 5. A final channel forwards at the node's default fee (owner, 4 December). Profile legs use the same default, with the asset delta of at least 40, and the quote's hint carries both, since `setChannelPolicy` refuses final ids. Since #2238 the node tells its peer both in a direct `channel_update`, and the peer's engine writes them into the hint over the host's terms; the quote's short channel id and price stay the host's.
 6. Wallet coins pay, as on the overlay (owner, 4 December). Carriers stay at the larger dust limit, and every claim the carrier cannot pay at the node's sweep rate takes a wallet coin as an extra input, counted in sponsor readiness.
-7. A cooperative close of an asset channel of the profile stays out of #2187 and is filed on its own after Step 7 (owner, 4 December).
+7. A cooperative close of an asset channel of the profile stays out of #2187 and is filed on its own after Step 7 (owner, 4 December): #2226.
 
 Decided here:
 8. The sponsor coins are reserved from the wallet's own sends, opens, splices and conversions (`SPONSOR_COINS_RESERVED`), a visible change, since ordinary coins are not frozen as the overlay's fee coins are.
