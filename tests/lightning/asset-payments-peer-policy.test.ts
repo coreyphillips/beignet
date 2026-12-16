@@ -4,6 +4,7 @@
  * opener stands for the primary and the acceptor for the wallet behind it.
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { scratch } from './helpers/channel-type-pairs';
 import { conversionPair } from './helpers/conversion-managers';
 import { adoptBoth, lockRun } from './helpers/conversion-lock';
@@ -227,9 +228,21 @@ describe('Routed asset payments: the peer policy over the private splice profile
 				onBuild: primaryAt(policy)
 			});
 			policy.terms = { ...PRIMARY, feeBaseMsat: 3100 };
-			// BOLT 7 timestamps are whole seconds, and the peer keeps only a newer one.
-			await new Promise((done) => setTimeout(done, 1100));
-			await w.restart(w.sender.side);
+			// BOLT 7 timestamps are whole seconds, and a restarted primary does not
+			// know its last one: it signs the same second again.
+			const last = updatesOf(w, w.sender.side)[0].timestamp;
+			const clock = sinon.stub(Date, 'now').returns(last * 1000);
+			try {
+				await w.restart(w.sender.side);
+			} finally {
+				clock.restore();
+			}
+			expect(
+				updatesOf(w, w.sender.side).map((u) => [u.timestamp, u.feeBaseMsat])
+			).to.deep.equal([
+				[last, 2500],
+				[last, 3100]
+			]);
 			expect(termsOf(hopOf(w, STATED))).to.deep.equal(policy.terms);
 			// What was kept is in memory alone, and a primary of an earlier build
 			// sends no update.

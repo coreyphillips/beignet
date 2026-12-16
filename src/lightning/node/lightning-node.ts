@@ -1558,6 +1558,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private finalPeerPolicies: Map<
 		string,
 		{
+			peer: string;
 			feeBaseMsat: number;
 			feeProportionalMillionths: number;
 			cltvExpiryDelta: number;
@@ -7166,6 +7167,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.channelManager.on('channel:asset-usable', (channelId: Buffer): void =>
 			this.exchangeFinalPolicy(channelId)
 		);
+		// A peer that restarted may sign its next update at no later a timestamp
+		// than its last, so timestamps order the updates of one connection only.
+		this.channelManager.on('peer:disconnected', (peer: string): void => {
+			for (const kept of this.finalPeerPolicies.values())
+				if (kept.peer === peer) kept.timestamp = 0;
+		});
 		this.channelManager.on('channel:ready', (channelId: Buffer) => {
 			this.registerChannelScids(channelId);
 			this.persistChannel(channelId);
@@ -16202,6 +16209,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (msg.timestamp <= (this.finalPeerPolicies.get(hex)?.timestamp ?? 0))
 			return false;
 		this.finalPeerPolicies.set(hex, {
+			peer: pubkey,
 			feeBaseMsat: msg.feeBaseMsat,
 			feeProportionalMillionths: msg.feeProportionalMillionths,
 			cltvExpiryDelta: msg.cltvExpiryDelta,

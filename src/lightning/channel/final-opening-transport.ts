@@ -236,11 +236,18 @@ export class FinalOpeningTransport {
 
 	/**
 	 * Told once a connection, since a funding sample that expires and is
-	 * verified again sets the depth again.
+	 * verified again sets the depth again. A failed read is contained: in the
+	 * import's tail it would read as a failed import and unset the depth.
 	 */
 	tellAssetUsable(id: string): void {
 		const connection = this.connections.get(id);
-		if (!connection || connection.assetTold || !this.assetReady(id)) return;
+		if (!connection || connection.assetTold) return;
+		try {
+			if (!this.assetReady(id)) return;
+		} catch {
+			// Told at the next funding report or reconnect.
+			return;
+		}
 		connection.assetTold = true;
 		this.assetUsable?.(id);
 	}

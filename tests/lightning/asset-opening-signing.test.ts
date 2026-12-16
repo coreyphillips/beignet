@@ -311,10 +311,20 @@ describe('Original device dual-funded opening signatures', function () {
 			expect(sent).not.to.include(MessageType.CHANNEL_READY);
 			expect(!!a.loadFinalDaemonOpening(id)!.readyExchanged).to.equal(false);
 			expect(usable).to.deep.equal([]);
+			// A failed read of its readiness leaves the import's depth set.
+			Object.assign(wire, {
+				assetReady: () => {
+					throw new Error('read failed');
+				}
+			});
 			releaseImport!();
 			await tick();
+			Reflect.deleteProperty(wire, 'assetReady');
+			expect(wire.hasDepth(id)).to.equal(true);
+			expect(usable).to.deep.equal([]);
 			expect(sent).to.include(MessageType.CHANNEL_READY);
 			expect(a.loadFinalDaemonOpening(id)!.readyExchanged).to.equal(true);
+			wire.tellAssetUsable(id);
 			expect(usable).to.deep.equal([id]);
 			wire.invalidateAssetFundingAnchor(id);
 			wire.assetFundingAnchor(id, true, 200);
