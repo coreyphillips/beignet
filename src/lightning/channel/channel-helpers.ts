@@ -48,12 +48,10 @@ export function bigIntMin(a: bigint, b: bigint): bigint {
  * Undefined when the adoption moves no funding.
  *
  * Kept: the funding outpoint and value, the peer's funding key, the balance
- * offsets, the peer's signatures and our commitment number. The feerate and
- * lease height the signatures cover, our own funding key and the remote
- * commitment number are not: the splice's commitment exchange signs at the
- * same number under quiescence, with no fee or height update pending and our
- * key unchanged, so at that number the live values are the earlier
- * funding's, and the remote number is no part of our commitment.
+ * offsets, the peer's signatures with the feerate and lease height they
+ * cover, and our commitment number. Our own funding key and the remote
+ * commitment number are not: every splice session takes our key from the
+ * live basepoints, and the remote number is no part of our commitment.
  */
 export function capturePreviousFunding(
 	before: Readonly<IChannelState>,
@@ -87,6 +85,14 @@ export function capturePreviousFunding(
 		previous.remoteHtlcSignatures = before.remoteHtlcSignatures.map((s) =>
 			Buffer.from(s)
 		);
+		if (before.lastSignedCommitFeeratePerKw !== undefined) {
+			previous.lastSignedCommitFeeratePerKw =
+				before.lastSignedCommitFeeratePerKw;
+		}
+		if (before.lastSignedCommitLeaseBlockheight !== undefined) {
+			previous.lastSignedCommitLeaseBlockheight =
+				before.lastSignedCommitLeaseBlockheight;
+		}
 	}
 	return previous;
 }
@@ -94,12 +100,13 @@ export function capturePreviousFunding(
 /**
  * The channel on the funding that entry `index` of `unconfirmedSpliceTxs`
  * spent (issue #2248): the live state with that funding's outpoint, value
- * and peer funding key, the peer's kept signatures, and balances equal to
- * live plus the offsets of that entry and of every later one (each later
- * zero-conf splice on top moved the live balances again). The commitment
- * numbers, the HTLC set and every other field are live, so the commitment
- * it builds is ours on that funding only while `localCommitmentNumber`
- * still equals the entry's; the kept signatures are what proves it.
+ * and peer funding key, the peer's kept signatures with the feerate and
+ * lease height they cover, and balances equal to live plus the offsets of
+ * that entry and of every later one (each later zero-conf splice on top
+ * moved the live balances again). The commitment numbers, the HTLC set and
+ * every other field are live, so the commitment it builds is ours on that
+ * funding only while `localCommitmentNumber` still equals the entry's; the
+ * kept signatures are what proves it.
  *
  * Null when the entry keeps no signatures, or when an entry from `index` on
  * kept no offsets. A view for building from: it shares the live HTLC map,
@@ -134,6 +141,12 @@ export function previousFundingView(
 		remoteHtlcSignatures: (previous.remoteHtlcSignatures ?? []).map((s) =>
 			Buffer.from(s)
 		),
+		lastSignedCommitFeeratePerKw:
+			previous.lastSignedCommitFeeratePerKw ??
+			state.lastSignedCommitFeeratePerKw,
+		lastSignedCommitLeaseBlockheight:
+			previous.lastSignedCommitLeaseBlockheight ??
+			state.lastSignedCommitLeaseBlockheight,
 		localBalanceMsat: state.localBalanceMsat + localOffsetMsat,
 		remoteBalanceMsat: state.remoteBalanceMsat + remoteOffsetMsat
 	};

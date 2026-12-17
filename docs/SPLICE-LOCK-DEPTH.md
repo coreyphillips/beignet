@@ -230,7 +230,7 @@ The splice's rebroadcast entry (`unconfirmedSpliceTxs`, issue #756) carries a
   on both fundings alike, so the earlier balances are the live ones plus the
   offsets, never the figures at the adoption;
 - the peer's commitment signature and HTLC signatures over our commitment on
-  the earlier funding;
+  the earlier funding, with the feerate and lease height they cover;
 - our commitment number at the adoption.
 
 The splice's own commitment exchange signs at the current number with no

@@ -359,6 +359,8 @@ interface IKept {
 	remoteOffsetMsat: bigint;
 	remoteCommitmentSignature?: Buffer;
 	remoteHtlcSignatures?: Buffer[];
+	lastSignedCommitFeeratePerKw?: number;
+	lastSignedCommitLeaseBlockheight?: number;
 	localCommitmentNumber: bigint;
 }
 
@@ -770,6 +772,56 @@ describe('A zero-conf splice keeps the earlier commitment (issue #2248, part a)'
 		expect(previousFundingView(rowOf(s.acceptor.ch), 0)).to.equal(null);
 	});
 
+	it('a2 (iv) the view rebuilds at the feerate the kept signature covers, not the one the adoption fell back to', () => {
+		const r = recordedSplice({ zeroConf: true });
+		const w = writableState(r.channel);
+		// An opener's fee round in flight at the adoption: the peer revoked
+		// for our update_fee, so the rate is committed, and its covering
+		// commitment_signed has not come, so the signature over our commitment
+		// on the earlier funding covers the old rate. The record's splice-side
+		// signature carries no rate, and the adoption falls back to live.
+		w.lastSignedCommitFeeratePerKw = 253;
+		w.lastSignedCommitLeaseBlockheight = 800_000;
+		w.localConfig = { ...w.localConfig, feeratePerKw: 1000 };
+		w.awaitingLocalFeeCommitment = true;
+		const before = rowOf(r.channel);
+		complete(r.channel);
+		expect(r.channel.getFullState().lastSignedCommitFeeratePerKw).to.not.equal(
+			253
+		);
+		const view = previousFundingView(rowOf(r.channel), 0)!;
+		expect(view.lastSignedCommitFeeratePerKw).to.equal(
+			before.lastSignedCommitFeeratePerKw
+		);
+		expect(view.lastSignedCommitLeaseBlockheight).to.equal(
+			before.lastSignedCommitLeaseBlockheight
+		);
+		expect(entriesOf(rowOf(r.channel))[0].previous).to.include({
+			lastSignedCommitFeeratePerKw: 253,
+			lastSignedCommitLeaseBlockheight: 800_000
+		});
+	});
+
+	it('a2 (v) an update_fee after the adoption with both commitment_signed withheld: both sides still build the pre-splice commitment', () => {
+		// The diff review's probe D3. The opener's fee is staged on the
+		// acceptor and neither side took a commitment at the new rate, so
+		// both stay at L_a and the kept rate is the one their signatures cover.
+		let hold = false;
+		const cs = (t: number): boolean =>
+			hold &&
+			(t === MessageType.COMMITMENT_SIGNED || t === MessageType.START_BATCH);
+		const s = setup(2248_45, { o2a: cs, a2o: cs });
+		hold = true;
+		const rate = s.p.oCh.getFullState().localConfig.feeratePerKw * 2;
+		const fee = s.p.om.updateChannelFee(s.p.id, rate);
+		expect(fee.ok, fee.ok ? '' : fee.error).to.equal(true);
+		expect(s.p.aCh.getFullState().pendingFeeratePerKw).to.equal(rate);
+		expect(nums(s.opener.ch).L).to.equal(4n);
+		expect(nums(s.acceptor.ch).L).to.equal(4n);
+		expectEarlierCommitment('opener', s.opener, s.opener.f0Plan);
+		expectEarlierCommitment('acceptor', s.acceptor, s.acceptor.f0Plan);
+	});
+
 	it('a3 nothing is kept on an ordinary channel, for a depth-locked splice, or for a record confirmed at adoption', () => {
 		const ordinary = recordedSplice({ zeroConf: false });
 		complete(ordinary.channel);
@@ -957,6 +1009,67 @@ describe('A zero-conf splice keeps the earlier commitment (issue #2248, part a)'
 		expect(entriesOf(upgraded)[0]).to.not.have.property('previous');
 	});
 
+	it('a5 a malformed kept record is dropped on read: the entry and the channel row still load', () => {
+		const s = setup(2248_65, PASS);
+		const written = JSON.stringify(
+			serializeChannelState(s.p.oCh.getFullState())
+		);
+		const malformed: Array<[string, (p: Record<string, unknown>) => void]> = [
+			[
+				'no commitment number',
+				(p): void => {
+					delete p.localCommitmentNumber;
+				}
+			],
+			[
+				'a txid of the wrong length',
+				(p): void => {
+					p.fundingTxid = 'abcd';
+				}
+			],
+			[
+				'a signature that is not hex',
+				(p): void => {
+					p.remoteCommitmentSignature = 'zz'.repeat(64);
+				}
+			],
+			[
+				'an HTLC signature list that is not a list',
+				(p): void => {
+					p.remoteHtlcSignatures = 'ab';
+				}
+			],
+			[
+				'an output index as a string',
+				(p): void => {
+					p.fundingOutputIndex = '1';
+				}
+			],
+			[
+				'a signed feerate as a string',
+				(p): void => {
+					p.lastSignedCommitFeeratePerKw = '253';
+				}
+			]
+		];
+		for (const [label, spoil] of malformed) {
+			const row = JSON.parse(written);
+			spoil(row.unconfirmedSpliceTxs[0].previous);
+			let read: IChannelState | undefined;
+			expect(() => {
+				read = deserializeChannelState(row);
+			}, label).to.not.throw();
+			const entries = entriesOf(read!);
+			expect(entries, label).to.have.length(1);
+			expect(entries[0].txid.equals(s.spliceTxid), label).to.equal(true);
+			expect(entries[0], label).to.not.have.property('previous');
+		}
+		// The shape this build writes still reads whole.
+		const whole = entriesOf(deserializeChannelState(JSON.parse(written)))[0];
+		expect(whole.previous?.remoteCommitmentSignature).to.not.equal(undefined);
+		expect(whole.previous?.lastSignedCommitFeeratePerKw).to.be.a('number');
+	});
+
 	it('a6 the commitment_signed that moves L past L_a deletes the kept signatures in the write the revoke waits on, and keeps the rest', () => {
 		const s = setup(2248_70, PASS);
 		const keptBefore = {
@@ -1024,5 +1137,50 @@ describe('A zero-conf splice keeps the earlier commitment (issue #2248, part a)'
 				row.includes(before.remoteCommitmentSignature!.toString('hex'))
 			).to.equal(false);
 		}
+	});
+
+	it("a6 with two stacked entries, the round past L_a deletes both entries' signatures before the revoke and keeps their numbers", () => {
+		// The diff review's probe D5.
+		const s = setup(2248_75, PASS);
+		spliceIn(s.p, 50_000n);
+		const written: Array<{ who: string; L: bigint; signed: number }> = [];
+		for (const [who, m] of [
+			['opener', s.p.om],
+			['acceptor', s.p.am]
+		] as Array<[string, ChannelManager]>) {
+			onPersist(m, (request) => {
+				const state = request.channel.getFullState();
+				written.push({
+					who,
+					L: state.localCommitmentNumber,
+					signed: entriesOf(state).filter(
+						(e) => e.previous?.remoteCommitmentSignature !== undefined
+					).length
+				});
+			});
+		}
+		const b = [...s.p.aCh.getFullState().htlcs.values()].find((h) =>
+			h.paymentHash.equals(sha(s.preB))
+		)!;
+		expect(s.p.am.fulfillHtlc(s.p.id, b.id, s.preB).ok).to.equal(true);
+		for (const ch of [s.p.oCh, s.p.aCh]) {
+			expect(nums(ch).L).to.equal(5n);
+			const entries = entriesOf(ch.getFullState());
+			expect(entries).to.have.length(2);
+			for (const e of entries) {
+				expect(e.previous).to.not.have.property('remoteCommitmentSignature');
+				expect(e.previous).to.not.have.property('remoteHtlcSignatures');
+				expect(e.previous!.localCommitmentNumber).to.equal(4n);
+			}
+			expect(previousFundingView(rowOf(ch), 0)).to.equal(null);
+			expect(previousFundingView(rowOf(ch), 1)).to.equal(null);
+		}
+		for (const who of ['opener', 'acceptor']) {
+			expect(
+				written.some((w) => w.who === who && w.L === 5n),
+				`${who} wrote at L 5`
+			).to.equal(true);
+		}
+		expect(written.filter((w) => w.L > 4n && w.signed > 0)).to.deep.equal([]);
 	});
 });

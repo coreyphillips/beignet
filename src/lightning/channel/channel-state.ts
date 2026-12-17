@@ -329,6 +329,15 @@ export interface ISplicePreviousFunding {
 	 */
 	remoteCommitmentSignature?: Buffer;
 	remoteHtlcSignatures?: Buffer[];
+	/**
+	 * The feerate and lease height those signatures cover, as recorded where
+	 * the commitment_signed carrying them was verified. The adopted values
+	 * come from the splice-side record and fall back to the live fee state
+	 * when it carries none, so they are kept here rather than assumed equal.
+	 * Absent on a row that never recorded them; the view then reads live.
+	 */
+	lastSignedCommitFeeratePerKw?: number;
+	lastSignedCommitLeaseBlockheight?: number;
 	/** Our commitment number at the adoption. Kept after the signatures go. */
 	localCommitmentNumber: bigint;
 }

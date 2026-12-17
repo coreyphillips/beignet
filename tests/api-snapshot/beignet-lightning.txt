@@ -3316,6 +3316,8 @@ interface channel.ISplicePreviousFunding
 property channel.ISplicePreviousFunding.fundingOutputIndex: number
 property channel.ISplicePreviousFunding.fundingSatoshis: bigint
 property channel.ISplicePreviousFunding.fundingTxid: Buffer
+property channel.ISplicePreviousFunding.lastSignedCommitFeeratePerKw?: number
+property channel.ISplicePreviousFunding.lastSignedCommitLeaseBlockheight?: number
 property channel.ISplicePreviousFunding.localCommitmentNumber: bigint
 property channel.ISplicePreviousFunding.localOffsetMsat: bigint
 property channel.ISplicePreviousFunding.remoteCommitmentSignature?: Buffer
@@ -9771,6 +9773,8 @@ interface storage.ISerializedSplicePreviousFunding
 property storage.ISerializedSplicePreviousFunding.fundingOutputIndex: number
 property storage.ISerializedSplicePreviousFunding.fundingSatoshis: string
 property storage.ISerializedSplicePreviousFunding.fundingTxid: string
+property storage.ISerializedSplicePreviousFunding.lastSignedCommitFeeratePerKw?: number
+property storage.ISerializedSplicePreviousFunding.lastSignedCommitLeaseBlockheight?: number
 property storage.ISerializedSplicePreviousFunding.localCommitmentNumber: string
 property storage.ISerializedSplicePreviousFunding.localOffsetMsat: string
 property storage.ISerializedSplicePreviousFunding.remoteCommitmentSignature?: string

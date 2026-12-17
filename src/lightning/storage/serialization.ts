@@ -790,6 +790,8 @@ export interface ISerializedSplicePreviousFunding {
 	remoteOffsetMsat: string;
 	remoteCommitmentSignature?: string;
 	remoteHtlcSignatures?: string[];
+	lastSignedCommitFeeratePerKw?: number;
+	lastSignedCommitLeaseBlockheight?: number;
 	localCommitmentNumber: string;
 }
 
@@ -811,6 +813,12 @@ function serializeSplicePreviousFunding(
 						s.toString('hex')
 					)
 			  }
+			: {}),
+		...(p.lastSignedCommitFeeratePerKw !== undefined
+			? { lastSignedCommitFeeratePerKw: p.lastSignedCommitFeeratePerKw }
+			: {}),
+		...(p.lastSignedCommitLeaseBlockheight !== undefined
+			? { lastSignedCommitLeaseBlockheight: p.lastSignedCommitLeaseBlockheight }
 			: {}),
 		localCommitmentNumber: bigintToStr(p.localCommitmentNumber)
 	};
@@ -837,7 +845,62 @@ function deserializeSplicePreviousFunding(
 					)
 			  }
 			: {}),
+		...(s.lastSignedCommitFeeratePerKw !== undefined
+			? { lastSignedCommitFeeratePerKw: s.lastSignedCommitFeeratePerKw }
+			: {}),
+		...(s.lastSignedCommitLeaseBlockheight !== undefined
+			? { lastSignedCommitLeaseBlockheight: s.lastSignedCommitLeaseBlockheight }
+			: {}),
 		localCommitmentNumber: strToBigint(s.localCommitmentNumber)
+	};
+}
+
+/**
+ * The kept record of an entry as read (issue #2248), or nothing when it is
+ * not the shape this build writes. The record is optional and only feeds a
+ * later exit that verifies the kept signatures before using them, so a
+ * malformed one is dropped, never trusted, and never stops the channel's
+ * row from loading: a throw here would skip the whole channel at startup.
+ */
+function readSplicePreviousFunding(s: unknown): {
+	previous?: ISplicePreviousFunding;
+} {
+	if (!s || typeof s !== 'object' || Array.isArray(s)) return {};
+	const r = s as Record<string, unknown>;
+	const hex = (v: unknown, bytes: number): boolean =>
+		typeof v === 'string' && v.length === bytes * 2 && /^[0-9a-f]*$/i.test(v);
+	const whole = (v: unknown): boolean =>
+		typeof v === 'string' && /^[0-9]+$/.test(v);
+	const signed = (v: unknown): boolean =>
+		typeof v === 'string' && /^-?[0-9]+$/.test(v);
+	const optionalNumber = (v: unknown): boolean =>
+		v === undefined || Number.isSafeInteger(v);
+	const signatures =
+		r.remoteCommitmentSignature === undefined
+			? r.remoteHtlcSignatures === undefined
+			: hex(r.remoteCommitmentSignature, 64) &&
+			  (r.remoteHtlcSignatures === undefined ||
+					(Array.isArray(r.remoteHtlcSignatures) &&
+						r.remoteHtlcSignatures.every((h) => hex(h, 64))));
+	if (
+		!hex(r.fundingTxid, 32) ||
+		!Number.isSafeInteger(r.fundingOutputIndex) ||
+		(r.fundingOutputIndex as number) < 0 ||
+		!whole(r.fundingSatoshis) ||
+		!hex(r.remoteFundingPubkey, 33) ||
+		!signed(r.localOffsetMsat) ||
+		!signed(r.remoteOffsetMsat) ||
+		!whole(r.localCommitmentNumber) ||
+		!signatures ||
+		!optionalNumber(r.lastSignedCommitFeeratePerKw) ||
+		!optionalNumber(r.lastSignedCommitLeaseBlockheight)
+	) {
+		return {};
+	}
+	return {
+		previous: deserializeSplicePreviousFunding(
+			r as unknown as ISerializedSplicePreviousFunding
+		)
 	};
 }
 
@@ -1920,9 +1983,7 @@ export function deserializeChannelState(
 			? s.unconfirmedSpliceTxs.map((e) => ({
 					txid: Buffer.from(e.txid, 'hex'),
 					txHex: e.txHex,
-					...(e.previous
-						? { previous: deserializeSplicePreviousFunding(e.previous) }
-						: {})
+					...(e.previous ? readSplicePreviousFunding(e.previous) : {})
 			  }))
 			: [],
 		revertedSplices: s.revertedSplices?.length
