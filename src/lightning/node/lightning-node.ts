@@ -184,6 +184,12 @@ import {
 import type { ISpliceWalletInput } from '../channel/channel';
 import { Channel } from '../channel/channel';
 import {
+	adoptedSplicePredecessor,
+	adoptedSpliceWatchedInputs,
+	conflictedLocalBalanceMsat,
+	heldSpliceEntry
+} from '../channel/channel-helpers';
+import {
 	DEFAULT_AUXILIARY_MAX_HTLCS,
 	auxiliaryMaxHtlcs
 } from '../channel/auxiliary';
@@ -605,6 +611,7 @@ import {
 	classifyRemoteFundingInput,
 	computeScriptHash
 } from '../chain/chain-watcher';
+import type { SpliceConflictRead } from '../chain/chain-watcher';
 import { signP2wpkhInput } from '../chain/sweep';
 import { isDuplicateBroadcastRejection } from '../chain/broadcast-rejection';
 import type { ISweepUneconomicChainAction } from '../chain/types';
@@ -1505,6 +1512,19 @@ const SPONSOR_UNCOUNTED = 'Sponsor coins could not be counted: ';
  * Top-level Lightning node orchestrator. Its events and their listener
  * signatures are LightningNodeEvents (./events.ts).
  */
+/**
+ * The exit sentence of a channel held on an adopted zero-conf splice that
+ * can never confirm, while no exit is safe for this node (issue #2248).
+ */
+function fundingConflictExitSentence(previousFundingTxid?: string): string {
+	return (
+		`No commitment on the earlier funding ${
+			previousFundingTxid ?? '(not recorded)'
+		} is safe for this node to publish; its funds come back through the peer's close of that funding, the chain taking the splice, or the peer's cooperation. ` +
+		'HTLCs on this channel are lost unless the peer closes the earlier funding or cooperates.'
+	);
+}
+
 export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private nodePrivkey: Buffer;
 	/**
@@ -4086,6 +4106,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the chain watcher.
 	 */
 	private start(): void {
+		// Before anyone is dialled: a channel with an adopted zero-conf splice
+		// reestablishes only once the chain has been read for it (issue
+		// #2248).
+		this.holdAdoptedFirstReads();
 		// Auto-reconnect peers after crash recovery (Fix 2.1); deferred
 		// to the receipt callback while the repair quarantine holds.
 		if (this.storage && !this.startupRepairPending) {
@@ -4213,8 +4237,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					});
 				})
 				// Watches armed, or never to be by this start: the restore's
-				// commitment CPFP re-arm waits no longer.
-				.then(() => this.settleRestoredFundingsRead());
+				// commitment CPFP re-arm waits no longer, and neither does a
+				// reestablish held for a first read that never started (issue
+				// #2248).
+				.then(() => {
+					this.releaseAdoptedFirstReadHolds();
+					this.settleRestoredFundingsRead();
+				});
 		}
 	}
 
@@ -7429,9 +7458,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						.reverse()
 						.toString('hex');
 					this.chainWatcher.rearmAnnouncementTracking(channelId, displayTxid);
-					// The splice is the live funding now: its input watches (issue
-					// #760) have nothing left to protect.
+					// The splice is the live funding now: the in-flight watches of a
+					// splice locked at depth (issue #760) have nothing left to
+					// protect, since the chain already took it.
 					this.chainWatcher.unwatchSpliceInputs(channelId, displayTxid);
+					// One adopted at zero confirmations has (issue #2248): until the
+					// chain takes it, a confirmed competing spend of any input but
+					// the shared one leaves it unminable, and the channel's funding
+					// with it. Watched from the adoption, and read at once.
+					this.armAdoptedSpliceInputWatches(channelId, channel.getFullState());
+					void this.readAdoptedSpliceInputsFirst(channelId, false);
 				}
 				// Re-emit outward so the embedder can refresh a static channel backup
 				// NOW, while fundingTxid holds the NEW (post-splice) outpoint. A backup
@@ -7472,8 +7508,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				// A legacy splice's own watches only: a final channel's input
 				// watches are a released conversion's, which its revert or
 				// confirmation drops (#2151 Step 6b, v1.2 item 3).
-				if (this.channelManager.getChannel(channelId))
+				const aborted = this.channelManager.getChannel(channelId);
+				if (aborted) {
 					this.chainWatcher?.unwatchSpliceInputs(channelId);
+					// The adopted splices before it are still owed their watches
+					// (issue #2248).
+					this.armAdoptedSpliceInputWatches(channelId, aborted.getFullState());
+				}
 				this.fulfillSettledReceivedHtlcsAfterSplice(channelId);
 			}
 		);
@@ -10649,11 +10690,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const id = state.channelId ?? state.temporaryChannelId;
 			const channelId = id ? Buffer.from(id) : undefined;
 			const inflight = state.spliceInFlight;
+			// A held splice (issue #2248) is no longer re-sent on every block.
+			const held = channel.heldSpliceTxids().includes(txid);
 			if (inflight?.spliceTxid?.equals(internal)) {
 				return {
 					txid,
 					channelId,
-					retained: inflight.fullySigned === true && !!inflight.spliceTxHex
+					retained:
+						inflight.fullySigned === true && !!inflight.spliceTxHex && !held
 				};
 			}
 			if (
@@ -10661,7 +10705,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					(e) => e.txid.equals(internal) && !!e.txHex
 				)
 			) {
-				return { txid, channelId, retained: true };
+				return { txid, channelId, retained: !held };
 			}
 			if (state.fundingTxid?.equals(internal)) {
 				return {
@@ -10727,12 +10771,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		for (const channel of this.channelManager.listChannels()) {
 			const state = channel.getFullState();
 			const inflight = state.spliceInFlight;
+			// A held splice and every one after it can never be mined (issue
+			// #2248): neither sent nor its pledges renewed. Its authorization is
+			// kept, for the one offer a read finding neither the conflict nor
+			// the splice makes.
+			const held = new Set(channel.heldSpliceTxids());
+			const isHeld = (txid: Buffer): boolean =>
+				held.has(Buffer.from(txid).reverse().toString('hex'));
 			const owed: string[] = [];
 			if (inflight?.fullySigned && inflight.spliceTxHex) {
-				owed.push(inflight.spliceTxHex);
+				if (isHeld(inflight.spliceTxid)) stillOwed.add(inflight.spliceTxHex);
+				else owed.push(inflight.spliceTxHex);
 			}
 			for (const entry of state.unconfirmedSpliceTxs ?? []) {
-				if (entry.txHex && !owed.includes(entry.txHex)) owed.push(entry.txHex);
+				if (!entry.txHex) continue;
+				if (isHeld(entry.txid)) {
+					stillOwed.add(entry.txHex);
+					continue;
+				}
+				if (!owed.includes(entry.txHex)) owed.push(entry.txHex);
 			}
 			for (const hex of owed) stillOwed.add(hex);
 			if (owed.length === 0) continue;
@@ -12531,6 +12588,37 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// block, so this is a warning rather than a terminal outcome.
 		this.chainWatcher.on('broadcast:failure', (err: Error, txid?: string) => {
 			const about = this._describeBroadcastTxid(txid);
+			// A held splice reaches the watcher only as the one offer a read
+			// finding neither the conflict nor the splice makes (issue #2248),
+			// and that offer is never retried: given up again at once. Its
+			// refusal is logged every time and raised once per hold and
+			// conflict: the hold must not bring back an error repeating on
+			// every block, which is how #2248 was first reported.
+			const heldBy = about.channelId
+				? this.channelManager.getChannel(about.channelId)
+				: undefined;
+			if (
+				txid !== undefined &&
+				about.channelId &&
+				heldBy?.heldSpliceTxids().includes(txid)
+			) {
+				this.channelManager.voidHeldSpliceBroadcasts(about.channelId);
+				this.emitStructuredLog('splice', 'adopted_conflict_offer_refused', {
+					channelId: about.channelId.toString('hex'),
+					spliceTxid: txid,
+					error: err.message
+				});
+				const held = heldBy.fundingConflict();
+				const key = held
+					? `${about.channelId.toString('hex')}:${txid}:${held.conflict.txid}:${
+							held.conflict.at
+					  }`
+					: undefined;
+				if (key !== undefined) {
+					if (this._heldOfferRefusalsRaised.has(key)) return;
+					this._heldOfferRefusalsRaised.add(key);
+				}
+			}
 			this.emit('node:error', {
 				code: 'BROADCAST_FAILED',
 				...about,
@@ -12679,6 +12767,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			'funding:presplice-retired',
 			(channelId: Buffer, txid: string, outputIndex: number) => {
 				this.retirePreSpliceSpendWatch(channelId, txid, outputIndex);
+			}
+		);
+		// An adopted splice's input whose parent the server does not give,
+		// after its first report (issue #2248): logged, not raised again.
+		this.chainWatcher.on(
+			'splice:input-parent-missing',
+			(
+				channelId: Buffer,
+				spliceTxid: string,
+				inputIndex: number,
+				parentTxid: string,
+				error: string
+			) => {
+				this.emitStructuredLog('splice', 'adopted_input_parent_missing', {
+					channelId: channelId.toString('hex'),
+					spliceTxid,
+					inputIndex,
+					parentTxid,
+					error
+				});
 			}
 		);
 		// An input of a depth-locked splice was spent elsewhere, six deep, while
@@ -13113,7 +13221,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		retired = channel.clearFundingMissingClock() || retired;
 		// A splice this node adopted before the chain took it (zero-conf,
 		// issue #756) is on the chain now: its broadcast obligation is met.
+		// A held one among them is lifted by it (issue #2248), and the input
+		// watches of each are moot.
+		const owedBefore = state.unconfirmedSpliceTxs ?? [];
+		const deadBefore = channel.heldSpliceTxids();
 		retired = channel.clearConfirmedSpliceBroadcasts(confirmedTxid) || retired;
+		const owedAfter = channel.getFullState().unconfirmedSpliceTxs ?? [];
+		for (const entry of owedBefore) {
+			if (owedAfter.some((e) => e.txid.equals(entry.txid))) continue;
+			const spliceTxid = Buffer.from(entry.txid).reverse().toString('hex');
+			this.chainWatcher?.unwatchSpliceInputs(channelId, spliceTxid);
+			if (entry.conflict) {
+				this.reportAdoptedSpliceConflictCleared(
+					channelId,
+					spliceTxid,
+					entry.conflict.txid,
+					'funding-confirmed'
+				);
+			}
+		}
+		this.rearmLiftedSpliceClose(channelId, deadBefore);
 		if (state.fundingTxid) {
 			retired = channel.clearRetainedFundingPayload() || retired;
 			this.deletePendingFundingTx(state.fundingTxid.toString('hex'));
@@ -13335,6 +13462,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// passes the one its whole sequence began in.
 		generation: number = this.chainStartupGeneration
 	): Promise<void> {
+		try {
+			await this.restoreChainWatchesInner(generation);
+		} finally {
+			// A reestablish held for a first read the restore never started
+			// (issue #2248) goes as it always has.
+			this.releaseAdoptedFirstReadHolds();
+		}
+	}
+
+	private async restoreChainWatchesInner(generation: number): Promise<void> {
 		if (!this.chainWatcher || !this.isCurrentChainStartup(generation)) return;
 
 		const networkMap: Record<string, bitcoin.Network> = {
@@ -13516,6 +13653,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						timestamp: Date.now()
 					});
 				}
+			}
+
+			// Adopted zero-conf splices the chain has not taken (issue #2248),
+			// for every row that reaches its funding watch, a force closed one
+			// included: their inputs watched, and read once before the
+			// channel's reestablish, which waits on that read.
+			if (state.unconfirmedSpliceTxs?.length) {
+				const id = state.channelId || state.temporaryChannelId;
+				this.armAdoptedSpliceInputWatches(id, state);
+				this._adoptedFirstReadPending.delete(id.toString('hex'));
+				void this.readAdoptedSpliceInputsFirst(id, true);
 			}
 
 			const inflight = state.spliceInFlight;
@@ -13805,6 +13953,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				await this.armPreSpliceSpendWatches(channelId, state);
 				// The inputs this node does not vouch for (issue #760).
 				this.armSpliceInputWatches(channelId, state);
+				// And those of the adopted zero-conf splices before it (issue
+				// #2248), from the entries as they stand now.
+				this.armAdoptedFromCurrentState(channelId);
 				return;
 			}
 
@@ -13843,6 +13994,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				undefined,
 				candidates
 			);
+			// A zero-conf splice adopted in the batch that asked for this watch
+			// lands here (issue #2248): its entry is the funding's now.
+			this.armAdoptedFromCurrentState(channelId);
 			return;
 		}
 	}
@@ -19061,7 +19215,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				Buffer.from(t).reverse().toString('hex')
 			);
 		}
-		info.htlcUsable = channel.acceptsNewHtlcs();
+		// A channel held on an adopted splice that can never confirm (issue
+		// #2248) carries no new HTLC: its funding is not one the chain can
+		// take. The refusals themselves are the channel's (a later part).
+		const held = heldSpliceEntry(state);
+		info.htlcUsable = channel.acceptsNewHtlcs() && !held;
 		// The initial splice handshake is still NORMAL, but its quiescence
 		// gate already refuses outbound adds.
 		info.spendableOutboundMsat =
@@ -19110,6 +19268,33 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				conflictTxid: r.conflictTxid,
 				revertedAt: r.revertedAt
 			}));
+		}
+		// Why the channel is held (issue #2248).
+		if (held) {
+			const display = (b: Buffer): string =>
+				Buffer.from(b).reverse().toString('hex');
+			const predecessor = adoptedSplicePredecessor(state, held.index);
+			const closeSpends = state.closeSpendsFundingTxid
+				? display(state.closeSpendsFundingTxid)
+				: undefined;
+			info.fundingConflict = {
+				spliceTxid: display(held.txid),
+				conflictTxid: held.conflict.txid,
+				inputIndex: held.conflict.inputIndex,
+				height: held.conflict.height,
+				...(predecessor
+					? {
+							previousFundingTxid: display(predecessor.txid),
+							previousFundingOutputIndex: predecessor.outputIndex
+					  }
+					: {}),
+				...(state.state === ChannelState.FORCE_CLOSED &&
+				closeSpends !== undefined &&
+				channel.heldSpliceTxids().includes(closeSpends)
+					? { closeOnSplice: true as const }
+					: {}),
+				exit: 'none'
+			};
 		}
 		if (state.shortChannelId)
 			info.shortChannelId = state.shortChannelId.toString('hex');
@@ -43612,6 +43797,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			);
 			return;
 		}
+		// An adopted zero-conf splice's input (issue #2248): the record is the
+		// entry's, not an in-flight one's.
+		if (
+			this.onAdoptedSpliceInputConflict(
+				channel,
+				channelId,
+				spliceTxid,
+				conflictTxid,
+				inputIndex,
+				height,
+				current
+			)
+		) {
+			return;
+		}
 		const inflight = channel.getFullState().spliceInFlight;
 		if (
 			!inflight ||
@@ -43671,6 +43871,457 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				error: err instanceof Error ? err.message : String(err)
 			});
 		}
+	}
+
+	// ───── Adopted zero-conf splice that can never confirm (issue #2248) ─────
+
+	/**
+	 * Watch every input of each adopted zero-conf splice the chain has not
+	 * taken (issue #2248), but the shared one: this node's own wallet inputs
+	 * too, since the only legitimate spender of a coin pledged to a splice
+	 * the channel already stands on is that splice. Which input is shared is
+	 * adoptedSpliceWatchedInputs' rule. Idempotent per input; the watch is
+	 * marked adopted, so it also reports a competing spend below the
+	 * verdict's depth. The prevout script is read off the parent
+	 * transaction, since the entry does not keep it.
+	 */
+	private armAdoptedSpliceInputWatches(
+		channelId: Buffer,
+		state: Readonly<IChannelState>
+	): void {
+		if (!this.chainWatcher) return;
+		const entries = state.unconfirmedSpliceTxs ?? [];
+		for (let index = 0; index < entries.length; index++) {
+			const { spliceTxid, inputs } = adoptedSpliceWatchedInputs(state, index);
+			for (const input of inputs) {
+				this.chainWatcher.watchSpliceInput(channelId, spliceTxid, {
+					txid: input.txid,
+					vout: input.vout,
+					inputIndex: input.inputIndex,
+					adopted: true
+				});
+			}
+		}
+	}
+
+	/** armAdoptedSpliceInputWatches from the channel as it stands, read at once. */
+	private armAdoptedFromCurrentState(channelId: Buffer): void {
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		if (!state?.unconfirmedSpliceTxs?.length) return;
+		this.armAdoptedSpliceInputWatches(channelId, state);
+		void this.readAdoptedSpliceInputsFirst(channelId, false);
+	}
+
+	/**
+	 * Channels whose reestablish waits on the first read of their adopted
+	 * splices (issue #2248) and whose read has not started yet, by channel id
+	 * hex. Filled before the node dials anyone; the restore starts each read
+	 * and releases the rest.
+	 */
+	private _adoptedFirstReadPending: Set<string> = new Set();
+
+	/**
+	 * Hold the reestablish of every channel with an adopted zero-conf splice
+	 * the chain has not taken (issue #2248), before the node dials its peers:
+	 * the first read after the restart must answer first.
+	 */
+	private holdAdoptedFirstReads(): void {
+		if (!this.chainWatcher) return;
+		for (const channel of this.channelManager.listChannels()) {
+			const state = channel.getFullState();
+			if (!state.unconfirmedSpliceTxs?.length) continue;
+			const id = state.channelId || state.temporaryChannelId;
+			this._adoptedFirstReadPending.add(id.toString('hex'));
+			this.channelManager.holdReestablish(id);
+		}
+	}
+
+	/** Release every hold whose first read never started (issue #2248). */
+	private releaseAdoptedFirstReadHolds(): void {
+		for (const idHex of this._adoptedFirstReadPending) {
+			this.channelManager.releaseReestablish(Buffer.from(idHex, 'hex'));
+		}
+		this._adoptedFirstReadPending.clear();
+	}
+
+	/** Resolves at the watcher's next header, or never once the node is gone. */
+	private nextWatcherHeader(): Promise<void> {
+		return new Promise((resolve) => {
+			const watcher = this.chainWatcher;
+			if (!watcher || this._destroyed) return;
+			watcher.once('block', () => resolve());
+		});
+	}
+
+	/**
+	 * The first read of a channel's adopted splices (issue #2248), at the
+	 * adoption and at startup rather than at the next block: the hold has to
+	 * be in place before the channel's first update. A competing spend it
+	 * finds is reported through the watcher's events, so the verdict path
+	 * records it before this resolves. With `gate` (startup) the channel's
+	 * channel_reestablish waits while the read answers not-ready, until the
+	 * first header, and goes on none or conflict; a throw goes too, and the
+	 * channel manager bounds the wait at REESTABLISH_CHAIN_READ_WAIT_MS from
+	 * the peer's connection. Without it a not-ready read is left to the next
+	 * block's sweep.
+	 */
+	private async readAdoptedSpliceInputsFirst(
+		channelId: Buffer,
+		gate: boolean
+	): Promise<void> {
+		try {
+			let overtaken = 0;
+			for (;;) {
+				const watcher = this.chainWatcher;
+				const channel = this.channelManager.getChannel(channelId);
+				if (!watcher || !channel || this._destroyed) return;
+				const entries = channel.getFullState().unconfirmedSpliceTxs ?? [];
+				const reads = await Promise.all(
+					entries.map((entry) =>
+						watcher.readSpliceInputsNow(
+							channelId,
+							Buffer.from(entry.txid).reverse().toString('hex')
+						)
+					)
+				);
+				const notReady = reads.some((r) =>
+					r.some((input) => input.outcome === 'not-ready')
+				);
+				if (!notReady || !gate) return;
+				// With a tip already known the read was overtaken by a header,
+				// and its stale verdict recorded nothing: read again at once, a
+				// few times, before waiting for the next header.
+				if (watcher.getCurrentBlockHeight() > 0 && ++overtaken <= 3) continue;
+				await this.nextWatcherHeader();
+			}
+		} catch (err) {
+			this.emitStructuredLog('splice', 'adopted_conflict_read_failed', {
+				channelId: channelId.toString('hex'),
+				error: err instanceof Error ? err.message : String(err)
+			});
+		} finally {
+			if (gate) this.channelManager.releaseReestablish(channelId);
+		}
+	}
+
+	/**
+	 * The verdict for an adopted zero-conf splice's input (issue #2248):
+	 * true when the splice is one of the channel's adopted entries, whatever
+	 * was done with it, so the in-flight path below never sees it. Recorded
+	 * only on a current emit (a stale one is not latched and comes again)
+	 * and only for an input the entry's watch names, never the shared one.
+	 */
+	private onAdoptedSpliceInputConflict(
+		channel: Channel,
+		channelId: Buffer,
+		spliceTxid: string,
+		conflictTxid: string,
+		inputIndex: number,
+		height: number,
+		current?: boolean
+	): boolean {
+		const state = channel.getFullState();
+		const index = (state.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		);
+		if (index < 0) return false;
+		if (current === false) return true;
+		const { inputs } = adoptedSpliceWatchedInputs(state, index);
+		if (!inputs.some((i) => i.inputIndex === inputIndex)) return true;
+		this.holdAdoptedSplice(channelId, spliceTxid, {
+			txid: conflictTxid,
+			inputIndex,
+			height
+		});
+		return true;
+	}
+
+	/**
+	 * Record a held splice's competing spend and stop what the hold stops
+	 * (issue #2248). The retries end at once, in memory, whether or not the
+	 * record reaches disk: it is persisted best effort, as the funding
+	 * quarantine is, and an unwritten record is raised again by the first
+	 * read after a restart. Reported once per splice and conflict.
+	 */
+	private holdAdoptedSplice(
+		channelId: Buffer,
+		spliceTxid: string,
+		conflict: { txid: string; inputIndex: number; height: number }
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const before = (channel.getFullState().unconfirmedSpliceTxs ?? []).find(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		)?.conflict;
+		const changed = channel.markAdoptedSpliceConflicted(spliceTxid, conflict);
+		this.channelManager.voidHeldSpliceBroadcasts(channelId);
+		if (!changed) return;
+		this.persistChannel(channelId);
+		if (before?.txid === conflict.txid) return;
+		this.reportAdoptedSpliceConflict(channelId, spliceTxid, conflict);
+	}
+
+	/** The log line, the error and the event a newly held splice earns. */
+	private reportAdoptedSpliceConflict(
+		channelId: Buffer,
+		spliceTxid: string,
+		conflict: { txid: string; inputIndex: number; height: number }
+	): void {
+		const state = this.channelManager.getChannel(channelId)?.getFullState();
+		const index = (state?.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		);
+		const predecessor =
+			state && index >= 0 ? adoptedSplicePredecessor(state, index) : null;
+		const previousFundingTxid = predecessor
+			? Buffer.from(predecessor.txid).reverse().toString('hex')
+			: undefined;
+		this.emitStructuredLog('splice', 'adopted_conflict', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			conflictTxid: conflict.txid,
+			inputIndex: conflict.inputIndex,
+			height: conflict.height,
+			...(previousFundingTxid ? { previousFundingTxid } : {})
+		});
+		this.emit('node:error', {
+			code: 'SPLICE_FUNDING_CONFLICT',
+			channelId,
+			message:
+				`splice ${spliceTxid} was adopted but can never confirm: input ${conflict.inputIndex} was spent by ${conflict.txid} at height ${conflict.height}. ` +
+				'The node no longer rebroadcasts it and the channel signs no new commitments until the chain shows the splice. ' +
+				fundingConflictExitSentence(previousFundingTxid),
+			timestamp: Date.now()
+		});
+		try {
+			this.emit('splice:funding-conflicted', {
+				channelId,
+				spliceTxid,
+				conflictTxid: conflict.txid,
+				inputIndex: conflict.inputIndex,
+				height: conflict.height,
+				...(previousFundingTxid ? { previousFundingTxid } : {})
+			});
+		} catch (err) {
+			this.emitStructuredLog('splice', 'conflict_observer_failed', {
+				channelId: channelId.toString('hex'),
+				error: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	/**
+	 * The held splices whose per-block read is in flight (issue #2248),
+	 * `${channelIdHex}:${spliceTxid}`: one read at a time per splice.
+	 */
+	private _heldSpliceReads: Set<string> = new Set();
+
+	/**
+	 * The holds whose offer refusal has been raised as BROADCAST_FAILED (issue
+	 * #2248), `${channelIdHex}:${spliceTxid}:${conflictTxid}:${recordedAt}`:
+	 * once per hold and conflict, the later refusals logged only.
+	 */
+	private _heldOfferRefusalsRaised: Set<string> = new Set();
+
+	/**
+	 * Read every held splice's competing spend again (issue #2248), once per
+	 * block. Only the chain showing the splice lifts the hold; a confirmed
+	 * spender, at any depth, keeps it and the record follows it; a read that
+	 * finds neither offers the splice once.
+	 */
+	private rereadHeldAdoptedSplices(): void {
+		const watcher = this.chainWatcher;
+		if (!watcher) return;
+		for (const channel of this.channelManager.listChannels()) {
+			const state = channel.getFullState();
+			const entries = state.unconfirmedSpliceTxs ?? [];
+			if (!entries.some((e) => e.conflict)) continue;
+			const channelId = state.channelId || state.temporaryChannelId;
+			entries.forEach((entry, index) => {
+				const conflict = entry.conflict;
+				if (!conflict) return;
+				const spliceTxid = Buffer.from(entry.txid).reverse().toString('hex');
+				const key = `${channelId.toString('hex')}:${spliceTxid}`;
+				if (this._heldSpliceReads.has(key)) return;
+				this._heldSpliceReads.add(key);
+				const predecessor = adoptedSplicePredecessor(state, index);
+				watcher
+					.readSpliceInputConflict(
+						entry.txHex,
+						conflict.txid,
+						predecessor?.inputIndex ?? null,
+						conflict.inputIndex
+					)
+					.then((read) => this.applyHeldSpliceRead(channelId, spliceTxid, read))
+					.catch((err) => {
+						this.emitStructuredLog('splice', 'adopted_conflict_read_failed', {
+							channelId: channelId.toString('hex'),
+							spliceTxid,
+							error: err instanceof Error ? err.message : String(err)
+						});
+					})
+					.finally(() => this._heldSpliceReads.delete(key));
+			});
+		}
+	}
+
+	/** What one read of a held splice does (issue #2248). */
+	private applyHeldSpliceRead(
+		channelId: Buffer,
+		spliceTxid: string,
+		read: SpliceConflictRead
+	): void {
+		if (this._destroyed) return;
+		const channel = this.channelManager.getChannel(channelId);
+		const entry = (channel?.getFullState().unconfirmedSpliceTxs ?? []).find(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		);
+		// Lifted, or confirmed and gone, while the read ran.
+		if (!entry?.conflict) return;
+		switch (read.state) {
+			case 'splice-confirmed':
+			case 'splice-seen':
+				this.liftAdoptedSpliceConflict(channelId, spliceTxid, read.state);
+				return;
+			case 'deep':
+			case 'shallow':
+				this.holdAdoptedSplice(channelId, spliceTxid, {
+					txid: read.conflictTxid,
+					inputIndex: read.inputIndex,
+					height: read.height
+				});
+				return;
+			case 'mempool':
+				return;
+			case 'absent':
+				this.offerHeldSplice(channelId, spliceTxid, entry.txHex);
+				return;
+		}
+	}
+
+	/**
+	 * Lift a held splice (issue #2248): the chain shows it after all. Its
+	 * inputs are watched afresh, so the watches' latch is reset and a
+	 * competing spend confirmed again reports again; the retries resume with
+	 * the next block.
+	 */
+	private liftAdoptedSpliceConflict(
+		channelId: Buffer,
+		spliceTxid: string,
+		reason: string
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const conflictTxid = (
+			channel.getFullState().unconfirmedSpliceTxs ?? []
+		).find((e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid)
+			?.conflict?.txid;
+		const deadBefore = channel.heldSpliceTxids();
+		if (!conflictTxid || !channel.clearAdoptedSpliceConflict(spliceTxid)) {
+			return;
+		}
+		this.persistChannel(channelId);
+		this.reportAdoptedSpliceConflictCleared(
+			channelId,
+			spliceTxid,
+			conflictTxid,
+			reason
+		);
+		this.chainWatcher?.unwatchSpliceInputs(channelId, spliceTxid);
+		this.armAdoptedSpliceInputWatches(channelId, channel.getFullState());
+		this.rearmLiftedSpliceClose(channelId, deadBefore);
+	}
+
+	/**
+	 * A close of ours on a dead splice's output goes out again once the hold
+	 * lifts (issue #2248): the hold voided its commitment and anchor child
+	 * and ended their CPFP (voidHeldSpliceBroadcasts), and nothing else
+	 * offers them again before a restart. `deadBefore` is heldSpliceTxids
+	 * before the lift.
+	 */
+	private rearmLiftedSpliceClose(
+		channelId: Buffer,
+		deadBefore: string[]
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		if (
+			!channel ||
+			state?.state !== ChannelState.FORCE_CLOSED ||
+			!state.closeSpendsFundingTxid
+		) {
+			return;
+		}
+		const spends = Buffer.from(state.closeSpendsFundingTxid)
+			.reverse()
+			.toString('hex');
+		if (!deadBefore.includes(spends)) return;
+		if (channel.heldSpliceTxids().includes(spends)) return;
+		this.channelManager.rearmCommitmentCpfp(
+			channelId,
+			this.resolveForceCloseFeeRatePerVbyte(),
+			this.resolveNoDeadlineFeeRatePerVbyte()
+		);
+	}
+
+	/** The log line and event of a lifted hold (issue #2248). */
+	private reportAdoptedSpliceConflictCleared(
+		channelId: Buffer,
+		spliceTxid: string,
+		conflictTxid: string,
+		reason: string
+	): void {
+		this.emitStructuredLog('splice', 'adopted_conflict_cleared', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			conflictTxid,
+			reason
+		});
+		try {
+			this.emit('splice:funding-conflict-cleared', {
+				channelId,
+				spliceTxid,
+				conflictTxid
+			});
+		} catch (err) {
+			this.emitStructuredLog('splice', 'conflict_observer_failed', {
+				channelId: channelId.toString('hex'),
+				error: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	/**
+	 * Offer a held splice to the network once (issue #2248), on a block
+	 * whose read finds neither the competing spend nor the splice: through
+	 * the authorization this process already holds for its bytes, or a fresh
+	 * one for it alone. No pledge is renewed and the watcher queues nothing:
+	 * a refusal is re-given up (the broadcast:failure listener). Accepted, it
+	 * shows as splice-seen on the next read, which lifts the hold.
+	 */
+	private offerHeldSplice(
+		channelId: Buffer,
+		spliceTxid: string,
+		txHex: string
+	): void {
+		const authorized = this.authorizedSpliceBroadcasts.has(txHex);
+		this.emitStructuredLog('splice', 'adopted_conflict_offered', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			authorized
+		});
+		if (authorized && this._chainBackend) {
+			this._chainBackend.broadcastTransaction(txHex).catch((err) => {
+				this.emitStructuredLog('splice', 'adopted_conflict_offer_refused', {
+					channelId: channelId.toString('hex'),
+					spliceTxid,
+					error: (err as Error)?.message ?? String(err)
+				});
+			});
+			return;
+		}
+		this.channelManager.offerHeldSplice(channelId, spliceTxid);
 	}
 
 	/**
@@ -45356,6 +46007,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// or a mempool eviction never orphans a signed funding.
 		this.retryPendingFundingBroadcasts();
 		this.retryPendingSpliceBroadcasts();
+		// A held adopted splice is read again every block (issue #2248): only
+		// the chain showing it lifts the hold.
+		this.rereadHeldAdoptedSplices();
 		// A splice conflict the peer has not yet agreed is re-asked every
 		// block (issue #760): the peer may simply have been behind the chain.
 		this.resendSpliceConflicts();
@@ -49894,6 +50548,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// so it is counted apart from every figure above, and reported only
 		// by a node that has such a channel.
 		let auxiliaryBalanceMsat: bigint | undefined;
+		// Channels held on an adopted splice that can never confirm (issue
+		// #2248), present only when one is.
+		let conflictedBalanceMsat: bigint | undefined;
+		let conflictedIncludesSplice = false;
 
 		for (const channel of this.channelManager.listChannels()) {
 			const state = channel.getFullState();
@@ -49918,18 +50576,29 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					? state.preReestablishState ?? state.state
 					: state.state;
 			if (effState === ChannelState.SPLICING) {
+				// Parked splices (taproot, pre point-of-no-return) live entirely
+				// in the splicing bucket.
+				if (!channel.isHtlcUsable(true)) continue;
+			} else if (effState !== ChannelState.NORMAL) {
+				continue;
+			}
+			// Held on an adopted splice that can never confirm (issue #2248):
+			// out of the three figures, counted on the funding it spent.
+			const conflicted = conflictedLocalBalanceMsat(state);
+			if (conflicted) {
+				conflictedBalanceMsat = (conflictedBalanceMsat ?? 0n) + conflicted.msat;
+				if (conflicted.includesSplice) conflictedIncludesSplice = true;
+				continue;
+			}
+			if (effState === ChannelState.SPLICING) {
 				// Pay-through splices count at the conservative side of their two
 				// fundings — a splice-out's balance is already committed to
 				// leave; a splice-in's arriving sats sit in the splicing bucket
-				// until the lock. Parked splices (taproot, pre point-of-no-return)
-				// live entirely in the bucket.
-				if (!channel.isHtlcUsable(true)) continue;
+				// until the lock.
 				const pending =
 					channel.getPendingSpliceLocalBalanceMsat() ?? state.localBalanceMsat;
 				localBalanceMsat +=
 					pending < state.localBalanceMsat ? pending : state.localBalanceMsat;
-			} else if (effState !== ChannelState.NORMAL) {
-				continue;
 			} else {
 				localBalanceMsat += state.localBalanceMsat;
 			}
@@ -49948,7 +50617,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			localBalanceMsat,
 			remoteBalanceMsat,
 			unsettledBalanceMsat,
-			...(auxiliaryBalanceMsat !== undefined ? { auxiliaryBalanceMsat } : {})
+			...(auxiliaryBalanceMsat !== undefined ? { auxiliaryBalanceMsat } : {}),
+			...(conflictedBalanceMsat !== undefined ? { conflictedBalanceMsat } : {}),
+			...(conflictedIncludesSplice
+				? { conflictedBalanceIncludesSplice: true as const }
+				: {})
 		};
 	}
 

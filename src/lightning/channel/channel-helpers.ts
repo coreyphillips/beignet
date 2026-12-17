@@ -2,12 +2,17 @@
  * Small helpers Channel shares with the modules it delegates to.
  */
 
+import * as bitcoin from 'bitcoinjs-lib';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
 import { perCommitmentPointFromSecret } from '../keys/derivation';
 import type { MessageType } from '../message/types';
 import type { ISendMessageAction } from './channel-actions';
 import { ChannelActionType } from './channel-actions';
-import type { IChannelState, ISplicePreviousFunding } from './channel-state';
+import type {
+	IAdoptedSpliceConflict,
+	IChannelState,
+	ISplicePreviousFunding
+} from './channel-state';
 
 export function getPerCommitmentPoint(
 	seed: Buffer,
@@ -173,4 +178,178 @@ export function retirePassedPreviousSignatures(state: IChannelState): void {
 		delete kept.remoteHtlcSignatures;
 		return { ...e, previous: kept };
 	});
+}
+
+/** Display byte order of an internal-order txid. */
+function displayTxid(txid: Buffer): string {
+	return Buffer.from(txid).reverse().toString('hex');
+}
+
+/**
+ * The entry of `unconfirmedSpliceTxs` whose conflict holds the channel
+ * (issue #2248): the earliest one carrying a recorded competing spend, with
+ * its index. Every entry from that index on is dead, since each later
+ * splice spends the output of the one before it. Null when none is held.
+ */
+export function heldSpliceEntry(state: Readonly<IChannelState>): {
+	index: number;
+	txid: Buffer;
+	txHex: string;
+	conflict: IAdoptedSpliceConflict;
+	previous?: ISplicePreviousFunding;
+} | null {
+	const entries = state.unconfirmedSpliceTxs ?? [];
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (!entry.conflict) continue;
+		return {
+			index,
+			txid: entry.txid,
+			txHex: entry.txHex,
+			conflict: entry.conflict,
+			...(entry.previous ? { previous: entry.previous } : {})
+		};
+	}
+	return null;
+}
+
+/**
+ * The inputs of entry `index` of `unconfirmedSpliceTxs` to watch for a
+ * confirmed competing spend (issue #2248): every input but the shared one,
+ * this node's own wallet inputs included, since the only legitimate spender
+ * of a coin pledged to an adopted splice is the splice itself.
+ *
+ * The shared input spends the whole outpoint of the pre-splice leg whose
+ * `spliceTxid` names the entry, so a wallet coin that spends another output
+ * of the same predecessor stays watched. With no such leg (a row from
+ * before the legs, or one retired), only the inputs spending an output of a
+ * txid the channel funded on are skipped: the retired fundings and the
+ * entries before this one. `shared` is the leg's input, or null without a
+ * leg. Empty when the entry does not parse.
+ */
+export function adoptedSpliceWatchedInputs(
+	state: Readonly<IChannelState>,
+	index: number
+): {
+	spliceTxid: string;
+	shared: number | null;
+	inputs: Array<{ inputIndex: number; txid: string; vout: number }>;
+} {
+	const entries = state.unconfirmedSpliceTxs ?? [];
+	const entry = entries[index];
+	const none = {
+		spliceTxid: entry ? displayTxid(entry.txid) : '',
+		shared: null,
+		inputs: []
+	};
+	if (!entry) return none;
+	let tx: bitcoin.Transaction;
+	try {
+		tx = bitcoin.Transaction.fromHex(entry.txHex);
+	} catch {
+		return none;
+	}
+	const spliceTxid = displayTxid(entry.txid);
+	const leg = (state.preSpliceSpendWatches ?? []).find(
+		(w) => w.spliceTxid === spliceTxid
+	);
+	const funded = new Set<string>([
+		...(state.previousFundingTxids ?? []).map(displayTxid),
+		...entries.slice(0, index).map((e) => displayTxid(e.txid))
+	]);
+	let shared: number | null = null;
+	const inputs: Array<{ inputIndex: number; txid: string; vout: number }> = [];
+	tx.ins.forEach((input, inputIndex) => {
+		const txid = displayTxid(input.hash);
+		if (leg) {
+			if (txid === leg.txid && input.index === leg.outputIndex) {
+				shared = inputIndex;
+				return;
+			}
+		} else if (funded.has(txid)) {
+			return;
+		}
+		inputs.push({ inputIndex, txid, vout: input.index });
+	});
+	return { spliceTxid, shared, inputs };
+}
+
+/**
+ * The funding entry `index` of `unconfirmedSpliceTxs` spent (issue #2248),
+ * internal byte order: the kept record's, else the pre-splice leg's, else
+ * the splice input spending the entry before it or a retired funding. Null
+ * when the row names none of them.
+ */
+export function adoptedSplicePredecessor(
+	state: Readonly<IChannelState>,
+	index: number
+): { txid: Buffer; outputIndex: number; inputIndex?: number } | null {
+	const entries = state.unconfirmedSpliceTxs ?? [];
+	const entry = entries[index];
+	if (!entry) return null;
+	if (entry.previous) {
+		return {
+			txid: Buffer.from(entry.previous.fundingTxid),
+			outputIndex: entry.previous.fundingOutputIndex
+		};
+	}
+	const spliceTxid = displayTxid(entry.txid);
+	const leg = (state.preSpliceSpendWatches ?? []).find(
+		(w) => w.spliceTxid === spliceTxid
+	);
+	if (leg) {
+		return {
+			txid: Buffer.from(leg.txid, 'hex').reverse(),
+			outputIndex: leg.outputIndex
+		};
+	}
+	let tx: bitcoin.Transaction;
+	try {
+		tx = bitcoin.Transaction.fromHex(entry.txHex);
+	} catch {
+		return null;
+	}
+	const candidates =
+		index > 0
+			? [entries[index - 1].txid]
+			: [...(state.previousFundingTxids ?? [])];
+	for (let inputIndex = 0; inputIndex < tx.ins.length; inputIndex++) {
+		const input = tx.ins[inputIndex];
+		if (candidates.some((c) => Buffer.from(input.hash).equals(c))) {
+			return {
+				txid: Buffer.from(input.hash),
+				outputIndex: input.index,
+				inputIndex
+			};
+		}
+	}
+	return null;
+}
+
+/**
+ * Our balance on the funding a held channel's dead splice spent (issue
+ * #2248): the live local balance plus the kept offsets of the held entry
+ * and of every later one, the conservative side, as a splice is counted at
+ * the lower of its two fundings. A splice-in's other coins come back on
+ * chain as their pledges lapse, and its conflicting coin was spent
+ * elsewhere. `includesSplice` when an entry from the held one on kept no
+ * offsets (adopted before they were kept): the live figure then stands, and
+ * still counts what the splice moved.
+ */
+export function conflictedLocalBalanceMsat(
+	state: Readonly<IChannelState>
+): { msat: bigint; includesSplice: boolean } | null {
+	const held = heldSpliceEntry(state);
+	if (!held) return null;
+	let offset = 0n;
+	for (const entry of (state.unconfirmedSpliceTxs ?? []).slice(held.index)) {
+		if (!entry.previous) {
+			return { msat: state.localBalanceMsat, includesSplice: true };
+		}
+		offset += entry.previous.localOffsetMsat;
+	}
+	return {
+		msat: bigIntMax(0n, state.localBalanceMsat + offset),
+		includesSplice: false
+	};
 }

@@ -151,6 +151,7 @@ import type {
 	ICompositeSpliceStageEvent
 } from '../lightning/node/composite-splice-engine';
 import type { ICompositeSpliceRecord } from '../lightning/channel/composite-splice-record';
+import { conflictedLocalBalanceMsat } from '../lightning/channel/channel-helpers';
 import {
 	compositeSpliceStageAtLeast,
 	compositeSpliceStageIsTerminal
@@ -2513,6 +2514,27 @@ function requirePaymentHashHex(value: unknown, field = 'paymentHash'): Buffer {
 }
 
 /**
+ * A closing or errored channel's local balance as the daemon's errored and
+ * pending-close figures count it. A channel held on an adopted splice that
+ * can never confirm (issue #2248) counts on the funding the dead splice
+ * spent, as getBalance's conflictedBalanceMsat does: its live balance still
+ * holds what a splice-in added, whose other coins come back on chain as
+ * their pledges lapse, so the live figure would count them twice.
+ */
+function closingOrErroredLocalMsat(
+	node: LightningNode,
+	ch: { channelId: Buffer; localBalanceMsat: bigint; fundingConflict?: unknown }
+): bigint {
+	if (!ch.fundingConflict) return ch.localBalanceMsat;
+	const state = node
+		.getChannelManager()
+		.getChannel(ch.channelId)
+		?.getFullState();
+	const held = state ? conflictedLocalBalanceMsat(state) : null;
+	return held ? held.msat : ch.localBalanceMsat;
+}
+
+/**
  * A channel no readiness or capacity surface may count: restored from a
  * Recovery Capsule with no channel_reestablish proving its state current
  * (issue #469), failed because its peer claimed at channel_reestablish that
@@ -4847,6 +4869,65 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					conflictTxid: data.conflictTxid,
 					inputIndex: data.inputIndex,
 					height: data.height
+				});
+			}
+		);
+		// An adopted zero-conf splice that can never confirm (issue #2248).
+		this.node.on(
+			'splice:funding-conflicted',
+			(data: {
+				channelId: Buffer;
+				spliceTxid: string;
+				conflictTxid: string;
+				inputIndex: number;
+				height: number;
+				previousFundingTxid?: string;
+			}) => {
+				const channelId = data.channelId.toString('hex');
+				this.log(
+					'warn',
+					'Adopted splice can never confirm: an input was spent elsewhere; the channel is held',
+					{
+						channelId,
+						spliceTxid: data.spliceTxid,
+						conflictTxid: data.conflictTxid,
+						inputIndex: data.inputIndex,
+						height: data.height
+					}
+				);
+				this.emit('splice:funding-conflicted', {
+					channelId,
+					spliceTxid: data.spliceTxid,
+					conflictTxid: data.conflictTxid,
+					inputIndex: data.inputIndex,
+					height: data.height,
+					...(data.previousFundingTxid !== undefined
+						? { previousFundingTxid: data.previousFundingTxid }
+						: {})
+				});
+			}
+		);
+		this.node.on(
+			'splice:funding-conflict-cleared',
+			(data: {
+				channelId: Buffer;
+				spliceTxid: string;
+				conflictTxid: string;
+			}) => {
+				const channelId = data.channelId.toString('hex');
+				this.log(
+					'info',
+					'The chain shows the held splice; the hold is lifted',
+					{
+						channelId,
+						spliceTxid: data.spliceTxid,
+						conflictTxid: data.conflictTxid
+					}
+				);
+				this.emit('splice:funding-conflict-cleared', {
+					channelId,
+					spliceTxid: data.spliceTxid,
+					conflictTxid: data.conflictTxid
 				});
 			}
 		);
@@ -8110,6 +8191,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			...(assetChannelSats !== undefined ? { assetChannelSats } : {}),
 			...(assetChannelClosingSats !== undefined
 				? { assetChannelClosingSats }
+				: {}),
+			// Channels held on an adopted splice that can never confirm (issue
+			// #2248), out of lightning and total.
+			...(lnBalance.conflictedBalanceMsat !== undefined
+				? {
+						conflictedSats: Number(lnBalance.conflictedBalanceMsat / 1000n)
+				  }
+				: {}),
+			...(lnBalance.conflictedBalanceIncludesSplice
+				? { conflictedIncludesSplice: true as const }
 				: {})
 		};
 	}
@@ -8246,7 +8337,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			) {
 				continue;
 			}
-			totalMsat += ch.localBalanceMsat;
+			totalMsat += closingOrErroredLocalMsat(this.node, ch);
 		}
 		return Number(totalMsat / 1000n);
 	}
@@ -8374,7 +8465,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			// not a Lightning balance, errored or not.
 			if (ch.auxiliary) continue;
 			if (ch.state === ChannelState.ERRORED) {
-				totalMsat += ch.localBalanceMsat;
+				totalMsat += closingOrErroredLocalMsat(this.node, ch);
 			}
 		}
 		return Number(totalMsat / 1000n);
@@ -11265,6 +11356,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			conflictTxid: string;
 			revertedAt: number;
 		}>;
+		fundingConflict?: import('../lightning/node/types').IFundingConflictInfo;
 		localReserveMsat?: bigint;
 		localReserveWaived?: boolean;
 		remoteReserveWaived?: boolean;
@@ -11380,6 +11472,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.revertedSplices?.length) {
 			info.revertedSplices = ch.revertedSplices.map((r) => ({ ...r }));
 		}
+		// Held on an adopted splice that can never confirm (issue #2248).
+		if (ch.fundingConflict) info.fundingConflict = { ...ch.fundingConflict };
 		if (ch.isPrivate !== undefined) info.isPrivate = ch.isPrivate;
 		if (ch.feeBaseMsat !== undefined) info.feeBaseMsat = ch.feeBaseMsat;
 		if (ch.feeProportionalMillionths !== undefined)
@@ -17150,6 +17244,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			// balance is real, but it can carry nothing, so it contributes no
 			// sendable sats and reserves nothing worth reporting.
 			if (isHeldRestore(ch)) continue;
+			// Held on an adopted splice that can never confirm (issue #2248):
+			// its balance is on a funding the chain cannot take.
+			if (ch.fundingConflict) continue;
 			if (ch.state !== ChannelState.NORMAL && !ch.htlcUsable) continue;
 			const chReserveMsat = ch.localReserveMsat ?? 0n;
 			reserveMsat += chReserveMsat;

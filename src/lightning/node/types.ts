@@ -1569,6 +1569,13 @@ export interface IChannelInfo {
 		conflictTxid: string;
 		revertedAt: number;
 	}>;
+	/**
+	 * Present while the channel is held because a zero-conf splice it adopted
+	 * at zero confirmations can never confirm: a competing spend of one of
+	 * its inputs is six deep (issue #2248). `htlcUsable` is then false and
+	 * nothing is sendable; `state` is unchanged. See IFundingConflictInfo.
+	 */
+	fundingConflict?: IFundingConflictInfo;
 	/** Reserve we must maintain (set by remote peer), in msat */
 	localReserveMsat?: bigint;
 	localReserveWaived?: boolean;
@@ -1769,6 +1776,33 @@ export interface IOutboundMppPart {
 	sharedSecrets: Buffer[];
 }
 
+/**
+ * Why a channel is held on an adopted zero-conf splice that can never confirm
+ * (issue #2248, IChannelInfo.fundingConflict). Txids in display order.
+ */
+export interface IFundingConflictInfo {
+	/** The held splice: the earliest dead one, its output the channel's funding or an ancestor of it. */
+	spliceTxid: string;
+	/** The confirmed transaction that spent one of its inputs. */
+	conflictTxid: string;
+	/** The splice input it spent. */
+	inputIndex: number;
+	/** The height of the block holding it. */
+	height: number;
+	/** The funding the held splice spent, absent only for a row that names none. */
+	previousFundingTxid?: string;
+	previousFundingOutputIndex?: number;
+	/** The channel is already force closed by a commitment on a dead splice's output, which can never confirm. */
+	closeOnSplice?: true;
+	/**
+	 * The exit this node can take on its own: `'none'` while none is safe to
+	 * publish. A later release closes on the earlier funding when that is
+	 * provably safe, and says what blocks it otherwise (`exitBlockedBy`).
+	 */
+	exit: 'none' | 'earlier-funding-close';
+	exitBlockedBy?: string;
+}
+
 export interface ILightningBalance {
 	localBalanceMsat: bigint;
 	remoteBalanceMsat: bigint;
@@ -1784,6 +1818,21 @@ export interface ILightningBalance {
 	 * HTLCs or at a close of the channel.
 	 */
 	auxiliaryBalanceMsat?: bigint;
+	/**
+	 * Our side of the channels held on an adopted zero-conf splice that can
+	 * never confirm (issue #2248), present only when one is held. Each is out
+	 * of the three figures above: its balance is on a funding the chain
+	 * cannot take. Counted on the funding the dead splice spent, the live
+	 * balance plus the offsets the adoption kept, the lower side for a
+	 * splice-in, whose other coins come back on chain as their pledges lapse.
+	 */
+	conflictedBalanceMsat?: bigint;
+	/**
+	 * Set when a held channel kept no offsets (its splice was adopted before
+	 * they were kept): its figure is then the live balance, which still
+	 * counts what the splice moved.
+	 */
+	conflictedBalanceIncludesSplice?: true;
 }
 
 /**

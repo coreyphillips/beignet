@@ -921,6 +921,13 @@ const DEFAULT_MAX_RETAINED_PEER_PREVTX_BYTES = 32 * 1024 * 1024;
  */
 const MAX_UNKNOWN_REESTABLISH_HOLD_MS = 2_147_483_647;
 
+/**
+ * How long a channel_reestablish waits on the node's first chain read of the
+ * channel's adopted zero-conf splices (issue #2248), counted from the peer's
+ * connection. Past it the channel reestablishes as it always has.
+ */
+export const REESTABLISH_CHAIN_READ_WAIT_MS = 30_000;
+
 /** BOLT 1 length-prefixes the error `data` field with a u16. */
 const MAX_WIRE_ERROR_DATA_BYTES = 0xffff;
 
@@ -1100,6 +1107,24 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			timer: ReturnType<typeof setTimeout> | null;
 		}
 	> = new Map();
+	/**
+	 * Channels whose channel_reestablish waits on the node's first chain read
+	 * of their adopted zero-conf splices (issue #2248), keyed by channel id
+	 * hex: the hold a confirmed competing spend would raise must be in place
+	 * before the channel's first update. `peer` is the connection that owes
+	 * our reestablish, `parked` the peer's own reestablish while we wait, and
+	 * `timer` the bound, counted from that connection.
+	 */
+	private readonly _reestablishHolds = new Map<
+		string,
+		{
+			peer?: string;
+			parked?: Buffer;
+			timer?: ReturnType<typeof setTimeout>;
+		}
+	>();
+	/** The bound on that wait, from the peer's connection; tests shorten it. */
+	private reestablishHoldMs = REESTABLISH_CHAIN_READ_WAIT_MS;
 	/**
 	 * HTLC settle operations deferred because their channel was quiescing
 	 * when they were requested (BOLT 2: no update messages after stfu, issue
@@ -4032,6 +4057,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 		this.quiescenceTimers.clear();
 		this._clearHeldUnknownReestablish();
+		for (const hold of this._reestablishHolds.values()) {
+			if (hold.timer) clearTimeout(hold.timer);
+		}
+		this._reestablishHolds.clear();
 	}
 
 	// ─────────────── Zero-Conf Trusted Peers ───────────────
@@ -6039,6 +6068,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			clearTimeout(entry.timer);
 			entry.timer = null;
 		}
+		// The same for a reestablish held on a chain read (issue #2248): the
+		// connection that owed it is gone, and the next one starts its own
+		// bound. The hold itself stays until the read answers.
+		for (const hold of this._reestablishHolds.values()) {
+			if (hold.peer !== peerPubkey) continue;
+			if (hold.timer) clearTimeout(hold.timer);
+			hold.timer = undefined;
+			hold.peer = undefined;
+			hold.parked = undefined;
+		}
 		// Established channels → mark for reestablish
 		for (const channel of this.getChannelsByPeer(peerPubkey)) {
 			// Anything held behind the quorum barrier goes FIRST, and is
@@ -6229,6 +6268,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		contained((): void => this.finalTransport?.reconnected(peerPubkey));
 		for (const channel of this.getChannelsByPeer(peerPubkey)) {
 			if (channel.getState() === ChannelState.AWAITING_REESTABLISH) {
+				// Waiting on the node's first chain read (issue #2248).
+				if (this._deferReestablish(peerPubkey, channel)) continue;
 				this.sendReestablish(peerPubkey, channel);
 			} else if (channel.getState() === ChannelState.ERRORED) {
 				// Recovery 5.6 liveness: the peer-close request survives
@@ -6266,6 +6307,131 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 		}
 		this.processActions(peerPubkey, channel, actions);
+	}
+
+	/**
+	 * Make this channel's channel_reestablish wait for the node's first chain
+	 * read of its adopted zero-conf splices (issue #2248), until
+	 * releaseReestablish. A connection that comes up meanwhile gets ours on
+	 * the release, or when the bound runs out, counted from that connection;
+	 * the peer's own reestablish waits with it. Idempotent.
+	 */
+	holdReestablish(channelId: Buffer): void {
+		const idHex = channelId.toString('hex');
+		if (!this._reestablishHolds.has(idHex)) {
+			this._reestablishHolds.set(idHex, {});
+		}
+	}
+
+	/**
+	 * End the wait holdReestablish began (issue #2248): the first read
+	 * answered, failed, or ran out of its bound. A connection that came up
+	 * meanwhile gets our channel_reestablish now, and the peer's parked one
+	 * is handled after it, as on any reconnect. A no-op without a hold.
+	 */
+	releaseReestablish(channelId: Buffer): void {
+		const idHex = channelId.toString('hex');
+		const hold = this._reestablishHolds.get(idHex);
+		if (!hold) return;
+		this._reestablishHolds.delete(idHex);
+		if (hold.timer) clearTimeout(hold.timer);
+		const peer = hold.peer;
+		if (!peer || this.channelPeers.get(idHex) !== peer) return;
+		const channel = this.channels.get(idHex);
+		if (channel?.getState() === ChannelState.AWAITING_REESTABLISH) {
+			try {
+				this.sendReestablish(peer, channel);
+			} catch (err) {
+				this.emitContained(
+					'error',
+					channelId,
+					`Error sending a channel_reestablish held for a chain read: ${
+						err instanceof Error ? err.message : String(err)
+					}`
+				);
+			}
+		}
+		// Through handleMessage, so the peer's message meets every screen it
+		// would have met on arrival.
+		if (hold.parked) {
+			this.handleMessage(peer, MessageType.CHANNEL_REESTABLISH, hold.parked);
+		}
+	}
+
+	/**
+	 * A connection came up for a channel whose reestablish is held (issue
+	 * #2248): owe it ours, and start the bound from this connection. False
+	 * when the channel is not held, so the caller sends at once.
+	 */
+	private _deferReestablish(peerPubkey: string, channel: Channel): boolean {
+		const channelId = channel.getChannelId() ?? channel.getTemporaryChannelId();
+		const idHex = channelId.toString('hex');
+		const hold = this._reestablishHolds.get(idHex);
+		if (!hold) return false;
+		if (hold.timer) clearTimeout(hold.timer);
+		// A message parked on an earlier connection was dropped with it
+		// (handlePeerDisconnected); one parked on this connection, before a
+		// repeated bring-up, is the peer's answer and stays.
+		hold.peer = peerPubkey;
+		hold.timer = setTimeout(
+			() => this.releaseReestablish(channelId),
+			this.reestablishHoldMs
+		);
+		hold.timer.unref?.();
+		return true;
+	}
+
+	/**
+	 * Give up every broadcast a held channel can never get mined (issue
+	 * #2248): its dead splices, the held one and each after it, and, on a
+	 * row already force closed on one of their outputs, that close's
+	 * commitment and its anchor child, whose CPFP stops re-bidding. The
+	 * watcher drops them from its retry queue, with any queued transaction
+	 * spending one of them. Returns the txids given up, display order; empty
+	 * when the channel holds nothing.
+	 */
+	voidHeldSpliceBroadcasts(channelId: Buffer): string[] {
+		const idHex = channelId.toString('hex');
+		const channel = this.channels.get(idHex);
+		if (!channel) return [];
+		const dead = channel.heldSpliceTxids();
+		if (dead.length === 0) return [];
+		const txids = [...dead];
+		const state = channel.getFullState();
+		const closeOnDead =
+			state.state === ChannelState.FORCE_CLOSED &&
+			state.closeSpendsFundingTxid !== undefined &&
+			dead.includes(
+				Buffer.from(state.closeSpendsFundingTxid).reverse().toString('hex')
+			);
+		const cpfp = closeOnDead
+			? this._pendingCommitmentCpfp.get(idHex)
+			: undefined;
+		if (cpfp) {
+			this._pendingCommitmentCpfp.delete(idHex);
+			const children = cpfp.children;
+			if (children && children.inputs.length > 0) {
+				releaseInputPledgesBestEffort(
+					this.fundingProvider,
+					children.inputs.splice(0)
+				);
+			}
+			if (cpfp.action.commitmentTxid) txids.push(cpfp.action.commitmentTxid);
+			txids.push(...(children?.txids ?? []));
+		}
+		this.emitContained('broadcast:void', txids);
+		return txids;
+	}
+
+	/**
+	 * Offer a held splice to the network once (issue #2248), through the
+	 * authorization a rebroadcast takes: for a block whose read finds neither
+	 * the competing spend nor the splice. Returns whether it was dispatched.
+	 */
+	offerHeldSplice(channelId: Buffer, spliceTxidDisplayHex: string): boolean {
+		return this._dispatchReauthorization(channelId, (channel) =>
+			channel.buildHeldSpliceOfferActions(spliceTxidDisplayHex)
+		);
 	}
 
 	/**
@@ -11206,6 +11372,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 
 		const channel = this.findChannelByChannelId(msg.channelId);
+
+		// Our own channel_reestablish waits on a chain read (issue #2248), so
+		// the peer's waits with it: answering it first would resume the
+		// channel before we have introduced ourselves. Only on the connection
+		// that owes ours: one brought up before the hold already has it.
+		if (channel && channel.getState() === ChannelState.AWAITING_REESTABLISH) {
+			const hold = this._reestablishHolds.get(
+				(channel.getChannelId() ?? msg.channelId).toString('hex')
+			);
+			if (hold?.peer === peerPubkey) {
+				hold.parked = Buffer.from(payload);
+				return;
+			}
+		}
 
 		// Recovery 5.7 (issue #462): a node that may still be an incomplete
 		// restore target holds an unknown channel's reestablish instead of

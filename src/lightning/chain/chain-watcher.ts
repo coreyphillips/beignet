@@ -367,7 +367,88 @@ interface IWatchedSpliceInput {
 	 * Transactions are immutable, so the answer keeps.
 	 */
 	spendsOutpoint: Map<string, boolean>;
+	/**
+	 * An input of a zero-conf splice the channel already adopted (issue
+	 * #2248), rather than one in flight. Such a watch also reports a
+	 * confirmed competing spend below SPLICE_CONFLICT_DEPTH, through
+	 * 'splice:input-conflict-seen'.
+	 */
+	adopted?: boolean;
+	/**
+	 * The spender and depth last reported through
+	 * 'splice:input-conflict-seen', so each depth is reported once.
+	 */
+	reportedSeen?: string;
+	/**
+	 * An adopted watch's last check failed fetching the outpoint's parent
+	 * transaction, one the server may not hold at all (replaced or evicted,
+	 * issue #763). Cleared once the parent is read.
+	 */
+	parentUnavailable?: boolean;
+	/**
+	 * That failure has been raised once through 'error' for this input and
+	 * parent; later ones only go to 'splice:input-parent-missing', until the
+	 * parent appears or the watch ends (issue #2248).
+	 */
+	parentErrorReported?: boolean;
 }
+
+/**
+ * What one check of a watched splice input found (issue #2248): nothing,
+ * a confirmed competing spend at its depth, or no answer yet because the
+ * first header has not arrived. Internal to the watcher: `stale` (the watch
+ * was replaced or the watcher restarted during the reads, or a header
+ * arrived during them, so an emit was not current) and `unresolved`
+ * (the parent transaction the server returned does not name the outpoint)
+ * are mapped before a caller sees them.
+ */
+type SpliceInputCheck =
+	| { outcome: 'none' }
+	| {
+			outcome: 'conflict';
+			conflictTxid: string;
+			height: number;
+			depth: number;
+	  }
+	| { outcome: 'not-ready' }
+	| { outcome: 'stale' }
+	| { outcome: 'unresolved' };
+
+/**
+ * The per-input first read of an adopted splice's inputs (issue #2248,
+ * readSpliceInputsNow), one answer per watched input.
+ */
+export type SpliceInputRead = { inputIndex: number } & (
+	| { outcome: 'none' }
+	| {
+			outcome: 'conflict';
+			conflictTxid: string;
+			height: number;
+			depth: number;
+	  }
+	| { outcome: 'not-ready' }
+);
+
+/**
+ * A held splice's input read again (issue #2248, readSpliceInputConflict),
+ * in precedence order: the splice in a block; a confirmed spender of the
+ * outpoint, SPLICE_CONFLICT_DEPTH deep or not (any spender, so a record
+ * whose conflict was replaced and mined moves to it); the splice in the
+ * history unconfirmed; the recorded conflict in the history unconfirmed;
+ * neither. Txids display byte order.
+ */
+export type SpliceConflictRead =
+	| { state: 'splice-confirmed'; height: number }
+	| {
+			state: 'deep' | 'shallow';
+			conflictTxid: string;
+			inputIndex: number;
+			height: number;
+			depth: number;
+	  }
+	| { state: 'splice-seen' }
+	| { state: 'mempool' }
+	| { state: 'absent' };
 
 /** Registry key for one watched splice input. */
 function spliceInputWatchKey(
@@ -785,7 +866,22 @@ export async function classifyAnnouncedChannelFunding(
  *   Step 6b), and `height` is the conflict's block height. The sixth
  *   argument, `current`, is false when a header arrived during the check's
  *   reads. Such an emit is not latched, and comes again at the next block
- *   while the conflict is still at depth (#2151 Step 6c2)
+ *   while the conflict is still at depth (#2151 Step 6c2). An input of a
+ *   zero-conf splice the channel already adopted (issue #2248) is watched
+ *   the same way, this node's own wallet inputs included
+ * - 'splice:input-conflict-seen' (channelId: Buffer, spliceTxid: string,
+ *   conflictTxid: string, inputIndex: number, height: number, depth:
+ *   number, current: boolean): an input of an adopted zero-conf splice
+ *   (issue #2248) was spent by another transaction now confirmed, below
+ *   SPLICE_CONFLICT_DEPTH. Once per spender and depth; `current` as for
+ *   'splice:input-conflict', and a stale emit is not latched. Not a
+ *   verdict: the splice may still win a reorg
+ * - 'splice:input-parent-missing' (channelId: Buffer, spliceTxid: string,
+ *   inputIndex: number, parentTxid: string, error: string): an adopted
+ *   zero-conf splice's input could not be checked because the server gave
+ *   no parent transaction for it (issue #2248). The first such failure per
+ *   input and parent goes to 'error'; this reports the later ones, until the
+ *   parent is read or the watch ends
  * - 'announcement:depth' (channelId: Buffer, height: number, txIndex: number)
  * - 'output:spent' (txid: string, outputIndex: number)
  * - 'output:unspent' (txid: string, outputIndex: number)
@@ -1593,7 +1689,18 @@ export class ChainWatcher extends EventEmitter {
 	watchSpliceInput(
 		channelId: Buffer,
 		spliceTxidDisplayHex: string,
-		input: { txid: string; vout: number; script?: Buffer; inputIndex: number }
+		input: {
+			txid: string;
+			vout: number;
+			script?: Buffer;
+			inputIndex: number;
+			/**
+			 * An input of a zero-conf splice the channel already adopted
+			 * (issue #2248): the watch also reports a confirmed competing spend
+			 * below SPLICE_CONFLICT_DEPTH ('splice:input-conflict-seen').
+			 */
+			adopted?: boolean;
+		}
 	): void {
 		if (!this.acceptingWork) return;
 		const key = spliceInputWatchKey(
@@ -1605,7 +1712,8 @@ export class ChainWatcher extends EventEmitter {
 		if (
 			existing &&
 			existing.txid === input.txid &&
-			existing.vout === input.vout
+			existing.vout === input.vout &&
+			existing.adopted === (input.adopted === true ? true : undefined)
 		) {
 			return;
 		}
@@ -1616,7 +1724,8 @@ export class ChainWatcher extends EventEmitter {
 			txid: input.txid,
 			vout: input.vout,
 			scriptHash: input.script ? computeScriptHash(input.script) : undefined,
-			spendsOutpoint: new Map()
+			spendsOutpoint: new Map(),
+			...(input.adopted === true ? { adopted: true } : {})
 		});
 	}
 
@@ -1657,6 +1766,7 @@ export class ChainWatcher extends EventEmitter {
 		inputIndex: number;
 		txid: string;
 		vout: number;
+		adopted?: true;
 	}> {
 		const idHex = channelId.toString('hex');
 		const out: Array<{
@@ -1664,6 +1774,7 @@ export class ChainWatcher extends EventEmitter {
 			inputIndex: number;
 			txid: string;
 			vout: number;
+			adopted?: true;
 		}> = [];
 		for (const w of this.watchedSpliceInputs.values()) {
 			if (w.channelId.toString('hex') !== idHex) continue;
@@ -1671,10 +1782,165 @@ export class ChainWatcher extends EventEmitter {
 				spliceTxid: w.spliceTxid,
 				inputIndex: w.inputIndex,
 				txid: w.txid,
-				vout: w.vout
+				vout: w.vout,
+				...(w.adopted ? { adopted: true as const } : {})
 			});
 		}
 		return out;
+	}
+
+	/**
+	 * Read every watched input of one adopted splice now (issue #2248),
+	 * rather than at the next block or the recheck timer: the hold must be
+	 * in place before the channel's first update. Runs the per-block check
+	 * itself, so a competing spend it finds is reported through the same
+	 * events and latched the same way. One answer per watched input:
+	 * `none`, `conflict` with its depth, or `not-ready` before the first
+	 * header (or when the watch was replaced during the read, or a header
+	 * overtook it, so what it reported was stale). Rejects on a
+	 * transport failure, and when the server's parent transaction does not
+	 * name the watched outpoint.
+	 */
+	async readSpliceInputsNow(
+		channelId: Buffer,
+		spliceTxidDisplayHex: string
+	): Promise<SpliceInputRead[]> {
+		const generation = this.lifecycleGeneration;
+		const prefix = `${channelId.toString('hex')}:${spliceTxidDisplayHex}:`;
+		const watches = [...this.watchedSpliceInputs].filter(([key]) =>
+			key.startsWith(prefix)
+		);
+		return Promise.all(
+			watches.map(async ([key, watched]): Promise<SpliceInputRead> => {
+				const read = await this.checkSpliceInputConflict(
+					key,
+					watched,
+					generation
+				);
+				switch (read.outcome) {
+					case 'stale':
+						return { inputIndex: watched.inputIndex, outcome: 'not-ready' };
+					case 'unresolved':
+						throw new Error(
+							`the server's transaction ${watched.txid} names no output ${watched.vout}`
+						);
+					default:
+						return { inputIndex: watched.inputIndex, ...read };
+				}
+			})
+		);
+	}
+
+	/**
+	 * Read a held splice's competing spend again (issue #2248): the node asks
+	 * once per block for each splice it holds, and only the chain showing the
+	 * splice lifts the hold. `inputIndex` names the splice input the record
+	 * holds; without it, or when it names the shared input, the input is
+	 * found from the conflicting transaction itself. The answer is the
+	 * outpoint's script history read with the precedence SpliceConflictRead
+	 * states. Rejects on a transport failure, before the first header, and
+	 * when the server's transactions do not match their txids.
+	 */
+	async readSpliceInputConflict(
+		spliceTxHex: string,
+		conflictTxidDisplayHex: string,
+		sharedInputIndex: number | null,
+		inputIndex?: number
+	): Promise<SpliceConflictRead> {
+		if (this.currentBlockHeight <= 0) {
+			throw new Error('no chain tip yet');
+		}
+		const tip = this.currentBlockHeight;
+		const splice = bitcoin.Transaction.fromHex(spliceTxHex);
+		const spliceTxid = splice.getId();
+		const outpointOf = (i: number): string =>
+			`${Buffer.from(splice.ins[i].hash).reverse().toString('hex')}:${
+				splice.ins[i].index
+			}`;
+		let index = inputIndex;
+		if (
+			index === undefined ||
+			index === sharedInputIndex ||
+			splice.ins[index] === undefined
+		) {
+			const raw = await this.backend.getTransaction(conflictTxidDisplayHex);
+			const conflict = bitcoin.Transaction.fromBuffer(raw);
+			if (conflict.getId() !== conflictTxidDisplayHex) {
+				throw new Error(
+					`the server's transaction ${conflictTxidDisplayHex} has another txid`
+				);
+			}
+			const spent = new Set(
+				conflict.ins.map(
+					(i) => `${Buffer.from(i.hash).reverse().toString('hex')}:${i.index}`
+				)
+			);
+			index = splice.ins.findIndex(
+				(_input, i) => i !== sharedInputIndex && spent.has(outpointOf(i))
+			);
+			if (index < 0) {
+				throw new Error(
+					`${conflictTxidDisplayHex} spends no input of splice ${spliceTxid}`
+				);
+			}
+		}
+		const [prevTxid, prevVoutText] = outpointOf(index).split(':');
+		const prevVout = Number(prevVoutText);
+		const parent = bitcoin.Transaction.fromBuffer(
+			await this.backend.getTransaction(prevTxid)
+		);
+		const prevout = parent.outs[prevVout];
+		if (parent.getId() !== prevTxid || !prevout) {
+			throw new Error(
+				`the server's transaction ${prevTxid} names no output ${prevVout}`
+			);
+		}
+		const history = await this.backend.getScriptHashHistory(
+			computeScriptHash(Buffer.from(prevout.script))
+		);
+		const spliceEntry = history.find((h) => h.txid === spliceTxid);
+		if (spliceEntry && spliceEntry.height > 0) {
+			return { state: 'splice-confirmed', height: spliceEntry.height };
+		}
+		// Any confirmed spender of the outpoint, the recorded one first: a
+		// conflict replaced in the mempool and then mined is the same verdict
+		// under another txid. The parent and the splice share the script.
+		const confirmed = history.filter(
+			(h) => h.height > 0 && h.txid !== prevTxid && h.txid !== spliceTxid
+		);
+		const ordered = [
+			...confirmed.filter((h) => h.txid === conflictTxidDisplayHex),
+			...confirmed.filter((h) => h.txid !== conflictTxidDisplayHex)
+		];
+		for (const h of ordered) {
+			if (h.txid !== conflictTxidDisplayHex) {
+				const tx = bitcoin.Transaction.fromBuffer(
+					await this.backend.getTransaction(h.txid)
+				);
+				// Never trust the name the server gave the bytes.
+				const spends =
+					tx.getId() === h.txid &&
+					tx.ins.some(
+						(i) =>
+							Buffer.from(i.hash).reverse().toString('hex') === prevTxid &&
+							i.index === prevVout
+					);
+				if (!spends) continue;
+			}
+			const depth = tip - h.height + 1;
+			return {
+				state: depth >= SPLICE_CONFLICT_DEPTH ? 'deep' : 'shallow',
+				conflictTxid: h.txid,
+				inputIndex: index,
+				height: h.height,
+				depth
+			};
+		}
+		if (spliceEntry) return { state: 'splice-seen' };
+		if (history.some((h) => h.txid === conflictTxidDisplayHex)) {
+			return { state: 'mempool' };
+		}
+		return { state: 'absent' };
 	}
 
 	/**
@@ -1685,40 +1951,87 @@ export class ChainWatcher extends EventEmitter {
 	private checkSpliceInputConflicts(generation: number): void {
 		for (const [key, watched] of this.watchedSpliceInputs) {
 			this.checkSpliceInputConflict(key, watched, generation).catch((err) =>
-				this.emitError(err)
+				this.reportSpliceInputCheckError(watched, err)
 			);
 		}
+	}
+
+	/**
+	 * A failed sweep of one splice input, through 'error' as before, except
+	 * an adopted input whose parent transaction the server does not give
+	 * (issue #2248): every zero-conf splice is watched, and a parent replaced
+	 * or evicted (#763) would otherwise raise the same error on every block
+	 * and every recheck. That one is raised once per input and parent, then
+	 * only reported through 'splice:input-parent-missing' until the parent
+	 * is read or the watch ends.
+	 */
+	private reportSpliceInputCheckError(
+		watched: IWatchedSpliceInput,
+		err: unknown
+	): void {
+		if (watched.adopted && watched.parentUnavailable) {
+			if (watched.parentErrorReported) {
+				this.emit(
+					'splice:input-parent-missing',
+					watched.channelId,
+					watched.spliceTxid,
+					watched.inputIndex,
+					watched.txid,
+					err instanceof Error ? err.message : String(err)
+				);
+				return;
+			}
+			watched.parentErrorReported = true;
+		}
+		this.emitError(err as Error);
 	}
 
 	private async checkSpliceInputConflict(
 		key: string,
 		watched: IWatchedSpliceInput,
 		generation: number
-	): Promise<void> {
+	): Promise<SpliceInputCheck> {
 		// The tip this check's reads begin at, taken before the first await:
 		// a header during them makes its emit stale (#2151 Step 6c2, v1.3
 		// item 1).
 		const tip = this.tipObservation;
 		// No height, no depth: the first header has not arrived.
-		if (this.currentBlockHeight <= 0) return;
+		if (this.currentBlockHeight <= 0) return { outcome: 'not-ready' };
 		if (watched.scriptHash === undefined) {
 			// The record could not name the script: the parent transaction can,
 			// and it answers for itself by hash.
-			const parentRaw = await this.backend.getTransaction(watched.txid);
-			if (!this.isCurrentGeneration(generation)) return;
-			if (this.watchedSpliceInputs.get(key) !== watched) return;
+			let parentRaw: Buffer;
+			try {
+				parentRaw = await this.backend.getTransaction(watched.txid);
+			} catch (err) {
+				watched.parentUnavailable = true;
+				throw err;
+			}
+			watched.parentUnavailable = false;
+			if (!this.isCurrentGeneration(generation)) return { outcome: 'stale' };
+			if (this.watchedSpliceInputs.get(key) !== watched) {
+				return { outcome: 'stale' };
+			}
 			const parent = bitcoin.Transaction.fromBuffer(parentRaw);
 			const prevout = parent.outs[watched.vout];
-			if (parent.getId() !== watched.txid || !prevout) return;
+			if (parent.getId() !== watched.txid || !prevout) {
+				return { outcome: 'unresolved' };
+			}
 			watched.scriptHash = computeScriptHash(Buffer.from(prevout.script));
 		}
 		const history = await this.backend.getScriptHashHistory(watched.scriptHash);
-		if (!this.isCurrentGeneration(generation)) return;
-		if (this.watchedSpliceInputs.get(key) !== watched) return;
+		if (!this.isCurrentGeneration(generation)) return { outcome: 'stale' };
+		if (this.watchedSpliceInputs.get(key) !== watched) {
+			return { outcome: 'stale' };
+		}
 		// The splice on chain settles the question the other way: nothing
 		// competing can have confirmed, whatever else the history holds.
 		const spliceEntry = history.find((h) => h.txid === watched.spliceTxid);
-		if (spliceEntry && spliceEntry.height > 0) return;
+		if (spliceEntry && spliceEntry.height > 0) return { outcome: 'none' };
+		// An adopted splice's input (issue #2248): a competing spend below
+		// the verdict's depth is reported too, once the scan has looked for
+		// a deeper one.
+		let shallow: { txid: string; height: number; depth: number } | undefined;
 		for (const entry of history) {
 			// The outpoint's own parent shares this script, as does the splice
 			// (unconfirmed, or it would have returned above). A mempool spender
@@ -1730,8 +2043,10 @@ export class ChainWatcher extends EventEmitter {
 			let spends = watched.spendsOutpoint.get(entry.txid);
 			if (spends === undefined) {
 				const raw = await this.backend.getTransaction(entry.txid);
-				if (!this.isCurrentGeneration(generation)) return;
-				if (this.watchedSpliceInputs.get(key) !== watched) return;
+				if (!this.isCurrentGeneration(generation)) return { outcome: 'stale' };
+				if (this.watchedSpliceInputs.get(key) !== watched) {
+					return { outcome: 'stale' };
+				}
 				const tx = bitcoin.Transaction.fromBuffer(raw);
 				// Never trust the name the server gave the bytes.
 				spends =
@@ -1745,8 +2060,19 @@ export class ChainWatcher extends EventEmitter {
 			}
 			if (!spends) continue;
 			const depth = this.currentBlockHeight - entry.height + 1;
-			if (depth < SPLICE_CONFLICT_DEPTH) continue;
-			if (watched.reportedConflictTxid === entry.txid) return;
+			if (depth < SPLICE_CONFLICT_DEPTH) {
+				if (watched.adopted && !shallow) {
+					shallow = { txid: entry.txid, height: entry.height, depth };
+				}
+				continue;
+			}
+			const found: SpliceInputCheck = {
+				outcome: 'conflict',
+				conflictTxid: entry.txid,
+				height: entry.height,
+				depth
+			};
+			if (watched.reportedConflictTxid === entry.txid) return found;
 			// Latched only on a current emit: a stale one may come from a
 			// chain the new header replaced, so the next block's check reads
 			// again and emits it again while it is still at depth. Both
@@ -1762,8 +2088,37 @@ export class ChainWatcher extends EventEmitter {
 				entry.height,
 				current
 			);
-			return;
+			// A stale verdict records nothing, so it is no answer for a first
+			// read either: that read goes again rather than release a
+			// reestablish before the hold (issue #2248).
+			return current ? found : { outcome: 'stale' };
 		}
+		if (!shallow) return { outcome: 'none' };
+		// Once per spender and depth, latched only on a current emit, as the
+		// verdict is.
+		const seen = `${shallow.txid}:${shallow.depth}`;
+		let current = true;
+		if (watched.reportedSeen !== seen) {
+			current = this.tipObservation === tip;
+			if (current) watched.reportedSeen = seen;
+			this.emit(
+				'splice:input-conflict-seen',
+				watched.channelId,
+				watched.spliceTxid,
+				shallow.txid,
+				watched.inputIndex,
+				shallow.height,
+				shallow.depth,
+				current
+			);
+		}
+		if (!current) return { outcome: 'stale' };
+		return {
+			outcome: 'conflict',
+			conflictTxid: shallow.txid,
+			height: shallow.height,
+			depth: shallow.depth
+		};
 	}
 
 	/**
@@ -2076,9 +2431,35 @@ export class ChainWatcher extends EventEmitter {
 		});
 	};
 
-	/** The channel manager gave these transactions up: they are not retried. */
+	/**
+	 * The channel manager gave these transactions up: they are not retried.
+	 * Neither is a queued transaction that spends one of them, which can
+	 * never confirm either (issue #2248): a commitment on a dead splice's
+	 * output, the anchor child of a dead commitment. Each is given up with
+	 * its parent.
+	 */
 	private onBroadcastVoid = (txids: string[]): void => {
 		for (const txid of txids) this.voidBroadcasts.add(txid);
+		for (let grew = true; grew; ) {
+			grew = false;
+			for (const fb of this.failedBroadcasts) {
+				if (this.voidBroadcasts.has(fb.txidHex)) continue;
+				let spendsVoid = false;
+				try {
+					spendsVoid = bitcoin.Transaction.fromBuffer(fb.rawTx).ins.some((i) =>
+						this.voidBroadcasts.has(
+							Buffer.from(i.hash).reverse().toString('hex')
+						)
+					);
+				} catch {
+					// Queued only once decoded; nothing to decide here.
+				}
+				if (spendsVoid) {
+					this.voidBroadcasts.add(fb.txidHex);
+					grew = true;
+				}
+			}
+		}
 		this.failedBroadcasts = this.failedBroadcasts.filter(
 			(fb) => !this.voidBroadcasts.has(fb.txidHex)
 		);
