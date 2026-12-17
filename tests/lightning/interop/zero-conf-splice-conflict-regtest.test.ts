@@ -1,0 +1,643 @@
+/**
+ * Issue #2248 on a real chain: a zero-conf splice both nodes adopted at
+ * tx_signatures, then made unminable by a higher-fee spend of its coin that
+ * replaces it in the mempool and is mined. Part b1's modes:
+ *
+ * - `hold`: at six confirmations both nodes hold the channel, list it with
+ *   `fundingConflict`, count its balance apart, and send the splice no more
+ *   for the next three blocks.
+ * - `cold`: alice is stopped after the adoption and the conflict is mined six
+ *   deep while she is down; on start she sends no channel_reestablish before
+ *   the first read of the coin, and holds with her commitment number still
+ *   the adoption's.
+ * - `restart`: alice holds, restarts, reconnects, and holds still.
+ * - `reorg`: the conflict's block is invalidated (the conflict goes back to
+ *   the mempool, which keeps the hold), and a block holding the splice
+ *   instead lifts it; both nodes then pay.
+ *
+ * Two in-process beignet nodes with anchors and option_zeroconf, bob trusting
+ * alice, read bitcoind straight (txindex, polled). Needs the docker regtest
+ * stack of tests/lightning/interop (bitcoind on 43782); skipped when bitcoind
+ * is unreachable. Part b2 adds the soft hold, the refusals and the warning.
+ */
+import { expect } from 'chai';
+import crypto from 'crypto';
+import fs from 'fs';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import * as bitcoin from 'bitcoinjs-lib';
+import * as ecc from '@bitcoinerlab/secp256k1';
+import {
+	IChainBackend,
+	computeScriptHash
+} from '../../../src/lightning/chain/chain-watcher';
+import type { ISpliceWalletInput } from '../../../src/lightning/channel/channel';
+import {
+	ChannelState,
+	REGTEST_CHAIN_HASH,
+	isAnchorChannel
+} from '../../../src/lightning/channel/types';
+import { Feature, FeatureFlags } from '../../../src/lightning/features/flags';
+import { Network } from '../../../src/lightning/invoice/types';
+import {
+	deriveLightningKeysFromMnemonic,
+	LnCoinType
+} from '../../../src/lightning/keys/wallet-keys';
+import { LightningNode } from '../../../src/lightning/node/lightning-node';
+import type { ILightningError } from '../../../src/lightning/node/types';
+import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
+import {
+	BitcoindFundingProvider,
+	TEST_MNEMONIC,
+	bitcoinRpc,
+	ensureBitcoindFunds,
+	mineBlocks,
+	sleep
+} from './shared-helpers';
+
+bitcoin.initEccLib(ecc);
+const NETWORK = bitcoin.networks.regtest;
+
+async function bitcoindUp(): Promise<boolean> {
+	try {
+		await bitcoinRpc('getblockchaininfo');
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function waitFor(
+	probe: () => boolean,
+	what: string,
+	timeoutMs = 60_000
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!probe()) {
+		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+		await sleep(100);
+	}
+}
+
+async function freePort(): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const server = net.createServer();
+		server.on('error', reject);
+		server.listen(0, '127.0.0.1', () => {
+			const port = (server.address() as net.AddressInfo).port;
+			server.close(() => resolve(port));
+		});
+	});
+}
+
+interface IRpcTx {
+	txid: string;
+	hex?: string;
+	vin: Array<{
+		txid?: string;
+		coinbase?: string;
+		prevout?: { scriptPubKey: { hex: string } };
+	}>;
+	vout: Array<{ scriptPubKey: { hex: string } }>;
+}
+
+/**
+ * A chain backend read straight from bitcoind and polled, with what the
+ * watcher needs of an Electrum server: each script's history, funding and
+ * spending transactions alike, mempool entries at height 0, and a tip that
+ * follows a reorg (invalidateblock) back down. Prevout scripts come from
+ * getblock verbosity 3 and getrawtransaction verbosity 2 (Core 25+).
+ */
+class RegtestChainBackend implements IChainBackend {
+	private headerCbs: Array<(height: number) => void> = [];
+	private confirmed = new Map<string, Map<string, number>>();
+	private byHeight = new Map<number, { hash: string; entries: string[][] }>();
+	private scanned: number;
+	private reportedTip = '';
+	private syncChain: Promise<void> = Promise.resolve();
+	private timer: ReturnType<typeof setInterval> | null = null;
+	private mempoolTxs = new Map<string, IRpcTx>();
+	/** Every broadcast, as hex, accepted or not. */
+	broadcasts: string[] = [];
+	/** Script hashes read, in order, beside a caller's sequence log. */
+	constructor(
+		fromHeight: number,
+		private readonly sequence?: string[]
+	) {
+		this.scanned = fromHeight - 1;
+	}
+
+	private sync(): Promise<void> {
+		this.syncChain = this.syncChain.then(
+			() => this.scan(),
+			() => this.scan()
+		);
+		return this.syncChain;
+	}
+
+	private index(tx: IRpcTx): string[] {
+		const hashes = new Set<string>();
+		for (const out of tx.vout) {
+			hashes.add(computeScriptHash(Buffer.from(out.scriptPubKey.hex, 'hex')));
+		}
+		for (const input of tx.vin) {
+			const hex = input.prevout?.scriptPubKey.hex;
+			if (hex) hashes.add(computeScriptHash(Buffer.from(hex, 'hex')));
+		}
+		return [...hashes];
+	}
+
+	private async scan(): Promise<void> {
+		const tip = (await bitcoinRpc('getblockcount')) as number;
+		// Roll back past any block a reorg replaced.
+		for (let h = Math.min(this.scanned, tip + 1); h > 0; h--) {
+			const known = this.byHeight.get(h);
+			if (!known) break;
+			const hash =
+				h <= tip ? ((await bitcoinRpc('getblockhash', [h])) as string) : '';
+			if (hash === known.hash) break;
+			for (const [sh, txid] of known.entries) {
+				this.confirmed.get(sh)?.delete(txid);
+			}
+			this.byHeight.delete(h);
+			this.scanned = h - 1;
+		}
+		for (let h = this.scanned + 1; h <= tip; h++) {
+			const hash = (await bitcoinRpc('getblockhash', [h])) as string;
+			const block = (await bitcoinRpc('getblock', [hash, 3])) as {
+				tx: IRpcTx[];
+			};
+			const entries: string[][] = [];
+			for (const tx of block.tx) {
+				for (const sh of this.index(tx)) {
+					const map = this.confirmed.get(sh) ?? new Map<string, number>();
+					map.set(tx.txid, h);
+					this.confirmed.set(sh, map);
+					entries.push([sh, tx.txid]);
+				}
+			}
+			this.byHeight.set(h, { hash, entries });
+			this.scanned = h;
+		}
+	}
+
+	private async poll(): Promise<void> {
+		await this.sync();
+		const top = this.byHeight.get(this.scanned)?.hash ?? '';
+		if (top !== this.reportedTip) {
+			this.reportedTip = top;
+			for (const cb of this.headerCbs) cb(this.scanned);
+		}
+	}
+
+	stop(): void {
+		if (this.timer) clearInterval(this.timer);
+		this.timer = null;
+	}
+
+	async subscribeToHeaders(cb: (height: number) => void): Promise<void> {
+		this.headerCbs.push(cb);
+		await this.sync();
+		this.reportedTip = this.byHeight.get(this.scanned)?.hash ?? '';
+		cb(this.scanned);
+		this.timer ??= setInterval(() => {
+			this.poll().catch(() => {
+				/* transient RPC error, retried next tick */
+			});
+		}, 250);
+	}
+
+	async subscribeToScriptHash(): Promise<void> {}
+
+	async getScriptHashHistory(
+		sh: string
+	): Promise<Array<{ txid: string; height: number }>> {
+		await this.sync();
+		this.sequence?.push(`history:${sh}`);
+		const out = [...(this.confirmed.get(sh) ?? new Map())].map(
+			([txid, height]) => ({ txid, height })
+		);
+		const mempool = (await bitcoinRpc('getrawmempool')) as string[];
+		for (const txid of mempool) {
+			let tx = this.mempoolTxs.get(txid);
+			if (!tx) {
+				tx = (await bitcoinRpc('getrawtransaction', [txid, 2])) as IRpcTx;
+				this.mempoolTxs.set(txid, tx);
+			}
+			if (this.index(tx).includes(sh) && !out.some((e) => e.txid === txid)) {
+				out.push({ txid, height: 0 });
+			}
+		}
+		return out.sort((a, b) => (a.height || Infinity) - (b.height || Infinity));
+	}
+
+	async getTransaction(txid: string): Promise<Buffer> {
+		return Buffer.from(
+			(await bitcoinRpc('getrawtransaction', [txid])) as string,
+			'hex'
+		);
+	}
+
+	async broadcastTransaction(hex: string): Promise<string> {
+		this.broadcasts.push(hex);
+		return (await bitcoinRpc('sendrawtransaction', [hex])) as string;
+	}
+}
+
+/** A P2WPKH coin whose key the test holds, confirmed. */
+async function fundCoin(
+	tag: string,
+	valueSat: number
+): Promise<{
+	input: ISpliceWalletInput;
+	txid: string;
+	vout: number;
+	conflict: () => string;
+}> {
+	const priv = crypto.createHash('sha256').update(tag).digest();
+	const pub = Buffer.from(ecc.pointFromScalar(priv, true)!);
+	const payment = bitcoin.payments.p2wpkh({ pubkey: pub, network: NETWORK });
+	const scriptCode = bitcoin.payments.p2pkh({ pubkey: pub }).output!;
+	const txid = (await bitcoinRpc('sendtoaddress', [
+		payment.address!,
+		valueSat / 1e8
+	])) as string;
+	await mineBlocks(1);
+	const prevTx = bitcoin.Transaction.fromHex(
+		(await bitcoinRpc('getrawtransaction', [txid])) as string
+	);
+	const vout = prevTx.outs.findIndex((o) =>
+		Buffer.from(o.script).equals(payment.output!)
+	);
+	const sign = (tx: bitcoin.Transaction, inputIndex: number): Buffer[] => {
+		const sighash = tx.hashForWitnessV0(
+			inputIndex,
+			scriptCode,
+			valueSat,
+			bitcoin.Transaction.SIGHASH_ALL
+		);
+		return [
+			bitcoin.script.signature.encode(
+				Buffer.from(ecc.sign(sighash, priv)),
+				bitcoin.Transaction.SIGHASH_ALL
+			),
+			pub
+		];
+	};
+	return {
+		txid,
+		vout,
+		input: {
+			prevTx: prevTx.toBuffer(),
+			prevOutputIndex: vout,
+			value: BigInt(valueSat),
+			sequence: 0xfffffffd,
+			confirmed: true,
+			signWitness: (tx: bitcoin.Transaction, inputIndex: number) =>
+				sign(tx, inputIndex)
+		},
+		// A higher-fee spend of the same coin to a fresh key: it replaces the
+		// splice in the mempool (Core 28+ replaces by default).
+		conflict: (): string => {
+			const tx = new bitcoin.Transaction();
+			tx.version = 2;
+			tx.addInput(Buffer.from(txid, 'hex').reverse(), vout, 0xfffffffd);
+			tx.addOutput(
+				bitcoin.payments.p2wpkh({
+					pubkey: Buffer.from(
+						ecc.pointFromScalar(crypto.randomBytes(32), true)!
+					),
+					network: NETWORK
+				}).output!,
+				valueSat - 20_000
+			);
+			tx.setWitness(0, sign(tx, 0));
+			return tx.toHex();
+		}
+	};
+}
+
+interface INode {
+	node: LightningNode;
+	backend: RegtestChainBackend;
+	storage: SqliteStorage;
+	errors: ILightningError[];
+}
+
+describe('Regtest: an adopted zero-conf splice that can never confirm (issue #2248, b1)', function () {
+	this.timeout(300_000);
+	let skip = false;
+	let dir: string;
+	let running: INode[] = [];
+	const provider = new BitcoindFundingProvider();
+
+	before(async function () {
+		this.timeout(60_000);
+		skip = !(await bitcoindUp());
+		if (!skip) await ensureBitcoindFunds(5);
+	});
+
+	beforeEach(function () {
+		if (skip) this.skip();
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zero-conf-splice-conflict-'));
+		running = [];
+	});
+
+	afterEach(() => {
+		for (const n of running) {
+			n.node.destroy();
+			n.backend.stop();
+			try {
+				n.storage.close();
+			} catch {
+				/* already closed */
+			}
+		}
+		if (dir) fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	async function start(
+		tag: string,
+		name: 'alice' | 'bob',
+		sequence?: string[]
+	): Promise<INode> {
+		const storage = new SqliteStorage(path.join(dir, `${name}.sqlite`));
+		storage.open();
+		const keys = deriveLightningKeysFromMnemonic(
+			TEST_MNEMONIC,
+			`${tag}-${name}`,
+			LnCoinType.REGTEST
+		);
+		const features = LightningNode.defaultFeatures();
+		// A v1 open: the funding provider builds and broadcasts it.
+		features.clearBit(Feature.DUAL_FUND);
+		features.clearBit(Feature.DUAL_FUND + 1);
+		const backend = new RegtestChainBackend(
+			((await bitcoinRpc('getblockcount')) as number) - 20,
+			sequence
+		);
+		const node = new LightningNode({
+			...keys,
+			network: Network.REGTEST,
+			enableNetworking: true,
+			localFeatures: FeatureFlags.fromBuffer(features.toBuffer()),
+			chainHashes: [REGTEST_CHAIN_HASH],
+			preferAnchors: true,
+			fundingProvider: provider,
+			chainBackend: backend,
+			storage
+		});
+		const errors: ILightningError[] = [];
+		node.on('node:error', (e) => {
+			errors.push(e);
+			console.log(`    ${name}: ${e.code}: ${e.message}`);
+		});
+		const n = { node, backend, storage, errors };
+		running.push(n);
+		return n;
+	}
+
+	async function stop(n: INode): Promise<void> {
+		n.node.destroy();
+		n.backend.stop();
+		n.storage.close();
+		running = running.filter((r) => r !== n);
+		await sleep(200);
+	}
+
+	/** Mine one block at a time, letting both nodes see each. */
+	async function mine(count: number): Promise<void> {
+		for (let i = 0; i < count; i++) {
+			await mineBlocks(1);
+			await sleep(700);
+		}
+	}
+
+	interface IStaged {
+		alice: INode;
+		bob: INode;
+		port: number;
+		channelId: Buffer;
+		spliceTxid: string;
+		spliceHex: string;
+		/** Alice's commitment number at the adoption. */
+		adoptedAt: bigint;
+		conflictHex: string;
+	}
+
+	/** Open, splice in a coin the test holds, and wait for both to adopt. */
+	async function stage(tag: string): Promise<IStaged> {
+		const alice = await start(tag, 'alice');
+		const bob = await start(tag, 'bob');
+		const port = await freePort();
+		await bob.node.listen(port);
+		bob.node.addTrustedPeer(alice.node.getNodeId());
+		alice.node.addTrustedPeer(bob.node.getNodeId());
+		await alice.node.connectPeer(bob.node.getNodeId(), '127.0.0.1', port);
+		await waitFor(
+			() => alice.node.peerFundingInfo(bob.node.getNodeId()).peerKnown,
+			'peer init'
+		);
+		const opened = alice.node.openZeroConfChannel(
+			bob.node.getNodeId(),
+			1_000_000n
+		);
+		await waitFor(
+			() => opened.getState() === ChannelState.NORMAL,
+			'zero-conf channel ready'
+		);
+		const channelId = opened.getChannelId()!;
+		const type = opened.getFullState().channelType;
+		expect(isAnchorChannel(type), 'anchors').to.equal(true);
+		const flags = FeatureFlags.fromBuffer(type!);
+		expect(flags.hasFeature(Feature.ZERO_CONF), 'option_zeroconf').to.equal(
+			true
+		);
+		expect(flags.hasFeature(Feature.STATIC_REMOTE_KEY)).to.equal(true);
+		await mine(1);
+
+		const coin = await fundCoin(`${tag}-coin`, 120_000);
+		await sleep(1000);
+		const changeScript = bitcoin.payments.p2wpkh({
+			pubkey: Buffer.from(ecc.pointFromScalar(crypto.randomBytes(32), true)!),
+			network: NETWORK
+		}).output!;
+		const started = alice.node.spliceInWithInputs(
+			channelId,
+			100_000n,
+			[coin.input],
+			changeScript,
+			1000
+		);
+		expect(started.ok, started.error ?? '').to.equal(true);
+		// Both adopt at tx_signatures: the splice is each one's funding and
+		// still owed to the chain.
+		const adopted = (n: INode): string | undefined => {
+			const s = n.node
+				.getChannelManager()
+				.getChannel(channelId)
+				?.getFullState();
+			const entry = s?.unconfirmedSpliceTxs?.[0];
+			if (!entry || !s?.fundingTxid?.equals(entry.txid)) return undefined;
+			return entry.txHex;
+		};
+		await waitFor(() => !!adopted(alice) && !!adopted(bob), 'both adopt');
+		const spliceHex = adopted(alice)!;
+		const spliceTxid = bitcoin.Transaction.fromHex(spliceHex).getId();
+		const state = alice.node
+			.getChannelManager()
+			.getChannel(channelId)!
+			.getFullState();
+		const kept = state.unconfirmedSpliceTxs![0].previous;
+		expect(kept, 'the earlier commitment kept (2248a)').to.not.equal(undefined);
+		expect(kept!.localCommitmentNumber).to.equal(state.localCommitmentNumber);
+		return {
+			alice,
+			bob,
+			port,
+			channelId,
+			spliceTxid,
+			spliceHex,
+			adoptedAt: state.localCommitmentNumber,
+			conflictHex: coin.conflict()
+		};
+	}
+
+	const held = (n: INode, channelId: Buffer): boolean =>
+		n.node.getChannelManager().getChannel(channelId)?.fundingConflict() != null;
+
+	const sent = (n: INode, hex: string): number =>
+		n.backend.broadcasts.filter((b) => b === hex).length;
+
+	/** Submit the conflict and mine it six deep. */
+	async function conflict(s: IStaged): Promise<string> {
+		const txid = (await bitcoinRpc('sendrawtransaction', [
+			s.conflictHex
+		])) as string;
+		await mine(6);
+		return txid;
+	}
+
+	it('hold: at six confirmations both hold, list it, count it apart, and send the splice no more', async () => {
+		const s = await stage(`zcsc-hold-${Date.now()}`);
+		const conflictTxid = await conflict(s);
+		for (const n of [s.alice, s.bob]) {
+			await waitFor(() => held(n, s.channelId), 'the full hold');
+			const info = n.node
+				.listChannels()
+				.find((c) => c.channelId.equals(s.channelId))!;
+			expect(info.fundingConflict).to.include({
+				spliceTxid: s.spliceTxid,
+				conflictTxid,
+				exit: 'none'
+			});
+			expect(info.htlcUsable).to.equal(false);
+			expect(info.spendableOutboundMsat).to.equal(0n);
+			expect(n.node.getBalance().conflictedBalanceMsat).to.be.a('bigint');
+			expect(
+				n.errors.filter((e) => e.code === 'SPLICE_FUNDING_CONFLICT')
+			).to.have.length(1);
+		}
+		const before = [sent(s.alice, s.spliceHex), sent(s.bob, s.spliceHex)];
+		await mine(3);
+		expect([
+			sent(s.alice, s.spliceHex),
+			sent(s.bob, s.spliceHex)
+		]).to.deep.equal(before);
+		expect(held(s.alice, s.channelId)).to.equal(true);
+	});
+
+	it('cold: mined while alice is down; she reads the coin before her channel_reestablish and holds at the adoption number', async () => {
+		const tag = `zcsc-cold-${Date.now()}`;
+		const s = await stage(tag);
+		await stop(s.alice);
+		await conflict(s);
+		const sequence: string[] = [];
+		const alice = await start(tag, 'alice', sequence);
+		const cm = alice.node.getChannelManager() as unknown as {
+			sendReestablish(peer: string, channel: unknown): void;
+		};
+		const send = cm.sendReestablish.bind(cm);
+		cm.sendReestablish = (peer, channel): void => {
+			sequence.push('reestablish');
+			send(peer, channel);
+		};
+		await alice.node.connectPeer(s.bob.node.getNodeId(), '127.0.0.1', s.port);
+		await waitFor(() => held(alice, s.channelId), 'the hold after the start');
+		await waitFor(() => sequence.includes('reestablish'), 'the reestablish');
+		const coinRead = sequence.findIndex((e) => e.startsWith('history:'));
+		expect(coinRead).to.be.greaterThan(-1);
+		expect(coinRead).to.be.lessThan(sequence.indexOf('reestablish'));
+		const state = alice.node
+			.getChannelManager()
+			.getChannel(s.channelId)!
+			.getFullState();
+		expect(state.localCommitmentNumber).to.equal(s.adoptedAt);
+		expect(sent(alice, s.spliceHex)).to.equal(0);
+	});
+
+	it('restart: held across the restart and the reconnect', async () => {
+		const tag = `zcsc-restart-${Date.now()}`;
+		const s = await stage(tag);
+		await conflict(s);
+		await waitFor(() => held(s.alice, s.channelId), 'the full hold');
+		await stop(s.alice);
+		const alice = await start(tag, 'alice');
+		expect(held(alice, s.channelId), 'from the row').to.equal(true);
+		await alice.node.connectPeer(s.bob.node.getNodeId(), '127.0.0.1', s.port);
+		await waitFor(
+			() =>
+				alice.node.getChannelManager().getChannel(s.channelId)?.getState() ===
+				ChannelState.NORMAL,
+			'reestablished'
+		);
+		expect(held(alice, s.channelId)).to.equal(true);
+		await mine(2);
+		expect(held(alice, s.channelId)).to.equal(true);
+		expect(sent(alice, s.spliceHex)).to.equal(0);
+	});
+
+	it('reorg: the conflict back in the mempool keeps the hold; a block holding the splice lifts it, and both pay', async () => {
+		const s = await stage(`zcsc-reorg-${Date.now()}`);
+		const conflictTxid = await conflict(s);
+		await waitFor(
+			() => held(s.alice, s.channelId) && held(s.bob, s.channelId),
+			'the full hold on both'
+		);
+		const info = (await bitcoinRpc('getrawtransaction', [
+			conflictTxid,
+			true
+		])) as { blockhash: string };
+		await bitcoinRpc('invalidateblock', [info.blockhash]);
+		await sleep(3000);
+		const mempool = (await bitcoinRpc('getrawmempool')) as string[];
+		expect(mempool, 'the conflict is back in the mempool').to.include(
+			conflictTxid
+		);
+		expect(held(s.alice, s.channelId), 'kept at invalidateblock').to.equal(
+			true
+		);
+		expect(held(s.bob, s.channelId)).to.equal(true);
+
+		const address = (await bitcoinRpc('getnewaddress')) as string;
+		await bitcoinRpc('generateblock', [address, [s.spliceHex]]);
+		for (const n of [s.alice, s.bob]) {
+			await waitFor(
+				() => !held(n, s.channelId),
+				'the lift at the splice block'
+			);
+		}
+		await mine(1);
+		const pay = async (from: INode, to: INode): Promise<void> => {
+			const invoice = to.node.createInvoice({
+				amountMsat: 5_000_000n,
+				description: 'after the lift'
+			});
+			const paid = from.node.sendPayment(invoice.bolt11);
+			await from.node.waitForPayment(paid.paymentHash, 30_000);
+		};
+		await pay(s.alice, s.bob);
+		await pay(s.bob, s.alice);
+	});
+});

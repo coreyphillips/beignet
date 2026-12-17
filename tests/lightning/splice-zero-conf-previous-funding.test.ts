@@ -991,15 +991,30 @@ describe('A zero-conf splice keeps the earlier commitment (issue #2248, part a)'
 	it('a5 the downgrade: a d8f70d3f build writes each entry back as its txid and txHex alone, and this build then reads nothing kept', () => {
 		// docs/SPLICE-LOCK-DEPTH.md section 3. A d8f70d3f build maps each
 		// entry to its txid and txHex (serialization.ts at d8f70d3f, lines
-		// 1160-1165 and 1840-1845), so its next write drops the member (the
-		// contract review's probe R5 read and wrote such an entry there and
-		// printed ["txid","txHex"]). Read back by this build, that entry keeps
-		// nothing: the earlier commitment is lost, never invented.
+		// 1160-1165 and 1840-1845), so its next write drops the members (the
+		// contract review's probe R5 read and wrote such an entry, carrying
+		// `previous` and the held `conflict` of #2248 part b, and printed
+		// ["txid","txHex"]). Read back by this build, that entry keeps
+		// nothing: the earlier commitment and the hold are lost, never
+		// invented.
 		const r = recordedSplice({ zeroConf: true });
 		complete(r.channel);
-		const downgraded = JSON.parse(
+		const written = JSON.parse(
 			JSON.stringify(serializeChannelState(r.channel.getFullState()))
 		);
+		written.unconfirmedSpliceTxs[0].conflict = {
+			txid: crypto.randomBytes(32).toString('hex'),
+			inputIndex: 1,
+			height: 195,
+			at: 1_765_000_000_000
+		};
+		expect(Object.keys(written.unconfirmedSpliceTxs[0]).sort()).to.deep.equal([
+			'conflict',
+			'previous',
+			'txHex',
+			'txid'
+		]);
+		const downgraded = JSON.parse(JSON.stringify(written));
 		downgraded.unconfirmedSpliceTxs = downgraded.unconfirmedSpliceTxs.map(
 			(e: { txid: string; txHex: string }) => ({ txid: e.txid, txHex: e.txHex })
 		);
@@ -1007,6 +1022,7 @@ describe('A zero-conf splice keeps the earlier commitment (issue #2248, part a)'
 		expect(entriesOf(upgraded)).to.have.length(1);
 		expect(entriesOf(upgraded)[0].txid.equals(r.spliceTxid)).to.equal(true);
 		expect(entriesOf(upgraded)[0]).to.not.have.property('previous');
+		expect(entriesOf(upgraded)[0]).to.not.have.property('conflict');
 	});
 
 	it('a5 a malformed kept record is dropped on read: the entry and the channel row still load', () => {
