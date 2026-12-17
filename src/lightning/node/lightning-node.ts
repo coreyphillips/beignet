@@ -13264,6 +13264,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 		this.rearmLiftedSpliceClose(channelId, deadBefore);
+		// What a reestablish under the lifted hold skipped goes now, on a live
+		// connection, not at the next reconnect; out of this handler, once
+		// the confirmation is written.
+		if (deadBefore.length > 0 && !channel.isFundingConflictHeld()) {
+			setImmediate(() => {
+				if (!this._destroyed) {
+					this.channelManager.resumeAfterFundingConflictLift(channelId);
+				}
+			});
+		}
 		if (state.fundingTxid) {
 			retired = channel.clearRetainedFundingPayload() || retired;
 			this.deletePendingFundingTx(state.fundingTxid.toString('hex'));
@@ -13549,6 +13559,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				if (
 					state.lastCooperativeCloseTxHex &&
 					this._chainBackend &&
+					// A mutual close of a channel held on an adopted splice that
+					// can never confirm spends its dead output (issue #2248):
+					// nothing is published on it, a restart included.
+					!heldSpliceEntry(state) &&
 					// A direct backend broadcast is not covered by the watcher's own
 					// lifecycle gate, so it needs the node's.
 					this.isCurrentChainStartup(generation)
@@ -25304,6 +25318,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.parkQuiescentHtlc(channelId, htlcId, amountMsat, paymentHash);
 			return;
 		}
+		// The full hold of an adopted zero-conf splice that can never confirm
+		// (issue #2248) takes no update of ours, a fail-back included: a
+		// disposition made now would be refused and then lost, with nothing to
+		// send it once the hold lifts. Parked as for quiescence, and re-driven
+		// by the per-block retry once the channel can settle again
+		// (drainParkedQuiescentHtlcs asks canSettleHtlcs): an HTLC admitted
+		// under a hold is then failed back by its stamp below, any other is
+		// dispatched as it always was. Nothing is forwarded or settled
+		// meanwhile.
+		if (channel?.isFundingConflictHeld()) {
+			this.parkQuiescentHtlc(channelId, htlcId, amountMsat, paymentHash);
+			return;
+		}
 
 		// Issue #2098, step 8: a part of an asset set this node committed to
 		// settle is fulfilled, whoever dispatches it, and never failed: the
@@ -25523,18 +25550,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			policyCode = finalHop
 				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
 				: TEMPORARY_CHANNEL_FAILURE;
-		} else if (
-			htlcEntry.addedWhileFundingConflicted === true ||
-			channel?.isFundingConflictHeld() === true
-		) {
+		} else if (htlcEntry.addedWhileFundingConflicted === true) {
 			// An adopted zero-conf splice that can never confirm (issue #2248):
 			// this HTLC stands on a funding no commitment can spend, so
 			// settling it trades a preimage for nothing and forwarding it pays
 			// real value out against it. One added under a hold, soft or full,
 			// is failed back even if the hold has lifted since, because the
-			// chain may hold it again; under the full hold nothing is
-			// forwarded or settled at all, and the fail-back itself waits, as
-			// every update of ours does, until the hold lifts.
+			// chain may hold it again. Under the full hold the dispatch is
+			// parked above, so nothing is forwarded or settled at all and this
+			// fail-back is decided once the hold lifts.
 			this.emitStructuredLog('htlc', 'refused_funding_conflict', {
 				channelId: channelId.toString('hex'),
 				htlcId: htlcId.toString(),
@@ -34559,6 +34583,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			) {
 				// Its row is not on disk, and for a total mismatch the committed
 				// parts are the only durable record (rejectMismatchedMppParts).
+				continue;
+			} else if (channel && !channel.canSettleHtlcs()) {
+				// A channel that cannot settle now (the full hold of issue #2248,
+				// or a disconnect) would only refuse the fail: kept owed, its
+				// secret with it, for the block or reestablish that can carry it.
 				continue;
 			} else if (owed.fail()) {
 				this.owedHeldForwardFailures.delete(key);
@@ -44296,6 +44325,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.chainWatcher?.unwatchSpliceInputs(channelId, spliceTxid);
 		this.armAdoptedSpliceInputWatches(channelId, channel.getFullState());
 		this.rearmLiftedSpliceClose(channelId, deadBefore);
+		// What the reestablish under the hold skipped goes now, on a live
+		// connection, not at the next reconnect.
+		this.channelManager.resumeAfterFundingConflictLift(channelId);
 	}
 
 	/**
@@ -47572,6 +47604,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					) {
 						continue;
 					}
+					// An adopted zero-conf splice that can never confirm (issue #2248):
+					// nothing of the channel can be mined, so no close is tried. Asked
+					// before the recency hold, whose exit (an acknowledged force close)
+					// this refusal closes too.
+					if (
+						this.skipAutoCloseFundingConflict(
+							state,
+							channelId,
+							key,
+							htlc,
+							'HTLC_CLAIM_FORCE_CLOSE',
+							blockHeight
+						)
+					) {
+						continue;
+					}
 					// The recency hold gets its own arm so the skip can say so on
 					// the same event stream the close would have used (issue #907):
 					// a peer can park this row here with HTLCs already on it, and
@@ -47587,20 +47635,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							'HTLC_CLAIM_FORCE_CLOSE',
 							blockHeight
 						);
-						continue;
-					}
-					// An adopted zero-conf splice that can never confirm (issue #2248):
-					// nothing of the channel can be mined, so no close is tried.
-					if (
-						this.skipAutoCloseFundingConflict(
-							state,
-							channelId,
-							key,
-							htlc,
-							'HTLC_CLAIM_FORCE_CLOSE',
-							blockHeight
-						)
-					) {
 						continue;
 					}
 					if (
@@ -47706,6 +47740,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						) {
 							continue;
 						}
+						// An adopted zero-conf splice that can never confirm (issue #2248):
+						// nothing of the channel can be mined, so no close is tried. Asked
+						// before the recency hold, whose exit (an acknowledged force close)
+						// this refusal closes too.
+						if (
+							this.skipAutoCloseFundingConflict(
+								state,
+								channelId,
+								key,
+								htlc,
+								'FORWARD_TIMEOUT_FORCE_CLOSE',
+								blockHeight
+							)
+						) {
+							continue;
+						}
 						// The recency hold announces the disarmed deadline (issue
 						// #907), as the claim arm above does.
 						if (
@@ -47722,20 +47772,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								'FORWARD_TIMEOUT_FORCE_CLOSE',
 								blockHeight
 							);
-							continue;
-						}
-						// An adopted zero-conf splice that can never confirm (issue #2248):
-						// nothing of the channel can be mined, so no close is tried.
-						if (
-							this.skipAutoCloseFundingConflict(
-								state,
-								channelId,
-								key,
-								htlc,
-								'FORWARD_TIMEOUT_FORCE_CLOSE',
-								blockHeight
-							)
-						) {
 							continue;
 						}
 						if (
@@ -47761,6 +47797,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						);
 						break; // channel is closing; stop scanning it
 					}
+					// No off-chain fail can leave a channel that cannot settle (the
+					// full hold of issue #2248 refuses every update of ours, and a
+					// disconnected channel takes none either): the fail waits for
+					// the block that can carry it, the onion secret kept, so it
+					// then carries a reason the payer can read, and no refusal is
+					// raised on every block meanwhile.
+					if (!channel.canSettleHtlcs()) continue;
 					// Issue #2098, step 5: a forward with an asset leg whose
 					// outgoing leg has failed goes back through its own path, with
 					// its link, as scanForwardTimeouts sends it.
@@ -48085,6 +48128,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				) {
 					continue;
 				}
+				// An adopted zero-conf splice that can never confirm (issue #2248):
+				// nothing of the channel can be mined, so no close is tried. Asked
+				// before the recency hold, whose exit (an acknowledged force close)
+				// this refusal closes too.
+				if (
+					this.skipAutoCloseFundingConflict(
+						state,
+						channelId,
+						key,
+						htlc,
+						'FORWARD_TIMEOUT_FORCE_CLOSE',
+						blockHeight
+					)
+				) {
+					continue;
+				}
 				// The recency hold announces the disarmed deadline (issue #907),
 				// as the arms in scanExpiringHtlcs do.
 				if (
@@ -48101,20 +48160,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						'FORWARD_TIMEOUT_FORCE_CLOSE',
 						blockHeight
 					);
-					continue;
-				}
-				// An adopted zero-conf splice that can never confirm (issue #2248):
-				// nothing of the channel can be mined, so no close is tried.
-				if (
-					this.skipAutoCloseFundingConflict(
-						state,
-						channelId,
-						key,
-						htlc,
-						'FORWARD_TIMEOUT_FORCE_CLOSE',
-						blockHeight
-					)
-				) {
 					continue;
 				}
 				if (
@@ -49763,6 +49808,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					) {
 						continue;
 					}
+					// An adopted zero-conf splice that can never confirm (issue #2248):
+					// nothing of the channel can be mined, so no close is tried. Asked
+					// before the recency hold, whose exit (an acknowledged force close)
+					// this refusal closes too.
+					if (
+						this.skipAutoCloseFundingConflict(
+							state,
+							channelId,
+							key,
+							htlc,
+							'HTLC_EXPIRY_FORCE_CLOSE',
+							blockHeight
+						)
+					) {
+						continue;
+					}
 					// The recency hold announces the disarmed deadline (issue
 					// #907): this value is ours, and past the expiry the
 					// downstream claims it with the preimage while this node
@@ -49778,20 +49839,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							'HTLC_EXPIRY_FORCE_CLOSE',
 							blockHeight
 						);
-						continue;
-					}
-					// An adopted zero-conf splice that can never confirm (issue #2248):
-					// nothing of the channel can be mined, so no close is tried.
-					if (
-						this.skipAutoCloseFundingConflict(
-							state,
-							channelId,
-							key,
-							htlc,
-							'HTLC_EXPIRY_FORCE_CLOSE',
-							blockHeight
-						)
-					) {
 						continue;
 					}
 					if (

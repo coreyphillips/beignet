@@ -363,7 +363,8 @@ that can never confirm:
   nothing more: our proposals are refused with the same text, the peer's
   `closing_signed`, `closing_complete` and `closing_sig` get a warning and a
   disconnect (`Refusing <message>: C`), and a reconnect resumes no
-  negotiation. A recorded mutual close on the dead output is not rebroadcast;
+  negotiation. A recorded mutual close on the dead output is not rebroadcast,
+  by `rebroadcastClose` or at a restart;
 - force close: `Cannot force close: C, so a commitment on it cannot be mined`,
   after the never-broadcast refusals of a stale or revoked state. No reason
   passes it, the operator's (`'user'`) and `acceptStaleStateRisk` included,
@@ -382,6 +383,11 @@ stays.
 After each `channel_reestablish` the peer receives one channel-scoped
 `warning` per connection: `C; this node signs no new commitments on this
 channel`.
+
+When the full hold lifts on a live connection, what a `channel_reestablish`
+under it held back goes at once rather than at the next reconnect: a
+`commitment_signed` owed to the peer, the settles owed on the channel, the
+restore repair and a close negotiation under way.
 
 **HTLCs while held.**
 
@@ -403,12 +409,20 @@ channel`.
   peer offered after the adoption exists only on the dead output and is lost
   whatever happens; one offered before it is lost unless the peer closes the
   earlier funding or cooperates.
+- A received HTLC that becomes irrevocably committed under the full hold (the
+  peer's `revoke_and_ack` for a round signed before it) is neither forwarded,
+  settled nor failed while held. Once the hold lifts, one admitted under a
+  hold is failed back and any other is handled as on any channel.
 
 **Residuals.** A held downstream channel can force close healthy upstream
 channels at their HTLC deadlines, as above. A peer without this change keeps
 offering updates and meets a warning and a disconnect on each
-`commitment_signed`. Closing on the earlier funding, where that is safe,
-follows in a later release (issue #2248); until then the hold is the answer.
+`commitment_signed`. A held channel left in SHUTTING_DOWN ends every
+connection to that peer right after `channel_reestablish`, for all its
+channels with us: both sides retransmit `shutdown` at a reconnect, and the
+peer's meets a warning and a disconnect. Closing on the earlier funding,
+where that is safe, follows in a later release (issue #2248); until then the
+hold is the answer.
 
 ### What the node reports
 

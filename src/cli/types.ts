@@ -2000,7 +2000,8 @@ export interface BeignetNodeEvents {
 	/**
 	 * The channel can take a new HTLC again: it reached NORMAL on
 	 * channel_ready, finished reestablishing on a reconnect, a splice locked
-	 * or unwound, or its funding quarantine lifted. Fires on every reconnect.
+	 * or unwound, its funding quarantine lifted, or the hold of an adopted
+	 * zero-conf splice lifted (issue #2248). Fires on every reconnect.
 	 * The payment queues start and retry on it (issue #967).
 	 */
 	'channel:usable': (data: {

@@ -63,6 +63,9 @@ import {
 	constructOnionPacket,
 	encodeOnionPacket
 } from '../../src/lightning/onion/construct';
+import { decryptFailureMessage } from '../../src/lightning/onion/failures';
+import { EXPIRY_TOO_SOON } from '../../src/lightning/onion/types';
+import { decodeUpdateFailHtlcMessage } from '../../src/lightning/message/channel-update';
 import { serializeChannelState } from '../../src/lightning/storage/serialization';
 import { BeignetNode } from '../../src/cli/beignet-node';
 import { makeNodeConfig } from './helpers/loopback-nodes';
@@ -930,6 +933,52 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		n.destroy();
 	});
 
+	it('r1 a received HTLC made irrevocable under the full hold is decided once the hold lifts, not dropped', async () => {
+		const n = await nodes(2248_217);
+		// Bob pays alice before any hold; bob's last revoke_and_ack, the one
+		// that makes the add irrevocable at alice, is held back.
+		n.drop = (from, type): boolean =>
+			from === 'b' && type === MessageType.REVOKE_AND_ACK;
+		const hash = bobPaysAlice(n, 2_000_000n);
+		await tick(60);
+		expect(n.dropped.map((m) => m.type)).to.deep.equal([
+			MessageType.REVOKE_AND_ACK
+		]);
+		const entry = [...n.channel().getFullState().htlcs.values()].find((h) =>
+			h.paymentHash.equals(hash)
+		)!;
+		expect(
+			entry.addedWhileFundingConflicted,
+			'admitted before any hold'
+		).to.equal(undefined);
+		await fullHold(n);
+		// The revoke arrives under the hold: the add is irrevocable, and
+		// nothing of ours answers it while held.
+		n.drop = (): boolean => false;
+		for (const m of n.dropped.splice(0)) n.deliver(m);
+		await tick(60);
+		const answered = (): number =>
+			n.wire.log.filter(
+				(m) =>
+					m.from === 'a' &&
+					(m.type === MessageType.UPDATE_FULFILL_HTLC ||
+						m.type === MessageType.UPDATE_FAIL_HTLC)
+			).length;
+		expect(answered(), 'nothing while held').to.equal(0);
+		// The chain shows the splice: the hold lifts on the live connection.
+		n.backend.setHistory(n.coinScriptHash, [
+			{ txid: n.coin.parent.getId(), height: 100 },
+			{ txid: n.spliceTxid, height: 0 }
+		]);
+		await blocks(n, 202, 203);
+		expect(n.channel().fundingConflict(), 'lifted').to.equal(null);
+		expect(
+			answered(),
+			'decided once the hold lifts, not left to its expiry'
+		).to.equal(1);
+		n.destroy();
+	});
+
 	it("r2 the peer's commitment_signed, plain and batched: a warning and a disconnect, no revoke_and_ack, nothing written", () => {
 		const s = setup(2248_221);
 		const { p } = s;
@@ -1510,7 +1559,19 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		});
 		node.dispatchIncomingHtlc(n.channelId, 9n, 3_000_000n, inv.paymentHash);
 		await tick(40);
-		expect(logsOf(n, 'refused_funding_conflict')).to.have.length(1);
+		expect(
+			logsOf(n, 'refused_funding_conflict'),
+			'parked, decided once the hold lifts'
+		).to.have.length(0);
+		expect(
+			(
+				n.alice as unknown as {
+					parkedQuiescentHtlcs: Map<string, Array<{ htlcId: bigint }>>;
+				}
+			).parkedQuiescentHtlcs
+				.get(n.channelId.toString('hex'))
+				?.map((e) => e.htlcId)
+		).to.deep.equal([9n]);
 		expect(
 			n.wire.log.filter(
 				(m) =>
@@ -1529,6 +1590,27 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 			error: `Cannot rebroadcast the close: ${C}, so no close of it can be mined`
 		});
 		expect(n.backend.attempts.length).to.equal(before);
+		n.destroy();
+	});
+
+	it('r5 a restart publishes no mutual close of a held channel: the close on the dead output stays off the network', async () => {
+		const n = await nodes(2248_255);
+		await fullHold(n);
+		// A mutual close on the splice's output, agreed before the hold and
+		// never mined: the row is CLOSED and carries the signed close.
+		const f1 = n.channel().getFullState();
+		const close = spendOf(n.spliceTxid, f1.fundingOutputIndex).toHex();
+		writableState(n.channel()).state = ChannelState.CLOSED;
+		writableState(n.channel()).lastCooperativeCloseTxHex = close;
+		expect(n.channel().fundingConflict(), 'held').to.not.equal(null);
+		const before = n.backend.attempts.length;
+		// What a start runs for every stored channel.
+		await n.alice.restoreChainWatches();
+		await tick(40);
+		expect(
+			n.backend.attempts.slice(before),
+			'nothing published on the dead output'
+		).to.not.include(close);
 		n.destroy();
 	});
 
@@ -1567,6 +1649,73 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		n.destroy();
 	});
 
+	it('r5 a hold that lifts on a live connection sends what it held back: an owed commitment_signed goes out without a reconnect, by either lift', async () => {
+		for (const [seed, lift] of [
+			[2248_256, 'splice-seen'],
+			[2248_257, 'funding-watch']
+		] as const) {
+			const n = await nodes(seed);
+			const am = n.alice.getChannelManager();
+			const bm = n.bob.getChannelManager();
+			// Crossed rounds: alice's add and commitment_signed wait on the wire
+			// while bob adds and signs, so alice revokes for bob's add with her
+			// own commitment_signed unrevoked, and owes the signature that covers
+			// bob's add until bob's revoke_and_ack comes.
+			n.drop = (from): boolean => from === 'a';
+			for (const m of [am, bm]) {
+				const added = m.addHtlc(
+					n.channelId,
+					1_000_000n,
+					sha(crypto.randomBytes(32)),
+					500,
+					crypto.randomBytes(1366)
+				);
+				expect(added.ok, added.ok ? '' : added.error).to.equal(true);
+			}
+			await tick(40);
+			expect(n.channel().needsCommitment(), 'owed').to.equal(true);
+			// Alice's messages reach bob in order; bob's answers wait on the wire.
+			n.drop = (from): boolean => from === 'b';
+			for (const m of n.dropped.splice(0)) n.deliver(m);
+			await tick(40);
+			await fullHold(n);
+			// Bob's revoke_and_ack arrives under the hold and is taken; nothing is
+			// signed. His commitment_signed stays on the wire.
+			const revoke = n.dropped.findIndex(
+				(m) => m.type === MessageType.REVOKE_AND_ACK
+			);
+			expect(revoke).to.be.greaterThan(-1);
+			n.deliver(n.dropped.splice(revoke, 1)[0]);
+			await tick(40);
+			expect(n.channel().needsCommitment(), 'still owed').to.equal(true);
+			const signed = (): number =>
+				n.wire.log.filter(
+					(m) => m.from === 'a' && m.type === MessageType.COMMITMENT_SIGNED
+				).length;
+			const before = signed();
+			// The chain shows the splice: the hold lifts, the connection stays up.
+			if (lift === 'splice-seen') {
+				n.backend.setHistory(n.coinScriptHash, [
+					{ txid: n.coin.parent.getId(), height: 100 },
+					{ txid: n.spliceTxid, height: 0 }
+				]);
+				await blocks(n, 202);
+			} else {
+				n.alice
+					.getChainWatcher()!
+					.emit('funding:confirmed', n.channelId, n.spliceTxid);
+				await tick(80);
+			}
+			expect(n.channel().fundingConflict(), lift).to.equal(null);
+			expect(n.channel().getState()).to.equal(ChannelState.NORMAL);
+			expect(
+				signed(),
+				`the owed commitment_signed, at the ${lift} lift`
+			).to.equal(before + 1);
+			n.destroy();
+		}
+	});
+
 	it('r5 the startup CPFP rearm of a close on the dead funding meets the refusal and returns quietly', async () => {
 		const n = await nodes(2248_253);
 		// A close of ours on the splice's output, before the hold.
@@ -1599,6 +1748,119 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		expect(errors).to.deep.equal([]);
 		expect(n.errors.length).to.equal(errorsBefore);
 		expect(ch.getState()).to.equal(ChannelState.FORCE_CLOSED);
+		// A restart's restore of the row offers nothing on the dead output.
+		const spendsF1 = (raw: Buffer | string): boolean =>
+			(typeof raw === 'string'
+				? bitcoin.Transaction.fromHex(raw)
+				: bitcoin.Transaction.fromBuffer(raw)
+			).ins.some((i) => display(Buffer.from(i.hash)) === n.spliceTxid);
+		const attempts = n.backend.attempts.length;
+		await n.alice.restoreChainWatches();
+		await tick(80);
+		expect(broadcasts.filter(spendsF1)).to.deep.equal([]);
+		expect(n.backend.attempts.slice(attempts).filter(spendsF1)).to.deep.equal(
+			[]
+		);
+		n.destroy();
+	});
+
+	it('r5 nothing is failed off chain while held: the margin fail and an owed refund wait and raise nothing, and the fail sent after the lift carries a readable reason', async () => {
+		const n = await nodes(2248_258);
+		await fullHold(n);
+		const idHex = n.channelId.toString('hex');
+		const node = n.alice as unknown as {
+			receivedHtlcSharedSecrets: Map<string, Buffer>;
+			owedHeldForwardFailures: Map<
+				string,
+				{ inChannelIdHex: string; fail: () => boolean }
+			>;
+		};
+		// An inbound HTLC at the safety margin, dispatched long ago, with no
+		// preimage and no forward: the margin fails it off chain. Its onion
+		// secret is what makes the fail readable to the payer.
+		const secret = crypto.randomBytes(32);
+		writableState(n.channel()).htlcs.set('received-90', {
+			id: 90n,
+			amountMsat: 2_000_000n,
+			paymentHash: crypto.randomBytes(32),
+			cltvExpiry: 208,
+			onionRoutingPacket: Buffer.alloc(1366),
+			direction: HtlcDirection.RECEIVED,
+			state: HtlcState.COMMITTED
+		});
+		node.receivedHtlcSharedSecrets.set(`${idHex}:90`, secret);
+		// And a held-forward refund owed on another inbound HTLC.
+		writableState(n.channel()).htlcs.set('received-91', {
+			id: 91n,
+			amountMsat: 2_000_000n,
+			paymentHash: crypto.randomBytes(32),
+			cltvExpiry: 400,
+			onionRoutingPacket: Buffer.alloc(1366),
+			direction: HtlcDirection.RECEIVED,
+			state: HtlcState.COMMITTED
+		});
+		let owedTries = 0;
+		node.owedHeldForwardFailures.set(`${idHex}:91`, {
+			inChannelIdHex: idHex,
+			fail: (): boolean => {
+				owedTries++;
+				return false;
+			}
+		});
+		const refused = (): ILightningError[] =>
+			n.errors.filter((e) => e.message.startsWith('Cannot fail HTLC'));
+		await blocks(n, 202, 203);
+		expect(refused(), 'no refusal raised on every block').to.deep.equal([]);
+		expect(owedTries, 'the owed refund waits').to.equal(0);
+		expect(node.receivedHtlcSharedSecrets.get(`${idHex}:90`)).to.deep.equal(
+			secret
+		);
+		// The hold lifts; alice's messages are kept off the wire, bob knows
+		// neither HTLC.
+		n.drop = (from): boolean => from === 'a';
+		n.backend.setHistory(n.coinScriptHash, [
+			{ txid: n.coin.parent.getId(), height: 100 },
+			{ txid: n.spliceTxid, height: 0 }
+		]);
+		await blocks(n, 204);
+		expect(n.channel().fundingConflict(), 'lifted').to.equal(null);
+		await blocks(n, 205);
+		expect(owedTries, 'tried once the channel can settle').to.be.greaterThan(0);
+		const fail = n.dropped.find(
+			(m) =>
+				m.type === MessageType.UPDATE_FAIL_HTLC &&
+				decodeUpdateFailHtlcMessage(m.payload).id === 90n
+		);
+		expect(fail, 'the margin fail, after the lift').to.not.equal(undefined);
+		const decrypted = decryptFailureMessage(
+			[secret],
+			decodeUpdateFailHtlcMessage(fail!.payload).reason
+		);
+		expect(decrypted?.failure.failureCode, 'readable').to.equal(
+			EXPIRY_TOO_SOON
+		);
+		n.destroy();
+	});
+
+	it('r5 a row both restored unproven and held names the hold of the splice and its exit, not the acknowledged force close', async () => {
+		const n = await nodes(2248_259);
+		const C = await fullHold(n);
+		writableState(n.channel()).restoreRecencyUnproven = true;
+		writableState(n.channel()).htlcs.set('offered-78', {
+			id: 78n,
+			amountMsat: 5_000_000n,
+			paymentHash: crypto.randomBytes(32),
+			cltvExpiry: 150,
+			onionRoutingPacket: Buffer.alloc(1366),
+			direction: HtlcDirection.OFFERED,
+			state: HtlcState.COMMITTED
+		});
+		await blocks(n, 202);
+		const held = n.errors.filter((e) => e.code === 'HTLC_DEADLINE_HELD');
+		expect(held).to.have.length(1);
+		expect(held[0].message).to.include(`is held: ${C}, so this node`);
+		expect(held[0].message).to.include('(funding-conflict hold)');
+		expect(held[0].message).to.not.include('acceptStaleStateRisk');
 		n.destroy();
 	});
 

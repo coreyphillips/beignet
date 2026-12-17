@@ -11592,6 +11592,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// channel the automatic close that would otherwise end it is refused
 		// (issue #469). The one-shot guard is unchanged: the repair is still
 		// armed at restore and fires once.
+		this._settleAfterReestablish(channel);
+	}
+
+	/**
+	 * The settle tail of a completed reestablish (see handleReestablishMsg),
+	 * for a channel that can settle: the restore repair, the
+	 * channel:reestablished passes, the deferred settles and a durably owed
+	 * commitment_signed.
+	 */
+	private _settleAfterReestablish(channel: Channel): void {
 		if (channel.canSettleHtlcs()) {
 			this.emitRestoreRepairOnce(
 				channel.getChannelId() ?? channel.getTemporaryChannelId()
@@ -11627,6 +11637,28 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			) {
 				this.autoSignAndSendCommitment(reestablishedId);
 			}
+		}
+	}
+
+	/**
+	 * A channel held on an adopted splice that can never confirm (issue
+	 * #2248) answers canSettleHtlcs false, so a reestablish under the hold
+	 * skipped its settle tail, and the hold kept a close negotiation from
+	 * starting. When the hold lifts on a connection whose reestablish has
+	 * completed, nothing else runs them before the next reconnect: run them
+	 * now. A channel still awaiting reestablish is left to that reestablish.
+	 */
+	resumeAfterFundingConflictLift(channelId: Buffer): void {
+		const idHex = channelId.toString('hex');
+		const channel = this.channels.get(idHex);
+		if (!channel || channel.isFundingConflictHeld()) return;
+		this._settleAfterReestablish(channel);
+		const peerPubkey = this.channelPeers.get(idHex);
+		if (!peerPubkey) return;
+		if (channel.getState() === ChannelState.NEGOTIATING_CLOSING) {
+			this.startClosingNegotiation(peerPubkey, channel);
+		} else if (channel.getState() === ChannelState.SHUTTING_DOWN) {
+			this.maybeStartClosingNegotiation(peerPubkey, channel);
 		}
 	}
 

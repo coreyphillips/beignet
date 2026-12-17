@@ -8669,6 +8669,7 @@ export class Channel {
 	 * `depth` deep, below the full hold's depth. Only the node's own chain
 	 * reads call this; nothing persists it. New HTLCs are refused both ways
 	 * and nothing else is.
+	 * @internal
 	 */
 	setFundingConflictSeen(
 		seen: { spliceTxid: string; depth: number } | null
@@ -8743,6 +8744,7 @@ export class Channel {
 	 * connection, sent after reestablish; our channel_reestablish itself is
 	 * unchanged. Empty when nothing is held or the warning already went on
 	 * this connection.
+	 * @internal
 	 */
 	takeFundingConflictWarning(): ChannelAction[] {
 		const reason = fundingConflictReason(this._state);

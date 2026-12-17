@@ -1002,6 +1002,70 @@ describe('Restored queue entries wait for a channel that can carry an HTLC (issu
 		).to.equal('queued');
 	});
 
+	// Issue #2248: a channel held on an adopted zero-conf splice that can
+	// never confirm is no channel to wait for, and a lifted hold says it is
+	// usable again.
+	it('does not wait on a channel held on an adopted splice that can never confirm, and a lifted hold announces the channel usable (issue #2248)', async () => {
+		const channel = injectReestablishingChannel(ChannelState.NORMAL);
+		const state = (
+			channel as unknown as {
+				_state: {
+					unconfirmedSpliceTxs?: Array<Record<string, unknown>>;
+				};
+			}
+		)._state;
+		const spliceTxid = crypto.randomBytes(32);
+		state.unconfirmedSpliceTxs = [
+			{
+				txid: spliceTxid,
+				txHex: '00',
+				conflict: {
+					txid: 'cd'.repeat(32),
+					inputIndex: 1,
+					height: 195,
+					at: Date.now()
+				}
+			}
+		];
+		expect(channel.isFundingConflictHeld()).to.equal(true);
+		await node.getNode().waitForReady(1_000);
+		let runs = 0;
+		node.whenReadyToPay(() => runs++);
+		await settle();
+		expect(runs, 'nothing to wait for: the payment fails on its own').to.equal(
+			1
+		);
+
+		let usable = 0;
+		node.on('channel:usable', () => usable++);
+		const spliceHex = Buffer.from(spliceTxid).reverse().toString('hex');
+		// The full hold lifts: the chain shows the splice.
+		expect(channel.clearAdoptedSpliceConflict(spliceHex)).to.equal(true);
+		node.getNode().emit('splice:funding-conflict-cleared', {
+			channelId: channel.getChannelId()!,
+			spliceTxid: spliceHex,
+			conflictTxid: 'cd'.repeat(32)
+		});
+		await settle();
+		expect(usable, 'at the full hold lifting').to.equal(1);
+		// The soft hold, below six confirmations, lifts.
+		channel.setFundingConflictSeen({ spliceTxid: spliceHex, depth: 2 });
+		expect(channel.acceptsNewHtlcs()).to.equal(false);
+		channel.setFundingConflictSeen(null);
+		node.getNode().emit('log', {
+			category: 'splice',
+			action: 'adopted_conflict_soft_cleared',
+			timestamp: Date.now(),
+			data: {
+				channelId: channel.getChannelId()!.toString('hex'),
+				spliceTxid: spliceHex,
+				reason: 'mempool'
+			}
+		});
+		await settle();
+		expect(usable, 'at the soft hold lifting').to.equal(2);
+	});
+
 	// Review round 2 (P3).
 	it('announces no channel:usable while a capsule restore rebuilds the node', async () => {
 		const channel = injectReestablishingChannel(ChannelState.NORMAL);

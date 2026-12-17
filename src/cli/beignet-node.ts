@@ -151,7 +151,10 @@ import type {
 	ICompositeSpliceStageEvent
 } from '../lightning/node/composite-splice-engine';
 import type { ICompositeSpliceRecord } from '../lightning/channel/composite-splice-record';
-import { conflictedLocalBalanceMsat } from '../lightning/channel/channel-helpers';
+import {
+	conflictedLocalBalanceMsat,
+	heldSpliceEntry
+} from '../lightning/channel/channel-helpers';
 import {
 	compositeSpliceStageAtLeast,
 	compositeSpliceStageIsTerminal
@@ -2574,7 +2577,9 @@ const CLOSING_CHANNEL_STATES: ReadonlySet<ChannelState> = new Set([
 /**
  * Whether a channel can still come to take a new HTLC (issue #967): one that
  * is closing, closed or failed cannot, looked through a pending reestablish,
- * and neither can one under a recency hold, which ends only in a close.
+ * and neither can one under a recency hold, which ends only in a close. Nor
+ * one held on an adopted splice that can never confirm (issue #2248): only
+ * the chain lifts that hold, so a payment fails at once rather than wait.
  */
 function canBecomeUsable(channel: Channel): boolean {
 	const st = channel.getFullState();
@@ -2582,7 +2587,11 @@ function canBecomeUsable(channel: Channel): boolean {
 		st.state === ChannelState.AWAITING_REESTABLISH && st.preReestablishState
 			? st.preReestablishState
 			: st.state;
-	return !CLOSING_CHANNEL_STATES.has(effective) && !isRecencyUnproven(st);
+	return (
+		!CLOSING_CHANNEL_STATES.has(effective) &&
+		!isRecencyUnproven(st) &&
+		heldSpliceEntry(st) === null
+	);
 }
 
 /**
@@ -4724,18 +4733,27 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// usable where the reestablish could not (still SPLICING then, or a
 		// taproot channel parked until splice_locked). One channel grown by
 		// splice is the whole of a typical wallet.
+		// A held splice that the chain shows after all lifts its channel's hold
+		// (issue #2248).
 		for (const event of [
 			'splice:complete',
 			'splice:aborted',
-			'splice:reverted'
+			'splice:reverted',
+			'splice:funding-conflict-cleared'
 		] as const) {
 			this.node.on(event, (data: { channelId: Buffer }) =>
 				announceUsable(data.channelId)
 			);
 		}
-		// The funding quarantine lifting says so only in its structured log.
+		// The funding quarantine lifting says so only in its structured log, as
+		// does the soft hold of an adopted splice lifting (issue #2248).
 		this.node.on('log', (entry: IStructuredLog) => {
-			if (entry?.action !== 'funding_missing_quarantine_lifted') return;
+			if (
+				entry?.action !== 'funding_missing_quarantine_lifted' &&
+				entry?.action !== 'adopted_conflict_soft_cleared'
+			) {
+				return;
+			}
 			const idHex = entry.data?.channelId;
 			if (typeof idHex === 'string') announceUsable(Buffer.from(idHex, 'hex'));
 		});
