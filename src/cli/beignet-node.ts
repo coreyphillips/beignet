@@ -151,6 +151,7 @@ import type {
 	ICompositeSpliceStageEvent
 } from '../lightning/node/composite-splice-engine';
 import type { ICompositeSpliceRecord } from '../lightning/channel/composite-splice-record';
+import { conflictedLocalBalanceMsat } from '../lightning/channel/channel-helpers';
 import {
 	compositeSpliceStageAtLeast,
 	compositeSpliceStageIsTerminal
@@ -2510,6 +2511,27 @@ function requirePaymentHashHex(value: unknown, field = 'paymentHash'): Buffer {
 		);
 	}
 	return Buffer.from(value, 'hex');
+}
+
+/**
+ * A closing or errored channel's local balance as the daemon's errored and
+ * pending-close figures count it. A channel held on an adopted splice that
+ * can never confirm (issue #2248) counts on the funding the dead splice
+ * spent, as getBalance's conflictedBalanceMsat does: its live balance still
+ * holds what a splice-in added, whose other coins come back on chain as
+ * their pledges lapse, so the live figure would count them twice.
+ */
+function closingOrErroredLocalMsat(
+	node: LightningNode,
+	ch: { channelId: Buffer; localBalanceMsat: bigint; fundingConflict?: unknown }
+): bigint {
+	if (!ch.fundingConflict) return ch.localBalanceMsat;
+	const state = node
+		.getChannelManager()
+		.getChannel(ch.channelId)
+		?.getFullState();
+	const held = state ? conflictedLocalBalanceMsat(state) : null;
+	return held ? held.msat : ch.localBalanceMsat;
 }
 
 /**
@@ -8315,7 +8337,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			) {
 				continue;
 			}
-			totalMsat += ch.localBalanceMsat;
+			totalMsat += closingOrErroredLocalMsat(this.node, ch);
 		}
 		return Number(totalMsat / 1000n);
 	}
@@ -8443,7 +8465,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			// not a Lightning balance, errored or not.
 			if (ch.auxiliary) continue;
 			if (ch.state === ChannelState.ERRORED) {
-				totalMsat += ch.localBalanceMsat;
+				totalMsat += closingOrErroredLocalMsat(this.node, ch);
 			}
 		}
 		return Number(totalMsat / 1000n);

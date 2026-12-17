@@ -30,6 +30,7 @@ import {
 	ChainWatcher,
 	IChainBackend,
 	SPLICE_CONFLICT_DEPTH,
+	SpliceInputRead,
 	computeScriptHash
 } from '../../src/lightning/chain/chain-watcher';
 import { Channel } from '../../src/lightning/channel/channel';
@@ -391,6 +392,8 @@ interface IAdoptOptions {
 	noComplete?: boolean;
 	/** Run before splice:complete, after the adoption. */
 	beforeComplete?: (f: IFixture) => void;
+	/** The backend does not give the coin's own (parent) transaction. */
+	withholdParent?: boolean;
 }
 
 /** A zero-conf channel that adopted a splice carrying a coin input. */
@@ -430,7 +433,8 @@ async function adopt(
 		o.siblingInput ? [{ txid: f0Txid, vout: 1 }] : []
 	);
 	const conflict = spendOf(coin.getId(), 0);
-	backend.setTx(coin, splice, conflict);
+	backend.setTx(splice, conflict);
+	if (!o.withholdParent) backend.setTx(coin);
 	const coinScriptHash = computeScriptHash(coinScript);
 	if (o.history) {
 		backend.setHistory(coinScriptHash, o.history({ coin, splice, conflict }));
@@ -677,6 +681,38 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 		theirs.destroy();
 	});
 
+	it('d2 an input whose parent the server does not give is raised once, then only logged, until the parent appears', async () => {
+		const fx = await adopt(2248_014, {
+			history: conflictAt(195),
+			withholdParent: true
+		});
+		const missing = (): ILightningError[] =>
+			codes(fx.seen, 'CHAIN_WATCHER_ERROR').filter((e) =>
+				e.message.includes(fx.coin.getId())
+			);
+		const logged = (): number =>
+			fx.seen.logs.filter((l) => l.action === 'adopted_input_parent_missing')
+				.length;
+		// The first read at the adoption failed and said so in its own log.
+		expect(
+			fx.seen.logs.some((l) => l.action === 'adopted_conflict_read_failed')
+		).to.equal(true);
+		await blocks(fx, 201, 202, 203);
+		(
+			fx.alice.getChainWatcher() as unknown as { recheckAllWatches(): void }
+		).recheckAllWatches();
+		await tick();
+		expect(missing(), 'raised once, not on every block').to.have.length(1);
+		expect(logged()).to.equal(3);
+		expect(fx.channel().fundingConflict()).to.equal(null);
+		// The parent appears: the input is read again, and the conflict holds.
+		fx.backend.setTx(fx.coin);
+		await blocks(fx, 204);
+		expect(fx.channel().fundingConflict()).to.not.equal(null);
+		expect(missing()).to.have.length(1);
+		fx.destroy();
+	});
+
 	it('d3 nothing records below depth 6, for a mempool spend, any refusal text or absence: the rebroadcast continues (#756)', async () => {
 		const cases: Array<{
 			label: string;
@@ -863,6 +899,36 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 		fx.destroy();
 	});
 
+	it('d5 a held channel errored or force closed on the splice counts on the earlier funding in the daemon figures too', async () => {
+		const fx = await adopt(2248_045, { history: conflictAt(195) });
+		expect(fx.channel().fundingConflict()).to.not.equal(null);
+		const live = fx.channel().getFullState().localBalanceMsat;
+		const offset = entryOf(fx).previous!.localOffsetMsat;
+		expect(offset).to.equal(-40_000_000n);
+		const bn = Object.create(BeignetNode.prototype) as BeignetNode;
+		Object.assign(bn, {
+			node: fx.alice,
+			wallet: { getBalance: (): number => 0, transactions: {} }
+		});
+		const figures = bn as unknown as {
+			getErroredBalanceSats(): number;
+			getPendingCloseBalanceSats(): number;
+		};
+		// The splice-in's coins come back on chain as their pledges lapse, so
+		// neither figure may count them in the live balance as well.
+		const raw = writableState(fx.channel());
+		raw.state = ChannelState.ERRORED;
+		expect(figures.getErroredBalanceSats()).to.equal(
+			Number((live + offset) / 1000n)
+		);
+		raw.state = ChannelState.FORCE_CLOSED;
+		raw.closeSpendsFundingTxid = Buffer.from(fx.splice.getHash());
+		expect(figures.getPendingCloseBalanceSats()).to.equal(
+			Number((live + offset) / 1000n)
+		);
+		fx.destroy();
+	});
+
 	it('d6 the record round-trips through the row; a malformed one is dropped on read and the entry kept', () => {
 		const state = createOpenerState({
 			temporaryChannelId: crypto.randomBytes(32),
@@ -944,7 +1010,8 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 			seed: number,
 			dbPath: string,
 			tip: number,
-			sequence?: string[]
+			sequence?: string[],
+			prepare?: (backend: ChainBackend) => void
 		): {
 			alice: LightningNode;
 			backend: ChainBackend;
@@ -957,6 +1024,7 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 			const backend = new ChainBackend(tip, sequence);
 			backend.setTx(fx.coin, fx.splice, fx.conflict);
 			backend.setHistory(fx.coinScriptHash, conflictAt(195)(fx));
+			prepare?.(backend);
 			const config = makeNodeConfig(seed);
 			config.chainBackend = backend;
 			config.storage = storage;
@@ -1065,6 +1133,87 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 			r.storage.close();
 		});
 
+		it('a disconnect during the wait drops the peer: a read answering then sends nothing to it', async () => {
+			const { fx, dbPath } = await heldOnDisk(2248_054);
+			const r = restart(fx, 2248_054, dbPath, 0);
+			const ch = r.alice.getChannelManager().getChannel(fx.channelId)!;
+			await tick(80);
+			connect(r.alice, fx.bob);
+			await tick(40);
+			r.alice.getChannelManager().handlePeerDisconnected(fx.bob.getNodeId());
+			// The header comes with nobody connected: the read answers and the
+			// hold ends, owing nothing.
+			r.backend.block(201);
+			await tick(120);
+			expect(r.sent).to.not.include(MessageType.CHANNEL_REESTABLISH);
+			expect(ch.getState()).to.equal(ChannelState.AWAITING_REESTABLISH);
+			// The next connection reestablishes as it always has.
+			r.alice.getChannelManager().handlePeerReconnected(fx.bob.getNodeId());
+			await tick(40);
+			expect(r.sent).to.include(MessageType.CHANNEL_REESTABLISH);
+			r.alice.destroy();
+			fx.bob.destroy();
+			r.storage.close();
+		});
+
+		it('a disconnect during the wait drops the timer and the parked reestablish: the next connection waits on its own bound', async () => {
+			const { fx, dbPath } = await heldOnDisk(2248_055);
+			const r = restart(fx, 2248_055, dbPath, 0);
+			const ch = r.alice.getChannelManager().getChannel(fx.channelId)!;
+			(
+				r.alice.getChannelManager() as unknown as {
+					reestablishHoldMs: number;
+				}
+			).reestablishHoldMs = 400;
+			await tick(80);
+			// The peer's reestablish is parked on this connection, which then
+			// goes.
+			connect(r.alice, fx.bob);
+			fx.bob.getChannelManager().handlePeerReconnected(r.alice.getNodeId());
+			await tick(40);
+			r.alice.getChannelManager().handlePeerDisconnected(fx.bob.getNodeId());
+			// Past the first connection's bound: nothing fires for it.
+			await tick(600);
+			expect(r.sent).to.not.include(MessageType.CHANNEL_REESTABLISH);
+			expect(ch.getState()).to.equal(ChannelState.AWAITING_REESTABLISH);
+			// A new connection waits on its own bound, the read still pending.
+			r.alice.getChannelManager().handlePeerReconnected(fx.bob.getNodeId());
+			await tick(100);
+			expect(r.sent, 'still held').to.not.include(
+				MessageType.CHANNEL_REESTABLISH
+			);
+			// The read answers: ours goes, and the first connection's parked
+			// reestablish is not taken on this one.
+			r.backend.block(201);
+			await tick(120);
+			expect(r.sent).to.include(MessageType.CHANNEL_REESTABLISH);
+			expect(ch.getState(), 'no stale peer reestablish').to.equal(
+				ChannelState.AWAITING_REESTABLISH
+			);
+			r.alice.destroy();
+			fx.bob.destroy();
+			r.storage.close();
+		});
+
+		it('a first read that throws releases the wait', async () => {
+			const { fx, dbPath } = await heldOnDisk(2248_056);
+			const r = restart(fx, 2248_056, dbPath, 200, undefined, (b) => {
+				b.failHistory = true;
+			});
+			await tick(120);
+			connect(r.alice, fx.bob);
+			await tick(60);
+			expect(r.sent).to.include(MessageType.CHANNEL_REESTABLISH);
+			// The read failed (its log was written before this observer was
+			// attached), and the hold from the row stands.
+			expect(
+				r.alice.getChannelManager().getChannel(fx.channelId)!.fundingConflict()
+			).to.not.equal(null);
+			r.alice.destroy();
+			fx.bob.destroy();
+			r.storage.close();
+		});
+
 		it('the wait on not-ready is bounded, counted from the connection', async () => {
 			const { fx, dbPath } = await heldOnDisk(2248_053);
 			const r = restart(fx, 2248_053, dbPath, 0);
@@ -1088,6 +1237,72 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 			fx.bob.destroy();
 			r.storage.close();
 		});
+	});
+
+	it('d6 a first read overtaken by headers reads again at once, at most three times, then waits for the next header', async () => {
+		const fx = await adopt(2248_058);
+		const watcher = fx.alice.getChainWatcher()!;
+		const real = watcher.readSpliceInputsNow.bind(watcher);
+		let reads = 0;
+		const stub = watcher as unknown as {
+			readSpliceInputsNow: ChainWatcher['readSpliceInputsNow'];
+		};
+		// A tip is known, and every read is overtaken.
+		stub.readSpliceInputsNow = async (): Promise<SpliceInputRead[]> => {
+			reads++;
+			return [{ inputIndex: 1, outcome: 'not-ready' }];
+		};
+		const cm = fx.alice.getChannelManager();
+		const holds = (cm as unknown as { _reestablishHolds: Map<string, unknown> })
+			._reestablishHolds;
+		const idHex = fx.channelId.toString('hex');
+		cm.holdReestablish(fx.channelId);
+		const done = (
+			fx.alice as unknown as {
+				readAdoptedSpliceInputsFirst(id: Buffer, gate: boolean): Promise<void>;
+			}
+		).readAdoptedSpliceInputsFirst(fx.channelId, true);
+		await tick();
+		expect(reads, 'once, then three times at once').to.equal(4);
+		expect(holds.has(idHex), 'still waiting').to.equal(true);
+		// The next header: an answer, and the wait ends.
+		stub.readSpliceInputsNow = real;
+		fx.backend.block(201);
+		await done;
+		expect(reads).to.equal(4);
+		expect(holds.has(idHex)).to.equal(false);
+		fx.destroy();
+	});
+
+	it('d6 the restore releases the wait for a row it never reaches and when it is superseded', async () => {
+		const fx = await adopt(2248_057);
+		const node = fx.alice as unknown as {
+			_adoptedFirstReadPending: Set<string>;
+			chainStartupGeneration: number;
+		};
+		const cm = fx.alice.getChannelManager();
+		const holds = (cm as unknown as { _reestablishHolds: Map<string, unknown> })
+			._reestablishHolds;
+		const idHex = fx.channelId.toString('hex');
+		const hold = (): void => {
+			node._adoptedFirstReadPending.add(idHex);
+			cm.holdReestablish(fx.channelId);
+			expect(holds.has(idHex)).to.equal(true);
+		};
+		// A row the restore skips (an SCB-style row with no peer keys).
+		const raw = writableState(fx.channel());
+		const keys = raw.remoteBasepoints;
+		raw.remoteBasepoints = null;
+		hold();
+		await fx.alice.restoreChainWatches();
+		expect(holds.has(idHex), 'never reached').to.equal(false);
+		raw.remoteBasepoints = keys;
+		// A restore a newer start superseded returns before any row.
+		hold();
+		await fx.alice.restoreChainWatches(node.chainStartupGeneration - 1);
+		expect(holds.has(idHex), 'superseded').to.equal(false);
+		expect(node._adoptedFirstReadPending.size).to.equal(0);
+		fx.destroy();
 	});
 
 	it('d7 re-reading keeps on mempool, a shallow re-mine, absence with a refused offer and a throw; the record follows another spender', async () => {
@@ -1204,6 +1419,40 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 		fx.destroy();
 	});
 
+	it('d7 an offer refused through a fresh authorization on every block is raised once per hold and conflict, and logged each time', async () => {
+		const fx = await adopt(2248_064, { history: conflictAt(195) });
+		expect(fx.channel().fundingConflict()).to.not.equal(null);
+		fx.backend.setHistory(fx.coinScriptHash, [
+			{ txid: fx.coin.getId(), height: 100 }
+		]);
+		fx.backend.refuse = 'bad-txns-inputs-missingorspent';
+		const authorized = (
+			fx.alice as unknown as { authorizedSpliceBroadcasts: Set<string> }
+		).authorizedSpliceBroadcasts;
+		const before = fx.spliceAttempts();
+		for (const h of [201, 202, 203]) {
+			// No authorization held in this process (a restart, a refused
+			// barrier): each offer asks for its own.
+			authorized.clear();
+			await blocks(fx, h);
+		}
+		expect(fx.spliceAttempts(), 'offered on each block').to.equal(before + 3);
+		expect(
+			codes(fx.seen, 'BROADCAST_FAILED').filter(
+				(e) => e.txid === fx.spliceTxid
+			),
+			'raised once'
+		).to.have.length(1);
+		expect(
+			fx.seen.logs.filter((l) => l.action === 'adopted_conflict_offer_refused')
+				.length,
+			'logged every time'
+		).to.equal(3);
+		expect(watcherQueue(fx.alice).queued).to.not.include(fx.spliceTxid);
+		expect(fx.channel().fundingConflict()).to.not.equal(null);
+		fx.destroy();
+	});
+
 	it('d7 precedence, and the lifts: splice-confirmed over a confirmed conflict over splice-seen over mempool; the F1 funding watch', async () => {
 		const coinAt = (f: IFixture): { txid: string; height: number } => ({
 			txid: f.coin.getId(),
@@ -1250,6 +1499,103 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 			c.alice.getChainWatcher()!.spliceInputWatchesFor(c.channelId)
 		).to.deep.equal([]);
 		c.destroy();
+	});
+
+	it('d9 a lift re-arms the close of ours on the splice that the hold gave up, by either lift', async () => {
+		for (const [seed, lift] of [
+			[2248_095, 'splice-seen'],
+			[2248_096, 'funding-confirmed']
+		] as const) {
+			const fx = await adopt(seed, { history: conflictAt(195) });
+			expect(fx.channel().fundingConflict(), lift).to.not.equal(null);
+			const raw = writableState(fx.channel());
+			raw.state = ChannelState.FORCE_CLOSED;
+			raw.closeSpendsFundingTxid = Buffer.from(fx.splice.getHash());
+			const cm = fx.alice.getChannelManager();
+			const rearmed: string[] = [];
+			cm.rearmCommitmentCpfp = (id: Buffer): void => {
+				rearmed.push(id.toString('hex'));
+			};
+			// Still held: nothing re-armed on a block.
+			await blocks(fx, 201);
+			expect(rearmed, lift).to.deep.equal([]);
+			if (lift === 'splice-seen') {
+				fx.backend.setHistory(fx.coinScriptHash, [
+					{ txid: fx.coin.getId(), height: 100 },
+					{ txid: fx.spliceTxid, height: 0 }
+				]);
+				await blocks(fx, 202);
+			} else {
+				fx.alice
+					.getChainWatcher()!
+					.emit('funding:confirmed', fx.channelId, fx.spliceTxid);
+				await tick();
+			}
+			expect(fx.channel().fundingConflict(), lift).to.equal(null);
+			// The commitment and its CPFP the void ended go out again.
+			expect(rearmed, lift).to.deep.equal([fx.channelId.toString('hex')]);
+			fx.destroy();
+		}
+	});
+
+	it('d9 a lift re-arms nothing for a close the hold never gave up, or for one still dead', async () => {
+		// A close on the earlier funding: not on a dead splice's output.
+		const a = await adopt(2248_097, { history: conflictAt(195) });
+		const rawA = writableState(a.channel());
+		rawA.state = ChannelState.FORCE_CLOSED;
+		rawA.closeSpendsFundingTxid = Buffer.from(a.f0Txid);
+		const rearmedA: string[] = [];
+		a.alice.getChannelManager().rearmCommitmentCpfp = (id: Buffer): void => {
+			rearmedA.push(id.toString('hex'));
+		};
+		a.backend.setHistory(a.coinScriptHash, [
+			{ txid: a.coin.getId(), height: 100 },
+			{ txid: a.spliceTxid, height: 0 }
+		]);
+		await blocks(a, 201);
+		expect(a.channel().fundingConflict()).to.equal(null);
+		expect(rearmedA, 'never given up').to.deep.equal([]);
+		a.destroy();
+
+		// Two held entries, a close on the later one's output: lifting the
+		// later one leaves its output dead behind the earlier hold.
+		const b = await adopt(2248_098, { noComplete: true });
+		const ch = b.channel();
+		const raw = writableState(ch);
+		const f1 = Buffer.from(raw.fundingTxid!);
+		const { tx: coinB, script: coinBScript } = makeCoin();
+		const second = spliceTxFor(f1, raw.fundingOutputIndex, coinB);
+		const conflictB = spendOf(coinB.getId(), 0);
+		b.backend.setTx(coinB, second, conflictB);
+		raw.spliceInFlight = inflightFor(second, coinBScript, true);
+		completeSplice(ch);
+		b.backend.setHistory(b.coinScriptHash, conflictAt(195)(b));
+		b.backend.setHistory(computeScriptHash(coinBScript), [
+			{ txid: coinB.getId(), height: 100 },
+			{ txid: conflictB.getId(), height: 195 }
+		]);
+		b.alice.getChannelManager().emit('splice:complete', b.channelId);
+		await tick(80);
+		expect(
+			ch.getFullState().unconfirmedSpliceTxs!.map((e) => e.conflict?.txid)
+		).to.deep.equal([b.conflict.getId(), conflictB.getId()]);
+		raw.state = ChannelState.FORCE_CLOSED;
+		raw.closeSpendsFundingTxid = Buffer.from(second.getHash());
+		const rearmedB: string[] = [];
+		b.alice.getChannelManager().rearmCommitmentCpfp = (id: Buffer): void => {
+			rearmedB.push(id.toString('hex'));
+		};
+		b.backend.setHistory(computeScriptHash(coinBScript), [
+			{ txid: coinB.getId(), height: 100 },
+			{ txid: second.getId(), height: 0 }
+		]);
+		await blocks(b, 201);
+		expect(ch.getFullState().unconfirmedSpliceTxs![1].conflict).to.equal(
+			undefined
+		);
+		expect(ch.fundingConflict()!.index).to.equal(0);
+		expect(rearmedB, 'still dead').to.deep.equal([]);
+		b.destroy();
 	});
 
 	it("d9 a row already force closed on the splice: that close's queued commitment and anchor child are voided with the splice", async () => {
@@ -1556,6 +1902,88 @@ describe('Adopted splice input reads on the chain watcher (issue #2248, d8)', fu
 		expect(failed?.message).to.match(/names no output/);
 	});
 
+	it('a first read overtaken by a header answers not-ready: its stale verdict recorded nothing', async () => {
+		const f = fixture();
+		const events = watch(f, true);
+		backend.block(160);
+		await tick();
+		backend.setHistory(f.scriptHash, [
+			{ txid: f.coin.getId(), height: 100 },
+			{ txid: f.conflict.getId(), height: 155 }
+		]);
+		// A header lands while the read is between its awaits, without the
+		// per-block pass it would start.
+		const history = backend.getScriptHashHistory.bind(backend);
+		backend.getScriptHashHistory = async (
+			sh: string
+		): Promise<Array<{ txid: string; height: number }>> => {
+			const h = await history(sh);
+			(watcher as unknown as { tipObservation: number }).tipObservation++;
+			return h;
+		};
+		const answer = await watcher.readSpliceInputsNow(
+			channelId,
+			f.splice.getId()
+		);
+		// The verdict went out stale, so the node took nothing from it: the
+		// read is no answer the startup wait may release on.
+		expect(
+			events
+				.filter((e) => e.event === 'splice:input-conflict')
+				.map((e) => e.args[e.args.length - 1])
+		).to.deep.equal([false]);
+		expect(answer).to.deep.equal([{ inputIndex: 1, outcome: 'not-ready' }]);
+		// Read again on the same tip, current: the conflict, as before.
+		backend.getScriptHashHistory = history;
+		expect(
+			await watcher.readSpliceInputsNow(channelId, f.splice.getId())
+		).to.deep.equal([
+			{
+				inputIndex: 1,
+				outcome: 'conflict',
+				conflictTxid: f.conflict.getId(),
+				height: 155,
+				depth: 6
+			}
+		]);
+
+		// The same below the verdict's depth: a seen report a header overtook
+		// is no answer either.
+		const g = fixture();
+		const seenEvents = watch(g, true);
+		backend.setHistory(g.scriptHash, [
+			{ txid: g.coin.getId(), height: 100 },
+			{ txid: g.conflict.getId(), height: 158 }
+		]);
+		backend.getScriptHashHistory = async (
+			sh: string
+		): Promise<Array<{ txid: string; height: number }>> => {
+			const h = await history(sh);
+			(watcher as unknown as { tipObservation: number }).tipObservation++;
+			return h;
+		};
+		expect(
+			await watcher.readSpliceInputsNow(channelId, g.splice.getId())
+		).to.deep.equal([{ inputIndex: 1, outcome: 'not-ready' }]);
+		expect(
+			seenEvents
+				.filter((e) => e.event === 'splice:input-conflict-seen')
+				.map((e) => e.args[e.args.length - 1])
+		).to.deep.equal([false]);
+		backend.getScriptHashHistory = history;
+		expect(
+			await watcher.readSpliceInputsNow(channelId, g.splice.getId())
+		).to.deep.equal([
+			{
+				inputIndex: 1,
+				outcome: 'conflict',
+				conflictTxid: g.conflict.getId(),
+				height: 158,
+				depth: 3
+			}
+		]);
+	});
+
 	it('readSpliceInputConflict answers each state with its precedence, follows any confirmed spender, and finds the input from the conflict', async () => {
 		const f = fixture();
 		backend.block(200);
@@ -1660,6 +2088,57 @@ describe('Adopted splice input reads on the chain watcher (issue #2248, d8)', fu
 			failed = err;
 		});
 		expect(failed?.message).to.equal('connection reset');
+	});
+
+	it('an adopted input whose parent the server does not give is raised once, then reported quietly; a later transport failure is raised as before', async () => {
+		const f = fixture();
+		(backend as unknown as { txs: Map<string, Buffer> }).txs.delete(
+			f.coin.getId()
+		);
+		backend.setHistory(f.scriptHash, [{ txid: f.coin.getId(), height: 100 }]);
+		const errors: Error[] = [];
+		watcher.on('error', (e: Error) => errors.push(e));
+		const quiet: unknown[][] = [];
+		watcher.on('splice:input-parent-missing', (...args: unknown[]) =>
+			quiet.push(args)
+		);
+		watcher.watchSpliceInput(channelId, f.splice.getId(), {
+			txid: f.coin.getId(),
+			vout: 0,
+			inputIndex: 1,
+			adopted: true
+		});
+		for (const h of [160, 161, 162]) {
+			backend.block(h);
+			await tick();
+		}
+		(watcher as unknown as { recheckAllWatches(): void }).recheckAllWatches();
+		await tick();
+		expect(errors.map((e) => e.message)).to.deep.equal([
+			`no tx ${f.coin.getId()}`
+		]);
+		expect(quiet).to.have.length(3);
+		expect((quiet[0][0] as Buffer).equals(channelId)).to.equal(true);
+		expect(quiet[0].slice(1)).to.deep.equal([
+			f.splice.getId(),
+			1,
+			f.coin.getId(),
+			`no tx ${f.coin.getId()}`
+		]);
+		// The parent appears and is read; a transport failure after that is
+		// no parent miss.
+		backend.setTx(f.coin);
+		backend.block(163);
+		await tick();
+		expect(errors).to.have.length(1);
+		backend.failHistory = true;
+		backend.block(164);
+		await tick();
+		expect(errors.map((e) => e.message)).to.deep.equal([
+			`no tx ${f.coin.getId()}`,
+			'connection reset'
+		]);
+		expect(quiet).to.have.length(3);
 	});
 
 	it('readSpliceInputConflict rejects before the first header', async () => {

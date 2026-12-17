@@ -292,7 +292,9 @@ While held:
   splice's output, that close's commitment and its anchor child, whose CPFP
   stops re-bidding;
 - `BROADCAST_PERMANENT_FAILURE` and `SPLICE_BROADCAST_REFUSED` stop recurring
-  for them, and a broadcast report about one says `retained: false`;
+  for them, and a broadcast report about one says `retained: false`; the
+  refusal of the offer below is raised as `BROADCAST_FAILED` at most once per
+  hold and conflict, and logged each time;
 - nothing is rolled back: the funding, the locked and earlier fundings, the
   entry with its bytes and `previous`, and both chain watches stay.
 
@@ -305,7 +307,13 @@ replaced and the replacement mined. The conflict back in the mempool (a reorg
 of its block) keeps the hold. A read finding neither the conflict nor the
 splice keeps it and offers the splice to the network once for that block,
 without renewing its pledges or queueing it for retries; accepted, the next
-read sees it and lifts.
+read sees it and lifts. A lift also sends again a close of ours on a dead
+splice's output that the hold gave up: its commitment and anchor child go
+out through the same re-arm a restart uses.
+
+A start reads a held channel's inputs before its `channel_reestablish`, and a
+read overtaken by a block header is read again rather than taken as an
+answer, so a conflict it saw is recorded before the channel resumes.
 
 The refusals the hold brings (no new commitment, no new revocation, no close
 on the splice's output) come with the next part of issue #2248, in the same
@@ -331,11 +339,17 @@ release.
   on the earlier funding, the live balance plus the kept offsets, which leaves
   out what a splice-in added (its other coins come back on chain as their
   pledges lapse). Without `previous`, the live figure, flagged
-  `conflictedBalanceIncludesSplice`.
+  `conflictedBalanceIncludesSplice`. The daemon's errored and pending-close
+  figures count a held channel the same way.
 - The liquidity snapshots leave the channel out of what is active and
   sendable.
 - Structured logs `adopted_conflict`, `adopted_conflict_cleared`,
-  `adopted_conflict_offered`.
+  `adopted_conflict_offered`, `adopted_conflict_offer_refused` (each refused
+  offer), `adopted_conflict_read_failed` (a first read or a held splice's
+  read that failed; the hold is kept) and `adopted_input_parent_missing` (an
+  input whose parent transaction the server does not give: raised once as
+  `CHAIN_WATCHER_ERROR`, then only logged until the parent is read or the
+  watch ends).
 
 ### Downgrade
 

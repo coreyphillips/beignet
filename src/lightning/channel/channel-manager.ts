@@ -6369,8 +6369,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const hold = this._reestablishHolds.get(idHex);
 		if (!hold) return false;
 		if (hold.timer) clearTimeout(hold.timer);
+		// A message parked on an earlier connection was dropped with it
+		// (handlePeerDisconnected); one parked on this connection, before a
+		// repeated bring-up, is the peer's answer and stays.
 		hold.peer = peerPubkey;
-		hold.parked = undefined;
 		hold.timer = setTimeout(
 			() => this.releaseReestablish(channelId),
 			this.reestablishHoldMs

@@ -12590,16 +12590,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const about = this._describeBroadcastTxid(txid);
 			// A held splice reaches the watcher only as the one offer a read
 			// finding neither the conflict nor the splice makes (issue #2248),
-			// and that offer is never retried: given up again at once.
+			// and that offer is never retried: given up again at once. Its
+			// refusal is logged every time and raised once per hold and
+			// conflict: the hold must not bring back an error repeating on
+			// every block, which is how #2248 was first reported.
+			const heldBy = about.channelId
+				? this.channelManager.getChannel(about.channelId)
+				: undefined;
 			if (
 				txid !== undefined &&
 				about.channelId &&
-				this.channelManager
-					.getChannel(about.channelId)
-					?.heldSpliceTxids()
-					.includes(txid)
+				heldBy?.heldSpliceTxids().includes(txid)
 			) {
 				this.channelManager.voidHeldSpliceBroadcasts(about.channelId);
+				this.emitStructuredLog('splice', 'adopted_conflict_offer_refused', {
+					channelId: about.channelId.toString('hex'),
+					spliceTxid: txid,
+					error: err.message
+				});
+				const held = heldBy.fundingConflict();
+				const key = held
+					? `${about.channelId.toString('hex')}:${txid}:${held.conflict.txid}:${
+							held.conflict.at
+					  }`
+					: undefined;
+				if (key !== undefined) {
+					if (this._heldOfferRefusalsRaised.has(key)) return;
+					this._heldOfferRefusalsRaised.add(key);
+				}
 			}
 			this.emit('node:error', {
 				code: 'BROADCAST_FAILED',
@@ -12749,6 +12767,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			'funding:presplice-retired',
 			(channelId: Buffer, txid: string, outputIndex: number) => {
 				this.retirePreSpliceSpendWatch(channelId, txid, outputIndex);
+			}
+		);
+		// An adopted splice's input whose parent the server does not give,
+		// after its first report (issue #2248): logged, not raised again.
+		this.chainWatcher.on(
+			'splice:input-parent-missing',
+			(
+				channelId: Buffer,
+				spliceTxid: string,
+				inputIndex: number,
+				parentTxid: string,
+				error: string
+			) => {
+				this.emitStructuredLog('splice', 'adopted_input_parent_missing', {
+					channelId: channelId.toString('hex'),
+					spliceTxid,
+					inputIndex,
+					parentTxid,
+					error
+				});
 			}
 		);
 		// An input of a depth-locked splice was spent elsewhere, six deep, while
@@ -13186,6 +13224,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// A held one among them is lifted by it (issue #2248), and the input
 		// watches of each are moot.
 		const owedBefore = state.unconfirmedSpliceTxs ?? [];
+		const deadBefore = channel.heldSpliceTxids();
 		retired = channel.clearConfirmedSpliceBroadcasts(confirmedTxid) || retired;
 		const owedAfter = channel.getFullState().unconfirmedSpliceTxs ?? [];
 		for (const entry of owedBefore) {
@@ -13201,6 +13240,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				);
 			}
 		}
+		this.rearmLiftedSpliceClose(channelId, deadBefore);
 		if (state.fundingTxid) {
 			retired = channel.clearRetainedFundingPayload() || retired;
 			this.deletePendingFundingTx(state.fundingTxid.toString('hex'));
@@ -43931,6 +43971,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		gate: boolean
 	): Promise<void> {
 		try {
+			let overtaken = 0;
 			for (;;) {
 				const watcher = this.chainWatcher;
 				const channel = this.channelManager.getChannel(channelId);
@@ -43948,6 +43989,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					r.some((input) => input.outcome === 'not-ready')
 				);
 				if (!notReady || !gate) return;
+				// With a tip already known the read was overtaken by a header,
+				// and its stale verdict recorded nothing: read again at once, a
+				// few times, before waiting for the next header.
+				if (watcher.getCurrentBlockHeight() > 0 && ++overtaken <= 3) continue;
 				await this.nextWatcherHeader();
 			}
 		} catch (err) {
@@ -44073,6 +44118,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private _heldSpliceReads: Set<string> = new Set();
 
 	/**
+	 * The holds whose offer refusal has been raised as BROADCAST_FAILED (issue
+	 * #2248), `${channelIdHex}:${spliceTxid}:${conflictTxid}:${recordedAt}`:
+	 * once per hold and conflict, the later refusals logged only.
+	 */
+	private _heldOfferRefusalsRaised: Set<string> = new Set();
+
+	/**
 	 * Read every held splice's competing spend again (issue #2248), once per
 	 * block. Only the chain showing the splice lifts the hold; a confirmed
 	 * spender, at any depth, keeps it and the record follows it; a read that
@@ -44165,6 +44217,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			channel.getFullState().unconfirmedSpliceTxs ?? []
 		).find((e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid)
 			?.conflict?.txid;
+		const deadBefore = channel.heldSpliceTxids();
 		if (!conflictTxid || !channel.clearAdoptedSpliceConflict(spliceTxid)) {
 			return;
 		}
@@ -44177,6 +44230,39 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		);
 		this.chainWatcher?.unwatchSpliceInputs(channelId, spliceTxid);
 		this.armAdoptedSpliceInputWatches(channelId, channel.getFullState());
+		this.rearmLiftedSpliceClose(channelId, deadBefore);
+	}
+
+	/**
+	 * A close of ours on a dead splice's output goes out again once the hold
+	 * lifts (issue #2248): the hold voided its commitment and anchor child
+	 * and ended their CPFP (voidHeldSpliceBroadcasts), and nothing else
+	 * offers them again before a restart. `deadBefore` is heldSpliceTxids
+	 * before the lift.
+	 */
+	private rearmLiftedSpliceClose(
+		channelId: Buffer,
+		deadBefore: string[]
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		if (
+			!channel ||
+			state?.state !== ChannelState.FORCE_CLOSED ||
+			!state.closeSpendsFundingTxid
+		) {
+			return;
+		}
+		const spends = Buffer.from(state.closeSpendsFundingTxid)
+			.reverse()
+			.toString('hex');
+		if (!deadBefore.includes(spends)) return;
+		if (channel.heldSpliceTxids().includes(spends)) return;
+		this.channelManager.rearmCommitmentCpfp(
+			channelId,
+			this.resolveForceCloseFeeRatePerVbyte(),
+			this.resolveNoDeadlineFeeRatePerVbyte()
+		);
 	}
 
 	/** The log line and event of a lifted hold (issue #2248). */

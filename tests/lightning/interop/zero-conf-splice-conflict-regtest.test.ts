@@ -424,6 +424,8 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 		/** Alice's commitment number at the adoption. */
 		adoptedAt: bigint;
 		conflictHex: string;
+		/** The coin's script hash, the one the first read must ask about. */
+		coinScriptHash: string;
 	}
 
 	/** Open, splice in a coin the test holds, and wait for both to adopt. */
@@ -500,7 +502,13 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 			spliceTxid,
 			spliceHex,
 			adoptedAt: state.localCommitmentNumber,
-			conflictHex: coin.conflict()
+			conflictHex: coin.conflict(),
+			coinScriptHash: computeScriptHash(
+				Buffer.from(
+					bitcoin.Transaction.fromBuffer(coin.input.prevTx).outs[coin.vout]
+						.script
+				)
+			)
 		};
 	}
 
@@ -566,15 +574,23 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 		await alice.node.connectPeer(s.bob.node.getNodeId(), '127.0.0.1', s.port);
 		await waitFor(() => held(alice, s.channelId), 'the hold after the start');
 		await waitFor(() => sequence.includes('reestablish'), 'the reestablish');
-		const coinRead = sequence.findIndex((e) => e.startsWith('history:'));
-		expect(coinRead).to.be.greaterThan(-1);
+		// The coin's own read, not the first history read of any script (the
+		// funding watch reads its own).
+		const coinRead = sequence.indexOf(`history:${s.coinScriptHash}`);
+		expect(coinRead, 'the coin read').to.be.greaterThan(-1);
 		expect(coinRead).to.be.lessThan(sequence.indexOf('reestablish'));
 		const state = alice.node
 			.getChannelManager()
 			.getChannel(s.channelId)!
 			.getFullState();
 		expect(state.localCommitmentNumber).to.equal(s.adoptedAt);
-		expect(sent(alice, s.spliceHex)).to.equal(0);
+		// The row did not hold it yet, so the startup's retry may have sent it
+		// once before the first read answered (retried as before, #756); once
+		// held, nothing more goes out.
+		const afterHold = sent(alice, s.spliceHex);
+		expect(afterHold).to.be.at.most(1);
+		await mine(2);
+		expect(sent(alice, s.spliceHex)).to.equal(afterHold);
 	});
 
 	it('restart: held across the restart and the reconnect', async () => {

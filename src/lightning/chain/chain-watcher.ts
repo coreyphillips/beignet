@@ -379,13 +379,26 @@ interface IWatchedSpliceInput {
 	 * 'splice:input-conflict-seen', so each depth is reported once.
 	 */
 	reportedSeen?: string;
+	/**
+	 * An adopted watch's last check failed fetching the outpoint's parent
+	 * transaction, one the server may not hold at all (replaced or evicted,
+	 * issue #763). Cleared once the parent is read.
+	 */
+	parentUnavailable?: boolean;
+	/**
+	 * That failure has been raised once through 'error' for this input and
+	 * parent; later ones only go to 'splice:input-parent-missing', until the
+	 * parent appears or the watch ends (issue #2248).
+	 */
+	parentErrorReported?: boolean;
 }
 
 /**
  * What one check of a watched splice input found (issue #2248): nothing,
  * a confirmed competing spend at its depth, or no answer yet because the
  * first header has not arrived. Internal to the watcher: `stale` (the watch
- * was replaced or the watcher restarted during the reads) and `unresolved`
+ * was replaced or the watcher restarted during the reads, or a header
+ * arrived during them, so an emit was not current) and `unresolved`
  * (the parent transaction the server returned does not name the outpoint)
  * are mapped before a caller sees them.
  */
@@ -863,6 +876,12 @@ export async function classifyAnnouncedChannelFunding(
  *   SPLICE_CONFLICT_DEPTH. Once per spender and depth; `current` as for
  *   'splice:input-conflict', and a stale emit is not latched. Not a
  *   verdict: the splice may still win a reorg
+ * - 'splice:input-parent-missing' (channelId: Buffer, spliceTxid: string,
+ *   inputIndex: number, parentTxid: string, error: string): an adopted
+ *   zero-conf splice's input could not be checked because the server gave
+ *   no parent transaction for it (issue #2248). The first such failure per
+ *   input and parent goes to 'error'; this reports the later ones, until the
+ *   parent is read or the watch ends
  * - 'announcement:depth' (channelId: Buffer, height: number, txIndex: number)
  * - 'output:spent' (txid: string, outputIndex: number)
  * - 'output:unspent' (txid: string, outputIndex: number)
@@ -1777,7 +1796,8 @@ export class ChainWatcher extends EventEmitter {
 	 * itself, so a competing spend it finds is reported through the same
 	 * events and latched the same way. One answer per watched input:
 	 * `none`, `conflict` with its depth, or `not-ready` before the first
-	 * header (or when the watch was replaced during the read). Rejects on a
+	 * header (or when the watch was replaced during the read, or a header
+	 * overtook it, so what it reported was stale). Rejects on a
 	 * transport failure, and when the server's parent transaction does not
 	 * name the watched outpoint.
 	 */
@@ -1931,9 +1951,39 @@ export class ChainWatcher extends EventEmitter {
 	private checkSpliceInputConflicts(generation: number): void {
 		for (const [key, watched] of this.watchedSpliceInputs) {
 			this.checkSpliceInputConflict(key, watched, generation).catch((err) =>
-				this.emitError(err)
+				this.reportSpliceInputCheckError(watched, err)
 			);
 		}
+	}
+
+	/**
+	 * A failed sweep of one splice input, through 'error' as before, except
+	 * an adopted input whose parent transaction the server does not give
+	 * (issue #2248): every zero-conf splice is watched, and a parent replaced
+	 * or evicted (#763) would otherwise raise the same error on every block
+	 * and every recheck. That one is raised once per input and parent, then
+	 * only reported through 'splice:input-parent-missing' until the parent
+	 * is read or the watch ends.
+	 */
+	private reportSpliceInputCheckError(
+		watched: IWatchedSpliceInput,
+		err: unknown
+	): void {
+		if (watched.adopted && watched.parentUnavailable) {
+			if (watched.parentErrorReported) {
+				this.emit(
+					'splice:input-parent-missing',
+					watched.channelId,
+					watched.spliceTxid,
+					watched.inputIndex,
+					watched.txid,
+					err instanceof Error ? err.message : String(err)
+				);
+				return;
+			}
+			watched.parentErrorReported = true;
+		}
+		this.emitError(err as Error);
 	}
 
 	private async checkSpliceInputConflict(
@@ -1950,7 +2000,14 @@ export class ChainWatcher extends EventEmitter {
 		if (watched.scriptHash === undefined) {
 			// The record could not name the script: the parent transaction can,
 			// and it answers for itself by hash.
-			const parentRaw = await this.backend.getTransaction(watched.txid);
+			let parentRaw: Buffer;
+			try {
+				parentRaw = await this.backend.getTransaction(watched.txid);
+			} catch (err) {
+				watched.parentUnavailable = true;
+				throw err;
+			}
+			watched.parentUnavailable = false;
 			if (!this.isCurrentGeneration(generation)) return { outcome: 'stale' };
 			if (this.watchedSpliceInputs.get(key) !== watched) {
 				return { outcome: 'stale' };
@@ -2031,14 +2088,18 @@ export class ChainWatcher extends EventEmitter {
 				entry.height,
 				current
 			);
-			return found;
+			// A stale verdict records nothing, so it is no answer for a first
+			// read either: that read goes again rather than release a
+			// reestablish before the hold (issue #2248).
+			return current ? found : { outcome: 'stale' };
 		}
 		if (!shallow) return { outcome: 'none' };
 		// Once per spender and depth, latched only on a current emit, as the
 		// verdict is.
 		const seen = `${shallow.txid}:${shallow.depth}`;
+		let current = true;
 		if (watched.reportedSeen !== seen) {
-			const current = this.tipObservation === tip;
+			current = this.tipObservation === tip;
 			if (current) watched.reportedSeen = seen;
 			this.emit(
 				'splice:input-conflict-seen',
@@ -2051,6 +2112,7 @@ export class ChainWatcher extends EventEmitter {
 				current
 			);
 		}
+		if (!current) return { outcome: 'stale' };
 		return {
 			outcome: 'conflict',
 			conflictTxid: shallow.txid,
