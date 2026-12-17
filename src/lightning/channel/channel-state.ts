@@ -342,6 +342,26 @@ export interface ISplicePreviousFunding {
 	localCommitmentNumber: bigint;
 }
 
+/**
+ * A confirmed competing spend of one of an adopted zero-conf splice's inputs
+ * (issue #2248), recorded on the splice's `unconfirmedSpliceTxs` entry once
+ * it is SPLICE_CONFLICT_DEPTH deep. The splice can then never be mined, nor
+ * can any commitment on its output, so the channel is held: the entry and
+ * every later one are no longer rebroadcast, and the record stays until the
+ * chain shows the splice, in the mempool or in a block, or the funding watch
+ * reports it confirmed. Only the node's own chain reads write or clear it.
+ */
+export interface IAdoptedSpliceConflict {
+	/** The competing spend, display byte order. */
+	txid: string;
+	/** The splice input it spends. */
+	inputIndex: number;
+	/** The height of the block holding it. */
+	height: number;
+	/** When this node recorded it (ms since the epoch). */
+	at: number;
+}
+
 export interface IChannelState {
 	/** Identity */
 	channelId: Buffer | null;
@@ -893,11 +913,15 @@ export interface IChannelState {
 	 * `txid` is internal byte order. Optional for rows written before the
 	 * field existed (treated as empty). `previous` is what the adoption
 	 * retired (issue #2248), absent on entries adopted before it was kept.
+	 * `conflict` is the confirmed competing spend that made the splice
+	 * unminable (issue #2248): the entry, and every later one, is then held
+	 * and no longer rebroadcast, until the chain shows the splice.
 	 */
 	unconfirmedSpliceTxs?: Array<{
 		txid: Buffer;
 		txHex: string;
 		previous?: ISplicePreviousFunding;
+		conflict?: IAdoptedSpliceConflict;
 	}>;
 	/**
 	 * Splices this channel reverted because an input was spent elsewhere and

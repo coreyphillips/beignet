@@ -46,6 +46,8 @@ property AuthSuccess.scopes: ReadonlySet<ApiScope>
 interface BalanceInfo
 property BalanceInfo.assetChannelClosingSats?: number
 property BalanceInfo.assetChannelSats?: number
+property BalanceInfo.conflictedIncludesSplice?: true
+property BalanceInfo.conflictedSats?: number
 property BalanceInfo.lightning: number
 property BalanceInfo.onchain: number
 property BalanceInfo.splicingSats?: number
@@ -590,6 +592,8 @@ property BeignetNodeEvents.'recovery:rotation-progress': (data: { type: string; 
 property BeignetNodeEvents.'splice:aborted': (data: { channelId: ChannelIdHex; reason: string; }) => void
 property BeignetNodeEvents.'splice:complete': (data: { channelId: ChannelIdHex; fundingTxid?: TxidHex; }) => void
 property BeignetNodeEvents.'splice:conflicted': (data: { channelId: ChannelIdHex; spliceTxid: TxidHex; conflictTxid: TxidHex; inputIndex: number; height: number; }) => void
+property BeignetNodeEvents.'splice:funding-conflict-cleared': (data: { channelId: ChannelIdHex; spliceTxid: TxidHex; conflictTxid: TxidHex; }) => void
+property BeignetNodeEvents.'splice:funding-conflicted': (data: { channelId: ChannelIdHex; spliceTxid: TxidHex; conflictTxid: TxidHex; inputIndex: number; height: number; previousFundingTxid?: TxidHex; }) => void
 property BeignetNodeEvents.'splice:reverted': (data: { channelId: ChannelIdHex; spliceTxid: TxidHex; conflictTxid: TxidHex; }) => void
 property BeignetNodeEvents.'swap:cancelled': (data: Record<string, unknown>) => void
 property BeignetNodeEvents.'swap:claim-broadcast': (data: Record<string, unknown>) => void
@@ -734,6 +738,7 @@ property ChannelInfo.feeBaseMsat?: number
 property ChannelInfo.feeProportionalMillionths?: number
 property ChannelInfo.feeratePerKw?: number
 property ChannelInfo.ffor?: { state: string; concurrent: boolean; concurrentVersion?: 1 | 2; reservedInboundSats: number; unresolvedSlots: number; }
+property ChannelInfo.fundingConflict?: { spliceTxid: TxidHex; conflictTxid: TxidHex; inputIndex: number; height: number; previousFundingTxid?: TxidHex; previousFundingOutputIndex?: number; closeOnSplice?: true; exit: 'none' | 'earlier-funding-close'; exitBlockedBy?: string; }
 property ChannelInfo.fundingOutputIndex?: number
 property ChannelInfo.fundingTxid?: TxidHex
 property ChannelInfo.fundingUnaccounted?: boolean

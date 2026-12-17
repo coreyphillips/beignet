@@ -6,6 +6,7 @@
  */
 
 import type {
+	IAdoptedSpliceConflict,
 	IChannelState,
 	ISpliceInFlight,
 	ISplicePreviousFunding,
@@ -513,13 +514,15 @@ export interface ISerializedChannelState {
 	/**
 	 * Issue #756: fully signed splice txs not yet seen confirmed (txid
 	 * internal hex). Issue #2248: `previous`, the earlier funding a zero-conf
-	 * adoption kept; a build that predates it drops the member on its next
+	 * adoption kept, and `conflict`, the confirmed competing spend that holds
+	 * the channel; a build that predates them drops the members on its next
 	 * write (docs/SPLICE-LOCK-DEPTH.md section 3).
 	 */
 	unconfirmedSpliceTxs?: Array<{
 		txid: string;
 		txHex: string;
 		previous?: ISerializedSplicePreviousFunding;
+		conflict?: ISerializedAdoptedSpliceConflict;
 	}>;
 	/** Issue #760: splices reverted on a confirmed input conflict (display hex). */
 	revertedSplices?: Array<{
@@ -901,6 +904,52 @@ function readSplicePreviousFunding(s: unknown): {
 		previous: deserializeSplicePreviousFunding(
 			r as unknown as ISerializedSplicePreviousFunding
 		)
+	};
+}
+
+/**
+ * Issue #2248: the confirmed competing spend recorded on an adopted
+ * zero-conf splice's entry (IAdoptedSpliceConflict). Every field is a JSON
+ * primitive already, so it is written as it is held.
+ */
+export interface ISerializedAdoptedSpliceConflict {
+	/** Display byte order. */
+	txid: string;
+	inputIndex: number;
+	height: number;
+	at: number;
+}
+
+/**
+ * The recorded conflict of an entry as read (issue #2248), or nothing when
+ * it is not the shape this build writes. Dropped, never fatal to the row,
+ * for the reason readSplicePreviousFunding gives: a throw here would skip
+ * the whole channel at startup. A dropped record is re-raised by the first
+ * chain read after the restart, which reads the competing spend again.
+ */
+function readAdoptedSpliceConflict(s: unknown): {
+	conflict?: IAdoptedSpliceConflict;
+} {
+	if (!s || typeof s !== 'object' || Array.isArray(s)) return {};
+	const r = s as Record<string, unknown>;
+	const count = (v: unknown): boolean =>
+		Number.isSafeInteger(v) && (v as number) >= 0;
+	if (
+		typeof r.txid !== 'string' ||
+		!/^[0-9a-f]{64}$/.test(r.txid) ||
+		!count(r.inputIndex) ||
+		!count(r.height) ||
+		!count(r.at)
+	) {
+		return {};
+	}
+	return {
+		conflict: {
+			txid: r.txid,
+			inputIndex: r.inputIndex as number,
+			height: r.height as number,
+			at: r.at as number
+		}
 	};
 }
 
@@ -1302,6 +1351,16 @@ export function serializeChannelState(
 					txHex: e.txHex,
 					...(e.previous
 						? { previous: serializeSplicePreviousFunding(e.previous) }
+						: {}),
+					...(e.conflict
+						? {
+								conflict: {
+									txid: e.conflict.txid,
+									inputIndex: e.conflict.inputIndex,
+									height: e.conflict.height,
+									at: e.conflict.at
+								}
+						  }
 						: {})
 			  }))
 			: undefined,
@@ -1983,7 +2042,8 @@ export function deserializeChannelState(
 			? s.unconfirmedSpliceTxs.map((e) => ({
 					txid: Buffer.from(e.txid, 'hex'),
 					txHex: e.txHex,
-					...(e.previous ? readSplicePreviousFunding(e.previous) : {})
+					...(e.previous ? readSplicePreviousFunding(e.previous) : {}),
+					...(e.conflict ? readAdoptedSpliceConflict(e.conflict) : {})
 			  }))
 			: [],
 		revertedSplices: s.revertedSplices?.length

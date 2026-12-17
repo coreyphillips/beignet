@@ -923,11 +923,13 @@ method chain.ChainWatcher.broadcastTransaction(rawTx: Buffer): Promise<string>
 method chain.ChainWatcher.getCurrentBlockHeight(): number
 method chain.ChainWatcher.getFundingPresence(channelId: Buffer): 'present' | 'absent' | 'unknown'
 method chain.ChainWatcher.hasProvisionalFunding(channelId: Buffer): boolean
+method chain.ChainWatcher.readSpliceInputConflict(spliceTxHex: string, conflictTxidDisplayHex: string, sharedInputIndex: number | null, inputIndex?: number): Promise<chain.SpliceConflictRead>
+method chain.ChainWatcher.readSpliceInputsNow(channelId: Buffer, spliceTxidDisplayHex: string): Promise<chain.SpliceInputRead[]>
 method chain.ChainWatcher.rearmAnnouncementTracking(channelId: Buffer, txidDisplayHex: string): void
 method chain.ChainWatcher.recheckAllWatches(): void
 method chain.ChainWatcher.removeWatchedFunding(channelId: Buffer): boolean
 method chain.ChainWatcher.setDestinationScript(destinationScript: Buffer): void
-method chain.ChainWatcher.spliceInputWatchesFor(channelId: Buffer): Array<{ spliceTxid: string; inputIndex: number; txid: string; vout: number; }>
+method chain.ChainWatcher.spliceInputWatchesFor(channelId: Buffer): Array<{ spliceTxid: string; inputIndex: number; txid: string; vout: number; adopted?: true; }>
 method chain.ChainWatcher.start(): Promise<void>
 method chain.ChainWatcher.stop(): void
 method chain.ChainWatcher.unwatchPreSpliceSpend(channelId: Buffer, txid: string, outputIndex: number): boolean
@@ -938,7 +940,7 @@ method chain.ChainWatcher.watchFundingOutput(channelId: Buffer, txid: string, ou
 method chain.ChainWatcher.watchFundingSpendDuringSplice(channelId: Buffer, txid: string, outputIndex: number, scriptPubkey: Buffer, ignoreSpendTxid: string): Promise<void>
 method chain.ChainWatcher.watchOutput(txid: string, outputIndex: number, scriptPubkey: Buffer, spendTxid?: string, spendHeight?: number, generation?: number): Promise<void>
 method chain.ChainWatcher.watchOutputByTxid(txid: string, outputIndex: number, spendTxid?: string, spendHeight?: number): Promise<void>
-method chain.ChainWatcher.watchSpliceInput(channelId: Buffer, spliceTxidDisplayHex: string, input: { txid: string; vout: number; script?: Buffer; inputIndex: number; }): void
+method chain.ChainWatcher.watchSpliceInput(channelId: Buffer, spliceTxidDisplayHex: string, input: { txid: string; vout: number; script?: Buffer; inputIndex: number; adopted?: boolean; }): void
 type chain.ClaimedOutputIndices = ReadonlySet<number>
 enum chain.CommitmentType
 member chain.CommitmentType.COOPERATIVE_CLOSE = "COOPERATIVE_CLOSE"
@@ -1282,6 +1284,8 @@ member chain.SimpleCloseVariant.CLOSEE_OUTPUT_ONLY = 2
 member chain.SimpleCloseVariant.CLOSER_AND_CLOSEE = 3
 member chain.SimpleCloseVariant.CLOSER_OUTPUT_ONLY = 1
 type chain.SpendCheck = (check: { outputs: ReadonlyArray<{ txid: string; outputIndex: number; }>; channels: ReadonlyArray<Buffer>; }) => Promise<void>
+type chain.SpliceConflictRead = { state: 'splice-confirmed'; height: number; } | { state: 'deep' | 'shallow'; conflictTxid: string; inputIndex: number; height: number; depth: number; } | { state: 'splice-seen'; } | { state: 'mempool'; } | { state: 'absent'; }
+type chain.SpliceInputRead = { inputIndex: number; } & ({ outcome: 'none'; } | { outcome: 'conflict'; conflictTxid: string; height: number; depth: number; } | { outcome: 'not-ready'; })
 function chain.attachFeeInputsToZeroFeeHtlcTx(params: chain.IAttachFeeInputsParams): { tx: bitcoinjs-lib#Transaction; txid: string; }
 function chain.buildAnchorCpfpTx(params: chain.IAnchorCpfpParams): { tx: bitcoinjs-lib#Transaction; txid: string; }
 function chain.buildClosingTx(params: chain.IClosingTxParams): chain.IClosingTxResult
@@ -1382,6 +1386,7 @@ method channel.Channel.beginDualFundingContribution(): channel.ChannelAction[]
 method channel.Channel.beginFundingMissingClock(height: number): boolean
 method channel.Channel.buildAndSignSpliceTx(): { spliceTxid: Buffer; sharedInputIndex: number; newFundingOutputIndex: number; signature: Buffer; } | null
 method channel.Channel.buildFundingReauthorizationActions(): channel.ChannelAction[]
+method channel.Channel.buildHeldSpliceOfferActions(spliceTxidDisplayHex: string): channel.ChannelAction[]
 method channel.Channel.buildRecoveryCloseActions(): channel.ChannelAction[]
 method channel.Channel.buildShutdownRetransmit(): message.IShutdownMessage
 method channel.Channel.buildSpliceRebroadcastActions(): channel.ChannelAction[]
@@ -1393,6 +1398,7 @@ method channel.Channel.canSettleHtlcs(): boolean
 method channel.Channel.canUpdateHtlcsDuringSplice(): boolean
 get channel.Channel.channelKeyIndex(): number | null
 set channel.Channel.channelKeyIndex(value: number | null)
+method channel.Channel.clearAdoptedSpliceConflict(spliceTxidDisplayHex: string): boolean
 method channel.Channel.clearCloseReason(): void
 method channel.Channel.clearConfirmedSpliceBroadcasts(confirmedTxidDisplayHex?: string): boolean
 method channel.Channel.clearFundingMissingClock(): boolean
@@ -1439,6 +1445,7 @@ method channel.Channel.forwardTaken(htlcId: bigint): boolean
 method channel.Channel.forwardTermsOf(htlcId: bigint): channel.IHtlcForwardTerms | undefined
 method channel.Channel.fulfillHtlc(htlcId: bigint, paymentPreimage: Buffer): channel.ChannelAction[]
 method channel.Channel.fundingConfirmed(confirmedTxid?: Buffer): channel.ChannelAction[]
+method channel.Channel.fundingConflict(): { index: number; spliceTxid: Buffer; conflict: channel.IAdoptedSpliceConflict; } | null
 method channel.Channel.fundingMissingSince(): number | undefined
 method channel.Channel.getBalances(): { localMsat: bigint; remoteMsat: bigint; }
 method channel.Channel.getChannelId(): Buffer | null
@@ -1526,6 +1533,7 @@ method channel.Channel.hasLockedFunding(fundingTxidDisplayHex: string): boolean
 method channel.Channel.hasPendingSpliceConflictRequest(): boolean
 method channel.Channel.hasRecoveryCloseDisposition(): boolean
 method channel.Channel.hasRevertedSplice(spliceTxidDisplayHex: string): boolean
+method channel.Channel.heldSpliceTxids(): string[]
 method channel.Channel.initiateFforEpoch(request: { voucherAmountsMsat: bigint[]; minPaymentMsat: bigint; settlementDeadline: number; voucherExpiry: number; feeBaseMsat: number; feeProportionalMillionths: number; epochId?: Buffer; witnessPeers?: Buffer[]; hashChain?: boolean; concurrent?: boolean; concurrentVersion?: 1 | 2; }): channel.ChannelAction[]
 method channel.Channel.initiateOpen(chainHash?: Buffer, preferAnchors?: boolean, preferTaproot?: boolean, auxiliary?: { fixedHtlcOutputs?: boolean; childCustody?: boolean; }): channel.ChannelAction[]
 method channel.Channel.initiateOpenV2(params: channel.IDualFundingParams): channel.ChannelAction[]
@@ -1551,6 +1559,7 @@ method channel.Channel.isSpliceAbortPending(): boolean
 method channel.Channel.isSplicePendingLock(): boolean
 method channel.Channel.isV2AbortAwaitingEcho(): boolean
 method channel.Channel.isV2AttemptBroadcastable(): boolean
+method channel.Channel.markAdoptedSpliceConflicted(spliceTxidDisplayHex: string, conflict: { txid: string; inputIndex: number; height: number; }, at?: number): boolean
 method channel.Channel.markClosedOnChain(force: boolean): boolean
 method channel.Channel.markErrored(): boolean
 method channel.Channel.markForReestablish(): channel.IAbandonedLocalAdd[]
@@ -1798,6 +1807,7 @@ method channel.ChannelManager.hasAssetSpliceWatch(id: string, txid: string): boo
 method channel.ChannelManager.hasChannelWithPeer(pubkey: string): boolean
 method channel.ChannelManager.hasConversionLock(id: string, txid: string): boolean
 method channel.ChannelManager.heldUnknownChannelReestablish(): Array<{ peer: string; channelId: string; expiresAt: number; }>
+method channel.ChannelManager.holdReestablish(channelId: Buffer): void
 method channel.ChannelManager.initiateFforEpoch(channelId: Buffer, request: { voucherAmountsMsat: bigint[]; minPaymentMsat: bigint; settlementDeadline: number; voucherExpiry: number; feeBaseMsat: number; feeProportionalMillionths: number; epochId?: Buffer; witnessPeers?: Buffer[]; hashChain?: boolean; concurrent?: boolean; concurrentVersion?: 1 | 2; }): channel.ChannelResult
 method channel.ChannelManager.initiateFundingRbf(channelId: Buffer, feeratePerKw: number, locktime?: number, newContribution?: { fundingSatoshis: bigint; topUpInputs?: channel.ISpliceWalletInput[]; }): channel.ChannelResult
 method channel.ChannelManager.initiateQuiescence(channelId: Buffer): channel.ChannelResult
@@ -1824,6 +1834,7 @@ method channel.ChannelManager.observeAssetSpliceFunding(id: string, txid: string
 method channel.ChannelManager.observeConversionFunding(id: string, txid: string, height: number | undefined, prove: channel.ConversionInclusionLookup | undefined, fresh: () => boolean, tip?: number): Promise<void>
 method channel.ChannelManager.observeConversionSpend(idHex: string, spendingTx: bitcoinjs-lib#Transaction, _height: number): boolean
 method channel.ChannelManager.observeFinalFunding(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
+method channel.ChannelManager.offerHeldSplice(channelId: Buffer, spliceTxidDisplayHex: string): boolean
 method channel.ChannelManager.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, beforeNegotiate?: (temporaryChannelId: Buffer) => void, opts?: { trusted?: boolean; auxiliary?: channel.IAuxiliaryFundingDescriptor; }): channel.Channel
 method channel.ChannelManager.openZeroConfChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint): channel.Channel | null
 method channel.ChannelManager.owesAuxiliaryRemoval(channelId: Buffer, htlcId: bigint): boolean
@@ -1851,6 +1862,7 @@ method channel.ChannelManager.recordForwardRowOwed(channelId: Buffer, htlcId: bi
 method channel.ChannelManager.recordForwardTaken(channelId: Buffer, htlcId: bigint, terms?: channel.IHtlcForwardTerms): boolean
 method channel.ChannelManager.recordPreimage(paymentHash: Buffer, preimage: Buffer): void
 method channel.ChannelManager.releaseCompositeSpliceCommitment(channelId: Buffer): channel.ChannelResult
+method channel.ChannelManager.releaseReestablish(channelId: Buffer): void
 method channel.ChannelManager.removeTrustedPeer(pubkeyHex: string): void
 method channel.ChannelManager.requestSpliceConflictRevert(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.resendAnnouncementSignatures(channelId: Buffer): boolean
@@ -1888,6 +1900,7 @@ method channel.ChannelManager.undeliveredForwardLegEnds(channelId: Buffer): numb
 method channel.ChannelManager.updateChannelFee(channelId: Buffer, feeratePerKw: number): channel.ChannelResult
 method channel.ChannelManager.updateMonitorFeeRates(feeRatePerKw: number, channelIds?: string[]): void
 method channel.ChannelManager.voidChannel(channelId: Buffer): boolean
+method channel.ChannelManager.voidHeldSpliceBroadcasts(channelId: Buffer): string[]
 interface channel.ChannelManagerEvents
 property channel.ChannelManagerEvents.'announcement:needs-signing': (channelId: Buffer, shortChannelId: Buffer) => void
 property channel.ChannelManagerEvents.'announcement:ready': (channelId: Buffer, channelAnnouncement: Buffer, channelUpdate: Buffer) => void
@@ -2066,6 +2079,11 @@ interface channel.IAbandonedLocalAdd
 property channel.IAbandonedLocalAdd.amountMsat: bigint
 property channel.IAbandonedLocalAdd.htlcId: bigint
 property channel.IAbandonedLocalAdd.paymentHash: Buffer
+interface channel.IAdoptedSpliceConflict
+property channel.IAdoptedSpliceConflict.at: number
+property channel.IAdoptedSpliceConflict.height: number
+property channel.IAdoptedSpliceConflict.inputIndex: number
+property channel.IAdoptedSpliceConflict.txid: string
 interface channel.IAnnouncementReadyAction
 property channel.IAnnouncementReadyAction.channelAnnouncement: Buffer
 property channel.IAnnouncementReadyAction.channelId: Buffer
@@ -3026,7 +3044,7 @@ property channel.IChannelState.stateUncertain?: boolean
 property channel.IChannelState.temporaryChannelId: Buffer
 property channel.IChannelState.theirLastClosingFeeSat: bigint | null
 property channel.IChannelState.trustedPeer: boolean
-property channel.IChannelState.unconfirmedSpliceTxs?: Array<{ txid: Buffer; txHex: string; previous?: channel.ISplicePreviousFunding; }>
+property channel.IChannelState.unconfirmedSpliceTxs?: Array<{ txid: Buffer; txHex: string; previous?: channel.ISplicePreviousFunding; conflict?: channel.IAdoptedSpliceConflict; }>
 property channel.IChannelState.v2InFlight?: channel.IV2InFlight | null
 property channel.IChannelState.v2PreviousAttempts?: channel.IV2InFlight[]
 property channel.IChannelState.watchtowerBackupsOwed?: Array<{ perCommitmentSecret: Buffer; tx: Buffer; }>
@@ -3454,6 +3472,7 @@ member channel.QuiescenceState.NORMAL = "NORMAL"
 member channel.QuiescenceState.QUIESCENT = "QUIESCENT"
 member channel.QuiescenceState.RECEIVED_STFU = "RECEIVED_STFU"
 member channel.QuiescenceState.SENT_STFU = "SENT_STFU"
+const channel.REESTABLISH_CHAIN_READ_WAIT_MS = 30000
 const channel.REGTEST_CHAIN_HASH: Buffer
 const channel.RETRANSMITTABLE_MESSAGE_TYPES: ReadonlySet<number>
 const channel.REVERTED_SPLICES_KEPT = 8
@@ -6694,6 +6713,7 @@ property node.IChannelInfo.conversion?: channel.IConversionStatus
 property node.IChannelInfo.feeBaseMsat?: number
 property node.IChannelInfo.feeProportionalMillionths?: number
 property node.IChannelInfo.feeratePerKw?: number
+property node.IChannelInfo.fundingConflict?: node.IFundingConflictInfo
 property node.IChannelInfo.fundingOutputIndex?: number
 property node.IChannelInfo.fundingSatoshis: bigint
 property node.IChannelInfo.fundingTxid?: string
@@ -6869,6 +6889,16 @@ property node.IForwardablePart.nextBlindingPoint?: Buffer
 property node.IForwardablePart.nextPacket: { version: number; ephemeralKey: Buffer; routingInfo: Buffer; hmac: Buffer; }
 property node.IForwardablePart.paymentHash: Buffer
 property node.IForwardablePart.skimmedFeeMsat?: bigint
+interface node.IFundingConflictInfo
+property node.IFundingConflictInfo.closeOnSplice?: true
+property node.IFundingConflictInfo.conflictTxid: string
+property node.IFundingConflictInfo.exit: 'none' | 'earlier-funding-close'
+property node.IFundingConflictInfo.exitBlockedBy?: string
+property node.IFundingConflictInfo.height: number
+property node.IFundingConflictInfo.inputIndex: number
+property node.IFundingConflictInfo.previousFundingOutputIndex?: number
+property node.IFundingConflictInfo.previousFundingTxid?: string
+property node.IFundingConflictInfo.spliceTxid: string
 interface node.IFundingProvider
 method node.IFundingProvider.broadcastTransaction(txHex: string): Promise<string>
 method node.IFundingProvider.buildFundingTransaction(address: string, amountSats: bigint, satsPerByte?: number, max?: boolean): Promise<{ txHex: string; txid: Buffer; outputIndex: number; }>
@@ -6978,6 +7008,8 @@ property node.IKeysendRetrySource.options: node.IKeysendOptions
 property node.IKeysendRetrySource.preimage: Buffer
 interface node.ILightningBalance
 property node.ILightningBalance.auxiliaryBalanceMsat?: bigint
+property node.ILightningBalance.conflictedBalanceIncludesSplice?: true
+property node.ILightningBalance.conflictedBalanceMsat?: bigint
 property node.ILightningBalance.localBalanceMsat: bigint
 property node.ILightningBalance.remoteBalanceMsat: bigint
 property node.ILightningBalance.unsettledBalanceMsat: bigint
@@ -7606,6 +7638,8 @@ property node.LightningNodeEvents.'recovery:reestablish-held': (peerPubkey: stri
 property node.LightningNodeEvents.'splice:aborted': (data: { channelId: Buffer; reason: string; }) => void
 property node.LightningNodeEvents.'splice:complete': (data: { channelId: Buffer; fundingTxid: Buffer | null | undefined; }) => void
 property node.LightningNodeEvents.'splice:conflicted': (data: { channelId: Buffer; spliceTxid: string; conflictTxid: string; inputIndex: number; height: number; }) => void
+property node.LightningNodeEvents.'splice:funding-conflict-cleared': (data: { channelId: Buffer; spliceTxid: string; conflictTxid: string; }) => void
+property node.LightningNodeEvents.'splice:funding-conflicted': (data: { channelId: Buffer; spliceTxid: string; conflictTxid: string; inputIndex: number; height: number; previousFundingTxid?: string; }) => void
 property node.LightningNodeEvents.'splice:reverted': (data: { channelId: Buffer; spliceTxid: string; conflictTxid: string; }) => void
 property node.LightningNodeEvents.'swap:cancelled': (event: swaps.ISwapEvent) => void
 property node.LightningNodeEvents.'swap:claim-broadcast': (event: swaps.ISwapEvent) => void
@@ -7634,7 +7668,7 @@ class node.LightningPaymentError extends beignet#CodedError<node.LightningErrorC
 constructor node.LightningPaymentError(code: node.LightningErrorCode, message: string)
 const node.MAX_FEE_RATE_SAT_PER_VBYTE = 5000
 const node.MAX_HELD_PARTS_PER_HASH = 64
-type node.NodeErrorCode = 'ASSET_HTLC_CLAIM_LOST' | 'ASSET_HTLC_CLAIM_UNCONFIRMED_AT_EXPIRY' | 'AUTO_FUNDING_FAILED' | 'AUTO_RECONNECT_FAILED' | 'BARRIER_DISPATCH_FAILED' | 'BLOCK_WORK_FAILED' | 'BOLT12_INVOICE_ERROR' | 'BROADCAST_FAILED' | 'BROADCAST_PERMANENT_FAILURE' | 'CHAIN_RESTORE_WATCH_FAILED' | 'CHAIN_WATCHER_ERROR' | 'CHAIN_WATCHER_START_FAILED' | 'CHANNEL_ERROR' | 'CHANNEL_FAILED_FORCE_CLOSED' | 'CHANNEL_FAILED_FORCE_CLOSE_FAILED' | 'CLOSE_CHANNEL_FAILED' | 'DURABILITY_BARRIER_TIMEOUT' | 'ERRORED_TIMEOUT_FORCE_CLOSED' | 'FORCE_CLOSE_FAILED' | 'FORCE_CLOSE_REVOKED' | 'FORWARD_TIMEOUT_FORCE_CLOSE' | 'FUNDING_BROADCAST_FAILED' | 'FUNDING_MISSING' | 'GRAPH_RESTORE_FAILED' | 'HTLC_CLAIM_FORCE_CLOSE' | 'HTLC_DEADLINE_HELD' | 'HTLC_EXPIRY_FORCE_CLOSE' | 'IROH_RELAY_ONLY_VIOLATED' | 'LISTEN_FAILED' | 'MESSAGE_TOO_LARGE' | 'NO_ROUTING_HINTS' | 'ONION_MESSAGE_ERROR' | 'ONION_PROCESSING_FAILED' | 'PERSISTENCE_ERROR' | 'PRESPLICE_WATCH_FAILED' | 'PROVIDE_EXTERNAL_WITNESS_FAILED' | 'RBF_OPEN_FAILED' | 'RECOVERY_WATCH_FAILED' | 'REESTABLISH_SECRET_MISSING' | 'REESTABLISH_TIMEOUT_FORCE_CLOSED' | 'SEND_TX_SIGNATURES_FAILED' | 'SPLICE_BROADCAST_REFUSED' | 'SPLICE_INPUT_CONFLICT' | 'SPLICE_IN_FAILED' | 'SPLICE_OUT_FAILED' | 'COMPOSITE_SPLICE_ABORTED' | 'COMPOSITE_SPLICE_RESTORE_FAILED' | 'STARTUP_RECONNECT_FAILED' | 'STARTUP_REPAIR_COMPLETION_FAILED' | 'STARTUP_REPAIR_UNRECEIPTED' | 'STUCK_CHANNEL' | 'STUCK_CHANNEL_FORCE_CLOSED' | 'UPDATE_FEE_FAILED' | 'WAL_CHECKPOINT_FAILED' | 'WATCH_OUTPUT_FAILED'
+type node.NodeErrorCode = 'ASSET_HTLC_CLAIM_LOST' | 'ASSET_HTLC_CLAIM_UNCONFIRMED_AT_EXPIRY' | 'AUTO_FUNDING_FAILED' | 'AUTO_RECONNECT_FAILED' | 'BARRIER_DISPATCH_FAILED' | 'BLOCK_WORK_FAILED' | 'BOLT12_INVOICE_ERROR' | 'BROADCAST_FAILED' | 'BROADCAST_PERMANENT_FAILURE' | 'CHAIN_RESTORE_WATCH_FAILED' | 'CHAIN_WATCHER_ERROR' | 'CHAIN_WATCHER_START_FAILED' | 'CHANNEL_ERROR' | 'CHANNEL_FAILED_FORCE_CLOSED' | 'CHANNEL_FAILED_FORCE_CLOSE_FAILED' | 'CLOSE_CHANNEL_FAILED' | 'DURABILITY_BARRIER_TIMEOUT' | 'ERRORED_TIMEOUT_FORCE_CLOSED' | 'FORCE_CLOSE_FAILED' | 'FORCE_CLOSE_REVOKED' | 'FORWARD_TIMEOUT_FORCE_CLOSE' | 'FUNDING_BROADCAST_FAILED' | 'FUNDING_MISSING' | 'GRAPH_RESTORE_FAILED' | 'HTLC_CLAIM_FORCE_CLOSE' | 'HTLC_DEADLINE_HELD' | 'HTLC_EXPIRY_FORCE_CLOSE' | 'IROH_RELAY_ONLY_VIOLATED' | 'LISTEN_FAILED' | 'MESSAGE_TOO_LARGE' | 'NO_ROUTING_HINTS' | 'ONION_MESSAGE_ERROR' | 'ONION_PROCESSING_FAILED' | 'PERSISTENCE_ERROR' | 'PRESPLICE_WATCH_FAILED' | 'PROVIDE_EXTERNAL_WITNESS_FAILED' | 'RBF_OPEN_FAILED' | 'RECOVERY_WATCH_FAILED' | 'REESTABLISH_SECRET_MISSING' | 'REESTABLISH_TIMEOUT_FORCE_CLOSED' | 'SEND_TX_SIGNATURES_FAILED' | 'SPLICE_BROADCAST_REFUSED' | 'SPLICE_FUNDING_CONFLICT' | 'SPLICE_INPUT_CONFLICT' | 'SPLICE_IN_FAILED' | 'SPLICE_OUT_FAILED' | 'COMPOSITE_SPLICE_ABORTED' | 'COMPOSITE_SPLICE_RESTORE_FAILED' | 'STARTUP_RECONNECT_FAILED' | 'STARTUP_REPAIR_COMPLETION_FAILED' | 'STARTUP_REPAIR_UNRECEIPTED' | 'STUCK_CHANNEL' | 'STUCK_CHANNEL_FORCE_CLOSED' | 'UPDATE_FEE_FAILED' | 'WAL_CHECKPOINT_FAILED' | 'WATCH_OUTPUT_FAILED'
 const node.OUTGOING_CLTV_REJECT_DELTA = 3
 type node.OutgoingHtlcState = 'offered' | 'fulfilled' | 'failed' | 'onchain-pending' | 'onchain-resolved'
 enum node.PaymentDirection
@@ -9457,6 +9491,11 @@ property storage.IRecoveryOutboxStoredMessage.createdAt: number
 property storage.IRecoveryOutboxStoredMessage.frameSequence: number | null
 property storage.IRecoveryOutboxStoredMessage.id: number
 interface storage.IRecoveryStorage extends storage.IRecoveryOutboxStorage, storage.IRecoveryJournalStorage
+interface storage.ISerializedAdoptedSpliceConflict
+property storage.ISerializedAdoptedSpliceConflict.at: number
+property storage.ISerializedAdoptedSpliceConflict.height: number
+property storage.ISerializedAdoptedSpliceConflict.inputIndex: number
+property storage.ISerializedAdoptedSpliceConflict.txid: string
 interface storage.ISerializedBasepoints
 property storage.ISerializedBasepoints.delayedPaymentBasepoint: string
 property storage.ISerializedBasepoints.firstPerCommitmentPoint: string
@@ -9601,7 +9640,7 @@ property storage.ISerializedChannelState.stateUncertain?: boolean
 property storage.ISerializedChannelState.temporaryChannelId: string
 property storage.ISerializedChannelState.theirLastClosingFeeSat: string | null
 property storage.ISerializedChannelState.trustedPeer?: boolean
-property storage.ISerializedChannelState.unconfirmedSpliceTxs?: Array<{ txid: string; txHex: string; previous?: storage.ISerializedSplicePreviousFunding; }>
+property storage.ISerializedChannelState.unconfirmedSpliceTxs?: Array<{ txid: string; txHex: string; previous?: storage.ISerializedSplicePreviousFunding; conflict?: storage.ISerializedAdoptedSpliceConflict; }>
 property storage.ISerializedChannelState.v2InFlight?: storage.ISerializedV2InFlight | null
 property storage.ISerializedChannelState.v2PreviousAttempts?: storage.ISerializedV2InFlight[]
 property storage.ISerializedChannelState.watchtowerBackupsOwed?: Array<{ secret: string; tx: string; }>

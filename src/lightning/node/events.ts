@@ -71,6 +71,7 @@ export type NodeErrorCode =
 	| 'REESTABLISH_TIMEOUT_FORCE_CLOSED'
 	| 'SEND_TX_SIGNATURES_FAILED'
 	| 'SPLICE_BROADCAST_REFUSED'
+	| 'SPLICE_FUNDING_CONFLICT'
 	| 'SPLICE_INPUT_CONFLICT'
 	| 'SPLICE_IN_FAILED'
 	| 'SPLICE_OUT_FAILED'
@@ -225,6 +226,21 @@ export interface LightningNodeEvents
 		conflictTxid: string;
 		inputIndex: number;
 		height: number;
+	}) => void;
+	/** A zero-conf splice this channel adopted at zero confirmations can never confirm: an input of it, this node's own wallet coins included, was spent by another transaction now six deep (issue #2248). The record is kept on the channel, read back at every start, and the node raises `node:error` code `SPLICE_FUNDING_CONFLICT` once per splice and conflict. It no longer rebroadcasts the splice or any later one, nor a close of this node that spends their outputs, and the channel lists `fundingConflict`, `htlcUsable` false and no sendable balance, its balance counted in `getBalance().conflictedBalanceMsat`. Nothing is rolled back. `previousFundingTxid` (display order) is the funding the splice spent, absent when the row names none. */
+	'splice:funding-conflicted': (data: {
+		channelId: Buffer;
+		spliceTxid: string;
+		conflictTxid: string;
+		inputIndex: number;
+		height: number;
+		previousFundingTxid?: string;
+	}) => void;
+	/** The chain shows a held splice after all (issue #2248): in the mempool, in a block, or confirmed by the funding watch. The hold is lifted, the splice is rebroadcast again, and its inputs are watched afresh, so a competing spend confirmed again is reported again. */
+	'splice:funding-conflict-cleared': (data: {
+		channelId: Buffer;
+		spliceTxid: string;
+		conflictTxid: string;
 	}) => void;
 	/** A conflicted splice was unwound by agreement: both sides verified the conflict on their own chain view and returned to the pre-splice funding, which both still hold valid commitments for. The channel is NORMAL on the old outpoint, its watch re-armed; a `spliceInAndWait` on that splice rejects, and a direct-funding request behind it is failed (`direct-funding:offer:failed`, "the payer spent the offered coin elsewhere"), or, when its receipt already went out, its received record is marked REVERTED. */
 	'splice:reverted': (data: {

@@ -737,6 +737,10 @@ export function getRelayedEvents(
 		'splice:aborted',
 		'splice:conflicted',
 		'splice:reverted',
+		// An adopted zero-conf splice that can never confirm holds its channel,
+		// and the chain showing the splice lifts it (issue #2248).
+		'splice:funding-conflicted',
+		'splice:funding-conflict-cleared',
 		// A channel send (issue #1922): a client that executed a quote watches
 		// its composite through RELEASED, BROADCAST and LOCKED, or learns why it
 		// aborted.

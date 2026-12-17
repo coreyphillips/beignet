@@ -9,8 +9,9 @@ rides beignet's custom message type and is never sent to a peer that has not
 spliced with a lock depth.
 
 Section 3 is no extension and changes nothing on the wire: it is what a node
-keeps when it adopts a zero-conf splice at zero confirmations, for the case
-where that splice can never confirm (issue #2248).
+keeps when it adopts a zero-conf splice at zero confirmations, and how it
+detects and holds the case where that splice can never confirm (issue
+#2248).
 
 ## 1. Per-splice lock depth
 
@@ -240,18 +241,112 @@ number's secret, which revokes the commitment on every funding. The write that
 moves our number past the adoption's, the one that `revoke_and_ack` waits on,
 deletes the two signatures and keeps the rest of the record.
 
-This release only keeps the record. Detecting a competing spend, holding the
-channel and closing on the earlier funding follow in later releases (issue
-#2248); until then nothing reads it, and a close still spends the splice's
-output. A zero-conf splice adopted before this release kept nothing, so its
-earlier commitment cannot be rebuilt from the channel's row.
+The first release with the record only kept it. A zero-conf splice adopted
+before that release kept nothing, so its earlier commitment cannot be rebuilt
+from the channel's row. Closing on the earlier funding follows in a later
+release (issue #2248); until then nothing publishes from the record, and a
+close still spends the splice's output.
+
+### Detection
+
+From the adoption until the chain takes the splice, the node watches every
+input of each entry but the shared one, its own wallet inputs included: the
+only legitimate spender of a coin pledged to a splice the channel already
+stands on is that splice (a zero-conf channel cannot RBF a splice). The shared
+input is the one spending the outpoint of the pre-splice leg (issue #479)
+that names the splice, so a wallet coin spending another output of the same
+earlier funding is watched too; a row with no leg skips only the inputs
+spending an output of a transaction the channel funded on.
+
+The watches are armed at the adoption, on the funding watch the adoption asks
+for, and at every start for each row that reaches its funding watch, a force
+closed one included. Each arming reads the inputs at once rather than at the
+next block: the hold has to be in place before the channel's first update. At
+a start, the channel's `channel_reestablish` waits for that first read while
+it answers not-ready (no block header yet), and goes once it answers; a read
+that fails, or 30 seconds from the peer's connection, lets it go as before.
+
+Only the node's own chain reads count, and only a confirmed spend of the
+watched outpoint by another transaction. A mempool spend, a broadcast refusal
+of any wording, the splice's absence from the mempool and a missing parent do
+not: the splice is rebroadcast as before (issue #756). Below six
+confirmations the watcher reports the conflict (`splice:input-conflict-seen`,
+with its depth); at six (`SPLICE_CONFLICT_DEPTH`) the node records it.
+
+### The record and the hold
+
+The record is the entry's `conflict`: the competing transaction (display
+order), the input it spends, its height and when it was recorded. The channel
+is held while any entry carries one, from that entry on: each later splice
+spends the output of the one before it, so it is dead too, while an earlier
+entry is still owed and still rebroadcast. The record is written best effort,
+like the funding quarantine (issue #593): the hold applies in memory at once,
+and an unwritten record is raised again by the first read after a restart. A
+restart reads the hold from the row before any chain read. A malformed record
+is dropped on read and the entry kept.
+
+While held:
+
+- the dead splices are no longer rebroadcast, nor their pledges renewed; the
+  watcher's queue drops them, and on a row already force closed on a dead
+  splice's output, that close's commitment and its anchor child, whose CPFP
+  stops re-bidding;
+- `BROADCAST_PERMANENT_FAILURE` and `SPLICE_BROADCAST_REFUSED` stop recurring
+  for them, and a broadcast report about one says `retained: false`;
+- nothing is rolled back: the funding, the locked and earlier fundings, the
+  entry with its bytes and `previous`, and both chain watches stay.
+
+Each block, the node reads each held splice again. The splice in a block, or
+in the mempool, lifts the hold, as does the funding watch reporting it
+confirmed; on a lift the inputs are watched afresh, so a conflict that
+confirms again is reported again. A confirmed spender of the outpoint keeps
+the hold at any depth, and the record follows it when the conflict was
+replaced and the replacement mined. The conflict back in the mempool (a reorg
+of its block) keeps the hold. A read finding neither the conflict nor the
+splice keeps it and offers the splice to the network once for that block,
+without renewing its pledges or queueing it for retries; accepted, the next
+read sees it and lifts.
+
+The refusals the hold brings (no new commitment, no new revocation, no close
+on the splice's output) come with the next part of issue #2248, in the same
+release.
+
+### What the node reports
+
+- `node:error` code `SPLICE_FUNDING_CONFLICT`, once per splice and conflict,
+  naming the splice, the input, the conflict and its height, and the exit: no
+  commitment on the earlier funding is safe for this node to publish, so the
+  funds come back through the peer's close of that funding, the chain taking
+  the splice, or the peer's cooperation, and HTLCs on the channel are lost
+  unless the peer closes the earlier funding or cooperates.
+- The events `splice:funding-conflicted` and `splice:funding-conflict-cleared`,
+  relayed by the daemon.
+- The channel lists `fundingConflict`: the held splice, the conflict, its
+  input and height, the earlier funding, `closeOnSplice` for a channel already
+  force closed on a dead splice's output, and `exit` (`'none'` while no exit is
+  safe). `htlcUsable` is false and nothing is sendable; `state` is unchanged.
+- `getBalance()` moves the channel out of `localBalanceMsat`,
+  `remoteBalanceMsat` and `unsettledBalanceMsat` into `conflictedBalanceMsat`
+  (the daemon's `conflictedSats`, out of `lightning` and `total`): our balance
+  on the earlier funding, the live balance plus the kept offsets, which leaves
+  out what a splice-in added (its other coins come back on chain as their
+  pledges lapse). Without `previous`, the live figure, flagged
+  `conflictedBalanceIncludesSplice`.
+- The liquidity snapshots leave the channel out of what is active and
+  sendable.
+- Structured logs `adopted_conflict`, `adopted_conflict_cleared`,
+  `adopted_conflict_offered`.
 
 ### Downgrade
 
 A build without the record (0.47.0 and earlier) reads such an entry as its
-txid and transaction alone and drops `previous` on its next write of the
-channel, after which the earlier commitment cannot be rebuilt from the row.
-Do not downgrade below this release while a zero-conf splice is unconfirmed.
+txid and transaction alone and drops `previous` and `conflict` on its next
+write of the channel, after which the earlier commitment cannot be rebuilt
+from the row and the hold is gone: that build rebroadcasts the splice, signs
+commitments on its output and closes on it. A build with `previous` but
+without the hold drops `conflict` the same way. Do not downgrade below the
+first release with the record while a zero-conf splice is unconfirmed, nor
+below this release while a channel is held.
 
 ## Interaction with the rest of the node
 

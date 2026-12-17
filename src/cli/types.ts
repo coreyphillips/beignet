@@ -393,6 +393,26 @@ export interface ChannelInfo {
 		revertedAt: number;
 	}>;
 	/**
+	 * Present while the channel is held because a zero-conf splice it adopted
+	 * at zero confirmations can never confirm: a competing spend of one of
+	 * its inputs is six deep (issue #2248). `htlcUsable` is then false and
+	 * `maxSendableSats` 0; `state` is unchanged. Txids in display order.
+	 * `closeOnSplice` names a channel already force closed by a commitment
+	 * on a dead splice's output, which can never confirm. `exit` is `'none'`
+	 * while no exit is safe for this node to publish.
+	 */
+	fundingConflict?: {
+		spliceTxid: TxidHex;
+		conflictTxid: TxidHex;
+		inputIndex: number;
+		height: number;
+		previousFundingTxid?: TxidHex;
+		previousFundingOutputIndex?: number;
+		closeOnSplice?: true;
+		exit: 'none' | 'earlier-funding-close';
+		exitBlockedBy?: string;
+	};
+	/**
 	 * Whether the connected peer negotiated option_splice + option_quiesce.
 	 * Absent when the peer is disconnected or its init has not arrived, so
 	 * absence means "unknown", never "unsupported".
@@ -1075,6 +1095,21 @@ export interface BalanceInfo {
 	 * `total`.
 	 */
 	assetChannelClosingSats?: number;
+	/**
+	 * The sats on this wallet's side of channels held on an adopted
+	 * zero-conf splice that can never confirm (issue #2248), present only
+	 * while one is held. Each is out of `lightning` and `total`: its balance
+	 * sits on a funding the chain cannot take. Counted on the funding the
+	 * splice spent, the lower side for a splice-in, whose other coins come
+	 * back on chain as their pledges lapse.
+	 */
+	conflictedSats?: number;
+	/**
+	 * Set when a held channel's splice was adopted before the offsets were
+	 * kept: its figure is then the live balance, which still counts what the
+	 * splice moved.
+	 */
+	conflictedIncludesSplice?: true;
 }
 
 export interface OfferInfo {
@@ -2021,6 +2056,21 @@ export interface BeignetNodeEvents {
 		conflictTxid: TxidHex;
 		inputIndex: number;
 		height: number;
+	}) => void;
+	/** A zero-conf splice the channel adopted at zero confirmations can never confirm: an input of it was spent by conflictTxid, now six deep (issue #2248). The channel is held: the splice is no longer rebroadcast, the channel lists fundingConflict with htlcUsable false, and its balance moves to conflictedSats. Raised once per splice and conflict, with node:error code SPLICE_FUNDING_CONFLICT. */
+	'splice:funding-conflicted': (data: {
+		channelId: ChannelIdHex;
+		spliceTxid: TxidHex;
+		conflictTxid: TxidHex;
+		inputIndex: number;
+		height: number;
+		previousFundingTxid?: TxidHex;
+	}) => void;
+	/** The chain shows a held splice after all, in the mempool or in a block (issue #2248): the hold is lifted and the splice rebroadcast again. */
+	'splice:funding-conflict-cleared': (data: {
+		channelId: ChannelIdHex;
+		spliceTxid: TxidHex;
+		conflictTxid: TxidHex;
 	}) => void;
 	/** Both sides verified the conflict on their own chain view and returned to the pre-splice funding; the channel is NORMAL on the old outpoint (issue #760). */
 	'splice:reverted': (data: {

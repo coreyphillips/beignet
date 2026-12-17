@@ -116,6 +116,7 @@ import {
 } from './types';
 import type {
 	IAbandonedLocalAdd,
+	IAdoptedSpliceConflict,
 	IChannelState,
 	IRemoteForwardingPolicy,
 	ISpliceInFlight,
@@ -182,6 +183,7 @@ import {
 	capturePreviousFunding,
 	getPerCommitmentPoint,
 	getPerCommitmentSecret,
+	heldSpliceEntry,
 	retirePassedPreviousSignatures,
 	sendMsg
 } from './channel-helpers';
@@ -8539,13 +8541,21 @@ export class Channel {
 	 */
 	buildSpliceRebroadcastActions(): ChannelAction[] {
 		const inflight = this._state.spliceInFlight;
+		// A splice held on a confirmed competing spend (issue #2248), and
+		// every splice after it, can never be mined: none is offered again.
+		const held = new Set(this.heldSpliceTxids());
 		const owed: string[] = [];
-		if (inflight?.fullySigned && inflight.spliceTxHex) {
+		if (
+			inflight?.fullySigned &&
+			inflight.spliceTxHex &&
+			!held.has(Buffer.from(inflight.spliceTxid).reverse().toString('hex'))
+		) {
 			owed.push(inflight.spliceTxHex);
 		}
 		// A zero-conf splice adopted before the chain took it (issue #756):
 		// the record is gone, the obligation is not.
 		for (const entry of this._state.unconfirmedSpliceTxs ?? []) {
+			if (held.has(Buffer.from(entry.txid).reverse().toString('hex'))) continue;
 			if (entry.txHex && !owed.includes(entry.txHex)) owed.push(entry.txHex);
 		}
 		if (owed.length === 0) return [];
@@ -8558,6 +8568,139 @@ export class Channel {
 					fundingCritical: true
 				})
 			)
+		];
+	}
+
+	/**
+	 * The adopted zero-conf splice whose confirmed competing spend holds this
+	 * channel (issue #2248): the earliest `unconfirmedSpliceTxs` entry with a
+	 * recorded conflict, with its index, or null. One source of truth: the
+	 * full hold is exactly "some entry has a conflict", read from the row at
+	 * startup before any chain read. Txid internal byte order.
+	 */
+	fundingConflict(): {
+		index: number;
+		spliceTxid: Buffer;
+		conflict: IAdoptedSpliceConflict;
+	} | null {
+		const held = heldSpliceEntry(this._state);
+		if (!held) return null;
+		return {
+			index: held.index,
+			spliceTxid: Buffer.from(held.txid),
+			conflict: { ...held.conflict }
+		};
+	}
+
+	/**
+	 * The splices the hold makes dead (issue #2248), display byte order: the
+	 * held entry, every later entry, each spending the output of the one
+	 * before it, and a splice in flight on top of them. Empty when nothing is
+	 * held. Earlier entries are not dead: their own outputs can still be
+	 * mined.
+	 */
+	heldSpliceTxids(): string[] {
+		const held = heldSpliceEntry(this._state);
+		if (!held) return [];
+		const display = (b: Buffer): string =>
+			Buffer.from(b).reverse().toString('hex');
+		const dead = (this._state.unconfirmedSpliceTxs ?? [])
+			.slice(held.index)
+			.map((e) => display(e.txid));
+		const inflight = this._state.spliceInFlight;
+		if (inflight) {
+			const txid = display(inflight.spliceTxid);
+			if (!dead.includes(txid)) dead.push(txid);
+		}
+		return dead;
+	}
+
+	/**
+	 * Record a confirmed competing spend of an input of the adopted splice
+	 * `spliceTxidDisplayHex` (issue #2248). The caller is the node's own
+	 * chain read, never a peer. A record naming another spender, input or
+	 * height replaces the one held (a conflict replaced and mined again);
+	 * `at` is kept while the spender is the same. Returns whether the entry
+	 * changed, so the caller persists and reports; false for a splice this
+	 * channel holds no entry for.
+	 */
+	markAdoptedSpliceConflicted(
+		spliceTxidDisplayHex: string,
+		conflict: { txid: string; inputIndex: number; height: number },
+		at: number = Date.now()
+	): boolean {
+		const entries = this._state.unconfirmedSpliceTxs ?? [];
+		const index = entries.findIndex(
+			(e) =>
+				Buffer.from(e.txid).reverse().toString('hex') === spliceTxidDisplayHex
+		);
+		if (index < 0) return false;
+		const held = entries[index].conflict;
+		if (
+			held?.txid === conflict.txid &&
+			held.inputIndex === conflict.inputIndex &&
+			held.height === conflict.height
+		) {
+			return false;
+		}
+		this._state.unconfirmedSpliceTxs = entries.map((e, i) =>
+			i === index
+				? {
+						...e,
+						conflict: {
+							txid: conflict.txid,
+							inputIndex: conflict.inputIndex,
+							height: conflict.height,
+							at: held?.txid === conflict.txid ? held.at : at
+						}
+				  }
+				: e
+		);
+		return true;
+	}
+
+	/**
+	 * Lift the hold the entry for `spliceTxidDisplayHex` carries (issue
+	 * #2248): the chain shows the splice after all. Returns whether a record
+	 * was removed.
+	 */
+	clearAdoptedSpliceConflict(spliceTxidDisplayHex: string): boolean {
+		const entries = this._state.unconfirmedSpliceTxs ?? [];
+		const index = entries.findIndex(
+			(e) =>
+				e.conflict !== undefined &&
+				Buffer.from(e.txid).reverse().toString('hex') === spliceTxidDisplayHex
+		);
+		if (index < 0) return false;
+		this._state.unconfirmedSpliceTxs = entries.map((e, i) => {
+			if (i !== index) return e;
+			const kept = { ...e };
+			delete kept.conflict;
+			return kept;
+		});
+		return true;
+	}
+
+	/**
+	 * The one offer of a held splice to the network (issue #2248), made on a
+	 * block whose read finds neither the conflict nor the splice: the same
+	 * authorization a rebroadcast of it takes, for that transaction alone.
+	 * Empty unless the entry is held.
+	 */
+	buildHeldSpliceOfferActions(spliceTxidDisplayHex: string): ChannelAction[] {
+		const entry = (this._state.unconfirmedSpliceTxs ?? []).find(
+			(e) =>
+				e.conflict !== undefined &&
+				Buffer.from(e.txid).reverse().toString('hex') === spliceTxidDisplayHex
+		);
+		if (!entry?.txHex) return [];
+		return [
+			{ type: ChannelActionType.PERSIST_STATE },
+			{
+				type: ChannelActionType.BROADCAST_TX,
+				tx: Buffer.from(entry.txHex, 'hex'),
+				fundingCritical: true
+			}
 		];
 	}
 
