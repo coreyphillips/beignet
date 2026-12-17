@@ -8,6 +8,10 @@ an odd TLV a peer may ignore (with the consequence described), the second
 rides beignet's custom message type and is never sent to a peer that has not
 spliced with a lock depth.
 
+Section 3 is no extension and changes nothing on the wire: it is what a node
+keeps when it adopts a zero-conf splice at zero confirmations, for the case
+where that splice can never confirm (issue #2248).
+
 ## 1. Per-splice lock depth
 
 ### Problem
@@ -199,6 +203,55 @@ first post-revert update the retained commitment is a revoked state on the
 new funding and broadcasting it would hand the peer a penalty. Beignet builds
 no recovery path for this; it records the material and states the residual.
 The same depth class the rest of the node treats as final.
+
+## 3. An adopted zero-conf splice that can never confirm
+
+### Problem
+
+An `option_zeroconf` channel without a lock depth sends `splice_locked` at
+`tx_signatures` and adopts the splice at zero confirmations: its output
+becomes the funding, and the peer's signature over our commitment on that
+output replaces its signature over our commitment on the funding the splice
+spends. Should a competing spend of one of the splice's other inputs then
+confirm, the splice can never be mined, and neither can any commitment on its
+output. BOLT 2 lets a node discard its commitments on an ancestor funding once
+both sides have locked, and beignet did, so such a channel was left with no
+unilateral exit of its own.
+
+### What the adoption keeps
+
+The splice's rebroadcast entry (`unconfirmedSpliceTxs`, issue #756) carries a
+`previous` record from the adoption until the chain takes the splice:
+
+- the earlier funding's outpoint and value, and the peer's funding key on it
+  (a peer may send a fresh key in each splice);
+- the balance offsets, the earlier funding's balances minus the adopted ones,
+  signed: an HTLC added after the adoption takes its value out of the balance
+  on both fundings alike, so the earlier balances are the live ones plus the
+  offsets, never the figures at the adoption;
+- the peer's commitment signature and HTLC signatures over our commitment on
+  the earlier funding;
+- our commitment number at the adoption.
+
+The splice's own commitment exchange signs at the current number with no
+revocation, so that commitment stays unrevoked until the next
+`commitment_signed` we take: the `revoke_and_ack` it answers reveals that
+number's secret, which revokes the commitment on every funding. The write that
+moves our number past the adoption's, the one that `revoke_and_ack` waits on,
+deletes the two signatures and keeps the rest of the record.
+
+This release only keeps the record. Detecting a competing spend, holding the
+channel and closing on the earlier funding follow in later releases (issue
+#2248); until then nothing reads it, and a close still spends the splice's
+output. A zero-conf splice adopted before this release kept nothing, so its
+earlier commitment cannot be rebuilt from the channel's row.
+
+### Downgrade
+
+A build without the record (0.47.0 and earlier) reads such an entry as its
+txid and transaction alone and drops `previous` on its next write of the
+channel, after which the earlier commitment cannot be rebuilt from the row.
+Do not downgrade below this release while a zero-conf splice is unconfirmed.
 
 ## Interaction with the rest of the node
 

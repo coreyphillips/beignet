@@ -288,6 +288,51 @@ export type ChannelCloseReason =
 	| 'FORWARD_TIMEOUT_FORCE_CLOSE'
 	| 'HTLC_EXPIRY_FORCE_CLOSE';
 
+/**
+ * Our commitment on the funding an adopted zero-conf splice spent (issue
+ * #2248), kept on the splice's `unconfirmedSpliceTxs` entry from the
+ * adoption until the chain takes the splice.
+ *
+ * A zero-conf channel adopts a splice at tx_signatures, and the adoption
+ * replaces the peer's signature over our commitment on the earlier funding
+ * with its signature over the commitment on the splice's own output. Should
+ * a competing spend of one of the splice's inputs confirm, the splice can
+ * never be mined, and our commitment on the earlier funding, at the
+ * adoption's number and while no secret past it has left, is the one
+ * unilateral exit the channel has. This keeps what that commitment needs
+ * and the adopted state no longer holds; the HTLC set, the commitment
+ * number and every other key are the live channel's (previousFundingView).
+ */
+export interface ISplicePreviousFunding {
+	/** The earlier funding outpoint (txid internal byte order). */
+	fundingTxid: Buffer;
+	fundingOutputIndex: number;
+	fundingSatoshis: bigint;
+	/**
+	 * The peer's funding key on the earlier funding. A peer may send a fresh
+	 * one in each splice (CLN and LDK do); ours never changes.
+	 */
+	remoteFundingPubkey: Buffer;
+	/**
+	 * The earlier funding's balance minus the adopted one's, signed, never an
+	 * absolute balance: an add sent after the adoption leaves
+	 * `localBalanceMsat` on both fundings alike, so live plus offset stays
+	 * right where an absolute figure would count the add twice.
+	 */
+	localOffsetMsat: bigint;
+	remoteOffsetMsat: bigint;
+	/**
+	 * The peer's signatures over our commitment on the earlier funding at
+	 * `localCommitmentNumber`. The commitment_signed that moves the channel
+	 * past that number deletes both, in the write its revoke_and_ack waits on:
+	 * the secret then sent revokes that commitment on every funding.
+	 */
+	remoteCommitmentSignature?: Buffer;
+	remoteHtlcSignatures?: Buffer[];
+	/** Our commitment number at the adoption. Kept after the signatures go. */
+	localCommitmentNumber: bigint;
+}
+
 export interface IChannelState {
 	/** Identity */
 	channelId: Buffer | null;
@@ -837,9 +882,14 @@ export interface IChannelState {
 	 * the BOLT 2 obligation to (re)broadcast the transaction does not. The
 	 * adoption appends here and the funding watch's confirmation removes.
 	 * `txid` is internal byte order. Optional for rows written before the
-	 * field existed (treated as empty).
+	 * field existed (treated as empty). `previous` is what the adoption
+	 * retired (issue #2248), absent on entries adopted before it was kept.
 	 */
-	unconfirmedSpliceTxs?: Array<{ txid: Buffer; txHex: string }>;
+	unconfirmedSpliceTxs?: Array<{
+		txid: Buffer;
+		txHex: string;
+		previous?: ISplicePreviousFunding;
+	}>;
 	/**
 	 * Splices this channel reverted because an input was spent elsewhere and
 	 * the spend confirmed SPLICE_CONFLICT_DEPTH deep (issue #760), newest

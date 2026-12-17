@@ -3026,7 +3026,7 @@ property channel.IChannelState.stateUncertain?: boolean
 property channel.IChannelState.temporaryChannelId: Buffer
 property channel.IChannelState.theirLastClosingFeeSat: bigint | null
 property channel.IChannelState.trustedPeer: boolean
-property channel.IChannelState.unconfirmedSpliceTxs?: Array<{ txid: Buffer; txHex: string; }>
+property channel.IChannelState.unconfirmedSpliceTxs?: Array<{ txid: Buffer; txHex: string; previous?: channel.ISplicePreviousFunding; }>
 property channel.IChannelState.v2InFlight?: channel.IV2InFlight | null
 property channel.IChannelState.v2PreviousAttempts?: channel.IV2InFlight[]
 property channel.IChannelState.watchtowerBackupsOwed?: Array<{ perCommitmentSecret: Buffer; tx: Buffer; }>
@@ -3312,6 +3312,16 @@ property channel.ISpliceInFlight.remoteSpliceLocked: boolean
 property channel.ISpliceInFlight.sentTxSignatures: boolean
 property channel.ISpliceInFlight.spliceTxHex: string
 property channel.ISpliceInFlight.spliceTxid: Buffer
+interface channel.ISplicePreviousFunding
+property channel.ISplicePreviousFunding.fundingOutputIndex: number
+property channel.ISplicePreviousFunding.fundingSatoshis: bigint
+property channel.ISplicePreviousFunding.fundingTxid: Buffer
+property channel.ISplicePreviousFunding.localCommitmentNumber: bigint
+property channel.ISplicePreviousFunding.localOffsetMsat: bigint
+property channel.ISplicePreviousFunding.remoteCommitmentSignature?: Buffer
+property channel.ISplicePreviousFunding.remoteFundingPubkey: Buffer
+property channel.ISplicePreviousFunding.remoteHtlcSignatures?: Buffer[]
+property channel.ISplicePreviousFunding.remoteOffsetMsat: bigint
 interface channel.ISpliceResult
 property channel.ISpliceResult.error?: string
 property channel.ISpliceResult.message?: message.ISpliceMessage | message.ISpliceAckMessage | message.ISpliceLockedMessage
@@ -9589,7 +9599,7 @@ property storage.ISerializedChannelState.stateUncertain?: boolean
 property storage.ISerializedChannelState.temporaryChannelId: string
 property storage.ISerializedChannelState.theirLastClosingFeeSat: string | null
 property storage.ISerializedChannelState.trustedPeer?: boolean
-property storage.ISerializedChannelState.unconfirmedSpliceTxs?: Array<{ txid: string; txHex: string; }>
+property storage.ISerializedChannelState.unconfirmedSpliceTxs?: Array<{ txid: string; txHex: string; previous?: storage.ISerializedSplicePreviousFunding; }>
 property storage.ISerializedChannelState.v2InFlight?: storage.ISerializedV2InFlight | null
 property storage.ISerializedChannelState.v2PreviousAttempts?: storage.ISerializedV2InFlight[]
 property storage.ISerializedChannelState.watchtowerBackupsOwed?: Array<{ secret: string; tx: string; }>
@@ -9757,6 +9767,16 @@ property storage.ISerializedSpliceInFlight.remoteSpliceLocked: boolean
 property storage.ISerializedSpliceInFlight.sentTxSignatures: boolean
 property storage.ISerializedSpliceInFlight.spliceTxHex: string
 property storage.ISerializedSpliceInFlight.spliceTxid: string
+interface storage.ISerializedSplicePreviousFunding
+property storage.ISerializedSplicePreviousFunding.fundingOutputIndex: number
+property storage.ISerializedSplicePreviousFunding.fundingSatoshis: string
+property storage.ISerializedSplicePreviousFunding.fundingTxid: string
+property storage.ISerializedSplicePreviousFunding.localCommitmentNumber: string
+property storage.ISerializedSplicePreviousFunding.localOffsetMsat: string
+property storage.ISerializedSplicePreviousFunding.remoteCommitmentSignature?: string
+property storage.ISerializedSplicePreviousFunding.remoteFundingPubkey: string
+property storage.ISerializedSplicePreviousFunding.remoteHtlcSignatures?: string[]
+property storage.ISerializedSplicePreviousFunding.remoteOffsetMsat: string
 interface storage.ISerializedV2InFlight
 property storage.ISerializedV2InFlight.confirmed?: boolean
 property storage.ISerializedV2InFlight.externalInputIndices?: number[]
