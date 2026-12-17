@@ -8,12 +8,14 @@
 
 import { expect } from 'chai';
 import crypto from 'crypto';
+import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { ECPairFactory } from 'ecpair';
 import { BeignetCustomSubtype } from '../../src/lightning/message/custom';
 import { Network } from '../../src/lightning/invoice/types';
 import {
+	IReverseSwapProviderConfig,
 	ISwapCreateAck,
 	ISwapQuote,
 	ISwapRecord,
@@ -30,10 +32,12 @@ import {
 	reverseSwapFee,
 	verifyReverseSwapTerms
 } from '../../src/lightning/swaps';
+import * as exposure from '../../src/lightning/swaps/exposure';
 import { IDfCustomMessage } from '../../src/lightning/direct-funding/transport';
 import { WalletFundingProvider } from '../../src/lightning/wallet/wallet-funding-provider';
 import { FakeDfPeer } from './helpers/df-transport';
 import {
+	FakeWallet,
 	IClientSwap,
 	ISwapHarness,
 	claimTxFor,
@@ -408,6 +412,229 @@ describe('Reverse swap provider engine (issue #737)', function () {
 			const ack = await create(h, clientSwap());
 			expect(ack.reason).to.equal(SwapRefusalReason.INTERNAL);
 			expect(h.ledger.list()[0].state).to.equal('FAILED');
+		});
+	});
+
+	describe("the wallet's 256 vB minimum below 2 sat/vB (issue #2249)", function () {
+		// The issue's case: a 20,000 sat contract, no flat fee and 1,000 ppm.
+		const ISSUE_AMOUNT = 20_000n;
+
+		/** A harness whose funding wallet records the rate each build asks for. */
+		async function floorHarness(
+			feeRate: number,
+			config: Partial<IReverseSwapProviderConfig> = {}
+		): Promise<{ h: ISwapHarness; rates: number[] }> {
+			const wallet = new FakeWallet();
+			const rates: number[] = [];
+			const h = await harness({
+				feeRate,
+				wallet,
+				config: { flatFeeSat: 0n, feePpm: 1_000, ...config },
+				deps: {
+					fundOutput: (address, amountSat, rate) => {
+						rates.push(rate);
+						return wallet.fundOutput(address, amountSat, rate);
+					}
+				}
+			});
+			return { h, rates };
+		}
+
+		it("quotes and creates the issue's case with the 256 vB minimum at 1 sat/vB", async function () {
+			const { h } = await floorHarness(1);
+			const q = await quote(h, ISSUE_AMOUNT);
+			expect(q.accepted, q.reasonText).to.equal(true);
+			// 1 sat/vB on 256 vB, not on the 200 vB estimate.
+			expect(q.minerFeeSat).to.equal(256n);
+			expect(q.totalFeeSat).to.equal(20n + 256n);
+			expect(q.invoiceAmountMsat).to.equal(20_276_000n);
+
+			const swap = clientSwap();
+			const ack = await create(h, swap, { onchainAmountSat: ISSUE_AMOUNT });
+			expect(ack.accepted, ack.reasonText).to.equal(true);
+			expect(ack.terms!.minerFeeSat).to.equal(256n);
+			expect(ack.terms!.totalFeeSat).to.equal(276n);
+			expect(ack.terms!.invoiceAmountMsat).to.equal(20_276_000n);
+			const r = record(h, swap);
+			expect(r.minerFeeSat).to.equal('256');
+			expect(r.totalFeeSat).to.equal('276');
+			expect(r.invoiceMsat).to.equal('20276000');
+			expect(
+				h.holds.invoices.get(swap.paymentHash.toString('hex'))!.amountMsat
+			).to.equal(20_276_000n);
+		});
+
+		it('prices every rate below 2 sat/vB on at least 256 vB', async function () {
+			for (const [rate, minerFeeSat] of [
+				[1.5, 384n],
+				[1.99, 510n]
+			] as const) {
+				const { h } = await floorHarness(rate);
+				const q = await quote(h, ISSUE_AMOUNT);
+				expect(q.minerFeeSat, `${rate} sat/vB`).to.equal(minerFeeSat);
+			}
+		});
+
+		it('leaves the quote at 2 sat/vB and above as it was', async function () {
+			for (const [rate, minerFeeSat] of [
+				[2, 400n],
+				[2.5, 500n]
+			] as const) {
+				const { h } = await floorHarness(rate);
+				const q = await quote(h, ISSUE_AMOUNT);
+				expect(q.minerFeeSat, `${rate} sat/vB`).to.equal(minerFeeSat);
+				expect(q.invoiceAmountMsat).to.equal(
+					(ISSUE_AMOUNT + 20n + minerFeeSat) * 1000n
+				);
+			}
+		});
+
+		it('keeps an estimate larger than 256 vB below 2 sat/vB', async function () {
+			for (const [rate, minerFeeSat] of [
+				[1, 300n],
+				[1.5, 450n]
+			] as const) {
+				const { h } = await floorHarness(rate, { fundingVbytesEstimate: 300 });
+				const q = await quote(h, ISSUE_AMOUNT);
+				expect(q.minerFeeSat, `${rate} sat/vB`).to.equal(minerFeeSat);
+			}
+		});
+
+		it('refuses a create whose fee ceiling is below the corrected quote, writing nothing', async function () {
+			const { h } = await floorHarness(1);
+			const swap = clientSwap();
+			// 275 sats covered the 220 the 200 vB estimate quoted.
+			const low = await create(h, swap, {
+				onchainAmountSat: ISSUE_AMOUNT,
+				maxTotalFeeSat: 275n
+			});
+			expect(low.accepted).to.equal(false);
+			expect(low.reason).to.equal(SwapRefusalReason.FEE_CEILING);
+			expect(low.reasonText).to.match(/^fee 276 sat exceeds/);
+			expect(h.ledger.list()).to.have.length(0);
+			expect(h.holds.invoices.size).to.equal(0);
+
+			const exact = await create(h, swap, {
+				onchainAmountSat: ISSUE_AMOUNT,
+				maxTotalFeeSat: 276n
+			});
+			expect(exact.accepted, exact.reasonText).to.equal(true);
+		});
+
+		it('builds at the quoted rate when the estimator is down, not at one read back from the miner fee', async function () {
+			for (const rate of [1, 1.5, 2.5]) {
+				const { h, rates } = await floorHarness(rate);
+				const swap = clientSwap();
+				const ack = await create(h, swap, { onchainAmountSat: ISSUE_AMOUNT });
+				expect(ack.accepted, ack.reasonText).to.equal(true);
+				h.feeRate = null;
+				const r = record(h, swap);
+				h.holds.hold(
+					swap.paymentHash,
+					BigInt(r.invoiceMsat),
+					r.refundHeight + 60
+				);
+				await settle();
+				expect(record(h, swap).state, `${rate} sat/vB`).to.equal(
+					'FUNDING_BROADCAST'
+				);
+				expect(rates, `${rate} sat/vB`).to.deep.equal([rate]);
+			}
+		});
+
+		it('keeps the terms of a swap created before the minimum and builds it at the rate its miner fee gives', async function () {
+			// Rows a build before #2249 wrote: the rate on the 200 vB estimate,
+			// the invoice at that price, and no rate. The issue's case at
+			// 1 sat/vB, and 3 sat/vB, where the miner fee alone gives the rate.
+			for (const [rate, minerFeeSat] of [
+				[1, 200n],
+				[3, 600n]
+			] as const) {
+				const { h, rates } = await floorHarness(rate);
+				const swap = clientSwap();
+				const hashHex = swap.paymentHash.toString('hex');
+				const ack = await create(h, swap, { onchainAmountSat: ISSUE_AMOUNT });
+				expect(ack.accepted, ack.reasonText).to.equal(true);
+				const created = record(h, swap);
+				const totalFeeSat = 20n + minerFeeSat;
+				const invoiceMsat = (ISSUE_AMOUNT + totalFeeSat) * 1000n;
+				const { bolt11 } = h.holds.createHoldInvoice({
+					paymentHash: swap.paymentHash,
+					amountMsat: invoiceMsat,
+					expirySeconds: h.engine.config.invoiceExpirySeconds,
+					minFinalCltvExpiry: h.holds.invoices.get(hashHex)!.minFinalCltvExpiry,
+					description: `reverse swap ${created.id}`
+				});
+				const old: Partial<ISwapRecord> & Record<string, unknown> = {
+					...h.store.load(created.id)!,
+					minerFeeSat: minerFeeSat.toString(),
+					totalFeeSat: totalFeeSat.toString(),
+					invoiceMsat: invoiceMsat.toString(),
+					bolt11
+				};
+				delete old.quotedFeeRateSatPerVbyte;
+				h.store.put(old as ISwapRecord);
+				const h2 = await h.restart();
+				// The client that created the swap reconnects to the restarted node.
+				h2.net.connect(h2.provider, h.client);
+
+				// A repeat create is answered with the terms it was given.
+				const again = await create(h2, swap, {
+					onchainAmountSat: ISSUE_AMOUNT,
+					from: h.client
+				});
+				expect(again.accepted, again.reasonText).to.equal(true);
+				expect(again.terms!.bolt11).to.equal(bolt11);
+				expect(again.terms!.minerFeeSat).to.equal(minerFeeSat);
+				expect(again.terms!.totalFeeSat).to.equal(totalFeeSat);
+				expect(again.terms!.invoiceAmountMsat).to.equal(invoiceMsat);
+
+				h2.feeRate = null;
+				h2.holds.hold(swap.paymentHash, invoiceMsat, created.refundHeight + 60);
+				await settle();
+				const funded = h2.ledger.get(created.id)!;
+				expect(funded.state, `${rate} sat/vB`).to.equal('FUNDING_BROADCAST');
+				expect(funded.invoiceMsat).to.equal(invoiceMsat.toString());
+				expect(funded.minerFeeSat).to.equal(minerFeeSat.toString());
+				// The miner fee on the 200 vB estimate: the rate it was quoted at.
+				expect(rates, `${rate} sat/vB`).to.deep.equal([rate]);
+			}
+		});
+
+		it('checks exposure against the miner fee the quote charged, at quote, create and admission', async function () {
+			const exposureCheck = sinon.spy(exposure, 'evaluateSwapExposure');
+			try {
+				const { h } = await floorHarness(1);
+				const feesFrom = (call: number): Array<bigint | undefined> =>
+					exposureCheck.args
+						.slice(call)
+						.map(
+							(args: Parameters<typeof exposure.evaluateSwapExposure>) =>
+								args[1].estimatedFundingFeeSat
+						);
+				const q = await quote(h, ISSUE_AMOUNT);
+				expect(feesFrom(0), 'quote').to.deep.equal([256n]);
+				expect(q.minerFeeSat).to.equal(256n);
+
+				const swap = clientSwap();
+				const ack = await create(h, swap, { onchainAmountSat: ISSUE_AMOUNT });
+				expect(ack.accepted, ack.reasonText).to.equal(true);
+				expect(feesFrom(1), 'create').to.deep.equal([256n]);
+
+				const r = record(h, swap);
+				h.holds.hold(
+					swap.paymentHash,
+					BigInt(r.invoiceMsat),
+					r.refundHeight + 60
+				);
+				await settle();
+				expect(record(h, swap).state).to.equal('FUNDING_BROADCAST');
+				const admitted = feesFrom(2);
+				expect(admitted, 'admission').to.not.be.empty;
+				expect(admitted, 'admission').to.deep.equal(admitted.map(() => 256n));
+			} finally {
+				exposureCheck.restore();
+			}
 		});
 	});
 

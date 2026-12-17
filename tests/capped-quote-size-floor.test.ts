@@ -2,15 +2,18 @@
  * Issue #1543: a quote capped below 2 sat/vB left out the 256 vB size floor
  * updateFee prices at that rate. A 500-sat consolidate send quoted at 2 sat/vB
  * advertised 1 sat/vB for 166 sats, and updateFee then refused 256 sats
- * against the 250-sat half-output limit.
+ * against the 250-sat half-output limit. Issue #2249: a reverse swap quoted
+ * its funding below 2 sat/vB without the same floor.
  *
  * Fully OFFLINE: the wallet never connects (remainOffline) and the UTXOs are
  * fabricated.
  */
 
 import { expect } from 'chai';
+import crypto from 'crypto';
 import net from 'net';
 import tls from 'tls';
+import * as bitcoin from 'bitcoinjs-lib';
 
 import {
 	EAddressType,
@@ -20,6 +23,13 @@ import {
 	IUtxo,
 	Wallet
 } from '../src';
+import { BeignetCustomSubtype } from '../src/lightning/message/custom';
+import {
+	SwapWireDirection,
+	decodeSwapQuote,
+	encodeSwapQuoteRequest
+} from '../src/lightning/swaps';
+import { harness, settle } from './lightning/helpers/swap-harness';
 
 const MNEMONIC =
 	'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -129,5 +139,58 @@ describe('Capped fee quote below 2 sat/vB (#1543)', function () {
 			if (fee.isErr()) throw new Error(fee.error.message);
 			expect(fee.value.fee).to.equal(quote.value.totalFee);
 		});
+	});
+
+	it("quotes a reverse swap's funding at no less than updateFee prices it at 1 sat/vB (#2249)", async () => {
+		// The funding send: two P2WPKH coins, a fixed 20,000 sat P2WSH output
+		// and ample change.
+		await wallet.transaction.resetSendTransaction();
+		const contract = bitcoin.payments.p2wsh({
+			hash: Buffer.alloc(32, 1),
+			network: bitcoin.networks.regtest
+		}).address!;
+		const staged = wallet.transaction.updateSendTransaction({
+			transaction: {
+				inputs: inputs.map((input) => ({ ...input, value: 15_000 })),
+				outputs: [{ address: contract, value: 20_000, index: 0 }],
+				changeAddress
+			}
+		});
+		if (staged.isErr()) throw staged.error;
+		const fee = wallet.transaction.updateFee({ satsPerByte: 1 });
+		if (fee.isErr()) throw new Error(fee.error.message);
+		expect(fee.value.fee).to.equal(256);
+
+		// The issue's terms: no flat fee, 1,000 ppm, 1 sat/vB.
+		const h = await harness({
+			feeRate: 1,
+			config: { flatFeeSat: 0n, feePpm: 1_000 }
+		});
+		try {
+			h.client.sendCustomMessage(
+				h.provider.id,
+				BeignetCustomSubtype.SWAP_QUOTE_REQUEST,
+				encodeSwapQuoteRequest({
+					requestId: crypto.randomBytes(8),
+					direction: SwapWireDirection.REVERSE,
+					amountSat: 20_000n
+				})
+			);
+			await settle();
+			const quotes = h.provider.sent.filter(
+				(s) => s.subtype === BeignetCustomSubtype.SWAP_QUOTE
+			);
+			expect(quotes).to.have.length(1);
+			const quote = decodeSwapQuote(quotes[0].payload);
+			expect(quote.accepted, quote.reasonText).to.equal(true);
+			expect(quote.minerFeeSat >= BigInt(fee.value.fee)).to.equal(
+				true,
+				`${quote.minerFeeSat} sat quoted, ${fee.value.fee} sat paid`
+			);
+			expect(quote.minerFeeSat).to.equal(256n);
+			expect(quote.invoiceAmountMsat).to.equal(20_276_000n);
+		} finally {
+			h.engine.stop();
+		}
 	});
 });
