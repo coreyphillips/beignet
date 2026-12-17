@@ -979,6 +979,279 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		n.destroy();
 	});
 
+	it('r1 a forward parked under the full hold on a restored row is offered once at the lift, not by the restore repair and the drain both', async () => {
+		const n = await nodes(2248_219);
+		const node = n.alice as unknown as {
+			scidToChannelId: Map<string, Buffer>;
+			forwardedHtlcs: Map<string, { inChannelId: Buffer; inHtlcId: bigint }>;
+		};
+		const scidHex = [...node.scidToChannelId.entries()].find(([, id]) =>
+			id.equals(n.channelId)
+		)?.[0];
+		expect(scidHex, 'the channel has a short channel id').to.not.equal(
+			undefined
+		);
+		// Bob pays his own invoice through alice, back over the same channel:
+		// a forward at alice. Bob's last revoke_and_ack is held back.
+		const inv = n.bob.createInvoice({
+			amountMsat: 2_000_000n,
+			description: 'r1 loop'
+		});
+		const onion = encodeOnionPacket(
+			constructOnionPacket(
+				crypto.randomBytes(32),
+				[
+					{
+						pubkey: Buffer.from(n.alice.getNodeId(), 'hex'),
+						payload: {
+							shortChannelId: Buffer.from(scidHex!, 'hex'),
+							amountToForwardMsat: 2_000_000n,
+							outgoingCltvValue: 400
+						}
+					},
+					{
+						pubkey: Buffer.from(n.bob.getNodeId(), 'hex'),
+						payload: {
+							amountToForwardMsat: 2_000_000n,
+							outgoingCltvValue: 400,
+							paymentSecret: inv.paymentSecret,
+							totalMsat: 2_000_000n
+						}
+					}
+				],
+				inv.paymentHash
+			)
+		);
+		n.drop = (from, type): boolean =>
+			from === 'b' && type === MessageType.REVOKE_AND_ACK;
+		const added = n.bob
+			.getChannelManager()
+			.addHtlc(n.channelId, 2_100_000n, inv.paymentHash, 600, onion);
+		expect(added.ok, added.ok ? '' : added.error).to.equal(true);
+		await tick(60);
+		const inId = [...n.channel().getFullState().htlcs.values()].find((h) =>
+			h.paymentHash.equals(inv.paymentHash)
+		)!.id;
+		await fullHold(n);
+		// As after a restart whose channel_reestablish came under the hold: the
+		// one-shot restore repair is still armed.
+		(
+			n.alice.getChannelManager() as unknown as {
+				channelsAwaitingRestoreRepair: Set<string>;
+			}
+		).channelsAwaitingRestoreRepair.add(n.channelId.toString('hex'));
+		// Bob's revoke_and_ack arrives under the hold: the add is irrevocable,
+		// and its dispatch is parked.
+		n.drop = (): boolean => false;
+		for (const m of n.dropped.splice(0)) n.deliver(m);
+		await tick(60);
+		const legs = (): string[] =>
+			[...node.forwardedHtlcs.entries()]
+				.filter(
+					([, f]) => f.inChannelId.equals(n.channelId) && f.inHtlcId === inId
+				)
+				.map(([outKey]) => outKey);
+		expect(legs(), 'nothing forwarded while held').to.deep.equal([]);
+		// The lift: alice's messages wait on the wire, as on a real one.
+		n.drop = (from): boolean => from === 'a';
+		n.backend.setHistory(n.coinScriptHash, [
+			{ txid: n.coin.parent.getId(), height: 100 },
+			{ txid: n.spliceTxid, height: 0 }
+		]);
+		await blocks(n, 202, 203);
+		expect(n.channel().fundingConflict(), 'lifted').to.equal(null);
+		expect(legs(), 'one outgoing HTLC for one incoming').to.have.length(1);
+		expect(
+			n.dropped.filter(
+				(m) => m.from === 'a' && m.type === MessageType.UPDATE_ADD_HTLC
+			)
+		).to.have.length(1);
+		n.destroy();
+	});
+
+	it('r1 the restore repair leaves a parked HTLC to the drain: a part that neither forwards nor resolves is dispatched once at the lift', async () => {
+		const n = await nodes(2248_222);
+		// One part of a payment to alice's invoice, the set not yet complete:
+		// a dispatch adds it to the set and leaves it unresolved, with no
+		// outgoing leg. Bob's last revoke_and_ack is held back.
+		const inv = n.alice.createInvoice({
+			amountMsat: 4_000_000n,
+			description: 'r1 part'
+		});
+		const onion = encodeOnionPacket(
+			constructOnionPacket(
+				crypto.randomBytes(32),
+				[
+					{
+						pubkey: Buffer.from(n.alice.getNodeId(), 'hex'),
+						payload: {
+							amountToForwardMsat: 2_000_000n,
+							outgoingCltvValue: 400,
+							paymentSecret: inv.paymentSecret,
+							totalMsat: 4_000_000n
+						}
+					}
+				],
+				inv.paymentHash
+			)
+		);
+		n.drop = (from, type): boolean =>
+			from === 'b' && type === MessageType.REVOKE_AND_ACK;
+		const added = n.bob
+			.getChannelManager()
+			.addHtlc(n.channelId, 2_000_000n, inv.paymentHash, 400, onion);
+		expect(added.ok, added.ok ? '' : added.error).to.equal(true);
+		await tick(60);
+		const inId = [...n.channel().getFullState().htlcs.values()].find((h) =>
+			h.paymentHash.equals(inv.paymentHash)
+		)!.id;
+		await fullHold(n);
+		// As after a restart whose channel_reestablish came under the hold.
+		(
+			n.alice.getChannelManager() as unknown as {
+				channelsAwaitingRestoreRepair: Set<string>;
+			}
+		).channelsAwaitingRestoreRepair.add(n.channelId.toString('hex'));
+		n.drop = (): boolean => false;
+		for (const m of n.dropped.splice(0)) n.deliver(m);
+		await tick(60);
+		const dispatched = (): number =>
+			logsOf(n, 'received').filter(
+				(l) =>
+					l.data?.channelId === n.channelId.toString('hex') &&
+					l.data?.htlcId === inId.toString()
+			).length;
+		expect(dispatched(), 'parked, not dispatched').to.equal(1);
+		n.backend.setHistory(n.coinScriptHash, [
+			{ txid: n.coin.parent.getId(), height: 100 },
+			{ txid: n.spliceTxid, height: 0 }
+		]);
+		await blocks(n, 202, 203);
+		expect(n.channel().fundingConflict(), 'lifted').to.equal(null);
+		expect(dispatched(), 'once more at the lift, by the drain alone').to.equal(
+			2
+		);
+		n.destroy();
+	});
+
+	it('r1 the drain offers a parked HTLC only while it is unresolved: one forwarded or failed meanwhile is dropped from the park, the restore repair aside', async () => {
+		for (const [seed, meanwhile] of [
+			[2248_220, 'forwarded'],
+			[2248_221, 'failed']
+		] as const) {
+			const n = await nodes(seed);
+			const node = n.alice as unknown as {
+				scidToChannelId: Map<string, Buffer>;
+				forwardedHtlcs: Map<string, { inChannelId: Buffer; inHtlcId: bigint }>;
+				parkedQuiescentHtlcs: Map<string, Array<{ htlcId: bigint }>>;
+			};
+			const scidHex = [...node.scidToChannelId.entries()].find(([, id]) =>
+				id.equals(n.channelId)
+			)![0];
+			// A forward at alice, bob to bob over the one channel; bob's last
+			// revoke_and_ack is held back.
+			const inv = n.bob.createInvoice({
+				amountMsat: 2_000_000n,
+				description: `r1 drain ${meanwhile}`
+			});
+			const onion = encodeOnionPacket(
+				constructOnionPacket(
+					crypto.randomBytes(32),
+					[
+						{
+							pubkey: Buffer.from(n.alice.getNodeId(), 'hex'),
+							payload: {
+								shortChannelId: Buffer.from(scidHex, 'hex'),
+								amountToForwardMsat: 2_000_000n,
+								outgoingCltvValue: 400
+							}
+						},
+						{
+							pubkey: Buffer.from(n.bob.getNodeId(), 'hex'),
+							payload: {
+								amountToForwardMsat: 2_000_000n,
+								outgoingCltvValue: 400,
+								paymentSecret: inv.paymentSecret,
+								totalMsat: 2_000_000n
+							}
+						}
+					],
+					inv.paymentHash
+				)
+			);
+			n.drop = (from, type): boolean =>
+				from === 'b' && type === MessageType.REVOKE_AND_ACK;
+			const added = n.bob
+				.getChannelManager()
+				.addHtlc(n.channelId, 2_100_000n, inv.paymentHash, 600, onion);
+			expect(added.ok, added.ok ? '' : added.error).to.equal(true);
+			await tick(60);
+			const inId = [...n.channel().getFullState().htlcs.values()].find((h) =>
+				h.paymentHash.equals(inv.paymentHash)
+			)!.id;
+			await fullHold(n);
+			n.drop = (): boolean => false;
+			for (const m of n.dropped.splice(0)) n.deliver(m);
+			await tick(60);
+			expect(
+				node.parkedQuiescentHtlcs
+					.get(n.channelId.toString('hex'))
+					?.map((e) => e.htlcId),
+				`${meanwhile}: parked`
+			).to.deep.equal([inId]);
+			// Resolved by another path while parked: its forward already out,
+			// or the HTLC already failed back.
+			if (meanwhile === 'forwarded') {
+				// On a channel this node no longer lists, so the leg reads as
+				// unresolved, not failed: nothing else retires it.
+				node.forwardedHtlcs.set(`${'ee'.repeat(32)}:offered-99`, {
+					inChannelId: n.channelId,
+					inHtlcId: inId
+				});
+			} else {
+				writableState(n.channel()).htlcs.get(`received-${inId}`)!.state =
+					HtlcState.FAILED;
+			}
+			const offeredBefore = n.wire.log.filter(
+				(m) => m.from === 'a' && m.type === MessageType.UPDATE_ADD_HTLC
+			).length;
+			// The lift: no restore repair is armed, so only the drain runs.
+			n.drop = (from): boolean => from === 'a';
+			n.backend.setHistory(n.coinScriptHash, [
+				{ txid: n.coin.parent.getId(), height: 100 },
+				{ txid: n.spliceTxid, height: 0 }
+			]);
+			await blocks(n, 202, 203);
+			expect(n.channel().fundingConflict(), meanwhile).to.equal(null);
+			expect(
+				node.parkedQuiescentHtlcs.get(n.channelId.toString('hex')) ?? [],
+				`${meanwhile}: dropped from the park`
+			).to.deep.equal([]);
+			expect(
+				n.dropped.filter(
+					(m) => m.from === 'a' && m.type === MessageType.UPDATE_ADD_HTLC
+				).length +
+					n.wire.log.filter(
+						(m) => m.from === 'a' && m.type === MessageType.UPDATE_ADD_HTLC
+					).length -
+					offeredBefore,
+				`${meanwhile}: not offered again`
+			).to.equal(0);
+			// No outgoing leg of the drain's: the stand-in leg aside, none for
+			// this HTLC.
+			expect(
+				[...node.forwardedHtlcs.entries()].filter(
+					([outKey, f]) =>
+						!outKey.endsWith(':offered-99') &&
+						f.inChannelId.equals(n.channelId) &&
+						f.inHtlcId === inId
+				),
+				`${meanwhile}: no second outgoing leg`
+			).to.deep.equal([]);
+			n.destroy();
+		}
+	});
+
 	it("r2 the peer's commitment_signed, plain and batched: a warning and a disconnect, no revoke_and_ack, nothing written", () => {
 		const s = setup(2248_221);
 		const { p } = s;

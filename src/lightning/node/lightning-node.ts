@@ -5078,6 +5078,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// outgoing HTLC for one inbound payment, the very duplication the
 			// marker exists to prevent.
 			if (this.findOutgoingLeg(channelId, htlc.id)) continue;
+			// Parked by this process (a quiescence session, or the full hold of
+			// issue #2248, whose reestablish deferred this repair): the drain
+			// owns its dispatch, and runs on the channel:reestablished that
+			// follows this repair or on the next block. Dispatched here as well,
+			// it would be offered twice.
+			if (
+				this.parkedQuiescentHtlcs
+					.get(channelId.toString('hex'))
+					?.some((e) => e.htlcId === htlc.id)
+			)
+				continue;
 			// Issue #2098: the incoming leg of a forward that came in on an
 			// asset channel, whose end this node decided and wrote with the
 			// channel, is driven to that decision and never forwarded again.
@@ -27560,6 +27571,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (channel.isQuiescing() || !channel.canSettleHtlcs()) return;
 		this.parkedQuiescentHtlcs.delete(channelIdHex);
 		for (const entry of list) {
+			// Resolved by another path while it was parked, with the restore
+			// repair deferred to the same reestablish or lift among them (issue
+			// #2248): a forward already out, or an HTLC already settled or
+			// failed. Dispatched again it would offer a second outgoing HTLC for
+			// one incoming, or forward one already failed back. Dropped from
+			// the park, as the repair skips the same.
+			const htlc = channel.getFullState().htlcs.get(`received-${entry.htlcId}`);
+			if (
+				!htlc ||
+				!receivedAddIrrevocablyCommitted(htlc) ||
+				this.findOutgoingLeg(channelId, entry.htlcId)
+			) {
+				continue;
+			}
 			this.handleIncomingHtlc(
 				channelId,
 				entry.htlcId,
