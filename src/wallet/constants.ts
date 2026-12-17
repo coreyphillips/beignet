@@ -61,3 +61,15 @@ export const TRANSACTION_DEFAULTS = {
 	dustLimit: 546, // Minimum value in sats for an output. Outputs below the dust limit may not be processed because the fees required to include them in a block would be greater than the value of the transaction itself.
 	incrementalRelayFee: 1 // (sats/vbyte) What a replacement must pay for its own size on top of the fee it replaces (BIP 125 rule 4).
 };
+
+/**
+ * The fewest vbytes a send is priced at for its fee at `satsPerByte`:
+ * TRANSACTION_DEFAULTS.recommendedBaseFee (256 vB) below 2 sat/vB, and none
+ * from 2 sat/vB up. Pricing pads a smaller send to it unless skipsSizeFloor
+ * spares the send (src/transaction/pricing.ts), and a reverse swap quotes
+ * its funding send on it too (issue #2249).
+ * @param {number} satsPerByte
+ * @returns {number}
+ */
+export const sizeFloorVbytes = (satsPerByte: number): number =>
+	satsPerByte < 2 ? TRANSACTION_DEFAULTS.recommendedBaseFee : 0;

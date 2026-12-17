@@ -143,6 +143,12 @@ export interface ISwapRecord extends ILedgerRecord {
 	invoiceMsat: string;
 	totalFeeSat: string;
 	minerFeeSat: string;
+	/**
+	 * Reverse: the funding rate, sat/vB, `minerFeeSat` was quoted at. The
+	 * funding builds at it when no estimate is available (issue #2249).
+	 * Absent on a row written before it was kept.
+	 */
+	quotedFeeRateSatPerVbyte?: number;
 	createdAt: number;
 	createdHeight: number;
 	updatedAt: number;
