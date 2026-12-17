@@ -639,6 +639,16 @@ export interface IHtlcEntry {
 	 */
 	addedWhileFundingUnaccounted?: boolean;
 	/**
+	 * Admission-time provenance (issue #2248): this received HTLC entered the
+	 * channel while an adopted zero-conf splice it stands on was held on a
+	 * confirmed competing spend, soft or full. The node fails it back once
+	 * committed and never forwards or settles it, even if the hold has lifted
+	 * by then: the hold is decided on the chain alone and may come back, and a
+	 * fail-back costs us nothing. Persisted for the same reason as the two
+	 * fields above.
+	 */
+	addedWhileFundingConflicted?: boolean;
+	/**
 	 * Custom records (TLV types at or above 65536) that came with the add,
 	 * kept until the HTLC resolves. Only ever present on a channel with
 	 * auxiliary state, where they carry the asset side of the HTLC.

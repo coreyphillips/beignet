@@ -181,6 +181,7 @@ import {
 	bigIntMax,
 	bigIntMin,
 	capturePreviousFunding,
+	fundingConflictReason,
 	getPerCommitmentPoint,
 	getPerCommitmentSecret,
 	heldSpliceEntry,
@@ -1297,6 +1298,15 @@ export class Channel {
 	// tx_abort) by retransmitting ours. Without the latch two nodes that both
 	// retransmit would ping-pong reestablish forever.
 	private _reestablishRetransmitted = false;
+	// The soft hold (issue #2248): a competing spend of an input of the
+	// adopted splice `spliceTxid` (display order) is confirmed `depth` deep,
+	// below the full hold's depth. Set by the node from its own chain reads,
+	// in memory only; null when none stands.
+	private _fundingConflictSeen: { spliceTxid: string; depth: number } | null =
+		null;
+	// The full hold's warning (issue #2248) has gone to the peer on this
+	// connection. Cleared on disconnect.
+	private _fundingConflictWarned = false;
 	// option_splice negotiated on the current connection: gates sending
 	// my_current_funding_locked (TLV 5) on channel_reestablish. Set by the
 	// manager before each reestablish; false for a channel driven directly.
@@ -3809,6 +3819,22 @@ export class Channel {
 			];
 		}
 
+		// An adopted zero-conf splice that can never confirm (issue #2248):
+		// every commitment on its output spends an outpoint that will never
+		// exist, so an HTLC added on it has nothing behind it. The full hold
+		// signs nothing at all; the soft hold, below the full hold's depth,
+		// refuses new HTLCs alone.
+		const conflictRefusal = this._fundingConflictAddRefusal();
+		if (conflictRefusal) {
+			return [
+				{
+					type: ChannelActionType.ERROR,
+					message: conflictRefusal,
+					code: ChannelErrorCode.HELD
+				}
+			];
+		}
+
 		// Reject during quiescence.
 		if (this._quiescence.isQuiescing()) {
 			return [
@@ -5133,6 +5159,12 @@ export class Channel {
 			...(this._state.fundingUnaccounted === true
 				? { addedWhileFundingUnaccounted: true }
 				: {}),
+			// And for an adopted splice that can never confirm (issue #2248),
+			// soft or full: the HTLC is on a funding no commitment can spend,
+			// so the node fails it back and never forwards or settles it.
+			...(this.isFundingConflictHeld() || this._fundingConflictSeen !== null
+				? { addedWhileFundingConflicted: true }
+				: {}),
 			// Read only on an asset channel (the manager reads no custom
 			// records for any other).
 			...(msg.customRecords !== undefined
@@ -5355,6 +5387,10 @@ export class Channel {
 				}
 			];
 		}
+		// The full hold (issue #2248): no update of ours, since no
+		// commitment round can follow it (canSettleHtlcs).
+		const fulfillHeld = this._fundingConflictRefusal('settle HTLC');
+		if (fulfillHeld) return fulfillHeld;
 		// BOLT 2 quiescence: "MUST NOT send an update message after stfu". The
 		// manager defers settles on a quiescing channel before reaching here;
 		// this guard covers callers driving the Channel directly.
@@ -5637,6 +5673,9 @@ export class Channel {
 				}
 			];
 		}
+		// The full hold (issue #2248), as for fulfillHtlc.
+		const failHeld = this._fundingConflictRefusal('fail HTLC');
+		if (failHeld) return failHeld;
 
 		// BOLT 2 quiescence: "MUST NOT send an update message after stfu". The
 		// manager defers settles on a quiescing channel before reaching here;
@@ -5762,6 +5801,9 @@ export class Channel {
 				}
 			];
 		}
+		// The full hold (issue #2248), as for failHtlc.
+		const malformedHeld = this._fundingConflictRefusal('fail HTLC');
+		if (malformedHeld) return malformedHeld;
 
 		// BOLT 2 quiescence: "MUST NOT send an update message after stfu". The
 		// manager defers settles on a quiescing channel before reaching here;
@@ -6315,6 +6357,11 @@ export class Channel {
 			return [
 				{ type: ChannelActionType.ERROR, message: fforRefusal, cleanup: 'none' }
 			];
+		// The full hold (issue #2248): a commitment on a funding that can
+		// never confirm protects nothing, and the round it starts would end in
+		// our revoking the commitment the earlier funding still allows.
+		const heldSign = this._fundingConflictRefusal('sign a commitment');
+		if (heldSign) return heldSign;
 
 		if (
 			this._state.state !== ChannelState.NORMAL &&
@@ -6701,6 +6748,18 @@ export class Channel {
 					message: 'Final opening requires the durable signing protocol'
 				}
 			];
+		// The full hold (issue #2248), first: the revoke_and_ack this would
+		// earn gives away the secret of the commitment the earlier funding
+		// still allows, and a batch must never reach the batch handler. A
+		// warning and a disconnect, nothing written: the hold lifts only on
+		// the chain, and the peer retransmits the round on reconnect.
+		const heldReason = fundingConflictReason(this._state);
+		if (heldReason) {
+			this._pendingBatch = null;
+			return this._warnAndDisconnect(
+				`Refusing commitment_signed: ${heldReason}; this node signs no new commitments on it`
+			);
+		}
 		// A mid-splice commitment_signed that raced our tx_abort belongs to
 		// the aborted splice. Classify rather than blanket-ignore: arrival
 		// order of the peer's abort echo vs its stray is transport-dependent
@@ -7485,6 +7544,9 @@ export class Channel {
 				}
 			];
 		}
+		// The full hold (issue #2248), as for fulfillHtlc.
+		const feeHeld = this._fundingConflictRefusal('update fee');
+		if (feeHeld) return feeHeld;
 
 		if (this._state.role !== ChannelRole.OPENER) {
 			return [
@@ -8593,6 +8655,122 @@ export class Channel {
 	}
 
 	/**
+	 * Whether the full hold stands (issue #2248): fundingConflict() is not
+	 * null. The channel then originates no update, signs no commitment,
+	 * sends no new revocation and starts or accepts no splice or close.
+	 */
+	isFundingConflictHeld(): boolean {
+		return heldSpliceEntry(this._state) !== null;
+	}
+
+	/**
+	 * Set or lift the soft hold (issue #2248): a competing spend of an input
+	 * of the adopted splice `spliceTxid` (display order) is confirmed
+	 * `depth` deep, below the full hold's depth. Only the node's own chain
+	 * reads call this; nothing persists it. New HTLCs are refused both ways
+	 * and nothing else is.
+	 */
+	setFundingConflictSeen(
+		seen: { spliceTxid: string; depth: number } | null
+	): void {
+		this._fundingConflictSeen = seen ? { ...seen } : null;
+	}
+
+	/** The soft hold standing (issue #2248), or null. */
+	fundingConflictSeen(): { spliceTxid: string; depth: number } | null {
+		return this._fundingConflictSeen ? { ...this._fundingConflictSeen } : null;
+	}
+
+	/**
+	 * The full hold's refusal of `what` (issue #2248), as an action list, or
+	 * null when nothing is held.
+	 */
+	private _fundingConflictRefusal(what: string): ChannelAction[] | null {
+		const reason = fundingConflictReason(this._state);
+		if (!reason) return null;
+		return [
+			{
+				type: ChannelActionType.ERROR,
+				message: `Cannot ${what}: ${reason}`,
+				code: ChannelErrorCode.HELD,
+				cleanup: 'none'
+			}
+		];
+	}
+
+	/**
+	 * Why an add of ours is refused on an adopted splice that can never
+	 * confirm (issue #2248): the full hold first, then the soft one. Null
+	 * when neither stands.
+	 */
+	private _fundingConflictAddRefusal(): string | null {
+		const reason = fundingConflictReason(this._state);
+		if (reason) {
+			return `Cannot add HTLC: ${reason}, so the channel signs no new commitments`;
+		}
+		const seen = this._fundingConflictSeen;
+		if (seen) {
+			return `Cannot add HTLC: a competing spend of the channel's funding transaction ${seen.spliceTxid} is confirmed at depth ${seen.depth}`;
+		}
+		return null;
+	}
+
+	/**
+	 * A closing signature stage under the full hold (issue #2248): a close
+	 * the shutdown exchange began before the hold landed would publish on
+	 * the dead output. Ours is refused; the peer's message `incoming` meets
+	 * a warning and a disconnect, nothing written. Null when nothing is held.
+	 */
+	private _fundingConflictCloseStage(
+		incoming?: string
+	): ChannelAction[] | null {
+		const reason = fundingConflictReason(this._state);
+		if (!reason) return null;
+		if (incoming)
+			return this._warnAndDisconnect(`Refusing ${incoming}: ${reason}`);
+		return [
+			{
+				type: ChannelActionType.ERROR,
+				message: `Cannot close cooperatively: ${reason}, so no close of it can be mined`,
+				code: ChannelErrorCode.HELD,
+				cleanup: 'none'
+			}
+		];
+	}
+
+	/**
+	 * The full hold's warning to the peer (issue #2248), once per
+	 * connection, sent after reestablish; our channel_reestablish itself is
+	 * unchanged. Empty when nothing is held or the warning already went on
+	 * this connection.
+	 */
+	takeFundingConflictWarning(): ChannelAction[] {
+		const reason = fundingConflictReason(this._state);
+		if (!reason || this._fundingConflictWarned) return [];
+		this._fundingConflictWarned = true;
+		return this._wireWarning(
+			`${reason}; this node signs no new commitments on this channel`
+		);
+	}
+
+	/**
+	 * Whether a splice of this channel is still before our tx_signatures,
+	 * so an abort can forget it (issue #2248): a request parked on
+	 * quiescence, or a live session whose signatures have not left. False
+	 * past the point abortSplice refuses.
+	 */
+	isSpliceBeforeOwnTxSignatures(): boolean {
+		if (this._pendingSplice && !this._pendingSplice.cancelled) return true;
+		if (!this._spliceSession) return false;
+		const inflight = this._state.spliceInFlight;
+		return !(
+			this._spliceSentTxSigs ||
+			inflight?.sentTxSignatures ||
+			(inflight?.receivedTxSignatures && !this._compositeSplice)
+		);
+	}
+
+	/**
 	 * The splices the hold makes dead (issue #2248), display byte order: the
 	 * held entry, every later entry, each spending the output of the one
 	 * before it, and a splice in flight on top of them. Empty when nothing is
@@ -8951,6 +9129,18 @@ export class Channel {
 					: this._state.restoreRevokedRisk
 					? 'Refusing to broadcast: the peer already holds the revocation for this commitment'
 					: 'Refusing to broadcast: restored state is not proven current'
+			};
+		}
+
+		// An adopted zero-conf splice that can never confirm (issue #2248):
+		// every commitment this row can build spends its output, so none can
+		// be mined. No reason and no acknowledgement passes this, the
+		// operator's included: nothing it accepts makes the output exist.
+		const heldReason = fundingConflictReason(this._state);
+		if (heldReason) {
+			return {
+				ok: false,
+				error: `Cannot force close: ${heldReason}, so a commitment on it cannot be mined`
 			};
 		}
 
@@ -9718,6 +9908,20 @@ export class Channel {
 		// Exact true only: the acknowledgement is authorization, and a JS
 		// caller passing a truthy non-boolean ('false', 1) must not spend it.
 		const acknowledged = acceptStaleStateRisk === true;
+		// An adopted zero-conf splice that can never confirm (issue #2248):
+		// a mutual close spends the dead output, so none can ever be mined,
+		// whatever is acknowledged.
+		const heldClose = fundingConflictReason(this._state);
+		if (heldClose) {
+			return [
+				{
+					type: ChannelActionType.ERROR,
+					message: `Cannot close cooperatively: ${heldClose}, so no close of it can be mined`,
+					code: ChannelErrorCode.HELD,
+					cleanup: 'none'
+				}
+			];
+		}
 		// The proven revocation (issues #905 and #915) is checked ahead of the
 		// acknowledgement and regardless of it, exactly as the force close is:
 		// acceptStaleStateRisk accepts a RISK, and here the peer has shown the
@@ -10151,6 +10355,13 @@ export class Channel {
 				{ type: ChannelActionType.ERROR, message: 'Unexpected shutdown' }
 			];
 		}
+		// The full hold (issue #2248): no close of the dead output can be
+		// mined. A warning and a disconnect, nothing written, as for the
+		// peer's commitment_signed.
+		const heldShutdown = fundingConflictReason(this._state);
+		if (heldShutdown) {
+			return this._warnAndDisconnect(`Refusing shutdown: ${heldShutdown}`);
+		}
 		// FFOR section 7.5.5: no close negotiation while the epoch is live; a
 		// shutdown would also move the channel out of NORMAL and strand the
 		// drain.
@@ -10376,6 +10587,7 @@ export class Channel {
 		if (this._state.remoteShutdownScript === null) return false;
 		if (this.closingBlockedBy() !== null) return false;
 		if (this.isMutualCloseHeld()) return false;
+		if (this.isFundingConflictHeld()) return false;
 		this._state.state = ChannelState.NEGOTIATING_CLOSING;
 		return true;
 	}
@@ -10400,6 +10612,10 @@ export class Channel {
 			];
 		}
 
+		// The full hold (issue #2248): a close of the dead output can never
+		// be mined.
+		const conflictStage = this._fundingConflictCloseStage();
+		if (conflictStage) return conflictStage;
 		// A channel restored MID-close can reach every signing stage without
 		// ever passing the initiateShutdown gate, so each stage re-asks the
 		// question itself: proposing is signing (legacy closing_signed and the
@@ -10532,6 +10748,10 @@ export class Channel {
 			];
 		}
 
+		// The full hold (issue #2248): a close of the dead output can never
+		// be mined.
+		const conflictStage = this._fundingConflictCloseStage('closing_signed');
+		if (conflictStage) return conflictStage;
 		// Every closing signature stage re-asks the held-close question: a
 		// channel restored MID-close reaches here without ever passing the
 		// initiateShutdown gate, and answering would counter-sign the restored
@@ -11264,6 +11484,10 @@ export class Channel {
 		) {
 			return err('Cannot send closing_complete: wrong state');
 		}
+		// The full hold (issue #2248): a close of the dead output can never
+		// be mined.
+		const conflictStage = this._fundingConflictCloseStage();
+		if (conflictStage) return conflictStage;
 		// Every closing signature stage re-asks the held-close question: a
 		// channel restored MID-close reaches here without ever passing the
 		// initiateShutdown gate, and closing_complete carries our signature
@@ -11428,6 +11652,10 @@ export class Channel {
 			return err('Unexpected closing_complete');
 		}
 
+		// The full hold (issue #2248): a close of the dead output can never
+		// be mined.
+		const conflictStage = this._fundingConflictCloseStage('closing_complete');
+		if (conflictStage) return conflictStage;
 		// Every closing signature stage re-asks the held-close question: a
 		// channel restored MID-close reaches here without ever passing the
 		// initiateShutdown gate, and answering would sign the closee side of
@@ -11639,6 +11867,10 @@ export class Channel {
 			return err('Unexpected closing_sig');
 		}
 
+		// The full hold (issue #2248): a close of the dead output can never
+		// be mined.
+		const conflictStage = this._fundingConflictCloseStage('closing_sig');
+		if (conflictStage) return conflictStage;
 		// Every closing signature stage re-asks the held-close question (issue
 		// #469): completing here broadcasts a close tx paying the restored
 		// split. Unreachable in practice while held, because the gate on
@@ -11992,6 +12224,8 @@ export class Channel {
 	}
 
 	markForReestablish(): IAbandonedLocalAdd[] {
+		// The full hold's warning is owed once per connection (issue #2248).
+		this._fundingConflictWarned = false;
 		if (
 			this._state.state !== ChannelState.NORMAL &&
 			this._state.state !== ChannelState.SHUTTING_DOWN &&
@@ -15011,6 +15245,9 @@ export class Channel {
 			origin: 'local'
 		});
 		if (fforSpliceBusy) return fforSpliceBusy;
+		// Not transient (issue #2248): only the chain lifts the full hold.
+		const heldSplice = fundingConflictReason(this._state);
+		if (heldSplice) return `Cannot splice: ${heldSplice}`;
 		if (this._state.state !== ChannelState.NORMAL) {
 			// A disconnect wraps a NORMAL channel in AWAITING_REESTABLISH and
 			// handleReestablish unwraps it (issue #639), and a running splice
@@ -15073,6 +15310,19 @@ export class Channel {
 					type: ChannelActionType.ERROR,
 					message: `Cannot splice: ${fforSpliceRefusal}`,
 					code: ChannelErrorCode.FFOR_REFUSED,
+					cleanup: 'none'
+				}
+			];
+		}
+		// The full hold (issue #2248): a splice would spend the dead output.
+		// Not transient: only the chain lifts it.
+		const heldSplice = fundingConflictReason(this._state);
+		if (heldSplice) {
+			return [
+				{
+					type: ChannelActionType.ERROR,
+					message: `Cannot splice: ${heldSplice}`,
+					code: ChannelErrorCode.HELD,
 					cleanup: 'none'
 				}
 			];
@@ -15473,6 +15723,15 @@ export class Channel {
 					message: 'Unexpected splice: channel not in NORMAL state'
 				}
 			];
+		}
+		// The full hold (issue #2248): the peer's splice would spend the
+		// dead output. Refused on the wire, the quiescence unwound.
+		const heldPeerSplice = fundingConflictReason(this._state);
+		if (heldPeerSplice) {
+			return this.refuseSpliceInit(
+				'the channel funding can never confirm',
+				`Cannot splice: ${heldPeerSplice}`
+			);
 		}
 		// FFOR section 7.5.5: no splice while the epoch is live.
 		const fforPeerSpliceRefusal = this._fforUpdateRefusal('splice', {
@@ -17612,6 +17871,11 @@ export class Channel {
 		if (this._compositeSplice && !this._compositeSplice.commitmentReleased) {
 			return [];
 		}
+		// The full hold (issue #2248): the node aborts a splice still before
+		// our tx_signatures when the hold lands; this keeps a race from
+		// signing one on the dead output meanwhile.
+		const heldSpliceSign = this._fundingConflictRefusal('sign a commitment');
+		if (heldSpliceSign) return heldSpliceSign;
 		// Build the splice tx (idempotent) so the new outpoint/capacity are known.
 		if (!this._spliceTx && !this.buildAndSignSpliceTx()) {
 			return [
@@ -17766,6 +18030,8 @@ export class Channel {
 			return false;
 		}
 		if (this._state.fundingUnaccounted === true) return false;
+		// An adopted splice that can never confirm, soft or full (issue #2248).
+		if (this._fundingConflictAddRefusal() !== null) return false;
 		if (this._quiescence.isQuiescing()) return false;
 		const remote = this._state.remoteConfig;
 		let sum = 0n;
@@ -17826,6 +18092,9 @@ export class Channel {
 		if (this._state.restoreRevokedRisk === true) return false;
 		if (isRecencyUnproven(this._state)) return false;
 		if (this._state.fundingUnaccounted === true) return false;
+		// An adopted splice that can never confirm, soft or full (issue #2248):
+		// a new HTLC on it has nothing behind it.
+		if (this._fundingConflictAddRefusal() !== null) return false;
 		return this.isHtlcUsable(lookThroughReestablish);
 	}
 
@@ -17839,8 +18108,16 @@ export class Channel {
 	 * forbids new adds after shutdown, not removals), and the recency hold does
 	 * not apply here at all: refusing to release a preimage on a held channel
 	 * is how a paid HTLC becomes unclaimable.
+	 *
+	 * The one hold that does answer false is an adopted zero-conf splice that
+	 * can never confirm (issue #2248), and for a different reason: a fulfil
+	 * needs a commitment round to mean anything, and every round on the dead
+	 * output moves only that output and claims nothing. An HTLC on the
+	 * earlier funding's commitment is claimed on chain by its close instead.
+	 * The drains keep their obligations queued meanwhile.
 	 */
 	canSettleHtlcs(): boolean {
+		if (this.isFundingConflictHeld()) return false;
 		return (
 			this._state.state === ChannelState.NORMAL ||
 			this._state.state === ChannelState.SHUTTING_DOWN ||
@@ -18526,17 +18803,24 @@ export class Channel {
 			fullySigned: true,
 			spliceTxHex: tx.toHex()
 		});
+		// Marked: this creates a funding output naming us. When WE signed
+		// first the batch carries no tx_signatures of our own, so without the
+		// mark nothing in it is barrier-class and the transaction would reach
+		// the network ahead of the frame recording the splice. Not while the
+		// full hold stands (issue #2248): this splice spends an output that
+		// can never exist, and nothing is published on it.
+		const broadcast: ChannelAction[] = this.isFundingConflictHeld()
+			? []
+			: [
+					{
+						type: ChannelActionType.BROADCAST_TX,
+						tx: tx.toBuffer(),
+						fundingCritical: true
+					}
+			  ];
 		const actions: ChannelAction[] = [
 			{ type: ChannelActionType.PERSIST_STATE },
-			// Marked: this creates a funding output naming us. When WE signed
-			// first the batch carries no tx_signatures of our own, so without
-			// the mark nothing in it is barrier-class and the transaction would
-			// reach the network ahead of the frame recording the splice.
-			{
-				type: ChannelActionType.BROADCAST_TX,
-				tx: tx.toBuffer(),
-				fundingCritical: true
-			},
+			...broadcast,
 			...this._recordPreSpliceSpendWatch(spliceTxid),
 			{
 				type: ChannelActionType.WATCH_FUNDING,

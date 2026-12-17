@@ -214,6 +214,24 @@ export function heldSpliceEntry(state: Readonly<IChannelState>): {
 }
 
 /**
+ * Why a held channel refuses (issue #2248), the core of every refusal text
+ * the full hold gives: the held splice, the input spent elsewhere, the
+ * spender and its height, txids in display order. Null when nothing is
+ * held.
+ */
+export function fundingConflictReason(
+	state: Readonly<IChannelState>
+): string | null {
+	const held = heldSpliceEntry(state);
+	if (!held) return null;
+	return (
+		`the funding transaction ${displayTxid(held.txid)} can never confirm: ` +
+		`its input ${held.conflict.inputIndex} was spent by ${held.conflict.txid} ` +
+		`at height ${held.conflict.height}`
+	);
+}
+
+/**
  * The inputs of entry `index` of `unconfirmedSpliceTxs` to watch for a
  * confirmed competing spend (issue #2248): every input but the shared one,
  * this node's own wallet inputs included, since the only legitimate spender

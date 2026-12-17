@@ -187,6 +187,7 @@ import {
 	adoptedSplicePredecessor,
 	adoptedSpliceWatchedInputs,
 	conflictedLocalBalanceMsat,
+	fundingConflictReason,
 	heldSpliceEntry
 } from '../channel/channel-helpers';
 import {
@@ -12789,6 +12790,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				});
 			}
 		);
+		// A competing spend of an adopted splice's input confirmed below the
+		// verdict's depth (issue #2248): the soft hold.
+		this.chainWatcher.on(
+			'splice:input-conflict-seen',
+			(
+				channelId: Buffer,
+				spliceTxid: string,
+				conflictTxid: string,
+				inputIndex: number,
+				height: number,
+				depth: number,
+				current: boolean
+			) => {
+				if (current === false) return;
+				this.softHoldAdoptedSplice(channelId, spliceTxid, {
+					txid: conflictTxid,
+					inputIndex,
+					height,
+					depth
+				});
+			}
+		);
 		// An input of a depth-locked splice was spent elsewhere, six deep, while
 		// the splice is not on chain (issue #760): the splice is dead, and the
 		// channel must be talked back onto its old funding.
@@ -16695,6 +16718,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		if (state === ChannelState.CLOSED) {
+			// A mutual close of a held channel spends its dead output (issue
+			// #2248): nothing is published on it.
+			const heldReason = fundingConflictReason(channel.getFullState());
+			if (heldReason) {
+				return {
+					ok: false,
+					error: `Cannot rebroadcast the close: ${heldReason}, so no close of it can be mined`
+				};
+			}
 			const closeHex = channel.getFullState().lastCooperativeCloseTxHex;
 			if (!closeHex) {
 				return {
@@ -17349,11 +17381,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// Returned, never emitted: what the channel is busy with is usually
 			// another request of ours, and SPLICE_IN_FAILED is scoped by channel
 			// alone, so an emission here would reject the spliceInAndWait
-			// belonging to that surviving request (issue #655).
+			// belonging to that surviving request (issue #655). The full hold
+			// (issue #2248) is no busy state: only the chain lifts it.
 			return {
 				ok: false,
 				error: busyReason,
-				code: SpliceRefusalCode.SPLICE_BUSY
+				code: channel.isFundingConflictHeld()
+					? SpliceRefusalCode.SPLICE_REFUSED
+					: SpliceRefusalCode.SPLICE_BUSY
 			};
 		}
 		const selectionBusy = this._spliceSelectionBusy(channelId);
@@ -25481,6 +25516,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// actually be read, and so it takes the same role-correct and
 			// blinded-route handling as every other policy fail-back below.
 			this.emitStructuredLog('htlc', 'refused_restore_unproven', {
+				channelId: channelId.toString('hex'),
+				htlcId: htlcId.toString(),
+				finalHop
+			});
+			policyCode = finalHop
+				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+				: TEMPORARY_CHANNEL_FAILURE;
+		} else if (
+			htlcEntry.addedWhileFundingConflicted === true ||
+			channel?.isFundingConflictHeld() === true
+		) {
+			// An adopted zero-conf splice that can never confirm (issue #2248):
+			// this HTLC stands on a funding no commitment can spend, so
+			// settling it trades a preimage for nothing and forwarding it pays
+			// real value out against it. One added under a hold, soft or full,
+			// is failed back even if the hold has lifted since, because the
+			// chain may hold it again; under the full hold nothing is
+			// forwarded or settled at all, and the fail-back itself waits, as
+			// every update of ours does, until the hold lifts.
+			this.emitStructuredLog('htlc', 'refused_funding_conflict', {
 				channelId: channelId.toString('hex'),
 				htlcId: htlcId.toString(),
 				finalHop
@@ -44056,6 +44111,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		)?.conflict;
 		const changed = channel.markAdoptedSpliceConflicted(spliceTxid, conflict);
 		this.channelManager.voidHeldSpliceBroadcasts(channelId);
+		// The full hold replaces the soft one (issue #2248), and a splice of
+		// ours still before our tx_signatures is forgotten: it would spend the
+		// dead output. One past them completes as a dead later entry.
+		this.dropSoftHold(channelId, spliceTxid);
+		if (channel.isSpliceBeforeOwnTxSignatures()) {
+			this.channelManager.abortSplice(
+				channelId,
+				'the channel funding can never confirm'
+			);
+		}
 		if (!changed) return;
 		this.persistChannel(channelId);
 		if (before?.txid === conflict.txid) return;
@@ -44322,6 +44387,190 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 		this.channelManager.offerHeldSplice(channelId, spliceTxid);
+	}
+
+	/**
+	 * The soft holds (issue #2248), by `${channelIdHex}:${spliceTxid}`:
+	 * adopted splices whose competing spend is confirmed below
+	 * SPLICE_CONFLICT_DEPTH. In memory only: raised by the watcher's
+	 * splice:input-conflict-seen, lifted by any read that does not show the
+	 * conflict confirmed, replaced by the full hold at its depth. The channel
+	 * then refuses new HTLCs both ways and nothing else.
+	 */
+	private _softHeldSplices: Map<
+		string,
+		{
+			channelId: Buffer;
+			spliceTxid: string;
+			conflict: {
+				txid: string;
+				inputIndex: number;
+				height: number;
+				depth: number;
+			};
+		}
+	> = new Map();
+
+	/** The soft holds whose per-block read is in flight (issue #2248). */
+	private _softHeldReads: Set<string> = new Set();
+
+	/**
+	 * Raise or deepen the soft hold of an adopted splice (issue #2248), from
+	 * the node's own chain read: only for an input the entry's watch names,
+	 * and not under a full hold already standing on it or an earlier entry.
+	 */
+	private softHoldAdoptedSplice(
+		channelId: Buffer,
+		spliceTxid: string,
+		conflict: {
+			txid: string;
+			inputIndex: number;
+			height: number;
+			depth: number;
+		}
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const state = channel.getFullState();
+		const index = (state.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		);
+		if (index < 0) return;
+		const { inputs } = adoptedSpliceWatchedInputs(state, index);
+		if (!inputs.some((i) => i.inputIndex === conflict.inputIndex)) return;
+		const held = heldSpliceEntry(state);
+		if (held && held.index <= index) {
+			this.dropSoftHold(channelId, spliceTxid);
+			return;
+		}
+		const key = `${channelId.toString('hex')}:${spliceTxid}`;
+		const before = this._softHeldSplices.get(key)?.conflict;
+		this._softHeldSplices.set(key, {
+			channelId: Buffer.from(channelId),
+			spliceTxid,
+			conflict: { ...conflict }
+		});
+		this.applySoftHold(channelId);
+		if (before?.txid === conflict.txid && before.depth === conflict.depth) {
+			return;
+		}
+		this.emitStructuredLog('splice', 'adopted_conflict_soft', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			conflictTxid: conflict.txid,
+			inputIndex: conflict.inputIndex,
+			height: conflict.height,
+			depth: conflict.depth
+		});
+	}
+
+	/**
+	 * Hand the channel the soft hold standing on its earliest soft-held
+	 * entry, or none (issue #2248).
+	 */
+	private applySoftHold(channelId: Buffer): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const idHex = channelId.toString('hex');
+		for (const entry of channel.getFullState().unconfirmedSpliceTxs ?? []) {
+			const spliceTxid = Buffer.from(entry.txid).reverse().toString('hex');
+			const soft = this._softHeldSplices.get(`${idHex}:${spliceTxid}`);
+			if (soft) {
+				channel.setFundingConflictSeen({
+					spliceTxid,
+					depth: soft.conflict.depth
+				});
+				return;
+			}
+		}
+		channel.setFundingConflictSeen(null);
+	}
+
+	/** Forget a soft hold, the watches left as they are (issue #2248). */
+	private dropSoftHold(channelId: Buffer, spliceTxid: string): boolean {
+		const dropped = this._softHeldSplices.delete(
+			`${channelId.toString('hex')}:${spliceTxid}`
+		);
+		if (dropped) this.applySoftHold(channelId);
+		return dropped;
+	}
+
+	/**
+	 * Lift a soft hold on a read that does not show the conflict confirmed
+	 * (issue #2248). The entry's input watches are armed afresh, resetting
+	 * their latch, so a conflict confirmed again reports again.
+	 */
+	private liftSoftHold(
+		channelId: Buffer,
+		spliceTxid: string,
+		reason: string
+	): void {
+		if (!this.dropSoftHold(channelId, spliceTxid)) return;
+		this.emitStructuredLog('splice', 'adopted_conflict_soft_cleared', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			reason
+		});
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		this.chainWatcher?.unwatchSpliceInputs(channelId, spliceTxid);
+		this.armAdoptedSpliceInputWatches(channelId, channel.getFullState());
+	}
+
+	/**
+	 * Read every soft-held splice's competing spend again (issue #2248),
+	 * once per block: a confirmed spender keeps the hold at its depth, any
+	 * other answer lifts it, a failed read keeps it.
+	 */
+	private rereadSoftHeldSplices(): void {
+		const watcher = this.chainWatcher;
+		if (!watcher) return;
+		for (const [key, soft] of this._softHeldSplices) {
+			if (this._softHeldReads.has(key)) continue;
+			const state = this.channelManager
+				.getChannel(soft.channelId)
+				?.getFullState();
+			const entries = state?.unconfirmedSpliceTxs ?? [];
+			const index = entries.findIndex(
+				(e) => Buffer.from(e.txid).reverse().toString('hex') === soft.spliceTxid
+			);
+			// Confirmed and gone, or the channel with it.
+			if (!state || index < 0) {
+				this.dropSoftHold(soft.channelId, soft.spliceTxid);
+				continue;
+			}
+			this._softHeldReads.add(key);
+			const predecessor = adoptedSplicePredecessor(state, index);
+			watcher
+				.readSpliceInputConflict(
+					entries[index].txHex,
+					soft.conflict.txid,
+					predecessor?.inputIndex ?? null,
+					soft.conflict.inputIndex
+				)
+				.then((read) => {
+					if (this._destroyed) return;
+					if (!this._softHeldSplices.has(key)) return;
+					if (read.state === 'deep' || read.state === 'shallow') {
+						this.softHoldAdoptedSplice(soft.channelId, soft.spliceTxid, {
+							txid: read.conflictTxid,
+							inputIndex: read.inputIndex,
+							height: read.height,
+							depth: read.depth
+						});
+						return;
+					}
+					this.liftSoftHold(soft.channelId, soft.spliceTxid, read.state);
+				})
+				.catch((err) => {
+					this.emitStructuredLog('splice', 'adopted_conflict_read_failed', {
+						channelId: soft.channelId.toString('hex'),
+						spliceTxid: soft.spliceTxid,
+						error: err instanceof Error ? err.message : String(err)
+					});
+				})
+				.finally(() => this._softHeldReads.delete(key));
+		}
 	}
 
 	/**
@@ -46010,6 +46259,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// A held adopted splice is read again every block (issue #2248): only
 		// the chain showing it lifts the hold.
 		this.rereadHeldAdoptedSplices();
+		// And a soft-held one: any read not showing the conflict confirmed
+		// lifts it.
+		this.rereadSoftHeldSplices();
 		// A splice conflict the peer has not yet agreed is re-asked every
 		// block (issue #760): the peer may simply have been behind the chain.
 		this.resendSpliceConflicts();
@@ -46446,6 +46698,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * The HTLC deadline backstops' arm for a channel held on an adopted
+	 * zero-conf splice that can never confirm (issue #2248): every
+	 * commitment it can build spends the dead output, so the close is not
+	 * tried, and the deadline is announced through HTLC_DEADLINE_HELD, kind
+	 * funding-conflict, with the hold's exit sentence.
+	 */
+	private skipAutoCloseFundingConflict(
+		state: IChannelState,
+		channelId: Buffer,
+		htlcKey: string,
+		htlc: IHtlcEntry,
+		context: string,
+		blockHeight: number
+	): boolean {
+		if (!heldSpliceEntry(state)) return false;
+		this.emitStructuredLog('channel', 'close_skipped_funding_conflict', {
+			channelId: channelId.toString('hex'),
+			context
+		});
+		this.emitHeldHtlcDeadline(
+			state,
+			channelId,
+			htlcKey,
+			htlc,
+			context,
+			blockHeight,
+			'funding-conflict'
+		);
+		return true;
+	}
+
+	/**
 	 * Blocks between two HTLC_DEADLINE_HELD notices for the same HTLC and the
 	 * same backstop. The per-block scans would otherwise re-announce every
 	 * held HTLC on every block; roughly hourly is often enough for an operator
@@ -46485,7 +46769,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		htlcKey: string,
 		htlc: IHtlcEntry,
 		context: string,
-		blockHeight: number
+		blockHeight: number,
+		kind?: 'funding-conflict'
 	): void {
 		const channelIdHex = channelId.toString('hex');
 		const noticeKey = `${channelIdHex}:${htlcKey}:${context}`;
@@ -46502,6 +46787,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (Math.abs(blockHeight - height) > interval * 4) {
 				this.heldHtlcDeadlineNotices.delete(key);
 			}
+		}
+		// An adopted zero-conf splice that can never confirm (issue #2248):
+		// no commitment of the channel can be mined, and no acknowledgement
+		// changes that, so the exit named is the hold's own.
+		const conflictReason =
+			kind === 'funding-conflict' ? fundingConflictReason(state) : null;
+		if (conflictReason) {
+			const held = heldSpliceEntry(state);
+			const predecessor = held
+				? adoptedSplicePredecessor(state, held.index)
+				: null;
+			this.emit('node:error', {
+				code: 'HTLC_DEADLINE_HELD',
+				channelId,
+				message:
+					`channel ${channelIdHex} HTLC ${htlc.id} (payment hash ` +
+					`${htlc.paymentHash.toString('hex')}) expires at height ` +
+					`${htlc.cltvExpiry} and the chain is at ${blockHeight}, but the ` +
+					`${context} backstop is held: ${conflictReason}, so this node ` +
+					`will not broadcast a commitment for it (funding-conflict ` +
+					`hold). The HTLC's value is lost if nothing resolves it before ` +
+					`the deadline. ` +
+					fundingConflictExitSentence(
+						predecessor
+							? Buffer.from(predecessor.txid).reverse().toString('hex')
+							: undefined
+					),
+				timestamp: Date.now()
+			});
+			return;
 		}
 		const hold = recencyHoldOrigin(state) ?? 'reestablish';
 		const origin =
@@ -47274,6 +47589,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						);
 						continue;
 					}
+					// An adopted zero-conf splice that can never confirm (issue #2248):
+					// nothing of the channel can be mined, so no close is tried.
+					if (
+						this.skipAutoCloseFundingConflict(
+							state,
+							channelId,
+							key,
+							htlc,
+							'HTLC_CLAIM_FORCE_CLOSE',
+							blockHeight
+						)
+					) {
+						continue;
+					}
 					if (
 						this.skipAutoCloseFundingNotOnChain(
 							channel,
@@ -47393,6 +47722,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								'FORWARD_TIMEOUT_FORCE_CLOSE',
 								blockHeight
 							);
+							continue;
+						}
+						// An adopted zero-conf splice that can never confirm (issue #2248):
+						// nothing of the channel can be mined, so no close is tried.
+						if (
+							this.skipAutoCloseFundingConflict(
+								state,
+								channelId,
+								key,
+								htlc,
+								'FORWARD_TIMEOUT_FORCE_CLOSE',
+								blockHeight
+							)
+						) {
 							continue;
 						}
 						if (
@@ -47758,6 +48101,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						'FORWARD_TIMEOUT_FORCE_CLOSE',
 						blockHeight
 					);
+					continue;
+				}
+				// An adopted zero-conf splice that can never confirm (issue #2248):
+				// nothing of the channel can be mined, so no close is tried.
+				if (
+					this.skipAutoCloseFundingConflict(
+						state,
+						channelId,
+						key,
+						htlc,
+						'FORWARD_TIMEOUT_FORCE_CLOSE',
+						blockHeight
+					)
+				) {
 					continue;
 				}
 				if (
@@ -49423,6 +49780,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						);
 						continue;
 					}
+					// An adopted zero-conf splice that can never confirm (issue #2248):
+					// nothing of the channel can be mined, so no close is tried.
+					if (
+						this.skipAutoCloseFundingConflict(
+							state,
+							channelId,
+							key,
+							htlc,
+							'HTLC_EXPIRY_FORCE_CLOSE',
+							blockHeight
+						)
+					) {
+						continue;
+					}
 					if (
 						this.skipAutoCloseFundingNotOnChain(
 							channel,
@@ -50649,6 +51020,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (mustNotBroadcastCommitment(state)) {
 				continue;
 			}
+			// Held on an adopted zero-conf splice that can never confirm (issue
+			// #2248): no commitment of it can be mined, so no timeout here
+			// closes anything, and an arm would only claim a close it did not
+			// make. Its trackers are dropped too: a hold that lifts on a
+			// channel disconnected meanwhile must not meet an entry that aged
+			// through the hold and close on the next block.
+			if (heldSpliceEntry(state)) {
+				const idHex = channelId.toString('hex');
+				this._stuckChannelTracker.delete(`reestablish:${idHex}`);
+				this._stuckChannelTracker.delete(`errored:${idHex}`);
+				this._stuckChannelTracker.delete(`stuck:${idHex}`);
+				continue;
+			}
 			// Restored from a capsule and not yet confirmed against the peer
 			// (issue #469). Covers every timeout backstop below: a timeout is
 			// this node acting on its own initiative, which is exactly what a
@@ -50886,6 +51270,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Send update_fee to all channels where we are the opener
 		for (const channel of this.channelManager.listChannels()) {
 			if (channel.getState() !== ChannelState.NORMAL) continue;
+			// A held channel signs nothing (issue #2248): its refusal would only
+			// repeat as UPDATE_FEE_FAILED.
+			if (channel.isFundingConflictHeld()) continue;
 			const state = channel.getFullState();
 			if (state.role !== ChannelRole.OPENER) continue;
 			const channelId = state.channelId || state.temporaryChannelId;
