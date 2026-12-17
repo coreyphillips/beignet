@@ -65,9 +65,10 @@ export const TRANSACTION_DEFAULTS = {
 /**
  * The fewest vbytes a send is priced at for its fee at `satsPerByte`:
  * TRANSACTION_DEFAULTS.recommendedBaseFee (256 vB) below 2 sat/vB, and none
- * from 2 sat/vB up. Pricing pads a smaller send to it unless skipsSizeFloor
- * spares the send (src/transaction/pricing.ts), and a reverse swap quotes
- * its funding send on it too (issue #2249).
+ * from 2 sat/vB up. Coin selection prices its candidate sets on it, and
+ * pricing pads a smaller send to it unless skipsSizeFloor spares the send
+ * (src/transaction/pricing.ts). A reverse swap quotes its funding send on
+ * it too (issue #2249).
  * @param {number} satsPerByte
  * @returns {number}
  */

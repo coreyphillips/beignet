@@ -29,7 +29,9 @@ import {
 	decodeSwapQuote,
 	encodeSwapQuoteRequest
 } from '../src/lightning/swaps';
+import { WalletFundingProvider } from '../src/lightning/wallet/wallet-funding-provider';
 import { harness, settle } from './lightning/helpers/swap-harness';
+import { writableData } from './writable-wallet-data';
 
 const MNEMONIC =
 	'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -191,6 +193,98 @@ describe('Capped fee quote below 2 sat/vB (#1543)', function () {
 			expect(quote.invoiceAmountMsat).to.equal(20_276_000n);
 		} finally {
 			h.engine.stop();
+		}
+	});
+
+	it("quotes a reverse swap's funding at what the funding provider pays below 2 sat/vB, for each shape up to 256 vB (#2249)", async () => {
+		// The engine's miner fee at each rate, on the issue's terms.
+		const quoted = new Map<number, bigint>();
+		for (const rate of [1, 1.5, 1.99]) {
+			const h = await harness({
+				feeRate: rate,
+				config: { flatFeeSat: 0n, feePpm: 1_000 }
+			});
+			try {
+				h.client.sendCustomMessage(
+					h.provider.id,
+					BeignetCustomSubtype.SWAP_QUOTE_REQUEST,
+					encodeSwapQuoteRequest({
+						requestId: crypto.randomBytes(8),
+						direction: SwapWireDirection.REVERSE,
+						amountSat: 20_000n
+					})
+				);
+				await settle();
+				const quotes = h.provider.sent.filter(
+					(s) => s.subtype === BeignetCustomSubtype.SWAP_QUOTE
+				);
+				expect(quotes).to.have.length(1);
+				const quote = decodeSwapQuote(quotes[0].payload);
+				expect(quote.accepted, quote.reasonText).to.equal(true);
+				quoted.set(rate, quote.minerFeeSat);
+			} finally {
+				h.engine.stop();
+			}
+		}
+
+		// The send the node's fundOutput asks for: the funding provider's
+		// buildFundingTransaction, through wallet.send and its own coin
+		// selection, paying 20,000 sats to a P2WSH contract.
+		const contract = bitcoin.payments.p2wsh({
+			hash: Buffer.alloc(32, 1),
+			network: bitcoin.networks.regtest
+		}).address!;
+		for (const addressType of [EAddressType.p2wpkh, EAddressType.p2tr]) {
+			const res = await Wallet.create({
+				mnemonic: MNEMONIC,
+				network,
+				addressType,
+				electrumOptions,
+				remainOffline: true,
+				name: `cappedquotefunding${addressType}`
+			});
+			if (res.isErr()) throw res.error;
+			const funder = res.value;
+			try {
+				await funder.refreshWallet({});
+				const source = funder.data.addressIndex[addressType];
+				let next = 0;
+				const coin = (value: number): IUtxo => ({
+					address: source.address,
+					index: source.index,
+					path: source.path,
+					scriptHash: source.scriptHash,
+					height: 100,
+					tx_hash: (++next).toString(16).padStart(64, '0'),
+					tx_pos: 0,
+					value,
+					publicKey: source.publicKey
+				});
+				// One coin and two, each with change: every shape the provider
+				// builds that the 256 vB minimum covers.
+				for (const values of [[60_000], [12_000, 12_000]]) {
+					for (const [rate, minerFeeSat] of quoted) {
+						const coins = values.map(coin);
+						const data = writableData(funder);
+						data.utxos = coins;
+						data.balance = coins.reduce((sum, c) => sum + c.value, 0);
+						const built = await new WalletFundingProvider(
+							funder as never
+						).buildFundingTransaction(contract, 20_000n, rate);
+						const tx = bitcoin.Transaction.fromHex(built.txHex);
+						const label = `${addressType}, ${values.length} coin(s), ${rate} sat/vB`;
+						expect(tx.ins, label).to.have.length(values.length);
+						expect(tx.outs, label).to.have.length(2);
+						expect(tx.virtualSize(), label).to.be.below(256);
+						const paid =
+							coins.reduce((sum, c) => sum + c.value, 0) -
+							tx.outs.reduce((sum, o) => sum + o.value, 0);
+						expect(paid, label).to.equal(Number(minerFeeSat));
+					}
+				}
+			} finally {
+				await funder.stop();
+			}
 		}
 	});
 });

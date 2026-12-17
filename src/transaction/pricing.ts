@@ -416,10 +416,8 @@ export const selectCoins = ({
 					0
 				) +
 				selection.uncompressed * 32;
-			if (satsPerByte < 2) {
-				const minByteCount = TRANSACTION_DEFAULTS.recommendedBaseFee;
-				if (baseFee < minByteCount) baseFee = minByteCount;
-			}
+			const minByteCount = sizeFloorVbytes(satsPerByte);
+			if (minByteCount && baseFee < minByteCount) baseFee = minByteCount;
 			return baseFee * satsPerByte;
 		};
 
