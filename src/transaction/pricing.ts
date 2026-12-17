@@ -20,7 +20,7 @@ import {
 	getByteCount,
 	getDustThreshold
 } from '../utils';
-import { TRANSACTION_DEFAULTS } from '../wallet/constants';
+import { TRANSACTION_DEFAULTS, sizeFloorVbytes } from '../wallet/constants';
 import { getAddressInfo } from 'bitcoin-address-validation';
 
 /**
@@ -416,10 +416,8 @@ export const selectCoins = ({
 					0
 				) +
 				selection.uncompressed * 32;
-			if (satsPerByte < 2) {
-				const minByteCount = TRANSACTION_DEFAULTS.recommendedBaseFee;
-				if (baseFee < minByteCount) baseFee = minByteCount;
-			}
+			const minByteCount = sizeFloorVbytes(satsPerByte);
+			if (minByteCount && baseFee < minByteCount) baseFee = minByteCount;
 			return baseFee * satsPerByte;
 		};
 
@@ -614,8 +612,8 @@ export const priceTransaction = ({
 			let transactionByteCount =
 				getByteCount(inputParam, outputParam, message, 0) +
 				uncompressedKeyBytes(inputs);
-			if (satsPerByte < 2 && !skipsSizeFloor(transaction, inputs)) {
-				const minByteCount = TRANSACTION_DEFAULTS.recommendedBaseFee;
+			const minByteCount = sizeFloorVbytes(satsPerByte);
+			if (minByteCount && !skipsSizeFloor(transaction, inputs)) {
 				if (transactionByteCount < minByteCount)
 					transactionByteCount = minByteCount;
 			}
@@ -795,8 +793,8 @@ const quote = (
 				);
 			}
 			let transactionByteCount = size + uncompressedKeyBytes(inputs);
-			if (rate < 2 && !skipsSizeFloor(transaction, inputs)) {
-				const minByteCount = TRANSACTION_DEFAULTS.recommendedBaseFee;
+			const minByteCount = sizeFloorVbytes(rate);
+			if (minByteCount && !skipsSizeFloor(transaction, inputs)) {
 				if (transactionByteCount < minByteCount)
 					transactionByteCount = minByteCount;
 			}

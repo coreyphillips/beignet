@@ -92,6 +92,7 @@ import {
 	encodeSwapStatus
 } from './messages';
 import { reverseSwapFee } from './client';
+import { sizeFloorVbytes } from '../../wallet/constants';
 
 export interface IReverseSwapProviderConfig {
 	/**
@@ -136,6 +137,11 @@ export interface IReverseSwapProviderConfig {
 	 */
 	maxRequestsPerSecond: number;
 	requestBurstMultiplier: number;
+	/**
+	 * The funding transaction's size the miner fee is quoted on. Below
+	 * 2 sat/vB the quote uses the wallet's 256 vB minimum when this is
+	 * smaller (issue #2249).
+	 */
 	fundingVbytesEstimate: number;
 	refundVbytesEstimate: number;
 	/**
@@ -616,6 +622,12 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		}
 	}
 
+	/**
+	 * The fees for a swap of `amountSat` at the funding estimate. The wallet
+	 * prices the funding send at no less than its size floor, 256 vB below
+	 * 2 sat/vB, so the miner fee is priced on that floor when the estimate is
+	 * smaller (issue #2249).
+	 */
 	private async quoteFee(amountSat: bigint): Promise<{
 		feeRate: number;
 		minerFeeSat: bigint;
@@ -623,9 +635,11 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 	} | null> {
 		const feeRate = await this.safeEstimate(this.config.fundingFeeTargetBlocks);
 		if (feeRate === null) return null;
-		const minerFeeSat = BigInt(
-			Math.ceil(feeRate * this.config.fundingVbytesEstimate)
+		const fundingVbytes = Math.max(
+			this.config.fundingVbytesEstimate,
+			sizeFloorVbytes(feeRate)
 		);
+		const minerFeeSat = BigInt(Math.ceil(feeRate * fundingVbytes));
 		const totalFeeSat = reverseSwapFee(amountSat, {
 			flatFeeSat: this.config.flatFeeSat,
 			feePpm: this.config.feePpm,
@@ -642,6 +656,23 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		} catch {
 			return null;
 		}
+	}
+
+	/**
+	 * The rate a funding builds at when no estimate is available: the rate
+	 * the swap was quoted at. Its miner fee no longer gives that rate back,
+	 * since below 2 sat/vB the quote prices at least the wallet's 256 vB
+	 * (issue #2249). A row written before the rate was kept was quoted on
+	 * fundingVbytesEstimate alone, so its miner fee still does.
+	 */
+	private fallbackFundingRate(record: ISwapRecord): number {
+		const quoted = record.quotedFeeRateSatPerVbyte;
+		if (typeof quoted === 'number' && Number.isFinite(quoted) && quoted > 0)
+			return Math.max(1, quoted);
+		return Math.max(
+			1,
+			Math.ceil(Number(record.minerFeeSat) / this.config.fundingVbytesEstimate)
+		);
 	}
 
 	private refundDelta(preferred: number | undefined): number {
@@ -875,6 +906,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 			invoiceMsat: invoiceMsat.toString(),
 			totalFeeSat: fee.totalFeeSat.toString(),
 			minerFeeSat: fee.minerFeeSat.toString(),
+			quotedFeeRateSatPerVbyte: fee.feeRate,
 			createdAt: this.now(),
 			createdHeight: height
 		});
@@ -1552,12 +1584,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 			current = counted.record!;
 			const feeRate =
 				(await this.safeEstimate(this.config.fundingFeeTargetBlocks)) ??
-				Math.max(
-					1,
-					Math.ceil(
-						Number(current.minerFeeSat) / this.config.fundingVbytesEstimate
-					)
-				);
+				this.fallbackFundingRate(current);
 			let built: { txHex: string; txid: Buffer; vout: number };
 			try {
 				built = await this.deps.fundOutput(
