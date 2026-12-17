@@ -47,7 +47,7 @@ The option and event tables in the two READMEs above are generated from the code
 | [specs/CONCURRENT-RECEIVE.md](specs/CONCURRENT-RECEIVE.md) | FFOR concurrent receive, extension version 1: ordinary payments on a channel with a live voucher book |
 | [FFOR-RESERVED-RETIREMENT.md](FFOR-RESERVED-RETIREMENT.md) | FFOR concurrent receive and reserved retirement: the version 1 and 2 contracts |
 | [PORCH-PROTOCOL.md](PORCH-PROTOCOL.md) | Porch, version 1: a blind relay that lets a node hand out a `wss://` peer link without revealing where it runs. Roles and trust, messages, limits, test vectors |
-| [SPLICE-LOCK-DEPTH.md](SPLICE-LOCK-DEPTH.md) | Depth-locked splices and conflicted-splice revert, two BOLT 2 extensions |
+| [SPLICE-LOCK-DEPTH.md](SPLICE-LOCK-DEPTH.md) | Depth-locked splices and conflicted-splice revert, two BOLT 2 extensions; what an adopted zero-conf splice keeps of the funding it spent |
 | [ASSET-SPLICING.md](ASSET-SPLICING.md) | Proposed asset splice protocol covering funding proofs, commitments, HTLCs and fee replacements |
 | [ASSET-CONVERSION-SPLICE.md](ASSET-CONVERSION-SPLICE.md) | Conversion splice: one transaction that turns an asset channel into a plain channel or the reverse, trading the balance at agreed figures |
 | [ASSET-SPLICE-PAYMENTS.md](ASSET-SPLICE-PAYMENTS.md) | Routed asset payments on the private splice profile: the version 2 update intent, the outbox and delivery to the payment layer, the hook fields, deadline exits, sponsor coins, conversions and splices in flight, and going back |

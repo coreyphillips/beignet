@@ -8,6 +8,7 @@
 import type {
 	IChannelState,
 	ISpliceInFlight,
+	ISplicePreviousFunding,
 	IV2InFlight,
 	ChannelCloseReason
 } from '../channel/channel-state';
@@ -509,8 +510,17 @@ export interface ISerializedChannelState {
 	closeSpendsSpliceTxid?: string | null;
 	/** Issue #1523: funding (internal hex) the last broadcast force close spends. */
 	closeSpendsFundingTxid?: string;
-	/** Issue #756: fully signed splice txs not yet seen confirmed (txid internal hex). */
-	unconfirmedSpliceTxs?: Array<{ txid: string; txHex: string }>;
+	/**
+	 * Issue #756: fully signed splice txs not yet seen confirmed (txid
+	 * internal hex). Issue #2248: `previous`, the earlier funding a zero-conf
+	 * adoption kept; a build that predates it drops the member on its next
+	 * write (docs/SPLICE-LOCK-DEPTH.md section 3).
+	 */
+	unconfirmedSpliceTxs?: Array<{
+		txid: string;
+		txHex: string;
+		previous?: ISerializedSplicePreviousFunding;
+	}>;
 	/** Issue #760: splices reverted on a confirmed input conflict (display hex). */
 	revertedSplices?: Array<{
 		spliceTxid: string;
@@ -762,6 +772,135 @@ export function deserializeSpliceInFlight(
 		confirmedHeight: s.confirmedHeight,
 		lockAtDepth: s.lockAtDepth,
 		conflict: s.conflict ? { ...s.conflict } : undefined
+	};
+}
+
+/**
+ * Issue #2248: an unconfirmed zero-conf splice's earlier funding and our
+ * commitment on it (ISplicePreviousFunding). Txid internal hex, amounts and
+ * numbers decimal strings, offsets signed. The signatures are absent once
+ * the channel moved past `localCommitmentNumber`.
+ */
+export interface ISerializedSplicePreviousFunding {
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	fundingSatoshis: string;
+	remoteFundingPubkey: string;
+	localOffsetMsat: string;
+	remoteOffsetMsat: string;
+	remoteCommitmentSignature?: string;
+	remoteHtlcSignatures?: string[];
+	lastSignedCommitFeeratePerKw?: number;
+	lastSignedCommitLeaseBlockheight?: number;
+	localCommitmentNumber: string;
+}
+
+function serializeSplicePreviousFunding(
+	p: ISplicePreviousFunding
+): ISerializedSplicePreviousFunding {
+	return {
+		fundingTxid: p.fundingTxid.toString('hex'),
+		fundingOutputIndex: p.fundingOutputIndex,
+		fundingSatoshis: bigintToStr(p.fundingSatoshis),
+		remoteFundingPubkey: p.remoteFundingPubkey.toString('hex'),
+		localOffsetMsat: bigintToStr(p.localOffsetMsat),
+		remoteOffsetMsat: bigintToStr(p.remoteOffsetMsat),
+		...(p.remoteCommitmentSignature
+			? {
+					remoteCommitmentSignature:
+						p.remoteCommitmentSignature.toString('hex'),
+					remoteHtlcSignatures: (p.remoteHtlcSignatures ?? []).map((s) =>
+						s.toString('hex')
+					)
+			  }
+			: {}),
+		...(p.lastSignedCommitFeeratePerKw !== undefined
+			? { lastSignedCommitFeeratePerKw: p.lastSignedCommitFeeratePerKw }
+			: {}),
+		...(p.lastSignedCommitLeaseBlockheight !== undefined
+			? { lastSignedCommitLeaseBlockheight: p.lastSignedCommitLeaseBlockheight }
+			: {}),
+		localCommitmentNumber: bigintToStr(p.localCommitmentNumber)
+	};
+}
+
+function deserializeSplicePreviousFunding(
+	s: ISerializedSplicePreviousFunding
+): ISplicePreviousFunding {
+	return {
+		fundingTxid: Buffer.from(s.fundingTxid, 'hex'),
+		fundingOutputIndex: s.fundingOutputIndex,
+		fundingSatoshis: strToBigint(s.fundingSatoshis),
+		remoteFundingPubkey: Buffer.from(s.remoteFundingPubkey, 'hex'),
+		localOffsetMsat: strToBigint(s.localOffsetMsat),
+		remoteOffsetMsat: strToBigint(s.remoteOffsetMsat),
+		...(s.remoteCommitmentSignature
+			? {
+					remoteCommitmentSignature: Buffer.from(
+						s.remoteCommitmentSignature,
+						'hex'
+					),
+					remoteHtlcSignatures: (s.remoteHtlcSignatures ?? []).map((h) =>
+						Buffer.from(h, 'hex')
+					)
+			  }
+			: {}),
+		...(s.lastSignedCommitFeeratePerKw !== undefined
+			? { lastSignedCommitFeeratePerKw: s.lastSignedCommitFeeratePerKw }
+			: {}),
+		...(s.lastSignedCommitLeaseBlockheight !== undefined
+			? { lastSignedCommitLeaseBlockheight: s.lastSignedCommitLeaseBlockheight }
+			: {}),
+		localCommitmentNumber: strToBigint(s.localCommitmentNumber)
+	};
+}
+
+/**
+ * The kept record of an entry as read (issue #2248), or nothing when it is
+ * not the shape this build writes. The record is optional and only feeds a
+ * later exit that verifies the kept signatures before using them, so a
+ * malformed one is dropped, never trusted, and never stops the channel's
+ * row from loading: a throw here would skip the whole channel at startup.
+ */
+function readSplicePreviousFunding(s: unknown): {
+	previous?: ISplicePreviousFunding;
+} {
+	if (!s || typeof s !== 'object' || Array.isArray(s)) return {};
+	const r = s as Record<string, unknown>;
+	const hex = (v: unknown, bytes: number): boolean =>
+		typeof v === 'string' && v.length === bytes * 2 && /^[0-9a-f]*$/i.test(v);
+	const whole = (v: unknown): boolean =>
+		typeof v === 'string' && /^[0-9]+$/.test(v);
+	const signed = (v: unknown): boolean =>
+		typeof v === 'string' && /^-?[0-9]+$/.test(v);
+	const optionalNumber = (v: unknown): boolean =>
+		v === undefined || Number.isSafeInteger(v);
+	const signatures =
+		r.remoteCommitmentSignature === undefined
+			? r.remoteHtlcSignatures === undefined
+			: hex(r.remoteCommitmentSignature, 64) &&
+			  (r.remoteHtlcSignatures === undefined ||
+					(Array.isArray(r.remoteHtlcSignatures) &&
+						r.remoteHtlcSignatures.every((h) => hex(h, 64))));
+	if (
+		!hex(r.fundingTxid, 32) ||
+		!Number.isSafeInteger(r.fundingOutputIndex) ||
+		(r.fundingOutputIndex as number) < 0 ||
+		!whole(r.fundingSatoshis) ||
+		!hex(r.remoteFundingPubkey, 33) ||
+		!signed(r.localOffsetMsat) ||
+		!signed(r.remoteOffsetMsat) ||
+		!whole(r.localCommitmentNumber) ||
+		!signatures ||
+		!optionalNumber(r.lastSignedCommitFeeratePerKw) ||
+		!optionalNumber(r.lastSignedCommitLeaseBlockheight)
+	) {
+		return {};
+	}
+	return {
+		previous: deserializeSplicePreviousFunding(
+			r as unknown as ISerializedSplicePreviousFunding
+		)
 	};
 }
 
@@ -1160,7 +1299,10 @@ export function serializeChannelState(
 		unconfirmedSpliceTxs: s.unconfirmedSpliceTxs?.length
 			? s.unconfirmedSpliceTxs.map((e) => ({
 					txid: e.txid.toString('hex'),
-					txHex: e.txHex
+					txHex: e.txHex,
+					...(e.previous
+						? { previous: serializeSplicePreviousFunding(e.previous) }
+						: {})
 			  }))
 			: undefined,
 		revertedSplices: s.revertedSplices?.length
@@ -1840,7 +1982,8 @@ export function deserializeChannelState(
 		unconfirmedSpliceTxs: s.unconfirmedSpliceTxs?.length
 			? s.unconfirmedSpliceTxs.map((e) => ({
 					txid: Buffer.from(e.txid, 'hex'),
-					txHex: e.txHex
+					txHex: e.txHex,
+					...(e.previous ? readSplicePreviousFunding(e.previous) : {})
 			  }))
 			: [],
 		revertedSplices: s.revertedSplices?.length

@@ -179,8 +179,10 @@ import {
 import {
 	bigIntMax,
 	bigIntMin,
+	capturePreviousFunding,
 	getPerCommitmentPoint,
 	getPerCommitmentSecret,
+	retirePassedPreviousSignatures,
 	sendMsg
 } from './channel-helpers';
 import type { IPendingSpliceView } from './htlc-policy';
@@ -7066,6 +7068,11 @@ export class Channel {
 		);
 
 		this._state.localCommitmentNumber++;
+		// The secret just taken revokes, on every funding, the commitment a
+		// zero-conf splice's adoption kept the earlier funding's signatures
+		// for (issue #2248). Delete them in the write this revoke waits on;
+		// the record keeps its number for the reason a later refusal gives.
+		retirePassedPreviousSignatures(this._state);
 
 		// The levelling revoke clears the proven-revocation flag (issues #905
 		// and #915). The flag says the peer already holds the secret for
@@ -18747,11 +18754,18 @@ export class Channel {
 		) {
 			const owed = this._state.unconfirmedSpliceTxs ?? [];
 			if (!owed.some((e) => e.txid.equals(record.spliceTxid))) {
+				// Keep our commitment on the funding the splice spends with it
+				// (issue #2248): the adopted signatures above sign only the
+				// splice's output, which a confirmed competing spend of one of
+				// its inputs leaves unminable. `this._state` still stands on the
+				// earlier funding here; `fields` holds the adopted one.
+				const previous = capturePreviousFunding(this._state, fields);
 				fields.unconfirmedSpliceTxs = [
 					...owed,
 					{
 						txid: Buffer.from(record.spliceTxid),
-						txHex: record.spliceTxHex
+						txHex: record.spliceTxHex,
+						...(previous ? { previous } : {})
 					}
 				];
 			}
