@@ -8,10 +8,9 @@ an odd TLV a peer may ignore (with the consequence described), the second
 rides beignet's custom message type and is never sent to a peer that has not
 spliced with a lock depth.
 
-Section 3 is no extension and changes nothing on the wire: it is what a node
-keeps when it adopts a zero-conf splice at zero confirmations, and how it
-detects and holds the case where that splice can never confirm (issue
-#2248).
+Section 3 is no extension and adds no message: it is what a node keeps when
+it adopts a zero-conf splice at zero confirmations, and how it detects, holds
+and refuses the case where that splice can never confirm (issue #2248).
 
 ## 1. Per-splice lock depth
 
@@ -315,9 +314,115 @@ A start reads a held channel's inputs before its `channel_reestablish`, and a
 read overtaken by a block header is read again rather than taken as an
 answer, so a conflict it saw is recorded before the channel resumes.
 
-The refusals the hold brings (no new commitment, no new revocation, no close
-on the splice's output) come with the next part of issue #2248, in the same
-release.
+### What the hold refuses
+
+The texts below share one core, C: `the funding transaction <splice> can never
+confirm: its input <i> was spent by <conflict> at height <h>`, txids in display
+order.
+
+**The soft hold, one to five confirmations.** From the watcher's first report
+of a confirmed competing spend (`splice:input-conflict-seen`) until the full
+hold, the channel takes no new HTLC either way, in memory only and with no
+wire change. An add of ours is refused with `Cannot add HTLC: a competing
+spend of the channel's funding transaction <splice> is confirmed at depth
+<d>` (code `HELD`). An add of the peer's is committed, as BOLT 2 requires, and
+failed back once irrevocably committed, never forwarded or settled; the HTLC
+is stamped when it arrives, so one admitted under a hold is failed back even
+if the hold has lifted since, and after a restart. Nothing else is refused:
+settles, fails, fee rounds, commitments, splices and closes go on. Each block
+the node reads the conflict again, and any read that does not show it
+confirmed lifts the soft hold, the inputs then watched afresh; the full hold
+replaces it at six.
+
+**The full hold, six confirmations.** The channel signs nothing on a funding
+that can never confirm:
+
+- an add of ours: `Cannot add HTLC: C, so the channel signs no new
+  commitments` (code `HELD`);
+- a fulfil, a fail or a fee update of ours: `Cannot settle HTLC: C`, `Cannot
+  fail HTLC: C`, `Cannot update fee: C`. The channel answers that it cannot
+  settle, so the obligations stay queued: a fulfil without a commitment round
+  moves only the dead output and claims nothing;
+- a commitment of ours, by any path that would sign a new one (an update
+  round, a pending-splice batch, a splice's own commitment exchange):
+  `Cannot sign a commitment: C`;
+- the peer's `commitment_signed`, plain or as a `start_batch` batch, is met
+  first, before any batch is collected: a channel-scoped `warning` and a
+  disconnect, `Refusing commitment_signed: C; this node signs no new
+  commitments on it`, with no `revoke_and_ack` and nothing written. The peer's
+  update messages themselves are taken, and a fulfil of the peer's releases
+  its preimage upstream at once;
+- splices: `Cannot splice: C` (a refusal, not a busy channel to retry), and a
+  peer's `splice_init` gets `tx_abort` with `the channel funding can never
+  confirm`. A splice on top still before our `tx_signatures` when the hold
+  lands is aborted; one past them completes as a dead later entry, and is not
+  published;
+- cooperative close: `Cannot close cooperatively: C, so no close of it can be
+  mined`; a peer's `shutdown` gets a warning and a disconnect, `Refusing
+  shutdown: C`. A close the shutdown exchange began before the hold signs
+  nothing more: our proposals are refused with the same text, the peer's
+  `closing_signed`, `closing_complete` and `closing_sig` get a warning and a
+  disconnect (`Refusing <message>: C`), and a reconnect resumes no
+  negotiation. A recorded mutual close on the dead output is not rebroadcast,
+  by `rebroadcastClose` or at a restart;
+- force close: `Cannot force close: C, so a commitment on it cannot be mined`,
+  after the never-broadcast refusals of a stale or revoked state. No reason
+  passes it, the operator's (`'user'`) and `acceptStaleStateRisk` included,
+  and every path into a close meets it: the HTLC backstops, the stuck channel
+  scan, the peer's `error`, `rebroadcastClose` and the restart's CPFP re-arm,
+  which returns without a word.
+
+What stays allowed: `channel_reestablish` (ours unchanged, naming the adopted
+splice in `my_current_funding_locked`), retransmissions of what was already
+sent (a `revoke_and_ack` or a `commitment_signed` signed before the hold), the
+peer's `revoke_and_ack` for a commitment signed before the hold, and every
+chain path: a close of the peer's on the earlier funding, current or revoked,
+is classified and swept or punished as any peer close is, and the record
+stays.
+
+After each `channel_reestablish` the peer receives one channel-scoped
+`warning` per connection: `C; this node signs no new commitments on this
+channel`.
+
+When the full hold lifts on a live connection, what a `channel_reestablish`
+under it held back goes at once rather than at the next reconnect: a
+`commitment_signed` owed to the peer, the settles owed on the channel, the
+restore repair and a close negotiation under way.
+
+**HTLCs while held.**
+
+- Each HTLC deadline backstop that would force close the channel (claiming an
+  inbound HTLC, timing out an offered one, moving a forward on chain) declines
+  and raises `node:error` `HTLC_DEADLINE_HELD`, kind `funding-conflict`:
+  the channel, the HTLC, its expiry and the height, C, and the hold's exit
+  sentence (that of `SPLICE_FUNDING_CONFLICT` below), throttled per HTLC and
+  backstop like the recency hold's notices. No acknowledged force close is
+  named: none can be mined.
+- The stuck channel scan skips a held channel and drops its reestablish,
+  errored and shutdown timers, so it never reports a close it did not make,
+  and a hold that lifts on a channel disconnected meanwhile starts its
+  patience from that block.
+- A peer's fail of an HTLC we forwarded over a held channel is deferred to a
+  removal round that never completes, so the upstream HTLC is not failed off
+  chain: at its own deadline the backstop of that healthy upstream channel
+  force closes it. A peer's fulfil is released upstream at once. An HTLC the
+  peer offered after the adoption exists only on the dead output and is lost
+  whatever happens; one offered before it is lost unless the peer closes the
+  earlier funding or cooperates.
+- A received HTLC that becomes irrevocably committed under the full hold (the
+  peer's `revoke_and_ack` for a round signed before it) is neither forwarded,
+  settled nor failed while held. Once the hold lifts, one admitted under a
+  hold is failed back and any other is handled as on any channel.
+
+**Residuals.** A held downstream channel can force close healthy upstream
+channels at their HTLC deadlines, as above. A peer without this change keeps
+offering updates and meets a warning and a disconnect on each
+`commitment_signed`. A held channel left in SHUTTING_DOWN ends every
+connection to that peer right after `channel_reestablish`, for all its
+channels with us: both sides retransmit `shutdown` at a reconnect, and the
+peer's meets a warning and a disconnect. Closing on the earlier funding,
+where that is safe, follows in a later release (issue #2248); until then the
+hold is the answer.
 
 ### What the node reports
 
@@ -349,7 +454,10 @@ release.
   read that failed; the hold is kept) and `adopted_input_parent_missing` (an
   input whose parent transaction the server does not give: raised once as
   `CHAIN_WATCHER_ERROR`, then only logged until the parent is read or the
-  watch ends).
+  watch ends); for the soft hold `adopted_conflict_soft` (raised, or deeper)
+  and `adopted_conflict_soft_cleared` (with the read that lifted it); and
+  `refused_funding_conflict` (a peer's HTLC failed back) and
+  `close_skipped_funding_conflict` (a backstop that declined).
 
 ### Downgrade
 

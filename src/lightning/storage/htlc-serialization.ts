@@ -70,6 +70,8 @@ export interface ISerializedHtlcEntry {
 	addedWhileRestoreUnproven?: boolean;
 	/** Admitted while the funding-missing quarantine stood (see IHtlcEntry). */
 	addedWhileFundingUnaccounted?: boolean;
+	/** Admitted while an adopted splice's conflict held the channel (see IHtlcEntry). */
+	addedWhileFundingConflicted?: boolean;
 	/**
 	 * Asset channels only (see IHtlcEntry): the custom records of the add and
 	 * the asset amount read from them. Written only when present, so an HTLC
@@ -173,6 +175,9 @@ export function serializeHtlcEntry(
 			: {}),
 		...(e.addedWhileFundingUnaccounted !== undefined
 			? { addedWhileFundingUnaccounted: e.addedWhileFundingUnaccounted }
+			: {}),
+		...(e.addedWhileFundingConflicted === true
+			? { addedWhileFundingConflicted: true }
 			: {}),
 		...(e.customRecords !== undefined
 			? { customRecords: serializeCustomRecords(e.customRecords) }
@@ -278,6 +283,9 @@ export function deserializeHtlcEntry(s: ISerializedHtlcEntry): {
 				: {}),
 			...(s.addedWhileFundingUnaccounted !== undefined
 				? { addedWhileFundingUnaccounted: s.addedWhileFundingUnaccounted }
+				: {}),
+			...(s.addedWhileFundingConflicted === true
+				? { addedWhileFundingConflicted: true }
 				: {}),
 			...(s.customRecords !== undefined
 				? { customRecords: deserializeCustomRecords(s.customRecords) }

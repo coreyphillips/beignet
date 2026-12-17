@@ -1446,6 +1446,7 @@ method channel.Channel.forwardTermsOf(htlcId: bigint): channel.IHtlcForwardTerms
 method channel.Channel.fulfillHtlc(htlcId: bigint, paymentPreimage: Buffer): channel.ChannelAction[]
 method channel.Channel.fundingConfirmed(confirmedTxid?: Buffer): channel.ChannelAction[]
 method channel.Channel.fundingConflict(): { index: number; spliceTxid: Buffer; conflict: channel.IAdoptedSpliceConflict; } | null
+method channel.Channel.fundingConflictSeen(): { spliceTxid: string; depth: number; } | null
 method channel.Channel.fundingMissingSince(): number | undefined
 method channel.Channel.getBalances(): { localMsat: bigint; remoteMsat: bigint; }
 method channel.Channel.getChannelId(): Buffer | null
@@ -1546,6 +1547,7 @@ method channel.Channel.isAbandonedV2Open(): boolean
 method channel.Channel.isAnnouncementSignaturesRequested(): boolean
 method channel.Channel.isAwaitingRemoteRevocation(): boolean
 method channel.Channel.isCollectingBatch(): boolean
+method channel.Channel.isFundingConflictHeld(): boolean
 method channel.Channel.isFundingKnownOnChain(): boolean
 method channel.Channel.isFundingUnaccounted(): boolean
 method channel.Channel.isHtlcUsable(lookThroughReestablish?: boolean): boolean
@@ -1556,6 +1558,7 @@ method channel.Channel.isQuiescing(): boolean
 method channel.Channel.isRecordRestoredFromDisk(): boolean
 method channel.Channel.isSimpleClose(): boolean
 method channel.Channel.isSpliceAbortPending(): boolean
+method channel.Channel.isSpliceBeforeOwnTxSignatures(): boolean
 method channel.Channel.isSplicePendingLock(): boolean
 method channel.Channel.isV2AbortAwaitingEcho(): boolean
 method channel.Channel.isV2AttemptBroadcastable(): boolean
@@ -1631,6 +1634,7 @@ method channel.Channel.setFforCapabilities(concurrentNegotiated: boolean): void
 method channel.Channel.setFforContext(ctx: ffor.IFforChannelContext): void
 method channel.Channel.setForwardRowOwed(htlcId: bigint, row: storage.ForwardingRow | 'written' | undefined): boolean
 method channel.Channel.setForwardTerms(htlcId: bigint, terms: channel.IHtlcForwardTerms | undefined): boolean
+method channel.Channel.setFundingConflictSeen(seen: { spliceTxid: string; depth: number; } | null): void
 method channel.Channel.setFundingOutpoint(fundingTxid: Buffer, fundingOutputIndex: number): void
 method channel.Channel.setFundingTxHex(txHex: string): boolean
 method channel.Channel.setLocalNodeIdLower(lower: boolean): void
@@ -1653,6 +1657,7 @@ method channel.Channel.spliceReserveWeKeepSats(capacitySats: bigint): bigint
 method channel.Channel.spliceSeenOnChain(): boolean
 method channel.Channel.stampFundingBroadcastHeight(height: number): boolean
 method channel.Channel.takeDanglingV2TopUpPledgeOutpoints(clear?: boolean): Array<{ txid: string; vout: number; }>
+method channel.Channel.takeFundingConflictWarning(): channel.ChannelAction[]
 method channel.Channel.takeOwedWatchtowerBackups(): Array<{ perCommitmentSecret: Buffer; tx: Buffer; }>
 method channel.Channel.takeReestablishSecretMissingNotice(): { revocationIndex: bigint; secretIndex: bigint; } | null
 method channel.Channel.takeRevokedCommitmentTxs(perCommitmentSecret: Buffer): Buffer[]
@@ -1870,6 +1875,7 @@ method channel.ChannelManager.restoreAssetSpliceWatches(channelId?: string): voi
 method channel.ChannelManager.restoreChannel(channel: channel.Channel, peerPubkey: string, keyIndex?: number | null, perChannelKeys?: channel.IPerChannelKeys | null): void
 method channel.ChannelManager.restoreFinalOpeningBroadcasts(): void
 method channel.ChannelManager.restoreMonitor(channelId: string, monitor: chain.ChainMonitor): void
+method channel.ChannelManager.resumeAfterFundingConflictLift(channelId: Buffer): void
 method channel.ChannelManager.retractAuxiliarySettleDecision(channelId: Buffer, htlcId: bigint): boolean
 method channel.ChannelManager.retryAssetSpliceLocks(channelId: string): Promise<void>
 method channel.ChannelManager.retryAuxiliaryOwed(settle?: (channelId: Buffer, htlcId: bigint, kind: 'fulfill' | 'fail') => channel.ChannelResult | undefined, now?: number): Array<{ channelId: Buffer; htlcId: bigint; kind: 'fulfill' | 'fail'; }>
@@ -3193,6 +3199,7 @@ property channel.IHtlcEntry.addLocallyRevoked?: boolean
 property channel.IHtlcEntry.addRemoteCommitted?: boolean
 property channel.IHtlcEntry.addRemoteSigned?: boolean
 property channel.IHtlcEntry.addRemotelyRevoked?: boolean
+property channel.IHtlcEntry.addedWhileFundingConflicted?: boolean
 property channel.IHtlcEntry.addedWhileFundingUnaccounted?: boolean
 property channel.IHtlcEntry.addedWhileRestoreUnproven?: boolean
 property channel.IHtlcEntry.amountMsat: bigint
@@ -9710,6 +9717,7 @@ property storage.ISerializedHtlcEntry.addLocallyRevoked?: boolean
 property storage.ISerializedHtlcEntry.addRemoteCommitted?: boolean
 property storage.ISerializedHtlcEntry.addRemoteSigned?: boolean
 property storage.ISerializedHtlcEntry.addRemotelyRevoked?: boolean
+property storage.ISerializedHtlcEntry.addedWhileFundingConflicted?: boolean
 property storage.ISerializedHtlcEntry.addedWhileFundingUnaccounted?: boolean
 property storage.ISerializedHtlcEntry.addedWhileRestoreUnproven?: boolean
 property storage.ISerializedHtlcEntry.amountMsat: string

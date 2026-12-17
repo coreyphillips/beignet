@@ -1,16 +1,19 @@
 /**
  * Issue #2248 on a real chain: a zero-conf splice both nodes adopted at
  * tx_signatures, then made unminable by a higher-fee spend of its coin that
- * replaces it in the mempool and is mined. Part b1's modes:
+ * replaces it in the mempool and is mined. The modes:
  *
- * - `hold`: at six confirmations both nodes hold the channel, list it with
- *   `fundingConflict`, count its balance apart, and send the splice no more
- *   for the next three blocks.
+ * - `hold`: at one confirmation both nodes soft hold the channel (no new
+ *   HTLC either way, nothing else refused); at six they hold it fully, list
+ *   it with `fundingConflict`, count its balance apart, refuse an add, a
+ *   force close, a cooperative close and a splice with their texts, and send
+ *   the splice no more for the next three blocks.
  * - `cold`: alice is stopped after the adoption and the conflict is mined six
  *   deep while she is down; on start she sends no channel_reestablish before
  *   the first read of the coin, and holds with her commitment number still
  *   the adoption's.
- * - `restart`: alice holds, restarts, reconnects, and holds still.
+ * - `restart`: alice holds, restarts, reconnects, and holds still; bob is
+ *   warned once on that connection, with the reason.
  * - `reorg`: the conflict's block is invalidated (the conflict goes back to
  *   the mempool, which keeps the hold), and a block holding the splice
  *   instead lifts it; both nodes then pay.
@@ -18,7 +21,8 @@
  * Two in-process beignet nodes with anchors and option_zeroconf, bob trusting
  * alice, read bitcoind straight (txindex, polled). Needs the docker regtest
  * stack of tests/lightning/interop (bitcoind on 43782); skipped when bitcoind
- * is unreachable. Part b2 adds the soft hold, the refusals and the warning.
+ * is unreachable. Parts b1 (detection, the record) and b2 (the soft hold,
+ * the refusals, the warning).
  */
 import { expect } from 'chai';
 import crypto from 'crypto';
@@ -325,7 +329,7 @@ interface INode {
 	errors: ILightningError[];
 }
 
-describe('Regtest: an adopted zero-conf splice that can never confirm (issue #2248, b1)', function () {
+describe('Regtest: an adopted zero-conf splice that can never confirm (issue #2248, b1 and b2)', function () {
 	this.timeout(300_000);
 	let skip = false;
 	let dir: string;
@@ -518,18 +522,76 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 	const sent = (n: INode, hex: string): number =>
 		n.backend.broadcasts.filter((b) => b === hex).length;
 
-	/** Submit the conflict and mine it six deep. */
-	async function conflict(s: IStaged): Promise<string> {
+	/** Submit the conflict and mine it `depth` deep (six by default). */
+	async function conflict(s: IStaged, depth = 6): Promise<string> {
 		const txid = (await bitcoinRpc('sendrawtransaction', [
 			s.conflictHex
 		])) as string;
-		await mine(6);
+		await mine(depth);
 		return txid;
 	}
 
-	it('hold: at six confirmations both hold, list it, count it apart, and send the splice no more', async () => {
+	/** Section 3's core text C, from the hold a node recorded. */
+	function core(n: INode, s: IStaged): string {
+		const recorded = n.node
+			.getChannelManager()
+			.getChannel(s.channelId)!
+			.fundingConflict()!;
+		return (
+			`the funding transaction ${s.spliceTxid} can never confirm: its input ` +
+			`${recorded.conflict.inputIndex} was spent by ${recorded.conflict.txid} at ` +
+			`height ${recorded.conflict.height}`
+		);
+	}
+
+	/** An add of ours over the channel, straight to the channel manager. */
+	function addOf(n: INode, s: IStaged): { ok: boolean; error?: string } {
+		return n.node
+			.getChannelManager()
+			.addHtlc(
+				s.channelId,
+				1_000_000n,
+				crypto.createHash('sha256').update(crypto.randomBytes(32)).digest(),
+				n.node.getCurrentBlockHeight() + 200,
+				crypto.randomBytes(1366)
+			);
+	}
+
+	const destination = (): Buffer =>
+		bitcoin.payments.p2wpkh({
+			pubkey: Buffer.from(ecc.pointFromScalar(crypto.randomBytes(32), true)!),
+			network: NETWORK
+		}).output!;
+
+	it('hold: soft at one confirmation, full at six: both list it, count it apart, refuse with their texts, and send the splice no more', async () => {
 		const s = await stage(`zcsc-hold-${Date.now()}`);
-		const conflictTxid = await conflict(s);
+		const conflictTxid = await conflict(s, 1);
+		// The soft hold: no new HTLC either way, nothing else refused.
+		for (const n of [s.alice, s.bob]) {
+			await waitFor(
+				() =>
+					n.node
+						.getChannelManager()
+						.getChannel(s.channelId)
+						?.fundingConflictSeen() != null,
+				'the soft hold'
+			);
+			expect(held(n, s.channelId), 'not the full hold yet').to.equal(false);
+			const info = n.node
+				.listChannels()
+				.find((c) => c.channelId.equals(s.channelId))!;
+			expect(info.htlcUsable).to.equal(false);
+			expect(info.spendableOutboundMsat).to.equal(0n);
+			expect(info.fundingConflict).to.equal(undefined);
+		}
+		const softAdd = addOf(s.alice, s);
+		expect(softAdd.ok).to.equal(false);
+		expect(softAdd.error).to.match(
+			new RegExp(
+				`^Cannot add HTLC: a competing spend of the channel's funding transaction ${s.spliceTxid} is confirmed at depth [1-5]$`
+			)
+		);
+		await mine(5);
 		for (const n of [s.alice, s.bob]) {
 			await waitFor(() => held(n, s.channelId), 'the full hold');
 			const info = n.node
@@ -547,6 +609,26 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 				n.errors.filter((e) => e.code === 'SPLICE_FUNDING_CONFLICT')
 			).to.have.length(1);
 		}
+		// The full hold's refusals, each with its text.
+		const C = core(s.alice, s);
+		const add = addOf(s.alice, s);
+		expect(add.error).to.equal(
+			`Cannot add HTLC: ${C}, so the channel signs no new commitments`
+		);
+		expect(
+			s.alice.node.forceCloseChannel(s.channelId, destination())
+		).to.deep.equal({
+			ok: false,
+			error: `Cannot force close: ${C}, so a commitment on it cannot be mined`
+		});
+		expect(
+			s.alice.node.closeChannel(s.channelId, destination()).error
+		).to.equal(
+			`Cannot close cooperatively: ${C}, so no close of it can be mined`
+		);
+		const splice = s.alice.node.spliceOut(s.channelId, 20_000n);
+		expect(splice.ok).to.equal(false);
+		expect(splice.error).to.equal(`Cannot splice: ${C}`);
 		const before = [sent(s.alice, s.spliceHex), sent(s.bob, s.spliceHex)];
 		await mine(3);
 		expect([
@@ -554,6 +636,11 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 			sent(s.bob, s.spliceHex)
 		]).to.deep.equal(before);
 		expect(held(s.alice, s.channelId)).to.equal(true);
+		for (const n of [s.alice, s.bob]) {
+			expect(
+				n.node.getChannelManager().getChannel(s.channelId)!.getState()
+			).to.equal(ChannelState.NORMAL);
+		}
 	});
 
 	it('cold: mined while alice is down; she reads the coin before her channel_reestablish and holds at the adoption number', async () => {
@@ -601,6 +688,18 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 		await stop(s.alice);
 		const alice = await start(tag, 'alice');
 		expect(held(alice, s.channelId), 'from the row').to.equal(true);
+		const warning = `${core(
+			alice,
+			s
+		)}; this node signs no new commitments on this channel`;
+		const warnings: string[] = [];
+		s.bob.node.on('peer:warning', (w) => {
+			if (
+				w.pubkey === alice.node.getNodeId() &&
+				w.channelId?.equals(s.channelId)
+			)
+				warnings.push(w.text);
+		});
 		await alice.node.connectPeer(s.bob.node.getNodeId(), '127.0.0.1', s.port);
 		await waitFor(
 			() =>
@@ -609,9 +708,14 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 			'reestablished'
 		);
 		expect(held(alice, s.channelId)).to.equal(true);
+		await waitFor(() => warnings.includes(warning), 'the warning');
 		await mine(2);
 		expect(held(alice, s.channelId)).to.equal(true);
 		expect(sent(alice, s.spliceHex)).to.equal(0);
+		expect(
+			warnings.filter((w) => w === warning),
+			'once on this connection'
+		).to.have.length(1);
 	});
 
 	it('reorg: the conflict back in the mempool keeps the hold; a block holding the splice lifts it, and both pay', async () => {

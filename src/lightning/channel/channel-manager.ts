@@ -284,6 +284,7 @@ import { buildTaprootAnchorOutput } from '../script/commitment-taproot';
 import { ecc } from '../../utils/ecc';
 import type { ISpliceWalletInput, ITaprootClosingCache } from './channel';
 import { Channel } from './channel';
+import { fundingConflictReason } from './channel-helpers';
 import type {
 	IAuxiliaryCommitmentData,
 	IAuxiliaryOpeningCsvState
@@ -5497,6 +5498,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 		const fforRefusal = channel.fforCommitmentRefusal?.();
 		if (fforRefusal) return { ok: false, actions: [], error: fforRefusal };
+		// The full hold (issue #2248): nothing is signed on a funding that can
+		// never confirm. Answered quietly, as the FFOR freeze is: every update
+		// asks, and the channel's own refusal is the backstop.
+		const heldReason = channel.isFundingConflictHeld()
+			? fundingConflictReason(channel.getFullState())
+			: null;
+		if (heldReason) {
+			return {
+				ok: false,
+				actions: [],
+				error: `Cannot sign a commitment: ${heldReason}`
+			};
+		}
 
 		// BOLT 2: only send commitment_signed when we have pending updates the
 		// remote has not yet committed. Re-committing an unchanged state would
@@ -5735,9 +5749,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			simpleClose: before.simpleClose
 		};
 		// Stamp the negotiation path from the init-feature intersection before
-		// the state machine runs (its script rules depend on it).
-		channel.setSimpleClose(this.peerNegotiatedSimpleClose(peerPubkey));
-		this.applyClosingFeerate(channel);
+		// the state machine runs (its script rules depend on it). Not on a
+		// channel held on an adopted splice that can never confirm (issue
+		// #2248): it refuses the close and nothing of it is written.
+		if (!channel.isFundingConflictHeld()) {
+			channel.setSimpleClose(this.peerNegotiatedSimpleClose(peerPubkey));
+			this.applyClosingFeerate(channel);
+		}
 
 		const actions = channel.initiateShutdown(
 			scriptPubkey,
@@ -10022,8 +10040,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (!channel) return;
 
 		// Stamp the negotiation path BEFORE processing (handleShutdown's script
-		// validation and re-send rules depend on it).
-		channel.setSimpleClose(this.peerNegotiatedSimpleClose(peerPubkey));
+		// validation and re-send rules depend on it). Not on a channel held on
+		// an adopted splice that can never confirm (issue #2248): it refuses
+		// the shutdown and nothing of the channel is written.
+		if (!channel.isFundingConflictHeld()) {
+			channel.setSimpleClose(this.peerNegotiatedSimpleClose(peerPubkey));
+		}
 
 		// Derive default P2WPKH shutdown script from local funding pubkey
 		const defaultScript = this.getDefaultShutdownScript();
@@ -10054,6 +10076,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * reached NEGOTIATING_CLOSING or resumes there after a reestablish.
 	 */
 	private startClosingNegotiation(peerPubkey: string, channel: Channel): void {
+		// A channel held on an adopted splice that can never confirm (issue
+		// #2248) signs no close: not proposed at all, on a shutdown exchange
+		// that crossed the hold or on a reconnect.
+		if (channel.isFundingConflictHeld()) return;
 		if (channel.isSimpleClose()) {
 			// option_simple_close: BOTH sides SHOULD send closing_complete.
 			this.startSimpleClose(peerPubkey, channel);
@@ -11469,6 +11495,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		channel.setFforCapabilities(this.peerNegotiatedFforConcurrent(peerPubkey));
 		const actions = channel.handleReestablish(msg);
 		this.processActions(peerPubkey, channel, actions);
+		// The full hold (issue #2248): our channel_reestablish went out as
+		// stored; the peer is told why nothing new will be signed, once per
+		// connection.
+		const conflictWarning = channel.takeFundingConflictWarning();
+		if (conflictWarning.length > 0) {
+			this.processActions(peerPubkey, channel, conflictWarning);
+		}
 
 		// BOLT 2: after reestablish, retransmit shutdown + closing_signed if closing
 		const state = channel.getState();
@@ -11559,6 +11592,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// channel the automatic close that would otherwise end it is refused
 		// (issue #469). The one-shot guard is unchanged: the repair is still
 		// armed at restore and fires once.
+		this._settleAfterReestablish(channel);
+	}
+
+	/**
+	 * The settle tail of a completed reestablish (see handleReestablishMsg),
+	 * for a channel that can settle: the restore repair, the
+	 * channel:reestablished passes, the deferred settles and a durably owed
+	 * commitment_signed.
+	 */
+	private _settleAfterReestablish(channel: Channel): void {
 		if (channel.canSettleHtlcs()) {
 			this.emitRestoreRepairOnce(
 				channel.getChannelId() ?? channel.getTemporaryChannelId()
@@ -11594,6 +11637,28 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			) {
 				this.autoSignAndSendCommitment(reestablishedId);
 			}
+		}
+	}
+
+	/**
+	 * A channel held on an adopted splice that can never confirm (issue
+	 * #2248) answers canSettleHtlcs false, so a reestablish under the hold
+	 * skipped its settle tail, and the hold kept a close negotiation from
+	 * starting. When the hold lifts on a connection whose reestablish has
+	 * completed, nothing else runs them before the next reconnect: run them
+	 * now. A channel still awaiting reestablish is left to that reestablish.
+	 */
+	resumeAfterFundingConflictLift(channelId: Buffer): void {
+		const idHex = channelId.toString('hex');
+		const channel = this.channels.get(idHex);
+		if (!channel || channel.isFundingConflictHeld()) return;
+		this._settleAfterReestablish(channel);
+		const peerPubkey = this.channelPeers.get(idHex);
+		if (!peerPubkey) return;
+		if (channel.getState() === ChannelState.NEGOTIATING_CLOSING) {
+			this.startClosingNegotiation(peerPubkey, channel);
+		} else if (channel.getState() === ChannelState.SHUTTING_DOWN) {
+			this.maybeStartClosingNegotiation(peerPubkey, channel);
 		}
 	}
 
