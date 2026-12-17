@@ -645,15 +645,28 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 			);
 		}
 		await mine(1);
-		const pay = async (from: INode, to: INode): Promise<void> => {
+		const spendable = (n: INode): bigint =>
+			n.node.listChannels().find((c) => c.channelId.equals(s.channelId))
+				?.spendableOutboundMsat ?? 0n;
+		const pay = async (
+			from: INode,
+			to: INode,
+			amountMsat: bigint
+		): Promise<void> => {
+			await waitFor(
+				() => spendable(from) >= amountMsat,
+				'a sendable balance on the lifted channel'
+			);
 			const invoice = to.node.createInvoice({
-				amountMsat: 5_000_000n,
+				amountMsat,
 				description: 'after the lift'
 			});
 			const paid = from.node.sendPayment(invoice.bolt11);
 			await from.node.waitForPayment(paid.paymentHash, 30_000);
 		};
-		await pay(s.alice, s.bob);
-		await pay(s.bob, s.alice);
+		// Bob opened with nothing on his side: the first payment puts him
+		// above his channel reserve, so he can pay back over the same channel.
+		await pay(s.alice, s.bob, 100_000_000n);
+		await pay(s.bob, s.alice, 5_000_000n);
 	});
 });
