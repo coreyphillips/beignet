@@ -22,11 +22,15 @@ import {
 import { noopLogger } from '../../src/logger';
 import { assertDistCliFresh, DIST_CLI } from './helpers/dist-cli';
 import {
+	IOfflineEarlierSignatureNode,
 	IOfflineForceCloseNode,
 	IOfflineForceCloseOptions,
 	offlineForceCloseOptions,
-	runOfflineForceClose
+	runOfflineExportEarlierSignature,
+	runOfflineForceClose,
+	runOfflineImportEarlierSignature
 } from '../../src/cli/offline-force-close';
+import { BeignetError, BeignetErrorCode } from '../../src/cli/errors';
 import type { BeignetConfig, ChannelInfo } from '../../src/cli/types';
 
 const MNEMONIC =
@@ -290,6 +294,244 @@ describe('runOfflineForceClose', () => {
 		expect(result.error?.message).to.include('min relay fee not met');
 		expect(result.error?.message).to.include(`rebroadcast-close ${CHANNEL}`);
 		expect(node.rebroadcasts).to.equal(6);
+	});
+});
+
+/**
+ * A node for the offline export and import (issue #2248, d) on the fake
+ * clock: Electrum lands at `connectAt`, the import answers `imported` or
+ * throws `refuse`, and a rebroadcast reports `broadcastOk` from
+ * `broadcastAt` on.
+ */
+function fakeImportNode(
+	clock: { t: number },
+	setup: {
+		connectAt?: number;
+		redriven?: boolean;
+		refuse?: BeignetError;
+		broadcastAt?: number;
+	} = {}
+): IOfflineEarlierSignatureNode & {
+	imports: Array<{ at: number; file: unknown; operator: unknown }>;
+	rebroadcasts: number;
+} {
+	const fake = {
+		imports: [] as Array<{ at: number; file: unknown; operator: unknown }>,
+		rebroadcasts: 0,
+		getHealth: (): { electrumConnected: boolean } => ({
+			electrumConnected: clock.t >= (setup.connectAt ?? 0)
+		}),
+		exportEarlierSignature: (): never => {
+			throw new Error('not asked');
+		},
+		importEarlierSignature: async (
+			_id: string,
+			file: unknown,
+			operator: unknown
+		): Promise<{
+			imported: true;
+			exit: 'earlier-funding-close';
+			localCommitmentNumber: string;
+			redriven: boolean;
+		}> => {
+			fake.imports.push({ at: clock.t, file, operator });
+			if (setup.refuse) throw setup.refuse;
+			return {
+				imported: true,
+				exit: 'earlier-funding-close',
+				localCommitmentNumber: '4',
+				redriven: setup.redriven === true
+			};
+		},
+		rebroadcastClose: async (): Promise<{
+			ok: boolean;
+			txid?: string;
+			broadcastOk?: boolean;
+		}> => {
+			fake.rebroadcasts++;
+			return {
+				ok: true,
+				txid: TXID,
+				broadcastOk:
+					setup.broadcastAt !== undefined && clock.t >= setup.broadcastAt
+			};
+		}
+	};
+	return fake;
+}
+
+describe('runOfflineImportEarlierSignature and runOfflineExportEarlierSignature (issue #2248, d)', () => {
+	let clock: { t: number };
+	let timing: Omit<IOfflineForceCloseOptions, 'acceptStaleStateRisk'>;
+	const FILE = { version: 1, channelId: CHANNEL };
+	const OPERATOR = { earlierFundingSatoshis: 1_000_000 };
+	const IMPORTED = {
+		imported: true,
+		exit: 'earlier-funding-close',
+		localCommitmentNumber: '4'
+	};
+
+	beforeEach(() => {
+		clock = { t: 0 };
+		timing = {
+			connectTimeoutMs: 60_000,
+			broadcastTimeoutMs: 60_000,
+			pollMs: 500,
+			rebroadcastMs: 10_000,
+			now: (): number => clock.t,
+			sleep: async (ms): Promise<void> => {
+				clock.t += ms;
+			}
+		};
+	});
+
+	it('waits for Electrum, then imports the file with the operator values', async () => {
+		const node = fakeImportNode(clock, { connectAt: 3_000 });
+		const result = await runOfflineImportEarlierSignature(
+			node,
+			CHANNEL,
+			FILE,
+			OPERATOR,
+			timing
+		);
+		expect(result).to.deep.equal({
+			ok: true,
+			result: { ...IMPORTED, redriven: false }
+		});
+		expect(node.imports).to.deep.equal([
+			{ at: 3_000, file: FILE, operator: OPERATOR }
+		]);
+		expect(node.rebroadcasts).to.equal(0);
+	});
+
+	it('imports nothing when Electrum never answers, nor when the chain watcher did not start', async () => {
+		const never = fakeImportNode(clock, { connectAt: Infinity });
+		const result = await runOfflineImportEarlierSignature(
+			never,
+			CHANNEL,
+			FILE,
+			undefined,
+			timing
+		);
+		expect(result.error?.code).to.equal('ELECTRUM_UNAVAILABLE');
+		expect(result.error?.message).to.match(/nothing was imported/);
+		expect(never.imports).to.deep.equal([]);
+
+		const unread = fakeImportNode(clock, {
+			refuse: new BeignetError(
+				BeignetErrorCode.CHAIN_NOT_SYNCED,
+				'the chain watcher did not start in this run'
+			)
+		});
+		const refused = await runOfflineImportEarlierSignature(
+			unread,
+			CHANNEL,
+			FILE,
+			undefined,
+			timing
+		);
+		expect(refused.error?.code).to.equal('ELECTRUM_UNAVAILABLE');
+		expect(refused.error?.message).to.include(
+			'the chain watcher did not start in this run'
+		);
+		expect(refused.error?.message).to.match(/nothing was imported/);
+	});
+
+	it("reports the engine's refusal under its own code", async () => {
+		const text =
+			'Cannot import the earlier funding signature: its signature is already kept';
+		const node = fakeImportNode(clock, {
+			refuse: new BeignetError(
+				BeignetErrorCode.EARLIER_SIGNATURE_IMPORT_REFUSED,
+				text
+			)
+		});
+		expect(
+			await runOfflineImportEarlierSignature(
+				node,
+				CHANNEL,
+				FILE,
+				undefined,
+				timing
+			)
+		).to.deep.equal({
+			ok: false,
+			error: { code: 'EARLIER_SIGNATURE_IMPORT_REFUSED', message: text }
+		});
+	});
+
+	it('on a row force closed on the dead splice, waits for the re-driven close to reach the network', async () => {
+		const node = fakeImportNode(clock, { redriven: true, broadcastAt: 20_000 });
+		expect(
+			await runOfflineImportEarlierSignature(
+				node,
+				CHANNEL,
+				FILE,
+				undefined,
+				timing
+			)
+		).to.deep.equal({
+			ok: true,
+			result: {
+				...IMPORTED,
+				redriven: true,
+				broadcast: true,
+				commitmentTxid: TXID
+			}
+		});
+		expect(node.rebroadcasts).to.equal(3);
+		expect(clock.t).to.equal(20_000);
+	});
+
+	it('names the offline force close when the re-driven close is not seen to go out', async () => {
+		const node = fakeImportNode(clock, { redriven: true });
+		expect(
+			await runOfflineImportEarlierSignature(
+				node,
+				CHANNEL,
+				FILE,
+				undefined,
+				timing
+			)
+		).to.deep.equal({
+			ok: true,
+			result: {
+				...IMPORTED,
+				redriven: true,
+				broadcast: false,
+				commitmentTxid: TXID,
+				nextStep: `beignet channel forceclose ${CHANNEL} --offline`
+			}
+		});
+		expect(node.rebroadcasts).to.equal(7);
+	});
+
+	it('the export answers the file, or the refusal under its code', () => {
+		const file = { version: 1 } as unknown;
+		expect(
+			runOfflineExportEarlierSignature(
+				{ exportEarlierSignature: () => file as never },
+				CHANNEL
+			)
+		).to.deep.equal({ ok: true, result: file });
+		const text =
+			'Cannot export the earlier funding signature: taproot channels are not covered';
+		expect(
+			runOfflineExportEarlierSignature(
+				{
+					exportEarlierSignature: (): never => {
+						throw new BeignetError(
+							BeignetErrorCode.EARLIER_SIGNATURE_EXPORT_REFUSED,
+							text
+						);
+					}
+				},
+				CHANNEL
+			)
+		).to.deep.equal({
+			ok: false,
+			error: { code: 'EARLIER_SIGNATURE_EXPORT_REFUSED', message: text }
+		});
 	});
 });
 
