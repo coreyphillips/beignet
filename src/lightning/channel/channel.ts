@@ -120,6 +120,7 @@ import type {
 	IChannelState,
 	IRemoteForwardingPolicy,
 	ISpliceInFlight,
+	ISplicePreviousFunding,
 	IV2InFlight,
 	RecoveryCloseReason,
 	ChannelCloseReason
@@ -191,6 +192,21 @@ import {
 	sendMsg
 } from './channel-helpers';
 import type { IPendingSpliceView } from './htlc-policy';
+import type {
+	IEarlierSignatureExport,
+	IEarlierSignatureOperatorValues
+} from './earlier-signature';
+import {
+	EARLIER_SIGNATURE_EXPORT_REFUSED,
+	EARLIER_SIGNATURE_IMPORT_REFUSED,
+	committedChannelFeeRate,
+	earlierFundingInput,
+	earlierFundingLeg,
+	laterEntryRecorded,
+	ourCachedSignatureCovers,
+	ourSpliceSignatureCovers,
+	readEarlierSignatureImport
+} from './earlier-signature';
 import {
 	computeChannelReserve,
 	countActiveHtlcs,
@@ -9774,6 +9790,7 @@ export class Channel {
 	 * to witness.
 	 */
 	private _earlierFundingCloseGate(
+		state: Readonly<IChannelState>,
 		signer: ISigner,
 		chain: IForceCloseChainFacts | undefined
 	):
@@ -9785,7 +9802,14 @@ export class Channel {
 				notCovered: string;
 		  }
 		| { error: string; why?: string } {
-		const state = this._state;
+		// `state` is the live row, or a candidate an import builds (issue
+		// #2248, d) that differs from it only in entry 0's `previous`. A few
+		// reads still go through `this`: _forceCloseStateAdmitted (with
+		// closedWithUnbroadcastableCoopClose, _closedOnDeadSplice and
+		// heldSpliceTxids), _standingEarlierFundingClose and
+		// _earlierFundingCloseReleased. None of them reads `previous` on the
+		// held branch, so they answer the same for such a candidate as for
+		// the live row.
 		// The held entry, else the one a close of ours stands on since its
 		// hold lifted (_standingEarlierFundingClose).
 		const held = heldSpliceEntry(state);
@@ -9879,7 +9903,7 @@ export class Channel {
 		signer: ISigner,
 		chain: IForceCloseChainFacts | undefined
 	): ForceClosePlan {
-		const gate = this._earlierFundingCloseGate(signer, chain);
+		const gate = this._earlierFundingCloseGate(this._state, signer, chain);
 		if ('error' in gate) return { ok: false, error: gate.error };
 		const witnessed = this._witnessForceCloseCommitment(
 			gate.candidate,
@@ -9923,10 +9947,289 @@ export class Channel {
 		if (!heldSpliceEntry(this._state)) return null;
 		const stale = this._mustNotBroadcastRefusal();
 		if (stale) return { exit: 'none', blockedBy: stale };
-		const gate = this._earlierFundingCloseGate(signer, chain);
+		const gate = this._earlierFundingCloseGate(this._state, signer, chain);
 		return 'error' in gate
 			? { exit: 'none', blockedBy: gate.why ?? gate.error }
 			: { exit: 'earlier-funding-close' };
+	}
+
+	/**
+	 * This side's cached signature over the peer's commitment, for a peer
+	 * held on a splice it adopted before it kept its own copy (issue #2248,
+	 * d): `lastSentCommitmentSigned` and `lastSentHtlcSignatures`, with our
+	 * commitment number for the peer and our funding key, as the file the
+	 * peer's import reads. Read only: it changes and writes nothing. The
+	 * signatures were already sent to that peer once, and half of a 2-of-2 is
+	 * of no use to anyone else.
+	 *
+	 * The cache is replaced by every commitment_signed this side sends, so an
+	 * export is taken before this side signs again on the channel.
+	 */
+	exportEarlierSignature():
+		| { ok: true; file: IEarlierSignatureExport }
+		| { ok: false; error: string } {
+		const state = this._state;
+		const refuse = (reason: string): { ok: false; error: string } => ({
+			ok: false,
+			error: `${EARLIER_SIGNATURE_EXPORT_REFUSED}${reason}`
+		});
+		if (isTaprootChannel(state.channelType)) {
+			return refuse('taproot channels are not covered');
+		}
+		if (!state.lastSentCommitmentSigned) {
+			return refuse('no commitment signature was sent on this channel');
+		}
+		const id = state.channelId ?? state.temporaryChannelId;
+		return {
+			ok: true,
+			file: {
+				version: 1,
+				channelId: Buffer.from(id).toString('hex'),
+				commitmentSignature: Buffer.from(
+					state.lastSentCommitmentSigned
+				).toString('hex'),
+				htlcSignatures: state.lastSentHtlcSignatures.map((s) =>
+					Buffer.from(s).toString('hex')
+				),
+				remoteCommitmentNumber: state.remoteCommitmentNumber.toString(),
+				lastSentWasRevoke: state.lastSentWasRevoke === true,
+				fundingPubkey: Buffer.from(
+					state.localBasepoints.fundingPubkey
+				).toString('hex')
+			}
+		};
+	}
+
+	/**
+	 * Import the peer's export onto a row held on its first unconfirmed
+	 * splice whose entry was adopted before the earlier funding's record was
+	 * kept (issue #2248, d): the record part a would have written, so the
+	 * exit on the earlier funding opens. Checks, in order, each refusing with
+	 * its reason and writing nothing:
+	 *
+	 * 1. the file (exactly the export's seven keys, for this channel) and
+	 *    the operator's values;
+	 * 2. the channel: not taproot, held on entry 0, in a state that admits a
+	 *    force close, and not under the never-broadcast refusal;
+	 * 3. the entry: its signature not kept already, every later entry with
+	 *    its own record;
+	 * 4. the leg and the key: the peer's earlier key is the other key of the
+	 *    kept splice's input spending the leg's outpoint, whose script is the
+	 *    leg's; the export's key must be that one;
+	 * 5. the value: the chain's (read by the caller, `chainFundingSatoshis`)
+	 *    then the operator's, the first our own signature on that input
+	 *    verifies at;
+	 * 6. the split of (value - F1) * 1000 msat: the operator's alone, or
+	 *    "all ours" then "all theirs", each only when our own cached
+	 *    signature covers the peer's earlier commitment rebuilt from it;
+	 * 7. the exit's gate on a candidate row carrying the record, at the
+	 *    live rate and then the committed one.
+	 *
+	 * Nothing the record holds comes from the file but the peer's two
+	 * signatures: the peer can sign any commitment of ours at our number
+	 * over that funding, so every input of the bytes is pinned by a
+	 * signature or a record of our own, or by the operator. The checks, the
+	 * write, `commit` (the caller's durable write of the row) and the restore
+	 * of a write that did not commit run without a pause between them.
+	 */
+	importEarlierSignature(
+		file: unknown,
+		operator: IEarlierSignatureOperatorValues | undefined,
+		signer: ISigner,
+		reads: {
+			chain?: IForceCloseChainFacts;
+			chainFundingSatoshis?: bigint | null;
+			commit?: () => boolean;
+		} = {}
+	):
+		| {
+				ok: true;
+				localCommitmentNumber: bigint;
+				valueSource: 'chain' | 'operator';
+				splitSource: 'pinned' | 'operator';
+				feeratePerKw: number;
+		  }
+		| { ok: false; error: string } {
+		const refuse = (reason: string): { ok: false; error: string } => ({
+			ok: false,
+			error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}${reason}`
+		});
+		const state = this._state;
+		const id = state.channelId ?? state.temporaryChannelId;
+		// 1. The file and the operator's values (the manager asks this
+		// before it looks the channel up too).
+		const read = readEarlierSignatureImport(
+			file,
+			Buffer.from(id).toString('hex'),
+			operator
+		);
+		if (!read.ok) return refuse(read.reason);
+
+		// 2. The channel.
+		if (isTaprootChannel(state.channelType)) {
+			return refuse('taproot channels are not covered');
+		}
+		const held = heldSpliceEntry(state);
+		if (!held || held.index !== 0) {
+			return refuse('the channel is not held on its first unconfirmed splice');
+		}
+		if (!this._forceCloseStateAdmitted()) {
+			return refuse("the channel's state admits no force close");
+		}
+		const stale = this._mustNotBroadcastRefusal();
+		if (stale) return refuse(stale);
+
+		// 3. The entry.
+		const entries = state.unconfirmedSpliceTxs!;
+		if (held.previous?.remoteCommitmentSignature) {
+			return refuse('its signature is already kept');
+		}
+		if (entries.slice(1).some((e) => !laterEntryRecorded(e.previous))) {
+			return refuse('a later splice has no earlier funding record');
+		}
+
+		// 4. The leg, and the key from our own kept splice.
+		const leg = earlierFundingLeg(state);
+		if (!leg) return refuse('no spend watch names the earlier funding');
+		const localFundingPubkey = state.localBasepoints.fundingPubkey;
+		const input = earlierFundingInput(held.txHex, leg, localFundingPubkey);
+		if (!input) {
+			return refuse(
+				'the splice does not spend the earlier funding as recorded'
+			);
+		}
+		if (!input.remoteFundingPubkey.equals(read.fundingPubkey)) {
+			return refuse("the export's funding key is not the earlier funding's");
+		}
+
+		// 5. The value, pinned by our own signature on the splice.
+		const values: Array<{ satoshis: bigint; source: 'chain' | 'operator' }> =
+			[];
+		if (
+			reads.chainFundingSatoshis !== undefined &&
+			reads.chainFundingSatoshis !== null
+		) {
+			values.push({ satoshis: reads.chainFundingSatoshis, source: 'chain' });
+		}
+		if (read.earlierFundingSatoshis !== undefined) {
+			values.push({
+				satoshis: read.earlierFundingSatoshis,
+				source: 'operator'
+			});
+		}
+		if (values.length === 0) {
+			return refuse(
+				'the earlier funding value is unknown; give earlierFundingSatoshis'
+			);
+		}
+		const value = values.find((v) =>
+			ourSpliceSignatureCovers(input, localFundingPubkey, v.satoshis)
+		);
+		if (!value) {
+			const tried = [...new Set(values.map((v) => v.satoshis.toString()))];
+			return refuse(
+				`the earlier funding value does not match our own signature on the splice (tried ${tried.join(
+					', '
+				)})`
+			);
+		}
+
+		// 6. The split, pinned by our own cached signature or the operator's.
+		const L = state.localCommitmentNumber;
+		const spliced =
+			entries.length > 1
+				? entries[1].previous!.fundingSatoshis
+				: state.fundingSatoshis;
+		const sum = (value.satoshis - spliced) * 1000n;
+		const record = (localOffsetMsat: bigint): ISplicePreviousFunding => ({
+			fundingTxid: Buffer.from(leg.txid, 'hex').reverse(),
+			fundingOutputIndex: leg.outputIndex,
+			fundingSatoshis: value.satoshis,
+			remoteFundingPubkey: Buffer.from(input.remoteFundingPubkey),
+			localOffsetMsat,
+			remoteOffsetMsat: sum - localOffsetMsat,
+			remoteCommitmentSignature: Buffer.from(read.commitmentSignature),
+			remoteHtlcSignatures: read.htlcSignatures.map((s) => Buffer.from(s)),
+			localCommitmentNumber: L
+		});
+		// A copy down to the entries: the live row is never the candidate.
+		const candidate = (previous: ISplicePreviousFunding): IChannelState => ({
+			...state,
+			unconfirmedSpliceTxs: entries.map((e, i) =>
+				i === 0 ? { ...e, previous } : e
+			)
+		});
+		const splitSource: 'pinned' | 'operator' =
+			read.localOffsetMsat !== undefined ? 'operator' : 'pinned';
+		const splits =
+			read.localOffsetMsat !== undefined
+				? [record(read.localOffsetMsat)]
+				: [...new Set([sum, 0n])]
+						.map(record)
+						.filter((r) => ourCachedSignatureCovers(candidate(r)));
+		if (splits.length === 0) {
+			return refuse(
+				'the split of the earlier funding is not pinned; give localOffsetMsat from your own records of the splice'
+			);
+		}
+
+		// 7. The gate on the candidate, at the live rate, then the committed.
+		const rates = [
+			...new Set([
+				getLocalCommitmentFeeRate(state, true),
+				committedChannelFeeRate(state)
+			])
+		];
+		const lease = state.lastSignedCommitLeaseBlockheight;
+		let chosen: ISplicePreviousFunding | null = null;
+		let feeratePerKw = rates[0];
+		for (const split of splits) {
+			for (const rate of rates) {
+				const previous: ISplicePreviousFunding = {
+					...split,
+					lastSignedCommitFeeratePerKw: rate,
+					...(lease !== undefined
+						? { lastSignedCommitLeaseBlockheight: lease }
+						: {})
+				};
+				const gate = this._earlierFundingCloseGate(
+					candidate(previous),
+					signer,
+					reads.chain
+				);
+				if ('error' in gate) {
+					if (gate.why === EARLIER_FUNDING_CLOSE_BLOCKED.notCovered) continue;
+					return refuse(gate.why ?? gate.error);
+				}
+				chosen = previous;
+				feeratePerKw = rate;
+				break;
+			}
+			if (chosen) break;
+		}
+		if (!chosen) {
+			return refuse(
+				`no candidate earlier funding commitment at commitment number ${L} is covered by the signature (the export's signature is at commitment number ${read.remoteCommitmentNumber})`
+			);
+		}
+
+		// The write: the typed record, then the caller's durable write of
+		// the row, restored in memory when that does not commit.
+		const before = this._state.unconfirmedSpliceTxs;
+		this._state.unconfirmedSpliceTxs = entries.map((e, i) =>
+			i === 0 ? { ...e, previous: chosen! } : e
+		);
+		if (reads.commit && !reads.commit()) {
+			this._state.unconfirmedSpliceTxs = before;
+			return refuse('the write did not commit; nothing was imported');
+		}
+		return {
+			ok: true,
+			localCommitmentNumber: L,
+			valueSource: value.source,
+			splitSource,
+			feeratePerKw
+		};
 	}
 
 	/**

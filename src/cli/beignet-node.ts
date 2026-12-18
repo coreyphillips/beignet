@@ -137,6 +137,10 @@ import {
 } from '../lightning/channel/asset-conversion-transport';
 import { FINAL_CONVERSION_TEXTS } from '../lightning/storage/final-conversion-exits';
 import type {
+	IEarlierSignatureExport,
+	IEarlierSignatureOperatorValues
+} from '../lightning/channel/earlier-signature';
+import type {
 	IConversionBumpResult,
 	IConversionCancelResult,
 	IConversionStartResult,
@@ -11052,6 +11056,73 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		broadcastOk?: boolean;
 	}> {
 		return this.node.rebroadcastClose(requireChannelIdHex(channelId));
+	}
+
+	/**
+	 * This node's cached signature over the peer's commitment, as the file a
+	 * held peer imports (issue #2248, d): the export of
+	 * `channel export-earlier-signature`. Read only. The cache is replaced by
+	 * every commitment_signed this node sends on the channel, so take it
+	 * before this node signs again there, best with the daemon stopped
+	 * (`--offline`). An unknown channel is CHANNEL_NOT_FOUND; the engine's
+	 * refusals throw EARLIER_SIGNATURE_EXPORT_REFUSED with its text.
+	 */
+	exportEarlierSignature(channelId: ChannelIdHex): IEarlierSignatureExport {
+		const result = this.node.exportEarlierSignature(
+			requireChannelIdHex(channelId)
+		);
+		if (result.ok) return result.file;
+		throw new BeignetError(
+			result.code === 'CHANNEL_NOT_FOUND'
+				? BeignetErrorCode.CHANNEL_NOT_FOUND
+				: BeignetErrorCode.EARLIER_SIGNATURE_EXPORT_REFUSED,
+			result.error
+		);
+	}
+
+	/**
+	 * Import the peer's export onto a channel held on a splice adopted
+	 * before the earlier funding's record was kept (issue #2248, d), so its
+	 * exit on the earlier funding opens: `channel import-earlier-signature`.
+	 * `operator` carries the operator's own values (the earlier funding's
+	 * satoshis, our offset in msat as a signed decimal string), never read
+	 * from the file. An unknown channel is CHANNEL_NOT_FOUND; a node whose
+	 * chain watcher did not start in this run is CHAIN_NOT_SYNCED; every
+	 * other refusal is EARLIER_SIGNATURE_IMPORT_REFUSED with the engine's
+	 * text. `redriven` is true when a close of this channel already on the
+	 * dead splice is being moved onto the earlier funding.
+	 */
+	async importEarlierSignature(
+		channelId: ChannelIdHex,
+		file: unknown,
+		operator?: IEarlierSignatureOperatorValues
+	): Promise<{
+		imported: true;
+		exit: 'earlier-funding-close';
+		localCommitmentNumber: string;
+		redriven: boolean;
+	}> {
+		const result = await this.node.importEarlierSignature(
+			requireChannelIdHex(channelId),
+			file,
+			operator
+		);
+		if (result.ok) {
+			return {
+				imported: true,
+				exit: result.exit,
+				localCommitmentNumber: result.localCommitmentNumber.toString(),
+				redriven: result.redriven
+			};
+		}
+		throw new BeignetError(
+			result.code === 'CHANNEL_NOT_FOUND'
+				? BeignetErrorCode.CHANNEL_NOT_FOUND
+				: result.code === 'FUNDINGS_UNREAD'
+				? BeignetErrorCode.CHAIN_NOT_SYNCED
+				: BeignetErrorCode.EARLIER_SIGNATURE_IMPORT_REFUSED,
+			result.error
+		);
 	}
 
 	/**

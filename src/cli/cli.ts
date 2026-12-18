@@ -33,7 +33,9 @@ import { BeignetError } from './errors';
 import {
 	OFFLINE_FORCE_CLOSE_DEFAULTS,
 	offlineForceCloseOptions,
-	runOfflineForceClose
+	runOfflineExportEarlierSignature,
+	runOfflineForceClose,
+	runOfflineImportEarlierSignature
 } from './offline-force-close';
 import { createConsoleLogger, noopLogger } from '../logger';
 import { Console } from 'console';
@@ -48,6 +50,7 @@ import {
 import { installProcessFaultHandlers } from './process-faults';
 import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import type { ApiResponse, BeignetConfig } from './types';
+import type { IEarlierSignatureOperatorValues } from '../lightning/channel/earlier-signature';
 
 const args = process.argv.slice(2);
 const pretty = args.includes('--pretty');
@@ -1144,6 +1147,10 @@ async function handleChannel(): Promise<void> {
 					channelId: filteredArgs[2]
 				})
 			);
+		case 'export-earlier-signature':
+			return handleExportEarlierSignature();
+		case 'import-earlier-signature':
+			return handleImportEarlierSignature();
 		case 'conversion-start':
 			// #2151 E1: it answers once the terms are sent.
 			return outputResult(
@@ -1500,7 +1507,7 @@ async function handleChannel(): Promise<void> {
 				error: {
 					code: 'UNKNOWN_COMMAND',
 					message:
-						'Usage: beignet channel [open|open-zeroconf|open-v2|open-and-wait|connect-and-open|close|forceclose|rebroadcast-close|funding-quote|splice-quote|asset-splice|splice-in|splice-out|send-quote|send|send-status|send-list|send-abort|ensure-minimum|update-policy|update-commitment-feerate|policy|diagnostics|health|suggestions|wait-ready|ready|list|get]'
+						'Usage: beignet channel [open|open-zeroconf|open-v2|open-and-wait|connect-and-open|close|forceclose|rebroadcast-close|export-earlier-signature|import-earlier-signature|funding-quote|splice-quote|asset-splice|splice-in|splice-out|send-quote|send|send-status|send-list|send-abort|ensure-minimum|update-policy|update-commitment-feerate|policy|diagnostics|health|suggestions|wait-ready|ready|list|get]'
 				}
 			});
 			process.exitCode = 1;
@@ -1598,6 +1605,195 @@ async function handleOfflineForceClose(): Promise<void> {
 	}
 	// A wallet socket left half open must not keep a one-shot command alive.
 	setTimeout(() => process.exit(), 5_000).unref();
+}
+
+/**
+ * Run `run` on a node booted offline as `channel forceclose --offline` boots
+ * it (offlineForceCloseOptions: no peers, no reconnect, no gossip, the
+ * daemon's instance lock), then shut it down. Prints its own failures and
+ * answers undefined for them.
+ */
+async function withOfflineNode<T>(
+	run: (
+		node: BeignetNode,
+		lastBroadcastError: () => string | undefined
+	) => Promise<ApiResponse<T>>
+): Promise<ApiResponse<T> | undefined> {
+	restrictUmask();
+	const networkFlag = parseFlag('--network');
+	const config = resolveConfig(
+		networkFlag ? { network: networkFlag as BeignetConfig['network'] } : {}
+	);
+	if (!config.mnemonic) {
+		output({
+			ok: false,
+			error: {
+				code: 'NO_MNEMONIC',
+				message:
+					'No mnemonic found. Run "beignet init" first or set BEIGNET_MNEMONIC.'
+			}
+		});
+		process.exitCode = 1;
+		return undefined;
+	}
+	// One JSON line on stdout, as the offline force close keeps it.
+	const stderrConsole = new Console({
+		stdout: process.stderr,
+		stderr: process.stderr
+	});
+	console.log = stderrConsole.log.bind(stderrConsole);
+	console.info = stderrConsole.info.bind(stderrConsole);
+	console.debug = stderrConsole.debug.bind(stderrConsole);
+	const logger =
+		config.logLevel && config.logLevel !== 'silent'
+			? createConsoleLogger(config.logLevel, stderrConsole)
+			: noopLogger;
+	let node: BeignetNode | undefined;
+	try {
+		node = await BeignetNode.create(offlineForceCloseOptions(config, logger));
+		let lastBroadcastError: string | undefined;
+		node.on('node:error', (e) => {
+			if (e.code === 'BROADCAST_FAILED') lastBroadcastError = e.message;
+		});
+		return await run(node, () => lastBroadcastError);
+	} catch (err: unknown) {
+		const code = err instanceof BeignetError ? err.code : 'INTERNAL_ERROR';
+		const message = err instanceof Error ? err.message : String(err);
+		output({
+			ok: false,
+			error: {
+				code,
+				message:
+					code === 'INSTANCE_ALREADY_RUNNING'
+						? `A running daemon holds this wallet: drop --offline to run it through the daemon. ${message}`
+						: message
+			}
+		});
+		process.exitCode = 1;
+		return undefined;
+	} finally {
+		if (node) {
+			await node.gracefulShutdown(10_000).catch(() => node?.destroy());
+		}
+		// A wallet socket left half open must not keep a one-shot command alive.
+		setTimeout(() => process.exit(), 5_000).unref();
+	}
+}
+
+/**
+ * `channel export-earlier-signature <id> [--offline] [--out <file>]` (issue
+ * #2248, d): this node's cached signature over the peer's commitment, for a
+ * held peer's import. `--out` writes the export alone, the file the import
+ * reads; otherwise it is printed as the result.
+ */
+async function handleExportEarlierSignature(): Promise<void> {
+	const channelId = positionalArgs(
+		new Set(['--out', '--network']),
+		new Set(['--offline'])
+	)[2];
+	if (!channelId) {
+		output({
+			ok: false,
+			error: {
+				code: 'INVALID_PARAMS',
+				message:
+					'Usage: beignet channel export-earlier-signature <id> [--offline [--network N]] [--out <file>]'
+			}
+		});
+		process.exitCode = 1;
+		return;
+	}
+	const result = hasFlag('--offline')
+		? await withOfflineNode(async (node) =>
+				runOfflineExportEarlierSignature(node, channelId)
+		  )
+		: await httpRequest('POST', '/channel/export-earlier-signature', {
+				channelId
+		  });
+	if (!result) return;
+	const out = parseFlag('--out');
+	if (out && result.ok) {
+		try {
+			writeFileAtomic(out, `${JSON.stringify(result.result, null, 2)}\n`);
+		} catch (err: unknown) {
+			output({
+				ok: false,
+				error: {
+					code: 'INVALID_PARAMS',
+					message: `Cannot write the export file: ${(err as Error).message}`
+				}
+			});
+			process.exitCode = 1;
+			return;
+		}
+		return outputResult({ ok: true, result: { written: out } });
+	}
+	return outputResult(result);
+}
+
+/**
+ * `channel import-earlier-signature <id> <file> [--earlier-funding-sats <n>]
+ * [--local-offset-msat <n>] [--offline]` (issue #2248, d): read the peer's
+ * export from `<file>` and import it. The operator's values ride beside the
+ * file as flags, never in it.
+ */
+async function handleImportEarlierSignature(): Promise<void> {
+	const positional = positionalArgs(
+		new Set(['--earlier-funding-sats', '--local-offset-msat', '--network']),
+		new Set(['--offline'])
+	);
+	const [channelId, filePath] = [positional[2], positional[3]];
+	if (!channelId || !filePath) {
+		output({
+			ok: false,
+			error: {
+				code: 'INVALID_PARAMS',
+				message:
+					'Usage: beignet channel import-earlier-signature <id> <file> [--earlier-funding-sats <n>] [--local-offset-msat <n>] [--offline [--network N]]'
+			}
+		});
+		process.exitCode = 1;
+		return;
+	}
+	let file: unknown;
+	try {
+		file = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+	} catch (err: unknown) {
+		output({
+			ok: false,
+			error: {
+				code: 'INVALID_PARAMS',
+				message: `Cannot read the export file: ${(err as Error).message}`
+			}
+		});
+		process.exitCode = 1;
+		return;
+	}
+	// A whole decimal goes as a number; anything else as given, for the
+	// engine to refuse by name.
+	const sats = parseFlag('--earlier-funding-sats');
+	const offset = parseFlag('--local-offset-msat');
+	const values: Record<string, unknown> = {};
+	if (sats !== undefined)
+		values.earlierFundingSatoshis = /^\d+$/.test(sats) ? Number(sats) : sats;
+	if (offset !== undefined) values.localOffsetMsat = offset;
+	const operator = values as IEarlierSignatureOperatorValues;
+	if (!hasFlag('--offline')) {
+		return outputResult(
+			await httpRequest('POST', '/channel/import-earlier-signature', {
+				channelId,
+				file,
+				...operator
+			})
+		);
+	}
+	const result = await withOfflineNode((node, lastBroadcastError) =>
+		runOfflineImportEarlierSignature(node, channelId, file, operator, {
+			...OFFLINE_FORCE_CLOSE_DEFAULTS,
+			lastBroadcastError
+		})
+	);
+	if (result) outputResult(result);
 }
 
 /**
@@ -3693,6 +3889,18 @@ Channels:
                                          BEIGNET_MNEMONIC, waits for the
                                          broadcast, prints the commitment txid
   channel rebroadcast-close <id>         Rebroadcast recorded close tx
+  channel export-earlier-signature <id> [--offline] [--out <file>]
+                                         This node's signature over a held
+                                         peer's commitment, for its import.
+                                         Any commitment_signed this node
+                                         sends on the channel replaces it:
+                                         export with --offline, before the
+                                         node reconnects to that peer
+  channel import-earlier-signature <id> <file> [--earlier-funding-sats N]
+    [--local-offset-msat N] [--offline]  Import a peer's export onto a channel
+                                         held on a splice adopted before
+                                         0.47.1, opening its exit on the
+                                         earlier funding
   channel conversion-start <id> <reference>
                                          Start converting a generation 6 channel
                                          to its other type under the host's

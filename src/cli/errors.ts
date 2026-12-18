@@ -154,6 +154,17 @@ export enum BeignetErrorCode {
 	UPDATE_FEE_FAILED = 'UPDATE_FEE_FAILED',
 	/** Unknown channel, wrong state, or nothing recorded to rebroadcast. */
 	REBROADCAST_FAILED = 'REBROADCAST_FAILED',
+	/**
+	 * The export of this node's cached signature over the peer's commitment
+	 * was refused (issue #2248, d): a taproot channel, or nothing sent.
+	 */
+	EARLIER_SIGNATURE_EXPORT_REFUSED = 'EARLIER_SIGNATURE_EXPORT_REFUSED',
+	/**
+	 * The import of the peer's signature over our commitment on the funding
+	 * a held splice spent was refused, with the check that failed (issue
+	 * #2248, d). Nothing was written.
+	 */
+	EARLIER_SIGNATURE_IMPORT_REFUSED = 'EARLIER_SIGNATURE_IMPORT_REFUSED',
 
 	// On-chain sweep
 	SWEEP_UNAVAILABLE = 'SWEEP_UNAVAILABLE',

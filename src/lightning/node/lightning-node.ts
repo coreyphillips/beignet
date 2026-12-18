@@ -183,6 +183,14 @@ import {
 } from '../wallet/fixed-output-fees';
 import type { ISpliceWalletInput } from '../channel/channel';
 import { Channel } from '../channel/channel';
+import type {
+	IEarlierSignatureExport,
+	IEarlierSignatureOperatorValues
+} from '../channel/earlier-signature';
+import {
+	EARLIER_SIGNATURE_IMPORT_REFUSED,
+	earlierFundingLeg
+} from '../channel/earlier-signature';
 import {
 	adoptedSplicePredecessor,
 	adoptedSpliceWatchedInputs,
@@ -2210,6 +2218,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private restoredFundingsRead: Promise<void> | undefined;
 	private settleRestoredFundingsRead: () => void = (): void => undefined;
+	/**
+	 * The constructor's start of the chain watcher failed: no restored
+	 * funding watch was armed or read in this run, and none will be (issue
+	 * #2248, d).
+	 */
+	private _chainWatcherStartFailed = false;
+	/** Waits on restoredFundingsRead to end at destroy (awaitRestoredFundingsRead). */
+	private _restoredReadStops = new Set<() => void>();
 	private missionControlTimer: ReturnType<typeof setInterval> | null = null;
 	private onionMessageManager: OnionMessageManager;
 	private offerManager: OfferManager;
@@ -4242,6 +4258,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (this.chainWatcher) {
 			void this.startChainWatcher()
 				.catch((err) => {
+					this._chainWatcherStartFailed = true;
 					this.emit('node:error', {
 						code: 'CHAIN_WATCHER_START_FAILED',
 						message: (err as Error).message,
@@ -13464,6 +13481,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		});
 	}
 
+	/**
+	 * afterRestoredFundingsRead for a caller that has to answer (issue
+	 * #2248, d): `'read'` once the restored funding watches have read, or
+	 * the same wait has run out, at once without a chain watcher; `'unread'`
+	 * when the chain watcher's start in this run failed, so nothing was or
+	 * will be read; `'stopped'` when the node is destroyed first.
+	 */
+	private awaitRestoredFundingsRead(): Promise<'read' | 'unread' | 'stopped'> {
+		if (this._destroyed) return Promise.resolve('stopped');
+		return new Promise((resolve) => {
+			const stop = (): void => resolve('stopped');
+			this._restoredReadStops.add(stop);
+			this.afterRestoredFundingsRead(() => {
+				this._restoredReadStops.delete(stop);
+				resolve(this._chainWatcherStartFailed ? 'unread' : 'read');
+			});
+		});
+	}
+
 	async startChainWatcher(): Promise<void> {
 		const generation = ++this.chainStartupGeneration;
 		// Bring up the watchtower client alongside on-chain monitoring: restore the
@@ -14416,6 +14452,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	destroy(): void {
 		this._destroyed = true;
+		// An import waiting on the restored reads answers that the node stopped.
+		for (const stop of this._restoredReadStops ?? []) stop();
+		this._restoredReadStops?.clear();
 		this.profileAwaitingRestore.clear();
 		this.channelManager.stopAssetOpenings();
 		this.compositeSplices?.detach();
@@ -16747,6 +16786,141 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 		return { ok: true, commitmentTxid };
+	}
+
+	/**
+	 * This side's cached signature over the peer's commitment, as the file
+	 * a held peer's import reads (issue #2248, d). Read only: nothing is
+	 * changed or written. The cache is replaced by every commitment_signed
+	 * this side sends, so take the export before this node signs again on
+	 * the channel: with the node offline, before it reconnects to the peer.
+	 */
+	exportEarlierSignature(
+		channelId: Buffer
+	):
+		| { ok: true; file: IEarlierSignatureExport }
+		| { ok: false; error: string; code?: 'CHANNEL_NOT_FOUND' } {
+		const cidErr = validateBuffer(channelId, 32, 'channelId');
+		if (cidErr) return { ok: false, error: cidErr };
+		const result = this.channelManager.exportEarlierSignature(channelId);
+		return (
+			result ?? {
+				ok: false,
+				error: `Channel not found: ${channelId.toString('hex')}`,
+				code: 'CHANNEL_NOT_FOUND'
+			}
+		);
+	}
+
+	/**
+	 * Import the peer's export onto a held row adopted before the earlier
+	 * funding's record was kept (issue #2248, d), so the exit on the earlier
+	 * funding opens. It waits for the restored funding watches to read, so
+	 * a spend of the earlier funding made while the node was down is on
+	 * record before the gate asks, and reads the earlier funding's value
+	 * from the chain; from there the checks, the write and its durable
+	 * commit run without a pause (ChannelManager.importEarlierSignature). A
+	 * row already force closed on the dead splice is then re-driven onto the
+	 * earlier funding. `operator` holds the operator's own values, never the
+	 * file's.
+	 */
+	async importEarlierSignature(
+		channelId: Buffer,
+		file: unknown,
+		operator?: IEarlierSignatureOperatorValues
+	): Promise<
+		| {
+				ok: true;
+				imported: true;
+				exit: 'earlier-funding-close';
+				localCommitmentNumber: bigint;
+				redriven: boolean;
+		  }
+		| {
+				ok: false;
+				error: string;
+				code?: 'CHANNEL_NOT_FOUND' | 'FUNDINGS_UNREAD';
+		  }
+	> {
+		const cidErr = validateBuffer(channelId, 32, 'channelId');
+		if (cidErr) return { ok: false, error: cidErr };
+		const idHex = channelId.toString('hex');
+		const stopped = {
+			ok: false as const,
+			error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the node stopped before its funding watches read`
+		};
+		const read = await this.awaitRestoredFundingsRead();
+		if (read === 'stopped') return stopped;
+		if (read === 'unread') {
+			return {
+				ok: false,
+				error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the chain watcher did not start in this run, so no funding watch was read; restart the node once Electrum answers`,
+				code: 'FUNDINGS_UNREAD'
+			};
+		}
+		const chainFundingSatoshis =
+			await this.earlierFundingChainSatoshis(channelId);
+		if (this._destroyed) return stopped;
+		// From here nothing awaits: the checks, the write, the commit and a
+		// restore of a write that did not commit run in one turn.
+		const result = this.channelManager.importEarlierSignature(
+			channelId,
+			file,
+			operator,
+			{
+				chainFundingSatoshis,
+				commit: () => this.persistChannelCommitted(channelId)
+			}
+		);
+		if (!result) {
+			return {
+				ok: false,
+				error: `Channel not found: ${idHex}`,
+				code: 'CHANNEL_NOT_FOUND'
+			};
+		}
+		if (!result.ok) return result;
+		// A close of ours already on the dead splice moves onto the earlier
+		// funding, as when the hold is recorded.
+		const redriven = this.redriveHeldSpliceClose(channelId);
+		this.emitStructuredLog('channel', 'earlier_signature_imported', {
+			channelId: idHex,
+			localCommitmentNumber: result.localCommitmentNumber.toString(),
+			valueSource: result.valueSource,
+			splitSource: result.splitSource,
+			feeratePerKw: result.feeratePerKw
+		});
+		return {
+			ok: true,
+			imported: true,
+			exit: 'earlier-funding-close',
+			localCommitmentNumber: result.localCommitmentNumber,
+			redriven
+		};
+	}
+
+	/**
+	 * The chain's value of the funding entry 0 of a held row spent (issue
+	 * #2248, d): the output of the leg's transaction at the leg's index, as
+	 * the backend gives it. Null without a leg, a backend, or that output;
+	 * the import pins whatever it gets to our own signature on the splice.
+	 */
+	private async earlierFundingChainSatoshis(
+		channelId: Buffer
+	): Promise<bigint | null> {
+		const state = this.channelManager.getChannel(channelId)?.getFullState();
+		const leg = state ? earlierFundingLeg(state) : null;
+		if (!leg || !this._chainBackend) return null;
+		try {
+			const tx = bitcoin.Transaction.fromBuffer(
+				await this._chainBackend.getTransaction(leg.txid)
+			);
+			if (tx.getId() !== leg.txid) return null;
+			const out = tx.outs[leg.outputIndex];
+			return out ? BigInt(out.value) : null;
+		} catch {
+			return null;
+		}
 	}
 
 	/**
@@ -44264,7 +44438,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * refusal is logged by the re-drive, and nothing is published on the
 	 * dead output.
 	 */
-	private redriveHeldSpliceClose(channelId: Buffer): void {
+	private redriveHeldSpliceClose(channelId: Buffer): boolean {
 		const channel = this.channelManager.getChannel(channelId);
 		const state = channel?.getFullState();
 		if (
@@ -44272,13 +44446,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			state?.state !== ChannelState.FORCE_CLOSED ||
 			!state.closeSpendsFundingTxid
 		) {
-			return;
+			return false;
 		}
 		const spends = Buffer.from(state.closeSpendsFundingTxid)
 			.reverse()
 			.toString('hex');
-		if (!channel.heldSpliceTxids().includes(spends)) return;
+		if (!channel.heldSpliceTxids().includes(spends)) return false;
 		void this.redriveSpliceAdoptedClose(channelId);
+		return true;
 	}
 
 	/** The log line, the error and the event a newly held splice earns. */
