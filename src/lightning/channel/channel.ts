@@ -178,6 +178,7 @@ import {
 	sameCustomRecords
 } from '../message/custom-records';
 import {
+	adoptedSplicePredecessor,
 	bigIntMax,
 	bigIntMin,
 	capturePreviousFunding,
@@ -185,6 +186,7 @@ import {
 	getPerCommitmentPoint,
 	getPerCommitmentSecret,
 	heldSpliceEntry,
+	previousFundingView,
 	retirePassedPreviousSignatures,
 	sendMsg
 } from './channel-helpers';
@@ -244,6 +246,7 @@ import {
 	verifyRemoteCommitmentSig,
 	verifyRemoteCommitmentPartial,
 	verifyRemoteHtlcSignatures,
+	verifyRemoteHtlcSignaturesOver,
 	verifyRemoteHtlcSignaturesTaproot,
 	funderCommitmentCostSats,
 	getCommitmentFeeRate,
@@ -806,11 +809,36 @@ export interface IForceClosePlanReady {
 	 * classifies the broadcast against the same entries it was built from.
 	 */
 	signedLocalRemovals: IHtlcEntry[] | undefined;
+	/**
+	 * Set when the commitment spends the funding an adopted zero-conf splice
+	 * spent, because that splice can never confirm (issue #2248): our
+	 * commitment there at the adoption's number, under the peer's signatures
+	 * kept at the adoption. The channel stays on the dead splice's funding;
+	 * `view` is the state the commitment was built from, which the anchor
+	 * child and the monitor read, as for a provisional splice close. Its own
+	 * field, not that one: `closeSpendsSpliceTxid` stays clear, so nothing
+	 * takes the close for one on a splice. Absent or null otherwise.
+	 */
+	earlierFundingClose?: {
+		fundingTxid: Buffer;
+		view: IChannelState;
+	} | null;
 	/** The id the CHANNEL_CLOSED action carries. */
 	channelId: Buffer;
 }
 
 export type ForceClosePlan = IForceClosePlanRefused | IForceClosePlanReady;
+
+/**
+ * Why our commitment on the funding a held splice spent is not safe to
+ * publish (issue #2248), the `<why>` its refusal names.
+ */
+export const EARLIER_FUNDING_CLOSE_BLOCKED = {
+	laterCommitment: 'a later commitment was signed after the adoption',
+	notKept: 'its signature was not kept (adopted before this version)',
+	earlierSplice: 'an earlier splice is still unconfirmed',
+	notCovered: 'the kept signatures do not cover the commitment'
+} as const;
 
 /**
  * What the chain says about this channel, for the refusals a Channel cannot
@@ -829,6 +857,19 @@ export interface IForceCloseChainFacts {
 	 * reports, so the answer is unknown rather than no.
 	 */
 	fundingSpendReverifyPending?: boolean;
+	/**
+	 * The spend of a funding outpoint the caller's monitor has recorded, in
+	 * the mempool or in a block, or null for none (issue #2248): whose it is
+	 * (`ours`: our own commitment) and which outpoint it spends, display byte
+	 * order, absent on a record older than that field. Our commitment on the
+	 * funding a held splice spent is not built while anything else is
+	 * recorded spending it.
+	 */
+	recordedFundingSpend?: {
+		txid: string;
+		ours: boolean;
+		spentOutpoint?: { txid: string; outputIndex: number };
+	} | null;
 }
 
 /**
@@ -1191,6 +1232,11 @@ export class Channel {
 	// when the channel deliberately did not move onto it (issue #764). In
 	// memory only: a re-drive re-plans, and its plan carries the view again.
 	private _forceCloseBroadcastView: IChannelState | null = null;
+	// Set once the splice an adopted entry names is seen in a block after a
+	// close of ours on the funding it spent (issue #2248): that close can
+	// never confirm then, and the next plan is the live funding's. In
+	// memory: at a start the funding watch reports the block again.
+	private _earlierFundingCloseReleased = false;
 	// Peer's second-level HTLC sigs paired with _spliceRemoteCommitmentSig:
 	// committed HTLCs riding through the splice (S-2.M8) put HTLC outputs on
 	// the spliced commitment, and a force-close on the new funding needs
@@ -8920,6 +8966,10 @@ export class Channel {
 	 * transaction - the anchor CPFP child, the monitor's classification and
 	 * sweeps - reads this rather than the channel. Null whenever live state is
 	 * the answer.
+	 *
+	 * Also our close on the funding an adopted zero-conf splice spent, when
+	 * that splice can never confirm (issue #2248): the channel stays on the
+	 * dead splice's funding, and the close is on the earlier one.
 	 */
 	getForceCloseBroadcastView(): IChannelState | null {
 		if (this._forceCloseBroadcastView) return this._forceCloseBroadcastView;
@@ -8929,6 +8979,8 @@ export class Channel {
 		// spends, which is what that record is for: without it a restored
 		// monitor claims HTLCs with the other funding's signatures and the CPFP
 		// child prices the parent fee off the wrong capacity.
+		const earlier = this._earlierFundingCloseView();
+		if (earlier) return earlier;
 		const spends = this._state.closeSpendsSpliceTxid;
 		const inflight = this._state.spliceInFlight;
 		if (!spends || !inflight || !spends.equals(inflight.spliceTxid)) {
@@ -8937,6 +8989,54 @@ export class Channel {
 		const adoption = this._computeSpliceAdoption();
 		if (!adoption?.fundingTxid?.equals(spends)) return null;
 		return { ...this._state, ...adoption } as IChannelState;
+	}
+
+	/**
+	 * The view our close on the funding an adopted zero-conf splice spent was
+	 * built from, rebuilt from the row (issue #2248): `closeSpendsFundingTxid`
+	 * names a funding a splice entry keeps the peer's signatures for, which
+	 * only that close stamps. Nothing clears the entry while the close
+	 * stands: a splice that can never confirm is never confirmed, and a
+	 * FORCE_CLOSED row signs no commitment that would move its number past
+	 * the kept one. Null otherwise.
+	 */
+	private _earlierFundingCloseView(): IChannelState | null {
+		const spends = this._state.closeSpendsFundingTxid;
+		if (!spends) return null;
+		const index = (this._state.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) =>
+				e.previous?.remoteCommitmentSignature !== undefined &&
+				e.previous.fundingTxid.equals(spends)
+		);
+		return index < 0 ? null : previousFundingView(this._state, index);
+	}
+
+	/**
+	 * The entry a close of ours on its earlier funding stands on after the
+	 * hold lifted (issue #2248): a FORCE_CLOSED row whose
+	 * `closeSpendsFundingTxid` names a funding an entry keeps the peer's
+	 * signatures for, until releaseEarlierFundingClose. Its index, or null.
+	 */
+	private _standingEarlierFundingClose(): number | null {
+		if (this._earlierFundingCloseReleased) return null;
+		if (this._state.state !== ChannelState.FORCE_CLOSED) return null;
+		const spends = this._state.closeSpendsFundingTxid;
+		if (!spends) return null;
+		const index = (this._state.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) =>
+				e.previous?.remoteCommitmentSignature !== undefined &&
+				e.previous.fundingTxid.equals(spends)
+		);
+		return index < 0 ? null : index;
+	}
+
+	/**
+	 * The splice an adopted entry names is seen in a block (issue #2248): a
+	 * close of ours standing on the funding it spent can never confirm now,
+	 * so the next plan is the live funding's.
+	 */
+	releaseEarlierFundingClose(): void {
+		this._earlierFundingCloseReleased = true;
 	}
 
 	/**
@@ -9123,27 +9223,27 @@ export class Channel {
 		// absent independently verified storage provenance, so the only exit
 		// is the peer force-closing with ITS commitment; we sweep our
 		// to_remote from that.
-		if (mustNotBroadcastCommitment(this._state)) {
-			return {
-				ok: false,
-				error: this._state.dataLossDetected
-					? 'Refusing to broadcast stale commitment after data loss'
-					: this._state.restoreRevokedRisk
-					? 'Refusing to broadcast: the peer already holds the revocation for this commitment'
-					: 'Refusing to broadcast: restored state is not proven current'
-			};
-		}
+		const stale = this._mustNotBroadcastRefusal();
+		if (stale) return { ok: false, error: stale };
 
 		// An adopted zero-conf splice that can never confirm (issue #2248):
-		// every commitment this row can build spends its output, so none can
-		// be mined. No reason and no acknowledgement passes this, the
-		// operator's included: nothing it accepts makes the output exist.
-		const heldReason = fundingConflictReason(this._state);
-		if (heldReason) {
-			return {
-				ok: false,
-				error: `Cannot force close: ${heldReason}, so a commitment on it cannot be mined`
-			};
+		// every commitment this row can build on its own funding spends the
+		// dead output, so none can be mined. No reason and no acknowledgement
+		// passes this, the operator's included: nothing it accepts makes the
+		// output exist. The one exit is our commitment on the funding the
+		// splice spent, at the adoption's number, and only when the gate
+		// proves it safe; otherwise the refusal says why not.
+		if (heldSpliceEntry(this._state)) {
+			return this._earlierFundingClosePlan(signer, chain);
+		}
+		// A close of ours on that earlier funding stands once the hold lifts,
+		// until the splice is seen in a block (releaseEarlierFundingClose): a
+		// mempool sighting can be a lagging server's or a reorg's, and the
+		// close may still confirm. A re-plan before then (a restart's CPFP
+		// re-arm, a rebroadcast) rebuilds that same close, so the view the
+		// monitor and a restart read stays the one it was built from.
+		if (this._standingEarlierFundingClose() !== null) {
+			return this._earlierFundingClosePlan(signer, chain);
 		}
 
 		// The CLOSED rescue below reads the recorded mutual close alone, and a
@@ -9173,38 +9273,7 @@ export class Channel {
 			};
 		}
 
-		if (
-			this._state.state !== ChannelState.NORMAL &&
-			this._state.state !== ChannelState.SHUTTING_DOWN &&
-			// NEGOTIATING_CLOSING for the same reason as SHUTTING_DOWN: a
-			// negotiation the peer wedges (a closing_complete we refuse, e.g.
-			// over its locktime, with nothing acceptable ever following) has no
-			// other exit while the peer stays connected, and this method is the
-			// one gate both the operator and the stuck-channel scan go through.
-			// Fund-safe: negotiation admits no pending HTLCs, and any close the
-			// peer completes from our earlier signatures spends the same funding
-			// output for the same final balances as our commitment.
-			this._state.state !== ChannelState.NEGOTIATING_CLOSING &&
-			this._state.state !== ChannelState.AWAITING_FUNDING_CONFIRMED &&
-			this._state.state !== ChannelState.AWAITING_CHANNEL_READY &&
-			this._state.state !== ChannelState.AWAITING_REESTABLISH &&
-			// A channel the peer failed (ERRORED) or one wedged mid-splice is
-			// recovered by broadcasting our latest commitment — that IS the
-			// BOLT 1 prescription for a received error.
-			this._state.state !== ChannelState.ERRORED &&
-			this._state.state !== ChannelState.SPLICING &&
-			// Re-running on FORCE_CLOSED rebuilds the byte-identical commitment
-			// (deterministic signatures): the rebroadcast path when the first
-			// broadcast never reached the network. If it confirmed meanwhile the
-			// network simply rejects the duplicate.
-			this._state.state !== ChannelState.FORCE_CLOSED &&
-			// CLOSED refuses, except when the recorded mutual close cannot be
-			// broadcast: that CLOSED is a dead end (nothing on chain and nothing
-			// that can reach it), and broadcasting our latest commitment is
-			// fund-safe: both txs spend the same funding output, and either
-			// confirmation pays out the same final balances.
-			!this.closedWithUnbroadcastableCoopClose()
-		) {
+		if (!this._forceCloseStateAdmitted()) {
 			return { ok: false, error: 'Cannot force close: wrong state' };
 		}
 
@@ -9544,27 +9613,11 @@ export class Channel {
 			return tx;
 		}
 
+		if (!this._commitmentSignatureCovers(view, built, signer)) return null;
 		const funding = createFundingScript(
 			view.localBasepoints.fundingPubkey,
 			remoteFundingPubkey
 		);
-
-		// A custom ISigner is free to throw where the built-in returns false; the
-		// judgment is over stored bytes either way, so it never escapes as an
-		// exception into a close the caller has already committed to.
-		let covered = false;
-		try {
-			covered = signer.verifyCommitmentSig(
-				tx,
-				remoteSig,
-				remoteFundingPubkey,
-				funding.witnessScript,
-				built.fundingAmount
-			);
-		} catch {
-			covered = false;
-		}
-		if (!covered) return null;
 
 		const localSig = signer.signCommitmentTx(
 			tx,
@@ -9582,6 +9635,298 @@ export class Channel {
 			)
 		);
 		return tx;
+	}
+
+	/**
+	 * Whether the peer's stored signature in `view` covers the rebuilt
+	 * commitment `built` (ECDSA funding), without signing anything.
+	 */
+	private _commitmentSignatureCovers(
+		view: IChannelState,
+		built: IBuiltCommitment,
+		signer: ISigner
+	): boolean {
+		const remoteFundingPubkey = view.remoteBasepoints!.fundingPubkey;
+		const funding = createFundingScript(
+			view.localBasepoints.fundingPubkey,
+			remoteFundingPubkey
+		);
+		// A custom ISigner is free to throw where the built-in returns false; the
+		// judgment is over stored bytes either way, so it never escapes as an
+		// exception into a close the caller has already committed to.
+		try {
+			return signer.verifyCommitmentSig(
+				built.result.tx,
+				view.remoteCommitmentSignature!,
+				remoteFundingPubkey,
+				funding.witnessScript,
+				built.fundingAmount
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * prepareForceClose's refusal under the recovery never-broadcast
+	 * invariant (mustNotBroadcastCommitment), or null when it does not hold.
+	 */
+	private _mustNotBroadcastRefusal(): string | null {
+		if (!mustNotBroadcastCommitment(this._state)) return null;
+		return this._state.dataLossDetected
+			? 'Refusing to broadcast stale commitment after data loss'
+			: this._state.restoreRevokedRisk
+			? 'Refusing to broadcast: the peer already holds the revocation for this commitment'
+			: 'Refusing to broadcast: restored state is not proven current';
+	}
+
+	/** Whether the channel's state admits a force close at all. */
+	private _forceCloseStateAdmitted(): boolean {
+		const state = this._state.state;
+		return (
+			state === ChannelState.NORMAL ||
+			state === ChannelState.SHUTTING_DOWN ||
+			// NEGOTIATING_CLOSING for the same reason as SHUTTING_DOWN: a
+			// negotiation the peer wedges (a closing_complete we refuse, e.g.
+			// over its locktime, with nothing acceptable ever following) has no
+			// other exit while the peer stays connected, and prepareForceClose is
+			// the one gate both the operator and the stuck-channel scan go
+			// through. Fund-safe: negotiation admits no pending HTLCs, and any
+			// close the peer completes from our earlier signatures spends the
+			// same funding output for the same final balances as our commitment.
+			state === ChannelState.NEGOTIATING_CLOSING ||
+			state === ChannelState.AWAITING_FUNDING_CONFIRMED ||
+			state === ChannelState.AWAITING_CHANNEL_READY ||
+			state === ChannelState.AWAITING_REESTABLISH ||
+			// A channel the peer failed (ERRORED) or one wedged mid-splice is
+			// recovered by broadcasting our latest commitment: that IS the
+			// BOLT 1 prescription for a received error.
+			state === ChannelState.ERRORED ||
+			state === ChannelState.SPLICING ||
+			// Re-running on FORCE_CLOSED rebuilds the byte-identical commitment
+			// (deterministic signatures): the rebroadcast path when the first
+			// broadcast never reached the network. If it confirmed meanwhile the
+			// network simply rejects the duplicate.
+			state === ChannelState.FORCE_CLOSED ||
+			// CLOSED refuses, except when the recorded mutual close cannot be
+			// broadcast: that CLOSED is a dead end (nothing on chain and nothing
+			// that can reach it), and broadcasting our latest commitment is
+			// fund-safe: both txs spend the same funding output, and either
+			// confirmation pays out the same final balances.
+			this.closedWithUnbroadcastableCoopClose() ||
+			// The same dead end on a channel held on an adopted zero-conf
+			// splice (issue #2248): a mutual close of its dead output can never
+			// be mined, and the exit's gate decides what is published.
+			this._closedOnDeadSplice()
+		);
+	}
+
+	/**
+	 * CLOSED by a recorded mutual close that spends the output of a splice
+	 * the hold makes dead (issue #2248): no close of it can be mined.
+	 */
+	private _closedOnDeadSplice(): boolean {
+		if (this._state.state !== ChannelState.CLOSED) return false;
+		const hex = this._state.lastCooperativeCloseTxHex;
+		if (!hex) return false;
+		const dead = this.heldSpliceTxids();
+		if (dead.length === 0) return false;
+		try {
+			return bitcoin.Transaction.fromHex(hex).ins.some((input) =>
+				dead.includes(Buffer.from(input.hash).reverse().toString('hex'))
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * The one exit of a channel held on an adopted zero-conf splice that can
+	 * never confirm (issue #2248, case A1): our commitment on the funding the
+	 * held splice spent, at the adoption's number, under the peer's
+	 * signatures the adoption kept. Safe exactly when the secret for that
+	 * number never left (finding 2: one secret revokes a number on every
+	 * funding) and the kept signatures cover the bytes published. The gate,
+	 * every clause of it:
+	 *
+	 * - our commitment number is still the adoption's, kept on the entry
+	 *   (`a later commitment was signed after the adoption` otherwise);
+	 * - the entry kept the peer's signatures (`its signature was not kept
+	 *   (adopted before this version)`);
+	 * - the held entry is the first: an earlier unconfirmed one means the
+	 *   funding it spent is not on chain (`an earlier splice is still
+	 *   unconfirmed`);
+	 * - nothing but our own commitment is recorded spending that funding
+	 *   (`the earlier funding is already spent by <txid>`);
+	 * - the kept commitment signature covers the rebuild from the earlier
+	 *   funding's view, the fallback rebuilds included, and every kept HTLC
+	 *   signature verifies against the HTLC outputs of the rebuild it covers,
+	 *   at the rate that rebuild used, so an HTLC the peer removed in a round
+	 *   it never signed is asked about where it stands (`the kept signatures
+	 *   do not cover the commitment`).
+	 *
+	 * mustNotBroadcastCommitment is asked before this, and a state that
+	 * admits no force close for any channel refuses with the hold's text
+	 * alone. Taproot channels cannot splice, and a taproot exit here would
+	 * sign a second commitment at the adoption's number under the same
+	 * verification nonce, so they are refused as not covered. Nothing is
+	 * signed here: on a pass it returns the covered rebuild for the caller
+	 * to witness.
+	 */
+	private _earlierFundingCloseGate(
+		signer: ISigner,
+		chain: IForceCloseChainFacts | undefined
+	):
+		| {
+				candidate: IChannelState;
+				built: IBuiltCommitment;
+				point: Buffer;
+				fundingTxid: Buffer;
+				notCovered: string;
+		  }
+		| { error: string; why?: string } {
+		const state = this._state;
+		// The held entry, else the one a close of ours stands on since its
+		// hold lifted (_standingEarlierFundingClose).
+		const held = heldSpliceEntry(state);
+		const index = held ? held.index : this._standingEarlierFundingClose()!;
+		const refused = held
+			? `Cannot force close: ${fundingConflictReason(
+					state
+			  )}, so a commitment on it cannot be mined`
+			: 'Cannot force close: our close on the earlier funding stands until the splice is seen in a block';
+		if (!this._forceCloseStateAdmitted()) return { error: refused };
+		const predecessor = adoptedSplicePredecessor(state, index);
+		const earlier = predecessor
+			? Buffer.from(predecessor.txid).reverse().toString('hex')
+			: '(not recorded)';
+		const blocked = (why: string): { error: string; why: string } => ({
+			error: `${refused}; no commitment on the earlier funding ${earlier} is safe to publish (${why})`,
+			why
+		});
+		const previous = held
+			? held.previous
+			: state.unconfirmedSpliceTxs![index].previous;
+		if (
+			previous &&
+			state.localCommitmentNumber !== previous.localCommitmentNumber
+		) {
+			return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.laterCommitment);
+		}
+		if (!previous?.remoteCommitmentSignature) {
+			return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notKept);
+		}
+		if (index !== 0) {
+			return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.earlierSplice);
+		}
+		const spend = chain?.recordedFundingSpend;
+		const earlierTxid = Buffer.from(previous.fundingTxid)
+			.reverse()
+			.toString('hex');
+		if (
+			spend &&
+			!spend.ours &&
+			(!spend.spentOutpoint ||
+				(spend.spentOutpoint.txid === earlierTxid &&
+					spend.spentOutpoint.outputIndex === previous.fundingOutputIndex))
+		) {
+			return blocked(`the earlier funding is already spent by ${spend.txid}`);
+		}
+		const view = previousFundingView(state, index);
+		if (!view) return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notKept);
+		if (isTaprootChannel(view.channelType)) {
+			return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notCovered);
+		}
+		const point = getPerCommitmentPoint(
+			view.localPerCommitmentSeed,
+			view.localCommitmentNumber
+		);
+		for (const candidate of [view, ...this._fallbackCloseViews(view)]) {
+			const built = buildLocalCommitment(candidate, point, undefined, true);
+			if (built.result.tx.outs.length === 0) continue;
+			if (!this._commitmentSignatureCovers(candidate, built, signer)) continue;
+			// The one rebuild the commitment signature covers: its HTLC
+			// signatures are asked about its own HTLC outputs.
+			if (
+				!verifyRemoteHtlcSignaturesOver(
+					candidate,
+					built,
+					point,
+					candidate.remoteHtlcSignatures,
+					getLocalCommitmentFeeRate(candidate, true)
+				)
+			) {
+				return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notCovered);
+			}
+			return {
+				candidate,
+				built,
+				point,
+				fundingTxid: Buffer.from(previous.fundingTxid),
+				notCovered: blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notCovered).error
+			};
+		}
+		return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notCovered);
+	}
+
+	/**
+	 * Our commitment on the funding the held splice spent, witnessed, as the
+	 * force close plan (issue #2248), or the refusal with its reason
+	 * (_earlierFundingCloseGate). The plan carries the view the commitment
+	 * was built from, for the anchor child and the monitor.
+	 */
+	private _earlierFundingClosePlan(
+		signer: ISigner,
+		chain: IForceCloseChainFacts | undefined
+	): ForceClosePlan {
+		const gate = this._earlierFundingCloseGate(signer, chain);
+		if ('error' in gate) return { ok: false, error: gate.error };
+		const witnessed = this._witnessForceCloseCommitment(
+			gate.candidate,
+			gate.built,
+			signer,
+			gate.point,
+			null
+		);
+		if (!witnessed) return { ok: false, error: gate.notCovered };
+		return {
+			ok: true,
+			commitmentTx: witnessed.toBuffer(),
+			spliceAdoption: null,
+			provisionalSpliceClose: null,
+			v2Adoption: null,
+			localNonce: null,
+			signedLocalRemovals: gate.candidate.signedLocalRemovals,
+			earlierFundingClose: {
+				fundingTxid: gate.fundingTxid,
+				view: gate.candidate
+			},
+			channelId: this._state.channelId!
+		};
+	}
+
+	/**
+	 * The exit of a channel held on an adopted zero-conf splice that can
+	 * never confirm (issue #2248), asked without signing anything:
+	 * `'earlier-funding-close'` when a close of it publishes our commitment
+	 * on the funding the held splice spent, else `'none'` with what blocks
+	 * it: the refusal's reason, or the whole refusal when it is not the
+	 * gate's. Null when nothing is held.
+	 */
+	fundingConflictExit(
+		signer: ISigner,
+		chain?: IForceCloseChainFacts
+	):
+		| { exit: 'earlier-funding-close' }
+		| { exit: 'none'; blockedBy: string }
+		| null {
+		if (!heldSpliceEntry(this._state)) return null;
+		const stale = this._mustNotBroadcastRefusal();
+		if (stale) return { exit: 'none', blockedBy: stale };
+		const gate = this._earlierFundingCloseGate(signer, chain);
+		return 'error' in gate
+			? { exit: 'none', blockedBy: gate.why ?? gate.error }
+			: { exit: 'earlier-funding-close' };
 	}
 
 	/**
@@ -9722,7 +10067,17 @@ export class Channel {
 		this._state.closeSpendsSpliceTxid = plan.provisionalSpliceClose
 			? Buffer.from(plan.provisionalSpliceClose.spliceTxid)
 			: null;
-		this._forceCloseBroadcastView = plan.provisionalSpliceClose?.view ?? null;
+		// A close on the funding a held splice spent (issue #2248) carries its
+		// view the same way; closeSpendsFundingTxid, stamped below, is what a
+		// restart rebuilds it from (getForceCloseBroadcastView), and the kept
+		// removals written back below keep that rebuild the plan's.
+		this._forceCloseBroadcastView =
+			plan.provisionalSpliceClose?.view ??
+			plan.earlierFundingClose?.view ??
+			null;
+		// A new close on the earlier funding stands until its own splice is
+		// seen in a block (releaseEarlierFundingClose).
+		if (plan.earlierFundingClose) this._earlierFundingCloseReleased = false;
 		this._state.closeSpendsFundingTxid = Buffer.from(
 			bitcoin.Transaction.fromBuffer(plan.commitmentTx).ins[0].hash
 		);

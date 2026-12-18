@@ -620,6 +620,7 @@ import {
 	satPerVbyteToSatPerKw,
 	MIN_FEERATE_PER_KW,
 	CommitmentType,
+	IRREVOCABLE_DEPTH,
 	MonitorState,
 	OutputStatus,
 	OutputType
@@ -1515,13 +1516,23 @@ const SPONSOR_UNCOUNTED = 'Sponsor coins could not be counted: ';
  */
 /**
  * The exit sentence of a channel held on an adopted zero-conf splice that
- * can never confirm, while no exit is safe for this node (issue #2248).
+ * can never confirm (issue #2248): with `open`, the one exit the gate
+ * proved safe, our commitment on the earlier funding; else none is safe for
+ * this node.
  */
-function fundingConflictExitSentence(previousFundingTxid?: string): string {
+function fundingConflictExitSentence(
+	previousFundingTxid?: string,
+	open = false
+): string {
+	const earlier = previousFundingTxid ?? '(not recorded)';
+	if (open) {
+		return (
+			`Our commitment on the earlier funding ${earlier} is safe for this node to publish: ` +
+			"a force close of this channel, the operator's or an automatic one, publishes it there, and the HTLCs on it are claimed on chain."
+		);
+	}
 	return (
-		`No commitment on the earlier funding ${
-			previousFundingTxid ?? '(not recorded)'
-		} is safe for this node to publish; its funds come back through the peer's close of that funding, the chain taking the splice, or the peer's cooperation. ` +
+		`No commitment on the earlier funding ${earlier} is safe for this node to publish; its funds come back through the peer's close of that funding, the chain taking the splice, or the peer's cooperation. ` +
 		'HTLCs on this channel are lost unless the peer closes the earlier funding or cooperates.'
 	);
 }
@@ -13182,7 +13193,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel) return;
 		const inflight = this.spliceInFlightForWatchedTxid(channel, txid);
-		if (!inflight || inflight.confirmed) return;
+		if (!inflight) {
+			this.onAdoptedSpliceSeenInBlock(channelId, txid);
+			return;
+		}
+		if (inflight.confirmed) return;
 		if (channel.markSpliceSeenOnChain(height)) {
 			this.persistChannel(channelId);
 			this.emitStructuredLog('chain', 'splice_seen_on_chain', {
@@ -13197,6 +13212,48 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (channel.getState() !== ChannelState.FORCE_CLOSED) return;
 		const spends = channel.getFullState().closeSpendsSpliceTxid;
 		if (spends?.equals(inflight.spliceTxid)) return;
+		void this.redriveSpliceAdoptedClose(channelId);
+	}
+
+	/**
+	 * An adopted zero-conf splice the funding watch reports in a block
+	 * (issue #2248): the chain shows it, so a hold on it or on an entry
+	 * before it lifts, as the per-block read's splice-confirmed does. Our
+	 * close on the funding one of them spent can never confirm now, and its
+	 * commitment at the adoption's number is unrevoked on the splice's
+	 * output too, so the close is re-driven there.
+	 */
+	private onAdoptedSpliceSeenInBlock(channelId: Buffer, txid: string): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const display = (b: Buffer): string =>
+			Buffer.from(b).reverse().toString('hex');
+		const state = channel.getFullState();
+		const entries = state.unconfirmedSpliceTxs ?? [];
+		const index = entries.findIndex((e) => display(e.txid) === txid);
+		if (index < 0) return;
+		for (const entry of entries.slice(0, index + 1)) {
+			if (entry.conflict) {
+				this.liftAdoptedSpliceConflict(
+					channelId,
+					display(entry.txid),
+					'splice-in-block'
+				);
+			}
+		}
+		const after = channel.getFullState();
+		const spends = after.closeSpendsFundingTxid;
+		if (after.state !== ChannelState.FORCE_CLOSED || !spends) return;
+		const spentByIt = entries
+			.slice(0, index + 1)
+			.some(
+				(_, i) =>
+					adoptedSplicePredecessor(state, i)?.txid.equals(spends) === true
+			);
+		if (!spentByIt || channel.isFundingConflictHeld()) return;
+		// Only a block releases the close on the earlier funding: until now
+		// every re-plan rebuilt it (Channel.releaseEarlierFundingClose).
+		channel.releaseEarlierFundingClose();
 		void this.redriveSpliceAdoptedClose(channelId);
 	}
 
@@ -13712,6 +13769,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.armAdoptedSpliceInputWatches(id, state);
 				this._adoptedFirstReadPending.delete(id.toString('hex'));
 				void this.readAdoptedSpliceInputsFirst(id, true);
+				// A hold read from the row on a close of ours on the dead
+				// output: re-driven once the restored watches have read, so a
+				// spend of the earlier funding made while the node was down is
+				// on record before the gate asks.
+				if (heldSpliceEntry(state)) {
+					this.afterRestoredFundingsRead(() => this.redriveHeldSpliceClose(id));
+				}
 			}
 
 			const inflight = state.spliceInFlight;
@@ -19355,6 +19419,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					: {}),
 				exit: 'none'
 			};
+			// The one exit the gate can prove safe: our commitment on the
+			// earlier funding, which every close of the channel then takes.
+			const exit = this.channelManager.fundingConflictExit(channelId);
+			if (exit?.exit === 'earlier-funding-close') {
+				info.fundingConflict.exit = 'earlier-funding-close';
+			} else if (exit) {
+				info.fundingConflict.exitBlockedBy = exit.blockedBy;
+			}
 		}
 		if (state.shortChannelId)
 			info.shortChannelId = state.shortChannelId.toString('hex');
@@ -44177,8 +44249,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		if (!changed) return;
 		this.persistChannel(channelId);
+		// A close of ours already on a dead splice's output can never confirm:
+		// the earlier funding's commitment replaces it when the gate allows.
+		this.redriveHeldSpliceClose(channelId);
 		if (before?.txid === conflict.txid) return;
 		this.reportAdoptedSpliceConflict(channelId, spliceTxid, conflict);
+	}
+
+	/**
+	 * A row FORCE_CLOSED by a commitment on a dead splice's output (issue
+	 * #2248), when its hold is recorded or read at a start: re-driven as a
+	 * close that can never confirm is (issues #357 and #764). The planner
+	 * takes our commitment on the earlier funding when the gate passes; a
+	 * refusal is logged by the re-drive, and nothing is published on the
+	 * dead output.
+	 */
+	private redriveHeldSpliceClose(channelId: Buffer): void {
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		if (
+			!channel ||
+			state?.state !== ChannelState.FORCE_CLOSED ||
+			!state.closeSpendsFundingTxid
+		) {
+			return;
+		}
+		const spends = Buffer.from(state.closeSpendsFundingTxid)
+			.reverse()
+			.toString('hex');
+		if (!channel.heldSpliceTxids().includes(spends)) return;
+		void this.redriveSpliceAdoptedClose(channelId);
 	}
 
 	/** The log line, the error and the event a newly held splice earns. */
@@ -44210,7 +44310,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			message:
 				`splice ${spliceTxid} was adopted but can never confirm: input ${conflict.inputIndex} was spent by ${conflict.txid} at height ${conflict.height}. ` +
 				'The node no longer rebroadcasts it and the channel signs no new commitments until the chain shows the splice. ' +
-				fundingConflictExitSentence(previousFundingTxid),
+				fundingConflictExitSentence(
+					previousFundingTxid,
+					this.channelManager.fundingConflictExit(channelId)?.exit ===
+						'earlier-funding-close'
+				),
 			timestamp: Date.now()
 		});
 		try {
@@ -46756,10 +46860,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	/**
 	 * The HTLC deadline backstops' arm for a channel held on an adopted
-	 * zero-conf splice that can never confirm (issue #2248): every
-	 * commitment it can build spends the dead output, so the close is not
-	 * tried, and the deadline is announced through HTLC_DEADLINE_HELD, kind
-	 * funding-conflict, with the hold's exit sentence.
+	 * zero-conf splice that can never confirm (issue #2248). When the gate
+	 * proves our commitment on the earlier funding safe, the backstop closes
+	 * as on any channel and the close publishes it there. Otherwise every
+	 * commitment the channel can build spends the dead output, so the close
+	 * is not tried, and the deadline is announced through
+	 * HTLC_DEADLINE_HELD, kind funding-conflict, with the hold's exit
+	 * sentence.
 	 */
 	private skipAutoCloseFundingConflict(
 		state: IChannelState,
@@ -46770,6 +46877,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		blockHeight: number
 	): boolean {
 		if (!heldSpliceEntry(state)) return false;
+		if (
+			this.channelManager.fundingConflictExit(channelId)?.exit ===
+			'earlier-funding-close'
+		) {
+			return false;
+		}
 		this.emitStructuredLog('channel', 'close_skipped_funding_conflict', {
 			channelId: channelId.toString('hex'),
 			context
@@ -48317,6 +48430,68 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * Whether the offered HTLC `htlcId` of a channel force closed on the
+	 * funding an adopted zero-conf splice spent (issue #2248) is absent from
+	 * that close, our commitment there, once it is irrevocably confirmed: an
+	 * HTLC added after the adoption is on the dead splice's output alone, and
+	 * one trimmed on that commitment has no output either, so nothing can
+	 * ever claim it.
+	 *
+	 * Absent means no offered output of the close carries its payment hash
+	 * at all: an offered script commits to the hash alone, and the classifier
+	 * can attribute the output of a same-hash HTLC that is on the close to
+	 * one that is not (htlcMatchOrder asks the same amount and the lower
+	 * expiry first), so an htlcId alone can read absent a leg whose output
+	 * the peer can still claim with the preimage.
+	 *
+	 * Answers only while the row is FORCE_CLOSED: once the monitor resolves
+	 * fully and the row is CLOSED, such a leg is ambiguous again, and its
+	 * upstream goes the way it went before (force closed at its deadline).
+	 * The depth is the monitor's own irrevocable rule.
+	 */
+	private offeredAbsentFromEarlierFundingClose(
+		channelId: Buffer,
+		state: IChannelState,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const spends = state.closeSpendsFundingTxid;
+		if (state.state !== ChannelState.FORCE_CLOSED || !spends) return false;
+		const earlier = (state.unconfirmedSpliceTxs ?? []).find(
+			(e) => e.previous?.fundingTxid.equals(spends)
+		)?.previous;
+		if (!earlier) return false;
+		const monitor = this.channelManager.getMonitor(channelId);
+		const recorded = monitor?.getFullState();
+		const close = recorded?.commitmentBroadcast;
+		if (
+			!monitor ||
+			!close ||
+			close.commitmentType !== CommitmentType.OUR_COMMITMENT ||
+			close.blockHeight <= 0 ||
+			recorded!.currentBlockHeight - close.blockHeight < IRREVOCABLE_DEPTH
+		) {
+			return false;
+		}
+		const display = Buffer.from(earlier.fundingTxid).reverse().toString('hex');
+		if (
+			close.spentOutpoint !== undefined &&
+			(close.spentOutpoint.txid !== display ||
+				close.spentOutpoint.outputIndex !== earlier.fundingOutputIndex)
+		) {
+			return false;
+		}
+		return !monitor
+			.getTrackedOutputs()
+			.some(
+				(o) =>
+					o.outputType === OutputType.OFFERED_HTLC &&
+					o.txid === close.txid &&
+					(o.htlcId === htlcId || o.paymentHash?.equals(paymentHash) !== false)
+			);
+	}
+
+	/**
 	 * Whether a forward's OUTGOING leg is irrevocably resolved as failed, the
 	 * only condition under which refunding the inbound leg upstream is safe.
 	 *
@@ -48358,6 +48533,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (this.preimages.has(inboundPaymentHash.toString('hex'))) return false;
 
 		const outHtlcId = BigInt(outEntryKey.slice('offered-'.length));
+		// Issue #2248: our close on the earlier funding of a channel held on
+		// an adopted zero-conf splice, irrevocably confirmed, and the leg not
+		// on it (added after the adoption, on the dead splice's output only).
+		// Nothing can claim it any more; a preimage the peer revealed for it
+		// was answered above, and settles upstream instead.
+		if (
+			outState &&
+			this.offeredAbsentFromEarlierFundingClose(
+				outChannelId,
+				outState,
+				outHtlcId,
+				inboundPaymentHash
+			)
+		) {
+			return true;
+		}
 		if (!outState && this.finalStatusOf(outChannelIdHex))
 			return this.finalOutFailed(
 				outChannelIdHex,
@@ -51071,6 +51262,43 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	// ─────────────── Phase 6: Timeout Safety Nets ───────────────
 
 	/**
+	 * The stuck-scan closes of held channels refused so far (issue #2248),
+	 * `${channelIdHex}:${conflictTxid}:${code}`: one log per hold and arm.
+	 */
+	private _heldStuckCloseRefusals: Set<string> = new Set();
+
+	/**
+	 * A stuck-scan close of a channel held on an adopted zero-conf splice
+	 * that was refused (issue #2248): the scan admits a held channel only
+	 * while its exit is open, and a refusal that still comes is said once
+	 * per hold, never reported as a close. False for a close that went out,
+	 * or a channel not held.
+	 */
+	private heldStuckCloseRefused(
+		state: IChannelState,
+		channelId: Buffer,
+		code: string,
+		result: ChannelResult
+	): boolean {
+		const held = heldSpliceEntry(state);
+		if (result.ok || !held) return false;
+		const key = `${channelId.toString('hex')}:${held.conflict.txid}:${code}`;
+		if (!this._heldStuckCloseRefusals.has(key)) {
+			this._heldStuckCloseRefusals.add(key);
+			this.emitStructuredLog(
+				'channel',
+				'stuck_close_refused_funding_conflict',
+				{
+					channelId: channelId.toString('hex'),
+					code,
+					error: result.error
+				}
+			);
+		}
+		return true;
+	}
+
+	/**
 	 * Scan for channels stuck in intermediate states for too long.
 	 * AWAITING_FUNDING_CONFIRMED > 2016 blocks → abandon channel
 	 * SHUTTING_DOWN/NEGOTIATING_CLOSING > 1 hour (converted to blocks ~6/hr) → force-close
@@ -51093,12 +51321,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				continue;
 			}
 			// Held on an adopted zero-conf splice that can never confirm (issue
-			// #2248): no commitment of it can be mined, so no timeout here
-			// closes anything, and an arm would only claim a close it did not
-			// make. Its trackers are dropped too: a hold that lifts on a
-			// channel disconnected meanwhile must not meet an entry that aged
-			// through the hold and close on the next block.
-			if (heldSpliceEntry(state)) {
+			// #2248), with no safe exit: no commitment of it can be mined, so no
+			// timeout here closes anything, and an arm would only claim a close
+			// it did not make. Its trackers are dropped too: a hold that lifts
+			// on a channel disconnected meanwhile must not meet an entry that
+			// aged through the hold and close on the next block. With the exit
+			// open, the arms run as on any channel and close on the earlier
+			// funding.
+			const held = heldSpliceEntry(state) !== null;
+			if (
+				held &&
+				this.channelManager.fundingConflictExit(channelId)?.exit !==
+					'earlier-funding-close'
+			) {
 				const idHex = channelId.toString('hex');
 				this._stuckChannelTracker.delete(`reestablish:${idHex}`);
 				this._stuckChannelTracker.delete(`errored:${idHex}`);
@@ -51178,13 +51413,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							// itself, so the monitor of the close swept to an
 							// address the wallet does not scan; the funding key
 							// stays the fallback for a node with no destination.
-							this._forceCloseWithReason(
+							const result = this._forceCloseWithReason(
 								channelId,
 								this.getSweepDestinationScript(),
 								this.resolveForceCloseFeeRatePerVbyte(),
 								'REESTABLISH_TIMEOUT_FORCE_CLOSED'
 							);
 							this._stuckChannelTracker.delete(reestablishKey);
+							if (
+								this.heldStuckCloseRefused(
+									state,
+									channelId,
+									'REESTABLISH_TIMEOUT_FORCE_CLOSED',
+									result
+								)
+							) {
+								continue;
+							}
 							this.emit('node:error', {
 								code: 'REESTABLISH_TIMEOUT_FORCE_CLOSED',
 								channelId,
@@ -51235,13 +51480,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							// retires the channel instead.
 						} else {
 							try {
-								this._forceCloseWithReason(
+								const result = this._forceCloseWithReason(
 									channelId,
 									this.getSweepDestinationScript(),
 									this.resolveForceCloseFeeRatePerVbyte(),
 									'ERRORED_TIMEOUT_FORCE_CLOSED'
 								);
 								this._stuckChannelTracker.delete(erroredKey);
+								if (
+									this.heldStuckCloseRefused(
+										state,
+										channelId,
+										'ERRORED_TIMEOUT_FORCE_CLOSED',
+										result
+									)
+								) {
+									continue;
+								}
 								this.emit('node:error', {
 									code: 'ERRORED_TIMEOUT_FORCE_CLOSED',
 									channelId,
@@ -51287,13 +51542,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						// Force close the stuck channel, to the wallet destination
 						// as the reestablishment timeout above (issue #2247).
 						try {
-							this._forceCloseWithReason(
+							const result = this._forceCloseWithReason(
 								channelId,
 								this.getSweepDestinationScript(),
 								this.resolveForceCloseFeeRatePerVbyte(),
 								'STUCK_CHANNEL_FORCE_CLOSED'
 							);
 							this._stuckChannelTracker.delete(shutdownKey);
+							if (
+								this.heldStuckCloseRefused(
+									state,
+									channelId,
+									'STUCK_CHANNEL_FORCE_CLOSED',
+									result
+								)
+							) {
+								continue;
+							}
 							this.emit('node:error', {
 								code: 'STUCK_CHANNEL_FORCE_CLOSED',
 								channelId,

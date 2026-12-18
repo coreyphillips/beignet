@@ -505,6 +505,13 @@ function entryOf(
 	return fx.channel().getFullState().unconfirmedSpliceTxs![0];
 }
 
+/** The entry's kept signatures deleted, as on a row adopted before them. */
+function forgetKept(fx: IFixture): void {
+	const kept = writableState(fx.channel()).unconfirmedSpliceTxs![0].previous!;
+	delete kept.remoteCommitmentSignature;
+	delete kept.remoteHtlcSignatures;
+}
+
 async function blocks(fx: IFixture, ...heights: number[]): Promise<void> {
 	for (const h of heights) {
 		elapse(fx.alice);
@@ -553,10 +560,11 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 				fx.spliceTxid
 			} was adopted but can never confirm: input 1 was spent by ${fx.conflict.getId()} at height 195. ` +
 				'The node no longer rebroadcasts it and the channel signs no new commitments until the chain shows the splice. ' +
-				`No commitment on the earlier funding ${display(
+				// The adoption kept the earlier commitment and nothing moved
+				// since: the exit is open (part c), and the sentence says so.
+				`Our commitment on the earlier funding ${display(
 					fx.f0Txid
-				)} is safe for this node to publish; its funds come back through the peer's close of that funding, the chain taking the splice, or the peer's cooperation. ` +
-				'HTLCs on this channel are lost unless the peer closes the earlier funding or cooperates.'
+				)} is safe for this node to publish: a force close of this channel, the operator's or an automatic one, publishes it there, and the HTLCs on it are claimed on chain.`
 		);
 		expect(fx.seen.conflicted).to.have.length(1);
 		expect(fx.seen.conflicted[0]).to.include({
@@ -845,7 +853,7 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 			height: 195,
 			previousFundingTxid: display(fx.f0Txid),
 			previousFundingOutputIndex: 0,
-			exit: 'none'
+			exit: 'earlier-funding-close'
 		});
 		expect(info.htlcUsable).to.equal(false);
 		expect(info.spendableOutboundMsat).to.equal(0n);
@@ -1104,6 +1112,9 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 				const raw = writableState(f.channel());
 				raw.state = ChannelState.FORCE_CLOSED;
 				raw.closeSpendsFundingTxid = Buffer.from(f.splice.getHash());
+				// No signatures kept: the start re-drives nothing onto the
+				// earlier funding (part c), and the close stays listed.
+				forgetKept(f);
 			});
 			const r = restart(fx, 2248_052, dbPath, 200);
 			const ch = r.alice.getChannelManager().getChannel(fx.channelId)!;
@@ -1602,10 +1613,13 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 		// Five deep at adoption: no hold yet.
 		const fx = await adopt(2248_091, { history: conflictAt(196) });
 		expect(fx.channel().fundingConflict()).to.equal(null);
-		// A close of ours on the splice's output, before the hold.
+		// A close of ours on the splice's output, before the hold. Its entry
+		// kept no signatures, so the hold re-drives nothing onto the earlier
+		// funding (part c) and the stale close is what the hold voids.
 		const raw = writableState(fx.channel());
 		raw.state = ChannelState.FORCE_CLOSED;
 		raw.closeSpendsFundingTxid = Buffer.from(fx.splice.getHash());
+		forgetKept(fx);
 		const commitment = spendOf(fx.spliceTxid, 0);
 		const child = spendOf(commitment.getId(), 1);
 		const unrelated = spendOf(crypto.randomBytes(32).toString('hex'), 0);

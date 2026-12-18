@@ -398,6 +398,26 @@ function hold(ch: Channel, spliceTxid: string): void {
 	expect(ch.markAdoptedSpliceConflicted(spliceTxid, CONFLICT)).to.equal(true);
 }
 
+/**
+ * The entry's kept signatures deleted, as on a row adopted before they were
+ * kept: no commitment on the earlier funding is then safe to publish, and
+ * every force close stays refused (part c opens that exit otherwise).
+ */
+function forgetKept(ch: Channel): void {
+	const kept = writableState(ch).unconfirmedSpliceTxs![0].previous!;
+	delete kept.remoteCommitmentSignature;
+	delete kept.remoteHtlcSignatures;
+}
+
+/** b2's force close refusal with part c's reason for a row with no kept signatures. */
+function forceCloseRefusal(C: string, earlier: string): string {
+	return (
+		`Cannot force close: ${C}, so a commitment on it cannot be mined; ` +
+		`no commitment on the earlier funding ${earlier} is safe to publish ` +
+		'(its signature was not kept (adopted before this version))'
+	);
+}
+
 /** Section 3's core text C. */
 function core(spliceTxid: string, c = CONFLICT): string {
 	return (
@@ -707,6 +727,7 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		const s = setup(2248_201);
 		const { p } = s;
 		hold(p.oCh, s.spliceTxid);
+		forgetKept(p.oCh);
 		const C = core(s.spliceTxid);
 		const before = rowOf(p.oCh);
 		const sent = p.wire.from('o').length;
@@ -771,7 +792,7 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		const plan = p.oCh.prepareForceClose(signerOf(p.om, p.oCh));
 		expect(plan.ok).to.equal(false);
 		expect((plan as { error: string }).error).to.equal(
-			`Cannot force close: ${C}, so a commitment on it cannot be mined`
+			forceCloseRefusal(C, display(p.f0Txid))
 		);
 
 		expect(changedFields(p.oCh, before), 'nothing written').to.deep.equal([]);
@@ -1662,6 +1683,7 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 	it("r5 the deadline backstops hold with HTLC_DEADLINE_HELD kind funding-conflict; 'user' and acceptStaleStateRisk refused", async () => {
 		const n = await nodes(2248_251);
 		const C = await fullHold(n);
+		forgetKept(n.channel());
 		// An offered HTLC of ours long past its expiry, its removal never signed.
 		const hash = crypto.randomBytes(32);
 		writableState(n.channel()).htlcs.set('offered-77', {
@@ -1745,7 +1767,7 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		expect(n.channel().getState()).to.equal(ChannelState.NORMAL);
 
 		// The operator's force close, with or without the acknowledgement.
-		const refused = `Cannot force close: ${C}, so a commitment on it cannot be mined`;
+		const refused = forceCloseRefusal(C, n.f0);
 		const user = n.alice.forceCloseChannel(n.channelId, DEST);
 		expect(user).to.deep.equal({ ok: false, error: refused });
 		const bn = Object.create(BeignetNode.prototype) as BeignetNode;
@@ -1890,6 +1912,7 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 	it('r5 the stuck scan skips a held channel, claims no close and drops its trackers, so a lifted hold brings no close', async () => {
 		const n = await nodes(2248_252);
 		await fullHold(n);
+		forgetKept(n.channel());
 		n.alice.getChannelManager().handlePeerDisconnected(n.bob.getNodeId());
 		expect(n.channel().getState()).to.equal(ChannelState.AWAITING_REESTABLISH);
 		const tracker = (
@@ -1995,6 +2018,7 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		const closed = n.alice.forceCloseChannel(n.channelId, DEST);
 		expect(closed.ok, closed.error ?? '').to.equal(true);
 		expect(n.channel().getState()).to.equal(ChannelState.FORCE_CLOSED);
+		forgetKept(n.channel());
 		const C = await fullHold(n);
 		const cm = n.alice.getChannelManager();
 		const ch = n.channel();
@@ -2014,9 +2038,7 @@ describe('An adopted zero-conf splice that can never confirm: the refusals (issu
 		const errorsBefore = n.errors.length;
 		cm.rearmCommitmentCpfp(n.channelId, 10, 5);
 		await tick(80);
-		expect(plans).to.deep.equal([
-			`Cannot force close: ${C}, so a commitment on it cannot be mined`
-		]);
+		expect(plans).to.deep.equal([forceCloseRefusal(C, n.f0)]);
 		expect(broadcasts).to.deep.equal([]);
 		expect(errors).to.deep.equal([]);
 		expect(n.errors.length).to.equal(errorsBefore);

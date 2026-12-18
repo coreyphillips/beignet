@@ -398,8 +398,10 @@ export interface ChannelInfo {
 	 * its inputs is six deep (issue #2248). `htlcUsable` is then false and
 	 * `maxSendableSats` 0; `state` is unchanged. Txids in display order.
 	 * `closeOnSplice` names a channel already force closed by a commitment
-	 * on a dead splice's output, which can never confirm. `exit` is `'none'`
-	 * while no exit is safe for this node to publish.
+	 * on a dead splice's output, which can never confirm. `exit` is
+	 * `'earlier-funding-close'` while our commitment on the earlier funding is
+	 * provably safe to publish, and every force close then publishes it
+	 * there; otherwise `'none'`, with what blocks it in `exitBlockedBy`.
 	 */
 	fundingConflict?: {
 		spliceTxid: TxidHex;

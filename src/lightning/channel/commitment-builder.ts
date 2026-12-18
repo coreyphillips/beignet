@@ -1664,6 +1664,35 @@ export function verifyRemoteHtlcSignatures(
 	// number's commitment re-anchored on the new funding and pass it explicitly.
 	const nextCommitNum = commitmentNumber ?? state.localCommitmentNumber + 1n;
 	const built = buildLocalCommitment(state, perCommitmentPoint, nextCommitNum);
+	// Same rate as the LOCAL commitment these HTLC txs spend from
+	// (buildLocalCommitment above).
+	return verifyRemoteHtlcSignaturesOver(
+		state,
+		built,
+		perCommitmentPoint,
+		htlcSignatures,
+		getLocalCommitmentFeeRate(state)
+	);
+}
+
+/**
+ * Verify the remote's HTLC signatures against the HTLC outputs of a local
+ * commitment the caller already built, at the feerate it was built at
+ * (issue #2248). verifyRemoteHtlcSignatures rebuilds the plain commitment
+ * itself; a force close publishes the signedLocal rebuild it witnessed,
+ * which keeps an HTLC the peer removed in a round it never signed, so the
+ * signatures have to be asked about those bytes.
+ *
+ * @returns true if all signatures are valid
+ */
+export function verifyRemoteHtlcSignaturesOver(
+	state: IChannelState,
+	built: IBuiltCommitment,
+	perCommitmentPoint: Buffer,
+	htlcSignatures: Buffer[],
+	feeratePerKw: number
+): boolean {
+	if (!state.remoteBasepoints) return false;
 	const { htlcs, htlcOriginalIndices } = built.result.outputMap;
 
 	// Signature count must match HTLC output count
@@ -1685,9 +1714,6 @@ export function verifyRemoteHtlcSignatures(
 	// Remote's HTLC pubkey on our local commitment
 	const remoteHtlcPubkey = keys.remoteHtlcPubkey;
 
-	// Same rate as the LOCAL commitment these HTLC txs spend from
-	// (buildLocalCommitment above).
-	const feeratePerKw = getLocalCommitmentFeeRate(state);
 	const useAnchors = isAnchorChannel(state.channelType);
 	const htlcSuccessWeight = useAnchors
 		? HTLC_SUCCESS_WEIGHT_ANCHORS
