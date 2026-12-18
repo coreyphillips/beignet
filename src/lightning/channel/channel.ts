@@ -199,7 +199,6 @@ import type {
 import {
 	EARLIER_SIGNATURE_EXPORT_REFUSED,
 	EARLIER_SIGNATURE_IMPORT_REFUSED,
-	committedChannelFeeRate,
 	earlierFundingInput,
 	earlierFundingLeg,
 	laterEntryRecorded,
@@ -265,6 +264,7 @@ import {
 	verifyRemoteHtlcSignaturesOver,
 	verifyRemoteHtlcSignaturesTaproot,
 	funderCommitmentCostSats,
+	committedFeeRate,
 	getCommitmentFeeRate,
 	getLocalCommitmentFeeRate,
 	getRemoteCommitmentFeeRate,
@@ -10020,8 +10020,10 @@ export class Channel {
 	 *    then the operator's, the first our own signature on that input
 	 *    verifies at;
 	 * 6. the split of (value - F1) * 1000 msat: the operator's alone, or
-	 *    "all ours" then "all theirs", each only when our own cached
-	 *    signature covers the peer's earlier commitment rebuilt from it;
+	 *    "all ours" or "all theirs", taken only when our own cached
+	 *    signature covers the peer's earlier commitment rebuilt from it and
+	 *    not from the other (both main outputs trimmed under each leaves
+	 *    neither pinned);
 	 * 7. the exit's gate on a candidate row carrying the record, at the
 	 *    live rate and then the committed one.
 	 *
@@ -10167,7 +10169,10 @@ export class Channel {
 				: [...new Set([sum, 0n])]
 						.map(record)
 						.filter((r) => ourCachedSignatureCovers(candidate(r)));
-		if (splits.length === 0) {
+		// Both defaults covered: the peer's earlier commitment does not tell
+		// them apart (both its main outputs trimmed under each), so our cache
+		// pins neither. A zero sum is one split, tried once.
+		if (splits.length !== 1) {
 			return refuse(
 				'the split of the earlier funding is not pinned; give localOffsetMsat from your own records of the splice'
 			);
@@ -10177,7 +10182,7 @@ export class Channel {
 		const rates = [
 			...new Set([
 				getLocalCommitmentFeeRate(state, true),
-				committedChannelFeeRate(state)
+				committedFeeRate(state)
 			])
 		];
 		const lease = state.lastSignedCommitLeaseBlockheight;
@@ -10214,12 +10219,19 @@ export class Channel {
 		}
 
 		// The write: the typed record, then the caller's durable write of
-		// the row, restored in memory when that does not commit.
+		// the row, restored in memory when that does not commit, a throw
+		// included.
 		const before = this._state.unconfirmedSpliceTxs;
 		this._state.unconfirmedSpliceTxs = entries.map((e, i) =>
 			i === 0 ? { ...e, previous: chosen! } : e
 		);
-		if (reads.commit && !reads.commit()) {
+		let committed: boolean;
+		try {
+			committed = !reads.commit || reads.commit();
+		} catch {
+			committed = false;
+		}
+		if (!committed) {
 			this._state.unconfirmedSpliceTxs = before;
 			return refuse('the write did not commit; nothing was imported');
 		}

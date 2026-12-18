@@ -240,6 +240,11 @@ export interface IOfflineImportResult {
 	/** On a re-driven close: whether it was seen to reach the network. */
 	broadcast?: boolean;
 	commitmentTxid?: string;
+	/**
+	 * Why the re-driven close was not seen to go out: the node's last
+	 * broadcast error, else the rebroadcast's.
+	 */
+	broadcastError?: string;
 	/** What to run when the re-driven close was not seen to go out. */
 	nextStep?: string;
 }
@@ -320,7 +325,7 @@ export async function runOfflineImportEarlierSignature(
 			err.code === BeignetErrorCode.CHAIN_NOT_SYNCED
 		) {
 			return unavailable(
-				`The chain watcher did not start in this run (${err.message})`
+				`The funding watches were not read in this run (${err.message})`
 			);
 		}
 		return refusalOf(err);
@@ -329,9 +334,12 @@ export async function runOfflineImportEarlierSignature(
 
 	const deadline = now() + opts.broadcastTimeoutMs;
 	let txid: string | undefined;
+	let rebroadcastError: string | undefined;
 	for (;;) {
 		const again = await node.rebroadcastClose(channelId);
-		if (again.ok) {
+		if (!again.ok) {
+			rebroadcastError = again.error;
+		} else {
 			txid = again.txid ?? txid;
 			if (again.broadcastOk === true) {
 				return {
@@ -347,12 +355,15 @@ export async function runOfflineImportEarlierSignature(
 		if (now() >= deadline) break;
 		await sleep(opts.rebroadcastMs);
 	}
+	// Why it was not seen, as the offline force close names it.
+	const reason = opts.lastBroadcastError?.() ?? rebroadcastError;
 	return {
 		ok: true,
 		result: {
 			...imported,
 			broadcast: false,
 			...(txid !== undefined ? { commitmentTxid: txid } : {}),
+			...(reason !== undefined ? { broadcastError: reason } : {}),
 			nextStep: `beignet channel forceclose ${channelId} --offline`
 		}
 	};

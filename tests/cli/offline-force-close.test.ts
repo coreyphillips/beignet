@@ -310,6 +310,7 @@ function fakeImportNode(
 		redriven?: boolean;
 		refuse?: BeignetError;
 		broadcastAt?: number;
+		rebroadcastError?: string;
 	} = {}
 ): IOfflineEarlierSignatureNode & {
 	imports: Array<{ at: number; file: unknown; operator: unknown }>;
@@ -345,10 +346,14 @@ function fakeImportNode(
 		},
 		rebroadcastClose: async (): Promise<{
 			ok: boolean;
+			error?: string;
 			txid?: string;
 			broadcastOk?: boolean;
 		}> => {
 			fake.rebroadcasts++;
+			if (setup.rebroadcastError) {
+				return { ok: false, error: setup.rebroadcastError };
+			}
 			return {
 				ok: true,
 				txid: TXID,
@@ -431,10 +436,9 @@ describe('runOfflineImportEarlierSignature and runOfflineExportEarlierSignature 
 			timing
 		);
 		expect(refused.error?.code).to.equal('ELECTRUM_UNAVAILABLE');
-		expect(refused.error?.message).to.include(
-			'the chain watcher did not start in this run'
+		expect(refused.error?.message).to.match(
+			/^The funding watches were not read in this run \(the chain watcher did not start in this run\), so nothing was imported/
 		);
-		expect(refused.error?.message).to.match(/nothing was imported/);
 	});
 
 	it("reports the engine's refusal under its own code", async () => {
@@ -504,6 +508,70 @@ describe('runOfflineImportEarlierSignature and runOfflineExportEarlierSignature 
 			}
 		});
 		expect(node.rebroadcasts).to.equal(7);
+	});
+
+	it("a re-driven close never seen carries the node's last broadcast error, else the rebroadcast's (diff review N7)", async () => {
+		const refused = fakeImportNode(clock, {
+			redriven: true,
+			rebroadcastError: 'Close rebuild refused'
+		});
+		expect(
+			await runOfflineImportEarlierSignature(
+				refused,
+				CHANNEL,
+				FILE,
+				undefined,
+				timing
+			)
+		).to.deep.equal({
+			ok: true,
+			result: {
+				...IMPORTED,
+				redriven: true,
+				broadcast: false,
+				broadcastError: 'Close rebuild refused',
+				nextStep: `beignet channel forceclose ${CHANNEL} --offline`
+			}
+		});
+		// Both: the node's own error first, as the offline force close
+		// names it.
+		clock.t = 0;
+		const both = fakeImportNode(clock, {
+			redriven: true,
+			rebroadcastError: 'Close rebuild refused'
+		});
+		expect(
+			(
+				await runOfflineImportEarlierSignature(both, CHANNEL, FILE, undefined, {
+					...timing,
+					lastBroadcastError: () => 'min relay fee not met'
+				})
+			).result
+		).to.include({ broadcastError: 'min relay fee not met' });
+		clock.t = 0;
+		const rejected = fakeImportNode(clock, { redriven: true });
+		expect(
+			await runOfflineImportEarlierSignature(
+				rejected,
+				CHANNEL,
+				FILE,
+				undefined,
+				{
+					...timing,
+					lastBroadcastError: () => 'min relay fee not met'
+				}
+			)
+		).to.deep.equal({
+			ok: true,
+			result: {
+				...IMPORTED,
+				redriven: true,
+				broadcast: false,
+				commitmentTxid: TXID,
+				broadcastError: 'min relay fee not met',
+				nextStep: `beignet channel forceclose ${CHANNEL} --offline`
+			}
+		});
 	});
 
 	it('the export answers the file, or the refusal under its code', () => {

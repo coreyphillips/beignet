@@ -11087,7 +11087,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * `operator` carries the operator's own values (the earlier funding's
 	 * satoshis, our offset in msat as a signed decimal string), never read
 	 * from the file. An unknown channel is CHANNEL_NOT_FOUND; a node whose
-	 * chain watcher did not start in this run is CHAIN_NOT_SYNCED; every
+	 * chain watcher did not start in this run, or whose restored funding
+	 * watches were not read within the wait, is CHAIN_NOT_SYNCED; every
 	 * other refusal is EARLIER_SIGNATURE_IMPORT_REFUSED with the engine's
 	 * text. `redriven` is true when a close of this channel already on the
 	 * dead splice is being moved onto the earlier funding.

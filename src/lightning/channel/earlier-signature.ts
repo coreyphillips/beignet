@@ -17,7 +17,6 @@ import { verifyCommitmentSignature } from '../keys/signer';
 import { previousFundingView } from './channel-helpers';
 import type { IChannelState, ISplicePreviousFunding } from './channel-state';
 import { buildRemoteCommitment } from './commitment-builder';
-import { ChannelRole } from './types';
 
 /**
  * The peer's export (issue #2248, d): its cached signatures over our
@@ -331,18 +330,6 @@ export function ourCachedSignatureCovers(
 	} catch {
 		return false;
 	}
-}
-
-/**
- * The last committed channel feerate, as commitment-builder's
- * committedFeeRate reads it: the opener's own, the acceptor's peer's.
- */
-export function committedChannelFeeRate(
-	state: Readonly<IChannelState>
-): number {
-	return state.role === ChannelRole.OPENER
-		? state.localConfig.feeratePerKw
-		: state.remoteConfig.feeratePerKw;
 }
 
 /** Whether a later entry's record has what the view sums. */

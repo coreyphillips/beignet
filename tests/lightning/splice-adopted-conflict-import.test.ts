@@ -21,6 +21,7 @@
 
 import { expect } from 'chai';
 import crypto from 'crypto';
+import sinon from 'sinon';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -1284,6 +1285,20 @@ describe('An adopted zero-conf splice that can never confirm: the import of the 
 			file,
 			`the earlier funding is already spent by ${peerClose.getId()}`
 		);
+		// A caller's own chain facts (outside the type) never replace the
+		// manager's (diff review N5).
+		const before = rowOf(p.oCh);
+		expect(
+			p.om.importEarlierSignature(p.id, file, undefined, {
+				chainFundingSatoshis: F0_SATS,
+				chain: { recordedFundingSpend: null }
+			} as never)
+		).to.deep.equal({
+			ok: false,
+			error:
+				IMPORT + `the earlier funding is already spent by ${peerClose.getId()}`
+		});
+		expect(rowOf(p.oCh)).to.equal(before);
 	});
 
 	it('i2 the retired record (R4): after a full round both caches sign later numbers; nothing verifies at ours', () => {
@@ -1439,6 +1454,155 @@ describe('An adopted zero-conf splice that can never confirm: the import of the 
 				exit: 'earlier-funding-close'
 			});
 		}
+	});
+
+	it("i2 the kept splice's script: neither key ours, or ours twice, is refused at the leg or the key, and our own signature does not verify over a script it did not sign", () => {
+		const { p } = setup(2248_431);
+		hold(p.oCh);
+		forgetRecord(p.oCh);
+		const file = exportOf(p.am, p.id);
+		const w = writableState(p.oCh);
+		const entry = w.unconfirmedSpliceTxs![0];
+		const leg = w.preSpliceSpendWatches![0];
+		const input = bitcoin.Transaction.fromHex(entry.txHex).ins.findIndex(
+			(i) => display(i.hash) === leg.txid && i.index === leg.outputIndex
+		);
+		expect(input).to.be.greaterThan(-1);
+		const ours = Buffer.from(w.localBasepoints.fundingPubkey);
+		const theirs = Buffer.from(file.fundingPubkey, 'hex');
+		// The kept splice and the leg made to agree on a script of these keys.
+		const script = (k1: Buffer, k2: Buffer): void => {
+			const witnessScript = bitcoin.script.compile([
+				bitcoin.opcodes.OP_2,
+				k1,
+				k2,
+				bitcoin.opcodes.OP_2,
+				bitcoin.opcodes.OP_CHECKMULTISIG
+			]);
+			const tx = bitcoin.Transaction.fromHex(entry.txHex);
+			const kept = tx.ins[input].witness;
+			tx.ins[input].witness = [kept[0], kept[1], kept[2], witnessScript];
+			w.unconfirmedSpliceTxs = [
+				{ ...entry, txHex: tx.toHex() },
+				...w.unconfirmedSpliceTxs!.slice(1)
+			];
+			w.preSpliceSpendWatches = [
+				{
+					...leg,
+					script: bitcoin.payments
+						.p2wsh({ redeem: { output: witnessScript } })
+						.output!.toString('hex')
+				}
+			];
+		};
+		script(theirs, getPublicKey(crypto.randomBytes(32)));
+		refused(
+			p.oCh,
+			p.om,
+			p.id,
+			file,
+			'the splice does not spend the earlier funding as recorded'
+		);
+		script(ours, ours);
+		refused(
+			p.oCh,
+			p.om,
+			p.id,
+			file,
+			"the export's funding key is not the earlier funding's"
+		);
+		refused(
+			p.oCh,
+			p.om,
+			p.id,
+			{ ...file, fundingPubkey: hex(ours) },
+			'the earlier funding value does not match our own signature on the splice (tried 1000000)'
+		);
+	});
+
+	it("i3 both main outputs of the peer's earlier commitment trimmed under both defaults: our cache covers both, so neither is pinned, and the operator's split imports", () => {
+		const p = pair(2248_487);
+		// The acceptor holds 12,000 sat, settled while the dust limits are
+		// the defaults. Then its dust limit is raised to 20,000 sat on both
+		// rows, with no reserves, and the opener keeps 18,000 sat beside one
+		// large HTLC (20,000 after the splice-in, the reserve at the new
+		// capacity). The opener pays the commitment fee and the anchors, so
+		// with a splice-in of 2,000 sat on either side both main outputs of the
+		// acceptor's earlier commitment stay trimmed, and it is the same
+		// transaction under both defaults.
+		const preA = crypto.randomBytes(32);
+		expect(
+			p.om.addHtlc(
+				p.id,
+				12_000_000n,
+				sha(preA),
+				500_000,
+				crypto.randomBytes(1366)
+			).ok
+		).to.equal(true);
+		expect(p.am.fulfillHtlc(p.id, 0n, preA).ok).to.equal(true);
+		const o = writableState(p.oCh);
+		const a = writableState(p.aCh);
+		o.localConfig = { ...o.localConfig, channelReserveSatoshis: 0n };
+		o.remoteConfig = {
+			...o.remoteConfig,
+			channelReserveSatoshis: 0n,
+			dustLimitSatoshis: 20_000n
+		};
+		a.localConfig = {
+			...a.localConfig,
+			channelReserveSatoshis: 0n,
+			dustLimitSatoshis: 20_000n
+		};
+		a.remoteConfig = { ...a.remoteConfig, channelReserveSatoshis: 0n };
+		const added = p.om.addHtlc(
+			p.id,
+			970_000_000n,
+			sha(crypto.randomBytes(32)),
+			500_100,
+			crypto.randomBytes(1366)
+		);
+		expect(added.ok, added.ok ? '' : added.error).to.equal(true);
+		spliceIn(p, 2_000n, 'dust-2248_487');
+		hold(p.oCh);
+		const original = forgetRecord(p.oCh);
+		expect(original.localOffsetMsat).to.equal(-2_000_000n);
+		expect(original.remoteOffsetMsat).to.equal(0n);
+		const file = exportOf(p.am, p.id);
+		refused(p.oCh, p.om, p.id, file, NOT_PINNED);
+		expect(
+			importOn(p.om, p.id, file, {
+				localOffsetMsat: original.localOffsetMsat.toString()
+			})
+		).to.deep.include({ ok: true, splitSource: 'operator' });
+		expect(keptOf(p.oCh)).to.deep.equal(original);
+	});
+
+	it('i4 a durable write that throws is one that did not commit: the row is restored and the import refuses (diff review N4)', () => {
+		const { p } = setup(2248_489);
+		hold(p.oCh);
+		forgetRecord(p.oCh);
+		const file = exportOf(p.am, p.id);
+		const before = rowOf(p.oCh);
+		let asked = 0;
+		expect(
+			p.om.importEarlierSignature(p.id, file, undefined, {
+				chainFundingSatoshis: F0_SATS,
+				commit: (): boolean => {
+					asked++;
+					expect(
+						keptOf(p.oCh).remoteCommitmentSignature,
+						'written before the commit'
+					).to.not.equal(undefined);
+					throw new Error('the journal is unreachable');
+				}
+			})
+		).to.deep.equal({
+			ok: false,
+			error: IMPORT + 'the write did not commit; nothing was imported'
+		});
+		expect(asked).to.equal(1);
+		expect(rowOf(p.oCh)).to.equal(before);
 	});
 
 	it('i4 on the node: the value read from the chain, the write committed and kept across a restart, the listing and the balance; a write that does not commit leaves the row as it was', async () => {
@@ -1624,6 +1788,39 @@ describe('An adopted zero-conf splice that can never confirm: the import of the 
 		expect(
 			await stopping.importEarlierSignature(crypto.randomBytes(32), {})
 		).to.deep.equal(stopped);
+
+		// The wait the 60 s timer ends, not the read: answered as unread
+		// (diff review N3).
+		const clock = sinon.useFakeTimers({
+			now: Date.now(),
+			toFake: ['setTimeout', 'clearTimeout']
+		});
+		let late: LightningNode | undefined;
+		try {
+			const slow = new ChainBackend(200);
+			slow.subscribeToHeaders = (): Promise<void> => new Promise(() => {});
+			late = new LightningNode({
+				...makeNodeConfig(TAG, 2248_496),
+				chainBackend: slow
+			});
+			let answered: unknown;
+			void late
+				.importEarlierSignature(crypto.randomBytes(32), {})
+				.then((r) => (answered = r));
+			await clock.tickAsync(59_000);
+			expect(answered, 'still waiting').to.equal(undefined);
+			await clock.tickAsync(1_000);
+			expect(answered).to.deep.equal({
+				ok: false,
+				error:
+					IMPORT +
+					'the restored funding watches were not read within 60 s; try again once the chain watcher has read them',
+				code: 'FUNDINGS_UNREAD'
+			});
+		} finally {
+			clock.restore();
+			late?.destroy();
+		}
 
 		const failing = new ChainBackend(200);
 		failing.subscribeToHeaders = async (): Promise<void> => {

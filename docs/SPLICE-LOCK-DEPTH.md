@@ -558,10 +558,12 @@ funding signature: <reason>` and writing nothing:
    own signature on the splice (tried <v>[, <v>])`).
 6. The split of `(earlier value - spliced capacity) * 1000` msat, the spliced
    capacity being the next entry's earlier value when a later splice sits on
-   top: the operator's `localOffsetMsat` alone, or else "all ours" then "all
-   theirs", each taken only when our own cached signature covers the peer's
-   earlier commitment rebuilt from it (`the split of the earlier funding is
-   not pinned; give localOffsetMsat from your own records of the splice`).
+   top: the operator's `localOffsetMsat` alone, or else "all ours" or "all
+   theirs", taken only when our own cached signature covers the peer's
+   earlier commitment rebuilt from it and not from the other. When it covers
+   both (both main outputs of that commitment trimmed under each), neither
+   is pinned (`the split of the earlier funding is not pinned; give
+   localOffsetMsat from your own records of the splice`).
 7. The exit's gate on the channel with that record, at the live feerate and
    then the committed one. Its reasons pass through (`the earlier funding is
    already spent by <txid>`); when nothing passes, `no candidate earlier
@@ -571,9 +573,12 @@ funding signature: <reason>` and writing nothing:
 
 The record is written with the feerate it verified at, in one durable write
 of the row; a write that does not commit is undone (`the write did not
-commit; nothing was imported`). A node stopped meanwhile answers `the node
-stopped before its funding watches read`, and one whose chain watcher did not
-start in this run refuses (`CHAIN_NOT_SYNCED`). The answer is `{ imported:
+commit; nothing was imported`), a write that throws included. A node stopped
+meanwhile answers `the node stopped before its funding watches read`. One
+whose chain watcher did not start in this run, or whose restored funding
+watches were not read within the minute the import waits (`the restored
+funding watches were not read within 60 s; try again once the chain watcher
+has read them`), refuses (`CHAIN_NOT_SYNCED`). The answer is `{ imported:
 true, exit: 'earlier-funding-close', localCommitmentNumber, redriven }`, and
 the node logs `earlier_signature_imported`.
 
@@ -594,9 +599,11 @@ the automatic closes (the stuck-channel scan, the HTLC backstops) may close
 it on the earlier funding at the next block, as for any row whose exit is
 open. A row already force closed on the dead splice is re-driven onto the
 earlier funding at once. With `--offline` the import waits for Electrum (a
-minute, importing nothing without it) and, on such a row, for the re-driven
-close to reach the network; if it is not seen, it answers `broadcast: false`
-and names `beignet channel forceclose <id> --offline` as the next step.
+minute, importing nothing without it, or when the funding watches were not
+read) and, on such a row, for the re-driven close to reach the network; if it
+is not seen, it answers `broadcast: false` with `broadcastError` (the last
+broadcast error) and names `beignet channel forceclose <id> --offline` as the
+next step.
 
 ### What the node reports
 

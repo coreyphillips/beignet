@@ -13483,19 +13483,35 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	/**
 	 * afterRestoredFundingsRead for a caller that has to answer (issue
-	 * #2248, d): `'read'` once the restored funding watches have read, or
-	 * the same wait has run out, at once without a chain watcher; `'unread'`
-	 * when the chain watcher's start in this run failed, so nothing was or
-	 * will be read; `'stopped'` when the node is destroyed first.
+	 * #2248, d): `'read'` once the restored funding watches have read, at
+	 * once without a chain watcher; `'unread'` when the chain watcher's start
+	 * in this run failed, so nothing was or will be read; `'timedOut'` when
+	 * the same wait ran out before the reads settled; `'stopped'` when the
+	 * node is destroyed first.
 	 */
-	private awaitRestoredFundingsRead(): Promise<'read' | 'unread' | 'stopped'> {
+	private awaitRestoredFundingsRead(): Promise<
+		'read' | 'unread' | 'timedOut' | 'stopped'
+	> {
 		if (this._destroyed) return Promise.resolve('stopped');
+		const armed = this.restoredFundingsRead;
+		// Registered before the wait's own race, so it is set first when the
+		// reads settle.
+		let settled = !armed;
+		void armed?.then(() => {
+			settled = true;
+		});
 		return new Promise((resolve) => {
 			const stop = (): void => resolve('stopped');
 			this._restoredReadStops.add(stop);
 			this.afterRestoredFundingsRead(() => {
 				this._restoredReadStops.delete(stop);
-				resolve(this._chainWatcherStartFailed ? 'unread' : 'read');
+				resolve(
+					this._chainWatcherStartFailed
+						? 'unread'
+						: settled
+						? 'read'
+						: 'timedOut'
+				);
 			});
 		});
 	}
@@ -16855,6 +16871,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return {
 				ok: false,
 				error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the chain watcher did not start in this run, so no funding watch was read; restart the node once Electrum answers`,
+				code: 'FUNDINGS_UNREAD'
+			};
+		}
+		// The wait ran out with the restored reads still pending: a spend of
+		// the earlier funding made while the node was down may be unrecorded.
+		if (read === 'timedOut') {
+			return {
+				ok: false,
+				error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the restored funding watches were not read within ${Math.round(
+					RESTORED_FUNDINGS_READ_WAIT_MS / 1000
+				)} s; try again once the chain watcher has read them`,
 				code: 'FUNDINGS_UNREAD'
 			};
 		}

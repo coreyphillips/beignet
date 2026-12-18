@@ -7366,7 +7366,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			file,
 			operator,
 			this.signerFor(channel, true),
-			{ chain: this._forceCloseChainFacts(idHex), ...reads }
+			// The manager's own chain facts, after the caller's reads: a
+			// caller's `chain` never replaces them.
+			{ ...reads, chain: this._forceCloseChainFacts(idHex) }
 		);
 	}
 
