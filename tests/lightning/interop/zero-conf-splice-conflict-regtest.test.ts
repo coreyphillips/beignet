@@ -816,6 +816,10 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 
 	it('exit: an HTLC each way across the splice and a fulfil during the hold; alice closes on the earlier funding, it confirms, and every output is spent', async () => {
 		const tag = `zcsc-exit-${Date.now()}`;
+		// The claims of an anchor channel carry no fee of their own: the
+		// wallet attaches a coin to each. Stock the pool before the open,
+		// while no splice is in the mempool for these blocks to take.
+		await provider.prefundFeeInputs(8, 100_000);
 		let toBob = Buffer.alloc(0);
 		let toAlice = Buffer.alloc(0);
 		const s = await stage(tag, async (alice, bob, channelId) => {
@@ -833,7 +837,18 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 			});
 			toBob = x.paymentHash;
 			toAlice = y.paymentHash;
+			// Each side sends once its balance covers the payment: bob's share
+			// of the first payment is sendable only once its removal is
+			// irrevocable on his side, after alice already saw it paid.
+			await waitFor(
+				() => spendableOf(alice, channelId) >= 30_000_000n,
+				'a sendable balance for alice'
+			);
 			alice.node.sendPayment(x.bolt11);
+			await waitFor(
+				() => spendableOf(bob, channelId) >= 20_000_000n,
+				'a sendable balance for bob'
+			);
 			bob.node.sendPayment(y.bolt11);
 			const committed = (n: INode): number =>
 				[
@@ -858,24 +873,32 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 		s.bob.backend.stop();
 		await conflict(s);
 		await waitFor(() => held(s.alice, s.channelId), 'the full hold');
+		// Up to the full hold the splice goes out on each block, as before
+		// b1; from the hold on, nothing more, through the close and sweeps.
+		const sentAtHold = sent(s.alice, s.spliceHex);
 		const info = s.alice.node
 			.listChannels()
 			.find((c) => c.channelId.equals(s.channelId))!;
 		expect(info.fundingConflict).to.include({ exit: 'earlier-funding-close' });
 
 		// Bob settles alice's payment: the preimage is taken, his
-		// commitment_signed refused, nothing revoked.
+		// commitment_signed refused, nothing revoked. Her disconnect then
+		// rolls his uncommitted fulfil back (BOLT 2) and he sends it again
+		// after each reconnect, so FULFILLED is only ever transient; the
+		// preimage stays learned and her payment completes.
 		expect(s.bob.node.settleHeldHtlc(toBob)).to.equal(true);
+		await s.alice.node.waitForPayment(toBob, 60_000);
 		const ch = (): ReturnType<
 			ReturnType<LightningNode['getChannelManager']>['getChannel']
 		> => s.alice.node.getChannelManager().getChannel(s.channelId);
-		await waitFor(
-			() =>
-				[...(ch()?.getFullState().htlcs.values() ?? [])].some(
-					(h) => h.paymentHash.equals(toBob) && h.state === 'FULFILLED'
-				),
-			'the fulfil taken during the hold'
-		);
+		expect(
+			[...(ch()?.getFullState().htlcs.values() ?? [])].some(
+				(h) =>
+					h.paymentHash.equals(toBob) &&
+					(h.state === 'COMMITTED' || h.state === 'FULFILLED')
+			),
+			'the HTLC to bob still on the channel'
+		).to.equal(true);
 		expect(ch()!.getFullState().localCommitmentNumber).to.equal(s.adoptedAt);
 
 		const closed = s.alice.node.forceCloseChannel(s.channelId, destination());
@@ -945,7 +968,10 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 			null
 		);
 		expect(await unspent(txid, toLocal), 'to_local swept').to.equal(null);
-		expect(sent(s.alice, s.spliceHex)).to.be.at.most(1);
+		expect(
+			sent(s.alice, s.spliceHex),
+			'the splice not sent again once held'
+		).to.equal(sentAtHold);
 	});
 
 	it('revoked: one payment after the adoption; held, the force close is refused with its reason', async () => {
