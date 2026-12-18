@@ -18,6 +18,7 @@ import * as fs from 'fs';
 import { createHash } from 'crypto';
 import { Console } from 'console';
 import type { BeignetNodeOptions } from './beignet-node';
+import type { IEarlierSignatureOperatorValues } from '../lightning/channel/earlier-signature';
 import {
 	BeignetNode,
 	jitReceiveRefusal,
@@ -408,6 +409,10 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// Unknown channel / wrong state / nothing recorded to rebroadcast are all
 	// problems with the caller's request, not node faults: never a 5xx.
 	REBROADCAST_FAILED: 400,
+	// Issue #2248, d: the channel's own state or the file refuses; nothing
+	// was written, and the same request is refused until that changes.
+	EARLIER_SIGNATURE_EXPORT_REFUSED: 409,
+	EARLIER_SIGNATURE_IMPORT_REFUSED: 409,
 	// A channel whose peer has shown it holds the revocation for the stored
 	// commitment (issues #905 and #915): the node's state conflicts with
 	// the request and no parameter changes the answer, so 409, not 400.
@@ -2163,6 +2168,41 @@ async function bootDaemon(
 					result.error || 'Rebroadcast failed'
 				);
 			return success({ txid: result.txid, broadcastOk: result.broadcastOk });
+		},
+		// This node's cached signature over the peer's commitment, for a held
+		// peer's import (issue #2248, d). Read only. The node checks the id
+		// (INVALID_PARAMS) and the channel (CHANNEL_NOT_FOUND); the engine's
+		// refusals are EARLIER_SIGNATURE_EXPORT_REFUSED.
+		'POST /channel/export-earlier-signature': (body) => {
+			const { channelId } = body as { channelId?: string };
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(node.exportEarlierSignature(channelId));
+		},
+		// Import the peer's export onto a channel held on a splice adopted
+		// before the earlier funding's record was kept (issue #2248, d). The
+		// operator's values ride beside the file, never in it; the engine's
+		// refusals are EARLIER_SIGNATURE_IMPORT_REFUSED.
+		'POST /channel/import-earlier-signature': async (body) => {
+			const { channelId, file, earlierFundingSatoshis, localOffsetMsat } =
+				body as {
+					channelId?: string;
+					file?: unknown;
+					earlierFundingSatoshis?: unknown;
+					localOffsetMsat?: unknown;
+				};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			const operator: Record<string, unknown> = {};
+			if (earlierFundingSatoshis !== undefined)
+				operator.earlierFundingSatoshis = earlierFundingSatoshis;
+			if (localOffsetMsat !== undefined)
+				operator.localOffsetMsat = localOffsetMsat;
+			return success(
+				await node.importEarlierSignature(
+					channelId,
+					file,
+					operator as IEarlierSignatureOperatorValues
+				)
+			);
 		},
 		// Start converting a generation 6 channel to its other type under the
 		// host's agreement (#2151 E1). The node checks the id and the

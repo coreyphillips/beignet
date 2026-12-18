@@ -4,6 +4,11 @@ export * from './validation';
 export * from './channel-actions';
 export * from './channel-state';
 export * from './channel';
+// The peer's export and the operator's values for the import (#2248, d).
+export type {
+	IEarlierSignatureExport,
+	IEarlierSignatureOperatorValues
+} from './earlier-signature';
 export * from './commitment-builder';
 export * from './channel-manager';
 export * from './zero-conf';

@@ -288,6 +288,14 @@ import type {
 	ITaprootClosingCache
 } from './channel';
 import { Channel } from './channel';
+import type {
+	IEarlierSignatureExport,
+	IEarlierSignatureOperatorValues
+} from './earlier-signature';
+import {
+	EARLIER_SIGNATURE_IMPORT_REFUSED,
+	readEarlierSignatureImport
+} from './earlier-signature';
 import { fundingConflictReason } from './channel-helpers';
 import type {
 	IAuxiliaryCommitmentData,
@@ -7298,6 +7306,69 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return channel.fundingConflictExit(
 			this.signerFor(channel, true),
 			this._forceCloseChainFacts(idHex)
+		);
+	}
+
+	/**
+	 * This side's cached signature over the peer's commitment, as the file
+	 * a held peer's import reads (issue #2248, d; Channel's
+	 * exportEarlierSignature). Read only. Null for a channel not here.
+	 */
+	exportEarlierSignature(
+		channelId: Buffer
+	):
+		| { ok: true; file: IEarlierSignatureExport }
+		| { ok: false; error: string }
+		| null {
+		const channel = this.channels.get(channelId.toString('hex'));
+		return channel ? channel.exportEarlierSignature() : null;
+	}
+
+	/**
+	 * Import the peer's export onto a held row adopted before the earlier
+	 * funding's record was kept (issue #2248, d; Channel's
+	 * importEarlierSignature), with this manager's signer and chain facts,
+	 * as the exit is asked. The file and the operator's values are checked
+	 * first, so a malformed file is refused for any channel id. `reads`
+	 * carries the chain's value of the earlier funding, read by the caller
+	 * beforehand, and `commit`, its durable write of the row. Null for a
+	 * channel not here.
+	 */
+	importEarlierSignature(
+		channelId: Buffer,
+		file: unknown,
+		operator?: IEarlierSignatureOperatorValues,
+		reads: {
+			chainFundingSatoshis?: bigint | null;
+			commit?: () => boolean;
+		} = {}
+	):
+		| {
+				ok: true;
+				localCommitmentNumber: bigint;
+				valueSource: 'chain' | 'operator';
+				splitSource: 'pinned' | 'operator';
+				feeratePerKw: number;
+		  }
+		| { ok: false; error: string }
+		| null {
+		const idHex = channelId.toString('hex');
+		const read = readEarlierSignatureImport(file, idHex, operator);
+		if (!read.ok) {
+			return {
+				ok: false,
+				error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}${read.reason}`
+			};
+		}
+		const channel = this.channels.get(idHex);
+		if (!channel) return null;
+		return channel.importEarlierSignature(
+			file,
+			operator,
+			this.signerFor(channel, true),
+			// The manager's own chain facts, after the caller's reads: a
+			// caller's `chain` never replaces them.
+			{ ...reads, chain: this._forceCloseChainFacts(idHex) }
 		);
 	}
 

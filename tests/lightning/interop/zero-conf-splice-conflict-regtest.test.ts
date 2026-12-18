@@ -23,12 +23,19 @@
  *   to_local and both HTLC outputs are spent.
  * - `revoked`: one payment after the adoption moves alice past that
  *   number; held, her force close is refused with its reason.
+ * - `import`: `exit`'s staging on a row of alice's adopted before the
+ *   earlier funding's record was kept (its `previous` deleted); held, her
+ *   exit is shut until she imports bob's export of his signature over her
+ *   commitment there, taken before he settles her payment (one taken after
+ *   it is refused); her force close then publishes on the earlier funding,
+ *   which confirms, and every output is spent.
  *
  * Two in-process beignet nodes with anchors and option_zeroconf, bob trusting
  * alice, read bitcoind straight (txindex, polled). Needs the docker regtest
  * stack of tests/lightning/interop (bitcoind on 43782); skipped when bitcoind
  * is unreachable. Parts b1 (detection, the record), b2 (the soft hold,
- * the refusals, the warning) and c (the exit on the earlier funding).
+ * the refusals, the warning), c (the exit on the earlier funding) and d (the
+ * import of the peer's earlier signature).
  */
 import { expect } from 'chai';
 import crypto from 'crypto';
@@ -43,6 +50,7 @@ import {
 	computeScriptHash
 } from '../../../src/lightning/chain/chain-watcher';
 import type { ISpliceWalletInput } from '../../../src/lightning/channel/channel';
+import type { IEarlierSignatureExport } from '../../../src/lightning/channel/earlier-signature';
 import {
 	ChannelState,
 	REGTEST_CHAIN_HASH,
@@ -65,6 +73,7 @@ import {
 	mineBlocks,
 	sleep
 } from './shared-helpers';
+import { writableState } from '../helpers/writable-state';
 
 bitcoin.initEccLib(ecc);
 const NETWORK = bitcoin.networks.regtest;
@@ -335,7 +344,7 @@ interface INode {
 	errors: ILightningError[];
 }
 
-describe('Regtest: an adopted zero-conf splice that can never confirm (issue #2248, b1, b2 and c)', function () {
+describe('Regtest: an adopted zero-conf splice that can never confirm (issue #2248, b1, b2, c and d)', function () {
 	this.timeout(300_000);
 	let skip = false;
 	let dir: string;
@@ -955,6 +964,192 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 		);
 		// Past both HTLC expiries and alice's to_self_delay, a few blocks at
 		// a time so the watchers keep up.
+		for (let i = 0; i < 8; i++) {
+			await mineBlocks(20);
+			await sleep(2000);
+		}
+		await mine(3);
+		const txid = closed.commitmentTxid!;
+		expect(await unspent(txid, yOut), 'the HTLC to alice claimed').to.equal(
+			null
+		);
+		expect(await unspent(txid, xOut), 'the HTLC to bob timed out').to.equal(
+			null
+		);
+		expect(await unspent(txid, toLocal), 'to_local swept').to.equal(null);
+		expect(
+			sent(s.alice, s.spliceHex),
+			'the splice not sent again once held'
+		).to.equal(sentAtHold);
+	});
+
+	it("import: a row adopted before the record was kept; bob's export taken before he settles imports, one taken after is refused, and alice's close on the earlier funding confirms with every output spent", async () => {
+		const tag = `zcsc-import-${Date.now()}`;
+		// The claims of an anchor channel carry no fee of their own: the
+		// wallet attaches a coin to each. Stock the pool before the open,
+		// while no splice is in the mempool for these blocks to take.
+		await provider.prefundFeeInputs(8, 100_000);
+		let toBob = Buffer.alloc(0);
+		let toAlice = Buffer.alloc(0);
+		const s = await stage(tag, async (alice, bob, channelId) => {
+			// Bob above his reserve, then a hold invoice each way, parked.
+			await payOver(alice, bob, channelId, 200_000_000n);
+			const x = bob.node.createInvoice({
+				amountMsat: 30_000_000n,
+				description: 'across, to bob',
+				hold: true
+			});
+			const y = alice.node.createInvoice({
+				amountMsat: 20_000_000n,
+				description: 'across, to alice',
+				hold: true
+			});
+			toBob = x.paymentHash;
+			toAlice = y.paymentHash;
+			await waitFor(
+				() => spendableOf(alice, channelId) >= 30_000_000n,
+				'a sendable balance for alice'
+			);
+			alice.node.sendPayment(x.bolt11);
+			await waitFor(
+				() => spendableOf(bob, channelId) >= 20_000_000n,
+				'a sendable balance for bob'
+			);
+			bob.node.sendPayment(y.bolt11);
+			const committed = (n: INode): number =>
+				[
+					...(n.node
+						.getChannelManager()
+						.getChannel(channelId)
+						?.getFullState()
+						.htlcs.values() ?? [])
+				].filter(
+					(h) =>
+						(h.paymentHash.equals(toBob) || h.paymentHash.equals(toAlice)) &&
+						h.state === 'COMMITTED'
+				).length;
+			await waitFor(
+				() => committed(alice) === 2 && committed(bob) === 2,
+				'an HTLC each way, committed on both sides'
+			);
+			await sleep(1000);
+		});
+		const ch = (): ReturnType<
+			ReturnType<LightningNode['getChannelManager']>['getChannel']
+		> => s.alice.node.getChannelManager().getChannel(s.channelId);
+		// A row adopted before 0.47.1: the record deleted and the row written.
+		delete writableState(ch()!).unconfirmedSpliceTxs![0].previous;
+		(
+			s.alice.node as unknown as { persistChannel(id: Buffer): void }
+		).persistChannel(s.channelId);
+		// Bob's chain view stops at the adoption: he never holds, so his
+		// fulfil reaches alice while she is held, and he signs it.
+		s.bob.backend.stop();
+		await conflict(s);
+		await waitFor(() => held(s.alice, s.channelId), 'the full hold');
+		const sentAtHold = sent(s.alice, s.spliceHex);
+		const listed = (): Record<string, unknown> =>
+			s.alice.node.listChannels().find((c) => c.channelId.equals(s.channelId))!
+				.fundingConflict as unknown as Record<string, unknown>;
+		expect(listed()).to.include({
+			exit: 'none',
+			exitBlockedBy: 'its signature was not kept (adopted before this version)'
+		});
+
+		// Bob has sent no commitment_signed since the adoption: his export
+		// now carries his signature over alice's commitment there.
+		const exported = s.bob.node.exportEarlierSignature(s.channelId);
+		expect(exported.ok, exported.ok ? '' : exported.error).to.equal(true);
+		const first = (exported as { file: IEarlierSignatureExport }).file;
+		expect(first.remoteCommitmentNumber).to.equal(s.adoptedAt.toString());
+
+		// Bob settles alice's payment: her refusal of his commitment_signed
+		// does not undo his cache, now his signature on the splice's funding.
+		expect(s.bob.node.settleHeldHtlc(toBob)).to.equal(true);
+		await s.alice.node.waitForPayment(toBob, 60_000);
+		expect(ch()!.getFullState().localCommitmentNumber).to.equal(s.adoptedAt);
+		const again = s.bob.node.exportEarlierSignature(s.channelId);
+		expect(again.ok).to.equal(true);
+		const second = (again as { file: IEarlierSignatureExport }).file;
+		expect(second.commitmentSignature).to.not.equal(first.commitmentSignature);
+		const entries = (): string =>
+			JSON.stringify(ch()!.getFullState().unconfirmedSpliceTxs, (_k, v) =>
+				typeof v === 'bigint' ? v.toString() : v
+			);
+		const before = entries();
+		expect(
+			await s.alice.node.importEarlierSignature(s.channelId, second)
+		).to.deep.equal({
+			ok: false,
+			error:
+				'Cannot import the earlier funding signature: no candidate earlier funding commitment at commitment number ' +
+				`${s.adoptedAt} is covered by the signature (the export's signature is at commitment number ${second.remoteCommitmentNumber})`
+		});
+		expect(entries(), 'nothing written').to.equal(before);
+
+		// The first export imports, its value read from the chain.
+		const imported = await s.alice.node.importEarlierSignature(
+			s.channelId,
+			first
+		);
+		expect(imported).to.deep.equal({
+			ok: true,
+			imported: true,
+			exit: 'earlier-funding-close',
+			localCommitmentNumber: s.adoptedAt,
+			redriven: false
+		});
+		expect(listed()).to.include({ exit: 'earlier-funding-close' });
+
+		const closed = s.alice.node.forceCloseChannel(s.channelId, destination());
+		expect(closed.ok, closed.error ?? '').to.equal(true);
+		type RpcClose = {
+			vin: Array<{ txid: string; vout: number }>;
+			vout: Array<{ value: number; n: number }>;
+		};
+		const fetchClose = async (): Promise<RpcClose> => {
+			const deadline = Date.now() + 30_000;
+			for (;;) {
+				try {
+					return (await bitcoinRpc('getrawtransaction', [
+						closed.commitmentTxid,
+						true
+					])) as RpcClose;
+				} catch (err) {
+					if (Date.now() > deadline) throw err;
+					await sleep(500);
+				}
+			}
+		};
+		const commitment = await fetchClose();
+		const spliceTx = bitcoin.Transaction.fromHex(s.spliceHex);
+		const shared = commitment.vin[0];
+		expect(
+			spliceTx.ins.some(
+				(i) =>
+					Buffer.from(i.hash).reverse().toString('hex') === shared.txid &&
+					i.index === shared.vout
+			),
+			'the commitment spends the funding the splice spent'
+		).to.equal(true);
+		const sats = (v: number): number => Math.round(v * 1e8);
+		const voutOf = (amount: number): number =>
+			commitment.vout.find((o) => sats(o.value) === amount)!.n;
+		const yOut = voutOf(20_000);
+		const xOut = voutOf(30_000);
+		const toLocal = [...commitment.vout].sort(
+			(a, b) => sats(b.value) - sats(a.value)
+		)[0].n;
+		s.alice.node.settleHeldHtlc(toAlice);
+		await mine(1);
+		await waitFor(
+			() =>
+				s.alice.node
+					.getChannelManager()
+					.getMonitor(s.channelId)
+					?.isCommitmentConfirmed() === true,
+			'the close on the earlier funding confirmed'
+		);
 		for (let i = 0; i < 8; i++) {
 			await mineBlocks(20);
 			await sleep(2000);

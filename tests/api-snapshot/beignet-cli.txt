@@ -165,6 +165,8 @@ member BeignetErrorCode.CROSS_SITE_REQUEST_REFUSED = "CROSS_SITE_REQUEST_REFUSED
 member BeignetErrorCode.DESCRIPTOR_EXPORT_FAILED = "DESCRIPTOR_EXPORT_FAILED"
 member BeignetErrorCode.DUPLICATE_PAYMENT = "DUPLICATE_PAYMENT"
 member BeignetErrorCode.DURABILITY_FAILED = "DURABILITY_FAILED"
+member BeignetErrorCode.EARLIER_SIGNATURE_EXPORT_REFUSED = "EARLIER_SIGNATURE_EXPORT_REFUSED"
+member BeignetErrorCode.EARLIER_SIGNATURE_IMPORT_REFUSED = "EARLIER_SIGNATURE_IMPORT_REFUSED"
 member BeignetErrorCode.EXCHANGE_TIMEOUT = "EXCHANGE_TIMEOUT"
 member BeignetErrorCode.EXPIRED = "EXPIRED"
 member BeignetErrorCode.EXPIRY_TOO_DISTANT = "EXPIRY_TOO_DISTANT"
@@ -337,6 +339,7 @@ method BeignetNode.estimateRouteFee(bolt11: string, amountSats?: number): RouteE
 method BeignetNode.executeChannelSend(quoteId: string): Promise<ChannelSendStatus>
 method BeignetNode.executeRebalances(budgetSatsPerDay?: number): Promise<RebalanceExecutionSummary>
 method BeignetNode.exportDescriptors(): DescriptorsInfo
+method BeignetNode.exportEarlierSignature(channelId: ChannelIdHex): beignet/lightning#channel.IEarlierSignatureExport
 method BeignetNode.exportStaticChannelBackup(): { encoded: string; channelCount: number; path: string; }
 get BeignetNode.extensionHost(): ExtensionHost | undefined
 method BeignetNode.fforAbortEpoch(body: { channelId?: ChannelIdHex; reason?: number; text?: string; }): Record<string, unknown>
@@ -410,6 +413,7 @@ method BeignetNode.getSwapsStatus(): SwapsStatusInfo
 method BeignetNode.getWallet(): beignet#Wallet
 method BeignetNode.gracefulShutdown(timeoutMs?: number): Promise<void>
 method BeignetNode.hasPendingPayments(): boolean
+method BeignetNode.importEarlierSignature(channelId: ChannelIdHex, file: unknown, operator?: beignet/lightning#channel.IEarlierSignatureOperatorValues): Promise<{ imported: true; exit: 'earlier-funding-close'; localCommitmentNumber: string; redriven: boolean; }>
 method BeignetNode.importSignedPsbt(psbtBase64: string, unsignedPsbtBase64?: string): PsbtImportInfo
 method BeignetNode.isDraining(): boolean
 method BeignetNode.isGraphRestoring(): boolean

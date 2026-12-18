@@ -1127,6 +1127,111 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					}
 				}
 			},
+			'/channel/export-earlier-signature': {
+				post: {
+					summary:
+						"Export this node's cached signature over the peer's commitment (issue #2248), for a peer held on a zero-conf splice it adopted before it kept its own copy: the file its import-earlier-signature reads. Read only. Any commitment_signed this node sends on the channel replaces the cache and makes the export useless, so take it before this node signs again there, best with the daemon stopped (channel export-earlier-signature --offline). A taproot channel, or one where nothing was sent, is refused with EARLIER_SIGNATURE_EXPORT_REFUSED (409).",
+					tags: ['Channels'],
+					requestBody: bodyContent({ channelId: 'string' }),
+					responses: {
+						'200': {
+							description: 'The export file',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'version',
+									'channelId',
+									'commitmentSignature',
+									'htlcSignatures',
+									'remoteCommitmentNumber',
+									'lastSentWasRevoke',
+									'fundingPubkey'
+								],
+								properties: {
+									version: { type: 'integer', enum: [1] },
+									channelId: { type: 'string' },
+									commitmentSignature: {
+										type: 'string',
+										description: '64-byte compact signature, hex'
+									},
+									htlcSignatures: {
+										type: 'array',
+										items: { type: 'string' }
+									},
+									remoteCommitmentNumber: {
+										type: 'string',
+										description: 'Decimal'
+									},
+									lastSentWasRevoke: { type: 'boolean' },
+									fundingPubkey: {
+										type: 'string',
+										description:
+											"This node's funding key, 33 bytes hex: the importer only cross-checks it"
+									}
+								}
+							})
+						}
+					}
+				}
+			},
+			'/channel/import-earlier-signature': {
+				post: {
+					summary:
+						"Import the peer's export onto a channel held on a zero-conf splice adopted before 0.47.1 kept the earlier funding's record (issue #2248), so its exit on the earlier funding opens. Nothing is taken from the file but the peer's two signatures: the earlier funding's key comes from the kept splice, its value is pinned by this node's own signature on the splice (from the chain, or earlierFundingSatoshis), and the split by this node's own cached signature over the peer's earlier commitment, or else by localOffsetMsat (the earlier funding's balance minus the adopted one's, negative for a splice-in of ours). The record is written only when the exit's gate passes on it. A channel already force closed on the dead splice is re-driven onto the earlier funding (redriven). After an import the automatic closes may close the channel on the earlier funding at the next block. Each refusal is EARLIER_SIGNATURE_IMPORT_REFUSED (409) with the check that failed, and nothing is written; a node whose chain watcher did not start in this run, or whose restored funding watches were not read within 60 s, is CHAIN_NOT_SYNCED (503).",
+					tags: ['Channels'],
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									required: ['channelId', 'file'],
+									properties: {
+										channelId: { type: 'string' },
+										file: {
+											type: 'object',
+											description:
+												'The export, exactly its seven keys (POST /channel/export-earlier-signature on the peer)'
+										},
+										earlierFundingSatoshis: {
+											type: 'integer',
+											description:
+												"The earlier funding's value, when the chain does not give it; pinned by this node's own signature on the splice"
+										},
+										localOffsetMsat: {
+											type: 'string',
+											description:
+												"This side's offset in msat, a signed decimal string, from the operator's own records of the splice"
+										}
+									}
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'Imported',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'imported',
+									'exit',
+									'localCommitmentNumber',
+									'redriven'
+								],
+								properties: {
+									imported: { type: 'boolean', enum: [true] },
+									exit: { type: 'string', enum: ['earlier-funding-close'] },
+									localCommitmentNumber: {
+										type: 'string',
+										description: 'Decimal'
+									},
+									redriven: { type: 'boolean' }
+								}
+							})
+						}
+					}
+				}
+			},
 			'/channel/conversion-start': {
 				post: {
 					summary:

@@ -1414,6 +1414,7 @@ method channel.Channel.dropAuxiliaryHtlcDecision(htlcId: bigint): void
 method channel.Channel.dropRefusedSpliceInInputs(inputs: channel.ISpliceWalletInput[]): void
 method channel.Channel.dropUnsignedHeldAdds(): channel.IAbandonedLocalAdd[]
 method channel.Channel.exitQuiescence(): channel.ChannelAction[]
+method channel.Channel.exportEarlierSignature(): { ok: true; file: channel.IEarlierSignatureExport; } | { ok: false; error: string; }
 method channel.Channel.failFromMalformedPeerMessage(reason: string): channel.ChannelAction[]
 method channel.Channel.failHtlc(htlcId: bigint, reason: Buffer, direction?: channel.HtlcDirection): channel.ChannelAction[]
 method channel.Channel.failMalformedHtlc(htlcId: bigint, sha256OfOnion: Buffer, failureCode: number): channel.ChannelAction[]
@@ -1536,6 +1537,7 @@ method channel.Channel.hasPendingSpliceConflictRequest(): boolean
 method channel.Channel.hasRecoveryCloseDisposition(): boolean
 method channel.Channel.hasRevertedSplice(spliceTxidDisplayHex: string): boolean
 method channel.Channel.heldSpliceTxids(): string[]
+method channel.Channel.importEarlierSignature(file: unknown, operator: channel.IEarlierSignatureOperatorValues | undefined, signer: keys.ISigner, reads?: { chain?: channel.IForceCloseChainFacts; chainFundingSatoshis?: bigint | null; commit?: () => boolean; }): { ok: true; localCommitmentNumber: bigint; valueSource: 'chain' | 'operator'; splitSource: 'pinned' | 'operator'; feeratePerKw: number; } | { ok: false; error: string; }
 method channel.Channel.initiateFforEpoch(request: { voucherAmountsMsat: bigint[]; minPaymentMsat: bigint; settlementDeadline: number; voucherExpiry: number; feeBaseMsat: number; feeProportionalMillionths: number; epochId?: Buffer; witnessPeers?: Buffer[]; hashChain?: boolean; concurrent?: boolean; concurrentVersion?: 1 | 2; }): channel.ChannelAction[]
 method channel.Channel.initiateOpen(chainHash?: Buffer, preferAnchors?: boolean, preferTaproot?: boolean, auxiliary?: { fixedHtlcOutputs?: boolean; childCustody?: boolean; }): channel.ChannelAction[]
 method channel.Channel.initiateOpenV2(params: channel.IDualFundingParams): channel.ChannelAction[]
@@ -1755,6 +1757,7 @@ method channel.ChannelManager.createFunding(channel: channel.Channel, fundingTxi
 method channel.ChannelManager.deliverAssetSpliceUpdates(): void
 method channel.ChannelManager.detachFromPeerManager(): void
 method channel.ChannelManager.endAssetAnchorGroups(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
+method channel.ChannelManager.exportEarlierSignature(channelId: Buffer): { ok: true; file: channel.IEarlierSignatureExport; } | { ok: false; error: string; } | null
 method channel.ChannelManager.failHtlc(channelId: Buffer, htlcId: bigint, reason: Buffer, direction?: channel.HtlcDirection): channel.ChannelResult
 method channel.ChannelManager.failMalformedHtlc(channelId: Buffer, htlcId: bigint, sha256OfOnion: Buffer, failureCode: number): channel.ChannelResult
 method channel.ChannelManager.fforAddPreimage(channelId: Buffer, preimage: Buffer): channel.ChannelResult
@@ -1816,6 +1819,7 @@ method channel.ChannelManager.hasChannelWithPeer(pubkey: string): boolean
 method channel.ChannelManager.hasConversionLock(id: string, txid: string): boolean
 method channel.ChannelManager.heldUnknownChannelReestablish(): Array<{ peer: string; channelId: string; expiresAt: number; }>
 method channel.ChannelManager.holdReestablish(channelId: Buffer): void
+method channel.ChannelManager.importEarlierSignature(channelId: Buffer, file: unknown, operator?: channel.IEarlierSignatureOperatorValues, reads?: { chainFundingSatoshis?: bigint | null; commit?: () => boolean; }): { ok: true; localCommitmentNumber: bigint; valueSource: 'chain' | 'operator'; splitSource: 'pinned' | 'operator'; feeratePerKw: number; } | { ok: false; error: string; } | null
 method channel.ChannelManager.initiateFforEpoch(channelId: Buffer, request: { voucherAmountsMsat: bigint[]; minPaymentMsat: bigint; settlementDeadline: number; voucherExpiry: number; feeBaseMsat: number; feeProportionalMillionths: number; epochId?: Buffer; witnessPeers?: Buffer[]; hashChain?: boolean; concurrent?: boolean; concurrentVersion?: 1 | 2; }): channel.ChannelResult
 method channel.ChannelManager.initiateFundingRbf(channelId: Buffer, feeratePerKw: number, locktime?: number, newContribution?: { fundingSatoshis: bigint; topUpInputs?: channel.ISpliceWalletInput[]; }): channel.ChannelResult
 method channel.ChannelManager.initiateQuiescence(channelId: Buffer): channel.ChannelResult
@@ -3171,6 +3175,17 @@ property channel.IDualFundingParams.willFund?: message.IWillFund
 interface channel.IDualFundingResult
 property channel.IDualFundingResult.error?: string
 property channel.IDualFundingResult.ok: boolean
+interface channel.IEarlierSignatureExport
+property channel.IEarlierSignatureExport.channelId: string
+property channel.IEarlierSignatureExport.commitmentSignature: string
+property channel.IEarlierSignatureExport.fundingPubkey: string
+property channel.IEarlierSignatureExport.htlcSignatures: string[]
+property channel.IEarlierSignatureExport.lastSentWasRevoke: boolean
+property channel.IEarlierSignatureExport.remoteCommitmentNumber: string
+property channel.IEarlierSignatureExport.version: 1
+interface channel.IEarlierSignatureOperatorValues
+property channel.IEarlierSignatureOperatorValues.earlierFundingSatoshis?: number
+property channel.IEarlierSignatureOperatorValues.localOffsetMsat?: string
 interface channel.IErrorAction
 property channel.IErrorAction.cleanup?: 'none' | 'lifecycle'
 property channel.IErrorAction.code?: channel.ChannelErrorCode
@@ -3579,6 +3594,7 @@ function channel.buildLocalCommitment(state: channel.IChannelState, perCommitmen
 function channel.buildRemoteCommitment(state: channel.IChannelState, remotePerCommitmentPoint: Buffer, commitmentNumber?: bigint): channel.IBuiltCommitment
 function channel.calculateCommitmentFee(feeratePerKw: number, numUntrimmedHtlcs: number, isAnchor?: boolean, isTaproot?: boolean): bigint
 function channel.canonicalAssetConversionTerms(terms: channel.IAssetConversionTerms): channel.IAssetConversionTerms
+function channel.committedFeeRate(state: channel.IChannelState): number
 function channel.compositeSpliceStageAtLeast(stage: channel.CompositeSpliceStage, floor: channel.CompositeSpliceStage): boolean
 function channel.compositeSpliceStageIsTerminal(stage: channel.CompositeSpliceStage): boolean
 function channel.copyAuxiliaryCommitment(data: channel.IAuxiliaryCommitmentData): channel.IAuxiliaryCommitmentData
@@ -7368,6 +7384,7 @@ method node.LightningNode.distributePeerStorage(blob: Buffer): number
 method node.LightningNode.estimatePayment(bolt11: string, amountSats?: number): node.IPaymentEstimate | null
 method node.LightningNode.estimateRouteFee(bolt11: string, amountSats?: number): { feeSats: number; feeMsat: bigint; hops: number; cltvDelta: number; } | null
 method node.LightningNode.executeRebalanceRecommendations(options?: { budgetSatsPerDay?: number; minImbalancePct?: number; stopRequested?: () => boolean; }): Promise<node.IRebalanceExecutionSummary>
+method node.LightningNode.exportEarlierSignature(channelId: Buffer): { ok: true; file: channel.IEarlierSignatureExport; } | { ok: false; error: string; code?: 'CHANNEL_NOT_FOUND'; }
 method node.LightningNode.failHeldForward(holdIdHex: string): boolean
 method node.LightningNode.failPayment(paymentHash: Buffer, reason?: string): void
 method node.LightningNode.failPaymentUnlessInFlight(paymentHash: Buffer, reason?: string): boolean
@@ -7462,6 +7479,7 @@ method node.LightningNode.handleNewBlock(blockHeight: number): void
 method node.LightningNode.handlePeerMessage(pubkey: string, type: number, payload: Buffer): void
 method node.LightningNode.hasHtlcInFlight(paymentHash: Buffer): boolean
 method node.LightningNode.importAsyncReceiveGrant(wire: Buffer): asyncPayments.IReceiverGrant
+method node.LightningNode.importEarlierSignature(channelId: Buffer, file: unknown, operator?: channel.IEarlierSignatureOperatorValues): Promise<{ ok: true; imported: true; exit: 'earlier-funding-close'; localCommitmentNumber: bigint; redriven: boolean; } | { ok: false; error: string; code?: 'CHANNEL_NOT_FOUND' | 'FUNDINGS_UNREAD'; }>
 method node.LightningNode.initiateGossipSync(pubkey: string): void
 method node.LightningNode.isFundingBroadcastOrConfirmed(channelId: Buffer): boolean
 method node.LightningNode.isGraphRestoring(): boolean

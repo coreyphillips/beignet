@@ -443,7 +443,7 @@ passes:
 | Case | Exit | Why |
 |---|---|---|
 | Our number still the adoption's, the entry adopted with the record, the first entry; opener or acceptor; peer present or gone; NORMAL, ERRORED, AWAITING_REESTABLISH, force closed on the dead output, or closed by a mutual close on it that can never be mined | Every close publishes our commitment on the earlier funding, and a close already on the dead output is re-driven there | The secret never left; the kept signatures cover the bytes; the role changes only who pays the commitment fee |
-| As above, adopted before the record | None of our own: hold | Nothing on the row signs the earlier commitment; the peer's own commitment there is unrevoked, and a close of it is swept |
+| As above, adopted before the record | None of our own: hold, until the peer's signature is imported ("A row adopted before 0.47.1" below) | Nothing on the row signs the earlier commitment; the peer's own commitment there is unrevoked, and a close of it is swept |
 | Any revocation of ours since the adoption | None: hold, never publish | Our earlier commitments are revoked; a peer watching that funding could take all of it |
 | An earlier splice still unconfirmed | None: hold | The funding the held splice spent is not on chain |
 | The splice seen in a block after all (a reorg) | The hold lifts, and a close on the earlier funding is re-driven onto the splice's output | Our commitment there at the adoption's number is unrevoked too |
@@ -462,7 +462,8 @@ hold, in a round we never signed, is asked about where it stands on the bytes
 published. A refusal says which clause failed, as `<why>`:
 
 - `a later commitment was signed after the adoption`;
-- `its signature was not kept (adopted before this version)`;
+- `its signature was not kept (adopted before this version)` (see "A row
+  adopted before 0.47.1" below);
 - `an earlier splice is still unconfirmed`;
 - `the earlier funding is already spent by <txid>`;
 - `the kept signatures do not cover the commitment`.
@@ -497,6 +498,112 @@ revealed during the hold settles upstream instead and is never failed. Absent
 means no offered output of the close carries its payment hash: one that
 shares a hash with an HTLC on the close keeps the path it had before, its
 upstream force closed at its deadline.
+
+#### A row adopted before 0.47.1
+
+A splice adopted before 0.47.1 kept no record of the earlier funding, so its
+exit stays shut with `its signature was not kept (adopted before this
+version)`. The peer still holds its own signature over our commitment on the
+earlier funding: the last `commitment_signed` it sent before the adoption,
+cached for retransmission. Two operator commands move it across, with no new
+wire message.
+
+**The export, on the peer.** `beignet channel export-earlier-signature <id>`
+(`POST /channel/export-earlier-signature`, admin only) prints the peer's
+cached signature over our commitment and its HTLC signatures, its commitment
+number for us, `lastSentWasRevoke` and its funding key, or writes them to
+`--out <file>`. It is read only, and the signature was sent to us once
+already. The export is useless once the cache is replaced, which any
+`commitment_signed` the peer sends on the channel after the adoption does
+(one we then refuse included), as does an adoption of its own with a batch
+outstanding or one that drove a new round at once. A peer fully held on
+0.47.2 or later signs nothing, so its cache keeps; a peer that is not fully
+held (under the soft hold, or with no chain read) still signs. Export before
+the peer reconnects to us, with `--offline` (the daemon stopped). A taproot
+channel, or one on which nothing was sent, is refused with `Cannot export the
+earlier funding signature: <reason>`.
+
+**The import, on our node.** `beignet channel import-earlier-signature <id>
+<file>` (`POST /channel/import-earlier-signature`, admin only) writes the
+record 0.47.1 would have written and opens the exit. The peer can sign any
+commitment of ours at our number over the earlier funding, so nothing the
+record holds comes from the file but the peer's two signatures: the funding
+key comes from our own kept splice, the value is pinned by our own signature
+on the splice, and the split by our own cached signature over the peer's
+earlier commitment or by the operator. The import waits for the restored
+funding watches to read and reads the earlier funding's value from the
+chain, then checks, in order, each refusing with `Cannot import the earlier
+funding signature: <reason>` and writing nothing:
+
+1. The file is exactly the export's seven keys, for this channel (`the file
+   is malformed (<field>)`), and the operator's values are well formed
+   (`the operator value is malformed (<field>)`).
+2. The channel is not taproot (`taproot channels are not covered`), is held
+   on its first unconfirmed splice (`the channel is not held on its first
+   unconfirmed splice`), is in a state that admits a force close (`the
+   channel's state admits no force close`), and is not under the
+   never-broadcast refusal (that refusal's own text).
+3. The entry's signature is not kept already (`its signature is already
+   kept`), and every later entry has its record (`a later splice has no
+   earlier funding record`).
+4. A pre-splice spend watch names the earlier funding (`no spend watch names
+   the earlier funding`), and the kept splice's input spending it carries the
+   2-of-2 witness whose script is the watch's (`the splice does not spend the
+   earlier funding as recorded`). The peer's earlier key is that script's
+   other key, and the export's key must be it (`the export's funding key is
+   not the earlier funding's`).
+5. The value: the chain's, then the operator's, the first our own signature
+   on the splice verifies at (`the earlier funding value is unknown; give
+   earlierFundingSatoshis`, or `the earlier funding value does not match our
+   own signature on the splice (tried <v>[, <v>])`).
+6. The split of `(earlier value - spliced capacity) * 1000` msat, the spliced
+   capacity being the next entry's earlier value when a later splice sits on
+   top: the operator's `localOffsetMsat` alone, or else "all ours" or "all
+   theirs", taken only when our own cached signature covers the peer's
+   earlier commitment rebuilt from it and not from the other. When it covers
+   both (both main outputs of that commitment trimmed under each), neither
+   is pinned (`the split of the earlier funding is not pinned; give
+   localOffsetMsat from your own records of the splice`).
+7. The exit's gate on the channel with that record, at the live feerate and
+   then the committed one. Its reasons pass through (`the earlier funding is
+   already spent by <txid>`); when nothing passes, `no candidate earlier
+   funding commitment at commitment number <L> is covered by the signature
+   (the export's signature is at commitment number <n>)`, where an `<n>`
+   past `<L>` says the peer's cache was replaced.
+
+The record is written with the feerate it verified at, in one durable write
+of the row; a write that does not commit is undone (`the write did not
+commit; nothing was imported`), a write that throws included. A node stopped
+meanwhile answers `the node stopped before its funding watches read`. One
+whose chain watcher did not start in this run, or whose restored funding
+watches were not read within the minute the import waits (`the restored
+funding watches were not read within 60 s; try again once the chain watcher
+has read them`), refuses (`CHAIN_NOT_SYNCED`). The answer is `{ imported:
+true, exit: 'earlier-funding-close', localCommitmentNumber, redriven }`, and
+the node logs `earlier_signature_imported`.
+
+**The operator's values** never come from the file. `--earlier-funding-sats`
+(`earlierFundingSatoshis`) gives the earlier funding's value when the chain
+does not; it is still pinned by our own signature. `--local-offset-msat`
+(`localOffsetMsat`) gives the split from your own records of the splice, when
+our cached signature cannot pin it (we sent a `commitment_signed` since the
+adoption, or a feerate was staged since). An offset is the earlier funding's
+balance minus the adopted one's: ours is `local before - local after`, and
+the peer's is the rest of the sum. A splice-in of ours gives a negative
+`localOffsetMsat`; a splice-out of ours a positive one.
+
+**After an import** the channel lists `exit` `'earlier-funding-close'`, and
+`conflictedBalanceMsat` becomes the live balance plus the offsets, as for a
+row adopted on 0.47.1 or later. The import never closes an open channel, but
+the automatic closes (the stuck-channel scan, the HTLC backstops) may close
+it on the earlier funding at the next block, as for any row whose exit is
+open. A row already force closed on the dead splice is re-driven onto the
+earlier funding at once. With `--offline` the import waits for Electrum (a
+minute, importing nothing without it, or when the funding watches were not
+read) and, on such a row, for the re-driven close to reach the network; if it
+is not seen, it answers `broadcast: false` with `broadcastError` (the last
+broadcast error) and names `beignet channel forceclose <id> --offline` as the
+next step.
 
 ### What the node reports
 
@@ -539,7 +646,10 @@ upstream force closed at its deadline.
   `close_skipped_funding_conflict` (a backstop that declined) and
   `stuck_close_refused_funding_conflict` (a stuck-scan close of a held
   channel refused although its exit was open); the re-drives log
-  `splice_close_redriven` or `splice_close_redrive_refused`.
+  `splice_close_redriven` or `splice_close_redrive_refused`; an import of
+  the peer's earlier signature logs `earlier_signature_imported` (the
+  channel, our commitment number, where the value and the split came from,
+  and the feerate), never the signatures.
 
 ### Downgrade
 

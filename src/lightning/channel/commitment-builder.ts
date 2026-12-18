@@ -322,7 +322,7 @@ function signedLocalRetainedRemovals(
 }
 
 /** The last COMMITTED channel feerate (fee rounds fully finalized). */
-function committedFeeRate(state: IChannelState): number {
+export function committedFeeRate(state: IChannelState): number {
 	return state.role === ChannelRole.OPENER
 		? state.localConfig.feeratePerKw
 		: state.remoteConfig.feeratePerKw;

@@ -10,6 +10,11 @@
 import type { BeignetNodeOptions } from './beignet-node';
 import type { ApiResponse, BeignetConfig, ChannelInfo } from './types';
 import type { ILogger } from '../logger';
+import type {
+	IEarlierSignatureExport,
+	IEarlierSignatureOperatorValues
+} from '../lightning/channel/earlier-signature';
+import { BeignetError, BeignetErrorCode } from './errors';
 
 /**
  * The node options an offline force close boots with. The wallet, its data
@@ -203,4 +208,163 @@ export async function runOfflineForceClose(
 			reason ? ` (${reason})` : ''
 		}. Run this command again, or start the daemon and run beignet channel rebroadcast-close ${channelId}.`
 	);
+}
+
+/** The part of BeignetNode the offline export and import use (issue #2248, d). */
+export interface IOfflineEarlierSignatureNode {
+	getHealth(): { electrumConnected: boolean };
+	exportEarlierSignature(channelId: string): IEarlierSignatureExport;
+	importEarlierSignature(
+		channelId: string,
+		file: unknown,
+		operator?: IEarlierSignatureOperatorValues
+	): Promise<{
+		imported: true;
+		exit: 'earlier-funding-close';
+		localCommitmentNumber: string;
+		redriven: boolean;
+	}>;
+	rebroadcastClose(channelId: string): Promise<{
+		ok: boolean;
+		error?: string;
+		txid?: string;
+		broadcastOk?: boolean;
+	}>;
+}
+
+export interface IOfflineImportResult {
+	imported: true;
+	exit: 'earlier-funding-close';
+	localCommitmentNumber: string;
+	redriven: boolean;
+	/** On a re-driven close: whether it was seen to reach the network. */
+	broadcast?: boolean;
+	commitmentTxid?: string;
+	/**
+	 * Why the re-driven close was not seen to go out: the node's last
+	 * broadcast error, else the rebroadcast's.
+	 */
+	broadcastError?: string;
+	/** What to run when the re-driven close was not seen to go out. */
+	nextStep?: string;
+}
+
+/** A node method's BeignetError as the failure envelope, anything else rethrown. */
+function refusalOf(err: unknown): ApiResponse<never> {
+	if (err instanceof BeignetError) return fail(err.code, err.message);
+	throw err;
+}
+
+/**
+ * `channel export-earlier-signature <id> --offline`: the export, read with
+ * the daemon stopped, so the cache it reads cannot be replaced by a
+ * commitment_signed of this node meanwhile. It needs no chain.
+ */
+export function runOfflineExportEarlierSignature(
+	node: Pick<IOfflineEarlierSignatureNode, 'exportEarlierSignature'>,
+	channelId: string
+): ApiResponse<IEarlierSignatureExport> {
+	try {
+		return { ok: true, result: node.exportEarlierSignature(channelId) };
+	} catch (err) {
+		return refusalOf(err);
+	}
+}
+
+/**
+ * `channel import-earlier-signature <id> <file> --offline` (issue #2248, d):
+ * wait for Electrum as the offline force close does, import, and on a
+ * channel already force closed on the dead splice wait until the re-driven
+ * close on the earlier funding is known to have reached the network.
+ *
+ * Nothing is imported until Electrum answers, nor when the chain watcher's
+ * start in this run failed (the node answers CHAIN_NOT_SYNCED): the import
+ * would then read the earlier funding's value from nothing and ask its gate
+ * with no record of a spend made while the node was down. The import
+ * itself waits for the restored funding watches to read.
+ *
+ * The re-driven close is a close of a channel already FORCE_CLOSED, so only
+ * a rebroadcast from this run counts, as for a re-run of the force close: a
+ * stored sighting belongs to the dead splice's close.
+ */
+export async function runOfflineImportEarlierSignature(
+	node: IOfflineEarlierSignatureNode,
+	channelId: string,
+	file: unknown,
+	operator: IEarlierSignatureOperatorValues | undefined,
+	opts: Omit<IOfflineForceCloseOptions, 'acceptStaleStateRisk'>
+): Promise<ApiResponse<IOfflineImportResult>> {
+	const sleep =
+		opts.sleep ??
+		((ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)));
+	const now = opts.now ?? Date.now;
+
+	const unavailable = (detail: string): ApiResponse<never> =>
+		fail(
+			'ELECTRUM_UNAVAILABLE',
+			`${detail}, so nothing was imported. Check electrumHost, electrumPort and electrumTls in the config.`
+		);
+	const connectDeadline = now() + opts.connectTimeoutMs;
+	while (!node.getHealth().electrumConnected) {
+		if (now() >= connectDeadline) {
+			return unavailable(
+				`No Electrum connection after ${Math.round(
+					opts.connectTimeoutMs / 1000
+				)} s`
+			);
+		}
+		await sleep(opts.pollMs);
+	}
+
+	let imported: IOfflineImportResult;
+	try {
+		imported = await node.importEarlierSignature(channelId, file, operator);
+	} catch (err) {
+		if (
+			err instanceof BeignetError &&
+			err.code === BeignetErrorCode.CHAIN_NOT_SYNCED
+		) {
+			return unavailable(
+				`The funding watches were not read in this run (${err.message})`
+			);
+		}
+		return refusalOf(err);
+	}
+	if (!imported.redriven) return { ok: true, result: imported };
+
+	const deadline = now() + opts.broadcastTimeoutMs;
+	let txid: string | undefined;
+	let rebroadcastError: string | undefined;
+	for (;;) {
+		const again = await node.rebroadcastClose(channelId);
+		if (!again.ok) {
+			rebroadcastError = again.error;
+		} else {
+			txid = again.txid ?? txid;
+			if (again.broadcastOk === true) {
+				return {
+					ok: true,
+					result: {
+						...imported,
+						broadcast: true,
+						...(txid !== undefined ? { commitmentTxid: txid } : {})
+					}
+				};
+			}
+		}
+		if (now() >= deadline) break;
+		await sleep(opts.rebroadcastMs);
+	}
+	// Why it was not seen, as the offline force close names it.
+	const reason = opts.lastBroadcastError?.() ?? rebroadcastError;
+	return {
+		ok: true,
+		result: {
+			...imported,
+			broadcast: false,
+			...(txid !== undefined ? { commitmentTxid: txid } : {}),
+			...(reason !== undefined ? { broadcastError: reason } : {}),
+			nextStep: `beignet channel forceclose ${channelId} --offline`
+		}
+	};
 }

@@ -2053,6 +2053,28 @@ beignet channel forceclose <channelId> --offline [--network <network>] [--accept
 # then prints the commitment txid. Run it again on a channel already force
 # closed and it rebroadcasts the commitment.
 beignet channel rebroadcast-close <channelId>
+beignet channel export-earlier-signature <channelId> [--offline [--network <network>]] [--out <file>]
+# For a peer whose channel is held on a zero-conf splice it adopted before
+# 0.47.1 (docs/SPLICE-LOCK-DEPTH.md, "A row adopted before 0.47.1"): this
+# node's cached signature over the peer's commitment, read only, printed or
+# written to --out as the file the peer imports. Any commitment_signed this
+# node sends on the channel replaces the cache and makes the export useless,
+# so export with --offline (the daemon stopped, no peers) before the node
+# reconnects to that peer.
+beignet channel import-earlier-signature <channelId> <file> [--earlier-funding-sats <n>] [--local-offset-msat <n>] [--offline [--network <network>]]
+# Imports the peer's export onto a channel held on a splice adopted before
+# 0.47.1, so its exit on the earlier funding opens. Only the peer's two
+# signatures come from the file: the key comes from the kept splice, the
+# value is pinned by this node's own signature on it (from the chain, or
+# --earlier-funding-sats), and the split by this node's own cached signature,
+# or else by --local-offset-msat (the earlier funding's balance minus the
+# adopted one's, from your own records; negative for a splice-in of ours). A
+# refusal is 409 EARLIER_SIGNATURE_IMPORT_REFUSED naming the check, with
+# nothing written. A channel already force closed on the dead splice is
+# re-driven onto the earlier funding, and the automatic closes may close the
+# channel there at the next block. --offline waits for Electrum and for that
+# re-driven close's broadcast, and names `channel forceclose <id> --offline`
+# when it is not seen.
 beignet channel conversion-cancel <channelId> [--sats-per-vbyte <n>]
 # Cancels the channel's released asset conversion: the host signs this
 # side's own double-spend of its reserved input, and both sides go back to
@@ -3013,6 +3035,8 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/channel/close` | `{ channelId, acceptStaleStateRisk? }` | Coop close; the payout goes to the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/forceclose` | `{ channelId, acceptStaleStateRisk? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/rebroadcast-close` | `{ channelId }` | Rebroadcast the recorded close tx of a force-closed channel (or an unconfirmed mutual close); idempotent, always rebuilds from the latest state |
+| POST | `/channel/export-earlier-signature` | `{ channelId }` | This node's cached signature over the peer's commitment, read only, for a held peer's import (issue #2248). Admin only. A refusal is 409 `EARLIER_SIGNATURE_EXPORT_REFUSED` |
+| POST | `/channel/import-earlier-signature` | `{ channelId, file, earlierFundingSatoshis?, localOffsetMsat? }` | Import the peer's export onto a channel held on a splice adopted before 0.47.1, opening its exit on the earlier funding; answers `{ imported, exit, localCommitmentNumber, redriven }`. Admin only. A refusal is 409 `EARLIER_SIGNATURE_IMPORT_REFUSED`; a node whose chain watcher did not start, or whose restored funding watches were not read within 60 s, is 503 `CHAIN_NOT_SYNCED` |
 | POST | `/channel/conversion-start` | `{ channelId, reference }` | Start converting a generation 6 channel to its other type under the host's agreement `reference` (1 to 64 bytes in hex); it answers once the terms are sent, with `attempt`, `termsDigest` and `direction`. A retry while it runs is 409 with the in-progress text. A refusal is 409 `CONVERSION_START_REFUSED` |
 | POST | `/channel/conversion-cancel` | `{ channelId, satsPerVbyte? }` | Cancel the channel's released asset conversion with this side's own double-spend of its reserved input; a repeat answers the recorded cancel (`repeated: true`). `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_CANCEL_REFUSED` |
 | POST | `/channel/conversion-bump` | `{ channelId, satsPerVbyte? }` | Raise the released asset conversion's fee with a child of this side's own candidate output (CPFP, fee payer only). A repeat answers the recorded child (repeated: true) and broadcasts it again. `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_BUMP_REFUSED`. |
