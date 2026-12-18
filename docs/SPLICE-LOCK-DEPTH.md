@@ -242,9 +242,8 @@ deletes the two signatures and keeps the rest of the record.
 
 The first release with the record only kept it. A zero-conf splice adopted
 before that release kept nothing, so its earlier commitment cannot be rebuilt
-from the channel's row. Closing on the earlier funding follows in a later
-release (issue #2248); until then nothing publishes from the record, and a
-close still spends the splice's output.
+from the channel's row. A held channel's closes publish that commitment when
+it is provably safe (below, "The exit on the earlier funding").
 
 ### Detection
 
@@ -365,12 +364,15 @@ that can never confirm:
   disconnect (`Refusing <message>: C`), and a reconnect resumes no
   negotiation. A recorded mutual close on the dead output is not rebroadcast,
   by `rebroadcastClose` or at a restart;
-- force close: `Cannot force close: C, so a commitment on it cannot be mined`,
-  after the never-broadcast refusals of a stale or revoked state. No reason
-  passes it, the operator's (`'user'`) and `acceptStaleStateRisk` included,
-  and every path into a close meets it: the HTLC backstops, the stuck channel
-  scan, the peer's `error`, `rebroadcastClose` and the restart's CPFP re-arm,
-  which returns without a word.
+- force close on the dead output: never. When the exit below is open, every
+  close publishes our commitment on the earlier funding instead; otherwise
+  `Cannot force close: C, so a commitment on it cannot be mined; no commitment
+  on the earlier funding <earlier> is safe to publish (<why>)`, after the
+  never-broadcast refusals of a stale or revoked state. No reason passes it,
+  the operator's (`'user'`) and `acceptStaleStateRisk` included, and every
+  path into a close meets it: the HTLC backstops, the stuck channel scan, the
+  peer's `error`, `rebroadcastClose`, the restart's CPFP re-arm (which
+  returns without a word) and `rescueFforEpoch`.
 
 What stays allowed: `channel_reestablish` (ours unchanged, naming the adopted
 splice in `my_current_funding_locked`), retransmissions of what was already
@@ -391,17 +393,22 @@ restore repair and a close negotiation under way.
 
 **HTLCs while held.**
 
-- Each HTLC deadline backstop that would force close the channel (claiming an
-  inbound HTLC, timing out an offered one, moving a forward on chain) declines
-  and raises `node:error` `HTLC_DEADLINE_HELD`, kind `funding-conflict`:
+- With the exit open, each HTLC deadline backstop closes as on any channel,
+  on the earlier funding. Otherwise each one that would force close the
+  channel (claiming an inbound HTLC, timing out an offered one, moving a
+  forward on chain) declines and raises `node:error` `HTLC_DEADLINE_HELD`,
+  kind `funding-conflict`:
   the channel, the HTLC, its expiry and the height, C, and the hold's exit
   sentence (that of `SPLICE_FUNDING_CONFLICT` below), throttled per HTLC and
   backstop like the recency hold's notices. No acknowledged force close is
   named: none can be mined.
-- The stuck channel scan skips a held channel and drops its reestablish,
-  errored and shutdown timers, so it never reports a close it did not make,
-  and a hold that lifts on a channel disconnected meanwhile starts its
-  patience from that block.
+- With the exit open, the stuck channel scan times a held channel out as any
+  other, and its close is on the earlier funding; a close refused all the
+  same is logged once per hold (`stuck_close_refused_funding_conflict`) and
+  never reported as a close. Otherwise it skips a held channel and drops its
+  reestablish, errored and shutdown timers, so it never reports a close it
+  did not make, and a hold that lifts on a channel disconnected meanwhile
+  starts its patience from that block.
 - A peer's fail of an HTLC we forwarded over a held channel is deferred to a
   removal round that never completes, so the upstream HTLC is not failed off
   chain: at its own deadline the backstop of that healthy upstream channel
@@ -420,24 +427,89 @@ offering updates and meets a warning and a disconnect on each
 `commitment_signed`. A held channel left in SHUTTING_DOWN ends every
 connection to that peer right after `channel_reestablish`, for all its
 channels with us: both sides retransmit `shutdown` at a reconnect, and the
-peer's meets a warning and a disconnect. Closing on the earlier funding,
-where that is safe, follows in a later release (issue #2248); until then the
+peer's meets a warning and a disconnect. Where the exit below is closed, the
 hold is the answer.
+
+### The exit on the earlier funding
+
+Our commitment on the funding a held splice spent is safe to publish exactly
+when the secret for its number never left and the peer's signatures kept at
+the adoption cover the bytes published: the splice's commitment exchange
+signs at the current number with no revocation, and one secret revokes a
+number on every funding. So the one exit is our commitment there at the
+adoption's number, and every close of the channel takes it when the gate
+passes:
+
+| Case | Exit | Why |
+|---|---|---|
+| Our number still the adoption's, the entry adopted with the record, the first entry; opener or acceptor; peer present or gone; NORMAL, ERRORED, AWAITING_REESTABLISH or force closed on the dead output | Every close publishes our commitment on the earlier funding, and a close already on the dead output is re-driven there | The secret never left; the kept signatures cover the bytes; the role changes only who pays the commitment fee |
+| As above, adopted before the record | None of our own: hold | Nothing on the row signs the earlier commitment; the peer's own commitment there is unrevoked, and a close of it is swept |
+| Any revocation of ours since the adoption | None: hold, never publish | Our earlier commitments are revoked; a peer watching that funding could take all of it |
+| An earlier splice still unconfirmed | None: hold | The funding the held splice spent is not on chain |
+| The splice seen in a block after all (a reorg) | The hold lifts, and a close on the earlier funding is re-driven onto the splice's output | Our commitment there at the adoption's number is unrevoked too |
+| A close on the dead output of any kind | Never | It can never be mined |
+
+The gate, every clause of it, after the never-broadcast refusals of a stale
+or revoked state: the held entry is the first and kept the peer's
+signatures; our commitment number is the one kept with them; nothing but our
+own commitment is recorded spending the earlier funding; the kept commitment
+signature covers the commitment rebuilt from the earlier funding (the live
+state with that funding's outpoint, value and peer key, the kept signatures,
+feerate and lease height, and the live balances plus the kept offsets); and
+each kept HTLC signature verifies against the HTLC outputs of that very
+rebuild, at its feerate, so an HTLC the peer fulfilled or failed during the
+hold, in a round we never signed, is asked about where it stands on the bytes
+published. A refusal says which clause failed, as `<why>`:
+
+- `a later commitment was signed after the adoption`;
+- `its signature was not kept (adopted before this version)`;
+- `an earlier splice is still unconfirmed`;
+- `the earlier funding is already spent by <txid>`;
+- `the kept signatures do not cover the commitment`.
+
+The channel lists `fundingConflict.exit` `'earlier-funding-close'` while the
+gate passes, and `'none'` with `exitBlockedBy` (the `<why>`) otherwise; the
+`SPLICE_FUNDING_CONFLICT` report's exit sentence follows the gate the same
+way.
+
+The close stamps `closeSpendsFundingTxid` with the earlier funding and stays
+on the dead splice's row; the anchor child and the monitor read the earlier
+funding's view, and a restart rebuilds that view from the stamp and the kept
+record, so the restored monitor, the startup CPFP re-arm and a rebroadcast
+claim and price on the earlier funding with its signatures. The entry and its
+record stay on the row until that close resolves. A row already force closed
+on the dead output is re-driven onto the earlier funding when the hold is
+recorded, and when it is read from the row at a start (once the restored
+watches have read). If the splice is then seen in a block after all, the hold
+lifts and the close is re-driven onto the splice's output.
+
+**HTLCs after the close.** The close carries the HTLCs our commitment at the
+adoption's number carried: received ones are claimed by HTLC-success with the
+kept signatures, offered ones by timeout, and one the peer fulfilled during
+the hold sits at its own output. An offered HTLC absent from the close (added
+after the adoption, on the dead output alone) can never be claimed by
+anyone, so once the close is irrevocably confirmed its upstream is failed off
+chain rather than force closed at its deadline; one whose preimage the peer
+revealed during the hold settles upstream instead and is never failed.
 
 ### What the node reports
 
 - `node:error` code `SPLICE_FUNDING_CONFLICT`, once per splice and conflict,
-  naming the splice, the input, the conflict and its height, and the exit: no
-  commitment on the earlier funding is safe for this node to publish, so the
-  funds come back through the peer's close of that funding, the chain taking
-  the splice, or the peer's cooperation, and HTLCs on the channel are lost
-  unless the peer closes the earlier funding or cooperates.
+  naming the splice, the input, the conflict and its height, and the exit.
+  With the exit open: our commitment on the earlier funding is safe for this
+  node to publish, every force close of the channel publishes it there, and
+  its HTLCs are claimed on chain. Otherwise: no commitment on the earlier
+  funding is safe for this node to publish, so the funds come back through
+  the peer's close of that funding, the chain taking the splice, or the
+  peer's cooperation, and HTLCs on the channel are lost unless the peer
+  closes the earlier funding or cooperates.
 - The events `splice:funding-conflicted` and `splice:funding-conflict-cleared`,
   relayed by the daemon.
 - The channel lists `fundingConflict`: the held splice, the conflict, its
   input and height, the earlier funding, `closeOnSplice` for a channel already
-  force closed on a dead splice's output, and `exit` (`'none'` while no exit is
-  safe). `htlcUsable` is false and nothing is sendable; `state` is unchanged.
+  force closed on a dead splice's output, and `exit` (`'earlier-funding-close'`
+  while the exit above is open, else `'none'` with `exitBlockedBy`).
+  `htlcUsable` is false and nothing is sendable; `state` is unchanged.
 - `getBalance()` moves the channel out of `localBalanceMsat`,
   `remoteBalanceMsat` and `unsettledBalanceMsat` into `conflictedBalanceMsat`
   (the daemon's `conflictedSats`, out of `lightning` and `total`): our balance
@@ -456,8 +528,11 @@ hold is the answer.
   `CHAIN_WATCHER_ERROR`, then only logged until the parent is read or the
   watch ends); for the soft hold `adopted_conflict_soft` (raised, or deeper)
   and `adopted_conflict_soft_cleared` (with the read that lifted it); and
-  `refused_funding_conflict` (a peer's HTLC failed back) and
-  `close_skipped_funding_conflict` (a backstop that declined).
+  `refused_funding_conflict` (a peer's HTLC failed back),
+  `close_skipped_funding_conflict` (a backstop that declined) and
+  `stuck_close_refused_funding_conflict` (a stuck-scan close of a held
+  channel refused although its exit was open); the re-drives log
+  `splice_close_redriven` or `splice_close_redrive_refused`.
 
 ### Downgrade
 
@@ -466,9 +541,13 @@ txid and transaction alone and drops `previous` and `conflict` on its next
 write of the channel, after which the earlier commitment cannot be rebuilt
 from the row and the hold is gone: that build rebroadcasts the splice, signs
 commitments on its output and closes on it. A build with `previous` but
-without the hold drops `conflict` the same way. Do not downgrade below the
-first release with the record while a zero-conf splice is unconfirmed, nor
-below this release while a channel is held.
+without the hold drops `conflict` the same way. A build with the hold but
+without the exit refuses every force close of a held channel, and after a
+restart it reads a close on the earlier funding against the dead splice's
+funding, whose HTLC signatures claim nothing there. Do not downgrade below the
+first release with the record while a zero-conf splice is unconfirmed, below
+the release with the hold while a channel is held, nor below the release with
+the exit while a close on the earlier funding is unresolved.
 
 ## Interaction with the rest of the node
 

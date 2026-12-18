@@ -6582,12 +6582,12 @@ export function getOpenApiSpec(): Record<string, unknown> {
 									type: 'string',
 									enum: ['none', 'earlier-funding-close'],
 									description:
-										'The exit this node can take on its own; none while no commitment is safe for it to publish'
+										'The exit this node can take on its own: earlier-funding-close while our commitment on the funding the held splice spent is provably safe to publish, which every force close of the channel then publishes; none otherwise'
 								},
 								exitBlockedBy: {
 									type: 'string',
 									description:
-										'Why no exit is safe, when a later release can say'
+										'Why no commitment on the earlier funding is safe to publish, with exit none'
 								}
 							}
 						},

@@ -1795,9 +1795,12 @@ export interface IFundingConflictInfo {
 	/** The channel is already force closed by a commitment on a dead splice's output, which can never confirm. */
 	closeOnSplice?: true;
 	/**
-	 * The exit this node can take on its own: `'none'` while none is safe to
-	 * publish. A later release closes on the earlier funding when that is
-	 * provably safe, and says what blocks it otherwise (`exitBlockedBy`).
+	 * The exit this node can take on its own. `'earlier-funding-close'`:
+	 * our commitment on the funding the held splice spent is provably safe
+	 * to publish (our commitment number is still the adoption's and the
+	 * peer's signatures kept then cover it), and every force close of the
+	 * channel publishes it there. `'none'` otherwise, with what blocks it in
+	 * `exitBlockedBy`.
 	 */
 	exit: 'none' | 'earlier-funding-close';
 	exitBlockedBy?: string;

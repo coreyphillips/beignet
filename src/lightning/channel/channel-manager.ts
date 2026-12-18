@@ -282,7 +282,11 @@ import {
 } from '../script/funding-taproot';
 import { buildTaprootAnchorOutput } from '../script/commitment-taproot';
 import { ecc } from '../../utils/ecc';
-import type { ISpliceWalletInput, ITaprootClosingCache } from './channel';
+import type {
+	IForceCloseChainFacts,
+	ISpliceWalletInput,
+	ITaprootClosingCache
+} from './channel';
 import { Channel } from './channel';
 import { fundingConflictReason } from './channel-helpers';
 import type {
@@ -7113,15 +7117,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// monitor cannot say which it is until its watch reports, and travels as
 		// that third answer rather than as a no.
 		const existingMonitor = this.monitors.get(idHex);
-		const fundingSpendConfirmed =
-			existingMonitor !== undefined && existingMonitor.isCommitmentConfirmed();
-		const fundingSpendReverifyPending =
-			existingMonitor !== undefined &&
-			existingMonitor.isCommitmentReverifyPending();
-		const plan = channel.prepareForceClose(signer, {
-			fundingSpendConfirmed,
-			fundingSpendReverifyPending
-		});
+		const plan = channel.prepareForceClose(
+			signer,
+			this._forceCloseChainFacts(idHex)
+		);
 		if (!plan.ok) {
 			this.emit('error', channelId, plan.error);
 			return {
@@ -7157,7 +7156,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// funding there, so anything that has to recognise the transaction we
 		// are broadcasting - the anchor CPFP child, the monitor's
 		// classification and sweeps - has to read the plan's view instead.
-		const state = plan.provisionalSpliceClose?.view ?? channel.getFullState();
+		// A close on the funding a held splice spent (issue #2248) is the same
+		// case: the channel stays on the dead splice's funding.
+		const state =
+			plan.provisionalSpliceClose?.view ??
+			plan.earlierFundingClose?.view ??
+			channel.getFullState();
 		// What this commitment's package bids: the deadline rate while an HTLC
 		// is on it, the no-deadline rate when none is. The monitor starts at
 		// the same rate, so a sweep it builds before the next fee estimate
@@ -7240,6 +7244,61 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.emit('monitor:updated', idHex, monitor);
 
 		return { ok: true, actions };
+	}
+
+	/**
+	 * What this manager's monitor of a channel says about the chain, for the
+	 * force close refusals the channel cannot decide alone: whether a spend
+	 * of the funding is recorded confirmed, or only unproved this session,
+	 * and the spend recorded, with whose it is and the outpoint it spends
+	 * (issue #2248).
+	 */
+	private _forceCloseChainFacts(idHex: string): IForceCloseChainFacts {
+		const monitor = this.monitors.get(idHex);
+		if (!monitor) {
+			return {
+				fundingSpendConfirmed: false,
+				fundingSpendReverifyPending: false,
+				recordedFundingSpend: null
+			};
+		}
+		const recorded = monitor.getFullState().commitmentBroadcast;
+		return {
+			fundingSpendConfirmed: monitor.isCommitmentConfirmed(),
+			fundingSpendReverifyPending: monitor.isCommitmentReverifyPending(),
+			recordedFundingSpend: recorded
+				? {
+						txid: recorded.txid,
+						ours: recorded.commitmentType === CommitmentType.OUR_COMMITMENT,
+						...(recorded.spentOutpoint
+							? { spentOutpoint: { ...recorded.spentOutpoint } }
+							: {})
+				  }
+				: null
+		};
+	}
+
+	/**
+	 * The exit of a channel held on an adopted zero-conf splice that can
+	 * never confirm (issue #2248), asked of the channel with its signer and
+	 * this manager's chain facts, signing nothing: `'earlier-funding-close'`
+	 * when every close of it publishes our commitment on the funding the
+	 * held splice spent, else `'none'` with what blocks it. Null for a
+	 * channel that is not held or not here.
+	 */
+	fundingConflictExit(
+		channelId: Buffer
+	):
+		| { exit: 'earlier-funding-close' }
+		| { exit: 'none'; blockedBy: string }
+		| null {
+		const idHex = channelId.toString('hex');
+		const channel = this.channels.get(idHex);
+		if (!channel) return null;
+		return channel.fundingConflictExit(
+			this.signerFor(channel, true),
+			this._forceCloseChainFacts(idHex)
+		);
 	}
 
 	/**
