@@ -1323,7 +1323,7 @@ describe('An adopted zero-conf splice that can never confirm: the exit on the ea
 		expect(reported).to.have.length(1);
 		expect(reported[0].message).to.include(
 			`Our commitment on the earlier funding ${n.f0} is safe for this node to publish: ` +
-				"a force close of this channel, the operator's or an automatic one, publishes it there, and its HTLCs are claimed on chain."
+				"a force close of this channel, the operator's or an automatic one, publishes it there, and the HTLCs on it are claimed on chain."
 		);
 		const closed = n.alice.forceCloseChannel(n.channelId, DEST);
 		expect(closed.ok, closed.error ?? '').to.equal(true);
@@ -1997,6 +1997,34 @@ describe('An adopted zero-conf splice that can never confirm: the exit on the ea
 		expect(logsOf(n, 'splice_close_redriven')).to.have.length(1);
 		expect(logsOf(n, 'adopted_conflict_cleared')).to.have.length(1);
 		expect(n.channel().getForceCloseBroadcastView()).to.equal(null);
+
+		// Reorged once more: the conflict held again, the close on the splice
+		// re-driven onto the earlier funding, and that new close stands after
+		// a lift on a mempool sighting, the earlier release gone with it.
+		const node = n.alice as unknown as {
+			holdAdoptedSplice(
+				id: Buffer,
+				t: string,
+				c: { txid: string; inputIndex: number; height: number }
+			): void;
+			liftAdoptedSpliceConflict(id: Buffer, t: string, r: string): void;
+		};
+		node.holdAdoptedSplice(n.channelId, n.spliceTxid, {
+			txid: n.conflict.getId(),
+			inputIndex: n.coinInputIndex,
+			height: 206
+		});
+		await tick(60);
+		expectClosedOnEarlier(n, 'held again');
+		const onEarlierAgain = onEarlier(n, n.backend.sent().slice(before));
+		expect(onEarlierAgain).to.have.length.greaterThan(0);
+		node.liftAdoptedSpliceConflict(n.channelId, n.spliceTxid, 'splice-seen');
+		const again = await n.alice.rebroadcastClose(n.channelId);
+		expect(again.ok, again.error ?? '').to.equal(true);
+		expect(again.txid, 'the new close stands').to.equal(
+			onEarlierAgain[0].getId()
+		);
+		expectClosedOnEarlier(n, 'after the rebroadcast');
 		n.destroy();
 
 		// A close already on the splice's output is what its sighting wants:
@@ -2115,9 +2143,9 @@ describe('An adopted zero-conf splice that can never confirm: the exit on the ea
 				`${n.channelId.toString('hex')}:offered-${d.id}`,
 				hash
 			);
-		cm.handleNewBlock(310);
+		cm.handleNewBlock(309);
 		expect(failed(), 'not yet irrevocable').to.equal(false);
-		cm.handleNewBlock(311);
+		cm.handleNewBlock(310);
 		expect(failed(), 'absent from the irrevocable close').to.equal(true);
 		expect(
 			(
@@ -2137,5 +2165,160 @@ describe('An adopted zero-conf splice that can never confirm: the exit on the ea
 		);
 		expect(failed(), 'the preimage wins').to.equal(false);
 		n.destroy();
+	});
+
+	// ─────────────── the diff review's pins ───────────────
+
+	it('review-c 1: a close on the earlier funding stands after a lift on a mempool sighting; a rebroadcast resends it and keeps its view', async () => {
+		const n = await nodes(2248_901);
+		await fullHold(n);
+		const closed = n.alice.forceCloseChannel(n.channelId, DEST);
+		expect(closed.ok, closed.error ?? '').to.equal(true);
+		expectClosedOnEarlier(n, 'closed');
+		// The splice in a mempool again (the conflict's block reorged out, or
+		// a lagging server): the hold lifts, and the splice is in no block.
+		(
+			n.alice as unknown as {
+				liftAdoptedSpliceConflict(id: Buffer, t: string, r: string): void;
+			}
+		).liftAdoptedSpliceConflict(n.channelId, n.spliceTxid, 'splice-seen');
+		expect(n.channel().fundingConflict(), 'lifted').to.equal(null);
+		const before = n.backend.attempts.length;
+		const again = await n.alice.rebroadcastClose(n.channelId);
+		expect(again.ok, again.error ?? '').to.equal(true);
+		expect(again.txid, 'the close on the network, again').to.equal(
+			closed.commitmentTxid
+		);
+		expectClosedOnEarlier(n, 'after the rebroadcast');
+		expect(
+			display(n.channel().getForceCloseBroadcastView()!.fundingTxid!)
+		).to.equal(n.f0);
+		expect(
+			n.backend
+				.sent()
+				.slice(before)
+				.filter((t) => spends(t, n.spliceTxid))
+		).to.deep.equal([]);
+		n.destroy();
+	});
+
+	it('review-c 2: an offered HTLC on the close is never read absent because a same-hash HTLC took its output', async () => {
+		const n = await nodes(2248_903);
+		await fullHold(n);
+		// E, across the splice: on the close.
+		const hash = crypto.randomBytes(32);
+		putAcrossSplice(n, [
+			{
+				id: 55n,
+				direction: HtlcDirection.OFFERED,
+				amountMsat: 9_000_000n,
+				paymentHash: hash,
+				cltvExpiry: 600
+			}
+		]);
+		(
+			n.alice as unknown as {
+				liftAdoptedSpliceConflict(id: Buffer, t: string, r: string): void;
+			}
+		).liftAdoptedSpliceConflict(n.channelId, n.spliceTxid, 'test');
+		conflictAt(n, 0);
+		// D, another part of the same payment, added after the adoption with
+		// the same amount and an earlier expiry; Bob revokes, his
+		// commitment_signed held back, so D is on the splice's output alone.
+		n.drop = (from, type): boolean =>
+			from === 'b' && type !== MessageType.REVOKE_AND_ACK;
+		const added = n.alice
+			.getChannelManager()
+			.addHtlc(n.channelId, 9_000_000n, hash, 420, crypto.randomBytes(1366));
+		expect(added.ok, added.error ?? '').to.equal(true);
+		await tick(60);
+		const st = n.channel().getFullState();
+		const d = [...st.htlcs.values()].find(
+			(h) => h.paymentHash.equals(hash) && h.id !== 55n
+		)!;
+		expect(st.localCommitmentNumber).to.equal(
+			st.unconfirmedSpliceTxs![0].previous!.localCommitmentNumber
+		);
+		conflictAt(n, 195);
+		await blocks(n, 202);
+		expect(n.channel().fundingConflict(), 'held again').to.not.equal(null);
+		const closed = n.alice.forceCloseChannel(n.channelId, DEST);
+		expect(closed.ok, closed.error ?? '').to.equal(true);
+		const tx = n.backend
+			.sent()
+			.find((t) => t.getId() === closed.commitmentTxid)!;
+		expect(
+			tx.outs.filter((o) => o.value === 9_000),
+			'one output for the hash: E'
+		).to.have.length(1);
+		const cm = n.alice.getChannelManager();
+		cm.handleFundingSpent(
+			n.channelId,
+			tx,
+			210,
+			DEST,
+			10,
+			undefined,
+			undefined,
+			bitcoin.networks.regtest,
+			{ txid: n.f0, outputIndex: F0_OUTPUT_INDEX }
+		);
+		cm.handleNewBlock(311);
+		const offered = cm
+			.getMonitor(n.channelId)!
+			.getTrackedOutputs()
+			.filter((o) => o.outputType === OutputType.OFFERED_HTLC);
+		expect(offered, 'the one offered output').to.have.length(1);
+		// The shape: the classifier asks D first (same amount, lower expiry).
+		expect(offered[0].htlcId, 'attributed to D').to.equal(d.id);
+		expect(
+			(
+				n.alice as unknown as {
+					isOutgoingLegTerminallyFailed(k: string, h: Buffer): boolean;
+				}
+			).isOutgoingLegTerminallyFailed(
+				`${n.channelId.toString('hex')}:offered-55`,
+				hash
+			),
+			"E's output is on the close: the peer can still claim it"
+		).to.equal(false);
+		n.destroy();
+	});
+
+	it('review-c 3: a closed row whose recorded mutual close spends the dead output closes on the earlier funding', () => {
+		const s = setup(2248_905);
+		const { p } = s;
+		hold(p.oCh);
+		const raw = writableState(p.oCh);
+		raw.state = ChannelState.CLOSED;
+		raw.lastCooperativeCloseTxHex = spendOf(
+			s.spliceTxid,
+			p.oCh.getFullState().fundingOutputIndex
+		).toHex();
+		expect(p.om.fundingConflictExit(p.id)).to.deep.equal({
+			exit: 'earlier-funding-close'
+		});
+		const closed = p.om.forceClose(p.id, DEST, 10);
+		expect(closed.ok, closed.error ?? '').to.equal(true);
+		expect(commitmentOf(closed.actions).toHex()).to.equal(s.openerF0.toHex());
+		expect(
+			p.oCh.getFullState().closeSpendsFundingTxid!.equals(p.f0Txid)
+		).to.equal(true);
+		// A closed row with no recorded close, or one on a live output, still
+		// admits none: the hold's text alone.
+		const other = setup(2248_907);
+		hold(other.p.oCh);
+		writableState(other.p.oCh).state = ChannelState.CLOSED;
+		expect(other.p.om.fundingConflictExit(other.p.id)).to.deep.include({
+			exit: 'none'
+		});
+		writableState(other.p.oCh).lastCooperativeCloseTxHex = spendOf(
+			display(other.p.f0Txid),
+			F0_OUTPUT_INDEX
+		).toHex();
+		expect(
+			other.p.om.fundingConflictExit(other.p.id),
+			'a recorded close on an output the hold leaves alive'
+		).to.deep.include({ exit: 'none' });
 	});
 });

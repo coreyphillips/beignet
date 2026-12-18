@@ -1604,6 +1604,7 @@ method channel.Channel.refuseHeldMutualClose(): channel.ChannelAction[]
 method channel.Channel.refuseSpliceInit(wireReason: string, errorMessage: string): channel.ChannelAction[]
 method channel.Channel.refuseUnviableV2InFlight(): 'none' | 'rolled-back' | 'refused'
 method channel.Channel.releaseCompositeSpliceCommitment(): channel.ChannelAction[]
+method channel.Channel.releaseEarlierFundingClose(): void
 method channel.Channel.removeTxInput(serialId: bigint): channel.ChannelAction[]
 method channel.Channel.removeTxOutput(serialId: bigint): channel.ChannelAction[]
 method channel.Channel.reopenForceCloseResolution(): boolean

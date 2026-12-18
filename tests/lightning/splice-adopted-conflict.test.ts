@@ -564,7 +564,7 @@ describe('An adopted zero-conf splice that can never confirm (issue #2248, b1)',
 				// since: the exit is open (part c), and the sentence says so.
 				`Our commitment on the earlier funding ${display(
 					fx.f0Txid
-				)} is safe for this node to publish: a force close of this channel, the operator's or an automatic one, publishes it there, and its HTLCs are claimed on chain.`
+				)} is safe for this node to publish: a force close of this channel, the operator's or an automatic one, publishes it there, and the HTLCs on it are claimed on chain.`
 		);
 		expect(fx.seen.conflicted).to.have.length(1);
 		expect(fx.seen.conflicted[0]).to.include({

@@ -1232,6 +1232,11 @@ export class Channel {
 	// when the channel deliberately did not move onto it (issue #764). In
 	// memory only: a re-drive re-plans, and its plan carries the view again.
 	private _forceCloseBroadcastView: IChannelState | null = null;
+	// Set once the splice an adopted entry names is seen in a block after a
+	// close of ours on the funding it spent (issue #2248): that close can
+	// never confirm then, and the next plan is the live funding's. In
+	// memory: at a start the funding watch reports the block again.
+	private _earlierFundingCloseReleased = false;
 	// Peer's second-level HTLC sigs paired with _spliceRemoteCommitmentSig:
 	// committed HTLCs riding through the splice (S-2.M8) put HTLC outputs on
 	// the spliced commitment, and a force-close on the new funding needs
@@ -9007,6 +9012,34 @@ export class Channel {
 	}
 
 	/**
+	 * The entry a close of ours on its earlier funding stands on after the
+	 * hold lifted (issue #2248): a FORCE_CLOSED row whose
+	 * `closeSpendsFundingTxid` names a funding an entry keeps the peer's
+	 * signatures for, until releaseEarlierFundingClose. Its index, or null.
+	 */
+	private _standingEarlierFundingClose(): number | null {
+		if (this._earlierFundingCloseReleased) return null;
+		if (this._state.state !== ChannelState.FORCE_CLOSED) return null;
+		const spends = this._state.closeSpendsFundingTxid;
+		if (!spends) return null;
+		const index = (this._state.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) =>
+				e.previous?.remoteCommitmentSignature !== undefined &&
+				e.previous.fundingTxid.equals(spends)
+		);
+		return index < 0 ? null : index;
+	}
+
+	/**
+	 * The splice an adopted entry names is seen in a block (issue #2248): a
+	 * close of ours standing on the funding it spent can never confirm now,
+	 * so the next plan is the live funding's.
+	 */
+	releaseEarlierFundingClose(): void {
+		this._earlierFundingCloseReleased = true;
+	}
+
+	/**
 	 * The view describing the funding a reported spend consumed, with the
 	 * durable record made to agree (issue #764). The monitor classifies the
 	 * spend and builds every claim from the view it holds, and the peer's
@@ -9201,6 +9234,15 @@ export class Channel {
 		// splice spent, at the adoption's number, and only when the gate
 		// proves it safe; otherwise the refusal says why not.
 		if (heldSpliceEntry(this._state)) {
+			return this._earlierFundingClosePlan(signer, chain);
+		}
+		// A close of ours on that earlier funding stands once the hold lifts,
+		// until the splice is seen in a block (releaseEarlierFundingClose): a
+		// mempool sighting can be a lagging server's or a reorg's, and the
+		// close may still confirm. A re-plan before then (a restart's CPFP
+		// re-arm, a rebroadcast) rebuilds that same close, so the view the
+		// monitor and a restart read stays the one it was built from.
+		if (this._standingEarlierFundingClose() !== null) {
 			return this._earlierFundingClosePlan(signer, chain);
 		}
 
@@ -9671,8 +9713,31 @@ export class Channel {
 			// that can reach it), and broadcasting our latest commitment is
 			// fund-safe: both txs spend the same funding output, and either
 			// confirmation pays out the same final balances.
-			this.closedWithUnbroadcastableCoopClose()
+			this.closedWithUnbroadcastableCoopClose() ||
+			// The same dead end on a channel held on an adopted zero-conf
+			// splice (issue #2248): a mutual close of its dead output can never
+			// be mined, and the exit's gate decides what is published.
+			this._closedOnDeadSplice()
 		);
+	}
+
+	/**
+	 * CLOSED by a recorded mutual close that spends the output of a splice
+	 * the hold makes dead (issue #2248): no close of it can be mined.
+	 */
+	private _closedOnDeadSplice(): boolean {
+		if (this._state.state !== ChannelState.CLOSED) return false;
+		const hex = this._state.lastCooperativeCloseTxHex;
+		if (!hex) return false;
+		const dead = this.heldSpliceTxids();
+		if (dead.length === 0) return false;
+		try {
+			return bitcoin.Transaction.fromHex(hex).ins.some((input) =>
+				dead.includes(Buffer.from(input.hash).reverse().toString('hex'))
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -9721,12 +9786,17 @@ export class Channel {
 		  }
 		| { error: string; why?: string } {
 		const state = this._state;
-		const held = heldSpliceEntry(state)!;
-		const refused = `Cannot force close: ${fundingConflictReason(
-			state
-		)}, so a commitment on it cannot be mined`;
+		// The held entry, else the one a close of ours stands on since its
+		// hold lifted (_standingEarlierFundingClose).
+		const held = heldSpliceEntry(state);
+		const index = held ? held.index : this._standingEarlierFundingClose()!;
+		const refused = held
+			? `Cannot force close: ${fundingConflictReason(
+					state
+			  )}, so a commitment on it cannot be mined`
+			: 'Cannot force close: our close on the earlier funding stands until the splice is seen in a block';
 		if (!this._forceCloseStateAdmitted()) return { error: refused };
-		const predecessor = adoptedSplicePredecessor(state, held.index);
+		const predecessor = adoptedSplicePredecessor(state, index);
 		const earlier = predecessor
 			? Buffer.from(predecessor.txid).reverse().toString('hex')
 			: '(not recorded)';
@@ -9734,7 +9804,9 @@ export class Channel {
 			error: `${refused}; no commitment on the earlier funding ${earlier} is safe to publish (${why})`,
 			why
 		});
-		const previous = held.previous;
+		const previous = held
+			? held.previous
+			: state.unconfirmedSpliceTxs![index].previous;
 		if (
 			previous &&
 			state.localCommitmentNumber !== previous.localCommitmentNumber
@@ -9744,7 +9816,7 @@ export class Channel {
 		if (!previous?.remoteCommitmentSignature) {
 			return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notKept);
 		}
-		if (held.index !== 0) {
+		if (index !== 0) {
 			return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.earlierSplice);
 		}
 		const spend = chain?.recordedFundingSpend;
@@ -9760,7 +9832,7 @@ export class Channel {
 		) {
 			return blocked(`the earlier funding is already spent by ${spend.txid}`);
 		}
-		const view = previousFundingView(state, held.index);
+		const view = previousFundingView(state, index);
 		if (!view) return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notKept);
 		if (isTaprootChannel(view.channelType)) {
 			return blocked(EARLIER_FUNDING_CLOSE_BLOCKED.notCovered);
@@ -10003,6 +10075,9 @@ export class Channel {
 			plan.provisionalSpliceClose?.view ??
 			plan.earlierFundingClose?.view ??
 			null;
+		// A new close on the earlier funding stands until its own splice is
+		// seen in a block (releaseEarlierFundingClose).
+		if (plan.earlierFundingClose) this._earlierFundingCloseReleased = false;
 		this._state.closeSpendsFundingTxid = Buffer.from(
 			bitcoin.Transaction.fromBuffer(plan.commitmentTx).ins[0].hash
 		);

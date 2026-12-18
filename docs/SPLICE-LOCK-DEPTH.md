@@ -442,7 +442,7 @@ passes:
 
 | Case | Exit | Why |
 |---|---|---|
-| Our number still the adoption's, the entry adopted with the record, the first entry; opener or acceptor; peer present or gone; NORMAL, ERRORED, AWAITING_REESTABLISH or force closed on the dead output | Every close publishes our commitment on the earlier funding, and a close already on the dead output is re-driven there | The secret never left; the kept signatures cover the bytes; the role changes only who pays the commitment fee |
+| Our number still the adoption's, the entry adopted with the record, the first entry; opener or acceptor; peer present or gone; NORMAL, ERRORED, AWAITING_REESTABLISH, force closed on the dead output, or closed by a mutual close on it that can never be mined | Every close publishes our commitment on the earlier funding, and a close already on the dead output is re-driven there | The secret never left; the kept signatures cover the bytes; the role changes only who pays the commitment fee |
 | As above, adopted before the record | None of our own: hold | Nothing on the row signs the earlier commitment; the peer's own commitment there is unrevoked, and a close of it is swept |
 | Any revocation of ours since the adoption | None: hold, never publish | Our earlier commitments are revoked; a peer watching that funding could take all of it |
 | An earlier splice still unconfirmed | None: hold | The funding the held splice spent is not on chain |
@@ -481,7 +481,10 @@ record stay on the row until that close resolves. A row already force closed
 on the dead output is re-driven onto the earlier funding when the hold is
 recorded, and when it is read from the row at a start (once the restored
 watches have read). If the splice is then seen in a block after all, the hold
-lifts and the close is re-driven onto the splice's output.
+lifts and the close is re-driven onto the splice's output. A hold lifted any
+other way (the splice seen in a mempool again) leaves the close on the earlier
+funding standing until then: a rebroadcast or a restart's re-arm sends it
+again, and its view stays the earlier funding's.
 
 **HTLCs after the close.** The close carries the HTLCs our commitment at the
 adoption's number carried: received ones are claimed by HTLC-success with the
@@ -490,7 +493,10 @@ the hold sits at its own output. An offered HTLC absent from the close (added
 after the adoption, on the dead output alone) can never be claimed by
 anyone, so once the close is irrevocably confirmed its upstream is failed off
 chain rather than force closed at its deadline; one whose preimage the peer
-revealed during the hold settles upstream instead and is never failed.
+revealed during the hold settles upstream instead and is never failed. Absent
+means no offered output of the close carries its payment hash: one that
+shares a hash with an HTLC on the close keeps the path it had before, its
+upstream force closed at its deadline.
 
 ### What the node reports
 
@@ -498,7 +504,8 @@ revealed during the hold settles upstream instead and is never failed.
   naming the splice, the input, the conflict and its height, and the exit.
   With the exit open: our commitment on the earlier funding is safe for this
   node to publish, every force close of the channel publishes it there, and
-  its HTLCs are claimed on chain. Otherwise: no commitment on the earlier
+  the HTLCs on it are claimed on chain (not those added after the adoption,
+  which are not on it). Otherwise: no commitment on the earlier
   funding is safe for this node to publish, so the funds come back through
   the peer's close of that funding, the chain taking the splice, or the
   peer's cooperation, and HTLCs on the channel are lost unless the peer
