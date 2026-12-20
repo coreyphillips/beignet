@@ -63,6 +63,30 @@ ROUX_LND_PROVIDER_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-pro
 
 These tests cover a trusted, private regtest database. Keep the database and its SQLite side files private. The fixture uses deterministic test keys and removes its data after each run. Missing records, an incomplete signed record or inconsistent reservations block recovery. A complete rollback to a time before the reservation could erase all evidence of it. This experiment cannot detect arbitrary database replacement, safely release a reservation or resume a live provider service.
 
+## Delay publication of a signed transaction until the deadline
+
+The [deadline tests](../scripts/regtest-live/lnd-funding-deadline.ts) distinguish a signed transaction that Bitcoin Core has never seen in its mempool from a transaction the miner delays after submission. The provider goes offline before the payer signs. Six tests hold a copy of the fully signed transaction outside the mempool. The harness checks that the funding output is absent and both inputs remain unspent. The isolated miner then receives the exact bytes once. The seventh test submits immediately and delays mining as a control.
+
+LND reported 2,016 blocks remaining at height 107. This puts the [timeout](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/funding/manager.go#L3291-L3352) at height 2,123. The harness derives the height on each run. It mines the inclusion block separately, checks the full transaction including witnesses in that block, and waits for Core and LND to agree on the tip hash. LND [waits for both confirmation and timeout](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/funding/manager.go#L3018-L3056). A tie has no assumed winner.
+
+Run one option at a time with `npx ts-node scripts/regtest-live/external-funding-lnd.ts --run`. The heights below use the example starting block. Allow several minutes per test.
+
+| Option | First inclusion | Required depth | What to check |
+| --- | ---: | ---: | --- |
+| `--confirm-before-deadline` | 2,122 | 1 | LND keeps the channel. Verify a native close and sweep. |
+| `--confirm-at-deadline` | 2,123 | 1 | Observe the live receiver at the exact deadline. |
+| `--restart-at-deadline` | 2,123 | 1 | Stop LND before submission and restart it after the block. |
+| `--confirm-after-deadline` | 2,124 | 1 | Observe cancellation with an empty mempool, restart LND, then release the signed bytes. |
+| `--mempool-at-deadline` | 2,123 | 1 | The original transaction stays in the mempool until the deadline block. |
+| `--first-of-six-at-deadline` | 2,123 | 6 | First inclusion cannot satisfy the negotiated depth at expiry. |
+| `--sixth-at-deadline` | 2,118 | 6 | Check five confirmations with one block left, then mine the sixth separately. |
+
+The last two cases use the stock `--bitcoin.defaultchanconfs=6` setting. The timeout stays unchanged. At the decision block the test checks the channel point against the pending, open and canceled lists. It restarts LND at that same tip and checks again at six confirmations. An open channel must support a native close and sweep. For a canceled opening native force-close must report `channel not found`. The test never signs a historical commitment.
+
+In a paired run with one confirmation required, inclusion one block early returned 99,816 sats through the native sweep. At the deadline, the funding output confirmed but LND canceled the opening. We also observed cancellation when LND was offline across the deadline block. With six confirmations required, first inclusion at 2,123 left the opening canceled. When inclusion was at 2,118 and the sixth confirmation arrived at 2,123, LND kept the channel and swept 99,816 sats. These are observations on one miner and LND build. They do not establish a reliable last block for publication.
+
+The paired [Roux tests](https://github.com/coreyphillips/roux/pull/10) kill the owner at a saved signing step. Only the disposable harness can release the held copy. A fresh owner reads the original journal without submitting anything. A real wallet should never use these test options to publish a saved transaction.
+
 ## Delay confirmation until LND is about to cancel or has canceled
 
 Run each case separately. Allow several minutes for each run.

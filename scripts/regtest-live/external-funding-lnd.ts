@@ -42,6 +42,12 @@ import {
 	walletFixture,
 	IConflictOptions
 } from './lnd-funding-chain';
+import {
+	deadlineCases,
+	requiredDepth,
+	exerciseDeadline,
+	IDeadlineOptions
+} from './lnd-funding-deadline';
 import { LndRestClient } from '../../tests/lightning/interop/lnd-client';
 import { createInteropNode } from '../../tests/lightning/interop/shared-helpers';
 
@@ -117,7 +123,7 @@ interface IProposal {
 type OpeningObserver = (event: IOpening) => Promise<void>;
 
 /** Local test hooks. Keep the wallet RPC and LND credentials on the payer's side. */
-interface IRegtestOptions extends IConflictOptions {
+interface IRegtestOptions extends IConflictOptions, IDeadlineOptions {
 	recoverOffline?: boolean;
 	providerCrash?: {
 		stop: ProviderStop;
@@ -269,6 +275,14 @@ export async function runExternalFundingRegtest(
 	observe?: OpeningObserver,
 	options: IRegtestOptions = {}
 ): Promise<void> {
+	if (options.deadline)
+		assert(
+			!options.providerCrash &&
+				!options.competingOpening &&
+				!options.conflict &&
+				!options.delay &&
+				!options.expectUnpublished
+		);
 	if (options.providerCrash)
 		assert(
 			options.recoverOffline &&
@@ -287,7 +301,10 @@ export async function runExternalFundingRegtest(
 		assert(options.selfFund && !options.delay && !options.conflict);
 	}
 	const offline =
-		options.recoverOffline || !!options.delay || !!options.conflict;
+		options.recoverOffline ||
+		!!options.delay ||
+		!!options.conflict ||
+		!!options.deadline;
 	const root = mkdtempSync(join(tmpdir(), 'beignet-lnd-open-'));
 	const chain = join(root, 'core');
 	const receiver = join(root, 'receiver');
@@ -334,7 +351,8 @@ export async function runExternalFundingRegtest(
 		]);
 		const rpc = async <T>(...args: string[]): Promise<T> => {
 			const { stdout } = await execute('bitcoin-cli', [...coreArgs, ...args], {
-				timeout: 30_000
+				// A batch can take longer than a single RPC on a busy disk.
+				timeout: args[0] === 'generatetoaddress' ? 120_000 : 30_000
 			});
 			const raw = stdout.trim();
 			// bitcoin-cli prints nothing for a JSON null (e.g. a spent output).
@@ -353,10 +371,17 @@ export async function runExternalFundingRegtest(
 		assert.equal(info.chain, 'regtest');
 		for (const wallet of ['miner', 'payer', 'provider'])
 			await rpc('createwallet', wallet);
-		const mineTo = await rpc<string>('-rpcwallet=miner', 'getnewaddress');
+		const seedAddress = await rpc<string>('-rpcwallet=miner', 'getnewaddress');
+		await rpc('generatetoaddress', '101', seedAddress);
+		// The remaining regtest rewards are unused. Keep thousands of
+		// unrelated coinbase records out of the wallets under test.
+		const mineTo = bitcoinAddress.toBech32(
+			randomBytes(20),
+			0,
+			networks.regtest.bech32
+		);
 		const mine = (count: number): Promise<unknown> =>
 			rpc('generatetoaddress', String(count), mineTo);
-		await mine(101);
 		const seed = async (wallet: string, sats: number): Promise<void> => {
 			const address = await rpc<string>(
 				'-rpcwallet=' + wallet,
@@ -386,6 +411,9 @@ export async function runExternalFundingRegtest(
 			start('lnd', [
 				'--lnddir=' + receiver,
 				'--bitcoin.regtest',
+				...(requiredDepth(options.deadline) === 6
+					? ['--bitcoin.defaultchanconfs=6']
+					: []),
 				'--bitcoin.node=bitcoind',
 				'--bitcoind.rpchost=' + host + ':' + corePort,
 				'--bitcoind.rpccookie=' + join(chain, 'regtest/.cookie'),
@@ -574,6 +602,8 @@ export async function runExternalFundingRegtest(
 				assert.equal(pending?.channel.local_balance, String(balance));
 			}
 		}
+		const withhold = options.deadline && options.deadline !== 'mempool';
+		let signedHex: string | undefined;
 		if (options.selfFund) {
 			const calls: string[] = [];
 			const session = (proposal: IProposal): IOwnerSession => ({
@@ -598,13 +628,23 @@ export async function runExternalFundingRegtest(
 								calls.push('publish');
 							}
 						}
-						return rpc<T>(
+						if (withhold) assert.notEqual(method, 'sendrawtransaction');
+						const reply = rpc<T>(
 							'-rpcwallet=payer',
 							method,
 							...params.map((p) =>
 								typeof p === 'string' ? p : JSON.stringify(p)
 							)
 						);
+						if (options.deadline && method === 'signrawtransactionwithwallet')
+							return reply.then((result) => {
+								assert(!signedHex);
+								const signed = result as { complete: boolean; hex: string };
+								assert(signed.complete);
+								signedHex = signed.hex;
+								return result;
+							});
+						return reply;
 					}
 				}
 			});
@@ -639,12 +679,14 @@ export async function runExternalFundingRegtest(
 				}
 				return;
 			}
-			assert.equal(published, tx.getId());
+			assert.equal(published, withhold ? null : tx.getId());
 		} else {
 			const signed = await sign('payer', offer.providerSignedHex);
 			assert(signed.complete);
 			assert.equal(Transaction.fromHex(signed.hex).getId(), tx.getId());
-			assert.equal(await rpc('sendrawtransaction', signed.hex), tx.getId());
+			signedHex = signed.hex;
+			if (!withhold)
+				assert.equal(await rpc('sendrawtransaction', signed.hex), tx.getId());
 		}
 		const lncli = async (...args: string[]): Promise<string> => {
 			const { stdout } = await execute(
@@ -662,6 +704,52 @@ export async function runExternalFundingRegtest(
 			);
 			return stdout;
 		};
+		const canceled = async (): Promise<boolean> => {
+			const { channels } = JSON.parse(
+				await lncli('closedchannels', '--funding_canceled')
+			);
+			return channels.some(
+				(row: { channel_point: string; close_type: string }) =>
+					row.channel_point === point && row.close_type === 'FUNDING_CANCELED'
+			);
+		};
+		if (options.deadline) {
+			assert(signedHex);
+			const result = await exerciseDeadline({
+				rpc,
+				funding: tx,
+				signedHex,
+				scenario: options.deadline,
+				receiver: () => lnd,
+				stopReceiver: () => stop(receiverProcess),
+				restartReceiver,
+				canceled,
+				mine,
+				waitFor,
+				waitForTip,
+				observe: options.onDeadline
+			});
+			if (result === 'canceled') {
+				await assert.rejects(
+					lncli('closechannel', '--force', '--chan_point=' + point),
+					/channel not found/i
+				);
+				assert.deepEqual(await rpc('getrawmempool'), []);
+				console.log({ point, nativeClose: 'channel not found' });
+			} else {
+				await assertOfflineRecovery({
+					lnd,
+					point,
+					txid,
+					rpc,
+					lncli,
+					mine,
+					waitForTip,
+					onFundingSpent: options.onFundingSpent
+				});
+			}
+			return;
+		}
 		assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
 		if (options.providerCrash) {
 			// Even an intact signed record cannot supply an offer after the
@@ -743,16 +831,10 @@ export async function runExternalFundingRegtest(
 				} else {
 					await advance(144);
 				}
-				await waitFor('LND funding cancellation', async () => {
-					const { channels } = JSON.parse(
-						await lncli('closedchannels', '--funding_canceled')
-					);
-					return channels.find(
-						(row: { channel_point: string; close_type: string }) =>
-							row.channel_point === point &&
-							row.close_type === 'FUNDING_CANCELED'
-					);
-				});
+				await waitFor(
+					'LND funding cancellation',
+					async () => (await canceled()) || undefined
+				);
 				const canceledAt = await rpc<number>('getblockcount');
 				assert.equal(canceledAt, startHeight + window);
 				console.log({ canceledAt });
@@ -954,7 +1036,11 @@ if (require.main === module) {
 		process.argv.includes('--run'),
 		'Pass --run to start disposable regtest nodes'
 	);
+	const boundary = (
+		Object.keys(deadlineCases) as (keyof typeof deadlineCases)[]
+	).find((flag) => process.argv.includes(flag));
 	const scenarios = [
+		...Object.keys(deadlineCases),
 		'--after-expiry',
 		'--before-expiry',
 		'--reorg-cancellation',
@@ -966,6 +1052,7 @@ if (require.main === module) {
 		'Select one chain scenario'
 	);
 	runExternalFundingRegtest(undefined, {
+		deadline: boundary && deadlineCases[boundary],
 		recoverOffline: process.argv.includes('--recover-offline'),
 		conflict: process.argv.includes('--conflict-payer')
 			? 'payer'
