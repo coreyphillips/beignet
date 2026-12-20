@@ -194,6 +194,18 @@ export async function runExternalFundingRegtest(
 			return undefined;
 		});
 		const recipient = (await lnd.getInfo()).identity_pubkey;
+		// The link can become active before LND has processed the last
+		// block in a batch. Wait for chain sync independently of readiness.
+		const waitForTip = async (): Promise<void> => {
+			const height = await rpc<number>('getblockcount');
+			await waitFor('LND at the Bitcoin Core tip', async () => {
+				const current = await lnd.getInfo();
+				return current.synced_to_chain && current.block_height === height
+					? current
+					: undefined;
+			});
+		};
+		await waitForTip();
 		provider.on('node:error', (e) => console.error(e.code, e.message));
 		await provider.connectPeer(recipient, host, peer);
 		const manager = provider.getChannelManager();
@@ -319,28 +331,63 @@ export async function runExternalFundingRegtest(
 		assert.equal(active.remote_pubkey, provider.getNodeId());
 		assert.equal(active.capacity, String(capacity));
 		assert.equal(active.local_balance, String(balance));
+		await waitForTip();
 		await inspect('active');
+		const lncli = async (...args: string[]): Promise<string> => {
+			const { stdout } = await execute(
+				'lncli',
+				[
+					'--network=regtest',
+					'--lnddir=' + receiver,
+					'--rpcserver=' + host + ':' + grpc,
+					'--tlscertpath=' + join(receiver, 'tls.cert'),
+					'--macaroonpath=' +
+						join(receiver, 'data/chain/bitcoin/regtest/admin.macaroon'),
+					...args
+				],
+				{ timeout: 30000, env: { HOME: root, PATH: process.env.PATH } }
+			);
+			return stdout;
+		};
+		// LND can expose an active link before its router has installed the
+		// channel. Only retry the read. Submit the invoice exactly once.
+		await waitFor('a direct route back to the provider', async () => {
+			try {
+				const response = await lncli(
+					'queryroutes',
+					provider.getNodeId(),
+					'1000'
+				);
+				const routes = JSON.parse(response).routes;
+				if (
+					routes[0]?.hops.length === 1 &&
+					routes[0].hops[0].chan_id === active.chan_id
+				)
+					return true;
+			} catch (err) {
+				if (
+					!/unable to find a path|no route|insufficient local balance|insufficient balance|no path|unable to route/i.test(
+						String(err)
+					)
+				)
+					throw err;
+			}
+			return undefined;
+		});
 		const invoice = provider.createInvoice({
 			amountMsat: 1_000_000n,
 			description: 'regtest spend'
 		});
-		const { stdout } = await execute(
-			'lncli',
-			[
-				'--network=regtest',
-				'--lnddir=' + receiver,
-				'--rpcserver=' + host + ':' + grpc,
-				'--tlscertpath=' + join(receiver, 'tls.cert'),
-				'--macaroonpath=' +
-					join(receiver, 'data/chain/bitcoin/regtest/admin.macaroon'),
-				'payinvoice',
-				'--force',
-				'--json',
-				'--timeout=20s',
-				invoice.bolt11
-			],
-			{ timeout: 30000, env: { HOME: root, PATH: process.env.PATH } }
-		);
+		const stdout = await lncli(
+			'payinvoice',
+			'--force',
+			'--json',
+			'--timeout=20s',
+			invoice.bolt11
+		).catch((err) => {
+			if (err.stdout) console.error('Payment response', err.stdout);
+			throw err;
+		});
 		const payment = JSON.parse(stdout);
 		assert.equal(payment.status, 'SUCCEEDED');
 		assert.equal(payment.value_sat, '1000');
