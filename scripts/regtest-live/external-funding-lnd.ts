@@ -10,10 +10,12 @@ import { ChildProcess, execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import {
-	openSync,
+	chmodSync,
 	closeSync,
+	copyFileSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
 	rmSync
 } from 'node:fs';
@@ -27,6 +29,7 @@ import {
 	networks,
 	Transaction
 } from 'bitcoinjs-lib';
+import { exerciseExit, ExitTest } from './lnd-recovery-crash';
 import {
 	balance,
 	capacity,
@@ -160,6 +163,7 @@ interface IRegtestOptions extends IConflictOptions, IDeadlineOptions {
 		stage: 'warning' | 'canceled' | 'confirmed' | 'reorged'
 	) => Promise<void>;
 	recoverCanceled?: RecoverOpening;
+	crashExit?: ExitTest;
 	/** Only a disposable, stopped receiver. A trusted local reader must
 	 * finish synchronously before the descriptor is closed and LND restarts. */
 	inspectHistory?: (fd: number) => RecoverOpening | undefined;
@@ -308,6 +312,19 @@ export async function runExternalFundingRegtest(
 	if (options.competingOpening)
 		assert(options.expectUnpublished && options.recoverOffline);
 	assert(!(options.conflict && options.delay), 'Select one chain scenario');
+	if (options.crashExit) {
+		assert(
+			options.selfFund &&
+				!options.inspectHistory &&
+				!options.recoverCanceled &&
+				!options.reorgCancellation
+		);
+		assert(
+			options.delay === 'after-expiry' ||
+				options.deadline === 'after' ||
+				options.deadline === 'shallow'
+		);
+	}
 	if (options.inspectHistory) assert(options.deadline && options.selfFund);
 	assert(
 		!options.reorgCancellation ||
@@ -369,8 +386,11 @@ export async function runExternalFundingRegtest(
 		]);
 		const rpc = async <T>(...args: string[]): Promise<T> => {
 			const { stdout } = await execute('bitcoin-cli', [...coreArgs, ...args], {
-				// A batch can take longer than a single RPC on a busy disk.
-				timeout: args[0] === 'generatetoaddress' ? 120_000 : 30_000
+				// Mining and disconnecting a full CSV window can both take
+				// longer than a single-block operation on a busy disk.
+				timeout: ['generatetoaddress', 'invalidateblock'].includes(args[0])
+					? 120_000
+					: 30_000
 			});
 			const raw = stdout.trim();
 			// bitcoin-cli prints nothing for a JSON null (e.g. a spent output).
@@ -731,6 +751,37 @@ export async function runExternalFundingRegtest(
 					row.channel_point === point && row.close_type === 'FUNDING_CANCELED'
 			);
 		};
+		const runInterruptedExit = async (
+			run: ExitTest,
+			withArchive: boolean
+		): Promise<void> => {
+			let archive: string | undefined;
+			if (withArchive) {
+				// Preserve one read-only snapshot in the disposable fixture's private
+				// directory. Each new owner independently checks it against LND.
+				await stop(receiverProcess);
+				assert.equal(receiverProcess.exitCode, 0, 'Unclean receiver shutdown');
+				archive = join(root, 'stopped-channel.db');
+				copyFileSync(join(receiver, 'data/graph/regtest/channel.db'), archive);
+				chmodSync(archive, 0o400);
+				await restartReceiver();
+			}
+			assert(await canceled());
+			assert.equal((await lnd.listPeers()).peers.length, 0);
+			const wallet = testWallet();
+			await exerciseExit(
+				{ rpc, waitForTip, funding: tx },
+				{
+					destination: (await wallet.newAddress()).address,
+					signPsbt: (packet) => wallet.signPsbt(packet)
+				},
+				archive,
+				mine,
+				(sweep) => assertWalletCoin(lncli, sweep),
+				run
+			);
+			assert.equal((await lnd.listPeers()).peers.length, 0);
+		};
 		const runExit = async (recover: RecoverOpening): Promise<void> => {
 			// The signing callback belongs to the owner. The provider has been
 			// offline since before publication. No live node is ever used here.
@@ -837,6 +888,8 @@ export async function runExternalFundingRegtest(
 					const height = (await rpc<number>('getblockcount')) - 6;
 					await replaceCancellation({ rpc, waitForTip, funding: tx }, height);
 				}
+				if (options.crashExit)
+					await runInterruptedExit(options.crashExit, true);
 				if (recover) await runExit(recover);
 			} else {
 				await assertOfflineRecovery({
@@ -1004,6 +1057,7 @@ export async function runExternalFundingRegtest(
 				await options.onDelay?.('reorged');
 				return;
 			}
+			if (options.crashExit) await runInterruptedExit(options.crashExit, false);
 			if (!options.recoverCanceled) return;
 
 			await runExit(options.recoverCanceled);

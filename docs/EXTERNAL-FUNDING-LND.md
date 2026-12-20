@@ -101,6 +101,23 @@ For the exact outpoint, LND must have archived both initial commitments while st
 
 For a verified unused opening, the test traces the close and the 144-block delayed sweep into the original wallet. The 100,000 sat output pays 99,500 sats after a 500 sat test fee. These transactions are additional to the single funding transaction. The experiment assumes uninterrupted database history, a trusted miner and no other copies of the node. Never use this harness on a real wallet or restored database.
 
+## Interrupt the owner during a unilateral close
+
+[The paired Roux suite](https://github.com/coreyphillips/roux/pull/10) uses a fresh disposable receiver and a real 2,016-block timeout for every case. Run the following command in Roux after building both local readers in its setup guide.
+
+```sh
+ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts
+```
+
+The provider is offline. The test keeps Bitcoin Core and stock LND running while killing the owner process. One path uses the cancellation checkpoint. The other reopens a private, read-only copy of the original receiver's history captured at clean shutdown. Only the disposable test fixture supplies the signer, payout address, miner and publisher. Its independent checks count both signature requests and both transactions, trace their exact inputs and confirm the 99,500 sat sweep coin in LND.
+
+- A successful run stops ten times, from the reviewed destination through the confirmed payout. The owner reconstructs the original packets and verifies saved signatures, then checks the exact close and sweep with Core. There are two signature requests and two broadcasts in total.
+- If the process loses a WalletKit signature before saving it, recovery stops. A publication intent with no matching transaction also stops. When Core has the exact transaction, a fresh owner recognizes it without a second send.
+- At 143 close confirmations Core rejects the sweep as premature. At 144 it accepts the sweep for the next block. If the close confirms at H, the earliest sweep confirmation in this fixture is H + 144. These are separate from the channel's opening confirmations.
+- The miner disconnects the sweep or the entire close branch. Removing the close can leave the sweep immature again. The miner explicitly includes the original bytes in replacement blocks at the same heights. The owner must refuse further actions on the changed history. Miner inclusion during this test never counts as an owner broadcast.
+
+This covers process loss with trusted local storage. Coordinated rollback, simultaneous node loss and machine power failure remain outside the test. Never point these fixtures at real wallets.
+
 ## Delay confirmation until LND is about to cancel or has canceled
 
 Run each case separately. Allow several minutes for each run.
