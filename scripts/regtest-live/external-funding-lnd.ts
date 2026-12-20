@@ -101,6 +101,9 @@ type OpeningObserver = (event: IOpening) => Promise<void>;
 /** Local test hooks. Keep the wallet RPC and LND credentials on the payer's side. */
 interface IRegtestOptions extends IConflictOptions {
 	recoverOffline?: boolean;
+	/** Require proof that the simulated owner stopped before submitting. */
+	expectUnpublished?: boolean;
+	beforeCancellation?: () => Promise<void>;
 	onFundingSpent?: (closeId: string) => Promise<void>;
 	delay?: 'before-expiry' | 'after-expiry';
 	reorgCancellation?: boolean;
@@ -123,7 +126,7 @@ interface IRegtestOptions extends IConflictOptions {
 			providerSignedHex: string;
 			core: { rpc<T>(method: string, params?: unknown[]): Promise<T> };
 		}
-	) => Promise<string>;
+	) => Promise<string | null>;
 }
 
 async function assertWalletCoin(
@@ -244,6 +247,9 @@ export async function runExternalFundingRegtest(
 ): Promise<void> {
 	assert(!(options.conflict && options.delay), 'Select one chain scenario');
 	assert(!options.reorgCancellation || options.delay === 'after-expiry');
+	if (options.expectUnpublished) {
+		assert(options.selfFund && !options.delay && !options.conflict);
+	}
 	const offline =
 		options.recoverOffline || !!options.delay || !!options.conflict;
 	const root = mkdtempSync(join(tmpdir(), 'beignet-lnd-open-'));
@@ -526,6 +532,21 @@ export async function runExternalFundingRegtest(
 						)
 				}
 			});
+			if (options.expectUnpublished) {
+				assert.equal(published, null);
+				assert.deepEqual(await rpc('getrawmempool'), []);
+				assert.equal(await rpc('gettxout', tx.getId(), '0'), null);
+				for (const input of tx.ins) {
+					assert(
+						await rpc(
+							'gettxout',
+							Buffer.from(input.hash).reverse().toString('hex'),
+							String(input.index)
+						)
+					);
+				}
+				return;
+			}
 			assert.equal(published, tx.getId());
 		} else {
 			const signed = await sign('payer', partial.hex);
@@ -600,7 +621,14 @@ export async function runExternalFundingRegtest(
 			assert.equal(await pendingWindow(), 144);
 			await options.onDelay?.('warning');
 			if (options.delay === 'after-expiry') {
-				await advance(144);
+				if (options.beforeCancellation) {
+					await advance(143);
+					assert.equal(await pendingWindow(), 1);
+					await options.beforeCancellation();
+					await advance(1);
+				} else {
+					await advance(144);
+				}
 				await waitFor('LND funding cancellation', async () => {
 					const { channels } = JSON.parse(
 						await lncli('closedchannels', '--funding_canceled')

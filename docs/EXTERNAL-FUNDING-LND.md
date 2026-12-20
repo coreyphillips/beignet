@@ -73,6 +73,22 @@ npx ts-node scripts/regtest-live/external-funding-lnd.ts --run --conflict-provid
 
 The [Roux tests](https://github.com/coreyphillips/roux/pull/10) also verify the conflicting transaction ID, which input it spends and whether it is confirmed. They reload the prior observation after each fork and reject another attempt to pay with the reserved coin. Neither a conflict nor a lost confirmation makes a retry safe.
 
+## Interrupt the owner while the nodes keep running
+
+The companion [Roux setup guide](https://github.com/coreyphillips/roux/pull/10) covers the local backup reader and sibling checkouts. With those in place, run this from the Roux checkout on a POSIX system.
+
+```sh
+ROUX_LND_CRASH_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-crash-regtest.test.ts
+```
+
+The tests use a disposable owner process. Only that process receives `SIGKILL`. The parent keeps Core, LND and the temporary wallets available. As in the other offline cases, the provider stops before the payer signs the opening. Each restart receives the wallet connection and ledger path. It discovers the request ID on disk.
+
+- Six runs stop before submission, including both sides of the coin lock and signing calls. The harness requires an empty mempool, an absent funding output and both original coins still unspent. The ledger can still reserve the payer coin.
+- Two runs stop after Core accepts the transaction, on either side of saving the submission result. Roux locates the original bytes in the mempool. The harness confirms the opening and follows the normal LND force-close and sweep.
+- Two runs stop with one block left before LND cancels. One owner remains offline until the funding transaction confirms. The other observes cancellation and stops before and after committing that observation. Both runs restart LND and confirm the original funding transaction. Only the owner with the saved cancellation block can identify a late confirmation. Neither run requests recovery signatures.
+
+A missing reply, a canceled opening or an unspent coin alone cannot authorize another payment. These tests isolate owner process failure. They do not simulate power loss, multiple writers or a provider crash during negotiation.
+
 ## What an independent payer can learn
 
 The [BOLT 3 funding output](https://github.com/lightning/bolts/blob/master/03-transactions.md#funding-transaction-output) commits to two keys. Holding both keys and the capacity fixed, changing the push changes the commitment transactions while leaving the funding output identical. A provider can show a payer a valid-looking output without establishing who controls either key or what the recipient gets. An LND pending channel lists an outpoint and balance. The [BOLT 2 funding_created message](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md#the-funding_created-message) gives LND that outpoint before LND sees the Bitcoin transaction. The pending row alone cannot establish that its script matches.
@@ -88,4 +104,4 @@ A helper on the receiving device can check more without changing LND. The option
 
 A payer who controls the receiving node can obtain those facts locally. A third party needs an independently authenticated binding to the recipient. For example, a local helper could attest to a fresh request only after the checks above, binding both identities, network, nonce, expiry, terms and exact transaction. A generic node message signature alone only authenticates a statement. A passive recipient's URI gives the payer no such binding. This experiment provides no general proof for that case.
 
-The test controls both wallets and both nodes. It uses fresh test keys, two confirmed inputs, one output, a fixed fee and no change. The provider must participate through commitment exchange and its input signature. The restarts are orderly and keep LND's database intact. The forks use a single isolated miner. The harness does not exercise public relay policies, competing miners, data loss, crashes or a previously active channel with updated commitments. Do not use this harness to authorize real spends. A standard v2 open omits the push. If dual funding was negotiated, reject this mode.
+The test controls both wallets and both nodes. It uses fresh test keys, two confirmed inputs, one output, a fixed fee and no change. The provider must participate through commitment exchange and its input signature. LND restarts are orderly and keep its database intact. The owner crash tests terminate the separate Roux process abruptly. The forks use a single isolated miner. The harness does not exercise public relay policies, competing miners, data loss, machine failure or a previously active channel with updated commitments. Do not use this harness to authorize real spends. A standard v2 open omits the push. If dual funding was negotiated, reject this mode.
