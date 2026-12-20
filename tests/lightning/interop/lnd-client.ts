@@ -165,6 +165,11 @@ export class LndRestClient {
 		return this.request('GET', '/v1/getinfo');
 	}
 
+	/** Advance a key family in a disposable wallet to test nonzero locators. */
+	async advanceKeyFamily(family: number): Promise<void> {
+		await this.request('POST', '/v2/wallet/key/next', { key_family: family });
+	}
+
 	// ── Peers ──
 
 	async connectPeer(pubkey: string, host: string): Promise<void> {

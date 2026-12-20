@@ -72,7 +72,7 @@ async function stop(child: ChildProcess): Promise<void> {
 /** A local test can independently inspect the recipient before either wallet
  * signs, then again before the first payment. Only the test node's read-only
  * connection belongs here. Never send it to the opening peer. */
-type OpeningObserver = (event: {
+interface IOpening {
 	phase: 'pending' | 'active';
 	lnd: { host: string; port: number; ca: Buffer; macaroonHex: string };
 	recipient: string;
@@ -84,10 +84,127 @@ type OpeningObserver = (event: {
 		commitmentHex: string;
 		fundingSignedHex: string;
 	};
-}) => Promise<void>;
+}
+
+type OpeningObserver = (event: IOpening) => Promise<void>;
+
+/** Local test hooks. Keep the wallet RPC and LND credentials on the payer's side. */
+interface IRegtestOptions {
+	recoverOffline?: boolean;
+	selfFund?: (
+		session: IOpening & {
+			payerPoint: string;
+			providerSignedHex: string;
+			core: { rpc<T>(method: string, params?: unknown[]): Promise<T> };
+		}
+	) => Promise<string>;
+}
+
+// Follow the exact channel output through LND's local commitment and
+// delayed sweep. A wallet balance increase alone could be unrelated.
+async function assertOfflineRecovery({
+	lnd,
+	point,
+	txid,
+	rpc,
+	lncli,
+	mine,
+	waitForTip
+}: {
+	lnd: LndRestClient;
+	point: string;
+	txid: Buffer;
+	rpc: <T>(...args: string[]) => Promise<T>;
+	lncli: (...args: string[]) => Promise<string>;
+	mine: (count: number) => Promise<unknown>;
+	waitForTip: () => Promise<void>;
+}): Promise<void> {
+	await waitForTip();
+	await waitFor('confirmed channel without the opener', async () =>
+		(await lnd.listChannels()).channels.find(
+			(row) =>
+				row.channel_point === point &&
+				!row.active &&
+				row.local_balance === String(balance)
+		)
+	);
+	assert.equal((await lnd.walletBalance()).confirmed_balance, '0');
+	const { closing_txid: closeId } = JSON.parse(
+		await lncli('closechannel', '--force', '--chan_point=' + point)
+	);
+	const readTx = async (id: string): Promise<Transaction> =>
+		Transaction.fromHex(await rpc<string>('getrawtransaction', id));
+	const close = await readTx(closeId);
+	assert.equal(close.ins.length, 1);
+	assert(close.ins[0].hash.equals(txid));
+	assert.equal(close.ins[0].index, 0);
+	const index = close.outs.findIndex((out) => out.value === balance);
+	assert(index >= 0);
+	// Stock LND waits for multiple confirmations before resolving the close.
+	await mine(6);
+	assert.equal(
+		(await rpc<{ confirmations: number }>('gettxout', closeId, String(index)))
+			.confirmations,
+		6
+	);
+	await waitForTip();
+	const maturity = await waitFor('delayed output maturity height', async () => {
+		const { pending_force_closing_channels: rows } = JSON.parse(
+			await lncli('pendingchannels')
+		);
+		const height = rows.find(
+			(row: { closing_txid: string }) => row.closing_txid === closeId
+		)?.maturity_height;
+		return height > 0 ? Number(height) : undefined;
+	});
+	const blocks = maturity - (await rpc<number>('getblockcount'));
+	assert(blocks > 0 && blocks <= 2016);
+	await mine(blocks);
+	await waitForTip();
+	const sweep = await waitFor('LND sweep of the local balance', async () => {
+		for (const id of await rpc<string[]>('getrawmempool')) {
+			const candidate = await readTx(id);
+			if (
+				candidate.ins.some(
+					(input) => input.hash.equals(close.getHash()) && input.index === index
+				)
+			)
+				return candidate;
+		}
+		return undefined;
+	});
+	await mine(1);
+	await waitForTip();
+	assert.equal(sweep.outs.length, 1);
+	const recoveredSat = sweep.outs[0].value;
+	assert.equal(sweep.ins.length, 1);
+	const sweepFeeSat = balance - recoveredSat;
+	assert(sweepFeeSat > 0 && sweepFeeSat <= 1000);
+	await waitFor('confirmed sweep coin in the LND wallet', async () => {
+		const coins = JSON.parse(await lncli('listunspent', '1')).utxos;
+		return coins.find(
+			(coin: { outpoint: string; amount_sat: number; confirmations: number }) =>
+				coin.outpoint === sweep.getId() + ':0' &&
+				coin.confirmations >= 1 &&
+				coin.amount_sat === recoveredSat
+		);
+	});
+	assert.equal((await lnd.listPeers()).peers.length, 0);
+	console.log({
+		point,
+		capacity,
+		balance,
+		fee,
+		closeId,
+		blocks,
+		sweepFeeSat,
+		recoveredSat
+	});
+}
 
 export async function runExternalFundingRegtest(
-	observe?: OpeningObserver
+	observe?: OpeningObserver,
+	options: IRegtestOptions = {}
 ): Promise<void> {
 	const root = mkdtempSync(join(tmpdir(), 'beignet-lnd-open-'));
 	const chain = join(root, 'core');
@@ -99,12 +216,14 @@ export async function runExternalFundingRegtest(
 	process.once('SIGTERM', interrupt);
 	process.once('SIGINT', interrupt);
 	const provider = createInteropNode();
-	function start(command: string, args: string[]): void {
+	let providerStopped = false;
+	function start(command: string, args: string[]): ChildProcess {
 		const child = spawn(command, args, {
 			stdio: ['ignore', 'ignore', 'inherit']
 		});
 		child.on('error', (err) => console.error(err.message));
 		children.push(child);
+		return child;
 	}
 
 	try {
@@ -167,33 +286,49 @@ export async function runExternalFundingRegtest(
 		const rest = await freePort();
 		const peer = await freePort();
 		const grpc = await freePort();
-		start('lnd', [
-			'--lnddir=' + receiver,
-			'--bitcoin.regtest',
-			'--bitcoin.node=bitcoind',
-			'--bitcoind.rpchost=' + host + ':' + corePort,
-			'--bitcoind.rpccookie=' + join(chain, 'regtest/.cookie'),
-			'--bitcoind.rpcpolling',
-			'--bitcoind.blockpollinginterval=250ms',
-			'--noseedbackup',
-			'--nobootstrap',
-			'--listen=' + host + ':' + peer,
-			'--restlisten=' + host + ':' + rest,
-			'--rpclisten=' + host + ':' + grpc
-		]);
-		const lnd = await waitFor('LND sync', async () => {
-			try {
-				const token = readFileSync(
-					join(receiver, 'data/chain/bitcoin/regtest/readonly.macaroon')
-				);
-				const client = new LndRestClient(host, rest, token.toString('hex'));
-				if ((await client.getInfo()).synced_to_chain) return client;
-			} catch {
-				/* LND is still creating its wallet or starting REST. */
-			}
-			return undefined;
-		});
+		const startLnd = (): ChildProcess =>
+			start('lnd', [
+				'--lnddir=' + receiver,
+				'--bitcoin.regtest',
+				'--bitcoin.node=bitcoind',
+				'--bitcoind.rpchost=' + host + ':' + corePort,
+				'--bitcoind.rpccookie=' + join(chain, 'regtest/.cookie'),
+				'--bitcoind.rpcpolling',
+				'--bitcoind.blockpollinginterval=250ms',
+				'--noseedbackup',
+				'--nobootstrap',
+				'--listen=' + host + ':' + peer,
+				'--restlisten=' + host + ':' + rest,
+				'--rpclisten=' + host + ':' + grpc
+			]);
+		let receiverProcess = startLnd();
+		const connectLnd = (): Promise<LndRestClient> =>
+			waitFor('LND sync', async () => {
+				try {
+					const token = readFileSync(
+						join(receiver, 'data/chain/bitcoin/regtest/readonly.macaroon')
+					);
+					const client = new LndRestClient(host, rest, token.toString('hex'));
+					if ((await client.getInfo()).synced_to_chain) return client;
+				} catch {
+					/* LND is still creating its wallet or starting REST. */
+				}
+				return undefined;
+			});
+		let lnd = await connectLnd();
 		const recipient = (await lnd.getInfo()).identity_pubkey;
+		if (options.recoverOffline) {
+			// Only the test setup advances indices. A reviewer must find each
+			// key independently without changing the receiving wallet.
+			const admin = new LndRestClient(
+				host,
+				rest,
+				readFileSync(
+					join(receiver, 'data/chain/bitcoin/regtest/admin.macaroon')
+				).toString('hex')
+			);
+			for (const family of [0, 3, 3]) await admin.advanceKeyFamily(family);
+		}
 		// The link can become active before LND has processed the last
 		// block in a batch. Wait for chain sync independently of readiness.
 		const waitForTip = async (): Promise<void> => {
@@ -224,6 +359,7 @@ export async function runExternalFundingRegtest(
 		).p2wshOutput;
 		const tx = new Transaction();
 		tx.version = 2;
+		let payerPoint = '';
 		for (const wallet of ['payer', 'provider']) {
 			const coins = await rpc<
 				Array<{ txid: string; vout: number; amount: number }>
@@ -233,6 +369,7 @@ export async function runExternalFundingRegtest(
 				Math.round(coins[0].amount * 1e8),
 				wallet === 'payer' ? balance + fee : capacity - balance
 			);
+			if (wallet === 'payer') payerPoint = coins[0].txid + ':' + coins[0].vout;
 			tx.addInput(Buffer.from(coins[0].txid, 'hex').reverse(), coins[0].vout);
 		}
 		tx.addOutput(script, capacity);
@@ -268,31 +405,28 @@ export async function runExternalFundingRegtest(
 		const commitment = buildLocalCommitment(state, first, 0n);
 		const sig = channel.getFullState().remoteCommitmentSignature;
 		assert(sig);
-		const inspect = async (phase: 'pending' | 'active'): Promise<void> => {
-			if (!observe) return;
-			await observe({
-				phase,
-				recipient,
-				provider: provider.getNodeId(),
-				point,
-				lnd: {
-					host,
-					port: rest,
-					ca: readFileSync(join(receiver, 'tls.cert')),
-					macaroonHex: readFileSync(
-						join(receiver, 'data/chain/bitcoin/regtest/readonly.macaroon')
-					).toString('hex')
-				},
-				evidence: {
-					fundingHex: tx.toHex(),
-					providerFundingKey:
-						state.localBasepoints.fundingPubkey.toString('hex'),
-					commitmentHex: commitment.result.tx.toHex(),
-					fundingSignedHex: sig.toString('hex')
-				}
-			});
-		};
-		await inspect('pending');
+		const providerId = provider.getNodeId();
+		const opening = (phase: 'pending' | 'active'): IOpening => ({
+			phase,
+			recipient,
+			provider: providerId,
+			point,
+			lnd: {
+				host,
+				port: rest,
+				ca: readFileSync(join(receiver, 'tls.cert')),
+				macaroonHex: readFileSync(
+					join(receiver, 'data/chain/bitcoin/regtest/readonly.macaroon')
+				).toString('hex')
+			},
+			evidence: {
+				fundingHex: tx.toHex(),
+				providerFundingKey: state.localBasepoints.fundingPubkey.toString('hex'),
+				commitmentHex: commitment.result.tx.toHex(),
+				fundingSignedHex: sig.toString('hex')
+			}
+		});
+		await observe?.(opening('pending'));
 
 		// Both wallets sign only after the peer commitments are in place.
 		const sign = (
@@ -310,10 +444,43 @@ export async function runExternalFundingRegtest(
 		assert.equal(providerTx.getId(), tx.getId());
 		assert.equal(providerTx.ins[0].witness.length, 0);
 		assert(providerTx.ins[1].witness.length > 0);
-		const signed = await sign('payer', partial.hex);
-		assert(signed.complete);
-		assert.equal(Transaction.fromHex(signed.hex).getId(), tx.getId());
-		assert.equal(await rpc('sendrawtransaction', signed.hex), tx.getId());
+		if (options.recoverOffline) {
+			provider.destroy();
+			providerStopped = true;
+			await stop(receiverProcess);
+			receiverProcess = startLnd();
+			lnd = await connectLnd();
+			await waitForTip();
+			assert.equal((await lnd.getInfo()).identity_pubkey, recipient);
+			assert.equal((await lnd.listPeers()).peers.length, 0);
+			const rows = (await lnd.pendingChannels()).pending_open_channels;
+			assert.equal(rows.length, 1);
+			assert.equal(rows[0].channel.channel_point, point);
+			assert.equal(rows[0].channel.local_balance, String(balance));
+		}
+		if (options.selfFund) {
+			const published = await options.selfFund({
+				...opening('pending'),
+				payerPoint,
+				providerSignedHex: partial.hex,
+				core: {
+					rpc: <T>(method: string, params: unknown[] = []): Promise<T> =>
+						rpc<T>(
+							'-rpcwallet=payer',
+							method,
+							...params.map((p) =>
+								typeof p === 'string' ? p : JSON.stringify(p)
+							)
+						)
+				}
+			});
+			assert.equal(published, tx.getId());
+		} else {
+			const signed = await sign('payer', partial.hex);
+			assert(signed.complete);
+			assert.equal(Transaction.fromHex(signed.hex).getId(), tx.getId());
+			assert.equal(await rpc('sendrawtransaction', signed.hex), tx.getId());
+		}
 		assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
 		await mine(6);
 		const output = await rpc<{
@@ -322,17 +489,6 @@ export async function runExternalFundingRegtest(
 		}>('gettxout', tx.getId(), '0');
 		assert.equal(output.confirmations, 6);
 		assert.equal(output.scriptPubKey.hex, script.toString('hex'));
-		provider.handleFundingConfirmed(channelId);
-		const active = await waitFor('active channel', async () =>
-			(await lnd.listChannels()).channels.find(
-				(row) => row.active && row.channel_point === point
-			)
-		);
-		assert.equal(active.remote_pubkey, provider.getNodeId());
-		assert.equal(active.capacity, String(capacity));
-		assert.equal(active.local_balance, String(balance));
-		await waitForTip();
-		await inspect('active');
 		const lncli = async (...args: string[]): Promise<string> => {
 			const { stdout } = await execute(
 				'lncli',
@@ -349,6 +505,30 @@ export async function runExternalFundingRegtest(
 			);
 			return stdout;
 		};
+
+		if (options.recoverOffline) {
+			await assertOfflineRecovery({
+				lnd,
+				point,
+				txid,
+				rpc,
+				lncli,
+				mine,
+				waitForTip
+			});
+			return;
+		}
+		provider.handleFundingConfirmed(channelId);
+		const active = await waitFor('active channel', async () =>
+			(await lnd.listChannels()).channels.find(
+				(row) => row.active && row.channel_point === point
+			)
+		);
+		assert.equal(active.remote_pubkey, provider.getNodeId());
+		assert.equal(active.capacity, String(capacity));
+		assert.equal(active.local_balance, String(balance));
+		await waitForTip();
+		await observe?.(opening('active'));
 		// LND can expose an active link before its router has installed the
 		// channel. Only retry the read. Submit the invoice exactly once.
 		await waitFor('a direct route back to the provider', async () => {
@@ -407,7 +587,7 @@ export async function runExternalFundingRegtest(
 	} finally {
 		process.off('SIGTERM', interrupt);
 		process.off('SIGINT', interrupt);
-		provider.destroy();
+		if (!providerStopped) provider.destroy();
 		for (const child of children.reverse()) await stop(child);
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -418,7 +598,9 @@ if (require.main === module) {
 		process.argv.includes('--run'),
 		'Pass --run to start disposable regtest nodes'
 	);
-	runExternalFundingRegtest().catch((error) => {
+	runExternalFundingRegtest(undefined, {
+		recoverOffline: process.argv.includes('--recover-offline')
+	}).catch((error) => {
 		console.error(error);
 		process.exitCode = 1;
 	});
