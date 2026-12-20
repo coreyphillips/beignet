@@ -15,6 +15,7 @@ export interface ILndInfo {
 	num_active_channels: number;
 	num_peers: number;
 	block_height: number;
+	block_hash: string;
 	synced_to_chain: boolean;
 	version: string;
 }

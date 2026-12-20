@@ -52,6 +52,27 @@ Both cases stop the provider before the payer signs. The disposable Core miner u
 
 Never publish an opening commitment for a channel that could have updated. The state may be [revoked](https://github.com/lightning/bolts/blob/master/03-transactions.md#to_local-output). Neither a missing open channel nor a late confirmation proves the opening commitment is safe.
 
+## Replace blocks and exercise competing inputs
+
+Use the same disposable setup. None of these commands connects to a live wallet. Each launches a fresh Core miner and LND. The provider disconnects before the payer signs the funding transaction.
+
+```sh
+npx ts-node scripts/regtest-live/external-funding-lnd.ts --run --reorg-cancellation
+npx ts-node scripts/regtest-live/external-funding-lnd.ts --run --conflict-payer
+npx ts-node scripts/regtest-live/external-funding-lnd.ts --run --conflict-provider
+```
+
+**Cancellation reorg.** The miner waits for the full timeout, restarts LND and confirms the original transaction six times. Core then disconnects the cancellation block and its six descendants with `invalidateblock`. The original transaction returns to the mempool. A new empty block replaces the cancellation block. The same funding transaction appears at the same height as before and reaches seven confirmations on the longer branch. The harness checks that both block hashes changed and waits for LND to report Core's exact tip. It skips the recovery transaction callback. The paired Roux test reloads the old checkpoint and requires the test signer to reject it before either signature.
+
+**Competing inputs.** The harness prepares a second transaction from the selected fixture wallet back to itself before submitting funding. It lets the isolated miner select the competing spend directly in a block. This tests chain history independently of relay policy. Each run checks four observations.
+
+1. The competing spend confirms. The funding output is absent and the other contributor's coin remains unspent.
+2. The miner disconnects that block and creates two empty blocks. Core returns the competing transaction to its mempool.
+3. The miner includes the original signed funding bytes and adds five blocks. The opening has six confirmations. No second payer signature or SDK submission is needed for that opening.
+4. The miner replaces those six blocks with seven empty blocks. The funding transaction is back in the mempool.
+
+The [Roux tests](https://github.com/coreyphillips/roux/pull/10) also verify the conflicting transaction ID, which input it spends and whether it is confirmed. They reload the prior observation after each fork and reject another attempt to pay with the reserved coin. Neither a conflict nor a lost confirmation makes a retry safe.
+
 ## What an independent payer can learn
 
 The [BOLT 3 funding output](https://github.com/lightning/bolts/blob/master/03-transactions.md#funding-transaction-output) commits to two keys. Holding both keys and the capacity fixed, changing the push changes the commitment transactions while leaving the funding output identical. A provider can show a payer a valid-looking output without establishing who controls either key or what the recipient gets. An LND pending channel lists an outpoint and balance. The [BOLT 2 funding_created message](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md#the-funding_created-message) gives LND that outpoint before LND sees the Bitcoin transaction. The pending row alone cannot establish that its script matches.
@@ -67,4 +88,4 @@ A helper on the receiving device can check more without changing LND. The option
 
 A payer who controls the receiving node can obtain those facts locally. A third party needs an independently authenticated binding to the recipient. For example, a local helper could attest to a fresh request only after the checks above, binding both identities, network, nonce, expiry, terms and exact transaction. A generic node message signature alone only authenticates a statement. A passive recipient's URI gives the payer no such binding. This experiment provides no general proof for that case.
 
-The test controls both wallets and both nodes. It uses fresh test keys, two confirmed inputs, one output, a fixed fee and no change. The provider must participate through commitment exchange and its input signature. The restarts are orderly and keep LND's database intact. The harness does not simulate data loss, chain reorganization, competing spends or missed cancellation observations. Do not use this harness to authorize real spends. A standard v2 open omits the push. If dual funding was negotiated, reject this mode.
+The test controls both wallets and both nodes. It uses fresh test keys, two confirmed inputs, one output, a fixed fee and no change. The provider must participate through commitment exchange and its input signature. The restarts are orderly and keep LND's database intact. The forks use a single isolated miner. The harness does not exercise public relay policies, competing miners, data loss, crashes or a previously active channel with updated commitments. Do not use this harness to authorize real spends. A standard v2 open omits the push. If dual funding was negotiated, reject this mode.

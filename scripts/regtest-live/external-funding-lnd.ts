@@ -25,6 +25,12 @@ import {
 	signRemoteCommitment
 } from '../../src/lightning/channel/commitment-builder';
 import { createFundingScript } from '../../src/lightning/script/funding';
+import {
+	replaceCancellation,
+	exerciseConflict,
+	walletFixture,
+	IConflictOptions
+} from './lnd-funding-chain';
 import { LndRestClient } from '../../tests/lightning/interop/lnd-client';
 import {
 	createInteropNode,
@@ -93,10 +99,14 @@ interface IOpening {
 type OpeningObserver = (event: IOpening) => Promise<void>;
 
 /** Local test hooks. Keep the wallet RPC and LND credentials on the payer's side. */
-interface IRegtestOptions {
+interface IRegtestOptions extends IConflictOptions {
 	recoverOffline?: boolean;
+	onFundingSpent?: (closeId: string) => Promise<void>;
 	delay?: 'before-expiry' | 'after-expiry';
-	onDelay?: (stage: 'warning' | 'canceled' | 'confirmed') => Promise<void>;
+	reorgCancellation?: boolean;
+	onDelay?: (
+		stage: 'warning' | 'canceled' | 'confirmed' | 'reorged'
+	) => Promise<void>;
 	/** Runs only after confirmed late funding and a local cancellation record. */
 	recoverCanceled?: (wallet: {
 		destination: string;
@@ -140,7 +150,8 @@ async function assertOfflineRecovery({
 	rpc,
 	lncli,
 	mine,
-	waitForTip
+	waitForTip,
+	onFundingSpent
 }: {
 	lnd: LndRestClient;
 	point: string;
@@ -149,6 +160,7 @@ async function assertOfflineRecovery({
 	lncli: (...args: string[]) => Promise<string>;
 	mine: (count: number) => Promise<unknown>;
 	waitForTip: () => Promise<void>;
+	onFundingSpent?: IRegtestOptions['onFundingSpent'];
 }): Promise<void> {
 	await waitForTip();
 	await waitFor('confirmed channel without the opener', async () =>
@@ -179,6 +191,7 @@ async function assertOfflineRecovery({
 		6
 	);
 	await waitForTip();
+	await onFundingSpent?.(closeId);
 	const maturity = await waitFor('delayed output maturity height', async () => {
 		const { pending_force_closing_channels: rows } = JSON.parse(
 			await lncli('pendingchannels')
@@ -229,7 +242,10 @@ export async function runExternalFundingRegtest(
 	observe?: OpeningObserver,
 	options: IRegtestOptions = {}
 ): Promise<void> {
-	const offline = options.recoverOffline || options.delay !== undefined;
+	assert(!(options.conflict && options.delay), 'Select one chain scenario');
+	assert(!options.reorgCancellation || options.delay === 'after-expiry');
+	const offline =
+		options.recoverOffline || !!options.delay || !!options.conflict;
 	const root = mkdtempSync(join(tmpdir(), 'beignet-lnd-open-'));
 	const chain = join(root, 'core');
 	const receiver = join(root, 'receiver');
@@ -271,6 +287,8 @@ export async function runExternalFundingRegtest(
 				timeout: 30_000
 			});
 			const raw = stdout.trim();
+			// bitcoin-cli prints nothing for a JSON null (e.g. a spent output).
+			if (!raw) return null as T;
 			try {
 				return JSON.parse(raw);
 			} catch {
@@ -358,10 +376,10 @@ export async function runExternalFundingRegtest(
 		// The link can become active before LND has processed the last
 		// block in a batch. Wait for chain sync independently of readiness.
 		const waitForTip = async (): Promise<void> => {
-			const height = await rpc<number>('getblockcount');
+			const tip = await rpc<string>('getbestblockhash');
 			await waitFor('LND at the Bitcoin Core tip', async () => {
 				const current = await lnd.getInfo();
-				return current.synced_to_chain && current.block_height === height
+				return current.synced_to_chain && current.block_hash === tip
 					? current
 					: undefined;
 			});
@@ -472,6 +490,9 @@ export async function runExternalFundingRegtest(
 				'signrawtransactionwithwallet',
 				hex
 			);
+		const alternate = options.conflict
+			? await walletFixture(rpc, tx, options.conflict)
+			: undefined;
 		const partial = await sign('provider', tx.toHex());
 		assert.equal(partial.complete, false);
 		const providerTx = Transaction.fromHex(partial.hex);
@@ -529,6 +550,14 @@ export async function runExternalFundingRegtest(
 			return stdout;
 		};
 		assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
+		if (alternate) {
+			await exerciseConflict(
+				{ rpc, waitForTip, funding: tx },
+				alternate,
+				options
+			);
+			return;
+		}
 		if (options.delay) {
 			const pendingWindow = async (): Promise<number> => {
 				const rows = (await lnd.pendingChannels()).pending_open_channels;
@@ -619,6 +648,12 @@ export async function runExternalFundingRegtest(
 				nativeClose: 'channel not found'
 			});
 			await options.onDelay?.('confirmed');
+			if (options.reorgCancellation) {
+				const height = (await rpc<number>('getblockcount')) - 6;
+				await replaceCancellation({ rpc, waitForTip, funding: tx }, height);
+				await options.onDelay?.('reorged');
+				return;
+			}
 			if (!options.recoverCanceled) return;
 
 			// The signing callback belongs to the owner. The provider has been
@@ -682,7 +717,8 @@ export async function runExternalFundingRegtest(
 				rpc,
 				lncli,
 				mine,
-				waitForTip
+				waitForTip,
+				onFundingSpent: options.onFundingSpent
 			});
 			return;
 		}
@@ -766,13 +802,32 @@ if (require.main === module) {
 		process.argv.includes('--run'),
 		'Pass --run to start disposable regtest nodes'
 	);
+	const scenarios = [
+		'--after-expiry',
+		'--before-expiry',
+		'--reorg-cancellation',
+		'--conflict-payer',
+		'--conflict-provider'
+	];
+	assert(
+		scenarios.filter((flag) => process.argv.includes(flag)).length <= 1,
+		'Select one chain scenario'
+	);
 	runExternalFundingRegtest(undefined, {
 		recoverOffline: process.argv.includes('--recover-offline'),
-		delay: process.argv.includes('--after-expiry')
-			? 'after-expiry'
-			: process.argv.includes('--before-expiry')
-			? 'before-expiry'
-			: undefined
+		conflict: process.argv.includes('--conflict-payer')
+			? 'payer'
+			: process.argv.includes('--conflict-provider')
+			? 'provider'
+			: undefined,
+		reorgCancellation: process.argv.includes('--reorg-cancellation'),
+		delay:
+			process.argv.includes('--after-expiry') ||
+			process.argv.includes('--reorg-cancellation')
+				? 'after-expiry'
+				: process.argv.includes('--before-expiry')
+				? 'before-expiry'
+				: undefined
 	}).catch((error) => {
 		console.error(error);
 		process.exitCode = 1;
