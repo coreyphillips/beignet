@@ -9,7 +9,14 @@ import assert from 'node:assert/strict';
 import { ChildProcess, execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+	openSync,
+	closeSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync
+} from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -123,8 +130,18 @@ interface IProposal {
 type OpeningObserver = (event: IOpening) => Promise<void>;
 
 /** Local test hooks. Keep the wallet RPC and LND credentials on the payer's side. */
+type RecoverOpening = (wallet: {
+	destination: string;
+	signPsbt: (psbt: string) => Promise<string>;
+}) => Promise<{
+	closeHex: string;
+	sweepHex: string;
+	delay: number;
+} | null>;
+
 interface IRegtestOptions extends IConflictOptions, IDeadlineOptions {
 	recoverOffline?: boolean;
+	requireSix?: boolean;
 	providerCrash?: {
 		stop: ProviderStop;
 		inspected: (result: ICrashResult) => void;
@@ -142,15 +159,10 @@ interface IRegtestOptions extends IConflictOptions, IDeadlineOptions {
 	onDelay?: (
 		stage: 'warning' | 'canceled' | 'confirmed' | 'reorged'
 	) => Promise<void>;
-	/** Runs only after confirmed late funding and a local cancellation record. */
-	recoverCanceled?: (wallet: {
-		destination: string;
-		signPsbt: (psbt: string) => Promise<string>;
-	}) => Promise<{
-		closeHex: string;
-		sweepHex: string;
-		delay: number;
-	}>;
+	recoverCanceled?: RecoverOpening;
+	/** Only a disposable, stopped receiver. A trusted local reader must
+	 * finish synchronously before the descriptor is closed and LND restarts. */
+	inspectHistory?: (fd: number) => RecoverOpening | undefined;
 	/** Negotiate two pending channels spending the same payer coin. */
 	competingOpening?: boolean;
 	selfFund?: (
@@ -296,7 +308,12 @@ export async function runExternalFundingRegtest(
 	if (options.competingOpening)
 		assert(options.expectUnpublished && options.recoverOffline);
 	assert(!(options.conflict && options.delay), 'Select one chain scenario');
-	assert(!options.reorgCancellation || options.delay === 'after-expiry');
+	if (options.inspectHistory) assert(options.deadline && options.selfFund);
+	assert(
+		!options.reorgCancellation ||
+			options.delay === 'after-expiry' ||
+			(options.deadline === 'after' && options.inspectHistory)
+	);
 	if (options.expectUnpublished) {
 		assert(options.selfFund && !options.delay && !options.conflict);
 	}
@@ -305,6 +322,7 @@ export async function runExternalFundingRegtest(
 		!!options.delay ||
 		!!options.conflict ||
 		!!options.deadline;
+	if (options.requireSix) assert(!offline);
 	const root = mkdtempSync(join(tmpdir(), 'beignet-lnd-open-'));
 	const chain = join(root, 'core');
 	const receiver = join(root, 'receiver');
@@ -411,7 +429,7 @@ export async function runExternalFundingRegtest(
 			start('lnd', [
 				'--lnddir=' + receiver,
 				'--bitcoin.regtest',
-				...(requiredDepth(options.deadline) === 6
+				...(options.requireSix || requiredDepth(options.deadline) === 6
 					? ['--bitcoin.defaultchanconfs=6']
 					: []),
 				'--bitcoin.node=bitcoind',
@@ -713,6 +731,69 @@ export async function runExternalFundingRegtest(
 					row.channel_point === point && row.close_type === 'FUNDING_CANCELED'
 			);
 		};
+		const runExit = async (recover: RecoverOpening): Promise<void> => {
+			// The signing callback belongs to the owner. The provider has been
+			// offline since before publication. No live node is ever used here.
+			const wallet = testWallet();
+			const destination = (await wallet.newAddress()).address;
+			const tip = await rpc<string>('getbestblockhash');
+			const recovery = await recover({
+				destination,
+				signPsbt: (packet) => wallet.signPsbt(packet)
+			});
+			if (options.reorgCancellation) {
+				assert.equal(recovery, null);
+				return;
+			}
+			assert(recovery);
+			const close = Transaction.fromHex(recovery.closeHex);
+			const sweep = Transaction.fromHex(recovery.sweepHex);
+			assert.equal(close.ins.length, 1);
+			assert(close.ins[0].hash.equals(txid));
+			assert.equal(close.ins[0].index, 0);
+			assert.equal(sweep.ins.length, 1);
+			assert(sweep.ins[0].hash.equals(close.getHash()));
+			assert.equal(close.outs[sweep.ins[0].index].value, balance);
+			assert.equal(sweep.ins[0].sequence, recovery.delay);
+			assert.equal(recovery.delay, 144);
+			assert.equal(sweep.outs.length, 1);
+			assert(
+				sweep.outs[0].script.equals(
+					bitcoinAddress.toOutputScript(destination, networks.regtest)
+				)
+			);
+			assert.equal(sweep.outs[0].value, balance - 500);
+			assert.equal(await rpc('getbestblockhash'), tip);
+			assert(await rpc('gettxout', tx.getId(), '0'));
+			assert(await canceled());
+			assert.equal((await lnd.listPeers()).peers.length, 0);
+			assert.equal(
+				await rpc('sendrawtransaction', recovery.closeHex),
+				close.getId()
+			);
+			await mine(1);
+			await waitForTip();
+			const [premature] = await rpc<
+				Array<{ allowed: boolean; 'reject-reason': string }>
+			>('testmempoolaccept', JSON.stringify([recovery.sweepHex]));
+			assert.equal(premature.allowed, false);
+			assert.match(premature['reject-reason'], /non-BIP68-final/i);
+			await mine(recovery.delay);
+			await waitForTip();
+			assert.equal(
+				await rpc('sendrawtransaction', recovery.sweepHex),
+				sweep.getId()
+			);
+			await mine(1);
+			await waitForTip();
+			await assertWalletCoin(lncli, sweep);
+			assert.equal((await lnd.listPeers()).peers.length, 0);
+			console.log({
+				closeId: close.getId(),
+				delay: recovery.delay,
+				recoveredSat: sweep.outs[0].value
+			});
+		};
 		if (options.deadline) {
 			assert(signedHex);
 			const result = await exerciseDeadline({
@@ -729,6 +810,22 @@ export async function runExternalFundingRegtest(
 				waitForTip,
 				observe: options.onDeadline
 			});
+			let recover: RecoverOpening | undefined;
+			if (options.inspectHistory) {
+				await stop(receiverProcess);
+				assert.equal(receiverProcess.exitCode, 0, 'Unclean receiver shutdown');
+				const fd = openSync(
+					join(receiver, 'data/graph/regtest/channel.db'),
+					'r'
+				);
+				try {
+					recover = options.inspectHistory(fd);
+				} finally {
+					closeSync(fd);
+				}
+				await restartReceiver();
+				assert.equal(!!recover, result === 'canceled');
+			}
 			if (result === 'canceled') {
 				await assert.rejects(
 					lncli('closechannel', '--force', '--chan_point=' + point),
@@ -736,6 +833,11 @@ export async function runExternalFundingRegtest(
 				);
 				assert.deepEqual(await rpc('getrawmempool'), []);
 				console.log({ point, nativeClose: 'channel not found' });
+				if (options.reorgCancellation) {
+					const height = (await rpc<number>('getblockcount')) - 6;
+					await replaceCancellation({ rpc, waitForTip, funding: tx }, height);
+				}
+				if (recover) await runExit(recover);
 			} else {
 				await assertOfflineRecovery({
 					lnd,
@@ -847,12 +949,36 @@ export async function runExternalFundingRegtest(
 			}
 			await prioritize(100000);
 		}
-		await mine(6);
+		// For a live payment, mine exactly the depth requested by the receiver.
+		// The separate offline recovery scenarios still wait for six blocks.
+		let depth = 6;
+		if (!offline) {
+			const { pending_open_channels: pending } = await lnd.pendingChannels();
+			const row = pending.find((item) => item.channel.channel_point === point);
+			assert(row);
+			const required = row.confirmations_until_active;
+			assert(required === 1 || required === 6);
+			assert.equal(required, options.requireSix ? 6 : 1);
+			depth = required;
+		}
+		if (options.requireSix) {
+			await mine(1);
+			await waitForTip();
+			await waitFor('five confirmations still needed', async () =>
+				(await lnd.pendingChannels()).pending_open_channels.find(
+					(row) =>
+						row.channel.channel_point === point &&
+						row.confirmations_until_active === 5
+				)
+			);
+			assert.equal((await lnd.listChannels()).channels.length, 0);
+			await mine(depth - 1);
+		} else await mine(depth);
 		const output = await rpc<{
 			confirmations: number;
 			scriptPubKey: { hex: string };
 		}>('gettxout', tx.getId(), '0');
-		assert.equal(output.confirmations, 6);
+		assert.equal(output.confirmations, depth);
 		assert.equal(output.scriptPubKey.hex, tx.outs[0].script.toString('hex'));
 
 		if (options.delay === 'after-expiry') {
@@ -880,57 +1006,7 @@ export async function runExternalFundingRegtest(
 			}
 			if (!options.recoverCanceled) return;
 
-			// The signing callback belongs to the owner. The provider has been
-			// offline since before publication. No live node is ever used here.
-			const wallet = testWallet();
-			const destination = (await wallet.newAddress()).address;
-			const recovery = await options.recoverCanceled({
-				destination,
-				signPsbt: (packet) => wallet.signPsbt(packet)
-			});
-			const close = Transaction.fromHex(recovery.closeHex);
-			const sweep = Transaction.fromHex(recovery.sweepHex);
-			assert.equal(close.ins.length, 1);
-			assert(close.ins[0].hash.equals(txid));
-			assert.equal(close.ins[0].index, 0);
-			assert.equal(sweep.ins.length, 1);
-			assert(sweep.ins[0].hash.equals(close.getHash()));
-			assert.equal(close.outs[sweep.ins[0].index].value, balance);
-			assert.equal(sweep.ins[0].sequence, recovery.delay);
-			assert.equal(recovery.delay, 144);
-			assert.equal(sweep.outs.length, 1);
-			assert(
-				sweep.outs[0].script.equals(
-					bitcoinAddress.toOutputScript(destination, networks.regtest)
-				)
-			);
-			assert.equal(sweep.outs[0].value, balance - 500);
-			assert.equal(
-				await rpc('sendrawtransaction', recovery.closeHex),
-				close.getId()
-			);
-			await mine(1);
-			await waitForTip();
-			const [premature] = await rpc<
-				Array<{ allowed: boolean; 'reject-reason': string }>
-			>('testmempoolaccept', JSON.stringify([recovery.sweepHex]));
-			assert.equal(premature.allowed, false);
-			assert.match(premature['reject-reason'], /non-BIP68-final/i);
-			await mine(recovery.delay);
-			await waitForTip();
-			assert.equal(
-				await rpc('sendrawtransaction', recovery.sweepHex),
-				sweep.getId()
-			);
-			await mine(1);
-			await waitForTip();
-			await assertWalletCoin(lncli, sweep);
-			assert.equal((await lnd.listPeers()).peers.length, 0);
-			console.log({
-				closeId: close.getId(),
-				delay: recovery.delay,
-				recoveredSat: sweep.outs[0].value
-			});
+			await runExit(options.recoverCanceled);
 			return;
 		}
 		if (offline) {
@@ -1005,6 +1081,12 @@ export async function runExternalFundingRegtest(
 		});
 		const payment = JSON.parse(stdout);
 		assert.equal(payment.status, 'SUCCEEDED');
+		const paid = await rpc<{ confirmations: number }>(
+			'gettxout',
+			tx.getId(),
+			'0'
+		);
+		assert.equal(paid.confirmations, depth);
 		assert.equal(payment.value_sat, '1000');
 		assert.equal(payment.payment_hash, invoice.paymentHash.toString('hex'));
 		assert.equal(

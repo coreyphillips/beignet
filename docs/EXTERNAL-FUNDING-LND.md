@@ -20,7 +20,13 @@ The script starts fresh regtest processes on loopback and removes their temporar
 | Channel output | 150,000 |
 | Miner fee | 1,000 |
 
-The opener offers a 100,000 sat push. The script constructs the unsigned transaction and uses its stable SegWit outpoint in the commitment exchange. It waits for Beignet's `funding:authorized` event and LND's matching pending channel before asking either wallet to sign. Core signs each input with its own wallet. The script checks that the txid stays fixed, that the mempool contains exactly that transaction, and that the funding output confirms at the negotiated script. In the online case LND reports 100,000 sats locally after six blocks and pays a 1,000 sat invoice over the new channel.
+The opener offers a 100,000 sat push. The script constructs the unsigned transaction and uses its stable SegWit outpoint in the commitment exchange. It waits for Beignet's `funding:authorized` event and LND's matching pending channel before asking either wallet to sign. Core signs each input with its own wallet. The script checks that the txid stays fixed, that the mempool contains exactly that transaction, and that the funding output confirms at the negotiated script. In the online case LND reports 100,000 sats locally and pays a 1,000 sat invoice. Core still reports **one confirmation** after payment.
+
+### When can the owner pay?
+
+The receiving node [chooses the depth](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/server.go#L1602-L1622). Without an override, this version of LND [scales from one to six](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/lnwallet/confscale.go#L21-L58) based on capacity and the push. For the example above it requested one. The paired test also runs with `--bitcoin.defaultchanconfs=6`. At one confirmation the channel is still pending and LND reports five more required. After the sixth, the same payment succeeds. In both cases the test waits for an active link and a route before submitting the invoice once.
+
+The offline recovery tests retain six confirmations for review. The 144-block wait for the delayed output starts from the close and is separate from opening depth.
 
 The provider's 50,000 sat contribution also covers the commitment fee and anchors. Reserves constrain spending. Report capacity, initial balance and usable liquidity separately.
 
@@ -81,11 +87,19 @@ Run one option at a time with `npx ts-node scripts/regtest-live/external-funding
 | `--first-of-six-at-deadline` | 2,123 | 6 | First inclusion cannot satisfy the negotiated depth at expiry. |
 | `--sixth-at-deadline` | 2,118 | 6 | Check five confirmations with one block left, then mine the sixth separately. |
 
-The last two cases use the stock `--bitcoin.defaultchanconfs=6` setting. The timeout stays unchanged. At the decision block the test checks the channel point against the pending, open and canceled lists. It restarts LND at that same tip and checks again at six confirmations. An open channel must support a native close and sweep. For a canceled opening native force-close must report `channel not found`. The test never signs a historical commitment.
+The last two cases use the stock `--bitcoin.defaultchanconfs=6` setting. The timeout stays unchanged. At the decision block the test checks the channel point against the pending, open and canceled lists. It restarts LND at that same tip and checks again at six confirmations. An open channel must support a native close and sweep. For a canceled opening native force-close must report `channel not found`. These standalone scenarios never sign a historical commitment.
 
 In a paired run with one confirmation required, inclusion one block early returned 99,816 sats through the native sweep. At the deadline, the funding output confirmed but LND canceled the opening. We also observed cancellation when LND was offline across the deadline block. With six confirmations required, first inclusion at 2,123 left the opening canceled. When inclusion was at 2,118 and the sixth confirmation arrived at 2,123, LND kept the channel and swept 99,816 sats. These are observations on one miner and LND build. They do not establish a reliable last block for publication.
 
 The paired [Roux tests](https://github.com/coreyphillips/roux/pull/10) kill the owner at a saved signing step. Only the disposable harness can release the held copy. A fresh owner reads the original journal without submitting anything. A real wallet should never use these test options to publish a saved transaction.
+
+## Recover when the owner missed cancellation
+
+The separate [Roux history tests](https://github.com/coreyphillips/roux/pull/10) kill the signing process before publication. The provider is already offline. The owner is absent through the deadline and six confirmations. The fixture stops the original receiver cleanly and gives its trusted local reader a read-only descriptor for this disposable node's channel database. The reader inspects a private copy using the same LND version. It cannot sign. The fixture closes the descriptor and restarts the same receiver before any recovery signature.
+
+For the exact outpoint, LND must have archived both initial commitments while still pending. The local commitment, peer signature, payout and opening keys must agree with the verified backup. The owner checks for earlier inclusion, competing tips, changed ledger data and a spent output. If the channel opened, use LND's native close. If the test miner replaces the cancellation block, the owner refuses both signatures even when the original funding transaction has seven confirmations.
+
+For a verified unused opening, the test traces the close and the 144-block delayed sweep into the original wallet. The 100,000 sat output pays 99,500 sats after a 500 sat test fee. These transactions are additional to the single funding transaction. The experiment assumes uninterrupted database history, a trusted miner and no other copies of the node. Never use this harness on a real wallet or restored database.
 
 ## Delay confirmation until LND is about to cancel or has canceled
 
