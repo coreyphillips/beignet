@@ -74,17 +74,28 @@ export async function walletFixture(
 	const index = wallet === 'payer' ? 0 : 1;
 	const input = funding.ins[index];
 	const walletArg = '-rpcwallet=' + wallet;
-	const [coin] = await rpc<{ txid: string; vout: number; amount: number }[]>(
+	// The provider now holds a persistent lock, so listunspent can omit
+	// its input. Only this isolated conflict fixture explicitly spends it.
+	const coin = {
+		txid: Buffer.from(input.hash).reverse().toString('hex'),
+		vout: input.index
+	};
+	const output = await rpc<{
+		value: number;
+		scriptPubKey: { address: string };
+	}>('gettxout', coin.txid, String(coin.vout));
+	assert(output);
+	const owner = await rpc<{ ismine: boolean }>(
 		walletArg,
-		'listunspent'
+		'getaddressinfo',
+		output.scriptPubKey.address
 	);
-	assert.equal(coin.txid, Buffer.from(input.hash).reverse().toString('hex'));
-	assert.equal(coin.vout, input.index);
+	assert(owner.ismine);
 	const destination = await rpc<string>(walletArg, 'getnewaddress');
 	const raw = await rpc<string>(
 		'createrawtransaction',
 		JSON.stringify([{ txid: coin.txid, vout: coin.vout }]),
-		JSON.stringify({ [destination]: (coin.amount - 0.00001).toFixed(8) })
+		JSON.stringify({ [destination]: (output.value - 0.00001).toFixed(8) })
 	);
 	const signed = await rpc<{ complete: boolean; hex: string }>(
 		walletArg,

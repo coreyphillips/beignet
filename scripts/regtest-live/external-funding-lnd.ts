@@ -7,6 +7,7 @@
  */
 import assert from 'node:assert/strict';
 import { ChildProcess, execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -19,12 +20,22 @@ import {
 	networks,
 	Transaction
 } from 'bitcoinjs-lib';
-import { getPerCommitmentPoint } from '../../src/lightning/channel/channel-helpers';
 import {
-	buildLocalCommitment,
-	signRemoteCommitment
-} from '../../src/lightning/channel/commitment-builder';
-import { createFundingScript } from '../../src/lightning/script/funding';
+	balance,
+	capacity,
+	fee,
+	IAgreement,
+	ICoin,
+	IProviderOpening,
+	proposeOpening,
+	providerAgreements,
+	providerStore,
+	reviewProvider,
+	providerTerms,
+	ProviderStop,
+	ProviderRpc
+} from './lnd-provider';
+import { interruptProvider, ICrashResult } from './lnd-provider-process';
 import {
 	replaceCancellation,
 	exerciseConflict,
@@ -32,16 +43,10 @@ import {
 	IConflictOptions
 } from './lnd-funding-chain';
 import { LndRestClient } from '../../tests/lightning/interop/lnd-client';
-import {
-	createInteropNode,
-	waitForEvent
-} from '../../tests/lightning/interop/shared-helpers';
+import { createInteropNode } from '../../tests/lightning/interop/shared-helpers';
 
 const host = '127.0.0.1';
 const execute = promisify(execFile);
-const balance = 100_000;
-const capacity = 150_000;
-const fee = 1_000;
 
 async function freePort(): Promise<number> {
 	const server = createServer();
@@ -114,6 +119,10 @@ type OpeningObserver = (event: IOpening) => Promise<void>;
 /** Local test hooks. Keep the wallet RPC and LND credentials on the payer's side. */
 interface IRegtestOptions extends IConflictOptions {
 	recoverOffline?: boolean;
+	providerCrash?: {
+		stop: ProviderStop;
+		inspected: (result: ICrashResult) => void;
+	};
 	/** Require proof that the simulated owner stopped before submitting. */
 	expectUnpublished?: boolean;
 	/** Audit the payer boundary independently of the competing owner processes. */
@@ -260,6 +269,14 @@ export async function runExternalFundingRegtest(
 	observe?: OpeningObserver,
 	options: IRegtestOptions = {}
 ): Promise<void> {
+	if (options.providerCrash)
+		assert(
+			options.recoverOffline &&
+				options.selfFund &&
+				!options.competingOpening &&
+				!options.conflict &&
+				!options.delay
+		);
 	if (options.expectedPayerCalls) assert(options.selfFund);
 	if (options.checkPersistentLock) assert(options.expectUnpublished);
 	if (options.competingOpening)
@@ -280,9 +297,14 @@ export async function runExternalFundingRegtest(
 	};
 	process.once('SIGTERM', interrupt);
 	process.once('SIGINT', interrupt);
-	const provider = createInteropNode();
-	const competitor = options.competingOpening
-		? createInteropNode(43)
+	const file = join(root, 'provider.sqlite');
+	const storage = providerStore(file, true);
+	const provider = createInteropNode(42, storage);
+	const otherStorage = options.competingOpening
+		? providerStore(join(root, 'competitor.sqlite'), true)
+		: undefined;
+	const competitor = otherStorage
+		? createInteropNode(43, otherStorage)
 		: undefined;
 	let providerStopped = false;
 	function start(command: string, args: string[]): ChildProcess {
@@ -434,125 +456,97 @@ export async function runExternalFundingRegtest(
 				'signrawtransactionwithwallet',
 				hex
 			);
-		const prepare = async (
-			opener: ReturnType<typeof createInteropNode>,
-			contribution: string
-		): Promise<IProposal> => {
-			opener.on('node:error', (e) => console.error(e.code, e.message));
-			await opener.connectPeer(recipient, host, peer);
-			const manager = opener.getChannelManager();
-			const accepted = waitForEvent(manager, 'channel:accepted');
-			const channel = opener.openChannel(
-				recipient,
-				BigInt(capacity),
-				BigInt(balance) * 1000n
-			);
-			assert.equal((await accepted)[0], channel);
-			const state = channel.getFullState();
-			assert(state.remoteBasepoints && state.remoteCurrentPerCommitmentPoint);
-			const script = createFundingScript(
-				state.localBasepoints.fundingPubkey,
-				state.remoteBasepoints.fundingPubkey
-			).p2wshOutput;
-			const funding = new Transaction();
-			funding.version = 2;
-			let payerPoint = '';
-			for (const wallet of ['payer', contribution]) {
-				const coins = await rpc<
-					Array<{ txid: string; vout: number; amount: number }>
-				>('-rpcwallet=' + wallet, 'listunspent');
-				assert.equal(coins.length, 1);
-				assert.equal(
-					Math.round(coins[0].amount * 1e8),
-					wallet === 'payer' ? balance + fee : capacity - balance
-				);
-				if (wallet === 'payer')
-					payerPoint = coins[0].txid + ':' + coins[0].vout;
-				funding.addInput(
-					Buffer.from(coins[0].txid, 'hex').reverse(),
-					coins[0].vout
-				);
-			}
-			funding.addOutput(script, capacity);
-			const fundingHash = funding.getHash();
-			const outpoint = funding.getId() + ':0';
-			channel.setFundingOutpoint(fundingHash, 0);
-			const signer = channel.getSigner();
-			assert(signer);
-			const { signature } = signRemoteCommitment(
-				state,
-				signer,
-				state.remoteCurrentPerCommitmentPoint
-			);
-			const authorized = waitForEvent(manager, 'funding:authorized');
-			const id = opener.createFunding(channel, fundingHash, 0, signature);
-			assert(id);
-			assert.deepEqual((await authorized)[0], fundingHash);
+		const coin = async (wallet: string): Promise<ICoin> => {
+			const coins = await rpc<ICoin[]>('-rpcwallet=' + wallet, 'listunspent');
+			assert.equal(coins.length, 1);
+			const { txid, vout, scriptPubKey } = coins[0];
+			return { txid, vout, scriptPubKey };
+		};
+		const connection = (): IOpening['lnd'] => ({
+			host,
+			port: rest,
+			ca: readFileSync(join(receiver, 'tls.cert')),
+			macaroonHex: readFileSync(
+				join(receiver, 'data/chain/bitcoin/regtest/readonly.macaroon')
+			).toString('hex')
+		});
+		const checkPending = async (opening: IProviderOpening): Promise<void> => {
 			const pending = await waitFor(
 				'pending channel',
 				async () =>
 					(await lnd.pendingChannels()).pending_open_channels.find(
-						(row) => row.channel.channel_point === outpoint
+						(row) => row.channel.channel_point === opening.point
 					)?.channel
 			);
-			assert.equal(pending.remote_node_pub, opener.getNodeId());
+			assert.equal(pending.remote_node_pub, opening.provider);
 			assert.equal(pending.local_balance, String(balance));
 			assert.equal(pending.capacity, String(capacity));
 			assert.deepEqual(await rpc('getrawmempool'), []);
-
-			// This evidence contains the recipient's signature on the provider
-			// commitment. The provider never hands out its own signature.
-			const first = getPerCommitmentPoint(state.localPerCommitmentSeed, 0n);
-			const commitment = buildLocalCommitment(state, first, 0n);
-			const sig = channel.getFullState().remoteCommitmentSignature;
-			assert(sig);
-			const providerId = opener.getNodeId();
-			const opening: IOpening = {
-				phase: 'pending',
+			await observe?.({ ...opening, phase: 'pending', lnd: connection() });
+		};
+		const prepare = async (
+			opener: ReturnType<typeof createInteropNode>,
+			db: typeof storage,
+			wallet: string
+		): Promise<IProposal | undefined> => {
+			const agreement: IAgreement = {
+				terms: providerTerms,
+				requestId: randomBytes(32).toString('hex'),
+				provider: opener.getNodeId(),
 				recipient,
-				provider: providerId,
-				point: outpoint,
-				lnd: {
-					host,
-					port: rest,
-					ca: readFileSync(join(receiver, 'tls.cert')),
-					macaroonHex: readFileSync(
-						join(receiver, 'data/chain/bitcoin/regtest/readonly.macaroon')
-					).toString('hex')
-				},
-				evidence: {
-					fundingHex: funding.toHex(),
-					providerFundingKey:
-						state.localBasepoints.fundingPubkey.toString('hex'),
-					commitmentHex: commitment.result.tx.toHex(),
-					fundingSignedHex: sig.toString('hex')
-				}
+				payer: await coin('payer'),
+				contribution: await coin(wallet)
 			};
-			await observe?.(opening);
-
-			// Both wallets sign only after the peer commitments are in place.
-			const partial = await sign(contribution, funding.toHex());
-			assert.equal(partial.complete, false);
-			const providerTx = Transaction.fromHex(partial.hex);
-			assert.equal(providerTx.getId(), funding.getId());
-			assert.equal(providerTx.ins[0].witness.length, 0);
-			assert(providerTx.ins[1].witness.length > 0);
-			return {
-				tx: funding,
-				channelId: id,
-				offer: {
-					...opening,
-					payerPoint,
-					receiverCommitmentPoint:
-						state.remoteCurrentPerCommitmentPoint.toString('hex'),
-					providerSignedHex: partial.hex
+			const providerRpc: ProviderRpc = (method, ...params) =>
+				rpc('-rpcwallet=' + wallet, method, ...params);
+			let proposal;
+			if (options.providerCrash) {
+				// Hand the fresh store to the real opener process before dialing.
+				provider.destroy();
+				providerStopped = true;
+				proposal = await interruptProvider(
+					file,
+					agreement,
+					peer,
+					options.providerCrash.stop,
+					providerRpc,
+					checkPending,
+					async () => {
+						await rpc('unloadwallet', wallet);
+						await rpc('loadwallet', wallet);
+					},
+					options.providerCrash.inspected
+				);
+				if (!proposal) {
+					assert.deepEqual(await rpc('getrawmempool'), []);
+					for (const input of [agreement.payer, agreement.contribution])
+						assert(await rpc('gettxout', input.txid, String(input.vout)));
+					return undefined;
 				}
+			} else {
+				proposal = await proposeOpening(
+					opener,
+					db,
+					agreement,
+					peer,
+					providerRpc,
+					checkPending,
+					() => undefined
+				);
+			}
+			const tx = Transaction.fromHex(proposal.evidence.fundingHex);
+			return {
+				tx,
+				channelId: tx.getHash(),
+				offer: { ...proposal, phase: 'pending', lnd: connection() }
 			};
 		};
-		const primary = await prepare(provider, 'provider');
-		const second = competitor
-			? await prepare(competitor, 'competitor')
-			: undefined;
+		const primary = await prepare(provider, storage, 'provider');
+		if (!primary) return;
+		const second =
+			competitor && otherStorage
+				? await prepare(competitor, otherStorage, 'competitor')
+				: undefined;
 		const { tx, channelId, offer } = primary;
 		const { point, payerPoint } = offer;
 		const txid = tx.getHash();
@@ -567,7 +561,7 @@ export async function runExternalFundingRegtest(
 			? await walletFixture(rpc, tx, options.conflict)
 			: undefined;
 		if (offline) {
-			provider.destroy();
+			if (!providerStopped) provider.destroy();
 			competitor?.destroy();
 			providerStopped = true;
 			await restartReceiver();
@@ -669,6 +663,28 @@ export async function runExternalFundingRegtest(
 			return stdout;
 		};
 		assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
+		if (options.providerCrash) {
+			// Even an intact signed record cannot supply an offer after the
+			// payer has spent the inputs. The restart can only inspect Core.
+			const reopened = providerStore(file, false);
+			try {
+				const [saved] = providerAgreements(reopened);
+				const read: ProviderRpc = (method, ...params) => {
+					assert(
+						['getblockchaininfo', 'listlockunspent', 'gettxout'].includes(
+							method
+						)
+					);
+					return rpc('-rpcwallet=provider', method, ...params);
+				};
+				await assert.rejects(
+					reviewProvider(reopened, saved, read),
+					/Provider lock missing|Provider opening input unavailable/
+				);
+			} finally {
+				reopened.close();
+			}
+		}
 		if (alternate) {
 			await exerciseConflict(
 				{ rpc, waitForTip, funding: tx },

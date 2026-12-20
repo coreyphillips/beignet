@@ -4,7 +4,7 @@ A Beignet opener and an external Bitcoin wallet can fund a channel to LND in one
 
 ## Reproduce the opening
 
-Install the development dependencies. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and LND v0.21.0-beta built with the standard `routerrpc` and `walletrpc` tags. The recovery setup and the companion Roux tests use WalletKit.
+Install the development dependencies and the optional `better-sqlite3` native binding for your Node version. This experiment uses Beignet’s SQLite channel store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and LND v0.21.0-beta built with the standard `routerrpc` and `walletrpc` tags. The recovery setup and the companion Roux tests use WalletKit.
 
 ```sh
 npx ts-node scripts/regtest-live/external-funding-lnd.ts --run
@@ -31,6 +31,37 @@ The second command advances the two WalletKit key families independently in the 
 After the payer publishes and the funding output confirms, LND can close without ever having an active link. The test traces the closing transaction to the funding output. It waits for the delayed 100,000 sat output to mature, checks that the sweep spends that specific output and finds the confirmed coin in LND. In the test run the sweep paid 184 sats in fees and returned 99,816 sats. The close and sweep are separate from the one-transaction opening.
 
 The standalone commands use the harness's Core signer. [Roux #10](https://github.com/coreyphillips/roux/pull/10) replaces that step through a local test callback. The owner controls the payer wallet and LND. Roux verifies the allocation and both inputs, checks fees, locks the selected coin and publishes locally. It tests a lost broadcast reply by reopening the ledger and looking up the output without signing again. No node credentials or payer witness travel to the opener through this callback.
+
+## Recover a provider reservation after a crash
+
+The [provider harness](../scripts/regtest-live/lnd-provider.ts) uses the same private SQLite database for its channel and its funding journal. It reserves the request ID and both input outpoints in one transaction **before contacting the peer**. The record includes the identities, network, amounts, fee and input scripts. The provider locks only its own coin in Bitcoin Core. Its record of the payer outpoint prevents another offer in this database from reusing that input.
+
+The store uses [full synchronous writes](https://www.sqlite.org/pragma.html#pragma_synchronous). Each transition checks the previous record and both reservations. Before asking the wallet to sign, the provider checks both live inputs and its wallet lock. It then verifies the saved channel, opening commitment and exact transaction again in the transaction that records signing intent. No peer or wallet call runs inside a database transaction.
+
+The [interruption tests](../scripts/regtest-live/lnd-provider-process.ts) kill only the provider child with `SIGKILL`. After unloading and reloading the provider wallet, the parent starts a fresh process with just the existing database path and access to read-only Core calls. It supplies no request ID, transaction or LND credentials. The process tries the original request and new requests reusing each input separately. All must fail.
+
+| Stop point | Last saved step | Result after restart |
+| --- | --- | --- |
+| After reservation or after the temporary wallet claim | `reserved` | The reloaded Core wallet has no lock. Both reservations still block reuse. |
+| After the recipient accepts the channel | `negotiating` | The persistent coin lock survives. No funding offer is available. |
+| Before or immediately after dispatching `funding_created` | `prepared` | The original unsigned transaction is on disk. Peer receipt remains uncertain. |
+| After the commitment exchange | `committed` | The channel and evidence are present. No provider input signature is available. |
+| Immediately before or after Core signs | `signing` | Both cases look the same on disk. The provider never signs again. |
+| After saving the verified partial transaction or after delivering it | `signed` | Only the original bytes can pass review. Roux must still verify the opening independently. |
+
+A signed record is usable for review only while both inputs are unspent, the provider lock is present and the stored channel is still waiting for its first confirmation. The provider rebuilds the funding script and commitment from the channel, checks the saved evidence and verifies the original input witness. The test compares the recovered bytes with the actual signer response. After the payer submits the transaction, another provider review must refuse to return the offer.
+
+The delivery test also reopens a SQLite backup made before signing. That copy retains both reservations and reports `committed`. It cannot produce an offer. The current database returns the exact offer delivered before the crash. No restart path reconnects, unlocks a coin, requests another signature or broadcasts.
+
+Run the storage tests in Beignet, then run the ten interruption cases from the paired [Roux checkout](https://github.com/coreyphillips/roux/pull/10) with its local backup reader on PATH.
+
+```sh
+npx mocha --exit --timeout 30000 -r ts-node/register tests/lightning/lnd-provider-reservations.test.ts
+cd ../roux
+ROUX_LND_PROVIDER_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-provider-regtest.test.ts
+```
+
+These tests cover a trusted, private regtest database. Keep the database and its SQLite side files private. The fixture uses deterministic test keys and removes its data after each run. Missing records, an incomplete signed record or inconsistent reservations block recovery. A complete rollback to a time before the reservation could erase all evidence of it. This experiment cannot detect arbitrary database replacement, safely release a reservation or resume a live provider service.
 
 ## Delay confirmation until LND is about to cancel or has canceled
 
@@ -87,7 +118,7 @@ The tests use a disposable owner process. Only that process receives `SIGKILL`. 
 - Two runs stop after Core accepts the transaction, on either side of saving the submission result. Roux locates the original bytes in the mempool. The harness confirms the opening and follows the normal LND force-close and sweep.
 - Two runs stop with one block left before LND cancels. One owner remains offline until the funding transaction confirms. The other observes cancellation and stops before and after committing that observation. Both runs restart LND and confirm the original funding transaction. Only the owner with the saved cancellation block can identify a late confirmation. Neither run requests recovery signatures.
 
-A missing reply, a canceled opening or an unspent coin alone cannot authorize another payment. These tests isolate owner process failure. They do not simulate power loss or a provider crash during negotiation.
+A missing reply, a canceled opening or an unspent coin alone cannot authorize another payment. These owner tests isolate process failure. The provider interruption suite above covers the other side of the opening. Neither suite simulates machine power loss.
 
 ## Race two owners for the same payer coin
 
