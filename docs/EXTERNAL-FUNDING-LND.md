@@ -83,11 +83,23 @@ ROUX_LND_CRASH_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-crash-
 
 The tests use a disposable owner process. Only that process receives `SIGKILL`. The parent keeps Core, LND and the temporary wallets available. As in the other offline cases, the provider stops before the payer signs the opening. Each restart receives the wallet connection and ledger path. It discovers the request ID on disk.
 
-- Six runs stop before submission, including both sides of the coin lock and signing calls. The harness requires an empty mempool, an absent funding output and both original coins still unspent. The ledger can still reserve the payer coin.
+- Seven runs stop before submission, including both sides of the coin claim, persistence of the lock and both sides of signing. The harness requires an empty mempool, an absent funding output and both original coins still unspent. The ledger can still reserve the payer coin.
 - Two runs stop after Core accepts the transaction, on either side of saving the submission result. Roux locates the original bytes in the mempool. The harness confirms the opening and follows the normal LND force-close and sweep.
 - Two runs stop with one block left before LND cancels. One owner remains offline until the funding transaction confirms. The other observes cancellation and stops before and after committing that observation. Both runs restart LND and confirm the original funding transaction. Only the owner with the saved cancellation block can identify a late confirmation. Neither run requests recovery signatures.
 
-A missing reply, a canceled opening or an unspent coin alone cannot authorize another payment. These tests isolate owner process failure. They do not simulate power loss, multiple writers or a provider crash during negotiation.
+A missing reply, a canceled opening or an unspent coin alone cannot authorize another payment. These tests isolate owner process failure. They do not simulate power loss or a provider crash during negotiation.
+
+## Race two owners for the same payer coin
+
+Append `--grep races` to the Roux command above. Five regtest cases start two owner processes. The fixture counts every claim, lock persistence request, signature and submission at the payer RPC boundary. It checks that the selected outpoint and provider-signed transaction belong to the approved opening and rejects an unlock from either owner.
+
+The two signing races negotiate **two real pending channels** to the same unmodified LND. Each provider has its own identity, funding keys and 50,000 sat coin. The two transactions spend the same 101,000 sat payer coin. Both providers sign their own contributions and stop. LND restarts and reports both channel points before the owner processes race.
+
+- With a shared ledger only one owner reaches the wallet. With separate ledgers both reach the wallet and [Core rejects one claim](https://github.com/bitcoin/bitcoin/blob/v30.0/src/wallet/rpc/coins.cpp#L300-L319).
+- In each case the winner dies just after the sole payer signature. The fixture unloads and reloads the payer wallet, verifies the persistent lock on the original coin and checks all three inputs remain unspent, both funding outputs are absent and the mempool is empty.
+- The other races cover a duplicate request, death immediately after reservation and death immediately after broadcast. Each published case checks the exact transaction and a confirmed unilateral sweep.
+
+Use a single shared ledger for recovery. A Core lock alone cannot identify the authorized request or stop another wallet client from explicitly spending the coin. Two separate opening tests remove the lock from an independent client before signing or publication and verify that Roux stops without submitting.
 
 ## What an independent payer can learn
 
