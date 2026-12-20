@@ -118,6 +118,18 @@ The provider is offline. The test keeps Bitcoin Core and stock LND running while
 
 This covers process loss with trusted local storage. Coordinated rollback, simultaneous node loss and machine power failure remain outside the test. Never point these fixtures at real wallets.
 
+## Concurrent recovery with one receiving wallet
+
+Append `--grep race-` to the recovery command above to run the seven paired cases. Every owner gets the same reservation path from the disposable receiver. This path stays fixed when a second process uses a different copy of the owner journal. The file belongs to the local test and is separate from LND's database.
+
+- Two processes contend at the initial review, both signing steps and both publications. With one journal the stale owner write fails. With separate copies the shared wallet rejects the second reservation for that outpoint and action.
+- Four runs release a stale process after the winner dies with a missing signature reply or a recorded but unsent transaction. A fresh owner must also refuse the uncertain action.
+- One run keeps the first process alive. Other processes check for the close and sweep immediately before sending and after Core accepts each one, while the owner is waiting for its reply. The stale review copy cannot resume.
+
+The [receiver fixture](../scripts/regtest-live/lnd-recovery-crash.ts) inspects each unsigned PSBT before asking WalletKit to sign. It checks that the sweep names the expected close and that the close spends the original opening. It records transaction IDs and counts publication attempts before awaiting the RPC. A duplicate request fails the test even if the first reply is still pending. The successful runs each require two signatures, two broadcasts and the exact 99,500 sat coin in LND.
+
+These checks require trusted local processes sharing one intact reservation file. They do not coordinate independent machines or protect against a caller bypassing the test owner. The provider never sees the recovery records.
+
 ## Delay confirmation until LND is about to cancel or has canceled
 
 Run each case separately. Allow several minutes for each run.

@@ -772,6 +772,8 @@ export async function runExternalFundingRegtest(
 			await exerciseExit(
 				{ rpc, waitForTip, funding: tx },
 				{
+					// All local recovery owners of this receiver use one reservation file.
+					walletFile: join(root, 'receiver-recovery.json'),
 					destination: (await wallet.newAddress()).address,
 					signPsbt: (packet) => wallet.signPsbt(packet)
 				},

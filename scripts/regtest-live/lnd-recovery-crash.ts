@@ -1,9 +1,10 @@
 /** Capabilities for the paired owner's disposable restart tests only. */
 import assert from 'node:assert/strict';
-import { address, networks, Transaction } from 'bitcoinjs-lib';
+import { address, networks, Psbt, Transaction } from 'bitcoinjs-lib';
 import type { IChainTest } from './lnd-funding-chain';
 
 export interface IExitWallet {
+	walletFile: string;
 	destination: string;
 	signPsbt(packet: string): Promise<string>;
 }
@@ -36,20 +37,58 @@ export async function exerciseExit(
 		await mine(count);
 		await waitForTip();
 	};
-	let signatures = 0;
+	// Record the unsigned IDs before awaiting either RPC. A duplicate can
+	// arrive while the first call is in flight. Count attempts, not replies.
+	let sweepId: string | undefined;
+	let closeId: string | undefined;
+	let expectedClose: Buffer | undefined;
+	let publications = 0;
 	await run({
 		archive,
+		walletFile: wallet.walletFile,
 		destination: wallet.destination,
 		signPsbt: async (packet) => {
 			assert.equal(accepted.length, 0);
-			assert(++signatures <= 2);
+			const psbt = Psbt.fromBase64(packet, { network: networks.regtest });
+			const tx = Transaction.fromBuffer(
+				psbt.data.globalMap.unsignedTx.toBuffer()
+			);
+			assert.equal(tx.ins.length, 1);
+			const [input] = tx.ins;
+			if (!sweepId) {
+				assert.equal(input.sequence, 144);
+				assert.equal(tx.outs.length, 1);
+				assert.equal(tx.outs[0].value, 99500);
+				assert(tx.outs[0].script.equals(destination));
+				sweepId = tx.getId();
+				expectedClose = input.hash;
+			} else {
+				assert(!closeId, 'Duplicate close signing request');
+				assert(
+					expectedClose?.equals(tx.getHash()),
+					'Expected the reviewed close'
+				);
+				assert(input.hash.equals(funding.getHash()) && input.index === 0);
+				closeId = tx.getId();
+			}
 			return wallet.signPsbt(packet);
 		},
 		mine: advance,
 		publish: async (hex) => {
-			assert.equal(signatures, 2);
-			assert(accepted.length < 2);
+			assert(sweepId && closeId);
+			assert.equal(
+				publications,
+				accepted.length,
+				'Overlapping recovery publication'
+			);
+			assert(publications < 2);
 			const tx = Transaction.fromHex(hex);
+			assert.equal(
+				tx.getId(),
+				publications === 0 ? closeId : sweepId,
+				'Unexpected or repeated recovery transaction'
+			);
+			publications++;
 			assert.equal(tx.ins.length, 1);
 			const [input] = tx.ins;
 			const [close] = accepted;
@@ -126,7 +165,7 @@ export async function exerciseExit(
 	const [, sweep] = accepted;
 	if (sweep) await coin(sweep);
 	console.log({
-		signatures,
+		signatures: Number(!!sweepId) + Number(!!closeId),
 		broadcasts: accepted.length,
 		recoveredSat: sweep?.outs[0].value
 	});
