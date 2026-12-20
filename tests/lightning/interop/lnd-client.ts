@@ -39,6 +39,9 @@ export interface ILndChannel {
 
 export interface ILndPendingChannels {
 	pending_open_channels: Array<{
+		funding_expiry_blocks?: number;
+		confirmations_until_active?: number;
+		confirmation_height?: number;
 		channel: {
 			remote_node_pub: string;
 			channel_point: string;
@@ -424,6 +427,16 @@ export class LndRestClient {
 			'/v1/payments?include_incomplete=true&reversed=true' +
 				'&index_offset=4294967295&max_payments=500'
 		);
+	}
+
+	/** Sign a test PSBT inside the disposable LND wallet. */
+	async signPsbt(psbt: string): Promise<string> {
+		const response = await this.request<{ signed_psbt: string }>(
+			'POST',
+			'/v2/wallet/psbt/sign',
+			{ funded_psbt: psbt }
+		);
+		return response.signed_psbt;
 	}
 
 	async walletBalance(): Promise<ILndWalletBalance> {

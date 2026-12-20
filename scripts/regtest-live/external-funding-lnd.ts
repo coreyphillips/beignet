@@ -14,7 +14,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { Transaction } from 'bitcoinjs-lib';
+import {
+	address as bitcoinAddress,
+	networks,
+	Transaction
+} from 'bitcoinjs-lib';
 import { getPerCommitmentPoint } from '../../src/lightning/channel/channel-helpers';
 import {
 	buildLocalCommitment,
@@ -91,13 +95,40 @@ type OpeningObserver = (event: IOpening) => Promise<void>;
 /** Local test hooks. Keep the wallet RPC and LND credentials on the payer's side. */
 interface IRegtestOptions {
 	recoverOffline?: boolean;
+	delay?: 'before-expiry' | 'after-expiry';
+	onDelay?: (stage: 'warning' | 'canceled' | 'confirmed') => Promise<void>;
+	/** Runs only after confirmed late funding and a local cancellation record. */
+	recoverCanceled?: (wallet: {
+		destination: string;
+		signPsbt: (psbt: string) => Promise<string>;
+	}) => Promise<{
+		closeHex: string;
+		sweepHex: string;
+		delay: number;
+	}>;
 	selfFund?: (
 		session: IOpening & {
 			payerPoint: string;
+			receiverCommitmentPoint: string;
 			providerSignedHex: string;
 			core: { rpc<T>(method: string, params?: unknown[]): Promise<T> };
 		}
 	) => Promise<string>;
+}
+
+async function assertWalletCoin(
+	lncli: (...args: string[]) => Promise<string>,
+	sweep: Transaction
+): Promise<void> {
+	await waitFor('confirmed sweep coin in the LND wallet', async () => {
+		const coins = JSON.parse(await lncli('listunspent', '1')).utxos;
+		return coins.find(
+			(coin: { outpoint: string; amount_sat: number; confirmations: number }) =>
+				coin.outpoint === sweep.getId() + ':0' &&
+				coin.confirmations >= 1 &&
+				coin.amount_sat === sweep.outs[0].value
+		);
+	});
 }
 
 // Follow the exact channel output through LND's local commitment and
@@ -180,15 +211,7 @@ async function assertOfflineRecovery({
 	assert.equal(sweep.ins.length, 1);
 	const sweepFeeSat = balance - recoveredSat;
 	assert(sweepFeeSat > 0 && sweepFeeSat <= 1000);
-	await waitFor('confirmed sweep coin in the LND wallet', async () => {
-		const coins = JSON.parse(await lncli('listunspent', '1')).utxos;
-		return coins.find(
-			(coin: { outpoint: string; amount_sat: number; confirmations: number }) =>
-				coin.outpoint === sweep.getId() + ':0' &&
-				coin.confirmations >= 1 &&
-				coin.amount_sat === recoveredSat
-		);
-	});
+	await assertWalletCoin(lncli, sweep);
 	assert.equal((await lnd.listPeers()).peers.length, 0);
 	console.log({
 		point,
@@ -206,6 +229,7 @@ export async function runExternalFundingRegtest(
 	observe?: OpeningObserver,
 	options: IRegtestOptions = {}
 ): Promise<void> {
+	const offline = options.recoverOffline || options.delay !== undefined;
 	const root = mkdtempSync(join(tmpdir(), 'beignet-lnd-open-'));
 	const chain = join(root, 'core');
 	const receiver = join(root, 'receiver');
@@ -317,16 +341,18 @@ export async function runExternalFundingRegtest(
 			});
 		let lnd = await connectLnd();
 		const recipient = (await lnd.getInfo()).identity_pubkey;
-		if (options.recoverOffline) {
-			// Only the test setup advances indices. A reviewer must find each
-			// key independently without changing the receiving wallet.
-			const admin = new LndRestClient(
+		const testWallet = (): LndRestClient =>
+			new LndRestClient(
 				host,
 				rest,
 				readFileSync(
 					join(receiver, 'data/chain/bitcoin/regtest/admin.macaroon')
 				).toString('hex')
 			);
+		if (offline) {
+			// Only the test setup advances indices. A reviewer must find each
+			// key independently without changing the receiving wallet.
+			const admin = testWallet();
 			for (const family of [0, 3, 3]) await admin.advanceKeyFamily(family);
 		}
 		// The link can become active before LND has processed the last
@@ -339,6 +365,14 @@ export async function runExternalFundingRegtest(
 					? current
 					: undefined;
 			});
+		};
+		const restartReceiver = async (): Promise<void> => {
+			await stop(receiverProcess);
+			receiverProcess = startLnd();
+			lnd = await connectLnd();
+			await waitForTip();
+			assert.equal((await lnd.getInfo()).identity_pubkey, recipient);
+			assert.equal((await lnd.listPeers()).peers.length, 0);
 		};
 		await waitForTip();
 		provider.on('node:error', (e) => console.error(e.code, e.message));
@@ -444,15 +478,10 @@ export async function runExternalFundingRegtest(
 		assert.equal(providerTx.getId(), tx.getId());
 		assert.equal(providerTx.ins[0].witness.length, 0);
 		assert(providerTx.ins[1].witness.length > 0);
-		if (options.recoverOffline) {
+		if (offline) {
 			provider.destroy();
 			providerStopped = true;
-			await stop(receiverProcess);
-			receiverProcess = startLnd();
-			lnd = await connectLnd();
-			await waitForTip();
-			assert.equal((await lnd.getInfo()).identity_pubkey, recipient);
-			assert.equal((await lnd.listPeers()).peers.length, 0);
+			await restartReceiver();
 			const rows = (await lnd.pendingChannels()).pending_open_channels;
 			assert.equal(rows.length, 1);
 			assert.equal(rows[0].channel.channel_point, point);
@@ -462,6 +491,8 @@ export async function runExternalFundingRegtest(
 			const published = await options.selfFund({
 				...opening('pending'),
 				payerPoint,
+				receiverCommitmentPoint:
+					state.remoteCurrentPerCommitmentPoint.toString('hex'),
 				providerSignedHex: partial.hex,
 				core: {
 					rpc: <T>(method: string, params: unknown[] = []): Promise<T> =>
@@ -481,14 +512,6 @@ export async function runExternalFundingRegtest(
 			assert.equal(Transaction.fromHex(signed.hex).getId(), tx.getId());
 			assert.equal(await rpc('sendrawtransaction', signed.hex), tx.getId());
 		}
-		assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
-		await mine(6);
-		const output = await rpc<{
-			confirmations: number;
-			scriptPubKey: { hex: string };
-		}>('gettxout', tx.getId(), '0');
-		assert.equal(output.confirmations, 6);
-		assert.equal(output.scriptPubKey.hex, script.toString('hex'));
 		const lncli = async (...args: string[]): Promise<string> => {
 			const { stdout } = await execute(
 				'lncli',
@@ -505,8 +528,153 @@ export async function runExternalFundingRegtest(
 			);
 			return stdout;
 		};
+		assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
+		if (options.delay) {
+			const pendingWindow = async (): Promise<number> => {
+				const rows = (await lnd.pendingChannels()).pending_open_channels;
+				const entry = rows.find((row) => row.channel.channel_point === point);
+				assert(
+					entry &&
+						entry.funding_expiry_blocks &&
+						entry.funding_expiry_blocks > 0
+				);
+				assert.equal(entry.confirmation_height, 0);
+				assert(
+					entry.confirmations_until_active &&
+						entry.confirmations_until_active > 0
+				);
+				return entry.funding_expiry_blocks;
+			};
+			const window = await pendingWindow();
+			assert.equal(window, 2016);
+			const startHeight = await rpc<number>('getblockcount');
+			console.log({ startHeight, window, delay: options.delay });
+			// Change only our disposable miner's block selection. The signed
+			// transaction stays in its mempool, with the original txid and fee.
+			const prioritize = async (delta: number): Promise<void> => {
+				assert.equal(
+					await rpc('prioritisetransaction', tx.getId(), '0', String(delta)),
+					true
+				);
+			};
+			await prioritize(-100000);
+			const advance = async (count: number): Promise<void> => {
+				while (count > 0) {
+					const batch = Math.min(200, count);
+					await mine(batch);
+					await waitForTip();
+					count -= batch;
+				}
+				assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
+			};
+			await advance(window - 144);
+			assert.equal(await pendingWindow(), 144);
+			await options.onDelay?.('warning');
+			if (options.delay === 'after-expiry') {
+				await advance(144);
+				await waitFor('LND funding cancellation', async () => {
+					const { channels } = JSON.parse(
+						await lncli('closedchannels', '--funding_canceled')
+					);
+					return channels.find(
+						(row: { channel_point: string; close_type: string }) =>
+							row.channel_point === point &&
+							row.close_type === 'FUNDING_CANCELED'
+					);
+				});
+				const canceledAt = await rpc<number>('getblockcount');
+				assert.equal(canceledAt, startHeight + window);
+				console.log({ canceledAt });
+				await options.onDelay?.('canceled');
+				await restartReceiver();
+				assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
+			} else {
+				await advance(144 - 7);
+				assert.equal(await pendingWindow(), 7);
+			}
+			await prioritize(100000);
+		}
+		await mine(6);
+		const output = await rpc<{
+			confirmations: number;
+			scriptPubKey: { hex: string };
+		}>('gettxout', tx.getId(), '0');
+		assert.equal(output.confirmations, 6);
+		assert.equal(output.scriptPubKey.hex, script.toString('hex'));
 
-		if (options.recoverOffline) {
+		if (options.delay === 'after-expiry') {
+			await waitForTip();
+			assert.equal(
+				(await lnd.pendingChannels()).pending_open_channels.length,
+				0
+			);
+			assert.equal((await lnd.listChannels()).channels.length, 0);
+			await assert.rejects(
+				lncli('closechannel', '--force', '--chan_point=' + point),
+				/channel not found/i
+			);
+			console.log({
+				point,
+				lateConfirmations: output.confirmations,
+				nativeClose: 'channel not found'
+			});
+			await options.onDelay?.('confirmed');
+			if (!options.recoverCanceled) return;
+
+			// The signing callback belongs to the owner. The provider has been
+			// offline since before publication. No live node is ever used here.
+			const wallet = testWallet();
+			const destination = (await wallet.newAddress()).address;
+			const recovery = await options.recoverCanceled({
+				destination,
+				signPsbt: (packet) => wallet.signPsbt(packet)
+			});
+			const close = Transaction.fromHex(recovery.closeHex);
+			const sweep = Transaction.fromHex(recovery.sweepHex);
+			assert.equal(close.ins.length, 1);
+			assert(close.ins[0].hash.equals(txid));
+			assert.equal(close.ins[0].index, 0);
+			assert.equal(sweep.ins.length, 1);
+			assert(sweep.ins[0].hash.equals(close.getHash()));
+			assert.equal(close.outs[sweep.ins[0].index].value, balance);
+			assert.equal(sweep.ins[0].sequence, recovery.delay);
+			assert.equal(recovery.delay, 144);
+			assert.equal(sweep.outs.length, 1);
+			assert(
+				sweep.outs[0].script.equals(
+					bitcoinAddress.toOutputScript(destination, networks.regtest)
+				)
+			);
+			assert.equal(sweep.outs[0].value, balance - 500);
+			assert.equal(
+				await rpc('sendrawtransaction', recovery.closeHex),
+				close.getId()
+			);
+			await mine(1);
+			await waitForTip();
+			const [premature] = await rpc<
+				Array<{ allowed: boolean; 'reject-reason': string }>
+			>('testmempoolaccept', JSON.stringify([recovery.sweepHex]));
+			assert.equal(premature.allowed, false);
+			assert.match(premature['reject-reason'], /non-BIP68-final/i);
+			await mine(recovery.delay);
+			await waitForTip();
+			assert.equal(
+				await rpc('sendrawtransaction', recovery.sweepHex),
+				sweep.getId()
+			);
+			await mine(1);
+			await waitForTip();
+			await assertWalletCoin(lncli, sweep);
+			assert.equal((await lnd.listPeers()).peers.length, 0);
+			console.log({
+				closeId: close.getId(),
+				delay: recovery.delay,
+				recoveredSat: sweep.outs[0].value
+			});
+			return;
+		}
+		if (offline) {
 			await assertOfflineRecovery({
 				lnd,
 				point,
@@ -599,7 +767,12 @@ if (require.main === module) {
 		'Pass --run to start disposable regtest nodes'
 	);
 	runExternalFundingRegtest(undefined, {
-		recoverOffline: process.argv.includes('--recover-offline')
+		recoverOffline: process.argv.includes('--recover-offline'),
+		delay: process.argv.includes('--after-expiry')
+			? 'after-expiry'
+			: process.argv.includes('--before-expiry')
+			? 'before-expiry'
+			: undefined
 	}).catch((error) => {
 		console.error(error);
 		process.exitCode = 1;

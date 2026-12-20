@@ -30,13 +30,33 @@ The second command advances the two WalletKit key families independently in the 
 
 After the payer publishes and the funding output confirms, LND can close without ever having an active link. The test traces the closing transaction to the funding output. It waits for the delayed 100,000 sat output to mature, checks that the sweep spends that specific output and finds the confirmed coin in LND. In the test run the sweep paid 184 sats in fees and returned 99,816 sats. The close and sweep are separate from the one-transaction opening.
 
-Both standalone commands use the harness's Core signer. [Roux #10](https://github.com/coreyphillips/roux/pull/10) replaces that step through a local test callback. The owner controls the payer wallet and LND. Roux verifies the allocation and both inputs, checks fees, locks the selected coin and publishes locally. It tests a lost broadcast reply by reopening the ledger and looking up the output without signing again. No node credentials or payer witness travel to the opener through this callback.
+The standalone commands use the harness's Core signer. [Roux #10](https://github.com/coreyphillips/roux/pull/10) replaces that step through a local test callback. The owner controls the payer wallet and LND. Roux verifies the allocation and both inputs, checks fees, locks the selected coin and publishes locally. It tests a lost broadcast reply by reopening the ledger and looking up the output without signing again. No node credentials or payer witness travel to the opener through this callback.
+
+## Delay confirmation until LND is about to cancel or has canceled
+
+Run each case separately. Allow several minutes for each run.
+
+```sh
+npx ts-node scripts/regtest-live/external-funding-lnd.ts --run --before-expiry
+npx ts-node scripts/regtest-live/external-funding-lnd.ts --run --after-expiry
+```
+
+Both cases stop the provider before the payer signs. The disposable Core miner uses `prioritisetransaction` to leave the original transaction in the mempool while mining empty blocks. The signed bytes and fee stay the same. The harness reads the real [remote opening timeout](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/funding/manager.go#L3291-L3352) from LND and checks the countdown with 144 blocks left.
+
+| When the miner includes the transaction | What the test verifies |
+| --- | --- |
+| After 2,009 empty blocks, with seven blocks left | Six confirmations arrive before expiry. LND can force-close and sweep the exact delayed payout into its wallet without the provider. |
+| After all 2,016 blocks | LND reports `FUNDING_CANCELED` while the original transaction is still in the mempool. LND restarts, the transaction gets six confirmations and the channel is absent from both the pending and open lists. A normal force-close returns `channel not found`. |
+
+**The standalone late test stops at that failure.** The paired [Roux test](https://github.com/coreyphillips/roux/pull/10) also verifies and saves LND's pending single-channel backup before funding. It records cancellation before inclusion and checks the cancellation block after restart. In this never-active fixture, the owner's WalletKit signs a sweep and the local commitment without exporting private keys. The harness publishes the close, checks that Core rejects a premature sweep, waits 144 blocks and verifies a confirmed 99,500 sat coin in the owner's wallet after a 500 sat test fee.
+
+Never publish an opening commitment for a channel that could have updated. The state may be [revoked](https://github.com/lightning/bolts/blob/master/03-transactions.md#to_local-output). Neither a missing open channel nor a late confirmation proves the opening commitment is safe.
 
 ## What an independent payer can learn
 
 The [BOLT 3 funding output](https://github.com/lightning/bolts/blob/master/03-transactions.md#funding-transaction-output) commits to two keys. Holding both keys and the capacity fixed, changing the push changes the commitment transactions while leaving the funding output identical. A provider can show a payer a valid-looking output without establishing who controls either key or what the recipient gets. An LND pending channel lists an outpoint and balance. The [BOLT 2 funding_created message](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md#the-funding_created-message) gives LND that outpoint before LND sees the Bitcoin transaction. The pending row alone cannot establish that its script matches.
 
-A helper on the receiving device can check more without changing LND. The optional observer in this test reads the recipient's own node through a local, read-only connection. The provider supplies the unsigned funding transaction, its funding public key, its unsigned initial commitment and LND's compact `funding_signed` signature on that commitment. The provider keeps its own commitment signature private.
+A helper on the receiving device can check more without changing LND. The optional observer in this test reads the recipient's own node through a local, read-only connection. The provider supplies the unsigned funding transaction, its funding public key, its unsigned initial commitment and LND's compact `funding_signed` signature on that commitment. For the recovery test it also relays the recipient's first public per-commitment point. Roux checks that point against the delayed output in LND's own backup.
 
 1. Check the expected node identities, Bitcoin network, incoming channel point, capacity, reserve and local balance in the recipient's own LND.
 2. Use [WalletKit DeriveKey](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/lnrpc/walletrpc/walletkit.proto) to obtain the local public keys for funding and payment. Search [families 0 and 3](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/keychain/derivation.go) independently within a bounded local range. Never assume matching indices or index zero on an existing node.
@@ -47,4 +67,4 @@ A helper on the receiving device can check more without changing LND. The option
 
 A payer who controls the receiving node can obtain those facts locally. A third party needs an independently authenticated binding to the recipient. For example, a local helper could attest to a fresh request only after the checks above, binding both identities, network, nonce, expiry, terms and exact transaction. A generic node message signature alone only authenticates a statement. A passive recipient's URI gives the payer no such binding. This experiment provides no general proof for that case.
 
-The test controls both wallets and both nodes. It uses fresh test keys, two confirmed inputs, one output, a fixed fee and no change. The provider must participate through commitment exchange and its input signature. The restart is orderly and keeps LND's database intact. It does not simulate data loss, chain reorganization, a conflicting spend or confirmation after LND's [remote opening timeout](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/funding/manager.go#L3291-L3352). Do not use this harness to authorize real spends. A standard v2 open omits the push. If dual funding was negotiated, reject this mode.
+The test controls both wallets and both nodes. It uses fresh test keys, two confirmed inputs, one output, a fixed fee and no change. The provider must participate through commitment exchange and its input signature. The restarts are orderly and keep LND's database intact. The harness does not simulate data loss, chain reorganization, competing spends or missed cancellation observations. Do not use this harness to authorize real spends. A standard v2 open omits the push. If dual funding was negotiated, reject this mode.
