@@ -400,6 +400,8 @@ export async function runExternalFundingRegtest(
 		const syncPort = options.recoveryFork ? await freePort() : undefined;
 		const pruneTest = options.recoveryFork?.startsWith('fork-prune-');
 		const switchTest = options.recoveryFork?.startsWith('fork-prune-switch-');
+		const stallTest = options.recoveryFork?.startsWith('fork-prune-stall-');
+		const limitedBackup = options.recoveryFork === 'fork-prune-stall-payout';
 		let pruned = false;
 		const startCore = (restore = true): ChildProcess =>
 			start('bitcoind', [
@@ -681,8 +683,7 @@ export async function runExternalFundingRegtest(
 			forkMode === 'fork-input' ||
 			forkMode === 'fork-deep-provider' ||
 			forkMode === 'fork-resume-provider' ||
-			forkMode === 'fork-prune-provider' ||
-			forkMode === 'fork-prune-switch-provider'
+			(pruneTest && forkMode?.endsWith('-provider'))
 		)
 			alternative = await walletFixture(rpc, tx, 'provider');
 		// The separate fixture wallet prepares both mutually exclusive spends
@@ -866,6 +867,7 @@ export async function runExternalFundingRegtest(
 		let branch: IBranch | undefined;
 		let source: typeof rpc | undefined;
 		let backupSource: typeof rpc | undefined;
+		let primaryArchive: ChildProcess | undefined;
 		const prepareOfflineBranch = async (
 			mode: RecoveryFork,
 			accepted: readonly Transaction[]
@@ -879,8 +881,11 @@ export async function runExternalFundingRegtest(
 					'-datadir=' + dir,
 					'-rpcport=' + (await freePort())
 				];
-				start('bitcoind', [
+				const child = start('bitcoind', [
 					...args,
+					...(name === 'backup-branch' && limitedBackup
+						? ['-prune=1', '-fastprune']
+						: []),
 					'-server',
 					'-listen=0',
 					'-connect=' + host + ':' + syncPort,
@@ -888,6 +893,7 @@ export async function runExternalFundingRegtest(
 					'-dnsseed=0',
 					'-discover=0'
 				]);
+				if (name === 'branch') primaryArchive = child;
 				const archive = coreClient(args);
 				await archive('-rpcwait', '-rpcwaittimeout=30', 'getblockchaininfo');
 				return archive;
@@ -906,7 +912,7 @@ export async function runExternalFundingRegtest(
 			await waitFor('second miner to disconnect', async () =>
 				(await miner('getconnectioncount')) === 0 ? true : undefined
 			);
-			if (switchTest) {
+			if (switchTest || stallTest) {
 				// A second walletless archive syncs the winning branch before pruning.
 				backupSource = await startArchive('backup-branch');
 				await backupSource('setnetworkactive', 'false');
@@ -949,6 +955,17 @@ export async function runExternalFundingRegtest(
 								75_000
 							);
 							await archive('setnetworkactive', 'false');
+							if (limitedBackup && archive === backupSource) {
+								const last = await archive<number>(
+									'pruneblockchain',
+									String(limit)
+								);
+								assert(
+									last >= limit - 306 + 7,
+									'Backup still has the test block'
+								);
+								console.log({ backupPrunedThrough: last });
+							}
 						}
 						await waitFor('archive to leave', async () =>
 							(await rpc('getconnectioncount')) === 0 ? true : undefined
@@ -969,16 +986,38 @@ export async function runExternalFundingRegtest(
 					connect: async (): Promise<number> => {
 						assert(source && pruned);
 						await source('setnetworkactive', 'true');
+						// Identify the primary by connecting it alone. Peer IDs and
+						// connection order can change after every reconnect.
+						const primaryId = stallTest
+							? await waitFor('primary archive', async () => {
+									const peers =
+										await rpc<{ id: number; version: number }[]>('getpeerinfo');
+									return peers.length === 1 && peers[0].version > 0
+										? peers[0].id
+										: undefined;
+							  })
+							: undefined;
 						await backupSource?.('setnetworkactive', 'true');
 						return waitFor('isolated history source', async () => {
 							const peers =
 								await rpc<{ id: number; version: number }[]>('getpeerinfo');
 							const count = backupSource ? 2 : 1;
 							assert(peers.length <= count);
-							if (peers.length === count && peers.every((p) => p.version > 0))
-								return peers[0].id;
+							if (peers.length === count && peers.every((p) => p.version > 0)) {
+								const id = primaryId ?? peers[0].id;
+								assert(peers.some((p) => p.id === id));
+								return id;
+							}
 							return undefined;
 						});
+					},
+					pausePrimary: (): (() => void) => {
+						const child = primaryArchive;
+						assert(stallTest && pruned && child);
+						assert(child.kill('SIGSTOP'));
+						return () => {
+							assert(child.kill('SIGCONT'));
+						};
 					},
 					disconnect: async (): Promise<void> => {
 						assert(source && pruned);
