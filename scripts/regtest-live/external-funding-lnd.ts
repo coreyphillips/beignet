@@ -651,9 +651,16 @@ export async function runExternalFundingRegtest(
 			? await walletFixture(rpc, tx, options.conflict)
 			: undefined;
 		let alternative: Transaction | undefined;
-		if (options.recoveryFork === 'fork-input')
+		const forkMode = options.recoveryFork;
+		if (forkMode === 'fork-input' || forkMode === 'fork-deep-provider')
 			alternative = await walletFixture(rpc, tx, 'provider');
-		if (options.recoveryFork === 'fork-peer') {
+		if (forkMode === 'fork-deep-payer')
+			alternative = await walletFixture(rpc, tx, 'payer');
+		if (
+			forkMode === 'fork-peer' ||
+			forkMode === 'fork-deep-peer' ||
+			forkMode === 'fork-deep-early'
+		) {
 			// Retain the other party's initial commitment only in this isolated
 			// never-active fixture. No peer or receiver signs during the fork.
 			const channel = provider.getChannelManager().getChannel(channelId);
@@ -863,7 +870,6 @@ export async function runExternalFundingRegtest(
 				alternative
 			});
 		};
-		const forkMode = options.recoveryFork;
 		const runInterruptedExit = async (
 			run: ExitTest,
 			withArchive: boolean

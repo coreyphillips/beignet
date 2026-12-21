@@ -145,7 +145,7 @@ The successful paths verify a confirmed 99,500 sat coin in the original receivin
 
 ## A second miner changes the chain during the outage
 
-Append `--grep fork-` to the paired recovery command for five cases. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
+Append `--grep fork-` to the paired recovery command for ten cases. Use `--grep fork-deep-` to run the five that change the transaction height. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
 
 Once all three processes have exited, the second miner either extends the original branch or replaces a block and its descendants. It produces one extra block of work. The recovering Core node first starts on its saved tip. The controller supplies the new raw blocks through `submitblock`. The primary node never calls `invalidateblock` in these tests. Intermediate submissions can return `inconclusive` before the branch wins. The final submission must succeed and the new tip must match the miner's exact hash.
 
@@ -153,6 +153,18 @@ Once all three processes have exited, the second miner either extends the origin
 - For a competing close, the disposable provider prepares its signed initial commitment before disconnecting. The replacement spends the same channel output. No provider reconnect or new owner signature is needed.
 - For a competing input, the provider fixture prepares a transaction back to its own wallet. It spends the provider input on the replacement branch. The owner must stop before recovery signing.
 - The extension control preserves the close block. Recovery can continue through the original relative delay and verify the exact wallet payout.
+
+The five deeper cases start with 24 confirmations of the original transaction. Only the disconnected miner changes history. It replaces 24 to 26 blocks and mines one extra block of work. It explicitly excludes all other transactions from each block, including the gap before a later spend.
+
+| Transaction on the new branch | Height relative to the original | New confirmations |
+| --- | ---: | ---: |
+| Payer coin spent back to its own wallet | 2 earlier | 27 |
+| Provider coin spent back to its own wallet | 4 later | 21 |
+| Peer commitment replacing the decision and close | 1 earlier | 26 |
+| Peer commitment replacing only the close and its descendants | 5 later | 20 |
+| Original signed payout | 3 later | 22 |
+
+Roux compares its short lookup against a rescan from the saved observation for both funding inputs. The owner must stop even if the same transaction confirms again. In the provider case the controller subsequently extends the winning branch to 289 blocks above the common ancestor. Both the monitor and the owner must reject this review as incomplete.
 
 The fixture checks the common ancestor, cumulative work, exact active bytes, active and displaced block membership and the conflicting prevout. The owner separately checks its saved blocks and wallet records. These tests preserve local data and use a never-active channel. They provide no automatic procedure for accepting a replacement branch.
 
