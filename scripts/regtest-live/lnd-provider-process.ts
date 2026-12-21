@@ -91,6 +91,7 @@ if (require.main === module && process.send) {
 			process.exit(1);
 		});
 	});
+	process.send({ ready: true });
 }
 
 function run(
@@ -98,9 +99,12 @@ function run(
 	handle: (message: Message) => Promise<unknown>
 ): Promise<void> {
 	return new Promise((resolve, reject) => {
+		const flag = ['--no-strip-types', '--no-experimental-strip-types'].find(
+			(name) => process.allowedNodeEnvironmentFlags.has(name)
+		);
 		const worker = fork(__filename, [], {
 			execArgv: [
-				'--no-strip-types',
+				...(flag ? [flag] : []),
 				'-r',
 				require.resolve('ts-node/register/transpile-only')
 			],
@@ -109,12 +113,23 @@ function run(
 			serialization: 'advanced'
 		});
 		let failure: Error | undefined;
-		const timeout = setTimeout(() => {
-			failure = new Error('Provider child timed out');
-			worker.kill('SIGKILL');
-		}, 60000);
-		worker.on('error', reject);
-		worker.on('message', (message: Message) => {
+		const deadline = (phase: string, ms: number): NodeJS.Timeout =>
+			setTimeout(() => {
+				failure = new Error('Provider child timed out during ' + phase);
+				worker.kill('SIGKILL');
+			}, ms);
+		let timeout = deadline('TypeScript startup', 120000);
+		worker.on('error', (err) => {
+			clearTimeout(timeout);
+			reject(err);
+		});
+		worker.on('message', (message: Message | { ready: true }) => {
+			if ('ready' in message) {
+				clearTimeout(timeout);
+				timeout = deadline(job.start ? 'opening' : 'recovery', 60000);
+				worker.send(job);
+				return;
+			}
 			handle(message)
 				.then((result) => {
 					if (!('review' in message)) worker.send({ result });
@@ -130,7 +145,6 @@ function run(
 			if (job.start ? signal === 'SIGKILL' : code === 0) resolve();
 			else reject(new Error('Unexpected provider exit: ' + (signal ?? code)));
 		});
-		worker.send(job);
 	});
 }
 

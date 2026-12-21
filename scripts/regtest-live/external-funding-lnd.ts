@@ -306,7 +306,6 @@ export async function runExternalFundingRegtest(
 	if (options.providerCrash)
 		assert(
 			options.recoverOffline &&
-				options.selfFund &&
 				!options.competingOpening &&
 				!options.conflict &&
 				!options.delay
@@ -353,18 +352,27 @@ export async function runExternalFundingRegtest(
 	const interrupt = (): void => {
 		for (const child of children) child.kill('SIGTERM');
 	};
-	process.once('SIGTERM', interrupt);
-	process.once('SIGINT', interrupt);
-	const file = join(root, 'provider.sqlite');
-	const storage = providerStore(file, true);
-	const provider = createInteropNode(42, storage);
-	const otherStorage = options.competingOpening
-		? providerStore(join(root, 'competitor.sqlite'), true)
-		: undefined;
-	const competitor = otherStorage
-		? createInteropNode(43, otherStorage)
-		: undefined;
+	const calls: string[] = [];
+	let fundingFinished = false;
+	const providers: ReturnType<typeof createInteropNode>[] = [];
 	let providerStopped = false;
+	function openProvider(
+		path: string,
+		id: number
+	): {
+		node: ReturnType<typeof createInteropNode>;
+		storage: ReturnType<typeof providerStore>;
+	} {
+		const storage = providerStore(path, true);
+		try {
+			const node = createInteropNode(id, storage);
+			providers.push(node);
+			return { node, storage };
+		} catch (error) {
+			storage.close();
+			throw error;
+		}
+	}
 	function start(command: string, args: string[]): ChildProcess {
 		const child = spawn(command, args, {
 			stdio: ['ignore', 'ignore', 'inherit']
@@ -375,6 +383,15 @@ export async function runExternalFundingRegtest(
 	}
 
 	try {
+		process.once('SIGTERM', interrupt);
+		process.once('SIGINT', interrupt);
+		const file = join(root, 'provider.sqlite');
+		const { node: provider, storage } = openProvider(file, 42);
+		const other = options.competingOpening
+			? openProvider(join(root, 'competitor.sqlite'), 43)
+			: undefined;
+		const competitor = other?.node;
+		const otherStorage = other?.storage;
 		mkdirSync(chain);
 		mkdirSync(receiver);
 		const corePort = await freePort();
@@ -712,11 +729,11 @@ export async function runExternalFundingRegtest(
 		const withhold = options.deadline && options.deadline !== 'mempool';
 		let signedHex: string | undefined;
 		if (options.selfFund) {
-			const calls: string[] = [];
 			const session = (proposal: IProposal): IOwnerSession => ({
 				...proposal.offer,
 				core: {
 					rpc: <T>(method: string, params: unknown[] = []): Promise<T> => {
+						checkOwnerMethod(method, fundingFinished, pruneTest);
 						if (options.expectedPayerCalls) {
 							if (method === 'lockunspent') {
 								const [id, vout] = payerPoint.split(':');
@@ -759,8 +776,7 @@ export async function runExternalFundingRegtest(
 				session(primary),
 				second && session(second)
 			);
-			if (options.expectedPayerCalls)
-				assert.deepEqual(calls, options.expectedPayerCalls);
+			fundingFinished = true;
 			if (options.checkPersistentLock) {
 				await rpc('unloadwallet', 'payer');
 				await rpc('loadwallet', 'payer');
@@ -1429,52 +1445,128 @@ export async function runExternalFundingRegtest(
 	} finally {
 		process.off('SIGTERM', interrupt);
 		process.off('SIGINT', interrupt);
-		if (!providerStopped) {
-			provider.destroy();
-			competitor?.destroy();
+		try {
+			if (!providerStopped) for (const node of providers) node.destroy();
+			for (const child of children.reverse()) await stop(child);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+			if (fundingFinished && options.expectedPayerCalls)
+				assert.deepEqual(calls, options.expectedPayerCalls);
 		}
-		for (const child of children.reverse()) await stop(child);
-		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+const ownerReads = new Set([
+	'getaddressinfo',
+	'getbestblockhash',
+	'getblock',
+	'getblockchaininfo',
+	'getblockcount',
+	'getblockhash',
+	'getblockheader',
+	'getchaintips',
+	'getconnectioncount',
+	'getpeerinfo',
+	'getrawmempool',
+	'getrawtransaction',
+	'gettxout',
+	'gettxspendingprevout',
+	'listlockunspent',
+	'testmempoolaccept'
+]);
+
+export function checkOwnerMethod(
+	method: string,
+	fundingFinished: boolean,
+	restoreHistory = false
+): void {
+	const walletWrite = [
+		'lockunspent',
+		'signrawtransactionwithwallet',
+		'sendrawtransaction'
+	].includes(method);
+	assert(
+		ownerReads.has(method) ||
+			(restoreHistory && method === 'getblockfrompeer') ||
+			(walletWrite && !fundingFinished),
+		'Unexpected payer RPC: ' + method
+	);
+}
+
+const crashStages: Record<ProviderStop, ICrashResult['stage']> = {
+	reserved: 'reserved',
+	claimed: 'reserved',
+	accepted: 'negotiating',
+	prepared: 'prepared',
+	sent: 'prepared',
+	committed: 'committed',
+	signing: 'signing',
+	'after-sign': 'signing',
+	signed: 'signed',
+	delivered: 'signed'
+};
+
+export function regtestOptions(args: string[]): IRegtestOptions {
+	assert(
+		args.includes('--run'),
+		'Pass --run to start disposable regtest nodes'
+	);
+	const flags = args.filter((flag) => flag !== '--run');
+	assert(flags.length === args.length - 1, 'Pass --run once');
+	if (!flags.length) return {};
+	const [scenario, value] = flags;
+	if (scenario === '--provider-crash') {
+		assert(
+			flags.length === 2 &&
+				Object.prototype.hasOwnProperty.call(crashStages, value),
+			'Select one valid provider crash point'
+		);
+		const crashPoint = value as ProviderStop;
+		const stage = crashStages[crashPoint];
+		return {
+			recoverOffline: true,
+			providerCrash: {
+				stop: crashPoint,
+				inspected(result): void {
+					assert.deepEqual(result, {
+						stage,
+						signatures: Number(
+							crashPoint === 'after-sign' || stage === 'signed'
+						),
+						deliveries: Number(crashPoint === 'delivered'),
+						locked: stage !== 'reserved'
+					});
+					console.log({ stop: crashPoint, ...result });
+				}
+			}
+		};
+	}
+	assert.equal(flags.length, 1, 'Select one chain scenario');
+	if (Object.prototype.hasOwnProperty.call(deadlineCases, scenario))
+		return { deadline: deadlineCases[scenario as keyof typeof deadlineCases] };
+	switch (scenario) {
+		case '--recover-offline':
+			return { recoverOffline: true };
+		case '--conflict-payer':
+			return { conflict: 'payer' };
+		case '--conflict-provider':
+			return { conflict: 'provider' };
+		case '--after-expiry':
+			return { delay: 'after-expiry' };
+		case '--before-expiry':
+			return { delay: 'before-expiry' };
+		case '--reorg-cancellation':
+			return { reorgCancellation: true, delay: 'after-expiry' };
+		default:
+			throw new Error('Unknown regtest option: ' + scenario);
 	}
 }
 
 if (require.main === module) {
-	assert(
-		process.argv.includes('--run'),
-		'Pass --run to start disposable regtest nodes'
-	);
-	const boundary = (
-		Object.keys(deadlineCases) as (keyof typeof deadlineCases)[]
-	).find((flag) => process.argv.includes(flag));
-	const scenarios = [
-		...Object.keys(deadlineCases),
-		'--after-expiry',
-		'--before-expiry',
-		'--reorg-cancellation',
-		'--conflict-payer',
-		'--conflict-provider'
-	];
-	assert(
-		scenarios.filter((flag) => process.argv.includes(flag)).length <= 1,
-		'Select one chain scenario'
-	);
-	runExternalFundingRegtest(undefined, {
-		deadline: boundary && deadlineCases[boundary],
-		recoverOffline: process.argv.includes('--recover-offline'),
-		conflict: process.argv.includes('--conflict-payer')
-			? 'payer'
-			: process.argv.includes('--conflict-provider')
-			? 'provider'
-			: undefined,
-		reorgCancellation: process.argv.includes('--reorg-cancellation'),
-		delay:
-			process.argv.includes('--after-expiry') ||
-			process.argv.includes('--reorg-cancellation')
-				? 'after-expiry'
-				: process.argv.includes('--before-expiry')
-				? 'before-expiry'
-				: undefined
-	}).catch((error) => {
+	runExternalFundingRegtest(
+		undefined,
+		regtestOptions(process.argv.slice(2))
+	).catch((error) => {
 		console.error(error);
 		process.exitCode = 1;
 	});

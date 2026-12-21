@@ -339,18 +339,22 @@ export interface IProviderReview {
 	offer?: IProviderOffer;
 }
 
-/** No signing, unlocking, peer traffic or submission on restart. */
-export async function reviewProvider(
-	store: SqliteStorage,
-	agreement: IAgreement,
-	rpc: ProviderRpc
-): Promise<IProviderReview> {
+function assertIndexed(store: SqliteStorage, agreement: IAgreement): void {
 	assert(
 		providerAgreements(store).some(
 			(entry) => entry.requestId === agreement.requestId
 		),
 		'Unindexed provider request'
 	);
+}
+
+/** No signing, unlocking, peer traffic or submission on restart. */
+export async function reviewProvider(
+	store: SqliteStorage,
+	agreement: IAgreement,
+	rpc: ProviderRpc
+): Promise<IProviderReview> {
+	assertIndexed(store, agreement);
 	const raw = readRecord(store, agreement);
 	const record: IProviderRecord = JSON.parse(raw);
 	assert.deepEqual(record.agreement, agreement);
@@ -372,6 +376,7 @@ export async function reviewProvider(
 	assert(fundingHex && providerSignedHex, 'Incomplete signed provider record');
 	await checkInputs(rpc, agreement);
 	const opening = store.transaction(() => {
+		assertIndexed(store, agreement);
 		assert.equal(readRecord(store, agreement), raw);
 		return savedOpening(store, agreement, fundingHex);
 	});

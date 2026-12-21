@@ -132,6 +132,50 @@ describe('Stock LND provider reservations', () => {
 		assert.throws(() => reserveProvider(db, original), /already reserved/);
 	});
 
+	it('rechecks the index after the wallet replies during signed recovery', async () => {
+		reserveProvider(db, original);
+		db.saveWalletData(
+			requestKey,
+			JSON.stringify({
+				agreement: original,
+				stage: 'signed',
+				fundingHex: '00',
+				providerSignedHex: '01'
+			})
+		);
+		const second = providerStore(file, false);
+		try {
+			await assert.rejects(
+				reviewProvider(
+					db,
+					original,
+					async <T>(method: string, txid: string): Promise<T> => {
+						if (method === 'getblockchaininfo')
+							return { chain: 'regtest', bestblockhash: 'tip' } as T;
+						if (method === 'listlockunspent')
+							return [original.contribution] as T;
+						assert.equal(method, 'gettxout');
+						const payer = txid === original.payer.txid;
+						if (!payer)
+							second.saveWalletData('lnd-regtest-provider:requests', '[]');
+						return {
+							bestblock: 'tip',
+							confirmations: 1,
+							value: payer ? 0.00101 : 0.0005,
+							scriptPubKey: {
+								hex: (payer ? original.payer : original.contribution)
+									.scriptPubKey
+							}
+						} as T;
+					}
+				),
+				/Unindexed provider request/
+			);
+		} finally {
+			second.close();
+		}
+	});
+
 	it('blocks a live writer if the index disappears after reservation', () => {
 		const advance = reserveProvider(db, original);
 		db.saveWalletData('lnd-regtest-provider:requests', '[]');
