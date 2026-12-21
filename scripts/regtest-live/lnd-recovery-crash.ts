@@ -11,7 +11,7 @@ export interface IExitWallet {
 }
 export interface IHistoryFixture {
 	prune(): Promise<void>;
-	connect(): Promise<number>;
+	connect(backupFirst?: boolean): Promise<number>;
 	disconnect(): Promise<void>;
 	restart(): Promise<void>;
 	/** Suspend only the disposable primary archive, keeping its socket open. */

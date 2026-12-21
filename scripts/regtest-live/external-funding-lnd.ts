@@ -401,6 +401,7 @@ export async function runExternalFundingRegtest(
 		const pruneTest = options.recoveryFork?.startsWith('fork-prune-');
 		const switchTest = options.recoveryFork?.startsWith('fork-prune-switch-');
 		const stallTest = options.recoveryFork?.startsWith('fork-prune-stall-');
+		const sharedTest = options.recoveryFork?.startsWith('fork-prune-shared-');
 		const limitedBackup = options.recoveryFork === 'fork-prune-stall-payout';
 		let pruned = false;
 		const startCore = (restore = true): ChildProcess =>
@@ -421,6 +422,7 @@ export async function runExternalFundingRegtest(
 				'-discover=0',
 				'-fallbackfee=0.00002',
 				...(pruneTest ? ['-fastprune'] : []),
+				...(sharedTest ? ['-v2transport=1'] : []),
 				...(pruned ? ['-prune=1'] : ['-txindex=1'])
 			]);
 		let coreProcess = startCore();
@@ -883,6 +885,7 @@ export async function runExternalFundingRegtest(
 				];
 				const child = start('bitcoind', [
 					...args,
+					...(sharedTest ? ['-v2transport=1'] : []),
 					...(name === 'backup-branch' && limitedBackup
 						? ['-prune=1', '-fastprune']
 						: []),
@@ -912,7 +915,7 @@ export async function runExternalFundingRegtest(
 			await waitFor('second miner to disconnect', async () =>
 				(await miner('getconnectioncount')) === 0 ? true : undefined
 			);
-			if (switchTest || stallTest) {
+			if (switchTest || stallTest || sharedTest) {
 				// A second walletless archive syncs the winning branch before pruning.
 				backupSource = await startArchive('backup-branch');
 				await backupSource('setnetworkactive', 'false');
@@ -983,28 +986,35 @@ export async function runExternalFundingRegtest(
 						assert(await canceled());
 						console.log({ lastPruned: last, priorTip: limit });
 					},
-					connect: async (): Promise<number> => {
+					connect: async (backupFirst = false): Promise<number> => {
 						assert(source && pruned);
-						await source('setnetworkactive', 'true');
-						// Identify the primary by connecting it alone. Peer IDs and
-						// connection order can change after every reconnect.
-						const primaryId = stallTest
-							? await waitFor('primary archive', async () => {
-									const peers =
-										await rpc<{ id: number; version: number }[]>('getpeerinfo');
-									return peers.length === 1 && peers[0].version > 0
-										? peers[0].id
-										: undefined;
-							  })
-							: undefined;
-						await backupSource?.('setnetworkactive', 'true');
+						if (backupFirst) assert(sharedTest && backupSource);
+						const first = backupFirst ? backupSource : source;
+						const secondArchive = backupFirst ? source : backupSource;
+						assert(first);
+						await first('setnetworkactive', 'true');
+						// Reverse the order after restart so a different archive
+						// takes the old numeric ID. Never infer order from the list.
+						const firstId =
+							stallTest || sharedTest
+								? await waitFor('first archive', async () => {
+										const peers =
+											await rpc<{ id: number; version: number }[]>(
+												'getpeerinfo'
+											);
+										return peers.length === 1 && peers[0].version > 0
+											? peers[0].id
+											: undefined;
+								  })
+								: undefined;
+						await secondArchive?.('setnetworkactive', 'true');
 						return waitFor('isolated history source', async () => {
 							const peers =
 								await rpc<{ id: number; version: number }[]>('getpeerinfo');
 							const count = backupSource ? 2 : 1;
 							assert(peers.length <= count);
 							if (peers.length === count && peers.every((p) => p.version > 0)) {
-								const id = primaryId ?? peers[0].id;
+								const id = firstId ?? peers[0].id;
 								assert(peers.some((p) => p.id === id));
 								return id;
 							}
@@ -1013,7 +1023,7 @@ export async function runExternalFundingRegtest(
 					},
 					pausePrimary: (): (() => void) => {
 						const child = primaryArchive;
-						assert(stallTest && pruned && child);
+						assert((stallTest || sharedTest) && pruned && child);
 						assert(child.kill('SIGSTOP'));
 						return () => {
 							assert(child.kill('SIGCONT'));
@@ -1030,7 +1040,7 @@ export async function runExternalFundingRegtest(
 					restart: async (): Promise<void> => {
 						assert(pruned);
 						const tip = await rpc('getbestblockhash');
-						if (forkMode === 'fork-prune-payout') {
+						if (forkMode === 'fork-prune-payout' || sharedTest) {
 							// Also cover a delivery flushed before the owner could observe it.
 							const flushed = await rpc<{ bestblock: string }>(
 								'gettxoutsetinfo',
