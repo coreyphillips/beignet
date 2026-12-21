@@ -13,7 +13,10 @@ export type RecoveryFork =
 	| 'fork-deep-payer'
 	| 'fork-deep-peer'
 	| 'fork-deep-early'
-	| 'fork-deep-payout';
+	| 'fork-deep-payout'
+	| 'fork-resume-provider'
+	| 'fork-resume-peer'
+	| 'fork-resume-payout';
 
 // Offset from the old inclusion. Negative values also replace earlier blocks.
 const shifts: Partial<Record<RecoveryFork, number>> = {
@@ -21,13 +24,17 @@ const shifts: Partial<Record<RecoveryFork, number>> = {
 	'fork-deep-payer': -2,
 	'fork-deep-peer': 5,
 	'fork-deep-early': -1,
-	'fork-deep-payout': 3
+	'fork-deep-payout': 3,
+	'fork-resume-provider': 4,
+	'fork-resume-peer': 5,
+	'fork-resume-payout': 3
 };
 type Rpc = IChainTest['rpc'];
 export interface IBranch {
 	mineOffline(): Promise<void>;
 	deliver(): Promise<void>;
 	verify(): Promise<void>;
+	changeBranch(): Promise<void>;
 }
 interface ISetup {
 	mode: RecoveryFork;
@@ -68,9 +75,13 @@ export async function prepareBranch({
 	const input =
 		mode === 'fork-input' ||
 		mode === 'fork-deep-provider' ||
-		mode === 'fork-deep-payer';
+		mode === 'fork-deep-payer' ||
+		mode === 'fork-resume-provider';
 	const extend = mode === 'fork-extend';
-	const payout = mode === 'fork-payout' || mode === 'fork-deep-payout';
+	const payout =
+		mode === 'fork-payout' ||
+		mode === 'fork-deep-payout' ||
+		mode === 'fork-resume-payout';
 	assert.equal(accepted.length, input ? 0 : payout ? 2 : 1);
 	const original = input
 		? Transaction.fromHex(await local('getrawtransaction', funding.getId()))
@@ -80,7 +91,14 @@ export async function prepareBranch({
 		original.getId(),
 		'1'
 	);
-	assert.equal(row.confirmations, shift ? 24 : input ? 6 : 1);
+	const initialDepth = mode.startsWith('fork-resume-')
+		? 306
+		: shift
+		? 24
+		: input
+		? 6
+		: 1;
+	assert.equal(row.confirmations, initialDepth);
 	const height = old.height - row.confirmations + 1;
 	assert.equal(await hashAt(local, height), row.blockhash);
 	const replacementHeight = height + shift;
@@ -105,39 +123,85 @@ export async function prepareBranch({
 		assert.equal(accepted[0].outs[index].value, 100000);
 	} else assert(spends(original, funding, 0));
 
-	const blocks: string[] = [];
+	const build = async (
+		previous: IBlock,
+		tx: Transaction,
+		at: number
+	): Promise<IBlock> => {
+		assert.equal(await miner('getconnectioncount'), 0);
+		assert.equal((await tip(miner)).hash, previous.hash);
+		if (!extend) {
+			await miner('invalidateblock', await hashAt(miner, first));
+			assert.equal(await miner('getbestblockhash'), forkPoint);
+			for (let h = first; h < at; h++)
+				await miner('generateblock', address, '[]');
+			await miner('generateblock', address, JSON.stringify([tx.toHex()]));
+		}
+		// The explicit inclusion must remove any disconnected competitor
+		// before mining a long run of empty successors.
+		assert.deepEqual(await miner('getrawmempool'), []);
+		const count = previous.height + 1 - (extend ? previous.height : at);
+		await miner('generatetoaddress', String(count), address);
+		const best = await tip(miner);
+		assert.equal(best.height, previous.height + 1);
+		assert(BigInt('0x' + best.chainwork) > BigInt('0x' + previous.chainwork));
+		return best;
+	};
+	const submit = async (previous: IBlock, best: IBlock): Promise<void> => {
+		// Only the remote miner invalidates blocks. The recovering node
+		// selects a higher-work chain from raw blocks.
+		assert.equal(await local('getbestblockhash'), previous.hash);
+		for (let h = first; h <= best.height; h++) {
+			const block = await miner<string>(
+				'getblock',
+				await hashAt(miner, h),
+				'0'
+			);
+			const result = await local<string | null>('submitblock', block).catch(
+				(error: NodeJS.ErrnoException & { signal?: string }) => {
+					throw new Error(
+						`Block ${h} submission failed (${error.signal ?? error.code})`
+					);
+				}
+			);
+			if (h < best.height && result === 'inconclusive') continue;
+			assert.equal(result, null);
+		}
+		assert.equal(await local('getbestblockhash'), best.hash);
+	};
 	let best: IBlock;
 	return {
 		mineOffline: async (): Promise<void> => {
-			assert.equal(await miner('getconnectioncount'), 0);
-			if (displaced) {
-				await miner('invalidateblock', displaced);
-				assert.equal(await miner('getbestblockhash'), forkPoint);
-			}
-			// Explicit empty blocks keep disconnected transactions out of
-			// the gap before a later inclusion and out of all successors.
-			for (let h = first; h <= old.height + 1; h++) {
-				const transactions =
-					h === replacementHeight ? [replacement.toHex()] : [];
-				await miner('generateblock', address, JSON.stringify(transactions));
-				blocks.push(await miner('getblock', await hashAt(miner, h), '0'));
-			}
-			best = await tip(miner);
-			assert.equal(best.height, old.height + 1);
-			assert(BigInt('0x' + best.chainwork) > BigInt('0x' + old.chainwork));
+			best = await build(old, replacement, replacementHeight);
 		},
-		deliver: async (): Promise<void> => {
-			// Never invalidate a block on the recovering node. It selects the
-			// higher-work branch from the raw blocks mined while it was down.
-			assert.equal(await local('getbestblockhash'), old.hash);
-			assert(blocks.length);
-			for (const [index, block] of blocks.entries()) {
-				const result = await local<string | null>('submitblock', block);
-				// An equal or shorter side branch has not been connected yet.
-				if (index + 1 < blocks.length && result === 'inconclusive') continue;
-				assert.equal(result, null);
-			}
-			assert.equal(await local('getbestblockhash'), best.hash);
+		deliver: (): Promise<void> => submit(old, best),
+		changeBranch: async (): Promise<void> => {
+			assert.equal(mode, 'fork-resume-peer');
+			const stale = await hashAt(local, replacementHeight);
+			const next = await build(best, original, height);
+			await submit(best, next);
+			assert.equal(await hashAt(local, first - 1), forkPoint);
+			const active = await hashAt(local, height);
+			assert.notEqual(active, row.blockhash);
+			const restored = await local<{
+				hex: string;
+				in_active_chain: boolean;
+				confirmations: number;
+			}>('getrawtransaction', original.getId(), '1', active);
+			assert(restored.in_active_chain && restored.hex === original.toHex());
+			assert.equal(restored.confirmations, 308);
+			const former = await local<{ in_active_chain: boolean }>(
+				'getrawtransaction',
+				replacement.getId(),
+				'1',
+				stale
+			);
+			assert.equal(former.in_active_chain, false);
+			console.log({
+				mode,
+				secondBranch: restored.confirmations,
+				formerSpendActive: former.in_active_chain
+			});
 		},
 		verify: async (): Promise<void> => {
 			assert.equal((await tip(local)).hash, best.hash);
@@ -155,7 +219,7 @@ export async function prepareBranch({
 				'Unexpected active spend'
 			);
 			assert.equal(seen.confirmations, row.confirmations + 1 - shift);
-			if (shift) assert(seen.confirmations > 12 && blocks.length > 13);
+			if (shift) assert(seen.confirmations > 12 && best.height - first >= 13);
 			const stale = await local<{ in_active_chain: boolean }>(
 				'getrawtransaction',
 				original.getId(),
@@ -177,7 +241,7 @@ export async function prepareBranch({
 				disconnected: old.height - first + 1,
 				oldDepth: row.confirmations,
 				newDepth: seen.confirmations,
-				blocks: blocks.length,
+				blocks: best.height - first + 1,
 				original: original.getId(),
 				active: replacement.getId()
 			});

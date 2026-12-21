@@ -16,6 +16,7 @@ export interface IExitFixture extends IExitWallet {
 	outage(plan: IOutage): Promise<void>;
 	includeMissing(kind: 'close' | 'sweep'): Promise<void>;
 	replace(height: number): Promise<void>;
+	changeBranch?(): Promise<void>;
 }
 
 export type ExitTest = (fixture: IExitFixture) => Promise<void>;

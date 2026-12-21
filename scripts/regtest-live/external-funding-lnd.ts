@@ -29,7 +29,7 @@ import {
 	networks,
 	Transaction
 } from 'bitcoinjs-lib';
-import { prepareBranch, RecoveryFork } from './lnd-recovery-fork';
+import { IBranch, prepareBranch, RecoveryFork } from './lnd-recovery-fork';
 import { interruptRecovery } from './lnd-recovery-outage';
 import { exerciseExit, ExitTest } from './lnd-recovery-crash';
 import {
@@ -408,9 +408,13 @@ export async function runExternalFundingRegtest(
 					'bitcoin-cli',
 					[...connection, ...args],
 					{
-						// Mining and disconnecting a full CSV window can both take
-						// longer than a single-block operation on a busy disk.
-						timeout: ['generatetoaddress', 'invalidateblock'].includes(args[0])
+						// Submitting the winning block can also disconnect and
+						// reconnect hundreds of blocks in a single RPC.
+						timeout: [
+							'generatetoaddress',
+							'invalidateblock',
+							'submitblock'
+						].includes(args[0])
 							? 120_000
 							: 30_000
 					}
@@ -652,14 +656,19 @@ export async function runExternalFundingRegtest(
 			: undefined;
 		let alternative: Transaction | undefined;
 		const forkMode = options.recoveryFork;
-		if (forkMode === 'fork-input' || forkMode === 'fork-deep-provider')
+		if (
+			forkMode === 'fork-input' ||
+			forkMode === 'fork-deep-provider' ||
+			forkMode === 'fork-resume-provider'
+		)
 			alternative = await walletFixture(rpc, tx, 'provider');
 		if (forkMode === 'fork-deep-payer')
 			alternative = await walletFixture(rpc, tx, 'payer');
 		if (
 			forkMode === 'fork-peer' ||
 			forkMode === 'fork-deep-peer' ||
-			forkMode === 'fork-deep-early'
+			forkMode === 'fork-deep-early' ||
+			forkMode === 'fork-resume-peer'
 		) {
 			// Retain the other party's initial commitment only in this isolated
 			// never-active fixture. No peer or receiver signs during the fork.
@@ -825,6 +834,7 @@ export async function runExternalFundingRegtest(
 				if (!wallets.includes(name)) await rpc('loadwallet', name);
 			}
 		};
+		let branch: IBranch | undefined;
 		const prepareOfflineBranch = async (
 			mode: RecoveryFork,
 			accepted: readonly Transaction[]
@@ -860,7 +870,7 @@ export async function runExternalFundingRegtest(
 			await waitFor('second miner to disconnect', async () =>
 				(await miner('getconnectioncount')) === 0 ? true : undefined
 			);
-			return prepareBranch({
+			branch = await prepareBranch({
 				mode,
 				local: rpc,
 				miner,
@@ -869,6 +879,7 @@ export async function runExternalFundingRegtest(
 				accepted,
 				alternative
 			});
+			return branch;
 		};
 		const runInterruptedExit = async (
 			run: ExitTest,
@@ -917,7 +928,16 @@ export async function runExternalFundingRegtest(
 						},
 						outage
 					),
-				run
+				(fixture) =>
+					run({
+						...fixture,
+						changeBranch: async () => {
+							assert(branch && forkMode === 'fork-resume-peer');
+							await branch.changeBranch();
+							await waitForTip();
+							assert(await canceled());
+						}
+					})
 			);
 			assert.equal((await lnd.listPeers()).peers.length, 0);
 		};

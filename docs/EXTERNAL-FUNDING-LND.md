@@ -145,7 +145,7 @@ The successful paths verify a confirmed 99,500 sat coin in the original receivin
 
 ## A second miner changes the chain during the outage
 
-Append `--grep fork-` to the paired recovery command for ten cases. Use `--grep fork-deep-` to run the five that change the transaction height. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
+Append `--grep fork-` to the paired recovery command for thirteen cases. Use `--grep fork-deep-` for the five cases starting at 24 confirmations and `--grep fork-resume-` for the three starting at 306. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
 
 Once all three processes have exited, the second miner either extends the original branch or replaces a block and its descendants. It produces one extra block of work. The recovering Core node first starts on its saved tip. The controller supplies the new raw blocks through `submitblock`. The primary node never calls `invalidateblock` in these tests. Intermediate submissions can return `inconclusive` before the branch wins. The final submission must succeed and the new tip must match the miner's exact hash.
 
@@ -154,7 +154,7 @@ Once all three processes have exited, the second miner either extends the origin
 - For a competing input, the provider fixture prepares a transaction back to its own wallet. It spends the provider input on the replacement branch. The owner must stop before recovery signing.
 - The extension control preserves the close block. Recovery can continue through the original relative delay and verify the exact wallet payout.
 
-The five deeper cases start with 24 confirmations of the original transaction. Only the disconnected miner changes history. It replaces 24 to 26 blocks and mines one extra block of work. It explicitly excludes all other transactions from each block, including the gap before a later spend.
+The five deeper cases start with 24 confirmations of the original transaction. Only the disconnected miner changes history. It replaces 24 to 26 blocks and mines one extra block of work. It mines empty blocks during the gap before a later spend and checks that the mempool is empty before mining successors.
 
 | Transaction on the new branch | Height relative to the original | New confirmations |
 | --- | ---: | ---: |
@@ -167,6 +167,16 @@ The five deeper cases start with 24 confirmations of the original transaction. O
 Roux compares its short lookup against a rescan from the saved observation for both funding inputs. The owner must stop even if the same transaction confirms again. In the provider case the controller subsequently extends the winning branch to 289 blocks above the common ancestor. Both the monitor and the owner must reject this review as incomplete.
 
 The fixture checks the common ancestor, cumulative work, exact active bytes, active and displaced block membership and the conflicting prevout. The owner separately checks its saved blocks and wallet records. These tests preserve local data and use a never-active channel. They provide no automatic procedure for accepting a replacement branch.
+
+### Restarting an interrupted scan
+
+Use `--grep fork-resume-` for three longer cases. The disconnected miner replaces 306 blocks with 307 while the original nodes and owner are down. It mines the selected transaction explicitly and checks that its mempool is empty before generating successors. Only the disconnected miner calls `invalidateblock`. The recovering node chooses the branch with more work.
+
+- The provider input is spent four blocks later. The controller extends the chain between owner processes. After 308 replacement blocks the competing transaction has 304 confirmations.
+- The peer close confirms five blocks later. After Roux saves the first batch and the owner exits, the miner builds another branch with 308 blocks, including the original signed close. The fixture checks that the former peer spend is stale and waits for LND to synchronize again.
+- The original signed payout moves three blocks later. The owner loses its process before and after saving the final batch. The wallet still sees the original payout, but the saved block has changed.
+
+Roux owns the private progress file. The miner receives no progress record or wallet credentials. A completed scan can explain the conflict. It cannot replace the original funding observation or authorize a payment.
 
 ## Delay confirmation until LND is about to cancel or has canceled
 
