@@ -16,7 +16,9 @@ export type RecoveryFork =
 	| 'fork-deep-payout'
 	| 'fork-resume-provider'
 	| 'fork-resume-peer'
-	| 'fork-resume-payout';
+	| 'fork-resume-payout'
+	| 'fork-prune-provider'
+	| 'fork-prune-payout';
 
 // Offset from the old inclusion. Negative values also replace earlier blocks.
 const shifts: Partial<Record<RecoveryFork, number>> = {
@@ -27,7 +29,9 @@ const shifts: Partial<Record<RecoveryFork, number>> = {
 	'fork-deep-payout': 3,
 	'fork-resume-provider': 4,
 	'fork-resume-peer': 5,
-	'fork-resume-payout': 3
+	'fork-resume-payout': 3,
+	'fork-prune-provider': 4,
+	'fork-prune-payout': 3
 };
 type Rpc = IChainTest['rpc'];
 export interface IBranch {
@@ -76,12 +80,14 @@ export async function prepareBranch({
 		mode === 'fork-input' ||
 		mode === 'fork-deep-provider' ||
 		mode === 'fork-deep-payer' ||
-		mode === 'fork-resume-provider';
+		mode === 'fork-resume-provider' ||
+		mode === 'fork-prune-provider';
 	const extend = mode === 'fork-extend';
 	const payout =
 		mode === 'fork-payout' ||
 		mode === 'fork-deep-payout' ||
-		mode === 'fork-resume-payout';
+		mode === 'fork-resume-payout' ||
+		mode === 'fork-prune-payout';
 	assert.equal(accepted.length, input ? 0 : payout ? 2 : 1);
 	const original = input
 		? Transaction.fromHex(await local('getrawtransaction', funding.getId()))
@@ -91,13 +97,14 @@ export async function prepareBranch({
 		original.getId(),
 		'1'
 	);
-	const initialDepth = mode.startsWith('fork-resume-')
-		? 306
-		: shift
-		? 24
-		: input
-		? 6
-		: 1;
+	const initialDepth =
+		mode.startsWith('fork-resume-') || mode.startsWith('fork-prune-')
+			? 306
+			: shift
+			? 24
+			: input
+			? 6
+			: 1;
 	assert.equal(row.confirmations, initialDepth);
 	const height = old.height - row.confirmations + 1;
 	assert.equal(await hashAt(local, height), row.blockhash);

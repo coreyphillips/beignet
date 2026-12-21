@@ -30,8 +30,8 @@ import {
 	Transaction
 } from 'bitcoinjs-lib';
 import { IBranch, prepareBranch, RecoveryFork } from './lnd-recovery-fork';
-import { interruptRecovery } from './lnd-recovery-outage';
-import { exerciseExit, ExitTest } from './lnd-recovery-crash';
+import { crash, interruptRecovery } from './lnd-recovery-outage';
+import { exerciseExit, ExitTest, IHistoryFixture } from './lnd-recovery-crash';
 import {
 	balance,
 	capacity,
@@ -381,6 +381,8 @@ export async function runExternalFundingRegtest(
 		const coreArgs = ['-regtest', '-datadir=' + chain, '-rpcport=' + corePort];
 
 		const syncPort = options.recoveryFork ? await freePort() : undefined;
+		const pruneTest = options.recoveryFork?.startsWith('fork-prune-');
+		let pruned = false;
 		const startCore = (restore = true): ChildProcess =>
 			start('bitcoind', [
 				...coreArgs,
@@ -398,7 +400,8 @@ export async function runExternalFundingRegtest(
 				'-dnsseed=0',
 				'-discover=0',
 				'-fallbackfee=0.00002',
-				'-txindex=1'
+				...(pruneTest ? ['-fastprune'] : []),
+				...(pruned ? ['-prune=1'] : ['-txindex=1'])
 			]);
 		let coreProcess = startCore();
 		const coreClient =
@@ -659,7 +662,8 @@ export async function runExternalFundingRegtest(
 		if (
 			forkMode === 'fork-input' ||
 			forkMode === 'fork-deep-provider' ||
-			forkMode === 'fork-resume-provider'
+			forkMode === 'fork-resume-provider' ||
+			forkMode === 'fork-prune-provider'
 		)
 			alternative = await walletFixture(rpc, tx, 'provider');
 		if (forkMode === 'fork-deep-payer')
@@ -818,6 +822,7 @@ export async function runExternalFundingRegtest(
 			assert.equal(status.chain, 'regtest');
 			await waitFor('Core mempool and transaction index', async () => {
 				const pool = await rpc<{ loaded: boolean }>('getmempoolinfo');
+				if (pruned) return pool.loaded ? true : undefined;
 				const { txindex } = await rpc<{
 					txindex?: { synced: boolean; best_block_height: number };
 				}>('getindexinfo', 'txindex');
@@ -835,6 +840,7 @@ export async function runExternalFundingRegtest(
 			}
 		};
 		let branch: IBranch | undefined;
+		let source: typeof rpc | undefined;
 		const prepareOfflineBranch = async (
 			mode: RecoveryFork,
 			accepted: readonly Transaction[]
@@ -857,6 +863,7 @@ export async function runExternalFundingRegtest(
 				'-discover=0'
 			]);
 			const miner = coreClient(args);
+			if (pruneTest) source = miner;
 			const best = await rpc<string>('getbestblockhash');
 			await miner('-rpcwait', '-rpcwaittimeout=30', 'getblockchaininfo');
 			// Import the full 2,016-block timeout before cutting the owner.
@@ -881,6 +888,78 @@ export async function runExternalFundingRegtest(
 			});
 			return branch;
 		};
+		// Only the controller has these capabilities. The owner keeps its
+		// read-only chain interface throughout pruning and restoration.
+		const history: IHistoryFixture | undefined = pruneTest
+			? {
+					prune: async (): Promise<void> => {
+						assert(source && !pruned);
+						const limit = await rpc<number>('getblockcount');
+						await mine(300);
+						await waitForTip();
+						// Bring the archive to the same tip before the original node
+						// switches to limited history. Neither peer needs a chain sync
+						// when they reconnect for individual old blocks.
+						const archive = source;
+						const tip = await rpc<string>('getbestblockhash');
+						await archive('setnetworkactive', 'true');
+						await waitFor('archive at the extended tip', async () =>
+							(await archive('getbestblockhash')) === tip ? true : undefined
+						);
+						await archive('setnetworkactive', 'false');
+						await waitFor('archive to leave', async () =>
+							(await rpc('getconnectioncount')) === 0 ? true : undefined
+						);
+						await stop(receiverProcess);
+						await stop(coreProcess);
+						assert.equal(receiverProcess.exitCode, 0);
+						assert.equal(coreProcess.exitCode, 0);
+						pruned = true;
+						await restartCore(true);
+						assert.deepEqual(await rpc('getindexinfo', 'txindex'), {});
+						const last = await rpc<number>('pruneblockchain', String(limit));
+						assert(last > limit - 307, 'Expected pruned replacement blocks');
+						await restartReceiver();
+						assert(await canceled());
+						console.log({ lastPruned: last, priorTip: limit });
+					},
+					connect: async (): Promise<number> => {
+						assert(source && pruned);
+						await source('setnetworkactive', 'true');
+						return waitFor('isolated history source', async () => {
+							const peers =
+								await rpc<{ id: number; version: number }[]>('getpeerinfo');
+							assert(peers.length <= 1);
+							if (peers[0]?.version > 0) return peers[0].id;
+							return undefined;
+						});
+					},
+					disconnect: async (): Promise<void> => {
+						assert(source && pruned);
+						await source('setnetworkactive', 'false');
+						await waitFor('history source to leave', async () =>
+							(await rpc('getconnectioncount')) === 0 ? true : undefined
+						);
+					},
+					restart: async (): Promise<void> => {
+						assert(pruned);
+						const tip = await rpc('getbestblockhash');
+						if (forkMode === 'fork-prune-payout') {
+							// Also cover a delivery flushed before the owner could observe it.
+							const flushed = await rpc<{ bestblock: string }>(
+								'gettxoutsetinfo',
+								'none'
+							);
+							assert.equal(flushed.bestblock, tip);
+						}
+						await Promise.all([crash(coreProcess), crash(receiverProcess)]);
+						await restartCore(true);
+						assert.equal(await rpc('getbestblockhash'), tip);
+						await restartReceiver();
+						assert(await canceled());
+					}
+			  }
+			: undefined;
 		const runInterruptedExit = async (
 			run: ExitTest,
 			withArchive: boolean
@@ -931,6 +1010,7 @@ export async function runExternalFundingRegtest(
 				(fixture) =>
 					run({
 						...fixture,
+						history,
 						changeBranch: async () => {
 							assert(branch && forkMode === 'fork-resume-peer');
 							await branch.changeBranch();

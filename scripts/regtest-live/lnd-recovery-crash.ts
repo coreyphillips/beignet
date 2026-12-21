@@ -9,6 +9,12 @@ export interface IExitWallet {
 	destination: string;
 	signPsbt(packet: string): Promise<string>;
 }
+export interface IHistoryFixture {
+	prune(): Promise<void>;
+	connect(): Promise<number>;
+	disconnect(): Promise<void>;
+	restart(): Promise<void>;
+}
 export interface IExitFixture extends IExitWallet {
 	archive?: string;
 	publish(hex: string): Promise<string>;
@@ -17,6 +23,7 @@ export interface IExitFixture extends IExitWallet {
 	includeMissing(kind: 'close' | 'sweep'): Promise<void>;
 	replace(height: number): Promise<void>;
 	changeBranch?(): Promise<void>;
+	history?: IHistoryFixture;
 }
 
 export type ExitTest = (fixture: IExitFixture) => Promise<void>;

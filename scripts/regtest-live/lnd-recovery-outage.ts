@@ -21,7 +21,7 @@ interface INodes extends IChainTest {
 	canceled(): Promise<boolean>;
 }
 
-async function crash(child: ChildProcess): Promise<void> {
+export async function crash(child: ChildProcess): Promise<void> {
 	assert(child.pid && child.exitCode === null && child.signalCode === null);
 	const exited = once(child, 'exit');
 	assert(child.kill('SIGKILL'));

@@ -145,7 +145,7 @@ The successful paths verify a confirmed 99,500 sat coin in the original receivin
 
 ## A second miner changes the chain during the outage
 
-Append `--grep fork-` to the paired recovery command for thirteen cases. Use `--grep fork-deep-` for the five cases starting at 24 confirmations and `--grep fork-resume-` for the three starting at 306. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
+Append `--grep fork-` to the paired recovery command for fifteen cases. Use `--grep fork-deep-` for the five cases starting at 24 confirmations and `--grep fork-resume-` for three starting at 306. Use `--grep fork-prune-` for two interrupted restorations. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
 
 Once all three processes have exited, the second miner either extends the original branch or replaces a block and its descendants. It produces one extra block of work. The recovering Core node first starts on its saved tip. The controller supplies the new raw blocks through `submitblock`. The primary node never calls `invalidateblock` in these tests. Intermediate submissions can return `inconclusive` before the branch wins. The final submission must succeed and the new tip must match the miner's exact hash.
 
@@ -177,6 +177,14 @@ Use `--grep fork-resume-` for three longer cases. The disconnected miner replace
 - The original signed payout moves three blocks later. The owner loses its process before and after saving the final batch. The wallet still sees the original payout, but the saved block has changed.
 
 Roux owns the private progress file. The miner receives no progress record or wallet credentials. A completed scan can explain the conflict. It cannot replace the original funding observation or authorize a payment.
+
+### Restoring missing blocks on the original node
+
+The two `fork-prune-` tests start with 306 confirmations. The controller verifies a 307-block replacement and adds 300 successors. After LND catches up, the fixture restarts the same disposable Core directory with manual pruning and no transaction index. Small test block files let [pruneblockchain](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/pruneblockchain/) remove the beginning of the replacement branch. The test checks the missing data through Core.
+
+The second miner retains the complete replacement blocks. The test controller reconnects that miner over loopback. It requests one later transaction block first and disconnects the source. Roux must still stop at the first earlier gap. After seven consecutive blocks arrive, fresh owners die on either side of the progress write. The controller then stops Core and LND abruptly after another delivery. It reopens the same directories, checks the tip and LND cancellation, and lets Roux determine the next missing block.
+
+The provider case must identify the competing spend with 603 confirmations. The payout case must reject the changed block with 604 confirmations while LND retains the original 99,500 sat payout. The owner cannot prune, reconnect peers or download blocks through its process interface. Restoring historical blocks does not authorize signing or publication.
 
 ## Delay confirmation until LND is about to cancel or has canceled
 
