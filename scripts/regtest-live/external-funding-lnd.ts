@@ -146,6 +146,20 @@ type RecoverOpening = (wallet: {
 } | null>;
 
 interface IRegtestOptions extends IConflictOptions, IDeadlineOptions {
+	/** Optional controls for one local interactive regtest. */
+	interactive?: {
+		beforeMining: (depth: number) => Promise<void>;
+		beforePayment: (invoice: {
+			paymentHash: string;
+			amountSat: number;
+			channelId: string;
+		}) => Promise<void>;
+		paid: (receipt: {
+			paymentHash: string;
+			feeSat: number;
+			balanceSat: number;
+		}) => void;
+	};
 	recoverOffline?: boolean;
 	requireSix?: boolean;
 	providerCrash?: {
@@ -345,6 +359,15 @@ export async function runExternalFundingRegtest(
 		!!options.conflict ||
 		!!options.deadline;
 	if (options.requireSix) assert(!offline);
+	if (options.interactive)
+		assert(
+			options.selfFund &&
+				!offline &&
+				!options.competingOpening &&
+				!options.providerCrash &&
+				!options.expectUnpublished,
+			'Interactive funding requires one online owner session'
+		);
 	const root = mkdtempSync(join(tmpdir(), 'beignet-lnd-open-'));
 	const chain = join(root, 'core');
 	const receiver = join(root, 'receiver');
@@ -1350,6 +1373,10 @@ export async function runExternalFundingRegtest(
 			assert.equal(required, options.requireSix ? 6 : 1);
 			depth = required;
 		}
+		if (options.interactive) {
+			assert.deepEqual(await rpc('getrawmempool'), [tx.getId()]);
+			await options.interactive.beforeMining(depth);
+		}
 		if (options.requireSix) {
 			await mine(1);
 			await waitForTip();
@@ -1459,14 +1486,24 @@ export async function runExternalFundingRegtest(
 			amountMsat: 1_000_000n,
 			description: 'regtest spend'
 		});
+		const paymentHash = invoice.paymentHash.toString('hex');
+		await options.interactive?.beforePayment({
+			paymentHash,
+			amountSat: 1000,
+			channelId: active.chan_id
+		});
 		const stdout = await lncli(
 			'payinvoice',
 			'--force',
 			'--json',
 			'--timeout=20s',
+			...(options.interactive
+				? ['--fee_limit=0', '--outgoing_chan_id=' + active.chan_id]
+				: []),
 			invoice.bolt11
 		).catch((err) => {
-			if (err.stdout) console.error('Payment response', err.stdout);
+			if (err.stdout && !options.interactive)
+				console.error('Payment response', err.stdout);
 			throw err;
 		});
 		const payment = JSON.parse(stdout);
@@ -1478,11 +1515,27 @@ export async function runExternalFundingRegtest(
 		);
 		assert.equal(paid.confirmations, depth);
 		assert.equal(payment.value_sat, '1000');
-		assert.equal(payment.payment_hash, invoice.paymentHash.toString('hex'));
-		assert.equal(
-			(await lnd.listChannels()).channels[0].local_balance,
-			String(balance - 1000)
+		assert.equal(payment.payment_hash, paymentHash);
+		const current = (await lnd.listChannels()).channels.find(
+			(row) => row.channel_point === point
 		);
+		assert.equal(current?.local_balance, String(balance - 1000));
+		if (options.interactive) {
+			const successful = payment.htlcs.filter(
+				(part: { status: string }) => part.status === 'SUCCEEDED'
+			);
+			assert.equal(successful.length, 1);
+			const { hops } = successful[0].route;
+			assert.equal(hops.length, 1);
+			assert.equal(hops[0].chan_id, active.chan_id);
+			assert.equal(hops[0].pub_key, provider.getNodeId());
+			assert.equal(payment.fee_msat, '0');
+			options.interactive.paid({
+				paymentHash,
+				feeSat: 0,
+				balanceSat: Number(current.local_balance)
+			});
+		}
 		console.log({
 			point,
 			capacity,

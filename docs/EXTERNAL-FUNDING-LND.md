@@ -2,6 +2,14 @@
 
 A Beignet opener and an external Bitcoin wallet can fund a channel to LND in one transaction. LND accepts an ordinary v1 anchor channel. The recipient can spend the initial balance after activation. This is a regtest experiment for [#2280](https://github.com/coreyphillips/beignet/issues/2280). There is no new payment method in the daemon or change to `bgnq`.
 
+## Try the connected web flow
+
+The [Roux Web walkthrough](https://github.com/coreyphillips/roux-web/blob/feat/channel-funding-preview/docs/channel-regtest.md) uses this same disposable fixture. The owner reviews the exact opening through Roux before the payer signs. The controller pauses with one funding transaction in the mempool, then again with a direct invoice once stock LND reports the channel active. Only the controller can mine blocks or invoke `lncli`.
+
+The interactive payment specifies the outgoing channel and zero fee limit. The fixture checks the payment hash, amount, fee, successful hop, provider identity and new local balance on the original channel point. The ordinary CLI cases still run unattended. The interactive hooks reject offline, competing and provider interruption cases.
+
+This is a local interoperability test. See the [mainnet pilot assessment](https://github.com/coreyphillips/roux/blob/feat/lnd-channel-receive/docs/lnd-pilot.md) before considering any live use.
+
 ## Reproduce the opening
 
 Install the development dependencies and the optional `better-sqlite3` native binding for your Node version. This experiment uses Beignet’s SQLite channel store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and LND v0.21.0-beta built with the standard `routerrpc` and `walletrpc` tags. The recovery setup and the companion Roux tests use WalletKit.

@@ -32,6 +32,30 @@ describe('Disposable LND opening harness', () => {
 			'after-sign'
 		);
 	});
+	it('keeps interactive funding separate from offline and competing cases', async () => {
+		const unexpected = async (): Promise<never> =>
+			assert.fail('Unexpected action');
+		const interactive = {
+			beforeMining: unexpected,
+			beforePayment: unexpected,
+			paid: (): never => assert.fail('Unexpected receipt')
+		};
+		for (const options of [
+			{ interactive },
+			{ interactive, selfFund: unexpected, recoverOffline: true },
+			{
+				interactive,
+				selfFund: unexpected,
+				competingOpening: true,
+				recoverOffline: true,
+				expectUnpublished: true
+			}
+		])
+			await assert.rejects(
+				runExternalFundingRegtest(undefined, options),
+				/one online owner session/
+			);
+	});
 	it('limits wallet writes to funding and permits only the history fixture to fetch blocks', () => {
 		for (const method of [
 			'lockunspent',
