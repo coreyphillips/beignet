@@ -18,7 +18,9 @@ export type RecoveryFork =
 	| 'fork-resume-peer'
 	| 'fork-resume-payout'
 	| 'fork-prune-provider'
-	| 'fork-prune-payout';
+	| 'fork-prune-payout'
+	| 'fork-prune-switch-provider'
+	| 'fork-prune-switch-payout';
 
 // Offset from the old inclusion. Negative values also replace earlier blocks.
 const shifts: Partial<Record<RecoveryFork, number>> = {
@@ -31,7 +33,9 @@ const shifts: Partial<Record<RecoveryFork, number>> = {
 	'fork-resume-peer': 5,
 	'fork-resume-payout': 3,
 	'fork-prune-provider': 4,
-	'fork-prune-payout': 3
+	'fork-prune-payout': 3,
+	'fork-prune-switch-provider': 280,
+	'fork-prune-switch-payout': 3
 };
 type Rpc = IChainTest['rpc'];
 export interface IBranch {
@@ -48,6 +52,7 @@ interface ISetup {
 	funding: Transaction;
 	accepted: readonly Transaction[];
 	alternative?: Transaction;
+	successor?: Transaction;
 }
 interface IBlock {
 	hash: string;
@@ -70,7 +75,8 @@ export async function prepareBranch({
 	address,
 	funding,
 	accepted,
-	alternative
+	alternative,
+	successor
 }: ISetup): Promise<IBranch> {
 	const old = await tip(local);
 	assert.equal((await tip(miner)).hash, old.hash);
@@ -81,13 +87,15 @@ export async function prepareBranch({
 		mode === 'fork-deep-provider' ||
 		mode === 'fork-deep-payer' ||
 		mode === 'fork-resume-provider' ||
-		mode === 'fork-prune-provider';
+		mode === 'fork-prune-provider' ||
+		mode === 'fork-prune-switch-provider';
 	const extend = mode === 'fork-extend';
 	const payout =
 		mode === 'fork-payout' ||
 		mode === 'fork-deep-payout' ||
 		mode === 'fork-resume-payout' ||
-		mode === 'fork-prune-payout';
+		mode === 'fork-prune-payout' ||
+		mode === 'fork-prune-switch-payout';
 	assert.equal(accepted.length, input ? 0 : payout ? 2 : 1);
 	const original = input
 		? Transaction.fromHex(await local('getrawtransaction', funding.getId()))
@@ -154,11 +162,15 @@ export async function prepareBranch({
 		assert(BigInt('0x' + best.chainwork) > BigInt('0x' + previous.chainwork));
 		return best;
 	};
-	const submit = async (previous: IBlock, best: IBlock): Promise<void> => {
+	const submit = async (
+		previous: IBlock,
+		best: IBlock,
+		start = first
+	): Promise<void> => {
 		// Only the remote miner invalidates blocks. The recovering node
 		// selects a higher-work chain from raw blocks.
 		assert.equal(await local('getbestblockhash'), previous.hash);
-		for (let h = first; h <= best.height; h++) {
+		for (let h = start; h <= best.height; h++) {
 			const block = await miner<string>(
 				'getblock',
 				await hashAt(miner, h),
@@ -176,6 +188,74 @@ export async function prepareBranch({
 		}
 		assert.equal(await local('getbestblockhash'), best.hash);
 	};
+	// The pruned node can only switch where it still has undo data.
+	// Keep the gap in the shared prefix, but replace the spender or the tip.
+	const switchDuringRestore = async (): Promise<void> => {
+		const previous = await tip(local);
+		assert.equal((await tip(miner)).hash, previous.hash);
+		assert.equal(await local('getconnectioncount'), 0);
+		assert.equal(await miner('getconnectioncount'), 0);
+		const start = input ? replacementHeight : previous.height - 11;
+		const join = await hashAt(local, start - 1);
+		const stale = await hashAt(local, start);
+		const { pruned, pruneheight } = await local<{
+			pruned: boolean;
+			pruneheight: number;
+		}>('getblockchaininfo');
+		assert(pruned && start > pruneheight);
+		await miner('invalidateblock', stale);
+		assert.equal(await miner('getbestblockhash'), join);
+		if (input) {
+			assert(successor && alternative);
+			assert.notEqual(successor.getId(), alternative.getId());
+			assert.equal(successor.ins.length, 1);
+			assert(successor.ins[0].hash.equals(alternative.ins[0].hash));
+			assert.equal(successor.ins[0].index, alternative.ins[0].index);
+			for (let h = start; h < start + 3; h++)
+				await miner('generateblock', address, '[]');
+			await miner(
+				'generateblock',
+				address,
+				JSON.stringify([successor.toHex()])
+			);
+		}
+		assert.deepEqual(await miner('getrawmempool'), []);
+		await miner(
+			'generatetoaddress',
+			String(previous.height + 1 - (await tip(miner)).height),
+			address
+		);
+		const next = await tip(miner);
+		assert.equal(next.height, previous.height + 1);
+		assert(BigInt('0x' + next.chainwork) > BigInt('0x' + previous.chainwork));
+		await submit(previous, next, start);
+		assert.equal(await hashAt(local, start - 1), join);
+		assert.notEqual(await hashAt(local, start), stale);
+		assert.equal(
+			(await local<{ confirmations: number }>('getblockheader', previous.hash))
+				.confirmations,
+			-1
+		);
+		const active = await hashAt(
+			local,
+			successor ? start + 3 : replacementHeight
+		);
+		const tx = successor ?? replacement;
+		const restored = await local<{
+			in_active_chain: boolean;
+			hex: string;
+			confirmations: number;
+		}>('getrawtransaction', tx.getId(), '1', active);
+		assert(restored.in_active_chain && restored.hex === tx.toHex());
+		if (successor)
+			assert.equal(await local('gettxout', replacement.getId(), '0'), null);
+		console.log({
+			mode,
+			disconnectedDuringRestore: previous.height - start + 1,
+			activeHeight: next.height,
+			confirmed: restored.confirmations
+		});
+	};
 	let best: IBlock;
 	return {
 		mineOffline: async (): Promise<void> => {
@@ -183,6 +263,7 @@ export async function prepareBranch({
 		},
 		deliver: (): Promise<void> => submit(old, best),
 		changeBranch: async (): Promise<void> => {
+			if (mode.startsWith('fork-prune-switch-')) return switchDuringRestore();
 			assert.equal(mode, 'fork-resume-peer');
 			const stale = await hashAt(local, replacementHeight);
 			const next = await build(best, original, height);

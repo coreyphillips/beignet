@@ -382,6 +382,7 @@ export async function runExternalFundingRegtest(
 
 		const syncPort = options.recoveryFork ? await freePort() : undefined;
 		const pruneTest = options.recoveryFork?.startsWith('fork-prune-');
+		const switchTest = options.recoveryFork?.startsWith('fork-prune-switch-');
 		let pruned = false;
 		const startCore = (restore = true): ChildProcess =>
 			start('bitcoind', [
@@ -663,9 +664,16 @@ export async function runExternalFundingRegtest(
 			forkMode === 'fork-input' ||
 			forkMode === 'fork-deep-provider' ||
 			forkMode === 'fork-resume-provider' ||
-			forkMode === 'fork-prune-provider'
+			forkMode === 'fork-prune-provider' ||
+			forkMode === 'fork-prune-switch-provider'
 		)
 			alternative = await walletFixture(rpc, tx, 'provider');
+		// The separate fixture wallet prepares both mutually exclusive spends
+		// before the owner signs. Restoration has no signing capability.
+		const successor =
+			forkMode === 'fork-prune-switch-provider'
+				? await walletFixture(rpc, tx, 'provider')
+				: undefined;
 		if (forkMode === 'fork-deep-payer')
 			alternative = await walletFixture(rpc, tx, 'payer');
 		if (
@@ -841,31 +849,36 @@ export async function runExternalFundingRegtest(
 		};
 		let branch: IBranch | undefined;
 		let source: typeof rpc | undefined;
+		let backupSource: typeof rpc | undefined;
 		const prepareOfflineBranch = async (
 			mode: RecoveryFork,
 			accepted: readonly Transaction[]
 		): ReturnType<typeof prepareBranch> => {
 			assert(syncPort && providerStopped);
-			const dir = join(root, 'branch');
-			mkdirSync(dir);
-			const args = [
-				'-regtest',
-				'-datadir=' + dir,
-				'-rpcport=' + (await freePort())
-			];
-			start('bitcoind', [
-				...args,
-				'-server',
-				'-listen=0',
-				'-connect=' + host + ':' + syncPort,
-				'-disablewallet',
-				'-dnsseed=0',
-				'-discover=0'
-			]);
-			const miner = coreClient(args);
+			const startArchive = async (name: string): Promise<typeof rpc> => {
+				const dir = join(root, name);
+				mkdirSync(dir);
+				const args = [
+					'-regtest',
+					'-datadir=' + dir,
+					'-rpcport=' + (await freePort())
+				];
+				start('bitcoind', [
+					...args,
+					'-server',
+					'-listen=0',
+					'-connect=' + host + ':' + syncPort,
+					'-disablewallet',
+					'-dnsseed=0',
+					'-discover=0'
+				]);
+				const archive = coreClient(args);
+				await archive('-rpcwait', '-rpcwaittimeout=30', 'getblockchaininfo');
+				return archive;
+			};
+			const miner = await startArchive('branch');
 			if (pruneTest) source = miner;
 			const best = await rpc<string>('getbestblockhash');
-			await miner('-rpcwait', '-rpcwaittimeout=30', 'getblockchaininfo');
 			// Import the full 2,016-block timeout before cutting the owner.
 			await waitFor(
 				'second miner to sync',
@@ -877,6 +890,11 @@ export async function runExternalFundingRegtest(
 			await waitFor('second miner to disconnect', async () =>
 				(await miner('getconnectioncount')) === 0 ? true : undefined
 			);
+			if (switchTest) {
+				// A second walletless archive syncs the winning branch before pruning.
+				backupSource = await startArchive('backup-branch');
+				await backupSource('setnetworkactive', 'false');
+			}
 			branch = await prepareBranch({
 				mode,
 				local: rpc,
@@ -884,7 +902,8 @@ export async function runExternalFundingRegtest(
 				address: seedAddress,
 				funding: tx,
 				accepted,
-				alternative
+				alternative,
+				successor
 			});
 			return branch;
 		};
@@ -900,13 +919,21 @@ export async function runExternalFundingRegtest(
 						// Bring the archive to the same tip before the original node
 						// switches to limited history. Neither peer needs a chain sync
 						// when they reconnect for individual old blocks.
-						const archive = source;
 						const tip = await rpc<string>('getbestblockhash');
-						await archive('setnetworkactive', 'true');
-						await waitFor('archive at the extended tip', async () =>
-							(await archive('getbestblockhash')) === tip ? true : undefined
-						);
-						await archive('setnetworkactive', 'false');
+						for (const archive of backupSource
+							? [source, backupSource]
+							: [source]) {
+							await archive('setnetworkactive', 'true');
+							await waitFor(
+								'archive at the extended tip',
+								async () =>
+									(await archive('getbestblockhash')) === tip
+										? true
+										: undefined,
+								75_000
+							);
+							await archive('setnetworkactive', 'false');
+						}
 						await waitFor('archive to leave', async () =>
 							(await rpc('getconnectioncount')) === 0 ? true : undefined
 						);
@@ -926,17 +953,21 @@ export async function runExternalFundingRegtest(
 					connect: async (): Promise<number> => {
 						assert(source && pruned);
 						await source('setnetworkactive', 'true');
+						await backupSource?.('setnetworkactive', 'true');
 						return waitFor('isolated history source', async () => {
 							const peers =
 								await rpc<{ id: number; version: number }[]>('getpeerinfo');
-							assert(peers.length <= 1);
-							if (peers[0]?.version > 0) return peers[0].id;
+							const count = backupSource ? 2 : 1;
+							assert(peers.length <= count);
+							if (peers.length === count && peers.every((p) => p.version > 0))
+								return peers[0].id;
 							return undefined;
 						});
 					},
 					disconnect: async (): Promise<void> => {
 						assert(source && pruned);
 						await source('setnetworkactive', 'false');
+						await backupSource?.('setnetworkactive', 'false');
 						await waitFor('history source to leave', async () =>
 							(await rpc('getconnectioncount')) === 0 ? true : undefined
 						);
@@ -1012,7 +1043,8 @@ export async function runExternalFundingRegtest(
 						...fixture,
 						history,
 						changeBranch: async () => {
-							assert(branch && forkMode === 'fork-resume-peer');
+							assert(branch && (forkMode === 'fork-resume-peer' || switchTest));
+							if (switchTest) backupSource = undefined;
 							await branch.changeBranch();
 							await waitForTip();
 							assert(await canceled());
