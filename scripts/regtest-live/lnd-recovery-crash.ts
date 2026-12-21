@@ -28,7 +28,7 @@ export async function exerciseExit(
 	archive: string | undefined,
 	mine: (blocks: number) => Promise<unknown>,
 	coin: (sweep: Transaction) => Promise<void>,
-	outage: (plan: IOutage) => Promise<void>,
+	outage: (plan: IOutage, accepted: readonly Transaction[]) => Promise<void>,
 	run: ExitTest
 ): Promise<void> {
 	const accepted: Transaction[] = [];
@@ -78,7 +78,7 @@ export async function exerciseExit(
 			return wallet.signPsbt(packet);
 		},
 		mine: advance,
-		outage,
+		outage: (plan) => outage(plan, accepted),
 		// A separate miner retained the exact accepted bytes. The owner
 		// cannot supply a transaction here or call this through IPC.
 		includeMissing: async (kind) => {

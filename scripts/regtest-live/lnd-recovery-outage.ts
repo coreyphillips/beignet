@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import type { IBranch } from './lnd-recovery-fork';
 import type { IChainTest } from './lnd-funding-chain';
 
 export interface IOutage {
@@ -12,6 +13,7 @@ export interface IOutage {
 }
 
 interface INodes extends IChainTest {
+	prepareBranch?: () => Promise<IBranch>;
 	core: ChildProcess;
 	receiver: ChildProcess;
 	startCore(restore: boolean): Promise<void>;
@@ -59,12 +61,15 @@ export async function interruptRecovery(
 		if (restore) await rpc('savemempool');
 	}
 
+	const branch = await nodes.prepareBranch?.();
+	if (branch) assert(scope === 'both' && ids.length === 0);
 	// Signal every selected child before waiting for any of them to exit.
 	await Promise.all([
 		stopOwner(),
 		...(restartCore ? [crash(core)] : []),
 		...(restartLnd ? [crash(receiver)] : [])
 	]);
+	await branch?.mineOffline();
 	if (restartCore) {
 		await probe('core');
 		await nodes.startCore(restore);
@@ -81,9 +86,11 @@ export async function interruptRecovery(
 		);
 		await probe('backend');
 	}
+	await branch?.deliver();
 	await nodes.startReceiver();
 	await nodes.waitForTip();
 	assert(await nodes.canceled());
+	if (branch) return branch.verify();
 	const current = await rpc<typeof original>(
 		'getrawtransaction',
 		funding.getId(),

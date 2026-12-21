@@ -143,6 +143,19 @@ Before stopping Core, the controller flushes confirmed chain state with `gettxou
 
 The successful paths verify a confirmed 99,500 sat coin in the original receiving wallet. These cases vary process availability and mempool persistence while preserving the confirmed chain and local records. They give no guarantee of later inclusion or recovery from lost storage.
 
+## A second miner changes the chain during the outage
+
+Append `--grep fork-` to the paired recovery command for five cases. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
+
+Once all three processes have exited, the second miner either extends the original branch or replaces a block and its descendants. It produces one extra block of work. The recovering Core node first starts on its saved tip. The controller supplies the new raw blocks through `submitblock`. The primary node never calls `invalidateblock` in these tests. Intermediate submissions can return `inconclusive` before the branch wins. The final submission must succeed and the new tip must match the miner's exact hash.
+
+- Two forks include the original witnessed close or sweep again at the same height. The owner must reject the changed block hash even though depth increased.
+- For a competing close, the disposable provider prepares its signed initial commitment before disconnecting. The replacement spends the same channel output. No provider reconnect or new owner signature is needed.
+- For a competing input, the provider fixture prepares a transaction back to its own wallet. It spends the provider input on the replacement branch. The owner must stop before recovery signing.
+- The extension control preserves the close block. Recovery can continue through the original relative delay and verify the exact wallet payout.
+
+The fixture checks the common ancestor, cumulative work, exact active bytes, active and displaced block membership and the conflicting prevout. The owner separately checks its saved blocks and wallet records. These tests preserve local data and use a never-active channel. They provide no automatic procedure for accepting a replacement branch.
+
 ## Delay confirmation until LND is about to cancel or has canceled
 
 Run each case separately. Allow several minutes for each run.
@@ -227,4 +240,4 @@ A helper on the receiving device can check more without changing LND. The option
 
 A payer who controls the receiving node can obtain those facts locally. A third party needs an independently authenticated binding to the recipient. For example, a local helper could attest to a fresh request only after the checks above, binding both identities, network, nonce, expiry, terms and exact transaction. A generic node message signature alone only authenticates a statement. A passive recipient's URI gives the payer no such binding. This experiment provides no general proof for that case.
 
-The test controls both wallets and both nodes. It uses fresh test keys, two confirmed inputs, one output, a fixed fee and no change. The provider must participate through commitment exchange and its input signature. LND restarts are orderly and keep its database intact. The owner crash tests terminate the separate Roux process abruptly. The forks use a single isolated miner. The harness does not exercise public relay policies, competing miners, data loss, machine failure or a previously active channel with updated commitments. Do not use this harness to authorize real spends. A standard v2 open omits the push. If dual funding was negotiated, reject this mode.
+The test controls both wallets and both nodes. It uses fresh test keys, two confirmed inputs, one output, a fixed fee and no change. The provider must participate through commitment exchange and its input signature. The outage tests kill selected processes and keep their data directories intact. The offline fork tests use a second isolated miner. The harness does not exercise public relay policies, public mining competition, data loss, machine failure or a previously active channel with updated commitments. Do not use this harness to authorize real spends. A standard v2 open omits the push. If dual funding was negotiated, reject this mode.

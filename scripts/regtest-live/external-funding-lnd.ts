@@ -29,6 +29,7 @@ import {
 	networks,
 	Transaction
 } from 'bitcoinjs-lib';
+import { prepareBranch, RecoveryFork } from './lnd-recovery-fork';
 import { interruptRecovery } from './lnd-recovery-outage';
 import { exerciseExit, ExitTest } from './lnd-recovery-crash';
 import {
@@ -77,9 +78,10 @@ async function freePort(): Promise<number> {
 
 async function waitFor<T>(
 	name: string,
-	read: () => Promise<T | undefined>
+	read: () => Promise<T | undefined>,
+	timeoutMs = 30_000
 ): Promise<T> {
-	const deadline = Date.now() + 30_000;
+	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		const value = await read();
 		if (value !== undefined) return value;
@@ -165,6 +167,7 @@ interface IRegtestOptions extends IConflictOptions, IDeadlineOptions {
 	) => Promise<void>;
 	recoverCanceled?: RecoverOpening;
 	crashExit?: ExitTest;
+	recoveryFork?: RecoveryFork;
 	/** Only a disposable, stopped receiver. A trusted local reader must
 	 * finish synchronously before the descriptor is closed and LND restarts. */
 	inspectHistory?: (fd: number) => RecoverOpening | undefined;
@@ -313,6 +316,8 @@ export async function runExternalFundingRegtest(
 	if (options.competingOpening)
 		assert(options.expectUnpublished && options.recoverOffline);
 	assert(!(options.conflict && options.delay), 'Select one chain scenario');
+	if (options.recoveryFork)
+		assert(options.crashExit && !options.providerCrash && !options.conflict);
 	if (options.crashExit) {
 		assert(
 			options.selfFund &&
@@ -375,12 +380,20 @@ export async function runExternalFundingRegtest(
 		const corePort = await freePort();
 		const coreArgs = ['-regtest', '-datadir=' + chain, '-rpcport=' + corePort];
 
+		const syncPort = options.recoveryFork ? await freePort() : undefined;
 		const startCore = (restore = true): ChildProcess =>
 			start('bitcoind', [
 				...coreArgs,
 				...(restore ? [] : ['-persistmempool=0']),
 				'-server',
-				'-listen=0',
+				...(syncPort
+					? [
+							'-listen=1',
+							'-listenonion=0',
+							'-bind=' + host + ':' + syncPort,
+							'-port=' + syncPort
+					  ]
+					: ['-listen=0']),
 				'-connect=0',
 				'-dnsseed=0',
 				'-discover=0',
@@ -388,23 +401,30 @@ export async function runExternalFundingRegtest(
 				'-txindex=1'
 			]);
 		let coreProcess = startCore();
-		const rpc = async <T>(...args: string[]): Promise<T> => {
-			const { stdout } = await execute('bitcoin-cli', [...coreArgs, ...args], {
-				// Mining and disconnecting a full CSV window can both take
-				// longer than a single-block operation on a busy disk.
-				timeout: ['generatetoaddress', 'invalidateblock'].includes(args[0])
-					? 120_000
-					: 30_000
-			});
-			const raw = stdout.trim();
-			// bitcoin-cli prints nothing for a JSON null (e.g. a spent output).
-			if (!raw) return null as T;
-			try {
-				return JSON.parse(raw);
-			} catch {
-				return raw as T;
-			}
-		};
+		const coreClient =
+			(connection: string[]) =>
+			async <T>(...args: string[]): Promise<T> => {
+				const { stdout } = await execute(
+					'bitcoin-cli',
+					[...connection, ...args],
+					{
+						// Mining and disconnecting a full CSV window can both take
+						// longer than a single-block operation on a busy disk.
+						timeout: ['generatetoaddress', 'invalidateblock'].includes(args[0])
+							? 120_000
+							: 30_000
+					}
+				);
+				const raw = stdout.trim();
+				// bitcoin-cli prints nothing for a JSON null (e.g. a spent output).
+				if (!raw) return null as T;
+				try {
+					return JSON.parse(raw);
+				} catch {
+					return raw as T;
+				}
+			};
+		const rpc = coreClient(coreArgs);
 		const info = await rpc<{ chain: string }>(
 			'-rpcwait',
 			'-rpcwaittimeout=20',
@@ -630,6 +650,23 @@ export async function runExternalFundingRegtest(
 		const alternate = options.conflict
 			? await walletFixture(rpc, tx, options.conflict)
 			: undefined;
+		let alternative: Transaction | undefined;
+		if (options.recoveryFork === 'fork-input')
+			alternative = await walletFixture(rpc, tx, 'provider');
+		if (options.recoveryFork === 'fork-peer') {
+			// Retain the other party's initial commitment only in this isolated
+			// never-active fixture. No peer or receiver signs during the fork.
+			const channel = provider.getChannelManager().getChannel(channelId);
+			const signer = channel?.getSigner();
+			assert(channel && signer);
+			const plan = channel.prepareForceClose(signer);
+			assert(plan.ok, 'Missing initial provider commitment');
+			alternative = Transaction.fromBuffer(plan.commitmentTx);
+			assert.equal(
+				alternative.getId(),
+				Transaction.fromHex(offer.evidence.commitmentHex).getId()
+			);
+		}
 		if (offline) {
 			if (!providerStopped) provider.destroy();
 			competitor?.destroy();
@@ -781,6 +818,52 @@ export async function runExternalFundingRegtest(
 				if (!wallets.includes(name)) await rpc('loadwallet', name);
 			}
 		};
+		const prepareOfflineBranch = async (
+			mode: RecoveryFork,
+			accepted: readonly Transaction[]
+		): ReturnType<typeof prepareBranch> => {
+			assert(syncPort && providerStopped);
+			const dir = join(root, 'branch');
+			mkdirSync(dir);
+			const args = [
+				'-regtest',
+				'-datadir=' + dir,
+				'-rpcport=' + (await freePort())
+			];
+			start('bitcoind', [
+				...args,
+				'-server',
+				'-listen=0',
+				'-connect=' + host + ':' + syncPort,
+				'-disablewallet',
+				'-dnsseed=0',
+				'-discover=0'
+			]);
+			const miner = coreClient(args);
+			const best = await rpc<string>('getbestblockhash');
+			await miner('-rpcwait', '-rpcwaittimeout=30', 'getblockchaininfo');
+			// Import the full 2,016-block timeout before cutting the owner.
+			await waitFor(
+				'second miner to sync',
+				async () =>
+					(await miner('getbestblockhash')) === best ? true : undefined,
+				75_000
+			);
+			await miner('setnetworkactive', 'false');
+			await waitFor('second miner to disconnect', async () =>
+				(await miner('getconnectioncount')) === 0 ? true : undefined
+			);
+			return prepareBranch({
+				mode,
+				local: rpc,
+				miner,
+				address: seedAddress,
+				funding: tx,
+				accepted,
+				alternative
+			});
+		};
+		const forkMode = options.recoveryFork;
 		const runInterruptedExit = async (
 			run: ExitTest,
 			withArchive: boolean
@@ -810,9 +893,13 @@ export async function runExternalFundingRegtest(
 				archive,
 				mine,
 				(sweep) => assertWalletCoin(lncli, sweep),
-				(outage) =>
+				(outage, accepted) =>
 					interruptRecovery(
 						{
+							prepareBranch: forkMode
+								? (): ReturnType<typeof prepareBranch> =>
+										prepareOfflineBranch(forkMode, accepted)
+								: undefined,
 							rpc,
 							waitForTip,
 							funding: tx,
