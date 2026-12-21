@@ -24,7 +24,9 @@ export type RecoveryFork =
 	| 'fork-prune-stall-provider'
 	| 'fork-prune-stall-payout'
 	| 'fork-prune-shared-provider'
-	| 'fork-prune-shared-payout';
+	| 'fork-prune-shared-payout'
+	| 'fork-prune-shared-restore-provider'
+	| 'fork-prune-shared-restore-payout';
 
 // Offset from the old inclusion. Negative values also replace earlier blocks.
 const shifts: Partial<Record<RecoveryFork, number>> = {
@@ -43,7 +45,9 @@ const shifts: Partial<Record<RecoveryFork, number>> = {
 	'fork-prune-stall-provider': 4,
 	'fork-prune-stall-payout': 3,
 	'fork-prune-shared-provider': 4,
-	'fork-prune-shared-payout': 3
+	'fork-prune-shared-payout': 3,
+	'fork-prune-shared-restore-provider': 4,
+	'fork-prune-shared-restore-payout': 3
 };
 type Rpc = IChainTest['rpc'];
 export interface IBranch {

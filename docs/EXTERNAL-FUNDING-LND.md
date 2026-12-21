@@ -147,7 +147,7 @@ The successful paths verify a confirmed 99,500 sat coin in the original receivin
 
 ## A second miner changes the chain during the outage
 
-Append `--grep fork-` to the paired recovery command for twenty-one cases. Use `--grep fork-deep-` for the five cases starting at 24 confirmations and `--grep fork-resume-` for three starting at 306. Use `--grep fork-prune-` for eight interrupted restorations, including two with another chain change, two with stalled sources and two with concurrent requesters. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
+Append `--grep fork-` to the paired recovery command for twenty-three cases. Use `--grep fork-deep-` for the five cases starting at 24 confirmations and `--grep fork-resume-` for three starting at 306. Use `--grep fork-prune-` for ten interrupted restorations, including two with another chain change, two with stalled sources and four with concurrent requesters. Only these cases bind a local regtest peer port. A [second miner](../scripts/regtest-live/lnd-recovery-fork.ts) with its own data directory and no wallet catches up over loopback. It disables networking and verifies the original tip before the controller kills the owner, primary Core node and LND.
 
 Once all three processes have exited, the second miner either extends the original branch or replaces a block and its descendants. It produces one extra block of work. The recovering Core node first starts on its saved tip. The controller supplies the new raw blocks through `submitblock`. The primary node never calls `invalidateblock` in these tests. Intermediate submissions can return `inconclusive` before the branch wins. The final submission must succeed and the new tip must match the miner's exact hash.
 
@@ -216,6 +216,13 @@ Run `--grep fork-prune-shared-` on the paired recovery suite. The controller syn
 
 - `fork-prune-shared-provider` keeps the primary connected but paused. After Core schedules the winner's request, the controller kills the requester before it receives the reply. The block arrives when the source resumes. No second request is needed.
 - `fork-prune-shared-payout` kills the winner after it saves the attempt and before dispatch. The controller flushes the first seven blocks, restarts Core and LND, and connects the backup first. The old peer ID now belongs to a different v2 session. The stale decision must cause zero downloads. A new selection can restore the block.
+
+Use `--grep fork-prune-shared-restore-` for two runs that change the request directory after Roux saves the winner's attempt. Each run uses a separate trusted sibling for the attempt history and locks. The controller checks that repair is blocked while the winner holds its lock.
+
+- `fork-prune-shared-restore-provider` removes the directory from its original path with a download in flight. After the winner dies, repair preserves the attempt. The paused archive supplies block 2,131 without a repeat request.
+- `fork-prune-shared-restore-payout` restores an earlier request file in place, then substitutes a copy of the latest directory after the crash. Neither can authorize a download. After repair, the old selection fails even before Core restarts. Only a fresh choice can request block 2,281.
+
+Repair requires an intact, current sibling. If both records are rolled back together, the local files alone cannot establish freshness. Only the disposable test controller changes directories. The provider never repairs owner storage.
 
 The tests verify the original journal and reservations, 607 replacement blocks and the same provider and payout outcomes as the first two pruning cases. No signing or publication is authorized by a history request.
 
