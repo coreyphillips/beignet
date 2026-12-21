@@ -1,6 +1,7 @@
 /** Capabilities for the paired owner's disposable restart tests only. */
 import assert from 'node:assert/strict';
 import { address, networks, Psbt, Transaction } from 'bitcoinjs-lib';
+import type { IOutage } from './lnd-recovery-outage';
 import type { IChainTest } from './lnd-funding-chain';
 
 export interface IExitWallet {
@@ -12,6 +13,8 @@ export interface IExitFixture extends IExitWallet {
 	archive?: string;
 	publish(hex: string): Promise<string>;
 	mine(count: number): Promise<void>;
+	outage(plan: IOutage): Promise<void>;
+	includeMissing(kind: 'close' | 'sweep'): Promise<void>;
 	replace(height: number): Promise<void>;
 }
 
@@ -25,6 +28,7 @@ export async function exerciseExit(
 	archive: string | undefined,
 	mine: (blocks: number) => Promise<unknown>,
 	coin: (sweep: Transaction) => Promise<void>,
+	outage: (plan: IOutage) => Promise<void>,
 	run: ExitTest
 ): Promise<void> {
 	const accepted: Transaction[] = [];
@@ -74,6 +78,26 @@ export async function exerciseExit(
 			return wallet.signPsbt(packet);
 		},
 		mine: advance,
+		outage,
+		// A separate miner retained the exact accepted bytes. The owner
+		// cannot supply a transaction here or call this through IPC.
+		includeMissing: async (kind) => {
+			assert.equal(accepted.length, kind === 'close' ? 1 : 2);
+			const tx = accepted[accepted.length - 1];
+			assert.deepEqual(await rpc('getrawmempool'), []);
+			const miner = await rpc<string>('-rpcwallet=miner', 'getnewaddress');
+			await rpc('generateblock', miner, JSON.stringify([tx.toHex()]));
+			await waitForTip();
+			const row = await rpc<{ hex: string; confirmations: number }>(
+				'getrawtransaction',
+				tx.getId(),
+				'1'
+			);
+			assert(
+				row.hex === tx.toHex() && row.confirmations === 1,
+				'Missing miner inclusion'
+			);
+		},
 		publish: async (hex) => {
 			assert(sweepId && closeId);
 			assert.equal(

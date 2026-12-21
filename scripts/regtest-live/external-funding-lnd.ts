@@ -29,6 +29,7 @@ import {
 	networks,
 	Transaction
 } from 'bitcoinjs-lib';
+import { interruptRecovery } from './lnd-recovery-outage';
 import { exerciseExit, ExitTest } from './lnd-recovery-crash';
 import {
 	balance,
@@ -374,16 +375,19 @@ export async function runExternalFundingRegtest(
 		const corePort = await freePort();
 		const coreArgs = ['-regtest', '-datadir=' + chain, '-rpcport=' + corePort];
 
-		start('bitcoind', [
-			...coreArgs,
-			'-server',
-			'-listen=0',
-			'-connect=0',
-			'-dnsseed=0',
-			'-discover=0',
-			'-fallbackfee=0.00002',
-			'-txindex=1'
-		]);
+		const startCore = (restore = true): ChildProcess =>
+			start('bitcoind', [
+				...coreArgs,
+				...(restore ? [] : ['-persistmempool=0']),
+				'-server',
+				'-listen=0',
+				'-connect=0',
+				'-dnsseed=0',
+				'-discover=0',
+				'-fallbackfee=0.00002',
+				'-txindex=1'
+			]);
+		let coreProcess = startCore();
 		const rpc = async <T>(...args: string[]): Promise<T> => {
 			const { stdout } = await execute('bitcoin-cli', [...coreArgs, ...args], {
 				// Mining and disconnecting a full CSV window can both take
@@ -751,6 +755,32 @@ export async function runExternalFundingRegtest(
 					row.channel_point === point && row.close_type === 'FUNDING_CANCELED'
 			);
 		};
+		const restartCore = async (restore: boolean): Promise<void> => {
+			coreProcess = startCore(restore);
+			const status = await rpc<{ chain: string; blocks: number }>(
+				'-rpcwait',
+				'-rpcwaittimeout=30',
+				'getblockchaininfo'
+			);
+			assert.equal(status.chain, 'regtest');
+			await waitFor('Core mempool and transaction index', async () => {
+				const pool = await rpc<{ loaded: boolean }>('getmempoolinfo');
+				const { txindex } = await rpc<{
+					txindex?: { synced: boolean; best_block_height: number };
+				}>('getindexinfo', 'txindex');
+				if (
+					pool.loaded &&
+					txindex?.synced &&
+					txindex.best_block_height === status.blocks
+				)
+					return true;
+				return undefined;
+			});
+			const wallets = await rpc<string[]>('listwallets');
+			for (const name of ['miner', 'payer', 'provider']) {
+				if (!wallets.includes(name)) await rpc('loadwallet', name);
+			}
+		};
 		const runInterruptedExit = async (
 			run: ExitTest,
 			withArchive: boolean
@@ -780,6 +810,20 @@ export async function runExternalFundingRegtest(
 				archive,
 				mine,
 				(sweep) => assertWalletCoin(lncli, sweep),
+				(outage) =>
+					interruptRecovery(
+						{
+							rpc,
+							waitForTip,
+							funding: tx,
+							core: coreProcess,
+							receiver: receiverProcess,
+							startCore: restartCore,
+							startReceiver: restartReceiver,
+							canceled
+						},
+						outage
+					),
 				run
 			);
 			assert.equal((await lnd.listPeers()).peers.length, 0);

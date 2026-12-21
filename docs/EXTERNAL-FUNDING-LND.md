@@ -116,7 +116,7 @@ The provider is offline. The test keeps Bitcoin Core and stock LND running while
 - At 143 close confirmations Core rejects the sweep as premature. At 144 it accepts the sweep for the next block. If the close confirms at H, the earliest sweep confirmation in this fixture is H + 144. These are separate from the channel's opening confirmations.
 - The miner disconnects the sweep or the entire close branch. Removing the close can leave the sweep immature again. The miner explicitly includes the original bytes in replacement blocks at the same heights. The owner must refuse further actions on the changed history. Miner inclusion during this test never counts as an owner broadcast.
 
-This covers process loss with trusted local storage. Coordinated rollback, simultaneous node loss and machine power failure remain outside the test. Never point these fixtures at real wallets.
+This covers process loss with trusted local storage. Coordinated rollback, loss of node data and machine power failure remain outside the test. Never point these fixtures at real wallets.
 
 ## Concurrent recovery with one receiving wallet
 
@@ -129,6 +129,19 @@ Append `--grep race-` to the recovery command above to run the seven paired case
 The [receiver fixture](../scripts/regtest-live/lnd-recovery-crash.ts) inspects each unsigned PSBT before asking WalletKit to sign. It checks that the sweep names the expected close and that the close spends the original opening. It records transaction IDs and counts publication attempts before awaiting the RPC. A duplicate request fails the test even if the first reply is still pending. The successful runs each require two signatures, two broadcasts and the exact 99,500 sat coin in LND.
 
 These checks require trusted local processes sharing one intact reservation file. They do not coordinate independent machines or protect against a caller bypassing the test owner. The provider never sees the recovery records.
+
+## Recovery after simultaneous outages
+
+Append `--grep outage-` to the paired recovery command to run four scenarios. The [outage controller](../scripts/regtest-live/lnd-recovery-outage.ts) abruptly stops the disposable owner, Core and LND together. It also exercises each node separately with the owner. The controller survives and restarts the same local nodes with their original data. The provider remains offline.
+
+Before stopping Core, the controller flushes confirmed chain state with `gettxoutsetinfo none`. It checks the funding bytes, inclusion block, depth and best block again after restart. It waits for the transaction index and mempool to finish loading. The fixture checks the original LND identity, chain tip and cancellation before recovery resumes.
+
+- With `savemempool`, Core must reload each pending transaction with the same witness bytes. The owner can monitor it without sending again.
+- With `-persistmempool=0`, the isolated miner starts empty after accepting the close or sweep. Two fresh attempts must leave the wallet and owner records unchanged. The test controller later mines the exact original bytes using `generateblock`. Only the controller can request this inclusion. It never asks the owner to resubmit.
+- When Core restarts while LND stays up, the tested receiver reports a backend authentication error. The owner must stop until the fixture reopens the original receiver and checks synchronization.
+- A close signature returned just before all three processes die cannot be recreated from an intent. With no saved response the test requires zero broadcasts.
+
+The successful paths verify a confirmed 99,500 sat coin in the original receiving wallet. These cases vary process availability and mempool persistence while preserving the confirmed chain and local records. They give no guarantee of later inclusion or recovery from lost storage.
 
 ## Delay confirmation until LND is about to cancel or has canceled
 
