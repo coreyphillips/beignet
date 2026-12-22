@@ -12,7 +12,6 @@ import { validateFundingWitness } from '../../src/lightning/interactive-tx/fundi
 import type { LightningNode } from '../../src/lightning/node/lightning-node';
 import { createFundingScript } from '../../src/lightning/script/funding';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
-import { waitForEvent } from '../../tests/lightning/interop/shared-helpers';
 
 export const balance = 100_000;
 export const capacity = 150_000;
@@ -397,6 +396,34 @@ export type ProviderStop =
 	| 'signed'
 	| 'delivered';
 
+// Listen before sending so a synchronous reply is visible. If sending fails,
+// release the listener and timer without leaving a second error behind.
+export async function providerEvent<T>(
+	manager: NodeJS.EventEmitter,
+	event: 'channel:accepted' | 'funding:authorized',
+	send: () => T | null,
+	timeoutMs = 15_000
+): Promise<[T, unknown]> {
+	let listener!: (value: unknown) => void;
+	let timer!: NodeJS.Timeout;
+	const reply = new Promise<unknown>((resolve, reject) => {
+		listener = resolve;
+		timer = setTimeout(
+			() => reject(new Error('Timed out waiting for ' + event)),
+			timeoutMs
+		);
+	});
+	try {
+		manager.once(event, listener);
+		const result = send();
+		assert(result !== null, 'Provider could not send request for ' + event);
+		return [result, await reply];
+	} finally {
+		clearTimeout(timer);
+		manager.removeListener(event, listener);
+	}
+}
+
 export async function proposeOpening(
 	opener: LightningNode,
 	store: SqliteStorage,
@@ -423,13 +450,17 @@ export async function proposeOpening(
 	opener.on('node:error', (e) => console.error(e.code, e.message));
 	await opener.connectPeer(agreement.recipient, '127.0.0.1', peer);
 	const manager = opener.getChannelManager();
-	const accepted = waitForEvent(manager, 'channel:accepted');
-	const channel = opener.openChannel(
-		agreement.recipient,
-		BigInt(capacity),
-		BigInt(balance) * 1000n
+	const [channel, accepted] = await providerEvent(
+		manager,
+		'channel:accepted',
+		() =>
+			opener.openChannel(
+				agreement.recipient,
+				BigInt(capacity),
+				BigInt(balance) * 1000n
+			)
 	);
-	assert.equal((await accepted)[0], channel);
+	assert.equal(accepted, channel);
 	stop('accepted');
 	const state = channel.getFullState();
 	assert(state.remoteBasepoints && state.remoteCurrentPerCommitmentPoint);
@@ -449,10 +480,16 @@ export async function proposeOpening(
 		signer,
 		state.remoteCurrentPerCommitmentPoint
 	);
-	const authorized = waitForEvent(manager, 'funding:authorized');
-	assert(opener.createFunding(channel, tx.getHash(), 0, signature));
-	stop('sent');
-	assert.deepEqual((await authorized)[0], tx.getHash());
+	const [, authorized] = await providerEvent(
+		manager,
+		'funding:authorized',
+		() => {
+			const id = opener.createFunding(channel, tx.getHash(), 0, signature);
+			if (id) stop('sent');
+			return id;
+		}
+	);
+	assert.deepEqual(authorized, tx.getHash());
 	const opening = savedOpening(store, agreement, fundingHex);
 	save({ agreement, stage: 'committed', fundingHex, opening });
 	stop('committed');

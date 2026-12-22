@@ -114,7 +114,8 @@ export class LndRestClient {
 	private async request<T>(
 		method: string,
 		path: string,
-		body?: Record<string, unknown>
+		body?: Record<string, unknown>,
+		signal?: AbortSignal
 	): Promise<T> {
 		return new Promise((resolve, reject) => {
 			const options: https.RequestOptions = {
@@ -122,6 +123,7 @@ export class LndRestClient {
 				port: this.port,
 				path,
 				method,
+				signal,
 				headers: {
 					'Grpc-Metadata-macaroon': this.macaroonHex,
 					'Content-Type': 'application/json'
@@ -130,6 +132,13 @@ export class LndRestClient {
 			};
 
 			const req = https.request(options, (res) => {
+				const incomplete = (): void =>
+					reject(new Error('Incomplete LND response'));
+				res.once('error', reject);
+				res.once('aborted', incomplete);
+				res.once('close', () => {
+					if (!res.complete) incomplete();
+				});
 				let data = '';
 				res.on('data', (chunk) => {
 					data += chunk;
@@ -165,8 +174,10 @@ export class LndRestClient {
 
 	// ── Info ──
 
-	async getInfo(): Promise<ILndInfo> {
-		return this.request('GET', '/v1/getinfo');
+	async getInfo(
+		signal: AbortSignal = AbortSignal.timeout(30_000)
+	): Promise<ILndInfo> {
+		return this.request('GET', '/v1/getinfo', undefined, signal);
 	}
 
 	/** Advance a key family in a disposable wallet to test nonzero locators. */
@@ -226,12 +237,16 @@ export class LndRestClient {
 		});
 	}
 
-	async listChannels(): Promise<{ channels: ILndChannel[] }> {
-		return this.request('GET', '/v1/channels');
+	async listChannels(
+		signal: AbortSignal = AbortSignal.timeout(30_000)
+	): Promise<{ channels: ILndChannel[] }> {
+		return this.request('GET', '/v1/channels', undefined, signal);
 	}
 
-	async pendingChannels(): Promise<ILndPendingChannels> {
-		return this.request('GET', '/v1/channels/pending');
+	async pendingChannels(
+		signal: AbortSignal = AbortSignal.timeout(30_000)
+	): Promise<ILndPendingChannels> {
+		return this.request('GET', '/v1/channels/pending', undefined, signal);
 	}
 
 	/**

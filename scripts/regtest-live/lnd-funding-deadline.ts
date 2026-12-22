@@ -40,7 +40,10 @@ interface IDeadlineTest extends IChainTest {
 	mine(count: number): Promise<unknown>;
 	canceled(): Promise<boolean>;
 	observe?: IDeadlineOptions['onDeadline'];
-	waitFor<T>(name: string, read: () => Promise<T | undefined>): Promise<T>;
+	waitFor<T>(
+		name: string,
+		read: (signal: AbortSignal) => Promise<T | undefined>
+	): Promise<T>;
 }
 
 export async function exerciseDeadline({
@@ -71,13 +74,13 @@ export async function exerciseDeadline({
 		assert.equal(row.confirmations_until_active, requiredDepth(scenario));
 	};
 	const outcome = (): Promise<Outcome> =>
-		waitFor<Outcome>('LND opening result', async () => {
-			const rows = (await receiver().listChannels()).channels;
+		waitFor<Outcome>('LND opening result', async (signal) => {
+			const rows = (await receiver().listChannels(signal)).channels;
 			const open = rows.some((row) => row.channel_point === point);
 			const closed = await canceled();
 			assert(!(open && closed));
 			if (!open && !closed) return undefined;
-			const waiting = (await receiver().pendingChannels())
+			const waiting = (await receiver().pendingChannels(signal))
 				.pending_open_channels;
 			assert(!waiting.some((row) => row.channel.channel_point === point));
 			return open ? 'open' : 'canceled';
@@ -174,15 +177,19 @@ export async function exerciseDeadline({
 		await mine(4);
 		await waitForTip();
 		assert.equal(await rpc('getblockcount'), deadline - 1);
-		const partial = await waitFor('five confirmations in LND', async () => {
-			const rows = (await receiver().pendingChannels()).pending_open_channels;
-			return rows.find(
-				(row) =>
-					row.channel.channel_point === point &&
-					row.confirmation_height === inclusion &&
-					row.confirmations_until_active === 1
-			);
-		});
+		const partial = await waitFor(
+			'five confirmations in LND',
+			async (signal) => {
+				const rows = (await receiver().pendingChannels(signal))
+					.pending_open_channels;
+				return rows.find(
+					(row) =>
+						row.channel.channel_point === point &&
+						row.confirmation_height === inclusion &&
+						row.confirmations_until_active === 1
+				);
+			}
+		);
 		assert.equal(partial.funding_expiry_blocks, 1);
 		await report('partial', 'pending');
 		await mine(1);

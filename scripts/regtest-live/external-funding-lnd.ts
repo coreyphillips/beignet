@@ -76,18 +76,30 @@ async function freePort(): Promise<number> {
 	return address.port;
 }
 
-async function waitFor<T>(
+export async function waitFor<T>(
 	name: string,
-	read: () => Promise<T | undefined>,
+	read: (signal: AbortSignal) => Promise<T | undefined>,
 	timeoutMs = 30_000
 ): Promise<T> {
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		const value = await read();
-		if (value !== undefined) return value;
-		await sleep(250);
+	// One deadline covers every read and the gaps between polls. Abort the
+	// in-flight REST request even when the peer never finishes its response.
+	const controller = new AbortController();
+	let timer!: NodeJS.Timeout;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			reject(new Error('Timed out waiting for ' + name));
+			controller.abort();
+		}, timeoutMs);
+	});
+	try {
+		for (;;) {
+			const value = await Promise.race([read(controller.signal), timeout]);
+			if (value !== undefined) return value;
+			await Promise.race([sleep(250), timeout]);
+		}
+	} finally {
+		clearTimeout(timer);
 	}
-	throw new Error('Timed out waiting for ' + name);
 }
 
 async function stop(child: ChildProcess): Promise<void> {
@@ -230,8 +242,8 @@ async function assertOfflineRecovery({
 	onFundingSpent?: IRegtestOptions['onFundingSpent'];
 }): Promise<void> {
 	await waitForTip();
-	await waitFor('confirmed channel without the opener', async () =>
-		(await lnd.listChannels()).channels.find(
+	await waitFor('confirmed channel without the opener', async (signal) =>
+		(await lnd.listChannels(signal)).channels.find(
 			(row) =>
 				row.channel_point === point &&
 				!row.active &&
@@ -541,13 +553,13 @@ export async function runExternalFundingRegtest(
 			]);
 		let receiverProcess = startLnd();
 		const connectLnd = (): Promise<LndRestClient> =>
-			waitFor('LND sync', async () => {
+			waitFor('LND sync', async (signal) => {
 				try {
 					const token = readFileSync(
 						join(receiver, 'data/chain/bitcoin/regtest/readonly.macaroon')
 					);
 					const client = new LndRestClient(host, rest, token.toString('hex'));
-					if ((await client.getInfo()).synced_to_chain) return client;
+					if ((await client.getInfo(signal)).synced_to_chain) return client;
 				} catch {
 					/* LND is still creating its wallet or starting REST. */
 				}
@@ -573,8 +585,8 @@ export async function runExternalFundingRegtest(
 		// block in a batch. Wait for chain sync independently of readiness.
 		const waitForTip = async (): Promise<void> => {
 			const tip = await rpc<string>('getbestblockhash');
-			await waitFor('LND at the Bitcoin Core tip', async () => {
-				const current = await lnd.getInfo();
+			await waitFor('LND at the Bitcoin Core tip', async (signal) => {
+				const current = await lnd.getInfo(signal);
 				return current.synced_to_chain && current.block_hash === tip
 					? current
 					: undefined;
@@ -615,8 +627,8 @@ export async function runExternalFundingRegtest(
 		const checkPending = async (opening: IProviderOpening): Promise<void> => {
 			const pending = await waitFor(
 				'pending channel',
-				async () =>
-					(await lnd.pendingChannels()).pending_open_channels.find(
+				async (signal) =>
+					(await lnd.pendingChannels(signal)).pending_open_channels.find(
 						(row) => row.channel.channel_point === opening.point
 					)?.channel
 			);
@@ -1380,8 +1392,8 @@ export async function runExternalFundingRegtest(
 		if (options.requireSix) {
 			await mine(1);
 			await waitForTip();
-			await waitFor('five confirmations still needed', async () =>
-				(await lnd.pendingChannels()).pending_open_channels.find(
+			await waitFor('five confirmations still needed', async (signal) =>
+				(await lnd.pendingChannels(signal)).pending_open_channels.find(
 					(row) =>
 						row.channel.channel_point === point &&
 						row.confirmations_until_active === 5
@@ -1440,8 +1452,8 @@ export async function runExternalFundingRegtest(
 			return;
 		}
 		provider.handleFundingConfirmed(channelId);
-		const active = await waitFor('active channel', async () =>
-			(await lnd.listChannels()).channels.find(
+		const active = await waitFor('active channel', async (signal) =>
+			(await lnd.listChannels(signal)).channels.find(
 				(row) => row.active && row.channel_point === point
 			)
 		);
