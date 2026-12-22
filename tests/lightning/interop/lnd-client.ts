@@ -15,6 +15,7 @@ export interface ILndInfo {
 	num_active_channels: number;
 	num_peers: number;
 	block_height: number;
+	block_hash: string;
 	synced_to_chain: boolean;
 	version: string;
 }
@@ -39,6 +40,9 @@ export interface ILndChannel {
 
 export interface ILndPendingChannels {
 	pending_open_channels: Array<{
+		funding_expiry_blocks?: number;
+		confirmations_until_active?: number;
+		confirmation_height?: number;
 		channel: {
 			remote_node_pub: string;
 			channel_point: string;
@@ -110,7 +114,8 @@ export class LndRestClient {
 	private async request<T>(
 		method: string,
 		path: string,
-		body?: Record<string, unknown>
+		body?: Record<string, unknown>,
+		signal?: AbortSignal
 	): Promise<T> {
 		return new Promise((resolve, reject) => {
 			const options: https.RequestOptions = {
@@ -118,6 +123,7 @@ export class LndRestClient {
 				port: this.port,
 				path,
 				method,
+				signal,
 				headers: {
 					'Grpc-Metadata-macaroon': this.macaroonHex,
 					'Content-Type': 'application/json'
@@ -126,6 +132,13 @@ export class LndRestClient {
 			};
 
 			const req = https.request(options, (res) => {
+				const incomplete = (): void =>
+					reject(new Error('Incomplete LND response'));
+				res.once('error', reject);
+				res.once('aborted', incomplete);
+				res.once('close', () => {
+					if (!res.complete) incomplete();
+				});
 				let data = '';
 				res.on('data', (chunk) => {
 					data += chunk;
@@ -161,8 +174,15 @@ export class LndRestClient {
 
 	// ── Info ──
 
-	async getInfo(): Promise<ILndInfo> {
-		return this.request('GET', '/v1/getinfo');
+	async getInfo(
+		signal: AbortSignal = AbortSignal.timeout(30_000)
+	): Promise<ILndInfo> {
+		return this.request('GET', '/v1/getinfo', undefined, signal);
+	}
+
+	/** Advance a key family in a disposable wallet to test nonzero locators. */
+	async advanceKeyFamily(family: number): Promise<void> {
+		await this.request('POST', '/v2/wallet/key/next', { key_family: family });
 	}
 
 	// ── Peers ──
@@ -217,12 +237,16 @@ export class LndRestClient {
 		});
 	}
 
-	async listChannels(): Promise<{ channels: ILndChannel[] }> {
-		return this.request('GET', '/v1/channels');
+	async listChannels(
+		signal: AbortSignal = AbortSignal.timeout(30_000)
+	): Promise<{ channels: ILndChannel[] }> {
+		return this.request('GET', '/v1/channels', undefined, signal);
 	}
 
-	async pendingChannels(): Promise<ILndPendingChannels> {
-		return this.request('GET', '/v1/channels/pending');
+	async pendingChannels(
+		signal: AbortSignal = AbortSignal.timeout(30_000)
+	): Promise<ILndPendingChannels> {
+		return this.request('GET', '/v1/channels/pending', undefined, signal);
 	}
 
 	/**
@@ -419,6 +443,16 @@ export class LndRestClient {
 			'/v1/payments?include_incomplete=true&reversed=true' +
 				'&index_offset=4294967295&max_payments=500'
 		);
+	}
+
+	/** Sign a test PSBT inside the disposable LND wallet. */
+	async signPsbt(psbt: string): Promise<string> {
+		const response = await this.request<{ signed_psbt: string }>(
+			'POST',
+			'/v2/wallet/psbt/sign',
+			{ funded_psbt: psbt }
+		);
+		return response.signed_psbt;
 	}
 
 	async walletBalance(): Promise<ILndWalletBalance> {
