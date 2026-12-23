@@ -141,6 +141,54 @@ describe('Recovery of a cooperative close of an asset channel (#2226)', function
 		});
 	});
 
+	it('the opener keeps the agreed close across a cut, and releases it once the next one is agreed', async () => {
+		await withPaymentsSwitch(async () => {
+			const r = await run(s, 5);
+			const { p, O, A } = r;
+			p.link.cutAt({ from: A, name: 'asset_close:final_ack' });
+			expect(start(r, O).ok).to.equal(true);
+			await settleLong(p);
+			expect(p.link.connected).to.equal(false);
+			const { attempt } = closeOf(r, O)!.asset!.agreed;
+			for (const h of r.hosts) expect(h.abandoned).to.deep.equal([]);
+			await p.reconnect();
+			await settleLong(p);
+			closed(r);
+			const next = closeOf(r, O)!.asset!.agreed.attempt;
+			expect(next).to.not.equal(attempt);
+			for (const h of r.hosts)
+				expect(h.abandoned.map((x) => x.attempt)).to.deep.equal([attempt]);
+		});
+	});
+
+	it('a layout dropped while the host keeps its proofs is released after them', async () => {
+		await withPaymentsSwitch(async () => {
+			const r = await run(s, 5);
+			const { p, O, A } = r;
+			const host = r.hosts[A];
+			let kept!: () => void;
+			host.gate = (): Promise<void> => {
+				host.gate = undefined;
+				return new Promise((resolve) => (kept = resolve));
+			};
+			expect(start(r, O).ok).to.equal(true);
+			await settleLong(p);
+			p.disconnect();
+			await settleLong(p);
+			expect(host.abandoned).to.deep.equal([]);
+			kept();
+			await settleLong(p);
+			expect(host.abandoned.map((x) => x.attempt)).to.deep.equal(
+				host.retained.map((x) => x.attempt.toString('hex'))
+			);
+			await p.reconnect();
+			await settleLong(p);
+			closed(r);
+			expect(host.retained).to.have.length(2);
+			expect(host.abandoned).to.have.length(1);
+		});
+	});
+
 	it('a fault of either host drops the layout on both sides, and the opener offers another after 6 blocks', async () => {
 		await withPaymentsSwitch(async () => {
 			for (const [who, member] of [

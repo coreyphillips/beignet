@@ -126,8 +126,9 @@ export interface IAssetCloseHost {
 	): Promise<void>;
 	/**
 	 * Release an attempt that no signature of this side went out for. Never
-	 * called for a signed close. Idempotent, and may name an attempt this
-	 * process never saw.
+	 * called for a signed close, nor for the last close agreed, which can
+	 * still be signed. The attempt is not proposed again until this returns.
+	 * Idempotent, and may name an attempt this process never saw.
 	 */
 	abandonClose(
 		ctx: Pick<IAssetCloseReceipt, 'channelId' | 'peer' | 'attempt'>,
