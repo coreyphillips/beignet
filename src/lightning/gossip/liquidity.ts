@@ -1,3 +1,6 @@
+import type { IGraphChannel } from './types';
+import { MESSAGE_FLAG_HTLC_MAX } from './types';
+
 /**
  * What past payments say about the liquidity of one channel direction, and
  * the chance that the direction can carry an amount given that.
@@ -30,6 +33,26 @@ const UNIFORM_WEIGHT = 0.1;
 /** Bounds older than this many half-lives say nothing worth keeping. */
 const EXPIRED_HALF_LIVES = 16;
 
+/**
+ * The most either side of a channel offers to forward in one HTLC, which
+ * stands in for its capacity: gossip carries no funding amount. Undefined when
+ * neither side states a maximum, or for a routing-hint edge, whose maximum is
+ * a placeholder.
+ */
+export function advertisedCapacityMsat(
+	channel: IGraphChannel
+): bigint | undefined {
+	let capacity: bigint | undefined;
+	for (const update of [channel.update1, channel.update2]) {
+		if (!update || (update.messageFlags & MESSAGE_FLAG_HTLC_MAX) === 0) {
+			continue;
+		}
+		const maximum = update.htlcMaximumMsat;
+		if (maximum !== undefined && (capacity ?? 0n) < maximum) capacity = maximum;
+	}
+	return capacity === 0xffffffffffffffffn ? undefined : capacity;
+}
+
 /** Cumulative balance prior at `x`, a fraction of the channel's capacity. */
 function cumulative(x: number): number {
 	const centred = x - 0.5;
@@ -40,21 +63,30 @@ function cumulative(x: number): number {
 
 /**
  * The bounds as they stand at `now`: the lower one falls towards zero, the
- * upper one rises, and the settled amount fades, all by the same half-life,
- * because other payments move the balance too. Undefined once expired.
+ * upper one rises towards the capacity, and the settled amount fades, all by
+ * the same half-life, because other payments move the balance too. Without a
+ * capacity to rise towards, the upper bound doubles. Undefined once expired.
  */
 export function decayBounds(
 	bounds: ILiquidityBounds | undefined,
 	now: number,
-	halfLifeMs: number
+	halfLifeMs: number,
+	capacityMsat: number | undefined
 ): ILiquidityBounds | undefined {
 	if (!bounds) return undefined;
 	const halfLives = Math.max(0, now - bounds.updatedTs) / halfLifeMs;
 	if (halfLives >= EXPIRED_HALF_LIVES) return undefined;
 	const keep = Math.pow(2, -halfLives);
+	let maxMsat = bounds.maxMsat;
+	if (maxMsat !== undefined) {
+		maxMsat =
+			capacityMsat === undefined
+				? maxMsat / keep
+				: capacityMsat - (capacityMsat - maxMsat) * keep;
+	}
 	return {
 		minMsat: bounds.minMsat * keep,
-		maxMsat: bounds.maxMsat === undefined ? undefined : bounds.maxMsat / keep,
+		maxMsat,
 		movedMsat: bounds.movedMsat * keep,
 		updatedTs: now
 	};
@@ -87,9 +119,14 @@ export function withRefused(
 	const movedMsat = bounds?.movedMsat ?? 0;
 	const seen = amountMsat + movedMsat;
 	const minMsat = bounds?.minMsat ?? 0;
+	// The newer observation wins over what it contradicts: a lower bound, or an
+	// amount that came in and should have covered this one. Neither the bounds
+	// nor the settled amount can then be trusted, so start again from here.
+	if (minMsat >= seen) {
+		return { minMsat: 0, maxMsat: amountMsat, movedMsat: 0, updatedTs: now };
+	}
 	return {
-		// The newer observation wins over a lower bound it contradicts.
-		minMsat: minMsat < seen ? minMsat : 0,
+		minMsat,
 		maxMsat: Math.min(bounds?.maxMsat ?? Infinity, seen),
 		movedMsat,
 		updatedTs: now

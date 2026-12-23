@@ -257,6 +257,7 @@ import {
 	edgeDirection,
 	policyOverrideKey
 } from '../gossip/pathfinding';
+import { advertisedCapacityMsat } from '../gossip/liquidity';
 import type { IPayAllRouteResult } from '../gossip/pay-all';
 import { findPayAllRoute } from '../gossip/pay-all';
 import type {
@@ -40352,26 +40353,32 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.missionControl.recordSettled(
 				leg.scidHex,
 				leg.direction,
-				leg.amountMsat
+				leg.amountMsat,
+				leg.capacityMsat
 			);
 		}
 	}
 
 	/**
-	 * The channels of a route past our own, with the direction and the amount
-	 * each was asked to carry. Our own balances are known, and the hops inside
-	 * a blinded path name no channel, so neither is a leg.
+	 * The channels of a route past the first, with the direction, the amount
+	 * each was asked to carry and its advertised capacity. We know what our own
+	 * first channel holds, and the hops inside a blinded path name no channel,
+	 * so neither is a leg. The last hop of a circular rebalance is one, though
+	 * the channel is ours: it is the peer that forwards or refuses there, and a
+	 * refusal must count in its direction only.
 	 */
 	private remoteLegs(route: NonNullable<IPaymentInfo['route']>): Array<{
 		hopIndex: number;
 		scidHex: string;
 		direction: number;
 		amountMsat: bigint;
+		capacityMsat: bigint | undefined;
 	}> {
 		const legs = [];
 		for (let i = 1; i < route.hops.length; i++) {
 			const hop = route.hops[i];
 			if (hop.shortChannelId.every((byte) => byte === 0)) break;
+			const channel = this.graph.getChannel(hop.shortChannelId);
 			legs.push({
 				hopIndex: i,
 				scidHex: hop.shortChannelId.toString('hex'),
@@ -40379,7 +40386,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					route.hops[i - 1].pubkey.toString('hex'),
 					hop.pubkey.toString('hex')
 				),
-				amountMsat: hop.amountToForwardMsat
+				amountMsat: hop.amountToForwardMsat,
+				capacityMsat: channel && advertisedCapacityMsat(channel)
 			});
 		}
 		return legs;
@@ -42238,7 +42246,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.missionControl.recordForwarded(
 					leg.scidHex,
 					leg.direction,
-					leg.amountMsat
+					leg.amountMsat,
+					leg.capacityMsat
 				);
 			} else if (
 				leg.hopIndex === originIndex + 1 &&
@@ -42247,7 +42256,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.missionControl.recordRefused(
 					leg.scidHex,
 					leg.direction,
-					leg.amountMsat
+					leg.amountMsat,
+					leg.capacityMsat
 				);
 			}
 		}

@@ -17,6 +17,7 @@ import {
 	MESSAGE_FLAG_HTLC_MAX,
 	DEFAULT_PRUNE_MAX_AGE
 } from './types';
+import { advertisedCapacityMsat } from './liquidity';
 import type { NetworkGraph } from './network-graph';
 import type { MissionControl } from './mission-control';
 import type { IRoutingHintHop } from '../invoice/types';
@@ -507,24 +508,6 @@ interface IRouteSearch {
 }
 
 /**
- * The most either side of a channel offers to forward in one HTLC, which
- * stands in for its capacity: gossip carries no funding amount. Undefined when
- * neither side states a maximum, or for a routing-hint edge, whose maximum is
- * a placeholder.
- */
-function advertisedCapacityMsat(channel: IGraphChannel): bigint | undefined {
-	let capacity: bigint | undefined;
-	for (const update of [channel.update1, channel.update2]) {
-		if (!update || (update.messageFlags & MESSAGE_FLAG_HTLC_MAX) === 0) {
-			continue;
-		}
-		const maximum = update.htlcMaximumMsat;
-		if (maximum !== undefined && (capacity ?? 0n) < maximum) capacity = maximum;
-	}
-	return capacity === 0xffffffffffffffffn ? undefined : capacity;
-}
-
-/**
  * Find a route from source to destination through the network graph.
  *
  * Uses Dijkstra's algorithm working backwards from destination.
@@ -600,7 +583,7 @@ function searchRoute(
 
 /**
  * Run a search with less and less reliability scoring until it finds a result
- * within the fee cap; failing that, the last result found.
+ * within the fee cap; failing that, the unscored one.
  *
  * Each node keeps only its cheapest path. A penalty can make that a path
  * needing more than an upstream channel carries, and drop the penalized one
@@ -612,18 +595,22 @@ function rankedWithinCap<T extends { totalFeeMsat: bigint }>(
 	maxFeeMsat: bigint | undefined,
 	run: (ranked: IRouteSearch) => T | null
 ): T | null {
-	let found = run(search);
-	if (!search.missionControl) return found;
-	const fits = (): boolean =>
+	const scored = run(search);
+	if (!search.missionControl) return scored;
+	const fits = (found: T | null): found is T =>
 		found !== null &&
 		(maxFeeMsat === undefined || found.totalFeeMsat <= maxFeeMsat);
-	// Failure history outlasts the liquidity estimates when it is the fee that
-	// is wrong. With no route at all only the unscored search is worth the time.
-	if (found && !fits()) {
-		found = run({ ...search, ignoreLiquidity: true }) ?? found;
-	}
-	if (!fits()) found = run({ ...search, missionControl: undefined }) ?? found;
-	return found;
+	if (fits(scored)) return scored;
+	const unscored = (): T | null =>
+		run({ ...search, missionControl: undefined });
+	// With no route at all, the unscored search goes first: when it finds none
+	// either, most often there is none, and a third search is not worth its time.
+	const fallback = scored ? undefined : unscored();
+	if (fallback === null) return null;
+	// Failure history outlasts the liquidity estimates.
+	const byHistory = run({ ...search, ignoreLiquidity: true });
+	if (fits(byHistory)) return byHistory;
+	return fallback ?? unscored() ?? byHistory ?? scored;
 }
 
 function searchCheapestRoute(
@@ -812,12 +799,22 @@ function searchCheapestRoute(
 				// We know the balance of our own channels, so the first hop is
 				// a matter of the amount bounds above, not of chance.
 				if (!ignoreLiquidity && upstreamNodeHex !== sourceHex) {
+					const capacityMsat = advertisedCapacityMsat(channel);
 					newCost += missionControl.getLiquidityPenalty(
 						scidHex,
 						direction,
 						carried,
-						advertisedCapacityMsat(channel)
+						capacityMsat
 					);
+					// The earlier parts were charged for their share already.
+					if (used > 0n) {
+						newCost -= missionControl.getLiquidityPenalty(
+							scidHex,
+							direction,
+							used,
+							capacityMsat
+						);
+					}
 				}
 				if (existingBest !== undefined && newCost >= existingBest) {
 					continue;
@@ -978,20 +975,30 @@ export function findMultiPathRoute(
 		currentTimestamp,
 		policyOverrides
 	};
-	return rankedWithinCap(search, maxFeeMsat, (ranked) =>
-		splitPayment(ranked, amountMsat, partBound)
-	);
+	// Every part search ends unscored. When not even a first part was found,
+	// another pass would only repeat the same searches.
+	let unroutable = false;
+	return rankedWithinCap(search, maxFeeMsat, (ranked) => {
+		if (unroutable) return null;
+		const parts: IRoute[] = [];
+		const split = splitPayment(ranked, amountMsat, partBound, parts);
+		unroutable = parts.length === 0;
+		return split;
+	});
 }
 
-/** One pass of findMultiPathRoute under one kind of scoring. */
+/**
+ * One pass of findMultiPathRoute under one kind of scoring. `parts` receives
+ * the parts found, also when they do not add up to the amount.
+ */
 function splitPayment(
 	search: IRouteSearch,
 	amountMsat: bigint,
-	partBound: number
+	partBound: number,
+	parts: IRoute[]
 ): IMultiPathRoute | null {
 	// Track used capacity per SCID to avoid reusing same liquidity
 	const usedCapacity = new Map<string, bigint>();
-	const parts: IRoute[] = [];
 	let remaining = amountMsat;
 
 	for (let i = 0; i < partBound && remaining > 0n; i++) {

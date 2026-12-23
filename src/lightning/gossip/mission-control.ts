@@ -128,20 +128,29 @@ export class MissionControl {
 		}
 	}
 
-	/** A payment got past this channel direction, whether or not it settled. */
+	/**
+	 * A payment got past this channel direction, whether or not it settled.
+	 * The capacity here and below is what older bounds fade towards.
+	 */
 	recordForwarded(
 		scidHex: string,
 		direction: number,
-		amountMsat: bigint
+		amountMsat: bigint,
+		capacityMsat?: bigint
 	): void {
-		this.updateBounds(scidHex, direction, (bounds, now) =>
+		this.updateBounds(scidHex, direction, capacityMsat, (bounds, now) =>
 			withForwarded(bounds, Number(amountMsat), now)
 		);
 	}
 
 	/** This channel direction refused an amount for want of liquidity. */
-	recordRefused(scidHex: string, direction: number, amountMsat: bigint): void {
-		this.updateBounds(scidHex, direction, (bounds, now) =>
+	recordRefused(
+		scidHex: string,
+		direction: number,
+		amountMsat: bigint,
+		capacityMsat?: bigint
+	): void {
+		this.updateBounds(scidHex, direction, capacityMsat, (bounds, now) =>
 			withRefused(bounds, Number(amountMsat), now)
 		);
 	}
@@ -150,12 +159,17 @@ export class MissionControl {
 	 * A payment settled over this channel direction: the direction held the
 	 * amount, and the amount now sits on the other side.
 	 */
-	recordSettled(scidHex: string, direction: number, amountMsat: bigint): void {
+	recordSettled(
+		scidHex: string,
+		direction: number,
+		amountMsat: bigint,
+		capacityMsat?: bigint
+	): void {
 		const amount = Number(amountMsat);
-		this.updateBounds(scidHex, direction, (bounds, now) =>
+		this.updateBounds(scidHex, direction, capacityMsat, (bounds, now) =>
 			withMoved(withForwarded(bounds, amount, now), amount, now)
 		);
-		this.updateBounds(scidHex, direction ^ 1, (bounds, now) =>
+		this.updateBounds(scidHex, direction ^ 1, capacityMsat, (bounds, now) =>
 			withMoved(bounds, -amount, now)
 		);
 	}
@@ -163,6 +177,7 @@ export class MissionControl {
 	private updateBounds(
 		scidHex: string,
 		direction: number,
+		capacityMsat: bigint | undefined,
 		update: (
 			bounds: ILiquidityBounds | undefined,
 			now: number
@@ -177,7 +192,12 @@ export class MissionControl {
 		const liquidity = history.liquidity ?? [null, null];
 		const side = direction & 1;
 		liquidity[side] = update(
-			decayBounds(liquidity[side] ?? undefined, now, this.penaltyHalfLifeMs),
+			decayBounds(
+				liquidity[side] ?? undefined,
+				now,
+				this.penaltyHalfLifeMs,
+				capacityMsat === undefined ? undefined : Number(capacityMsat)
+			),
 			now
 		);
 		history.liquidity = liquidity;
@@ -194,12 +214,14 @@ export class MissionControl {
 		capacityMsat?: bigint
 	): number {
 		const known = this.penalties.get(scidHex)?.liquidity?.[direction & 1];
+		const capacity =
+			capacityMsat === undefined ? undefined : Number(capacityMsat);
 		return carryProbability(
 			known
-				? decayBounds(known, Date.now(), this.penaltyHalfLifeMs)
+				? decayBounds(known, Date.now(), this.penaltyHalfLifeMs, capacity)
 				: undefined,
 			Number(amountMsat),
-			capacityMsat === undefined ? undefined : Number(capacityMsat)
+			capacity
 		);
 	}
 
@@ -295,7 +317,12 @@ export class MissionControl {
 			// Payments still say something about its liquidity
 			if (
 				history.liquidity?.some((bounds) =>
-					decayBounds(bounds ?? undefined, now, this.penaltyHalfLifeMs)
+					decayBounds(
+						bounds ?? undefined,
+						now,
+						this.penaltyHalfLifeMs,
+						undefined
+					)
 				)
 			) {
 				continue;

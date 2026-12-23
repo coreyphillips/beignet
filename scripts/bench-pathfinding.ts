@@ -101,6 +101,7 @@ function simulate(
 	let first = 0;
 	let paid = 0;
 	let attempts = 0;
+	let searches = 0;
 	let searchMs = 0;
 	const feesPpm: number[] = [];
 	for (const payee of payees) {
@@ -122,6 +123,7 @@ function simulate(
 				localChannels
 			);
 			searchMs += Number(process.hrtime.bigint() - started) / 1e6;
+			searches++;
 			if (!route) break;
 			attempts++;
 			const legs = route.hops.map((hop, i) => ({
@@ -172,7 +174,7 @@ function simulate(
 		pct(paid),
 		(attempts / payees.length).toFixed(2).padStart(8),
 		median(feesPpm).toFixed(0).padStart(10),
-		(searchMs / Math.max(1, attempts)).toFixed(1).padStart(9)
+		(searchMs / Math.max(1, searches)).toFixed(1).padStart(9)
 	].join('  ');
 }
 

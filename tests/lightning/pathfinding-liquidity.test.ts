@@ -150,6 +150,41 @@ describe('Liquidity-aware pathfinding', () => {
 			expect(chance(1_000n)).to.be.above(0.9);
 		});
 
+		it('believes a refusal of less than what just came in', () => {
+			const before = chance(100_000_000n, 1);
+			mc.recordSettled(SCID, 0, 400_000_000n);
+			mc.recordRefused(SCID, 1, 300_000_000n, CAPACITY);
+			expect(chance(300_000_000n, 1)).to.equal(0);
+			expect(chance(100_000_000n, 1)).to.be.within(0.01, before - 0.01);
+			// It fades like any other refusal from there on.
+			let previous = 0;
+			for (let hour = 1; hour < 16; hour++) {
+				now += HOUR;
+				const next = chance(300_000_000n, 1);
+				expect(next).to.be.above(previous);
+				previous = next;
+			}
+		});
+
+		it('never expects an amount just refused, whatever came before', () => {
+			// Park-Miller, so a failure repeats.
+			let state = 7;
+			const next = (below: number): number =>
+				(state = (state * 48_271) % 2_147_483_647) % below;
+			for (let i = 0; i < 5_000; i++) {
+				const direction = next(2);
+				const amount = BigInt(1 + next(500_000_000));
+				const step = next(3);
+				if (step === 0) mc.recordForwarded(SCID, direction, amount, CAPACITY);
+				if (step === 1) mc.recordSettled(SCID, direction, amount, CAPACITY);
+				if (step === 2) {
+					mc.recordRefused(SCID, direction, amount, CAPACITY);
+					expect(chance(amount, direction)).to.be.closeTo(0, 1e-9);
+				}
+				now += next(HOUR);
+			}
+		});
+
 		it('moves a settled amount to the other side', () => {
 			mc.recordRefused(SCID, 0, 500_000_000n);
 			mc.recordSettled(SCID, 0, 300_000_000n);
@@ -174,6 +209,27 @@ describe('Liquidity-aware pathfinding', () => {
 			expect(later).to.be.within(0.01, fresh - 0.01);
 			now += 20 * HOUR;
 			expect(chance(300_000_000n)).to.equal(fresh);
+		});
+
+		it('halves the gap a small refusal leaves every hour', () => {
+			// 1,000 sat refused by a channel of 5,000,000, then 100,000 asked.
+			const size = 5_000_000_000n;
+			const asked = (): number =>
+				mc.getCarryProbability(SCID, 0, 100_000_000n, size);
+			const unseen = asked();
+			mc.recordRefused(SCID, 0, 1_000_000n, size);
+			expect(asked()).to.equal(0);
+			now += HOUR;
+			expect(asked()).to.be.within(0.85, unseen);
+
+			// A new observation in between does not change how the old one fades.
+			const touched = new MissionControl();
+			touched.import(mc.export());
+			touched.recordForwarded(SCID, 0, 1n, size);
+			now += HOUR;
+			expect(
+				touched.getCarryProbability(SCID, 0, 100_000_000n, size)
+			).to.be.closeTo(asked(), 1e-6);
 		});
 
 		it('says nothing of a channel of unknown size it has not used', () => {
@@ -326,6 +382,55 @@ describe('Liquidity-aware pathfinding', () => {
 			expect(via(route(mc, 0n))).to.equal(X.toString('hex'));
 		});
 
+		it('tries failure history when the estimates leave no route', () => {
+			// From X, D is reached for 5,000 msat over a big channel, which S-X
+			// has no room for, for 500 over one that failed, or free through Y.
+			const g = new NetworkGraph();
+			addChannel(g, S, X, 400, 0, AMOUNT + 600n);
+			addChannel(g, X, D, 401, 5_000, 10_000_000_000n);
+			const failed = addChannel(g, X, D, 402, 500, 110_000_000n);
+			addChannel(g, X, Y, 403, 0, 110_000_000n);
+			addChannel(g, Y, D, 404, 0, 110_000_000n);
+			const mc = new MissionControl();
+			mc.recordFailure(failed);
+			const found = findRoute(
+				g,
+				S,
+				D,
+				AMOUNT,
+				40,
+				20,
+				undefined,
+				mc,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				0n
+			);
+			expect(found!.totalFeeMsat).to.equal(0n);
+		});
+
+		it('does not repeat the searches of a split with no first part', () => {
+			let visits = 0;
+			const getNodeEdges = graph.getNodeEdges.bind(graph);
+			graph.getNodeEdges = (nodeId): ReturnType<typeof getNodeEdges> => {
+				visits++;
+				return getNodeEdges(nodeId);
+			};
+			const count = (mc?: MissionControl): number => {
+				visits = 0;
+				const nowhere = makeNodeId(99);
+				expect(
+					findMultiPathRoute(graph, nowhere, D, AMOUNT, 40, 4, 20, mc)
+				).to.equal(null);
+				return visits;
+			};
+			// Each amount is searched once scored and once unscored.
+			expect(count(new MissionControl())).to.equal(2 * count());
+		});
+
 		it('still returns a route over the cap when there is no other', () => {
 			const found = findRoute(
 				graph,
@@ -402,22 +507,34 @@ describe('Liquidity-aware pathfinding', () => {
 		});
 
 		it('weighs a part with what earlier parts put on the channel', () => {
-			// Two parts of about 60M: the free X-D channel is likely to carry one of
-			// them but not both, and its dearer twin is worth 40 sat then.
-			const g = new NetworkGraph();
-			addChannel(g, S, X, 300, 0, 61_000_000n);
-			addChannel(g, S, X, 301, 0, 61_000_000n);
-			addChannel(g, X, D, 302, 0, 125_000_000n);
-			addChannel(g, X, D, 303, 40_000, 10_000_000_000n);
-			const lastScids = (mc?: MissionControl): Set<string> =>
-				new Set(
-					findMultiPathRoute(g, S, D, 120_000_000n, 40, 4, 20, mc)!.parts.map(
-						(part) =>
-							part.hops[part.hops.length - 1].shortChannelId.toString('hex')
+			// Two parts of about 60M. The free X-D channel is likely to carry one
+			// of them but not both: the second adds about 126 sat of penalty to
+			// the 25 of the first, so a twin is worth 100 sat but not 140.
+			const lastScids = (twinFeeMsat: number, mc?: MissionControl): number => {
+				const g = new NetworkGraph();
+				addChannel(g, S, X, 300, 0, 61_000_000n);
+				addChannel(g, S, X, 301, 0, 61_000_000n);
+				addChannel(g, X, D, 302, 0, 125_000_000n);
+				addChannel(g, X, D, 303, twinFeeMsat, 10_000_000_000n);
+				const { parts } = findMultiPathRoute(
+					g,
+					S,
+					D,
+					120_000_000n,
+					40,
+					4,
+					20,
+					mc
+				)!;
+				return new Set(
+					parts.map(({ hops }) =>
+						hops[hops.length - 1].shortChannelId.toString('hex')
 					)
-				);
-			expect(lastScids().size).to.equal(1);
-			expect(lastScids(new MissionControl()).size).to.equal(2);
+				).size;
+			};
+			expect(lastScids(100_000)).to.equal(1);
+			expect(lastScids(100_000, new MissionControl())).to.equal(2);
+			expect(lastScids(140_000, new MissionControl())).to.equal(1);
 		});
 
 		it('leaves the unscored search as it was', () => {

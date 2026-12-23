@@ -5529,9 +5529,9 @@ method gossip.MissionControl.getPenalty(scidHex: string, currentAmountMsat?: big
 method gossip.MissionControl.import(json: string): void
 method gossip.MissionControl.prune(thresholdMsat?: number): number
 method gossip.MissionControl.recordFailure(scidHex: string, amountMsat?: bigint, direction?: number): void
-method gossip.MissionControl.recordForwarded(scidHex: string, direction: number, amountMsat: bigint): void
-method gossip.MissionControl.recordRefused(scidHex: string, direction: number, amountMsat: bigint): void
-method gossip.MissionControl.recordSettled(scidHex: string, direction: number, amountMsat: bigint): void
+method gossip.MissionControl.recordForwarded(scidHex: string, direction: number, amountMsat: bigint, capacityMsat?: bigint): void
+method gossip.MissionControl.recordRefused(scidHex: string, direction: number, amountMsat: bigint, capacityMsat?: bigint): void
+method gossip.MissionControl.recordSettled(scidHex: string, direction: number, amountMsat: bigint, capacityMsat?: bigint): void
 method gossip.MissionControl.recordSuccess(scidHex: string): void
 get gossip.MissionControl.size(): number
 const gossip.NODE_ANN_TLV_LEASE_RATES = 1n

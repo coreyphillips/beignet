@@ -92,7 +92,7 @@ LightningNode
 `findRoute` ranks a channel by its fee, a flat amount per hop, and two things `MissionControl` keeps:
 
 - a **failure penalty** for channels that failed a payment lately, halving every hour;
-- a **liquidity penalty** for the chance that the channel cannot carry the amount, `-log10(chance)` times a rate that grows with the amount. The chance comes from the channel's size (the larger `htlc_maximum_msat` of its two sides, since gossip carries no capacity), the usual lopsided spread of balances, and what past payments showed: a hop that forwarded an amount held it, a hop that answered `temporary_channel_failure` did not, and a settled payment moved its amount to the other side. These bounds fade with the same half-life.
+- a **liquidity penalty** for the chance that the channel cannot carry the amount, `-log10(chance)` times a rate that grows with the amount. The chance comes from the channel's size (the larger `htlc_maximum_msat` of its two sides, since gossip carries no capacity), the usual lopsided spread of balances, and what past payments showed: a hop that forwarded an amount held it, a hop that answered `temporary_channel_failure` did not, and a settled payment moved its amount to the other side. These bounds fade towards zero and towards the channel's size with the same half-life.
 
 Penalties only rank routes. When the best-ranked route is over `maxFeeMsat`, or there is none, the search runs again with less of the scoring before it gives up. `scripts/bench-pathfinding.ts` measures the ranking over a mainnet gossip snapshot with simulated balances.
 
