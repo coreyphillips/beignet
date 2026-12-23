@@ -501,6 +501,27 @@ interface IRouteSearch {
 	missionControl?: MissionControl;
 	currentTimestamp?: number;
 	policyOverrides?: TPolicyOverrides;
+	maxFeeMsat?: bigint;
+	/** Rank by failure history only, leaving liquidity estimates out. */
+	ignoreLiquidity?: boolean;
+}
+
+/**
+ * The most either side of a channel offers to forward in one HTLC, which
+ * stands in for its capacity: gossip carries no funding amount. Undefined when
+ * neither side states a maximum, or for a routing-hint edge, whose maximum is
+ * a placeholder.
+ */
+function advertisedCapacityMsat(channel: IGraphChannel): bigint | undefined {
+	let capacity: bigint | undefined;
+	for (const update of [channel.update1, channel.update2]) {
+		if (!update || (update.messageFlags & MESSAGE_FLAG_HTLC_MAX) === 0) {
+			continue;
+		}
+		const maximum = update.htlcMaximumMsat;
+		if (maximum !== undefined && (capacity ?? 0n) < maximum) capacity = maximum;
+	}
+	return capacity === 0xffffffffffffffffn ? undefined : capacity;
 }
 
 /**
@@ -515,6 +536,9 @@ interface IRouteSearch {
  * @param amountMsat - Amount to deliver to destination (in millisatoshis)
  * @param finalCltvExpiry - CLTV expiry for the final hop
  * @param maxHops - Maximum number of hops (default 20)
+ * @param maxFeeMsat - Fee the caller will pay. Reliability is given up for a
+ *   cheaper route before the fee goes over it; a route over it is returned
+ *   only when no search finds one within it, so the caller still checks.
  */
 export function findRoute(
 	graph: NetworkGraph,
@@ -529,7 +553,8 @@ export function findRoute(
 	routingHints?: IRoutingHintHop[][],
 	currentTimestamp?: number,
 	localChannels?: ILocalChannelEdge[],
-	policyOverrides?: TPolicyOverrides
+	policyOverrides?: TPolicyOverrides,
+	maxFeeMsat?: bigint
 ): IRoute | null {
 	return searchRoute(
 		{
@@ -551,7 +576,8 @@ export function findRoute(
 			excludedChannels,
 			missionControl,
 			currentTimestamp,
-			policyOverrides
+			policyOverrides,
+			maxFeeMsat
 		},
 		amountMsat
 	);
@@ -567,17 +593,37 @@ function searchRoute(
 	amountMsat: bigint,
 	usedCapacity?: Map<string, bigint>
 ): IRoute | null {
-	const route = searchCheapestRoute(search, amountMsat, usedCapacity);
-	if (route || !search.missionControl) return route;
-	// Each node keeps only its cheapest path. A penalty can make that a path
-	// needing more than an upstream channel carries, and drop the penalized
-	// one that fits. Penalties only rank routes, so they must not leave a
-	// payment with none.
-	return searchCheapestRoute(
-		{ ...search, missionControl: undefined },
-		amountMsat,
-		usedCapacity
+	return rankedWithinCap(search, search.maxFeeMsat, (ranked) =>
+		searchCheapestRoute(ranked, amountMsat, usedCapacity)
 	);
+}
+
+/**
+ * Run a search with less and less reliability scoring until it finds a result
+ * within the fee cap; failing that, the last result found.
+ *
+ * Each node keeps only its cheapest path. A penalty can make that a path
+ * needing more than an upstream channel carries, and drop the penalized one
+ * that fits; it can also make it one whose fee is over the cap. Penalties only
+ * rank routes, so they must not cost a payment a route it could have made.
+ */
+function rankedWithinCap<T extends { totalFeeMsat: bigint }>(
+	search: IRouteSearch,
+	maxFeeMsat: bigint | undefined,
+	run: (ranked: IRouteSearch) => T | null
+): T | null {
+	let found = run(search);
+	if (!search.missionControl) return found;
+	const fits = (): boolean =>
+		found !== null &&
+		(maxFeeMsat === undefined || found.totalFeeMsat <= maxFeeMsat);
+	// Failure history outlasts the liquidity estimates when it is the fee that
+	// is wrong. With no route at all only the unscored search is worth the time.
+	if (found && !fits()) {
+		found = run({ ...search, ignoreLiquidity: true }) ?? found;
+	}
+	if (!fits()) found = run({ ...search, missionControl: undefined }) ?? found;
+	return found;
 }
 
 function searchCheapestRoute(
@@ -595,7 +641,8 @@ function searchCheapestRoute(
 		excludedChannels,
 		missionControl,
 		currentTimestamp,
-		policyOverrides
+		policyOverrides,
+		ignoreLiquidity
 	} = search;
 	const { syntheticEdges, hintDestMap, shadowedScids, localFirstHopScids } =
 		search.overlay;
@@ -717,8 +764,8 @@ function searchCheapestRoute(
 				(update.messageFlags & MESSAGE_FLAG_HTLC_MAX) !== 0
 					? update.htlcMaximumMsat
 					: undefined;
+			const used = usedCapacity?.get(scidHex) ?? 0n;
 			if (usedCapacity) {
-				const used = usedCapacity.get(scidHex) ?? 0n;
 				const maxCapacity = htlcMaximumMsat ?? 0xffffffffffffffffn;
 				const availableCapacity = maxCapacity > used ? maxCapacity - used : 0n;
 				if (current.amountMsat > availableCapacity) continue;
@@ -747,15 +794,34 @@ function searchCheapestRoute(
 			// CLTV budget check: prune routes exceeding max lockup (Fix 3.4)
 			if (newCltv > maxCltvExpiry) continue;
 
-			const penalty = missionControl ? missionControl.getPenalty(scidHex) : 0n;
 			// Cost accumulates along the path, so a penalty weighs on every
 			// route through its edge. Each edge also strictly raises the cost,
 			// which keeps the predecessor map free of cycles.
-			const newCost = current.cost + fee + penalty + HOP_PENALTY_MSAT;
-
+			let newCost = current.cost + fee + HOP_PENALTY_MSAT;
 			const existingBest = bestCost.get(upstreamNodeHex);
+			// Penalties only add to the cost, so an edge already too dear is
+			// dropped before they are worked out.
 			if (existingBest !== undefined && newCost >= existingBest) {
 				continue;
+			}
+			if (missionControl) {
+				const direction = edgeDirection(upstreamNodeHex, current.nodeId);
+				// Parts of one payment on the same channel need their sum.
+				const carried = current.amountMsat + used;
+				newCost += missionControl.getPenalty(scidHex, carried, direction);
+				// We know the balance of our own channels, so the first hop is
+				// a matter of the amount bounds above, not of chance.
+				if (!ignoreLiquidity && upstreamNodeHex !== sourceHex) {
+					newCost += missionControl.getLiquidityPenalty(
+						scidHex,
+						direction,
+						carried,
+						advertisedCapacityMsat(channel)
+					);
+				}
+				if (existingBest !== undefined && newCost >= existingBest) {
+					continue;
+				}
 			}
 
 			bestCost.set(upstreamNodeHex, newCost);
@@ -867,6 +933,9 @@ const DEFAULT_MAX_MPP_PARTS = 4;
  * number of local channels, so a payment that needs one part per channel is
  * never refused by the default alone (issue #1922).
  *
+ * With `maxFeeMsat`, reliability scoring is given up for a cheaper split before
+ * the total fee goes over it, as findRoute does for one route.
+ *
  * Returns null if the total deliverable amount across all paths is insufficient.
  */
 export function findMultiPathRoute(
@@ -883,7 +952,8 @@ export function findMultiPathRoute(
 	localChannels?: ILocalChannelEdge[],
 	excludedChannels?: Set<string>,
 	maxCltvExpiry: number = DEFAULT_MAX_CLTV_EXPIRY,
-	policyOverrides?: TPolicyOverrides
+	policyOverrides?: TPolicyOverrides,
+	maxFeeMsat?: bigint
 ): IMultiPathRoute | null {
 	const partBound =
 		maxParts ?? Math.max(DEFAULT_MAX_MPP_PARTS, localChannels?.length ?? 0);
@@ -908,6 +978,17 @@ export function findMultiPathRoute(
 		currentTimestamp,
 		policyOverrides
 	};
+	return rankedWithinCap(search, maxFeeMsat, (ranked) =>
+		splitPayment(ranked, amountMsat, partBound)
+	);
+}
+
+/** One pass of findMultiPathRoute under one kind of scoring. */
+function splitPayment(
+	search: IRouteSearch,
+	amountMsat: bigint,
+	partBound: number
+): IMultiPathRoute | null {
 	// Track used capacity per SCID to avoid reusing same liquidity
 	const usedCapacity = new Map<string, bigint>();
 	const parts: IRoute[] = [];
@@ -1111,6 +1192,8 @@ import type { IBlindedPath, IBlindedPayInfo } from '../onion/blinded-path';
  * @param amountMsat - Amount to deliver to the recipient (in millisatoshis)
  * @param finalCltvExpiry - CLTV expiry delta for the final hop
  * @param maxHops - Maximum number of hops (default 20)
+ * @param maxFeeMsat - Fee the caller will pay, blinded section included, as
+ *   findRoute takes it
  * @returns Combined route, or null if there is no path to the introduction
  *   node or `amountMsat` falls outside the payinfo's htlc_minimum_msat /
  *   htlc_maximum_msat
@@ -1127,7 +1210,8 @@ export function findRouteToBlindedPath(
 	missionControl?: MissionControl,
 	localChannels?: ILocalChannelEdge[],
 	maxCltvExpiry: number = DEFAULT_MAX_CLTV_EXPIRY,
-	policyOverrides?: TPolicyOverrides
+	policyOverrides?: TPolicyOverrides,
+	maxFeeMsat?: bigint
 ): IRoute | null {
 	const hops = blindedPath.blindedHops;
 	if (hops.length === 0) return null;
@@ -1203,7 +1287,9 @@ export function findRouteToBlindedPath(
 		// Use our local channel edges so a direct channel to the introduction node
 		// is usable even when it isn't in the public gossip graph (interop, private).
 		localChannels,
-		policyOverrides
+		policyOverrides,
+		// The public hops may spend what the blinded section leaves of the cap.
+		maxFeeMsat === undefined ? undefined : maxFeeMsat - blindedFeeMsat
 	);
 	if (!routeToIntro) return null;
 
