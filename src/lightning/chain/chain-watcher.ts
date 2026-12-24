@@ -545,7 +545,9 @@ export interface IChainWatcherChannelManager {
 		height: number | undefined,
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
-		proveMempoolParent?: AssetSpliceParentLookup
+		proveMempoolParent?: AssetSpliceParentLookup,
+		/** Called once the chain has answered, before the wallet is asked: the funding check waits for this or for the end. */
+		proved?: () => void
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
@@ -3462,6 +3464,7 @@ export class ChainWatcher extends EventEmitter {
 			watched.minimumDepth,
 			() => current() && this.tipObservation === tipObservation
 		);
+		let verification: Promise<void> | undefined;
 		let spendScan: Promise<void> | undefined;
 		const startSpendScan = (): void => {
 			spendScan = this.checkFundingSpent(watched, generation, key).catch(
@@ -3482,10 +3485,16 @@ export class ChainWatcher extends EventEmitter {
 				tipObservation,
 				current,
 				startSpendScan,
+				(pending): void => {
+					verification = pending;
+				},
 				finish
 			);
 		} finally {
-			finish?.();
+			// The refresh of a splice funding ends with the wallet's answer, which
+			// this check does not wait for.
+			if (verification) void verification.then(finish);
+			else finish?.();
 			await spendScan;
 		}
 	}
@@ -3496,6 +3505,7 @@ export class ChainWatcher extends EventEmitter {
 		tipObservation: number,
 		current: () => boolean,
 		startSpendScan: () => void,
+		verifying: (pending: Promise<void>) => void,
 		finish?: () => void
 	): Promise<void> {
 		let coins;
@@ -3638,28 +3648,38 @@ export class ChainWatcher extends EventEmitter {
 				if (prove) {
 					const fresh = (): boolean =>
 						current() && tipObservation === this.tipObservation;
-					try {
-						await this.channelManager.observeAssetSpliceFunding?.(
-							id,
-							watched.txid,
-							height,
-							(h, recovery) =>
-								prove.call(this.backend, watched.txid, h, recovery),
-							fresh,
-							mempoolCandidate
-								? (parent, recovery): Promise<boolean> =>
-										this.proveMempoolSpliceParent(
-											watched.txid,
-											parent,
-											recovery,
-											fresh
-										)
-								: undefined
-						);
-					} catch (error) {
-						finish?.();
-						if (current()) this.emitError(error as Error);
-					}
+					// The report below picks an exit by the inclusion, so it waits for
+					// the chain's answer. The wallet's comes on the splice's own chain.
+					await new Promise<void>((proved) => {
+						const observe = async (): Promise<void> => {
+							try {
+								await this.channelManager.observeAssetSpliceFunding?.(
+									id,
+									watched.txid,
+									height,
+									(h, recovery) =>
+										prove.call(this.backend, watched.txid, h, recovery),
+									fresh,
+									mempoolCandidate
+										? (parent, recovery): Promise<boolean> =>
+												this.proveMempoolSpliceParent(
+													watched.txid,
+													parent,
+													recovery,
+													fresh
+												)
+										: undefined,
+									proved
+								);
+							} catch (error) {
+								finish?.();
+								if (current()) this.emitError(error as Error);
+							} finally {
+								proved();
+							}
+						};
+						verifying(observe());
+					});
 					if (!fresh()) return;
 				}
 			} else

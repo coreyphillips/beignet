@@ -121,9 +121,13 @@ export class AssetSpliceLock {
 			this.write({ kind: 'adopt', blockHash: h.block }, h.length);
 	}
 
-	async observe(anchor: IAssetSpliceAnchor | null): Promise<void> {
-		const observation = ++this.observation;
-		this.verifiedBlock = undefined;
+	/**
+	 * What the chain alone decides: an adopted funding that left its block
+	 * needs reconciliation. Returns the anchor the wallet has yet to verify.
+	 */
+	observeChain(
+		anchor: IAssetSpliceAnchor | null
+	): IAssetSpliceAnchor | undefined {
 		const h = this.history();
 		if (h.reconcile) return;
 		const confirmed =
@@ -136,8 +140,15 @@ export class AssetSpliceLock {
 			this.write({ kind: 'reconcile' }, h.length);
 			return;
 		}
-		if (!confirmed || !anchor) return;
-		const sample = Object.freeze({ ...anchor });
+		return confirmed && anchor ? anchor : undefined;
+	}
+
+	async observe(anchor: IAssetSpliceAnchor | null): Promise<void> {
+		const observation = ++this.observation;
+		this.verifiedBlock = undefined;
+		const located = this.observeChain(anchor);
+		if (!located) return;
+		const sample = Object.freeze({ ...located });
 		await this.verify(this.terms, sample);
 		if (observation !== this.observation) return;
 		const current = this.history();

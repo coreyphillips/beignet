@@ -1492,7 +1492,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					);
 				},
 				(id, outpoint) =>
-					!!this.finalObservedClose.get(id)?.spends?.includes(outpoint)
+					!!this.finalObservedClose.get(id)?.spends?.includes(outpoint),
+				(id, txid): void => this.assetSpliceAnswered(id, txid)
 			);
 		}
 		if (config.finalOpening && config.verifyRemoteFundingInput) {
@@ -13541,7 +13542,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		height: number | undefined,
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
-		proveMempoolParent?: AssetSpliceParentLookup
+		proveMempoolParent?: AssetSpliceParentLookup,
+		/** Called once the chain has answered, before the wallet is asked. APPENDED. */
+		proved?: () => void
 	): Promise<void> {
 		await this.assetSpliceConfirmation?.observe(
 			id,
@@ -13549,8 +13552,32 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			height,
 			prove,
 			current,
-			proveMempoolParent
+			proveMempoolParent,
+			proved
 		);
+	}
+	/**
+	 * The watcher reports a splice funding without waiting for the wallet, so
+	 * what that report read of the funding's availability is read again here.
+	 */
+	private assetSpliceAnswered(id: string, txid: string): void {
+		this.updateFinalDepth(id);
+		const height = this.finalObservedFunding.get(id)?.get(txid)?.height;
+		if (height !== undefined && height > 0)
+			this.finalFundingAtHeight(id, txid, height);
+	}
+	/** A final funding is unspent at `height`: what waits for it goes on. */
+	private finalFundingAtHeight(id: string, txid: string, height: number): void {
+		const current = (): boolean =>
+			this.assetSpliceConfirmation?.has(id, txid)
+				? this.assetSpliceConfirmation.hasCurrentInclusion(id, txid, height)
+				: this.finalTransport?.hasDepth(id) === true;
+		this.assetUpdates?.fundingObserved(id, current);
+		this.assetSplice?.fundingObserved(id, txid, current);
+		// The chain's report (#2187 Step 7, 7c, 1.4 (b)).
+		this.assetPaymentsFundingVerified(id, true);
+		// A replacement mined after the reconnect sets no depth yet (#2238).
+		this.finalTransport?.tellAssetUsable(id);
 	}
 	/** Whether a released conversion candidate has a lock entry (#2151 Step 5a, 2.3): the chain watcher's conversion case. */
 	hasConversionLock(id: string, txid: string): boolean {
@@ -13819,6 +13846,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					// fundings.
 					this.watchRevertedCandidates(candidate.channelId);
 				}
+				let spent = !!record || !!this.assetSpliceConfirmation?.hasAdopted(id);
 				if (
 					store.canUpdateFinalCommitments &&
 					currentKindOf(
@@ -13830,6 +13858,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.finalTransport?.restoreFinalSettlements(id);
 					for (const a of store.loadFinalSpliceAttempts(id)) {
 						if (a.aborted !== undefined) continue;
+						if (a.adopted) spent = true;
 						if (a.candidate) this.watchFinalSplice(id, a.candidate.funding);
 						if (a.funded && !a.adopted)
 							this.emit('broadcast:tx', Buffer.from(a.funded, 'hex'));
@@ -13839,9 +13868,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				if (store.canUpdateFinalCommitments || store.canRecoverAssetSplice)
 					for (const raw of store.finalSimpleCloseTransactions(id))
 						this.emit('broadcast:tx', raw);
-				// A later funding spent the opening's once a record exists: it is not
-				// handed to the backend again (#2151 Step 5b, section 8).
-				if (funding && !record) this.emit('broadcast:tx', funding);
+				// A later funding spent the opening's once a record exists (#2151 Step
+				// 5b, section 8) or a splice was adopted: Bitcoin Core refuses the
+				// opening again once its other outputs are spent too.
+				if (funding && !spent) this.emit('broadcast:tx', funding);
 				if (exitToBroadcast) this.emit('broadcast:tx', exitToBroadcast);
 			});
 	}
@@ -14193,18 +14223,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			else this.revertedLeft.delete(id + ':' + txid);
 		}
 		this.updateFinalDepth(id);
-		if (height !== undefined && height > 0) {
-			const current = (): boolean =>
-				this.assetSpliceConfirmation?.has(id, txid)
-					? this.assetSpliceConfirmation.hasCurrentInclusion(id, txid, height)
-					: this.finalTransport?.hasDepth(id) === true;
-			this.assetUpdates?.fundingObserved(id, current);
-			this.assetSplice?.fundingObserved(id, txid, current);
-			// The chain's report (#2187 Step 7, 7c, 1.4 (b)).
-			this.assetPaymentsFundingVerified(id, true);
-			// A replacement mined after the reconnect sets no depth yet (#2238).
-			this.finalTransport?.tellAssetUsable(id);
-		}
+		if (height !== undefined && height > 0)
+			this.finalFundingAtHeight(id, txid, height);
 		const storage = this.config.finalOpening?.storage;
 		if (
 			height !== undefined &&
