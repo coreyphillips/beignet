@@ -13411,8 +13411,27 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 	async retryAssetSpliceLocks(channelId: string): Promise<void> {
 		await this.assetSpliceConfirmation?.retry(channelId);
+		this.settleAssetSpliceDepth(channelId);
 		// An adopted splice's availability (#2187 Step 7, 7c, 1.4 (d)).
 		this.assetPaymentsFundingVerified(channelId, true);
+	}
+	/**
+	 * A lock that completes off the chain scan, on the peer's splice_locked
+	 * or a deferred lock's retry, can adopt or prove a splice after that
+	 * block's scan left the depth gate false, and no scan asks again until
+	 * the next check. So the gate is settled here, once the coordinator has
+	 * sent our own lock, as the plain splice's adoption settles it (#2300).
+	 */
+	private settleAssetSpliceDepth(id: string): void {
+		try {
+			this.updateFinalDepth(id);
+		} catch (error) {
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				error instanceof Error ? error.message : String(error)
+			);
+		}
 	}
 	restoreAssetSpliceWatches(channelId?: string): void {
 		this.assetSpliceConfirmation?.restore(channelId);
@@ -13596,6 +13615,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): Promise<boolean> {
 		const received =
 			(await this.assetSpliceConfirmation?.receive(peer, payload)) ?? false;
+		if (received)
+			this.settleAssetSpliceDepth(
+				decodeSpliceLockedMessage(payload).channelId.toString('hex')
+			);
 		// An adopted splice's availability (#2187 Step 7, 7c, 1.4 (d)).
 		for (const id of [...this.assetPaymentsAwaitingFunding])
 			this.assetPaymentsFundingVerified(id, true);

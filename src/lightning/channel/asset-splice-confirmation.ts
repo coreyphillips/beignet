@@ -1,4 +1,7 @@
-import type { IAssetSpliceInclusionRecovery } from '../chain/asset-splice-inclusion';
+import {
+	AssetSpliceTipChangedError,
+	type IAssetSpliceInclusionRecovery
+} from '../chain/asset-splice-inclusion';
 import { channelTypeRecordsOf } from '../storage/final-channel-type';
 import { decodeSpliceLockedMessage } from '../message/splice';
 import {
@@ -73,6 +76,8 @@ interface Entry {
 	importing?: { block: string; pending: Promise<void> };
 }
 const key = (channel: string, txid: string) => channel + '/' + txid;
+/** Lookups of one observation when each fails only because the tip moved (#2286). */
+const TIP_CHANGED_ATTEMPTS = 3;
 
 /** Bearer of no funding keys. Peer locks and wallet imports are bound to each original-device funding receipt. */
 export class AssetSpliceConfirmationCoordinator {
@@ -447,11 +452,30 @@ export class AssetSpliceConfirmationCoordinator {
 			}
 			return;
 		}
-		const anchor = await prove(e.sample.height, {
+		// The verified result is cleared above, so a lookup that fails only
+		// because the tip moved under it is asked again at once, a bounded
+		// number of times, rather than leaving the channel unavailable until
+		// the next check (#2286). Any other failure stands.
+		const recovery = {
 			store: this.store,
 			channelId: id,
 			finalDigest: e.terms.finalDigest
-		});
+		};
+		let anchor: IAssetSpliceAnchor;
+		for (let attempt = 1; ; attempt++) {
+			try {
+				anchor = await prove(e.sample.height, recovery);
+				break;
+			} catch (error) {
+				if (
+					!(error instanceof AssetSpliceTipChangedError) ||
+					attempt >= TIP_CHANGED_ATTEMPTS ||
+					ticket !== e.ticket ||
+					!current()
+				)
+					throw error;
+			}
+		}
 		if (ticket !== e.ticket || !current()) return;
 		if (anchor.txid !== txid)
 			throw new Error('Verified chain transaction differs from splice funding');
