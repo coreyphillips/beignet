@@ -1,5 +1,6 @@
 import { strict as assert } from 'assert';
 import { Block, crypto, Transaction } from 'bitcoinjs-lib';
+import { AssetSpliceTipChangedError } from '../../src/lightning/chain/asset-splice-inclusion';
 import { ElectrumBackend } from '../../src/lightning/chain/electrum-backend';
 
 const fundingHeight = 101;
@@ -184,7 +185,8 @@ describe('Electrum inclusion for an asset splice candidate', () => {
 				current.hex = replaced.toHex(true);
 			} else backend.setElectrum(fixture().server as never);
 			finish();
-			await assert.rejects(result);
+			// Typed, so the splice confirmation asks again at once (#2286).
+			await assert.rejects(result, AssetSpliceTipChangedError);
 		}
 	});
 
