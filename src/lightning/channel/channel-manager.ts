@@ -1380,6 +1380,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * 3): until then a confirmed one counts as present.
 	 */
 	private readonly revertedLeft = new Set<string>();
+	/** The openings a start did not send, since a splice was adopted, by channel (#2172). */
+	private readonly unsentOpenings = new Map<string, Buffer>();
 	private readonly finalPeerComplete = new WeakMap<
 		Channel,
 		{ tx: string; payload: Buffer; localSent: boolean }
@@ -13441,8 +13443,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				this.finalFundingChecks.delete(key);
 		};
 	}
-	suspendAssetSpliceFunding(id: string, txid: string): void {
-		this.assetSpliceConfirmation?.suspend(id, txid);
+	suspendAssetSpliceFunding(id: string, txid: string, stopped?: boolean): void {
+		this.assetSpliceConfirmation?.suspend(id, txid, stopped);
 	}
 	/**
 	 * Whether an adopted splice's funding gives the channel its depth. A depth
@@ -13858,7 +13860,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					// fundings.
 					this.watchRevertedCandidates(candidate.channelId);
 				}
-				let spent = !!record || !!this.assetSpliceConfirmation?.hasAdopted(id);
+				let adopted = !!this.assetSpliceConfirmation?.hasAdopted(id);
 				if (
 					store.canUpdateFinalCommitments &&
 					currentKindOf(
@@ -13870,7 +13872,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.finalTransport?.restoreFinalSettlements(id);
 					for (const a of store.loadFinalSpliceAttempts(id)) {
 						if (a.aborted !== undefined) continue;
-						if (a.adopted) spent = true;
+						if (a.adopted) adopted = true;
 						if (a.candidate) this.watchFinalSplice(id, a.candidate.funding);
 						if (a.funded && !a.adopted)
 							this.emit('broadcast:tx', Buffer.from(a.funded, 'hex'));
@@ -13880,12 +13882,25 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				if (store.canUpdateFinalCommitments || store.canRecoverAssetSplice)
 					for (const raw of store.finalSimpleCloseTransactions(id))
 						this.emit('broadcast:tx', raw);
-				// A later funding spent the opening's once a record exists (#2151 Step
-				// 5b, section 8) or a splice was adopted: Bitcoin Core refuses the
-				// opening again once its other outputs are spent too.
-				if (funding && !spent) this.emit('broadcast:tx', funding);
+				// A later funding spent the opening's once a record exists: it is not
+				// handed to the backend again (#2151 Step 5b, section 8). An adopted
+				// splice spent it too, but a reorganisation while the node was off can
+				// have dropped both, so `finalFundingMissing` still sends it.
+				if (funding && !record) {
+					if (adopted) this.unsentOpenings.set(id, funding);
+					else this.emit('broadcast:tx', funding);
+				}
 				if (exitToBroadcast) this.emit('broadcast:tx', exitToBroadcast);
 			});
+	}
+
+	/** The backend lists a final funding neither in a block nor in its mempool. */
+	finalFundingMissing(id: string, txid: string): void {
+		const opening = this.unsentOpenings.get(id);
+		if (!opening || bitcoin.Transaction.fromBuffer(opening).getId() !== txid)
+			return;
+		this.unsentOpenings.delete(id);
+		this.emit('broadcast:tx', opening);
 	}
 
 	/**

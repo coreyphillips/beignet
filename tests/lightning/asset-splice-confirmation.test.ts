@@ -710,6 +710,46 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			expect(out, 'the moved funding is not verified').to.deep.equal([]);
 			expect(errors).to.deep.equal([]);
 		});
+		for (const lost of ['verification', 'import'] as const)
+			it(`asks again after the watcher restarts, with the ${lost} before it lost`, async () => {
+				await peerLocks();
+				if (lost === 'import') {
+					const host = manager['config'].finalOpening!.dualFunding!;
+					const confirm = host.confirmSpliceFunding!;
+					host.confirmSpliceFunding = (): Promise<void> => {
+						host.confirmSpliceFunding = confirm;
+						return new Promise<void>(() => {});
+					};
+				}
+				await watch();
+				if (lost === 'import') await answer();
+				await block(23);
+				expect(asked, 'one call out').to.equal(1);
+				watcher.stop();
+				await watcher.start();
+				backend.newBlock(24);
+				await watch();
+				await tick();
+				expect(asked).to.equal(2);
+				if (lost === 'verification') await answer();
+				expect(available(), 'the lost call locks nothing').to.equal(false);
+				await answer();
+				expect(available()).to.equal(true);
+				expect(spendable()).to.equal(true);
+				expect(errors).to.deep.equal([]);
+			});
+		it('does not ask beside a call still out after a failed coin lookup', async () => {
+			await watch();
+			const listUnspent = backend.listUnspent;
+			backend.listUnspent = async (): Promise<never> => {
+				throw new Error('backend unavailable');
+			};
+			await block(23);
+			backend.listUnspent = listUnspent;
+			await block(24);
+			expect(errors).to.deep.equal(['backend unavailable']);
+			expect(asked).to.equal(1);
+		});
 		it('retracts only after an import still out has ended', async () => {
 			const host = manager['config'].finalOpening!.dualFunding!;
 			let imported!: () => void;

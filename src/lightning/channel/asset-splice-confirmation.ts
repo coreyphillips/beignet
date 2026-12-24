@@ -242,9 +242,14 @@ export class AssetSpliceConfirmationCoordinator {
 			for (const e of era) this.register(e, session.peer);
 		}
 	}
-	suspend(id: string, txid: string): void {
+	/**
+	 * `stopped`: the chain watch ended. The wallet may have lost the call still
+	 * out, and its context has expired, so the next watch asks again.
+	 */
+	suspend(id: string, txid: string, stopped = false): void {
 		const e = this.entries.get(key(id, txid));
 		if (!e) return;
+		if (stopped) this.release(e);
 		++e.ticket;
 		e.lock.suspend();
 		e.verified = undefined;
@@ -500,6 +505,13 @@ export class AssetSpliceConfirmationCoordinator {
 		return this.queued(e, () => this.verified(e, ticket, live, anchor));
 	}
 
+	/** The entry's next step waits for none before it. */
+	private release(e: Entry): void {
+		e.asking = undefined;
+		e.pending = undefined;
+		e.chain = Promise.resolve();
+	}
+
 	/**
 	 * Run `step` after the entry's earlier one. A wallet that does not answer
 	 * then holds one call and one waiting step, however many blocks pass.
@@ -511,11 +523,8 @@ export class AssetSpliceConfirmationCoordinator {
 		if (
 			e.asking?.method === 'verifySpliceFunding' &&
 			e.lock.state().needsReconciliation
-		) {
-			e.asking = undefined;
-			e.pending = undefined;
-			e.chain = Promise.resolve();
-		}
+		)
+			this.release(e);
 		if (e.pending) {
 			e.pending.step = step;
 			return e.pending.promise;

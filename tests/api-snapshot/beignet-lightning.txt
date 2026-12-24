@@ -1020,6 +1020,7 @@ interface chain.IChainWatcherChannelManager
 method chain.IChainWatcherChannelManager.assetOpeningAnchor?(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
 method chain.IChainWatcherChannelManager.beginFinalFundingObservation?(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
 method chain.IChainWatcherChannelManager.endAssetAnchorGroups?(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
+method chain.IChainWatcherChannelManager.finalFundingMissing?(id: string, txid: string): void
 method chain.IChainWatcherChannelManager.finalSpliceParent?(id: string, txid: string): IFinalFundingReference | undefined
 method chain.IChainWatcherChannelManager.forgetFinalFundingConfirmation?(id: Buffer, txid?: string): void
 method chain.IChainWatcherChannelManager.fundingLineageSpend?(channelIdHex: string, spent: { txid: string; outputIndex: number; }, spendingTxid: string): boolean
@@ -1043,7 +1044,7 @@ method chain.IChainWatcherChannelManager.observeFinalFunding?(id: string, txid: 
 method chain.IChainWatcherChannelManager.off<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
 method chain.IChainWatcherChannelManager.on<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
 method chain.IChainWatcherChannelManager.setSpendCheck?(check: chain.SpendCheck | undefined): void
-method chain.IChainWatcherChannelManager.suspendAssetSpliceFunding?(id: string, txid: string): void
+method chain.IChainWatcherChannelManager.suspendAssetSpliceFunding?(id: string, txid: string, stopped?: boolean): void
 interface chain.IChainWatcherConfig
 property chain.IChainWatcherConfig.backend: chain.IChainBackend
 property chain.IChainWatcherConfig.channelManager: chain.IChainWatcherChannelManager
@@ -1772,6 +1773,7 @@ method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
 method channel.ChannelManager.finalFulfilUndelivered(id: string, htlcId: bigint): boolean
+method channel.ChannelManager.finalFundingMissing(id: string, txid: string): void
 method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
 method channel.ChannelManager.finalOpeningInfo(id?: Buffer): node.IChannelInfo[]
@@ -1905,7 +1907,7 @@ method channel.ChannelManager.startAssetSpliceUpdate(channelId: Buffer, changes:
 method channel.ChannelManager.startConversion(channelId: Buffer, request: { reference: Buffer; }): Promise<channel.IConversionStartResult>
 method channel.ChannelManager.startFinalSplice(id: Buffer, plan: FinalSplicePlan): void
 method channel.ChannelManager.stopAssetOpenings(): void
-method channel.ChannelManager.suspendAssetSpliceFunding(id: string, txid: string): void
+method channel.ChannelManager.suspendAssetSpliceFunding(id: string, txid: string, stopped?: boolean): void
 method channel.ChannelManager.takeAuxiliaryClaimsPastExpiry(): Array<{ channelId: Buffer; htlcId: bigint; cltvExpiry: number; }>
 method channel.ChannelManager.triggerAnnouncementDepth(channelId: Buffer, blockHeight: number, txIndex: number, localNodeId: Buffer, signAnnouncement: (data: Buffer) => { nodeSig: Buffer; bitcoinSig: Buffer; }): void
 method channel.ChannelManager.txSignaturesStillHeld(channel: channel.Channel): boolean

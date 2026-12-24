@@ -536,7 +536,8 @@ export interface IChainWatcherChannelManager {
 		minimumDepth: number,
 		current: () => boolean
 	): (() => void) | undefined;
-	suspendAssetSpliceFunding?(id: string, txid: string): void;
+	/** `stopped`: the watch has ended, so the wallet's call still out is not waited for either. */
+	suspendAssetSpliceFunding?(id: string, txid: string, stopped?: boolean): void;
 	/** Takes the watcher's spend check, or none (ChannelManager.setSpendCheck). */
 	setSpendCheck?(check: SpendCheck | undefined): void;
 	observeAssetSpliceFunding?(
@@ -576,6 +577,8 @@ export interface IChainWatcherChannelManager {
 		txid: string
 	): IFinalFundingReference | undefined;
 	forgetFinalFundingConfirmation?(id: Buffer, txid?: string): void;
+	/** The backend's history does not list a watched final funding (#2172). */
+	finalFundingMissing?(id: string, txid: string): void;
 	observeFinalFunding?(
 		id: string,
 		txid: string,
@@ -1330,7 +1333,8 @@ export class ChainWatcher extends EventEmitter {
 		for (const watched of this.watchedFundings.values()) {
 			this.channelManager.suspendAssetSpliceFunding?.(
 				watched.channelId.toString('hex'),
-				watched.txid
+				watched.txid,
+				true
 			);
 			if (watched.finalFundingValueSat !== undefined)
 				this.channelManager.observeFinalFunding?.(
@@ -4324,6 +4328,11 @@ export class ChainWatcher extends EventEmitter {
 			input?.history ??
 			(await this.backend.getScriptHashHistory(watched.scriptHash));
 		if (superseded()) return;
+		if (
+			watched.finalFundingValueSat !== undefined &&
+			!history.some((entry) => entry.txid === outpoint.txid)
+		)
+			this.channelManager.finalFundingMissing?.(idHex, outpoint.txid);
 
 		// Look for the transaction that spends our funding output. The script's
 		// history can contain MULTIPLE non-spending entries sharing the same
