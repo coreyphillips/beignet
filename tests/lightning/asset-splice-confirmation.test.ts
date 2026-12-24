@@ -646,7 +646,23 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			]);
 			expect(reports).to.have.length(1);
 		});
-		it('hands the replacement exit to the chain watcher when earlier listeners throw', async () => {
+		it('is reported when the thrown value cannot be read as text', () => {
+			const { store } = f.devices[0];
+			const load = store.loadFinalFundingExits;
+			store.loadFinalFundingExits = (): never => {
+				// String() throws on it.
+				throw Object.create(null);
+			};
+			try {
+				manager.observeFinalFunding(f.id, txid, 20, false);
+			} finally {
+				store.loadFinalFundingExits = load;
+			}
+			expect(reports).to.deep.equal([
+				f.id + ': Exit switch failed: something that could not be read'
+			]);
+		});
+		it('hands the replacement exit to the chain watcher when earlier listeners throw or reject', async () => {
 			await manager.observeAssetSpliceFunding(
 				f.id,
 				txid,
@@ -665,6 +681,10 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 				// String() throws on it.
 				throw Object.create(null);
 			});
+			const rejects = async (): Promise<void> => {
+				throw new Error('listener rejected');
+			};
+			manager.on('broadcast:tx', rejects as () => void);
 			const backend = new TwoExitBackend();
 			const broadcasts: string[] = [];
 			backend.broadcastTransaction = async (hex): Promise<string> => {
@@ -681,7 +701,9 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 				expect(broadcasts).to.deep.equal([e.candidate.localCommitment]);
 				expect(reports).to.deep.equal([
 					f.id + ': Exit broadcast listener failed: listener failed',
-					f.id + ': Exit broadcast listener failed'
+					f.id +
+						': Exit broadcast listener failed: something that could not be read',
+					f.id + ': Exit broadcast listener failed: listener rejected'
 				]);
 			} finally {
 				watcher.stop();

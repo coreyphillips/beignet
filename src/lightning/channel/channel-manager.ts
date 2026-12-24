@@ -979,6 +979,15 @@ export const CHANNEL_INDEX_FLOOR_STRIDE = 128;
  */
 export const CHANNEL_INDEX_FLOOR_MAX = 0x7fffffff - 2 ** 20;
 
+/** The text of a thrown value. String() itself throws on an object with no prototype. */
+function describeThrown(error: unknown): string {
+	try {
+		return String(error instanceof Error ? error.message : error);
+	} catch {
+		return 'something that could not be read';
+	}
+}
+
 /** A refusal's message, and its code when the refusing arm set one. */
 function refusalFields(action: IErrorAction): {
 	error: string;
@@ -14250,8 +14259,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		try {
 			if (this.switchFinalExit(id, storage)) this.exitSwitchReports.delete(id);
 		} catch (error) {
-			const text =
-				prefix + (error instanceof Error ? error.message : String(error));
+			const text = prefix + describeThrown(error);
 			const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
 			if (reported.has(text)) return;
 			reported.add(text);
@@ -14353,18 +14361,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const exit = storage.requestFinalOpeningExit(id, hash);
 			// Stored now, so no later report offers it again. emit() stops at the
 			// first throw, which could leave out the chain watcher (#2169).
+			const report = (error: unknown): void =>
+				this.emitContained(
+					'error',
+					Buffer.from(id, 'hex'),
+					'Exit broadcast listener failed: ' + describeThrown(error)
+				);
 			for (const listener of this.rawListeners('broadcast:tx')) {
 				try {
-					Reflect.apply(listener, this, [exit]);
+					// captureRejections covers only emit(), so an async listener's
+					// rejection is caught here.
+					Promise.resolve(Reflect.apply(listener, this, [exit])).catch(report);
 				} catch (error) {
-					let text = 'Exit broadcast listener failed';
-					try {
-						text +=
-							': ' + (error instanceof Error ? error.message : String(error));
-					} catch {
-						// Not every thrown value converts to text.
-					}
-					this.emitContained('error', Buffer.from(id, 'hex'), text);
+					report(error);
 				}
 			}
 			return true;
