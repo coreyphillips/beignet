@@ -76,6 +76,8 @@ interface Entry {
 	pending?: { step: () => Promise<void>; promise: Promise<void> };
 	/** The wallet call still out. */
 	asking?: { method: keyof IAssetSpliceConfirmationProvider };
+	/** The proved observation whose wallet steps have not ended. */
+	unanswered?: number;
 }
 const key = (channel: string, txid: string) => channel + '/' + txid;
 
@@ -296,6 +298,13 @@ export class AssetSpliceConfirmationCoordinator {
 			(height === undefined || entry.sample.height === height)
 		);
 	}
+	/** Whether the wallet has yet to answer for the current inclusion. */
+	awaitsWallet(id: string, txid: string): boolean {
+		const e = this.entries.get(key(id, txid));
+		return (
+			!!e && e.unanswered === e.ticket && this.hasCurrentInclusion(id, txid)
+		);
+	}
 	status(id: string, txid: string) {
 		const e = this.entries.get(key(id, txid));
 		if (!e) return;
@@ -486,6 +495,7 @@ export class AssetSpliceConfirmationCoordinator {
 		)
 			return;
 		e.lock.observeChain(anchor);
+		e.unanswered = ticket;
 		proved?.();
 		return this.queued(e, () => this.verified(e, ticket, live, anchor));
 	}
@@ -543,7 +553,10 @@ export class AssetSpliceConfirmationCoordinator {
 		} catch (error) {
 			if (live()) throw error;
 		} finally {
-			if (live()) this.answered?.(channelId, txid);
+			if (live()) {
+				e.unanswered = undefined;
+				this.answered?.(channelId, txid);
+			}
 		}
 	}
 	async receive(peer: string, raw: Buffer): Promise<boolean> {
@@ -590,8 +603,11 @@ export class AssetSpliceConfirmationCoordinator {
 		}
 	}
 	async reconnected(peer: string): Promise<void> {
-		for (const e of this.entries.values())
-			if (e.peer === peer) {
+		// Together: one channel's wallet call may never end, and the peer still
+		// needs the other channels' locks.
+		await Promise.all(
+			[...this.entries.values()].map(async (e): Promise<void> => {
+				if (e.peer !== peer) return;
 				e.sent = undefined;
 				const sample = e.sample;
 				if (sample?.current())
@@ -602,7 +618,8 @@ export class AssetSpliceConfirmationCoordinator {
 						sample.prove,
 						sample.current
 					);
-			}
+			})
+		);
 	}
 	disconnected(peer: string): void {
 		// The independent chain watch still establishes which funding can be spent offline.

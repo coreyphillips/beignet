@@ -25,6 +25,10 @@
  *   being built is admitted within `maxHtlcs` and waits in S's outbox
  *   while the candidate is pending; once the splice locks it commits on
  *   the child, R settles it, and both records are COMPLETED.
+ * - S2 (5) (#2172): S1's settled round on the child, then both sides'
+ *   watches checked again with every message dropped: the drained stop
+ *   still holds `reconnect` on both, since no reconnect showed that the
+ *   peer has the round's revocation.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -47,6 +51,7 @@ import {
 	type ISponsorWorld
 } from './helpers/asset-payments-sponsor';
 import { block } from './helpers/asset-payments-anchor';
+import { holdsOf } from './helpers/asset-payments-drain';
 import { assetFundingOf, roundMembersOf } from './helpers/conversion-lock';
 import { HeaderChain } from './helpers/conversion-two-exits';
 import { RECORD_SPLICE, spliceCoin } from './helpers/record-splice-host';
@@ -211,6 +216,46 @@ describe('Routed asset payments: an asset splice with a routed HTLC settled acro
 				expect(c.w.managerErrors, 'no manager error').to.deep.equal([[], []]);
 			});
 		});
+
+	it("S2 (5) (#2172). a recheck of the adopted splice, with no word from the peer, keeps the drained stop's reconnect on both sides", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await sponsorWorld(s, { generation: 5 });
+			const { S, R } = c;
+			const id = c.w.p.channelId;
+			const { hash, child } = await heldSplice(c, 's2');
+			await lock(c, child);
+			expect(c.node(R).settleHeldHtlc(hash)).to.equal(true);
+			await c.w.settle();
+			const holds = (): string[][] =>
+				[S, R].map((i): string[] => holdsOf(c!.node(i), id));
+			expect(holds(), 'after the round').to.deep.equal([
+				['reconnect'],
+				['reconnect']
+			]);
+			c.w.p.link.drop((): boolean => true);
+			const opening = c.w.p.fundingTxid;
+			for (const i of [S, R]) {
+				const { chainWatcher: watcher } = c.node(i) as Any;
+				// The spent opening's own report comes once the splice's has ended.
+				const check = watcher.checkFundingConfirmation.bind(watcher);
+				watcher.checkFundingConfirmation = async (
+					key: string,
+					...rest: unknown[]
+				): Promise<void> => {
+					if (watcher.watchedFundings.get(key)?.txid === opening)
+						await c!.w.settle();
+					return check(key, ...rest);
+				};
+				watcher.recheckAllWatches();
+			}
+			await c.w.settle();
+			await c.w.settle();
+			expect(holds(), 'after the recheck').to.deep.equal([
+				['reconnect'],
+				['reconnect']
+			]);
+		});
+	});
 
 	it("K20 (6) (pin, green at base; control: S's outbox count). a second HTLC paid while the splice is built waits in S's outbox within maxHtlcs, and commits on the child once it locks", async () => {
 		await withPaymentsSwitch(async () => {

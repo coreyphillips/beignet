@@ -13444,6 +13444,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	suspendAssetSpliceFunding(id: string, txid: string): void {
 		this.assetSpliceConfirmation?.suspend(id, txid);
 	}
+	/**
+	 * Whether an adopted splice's funding gives the channel its depth. A depth
+	 * already set stands while the wallet verifies that funding again: setting
+	 * it anew resumes the updates as a reconnect does, with no word from the peer.
+	 */
+	private assetSpliceDepthStands(id: string, txid: string): boolean {
+		return (
+			this.isAssetSpliceFundingAvailable(id, txid) ||
+			(!!this.finalTransport?.hasDepth(id) &&
+				!!this.assetSpliceConfirmation?.awaitsWallet(id, txid))
+		);
+	}
 	isAssetSpliceFundingAvailable(id: string, txid: string): boolean {
 		const height = this.finalObservedFunding.get(id)?.get(txid)?.height;
 		if (
@@ -14608,7 +14620,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				const ready =
 					!!funding &&
 					!summary.reconciliation &&
-					this.isAssetSpliceFundingAvailable(id, funding) &&
+					this.assetSpliceDepthStands(id, funding) &&
 					!!this.finalDepthByChannel.get(id)?.has(funding);
 				// An asset-spliced parent keeps its depth as well (#2151 Step 4c2, 4.2).
 				this.finalTransport?.assetSpliceSpendable(
@@ -14751,7 +14763,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			id,
 			watched &&
 				!funding.reconciliation &&
-				this.isAssetSpliceFundingAvailable(id, child!)
+				this.assetSpliceDepthStands(id, child!)
 		);
 		return true;
 	}

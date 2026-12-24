@@ -255,6 +255,49 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			first.finalDigest
 		);
 	});
+	it("a reconnect sends one splice's lock again while the wallet still verifies another with the same peer (#2172)", async () => {
+		const { store } = f.devices[0];
+		const first = f.evidence(0),
+			second = { ...f.otherCandidate(0), finalDigest: 'ca'.repeat(32) };
+		for (const e of [first, second]) {
+			f.retain(0, e);
+			recordAssetSpliceFundingPhase(
+				store,
+				loadAssetSpliceExitProofs(store, f.id, e.finalDigest)
+			);
+		}
+		const [stalled, answered] = [first, second].map(
+			(e) => e.candidate.fundingTxid
+		);
+		const sent: Buffer[] = [];
+		const c = new AssetSpliceConfirmationCoordinator(
+			store,
+			{
+				verifySpliceFunding: (ctx): Promise<void> =>
+					ctx.fundingTxid === stalled
+						? new Promise<void>(() => {})
+						: Promise.resolve()
+			},
+			() => {},
+			(_peer, raw) => sent.push(raw)
+		);
+		c.restore(f.id);
+		const observe = (txid: string): Promise<void> =>
+			c.observe(
+				f.id,
+				txid,
+				10,
+				async () => ({ txid, blockHash: 'de'.repeat(32), confirmations: 3 }),
+				() => true
+			);
+		void observe(stalled);
+		await observe(answered);
+		expect(sent).to.have.length(1);
+		void c.reconnected(f.devices[1].party.binding.nodeId);
+		await new Promise<void>((done) => setImmediate(done));
+		expect(sent).to.have.length(2);
+		expect(sent[1].equals(sent[0])).to.equal(true);
+	});
 	it('requires the exact live unspent funding in addition to its historical bilateral adoption', async () => {
 		const { store, party } = f.devices[0],
 			e = f.evidence(0);
@@ -597,6 +640,39 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			expect(available()).to.equal(true);
 			expect(spendable()).to.equal(true);
 			expect(refreshing()).to.equal(false);
+		});
+		it('keeps the depth of an adopted splice while it verifies again, and drops it once it refuses', async () => {
+			const transport = manager['finalTransport']!;
+			let resumed = 0;
+			Object.assign(transport, { resumeAssetSplice: () => resumed++ });
+			transport.opened(f.devices[1].party.binding.nodeId, f.id);
+			await peerLocks();
+			await watch();
+			await answer();
+			expect(spendable()).to.equal(true);
+			const before = resumed;
+			await block(23);
+			expect(out).to.have.length(1);
+			expect(available(), 'updates wait for the answer').to.equal(false);
+			expect(spendable(), 'while it verifies').to.equal(true);
+			await answer();
+			expect(available()).to.equal(true);
+			expect(resumed, 'nothing resumes as on a reconnect').to.equal(before);
+			manager['config'].finalOpening!.dualFunding!.verifySpliceFunding =
+				async (): Promise<void> => {
+					throw new Error('proof not found');
+				};
+			await block(24);
+			expect(errors).to.deep.equal(['proof not found']);
+			expect(spendable(), 'after the refusal').to.equal(false);
+		});
+		it('reports a refresh whose end throws', async () => {
+			manager.beginFinalFundingObservation = (): (() => void) => (): void => {
+				throw new Error('refresh failed');
+			};
+			await watch();
+			await answer();
+			expect(errors).to.deep.equal(['refresh failed']);
 		});
 		it('does not hold a force close on the mined candidate', async () => {
 			await watch();

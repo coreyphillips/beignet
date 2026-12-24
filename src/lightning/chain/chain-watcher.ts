@@ -3493,7 +3493,10 @@ export class ChainWatcher extends EventEmitter {
 		} finally {
 			// The refresh of a splice funding ends with the wallet's answer, which
 			// this check does not wait for.
-			if (verification) void verification.then(finish);
+			if (verification)
+				void verification
+					.then(finish)
+					.catch((error: unknown): void => this.emitError(error as Error));
 			else finish?.();
 			await spendScan;
 		}
