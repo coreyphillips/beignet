@@ -26,6 +26,7 @@ import {
 	BitcoindFundingProvider,
 	bitcoinRpc,
 	ensureBitcoindFunds,
+	listenOnFreePort,
 	sleep
 } from './shared-helpers';
 import {
@@ -33,7 +34,6 @@ import {
 	ISubmarineInvoicer,
 	ISubmarineScene,
 	SUBMARINE_PROVIDER_CONFIG,
-	freePort,
 	makeSwapNode,
 	openBeignetFundedChannelTo,
 	runSubmarineSwapHappyPath,
@@ -122,8 +122,7 @@ describe('Interop: submarine swap with CLN (issue #743)', function () {
 			swaps: { ...SUBMARINE_PROVIDER_CONFIG, chainSource }
 		});
 		const client2 = makeSwapNode('submarine-client-cln');
-		const port = await freePort();
-		await client2.listen(port);
+		const port = await listenOnFreePort(client2);
 		await provider.connectPeer(client2.getNodeId(), '127.0.0.1', port);
 		await sleep(1_500);
 

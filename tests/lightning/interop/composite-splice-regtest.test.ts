@@ -89,7 +89,9 @@ async function freePort(): Promise<number> {
 	return new Promise((resolve, reject) => {
 		const server = net.createServer();
 		server.on('error', reject);
-		server.listen(0, '127.0.0.1', () => {
+		// The address the daemon binds: a port free on loopback alone can still
+		// be taken there.
+		server.listen(0, '0.0.0.0', () => {
 			const port = (server.address() as net.AddressInfo).port;
 			server.close(() => resolve(port));
 		});

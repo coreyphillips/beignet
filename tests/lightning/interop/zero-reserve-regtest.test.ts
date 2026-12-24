@@ -1,6 +1,5 @@
 /** Real funding and splice transactions for negotiated wallet reserve waivers. */
 import { expect } from 'chai';
-import * as net from 'net';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -28,6 +27,7 @@ import {
 	bitcoinRpc,
 	mineBlocks,
 	ensureBitcoindFunds,
+	listenOnFreePort,
 	sleep
 } from './shared-helpers';
 
@@ -37,17 +37,6 @@ async function waitFor(test: () => boolean, label: string): Promise<void> {
 		if (Date.now() > until) throw new Error(`Timed out waiting for ${label}`);
 		await sleep(50);
 	}
-}
-
-async function freePort(): Promise<number> {
-	return new Promise((resolve, reject) => {
-		const server = net.createServer();
-		server.on('error', reject);
-		server.listen(0, '127.0.0.1', () => {
-			const port = (server.address() as net.AddressInfo).port;
-			server.close(() => resolve(port));
-		});
-	});
 }
 
 describe('Regtest: negotiated zero reserve and splice max', function () {
@@ -117,8 +106,7 @@ describe('Regtest: negotiated zero reserve and splice max', function () {
 					const primary = make('primary');
 					let wallet = make('wallet');
 					try {
-						const port = await freePort();
-						await primary.listen(port);
+						const port = await listenOnFreePort(primary);
 						primary.addTrustedPeer(wallet.getNodeId());
 						wallet.addTrustedPeer(primary.getNodeId());
 						await wallet.connectPeer(primary.getNodeId(), '127.0.0.1', port);

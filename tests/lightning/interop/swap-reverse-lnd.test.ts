@@ -26,6 +26,7 @@ import {
 	bitcoinRpc,
 	ensureBitcoindFunds,
 	mineBlocks,
+	listenOnFreePort,
 	sleep
 } from './shared-helpers';
 import {
@@ -33,7 +34,6 @@ import {
 	ISwapPayer,
 	ISwapScene,
 	SWAP_PROVIDER_CONFIG,
-	freePort,
 	makeSwapNode,
 	runReverseSwapHappyPath,
 	runReverseSwapRefundPath
@@ -98,8 +98,7 @@ describe('Interop: reverse swap with LND (issue #737)', function () {
 			swaps: { ...SWAP_PROVIDER_CONFIG, chainSource }
 		});
 		const client2 = makeSwapNode('swap-client-lnd');
-		const port = await freePort();
-		await client2.listen(port);
+		const port = await listenOnFreePort(client2);
 		await provider.connectPeer(client2.getNodeId(), '127.0.0.1', port);
 		await sleep(1_500);
 

@@ -21,7 +21,6 @@
  */
 
 import { expect } from 'chai';
-import * as net from 'net';
 import crypto from 'crypto';
 import { LndRestClient } from './lnd-client';
 import {
@@ -39,6 +38,7 @@ import {
 	bitcoinRpc,
 	mineBlocks,
 	setupRoutingForChannel,
+	listenOnFreePort,
 	sleep
 } from './shared-helpers';
 import { LightningNode } from '../../../src/lightning/node/lightning-node';
@@ -113,17 +113,6 @@ function makeNode(
 	return node;
 }
 
-async function freePort(): Promise<number> {
-	return new Promise((resolve, reject) => {
-		const server = net.createServer();
-		server.on('error', reject);
-		server.listen(0, '127.0.0.1', () => {
-			const port = (server.address() as net.AddressInfo).port;
-			server.close(() => resolve(port));
-		});
-	});
-}
-
 describe('Interop: LND pays through a JIT intercept SCID (issue #594)', function () {
 	this.timeout(240_000);
 
@@ -190,8 +179,7 @@ describe('Interop: LND pays through a JIT intercept SCID (issue #594)', function
 			bob.handleNewBlock(tip);
 
 			// ── bob connects to alice and trusts it for the coming zero-conf open ──
-			const bobPort = await freePort();
-			await bob.listen(bobPort);
+			const bobPort = await listenOnFreePort(bob);
 			bob.addTrustedPeer(aliceId);
 			await alice.connectPeer(bobId, '127.0.0.1', bobPort);
 			await sleep(1_500);
@@ -363,8 +351,7 @@ describe('Interop: LND pays through a JIT intercept SCID (issue #594)', function
 			alice.handleNewBlock(tip);
 			bob.handleNewBlock(tip);
 
-			const bobPort = await freePort();
-			await bob.listen(bobPort);
+			const bobPort = await listenOnFreePort(bob);
 			bob.addTrustedPeer(aliceId);
 			await alice.connectPeer(bobId, '127.0.0.1', bobPort);
 			await sleep(1_500);
