@@ -470,8 +470,26 @@ export interface ICommitmentKeys {
 	remoteHtlcPubkey: Buffer;
 }
 
+/** How many commitments' keys are kept: several channels' worth. */
+const COMMITMENT_KEYS_KEPT = 32;
+/** Commitment keys derived lately, the oldest first. Public keys only. */
+const commitmentKeysKept = new Map<string, ICommitmentKeys>();
+
+const copyCommitmentKeys = (keys: ICommitmentKeys): ICommitmentKeys => ({
+	revocationPubkey: Buffer.from(keys.revocationPubkey),
+	localDelayedPubkey: Buffer.from(keys.localDelayedPubkey),
+	remotePaymentPubkey: Buffer.from(keys.remotePaymentPubkey),
+	localHtlcPubkey: Buffer.from(keys.localHtlcPubkey),
+	remoteHtlcPubkey: Buffer.from(keys.remoteHtlcPubkey)
+});
+
 /**
  * Derive the set of keys needed for a commitment transaction.
+ *
+ * One commitment is built several times over: to check its outputs, to sign
+ * or verify it, and for its HTLC signatures. Each build needs the same keys,
+ * and they are a pure function of public keys, so the last few sets are kept,
+ * by every input they were derived from. Each caller gets its own copy.
  *
  * @param localBasepoints - Local party's basepoints
  * @param remoteBasepoints - Remote party's basepoints
@@ -479,6 +497,50 @@ export interface ICommitmentKeys {
  * @param isLocal - true if building the local commitment (we hold it)
  */
 export function deriveCommitmentKeys(
+	localBasepoints: {
+		revocationBasepoint: Buffer;
+		paymentBasepoint: Buffer;
+		delayedPaymentBasepoint: Buffer;
+		htlcBasepoint: Buffer;
+	},
+	remoteBasepoints: {
+		revocationBasepoint: Buffer;
+		paymentBasepoint: Buffer;
+		delayedPaymentBasepoint: Buffer;
+		htlcBasepoint: Buffer;
+	},
+	perCommitmentPoint: Buffer,
+	isLocal: boolean
+): ICommitmentKeys {
+	const id = Buffer.concat([
+		Buffer.from([isLocal ? 1 : 0]),
+		perCommitmentPoint,
+		...[localBasepoints, remoteBasepoints].flatMap((side) => [
+			side.revocationBasepoint,
+			side.paymentBasepoint,
+			side.delayedPaymentBasepoint,
+			side.htlcBasepoint
+		])
+	]).toString('hex');
+	let keys = commitmentKeysKept.get(id);
+	if (keys) commitmentKeysKept.delete(id);
+	else
+		keys = copyCommitmentKeys(
+			computeCommitmentKeys(
+				localBasepoints,
+				remoteBasepoints,
+				perCommitmentPoint,
+				isLocal
+			)
+		);
+	// Put back last, so the set dropped is the one unused the longest.
+	commitmentKeysKept.set(id, keys);
+	if (commitmentKeysKept.size > COMMITMENT_KEYS_KEPT)
+		commitmentKeysKept.delete(commitmentKeysKept.keys().next().value!);
+	return copyCommitmentKeys(keys);
+}
+
+function computeCommitmentKeys(
 	localBasepoints: {
 		revocationBasepoint: Buffer;
 		paymentBasepoint: Buffer;
