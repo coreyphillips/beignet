@@ -14626,10 +14626,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * rule, which a plain record's era reads as well (#2151 Step 5c2a,
 	 * section 6 and v1.1 item 2). While the latest attempt's candidate is
 	 * released and not adopted: our lock's watch once we locked, else the
-	 * candidate's parent at depth or the live funding's or the candidate's
-	 * watch. Otherwise the live funding's own watch, which is the latest
+	 * live funding's or the candidate's watch, or the candidate's parent at
+	 * depth. Otherwise the live funding's own watch, which is the latest
 	 * adopted splice's once there is one. `root` is the era's root txid: the
-	 * opening's, or the record's.
+	 * opening's, or the record's. Both callers clear an observed close when
+	 * it is true.
 	 */
 	private spliceFundingConfirmed(
 		id: string,
@@ -14643,14 +14644,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const pending = attempts[attempts.length - 1];
 		const next =
 			candidate && bitcoin.Transaction.fromHex(candidate.fundingTxHex).getId();
+		if (pending?.localLock) return !!live?.has(pending.localLock);
+		if (live && (live.has(active) || (!!next && live.has(next)))) return true;
 		const parentSecured =
-			next &&
+			!!next &&
 			!pending.adopted &&
-			this.finalObservedFunding.get(id)?.get(next)?.parentAtDepth;
-		return pending?.localLock
-			? !!live?.has(pending.localLock)
-			: !!parentSecured ||
-					(!!live && (live.has(active) || (!!next && live.has(next))));
+			!!this.finalObservedFunding.get(id)?.get(next)?.parentAtDepth;
+		if (!parentSecured) return false;
+		// The sighting outlives the parent's spend until the candidate's next
+		// check, so it cannot outrank a close seen in a block (#2176).
+		const close = this.finalObservedClose.get(id);
+		return !close || !ChannelManager.confirmedClose(close);
 	}
 
 	/**
@@ -14658,7 +14662,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * section 6 with v1.1 items 1, 2 and 7, v1.2 item 1 and v1.4 item 2): the
 	 * era's live funding, read as era 0 reads its own. While a released
 	 * candidate is pending, our lock, the candidate's parent at depth or
-	 * either watch confirms it and clears an observed close, as in era 0.
+	 * either watch confirms it and clears an observed close, as in era 0:
+	 * the parent at depth clears only a close seen in the mempool (#2176).
 	 * Once a splice is adopted, only that splice's own watch does: the
 	 * record's funding, which the watcher forgets once the child spends it,
 	 * and the lock-depth rule (`recordAtDepth`) no longer count. The gate is
