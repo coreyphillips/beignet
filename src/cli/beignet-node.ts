@@ -1445,6 +1445,18 @@ function paymentFeeMsat(info: IPaymentInfo): bigint | undefined {
 }
 
 /**
+ * Why a payment failed, in words, or undefined when the record does not say.
+ * An onion failure code wins; a payment that failed locally has none, and
+ * only the engine's failureReason explains it.
+ */
+function paymentFailureDescription(info: IPaymentInfo): string | undefined {
+	if (info.failureCode !== undefined) {
+		return describeFailureCode(info.failureCode);
+	}
+	return info.failureReason || undefined;
+}
+
+/**
  * Whether a payment record marks its invoice paid: a completed receive for
  * the hash. Null and undefined (no record) read as unpaid.
  */
@@ -14380,10 +14392,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					cleanup();
 					// The handler in create() ran first and released the claim
 					// if nothing is out for the hash any more.
-					const failDesc =
-						info.failureCode !== undefined
-							? describeFailureCode(info.failureCode)
-							: 'unknown';
+					const failDesc = paymentFailureDescription(info) ?? 'unknown';
 					reject(
 						new BeignetError(
 							'PAYMENT_FAILED',
@@ -14800,10 +14809,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					cleanup();
 					// The handler in create() ran first and released the claim
 					// if nothing is out for the hash any more.
-					const failDesc =
-						info.failureCode !== undefined
-							? describeFailureCode(info.failureCode)
-							: 'unknown';
+					const failDesc = paymentFailureDescription(info) ?? 'unknown';
 					reject(
 						new BeignetError(
 							'PAYMENT_FAILED',
@@ -15510,11 +15516,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (p.completedAt !== undefined) info.completedAt = p.completedAt;
 		if (p.failureCode !== undefined) {
 			info.failureCode = p.failureCode;
-			info.failureDescription = describeFailureCode(p.failureCode);
-		} else if (p.failureReason) {
-			// A local failure has no onion code, so without this the API reports a
-			// FAILED payment with nothing at all to explain it.
-			info.failureDescription = p.failureReason;
+		}
+		const failureDescription = paymentFailureDescription(p);
+		if (failureDescription !== undefined) {
+			info.failureDescription = failureDescription;
 		}
 		const feeMsat = paymentFeeMsat(p);
 		if (feeMsat !== undefined) info.feeSats = spendLimitSats(feeMsat);
@@ -16833,10 +16838,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					cleanup();
 					// The handler in create() ran first and released the claim
 					// if nothing is out for the hash any more.
-					const failDesc =
-						info.failureCode !== undefined
-							? describeFailureCode(info.failureCode)
-							: 'unknown';
+					const failDesc = paymentFailureDescription(info) ?? 'unknown';
 					reject(
 						new BeignetError(
 							'PAYMENT_FAILED',
