@@ -14357,12 +14357,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				try {
 					Reflect.apply(listener, this, [exit]);
 				} catch (error) {
-					this.emitContained(
-						'error',
-						Buffer.from(id, 'hex'),
-						'Exit broadcast listener failed: ' +
-							(error instanceof Error ? error.message : String(error))
-					);
+					let text = 'Exit broadcast listener failed';
+					try {
+						text +=
+							': ' + (error instanceof Error ? error.message : String(error));
+					} catch {
+						// Not every thrown value converts to text.
+					}
+					this.emitContained('error', Buffer.from(id, 'hex'), text);
 				}
 			}
 			return true;

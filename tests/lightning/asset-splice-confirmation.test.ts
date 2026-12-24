@@ -646,7 +646,7 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			]);
 			expect(reports).to.have.length(1);
 		});
-		it('hands the replacement exit to the chain watcher when an earlier listener throws', async () => {
+		it('hands the replacement exit to the chain watcher when earlier listeners throw', async () => {
 			await manager.observeAssetSpliceFunding(
 				f.id,
 				txid,
@@ -661,13 +661,17 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			manager.on('broadcast:tx', () => {
 				throw new Error('listener failed');
 			});
+			manager.on('broadcast:tx', () => {
+				// String() throws on it.
+				throw Object.create(null);
+			});
 			const backend = new TwoExitBackend();
 			const broadcasts: string[] = [];
 			backend.broadcastTransaction = async (hex): Promise<string> => {
 				broadcasts.push(hex);
 				return Transaction.fromHex(hex).getId();
 			};
-			// Subscribes after the listener that throws.
+			// Subscribes after the listeners that throw.
 			const watcher = new ChainWatcher({ backend, channelManager: manager });
 			try {
 				manager.observeFinalFunding(f.id, txid, 20, false);
@@ -676,7 +680,8 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 				expect(recorded()).to.equal(e.candidate.localCommitment);
 				expect(broadcasts).to.deep.equal([e.candidate.localCommitment]);
 				expect(reports).to.deep.equal([
-					f.id + ': Exit broadcast listener failed: listener failed'
+					f.id + ': Exit broadcast listener failed: listener failed',
+					f.id + ': Exit broadcast listener failed'
 				]);
 			} finally {
 				watcher.stop();
