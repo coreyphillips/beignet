@@ -646,6 +646,42 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			]);
 			expect(reports).to.have.length(1);
 		});
+		it('hands the replacement exit to the chain watcher when an earlier listener throws', async () => {
+			await manager.observeAssetSpliceFunding(
+				f.id,
+				txid,
+				20,
+				async () => ({
+					txid,
+					blockHash: 'b0'.repeat(32),
+					confirmations: 1
+				}),
+				() => true
+			);
+			manager.on('broadcast:tx', () => {
+				throw new Error('listener failed');
+			});
+			const backend = new TwoExitBackend();
+			const broadcasts: string[] = [];
+			backend.broadcastTransaction = async (hex): Promise<string> => {
+				broadcasts.push(hex);
+				return Transaction.fromHex(hex).getId();
+			};
+			// Subscribes after the listener that throws.
+			const watcher = new ChainWatcher({ backend, channelManager: manager });
+			try {
+				manager.observeFinalFunding(f.id, txid, 20, false);
+				manager.observeFinalFunding(f.id, txid, 20, false);
+				await new Promise((done) => setImmediate(done));
+				expect(recorded()).to.equal(e.candidate.localCommitment);
+				expect(broadcasts).to.deep.equal([e.candidate.localCommitment]);
+				expect(reports).to.deep.equal([
+					f.id + ': Exit broadcast listener failed: listener failed'
+				]);
+			} finally {
+				watcher.stop();
+			}
+		});
 		it('leaves the chain watcher to record the funding depth on the same scan', async () => {
 			const tx = Transaction.fromHex(e.candidate.funding.fundingTxHex);
 			const outputIndex = e.candidate.funding.fundingOutputIndex;

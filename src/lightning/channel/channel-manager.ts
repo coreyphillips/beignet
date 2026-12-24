@@ -14350,7 +14350,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			!bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash) &&
 			storage.loadFinalFundingExits(id).some((v) => v.fundingTxid.equals(hash))
 		) {
-			this.emit('broadcast:tx', storage.requestFinalOpeningExit(id, hash));
+			const exit = storage.requestFinalOpeningExit(id, hash);
+			// Stored now, so no later report offers it again. emit() stops at the
+			// first throw, which could leave out the chain watcher (#2169).
+			for (const listener of this.rawListeners('broadcast:tx')) {
+				try {
+					Reflect.apply(listener, this, [exit]);
+				} catch (error) {
+					this.emitContained(
+						'error',
+						Buffer.from(id, 'hex'),
+						'Exit broadcast listener failed: ' +
+							(error instanceof Error ? error.message : String(error))
+					);
+				}
+			}
 			return true;
 		}
 		return false;
