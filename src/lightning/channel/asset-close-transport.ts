@@ -98,14 +98,16 @@ interface ISession {
 		{ resolve(value: Buffer): void; reject(error: Error): void }
 	>;
 	receivers: Map<ObjectPhase, AssetOpenObjectReceiver>;
-	/** Both hosts hold the close's proofs: a later agreement releases them. */
-	agreed?: true;
+	/** The host is keeping the proofs: a release goes after it. */
+	retaining?: Promise<void>;
 }
 
 const errorText = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
 const pair = <T>(first: boolean, ours: T, theirs: T): AssetOpenPair<T> =>
 	first ? [ours, theirs] : [theirs, ours];
+const releaseKey = (id: string, attempt: Buffer): string =>
+	id + ':' + attempt.toString('hex');
 const u64 = (n: bigint): Buffer => {
 	const b = Buffer.alloc(8);
 	b.writeBigUInt64BE(n);
@@ -144,6 +146,8 @@ export class AssetCloseTransport {
 	/** Channels whose signature went out since the last block. */
 	private readonly signed = new Set<string>();
 	private readonly retryAt = new Map<string, number>();
+	/** Releases the host has not finished, by channel and attempt. */
+	private readonly releases = new Map<string, Promise<void>>();
 
 	constructor(
 		private readonly runtime: IFinalOpeningRuntime,
@@ -420,6 +424,14 @@ export class AssetCloseTransport {
 			s.attempt = claimed;
 			throw new Error('Asset close names another channel state');
 		}
+		const releasing = this.releases.get(releaseKey(s.id, s.attempt));
+		if (releasing) {
+			await releasing;
+			this.alive(s);
+		}
+		// Each layout has its own attempt. An agreed one is not negotiated again.
+		if (this.agreedTo(s.id, s.attempt))
+			throw new Error('Asset close layout was already agreed');
 		const mine = Buffer.from(await host.proposeClose(s.ctx));
 		this.alive(s);
 		let theirs: Buffer;
@@ -452,9 +464,10 @@ export class AssetCloseTransport {
 			pair(first, authorization, await this.take(s, 'authorization'))
 		);
 		this.alive(s);
-		await host.retainClose(
+		s.retaining = host.retainClose(
 			this.receipt(s, finalDigest.toString('hex'), transaction)
 		);
+		await s.retaining;
 		this.alive(s);
 		this.agree(s, transaction, finalDigest);
 		this.ack(s, 'final_ack', finalDigest);
@@ -505,7 +518,6 @@ export class AssetCloseTransport {
 		this.store.assetCloseStep(s.id, this.runtime.root, (close) =>
 			close.agree(agreed)
 		);
-		s.agreed = true;
 		if (before && before.attempt !== agreed.attempt)
 			this.abandon(
 				s.id,
@@ -725,22 +737,52 @@ export class AssetCloseTransport {
 		if (this.sessions.get(s.id) === s) this.sessions.delete(s.id);
 		for (const waiting of s.waiting.values()) waiting.reject(error);
 		s.waiting.clear();
-		// An agreed close keeps its proofs: the acceptor may still be asked to
-		// complete it, and the next agreement releases them.
-		if (!s.agreed) this.abandon(s.id, s.peer, s.ctx.attempt, error.message);
+		this.abandon(s.id, s.peer, s.ctx.attempt, error.message, s.retaining);
 	}
 
+	/** Whether the stored close is this attempt's: its signature may still come. */
+	private agreedTo(id: string, attempt: Buffer): boolean {
+		return (
+			this.store.loadFinalSimpleClose(id)?.asset?.agreed.attempt ===
+			attempt.toString('hex')
+		);
+	}
+
+	/**
+	 * Release an attempt's proofs, unless the stored close is that attempt's:
+	 * the next agreement releases that one. A store that does not read
+	 * releases nothing. An attempt is negotiated only once its release is
+	 * done, so one under way is enough.
+	 */
 	private abandon(
 		id: string,
 		peer: string,
 		attempt: Buffer,
-		reason: string
+		reason: string,
+		retaining?: Promise<void>
 	): void {
-		void (async (): Promise<void> =>
-			this.host.abandonClose(
+		const key = releaseKey(id, attempt);
+		if (this.releases.has(key)) return;
+		const report = (error: unknown): void =>
+			this.ports.report(id, errorText(error));
+		try {
+			if (this.agreedTo(id, attempt)) return;
+		} catch (error) {
+			return report(error);
+		}
+		const release = async (): Promise<void> => {
+			if (retaining) await retaining.catch(() => undefined);
+			await this.host.abandonClose(
 				{ channelId: id, peer, attempt: Buffer.from(attempt) },
 				reason
-			))().catch((error): void => this.ports.report(id, errorText(error)));
+			);
+		};
+		this.releases.set(
+			key,
+			release()
+				.catch(report)
+				.finally(() => this.releases.delete(key))
+		);
 	}
 
 	private ack(

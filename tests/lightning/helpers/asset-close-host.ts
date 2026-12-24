@@ -87,6 +87,8 @@ export class CloseHostStub implements IAssetCloseHost {
 	facts?: IAssetCloseBitcoin;
 	/** A member's name to throw from, once. */
 	fault?: string;
+	/** Holds `retainClose` before it keeps, or `abandonClose` before it returns. */
+	gate?: (name: 'retainClose' | 'abandonClose') => Promise<void> | undefined;
 	constructor(
 		private readonly n: number,
 		readonly units: readonly [bigint, bigint] = [700n, 300n]
@@ -160,6 +162,7 @@ export class CloseHostStub implements IAssetCloseHost {
 	};
 	retainClose = async (receipt: IAssetCloseReceipt): Promise<void> => {
 		this.called('retainClose');
+		await this.gate?.('retainClose');
 		this.retained.push(receipt);
 	};
 	confirmClose: IAssetCloseHost['confirmClose'] = async (receipt) => {
@@ -169,5 +172,6 @@ export class CloseHostStub implements IAssetCloseHost {
 	abandonClose: IAssetCloseHost['abandonClose'] = (ctx, reason) => {
 		this.called('abandonClose');
 		this.abandoned.push({ attempt: ctx.attempt.toString('hex'), reason });
+		return this.gate?.('abandonClose');
 	};
 }
