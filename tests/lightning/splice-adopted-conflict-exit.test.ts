@@ -2269,8 +2269,9 @@ describe('An adopted zero-conf splice that can never confirm: the exit on the ea
 			.getTrackedOutputs()
 			.filter((o) => o.outputType === OutputType.OFFERED_HTLC);
 		expect(offered, 'the one offered output').to.have.length(1);
-		// The shape: the classifier asks D first (same amount, lower expiry).
-		expect(offered[0].htlcId, 'attributed to D').to.equal(d.id);
+		expect(offered[0].htlcId, 'attributed to E').to.equal(55n);
+		// A monitor recorded before issue #2272 can name D here, and keeps it.
+		offered[0].htlcId = d.id;
 		expect(
 			(
 				n.alice as unknown as {

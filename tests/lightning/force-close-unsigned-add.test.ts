@@ -27,19 +27,33 @@ import {
 	DEFAULT_CHANNEL_CONFIG,
 	HtlcState,
 	IHtlcEntry,
+	isAnchorChannel,
 	isTaprootChannel
 } from '../../src/lightning/channel/types';
 import { createFundingScript } from '../../src/lightning/script/funding';
 import { createTaprootFundingScript } from '../../src/lightning/script/funding-taproot';
+import {
+	taprootHtlcLeafSighash,
+	verifyTaprootHtlcLeaf
+} from '../../src/lightning/script/htlc-taproot';
 import { taprootCommitmentSighash } from '../../src/lightning/channel/commitment-musig';
-import { buildLocalCommitment } from '../../src/lightning/channel/commitment-builder';
+import {
+	buildLocalCommitment,
+	deriveCommitmentKeys
+} from '../../src/lightning/channel/commitment-builder';
+import {
+	classifyOutputs,
+	resolveOurCommitmentOutputs
+} from '../../src/lightning/chain/output-resolver';
+import { CommitmentType, OutputType } from '../../src/lightning/chain/types';
 import { generateFromSeed, MAX_INDEX } from '../../src/lightning/keys/shachain';
 import {
 	IChannelBasepoints,
 	perCommitmentPointFromSecret
 } from '../../src/lightning/keys/derivation';
-import { getPublicKey } from '../../src/lightning/crypto/ecdh';
+import { getPublicKey, verify } from '../../src/lightning/crypto/ecdh';
 import { MessageType } from '../../src/lightning/message/types';
+import { seedKey } from './helpers/real-signing';
 import { writableState } from './helpers/writable-state';
 
 // ─── Node plumbing (model: errored-channel-backstops.test.ts) ───
@@ -546,6 +560,111 @@ describe('The force-close rebuild and an unsigned add (issue #643)', function ()
 		alice.destroy();
 		bob.destroy();
 	});
+
+	for (const taproot of [false, true]) {
+		it(`gives the output of a signed part to it, not to its unsigned twin (issue #2272, ${
+			taproot ? 'taproot' : 'witness v0'
+		})`, function () {
+			// Two parts of one payment, same amount: their offered scripts are
+			// identical. The later part has the lower expiry and Bob never signs
+			// it in, so the one output is the older part's.
+			const alice = createNode(taproot ? 740 : 730, taproot);
+			const bob = createNode(taproot ? 741 : 731, taproot);
+			const filter: IFilter = { allow: () => true };
+			wire(alice, bob, filter);
+			const channelId = openReadyChannel(alice, bob);
+			const bobId = bob.getNodeId();
+			let signedRounds = 0;
+			filter.allow = (from: string, type: number): boolean => {
+				if (from !== bobId) return true;
+				if (type === MessageType.UPDATE_FAIL_MALFORMED_HTLC) return false;
+				if (type !== MessageType.COMMITMENT_SIGNED) return true;
+				return signedRounds++ === 0;
+			};
+
+			const manager = alice.getChannelManager();
+			const hash = crypto.randomBytes(32);
+			const onion = Buffer.alloc(1366);
+			manager.addHtlc(channelId, HTLC_MSAT, hash, EXPIRY, onion);
+			manager.addHtlc(channelId, HTLC_MSAT, hash, EXPIRY - 40, onion);
+
+			const st = manager.getChannel(channelId)!.getFullState();
+			expect(isTaprootChannel(st.channelType)).to.equal(taproot);
+			expect(st.htlcs.get('offered-0')!.addRemoteSigned).to.equal(true);
+			expect(st.htlcs.get('offered-1')!.addRemoteSigned).to.equal(false);
+
+			const tx = plannedCommitment(alice, channelId);
+			const tracked = classifyOutputs(
+				tx,
+				st,
+				CommitmentType.OUR_COMMITMENT,
+				st.localCommitmentNumber
+			);
+			const offered = tracked.filter(
+				(o) => o.outputType === OutputType.OFFERED_HTLC
+			);
+			expect(offered, 'one output for the hash').to.have.length(1);
+			expect(offered[0].htlcId, 'owned by the signed part').to.equal(0n);
+			expect(offered[0].cltvExpiry).to.equal(EXPIRY);
+
+			const seed = makeSeed(taproot ? 740 : 730);
+			const { spendTx, witness } = resolveOurCommitmentOutputs(
+				st,
+				tracked,
+				st.localCommitmentNumber,
+				Buffer.from('0014' + '11'.repeat(20), 'hex'),
+				10,
+				new Map(),
+				seedKey(seed, 3),
+				seedKey(seed, 4),
+				st.remoteHtlcSignatures
+			).find((r) => r.trackedOutput === offered[0])!;
+			expect(spendTx!.locktime).to.equal(EXPIRY);
+			const { remoteHtlcPubkey } = deriveCommitmentKeys(
+				st.localBasepoints,
+				st.remoteBasepoints!,
+				perCommitmentPointFromSecret(
+					generateFromSeed(
+						st.localPerCommitmentSeed,
+						MAX_INDEX - st.localCommitmentNumber
+					)
+				),
+				true
+			);
+			const stored = st.remoteHtlcSignatures[offered[0].htlcSigIndex!];
+			const covered = taproot
+				? verifyTaprootHtlcLeaf(
+						taprootHtlcLeafSighash(
+							spendTx!,
+							tx.outs[offered[0].outputIndex].script,
+							Number(offered[0].amount),
+							// <remote sig> <local sig> <timeout leaf> <control block>
+							witness![2]
+						),
+						remoteHtlcPubkey,
+						stored
+				  )
+				: verify(
+						spendTx!.hashForWitnessV0(
+							0,
+							offered[0].witnessScript!,
+							Number(offered[0].amount),
+							isAnchorChannel(st.channelType)
+								? bitcoin.Transaction.SIGHASH_SINGLE |
+										bitcoin.Transaction.SIGHASH_ANYONECANPAY
+								: bitcoin.Transaction.SIGHASH_ALL
+						),
+						remoteHtlcPubkey,
+						stored
+				  );
+			expect(
+				covered,
+				'the stored HTLC signature covers the HTLC-timeout'
+			).to.equal(true);
+			alice.destroy();
+			bob.destroy();
+		});
+	}
 
 	it('rebuilds when the default reading trims every output (issue #657)', function () {
 		// The dust refusal judges the DEFAULT reading, and legacy code had no

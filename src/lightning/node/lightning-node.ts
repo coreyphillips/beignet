@@ -48640,11 +48640,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * ever claim it.
 	 *
 	 * Absent means no offered output of the close carries its payment hash
-	 * at all: an offered script commits to the hash alone, and the classifier
-	 * can attribute the output of a same-hash HTLC that is on the close to
-	 * one that is not (htlcMatchOrder asks the same amount and the lower
-	 * expiry first), so an htlcId alone can read absent a leg whose output
-	 * the peer can still claim with the preimage.
+	 * at all: an offered script commits to the hash alone, and a monitor
+	 * recorded before the classifier asked an unsigned add last
+	 * (htlcMatchOrder, issue #2272) can name a same-hash HTLC that is not on
+	 * the close as the output's owner, so an htlcId alone can read absent a
+	 * leg whose output the peer can still claim with the preimage.
 	 *
 	 * Answers only while the row is FORCE_CLOSED: once the monitor resolves
 	 * fully and the row is CLOSED, such a leg is ambiguous again, and its

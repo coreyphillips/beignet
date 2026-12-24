@@ -1476,14 +1476,16 @@ function htlcMatchOrder(
 	if (!isLocalCommitment) return ordered;
 	// On OUR commitment an add the peer has not signed in yet has no output:
 	// the commitment we broadcast is the one the stored signature covers, and
-	// that signature predates the add (issue #1295). A retry on the same hash
-	// and expiry has a byte-identical script all the same, so such an entry
-	// is asked last, after every entry whose output can really be there. It
-	// stays a candidate, because the script comparison is the arbiter and
+	// that signature predates the add (issues #1295 and #2272). A retry on the
+	// same hash and expiry, or for an offered add another part of the payment
+	// at any expiry, has a byte-identical script all the same, so such an
+	// entry is asked last, after every entry whose output can really be there.
+	// It stays a candidate, because the script comparison is the arbiter and
 	// the flag is only our reading of the records.
 	const unsignedAdd = ([, entry]: [string, IHtlcEntry]): boolean =>
-		entry.direction === HtlcDirection.RECEIVED &&
-		entry.addLocallyRevoked === false;
+		entry.direction === HtlcDirection.RECEIVED
+			? entry.addLocallyRevoked === false
+			: entry.addRemoteSigned === false;
 	return [
 		...ordered.filter((e) => !unsignedAdd(e)),
 		...ordered.filter(unsignedAdd)
