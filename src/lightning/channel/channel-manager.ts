@@ -14205,14 +14205,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (!released) {
 				// v1.1 item 11's state follows the released rule below (#2151
 				// Step 6a, v1.2 item 1 and v1.3 item 2): no switch while a
-				// confirmed close is set, and a throw contained. So does the
-				// stuck state with our parent exit offered (#2151 Step 6c2,
-				// section 3.3).
+				// confirmed close is set. So does the stuck state with our
+				// parent exit offered (#2151 Step 6c2, section 3.3).
 				if (
 					!this.offeredRevertedCandidate(id) &&
 					!this.offeredStuckParent(id)
 				) {
-					this.switchFinalExit(id, storage);
+					this.switchFinalExitContained(id, storage, 'Exit switch failed: ');
 					return;
 				}
 				if (closed && ChannelManager.confirmedClose(closed)) return;
@@ -14238,14 +14237,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
-	/** `switchFinalExit` with a throw contained and reported once per text, until a switch succeeds (#2151 Step 4c2, 1.4). */
-	private switchFinalExitContained(id: string, storage: SqliteStorage): void {
+	/**
+	 * `switchFinalExit` with a throw contained and reported once per text,
+	 * until a switch succeeds (#2151 Step 4c2, 1.4). The chain watcher records
+	 * the funding depth only after this returns (#2169).
+	 */
+	private switchFinalExitContained(
+		id: string,
+		storage: SqliteStorage,
+		prefix = 'Asset conversion exit switch failed: '
+	): void {
 		try {
 			if (this.switchFinalExit(id, storage)) this.exitSwitchReports.delete(id);
 		} catch (error) {
 			const text =
-				'Asset conversion exit switch failed: ' +
-				(error instanceof Error ? error.message : String(error));
+				prefix + (error instanceof Error ? error.message : String(error));
 			const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
 			if (reported.has(text)) return;
 			reported.add(text);

@@ -8,6 +8,10 @@ import { ChannelState } from '../../src/lightning/channel/types';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import {
+	ChainWatcher,
+	computeScriptHash
+} from '../../src/lightning/chain/chain-watcher';
 import type { IAuxiliaryDualFunding } from '../../src/lightning/channel/asset-opening-provider';
 import { AssetSpliceConfirmationCoordinator } from '../../src/lightning/channel/asset-splice-confirmation';
 import { nodeStorageView } from '../../src/cli/node-storage-view';
@@ -24,6 +28,7 @@ import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
 import { TestChain, TestChainBackend } from './helpers/auxiliary-chain';
 import { referenceProvider } from './helpers/auxiliary-pair';
+import { TwoExitBackend } from './helpers/conversion-two-exits';
 import { boundParticipant } from './helpers/final-opening-signing';
 
 describe('Splice lock, confirmed wallet receipt and offline recovery', function () {
@@ -584,5 +589,101 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 		expect(manager.finalOpeningInfo(id)[0].state).to.equal(
 			ChannelState.FORCE_CLOSED
 		);
+	});
+	describe('an exit switch that throws (#2169)', () => {
+		const FAILED =
+			'Exit switch failed: Asset splice close needs one confirmed unspent funding outpoint';
+		let manager: ChannelManager, e: ReturnType<typeof f.evidence>;
+		let txid: string, sent: Buffer[], reports: string[];
+		const recorded = (): string | undefined =>
+			f.devices[0].store
+				.loadFinalDaemonOpening(f.id)!
+				.exitToBroadcast?.toString('hex');
+		beforeEach(() => {
+			const { store, party } = f.devices[0];
+			e = f.evidence(0);
+			f.retain(0);
+			f.sign(0, f.context(0));
+			manager = new ChannelManager({
+				finalOpening: { storage: store, root: party.root },
+				persistence: { persist: () => 'committed' }
+			} as unknown as IChannelManagerConfig);
+			manager.restoreAssetSpliceWatches(f.id);
+			txid = e.candidate.fundingTxid;
+			store.requestFinalOpeningExit(
+				f.id,
+				Transaction.fromHex(e.parent.localCommitment).ins[0].hash
+			);
+			sent = [];
+			reports = [];
+			manager.on('broadcast:tx', (raw: Buffer) => sent.push(raw));
+			manager.on('error', (id: Buffer | null, message: string) =>
+				reports.push(id?.toString('hex') + ': ' + message)
+			);
+		});
+		it('keeps the requested exit and is reported once, and a later report with a proven inclusion switches', async () => {
+			// At a height, with no inclusion proved: neither funding is eligible.
+			manager.observeFinalFunding(f.id, txid, 20, false);
+			manager.observeFinalFunding(f.id, txid, 20, false);
+			expect(reports).to.deep.equal([f.id + ': ' + FAILED]);
+			expect(recorded()).to.equal(e.parent.localCommitment);
+			expect(sent).to.deep.equal([]);
+			await manager.observeAssetSpliceFunding(
+				f.id,
+				txid,
+				20,
+				async () => ({
+					txid,
+					blockHash: 'b0'.repeat(32),
+					confirmations: 1
+				}),
+				() => true
+			);
+			manager.observeFinalFunding(f.id, txid, 20, false);
+			expect(recorded()).to.equal(e.candidate.localCommitment);
+			expect(sent.map((raw) => raw.toString('hex'))).to.deep.equal([
+				e.candidate.localCommitment
+			]);
+			expect(reports).to.have.length(1);
+		});
+		it('leaves the chain watcher to record the funding depth on the same scan', async () => {
+			const tx = Transaction.fromHex(e.candidate.funding.fundingTxHex);
+			const outputIndex = e.candidate.funding.fundingOutputIndex;
+			const out = tx.outs[outputIndex];
+			const hash = computeScriptHash(out.script);
+			// No inclusion lookup, so the candidate is never proved.
+			const backend = new TwoExitBackend();
+			backend.setTransaction(tx);
+			backend.setHistory(hash, [{ txid, height: 20 }]);
+			backend.coins.set(hash, [
+				{ txid, outputIndex, valueSat: out.value, height: 20 }
+			]);
+			const watcher = new ChainWatcher({ backend, channelManager: manager });
+			const confirmed: string[] = [],
+				errors: string[] = [];
+			watcher.on('funding:confirmed', (_id: Buffer, funding: string) =>
+				confirmed.push(funding)
+			);
+			watcher.on('error', (error: Error) => errors.push(error.message));
+			try {
+				await watcher.start();
+				backend.newBlock(22);
+				await watcher.watchFinalFundingOutput(
+					Buffer.from(f.id, 'hex'),
+					txid,
+					outputIndex,
+					3,
+					out.script,
+					out.value,
+					true
+				);
+				expect(confirmed).to.deep.equal([txid]);
+				expect(errors).to.deep.equal([]);
+				expect(reports).to.deep.equal([f.id + ': ' + FAILED]);
+				expect(recorded()).to.equal(e.parent.localCommitment);
+			} finally {
+				watcher.stop();
+			}
+		});
 	});
 });

@@ -377,7 +377,7 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 			expect(x.p.broadcasts[i].length).to.equal(mark);
 		});
 
-	it("RN4 (plain at rounds 0, no conversion). with the sweep's listing failed and the conversion row count throwing, nothing reads as an unreadable release: the force close and the failure hook refuse with the thrown text and request nothing, and the switch and the close keep the base's ways (recheck R1)", async () => {
+	it("RN4 (plain at rounds 0, no conversion). with the sweep's listing failed and the conversion row count throwing, nothing reads as an unreadable release: the force close and the failure hook refuse with the thrown text and request nothing, a switch that throws is contained and reported once, and the close keeps the base's way (recheck R1, #2169)", async () => {
 		const p = await conversionPair(s, 'plain');
 		const i = 0 as const;
 		// The startup sweep's listing fails at the rebuild (the unswept state).
@@ -431,20 +431,23 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 		expect(p.broadcasts[i].length, 'nothing broadcast').to.equal(mark);
 		expect(authorityOf(p.stores[i]).exitRequest(p.id), 'nothing requested').to
 			.not.be.ok;
-		// The switch: a report whose switch throws is not contained, as on the base.
+		// The switch: contained on a channel with no conversion too (#2169).
 		const daemon = sinon
 			.stub(p.stores[i], 'loadFinalDaemonOpening')
 			.throws(new Error('daemon read failed'));
 		errors = p.errors[i].length;
-		expect(
-			attempt(() =>
-				m.observeFinalFunding(p.id, funding.getId(), PAIR_HEIGHT + 1, false)
-			),
-			'the switch'
-		).to.equal('throws: daemon read failed');
+		for (const nth of ['first', 'second'])
+			expect(
+				attempt(() =>
+					m.observeFinalFunding(p.id, funding.getId(), PAIR_HEIGHT + 1, false)
+				),
+				'the switch, ' + nth + ' report'
+			).to.equal('ok');
 		daemon.restore();
 		await new Promise((done) => setImmediate(done));
-		expect(p.errors[i].slice(errors), 'no contained report').to.deep.equal([]);
+		expect(p.errors[i].slice(errors), 'one contained report').to.deep.equal([
+			'Exit switch failed: daemon read failed'
+		]);
 		// The close: the base's entry, with no released channel's spends.
 		const tx = new bitcoin.Transaction();
 		tx.addInput(funding.getHash(), index);
