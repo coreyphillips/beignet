@@ -627,10 +627,51 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 				manager['assetSpliceConfirmation']!.status(f.id, txid)!
 					.needsReconciliation
 			).to.equal(true);
-			expect(retracted).to.equal(0);
+			expect(retracted, 'with the verification still out').to.equal(1);
 			await answer();
+			await block(25);
 			expect(retracted).to.equal(1);
 			expect(out, 'the moved funding is not verified').to.deep.equal([]);
+			expect(errors).to.deep.equal([]);
+		});
+		it('retracts only after an import still out has ended', async () => {
+			const host = manager['config'].finalOpening!.dualFunding!;
+			let imported!: () => void;
+			host.confirmSpliceFunding = (): Promise<void> =>
+				new Promise((done) => (imported = done));
+			await peerLocks();
+			await watch();
+			await answer();
+			backend.getAssetSpliceInclusion =
+				async (): Promise<IAssetSpliceAnchor> => ({
+					txid,
+					blockHash: 'b1'.repeat(32),
+					confirmations: 3
+				});
+			await block(23);
+			expect(retracted).to.equal(0);
+			imported();
+			await tick();
+			expect(retracted).to.equal(1);
+		});
+		it('does not hold the end of an update, which its answer then takes in', async () => {
+			const { store } = f.devices[0];
+			const head = store.assetSpliceUpdateHead(f.id);
+			store.assetSpliceUpdateHead = (): typeof head => ({
+				...head,
+				inProgress: { stateNumber: 1n } as typeof head.inProgress
+			});
+			await peerLocks();
+			await watch();
+			delete (store as Partial<SqliteStorage>).assetSpliceUpdateHead;
+			let ended = false;
+			void manager.retryAssetSpliceLocks(f.id).then(() => (ended = true));
+			await tick();
+			expect(ended).to.equal(true);
+			expect(asked).to.equal(1);
+			await answer();
+			expect(available()).to.equal(true);
+			expect(asked).to.equal(1);
 		});
 		it('reports a refusal, and the next block asks again', async () => {
 			await watch();

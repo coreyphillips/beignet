@@ -74,6 +74,8 @@ interface Entry {
 	chain: Promise<void>;
 	/** The one step waiting its turn: a newer observation takes its place and shares its promise. */
 	pending?: { step: () => Promise<void>; promise: Promise<void> };
+	/** The wallet call still out. */
+	asking?: { method: keyof IAssetSpliceConfirmationProvider };
 }
 const key = (channel: string, txid: string) => channel + '/' + txid;
 
@@ -99,12 +101,20 @@ export class AssetSpliceConfirmationCoordinator {
 	) {}
 
 	private walletAction(
+		e: Entry,
 		method: keyof IAssetSpliceConfirmationProvider,
 		ctx: IAssetSpliceConfirmation
 	): Promise<void> {
 		const action = this.wallet?.[method];
 		if (!action) throw new Error('Splice proof wallet is unavailable');
-		return action.call(this.wallet, ctx);
+		const answer = action.call(this.wallet, ctx);
+		const call = { method };
+		e.asking = call;
+		const ended = (): void => {
+			if (e.asking === call) e.asking = undefined;
+		};
+		void Promise.resolve(answer).then(ended, ended);
+		return answer;
 	}
 
 	private events(terms: IAssetSpliceLockTerms) {
@@ -177,6 +187,7 @@ export class AssetSpliceConfirmationCoordinator {
 					if (!sample?.current())
 						throw new Error('Asset splice chain observation expired');
 					await this.walletAction(
+						entry,
 						'verifySpliceFunding',
 						this.context(entry, anchor.blockHash, sample.height)
 					);
@@ -351,6 +362,7 @@ export class AssetSpliceConfirmationCoordinator {
 		if (h.needsReconciliation) {
 			if (e.retracted === local.blockHash) return;
 			await this.walletAction(
+				e,
 				'retractSpliceFunding',
 				this.context(e, local.blockHash, local.height)
 			);
@@ -365,6 +377,7 @@ export class AssetSpliceConfirmationCoordinator {
 			!this.store.assetSpliceUpdateHead(e.terms.channelId).inProgress
 		) {
 			await this.walletAction(
+				e,
 				'confirmSpliceFunding',
 				this.context(e, local.blockHash, local.height)
 			);
@@ -482,6 +495,17 @@ export class AssetSpliceConfirmationCoordinator {
 	 * then holds one call and one waiting step, however many blocks pass.
 	 */
 	private queued(e: Entry, step: () => Promise<void>): Promise<void> {
+		// The verification still out is of a block the funding has left, so the
+		// retraction does not wait for it. It does wait for an import, which
+		// would otherwise land after it.
+		if (
+			e.asking?.method === 'verifySpliceFunding' &&
+			e.lock.state().needsReconciliation
+		) {
+			e.asking = undefined;
+			e.pending = undefined;
+			e.chain = Promise.resolve();
+		}
 		if (e.pending) {
 			e.pending.step = step;
 			return e.pending.promise;
@@ -489,7 +513,7 @@ export class AssetSpliceConfirmationCoordinator {
 		const pending = { step, promise: Promise.resolve() };
 		e.pending = pending;
 		pending.promise = e.chain.then(() => {
-			e.pending = undefined;
+			if (e.pending === pending) e.pending = undefined;
 			return pending.step();
 		});
 		e.chain = pending.promise.catch((): void => undefined);
@@ -543,6 +567,9 @@ export class AssetSpliceConfirmationCoordinator {
 		if (this.store.assetSpliceUpdateHead(id).inProgress) return;
 		for (const e of this.entries.values()) {
 			if (e.terms.channelId !== id) continue;
+			// The call still out reads the completed update once it is answered.
+			// Waiting for it here would hold the channel's later updates.
+			if (e.asking) continue;
 			const lock = e.lock.state();
 			// A completed update can release a deferred lock or wallet import.
 			// An imported generation still follows its independent chain watch.
