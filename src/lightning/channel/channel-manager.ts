@@ -1473,18 +1473,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(id, ref, depth) => this.watchFinalSplice(id, ref, depth),
 				(peer, raw) => this.sendMessage(peer, MessageType.SPLICE_LOCKED, raw),
 				(id, txid): void => {
+					const contain = (run: () => void): void => {
+						try {
+							run();
+						} catch (error) {
+							this.emitContained(
+								'error',
+								Buffer.from(id, 'hex'),
+								error instanceof Error ? error.message : String(error)
+							);
+						}
+					};
 					// An asset record's marker follows its era's live funding to the
 					// adopted child (#2151 Step 5c2b1, v1.2 item 4), in its own
 					// containment.
-					try {
-						this.recordMarker(id);
-					} catch (error) {
-						this.emitContained(
-							'error',
-							Buffer.from(id, 'hex'),
-							error instanceof Error ? error.message : String(error)
-						);
-					}
+					contain(() => this.recordMarker(id));
+					// The adoption can complete on the peer's splice_locked after the
+					// lock block's check left the depth gate false, and nothing else
+					// asks again before the next chain check. So ask now, as the plain
+					// splice's adoption does (#2300).
+					contain(() => this.updateFinalDepth(id));
 					this.emit(
 						'splice:complete',
 						Buffer.from(id, 'hex'),

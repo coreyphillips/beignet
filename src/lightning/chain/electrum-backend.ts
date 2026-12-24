@@ -8,6 +8,7 @@ import { ChainBackendUnavailableError } from './chain-watcher';
 import type { IFeeEstimator } from '../node/types';
 import type { Electrum } from '../../electrum';
 import {
+	AssetSpliceTipChangedError,
 	verifyAssetSpliceInclusion,
 	type IAssetSpliceInclusionRecovery
 } from './asset-splice-inclusion';
@@ -710,9 +711,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 				current.hash !== tip.hash ||
 				current.hex !== tip.hex
 			)
-				throw new Error(
-					'The accepted tip or server changed during asset splice verification'
-				);
+				throw new AssetSpliceTipChangedError();
 		};
 		try {
 			const result = await this.withTimeout(

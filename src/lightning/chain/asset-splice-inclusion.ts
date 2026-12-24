@@ -205,6 +205,20 @@ async function historicalInclusion(
 	return { txid, blockHash: nextHash, confirmations: tip.height - height + 1 };
 }
 
+/**
+ * The accepted tip or server moved while an inclusion lookup ran. The lookup
+ * then says nothing about the transaction, so a caller may ask again at once
+ * (#2286).
+ */
+export class AssetSpliceTipChangedError extends Error {
+	constructor() {
+		super(
+			'The accepted tip or server changed during asset splice verification'
+		);
+		this.name = 'AssetSpliceTipChangedError';
+	}
+}
+
 /** Follow header hashes up to the wallet's accepted tip, which must remain current throughout the lookup. */
 export async function verifyAssetSpliceInclusion(
 	txid: string,
