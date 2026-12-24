@@ -979,6 +979,15 @@ export const CHANNEL_INDEX_FLOOR_STRIDE = 128;
  */
 export const CHANNEL_INDEX_FLOOR_MAX = 0x7fffffff - 2 ** 20;
 
+/** The text of a thrown value. String() itself throws on an object with no prototype. */
+function describeThrown(error: unknown): string {
+	try {
+		return String(error instanceof Error ? error.message : error);
+	} catch {
+		return 'something that could not be read';
+	}
+}
+
 /** A refusal's message, and its code when the refusing arm set one. */
 function refusalFields(action: IErrorAction): {
 	error: string;
@@ -14205,14 +14214,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (!released) {
 				// v1.1 item 11's state follows the released rule below (#2151
 				// Step 6a, v1.2 item 1 and v1.3 item 2): no switch while a
-				// confirmed close is set, and a throw contained. So does the
-				// stuck state with our parent exit offered (#2151 Step 6c2,
-				// section 3.3).
+				// confirmed close is set. So does the stuck state with our
+				// parent exit offered (#2151 Step 6c2, section 3.3).
 				if (
 					!this.offeredRevertedCandidate(id) &&
 					!this.offeredStuckParent(id)
 				) {
-					this.switchFinalExit(id, storage);
+					this.switchFinalExitContained(id, storage, 'Exit switch failed: ');
 					return;
 				}
 				if (closed && ChannelManager.confirmedClose(closed)) return;
@@ -14238,14 +14246,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
-	/** `switchFinalExit` with a throw contained and reported once per text, until a switch succeeds (#2151 Step 4c2, 1.4). */
-	private switchFinalExitContained(id: string, storage: SqliteStorage): void {
+	/**
+	 * `switchFinalExit` with a throw contained and reported once per text,
+	 * until a switch succeeds (#2151 Step 4c2, 1.4). The chain watcher records
+	 * the funding depth only after this returns (#2169).
+	 */
+	private switchFinalExitContained(
+		id: string,
+		storage: SqliteStorage,
+		prefix = 'Asset conversion exit switch failed: '
+	): void {
 		try {
 			if (this.switchFinalExit(id, storage)) this.exitSwitchReports.delete(id);
 		} catch (error) {
-			const text =
-				'Asset conversion exit switch failed: ' +
-				(error instanceof Error ? error.message : String(error));
+			const text = prefix + describeThrown(error);
 			const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
 			if (reported.has(text)) return;
 			reported.add(text);
@@ -14344,7 +14358,24 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			!bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash) &&
 			storage.loadFinalFundingExits(id).some((v) => v.fundingTxid.equals(hash))
 		) {
-			this.emit('broadcast:tx', storage.requestFinalOpeningExit(id, hash));
+			const exit = storage.requestFinalOpeningExit(id, hash);
+			// Stored now, so no later report offers it again. emit() stops at the
+			// first throw, which could leave out the chain watcher (#2169).
+			const report = (error: unknown): void =>
+				this.emitContained(
+					'error',
+					Buffer.from(id, 'hex'),
+					'Exit broadcast listener failed: ' + describeThrown(error)
+				);
+			for (const listener of this.rawListeners('broadcast:tx')) {
+				try {
+					// captureRejections covers only emit(), so an async listener's
+					// rejection is caught here.
+					Promise.resolve(Reflect.apply(listener, this, [exit])).catch(report);
+				} catch (error) {
+					report(error);
+				}
+			}
 			return true;
 		}
 		return false;
