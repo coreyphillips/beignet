@@ -8,8 +8,9 @@
  * confirmed again), the retraction's wait for a confirm in flight, the
  * rebroadcast that never waits on it, member 13 and bit 463, and the
  * confirmation step that goes on after a throwing updateFinalDepth (D19
- * part 2). Each pair case runs on both pairs. The hold of 6.4 is in
- * asset-conversion-reorg-3.test.ts.
+ * part 2), and the lock a retraction's context answers past the tip of the
+ * last sample (issue #2277). Each pair case runs on both pairs. The hold of
+ * 6.4 is in asset-conversion-reorg-3.test.ts.
  */
 import { expect } from 'chai';
 import { CONVERSION_LOCK_TEXTS } from '../../src/lightning/channel/asset-conversion-lock';
@@ -31,11 +32,13 @@ import {
 	candidateBroadcasts,
 	confirmedRows,
 	ctxFields,
+	ctxOf,
 	deferred,
 	deliverNow,
 	DIRECTION,
 	expectedCtx,
 	exported5bTexts,
+	type ILockRun,
 	LOCK_5B_TEXTS,
 	lockBoth,
 	lockKinds,
@@ -53,6 +56,43 @@ import {
 } from './helpers/conversion-lock';
 
 const LEFT = CONVERSION_LOCK_TEXTS.leftChain;
+
+/** Chain tips: each call is a new block, and returns a freshness that ends at the next one. */
+const tips = (): (() => () => boolean) => {
+	let tip = 0;
+	return () => {
+		const at = ++tip;
+		return (): boolean => at === tip;
+	};
+};
+
+/**
+ * Side i's host refuses a retraction whose context answers no lock, and
+ * fails its first `failures` for another reason. Returns the locks answered.
+ */
+function answeredLocks(r: ILockRun, i: 0 | 1, failures = 0): unknown[] {
+	const locks: unknown[] = [];
+	r.p.hosts[i].lockRetract = (ctx): undefined => {
+		const lock = ctx.currentLock!();
+		locks.push(lock);
+		if (!lock) throw new Error('lock not current');
+		if (locks.length <= failures) throw new Error('proofs held');
+		return undefined;
+	};
+	return locks;
+}
+
+/** The lock a reconciled entry's context answers. */
+const reconciledLock = (r: ILockRun, blockHash: string): unknown => ({
+	channelId: r.p.id,
+	finalDigest: r.digest,
+	fundingTxid: r.cand,
+	fundingOutputIndex: r.candIndex,
+	localBlockHash: blockHash,
+	peerFundingTxid: r.cand,
+	adopted: true,
+	needsReconciliation: true
+});
 
 describe('Asset conversion reorganisation 2 (#2151 Step 5b, sections 6.3, 6.5 and 7)', function () {
 	this.timeout(180000);
@@ -315,6 +355,56 @@ describe('Asset conversion reorganisation 2 (#2151 Step 5b, sections 6.3, 6.5 an
 						r.p.managers[A].assetOpeningCollateral(r.p.channelId),
 						'the record marker'
 					).to.not.equal(undefined);
+			});
+
+			it('R9. a retraction that throws is asked again past the tip of the sample that wrote reconcile, and its context still answers the lock (issue #2277)', async () => {
+				const r = await lockRun(s, kind);
+				await adoptBoth(r);
+				const i = r.G;
+				const locks = answeredLocks(r, i, 1);
+				const { before: lockBlock } = remine(r);
+				const block = tips();
+				await lockSide(r, i, { fresh: block() });
+				expect(lockKinds(r, i).at(-1)).to.equal('reconcile');
+				await lockSide(r, i, { fresh: block() });
+				const lock = reconciledLock(r, lockBlock);
+				expect(locks, 'at both asks').to.deep.equal([lock, lock]);
+				await lockSide(r, i, { fresh: block() });
+				expect(retractsOf(r, i), 'the second landed').to.have.length(2);
+			});
+
+			it('R10. a retraction held behind a confirm that overran into the next block gets a context that answers the lock (issue #2277)', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.K;
+				const confirm = deferred();
+				r.p.hosts[i].lockConfirm = (): Promise<void> => confirm.promise;
+				await lockBoth(r, r.G);
+				const locks = answeredLocks(r, i);
+				const { before: lockBlock } = remine(r);
+				const block = tips();
+				await lockSide(r, i, { fresh: block() });
+				expect(lockKinds(r, i).at(-1)).to.equal('reconcile');
+				await lockSide(r, i, { fresh: block() });
+				expect(retractsOf(r, i), 'waits for the confirm').to.deep.equal([]);
+				confirm.resolve();
+				await settleLong(r.p);
+				expect(locks).to.deep.equal([reconciledLock(r, lockBlock)]);
+				expect(reportsOf(r, i, LOCK_5B_TEXTS.retractFailed)).to.deep.equal([]);
+			});
+
+			it("R11. without a reconcile a context's lock still ends with its sample's tip", async () => {
+				const r = await lockRun(s, kind);
+				const i = r.K;
+				const block = tips();
+				await lockSide(r, r.G);
+				await lockSide(r, i, { fresh: block() });
+				const [confirm] = callsOf(r, i, 'confirmConversionFunding').map(ctxOf);
+				expect(confirm.currentLock!(), 'at its tip').to.include({
+					adopted: true,
+					needsReconciliation: false
+				});
+				block();
+				expect(confirm.currentLock!(), 'past it').to.equal(undefined);
 			});
 		});
 	}

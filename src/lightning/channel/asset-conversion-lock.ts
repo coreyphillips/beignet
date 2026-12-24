@@ -481,12 +481,15 @@ export class ConversionLockCoordinator {
 			currentLock: (): IWalletSpliceLock | undefined => {
 				if (
 					e.ticket !== ticket ||
-					this.entries.get(key(t.channelId, t.txid)) !== e ||
-					(e.sample && !e.sample.current())
+					this.entries.get(key(t.channelId, t.txid)) !== e
 				)
 					return undefined;
-				const h = e.lock.state(),
-					local = this.lastLocal(e);
+				const h = e.lock.state();
+				// A reconciled entry takes no new sample, and nothing follows its
+				// `reconcile`: its lock stands past the last sample's tip.
+				if (!h.needsReconciliation && e.sample && !e.sample.current())
+					return undefined;
+				const local = this.lastLocal(e);
 				return {
 					...identity,
 					...(local && { localBlockHash: local.blockHash }),
@@ -767,7 +770,6 @@ export class ConversionLockCoordinator {
 		e.retracting = block;
 		const ticket = e.ticket;
 		const host = this.deps.host();
-		const ctx = this.context(e, block, local.height);
 		const confirming =
 			e.confirmation?.block === block ? e.confirmation.promise : undefined;
 		void (async (): Promise<void> => {
@@ -779,7 +781,11 @@ export class ConversionLockCoordinator {
 					);
 				if (typeof host?.retractConversionFunding !== 'function')
 					throw new Error(T.noHost);
-				await host.retractConversionFunding(ctx);
+				// Built after the wait: an observation during it bumps the ticket,
+				// which would end a context made before.
+				await host.retractConversionFunding(
+					this.context(e, block, local.height)
+				);
 				if (ticket === e.ticket) e.retracted = block;
 			} catch (error) {
 				this.reportOnce(e.id, T.retractFailed + message(error));
