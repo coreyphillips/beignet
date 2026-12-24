@@ -8,6 +8,7 @@
 
 import os from 'os';
 import crypto from 'crypto';
+import type { AddressInfo, Server } from 'net';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { ECPairFactory } from 'ecpair';
@@ -211,6 +212,17 @@ export async function ensureBitcoindFunds(minBalance = 1.5): Promise<void> {
 	if (balance < minBalance) {
 		await mineBlocks(101);
 	}
+}
+
+/**
+ * Listen on a port the OS assigns and return it. Do not probe for a free port
+ * first: one that is free on loopback can still be taken on the wildcard
+ * address the node binds, and that made about 3% of listens fail on macOS.
+ */
+export async function listenOnFreePort(node: LightningNode): Promise<number> {
+	await node.listen(0);
+	const { server } = node.getPeerManager() as unknown as { server: Server };
+	return (server.address() as AddressInfo).port;
 }
 
 // ── Interop Node Factory ───────────────────────────────────────

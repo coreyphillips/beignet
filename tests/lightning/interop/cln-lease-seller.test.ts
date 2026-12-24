@@ -138,7 +138,9 @@ describe('Interop: beignet SELLS a lease to CLN (option_will_fund seller + updat
 
 	it('funds and opens the leased channel NORMAL, then survives update_blockheight rounds', async function () {
 		if (skipAll) this.skip();
-		this.timeout(600_000);
+		// Maturing the lease CSV mines about 4,000 blocks, which alone can take
+		// more than 10 minutes on a long regtest chain.
+		this.timeout(1_800_000);
 
 		// ── A REAL confirmed P2WPKH wallet UTXO for our lease contribution ──
 		const walletPriv = crypto

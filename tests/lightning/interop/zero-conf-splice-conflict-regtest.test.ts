@@ -40,7 +40,6 @@
 import { expect } from 'chai';
 import crypto from 'crypto';
 import fs from 'fs';
-import net from 'net';
 import os from 'os';
 import path from 'path';
 import * as bitcoin from 'bitcoinjs-lib';
@@ -71,6 +70,7 @@ import {
 	bitcoinRpc,
 	ensureBitcoindFunds,
 	mineBlocks,
+	listenOnFreePort,
 	sleep
 } from './shared-helpers';
 import { writableState } from '../helpers/writable-state';
@@ -97,17 +97,6 @@ async function waitFor(
 		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
 		await sleep(100);
 	}
-}
-
-async function freePort(): Promise<number> {
-	return new Promise((resolve, reject) => {
-		const server = net.createServer();
-		server.on('error', reject);
-		server.listen(0, '127.0.0.1', () => {
-			const port = (server.address() as net.AddressInfo).port;
-			server.close(() => resolve(port));
-		});
-	});
 }
 
 interface IRpcTx {
@@ -461,8 +450,7 @@ describe('Regtest: an adopted zero-conf splice that can never confirm (issue #22
 	): Promise<IStaged> {
 		const alice = await start(tag, 'alice');
 		const bob = await start(tag, 'bob');
-		const port = await freePort();
-		await bob.node.listen(port);
+		const port = await listenOnFreePort(bob.node);
 		bob.node.addTrustedPeer(alice.node.getNodeId());
 		alice.node.addTrustedPeer(bob.node.getNodeId());
 		await alice.node.connectPeer(bob.node.getNodeId(), '127.0.0.1', port);
