@@ -1,0 +1,139 @@
+/**
+ * A splice candidate's mempool sighting on a parent at depth (#2176), on a
+ * plain opening's era and on a plain record's era. The sighting outlives the
+ * parent's spend by something else until the candidate's next check. It keeps
+ * the depth and clears a close seen in the mempool, but a close seen in a
+ * block stays, with the depth off, until a funding's own watch is at depth.
+ */
+import { expect } from 'chai';
+import { Transaction } from 'bitcoinjs-lib';
+import { ChannelState } from '../../src/lightning/channel/types';
+import { scratch, type Scratch } from './helpers/channel-type-pairs';
+import { fundingPair } from './helpers/conversion-funding';
+import { PAIR_HEIGHT, STUB_COIN } from './helpers/conversion-managers';
+import {
+	closeOf,
+	exitOn,
+	listedState,
+	report,
+	spent,
+	type IExitPair
+} from './helpers/conversion-two-exits';
+import {
+	adoptBoth,
+	depthOf,
+	forgetFunding,
+	fundEraSplice,
+	lockRun,
+	settleLong,
+	type IEraChild
+} from './helpers/conversion-lock';
+
+/** A channel with a funded, unconfirmed splice on `live`, its funding. */
+interface IPendingSplice {
+	x: IExitPair;
+	live: { txid: string; outputIndex: number };
+	child: IEraChild;
+}
+
+async function openingEra(s: Scratch): Promise<IPendingSplice> {
+	const p = await fundingPair(s, 'plain');
+	const outputIndex = p.stores[0].loadFinalActiveFunding(
+		p.id
+	)!.fundingOutputIndex;
+	const x = { p } as IExitPair;
+	const child = await fundEraSplice(x, 'opening');
+	return { x, live: { txid: p.fundingTxid, outputIndex }, child };
+}
+
+async function recordEra(s: Scratch): Promise<IPendingSplice> {
+	const r = await lockRun(s, 'asset');
+	await adoptBoth(r);
+	// The next block drops the opening's asset marker, which clears closes itself.
+	r.p.managers[0].handleNewBlock(r.chain.tipHeight);
+	const child = await fundEraSplice(r, 'record');
+	return {
+		x: r,
+		live: { txid: r.cand, outputIndex: r.candIndex },
+		child
+	};
+}
+
+const SPENT_AT = PAIR_HEIGHT + 1;
+
+/** Side 0 sees the candidate in the mempool, then the peer's commitment on its parent at `height`. */
+async function closeOverSighting(
+	{ x, live, child }: IPendingSplice,
+	height: number
+): Promise<string> {
+	const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+	report(x, 0, child.txid, 0, true);
+	forgetFunding(x, 0, live.txid);
+	await settleLong(x.p);
+	expect(depthOf(x, 0), 'the sighting alone keeps the depth').to.equal(true);
+	spent(x, 0, commitment, height, live);
+	expect(closeOf(x.p.managers[0], x.p.id)?.txid).to.equal(commitment.getId());
+	expect(depthOf(x, 0), 'the close turns the depth off').to.equal(false);
+	return commitment.getId();
+}
+
+describe('A stale splice sighting and an observed close (#2176)', function () {
+	this.timeout(180000);
+	const s = scratch('final-splice-stale-sighting-');
+	after(() => s.release());
+	afterEach(() => {
+		STUB_COIN.salt = '';
+	});
+
+	for (const [era, setup] of [
+		["a plain opening's era", openingEra],
+		["a plain record's era", recordEra]
+	] as const) {
+		it(`keeps a confirmed close and the depth off in ${era}, until the candidate's own watch is at depth`, async () => {
+			const pending = await setup(s);
+			const { x, live, child } = pending;
+			const m = x.p.managers[0];
+			const close = await closeOverSighting(pending, SPENT_AT);
+			const evaluations: [string, () => void][] = [
+				[
+					"the parent's watch reports",
+					(): void => report(x, 0, live.txid, undefined)
+				],
+				[
+					'a depth is forgotten',
+					(): void => m.forgetFinalFundingConfirmation(x.p.channelId, live.txid)
+				]
+			];
+			for (const [label, evaluate] of evaluations) {
+				evaluate();
+				expect(closeOf(m, x.p.id)?.txid, label).to.equal(close);
+				expect(depthOf(x, 0), label).to.equal(false);
+				expect(listedState(x, 0), label).to.equal(ChannelState.FORCE_CLOSED);
+			}
+			// A reorganisation put the candidate where the close was.
+			report(x, 0, child.txid, SPENT_AT, true);
+			expect(
+				closeOf(m, x.p.id)?.txid,
+				'the candidate in a block, not yet at depth'
+			).to.equal(close);
+			m.handleFundingConfirmed(x.p.channelId, child.txid as never);
+			await settleLong(x.p);
+			expect(closeOf(m, x.p.id)).to.equal(undefined);
+			expect(depthOf(x, 0)).to.equal(true);
+		});
+
+		it(`clears a mempool close in ${era}`, async () => {
+			const pending = await setup(s);
+			const { x, live } = pending;
+			for (const height of [0, -1]) {
+				await closeOverSighting(pending, height);
+				report(x, 0, live.txid, undefined);
+				expect(
+					closeOf(x.p.managers[0], x.p.id),
+					'reported at height ' + height
+				).to.equal(undefined);
+				expect(depthOf(x, 0), 'reported at height ' + height).to.equal(true);
+			}
+		});
+	}
+});
