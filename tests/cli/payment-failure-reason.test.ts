@@ -6,6 +6,9 @@
  * Offline suite: the daemon boots against an unreachable Electrum server. The
  * expired invoice is refused by the real engine. The other cases stub the
  * engine's senders to leave a PENDING record and then fail it.
+ *
+ * Issue #2291: POST /keysend also dropped the failure code itself, so a
+ * permanent failure answered a retryable 502.
  */
 
 import { expect } from 'chai';
@@ -47,6 +50,9 @@ const REASON = 'Insufficient balance: the peer reserve is not met';
 /** UPDATE|7 */
 const TEMPORARY_CHANNEL_FAILURE = 0x1007;
 
+/** PERM|15 */
+const INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS = 0x400f;
+
 type Failure = Pick<IPaymentInfo, 'failureCode' | 'failureReason'>;
 
 type Engine = {
@@ -59,7 +65,8 @@ type Engine = {
 };
 
 type Reply = {
-	error: { code: string; message: string };
+	status: number;
+	error: { code: string; message: string; failureCode?: number };
 };
 
 const invoice = (paymentHash: Buffer, timestamp: number): string =>
@@ -91,7 +98,11 @@ describe('the pay routes carry a local failure reason (#2168)', function () {
 
 	const engine = (): Engine => (node as unknown as { node: Engine }).node;
 
-	const post = (route: string, body: Record<string, unknown>): Promise<Reply> =>
+	const post = (
+		route: string,
+		body: Record<string, unknown>,
+		headers: Record<string, string> = {}
+	): Promise<Reply> =>
 		new Promise((resolve, reject) => {
 			const payload = JSON.stringify(body);
 			const req = http.request(
@@ -102,7 +113,8 @@ describe('the pay routes carry a local failure reason (#2168)', function () {
 					method: 'POST',
 					headers: {
 						'Content-Type': 'application/json',
-						'Content-Length': Buffer.byteLength(payload)
+						'Content-Length': Buffer.byteLength(payload),
+						...headers
 					}
 				},
 				(res) => {
@@ -110,7 +122,7 @@ describe('the pay routes carry a local failure reason (#2168)', function () {
 					res.on('data', (chunk: Buffer) => chunks.push(chunk));
 					res.on('end', () => {
 						const parsed = JSON.parse(Buffer.concat(chunks).toString());
-						resolve({ error: parsed.error });
+						resolve({ status: res.statusCode!, error: parsed.error });
 					});
 				}
 			);
@@ -245,6 +257,49 @@ describe('the pay routes carry a local failure reason (#2168)', function () {
 		it(`POST ${route} says unknown when the engine gave neither`, async () => {
 			const { error } = await pay({});
 			expect(error.message).to.equal(`${prefix}: unknown`);
+		});
+
+		it(`POST ${route} answers 409 for a PERM failure code and 502 for a temporary one`, async () => {
+			const permanent = await pay({
+				failureCode: INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+			});
+			expect(permanent.status).to.equal(409);
+			expect(permanent.error.code).to.equal('PAYMENT_FAILED');
+			expect(permanent.error.failureCode).to.equal(
+				INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+			);
+
+			const temporary = await pay({ failureCode: TEMPORARY_CHANNEL_FAILURE });
+			expect(temporary.status).to.equal(502);
+			expect(temporary.error.code).to.equal('PAYMENT_FAILED');
+			expect(temporary.error.failureCode).to.equal(TEMPORARY_CHANNEL_FAILURE);
+		});
+	}
+
+	for (const { failureCode, status } of [
+		{ failureCode: INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS, status: 409 },
+		{ failureCode: TEMPORARY_CHANNEL_FAILURE, status: 502 }
+	]) {
+		it(`a keyed POST /keysend answers ${status} with its failure code, and so does its replay`, async () => {
+			let sends = 0;
+			engine().sendKeysend = (): unknown => {
+				sends++;
+				return failsLater(crypto.randomBytes(32), { failureCode });
+			};
+			const send = (): Promise<Reply> =>
+				post(
+					'/keysend',
+					{ pubkey: PUBKEY, amountSats: 1_000 },
+					{ 'X-Idempotency-Key': `keysend-2291-${failureCode}` }
+				);
+
+			const first = await send();
+			expect(first.status).to.equal(status);
+			expect(first.error.code).to.equal('PAYMENT_FAILED');
+			expect(first.error.failureCode).to.equal(failureCode);
+
+			expect(await send()).to.deep.equal(first);
+			expect(sends).to.equal(1);
 		});
 	}
 });

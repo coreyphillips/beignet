@@ -2912,9 +2912,13 @@ async function bootDaemon(
 				) {
 					throw err;
 				}
+				// Returned with its failureCode, which the status is read from:
+				// without it a PERM failure answers a retryable 502 (#2291).
+				if (err instanceof BeignetError) {
+					return { ok: false, error: err.toJSON() };
+				}
 				const msg = err instanceof Error ? err.message : String(err);
-				const code = err instanceof BeignetError ? err.code : 'PAYMENT_FAILED';
-				return failure(code, msg);
+				return failure('PAYMENT_FAILED', msg);
 			}
 		},
 		'POST /keysend/safe': async (body) => {
