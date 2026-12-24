@@ -14,6 +14,7 @@ import {
 } from '../../src/lightning/chain/chain-watcher';
 import type { IAuxiliaryDualFunding } from '../../src/lightning/channel/asset-opening-provider';
 import { AssetSpliceConfirmationCoordinator } from '../../src/lightning/channel/asset-splice-confirmation';
+import type { IAssetSpliceAnchor } from '../../src/lightning/channel/asset-splice-lock';
 import { nodeStorageView } from '../../src/cli/node-storage-view';
 import { Network } from '../../src/lightning/invoice/types';
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
@@ -446,6 +447,306 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			expect(verifies).to.equal(2);
 		});
 	});
+	describe('a wallet that does not answer (#2172)', () => {
+		let manager: ChannelManager, watcher: ChainWatcher;
+		let backend: TwoExitBackend;
+		let e: ReturnType<typeof f.evidence>, txid: string, outputIndex: number;
+		/** The wallet's verifications still out, oldest first. */
+		let out: (() => void)[];
+		let asked: number, retracted: number;
+		let confirmed: string[], errors: string[];
+		const tick = async (): Promise<void> => {
+			for (let i = 0; i < 5; i++)
+				await new Promise<void>((done) => setImmediate(done));
+		};
+		const block = async (height: number): Promise<void> => {
+			backend.newBlock(height);
+			await tick();
+		};
+		const answer = async (): Promise<void> => {
+			out.shift()!();
+			await tick();
+		};
+		const peerLocks = (): Promise<boolean> =>
+			manager.receiveAssetSpliceLocked(
+				f.devices[1].party.binding.nodeId,
+				encodeSpliceLockedMessage({
+					channelId: Buffer.from(f.id, 'hex'),
+					fundingTxid: Buffer.from(txid, 'hex').reverse()
+				})
+			);
+		const watch = (): Promise<void> => {
+			const { script, value } = Transaction.fromHex(
+				e.candidate.funding.fundingTxHex
+			).outs[outputIndex];
+			return watcher.watchFinalFundingOutput(
+				Buffer.from(f.id, 'hex'),
+				txid,
+				outputIndex,
+				3,
+				script,
+				value,
+				true
+			);
+		};
+		const available = (): boolean =>
+			manager.isAssetSpliceFundingAvailable(f.id, txid);
+		const spendable = (): boolean => manager['finalTransport']!.hasDepth(f.id);
+		beforeEach(async () => {
+			const { store, party } = f.devices[0];
+			e = f.evidence(0);
+			f.retain(0);
+			f.sign(0, f.context(0));
+			txid = e.candidate.fundingTxid;
+			outputIndex = e.candidate.outputIndex;
+			out = [];
+			asked = 0;
+			retracted = 0;
+			manager = new ChannelManager({
+				finalOpening: {
+					storage: store,
+					root: party.root,
+					dualFunding: {
+						verifySpliceFunding: (): Promise<void> => {
+							asked++;
+							return new Promise((done) => out.push(done));
+						},
+						confirmSpliceFunding: async (): Promise<void> => {},
+						retractSpliceFunding: async (): Promise<void> => {
+							retracted++;
+						}
+					}
+				},
+				verifyRemoteFundingInput: async () => 'unspent',
+				persistence: { persist: () => 'committed' }
+			} as unknown as IChannelManagerConfig);
+			manager.restoreAssetSpliceWatches(f.id);
+			const tx = Transaction.fromHex(e.candidate.funding.fundingTxHex);
+			const { script, value } = tx.outs[outputIndex];
+			const hash = computeScriptHash(script);
+			backend = new TwoExitBackend();
+			backend.setTransaction(tx);
+			backend.setHistory(hash, [{ txid, height: 20 }]);
+			backend.coins.set(hash, [
+				{ txid, outputIndex, valueSat: value, height: 20 }
+			]);
+			backend.getAssetSpliceInclusion =
+				async (): Promise<IAssetSpliceAnchor> => ({
+					txid,
+					blockHash: 'b0'.repeat(32),
+					confirmations: 3
+				});
+			watcher = new ChainWatcher({ backend, channelManager: manager });
+			confirmed = [];
+			errors = [];
+			watcher.on('funding:confirmed', (_id: Buffer, funding: string) =>
+				confirmed.push(funding)
+			);
+			watcher.on('error', (error: Error) => errors.push(error.message));
+			await watcher.start();
+			backend.newBlock(22);
+		});
+		afterEach(() => watcher.stop());
+
+		it('holds one call while each block proves the inclusion, and its answer lets the latest block adopt with no block after it', async () => {
+			await peerLocks();
+			await watch();
+			expect(confirmed, 'the first check ends').to.deep.equal([txid]);
+			for (let height = 23; height < 28; height++) {
+				await block(height);
+				expect(asked, 'at block ' + height).to.equal(1);
+				expect(
+					manager['assetSpliceConfirmation']!.hasCurrentInclusion(
+						f.id,
+						txid,
+						20
+					),
+					'the inclusion at block ' + height
+				).to.equal(true);
+			}
+			expect(confirmed).to.deep.equal([txid]);
+			expect(available()).to.equal(false);
+			// The first call's block has passed: its answer locks nothing.
+			await answer();
+			expect(asked, 'only the latest block asks').to.equal(2);
+			expect(f.devices[0].store.loadAdoptedAssetSpliceReceipt(f.id)).to.equal(
+				undefined
+			);
+			await answer();
+			expect(available()).to.equal(true);
+			expect(spendable()).to.equal(true);
+			expect(asked).to.equal(2);
+			expect(errors).to.deep.equal([]);
+		});
+		it('keeps the refresh of an adopted splice open until it answers', async () => {
+			await peerLocks();
+			await watch();
+			await answer();
+			expect(spendable()).to.equal(true);
+			const refreshing = (): boolean =>
+				manager['finalFundingChecks'].get(
+					f.id + '/' + txid + ':' + outputIndex
+				)?.() === true;
+			// The refresh is offered from the manager's own tip.
+			manager.handleNewBlock(23);
+			await block(23);
+			expect(out).to.have.length(1);
+			expect(available()).to.equal(false);
+			expect(refreshing()).to.equal(true);
+			await answer();
+			expect(available()).to.equal(true);
+			expect(spendable()).to.equal(true);
+			expect(refreshing()).to.equal(false);
+		});
+		it('does not hold a force close on the mined candidate', async () => {
+			await watch();
+			await block(23);
+			const sent: string[] = [];
+			manager.on('broadcast:tx', (raw: Buffer) =>
+				sent.push(raw.toString('hex'))
+			);
+			expect(
+				manager.forceClose(Buffer.from(f.id, 'hex'), Buffer.alloc(0)).ok
+			).to.equal(true);
+			expect(sent).to.deep.equal([e.candidate.localCommitment]);
+		});
+		it('does not hold the reconciliation of an adopted splice that moved to another block', async () => {
+			await peerLocks();
+			await watch();
+			await answer();
+			await block(23);
+			expect(out).to.have.length(1);
+			backend.getAssetSpliceInclusion =
+				async (): Promise<IAssetSpliceAnchor> => ({
+					txid,
+					blockHash: 'b1'.repeat(32),
+					confirmations: 3
+				});
+			await block(24);
+			expect(
+				manager['assetSpliceConfirmation']!.status(f.id, txid)!
+					.needsReconciliation
+			).to.equal(true);
+			expect(retracted, 'with the verification still out').to.equal(1);
+			await answer();
+			await block(25);
+			expect(retracted).to.equal(1);
+			expect(out, 'the moved funding is not verified').to.deep.equal([]);
+			expect(errors).to.deep.equal([]);
+		});
+		it('retracts only after an import still out has ended', async () => {
+			const host = manager['config'].finalOpening!.dualFunding!;
+			let imported!: () => void;
+			host.confirmSpliceFunding = (): Promise<void> =>
+				new Promise((done) => (imported = done));
+			await peerLocks();
+			await watch();
+			await answer();
+			backend.getAssetSpliceInclusion =
+				async (): Promise<IAssetSpliceAnchor> => ({
+					txid,
+					blockHash: 'b1'.repeat(32),
+					confirmations: 3
+				});
+			await block(23);
+			expect(retracted).to.equal(0);
+			imported();
+			await tick();
+			expect(retracted).to.equal(1);
+		});
+		it('does not hold the end of an update, which its answer then takes in', async () => {
+			const { store } = f.devices[0];
+			const head = store.assetSpliceUpdateHead(f.id);
+			store.assetSpliceUpdateHead = (): typeof head => ({
+				...head,
+				inProgress: { stateNumber: 1n } as typeof head.inProgress
+			});
+			await peerLocks();
+			await watch();
+			delete (store as Partial<SqliteStorage>).assetSpliceUpdateHead;
+			let ended = false;
+			void manager.retryAssetSpliceLocks(f.id).then(() => (ended = true));
+			await tick();
+			expect(ended).to.equal(true);
+			expect(asked).to.equal(1);
+			await answer();
+			expect(available()).to.equal(true);
+			expect(asked).to.equal(1);
+		});
+		it('reports a refusal, and the next block asks again', async () => {
+			await watch();
+			const host = manager['config'].finalOpening!.dualFunding!;
+			await answer();
+			host.verifySpliceFunding = async (): Promise<void> => {
+				asked++;
+				throw new Error('proof not found');
+			};
+			await block(23);
+			expect(errors).to.deep.equal(['proof not found']);
+			await block(24);
+			expect(errors).to.have.length(2);
+			expect(asked).to.equal(3);
+		});
+	});
+	for (const imports of [true, false])
+		it(`a start sends the opening's funding again until a splice is adopted${
+			imports ? '' : ', even if its import still fails'
+		} (#2172)`, async () => {
+			const { store, party } = f.devices[0];
+			const e = f.evidence(0),
+				txid = e.candidate.fundingTxid;
+			f.retain(0);
+			f.sign(0, f.context(0));
+			const start = (): { manager: ChannelManager; sent: string[] } => {
+				const manager = new ChannelManager({
+					finalOpening: {
+						storage: store,
+						root: party.root,
+						dualFunding: {
+							verifySpliceFunding: async (): Promise<void> => {},
+							confirmSpliceFunding: async (): Promise<void> => {
+								if (!imports) throw new Error('wallet unavailable');
+							}
+						}
+					},
+					persistence: { persist: () => 'committed' }
+				} as unknown as IChannelManagerConfig);
+				const sent: string[] = [];
+				manager.on('broadcast:tx', (raw: Buffer) =>
+					sent.push(Transaction.fromBuffer(raw).getId())
+				);
+				manager.restoreFinalOpeningBroadcasts();
+				return { manager, sent };
+			};
+			const { manager, sent } = start();
+			expect(sent).to.deep.equal([e.parent.fundingTxid]);
+			await manager.receiveAssetSpliceLocked(
+				f.devices[1].party.binding.nodeId,
+				encodeSpliceLockedMessage({
+					channelId: Buffer.from(f.id, 'hex'),
+					fundingTxid: Buffer.from(txid, 'hex').reverse()
+				})
+			);
+			await manager
+				.observeAssetSpliceFunding(
+					f.id,
+					txid,
+					20,
+					async () => ({
+						txid,
+						blockHash: 'b0'.repeat(32),
+						confirmations: 3
+					}),
+					() => true
+				)
+				.catch((error: Error) =>
+					expect(error.message).to.equal('wallet unavailable')
+				);
+			const info = store.loadAssetSpliceFundingInfo(f.id);
+			expect(!!info.active).to.equal(imports);
+			expect(info.awaitingImport).to.equal(!imports);
+			expect(start().sent).to.deep.equal([]);
+		});
 	for (const exit of [false, true])
 		it(`a node that cannot read one channel's splice journal${
 			exit ? ', its exit requested,' : ''

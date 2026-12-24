@@ -70,7 +70,12 @@ interface Entry {
 	imported?: string;
 	retracted?: string;
 	sent?: string;
-	importing?: { block: string; pending: Promise<void> };
+	/** The wallet's steps run one at a time. */
+	chain: Promise<void>;
+	/** The one step waiting its turn: a newer observation takes its place and shares its promise. */
+	pending?: { step: () => Promise<void>; promise: Promise<void> };
+	/** The wallet call still out. */
+	asking?: { method: keyof IAssetSpliceConfirmationProvider };
 }
 const key = (channel: string, txid: string) => channel + '/' + txid;
 
@@ -90,16 +95,26 @@ export class AssetSpliceConfirmationCoordinator {
 		private readonly send: (peer: string, raw: Buffer) => void,
 		private readonly adopted?: (id: string, txid: string) => void,
 		/** Whether a close seen for the channel spends this funding outpoint (`txid:index`). */
-		private readonly closedBy?: (id: string, outpoint: string) => boolean
+		private readonly closedBy?: (id: string, outpoint: string) => boolean,
+		/** The wallet's steps for the current observation ended, whatever their result. */
+		private readonly answered?: (id: string, txid: string) => void
 	) {}
 
 	private walletAction(
+		e: Entry,
 		method: keyof IAssetSpliceConfirmationProvider,
 		ctx: IAssetSpliceConfirmation
 	): Promise<void> {
 		const action = this.wallet?.[method];
 		if (!action) throw new Error('Splice proof wallet is unavailable');
-		return action.call(this.wallet, ctx);
+		const answer = action.call(this.wallet, ctx);
+		const call = { method };
+		e.asking = call;
+		const ended = (): void => {
+			if (e.asking === call) e.asking = undefined;
+		};
+		void Promise.resolve(answer).then(ended, ended);
+		return answer;
 	}
 
 	private events(terms: IAssetSpliceLockTerms) {
@@ -137,6 +152,7 @@ export class AssetSpliceConfirmationCoordinator {
 			parent,
 			parentFunding: e.parent.funding,
 			ticket: 0,
+			chain: Promise.resolve(),
 			lock: new AssetSpliceLock(
 				terms,
 				{
@@ -171,6 +187,7 @@ export class AssetSpliceConfirmationCoordinator {
 					if (!sample?.current())
 						throw new Error('Asset splice chain observation expired');
 					await this.walletAction(
+						entry,
 						'verifySpliceFunding',
 						this.context(entry, anchor.blockHash, sample.height)
 					);
@@ -235,6 +252,12 @@ export class AssetSpliceConfirmationCoordinator {
 	hasChannel(id: string): boolean {
 		for (const e of this.entries.values())
 			if (e.terms.channelId === id) return true;
+		return false;
+	}
+	/** Whether both sides locked one of the channel's registered splices, imported or not. */
+	hasAdopted(id: string): boolean {
+		for (const e of this.entries.values())
+			if (e.terms.channelId === id && e.lock.state().adopted) return true;
 		return false;
 	}
 	has(id: string, txid: string): boolean {
@@ -339,6 +362,7 @@ export class AssetSpliceConfirmationCoordinator {
 		if (h.needsReconciliation) {
 			if (e.retracted === local.blockHash) return;
 			await this.walletAction(
+				e,
 				'retractSpliceFunding',
 				this.context(e, local.blockHash, local.height)
 			);
@@ -352,55 +376,42 @@ export class AssetSpliceConfirmationCoordinator {
 			e.imported !== local.blockHash &&
 			!this.store.assetSpliceUpdateHead(e.terms.channelId).inProgress
 		) {
-			const active = e.importing;
-			if (active) {
-				await active.pending;
-				if (ticket !== e.ticket) return;
-			}
-			if (e.imported !== local.blockHash) {
-				const pending = this.walletAction(
-					'confirmSpliceFunding',
-					this.context(e, local.blockHash, local.height)
-				);
-				const task = { block: local.blockHash, pending };
-				e.importing = task;
-				try {
-					await pending;
-				} finally {
-					if (e.importing === task) e.importing = undefined;
-				}
-				if (
-					ticket !== e.ticket ||
-					!e.sample?.current() ||
-					e.lock.state().needsReconciliation
+			await this.walletAction(
+				e,
+				'confirmSpliceFunding',
+				this.context(e, local.blockHash, local.height)
+			);
+			if (
+				ticket !== e.ticket ||
+				!e.sample?.current() ||
+				e.lock.state().needsReconciliation
+			)
+				return;
+			const { channelId, txid, finalDigest } = e.terms;
+			const head = this.store.readAssetSpliceJournal<{
+				kind: string;
+				txid?: string;
+				blockHash?: string;
+				finalDigest?: string;
+			}>(channelId);
+			if (
+				!head.records.some(
+					(r) =>
+						r.kind === 'asset-splice-imported' &&
+						r.txid === txid &&
+						r.blockHash === local.blockHash &&
+						r.finalDigest === finalDigest
 				)
-					return;
-				const { channelId, txid, finalDigest } = e.terms;
-				const head = this.store.readAssetSpliceJournal<{
-					kind: string;
-					txid?: string;
-					blockHash?: string;
-					finalDigest?: string;
-				}>(channelId);
-				if (
-					!head.records.some(
-						(r) =>
-							r.kind === 'asset-splice-imported' &&
-							r.txid === txid &&
-							r.blockHash === local.blockHash &&
-							r.finalDigest === finalDigest
-					)
-				) {
-					this.store.appendAssetSpliceEvent(channelId, head, {
-						kind: 'asset-splice-imported',
-						txid,
-						blockHash: local.blockHash,
-						finalDigest
-					});
-					e.imported = local.blockHash;
-					this.adopted?.(channelId, txid);
-				} else e.imported = local.blockHash;
-			}
+			) {
+				this.store.appendAssetSpliceEvent(channelId, head, {
+					kind: 'asset-splice-imported',
+					txid,
+					blockHash: local.blockHash,
+					finalDigest
+				});
+				e.imported = local.blockHash;
+				this.adopted?.(channelId, txid);
+			} else e.imported = local.blockHash;
 		}
 		if (
 			ticket === e.ticket &&
@@ -411,31 +422,35 @@ export class AssetSpliceConfirmationCoordinator {
 			e.sent = local.blockHash;
 		}
 	}
+	/**
+	 * Read what the chain says of a candidate, then hand it to the wallet.
+	 * `proved` is called in between: from there on `hasCurrentInclusion` and a
+	 * lost block are known without the wallet, which may never answer.
+	 */
 	async observe(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
-		proveMempoolParent?: AssetSpliceParentLookup
+		proveMempoolParent?: AssetSpliceParentLookup,
+		proved?: () => void
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !current()) return;
 		const ticket = ++e.ticket;
+		const live = (): boolean =>
+			ticket === e.ticket && current() && this.entries.get(key(id, txid)) === e;
 		e.lock.suspend();
 		e.verified = undefined;
 		e.mined = false;
 		e.mempoolParentCurrent = undefined;
 		e.sample = height && height > 0 ? { height, prove, current } : undefined;
 		if (!e.sample) {
-			const fresh = () => current() && ticket === e.ticket;
-			await e.lock.observe(null);
-			if (!fresh()) return;
-			await this.settled(e, ticket);
+			e.lock.observeChain(null);
 			if (
 				(height === 0 || height === -1) &&
 				proveMempoolParent &&
-				fresh() &&
 				!e.lock.state().adopted
 			) {
 				const confirmed = await proveMempoolParent(e.parentFunding, {
@@ -443,16 +458,18 @@ export class AssetSpliceConfirmationCoordinator {
 					channelId: id,
 					finalDigest: e.terms.finalDigest
 				});
-				if (confirmed && fresh()) e.mempoolParentCurrent = fresh;
+				if (!live()) return;
+				if (confirmed) e.mempoolParentCurrent = live;
 			}
-			return;
+			proved?.();
+			return this.queued(e, () => this.verified(e, ticket, live));
 		}
 		const anchor = await prove(e.sample.height, {
 			store: this.store,
 			channelId: id,
 			finalDigest: e.terms.finalDigest
 		});
-		if (ticket !== e.ticket || !current()) return;
+		if (!live()) return;
 		if (anchor.txid !== txid)
 			throw new Error('Verified chain transaction differs from splice funding');
 		e.mined =
@@ -468,14 +485,65 @@ export class AssetSpliceConfirmationCoordinator {
 			this.closedBy?.(id, e.terms.txid + ':' + e.terms.outputIndex)
 		)
 			return;
+		e.lock.observeChain(anchor);
+		proved?.();
+		return this.queued(e, () => this.verified(e, ticket, live, anchor));
+	}
+
+	/**
+	 * Run `step` after the entry's earlier one. A wallet that does not answer
+	 * then holds one call and one waiting step, however many blocks pass.
+	 */
+	private queued(e: Entry, step: () => Promise<void>): Promise<void> {
+		// The verification still out is of a block the funding has left, so the
+		// retraction does not wait for it. It does wait for an import, which
+		// would otherwise land after it.
+		if (
+			e.asking?.method === 'verifySpliceFunding' &&
+			e.lock.state().needsReconciliation
+		) {
+			e.asking = undefined;
+			e.pending = undefined;
+			e.chain = Promise.resolve();
+		}
+		if (e.pending) {
+			e.pending.step = step;
+			return e.pending.promise;
+		}
+		const pending = { step, promise: Promise.resolve() };
+		e.pending = pending;
+		pending.promise = e.chain.then(() => {
+			if (e.pending === pending) e.pending = undefined;
+			return pending.step();
+		});
+		e.chain = pending.promise.catch((): void => undefined);
+		return pending.promise;
+	}
+
+	/** The wallet's part of an observation: its verification, then the import, the retraction or our lock. */
+	private async verified(
+		e: Entry,
+		ticket: number,
+		live: () => boolean,
+		anchor?: IAssetSpliceAnchor
+	): Promise<void> {
+		if (!live()) return;
+		const { channelId, txid } = e.terms;
 		try {
-			await e.lock.observe(anchor);
-			if (ticket !== e.ticket || !current()) return;
-			if (e.lock.outboundLock())
-				e.verified = { blockHash: anchor.blockHash, height: e.sample.height };
+			if (anchor) {
+				await e.lock.observe(anchor);
+				if (!live()) return;
+				if (e.lock.outboundLock())
+					e.verified = {
+						blockHash: anchor.blockHash,
+						height: e.sample!.height
+					};
+			}
 			await this.settled(e, ticket);
 		} catch (error) {
-			if (ticket === e.ticket && current()) throw error;
+			if (live()) throw error;
+		} finally {
+			if (live()) this.answered?.(channelId, txid);
 		}
 	}
 	async receive(peer: string, raw: Buffer): Promise<boolean> {
@@ -499,6 +567,9 @@ export class AssetSpliceConfirmationCoordinator {
 		if (this.store.assetSpliceUpdateHead(id).inProgress) return;
 		for (const e of this.entries.values()) {
 			if (e.terms.channelId !== id) continue;
+			// The call still out reads the completed update once it is answered.
+			// Waiting for it here would hold the channel's later updates.
+			if (e.asking) continue;
 			const lock = e.lock.state();
 			// A completed update can release a deferred lock or wallet import.
 			// An imported generation still follows its independent chain watch.
