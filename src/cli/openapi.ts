@@ -1982,7 +1982,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						},
 						'409': {
 							description:
-								'FEE_EXCEEDS_MAX, every route costs more than maxFeeSats / maxFeeMsat; nothing was sent'
+								'FEE_EXCEEDS_MAX, every route costs more than maxFeeSats / maxFeeMsat; nothing was sent. Or PAYMENT_FAILED with a permanent BOLT 4 failure code in error.failureCode; do not retry'
+						},
+						'502': {
+							description:
+								'PAYMENT_FAILED without a permanent failure code, or NO_ROUTE; error.failureCode is set when the payment failed with one'
 						}
 					}
 				}
