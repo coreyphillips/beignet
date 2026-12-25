@@ -263,7 +263,8 @@ export interface IExtensionInfo {
 	 * With `supplied: false`: the attachment gave no `fixedOutputFees`; the
 	 * node does not offer fixed HTLC outputs (feature bit 451), and opens
 	 * or accepts an asset channel only with a peer the provider's
-	 * `allowLegacyHtlcSignatures` hook allows.
+	 * `allowLegacyHtlcSignatures` hook allows, or in the private regtest
+	 * splice profile, which needs no pool.
 	 */
 	fixedOutputFees?: IExtensionFeePoolUnavailable | IExtensionFeePoolAbsent;
 }

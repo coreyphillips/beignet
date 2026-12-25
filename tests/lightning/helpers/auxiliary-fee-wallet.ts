@@ -75,8 +75,11 @@ export interface IChainWallet {
 	coins(): ISpliceUtxo[];
 	/** Use another connection to the chain, as after a restart. */
 	attach(backend: TestChainBackend): void;
-	/** The provider a node is given: the real one, over this wallet and policy. */
-	provider(): WalletFundingProvider;
+	/**
+	 * The provider a node is given: the real one, over this wallet and
+	 * policy, or with `pool` false over this wallet alone (#2239).
+	 */
+	provider(pool?: boolean): WalletFundingProvider;
 }
 
 export function chainWallet(
@@ -243,7 +246,7 @@ export function chainWallet(
 		attach(next: TestChainBackend): void {
 			backend = next;
 		},
-		provider: () =>
-			new WalletFundingProvider(wallet, { fixedOutputFees: whole })
+		provider: (pool = true) =>
+			new WalletFundingProvider(wallet, pool ? { fixedOutputFees: whole } : {})
 	};
 }

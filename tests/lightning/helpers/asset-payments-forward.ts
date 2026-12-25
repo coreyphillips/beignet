@@ -149,6 +149,8 @@ export interface IProfileForwardWorldOptions {
 	 * restores, after the world's own (the chain world's replay).
 	 */
 	beforeRestore?: IProfileNodePairOptions['beforeRestore'];
+	/** #2239, opt-in: B's funding provider, passed through. */
+	openerProvider?: IProfileNodePairOptions['openerProvider'];
 }
 export interface IProfileForwardWorld {
 	pair: IProfileNodePair;
@@ -289,6 +291,7 @@ export async function profileForwardWorld(
 		afterTypePair: o.afterTypePair,
 		typePair: o.typePair,
 		onBuild: o.onBuild,
+		openerProvider: o.openerProvider,
 		auxiliary: { ...o.auxiliary, ...hooks },
 		// The payee forwards nothing.
 		receiverAuxiliary: {

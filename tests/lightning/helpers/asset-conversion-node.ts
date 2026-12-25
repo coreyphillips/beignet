@@ -162,6 +162,12 @@ export interface IFinalTestNode {
 	close(): void;
 }
 
+/** Makes a node's funding provider over the node's own chain. */
+export type ProviderOf = (
+	chain: TestChain,
+	backend: TestChainBackend
+) => IFundingProvider;
+
 /**
  * A LightningNode over a final wallet, adapted from the factory of
  * dual-funded-assets-open.test.ts. Pass `wallet` to run a node over an
@@ -178,6 +184,8 @@ export function finalTestNode(
 		auxiliary?: Record<string, unknown>;
 		/** #2187 Step 5a: the node's `beforeRestore`, called before it restores. Opt-in. */
 		beforeRestore?: (node: LightningNode) => void;
+		/** #2239, opt-in: the node's funding provider, in place of the stub. */
+		provider?: ProviderOf;
 	} = {}
 ): IFinalTestNode {
 	const dir = mkdtempSync(join(tmpdir(), 'asset-conversion-node-'));
@@ -200,7 +208,10 @@ export function finalTestNode(
 		calls.push('unexpected funding call');
 		throw Error('Funding is not part of this test');
 	};
-	const fundingProvider: IFundingProvider = {
+	const fundingProvider: IFundingProvider = options.provider?.(
+		chain,
+		chainBackend
+	) ?? {
 		buildFundingTransaction: unexpected,
 		broadcastTransaction: async (hex) => chainBackend.broadcastTransaction(hex),
 		resolveFinalOpeningInputs: unexpected,

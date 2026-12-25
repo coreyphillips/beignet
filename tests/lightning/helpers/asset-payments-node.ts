@@ -41,7 +41,11 @@ import {
 	type IConversionPair,
 	type IPairOptions
 } from './conversion-managers';
-import { finalTestNode, type IFinalTestNode } from './asset-conversion-node';
+import {
+	finalTestNode,
+	type IFinalTestNode,
+	type ProviderOf
+} from './asset-conversion-node';
 import { settleLong } from './conversion-two-exits';
 import { TestChainBackend } from './auxiliary-chain';
 import { ASSET, hashOf } from './asset-payments-round';
@@ -690,6 +694,11 @@ export interface IProfileNodePairOptions {
 	 * after its peerManager is set and its funding observed.
 	 */
 	onBuild?: (side: 0 | 1, node: LightningNode, manager: ChannelManager) => void;
+	/**
+	 * #2239, opt-in: the opener's funding provider, on each of its builds.
+	 * The peer's view of the opener's init follows it: no 451 without a pool.
+	 */
+	openerProvider?: ProviderOf;
 }
 /** How a side comes back (v1.1 SHOULD-6). */
 export interface IComeBackOptions {
@@ -885,6 +894,7 @@ export async function profileNodePair(
 				wallet: { db: p.stores[i], mnemonic: mnemonics[i] },
 				host: p.dualFunding[i],
 				auxiliary,
+				...(i === S && { provider: options.openerProvider }),
 				...(options.beforeRestore && {
 					beforeRestore: (node: LightningNode): void =>
 						options.beforeRestore!(node, i)
@@ -893,6 +903,7 @@ export async function profileNodePair(
 		} finally {
 			proto.subscribeToHeaders = subscribe;
 		}
+		if (!n.node.getLocalFeatures().hasBit(451)) p.inits[i].clearBit(451);
 		onBuilt?.(n.node);
 		holding = false;
 		for (const header of headers.splice(0)) header();

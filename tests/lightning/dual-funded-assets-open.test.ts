@@ -17,7 +17,10 @@ import type {
 	IAuxiliaryDualFunding,
 	IAssetOpenContext
 } from '../../src/lightning/channel/asset-opening-provider';
-import { ASSET_OPENING_TYPE_HEX } from '../../src/lightning/features/asset-opening';
+import {
+	ASSET_OPENING_TYPE_HEX,
+	ASSET_SPLICE_RECOVERY_TYPE_HEX
+} from '../../src/lightning/features/asset-opening';
 import { FeatureFlags } from '../../src/lightning/features/flags';
 import { Network } from '../../src/lightning/invoice/types';
 import { bip32RootFromSeed } from '../../src/lightning/keys/wallet-keys';
@@ -37,7 +40,9 @@ import {
 	TestChainBackend,
 	electrumScriptHash
 } from './helpers/auxiliary-chain';
+import { completeRecoveryHost } from './helpers/asset-conversion-node';
 import { referenceProvider } from './helpers/auxiliary-pair';
+import { generateFinalGeneration } from './helpers/final-generation';
 
 function open(node: LightningNode, peer: LightningNode) {
 	const options = {
@@ -49,14 +54,22 @@ function open(node: LightningNode, peer: LightningNode) {
 	return node.openChannelV2(peer.getNodeId(), options);
 }
 
+/** #2239: a generation 5 wallet, its provider with or without the fee pool. */
+interface IRecoveryWallet {
+	pool: boolean;
+}
+
 function host(
 	chain: TestChain,
-	enrolled: boolean,
+	enrolled: boolean | IRecoveryWallet,
 	answer?: bigint,
 	hooks?: Partial<IAuxiliaryDualFunding>
 ) {
 	const dir = mkdtempSync(join(tmpdir(), 'asset-v2-'));
-	const fresh = generateFinalDaemonWallet(false, enrolled);
+	const recovery = typeof enrolled === 'object' ? enrolled : undefined;
+	const fresh = recovery
+		? generateFinalGeneration(5)
+		: generateFinalDaemonWallet(false, !!enrolled);
 	const db = SqliteStorage.createFinalWallet(
 		join(dir, 'lightning.db'),
 		fresh.binding
@@ -90,6 +103,11 @@ function host(
 		throw Error('Proposal must finish before any funding or exit signature');
 	};
 	const provider: IAuxiliaryDualFunding = {
+		...(recovery && {
+			...completeRecoveryHost(calls),
+			outputRecoveryReceipt: () => Buffer.of(1),
+			restoreOutputReceipt: async () => undefined
+		}),
 		version: 1,
 		contribution: policy,
 		async abandon() {
@@ -116,7 +134,12 @@ function host(
 		buildFundingTransaction: unexpected,
 		broadcastTransaction: async (hex) => chainBackend.broadcastTransaction(hex),
 		resolveFinalOpeningInputs: unexpected,
-		supportsFixedOutputFees: () => true
+		supportsFixedOutputFees: () => recovery?.pool !== false,
+		...(recovery?.pool === false && {
+			selectFeeBumpInputs: unexpected,
+			pledgeTransactionInputs: unexpected,
+			restoreFeeBumpInputs: unexpected
+		})
 	};
 	bindFinalDaemonView(
 		storage,
@@ -167,7 +190,10 @@ function announce(node: LightningNode, remote: FeatureFlags) {
 }
 
 // This host signs real Bitcoin inputs. The independent regtest host verifies the asset proofs.
-function signedHosts(chain: TestChain) {
+function signedHosts(
+	chain: TestChain,
+	wallets: (boolean | IRecoveryWallet)[] = [true, true]
+) {
 	const fundingRoot = Buffer.alloc(32, 5),
 		keys = [Buffer.alloc(32, 41), Buffer.alloc(32, 42)];
 	const previous = keys.map((key, side) => {
@@ -199,7 +225,7 @@ function signedHosts(chain: TestChain) {
 		}
 	];
 	return [0, 1].map((side) =>
-		host(chain, true, side === 0 ? 400000n : 200000n, {
+		host(chain, wallets[side], side === 0 ? 400000n : 200000n, {
 			async describe() {
 				return { inputs, outputs };
 			},
@@ -428,16 +454,24 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 			alice.close();
 		}
 	});
-	for (const interrupt of [false, true]) {
+	for (const [interrupt, poolless] of [
+		[false, false],
+		[true, false],
+		[false, true]
+	]) {
 		it(
 			'funds from both original wallets' +
 				(interrupt
 					? ' after the final exit share is lost'
-					: ' over the live v2 opening'),
+					: ' over the live v2 opening') +
+				(poolless ? ', the opener with no fixed output fee pool (#2239)' : ''),
 			async function () {
 				this.timeout(90000);
 				const chain = new TestChain(),
-					[alice, bob] = signedHosts(chain);
+					[alice, bob] = signedHosts(
+						chain,
+						poolless ? [{ pool: false }, { pool: true }] : undefined
+					);
 				const owners = [alice, bob],
 					sent = [0, 0];
 				const daemons = owners.map((o): BeignetNode => {
@@ -471,6 +505,9 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 					announce(alice.node, bob.node.getLocalFeatures());
 					announce(bob.node, alice.node.getLocalFeatures());
 					await Promise.all(owners.map((o) => o.node.startChainWatcher()));
+					expect(
+						owners.map((o) => o.node.getLocalFeatures().hasBit(451))
+					).to.deep.equal([!poolless, true]);
 					open(alice.node, bob.node);
 					for (let n = 0; n < 60; n++) {
 						const count = alice.sent.length + bob.sent.length;
@@ -535,6 +572,9 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 						const cs = o.db.loadFinalOpenings();
 						expect(cs).to.have.length(1);
 						const candidate = cs[0];
+						expect(candidate.channelType).to.equal(
+							poolless ? ASSET_SPLICE_RECOVERY_TYPE_HEX : ASSET_OPENING_TYPE_HEX
+						);
 						const view = o.node
 							.listChannels()
 							.find(
