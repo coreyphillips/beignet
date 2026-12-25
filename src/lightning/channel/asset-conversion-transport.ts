@@ -1399,6 +1399,9 @@ export class AssetConversionTransport {
 			const run = this.records?.withdrawOpenConversionAttempts;
 			if (!run) return;
 			swept = run(RESTART);
+			// #2308: the ended conversions' wallet inputs go back to the
+			// device before any attempt can bind them. It never throws.
+			this.records?.releaseEndedConversionInputs();
 			for (const s of swept) {
 				// A released candidate keeps its record open and its host untold
 				// (#2151 Step 4c1, 10.1); a scope that did not read is left to

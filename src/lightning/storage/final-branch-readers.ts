@@ -151,6 +151,12 @@ export interface IFinalBranchReaders {
 	): void;
 	/** The startup sweep: withdraw every open record; a channel's failure is returned with it, not thrown. */
 	withdrawOpenConversionAttempts(reason: string): ISweptConversionAttempt[];
+	/**
+	 * The start pass (#2308): release the device bindings of every ended
+	 * conversion's own wallet inputs whose release is not recorded. Never
+	 * throws.
+	 */
+	releaseEndedConversionInputs(): void;
 	/** The scope's row count: one COUNT, generation 6 only. */
 	conversionAttemptRows(channelId: string): number;
 	/** Whether the channel's last record is open: its row count is odd. */

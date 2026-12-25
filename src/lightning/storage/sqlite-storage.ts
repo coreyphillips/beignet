@@ -266,6 +266,7 @@ import {
 } from './final-opening-nonces';
 import {
 	FinalOpeningAuthority,
+	finalSpliceWalletFamily,
 	installOpeningAuthority
 } from './final-opening-authority';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
@@ -444,6 +445,20 @@ interface IChannelTypeState {
 /** The plain final Taproot type without the SCID alias bit, the only plain type after an asset one. */
 const PLAIN_TYPE_WITHOUT_ALIAS = '0100000000000000000000';
 const copyJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+/**
+ * A conversion whose own wallet inputs go back to the device (#2308): it
+ * was reverted by any of the three causes (a conflict, a close of its
+ * parent, a conflict after an undone adoption), or dropped with no release
+ * record. A drop is written only before the release, and the release is on
+ * disk before any witness of this side leaves, so a dropped candidate can
+ * never be completed.
+ */
+function conversionInputsEnded(c: IFinalConversionState): boolean {
+	return (
+		!!c.reverted || !!c.parentClosed || !!c.stuck || (c.dropped && !c.released)
+	);
+}
 
 /**
  * A released conversion's end as the host hears it (#2151 Step 6c2,
@@ -1647,6 +1662,8 @@ export class SqliteStorage implements IStorageBackend {
 				this.withdrawConversionAttempt(id, sequence, attempt, reason),
 			withdrawOpenConversionAttempts: (reason) =>
 				this.withdrawOpenConversionAttempts(reason),
+			releaseEndedConversionInputs: (): void =>
+				this.releaseEndedConversionInputs(),
 			conversionAttemptRows: (id) => this.conversionAttemptRows(id),
 			conversionAttemptOpen: (id) => this.conversionAttemptOpen(id),
 			conversionAttemptRecorded: (id, attempt) =>
@@ -4908,6 +4925,7 @@ export class SqliteStorage implements IStorageBackend {
 			inputIndex: conflict.inputIndex,
 			height: conflict.height
 		});
+		this.releaseAfterConversionEnd(channelId, [digest]);
 	}
 
 	/**
@@ -5310,6 +5328,7 @@ export class SqliteStorage implements IStorageBackend {
 			closeTxid: close.txid,
 			height: close.height
 		});
+		this.releaseAfterConversionEnd(channelId, [digest]);
 		return true;
 	}
 
@@ -5339,6 +5358,7 @@ export class SqliteStorage implements IStorageBackend {
 			inputIndex: conflict.inputIndex,
 			height: conflict.height
 		});
+		this.releaseAfterConversionEnd(channelId, [digest]);
 		return true;
 	}
 
@@ -6091,6 +6111,82 @@ export class SqliteStorage implements IStorageBackend {
 				digest: c.digest,
 				attempt
 			});
+		this.releaseAfterConversionEnd(
+			channelId,
+			conversions.map((c): string => c.digest)
+		);
+	}
+
+	// ---- The ended conversions' wallet inputs (#2308) ----
+
+	/**
+	 * Give an ended conversion's own wallet inputs back to the device: its
+	 * `funding-reserved` outpoints, which are on disk before the device binds
+	 * them to the family of its channel and parent. The device records the
+	 * release once per conversion and frees only a slot that still holds
+	 * that family. An outpoint in `held`, the engine's own records' set (a
+	 * later attempt of the same channel and parent, a splice), stays bound:
+	 * its holder releases it when it ends.
+	 */
+	private releaseConversionInputs(
+		channelId: string,
+		c: IFinalConversionState,
+		held: ReadonlySet<string>
+	): void {
+		if (!conversionInputsEnded(c) || !c.reserved?.length) return;
+		const parent = Buffer.from(c.parent.fundingTxid, 'hex').reverse();
+		this.requireOpeningAuthority().releaseFundingInputs(
+			'conversion/' + channelId + '/' + c.digest,
+			c.reserved.filter((o): boolean => !held.has(o)),
+			finalSpliceWalletFamily(
+				Buffer.from(channelId, 'hex'),
+				parent,
+				parent,
+				c.parent.outputIndex
+			)
+		);
+	}
+
+	/**
+	 * The release once a conversion's end is on disk. A failure leaves its
+	 * inputs bound, which is safe, and the next start's pass completes it.
+	 */
+	private releaseAfterConversionEnd(
+		channelId: string,
+		digests: readonly string[]
+	): void {
+		if (!digests.length) return;
+		try {
+			const held = this.loadFinalSpliceWalletOutpoints();
+			for (const c of this.finalConversions(channelId))
+				if (digests.includes(c.digest))
+					this.releaseConversionInputs(channelId, c, held);
+		} catch {
+			// The end is on disk; the start pass releases the inputs.
+		}
+	}
+
+	/**
+	 * The start pass: every ended conversion whose release the device has
+	 * not recorded, as after a crash between the end and its release, is
+	 * released before any attempt can bind. A held set or a channel's scope
+	 * that does not read leaves the inputs bound; nothing is thrown.
+	 */
+	private releaseEndedConversionInputs(): void {
+		if (!this.canConvertAssetChannels || !this.openingAuthority) return;
+		let held: Set<string>;
+		try {
+			held = this.loadFinalSpliceWalletOutpoints();
+		} catch {
+			return;
+		}
+		for (const id of this.conversionChannels())
+			try {
+				for (const c of this.finalConversions(id))
+					this.releaseConversionInputs(id, c, held);
+			} catch {
+				// This channel's inputs stay bound until a later start.
+			}
 	}
 
 	/**

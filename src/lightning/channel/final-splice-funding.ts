@@ -22,7 +22,10 @@ import {
 	currentAssetSeedHeight,
 	spliceBoundDigest
 } from '../storage/asset-update-history';
-import type { FinalOpeningAuthority } from '../storage/final-opening-authority';
+import {
+	finalSpliceWalletFamily,
+	type FinalOpeningAuthority
+} from '../storage/final-opening-authority';
 import type { FinalFundingWitnessSigner } from '../storage/final-opening-funding';
 import {
 	aggregateCommitmentSig,
@@ -163,7 +166,12 @@ export function verifyFinalSpliceContribution(
 	return { witnesses: msg.witnesses, share };
 }
 
-/** Reserve the local verification nonce before producing either a wallet witness or the shared partial. */
+/**
+ * Reserve the local verification nonce before producing either a wallet
+ * witness or the shared partial. A conversion passes `reserve`, which
+ * writes its reservation before the device binds the inputs (#2308), so
+ * every input a conversion binds is named by its own record.
+ */
 function prepareFinalSpliceFunding(
 	c: IFinalSpliceCandidate,
 	terms: IFinalSpliceTerms,
@@ -173,7 +181,8 @@ function prepareFinalSpliceFunding(
 	peerNonce: Buffer,
 	authority: FinalOpeningAuthority,
 	exits: Parameters<typeof validateFinalSpliceExits>[0],
-	proofContext?: IAssetSpliceReleaseContext
+	proofContext?: IAssetSpliceReleaseContext,
+	reserve?: (localOutpoints: string[]) => void
 ) {
 	const handle = nonceHandle(c, key, authority);
 	if (
@@ -339,16 +348,16 @@ function prepareFinalSpliceFunding(
 	// conversion wrapper refuses (#2151 Step 4c1, section 3).
 	const signedBefore = !!signed;
 	if (!signed) {
-		const family = sha256(
-			Buffer.concat([
-				Buffer.from('final-splice-wallet/'),
+		reserve?.([...localWalletInputs]);
+		authority.bindFundingInputs(
+			localWalletInputs,
+			finalSpliceWalletFamily(
 				id,
 				terms.parent.getHash(),
 				c.tx.ins[c.sharedIndex].hash,
-				Buffer.from(String(terms.parentIndex))
-			])
-		).toString('hex');
-		authority.bindFundingInputs(localWalletInputs, family);
+				terms.parentIndex
+			)
+		);
 	}
 	// Asset wallets also approve a shared-input-only contribution and persist it
 	// as a live funding generation before we release the shared signature.
@@ -366,7 +375,6 @@ function prepareFinalSpliceFunding(
 	return {
 		request,
 		signed: signedBefore,
-		localOutpoints: localWalletInputs,
 		finish(witnesses: Buffer[][]): Buffer {
 			assertCurrentAssetState();
 			if (proofContext && authority.exitRequest(id.toString('hex')))
@@ -475,11 +483,13 @@ export async function signAssetSpliceFunding(
 
 /**
  * A conversion's funding signature (#2151 Step 4c1, section 3): the signer's
- * claims, nonce slot and wallet input lock with no proof context, then the
- * reservation before the host is asked, then the host's witnesses for the
- * local wallet inputs (always asked, also with no input), checked with the
- * shared partial before the packet is returned. A slot that already held a
- * result is refused before anything is reserved or asked.
+ * claims and nonce slot with no proof context, then the reservation, then
+ * the wallet input lock (since #2308 after the reservation, so the
+ * conversion's end can release exactly what it bound), then the host's
+ * witnesses for the local wallet inputs (always asked, also with no input),
+ * checked with the shared partial before the packet is returned. A slot that
+ * already held a result is refused before anything is reserved, bound or
+ * asked.
  */
 export async function signConversionSpliceFunding(
 	c: IFinalSpliceCandidate,
@@ -503,10 +513,11 @@ export async function signConversionSpliceFunding(
 		localNonce,
 		peerNonce,
 		authority,
-		exits
+		exits,
+		undefined,
+		reserve
 	);
 	if (prepared.signed) throw new Error(CONVERSION_FUNDING_TEXTS.signedBefore);
-	reserve([...prepared.localOutpoints]);
 	const witnesses = await sign(
 		Transaction.fromBuffer(c.tx.toBuffer()),
 		[...c.localInputs],
