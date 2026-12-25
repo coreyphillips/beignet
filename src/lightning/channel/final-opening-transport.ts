@@ -191,7 +191,10 @@ export class FinalOpeningTransport {
 			!connection?.established ||
 			!connection.readySent ||
 			!this.confirmed.has(id) ||
-			!this.permitUpdates(id)
+			!this.permitUpdates(id) ||
+			// Asked before the load below, which selects the exit: a throw there
+			// would hold the funding's confirmation (#2293).
+			this.runtime.storage.finalOpeningExitRequested(id)
 		)
 			return false;
 		const opening = this.runtime.storage.loadFinalDaemonOpening(id);
@@ -200,7 +203,6 @@ export class FinalOpeningTransport {
 		return (
 			(!!opening?.readyExchanged || !!this.recordedType(id, 'plain')) &&
 			!!opening &&
-			!opening.exitToBroadcast &&
 			currentKindOf(
 				this.runtime.storage,
 				id,

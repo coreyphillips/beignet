@@ -23,13 +23,24 @@ describe('Funding confirmation with an unreadable exit (#2293)', function () {
 	afterEach(() => sinon.restore());
 
 	for (const kind of ['plain', 'asset'] as const)
-		for (const connect of [false, true])
-			it(`confirms the ${kind} opening on the first scan at depth, the peer ${
-				connect ? 'connected' : 'away'
-			}`, async () => {
-				const p = await conversionPair(s, kind, { skipDepth: true, connect });
+		for (const peer of kind === 'plain'
+			? ['away', 'connected']
+			: ['away', 'connected', 'connected after a round'])
+			it(`confirms the ${kind} opening on the first scan at depth, the peer ${peer}`, async () => {
+				// After a round no channel_ready is due, so the depth resumes updates.
+				const resumes = peer === 'connected after a round';
+				const p = await conversionPair(s, kind, {
+					skipDepth: true,
+					connect: peer !== 'away',
+					rounds: resumes ? 1 : 0
+				});
 				const [store] = p.stores;
 				const [manager] = p.managers;
+				if (resumes) {
+					// Imported ahead of the scan, so the scan itself sets the depth.
+					manager.observeAssetOpeningAnchor(p.id, true, undefined, PAIR_HEIGHT);
+					await p.settle();
+				}
 				manager.restoreFinalOpeningBroadcasts();
 				expect(store.finalOpeningExitRequested(p.id)).to.equal(false);
 				store.requestFinalOpeningExit(p.id);
