@@ -191,9 +191,11 @@ export class AssetCloseTransport {
 		if (this.ports.peer(id) !== peer) {
 			// Read in the turn of the peer's reestablish, which the channel's
 			// queue takes later: kept for it, as the frames are.
-			if (this.ports.reestablishing(id) !== peer) return false;
-			this.keep(id, peer, { raw: payload });
-			return true;
+			// A full store refuses it, so the dispatch reports it as before.
+			return (
+				this.ports.reestablishing(id) === peer &&
+				this.keep(id, peer, { raw: payload })
+			);
 		}
 		try {
 			this.store.assetCloseStep(id, this.runtime.root, (close) =>
@@ -226,16 +228,20 @@ export class AssetCloseTransport {
 				else this.frame(peer, subtype, raw);
 	}
 
-	/** Kept until the peer's reestablish is read, at most EARLY_FRAMES a channel. */
+	/**
+	 * Kept until the peer's reestablish is read, at most EARLY_FRAMES a
+	 * channel. False when the store is full.
+	 */
 	private keep(
 		id: string,
 		peer: string,
 		item: { subtype?: number; raw: Buffer }
-	): void {
+	): boolean {
 		const early = this.early.get(id) ?? { peer, frames: [] };
-		if (early.frames.length >= EARLY_FRAMES) return;
+		if (early.frames.length >= EARLY_FRAMES) return false;
 		early.frames.push({ ...item, raw: Buffer.from(item.raw) });
 		this.early.set(id, early);
+		return true;
 	}
 
 	disconnected(peer: string): void {

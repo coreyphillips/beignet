@@ -47,37 +47,42 @@ import {
 
 const OUTSIDE = 'Message is outside the stored final opening';
 
-/** The sender's reestablish and shutdown. */
-const pairOf =
+/** Everything side `from` sends. */
+const sentBy =
 	(from: 0 | 1) =>
 	(m: IWireMessage): boolean =>
-		m.from === from &&
-		(m.name === 'CHANNEL_REESTABLISH' || m.name === 'SHUTDOWN');
+		m.from === from;
 
 /**
- * Reconnect with `from`'s reestablish and shutdown held, then deliver both
- * to the other side in one turn.
+ * Reconnect with everything `from` sends held, in its wire order, then
+ * deliver the held run to the other side in one turn, as one socket read
+ * that holds the reestablish and the messages behind it. Returns the other
+ * side's errors from the reconnect on.
  */
 async function oneTurn(
 	p: IConversionPair,
 	from: 0 | 1,
 	shutdown?: Buffer
-): Promise<void> {
-	const both = pairOf(from);
-	p.link.hold(both);
+): Promise<() => string[]> {
+	const all = sentBy(from);
+	const other = (1 - from) as 0 | 1;
+	const mark = p.errors[other].length;
+	p.link.hold(all);
 	p.link.connected = true;
 	p.managers.forEach((m, i): void => m.handlePeerReconnected(p.nodeIds[1 - i]));
 	// A test's own shutdown, sent in `from`'s name after its reestablish.
 	if (shutdown) p.link.inject(from, MessageType.SHUTDOWN, shutdown);
 	await settleLong(p);
-	expect(
-		p.link.held.map((m): string => m.name),
-		'the reestablish and the shutdown wait'
-	).to.deep.equal(['CHANNEL_REESTABLISH', 'SHUTDOWN']);
+	const held = p.link.held.map((m): string => m.name);
+	expect(held[0], 'the reestablish leads the held run').to.equal(
+		'CHANNEL_REESTABLISH'
+	);
+	expect(held, 'the shutdown waits behind it').to.include('SHUTDOWN');
 	p.link.clearRules();
-	p.link.burst(both);
-	p.link.release(both);
+	p.link.burst(all);
+	p.link.release(all);
 	await settleLong(p);
+	return (): string[] => p.errors[other].slice(mark);
 }
 
 const outside = (p: IConversionPair, i: 0 | 1): string[] =>
@@ -98,9 +103,10 @@ describe("Cooperative close of an asset channel: a shutdown read with its sender
 			expect(p.link.connected, 'the signature cuts').to.equal(false);
 			expect(!!closeOf(r, O)!.peerShutdown).to.equal(true);
 			expect(!!closeOf(r, O)!.asset?.agreed).to.equal(true);
-			await oneTurn(p, A);
+			const errors = await oneTurn(p, A);
 			expect(outside(p, O)).to.deep.equal([]);
 			closed(r);
+			expect(errors(), 'no error at the opener').to.deep.equal([]);
 		});
 	});
 
@@ -113,9 +119,10 @@ describe("Cooperative close of an asset channel: a shutdown read with its sender
 			await settleLong(p);
 			expect(p.link.connected, 'the layout cuts').to.equal(false);
 			expect(!!closeOf(r, A)!.peerShutdown).to.equal(true);
-			await oneTurn(p, O);
+			const errors = await oneTurn(p, O);
 			expect(outside(p, A)).to.deep.equal([]);
 			closed(r);
+			expect(errors(), 'no error at the acceptor').to.deep.equal([]);
 		});
 	});
 
@@ -131,13 +138,14 @@ describe("Cooperative close of an asset channel: a shutdown read with its sender
 				await settleLong(p);
 				expect(p.link.connected, 'the shutdown cuts').to.equal(false);
 				expect(closeOf(r, other), 'no close at the other side').to.equal(null);
-				await oneTurn(p, starter);
+				const errors = await oneTurn(p, starter);
 				expect(
 					!!closeOf(r, other)?.peerShutdown,
 					'the other side holds the shutdown'
 				).to.equal(true);
 				closed(r);
 				expect(outside(p, other)).to.deep.equal([]);
+				expect(errors(), 'no error at the other side').to.deep.equal([]);
 			});
 		});
 
