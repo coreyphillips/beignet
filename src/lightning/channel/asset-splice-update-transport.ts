@@ -771,10 +771,12 @@ export class AssetSpliceUpdateTransport {
 			this.emit(s, 'commit/' + i, M.COMMITMENT_SIGNED, wire);
 	}
 	/**
-	 * A restored channel of the profile has its live funding verified
-	 * (#2187 Step 7, 7c, 1.5 with v1.1 MUST-1): what waited for that funding
-	 * goes now, not at the next block: a round waiting for it, a dropped
-	 * intent's replacement, and the outbox's pump. Never throws.
+	 * A channel of the profile has its live funding verified: a restored
+	 * channel's (#2187 Step 7, 7c, 1.5 with v1.1 MUST-1), or an asset
+	 * splice's again, at its gate's reopening or at the end of a chain
+	 * check that proved it (#2324). What waited for that funding goes now,
+	 * not at the next block: a round waiting for it, a dropped intent's
+	 * replacement, and the outbox's pump. Never throws.
 	 */
 	fundingVerified(id: string): void {
 		try {

@@ -1611,7 +1611,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					} catch {
 						return false;
 					}
-				}
+				},
+				(id): void => this.assetSpliceGateOpened(id)
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -13311,6 +13312,47 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.assetPaymentsFundingVerified(id, true);
 	}
 	/**
+	 * A channel's asset splice gate went from closed to open, by any writer
+	 * (#2324): what waited in the update transport while it was closed, as
+	 * a chain check's re-proof of an adopted splice holds it (#2304), goes
+	 * now and not at the next block. The close took its step at the same
+	 * opening, in the depth's own wake (#2310). Only on an established
+	 * connection, whose reestablish queued the transport's resume first. The
+	 * transport queues the pump behind what its queue holds, so nothing runs
+	 * here. Never throws.
+	 */
+	private assetSpliceGateOpened(id: string): void {
+		if (!this.finalTransport?.connected(id)) return;
+		this.assetUpdates?.fundingVerified(id);
+	}
+	/**
+	 * A chain check of an asset splice ended with the splice available
+	 * (#2324). Every check clears its verified result for the lookup
+	 * (#2304), so the update height is gone then, but the gate closes only
+	 * when another report lands inside it. With the gate open now, no
+	 * reopening follows to move what waited, so the check's end does; with
+	 * it closed, the reopening the watcher's report makes does
+	 * (`assetSpliceGateOpened`). Never throws: a read that throws is
+	 * reported, not taken as the check's failure.
+	 */
+	private assetSpliceChecked(id: string, txid: string): void {
+		try {
+			if (
+				!this.finalTransport?.hasDepth(id) ||
+				!this.isAssetSpliceFundingAvailable(id, txid)
+			)
+				return;
+		} catch (error) {
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				error instanceof Error ? error.message : String(error)
+			);
+			return;
+		}
+		this.assetSpliceGateOpened(id);
+	}
+	/**
 	 * An asset channel of the private splice profile is ready on this
 	 * connection (#2238). Never throws: it runs inside the transport's queue,
 	 * where a throw would read as the peer's fault.
@@ -13591,6 +13633,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			current,
 			proveMempoolParent
 		);
+		this.assetSpliceChecked(id, txid);
 	}
 	/** Whether a released conversion candidate has a lock entry (#2151 Step 5a, 2.3): the chain watcher's conversion case. */
 	hasConversionLock(id: string, txid: string): boolean {
