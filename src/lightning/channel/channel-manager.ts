@@ -13748,6 +13748,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		});
 	}
 
+	/** The channel's latest type record is plain, so an asset marker it still holds is an earlier era's. */
+	private recordedPlain(id: string): boolean {
+		const storage = this.config.finalOpening?.storage;
+		return (
+			!!storage && channelTypeRecordsOf(storage, id).at(-1)?.type === 'plain'
+		);
+	}
+
 	/** Asset markers follow the current type: a channel whose latest record is plain loses them at the next block (#2151 Step 5b, section 4). */
 	private rereadAssetMarkers(): void {
 		const storage = this.config.finalOpening?.storage;
@@ -13760,7 +13768,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// One unreadable channel must not stop the block's work for the others.
 			let plain: boolean;
 			try {
-				plain = channelTypeRecordsOf(storage, id).at(-1)?.type === 'plain';
+				plain = this.recordedPlain(id);
 			} catch (err) {
 				this.emitContained(
 					'error',
@@ -14181,12 +14189,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const recordReport = !!collateral?.record && collateral.record === txid;
 		// A reverted candidate's report clears no close either (#2151 Step 6a,
 		// N4): its watch stays armed, and it can be a commitment's funding.
+		// A marker outlives a conversion to plain until the next block, and
+		// clears nothing then (#2294): `updateFinalDepth` clears a plain era's
+		// close.
 		if (
 			collateral &&
 			height !== undefined &&
 			!candidateReport &&
 			(!collateral.record || recordReport) &&
-			!this.revertedCandidate(id, txid)
+			!this.revertedCandidate(id, txid) &&
+			!this.recordedPlain(id)
 		) {
 			this.finalObservedClose.delete(id);
 			delete collateral.spentPayoutParent;
