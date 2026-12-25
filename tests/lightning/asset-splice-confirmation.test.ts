@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import {
 	ChannelManager,
@@ -710,7 +711,11 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 				watcher.stop();
 			}
 		});
-		it('leaves the chain watcher to record the funding depth on the same scan', async () => {
+		/** What one scan of the replacement's funding at depth confirms and throws. */
+		const scan = async (): Promise<{
+			confirmed: string[];
+			errors: string[];
+		}> => {
 			const tx = Transaction.fromHex(e.candidate.funding.fundingTxHex);
 			const outputIndex = e.candidate.funding.fundingOutputIndex;
 			const out = tx.outs[outputIndex];
@@ -741,13 +746,32 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 					out.value,
 					true
 				);
-				expect(confirmed).to.deep.equal([txid]);
-				expect(errors).to.deep.equal([]);
-				expect(reports).to.deep.equal([f.id + ': ' + FAILED]);
-				expect(recorded()).to.equal(e.parent.localCommitment);
 			} finally {
 				watcher.stop();
 			}
+			return { confirmed, errors };
+		};
+		it('leaves the chain watcher to record the funding depth on the same scan', async () => {
+			expect(await scan()).to.deep.equal({ confirmed: [txid], errors: [] });
+			expect(reports).to.deep.equal([f.id + ': ' + FAILED]);
+			expect(recorded()).to.equal(e.parent.localCommitment);
+		});
+		it('confirms the funding on the same scan when the requested exit cannot be selected (#2293)', async () => {
+			const select = sinon
+				.stub(
+					f.devices[0].store as unknown as { selectedFinalExit(): string },
+					'selectedFinalExit'
+				)
+				.throws(new Error('simulated exit read failure'));
+			try {
+				expect(await scan()).to.deep.equal({ confirmed: [txid], errors: [] });
+			} finally {
+				select.restore();
+			}
+			expect(reports).to.deep.equal([
+				f.id + ': Exit switch failed: simulated exit read failure'
+			]);
+			expect(recorded()).to.equal(e.parent.localCommitment);
 		});
 	});
 	describe('an exit switch that cannot be saved (#2292)', () => {

@@ -6934,16 +6934,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * means the channel's current funding tx.
 	 */
 	handleFundingConfirmed(channelId: Buffer, confirmedTxidHex?: TxidHex): void {
-		const final = this.config.finalOpening?.storage.loadFinalDaemonOpening(
-			channelId.toString('hex')
-		);
-		if (final) {
+		const id = channelId.toString('hex');
+		const storage = this.config.finalOpening?.storage;
+		// The session alone, so an unreadable exit cannot hold the depth (#2293).
+		if (storage?.loadFinalOpeningSession(id)) {
 			if (confirmedTxidHex) {
-				const id = final.candidate.channelId;
 				const known = this.finalDepthByChannel.get(id) ?? new Set<string>();
 				known.add(confirmedTxidHex);
 				this.finalDepthByChannel.set(id, known);
-				const storage = this.config.finalOpening!.storage;
 				const a =
 					storage.canUpdateFinalCommitments &&
 					storage.loadFinalSpliceAttempts(id).slice(-1)[0];
@@ -6961,10 +6959,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			}
 			return;
 		}
-		const channel = this.channels.get(channelId.toString('hex'));
+		const channel = this.channels.get(id);
 		if (!channel) return;
 
-		const peerPubkey = this.channelPeers.get(channelId.toString('hex'));
+		const peerPubkey = this.channelPeers.get(id);
 		if (!peerPubkey) return;
 
 		const confirmedTxid = confirmedTxidHex
@@ -14547,14 +14545,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canOpenDualFundedAssets) return;
 		if (txid && txid === this.releasedConversion(id)?.candidate) return;
-		const opening = storage.loadFinalDaemonOpening(id);
+		// Not loadFinalDaemonOpening: a requested exit that cannot be selected
+		// would throw here and stop the funding scan (#2293).
 		if (
-			!opening?.session.assetEvidence ||
+			!storage.loadAssetOpeningEvidence(id) ||
 			channelTypeRecordsOf(storage, id).length ||
 			!storage.loadFinalLocalTxSignatures(id)
 		)
 			return;
-		return { missingWitnesses: !opening.funding };
+		return { missingWitnesses: !storage.loadFinalFundingTransaction(id) };
 	}
 
 	observeAssetOpeningAnchor(
