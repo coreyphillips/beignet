@@ -12,7 +12,10 @@
  * written to the wallet file: its schema and its rows are as a read leaves
  * them at the base). R5, added with the code since its method is new: a read after a
  * head returns only what follows a head the journal still extends, else
- * every record, and refuses as a read does. Texts are literals.
+ * every record, and refuses as a read does. From the diff review: another
+ * connection's commit during a handle's first read (MUST-1), R6 (G2, and a
+ * backup comparing every row again) and the table renamed away (SHOULD-2).
+ * Texts are literals.
  */
 import { expect } from 'chai';
 import Database from 'better-sqlite3';
@@ -27,6 +30,7 @@ import {
 } from '../../src/lightning/storage/final-device-journal';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { sha256 } from '../../src/lightning/crypto/provider';
+import * as encryption from '../../src/lightning/storage/encryption';
 import { encryptValue } from '../../src/lightning/storage/encryption';
 import {
 	inside,
@@ -346,6 +350,123 @@ describe('Asset journal reads select only the rows past a held, unchanged prefix
 			'rows 2 and 3 swapped by the other handle: Invalid final journal chain',
 			'swapped back by the other handle: ok 5',
 			'rows 4 and 5 deleted by the other handle: ok 3'
+		]);
+	});
+
+	it("R2, another connection during a handle's first read: a commit while it runs is seen by the next read", () => {
+		const { store, id } = fresh();
+		fill(store, id, 5);
+		const key = inside(store).encryptionKey,
+			identity = inside(store).walletIdentity;
+		const file = path.join(dir, 'wallet.db');
+		store.close();
+		const a = new Database(file, { timeout: 0 }),
+			b = new Database(file, { timeout: 0 });
+		closers.push(
+			(): void => {
+				a.close();
+			},
+			(): void => {
+				b.close();
+			}
+		);
+		const journal = new FinalDeviceJournal(a, key, identity, null);
+		const view = {
+			db: a,
+			encryptionKey: key,
+			walletIdentity: identity,
+			openingAuthority: null
+		} as unknown as SqliteStorage;
+		const rows = b
+			.prepare(
+				"SELECT sequence, record FROM final_lifecycle_log WHERE scope='asset-splice' AND channel_id=? ORDER BY sequence"
+			)
+			.all(id) as { sequence: number; record: string }[];
+		const set = (s: number, record: string): void => {
+			b.prepare(
+				"UPDATE final_lifecycle_log SET record=? WHERE scope='asset-splice' AND channel_id=? AND sequence=?"
+			).run(record, id, s);
+		};
+		// The other handle swaps rows 2 and 3 at the first read's first
+		// decrypt, after that read's snapshot began: the read is of the rows
+		// before the swap, and the next read must not trust them.
+		const decrypt = encryption.decryptValue;
+		let swap = true;
+		sinon
+			.stub(encryption, 'decryptValue')
+			.callsFake((k: Buffer, v: string): string => {
+				if (swap) {
+					swap = false;
+					set(2, rows[2].record);
+					set(3, rows[1].record);
+				}
+				return decrypt(k, v);
+			});
+		const first = outcomeOf(() => journal.read('asset-splice', id));
+		sinon.restore();
+		const second = outcomeOf(() => journal.read('asset-splice', id));
+		expect(second).to.deep.equal(outcomeOf(() => uncachedRead(view, id)));
+		expect([textOf(first), textOf(second)]).to.deep.equal([
+			'ok 5',
+			'Invalid final journal chain'
+		]);
+	});
+
+	it('R6. G2 and a backup: a trusted read does not meet a row edited behind SQLite, and a backup compares every row and refuses it', async () => {
+		const { store, id } = fresh();
+		fill(store, id, 6);
+		const db = inside(store).db;
+		store.readAssetSpliceJournal(id);
+		store.checkpoint();
+		const record = rowsOf(store, id)[1].record;
+		const file = path.join(dir, 'wallet.db');
+		const probe = Buffer.from(record.slice(20, 80));
+		const at = fs.readFileSync(file).indexOf(probe);
+		expect(at, 'row 2 in the file').to.be.greaterThan(0);
+		const fd = fs.openSync(file, 'r+');
+		try {
+			fs.writeSync(fd, Buffer.from(record[20] === 'A' ? 'B' : 'A'), 0, 1, at);
+		} finally {
+			fs.closeSync(fd);
+		}
+		// SQLite's page cache dropped, so the next statement reads the file.
+		db.pragma('shrink_memory');
+		expect(
+			[
+				textOf(outcomeOf(() => store.readAssetSpliceJournal(id))),
+				textOf(outcomeOf(() => uncachedRead(store, id)))
+			],
+			'G2: the trusted read, then the oracle'
+		).to.deep.equal(['ok 6', 'Final journal differs from the original device']);
+		const copy = path.join(dir, 'backup.db');
+		const backup = await store.backup(copy).then(
+			(): string => 'ok',
+			(err: Error): string => err.message
+		);
+		expect(backup).to.equal('Final journal differs from the original device');
+	});
+
+	it('R2 pin: the table renamed away and a copy put in its place, a later UPDATE of the copy reads as the oracle reads it', () => {
+		const { store, id } = fresh();
+		fill(store, id, 6);
+		const db = inside(store).db;
+		store.readAssetSpliceJournal(id);
+		// The rename takes the TEMP triggers with the old table and leaves
+		// the TEMP schema version as it was.
+		db.exec('ALTER TABLE final_lifecycle_log RENAME TO old_log');
+		db.exec(
+			'CREATE TABLE final_lifecycle_log (scope TEXT NOT NULL, channel_id TEXT NOT NULL, sequence INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY(scope,channel_id,sequence))'
+		);
+		db.exec('INSERT INTO final_lifecycle_log SELECT * FROM old_log');
+		const texts = [textOf(same(store, id, 'the copy in place'))];
+		const rows = rowsOf(store, id);
+		db.prepare(
+			"UPDATE final_lifecycle_log SET record=? WHERE scope='asset-splice' AND channel_id=? AND sequence=2"
+		).run(rows[3].record, id);
+		texts.push(textOf(same(store, id, 'row 2 of the copy updated to row 4')));
+		expect(texts).to.deep.equal([
+			'ok 6',
+			'Final journal differs from the original device'
 		]);
 	});
 

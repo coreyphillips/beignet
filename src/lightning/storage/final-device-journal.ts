@@ -128,6 +128,12 @@ function touchPrefix(
 	journals.set(prefix, held);
 }
 
+/** The held prefix's rows are all compared again at its next read (#2338). */
+function distrust(db: Database.Database, prefix: string): void {
+	const held = verifiedPrefixes.get(db)?.get(prefix);
+	if (held) held.trusted = 0;
+}
+
 /**
  * Replace the held prefix with a read's (section 2 step 6), as the most
  * recently used; a ninth journal evicts the least recently used, which then
@@ -190,23 +196,28 @@ const WATCH = `
 const STAMP = `SELECT ifnull((SELECT version FROM temp.${MARKS} WHERE scope=? AND channel_id=?), 0) || '/' || (SELECT data_version FROM pragma_data_version) || '/' || (SELECT schema_version FROM pragma_schema_version)`;
 
 /**
- * Each handle's TEMP schema version when its watch was last found whole, or
- * false when it cannot keep one (its reads then run as before #2338).
+ * Each handle's TEMP and wallet schema versions when its watch was last
+ * found whole, or false when it cannot keep one (its reads then run as
+ * before #2338). Both: an ALTER TABLE RENAME of the journal's table moves
+ * its TEMP triggers to the renamed table and leaves the TEMP schema version
+ * as it was.
  */
-const watched = new WeakMap<Database.Database, number | false>();
+const watched = new WeakMap<Database.Database, string | false>();
 
-const tempVersion = (db: Database.Database): number =>
-	db.pragma('temp.schema_version', { simple: true }) as number;
+const schemaVersions = (db: Database.Database): string =>
+	String(db.pragma('temp.schema_version', { simple: true })) +
+	'/' +
+	String(db.pragma('main.schema_version', { simple: true }));
 
 /**
  * Install or find the watch, outside any transaction, so that no rollback
- * can take it back: its TEMP schema version, or undefined.
+ * can take it back: its schema versions, or undefined.
  */
-function watch(db: Database.Database): number | undefined {
+function watch(db: Database.Database): string | undefined {
 	const known = watched.get(db);
 	if (known === false) return undefined;
 	try {
-		if (known === tempVersion(db)) return known;
+		if (known === schemaVersions(db)) return known;
 		db.transaction((): void => {
 			db.exec(WATCH);
 		})();
@@ -222,7 +233,7 @@ function watch(db: Database.Database): number | undefined {
 			)
 		)
 			throw new Error('Final journal watch is incomplete');
-		const version = tempVersion(db);
+		const version = schemaVersions(db);
 		watched.set(db, version);
 		return version;
 	} catch {
@@ -244,7 +255,7 @@ function stampOf(
 	const version = watched.get(db);
 	if (version === undefined || version === false) return undefined;
 	try {
-		if (tempVersion(db) !== version) return undefined;
+		if (schemaVersions(db) !== version) return undefined;
 		return (
 			String(db.prepare(STAMP).pluck().get(scope, id)) + '/' + String(version)
 		);
@@ -254,18 +265,16 @@ function stampOf(
 }
 
 /**
- * A prefix a transaction kept, with the journal's stamp when it was kept: ''
- * when the handle had a watch then but no stamp could be taken, and
- * undefined when the handle had no watch yet.
+ * A prefix a transaction kept, with the journal's stamp when it was kept, or
+ * '' when no stamp could be taken then. The transaction found or installed
+ * the watch before it began, so the stamp is taken on the transaction's own
+ * snapshot, before any commit of another connection that the snapshot
+ * missed.
  */
-type Kept = [scope: Scope, id: string, verified: IVerifiedPrefix, at?: string];
+type Kept = [scope: Scope, id: string, verified: IVerifiedPrefix, at: string];
 
-function keptStamp(
-	db: Database.Database,
-	scope: Scope,
-	id: string
-): string | undefined {
-	return watched.has(db) ? stampOf(db, scope, id) ?? '' : undefined;
+function keptStamp(db: Database.Database, scope: Scope, id: string): string {
+	return stampOf(db, scope, id) ?? '';
 }
 
 /**
@@ -278,7 +287,7 @@ function trust(db: Database.Database, [scope, id, verified, at]: Kept): void {
 	if (verifiedPrefixes.get(db)?.get(scope + '/' + id) !== verified) return;
 	if (watch(db) === undefined) return;
 	const stamp = stampOf(db, scope, id);
-	if (stamp === undefined || (at !== undefined && at !== stamp)) return;
+	if (stamp === undefined || at !== stamp) return;
 	verified.trusted = verified.encoded.length;
 	verified.stamp = stamp;
 }
@@ -289,7 +298,11 @@ function trust(db: Database.Database, [scope, id, verified, at]: Kept): void {
  * read compares its rows with it byte for byte and asks the device only past its end, since a lifecycle
  * slot is written once and a prefix is used only under the authority that verified it, which holds the
  * signer's exclusive lock (G1). While the handle's change watch shows none of a prefix's rows changed
- * since a top-level transaction committed it, a read selects only the rows past it (#2338, G2).
+ * since a top-level transaction committed it, a read selects only the rows past it (#2338, G2). The
+ * watch sees every SQL change through the handle and, by `data_version`, every other connection's
+ * commit. It does not see a raw edit of the wallet file behind SQLite: a read of trusted rows does not
+ * meet one (it returns the device-verified events) until the store is reopened, and a reconcile, which
+ * comes before every backup, compares every held row with the file again.
  */
 export class FinalDeviceJournal {
 	/** The prefixes the open top-level transaction kept, trusted once it commits (#2338). */
@@ -318,6 +331,10 @@ export class FinalDeviceJournal {
 	 */
 	private transaction<R>(run: () => R, begin: 'deferred' | 'immediate'): R {
 		if (this.db.inTransaction) return this.db.transaction(run)[begin]();
+		// The watch first, outside the transaction, so that every prefix the
+		// transaction keeps has a stamp from its snapshot to compare at the
+		// commit (`trust`).
+		watch(this.db);
 		const kept: Kept[] = [];
 		this.kept = kept;
 		let result: R;
@@ -475,7 +492,13 @@ export class FinalDeviceJournal {
 		reconciled: readonly Scope[] = scopes
 	): void {
 		this.transaction((): void => {
-			for (const scope of reconciled) this.readPrefix(scope, channelId);
+			for (const scope of reconciled) {
+				// A snapshot may follow (a backup): every held row is compared
+				// with the file again, as before #2338, and trusted again at the
+				// commit.
+				distrust(this.db, this.prefix(scope, channelId));
+				this.readPrefix(scope, channelId);
+			}
 			if (includeAssetFrames)
 				this.readPrefix('asset-recovery-frame', channelId);
 		}, 'deferred');
