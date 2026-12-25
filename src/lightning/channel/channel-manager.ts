@@ -1602,8 +1602,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// #2187 Step 1, section 1: the node enters the alias and sends its policy.
 				(_peer, id): void =>
 					this.emitContained('channel:final-usable', Buffer.from(id, 'hex')),
-				// #2187 Step 7, 7c (1.4 (a)): the opening's depth.
-				(id): void => this.assetPaymentsFundingVerified(id, true),
+				// #2187 Step 7, 7c (1.4 (a)) and #2310: the opening's depth.
+				(id): void => this.assetFundingVerified(id),
 				(id): void => this.assetPaymentsUsable(id),
 				(id): boolean => {
 					try {
@@ -13290,6 +13290,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.emitContained('channel:restore-ready', Buffer.from(id, 'hex'));
 	}
 	/**
+	 * An event that can verify a channel's live funding (#2310): a stored
+	 * close takes the step it waited for, whether or not the channel was
+	 * restored at this start, then a restored channel's payments go, as at
+	 * a block. Never throws.
+	 */
+	private assetFundingVerified(id: string): void {
+		this.assetClose?.wake(id);
+		this.assetPaymentsFundingVerified(id, true);
+	}
+	/**
 	 * An asset channel of the private splice profile is ready on this
 	 * connection (#2238). Never throws: it runs inside the transport's queue,
 	 * where a throw would read as the peer's fault.
@@ -13412,8 +13422,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	async retryAssetSpliceLocks(channelId: string): Promise<void> {
 		await this.assetSpliceConfirmation?.retry(channelId);
 		this.settleAssetSpliceDepth(channelId);
-		// An adopted splice's availability (#2187 Step 7, 7c, 1.4 (d)).
-		this.assetPaymentsFundingVerified(channelId, true);
+		// An adopted splice's availability (#2187 Step 7, 7c, 1.4 (d); #2310).
+		this.assetFundingVerified(channelId);
 	}
 	/**
 	 * A lock that completes off the chain scan, on the peer's splice_locked
@@ -13615,10 +13625,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): Promise<boolean> {
 		const received =
 			(await this.assetSpliceConfirmation?.receive(peer, payload)) ?? false;
-		if (received)
-			this.settleAssetSpliceDepth(
-				decodeSpliceLockedMessage(payload).channelId.toString('hex')
-			);
+		if (received) {
+			const channel =
+				decodeSpliceLockedMessage(payload).channelId.toString('hex');
+			this.settleAssetSpliceDepth(channel);
+			// The lock can make the funding live: a stored close goes (#2310).
+			this.assetClose?.wake(channel);
+		}
 		// An adopted splice's availability (#2187 Step 7, 7c, 1.4 (d)).
 		for (const id of [...this.assetPaymentsAwaitingFunding])
 			this.assetPaymentsFundingVerified(id, true);
@@ -14223,8 +14236,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					: this.finalTransport?.hasDepth(id) === true;
 			this.assetUpdates?.fundingObserved(id, current);
 			this.assetSplice?.fundingObserved(id, txid, current);
-			// The chain's report (#2187 Step 7, 7c, 1.4 (b)).
-			this.assetPaymentsFundingVerified(id, true);
+			// The chain's report (#2187 Step 7, 7c, 1.4 (b); #2310).
+			this.assetFundingVerified(id);
 			// A replacement mined after the reconnect sets no depth yet (#2238).
 			this.finalTransport?.tellAssetUsable(id);
 		}
