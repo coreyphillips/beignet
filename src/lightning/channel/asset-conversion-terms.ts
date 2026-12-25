@@ -54,6 +54,12 @@ export interface IAssetConversionTerms {
 	/** The host's agreement: 1 to 64 bytes in lowercase hex, and an expiry in unix seconds. */
 	agreement: { reference: string; expiresAt: number };
 	lockDepth: number;
+	/**
+	 * A fee-only replacement (#2241) names the released candidate it
+	 * replaces, by its display-order txid. An older peer has no such key and
+	 * declines the terms.
+	 */
+	replaces?: string;
 }
 
 const DOMAIN = Buffer.from('beignet/asset-conversion/terms/v1\0', 'ascii');
@@ -71,7 +77,11 @@ export const ASSET_CONVERSION_TEXTS = {
 	agreement: 'Asset conversion terms name a different agreement',
 	expired: 'Asset conversion agreement has expired',
 	lockDepth: 'Asset conversion lock depth must be 3 to 6',
-	held: 'A conversion of this channel is in progress'
+	held: 'A conversion of this channel is in progress',
+	replaces: 'Asset conversion replacement names a different candidate',
+	replacement: "Asset conversion replacement changes more than the payer's fee",
+	replacementFeerate:
+		"Asset conversion replacement feerate is not above the candidate's by 1/24"
 } as const;
 
 type Shape =
@@ -110,10 +120,15 @@ const SHAPE: { [key: string]: Shape } = {
 		withdrawalPayer: 'role'
 	},
 	agreement: { reference: 'string', expiresAt: 'number' },
-	lockDepth: 'number'
+	lockDepth: 'number',
+	replaces: 'string'
 };
 /** The keys a canonical form may leave out. */
-const OPTIONAL = new Set(['firstCommitment.units', 'fees.withdrawalPayer']);
+const OPTIONAL = new Set([
+	'firstCommitment.units',
+	'fees.withdrawalPayer',
+	'replaces'
+]);
 
 function invalid(): never {
 	throw new Error(ASSET_CONVERSION_TEXTS.invalid);
@@ -313,9 +328,68 @@ export function assetConversionTermsFailure(
 	)
 		return x.agreement;
 	const { expiresAt } = t.agreement;
-	if (!Number.isSafeInteger(expiresAt) || expiresAt * 1000 <= nowMs)
+	// A replacement keeps the agreement both sides already signed for, so its
+	// expiry no longer decides anything (#2241).
+	if (
+		!Number.isSafeInteger(expiresAt) ||
+		(t.replaces === undefined && expiresAt * 1000 <= nowMs)
+	)
 		return x.expired;
 	if (!Number.isSafeInteger(t.lockDepth) || t.lockDepth < 3 || t.lockDepth > 6)
 		return x.lockDepth;
+	return undefined;
+}
+
+/** The least feerate a replacement of a candidate at `feeratePerKw` may name: BOLT 2's 25/24. */
+export const replacementFeerateFloor = (feeratePerKw: number): number =>
+	Math.max(Math.ceil((feeratePerKw * 25) / 24), feeratePerKw + 1);
+
+/**
+ * The terms of a fee-only replacement (#2241): `base` with a higher feerate,
+ * its payer's budget raised to `budgetSats`, and the replaced txid.
+ */
+export function replacementConversionTerms(
+	base: IAssetConversionTerms,
+	replaces: string,
+	feeratePerKw: number,
+	budgetSats: bigint
+): IAssetConversionTerms {
+	const { fees } = base;
+	return canonicalAssetConversionTerms({
+		...base,
+		fees: {
+			...fees,
+			feeratePerKw,
+			budgets: { ...fees.budgets, [fees.fundingPayer]: String(budgetSats) }
+		},
+		replaces
+	});
+}
+
+/**
+ * Why `t` is not a fee-only replacement of the candidate `replaced`, whose
+ * terms are `base`, or undefined when it is one.
+ */
+export function replacementTermsFailure(
+	t: IAssetConversionTerms,
+	base: IAssetConversionTerms,
+	replaced: string
+): string | undefined {
+	const x = ASSET_CONVERSION_TEXTS;
+	if (t.replaces !== replaced) return x.replaces;
+	const { feeratePerKw, budgets } = t.fees;
+	const budget = budgets[base.fees.fundingPayer];
+	if (
+		!UNSIGNED.test(budget) ||
+		BigInt(budget) < BigInt(base.fees.budgets[base.fees.fundingPayer]) ||
+		!assetConversionTermsBytes(t).equals(
+			assetConversionTermsBytes(
+				replacementConversionTerms(base, replaced, feeratePerKw, BigInt(budget))
+			)
+		)
+	)
+		return x.replacement;
+	if (feeratePerKw < replacementFeerateFloor(base.fees.feeratePerKw))
+		return x.replacementFeerate;
 	return undefined;
 }

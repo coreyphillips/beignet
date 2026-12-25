@@ -139,6 +139,26 @@ export interface IFinalConversionFunding {
 	 * spend. A release written before Step 6d has none and is never bumped.
 	 */
 	localOutputs?: number[];
+	/**
+	 * The canonical terms bytes, UTF-8 JSON in hex (#2241): what a fee-only
+	 * replacement must repeat. A release without them is never replaced.
+	 */
+	conversionTerms?: string;
+	/** The layout's outputs, in the candidate's order (#2241). */
+	layoutOutputs?: IFinalConversionLayoutOutput[];
+	/** The digest of the released candidate this one replaces (#2241). */
+	replaces?: string;
+}
+
+/** One output of a released layout, as a replacement must keep it (#2241). */
+export interface IFinalConversionLayoutOutput {
+	/** Whose output it is; absent for the shared funding output. */
+	owner?: 'local' | 'peer';
+	role: 'funding' | 'change' | 'withdrawal';
+	/** Decimal sats. */
+	sats: string;
+	/** Asset units it carries, `<asset id>:<units>`, ascending. */
+	units: string[];
 }
 
 export type FinalConversionEvent =
@@ -528,6 +548,34 @@ export function checkedConversionFunding(
 		for (const n of own)
 			if (index(n, tx.outs.length) === f.fundingIndex) invalid();
 	}
+	// #2241: a replaceable release has both its terms and its outputs.
+	if ((f.conversionTerms === undefined) !== (f.layoutOutputs === undefined))
+		invalid();
+	if (f.conversionTerms !== undefined) hex(f.conversionTerms);
+	if (f.layoutOutputs !== undefined) {
+		if (
+			!Array.isArray(f.layoutOutputs) ||
+			f.layoutOutputs.length !== tx.outs.length
+		)
+			invalid();
+		for (const o of f.layoutOutputs) {
+			if (
+				!o ||
+				!['funding', 'change', 'withdrawal'].includes(o.role) ||
+				(o.role === 'funding'
+					? o.owner !== undefined
+					: o.owner !== 'local' && o.owner !== 'peer') ||
+				!Array.isArray(o.units) ||
+				!o.units.every(
+					(u): boolean =>
+						typeof u === 'string' && /^[0-9a-f]{64}:[0-9]+$/.test(u)
+				)
+			)
+				invalid();
+			decimal(o.sats);
+		}
+	}
+	if (f.replaces !== undefined) hex(f.replaces, 32);
 	return { ...f, tx };
 }
 

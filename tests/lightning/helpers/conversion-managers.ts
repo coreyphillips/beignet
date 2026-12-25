@@ -1003,6 +1003,8 @@ function pairHost(
 		...assetUpdateTestHost(i, [], 1),
 		retainAssetUpdatePeerViews: async () => undefined,
 		...(conversion && stub.members()),
+		// #2241: the stub signs a replacement's funding as it signs any.
+		...(conversion && { assetConversionReplacementVersion: 1 as const }),
 		...(conversion &&
 			margin !== undefined && { conversionFeerateMarginPerKw: margin })
 	};

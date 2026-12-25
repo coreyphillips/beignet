@@ -357,6 +357,10 @@ const ROUTE_TABLE = [
 	// only, as the cancel. A repeat answers the recorded child, so it needs
 	// no idempotency key.
 	{ method: 'POST', path: '/channel/conversion-bump', scopes: [] },
+	// #2241: it signs this side's own coins again at a higher fee, so admin
+	// only. A retry while one runs is refused as in progress, so it needs no
+	// idempotency key.
+	{ method: 'POST', path: '/channel/conversion-replace', scopes: [] },
 	{ method: 'POST', path: '/channel/funding-quote', scopes: ['readonly'] },
 	{ method: 'POST', path: '/channel/splice-quote', scopes: ['readonly'] },
 	{

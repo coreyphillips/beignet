@@ -69,6 +69,7 @@ import {
 	CONVERSION_ADOPTED_REASON,
 	CONVERSION_ATTEMPT_TEXTS,
 	CONVERSION_PARENT_CLOSED_REASON,
+	CONVERSION_REPLACED_REASON,
 	CONVERSION_REVERTED_REASON,
 	canonicalConversionAttempt,
 	checkedConversionAttempts,
@@ -454,11 +455,33 @@ const copyJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
  * disk before any witness of this side leaves, so a dropped candidate can
  * never be completed.
  */
-function conversionInputsEnded(c: IFinalConversionState): boolean {
+function conversionInputsEnded(
+	c: IFinalConversionState,
+	all: readonly IFinalConversionState[]
+): boolean {
 	return (
-		!!c.reverted || !!c.parentClosed || !!c.stuck || (c.dropped && !c.released)
+		!!c.reverted ||
+		!!c.parentClosed ||
+		!!c.stuck ||
+		(c.dropped && !c.released) ||
+		conversionOutrun(c, all)
 	);
 }
+
+/** Whether two candidates spend the same parent output, so at most one of them can confirm (#2241). */
+const sameConversionParent = (
+	a: IFinalConversionState,
+	b: IFinalConversionState
+): boolean =>
+	a.parent.fundingTxid === b.parent.fundingTxid &&
+	a.parent.outputIndex === b.parent.outputIndex;
+
+/** Whether another candidate of the same parent is confirmed, so this one's own inputs are free (#2241). */
+const conversionOutrun = (
+	c: IFinalConversionState,
+	all: readonly IFinalConversionState[]
+): boolean =>
+	!c.confirmed && all.some((x) => !!x.confirmed && sameConversionParent(x, c));
 
 /**
  * A released conversion's end as the host hears it (#2151 Step 6c2,
@@ -1391,6 +1414,8 @@ export class SqliteStorage implements IStorageBackend {
 				// revert's does, and a confirmation releases only a cancel's
 				// added inputs, so nothing else would free the others.
 				if (c.parentClosed || c.stuck) continue;
+				// A replacement group's losers hold nothing once one confirmed.
+				if (conversionOutrun(c, conversions)) continue;
 				if (!c.dropped && !c.reverted)
 					for (const o of c.reserved ?? []) reserved.add(o);
 				// A recorded cancel may be broadcast at any block while its
@@ -1598,6 +1623,8 @@ export class SqliteStorage implements IStorageBackend {
 			// #2151 Step 6a (v1.1 items 3 and 6): the revert's writers and reader.
 			revertFinalConversion: (id, digest, conflict): void =>
 				this.revertFinalConversion(id, digest, conflict),
+			closeReplacedConversionAttempt: (id, sequence): void =>
+				this.closeReplacedConversionAttempt(id, sequence),
 			closeRevertedConversionAttempt: (id, sequence): void =>
 				this.closeRevertedConversionAttempt(id, sequence),
 			revertedConversions: (id): IRevertedConversion[] =>
@@ -1654,8 +1681,8 @@ export class SqliteStorage implements IStorageBackend {
 				this.conversionStatusRecords(id),
 			finalFundingReferences: (id): IFinalFundingSource[] =>
 				this.finalFundingReferences(id),
-			assetConversionParent: (id, digest) =>
-				this.assetConversionParent(id, digest),
+			assetConversionParent: (id, digest, replacing) =>
+				this.assetConversionParent(id, digest, replacing),
 			recordConversionAttempt: (id, fields) =>
 				this.recordConversionAttempt(id, fields),
 			withdrawConversionAttempt: (id, sequence, attempt, reason) =>
@@ -3477,7 +3504,8 @@ export class SqliteStorage implements IStorageBackend {
 	 */
 	private assetConversionParent(
 		channelId: string,
-		digest?: string
+		digest?: string,
+		replacing = false
 	): IAssetConversionParent {
 		if (!this.canConvertAssetChannels)
 			throw new Error(
@@ -3571,7 +3599,10 @@ export class SqliteStorage implements IStorageBackend {
 		// release's strict write and read, not here (section 8.1).
 		if (
 			this.pendingFinalConversions(channelId, digest !== undefined).some(
-				(c) => digest === undefined || c.digest !== digest || c.released
+				(c) =>
+					// A replacement's group stays released while it is negotiated.
+					!(replacing && c.released && c.digest !== digest) &&
+					(digest === undefined || c.digest !== digest || c.released)
 			)
 		)
 			throw new Error('Another conversion of this channel is pending');
@@ -4384,7 +4415,8 @@ export class SqliteStorage implements IStorageBackend {
 	retainFinalConversionExits(
 		channelId: string,
 		exits: IFinalConversionExits,
-		root: BIP32Interface
+		root: BIP32Interface,
+		replaces?: string
 	): IFinalConversionExits {
 		if (!this.canConvertAssetChannels)
 			throw new Error('Conversion exits require an original conversion wallet');
@@ -4429,7 +4461,13 @@ export class SqliteStorage implements IStorageBackend {
 				return copyJson(canonical);
 			throw new Error('Conversion exits differ from the retained ones');
 		}
-		if (this.pendingFinalConversions(channelId).length)
+		const pending = this.pendingFinalConversions(channelId);
+		if (
+			replaces === undefined
+				? pending.length
+				: !this.conversionReplaceable(channelId, replaces) ||
+				  pending.some((c): boolean => !c.released)
+		)
 			throw new Error('Another conversion of this channel is pending');
 		const current = state.current;
 		const { parent, candidate } = canonical;
@@ -4572,7 +4610,19 @@ export class SqliteStorage implements IStorageBackend {
 		}
 		if (found.released) throw new Error('Invalid conversion exits');
 		const held = this.loadFinalSpliceWalletOutpoints();
-		if (localOutpoints.some((o) => held.has(o)))
+		// A replacement spends the inputs of the candidates it replaces (#2241).
+		const shared = new Set(
+			this.finalConversions(channelId)
+				.filter(
+					(c): boolean =>
+						c.released &&
+						c.digest !== digest &&
+						sameConversionParent(c, found) &&
+						!this.conversionSettled(channelId, c)
+				)
+				.flatMap((c): string[] => c.reserved ?? [])
+		);
+		if (localOutpoints.some((o) => held.has(o) && !shared.has(o)))
 			throw new Error(FINAL_CONVERSION_TEXTS.reserved);
 		this.appendFinalConversionEvent(channelId, {
 			kind: 'funding-reserved',
@@ -4611,6 +4661,11 @@ export class SqliteStorage implements IStorageBackend {
 		// The released attempt's id is the open record's (#2151 Step 5a,
 		// section 1), so it stays readable once that record is closed.
 		if (funding.attempt !== this.openConversionAttempt(channelId)?.attempt)
+			throw new Error('Invalid conversion exits');
+		if (
+			funding.replaces !== undefined &&
+			!this.conversionReplaceable(channelId, funding.replaces)
+		)
 			throw new Error('Invalid conversion exits');
 		this.appendFinalConversionEvent(channelId, {
 			kind: 'conversion-released',
@@ -4697,9 +4752,47 @@ export class SqliteStorage implements IStorageBackend {
 					!!c.funding &&
 					!c.confirmed &&
 					!c.reverted &&
-					!c.parentClosed
+					!c.parentClosed &&
+					!this.conversionSuperseded(channelId, c)
 			)
 			.map(releasedFinalConversion);
+	}
+
+	/**
+	 * Whether a fee-only replacement may still take the released candidate
+	 * `digest` (#2241): it is live, and no lock of ours names any candidate
+	 * of its parent, since the peer adopts on our lock.
+	 */
+	private conversionReplaceable(channelId: string, digest: string): boolean {
+		const live = this.pendingFinalConversions(channelId).filter(
+			(c): boolean => c.released
+		);
+		return (
+			live.some((c): boolean => c.digest === digest) &&
+			!live.some((c): boolean => c.locks.some((l) => l.kind === 'local'))
+		);
+	}
+
+	/**
+	 * Whether a record adopts another candidate of the same parent (#2241),
+	 * so this released one can no longer confirm.
+	 */
+	private conversionSuperseded(
+		channelId: string,
+		c: IFinalConversionState
+	): boolean {
+		if (!c.released || !c.funding) return false;
+		return (this.channelTypeState(channelId)?.records ?? []).some(
+			(r): boolean => {
+				const o = outpointOf(r.funding);
+				return (
+					r.parent.txid === c.parent.fundingTxid &&
+					r.parent.outputIndex === c.parent.outputIndex &&
+					(o.txid !== c.candidate.fundingTxid ||
+						o.outputIndex !== c.candidate.outputIndex)
+				);
+			}
+		);
 	}
 
 	// ---- The lock and the adoption (#2151 Step 5a) ----
@@ -4770,7 +4863,10 @@ export class SqliteStorage implements IStorageBackend {
 		return (
 			c.released &&
 			!c.dropped &&
-			(!!c.reverted || !!c.parentClosed || this.conversionAdopted(channelId, c))
+			(!!c.reverted ||
+				!!c.parentClosed ||
+				this.conversionAdopted(channelId, c) ||
+				this.conversionSuperseded(channelId, c))
 		);
 	}
 
@@ -4857,6 +4953,14 @@ export class SqliteStorage implements IStorageBackend {
 			txid,
 			blockHash
 		});
+		// The group's losers give their added inputs back (#2241).
+		const all = this.finalConversions(channelId);
+		this.releaseAfterConversionEnd(
+			channelId,
+			all
+				.filter((c): boolean => c.released && conversionOutrun(c, all))
+				.map((c): string => c.digest)
+		);
 		return true;
 	}
 
@@ -4888,7 +4992,10 @@ export class SqliteStorage implements IStorageBackend {
 				c.released &&
 				!c.dropped &&
 				c.funding?.attempt === open.attempt &&
-				this.conversionAdopted(channelId, c)
+				// The open record is the newest replacement's, whichever
+				// candidate of its parent the record adopts (#2241).
+				(this.conversionAdopted(channelId, c) ||
+					this.conversionSuperseded(channelId, c))
 		);
 		if (!adopted) throw new Error(refused);
 		this.appendConversionAttemptEvent(journal, channelId, head, {
@@ -4896,6 +5003,28 @@ export class SqliteStorage implements IStorageBackend {
 			attempt: open.attempt,
 			reason: CONVERSION_ADOPTED_REASON
 		});
+	}
+
+	/**
+	 * Close the open record of a released, live candidate before its fee-only
+	 * replacement's own record opens (#2241), since the scope holds one open
+	 * record. Nothing is dropped: the replaced candidate stays released.
+	 */
+	private closeReplacedConversionAttempt(
+		channelId: string,
+		sequence: number
+	): void {
+		this.closeEndedConversionAttempt(
+			channelId,
+			sequence,
+			'Asset conversion attempt record is not a released one',
+			(c): boolean =>
+				c.released &&
+				!c.dropped &&
+				!this.conversionSettled(channelId, c) &&
+				this.conversionReplaceable(channelId, c.digest),
+			CONVERSION_REPLACED_REASON
+		);
 	}
 
 	// ---- The revert (#2151 Step 6a) ----
@@ -5455,8 +5584,12 @@ export class SqliteStorage implements IStorageBackend {
 			),
 			...(c.confirmed && { confirmed: { ...c.confirmed } }),
 			// A parent-closed one reads as dropped too (#2151 Step 6c2,
-			// section 2.2).
-			dropped: c.dropped || !!c.reverted || !!c.parentClosed,
+			// section 2.2), and so does one another candidate superseded.
+			dropped:
+				c.dropped ||
+				!!c.reverted ||
+				!!c.parentClosed ||
+				this.conversionSuperseded(channelId, c),
 			minimumDepth: c.candidate.minimumDepth,
 			adopted: this.conversionAdopted(channelId, c)
 		};
@@ -5497,7 +5630,8 @@ export class SqliteStorage implements IStorageBackend {
 					!c.dropped &&
 					!!c.funding &&
 					!c.reverted &&
-					!c.parentClosed
+					!c.parentClosed &&
+					!this.conversionSuperseded(channelId, c)
 			)
 			.map((c): { attempt: string; adopted: boolean } => ({
 				attempt: c.funding!.attempt,
@@ -5639,9 +5773,18 @@ export class SqliteStorage implements IStorageBackend {
 		// The scope alternates a record and its withdrawal.
 		const last = events.at(-1);
 		const end = last?.kind === 'conversion-withdrawn' ? last : undefined;
-		const r = end ? events.at(-2) : last;
-		if (r?.kind !== 'conversion-attempt')
+		const newest = end ? events.at(-2) : last;
+		if (newest?.kind !== 'conversion-attempt')
 			throw new Error(CONVERSION_ATTEMPT_TEXTS.invalid);
+		const conversions = this.finalConversions(channelId);
+		const c = this.statusConversion(channelId, newest, events, conversions);
+		// A replacement's record can be newer than the candidate the status
+		// names, whose own record then gives the attempt's facts (#2241).
+		const r =
+			events.find(
+				(e): e is typeof newest =>
+					e.kind === 'conversion-attempt' && e.attempt === c?.funding?.attempt
+			) ?? newest;
 		const base = {
 			attempt: r.attempt,
 			direction: r.direction,
@@ -5653,12 +5796,9 @@ export class SqliteStorage implements IStorageBackend {
 			// or a reverted candidate's residual, an earlier conversion's too.
 			...(this.conversionHeld(channelId) && { held: true as const })
 		};
-		const c = this.finalConversions(channelId)
-			.filter(
-				(x): boolean =>
-					x.released && !x.dropped && x.funding?.attempt === r.attempt
-			)
-			.at(-1);
+		const replaced = conversions.find(
+			(x): boolean => x.digest === c?.funding?.replaces
+		)?.candidate.fundingTxid;
 		if (c?.funding) {
 			const state: IConversionStatus['state'] = c.stuck
 				? 'stuck'
@@ -5680,6 +5820,7 @@ export class SqliteStorage implements IStorageBackend {
 				state,
 				...base,
 				candidateTxid: c.candidate.fundingTxid,
+				...(replaced && { replacesTxid: replaced }),
 				...(state === 'released' && c.unanswered && { unanswered: true }),
 				// R2: a verdict shows only where a cancel or a revert is ahead.
 				...(c.conflict &&
@@ -5694,6 +5835,54 @@ export class SqliteStorage implements IStorageBackend {
 		}
 		if (!end) return { state: 'pending', ...base, orphan: true };
 		return { state: 'withdrawn', ...base, reason: end.reason };
+	}
+
+	/**
+	 * The conversion a channel's status names. Usually the released one of the
+	 * newest attempt; in a replacement group (#2241) the adopted candidate,
+	 * else the newest live one, passing over a replacement that went
+	 * unanswered before this side held it signed. A replacement that ended
+	 * before its release leaves the group's newest candidate named, live or
+	 * ended.
+	 */
+	private statusConversion(
+		channelId: string,
+		newest: IConversionAttemptFields,
+		events: readonly FinalConversionAttemptEvent[],
+		conversions: readonly IFinalConversionState[]
+	): IFinalConversionState | undefined {
+		const released = conversions.filter(
+			(x): boolean => x.released && !x.dropped && !!x.funding
+		);
+		const own = released
+			.filter((x): boolean => x.funding!.attempt === newest.attempt)
+			.at(-1);
+		const group = released.filter(
+			(x): boolean =>
+				x === own ||
+				(x.parent.fundingTxid === newest.parent.txid &&
+					x.parent.outputIndex === newest.parent.outputIndex &&
+					(x.funding!.replaces !== undefined ||
+						events.some(
+							(e): boolean =>
+								e.kind === 'conversion-withdrawn' &&
+								e.attempt === x.funding!.attempt &&
+								e.reason === CONVERSION_REPLACED_REASON
+						)))
+		);
+		if (group.length < 2 && own) return own;
+		const signed = (x: IFinalConversionState): boolean =>
+			x.funding!.role === 'taker' || x.funded !== undefined;
+		const live = group.filter(
+			(x): boolean => !this.conversionSettled(channelId, x)
+		);
+		return (
+			group.find((x): boolean => this.conversionAdopted(channelId, x)) ??
+			live.filter((x) => signed(x) || !x.unanswered).at(-1) ??
+			live.at(-1) ??
+			own ??
+			group.at(-1)
+		);
 	}
 
 	private readConversionHeld(channelId: string): boolean {
@@ -6103,9 +6292,22 @@ export class SqliteStorage implements IStorageBackend {
 		).filter(
 			(c): boolean => !c.dropped && !this.conversionSettled(channelId, c)
 		);
-		if (conversions.some((c) => c.released))
+		// A replacement that ends drops its own candidate only: the released
+		// ones it would have replaced carry other attempts (#2241).
+		const attempts = this.readConversionAttempts(
+			this.finalJournal(),
+			channelId
+		).events;
+		const replaced = (c: IFinalConversionState): boolean =>
+			c.funding?.attempt !== attempt &&
+			attempts.some(
+				(e): boolean =>
+					e.kind === 'conversion-withdrawn' && e.attempt === c.funding?.attempt
+			);
+		if (conversions.some((c) => c.released && !replaced(c)))
 			throw new Error('Released conversion exits cannot be dropped');
-		for (const c of conversions)
+		const unreleased = conversions.filter((c): boolean => !c.released);
+		for (const c of unreleased)
 			this.appendFinalConversionEvent(channelId, {
 				kind: 'conversion-dropped',
 				digest: c.digest,
@@ -6113,7 +6315,7 @@ export class SqliteStorage implements IStorageBackend {
 			});
 		this.releaseAfterConversionEnd(
 			channelId,
-			conversions.map((c): string => c.digest)
+			unreleased.map((c): string => c.digest)
 		);
 	}
 
@@ -6133,9 +6335,10 @@ export class SqliteStorage implements IStorageBackend {
 	private releaseConversionInputs(
 		channelId: string,
 		c: IFinalConversionState,
-		held: ReadonlySet<string>
+		held: ReadonlySet<string>,
+		all: readonly IFinalConversionState[]
 	): void {
-		if (!conversionInputsEnded(c) || !c.reserved?.length) return;
+		if (!conversionInputsEnded(c, all) || !c.reserved?.length) return;
 		const parent = Buffer.from(c.parent.fundingTxid, 'hex').reverse();
 		this.requireOpeningAuthority().releaseFundingInputs(
 			'conversion/' + channelId + '/' + c.digest,
@@ -6160,9 +6363,10 @@ export class SqliteStorage implements IStorageBackend {
 		if (!digests.length) return;
 		try {
 			const held = this.loadFinalSpliceWalletOutpoints();
-			for (const c of this.finalConversions(channelId))
+			const all = this.finalConversions(channelId);
+			for (const c of all)
 				if (digests.includes(c.digest))
-					this.releaseConversionInputs(channelId, c, held);
+					this.releaseConversionInputs(channelId, c, held, all);
 		} catch {
 			// The end is on disk; the start pass releases the inputs.
 		}
@@ -6186,8 +6390,8 @@ export class SqliteStorage implements IStorageBackend {
 		}
 		for (const id of ids)
 			try {
-				for (const c of this.finalConversions(id))
-					this.releaseConversionInputs(id, c, held);
+				const all = this.finalConversions(id);
+				for (const c of all) this.releaseConversionInputs(id, c, held, all);
 			} catch {
 				// This channel's inputs stay bound until a later start.
 			}
@@ -7343,6 +7547,16 @@ export class SqliteStorage implements IStorageBackend {
 				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber), true)
 			)
 				exits.push(c.parent.localCommitment);
+			// A replacement group's other candidate can be what confirmed after
+			// the adopted one left the chain (#2241).
+			if (
+				this.conversionSuperseded(channelId, c) &&
+				this.finalConversions(channelId, true).some(
+					(x): boolean => !!x.stuck && sameConversionParent(x, c)
+				) &&
+				!this.candidateOwnRevoked(channelId, BigInt(c.stateNumber), true)
+			)
+				exits.push(c.candidate.localCommitment);
 		}
 		return exits;
 	}

@@ -103,6 +103,7 @@ import {
 	type IConversionBumped,
 	type IConversionCancelled,
 	type IFinalConversionFunding,
+	type IFinalConversionLayoutOutput,
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
 import {
@@ -111,6 +112,9 @@ import {
 	assetConversionTermsFailure,
 	canonicalAssetConversionTerms,
 	REFERENCE,
+	replacementConversionTerms,
+	replacementFeerateFloor,
+	replacementTermsFailure,
 	type IAssetConversionExpectation,
 	type IAssetConversionTerms
 } from './asset-conversion-terms';
@@ -361,6 +365,62 @@ export const ASSET_CONVERSION_BUMP_TEXTS = {
 	invalid: 'Asset conversion host returned an invalid bump: '
 } as const;
 const B = ASSET_CONVERSION_BUMP_TEXTS;
+/** The fee-only replacement's refusals (#2241); those the bump already words alike are its strings. */
+export const ASSET_CONVERSION_REPLACE_TEXTS = {
+	notOffered: C.notOffered,
+	noMember: 'Asset conversion host cannot replace a conversion',
+	noReleased: 'This channel has no released asset conversion to replace',
+	reverted: C.reverted,
+	unreadable: C.unreadable,
+	notPayer:
+		"This side does not pay the conversion's funding fee, so only the peer can replace it",
+	peerNotPayer:
+		"Asset conversion can be replaced only by the payer of the candidate's funding fee",
+	noTerms:
+		'Asset conversion was released without its terms on record, so it cannot be replaced',
+	notSigned: B.notSigned,
+	different: T.replaces,
+	locked: 'Asset conversion cannot be replaced once its lock is on disk',
+	exitRequested:
+		'Asset conversion cannot be replaced once an exit is requested',
+	closeStarted: 'Asset conversion cannot be replaced once a close started',
+	inBlock: 'Asset conversion cannot be replaced: its candidate is in a block',
+	closedChannel: 'Asset conversion cannot be replaced on a closed channel',
+	cancelled: B.cancelled,
+	conflicted: C.conflicted,
+	noFeerate: C.noFeerate,
+	tooHigh:
+		'Asset conversion replacement feerate is above the limit of ' +
+		MAX_SPLICE_FEERATE_PERKW +
+		' sat/kw',
+	below: (floor: number): string =>
+		'Asset conversion replacement feerate is below ' + floor + ' sat/kw',
+	layout:
+		'Asset conversion replacement layout differs from the candidate it replaces',
+	fee: (floor: bigint): string =>
+		'Asset conversion replacement fee is below ' + floor + ' sats'
+} as const;
+const X = ASSET_CONVERSION_REPLACE_TEXTS;
+/** A revert refusal in the replacement's words. */
+function replaceRefusalText(r: IConversionRevertRefusal): string {
+	switch (r.kind) {
+		case 'lock':
+			return X.locked;
+		case 'exit':
+			return X.exitRequested;
+		case 'closing':
+			return X.closeStarted;
+		case 'inBlock':
+			return X.inBlock;
+		case 'closed':
+			return X.closedChannel;
+		default:
+			return X.unreadable + r.text;
+	}
+}
+/** An input's virtual bytes at the most a wallet input adds, and an output's (#2241's relay floor). */
+const REPLACEMENT_INPUT_VBYTES = 108;
+const REPLACEMENT_OUTPUT_VBYTES = 43;
 /**
  * Every fixed text a start can reject with that does not begin "Asset
  * conversion requires " (#2151 E1, A2.2): the gates, the store's pending
@@ -586,6 +646,8 @@ interface IAttempt {
 	bytes?: Buffer;
 	reference?: string;
 	ctx?: IAssetConversionContext;
+	/** A fee-only replacement (#2241): the released candidate it replaces. */
+	replaces?: { digest: string; txid: string };
 	/** The initiator took the peer's accept or decline of its terms. */
 	replied?: boolean;
 	/** The host's verify call was reached, so the end is told to it. */
@@ -714,6 +776,43 @@ interface IReleased {
 	lookupStopped?: boolean;
 	/** The tip at which a clean absence last sent our candidate: once per tip (#2151 Step 6c2, section 1). */
 	absentAt?: number;
+	/** Its place among its parent's released candidates, oldest first (#2241). */
+	order: number;
+	/** The parent's other released candidates, on the channel's active entry only (#2241). */
+	siblings?: IReleased[];
+	/** The candidate branch is an asset's. */
+	toAsset?: boolean;
+}
+
+/** This side holds the entry's candidate fully signed. */
+const signedOf = (e: IReleased): Buffer | undefined =>
+	e.role === 'taker' ? e.transaction : e.funded;
+/** Every released candidate of the entry's parent, oldest first (#2241). */
+const groupOf = (e: IReleased): IReleased[] =>
+	e.siblings?.length
+		? [...e.siblings, e].sort((a, b): number => a.order - b.order)
+		: [e];
+/** The outpoints a release's inputs at `indexes` spend. */
+const releaseOutpoints = (
+	f: IFinalConversionFunding,
+	indexes: readonly number[]
+): string[] => {
+	const { ins } = Transaction.fromHex(f.unsigned);
+	return indexes.map((i): string => outpointOf(ins[i]));
+};
+/** The terms a release recorded, or undefined for one from before #2241. */
+function releasedTerms(
+	f: IFinalConversionFunding
+): IAssetConversionTerms | undefined {
+	if (f.conversionTerms === undefined) return undefined;
+	const terms = canonicalAssetConversionTerms(
+		JSON.parse(
+			Buffer.from(f.conversionTerms, 'hex').toString('utf8')
+		) as IAssetConversionTerms
+	);
+	// A replacement repeats the trade, not the name of what it replaced.
+	const { replaces: _replaced, ...trade } = terms;
+	return trade;
 }
 
 /** A channel's conversion as a reestablish sees it (#2151 Step 5a, section 7). */
@@ -739,6 +838,8 @@ export interface IReleasedConversionExit {
 	parentOutpoint?: string;
 	/** The output the candidate's shared input spends, `txid:index`. */
 	sharedOutpoint?: string;
+	/** The parent's other released candidates (#2241), any of which may confirm instead. */
+	siblings?: { candidate: string; candidateOutpoint: string }[];
 }
 
 interface IAssembly {
@@ -1188,6 +1289,12 @@ export class AssetConversionTransport {
 	status(id: string): IConversionStatus | undefined {
 		try {
 			const a = this.attempts.get(id);
+			// A replacement in negotiation leaves the released candidate the
+			// channel's conversion (#2241).
+			if (a?.replaces && !a.ended) {
+				const status = this.records?.conversionStatusRecords(id);
+				return status && { ...status, replacing: true };
+			}
 			if (a && !a.ended)
 				return {
 					state: 'pending',
@@ -1475,9 +1582,9 @@ export class AssetConversionTransport {
 			try {
 				const session = storage.loadFinalOpeningSession(id);
 				if (!session) continue;
-				let found: IReleasedFinalConversion | undefined;
+				let found: IReleasedFinalConversion[];
 				try {
-					found = storage.releasedFinalConversions(id)[0];
+					found = storage.releasedFinalConversions(id);
 				} catch {
 					// An odd count is the sweep's; an even one fails closed only
 					// when a record could rest on the unread scope.
@@ -1485,7 +1592,7 @@ export class AssetConversionTransport {
 						this.unsettled.add(id);
 					continue;
 				}
-				if (found) this.restore(id, session.peer, found);
+				if (found.length) this.restore(id, session.peer, found);
 			} catch {
 				this.unsettled.add(id);
 			}
@@ -1513,16 +1620,16 @@ export class AssetConversionTransport {
 		try {
 			const peer =
 				s.record?.peer ?? storage.loadFinalOpeningSession(s.channelId)?.peer;
-			const found = storage.releasedFinalConversions(s.channelId)[0];
+			const found = storage.releasedFinalConversions(s.channelId);
 			const attempt = s.record?.attempt;
 			if (
-				!found &&
+				!found.length &&
 				attempt !== undefined &&
 				this.records &&
 				settledEnd(this.records.endedConversions(s.channelId), attempt)
 			)
 				return;
-			if (!found || peer === undefined) throw new Error(NOT_RELEASED);
+			if (!found.length || peer === undefined) throw new Error(NOT_RELEASED);
 			this.restore(
 				s.channelId,
 				peer,
@@ -1660,13 +1767,13 @@ export class AssetConversionTransport {
 				}
 			});
 		}
-		let found: IReleasedFinalConversion | undefined;
+		let found: IReleasedFinalConversion[];
 		try {
-			found = storage.releasedFinalConversions(id)[0];
+			found = storage.releasedFinalConversions(id);
 		} catch (error) {
 			return this.unreadable(id, session.peer, error);
 		}
-		if (!found) {
+		if (!found.length) {
 			// Read cleanly with no release (#2151 Step 4c2, 6): the sweep's
 			// open record is a pre-restart one its host has not heard of, so
 			// the orphan rule tells it when it withdraws it.
@@ -1720,6 +1827,7 @@ export class AssetConversionTransport {
 			digest,
 			candidate: '',
 			role,
+			order: 0,
 			...(attempt && { attempt: Buffer.from(attempt) }),
 			unread: text
 		};
@@ -1734,14 +1842,45 @@ export class AssetConversionTransport {
 		return entry;
 	}
 
-	/** The entry of a released candidate read from disk (8.1 step 4, 8.3). */
+	/**
+	 * The channel's released candidates read from disk (8.1 step 4, 8.3),
+	 * oldest first. More than one is a replacement group (#2241): the active
+	 * entry is the one our lock names, else the newest, passing over a
+	 * giver's unanswered one while an older is signed.
+	 */
 	private restore(
 		id: string,
 		peer: string,
-		r: IReleasedFinalConversion,
+		found: readonly IReleasedFinalConversion[],
 		attempt?: Buffer,
 		arm = true,
 		late = false
+	): IReleased {
+		const entries = found.map(
+			(r, i): IReleased => this.releasedEntry(id, peer, r, i, attempt)
+		);
+		const newest = [...entries].reverse();
+		const entry =
+			(entries.length > 1
+				? entries.find((e): boolean => this.ownLock(id, e)) ??
+				  newest.find((e): boolean => !!signedOf(e) || !e.unanswered)
+				: undefined) ?? newest[0];
+		if (entries.length > 1)
+			entry.siblings = entries.filter((e): boolean => e !== entry);
+		this.activate(id, entry);
+		if (arm) this.armGiverTimer(id, entry);
+		// Read on its first use after the startup restore (section 8.4): its
+		// watch and rebroadcast run now, as section 8.3's do.
+		if (late && this.restoredReleased) this.restoreActions(id, entry);
+		return entry;
+	}
+
+	private releasedEntry(
+		id: string,
+		peer: string,
+		r: IReleasedFinalConversion,
+		order: number,
+		attempt?: Buffer
 	): IReleased {
 		let ref: IFinalFundingReference | undefined;
 		let toAsset = false;
@@ -1756,11 +1895,13 @@ export class AssetConversionTransport {
 		const released = /^[0-9a-f]{64}$/.test(r.funding.attempt ?? '')
 			? Buffer.from(r.funding.attempt, 'hex')
 			: attempt;
-		const entry: IReleased = {
+		return {
 			peer,
 			digest: r.digest,
 			candidate: r.candidate,
 			role: r.funding.role,
+			order,
+			toAsset,
 			...(released && { attempt: Buffer.from(released) }),
 			wire: Buffer.from(r.funding.wire, 'hex'),
 			...(r.funding.transaction && {
@@ -1771,27 +1912,72 @@ export class AssetConversionTransport {
 			funding: r.funding,
 			...(ref && { ref: { ...ref } })
 		};
+	}
+
+	/** Make `entry` the channel's released entry, with the candidate's lock entry (#2151 Step 5a, 2.1 and 6.2). */
+	private activate(id: string, entry: IReleased): void {
 		this.released.set(id, entry);
-		// The candidate's lock entry (#2151 Step 5a, 2.1 and 6.2); parking
-		// follows a peer lock already on disk.
+		// Parking follows a peer lock already on disk.
 		const lock = this.deps.lock;
-		if (lock)
+		const f = entry.funding;
+		if (lock && f)
 			this.contained(id, (): void => {
 				lock.register(id, {
-					peer,
-					digest: r.digest,
-					candidate: r.candidate,
-					fundingIndex: r.funding.fundingIndex,
-					attempt: r.funding.attempt,
-					direction: toAsset ? 'to-asset' : 'to-bitcoin'
+					peer: entry.peer,
+					digest: entry.digest,
+					candidate: entry.candidate,
+					fundingIndex: f.fundingIndex,
+					attempt: f.attempt,
+					direction: entry.toAsset ? 'to-asset' : 'to-bitcoin'
 				});
 				if (lock.peerLockedOnDisk(id)) entry.peerLocking = true;
 			});
-		if (arm) this.armGiverTimer(id, entry);
-		// Read on its first use after the startup restore (section 8.4): its
-		// watch and rebroadcast run now, as section 8.3's do.
-		if (late && this.restoredReleased) this.restoreActions(id, entry);
-		return entry;
+	}
+
+	/** Our own lock of the entry's candidate is on disk, so the peer may have adopted it. An unread state counts as one. */
+	private ownLock(id: string, e: IReleased): boolean {
+		try {
+			return !!this.records
+				?.conversionLockState(id, e.digest)
+				?.locks.some((l): boolean => l.event.kind === 'local');
+		} catch {
+			return true;
+		}
+	}
+
+	/** Whether `txid` is one of the channel's released candidates (#2241). Never throws. */
+	releasedCandidate(id: string, txid: string): boolean {
+		const e = this.released.get(id);
+		return !!e && groupOf(e).some((x): boolean => x.candidate === txid);
+	}
+
+	/**
+	 * One of the parent's released candidates is seen at a block height, or
+	 * the peer locked it (#2241): it becomes the channel's entry, whichever
+	 * replaced which, and a replacement still in negotiation ends. Never away
+	 * from a candidate our own lock names, since the peer adopts on it.
+	 */
+	elect(id: string, txid: string): boolean {
+		const e = this.released.get(id);
+		if (!e) return false;
+		const a = this.attempts.get(id);
+		if (a?.replaces) this.fail(a, X.locked);
+		if (e.candidate === txid) return true;
+		const next = e.siblings?.find((x): boolean => x.candidate === txid);
+		if (!next || this.ownLock(id, e)) return false;
+		next.siblings = groupOf(e).filter((x): boolean => x !== next);
+		e.siblings = undefined;
+		if (e.timer) clearTimeout(e.timer);
+		e.timer = undefined;
+		next.refused = e.refused;
+		next.echoed = e.echoed;
+		next.reestablished = e.reestablished;
+		next.parked = e.parked;
+		next.peerLocking = false;
+		e.parked = undefined;
+		this.contained(id, (): void => this.deps.lock?.unregister(id, e.candidate));
+		this.activate(id, next);
+		return true;
 	}
 
 	/** Run one action of a released entry: a throw is reported once and ends nothing (8.1). */
@@ -1825,6 +2011,15 @@ export class AssetConversionTransport {
 		e.unanswered = true;
 		this.deps.storage!.recordFinalConversionUnanswered(id, e.digest);
 		this.deps.report(id, F.unanswered);
+		// An unanswered replacement leaves the signed candidate it would have
+		// replaced (#2241), so nothing is stranded and nothing is cancelled.
+		const signed = groupOf(e)
+			.reverse()
+			.find((x): boolean => !!signedOf(x));
+		if (signed) {
+			this.elect(id, signed.candidate);
+			return;
+		}
 		// The giver's timeout (#2151 Step 6c1, section 7): the candidate is
 		// looked up now, after a peer tx_abort too, and at each block after.
 		void this.lookup(id, e);
@@ -1863,7 +2058,9 @@ export class AssetConversionTransport {
 		payload: Buffer
 	): boolean {
 		if (type === M.TX_SIGNATURES) {
-			this.contained(id, () => this.takerFunding(id, e, payload));
+			this.contained(id, () =>
+				this.takerFunding(id, this.namedBy(e, payload) ?? e, payload)
+			);
 			return true;
 		}
 		if (type === M.TX_ABORT) {
@@ -1873,14 +2070,14 @@ export class AssetConversionTransport {
 		if (type === M.SPLICE_LOCKED) {
 			// A lock naming the candidate goes on to the lock, and parking
 			// starts (#2151 Step 5a, 2.5 and v2.1 item 1); any other is dropped.
+			const locked =
+				payload.length === 64 ? this.namedBy(e, payload) : undefined;
 			if (
-				e.candidate &&
-				payload.length === 64 &&
-				Buffer.from(payload.subarray(32, 64)).reverse().toString('hex') ===
-					e.candidate &&
-				this.deps.lock?.has(id, e.candidate)
+				locked &&
+				this.elect(id, locked.candidate) &&
+				this.deps.lock?.has(id, locked.candidate)
 			) {
-				e.peerLocking = true;
+				locked.peerLocking = true;
 				return false;
 			}
 			return true;
@@ -1891,8 +2088,16 @@ export class AssetConversionTransport {
 				!!e.candidate &&
 				!!txid &&
 				Buffer.from(txid).reverse().toString('hex') === e.candidate;
-			// A late copy of round N stays a silent drop (v2.1 item 2).
+			// A late copy of round N stays a silent drop (v2.1 item 2), also one
+			// of another candidate of the group (#2241).
 			if (names && e.funding?.peerCommit === payload.toString('hex'))
+				return true;
+			if (
+				!names &&
+				e.siblings?.some(
+					(x): boolean => x.funding?.peerCommit === payload.toString('hex')
+				)
+			)
 				return true;
 			// Only one naming the candidate is parked (v2.1 items 2 and 9); any
 			// other is refused as before the lock.
@@ -1917,6 +2122,15 @@ export class AssetConversionTransport {
 			return true;
 		}
 		return false;
+	}
+
+	/** The released candidate a payload names by its txid at bytes 32 to 64, as tx_signatures and splice_locked do. */
+	private namedBy(e: IReleased, payload: Buffer): IReleased | undefined {
+		if (!e.candidate || payload.length < 64) return undefined;
+		const txid = Buffer.from(payload.subarray(32, 64))
+			.reverse()
+			.toString('hex');
+		return groupOf(e).find((x): boolean => x.candidate === txid);
 	}
 
 	/** Park a peer message until our confirmation (4.6); the 17th of a connection is refused (v2.1 item 10). */
@@ -1949,6 +2163,10 @@ export class AssetConversionTransport {
 		if (!e) return;
 		if (on) {
 			e.peerLocking = true;
+			// Before the lock closes the attempt record, which would then be the
+			// replacement's own (#2241).
+			const a = this.attempts.get(id);
+			if (a?.replaces) this.fail(a, X.locked);
 			return;
 		}
 		e.peerLocking = false;
@@ -2036,6 +2254,11 @@ export class AssetConversionTransport {
 		// The candidate confirmed: its input watches and its conflict
 		// exchange go (#2151 Step 6b, section 1 and v1.1 item 2).
 		this.dropConflict(id, e);
+		// The candidates it outran can never confirm (#2241).
+		if (e.siblings?.length) {
+			const lost = e.siblings.map((x): string => x.candidate);
+			this.contained(id, (): void => this.deps.voidBroadcast?.(lost));
+		}
 		const reconnect = !!e.reestablished;
 		const parked = reconnect ? [] : e.parked ?? [];
 		e.parked = undefined;
@@ -2094,6 +2317,11 @@ export class AssetConversionTransport {
 	 * of it, the new funding's commitment among them.
 	 */
 	private dropConflict(id: string, e: IReleased): void {
+		for (const x of e.siblings ?? []) {
+			if (x.timer) clearTimeout(x.timer);
+			x.timer = undefined;
+			this.dropConflict(id, x);
+		}
 		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
 		this.contained(id, (): void => this.deps.conflict?.cleared(id, e.digest));
 		const child = this.recordedBump(id, e.digest);
@@ -2120,11 +2348,19 @@ export class AssetConversionTransport {
 			return undefined;
 		}
 		if (!e) return undefined;
+		// The oldest candidate stands for its group (#2241): both sides hold
+		// it, and every replacement spends its inputs.
+		const [base, ...rest] = groupOf(e);
 		return {
-			peer: e.peer,
-			digest: e.digest,
-			candidate: e.candidate,
-			...(e.funding ? { funding: e.funding } : { unreadable: e.unread })
+			peer: base.peer,
+			digest: base.digest,
+			candidate: base.candidate,
+			...(rest.length && {
+				replacements: rest.map((x): string => x.candidate)
+			}),
+			...(base.funding
+				? { funding: base.funding }
+				: { unreadable: base.unread })
 		};
 	}
 
@@ -2136,7 +2372,8 @@ export class AssetConversionTransport {
 	 * shared input is in neither list, so it is never watched.
 	 */
 	private armInputs(id: string, e: IReleased): void {
-		if (e.funding) this.watchRelease(id, e.candidate, e.funding);
+		const [base] = groupOf(e);
+		if (base.funding) this.watchRelease(id, base.candidate, base.funding);
 	}
 
 	/**
@@ -2236,7 +2473,7 @@ export class AssetConversionTransport {
 		id: string,
 		feeratePerKw: number | undefined,
 		cause: 'operator' | 'timeout',
-		digest = this.releasedDigest(id)
+		digest = this.releasedDigest(id, true)
 	): Promise<CancelOutcome> {
 		// No released entry, or one whose scope did not read: the checks
 		// answer its refusal.
@@ -2277,9 +2514,10 @@ export class AssetConversionTransport {
 	}
 
 	/** The channel's released digest, or undefined. Never throws. */
-	private releasedDigest(id: string): string | undefined {
+	private releasedDigest(id: string, newest = false): string | undefined {
 		try {
-			return this.releasedFor(id)?.digest || undefined;
+			const e = this.releasedFor(id);
+			return (newest && e ? groupOf(e).at(-1)! : e)?.digest || undefined;
 		} catch {
 			return undefined;
 		}
@@ -2307,18 +2545,35 @@ export class AssetConversionTransport {
 			return {
 				refusal: this.latestReverted(id) ? C.reverted : C.noReleased
 			};
-		const f = e.funding;
+		// A cancel outbids the newest candidate of a replacement group, which
+		// pays the most, and spends an input of the oldest, which every
+		// candidate spends, so none of them can confirm after it (#2241).
+		const recorded = this.groupCancel(id, e);
+		const [base] = groupOf(e);
+		e = groupOf(e).at(-1)!;
+		const own = e.funding;
 		// An entry whose scope did not read carries its report, which is
 		// this text with the error.
-		if (!f) return { refusal: e.unread ?? C.unreadable };
+		if (!own || !base.funding) return { refusal: e.unread ?? C.unreadable };
+		const common = new Set(
+			releaseOutpoints(base.funding, base.funding.localInputs)
+		);
+		const unsigned = Transaction.fromHex(own.unsigned);
+		const f: IFinalConversionFunding =
+			base === e
+				? own
+				: {
+						...own,
+						localInputs: own.localInputs.filter((i): boolean =>
+							common.has(outpointOf(unsigned.ins[i]))
+						)
+				  };
 		if (!f.localInputs.length) return { refusal: C.noInput };
 		// A cancel our own revert would refuse would leave us quiet for
 		// good: this check is the cancel's safety bound.
 		const refusal = this.deps.revertRefusal?.(id);
 		if (refusal) return { refusal: cancelRefusal(refusal) };
-		if (this.deps.conflictHeld?.(id, e.digest))
-			return { refusal: C.conflicted };
-		const recorded = this.recordedCancel(id, e.digest);
+		if (this.verdictHeld(id, e)) return { refusal: C.conflicted };
 		if (recorded) return { e, recorded };
 		// With no port no verdict would ever come.
 		if (!this.deps.chain?.()) return { refusal: C.noChain };
@@ -2436,8 +2691,14 @@ export class AssetConversionTransport {
 			id,
 			(): void =>
 				this.deps.voidBroadcast?.([
-					e.candidate,
-					...(child ? [Transaction.fromHex(child.transaction).getId()] : [])
+					...groupOf(this.released.get(id) ?? e).flatMap((x): string[] => {
+						const bump =
+							x.digest === e.digest ? child : this.recordedBump(id, x.digest);
+						return [
+							x.candidate,
+							...(bump ? [Transaction.fromHex(bump.transaction).getId()] : [])
+						];
+					})
 				])
 		);
 		this.contained(id, (): void => this.deps.broadcast?.(tx.toBuffer()));
@@ -2745,7 +3006,26 @@ export class AssetConversionTransport {
 
 	/** Our own cancel is recorded for the entry's candidate (section 5): our candidate is never broadcast again. Never throws. */
 	private cancelledHere(id: string, e: IReleased): boolean {
-		return this.recordedCancel(id, e.digest) !== undefined;
+		return this.groupCancel(id, e) !== undefined;
+	}
+
+	/** The cancel recorded for any candidate of the channel's group: it ends them all (#2241). */
+	private groupCancel(
+		id: string,
+		e: IReleased
+	): IConversionCancelled | undefined {
+		for (const x of groupOf(this.released.get(id) ?? e)) {
+			const recorded = this.recordedCancel(id, x.digest);
+			if (recorded) return recorded;
+		}
+		return undefined;
+	}
+
+	/** A verdict is held for the channel's group, which the exchange keeps under its oldest digest (#2241). */
+	private verdictHeld(id: string, e: IReleased): boolean {
+		return groupOf(this.released.get(id) ?? e).some(
+			(x): boolean => !!this.deps.conflictHeld?.(id, x.digest)
+		);
 	}
 
 	/**
@@ -2757,9 +3037,9 @@ export class AssetConversionTransport {
 	 * our `local`. The revert ends the entry, and with it this.
 	 */
 	private rebroadcastCancel(id: string, e: IReleased): void {
-		const recorded = this.recordedCancel(id, e.digest);
+		const recorded = this.groupCancel(id, e);
 		if (!recorded) return;
-		if (this.deps.conflictHeld?.(id, e.digest)) return;
+		if (this.verdictHeld(id, e)) return;
 		const refusal = this.deps.revertRefusal?.(id);
 		if (refusal?.kind === 'lock') return;
 		if (refusal?.kind === 'inBlock') {
@@ -2807,7 +3087,7 @@ export class AssetConversionTransport {
 			// that throws sends nothing, and the next absence asks again.
 			const state = records.conversionRebroadcastState(id, e.digest);
 			if (state.adopted || state.cancelled || state.conflict) return;
-			if (this.deps.conflictHeld?.(id, e.digest)) return;
+			if (this.cancelledHere(id, e) || this.verdictHeld(id, e)) return;
 			if (this.deps.closeObserved?.(id)) return;
 			// With no reader, as if an exit were requested: fail closed.
 			if (this.deps.exitOrClosing?.(id) ?? true) return;
@@ -2849,8 +3129,8 @@ export class AssetConversionTransport {
 				!e.funded &&
 				!e.hostRefused &&
 				!e.lookupStopped &&
-				!this.recordedCancel(id, e.digest) &&
-				!this.deps.conflictHeld?.(id, e.digest) &&
+				!this.cancelledHere(id, e) &&
+				!this.verdictHeld(id, e) &&
 				!this.deps.revertRefusal?.(id)
 			);
 		} catch {
@@ -3152,9 +3432,8 @@ export class AssetConversionTransport {
 		// Check 8: check 7 lets a mempool-only close of the parent through,
 		// and our candidate is never pushed against a close.
 		if (this.deps.closeObserved?.(id)) return { refusal: B.closeStarted };
-		if (this.recordedCancel(id, e.digest)) return { refusal: B.cancelled };
-		if (this.deps.conflictHeld?.(id, e.digest))
-			return { refusal: B.conflicted };
+		if (this.cancelledHere(id, e)) return { refusal: B.cancelled };
+		if (this.verdictHeld(id, e)) return { refusal: B.conflicted };
 		const recorded = this.recordedBump(id, e.digest);
 		if (recorded) return { e, f, raw, recorded };
 		return { e, f, raw, own };
@@ -3544,6 +3823,8 @@ export class AssetConversionTransport {
 			return;
 		}
 		this.recordFunded(id, e, tx, true);
+		// A late answer to a replacement given up as unanswered (#2241).
+		if (this.released.get(id) !== e && e.funded) this.elect(id, e.candidate);
 	}
 
 	/** A peer tx_abort after the release (section 9): echoed once per connection; at an unfunded giver, unanswered. */
@@ -3582,19 +3863,23 @@ export class AssetConversionTransport {
 		| undefined {
 		try {
 			const e = this.releasedFor(id);
+			// The newest unanswered candidate: its taker may hold it (#2241).
+			const named =
+				e &&
+				groupOf(e)
+					.reverse()
+					.find((x): boolean => x.role === 'giver' && !x.funded);
 			if (
 				!e ||
+				!named?.wire ||
 				e.peer !== peer ||
-				e.role !== 'giver' ||
-				!e.wire ||
-				e.funded ||
-				!e.candidate ||
+				!named.candidate ||
 				!this.negotiated(id, peer) ||
-				this.candidateAdopted(id, e.candidate)
+				groupOf(e).some((x): boolean => this.candidateAdopted(id, x.candidate))
 			)
 				return undefined;
 			return {
-				nextFundingTxid: Buffer.from(e.candidate, 'hex').reverse(),
+				nextFundingTxid: Buffer.from(named.candidate, 'hex').reverse(),
 				nextFundingRetransmitFlags: 0
 			};
 		} catch {
@@ -3674,7 +3959,10 @@ export class AssetConversionTransport {
 			if (!storage?.canConvertAssetChannels) return payload;
 			const e = this.releasedFor(id);
 			take =
-				(!!e && e.peer === peer && !!e.wire && e.candidate === display) ||
+				(!!e &&
+					e.peer === peer &&
+					!!e.wire &&
+					this.releasedCandidate(id, display)) ||
 				!!this.records?.finalConversionCandidates(id).includes(display) ||
 				(this.negotiated(id, peer) && !known(Buffer.from(txid)));
 		} catch {
@@ -3759,18 +4047,17 @@ export class AssetConversionTransport {
 			});
 			const txid = msg.myCurrentFundingLocked?.txid;
 			const id = payload.subarray(0, 32).toString('hex');
+			if (!txid) return;
+			const display = Buffer.from(txid).reverse().toString('hex');
+			const locked = groupOf(e).find((x): boolean => x.candidate === display);
 			if (
-				!txid ||
-				Buffer.from(txid).reverse().toString('hex') !== e.candidate ||
-				!this.deps.lock?.has(id, e.candidate)
+				!locked ||
+				!this.elect(id, display) ||
+				!this.deps.lock?.has(id, display)
 			)
 				return;
-			e.peerLocking = true;
-			this.deps.lock.peerLocked(
-				payload.subarray(0, 32).toString('hex'),
-				peer,
-				e.candidate
-			);
+			locked.peerLocking = true;
+			this.deps.lock.peerLocked(id, peer, display);
 		} catch {
 			// The reestablish hook reads it again.
 		}
@@ -3914,9 +4201,13 @@ export class AssetConversionTransport {
 		const r = this.reconnects.get(id);
 		if (!r || r.peer !== peer) return;
 		this.reconnects.delete(id);
-		const e = this.releasedFor(id);
-		if (e && e.peer === peer && !e.wire) return;
-		if (e && e.peer === peer && e.candidate === r.txid) {
+		const active = this.releasedFor(id);
+		if (active && active.peer === peer && !active.wire) return;
+		const e =
+			active?.peer === peer
+				? groupOf(active).find((x): boolean => x.candidate === r.txid)
+				: undefined;
+		if (e) {
 			// A side that cancelled replays nothing (#2151 Step 6c1, v1.1 item
 			// 10): its tx_signatures would hand the peer the candidate.
 			if (this.cancelledHere(id, e)) return;
@@ -3981,7 +4272,8 @@ export class AssetConversionTransport {
 	 */
 	private restoreActions(id: string, e: IReleased): void {
 		if (!e.wire) return;
-		this.contained(id, () => this.watchCandidate(id, e));
+		for (const x of groupOf(e))
+			this.contained(id, () => this.watchCandidate(id, x));
 		// After a stuck row no input is watched and nothing is sent: the
 		// candidate can never confirm (#2151 Step 6c2, v1.1 item 3 change 7
 		// and item 9). A read that throws counts as none (v1.2 item 6).
@@ -3993,10 +4285,16 @@ export class AssetConversionTransport {
 			this.contained(id, (): void => this.rebroadcastCancel(id, e));
 			return;
 		}
-		const raw = e.role === 'taker' ? e.transaction : e.funded;
+		// The newest candidate this side holds signed, our own lock's aside.
+		const sent = this.ownLock(id, e)
+			? e
+			: groupOf(e)
+					.reverse()
+					.find((x): boolean => !!signedOf(x)) ?? e;
+		const raw = signedOf(sent);
 		if (raw && !this.parentExitRecorded(id, e))
 			this.contained(id, (): void =>
-				this.sendCandidate(raw, this.startChild(id, e))
+				this.sendCandidate(raw, this.startChild(id, sent))
 			);
 	}
 
@@ -4072,7 +4370,18 @@ export class AssetConversionTransport {
 				sharedOutpoint: outpoint(
 					Buffer.from(shared.hash).reverse().toString('hex'),
 					shared.index
-				)
+				),
+				...(e.siblings?.length && {
+					siblings: e.siblings.map(
+						(x): { candidate: string; candidateOutpoint: string } => ({
+							candidate: x.candidate,
+							candidateOutpoint: outpoint(
+								x.candidate,
+								x.ref?.fundingOutputIndex ?? x.funding!.fundingIndex
+							)
+						})
+					)
+				})
 			};
 		} catch {
 			return view;
@@ -4104,11 +4413,12 @@ export class AssetConversionTransport {
 	 */
 	releasedSpend(id: string, tx: Transaction, record: boolean): boolean {
 		try {
-			const e = this.releasedFor(id);
-			if (!e) return false;
+			const active = this.releasedFor(id);
+			if (!active) return false;
 			const txid = tx.getId();
-			if (!e.candidate) return this.claimedCandidate(id, txid);
-			if (txid !== e.candidate) return false;
+			if (!active.candidate) return this.claimedCandidate(id, txid);
+			const e = groupOf(active).find((x): boolean => x.candidate === txid);
+			if (!e) return false;
 			if (record && e.role === 'giver' && !e.funded && e.funding)
 				this.contained(id, () => {
 					checkConversionWitnesses(conversionFundingFacts(e.funding!), tx);
@@ -4144,7 +4454,11 @@ export class AssetConversionTransport {
 				: raw.subarray(1, 33);
 		if (attempt.length !== 32) return false;
 		for (const e of this.released.values())
-			if (e.peer === peer && e.attempt?.equals(attempt)) return true;
+			if (
+				e.peer === peer &&
+				groupOf(e).some((x): boolean => !!x.attempt?.equals(attempt))
+			)
+				return true;
 		return false;
 	}
 
@@ -4189,7 +4503,7 @@ export class AssetConversionTransport {
 		try {
 			await this.barrier(a);
 			this.live(a);
-			let parent = this.preconditions(id);
+			const parent = this.preconditions(id);
 			a.direction = directionOf(parent);
 			const base = this.context(a, parent);
 			// From the read the check below makes, so terms a host builds from
@@ -4211,69 +4525,399 @@ export class AssetConversionTransport {
 			} catch {
 				throw new Error(T.invalid);
 			}
-			const failure = assetConversionTermsFailure(
-				terms,
-				this.expectation(id, parent, a.reference),
-				Date.now()
-			);
-			if (failure) throw new Error(failure);
-			a.terms = terms;
-			a.bytes = Buffer.from(JSON.stringify(terms), 'utf8');
-			a.digest = assetConversionBytesDigest(a.bytes);
-			// One draw per start; a draw that throws ends the start here,
-			// before verifyConversionTerms, so no host is told of its end.
-			a.nonce = this.drawNonce();
-			a.attempt = attemptId(
-				id,
-				parent.txid,
-				parent.outputIndex,
-				a.digest,
-				parent.opener,
-				a.nonce
-			);
-			// Also while the host has not answered the abandon of an earlier
-			// attempt with this id. With a fresh nonce per start, both guard
-			// only against a repeating random source (a second line).
-			if (
-				this.withdrawn.has(withdrawnKey(id, a.attempt)) ||
-				this.pendingTells.has(withdrawnKey(id, a.attempt))
-			)
-				throw new Error(TOO_SOON);
-			const floor = await this.floorFailure(terms);
-			this.live(a);
-			if (floor) throw new Error(floor);
-			a.ctx = { ...base, attempt: Buffer.from(a.attempt) };
-			a.verified = true;
-			const ctx = this.termsCtx(a, parent);
-			const verdict = await this.hostCall(() =>
-				host.verifyConversionTerms(
-					ctx,
-					JSON.parse(JSON.stringify(terms)) as IAssetConversionTerms,
-					Buffer.from(a.digest!)
-				)
-			);
-			this.live(a);
-			if (!verdict.ok || verdict.value !== true) throw new Error(DECLINED);
-			await this.barrier(a);
-			this.live(a);
-			parent = this.preconditions(id);
-			this.recheck(a, parent);
-			this.sendTerms(a);
-			a.state = 'announced';
-			a.reply = this.timer(REPLY_BOUND_MS, () =>
-				this.enqueue(a, () => {
-					if (a.state === 'announced') this.fail(a, WITHDRAWN);
-				})
-			);
-			return {
-				attempt: a.attempt.toString('hex'),
-				termsDigest: a.digest!.toString('hex'),
-				direction: terms.direction
-			};
+			// Only `replace` names a replaced candidate (#2241).
+			if (terms.replaces !== undefined) throw new Error(T.invalid);
+			return await this.announce(a, parent, base, terms);
 		} catch (error) {
 			if (!a.ended) this.end(a, message(error));
 			throw new Error(a.endText);
 		}
+	}
+
+	/** The start's second half, shared with a replacement's: the terms' checks, the host's word, then the terms on the wire. */
+	private async announce(
+		a: IAttempt,
+		parent: IAssetConversionParent,
+		base: Omit<IAssetConversionContext, 'attempt'>,
+		terms: IAssetConversionTerms
+	): Promise<{
+		attempt: string;
+		termsDigest: string;
+		direction: IAssetConversionTerms['direction'];
+	}> {
+		const id = a.id;
+		const host = this.host!;
+		const failure = assetConversionTermsFailure(
+			terms,
+			this.expectation(id, parent, a.reference),
+			Date.now()
+		);
+		if (failure) throw new Error(failure);
+		a.terms = terms;
+		a.bytes = Buffer.from(JSON.stringify(terms), 'utf8');
+		a.digest = assetConversionBytesDigest(a.bytes);
+		// One draw per start; a draw that throws ends the start here,
+		// before verifyConversionTerms, so no host is told of its end.
+		a.nonce = this.drawNonce();
+		a.attempt = attemptId(
+			id,
+			parent.txid,
+			parent.outputIndex,
+			a.digest,
+			parent.opener,
+			a.nonce
+		);
+		// Also while the host has not answered the abandon of an earlier
+		// attempt with this id. With a fresh nonce per start, both guard
+		// only against a repeating random source (a second line).
+		if (
+			this.withdrawn.has(withdrawnKey(id, a.attempt)) ||
+			this.pendingTells.has(withdrawnKey(id, a.attempt))
+		)
+			throw new Error(TOO_SOON);
+		const floor = await this.floorFailure(terms);
+		this.live(a);
+		if (floor) throw new Error(floor);
+		a.ctx = { ...base, attempt: Buffer.from(a.attempt) };
+		a.verified = true;
+		const ctx = this.termsCtx(a, parent);
+		const verdict = await this.hostCall(() =>
+			host.verifyConversionTerms(
+				ctx,
+				JSON.parse(JSON.stringify(terms)) as IAssetConversionTerms,
+				Buffer.from(a.digest!)
+			)
+		);
+		this.live(a);
+		if (!verdict.ok || verdict.value !== true) throw new Error(DECLINED);
+		await this.barrier(a);
+		this.live(a);
+		parent = this.preconditions(id);
+		this.recheck(a, parent);
+		this.sendTerms(a);
+		a.state = 'announced';
+		a.reply = this.timer(REPLY_BOUND_MS, () =>
+			this.enqueue(a, () => {
+				if (a.state === 'announced') this.fail(a, WITHDRAWN);
+			})
+		);
+		return {
+			attempt: a.attempt.toString('hex'),
+			termsDigest: a.digest!.toString('hex'),
+			direction: terms.direction
+		};
+	}
+
+	// ---- The fee-only replacement (#2241) ----
+
+	/**
+	 * Replace the channel's released candidate with one that pays more: the
+	 * same parent, trade, inputs and outputs, a higher feerate paid by the
+	 * terms' funding payer, and new signatures from both sides. The payer
+	 * alone starts it, as the initiator of its own quiescence. Resolves once
+	 * the terms are sent. The first candidate stays released and watched, so
+	 * whichever confirms is adopted.
+	 */
+	async replace(
+		id: string,
+		feeratePerKw?: number
+	): Promise<{
+		attempt: string;
+		termsDigest: string;
+		direction: IAssetConversionTerms['direction'];
+		candidateTxid: string;
+		feeratePerKw: number;
+	}> {
+		let checked = this.replaceChecks(id, true);
+		if ('refusal' in checked) throw new Error(checked.refusal);
+		let feerate = feeratePerKw;
+		if (feerate === undefined) {
+			const { digest } = checked.e;
+			feerate = await this.feerateEstimate();
+			checked = this.replaceChecks(id, true);
+			if ('refusal' in checked) throw new Error(checked.refusal);
+			if (checked.e.digest !== digest) throw new Error(X.noReleased);
+		}
+		if (feerate === undefined || !Number.isFinite(feerate) || feerate <= 0)
+			throw new Error(X.noFeerate);
+		const { e, base: trade } = checked;
+		if (!this.deps.connected(id)) throw new Error(NOT_CONNECTED);
+		if (!this.negotiated(id, e.peer)) throw new Error(NOT_NEGOTIATED);
+		if (this.attempts.has(id)) throw new Error(T.held);
+		const rate = Math.ceil(feerate);
+		const size = Transaction.fromBuffer(signedOf(e)!);
+		const least = this.replacementFeeFloor(id, e, size.virtualSize());
+		const floor = Math.max(
+			replacementFeerateFloor(trade.fees.feeratePerKw),
+			Math.ceil((Number(least) * 1000) / size.weight())
+		);
+		if (rate > MAX_SPLICE_FEERATE_PERKW) throw new Error(X.tooHigh);
+		if (rate < floor) throw new Error(X.below(floor));
+		// The budget follows the rate, so the share it left over the fee does.
+		const old = BigInt(trade.fees.budgets[trade.fees.fundingPayer]);
+		const from = BigInt(trade.fees.feeratePerKw);
+		const scaled = (old * BigInt(rate) + from - 1n) / from;
+		const terms = replacementConversionTerms(
+			trade,
+			e.candidate,
+			rate,
+			scaled > least ? scaled : least
+		);
+		const a = this.open(id, e.peer, true);
+		a.replaces = { digest: e.digest, txid: e.candidate };
+		a.reference = trade.agreement.reference;
+		try {
+			await this.barrier(a);
+			this.live(a);
+			const parent = this.preconditions(id);
+			a.direction = directionOf(parent);
+			const sent = await this.announce(
+				a,
+				parent,
+				this.context(a, parent),
+				terms
+			);
+			return { ...sent, candidateTxid: e.candidate, feeratePerKw: rate };
+		} catch (error) {
+			if (!a.ended) this.end(a, message(error));
+			throw new Error(a.endText);
+		}
+	}
+
+	/**
+	 * Whether the channel's released candidate can be replaced now, with
+	 * nothing written: the first refusal, or the entry with its release and
+	 * trade. `ours` is whether this side starts it, so whether this side or
+	 * the peer must be the fee's payer.
+	 */
+	private replaceChecks(
+		id: string,
+		ours: boolean
+	):
+		| { refusal: string }
+		| {
+				e: IReleased;
+				f: IFinalConversionFunding;
+				base: IAssetConversionTerms;
+		  } {
+		if (!this.offered) return { refusal: X.notOffered };
+		if (this.host!.assetConversionReplacementVersion !== 1)
+			return { refusal: X.noMember };
+		let e: IReleased | undefined;
+		try {
+			e = this.releasedFor(id);
+		} catch (error) {
+			return { refusal: X.unreadable + message(error) };
+		}
+		if (!e)
+			return {
+				refusal: this.latestReverted(id) ? X.reverted : X.noReleased
+			};
+		const f = e.funding;
+		if (!f) return { refusal: e.unread ?? X.unreadable };
+		let base: IAssetConversionTerms | undefined;
+		let opener: boolean;
+		try {
+			base = releasedTerms(f);
+			opener = !!this.runtime!.storage.loadFinalOpening(id)?.isInitiator;
+		} catch (error) {
+			return { refusal: X.unreadable + message(error) };
+		}
+		if (!base) return { refusal: X.noTerms };
+		const payer = base.fees.fundingPayer;
+		if (
+			(payer === roleOf(opener)) !== ours ||
+			BigInt(base.fees.budgets[payer]) <= 0n
+		)
+			return { refusal: ours ? X.notPayer : X.peerNotPayer };
+		if (!signedOf(e)) return { refusal: X.notSigned };
+		// Before the chain view's checks: our `local` and the peer's lock both
+		// mean the candidate confirmed.
+		if (
+			e.peerLocking ||
+			this.ownLock(id, e) ||
+			this.deps.lock?.peerLockedOnDisk(id)
+		)
+			return { refusal: X.locked };
+		const refusal = this.deps.revertRefusal?.(id);
+		if (refusal) return { refusal: replaceRefusalText(refusal) };
+		if (this.deps.closeObserved?.(id)) return { refusal: X.closeStarted };
+		if (this.cancelledHere(id, e)) return { refusal: X.cancelled };
+		if (this.verdictHeld(id, e)) return { refusal: X.conflicted };
+		return { e, f, base };
+	}
+
+	/** What a replacement pays at least: the replaced fee, our child's with it, and 1 sat per vbyte of its own (BIP 125 rules 3 and 4). */
+	private replacementFeeFloor(id: string, e: IReleased, vsize: number): bigint {
+		const child = this.recordedBump(id, e.digest);
+		return (
+			candidateFeeOf(e.funding!) +
+			(child ? BigInt(child.fee) : 0n) +
+			BigInt(vsize)
+		);
+	}
+
+	/**
+	 * Why a live attempt that names a replaced candidate may not go on, or
+	 * undefined: the candidate must still be replaceable and the terms its
+	 * trade with a higher fee. An ordinary attempt names none.
+	 */
+	private replacementFailure(a: IAttempt): string | undefined {
+		if (!a.replaces)
+			return a.terms?.replaces === undefined ? undefined : T.invalid;
+		const checked = this.replaceChecks(a.id, a.initiator);
+		if ('refusal' in checked) return checked.refusal;
+		if (
+			checked.e.digest !== a.replaces.digest ||
+			checked.e.candidate !== a.replaces.txid
+		)
+			return X.different;
+		return a.terms
+			? replacementTermsFailure(a.terms, checked.base, a.replaces.txid)
+			: undefined;
+	}
+
+	/**
+	 * A replacement's layout keeps the replaced candidate's (#2241): each of
+	 * its inputs under the same owner, with inputs added by the payer only,
+	 * and each output's owner, role, sats and units, except the payer's
+	 * change without units, which the higher fee comes out of. An output's
+	 * script may change, as an asset output's does with its split. The fee
+	 * then covers the replaced package and its own relay.
+	 */
+	private replacementLayoutFailure(
+		a: IAttempt,
+		layout: IAssetConversionLayout
+	): string | undefined {
+		if (!a.replaces) return undefined;
+		const checked = this.replaceChecks(a.id, a.initiator);
+		if ('refusal' in checked) return checked.refusal;
+		const { e, f } = checked;
+		const mine = (serialId: bigint): boolean =>
+			(serialId % 2n === 0n) === a.initiator;
+		const old = new Map<string, boolean>([
+			...releaseOutpoints(f, f.localInputs).map((o): [string, boolean] => [
+				o,
+				true
+			]),
+			...releaseOutpoints(f, f.peerInputs).map((o): [string, boolean] => [
+				o,
+				false
+			])
+		]);
+		let added = 0;
+		let total = a.snapshot!.parentValueSats;
+		for (const i of layout.inputs) {
+			if (i.isShared) continue;
+			const o =
+				Buffer.from(i.prevTxid).reverse().toString('hex') +
+				':' +
+				i.prevOutputIndex;
+			total += BigInt(
+				Transaction.fromBuffer(i.prevTx!).outs[i.prevOutputIndex].value
+			);
+			const owner = old.get(o);
+			if (owner === undefined) {
+				if (mine(i.serialId) !== a.initiator) return X.layout;
+				added++;
+			} else if (owner !== mine(i.serialId)) return X.layout;
+			old.delete(o);
+		}
+		if (old.size) return X.layout;
+		const named = (o: IFinalConversionLayoutOutput, free: boolean): string =>
+			[o.owner ?? '', o.role, free ? '' : o.sats, ...o.units].join('/');
+		// The payer's change without units: the one output whose sats move.
+		const free = (o: IFinalConversionLayoutOutput): boolean =>
+			o.role === 'change' &&
+			!o.units.length &&
+			(o.owner === 'local') === a.initiator;
+		const outputs = this.layoutOutputs(a, layout);
+		const kept = (list: IFinalConversionLayoutOutput[]): string =>
+			list
+				.filter((o): boolean => !free(o))
+				.map((o): string => named(o, false))
+				.sort()
+				.join('|');
+		if (kept(outputs) !== kept(f.layoutOutputs!)) return X.layout;
+		const extra = outputs.length - f.layoutOutputs!.length;
+		const vsize =
+			Transaction.fromBuffer(signedOf(e)!).virtualSize() +
+			added * REPLACEMENT_INPUT_VBYTES +
+			Math.max(extra, 0) * REPLACEMENT_OUTPUT_VBYTES;
+		const fee =
+			total - outputs.reduce((sum, o): bigint => sum + BigInt(o.sats), 0n);
+		const floor = this.replacementFeeFloor(a.id, e, vsize);
+		return fee < floor ? X.fee(floor) : undefined;
+	}
+
+	/** The layout's outputs as a release records them, ordered as the candidate's, by serial. */
+	private layoutOutputs(
+		a: IAttempt,
+		layout: IAssetConversionLayout
+	): IFinalConversionLayoutOutput[] {
+		return [...layout.outputs]
+			.sort((x, y): number =>
+				x.serialId < y.serialId ? -1 : x.serialId > y.serialId ? 1 : 0
+			)
+			.map((o): IFinalConversionLayoutOutput => {
+				const units = new Map<string, bigint>();
+				for (const m of layout.movements)
+					if (m.outputSerial === o.serialId)
+						units.set(m.assetId, (units.get(m.assetId) ?? 0n) + m.units);
+				return {
+					...(o.role !== 'funding' && {
+						owner:
+							(o.serialId % 2n === 0n) === a.initiator
+								? ('local' as const)
+								: ('peer' as const)
+					}),
+					role: o.role,
+					sats: String(o.amountSats),
+					units: [...units]
+						.filter(([, n]): boolean => n > 0n)
+						.map(([asset, n]): string => asset + ':' + n)
+						.sort()
+				};
+			});
+	}
+
+	/**
+	 * A peer message for a released channel that a replacement in negotiation
+	 * takes instead: what its state owns, except a packet or a signature
+	 * naming a candidate already released, and a late signature of one that
+	 * ended.
+	 */
+	private replacementOwns(
+		e: IReleased,
+		peer: string,
+		id: string,
+		type: number,
+		payload: Buffer
+	): boolean {
+		if (this.tombstoned(peer, id, type, payload)) return true;
+		const a = this.attempts.get(id);
+		if (!a?.replaces || a.ended || a.peer !== peer) return false;
+		// An initiator that only announced owns no quiescence of the peer's.
+		if (a.state === 'announced') return false;
+		if (type === M.TX_SIGNATURES && this.namedBy(e, payload)) return false;
+		return this.owns(a, type, payload);
+	}
+
+	/** The released candidate's open record is closed as replaced, so the replacement's own can open. */
+	private closeReplaced(a: IAttempt): void {
+		const records = this.records;
+		const open = records?.openConversionAttempt(a.id);
+		if (!records || !open) return;
+		const e = this.released.get(a.id);
+		if (
+			e &&
+			groupOf(e).some(
+				(x): boolean => x.attempt?.toString('hex') === open.attempt
+			)
+		)
+			records.closeReplacedConversionAttempt(a.id, open.sequence);
+		// Else an earlier replacement's record, whose withdrawal failed.
+		else if (!this.orphan(a.id, open.sequence)) throw new Error(OTHER_ATTEMPT);
 	}
 
 	// ---- Routing ----
@@ -4387,13 +5031,10 @@ export class AssetConversionTransport {
 			isFinalCommitmentUpdate(type)
 		) {
 			const e = this.releasedOf(peer, payload);
-			if (e)
-				return this.releasedMessage(
-					payload.subarray(0, 32).toString('hex'),
-					e,
-					type,
-					payload
-				);
+			const id = payload.subarray(0, 32).toString('hex');
+			if (e && !this.replacementOwns(e, peer, id, type, payload))
+				return this.releasedMessage(id, e, type, payload);
+			if (e) return false;
 		}
 		if (
 			!isFinalCommitmentUpdate(type) &&
@@ -4628,16 +5269,17 @@ export class AssetConversionTransport {
 		// A released entry's per-connection state starts again (10.2, 11.2);
 		// its parked messages go, since the peer retransmits (4.6).
 		for (const e of this.released.values())
-			if (e.peer === peer) {
-				e.refused =
-					e.echoed =
-					e.replayed =
-					e.rebroadcast =
-					e.takerReported =
-						false;
-				e.parked = undefined;
-				e.reestablished = undefined;
-			}
+			if (e.peer === peer)
+				for (const x of groupOf(e)) {
+					x.refused =
+						x.echoed =
+						x.replayed =
+						x.rebroadcast =
+						x.takerReported =
+							false;
+					x.parked = undefined;
+					x.reestablished = undefined;
+				}
 		for (const [id, u] of [...this.unknownSent])
 			if (u.peer === peer) this.unknownSent.delete(id);
 		for (const [id, u] of [...this.unreadReported])
@@ -4658,10 +5300,11 @@ export class AssetConversionTransport {
 
 	/** Every attempt ends; nothing is sent. A released entry stays, its timer stopped. */
 	destroy(): void {
-		for (const e of this.released.values()) {
-			if (e.timer) clearTimeout(e.timer);
-			e.timer = undefined;
-		}
+		for (const active of this.released.values())
+			for (const e of groupOf(active)) {
+				if (e.timer) clearTimeout(e.timer);
+				e.timer = undefined;
+			}
 		for (const peer of [...this.assembling.keys()]) this.dropAssembly(peer);
 		this.answered.clear();
 		for (const a of [...this.attempts.values()]) this.end(a, DISCONNECTED);
@@ -4806,17 +5449,19 @@ export class AssetConversionTransport {
 		try {
 			if (!this.deps.connected(a.id)) throw new Error(NOT_CONNECTED);
 			if (!this.negotiated(a.id, a.peer)) throw new Error(NOT_NEGOTIATED);
-			if (this.recordOpen(a.id)) throw new Error(OTHER_ATTEMPT);
+			if (a.terms!.replaces !== undefined) {
+				const checked = this.replaceChecks(a.id, false);
+				if ('refusal' in checked) throw new Error(checked.refusal);
+				a.replaces = {
+					digest: checked.e.digest,
+					txid: checked.e.candidate
+				};
+			} else if (this.recordOpen(a.id)) throw new Error(OTHER_ATTEMPT);
 			await this.barrier(a);
 			this.live(a);
 			let parent = this.preconditions(a.id);
 			a.direction = directionOf(parent);
-			const failure = assetConversionTermsFailure(
-				a.terms!,
-				this.expectation(a.id, parent),
-				Date.now()
-			);
-			if (failure) throw new Error(failure);
+			this.recheck(a, parent);
 			// The peer initiates, so its role names the id.
 			if (
 				!attemptId(
@@ -5558,7 +6203,8 @@ export class AssetConversionTransport {
 		this.runtime!.storage.retainFinalConversionExits(
 			a.id,
 			exits,
-			this.runtime!.root
+			this.runtime!.root,
+			a.replaces?.digest
 		);
 		a.retained = exits.digest;
 		a.state = 'secured';
@@ -5652,7 +6298,9 @@ export class AssetConversionTransport {
 		);
 		if (local.length) {
 			const held = storage.loadFinalSpliceWalletOutpoints();
-			if (local.some((o) => held.has(o))) throw new Error(F.reserved);
+			const shared = this.groupInputs(a, 'localInputs');
+			if (local.some((o) => held.has(o) && !shared.has(o)))
+				throw new Error(F.reserved);
 		}
 		const ours = await finalSpliceFunding.signConversionSpliceFunding(
 			f.c,
@@ -5732,7 +6380,13 @@ export class AssetConversionTransport {
 		f: IConversionFundingFacts
 	): Promise<void> {
 		const { c } = f;
-		if (!c.peerInputs.length) return;
+		// The replaced candidate spends its own inputs in the mempool, and they
+		// were checked before it was signed (#2241).
+		const shared = this.groupInputs(a, 'peerInputs');
+		const inputs = c.peerInputs.filter(
+			(i): boolean => !shared.has(outpointOf(c.tx.ins[i]))
+		);
+		if (!inputs.length) return;
 		const verify = this.deps.verifyInput;
 		if (!verify) throw new Error(F.inputUnverified);
 		for (const wait of UNSPENT_SCHEDULE_MS) {
@@ -5742,7 +6396,7 @@ export class AssetConversionTransport {
 				});
 			this.fundingCurrent(a);
 			let unspent = true;
-			for (const index of c.peerInputs) {
+			for (const index of inputs) {
 				const input = c.tx.ins[index];
 				const answer = await this.hostCall(() =>
 					verify({
@@ -5759,6 +6413,19 @@ export class AssetConversionTransport {
 			if (unspent) return;
 		}
 		throw new Error(F.inputUnverified);
+	}
+
+	/** The inputs one side already spends in the candidates a replacement replaces; none for an ordinary attempt. */
+	private groupInputs(
+		a: IAttempt,
+		side: 'localInputs' | 'peerInputs'
+	): Set<string> {
+		const e = a.replaces && this.released.get(a.id);
+		return new Set(
+			(e ? groupOf(e) : []).flatMap((x): string[] =>
+				x.funding ? releaseOutpoints(x.funding, x.funding[side]) : []
+			)
+		);
 	}
 
 	/** The giver's fee check (section 5.3): its own witnesses, and each taker input at two 73-byte items. */
@@ -5834,7 +6501,11 @@ export class AssetConversionTransport {
 			},
 			// #2151 Step 6d (section 2, M1): this side's own outputs with no
 			// asset units, which a fee payer's child may spend.
-			localOutputs: [...f.localOutputs]
+			localOutputs: [...f.localOutputs],
+			// #2241: what a fee-only replacement must repeat.
+			conversionTerms: hex(a.bytes!),
+			layoutOutputs: this.layoutOutputs(a, a.layout!),
+			...(a.replaces && { replaces: a.replaces.digest })
 		};
 	}
 
@@ -5913,8 +6584,29 @@ export class AssetConversionTransport {
 			return;
 		}
 		this.end(a, RELEASED, true);
-		const e = this.restore(a.id, a.peer, found, a.attempt, false);
 		const id = a.id;
+		// The candidate it replaces stays released and watched beside it
+		// (#2241): either may confirm.
+		const replaced = a.replaces && this.released.get(id);
+		const siblings = replaced ? groupOf(replaced) : [];
+		const e = this.releasedEntry(
+			id,
+			a.peer,
+			found,
+			siblings.length ? siblings.at(-1)!.order + 1 : 0,
+			a.attempt
+		);
+		if (replaced) {
+			e.siblings = siblings;
+			e.refused = replaced.refused;
+			e.echoed = replaced.echoed;
+			replaced.siblings = undefined;
+			this.contained(
+				id,
+				(): void => this.deps.lock?.unregister(id, replaced.candidate)
+			);
+		}
+		this.activate(id, e);
 		if (failure !== undefined)
 			this.contained(id, () => this.deps.report(id, message(failure)));
 		// A cancel needs this release on disk first, so none is recorded
@@ -5973,6 +6665,8 @@ export class AssetConversionTransport {
 				parentValueSats: s.parentValueSats,
 				relativeSatoshis: order(t.contributions).map(BigInt) as [bigint, bigint]
 			});
+			const failure = this.replacementLayoutFailure(a, layout);
+			if (failure) throw new Error(failure);
 		} catch (error) {
 			this.fail(a, message(error));
 			return;
@@ -6079,7 +6773,8 @@ export class AssetConversionTransport {
 			const records = this.records;
 			if (!records) throw new Error(NOT_RECORDED);
 			// An orphan of the channel is withdrawn first (amendment B1).
-			if (this.recordOpen(a.id)) throw new Error(OTHER_ATTEMPT);
+			if (a.replaces) this.closeReplaced(a);
+			else if (this.recordOpen(a.id)) throw new Error(OTHER_ATTEMPT);
 			a.recorded = records.recordConversionAttempt(a.id, fields);
 			return true;
 		} catch (error) {
@@ -6232,7 +6927,14 @@ export class AssetConversionTransport {
 		return {
 			...ctx,
 			attempt: Buffer.from(ctx.attempt),
-			parent: { ...ctx.parent }
+			parent: { ...ctx.parent },
+			...(ctx.replaces && {
+				replaces: {
+					...ctx.replaces,
+					attempt: Buffer.from(ctx.replaces.attempt),
+					candidate: ctx.replaces.candidate.clone()
+				}
+			})
 		};
 	}
 
@@ -6365,7 +7067,14 @@ export class AssetConversionTransport {
 		// B3 step 2 (M1): only a start of this side, past its attempt id, that
 		// wrote no record. An acceptor's end would hide a release the store
 		// shows, and a start refused before its id gave its caller the text.
-		if (a.initiator && a.attempt && a.terms && a.recorded === undefined)
+		// Nor a replacement's (#2241): the candidate it named is still released.
+		if (
+			a.initiator &&
+			a.attempt &&
+			a.terms &&
+			a.recorded === undefined &&
+			!a.replaces
+		)
 			this.ends.set(a.id, {
 				state: 'withdrawn',
 				attempt: a.attempt.toString('hex'),
@@ -6585,7 +7294,10 @@ export class AssetConversionTransport {
 			throw new Error(
 				'Asset conversion requires an original conversion wallet'
 			);
-		const parent = reader(id, digest);
+		const a = this.attempts.get(id);
+		const parent = reader(id, digest, !!a?.replaces);
+		const refusal = a && this.replacementFailure(a);
+		if (refusal) throw new Error(refusal);
 		if (!this.deps.hasDepth(id))
 			throw new Error('Asset conversion requires a confirmed live funding');
 		if (this.deps.busy(id))
@@ -6692,7 +7404,23 @@ export class AssetConversionTransport {
 				type: parent.type,
 				channelType: parent.channelType
 			},
-			direction: directionOf(parent)
+			direction: directionOf(parent),
+			...(a.replaces && { replaces: this.replacedContext(a) })
+		};
+	}
+
+	/** The replaced candidate as the host knows it (#2241). */
+	private replacedContext(
+		a: IAttempt
+	): NonNullable<IAssetConversionContext['replaces']> {
+		const e = this.released.get(a.id);
+		if (!e?.funding || e.digest !== a.replaces!.digest)
+			throw new Error(X.different);
+		return {
+			attempt: Buffer.from(e.funding.attempt, 'hex'),
+			finalDigest: e.digest,
+			candidateTxid: e.candidate,
+			candidate: Transaction.fromHex(e.funding.unsigned)
 		};
 	}
 

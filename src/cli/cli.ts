@@ -1179,6 +1179,16 @@ async function handleChannel(): Promise<void> {
 				})
 			);
 		}
+		case 'conversion-replace': {
+			// #2241: without the flag the node's estimate is used.
+			const rate = parseFlag('--sats-per-vbyte');
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-replace', {
+					channelId: filteredArgs[2],
+					...(rate !== undefined && { satsPerVbyte: Number(rate) })
+				})
+			);
+		}
 		case 'list':
 			return outputResult(await httpRequest('GET', '/channels'));
 		case 'get':
@@ -3917,6 +3927,11 @@ Channels:
                                          fee with a child of this side's own
                                          candidate output; fee payer only
                                          (N at most 1000)
+  channel conversion-replace <id> [--sats-per-vbyte N]
+                                         Negotiate a replacement of a released
+                                         asset conversion's candidate at a
+                                         higher fee; fee payer only
+                                         (N at most 400)
   channel funding-quote <pubkey> [satsPerVbyte]
                                          Peer-aware max open preview: v1 or
                                          v2 decided like openChannel would

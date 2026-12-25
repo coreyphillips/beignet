@@ -222,6 +222,11 @@ export interface IConversionConflictView {
 	digest: string;
 	/** The candidate's txid, display order; empty when the scope did not read. */
 	candidate: string;
+	/**
+	 * The later candidates of the same parent (#2241). One of them spends the
+	 * candidate's inputs with no conflict: the conversion still completes.
+	 */
+	replacements?: string[];
 	/** Absent when the scope did not read; `unreadable` is then ACT's text. */
 	funding?: IFinalConversionFunding;
 	unreadable?: string;
@@ -387,6 +392,7 @@ export class AssetConversionConflict {
 		if (
 			!e?.funding ||
 			e.candidate !== candidate ||
+			e.replacements?.includes(conflictTxid) ||
 			!releaseInputs(e.funding).includes(inputIndex)
 		)
 			return;
@@ -769,6 +775,8 @@ export class AssetConversionConflict {
 		// 4.
 		if (m.inputIndex === f.sharedIndex) return refuse(T.shared);
 		if (!releaseInputs(f).includes(m.inputIndex)) return refuse(T.notInput);
+		// A replacement of the candidate completes the conversion (#2241).
+		if (e.replacements?.includes(conflict)) return refuse(T.notDeep);
 		// 7. A refuted claim is answered from memory within its block.
 		const memoKey = id + ':' + candidate + ':' + conflict;
 		const refuted = this.memo.get(memoKey);

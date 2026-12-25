@@ -99,6 +99,13 @@ export const CONVERSION_REVERTED_REASON = 'Asset conversion reverted';
 export const CONVERSION_PARENT_CLOSED_REASON =
 	'Asset conversion ended by a parent close';
 
+/**
+ * The withdrawal reason of a released conversion's attempt record once its
+ * fee-only replacement's own record opens (#2241): the released candidate
+ * stays live, nothing is dropped, and no host hears `abandonConversion`.
+ */
+export const CONVERSION_REPLACED_REASON = 'Asset conversion replaced';
+
 /** A canonical reason's limit in bytes, the conversion's REASON_LIMIT. */
 export const CONVERSION_REASON_LIMIT = 200;
 

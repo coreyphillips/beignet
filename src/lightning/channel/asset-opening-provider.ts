@@ -180,6 +180,18 @@ export interface IAssetConversionContext {
 		channelType: string;
 	};
 	direction: 'to-plain' | 'to-asset';
+	/**
+	 * A fee-only replacement (#2241): the released candidate it replaces, by
+	 * its attempt, final digest, txid (display order) and unsigned
+	 * transaction. The trade, its inputs and every output are to be kept,
+	 * except the fee payer's change without units and the outputs' scripts.
+	 */
+	replaces?: {
+		attempt: Buffer;
+		finalDigest: string;
+		candidateTxid: string;
+		candidate: Transaction;
+	};
 }
 
 /**
@@ -405,6 +417,21 @@ export interface IAssetConversionExitReceipt {
  */
 export interface IAssetConversionHost {
 	assetConversionVersion: 1;
+	/**
+	 * The host takes a fee-only replacement of a released conversion (#2241);
+	 * without it the engine starts and accepts none. `conversionTerms` is not
+	 * called for one: `verifyConversionTerms` confirms its terms on both
+	 * sides, with `ctx.replaces` set in that and every planner call, and
+	 * `signConversionFunding` signs the same wallet inputs again. To bitcoin,
+	 * the withdrawal receipts are retained for each candidate, by its final
+	 * digest. The replaced candidate stays live until one of them confirms,
+	 * so the host keeps what it retained for each: `abandonConversion` for a
+	 * replacement releases the replacement's own and never what the replaced
+	 * candidate shares. `confirmConversionFunding` names the one that
+	 * confirmed and ends the others. `revertConversionFunding` is called for
+	 * each.
+	 */
+	assetConversionReplacementVersion?: 1;
 	/** The engine's floor is its own estimate less this margin, in sat/kw, so that two engines whose estimates differ do not deadlock. */
 	conversionFeerateMarginPerKw: number;
 	/** The initiator's terms of a conversion under the host's agreement `reference`. */
@@ -763,6 +790,10 @@ export interface IConversionStatus {
 	agreementDigest?: string;
 	/** The candidate's txid, from the release on. */
 	candidateTxid?: string;
+	/** The candidate is a fee-only replacement (#2241) of this one. */
+	replacesTxid?: string;
+	/** A fee-only replacement of the candidate is being negotiated (#2241). */
+	replacing?: true;
 	/** `withdrawn` only: the end's text. A peer's decline is the peer's own text, so it is untrusted. */
 	reason?: string;
 	/** `pending` from the store only: the record is open and no live attempt holds it. */
@@ -779,6 +810,21 @@ export interface IConversionStatus {
 	held?: true;
 	/** `reverted` only: the reverted candidate confirmed later. */
 	revertedConfirmed?: true;
+}
+
+/** A fee-only replacement under negotiation (#2241): its terms are on the wire. */
+export interface IConversionReplaceResult {
+	replacing: true;
+	channelId: string;
+	/** The replacement's attempt id, lowercase hex. */
+	attempt: string;
+	/** Lowercase hex. */
+	termsDigest: string;
+	direction: 'to-plain' | 'to-asset';
+	/** The released candidate it replaces, display order. */
+	candidateTxid: string;
+	/** The replacement's funding feerate. */
+	feeratePerKw: number;
 }
 
 /**
@@ -1052,6 +1098,8 @@ export interface IAuxiliaryDualFunding
 	signConversionCancel?(
 		ctx: IAssetConversionCancel
 	): Promise<IAssetConversionCancelSigned>;
+	/** See `IAssetConversionHost.assetConversionReplacementVersion` (#2241). */
+	assetConversionReplacementVersion?: 1;
 	/** See `IAssetConversionHost.signConversionBump` (#2151 Step 6d). */
 	signConversionBump?(
 		ctx: IAssetConversionBump

@@ -1476,6 +1476,71 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					}
 				}
 			},
+			'/channel/conversion-replace': {
+				post: {
+					summary:
+						"Negotiate a fee-only replacement of the channel's released asset conversion candidate with the peer (#2241): the same trade at a higher feerate, signed again by both sides. Only the side that pays the conversion's funding fee may start it, while the candidate is unconfirmed. It answers once the terms are sent. Either candidate may then confirm. Without satsPerVbyte the node's conversion feerate estimate is used.",
+					tags: ['Channels'],
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										satsPerVbyte: { type: 'number', maximum: 1000 }
+									},
+									required: ['channelId']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The terms are sent',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'replacing',
+									'channelId',
+									'attempt',
+									'termsDigest',
+									'direction',
+									'candidateTxid',
+									'feeratePerKw'
+								],
+								properties: {
+									replacing: { type: 'boolean', enum: [true] },
+									channelId: { type: 'string' },
+									attempt: { type: 'string' },
+									termsDigest: { type: 'string' },
+									direction: {
+										type: 'string',
+										enum: ['to-plain', 'to-asset']
+									},
+									candidateTxid: {
+										type: 'string',
+										description: 'The candidate it replaces'
+									},
+									feeratePerKw: {
+										type: 'integer',
+										description: "The replacement's funding feerate"
+									}
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number or above 1000'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_REPLACE_REFUSED: the engine would not replace; the message says why'
+						}
+					}
+				}
+			},
 			'/channel/update-commitment-feerate': {
 				post: {
 					summary:
@@ -6604,6 +6669,8 @@ export function getOpenApiSpec(): Record<string, unknown> {
 										'released, funded or cancelled only: a cancel is refused'
 								},
 								bumpTxid: { type: 'string' },
+								replacesTxid: { type: 'string' },
+								replacing: { type: 'boolean' },
 								cancelTxid: { type: 'string' },
 								held: {
 									type: 'boolean',

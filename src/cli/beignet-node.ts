@@ -132,6 +132,7 @@ import {
 } from '../lightning/channel/splice-weight';
 import {
 	ASSET_CONVERSION_BUMP_TEXTS,
+	ASSET_CONVERSION_REPLACE_TEXTS,
 	ASSET_CONVERSION_CANCEL_TEXTS,
 	ASSET_CONVERSION_START_TEXTS
 } from '../lightning/channel/asset-conversion-transport';
@@ -142,6 +143,7 @@ import type {
 } from '../lightning/channel/earlier-signature';
 import type {
 	IConversionBumpResult,
+	IConversionReplaceResult,
 	IConversionCancelResult,
 	IConversionStartResult,
 	IConversionStatus
@@ -2451,6 +2453,21 @@ const BUMP_REFUSALS: IConversionRefusals = {
 const START_REFUSALS: IConversionRefusals = {
 	exact: Object.values(ASSET_CONVERSION_START_TEXTS),
 	prefixed: ['Asset conversion requires ']
+};
+
+/** The fee-only replacement's refusals (#2241): its own, and the start's, whose exchange it runs. */
+const REPLACE_REFUSALS: IConversionRefusals = {
+	exact: [
+		...Object.values(ASSET_CONVERSION_REPLACE_TEXTS).filter(
+			(v): v is Extract<typeof v, string> => typeof v === 'string'
+		),
+		...START_REFUSALS.exact
+	],
+	prefixed: [
+		...START_REFUSALS.prefixed,
+		ASSET_CONVERSION_REPLACE_TEXTS.unreadable,
+		'Asset conversion replacement '
+	]
 };
 
 /** A start's agreement reference: 1 to 64 bytes in hex, either case (#2151 E1, A1.4). */
@@ -11241,6 +11258,41 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			if (isConversionRefusal(message, BUMP_REFUSALS))
 				throw new BeignetError(
 					BeignetErrorCode.CONVERSION_BUMP_REFUSED,
+					message
+				);
+			throw err;
+		}
+	}
+
+	/**
+	 * Negotiate a fee-only replacement of the channel's released asset
+	 * conversion candidate with the peer (#2241): the same trade at a higher
+	 * feerate, which the conversion's funding fee payer starts and pays. It
+	 * answers once the terms are sent. `GET /channel` then shows
+	 * `replacing` on the conversion, and `replacesTxid` once both sides
+	 * signed it. Either candidate may confirm. Without `satsPerVbyte` the
+	 * node's conversion feerate estimate is used; the engine takes at most
+	 * 400 sat/vB, and one above 1000 is INVALID_PARAMS. The engine's refusals
+	 * throw CONVERSION_REPLACE_REFUSED with its text.
+	 */
+	async replaceConversion(
+		channelId: ChannelIdHex,
+		satsPerVbyte?: number
+	): Promise<IConversionReplaceResult> {
+		const id = requireChannelIdHex(channelId);
+		const option = conversionRateOption(satsPerVbyte);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.replaceConversion(id, option);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, REPLACE_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_REPLACE_REFUSED,
 					message
 				);
 			throw err;

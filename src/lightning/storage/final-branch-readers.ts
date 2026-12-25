@@ -128,7 +128,9 @@ export interface IFinalBranchReaders {
 	 */
 	assetConversionParent(
 		channelId: string,
-		digest?: string
+		digest?: string,
+		/** A fee-only replacement (#2241): released candidates of the parent stay. */
+		replacing?: boolean
 	): IAssetConversionParent;
 	/**
 	 * Append a conversion's attempt record (#2151 Step 4a) and return its
@@ -218,6 +220,8 @@ export interface IFinalBranchReaders {
 	): void;
 	/** Close a reverted conversion's open attempt record at `sequence` with the revert's reason (v1.1 item 1). */
 	closeRevertedConversionAttempt(channelId: string, sequence: number): void;
+	/** Close a released candidate's open record before its replacement's opens (#2241). */
+	closeReplacedConversionAttempt(channelId: string, sequence: number): void;
 	/** The channel's reverted conversions, read tolerantly behind the row count (v1.1 item 6). */
 	revertedConversions(channelId: string): IRevertedConversion[];
 	/** Append `conversion-revert-told` (section 4); false when already written. */
