@@ -1203,27 +1203,31 @@ export class WalletFundingProvider implements IFundingProvider {
 
 	/**
 	 * What buildFundingTransaction would pay in fees for the same arguments
-	 * (IFundingProvider.quoteFundingFee). Only reads the wallet: it takes no
-	 * selection lock and pledges nothing, so a peer asking for swap quotes
-	 * cannot hold up a selection or move a reservation.
+	 * (IFundingProvider.quoteFundingFee). It prunes under the selection lock,
+	 * as the build does, since a coin whose pledge has expired is one the build
+	 * would spend. It reserves nothing for the quote.
 	 */
 	async quoteFundingFee(
 		address: string,
 		amountSats: bigint,
 		satsPerByte: number
 	): Promise<bigint | null> {
-		const priced = this.wallet.getFeeInfo?.({
-			satsPerByte,
-			transaction: {
-				outputs: [{ address, value: Number(amountSats), index: 0 }]
-			}
+		return this.runSelection(async () => {
+			await this.prunePledges();
+			const priced = this.wallet.getFeeInfo?.({
+				satsPerByte,
+				transaction: {
+					outputs: [{ address, value: Number(amountSats), index: 0 }]
+				}
+			});
+			if (!priced || priced.isErr()) return null;
+			const fee = (
+				priced as IResultOk<{ totalFee: number; satsPerByte: number }>
+			).value;
+			// A capped rate means the send is refused at this one.
+			if (fee.satsPerByte !== satsPerByte) return null;
+			return BigInt(fee.totalFee);
 		});
-		if (!priced || priced.isErr()) return null;
-		const fee = (priced as IResultOk<{ totalFee: number; satsPerByte: number }>)
-			.value;
-		// A capped rate means the send is refused at this one.
-		if (fee.satsPerByte !== satsPerByte) return null;
-		return BigInt(fee.totalFee);
 	}
 
 	async buildFundingTransaction(

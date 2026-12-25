@@ -247,7 +247,9 @@ FUNDING  attempt counted, then the funding transaction built by the wallet at
          the quoted rate, verified to pay the contract exactly, then its bytes
          recorded; a row with bytes never builds a second transaction. A live
          estimate over maxFundingRateMultiple (default 2, node config
-         swaps.timeouts) times the quoted rate fails the swap instead
+         swaps.timeouts) times the quoted rate fails the swap instead. That
+         estimate is read before maxFeeRateSatPerVbyte caps it, and a quote
+         already past the bound is refused
 FUNDING_BROADCAST inputs pledged, bytes broadcast (retried per block on failure)
 FUNDED   funding confirmed to fundingConfirmations
 CLAIMED  a claim spend with a verified preimage at ANY depth, mempool included;

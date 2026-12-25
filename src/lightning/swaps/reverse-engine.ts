@@ -649,8 +649,14 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		minerFeeSat: bigint;
 		totalFeeSat: bigint;
 	} | null> {
-		const feeRate = await this.safeEstimate(this.config.fundingFeeTargetBlocks);
-		if (feeRate === null) return null;
+		const live = await this.safeEstimate(
+			this.config.fundingFeeTargetBlocks,
+			false
+		);
+		if (live === null) return null;
+		const feeRate = Math.min(live, this.config.maxFeeRateSatPerVbyte);
+		// Capped this far under the market, the swap would fail once paid.
+		if (live > feeRate * this.config.maxFundingRateMultiple) return null;
 		const minerFeeSat =
 			(await this.walletFundingFee(amountSat, feeRate)) ??
 			this.estimatedFundingFee(feeRate);
@@ -699,11 +705,14 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		return BigInt(Math.ceil(feeRate * fundingVbytes));
 	}
 
-	private async safeEstimate(targetBlocks: number): Promise<number | null> {
+	private async safeEstimate(
+		targetBlocks: number,
+		clamp = true
+	): Promise<number | null> {
 		try {
 			const rate = await this.deps.estimateFee(targetBlocks);
 			if (rate === null || !(rate > 0)) return null;
-			return Math.min(rate, this.config.maxFeeRateSatPerVbyte);
+			return clamp ? Math.min(rate, this.config.maxFeeRateSatPerVbyte) : rate;
 		} catch {
 			return null;
 		}
@@ -788,7 +797,10 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		}
 		const fee = await this.quoteFee(req.amountSat);
 		if (!fee)
-			return refuse(SwapRefusalReason.CHAIN_UNAVAILABLE, 'no fee estimate');
+			return refuse(
+				SwapRefusalReason.CHAIN_UNAVAILABLE,
+				'no usable fee estimate'
+			);
 		const verdict = evaluateSwapExposure(this.config.exposure, {
 			resolutionConfirmations: this.config.resolutionConfirmations,
 			direction: 'reverse',
@@ -903,7 +915,10 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		}
 		const fee = await this.quoteFee(req.onchainAmountSat);
 		if (!fee)
-			return refuse(SwapRefusalReason.CHAIN_UNAVAILABLE, 'no fee estimate');
+			return refuse(
+				SwapRefusalReason.CHAIN_UNAVAILABLE,
+				'no usable fee estimate'
+			);
 		if (fee.totalFeeSat > req.maxTotalFeeSat) {
 			return refuse(
 				SwapRefusalReason.FEE_CEILING,
@@ -1634,7 +1649,11 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 			if (counted.outcome !== 'applied') return;
 			current = counted.record!;
 			const feeRate = this.quotedFundingRate(current);
-			const live = await this.safeEstimate(this.config.fundingFeeTargetBlocks);
+			// Uncapped: the rate cap would hide a rise past the bound.
+			const live = await this.safeEstimate(
+				this.config.fundingFeeTargetBlocks,
+				false
+			);
 			if (
 				live !== null &&
 				live > feeRate * this.config.maxFundingRateMultiple

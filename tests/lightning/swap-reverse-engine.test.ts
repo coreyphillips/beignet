@@ -665,7 +665,7 @@ describe('Reverse swap provider engine (issue #737)', function () {
 			return { h, rates };
 		}
 
-		/** Create at 2 sat/vB, move the live estimate, then pay the hold. */
+		/** Create at the current rate, move the live estimate, then pay the hold. */
 		async function payAt(
 			h: ISwapHarness,
 			liveRate: number | null
@@ -747,6 +747,30 @@ describe('Reverse swap provider engine (issue #737)', function () {
 				expect(h.chain.broadcasts).to.have.length(0);
 				expect(h.holds.cancelled).to.deep.equal([r.paymentHashHex]);
 				expect(names(h)).to.include('swap:failed');
+			}
+		});
+
+		it('fails the swap on a live rate the fee cap would bring back inside the bound', async function () {
+			const { h, rates } = await pricedHarness(async () => 442n);
+			h.feeRate = 100;
+			const r = await payAt(h, 400);
+			expect(r.state).to.equal('FAILED');
+			expect(r.failureReason).to.equal(
+				'funding rate moved from 100 to 400 sat/vB since the quote'
+			);
+			expect(rates).to.deep.equal([]);
+			expect(h.holds.cancelled).to.deep.equal([r.paymentHashHex]);
+		});
+
+		it('quotes at the fee cap only while the live rate is within the bound of it', async function () {
+			const { h, rates } = await pricedHarness(async () => 442n);
+			h.feeRate = 400;
+			expect((await payAt(h, 400)).state).to.equal('FUNDING_BROADCAST');
+			expect(rates).to.deep.equal([200]);
+			h.feeRate = 401;
+			for (const answer of [await quote(h), await create(h, clientSwap())]) {
+				expect(answer.accepted).to.equal(false);
+				expect(answer.reason).to.equal(SwapRefusalReason.CHAIN_UNAVAILABLE);
 			}
 		});
 

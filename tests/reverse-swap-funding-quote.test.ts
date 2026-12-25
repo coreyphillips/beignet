@@ -183,6 +183,8 @@ describe("Reverse swap quotes at the wallet's price of the funding (#2263)", fun
 		addressType?: EAddressType;
 		prefer?: ECoinSelectPreference;
 		freezeFirst?: boolean;
+		/** Coins at the end of the list under a pledge that has expired. */
+		expiredPledges?: number;
 		ins: number;
 		outs: number;
 	}> = [
@@ -238,6 +240,14 @@ describe("Reverse swap quotes at the wallet's price of the funding (#2263)", fun
 			freezeFirst: true,
 			ins: 1,
 			outs: 2
+		},
+		{
+			name: 'coins whose pledges have expired',
+			values: [60_000, ...Array(11).fill(5_000)],
+			rate: 3.5,
+			expiredPledges: 11,
+			ins: 12,
+			outs: 2
 		}
 	];
 	for (const c of cases) {
@@ -253,6 +263,20 @@ describe("Reverse swap quotes at the wallet's price of the funding (#2263)", fun
 						index: 0
 					});
 					if (frozen.isErr()) throw frozen.error;
+				}
+				if (c.expiredPledges) {
+					for (const coin of coins.slice(-c.expiredPledges)) {
+						const pledged = await wallet.freezeUtxo({
+							txid: coin.tx_hash,
+							index: 0,
+							tag: 'funding-pledge'
+						});
+						if (pledged.isErr()) throw pledged.error;
+						const entry = wallet
+							.listFrozenUtxos()
+							.find((f) => f.tx_hash === coin.tx_hash)!;
+						entry.frozenAt = Date.now() - 11 * 60_000;
+					}
 				}
 				const h = await engineOver(wallet, c.rate);
 				try {
@@ -280,15 +304,15 @@ describe("Reverse swap quotes at the wallet's price of the funding (#2263)", fun
 	}
 
 	it('prices without staging or freezing anything in the wallet', async () => {
-		const { wallet } = setCoins([12_000, 12_000]);
+		const { wallet, coins } = setCoins([12_000, 12_000]);
 		await wallet.transaction.resetSendTransaction();
-		const frozen = wallet.listFrozenUtxos().length;
 		const h = await engineOver(wallet, 2);
 		try {
 			await quote(h);
 			expect(wallet.transaction.data.inputs).to.have.length(0);
 			expect(wallet.transaction.data.outputs).to.have.length(0);
-			expect(wallet.listFrozenUtxos()).to.have.length(frozen);
+			for (const coin of coins)
+				expect(wallet.isUtxoFrozen(coin.tx_hash, coin.tx_pos)).to.equal(false);
 		} finally {
 			h.engine.stop();
 		}
