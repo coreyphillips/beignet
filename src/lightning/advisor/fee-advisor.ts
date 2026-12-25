@@ -4,6 +4,8 @@
  * Pure analysis -- no side effects or network calls.
  */
 
+import { sizeFloorVbytes } from '../../wallet/constants';
+
 export type FeeTrend = 'RISING' | 'FALLING' | 'STABLE';
 export type FeeRecommendation = 'OPEN_NOW' | 'WAIT' | 'NEUTRAL';
 
@@ -66,7 +68,10 @@ export class FeeAdvisor {
 			trend,
 			percentile,
 			recommendation,
-			estimatedOpenChannelCostSats: Math.ceil(current * OPEN_CHANNEL_VBYTES),
+			// The wallet prices the funding send at no less than its size floor.
+			estimatedOpenChannelCostSats: Math.ceil(
+				current * Math.max(OPEN_CHANNEL_VBYTES, sizeFloorVbytes(current))
+			),
 			sampleCount: this.samples.length,
 			minSatPerVbyte: min,
 			maxSatPerVbyte: max,

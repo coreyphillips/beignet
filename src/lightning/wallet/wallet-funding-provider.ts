@@ -156,6 +156,17 @@ export interface IWalletLike {
 		satsPerByte?: number;
 		broadcast?: boolean;
 	}): Promise<IResult>;
+	/**
+	 * Price a send without staging it, on the coins `send` would select. Ok
+	 * with { totalFee, satsPerByte }, where satsPerByte is lower than asked
+	 * when `send` would refuse the asked rate.
+	 */
+	getFeeInfo?(params: {
+		satsPerByte?: number;
+		transaction?: {
+			outputs: Array<{ address: string; value: number; index: number }>;
+		};
+	}): IResult;
 	electrum: {
 		broadcastTransaction(params: {
 			rawTx: string;
@@ -1188,6 +1199,31 @@ export class WalletFundingProvider implements IFundingProvider {
 			this.pledged.set(key, 0);
 			this.renewedPledges.delete(key);
 		}
+	}
+
+	/**
+	 * What buildFundingTransaction would pay in fees for the same arguments
+	 * (IFundingProvider.quoteFundingFee). Only reads the wallet: it takes no
+	 * selection lock and pledges nothing, so a peer asking for swap quotes
+	 * cannot hold up a selection or move a reservation.
+	 */
+	async quoteFundingFee(
+		address: string,
+		amountSats: bigint,
+		satsPerByte: number
+	): Promise<bigint | null> {
+		const priced = this.wallet.getFeeInfo?.({
+			satsPerByte,
+			transaction: {
+				outputs: [{ address, value: Number(amountSats), index: 0 }]
+			}
+		});
+		if (!priced || priced.isErr()) return null;
+		const fee = (priced as IResultOk<{ totalFee: number; satsPerByte: number }>)
+			.value;
+		// A capped rate means the send is refused at this one.
+		if (fee.satsPerByte !== satsPerByte) return null;
+		return BigInt(fee.totalFee);
 	}
 
 	async buildFundingTransaction(

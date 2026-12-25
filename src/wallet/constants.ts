@@ -67,8 +67,9 @@ export const TRANSACTION_DEFAULTS = {
  * TRANSACTION_DEFAULTS.recommendedBaseFee (256 vB) below 2 sat/vB, and none
  * from 2 sat/vB up. Coin selection prices its candidate sets on it, and
  * pricing pads a smaller send to it unless skipsSizeFloor spares the send
- * (src/transaction/pricing.ts). A reverse swap quotes its funding send on
- * it too (issue #2249).
+ * (src/transaction/pricing.ts). The fee advisor's channel-open cost reads it
+ * too, and so does a reverse swap's quote when the wallet has no price for
+ * the funding (issues #2249 and #2263).
  * @param {number} satsPerByte
  * @returns {number}
  */
