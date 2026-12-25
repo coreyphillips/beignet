@@ -6307,11 +6307,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		contained((): void => this.assetOpening?.reconnect(peerPubkey));
 		contained((): void => this.assetSplice?.reconnected(peerPubkey));
 		contained((): void => {
-			void this.assetSpliceConfirmation
-				?.reconnected(peerPubkey)
+			const confirmation = this.assetSpliceConfirmation;
+			if (!confirmation) return;
+			void confirmation
+				.reconnected(peerPubkey)
 				.catch((error): void =>
 					this.emitContained('error', null, error.message)
-				);
+				)
+				// The reconnect's re-proof is followed by no report: its end
+				// settles the gate, as a receive's and a retry's do (#2300,
+				// #2333). The gate's own rule applies, so a proof still in its
+				// lookup keeps it closed, and an evaluation that changes nothing
+				// wakes nothing.
+				.then((): void => {
+					for (const id of confirmation.channelsOf(peerPubkey))
+						this.settleAssetSpliceDepth(id);
+				});
 		});
 		contained((): void => {
 			void this.conversionLock

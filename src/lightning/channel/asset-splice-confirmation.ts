@@ -570,6 +570,13 @@ export class AssetSpliceConfirmationCoordinator {
 					);
 			}
 	}
+	/** The channels with an entry of this peer (#2333). */
+	channelsOf(peer: string): Set<string> {
+		const ids = new Set<string>();
+		for (const e of this.entries.values())
+			if (e.peer === peer) ids.add(e.terms.channelId);
+		return ids;
+	}
 	disconnected(peer: string): void {
 		// The independent chain watch still establishes which funding can be spent offline.
 		for (const e of this.entries.values())
