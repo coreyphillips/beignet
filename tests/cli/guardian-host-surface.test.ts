@@ -70,7 +70,9 @@ function portOf(daemon: IStartedDaemon): number {
 async function freePort(): Promise<number> {
 	return new Promise((resolve) => {
 		const probe = net.createServer();
-		probe.listen(0, '127.0.0.1', () => {
+		// The address the daemon binds: a port free on loopback alone can still
+		// be taken there.
+		probe.listen(0, '0.0.0.0', () => {
 			const port = (probe.address() as AddressInfo).port;
 			probe.close(() => resolve(port));
 		});
