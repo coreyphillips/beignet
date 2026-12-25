@@ -89,12 +89,26 @@ describe('The fundings a start broadcasts again (#2172)', function () {
 			manager.restoreFinalOpeningBroadcasts();
 			await settleLong(p);
 			expect(sent(), 'both in the chain').to.not.include(opening);
+			// An empty reply to the block before comes once a new tip lists both.
+			const lookup = backend.getScriptHashHistory.bind(backend);
+			const late: (() => void)[] = [];
+			backend.getScriptHashHistory = (hash): ReturnType<typeof lookup> =>
+				hash === parentHash
+					? new Promise((done) => late.push(() => done([])))
+					: lookup(hash);
+			await block(PAIR_HEIGHT + 1);
+			expect(late).to.not.have.length(0);
+			backend.getScriptHashHistory = lookup;
+			backend.newBlock(PAIR_HEIGHT + 2);
+			for (const reply of late) reply();
+			await settleLong(p);
+			expect(sent(), 'a reply from before the tip').to.not.include(opening);
 			backend.setHistory(parentHash, []);
 			backend.setHistory(computeScriptHash(child.outs[childIndex].script), []);
-			await block(PAIR_HEIGHT + 1);
-			await block(PAIR_HEIGHT + 2);
+			await block(PAIR_HEIGHT + 3);
+			await block(PAIR_HEIGHT + 4);
 			expect(sent().filter((txid) => txid === opening)).to.have.length(1);
-			const height = PAIR_HEIGHT + 3;
+			const height = PAIR_HEIGHT + 5;
 			backend.setHistory(parentHash, [{ txid: opening, height }]);
 			backend.coins.set(parentHash, [
 				{

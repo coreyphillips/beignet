@@ -4330,6 +4330,7 @@ export class ChainWatcher extends EventEmitter {
 		if (superseded()) return;
 		if (
 			watched.finalFundingValueSat !== undefined &&
+			scanObservation === this.tipObservation &&
 			!history.some((entry) => entry.txid === outpoint.txid)
 		)
 			this.channelManager.finalFundingMissing?.(idHex, outpoint.txid);

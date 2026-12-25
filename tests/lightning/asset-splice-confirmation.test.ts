@@ -641,6 +641,45 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			expect(spendable()).to.equal(true);
 			expect(refreshing()).to.equal(false);
 		});
+		it('keeps no caller of a check whose tip has passed', async () => {
+			const observe = manager.observeAssetSpliceFunding.bind(manager);
+			let open = 0;
+			manager.observeAssetSpliceFunding = async (...args): Promise<void> => {
+				open++;
+				await observe(...args).finally(() => open--);
+			};
+			await watch();
+			for (let height = 23; height < 40; height++) await block(height);
+			expect(asked).to.equal(1);
+			expect(open, 'the call out and the latest check').to.equal(2);
+			await answer();
+			await answer();
+			expect(open).to.equal(0);
+			expect(errors).to.deep.equal([]);
+		});
+		it('keeps the refresh open when the peer reconnects before its step runs', async () => {
+			await peerLocks();
+			await watch();
+			await answer();
+			const refreshing = (): boolean =>
+				manager['finalFundingChecks'].get(
+					f.id + '/' + txid + ':' + outputIndex
+				)?.() === true;
+			for (const height of [23, 24]) {
+				manager.handleNewBlock(height);
+				await block(height);
+			}
+			void manager['assetSpliceConfirmation']!.reconnected(
+				f.devices[1].party.binding.nodeId
+			);
+			await tick();
+			expect(refreshing()).to.equal(true);
+			await answer();
+			expect(refreshing(), 'the passed block answers').to.equal(true);
+			await answer();
+			expect(refreshing()).to.equal(false);
+			expect(available()).to.equal(true);
+		});
 		it('keeps the depth of an adopted splice while it verifies again, and drops it once it refuses', async () => {
 			const transport = manager['finalTransport']!;
 			let resumed = 0;
@@ -728,7 +767,11 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 				watcher.stop();
 				await watcher.start();
 				backend.newBlock(24);
-				await watch();
+				// As the node wires it and starts again.
+				manager.on('watch:final-opening', (...args) => {
+					void watcher.watchFinalFundingOutput(...args);
+				});
+				manager.restoreFinalOpeningBroadcasts();
 				await tick();
 				expect(asked).to.equal(2);
 				if (lost === 'verification') await answer();

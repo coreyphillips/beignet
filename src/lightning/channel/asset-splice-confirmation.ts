@@ -72,8 +72,12 @@ interface Entry {
 	sent?: string;
 	/** The wallet's steps run one at a time. */
 	chain: Promise<void>;
-	/** The one step waiting its turn: a newer observation takes its place and shares its promise. */
-	pending?: { step: () => Promise<void>; promise: Promise<void> };
+	/** The one step waiting its turn: a newer observation takes its place. */
+	pending?: {
+		step: () => Promise<void>;
+		current: () => boolean;
+		settle: (end?: Promise<void>) => void;
+	};
 	/** The wallet call still out. */
 	asking?: { method: keyof IAssetSpliceConfirmationProvider };
 	/** The proved observation whose wallet steps have not ended. */
@@ -126,7 +130,11 @@ export class AssetSpliceConfirmationCoordinator {
 		);
 		return { head, locks };
 	}
-	private register(e: IAssetSpliceExitProofs, peer: string): void {
+	private register(
+		e: IAssetSpliceExitProofs,
+		peer: string,
+		start: boolean
+	): void {
 		const b = e.candidate,
 			id = e.channelId;
 		const terms = {
@@ -145,6 +153,7 @@ export class AssetSpliceConfirmationCoordinator {
 				existing.terms.minimumDepth !== terms.minimumDepth
 			)
 				throw new Error('Conflicting watch for the same splice funding');
+			if (start) this.watch(id, b.funding, terms.minimumDepth);
 			return;
 		}
 		const parent = e.parent.fundingTxid + ':' + e.parent.outputIndex;
@@ -215,8 +224,10 @@ export class AssetSpliceConfirmationCoordinator {
 	 * channel's entries of an earlier era go first, as a start drops them, so
 	 * a call once a record adopted a conversion leaves none of them to ask
 	 * the wallet, send `splice_locked` or write a lock row (v1.1 item 18).
+	 * `start`: the chain watcher started and holds no watch, so an entry kept
+	 * from before is watched again.
 	 */
-	restore(id?: string): void {
+	restore(id?: string, start = false): void {
 		if (!this.store.canSpliceDualFundedAssets) return;
 		for (const channel of id
 			? [id]
@@ -239,7 +250,7 @@ export class AssetSpliceConfirmationCoordinator {
 					!era.some((r): boolean => r.candidate.fundingTxid === e.terms.txid)
 				)
 					this.entries.delete(k);
-			for (const e of era) this.register(e, session.peer);
+			for (const e of era) this.register(e, session.peer, start);
 		}
 	}
 	/**
@@ -476,7 +487,7 @@ export class AssetSpliceConfirmationCoordinator {
 				if (confirmed) e.mempoolParentCurrent = live;
 			}
 			proved?.();
-			return this.queued(e, () => this.verified(e, ticket, live));
+			return this.queued(e, current, () => this.verified(e, ticket, live));
 		}
 		const anchor = await prove(e.sample.height, {
 			store: this.store,
@@ -502,7 +513,9 @@ export class AssetSpliceConfirmationCoordinator {
 		e.lock.observeChain(anchor);
 		e.unanswered = ticket;
 		proved?.();
-		return this.queued(e, () => this.verified(e, ticket, live, anchor));
+		return this.queued(e, current, () =>
+			this.verified(e, ticket, live, anchor)
+		);
 	}
 
 	/** The entry's next step waits for none before it. */
@@ -516,7 +529,11 @@ export class AssetSpliceConfirmationCoordinator {
 	 * Run `step` after the entry's earlier one. A wallet that does not answer
 	 * then holds one call and one waiting step, however many blocks pass.
 	 */
-	private queued(e: Entry, step: () => Promise<void>): Promise<void> {
+	private queued(
+		e: Entry,
+		current: () => boolean,
+		step: () => Promise<void>
+	): Promise<void> {
 		// The verification still out is of a block the funding has left, so the
 		// retraction does not wait for it. It does wait for an import, which
 		// would otherwise land after it.
@@ -525,18 +542,26 @@ export class AssetSpliceConfirmationCoordinator {
 			e.lock.state().needsReconciliation
 		)
 			this.release(e);
-		if (e.pending) {
-			e.pending.step = step;
-			return e.pending.promise;
+		let settle!: (end?: Promise<void>) => void;
+		const ended = new Promise<void>((resolve) => (settle = resolve));
+		const waiting = e.pending;
+		if (waiting) {
+			// A check whose tip has passed ends here, or a wallet that never answers
+			// would keep one caller for each. A check still current was replaced by a
+			// peer's lock or reconnect, and its refresh lasts until the wallet's answer.
+			waiting.settle(waiting.current() ? ended : undefined);
+			Object.assign(waiting, { step, current, settle });
+			return ended;
 		}
-		const pending = { step, promise: Promise.resolve() };
+		const pending = { step, current, settle };
 		e.pending = pending;
-		pending.promise = e.chain.then(() => {
+		e.chain = e.chain.then(() => {
 			if (e.pending === pending) e.pending = undefined;
-			return pending.step();
+			const run = pending.step();
+			pending.settle(run);
+			return run.catch((): void => undefined);
 		});
-		e.chain = pending.promise.catch((): void => undefined);
-		return pending.promise;
+		return ended;
 	}
 
 	/** The wallet's part of an observation: its verification, then the import, the retraction or our lock. */

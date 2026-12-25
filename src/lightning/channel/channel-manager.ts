@@ -13806,7 +13806,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const ids = openings
 			.map((o) => o.channelId)
 			.filter((id) =>
-				contained(id, (): void => this.restoreAssetSpliceWatches(id))
+				contained(
+					id,
+					(): void => this.assetSpliceConfirmation?.restore(id, true)
+				)
 			);
 		// Released conversion candidates (#2151 Step 4c1, 8.3): the watch, and
 		// the rebroadcast of a funded one.
