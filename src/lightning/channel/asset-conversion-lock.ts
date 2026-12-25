@@ -571,8 +571,11 @@ export class ConversionLockCoordinator {
 		try {
 			const st = e.lock.state();
 			// A reconciled entry observes nothing more: its report, rebroadcast
-			// and retraction run (6.3, v1.2 item 3).
+			// and retraction run (6.3, v1.2 item 3). The sample that reconciled
+			// it goes with the candidate, or `sampled` would answer for a block
+			// the candidate has left.
 			if (st.needsReconciliation) {
+				if (height === undefined || height <= 0) e.sample = undefined;
 				if (current()) await this.settled(e);
 				return;
 			}
@@ -729,8 +732,9 @@ export class ConversionLockCoordinator {
 	/**
 	 * The candidate as this side holds it signed, once per process (6.3,
 	 * v1.1 item 9); a side with none sends nothing, and none goes once its
-	 * stuck row is on disk, since one of its inputs is spent 6 deep (#2151
-	 * Step 6c2, v1.1 item 9). A stuck read that throws counts as none.
+	 * stuck or parent-close row is on disk, since one of its inputs is spent
+	 * 6 deep (#2151 Step 6c2, v1.1 item 9). A read that throws counts as
+	 * neither.
 	 */
 	private rebroadcast(e: IEntry): void {
 		if (e.rebroadcast) return;
@@ -738,7 +742,7 @@ export class ConversionLockCoordinator {
 		let raw: string | undefined;
 		try {
 			const r = this.readers().reconciledConversion(e.id);
-			if (r?.stuck && r.candidate === e.terms.txid) return;
+			if ((r?.stuck || r?.parentClosed) && r.candidate === e.terms.txid) return;
 		} catch {
 			// Sent as before.
 		}

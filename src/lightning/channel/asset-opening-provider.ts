@@ -526,7 +526,11 @@ export interface IAssetConversionHost {
 	 *   `localInput` is false. Release what you reserved, and keep the
 	 *   candidate's exits, proofs and receipts and, from an asset parent,
 	 *   what `recoverOutput` needs for the close's outputs. The channel is
-	 *   closed: it goes on in neither type.
+	 *   closed: it goes on in neither type. Since #2278 it comes for an
+	 *   adopted conversion too, when the candidate left the chain after its
+	 *   adoption (after `retractConversionFunding`): the candidate can never
+	 *   confirm, so the inputs you signed are yours again, also when
+	 *   `confirmConversionFunding` came.
 	 * - `'stuck'`: The adopted candidate left the chain after its adoption
 	 *   (after `retractConversionFunding`; `confirmConversionFunding` may
 	 *   never have come), and a conflict 6 blocks deep spends one of its
@@ -775,7 +779,7 @@ export interface IConversionStatus {
 	bumpTxid?: string;
 	/** This side's recorded cancel, in any state after it. */
 	cancelTxid?: string;
-	/** From the records: the conversion holds the channel, so it is listed ERRORED (after a reconcile, also once stuck, or a reverted candidate's residual, an earlier conversion's too). */
+	/** From the records: the conversion holds the channel, so it is listed ERRORED (after a reconcile, also once stuck or parent-closed, or a reverted candidate's residual, an earlier conversion's too). */
 	held?: true;
 	/** `reverted` only: the reverted candidate confirmed later. */
 	revertedConfirmed?: true;

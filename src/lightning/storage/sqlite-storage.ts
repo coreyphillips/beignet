@@ -5306,8 +5306,10 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * A close of the released candidate's parent reached 6 blocks deep
 	 * (#2151 Step 6c2, section 2.2): `conversion-parent-closed`, read
-	 * strictly and refused for a reverted or adopted digest and for anything
-	 * the parser refuses (another close once one is on disk among them).
+	 * strictly and refused for a reverted digest and for anything the parser
+	 * refuses (another close, or a stuck row, once one is on disk among
+	 * them). An adopted digest is refused until its `reconcile` is on disk
+	 * (#2278): only then is the candidate known to have left the chain.
 	 * False, with nothing appended, for an identical repeat.
 	 */
 	private recordConversionParentClosed(
@@ -5317,7 +5319,10 @@ export class SqliteStorage implements IStorageBackend {
 	): boolean {
 		const found = this.conversionForWrite(channelId, digest);
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
-		if (this.conversionAdopted(channelId, found))
+		if (
+			this.conversionAdopted(channelId, found) &&
+			!found.locks.some((l): boolean => l.kind === 'reconcile')
+		)
 			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.parentAdopted);
 		const known = found.parentClosed;
 		if (known?.closeTxid === close.txid && known.height === close.height)
@@ -5336,8 +5341,9 @@ export class SqliteStorage implements IStorageBackend {
 	 * After an adoption a reorganisation undid, a conflict 6 blocks deep on
 	 * one of the candidate's own inputs (#2151 Step 6c2, section 3.2):
 	 * `conversion-stuck`, refused for a digest no record adopts with
-	 * `reconcile` on disk and for anything the parser refuses. False, with
-	 * nothing appended, once a stuck row is on disk.
+	 * `reconcile` on disk, for a parent-closed one and for anything the
+	 * parser refuses. False, with nothing appended, once a stuck row is on
+	 * disk.
 	 */
 	private recordConversionStuck(
 		channelId: string,
@@ -5350,6 +5356,8 @@ export class SqliteStorage implements IStorageBackend {
 			!this.conversionAdopted(channelId, found)
 		)
 			throw new Error(CONVERSION_STUCK_TEXTS.notStuck);
+		if (found.parentClosed)
+			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.ended);
 		if (found.stuck) return false;
 		this.appendCheckedConversionEvent(channelId, {
 			kind: 'conversion-stuck',
@@ -5444,6 +5452,7 @@ export class SqliteStorage implements IStorageBackend {
 			(x): boolean => x.digest === digest
 		);
 		if (!c?.released || !c.funding) return null;
+		const adopted = this.conversionAdopted(channelId, c);
 		return {
 			locks: c.locks.map(
 				(event, i): { event: IAssetSpliceLockEvent; blockHeight?: number } => ({
@@ -5455,10 +5464,11 @@ export class SqliteStorage implements IStorageBackend {
 			),
 			...(c.confirmed && { confirmed: { ...c.confirmed } }),
 			// A parent-closed one reads as dropped too (#2151 Step 6c2,
-			// section 2.2).
-			dropped: c.dropped || !!c.reverted || !!c.parentClosed,
+			// section 2.2), unless it was adopted (#2278): its entry still owes
+			// the host the retraction of its confirmation, as a stuck one's does.
+			dropped: c.dropped || !!c.reverted || (!!c.parentClosed && !adopted),
 			minimumDepth: c.candidate.minimumDepth,
-			adopted: this.conversionAdopted(channelId, c)
+			adopted
 		};
 	}
 
@@ -5741,7 +5751,8 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * The reconciled conversion (#2151 Step 6c2, section 3.1), read
 	 * tolerantly behind the row count: its candidate, its release's funding
-	 * and its stuck row once on disk; none when the scope does not read.
+	 * and the row that ended it once on disk; none when the scope does not
+	 * read.
 	 */
 	private reconciledConversion(
 		channelId: string
@@ -5756,7 +5767,8 @@ export class SqliteStorage implements IStorageBackend {
 				candidateIndex: c.candidate.outputIndex,
 				stateNumber: c.stateNumber,
 				funding: copyJson(c.funding),
-				...(c.stuck && { stuck: { ...c.stuck } })
+				...(c.stuck && { stuck: { ...c.stuck } }),
+				...(c.parentClosed && { parentClosed: { ...c.parentClosed } })
 			};
 		} catch {
 			return undefined;
