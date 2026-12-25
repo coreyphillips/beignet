@@ -2,6 +2,7 @@ import {
 	AssetSpliceUpdateTransport,
 	completeAssetSpliceRecoveryHost,
 	hasAssetUpdateHost,
+	OUTSIDE_STORED_OPENING,
 	type IAssetUpdateShutdown
 } from './asset-splice-update-transport';
 import {
@@ -1700,6 +1701,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					(id): string | undefined => this.conversionRefusal(id, true)
 				);
 				if (hasAssetUpdateHost(host)) {
+					// The peer of an update round, whatever the connection's state.
+					const updatePeer = (id: string, peer: string): boolean => {
+						const opening =
+							config.finalOpening!.storage.loadFinalDaemonOpening(id);
+						return (
+							!!opening?.readyExchanged &&
+							!opening.exitToBroadcast &&
+							this.currentAssetType(id, !!opening.session.assetEvidence) &&
+							opening.session.peer === peer &&
+							!!config.localFeatures &&
+							assetSpliceNegotiated(
+								assetType,
+								config.localFeatures,
+								this.peerManager?.getPeer(peer)?.getRemoteInit()?.features
+							)
+						);
+					};
 					// The host's outcomes, while it has the callback (#2187 Step 3b,
 					// section 8).
 					const outcomes = (): IAssetUpdatePaymentsPort['outcome'] =>
@@ -1754,22 +1772,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						},
 						(id, reason) =>
 							this.emitContained('error', Buffer.from(id, 'hex'), reason),
-						(id, peer) => {
-							const opening =
-								config.finalOpening!.storage.loadFinalDaemonOpening(id);
-							return (
-								!!opening?.readyExchanged &&
-								!opening.exitToBroadcast &&
-								this.currentAssetType(id, !!opening.session.assetEvidence) &&
-								opening.session.peer === peer &&
-								!!config.localFeatures &&
-								assetSpliceNegotiated(
-									assetType,
-									config.localFeatures,
-									this.peerManager?.getPeer(peer)?.getRemoteInit()?.features
-								)
-							);
-						},
+						updatePeer,
 						(id) => !!this.assetConversion?.held(id),
 						(id): string | undefined => this.conversionRefusal(id),
 						// The outbox's port (#2187 Step 3b, section 4 with v1.1
@@ -1797,7 +1800,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							return close
 								? { peer: !!close.peerShutdown, signed: !!close.locked }
 								: undefined;
-						}
+						},
+						// A round's message read in the turn of its sender's
+						// reestablish waits for it.
+						(id, peer): boolean =>
+							!!this.finalTransport?.reestablishing(id) && updatePeer(id, peer)
 					);
 					if (recovery && completeAssetCloseHost(host))
 						this.assetClose = new AssetCloseTransport(
@@ -8721,12 +8728,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							type,
 							payload: Buffer.from(payload)
 						});
-					else
-						this.emitContained(
-							'error',
-							wireId,
-							'Message is outside the stored final opening'
-						);
+					else this.emitContained('error', wireId, OUTSIDE_STORED_OPENING);
 					return;
 				}
 				if (

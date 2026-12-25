@@ -115,6 +115,14 @@ export const ASSET_UPDATE_SHUTDOWN_TEXTS = {
 	adds: 'Asset channel is closing: no HTLC is added',
 	signed: 'Asset channel close is signed: no update is made'
 } as const;
+/** The report of a message no stored opening or round takes. */
+export const OUTSIDE_STORED_OPENING =
+	'Message is outside the stored final opening';
+/**
+ * What the peer sent before this side read its reestablish: a frame of this
+ * transport, a whole `commitment_signed` batch, or a `revoke_and_ack`.
+ */
+type Early = { frame: Buffer } | { batch: Buffer[] } | { revocation: Buffer };
 /** The update host, with the payments declaration and pre-check it may have (#2187 Step 3a, section 2). */
 type UpdateHost = IAssetSpliceUpdateHost &
 	Partial<
@@ -124,6 +132,8 @@ type UpdateHost = IAssetSpliceUpdateHost &
 		>
 	>;
 const limit = 20;
+/** The most messages kept for a channel's reestablish. */
+const EARLY_MESSAGES = 160;
 const phaseLimit = (phase: Phase) =>
 	phase === 'layout'
 		? 65536
@@ -255,10 +265,16 @@ export class AssetSpliceUpdateTransport {
 			receiver: AssetOpenObjectReceiver;
 		}
 	>();
+	/** What waits for the peer's reestablish, in arrival order (#2327). */
 	private early = new Map<
 		string,
-		{ peer: string; frames: Buffer[]; bytes: number }
+		{ peer: string; messages: Early[]; bytes: number }
 	>();
+	/**
+	 * Channels whose resume, or a message kept for it, still waits in the
+	 * queue: a BOLT message read now finds its session at its turn (#2327).
+	 */
+	private resuming = new Map<string, { peer: string }>();
 	private batches = new Map<
 		string,
 		{ id: string; size: number; parts: Buffer[] }
@@ -359,7 +375,16 @@ export class AssetSpliceUpdateTransport {
 			id: string
 		) => IAssetUpdateShutdown | undefined = ():
 			| IAssetUpdateShutdown
-			| undefined => undefined
+			| undefined => undefined,
+		/**
+		 * Every condition of `channel` holds for this peer but the
+		 * connection's, which has not yet read the peer's
+		 * channel_reestablish (#2327).
+		 */
+		private readonly reestablishing: (
+			id: string,
+			peer: string
+		) => boolean = () => false
 	) {}
 	/** A recorded close hands back this side's adds no commitment holds. Never throws. */
 	shutdown(id: string): void {
@@ -1190,29 +1215,50 @@ export class AssetSpliceUpdateTransport {
 		return true;
 	}
 
+	/** Kept for the peer's reestablish behind what came before it, or reported when the store is full. */
+	private keep(id: string, peer: string, message: Early, bytes: number): void {
+		const early = this.early.get(id) ?? { peer, messages: [], bytes: 0 };
+		if (
+			early.peer !== peer ||
+			early.messages.length >= EARLY_MESSAGES ||
+			early.bytes + bytes > ASSET_OPEN_OBJECT_LIMIT
+		) {
+			this.report(id, 'Too many asset update frames before reestablishment');
+			return;
+		}
+		early.messages.push(message);
+		early.bytes += bytes;
+		this.early.set(id, early);
+	}
+
+	/**
+	 * The session a peer's BOLT message is for, read at the message's turn in
+	 * the queue. It is the one there when the message came; while the resume
+	 * waits there is none yet, and it is the one the resume, or a frame ahead
+	 * of the message, opened on the same connection. With no round to open,
+	 * the message is reported as the dispatch reports it (#2327).
+	 */
+	private sessionFor(id: string, peer: string): () => Session | undefined {
+		const s = this.sessions.get(id);
+		if (s || !this.resuming.has(id))
+			return () => (this.sessions.get(id) === s ? s : undefined);
+		const current = this.connectionCurrent(id, peer);
+		return () => {
+			if (!current()) return undefined;
+			const opened = this.sessions.get(id);
+			if (!opened) this.report(id, OUTSIDE_STORED_OPENING);
+			return opened;
+		};
+	}
+
 	custom(peer: string, raw: Buffer) {
 		if (raw.length < 114) return;
 		const id = raw.subarray(0, 32).toString('hex'),
 			p = this.channel(id);
 		if (p?.peer !== peer) {
 			// Authenticated Noise peers can send immediately after their own reestablish finishes.
-			if (!p && this.knownPeer(id, peer)) {
-				const pending = this.early.get(id) ?? { peer, frames: [], bytes: 0 };
-				if (
-					pending.peer !== peer ||
-					pending.frames.length >= 160 ||
-					pending.bytes + raw.length > ASSET_OPEN_OBJECT_LIMIT
-				) {
-					this.report(
-						id,
-						'Too many asset update frames before reestablishment'
-					);
-					return;
-				}
-				pending.frames.push(Buffer.from(raw));
-				pending.bytes += raw.length;
-				this.early.set(id, pending);
-			}
+			if (!p && this.knownPeer(id, peer))
+				this.keep(id, peer, { frame: Buffer.from(raw) }, raw.length);
 			return;
 		}
 		const height = raw.readBigUInt64BE(32),
@@ -1400,42 +1446,26 @@ export class AssetSpliceUpdateTransport {
 			active.parts.push(Buffer.from(raw));
 			if (active.parts.length === active.size) {
 				this.batches.delete(peer);
-				const s = this.sessions.get(id);
-				void this.run(id, async () => {
-					if (!s || this.sessions.get(id) !== s || s.completed) return;
-					const previousHeight = BigInt(s.entry.height) - 1n;
-					const previous =
-						previousHeight > 0n &&
-						assetUpdateHistory(this.runtime.storage, id).states.get(
-							previousHeight
-						)?.peerCommitments;
-					if (
-						previous &&
-						previous.length === active.parts.length &&
-						previous.every(
-							(wire, i) => wire === active.parts[i].toString('hex')
-						)
-					)
-						return;
-					if (!s.batch || active.size !== s.batch.fundingCount)
-						throw Error(
-							'Asset commitment batch does not cover the elected funding set'
-						);
-					if (
-						s.peerFrames.length &&
-						!s.peerFrames.every((wire, i) => wire.equals(active.parts[i]))
-					)
-						throw Error('Conflicting asset commitment batch replay');
-					s.peerFrames = active.parts;
-					const p = this.channel(id);
-					if (p?.peer === peer) await this.drive(s, p);
-				}).catch((err): void => this.failed(id, err));
+				// Begun before the peer's reestablish is read, it may end after.
+				if (this.reestablishing(id, peer))
+					this.keep(
+						id,
+						peer,
+						{ batch: active.parts },
+						active.parts.reduce((n, wire): number => n + wire.length, 0)
+					);
+				else this.takeBatch(peer, id, active.parts);
 			}
 			return true;
 		}
 		if (type !== M.START_BATCH || raw.length < 32) return false;
 		const id = raw.subarray(0, 32).toString('hex');
-		if (this.channel(id)?.peer !== peer || !this.sessions.has(id)) return false;
+		if (
+			this.channel(id)?.peer === peer
+				? !this.sessions.has(id) && !this.resuming.has(id)
+				: !this.reestablishing(id, peer)
+		)
+			return false;
 		try {
 			const m = decodeStartBatchMessage(raw);
 			if (
@@ -1450,6 +1480,66 @@ export class AssetSpliceUpdateTransport {
 		}
 		return true;
 	}
+	/** A peer's whole commitment batch, taken at its turn in the queue. */
+	private takeBatch(peer: string, id: string, parts: Buffer[]): void {
+		const session = this.sessionFor(id, peer);
+		void this.run(id, async () => {
+			const s = session();
+			if (!s || s.completed) return;
+			const previousHeight = BigInt(s.entry.height) - 1n;
+			const previous =
+				previousHeight > 0n &&
+				assetUpdateHistory(this.runtime.storage, id).states.get(previousHeight)
+					?.peerCommitments;
+			if (
+				previous &&
+				previous.length === parts.length &&
+				previous.every((wire, i) => wire === parts[i].toString('hex'))
+			)
+				return;
+			if (!s.batch || parts.length !== s.batch.fundingCount)
+				throw Error(
+					'Asset commitment batch does not cover the elected funding set'
+				);
+			if (
+				s.peerFrames.length &&
+				!s.peerFrames.every((wire, i) => wire.equals(parts[i]))
+			)
+				throw Error('Conflicting asset commitment batch replay');
+			s.peerFrames = parts;
+			const p = this.channel(id);
+			if (p?.peer === peer) await this.drive(s, p);
+		}).catch((err): void => this.failed(id, err));
+	}
+	/** A peer's `revoke_and_ack`, taken at its turn in the queue. */
+	private takeRevocation(p: Params, id: string, msg: Buffer): void {
+		const session = this.sessionFor(id, p.peer);
+		void this.run(id, async () => {
+			const s = session();
+			if (!s?.batch) return;
+			const history = assetUpdateHistory(this.runtime.storage, id);
+			const height = BigInt(s.entry.height);
+			if (
+				history.stages.get(height - 1n + '/peer-revoke') === msg.toString('hex')
+			)
+				return;
+			// A restarted device can already have secured this exact round.
+			if (history.states.has(height)) s.retained = true;
+			if (
+				!s.retained &&
+				!(
+					s.waitingForFunding &&
+					s.sentBatch &&
+					s.peerFrames.length === s.sentBatch.length
+				)
+			)
+				throw Error('Asset update revocation preceded the complete peer batch');
+			if (s.peerRevocation && !s.peerRevocation.equals(msg))
+				throw Error('Conflicting asset update revocation replay');
+			s.peerRevocation = msg;
+			await this.drive(s, p);
+		}).catch((e): void => this.failed(id, e));
+	}
 	handle(peer: string, type: number, raw: Buffer) {
 		if (this.collect(peer, type, raw)) return true;
 		if (
@@ -1457,56 +1547,39 @@ export class AssetSpliceUpdateTransport {
 			raw.length < 32
 		)
 			return false;
-		const id = raw.subarray(0, 32).toString('hex'),
-			s = this.sessions.get(id),
-			p = this.channel(id);
-		if (!s || p?.peer !== peer) return false;
+		const id = raw.subarray(0, 32).toString('hex');
+		if (type === M.REVOKE_AND_ACK) {
+			if (this.reestablishing(id, peer)) {
+				this.keep(id, peer, { revocation: Buffer.from(raw) }, raw.length);
+				return true;
+			}
+			const p = this.channel(id);
+			if (
+				p?.peer !== peer ||
+				(!this.sessions.has(id) && !this.resuming.has(id))
+			)
+				return false;
+			this.takeRevocation(p, id, Buffer.from(raw));
+			return true;
+		}
+		const s = this.sessions.get(id);
+		if (!s || this.channel(id)?.peer !== peer) return false;
 		// A reconnect also replays prior opening and splice signatures. Only update members carry the wallet's HTLC record.
 		if (
-			type === M.COMMITMENT_SIGNED &&
 			!decodeCommitmentSignedMessage(raw, {
 				customRecords: true
 			}).customRecords?.has(65537n)
 		)
 			return false;
-		if (type === M.COMMITMENT_SIGNED && s.completed) {
+		if (s.completed) {
 			const prior = assetUpdateHistory(this.runtime.storage, id).states.get(
 				BigInt(s.entry.height)
 			);
 			// A subsequent interactive splice also tags its HTLC signatures. It has its own funding txid.
 			return prior?.peerCommitments.includes(raw.toString('hex')) === true;
 		}
-		const msg = Buffer.from(raw);
 		void this.run(id, async () => {
-			if (this.sessions.get(id) !== s || !s.batch) return;
-			if (type === M.REVOKE_AND_ACK) {
-				const history = assetUpdateHistory(this.runtime.storage, id);
-				const height = BigInt(s.entry.height);
-				if (
-					history.stages.get(height - 1n + '/peer-revoke') ===
-					msg.toString('hex')
-				)
-					return;
-				// A restarted device can already have secured this exact round.
-				if (history.states.has(height)) s.retained = true;
-				if (
-					!s.retained &&
-					!(
-						s.waitingForFunding &&
-						s.sentBatch &&
-						s.peerFrames.length === s.sentBatch.length
-					)
-				)
-					throw Error(
-						'Asset update revocation preceded the complete peer batch'
-					);
-				if (s.peerRevocation && !s.peerRevocation.equals(msg))
-					throw Error('Conflicting asset update revocation replay');
-				s.peerRevocation = msg;
-				await this.drive(s, p);
-				return;
-			}
-			if (!s.completed)
+			if (this.sessions.get(id) === s && s.batch && !s.completed)
 				throw Error(
 					'Asset commitment signature arrived outside its declared batch'
 				);
@@ -1521,6 +1594,8 @@ export class AssetSpliceUpdateTransport {
 			if (intent.peer === peer) this.intents.delete(id);
 		for (const [id, p] of this.early)
 			if (p.peer === peer) this.early.delete(id);
+		for (const [id, r] of this.resuming)
+			if (r.peer === peer) this.resuming.delete(id);
 		for (const [id, s] of this.sessions)
 			if (s.peer === peer) {
 				this.sessions.delete(id);
@@ -1531,6 +1606,8 @@ export class AssetSpliceUpdateTransport {
 		const p = this.channel(id);
 		if (p?.peer !== peer) return;
 		const current = this.connectionCurrent(id, peer);
+		const resuming = { peer };
+		this.resuming.set(id, resuming);
 		void this.run(id, async () => {
 			// What irrevocable rounds owe goes first, whatever the connection
 			// (#2187 Step 3b, section 8).
@@ -1579,11 +1656,6 @@ export class AssetSpliceUpdateTransport {
 				this.failed(id, error)
 			);
 			if (!current()) return;
-			const early = this.early.get(id);
-			if (early?.peer === peer) {
-				this.early.delete(id);
-				for (const frame of early.frames) this.custom(peer, frame);
-			}
 			// After the replay and the replacement (#2187 Step 3b, section 4).
 			if (this.payments?.enabled(id)) {
 				this.outboxed.add(id);
@@ -1614,6 +1686,27 @@ export class AssetSpliceUpdateTransport {
 				}
 			}
 		}).catch((e): void => this.failed(id, e));
+		// What came before the reestablish is queued here, in the turn that
+		// reads the reestablish, so arrival order is the queue's order: behind
+		// the resume above, which opens the session a replayed round needs,
+		// and ahead of whatever the connection reads from now on. The resume
+		// never waits for the peer, so nothing it needs is behind it (#2327).
+		const early = this.early.get(id);
+		if (early?.peer === peer) {
+			this.early.delete(id);
+			for (const message of early.messages)
+				try {
+					if ('frame' in message) this.custom(peer, message.frame);
+					else if ('batch' in message) this.takeBatch(peer, id, message.batch);
+					else this.takeRevocation(p, id, message.revocation);
+				} catch (error) {
+					// One that does not decode is reported, and the next is taken.
+					this.failed(id, error);
+				}
+		}
+		void this.settled(id).then((): void => {
+			if (this.resuming.get(id) === resuming) this.resuming.delete(id);
+		});
 	}
 	/**
 	 * The head's next height when the channel's last resume task ended, in
