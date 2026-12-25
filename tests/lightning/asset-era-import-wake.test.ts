@@ -23,11 +23,20 @@
  *   changes nothing evaluates nothing new: a chain check that finds the
  *   import in place evaluates no gate, and the peer's splice_locked that
  *   finds it in place evaluates once, by the receive's own settle.
- * - I3 (pin, green at base): the gate stays closed while a re-proof holds
- *   it. An import answered for a proof the re-proof superseded evaluates
- *   nothing and asks nothing; the re-proof's own import lands, and with the
- *   peer away its opening asks the update transport nothing; the
- *   reestablish then emits restore-ready once.
+ * - I3 (red at base): the gate stays closed while a re-proof holds it. An
+ *   import answered for a proof the re-proof superseded evaluates nothing
+ *   and asks nothing; the re-proof's own import opens the gate at its
+ *   answer, before any report, and with the peer away its opening asks the
+ *   update transport nothing; the reestablish then emits restore-ready once.
+ * - I4 (red at base): a reconnect re-proof that finds the import in place.
+ *   The watcher's report of a check the re-proof superseded closes the gate
+ *   inside it (#2304's dip); at the re-proof's end the gate is evaluated
+ *   once and opens, before the reestablish has run, so nothing pumps ahead
+ *   of its resume; after it the listing is ready, with no block and the
+ *   peer's splice_locked still held.
+ * - I5 (pin, green at base): a reconnect re-proof that a chain check
+ *   supersedes during its lookup ends with the gate closed while the check
+ *   holds it, asking nothing; the check's report opens it.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log.
  */
@@ -229,12 +238,67 @@ function check(
 	);
 }
 
-/** Both sides connect and reestablish; nobody reports a funding. */
-async function reestablish(p: IConversionPair): Promise<void> {
+/** Both sides see the peer again; nothing is delivered yet. */
+function reconnect(p: IConversionPair): void {
 	p.link.connected = true;
 	p.managers.forEach((m, i): void => m.handlePeerReconnected(p.nodeIds[1 - i]));
+}
+/** Both sides connect and reestablish; nobody reports a funding. */
+async function reestablish(p: IConversionPair): Promise<void> {
+	reconnect(p);
 	await settleLong(p);
 }
+/** Let promise chains and immediates run `n` turns, delivering nothing. */
+async function turns(n: number): Promise<void> {
+	for (let k = 0; k < n; k++)
+		await new Promise<void>((resolve): void => {
+			setImmediate(resolve);
+		});
+}
+
+/** Lookups of the child that can be held, each until its own release. */
+interface IHeldLookups {
+	/** The releases of the lookups held so far, in order. */
+	holds: (() => void)[];
+	/** Whether a lookup that starts now is held. */
+	holding: boolean;
+	prove(h: number): Promise<IAssetSpliceAnchor>;
+}
+function heldLookups(r: ILockRun, child: IAssetEraChild): IHeldLookups {
+	const lookups: IHeldLookups = {
+		holds: [],
+		holding: false,
+		async prove(h: number): Promise<IAssetSpliceAnchor> {
+			if (lookups.holding)
+				await new Promise<void>((resolve): void => {
+					lookups.holds.push(resolve);
+				});
+			return r.chain.prove(child.txid, h);
+		}
+	};
+	return lookups;
+}
+/** Side i's chain check of the child through `lookups`. */
+const checkThrough = (
+	r: ILockRun,
+	i: 0 | 1,
+	child: IAssetEraChild,
+	lookups: IHeldLookups
+): Promise<void> =>
+	r.p.managers[i].observeAssetSpliceFunding(
+		r.p.id,
+		child.txid,
+		child.height!,
+		(h: number): Promise<IAssetSpliceAnchor> => lookups.prove(h),
+		(): boolean => true
+	);
+/** Whether side i's final transport holds an established connection. */
+const connectedOf = (p: IConversionPair, i: 0 | 1): boolean =>
+	(
+		p.managers[i] as unknown as {
+			finalTransport: { connected(id: string): boolean };
+		}
+	).finalTransport.connected(p.id);
 
 /** Side i admits an add of payment `n` at its next id. */
 function addAt(p: IConversionPair, i: 0 | 1, n: number): void {
@@ -361,6 +425,9 @@ describe('An asset era child imported again after a restart: its gate opens at t
 				asked = asks(m);
 			const since = p.link.sent.length;
 			await check(r, i, child);
+			// `evaluated` is what this pins. With the peer away #2331's check end
+			// asks nothing either (it needs a connection), and `sent` pins that
+			// our lock is not sent again.
 			expect(
 				{
 					gate: gateOf(p, i),
@@ -368,7 +435,7 @@ describe('An asset era child imported again after a restart: its gate opens at t
 					asked: [...asked],
 					sent: sentSince(p, since)
 				},
-				'a chain check that finds the import in place evaluates nothing'
+				'a chain check that finds the import in place evaluates no gate'
 			).to.deep.equal({ gate: true, evaluated: [], asked: [], sent: [] });
 			expect(
 				await m.receiveAssetSpliceLocked(
@@ -400,7 +467,7 @@ describe('An asset era child imported again after a restart: its gate opens at t
 		});
 	});
 
-	it("I3 (pin, green at base). the gate stays closed while a re-proof holds it: the superseded proof's import answer evaluates nothing; the re-proof's import lands, its opening with the peer away asks nothing, and the reestablish emits restore-ready once", async (): Promise<void> => {
+	it("I3 (red at base). the gate stays closed while a re-proof holds it: the superseded proof's import answer evaluates nothing; the re-proof's own import opens the gate at its answer, its opening with the peer away asks nothing, and the reestablish emits restore-ready once", async (): Promise<void> => {
 		await withPaymentsSwitch(async (): Promise<void> => {
 			const { r, child } = await eraWorld(s, 'I3');
 			const { p } = r;
@@ -443,6 +510,10 @@ describe('An asset era child imported again after a restart: its gate opens at t
 			});
 			release();
 			await second;
+			expect(
+				{ gate: gateOf(p, i), evaluated: [...evaluated] },
+				"the re-proof's own import opens the gate at its answer, before any report"
+			).to.deep.equal({ gate: true, evaluated: [p.id] });
 			reportChild(r, i, child);
 			await settleLong(p);
 			expect(
@@ -459,6 +530,137 @@ describe('An asset era child imported again after a restart: its gate opens at t
 				{ gate: gateOf(p, i), ready },
 				'the reestablish emits restore-ready once'
 			).to.deep.equal({ gate: true, ready: [p.id] });
+			expect(p.errors, 'no error').to.deep.equal([[], []]);
+		});
+	});
+
+	it("I4 (red at base). a reconnect re-proof finds the import in place while the watcher's report of a superseded check closes the gate: at the re-proof's end the gate is evaluated once and opens, nothing pumps before the reestablish's resume, and the listing is ready after it", async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const { r, child } = await eraWorld(s, 'I4');
+			const { p } = r;
+			const i = p.opener,
+				k = (1 - i) as 0 | 1;
+			const imports = importsOf(p, i);
+			const ready = boot(r, i);
+			const m = p.managers[i];
+			const lookups = heldLookups(r, child);
+			await checkThrough(r, i, child, lookups);
+			reportChild(r, i, child);
+			expect(
+				gateOf(p, i),
+				"the boot's check and the report open the gate"
+			).to.equal(true);
+			p.link.hold({ from: k, name: 'SPLICE_LOCKED' });
+			// The watcher's check, its lookup held.
+			lookups.holding = true;
+			const watcher = checkThrough(r, i, child, lookups);
+			await until((): boolean => lookups.holds.length === 1);
+			// The reconnect proves the child again, its lookup held too.
+			reconnect(p);
+			await until((): boolean => lookups.holds.length === 2);
+			lookups.holding = false;
+			const before = tips(p);
+			// The superseded check ends, and the watcher reports after it.
+			lookups.holds[0]();
+			await watcher;
+			reportChild(r, i, child);
+			expect(
+				gateOf(p, i),
+				"the report inside the reconnect's re-proof closes the gate"
+			).to.equal(false);
+			const evaluated = evaluations(m),
+				asked = asks(m);
+			lookups.holds[1]();
+			await until((): boolean =>
+				m.isAssetSpliceFundingAvailable(p.id, child.txid)
+			);
+			await turns(2);
+			expect(
+				{
+					gate: gateOf(p, i),
+					evaluated: [...evaluated],
+					connected: connectedOf(p, i),
+					asked: [...asked]
+				},
+				"at the re-proof's end the gate is evaluated once and opens, before the reestablish, and nothing pumps"
+			).to.deep.equal({
+				gate: true,
+				evaluated: [p.id],
+				connected: false,
+				asked: []
+			});
+			await settleLong(p);
+			expect(
+				{
+					imports: imports.calls,
+					gate: gateOf(p, i),
+					state: stateOf(p, i),
+					connected: connectedOf(p, i),
+					ready,
+					held: p.link.held.map((x): string => x.from + ':' + x.name)
+				},
+				"after the reestablish the listing is ready, the peer's lock still held"
+			).to.deep.equal({
+				imports: 1,
+				gate: true,
+				state: ChannelState.CHANNEL_READY,
+				connected: true,
+				ready: [p.id],
+				held: [`${k}:SPLICE_LOCKED`]
+			});
+			expect(tips(p), 'no block').to.deep.equal(before);
+			expect(p.errors, 'no error').to.deep.equal([[], []]);
+		});
+	});
+
+	it("I5 (pin, green at base). a reconnect re-proof that a chain check supersedes during its lookup ends with the gate closed while the check holds it, asking nothing; the check's report opens it", async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const { r, child } = await eraWorld(s, 'I5');
+			const { p } = r;
+			const i = p.opener,
+				k = (1 - i) as 0 | 1;
+			boot(r, i);
+			const m = p.managers[i];
+			const lookups = heldLookups(r, child);
+			await checkThrough(r, i, child, lookups);
+			reportChild(r, i, child);
+			expect(
+				gateOf(p, i),
+				"the boot's check and the report open the gate"
+			).to.equal(true);
+			p.link.hold({ from: k, name: 'SPLICE_LOCKED' });
+			// The reconnect proves the child again, its lookup held.
+			lookups.holding = true;
+			reconnect(p);
+			await until((): boolean => lookups.holds.length === 1);
+			// A chain check supersedes it, its lookup held, and a report lands inside.
+			const supersedes = checkThrough(r, i, child, lookups);
+			await until((): boolean => lookups.holds.length === 2);
+			lookups.holding = false;
+			reportChild(r, i, child);
+			expect(
+				gateOf(p, i),
+				'the report inside the check closes the gate'
+			).to.equal(false);
+			const asked = asks(m);
+			lookups.holds[0]();
+			await turns(8);
+			expect(
+				{
+					gate: gateOf(p, i),
+					available: m.isAssetSpliceFundingAvailable(p.id, child.txid),
+					asked: [...asked]
+				},
+				"the superseded re-proof's end leaves the gate closed while the check holds it, and asks nothing"
+			).to.deep.equal({ gate: false, available: false, asked: [] });
+			lookups.holds[1]();
+			await supersedes;
+			reportChild(r, i, child);
+			await settleLong(p);
+			expect(
+				{ gate: gateOf(p, i), state: stateOf(p, i) },
+				"the check's report opens the gate, and after the reestablish the listing is ready"
+			).to.deep.equal({ gate: true, state: ChannelState.CHANNEL_READY });
 			expect(p.errors, 'no error').to.deep.equal([[], []]);
 		});
 	});
