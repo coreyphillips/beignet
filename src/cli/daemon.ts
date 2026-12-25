@@ -3163,7 +3163,7 @@ async function bootDaemon(
 		},
 
 		// ── Splicing ──
-		'POST /channel/splice-quote': (body) => {
+		'POST /channel/splice-quote': async (body) => {
 			const { channelId, direction, feeratePerkw, address } = body as {
 				channelId: string;
 				direction: 'in' | 'out';
@@ -3179,6 +3179,7 @@ async function bootDaemon(
 					'INVALID_PARAMS',
 					"channelId, direction ('in' or 'out') and feeratePerkw required"
 				);
+			if (direction === 'in') await node.checkFundingCoins();
 			return success(
 				node.spliceQuote(channelId, direction, feeratePerkw, address)
 			);

@@ -354,6 +354,14 @@ export interface IFundingProvider {
 	};
 
 	/**
+	 * Ask the wallet's server which coins are still unspent (optional), so that
+	 * quoteSpliceIn and quoteDualFundingMax, which are synchronous, leave out
+	 * the coins a selection would leave out (issue #2257). It must not reject
+	 * when the server cannot be read: a quote then stands on what is known.
+	 */
+	checkFundingCoins?(): Promise<void>;
+
+	/**
 	 * Whether this provider can prepare, durably and within a bound, the fee
 	 * inputs a fixed asset HTLC output set needs. An asset channel is opened
 	 * with fixed HTLC outputs only when this answers true.

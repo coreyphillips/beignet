@@ -6933,6 +6933,7 @@ property node.IFundingConflictInfo.spliceTxid: string
 interface node.IFundingProvider
 method node.IFundingProvider.broadcastTransaction(txHex: string): Promise<string>
 method node.IFundingProvider.buildFundingTransaction(address: string, amountSats: bigint, satsPerByte?: number, max?: boolean): Promise<{ txHex: string; txid: Buffer; outputIndex: number; }>
+method node.IFundingProvider.checkFundingCoins?(): Promise<void>
 method node.IFundingProvider.getFixedOutputFeeActionIds?(channelId: Buffer): readonly string[]
 method node.IFundingProvider.getFixedOutputFeeBudget?(): wallet.IFixedOutputFeeBudget | undefined
 method node.IFundingProvider.getFixedOutputFeeStatus?(forFeeSatoshis?: bigint): wallet.IFixedOutputFeeStatus | undefined
@@ -7364,6 +7365,7 @@ method node.LightningNode.cancelConversion(channelId: Buffer, options?: { feerat
 method node.LightningNode.cancelHeldHtlc(paymentHash: Buffer, failureCode?: number, cancelReason?: node.HoldCancelReason, bindWhenRefused?: boolean): boolean
 method node.LightningNode.cancelHoldInvoice(paymentHash: Buffer): { htlcsFailed: number; } | null
 method node.LightningNode.cancelSwap(swapIdHex: string): { ok: boolean; reason?: string; }
+method node.LightningNode.checkFundingCoins(): Promise<void>
 method node.LightningNode.closeChannel(channelId: Buffer, scriptPubkey: Buffer, acceptStaleStateRisk?: boolean, externalDestination?: boolean): { ok: boolean; error?: string; code?: channel.ChannelErrorCode; }
 method node.LightningNode.closeFforEpoch(channelIdHex: string): channel.ChannelResult
 method node.LightningNode.closeFforWitnesses(channelIdHex: string, timeoutMs?: number): Promise<{ witnessNodeId: Buffer; ok: boolean; held: number; }[]>
@@ -11298,7 +11300,7 @@ property wallet.IFixedOutputFeeResolution.impossible?: true
 property wallet.IFixedOutputFeeResolution.spendingTransaction?: Buffer
 type wallet.IFixedOutputFeeStatus = wallet.IFixedOutputFeePoolState | wallet.IFixedOutputFeePoolUnavailable
 interface wallet.IWalletLike
-property wallet.IWalletLike.electrum: { broadcastTransaction(params: { rawTx: string; subscribeToOutputAddress?: boolean; }): Promise<IResult>; getTransactions?(params: { txHashes: Array<{ tx_hash: string; }>; }): Promise<IResult>; listUnspentAddressScriptHashes?(params: { addresses: Record<string, { index: number; path: string; address: string; scriptHash: string; publicKey: string; }>; rejectFailedEntries?: boolean; }): Promise<IResult>; }
+property wallet.IWalletLike.electrum: { broadcastTransaction(params: { rawTx: string; subscribeToOutputAddress?: boolean; }): Promise<IResult>; getTransactions?(params: { txHashes: Array<{ tx_hash: string; }>; }): Promise<IResult>; listUnspentAddressScriptHashes?(params: { addresses: Record<string, { index: number; path: string; address: string; scriptHash: string; publicKey: string; }>; rejectFailedEntries?: boolean; }): Promise<IResult>; connectedToElectrum?: boolean; }
 method wallet.IWalletLike.freezeUtxo?(params: { txid: string; index: number; tag?: string; }): Promise<IResult>
 method wallet.IWalletLike.freezeUtxoIfUnfrozen?(params: { txid: string; index: number; tag?: string; }): Promise<IResult>
 method wallet.IWalletLike.getAddressFromScriptHash?(hash: string): { address: string; path: string; publicKey: string; } | undefined
@@ -11321,6 +11323,7 @@ class wallet.WalletFundingProvider implements node.IFundingProvider
 constructor wallet.WalletFundingProvider(wallet: wallet.IWalletLike, options?: { fixedOutputFees?: wallet.IFixedOutputFeePolicy; finalOpeningCandidates?: () => IFinalOpeningCandidate[]; finalSpliceOutpoints?: (options?: { tolerant?: boolean; }) => ReadonlySet<string>; fixedOutputFeeRefusal?: wallet.FixedOutputFeeError; })
 method wallet.WalletFundingProvider.broadcastTransaction(txHex: string): Promise<string>
 method wallet.WalletFundingProvider.buildFundingTransaction(address: string, amountSats: bigint, satsPerByte?: number, max?: boolean): Promise<{ txHex: string; txid: Buffer; outputIndex: number; }>
+method wallet.WalletFundingProvider.checkFundingCoins(): Promise<void>
 method wallet.WalletFundingProvider.getFixedOutputFeeActionIds(channelId: Buffer): readonly string[]
 method wallet.WalletFundingProvider.getFixedOutputFeeBudget(): wallet.IFixedOutputFeeBudget | undefined
 method wallet.WalletFundingProvider.getFixedOutputFeeStatus(forFeeSatoshis?: bigint): wallet.IFixedOutputFeeStatus | undefined

@@ -167,7 +167,7 @@ export interface IWalletLike {
 		/**
 		 * The outputs the server lists unspent now for each script hash
 		 * (blockchain.scripthash.listunspent), Ok with { utxos: Array<{
-		 * tx_hash, tx_pos }> }. With it a splice-in asks the chain whether the
+		 * tx_hash, tx_pos }> }. With it a selection asks the chain whether the
 		 * coins it took from the cached list are still unspent (issue #2246).
 		 * Under rejectFailedEntries, a script whose read fails must make the
 		 * whole answer an Err, never an empty or missing entry: a script
@@ -186,6 +186,8 @@ export interface IWalletLike {
 			>;
 			rejectFailedEntries?: boolean;
 		}): Promise<IResult>;
+		/** False while the client has no server connection. */
+		connectedToElectrum?: boolean;
 	};
 	listUtxos?(): ISpliceUtxo[];
 	/** Refresh Bitcoin change after another fee transaction consumes the available coin. */
@@ -283,6 +285,12 @@ export class WalletFundingProvider implements IFundingProvider {
 	 */
 	private ownedFreezes = new Set<string>();
 	private adoptedStale = false;
+	/**
+	 * Coins of the wallet's list that the server's last answer about them no
+	 * longer listed unspent (issue #2257). The quotes are synchronous and
+	 * cannot ask, so they leave these out.
+	 */
+	private unlistedCoins = new Set<string>();
 	/** #2187 Step 6c1 (3.1): the node's sponsor rule, read at every prune. */
 	private sponsorRule?: () => ISponsorCoinRule | undefined;
 	/** The rule's last answer, which a read that throws counts as (v1.1 MUST-6). */
@@ -1471,12 +1479,35 @@ export class WalletFundingProvider implements IFundingProvider {
 	}
 
 	/**
+	 * Ask the wallet's server about every coin a quote would count, so that
+	 * the quotes after it leave out what a selection would leave out (issue
+	 * #2257). A quote signs nothing, so a read that fails is not an error: the
+	 * quotes then stand on the last answer. A client that is not connected is
+	 * not asked, since asking makes it dial a server.
+	 */
+	async checkFundingCoins(): Promise<void> {
+		if (this.wallet.electrum.connectedToElectrum === false) return;
+		await this.coinsSpentOnChain('quote', this.spendableP2wpkhUtxos()).catch(
+			() => undefined
+		);
+	}
+
+	/** The coins a quote counts: the spendable ones, less those known spent. */
+	private quotedUtxos(): ISpliceUtxo[] {
+		return this.spendableP2wpkhUtxos().filter(
+			(u) => !this.unlistedCoins.has(`${u.tx_hash}:${u.tx_pos}`)
+		);
+	}
+
+	/**
 	 * Price a splice-in without performing one: what the wallet could add to a
 	 * channel at this feerate. Uses the SAME UTXO filter and weight formula as
 	 * selectSpliceInputs, so the quoted maximum is an amount the selection will
-	 * actually fund rather than a guess reconstructed in a UI. The maximum
-	 * sweeps every spendable UTXO; the change output the weight includes is
-	 * dropped as dust by the channel, a slight, safe overestimate of the fee.
+	 * actually fund rather than a guess reconstructed in a UI. That holds for a
+	 * coin spent since the wallet's last scan only once checkFundingCoins has
+	 * asked about it. The maximum sweeps every spendable UTXO; the change
+	 * output the weight includes is dropped as dust by the channel, a slight,
+	 * safe overestimate of the fee.
 	 */
 	quoteSpliceIn(
 		feeratePerKw: number,
@@ -1487,7 +1518,7 @@ export class WalletFundingProvider implements IFundingProvider {
 		maxAmountSats: bigint;
 		inputCount: number;
 	} {
-		const candidates = this.spendableP2wpkhUtxos();
+		const candidates = this.quotedUtxos();
 		const spendableSats = candidates.reduce((s, u) => s + BigInt(u.value), 0n);
 		const feeSats = spliceFeeSats(
 			estimateSpliceTxWeight({
@@ -1520,7 +1551,7 @@ export class WalletFundingProvider implements IFundingProvider {
 		feeSats: bigint;
 		inputCount: number;
 	} {
-		const candidates = this.spendableP2wpkhUtxos();
+		const candidates = this.quotedUtxos();
 		const spendableSats = candidates.reduce((s, u) => s + BigInt(u.value), 0n);
 		const feeSats = spliceFeeSats(
 			dualFundingContributionWeight(candidates.length, true),
@@ -1544,11 +1575,8 @@ export class WalletFundingProvider implements IFundingProvider {
 		inputs: ISpliceWalletInput[];
 		changeScript: Buffer;
 	}> {
-		// Target the full spendable balance so selection takes every UTXO.
-		const total = this.spendableP2wpkhUtxos().reduce(
-			(s, u) => s + BigInt(u.value),
-			0n
-		);
+		// Target the balance the quote counted, so selection takes every UTXO.
+		const total = this.quotedUtxos().reduce((s, u) => s + BigInt(u.value), 0n);
 		return this.gatherWalletInputs('max-funded v2 open', () => total);
 	}
 
@@ -1868,37 +1896,42 @@ export class WalletFundingProvider implements IFundingProvider {
 			);
 		}
 
-		// Issue #2246: the coins a splice-in takes go into a transaction the
-		// peer signs with us, and the list they come from is a cache that can
-		// still hold a coin the chain has seen spent (an anchor fee bump the
-		// lightning side broadcast, confirmed hours ago). Each coin is checked
-		// against the chain before anything is pledged. A named coin that is
-		// spent is refused by name, with no other coin put in its place; any
-		// other is left out and the selection runs again without it.
-		if (purpose === 'splice-in') {
-			const spent = await this.coinsSpentOnChain(purpose, selected);
-			if (spent.size > 0) {
-				const named = new Set(
-					(opts?.utxos ?? [])
-						.map((w): string => `${w.txid.toLowerCase()}:${w.vout}`)
-						.filter((key): boolean => spent.has(key))
-				);
-				if (named.size > 0)
-					throw new Error(
-						`requested funding utxo not spendable: ${[...named].join(
-							', '
-						)} no longer listed unspent by the wallet's server`
-					);
-				// Each pass leaves out at least one coin more, so this ends.
-				return this.gatherWalletInputsLocked(
-					purpose,
-					computeTarget,
-					p2wpkhOnly,
-					opts,
-					feeOpts,
-					new Set([...spentOnChain, ...spent])
-				);
+		// Issue #2246: the list the coins come from is a cache that can still
+		// hold a coin the chain has seen spent, and a transaction built on one
+		// is refused, after the peer has signed it when it funds a channel.
+		// Each coin is checked against the chain before anything is pledged. A
+		// named coin that is spent is refused by name, with no other coin put
+		// in its place; any other is left out and the selection runs again
+		// without it.
+		const spent = await this.coinsSpentOnChain(purpose, selected).catch(
+			(error): Set<string> => {
+				// A fee bump has a deadline to meet, and the cached list is most
+				// likely right: it goes ahead on that list (issue #2257).
+				if (purpose === 'fee-bump') return new Set();
+				throw error;
 			}
+		);
+		if (spent.size > 0) {
+			const named = new Set(
+				(opts?.utxos ?? [])
+					.map((w): string => `${w.txid.toLowerCase()}:${w.vout}`)
+					.filter((key): boolean => spent.has(key))
+			);
+			if (named.size > 0)
+				throw new Error(
+					`requested funding utxo not spendable: ${[...named].join(
+						', '
+					)} no longer listed unspent by the wallet's server`
+				);
+			// Each pass leaves out at least one coin more, so this ends.
+			return this.gatherWalletInputsLocked(
+				purpose,
+				computeTarget,
+				p2wpkhOnly,
+				opts,
+				feeOpts,
+				new Set([...spentOnChain, ...spent])
+			);
 		}
 
 		// Fetch the raw previous transactions in one batch.
@@ -1991,7 +2024,8 @@ export class WalletFundingProvider implements IFundingProvider {
 	 * proves nothing (the reading of #311's remote input check). A wallet
 	 * that cannot be asked judges none, as before. A read that fails throws,
 	 * as a prev tx fetch that fails does: the selection cannot vouch for
-	 * coins it could not check.
+	 * coins it could not check. Every answer is kept in unlistedCoins for the
+	 * quotes, both ways, so a coin a reorg gave back is counted again.
 	 */
 	private async coinsSpentOnChain(
 		purpose: string,
@@ -2048,13 +2082,16 @@ export class WalletFundingProvider implements IFundingProvider {
 		// Compared in lowercase, as the server answers, but returned in the
 		// cache's own form: the left-out filter matches on that form, which
 		// is what makes the reselection end.
-		return new Set(
-			confirmed
-				.filter(
-					(u): boolean => !unspent.has(`${u.tx_hash.toLowerCase()}:${u.tx_pos}`)
-				)
-				.map((u): string => `${u.tx_hash}:${u.tx_pos}`)
-		);
+		const spent = new Set<string>();
+		for (const u of confirmed) {
+			const key = `${u.tx_hash}:${u.tx_pos}`;
+			if (unspent.has(key.toLowerCase())) this.unlistedCoins.delete(key);
+			else {
+				spent.add(key);
+				this.unlistedCoins.add(key);
+			}
+		}
+		return spent;
 	}
 
 	/** Recover only the selected funding outpoints. Reading an existing outgoing message needs no wallet. */

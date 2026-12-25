@@ -63,6 +63,7 @@ import {
 	sleep,
 	splitAddresses
 } from '../utils';
+import { isDuplicateBroadcastRejection } from '../lightning/chain/broadcast-rejection';
 import type { Wallet } from '../wallet';
 import { liveWalletData, refreshLiveWallet } from '../wallet/live-data';
 import {
@@ -3373,6 +3374,11 @@ export class Electrum {
 		});
 		// TODO: This needs to be resolved in rn-electrum-client
 		if (broadcastResponse.error || broadcastResponse.data.includes(' ')) {
+			// Still an Err, as callers read the refusal themselves, but this one
+			// says the network has the transaction, so its coins are spent as
+			// surely as after a broadcast that was accepted (issue #2257).
+			if (isDuplicateBroadcastRejection(String(broadcastResponse.data)))
+				await this._wallet.removeSpentUtxos(rawTx);
 			return err(broadcastResponse.data);
 		}
 		// The mirror of the output subscription above. Nothing else removes the
