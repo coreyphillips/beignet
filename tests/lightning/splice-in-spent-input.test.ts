@@ -16,6 +16,7 @@
  */
 import { expect } from 'chai';
 import crypto from 'crypto';
+import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { ECPairFactory } from 'ecpair';
@@ -701,6 +702,31 @@ describe('The other users of the cached coin list (issue #2257)', function () {
 			expect(selected(inputs)).to.deep.equal([outpoint(spent)]);
 		});
 
+		it('waits out one failed read, not one for each bump in the queue', async function () {
+			const { provider, w } = spentFixture([300_000, 80_000, 70_000]);
+			const clock = sinon.useFakeTimers({ toFake: ['Date'] });
+			try {
+				w.chain.failWith = 'server timed out';
+				const queued = await Promise.all([
+					bump(provider),
+					bump(provider),
+					bump(provider)
+				]);
+				expect(w.chain.reads).to.have.length(1);
+				expect(
+					queued.flatMap(({ inputs }): string[] => selected(inputs))
+				).to.deep.equal(w.cache.slice(0, 3).map(outpoint));
+
+				// The check comes back, on a server that answers again.
+				w.chain.failWith = undefined;
+				clock.tick(60_000);
+				await bump(provider);
+				expect(w.chain.reads).to.have.length(2);
+			} finally {
+				clock.restore();
+			}
+		});
+
 		it('names the spent coin when no other can pay, holding nothing', async function () {
 			const { provider, w, spent } = spentFixture([]);
 			expect(await rejection(bump(provider))).to.equal(
@@ -834,6 +860,18 @@ describe('The other users of the cached coin list (issue #2257)', function () {
 			w.chain.undo(child);
 			await provider.checkFundingCoins();
 			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(800_000n);
+		});
+
+		it('counts the coin again once a scan lists it, with no read of its own', async function () {
+			const { provider, w } = spentFixture([]);
+			await provider.checkFundingCoins();
+			expect(provider.quoteDualFundingMax(253).spendableSats).to.equal(0n);
+			// A scan lists each coin as a new object, here back in the mempool.
+			w.cache[0] = { ...w.cache[0], height: 0 };
+			expect(provider.quoteDualFundingMax(253).spendableSats).to.equal(
+				500_000n
+			);
+			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(500_000n);
 		});
 
 		it('stands on the last answer when the server cannot be read', async function () {

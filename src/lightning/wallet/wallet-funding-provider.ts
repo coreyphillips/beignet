@@ -288,9 +288,15 @@ export class WalletFundingProvider implements IFundingProvider {
 	/**
 	 * Coins of the wallet's list that the server's last answer about them no
 	 * longer listed unspent (issue #2257). The quotes are synchronous and
-	 * cannot ask, so they leave these out.
+	 * cannot ask, so they leave these out. Held by object, not by outpoint: a
+	 * scan builds every coin anew from a later answer of the same server, so a
+	 * coin it lists again counts again.
 	 */
-	private unlistedCoins = new Set<string>();
+	private unlistedCoins = new WeakSet<ISpliceUtxo>();
+	/** When a fee bump's check last failed. */
+	private bumpCheckFailedAt = -Infinity;
+	/** How long fee bumps go without the check after that. */
+	private static readonly BUMP_CHECK_PAUSE_MS = 60_000;
 	/** #2187 Step 6c1 (3.1): the node's sponsor rule, read at every prune. */
 	private sponsorRule?: () => ISponsorCoinRule | undefined;
 	/** The rule's last answer, which a read that throws counts as (v1.1 MUST-6). */
@@ -1495,7 +1501,7 @@ export class WalletFundingProvider implements IFundingProvider {
 	/** The coins a quote counts: the spendable ones, less those known spent. */
 	private quotedUtxos(): ISpliceUtxo[] {
 		return this.spendableP2wpkhUtxos().filter(
-			(u) => !this.unlistedCoins.has(`${u.tx_hash}:${u.tx_pos}`)
+			(u) => !this.unlistedCoins.has(u)
 		);
 	}
 
@@ -1903,14 +1909,25 @@ export class WalletFundingProvider implements IFundingProvider {
 		// named coin that is spent is refused by name, with no other coin put
 		// in its place; any other is left out and the selection runs again
 		// without it.
-		const spent = await this.coinsSpentOnChain(purpose, selected).catch(
-			(error): Set<string> => {
-				// A fee bump has a deadline to meet, and the cached list is most
-				// likely right: it goes ahead on that list (issue #2257).
-				if (purpose === 'fee-bump') return new Set();
-				throw error;
-			}
-		);
+		//
+		// A fee bump has a deadline to meet, and the cached list is most likely
+		// right: when the check fails it goes ahead on that list (issue #2257).
+		// The bumps behind it wait on the selection lock, so they skip the check
+		// for a while. Otherwise each would add its own timeout to the wait.
+		const isBump = purpose === 'fee-bump';
+		const skipCheck =
+			isBump &&
+			Date.now() - this.bumpCheckFailedAt <
+				WalletFundingProvider.BUMP_CHECK_PAUSE_MS;
+		const spent = skipCheck
+			? new Set<string>()
+			: await this.coinsSpentOnChain(purpose, selected).catch(
+					(error): Set<string> => {
+						if (!isBump) throw error;
+						this.bumpCheckFailedAt = Date.now();
+						return new Set();
+					}
+			  );
 		if (spent.size > 0) {
 			const named = new Set(
 				(opts?.utxos ?? [])
@@ -2085,10 +2102,10 @@ export class WalletFundingProvider implements IFundingProvider {
 		const spent = new Set<string>();
 		for (const u of confirmed) {
 			const key = `${u.tx_hash}:${u.tx_pos}`;
-			if (unspent.has(key.toLowerCase())) this.unlistedCoins.delete(key);
+			if (unspent.has(key.toLowerCase())) this.unlistedCoins.delete(u);
 			else {
 				spent.add(key);
-				this.unlistedCoins.add(key);
+				this.unlistedCoins.add(u);
 			}
 		}
 		return spent;
