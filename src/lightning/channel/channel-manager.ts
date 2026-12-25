@@ -2986,24 +2986,33 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/** What the asset close reads of the manager (#2226). */
 	private assetClosePorts(): IAssetClosePorts {
 		const storage = this.config.finalOpening!.storage;
+		// The close's peer, with the connection's state read by `connection`.
+		const closePeer = (
+			id: string,
+			connection: (id: string) => boolean | undefined
+		): string | undefined => {
+			const opening = storage.loadFinalDaemonOpening(id);
+			const peer = opening?.session.peer;
+			return peer &&
+				opening.readyExchanged &&
+				!opening.exitToBroadcast &&
+				!this.finalObservedClose.has(id) &&
+				this.assetProfileChannel(id) &&
+				connection(id) &&
+				assetCloseNegotiated(
+					this.config.localFeatures,
+					this.peerManager?.getPeer(peer)?.getRemoteInit()?.features
+				)
+				? peer
+				: undefined;
+		};
 		return {
 			knownPeer: (id) => storage.loadFinalOpeningSession(id)?.peer,
-			peer: (id): string | undefined => {
-				const opening = storage.loadFinalDaemonOpening(id);
-				const peer = opening?.session.peer;
-				return peer &&
-					opening.readyExchanged &&
-					!opening.exitToBroadcast &&
-					!this.finalObservedClose.has(id) &&
-					this.assetProfileChannel(id) &&
-					this.finalTransport?.connected(id) &&
-					assetCloseNegotiated(
-						this.config.localFeatures,
-						this.peerManager?.getPeer(peer)?.getRemoteInit()?.features
-					)
-					? peer
-					: undefined;
-			},
+			peer: (id): string | undefined =>
+				closePeer(id, (k) => this.finalTransport?.connected(k)),
+			// A peer's shutdown read in the turn of its reestablish waits for it.
+			reestablishing: (id): string | undefined =>
+				closePeer(id, (k) => this.finalTransport?.reestablishing(k)),
 			live: (id): boolean => {
 				try {
 					return this.assetUpdateHeight(id) !== undefined;

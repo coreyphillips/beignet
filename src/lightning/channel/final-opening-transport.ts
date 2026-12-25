@@ -174,6 +174,15 @@ export class FinalOpeningTransport {
 	connected(id: string): boolean {
 		return !!this.connections.get(id)?.established;
 	}
+	/**
+	 * Our channel_reestablish went out on this connection and the peer's is
+	 * not read: it can wait on the channel's queue behind messages the peer
+	 * sent after it.
+	 */
+	reestablishing(id: string): boolean {
+		const connection = this.connections.get(id);
+		return !!connection && !connection.established;
+	}
 	/** Resolves once the channel's queue has run what it held when called. Side-effect free. */
 	settled(id: string): Promise<void> {
 		const queue = this.queues.get(id);
