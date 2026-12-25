@@ -405,7 +405,7 @@ interface IFinalDaemonOpening {
 	session: IFinalOpeningSession;
 	funding?: Buffer;
 	exitToBroadcast?: Buffer;
-	/** The device holds the exit request and the wallet does not: its write failed. */
+	/** The request's wallet write failed, so its caller broadcast nothing; set until a request succeeds. */
 	exitUnsaved?: true;
 	readyExchanged?: true;
 }
@@ -2494,7 +2494,7 @@ export class SqliteStorage implements IStorageBackend {
 	 * Uses SQLite's online backup API for a crash-safe copy.
 	 */
 	async backup(destPath: string): Promise<void> {
-		this.reconcileFinalExitRequests();
+		this.reconcileFinalExitRequests(this.unsentExits);
 		if (this.updateWallet || this.assetSpliceWallet) {
 			const journal = this.finalJournal();
 			for (const candidate of this.loadFinalOpenings())
@@ -8175,10 +8175,16 @@ export class SqliteStorage implements IStorageBackend {
 		}
 	}
 
+	/**
+	 * The exits whose request a live backup saved after the caller's write
+	 * failed. A start broadcasts every requested exit; a backup does not.
+	 */
+	private readonly unsentExits = new Set<string>();
+
 	/** Complete a device-first close after a crash and enroll wallet-only requests
 	 * made by the preceding final wallet version before it can emit readiness.
 	 */
-	private reconcileFinalExitRequests(): void {
+	private reconcileFinalExitRequests(unsent?: Set<string>): void {
 		const authority = this.openingAuthority;
 		if (!authority) return;
 		const pending: string[] = [];
@@ -8204,7 +8210,10 @@ export class SqliteStorage implements IStorageBackend {
 				if (!authority.exitRequest(id)) authority.recordExitRequest(id, exit);
 			} else if (authority.chosenFundingExit(id)) pending.push(id);
 		}
-		for (const id of pending) this.requestFinalOpeningExit(id);
+		for (const id of pending) {
+			this.requestFinalOpeningExit(id);
+			unsent?.add(id);
+		}
 	}
 
 	/**
@@ -8260,6 +8269,7 @@ export class SqliteStorage implements IStorageBackend {
 					sha256(Buffer.from(exit, 'hex')).toString('hex')
 				);
 			signing.exitRequested = true;
+			this.unsentExits.delete(channelId);
 			return Buffer.from(exit, 'hex');
 		});
 	}
@@ -8334,7 +8344,10 @@ export class SqliteStorage implements IStorageBackend {
 						),
 						'hex'
 					),
-					...(!signing.exitRequested && { exitUnsaved: true })
+					...((!signing.exitRequested ||
+						this.unsentExits.has(record.candidate.channelId)) && {
+						exitUnsaved: true
+					})
 				})
 		};
 	}

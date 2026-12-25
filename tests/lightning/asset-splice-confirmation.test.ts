@@ -850,6 +850,24 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			expect(opening()).not.to.have.property('exitUnsaved');
 			expect(reports).to.deep.equal([FAILED]);
 		});
+		it('hands it over when a live backup saves the request before the next scan', async () => {
+			const { store } = f.devices[0];
+			const recover = failWrites(
+				store['db'],
+				'nonces_json ON final_opening_candidates'
+			);
+			expect(() => store.requestFinalOpeningExit(f.id, parent)).to.throw(
+				'simulated write failure'
+			);
+			await scan();
+			recover();
+			await store.backup(path.join(dir, 'backup.db'));
+			expect(broadcasts).to.deep.equal([]);
+			await scan();
+			await scan();
+			expect(broadcasts).to.deep.equal([e.candidate.localCommitment]);
+			expect(opening()).not.to.have.property('exitUnsaved');
+		});
 		it('keeps the previous exit while the device cannot commit the replacement', async () => {
 			const { store } = f.devices[0];
 			store.requestFinalOpeningExit(f.id, parent);
