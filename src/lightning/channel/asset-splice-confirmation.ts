@@ -436,10 +436,15 @@ export class AssetSpliceConfirmationCoordinator {
 			!this.store.assetSpliceUpdateHead(e.terms.channelId).inProgress
 		) {
 			const active = e.importing;
-			let attempt = 1;
+			let attempt = 1,
+				answered = false;
 			if (active) {
 				try {
 					await active.pending;
+					// The host answered. This observation began during the call and
+					// waited for it, so if it is still the newest and current, it
+					// lands that answer below rather than asking again (#2344).
+					answered = true;
 				} catch (error) {
 					// Refused only because a newer observation ended the call's
 					// context. This one began during the call and waited for it, so
@@ -460,16 +465,18 @@ export class AssetSpliceConfirmationCoordinator {
 				if (ticket !== e.ticket) return;
 			}
 			if (e.imported !== local.blockHash) {
-				const pending = this.walletAction(
-					'confirmSpliceFunding',
-					this.context(e, local.blockHash, local.height)
-				);
-				const task = { block: local.blockHash, pending, attempt };
-				e.importing = task;
-				try {
-					await pending;
-				} finally {
-					if (e.importing === task) e.importing = undefined;
+				if (!answered) {
+					const pending = this.walletAction(
+						'confirmSpliceFunding',
+						this.context(e, local.blockHash, local.height)
+					);
+					const task = { block: local.blockHash, pending, attempt };
+					e.importing = task;
+					try {
+						await pending;
+					} finally {
+						if (e.importing === task) e.importing = undefined;
+					}
 				}
 				if (
 					ticket !== e.ticket ||
