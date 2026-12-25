@@ -546,9 +546,11 @@ describe('Reverse swap provider engine (issue #737)', function () {
 		it('keeps the terms of a swap created before the minimum and builds it at the rate its miner fee gives', async function () {
 			// Rows a build before #2249 wrote: the rate on the 200 vB estimate,
 			// the invoice at that price, and no rate. The issue's case at
-			// 1 sat/vB, and 3 sat/vB, where the miner fee alone gives the rate.
+			// 1 sat/vB, and 2.5 and 3 sat/vB, where the miner fee alone gives the
+			// rate.
 			for (const [rate, minerFeeSat] of [
 				[1, 200n],
+				[2.5, 500n],
 				[3, 600n]
 			] as const) {
 				const { h, rates } = await floorHarness(rate);
@@ -722,6 +724,17 @@ describe('Reverse swap provider engine (issue #737)', function () {
 			}
 		});
 
+		it('refuses the quote and the create at a rate the wallet refuses, writing nothing', async function () {
+			const { h } = await pricedHarness(async () => 'refused');
+			for (const answer of [await quote(h), await create(h, clientSwap())]) {
+				expect(answer.accepted).to.equal(false);
+				expect(answer.reason).to.equal(SwapRefusalReason.CHAIN_UNAVAILABLE);
+				expect(answer.reasonText).to.equal('no usable funding rate');
+			}
+			expect(h.ledger.list()).to.have.length(0);
+			expect(h.holds.invoices.size).to.equal(0);
+		});
+
 		it('builds at the quoted rate while the live rate is within the bound', async function () {
 			for (const live of [1, 1.9, 2, 3, 4, null]) {
 				const { h, rates } = await pricedHarness(async () => 442n);
@@ -794,6 +807,13 @@ describe('Reverse swap provider engine (issue #737)', function () {
 				});
 				expect(String(thrown)).to.match(/maxFundingRateMultiple/);
 			}
+		});
+
+		it('reads a bound passed as undefined as the default', async function () {
+			const h = await harness({
+				config: { maxFundingRateMultiple: undefined }
+			});
+			expect(h.engine.config.maxFundingRateMultiple).to.equal(2);
 		});
 	});
 

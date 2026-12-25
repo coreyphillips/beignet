@@ -1211,7 +1211,7 @@ export class WalletFundingProvider implements IFundingProvider {
 		address: string,
 		amountSats: bigint,
 		satsPerByte: number
-	): Promise<bigint | null> {
+	): Promise<bigint | 'refused' | null> {
 		return this.runSelection(async () => {
 			await this.prunePledges();
 			const priced = this.wallet.getFeeInfo?.({
@@ -1224,8 +1224,15 @@ export class WalletFundingProvider implements IFundingProvider {
 			const fee = (
 				priced as IResultOk<{ totalFee: number; satsPerByte: number }>
 			).value;
-			// A capped rate means the send is refused at this one.
-			if (fee.satsPerByte !== satsPerByte) return null;
+			// A capped rate means the send is refused at this one. A wallet short
+			// of the amount is capped too, but coins can arrive before the build,
+			// such as the change of the last funding, so that is only no price.
+			if (fee.satsPerByte !== satsPerByte) {
+				const free = (this.wallet.listUtxos?.() ?? [])
+					.filter((u) => !this.wallet.isUtxoFrozen?.(u.tx_hash, u.tx_pos))
+					.reduce((sum, u) => sum + u.value, 0);
+				return free < Number(amountSats) ? null : 'refused';
+			}
 			return BigInt(fee.totalFee);
 		});
 	}

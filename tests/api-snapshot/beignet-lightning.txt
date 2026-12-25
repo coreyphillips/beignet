@@ -6940,7 +6940,7 @@ method node.IFundingProvider.keepSponsorCoins?(rule: () => node.ISponsorCoinRule
 method node.IFundingProvider.pledgeTransactionInputs?(txHex: string): Promise<void>
 method node.IFundingProvider.prepareFixedOutputFees?(request: wallet.IFixedOutputFeePreparationRequest): Promise<wallet.IFixedOutputFeePreparation | undefined>
 method node.IFundingProvider.quoteDualFundingMax?(feeratePerKw: number): { fundingSatoshis: bigint; spendableSats: bigint; feeSats: bigint; inputCount: number; }
-method node.IFundingProvider.quoteFundingFee?(address: string, amountSats: bigint, satsPerByte: number): Promise<bigint | null>
+method node.IFundingProvider.quoteFundingFee?(address: string, amountSats: bigint, satsPerByte: number): Promise<bigint | 'refused' | null>
 method node.IFundingProvider.quoteSpliceIn?(feeratePerKw: number, taprootSharedInput?: boolean): { spendableSats: bigint; feeSats: bigint; maxAmountSats: bigint; inputCount: number; }
 method node.IFundingProvider.releaseFixedOutputFeeCoins?(): Promise<boolean>
 method node.IFundingProvider.releaseInputPledges?(outpoints: Array<{ txid: string; vout: number; }>): Promise<void>
@@ -10223,7 +10223,7 @@ method swaps.IReverseSwapProviderDeps.onHeld(cb: (event: { paymentHash: Buffer; 
 method swaps.IReverseSwapProviderDeps.onHoldCancelled(cb: (event: { paymentHash: Buffer; reason: string; }) => void): () => void
 property swaps.IReverseSwapProviderDeps.peers: directFunding.IDfPeerMessaging
 method swaps.IReverseSwapProviderDeps.pledge?(txHex: string): Promise<void> | void
-method swaps.IReverseSwapProviderDeps.quoteFundingFee?(address: string, amountSat: bigint, feeRateSatPerVbyte: number): Promise<bigint | null>
+method swaps.IReverseSwapProviderDeps.quoteFundingFee?(address: string, amountSat: bigint, feeRateSatPerVbyte: number): Promise<bigint | 'refused' | null>
 method swaps.IReverseSwapProviderDeps.refundDestinationScript(): Buffer
 method swaps.IReverseSwapProviderDeps.releasePledges?(txHex: string): Promise<void> | void
 property swaps.IReverseSwapProviderDeps.resolver: swaps.SwapChainResolver
@@ -11332,7 +11332,7 @@ method wallet.WalletFundingProvider.keepSponsorCoins(rule: () => node.ISponsorCo
 method wallet.WalletFundingProvider.pledgeTransactionInputs(txHex: string): Promise<void>
 method wallet.WalletFundingProvider.prepareFixedOutputFees(request: wallet.IFixedOutputFeePreparationRequest): Promise<wallet.IFixedOutputFeePreparation | undefined>
 method wallet.WalletFundingProvider.quoteDualFundingMax(feeratePerKw: number): { fundingSatoshis: bigint; spendableSats: bigint; feeSats: bigint; inputCount: number; }
-method wallet.WalletFundingProvider.quoteFundingFee(address: string, amountSats: bigint, satsPerByte: number): Promise<bigint | null>
+method wallet.WalletFundingProvider.quoteFundingFee(address: string, amountSats: bigint, satsPerByte: number): Promise<bigint | 'refused' | null>
 method wallet.WalletFundingProvider.quoteSpliceIn(feeratePerKw: number, taprootSharedInput?: boolean): { spendableSats: bigint; feeSats: bigint; maxAmountSats: bigint; inputCount: number; }
 method wallet.WalletFundingProvider.releaseFixedOutputFeeCoins(): Promise<boolean>
 method wallet.WalletFundingProvider.releaseInputPledges(outpoints: Array<{ txid: string; vout: number; }>): Promise<void>

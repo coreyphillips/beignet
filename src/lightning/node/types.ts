@@ -256,15 +256,16 @@ export interface IFundingProvider {
 
 	/**
 	 * The miner fee buildFundingTransaction would pay for a fixed amount at
-	 * this rate, over the coins it would select now, or null when the wallet
-	 * cannot price it (optional). Must not reserve anything. A reverse swap
-	 * quotes its funding on it (issue #2263).
+	 * this rate, over the coins it would select now (optional). 'refused' when
+	 * the wallet will not send at this rate, null when it cannot price the
+	 * send. Must not reserve anything. A reverse swap quotes its funding on it
+	 * (issue #2263).
 	 */
 	quoteFundingFee?(
 		address: string,
 		amountSats: bigint,
 		satsPerByte: number
-	): Promise<bigint | null>;
+	): Promise<bigint | 'refused' | null>;
 
 	broadcastTransaction(txHex: string): Promise<string>;
 

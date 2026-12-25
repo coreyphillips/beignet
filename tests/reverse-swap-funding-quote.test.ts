@@ -24,6 +24,7 @@ import {
 } from '../src';
 import { BeignetCustomSubtype } from '../src/lightning/message/custom';
 import {
+	ISwapCreateAck,
 	ISwapQuote,
 	ISwapRecord,
 	SwapWireDirection,
@@ -34,6 +35,7 @@ import {
 } from '../src/lightning/swaps';
 import { WalletFundingProvider } from '../src/lightning/wallet/wallet-funding-provider';
 import {
+	IClientSwap,
 	ISwapHarness,
 	clientSwap,
 	harness,
@@ -121,7 +123,7 @@ describe("Reverse swap quotes at the wallet's price of the funding (#2263)", fun
 		});
 	}
 
-	async function quote(h: ISwapHarness): Promise<ISwapQuote> {
+	async function askQuote(h: ISwapHarness): Promise<ISwapQuote> {
 		h.client.sendCustomMessage(
 			h.provider.id,
 			BeignetCustomSubtype.SWAP_QUOTE_REQUEST,
@@ -135,14 +137,19 @@ describe("Reverse swap quotes at the wallet's price of the funding (#2263)", fun
 		const frame = h.provider.sent.find(
 			(s) => s.subtype === BeignetCustomSubtype.SWAP_QUOTE
 		);
-		const answer = decodeSwapQuote(frame!.payload);
+		return decodeSwapQuote(frame!.payload);
+	}
+
+	async function quote(h: ISwapHarness): Promise<ISwapQuote> {
+		const answer = await askQuote(h);
 		expect(answer.accepted, answer.reasonText).to.equal(true);
 		return answer;
 	}
 
-	/** Create the swap, move the live rate, pay the hold, and fund. */
-	async function fund(h: ISwapHarness, liveRate: number): Promise<ISwapRecord> {
-		const swap = clientSwap();
+	async function create(
+		h: ISwapHarness,
+		swap: IClientSwap
+	): Promise<ISwapCreateAck> {
 		h.client.sendCustomMessage(
 			h.provider.id,
 			BeignetCustomSubtype.SWAP_CREATE,
@@ -159,7 +166,13 @@ describe("Reverse swap quotes at the wallet's price of the funding (#2263)", fun
 		const frame = h.provider.sent.find(
 			(s) => s.subtype === BeignetCustomSubtype.SWAP_CREATE_ACK
 		);
-		const ack = decodeSwapCreateAck(frame!.payload);
+		return decodeSwapCreateAck(frame!.payload);
+	}
+
+	/** Create the swap, move the live rate, pay the hold, and fund. */
+	async function fund(h: ISwapHarness, liveRate: number): Promise<ISwapRecord> {
+		const swap = clientSwap();
+		const ack = await create(h, swap);
 		expect(ack.accepted, ack.reasonText).to.equal(true);
 		h.feeRate = liveRate;
 		const [created] = h.ledger.list();
@@ -318,17 +331,33 @@ describe("Reverse swap quotes at the wallet's price of the funding (#2263)", fun
 		}
 	});
 
-	it('falls back to the fixed estimate when the wallet has no price', async () => {
-		// Too few coins, and a rate whose fee is over half the payment, which
-		// the wallet refuses to send at.
+	it('falls back to the fixed estimate while the wallet is short of coins', async () => {
+		for (const values of [[], [12_000]]) {
+			const { wallet } = setCoins(values);
+			const h = await engineOver(wallet, 2);
+			try {
+				expect((await quote(h)).minerFeeSat).to.equal(400n);
+			} finally {
+				h.engine.stop();
+			}
+		}
+	});
+
+	it('refuses the swap at a rate the wallet refuses to send at', async () => {
+		// The fee is over half the payment: on one coin, on twenty, and on so
+		// many that the wallet refuses every rate.
 		for (const [values, rate] of [
-			[[12_000], 2],
-			[[60_000], 100]
-		] as const) {
-			const { wallet } = setCoins([...values]);
+			[[60_000], 100],
+			[Array(20).fill(5_000), 10],
+			[Array(150).fill(5_000), 2]
+		] as Array<[number[], number]>) {
+			const { wallet } = setCoins(values);
 			const h = await engineOver(wallet, rate);
 			try {
-				expect((await quote(h)).minerFeeSat).to.equal(BigInt(200 * rate));
+				expect((await askQuote(h)).accepted).to.equal(false);
+				expect((await create(h, clientSwap())).accepted).to.equal(false);
+				expect(h.ledger.list()).to.have.length(0);
+				expect(h.holds.invoices.size).to.equal(0);
 			} finally {
 				h.engine.stop();
 			}

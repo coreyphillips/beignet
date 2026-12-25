@@ -218,7 +218,8 @@ The client receives exactly `onchainAmountSat`; the invoice is that plus
 the wallet's own price of the funding at the estimated rate, over the coins it
 would spend now (`IFundingProvider.quoteFundingFee`), so it depends on the
 wallet's coins and its `coinSelectPreference`. `fundingVbytesEstimate` (200 vB)
-is used only when the wallet has no price. The swap id is
+is used only when the wallet has no price. A rate the wallet refuses to send
+at refuses the quote and the create. The swap id is
 derived from the peer and the hash, so an identical repeated create returns
 the same ack and any other reuse of a hash is refused. A create is also
 refused (`RATE_LIMITED`) while its peer has `maxCreatedPerPeer` (default 4)
