@@ -311,11 +311,19 @@ export interface IAssetConversionFunding {
 	fundingProofs?: Buffer;
 }
 
-/** One branch of a conversion's exits as the host sees it: its type, funding and both holders' views, built without leaves. */
+/**
+ * One branch of a conversion's exits as the host sees it: its type, funding
+ * and both holders' views, built without leaves. `minimumDepth` is the depth
+ * the retained branch must carry: the terms' lock depth for the candidate,
+ * and for the parent the opening's, or for an asset parent on a later funding
+ * the depth that funding was agreed at. Engines up to 0.47.7 leave it out, and
+ * a host then assumes 3, the depth their acceptors send.
+ */
 export type IAssetConversionHostBranch =
 	| {
 			type: 'plain';
 			channelType: string;
+			minimumDepth?: number;
 			funding: IFinalFundingReference;
 			local: IAssetSpliceHostHolder;
 			remote: IAssetSpliceHostHolder;
@@ -323,6 +331,7 @@ export type IAssetConversionHostBranch =
 	| {
 			type: 'asset';
 			channelType: string;
+			minimumDepth?: number;
 			funding: IFinalFundingReference;
 			fundingRoot: Buffer;
 			local: IAssetSpliceHostHolder;

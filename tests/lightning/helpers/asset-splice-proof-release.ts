@@ -374,7 +374,7 @@ export function setupAssetSpliceProofs(
 				htlcs: []
 			});
 			return {
-				minimumDepth: 3,
+				minimumDepth: old ? opening.minimumDepth : 3,
 				funding,
 				localRecovery: recovery(i),
 				remoteRecovery: recovery(1 - i),

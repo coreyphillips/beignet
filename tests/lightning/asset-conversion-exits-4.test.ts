@@ -73,6 +73,7 @@ import {
 	toPhase,
 	endedKinds
 } from './helpers/conversion-signing';
+import { setOpeningDepth } from './helpers/final-opening';
 import {
 	clean,
 	exitPairs,
@@ -89,6 +90,24 @@ import {
 describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, section 13, the exits file)', function () {
 	this.timeout(240000);
 	const { s, shared, fresh } = exitPairs();
+	/** A conversion pair over an asset pair whose splice both sides adopted. */
+	const splicedPair = async (
+		spliced: Awaited<ReturnType<typeof assetTypePair>>
+	): Promise<IConversionPair> => {
+		await spliced.p.start();
+		await spliced.p.drain();
+		await spliced.p.adopt();
+		const p = await conversionPair(s, 'asset', {
+			existing: {
+				id: spliced.id,
+				stores: spliced.devices.map((d) => d.store),
+				roots: spliced.devices.map((d) => d.root),
+				nodeIds: [spliced.bindings[0].nodeId, spliced.bindings[1].nodeId]
+			}
+		});
+		clean(p);
+		return p;
+	};
 
 	describe("The candidate's parameters (A27)", () => {
 		it("A27. refuses a candidate dust that differs from the session's after the record, with the parameters text", async () => {
@@ -153,19 +172,7 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 			}`, async () => {
 				// k = 1: one update round on the adopted candidate, through the
 				// pair, since the splice fixture cannot adopt at k = 1 directly.
-				const spliced = await assetTypePair(s, 0);
-				await spliced.p.start();
-				await spliced.p.drain();
-				await spliced.p.adopt();
-				const p = await conversionPair(s, 'asset', {
-					existing: {
-						id: spliced.id,
-						stores: spliced.devices.map((d) => d.store),
-						roots: spliced.devices.map((d) => d.root),
-						nodeIds: [spliced.bindings[0].nodeId, spliced.bindings[1].nodeId]
-					}
-				});
-				clean(p);
+				const p = await splicedPair(await assetTypePair(s, 0));
 				if (k === 1) await updateRound(p);
 				const spies = p.stores.map((st) =>
 					sinon.spy(st, 'retainFinalConversionExits')
@@ -188,6 +195,65 @@ describe('Asset conversion signs both exits up to the 4b fence (#2151 step 4b, s
 					});
 				}
 			});
+	});
+
+	describe("The branches' minimum depth in the views (#2270)", () => {
+		/** Both hosts retain the depths their views name, with nothing read from the store. */
+		const convertsFromViews = async (
+			p: IConversionPair,
+			depth: { parent: number; candidate: number }
+		): Promise<void> => {
+			for (const h of p.hosts)
+				h.retainExits = (ctx, views, exact): unknown => {
+					const r = stubExitReceipt(h, ctx, views, exact);
+					for (const name of ['parent', 'candidate'] as const)
+						(r[name] as { minimumDepth?: number }).minimumDepth =
+							views[name].minimumDepth;
+					return r;
+				};
+			const c = capture(p);
+			const spies = p.stores.map((st) =>
+				sinon.spy(st, 'retainFinalConversionExits')
+			);
+			await run(p, 0);
+			for (const i of [0, 1] as const) {
+				const views = c.views[i]!;
+				expect(
+					{
+						parent: views.parent.minimumDepth,
+						candidate: views.candidate.minimumDepth
+					},
+					'side ' + i + "'s views"
+				).to.deep.equal(depth);
+				expect(abandoned(p, i), 'side ' + i).to.deep.equal([FENCE]);
+				expect(spies[i].callCount, 'side ' + i + ' retained').to.equal(1);
+				const exits = spies[i].firstCall.args[1];
+				expect(exits.parent.minimumDepth).to.equal(depth.parent);
+				expect(exits.candidate.minimumDepth).to.equal(depth.candidate);
+			}
+		};
+
+		for (const kind of ['plain', 'asset'] as const)
+			it(`converts a channel opened at depth 5 from the depths the views name (${kind} parent)`, async () => {
+				const p = await fresh(kind, { openingDepth: 5 });
+				await convertsFromViews(p, { parent: 5, candidate: 3 });
+			});
+
+		it("names the splice's depth, not the opening's, for an asset parent that spliced", async () => {
+			const undo = setOpeningDepth(5);
+			let spliced: Awaited<ReturnType<typeof assetTypePair>>;
+			try {
+				spliced = await assetTypePair(s, 0);
+			} finally {
+				undo();
+			}
+			const p = await splicedPair(spliced);
+			expect(
+				p.stores[0].loadFinalOpening(p.id)!.minimumDepth,
+				"the opening's depth"
+			).to.equal(5);
+			await convertsFromViews(p, { parent: 3, candidate: 3 });
+		});
 	});
 
 	describe("The peer's commitment_signed (V5: A30 to A32)", () => {

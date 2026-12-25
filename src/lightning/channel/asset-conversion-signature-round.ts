@@ -514,6 +514,10 @@ export class ConversionSignatureRound {
 				name === 'parent' ? this.f.parent.channelType : this.f.targetType;
 			const base = {
 				channelType,
+				// What checkReceipt compares: not always the opening's, since an
+				// asset parent that spliced carries its splice's depth.
+				minimumDepth:
+					name === 'parent' ? this.parentBranch.minimumDepth : this.f.lockDepth,
 				funding: { ...this.funding[name] },
 				local: holderView(name, 'local'),
 				remote: holderView(name, 'remote')
