@@ -190,6 +190,12 @@ export interface IWalletLike {
 		connectedToElectrum?: boolean;
 	};
 	listUtxos?(): ISpliceUtxo[];
+	/**
+	 * The numbers of the last scan issued and of the scan listUtxos shows.
+	 * Without it, a coin found spent counts as spent until a later check finds
+	 * it listed, whatever the scans in between list.
+	 */
+	utxoScans?(): { issued: number; applied: number };
 	/** Refresh Bitcoin change after another fee transaction consumes the available coin. */
 	refreshWallet?(options: Record<string, never>): Promise<IResult>;
 	/** Returns the WIF-encoded private key for a derivation path. */
@@ -286,13 +292,13 @@ export class WalletFundingProvider implements IFundingProvider {
 	private ownedFreezes = new Set<string>();
 	private adoptedStale = false;
 	/**
-	 * Coins of the wallet's list that the server's last answer about them no
-	 * longer listed unspent (issue #2257). The quotes are synchronous and
-	 * cannot ask, so they leave these out. Held by object, not by outpoint: a
-	 * scan builds every coin anew from a later answer of the same server, so a
-	 * coin it lists again counts again.
+	 * Outpoints that the server's last answer about them no longer listed
+	 * unspent (issue #2257), each with the last scan the wallet had issued by
+	 * then. The quotes are synchronous and cannot ask, so they leave these out.
+	 * A coin that a later scan lists counts again. A scan issued before the
+	 * answer may have read the server before the spend, so it proves nothing.
 	 */
-	private unlistedCoins = new WeakSet<ISpliceUtxo>();
+	private unlistedCoins = new Map<string, number>();
 	/** When a fee bump's check last failed. */
 	private bumpCheckFailedAt = -Infinity;
 	/** How long fee bumps go without the check after that. */
@@ -1498,11 +1504,17 @@ export class WalletFundingProvider implements IFundingProvider {
 		);
 	}
 
+	/** Whether unlistedCoins holds the coin and no later scan listed it again. */
+	private knownSpent(u: ISpliceUtxo): boolean {
+		const scan = this.unlistedCoins.get(`${u.tx_hash}:${u.tx_pos}`);
+		return (
+			scan !== undefined && (this.wallet.utxoScans?.().applied ?? 0) <= scan
+		);
+	}
+
 	/** The coins a quote counts: the spendable ones, less those known spent. */
 	private quotedUtxos(): ISpliceUtxo[] {
-		return this.spendableP2wpkhUtxos().filter(
-			(u) => !this.unlistedCoins.has(u)
-		);
+		return this.spendableP2wpkhUtxos().filter((u) => !this.knownSpent(u));
 	}
 
 	/**
@@ -1923,7 +1935,7 @@ export class WalletFundingProvider implements IFundingProvider {
 		const knownSpent = (): Set<string> =>
 			new Set(
 				selected
-					.filter((u): boolean => this.unlistedCoins.has(u))
+					.filter((u): boolean => this.knownSpent(u))
 					.map((u): string => `${u.tx_hash}:${u.tx_pos}`)
 			);
 		const spent = skipCheck
@@ -2107,12 +2119,13 @@ export class WalletFundingProvider implements IFundingProvider {
 		// cache's own form: the left-out filter matches on that form, which
 		// is what makes the reselection end.
 		const spent = new Set<string>();
+		const lastScan = this.wallet.utxoScans?.().issued ?? 0;
 		for (const u of confirmed) {
 			const key = `${u.tx_hash}:${u.tx_pos}`;
-			if (unspent.has(key.toLowerCase())) this.unlistedCoins.delete(u);
+			if (unspent.has(key.toLowerCase())) this.unlistedCoins.delete(key);
 			else {
 				spent.add(key);
-				this.unlistedCoins.add(u);
+				this.unlistedCoins.set(key, lastScan);
 			}
 		}
 		return spent;

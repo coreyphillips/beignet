@@ -3179,10 +3179,14 @@ async function bootDaemon(
 					'INVALID_PARAMS',
 					"channelId, direction ('in' or 'out') and feeratePerkw required"
 				);
-			if (direction === 'in') await node.checkFundingCoins();
-			return success(
-				node.spliceQuote(channelId, direction, feeratePerkw, address)
-			);
+			const quote = (): ReturnType<BeignetNode['spliceQuote']> =>
+				node.spliceQuote(channelId, direction, feeratePerkw, address);
+			if (direction === 'in') {
+				// Refuses a bad request before the wait on Electrum.
+				quote();
+				await node.checkFundingCoins();
+			}
+			return success(quote());
 		},
 		'POST /channel/asset-splice': async (body) => {
 			const { channelId, fundingFeeratePerkw, minimumDepth } = body as {

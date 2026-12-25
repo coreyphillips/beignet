@@ -11318,6 +11318,7 @@ method wallet.IWalletLike.sendMax?(params: { address: string; satsPerByte?: numb
 method wallet.IWalletLike.signPsbtWithOurKey?(psbt: string): IResult
 method wallet.IWalletLike.unfreezeUtxo?(params: { txid: string; index: number; }): Promise<IResult>
 method wallet.IWalletLike.unfreezeUtxoIfTagged?(params: { txid: string; index: number; tag: string; }): Promise<IResult>
+method wallet.IWalletLike.utxoScans?(): { issued: number; applied: number; }
 method wallet.IWalletLike.withSendLock?<T>(fn: () => Promise<T>): Promise<T>
 class wallet.WalletFundingProvider implements node.IFundingProvider
 constructor wallet.WalletFundingProvider(wallet: wallet.IWalletLike, options?: { fixedOutputFees?: wallet.IFixedOutputFeePolicy; finalOpeningCandidates?: () => IFinalOpeningCandidate[]; finalSpliceOutpoints?: (options?: { tolerant?: boolean; }) => ReadonlySet<string>; fixedOutputFeeRefusal?: wallet.FixedOutputFeeError; })

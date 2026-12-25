@@ -289,7 +289,16 @@ describe('Daemon splice-out address passthrough', function () {
 				);
 				expect(res.status).to.equal(200);
 			}
-			expect(calls).to.deep.equal(['checked', 'in', 'out']);
+			expect(calls).to.deep.equal(['in', 'checked', 'in', 'out']);
+
+			calls.length = 0;
+			const refused = await request(
+				port,
+				{ channelId: 'zz', direction: 'in', feeratePerkw: 253 },
+				'/channel/splice-quote'
+			);
+			expect(refused.status).to.equal(400);
+			expect(calls, 'no read for a refused request').to.deep.equal([]);
 		} finally {
 			Object.assign(engine, { spliceQuote, checkFundingCoins });
 		}

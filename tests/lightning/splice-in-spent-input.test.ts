@@ -16,7 +16,9 @@
  */
 import { expect } from 'chai';
 import crypto from 'crypto';
+import net from 'net';
 import sinon from 'sinon';
+import tls from 'tls';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { ECPairFactory } from 'ecpair';
@@ -34,6 +36,18 @@ import { IChannelBasepoints } from '../../src/lightning/keys/derivation';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { WalletFundingProvider } from '../../src/lightning/wallet/wallet-funding-provider';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
+import {
+	EAddressType,
+	EAvailableNetworks,
+	EProtocol,
+	IGetUtxosResponse,
+	IUtxo,
+	Result,
+	Wallet,
+	createMemoryStorage,
+	err as walletErr,
+	ok as walletOk
+} from '../../src';
 
 bitcoin.initEccLib(ecc);
 const ECPair = ECPairFactory(ecc);
@@ -90,6 +104,8 @@ function makeWallet(
 ): {
 	wallet: Record<string, unknown>;
 	cache: ICoin[];
+	/** The last scan issued, and the one the cache shows. */
+	scans: { issued: number; applied: number };
 	frozen: Map<string, { freezeTag?: string }>;
 	chain: {
 		/** Outputs the server lists unspent now. */
@@ -190,10 +206,12 @@ function makeWallet(
 		}
 	};
 	const frozen = new Map<string, { freezeTag?: string }>();
+	const scans = { issued: 0, applied: 0 };
 	const wallet = {
 		network: 'regtest',
 		send: async (): Promise<IResultLike> => ok(''),
 		listUtxos: (): ICoin[] => cache,
+		utxoScans: (): typeof scans => scans,
 		getPrivateKey: (path: string): string => wifByPath.get(path)!,
 		getChangeAddress: async (): Promise<IResultLike> =>
 			ok({ address: change.address! }),
@@ -287,6 +305,7 @@ function makeWallet(
 	return {
 		wallet,
 		cache,
+		scans,
 		frozen,
 		chain,
 		changeScript: change.output!,
@@ -879,8 +898,9 @@ describe('The other users of the cached coin list (issue #2257)', function () {
 			const { provider, w } = spentFixture([]);
 			await provider.checkFundingCoins();
 			expect(provider.quoteDualFundingMax(253).spendableSats).to.equal(0n);
-			// A scan lists each coin as a new object, here back in the mempool.
-			w.cache[0] = { ...w.cache[0], height: 0 };
+			// A scan issued after the check lists the coin.
+			w.scans.issued++;
+			w.scans.applied++;
 			expect(provider.quoteDualFundingMax(253).spendableSats).to.equal(
 				500_000n
 			);
@@ -921,5 +941,132 @@ describe('The other users of the cached coin list (issue #2257)', function () {
 				node.destroy();
 			}
 		});
+	});
+
+	describe('a scan of the real wallet issued before the check', function () {
+		let wallet: Wallet;
+		afterEach(async function () {
+			sinon.restore();
+			await wallet?.stop();
+		});
+
+		for (const lands of ['while the check is out', 'after the check']) {
+			it(`does not bring a spent coin back when it lands ${lands}`, async function () {
+				const created = await Wallet.create({
+					mnemonic: `${'abandon '.repeat(11)}about`,
+					name: 'spentscan',
+					network: EAvailableNetworks.regtest,
+					storage: createMemoryStorage(),
+					// Unreachable: the test answers for the server.
+					electrumOptions: {
+						net,
+						tls,
+						servers: {
+							host: '127.0.0.1',
+							ssl: 65529,
+							tcp: 65529,
+							protocol: EProtocol.tcp
+						}
+					}
+				});
+				if (created.isErr()) throw created.error;
+				wallet = created.value;
+				// The offline refresh fails but derives the first addresses.
+				await wallet.refreshWallet({});
+				await wallet.updateData({
+					header: { ...wallet.data.header, height: 1_000 }
+				});
+				const { address, index, path, scriptHash, publicKey } =
+					wallet.data.addressIndex[EAddressType.p2wpkh];
+				const parents = new Map<string, string>();
+				const coins = [500_000, 300_000, 80_000].map((value): IUtxo => {
+					const parent = new bitcoin.Transaction();
+					parent.addInput(crypto.randomBytes(32), 0);
+					parent.addOutput(
+						bitcoin.address.toOutputScript(address, network),
+						value
+					);
+					const tx_hash = parent.getId();
+					parents.set(tx_hash, parent.toHex());
+					return {
+						...{ address, index, path, scriptHash, publicKey },
+						...{ tx_hash, tx_pos: 0, value, height: 100 }
+					};
+				});
+				const list = (utxos: IUtxo[]): Result<IGetUtxosResponse> =>
+					walletOk({
+						utxos: utxos.map((u): IUtxo => ({ ...u })),
+						balance: utxos.reduce((sum, u): number => sum + u.value, 0)
+					});
+
+				const { electrum } = wallet;
+				electrum.connectedToElectrum = true;
+				sinon
+					.stub(wallet, 'checkElectrumConnection')
+					.resolves(walletOk('connected'));
+				sinon.stub(electrum, 'getTransactions').callsFake((async (params: {
+					txHashes: Array<{ tx_hash: string }>;
+				}) =>
+					walletOk({
+						data: params.txHashes.map(({ tx_hash }) => ({
+							result: { txid: tx_hash, hex: parents.get(tx_hash) }
+						}))
+					})) as unknown as typeof electrum.getTransactions);
+				const scans = sinon.stub(electrum, 'getUtxos').resolves(list(coins));
+				const checks = sinon.stub(electrum, 'listUnspentAddressScriptHashes');
+				await wallet.refreshUtxos({});
+				const provider = new WalletFundingProvider(wallet);
+				const spendable = (): bigint =>
+					provider.quoteSpliceIn(253).spendableSats;
+				expect(spendable()).to.equal(880_000n);
+
+				// The scan reads the server before the spend, the check after it.
+				let landScan!: () => void;
+				scans.returns(
+					new Promise((resolve): void => {
+						landScan = (): void => resolve(list(coins));
+					})
+				);
+				let answerCheck!: () => void;
+				checks.returns(
+					new Promise((resolve): void => {
+						answerCheck = (): void => resolve(list(coins.slice(1)));
+					})
+				);
+				const scan = wallet.refreshUtxos({});
+				const check = provider.checkFundingCoins();
+				await tick();
+				if (lands === 'while the check is out') {
+					landScan();
+					await scan;
+					answerCheck();
+					await check;
+				} else {
+					answerCheck();
+					await check;
+					landScan();
+					await scan;
+				}
+				expect(wallet.listUtxos()).to.have.length(3);
+				expect(spendable()).to.equal(380_000n);
+
+				// The first bump's own read fails, the second skips its read.
+				checks.reset();
+				checks.resolves(walletErr('server timed out'));
+				const bumps = [
+					await provider.selectFeeBumpInputs(2_000n, 2_500),
+					await provider.selectFeeBumpInputs(2_000n, 2_500)
+				];
+				expect(checks.callCount).to.equal(1);
+				expect(
+					bumps.flatMap(({ inputs }): string[] => selected(inputs))
+				).to.deep.equal(coins.slice(1).map(outpoint));
+
+				// A scan issued after the check is believed.
+				scans.resolves(list(coins));
+				await wallet.refreshUtxos({});
+				expect(spendable()).to.equal(500_000n);
+			});
+		}
 	});
 });
