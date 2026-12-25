@@ -1492,7 +1492,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					);
 				},
 				(id, outpoint) =>
-					!!this.finalObservedClose.get(id)?.spends?.includes(outpoint)
+					!!this.finalObservedClose.get(id)?.spends?.includes(outpoint),
+				// A landed import changes what the depth gate reads (#2333).
+				(id): void => this.settleAssetSpliceDepth(id)
 			);
 		}
 		if (config.finalOpening && config.verifyRemoteFundingInput) {
@@ -13484,6 +13486,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * block's scan left the depth gate false, and no scan asks again until
 	 * the next check. So the gate is settled here, once the coordinator has
 	 * sent our own lock, as the plain splice's adoption settles it (#2300).
+	 * The coordinator settles it too when an import lands, whichever
+	 * observation asked it (#2333): after a restart the journal's import is
+	 * asked again, and its answer can come after the gate's last evaluation,
+	 * as at the reconnect's proof, which no report follows. An opening wakes
+	 * what the depth's own opening wakes (#2310, #2324). Never throws.
 	 */
 	private settleAssetSpliceDepth(id: string): void {
 		try {
