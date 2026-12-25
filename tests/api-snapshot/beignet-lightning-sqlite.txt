@@ -754,6 +754,7 @@ method SqliteStorage.deleteWatchtowerTower(towerUri: string): void
 method SqliteStorage.deleteWebhook(id: string): void
 method SqliteStorage.finalHtlcTimedOut(id: string, paymentHash: Buffer, htlcId: bigint, record?: boolean): boolean
 method SqliteStorage.finalOpeningChannelReady(channelId: string, root: bip32#BIP32Interface): Buffer
+method SqliteStorage.finalOpeningExitRequested(channelId: string): boolean
 method SqliteStorage.finalOpeningTxComplete(channelId: string, fundingPrivateKey: Buffer): Buffer
 method SqliteStorage.finalOpeningTxSignatures(channelId: string, sign: FinalFundingWitnessSigner): Buffer
 method SqliteStorage.finalPeerSimpleShutdownReceived(id: string): boolean

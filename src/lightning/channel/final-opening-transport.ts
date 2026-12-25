@@ -191,7 +191,10 @@ export class FinalOpeningTransport {
 			!connection?.established ||
 			!connection.readySent ||
 			!this.confirmed.has(id) ||
-			!this.permitUpdates(id)
+			!this.permitUpdates(id) ||
+			// Asked before the load below, which selects the exit: a throw there
+			// would hold the funding's confirmation (#2293).
+			this.runtime.storage.finalOpeningExitRequested(id)
 		)
 			return false;
 		const opening = this.runtime.storage.loadFinalDaemonOpening(id);
@@ -200,7 +203,6 @@ export class FinalOpeningTransport {
 		return (
 			(!!opening?.readyExchanged || !!this.recordedType(id, 'plain')) &&
 			!!opening &&
-			!opening.exitToBroadcast &&
 			currentKindOf(
 				this.runtime.storage,
 				id,
@@ -557,15 +559,12 @@ export class FinalOpeningTransport {
 			return;
 		const { storage, dualFunding } = this.runtime;
 		if (!storage.canOpenDualFundedAssets || !dualFunding) return;
-		const opening = storage.loadFinalDaemonOpening(id);
+		const candidate = storage.loadFinalOpening(id);
+		const evidence = storage.loadAssetOpeningEvidence(id);
 		// The opening's anchor is the current era's only while no record exists.
-		if (
-			!opening?.session.assetEvidence ||
-			channelTypeRecordsOf(storage, id).length
-		)
+		if (!candidate || !evidence || channelTypeRecordsOf(storage, id).length)
 			return;
-		const { candidate, session } = opening;
-		const proof = Buffer.from(session.assetEvidence!.fundingProofs, 'hex');
+		const proof = Buffer.from(evidence.fundingProofs, 'hex');
 		const state = { atDepth, height, imported: false, tail: Promise.resolve() };
 		this.assetDepth.set(id, state);
 		this.assetFundingSpendable(id, this.assetSpendable.has(id));
@@ -664,8 +663,13 @@ export class FinalOpeningTransport {
 		)
 			return;
 		const { storage, root } = this.runtime;
-		const opening = storage.loadFinalDaemonOpening(id);
-		if (!opening?.funding || opening.exitToBroadcast) return;
+		// The exit is not selected here: a throw would hold the funding's
+		// confirmation, and a closing channel sends no ready anyway (#2293).
+		if (
+			!storage.loadFinalFundingTransaction(id) ||
+			storage.finalOpeningExitRequested(id)
+		)
+			return;
 		const status =
 			storage.canUpdateFinalCommitments && storage.loadFinalUpdateStatus(id);
 		// A recorded type change follows channel_ready: none is resent.

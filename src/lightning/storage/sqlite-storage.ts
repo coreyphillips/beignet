@@ -1195,7 +1195,7 @@ export class SqliteStorage implements IStorageBackend {
 				closing: closing || undefined
 			};
 		}
-		const opening = this.loadFinalDaemonOpening(channelId);
+		const opening = this.openingMetadata(this.finalOpeningRecord(channelId));
 		if (!opening?.funding || !opening.session.assetEvidence)
 			throw new Error('Asset splice requires a funded opening');
 		return this.assetWalletFundingInfo(
@@ -8418,9 +8418,10 @@ export class SqliteStorage implements IStorageBackend {
 		});
 	}
 
-	private daemonOpening(
+	/** An opening without its requested exit, so no failed exit selection throws here. */
+	private openingMetadata(
 		record: IFinalOpeningRecord | null
-	): IFinalDaemonOpening | null {
+	): Omit<IFinalDaemonOpening, 'exitToBroadcast' | 'exitUnsaved'> | null {
 		if (!record?.nonces.session) return null;
 		const { signing, session } = record.nonces;
 		return {
@@ -8430,26 +8431,46 @@ export class SqliteStorage implements IStorageBackend {
 				record.nonces.peerReady && { readyExchanged: true }),
 			...(signing?.fundingTransaction && {
 				funding: Buffer.from(signing.fundingTransaction, 'hex')
-			}),
-			...(((!this.updateWallet && !this.assetSpliceWallet) ||
-				this.canSignFinalOpening) &&
-				signing?.exit &&
-				this.finalExitRequested(record.candidate.channelId, record.nonces) && {
-					exitToBroadcast: Buffer.from(
-						this.selectedFinalExit(
-							record,
-							this.openingAuthority?.chosenFundingExit(
-								record.candidate.channelId
-							)
-						),
-						'hex'
-					),
-					...((!signing.exitRequested ||
-						this.unsentExits.has(record.candidate.channelId)) && {
-						exitUnsaved: true
-					})
-				})
+			})
 		};
+	}
+
+	private daemonOpening(
+		record: IFinalOpeningRecord | null
+	): IFinalDaemonOpening | null {
+		const opening = this.openingMetadata(record);
+		if (!record || !opening || !this.hasExitToBroadcast(record)) return opening;
+		const id = record.candidate.channelId;
+		return {
+			...opening,
+			exitToBroadcast: Buffer.from(
+				this.selectedFinalExit(
+					record,
+					this.openingAuthority?.chosenFundingExit(id)
+				),
+				'hex'
+			),
+			...((!record.nonces.signing?.exitRequested ||
+				this.unsentExits.has(id)) && { exitUnsaved: true })
+		};
+	}
+
+	private hasExitToBroadcast(record: IFinalOpeningRecord): boolean {
+		return (
+			((!this.updateWallet && !this.assetSpliceWallet) ||
+				this.canSignFinalOpening) &&
+			!!record.nonces.signing?.exit &&
+			this.finalExitRequested(record.candidate.channelId, record.nonces)
+		);
+	}
+
+	/**
+	 * Whether `loadFinalDaemonOpening` has an `exitToBroadcast`, without
+	 * selecting it, so the answer stands when the selection throws.
+	 */
+	finalOpeningExitRequested(channelId: string): boolean {
+		const record = this.finalOpeningRecord(channelId);
+		return !!record?.nonces.session && this.hasExitToBroadcast(record);
 	}
 
 	loadFinalDaemonOpening(channelId: string): IFinalDaemonOpening | null {
