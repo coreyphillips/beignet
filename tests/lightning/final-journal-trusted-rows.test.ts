@@ -4,13 +4,15 @@
  * still refuses what a full read refuses.
  *
  * Red on the base: R1 (every read there selects every row and parses every
- * record). Guards, green there: R2 (each way a row
- * can change under a warm journal, read as the oracle reads it: an UPDATE, a
- * row moved to another journal and back, foreign rows with a text and a real
- * sequence, a delete rolled back, a write in an open transaction, the tail
- * deleted, another connection's writes) and R3 (nothing is written to the
- * wallet file: its schema and its rows are as a read leaves them at the
- * base). Texts are literals.
+ * record). Guards, green there: R2 (each way a row can change under a warm
+ * journal, read as the oracle reads it: an UPDATE, a row moved to another
+ * journal and back, foreign rows with a text and a real sequence, a delete
+ * rolled back, a write in an open transaction, the tail deleted, another
+ * connection's writes, a REPLACE of the last row) and R3 (nothing is
+ * written to the wallet file: its schema and its rows are as a read leaves
+ * them at the base). R5, added with the code since its method is new: a read after a
+ * head returns only what follows a head the journal still extends, else
+ * every record, and refuses as a read does. Texts are literals.
  */
 import { expect } from 'chai';
 import Database from 'better-sqlite3';
@@ -24,8 +26,11 @@ import {
 	type IFinalJournalHead
 } from '../../src/lightning/storage/final-device-journal';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { sha256 } from '../../src/lightning/crypto/provider';
+import { encryptValue } from '../../src/lightning/storage/encryption';
 import {
 	inside,
+	journalKey,
 	openedAssetStore,
 	outcomeOf,
 	restoreRows,
@@ -364,6 +369,95 @@ describe('Asset journal reads select only the rows past a held, unchanged prefix
 			'Final journal differs from the original device',
 			'ok 6'
 		]);
+	});
+
+	it('R5 pin: a read after a head returns the records after it when the journal extends it, else every record, and refuses as a read does', () => {
+		const { store, id } = fresh();
+		const db = inside(store).db;
+		const h3 = fill(store, id, 3);
+		fill(store, id, 2);
+		const all = store.readAssetSpliceJournal(id);
+		const tail = (after?: IFinalJournalHead): Outcome<unknown> =>
+			outcomeOf(() => store.readAssetSpliceJournalAfter(id, after));
+		const whole = { value: { ...all, after: 0 } };
+		expect(tail(h3), 'after 3').to.deep.equal({
+			value: {
+				records: all.records.slice(3),
+				sequence: 5,
+				hash: all.hash,
+				after: 3
+			}
+		});
+		expect(tail(all), 'after the head').to.deep.equal({
+			value: { records: [], sequence: 5, hash: all.hash, after: 5 }
+		});
+		expect(tail(), 'no head').to.deep.equal(whole);
+		expect(
+			tail({ sequence: 3, hash: '00'.repeat(32) }),
+			'another hash'
+		).to.deep.equal(whole);
+		expect(tail({ sequence: 6, hash: all.hash }), 'past the end').to.deep.equal(
+			whole
+		);
+		expect(tail({ sequence: 0, hash: all.hash }), 'at 0').to.deep.equal(whole);
+		// A rewritten row: refused as a read refuses it.
+		const rows = rowsOf(store, id);
+		db.prepare(
+			"UPDATE final_lifecycle_log SET record=? WHERE scope='asset-splice' AND channel_id=? AND sequence=2"
+		).run(rows[3].record, id);
+		expect(tail(h3), 'a rewritten row').to.deep.equal({
+			error: 'Final journal differs from the original device'
+		});
+		restoreRows(store, id, rows);
+		// Truncated with no device, then a forged continuation of the same
+		// length: the head's sequence is there, its hash is not.
+		const authority = inside(store).openingAuthority;
+		inside(store).openingAuthority = null;
+		db.prepare(
+			"DELETE FROM final_lifecycle_log WHERE scope='asset-splice' AND channel_id=? AND sequence>3"
+		).run(id);
+		expect(tail(all), 'truncated to 3').to.deep.equal({
+			value: {
+				records: all.records.slice(0, 3),
+				sequence: 3,
+				hash: h3.hash,
+				after: 0
+			}
+		});
+		const key = journalKey(store, id);
+		let previous = h3.hash;
+		for (const sequence of [4, 5]) {
+			const record = encryptValue(
+				key,
+				JSON.stringify({ sequence, previous, event: { forged: sequence } })
+			);
+			db.prepare(
+				"INSERT INTO final_lifecycle_log (scope,channel_id,sequence,record) VALUES('asset-splice',?,?,?)"
+			).run(id, sequence, record);
+			previous = sha256(Buffer.from(record)).toString('hex');
+		}
+		const forged = tail(all);
+		expect(forged).to.deep.equal({
+			value: {
+				records: [...all.records.slice(0, 3), { forged: 4 }, { forged: 5 }],
+				sequence: 5,
+				hash: previous,
+				after: 0
+			}
+		});
+		expect(tail(h3), 'after 3, forged').to.deep.equal({
+			value: {
+				records: [{ forged: 4 }, { forged: 5 }],
+				sequence: 5,
+				hash: previous,
+				after: 3
+			}
+		});
+		restoreRows(store, id, rows);
+		inside(store).openingAuthority = authority;
+		expect(tail(all)).to.deep.equal({
+			value: { records: [], sequence: 5, hash: all.hash, after: 5 }
+		});
 	});
 
 	it('R3. reads write nothing to the wallet file: its schema and its rows stay as they were', async () => {
