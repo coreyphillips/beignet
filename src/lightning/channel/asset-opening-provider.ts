@@ -528,9 +528,10 @@ export interface IAssetConversionHost {
 	 *   what `recoverOutput` needs for the close's outputs. The channel is
 	 *   closed: it goes on in neither type. Since #2278 it comes for an
 	 *   adopted conversion too, when the candidate left the chain after its
-	 *   adoption (after `retractConversionFunding`): the candidate can never
-	 *   confirm, so the inputs you signed are yours again, also when
-	 *   `confirmConversionFunding` came.
+	 *   adoption: the candidate can never confirm, so the inputs you signed
+	 *   are yours again, also when `confirmConversionFunding` came. It can
+	 *   come before `retractConversionFunding`, which waits for a
+	 *   confirmation still in flight: accept either order.
 	 * - `'stuck'`: The adopted candidate left the chain after its adoption
 	 *   (after `retractConversionFunding`; `confirmConversionFunding` may
 	 *   never have come), and a conflict 6 blocks deep spends one of its

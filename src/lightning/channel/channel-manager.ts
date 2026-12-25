@@ -2346,7 +2346,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const candidate =
 				e?.candidate && ChannelManager.closeSpendsParent(close, e)
 					? e.candidate
-					: this.reconciledParentSpent(id, close.spends);
+					: this.adoptedParentSpent(id, close.spends);
 			if (!candidate) return;
 			if (
 				this.candidateObserved(id, candidate)?.confirmed ||
@@ -2363,22 +2363,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * The candidate of the channel's reconciled conversion whose parent
-	 * output is among `spends` (#2278): once the host confirmed it no
-	 * released entry names it. The scope is read only while the hold holds.
+	 * The candidate a type record adopted whose parent output is among
+	 * `spends` (#2278): once the host confirmed it no released entry names
+	 * it. An earlier record's too, since a later conversion leaves its
+	 * reservations held. The records are read only while the hold holds.
 	 */
-	private reconciledParentSpent(
+	private adoptedParentSpent(
 		id: string,
 		spends: readonly string[]
 	): string | undefined {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage || !this.conversionHeld(id)) return undefined;
-		const r = finalBranchReaders(storage)?.reconciledConversion(id);
-		if (!r) return undefined;
-		const { parent, parentIndex } = r.funding.terms;
-		const outpoint =
-			bitcoin.Transaction.fromHex(parent).getId() + ':' + parentIndex;
-		return spends.includes(outpoint) ? r.candidate : undefined;
+		const record = channelTypeRecordsOf(storage, id).find((r): boolean =>
+			spends.includes(r.parent.txid + ':' + r.parent.outputIndex)
+		);
+		return (
+			record && bitcoin.Transaction.fromHex(record.funding.fundingTxHex).getId()
+		);
 	}
 
 	/**
@@ -2415,8 +2416,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			| undefined;
 		let reconciled = false;
 		try {
-			const r = readers.reconciledConversion(id);
-			if (r?.candidate === candidate) {
+			const r = readers.reconciledConversion(id, candidate);
+			if (r) {
 				if (r.stuck || r.parentClosed) return;
 				reconciled = true;
 				found = r;
@@ -13876,21 +13877,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				this.watchFinalOpening(candidate);
 				// The latest record's funding (#2151 Step 5a, 6.1), once: a released
 				// entry that watches the same output keeps its own watch.
-				const record = channelTypeRecordsOf(store, candidate.channelId).at(-1);
+				const records = channelTypeRecordsOf(store, candidate.channelId);
+				const record = records.at(-1);
 				if (record) {
-					const txid = bitcoin.Transaction.fromHex(
-						record.funding.fundingTxHex
-					).getId();
+					const fundingOf = (r: IFinalChannelTypeRecord): string =>
+						bitcoin.Transaction.fromHex(r.funding.fundingTxHex).getId();
+					const txid = fundingOf(record);
 					// The adopting conversion's lock entry, from disk, before the
 					// record funding's watch, so its first check observes it (#2151
-					// Step 5b, 6.1 and v1.1 item 6).
-					const lock = this.conversionLock;
-					if (lock)
+					// Step 5b, 6.1 and v1.1 item 6). Every record's, as before the
+					// restart: an earlier conversion can end at its parent's close
+					// too, and its entry tells a confirmed candidate (#2278).
+					for (const r of records)
 						try {
-							lock.restoreAdopted(
+							this.conversionLock?.restoreAdopted(
 								candidate.channelId,
 								session.peer,
-								txid,
+								fundingOf(r),
 								this._currentBlockHeight
 							);
 						} catch (error) {

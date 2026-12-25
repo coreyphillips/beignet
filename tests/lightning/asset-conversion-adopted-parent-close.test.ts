@@ -12,13 +12,17 @@ import { expect } from 'chai';
 import type { Transaction } from 'bitcoinjs-lib';
 import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { scratch } from './helpers/channel-type-pairs';
+import { STUB_COIN } from './helpers/conversion-managers';
 import {
 	adoptBoth,
+	convertAgain,
 	DIRECTION,
+	lockKinds,
 	lockRunOf,
 	lockSide,
 	PAIRS,
-	remine
+	remine,
+	type ILockRun
 } from './helpers/conversion-lock';
 import { digestOf, releasedAttemptOf } from './helpers/conversion-revert';
 import {
@@ -26,12 +30,17 @@ import {
 	dropCandidate
 } from './helpers/conversion-two-exits';
 import { factsOf, portOf, twoCoins } from './helpers/conversion-conflict';
-import { cancelPair, castsOf } from './helpers/conversion-cancel';
+import {
+	cancelPair,
+	castsOf,
+	reservedOutpoints
+} from './helpers/conversion-cancel';
 import {
 	claimsOnParent,
 	closeAt,
 	closeLadder,
 	entryOf,
+	holds,
 	parentClosedRows,
 	parentCommitmentOf,
 	reservedHeld,
@@ -123,6 +132,9 @@ describe('Asset conversion adopted parent close (#2278)', function () {
 	this.timeout(150000);
 	const s = scratch('conversion-adopted-parent-close-');
 	after(() => s.release());
+	afterEach(() => {
+		STUB_COIN.salt = '';
+	});
 
 	for (const kind of PAIRS)
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
@@ -247,6 +259,102 @@ describe('Asset conversion adopted parent close (#2278)', function () {
 						'side ' + i + ': the row once it left'
 					).to.have.length(1);
 			});
+
+			it('writes nothing while the candidate is back in a block with its output spent, which its lock entry alone observes, also after a restart', async () => {
+				const r = await reconciledWorld(s, kind);
+				const { close, H } = closeIn(r);
+				// The watcher's check of a spent candidate: its height comes from
+				// the script history, and the funding report carries none.
+				const back = async (): Promise<void> => {
+					for (const i of SIDES) {
+						expect(await lockSide(r, i, { report: false })).to.equal('ok');
+						dropCandidate(r, i);
+					}
+				};
+				await back();
+				await closeLadder(r, close, H, [6]);
+				for (const i of SIDES) expectHeld(r, i, 'back in a block');
+				for (const i of SIDES) {
+					await r.p.restart(i);
+					r.p.managers[i].restoreFinalOpeningBroadcasts();
+				}
+				await back();
+				await closeLadder(r, close, H, [7]);
+				for (const i of SIDES) expectHeld(r, i, 'after a restart');
+				await leaves(r);
+				await closeLadder(r, close, H, [8]);
+				for (const i of SIDES)
+					expect(
+						parentClosedRows(r, i),
+						'side ' + i + ': the row once it left'
+					).to.have.length(1);
+			});
+
+			for (const restarted of [false, true])
+				it(`ends an earlier conversion undone beneath a later one at the close of its own parent${
+					restarted ? ', reconciled only after a restart' : ''
+				}`, async () => {
+					const r = await adoptedWorld(s, kind);
+					const digests = SIDES.map((i): string => digestOf(r, i));
+					const coins = SIDES.map((i): string => reservedOutpoints(r, i)[0]);
+					const close = parentCommitmentOf(r, r.K);
+					const { r2 } = await convertAgain(r, ' adopted parent close');
+					await adoptBoth(r2);
+					if (restarted)
+						for (const i of SIDES) {
+							await r.p.restart(i);
+							r.p.managers[i].restoreFinalOpeningBroadcasts();
+						}
+					remine(r);
+					const runs: ILockRun[] = [r, r2];
+					for (const i of SIDES) {
+						for (const x of runs)
+							expect(await lockSide(x, i, { report: false })).to.equal('ok');
+						expect(
+							lockKinds(r, i).filter((k): boolean => k === 'reconcile'),
+							'fixture: side ' + i + ' reconciles both'
+						).to.have.length(2);
+						expect(holds(r, i, coins[i]), 'fixture: the coin').to.equal(true);
+					}
+					const H = r.chain.tipHeight + 10;
+					// The first candidate is still sampled in its block.
+					await closeLadder(r, close, H, [6]);
+					for (const i of SIDES)
+						expect(parentClosedRows(r, i), 'sampled').to.deep.equal([]);
+					for (const x of runs) await leaves(x as IStuckRun);
+					await closeLadder(r, close, H, [7, 8]);
+					for (const i of SIDES) {
+						const at = 'side ' + i;
+						expect(parentClosedRows(r, i), at + ': its row').to.deep.equal([
+							{
+								kind: 'conversion-parent-closed',
+								digest: digests[i],
+								closeTxid: close.getId(),
+								height: H
+							}
+						]);
+						expect(holds(r, i, coins[i]), at + ': its coin').to.equal(false);
+						expect(
+							revertContexts(r, i).map((c): unknown[] => [
+								c.cause,
+								c.finalDigest,
+								c.conflictTxid
+							]),
+							at + ': its host told once'
+						).to.deep.equal([['parent-close', digests[i], close.getId()]]);
+					}
+					const sends = SIDES.map((i): number => castsOf(r, i, r.cand));
+					for (const i of SIDES) {
+						await r.p.restart(i);
+						r.p.managers[i].restoreFinalOpeningBroadcasts();
+					}
+					await settleLong(r.p);
+					for (const i of SIDES)
+						expect(
+							castsOf(r, i, r.cand) - sends[i],
+							'side ' + i + ': no candidate sent after the row'
+						).to.equal(0);
+				});
 
 			it('ends once: a parent close after the stuck row, and a conflict verdict after the parent-close row, write nothing and tell the host nothing more', async () => {
 				const r = await reconciledWorld(s, kind);

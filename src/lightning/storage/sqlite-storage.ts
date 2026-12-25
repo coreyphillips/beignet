@@ -1694,8 +1694,11 @@ export class SqliteStorage implements IStorageBackend {
 			closeParentClosedConversionAttempt: (id, sequence): void =>
 				this.closeParentClosedConversionAttempt(id, sequence),
 			endedConversions: (id): IEndedConversion[] => this.endedConversions(id),
-			reconciledConversion: (id): IReconciledConversion | undefined =>
-				this.reconciledConversion(id),
+			reconciledConversion: (
+				id,
+				candidate
+			): IReconciledConversion | undefined =>
+				this.reconciledConversion(id, candidate),
 			recordConversionStuck: (id, digest, conflict): boolean =>
 				this.recordConversionStuck(id, digest, conflict),
 			candidateOwnRevocation: (
@@ -5726,12 +5729,20 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * The conversion the latest record adopts with `reconcile` on disk, read
 	 * strictly: the hold's (#2151 Step 5b, 6.4) and the stuck case's (#2151
-	 * Step 6c2, section 3.1). None with no record.
+	 * Step 6c2, section 3.1). With `candidate`, the one of the record that
+	 * adopts it (#2278). None with no record.
 	 */
 	private reconciledState(
-		channelId: string
+		channelId: string,
+		candidate?: string
 	): IFinalConversionState | undefined {
-		const record = this.channelTypeState(channelId)?.records.at(-1);
+		const records = this.channelTypeState(channelId)?.records;
+		const record =
+			candidate === undefined
+				? records?.at(-1)
+				: records?.find(
+						(r): boolean => outpointOf(r.funding).txid === candidate
+				  );
 		if (!record) return undefined;
 		const funding = outpointOf(record.funding);
 		const c = this.finalConversions(channelId).find(
@@ -5755,11 +5766,12 @@ export class SqliteStorage implements IStorageBackend {
 	 * read.
 	 */
 	private reconciledConversion(
-		channelId: string
+		channelId: string,
+		candidate?: string
 	): IReconciledConversion | undefined {
 		try {
 			if (!this.finalBranchRows(channelId, 'conversion')) return undefined;
-			const c = this.reconciledState(channelId);
+			const c = this.reconciledState(channelId, candidate);
 			if (!c?.funding) return undefined;
 			return {
 				digest: c.digest,

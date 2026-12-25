@@ -393,10 +393,14 @@ export interface IFinalBranchReaders {
 	endedConversions(channelId: string): IEndedConversion[];
 	/**
 	 * #2151 Step 6c2 (section 3.1): the conversion the latest record adopts
-	 * with `reconcile` on disk, with the row that ended it when one is;
-	 * read tolerantly, so none when the scope does not read.
+	 * with `reconcile` on disk, or with `candidate` the one of the record
+	 * that adopts it (#2278), with the row that ended it when one is; read
+	 * tolerantly, so none when the scope does not read.
 	 */
-	reconciledConversion(channelId: string): IReconciledConversion | undefined;
+	reconciledConversion(
+		channelId: string,
+		candidate?: string
+	): IReconciledConversion | undefined;
 	/**
 	 * #2151 Step 6c2 (section 3.2): append `conversion-stuck`, refused for
 	 * a digest no record adopts with `reconcile` on disk and for a
@@ -485,7 +489,7 @@ export interface IEndedConversion {
 	told: boolean;
 }
 
-/** The conversion the latest record adopts with `reconcile` on disk (#2151 Step 6c2, section 3.1). */
+/** A conversion a record adopts with `reconcile` on disk (#2151 Step 6c2, section 3.1). */
 export interface IReconciledConversion {
 	/** The conversion's final digest, lowercase hex. */
 	digest: string;

@@ -104,7 +104,8 @@ export interface IConversionLockDeps {
 
 interface ISample {
 	height: number;
-	prove: ConversionInclusionLookup;
+	/** Absent only on a reconciled entry's, which proves nothing. */
+	prove: ConversionInclusionLookup | undefined;
 	current: () => boolean;
 	/** The tip the sample was taken at (#2151 Step 5b, v1.2 item 7). */
 	tip: number;
@@ -311,8 +312,8 @@ export class ConversionLockCoordinator {
 	}
 
 	/**
-	 * At a start (#2151 Step 5b, 6.1): the entry of the conversion the
-	 * channel's latest record adopted, its source read from disk and the
+	 * At a start (#2151 Step 5b, 6.1): the entry of the conversion a type
+	 * record of the channel adopted, its source read from disk and the
 	 * peer the session's, registered before the record funding's watch; a
 	 * reconciled one rebroadcasts its candidate (6.3).
 	 */
@@ -490,8 +491,8 @@ export class ConversionLockCoordinator {
 				)
 					return undefined;
 				const h = e.lock.state();
-				// A reconciled entry takes no new sample, and nothing follows its
-				// `reconcile`: its lock stands past the last sample's tip.
+				// Nothing follows a reconciled entry's `reconcile`: its lock stands
+				// past the last sample's tip.
 				if (!h.needsReconciliation && e.sample && !e.sample.current())
 					return undefined;
 				const local = this.lastLocal(e);
@@ -571,11 +572,15 @@ export class ConversionLockCoordinator {
 		try {
 			const st = e.lock.state();
 			// A reconciled entry observes nothing more: its report, rebroadcast
-			// and retraction run (6.3, v1.2 item 3). The sample that reconciled
-			// it goes with the candidate, or `sampled` would answer for a block
-			// the candidate has left.
+			// and retraction run (6.3, v1.2 item 3). Its sample still follows
+			// the candidate, since `sampled` keeps a parent close from ending
+			// it (#2278): once the candidate's output is spent, no other
+			// observation carries its height.
 			if (st.needsReconciliation) {
-				if (height === undefined || height <= 0) e.sample = undefined;
+				e.sample =
+					height !== undefined && height > 0
+						? { height, prove, current: fresh, tip }
+						: undefined;
 				if (current()) await this.settled(e);
 				return;
 			}
@@ -741,8 +746,8 @@ export class ConversionLockCoordinator {
 		e.rebroadcast = true;
 		let raw: string | undefined;
 		try {
-			const r = this.readers().reconciledConversion(e.id);
-			if ((r?.stuck || r?.parentClosed) && r.candidate === e.terms.txid) return;
+			const r = this.readers().reconciledConversion(e.id, e.terms.txid);
+			if (r?.stuck || r?.parentClosed) return;
 		} catch {
 			// Sent as before.
 		}
