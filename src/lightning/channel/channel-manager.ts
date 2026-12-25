@@ -1611,7 +1611,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					} catch {
 						return false;
 					}
-				}
+				},
+				(id): void => this.assetSpliceGateOpened(id)
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -13309,6 +13310,25 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private assetFundingVerified(id: string): void {
 		this.assetClose?.wake(id);
 		this.assetPaymentsFundingVerified(id, true);
+	}
+	/**
+	 * A channel's asset splice gate went from closed to open, by any writer
+	 * (#2324): what waited in the update transport while it was closed, as
+	 * a chain check's re-proof of an adopted splice holds it (#2304), goes
+	 * now and not at the next block. The close took its step at the same
+	 * opening, in the depth's own wake (#2310). Only on an established
+	 * connection, whose reestablish queued the transport's resume first, and
+	 * not for a channel restored at this start before its first resume. The
+	 * transport queues the pump behind what its queue holds, so nothing runs
+	 * here. Never throws.
+	 */
+	private assetSpliceGateOpened(id: string): void {
+		if (
+			this.assetPaymentsRestored.has(id) ||
+			!this.finalTransport?.connected(id)
+		)
+			return;
+		this.assetUpdates?.fundingVerified(id);
 	}
 	/**
 	 * An asset channel of the private splice profile is ready on this

@@ -144,7 +144,9 @@ export class FinalOpeningTransport {
 		/** An asset channel's ready is exchanged on this connection (#2238). */
 		private readonly assetUsable?: (id: string) => void,
 		/** Whether an asset channel's live funding takes updates now. Never throws. */
-		private readonly assetFunded: (id: string) => boolean = () => false
+		private readonly assetFunded: (id: string) => boolean = () => false,
+		/** The asset splice gate went from closed to open (#2324). Never throws. */
+		private readonly assetSpliceOpened?: (id: string) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
@@ -547,10 +549,17 @@ export class FinalOpeningTransport {
 		}
 	}
 
-	/** The splice wallet verifies and imports its own proofs before passing true here. */
+	/**
+	 * The splice wallet verifies and imports its own proofs before passing
+	 * true here. A write that opens the gate is told after the depth's own
+	 * wakes, whichever writer it is (#2324); a write that changes nothing
+	 * tells nothing.
+	 */
 	assetSpliceSpendable(id: string, ready: boolean): void {
 		this.assetSpendable.delete(id);
-		if (this.hasDepth(id) !== ready) this.setDepth(id, ready);
+		if (this.hasDepth(id) === ready) return;
+		this.setDepth(id, ready);
+		if (ready) this.assetSpliceOpened?.(id);
 	}
 
 	/** A replacement tip can move the same transaction into another block at the same height. */
