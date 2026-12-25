@@ -62,6 +62,7 @@ unexported class FinalDeviceJournal
 constructor FinalDeviceJournal(db: Database.Database, walletKey: Buffer, identity: string, authority: FinalOpeningAuthority | null)
 method FinalDeviceJournal.append<T>(scope: Scope, id: string, head: IFinalJournalHead, event: T): IFinalJournalHead
 method FinalDeviceJournal.read<T>(scope: Scope, id: string, checkpoint?: IFinalJournalHead): IFinalJournalRead<T>
+method FinalDeviceJournal.readAfter<T>(scope: Scope, id: string, after?: IFinalJournalHead): IFinalJournalTail<T>
 method FinalDeviceJournal.reconcile(channelId: string, includeAssetFrames?: boolean, reconciled?: readonly Scope[]): void
 unexported type FinalFundingWitnessSigner = (unsigned: bitcoinjs-lib#Transaction, indices: readonly number[], prevouts: Prevouts) => Buffer[][]
 unexported class FinalOpeningAuthority
@@ -413,6 +414,8 @@ property IFinalJournalHead.hash: string
 property IFinalJournalHead.sequence: number
 unexported interface IFinalJournalRead<T> extends IFinalJournalHead
 property IFinalJournalRead.records: T[]
+unexported interface IFinalJournalTail<T> extends IFinalJournalRead<T>
+property IFinalJournalTail.after: number
 unexported interface IFinalLedgerState
 property IFinalLedgerState.alternatives?: Record<string, IFinalLedgerState>
 property IFinalLedgerState.awaitingFundingNonce?: true
@@ -870,6 +873,7 @@ method SqliteStorage.previewAssetOpeningTxComplete(candidate: IFinalOpeningCandi
 method SqliteStorage.previewFinalOpeningTxComplete(candidate: IFinalOpeningCandidate, fundingKey: Buffer, keyIndex: number): Buffer
 method SqliteStorage.pruneOutboxMessages(channelId: string, keepNewest: number): void
 method SqliteStorage.readAssetSpliceJournal<T = unknown>(channelId: string): IFinalJournalRead<T>
+method SqliteStorage.readAssetSpliceJournalAfter<T = unknown>(channelId: string, after?: IFinalJournalHead): IFinalJournalTail<T>
 method SqliteStorage.receivedAssetSpliceWire(channelId: string, type: beignet/lightning#message.MessageType, payload: Buffer): boolean
 method SqliteStorage.recordFinalConversionFunded(channelId: string, digest: string, transaction: string): boolean
 method SqliteStorage.recordFinalConversionTold(channelId: string, digest: string): boolean

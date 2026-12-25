@@ -9,6 +9,7 @@ import {
 	type AssetSpliceExitEvent,
 	type IAssetSpliceExitProofs
 } from '../storage/asset-splice-exit-proofs';
+import type { IFinalJournalHead } from '../storage/final-device-journal';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import {
@@ -55,6 +56,28 @@ interface LockEvent {
 	event: IAssetSpliceLockEvent;
 	blockHeight?: number;
 }
+interface ImportedRecord {
+	kind: 'asset-splice-imported';
+	txid?: string;
+	blockHash?: string;
+	finalDigest?: string;
+}
+/**
+ * One channel's lock and import records, as read at its journal's head
+ * (#2338). Frozen: only this class reads them.
+ */
+interface JournalView {
+	head: IFinalJournalHead;
+	records: readonly (LockEvent | ImportedRecord)[];
+}
+/** A record and everything in it, frozen. */
+function frozen<T>(value: T): T {
+	if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+		for (const v of Object.values(value)) frozen(v);
+		Object.freeze(value);
+	}
+	return value;
+}
 interface Entry {
 	terms: IAssetSpliceLockTerms;
 	peer: string;
@@ -82,6 +105,8 @@ const TIP_CHANGED_ATTEMPTS = 3;
 /** Bearer of no funding keys. Peer locks and wallet imports are bound to each original-device funding receipt. */
 export class AssetSpliceConfirmationCoordinator {
 	private entries = new Map<string, Entry>();
+	/** Each channel's view, while it has an entry (#2338). */
+	private views = new Map<string, JournalView>();
 	constructor(
 		private readonly store: SqliteStorage,
 		private readonly wallet:
@@ -114,10 +139,36 @@ export class AssetSpliceConfirmationCoordinator {
 		return action.call(this.wallet, ctx);
 	}
 
+	/**
+	 * The channel's lock and import records (#2338): the journal is verified
+	 * on every call as a whole read verifies it, but only the records after
+	 * the head held here are returned, and the view starts over from every
+	 * record when the journal no longer extends that head.
+	 */
+	private view(id: string): JournalView {
+		const held = this.views.get(id);
+		const tail = this.store.readAssetSpliceJournalAfter<
+			LockEvent | ImportedRecord
+		>(id, held?.head);
+		const added = tail.records.filter(
+			(r): boolean =>
+				r.kind === 'asset-splice-lock' || r.kind === 'asset-splice-imported'
+		);
+		const view: JournalView = {
+			head: { sequence: tail.sequence, hash: tail.hash },
+			records:
+				held && tail.after === held.head.sequence
+					? [...held.records, ...added.map(frozen)]
+					: added.map(frozen)
+		};
+		this.views.set(id, view);
+		return view;
+	}
 	private events(terms: IAssetSpliceLockTerms) {
-		const head = this.store.readAssetSpliceJournal<LockEvent>(terms.channelId);
-		const locks = head.records.filter(
-			(v) => v.kind === 'asset-splice-lock' && v.event.terms.txid === terms.txid
+		const { head, records } = this.view(terms.channelId);
+		const locks = records.filter(
+			(v): v is LockEvent =>
+				v.kind === 'asset-splice-lock' && v.event.terms.txid === terms.txid
 		);
 		return { head, locks };
 	}
@@ -233,6 +284,7 @@ export class AssetSpliceConfirmationCoordinator {
 				)
 					this.entries.delete(k);
 			for (const e of era) this.register(e, session.peer);
+			if (!this.hasChannel(channel)) this.views.delete(channel);
 		}
 	}
 	suspend(id: string, txid: string): void {
@@ -389,14 +441,9 @@ export class AssetSpliceConfirmationCoordinator {
 				)
 					return;
 				const { channelId, txid, finalDigest } = e.terms;
-				const head = this.store.readAssetSpliceJournal<{
-					kind: string;
-					txid?: string;
-					blockHash?: string;
-					finalDigest?: string;
-				}>(channelId);
+				const { head, records } = this.view(channelId);
 				if (
-					!head.records.some(
+					!records.some(
 						(r) =>
 							r.kind === 'asset-splice-imported' &&
 							r.txid === txid &&
