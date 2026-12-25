@@ -405,6 +405,8 @@ interface IFinalDaemonOpening {
 	session: IFinalOpeningSession;
 	funding?: Buffer;
 	exitToBroadcast?: Buffer;
+	/** The device holds the exit request and the wallet does not: its write failed. */
+	exitUnsaved?: true;
 	readyExchanged?: true;
 }
 
@@ -8331,7 +8333,8 @@ export class SqliteStorage implements IStorageBackend {
 							)
 						),
 						'hex'
-					)
+					),
+					...(!signing.exitRequested && { exitUnsaved: true })
 				})
 		};
 	}

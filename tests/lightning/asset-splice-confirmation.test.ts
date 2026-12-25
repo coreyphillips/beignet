@@ -14,6 +14,7 @@ import {
 } from '../../src/lightning/chain/chain-watcher';
 import type { IAuxiliaryDualFunding } from '../../src/lightning/channel/asset-opening-provider';
 import { AssetSpliceConfirmationCoordinator } from '../../src/lightning/channel/asset-splice-confirmation';
+import type { IAssetSpliceAnchor } from '../../src/lightning/channel/asset-splice-lock';
 import { nodeStorageView } from '../../src/cli/node-storage-view';
 import { Network } from '../../src/lightning/invoice/types';
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
@@ -747,6 +748,123 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 			} finally {
 				watcher.stop();
 			}
+		});
+	});
+	describe('an exit switch that cannot be saved (#2292)', () => {
+		const FAILED = 'Exit switch failed: simulated write failure';
+		let e: ReturnType<typeof f.evidence>, parent: Buffer;
+		let watcher: ChainWatcher, backend: TwoExitBackend;
+		let broadcasts: string[], reports: string[];
+		const opening = (): ReturnType<SqliteStorage['loadFinalDaemonOpening']> =>
+			f.devices[0].store.loadFinalDaemonOpening(f.id);
+		const recorded = (): string | undefined =>
+			opening()!.exitToBroadcast?.toString('hex');
+		/** Fail the updates the trigger's clause names until the result is called. */
+		const failWrites = (
+			db: SqliteStorage['db'],
+			clause: string
+		): (() => void) => {
+			db.exec(
+				`CREATE TEMP TRIGGER fail_write BEFORE UPDATE OF ${clause} BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END`
+			);
+			return (): void => void db.exec('DROP TRIGGER fail_write');
+		};
+		/** One scan of the replacement's funding, at height 20 with its inclusion proved. */
+		const scan = async (): Promise<void> => {
+			const { funding, fundingTxid } = e.candidate;
+			const out = Transaction.fromHex(funding.fundingTxHex).outs[
+				funding.fundingOutputIndex
+			];
+			await watcher.watchFinalFundingOutput(
+				Buffer.from(f.id, 'hex'),
+				fundingTxid,
+				funding.fundingOutputIndex,
+				3,
+				out.script,
+				out.value,
+				true
+			);
+		};
+		beforeEach(async () => {
+			const { store, party } = f.devices[0];
+			e = f.evidence(0);
+			f.retain(0);
+			f.sign(0, f.context(0));
+			parent = Transaction.fromHex(e.parent.localCommitment).ins[0].hash;
+			const manager = new ChannelManager({
+				finalOpening: { storage: store, root: party.root },
+				persistence: { persist: () => 'committed' }
+			} as unknown as IChannelManagerConfig);
+			manager.restoreAssetSpliceWatches(f.id);
+			reports = [];
+			manager.on('error', (_id: Buffer | null, message: string) =>
+				reports.push(message)
+			);
+			const { funding, fundingTxid: txid } = e.candidate;
+			const tx = Transaction.fromHex(funding.fundingTxHex);
+			const outputIndex = funding.fundingOutputIndex;
+			const out = tx.outs[outputIndex];
+			const hash = computeScriptHash(out.script);
+			backend = new TwoExitBackend();
+			backend.setTransaction(tx);
+			backend.setHistory(hash, [{ txid, height: 20 }]);
+			backend.coins.set(hash, [
+				{ txid, outputIndex, valueSat: out.value, height: 20 }
+			]);
+			backend.getAssetSpliceInclusion =
+				async (): Promise<IAssetSpliceAnchor> => ({
+					txid,
+					blockHash: 'b0'.repeat(32),
+					confirmations: 1
+				});
+			broadcasts = [];
+			backend.broadcastTransaction = async (hex): Promise<string> => {
+				broadcasts.push(hex);
+				return Transaction.fromHex(hex).getId();
+			};
+			watcher = new ChainWatcher({ backend, channelManager: manager });
+			await watcher.start();
+			backend.newBlock(20);
+		});
+		afterEach(() => watcher.stop());
+		it('hands the committed replacement to the chain watcher once wallet writes recover', async () => {
+			const { store } = f.devices[0];
+			const recover = failWrites(
+				store['db'],
+				'nonces_json ON final_opening_candidates'
+			);
+			expect(() => store.requestFinalOpeningExit(f.id, parent)).to.throw(
+				'simulated write failure'
+			);
+			await scan();
+			await scan();
+			expect(recorded()).to.equal(e.candidate.localCommitment);
+			expect(opening()!.exitUnsaved).to.equal(true);
+			expect(broadcasts).to.deep.equal([]);
+			expect(reports).to.deep.equal([FAILED]);
+			recover();
+			await scan();
+			await scan();
+			expect(broadcasts).to.deep.equal([e.candidate.localCommitment]);
+			expect(recorded()).to.equal(e.candidate.localCommitment);
+			expect(opening()).not.to.have.property('exitUnsaved');
+			expect(reports).to.deep.equal([FAILED]);
+		});
+		it('keeps the previous exit while the device cannot commit the replacement', async () => {
+			const { store } = f.devices[0];
+			store.requestFinalOpeningExit(f.id, parent);
+			const recover = failWrites(
+				store['openingAuthority']!['db'],
+				"claim ON claims WHEN OLD.slot GLOB 'funding-exit-choice/*'"
+			);
+			await scan();
+			expect(recorded()).to.equal(e.parent.localCommitment);
+			expect(broadcasts).to.deep.equal([]);
+			expect(reports).to.deep.equal([FAILED]);
+			recover();
+			await scan();
+			expect(recorded()).to.equal(e.candidate.localCommitment);
+			expect(broadcasts).to.deep.equal([e.candidate.localCommitment]);
 		});
 	});
 });

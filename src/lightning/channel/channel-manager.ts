@@ -14370,16 +14370,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
-	/** With an exit requested, request and broadcast the one of a newly observed branch; true when it did. */
+	/**
+	 * With an exit requested, request and broadcast the one of a newly observed
+	 * branch; true when it did. A request the wallet did not save threw before
+	 * its broadcast, so the observed branch's exit goes out then too.
+	 */
 	private switchFinalExit(id: string, storage: SqliteStorage): boolean {
-		const close = storage.loadFinalDaemonOpening(id)?.exitToBroadcast;
+		const opening = storage.loadFinalDaemonOpening(id);
+		const close = opening?.exitToBroadcast;
 		if (!close) return false;
 		const hash = this.observedFinalExit(id);
 		if (
-			close &&
 			hash &&
-			!bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash) &&
-			storage.loadFinalFundingExits(id).some((v) => v.fundingTxid.equals(hash))
+			(bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash)
+				? opening.exitUnsaved
+				: storage
+						.loadFinalFundingExits(id)
+						.some((v) => v.fundingTxid.equals(hash)))
 		) {
 			const exit = storage.requestFinalOpeningExit(id, hash);
 			// Stored now, so no later report offers it again. emit() stops at the
