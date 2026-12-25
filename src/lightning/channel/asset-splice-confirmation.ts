@@ -95,7 +95,14 @@ export class AssetSpliceConfirmationCoordinator {
 		private readonly send: (peer: string, raw: Buffer) => void,
 		private readonly adopted?: (id: string, txid: string) => void,
 		/** Whether a close seen for the channel spends this funding outpoint (`txid:index`). */
-		private readonly closedBy?: (id: string, outpoint: string) => boolean
+		private readonly closedBy?: (id: string, outpoint: string) => boolean,
+		/**
+		 * A settle landed a splice's import, which changes what the channel's
+		 * depth gate reads (#2333): the first import, or one the journal
+		 * already held and the wallet confirmed again, as after a restart.
+		 * Told after our own lock is sent. Never throws.
+		 */
+		private readonly imported?: (id: string) => void
 	) {}
 
 	private walletAction(
@@ -352,6 +359,7 @@ export class AssetSpliceConfirmationCoordinator {
 		}
 		const wire = e.lock.outboundLock();
 		if (!wire || !e.verified) return;
+		let landed = false;
 		if (
 			h.adopted &&
 			e.imported !== local.blockHash &&
@@ -405,6 +413,7 @@ export class AssetSpliceConfirmationCoordinator {
 					e.imported = local.blockHash;
 					this.adopted?.(channelId, txid);
 				} else e.imported = local.blockHash;
+				landed = true;
 			}
 		}
 		if (
@@ -415,6 +424,10 @@ export class AssetSpliceConfirmationCoordinator {
 			this.send(e.peer, wire);
 			e.sent = local.blockHash;
 		}
+		// Whichever observation asked the import, the gate is evaluated at its
+		// answer: no report need follow it (#2333). A settle that found the
+		// import in place, or one a later observation superseded, tells nothing.
+		if (landed && ticket === e.ticket) this.imported?.(e.terms.channelId);
 	}
 	async observe(
 		id: string,
@@ -556,6 +569,13 @@ export class AssetSpliceConfirmationCoordinator {
 						sample.current
 					);
 			}
+	}
+	/** The channels with an entry of this peer (#2333). */
+	channelsOf(peer: string): Set<string> {
+		const ids = new Set<string>();
+		for (const e of this.entries.values())
+			if (e.peer === peer) ids.add(e.terms.channelId);
+		return ids;
 	}
 	disconnected(peer: string): void {
 		// The independent chain watch still establishes which funding can be spent offline.

@@ -1492,7 +1492,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					);
 				},
 				(id, outpoint) =>
-					!!this.finalObservedClose.get(id)?.spends?.includes(outpoint)
+					!!this.finalObservedClose.get(id)?.spends?.includes(outpoint),
+				// A landed import changes what the depth gate reads (#2333).
+				(id): void => this.settleAssetSpliceDepth(id)
 			);
 		}
 		if (config.finalOpening && config.verifyRemoteFundingInput) {
@@ -6305,11 +6307,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		contained((): void => this.assetOpening?.reconnect(peerPubkey));
 		contained((): void => this.assetSplice?.reconnected(peerPubkey));
 		contained((): void => {
-			void this.assetSpliceConfirmation
-				?.reconnected(peerPubkey)
+			const confirmation = this.assetSpliceConfirmation;
+			if (!confirmation) return;
+			void confirmation
+				.reconnected(peerPubkey)
 				.catch((error): void =>
 					this.emitContained('error', null, error.message)
-				);
+				)
+				// The reconnect's re-proof is followed by no report: its end
+				// settles the gate, as a receive's and a retry's do (#2300,
+				// #2333). The gate's own rule applies, so a proof still in its
+				// lookup keeps it closed, and an evaluation that changes nothing
+				// wakes nothing.
+				.then((): void => {
+					for (const id of confirmation.channelsOf(peerPubkey))
+						this.settleAssetSpliceDepth(id);
+				});
 		});
 		contained((): void => {
 			void this.conversionLock
@@ -13484,6 +13497,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * block's scan left the depth gate false, and no scan asks again until
 	 * the next check. So the gate is settled here, once the coordinator has
 	 * sent our own lock, as the plain splice's adoption settles it (#2300).
+	 * The coordinator settles it too when an import lands, whichever
+	 * observation asked it (#2333): after a restart the journal's import is
+	 * asked again, and its answer can come after the gate's last evaluation,
+	 * as at the reconnect's proof, which no report follows. An opening wakes
+	 * what the depth's own opening wakes (#2310, #2324). Never throws.
 	 */
 	private settleAssetSpliceDepth(id: string): void {
 		try {
