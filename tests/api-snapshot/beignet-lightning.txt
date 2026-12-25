@@ -5448,6 +5448,8 @@ property gossip.ILocalChannelEdge.peer: Buffer
 property gossip.ILocalChannelEdge.shortChannelId: Buffer
 interface gossip.IMissionControlConfig
 property gossip.IMissionControlConfig.failurePenaltyBaseMsat?: number
+property gossip.IMissionControlConfig.liquidityPenaltyAmountMsat?: number
+property gossip.IMissionControlConfig.liquidityPenaltyMsat?: number
 property gossip.IMissionControlConfig.maxPenaltyMsat?: number
 property gossip.IMissionControlConfig.penaltyHalfLifeMs?: number
 interface gossip.IMultiPathRoute
@@ -5522,10 +5524,15 @@ class gossip.MissionControl
 constructor gossip.MissionControl(config?: gossip.IMissionControlConfig)
 method gossip.MissionControl.clear(): void
 method gossip.MissionControl.export(): string
-method gossip.MissionControl.getPenalty(scidHex: string, currentAmountMsat?: bigint): bigint
+method gossip.MissionControl.getCarryProbability(scidHex: string, direction: number, amountMsat: bigint, capacityMsat?: bigint): number
+method gossip.MissionControl.getLiquidityPenalty(scidHex: string, direction: number, amountMsat: bigint, capacityMsat?: bigint): bigint
+method gossip.MissionControl.getPenalty(scidHex: string, currentAmountMsat?: bigint, direction?: number): bigint
 method gossip.MissionControl.import(json: string): void
 method gossip.MissionControl.prune(thresholdMsat?: number): number
-method gossip.MissionControl.recordFailure(scidHex: string, amountMsat?: bigint): void
+method gossip.MissionControl.recordFailure(scidHex: string, amountMsat?: bigint, direction?: number): void
+method gossip.MissionControl.recordForwarded(scidHex: string, direction: number, amountMsat: bigint, capacityMsat?: bigint): void
+method gossip.MissionControl.recordRefused(scidHex: string, direction: number, amountMsat: bigint, capacityMsat?: bigint): void
+method gossip.MissionControl.recordSettled(scidHex: string, direction: number, amountMsat: bigint, capacityMsat?: bigint): void
 method gossip.MissionControl.recordSuccess(scidHex: string): void
 get gossip.MissionControl.size(): number
 const gossip.NODE_ANN_TLV_LEASE_RATES = 1n
@@ -5602,9 +5609,9 @@ function gossip.encodeShortChannelId(scid: gossip.IShortChannelId): Buffer
 function gossip.encodeShortChannelIds(scids: Buffer[]): Buffer
 function gossip.encodeShortChannelIdsCompressed(scids: Buffer[]): Buffer
 function gossip.fetchRapidGossipSnapshot(url?: string, timeoutMs?: number, maxBytes?: number): Promise<Buffer>
-function gossip.findMultiPathRoute(graph: gossip.NetworkGraph, source: Buffer, destination: Buffer, amountMsat: bigint, finalCltvExpiry: number, maxParts?: number, maxHops?: number, missionControl?: gossip.MissionControl, routingHints?: invoice.IRoutingHintHop[][], currentTimestamp?: number, localChannels?: gossip.ILocalChannelEdge[], excludedChannels?: Set<string>, maxCltvExpiry?: number, policyOverrides?: gossip.TPolicyOverrides): gossip.IMultiPathRoute | null
-function gossip.findRoute(graph: gossip.NetworkGraph, source: Buffer, destination: Buffer, amountMsat: bigint, finalCltvExpiry: number, maxHops?: number, excludedChannels?: Set<string>, missionControl?: gossip.MissionControl, maxCltvExpiry?: number, routingHints?: invoice.IRoutingHintHop[][], currentTimestamp?: number, localChannels?: gossip.ILocalChannelEdge[], policyOverrides?: gossip.TPolicyOverrides): gossip.IRoute | null
-function gossip.findRouteToBlindedPath(graph: gossip.NetworkGraph, source: Buffer, blindedPath: onion.IBlindedPath, payInfo: onion.IBlindedPayInfo, amountMsat: bigint, finalCltvExpiry: number, maxHops?: number, excludedChannels?: Set<string>, missionControl?: gossip.MissionControl, localChannels?: gossip.ILocalChannelEdge[], maxCltvExpiry?: number, policyOverrides?: gossip.TPolicyOverrides): gossip.IRoute | null
+function gossip.findMultiPathRoute(graph: gossip.NetworkGraph, source: Buffer, destination: Buffer, amountMsat: bigint, finalCltvExpiry: number, maxParts?: number, maxHops?: number, missionControl?: gossip.MissionControl, routingHints?: invoice.IRoutingHintHop[][], currentTimestamp?: number, localChannels?: gossip.ILocalChannelEdge[], excludedChannels?: Set<string>, maxCltvExpiry?: number, policyOverrides?: gossip.TPolicyOverrides, maxFeeMsat?: bigint): gossip.IMultiPathRoute | null
+function gossip.findRoute(graph: gossip.NetworkGraph, source: Buffer, destination: Buffer, amountMsat: bigint, finalCltvExpiry: number, maxHops?: number, excludedChannels?: Set<string>, missionControl?: gossip.MissionControl, maxCltvExpiry?: number, routingHints?: invoice.IRoutingHintHop[][], currentTimestamp?: number, localChannels?: gossip.ILocalChannelEdge[], policyOverrides?: gossip.TPolicyOverrides, maxFeeMsat?: bigint): gossip.IRoute | null
+function gossip.findRouteToBlindedPath(graph: gossip.NetworkGraph, source: Buffer, blindedPath: onion.IBlindedPath, payInfo: onion.IBlindedPayInfo, amountMsat: bigint, finalCltvExpiry: number, maxHops?: number, excludedChannels?: Set<string>, missionControl?: gossip.MissionControl, localChannels?: gossip.ILocalChannelEdge[], maxCltvExpiry?: number, policyOverrides?: gossip.TPolicyOverrides, maxFeeMsat?: bigint): gossip.IRoute | null
 function gossip.getChannelAnnouncementSignedData(payload: Buffer): Buffer
 function gossip.getChannelUpdateSignedData(payload: Buffer): Buffer
 function gossip.getNodeAnnouncementSignedData(payload: Buffer): Buffer

@@ -255,8 +255,10 @@ import {
 	findMultiPathRoute,
 	findRouteToBlindedPath,
 	calculateFee,
+	edgeDirection,
 	policyOverrideKey
 } from '../gossip/pathfinding';
+import { advertisedCapacityMsat } from '../gossip/liquidity';
 import type { IPayAllRouteResult } from '../gossip/pay-all';
 import { findPayAllRoute } from '../gossip/pay-all';
 import type {
@@ -19091,7 +19093,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					peer: Buffer.from(fromPeerHex, 'hex'),
 					outboundMsat: fromState.localBalanceMsat
 				}
-			]
+			],
+			undefined,
+			maxFeeMsat - toPeerFeeMsat
 		);
 		if (!subRoute) {
 			throw new LightningPaymentError(
@@ -22502,7 +22506,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					this.missionControl,
 					this.getLocalChannelEdges(),
 					cltvBudget,
-					overrides
+					overrides,
+					maxFeeMsat
 				);
 				if (!candidate) continue;
 				// The fee cap judges the fee actually PAID: a self-introduction
@@ -22589,7 +22594,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			invoice.routingHints,
 			undefined,
 			localChannels,
-			overrides
+			overrides,
+			maxFeeMsat
 		);
 		// The router can bound our first hop looser than what addHtlc enforces
 		// (a graph update's advertised maximum, or a race against in-flight
@@ -22633,7 +22639,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				localChannels,
 				excludedChannels,
 				cltvBudget,
-				overrides
+				overrides,
+				maxFeeMsat
 			);
 			if (multiRoute) {
 				if (maxFeeMsat !== undefined && multiRoute.totalFeeMsat > maxFeeMsat) {
@@ -25002,7 +25009,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			undefined,
 			undefined,
 			this.getLocalChannelEdges(),
-			policyOverrides
+			policyOverrides,
+			maxFeeMsat
 		);
 		if (!route) {
 			throw new LightningPaymentError(
@@ -40263,17 +40271,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				payment.metadata._invoice = retryCtx.invoiceStr;
 			}
 			this.paymentRetryContexts.delete(hashHex);
-			this.outboundMppPayments.delete(hashHex);
 			// Record success in MissionControl, over the route of the part
 			// that settled when it is a part of an asset payment sent in parts.
-			const settledRoute =
-				this.assetPartSends.get(outKey)?.route ?? payment.route;
+			this.recordSettledRoutes(
+				hashHex,
+				this.assetPartSends.get(outKey)?.route ?? payment.route
+			);
+			this.outboundMppPayments.delete(hashHex);
 			this.assetPartSends.delete(outKey);
-			if (settledRoute) {
-				for (const hop of settledRoute.hops) {
-					this.missionControl.recordSuccess(hop.shortChannelId.toString('hex'));
-				}
-			}
 			// Clean up HTLC payment mapping. The mapping teardown, the consumed
 			// secret and the settled payment record ride the channel transition
 			// as staged mutations: one journaled transaction instead of an
@@ -40305,11 +40310,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// the channel's write; the record says what it said.
 			const partRoute = this.assetPartSends.get(outKey)?.route;
 			this.assetPartSends.delete(outKey);
-			if (partRoute) {
-				for (const hop of partRoute.hops) {
-					this.missionControl.recordSuccess(hop.shortChannelId.toString('hex'));
-				}
-			}
+			if (partRoute) this.recordSettledRoute(partRoute);
 			this.htlcPaymentMap.delete(outKey);
 			this.withStagedMutations(
 				[{ type: 'delete_htlc_payment_mapping', htlcKey: outKey }],
@@ -40334,6 +40335,72 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.emitHtlcResolved(paymentHash, channelId, htlcId, 'fulfilled');
 		this.emitPaymentPreimage(paymentHash, preimage, 'htlc');
 		return true;
+	}
+
+	/**
+	 * Record a settled payment in MissionControl. A payee takes the parts of a
+	 * payment all together, so one preimage means every part still out arrived.
+	 */
+	private recordSettledRoutes(
+		hashHex: string,
+		route: IPaymentInfo['route']
+	): void {
+		const parts = this.outboundMppPayments
+			.get(hashHex)
+			?.parts.filter((part) => part.status !== PaymentStatus.FAILED);
+		if (parts && parts.length > 0) {
+			for (const part of parts) this.recordSettledRoute(part.route);
+		} else if (route) {
+			this.recordSettledRoute(route);
+		}
+	}
+
+	private recordSettledRoute(route: NonNullable<IPaymentInfo['route']>): void {
+		for (const hop of route.hops) {
+			this.missionControl.recordSuccess(hop.shortChannelId.toString('hex'));
+		}
+		for (const leg of this.remoteLegs(route)) {
+			this.missionControl.recordSettled(
+				leg.scidHex,
+				leg.direction,
+				leg.amountMsat,
+				leg.capacityMsat
+			);
+		}
+	}
+
+	/**
+	 * The channels of a route past the first, with the direction, the amount
+	 * each was asked to carry and its advertised capacity. We know what our own
+	 * first channel holds, and the hops inside a blinded path name no channel,
+	 * so neither is a leg. The last hop of a circular rebalance is one, though
+	 * the channel is ours: it is the peer that forwards or refuses there, and a
+	 * refusal must count in its direction only.
+	 */
+	private remoteLegs(route: NonNullable<IPaymentInfo['route']>): Array<{
+		hopIndex: number;
+		scidHex: string;
+		direction: number;
+		amountMsat: bigint;
+		capacityMsat: bigint | undefined;
+	}> {
+		const legs = [];
+		for (let i = 1; i < route.hops.length; i++) {
+			const hop = route.hops[i];
+			if (hop.shortChannelId.every((byte) => byte === 0)) break;
+			const channel = this.graph.getChannel(hop.shortChannelId);
+			legs.push({
+				hopIndex: i,
+				scidHex: hop.shortChannelId.toString('hex'),
+				direction: edgeDirection(
+					route.hops[i - 1].pubkey.toString('hex'),
+					hop.pubkey.toString('hex')
+				),
+				amountMsat: hop.amountToForwardMsat,
+				capacityMsat: channel && advertisedCapacityMsat(channel)
+			});
+		}
+		return legs;
 	}
 
 	/** 'payment:htlc-resolved' for one offered HTLC of an outgoing payment. */
@@ -40392,12 +40459,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				payment.metadata._invoice = retryCtx.invoiceStr;
 			}
 			this.paymentRetryContexts.delete(hashHex);
+			this.recordSettledRoutes(hashHex, payment.route);
 			this.outboundMppPayments.delete(hashHex);
-			if (payment.route) {
-				for (const hop of payment.route.hops) {
-					this.missionControl.recordSuccess(hop.shortChannelId.toString('hex'));
-				}
-			}
 			// No channel transition to ride here: the claim happened on chain.
 			this.safeStorage(
 				() => this.persistPayment(paymentHash),
@@ -41834,6 +41897,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				payment.failureCode = result.failure.failureCode;
 				payment.failureSourceIndex = result.originIndex;
 				failureData = result.failure.failureData;
+				if (failureRoute) {
+					this.noteFailedAttemptLiquidity(
+						failureRoute,
+						result.originIndex,
+						result.failure.failureCode
+					);
+				}
 			} else {
 				// No HMAC in the chain matched, so we cannot tell which hop failed or
 				// why. Record that rather than leaving an empty failure that reads
@@ -41900,7 +41970,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// one channel whose price we now know.
 		const culpableScid = this.getCulpableHopScid(payment, failureRoute);
 		if (culpableScid && !heightSkew && !repriced) {
-			this.missionControl.recordFailure(culpableScid, payment.amountMsat);
+			// A want of liquidity is about one direction and the amount asked of
+			// it. Any other fault holds for every amount.
+			const refused =
+				payment.failureCode === TEMPORARY_CHANNEL_FAILURE && failureRoute
+					? this.remoteLegs(failureRoute).find(
+							(leg) => leg.scidHex === culpableScid
+					  )
+					: undefined;
+			this.missionControl.recordFailure(
+				culpableScid,
+				refused?.amountMsat,
+				refused?.direction
+			);
 		}
 
 		// Attempt payment retry for temporary failures, plus the height-skew case
@@ -42157,6 +42239,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// The final hop has no outgoing channel, so there is nothing to blame.
 		const outgoingHop = route.hops[index + 1];
 		return outgoingHop?.shortChannelId.toString('hex');
+	}
+
+	/**
+	 * What a failure proven to come from hop `originIndex` says about liquidity:
+	 * every channel up to that hop carried its amount, and a
+	 * temporary_channel_failure means the next one could not.
+	 */
+	private noteFailedAttemptLiquidity(
+		route: NonNullable<IPaymentInfo['route']>,
+		originIndex: number,
+		failureCode: number
+	): void {
+		for (const leg of this.remoteLegs(route)) {
+			if (leg.hopIndex <= originIndex) {
+				this.missionControl.recordForwarded(
+					leg.scidHex,
+					leg.direction,
+					leg.amountMsat,
+					leg.capacityMsat
+				);
+			} else if (
+				leg.hopIndex === originIndex + 1 &&
+				failureCode === TEMPORARY_CHANNEL_FAILURE
+			) {
+				this.missionControl.recordRefused(
+					leg.scidHex,
+					leg.direction,
+					leg.amountMsat,
+					leg.capacityMsat
+				);
+			}
+		}
 	}
 
 	/**
@@ -49719,7 +49833,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					// (private channels; a fresh interop channel paying a CLN offer).
 					this.getLocalChannelEdges(),
 					undefined,
-					policyOverrides
+					policyOverrides,
+					maxFeeMsat
 				);
 				// A self-introduction path is accepted by route construction as
 				// the bare tail BEFORE its decryption, constraints or channel
@@ -49796,7 +49911,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			undefined,
 			undefined,
 			this.getLocalChannelEdges(),
-			policyOverrides
+			policyOverrides,
+			maxFeeMsat
 		);
 		if (!route) {
 			throw new LightningPaymentError(
