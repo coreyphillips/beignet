@@ -40,6 +40,7 @@ export interface IAssetSpliceConfirmation {
 }
 export interface IAssetSpliceConfirmationProvider {
 	verifySpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
+	/** At adoption: import the splice's confirmed proofs at the lock block. Asked again at later observations and on each start, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because a newer observation ended the context's `currentLock()` during the call, is asked again at once by that observation, a bounded number of times (#2344). */
 	confirmSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 	retractSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 }
@@ -96,11 +97,28 @@ interface Entry {
 	imported?: string;
 	retracted?: string;
 	sent?: string;
-	importing?: { block: string; pending: Promise<void> };
+	/** The import in flight, and the asks its burst of crossing observations made, this one included (#2344). */
+	importing?: { block: string; pending: Promise<void>; attempt: number };
 }
 const key = (channel: string, txid: string) => channel + '/' + txid;
 /** Lookups of one observation when each fails only because the tip moved (#2286). */
 const TIP_CHANGED_ATTEMPTS = 3;
+/**
+ * How a host's refusal ends, after any error code of its own, when the
+ * context's `currentLock()` no longer answers as the call needs: the text
+ * the conversion lock reads too (#2312, #2344).
+ */
+const HOST_LOCK_MOVED =
+	'Original device lock disagrees with the candidate or chain';
+/**
+ * The most imports one burst of crossing observations leads to (#2344): a
+ * restart's burst is a few observations of each splice (the watcher's
+ * start, the reconnect, the peer's lock, an update's retry), each able to
+ * cross one call.
+ */
+const CONFIRM_ATTEMPTS = 5;
+const message = (error: unknown): string =>
+	error instanceof Error ? error.message : String(error);
 
 /** Bearer of no funding keys. Peer locks and wallet imports are bound to each original-device funding receipt. */
 export class AssetSpliceConfirmationCoordinator {
@@ -418,8 +436,27 @@ export class AssetSpliceConfirmationCoordinator {
 			!this.store.assetSpliceUpdateHead(e.terms.channelId).inProgress
 		) {
 			const active = e.importing;
+			let attempt = 1;
 			if (active) {
-				await active.pending;
+				try {
+					await active.pending;
+				} catch (error) {
+					// Refused only because a newer observation ended the call's
+					// context. This one began during the call and waited for it, so
+					// if it is still the newest and current, it asks again now, not
+					// at the next observation, a bounded number of times and not
+					// while an update is in progress (#2344). Any other refusal
+					// stands, and is this observation's to report.
+					if (
+						ticket !== e.ticket ||
+						active.attempt >= CONFIRM_ATTEMPTS ||
+						!message(error).endsWith(HOST_LOCK_MOVED) ||
+						!e.sample?.current() ||
+						this.store.assetSpliceUpdateHead(e.terms.channelId).inProgress
+					)
+						throw error;
+					attempt = active.attempt + 1;
+				}
 				if (ticket !== e.ticket) return;
 			}
 			if (e.imported !== local.blockHash) {
@@ -427,7 +464,7 @@ export class AssetSpliceConfirmationCoordinator {
 					'confirmSpliceFunding',
 					this.context(e, local.blockHash, local.height)
 				);
-				const task = { block: local.blockHash, pending };
+				const task = { block: local.blockHash, pending, attempt };
 				e.importing = task;
 				try {
 					await pending;
