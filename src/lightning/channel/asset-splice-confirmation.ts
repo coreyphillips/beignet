@@ -40,7 +40,7 @@ export interface IAssetSpliceConfirmation {
 }
 export interface IAssetSpliceConfirmationProvider {
 	verifySpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
-	/** At adoption: import the splice's confirmed proofs at the lock block. Asked again at later observations and on each start, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because a newer observation ended the context's `currentLock()` during the call, is asked again at once by that observation, a bounded number of times (#2344). */
+	/** At adoption: import the splice's confirmed proofs at the lock block. An answer means the import is done. It is asked again on each start, and at later observations until it answers in this process, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because a newer observation ended the context's `currentLock()` during the call, is asked again at once by that observation, a bounded number of times, or once an asset update in progress ends (#2344). */
 	confirmSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 	retractSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 }
@@ -438,6 +438,11 @@ export class AssetSpliceConfirmationCoordinator {
 			const active = e.importing;
 			let attempt = 1,
 				answered = false;
+			// A restore that drops the entry (an era a conversion ended) moves
+			// no ticket, so the waiter reads it here, as the conversion lock's
+			// writeConfirmed does (#2344).
+			const registered = (): boolean =>
+				this.entries.get(key(e.terms.channelId, e.terms.txid)) === e;
 			if (active) {
 				try {
 					await active.pending;
@@ -454,6 +459,7 @@ export class AssetSpliceConfirmationCoordinator {
 					// stands, and is this observation's to report.
 					if (
 						ticket !== e.ticket ||
+						!registered() ||
 						active.attempt >= CONFIRM_ATTEMPTS ||
 						!message(error).endsWith(HOST_LOCK_MOVED) ||
 						!e.sample?.current() ||
@@ -462,7 +468,7 @@ export class AssetSpliceConfirmationCoordinator {
 						throw error;
 					attempt = active.attempt + 1;
 				}
-				if (ticket !== e.ticket) return;
+				if (ticket !== e.ticket || !registered()) return;
 			}
 			if (e.imported !== local.blockHash) {
 				if (!answered) {

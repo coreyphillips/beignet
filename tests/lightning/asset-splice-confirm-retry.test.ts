@@ -99,6 +99,8 @@ interface IWorld {
 	/** The journal's import records of the splice. */
 	records(): number;
 	available(): boolean;
+	/** Drop the splice's entry with no ticket move, as a restore of a later era does. */
+	drop(): void;
 }
 
 describe('An asset splice confirm refused during a burst of re-proofs is asked again at once (#2344)', function () {
@@ -164,7 +166,10 @@ describe('An asset splice confirm refused during a burst of re-proofs is asked a
 						(r): boolean =>
 							r.kind === 'asset-splice-imported' && r.txid === txid
 					).length,
-			available: (): boolean => !!c.status(id, txid)?.available
+			available: (): boolean => !!c.status(id, txid)?.available,
+			drop: (): void => {
+				(c as unknown as { entries: Map<string, unknown> }).entries.clear();
+			}
 		};
 		const c = new AssetSpliceConfirmationCoordinator(
 			d.store,
@@ -461,5 +466,45 @@ describe('An asset splice confirm refused during a burst of re-proofs is asked a
 		await w.retry();
 		expect(w.ends).to.deep.equal([LOCK_MOVED, 'answered']);
 		expectLanded(w);
+	});
+
+	it('S10 (pin, green at base). an entry dropped during the call, with no ticket move, is not asked again by the observation that waited: that observation reports the refusal', async (): Promise<void> => {
+		const w = await world();
+		w.before = async (n): Promise<void> => {
+			if (n !== 1) return;
+			await cross(w);
+			w.drop();
+		};
+		await w.observe();
+		await w.settle();
+		expect(w.ends, 'not asked again').to.deep.equal([LOCK_MOVED]);
+		expect(w.outcomes).to.deep.equal(['resolved', LOCK_MOVED]);
+		expectUnlanded(w);
+	});
+
+	it('S11 (red at base and at 40ab35b4). an answer for an entry dropped after the lock check is not landed by the observation that waited', async (): Promise<void> => {
+		const w = await world();
+		w.after = async (n): Promise<void> => {
+			if (n !== 1) return;
+			await cross(w);
+			w.drop();
+		};
+		await w.observe();
+		await w.settle();
+		expect(w.ends, 'asked once').to.deep.equal(['answered']);
+		expect(w.outcomes).to.deep.equal(['resolved', 'resolved']);
+		expectUnlanded(w);
+	});
+
+	it('S12 (pin, green at base). the lock text not at the end of the message is another refusal: not asked again, reported', async (): Promise<void> => {
+		const w = await world();
+		w.before = (n): Promise<void> | void => (n === 1 ? cross(w) : undefined);
+		w.refusal = (n): string | undefined =>
+			n === 1 ? LOCK_MOVED + ': try later' : undefined;
+		await w.observe();
+		await w.settle();
+		expect(w.ends).to.deep.equal([LOCK_MOVED + ': try later']);
+		expect(w.outcomes).to.deep.equal(['resolved', LOCK_MOVED + ': try later']);
+		expectUnlanded(w);
 	});
 });
