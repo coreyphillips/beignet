@@ -1911,7 +1911,8 @@ export class WalletFundingProvider implements IFundingProvider {
 		// without it.
 		//
 		// A fee bump has a deadline to meet, and the cached list is most likely
-		// right: when the check fails it goes ahead on that list (issue #2257).
+		// right: when the check fails it goes ahead on that list (issue #2257),
+		// less the coins an earlier answer found spent.
 		// The bumps behind it wait on the selection lock, so they skip the check
 		// for a while. Otherwise each would add its own timeout to the wait.
 		const isBump = purpose === 'fee-bump';
@@ -1919,13 +1920,19 @@ export class WalletFundingProvider implements IFundingProvider {
 			isBump &&
 			Date.now() - this.bumpCheckFailedAt <
 				WalletFundingProvider.BUMP_CHECK_PAUSE_MS;
+		const knownSpent = (): Set<string> =>
+			new Set(
+				selected
+					.filter((u): boolean => this.unlistedCoins.has(u))
+					.map((u): string => `${u.tx_hash}:${u.tx_pos}`)
+			);
 		const spent = skipCheck
-			? new Set<string>()
+			? knownSpent()
 			: await this.coinsSpentOnChain(purpose, selected).catch(
 					(error): Set<string> => {
 						if (!isBump) throw error;
 						this.bumpCheckFailedAt = Date.now();
-						return new Set();
+						return knownSpent();
 					}
 			  );
 		if (spent.size > 0) {

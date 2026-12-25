@@ -727,6 +727,19 @@ describe('The other users of the cached coin list (issue #2257)', function () {
 			}
 		});
 
+		it('leaves out a coin already known spent when the check fails or is skipped', async function () {
+			const { provider, w } = spentFixture([300_000, 80_000]);
+			await provider.checkFundingCoins();
+			w.chain.failWith = 'server timed out';
+			const failed = await bump(provider);
+			expect(selected(failed.inputs)).to.deep.equal([outpoint(w.cache[1])]);
+
+			w.chain.failWith = undefined;
+			const skipped = await bump(provider);
+			expect(w.chain.reads, 'the quote check and one bump').to.have.length(2);
+			expect(selected(skipped.inputs)).to.deep.equal([outpoint(w.cache[2])]);
+		});
+
 		it('names the spent coin when no other can pay, holding nothing', async function () {
 			const { provider, w, spent } = spentFixture([]);
 			expect(await rejection(bump(provider))).to.equal(

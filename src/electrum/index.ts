@@ -1407,7 +1407,8 @@ export class Electrum {
 	 * Queries Electrum to return the available UTXO's and balance of the provided addresses.
 	 * @param {TUnspentAddressScriptHashData} addresses
 	 * @param {boolean} [rejectFailedEntries] Err when the server answers any
-	 * one script hash with an error, instead of counting it as empty.
+	 * one script hash with an error, or not at all, instead of counting it as
+	 * empty.
 	 * @returns {Promise<Result<IGetUtxosResponse>>}
 	 */
 	async listUnspentAddressScriptHashes({
@@ -1438,10 +1439,16 @@ export class Electrum {
 
 			const responses = await Promise.all(promises);
 			responses.forEach((response) => this.noteAnswer(response));
-			for (const unspentAddressResult of responses) {
+			for (const [i, unspentAddressResult] of responses.entries()) {
 				if (unspentAddressResult.error) {
 					return err(JSON.stringify(unspentAddressResult?.data ?? ''));
 				}
+				if (
+					rejectFailedEntries &&
+					unspentAddressResult.data.length <
+						Object.keys(addressBatches[i]).length
+				)
+					return err('The server left a script hash unanswered.');
 				const failed =
 					rejectFailedEntries &&
 					unspentAddressResult.data.find((e) => !Array.isArray(e.result));
