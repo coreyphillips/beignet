@@ -855,6 +855,15 @@ export interface IAssetConversionFundingConfirmation
 	peer: string;
 	attempt: Buffer;
 	direction: 'to-asset' | 'to-bitcoin';
+	/**
+	 * The HTLC id each side's next add takes in the new type, from the
+	 * adopted record's seed: decimal strings by opening role, as the seed's
+	 * digest hashes them. Ids continue across a conversion, so they start at
+	 * 0 only when no earlier type carried an HTLC. Absent from
+	 * `verifyConversionFunding`, which comes before the record, and from
+	 * engines up to 0.47.7.
+	 */
+	nextHtlcIds?: { opener: string; acceptor: string };
 }
 
 /** Explicit host support for private dual-funded asset openings on regtest. */

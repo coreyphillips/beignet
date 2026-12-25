@@ -2225,6 +2225,7 @@ property channel.IAssetConversionFunding.transaction: Buffer
 interface channel.IAssetConversionFundingConfirmation extends channel.IAssetSpliceConfirmation
 property channel.IAssetConversionFundingConfirmation.attempt: Buffer
 property channel.IAssetConversionFundingConfirmation.direction: 'to-asset' | 'to-bitcoin'
+property channel.IAssetConversionFundingConfirmation.nextHtlcIds?: { opener: string; acceptor: string; }
 property channel.IAssetConversionFundingConfirmation.peer: string
 interface channel.IAssetConversionHost
 method channel.IAssetConversionHost.abandonConversion(ctx: channel.IAssetConversionContext, reason: string): void | Promise<void>

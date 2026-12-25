@@ -301,6 +301,11 @@ export interface IFinalBranchReaders {
 		minimumDepth: number;
 		adopted: boolean;
 	} | null;
+	/** The next HTLC ids, by opening role, in the seed of the record that adopts a conversion, read strictly; undefined before the record. */
+	conversionSeedHtlcIds(
+		channelId: string,
+		digest: string
+	): { opener: string; acceptor: string } | undefined;
 	/** The released, undropped conversions' attempt ids, each with whether a record adopts it (4.4), read strictly. */
 	releasedConversionAttempts(
 		channelId: string

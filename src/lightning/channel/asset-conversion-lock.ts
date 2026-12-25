@@ -471,6 +471,10 @@ export class ConversionLockCoordinator {
 			fundingTxid: t.txid,
 			fundingOutputIndex: t.outputIndex
 		};
+		const nextHtlcIds = this.readers().conversionSeedHtlcIds(
+			e.id,
+			e.source.digest
+		);
 		return {
 			...identity,
 			blockHash,
@@ -478,6 +482,7 @@ export class ConversionLockCoordinator {
 			peer: e.source.peer,
 			attempt: Buffer.from(e.source.attempt, 'hex'),
 			direction: e.source.direction,
+			...(nextHtlcIds && { nextHtlcIds }),
 			currentLock: (): IWalletSpliceLock | undefined => {
 				if (
 					e.ticket !== ticket ||
@@ -815,9 +820,11 @@ export class ConversionLockCoordinator {
 			if (readers.conversionAttemptOpen(e.id)) return;
 		}
 		if (e.confirming === local.blockHash) return;
+		// Before `confirming` is set: the context reads the store, and a throw
+		// after it would keep the host from being asked again.
+		const ctx = this.context(e, local.blockHash, local.height);
 		e.confirming = local.blockHash;
 		const host = this.deps.host();
-		const ctx = this.context(e, local.blockHash, local.height);
 		// The confirmation in flight, which a retraction of its block waits
 		// for (#2151 Step 5b, v1.1 item 2).
 		const confirmation = {

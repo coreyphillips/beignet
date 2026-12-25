@@ -1617,6 +1617,11 @@ export class SqliteStorage implements IStorageBackend {
 				digest
 			): ReturnType<IFinalBranchReaders['conversionLockState']> =>
 				this.conversionLockState(id, digest),
+			conversionSeedHtlcIds: (
+				id,
+				digest
+			): ReturnType<IFinalBranchReaders['conversionSeedHtlcIds']> =>
+				this.conversionSeedHtlcIds(id, digest),
 			releasedConversionAttempts: (
 				id
 			): { attempt: string; adopted: boolean }[] =>
@@ -4701,17 +4706,25 @@ export class SqliteStorage implements IStorageBackend {
 		};
 	}
 
-	/** Whether a `channel-type` record of the channel adopts the conversion: its funding is the candidate's and its parent the release's. */
+	/** Whether a `channel-type` record of the channel adopts the conversion. */
 	private conversionAdopted(
 		channelId: string,
 		c: IFinalConversionState
 	): boolean {
-		if (!c.funding) return false;
+		return !!this.adoptingRecord(channelId, c);
+	}
+
+	/** The `channel-type` record that adopts the conversion: its funding is the candidate's and its parent the release's. */
+	private adoptingRecord(
+		channelId: string,
+		c: IFinalConversionState
+	): IFinalChannelTypeRecord | undefined {
+		if (!c.funding) return undefined;
 		const parent = {
 			txid: Transaction.fromHex(c.funding.terms.parent).getId(),
 			outputIndex: c.funding.terms.parentIndex
 		};
-		return (this.channelTypeState(channelId)?.records ?? []).some(
+		return (this.channelTypeState(channelId)?.records ?? []).find(
 			(r): boolean => {
 				const o = outpointOf(r.funding);
 				return (
@@ -5425,6 +5438,25 @@ export class SqliteStorage implements IStorageBackend {
 			minimumDepth: c.candidate.minimumDepth,
 			adopted: this.conversionAdopted(channelId, c)
 		};
+	}
+
+	/**
+	 * The next HTLC ids in the seed of the record that adopts a conversion,
+	 * by opening role, read strictly; undefined before the record.
+	 */
+	private conversionSeedHtlcIds(
+		channelId: string,
+		digest: string
+	): { opener: string; acceptor: string } | undefined {
+		const c = this.finalConversions(channelId).find(
+			(x): boolean => x.digest === digest
+		);
+		const seed = c && this.adoptingRecord(channelId, c)?.seed;
+		if (!seed) return undefined;
+		const { nextLocalId, nextPeerId } = seed;
+		return this.finalOpeningRecord(channelId)!.candidate.isInitiator
+			? { opener: nextLocalId, acceptor: nextPeerId }
+			: { opener: nextPeerId, acceptor: nextLocalId };
 	}
 
 	/**

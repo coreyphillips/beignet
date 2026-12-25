@@ -900,6 +900,7 @@ export interface IConversionFundingContext {
 	peer?: string;
 	attempt?: Buffer | string;
 	direction?: 'to-asset' | 'to-bitcoin';
+	nextHtlcIds?: { opener: string; acceptor: string };
 }
 
 /**
