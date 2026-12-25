@@ -392,6 +392,7 @@ property IFinalConversionFundingTerms.peerDelta: string
 unexported interface IFinalDaemonOpening
 property IFinalDaemonOpening.candidate: IFinalOpeningCandidate
 property IFinalDaemonOpening.exitToBroadcast?: Buffer
+property IFinalDaemonOpening.exitUnsaved?: true
 property IFinalDaemonOpening.funding?: Buffer
 property IFinalDaemonOpening.readyExchanged?: true
 property IFinalDaemonOpening.session: IFinalOpeningSession
