@@ -2245,7 +2245,7 @@ method channel.IAssetConversionHost.signConversionFunding(ctx: channel.IAssetCon
 method channel.IAssetConversionHost.verifyConversionExits(ctx: channel.IAssetConversionContext, views: channel.IAssetConversionHostExitViews, shares: channel.AssetOpenPair<Buffer>): Promise<channel.IAssetConversionExitEvidence>
 method channel.IAssetConversionHost.verifyConversionFunding(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
 method channel.IAssetConversionHost.verifyConversionTerms(ctx: channel.IAssetConversionTermsContext, terms: channel.IAssetConversionTerms, digest: Buffer): Promise<boolean>
-type channel.IAssetConversionHostBranch = { type: 'plain'; channelType: string; funding: IFinalFundingReference; local: IAssetSpliceHostHolder; remote: IAssetSpliceHostHolder; } | { type: 'asset'; channelType: string; funding: IFinalFundingReference; fundingRoot: Buffer; local: IAssetSpliceHostHolder; remote: IAssetSpliceHostHolder; }
+type channel.IAssetConversionHostBranch = { type: 'plain'; channelType: string; minimumDepth?: number; funding: IFinalFundingReference; local: IAssetSpliceHostHolder; remote: IAssetSpliceHostHolder; } | { type: 'asset'; channelType: string; minimumDepth?: number; funding: IFinalFundingReference; fundingRoot: Buffer; local: IAssetSpliceHostHolder; remote: IAssetSpliceHostHolder; }
 interface channel.IAssetConversionHostExitViews
 property channel.IAssetConversionHostExitViews.candidate: channel.IAssetConversionHostBranch
 property channel.IAssetConversionHostExitViews.finalDigest: Buffer

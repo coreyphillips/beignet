@@ -298,6 +298,7 @@ export type IConversionHostBranch =
 	| {
 			type: 'plain';
 			channelType: string;
+			minimumDepth?: number;
 			funding: FundingReference;
 			local: HostHolder;
 			remote: HostHolder;
@@ -305,6 +306,7 @@ export type IConversionHostBranch =
 	| {
 			type: 'asset';
 			channelType: string;
+			minimumDepth?: number;
 			funding: FundingReference;
 			fundingRoot: Buffer;
 			local: HostHolder;
