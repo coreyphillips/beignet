@@ -2304,7 +2304,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			report(error);
 		}
 		this.assetConversion?.revert(id);
-		// The watcher stops retrying our candidate, which can not confirm now
+		// The watcher stops retrying our candidate, which cannot confirm now
 		// (#2316), as at a close of the parent: a side that did not cancel
 		// still holds a refused send of it. Our child went with the entry.
 		this.emitContained('broadcast:void', [txid]);
