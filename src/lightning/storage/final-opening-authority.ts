@@ -10,6 +10,38 @@ export const SIGNER_SUFFIX = '.opening-signer';
 export const SIGNER_TABLE = 'final_opening_signer';
 const AUTHORITY_INFO = 'beignet-opening-authority-v1';
 const REPLAY_ONLY = 'replay-only';
+/**
+ * A `wallet-input/` slot whose binding an ended conversion released
+ * (#2308): any transcript may bind it again. Never a transcript, which is
+ * 32 bytes of hex.
+ */
+const RELEASED_INPUT = 'released';
+const TRANSCRIPT = /^[0-9a-f]{64}$/;
+const OUTPOINT = /^[0-9a-f]{64}:(0|[1-9][0-9]*)$/;
+const RELEASE_KEY = /^[0-9a-z][0-9a-z/_-]{0,199}$/;
+
+/**
+ * The family a final splice's or a conversion's local wallet inputs are
+ * bound to: the channel and the parent output its shared input spends. The
+ * signer checks that the shared input spends the parent, so both hashes are
+ * the parent's.
+ */
+export function finalSpliceWalletFamily(
+	channelId: Buffer,
+	parentHash: Buffer,
+	sharedHash: Buffer,
+	parentIndex: number
+): string {
+	return sha256(
+		Buffer.concat([
+			Buffer.from('final-splice-wallet/'),
+			channelId,
+			parentHash,
+			sharedHash,
+			Buffer.from(String(parentIndex))
+		])
+	).toString('hex');
+}
 
 function descriptor(file: string, canonicalFile = file): string {
 	const fs = nodeFs();
@@ -890,16 +922,80 @@ export class FinalOpeningAuthority {
 		}
 	}
 
-	/** Reserve all wallet inputs together before the signer can release any funding witness. */
+	/**
+	 * Reserve all wallet inputs together before the signer can release any
+	 * funding witness. A slot an ended conversion released (#2308) takes the
+	 * transcript in place, so the claim count stays the same.
+	 */
 	bindFundingInputs(outpoints: readonly string[], transcript: string): void {
+		if (typeof transcript !== 'string' || !TRANSCRIPT.test(transcript))
+			throw new Error('Invalid wallet input binding');
 		if (!outpoints.length) return;
 		this.verifyFiles();
 		this.db
 			.transaction(() => {
-				for (const outpoint of outpoints)
-					this.lock('wallet-input/' + outpoint, transcript);
+				for (const outpoint of outpoints) {
+					const slot = 'wallet-input/' + outpoint;
+					if (this.read(slot)?.transcript === RELEASED_INPUT)
+						this.rewriteInput(slot, transcript);
+					else this.lock(slot, transcript);
+				}
 			})
 			.immediate();
+	}
+
+	/**
+	 * Release the wallet inputs an ended conversion bound to `family`
+	 * (#2308), once per `key`, in one transaction: the `wallet-release/<key>`
+	 * claim, then each listed slot that holds exactly `family` becomes a
+	 * released marker, in place. A slot of another family, or one bound
+	 * again, is left alone; an outpoint with no slot gets none. False, with
+	 * nothing written, when `key` was claimed before.
+	 */
+	releaseFundingInputs(
+		key: string,
+		outpoints: readonly string[],
+		family: string
+	): boolean {
+		if (
+			typeof key !== 'string' ||
+			!RELEASE_KEY.test(key) ||
+			typeof family !== 'string' ||
+			!TRANSCRIPT.test(family) ||
+			!Array.isArray(outpoints) ||
+			outpoints.some((o) => typeof o !== 'string' || !OUTPOINT.test(o))
+		)
+			throw new Error('Invalid wallet input release');
+		this.verifyFiles();
+		return this.db
+			.transaction((): boolean => {
+				const slot = 'wallet-release/' + key;
+				if (this.read(slot)) return false;
+				this.lock(slot, family);
+				for (const outpoint of new Set(outpoints)) {
+					const input = 'wallet-input/' + outpoint;
+					if (this.read(input)?.transcript === family)
+						this.rewriteInput(input, RELEASED_INPUT);
+				}
+				return true;
+			})
+			.immediate();
+	}
+
+	/** Replace a `wallet-input/` claim in place: an update, never a delete, so the authenticated count holds. */
+	private rewriteInput(slot: string, transcript: string): void {
+		this.db
+			.prepare('UPDATE claims SET claim=? WHERE slot=?')
+			.run(
+				encryptValue(
+					this.claimKey(slot),
+					JSON.stringify({ transcript, result: null })
+				),
+				slot
+			);
+		const saved = this.read(slot);
+		if (saved?.transcript !== transcript || saved.result !== null)
+			throw new Error('Could not rewrite wallet input binding');
 	}
 
 	bindCandidate(channelId: string, outpoint: string, transcript: string): void {

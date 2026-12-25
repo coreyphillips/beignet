@@ -89,6 +89,7 @@ static method FinalOpeningAuthority.open(walletDb: Database.Database, file: stri
 method FinalOpeningAuthority.reconnectPromise(slot: string): IFinalReestablishNonce | undefined
 method FinalOpeningAuthority.recordExitRequest(channelId: string, exit: string): void
 method FinalOpeningAuthority.recordFundingExitChoice(channelId: string, digest: string): void
+method FinalOpeningAuthority.releaseFundingInputs(key: string, outpoints: readonly string[], family: string): boolean
 method FinalOpeningAuthority.requireAllocatedChannelKey(index: number): void
 method FinalOpeningAuthority.requireEnforceableExit(channelId: string, exit: string): void
 method FinalOpeningAuthority.requireReconnectPromise(slot: string, promise: IFinalReestablishNonce | undefined): void
