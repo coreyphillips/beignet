@@ -81,12 +81,11 @@ describe('Asset splice admission on each commitment wire', () => {
 			)
 		).to.throw();
 	});
-	it('requires the scoped optional feature and every opening, taproot, quiescence and splice dependency on both peers', () => {
+	it('requires the scoped optional feature and every opening, taproot, quiescence and splice dependency on both peers, and fixed HTLC outputs on neither', () => {
 		const dependencies = [
 			Feature.CHANNEL_TYPE,
 			Feature.DUAL_FUND,
 			Feature.OPTION_TAPROOT_OVERLAY,
-			Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS,
 			Feature.OPTION_DUAL_FUNDED_ASSETS,
 			Feature.QUIESCE,
 			Feature.SPLICE,
@@ -125,6 +124,20 @@ describe('Asset splice admission on each commitment wire', () => {
 				recoveryFlags()
 			)
 		).to.equal(true);
+		const pooled = recoveryFlags();
+		pooled.setOptional(Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS);
+		for (const [a, b] of [
+			[pooled, recoveryFlags()],
+			[recoveryFlags(), pooled],
+			[pooled, pooled]
+		]) {
+			expect(
+				assetOpeningNegotiated(a, b, ASSET_SPLICE_RECOVERY_TYPE_HEX)
+			).to.equal(true);
+			expect(
+				assetSpliceNegotiated(ASSET_SPLICE_RECOVERY_TYPE_HEX, a, b)
+			).to.equal(true);
+		}
 		for (const missing of [
 			...dependencies,
 			Feature.OPTION_ASSET_SPLICE_RECOVERY

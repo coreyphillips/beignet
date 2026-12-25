@@ -45,7 +45,7 @@ Each row was read at `e768e977`, and those marked "checked" were run on a scratc
 **The feature pair.** Optional init bit 465, pair 464/465, `OPTION_ASSET_SPLICE_PAYMENTS`.
 - **Why this pair.** It continues 456 to 463 and clears every pair in `FOREIGN_PAIRS` (`tests/lightning/feature-bit-collisions.test.ts:23-72`, nothing between 262 and 560). 463 is the conversion's, and a peer of an earlier build refuses a version 2 intent (`src/lightning/channel/asset-splice-update-intent.ts:87-96`), so the bit must say that the peer reads one.
 - **When the bit lands,** the beignet block test (`feature-bit-collisions.test.ts:163-174`) and the comment in `src/lightning/features/flags.ts:89-92` move from 456-463 to 456-465.
-- **What it requires:** bit 461, and so 459 and 457, with quiescence and splicing.
+- **What it requires:** bit 461, and so 459 and 457, with quiescence and splicing. Not bit 451: wallet coins pay for the profile's claims, never the fee coin pool (#2239).
 - **When a node sets it.** All of these hold:
   - the build switch `assetSplicePayments` is on (new, in `src/lightning/channel/auxiliary-switch.ts`, off until Step 6);
   - the wallet is generation 5 or 6 and its host is complete for recovery (`asset-splice-update-transport.ts:104-117`);

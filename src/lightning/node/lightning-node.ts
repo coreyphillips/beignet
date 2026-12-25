@@ -111,6 +111,7 @@ import {
 	assetHtlcSelections,
 	assetSponsorCoinSatoshis,
 	assetSponsorLedgerCount,
+	paysAssetHtlcClaims,
 	type IAssetSponsorLedgerHtlc,
 	type IProfileClaims
 } from '../chain/asset-htlc-claims';
@@ -2760,10 +2761,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			} catch {
 				// A listener's throw does not stop the construction.
 			}
+		// An asset channel is not opened or accepted by a node whose wallet
+		// refused the fee policy its transactions need.
+		const feePolicyRefusal = config.auxiliaryChannels
+			? fixedOutputFeePolicyRefusal(config.fundingProvider)
+			: undefined;
+		// The private profile needs no fee pool, only a wallet whose coins can
+		// pay its claims (#2239). A provider that says it keeps a pool is
+		// taken at its word, as before.
+		const paysProfileClaims =
+			!feePolicyRefusal &&
+			(config.fundingProvider?.supportsFixedOutputFees?.() === true ||
+				paysAssetHtlcClaims(config.fundingProvider));
 		const localFeatures = new NodeFeatureFlags(
 			config.localFeatures ?? LightningNode.defaultFeatures(),
 			Boolean(finalDaemon),
-			!!finalDaemon?.storage.canOpenDualFundedAssets &&
+			paysProfileClaims &&
+				!!finalDaemon?.storage.canOpenDualFundedAssets &&
 				completeAssetOpeningHost(config.auxiliaryChannels?.dualFunding),
 			!!finalDaemon?.storage.canSpliceDualFundedAssets &&
 				completeAssetSpliceHost(config.auxiliaryChannels?.dualFunding),
@@ -2828,7 +2842,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// (issue #1929). Fixed asset HTLC outputs (450) are offered, by the
 		// optional bit, when the node's funding provider keeps the fee pool
 		// their spends take their fee from; without one the node could not
-		// open such a channel, so it does not say it can. Child custody (452)
+		// open such a channel, so it does not say it can. The private
+		// profile's bits do not wait for it (#2239). Child custody (452)
 		// is offered only when the host allows it and the provider can make
 		// what it needs. A caller-supplied set cannot advertise either
 		// otherwise. dual_fund stays advertised: an asset open asks for v1
@@ -2950,11 +2965,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (closeHost) localFeatures.setOptional(Feature.OPTION_ASSET_CLOSE);
 		this.localFeatures = localFeatures;
 
-		// An asset channel is not accepted by a node whose wallet refused the
-		// fee policy its transactions need.
-		const feePolicyRefusal = config.auxiliaryChannels
-			? fixedOutputFeePolicyRefusal(config.fundingProvider)
-			: undefined;
 		this.channelManager = new ChannelManager({
 			persistence: {
 				persist: (request: IChannelPersistRequest): IChannelPersistResult =>

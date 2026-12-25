@@ -24,12 +24,16 @@ export function isAssetOpeningType(type: string | undefined): boolean {
 	);
 }
 
+/**
+ * Fixed HTLC outputs (450/451) are not among them (#2239): that bit says the
+ * node keeps the fee pool the overlay's spends draw on, and wallet coins pay
+ * for this profile's.
+ */
 export function assetOpeningDependencies(flags: FeatureFlags): boolean {
 	return [
 		Feature.CHANNEL_TYPE,
 		Feature.DUAL_FUND,
-		Feature.OPTION_TAPROOT_OVERLAY,
-		Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS
+		Feature.OPTION_TAPROOT_OVERLAY
 	].every((f) => flags.hasFeature(f));
 }
 

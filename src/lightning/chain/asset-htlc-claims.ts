@@ -568,6 +568,25 @@ export interface IProfileClaims {
 	blockRenewed?(): boolean;
 }
 
+type ClaimWalletCalls = Pick<
+	IFundingProvider,
+	'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'restoreFeeBumpInputs'
+>;
+
+/**
+ * Whether a fee wallet can pay the claims their carrier cannot: it has the
+ * calls the coin path makes, none of which needs the fixed output fee pool.
+ */
+export function paysAssetHtlcClaims<T extends ClaimWalletCalls>(
+	wallet: T | null | undefined
+): wallet is T & Required<ClaimWalletCalls> {
+	return (
+		!!wallet?.selectFeeBumpInputs &&
+		!!wallet.pledgeTransactionInputs &&
+		!!wallet.restoreFeeBumpInputs
+	);
+}
+
 /** The fulfils of every intent stage, either version (#2187 Step 3a, 3.5). */
 function disclosedPreimages(
 	history: History,
@@ -1195,11 +1214,7 @@ export function assetHtlcClaims(
 				finish: (payout: Transaction) => Transaction;
 			}> => {
 				const wallet = payments!.wallet;
-				if (
-					!wallet?.selectFeeBumpInputs ||
-					!wallet.pledgeTransactionInputs ||
-					!wallet.restoreFeeBumpInputs
-				)
+				if (!paysAssetHtlcClaims(wallet))
 					throw wait(ASSET_HTLC_CLAIM_TEXTS.noWallet);
 				let selection = kept;
 				let signers: ISpliceWalletInput[] | undefined;
