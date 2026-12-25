@@ -16,11 +16,19 @@
  * - R2 (red at base): the regtest shape. The acceptor's gate closes after
  *   the opener's HTLC is committed; its fulfil waits, then settles the HTLC
  *   at the reopening, and neither side keeps an HTLC.
+ * - R3 (red at base, and with the gate's wake alone): a check that no
+ *   report makes visible to the gate. The coordinator's observation clears
+ *   the child's verified result, so the update height is gone for the
+ *   lookup while the gate stays open. An add admitted then waits; a check
+ *   superseded during its lookup ends with the child unavailable and asks
+ *   nothing; the next check ends with the child available and the gate
+ *   open, and the add is committed on both sides, asked once, with no
+ *   block. The watcher's report after it changes no gate and asks nothing.
  * - C1 (red at base): the same with a cooperative close on record: the
  *   close waits for the HTLC, then completes once the fulfil's round ends.
- * - C2 (pin, green at base; control: C1): a close with no HTLC, held while
- *   the opener's gate is closed, completes at the reopening (the depth's
- *   own wake, #2310).
+ * - C2 (pin, green at base; control: C1): a close with no HTLC: the
+ *   acceptor holds the opener's layout while its gate is closed, and the
+ *   close completes at the reopening (the depth's own wake, #2310).
  * - U1 (pin, green at base; control: R1): a gate write that changes
  *   nothing, open or closed, asks the update transport nothing, wakes no
  *   close and sends nothing. A reopening while the peer is away asks
@@ -269,6 +277,90 @@ describe('An asset era child: what waited while its gate was closed goes when it
 				[viewOf(p, O), viewOf(p, A)],
 				'the HTLC is settled on both sides'
 			).to.deep.equal([quiet, quiet]);
+			expect(tips(p), 'no block').to.deep.equal(before);
+			expect(p.errors, 'no error').to.deep.equal([[], []]);
+		});
+	});
+
+	it('R3 (red at base, and with the gate wake alone). a check the gate does not see: the add admitted during its lookup waits, a superseded check asks nothing, and the next check commits it once the child is available again, with no block', async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const { r, child, run } = await eraWorld(s, 'R3');
+			const { p } = r;
+			const i = run.O,
+				k = (1 - i) as 0 | 1;
+			const m = p.managers[i];
+			const height = (): number | undefined =>
+				(
+					m as unknown as {
+						assetUpdateHeight(id: string): number | undefined;
+					}
+				).assetUpdateHeight(p.id);
+			const before = tips(p);
+			const asked = asks(m);
+			/** A check of the child, its lookup held until the call returned. */
+			const check = (
+				current: () => boolean
+			): { release: () => void; done: Promise<void> } => {
+				let release!: () => void;
+				const held = new Promise<void>((resolve): void => {
+					release = resolve;
+				});
+				const done = m.observeAssetSpliceFunding(
+					p.id,
+					child.txid,
+					child.height!,
+					async (h: number): Promise<IAssetSpliceAnchor> => {
+						await held;
+						return r.chain.prove(child.txid, h);
+					},
+					current
+				);
+				return { release, done };
+			};
+			// A check superseded during its lookup.
+			let live = true;
+			const first = check((): boolean => live);
+			expect(
+				{ gate: gateOf(p, i), height: height() },
+				'in the lookup the gate stays open and the update height is gone'
+			).to.deep.equal({ gate: true, height: undefined });
+			addAt(p, i, 6);
+			await settleLong(p);
+			expect(
+				[viewOf(p, i), viewOf(p, k)],
+				'the add waits in the outbox during the lookup'
+			).to.deep.equal([waiting, quiet]);
+			live = false;
+			first.release();
+			await first.done;
+			await settleLong(p);
+			expect(
+				{
+					available: m.isAssetSpliceFundingAvailable(p.id, child.txid),
+					asked: [...asked],
+					views: [viewOf(p, i), viewOf(p, k)]
+				},
+				'a superseded check ends with the child unavailable and asks nothing'
+			).to.deep.equal({
+				available: false,
+				asked: [],
+				views: [waiting, quiet]
+			});
+			// The next check, and the watcher's report after it.
+			const second = check((): boolean => true);
+			second.release();
+			await second.done;
+			await settleLong(p);
+			expect(gateOf(p, i), 'the gate stayed open').to.equal(true);
+			expect(
+				[viewOf(p, i), viewOf(p, k)],
+				'the add is committed on both sides once the check ends'
+			).to.deep.equal([committed, committed]);
+			m.observeFinalFunding(p.id, child.txid, child.height!, false);
+			await settleLong(p);
+			expect(asked, 'the check end asks the transport once').to.deep.equal([
+				p.id
+			]);
 			expect(tips(p), 'no block').to.deep.equal(before);
 			expect(p.errors, 'no error').to.deep.equal([[], []]);
 		});
