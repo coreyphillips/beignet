@@ -575,12 +575,13 @@ export class ConversionLockCoordinator {
 			// and retraction run (6.3, v1.2 item 3). Its sample still follows
 			// the candidate, since `sampled` keeps a parent close from ending
 			// it (#2278): once the candidate's output is spent, no other
-			// observation carries its height.
+			// observation carries its height. An absence clears it only above
+			// the last sighting's tip, so neither a lagging server nor a
+			// branch no longer than the sighting's does.
 			if (st.needsReconciliation) {
-				e.sample =
-					height !== undefined && height > 0
-						? { height, prove, current: fresh, tip }
-						: undefined;
+				if (height !== undefined && height > 0)
+					e.sample = { height, prove, current: fresh, tip };
+				else if (e.sample && !lower && tip > e.sample.tip) e.sample = undefined;
 				if (current()) await this.settled(e);
 				return;
 			}

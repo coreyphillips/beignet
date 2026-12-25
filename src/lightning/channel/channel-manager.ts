@@ -2366,14 +2366,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * The candidate a type record adopted whose parent output is among
 	 * `spends` (#2278): once the host confirmed it no released entry names
 	 * it. An earlier record's too, since a later conversion leaves its
-	 * reservations held. The records are read only while the hold holds.
+	 * reservations held. The hold says nothing here: it reads the latest
+	 * record only, and `endOnParentClose` asks for this one's `reconcile`.
 	 */
 	private adoptedParentSpent(
 		id: string,
 		spends: readonly string[]
 	): string | undefined {
 		const storage = this.config.finalOpening?.storage;
-		if (!storage || !this.conversionHeld(id)) return undefined;
+		if (!storage) return undefined;
 		const record = channelTypeRecordsOf(storage, id).find((r): boolean =>
 			spends.includes(r.parent.txid + ':' + r.parent.outputIndex)
 		);

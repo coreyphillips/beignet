@@ -17,6 +17,7 @@ import {
 	adoptBoth,
 	convertAgain,
 	DIRECTION,
+	hasConversionLock,
 	lockKinds,
 	lockRunOf,
 	lockSide,
@@ -288,6 +289,70 @@ describe('Asset conversion adopted parent close (#2278)', function () {
 						parentClosedRows(r, i),
 						'side ' + i + ': the row once it left'
 					).to.have.length(1);
+			});
+
+			it('writes nothing after an absence at a tip no higher than the one that last saw the candidate in a block', async () => {
+				const r = await reconciledWorld(s, kind);
+				const { close, H } = closeIn(r);
+				const seen = H + 6;
+				for (const i of SIDES)
+					expect(await lockSide(r, i, { tip: seen })).to.equal('ok');
+				for (const tip of [seen - 1, seen, seen + 1]) {
+					for (const i of SIDES) {
+						await lockSide(r, i, { height: undefined, tip });
+						dropCandidate(r, i);
+					}
+					await closeAt(r, SIDES, close, H, tip);
+					for (const i of SIDES)
+						if (tip <= seen) expectHeld(r, i, 'tip ' + (tip - seen));
+						else
+							expect(
+								parentClosedRows(r, i),
+								'side ' + i + ': the row above that tip'
+							).to.have.length(1);
+				}
+			});
+
+			it('ends an earlier reconciled conversion whose later one never reconciles, its lock past the inclusion window at a restart', async () => {
+				const r = await adoptedWorld(s, kind);
+				const digests = SIDES.map((i): string => digestOf(r, i));
+				const coins = SIDES.map((i): string => reservedOutpoints(r, i)[0]);
+				const close = parentCommitmentOf(r, r.K);
+				const { r2 } = await convertAgain(r, ' adopted parent close window');
+				await adoptBoth(r2);
+				remine(r);
+				const far = r2.height + 2016;
+				for (const i of SIDES) {
+					expect(await lockSide(r, i, { report: false })).to.equal('ok');
+					await r.p.restart(i);
+					r.p.managers[i].handleNewBlock(far);
+					r.p.managers[i].restoreFinalOpeningBroadcasts();
+					expect(
+						lockKinds(r, i).filter((k): boolean => k === 'reconcile'),
+						'fixture: side ' + i + ' reconciles the first only'
+					).to.have.length(1);
+					expect(
+						hasConversionLock(r.p.managers[i], r.p.id, r2.cand),
+						'fixture: side ' + i + ', no later lock entry'
+					).to.equal(false);
+					expect(holds(r, i, coins[i]), 'fixture: the coin').to.equal(true);
+				}
+				await closeLadder(r, close, far + 1, [6, 7]);
+				for (const i of SIDES) {
+					const at = 'side ' + i;
+					expect(
+						parentClosedRows(r, i).map((e): unknown => e.digest),
+						at + ': its row'
+					).to.deep.equal([digests[i]]);
+					expect(holds(r, i, coins[i]), at + ': its coin').to.equal(false);
+					expect(
+						revertContexts(r, i).map((c): unknown[] => [
+							c.cause,
+							c.finalDigest
+						]),
+						at + ': its host told once'
+					).to.deep.equal([['parent-close', digests[i]]]);
+				}
 			});
 
 			for (const restarted of [false, true])
