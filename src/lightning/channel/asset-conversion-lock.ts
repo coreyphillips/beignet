@@ -870,8 +870,8 @@ export class ConversionLockCoordinator {
 				// the call: the newest of them, if it is done and still current,
 				// found this call out and asked for nothing, so its confirmation
 				// is asked for now, not at the next observation, a bounded number
-				// of times (#2312). One still running asks when it is done. Any
-				// other refusal stands.
+				// of times (#2312). One still running asks when it is done, and
+				// this refusal is reported below. Any other refusal stands.
 				if (
 					attempt < CONFIRM_ATTEMPTS &&
 					message(error).endsWith(HOST_LOCK_MOVED) &&

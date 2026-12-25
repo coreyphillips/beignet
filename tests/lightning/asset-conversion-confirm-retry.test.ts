@@ -252,6 +252,10 @@ describe('Asset conversion confirm retry (issue #2312)', function () {
 				await settleLong(r.p);
 				expect(ends).to.deep.equal([LOCK_MOVED, 'answered']);
 				expect(provingAtAsk).to.deep.equal([false, false]);
+				// Met while the newest observation still proved: reported as before.
+				expect(failures(r, i)).to.deep.equal([
+					LOCK_TEXTS.confirmFailed + LOCK_MOVED
+				]);
 				expectConfirmed(r, i);
 			});
 
