@@ -491,7 +491,7 @@ export interface IAssetConversionHost {
 	verifyConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
-	/** At adoption: to an asset, import the candidate's confirmed proofs; to bitcoin, confirm the buyer's withdrawal receipts. Called again on each start until the engine records it, so it must be idempotent per final digest and block hash. */
+	/** At adoption: to an asset, import the candidate's confirmed proofs; to bitcoin, confirm the buyer's withdrawal receipts. Called again on each start until the engine records it, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because newer observations ended the context's `currentLock()` during the call, is asked again at once, a bounded number of times (#2312). */
 	confirmConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;

@@ -52,6 +52,19 @@ export const CONVERSION_LOCK_TEXTS = {
 const T = CONVERSION_LOCK_TEXTS;
 
 /**
+ * How a host's refusal ends, after any error code of its own, when the
+ * context's `currentLock()` no longer answers as the call needs (#2312).
+ */
+const HOST_LOCK_MOVED =
+	'Original device lock disagrees with the candidate or chain';
+/**
+ * The most confirmations one observation leads to while newer ones cross
+ * each call (#2312): a restart's burst is a few observations (the watcher's
+ * start, the reconnect, the peer's lock), each able to cross one call.
+ */
+const CONFIRM_ATTEMPTS = 5;
+
+/**
  * The inclusion lookup's header window (`chain/asset-splice-inclusion.ts`):
  * a funding deeper than this below the tip cannot be proved without a
  * recovery path, which the conversion's lookup never passes.
@@ -146,6 +159,8 @@ interface IEntry {
 	sighting?: number;
 	/** The host confirmation in flight and its block (v1.1 item 2). */
 	confirmation?: { block: string; promise: Promise<void> };
+	/** The ticket of the last observation that would have asked for the confirmation, but found one in flight (#2312). */
+	unasked?: number;
 	/** The lock block whose retraction resolved in this process (6.3). */
 	retracted?: string;
 	/** The lock block whose retraction is out. */
@@ -800,10 +815,15 @@ export class ConversionLockCoordinator {
 		})();
 	}
 
-	/** 4.2, then 4.3: the attempt record's close, then the host's confirmation. */
+	/**
+	 * 4.2, then 4.3: the attempt record's close, then the host's
+	 * confirmation. `attempt` counts the confirmations one observation led to
+	 * (#2312).
+	 */
 	private derived(
 		e: IEntry,
-		local: { blockHash: string; height: number }
+		local: { blockHash: string; height: number },
+		attempt = 1
 	): void {
 		const readers = this.readers();
 		if (readers.conversionAttemptOpen(e.id)) {
@@ -819,10 +839,14 @@ export class ConversionLockCoordinator {
 			}
 			if (readers.conversionAttemptOpen(e.id)) return;
 		}
-		if (e.confirming === local.blockHash) return;
+		if (e.confirming === local.blockHash) {
+			e.unasked = e.ticket;
+			return;
+		}
 		// Before `confirming` is set: the context reads the store, and a throw
 		// after it would keep the host from being asked again.
 		const ctx = this.context(e, local.blockHash, local.height);
+		const ticket = e.ticket;
 		e.confirming = local.blockHash;
 		const host = this.deps.host();
 		// The confirmation in flight, which a retraction of its block waits
@@ -842,6 +866,22 @@ export class ConversionLockCoordinator {
 			} catch (error) {
 				if (e.confirmation === confirmation) e.confirmation = undefined;
 				if (e.confirming === local.blockHash) e.confirming = undefined;
+				// Refused only because newer observations ended the context during
+				// the call: the newest of them, if it is done and still current,
+				// found this call out and asked for nothing, so its confirmation
+				// is asked for now, not at the next observation, a bounded number
+				// of times (#2312). One still running asks when it is done. Any
+				// other refusal stands.
+				if (
+					attempt < CONFIRM_ATTEMPTS &&
+					message(error).endsWith(HOST_LOCK_MOVED) &&
+					e.ticket !== ticket &&
+					e.unasked === e.ticket &&
+					e.sample?.current()
+				) {
+					this.derived(e, local, attempt + 1);
+					return;
+				}
 				this.reportOnce(e.id, T.confirmFailed + message(error));
 				return;
 			}
