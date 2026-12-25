@@ -2282,9 +2282,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * observed close other than a mempool-only close of the parent; the
 	 * store's writer then refuses on disk facts. The row is the commit point
 	 * (v1.2 item 3): after it the attempt record's close, the transport's
-	 * revert, the lock's unregister, the depth and the host each run, a
-	 * failure reported, and the next start's sweep closes a record left
-	 * open.
+	 * revert, the void of our candidate (#2316), the lock's unregister, the
+	 * depth and the host each run, a failure reported, and the next start's
+	 * sweep closes a record left open.
 	 */
 	private revertConversion(id: string, conflict: IConversionConflict): void {
 		const { readers, found } = this.revertChecks(id);
@@ -2304,6 +2304,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			report(error);
 		}
 		this.assetConversion?.revert(id);
+		// The watcher stops retrying our candidate, which can not confirm now
+		// (#2316), as at a close of the parent: a side that did not cancel
+		// still holds a refused send of it. Our child went with the entry.
+		this.emitContained('broadcast:void', [txid]);
 		this.conversionLock?.unregister(id, txid);
 		try {
 			this.updateFinalDepth(id);

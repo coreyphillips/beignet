@@ -2087,7 +2087,11 @@ export class AssetConversionTransport {
 	 * A released entry went: its input watches and its conflict exchange go
 	 * with it. Since #2151 Step 6d (section 6) the watcher also forgets any
 	 * queued send of our recorded child, read tolerantly: the adoption, the
-	 * revert and the parent close all end here.
+	 * revert and the parent close all end here. Our candidate is the
+	 * manager's to void, at a revert (#2316) and at a parent close. An
+	 * adopted one is confirmed, and is not voided: the watcher keeps a
+	 * voided txid, and a later void of anything gives up each queued spend
+	 * of it, the new funding's commitment among them.
 	 */
 	private dropConflict(id: string, e: IReleased): void {
 		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
