@@ -67,6 +67,11 @@ export interface IAssetClosePorts {
 	peer(id: string): string | undefined;
 	/** The channel's peer, whatever the connection's state. */
 	knownPeer(id: string): string | undefined;
+	/**
+	 * The peer, while every condition of `peer` holds but the connection's,
+	 * which has not yet read the peer's channel_reestablish.
+	 */
+	reestablishing(id: string): string | undefined;
 	/** The live funding output is verified on chain. */
 	live(id: string): boolean;
 	/** A splice or a conversion under way, or a settle or fail still owed. */
@@ -133,9 +138,13 @@ export class AssetCloseTransport {
 			bytes?: Buffer;
 		}
 	>();
+	/**
+	 * What the peer sent before this side read its reestablish, in order: its
+	 * frames, and its `shutdown` (no subtype).
+	 */
 	private readonly early = new Map<
 		string,
-		{ peer: string; frames: { subtype: number; raw: Buffer }[] }
+		{ peer: string; frames: { subtype?: number; raw: Buffer }[] }
 	>();
 	/** Signature objects arriving for the fixed close. */
 	private readonly finals = new Map<string, AssetOpenObjectReceiver>();
@@ -179,7 +188,15 @@ export class AssetCloseTransport {
 
 	/** The peer's `shutdown`. False when this side does not negotiate the close. */
 	shutdown(peer: string, id: string, payload: Buffer): boolean {
-		if (this.ports.peer(id) !== peer) return false;
+		if (this.ports.peer(id) !== peer) {
+			// Read in the turn of the peer's reestablish, which the channel's
+			// queue takes later: kept for it, as the frames are.
+			// A full store refuses it, so the dispatch reports it as before.
+			return (
+				this.ports.reestablishing(id) === peer &&
+				this.keep(id, peer, { raw: payload })
+			);
+		}
 		try {
 			this.store.assetCloseStep(id, this.runtime.root, (close) =>
 				close.shutdown({
@@ -207,7 +224,24 @@ export class AssetCloseTransport {
 		this.wake(id);
 		if (early?.peer === peer)
 			for (const { subtype, raw } of early.frames)
-				this.frame(peer, subtype, raw);
+				if (subtype === undefined) this.shutdown(peer, id, raw);
+				else this.frame(peer, subtype, raw);
+	}
+
+	/**
+	 * Kept until the peer's reestablish is read, at most EARLY_FRAMES a
+	 * channel. False when the store is full.
+	 */
+	private keep(
+		id: string,
+		peer: string,
+		item: { subtype?: number; raw: Buffer }
+	): boolean {
+		const early = this.early.get(id) ?? { peer, frames: [] };
+		if (early.frames.length >= EARLY_FRAMES) return false;
+		early.frames.push({ ...item, raw: Buffer.from(item.raw) });
+		this.early.set(id, early);
+		return true;
 	}
 
 	disconnected(peer: string): void {
@@ -591,10 +625,7 @@ export class AssetCloseTransport {
 		try {
 			if (this.ports.peer(id) !== peer) {
 				// The peer finished its reestablish ahead of this side.
-				const early = this.early.get(id) ?? { peer, frames: [] };
-				if (early.frames.length >= EARLY_FRAMES) return;
-				early.frames.push({ subtype, raw: Buffer.from(raw) });
-				this.early.set(id, early);
+				this.keep(id, peer, { subtype, raw });
 				return;
 			}
 			const body = Buffer.from(raw.subarray(32));
