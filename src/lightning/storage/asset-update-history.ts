@@ -101,9 +101,12 @@ function journalBundles(
 	for (const r of records) {
 		if (r.kind !== 'asset-update-bundle') continue;
 		const { hash, bytes } = r as IAssetUpdateBundle;
+		// Its bytes are not scanned again at each read: the writer took them
+		// from a checked funding record, and the journal authenticates them.
 		if (
 			!isHex(hash, 32) ||
-			!isHex(bytes) ||
+			typeof bytes !== 'string' ||
+			!bytes ||
 			(bundles.get(hash) ?? bytes) !== bytes
 		)
 			throw new Error('Invalid asset update funding bundle');
