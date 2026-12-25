@@ -40,6 +40,22 @@ export interface IAssetCloseBitcoin {
 	feeratePerKw: number;
 }
 
+/** A close not yet on record, at the channel's last committed state. */
+export interface IAssetCloseCheckContext
+	extends Omit<IAssetCloseContext, 'attempt' | 'currentParent'> {
+	/** Who asks for it: this side, or the peer with its `shutdown`. */
+	startedBy: 'local' | 'peer';
+}
+
+/** What the engine knows of a close before it is on record. */
+export interface IAssetCloseCheckBitcoin
+	extends Omit<IAssetCloseBitcoin, 'scripts' | 'feeratePerKw'> {
+	/** The peer's is undefined until its `shutdown` is here. */
+	scripts: AssetOpenPair<Buffer | undefined>;
+	/** What this side would offer now. The opener's layout sets the real one. */
+	feeratePerKw: number;
+}
+
 /** One output of the closing transaction, in transaction order. */
 export interface IAssetCloseOutput {
 	owner: 'initiator' | 'acceptor';
@@ -93,11 +109,30 @@ export interface IAssetCloseReceipt {
 	txid: string;
 }
 
-/** The host members of a cooperative close. All are required for bit 467. */
+/** The host members of a cooperative close. All but `checkClose` are required for bit 467. */
 export interface IAssetCloseHost {
 	assetCloseVersion: 1;
-	/** This side's keys and scripts for its asset outputs, at most 64 KiB. */
-	proposeClose(ctx: IAssetCloseContext): Promise<Buffer>;
+	/**
+	 * Optional and synchronous. Whether this host can close the channel, asked
+	 * before anything of the close is on record: at a local start, and at the
+	 * peer's `shutdown` when this side has not started one. A throw refuses it
+	 * with its message, and this side's channel stays open. A refused
+	 * `shutdown` is asked about again on the next connection or 6 blocks later.
+	 * HTLCs, a round or a splice under way can still change the state and the
+	 * balances.
+	 */
+	checkClose?(
+		ctx: IAssetCloseCheckContext,
+		bitcoin: IAssetCloseCheckBitcoin
+	): void;
+	/**
+	 * This side's keys and scripts for its asset outputs, at most 64 KiB. A
+	 * throw declines the close, as `describeClose`'s does.
+	 */
+	proposeClose(
+		ctx: IAssetCloseContext,
+		bitcoin: IAssetCloseBitcoin
+	): Promise<Buffer>;
 	/** The whole payout, from both proposals. A throw declines the close. */
 	describeClose(
 		ctx: IAssetCloseContext,
@@ -125,10 +160,13 @@ export interface IAssetCloseHost {
 		receipt: IAssetCloseReceipt & { transaction: Buffer }
 	): Promise<void>;
 	/**
-	 * Release an attempt that no signature of this side went out for. Never
-	 * called for a signed close, nor for the last close agreed, which can
-	 * still be signed. The attempt is not proposed again until this returns.
-	 * Idempotent, and may name an attempt this process never saw.
+	 * Release an attempt that can no longer confirm. While the funding output
+	 * is unspent that is one no signature of this side went out for, and never
+	 * the last close agreed, which can still be signed. The last one, signed or
+	 * not, is released once another transaction, such as a commitment, spent
+	 * the funding output 6 blocks deep. The attempt is not proposed again until
+	 * this returns. Idempotent, and may name an attempt this process never saw.
+	 * After such a spend a throw is tried again at the next block.
 	 */
 	abandonClose(
 		ctx: Pick<IAssetCloseReceipt, 'channelId' | 'peer' | 'attempt'>,

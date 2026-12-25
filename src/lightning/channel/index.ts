@@ -52,6 +52,8 @@ export type { IAssetSpliceAnchor } from './asset-splice-lock';
 export type { IAssetSpliceExitProofs } from '../storage/asset-splice-exit-proofs';
 export type {
 	IAssetCloseBitcoin,
+	IAssetCloseCheckBitcoin,
+	IAssetCloseCheckContext,
 	IAssetCloseContext,
 	IAssetCloseDescription,
 	IAssetCloseFinal,

@@ -18,7 +18,8 @@ import { isValidShutdownScript } from '../channel/validation';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import {
 	decodeShutdownMessage,
-	encodeShutdownMessage
+	encodeShutdownMessage,
+	type IShutdownMessage
 } from '../message/channel-close';
 import type { FinalOpeningAuthority } from './final-opening-authority';
 import {
@@ -135,6 +136,24 @@ export interface IAssetCloseAgreed {
 const offerSlot = (id: string): string => 'asset-close-offer/' + id;
 const answerSlot = (id: string): string => 'asset-close-answer/' + id;
 
+/** The peer's `shutdown` of an asset channel, or a throw when it is invalid. */
+export function readPeerAssetShutdown(
+	id: string,
+	message: Buffer
+): IShutdownMessage & { shutdownNonce: Buffer } {
+	const peer = decodeShutdownMessage(message);
+	const shutdownNonce = peer.shutdownNonce;
+	if (
+		peer.channelId.toString('hex') !== id ||
+		!isValidShutdownScript(peer.scriptPubkey, true, false) ||
+		shutdownNonce?.length !== 66 ||
+		!isValidPublicKey(shutdownNonce.subarray(0, 33)) ||
+		!isValidPublicKey(shutdownNonce.subarray(33))
+	)
+		throw new FinalCloseProtocolError('Invalid peer asset shutdown');
+	return { ...peer, shutdownNonce };
+}
+
 /** Whether this device may already have signed the agreed close. */
 export function assetCloseSigning(
 	authority: FinalOpeningAuthority,
@@ -199,16 +218,8 @@ export class AssetCloseSteps {
 	}): Buffer | undefined {
 		const { close } = this;
 		if (req.message) {
-			const peer = decodeShutdownMessage(req.message);
-			const nonce = peer.shutdownNonce;
-			if (
-				peer.channelId.toString('hex') !== this.id ||
-				!isValidShutdownScript(peer.scriptPubkey, true, false) ||
-				nonce?.length !== 66 ||
-				!isValidPublicKey(nonce.subarray(0, 33)) ||
-				!isValidPublicKey(nonce.subarray(33)) ||
-				nonce.equals(Buffer.from(this.nonce('shutdown')))
-			)
+			const { shutdownNonce } = readPeerAssetShutdown(this.id, req.message);
+			if (shutdownNonce.equals(Buffer.from(this.nonce('shutdown'))))
 				throw new FinalCloseProtocolError('Invalid peer asset shutdown');
 			const hex = req.message.toString('hex');
 			if (close.peerShutdown && close.peerShutdown !== hex)

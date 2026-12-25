@@ -5755,7 +5755,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				if (!this.assetClose) throw new Error(ASSET_CLOSE_TEXTS.unsupported);
 				// A refused close leaves a conversion attempt alone; a started
 				// one ends it first (#2151).
-				this.assetClose.assertCanStart(idHex);
+				this.assetClose.assertCanStart(idHex, scriptPubkey);
 				this.assetConversion?.closed(idHex);
 				this.assetClose.start(idHex, scriptPubkey);
 				return { ok: true, actions: [] };
@@ -13572,7 +13572,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		spender: () => Promise<Buffer>
 	): Promise<void> {
 		const storage = this.config.finalOpening?.storage;
-		await this.confirmAssetClose(id, spender);
+		await this.endAssetClose(id, outpoint, spender);
 		if (
 			!assetSplicePayments.enabled ||
 			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
@@ -13584,38 +13584,62 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		await endAnchorGroups(storage, id, outpoint, spender);
 	}
 	/**
-	 * A cooperative close of an asset channel 6 deep (#2226): the host imports
-	 * this side's outputs. A throw is tried again at the next block, as the
-	 * caller's other work is.
+	 * The funding output an agreed close of an asset channel spends is spent 6
+	 * deep (#2226). By the close, the host imports this side's outputs; by any
+	 * other transaction, such as a commitment, the host releases the proofs it
+	 * kept (#2283). A throw is tried again at the next block, as the caller's
+	 * other work is.
 	 */
-	private async confirmAssetClose(
+	async endAssetClose(
 		id: string,
+		outpoint: string,
 		spender: () => Promise<Buffer>
 	): Promise<void> {
 		const storage = this.config.finalOpening?.storage;
 		const host = this.config.auxiliaryChannels?.dualFunding;
-		const close = storage?.loadFinalSimpleClose(id);
-		if (!storage || !close?.asset || !close.locked) return;
+		const agreed = storage?.loadFinalSimpleClose(id)?.asset?.agreed;
+		if (!storage || !agreed) return;
+		const spends = (tx: bitcoin.Transaction): boolean =>
+			tx.ins.some(
+				(input) =>
+					Buffer.from(input.hash).reverse().toString('hex') +
+						':' +
+						input.index ===
+					outpoint
+			);
+		const closing = bitcoin.Transaction.fromHex(agreed.transaction);
+		if (!spends(closing)) return;
 		const raw = await spender();
-		if (
-			!storage.matchFinalSimpleCloseSpend(
-				id,
-				raw,
-				this.config.finalOpening!.root
-			)
-		)
-			return;
+		const tx = bitcoin.Transaction.fromBuffer(raw);
+		const mutual = storage.matchFinalSimpleCloseSpend(
+			id,
+			raw,
+			this.config.finalOpening!.root
+		);
+		// The close itself with no signature of this side on record, as after a
+		// restored backup, releases nothing: its outputs need the proofs.
+		if (!mutual && (tx.getId() === closing.getId() || !spends(tx))) return;
 		if (!completeAssetCloseHost(host))
 			throw new Error('Asset close confirmation requires its wallet host');
-		const { attempt, finalDigest } = close.asset.agreed;
-		await host.confirmClose({
+		const receipt = {
 			channelId: id,
 			peer: storage.loadFinalOpeningSession(id)!.peer,
-			attempt: Buffer.from(attempt, 'hex'),
-			finalDigest,
-			txid: bitcoin.Transaction.fromBuffer(raw).getId(),
-			transaction: raw
-		});
+			attempt: Buffer.from(agreed.attempt, 'hex')
+		};
+		if (mutual)
+			await host.confirmClose({
+				...receipt,
+				finalDigest: agreed.finalDigest,
+				txid: tx.getId(),
+				transaction: raw
+			});
+		else
+			await host.abandonClose(
+				receipt,
+				'Asset close can no longer confirm: ' +
+					tx.getId() +
+					' spent the funding output'
+			);
 	}
 	async observeAssetSpliceFunding(
 		id: string,
