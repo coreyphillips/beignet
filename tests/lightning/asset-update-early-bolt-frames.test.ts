@@ -301,13 +301,12 @@ describe("Asset update rounds: BOLT messages read with their sender's reestablis
 				Array.from({ length: 161 }, (): Wire => last)
 			);
 			finished(u);
-			expect(
-				errors().filter(
-					(t): boolean =>
-						t === 'Too many asset update frames before reestablishment'
-				)
-			).to.have.length(1);
-			expect(outside(u.p, u.S)).to.deep.equal([]);
+			// The store takes 160, and the queue, which holds the resume, refuses
+			// the last of them.
+			expect(errors()).to.deep.equal([
+				'Too many asset update frames before reestablishment',
+				'Error: Too many queued asset update frames'
+			]);
 		});
 	});
 
@@ -420,6 +419,20 @@ describe("Asset update rounds: BOLT messages read with their sender's reestablis
 			p.disconnect();
 			await oneTurn(p, R, []);
 			expect(headOf(p, S)).to.equal(`next=${height} inProgress=true`);
+		});
+	});
+	it("G6. with no round at the reader, a start_batch read with its sender's reestablish whose member is read after the resume ended is still reported, once", async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const p = await conversionPair(s, 'asset', { payments: true });
+			p.disconnect();
+			// The opening's own, which the base's channel queue passes over.
+			const member: Wire = {
+				type: MessageType.COMMITMENT_SIGNED,
+				payload: p.stores[0].loadReceivedOpeningCommitment(p.id)!,
+				name: 'COMMITMENT_SIGNED'
+			};
+			const errors = await oneTurn(p, 1, [batch(p.channelId)], [member]);
+			expect(errors()).to.deep.equal([OUTSIDE]);
 		});
 	});
 });

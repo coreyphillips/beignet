@@ -1236,16 +1236,17 @@ export class AssetSpliceUpdateTransport {
 	 * the queue. It is the one there when the message came; while the resume
 	 * waits there is none yet, and it is the one the resume, or a frame ahead
 	 * of the message, opened on the same connection. With no round to open,
-	 * the message is reported as the dispatch reports it (#2327).
+	 * the message is reported as the dispatch reports it (#2327), also for a
+	 * batch begun in that wait and ended after it.
 	 */
 	private sessionFor(id: string, peer: string): () => Session | undefined {
 		const s = this.sessions.get(id);
-		if (s || !this.resuming.has(id))
-			return () => (this.sessions.get(id) === s ? s : undefined);
-		const current = this.connectionCurrent(id, peer);
+		if (s) return () => (this.sessions.get(id) === s ? s : undefined);
+		const waiting = this.resuming.has(id),
+			current = this.connectionCurrent(id, peer);
 		return () => {
 			if (!current()) return undefined;
-			const opened = this.sessions.get(id);
+			const opened = waiting ? this.sessions.get(id) : undefined;
 			if (!opened) this.report(id, OUTSIDE_STORED_OPENING);
 			return opened;
 		};
