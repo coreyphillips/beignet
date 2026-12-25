@@ -119,6 +119,7 @@ import {
 	FinalDeviceJournal,
 	finalJournalScopes,
 	type IFinalJournalHead,
+	type IFinalJournalTail,
 	checkFinalLifecycleBackup
 } from './final-device-journal';
 import {
@@ -6654,6 +6655,23 @@ export class SqliteStorage implements IStorageBackend {
 		return this.assetSpliceJournal(channelId).read<T>(
 			'asset-splice',
 			channelId
+		);
+	}
+
+	/**
+	 * `readAssetSpliceJournal` with the records after `after` only, when the
+	 * journal's chain at `after.sequence` is `after.hash`; else, or with no
+	 * head, every record with `after` 0 (#2338). Verified as that read is, so
+	 * it throws whenever that read throws, with the same text.
+	 */
+	readAssetSpliceJournalAfter<T = unknown>(
+		channelId: string,
+		after?: IFinalJournalHead
+	): IFinalJournalTail<T> {
+		return this.assetSpliceJournal(channelId).readAfter<T>(
+			'asset-splice',
+			channelId,
+			after
 		);
 	}
 
