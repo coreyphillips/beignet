@@ -1,4 +1,5 @@
 import type { IAssetSpliceExitBranch } from './asset-splice-exit-proofs';
+import { sha256 } from '../crypto/provider';
 import {
 	canonicalSpliceFunding,
 	canonicalSpliceHolder
@@ -70,12 +71,118 @@ export type AssetUpdateEvent =
 				| 'joint-shares'
 				| 'local-htlcs'
 				| 'verified'
+				// Its members name their funding bundles (#2334, peerExitsBytes).
 				| 'peer-exits'
 				| 'local-commits'
 				| 'local-revoke'
 				| 'peer-revoke';
 			bytes: string;
 	  };
+/**
+ * A funding's proof bundle, kept once in the channel's journal under the
+ * SHA-256 of its bytes (#2334). A round's secured members and its peer
+ * exits name it as `{ bundle: hash }` in place of its hex, and the readers
+ * put the hex back, so each gets the bytes the round wrote. The writer
+ * appends a bundle before the first event that names it, so every prefix
+ * of the journal holds each bundle it names. A member written before
+ * #2334 carries its hex and reads as it is.
+ */
+export interface IAssetUpdateBundle {
+	kind: 'asset-update-bundle';
+	hash: string;
+	bytes: string;
+}
+type Bundles = ReadonlyMap<string, string>;
+
+function journalBundles(
+	records: readonly { kind: string }[]
+): Map<string, string> {
+	const bundles = new Map<string, string>();
+	for (const r of records) {
+		if (r.kind !== 'asset-update-bundle') continue;
+		const { hash, bytes } = r as IAssetUpdateBundle;
+		// Its bytes are not scanned again at each read: the writer took them
+		// from a checked funding record, and the journal authenticates them.
+		if (
+			!isHex(hash, 32) ||
+			typeof bytes !== 'string' ||
+			!bytes ||
+			(bundles.get(hash) ?? bytes) !== bytes
+		)
+			throw new Error('Invalid asset update funding bundle');
+		bundles.set(hash, bytes);
+	}
+	return bundles;
+}
+
+/** A stored member with its named bundle's hex in place. */
+function withBundle<T extends { fundingProofs: string }>(
+	m: T,
+	bundles: Bundles
+): T {
+	const named: unknown = m.fundingProofs;
+	if (typeof named === 'string') return m;
+	const name = (named as { bundle?: unknown } | null)?.bundle,
+		bytes = typeof name === 'string' ? bundles.get(name) : undefined;
+	if (bytes === undefined)
+		throw new Error('Missing asset update funding bundle');
+	return { ...m, fundingProofs: bytes };
+}
+
+/**
+ * Members as a round stores them (#2334): each funding's bundle named by
+ * its hash, once a bundle event holds it. The ones the journal does not
+ * hold yet are appended first.
+ */
+export function namedBundles<T extends { fundingProofs: string }>(
+	store: SqliteStorage,
+	id: string,
+	members: readonly T[]
+): (Omit<T, 'fundingProofs'> & { fundingProofs: { bundle: string } })[] {
+	const read = store.readAssetSpliceJournal<{ kind: string }>(id),
+		held = journalBundles(read.records);
+	let head: ReturnType<SqliteStorage['appendAssetSpliceEvent']> = read;
+	return members.map((m) => {
+		const bytes = m.fundingProofs,
+			hash = sha256(Buffer.from(bytes, 'hex')).toString('hex');
+		if ((held.get(hash) ?? bytes) !== bytes)
+			throw new Error('Invalid asset update funding bundle');
+		if (!held.has(hash)) {
+			head = store.appendAssetSpliceEvent(id, head, {
+				kind: 'asset-update-bundle',
+				hash,
+				bytes
+			} satisfies IAssetUpdateBundle);
+			held.set(hash, bytes);
+		}
+		return { ...m, fundingProofs: { bundle: hash } };
+	});
+}
+
+/**
+ * A peer exits stage's bytes as the round packed them (#2334): a stage
+ * that names its members' bundles is packed again with their hex in place,
+ * which gives the same bytes, since it was packed from the same object
+ * with that one value replaced. A stage is read only for a round in
+ * flight, so the history keeps the stored stage and its readers call this.
+ */
+export function peerExitsBytes(raw: string, bundles: Bundles): Buffer {
+	const bytes = Buffer.from(raw, 'hex'),
+		v = JSON.parse(bytes.toString()) as Partial<IAssetUpdatePeerExits> | null,
+		members = v?.members;
+	if (
+		!Array.isArray(members) ||
+		members.every((m) => typeof m?.fundingProofs === 'string')
+	)
+		return bytes;
+	return Buffer.from(
+		JSON.stringify({
+			...v,
+			members: members.map((m) => withBundle(m, bundles))
+		})
+	);
+}
+
 /** The current asset record, whose seed starts the asset ledger at its state number (#2151). */
 export function currentAssetRecord(
 	store: SqliteStorage,
@@ -152,7 +259,8 @@ function emptyHistory(): ReturnType<typeof assetUpdateHistory> {
 		digests: new Map<bigint, string>(),
 		latest: undefined,
 		seedHeight: undefined,
-		seed: undefined
+		seed: undefined,
+		bundles: new Map<string, string>()
 	};
 }
 
@@ -163,8 +271,13 @@ function historyOf(
 	upTo?: bigint
 ) {
 	const seedHeight = record ? BigInt(record.stateNumber) : undefined;
-	const all = store.readAssetSpliceJournal<AssetUpdateEvent>(id).records.filter(
-		(e) =>
+	const records = store.readAssetSpliceJournal<
+		AssetUpdateEvent | IAssetUpdateBundle
+	>(id).records;
+	// Every bundle of the channel, whatever its era (#2334).
+	const bundles = journalBundles(records);
+	const all = records.filter(
+		(e): e is AssetUpdateEvent =>
 			(e.kind === 'asset-update-stage' || e.kind === 'asset-update-secured') &&
 			// The seed shadows every height at or below its N.
 			(seedHeight === undefined ||
@@ -199,9 +312,18 @@ function historyOf(
 			throw new Error('Inconsistent original asset update journal');
 		digests.set(height, e.digest);
 		if (e.kind === 'asset-update-secured') {
-			if (states.has(height) || !stages.has(height + '/local-commits'))
+			if (
+				states.has(height) ||
+				!stages.has(height + '/local-commits') ||
+				!Array.isArray(e.members)
+			)
 				throw new Error('Invalid secured asset update round');
-			states.set(height, e);
+			// Each member as the round wrote it, its bundle's hex in place
+			// (#2334): a copy, the journal's records left as they are.
+			states.set(height, {
+				...e,
+				members: e.members.map((m) => withBundle(m, bundles))
+			});
 			continue;
 		}
 		const key = height + '/' + e.stage;
@@ -221,7 +343,9 @@ function historyOf(
 		digests,
 		latest: [...states.values()].at(-1),
 		seedHeight,
-		seed: record?.seed as IFinalAssetSeed | undefined
+		seed: record?.seed as IFinalAssetSeed | undefined,
+		/** The channel's funding bundles by hash, for a peer exits stage (#2334). */
+		bundles
 	};
 }
 
@@ -273,7 +397,9 @@ export function inFlightAssetUpdates(
 		const [h, stage] = key.split('/');
 		const height = BigInt(h);
 		if (stage !== 'peer-exits' || history.states.has(height)) continue;
-		const v = JSON.parse(Buffer.from(raw, 'hex').toString()) as unknown;
+		const v = JSON.parse(
+			peerExitsBytes(raw, history.bundles).toString()
+		) as unknown;
 		const r = v as Partial<IAssetUpdatePeerExits>;
 		if (
 			!r ||
