@@ -4,9 +4,15 @@
  * parent's spend by something else until the candidate's next check. It keeps
  * the depth and clears a close seen in the mempool, but a close seen in a
  * block stays, with the depth off, until a funding's own watch is at depth.
+ * So it does while the opening's asset marker outlives a conversion to plain,
+ * which it does until the next block (#2294).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
+import {
+	ChainWatcher,
+	computeScriptHash
+} from '../../src/lightning/chain/chain-watcher';
 import { ChannelState } from '../../src/lightning/channel/types';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { fundingPair } from './helpers/conversion-funding';
@@ -17,10 +23,12 @@ import {
 	listedState,
 	report,
 	spent,
+	TwoExitBackend,
 	type IExitPair
 } from './helpers/conversion-two-exits';
 import {
 	adoptBoth,
+	deferred,
 	depthOf,
 	forgetFunding,
 	fundEraSplice,
@@ -46,11 +54,16 @@ async function openingEra(s: Scratch): Promise<IPendingSplice> {
 	return { x, live: { txid: p.fundingTxid, outputIndex }, child };
 }
 
-async function recordEra(s: Scratch): Promise<IPendingSplice> {
+/** Side 0 still holds the opening's asset marker. */
+const markerHeld = ({ p }: Pick<IExitPair, 'p'>): boolean =>
+	p.managers[0].assetOpeningCollateral(p.channelId) !== undefined;
+
+async function recordEra(s: Scratch, block: boolean): Promise<IPendingSplice> {
 	const r = await lockRun(s, 'asset');
 	await adoptBoth(r);
-	// The next block drops the opening's asset marker, which clears closes itself.
-	r.p.managers[0].handleNewBlock(r.chain.tipHeight);
+	// The next block drops the opening's asset marker.
+	if (block) r.p.managers[0].handleNewBlock(r.chain.tipHeight);
+	expect(markerHeld(r), "the opening's marker").to.equal(!block);
 	const child = await fundEraSplice(r, 'record');
 	return {
 		x: r,
@@ -87,7 +100,11 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 
 	for (const [era, setup] of [
 		["a plain opening's era", openingEra],
-		["a plain record's era", recordEra]
+		["a plain record's era", (d: Scratch) => recordEra(d, true)],
+		[
+			"a plain record's era before its first block",
+			(d: Scratch) => recordEra(d, false)
+		]
 	] as const) {
 		it(`keeps a confirmed close and the depth off in ${era}, until the candidate's own watch is at depth`, async () => {
 			const pending = await setup(s);
@@ -136,4 +153,112 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			}
 		});
 	}
+
+	it("keeps a confirmed close when the candidate's check, held since before the close, reports after it and before the first block (#2294)", async () => {
+		const x = await lockRun(s, 'asset');
+		const m = x.p.managers[0];
+		const live = { txid: x.cand, outputIndex: x.candIndex };
+		const backend = new TwoExitBackend();
+		const watcher = new ChainWatcher({
+			backend,
+			channelManager: m,
+			missingDebounceMs: 0
+		} as never);
+		const errors: Error[] = [];
+		watcher.on('error', (e: Error) => errors.push(e));
+		await watcher.start();
+		// The watcher's last block is before the adoption: one after it drops the marker.
+		backend.newBlock(SPENT_AT);
+		await adoptBoth(x);
+		const child = await fundEraSplice(x, 'record');
+
+		const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+		const parent = Transaction.fromHex(
+			m.finalSpliceParent(x.p.id, child.txid)!.fundingTxHex
+		).outs[live.outputIndex];
+		const output = child.tx.outs[child.index];
+		const parentHash = computeScriptHash(Buffer.from(parent.script));
+		const parentRow = { txid: live.txid, height: PAIR_HEIGHT };
+
+		for (const tx of [child.tx, commitment]) backend.setTransaction(tx);
+		backend.setHistory(parentHash, [
+			parentRow,
+			{ txid: child.txid, height: 0 }
+		]);
+		backend.coins.set(computeScriptHash(Buffer.from(output.script)), [
+			{
+				txid: child.txid,
+				outputIndex: child.index,
+				valueSat: output.value,
+				height: 0
+			}
+		]);
+		// The first read of the parent's history is the candidate check's.
+		const asked = deferred();
+		const release = deferred();
+		const read = backend.getScriptHashHistory.bind(backend);
+		let held = false;
+		backend.getScriptHashHistory = async (hash): ReturnType<typeof read> => {
+			const rows = await read(hash);
+			if (hash === parentHash && !held) {
+				held = true;
+				asked.resolve();
+				await release.promise;
+			}
+			return rows;
+		};
+		try {
+			// The watcher forgets the parent's depth once the splice spends it.
+			forgetFunding(x, 0, live.txid);
+			const candidate = watcher.watchFinalFundingOutput(
+				x.p.channelId,
+				child.txid,
+				child.index,
+				1,
+				Buffer.from(output.script),
+				output.value,
+				true
+			);
+			await asked.promise;
+			backend.setHistory(parentHash, [
+				parentRow,
+				{ txid: commitment.getId(), height: SPENT_AT }
+			]);
+			await watcher.watchFinalFundingOutput(
+				x.p.channelId,
+				live.txid,
+				live.outputIndex,
+				1,
+				Buffer.from(parent.script),
+				parent.value,
+				true
+			);
+			await settleLong(x.p);
+			const closed = (label: string): void => {
+				expect(closeOf(m, x.p.id)?.txid, label).to.equal(commitment.getId());
+				expect(depthOf(x, 0), label).to.equal(false);
+				expect(listedState(x, 0), label).to.equal(ChannelState.FORCE_CLOSED);
+			};
+			closed("the parent's watch reports the close");
+			release.resolve();
+			await candidate;
+			await settleLong(x.p);
+			expect(
+				(
+					m as unknown as {
+						finalObservedFunding: Map<string, Map<string, unknown>>;
+					}
+				).finalObservedFunding
+					.get(x.p.id)
+					?.get(child.txid),
+				'the held check reported the sighting'
+			).to.deep.equal({ height: 0, parentAtDepth: true });
+			expect(markerHeld(x), 'no block dropped the marker').to.equal(true);
+			closed("the candidate's held check reports");
+			expect(errors).to.deep.equal([]);
+		} finally {
+			release.resolve();
+			watcher.stop();
+		}
+	});
 });
