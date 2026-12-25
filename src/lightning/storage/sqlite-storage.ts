@@ -6124,9 +6124,11 @@ export class SqliteStorage implements IStorageBackend {
 	 * `funding-reserved` outpoints, which are on disk before the device binds
 	 * them to the family of its channel and parent. The device records the
 	 * release once per conversion and frees only a slot that still holds
-	 * that family. An outpoint in `held`, the engine's own records' set (a
-	 * later attempt of the same channel and parent, a splice), stays bound:
-	 * its holder releases it when it ends.
+	 * that family. An outpoint in `held`, the engine's own records' set,
+	 * stays bound. A later conversion of the same channel and parent that
+	 * holds it releases it at its own end; a binding any other holder keeps
+	 * (a splice's, or an input only a cancel or a bump holds) stays for
+	 * good, since this release is recorded once.
 	 */
 	private releaseConversionInputs(
 		channelId: string,
@@ -6175,12 +6177,14 @@ export class SqliteStorage implements IStorageBackend {
 	private releaseEndedConversionInputs(): void {
 		if (!this.canConvertAssetChannels || !this.openingAuthority) return;
 		let held: Set<string>;
+		let ids: string[];
 		try {
 			held = this.loadFinalSpliceWalletOutpoints();
+			ids = this.conversionChannels();
 		} catch {
 			return;
 		}
-		for (const id of this.conversionChannels())
+		for (const id of ids)
 			try {
 				for (const c of this.finalConversions(id))
 					this.releaseConversionInputs(id, c, held);
