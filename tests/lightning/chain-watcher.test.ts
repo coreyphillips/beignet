@@ -4103,6 +4103,141 @@ describe('Phase 4: Chain Watcher', () => {
 				expect(sent, 'retried on the next block').to.have.lengthOf(2);
 			});
 		});
+
+		describe('a voided transaction a funding watch sees in a block (issue #2321)', () => {
+			const VALUE = 50_000;
+			const HEIGHT = 100;
+			const script = Buffer.from('5120' + '77'.repeat(32), 'hex');
+			const scriptHash = computeScriptHash(script);
+			const settle = (): Promise<void> =>
+				new Promise((resolve) => setTimeout(resolve, 20));
+
+			function spendOf(txid: string): bitcoin.Transaction {
+				const tx = new bitcoin.Transaction();
+				tx.addInput(Buffer.from(txid, 'hex').reverse(), 0);
+				tx.addOutput(script, VALUE);
+				backend.setTransaction(tx.getId(), tx.toBuffer());
+				return tx;
+			}
+
+			/** Refused, so queued; whether it outlives a later void of another txid. */
+			async function outlivesLaterVoid(
+				tx: bitcoin.Transaction
+			): Promise<boolean> {
+				const queue = (): string[] =>
+					(
+						watcher as unknown as { failedBroadcasts: { txidHex: string }[] }
+					).failedBroadcasts.map((f): string => f.txidHex);
+				channelManager.emit('broadcast:tx', tx.toBuffer());
+				await settle();
+				expect(queue(), 'fixture: queued').to.include(tx.getId());
+				channelManager.emit('broadcast:void', ['cd'.repeat(32)]);
+				return queue().includes(tx.getId());
+			}
+
+			let funding: bitcoin.Transaction;
+			let coins: {
+				txid: string;
+				outputIndex: number;
+				valueSat: number;
+				height: number;
+			}[];
+
+			beforeEach(() => {
+				funding = spendOf('ab'.repeat(32));
+				coins = [];
+				Object.assign(backend, {
+					listUnspent: async (hash: string) =>
+						hash === scriptHash ? coins : []
+				});
+				backend.broadcastTransaction = async (): Promise<string> => {
+					throw new Error('min relay fee not met');
+				};
+			});
+
+			const watchPlain = (depth: number): Promise<void> =>
+				watcher.watchFundingOutput(
+					crypto.randomBytes(32),
+					funding.getId(),
+					0,
+					depth,
+					script
+				);
+			const watchFinal = (): Promise<void> =>
+				watcher.watchFinalFundingOutput(
+					crypto.randomBytes(32),
+					funding.getId(),
+					0,
+					3,
+					script,
+					VALUE
+				);
+
+			for (const [label, depth] of [
+				['below its depth', 3],
+				['already confirmed', 1]
+			] as const)
+				it(`a funding watch ${label}: its queued spend outlives a later void`, async () => {
+					const id = funding.getId();
+					backend.setHistory(scriptHash, [{ txid: id, height: HEIGHT }]);
+					backend.simulateNewBlock(HEIGHT);
+					await watchPlain(depth);
+					channelManager.emit('broadcast:void', [id]);
+					backend.simulateNewBlock(HEIGHT);
+					await settle();
+					expect(await outlivesLaterVoid(spendOf(id))).to.equal(true);
+				});
+
+			it('a final funding watch, the output unspent: its queued spend outlives a later void', async () => {
+				const id = funding.getId();
+				backend.simulateNewBlock(HEIGHT);
+				await watchFinal();
+				channelManager.emit('broadcast:void', [id]);
+				coins = [
+					{ txid: id, outputIndex: 0, valueSat: VALUE, height: HEIGHT + 1 }
+				];
+				backend.simulateNewBlock(HEIGHT + 1);
+				await settle();
+				expect(await outlivesLaterVoid(spendOf(id))).to.equal(true);
+			});
+
+			it('a final funding watch, the output spent by a voided commitment in a block: a queued spend of either outlives a later void', async () => {
+				const id = funding.getId();
+				const commitment = spendOf(id);
+				backend.simulateNewBlock(HEIGHT);
+				await watchFinal();
+				channelManager.emit('broadcast:void', [id, commitment.getId()]);
+				backend.setHistory(scriptHash, [
+					{ txid: id, height: HEIGHT + 1 },
+					{ txid: commitment.getId(), height: HEIGHT + 1 }
+				]);
+				backend.simulateNewBlock(HEIGHT + 1);
+				await settle();
+				expect(
+					await outlivesLaterVoid(spendOf(commitment.getId())),
+					'a spend of the commitment'
+				).to.equal(true);
+				const other = spendOf(id);
+				other.locktime = 1;
+				expect(
+					await outlivesLaterVoid(other),
+					'a spend of the funding'
+				).to.equal(true);
+			});
+
+			for (const kind of ['plain', 'final'] as const)
+				it(`a ${kind} funding watch that sees it in the mempool only: its queued spend goes at a later void`, async () => {
+					const id = funding.getId();
+					backend.setHistory(scriptHash, [{ txid: id, height: 0 }]);
+					coins = [{ txid: id, outputIndex: 0, valueSat: VALUE, height: 0 }];
+					backend.simulateNewBlock(HEIGHT);
+					await (kind === 'plain' ? watchPlain(3) : watchFinal());
+					channelManager.emit('broadcast:void', [id]);
+					backend.simulateNewBlock(HEIGHT + 1);
+					await settle();
+					expect(await outlivesLaterVoid(spendOf(id))).to.equal(false);
+				});
+		});
 	});
 
 	describe('ChannelManager event wiring', () => {

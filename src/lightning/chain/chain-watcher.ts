@@ -1079,7 +1079,8 @@ export class ChainWatcher extends EventEmitter {
 	private failedBroadcasts: IFailedBroadcast[] = [];
 	// Transactions the channel manager gave up, which are not retried: the
 	// commitment of an asset channel and its children, once another
-	// transaction spent the funding output in a block.
+	// transaction spent the funding output in a block. One leaves the set
+	// when it is offered again or a funding watch sees it in a block.
 	private voidBroadcasts = new Set<string>();
 	private currentBlockHeight = 0;
 	private tipGeneration?: number;
@@ -2484,6 +2485,18 @@ export class ChainWatcher extends EventEmitter {
 		);
 	};
 
+	/**
+	 * A voided transaction in a block confirmed after all, by a lost cancel
+	 * race or a deep reorganisation. Kept as void, it would let the next void
+	 * of anything give up each queued spend of it (issue #2321).
+	 */
+	private forgetConfirmedVoids(
+		seen: ReadonlyArray<{ txid: string; height: number }>
+	): void {
+		for (const { txid, height } of seen)
+			if (height > 0) this.voidBroadcasts.delete(txid);
+	}
+
 	private onBroadcastTx = (tx: Buffer): void => {
 		if (!Buffer.isBuffer(tx)) {
 			// A non-Buffer payload (e.g. a bitcoin.Transaction emitted by mistake)
@@ -3666,6 +3679,8 @@ export class ChainWatcher extends EventEmitter {
 			throw error;
 		}
 		if (!current()) return;
+		// A spent funding is missing here: the spend scan reads it in its history.
+		this.forgetConfirmedVoids(coins);
 		const funding = coins.find(
 			(coin) =>
 				coin.txid === watched.txid &&
@@ -4446,6 +4461,7 @@ export class ChainWatcher extends EventEmitter {
 			input?.history ??
 			(await this.backend.getScriptHashHistory(watched.scriptHash));
 		if (superseded()) return;
+		this.forgetConfirmedVoids(history);
 
 		// Look for the transaction that spends our funding output. The script's
 		// history can contain MULTIPLE non-spending entries sharing the same

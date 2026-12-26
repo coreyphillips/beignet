@@ -268,6 +268,8 @@ export interface IConversionConflictDeps {
 	tipSeq?: () => number;
 	/** Tell the host a conversion ended: the stuck row's member 14 call (#2151 Step 6c2, section 3.5). */
 	ended?: (id: string, digest: string) => void;
+	/** The chain watcher forgets these txids' queued broadcasts (#2321). Never throws. */
+	voidBroadcast: (txids: string[]) => void;
 }
 
 /** One (channel, digest)'s requester state (v1.1 item 2); it exists only with a verdict. */
@@ -440,10 +442,11 @@ export class AssetConversionConflict {
 	 * of the reconciled candidate's own inputs, so it can never confirm.
 	 * Each side records its own verdict, `conversion-stuck`, with no
 	 * exchange: nothing on the parent ledger changes and no update round is
-	 * open. Then its input watches go, the report says whether this side's
-	 * parent exit is open (our commitment at N unrevoked, revoked, or its
-	 * revocation unread), and the host hears member 14 once with cause
-	 * 'stuck' (section 3.5). Nothing once a stuck row is on disk.
+	 * open. Then its input watches and its queued sends go (#2321), the
+	 * report says whether this side's parent exit is open (our commitment at
+	 * N unrevoked, revoked, or its revocation unread), and the host hears
+	 * member 14 once with cause 'stuck' (section 3.5). Nothing once a stuck
+	 * row is on disk.
 	 */
 	private stuck(
 		id: string,
@@ -468,6 +471,9 @@ export class AssetConversionConflict {
 		} catch {
 			// The watches end with the process; a start arms none after the row.
 		}
+		// The lock sent the candidate again at the reconcile, and a refused
+		// send of it is retried until it is voided (#2321).
+		this.deps.voidBroadcast([r.candidate]);
 		let revocation: ReturnType<IFinalBranchReaders['candidateOwnRevocation']>;
 		try {
 			revocation = readers.candidateOwnRevocation(id, BigInt(r.stateNumber));
