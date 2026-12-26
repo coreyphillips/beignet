@@ -829,6 +829,7 @@ method SqliteStorage.loadFinalLocalTxSignatures(channelId: string): Buffer | nul
 method SqliteStorage.loadFinalOfferedHtlc(id: string, htlcId: bigint): { amountMsat: bigint; cltvExpiry: number; paymentHash: Buffer; } | null
 method SqliteStorage.loadFinalOpening(channelId: string): IFinalOpeningCandidate | null
 method SqliteStorage.loadFinalOpeningExit(channelId: string): Buffer | null
+method SqliteStorage.loadFinalOpeningIds(): string[]
 method SqliteStorage.loadFinalOpeningSession(channelId: string): IFinalOpeningSession | null
 method SqliteStorage.loadFinalOpeningTerms(channelId: string): IFinalOpeningTerms | null
 method SqliteStorage.loadFinalOpenings(): IFinalOpeningCandidate[]

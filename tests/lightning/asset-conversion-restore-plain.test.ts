@@ -17,6 +17,7 @@ import os from 'os';
 import path from 'path';
 import Database from 'better-sqlite3';
 import { encryptValue, hkdfKey } from '../../src/lightning/storage/encryption';
+import { LightningNode } from '../../src/lightning/node/lightning-node';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import type { FinalOpeningAuthority } from '../../src/lightning/storage/final-opening-authority';
 import { scratch } from './helpers/channel-type-pairs';
@@ -525,15 +526,12 @@ describe('Restore by type: a plain channel of a generation 6 wallet (#2151 Step 
 							p.stores[0].close();
 							const store = SqliteStorage.openFinalWallet(file, p.bindings![0]);
 							const openings = store.loadFinalOpenings.bind(store);
-							const listed = store.loadFinalDaemonOpenings.bind(store);
 							const heldFirst = (o: { channelId: string }): number =>
 								o.channelId === p.id ? 0 : 1;
 							store.loadFinalOpenings = (): ReturnType<typeof openings> =>
 								openings().sort((a, b) => heldFirst(a) - heldFirst(b));
-							store.loadFinalDaemonOpenings = (): ReturnType<typeof listed> =>
-								listed().sort(
-									(a, b) => heldFirst(a.candidate) - heldFirst(b.candidate)
-								);
+							store.loadFinalOpeningIds = (): string[] =>
+								store.loadFinalOpenings().map((o) => o.channelId);
 							p.stores[0] = store;
 						}
 					});
@@ -587,6 +585,28 @@ describe('Restore by type: a plain channel of a generation 6 wallet (#2151 Step 
 						await payAndSettle({ p: extra }, 0, 'the second channel'),
 						'the second channel pays'
 					).to.deep.equal({ fulfil: undefined });
+					// The held channel is out of the listing and the routes, and the
+					// second is still in both (#2337).
+					reports.length = 0;
+					const node: LightningNode = Object.assign(
+						Object.create(LightningNode.prototype),
+						{ channelManager: p.managers[0] }
+					);
+					const second = node.getChannel(p.extra!.channelId)!;
+					expect(second.htlcUsable, 'fixture: usable').to.equal(true);
+					expect(node.listChannels(), 'the listing').to.deep.equal([second]);
+					expect(
+						node['getLocalChannelEdges']().map((e) => [
+							e.shortChannelId.toString('hex'),
+							e.outboundMsat
+						]),
+						'the first hops'
+					).to.deep.equal([
+						[second.shortChannelId, second.spendableOutboundMsat]
+					]);
+					expect(reports, 'named once').to.deep.equal([
+						p.id + ': Channel left out of the channel list: ' + STALE
+					]);
 					let held: string;
 					try {
 						held = JSON.stringify(

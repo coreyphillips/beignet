@@ -18772,6 +18772,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** Conservative dust floor for splice amounts (covers all standard outputs). */
 	private static readonly SPLICE_MIN_AMOUNT_SATS = 546n;
 
+	/**
+	 * Every channel. A final channel whose stored state cannot be read is left
+	 * out, and node:error names it once per fault; getChannel throws for it.
+	 */
 	listChannels(): IChannelInfo[] {
 		const channels = this.channelManager.listChannels();
 		return channels

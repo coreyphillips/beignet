@@ -20,7 +20,10 @@ import { nodeStorageView } from '../../src/cli/node-storage-view';
 import { Network } from '../../src/lightning/invoice/types';
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
-import type { IFundingProvider } from '../../src/lightning/node/types';
+import type {
+	IFundingProvider,
+	ILightningError
+} from '../../src/lightning/node/types';
 import { bindFinalDaemonView } from '../../src/lightning/storage/final-daemon-admission';
 import {
 	loadAssetSpliceExitProofs,
@@ -533,6 +536,22 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 					live.id + ': ' + candidate.fundingTxid
 				]);
 				const id = Buffer.from(live.id, 'hex');
+				// The channel list and route building go on without the held
+				// channel, which only its own lookup still throws for (#2337).
+				reports.length = 0;
+				const errors: string[] = [];
+				node.on('node:error', (e: ILightningError) =>
+					errors.push(e.channelId?.toString('hex') + ': ' + e.message)
+				);
+				expect(node.listChannels()).to.deep.equal([node.getChannel(id)]);
+				expect(node['getLocalChannelEdges']()).to.deep.equal([]);
+				const unlisted =
+					held.id + ': Channel left out of the channel list: disk I/O error';
+				expect(reports).to.deep.equal([unlisted]);
+				expect(errors).to.deep.equal([unlisted]);
+				expect(() => node!.getChannel(Buffer.from(held.id, 'hex'))).to.throw(
+					'disk I/O error'
+				);
 				manager.handleFundingSpent(
 					id,
 					Transaction.fromHex(candidate.funding.fundingTxHex),
