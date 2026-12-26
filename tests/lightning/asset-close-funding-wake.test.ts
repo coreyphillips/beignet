@@ -14,6 +14,10 @@
  * - W2: a restarted opener begins its layout at the opening's depth.
  * - W3: the chain's report, the lock retry and the peer's splice_locked
  *   each move the close when they are what makes the funding live.
+ * - W4 (#2314): a reconnect with no restart proves an adopted asset splice
+ *   again. The depth gate stays open for the lookup, so no reopening
+ *   follows it: the stored close moves at the check's end, with no chain
+ *   report and the peer's splice_locked still held.
  * - G1 (green at base): a converted era, live at once after a restart,
  *   closes at the reconnect as before: the same messages, one proposal per
  *   host.
@@ -27,12 +31,16 @@ import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
+import type { IAssetSpliceAnchor } from '../../src/lightning/channel/asset-splice-lock';
 import { channelTypeRecordsOf } from '../../src/lightning/storage/final-channel-type';
 import { scratch } from './helpers/channel-type-pairs';
+import { CloseHostStub } from './helpers/asset-close-host';
+import { adoptBoth, assetEraSplice, lockRun } from './helpers/conversion-lock';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
 import { settleLong } from './helpers/conversion-two-exits';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import {
+	SCRIPTS,
 	blocks,
 	closeOf,
 	closed,
@@ -260,6 +268,92 @@ describe('Cooperative close of an asset channel: the next step at the live fundi
 					delete confirmation.retry;
 					delete confirmation.receive;
 				}
+			});
+		});
+
+	for (const side of ['O', 'A'] as const)
+		it(`W4 (${side}). a reconnect with no restart proves the adopted splice again with a close stored: the close waits for the lookup and completes at the check's end, with no block, no report and the peer's splice_locked held`, async (): Promise<void> => {
+			await withPaymentsSwitch(async (): Promise<void> => {
+				const hosts: IRun['hosts'] = [
+					new CloseHostStub(0),
+					new CloseHostStub(1)
+				];
+				for (const h of hosts)
+					Object.assign(h, { assetSplicePaymentsVersion: 1 });
+				const lock = await lockRun(s, 'plain', {
+					payments: true,
+					closeHosts: hosts,
+					built: (m, i): void => m.setMonitorDestinationScript(SCRIPTS[i])
+				});
+				await adoptBoth(lock);
+				const child = await assetEraSplice(lock, 'W4 ' + side);
+				const { p, chain } = lock;
+				const O = p.opener;
+				const r: IRun = { p, hosts, O, A: (1 - O) as 0 | 1 };
+				const i = r[side];
+				const m = p.managers[i];
+
+				// The last chain check, whose lookup the reconnect asks again.
+				let lookup: Promise<void> = Promise.resolve();
+				let lookups = 0;
+				await m.observeAssetSpliceFunding(
+					p.id,
+					child.txid,
+					child.height!,
+					async (h: number): Promise<IAssetSpliceAnchor> => {
+						lookups++;
+						await lookup;
+						return chain.prove(child.txid, h);
+					},
+					(): boolean => true
+				);
+
+				p.link.cutAt({ from: r.A, name: 'asset_close:layout' });
+				expect(start(r, O).ok).to.equal(true);
+				await settleLong(p);
+				expect(p.link.connected, 'the layout cuts').to.equal(false);
+				expect(liveOf(m, p.id), 'live while away').to.equal(true);
+
+				const tips = p.managers.map(tipOf);
+				const before = proposals(r, i);
+				let release!: () => void;
+				lookup = new Promise<void>((resolve): void => {
+					release = resolve;
+				});
+				lookups = 0;
+				p.link.hold({ from: (1 - i) as 0 | 1, name: 'SPLICE_LOCKED' });
+				await reestablish(r);
+				const gate = (
+					m as unknown as {
+						finalTransport: { hasDepth(id: string): boolean };
+					}
+				).finalTransport;
+				expect(
+					{
+						lookups,
+						gate: gate.hasDepth(p.id),
+						live: liveOf(m, p.id),
+						session: closeTransportOf(m).sessions.has(p.id),
+						proposed: proposals(r, i) - before
+					},
+					'the close waits for the lookup, with the depth gate open'
+				).to.deep.equal({
+					lookups: 1,
+					gate: true,
+					live: false,
+					session: false,
+					proposed: 0
+				});
+
+				release();
+				await settleLong(p);
+				closed(r);
+				expect(proposals(r, i) - before).to.equal(1);
+				expect(
+					p.link.held.map((x): string => x.name),
+					"the peer's lock is still held"
+				).to.deep.equal(['SPLICE_LOCKED']);
+				expect(p.managers.map(tipOf), 'no block').to.deep.equal(tips);
 			});
 		});
 

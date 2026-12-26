@@ -6325,10 +6325,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// settles the gate, as a receive's and a retry's do (#2300,
 				// #2333). The gate's own rule applies, so a proof still in its
 				// lookup keeps it closed, and an evaluation that changes nothing
-				// wakes nothing.
+				// wakes nothing. The gate usually stays open for the lookup, so
+				// a stored close that waited for it is woken here (#2314).
 				.then((): void => {
-					for (const id of confirmation.channelsOf(peerPubkey))
+					for (const id of confirmation.channelsOf(peerPubkey)) {
 						this.settleAssetSpliceDepth(id);
+						this.assetFundingVerified(id);
+					}
 				});
 		});
 		contained((): void => {

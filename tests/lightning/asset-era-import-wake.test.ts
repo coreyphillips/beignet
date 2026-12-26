@@ -37,6 +37,10 @@
  * - I5 (pin, green at base): a reconnect re-proof that a chain check
  *   supersedes during its lookup ends with the gate closed while the check
  *   holds it, asking nothing; the check's report opens it.
+ * - I6 (#2314): a reconnect re-proof whose lookup outlasts the reestablish,
+ *   with the gate open throughout: restore-ready is emitted once at the
+ *   re-proof's end, with no block, no report and the peer's splice_locked
+ *   still held.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log.
  */
@@ -661,6 +665,48 @@ describe('An asset era child imported again after a restart: its gate opens at t
 				{ gate: gateOf(p, i), state: stateOf(p, i) },
 				"the check's report opens the gate, and after the reestablish the listing is ready"
 			).to.deep.equal({ gate: true, state: ChannelState.CHANNEL_READY });
+			expect(p.errors, 'no error').to.deep.equal([[], []]);
+		});
+	});
+
+	it("I6. a reconnect re-proof whose lookup outlasts the reestablish, the gate open throughout: restore-ready is emitted once at the re-proof's end, with no block, no report and the peer's splice_locked held", async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const { r, child } = await eraWorld(s, 'I6');
+			const { p } = r;
+			const i = p.opener,
+				k = (1 - i) as 0 | 1;
+			const ready = boot(r, i);
+			const lookups = heldLookups(r, child);
+			await checkThrough(r, i, child, lookups);
+			reportChild(r, i, child);
+			const before = tips(p);
+			p.link.hold({ from: k, name: 'SPLICE_LOCKED' });
+			lookups.holding = true;
+			await reestablish(p);
+			expect(
+				{
+					holds: lookups.holds.length,
+					connected: connectedOf(p, i),
+					gate: gateOf(p, i),
+					ready: [...ready]
+				},
+				'the reestablish is done, the gate is open and the lookup is held'
+			).to.deep.equal({ holds: 1, connected: true, gate: true, ready: [] });
+			lookups.holds[0]();
+			await settleLong(p);
+			expect(
+				{
+					gate: gateOf(p, i),
+					ready,
+					held: p.link.held.map((x): string => x.from + ':' + x.name)
+				},
+				"restore-ready is emitted at the re-proof's end"
+			).to.deep.equal({
+				gate: true,
+				ready: [p.id],
+				held: [`${k}:SPLICE_LOCKED`]
+			});
+			expect(tips(p), 'no block').to.deep.equal(before);
 			expect(p.errors, 'no error').to.deep.equal([[], []]);
 		});
 	});
