@@ -1361,7 +1361,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * The close seen for a channel; `spends` lists the outpoints it spent, as
 	 * `txid:index`; `height` is the height the spend was reported at, 0 or -1
-	 * in the mempool.
+	 * in the mempool; `absent` once a later scan of its outpoint found no
+	 * spend (#2350).
 	 */
 	private readonly finalObservedClose = new Map<
 		string,
@@ -1370,6 +1371,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			state: ChannelState;
 			spends?: readonly string[];
 			height?: number;
+			absent?: boolean;
 		}
 	>();
 	/** Contained exit switch failures reported, by channel and text, until a switch succeeds (#2151 Step 4c2, 1.4). */
@@ -7861,6 +7863,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		feeRatePerVbyte = 10
 	): boolean {
 		const channelIdHex = channelId.toString('hex');
+		if (scan) this.finalCloseAbsent(channelIdHex, scan);
 		const monitor = this.monitors.get(channelIdHex);
 		if (!monitor) return false;
 		const wasCommitmentConfirmed = monitor.isCommitmentConfirmed();
@@ -7880,6 +7883,33 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 		}
 		return true;
+	}
+
+	/**
+	 * A reorganisation took a final channel's close off the chain, so it no
+	 * longer names the exit's funding (#2350). The funding that is back on the
+	 * chain can have reported before this scan did, so the exit is chosen again.
+	 */
+	private finalCloseAbsent(id: string, scan: IFundingSpendScan): void {
+		const close = this.finalObservedClose.get(id);
+		if (
+			!close ||
+			close.absent ||
+			!close.spends?.includes(scan.txid + ':' + scan.outputIndex)
+		)
+			return;
+		close.absent = true;
+		const storage = this.config.finalOpening?.storage;
+		// A conversion's exits stay where a confirmed close left them, as in
+		// `observeFinalFunding`.
+		if (
+			storage?.canUpdateFinalCommitments &&
+			storage.loadFinalChannelKind(id) === 'plain' &&
+			!this.releasedConversion(id) &&
+			!this.offeredRevertedCandidate(id) &&
+			!this.offeredStuckParent(id)
+		)
+			this.switchFinalExitContained(id, storage, 'Exit switch failed: ');
 	}
 
 	/**
@@ -14598,7 +14628,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// height of an ancestor of the funding that close spent (#2350).
 		const close = this.finalObservedClose.get(id);
 		const confirmed =
-			close && ChannelManager.confirmedClose(close) ? close : undefined;
+			close && !close.absent && ChannelManager.confirmedClose(close)
+				? close
+				: undefined;
 		// The newest observed descendant spends its ancestors, irrespective of journal order.
 		for (const txid of txids.reverse()) {
 			const observed = seen?.get(txid);

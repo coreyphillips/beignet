@@ -7,7 +7,8 @@
  * So it does while the opening's asset marker outlives a conversion to plain,
  * which it does until the next block (#2294). Nor does a sighting over a close
  * seen in a block replace a saved force-close exit, nor does the last height of
- * an ancestor of the funding that close spent (#2350).
+ * an ancestor of the funding that close spent, until a reorganisation takes that
+ * close off the chain (#2350).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -39,6 +40,7 @@ import {
 	fundEraSplice,
 	lockRun,
 	settleLong,
+	splicedPlainPair,
 	type IEraChild
 } from './helpers/conversion-lock';
 
@@ -263,6 +265,140 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			expect(exitsSent(x, second.txid), label).to.equal(0);
 		}
 	});
+
+	/** An adopted splice of side 0's channel and the funding it spent. */
+	interface IAdoptedSplice {
+		x: IExitPair;
+		parent: { tx: Transaction; index: number };
+		child: { tx: Transaction; index: number };
+	}
+
+	async function adoptedOnOpening(): Promise<IAdoptedSplice> {
+		const { p, child, childIndex } = await splicedPlainPair(s);
+		const opening = p.stores[0].loadFinalOpening(p.id)!;
+		return {
+			x: { p } as IExitPair,
+			parent: {
+				tx: Transaction.fromHex(opening.fundingTxHex),
+				index: opening.fundingOutputIndex
+			},
+			child: { tx: child, index: childIndex }
+		};
+	}
+
+	async function adoptedOnRecord(): Promise<IAdoptedSplice> {
+		const x = await lockRun(s, 'asset');
+		await adoptBoth(x);
+		const child = await eraSplice(x, 'adopted');
+		const { funding } = x.p.stores[0].loadFinalChannelTypeRecords(x.p.id)[0];
+		return {
+			x,
+			parent: {
+				tx: Transaction.fromHex(funding.fundingTxHex),
+				index: funding.fundingOutputIndex
+			},
+			child: { tx: child.tx, index: child.index }
+		};
+	}
+
+	for (const [era, adopted] of [
+		["a plain opening's era", adoptedOnOpening],
+		["a plain record's era", adoptedOnRecord]
+	] as const)
+		for (const [tip, blocks] of [
+			['the same height', 0],
+			['the next height', 1]
+		] as const)
+			it(`moves the saved exit to the parent when a new tip at ${tip} drops the adopted splice and its confirmed close in ${era} (#2350)`, async () => {
+				const { x, parent, child } = await adopted();
+				const m = x.p.managers[0];
+				const [parentTxid, childTxid] = [parent.tx.getId(), child.tx.getId()];
+				const tipHeight = PAIR_HEIGHT + 20;
+				const commitment = Transaction.fromBuffer(exitOn(x, 1, childTxid));
+				expect(forceExit(x, 0).ok, 'the force close').to.equal(true);
+				expect(savedExitOn(x), 'the saved exit').to.equal(childTxid);
+
+				const backend = new TwoExitBackend();
+				for (const tx of [parent.tx, child.tx, commitment])
+					backend.setTransaction(tx);
+				const watcher = new ChainWatcher({
+					backend,
+					channelManager: m,
+					missingDebounceMs: 0
+				} as never);
+				const errors: Error[] = [];
+				watcher.on('error', (e: Error) => errors.push(e));
+				// As the node does.
+				watcher.on('funding:depth-lost', (id: Buffer, txid: string) =>
+					m.forgetFinalFundingConfirmation(id, txid)
+				);
+				const serve = (
+					{ tx, index }: IAdoptedSplice['parent'],
+					history: { txid: string; height: number }[],
+					unspentAt?: number
+				): void => {
+					const { script, value } = tx.outs[index];
+					const hash = computeScriptHash(Buffer.from(script));
+					backend.setHistory(hash, history);
+					backend.coins.set(
+						hash,
+						unspentAt === undefined
+							? []
+							: [
+									{
+										txid: tx.getId(),
+										outputIndex: index,
+										valueSat: value,
+										height: unspentAt
+									}
+							  ]
+					);
+				};
+				const parentRow = { txid: parentTxid, height: PAIR_HEIGHT };
+				const childRow = { txid: childTxid, height: tipHeight - 1 };
+				serve(parent, [parentRow, childRow]);
+				serve(child, [
+					childRow,
+					{ txid: commitment.getId(), height: tipHeight }
+				]);
+				await watcher.start();
+				try {
+					for (const { tx, index } of [parent, child]) {
+						forgetFunding(x, 0, tx.getId());
+						const { script, value } = tx.outs[index];
+						await watcher.watchFinalFundingOutput(
+							x.p.channelId,
+							tx.getId(),
+							index,
+							1,
+							Buffer.from(script),
+							value,
+							true
+						);
+					}
+					for (const label of ['the close', 'a new tip that keeps it']) {
+						backend.newBlock(tipHeight);
+						await settleLong(x.p);
+						expect(closeOf(m, x.p.id)?.txid, label).to.equal(
+							commitment.getId()
+						);
+						expect(savedExitOn(x), label).to.equal(childTxid);
+						expect(exitsSent(x, parentTxid), label).to.equal(0);
+					}
+
+					serve(parent, [parentRow], PAIR_HEIGHT);
+					serve(child, []);
+					backend.newBlock(tipHeight + blocks);
+					await settleLong(x.p);
+					expect(savedExitOn(x), 'the splice is gone').to.equal(parentTxid);
+					expect(exitsSent(x, parentTxid), 'the splice is gone').to.equal(1);
+					expect(forceExit(x, 0).ok, 'a repeated force close').to.equal(true);
+					expect(savedExitOn(x), 'a repeated force close').to.equal(parentTxid);
+					expect(errors).to.deep.equal([]);
+				} finally {
+					watcher.stop();
+				}
+			});
 
 	/**
 	 * The candidate's check, held since before the parent's close confirms,
