@@ -5,7 +5,8 @@
  * the depth and clears a close seen in the mempool, but a close seen in a
  * block stays, with the depth off, until a funding's own watch is at depth.
  * So it does while the opening's asset marker outlives a conversion to plain,
- * which it does until the next block (#2294).
+ * which it does until the next block (#2294). Nor does a sighting over a close
+ * seen in a block replace a saved force-close exit (#2350).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -20,8 +21,10 @@ import { PAIR_HEIGHT, STUB_COIN } from './helpers/conversion-managers';
 import {
 	closeOf,
 	exitOn,
+	forceExit,
 	listedState,
 	report,
+	spendsOf,
 	spent,
 	TwoExitBackend,
 	type IExitPair
@@ -90,6 +93,20 @@ async function closeOverSighting(
 	return commitment.getId();
 }
 
+/** The funding side 0's saved exit spends. */
+const savedExitOn = ({ p }: IExitPair): string =>
+	spendsOf(p.stores[0].loadFinalDaemonOpening(p.id)!.exitToBroadcast!);
+
+/** How often side 0 broadcast its exit on the funding `txid`. */
+const exitsSent = (x: IExitPair, txid: string): number =>
+	x.p.broadcasts[0].filter((raw) => raw.equals(exitOn(x, 0, txid))).length;
+
+/** Side 0's operator force closes, which saves its exit on the parent. */
+function forceCloseOnParent(x: IExitPair, live: { txid: string }): void {
+	expect(forceExit(x, 0).ok, 'the force close').to.equal(true);
+	expect(savedExitOn(x), 'the saved exit').to.equal(live.txid);
+}
+
 describe('A stale splice sighting and an observed close (#2176)', function () {
 	this.timeout(180000);
 	const s = scratch('final-splice-stale-sighting-');
@@ -152,9 +169,47 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 				expect(depthOf(x, 0), 'reported at height ' + height).to.equal(true);
 			}
 		});
+
+		it(`keeps the saved parent exit when the sighting follows a confirmed close in ${era}, until the candidate is in a block (#2350)`, async () => {
+			const { x, live, child } = await setup(s);
+			forceCloseOnParent(x, live);
+			forgetFunding(x, 0, live.txid);
+			spent(
+				x,
+				0,
+				Transaction.fromBuffer(exitOn(x, 1, live.txid)),
+				SPENT_AT,
+				live
+			);
+			for (const height of [0, -1, undefined]) {
+				report(x, 0, child.txid, height, height !== undefined);
+				const label = 'the candidate reported at height ' + height;
+				expect(savedExitOn(x), label).to.equal(live.txid);
+				expect(exitsSent(x, child.txid), label).to.equal(0);
+			}
+			// A reorganisation put the candidate where the close was.
+			report(x, 0, child.txid, SPENT_AT);
+			expect(savedExitOn(x), 'the candidate in a block').to.equal(child.txid);
+			expect(exitsSent(x, child.txid), 'the candidate in a block').to.equal(1);
+		});
+
+		it(`switches the saved parent exit when the sighting follows a mempool close in ${era} (#2350)`, async () => {
+			const { x, live, child } = await setup(s);
+			forceCloseOnParent(x, live);
+			forgetFunding(x, 0, live.txid);
+			spent(x, 0, Transaction.fromBuffer(exitOn(x, 1, live.txid)), 0, live);
+			report(x, 0, child.txid, 0, true);
+			expect(savedExitOn(x)).to.equal(child.txid);
+			expect(exitsSent(x, child.txid)).to.equal(1);
+		});
 	}
 
-	it("keeps a confirmed close when the candidate's check, held since before the close, reports after it and before the first block (#2294)", async () => {
+	/**
+	 * The candidate's check, held since before the parent's close confirms,
+	 * reports after it. Side 0's operator force closes before the check with
+	 * `forced`, else once it has reported.
+	 */
+	async function heldCheck(block: boolean, forced: boolean): Promise<void> {
 		const x = await lockRun(s, 'asset');
 		const m = x.p.managers[0];
 		const live = { txid: x.cand, outputIndex: x.candIndex };
@@ -170,7 +225,9 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 		// The watcher's last block is before the adoption: one after it drops the marker.
 		backend.newBlock(SPENT_AT);
 		await adoptBoth(x);
+		if (block) backend.newBlock(SPENT_AT);
 		const child = await fundEraSplice(x, 'record');
+		if (forced) forceCloseOnParent(x, live);
 
 		const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
 		const parent = Transaction.fromHex(
@@ -238,6 +295,9 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 				expect(closeOf(m, x.p.id)?.txid, label).to.equal(commitment.getId());
 				expect(depthOf(x, 0), label).to.equal(false);
 				expect(listedState(x, 0), label).to.equal(ChannelState.FORCE_CLOSED);
+				if (!forced) return;
+				expect(savedExitOn(x), label).to.equal(live.txid);
+				expect(exitsSent(x, child.txid), label).to.equal(0);
 			};
 			closed("the parent's watch reports the close");
 			release.resolve();
@@ -253,12 +313,21 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 					?.get(child.txid),
 				'the held check reported the sighting'
 			).to.deep.equal({ height: 0, parentAtDepth: true });
-			expect(markerHeld(x), 'no block dropped the marker').to.equal(true);
+			expect(markerHeld(x), "the opening's marker").to.equal(!block);
 			closed("the candidate's held check reports");
+			if (!forced) forceCloseOnParent(x, live);
+			report(x, 0, child.txid, undefined);
+			closed('the candidate is reported absent');
 			expect(errors).to.deep.equal([]);
 		} finally {
 			release.resolve();
 			watcher.stop();
 		}
-	});
+	}
+
+	it("keeps a confirmed close when the candidate's check, held since before the close, reports after it and before the first block (#2294)", () =>
+		heldCheck(false, false));
+
+	it("keeps the saved parent exit when the candidate's check, held since before the close, reports after it (#2350)", () =>
+		heldCheck(true, true));
 });

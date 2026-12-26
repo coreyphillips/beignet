@@ -14595,11 +14595,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (funding)
 				txids.push(bitcoin.Transaction.fromHex(funding.fundingTxHex).getId());
 		}
+		// A mempool sighting can be older than a close seen in a block, so it
+		// cannot outrank it, as in `spliceFundingConfirmed` (#2350).
+		const close = this.finalObservedClose.get(id);
+		const mempoolCounts = !close || !ChannelManager.confirmedClose(close);
 		// The newest observed descendant spends its ancestors, irrespective of journal order.
 		for (const txid of txids.reverse()) {
 			const observed = seen?.get(txid);
 			if (
-				(observed && (observed.height > 0 || observed.parentAtDepth)) ||
+				(observed &&
+					(observed.height > 0 || (observed.parentAtDepth && mempoolCounts))) ||
 				this.finalDepthByChannel.get(id)?.has(txid)
 			)
 				// A released conversion's exit is the parent's or none.
