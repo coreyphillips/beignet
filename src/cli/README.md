@@ -1196,6 +1196,7 @@ interface ChannelInfo {
     reason?: string;        // withdrawn only; a peer's decline is untrusted text
     orphan?: true;          // pending only: an open record no attempt holds
     unanswered?: true; conflicted?: true; bumpTxid?: string; cancelTxid?: string;
+    replacesTxid?: string; replacing?: true;
     held?: true;            // the conversion holds the channel: listed ERRORED
     revertedConfirmed?: true;
   };
@@ -2103,6 +2104,14 @@ beignet channel conversion-bump <channelId> [--sats-per-vbyte <n>]
 # the conversion's funding fee may bump. Without the flag the node's
 # conversion feerate estimate is used; the rate is at most 1000 sat/vB. A
 # repeat answers the recorded child (repeated: true) and broadcasts it again.
+beignet channel conversion-replace <channelId> [--sats-per-vbyte <n>]
+# Negotiates a replacement of the released asset conversion's candidate with
+# the peer: the same trade, inputs and outputs at a higher feerate, signed
+# again by both sides. Only the side that pays the conversion's funding fee may
+# start it, before the candidate confirms. It returns once the terms are sent.
+# GET /channel's conversion shows replacing: true until both sides signed, then
+# names the new candidate with replacesTxid. Either candidate may confirm. The
+# rate is at most 400 sat/vB. A refusal is 409 CONVERSION_REPLACE_REFUSED.
 beignet channel splice-in <channelId> <sats> <feeratePerkw>
 beignet channel splice-out <channelId> <sats> <feeratePerkw> [address]
 # [address] pays the spliced-out funds to an external address directly (one
@@ -3040,6 +3049,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/channel/conversion-start` | `{ channelId, reference }` | Start converting a generation 6 channel to its other type under the host's agreement `reference` (1 to 64 bytes in hex); it answers once the terms are sent, with `attempt`, `termsDigest` and `direction`. A retry while it runs is 409 with the in-progress text. A refusal is 409 `CONVERSION_START_REFUSED` |
 | POST | `/channel/conversion-cancel` | `{ channelId, satsPerVbyte? }` | Cancel the channel's released asset conversion with this side's own double-spend of its reserved input; a repeat answers the recorded cancel (`repeated: true`). `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_CANCEL_REFUSED` |
 | POST | `/channel/conversion-bump` | `{ channelId, satsPerVbyte? }` | Raise the released asset conversion's fee with a child of this side's own candidate output (CPFP, fee payer only). A repeat answers the recorded child (repeated: true) and broadcasts it again. `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_BUMP_REFUSED`. |
+| POST | `/channel/conversion-replace` | `{ channelId, satsPerVbyte? }` | Negotiate a replacement of the released asset conversion's candidate at a higher fee (fee payer only). It answers once the terms are sent, with `attempt`, `termsDigest`, `candidateTxid` (the one replaced) and `feeratePerKw`. `satsPerVbyte` is at most 400 (409 above it, 400 `INVALID_PARAMS` above 1000). A refusal is 409 `CONVERSION_REPLACE_REFUSED` |
 | POST | `/channel/asset-splice` | `{ channelId, fundingFeeratePerkw, minimumDepth }` | Start a private regtest asset splice. Watch `splice:complete` for adoption |
 | POST | `/channel/splice-in` | `{ channelId, amountSats, feeratePerkw }` | Splice-in funds. A 2xx means the splice started; a refusal is a failure envelope (404 `CHANNEL_NOT_FOUND`, 409 `SPLICING_NOT_NEGOTIATED` / `FUNDING_PROVIDER_REQUIRED` / `SPLICE_REFUSED`, 503 `SPLICE_BUSY`, 400 `INVALID_PARAMS`) |
 | POST | `/channel/splice-out` | `{ channelId, amountSats, feeratePerkw, address? }` | Splice-out funds, optionally to an external address. Same refusal codes, plus 409 `INSUFFICIENT_BALANCE` |

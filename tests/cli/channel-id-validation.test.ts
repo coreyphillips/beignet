@@ -50,6 +50,8 @@ const ENGINE_METHODS = [
 	'cancelConversion',
 	// #2151 Step 6d (section 9).
 	'bumpConversion',
+	// #2241.
+	'replaceConversion',
 	// #2151 E1a (A6).
 	'startConversion'
 ];
@@ -133,6 +135,7 @@ const METHODS: Array<[string, (bn: BeignetNode, id: string) => unknown]> = [
 	],
 	['cancelConversion', (bn, id): unknown => cancelConversionOf(bn)(id)],
 	['bumpConversion', (bn, id): unknown => bumpConversionOf(bn)(id)],
+	['replaceConversion', (bn, id): unknown => bn.replaceConversion(id)],
 	[
 		'startConversion',
 		(bn, id): unknown => startConversionOf(bn)(id, '5e'.repeat(16))
@@ -341,6 +344,8 @@ describe('Issue #1603: channel routes answer a malformed id with 400', function 
 		['POST /channel/conversion-cancel', {}],
 		// #2151 Step 6d (section 9).
 		['POST /channel/conversion-bump', {}],
+		// #2241.
+		['POST /channel/conversion-replace', {}],
 		// #2151 E1a (A6).
 		['POST /channel/conversion-start', { reference: '5e'.repeat(16) }]
 	];

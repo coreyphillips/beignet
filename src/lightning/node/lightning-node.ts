@@ -83,6 +83,7 @@ import {
 } from '../channel/asset-conversion-conflict';
 import type {
 	IConversionBumpResult,
+	IConversionReplaceResult,
 	IConversionCancelResult,
 	IConversionStartResult
 } from '../channel/asset-opening-provider';
@@ -17158,6 +17159,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			broadcastOk: broadcastError === undefined,
 			...(broadcastError !== undefined && { broadcastError })
 		};
+	}
+
+	/**
+	 * Negotiate a fee-only replacement of the channel's released asset
+	 * conversion candidate (#2241): the manager's replacement, with nothing to
+	 * broadcast here, since each side sends the candidate as it completes it.
+	 * A refusal throws its text.
+	 */
+	replaceConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<IConversionReplaceResult> {
+		return this.channelManager.replaceConversion(channelId, options);
 	}
 
 	/**

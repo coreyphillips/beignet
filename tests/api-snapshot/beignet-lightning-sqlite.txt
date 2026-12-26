@@ -358,7 +358,9 @@ property IFinalConversionExits.parent: beignet/lightning#channel.IFinalExitBranc
 property IFinalConversionExits.stateNumber: string
 unexported interface IFinalConversionFunding
 property IFinalConversionFunding.attempt: string
+property IFinalConversionFunding.conversionTerms?: string
 property IFinalConversionFunding.fundingIndex: number
+property IFinalConversionFunding.layoutOutputs?: IFinalConversionLayoutOutput[]
 property IFinalConversionFunding.localInputs: number[]
 property IFinalConversionFunding.localNonce: string
 property IFinalConversionFunding.localOutputs?: number[]
@@ -368,6 +370,7 @@ property IFinalConversionFunding.peerInputs: number[]
 property IFinalConversionFunding.peerNonce: string
 property IFinalConversionFunding.peerTxComplete: string
 property IFinalConversionFunding.peerWire?: string
+property IFinalConversionFunding.replaces?: string
 property IFinalConversionFunding.role: 'giver' | 'taker'
 property IFinalConversionFunding.scripts: string[]
 property IFinalConversionFunding.sharedIndex: number
@@ -391,6 +394,11 @@ property IFinalConversionFundingTerms.oldPeerKey: string
 property IFinalConversionFundingTerms.parent: string
 property IFinalConversionFundingTerms.parentIndex: number
 property IFinalConversionFundingTerms.peerDelta: string
+unexported interface IFinalConversionLayoutOutput
+property IFinalConversionLayoutOutput.owner?: 'local' | 'peer'
+property IFinalConversionLayoutOutput.role: 'funding' | 'change' | 'withdrawal'
+property IFinalConversionLayoutOutput.sats: string
+property IFinalConversionLayoutOutput.units: string[]
 unexported interface IFinalDaemonOpening
 property IFinalDaemonOpening.candidate: IFinalOpeningCandidate
 property IFinalDaemonOpening.exitToBroadcast?: Buffer
@@ -898,7 +906,7 @@ method SqliteStorage.requestFinalOpeningExit(channelId: string, fundingTxid?: Bu
 method SqliteStorage.reserveAssetOpenSignature(id: string, field: string, digest: string | Buffer): void
 method SqliteStorage.reserveAssetSpliceWalletInputs(channelId: string, attempt: string, parent: string, selected: readonly string[]): void
 method SqliteStorage.reserveFinalConversionFunding(channelId: string, digest: string, localOutpoints: string[]): void
-method SqliteStorage.retainFinalConversionExits(channelId: string, exits: IFinalConversionExits, root: bip32#BIP32Interface): IFinalConversionExits
+method SqliteStorage.retainFinalConversionExits(channelId: string, exits: IFinalConversionExits, root: bip32#BIP32Interface, replaces?: string): IFinalConversionExits
 method SqliteStorage.revokedHtlcSnapshotStore(): object
 method SqliteStorage.saveActionLog(entry: { category: string; action: string; timestamp: number; data: string; }): void
 method SqliteStorage.saveAnnouncedPeerAddresses(pubkey: string, timestamp: number, addresses: Array<{ host: string; port: number; }>): void

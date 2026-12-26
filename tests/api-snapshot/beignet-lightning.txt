@@ -1876,6 +1876,7 @@ method channel.ChannelManager.recordPreimage(paymentHash: Buffer, preimage: Buff
 method channel.ChannelManager.releaseCompositeSpliceCommitment(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.releaseReestablish(channelId: Buffer): void
 method channel.ChannelManager.removeTrustedPeer(pubkeyHex: string): void
+method channel.ChannelManager.replaceConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<channel.IConversionReplaceResult>
 method channel.ChannelManager.requestSpliceConflictRevert(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.resendAnnouncementSignatures(channelId: Buffer): boolean
 method channel.ChannelManager.restoreAssetSpliceWatches(channelId?: string): void
@@ -2198,6 +2199,7 @@ property channel.IAssetConversionContext.isInitiator: boolean
 property channel.IAssetConversionContext.isOpener: boolean
 property channel.IAssetConversionContext.parent: { txid: string; outputIndex: number; stateNumber: string; type: 'plain' | 'asset'; channelType: string; }
 property channel.IAssetConversionContext.peer: string
+property channel.IAssetConversionContext.replaces?: { attempt: Buffer; finalDigest: string; candidateTxid: string; candidate: bitcoinjs-lib#Transaction; }
 interface channel.IAssetConversionDescription
 property channel.IAssetConversionDescription.commitmentRecordLimits?: readonly (readonly IAssetSpliceWireRecordLimit[])[]
 property channel.IAssetConversionDescription.feeBudgets: readonly bigint[]
@@ -2229,6 +2231,7 @@ property channel.IAssetConversionFundingConfirmation.nextHtlcIds?: { opener: str
 property channel.IAssetConversionFundingConfirmation.peer: string
 interface channel.IAssetConversionHost
 method channel.IAssetConversionHost.abandonConversion(ctx: channel.IAssetConversionContext, reason: string): void | Promise<void>
+property channel.IAssetConversionHost.assetConversionReplacementVersion?: 1
 property channel.IAssetConversionHost.assetConversionVersion: 1
 method channel.IAssetConversionHost.confirmConversionFunding(ctx: channel.IAssetConversionFundingConfirmation): Promise<void>
 property channel.IAssetConversionHost.conversionFeerateMarginPerKw: number
@@ -2298,6 +2301,7 @@ property channel.IAssetConversionTerms.firstCommitment: { commitmentFeeratePerKw
 property channel.IAssetConversionTerms.giver: 'opener' | 'acceptor'
 property channel.IAssetConversionTerms.lockDepth: number
 property channel.IAssetConversionTerms.parent: { txid: string; outputIndex: number; stateNumber: string; }
+property channel.IAssetConversionTerms.replaces?: string
 property channel.IAssetConversionTerms.targetType: string
 property channel.IAssetConversionTerms.units: { holder: 'opener' | 'acceptor'; issuances: { assetId: string; amount: string; }[]; }
 property channel.IAssetConversionTerms.version: 1
@@ -2596,6 +2600,7 @@ property channel.IAuxiliaryCommitmentData.secondLevelRevocationKey?: Buffer
 interface channel.IAuxiliaryDualFunding extends Partial<channel.AssetSpliceHost>, Partial<channel.IAssetSpliceUpdateHost>, Partial<channel.IAssetCloseHost>
 method channel.IAuxiliaryDualFunding.abandon(ctx: channel.IAssetOpenContext): Promise<void>
 method channel.IAuxiliaryDualFunding.abandonConversion?(ctx: channel.IAssetConversionContext, reason: string): void | Promise<void>
+property channel.IAuxiliaryDualFunding.assetConversionReplacementVersion?: 1
 property channel.IAuxiliaryDualFunding.assetConversionVersion?: 1
 property channel.IAuxiliaryDualFunding.assetSplicePaymentsVersion?: 1
 property channel.IAuxiliaryDualFunding.assetSpliceRecoveryVersion?: 1
@@ -3125,6 +3130,14 @@ property channel.IConversionCancelResult.repeated: boolean
 property channel.IConversionCancelResult.revertsAtDepth: number
 property channel.IConversionCancelResult.satsPerVbyte: number
 property channel.IConversionCancelResult.spends: string[]
+interface channel.IConversionReplaceResult
+property channel.IConversionReplaceResult.attempt: string
+property channel.IConversionReplaceResult.candidateTxid: string
+property channel.IConversionReplaceResult.channelId: string
+property channel.IConversionReplaceResult.direction: 'to-plain' | 'to-asset'
+property channel.IConversionReplaceResult.feeratePerKw: number
+property channel.IConversionReplaceResult.replacing: true
+property channel.IConversionReplaceResult.termsDigest: string
 interface channel.IConversionStartResult
 property channel.IConversionStartResult.attempt: string
 property channel.IConversionStartResult.channelId: string
@@ -3144,6 +3157,8 @@ property channel.IConversionStatus.held?: true
 property channel.IConversionStatus.isInitiator?: boolean
 property channel.IConversionStatus.orphan?: true
 property channel.IConversionStatus.reason?: string
+property channel.IConversionStatus.replacesTxid?: string
+property channel.IConversionStatus.replacing?: true
 property channel.IConversionStatus.revertedConfirmed?: true
 property channel.IConversionStatus.state: 'pending' | 'withdrawn' | 'released' | 'funded' | 'cancelled' | 'adopted' | 'reverted' | 'parent-closed' | 'stuck' | 'unreadable'
 property channel.IConversionStatus.unanswered?: true
@@ -7543,6 +7558,7 @@ method node.LightningNode.registerChannelScid(channelId: Buffer, scid: Buffer): 
 method node.LightningNode.registerRawCustomMessageTypes(types: readonly number[]): () => void
 method node.LightningNode.removeTrustedPeer(pubkeyHex: string): void
 method node.LightningNode.removeWatchtower(uri: string): void
+method node.LightningNode.replaceConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<channel.IConversionReplaceResult>
 method node.LightningNode.requestAsyncReceiveGrant(lspNodeIdHex: string, options?: { scid?: Buffer; requestedHoldBlocks?: number; timeoutMs?: number; }): Promise<asyncPayments.IReceiverGrant>
 method node.LightningNode.requestInvoice(offer: offer.IOffer, options?: { amount?: bigint; quantity?: bigint; payerNote?: string; chain?: Buffer; timeoutMs?: number; }): Promise<offer.IBolt12Invoice>
 method node.LightningNode.requestJitQuote(lspPubkeyHex: string, params?: { maxAmountMsat?: bigint; targetRemainingInboundSat?: bigint; timeoutMs?: number; }): Promise<liquidity.IJitReceiveQuote & { feeSats: bigint; withinCeilings: boolean; }>

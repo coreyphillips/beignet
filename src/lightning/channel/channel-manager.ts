@@ -78,6 +78,7 @@ import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import {
 	ASSET_CONVERSION_BUMP_TEXTS,
+	ASSET_CONVERSION_REPLACE_TEXTS,
 	ASSET_CONVERSION_CANCEL_TEXTS,
 	ASSET_CONVERSION_FUNDING_TEXTS,
 	ASSET_CONVERSION_START_TEXTS,
@@ -89,6 +90,7 @@ import {
 } from './asset-conversion-transport';
 import type {
 	IConversionBumpResult,
+	IConversionReplaceResult,
 	IConversionCancelResult,
 	IConversionStartResult
 } from './asset-opening-provider';
@@ -2297,9 +2299,25 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * sweep closes a record left open.
 	 */
 	private revertConversion(id: string, conflict: IConversionConflict): void {
-		const { readers, found } = this.revertChecks(id);
-		const txid = found.candidate;
-		readers.revertFinalConversion(id, found.digest, conflict);
+		const { readers, found, group } = this.revertChecks(id);
+		// The conflict is on an input of the oldest candidate, which each of its
+		// replacements spends too, at its own index (#2241): all of them end.
+		const spent = bitcoin.Transaction.fromHex(found.funding.unsigned).ins[
+			conflict.inputIndex
+		];
+		const conflicts = group.map((c): IConversionConflict => {
+			if (c === found) return conflict;
+			const inputIndex = bitcoin.Transaction.fromHex(
+				c.funding.unsigned
+			).ins.findIndex(
+				(i): boolean =>
+					!!spent && i.hash.equals(spent.hash) && i.index === spent.index
+			);
+			return { ...conflict, inputIndex };
+		});
+		group.forEach((c, i): void =>
+			readers.revertFinalConversion(id, c.digest, conflicts[i])
+		);
 		const report = (error: unknown): void =>
 			this.emitContained(
 				'error',
@@ -2308,7 +2326,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 		try {
 			const open = readers.openConversionAttempt(id);
-			if (open && open.attempt === found.funding.attempt)
+			if (open && group.some((c) => c.funding.attempt === open.attempt))
 				readers.closeRevertedConversionAttempt(id, open.sequence);
 		} catch (error) {
 			report(error);
@@ -2317,15 +2335,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// The watcher stops retrying our candidate, which cannot confirm now
 		// (#2316), as at a close of the parent: a side that did not cancel
 		// still holds a refused send of it. Our child went with the entry.
-		this.emitContained('broadcast:void', [txid]);
-		this.conversionLock?.unregister(id, txid);
+		this.emitContained(
+			'broadcast:void',
+			group.map((c): string => c.candidate)
+		);
+		for (const c of group) this.conversionLock?.unregister(id, c.candidate);
 		try {
 			this.updateFinalDepth(id);
 		} catch (error) {
 			report(error);
 		}
 		// The host last (section 4): it never throws here.
-		this.assetConversion?.tellEnded(id, found.digest);
+		for (const c of group) this.assetConversion?.tellEnded(id, c.digest);
 	}
 
 	/**
@@ -2357,8 +2378,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (this._currentBlockHeight - blockHeight + 1 < SPLICE_CONFLICT_DEPTH)
 				return;
 			if (
-				this.candidateObserved(id, e.candidate)?.confirmed ||
-				this.conversionLock?.sampled(id, e.candidate)
+				ChannelManager.releasedCandidates(e).some(
+					(c): boolean =>
+						!!this.candidateObserved(id, c)?.confirmed ||
+						!!this.conversionLock?.sampled(id, c)
+				)
 			)
 				return;
 			this.endOnParentClose(id, e.candidate, {
@@ -2396,14 +2420,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		const readers = storage && finalBranchReaders(storage);
 		if (!storage?.canConvertAssetChannels || !readers) return;
-		let found: IReleasedFinalConversion | undefined;
+		let group: IReleasedFinalConversion[];
 		try {
-			found = storage.releasedFinalConversions(id)[0];
-			if (found?.candidate !== candidate) return;
-			if (readers.conversionRebroadcastState(id, found.digest).adopted) return;
+			group = storage.releasedFinalConversions(id);
+			if (!group.some((c): boolean => c.candidate === candidate)) return;
+			if (
+				group.some(
+					(c): boolean =>
+						readers.conversionRebroadcastState(id, c.digest).adopted
+				)
+			)
+				return;
 			// False only for a row already on disk, which releasedFinalConversions
-			// would not have listed.
-			readers.recordConversionParentClosed(id, found.digest, close);
+			// would not have listed. A replacement group ends whole (#2241).
+			for (const c of group)
+				readers.recordConversionParentClosed(id, c.digest, close);
 		} catch (error) {
 			if (this.parentCloseLogged.has(id)) return;
 			this.parentCloseLogged.add(id);
@@ -2425,7 +2456,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 		try {
 			const open = readers.openConversionAttempt(id);
-			if (open && open.attempt === found.funding.attempt)
+			if (open && group.some((c) => c.funding.attempt === open.attempt))
 				readers.closeParentClosedConversionAttempt(id, open.sequence);
 		} catch (error) {
 			report(error);
@@ -2433,21 +2464,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.assetConversion?.parentClosed(id);
 		// The watcher stops retrying our candidate and our recorded cancel,
 		// neither of which can confirm now.
-		let cancel: string | undefined;
-		try {
-			const recorded = readers.conversionCancelled(id, found.digest);
-			if (recorded)
-				cancel = bitcoin.Transaction.fromHex(recorded.transaction).getId();
-		} catch {
-			cancel = undefined;
-		}
-		this.emitContained('broadcast:void', [
-			found.candidate,
-			...(cancel ? [cancel] : [])
-		]);
-		this.conversionLock?.unregister(id, found.candidate);
+		const voided = group.flatMap((c): string[] => {
+			try {
+				const recorded = readers.conversionCancelled(id, c.digest);
+				return recorded
+					? [
+							c.candidate,
+							bitcoin.Transaction.fromHex(recorded.transaction).getId()
+					  ]
+					: [c.candidate];
+			} catch {
+				return [c.candidate];
+			}
+		});
+		this.emitContained('broadcast:void', voided);
+		for (const c of group) this.conversionLock?.unregister(id, c.candidate);
 		report(CONVERSION_PARENT_CLOSE_TEXTS.parentClosed);
-		this.assetConversion?.tellEnded(id, found.digest);
+		for (const c of group) this.assetConversion?.tellEnded(id, c.digest);
 	}
 
 	/**
@@ -2465,8 +2498,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private revertRefusal(id: string): IConversionRevertRefusal | undefined {
 		let text: string | undefined;
 		try {
-			const { readers, found } = this.revertChecks(id);
-			text = readers.revertFinalConversionRefusal(id, found.digest);
+			const { readers, group } = this.revertChecks(id);
+			for (const c of group)
+				text ??= readers.revertFinalConversionRefusal(id, c.digest);
 		} catch (error) {
 			text = error instanceof Error ? error.message : String(error);
 		}
@@ -2554,29 +2588,59 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * Negotiate a fee-only replacement of the channel's released conversion
+	 * candidate (#2241): the same parent, trade and balances at a higher
+	 * feerate that the terms' funding payer pays, signed again by both
+	 * sides. Only that payer may start it, while the candidate is released
+	 * and not yet in a block or locked. Without `feeratePerKw` the conversion
+	 * feerate estimate is used. Resolves once the terms are sent: the
+	 * channel's `conversion` status names the replacement once it is
+	 * released, and either candidate may confirm. A refusal throws its text
+	 * (`ASSET_CONVERSION_REPLACE_TEXTS`).
+	 */
+	async replaceConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<IConversionReplaceResult> {
+		const conversion = this.assetConversion;
+		if (!conversion) throw new Error(ASSET_CONVERSION_REPLACE_TEXTS.notOffered);
+		const id = channelId.toString('hex');
+		return {
+			replacing: true,
+			channelId: id,
+			...(await conversion.replace(id, options.feeratePerKw))
+		};
+	}
+
+	/**
 	 * The revert hook's refusals before its write (#2151 Step 6a, v1.1 item
 	 * 4), shared with its dry run: the wallet, the release, our chain view's
 	 * sighting of the candidate, and an observed close. It throws the first.
 	 */
 	private revertChecks(id: string): {
 		readers: IFinalBranchReaders;
+		/** The oldest released candidate, which the conflict exchange names. */
 		found: IReleasedFinalConversion;
+		/** It and its fee-only replacements (#2241), oldest first. */
+		group: IReleasedFinalConversion[];
 	} {
 		const storage = this.config.finalOpening?.storage;
 		const readers = storage && finalBranchReaders(storage);
 		if (!storage?.canConvertAssetChannels || !readers)
 			throw new Error('Conversion exits require an original conversion wallet');
-		const found = storage.releasedFinalConversions(id)[0];
+		const group = storage.releasedFinalConversions(id);
+		const found = group[0];
 		if (!found) throw new Error('Conversion exits were not released');
 		const T = CONVERSION_REVERT_TEXTS;
-		const txid = found.candidate;
-		const seen = this.finalObservedFunding.get(id)?.get(txid);
-		if (
-			(seen && seen.height > 0) ||
-			this.finalDepthByChannel.get(id)?.has(txid) ||
-			this.conversionLock?.sampled(id, txid)
-		)
-			throw new Error(T.inBlock);
+		for (const { candidate: txid } of group) {
+			const seen = this.finalObservedFunding.get(id)?.get(txid);
+			if (
+				(seen && seen.height > 0) ||
+				this.finalDepthByChannel.get(id)?.has(txid) ||
+				this.conversionLock?.sampled(id, txid)
+			)
+				throw new Error(T.inBlock);
+		}
 		// Only a mempool-only close of the parent leaves the revert open: the
 		// candidate and that close spend one output.
 		const close = this.finalObservedClose.get(id);
@@ -2589,7 +2653,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			(ChannelManager.confirmedClose(close) || !close.spends?.includes(parent))
 		)
 			throw new Error(T.closed);
-		return { readers, found };
+		return { readers, found, group };
 	}
 
 	/** The channel's reverted conversions, read tolerantly; none on a store that cannot convert (#2151 Step 6a). */
@@ -7499,9 +7563,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// retractFunding stay as they are. So does one on a reverted
 				// candidate, matched through the reverted digests reader (#2151
 				// Step 6a, v1.1 item 8); the close outranks the hold.
-				const released =
-					kind !== 'close' &&
-					this.releasedConversion(channelIdHex)?.candidateOutpoint;
+				const live = kind !== 'close' && this.releasedConversion(channelIdHex);
+				const released = live && [
+					live.candidateOutpoint,
+					...(live.siblings ?? []).map((s): string => s.candidateOutpoint)
+				];
 				if (
 					kind === 'close' ||
 					spendingTx.ins.some(
@@ -7509,7 +7575,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							input.hash.equals(funding.getHash()) &&
 							input.index === candidate.fundingOutputIndex
 					) ||
-					(!!released && spends.includes(released)) ||
+					(!!released &&
+						released.some((o): boolean => !!o && spends.includes(o))) ||
 					this.revertedConversions(channelIdHex).some((r): boolean =>
 						spends.includes(r.candidate + ':' + r.candidateIndex)
 					)
@@ -13657,7 +13724,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 	/** Whether a released conversion candidate has a lock entry (#2151 Step 5a, 2.3): the chain watcher's conversion case. */
 	hasConversionLock(id: string, txid: string): boolean {
-		return !!this.conversionLock?.has(id, txid);
+		return (
+			!!this.conversionLock?.has(id, txid) ||
+			!!this.assetConversion?.releasedCandidate(id, txid)
+		);
 	}
 	/**
 	 * The chain watcher's observation of a released conversion candidate
@@ -13677,6 +13747,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// A clean absence (no height) sends our signed candidate again,
 		// before the lock's await (#2151 Step 6c2, section 1). It never
 		// throws.
+		// Whichever released candidate of the parent is in a block is the one to
+		// lock (#2241).
+		if (height !== undefined && height > 0 && fresh())
+			this.assetConversion?.elect(id, txid);
 		if (height === undefined)
 			this.assetConversion?.candidateAbsent(
 				id,
@@ -14037,13 +14111,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			}
 			return;
 		}
-		const released = this.releasedConversion(id)?.candidate;
+		const live = this.releasedConversion(id);
+		const released = live ? ChannelManager.releasedCandidates(live) : [];
 		for (const f of sources) {
 			if (
 				f.source === 'opening' ||
 				f.aborted ||
 				f.txid + ':' + f.outputIndex === recordOutpoint ||
-				(!!released && f.txid === released)
+				released.includes(f.txid)
 			)
 				continue;
 			this.watchFinalSplice(
@@ -14099,7 +14174,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const e = this.releasedConversion(id);
 		if (
 			!e?.candidate ||
-			e.candidate !== txid ||
+			!ChannelManager.releasedCandidates(e).includes(txid) ||
 			!e.parentOutpoint ||
 			e.parentOutpoint !== e.sharedOutpoint
 		)
@@ -14136,6 +14211,27 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/** The channel's released conversion, from its released entry only (#2151 Step 4c2). */
 	private releasedConversion(id: string): IReleasedConversionExit | undefined {
 		return this.assetConversion?.releasedExit(id);
+	}
+
+	/** The candidate and its parent's other released ones (#2241): any of them may be the one that confirms. */
+	private static releasedCandidates(e: IReleasedConversionExit): string[] {
+		return e.candidate
+			? [e.candidate, ...(e.siblings ?? []).map((s): string => s.candidate)]
+			: [];
+	}
+
+	/** The released candidate that is observed: one in a block or at depth first, then one in the mempool, the active one first. */
+	private observedCandidate(
+		id: string,
+		e: IReleasedConversionExit
+	): { txid: string; confirmed: boolean } | undefined {
+		const seen = ChannelManager.releasedCandidates(e).flatMap(
+			(txid): { txid: string; confirmed: boolean }[] => {
+				const o = this.candidateObserved(id, txid);
+				return o ? [{ txid, confirmed: o.confirmed }] : [];
+			}
+		);
+		return seen.find((s): boolean => s.confirmed) ?? seen[0];
 	}
 
 	/**
@@ -14180,7 +14276,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private releasedDepthHeld(id: string): boolean {
 		const e = this.releasedConversion(id);
-		if (!e?.candidate || !this.candidateObserved(id, e.candidate)) return false;
+		if (!e?.candidate || !this.observedCandidate(id, e)) return false;
 		return (
 			!this.finalObservedClose.has(id) || this.parentCloseSuperseded(id, e)
 		);
@@ -14200,7 +14296,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return (
 			!!close &&
 			!!e.candidate &&
-			!!this.candidateObserved(id, e.candidate)?.confirmed &&
+			!!this.observedCandidate(id, e)?.confirmed &&
 			!ChannelManager.confirmedClose(close) &&
 			ChannelManager.closeSpendsParent(close, e)
 		);
@@ -14231,9 +14327,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(!this.parentCloseSuperseded(id, e) &&
 					this.finalObservedClose.get(id)?.spends) ||
 				[];
-			const branch = [e.parentOutpoint, e.candidateOutpoint].find(
-				(o): o is string => o !== undefined && spent.includes(o)
-			);
+			const branch = [
+				e.parentOutpoint,
+				e.candidateOutpoint,
+				...(e.siblings ?? []).map((s): string => s.candidateOutpoint)
+			].find((o): o is string => o !== undefined && spent.includes(o));
 			const hash = branch
 				? Buffer.from(branch.split(':')[0], 'hex').reverse()
 				: this.observedFinalExit(id);
@@ -14253,7 +14351,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): void {
 		const released = this.releasedConversion(id);
 		const candidateReport =
-			!!released?.candidate && released.candidate === txid;
+			!!released && ChannelManager.releasedCandidates(released).includes(txid);
+		if (candidateReport && height !== undefined && height > 0)
+			this.assetConversion?.elect(id, txid);
 		const collateral = this.assetCollateral.get(id);
 		// A record's marker follows its own funding's report only (#2151 Step
 		// 5b, v1.1 item 3 and v1.2 item 9): a report at a height sets it and
@@ -14525,7 +14625,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// item 3), so a restart's first report of the parent keeps it.
 		const released = this.releasedConversion(id);
 		const reverted = released ? undefined : this.offeredRevertedCandidate(id);
-		const candidate = released?.candidate || reverted;
+		const candidates = released
+			? ChannelManager.releasedCandidates(released)
+			: [];
+		const candidate =
+			(released && this.observedCandidate(id, released)?.txid) ||
+			released?.candidate ||
+			reverted;
 		if (
 			candidate &&
 			(this.candidateObserved(id, candidate) ||
@@ -14541,11 +14647,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			let exits = storage.loadFinalFundingExits(id);
 			// The parent's exits only, and one of them observed, or none.
 			if (candidate)
-				exits = exits.filter(
-					(exit) =>
-						Buffer.from(exit.fundingTxid).reverse().toString('hex') !==
-						candidate
-				);
+				exits = exits.filter((exit): boolean => {
+					const txid = Buffer.from(exit.fundingTxid).reverse().toString('hex');
+					return txid !== candidate && !candidates.includes(txid);
+				});
 			else if (exits.length < 2) return;
 			const mempoolParents =
 				this.assetSpliceConfirmation?.mempoolCloseParents(id);
@@ -14645,7 +14750,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): { missingWitnesses: boolean } | undefined {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canOpenDualFundedAssets) return;
-		if (txid && txid === this.releasedConversion(id)?.candidate) return;
+		if (txid && this.assetConversion?.releasedCandidate(id, txid)) return;
 		// Not loadFinalDaemonOpening: a requested exit that cannot be selected
 		// would throw here and stop the funding scan (#2293).
 		if (

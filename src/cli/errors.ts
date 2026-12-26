@@ -103,6 +103,8 @@ export enum BeignetErrorCode {
 	CONVERSION_CANCEL_REFUSED = 'CONVERSION_CANCEL_REFUSED',
 	/** The engine would not bump the channel's released asset conversion (#2151 Step 6d). */
 	CONVERSION_BUMP_REFUSED = 'CONVERSION_BUMP_REFUSED',
+	/** The engine would not replace the channel's released asset conversion candidate (#2241). */
+	CONVERSION_REPLACE_REFUSED = 'CONVERSION_REPLACE_REFUSED',
 	/** The engine would not start converting the channel (#2151 E1). */
 	CONVERSION_START_REFUSED = 'CONVERSION_START_REFUSED',
 

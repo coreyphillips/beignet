@@ -130,6 +130,7 @@ member BeignetErrorCode.CONNECT_FAILED = "CONNECT_FAILED"
 member BeignetErrorCode.CONNECT_TIMEOUT = "CONNECT_TIMEOUT"
 member BeignetErrorCode.CONVERSION_BUMP_REFUSED = "CONVERSION_BUMP_REFUSED"
 member BeignetErrorCode.CONVERSION_CANCEL_REFUSED = "CONVERSION_CANCEL_REFUSED"
+member BeignetErrorCode.CONVERSION_REPLACE_REFUSED = "CONVERSION_REPLACE_REFUSED"
 member BeignetErrorCode.CONVERSION_START_REFUSED = "CONVERSION_START_REFUSED"
 member BeignetErrorCode.CROSS_SITE_REQUEST_REFUSED = "CROSS_SITE_REQUEST_REFUSED"
 member BeignetErrorCode.DESCRIPTOR_EXPORT_FAILED = "DESCRIPTOR_EXPORT_FAILED"
@@ -442,6 +443,7 @@ method BeignetNode.removePrimary(pubkey: string): PrimariesInfo
 method BeignetNode.removeTrustedPeer(pubkey: string): TrustedPeerInfo
 method BeignetNode.removeWatchtower(uri: string): void
 method BeignetNode.reorderPrimaries(pubkeys: string[]): PrimariesInfo
+method BeignetNode.replaceConversion(channelId: ChannelIdHex, satsPerVbyte?: number): Promise<beignet/lightning#channel.IConversionReplaceResult>
 method BeignetNode.resolveGuardianUri(uri: string): Promise<{ guardianId: string; url: string; entry: string; guardianSetIds: string[]; maxCiphertextBytes: number; }>
 method BeignetNode.resolveInterruptedPayment(bolt11: string): Promise<InterruptedPaymentOutcome>
 get BeignetNode.restartRequired(): boolean

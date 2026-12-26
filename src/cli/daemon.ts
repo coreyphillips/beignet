@@ -502,6 +502,8 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// conversion's state, the side's role, or the host's answer, as the
 	// cancel's.
 	CONVERSION_BUMP_REFUSED: 409,
+	// A fee-only replacement the engine refused (#2241), as the bump's.
+	CONVERSION_REPLACE_REFUSED: 409,
 	// A conversion start the engine refused (#2151 E1): a gate, the
 	// channel's state, the host's terms or an end before they were sent,
 	// as the cancel's.
@@ -2250,6 +2252,23 @@ async function bootDaemon(
 			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
 			return success(
 				await node.bumpConversion(channelId, satsPerVbyte as number | undefined)
+			);
+		},
+		// Negotiate a fee-only replacement of the channel's released asset
+		// conversion candidate (#2241). The node checks the id and the rate
+		// (INVALID_PARAMS) and the channel (CHANNEL_NOT_FOUND); the engine's
+		// refusals are CONVERSION_REPLACE_REFUSED.
+		'POST /channel/conversion-replace': async (body): Promise<unknown> => {
+			const { channelId, satsPerVbyte } = body as {
+				channelId?: string;
+				satsPerVbyte?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.replaceConversion(
+					channelId,
+					satsPerVbyte as number | undefined
+				)
 			);
 		},
 		// Sets the channel's COMMITMENT transaction feerate (BOLT 2 update_fee).
