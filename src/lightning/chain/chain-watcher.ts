@@ -2981,6 +2981,21 @@ export class ChainWatcher extends EventEmitter {
 		}
 	}
 
+	/**
+	 * Report a final funding whose check failed. The depth goes first: the
+	 * manager weighs the report against the depths it holds, and an old one
+	 * clears a confirmed close.
+	 */
+	private loseFinalFunding(watched: IWatchedFunding): void {
+		this.setFinalFundingDepth(watched, 0);
+		this.channelManager.observeFinalFunding?.(
+			watched.channelId.toString('hex'),
+			watched.txid,
+			undefined,
+			false
+		);
+	}
+
 	/** Rebuild from the observed commitment on every header and after restart.
 	 * A confirmed sweep disappears from the unspent set. An orphaned one may be retried.
 	 */
@@ -3510,13 +3525,7 @@ export class ChainWatcher extends EventEmitter {
 				watched.channelId.toString('hex'),
 				watched.txid
 			);
-			this.channelManager.observeFinalFunding?.(
-				watched.channelId.toString('hex'),
-				watched.txid,
-				undefined,
-				false
-			);
-			this.setFinalFundingDepth(watched, 0);
+			this.loseFinalFunding(watched);
 			throw error;
 		}
 		if (!current()) return;
@@ -3530,8 +3539,12 @@ export class ChainWatcher extends EventEmitter {
 			!funding?.height ||
 			funding.height < 1 ||
 			this.currentBlockHeight - funding.height + 1 < watched.minimumDepth
-		)
+		) {
 			finish?.();
+			// Before the reads below: another watch can report a confirmed close
+			// meanwhile, and the manager clears one while this depth stands.
+			this.setFinalFundingDepth(watched, 0);
+		}
 		const id = watched.channelId.toString('hex');
 		if (funding) {
 			// This UTXO also supersedes any spend lookup still reading an older history.
@@ -3692,13 +3705,7 @@ export class ChainWatcher extends EventEmitter {
 			} catch (err) {
 				finish?.();
 				if (!current()) return;
-				this.channelManager.observeFinalFunding?.(
-					id,
-					watched.txid,
-					undefined,
-					false
-				);
-				this.setFinalFundingDepth(watched, 0);
+				this.loseFinalFunding(watched);
 				throw err;
 			}
 		}
