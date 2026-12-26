@@ -1,14 +1,14 @@
 /**
  * #2324: on a converted asset era with an adopted in-era splice child, a
- * chain check proves the child again (#2304) and its asset splice gate is
- * closed for that window. An update that reaches the update transport
+ * chain check that cannot prove the child closes its asset splice gate
+ * until the next check. An update that reaches the update transport
  * then waits in the outbox. When the gate opens again, it goes, with no
  * block. The world: a plain opening converted to asset with the payments
  * pair (`lockRun(s, 'plain', { payments: true })` and `adoptBoth`, as
  * asset-payments-delivery-managers.test.ts), then an in-era asset splice
- * adopted on both sides (`assetEraSplice`). The window is the chain
- * check's own: the coordinator's observation of the child with its lookup
- * held, then the funding report the watcher makes after it.
+ * adopted on both sides (`assetEraSplice`). The gate is closed by a chain
+ * check: the coordinator's observation of the child, whose lookup fails,
+ * then the funding report the watcher makes after it.
  *
  * - R1 (O, A) (red at base): an add the dipping side admits while its gate
  *   is closed waits in its outbox, and is committed on both sides once the
@@ -16,14 +16,18 @@
  * - R2 (red at base): the regtest shape. The acceptor's gate closes after
  *   the opener's HTLC is committed; its fulfil waits, then settles the HTLC
  *   at the reopening, and neither side keeps an HTLC.
- * - R3 (red at base, and with the gate's wake alone): a check that no
- *   report makes visible to the gate. The coordinator's observation clears
- *   the child's verified result, so the update height is gone for the
- *   lookup while the gate stays open. An add admitted then waits; a check
- *   superseded during its lookup ends with the child unavailable and asks
- *   nothing; the next check ends with the child available and the gate
- *   open, and the add is committed on both sides, asked once, with no
- *   block. The watcher's report after it changes no gate and asks nothing.
+ * - R3 (red at base, and with the gate's wake alone): a check whose lookup
+ *   the gate stays open through, with the update height gone for it
+ *   (#2304). An add admitted then waits; a check superseded during its
+ *   lookup ends with the child unavailable and asks nothing; the next check
+ *   ends with the child available and the gate open, and the add is
+ *   committed on both sides, asked once, with no block. The watcher's
+ *   report after it changes no gate and asks nothing.
+ * - R4 (#2304; red at #2331): a report inside the lookup finds the child
+ *   available and leaves the gate open, so no reopening follows: the add
+ *   admitted then goes at the lookup's end. By the chain check, by the
+ *   peer's splice_locked, and by a reconnect whose lookup outlasts the
+ *   reestablish, with no report after either re-proof.
  * - C1 (red at base): the same with a cooperative close on record: the
  *   close waits for the HTLC, then completes once the fulfil's round ends.
  * - C2 (pin, green at base; control: C1): a close with no HTLC: the
@@ -42,6 +46,7 @@
 import { expect } from 'chai';
 import type { IAssetSpliceAnchor } from '../../src/lightning/channel/asset-splice-lock';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
+import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	conversionPair,
@@ -165,39 +170,50 @@ async function eraWorld(
 }
 
 /**
- * Side i's chain check of the child: the coordinator observes it with the
- * lookup held, and the funding report closes the gate. The returned call
- * lets the lookup answer and makes the report the watcher makes after the
- * observation, which opens the gate again.
+ * A chain check of side i that cannot prove the child: the coordinator's
+ * lookup fails, and the funding report closes the gate. The returned call
+ * is the next check, which proves it, and its report opens the gate again.
  */
-function dip(
+async function dip(
 	r: ILockRun,
 	i: 0 | 1,
 	child: IAssetEraChild
-): () => Promise<void> {
+): Promise<() => Promise<void>> {
 	const m = r.p.managers[i];
-	let release!: () => void;
-	const held = new Promise<void>((resolve): void => {
-		release = resolve;
-	});
-	const check = m.observeAssetSpliceFunding(
-		r.p.id,
-		child.txid,
-		child.height!,
-		async (h: number): Promise<IAssetSpliceAnchor> => {
-			await held;
-			return r.chain.prove(child.txid, h);
-		},
-		(): boolean => true
-	);
-	m.observeFinalFunding(r.p.id, child.txid, child.height!, false);
-	expect(gateOf(r.p, i), 'side ' + i + "'s gate closes at the check").to.equal(
-		false
-	);
-	return async (): Promise<void> => {
-		release();
-		await check;
+	const check = async (
+		prove: (h: number) => Promise<IAssetSpliceAnchor>
+	): Promise<string> => {
+		const outcome = await m
+			.observeAssetSpliceFunding(
+				r.p.id,
+				child.txid,
+				child.height!,
+				prove,
+				(): boolean => true
+			)
+			.then(
+				(): string => 'proved',
+				(e: Error): string => e.message
+			);
 		m.observeFinalFunding(r.p.id, child.txid, child.height!, false);
+		return outcome;
+	};
+	expect(
+		await check(async (): Promise<IAssetSpliceAnchor> => {
+			throw new Error('Asset splice header unavailable');
+		})
+	).to.equal('Asset splice header unavailable');
+	expect(
+		gateOf(r.p, i),
+		'side ' + i + "'s gate closes at the failed check"
+	).to.equal(false);
+	return async (): Promise<void> => {
+		expect(
+			await check(
+				async (h: number): Promise<IAssetSpliceAnchor> =>
+					r.chain.prove(child.txid, h)
+			)
+		).to.equal('proved');
 	};
 }
 
@@ -227,7 +243,7 @@ describe('An asset era child: what waited while its gate was closed goes when it
 					k = (1 - i) as 0 | 1;
 				const before = tips(p);
 				const asked = asks(p.managers[i]);
-				const reopen = dip(r, i, child);
+				const reopen = await dip(r, i, child);
 				addAt(p, i, 1);
 				await settleLong(p);
 				expect(
@@ -261,7 +277,7 @@ describe('An asset era child: what waited while its gate was closed goes when it
 				"the opener's HTLC is committed"
 			).to.deep.equal([committed, committed]);
 			const before = tips(p);
-			const reopen = dip(r, A, child);
+			const reopen = await dip(r, A, child);
 			expect(
 				p.managers[A].fulfillHtlc(p.channelId, htlc, preimageOf(2)),
 				'the acceptor fulfils'
@@ -366,6 +382,80 @@ describe('An asset era child: what waited while its gate was closed goes when it
 		});
 	});
 
+	for (const by of ['a chain check', "the peer's lock", 'a reconnect'] as const)
+		it(`R4 (${by}). a report inside the lookup leaves the gate open, and the add admitted then is committed on both sides at the lookup's end, with no block`, async (): Promise<void> => {
+			await withPaymentsSwitch(async (): Promise<void> => {
+				const { r, child, run } = await eraWorld(s, 'R4 ' + by);
+				const { p } = r;
+				const i = run.O,
+					k = (1 - i) as 0 | 1;
+				const m = p.managers[i];
+				const before = tips(p);
+				let held: Promise<void> = Promise.resolve();
+				let lookups = 0;
+				const check = (): Promise<void> =>
+					m.observeAssetSpliceFunding(
+						p.id,
+						child.txid,
+						child.height!,
+						async (h: number): Promise<IAssetSpliceAnchor> => {
+							lookups++;
+							await held;
+							return r.chain.prove(child.txid, h);
+						},
+						(): boolean => true
+					);
+				// The last chain check, whose lookup a re-proof asks again.
+				await check();
+				let release!: () => void;
+				held = new Promise<void>((resolve): void => {
+					release = resolve;
+				});
+				lookups = 0;
+				let done: Promise<unknown> = Promise.resolve();
+				if (by === 'a chain check') done = check();
+				else if (by === "the peer's lock")
+					done = m.receiveAssetSpliceLocked(
+						p.nodeIds[k],
+						encodeSpliceLockedMessage({
+							channelId: p.channelId,
+							fundingTxid: Buffer.from(child.txid, 'hex').reverse()
+						})
+					);
+				else {
+					p.disconnect();
+					p.link.hold({ from: k, name: 'SPLICE_LOCKED' });
+					await p.reconnect();
+				}
+				await settleLong(p);
+				expect(lookups, 'the lookup is held').to.equal(1);
+				m.observeFinalFunding(p.id, child.txid, child.height!, false);
+				addAt(p, i, 7);
+				await settleLong(p);
+				expect(
+					{
+						gate: gateOf(p, i),
+						available: m.isAssetSpliceFundingAvailable(p.id, child.txid),
+						views: [viewOf(p, i), viewOf(p, k)]
+					},
+					'the report leaves the gate open, and the add waits for the lookup'
+				).to.deep.equal({
+					gate: true,
+					available: true,
+					views: [waiting, quiet]
+				});
+				release();
+				await done;
+				await settleLong(p);
+				expect(
+					[viewOf(p, i), viewOf(p, k)],
+					"the add is committed on both sides at the lookup's end"
+				).to.deep.equal([committed, committed]);
+				expect(tips(p), 'no block').to.deep.equal(before);
+				expect(p.errors, 'no error').to.deep.equal([[], []]);
+			});
+		});
+
 	it('C1 (red at base). with a close on record, the close waits for the HTLC whose fulfil waits behind the closed gate, and completes once the gate opens, with no block', async (): Promise<void> => {
 		await withPaymentsSwitch(async (): Promise<void> => {
 			const { r, child, run } = await eraWorld(s, 'C1', true);
@@ -384,7 +474,7 @@ describe('An asset era child: what waited while its gate was closed goes when it
 					'side ' + i + ' holds both shutdowns'
 				).to.be.a('string');
 			const before = tips(p);
-			const reopen = dip(r, A, child);
+			const reopen = await dip(r, A, child);
 			expect(
 				p.managers[A].fulfillHtlc(p.channelId, htlc, preimageOf(3)),
 				'the acceptor fulfils'
@@ -411,7 +501,7 @@ describe('An asset era child: what waited while its gate was closed goes when it
 			const { p } = r;
 			const { O, A } = run;
 			const before = tips(p);
-			const reopen = dip(r, A, child);
+			const reopen = await dip(r, A, child);
 			const since = p.link.sent.length;
 			expect(
 				p.managers[O].initiateShutdown(p.channelId, SCRIPTS[O]).ok,
@@ -452,7 +542,7 @@ describe('An asset era child: what waited while its gate was closed goes when it
 				{ asked, woken, sent: sentSince(p, since) },
 				'a write that keeps the gate open'
 			).to.deep.equal({ asked: [], woken: [], sent: [] });
-			const reopen = dip(r, i, child);
+			const reopen = await dip(r, i, child);
 			addAt(p, i, 4);
 			await settleLong(p);
 			asked.splice(0);

@@ -145,7 +145,13 @@ export class AssetSpliceConfirmationCoordinator {
 		 * already held and the wallet confirmed again, as after a restart.
 		 * Told after our own lock is sent. Never throws.
 		 */
-		private readonly imported?: (id: string) => void
+		private readonly imported?: (id: string) => void,
+		/**
+		 * Whether the chain watcher is checking this funding outpoint
+		 * (`txid:index`) now, with no failure yet. A check ends the last
+		 * sample when it starts, before it observes here (#2304).
+		 */
+		private readonly checking?: (id: string, outpoint: string) => boolean
 	) {}
 
 	private walletAction(
@@ -364,9 +370,10 @@ export class AssetSpliceConfirmationCoordinator {
 			available:
 				state.adopted &&
 				!state.needsReconciliation &&
-				!!e.sample?.current() &&
 				!!e.verified &&
-				e.imported === e.verified.blockHash
+				e.imported === e.verified.blockHash &&
+				(!!e.sample?.current() ||
+					!!this.checking?.(id, txid + ':' + e.terms.outputIndex))
 		};
 	}
 	private context(
@@ -537,13 +544,17 @@ export class AssetSpliceConfirmationCoordinator {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !current()) return;
 		const ticket = ++e.ticket;
+		const fresh = (): boolean => ticket === e.ticket && current();
 		e.lock.suspend();
-		e.verified = undefined;
+		// What the last check proved stands while this one proves the same
+		// height again, so an adopted splice stays available (#2304). A failure
+		// or another block takes it back. `mined` does not stand: an asset
+		// update signs only on an inclusion that is proved now.
+		if (e.verified?.height !== height) e.verified = undefined;
 		e.mined = false;
 		e.mempoolParentCurrent = undefined;
 		e.sample = height && height > 0 ? { height, prove, current } : undefined;
 		if (!e.sample) {
-			const fresh = () => current() && ticket === e.ticket;
 			await e.lock.observe(null);
 			if (!fresh()) return;
 			await this.settled(e, ticket);
@@ -562,10 +573,11 @@ export class AssetSpliceConfirmationCoordinator {
 			}
 			return;
 		}
-		// The verified result is cleared above, so a lookup that fails only
+		// A failed lookup clears the verified result, so one that fails only
 		// because the tip moved under it is asked again at once, a bounded
 		// number of times, rather than leaving the channel unavailable until
-		// the next check (#2286). Any other failure stands.
+		// the next check (#2286). Any other failure stands. One that a newer
+		// check superseded clears nothing: that check decides.
 		const recovery = {
 			store: this.store,
 			channelId: id,
@@ -580,13 +592,16 @@ export class AssetSpliceConfirmationCoordinator {
 				if (
 					!(error instanceof AssetSpliceTipChangedError) ||
 					attempt >= TIP_CHANGED_ATTEMPTS ||
-					ticket !== e.ticket ||
-					!current()
-				)
+					!fresh()
+				) {
+					if (fresh()) e.verified = undefined;
 					throw error;
+				}
 			}
 		}
-		if (ticket !== e.ticket || !current()) return;
+		if (!fresh()) return;
+		if (anchor.txid !== txid || anchor.blockHash !== e.verified?.blockHash)
+			e.verified = undefined;
 		if (anchor.txid !== txid)
 			throw new Error('Verified chain transaction differs from splice funding');
 		e.mined =
@@ -603,13 +618,17 @@ export class AssetSpliceConfirmationCoordinator {
 		)
 			return;
 		try {
-			await e.lock.observe(anchor);
-			if (ticket !== e.ticket || !current()) return;
-			if (e.lock.outboundLock())
-				e.verified = { blockHash: anchor.blockHash, height: e.sample.height };
+			await e.lock.observe(anchor).catch((error): never => {
+				if (fresh()) e.verified = undefined;
+				throw error;
+			});
+			if (!fresh()) return;
+			e.verified = e.lock.outboundLock()
+				? { blockHash: anchor.blockHash, height: e.sample.height }
+				: undefined;
 			await this.settled(e, ticket);
 		} catch (error) {
-			if (ticket === e.ticket && current()) throw error;
+			if (fresh()) throw error;
 		}
 	}
 	async receive(peer: string, raw: Buffer): Promise<boolean> {
@@ -621,7 +640,6 @@ export class AssetSpliceConfirmationCoordinator {
 		if (!e || e.peer !== peer) return false;
 		const sample = e.sample;
 		e.lock.suspend();
-		e.verified = undefined;
 		++e.ticket;
 		await e.lock.peerLocked(txid);
 		if (sample?.current())
@@ -667,12 +685,16 @@ export class AssetSpliceConfirmationCoordinator {
 					);
 			}
 	}
-	/** The channels with an entry of this peer (#2333). */
-	channelsOf(peer: string): Set<string> {
-		const ids = new Set<string>();
-		for (const e of this.entries.values())
-			if (e.peer === peer) ids.add(e.terms.channelId);
-		return ids;
+	/** The splices with an entry of this peer (#2333), by channel. */
+	splicesOf(peer: string): Map<string, string[]> {
+		const splices = new Map<string, string[]>();
+		for (const { peer: owner, terms } of this.entries.values())
+			if (owner === peer)
+				splices.set(terms.channelId, [
+					...(splices.get(terms.channelId) ?? []),
+					terms.txid
+				]);
+		return splices;
 	}
 	disconnected(peer: string): void {
 		// The independent chain watch still establishes which funding can be spent offline.
