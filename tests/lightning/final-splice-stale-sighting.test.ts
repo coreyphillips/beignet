@@ -5,7 +5,8 @@
  * the depth and clears a close seen in the mempool, but a close seen in a
  * block stays, with the depth off, until a funding's own watch is at depth.
  * So it does while the opening's asset marker outlives a conversion to plain,
- * which it does until the next block (#2294).
+ * which it does until the next block (#2294). A candidate we locked, back in
+ * the mempool, does not clear one by the depth it had before (#2351).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -260,5 +261,240 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			release.resolve();
 			watcher.stop();
 		}
+	});
+
+	describe('a locked candidate loses its depth in a reorganisation (#2351)', () => {
+		/** Side 0's watcher has the candidate at depth and locked, the peer has not. */
+		async function lockedRun(): Promise<{
+			x: IExitPair;
+			watcher: ChainWatcher;
+			backend: TwoExitBackend;
+			commitment: Transaction;
+			lost: string[];
+			errors: Error[];
+			/** The candidate's coin, and the parent's history. */
+			childHash: string;
+			parentHash: string;
+			/** The replacement chain: the candidate unmined, the peer's commitment in a block. */
+			reorganise(): void;
+			candidateDepth(): boolean;
+			closed(label: string): void;
+		}> {
+			const { x, live, child } = await openingEra(s);
+			const m = x.p.managers[0];
+			const backend = new TwoExitBackend();
+			const watcher = new ChainWatcher({
+				backend,
+				channelManager: m,
+				missingDebounceMs: 0
+			} as never);
+			const errors: Error[] = [];
+			const lost: string[] = [];
+			watcher.on('error', (e: Error) => errors.push(e));
+			// As the node wires it.
+			watcher.on('funding:depth-lost', (id: Buffer, txid: string) => {
+				lost.push(txid);
+				m.forgetFinalFundingConfirmation(id, txid);
+			});
+			await watcher.start();
+			backend.newBlock(SPENT_AT);
+
+			const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+			const parent = Transaction.fromHex(
+				m.finalSpliceParent(x.p.id, child.txid)!.fundingTxHex
+			).outs[live.outputIndex];
+			const output = child.tx.outs[child.index];
+			const parentHash = computeScriptHash(Buffer.from(parent.script));
+			const childHash = computeScriptHash(Buffer.from(output.script));
+			const parentRow = { txid: live.txid, height: PAIR_HEIGHT };
+			const coin = {
+				txid: child.txid,
+				outputIndex: child.index,
+				valueSat: output.value
+			};
+			for (const tx of [child.tx, commitment]) backend.setTransaction(tx);
+			backend.setHistory(parentHash, [
+				parentRow,
+				{ txid: child.txid, height: SPENT_AT }
+			]);
+			backend.coins.set(childHash, [{ ...coin, height: SPENT_AT }]);
+			await watcher.watchFinalFundingOutput(
+				x.p.channelId,
+				live.txid,
+				live.outputIndex,
+				1,
+				Buffer.from(parent.script),
+				parent.value
+			);
+			await watcher.watchFinalFundingOutput(
+				x.p.channelId,
+				child.txid,
+				child.index,
+				1,
+				Buffer.from(output.script),
+				output.value,
+				true
+			);
+			// The watcher forgets the parent's depth once the splice spends it.
+			forgetFunding(x, 0, live.txid);
+			await settleLong(x.p);
+			const attempt = x.p.stores[0].loadFinalSpliceAttempts(x.p.id).at(-1)!;
+			expect(
+				[attempt.localLock, attempt.peerLock, attempt.adopted],
+				"our lock is made, the peer's is pending"
+			).to.deep.equal([child.txid, undefined, undefined]);
+			expect(depthOf(x, 0), 'the locked candidate is at depth').to.equal(true);
+			lost.length = 0;
+			return {
+				x,
+				watcher,
+				backend,
+				commitment,
+				lost,
+				errors,
+				childHash,
+				parentHash,
+				reorganise: (): void => {
+					backend.coins.set(childHash, [{ ...coin, height: 0 }]);
+					backend.setHistory(parentHash, [
+						parentRow,
+						{ txid: commitment.getId(), height: SPENT_AT }
+					]);
+				},
+				candidateDepth: (): boolean =>
+					!!(
+						m as unknown as { finalDepthByChannel: Map<string, Set<string>> }
+					).finalDepthByChannel
+						.get(x.p.id)
+						?.has(child.txid),
+				closed: (label): void => {
+					expect(closeOf(m, x.p.id)?.txid, label).to.equal(commitment.getId());
+					expect(depthOf(x, 0), label).to.equal(false);
+					expect(listedState(x, 0), label).to.equal(ChannelState.FORCE_CLOSED);
+				}
+			};
+		}
+
+		/** Hold the candidate check's read of the parent's history, the first after this. */
+		function holdParentRead(
+			backend: TwoExitBackend,
+			parentHash: string
+		): { asked: Promise<void>; release(error?: Error): void } {
+			const asked = deferred();
+			const held = deferred();
+			const read = backend.getScriptHashHistory.bind(backend);
+			let first = true;
+			backend.getScriptHashHistory = async (hash): ReturnType<typeof read> => {
+				const rows = await read(hash);
+				if (hash === parentHash && first) {
+					first = false;
+					asked.resolve();
+					await held.promise;
+				}
+				return rows;
+			};
+			return {
+				asked: asked.promise,
+				release: (error): void => (error ? held.reject(error) : held.resolve())
+			};
+		}
+
+		/** The commitment's report, as the parent's watch makes it. */
+		const reportClose = (r: Awaited<ReturnType<typeof lockedRun>>): void => {
+			const { x, commitment } = r;
+			const [input] = commitment.ins;
+			spent(x, 0, commitment, SPENT_AT, {
+				txid: Buffer.from(input.hash).reverse().toString('hex'),
+				outputIndex: input.index
+			});
+		};
+
+		for (const again of [false, true])
+			it(
+				'keeps the confirmed close when the periodic recheck, held on the parent, reports the candidate in the mempool' +
+					(again ? ", with the parent's watch reporting twice" : ''),
+				async () => {
+					const r = await lockedRun();
+					const { x, watcher, backend } = r;
+					// The parent's own check reads its coin first: only the candidate's reads this history.
+					const parentCoins = deferred();
+					const list = backend.listUnspent.bind(backend);
+					backend.listUnspent = async (hash): ReturnType<typeof list> => {
+						if (hash === r.parentHash) await parentCoins.promise;
+						return list(hash);
+					};
+					const hold = holdParentRead(backend, r.parentHash);
+					try {
+						r.reorganise();
+						watcher.recheckAllWatches();
+						await hold.asked;
+						parentCoins.resolve();
+						await settleLong(x.p);
+						r.closed("the parent's watch reports the close");
+						if (again) {
+							// The parent is checked again while the candidate's check is held.
+							report(x, 0, x.p.fundingTxid, undefined);
+							r.closed("the parent's watch reports again");
+						}
+						hold.release();
+						await settleLong(x.p);
+						r.closed("the candidate's held check reports");
+						expect(r.candidateDepth(), "the candidate's depth").to.equal(false);
+						expect(r.lost).to.have.length(1);
+						expect(r.errors).to.deep.equal([]);
+					} finally {
+						parentCoins.resolve();
+						hold.release();
+						watcher.stop();
+					}
+				}
+			);
+
+		it("keeps the confirmed close when the candidate's coin cannot be read", async () => {
+			const r = await lockedRun();
+			try {
+				reportClose(r);
+				r.closed('the close is reported');
+				const list = r.backend.listUnspent.bind(r.backend);
+				r.backend.listUnspent = async (hash): ReturnType<typeof list> => {
+					if (hash === r.childHash) throw new Error('chain unavailable');
+					return list(hash);
+				};
+				// Only the candidate's watch reads: the parent's would report the close again.
+				r.watcher.removeWatchedFunding(r.x.p.channelId);
+				r.watcher.recheckAllWatches();
+				await settleLong(r.x.p);
+				expect(r.errors.map((e) => e.message)).to.deep.equal([
+					'chain unavailable'
+				]);
+				r.closed("the candidate's check fails");
+				expect(r.candidateDepth(), "the candidate's depth").to.equal(false);
+			} finally {
+				r.watcher.stop();
+			}
+		});
+
+		it("keeps the confirmed close when the parent's history cannot be read", async () => {
+			const r = await lockedRun();
+			const hold = holdParentRead(r.backend, r.parentHash);
+			try {
+				r.watcher.removeWatchedFunding(r.x.p.channelId);
+				// The candidate's coin is read before the reorganisation, so it is at depth still.
+				r.watcher.recheckAllWatches();
+				await hold.asked;
+				reportClose(r);
+				r.closed('the close is reported');
+				hold.release(new Error('chain unavailable'));
+				await settleLong(r.x.p);
+				expect(r.errors.map((e) => e.message)).to.deep.equal([
+					'chain unavailable'
+				]);
+				r.closed("the candidate's check fails");
+				expect(r.candidateDepth(), "the candidate's depth").to.equal(false);
+			} finally {
+				hold.release();
+				r.watcher.stop();
+			}
+		});
 	});
 });
