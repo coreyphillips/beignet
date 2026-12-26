@@ -13891,9 +13891,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		for (const id of ids)
 			contained(id, (): void => {
 				const store = this.config.finalOpening!.storage;
-				const opening = store.loadFinalDaemonOpening(id);
-				if (!opening) return;
-				const { candidate, session, funding, exitToBroadcast } = opening;
+				// Not loadFinalDaemonOpening: it selects the requested exit, and a
+				// failed selection must not cost the channel its watches (#2349).
+				const candidate = store.loadFinalOpening(id);
+				const session = store.loadFinalOpeningSession(id);
+				if (!candidate || !session) return;
+				const funding = store.loadFinalFundingTransaction(id);
 				this.watchFinalOpening(candidate);
 				// The latest record's funding (#2151 Step 5a, 6.1), once: a released
 				// entry that watches the same output keeps its own watch.
@@ -13960,7 +13963,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A later funding spent the opening's once a record exists: it is not
 				// handed to the backend again (#2151 Step 5b, section 8).
 				if (funding && !record) this.emit('broadcast:tx', funding);
-				if (exitToBroadcast) this.emit('broadcast:tx', exitToBroadcast);
+				contained(id, (): void => {
+					const exit = store.loadFinalDaemonOpening(id)?.exitToBroadcast;
+					if (exit) this.emit('broadcast:tx', exit);
+				});
 			});
 	}
 
