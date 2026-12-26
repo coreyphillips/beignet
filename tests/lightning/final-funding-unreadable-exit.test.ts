@@ -2,7 +2,8 @@
  * A funding scan while the requested exit cannot be selected (#2293). The
  * opening still reads, so the output's depth is recorded and confirmed on that
  * scan, and the exit's failure is reported on its own. So too at a chain
- * start (#2349): the opening's watch is registered without its exit.
+ * start (#2349): the opening's watch is registered without its exit, which
+ * the first scan that selects it sends (#2362).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -13,7 +14,11 @@ import {
 } from '../../src/lightning/chain/chain-watcher';
 import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { scratch } from './helpers/channel-type-pairs';
-import { conversionPair, PAIR_HEIGHT } from './helpers/conversion-managers';
+import {
+	conversionPair,
+	PAIR_HEIGHT,
+	type IConversionPair
+} from './helpers/conversion-managers';
 import { TwoExitBackend } from './helpers/conversion-two-exits';
 
 const FAILED = 'simulated exit read failure';
@@ -120,52 +125,173 @@ describe('Funding confirmation with an unreadable exit (#2293)', function () {
 				}
 			});
 
+	/** Side 0 reopened with its exit saved and unsent, and a watcher on its mined funding, wired as the node does. */
+	async function reopened(
+		kind: 'plain' | 'asset',
+		generation: 1 | 6 = 6
+	): Promise<{
+		p: IConversionPair;
+		watcher: ChainWatcher;
+		funding: ReturnType<typeof minedFunding>;
+		confirmed: string[];
+		/** The next block, and every scan it starts. */
+		block(): Promise<void>;
+		/** A start's restoration, its scans and the errors it reported. */
+		restore(): Promise<string[]>;
+		/** How often the exit was handed over since the last restoration began. */
+		sentExits(): number;
+	}> {
+		const p = await conversionPair(s, kind, {
+			skipDepth: true,
+			connect: false,
+			generations: [generation, generation]
+		});
+		const exit = p.stores[0].requestFinalOpeningExit(p.id).toString('hex');
+		p.crash(0, { reopen: true });
+		const [manager] = p.managers;
+		const funding = minedFunding(p.stores[0], p.id);
+		const { backend } = funding;
+		const watcher = new ChainWatcher({ backend, channelManager: manager });
+		const confirmed: string[] = [],
+			scans: Promise<void>[] = [];
+		watcher.on('funding:confirmed', (_id: Buffer, txid: string) =>
+			confirmed.push(txid)
+		);
+		manager.on('watch:final-opening', (...watch) => {
+			scans.push(watcher.watchFinalFundingOutput(...watch));
+		});
+		let height = PAIR_HEIGHT + 2;
+		await watcher.start();
+		backend.newBlock(height);
+		return {
+			p,
+			watcher,
+			funding,
+			confirmed,
+			block: async (): Promise<void> => {
+				backend.newBlock(++height);
+				await p.settle();
+			},
+			restore: async (): Promise<string[]> => {
+				p.errors[0].length = p.watches[0].length = p.broadcasts[0].length = 0;
+				manager.restoreFinalOpeningBroadcasts();
+				const errors = [...p.errors[0]];
+				await Promise.all(scans);
+				return errors;
+			},
+			sentExits: (): number =>
+				p.broadcasts[0].filter((raw) => raw.toString('hex') === exit).length
+		};
+	}
+
 	for (const kind of ['plain', 'asset'] as const)
 		it(`a chain start watches and confirms the ${kind} opening, and sends its exit once that is selected (#2349)`, async () => {
-			const p = await conversionPair(s, kind, {
-				skipDepth: true,
-				connect: false
-			});
-			const exit = p.stores[0].requestFinalOpeningExit(p.id).toString('hex');
-			p.crash(0, { reopen: true });
-			const [store] = p.stores;
-			const [manager] = p.managers;
-			const { backend, txid, outputIndex } = minedFunding(store, p.id);
-			const watcher = new ChainWatcher({ backend, channelManager: manager });
-			const confirmed: string[] = [],
-				scans: Promise<void>[] = [];
-			watcher.on('funding:confirmed', (_id: Buffer, funding: string) =>
-				confirmed.push(funding)
-			);
-			// As the node wires it.
-			manager.on('watch:final-opening', (...watch) => {
-				scans.push(watcher.watchFinalFundingOutput(...watch));
-			});
-			const sentExits = (): number =>
-				p.broadcasts[0].filter((raw) => raw.toString('hex') === exit).length;
-			const selection = failSelection(store);
-			p.errors[0].length = p.watches[0].length = p.broadcasts[0].length = 0;
+			const { p, watcher, funding, confirmed, restore, sentExits } =
+				await reopened(kind);
+			const selection = failSelection(p.stores[0]);
 			try {
-				await watcher.start();
-				backend.newBlock(PAIR_HEIGHT + 2);
-				p.errors[0].length = 0;
-				manager.restoreFinalOpeningBroadcasts();
-				expect(p.errors[0]).to.deep.equal([FAILED]);
+				expect(await restore()).to.deep.equal([FAILED]);
 				expect(
 					p.watches[0].map((w) => [w.channelId, w.txid, w.outputIndex])
-				).to.deep.equal([[p.id, txid, outputIndex]]);
-				await Promise.all(scans);
-				expect(confirmed).to.deep.equal([txid]);
+				).to.deep.equal([[p.id, funding.txid, funding.outputIndex]]);
+				expect(confirmed).to.deep.equal([funding.txid]);
 				expect(sentExits()).to.equal(0);
 
 				selection.restore();
-				p.errors[0].length = p.broadcasts[0].length = 0;
-				manager.restoreFinalOpeningBroadcasts();
-				await Promise.all(scans);
-				expect(p.errors[0]).to.deep.equal([]);
+				expect(await restore()).to.deep.equal([]);
 				expect(sentExits()).to.equal(1);
 			} finally {
 				watcher.stop();
 			}
 		});
+
+	for (const [kind, generation] of [
+		['plain', 6],
+		['asset', 6],
+		// Its wallet never switches an exit.
+		['plain', 1]
+	] as const)
+		it(`an exit the start could not select goes out once, on the first scan that selects it: ${kind}, generation ${generation} (#2362)`, async () => {
+			const { p, watcher, block, restore, sentExits } = await reopened(
+				kind,
+				generation
+			);
+			const selection = failSelection(p.stores[0]);
+			try {
+				expect(await restore()).to.deep.equal([FAILED]);
+				await block();
+				expect(sentExits()).to.equal(0);
+
+				selection.restore();
+				// Another funding's report does not show the exit's output unspent.
+				p.managers[0].observeFinalFunding(
+					p.id,
+					'ab'.repeat(32),
+					PAIR_HEIGHT,
+					false
+				);
+				expect(sentExits()).to.equal(0);
+				for (let n = 0; n < 3; n++) {
+					await block();
+					expect(sentExits()).to.equal(1);
+				}
+			} finally {
+				watcher.stop();
+			}
+		});
+
+	for (const generation of [6, 1] as const)
+		it(`a scan sends the exit whose request the start could not read: generation ${generation} (#2362)`, async () => {
+			const { p, watcher, confirmed, block, restore, sentExits } =
+				await reopened('plain', generation);
+			sinon
+				.stub(p.stores[0], 'finalOpeningExitRequested')
+				.callThrough()
+				.onFirstCall()
+				.throws(new Error(FAILED));
+			try {
+				expect(await restore()).to.deep.equal([FAILED]);
+				expect(confirmed).to.have.length(1);
+				// By the scan of the watch that start registered.
+				expect(sentExits()).to.equal(1);
+				await block();
+				expect(sentExits()).to.equal(1);
+			} finally {
+				watcher.stop();
+			}
+		});
+
+	it('a scan does not send a missed exit again after an operator closes the channel (#2362)', async () => {
+		const { p, watcher, block, restore, sentExits } = await reopened('plain');
+		const selection = failSelection(p.stores[0]);
+		try {
+			expect(await restore()).to.deep.equal([FAILED]);
+			selection.restore();
+			expect(
+				p.managers[0].forceClose(p.channelId, Buffer.alloc(0)).ok
+			).to.equal(true);
+			expect(sentExits()).to.equal(1);
+			await block();
+			expect(sentExits()).to.equal(1);
+		} finally {
+			watcher.stop();
+		}
+	});
+
+	it('a scan sends the exit a start never reached after its funding broadcast threw (#2362)', async () => {
+		const { p, watcher, block, restore, sentExits } = await reopened('plain');
+		const refuse = (): void => {
+			throw new Error('simulated listener failure');
+		};
+		p.managers[0].prependListener('broadcast:tx', refuse);
+		try {
+			expect(await restore()).to.deep.equal(['simulated listener failure']);
+			// By the scan of the watch that start registered.
+			expect(sentExits()).to.equal(1);
+			await block();
+			expect(sentExits()).to.equal(1);
+		} finally {
+			watcher.stop();
+		}
+	});
 });
