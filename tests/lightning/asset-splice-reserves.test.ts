@@ -20,6 +20,7 @@
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
+import { Transaction } from 'bitcoinjs-lib';
 import * as reserves from '../../src/lightning/channel/final-commitment-reserve';
 import {
 	finalFunderCostMsat,
@@ -37,9 +38,11 @@ import {
 	ERA_SPLICE_OUT,
 	fundEraSplice,
 	lockRun,
+	spliceListingOf,
 	startAssetEraSplice,
 	type ILockRun
 } from './helpers/conversion-lock';
+import { setupAssetSplicePeerTransport } from './helpers/asset-splice-peer-transport';
 import { conversionPair } from './helpers/conversion-managers';
 import { RECORD_SPLICE } from './helpers/record-splice-host';
 
@@ -101,20 +104,52 @@ const sentBy = (r: ILockRun, i: 0 | 1, mark: number): number[] =>
 		.filter((m) => m.from === i)
 		.map((m) => m.type);
 
+/** Side i's asset splice transport. */
+const transportOf = (
+	r: ILockRun,
+	i: 0 | 1
+): spliceTransport.AssetSpliceTransport =>
+	(
+		r.p.managers[i] as unknown as {
+			assetSplice: spliceTransport.AssetSpliceTransport;
+		}
+	).assetSplice;
+
 /**
- * Side `from` starts the asset splice-in and side `refuser` refuses it with
- * the text before anything is signed: no layout call at either host, no
- * assembled child, no commitment_signed or tx_signatures on the wire, and
- * the refuser's tx_abort.
+ * Side `older` runs without the early check, as a peer on an earlier
+ * build: its own transport skips `reserves`, the other side's keeps it.
+ */
+function withoutEarlyCheck(r: ILockRun, older: 0 | 1): void {
+	const proto = spliceTransport.AssetSpliceTransport.prototype as unknown as {
+		reserves: (...args: unknown[]) => void;
+	};
+	const real = proto.reserves;
+	const side = transportOf(r, older);
+	sinon.stub(proto, 'reserves').callsFake(function (
+		this: unknown,
+		...args: unknown[]
+	): void {
+		if (this !== side) real.apply(this, args);
+	});
+}
+
+/**
+ * Side `from` starts the asset splice-in and side `refuser` (the acceptor,
+ * unless given) refuses it with the text before anything is signed: no
+ * layout call at either host, no assembled child, no commitment_signed or
+ * tx_signatures on the wire, and the refuser's tx_abort. Both hosts are
+ * told (`abandonSplice`), neither side is negotiating and neither listing
+ * changes.
  */
 async function refusedBeforeSigning(
 	r: ILockRun,
 	from: 0 | 1,
-	label: string
-): Promise<void> {
-	const refuser = (1 - from) as 0 | 1;
+	label: string,
+	refuser: 0 | 1 = (1 - from) as 0 | 1
+): Promise<number> {
 	const mark = r.p.link.sent.length;
 	const errors = r.p.errors.map((e) => e.length);
+	const listings = [spliceListingOf(r, 0), spliceListingOf(r, 1)];
 	const { out, calls } = await startAssetEraSplice(r, label, { from });
 	expect(out, 'the start itself').to.equal('ok');
 	expect(
@@ -133,8 +168,21 @@ async function refusedBeforeSigning(
 	);
 	expect(
 		sentBy(r, refuser, mark),
-		'the acceptor sends no splice_ack'
+		'the refuser sends no splice_ack'
 	).to.not.include(MessageType.SPLICE_ACK);
+	for (const i of [0, 1] as const) {
+		expect(calls[i], 'side ' + i + ' host abandons').to.include(
+			'abandonSplice'
+		);
+		expect(
+			transportOf(r, i).negotiating(r.p.id),
+			'side ' + i + ' negotiating'
+		).to.equal(false);
+		expect(spliceListingOf(r, i), 'side ' + i + ' listing').to.deep.equal(
+			listings[i]
+		);
+	}
+	return mark;
 }
 
 /** A round in the asset type that both sides commit. */
@@ -335,6 +383,7 @@ describe('An asset splice holds both sides to their new reserve (#2374)', functi
 	it('refuses before signing a splice-in that leaves the acceptor below its new reserve (the opener splices)', async () => {
 		const r = await assetRecord(s, (RESERVE_BEFORE + RESERVE_AFTER) / 2n);
 		await refusedBeforeSigning(r, 0, 'acceptor below');
+		await roundMoves(r, 0, { kind: 'fee', feeratePerKw: 253 });
 	});
 
 	it('refuses before signing a splice-in that leaves the opener below its new reserve and fee (the acceptor splices)', async () => {
@@ -344,7 +393,131 @@ describe('An asset splice holds both sides to their new reserve (#2374)', functi
 		expect(opener * 1000n < RESERVE_AFTER * 1000n + COST_MSAT).to.equal(true);
 		const r = await assetRecord(s, BEFORE - opener);
 		await refusedBeforeSigning(r, 1, 'opener in its fee band');
+		await roundMoves(r, 0, { kind: 'fee', feeratePerKw: 253 });
 	});
+
+	it('refuses on reading the splice_ack of a peer that does not check (an earlier build), before the layout', async () => {
+		const r = await assetRecord(s, (RESERVE_BEFORE + RESERVE_AFTER) / 2n);
+		withoutEarlyCheck(r, 1);
+		const mark = await refusedBeforeSigning(r, 0, 'earlier acceptor', 0);
+		expect(sentBy(r, 1, mark), "the earlier acceptor's splice_ack").to.include(
+			MessageType.SPLICE_ACK
+		);
+		sinon.restore();
+		await roundMoves(r, 0, { kind: 'fee', feeratePerKw: 253 });
+	});
+
+	it("counts the HTLCs in flight in the opener's fee band", async () => {
+		// One untrimmed HTLC adds 44 sat to the fee: the opener is at its new
+		// reserve and fee without it, below them with it.
+		const withHtlc = finalFunderCostMsat(POLICY, [{ amountMsat: 1_000_000n }]);
+		const opener = (2n * RESERVE_AFTER * 1000n + COST_MSAT + withHtlc) / 2000n;
+		expect(opener * 1000n >= RESERVE_AFTER * 1000n + COST_MSAT).to.equal(true);
+		expect(opener * 1000n < RESERVE_AFTER * 1000n + withHtlc).to.equal(true);
+		const r = await assetRecord(s, BEFORE - opener);
+		await addAssetHtlc(r, 1, 'in flight at the splice');
+		await refusedBeforeSigning(r, 1, 'opener in its fee band with an HTLC');
+	});
+
+	it("reads the opener's fee band at the secured state's feerate", async () => {
+		const feerate = 2530;
+		const cost = finalFunderCostMsat(
+			{ ...POLICY, commitmentFeeratePerKw: feerate },
+			[]
+		);
+		// Enough for the fee round at the old reserve, not at the new one.
+		const opener =
+			(RESERVE_BEFORE * 1000n + RESERVE_AFTER * 1000n) / 2000n +
+			(cost + 999n) / 1000n;
+		expect(opener * 1000n < RESERVE_AFTER * 1000n + cost).to.equal(true);
+		expect(opener >= openerFloorSats(RESERVE_AFTER)).to.equal(true);
+		const r = await assetRecord(s, BEFORE - opener);
+		await roundMoves(r, 0, { kind: 'fee', feeratePerKw: feerate });
+		await refusedBeforeSigning(
+			r,
+			1,
+			'opener in its fee band at the new feerate'
+		);
+	});
+
+	it("reads the balances a payment moved, not the opening's", async () => {
+		// The acceptor converts above the new reserve and pays 1000 sat: it
+		// is then between the old and the new reserve.
+		const r = await assetRecord(
+			s,
+			(RESERVE_BEFORE + RESERVE_AFTER) / 2n + 1000n
+		);
+		const htlc = await addAssetHtlc(r, 1, 'a payment before the splice');
+		await roundMoves(r, 0, {
+			kind: 'fulfill',
+			offeredBy: 'peer',
+			id: htlc.id,
+			preimage: htlc.preimage
+		});
+		await refusedBeforeSigning(r, 0, 'acceptor below after a payment');
+	});
+
+	for (const past of [false, true])
+		it(`reads the opening's contributions at state 0 of an asset opening (a withdrawal ${
+			past ? 'one sat past' : 'to'
+		} the reserve)`, async () => {
+			const pair = setupAssetSplicePeerTransport(s.dir());
+			try {
+				const opening = pair.f.devices[1].store.loadFinalDaemonOpening(
+					pair.id
+				)!;
+				const c = opening.candidate;
+				const parent = BigInt(
+					Transaction.fromHex(c.fundingTxHex).outs[c.fundingOutputIndex].value
+				);
+				const balances = {
+					localBalanceMsat: BigInt(c.localContributionSats) * 1000n,
+					remoteBalanceMsat: BigInt(c.remoteContributionSats) * 1000n
+				};
+				const passes = (out: bigint): boolean => {
+					try {
+						rule()(
+							parent,
+							opening.session.terms,
+							balances,
+							{ localSats: -out, peerSats: 0n },
+							[],
+							c.isInitiator
+						);
+						return true;
+					} catch {
+						return false;
+					}
+				};
+				// The largest withdrawal of side 1, the splice's acceptor.
+				let lo = 0n,
+					hi = BigInt(c.localContributionSats);
+				while (lo < hi) {
+					const mid = (lo + hi + 1n) / 2n;
+					if (passes(mid)) lo = mid;
+					else hi = mid - 1n;
+				}
+				expect(lo > 0n).to.equal(true);
+				const out = past ? lo + 1n : lo;
+				// Side 0 contributes nothing; side 1 withdraws.
+				pair.walletHosts[0].spliceContribution = (): bigint => 0n;
+				pair.walletHosts[1].spliceContribution = (): bigint => -out;
+				await pair.start();
+				await pair.drain();
+				const acks = pair.sent.filter(
+					(p) => p.from === 1 && p.type === MessageType.SPLICE_ACK
+				).length;
+				if (past) {
+					expect(pair.errors).to.include(BELOW_RESERVE);
+					expect(acks, 'no splice_ack').to.equal(0);
+				} else {
+					expect(pair.errors).to.not.include(BELOW_RESERVE);
+					expect(acks, 'the splice_ack').to.equal(1);
+				}
+			} finally {
+				pair.close();
+			}
+		});
 
 	it('splices in, adopts and moves a round with the acceptor at its new reserve (the opener splices)', async () => {
 		const r = await assetRecord(s, RESERVE_AFTER);
