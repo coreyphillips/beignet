@@ -265,7 +265,21 @@ export type FinalConversionEvent =
 			/** The candidate's input the conflict spends. */
 			inputIndex: number;
 			height: number;
-	  };
+	  }
+	/**
+	 * The released candidate's adoption was refused by a rule of the record
+	 * writer with the candidate in a block at its lock depth (#2366): the
+	 * channel is held while it stands. `blockHash` is the anchor's block,
+	 * display order, and `height` the candidate's block height.
+	 */
+	| {
+			kind: 'conversion-adoption-refused';
+			digest: string;
+			blockHash: string;
+			height: number;
+	  }
+	/** The refused candidate left the chain (#2366): the standing refusal ends. */
+	| { kind: 'conversion-refused-left'; digest: string };
 
 /** A recorded cancel (#2151 Step 6c1, section 2 and v1.3 item 4). */
 export interface IConversionCancelled {
@@ -322,6 +336,8 @@ export type IFinalConversionState = IFinalConversionExits & {
 	stuck?: { conflictTxid: string; inputIndex: number; height: number };
 	/** This side's recorded bump, its last row (#2151 Step 6d, section 3). */
 	bumped?: IConversionBumped;
+	/** The standing refusal of the candidate's adoption (#2366), until it left the chain. */
+	adoptionRefused?: { blockHash: string; height: number };
 };
 
 /** A released, undropped candidate as the transport's released entries read it (section 6.3). */
@@ -697,7 +713,11 @@ export function canonicalFinalExitBranch(
  * `conversion-bumped`: a child that spends no outpoint twice, no input of
  * the candidate and at least one candidate output, each of them this side's
  * own, with a canonical fee and a target of 1 to 250,000 sat/kw. It adds no
- * rule to any other row. The shapes are checked,
+ * rule to any other row. Since #2366 a release with no revert, end,
+ * confirmation or `reconcile` may be followed by one
+ * `conversion-adoption-refused` at a block hash and height, and while it
+ * stands by no `local`; one `conversion-refused-left` ends it, before any
+ * revert or end, and another refusal may follow. The shapes are checked,
  * not the signatures, and the channel id is the writer's to check. Anything
  * else, and any other kind, throws "Invalid conversion exits".
  */
@@ -794,6 +814,8 @@ export function checkedFinalConversions(
 			// own check refuses every lock event.
 			if (c.reverted || c.parentClosed) invalid();
 			const lock = checkedLockEvent(event.event, c);
+			// No lock of ours on a refused candidate (#2366).
+			if (c.adoptionRefused && lock.kind === 'local') invalid();
 			// After the confirmation only one `reconcile` (#2151 Step 5b, 6.2):
 			// the lock event's own check refuses anything after a reconcile.
 			if (c.confirmed && lock.kind !== 'reconcile') invalid();
@@ -1057,6 +1079,23 @@ export function checkedFinalConversions(
 				inputIndex: event.inputIndex,
 				height: event.height
 			};
+		} else if (event.kind === 'conversion-adoption-refused') {
+			keysOf(event, ['kind', 'digest', 'blockHash', 'height']);
+			const c = retained(event.digest);
+			// After the release and before any end, confirmation or
+			// `reconcile`, and one at a time (#2366): its `conversion-refused-left`
+			// ends it.
+			if (!c.funding || c.reverted || ended(c) || c.confirmed) invalid();
+			if (c.locks.some((l): boolean => l.kind === 'reconcile')) invalid();
+			if (c.adoptionRefused) invalid();
+			hex(event.blockHash, 32);
+			if (!Number.isSafeInteger(event.height) || event.height < 1) invalid();
+			c.adoptionRefused = { blockHash: event.blockHash, height: event.height };
+		} else if (event.kind === 'conversion-refused-left') {
+			keysOf(event, ['kind', 'digest']);
+			const c = retained(event.digest);
+			if (!c.adoptionRefused || c.reverted || ended(c)) invalid();
+			delete c.adoptionRefused;
 		} else invalid();
 	}
 	return out;
