@@ -1916,6 +1916,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					if (this.finalTransport?.updatesReady(id))
 						this.emitContained('channel:final-usable', Buffer.from(id, 'hex'));
 					else this.finalTransport?.assetAdopted(id);
+				},
+				// #2366: a refused adoption's hold, or its end, is on disk.
+				heldChanged: (id): void => {
+					this.conversionHolds.delete(id);
 				}
 			});
 		}
@@ -2741,13 +2745,29 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * The hold's text (#2151 Step 6a, section 5): the late confirmation's
 	 * once a reverted candidate was seen spending the parent, in this
-	 * process or with its residual on disk; else 5b's.
+	 * process or with its residual on disk; then, since #2366, a refused
+	 * adoption's while it stands; else 5b's.
 	 */
 	private holdText(id: string): string {
-		return this.revertHolds.has(id) ||
+		if (
+			this.revertHolds.has(id) ||
 			this.revertedConversions(id).some((r): boolean => !!r.residual)
-			? CONVERSION_REVERT_TEXTS.confirmedLate
+		)
+			return CONVERSION_REVERT_TEXTS.confirmedLate;
+		return this.conversionRefusedHold(id)
+			? CONVERSION_LOCK_TEXTS.refusedHeld
 			: CONVERSION_LOCK_TEXTS.leftChain;
+	}
+
+	/** Whether a refused adoption holds the channel (#2366), read tolerantly: a throw answers false. */
+	private conversionRefusedHold(id: string): boolean {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage?.canConvertAssetChannels) return false;
+		try {
+			return !!finalBranchReaders(storage)?.conversionAdoptionRefused(id);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -2927,13 +2947,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				actions: [],
 				admissionRejected: true,
 				// A conversion's hold reads as its own text (#2151 Step 5b, the
-				// hold's too, and since Step 6a, v1.4 item 2, the late
-				// confirmation's).
+				// hold's too, since Step 6a, v1.4 item 2, the late
+				// confirmation's, and since #2366 a refused adoption's).
 				error:
 					err instanceof Error &&
 					(err.message === ASSET_CONVERSION_TEXTS.held ||
 						err.message === CONVERSION_LOCK_TEXTS.leftChain ||
-						err.message === CONVERSION_REVERT_TEXTS.confirmedLate)
+						err.message === CONVERSION_REVERT_TEXTS.confirmedLate ||
+						err.message === CONVERSION_LOCK_TEXTS.refusedHeld)
 						? err.message
 						: String(err)
 			};
