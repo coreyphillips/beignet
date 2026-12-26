@@ -13356,7 +13356,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * A check of an asset splice ended with the splice proved and available
 	 * (#2324): the watcher's, or a re-proof at the peer's splice_locked or a
-	 * reconnect. The gate stays open through the lookup (#2304), but the
+	 * reconnect. The gate stays open through the check (#2304), but the
 	 * update height is gone for it, so updates wait. With the gate open now,
 	 * no reopening follows to move them, so the check's end does; with it
 	 * closed, the reopening the gate's next evaluation makes does
@@ -13368,7 +13368,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		try {
 			if (
 				!this.finalTransport?.hasDepth(id) ||
-				!this.assetSpliceConfirmation?.hasCurrentInclusion(id, txid) ||
+				!this.assetSpliceConfirmation?.hasCurrentProof(id, txid) ||
 				!this.isAssetSpliceFundingAvailable(id, txid)
 			)
 				return;
@@ -13416,7 +13416,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// The era's live funding by era 0's rule, a record's era too (#2151
 		// Step 5c2b1, section 6, v1.1 item 6 and v1.2 item 1): only the depth
 		// source follows the era. An adopted splice gives the height by its
-		// own depth, the coordinator's current inclusion and its
+		// own depth, the coordinator's current proof and its
 		// availability; with none, the era's root does: the opening at depth,
 		// or the record's funding at its lock depth (the record's member
 		// stands in as the active receipt until an in-era import). Only when
@@ -13435,7 +13435,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (
 				mined !== undefined &&
 				height - mined + 1 >= adopted.minimumDepth &&
-				this.assetSpliceConfirmation?.hasCurrentInclusion(id, txid, mined) &&
+				this.assetSpliceConfirmation?.hasCurrentProof(id, txid, mined) &&
 				this.isAssetSpliceFundingAvailable(id, txid)
 			)
 				return height;
@@ -13712,8 +13712,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		peer: string,
 		payload: Buffer
 	): Promise<boolean> {
-		const received =
-			(await this.assetSpliceConfirmation?.receive(peer, payload)) ?? false;
+		let received: boolean;
+		try {
+			received =
+				(await this.assetSpliceConfirmation?.receive(peer, payload)) ?? false;
+		} catch (error) {
+			// The gate stayed open for the re-proof, and no report follows its
+			// failure to close it (#2304).
+			this.settleAssetSpliceDepth(payload.subarray(0, 32).toString('hex'));
+			throw error;
+		}
 		if (received) {
 			const lock = decodeSpliceLockedMessage(payload);
 			const channel = lock.channelId.toString('hex');

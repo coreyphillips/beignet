@@ -184,6 +184,26 @@ describe('an adopted asset splice through a chain check (#2304)', function () {
 			expect(reads()).to.deep.equal(shut);
 		});
 
+		for (const what of ['lookup', "host's verify"])
+			it(`closes the gate when the ${what} fails after the peer's splice_locked, with no report after it`, async () => {
+				const reason = 'Asset splice check failed';
+				if (what === 'lookup')
+					answer = (): never => {
+						throw new Error(reason);
+					};
+				else refuses = new Error(reason);
+				const done = peerLock().then(
+					(): string => 'resolved',
+					(e: Error): string => e.message
+				);
+				await tick();
+				report();
+				expect(reads(), 'inside the lookup').to.deep.equal(open);
+				release();
+				expect(await done).to.equal(reason);
+				expect(reads()).to.deep.equal(shut);
+			});
+
 		it('ends at a proof of another block', async () => {
 			answer = (): IAssetSpliceAnchor => proof('b1'.repeat(32));
 			const done = check();

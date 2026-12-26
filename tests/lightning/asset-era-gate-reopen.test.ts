@@ -28,6 +28,9 @@
  *   admitted then goes at the lookup's end. By the chain check, by the
  *   peer's splice_locked, and by a reconnect whose lookup outlasts the
  *   reestablish, with no report after either re-proof.
+ * - R5 (#2304; pin): the host's verify is part of the check. An add
+ *   admitted while it is asked waits, and is committed on neither side when
+ *   the host refuses. The next check that it answers commits the add.
  * - C1 (red at base): the same with a cooperative close on record: the
  *   close waits for the HTLC, then completes once the fulfil's round ends.
  * - C2 (pin, green at base; control: C1): a close with no HTLC: the
@@ -455,6 +458,67 @@ describe('An asset era child: what waited while its gate was closed goes when it
 				expect(p.errors, 'no error').to.deep.equal([[], []]);
 			});
 		});
+
+	it("R5 (pin). an add admitted while the host verifies the block again waits, a refusal commits it on neither side, and the next check's verify commits it", async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const { r, child, run } = await eraWorld(s, 'R5');
+			const { p } = r;
+			const i = run.O,
+				k = (1 - i) as 0 | 1;
+			const m = p.managers[i];
+			const host = p.dualFunding[i] as unknown as {
+				verifySpliceFunding(): Promise<void>;
+			};
+			const verify = host.verifySpliceFunding;
+			let refuse!: (error: Error) => void;
+			let asked = 0;
+			host.verifySpliceFunding = (): Promise<void> => {
+				asked++;
+				return new Promise<void>((_, reject): void => {
+					refuse = reject;
+				});
+			};
+			const check = (): Promise<string> =>
+				m
+					.observeAssetSpliceFunding(
+						p.id,
+						child.txid,
+						child.height!,
+						async (h: number): Promise<IAssetSpliceAnchor> =>
+							r.chain.prove(child.txid, h),
+						(): boolean => true
+					)
+					.then(
+						(): string => 'proved',
+						(e: Error): string => e.message
+					);
+			const refused = check();
+			await settleLong(p);
+			expect(asked, 'the verify is held').to.equal(1);
+			addAt(p, i, 8);
+			await settleLong(p);
+			expect(
+				{ gate: gateOf(p, i), views: [viewOf(p, i), viewOf(p, k)] },
+				'the gate stays open, and the add waits for the verify'
+			).to.deep.equal({ gate: true, views: [waiting, quiet] });
+			refuse(new Error('Candidate funding has already been spent'));
+			expect(await refused).to.equal(
+				'Candidate funding has already been spent'
+			);
+			await settleLong(p);
+			expect(
+				[viewOf(p, i), viewOf(p, k)],
+				'the refusal commits it on neither side'
+			).to.deep.equal([waiting, quiet]);
+			host.verifySpliceFunding = verify;
+			expect(await check()).to.equal('proved');
+			await settleLong(p);
+			expect(
+				[viewOf(p, i), viewOf(p, k)],
+				'the next check commits it on both sides'
+			).to.deep.equal([committed, committed]);
+		});
+	});
 
 	it('C1 (red at base). with a close on record, the close waits for the HTLC whose fulfil waits behind the closed gate, and completes once the gate opens, with no block', async (): Promise<void> => {
 		await withPaymentsSwitch(async (): Promise<void> => {

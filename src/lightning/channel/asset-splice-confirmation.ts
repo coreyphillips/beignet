@@ -87,7 +87,8 @@ interface Entry {
 	mempoolParentCurrent?: () => boolean;
 	lock: AssetSpliceLock;
 	ticket: number;
-	verified?: { blockHash: string; height: number };
+	/** The last result, and the ticket of the check that proved it. */
+	verified?: { blockHash: string; height: number; ticket: number };
 	mined?: boolean;
 	sample?: {
 		height: number;
@@ -361,6 +362,19 @@ export class AssetSpliceConfirmationCoordinator {
 			(height === undefined || entry.sample.height === height)
 		);
 	}
+	/**
+	 * Whether the newest check itself proved this splice, the wallet's verify
+	 * included. `status().available` can still rest on the check before it,
+	 * and an asset update must not sign on that (#2304).
+	 */
+	hasCurrentProof(id: string, txid: string, height?: number): boolean {
+		const entry = this.entries.get(key(id, txid));
+		return (
+			!!entry?.verified &&
+			entry.verified.ticket === entry.ticket &&
+			this.hasCurrentInclusion(id, txid, height)
+		);
+	}
 	status(id: string, txid: string) {
 		const e = this.entries.get(key(id, txid));
 		if (!e) return;
@@ -548,8 +562,8 @@ export class AssetSpliceConfirmationCoordinator {
 		e.lock.suspend();
 		// What the last check proved stands while this one proves the same
 		// height again, so an adopted splice stays available (#2304). A failure
-		// or another block takes it back. `mined` does not stand: an asset
-		// update signs only on an inclusion that is proved now.
+		// or another block takes it back. An asset update does not sign on it:
+		// it waits for this check's own proof (`hasCurrentProof`).
 		if (e.verified?.height !== height) e.verified = undefined;
 		e.mined = false;
 		e.mempoolParentCurrent = undefined;
@@ -624,7 +638,7 @@ export class AssetSpliceConfirmationCoordinator {
 			});
 			if (!fresh()) return;
 			e.verified = e.lock.outboundLock()
-				? { blockHash: anchor.blockHash, height: e.sample.height }
+				? { blockHash: anchor.blockHash, height: e.sample.height, ticket }
 				: undefined;
 			await this.settled(e, ticket);
 		} catch (error) {
