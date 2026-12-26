@@ -105,6 +105,21 @@ describe('Final opening funding candidate', () => {
 		expect(store.loadFinalOpenings()).to.have.deep.members(candidates);
 	});
 
+	it('lists the id of an opening whose record does not read (#2337)', () => {
+		expect(store.loadFinalOpeningIds()).to.deep.equal([]);
+		const candidates = [opening(true), opening()];
+		for (const candidate of candidates) store.rememberFinalOpening(candidate);
+		const ids = candidates.map((c) => c.channelId).sort();
+		store['db']
+			.prepare(
+				"UPDATE final_opening_candidates SET record_json='' WHERE channel_id=?"
+			)
+			.run(ids[0]);
+		expect(() => store.loadFinalOpenings()).to.throw();
+		expect(() => store.loadFinalDaemonOpening(ids[0])).to.throw();
+		expect(store.loadFinalOpeningIds()).to.deep.equal(ids);
+	});
+
 	it('binds the first reservation to every negotiated field and the full funding outpoint', () => {
 		const candidate = opening();
 		store.rememberFinalOpening(candidate);

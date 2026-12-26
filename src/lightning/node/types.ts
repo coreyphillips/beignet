@@ -1591,6 +1591,8 @@ export interface IChannelInfo {
 	cltvExpiryDelta?: number;
 	htlcMinimumMsat?: bigint;
 	htlcMaximumMsat?: bigint;
+	/** The peer's htlc_minimum_msat on a final channel that negotiated update limits. */
+	peerHtlcMinimumMsat?: bigint;
 	/**
 	 * Close progress, present for channels that are closing or closed
 	 * (SHUTTING_DOWN, NEGOTIATING_CLOSING, CLOSED, FORCE_CLOSED, and ERRORED

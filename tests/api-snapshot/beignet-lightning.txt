@@ -6765,6 +6765,7 @@ property node.IChannelInfo.localReserveMsat?: bigint
 property node.IChannelInfo.localReserveWaived?: boolean
 property node.IChannelInfo.lockedFundingTxids?: string[]
 property node.IChannelInfo.payThroughSplice?: boolean
+property node.IChannelInfo.peerHtlcMinimumMsat?: bigint
 property node.IChannelInfo.peerPubkey: string
 property node.IChannelInfo.pendingSpliceLocalBalanceMsat?: bigint
 property node.IChannelInfo.pendingSpliceTxid?: string

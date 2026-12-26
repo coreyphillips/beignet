@@ -115,7 +115,8 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					tags: ['Channels'],
 					responses: {
 						'200': {
-							description: 'Channel list',
+							description:
+								'Channel list. A channel whose stored state cannot be read is left out, and node:error names it by channelId',
 							content: jsonContent({
 								type: 'array',
 								items: { $ref: '#/components/schemas/ChannelInfo' }

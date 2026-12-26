@@ -69,10 +69,10 @@ describe('routing daemon payments over a private final channel', () => {
 						fundingSatoshis: 50000n,
 						shortChannelId: alias,
 						htlcUsable: true,
-						spendableOutboundMsat: 10000000n
+						spendableOutboundMsat: 10000000n,
+						peerHtlcMinimumMsat: 1000n
 					}
 				];
-				ac.finalRemoteHtlcMinimum = (): bigint => 1000n;
 				ac.finalUpdateStatus = (): ReturnType<typeof ac.finalUpdateStatus> =>
 					({ nextLocalHtlcId: 5n }) as NonNullable<
 						ReturnType<typeof ac.finalUpdateStatus>

@@ -497,6 +497,7 @@ export async function finalForwardWorld(
 								: {}),
 							htlcUsable: l.plain && l.state[side] === ChannelState.NORMAL,
 							spendableOutboundMsat: 40_000_000n,
+							peerHtlcMinimumMsat: 1000n,
 							isPrivate: true,
 							htlcCount: l.htlcs.size
 						})

@@ -7004,6 +7004,16 @@ export class SqliteStorage implements IStorageBackend {
 		return candidates;
 	}
 
+	/** The remembered openings' ids with no record read, so an unreadable one does not hide the others. */
+	loadFinalOpeningIds(): string[] {
+		if (!this.walletIdentity)
+			throw new Error('Final opening candidates require a bound final wallet');
+		const rows = this._stmt(
+			'SELECT channel_id FROM final_opening_candidates ORDER BY channel_id'
+		).all() as { channel_id: string }[];
+		return rows.map((row) => row.channel_id);
+	}
+
 	private finalOpeningRecord(channelId: string): IFinalOpeningRecord | null {
 		if (!this.walletIdentity)
 			throw new Error('Final opening candidates require a bound final wallet');

@@ -18772,6 +18772,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** Conservative dust floor for splice amounts (covers all standard outputs). */
 	private static readonly SPLICE_MIN_AMOUNT_SATS = 546n;
 
+	/**
+	 * Every channel. A final channel whose stored state cannot be read is left
+	 * out, and node:error names it once per fault; getChannel throws for it.
+	 */
 	listChannels(): IChannelInfo[] {
 		const channels = this.channelManager.listChannels();
 		return channels
@@ -22086,12 +22090,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		for (const info of this.channelManager.finalOpeningInfo()) {
 			if (!info.htlcUsable || !info.shortChannelId) continue;
-			const limits = this.channelManager.finalRemoteHtlcMinimum(info.channelId);
 			edges.push({
 				shortChannelId: Buffer.from(info.shortChannelId, 'hex'),
 				peer: Buffer.from(info.peerPubkey, 'hex'),
 				outboundMsat: info.spendableOutboundMsat ?? 0n,
-				htlcMinimumMsat: limits
+				htlcMinimumMsat: info.peerHtlcMinimumMsat ?? 0n
 			});
 		}
 		return edges;

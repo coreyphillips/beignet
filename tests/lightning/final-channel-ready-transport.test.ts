@@ -69,6 +69,7 @@ function setup(): IReadyFixture {
 	const store: Partial<SqliteStorage> = {
 		loadFinalDaemonOpening: (key) => (key === id ? opening() : null),
 		loadFinalDaemonOpenings: () => [opening()],
+		loadFinalOpeningIds: () => [id],
 		finalOpeningExitRequested: () => closing,
 		loadFinalOpenings: () => [candidate],
 		loadFinalOpeningSession: (key) => (key === id ? session : null),
@@ -153,18 +154,28 @@ function setup(): IReadyFixture {
 }
 
 describe('Final channel readiness on the daemon dispatcher', () => {
-	it('reports only the proven stale channel as errored and propagates unrelated store failures', () => {
+	const listed = (): {
+		f: IReadyFixture;
+		store: SqliteStorage;
+		first: string;
+		second: string;
+	} => {
 		const f = setup();
 		const store = f.manager['config'].finalOpening!.storage;
-		const first = store.loadFinalDaemonOpening(f.channelId.toString('hex'))!;
-		const secondId = 'ac'.repeat(32);
-		store.loadFinalDaemonOpenings = (): (typeof first)[] => [
-			first,
-			{ ...first, candidate: { ...first.candidate, channelId: secondId } }
-		];
+		const first = f.channelId.toString('hex');
+		const second = 'ac'.repeat(32);
+		const opening = store.loadFinalDaemonOpening(first)!;
+		store.loadFinalOpeningIds = (): string[] => [first, second];
+		store.loadFinalDaemonOpening = (id): typeof opening => ({
+			...opening,
+			candidate: { ...opening.candidate, channelId: id }
+		});
+		return { f, store, first, second };
+	};
+	it('reports only the proven stale channel as errored', () => {
+		const { f, first } = listed();
 		f.manager.finalUpdateStatus = (id): null => {
-			if (id === first.candidate.channelId)
-				throw new FinalUpdateDataLossError();
+			if (id === first) throw new FinalUpdateDataLossError();
 			return null;
 		};
 		const rows = f.manager.finalOpeningInfo();
@@ -176,10 +187,101 @@ describe('Final channel readiness on the daemon dispatcher', () => {
 		expect(rows[0].spendableOutboundMsat).to.equal(0n);
 		expect(rows[0].localBalanceMsat).to.equal(0n);
 		expect(rows[0].remoteBalanceMsat).to.equal(0n);
-		f.manager.finalUpdateStatus = (): never => {
-			throw new Error('Journal read failed');
+	});
+	for (const [what, fail] of [
+		[
+			'opening',
+			(store, id, read): void => {
+				const load = store.loadFinalDaemonOpening;
+				store.loadFinalDaemonOpening = (x): ReturnType<typeof load> => {
+					if (x === id) read();
+					return load(x);
+				};
+			}
+		],
+		[
+			'status',
+			(_store, id, read, manager): void => {
+				manager.finalUpdateStatus = (x): null => {
+					if (x === id) read();
+					return null;
+				};
+			}
+		]
+	] as [
+		string,
+		(
+			store: SqliteStorage,
+			id: string,
+			read: () => void,
+			manager: ChannelManager
+		) => void
+	][])
+		it(`leaves a channel whose ${what} cannot be read out of the listing and names it once per fault (#2337)`, () => {
+			const { f, store, first, second } = listed();
+			let fault: string | undefined = 'Journal read failed';
+			fail(
+				store,
+				first,
+				() => {
+					if (fault) throw new Error(fault);
+				},
+				f.manager
+			);
+			const reports: string[] = [];
+			const relisted: string[][] = [];
+			const ids = (): string[] =>
+				f.manager.finalOpeningInfo().map((r) => r.channelId.toString('hex'));
+			f.manager.on('error', (id: Buffer | null, message: string) => {
+				reports.push(id?.toString('hex') + ': ' + message);
+				// A listener that lists again is not told again.
+				relisted.push(ids());
+				throw new Error('a listener that throws');
+			});
+			const report = (text: string): string =>
+				first + ': Channel left out of the channel list: ' + text;
+			expect(ids()).to.deep.equal([second]);
+			expect(ids()).to.deep.equal([second]);
+			expect(reports.splice(0)).to.deep.equal([report('Journal read failed')]);
+			expect(relisted).to.deep.equal([[second]]);
+			expect(() => f.info()).to.throw('Journal read failed');
+			fault = 'disk I/O error';
+			expect(ids()).to.deep.equal([second]);
+			expect(reports.splice(0)).to.deep.equal([report('disk I/O error')]);
+			fault = undefined;
+			expect(ids()).to.deep.equal([first, second]);
+			expect(reports).to.deep.equal([]);
+			fault = 'disk I/O error';
+			expect(ids()).to.deep.equal([second]);
+			expect(reports).to.deep.equal([report('disk I/O error')]);
+		});
+	it('reports a malformed id and does not read it as the channel it decodes to (#2337)', () => {
+		const { f, store, first, second } = listed();
+		const malformed = second.toUpperCase();
+		store.loadFinalOpeningIds = (): string[] => [malformed, first, second];
+		const reports: [Buffer | null, string][] = [];
+		f.manager.on('error', (id: Buffer | null, message: string) =>
+			reports.push([id, message])
+		);
+		expect(
+			f.manager.finalOpeningInfo().map((r) => r.channelId.toString('hex'))
+		).to.deep.equal([first, second]);
+		expect(reports).to.deep.equal([
+			[
+				null,
+				'Channel left out of the channel list: Invalid final opening channel id ' +
+					malformed
+			]
+		]);
+	});
+	it('throws when the listing itself cannot be read (#2337)', () => {
+		const { f, store } = listed();
+		store.loadFinalOpeningIds = (): never => {
+			throw new Error('The database connection is not open');
 		};
-		expect(() => f.manager.finalOpeningInfo()).to.throw('Journal read failed');
+		expect(() => f.manager.finalOpeningInfo()).to.throw(
+			'The database connection is not open'
+		);
 	});
 
 	it('treats manual final funding confirmation as a request for live verification', async () => {

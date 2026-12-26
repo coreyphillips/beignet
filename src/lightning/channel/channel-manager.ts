@@ -983,6 +983,9 @@ export const CHANNEL_INDEX_FLOOR_STRIDE = 128;
  */
 export const CHANNEL_INDEX_FLOOR_MAX = 0x7fffffff - 2 ** 20;
 
+/** Reported with a final channel that is missing from the listing (#2337). */
+const UNLISTED = 'Channel left out of the channel list: ';
+
 /** The text of a thrown value. String() itself throws on an object with no prototype. */
 function describeThrown(error: unknown): string {
 	try {
@@ -1378,6 +1381,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	>();
 	/** Contained exit switch failures reported, by channel and text, until a switch succeeds (#2151 Step 4c2, 1.4). */
 	private readonly exitSwitchReports = new Map<string, Set<string>>();
+	/**
+	 * What the listing reported of each channel it left out, until that one
+	 * reads again (#2337). Every payment and health poll lists the channels,
+	 * so each text is reported once.
+	 */
+	private readonly unlistedReports = new Map<string, Set<string>>();
 	/**
 	 * Channels whose requested exit a start failed to hand to the broadcaster,
 	 * or could not tell was requested, until a later scan or close sends it
@@ -15394,16 +15403,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
+	/**
+	 * Every final channel, or the one with this id. A channel that cannot be
+	 * read throws only when it is asked for by id: the listing leaves it out
+	 * and reports it (#2337).
+	 */
 	finalOpeningInfo(id?: Buffer): IChannelInfo[] {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage) return [];
-		const opening = id && storage.loadFinalDaemonOpening(id.toString('hex'));
-		const openings = id
-			? opening
-				? [opening]
-				: []
-			: storage.loadFinalDaemonOpenings();
-		return openings.map(
+		if (!id) return this.listFinalOpenings(storage);
+		const opening = storage.loadFinalDaemonOpening(id.toString('hex'));
+		return (opening ? [opening] : []).map(
 			({ candidate, session, funding, exitToBroadcast, readyExchanged }) => {
 				let status: ReturnType<ChannelManager['finalUpdateStatus']> = null;
 				let dataLoss = false;
@@ -15588,10 +15598,46 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							? status.spendableOutboundMsat
 							: 0n,
 					htlcUsable: !!enabled && !status?.pending,
+					...(session.updateLimits && {
+						peerHtlcMinimumMsat: BigInt(
+							session.updateLimits.remote.htlcMinimumMsat
+						)
+					}),
 					...(conversion && { conversion })
 				};
 			}
 		);
+	}
+
+	/** Throws only when the ids themselves cannot be read. */
+	private listFinalOpenings(storage: SqliteStorage): IChannelInfo[] {
+		const rows: IChannelInfo[] = [];
+		const failed: { id: string; channelId: Buffer | null; text: string }[] = [];
+		for (const id of storage.loadFinalOpeningIds()) {
+			// A malformed id can decode to another channel's, so it names none.
+			const channelId = /^[0-9a-f]{64}$/.test(id)
+				? Buffer.from(id, 'hex')
+				: null;
+			try {
+				if (!channelId)
+					throw new Error('Invalid final opening channel id ' + id);
+				rows.push(...this.finalOpeningInfo(channelId));
+				this.unlistedReports.delete(id);
+			} catch (error) {
+				const text = UNLISTED + describeThrown(error);
+				failed.push({ id, channelId, text });
+			}
+		}
+		// Reported after the last read: a listener may list again, or destroy
+		// the node, and the channels still to be read would then fail too.
+		for (const { id, channelId, text } of failed) {
+			const reported = this.unlistedReports.get(id) ?? new Set<string>();
+			if (reported.has(text)) continue;
+			reported.add(text);
+			this.unlistedReports.set(id, reported);
+			this.emitContained('error', channelId, text);
+		}
+		return rows;
 	}
 
 	private finalOpeningRefusal(
