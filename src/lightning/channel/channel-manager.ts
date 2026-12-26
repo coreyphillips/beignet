@@ -1501,7 +1501,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				(id, outpoint) =>
 					!!this.finalObservedClose.get(id)?.spends?.includes(outpoint),
 				// A landed import changes what the depth gate reads (#2333).
-				(id): void => this.settleAssetSpliceDepth(id)
+				(id): void => this.settleAssetSpliceDepth(id),
+				(id, outpoint): boolean =>
+					this.finalFundingChecks.get(id + '/' + outpoint)?.() === true
 			);
 		}
 		if (config.finalOpening && config.verifyRemoteFundingInput) {
@@ -6323,22 +6325,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const confirmation = this.assetSpliceConfirmation;
 			if (!confirmation) return;
 			void confirmation
-				.reconnected(peerPubkey)
-				.catch((error): void =>
-					this.emitContained('error', null, error.message)
-				)
 				// The reconnect's re-proof is followed by no report: its end
 				// settles the gate, as a receive's and a retry's do (#2300,
-				// #2333). The gate's own rule applies, so a proof still in its
-				// lookup keeps it closed, and an evaluation that changes nothing
-				// wakes nothing. The gate usually stays open for the lookup, so
-				// a stored close that waited for it is woken here (#2314).
-				.then((): void => {
-					for (const id of confirmation.channelsOf(peerPubkey)) {
-						this.settleAssetSpliceDepth(id);
-						this.assetFundingVerified(id);
-					}
-				});
+				// #2333). The gate's own rule applies, so a closed gate stays
+				// closed while a proof is still in its lookup, and an evaluation
+				// that changes nothing wakes nothing. An open gate stays open for
+				// the lookup, so what waited for it is woken here: the updates
+				// (#2304) and a stored close (#2314).
+				.reconnected(peerPubkey, (id, txid): void => {
+					this.assetSpliceChecked(id, txid);
+					this.settleAssetSpliceDepth(id);
+					this.assetFundingVerified(id);
+				})
+				.catch((error): void =>
+					this.emitContained('error', null, error.message)
+				);
 		});
 		contained((): void => {
 			void this.conversionLock
@@ -13338,31 +13339,33 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * A channel's asset splice gate went from closed to open, by any writer
 	 * (#2324): what waited in the update transport while it was closed, as
-	 * a chain check's re-proof of an adopted splice holds it (#2304), goes
-	 * now and not at the next block. The close took its step at the same
-	 * opening, in the depth's own wake (#2310). Only on an established
-	 * connection, whose reestablish queued the transport's resume first. The
-	 * transport queues the pump behind what its queue holds, so nothing runs
-	 * here. Never throws.
+	 * a chain check that could not prove the splice leaves it, goes now and
+	 * not at the next block. The close took its step at the same opening, in
+	 * the depth's own wake (#2310). Only on an established connection, whose
+	 * reestablish queued the transport's resume first. The transport queues
+	 * the pump behind what its queue holds, so nothing runs here. Never
+	 * throws.
 	 */
 	private assetSpliceGateOpened(id: string): void {
 		if (!this.finalTransport?.connected(id)) return;
 		this.assetUpdates?.fundingVerified(id);
 	}
 	/**
-	 * A chain check of an asset splice ended with the splice available
-	 * (#2324). Every check clears its verified result for the lookup
-	 * (#2304), so the update height is gone then, but the gate closes only
-	 * when another report lands inside it. With the gate open now, no
-	 * reopening follows to move what waited, so the check's end does; with
-	 * it closed, the reopening the watcher's report makes does
-	 * (`assetSpliceGateOpened`). Never throws: a read that throws is
+	 * A check of an asset splice ended with the splice proved and available
+	 * (#2324): the watcher's, or a re-proof at the peer's splice_locked or a
+	 * reconnect. The gate stays open through the check (#2304), but the
+	 * update height is gone for it, so updates wait. With the gate open now,
+	 * no reopening follows to move them, so the check's end does; with it
+	 * closed, the reopening the gate's next evaluation makes does
+	 * (`assetSpliceGateOpened`). A check that a newer one superseded moves
+	 * nothing: the newer one's end does. Never throws: a read that throws is
 	 * reported, not taken as the check's failure.
 	 */
 	private assetSpliceChecked(id: string, txid: string): void {
 		try {
 			if (
 				!this.finalTransport?.hasDepth(id) ||
+				!this.assetSpliceConfirmation?.hasCurrentProof(id, txid) ||
 				!this.isAssetSpliceFundingAvailable(id, txid)
 			)
 				return;
@@ -13410,7 +13413,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// The era's live funding by era 0's rule, a record's era too (#2151
 		// Step 5c2b1, section 6, v1.1 item 6 and v1.2 item 1): only the depth
 		// source follows the era. An adopted splice gives the height by its
-		// own depth, the coordinator's current inclusion and its
+		// own depth, the coordinator's current proof and its
 		// availability; with none, the era's root does: the opening at depth,
 		// or the record's funding at its lock depth (the record's member
 		// stands in as the active receipt until an in-era import). Only when
@@ -13429,7 +13432,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (
 				mined !== undefined &&
 				height - mined + 1 >= adopted.minimumDepth &&
-				this.assetSpliceConfirmation?.hasCurrentInclusion(id, txid, mined) &&
+				this.assetSpliceConfirmation?.hasCurrentProof(id, txid, mined) &&
 				this.isAssetSpliceFundingAvailable(id, txid)
 			)
 				return height;
@@ -13706,11 +13709,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		peer: string,
 		payload: Buffer
 	): Promise<boolean> {
-		const received =
-			(await this.assetSpliceConfirmation?.receive(peer, payload)) ?? false;
+		let received: boolean;
+		try {
+			received =
+				(await this.assetSpliceConfirmation?.receive(peer, payload)) ?? false;
+		} catch (error) {
+			// The gate stayed open for the re-proof, and no report follows its
+			// failure to close it (#2304).
+			this.settleAssetSpliceDepth(payload.subarray(0, 32).toString('hex'));
+			throw error;
+		}
 		if (received) {
-			const channel =
-				decodeSpliceLockedMessage(payload).channelId.toString('hex');
+			const lock = decodeSpliceLockedMessage(payload);
+			const channel = lock.channelId.toString('hex');
+			this.assetSpliceChecked(
+				channel,
+				Buffer.from(lock.fundingTxid!).reverse().toString('hex')
+			);
 			this.settleAssetSpliceDepth(channel);
 			// The lock can make the funding live: a stored close goes (#2310).
 			this.assetClose?.wake(channel);
