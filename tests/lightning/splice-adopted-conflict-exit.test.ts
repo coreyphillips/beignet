@@ -2270,7 +2270,8 @@ describe('An adopted zero-conf splice that can never confirm: the exit on the ea
 			.filter((o) => o.outputType === OutputType.OFFERED_HTLC);
 		expect(offered, 'the one offered output').to.have.length(1);
 		expect(offered[0].htlcId, 'attributed to E').to.equal(55n);
-		// A monitor recorded before issue #2272 can name D here, and keeps it.
+		// A monitor recorded before issue #2272 can name D here until the close
+		// is reported to it again (issue #2345).
 		offered[0].htlcId = d.id;
 		expect(
 			(

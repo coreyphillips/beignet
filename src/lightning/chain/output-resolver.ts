@@ -12,6 +12,7 @@ import {
 } from '../channel/child-revocation';
 import { ecc } from '../../utils/ecc';
 import { sha256 } from '../crypto/provider';
+import { verify } from '../crypto/ecdh';
 import type { ITrackedOutput } from './types';
 import { CommitmentType, OutputType, OutputStatus } from './types';
 import {
@@ -58,7 +59,8 @@ import {
 	buildTaprootHtlcTimeoutTx,
 	taprootHtlcLeafSighash,
 	tapleafHash,
-	signTaprootHtlcLeaf
+	signTaprootHtlcLeaf,
+	verifyTaprootHtlcLeaf
 } from '../script/htlc-taproot';
 import {
 	buildPenaltyTx,
@@ -2281,6 +2283,101 @@ export function resolveOurCommitmentOutputs(
 	}
 
 	return resolved;
+}
+
+/**
+ * The HTLC-timeouts that can replace the one recorded for an offered output of
+ * OUR commitment, best first, each with the output as it should be attributed.
+ * Empty unless the peer's stored signature refutes the recorded expiry and
+ * covers another part of the same payment.
+ *
+ * An offered script does not commit to the expiry, so the signature is the
+ * only proof of which part the output belongs to. It cannot tell apart parts
+ * of one amount and expiry, which is why there can be several answers.
+ */
+export function offeredHtlcCorrections(
+	state: IChannelState,
+	commitmentTx: bitcoin.Transaction,
+	commitmentNumber: bigint,
+	output: ITrackedOutput,
+	htlcBasepointSecret?: Buffer
+): IResolvedOutput[] {
+	const signature = state.remoteHtlcSignatures[output.htlcSigIndex ?? -1];
+	const parts = htlcMatchOrder(state, output.amount, true)
+		.map(([, entry]) => entry)
+		.filter(
+			(entry) =>
+				entry.direction === HtlcDirection.OFFERED &&
+				entry.cltvExpiry !== output.cltvExpiry &&
+				entry.amountMsat / 1000n === output.amount &&
+				output.paymentHash?.equals(entry.paymentHash) &&
+				htlcEntryCanBePresent(entry, true)
+		);
+	if (!state.remoteBasepoints || !signature || parts.length === 0) return [];
+
+	const remoteHtlcPubkey = derivePublicKey(
+		state.remoteBasepoints.htlcBasepoint,
+		perCommitmentPointFromSecret(
+			generateFromSeed(
+				state.localPerCommitmentSeed,
+				MAX_INDEX - commitmentNumber
+			)
+		)
+	);
+	const signedTimeout = (
+		attribution: Pick<ITrackedOutput, 'htlcId' | 'cltvExpiry'>
+	): IResolvedOutput | undefined => {
+		const [timeout] = resolveOurCommitmentOutputs(
+			state,
+			// A copy: the resolver writes on the outputs of an asset channel.
+			[{ ...output, ...attribution }],
+			commitmentNumber,
+			// The peer signed the output and the fee of an HTLC-timeout, so
+			// neither a destination nor a rate has a part in it.
+			Buffer.alloc(0),
+			0,
+			new Map(),
+			undefined,
+			htlcBasepointSecret,
+			state.remoteHtlcSignatures
+		);
+		if (!timeout?.spendTx || !timeout.witness) return undefined;
+		const amount = Number(output.amount);
+		const covered = isTaprootChannel(state.channelType)
+			? verifyTaprootHtlcLeaf(
+					taprootHtlcLeafSighash(
+						timeout.spendTx,
+						commitmentTx.outs[output.outputIndex].script,
+						amount,
+						// <remote sig> <local sig> <timeout leaf> <control block>
+						timeout.witness[2],
+						undefined,
+						state.auxiliaryState
+							? assetHtlcSighashType(state.channelType)
+							: 0x83
+					),
+					remoteHtlcPubkey,
+					signature
+			  )
+			: !!output.witnessScript &&
+			  verify(
+					timeout.spendTx.hashForWitnessV0(
+						0,
+						output.witnessScript,
+						amount,
+						isAnchorChannel(state.channelType) ? SIGHASH_ANCHOR : SIGHASH_ALL
+					),
+					remoteHtlcPubkey,
+					signature
+			  );
+		return covered ? timeout : undefined;
+	};
+
+	if (signedTimeout(output)) return [];
+	return parts.flatMap(
+		(part) =>
+			signedTimeout({ htlcId: part.id, cltvExpiry: part.cltvExpiry }) ?? []
+	);
 }
 
 /**

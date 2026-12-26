@@ -45,7 +45,19 @@ import {
 	classifyOutputs,
 	resolveOurCommitmentOutputs
 } from '../../src/lightning/chain/output-resolver';
-import { CommitmentType, OutputType } from '../../src/lightning/chain/types';
+import { ChainMonitor } from '../../src/lightning/chain/chain-monitor';
+import {
+	ChainActionType,
+	CommitmentType,
+	ITrackedOutput,
+	OutputStatus,
+	OutputType
+} from '../../src/lightning/chain/types';
+import type { IChannelState } from '../../src/lightning/channel/channel-state';
+import {
+	deserializeChainMonitorState,
+	serializeChainMonitorState
+} from '../../src/lightning/storage/serialization';
 import { generateFromSeed, MAX_INDEX } from '../../src/lightning/keys/shachain';
 import {
 	IChannelBasepoints,
@@ -311,6 +323,179 @@ function hasHtlcOutput(tx: bitcoin.Transaction): boolean {
 	return tx.outs.some((o) => BigInt(o.value) === HTLC_SATS);
 }
 
+/** The expiry of the part the peer never signs in, below the signed ones. */
+const UNSIGNED_EXPIRY = EXPIRY - 40;
+
+interface ITwins {
+	/** Alice's live channel state. */
+	st: IChannelState;
+	/** Alice's commitment, as she would broadcast it. */
+	tx: bitcoin.Transaction;
+	/** Alice's node seed. */
+	seed: Buffer;
+	destroy: () => void;
+}
+
+/**
+ * Parts of one payment at one amount: `signed` of them at EXPIRY, then one at
+ * UNSIGNED_EXPIRY that Bob never signs in. Their offered scripts are identical.
+ */
+function twinParts(seedBase: number, taproot: boolean, signed = 1): ITwins {
+	const alice = createNode(seedBase, taproot);
+	const bob = createNode(seedBase + 1, taproot);
+	const filter: IFilter = { allow: () => true };
+	wire(alice, bob, filter);
+	const channelId = openReadyChannel(alice, bob);
+	// Bob leaves the parts unresolved: he would fail an onion he cannot read.
+	bob.getChannelManager().removeAllListeners('htlc:forwarded');
+	const bobId = bob.getNodeId();
+	let signedRounds = 0;
+	filter.allow = (from: string, type: number): boolean => {
+		if (from !== bobId || type !== MessageType.COMMITMENT_SIGNED) return true;
+		return signedRounds++ < signed;
+	};
+
+	const manager = alice.getChannelManager();
+	const hash = crypto.randomBytes(32);
+	const onion = Buffer.alloc(1366);
+	for (let i = 0; i < signed; i++) {
+		manager.addHtlc(channelId, HTLC_MSAT, hash, EXPIRY, onion);
+	}
+	manager.addHtlc(channelId, HTLC_MSAT, hash, UNSIGNED_EXPIRY, onion);
+
+	const st = writableState(manager.getChannel(channelId)!);
+	expect(isTaprootChannel(st.channelType)).to.equal(taproot);
+	for (let i = 0; i <= signed; i++) {
+		expect(st.htlcs.get(`offered-${i}`)!.addRemoteSigned).to.equal(i < signed);
+	}
+	return {
+		st,
+		tx: plannedCommitment(alice, channelId),
+		seed: makeSeed(seedBase),
+		destroy: (): void => {
+			alice.destroy();
+			bob.destroy();
+		}
+	};
+}
+
+/** Whether the stored HTLC signature covers a signed timeout of `output`. */
+function storedSigCovers(
+	{ st, tx }: ITwins,
+	output: ITrackedOutput,
+	timeout: bitcoin.Transaction,
+	witness: Buffer[]
+): boolean {
+	const { remoteHtlcPubkey } = deriveCommitmentKeys(
+		st.localBasepoints,
+		st.remoteBasepoints!,
+		perCommitmentPointFromSecret(
+			generateFromSeed(
+				st.localPerCommitmentSeed,
+				MAX_INDEX - st.localCommitmentNumber
+			)
+		),
+		true
+	);
+	const stored = st.remoteHtlcSignatures[output.htlcSigIndex!];
+	return isTaprootChannel(st.channelType)
+		? verifyTaprootHtlcLeaf(
+				taprootHtlcLeafSighash(
+					timeout,
+					tx.outs[output.outputIndex].script,
+					Number(output.amount),
+					// <remote sig> <local sig> <timeout leaf> <control block>
+					witness[2]
+				),
+				remoteHtlcPubkey,
+				stored
+		  )
+		: verify(
+				timeout.hashForWitnessV0(
+					0,
+					output.witnessScript!,
+					Number(output.amount),
+					isAnchorChannel(st.channelType)
+						? bitcoin.Transaction.SIGHASH_SINGLE |
+								bitcoin.Transaction.SIGHASH_ANYONECANPAY
+						: bitcoin.Transaction.SIGHASH_ALL
+				),
+				remoteHtlcPubkey,
+				stored
+		  );
+}
+
+const DEST = Buffer.from('0014' + '11'.repeat(20), 'hex');
+
+function offeredOutputs(monitor: ChainMonitor): ITrackedOutput[] {
+	return monitor
+		.getTrackedOutputs()
+		.filter((o) => o.outputType === OutputType.OFFERED_HTLC);
+}
+
+/**
+ * A monitor that recorded the close as a build before issue #2272 did. That
+ * classifier did not read the stamp on an unsigned add, so without it the
+ * present one gives the same answer.
+ */
+function recordedBeforeFix(twins: ITwins, height: number): ChainMonitor {
+	const { st, tx, seed } = twins;
+	const unsigned = [...st.htlcs.values()].find(
+		(h) => h.cltvExpiry === UNSIGNED_EXPIRY
+	)!;
+	delete unsigned.addRemoteSigned;
+	const monitor = new ChainMonitor(
+		st,
+		DEST,
+		10,
+		seedKey(seed, 1),
+		seedKey(seed, 2),
+		bitcoin.networks.regtest,
+		seedKey(seed, 3),
+		seedKey(seed, 4)
+	);
+	monitor.handleFundingSpent(tx, height);
+	unsigned.addRemoteSigned = false;
+
+	const wrong = offeredOutputs(monitor)[0];
+	expect(wrong.htlcId, 'recorded as the unsigned part').to.equal(unsigned.id);
+	expect(wrong.cltvExpiry).to.equal(UNSIGNED_EXPIRY);
+	const timeout = bitcoin.Transaction.fromHex(wrong.sweepTxHex!);
+	expect(
+		storedSigCovers(twins, wrong, timeout, timeout.ins[0].witness),
+		'the recorded timeout is invalid'
+	).to.equal(false);
+	return monitor;
+}
+
+/** The monitor after an upgrade: written to a row, and read back. */
+function restarted({ st, seed }: ITwins, monitor: ChainMonitor): ChainMonitor {
+	return ChainMonitor.restore(
+		deserializeChainMonitorState(
+			serializeChainMonitorState(monitor.getFullState())
+		),
+		st,
+		DEST,
+		10,
+		seedKey(seed, 1),
+		seedKey(seed, 2),
+		bitcoin.networks.regtest,
+		seedKey(seed, 3),
+		seedKey(seed, 4)
+	);
+}
+
+/** The output holds a timeout at EXPIRY that the stored signature covers. */
+function expectSignedTimeout(twins: ITwins, output: ITrackedOutput): void {
+	expect(output.cltvExpiry).to.equal(EXPIRY);
+	const timeout = bitcoin.Transaction.fromHex(output.sweepTxHex!);
+	expect(timeout.locktime).to.equal(EXPIRY);
+	expect(
+		storedSigCovers(twins, output, timeout, timeout.ins[0].witness),
+		'the stored HTLC signature covers the HTLC-timeout'
+	).to.equal(true);
+}
+
 describe('The force-close rebuild and an unsigned add (issue #643)', function () {
 	this.timeout(20_000);
 
@@ -562,38 +747,14 @@ describe('The force-close rebuild and an unsigned add (issue #643)', function ()
 	});
 
 	for (const taproot of [false, true]) {
-		it(`gives the output of a signed part to it, not to its unsigned twin (issue #2272, ${
-			taproot ? 'taproot' : 'witness v0'
-		})`, function () {
-			// Two parts of one payment, same amount: their offered scripts are
-			// identical. The later part has the lower expiry and Bob never signs
-			// it in, so the one output is the older part's.
-			const alice = createNode(taproot ? 740 : 730, taproot);
-			const bob = createNode(taproot ? 741 : 731, taproot);
-			const filter: IFilter = { allow: () => true };
-			wire(alice, bob, filter);
-			const channelId = openReadyChannel(alice, bob);
-			const bobId = bob.getNodeId();
-			let signedRounds = 0;
-			filter.allow = (from: string, type: number): boolean => {
-				if (from !== bobId) return true;
-				if (type === MessageType.UPDATE_FAIL_MALFORMED_HTLC) return false;
-				if (type !== MessageType.COMMITMENT_SIGNED) return true;
-				return signedRounds++ === 0;
-			};
+		const kind = taproot ? 'taproot' : 'witness v0';
+		const seedBase = taproot ? 750 : 730;
 
-			const manager = alice.getChannelManager();
-			const hash = crypto.randomBytes(32);
-			const onion = Buffer.alloc(1366);
-			manager.addHtlc(channelId, HTLC_MSAT, hash, EXPIRY, onion);
-			manager.addHtlc(channelId, HTLC_MSAT, hash, EXPIRY - 40, onion);
-
-			const st = manager.getChannel(channelId)!.getFullState();
-			expect(isTaprootChannel(st.channelType)).to.equal(taproot);
-			expect(st.htlcs.get('offered-0')!.addRemoteSigned).to.equal(true);
-			expect(st.htlcs.get('offered-1')!.addRemoteSigned).to.equal(false);
-
-			const tx = plannedCommitment(alice, channelId);
+		it(`gives the output of a signed part to it, not to its unsigned twin (issue #2272, ${kind})`, function () {
+			// The later part has the lower expiry and Bob never signs it in, so
+			// the one output is the older part's.
+			const twins = twinParts(seedBase, taproot);
+			const { st, tx, seed } = twins;
 			const tracked = classifyOutputs(
 				tx,
 				st,
@@ -607,12 +768,11 @@ describe('The force-close rebuild and an unsigned add (issue #643)', function ()
 			expect(offered[0].htlcId, 'owned by the signed part').to.equal(0n);
 			expect(offered[0].cltvExpiry).to.equal(EXPIRY);
 
-			const seed = makeSeed(taproot ? 740 : 730);
 			const { spendTx, witness } = resolveOurCommitmentOutputs(
 				st,
 				tracked,
 				st.localCommitmentNumber,
-				Buffer.from('0014' + '11'.repeat(20), 'hex'),
+				DEST,
 				10,
 				new Map(),
 				seedKey(seed, 3),
@@ -620,51 +780,137 @@ describe('The force-close rebuild and an unsigned add (issue #643)', function ()
 				st.remoteHtlcSignatures
 			).find((r) => r.trackedOutput === offered[0])!;
 			expect(spendTx!.locktime).to.equal(EXPIRY);
-			const { remoteHtlcPubkey } = deriveCommitmentKeys(
-				st.localBasepoints,
-				st.remoteBasepoints!,
-				perCommitmentPointFromSecret(
-					generateFromSeed(
-						st.localPerCommitmentSeed,
-						MAX_INDEX - st.localCommitmentNumber
-					)
-				),
-				true
-			);
-			const stored = st.remoteHtlcSignatures[offered[0].htlcSigIndex!];
-			const covered = taproot
-				? verifyTaprootHtlcLeaf(
-						taprootHtlcLeafSighash(
-							spendTx!,
-							tx.outs[offered[0].outputIndex].script,
-							Number(offered[0].amount),
-							// <remote sig> <local sig> <timeout leaf> <control block>
-							witness![2]
-						),
-						remoteHtlcPubkey,
-						stored
-				  )
-				: verify(
-						spendTx!.hashForWitnessV0(
-							0,
-							offered[0].witnessScript!,
-							Number(offered[0].amount),
-							isAnchorChannel(st.channelType)
-								? bitcoin.Transaction.SIGHASH_SINGLE |
-										bitcoin.Transaction.SIGHASH_ANYONECANPAY
-								: bitcoin.Transaction.SIGHASH_ALL
-						),
-						remoteHtlcPubkey,
-						stored
-				  );
 			expect(
-				covered,
+				storedSigCovers(twins, offered[0], spendTx!, witness!),
 				'the stored HTLC signature covers the HTLC-timeout'
 			).to.equal(true);
-			alice.destroy();
-			bob.destroy();
+			twins.destroy();
+		});
+
+		it(`a restored monitor corrects the part once the close is reported again (issue #2345, ${kind})`, function () {
+			const twins = twinParts(seedBase + 2, taproot);
+			const monitor = restarted(twins, recordedBeforeFix(twins, HEIGHT));
+
+			const actions = monitor.handleFundingSpent(twins.tx, HEIGHT);
+
+			expect(actions, 'the timeout is held, not sent').to.deep.equal([]);
+			const [output] = offeredOutputs(monitor);
+			expect(output.htlcId, 'the signed part').to.equal(0n);
+			expect(output.status).to.equal(OutputStatus.CONFIRMED);
+			expect(output.confirmationHeight).to.equal(HEIGHT);
+			expectSignedTimeout(twins, output);
+
+			// The correction is what a later restart reads, and stands.
+			const again = restarted(twins, monitor);
+			const before = serializeChainMonitorState(again.getFullState());
+			expect(again.handleFundingSpent(twins.tx, HEIGHT)).to.deep.equal([]);
+			expect(serializeChainMonitorState(again.getFullState())).to.equal(before);
+
+			const timeouts = (height: number): bitcoin.Transaction[] =>
+				again
+					.handleNewBlock(height)
+					.flatMap((a) =>
+						a.type === ChainActionType.FEE_BUMP_AND_BROADCAST ||
+						a.type === ChainActionType.BROADCAST_TX
+							? [bitcoin.Transaction.fromBuffer(a.tx)]
+							: []
+					)
+					.filter((t) => t.ins[0].index === output.outputIndex);
+			expect(timeouts(EXPIRY - 1)).to.have.length(0);
+			expect(timeouts(EXPIRY).map((t) => t.toHex())).to.deep.equal([
+				output.sweepTxHex
+			]);
+			twins.destroy();
+		});
+
+		it(`takes back a timeout already sent under the wrong part, at a new height (issue #2345, ${kind})`, function () {
+			const twins = twinParts(seedBase + 4, taproot);
+			const old = recordedBeforeFix(twins, HEIGHT);
+			old.handleNewBlock(UNSIGNED_EXPIRY);
+			expect(offeredOutputs(old)[0].status).to.equal(
+				OutputStatus.SPEND_BROADCAST
+			);
+			const monitor = restarted(twins, old);
+
+			const actions = monitor.handleFundingSpent(twins.tx, HEIGHT + 2);
+
+			const [output] = offeredOutputs(monitor);
+			expect(
+				actions.some(
+					(a) =>
+						'tx' in a &&
+						bitcoin.Transaction.fromBuffer(a.tx).ins[0].index ===
+							output.outputIndex
+				),
+				'no timeout goes out before its expiry'
+			).to.equal(false);
+			expect(output.status).to.equal(OutputStatus.CONFIRMED);
+			expect(output.broadcastHeight).to.equal(undefined);
+			expect(output.confirmationHeight).to.equal(HEIGHT + 2);
+			expect(output.maturityHeight).to.equal(EXPIRY);
+			expectSignedTimeout(twins, output);
+			twins.destroy();
+		});
+
+		it(`keeps the record of a spend, and holds a valid timeout for its eviction (issue #2345, ${kind})`, function () {
+			const twins = twinParts(seedBase + 6, taproot);
+			const old = recordedBeforeFix(twins, HEIGHT);
+			const { outputIndex } = offeredOutputs(old)[0];
+			const txid = twins.tx.getId();
+			const claim = new bitcoin.Transaction();
+			claim.addInput(twins.tx.getHash(), outputIndex);
+			claim.addOutput(DEST, 1_000);
+			old.handleOutputSpent(txid, outputIndex, claim, HEIGHT + 3);
+			const monitor = restarted(twins, old);
+
+			monitor.handleFundingSpent(twins.tx, HEIGHT);
+
+			const [output] = offeredOutputs(monitor);
+			expect(output.status).to.equal(OutputStatus.SPEND_CONFIRMED);
+			expect(output.resolutionTxid).to.equal(claim.getId());
+			expect(output.confirmationHeight).to.equal(HEIGHT + 3);
+			expect(output.htlcId, 'the signed part').to.equal(0n);
+
+			monitor.handleSpendUnconfirmed(txid, outputIndex);
+			expect(output.status).to.equal(OutputStatus.CONFIRMED);
+			expect(output.maturityHeight).to.equal(EXPIRY);
+			expectSignedTimeout(twins, output);
+			twins.destroy();
 		});
 	}
+
+	it('never gives two outputs the same part (issue #2345)', function () {
+		// Two signed parts at one expiry. The unsigned part took the first output
+		// and pushed the first signed part onto the second, where the signature
+		// covers it: only the second signed part is left for the first output.
+		const twins = twinParts(770, false, 2);
+		const monitor = restarted(twins, recordedBeforeFix(twins, HEIGHT));
+		expect(offeredOutputs(monitor).map((o) => o.htlcId)).to.deep.equal([
+			2n,
+			0n
+		]);
+		const untouched = { ...offeredOutputs(monitor)[1] };
+
+		monitor.handleFundingSpent(twins.tx, HEIGHT);
+
+		const [first, second] = offeredOutputs(monitor);
+		expect(first.htlcId).to.equal(1n);
+		expectSignedTimeout(twins, first);
+		expect(second).to.deep.equal(untouched);
+		twins.destroy();
+	});
+
+	it('leaves the record alone when no stored signature proves another part (issue #2345)', function () {
+		const twins = twinParts(780, false);
+		const monitor = restarted(twins, recordedBeforeFix(twins, HEIGHT));
+		twins.st.remoteHtlcSignatures = [crypto.randomBytes(64)];
+		const before = serializeChainMonitorState(monitor.getFullState());
+
+		expect(monitor.handleFundingSpent(twins.tx, HEIGHT)).to.deep.equal([]);
+
+		expect(serializeChainMonitorState(monitor.getFullState())).to.equal(before);
+		twins.destroy();
+	});
 
 	it('rebuilds when the default reading trims every output (issue #657)', function () {
 		// The dust refusal judges the DEFAULT reading, and legacy code had no
