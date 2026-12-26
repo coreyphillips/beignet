@@ -3,10 +3,11 @@
  * splice once a close of its channel is 6 deep, the depth that ends a
  * released conversion, and the splice's inclusion is not looked up then
  * either. An import the host still owes keeps the checks going, and so does
- * a reorg that takes the close back. A replaced tip has each splice looked up
- * once more, so one mined again in another block is retracted. A restored
- * channel's host refuses every verify, which is final for the channel in this
- * process: it is asked and reported once, close or none.
+ * a reorg that takes the close back. A tip not known to build on the last one,
+ * taller or not, has each splice looked up once more, so one mined again in
+ * another block is retracted. A restored channel's host refuses every verify,
+ * which is final for the channel in this process: it is asked and reported
+ * once, close or none.
  *
  * The world: device 0's manager and a chain watcher over the retained
  * splice, mined at 20 with a lock depth of 3.
@@ -53,6 +54,7 @@ describe("a closed or restored channel's asset splice is not verified at every b
 	let blockHash: string, retracted: string[];
 	let errors: string[];
 	let refuseVerify: Error | undefined, refuseConfirm: Error | undefined;
+	let heldVerify: Promise<void> | undefined;
 
 	beforeEach(async () => {
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asset-splice-closed-'));
@@ -74,6 +76,7 @@ describe("a closed or restored channel's asset splice is not verified at every b
 		retracted = [];
 		errors = [];
 		refuseVerify = refuseConfirm = undefined;
+		heldVerify = undefined;
 		manager = new ChannelManager({
 			finalOpening: {
 				storage: store,
@@ -81,6 +84,7 @@ describe("a closed or restored channel's asset splice is not verified at every b
 				dualFunding: {
 					verifySpliceFunding: async (): Promise<void> => {
 						verifies++;
+						await heldVerify;
 						if (refuseVerify) throw refuseVerify;
 					},
 					confirmSpliceFunding: async (): Promise<void> => {
@@ -167,14 +171,14 @@ describe("a closed or restored channel's asset splice is not verified at every b
 		);
 		await tick();
 	};
-	/** One block, and what its checks asked. */
+	/** One block, built on the last one unless said, and what its checks asked. */
 	const block = async (
-		height = tip + 1
+		height = tip + 1,
+		linked = height > tip
 	): Promise<{ verifies: number; lookups: number }> => {
 		const before = { verifies, lookups };
 		tip = height;
-		manager.handleNewBlock(tip);
-		backend.newBlock(tip);
+		backend.newBlock(tip, linked);
 		await tick();
 		return {
 			verifies: verifies - before.verifies,
@@ -183,6 +187,7 @@ describe("a closed or restored channel's asset splice is not verified at every b
 	};
 	const none = { verifies: 0, lookups: 0 };
 	const once = { verifies: 1, lookups: 1 };
+	const looked = { verifies: 0, lookups: 1 };
 	/** Mine the close and every block until it is one short of its depth. */
 	const closeBelowDepth = async (): Promise<void> => {
 		closeAt(CLOSED);
@@ -208,43 +213,48 @@ describe("a closed or restored channel's asset splice is not verified at every b
 		expect(available()).to.equal(true);
 	});
 
-	it('retracts the import of a splice a replacement chain mined again at its height, its close still 6 deep, then stops', async () => {
-		await watch();
-		await peerLock();
-		await closeBelowDepth();
-		expect(await block()).to.deep.equal(none);
-		const imported = blockHash;
-		blockHash = 'b1'.repeat(32);
-		expect((await block(tip)).lookups).to.equal(1);
-		expect(retracted).to.deep.equal([imported]);
-		for (let i = 0; i < 3; i++) expect(await block()).to.deep.equal(none);
-		expect(retracted, 'asked once').to.have.length(1);
-		expect(errors).to.deep.equal([]);
-	});
+	for (const [chain, rise] of [
+		['a replacement chain of the same height', 0],
+		['a taller replacement chain', 1]
+	] as const) {
+		it(`retracts the import of a splice ${chain} mined again at its height, its close still 6 deep, then stops`, async () => {
+			await watch();
+			await peerLock();
+			await closeBelowDepth();
+			expect(await block()).to.deep.equal(none);
+			const imported = blockHash;
+			blockHash = 'b1'.repeat(32);
+			expect((await block(tip + rise, false)).lookups).to.equal(1);
+			expect(retracted).to.deep.equal([imported]);
+			for (let i = 0; i < 3; i++) expect(await block()).to.deep.equal(none);
+			expect(retracted, 'asked once').to.have.length(1);
+			expect(errors).to.deep.equal([]);
+		});
 
-	it('checks once more, and retracts nothing, when a replacement chain keeps the splice in its block', async () => {
-		await watch();
-		await peerLock();
-		await closeBelowDepth();
-		await block();
-		expect(await block(tip)).to.deep.equal(once);
-		expect(await block()).to.deep.equal(none);
-		expect(retracted).to.deep.equal([]);
-	});
+		it(`looks the splice up once more, asks nothing and retracts nothing, when ${chain} keeps it in its block`, async () => {
+			await watch();
+			await peerLock();
+			await closeBelowDepth();
+			await block();
+			expect(await block(tip + rise, false)).to.deep.equal(looked);
+			expect(await block()).to.deep.equal(none);
+			expect(retracted).to.deep.equal([]);
+		});
 
-	it('force closes on the splice from the first scan after a reorg takes back a close 6 deep', async () => {
-		await watch();
-		await peerLock();
-		await closeBelowDepth();
-		expect(await block()).to.deep.equal(none);
-		unspent();
-		await block(tip);
-		const { ok, error } = manager.forceClose(
-			Buffer.from(f.id, 'hex'),
-			Buffer.alloc(0)
-		);
-		expect({ ok, error }).to.deep.equal({ ok: true, error: undefined });
-	});
+		it(`force closes on the splice from the first scan after ${chain} takes back a close 6 deep`, async () => {
+			await watch();
+			await peerLock();
+			await closeBelowDepth();
+			expect(await block()).to.deep.equal(none);
+			unspent();
+			await block(tip + rise, false);
+			const { ok, error } = manager.forceClose(
+				Buffer.from(f.id, 'hex'),
+				Buffer.alloc(0)
+			);
+			expect({ ok, error }).to.deep.equal({ ok: true, error: undefined });
+		});
+	}
 
 	it('keeps checking past the depth until the host answers the import it owes, then stops', async () => {
 		refuseConfirm = new Error('Asset splice proofs are not ready to import');
@@ -300,10 +310,7 @@ describe("a closed or restored channel's asset splice is not verified at every b
 			expect(errors).to.deep.equal([refusal.message]);
 			// The inclusion still picks the exit a force close takes.
 			for (let i = 0; i < 3; i++)
-				expect(await block(), 'at tip ' + tip).to.deep.equal({
-					verifies: 0,
-					lookups: 1
-				});
+				expect(await block(), 'at tip ' + tip).to.deep.equal(looked);
 			expect(available()).to.equal(false);
 			await peerLock();
 			closeAt(tip + 1);
@@ -312,6 +319,24 @@ describe("a closed or restored channel's asset splice is not verified at every b
 			expect(verifies, 'asked once').to.equal(1);
 			expect(errors, 'reported once').to.deep.equal([refusal.message]);
 		});
+
+	it('reports a Recovery refusal whose check the close reaching its depth superseded, once', async () => {
+		await watch();
+		await peerLock();
+		closeAt(CLOSED);
+		while (tip - CLOSED + 1 < SPLICE_CONFLICT_DEPTH - 2) await block();
+		refuseVerify = new Error(RECOVERY + ': ' + RECOVERY_TEXT);
+		let answer = (): void => undefined;
+		heldVerify = new Promise<void>((resolve): void => {
+			answer = resolve;
+		});
+		expect(await block(), 'one short of the depth').to.deep.equal(once);
+		expect(await block(), 'at the depth').to.deep.equal(none);
+		answer();
+		await tick();
+		for (let i = 0; i < 2; i++) expect(await block()).to.deep.equal(none);
+		expect(errors).to.deep.equal([refuseVerify.message]);
+	});
 
 	it('asks again at the next block after any other refusal', async () => {
 		refuseVerify = new Error('Asset proofs are syncing');

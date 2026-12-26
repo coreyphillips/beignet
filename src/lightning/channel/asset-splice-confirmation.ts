@@ -39,7 +39,7 @@ export interface IAssetSpliceConfirmation {
 	currentLock(): IWalletSpliceLock | undefined;
 }
 export interface IAssetSpliceConfirmationProvider {
-	/** Check the splice's funding at its block. Asked at each observation until a close of the channel is 6 deep and no import or retraction is owed, and once more when the chain tip is replaced after that. A throw is a refusal, asked again at the next observation; one whose `code` is `ERR_BEIGNET_LN_RECOVERY`, or whose message names it, is final for the channel in this process: it is reported once and no splice of the channel is verified again (#2319). */
+	/** Check the splice's funding at its block. Asked at each observation until a close of the channel is 6 deep and no import or retraction is owed. A throw is a refusal, asked again at the next observation; one whose `code` is `ERR_BEIGNET_LN_RECOVERY`, or whose message names it, is final for the channel in this process: it is reported once and no splice of the channel is verified again (#2319). */
 	verifySpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 	/** At adoption: import the splice's confirmed proofs at the lock block. An answer means the import is done. It is asked again on each start, and at later observations until it answers in this process, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because a newer observation ended the context's `currentLock()` during the call, is asked again at once by that observation, a bounded number of times, or once an asset update in progress ends (#2344). */
 	confirmSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
@@ -91,7 +91,7 @@ interface Entry {
 	/** The last result, and the ticket of the check that proved it. */
 	verified?: { blockHash: string; height: number; ticket: number };
 	mined?: boolean;
-	/** The block the last lookup found the splice in, until the tip is replaced (#2319). */
+	/** The block the last lookup found the splice in, while each new tip is known to build on the last (#2319). */
 	anchored?: { blockHash: string; height: number };
 	sample?: {
 		height: number;
@@ -190,6 +190,13 @@ export class AssetSpliceConfirmationCoordinator {
 					this.recovery.set(id, { error, reported: false });
 			}
 		throw this.recovery.get(id)!.error;
+	}
+	/** Throw the channel's Recovery refusal, the first time only. */
+	private reportRecovery(id: string): void {
+		const held = this.recovery.get(id);
+		if (!held || held.reported) return;
+		held.reported = true;
+		throw held.error;
 	}
 
 	/**
@@ -348,10 +355,9 @@ export class AssetSpliceConfirmationCoordinator {
 		e.sample = undefined;
 		e.mined = false;
 	}
-	/** The blocks found on the old chain no longer stand for the channel's splices. */
-	tipReplaced(id: string): void {
-		for (const e of this.entries.values())
-			if (e.terms.channelId === id) e.anchored = undefined;
+	/** The tip can belong to a replacement chain, which can hold a splice in another block. */
+	tipUnlinked(): void {
+		for (const e of this.entries.values()) e.anchored = undefined;
 	}
 	hasChannel(id: string): boolean {
 		for (const e of this.entries.values())
@@ -480,6 +486,15 @@ export class AssetSpliceConfirmationCoordinator {
 			e.imported !== local.blockHash &&
 			!this.recovery.has(id) &&
 			!this.store.assetSpliceUpdateHead(id).inProgress
+		);
+	}
+	/**
+	 * A closed channel's splice has nothing left to prove, but the claims of
+	 * the close can need an import the host has not answered yet (#2319).
+	 */
+	private closeSettled(e: Entry): boolean {
+		return (
+			!!this.closedAtDepth?.(e.terms.channelId, e.parent) && !this.hostOwed(e)
 		);
 	}
 	private async settled(e: Entry, ticket: number): Promise<void> {
@@ -634,18 +649,13 @@ export class AssetSpliceConfirmationCoordinator {
 			}
 			return;
 		}
-		// A closed channel's splice has nothing left to prove, but the claims of
-		// the close can need an import the host has not answered yet (#2319).
 		// Read at each observation, so a reorg of the close resumes the checks.
-		// A replaced tip can have moved the splice to another block, or made the
-		// recorded close stale, so its block is looked up again first.
-		if (
-			this.closedAtDepth?.(id, e.parent) &&
-			e.anchored?.height === e.sample.height &&
-			!this.hostOwed(e)
-		) {
+		// A tip not known to build on the last one can have moved the splice to
+		// another block, or made the recorded close stale, so its block is
+		// looked up again first.
+		if (e.anchored?.height === e.sample.height && this.closeSettled(e)) {
 			e.verified = undefined;
-			return;
+			return this.reportRecovery(id);
 		}
 		// A failed lookup clears the verified result, so one that fails only
 		// because the tip moved under it is asked again at once, a bounded
@@ -692,6 +702,11 @@ export class AssetSpliceConfirmationCoordinator {
 			this.closedBy?.(id, e.terms.txid + ':' + e.terms.outputIndex)
 		)
 			return;
+		// Found in the same block: the host has nothing new to verify.
+		if (this.closeSettled(e)) {
+			e.verified = undefined;
+			return this.reportRecovery(id);
+		}
 		try {
 			await e.lock.observe(anchor).catch((error): never => {
 				if (fresh()) e.verified = undefined;
@@ -704,11 +719,8 @@ export class AssetSpliceConfirmationCoordinator {
 			await this.settled(e, ticket);
 		} catch (error) {
 			if (!fresh()) return;
-			const held = this.recovery.get(id);
-			if (held && held.error === error) {
-				if (held.reported) return;
-				held.reported = true;
-			}
+			if (this.recovery.get(id)?.error === error)
+				return this.reportRecovery(id);
 			throw error;
 		}
 	}

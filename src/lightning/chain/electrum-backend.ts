@@ -60,7 +60,8 @@ function buildsOn(hex: unknown, hash: string): boolean {
 export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	private electrum: Electrum;
 	private serverGeneration = 0;
-	private headerCallback: ((height: number) => void) | null = null;
+	private headerCallback: ((height: number, linked?: boolean) => void) | null =
+		null;
 	/**
 	 * The header last handed on, by hash, with the callback it went to. The
 	 * callback carries a height alone, and a watcher reads a height at or
@@ -232,7 +233,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	}
 
 	async subscribeToHeaders(
-		onNewBlock: (height: number) => void
+		onNewBlock: (height: number, linked?: boolean) => void
 	): Promise<void> {
 		this.headerCallback = onNewBlock;
 
@@ -274,7 +275,12 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 						const { height, hex } = data[0];
 						if (rollback)
 							this.forwardRollback(this.headerCallback, height, hex);
-						this.forwardHeader(this.headerCallback, height, headerHash(hex));
+						this.forwardHeader(
+							this.headerCallback,
+							height,
+							headerHash(hex),
+							hex
+						);
 					}
 				}
 			};
@@ -295,7 +301,12 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		const stored = electrum.getBlockHeader?.();
 		const header = stored?.hash && stored.height ? stored : result.value;
 		if (header && header.height) {
-			this.forwardHeader(onNewBlock, header.height, header.hash || undefined);
+			this.forwardHeader(
+				onNewBlock,
+				header.height,
+				header.hash || undefined,
+				header.hex
+			);
 		}
 
 		// Auto-start reconnect monitor after successful header subscription
@@ -406,15 +417,19 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	 * watcher started again, or another one) gets the tip, repeat or not.
 	 */
 	private forwardHeader(
-		onNewBlock: (height: number) => void,
+		onNewBlock: (height: number, linked?: boolean) => void,
 		height: number,
-		hash: string | undefined
+		hash: string | undefined,
+		hex: unknown
 	): void {
 		const last = this.lastForwarded;
 		if (last?.onNewBlock === onNewBlock && last.hash === hash) return;
 		this.lastForwarded =
 			hash === undefined ? null : { onNewBlock, height, hash };
-		onNewBlock(height);
+		onNewBlock(
+			height,
+			last?.onNewBlock === onNewBlock && buildsOn(hex, last.hash)
+		);
 	}
 
 	/**

@@ -7940,10 +7940,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly _raisesPending = new Map<string, number>();
 
 	/**
-	 * Forward new block to all active chain monitors.
+	 * Forward new block to all active chain monitors. `linked` says that the
+	 * block is known to build on the last one.
 	 */
-	handleNewBlock(blockHeight: number): ChainAction[] {
+	handleNewBlock(blockHeight: number, linked = false): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
+		if (!linked) this.assetSpliceConfirmation?.tipUnlinked();
 		// First, before anything this block starts, so no check started in
 		// this block sees its own block's increment (#2151 Step 6c2, v1.3
 		// item 1).
@@ -14116,7 +14118,6 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				delete collateral.spentPayoutParent;
 			}
 			this.finalTransport?.invalidateAssetFundingAnchor(hex);
-			this.assetSpliceConfirmation?.tipReplaced(hex);
 		}
 		this.updateFinalDepth(hex);
 	}
