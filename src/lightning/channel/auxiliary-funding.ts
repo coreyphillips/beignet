@@ -579,6 +579,30 @@ export function auxiliaryDustLimit(configured: bigint): bigint {
 		: configured;
 }
 
+/**
+ * The channel parameters of the asset type, given the configured ones: the
+ * dust limit of an asset channel, and no more accepted HTLCs than either
+ * side of an asset channel may hold. The overlay asset opening
+ * (applyAuxiliaryFunding) takes them before the host's maxHtlcs, and so
+ * does a plain final opening between two peers that negotiate asset
+ * conversion (#2359), so that its channel can later convert. The
+ * dual-funded asset opening does not use them: it keeps its configured
+ * dust limit, and applies the host's maxHtlcs where the wallet can splice
+ * asset channels.
+ */
+export function assetTypeChannelConfig<
+	T extends { dustLimitSatoshis: bigint; maxAcceptedHtlcs: number }
+>(config: T): T {
+	return {
+		...config,
+		dustLimitSatoshis: auxiliaryDustLimit(config.dustLimitSatoshis),
+		maxAcceptedHtlcs: Math.min(
+			config.maxAcceptedHtlcs,
+			MAX_AUXILIARY_HTLCS_PER_PARTY
+		)
+	};
+}
+
 /** The type every asset channel has at least: the overlay bit alone. */
 const OVERLAY_CHANNEL_TYPE = ((): Buffer => {
 	const flags = FeatureFlags.empty();
@@ -649,14 +673,10 @@ export function applyAuxiliaryFunding(
 	if (!descriptor.temporaryChannelId.equals(state.temporaryChannelId)) {
 		throw new Error('Invalid asset funding identity');
 	}
+	const asset = assetTypeChannelConfig(state.localConfig);
 	state.localConfig = {
-		...state.localConfig,
-		dustLimitSatoshis: auxiliaryDustLimit(state.localConfig.dustLimitSatoshis),
-		maxAcceptedHtlcs: Math.min(
-			state.localConfig.maxAcceptedHtlcs,
-			MAX_AUXILIARY_HTLCS_PER_PARTY,
-			maxHtlcs
-		)
+		...asset,
+		maxAcceptedHtlcs: Math.min(asset.maxAcceptedHtlcs, maxHtlcs)
 	};
 	state.fundingTaprootMerkleRoot = Buffer.from(
 		descriptor.fundingTaprootMerkleRoot

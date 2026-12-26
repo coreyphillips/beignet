@@ -186,6 +186,8 @@ export function finalTestNode(
 		beforeRestore?: (node: LightningNode) => void;
 		/** #2239, opt-in: the node's funding provider, in place of the stub. */
 		provider?: ProviderOf;
+		/** #2359, opt-in: no `auxiliaryChannels` at all, a wallet without asset channels. */
+		withoutAssets?: boolean;
 	} = {}
 ): IFinalTestNode {
 	const dir = mkdtempSync(join(tmpdir(), 'asset-conversion-node-'));
@@ -236,12 +238,14 @@ export function finalTestNode(
 		fundingProvider,
 		peerStorageEnabled: false,
 		...(options.localFeatures && { localFeatures: options.localFeatures }),
-		auxiliaryChannels: {
-			provider: referenceProvider(),
-			resolveIncoming: () => undefined,
-			...(host && { dualFunding: host }),
-			...options.auxiliary
-		},
+		...(!options.withoutAssets && {
+			auxiliaryChannels: {
+				provider: referenceProvider(),
+				resolveIncoming: (): undefined => undefined,
+				...(host && { dualFunding: host }),
+				...options.auxiliary
+			}
+		}),
 		...(options.beforeRestore && { beforeRestore: options.beforeRestore })
 	});
 	const errors: string[] = [];
