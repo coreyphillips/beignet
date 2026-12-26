@@ -308,6 +308,26 @@ describe('Reverse swap provider on LightningNode (issue #737)', function () {
 		}
 	});
 
+	it("quotes the funding at the funding provider's price (issue #2263)", async function () {
+		const s = scene(94);
+		const rates: number[] = [];
+		Object.assign(s.fp, {
+			quoteFundingFee: async (
+				_address: string,
+				_amountSats: bigint,
+				satsPerByte: number
+			): Promise<bigint> => {
+				rates.push(satsPerByte);
+				return 777n;
+			}
+		});
+		await s.bob.startSwapProvider();
+		const ack = await createSwap(s, clientSwap());
+		expect(ack.accepted, ack.reasonText).to.equal(true);
+		expect(ack.terms!.minerFeeSat).to.equal(777n);
+		expect(rates).to.deep.equal([2]);
+	});
+
 	it('funds after the client pays the hold invoice and settles on the claim', async function () {
 		const s = scene(1);
 		await s.bob.startSwapProvider();

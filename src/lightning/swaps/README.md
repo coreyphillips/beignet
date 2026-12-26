@@ -214,7 +214,12 @@ even types required, odd optional):
 | `SWAP_SUBMARINE_CREATE` (54) / `SWAP_SUBMARINE_CREATE_ACK` (55) | the submarine direction (issue #743): the client's payment hash, refund key, its own invoice for the on-chain amount minus the fee, the on-chain amount and fee ceiling; the swap id, the provider's claim key, refund height, contract script and address, every amount, the depth the funding must reach before the provider pays, the deadline for funding and, informationally, the absolute expiry ceiling the provider's payment is bound by. Quote and status carry `direction`; `SwapWireState` gained the submarine states 12 to 19. |
 
 The client receives exactly `onchainAmountSat`; the invoice is that plus
-`totalFeeSat` (flat + ppm + the quoted funding miner fee). The swap id is
+`totalFeeSat` (flat + ppm + the quoted funding miner fee). The miner fee is
+the wallet's own price of the funding at the estimated rate, over the coins it
+would spend now (`IFundingProvider.quoteFundingFee`), so it depends on the
+wallet's coins and its `coinSelectPreference`. `fundingVbytesEstimate` (200 vB)
+is used only when the wallet has no price. A rate the wallet refuses to send
+at refuses the quote and the create. The swap id is
 derived from the peer and the hash, so an identical repeated create returns
 the same ack and any other reuse of a hash is refused. A create is also
 refused (`RATE_LIMITED`) while its peer has `maxCreatedPerPeer` (default 4)
@@ -239,9 +244,13 @@ CREATED  record inserted, then the hold invoice minted with a final CLTV of
 HELD     the COMPLETE committed set admitted through validateReverseSwapAdmission,
          the sweeper's cancel height checked against the refund height, exposure
          re-checked; a partial MPP set never funds
-FUNDING  attempt counted, then the funding transaction built by the wallet,
-         verified to pay the contract exactly, then its bytes recorded; a row
-         with bytes never builds a second transaction
+FUNDING  attempt counted, then the funding transaction built by the wallet at
+         the quoted rate, verified to pay the contract exactly, then its bytes
+         recorded; a row with bytes never builds a second transaction. A live
+         estimate over maxFundingRateMultiple (default 2, node config
+         swaps.timeouts) times the quoted rate fails the swap instead. That
+         estimate is read before maxFeeRateSatPerVbyte caps it, and a quote
+         already past the bound is refused
 FUNDING_BROADCAST inputs pledged, bytes broadcast (retried per block on failure)
 FUNDED   funding confirmed to fundingConfirmations
 CLAIMED  a claim spend with a verified preimage at ANY depth, mempool included;
@@ -307,7 +316,8 @@ once (`startSwapProvider`).
 
 Residual risks an operator accepts: a reorg deeper than
 `resolutionConfirmations` after REFUNDED; a funding transaction stuck under
-fee with no replacement; a chain stall long enough that the sweeper's cancel
+fee with no replacement; a wallet whose coins change between the quote and
+the build, whose funding can then cost more than was quoted; a chain stall long enough that the sweeper's cancel
 height arrives before the refund resolves (bounded by the admission margins,
 never eliminated); no fee estimate fails quotes closed rather than guessing.
 

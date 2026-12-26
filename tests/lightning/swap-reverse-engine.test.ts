@@ -16,6 +16,7 @@ import { BeignetCustomSubtype } from '../../src/lightning/message/custom';
 import { Network } from '../../src/lightning/invoice/types';
 import {
 	IReverseSwapProviderConfig,
+	IReverseSwapProviderDeps,
 	ISwapCreateAck,
 	ISwapQuote,
 	ISwapRecord,
@@ -545,9 +546,11 @@ describe('Reverse swap provider engine (issue #737)', function () {
 		it('keeps the terms of a swap created before the minimum and builds it at the rate its miner fee gives', async function () {
 			// Rows a build before #2249 wrote: the rate on the 200 vB estimate,
 			// the invoice at that price, and no rate. The issue's case at
-			// 1 sat/vB, and 3 sat/vB, where the miner fee alone gives the rate.
+			// 1 sat/vB, and 2.5 and 3 sat/vB, where the miner fee alone gives the
+			// rate.
 			for (const [rate, minerFeeSat] of [
 				[1, 200n],
+				[2.5, 500n],
 				[3, 600n]
 			] as const) {
 				const { h, rates } = await floorHarness(rate);
@@ -635,6 +638,182 @@ describe('Reverse swap provider engine (issue #737)', function () {
 			} finally {
 				exposureCheck.restore();
 			}
+		});
+	});
+
+	describe("the wallet's price of the funding, and the quoted rate (issue #2263)", function () {
+		type TQuoteFundingFee = NonNullable<
+			IReverseSwapProviderDeps['quoteFundingFee']
+		>;
+
+		/** A harness that records the rate of each build. */
+		async function pricedHarness(
+			quoteFundingFee: TQuoteFundingFee,
+			config: Partial<IReverseSwapProviderConfig> = {}
+		): Promise<{ h: ISwapHarness; rates: number[] }> {
+			const wallet = new FakeWallet();
+			const rates: number[] = [];
+			const h = await harness({
+				wallet,
+				config,
+				deps: {
+					quoteFundingFee,
+					fundOutput: (address, amountSat, rate) => {
+						rates.push(rate);
+						return wallet.fundOutput(address, amountSat, rate);
+					}
+				}
+			});
+			return { h, rates };
+		}
+
+		/** Create at the current rate, move the live estimate, then pay the hold. */
+		async function payAt(
+			h: ISwapHarness,
+			liveRate: number | null
+		): Promise<ISwapRecord> {
+			const swap = clientSwap();
+			const ack = await create(h, swap);
+			expect(ack.accepted, ack.reasonText).to.equal(true);
+			h.feeRate = liveRate;
+			const r = record(h, swap);
+			h.holds.hold(
+				swap.paymentHash,
+				BigInt(r.invoiceMsat),
+				r.refundHeight + 60
+			);
+			await settle();
+			return record(h, swap);
+		}
+
+		it('charges the wallet price at quote and create, asked of a P2WSH output', async function () {
+			const asked: Array<Parameters<TQuoteFundingFee>> = [];
+			const { h } = await pricedHarness(async (...args) => {
+				asked.push(args);
+				return 442n;
+			});
+			const q = await quote(h);
+			expect(q.minerFeeSat).to.equal(442n);
+			expect(q.totalFeeSat).to.equal(100n + 100n + 442n);
+			const ack = await create(h, clientSwap());
+			expect(ack.terms!.minerFeeSat).to.equal(442n);
+			expect(ack.terms!.totalFeeSat).to.equal(642n);
+			expect(asked).to.have.length(2);
+			for (const [address, amountSat, rate] of asked) {
+				const script = bitcoin.address.toOutputScript(
+					address,
+					bitcoin.networks.regtest
+				);
+				expect(script).to.have.length(ack.terms!.outputScript.length);
+				expect(script[0]).to.equal(ack.terms!.outputScript[0]);
+				expect(amountSat).to.equal(AMOUNT);
+				expect(rate).to.equal(2);
+			}
+		});
+
+		it('quotes the fixed estimate when the wallet has no price or throws', async function () {
+			for (const price of [
+				async (): Promise<null> => null,
+				async (): Promise<bigint> => 0n,
+				async (): Promise<bigint> => {
+					throw new Error('wallet not loaded');
+				}
+			]) {
+				const { h } = await pricedHarness(price);
+				expect((await quote(h)).minerFeeSat).to.equal(400n);
+			}
+		});
+
+		it('refuses the quote and the create at a rate the wallet refuses, writing nothing', async function () {
+			const { h } = await pricedHarness(async () => 'refused');
+			for (const answer of [await quote(h), await create(h, clientSwap())]) {
+				expect(answer.accepted).to.equal(false);
+				expect(answer.reason).to.equal(SwapRefusalReason.CHAIN_UNAVAILABLE);
+				expect(answer.reasonText).to.equal('no usable funding rate');
+			}
+			expect(h.ledger.list()).to.have.length(0);
+			expect(h.holds.invoices.size).to.equal(0);
+		});
+
+		it('builds at the quoted rate while the live rate is within the bound', async function () {
+			for (const live of [1, 1.9, 2, 3, 4, null]) {
+				const { h, rates } = await pricedHarness(async () => 442n);
+				const r = await payAt(h, live);
+				expect(r.state, `live ${live}`).to.equal('FUNDING_BROADCAST');
+				expect(rates, `live ${live}`).to.deep.equal([2]);
+			}
+		});
+
+		it('fails the swap and cancels its hold, building nothing, once the live rate is past the bound', async function () {
+			for (const [config, live] of [
+				[{}, 4.1],
+				[{ maxFundingRateMultiple: 1 }, 2.1]
+			] as const) {
+				const { h, rates } = await pricedHarness(async () => 442n, config);
+				const r = await payAt(h, live);
+				expect(r.state).to.equal('FAILED');
+				expect(r.failureReason).to.equal(
+					`funding rate moved from 2 to ${live} sat/vB since the quote`
+				);
+				expect(r.holdCancelReason).to.equal('funding_rate_moved');
+				expect(rates).to.deep.equal([]);
+				expect(h.chain.broadcasts).to.have.length(0);
+				expect(h.holds.cancelled).to.deep.equal([r.paymentHashHex]);
+				expect(names(h)).to.include('swap:failed');
+			}
+		});
+
+		it('fails the swap on a live rate the fee cap would bring back inside the bound', async function () {
+			const { h, rates } = await pricedHarness(async () => 442n);
+			h.feeRate = 100;
+			const r = await payAt(h, 400);
+			expect(r.state).to.equal('FAILED');
+			expect(r.failureReason).to.equal(
+				'funding rate moved from 100 to 400 sat/vB since the quote'
+			);
+			expect(rates).to.deep.equal([]);
+			expect(h.holds.cancelled).to.deep.equal([r.paymentHashHex]);
+		});
+
+		it('quotes at the fee cap only while the live rate is within the bound of it', async function () {
+			const { h, rates } = await pricedHarness(async () => 442n);
+			h.feeRate = 400;
+			expect((await payAt(h, 400)).state).to.equal('FUNDING_BROADCAST');
+			expect(rates).to.deep.equal([200]);
+			h.feeRate = 401;
+			for (const answer of [await quote(h), await create(h, clientSwap())]) {
+				expect(answer.accepted).to.equal(false);
+				expect(answer.reason).to.equal(SwapRefusalReason.CHAIN_UNAVAILABLE);
+			}
+		});
+
+		it('judges the rate again before a build it retries', async function () {
+			const { h, rates } = await pricedHarness(async () => 442n);
+			h.wallet.failBuilds = 1;
+			const first = await payAt(h, 2);
+			expect(first.state).to.equal('FUNDING');
+			h.feeRate = 5;
+			await h.engine.onBlock(1001);
+			expect(h.ledger.get(first.id)!.state).to.equal('FAILED');
+			expect(rates).to.deep.equal([2]);
+			expect(h.holds.cancelled).to.deep.equal([first.paymentHashHex]);
+		});
+
+		it('refuses a bound that would fail a swap at its own rate', async function () {
+			for (const maxFundingRateMultiple of [0.9, NaN]) {
+				let thrown: unknown;
+				await harness({ config: { maxFundingRateMultiple } }).catch((err) => {
+					thrown = err;
+				});
+				expect(String(thrown)).to.match(/maxFundingRateMultiple/);
+			}
+		});
+
+		it('reads a bound passed as undefined as the default', async function () {
+			const h = await harness({
+				config: { maxFundingRateMultiple: undefined }
+			});
+			expect(h.engine.config.maxFundingRateMultiple).to.equal(2);
 		});
 	});
 

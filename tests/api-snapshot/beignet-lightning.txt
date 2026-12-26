@@ -6940,6 +6940,7 @@ method node.IFundingProvider.keepSponsorCoins?(rule: () => node.ISponsorCoinRule
 method node.IFundingProvider.pledgeTransactionInputs?(txHex: string): Promise<void>
 method node.IFundingProvider.prepareFixedOutputFees?(request: wallet.IFixedOutputFeePreparationRequest): Promise<wallet.IFixedOutputFeePreparation | undefined>
 method node.IFundingProvider.quoteDualFundingMax?(feeratePerKw: number): { fundingSatoshis: bigint; spendableSats: bigint; feeSats: bigint; inputCount: number; }
+method node.IFundingProvider.quoteFundingFee?(address: string, amountSats: bigint, satsPerByte: number): Promise<bigint | 'refused' | null>
 method node.IFundingProvider.quoteSpliceIn?(feeratePerKw: number, taprootSharedInput?: boolean): { spendableSats: bigint; feeSats: bigint; maxAmountSats: bigint; inputCount: number; }
 method node.IFundingProvider.releaseFixedOutputFeeCoins?(): Promise<boolean>
 method node.IFundingProvider.releaseInputPledges?(outpoints: Array<{ txid: string; vout: number; }>): Promise<void>
@@ -7317,7 +7318,7 @@ property node.ISwapNodeConfig.enabled?: boolean
 property node.ISwapNodeConfig.exposure?: Partial<swaps.ISwapExposurePolicy>
 property node.ISwapNodeConfig.fee?: { flatFeeSat?: bigint; feePpm?: number; }
 property node.ISwapNodeConfig.submarine?: { enabled?: boolean; refundDeltaBlocks?: number; minRefundDeltaBlocks?: number; maxRefundDeltaBlocks?: number; claimSafetyBlocks?: number; resolutionSafetyBlocks?: number; routeCltvBudgetBlocks?: number; paymentMaxFeePpm?: number; claimBumpIntervalBlocks?: number; minInvoiceExpirySeconds?: number; maxUnpaidSwaps?: number; }
-property node.ISwapNodeConfig.timeouts?: { refundDeltaBlocks?: number; minRefundDeltaBlocks?: number; maxRefundDeltaBlocks?: number; fundingSafetyBlocks?: number; resolutionSafetyBlocks?: number; invoiceExpirySeconds?: number; maxFeeRateSatPerVbyte?: number; refundBumpIntervalBlocks?: number; maxFundingAttempts?: number; maxCreatedPerPeer?: number; maxUnpaidSwaps?: number; }
+property node.ISwapNodeConfig.timeouts?: { refundDeltaBlocks?: number; minRefundDeltaBlocks?: number; maxRefundDeltaBlocks?: number; fundingSafetyBlocks?: number; resolutionSafetyBlocks?: number; invoiceExpirySeconds?: number; maxFeeRateSatPerVbyte?: number; refundBumpIntervalBlocks?: number; maxFundingAttempts?: number; maxFundingRateMultiple?: number; maxCreatedPerPeer?: number; maxUnpaidSwaps?: number; }
 interface node.IUtxoSelectionOpts
 property node.IUtxoSelectionOpts.allowTopUp?: boolean
 property node.IUtxoSelectionOpts.utxos?: Array<{ txid: string; vout: number; }>
@@ -10189,6 +10190,7 @@ property swaps.IReverseSwapProviderConfig.invoiceExpirySeconds: number
 property swaps.IReverseSwapProviderConfig.maxCreatedPerPeer: number
 property swaps.IReverseSwapProviderConfig.maxFeeRateSatPerVbyte: number
 property swaps.IReverseSwapProviderConfig.maxFundingAttempts: number
+property swaps.IReverseSwapProviderConfig.maxFundingRateMultiple: number
 property swaps.IReverseSwapProviderConfig.maxRefundDeltaBlocks: number
 property swaps.IReverseSwapProviderConfig.maxRequestsPerSecond: number
 property swaps.IReverseSwapProviderConfig.maxUnpaidSwaps: number
@@ -10221,6 +10223,7 @@ method swaps.IReverseSwapProviderDeps.onHeld(cb: (event: { paymentHash: Buffer; 
 method swaps.IReverseSwapProviderDeps.onHoldCancelled(cb: (event: { paymentHash: Buffer; reason: string; }) => void): () => void
 property swaps.IReverseSwapProviderDeps.peers: directFunding.IDfPeerMessaging
 method swaps.IReverseSwapProviderDeps.pledge?(txHex: string): Promise<void> | void
+method swaps.IReverseSwapProviderDeps.quoteFundingFee?(address: string, amountSat: bigint, feeRateSatPerVbyte: number): Promise<bigint | 'refused' | null>
 method swaps.IReverseSwapProviderDeps.refundDestinationScript(): Buffer
 method swaps.IReverseSwapProviderDeps.releasePledges?(txHex: string): Promise<void> | void
 property swaps.IReverseSwapProviderDeps.resolver: swaps.SwapChainResolver
@@ -11303,6 +11306,7 @@ method wallet.IWalletLike.freezeUtxo?(params: { txid: string; index: number; tag
 method wallet.IWalletLike.freezeUtxoIfUnfrozen?(params: { txid: string; index: number; tag?: string; }): Promise<IResult>
 method wallet.IWalletLike.getAddressFromScriptHash?(hash: string): { address: string; path: string; publicKey: string; } | undefined
 method wallet.IWalletLike.getChangeAddress?(addressType?: beignet#EAddressType): Promise<IResult>
+method wallet.IWalletLike.getFeeInfo?(params: { satsPerByte?: number; transaction?: { outputs: Array<{ address: string; value: number; index: number; }>; }; }): IResult
 method wallet.IWalletLike.getPrivateKey?(path: string): string
 property wallet.IWalletLike.id?: string
 method wallet.IWalletLike.importSignedPsbt?(signed: string, unsigned?: string): IResult
@@ -11328,6 +11332,7 @@ method wallet.WalletFundingProvider.keepSponsorCoins(rule: () => node.ISponsorCo
 method wallet.WalletFundingProvider.pledgeTransactionInputs(txHex: string): Promise<void>
 method wallet.WalletFundingProvider.prepareFixedOutputFees(request: wallet.IFixedOutputFeePreparationRequest): Promise<wallet.IFixedOutputFeePreparation | undefined>
 method wallet.WalletFundingProvider.quoteDualFundingMax(feeratePerKw: number): { fundingSatoshis: bigint; spendableSats: bigint; feeSats: bigint; inputCount: number; }
+method wallet.WalletFundingProvider.quoteFundingFee(address: string, amountSats: bigint, satsPerByte: number): Promise<bigint | 'refused' | null>
 method wallet.WalletFundingProvider.quoteSpliceIn(feeratePerKw: number, taprootSharedInput?: boolean): { spendableSats: bigint; feeSats: bigint; maxAmountSats: bigint; inputCount: number; }
 method wallet.WalletFundingProvider.releaseFixedOutputFeeCoins(): Promise<boolean>
 method wallet.WalletFundingProvider.releaseInputPledges(outpoints: Array<{ txid: string; vout: number; }>): Promise<void>
