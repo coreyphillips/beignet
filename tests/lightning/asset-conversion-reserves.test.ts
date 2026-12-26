@@ -37,6 +37,7 @@ import {
 } from './helpers/conversion-funding';
 import { adoptBoth, lockRunOf } from './helpers/conversion-lock';
 import {
+	abandoned,
 	agreeOnTerms,
 	conversionPair,
 	startConversion,
@@ -289,6 +290,35 @@ describe('One reserve rule for a conversion (#2365)', function () {
 			untouched(p);
 		});
 
+		// The candidate's capacity: the opener's 60 000 sat contribution raises
+		// the acceptor's reserve from 1400 to 2000 sat, its balance unchanged.
+		const RAISED = CAPACITY + 60_000n;
+		const RAISED_RESERVE = finalFundingReserveSats(RAISED, POLICY, true);
+
+		it(`refuses at the start terms whose contribution raises the acceptor's reserve past it, before any host verifies them (${label})`, async () => {
+			const p = await conversionPair(s, 'plain', {
+				terms: { ...FIT_TERMS, acceptorSats: Number(RESERVE_MSAT / 1000n) }
+			});
+			agreeOnTerms(p, { contributions: { opener: '60000', acceptor: '0' } });
+			expect(await startOutcome(p, I)).to.equal(BELOW_RESERVE);
+			await p.settle();
+			expect(
+				p.hostLog.map((c) => c.side + ':' + c.name),
+				'host calls'
+			).to.deep.equal([I + ':conversionTerms']);
+			expect(p.broadcasts, 'broadcasts').to.deep.equal([[], []]);
+			for (const i of [0, 1] as const)
+				expect(kindsOf(p, i), 'side ' + i + ' records').to.deep.equal([]);
+		});
+
+		it(`starts with terms that keep the acceptor at its reserve on the raised capacity (${label})`, async () => {
+			const p = await conversionPair(s, 'plain', {
+				terms: { ...FIT_TERMS, acceptorSats: Number(RAISED_RESERVE) }
+			});
+			agreeOnTerms(p, { contributions: { opener: '60000', acceptor: '0' } });
+			expect(await startOutcome(p, I)).to.equal('started');
+		});
+
 		it(`converts and adopts once a payment puts the acceptor at its reserve (${label})`, async () => {
 			const p = plainTypePair(s, 0, 6, { ...FIT_TERMS, acceptorSats: 0 });
 			// 8000 sat to the acceptor, above its 1400 sat reserve.
@@ -372,6 +402,78 @@ describe('One reserve rule for a conversion (#2365)', function () {
 			expect(await startOutcome(p, I)).to.equal(BELOW_RESERVE);
 			await p.settle();
 			untouched(p);
+		});
+
+		it(`refuses at the responder a responder below its own reserve, before its host hears of it, and the initiator ends with its text (${label})`, async () => {
+			// Each side holds itself to v2ReserveWeKeep and its peer to the
+			// lower v2ReserveWeEnforce, so below 54 600 sat of capacity the
+			// initiator's start can pass where the responder's refuses. The
+			// responder's reader alone is lowered to stand for that band.
+			const p = await conversionPair(s, 'plain');
+			agreeOnTerms(p);
+			const R = (1 - I) as 0 | 1;
+			const real = branchReaders.finalBranchReaders;
+			sinon
+				.stub(branchReaders, 'finalBranchReaders')
+				.callsFake((storage: Parameters<typeof real>[0]) => {
+					const r = real(storage);
+					const store = storage as SqliteStorage;
+					if (
+						!r ||
+						store.loadFinalOpening(p.id)?.isInitiator !== (p.opener === R)
+					)
+						return r;
+					return {
+						...r,
+						assetConversionParent: (
+							id: string,
+							digest?: string
+						): ReturnType<typeof r.assetConversionParent> => {
+							const parent = r.assetConversionParent(id, digest);
+							const { terms } = store.loadFinalOpeningSession(id)!;
+							const below =
+								finalFundingReserveSats(parent.parentValueSats, terms, true) *
+									1000n +
+								(parent.opener
+									? finalFunderCostMsat(
+											{
+												...terms,
+												commitmentFeeratePerKw: parent.commitmentFeeratePerKw
+											},
+											[]
+									  )
+									: 0n) -
+								1n;
+							return {
+								...parent,
+								localBalanceMsat: below,
+								remoteBalanceMsat: parent.parentValueSats * 1000n - below
+							};
+						}
+					};
+				});
+			expect(
+				await startOutcome(p, I),
+				'the initiator sends its terms'
+			).to.equal('started');
+			await p.settle();
+			expect(
+				p.hostLog.filter((c) => c.side === R).map((c) => c.name),
+				"the responder's host"
+			).to.deep.equal([]);
+			expect(
+				p.hostLog.filter((c) => c.side === I).map((c) => c.name),
+				"the initiator's host"
+			).to.deep.equal([
+				'conversionTerms',
+				'verifyConversionTerms',
+				'abandonConversion'
+			]);
+			expect(abandoned(p, I), 'the initiator ends with the text').to.deep.equal(
+				[BELOW_RESERVE]
+			);
+			expect(p.broadcasts, 'broadcasts').to.deep.equal([[], []]);
+			expect(kindsOf(p, R), 'the responder records').to.deep.equal([]);
 		});
 	}
 });

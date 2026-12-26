@@ -4220,6 +4220,7 @@ export class AssetConversionTransport {
 				Date.now()
 			);
 			if (failure) throw new Error(failure);
+			this.candidateReserves(id, parent, terms);
 			a.terms = terms;
 			a.bytes = Buffer.from(JSON.stringify(terms), 'utf8');
 			a.digest = assetConversionBytesDigest(a.bytes);
@@ -4820,6 +4821,7 @@ export class AssetConversionTransport {
 				Date.now()
 			);
 			if (failure) throw new Error(failure);
+			this.candidateReserves(a.id, parent, a.terms!);
 			// The peer initiates, so its role names the id.
 			if (
 				!attemptId(
@@ -6603,8 +6605,12 @@ export class AssetConversionTransport {
 	/**
 	 * Both sides of the parent at their channel reserve, the opener after its
 	 * commitment fee and anchors (#2365), before anything is signed or
-	 * funded: the layout, the adoption and every asset update round hold the
-	 * same rule, so a channel that fails it here would be refused later.
+	 * funded. The layout, the adoption and every asset update round hold the
+	 * same rule on the candidate. A parent below it is refused here even
+	 * where the trade or a contribution would lift that side to its reserve
+	 * on the candidate: a fresh channel converts once a payment puts its
+	 * acceptor at its reserve. The candidate's own reserves are checked once
+	 * the terms are known.
 	 */
 	private reserves(id: string, parent: IAssetConversionParent): void {
 		const { terms } = this.runtime!.storage.loadFinalOpeningSession(id)!;
@@ -6624,6 +6630,46 @@ export class AssetConversionTransport {
 		}
 	}
 
+	/**
+	 * The terms' first commitment held to the same rule at the candidate's
+	 * capacity, the parent's value plus both contributions (#2365), so a
+	 * trade or a contribution that leaves a side below its reserve is also
+	 * refused at the start, with its text, before this side's host verifies
+	 * the terms. Check 12 holds the same numbers: check 1 binds the layout's
+	 * first commitment to the terms', and check 6 its capacity.
+	 */
+	private candidateReserves(
+		id: string,
+		parent: IAssetConversionParent,
+		t: IAssetConversionTerms
+	): void {
+		const { terms } = this.runtime!.storage.loadFinalOpeningSession(id)!;
+		const balance = t.firstCommitment.balanceMsat;
+		try {
+			validateBothFinalReserves(
+				parent.parentValueSats +
+					BigInt(t.contributions.opener) +
+					BigInt(t.contributions.acceptor),
+				{
+					...terms,
+					commitmentFeeratePerKw: t.firstCommitment.commitmentFeeratePerKw
+				},
+				{
+					localBalanceMsat: BigInt(
+						parent.opener ? balance.opener : balance.acceptor
+					),
+					remoteBalanceMsat: BigInt(
+						parent.opener ? balance.acceptor : balance.opener
+					)
+				},
+				[],
+				parent.opener
+			);
+		} catch {
+			throw new Error(BELOW_RESERVE);
+		}
+	}
+
 	/** The engine's checks of the attempt's terms against the parent now. */
 	private recheck(a: IAttempt, parent: IAssetConversionParent): void {
 		const failure = assetConversionTermsFailure(
@@ -6632,6 +6678,7 @@ export class AssetConversionTransport {
 			Date.now()
 		);
 		if (failure) throw new Error(failure);
+		this.candidateReserves(a.id, parent, a.terms!);
 	}
 
 	private expectation(
