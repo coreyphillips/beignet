@@ -51,7 +51,7 @@ import {
 	type IAssetSpliceLayout,
 	type verifyAssetSpliceCandidate
 } from './asset-splice-manifest';
-import { validateFinalSpliceReserves } from './final-commitment-reserve';
+import { validateBothFinalReserves } from './final-commitment-reserve';
 import {
 	buildAssetSpliceCommitment,
 	type IFinalCommitmentType
@@ -433,14 +433,14 @@ export class AssetSpliceSignatureRound {
 					deriveLightningKeys(root, 1).nodePublicKey,
 					Buffer.from(this.session.peer, 'hex')
 				) < 0);
+		// Both sides, as every asset update round holds them (#2374).
 		const ledger = this.balances('candidate', 'local');
-		validateFinalSpliceReserves(
+		validateBothFinalReserves(
 			BigInt(tx.outs[this.candidate.fundingIndex].value),
 			this.commitmentTerms,
 			ledger,
 			ledger.htlcs,
-			this.opening.isInitiator,
-			this.candidate.outputOwners
+			this.opening.isInitiator
 		);
 	}
 	private readonly first: boolean;

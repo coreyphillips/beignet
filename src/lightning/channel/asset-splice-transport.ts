@@ -55,6 +55,9 @@ import type { IAssetSpliceConfirmationProvider } from './asset-splice-confirmati
 import type { IChannelManagerConfig } from './channel-manager';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import { MAX_SPLICE_FEERATE_PERKW } from './splice-weight';
+import { validateBothFinalReserves } from './final-commitment-reserve';
+import type { IFinalOpeningTerms } from './final-opening-commitment';
+import { readUpdateHtlc } from './asset-splice-update-ledger';
 
 export type AssetSpliceHost = IAssetSplicePlanner &
 	IAssetSpliceSigningHost &
@@ -113,6 +116,45 @@ type Begin = {
 	depth: number;
 };
 type ParentBinding = Pick<Begin, 'parent' | 'root' | 'state' | 'priorDigest'>;
+/** An asset splice's refusal of a candidate that breaks the reserve rule (#2374). */
+export const ASSET_SPLICE_RESERVE_TEXT =
+	'Asset splice requires both sides at their channel reserve';
+
+/**
+ * Both sides of an asset splice's candidate at their channel reserve, the
+ * opener after its commitment fee and anchors with the parent's HTLCs
+ * (#2374): the parent's balances moved by each side's contribution, at the
+ * capacity the two contributions give. Every asset update round holds the
+ * candidate to the same rule, so a splice that breaks it would leave a
+ * channel that can no longer move. Throws the shared rule's text.
+ */
+export function validateAssetSpliceReserves(
+	parentValueSats: bigint,
+	terms: Pick<
+		IFinalOpeningTerms,
+		| 'localDustLimitSatoshis'
+		| 'remoteDustLimitSatoshis'
+		| 'commitmentFeeratePerKw'
+	>,
+	parent: { localBalanceMsat: bigint; remoteBalanceMsat: bigint },
+	contributions: { localSats: bigint; peerSats: bigint },
+	htlcs: readonly { amountMsat: bigint }[],
+	localIsOpener: boolean
+): void {
+	validateBothFinalReserves(
+		parentValueSats + contributions.localSats + contributions.peerSats,
+		terms,
+		{
+			localBalanceMsat:
+				parent.localBalanceMsat + contributions.localSats * 1000n,
+			remoteBalanceMsat:
+				parent.remoteBalanceMsat + contributions.peerSats * 1000n
+		},
+		htlcs,
+		localIsOpener
+	);
+}
+
 type FundingParent = ParentBinding & {
 	txid: string;
 	opening: boolean;
@@ -731,6 +773,65 @@ export class AssetSpliceTransport {
 		};
 		return s.ctx;
 	}
+	/**
+	 * Throws ASSET_SPLICE_RESERVE_TEXT when the candidate the two
+	 * contributions make breaks the reserve rule (#2374), from the parent's
+	 * secured state as the signature round reads it: the state's member on
+	 * the parent, else the adopted splice's candidate, else the opening's
+	 * contributions. A parent this cannot read is left to the later checks.
+	 */
+	private reserves(id: string, b: Begin, init: Buffer, ack: Buffer): void {
+		const opening = this.store.loadFinalDaemonOpening(id);
+		if (!opening) return;
+		const request = decodeSpliceMessage(init),
+			reply = decodeSpliceAckMessage(ack);
+		const parent = Transaction.fromHex(b.parent.fundingTxHex);
+		const txid = parent.getId(),
+			index = b.parent.fundingOutputIndex;
+		const state = BigInt(b.state);
+		const ledger =
+			state > 0n
+				? assetUpdateHistory(this.store, id).states.get(state)
+				: undefined;
+		if (state > 0n && !ledger) return;
+		const members = ledger
+			? assetUpdateFundingMembers(this.store, id, ledger)
+			: [this.store.loadAdoptedAssetSpliceReceipt(id)?.candidate];
+		const member = members.find(
+			(m): boolean => m?.fundingTxid === txid && m.outputIndex === index
+		);
+		if (ledger && !member) return;
+		const balances = member
+			? {
+					localBalanceMsat: BigInt(member.localRecovery.localBalanceMsat),
+					remoteBalanceMsat: BigInt(member.localRecovery.remoteBalanceMsat)
+			  }
+			: {
+					localBalanceMsat:
+						BigInt(opening.candidate.localContributionSats) * 1000n,
+					remoteBalanceMsat:
+						BigInt(opening.candidate.remoteContributionSats) * 1000n
+			  };
+		const [ours, theirs] = b.initiator
+			? [request.relativeSatoshis, reply.relativeSatoshis]
+			: [reply.relativeSatoshis, request.relativeSatoshis];
+		try {
+			validateAssetSpliceReserves(
+				BigInt(parent.outs[index].value),
+				{
+					...opening.session.terms,
+					commitmentFeeratePerKw:
+						ledger?.feerate ?? opening.session.terms.commitmentFeeratePerKw
+				},
+				balances,
+				{ localSats: BigInt(ours), peerSats: BigInt(theirs) },
+				(ledger?.htlcs ?? []).map(readUpdateHtlc),
+				opening.candidate.isInitiator
+			);
+		} catch {
+			throw new Error(ASSET_SPLICE_RESERVE_TEXT);
+		}
+	}
 	private sendOnce(
 		id: string,
 		s: Live,
@@ -1038,6 +1139,9 @@ export class AssetSpliceTransport {
 			}
 		}
 		if (b.initiator && init) this.sendOnce(id, s, 'init', M.SPLICE, init);
+		// Both contributions are known from here: the acceptor refuses before
+		// its splice_ack goes, the initiator before the layout (#2374).
+		if (init && ack) this.reserves(id, b, init, ack);
 		if (!b.initiator && ack) this.sendOnce(id, s, 'ack', M.SPLICE_ACK, ack);
 		if (!init || !ack) return;
 		const session = this.store.loadFinalOpeningSession(id)!,
