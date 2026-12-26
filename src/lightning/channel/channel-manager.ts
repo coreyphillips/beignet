@@ -12,6 +12,7 @@ import {
 } from './asset-close-transport';
 import { completeAssetCloseHost } from './asset-close-provider';
 import { assetCloseNegotiated } from '../features/asset-close';
+import { assetConversionNegotiated } from '../features/asset-conversion';
 import {
 	channelTypeRecordsOf,
 	currentKindOf,
@@ -315,6 +316,7 @@ import type {
 import {
 	MAX_AUXILIARY_FUNDING_DATA_BYTES,
 	applyAuxiliaryFunding,
+	assetTypeChannelConfig,
 	auxiliaryCarrierError,
 	auxiliaryDustLimit,
 	validateAuxiliaryFunding
@@ -13112,15 +13114,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 		if (asset)
 			this.assetOpening!.contribution(peerPubkey, true, params.fundingSatoshis);
+		const convertible =
+			final && !asset && this.convertibleOpening(peerPubkey, channelType);
 		// openChannelV2 arrives here rather than through openChannel, so the
 		// guard has to be on both, or half the opens escape it.
 		this._assertNamespaceCanRecordANewChannel();
 		const chKeys = this.deriveKeysForNewChannel();
+		const localConfig = this.config.localConfig || DEFAULT_CHANNEL_CONFIG;
 		const state = createOpenerState({
 			temporaryChannelId: randomBytes(32),
 			fundingSatoshis: params.fundingSatoshis,
 			pushMsat: 0n,
-			localConfig: this.config.localConfig || DEFAULT_CHANNEL_CONFIG,
+			localConfig: convertible
+				? assetTypeChannelConfig(localConfig)
+				: localConfig,
 			localBasepoints: chKeys.basepoints,
 			localPerCommitmentSeed: chKeys.perCommitmentSeed
 		});
@@ -13160,7 +13167,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 
 		const alignedParams: IDualFundingParams = {
-			...params,
+			...(convertible ? assetTypeChannelConfig(params) : params),
 			...(asset &&
 				this.config.finalOpening?.storage.canSpliceDualFundedAssets && {
 					maxAcceptedHtlcs: Math.min(
@@ -15431,6 +15438,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return null;
 	}
 
+	/**
+	 * Whether a plain final opening of `type` with `peer` opens with the
+	 * asset type's channel parameters (#2359): when both inits negotiate
+	 * asset conversion, as the conversion's own gate reads them, so the
+	 * channel can later convert. Each side reads its own config and the
+	 * peer's init, so an acceptor's limits stay its own.
+	 */
+	private convertibleOpening(peer: string, type: Buffer): boolean {
+		const local = this.config.localFeatures;
+		const remote = this.config.auxiliaryPeerFeatures
+			? this.config.auxiliaryPeerFeatures(peer)
+			: this.peerManager?.getPeer(peer)?.getRemoteInit()?.features;
+		return !!local && assetConversionNegotiated(local, remote, type);
+	}
+
 	private handleOpenChannel2(peerPubkey: string, payload: Buffer): void {
 		let msg: ReturnType<typeof decodeOpenChannel2Message>;
 		try {
@@ -15660,11 +15682,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		 */
 		let answered = false;
 		try {
+			const configured = this.config.localConfig || DEFAULT_CHANNEL_CONFIG;
+			const own =
+				final && !asset && this.convertibleOpening(peerPubkey, msg.channelType!)
+					? assetTypeChannelConfig(configured)
+					: configured;
 			const state = createAcceptorState({
 				temporaryChannelId: msg.channelId,
 				fundingSatoshis: 0n,
 				pushMsat: 0n,
-				localConfig: this.config.localConfig || DEFAULT_CHANNEL_CONFIG,
+				localConfig: own,
 				localBasepoints: chKeys.basepoints,
 				localPerCommitmentSeed: chKeys.perCommitmentSeed,
 				remoteBasepoints: {
@@ -15717,24 +15744,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				fundingSatoshis: assetContribution,
 				fundingFeeratePerkw: msg.fundingFeeratePerkw,
 				commitmentFeeratePerkw: msg.commitmentFeeratePerkw,
-				dustLimitSatoshis: (this.config.localConfig || DEFAULT_CHANNEL_CONFIG)
-					.dustLimitSatoshis,
-				maxHtlcValueInFlightMsat: (
-					this.config.localConfig || DEFAULT_CHANNEL_CONFIG
-				).maxHtlcValueInFlightMsat,
-				htlcMinimumMsat: (this.config.localConfig || DEFAULT_CHANNEL_CONFIG)
-					.htlcMinimumMsat,
-				toSelfDelay: (this.config.localConfig || DEFAULT_CHANNEL_CONFIG)
-					.toSelfDelay,
+				dustLimitSatoshis: own.dustLimitSatoshis,
+				maxHtlcValueInFlightMsat: own.maxHtlcValueInFlightMsat,
+				htlcMinimumMsat: own.htlcMinimumMsat,
+				toSelfDelay: own.toSelfDelay,
 				maxAcceptedHtlcs:
 					asset && this.config.finalOpening?.storage.canSpliceDualFundedAssets
 						? Math.min(
-								(this.config.localConfig || DEFAULT_CHANNEL_CONFIG)
-									.maxAcceptedHtlcs,
+								own.maxAcceptedHtlcs,
 								auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs)
 						  )
-						: (this.config.localConfig || DEFAULT_CHANNEL_CONFIG)
-								.maxAcceptedHtlcs,
+						: own.maxAcceptedHtlcs,
 				locktime: msg.locktime,
 				localBasepoints: chKeys.basepoints,
 				localPerCommitmentSeed: chKeys.perCommitmentSeed,
