@@ -13905,8 +13905,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				const candidate = store.loadFinalOpening(id);
 				const session = store.loadFinalOpeningSession(id);
 				if (!candidate || !session) return;
-				// Any throw below leaves a requested exit for a later scan (#2362).
-				if (store.finalOpeningExitRequested(id)) this.missedStartExits.add(id);
+				// Remember the request before later startup steps can fail (#2362).
+				const exitRequestRead = contained(id, (): void => {
+					if (store.finalOpeningExitRequested(id))
+						this.missedStartExits.add(id);
+				});
 				const funding = store.loadFinalFundingTransaction(id);
 				this.watchFinalOpening(candidate);
 				// The latest record's funding (#2151 Step 5a, 6.1), once: a released
@@ -13974,6 +13977,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A later funding spent the opening's once a record exists: it is not
 				// handed to the backend again (#2151 Step 5b, section 8).
 				if (funding && !record) this.emit('broadcast:tx', funding);
+				if (!exitRequestRead) return;
 				contained(id, (): void => {
 					const exit = store.loadFinalDaemonOpening(id)?.exitToBroadcast;
 					if (exit) this.broadcastFinalExit(id, exit);
