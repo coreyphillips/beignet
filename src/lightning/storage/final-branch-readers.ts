@@ -378,8 +378,9 @@ export interface IFinalBranchReaders {
 	};
 	/**
 	 * #2151 Step 6c2 (section 2.2): append `conversion-parent-closed`,
-	 * refused for a reverted or adopted digest and for anything the parser
-	 * refuses; false, with nothing appended, for an identical repeat.
+	 * refused for a reverted digest, for an adopted one with no `reconcile`
+	 * on disk (#2278) and for anything the parser refuses; false, with
+	 * nothing appended, for an identical repeat.
 	 */
 	recordConversionParentClosed(
 		channelId: string,
@@ -392,14 +393,19 @@ export interface IFinalBranchReaders {
 	endedConversions(channelId: string): IEndedConversion[];
 	/**
 	 * #2151 Step 6c2 (section 3.1): the conversion the latest record adopts
-	 * with `reconcile` on disk, with its stuck row when one is; read
+	 * with `reconcile` on disk, or with `candidate` the one of the record
+	 * that adopts it (#2278), with the row that ended it when one is; read
 	 * tolerantly, so none when the scope does not read.
 	 */
-	reconciledConversion(channelId: string): IReconciledConversion | undefined;
+	reconciledConversion(
+		channelId: string,
+		candidate?: string
+	): IReconciledConversion | undefined;
 	/**
 	 * #2151 Step 6c2 (section 3.2): append `conversion-stuck`, refused for
-	 * a digest no record adopts with `reconcile` on disk; false, with
-	 * nothing appended, once a stuck row is on disk.
+	 * a digest no record adopts with `reconcile` on disk and for a
+	 * parent-closed one; false, with nothing appended, once a stuck row is
+	 * on disk.
 	 */
 	recordConversionStuck(
 		channelId: string,
@@ -483,7 +489,7 @@ export interface IEndedConversion {
 	told: boolean;
 }
 
-/** The conversion the latest record adopts with `reconcile` on disk (#2151 Step 6c2, section 3.1). */
+/** A conversion a record adopts with `reconcile` on disk (#2151 Step 6c2, section 3.1). */
 export interface IReconciledConversion {
 	/** The conversion's final digest, lowercase hex. */
 	digest: string;
@@ -495,6 +501,8 @@ export interface IReconciledConversion {
 	funding: IFinalConversionFunding;
 	/** Its `conversion-stuck` row, once on disk. */
 	stuck?: { conflictTxid: string; inputIndex: number; height: number };
+	/** Its `conversion-parent-closed` row, once on disk (#2278); never beside a stuck one. */
+	parentClosed?: { closeTxid: string; height: number };
 }
 
 /** One funding output a channel has had, with its reference (#2151 Step 5b). */

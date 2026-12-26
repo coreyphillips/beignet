@@ -2064,23 +2064,26 @@ export class AssetConversionTransport {
 	}
 
 	/**
-	 * A close of the parent ended the channel's released conversion (#2151
+	 * A close of the parent ended the channel's conversion of `ended` (#2151
 	 * Step 6c2, section 2.3 step 4), the twin of `revert`, called only once
 	 * the row is on disk: the giver's reply timer is cleared, what the
 	 * entry parked is dropped, the entry and its reconnect entry go, and
 	 * with them the input watches and the conflict exchange. The cancel's
 	 * rebroadcast, the timeout's lookup and the candidate's rebroadcast end
-	 * with the entry.
+	 * with the entry. An adopted, confirmed one (#2278) has no entry, and
+	 * only its watches and its child go: an entry of another candidate is a
+	 * later conversion's.
 	 */
-	parentClosed(id: string): void {
+	parentClosed(id: string, ended: { candidate: string; digest: string }): void {
 		const e = this.released.get(id);
-		if (!e) return;
-		if (e.timer) clearTimeout(e.timer);
-		e.timer = undefined;
-		e.parked = undefined;
-		this.released.delete(id);
-		this.reconnects.delete(id);
-		this.dropConflict(id, e);
+		if (e?.candidate === ended.candidate) {
+			if (e.timer) clearTimeout(e.timer);
+			e.timer = undefined;
+			e.parked = undefined;
+			this.released.delete(id);
+			this.reconnects.delete(id);
+		}
+		this.dropConflict(id, ended);
 	}
 
 	/**
@@ -2093,7 +2096,10 @@ export class AssetConversionTransport {
 	 * voided txid, and a later void of anything gives up each queued spend
 	 * of it, the new funding's commitment among them.
 	 */
-	private dropConflict(id: string, e: IReleased): void {
+	private dropConflict(
+		id: string,
+		e: { candidate: string; digest: string }
+	): void {
 		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
 		this.contained(id, (): void => this.deps.conflict?.cleared(id, e.digest));
 		const child = this.recordedBump(id, e.digest);
@@ -2143,8 +2149,8 @@ export class AssetConversionTransport {
 	 * The channel's reconciled conversion's inputs watched again (#2151 Step
 	 * 6c2, section 3.1), as `armInputs` watches a release's, for the stuck
 	 * case: at the reconcile, at each start, and when its candidate leaves
-	 * the chain again (v1.1 item 15). Only while no stuck row is on disk,
-	 * and never beside a live released entry of the same candidate, which
+	 * the chain again (v1.1 item 15). Only while no row ended it, and never
+	 * beside a live released entry of the same candidate, which
 	 * watches them already (v1.1 item 3 change 3). Never throws.
 	 */
 	armReconciled(id: string): void {
@@ -2154,7 +2160,7 @@ export class AssetConversionTransport {
 		} catch {
 			return;
 		}
-		if (!r || r.stuck) return;
+		if (!r || r.stuck || r.parentClosed) return;
 		if (this.released.get(id)?.candidate === r.candidate) return;
 		const { candidate, funding } = r;
 		this.contained(id, (): void => this.watchRelease(id, candidate, funding));

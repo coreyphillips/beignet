@@ -213,7 +213,7 @@ describe('Asset conversion stuck 4 (#2151 Step 6c2, PC1, PC1b, PC2 and S4: the r
 
 	for (const kind of PAIRS)
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
-			it('PC1. the parser takes one conversion-parent-closed after the release, with exactly its keys, after the rows that may come before it, with conversion-revert-told once after it, and its state; it refuses every placement, key, txid and height the contract refuses, and every row after it (section 2.1, v1.1 item 10)', async () => {
+			it('PC1. the parser takes one conversion-parent-closed after the release, with exactly its keys, after the rows that may come before it, a reconcile among them, with conversion-revert-told once after it, and its state; it refuses every placement, key, txid and height the contract refuses, and every row after it (section 2.1, v1.1 item 10, #2278)', async () => {
 				const x = await cancelPair(s, kind);
 				const G = x.G;
 				const close = bitcoin.Transaction.fromBuffer(
@@ -236,6 +236,11 @@ describe('Asset conversion stuck 4 (#2151 Step 6c2, PC1, PC1b, PC2 and S4: the r
 					['local and peer', [r.local, r.peer]],
 					['conversion-conflict', [r.conflict]],
 					['conversion-cancelled', [r.cancelled]],
+					['a reconcile (#2278)', [r.local, r.peer, r.reconcile]],
+					[
+						'the confirmation and a reconcile (#2278)',
+						[r.local, r.peer, r.confirmed, r.reconcile]
+					],
 					['conversion-funded', funded],
 					['conversion-unanswered', [...funded, r.unanswered]]
 				];
@@ -265,7 +270,6 @@ describe('Asset conversion stuck 4 (#2151 Step 6c2, PC1, PC1b, PC2 and S4: the r
 						'after the confirmation',
 						[...r.base, r.local, r.peer, r.confirmed, pc]
 					],
-					['after a reconcile', [...r.base, r.local, r.peer, r.reconcile, pc]],
 					[
 						'after a stuck row',
 						[...r.base, r.local, r.peer, r.reconcile, r.stuck(), pc]
@@ -313,6 +317,10 @@ describe('Asset conversion stuck 4 (#2151 Step 6c2, PC1, PC1b, PC2 and S4: the r
 					['reverted after it', [...r.base, pc, r.reverted]],
 					['reverted-confirmed after it', [...r.base, pc, r.revertedConfirmed]],
 					['stuck after it', [...r.base, pc, r.stuck()]],
+					[
+						'stuck after it, reconciled (#2278)',
+						[...r.base, r.local, r.peer, r.reconcile, pc, r.stuck()]
+					],
 					['revert-told twice', [...r.base, pc, r.revertTold, r.revertTold]],
 					['revert-told with no end', [...r.base, r.revertTold]]
 				];
@@ -502,7 +510,7 @@ describe('Asset conversion stuck 4 (#2151 Step 6c2, PC1, PC1b, PC2 and S4: the r
 				expect(scopeReads(x, G), 'the scope reads').to.equal('ok');
 			});
 
-			it("PC2. the parent-close writer refuses a reverted digest, an adopted one and an unreleased one, each by its text; an identical repeat answers false and another close is invalid; the attempt record's twin refuses a record that is not the parent-closed one by its text, and closes it with its reason after the row (section 2.2)", async () => {
+			it("PC2. the parent-close writer refuses a reverted digest, an adopted one with no reconcile and an unreleased one, each by its text; an identical repeat answers false and another close is invalid; the attempt record's twin refuses a record that is not the parent-closed one by its text, and closes it with its reason after the row (section 2.2)", async () => {
 				const x = await cancelPair(s, kind, {}, { shape: 'unreleased' });
 				const close = { txid: 'cd'.repeat(32), height: H };
 				expect(

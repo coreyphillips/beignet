@@ -46,6 +46,7 @@ import {
 	p9World,
 	parentClosedRows,
 	parentCommitmentOf,
+	revertContexts,
 	settleLong,
 	STUCK_BASE_TEXTS,
 	STUCK_TEXTS,
@@ -334,19 +335,34 @@ describe('Asset conversion stuck 6 (#2151 Step 6c2, PC13 to PC21: after the row,
 				expect(x.p.broadcasts[K].length - sends, 'still nothing').to.equal(0);
 			});
 
-			it("PC21. probe E's taker: its parent commitment at N reported 6 deep writes no row and calls no writer, so the parent-close writer's adopted refusal is never logged (v1.1 item 3, v1.2 item 2)", async () => {
+			it("PC21. probe E's taker, adopted, unconfirmed and reconciled: its parent commitment at N writes nothing at 1 and 5 deep, and at 6 deep the row, once, with its released entry gone and its host told; the parent-close writer's adopted refusal is never logged (v1.1 item 3, v1.2 item 2, #2278)", async () => {
 				const x = await eWorld(s, kind);
 				const K = x.K;
 				const commit = parentCommitmentOf(x, K);
 				const H = x.chain.tipHeight + 10;
 				const logs = cancelPortOf(x, K).logs.length;
 				const errors = x.p.errors[K].length;
-				for (const d of [1, 6, 7]) await closeAt(x, [K], commit, H, H + d - 1);
+				for (const d of [1, 5]) await closeAt(x, [K], commit, H, H + d - 1);
+				expect(parentClosedRows(x, K), 'no row at 5 deep').to.deep.equal([]);
+				expect(entryOf(x, K), 'fixture: the entry').to.not.equal(undefined);
+				for (const d of [6, 7]) await closeAt(x, [K], commit, H, H + d - 1);
 				expect(
 					closeOf(x.p.managers[K], x.p.id)?.txid,
 					'fixture: the close'
 				).to.equal(commit.getId());
-				expect(parentClosedRows(x, K), 'no row').to.deep.equal([]);
+				expect(parentClosedRows(x, K), 'the row').to.deep.equal([
+					{
+						kind: 'conversion-parent-closed',
+						digest: digestOf(x, K),
+						closeTxid: commit.getId(),
+						height: H
+					}
+				]);
+				expect(entryOf(x, K), 'the entry goes').to.equal(undefined);
+				expect(
+					revertContexts(x, K).map((c): unknown => c.cause),
+					'member 14 once'
+				).to.deep.equal(['parent-close']);
 				const mentions = (v: unknown): boolean =>
 					JSON.stringify(v).includes(STUCK_TEXTS.parentAdopted);
 				expect(

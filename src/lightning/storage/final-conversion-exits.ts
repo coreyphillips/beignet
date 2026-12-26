@@ -242,8 +242,9 @@ export type FinalConversionEvent =
 	/**
 	 * A close of the released candidate's parent output reached 6 blocks
 	 * deep (#2151 Step 6c2, section 2.1): the candidate can never confirm,
-	 * and the release ends. `closeTxid` is the close's txid, display order;
-	 * `height` its block height.
+	 * and the release ends, or since #2278 the adoption a reorganisation
+	 * undid. `closeTxid` is the close's txid, display order; `height` its
+	 * block height.
 	 */
 	| {
 			kind: 'conversion-parent-closed';
@@ -316,7 +317,7 @@ export type IFinalConversionState = IFinalConversionExits & {
 	cancelled?: IConversionCancelled;
 	/** The reverted candidate's later confirmation, the residual (section 5). */
 	revertedConfirmed?: { txid: string; height: number };
-	/** A close of the parent ended the release, 6 blocks deep (#2151 Step 6c2, section 2.1). */
+	/** A close of the parent, 6 blocks deep, ended the release or the reconciled adoption (#2151 Step 6c2, section 2.1; #2278). */
 	parentClosed?: { closeTxid: string; height: number };
 	/** The adopted candidate's input was spent elsewhere after its reconcile (#2151 Step 6c2, section 3.2). */
 	stuck?: { conflictTxid: string; inputIndex: number; height: number };
@@ -374,7 +375,7 @@ export const CONVERSION_PARENT_CLOSE_TEXTS = {
 	parentClosed: 'Asset conversion ended by a close of its parent',
 	/** A writer of a row the parser refuses after the row (section 2.2, v1.1 item 7). */
 	ended: 'Conversion exits ended by a close of their parent',
-	/** The row's writer on an adopted digest (section 2.2). */
+	/** The row's writer on an adopted digest with no `reconcile` (section 2.2, #2278). */
 	parentAdopted: 'An adopted conversion does not end by a parent close'
 } as const;
 
@@ -686,11 +687,12 @@ export function canonicalFinalExitBranch(
  * 2) a release with no revert and no confirmation may be followed by any
  * number of `conversion-conflict` rows, each naming a conflict as the
  * revert does; the last one is kept. Since Step 6c2 (sections 2.1 and 3.2,
- * v1.1 item 10) a release with no revert, no confirmation and no
- * `reconcile` may be followed by one `conversion-parent-closed`, naming a
- * close other than the candidate and the parent at a block height; and a
- * release with a `reconcile` by one `conversion-stuck`, naming a conflict
- * as the revert does. After either only `conversion-revert-told`, once.
+ * v1.1 item 10) a release with no revert, and no confirmation unless a
+ * `reconcile` followed it (#2278), may be followed by one
+ * `conversion-parent-closed`, naming a close other than the candidate and
+ * the parent at a block height; and a release with a `reconcile` by one
+ * `conversion-stuck`, naming a conflict as the revert does. Only one of the
+ * two, and after it only `conversion-revert-told`, once.
  * Since Step 6d (section 3) a release whose funding names this side's own
  * outputs, at a giver once funded, with no revert, confirmation, end, cancel
  * of ours, verdict, `local` or `reconcile`, may be followed by one
@@ -1021,11 +1023,12 @@ export function checkedFinalConversions(
 			// After the release, which alone sets the funding (#2151 Step 6c2,
 			// section 2.1). Lock rows before it are no bar: with the parent's
 			// output spent 6 deep the candidate can never confirm, whatever
-			// either side locked. A `reconcile` is (v1.1 item 10): it implies
-			// a record, which the writer refuses, and a stuck row needs one.
+			// either side locked. A confirmation is one until a `reconcile`
+			// says the candidate left the chain again (#2278).
 			const f = c.funding;
-			if (!f || c.reverted || c.confirmed || c.parentClosed) invalid();
-			if (c.locks.some((l): boolean => l.kind === 'reconcile')) invalid();
+			if (!f || c.reverted || ended(c)) invalid();
+			if (c.confirmed && !c.locks.some((l): boolean => l.kind === 'reconcile'))
+				invalid();
 			// The close is another transaction than the candidate and the
 			// parent, at a block height.
 			const close = hex(event.closeTxid, 32);
@@ -1037,12 +1040,12 @@ export function checkedFinalConversions(
 			keysOf(event, ['kind', 'digest', 'conflictTxid', 'inputIndex', 'height']);
 			const c = retained(event.digest);
 			// After a `reconcile` of the digest only (#2151 Step 6c2, section
-			// 3.2), and once. A revert and a parent close never meet a
+			// 3.2), and once, whichever end came first. A revert never meets a
 			// `reconcile`: each refuses the other's rows.
 			const f = c.funding;
 			if (!f || !c.locks.some((l): boolean => l.kind === 'reconcile'))
 				invalid();
-			if (c.stuck) invalid();
+			if (ended(c)) invalid();
 			// The conflict is another transaction, on a non-shared input of the
 			// release, at a block height, as a revert's is.
 			if (hex(event.conflictTxid, 32) === c.candidate.fundingTxid) invalid();

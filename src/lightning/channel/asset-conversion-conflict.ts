@@ -443,14 +443,15 @@ export class AssetConversionConflict {
 	 * open. Then its input watches go, the report says whether this side's
 	 * parent exit is open (our commitment at N unrevoked, revoked, or its
 	 * revocation unread), and the host hears member 14 once with cause
-	 * 'stuck' (section 3.5). Nothing once a stuck row is on disk.
+	 * 'stuck' (section 3.5). Nothing once a stuck or a parent-close row is on
+	 * disk: the first end is the one the host hears.
 	 */
 	private stuck(
 		id: string,
 		r: IReconciledConversion,
 		conflict: IConversionConflict
 	): void {
-		if (r.stuck) return;
+		if (r.stuck || r.parentClosed) return;
 		if (!releaseInputs(r.funding).includes(conflict.inputIndex)) return;
 		const readers = this.deps.readers();
 		if (!readers) return;
