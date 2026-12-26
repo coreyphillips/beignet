@@ -529,6 +529,15 @@ export interface IChainWatcherChannelManager {
 		outpoint: string,
 		spender: () => Promise<Buffer>
 	): Promise<void>;
+	/**
+	 * The part of `endAssetAnchorGroups` that ends an agreed asset close, for
+	 * a spend whose anchor groups this node's anchor claim ends (#2283).
+	 */
+	endAssetClose?(
+		id: string,
+		outpoint: string,
+		spender: () => Promise<Buffer>
+	): Promise<void>;
 	beginFinalFundingObservation?(
 		id: string,
 		txid: string,
@@ -4329,16 +4338,21 @@ export class ChainWatcher extends EventEmitter {
 		// expected spender, a successor, and a close whose claims hold no
 		// anchor claim of this node's (one that does ends them itself). A
 		// throw is reported once and tried again at the next block. True
-		// when the scan is superseded.
-		const endAnchorGroups = async (entry: {
-			txid: string;
-			height: number;
-		}): Promise<boolean> => {
-			const anchors = outKey + ':anchors';
+		// when the scan is superseded. `anchored` is a close whose groups end
+		// with this node's claim: only an agreed asset close ends here (#2283).
+		const endAnchorGroups = async (
+			entry: {
+				txid: string;
+				height: number;
+			},
+			anchored = false
+		): Promise<boolean> => {
+			const anchors = outKey + (anchored ? ':close' : ':anchors');
+			const end = anchored ? 'endAssetClose' : 'endAssetAnchorGroups';
 			if (superseded()) return true;
 			if (
 				watched.finalFundingValueSat === undefined ||
-				!this.channelManager.endAssetAnchorGroups ||
+				!this.channelManager[end] ||
 				entry.height <= 0 ||
 				this.currentBlockHeight - entry.height < ASSET_FAIL_BACK_DEPTH ||
 				scanObservation !== this.tipObservation ||
@@ -4346,7 +4360,7 @@ export class ChainWatcher extends EventEmitter {
 			)
 				return false;
 			try {
-				await this.channelManager.endAssetAnchorGroups(
+				await this.channelManager[end]!(
 					idHex,
 					outKey,
 					(): Promise<Buffer> =>
@@ -4485,8 +4499,8 @@ export class ChainWatcher extends EventEmitter {
 				// node's (no output of its own, or a builder that throws) ends
 				// the outpoint's groups here, after the claims. A final watch
 				// only (diff review NOTE-5).
-				if (!anchored && watched.finalFundingValueSat !== undefined)
-					await endAnchorGroups(entry);
+				if (watched.finalFundingValueSat !== undefined)
+					await endAnchorGroups(entry, anchored);
 			}
 			return;
 		}

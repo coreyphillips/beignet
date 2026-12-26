@@ -1020,6 +1020,7 @@ interface chain.IChainWatcherChannelManager
 method chain.IChainWatcherChannelManager.assetOpeningAnchor?(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
 method chain.IChainWatcherChannelManager.beginFinalFundingObservation?(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
 method chain.IChainWatcherChannelManager.endAssetAnchorGroups?(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
+method chain.IChainWatcherChannelManager.endAssetClose?(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
 method chain.IChainWatcherChannelManager.finalSpliceParent?(id: string, txid: string): IFinalFundingReference | undefined
 method chain.IChainWatcherChannelManager.forgetFinalFundingConfirmation?(id: Buffer, txid?: string): void
 method chain.IChainWatcherChannelManager.fundingLineageSpend?(channelIdHex: string, spent: { txid: string; outputIndex: number; }, spendingTxid: string): boolean
@@ -1757,6 +1758,7 @@ method channel.ChannelManager.createFunding(channel: channel.Channel, fundingTxi
 method channel.ChannelManager.deliverAssetSpliceUpdates(): void
 method channel.ChannelManager.detachFromPeerManager(): void
 method channel.ChannelManager.endAssetAnchorGroups(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
+method channel.ChannelManager.endAssetClose(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
 method channel.ChannelManager.exportEarlierSignature(channelId: Buffer): { ok: true; file: channel.IEarlierSignatureExport; } | { ok: false; error: string; } | null
 method channel.ChannelManager.failHtlc(channelId: Buffer, htlcId: bigint, reason: Buffer, direction?: channel.HtlcDirection): channel.ChannelResult
 method channel.ChannelManager.failMalformedHtlc(channelId: Buffer, htlcId: bigint, sha256OfOnion: Buffer, failureCode: number): channel.ChannelResult
@@ -2110,6 +2112,11 @@ property channel.IAssetCloseBitcoin.fundingKeys: channel.AssetOpenPair<Buffer>
 property channel.IAssetCloseBitcoin.fundingRoot: Buffer
 property channel.IAssetCloseBitcoin.fundingSats: bigint
 property channel.IAssetCloseBitcoin.scripts: channel.AssetOpenPair<Buffer>
+interface channel.IAssetCloseCheckBitcoin extends Omit<channel.IAssetCloseBitcoin, 'scripts' | 'feeratePerKw'>
+property channel.IAssetCloseCheckBitcoin.feeratePerKw: number
+property channel.IAssetCloseCheckBitcoin.scripts: channel.AssetOpenPair<Buffer | undefined>
+interface channel.IAssetCloseCheckContext extends Omit<channel.IAssetCloseContext, 'attempt' | 'currentParent'>
+property channel.IAssetCloseCheckContext.startedBy: 'local' | 'peer'
 interface channel.IAssetCloseContext extends channel.IAssetCloseParent
 property channel.IAssetCloseContext.attempt: Buffer
 property channel.IAssetCloseContext.channelId: string
@@ -2127,10 +2134,11 @@ property channel.IAssetCloseFinal.transaction: Buffer
 interface channel.IAssetCloseHost
 method channel.IAssetCloseHost.abandonClose(ctx: Pick<channel.IAssetCloseReceipt, 'channelId' | 'peer' | 'attempt'>, reason: string): void | Promise<void>
 property channel.IAssetCloseHost.assetCloseVersion: 1
+method channel.IAssetCloseHost.checkClose?(ctx: channel.IAssetCloseCheckContext, bitcoin: channel.IAssetCloseCheckBitcoin): void
 method channel.IAssetCloseHost.confirmClose(receipt: channel.IAssetCloseReceipt & { transaction: Buffer; }): Promise<void>
 method channel.IAssetCloseHost.describeClose(ctx: channel.IAssetCloseContext, proposals: channel.AssetOpenPair<Buffer>, bitcoin: channel.IAssetCloseBitcoin): Promise<channel.IAssetCloseDescription>
 method channel.IAssetCloseHost.prepareClose(ctx: channel.IAssetCloseContext, proposals: channel.AssetOpenPair<Buffer>, bitcoin: channel.IAssetCloseBitcoin, layoutDigest: Buffer): Promise<channel.IAssetClosePlan>
-method channel.IAssetCloseHost.proposeClose(ctx: channel.IAssetCloseContext): Promise<Buffer>
+method channel.IAssetCloseHost.proposeClose(ctx: channel.IAssetCloseContext, bitcoin: channel.IAssetCloseBitcoin): Promise<Buffer>
 method channel.IAssetCloseHost.retainClose(receipt: channel.IAssetCloseReceipt): Promise<void>
 interface channel.IAssetCloseOutput
 property channel.IAssetCloseOutput.descriptorHash: Buffer

@@ -2,6 +2,8 @@ import { Transaction } from 'bitcoinjs-lib';
 import { sha256 } from '../../../src/lightning/crypto/provider';
 import type {
 	IAssetCloseBitcoin,
+	IAssetCloseCheckBitcoin,
+	IAssetCloseCheckContext,
 	IAssetCloseContext,
 	IAssetCloseDescription,
 	IAssetCloseHost,
@@ -85,6 +87,15 @@ export class CloseHostStub implements IAssetCloseHost {
 	readonly abandoned: { attempt: string; reason: string }[] = [];
 	contexts: IAssetCloseContext[] = [];
 	facts?: IAssetCloseBitcoin;
+	/** What `proposeClose` was given. */
+	proposed?: IAssetCloseBitcoin;
+	/** Every close `checkClose` was asked about. */
+	readonly asked: {
+		ctx: IAssetCloseCheckContext;
+		bitcoin: IAssetCloseCheckBitcoin;
+	}[] = [];
+	/** Why `checkClose` refuses, while set. */
+	refusal?: string;
 	/** A member's name to throw from, once. */
 	fault?: string;
 	/** Holds `retainClose` before it keeps, or `abandonClose` before it returns. */
@@ -101,8 +112,17 @@ export class CloseHostStub implements IAssetCloseHost {
 		throw new Error('host fault in ' + name);
 	}
 
-	proposeClose = async (ctx: IAssetCloseContext): Promise<Buffer> => {
+	checkClose = (
+		ctx: IAssetCloseCheckContext,
+		bitcoin: IAssetCloseCheckBitcoin
+	): void => {
+		this.asked.push({ ctx, bitcoin });
+		this.called('checkClose');
+		if (this.refusal !== undefined) throw new Error(this.refusal);
+	};
+	proposeClose: IAssetCloseHost['proposeClose'] = async (ctx, bitcoin) => {
 		this.contexts.push(ctx);
+		this.proposed = bitcoin;
 		this.called('proposeClose');
 		return assetScript(this.n);
 	};

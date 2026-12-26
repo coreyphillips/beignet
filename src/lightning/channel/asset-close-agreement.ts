@@ -259,6 +259,22 @@ export interface IAssetCloseAgreement {
 	): Promise<{ transaction: Transaction; finalDigest: Buffer }>;
 }
 
+/** A host's own copy of the facts. Throws when the opener's feerate is out of range. */
+export function assetCloseFacts(facts: IAssetCloseBitcoin): IAssetCloseBitcoin {
+	if (
+		!Number.isInteger(facts.feeratePerKw) ||
+		facts.feeratePerKw < ASSET_CLOSE_MIN_FEERATE ||
+		facts.feeratePerKw > ASSET_CLOSE_MAX_FEERATE
+	)
+		throw new Error('Asset close feerate is out of range');
+	return {
+		...facts,
+		fundingKeys: copy(facts.fundingKeys, bytes),
+		fundingRoot: bytes(facts.fundingRoot),
+		scripts: copy(facts.scripts, bytes)
+	};
+}
+
 /** Both hosts' proposals, checked by the engine and bound to one agreement digest. */
 export async function prepareAssetCloseAgreement(
 	host: IAssetCloseHost,
@@ -267,21 +283,13 @@ export async function prepareAssetCloseAgreement(
 	offered: Pair<Buffer>
 ): Promise<IAssetCloseAgreement> {
 	fresh(ctx);
-	if (
-		!Number.isInteger(facts.feeratePerKw) ||
-		facts.feeratePerKw < ASSET_CLOSE_MIN_FEERATE ||
-		facts.feeratePerKw > ASSET_CLOSE_MAX_FEERATE
-	)
-		throw new Error('Asset close feerate is out of range');
 	const proposals = copy(offered, bytes);
-	const bitcoin = (): IAssetCloseBitcoin => ({
-		...facts,
-		fundingKeys: copy(facts.fundingKeys, bytes),
-		fundingRoot: bytes(facts.fundingRoot),
-		scripts: copy(facts.scripts, bytes)
-	});
 	const description = readDescription(
-		await host.describeClose(ctx, copy(proposals, bytes), bitcoin())
+		await host.describeClose(
+			ctx,
+			copy(proposals, bytes),
+			assetCloseFacts(facts)
+		)
 	);
 	fresh(ctx);
 	checkAssetCloseDescription(description, facts);
@@ -294,7 +302,7 @@ export async function prepareAssetCloseAgreement(
 	const plan = await host.prepareClose(
 		ctx,
 		copy(proposals, bytes),
-		bitcoin(),
+		assetCloseFacts(facts),
 		bytes(layoutDigest)
 	);
 	const planDigest = bytes(plan.digest);
