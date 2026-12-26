@@ -48,6 +48,8 @@ import {
 	encodeCustomMessage
 } from '../../src/lightning/message/custom';
 import type { IFundingProvider } from '../../src/lightning/node/types';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
+import { checkedFinalConversions } from '../../src/lightning/storage/final-conversion-exits';
 import type { FinalFundingWitnessSigner } from '../../src/lightning/storage/final-opening-funding';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { electrumScriptHash } from './helpers/auxiliary-chain';
@@ -59,6 +61,7 @@ import {
 } from './helpers/asset-conversion-node';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { kindsOf, MessageType } from './helpers/conversion-funding';
+import { conversionEvents } from './helpers/conversion-signing';
 import {
 	conversionPair,
 	type IConversionPair
@@ -69,12 +72,14 @@ import {
 	callsOf,
 	deliverNow,
 	DIRECTION,
+	laggingProof,
 	LOCK_BASE_TEXTS,
 	LOCK_TEXTS,
 	listingOf,
 	lockBoth,
 	lockRun,
 	lockSide,
+	outcome,
 	PAIRS,
 	paymentOf,
 	payIn,
@@ -315,6 +320,22 @@ describe('A conversion refused at adoption after its funding holds the channel (
 				expect(heldListing(r, b), 'the peer is not held').to.deep.equal(
 					before[b]
 				);
+				// A record that adopts the candidate ends the refusal in the hold's
+				// read, though no lock path writes one while it stands.
+				delete store.checkFinalChannelType;
+				delete store.appendFinalChannelType;
+				const readers = finalBranchReaders(r.p.stores[a])!;
+				r.p.stores[a].appendFinalChannelType(
+					r.p.id,
+					readers.conversionTypeInput(r.p.id, r.digest),
+					r.p.roots[a]
+				);
+				expect(adopted(r, a), 'a record adopts it').to.equal(true);
+				expect(
+					readers.conversionAdoptionRefused(r.p.id),
+					'no refusal stands'
+				).to.equal(false);
+				expect(readers.conversionHeld(r.p.id), 'not held').to.equal(false);
 			});
 
 			it('H3. a restart keeps both sides held', async () => {
@@ -326,6 +347,12 @@ describe('A conversion refused at adoption after its funding holds the channel (
 					r.p.managers[i].handleNewBlock(r.chain.tipHeight);
 					r.p.managers[i].restoreFinalOpeningBroadcasts();
 					await settleLong(r.p);
+					// Right after the start the last sighting is the refusal's
+					// height at the lock depth: an absence at that tip is lagging.
+					expect(await lockSide(r, i, { height: undefined })).to.equal('ok');
+					expect(holdRows(r, i), 'an absence after the start').to.deep.equal([
+						REFUSED_ROW
+					]);
 				}
 				await r.p.reconnect();
 				await expectHeld(r, [0, 1], before, 'H3');
@@ -337,6 +364,34 @@ describe('A conversion refused at adoption after its funding holds the channel (
 					);
 					expect(holdRows(r, i)).to.deep.equal([REFUSED_ROW]);
 				}
+			});
+
+			it('H3b. a start whose rules now pass ends the refusal and gives the channel back; the next observations at the lock depth adopt at both sides', async () => {
+				const r = await lockRun(s, kind);
+				for (const i of [0, 1] as const) refuseRules(r, i);
+				const before = await refusedBoth(r);
+				for (const i of [0, 1] as const) {
+					const store = r.p.stores[i] as unknown as Store;
+					delete store.checkFinalChannelType;
+					delete store.appendFinalChannelType;
+					await r.p.restart(i);
+					r.p.managers[i].handleNewBlock(r.chain.tipHeight);
+					r.p.managers[i].restoreFinalOpeningBroadcasts();
+					await settleLong(r.p);
+				}
+				await r.p.reconnect();
+				for (const i of [0, 1] as const) {
+					expect(holdRows(r, i), 'side ' + i + ' rows').to.deep.equal([
+						REFUSED_ROW,
+						LEFT_ROW
+					]);
+					expect(heldListing(r, i), 'side ' + i + ' given back').to.deep.equal(
+						before[i]
+					);
+				}
+				await lockBoth(r, r.G);
+				for (const i of [0, 1] as const)
+					expect(adopted(r, i), 'side ' + i + ' adopts').to.equal(true);
 			});
 
 			for (const side of ['giver', 'taker'] as const)
@@ -368,6 +423,17 @@ describe('A conversion refused at adoption after its funding holds the channel (
 						10
 					);
 					expect(claims.length, 'its claims build').to.be.greaterThan(0);
+					// After the force close an absence never ends the hold.
+					expect(
+						await lockSide(r, i, {
+							height: undefined,
+							tip: r.chain.tipHeight + 3
+						})
+					).to.equal('ok');
+					expect(
+						holdRows(r, i),
+						'an absence after the force close'
+					).to.deep.equal([REFUSED_ROW]);
 				});
 
 			it('H5. the candidate reorganised out gives the channel back as it was (a lagging view does not); back at its depth it is held again', async () => {
@@ -431,6 +497,105 @@ describe('A conversion refused at adoption after its funding holds the channel (
 				await expectHeld(r, [0, 1], before, 'H5 again');
 			});
 
+			it('H5b. an absence at a tip below the highest seen is a lagging view and keeps the hold; one above it ends the hold', async () => {
+				const r = await lockRun(s, kind);
+				for (const i of [0, 1] as const) refuseRules(r, i);
+				const i = r.G;
+				const tip = r.chain.tipHeight;
+				// A view at a higher tip that proves the candidate below its lock
+				// depth: no dry run, and the highest tip seen moves up.
+				expect(
+					await lockSide(r, i, {
+						prove: laggingProof(r, r.chain.hashAt(r.height), 1),
+						tip: tip + 5
+					})
+				).to.equal('ok');
+				expect(holdRows(r, i), 'not at depth').to.deep.equal([]);
+				expect(await lockSide(r, i, { tip })).to.equal('ok');
+				expect(holdRows(r, i), 'refused at depth').to.deep.equal([REFUSED_ROW]);
+				expect(
+					await lockSide(r, i, { height: undefined, tip: tip + 2 })
+				).to.equal('ok');
+				expect(holdRows(r, i), 'a lower tip').to.deep.equal([REFUSED_ROW]);
+				expect(
+					await lockSide(r, i, { height: undefined, tip: tip + 6 })
+				).to.equal('ok');
+				expect(holdRows(r, i), 'a higher tip').to.deep.equal([
+					REFUSED_ROW,
+					LEFT_ROW
+				]);
+			});
+
+			it('H8. the scope takes no local lock row while a refusal stands, no end with none standing, and one refusal at a time', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				const released = conversionEvents(r.p.stores[i], r.p.id);
+				const parse = (rows: unknown[]): string =>
+					outcome((): unknown => checkedFinalConversions(rows));
+				const INVALID = 'throws: Invalid conversion exits';
+				const block = r.chain.hashAt(r.height);
+				const refused = {
+					kind: REFUSED_ROW,
+					digest: r.digest,
+					blockHash: block,
+					height: r.height
+				};
+				const left = { kind: LEFT_ROW, digest: r.digest };
+				const local = {
+					kind: 'conversion-lock',
+					digest: r.digest,
+					event: {
+						kind: 'local',
+						blockHash: block,
+						terms: {
+							channelId: r.p.id,
+							txid: r.cand,
+							outputIndex: r.candIndex,
+							finalDigest: r.digest,
+							minimumDepth: r.depth
+						}
+					},
+					blockHeight: r.height
+				};
+				expect(parse([...released, local]), 'a local').to.equal('ok');
+				expect(parse([...released, refused]), 'a refusal').to.equal('ok');
+				expect(
+					parse([...released, refused, left, refused]),
+					'a refusal after an end'
+				).to.equal('ok');
+				expect(
+					parse([...released, refused, left, local]),
+					'a local after an end'
+				).to.equal('ok');
+				expect(
+					parse([...released, refused, local]),
+					'a local while refused'
+				).to.equal(INVALID);
+				expect(parse([...released, left]), 'an end with none').to.equal(
+					INVALID
+				);
+				expect(
+					parse([...released, refused, refused]),
+					'a second refusal'
+				).to.equal(INVALID);
+				// The lock's writer refuses a local while one stands, through the
+				// parse.
+				refuseRules(r, i);
+				expect(await lockSide(r, i)).to.equal('ok');
+				expect(holdRows(r, i)).to.deep.equal([REFUSED_ROW]);
+				expect(
+					outcome((): void =>
+						finalBranchReaders(r.p.stores[i])!.recordFinalConversionLock(
+							r.p.id,
+							r.digest,
+							local.event as never,
+							r.height
+						)
+					),
+					'the writer'
+				).to.equal(INVALID);
+			});
+
 			it('H6. a refusal that can clear holds nothing: an append whose rules pass is retried and adopts', async () => {
 				const r = await lockRun(s, kind);
 				const b = r.K;
@@ -448,6 +613,70 @@ describe('A conversion refused at adoption after its funding holds the channel (
 				await lockSide(r, b);
 				expect(adopted(r, b), 'the next observation adopts').to.equal(true);
 				expect(reportsOf(r, b, HELD)).to.deep.equal([]);
+			});
+
+			it('H6b. a missing root or a record input that does not read holds nothing at the dry run; with both back the next observation adopts', async () => {
+				const r = await lockRun(s, kind);
+				const a = r.G;
+				const runtime = (
+					r.p.managers[a] as unknown as {
+						config: { finalOpening: { root?: unknown } };
+					}
+				).config.finalOpening;
+				const root = runtime.root;
+				const before = heldListing(r, a);
+				runtime.root = undefined;
+				expect(await lockSide(r, a)).to.equal('ok');
+				expect(reportsOf(r, a, LOCK_TEXTS.adoptionRefused)).to.deep.equal([
+					LOCK_TEXTS.adoptionRefused + CONVERSION_LOCK_TEXTS.noRoot
+				]);
+				expect(holdRows(r, a), 'no root: no hold row').to.deep.equal([]);
+				expect(heldListing(r, a), 'no root: not held').to.deep.equal(before);
+				runtime.root = root;
+				const store = r.p.stores[a] as unknown as Store;
+				store.conversionTypeInput = (): never => {
+					throw new Error('planted input refusal');
+				};
+				r.chain.extend(r.chain.tipHeight + 1);
+				expect(await lockSide(r, a)).to.equal('ok');
+				expect(
+					reportsOf(r, a, LOCK_TEXTS.adoptionRefused),
+					'the input refusal reported'
+				).to.include(LOCK_TEXTS.adoptionRefused + 'planted input refusal');
+				expect(holdRows(r, a), 'no input: no hold row').to.deep.equal([]);
+				expect(heldListing(r, a), 'no input: not held').to.deep.equal(before);
+				delete store.conversionTypeInput;
+				await lockBoth(r, a);
+				expect(adopted(r, a), 'the next observation adopts').to.equal(true);
+				expect(reportsOf(r, a, HELD)).to.deep.equal([]);
+			});
+
+			it('H6c. a missing root at the adoption holds nothing; with the root back the next observation adopts', async () => {
+				const r = await lockRun(s, kind);
+				const a = r.G;
+				const b = other(a);
+				const runtime = (
+					r.p.managers[a] as unknown as {
+						config: { finalOpening: { root?: unknown } };
+					}
+				).config.finalOpening;
+				const root = runtime.root;
+				const before = heldListing(r, a);
+				expect(await lockSide(r, a)).to.equal('ok');
+				runtime.root = undefined;
+				expect(await lockSide(r, b)).to.equal('ok');
+				await settleLong(r.p);
+				expect(adopted(r, b), 'the peer adopts').to.equal(true);
+				expect(adopted(r, a), 'refused at the adoption').to.equal(false);
+				expect(reportsOf(r, a, LOCK_TEXTS.adoptionRefused)).to.deep.equal([
+					LOCK_TEXTS.adoptionRefused + CONVERSION_LOCK_TEXTS.noRoot
+				]);
+				expect(holdRows(r, a), 'no hold row').to.deep.equal([]);
+				expect(heldListing(r, a), 'not held').to.deep.equal(before);
+				runtime.root = root;
+				expect(await lockSide(r, a)).to.equal('ok');
+				expect(adopted(r, a), 'the next observation adopts').to.equal(true);
+				expect(reportsOf(r, a, HELD)).to.deep.equal([]);
 			});
 
 			it('H7. a conversion that adopts is unchanged: no hold row, no hold report, one verify per side, and each side listed as an adopted channel', async () => {
@@ -480,7 +709,22 @@ describe('A conversion refused at adoption after its funding holds the channel (
 			roots: p.roots,
 			nodeIds: p.nodeIds
 		};
-		const r = await lockRun(s, 'plain', { existing });
+		let r: ILockRun;
+		try {
+			r = await lockRun(s, 'plain', { existing });
+		} catch (error) {
+			// Once #2365 refuses this conversion at its start it is never
+			// released, so it never reaches its adoption; the stub cases above
+			// keep the hold covered.
+			const released = ([0, 1] as const).some((i): boolean =>
+				kindsOf(
+					{ stores: p.stores, id } as unknown as IConversionPair,
+					i
+				).includes('conversion-released')
+			);
+			if (!released) this.skip();
+			throw error;
+		}
 		const before = [heldListing(r, 0), heldListing(r, 1)];
 		for (const i of [r.G, r.K]) expect(await lockSide(r, i)).to.equal('ok');
 		const refused = [0, 1].map((i): string[] =>

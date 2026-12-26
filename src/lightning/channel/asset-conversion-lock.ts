@@ -17,8 +17,9 @@
  * #2366: a rule of the record writer that refuses the adoption, dry before
  * our lock or at the adoption, with the candidate in a block at its lock
  * depth, is final: its `conversion-adoption-refused` row holds the channel,
- * and the entry asks nothing more until the candidate leaves the chain,
- * when `conversion-refused-left` gives the channel back.
+ * and the entry asks nothing more until the candidate leaves the chain, or
+ * a start finds the rules passing, when `conversion-refused-left` gives the
+ * channel back.
  */
 import type { BIP32Interface } from 'bip32';
 import {
@@ -307,6 +308,11 @@ export class ConversionLockCoordinator {
 			(): boolean => !this.deps.closed(id)
 		);
 		this.entries.set(k, e);
+		// A standing refusal is checked again once at a start (#2366): rules
+		// that now pass, with the root and the input in hand, end it, so a
+		// refusal that a restart or a later build clears does not hold the
+		// channel for good. The next observation at the lock depth asks again.
+		if (e.refused && this.rulesAnswer(e) === 'passed') this.endRefusal(e);
 	}
 
 	/**
@@ -468,32 +474,33 @@ export class ConversionLockCoordinator {
 		const height = e.sample?.height;
 		throw new LockReport(
 			T.adoptionRefused + message(failure),
-			block && height !== undefined && this.rulesRefuse(e)
+			block && height !== undefined && this.rulesAnswer(e) === 'refused'
 				? { blockHash: block, height }
 				: undefined
 		);
 	}
 
 	/**
-	 * Whether a rule of the record writer refuses the adoption, dry, with
-	 * the root and the record's input in hand (#2366): a root or an input
-	 * that is not there answers false, since either can come back.
+	 * The record writer's rules, dry (#2366): 'refused' when one refuses
+	 * with the root and the record's input in hand, 'passed' when none
+	 * does, and undefined when the root or the input is not there, since
+	 * either can come back.
 	 */
-	private rulesRefuse(e: IEntry): boolean {
+	private rulesAnswer(e: IEntry): 'refused' | 'passed' | undefined {
 		let root: BIP32Interface | undefined;
 		let input: ReturnType<IFinalBranchReaders['conversionTypeInput']>;
 		try {
 			root = this.deps.root();
-			if (!root) return false;
+			if (!root) return undefined;
 			input = this.readers().conversionTypeInput(e.id, e.source.digest);
 		} catch {
-			return false;
+			return undefined;
 		}
 		try {
 			this.readers().checkFinalChannelType(e.id, input, root);
-			return false;
+			return 'passed';
 		} catch {
-			return true;
+			return 'refused';
 		}
 	}
 
@@ -765,6 +772,15 @@ export class ConversionLockCoordinator {
 		e.sample = undefined;
 		if (lower || (e.sighting !== undefined && tip <= e.sighting)) return;
 		if (this.deps.closed(e.id)) return;
+		this.endRefusal(e);
+	}
+
+	/**
+	 * The standing refusal ends (#2366): its `conversion-refused-left`, then
+	 * the hold's memo read again. A write that fails is reported once and
+	 * keeps the refusal.
+	 */
+	private endRefusal(e: IEntry): void {
 		try {
 			this.readers().recordConversionRefusedLeft(e.id, e.source.digest);
 		} catch (error) {
