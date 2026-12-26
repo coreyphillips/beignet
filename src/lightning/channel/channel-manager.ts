@@ -14348,11 +14348,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					!this.offeredRevertedCandidate(id) &&
 					!this.offeredStuckParent(id)
 				) {
-					this.switchFinalExitContained(id, storage, 'Exit switch failed: ');
+					this.switchFinalExitContained(
+						id,
+						storage,
+						txid,
+						'Exit switch failed: '
+					);
 					return;
 				}
 				if (closed && ChannelManager.confirmedClose(closed)) return;
-				this.switchFinalExitContained(id, storage);
+				this.switchFinalExitContained(id, storage, txid);
 				return;
 			}
 			// #2151 Step 4c2, 1.4: no switch while a confirmed close is set, nor
@@ -14370,7 +14375,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					(candidateReport && height <= 0))
 			)
 				return;
-			this.switchFinalExitContained(id, storage);
+			this.switchFinalExitContained(id, storage, txid);
 		}
 	}
 
@@ -14382,10 +14387,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private switchFinalExitContained(
 		id: string,
 		storage: SqliteStorage,
+		unspent: string,
 		prefix = 'Asset conversion exit switch failed: '
 	): void {
 		try {
-			if (this.switchFinalExit(id, storage)) this.exitSwitchReports.delete(id);
+			if (this.switchFinalExit(id, storage, unspent))
+				this.exitSwitchReports.delete(id);
 		} catch (error) {
 			const text = prefix + describeThrown(error);
 			const reported = this.exitSwitchReports.get(id) ?? new Set<string>();
@@ -14478,20 +14485,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * With an exit requested, request and broadcast the one of a newly observed
 	 * branch; true when it did. A request the wallet did not save threw before
-	 * its broadcast, so the observed branch's exit goes out then too.
+	 * its broadcast, so the observed branch's exit goes out then too, and so
+	 * does a channel's only exit once the scan reports its funding `unspent`.
 	 */
-	private switchFinalExit(id: string, storage: SqliteStorage): boolean {
+	private switchFinalExit(
+		id: string,
+		storage: SqliteStorage,
+		unspent: string
+	): boolean {
 		const opening = storage.loadFinalDaemonOpening(id);
 		const close = opening?.exitToBroadcast;
 		if (!close) return false;
 		const hash = this.observedFinalExit(id);
 		if (
-			hash &&
-			(bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash)
-				? opening.exitUnsaved
-				: storage
-						.loadFinalFundingExits(id)
-						.some((v) => v.fundingTxid.equals(hash)))
+			hash
+				? bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash)
+					? opening.exitUnsaved
+					: storage
+							.loadFinalFundingExits(id)
+							.some((v) => v.fundingTxid.equals(hash))
+				: opening.exitUnsaved && this.onlyFinalExit(id, storage, close, unspent)
 		) {
 			const exit = storage.requestFinalOpeningExit(id, hash);
 			// Stored now, so no later report offers it again. emit() stops at the
@@ -14511,10 +14524,31 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					report(error);
 				}
 			}
+			// The request that threw left these open.
+			if (opening.exitUnsaved) {
+				this.finalTransport?.closed(opening.session.peer, id);
+				this.assetConversion?.closed(id);
+			}
 			return true;
 		}
 		return false;
 	}
+
+	/** `close` is the channel's one exit, and spends the funding `txid`. */
+	private onlyFinalExit(
+		id: string,
+		storage: SqliteStorage,
+		close: Buffer,
+		txid: string
+	): boolean {
+		const exits = storage.loadFinalFundingExits(id);
+		return (
+			exits.length === 1 &&
+			exits[0].exit.equals(close) &&
+			Buffer.from(exits[0].fundingTxid).reverse().toString('hex') === txid
+		);
+	}
+
 	private observedFinalExit(id: string): Buffer | undefined {
 		// In the stuck state with our parent exit offered, the parent's,
 		// before every other rule, a live released entry's included (#2151

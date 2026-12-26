@@ -21,11 +21,15 @@
  * - X5: S's fee round past S's offer, R's commitment and revocation held:
  *   S's exit at the height where HTLC 0 is within 18, before E + 6; R,
  *   whose offer of the round is written too, exits by the same rule.
+ * - X6 (5, 6; #2348): X1's exit, its request on R's device but refused by
+ *   R's wallet: nothing sent while writes fail; the first scan after they
+ *   recover saves the request and hands the exit to the watcher, once.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
 import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
@@ -46,6 +50,7 @@ import { withAssetOpens } from './helpers/auxiliary-nodes';
 import {
 	broadcastsOf,
 	carrierOf,
+	profileChainWorld,
 	refuseFulfilsOf
 } from './helpers/asset-payments-chain';
 
@@ -80,7 +85,7 @@ async function pay(
 	return inv.paymentHash;
 }
 
-describe('Routed asset payments: the chain exits of a channel of the private splice profile (#2187 Step 6a, section 13 with v1.1, G1, X1 to X5)', function () {
+describe('Routed asset payments: the chain exits of a channel of the private splice profile (#2187 Step 6a, section 13 with v1.1, G1, X1 to X6)', function () {
 	this.timeout(60000);
 	withAssetOpens();
 	const s = scratch('asset-payments-chain-exits-');
@@ -250,4 +255,71 @@ describe('Routed asset payments: the chain exits of a channel of the private spl
 			expect(exits(w)).to.equal('S exit R exit');
 		});
 	});
+
+	for (const g of [5, 6] as const)
+		it(`X6 (${g}). R's exit at E - 18 that its wallet cannot save: nothing sent while writes fail; the first scan after they recover saves the request and sends the exit once (#2348)`, async () => {
+			await withPaymentsSwitch(async () => {
+				const c = await profileChainWorld(s, { generation: g });
+				w = c.w;
+				c.refuseFulfils(c.R);
+				await pay(w, 1);
+				const E = expiryOf(w, 0n);
+				const store = c.store(c.R);
+				const opening = (): ReturnType<typeof store.loadFinalDaemonOpening> =>
+					store.loadFinalDaemonOpening(c.w.p.id);
+				await c.advanceTo(E - 19);
+				expect(store.loadFinalFundingExits(w.p.id)).to.have.length(1);
+				const sent = broadcastsOf(c.manager(c.R));
+				const closed = sinon.spy(
+					(
+						c.manager(c.R) as unknown as {
+							finalTransport: { closed(peer: string, id: string): void };
+						}
+					).finalTransport,
+					'closed'
+				);
+				const errors = w.managerErrors[c.R];
+				errors.length = 0;
+				store['db'].exec(
+					"CREATE TEMP TRIGGER fail_write BEFORE UPDATE OF nonces_json ON final_opening_candidates BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END"
+				);
+				for (const h of [E - 18, E - 17, E - 16]) {
+					await c.advanceTo(h);
+					expect(opening()!.exitUnsaved).to.equal(true);
+				}
+				const exit = c.exitOf(c.R)!;
+				expect(sent).to.deep.equal([]);
+				expect(closed.callCount).to.equal(0);
+
+				store['db'].exec('DROP TRIGGER fail_write');
+				// Neither another funding's report nor one that finds no coin retries.
+				const funding = Buffer.from(Transaction.fromBuffer(exit).ins[0].hash)
+					.reverse()
+					.toString('hex');
+				const observe = (txid: string, height?: number): void =>
+					c.manager(c.R).observeFinalFunding(c.w.p.id, txid, height, false);
+				observe('ab'.repeat(32), E - 16);
+				observe('ab'.repeat(32));
+				observe(funding);
+				expect(opening()!.exitUnsaved).to.equal(true);
+				expect(sent).to.deep.equal([]);
+				await c.advanceTo(E - 15);
+				expect(opening()).not.to.have.property('exitUnsaved');
+				expect(sent.map((raw) => raw.toString('hex'))).to.deep.equal([
+					exit.toString('hex')
+				]);
+				expect(closed.callCount).to.equal(1);
+				expect(
+					c.book.chains
+						.get(String(c.R))!
+						.transaction(Transaction.fromBuffer(exit).getId())
+				).to.not.equal(undefined);
+				await c.advanceTo(E - 14);
+				expect(sent).to.have.length(1);
+				expect(errors).to.deep.equal([
+					'simulated write failure',
+					'Exit switch failed: simulated write failure'
+				]);
+			});
+		});
 });
