@@ -118,6 +118,7 @@ import {
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
 import { endAnchorGroups } from '../chain/asset-anchor-child';
+import { assetCloseRecoveredKey } from '../chain/asset-close-recovery';
 import { SPLICE_CONFLICT_DEPTH } from '../chain/chain-watcher';
 import { reportCurrent } from '../chain/report-tip';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
@@ -3368,6 +3369,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			...(this.assetUpdates!.roundStuck(idHex) !== undefined && {
 				roundStuck: true as const
 			}),
+			...(this.assetCloseRecovered(idHex) && { closeRecovered: true as const }),
 			htlcs: view.htlcs.map(
 				(h): IAuxiliaryChannelHtlc => ({
 					htlcId: h.id,
@@ -14716,6 +14718,66 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const collateral = this.assetCollateral.get(hex);
 		if (collateral && this.finalObservedClose.get(hex)?.txid === parent)
 			collateral.spentPayoutParent = confirmed ? parent : undefined;
+	}
+
+	/**
+	 * #2360: the watcher's pass found every claim of this node's on `close`
+	 * done (IChainWatcherChannelManager). Kept for a channel of the private
+	 * splice profile whose observed close is `close`, a force close, as one
+	 * `output-claim` record (`assetCloseRecoveredKey`, raw the close),
+	 * written once: an earlier record holds, and none is removed. True once
+	 * the record is held, so the watcher reads that close no more in this
+	 * process (review NOTE-1). Throws what the store throws; the watcher
+	 * reports it and asks again. The chain watcher's alone: a host never
+	 * calls it, as its guards check only the close's txid and kind and the
+	 * channel's profile.
+	 * @internal
+	 */
+	observeAssetCloseRecovered(id: Buffer, close: bitcoin.Transaction): boolean {
+		const hex = id.toString('hex');
+		if (this.assetCloseRecovered(hex)) return true;
+		const observed = this.finalObservedClose.get(hex);
+		if (
+			observed?.txid !== close.getId() ||
+			observed.state !== ChannelState.FORCE_CLOSED ||
+			!this.assetPaymentsChannel(hex)
+		)
+			return false;
+		this.config.finalOpening!.storage.finalSponsoredClaim(
+			hex,
+			assetCloseRecoveredKey(hex),
+			close.toHex()
+		);
+		(this.closeRecoveredRead ??= new Map()).set(hex, true);
+		return true;
+	}
+
+	/**
+	 * #2360 review: each channel's recovered-close record, read once a
+	 * process: its one writer is observeAssetCloseRecovered, which keeps
+	 * the answer here once written. Made on first use, so a manager built
+	 * from its prototype reads it too.
+	 */
+	private closeRecoveredRead?: Map<string, boolean>;
+
+	/**
+	 * #2360: whether a channel holds its recovered close's record, read by
+	 * key from its `output-claim` records with no write, so it reads the
+	 * same from the first answer after a start.
+	 */
+	private assetCloseRecovered(idHex: string): boolean {
+		const read = (this.closeRecoveredRead ??= new Map());
+		const known = read.get(idHex);
+		if (known !== undefined) return known;
+		const storage = this.config.finalOpening?.storage;
+		const key = assetCloseRecoveredKey(idHex);
+		const held =
+			!!storage &&
+			!!finalBranchReaders(storage)
+				?.finalOutputClaimRecords(idHex)
+				.some((r): boolean => r.template === key);
+		read.set(idHex, held);
+		return held;
 	}
 
 	assetOpeningCollateral(

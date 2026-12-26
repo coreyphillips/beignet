@@ -63,6 +63,12 @@ export interface IFinalOutputClaim {
 	matchesAssetPayout?: (spend: Transaction) => boolean;
 	/** Import an exact confirmed terminal payout using its original-device receipt. */
 	confirmAssetPayout?: (spend: Transaction) => Promise<boolean>;
+	/**
+	 * #2360 review SHOULD-1: beside `confirmAssetPayout`, whether a spend is
+	 * a payout of this node's by txid; undefined when it cannot tell. Read
+	 * only by the watcher's recovered-close verdict.
+	 */
+	ownAssetPayout?: (spend: Transaction) => boolean | undefined;
 	sponsor?: boolean;
 	paymentHash?: Buffer;
 	htlcId?: bigint;
@@ -730,6 +736,11 @@ export function finalHtlcClaim(params: {
 	toSelfDelay: number;
 	/** #2187 Step 6b (2.1): a claim the output cannot pay is the whole template. */
 	whole?: boolean;
+	/**
+	 * #2360: a second-level output of ours that the rate cannot sweep now
+	 * is still a child claim, with nothing to build (the profile's rules).
+	 */
+	keepSecondLevel?: boolean;
 }): IFinalOutputClaim | null {
 	const {
 		h,
@@ -744,7 +755,8 @@ export function finalHtlcClaim(params: {
 		peerSignature,
 		second,
 		toSelfDelay,
-		whole = false
+		whole = false,
+		keepSecondLevel = false
 	} = params;
 	const { outputIndex, htlc, tree } = h;
 	const offered = htlc.offeredBy === 'local';
@@ -815,7 +827,7 @@ export function finalHtlcClaim(params: {
 				spender.outs[inputIndex].value !== parent.outs[outputIndex].value
 			)
 				return null;
-			return revoked
+			const built = revoked
 				? keyPathClaim(
 						spender,
 						inputIndex,
@@ -838,6 +850,15 @@ export function finalHtlcClaim(params: {
 						[],
 						whole
 				  );
+			// #2360: the watcher builds nothing for it, and a recovered close
+			// waits for its spend.
+			if (built || !keepSecondLevel) return built;
+			return {
+				outputIndex: inputIndex,
+				relativeDelay: revoked ? 0 : toSelfDelay,
+				absoluteHeight: 0,
+				tx: null
+			};
 		};
 	return claim;
 }
