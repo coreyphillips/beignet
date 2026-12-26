@@ -305,7 +305,11 @@ import type {
 	IWatchtowerSession,
 	IWatchtowerUpdate
 } from '../watchtower/types';
-import type { IAuxiliaryCommitmentData } from '../channel/auxiliary';
+import {
+	AUXILIARY_CHANNEL_DUST_LIMIT,
+	MAX_AUXILIARY_HTLCS_PER_PARTY,
+	type IAuxiliaryCommitmentData
+} from '../channel/auxiliary';
 import { auxiliaryRevokedViewsToStore } from '../channel/auxiliary-revoked';
 import type { IChannelState } from '../channel/channel-state';
 import type { IHtlcSnapshotEntry } from '../channel/types';
@@ -445,6 +449,8 @@ interface IChannelTypeState {
 }
 /** The plain final Taproot type without the SCID alias bit, the only plain type after an asset one. */
 const PLAIN_TYPE_WITHOUT_ALIAS = '0100000000000000000000';
+/** The dust limit both sides of a plain opening need to turn asset, as the asset type has it. */
+const ASSET_DUST_LIMIT = Number(AUXILIARY_CHANNEL_DUST_LIMIT);
 const copyJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
 /**
@@ -3025,10 +3031,10 @@ export class SqliteStorage implements IStorageBackend {
 		if (
 			canonical.type === 'asset' &&
 			!state.openingAsset &&
-			(session.terms.localDustLimitSatoshis !== 354 ||
-				session.terms.remoteDustLimitSatoshis !== 354 ||
-				limits.local.maxAcceptedHtlcs > 83 ||
-				limits.remote.maxAcceptedHtlcs > 83)
+			(session.terms.localDustLimitSatoshis !== ASSET_DUST_LIMIT ||
+				session.terms.remoteDustLimitSatoshis !== ASSET_DUST_LIMIT ||
+				limits.local.maxAcceptedHtlcs > MAX_AUXILIARY_HTLCS_PER_PARTY ||
+				limits.remote.maxAcceptedHtlcs > MAX_AUXILIARY_HTLCS_PER_PARTY)
 		)
 			throw new Error('Channel opening terms do not fit the new type');
 		validateUpdateLimits(limits);
@@ -3582,10 +3588,10 @@ export class SqliteStorage implements IStorageBackend {
 		if (
 			current.type === 'plain' &&
 			!state.openingAsset &&
-			(terms.localDustLimitSatoshis !== 354 ||
-				terms.remoteDustLimitSatoshis !== 354 ||
-				limits.local.maxAcceptedHtlcs > 83 ||
-				limits.remote.maxAcceptedHtlcs > 83)
+			(terms.localDustLimitSatoshis !== ASSET_DUST_LIMIT ||
+				terms.remoteDustLimitSatoshis !== ASSET_DUST_LIMIT ||
+				limits.local.maxAcceptedHtlcs > MAX_AUXILIARY_HTLCS_PER_PARTY ||
+				limits.remote.maxAcceptedHtlcs > MAX_AUXILIARY_HTLCS_PER_PARTY)
 		)
 			throw new Error(
 				'Asset conversion requires channel parameters that fit the asset type'
