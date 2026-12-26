@@ -595,15 +595,30 @@ describe('Restore by type: a plain channel of a generation 6 wallet (#2151 Step 
 					const second = node.getChannel(p.extra!.channelId)!;
 					expect(second.htlcUsable, 'fixture: usable').to.equal(true);
 					expect(node.listChannels(), 'the listing').to.deep.equal([second]);
-					expect(
-						node['getLocalChannelEdges']().map((e) => [
-							e.shortChannelId.toString('hex'),
-							e.outboundMsat
-						]),
-						'the first hops'
-					).to.deep.equal([
-						[second.shortChannelId, second.spendableOutboundMsat]
-					]);
+					const minimum = p.managers[0].finalRemoteHtlcMinimum(
+						p.extra!.channelId
+					);
+					expect(minimum > 0n, 'fixture: a minimum').to.equal(true);
+					// The edge is built from the listing's own read, so a session
+					// that no longer reads does not stop it.
+					const session = p.stores[0].loadFinalOpeningSession;
+					p.stores[0].loadFinalOpeningSession = (): never => {
+						throw new Error('disk I/O error');
+					};
+					try {
+						expect(
+							node['getLocalChannelEdges']().map((e) => [
+								e.shortChannelId.toString('hex'),
+								e.outboundMsat,
+								e.htlcMinimumMsat
+							]),
+							'the first hops'
+						).to.deep.equal([
+							[second.shortChannelId, second.spendableOutboundMsat, minimum]
+						]);
+					} finally {
+						p.stores[0].loadFinalOpeningSession = session;
+					}
 					expect(reports, 'named once').to.deep.equal([
 						p.id + ': Channel left out of the channel list: ' + STALE
 					]);

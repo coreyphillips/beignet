@@ -15598,6 +15598,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							? status.spendableOutboundMsat
 							: 0n,
 					htlcUsable: !!enabled && !status?.pending,
+					...(session.updateLimits && {
+						peerHtlcMinimumMsat: BigInt(
+							session.updateLimits.remote.htlcMinimumMsat
+						)
+					}),
 					...(conversion && { conversion })
 				};
 			}
@@ -15607,22 +15612,30 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/** Throws only when the ids themselves cannot be read. */
 	private listFinalOpenings(storage: SqliteStorage): IChannelInfo[] {
 		const rows: IChannelInfo[] = [];
-		const failed: { id: string; text: string }[] = [];
-		for (const id of storage.loadFinalOpeningIds())
+		const failed: { id: string; channelId: Buffer | null; text: string }[] = [];
+		for (const id of storage.loadFinalOpeningIds()) {
+			// A malformed id can decode to another channel's, so it names none.
+			const channelId = /^[0-9a-f]{64}$/.test(id)
+				? Buffer.from(id, 'hex')
+				: null;
 			try {
-				rows.push(...this.finalOpeningInfo(Buffer.from(id, 'hex')));
+				if (!channelId)
+					throw new Error('Invalid final opening channel id ' + id);
+				rows.push(...this.finalOpeningInfo(channelId));
 				this.unlistedReports.delete(id);
 			} catch (error) {
-				failed.push({ id, text: UNLISTED + describeThrown(error) });
+				const text = UNLISTED + describeThrown(error);
+				failed.push({ id, channelId, text });
 			}
+		}
 		// Reported after the last read: a listener may list again, or destroy
 		// the node, and the channels still to be read would then fail too.
-		for (const { id, text } of failed) {
+		for (const { id, channelId, text } of failed) {
 			const reported = this.unlistedReports.get(id) ?? new Set<string>();
 			if (reported.has(text)) continue;
 			reported.add(text);
 			this.unlistedReports.set(id, reported);
-			this.emitContained('error', Buffer.from(id, 'hex'), text);
+			this.emitContained('error', channelId, text);
 		}
 		return rows;
 	}

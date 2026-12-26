@@ -22090,12 +22090,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		for (const info of this.channelManager.finalOpeningInfo()) {
 			if (!info.htlcUsable || !info.shortChannelId) continue;
-			const limits = this.channelManager.finalRemoteHtlcMinimum(info.channelId);
 			edges.push({
 				shortChannelId: Buffer.from(info.shortChannelId, 'hex'),
 				peer: Buffer.from(info.peerPubkey, 'hex'),
 				outboundMsat: info.spendableOutboundMsat ?? 0n,
-				htlcMinimumMsat: limits
+				htlcMinimumMsat: info.peerHtlcMinimumMsat ?? 0n
 			});
 		}
 		return edges;

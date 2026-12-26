@@ -255,6 +255,25 @@ describe('Final channel readiness on the daemon dispatcher', () => {
 			expect(ids()).to.deep.equal([second]);
 			expect(reports).to.deep.equal([report('disk I/O error')]);
 		});
+	it('reports a malformed id and does not read it as the channel it decodes to (#2337)', () => {
+		const { f, store, first, second } = listed();
+		const malformed = second.toUpperCase();
+		store.loadFinalOpeningIds = (): string[] => [malformed, first, second];
+		const reports: [Buffer | null, string][] = [];
+		f.manager.on('error', (id: Buffer | null, message: string) =>
+			reports.push([id, message])
+		);
+		expect(
+			f.manager.finalOpeningInfo().map((r) => r.channelId.toString('hex'))
+		).to.deep.equal([first, second]);
+		expect(reports).to.deep.equal([
+			[
+				null,
+				'Channel left out of the channel list: Invalid final opening channel id ' +
+					malformed
+			]
+		]);
+	});
 	it('throws when the listing itself cannot be read (#2337)', () => {
 		const { f, store } = listed();
 		store.loadFinalOpeningIds = (): never => {
