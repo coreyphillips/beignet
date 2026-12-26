@@ -138,6 +138,19 @@ export interface IAuxiliaryChannelInfo {
 	 * round is replayed at each reestablish. Present only when true.
 	 */
 	roundStuck?: true;
+	/**
+	 * #2360: on a channel of the private splice profile, its confirmed force
+	 * close is recovered: every output of the commitment this node claims or
+	 * may take, and every second-level output of its own, is spent 6 blocks
+	 * deep, by this node or the peer, and each spend that is this node's
+	 * asset payout is imported (the host's `restoreOutputReceipt` returned).
+	 * Bitcoin-only outputs count the same, with nothing to import; this
+	 * node's anchor does not, as it is never claimed once the commitment
+	 * confirms. Nothing more of this node's moves on that close. Stored once
+	 * set, so it reads the same after a restart, before any chain pass, and
+	 * never goes back. Present only when true.
+	 */
+	closeRecovered?: true;
 	/** The HTLCs in flight on the channel, each side's, with what they carry. */
 	htlcs: IAuxiliaryChannelHtlc[];
 }
