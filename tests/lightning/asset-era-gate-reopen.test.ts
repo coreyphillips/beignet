@@ -27,7 +27,8 @@
  *   available and leaves the gate open, so no reopening follows: the add
  *   admitted then goes at the lookup's end. By the chain check, by the
  *   peer's splice_locked, and by a reconnect whose lookup outlasts the
- *   reestablish, with no report after either re-proof.
+ *   reestablish, with no report after either re-proof. The reconnect's add
+ *   goes too while another channel's splice, proved next, is in its lookup.
  * - R5 (#2304; pin): the host's verify is part of the check. An add
  *   admitted while it is asked waits, and is committed on neither side when
  *   the host refuses. The next check that it answers commits the add.
@@ -220,6 +221,41 @@ async function dip(
 	};
 }
 
+/**
+ * A splice of another channel with the same peer, in side i's coordinator
+ * after the child's. Its lookup never answers. Returns whether it was asked.
+ */
+function stalledNeighbour(
+	p: IConversionPair,
+	i: 0 | 1,
+	child: IAssetEraChild
+): () => boolean {
+	const { entries } = (
+		p.managers[i] as unknown as {
+			assetSpliceConfirmation: {
+				entries: Map<string, { terms: { channelId: string } }>;
+			};
+		}
+	).assetSpliceConfirmation;
+	const entry = entries.get(p.id + '/' + child.txid)!;
+	const channelId = '0e'.repeat(32);
+	let asked = false;
+	entries.set(channelId + '/' + child.txid, {
+		...entry,
+		terms: { ...entry.terms, channelId },
+		lock: { suspend: (): void => undefined },
+		sample: {
+			height: child.height!,
+			prove: (): Promise<never> => {
+				asked = true;
+				return new Promise<never>((): void => undefined);
+			},
+			current: (): boolean => true
+		}
+	} as never);
+	return (): boolean => asked;
+}
+
 /** Side i admits an add of payment `n` at its next id. */
 function addAt(p: IConversionPair, i: 0 | 1, n: number): bigint {
 	const id = nextIdOf(p.stores[i], p.id);
@@ -385,7 +421,12 @@ describe('An asset era child: what waited while its gate was closed goes when it
 		});
 	});
 
-	for (const by of ['a chain check', "the peer's lock", 'a reconnect'] as const)
+	for (const by of [
+		'a chain check',
+		"the peer's lock",
+		'a reconnect',
+		"a reconnect, another channel's lookup held"
+	] as const)
 		it(`R4 (${by}). a report inside the lookup leaves the gate open, and the add admitted then is committed on both sides at the lookup's end, with no block`, async (): Promise<void> => {
 			await withPaymentsSwitch(async (): Promise<void> => {
 				const { r, child, run } = await eraWorld(s, 'R4 ' + by);
@@ -415,6 +456,10 @@ describe('An asset era child: what waited while its gate was closed goes when it
 					release = resolve;
 				});
 				lookups = 0;
+				const neighbour =
+					by === "a reconnect, another channel's lookup held"
+						? stalledNeighbour(p, i, child)
+						: undefined;
 				let done: Promise<unknown> = Promise.resolve();
 				if (by === 'a chain check') done = check();
 				else if (by === "the peer's lock")
@@ -450,6 +495,10 @@ describe('An asset era child: what waited while its gate was closed goes when it
 				release();
 				await done;
 				await settleLong(p);
+				if (neighbour)
+					expect(neighbour(), "the other channel's lookup is held").to.equal(
+						true
+					);
 				expect(
 					[viewOf(p, i), viewOf(p, k)],
 					"the add is committed on both sides at the lookup's end"

@@ -6325,10 +6325,6 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const confirmation = this.assetSpliceConfirmation;
 			if (!confirmation) return;
 			void confirmation
-				.reconnected(peerPubkey)
-				.catch((error): void =>
-					this.emitContained('error', null, error.message)
-				)
 				// The reconnect's re-proof is followed by no report: its end
 				// settles the gate, as a receive's and a retry's do (#2300,
 				// #2333). The gate's own rule applies, so a closed gate stays
@@ -6336,13 +6332,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// that changes nothing wakes nothing. An open gate stays open for
 				// the lookup, so what waited for it is woken here: the updates
 				// (#2304) and a stored close (#2314).
-				.then((): void => {
-					for (const [id, txids] of confirmation.splicesOf(peerPubkey)) {
-						for (const txid of txids) this.assetSpliceChecked(id, txid);
-						this.settleAssetSpliceDepth(id);
-						this.assetFundingVerified(id);
-					}
-				});
+				.reconnected(peerPubkey, (id, txid): void => {
+					this.assetSpliceChecked(id, txid);
+					this.settleAssetSpliceDepth(id);
+					this.assetFundingVerified(id);
+				})
+				.catch((error): void =>
+					this.emitContained('error', null, error.message)
+				);
 		});
 		contained((): void => {
 			void this.conversionLock

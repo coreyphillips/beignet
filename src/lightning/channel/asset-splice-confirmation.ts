@@ -684,31 +684,36 @@ export class AssetSpliceConfirmationCoordinator {
 				);
 		}
 	}
-	async reconnected(peer: string): Promise<void> {
+	/**
+	 * Prove each of the peer's splices again, in turn. `ended` is told at
+	 * each one's own end, proved or not, so what waits for one never waits
+	 * for the next one's lookup (#2304).
+	 */
+	async reconnected(
+		peer: string,
+		ended: (id: string, txid: string) => void
+	): Promise<void> {
 		for (const e of this.entries.values())
 			if (e.peer === peer) {
 				e.sent = undefined;
+				const { channelId, txid } = e.terms;
 				const sample = e.sample;
-				if (sample?.current())
-					await this.observe(
-						e.terms.channelId,
-						e.terms.txid,
-						sample.height,
-						sample.prove,
-						sample.current
-					);
+				try {
+					// Awaited with nothing to prove too, so `ended` never runs
+					// inside the caller's turn.
+					await (sample?.current()
+						? this.observe(
+								channelId,
+								txid,
+								sample.height,
+								sample.prove,
+								sample.current
+						  )
+						: undefined);
+				} finally {
+					ended(channelId, txid);
+				}
 			}
-	}
-	/** The splices with an entry of this peer (#2333), by channel. */
-	splicesOf(peer: string): Map<string, string[]> {
-		const splices = new Map<string, string[]>();
-		for (const { peer: owner, terms } of this.entries.values())
-			if (owner === peer)
-				splices.set(terms.channelId, [
-					...(splices.get(terms.channelId) ?? []),
-					terms.txid
-				]);
-		return splices;
 	}
 	disconnected(peer: string): void {
 		// The independent chain watch still establishes which funding can be spent offline.
