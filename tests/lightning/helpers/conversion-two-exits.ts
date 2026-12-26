@@ -672,7 +672,7 @@ export class HeaderChain {
 }
 
 export class TwoExitBackend implements IChainBackend {
-	private heads: Array<(height: number) => void> = [];
+	private heads: Array<(height: number, linked?: boolean) => void> = [];
 	/**
 	 * #2151 Step 5a: the inclusion lookup, set only by `withHeaders`, so a
 	 * backend built without headers has none (contract 2.3, N12).
@@ -709,10 +709,12 @@ export class TwoExitBackend implements IChainBackend {
 	setTransaction(tx: bitcoin.Transaction): void {
 		this.txs.set(tx.getId(), tx.toBuffer());
 	}
-	newBlock(height: number): void {
-		for (const cb of this.heads) cb(height);
+	newBlock(height: number, linked?: boolean): void {
+		for (const cb of this.heads) cb(height, linked);
 	}
-	async subscribeToHeaders(cb: (height: number) => void): Promise<void> {
+	async subscribeToHeaders(
+		cb: (height: number, linked?: boolean) => void
+	): Promise<void> {
 		this.heads.push(cb);
 	}
 	async subscribeToScriptHash(): Promise<void> {

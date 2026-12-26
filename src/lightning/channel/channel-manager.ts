@@ -1506,7 +1506,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A landed import changes what the depth gate reads (#2333).
 				(id): void => this.settleAssetSpliceDepth(id),
 				(id, outpoint): boolean =>
-					this.finalFundingChecks.get(id + '/' + outpoint)?.() === true
+					this.finalFundingChecks.get(id + '/' + outpoint)?.() === true,
+				// The depth that ends a released conversion at its parent's close.
+				(id, parent): boolean => {
+					const close = this.finalObservedClose.get(id);
+					return (
+						!!close?.height &&
+						close.height > 0 &&
+						this._currentBlockHeight - close.height + 1 >=
+							SPLICE_CONFLICT_DEPTH &&
+						!!close.spends &&
+						!close.spends.includes(parent)
+					);
+				}
 			);
 		}
 		if (config.finalOpening && config.verifyRemoteFundingInput) {
@@ -7932,10 +7944,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly _raisesPending = new Map<string, number>();
 
 	/**
-	 * Forward new block to all active chain monitors.
+	 * Forward new block to all active chain monitors. `linked` says that the
+	 * block is known to build on the last one.
 	 */
-	handleNewBlock(blockHeight: number): ChainAction[] {
+	handleNewBlock(blockHeight: number, linked = false): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
+		if (!linked) this.assetSpliceConfirmation?.tipUnlinked();
 		// First, before anything this block starts, so no check started in
 		// this block sees its own block's increment (#2151 Step 6c2, v1.3
 		// item 1).
@@ -13664,7 +13678,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		height: number | undefined,
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
-		proveMempoolParent?: AssetSpliceParentLookup
+		proveMempoolParent?: AssetSpliceParentLookup,
+		unspent?: boolean
 	): Promise<void> {
 		await this.assetSpliceConfirmation?.observe(
 			id,
@@ -13672,7 +13687,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			height,
 			prove,
 			current,
-			proveMempoolParent
+			proveMempoolParent,
+			unspent
 		);
 		this.assetSpliceChecked(id, txid);
 	}

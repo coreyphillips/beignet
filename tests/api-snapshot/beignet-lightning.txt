@@ -969,7 +969,7 @@ method chain.ElectrumBackend.resubscribeAll(): Promise<void>
 method chain.ElectrumBackend.setElectrum(electrum: beignet#Electrum): void
 method chain.ElectrumBackend.startReconnectMonitor(intervalMs?: number): void
 method chain.ElectrumBackend.stopReconnectMonitor(): void
-method chain.ElectrumBackend.subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>
+method chain.ElectrumBackend.subscribeToHeaders(onNewBlock: (height: number, linked?: boolean) => void): Promise<void>
 method chain.ElectrumBackend.subscribeToScriptHash(scriptHash: string, onChange: () => void): Promise<void>
 method chain.ElectrumBackend.unsubscribeScriptHash(scriptHash: string): boolean
 method chain.ElectrumBackend.watchScriptHash(scriptHash: string, onChange: () => void): Promise<() => void>
@@ -1005,7 +1005,7 @@ method chain.IChainBackend.getScriptHashHistory(scriptHash: string): Promise<Arr
 method chain.IChainBackend.getTransaction(txid: string): Promise<Buffer>
 method chain.IChainBackend.getTransactionMerkleProof?(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
 method chain.IChainBackend.listUnspent?(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
-method chain.IChainBackend.subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>
+method chain.IChainBackend.subscribeToHeaders(onNewBlock: (height: number, linked?: boolean) => void): Promise<void>
 method chain.IChainBackend.subscribeToScriptHash(scriptHash: string, onChange: () => void): Promise<void>
 method chain.IChainBackend.watchScriptHash?(scriptHash: string, onChange: () => void): Promise<() => void>
 interface chain.IChainErrorAction
@@ -1027,7 +1027,7 @@ method chain.IChainWatcherChannelManager.fundingLineageSpend?(channelIdHex: stri
 method chain.IChainWatcherChannelManager.handleFundingConfirmed(channelId: Buffer, confirmedTxidHex?: beignet/cli#TxidHex): void
 method chain.IChainWatcherChannelManager.handleFundingSpendAbsent(channelId: Buffer, scan?: chain.IFundingSpendScan, feeRatePerVbyte?: number): boolean
 method chain.IChainWatcherChannelManager.handleFundingSpent(channelId: Buffer, spendingTx: bitcoinjs-lib#Transaction, blockHeight: number, destinationScript: Buffer, feeRatePerVbyte?: number, revocationBasepointSecret?: Buffer, paymentPrivkey?: Buffer, network?: bitcoinjs-lib#Network, spentOutpoint?: { txid: string; outputIndex: number; }): void
-method chain.IChainWatcherChannelManager.handleNewBlock(blockHeight: number): void
+method chain.IChainWatcherChannelManager.handleNewBlock(blockHeight: number, linked?: boolean): void
 method chain.IChainWatcherChannelManager.handleOutputSpent(txid: string, outputIndex: number, spendingTx: bitcoinjs-lib#Transaction, blockHeight: number): void
 method chain.IChainWatcherChannelManager.handleOutputUnspent(txid: string, outputIndex: number): void
 method chain.IChainWatcherChannelManager.hasAssetSpliceWatch?(id: string, txid: string): boolean
@@ -1038,7 +1038,7 @@ method chain.IChainWatcherChannelManager.observeAssetCloseRecovered?(id: Buffer,
 method chain.IChainWatcherChannelManager.observeAssetFundingBroadcast?(txid: string, raw: Buffer): void
 method chain.IChainWatcherChannelManager.observeAssetOpeningAnchor?(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method chain.IChainWatcherChannelManager.observeAssetOpeningPayout?(id: Buffer, parent: string, confirmed: boolean): void
-method chain.IChainWatcherChannelManager.observeAssetSpliceFunding?(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup): Promise<void>
+method chain.IChainWatcherChannelManager.observeAssetSpliceFunding?(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup, unspent?: boolean): Promise<void>
 method chain.IChainWatcherChannelManager.observeConversionFunding?(id: string, txid: string, height: number | undefined, prove: ((height: number) => Promise<channel.IAssetSpliceAnchor>) | undefined, fresh: () => boolean, tip?: number): Promise<void>
 method chain.IChainWatcherChannelManager.observeConversionSpend?(channelIdHex: string, spendingTx: bitcoinjs-lib#Transaction, height: number): boolean
 method chain.IChainWatcherChannelManager.observeFinalFunding?(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
@@ -1811,7 +1811,7 @@ method channel.ChannelManager.handleFundingConfirmed(channelId: Buffer, confirme
 method channel.ChannelManager.handleFundingSpendAbsent(channelId: Buffer, scan?: chain.IFundingSpendScan, feeRatePerVbyte?: number): boolean
 method channel.ChannelManager.handleFundingSpent(channelId: Buffer, spendingTx: bitcoinjs-lib#Transaction, blockHeight: number, destinationScript: Buffer, feeRatePerVbyte?: number, revocationBasepointSecret?: Buffer, paymentPrivkey?: Buffer, network?: bitcoinjs-lib#Network, spentOutpoint?: { txid: string; outputIndex: number; }): chain.ChainAction[]
 method channel.ChannelManager.handleMessage(peerPubkey: string, type: number, payload: Buffer): void
-method channel.ChannelManager.handleNewBlock(blockHeight: number): chain.ChainAction[]
+method channel.ChannelManager.handleNewBlock(blockHeight: number, linked?: boolean): chain.ChainAction[]
 method channel.ChannelManager.handleOutputSpent(txid: string, outputIndex: number, spendingTx: bitcoinjs-lib#Transaction, blockHeight: number): chain.ChainAction[]
 method channel.ChannelManager.handleOutputUnspent(txid: string, outputIndex: number): chain.ChainAction[]
 method channel.ChannelManager.handlePeerDisconnected(peerPubkey: string, cause?: { initiator: 'local' | 'remote'; reason?: string; }): void
@@ -1845,7 +1845,7 @@ method channel.ChannelManager.observeAssetCloseRecovered(id: Buffer, close: bitc
 method channel.ChannelManager.observeAssetFundingBroadcast(txid: string, raw: Buffer): void
 method channel.ChannelManager.observeAssetOpeningAnchor(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method channel.ChannelManager.observeAssetOpeningPayout(id: Buffer, parent: string, confirmed: boolean): void
-method channel.ChannelManager.observeAssetSpliceFunding(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup): Promise<void>
+method channel.ChannelManager.observeAssetSpliceFunding(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup, unspent?: boolean): Promise<void>
 method channel.ChannelManager.observeConversionFunding(id: string, txid: string, height: number | undefined, prove: channel.ConversionInclusionLookup | undefined, fresh: () => boolean, tip?: number): Promise<void>
 method channel.ChannelManager.observeConversionSpend(idHex: string, spendingTx: bitcoinjs-lib#Transaction, _height: number): boolean
 method channel.ChannelManager.observeFinalFunding(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void

@@ -59,8 +59,14 @@ export class ChainBackendUnavailableError extends Error {
  * Abstract chain backend interface. Can be backed by Electrum, Esplora, etc.
  */
 export interface IChainBackend {
-	/** Subscribe to new block headers. Callback receives block height. */
-	subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>;
+	/**
+	 * Subscribe to new block headers. Callback receives block height, and
+	 * `linked` when the block is known to build on the one handed on before
+	 * it. Without it a taller block can belong to a replacement chain (#2319).
+	 */
+	subscribeToHeaders(
+		onNewBlock: (height: number, linked?: boolean) => void
+	): Promise<void>;
 	/** Changes, including the mempool. The returned disposer removes just this watch. */
 	watchScriptHash?(
 		scriptHash: string,
@@ -486,7 +492,7 @@ export interface IChainWatcherChannelManager {
 		listener: ChannelManagerEvents[K]
 	): void;
 	listChannels(): Channel[];
-	handleNewBlock(blockHeight: number): void;
+	handleNewBlock(blockHeight: number, linked?: boolean): void;
 	handleFundingConfirmed(channelId: Buffer, confirmedTxidHex?: TxidHex): void;
 	observeAssetFundingBroadcast?(txid: string, raw: Buffer): void;
 	observeAssetOpeningPayout?(
@@ -550,13 +556,15 @@ export interface IChainWatcherChannelManager {
 	suspendAssetSpliceFunding?(id: string, txid: string): void;
 	/** Takes the watcher's spend check, or none (ChannelManager.setSpendCheck). */
 	setSpendCheck?(check: SpendCheck | undefined): void;
+	/** `unspent`: this scan found the splice's output unspent. */
 	observeAssetSpliceFunding?(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
-		proveMempoolParent?: AssetSpliceParentLookup
+		proveMempoolParent?: AssetSpliceParentLookup,
+		unspent?: boolean
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
@@ -1182,9 +1190,9 @@ export class ChainWatcher extends EventEmitter {
 			// callback and re-invokes it across reconnects, and stopping the
 			// watcher does not clear it. Gate it on the generation, or headers
 			// arriving after teardown still advance the ChannelManager.
-			await this.backend.subscribeToHeaders((height: number) => {
+			await this.backend.subscribeToHeaders((height, linked) => {
 				if (!this.isCurrentGeneration(generation)) return;
-				this.handleNewBlock(height);
+				this.handleNewBlock(height, linked);
 			});
 		} catch (err) {
 			if (this.lifecycleGeneration === generation) {
@@ -2666,7 +2674,7 @@ export class ChainWatcher extends EventEmitter {
 		);
 	}
 
-	private handleNewBlock(height: number): void {
+	private handleNewBlock(height: number, linked?: boolean): void {
 		// A retained backend header callback can fire after teardown. Advancing
 		// the ChannelManager then would resolve HTLCs and drive closes for a
 		// watcher that is no longer watching.
@@ -2749,7 +2757,7 @@ export class ChainWatcher extends EventEmitter {
 		}
 
 		// Advance all chain monitors
-		this.channelManager.handleNewBlock(height);
+		this.channelManager.handleNewBlock(height, linked);
 
 		// Check all watched fundings for confirmation, announcement depth and
 		// the spend that closes the channel.
@@ -3796,7 +3804,8 @@ export class ChainWatcher extends EventEmitter {
 											recovery,
 											fresh
 										)
-								: undefined
+								: undefined,
+							!!funding
 						);
 					} catch (error) {
 						finish?.();
