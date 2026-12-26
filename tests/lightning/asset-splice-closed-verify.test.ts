@@ -256,6 +256,27 @@ describe("a closed or restored channel's asset splice is not verified at every b
 		});
 	}
 
+	it('force closes on the splice from a recheck that finds a close 6 deep taken back before the new tip is known', async () => {
+		await watch();
+		await peerLock();
+		await closeBelowDepth();
+		expect(await block()).to.deep.equal(none);
+		unspent();
+		const before = { verifies, lookups };
+		watcher.recheckAllWatches();
+		await tick();
+		expect({
+			verifies: verifies - before.verifies,
+			lookups: lookups - before.lookups
+		}).to.deep.equal(once);
+		expect(available()).to.equal(true);
+		const { ok, error } = manager.forceClose(
+			Buffer.from(f.id, 'hex'),
+			Buffer.alloc(0)
+		);
+		expect({ ok, error }).to.deep.equal({ ok: true, error: undefined });
+	});
+
 	it('keeps checking past the depth until the host answers the import it owes, then stops', async () => {
 		refuseConfirm = new Error('Asset splice proofs are not ready to import');
 		await watch();
@@ -338,10 +359,19 @@ describe("a closed or restored channel's asset splice is not verified at every b
 		expect(errors).to.deep.equal([refuseVerify.message]);
 	});
 
-	it('asks again at the next block after any other refusal', async () => {
-		refuseVerify = new Error('Asset proofs are syncing');
-		await watch();
-		expect((await block()).verifies).to.equal(1);
-		expect(errors).to.deep.equal([refuseVerify.message, refuseVerify.message]);
-	});
+	for (const [name, refusal] of [
+		['any other refusal', new Error('Asset proofs are syncing')],
+		[
+			'a refusal whose longer code starts with the Recovery one',
+			Object.assign(new Error(RECOVERY + '_PENDING: try again'), {
+				code: RECOVERY + '_PENDING'
+			})
+		]
+	] as const)
+		it(`asks again at the next block after ${name}`, async () => {
+			refuseVerify = refusal;
+			await watch();
+			expect((await block()).verifies).to.equal(1);
+			expect(errors).to.deep.equal([refusal.message, refusal.message]);
+		});
 });

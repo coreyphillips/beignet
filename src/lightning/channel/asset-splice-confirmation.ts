@@ -93,6 +93,8 @@ interface Entry {
 	mined?: boolean;
 	/** The block the last lookup found the splice in, while each new tip is known to build on the last (#2319). */
 	anchored?: { blockHash: string; height: number };
+	/** Whether the last scan found the splice's output unspent, so any close still recorded for the channel is stale (#2319). */
+	unspent?: boolean;
 	sample?: {
 		height: number;
 		prove: AssetSpliceInclusionLookup;
@@ -125,9 +127,10 @@ const CONFIRM_ATTEMPTS = 5;
 const HOST_RECOVERY = 'ERR_BEIGNET_LN_RECOVERY';
 const message = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
+/** Matched whole: a longer code that starts with this one is another refusal. */
 const isRecoveryRefusal = (error: unknown): boolean =>
 	(error as { code?: unknown } | undefined)?.code === HOST_RECOVERY ||
-	message(error).includes(HOST_RECOVERY);
+	new RegExp(`\\b${HOST_RECOVERY}\\b`).test(message(error));
 
 /** Bearer of no funding keys. Peer locks and wallet imports are bound to each original-device funding receipt. */
 export class AssetSpliceConfirmationCoordinator {
@@ -494,7 +497,9 @@ export class AssetSpliceConfirmationCoordinator {
 	 */
 	private closeSettled(e: Entry): boolean {
 		return (
-			!!this.closedAtDepth?.(e.terms.channelId, e.parent) && !this.hostOwed(e)
+			!e.unspent &&
+			!!this.closedAtDepth?.(e.terms.channelId, e.parent) &&
+			!this.hostOwed(e)
 		);
 	}
 	private async settled(e: Entry, ticket: number): Promise<void> {
@@ -615,10 +620,13 @@ export class AssetSpliceConfirmationCoordinator {
 		height: number | undefined,
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
-		proveMempoolParent?: AssetSpliceParentLookup
+		proveMempoolParent?: AssetSpliceParentLookup,
+		/** What a scan read. Absent when its sample is proved again. */
+		unspent?: boolean
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !current()) return;
+		if (unspent !== undefined) e.unspent = unspent;
 		const ticket = ++e.ticket;
 		const fresh = (): boolean => ticket === e.ticket && current();
 		e.lock.suspend();
