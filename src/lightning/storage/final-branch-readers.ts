@@ -293,7 +293,22 @@ export interface IFinalBranchReaders {
 		txid: string,
 		height: number
 	): boolean;
-	/** A released conversion's lock events, confirmation, lock depth and adoption, read strictly; null when not released. */
+	/**
+	 * Append `conversion-adoption-refused` at the candidate's block (#2366):
+	 * a rule of the record writer refused its adoption; false while one
+	 * stands.
+	 */
+	recordConversionAdoptionRefused(
+		channelId: string,
+		digest: string,
+		blockHash: string,
+		height: number
+	): boolean;
+	/** Append `conversion-refused-left` (#2366): the refused candidate left the chain; false when no refusal stands. */
+	recordConversionRefusedLeft(channelId: string, digest: string): boolean;
+	/** Whether a released conversion's adoption refusal stands (#2366), read tolerantly. */
+	conversionAdoptionRefused(channelId: string): boolean;
+	/** A released conversion's lock events, confirmation, lock depth, adoption and standing refusal (#2366), read strictly; null when not released. */
 	conversionLockState(
 		channelId: string,
 		digest: string
@@ -306,6 +321,7 @@ export interface IFinalBranchReaders {
 		dropped: boolean;
 		minimumDepth: number;
 		adopted: boolean;
+		refused?: { blockHash: string; height: number };
 	} | null;
 	/** The next HTLC ids, by opening role, in the seed of the record that adopts a conversion, read strictly; undefined before the record. */
 	conversionSeedHtlcIds(
@@ -334,7 +350,8 @@ export interface IFinalBranchReaders {
 	/**
 	 * Whether the latest record's conversion holds `reconcile` after its
 	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7), or a reverted
-	 * candidate's residual is on disk (#2151 Step 6a, v1.1 item 8): one count of the
+	 * candidate's residual is on disk (#2151 Step 6a, v1.1 item 8), or a
+	 * refused adoption stands (#2366): one count of the
 	 * channel's `channel-type` and `conversion` rows, generation 6 only, and
 	 * the scope read again only when that count changed. It throws when the
 	 * channel has a record and `conversion` rows whose scope does not read

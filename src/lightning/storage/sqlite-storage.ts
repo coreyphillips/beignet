@@ -1627,6 +1627,18 @@ export class SqliteStorage implements IStorageBackend {
 				this.latestConversionReverted(id),
 			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
 				this.recordConversionRevertedConfirmed(id, digest, txid, height),
+			// #2366: a refused adoption's hold, its end and its read.
+			recordConversionAdoptionRefused: (
+				id,
+				digest,
+				blockHash,
+				height
+			): boolean =>
+				this.recordConversionAdoptionRefused(id, digest, blockHash, height),
+			recordConversionRefusedLeft: (id, digest): boolean =>
+				this.recordConversionRefusedLeft(id, digest),
+			conversionAdoptionRefused: (id): boolean =>
+				this.conversionAdoptionRefused(id),
 			// The claims' read: a failure counts as unrevoked (v1.5 item 1).
 			candidateOwnRevoked: (id, height): boolean =>
 				this.candidateOwnRevoked(id, height, false),
@@ -5305,6 +5317,67 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	/**
+	 * A rule of the record writer refused the released candidate's adoption
+	 * with the candidate in a block at its lock depth (#2366): its
+	 * `conversion-adoption-refused` at that block, which holds the channel
+	 * while it stands. Refused for a digest a record adopts and for anything
+	 * the parser refuses; false, with nothing appended, while one stands.
+	 */
+	private recordConversionAdoptionRefused(
+		channelId: string,
+		digest: string,
+		blockHash: string,
+		height: number
+	): boolean {
+		const found = this.releasedForWrite(channelId, digest);
+		if (found.adoptionRefused) return false;
+		if (this.conversionAdopted(channelId, found))
+			throw new Error('Asset conversion is already adopted');
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-adoption-refused',
+			digest,
+			blockHash,
+			height
+		});
+		return true;
+	}
+
+	/**
+	 * The refused candidate left the chain (#2366): its
+	 * `conversion-refused-left`, which ends the standing refusal and gives
+	 * the channel back. False, with nothing appended, when none stands.
+	 */
+	private recordConversionRefusedLeft(
+		channelId: string,
+		digest: string
+	): boolean {
+		const found = this.releasedForWrite(channelId, digest);
+		if (!found.adoptionRefused) return false;
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-refused-left',
+			digest
+		});
+		return true;
+	}
+
+	/**
+	 * Whether a released conversion's adoption refusal stands (#2366), read
+	 * tolerantly behind the row count: no record adopts it, and no revert
+	 * or parent close ended it.
+	 */
+	private conversionAdoptionRefused(channelId: string): boolean {
+		return this.finalConversions(channelId, true).some(
+			(c): boolean =>
+				!!c.adoptionRefused &&
+				c.released &&
+				!c.dropped &&
+				!c.reverted &&
+				!c.parentClosed &&
+				!this.conversionAdopted(channelId, c)
+		);
+	}
+
+	/**
 	 * A close of the released candidate's parent reached 6 blocks deep
 	 * (#2151 Step 6c2, section 2.2): `conversion-parent-closed`, read
 	 * strictly and refused for a reverted or adopted digest and for anything
@@ -5440,6 +5513,7 @@ export class SqliteStorage implements IStorageBackend {
 		dropped: boolean;
 		minimumDepth: number;
 		adopted: boolean;
+		refused?: { blockHash: string; height: number };
 	} | null {
 		const c = this.finalConversions(channelId).find(
 			(x): boolean => x.digest === digest
@@ -5459,7 +5533,9 @@ export class SqliteStorage implements IStorageBackend {
 			// section 2.2).
 			dropped: c.dropped || !!c.reverted || !!c.parentClosed,
 			minimumDepth: c.candidate.minimumDepth,
-			adopted: this.conversionAdopted(channelId, c)
+			adopted: this.conversionAdopted(channelId, c),
+			// The standing refusal of its adoption (#2366).
+			...(c.adoptionRefused && { refused: { ...c.adoptionRefused } })
 		};
 	}
 
@@ -5570,7 +5646,8 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * Whether the latest record's conversion holds `reconcile` after its
 	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7), or since #2151 Step 6a
-	 * (v1.1 item 8) a reverted candidate's residual is on disk. One row count, in
+	 * (v1.1 item 8) a reverted candidate's residual is on disk, or since
+	 * #2366 a refused adoption stands. One row count, in
 	 * generation 6 only; the scope is read again only when the count
 	 * changed, so an update gate does not parse it on each call. A record
 	 * with `conversion` rows whose scope does not read strictly throws, and
@@ -5711,6 +5788,10 @@ export class SqliteStorage implements IStorageBackend {
 			)
 		)
 			return true;
+		// A refused adoption whose candidate is in a block holds it too
+		// (#2366), until the candidate leaves the chain, a record adopts it or
+		// a revert or parent close ends it; read as tolerantly.
+		if (this.conversionAdoptionRefused(channelId)) return true;
 		return !!this.reconciledState(channelId);
 	}
 
