@@ -264,16 +264,23 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			expect(exitsSent(x, x.cand), label).to.equal(0);
 			expect(exitsSent(x, second.txid), label).to.equal(0);
 		}
+		// A reorganisation drops the close before the second is checked again.
+		report(x, 0, second.txid, 0, true);
+		report(x, 0, first.txid, PAIR_HEIGHT);
+		x.p.managers[0].handleFundingConfirmed(x.p.channelId, first.txid as never);
+		expect(closeOf(x.p.managers[0], x.p.id)).to.equal(undefined);
+		expect(savedExitOn(x), 'the close is gone').to.equal(first.txid);
+		expect(exitsSent(x, second.txid), 'the close is gone').to.equal(0);
 	});
 
-	/** An adopted splice of side 0's channel and the funding it spent. */
-	interface IAdoptedSplice {
+	/** A splice of side 0's channel and the funding it spent. */
+	interface ISpliceStep {
 		x: IExitPair;
 		parent: { tx: Transaction; index: number };
 		child: { tx: Transaction; index: number };
 	}
 
-	async function adoptedOnOpening(): Promise<IAdoptedSplice> {
+	async function adoptedOnOpening(): Promise<ISpliceStep> {
 		const { p, child, childIndex } = await splicedPlainPair(s);
 		const opening = p.stores[0].loadFinalOpening(p.id)!;
 		return {
@@ -286,7 +293,7 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 		};
 	}
 
-	async function adoptedOnRecord(): Promise<IAdoptedSplice> {
+	async function adoptedOnRecord(): Promise<ISpliceStep> {
 		const x = await lockRun(s, 'asset');
 		await adoptBoth(x);
 		const child = await eraSplice(x, 'adopted');
@@ -301,16 +308,34 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 		};
 	}
 
-	for (const [era, adopted] of [
-		["a plain opening's era", adoptedOnOpening],
-		["a plain record's era", adoptedOnRecord]
+	/** The same steps for a splice still waiting for its lock, seen in the mempool. */
+	const waiting =
+		(setup: typeof openingEra) => async (): Promise<ISpliceStep> => {
+			const { x, child } = await setup(s);
+			const spends = x.p.managers[0].finalSpliceParent(x.p.id, child.txid)!;
+			report(x, 0, child.txid, 0, true);
+			return {
+				x,
+				parent: {
+					tx: Transaction.fromHex(spends.fundingTxHex),
+					index: spends.fundingOutputIndex
+				},
+				child: { tx: child.tx, index: child.index }
+			};
+		};
+
+	for (const [state, era, spliced] of [
+		['adopted', "a plain opening's era", adoptedOnOpening],
+		['adopted', "a plain record's era", adoptedOnRecord],
+		['pending', "a plain opening's era", waiting(openingEra)],
+		['pending', "a plain record's era", waiting((d) => recordEra(d, true))]
 	] as const)
 		for (const [tip, blocks] of [
 			['the same height', 0],
 			['the next height', 1]
 		] as const)
-			it(`moves the saved exit to the parent when a new tip at ${tip} drops the adopted splice and its confirmed close in ${era} (#2350)`, async () => {
-				const { x, parent, child } = await adopted();
+			it(`moves the saved exit to the parent when a new tip at ${tip} drops the ${state} splice and its confirmed close in ${era} (#2350)`, async () => {
+				const { x, parent, child } = await spliced();
 				const m = x.p.managers[0];
 				const [parentTxid, childTxid] = [parent.tx.getId(), child.tx.getId()];
 				const tipHeight = PAIR_HEIGHT + 20;
@@ -333,7 +358,7 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 					m.forgetFinalFundingConfirmation(id, txid)
 				);
 				const serve = (
-					{ tx, index }: IAdoptedSplice['parent'],
+					{ tx, index }: ISpliceStep['parent'],
 					history: { txid: string; height: number }[],
 					unspentAt?: number
 				): void => {

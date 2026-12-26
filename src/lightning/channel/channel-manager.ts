@@ -6990,7 +6990,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						confirmedTxidHex,
 						!!this.finalTransport?.connected(id)
 					);
+				const close = this.finalObservedClose.get(id);
 				this.updateFinalDepth(id);
+				// This funding's height was reported while the close of another
+				// still held the exit there (#2350). A close of this one holds the
+				// exit here, where choosing again could take a stale sighting.
+				if (
+					close &&
+					!this.finalObservedClose.has(id) &&
+					!close.spends?.some((o): boolean =>
+						o.startsWith(confirmedTxidHex + ':')
+					)
+				)
+					this.reselectPlainExit(id);
 			}
 			return;
 		}
@@ -7899,6 +7911,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		)
 			return;
 		close.absent = true;
+		this.reselectPlainExit(id);
+	}
+
+	/** The exit chosen again, for a close that no longer names its funding (#2350). */
+	private reselectPlainExit(id: string): void {
 		const storage = this.config.finalOpening?.storage;
 		// A conversion's exits stay where a confirmed close left them, as in
 		// `observeFinalFunding`.
