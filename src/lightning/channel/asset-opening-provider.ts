@@ -201,11 +201,12 @@ export interface IAssetConversionParentFacts {
 	parentValueSats: string;
 	/**
 	 * Decimal msat: each role's balance at state N before the commitment fee
-	 * and the anchors. The engine reads them in two checks only: the
-	 * candidate's two balances must add up to `parentValueSats` plus both
-	 * contributions, times 1000 (layout check 8), and a role whose candidate
-	 * balance is below its fact here keeps its reserve on the candidate
-	 * (check 12's trade rule). How the trade splits them is the hosts'
+	 * and the anchors. The start holds both of them to their channel
+	 * reserve, the opener after the commitment fee and the anchors (#2365).
+	 * The candidate's two balances must add up to `parentValueSats` plus
+	 * both contributions, times 1000 (layout check 8), and hold the same
+	 * rule at the candidate's capacity, at the start from the terms and at
+	 * check 12 from the layout. How the trade splits them is the hosts'
 	 * agreement.
 	 */
 	balanceMsat: { opener: string; acceptor: string };

@@ -70,6 +70,27 @@ export function validateFinalSpliceReserves(
 	}
 }
 
+/**
+ * Both sides at their channel reserve at `capacity`, the opener after its
+ * commitment fee and anchors. Every asset update round is held to it, so a
+ * conversion's parent at its start, its first state at the layout and its
+ * record at the adoption are held to it too (#2365): a channel the asset
+ * era would refuse every round on is never funded. Throws the splice
+ * reserve text.
+ */
+export function validateBothFinalReserves(
+	capacity: bigint,
+	terms: Policy,
+	balances: IFinalBalances,
+	htlcs: Amounts,
+	localIsOpener: boolean
+): void {
+	validateFinalSpliceReserves(capacity, terms, balances, htlcs, localIsOpener, [
+		true,
+		true
+	]);
+}
+
 /** Largest total splice withdrawal, including its funding fee, while keeping the reserve at the resulting capacity. */
 export function finalSpliceWithdrawalSats(
 	capacity: bigint,

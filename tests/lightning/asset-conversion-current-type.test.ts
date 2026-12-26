@@ -40,6 +40,10 @@ import {
 	updateVerificationNonce
 } from '../../src/lightning/storage/final-update-signing';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import {
+	finalFunderCostMsat,
+	finalFundingReserveSats
+} from '../../src/lightning/channel/final-commitment-reserve';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
 import {
 	assetTypePair,
@@ -59,6 +63,7 @@ import {
 	copyInput,
 	deviceAuthority,
 	expectRefusal,
+	type IBalances,
 	type IChannelTypeRecordInput,
 	type IConversion,
 	type IFinalAssetSeedInput,
@@ -943,6 +948,77 @@ describe('Channel type record writer gates (#2151 step 2a, item 1)', function ()
 					poor.inputs[i],
 					'Channel type seed reserve does not verify'
 				);
+		});
+
+		/**
+		 * #2365: balances from each device's side that put the channel's
+		 * opener `less` msat below its reserve and its commitment fee and
+		 * anchors on the new funding, the acceptor holding the rest.
+		 */
+		const openerAtFloor = (
+			stores: readonly SqliteStorage[],
+			id: string,
+			value: bigint,
+			less: bigint
+		): [IBalances, IBalances] => {
+			const { terms } = stores[0].loadFinalOpeningSession(id)!;
+			const opener =
+				finalFundingReserveSats(value, terms, true) * 1000n +
+				finalFunderCostMsat(terms, []) -
+				less;
+			const acceptor = value * 1000n - opener;
+			return stores.map((store) =>
+				store.loadFinalOpening(id)!.isInitiator
+					? { localBalanceMsat: opener, remoteBalanceMsat: acceptor }
+					: { localBalanceMsat: acceptor, remoteBalanceMsat: opener }
+			) as [IBalances, IBalances];
+		};
+
+		it('refuses an opener below its reserve and its commitment fee on the new funding, and accepts it at both (#2365)', async () => {
+			const pair = await assetTypePair(s, 0);
+			const parent = openingParent(pair.devices[0].store, pair.id);
+			const value = BigInt(parent.tx.outs[parent.index].value - 600);
+			const stores = pair.devices.map((d) => d.store);
+			const poor = buildConversion(pair.devices, pair.id, {
+				type: 'plain',
+				stateNumber: 0,
+				parent,
+				balances: openerAtFloor(stores, pair.id, value, 1n)
+			});
+			for (const i of [0, 1])
+				refusesNothingStored(
+					pair.devices[i].store,
+					pair.id,
+					poor.inputs[i],
+					'Channel type seed reserve does not verify'
+				);
+			const kept = buildConversion(pair.devices, pair.id, {
+				type: 'plain',
+				stateNumber: 0,
+				parent,
+				balances: openerAtFloor(stores, pair.id, value, 0n)
+			});
+			appendBoth(pair.devices, kept);
+		});
+
+		it('refuses an asset seed whose opener is below its reserve and its commitment fee, and accepts it at both (#2365)', () => {
+			const plain = plainTypePair(s, 0);
+			const parent = openingParent(plain.stores[0], plain.id);
+			const value = BigInt(parent.tx.outs[parent.index].value - 600);
+			const poor = toAsset(plain, 0, {
+				balances: openerAtFloor(plain.stores, plain.id, value, 1n)
+			});
+			for (const i of [0, 1])
+				refusesNothingStored(
+					plain.stores[i],
+					plain.id,
+					poor.inputs[i],
+					'Channel type seed reserve does not verify'
+				);
+			const kept = toAsset(plain, 0, {
+				balances: openerAtFloor(plain.stores, plain.id, value, 0n)
+			});
+			appendBoth(plain.devices, kept);
 		});
 
 		it('refuses a funding key index used by an earlier funding', async () => {
