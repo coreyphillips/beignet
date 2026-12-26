@@ -14116,6 +14116,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				delete collateral.spentPayoutParent;
 			}
 			this.finalTransport?.invalidateAssetFundingAnchor(hex);
+			this.assetSpliceConfirmation?.tipReplaced(hex);
 		}
 		this.updateFinalDepth(hex);
 	}

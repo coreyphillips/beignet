@@ -39,7 +39,7 @@ export interface IAssetSpliceConfirmation {
 	currentLock(): IWalletSpliceLock | undefined;
 }
 export interface IAssetSpliceConfirmationProvider {
-	/** Check the splice's funding at its block. Asked at each observation until a close of the channel is 6 deep and no import or retraction is owed. A throw is a refusal, asked again at the next observation; one whose `code` is `ERR_BEIGNET_LN_RECOVERY`, or whose message names it, is final for the channel in this process: it is reported once and no splice of the channel is verified again (#2319). */
+	/** Check the splice's funding at its block. Asked at each observation until a close of the channel is 6 deep and no import or retraction is owed, and once more when the chain tip is replaced after that. A throw is a refusal, asked again at the next observation; one whose `code` is `ERR_BEIGNET_LN_RECOVERY`, or whose message names it, is final for the channel in this process: it is reported once and no splice of the channel is verified again (#2319). */
 	verifySpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 	/** At adoption: import the splice's confirmed proofs at the lock block. An answer means the import is done. It is asked again on each start, and at later observations until it answers in this process, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because a newer observation ended the context's `currentLock()` during the call, is asked again at once by that observation, a bounded number of times, or once an asset update in progress ends (#2344). */
 	confirmSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
@@ -91,6 +91,8 @@ interface Entry {
 	/** The last result, and the ticket of the check that proved it. */
 	verified?: { blockHash: string; height: number; ticket: number };
 	mined?: boolean;
+	/** The block the last lookup found the splice in, until the tip is replaced (#2319). */
+	anchored?: { blockHash: string; height: number };
 	sample?: {
 		height: number;
 		prove: AssetSpliceInclusionLookup;
@@ -346,6 +348,11 @@ export class AssetSpliceConfirmationCoordinator {
 		e.sample = undefined;
 		e.mined = false;
 	}
+	/** The blocks found on the old chain no longer stand for the channel's splices. */
+	tipReplaced(id: string): void {
+		for (const e of this.entries.values())
+			if (e.terms.channelId === id) e.anchored = undefined;
+	}
 	hasChannel(id: string): boolean {
 		for (const e of this.entries.values())
 			if (e.terms.channelId === id) return true;
@@ -460,15 +467,16 @@ export class AssetSpliceConfirmationCoordinator {
 			? { blockHash: last.event.blockHash, height: last.blockHeight }
 			: undefined;
 	}
-	/** Whether `settled` still has an import or a retraction to ask of the host. */
+	/** Whether the host is still owed an import, or a retraction of one from another block. */
 	private hostOwed(e: Entry): boolean {
 		const id = e.terms.channelId,
 			h = e.lock.state(),
 			local = this.localBlock(e);
 		if (!local) return false;
 		if (h.needsReconciliation) return e.retracted !== local.blockHash;
+		if (!h.adopted) return false;
+		if (e.anchored?.blockHash !== local.blockHash) return true;
 		return (
-			h.adopted &&
 			e.imported !== local.blockHash &&
 			!this.recovery.has(id) &&
 			!this.store.assetSpliceUpdateHead(id).inProgress
@@ -629,7 +637,13 @@ export class AssetSpliceConfirmationCoordinator {
 		// A closed channel's splice has nothing left to prove, but the claims of
 		// the close can need an import the host has not answered yet (#2319).
 		// Read at each observation, so a reorg of the close resumes the checks.
-		if (this.closedAtDepth?.(id, e.parent) && !this.hostOwed(e)) {
+		// A replaced tip can have moved the splice to another block, or made the
+		// recorded close stale, so its block is looked up again first.
+		if (
+			this.closedAtDepth?.(id, e.parent) &&
+			e.anchored?.height === e.sample.height &&
+			!this.hostOwed(e)
+		) {
 			e.verified = undefined;
 			return;
 		}
@@ -664,6 +678,7 @@ export class AssetSpliceConfirmationCoordinator {
 			e.verified = undefined;
 		if (anchor.txid !== txid)
 			throw new Error('Verified chain transaction differs from splice funding');
+		e.anchored = { blockHash: anchor.blockHash, height: e.sample.height };
 		e.mined =
 			/^[0-9a-f]{64}$/.test(anchor.blockHash) &&
 			Number.isSafeInteger(anchor.confirmations) &&
