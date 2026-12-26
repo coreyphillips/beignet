@@ -582,9 +582,13 @@ export function auxiliaryDustLimit(configured: bigint): bigint {
 /**
  * The channel parameters of the asset type, given the configured ones: the
  * dust limit of an asset channel, and no more accepted HTLCs than either
- * side of an asset channel may hold. An asset opening takes them, and so
+ * side of an asset channel may hold. The overlay asset opening
+ * (applyAuxiliaryFunding) takes them before the host's maxHtlcs, and so
  * does a plain final opening between two peers that negotiate asset
- * conversion (#2359), so that its channel can later convert.
+ * conversion (#2359), so that its channel can later convert. The
+ * dual-funded asset opening does not use them: it keeps its configured
+ * dust limit, and applies the host's maxHtlcs where the wallet can splice
+ * asset channels.
  */
 export function assetTypeChannelConfig<
 	T extends { dustLimitSatoshis: bigint; maxAcceptedHtlcs: number }
