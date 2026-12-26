@@ -1033,6 +1033,7 @@ method chain.IChainWatcherChannelManager.hasAssetSpliceWatch?(id: string, txid: 
 method chain.IChainWatcherChannelManager.hasConversionLock?(id: string, txid: string): boolean
 method chain.IChainWatcherChannelManager.isAssetSpliceSuccessor?(id: string, txid: string, parentOutpoint: string): boolean
 method chain.IChainWatcherChannelManager.listChannels(): channel.Channel[]
+method chain.IChainWatcherChannelManager.observeAssetCloseRecovered?(id: Buffer, close: bitcoinjs-lib#Transaction): void
 method chain.IChainWatcherChannelManager.observeAssetFundingBroadcast?(txid: string, raw: Buffer): void
 method chain.IChainWatcherChannelManager.observeAssetOpeningAnchor?(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method chain.IChainWatcherChannelManager.observeAssetOpeningPayout?(id: Buffer, parent: string, confirmed: boolean): void
@@ -1839,6 +1840,7 @@ method channel.ChannelManager.markChannelRestoredFromDisk(channelId: Buffer): vo
 method channel.ChannelManager.newChannelRefusal(): string | null
 get channel.ChannelManager.nextChannelIndex(): number
 set channel.ChannelManager.nextChannelIndex(value: number)
+method channel.ChannelManager.observeAssetCloseRecovered(id: Buffer, close: bitcoinjs-lib#Transaction): void
 method channel.ChannelManager.observeAssetFundingBroadcast(txid: string, raw: Buffer): void
 method channel.ChannelManager.observeAssetOpeningAnchor(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method channel.ChannelManager.observeAssetOpeningPayout(id: Buffer, parent: string, confirmed: boolean): void
@@ -2537,6 +2539,7 @@ property channel.IAuxiliaryChannelHtlc.wireAmountMsat: bigint
 interface channel.IAuxiliaryChannelInfo
 property channel.IAuxiliaryChannelInfo.channelData: Buffer
 property channel.IAuxiliaryChannelInfo.channelId: Buffer
+property channel.IAuxiliaryChannelInfo.closeRecovered?: true
 property channel.IAuxiliaryChannelInfo.dustLimitSatoshis: bigint
 property channel.IAuxiliaryChannelInfo.forwardsInFlight?: number
 property channel.IAuxiliaryChannelInfo.htlcs: channel.IAuxiliaryChannelHtlc[]
