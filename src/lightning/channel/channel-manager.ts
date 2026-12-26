@@ -1359,10 +1359,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private readonly drainRoundFaults = new Map<string, bigint>();
 	/**
-	 * The close seen for a channel; `spends` lists the outpoints an asset
-	 * channel's close spent, or a released conversion's channel's (#2151
-	 * Step 4c2), as `txid:index`; `height` is the height the spend was
-	 * reported at, 0 or -1 in the mempool.
+	 * The close seen for a channel; `spends` lists the outpoints it spent, as
+	 * `txid:index`; `height` is the height the spend was reported at, 0 or -1
+	 * in the mempool; `absent` once a later scan of its outpoint found no
+	 * spend (#2350).
 	 */
 	private readonly finalObservedClose = new Map<
 		string,
@@ -1371,6 +1371,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			state: ChannelState;
 			spends?: readonly string[];
 			height?: number;
+			absent?: boolean;
 		}
 	>();
 	/** Contained exit switch failures reported, by channel and text, until a switch succeeds (#2151 Step 4c2, 1.4). */
@@ -6989,7 +6990,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						confirmedTxidHex,
 						!!this.finalTransport?.connected(id)
 					);
+				const close = this.finalObservedClose.get(id);
 				this.updateFinalDepth(id);
+				// This funding's height was reported while the close of another
+				// still held the exit there (#2350). A close of this one holds the
+				// exit here, where choosing again could take a stale sighting.
+				if (
+					close &&
+					!this.finalObservedClose.has(id) &&
+					!close.spends?.some((o): boolean =>
+						o.startsWith(confirmedTxidHex + ':')
+					)
+				)
+					this.reselectPlainExit(id);
 			}
 			return;
 		}
@@ -7576,17 +7589,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					spendingTx.toBuffer(),
 					runtime.root
 				);
-				// A released conversion's close names its branch by what it
-				// spends (#2151 Step 4c2, V2-S1), and so does an asset current
-				// type's, as the asset branch's does, so the asset splice
-				// coordinator stops verifying a candidate the close spent
-				// (#2151 Step 5c2b1, v1.1 item 8).
-				const released = this.releasedConversion(channelIdHex);
+				// A close names its funding by what it spends: a released
+				// conversion's branch (#2151 Step 4c2, V2-S1), a plain era's
+				// exit (#2350), and an asset current type's candidate, which
+				// the asset splice coordinator then stops verifying (#2151
+				// Step 5c2b1, v1.1 item 8).
 				this.finalObservedClose.set(channelIdHex, {
 					txid,
 					state: mutual ? ChannelState.CLOSED : ChannelState.FORCE_CLOSED,
 					height: blockHeight,
-					...((released || assetCurrent) && { spends })
+					spends
 				});
 				this.finalTransport?.fundingDepth(channelIdHex, false);
 				// A close of the released candidate's parent 6 deep ends the
@@ -7863,6 +7875,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		feeRatePerVbyte = 10
 	): boolean {
 		const channelIdHex = channelId.toString('hex');
+		if (scan) this.finalCloseAbsent(channelIdHex, scan);
 		const monitor = this.monitors.get(channelIdHex);
 		if (!monitor) return false;
 		const wasCommitmentConfirmed = monitor.isCommitmentConfirmed();
@@ -7882,6 +7895,38 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 		}
 		return true;
+	}
+
+	/**
+	 * A reorganisation took a final channel's close off the chain, so it no
+	 * longer names the exit's funding (#2350). The funding that is back on the
+	 * chain can have reported before this scan did, so the exit is chosen again.
+	 */
+	private finalCloseAbsent(id: string, scan: IFundingSpendScan): void {
+		const close = this.finalObservedClose.get(id);
+		if (
+			!close ||
+			close.absent ||
+			!close.spends?.includes(scan.txid + ':' + scan.outputIndex)
+		)
+			return;
+		close.absent = true;
+		this.reselectPlainExit(id);
+	}
+
+	/** The exit chosen again, for a close that no longer names its funding (#2350). */
+	private reselectPlainExit(id: string): void {
+		const storage = this.config.finalOpening?.storage;
+		// A conversion's exits stay where a confirmed close left them, as in
+		// `observeFinalFunding`.
+		if (
+			storage?.canUpdateFinalCommitments &&
+			storage.loadFinalChannelKind(id) === 'plain' &&
+			!this.releasedConversion(id) &&
+			!this.offeredRevertedCandidate(id) &&
+			!this.offeredStuckParent(id)
+		)
+			this.switchFinalExitContained(id, storage, 'Exit switch failed: ');
 	}
 
 	/**
@@ -14595,12 +14640,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			if (funding)
 				txids.push(bitcoin.Transaction.fromHex(funding.fundingTxHex).getId());
 		}
+		// A mempool sighting can be older than a close seen in a block, so it
+		// cannot outrank it, as in `spliceFundingConfirmed`. Nor can the last
+		// height of an ancestor of the funding that close spent (#2350).
+		const close = this.finalObservedClose.get(id);
+		const confirmed =
+			close && !close.absent && ChannelManager.confirmedClose(close)
+				? close
+				: undefined;
 		// The newest observed descendant spends its ancestors, irrespective of journal order.
 		for (const txid of txids.reverse()) {
 			const observed = seen?.get(txid);
 			if (
-				(observed && (observed.height > 0 || observed.parentAtDepth)) ||
-				this.finalDepthByChannel.get(id)?.has(txid)
+				(observed &&
+					(observed.height > 0 || (observed.parentAtDepth && !confirmed))) ||
+				this.finalDepthByChannel.get(id)?.has(txid) ||
+				confirmed?.spends?.some((o): boolean => o.startsWith(txid + ':'))
 			)
 				// A released conversion's exit is the parent's or none.
 				return candidate &&
