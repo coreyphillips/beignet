@@ -1503,7 +1503,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A landed import changes what the depth gate reads (#2333).
 				(id): void => this.settleAssetSpliceDepth(id),
 				(id, outpoint): boolean =>
-					this.finalFundingChecks.get(id + '/' + outpoint)?.() === true
+					this.finalFundingChecks.get(id + '/' + outpoint)?.() === true,
+				// The depth that ends a released conversion at its parent's close.
+				(id, parent): boolean => {
+					const close = this.finalObservedClose.get(id);
+					return (
+						!!close?.height &&
+						close.height > 0 &&
+						this._currentBlockHeight - close.height + 1 >=
+							SPLICE_CONFLICT_DEPTH &&
+						!!close.spends &&
+						!close.spends.includes(parent)
+					);
+				}
 			);
 		}
 		if (config.finalOpening && config.verifyRemoteFundingInput) {

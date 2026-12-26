@@ -39,6 +39,7 @@ export interface IAssetSpliceConfirmation {
 	currentLock(): IWalletSpliceLock | undefined;
 }
 export interface IAssetSpliceConfirmationProvider {
+	/** Check the splice's funding at its block. Asked at each observation until a close of the channel is 6 deep and no import or retraction is owed. A throw is a refusal, asked again at the next observation; one whose `code` is `ERR_BEIGNET_LN_RECOVERY`, or whose message names it, is final for the channel in this process: it is reported once and no splice of the channel is verified again (#2319). */
 	verifySpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 	/** At adoption: import the splice's confirmed proofs at the lock block. An answer means the import is done. It is asked again on each start, and at later observations until it answers in this process, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because a newer observation ended the context's `currentLock()` during the call, is asked again at once by that observation, a bounded number of times, or once an asset update in progress ends (#2344). */
 	confirmSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
@@ -118,14 +119,21 @@ const HOST_LOCK_MOVED =
  * cross one call.
  */
 const CONFIRM_ATTEMPTS = 5;
+/** The code of a host's refusal to verify a restored channel, which only recovers (#2319). */
+const HOST_RECOVERY = 'ERR_BEIGNET_LN_RECOVERY';
 const message = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
+const isRecoveryRefusal = (error: unknown): boolean =>
+	(error as { code?: unknown } | undefined)?.code === HOST_RECOVERY ||
+	message(error).includes(HOST_RECOVERY);
 
 /** Bearer of no funding keys. Peer locks and wallet imports are bound to each original-device funding receipt. */
 export class AssetSpliceConfirmationCoordinator {
 	private entries = new Map<string, Entry>();
 	/** Each channel's view, while it has an entry (#2338). */
 	private views = new Map<string, JournalView>();
+	/** Each restored channel's Recovery refusal, thrown in place of asking the host again (#2319). */
+	private recovery = new Map<string, { error: unknown; reported: boolean }>();
 	constructor(
 		private readonly store: SqliteStorage,
 		private readonly wallet:
@@ -152,7 +160,13 @@ export class AssetSpliceConfirmationCoordinator {
 		 * (`txid:index`) now, with no failure yet. A check ends the last
 		 * sample when it starts, before it observes here (#2304).
 		 */
-		private readonly checking?: (id: string, outpoint: string) => boolean
+		private readonly checking?: (id: string, outpoint: string) => boolean,
+		/**
+		 * Whether a close of the channel is at its depth and does not spend
+		 * `parent` (`txid:index`), the funding a splice spends (#2319). A splice
+		 * found in a block shows that a close of its own parent is stale.
+		 */
+		private readonly closedAtDepth?: (id: string, parent: string) => boolean
 	) {}
 
 	private walletAction(
@@ -162,6 +176,18 @@ export class AssetSpliceConfirmationCoordinator {
 		const action = this.wallet?.[method];
 		if (!action) throw new Error('Splice proof wallet is unavailable');
 		return action.call(this.wallet, ctx);
+	}
+	private async verifyFunding(ctx: IAssetSpliceConfirmation): Promise<void> {
+		const id = ctx.channelId;
+		if (!this.recovery.has(id))
+			try {
+				return await this.walletAction('verifySpliceFunding', ctx);
+			} catch (error) {
+				if (!isRecoveryRefusal(error)) throw error;
+				if (!this.recovery.has(id))
+					this.recovery.set(id, { error, reported: false });
+			}
+		throw this.recovery.get(id)!.error;
 	}
 
 	/**
@@ -258,8 +284,7 @@ export class AssetSpliceConfirmationCoordinator {
 					const sample = entry.sample;
 					if (!sample?.current())
 						throw new Error('Asset splice chain observation expired');
-					await this.walletAction(
-						'verifySpliceFunding',
+					await this.verifyFunding(
 						this.context(entry, anchor.blockHash, sample.height)
 					);
 					if (!sample.current())
@@ -435,6 +460,20 @@ export class AssetSpliceConfirmationCoordinator {
 			? { blockHash: last.event.blockHash, height: last.blockHeight }
 			: undefined;
 	}
+	/** Whether `settled` still has an import or a retraction to ask of the host. */
+	private hostOwed(e: Entry): boolean {
+		const id = e.terms.channelId,
+			h = e.lock.state(),
+			local = this.localBlock(e);
+		if (!local) return false;
+		if (h.needsReconciliation) return e.retracted !== local.blockHash;
+		return (
+			h.adopted &&
+			e.imported !== local.blockHash &&
+			!this.recovery.has(id) &&
+			!this.store.assetSpliceUpdateHead(id).inProgress
+		);
+	}
 	private async settled(e: Entry, ticket: number): Promise<void> {
 		const h = e.lock.state(),
 			local = this.localBlock(e);
@@ -587,6 +626,13 @@ export class AssetSpliceConfirmationCoordinator {
 			}
 			return;
 		}
+		// A closed channel's splice has nothing left to prove, but the claims of
+		// the close can need an import the host has not answered yet (#2319).
+		// Read at each observation, so a reorg of the close resumes the checks.
+		if (this.closedAtDepth?.(id, e.parent) && !this.hostOwed(e)) {
+			e.verified = undefined;
+			return;
+		}
 		// A failed lookup clears the verified result, so one that fails only
 		// because the tip moved under it is asked again at once, a bounded
 		// number of times, rather than leaving the channel unavailable until
@@ -642,7 +688,13 @@ export class AssetSpliceConfirmationCoordinator {
 				: undefined;
 			await this.settled(e, ticket);
 		} catch (error) {
-			if (fresh()) throw error;
+			if (!fresh()) return;
+			const held = this.recovery.get(id);
+			if (held && held.error === error) {
+				if (held.reported) return;
+				held.reported = true;
+			}
+			throw error;
 		}
 	}
 	async receive(peer: string, raw: Buffer): Promise<boolean> {
