@@ -1376,6 +1376,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/** Contained exit switch failures reported, by channel and text, until a switch succeeds (#2151 Step 4c2, 1.4). */
 	private readonly exitSwitchReports = new Map<string, Set<string>>();
 	/**
+	 * Channels whose requested exit a start failed to hand to the broadcaster,
+	 * until a later scan or close does (#2362). Memory only: every start sends
+	 * a requested exit.
+	 */
+	private readonly missedStartExits = new Set<string>();
+	/**
 	 * Reverted candidates a report showed leaving the chain, by channel and
 	 * txid, until one shows them at a height again (#2151 Step 6a, v1.4 item
 	 * 3): until then a confirmed one counts as present.
@@ -1566,7 +1572,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								);
 							this.finalTransport?.closed(peer, hex);
 							this.assetConversion?.closed(hex);
-							this.emit('broadcast:tx', exit);
+							this.broadcastFinalExit(hex, exit);
 							const wire = wireErrorPayloadFor(id, reason);
 							if (wire) this.sendMessage(peer, MessageType.ERROR, wire);
 						}
@@ -1695,7 +1701,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								storage.requestFinalOpeningExit(id, this.observedFinalExit(id));
 							this.finalTransport?.closed(session.peer, id);
 							this.assetConversion?.closed(id);
-							this.emit('broadcast:tx', exit);
+							this.broadcastFinalExit(id, exit);
 						}
 					},
 					(id): string | undefined => this.conversionRefusal(id, true)
@@ -7129,7 +7135,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					error: err instanceof Error ? err.message : String(err)
 				};
 			}
-			this.emit('broadcast:tx', exit);
+			this.broadcastFinalExit(idHex, exit);
 			return {
 				ok: true,
 				actions: [{ type: ChannelActionType.BROADCAST_TX, tx: exit }]
@@ -13899,6 +13905,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				const candidate = store.loadFinalOpening(id);
 				const session = store.loadFinalOpeningSession(id);
 				if (!candidate || !session) return;
+				// Any throw below leaves a requested exit for a later scan (#2362).
+				if (store.finalOpeningExitRequested(id)) this.missedStartExits.add(id);
 				const funding = store.loadFinalFundingTransaction(id);
 				this.watchFinalOpening(candidate);
 				// The latest record's funding (#2151 Step 5a, 6.1), once: a released
@@ -13968,7 +13976,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				if (funding && !record) this.emit('broadcast:tx', funding);
 				contained(id, (): void => {
 					const exit = store.loadFinalDaemonOpening(id)?.exitToBroadcast;
-					if (exit) this.emit('broadcast:tx', exit);
+					if (exit) this.broadcastFinalExit(id, exit);
 				});
 			});
 	}
@@ -14337,9 +14345,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.finalTransport?.tellAssetUsable(id);
 		}
 		const storage = this.config.finalOpening?.storage;
+		// A wallet that keeps one funding a channel never switches an exit, but
+		// its start can have missed one (#2362).
 		if (
 			height !== undefined &&
-			(storage?.canUpdateFinalCommitments || storage?.canSpliceDualFundedAssets)
+			storage &&
+			(storage.canUpdateFinalCommitments ||
+				storage.canSpliceDualFundedAssets ||
+				this.missedStartExits.has(id))
 		) {
 			const closed = this.finalObservedClose.get(id);
 			if (!released) {
@@ -14490,6 +14503,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * branch; true when it did. A request the wallet did not save threw before
 	 * its broadcast, so the observed branch's exit goes out then too, and so
 	 * does a channel's only exit once the scan reports its funding `unspent`.
+	 * The saved exit a start missed goes out as it is, on that same report.
 	 */
 	private switchFinalExit(
 		id: string,
@@ -14500,16 +14514,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const close = opening?.exitToBroadcast;
 		if (!close) return false;
 		const hash = this.observedFinalExit(id);
+		const funding = bitcoin.Transaction.fromBuffer(close).ins[0].hash;
+		const request = hash
+			? funding.equals(hash)
+				? opening.exitUnsaved
+				: storage
+						.loadFinalFundingExits(id)
+						.some((v) => v.fundingTxid.equals(hash))
+			: opening.exitUnsaved && this.onlyFinalExit(id, storage, close, unspent);
 		if (
-			hash
-				? bitcoin.Transaction.fromBuffer(close).ins[0].hash.equals(hash)
-					? opening.exitUnsaved
-					: storage
-							.loadFinalFundingExits(id)
-							.some((v) => v.fundingTxid.equals(hash))
-				: opening.exitUnsaved && this.onlyFinalExit(id, storage, close, unspent)
+			request ||
+			(this.missedStartExits.has(id) &&
+				Buffer.from(funding).reverse().toString('hex') === unspent)
 		) {
-			const exit = storage.requestFinalOpeningExit(id, hash);
+			const exit = request ? storage.requestFinalOpeningExit(id, hash) : close;
+			this.missedStartExits.delete(id);
 			// Stored now, so no later report offers it again. emit() stops at the
 			// first throw, which could leave out the chain watcher (#2169).
 			const report = (error: unknown): void =>
@@ -14535,6 +14554,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			return true;
 		}
 		return false;
+	}
+
+	/** Hand a final channel's exit to the broadcaster, which retries it from here. */
+	private broadcastFinalExit(id: string, exit: Buffer): void {
+		this.emit('broadcast:tx', exit);
+		this.missedStartExits.delete(id);
 	}
 
 	/** `close` is the channel's one exit, and spends the funding `txid`. */
