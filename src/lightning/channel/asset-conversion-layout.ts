@@ -39,7 +39,7 @@ import type {
 } from './asset-opening-provider';
 import { checkSerials } from './asset-splice-manifest';
 import { auxiliaryCarrierError } from './auxiliary-funding';
-import { validateFinalSpliceReserves } from './final-commitment-reserve';
+import { validateBothFinalReserves } from './final-commitment-reserve';
 import {
 	buildFinalSpliceCandidate,
 	type IFinalSpliceCandidate,
@@ -442,14 +442,12 @@ export function checkConversionLayout(
 	)
 		fail(T.credit);
 
-	// 12. The reserves, with the trade rule for a side without an output.
+	// 12. The reserves of both sides, as the adoption and every asset update
+	// round hold them (#2365).
 	const local = x.isInitiator ? 0 : 1,
 		remote = x.isInitiator ? 1 : 0;
 	const dust = t.candidate.dustLimitSats;
-	const owns = (side: 0 | 1): boolean =>
-		l.outputs.some((o) => o.role !== 'funding' && owner(o.serialId) === side) ||
-		balances[side] < l.parentBalancesMsat[side];
-	validateFinalSpliceReserves(
+	validateBothFinalReserves(
 		capacity,
 		{
 			localDustLimitSatoshis: Number(x.isOpener ? dust.opener : dust.acceptor),
@@ -458,8 +456,7 @@ export function checkConversionLayout(
 		},
 		{ localBalanceMsat: balances[local], remoteBalanceMsat: balances[remote] },
 		[],
-		x.isOpener,
-		[owns(local), owns(remote)]
+		x.isOpener
 	);
 
 	// 13. To an asset, each side holding units can carry them.

@@ -164,11 +164,14 @@ import { ecc } from '../../utils/ecc';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import { MAX_SPLICE_FEERATE_PERKW } from './splice-weight';
+import { validateBothFinalReserves } from './final-commitment-reserve';
 
 const NOT_OFFERED = 'Asset conversion is not offered by this node';
 const NOT_CONNECTED = 'Asset conversion requires a connected peer';
 const NOT_NEGOTIATED = 'Asset conversion is not negotiated with this peer';
 const OTHER_ATTEMPT = 'Another conversion of this channel is in progress';
+const BELOW_RESERVE =
+	'Asset conversion requires both sides at their channel reserve';
 const DECLINED = 'Asset conversion host declined the terms';
 const WITHDRAWN = 'Asset conversion withdrawn';
 const TIMED_OUT = 'Asset conversion timed out';
@@ -6586,6 +6589,7 @@ export class AssetConversionTransport {
 				'Asset conversion requires an original conversion wallet'
 			);
 		const parent = reader(id, digest);
+		this.reserves(id, parent);
 		if (!this.deps.hasDepth(id))
 			throw new Error('Asset conversion requires a confirmed live funding');
 		if (this.deps.busy(id))
@@ -6594,6 +6598,30 @@ export class AssetConversionTransport {
 		const hold = this.deps.paymentsHold?.(id);
 		if (hold) throw new Error(hold);
 		return parent;
+	}
+
+	/**
+	 * Both sides of the parent at their channel reserve, the opener after its
+	 * commitment fee and anchors (#2365), before anything is signed or
+	 * funded: the layout, the adoption and every asset update round hold the
+	 * same rule, so a channel that fails it here would be refused later.
+	 */
+	private reserves(id: string, parent: IAssetConversionParent): void {
+		const { terms } = this.runtime!.storage.loadFinalOpeningSession(id)!;
+		try {
+			validateBothFinalReserves(
+				parent.parentValueSats,
+				{ ...terms, commitmentFeeratePerKw: parent.commitmentFeeratePerKw },
+				{
+					localBalanceMsat: parent.localBalanceMsat,
+					remoteBalanceMsat: parent.remoteBalanceMsat
+				},
+				[],
+				parent.opener
+			);
+		} catch {
+			throw new Error(BELOW_RESERVE);
+		}
 	}
 
 	/** The engine's checks of the attempt's terms against the parent now. */
