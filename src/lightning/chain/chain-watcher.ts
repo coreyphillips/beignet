@@ -31,7 +31,7 @@ import type { IFundingSpendScan, SpendCheck } from './types';
 import { IRREVOCABLE_DEPTH } from './types';
 
 import { isDuplicateBroadcastRejection } from './broadcast-rejection';
-import { assetCloseBuild } from './asset-close-recovery';
+import { assetCloseBuild, carriesPreimage } from './asset-close-recovery';
 
 /**
  * The depth at which an offered asset HTLC of the private splice profile
@@ -499,9 +499,11 @@ export interface IChainWatcherChannelManager {
 	 * claim of this node's on `close`, a commitment the asset builder
 	 * matched with the profile's rules, done: each output it claims or may
 	 * take, and each second-level output of its own, spent 6 deep, with
-	 * each import of that spend answered. Called at each such pass.
+	 * each import of that spend answered. Called at each such pass until it
+	 * answers true, the record held: that close is then read no more in
+	 * this process (review NOTE-1).
 	 */
-	observeAssetCloseRecovered?(id: Buffer, close: bitcoin.Transaction): void;
+	observeAssetCloseRecovered?(id: Buffer, close: bitcoin.Transaction): boolean;
 	hasAssetSpliceWatch?(id: string, txid: string): boolean;
 	/**
 	 * Whether a spend of a final funding output is a released asset
@@ -3115,6 +3117,7 @@ export class ChainWatcher extends EventEmitter {
 		const observation = this.tipObservation;
 		const settled =
 			close &&
+			!this.observedFinalTimeouts.has(parent.getId() + ':recovered') &&
 			height > 0 &&
 			this.currentBlockHeight - height >= ASSET_FAIL_BACK_DEPTH &&
 			this.tipGeneration === this.lifecycleGeneration
@@ -3142,7 +3145,20 @@ export class ChainWatcher extends EventEmitter {
 						superseded,
 						() => confirmed.add(claim.outputIndex),
 						needs,
-						settled && ((): void => void settled.add(claim.outputIndex))
+						settled &&
+							((spend, index): void => {
+								// #2360 review: a received claim with no child and no
+								// import (its decision not read in this pass) is not
+								// settled by this node's own success of it.
+								if (
+									claim.received &&
+									!claim.child &&
+									!claim.confirmAssetPayout &&
+									carriesPreimage(spend, index, claim.paymentHash)
+								)
+									return;
+								settled.add(claim.outputIndex);
+							})
 					);
 			} catch (err) {
 				if (!this.isDuplicateRejection(err)) this.emitError(err);
@@ -3172,6 +3188,7 @@ export class ChainWatcher extends EventEmitter {
 				height,
 				claims,
 				close.unclaimed,
+				close.ownHashes,
 				settled,
 				rate,
 				(): boolean => superseded() || this.tipObservation !== observation
@@ -3195,6 +3212,7 @@ export class ChainWatcher extends EventEmitter {
 		height: number,
 		claims: readonly IFinalOutputClaim[],
 		unclaimed: readonly number[],
+		ownHashes: ReadonlyMap<number, Buffer> | undefined,
 		settled: Set<number>,
 		rate: number,
 		superseded: () => boolean
@@ -3216,13 +3234,20 @@ export class ChainWatcher extends EventEmitter {
 					superseded,
 					undefined,
 					undefined,
-					(): void => void settled.add(outputIndex)
+					(spend, index): void => {
+						// #2360 review: this node's second-level success of it
+						// leaves an output of its own.
+						if (!carriesPreimage(spend, index, ownHashes?.get(outputIndex)))
+							settled.add(outputIndex);
+					}
 				);
 				if (!settled.has(outputIndex)) return;
 			}
 			if (superseded() || this.tipGeneration !== this.lifecycleGeneration)
 				return;
-			this.channelManager.observeAssetCloseRecovered?.(channelId, parent);
+			// Review NOTE-1: once held, that close is read no more this process.
+			if (this.channelManager.observeAssetCloseRecovered?.(channelId, parent))
+				this.observedFinalTimeouts.add(parent.getId() + ':recovered');
 		} catch (err) {
 			if (!superseded())
 				this.emitError(err instanceof Error ? err : new Error(String(err)));
@@ -3290,8 +3315,8 @@ export class ChainWatcher extends EventEmitter {
 		superseded: () => boolean,
 		confirmedPayout?: () => void,
 		needs?: Map<string, number>,
-		/** #2360: called when the output is settled (see reportAssetCloseRecovered). */
-		settled?: () => void
+		/** #2360: called with the spend when the output is settled (see reportAssetCloseRecovered). */
+		settled?: (spend: bitcoin.Transaction, index: number) => void
 	): Promise<void> {
 		if (superseded()) return;
 		const out = parent.outs[claim.outputIndex];
@@ -3393,27 +3418,32 @@ export class ChainWatcher extends EventEmitter {
 				imported = await claim.confirmAssetPayout(spend);
 				if (superseded() || this.tipObservation !== tip) return;
 			}
-			// #2360: a spend 6 deep at a current tip, its import (if any)
-			// answered just above, settles the output once the child of it,
-			// if any, is settled: the import's true is this node's payout,
-			// its false a spend of the peer's.
+			// #2360: a spend 6 deep at a current tip settles the output once
+			// its import (if any) answered just above, and the child of it, if
+			// any, is settled: true is this node's payout, imported; false
+			// counts only when no payout of this node's has the spend's txid,
+			// the peer's spend (review SHOULD-1), as false can also mean that
+			// the import could not tell.
 			const deep =
 				!!settled &&
 				height > 0 &&
 				entry.height >= height &&
 				entry.height <= this.currentBlockHeight &&
 				this.currentBlockHeight - entry.height >= ASSET_FAIL_BACK_DEPTH &&
-				this.tipGeneration === this.lifecycleGeneration;
+				this.tipGeneration === this.lifecycleGeneration &&
+				(!claim.confirmAssetPayout ||
+					imported ||
+					claim.ownAssetPayout?.(spend) === false);
 			if (claim.assetBalanceOutput) {
 				if (
 					imported &&
 					(!claim.matchesAssetPayout || claim.matchesAssetPayout(spend))
 				) {
 					confirmedPayout?.();
-					if (deep) settled!();
+					if (deep) settled!(spend, index);
 					break;
 				}
-				if (deep) settled!();
+				if (deep) settled!(spend, index);
 				continue;
 			}
 			if (claim.paymentHash && claim.received) {
@@ -3540,7 +3570,7 @@ export class ChainWatcher extends EventEmitter {
 				} catch {
 					// Reported by the claim (T2); the next pass writes it.
 				}
-			if (deep && childSettled) settled!();
+			if (deep && childSettled) settled!(spend, index);
 		}
 	}
 

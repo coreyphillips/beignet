@@ -36,6 +36,14 @@ import { createHash } from 'crypto';
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import type { LightningNode } from '../../src/lightning/node/lightning-node';
+import { assetOpeningOutputClaims } from '../../src/lightning/chain/asset-opening-claims';
+import type { AssetUpdateChange } from '../../src/lightning/channel/asset-splice-update-provider';
+import { sha256 } from '../../src/lightning/crypto/provider';
+import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
+import {
+	assetUpdateTestHost,
+	setupFundedAssetUpdatePair
+} from './helpers/asset-splice-update';
 import {
 	finalChannelOutputClaims,
 	type IFinalOutputClaim
@@ -83,9 +91,32 @@ interface ICloseModule {
 		claims: IFinalOutputClaim[],
 		unclaimed: readonly number[]
 	): IFinalOutputClaim[];
-	assetCloseBuild(
-		claims: readonly IFinalOutputClaim[]
-	): { unclaimed: readonly number[] } | undefined;
+	assetCloseBuild(claims: readonly IFinalOutputClaim[]):
+		| {
+				unclaimed: readonly number[];
+				ownHashes?: ReadonlyMap<number, Buffer>;
+		  }
+		| undefined;
+}
+
+type OwnAssetPayout = (
+	store: unknown,
+	provider: unknown,
+	id: string,
+	parent: string,
+	index: number,
+	generations?: () => number
+) => (spend: Transaction) => boolean | undefined;
+
+/** The review's payout check (SHOULD-1), reached by name. */
+function ownAssetPayoutOf(): OwnAssetPayout {
+	// eslint-disable-next-line @typescript-eslint/no-require-imports
+	const mod = require('../../src/lightning/chain/asset-payout-receipt') as {
+		ownAssetPayout?: OwnAssetPayout;
+	};
+	if (typeof mod.ownAssetPayout !== 'function')
+		throw new Error('not implemented: ownAssetPayout');
+	return mod.ownAssetPayout;
 }
 
 /** The change's module, reached by name: on the base it fails here. */
@@ -512,5 +543,139 @@ describe('A converted era: the build the field is read from (#2360)', function (
 		const built = claimsOf(asset.devices, asset.id, plainEra, rules);
 		expect(built.length, 'the plain era claimed').to.be.greaterThan(0);
 		expect(assetCloseBuild(built)).to.equal(undefined);
+	});
+
+	it("R10 (review MUST-1, MUST-2). bitcoin-only HTLCs each way on this node's own commitment, at a rate no sweep pays: the offered one's second-level output is still a claim, with nothing to build; the received one is unclaimed, its hash kept for this node's own commitment only", async () => {
+		const { assetCloseBuild } = closeModule();
+		const { f } = await setupFundedAssetUpdatePair(s.dir(), 5);
+		s.closing(() => f.devices.forEach((d) => d.store.close()));
+		const offered = sha256(Buffer.alloc(32, 21)),
+			received = sha256(Buffer.alloc(32, 22));
+		const add = (
+			offeredBy: 'local' | 'peer',
+			paymentHash: Buffer,
+			amountMsat: bigint
+		): AssetUpdateChange => ({
+			kind: 'add',
+			htlc: {
+				id: 0n,
+				offeredBy,
+				amountMsat,
+				paymentHash,
+				cltvExpiry: 601000,
+				allocations: []
+			}
+		});
+		const b = f.devices.map(({ store, party }, i) =>
+			store.assetSpliceUpdateBatch(
+				f.id,
+				party.root,
+				1n,
+				i
+					? [
+							add('peer', offered, 5_000_000n),
+							add('local', received, 6_000_000n)
+					  ]
+					: [
+							add('local', offered, 5_000_000n),
+							add('peer', received, 6_000_000n)
+					  ],
+				() => 600900
+			)
+		);
+		const hosts = [assetUpdateTestHost(0), assetUpdateTestHost(1)];
+		const offers = b.map((x) => x.offer());
+		b.forEach((x, i) => x.acceptOffer(offers[1 - i]));
+		const shares = (await Promise.all(
+			b.map((x, i) => x.signAssetShares(hosts[i]))
+		)) as [Buffer, Buffer];
+		const children = (await Promise.all(
+			b.map((x, i) => x.signAssetHtlcs(hosts[i], shares))
+		)) as [Buffer, Buffer];
+		await Promise.all(
+			b.map((x, i) => x.verifyAssetShares(hosts[i], shares, children))
+		);
+		const commitments = b.map((x) => x.commitments());
+		await Promise.all(
+			b.map((x, i) => x.acceptCommitments(hosts[i], commitments[1 - i]))
+		);
+		const revokes = b.map((x) => x.revocation());
+		b.forEach((x, i) => x.receiveRevocation(revokes[1 - i]));
+		const { store, party } = f.devices[0];
+		const member = assetUpdateHistory(store, f.id).states.get(1n)!.members[0];
+		const build = (raw: string): IFinalOutputClaim[] =>
+			assetOpeningOutputClaims(
+				{ storage: store, root: party.root },
+				Buffer.from(f.id, 'hex'),
+				Transaction.fromHex(raw),
+				destination,
+				1000,
+				recordingHost().host,
+				undefined,
+				undefined,
+				rules
+			);
+		const own = Transaction.fromHex(member.localCommitment);
+		const claims = build(member.localCommitment);
+		const out = outputOfValue(own, 5000);
+		const timeout = claims.find((x) => x.outputIndex === out)!;
+		expect(timeout.tx, 'the second-level timeout').to.not.equal(null);
+		const child = timeout.child!(timeout.tx!, 0);
+		expect(child && { ...child, relativeDelay: 0 }).to.deep.equal({
+			outputIndex: 0,
+			relativeDelay: 0,
+			absoluteHeight: 0,
+			tx: null
+		});
+		expect(child!.relativeDelay).to.be.greaterThan(0);
+		const at = outputOfValue(own, 6000);
+		const mark = assetCloseBuild(claims)!;
+		expect(mark.unclaimed).to.deep.equal([at]);
+		expect(mark.ownHashes?.get(at)?.toString('hex')).to.equal(
+			received.toString('hex')
+		);
+		const theirs = assetCloseBuild(build(member.remoteCommitment))!;
+		expect(theirs.ownHashes, "the peer's commitment").to.equal(undefined);
+	});
+
+	it('R11 (review SHOULD-1). the payout check reads a receipt row of ours by txid at any generation, none as false, and a read that throws or a host with no import as undefined', () => {
+		const own = ownAssetPayoutOf();
+		const parent = new Transaction();
+		parent.addInput(Buffer.alloc(32, 1), 0);
+		parent.addOutput(Buffer.of(0x51), 9000);
+		const payout = new Transaction();
+		payout.version = 2;
+		payout.addInput(parent.getHash(), 0);
+		payout.addOutput(Buffer.of(0x51), 8000);
+		payout.setWitness(0, [Buffer.alloc(64, 1)]);
+		const malleated = payout.clone();
+		malleated.setWitness(0, [Buffer.alloc(64, 2)]);
+		const other = payout.clone();
+		other.outs[0].value = 7000;
+		const rows = new Map<number, { transaction: Buffer; receipt: Buffer }>();
+		let throwsAt: number | undefined;
+		const store = {
+			assetOpeningPayoutReceipt: (
+				_id: string,
+				_parent: string,
+				_index: number,
+				g?: number
+			): { transaction: Buffer; receipt: Buffer } | null => {
+				if ((g ?? 0) === throwsAt) throw new Error('test: unreadable');
+				return rows.get(g ?? 0) ?? null;
+			}
+		};
+		const host = { restoreOutputReceipt: async (): Promise<void> => undefined };
+		const check = (spend: Transaction, provider: unknown = host): unknown =>
+			own(store, provider, 'aa', parent.getId(), 0, () => 1)(spend);
+		expect(check(payout), 'no row').to.equal(false);
+		rows.set(1, { transaction: payout.toBuffer(), receipt: Buffer.alloc(1) });
+		expect(check(payout), 'generation 1').to.equal(true);
+		expect(check(malleated), 'its txid, other witness bytes').to.equal(true);
+		expect(check(other), 'another spend').to.equal(false);
+		throwsAt = 0;
+		expect(check(other), 'a read throws').to.equal(undefined);
+		throwsAt = undefined;
+		expect(check(other, {}), 'no import').to.equal(undefined);
 	});
 });

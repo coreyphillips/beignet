@@ -1560,7 +1560,10 @@ describe('Phase 4: Chain Watcher', () => {
 			commitment: bitcoin.Transaction;
 			state: {
 				ours: boolean;
+				own: boolean | undefined;
 				throws: boolean;
+				held: boolean;
+				tick: boolean;
 				unspent: number[];
 				heights: number[];
 			};
@@ -1607,7 +1610,13 @@ describe('Phase 4: Chain Watcher', () => {
 			const reports: string[] = [];
 			const state = {
 				ours: true,
+				// The payout check by txid of output 0's spend (review SHOULD-1).
+				own: false as boolean | undefined,
 				throws: false,
+				// The manager's answer: it holds the record (review NOTE-1).
+				held: false,
+				// A new tip observed while the pass reads output 2 (NOTE-4).
+				tick: false,
 				unspent: [] as number[],
 				heights: [100, 100, 100]
 			};
@@ -1616,8 +1625,9 @@ describe('Phase 4: Chain Watcher', () => {
 				observeAssetCloseRecovered: (
 					_id: Buffer,
 					close: bitcoin.Transaction
-				): void => {
+				): boolean => {
 					reports.push(close.getId());
+					return state.held;
 				}
 			});
 			Object.assign(backend, {
@@ -1630,15 +1640,20 @@ describe('Phase 4: Chain Watcher', () => {
 						height: number;
 						valueSat: number;
 					}[]
-				> =>
-					state.unspent
+				> => {
+					if (state.tick && hash === computeScriptHash(scripts[2])) {
+						state.tick = false;
+						(watcher as unknown as { tipObservation: number }).tipObservation++;
+					}
+					return state.unspent
 						.filter((i) => computeScriptHash(scripts[i]) === hash)
 						.map((i) => ({
 							txid: commitment.getId(),
 							outputIndex: i,
 							height: 100,
 							valueSat: 16000
-						}))
+						}));
+				}
 			});
 			backend.setHistory(computeScriptHash(fundingScript), [
 				{ txid: commitment.getId(), height: 100 }
@@ -1659,7 +1674,8 @@ describe('Phase 4: Chain Watcher', () => {
 							): Promise<boolean> => {
 								if (state.throws) throw new Error('not yet imported');
 								return state.ours && tx.getId() === spends[0].getId();
-							}
+							},
+							ownAssetPayout: (): boolean | undefined => state.own
 						},
 						{
 							outputIndex: 1,
@@ -1667,7 +1683,8 @@ describe('Phase 4: Chain Watcher', () => {
 							absoluteHeight: 0,
 							tx: null,
 							paymentHash: Buffer.alloc(32, 5),
-							confirmAssetPayout: async (): Promise<boolean> => false
+							confirmAssetPayout: async (): Promise<boolean> => false,
+							ownAssetPayout: (): boolean => false
 						}
 					])
 			});
@@ -1718,6 +1735,166 @@ describe('Phase 4: Chain Watcher', () => {
 			state.heights = [100, 100, 100];
 			state.unspent = [0];
 			expect(await scan(111), 'our balance unspent').to.deep.equal([]);
+		});
+
+		it('#2360 review SHOULD-1: an import that answers false settles only when the payout check by txid reads no payout of ours', async () => {
+			const { commitment, state, scan } = await closeRecoveryWorld(true);
+			state.ours = false;
+			state.own = undefined;
+			expect(await scan(111), 'the check could not tell').to.deep.equal([]);
+			state.own = true;
+			expect(
+				await scan(111),
+				'a payout of ours under its txid, other bytes'
+			).to.deep.equal([]);
+			state.own = false;
+			expect(await scan(111), "the peer's spend").to.deep.equal([
+				commitment.getId()
+			]);
+		});
+
+		it('#2360 review NOTE-1: once the manager holds the record, later passes report nothing', async () => {
+			const { commitment, state, scan } = await closeRecoveryWorld(true);
+			state.held = true;
+			expect(await scan(111)).to.deep.equal([commitment.getId()]);
+			expect(await scan(112), 'held').to.deep.equal([]);
+			expect(await scan(113), 'held').to.deep.equal([]);
+		});
+
+		it('#2360 review NOTE-4: a spend reported below the commitment, and a pass a new tip interrupts, report nothing', async () => {
+			const { commitment, state, scan } = await closeRecoveryWorld(true);
+			state.heights = [100, 100, 99];
+			expect(
+				await scan(111),
+				'an unclaimed spend below the commitment'
+			).to.deep.equal([]);
+			state.heights = [100, 100, 100];
+			state.tick = true;
+			expect(await scan(111), 'a new tip during the pass').to.deep.equal([]);
+			expect(await scan(112)).to.deep.equal([commitment.getId()]);
+		});
+
+		/**
+		 * #2360 review MUST-2: a received HTLC claim with no child and no
+		 * import (the watched claim, whose decision this pass did not read),
+		 * and an unclaimed output of this node's own commitment, are settled
+		 * only by a spend that carries no preimage of the HTLC's hash: one
+		 * that carries it is this node's own success.
+		 */
+		const ownSuccessWorld = async (preimages: {
+			watched: boolean;
+			unclaimed: boolean;
+		}): Promise<string[]> => {
+			watcher.stop();
+			// eslint-disable-next-line @typescript-eslint/no-require-imports
+			const mod = require('../../src/lightning/chain/asset-close-recovery') as {
+				markAssetCloseBuild: (
+					c: IFinalOutputClaim[],
+					u: readonly number[],
+					own?: ReadonlyMap<number, Buffer>
+				) => IFinalOutputClaim[];
+			};
+			const p1 = Buffer.alloc(32, 7),
+				p2 = Buffer.alloc(32, 8);
+			const h1 = crypto.createHash('sha256').update(p1).digest(),
+				h2 = crypto.createHash('sha256').update(p2).digest();
+			const funding = new bitcoin.Transaction();
+			const fundingScript = Buffer.from('5120' + '72'.repeat(32), 'hex');
+			funding.addInput(crypto.randomBytes(32), 0);
+			funding.addOutput(fundingScript, 50000);
+			const commitment = new bitcoin.Transaction();
+			commitment.addInput(funding.getHash(), 0);
+			const scripts = [0x95, 0x96, 0x97].map((byte) =>
+				Buffer.concat([Buffer.of(0x51, 32), Buffer.alloc(32, byte)])
+			);
+			for (const script of scripts) commitment.addOutput(script, 16000);
+			const spends = scripts.map((_, i) => {
+				const tx = new bitcoin.Transaction();
+				tx.addInput(commitment.getHash(), i);
+				tx.addOutput(Buffer.of(0x51), 15000);
+				const own =
+					(i === 1 && preimages.watched) || (i === 2 && preimages.unclaimed);
+				tx.setWitness(0, [
+					Buffer.alloc(64, 1),
+					...(own ? [i === 1 ? p1 : p2] : []),
+					Buffer.of(0x51)
+				]);
+				return tx;
+			});
+			for (const tx of [commitment, ...spends])
+				backend.setTransaction(tx.getId(), tx.toBuffer());
+			const reports: string[] = [];
+			Object.assign(channelManager, {
+				observeAssetOpeningPayout: (): void => undefined,
+				observeAssetCloseRecovered: (
+					_id: Buffer,
+					close: bitcoin.Transaction
+				): void => {
+					reports.push(close.getId());
+				}
+			});
+			Object.assign(backend, { listUnspent: async (): Promise<[]> => [] });
+			backend.setHistory(computeScriptHash(fundingScript), [
+				{ txid: commitment.getId(), height: 100 }
+			]);
+			watcher = new ChainWatcher({
+				backend,
+				channelManager,
+				finalOutputClaims: (): IFinalOutputClaim[] =>
+					mod.markAssetCloseBuild(
+						[
+							{
+								outputIndex: 0,
+								relativeDelay: 0,
+								absoluteHeight: 0,
+								assetBalanceOutput: true,
+								tx: null,
+								confirmAssetPayout: async (): Promise<boolean> => true
+							},
+							{
+								outputIndex: 1,
+								relativeDelay: 0,
+								absoluteHeight: 0,
+								tx: null,
+								paymentHash: h1,
+								received: true
+							}
+						],
+						[2],
+						new Map([[2, h2]])
+					)
+			});
+			await watcher.start();
+			backend.simulateNewBlock(111);
+			scripts.forEach((script, i) =>
+				backend.setHistory(computeScriptHash(script), [
+					{ txid: spends[i].getId(), height: 100 }
+				])
+			);
+			await watcher.watchFinalFundingOutput(
+				crypto.randomBytes(32),
+				funding.getId(),
+				0,
+				1,
+				fundingScript,
+				50000
+			);
+			return [...reports];
+		};
+
+		it("#2360 review: this node's own success settles neither a watched received claim nor an unclaimed output of its own commitment", async () => {
+			expect(
+				await ownSuccessWorld({ watched: false, unclaimed: false }),
+				"the peer's timeouts"
+			).to.have.length(1);
+			expect(
+				await ownSuccessWorld({ watched: true, unclaimed: false }),
+				'our success of the watched claim'
+			).to.deep.equal([]);
+			expect(
+				await ownSuccessWorld({ watched: false, unclaimed: true }),
+				'our success of an unclaimed output'
+			).to.deep.equal([]);
 		});
 
 		it('#2360 (guard): never reports an unmarked build recovered', async () => {

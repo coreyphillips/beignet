@@ -1,6 +1,7 @@
 import {
 	confirmAssetPayout,
 	detached,
+	ownAssetPayout,
 	retainAssetPayout
 } from './asset-payout-receipt';
 import { assetHtlcClaims, type IProfileClaims } from './asset-htlc-claims';
@@ -203,6 +204,13 @@ export function assetOpeningOutputClaims(
 				...balanceOutput,
 				...(virtualPayout && {
 					confirmAssetPayout: confirmAssetPayout(
+						storage,
+						provider,
+						id,
+						parent.getId(),
+						outputIndex
+					),
+					ownAssetPayout: ownAssetPayout(
 						storage,
 						provider,
 						id,
@@ -432,10 +440,19 @@ export function assetOpeningOutputClaims(
 	// #2360: a commitment matched with the profile's rules, so its close can
 	// be read recovered; the view's HTLC outputs with no claim go with it.
 	const claimed = new Set(htlcs.map((c): number => c.outputIndex));
+	const unclaimed = view.htlcs.filter(
+		(h): boolean => !claimed.has(h.outputIndex)
+	);
 	return markAssetCloseBuild(
 		built,
-		view.htlcs
-			.map((h): number => h.outputIndex)
-			.filter((i): boolean => !claimed.has(i))
+		unclaimed.map((h): number => h.outputIndex),
+		holder === 'local'
+			? new Map(
+					unclaimed.map((h): [number, Buffer] => [
+						h.outputIndex,
+						Buffer.from(h.htlc.paymentHash)
+					])
+			  )
+			: undefined
 	);
 }

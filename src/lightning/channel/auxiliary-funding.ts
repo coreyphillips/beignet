@@ -148,7 +148,13 @@ export interface IAuxiliaryChannelInfo {
 	 * node's anchor does not, as it is never claimed once the commitment
 	 * confirms. Nothing more of this node's moves on that close. Stored once
 	 * set, so it reads the same after a restart, before any chain pass, and
-	 * never goes back. Present only when true.
+	 * never goes back. Present only when true. Absent means not known
+	 * recovered, not pending: it is never set for a cooperative close, this
+	 * node's own revoked commitment, a commitment the engine cannot match to
+	 * one it holds, a close while the switch is off or the host declares no
+	 * payments version, or a close with an output nobody ever spends (a
+	 * received HTLC the payer never times out, an output neither side
+	 * claims).
 	 */
 	closeRecovered?: true;
 	/** The HTLCs in flight on the channel, each side's, with what they carry. */

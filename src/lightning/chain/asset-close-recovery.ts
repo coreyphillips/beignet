@@ -17,6 +17,29 @@ export interface IAssetCloseBuild {
 	 * either side, they need nothing more of this node's.
 	 */
 	readonly unclaimed: readonly number[];
+	/**
+	 * On this node's own commitment, each unclaimed output's payment hash:
+	 * a spend of it that carries the preimage is this node's second-level
+	 * success, whose output only a claim of it waits for (#2360 review).
+	 */
+	readonly ownHashes?: ReadonlyMap<number, Buffer>;
+}
+
+/**
+ * Whether input `index` of `spend` carries a preimage of `hash`: a spend
+ * of a received HTLC by this node's success, not the payer's timeout.
+ */
+export function carriesPreimage(
+	spend: { ins: { witness: Buffer[] }[] },
+	index: number,
+	hash: Buffer | undefined
+): boolean {
+	return (
+		!!hash &&
+		!!spend.ins[index]?.witness.some(
+			(w): boolean => w.length === 32 && sha256(w).equals(hash)
+		)
+	);
 }
 
 const builds = new WeakMap<readonly IFinalOutputClaim[], IAssetCloseBuild>();
@@ -28,9 +51,13 @@ const builds = new WeakMap<readonly IFinalOutputClaim[], IAssetCloseBuild>();
  */
 export function markAssetCloseBuild(
 	claims: IFinalOutputClaim[],
-	unclaimed: readonly number[]
+	unclaimed: readonly number[],
+	ownHashes?: ReadonlyMap<number, Buffer>
 ): IFinalOutputClaim[] {
-	builds.set(claims, { unclaimed: [...unclaimed] });
+	builds.set(claims, {
+		unclaimed: [...unclaimed],
+		...(ownHashes?.size && { ownHashes: new Map(ownHashes) })
+	});
 	return claims;
 }
 

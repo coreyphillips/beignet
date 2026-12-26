@@ -1,6 +1,7 @@
 import {
 	confirmAssetPayout,
 	detached,
+	ownAssetPayout,
 	retainAssetPayout
 } from './asset-payout-receipt';
 import { Transaction } from 'bitcoinjs-lib';
@@ -914,7 +915,9 @@ export function assetHtlcClaims(
 			second,
 			toSelfDelay: view.toSelfDelay,
 			// #2187 Step 6b (2.2): the claim a wallet coin pays keeps the carrier whole.
-			whole: !!payments && !!aux
+			whole: !!payments && !!aux,
+			// #2360: with the profile's rules a recovered close waits for it.
+			keepSecondLevel: !!payments
 		});
 		// #2187 Step 6b (5.1): a received HTLC with no decision is watched,
 		// so the payer's timeout of it is seen.
@@ -1010,7 +1013,7 @@ export function assetHtlcClaims(
 				sponsor: false,
 				child: undefined
 			};
-			if (!plain.sponsor)
+			if (!plain.sponsor) {
 				wrapped.confirmAssetPayout = confirmAssetPayout(
 					storage,
 					provider,
@@ -1019,6 +1022,16 @@ export function assetHtlcClaims(
 					plain.outputIndex,
 					payments ? generation : undefined
 				);
+				// #2360 review SHOULD-1: its generations counted strictly.
+				wrapped.ownAssetPayout = ownAssetPayout(
+					storage,
+					provider,
+					id,
+					source.getId(),
+					plain.outputIndex,
+					payments ? (): number => generation(true) : undefined
+				);
+			}
 			// #2187 Step 6c1 (1.4, 2.1): every claim of the profile counts the
 			// coins it may still take and marks the end of its output.
 			if (payments) {
