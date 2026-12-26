@@ -18222,6 +18222,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * reserve the peer actually set. Exists so a UI never has to reconstruct
 	 * this arithmetic and offer an amount the daemon then rejects.
 	 * Pass the intended splice-out destination to price its exact output size.
+	 * Await checkFundingCoins first to price a splice-in without the coins
+	 * spent since the wallet's last scan.
 	 */
 	spliceQuote(
 		channelId: Buffer,
@@ -18381,6 +18383,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			maxAmountSats: Number(q.maxAmountSats),
 			inputCount: q.inputCount
 		};
+	}
+
+	/**
+	 * Ask the wallet's server which on-chain coins are still unspent, so that a
+	 * spliceQuote made next leaves out the coins the splice-in would leave out.
+	 * Does nothing without a funding provider that can ask, and does not reject
+	 * when the server cannot be read.
+	 */
+	async checkFundingCoins(): Promise<void> {
+		await this.fundingProvider?.checkFundingCoins?.();
 	}
 
 	private _spliceOutDestination(destinationScript?: Buffer): Buffer {

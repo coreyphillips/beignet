@@ -15782,6 +15782,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 	// ─────────────── Splicing ───────────────
 
+	/**
+	 * Ask Electrum which on-chain coins are still unspent, so that a splice-in
+	 * spliceQuote made next leaves out the ones spent since the last scan.
+	 * Does not reject when Electrum cannot be read.
+	 */
+	checkFundingCoins(): Promise<void> {
+		return this.node.checkFundingCoins();
+	}
+
 	spliceQuote(
 		channelId: ChannelIdHex,
 		direction: 'in' | 'out',

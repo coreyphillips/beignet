@@ -874,6 +874,7 @@ method Wallet.updateGapLimit(gapLimitOptions: TGapLimitOptions): Result<TGapLimi
 method Wallet.updateHeader(headerData: IHeader): Promise<void>
 method Wallet.updateTransactions({ scanAllAddresses, replaceStoredTransactions, scan }: { scanAllAddresses?: boolean; replaceStoredTransactions?: boolean; scan?: TAddressScan; }): Promise<Result<string | undefined>>
 method Wallet.updateWalletBalance({ balance }: { balance: number; }): Result<string>
+method Wallet.utxoScans(): { issued: number; applied: number; }
 get Wallet.utxos(): IUtxo[]
 method Wallet.validateAddress(address: string): boolean
 method Wallet.withSendLock<T>(fn: (locked: Pick<Wallet, 'send' | 'sendMax' | 'createSignedTransaction' | 'buildPsbt'>) => Promise<T>): Promise<T>
