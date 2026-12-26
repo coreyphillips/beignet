@@ -1,5 +1,5 @@
 /**
- * Issue #2316: a released conversion's end and this side's broadcast retry
+ * Issues #2316 and #2321: a conversion's end and this side's broadcast retry
  * queue. A send of the candidate the network refuses waits in the chain
  * watcher's queue and is sent again at each block until it is voided, and
  * 12 retries later the watcher reports 'broadcast:permanent_failure'. The
@@ -10,10 +10,15 @@
  *   containment (R4).
  * - P: a close of the parent at 6 deep voids both (since #2151 Step 6c2,
  *   a guard, green at the base).
+ * - S: the stuck row voids our candidate (#2321), which the lock sent
+ *   again at the reconcile: after a confirmation (S1), before one, with the
+ *   child (S2), only once the row is written (S3), contained (S4).
  * - A: the adoption voids the child and never the candidate: its funding
- *   is confirmed, and a voided txid stays in the watcher's void set, where
+ *   is confirmed, and until a funding watch sees a voided txid in a block,
  *   a later void of anything gives up every queued spend of it (a guard,
  *   green at the base).
+ * - L: a lost cancel race: the voided candidate confirms and is adopted,
+ *   and its commitment outlives a later void (#2321).
  * - C: the canceller's own path is unchanged (a guard, green at the base).
  * "Both" cases run on the plain parent (a conversion to an asset) and the
  * asset parent (to bitcoin).
@@ -30,15 +35,22 @@ import { PAIR_HEIGHT } from './helpers/conversion-managers';
 import {
 	adoptBoth,
 	DIRECTION,
+	lockBoth,
 	lockRunOf,
-	PAIRS
+	lockSide,
+	PAIRS,
+	remine
 } from './helpers/conversion-lock';
 import {
 	conflictOf,
 	revertCallsOf,
 	revertSide
 } from './helpers/conversion-revert';
-import { exitOn, settleLong } from './helpers/conversion-two-exits';
+import {
+	candidateTx,
+	exitOn,
+	settleLong
+} from './helpers/conversion-two-exits';
 import {
 	CONFLICT_HEIGHT,
 	deep,
@@ -56,7 +68,12 @@ import {
 import {
 	absentOn,
 	candidateCommitmentOf,
-	closeLadder
+	closeLadder,
+	confirmDown,
+	STUCK_TEXTS,
+	stuckRows,
+	stuckRun,
+	stuckVerdict
 } from './helpers/conversion-stuck';
 import { bumpPair, bumped } from './helpers/conversion-bump';
 
@@ -85,19 +102,26 @@ interface IWatched {
 	voids: string[][];
 	/** The headers the watcher subscribed. */
 	headers: ((height: number) => void)[];
+	/** The unspent outputs the backend lists, whatever the script. */
+	coins: IUnspent[];
 }
+
+type IUnspent = Awaited<
+	ReturnType<NonNullable<IChainBackend['listUnspent']>>
+>[number];
 
 const started: ChainWatcher[] = [];
 
 /** A started chain watcher over side i's manager, the node's wiring of the two (LightningNode). */
-async function watch(x: ICancelPair, i: 0 | 1): Promise<IWatched> {
+async function watch(x: Pick<ICancelPair, 'p'>, i: 0 | 1): Promise<IWatched> {
 	const m = x.p.managers[i];
 	const w: Omit<IWatched, 'watcher'> = {
 		answers: new Map(),
 		sent: [],
 		permanent: [],
 		voids: [],
-		headers: []
+		headers: [],
+		coins: []
 	};
 	const backend: IChainBackend = {
 		subscribeToHeaders: async (cb: (height: number) => void): Promise<void> => {
@@ -110,6 +134,7 @@ async function watch(x: ICancelPair, i: 0 | 1): Promise<IWatched> {
 		getTransaction: async (txid: string): Promise<Buffer> => {
 			throw new Error('fixture: no transaction ' + txid);
 		},
+		listUnspent: async (): Promise<IUnspent[]> => w.coins,
 		broadcastTransaction: async (hex: string): Promise<string> => {
 			const txid = bitcoin.Transaction.fromHex(hex).getId();
 			w.sent.push(txid);
@@ -143,7 +168,7 @@ const queued = (w: IWatched): string[] =>
 
 /** `count` blocks from `from`, each reported by every watcher in `ws`, the link settled after each. */
 async function blocks(
-	x: ICancelPair,
+	x: Pick<ICancelPair, 'p'>,
 	ws: readonly IWatched[],
 	from: number,
 	count: number
@@ -387,6 +412,85 @@ describe('Asset conversion end voids (#2316: the candidate leaves the broadcast 
 				).to.deep.equal([[], []]);
 			});
 
+			it("S1. a stuck conversion: each side's candidate, sent again at the reconcile and refused, leaves the queue at the stuck row, an unrelated queued send stays, and 13 blocks on there is no permanent failure and no send of the candidate", async () => {
+				const ws: IWatched[] = [];
+				const other = unrelated(1);
+				const r = await stuckRun(s, kind, {}, async (y): Promise<void> => {
+					for (const i of [0, 1] as const) {
+						const w = await watch(y, i);
+						w.answers.set(y.cand, SPENT);
+						w.answers.set(other.getId(), LOW_FEE);
+						y.p.managers[i].emit('broadcast:tx', other.toBuffer());
+						ws.push(w);
+					}
+				});
+				for (const i of [0, 1] as const) {
+					const w = ws[i];
+					expect(
+						queued(w),
+						'side ' + i + ': fixture: the reconcile sent the candidate'
+					).to.have.members([other.getId(), r.cand]);
+					stuckVerdict(r, i);
+					expect(stuckRows(r, i), 'fixture: the stuck row').to.have.length(1);
+					const afterRow = queued(w);
+					w.answers.delete(other.getId());
+					const mark = w.sent.length;
+					await blocks(r, [w], LATER, GIVE_UP_BLOCKS);
+					expect(
+						{
+							voided: voidedBy(w),
+							queuedAfterRow: afterRow,
+							sentSince: w.sent.slice(mark),
+							permanent: w.permanent
+						},
+						'side ' + i
+					).to.deep.equal({
+						voided: [r.cand],
+						queuedAfterRow: [other.getId()],
+						sentSince: [other.getId()],
+						permanent: []
+					});
+				}
+			});
+
+			it("L. a lost cancel race: the giver's cancel voids its candidate, which confirms and is adopted; once its funding watch sees it in a block, the queued commitment on it outlives a later void and is sent again", async () => {
+				const x = await cancelPair(s, kind);
+				const g = await watch(x, x.G);
+				await cancelled(x, x.G);
+				expect(voidedBy(g), 'fixture: voided').to.deep.equal([x.cand]);
+				const r = await lockRunOf(x.p);
+				await adoptBoth(r);
+				const funding = candidateTx(x).outs[x.candIndex];
+				g.coins.push({
+					txid: x.cand,
+					outputIndex: x.candIndex,
+					valueSat: funding.value,
+					height: r.height
+				});
+				await g.watcher.watchFinalFundingOutput(
+					x.p.channelId,
+					x.cand,
+					x.candIndex,
+					r.depth,
+					funding.script,
+					funding.value,
+					true
+				);
+				await settleLong(x.p);
+				const commitment = candidateCommitmentOf(x, x.G);
+				g.answers.set(commitment.getId(), LOW_FEE);
+				x.p.managers[x.G].emit('broadcast:tx', commitment.toBuffer());
+				await settleLong(x.p);
+				x.p.managers[x.G].emit('broadcast:void', [unrelated(2).getId()]);
+				expect(queued(g), 'it outlives the later void').to.deep.equal([
+					commitment.getId()
+				]);
+				g.answers.delete(commitment.getId());
+				const mark = g.sent.length;
+				await blocks(x, [g], LATER, 1);
+				expect(g.sent.slice(mark), 'sent again').to.include(commitment.getId());
+			});
+
 			it("C. the canceller's own path is unchanged: its queued candidate and child are voided at the cancel's row, in one void before the cancel leaves; the cancel is never voided, and nothing of the candidate is sent again, through the revert and 13 blocks on (a guard, green at the base)", async () => {
 				const x = await bumpPair(s, kind);
 				const b = await bumped(x, x.G);
@@ -430,6 +534,74 @@ describe('Asset conversion end voids (#2316: the candidate leaves the broadcast 
 		});
 
 	describe('plain parent (to-asset)', () => {
+		it('S2. stuck after an adoption with no confirmation, which voids no child: the queued candidate and child both go at the stuck row', async () => {
+			const x = await bumpPair(s, 'plain');
+			const b = await bumped(x, x.G);
+			const g = await watch(x, x.G);
+			g.answers.set(x.cand, SPENT);
+			g.answers.set(b.childTxid, SPENT);
+			await resend(x, x.G, PAIR_HEIGHT);
+			const r = { ...x, ...(await lockRunOf(x.p)) };
+			confirmDown(r.p);
+			// The side that locks second has the peer's lock, and adopts.
+			await lockBoth(r, r.K);
+			remine(r);
+			expect(
+				await lockSide(r, r.G, { report: false }),
+				'fixture: the giver reconciles'
+			).to.equal('ok');
+			expect(
+				[queued(g).sort(), voidedBy(g)],
+				'fixture: both queued, neither voided'
+			).to.deep.equal([[x.cand, b.childTxid].sort(), []]);
+			stuckVerdict(r, r.G);
+			expect(stuckRows(r, r.G), 'fixture: the stuck row').to.have.length(1);
+			expect(queued(g), 'both go').to.deep.equal([]);
+			const mark = g.sent.length;
+			await blocks(x, [g], LATER, GIVE_UP_BLOCKS);
+			expect(
+				{ sentSince: g.sent.slice(mark), permanent: g.permanent },
+				'neither sent again'
+			).to.deep.equal({ sentSince: [], permanent: [] });
+		});
+
+		it('S3. a stuck row that is not written voids nothing, and the verdict after it does both (the row is the commit point)', async () => {
+			let w: IWatched | undefined;
+			const r = await stuckRun(s, 'plain', {}, async (y): Promise<void> => {
+				w = await watch(y, y.K);
+				w.answers.set(y.cand, SPENT);
+			});
+			const k = w!;
+			const write = sinon
+				.stub(
+					r.p.stores[r.K] as unknown as Record<string, () => void>,
+					'recordConversionStuck'
+				)
+				.throws(new Error('disk I/O error'));
+			stuckVerdict(r, r.K);
+			expect(voidedBy(k), 'no void').to.deep.equal([]);
+			expect(queued(k), 'still queued').to.deep.equal([r.cand]);
+			write.restore();
+			stuckVerdict(r, r.K);
+			expect(stuckRows(r, r.K), 'the row').to.have.length(1);
+			expect(voidedBy(k), 'voided').to.deep.equal([r.cand]);
+			expect(queued(k), 'nothing queued').to.deep.equal([]);
+		});
+
+		it("S4. the stuck row's void is contained: with a 'broadcast:void' listener that throws, the report and the host's member 14 still follow", async () => {
+			const r = await stuckRun(s, 'plain');
+			r.p.managers[r.K].on('broadcast:void', (): void => {
+				throw new Error('a listener that throws');
+			});
+			stuckVerdict(r, r.K);
+			await settleLong(r.p);
+			expect(
+				r.p.errors[r.K].filter((e): boolean => e === STUCK_TEXTS.stuck),
+				'reported'
+			).to.have.length(1);
+			expect(revertCallsOf(r, r.K), 'member 14 once').to.have.length(1);
+		});
+
 		it("R3. the hook by cast, a conflict on the giver's coin and no cancel anywhere: a row write that throws voids nothing and the candidate stays queued; the hook again records and voids it (the row is the commit point)", async () => {
 			const x = await cancelPair(s, 'plain');
 			const k = await watch(x, x.K);

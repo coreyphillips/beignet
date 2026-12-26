@@ -2087,7 +2087,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// #2151 Step 6c2 (v1.3 item 1, section 3.5): the receiver's check
 				// across a header, and the stuck row's host call.
 				tipSeq: (): number => this._tipSeq,
-				ended: (id, digest): void => this.assetConversion?.tellEnded(id, digest)
+				ended: (id, digest): void =>
+					this.assetConversion?.tellEnded(id, digest),
+				voidBroadcast: (txids): void =>
+					this.emitContained('broadcast:void', txids)
 			});
 			bindConversionConflict(this, this.conversionConflict);
 		}

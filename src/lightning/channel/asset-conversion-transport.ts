@@ -2092,9 +2092,9 @@ export class AssetConversionTransport {
 	 * queued send of our recorded child, read tolerantly: the adoption, the
 	 * revert and the parent close all end here. Our candidate is the
 	 * manager's to void, at a revert (#2316) and at a parent close. An
-	 * adopted one is confirmed, and is not voided: the watcher keeps a
-	 * voided txid, and a later void of anything gives up each queued spend
-	 * of it, the new funding's commitment among them.
+	 * adopted one is confirmed, and is not voided: until a funding watch
+	 * sees it in a block again, a later void of anything would give up each
+	 * queued spend of it, the new funding's commitment among them.
 	 */
 	private dropConflict(id: string, e: IReleased): void {
 		this.contained(id, (): void => this.deps.unwatchInputs?.(id, e.candidate));
