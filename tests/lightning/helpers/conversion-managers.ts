@@ -3383,9 +3383,16 @@ export function stubExitEvidence(
 	if (ctx.direction === 'to-asset') {
 		const holder = (h: ExitHolder): IAssetOpenExit => {
 			const role = holderRole(ctx, h);
+			// A leaf only for an output the commitment has, as a host gives
+			// them: a side with no balance has no output (#2366).
+			const outputs = views.candidate[h].outputMap;
 			return {
-				toLocal: stubLeaf(role, 'to_local'),
-				toRemote: stubLeaf(role, 'to_remote'),
+				...(outputs.toLocal !== undefined && {
+					toLocal: stubLeaf(role, 'to_local')
+				}),
+				...(outputs.toRemote !== undefined && {
+					toRemote: stubLeaf(role, 'to_remote')
+				}),
 				proofs: stubHash(
 					'stub conversion exit proofs ',
 					role,
