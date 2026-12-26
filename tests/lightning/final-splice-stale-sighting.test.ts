@@ -6,7 +6,8 @@
  * block stays, with the depth off, until a funding's own watch is at depth.
  * So it does while the opening's asset marker outlives a conversion to plain,
  * which it does until the next block (#2294). Nor does a sighting over a close
- * seen in a block replace a saved force-close exit (#2350).
+ * seen in a block replace a saved force-close exit, nor does the last height of
+ * an ancestor of the funding that close spent (#2350).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -33,6 +34,7 @@ import {
 	adoptBoth,
 	deferred,
 	depthOf,
+	eraSplice,
 	forgetFunding,
 	fundEraSplice,
 	lockRun,
@@ -202,7 +204,65 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			expect(savedExitOn(x)).to.equal(child.txid);
 			expect(exitsSent(x, child.txid)).to.equal(1);
 		});
+
+		it(`keeps the saved splice exit when the splice's own close is confirmed in ${era} and only the parent's last height is left (#2350)`, async () => {
+			const { x, live, child } = await setup(s);
+			const m = x.p.managers[0];
+			report(x, 0, live.txid, PAIR_HEIGHT);
+			report(x, 0, child.txid, 0, true);
+			expect(forceExit(x, 0).ok, 'the force close').to.equal(true);
+			expect(savedExitOn(x), 'the saved exit').to.equal(child.txid);
+			// The parent's script changed: its depth goes, its height stays until
+			// the watch's next answer.
+			m.forgetFinalFundingConfirmation(x.p.channelId, live.txid);
+			const commitment = Transaction.fromBuffer(exitOn(x, 1, child.txid));
+			spent(x, 0, commitment, SPENT_AT, {
+				txid: child.txid,
+				outputIndex: child.index
+			});
+			const reports: [string, () => void][] = [
+				['the delayed sighting', (): void => report(x, 0, child.txid, 0, true)],
+				['the splice absent', (): void => report(x, 0, child.txid, undefined)],
+				[
+					"the parent's delayed height",
+					(): void => report(x, 0, live.txid, PAIR_HEIGHT)
+				],
+				['the parent absent', (): void => report(x, 0, live.txid, undefined)]
+			];
+			for (const [label, run] of reports) {
+				run();
+				expect(closeOf(m, x.p.id)?.txid, label).to.equal(commitment.getId());
+				expect(savedExitOn(x), label).to.equal(child.txid);
+				expect(exitsSent(x, live.txid), label).to.equal(0);
+			}
+		});
 	}
+
+	it("keeps the first splice's saved exit when a second one's sighting follows the first's confirmed close (#2350)", async () => {
+		const x = await lockRun(s, 'asset');
+		await adoptBoth(x);
+		x.p.managers[0].handleNewBlock(x.chain.tipHeight);
+		const first = await eraSplice(x, 'first');
+		const second = await fundEraSplice(x, 'second');
+		const live = { txid: first.txid, outputIndex: first.index };
+		forceCloseOnParent(x, live);
+		// The record's funding keeps its last height, with its depth gone.
+		report(x, 0, x.cand, PAIR_HEIGHT);
+		x.p.managers[0].forgetFinalFundingConfirmation(x.p.channelId, x.cand);
+		forgetFunding(x, 0, first.txid);
+		const commitment = Transaction.fromBuffer(exitOn(x, 1, first.txid));
+		spent(x, 0, commitment, SPENT_AT, live);
+		for (const height of [0, undefined]) {
+			report(x, 0, second.txid, height, height !== undefined);
+			const label = 'the second splice reported at height ' + height;
+			expect(closeOf(x.p.managers[0], x.p.id)?.txid, label).to.equal(
+				commitment.getId()
+			);
+			expect(savedExitOn(x), label).to.equal(first.txid);
+			expect(exitsSent(x, x.cand), label).to.equal(0);
+			expect(exitsSent(x, second.txid), label).to.equal(0);
+		}
+	});
 
 	/**
 	 * The candidate's check, held since before the parent's close confirms,

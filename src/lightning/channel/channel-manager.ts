@@ -1359,10 +1359,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private readonly drainRoundFaults = new Map<string, bigint>();
 	/**
-	 * The close seen for a channel; `spends` lists the outpoints an asset
-	 * channel's close spent, or a released conversion's channel's (#2151
-	 * Step 4c2), as `txid:index`; `height` is the height the spend was
-	 * reported at, 0 or -1 in the mempool.
+	 * The close seen for a channel; `spends` lists the outpoints it spent, as
+	 * `txid:index`; `height` is the height the spend was reported at, 0 or -1
+	 * in the mempool.
 	 */
 	private readonly finalObservedClose = new Map<
 		string,
@@ -7576,17 +7575,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					spendingTx.toBuffer(),
 					runtime.root
 				);
-				// A released conversion's close names its branch by what it
-				// spends (#2151 Step 4c2, V2-S1), and so does an asset current
-				// type's, as the asset branch's does, so the asset splice
-				// coordinator stops verifying a candidate the close spent
-				// (#2151 Step 5c2b1, v1.1 item 8).
-				const released = this.releasedConversion(channelIdHex);
+				// A close names its funding by what it spends: a released
+				// conversion's branch (#2151 Step 4c2, V2-S1), a plain era's
+				// exit (#2350), and an asset current type's candidate, which
+				// the asset splice coordinator then stops verifying (#2151
+				// Step 5c2b1, v1.1 item 8).
 				this.finalObservedClose.set(channelIdHex, {
 					txid,
 					state: mutual ? ChannelState.CLOSED : ChannelState.FORCE_CLOSED,
 					height: blockHeight,
-					...((released || assetCurrent) && { spends })
+					spends
 				});
 				this.finalTransport?.fundingDepth(channelIdHex, false);
 				// A close of the released candidate's parent 6 deep ends the
@@ -14596,16 +14594,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				txids.push(bitcoin.Transaction.fromHex(funding.fundingTxHex).getId());
 		}
 		// A mempool sighting can be older than a close seen in a block, so it
-		// cannot outrank it, as in `spliceFundingConfirmed` (#2350).
+		// cannot outrank it, as in `spliceFundingConfirmed`. Nor can the last
+		// height of an ancestor of the funding that close spent (#2350).
 		const close = this.finalObservedClose.get(id);
-		const mempoolCounts = !close || !ChannelManager.confirmedClose(close);
+		const confirmed =
+			close && ChannelManager.confirmedClose(close) ? close : undefined;
 		// The newest observed descendant spends its ancestors, irrespective of journal order.
 		for (const txid of txids.reverse()) {
 			const observed = seen?.get(txid);
 			if (
 				(observed &&
-					(observed.height > 0 || (observed.parentAtDepth && mempoolCounts))) ||
-				this.finalDepthByChannel.get(id)?.has(txid)
+					(observed.height > 0 || (observed.parentAtDepth && !confirmed))) ||
+				this.finalDepthByChannel.get(id)?.has(txid) ||
+				confirmed?.spends?.some((o): boolean => o.startsWith(txid + ':'))
 			)
 				// A released conversion's exit is the parent's or none.
 				return candidate &&
