@@ -3583,6 +3583,7 @@ function channel.applyAuxiliaryFunding(state: channel.IChannelState, descriptor:
 function channel.assetConversionTermsDigest(terms: channel.IAssetConversionTerms): Buffer
 function channel.assetHtlcSighashType(channelType: Buffer | null | undefined): 0x81 | 0x83
 function channel.assetPayoutRevocationKey(scope: channel.IAssetPayoutScope, assetId: string): Buffer
+function channel.assetTypeChannelConfig<T extends { dustLimitSatoshis: bigint; maxAcceptedHtlcs: number; }>(config: T): T
 function channel.auxiliaryCarrierError(opening: channel.IAuxiliaryCarrier): string | undefined
 function channel.auxiliaryClosingRelayProfile(state: channel.IChannelState, feeSatoshis: bigint): { weight: number; feePaid: bigint; }
 function channel.auxiliaryClosingWeight(state: channel.IChannelState, baseWeight: number): number
