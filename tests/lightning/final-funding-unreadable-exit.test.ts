@@ -240,6 +240,27 @@ describe('Funding confirmation with an unreadable exit (#2293)', function () {
 			}
 		});
 
+	for (const generation of [6, 1] as const)
+		it(`a scan sends the exit whose request the start could not read: generation ${generation} (#2362)`, async () => {
+			const { p, watcher, confirmed, block, restore, sentExits } =
+				await reopened('plain', generation);
+			sinon
+				.stub(p.stores[0], 'finalOpeningExitRequested')
+				.callThrough()
+				.onFirstCall()
+				.throws(new Error(FAILED));
+			try {
+				expect(await restore()).to.deep.equal([FAILED]);
+				expect(confirmed).to.have.length(1);
+				// By the scan of the watch that start registered.
+				expect(sentExits()).to.equal(1);
+				await block();
+				expect(sentExits()).to.equal(1);
+			} finally {
+				watcher.stop();
+			}
+		});
+
 	it('a scan does not send a missed exit again after an operator closes the channel (#2362)', async () => {
 		const { p, watcher, block, restore, sentExits } = await reopened('plain');
 		const selection = failSelection(p.stores[0]);

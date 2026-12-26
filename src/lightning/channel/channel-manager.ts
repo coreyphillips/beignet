@@ -1377,8 +1377,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private readonly exitSwitchReports = new Map<string, Set<string>>();
 	/**
 	 * Channels whose requested exit a start failed to hand to the broadcaster,
-	 * until a later scan or close does (#2362). Memory only: every start sends
-	 * a requested exit.
+	 * or could not tell was requested, until a later scan or close sends it
+	 * (#2362). Memory only: every start sends a requested exit.
 	 */
 	private readonly missedStartExits = new Set<string>();
 	/**
@@ -13910,6 +13910,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					if (store.finalOpeningExitRequested(id))
 						this.missedStartExits.add(id);
 				});
+				// It may be requested. A scan reads that again before it sends.
+				if (!exitRequestRead) this.missedStartExits.add(id);
 				const funding = store.loadFinalFundingTransaction(id);
 				this.watchFinalOpening(candidate);
 				// The latest record's funding (#2151 Step 5a, 6.1), once: a released
