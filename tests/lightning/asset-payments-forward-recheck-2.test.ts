@@ -15,6 +15,8 @@
  *   check still running at C's return.
  * - W7: B crashes, and the new process proves the splice; and with its
  *   first check held.
+ * - W8: the chain server is away, so B hears of no block: 3 and 100 blocks.
+ * - W9: ten payments and a fulfil during one check.
  *
  * The outbox's own ends, whatever the funding, are
  * asset-payments-forward-out-2's O8a and O8b, a cooperative close
@@ -44,6 +46,10 @@ import {
 	type IMark,
 	type IRecheckWorld
 } from './helpers/asset-payments-recheck';
+
+/** The reason of a forward past the HTLCs B offers at once. */
+const ALL_OFFERED =
+	'the node has 8 asset HTLCs open on the outgoing channel and offers no more than 8 at once';
 
 /** The add still waits: nothing told, F's HTLC held, nothing signed or sent. */
 function stillWaits(r: IRecheckWorld, from: IMark, id: bigint): void {
@@ -106,6 +112,26 @@ async function refusesNow(r: IRecheckWorld, what: string): Promise<bigint> {
 	expect(reasonsSince(w, from.logs), what).to.deep.equal([TAKES_NONE]);
 	expect(w.asks.length, what).to.equal(from.asks);
 	return late;
+}
+
+/**
+ * B's chain server stops answering: the check under way fails, as does each
+ * later one, and no header comes. The returned call brings it back.
+ */
+function serverAway(r: IRecheckWorld): () => void {
+	const { w, reads } = r;
+	const backend = (
+		w.B.node as unknown as { _chainBackend: Record<string, unknown> }
+	)._chainBackend;
+	const before = backend.listUnspent;
+	backend.listUnspent = async (): Promise<never> => {
+		throw new Error('test: the chain server is away');
+	};
+	reads.refuse(w.B.side);
+	return (): void => {
+		backend.listUnspent = before;
+		reads.prove(w.B.side);
+	};
 }
 
 describe("Routed asset payments: the ends of a forward taken while its channel's splice is proved again (#2398)", function () {
@@ -304,4 +330,82 @@ describe("Routed asset payments: the ends of a forward taken while its channel's
 				expectPaid(w, from, [id]);
 			});
 		});
+
+	for (const [blocks, left] of [
+		[3, 64],
+		[100, -33]
+	] as const)
+		it(`W8 (6), ${blocks} blocks. the chain server is away, so B hears of no block: the add waits through each failed check, and the first header closes it with ${left} blocks left of F's HTLC`, async () => {
+			await withPaymentsSwitch(async () => {
+				r = await recheckWorld(s, 'w8-' + blocks);
+				const { w, book } = r;
+				await r.leaveChecking();
+				const from = mark(w);
+				const id = payThrough(w, { outgoingCltv: w.tip() + 27 });
+				await w.settle();
+				expectWaits(w, from, id);
+				const incoming = w.lane.htlcs.get(id)!.cltvExpiry;
+				const back = serverAway(r);
+				await w.settle();
+				for (let n = 0; n < 3; n++) await r.recheck();
+				const late = await refusesNow(r, 'the server away');
+				stillWaits(r, from, id);
+				back();
+				await book.advanceTo(w.tip() + blocks);
+				await w.settle();
+				expect(incoming - w.tip()).to.equal(left);
+				failedBack(r, from, id, 'expiry', [late]);
+			});
+		});
+
+	it('W9 (6). ten payments and a fulfil during one check: eight adds wait, which is all B offers at once, two are refused at once for that, and the fulfil and the eight go after the proof', async () => {
+		await withPaymentsSwitch(async () => {
+			r = await recheckWorld(s, 'w9', { outLane: true });
+			const { w, reads } = r;
+			const preimage = Buffer.alloc(32, 0x77);
+			expect(w.cAdd({ scid: w.outLane.alias, preimage }).ok).to.equal(true);
+			await w.settle();
+			await r.leaveChecking();
+			const from = mark(w);
+			const ids = Array.from({ length: 10 }, (): bigint => payThrough(w));
+			w.outLane.fulfil(w.outLane.adds.at(-1)!.id, preimage);
+			await w.settle();
+			expect(w.lane.failed.slice(from.failed)).to.deep.equal(
+				ids.slice(8).map((x): string => `${x} origin 0 code ${TCF}`)
+			);
+			expect(reasonsSince(w, from.logs)).to.deep.equal([
+				ALL_OFFERED,
+				ALL_OFFERED
+			]);
+			expect(heldOn(w), 'eight adds and the fulfil').to.deep.equal({
+				htlcs: 8,
+				outbox: 9,
+				roundInProgress: false
+			});
+			expect(w.p.link.sent.length, 'nothing sent to C').to.equal(from.sent);
+			expect(w.cFulfilled, 'C not paid yet').to.deep.equal([]);
+			reads.prove(w.B.side);
+			for (let n = 0; n < 4; n++) await w.settle();
+			expect(
+				w.lane.fulfilled.slice(from.fulfilled).map((x) => x.split(' ')[0])
+			).to.deep.equal(ids.slice(0, 8).map(String));
+			expect(w.cFulfilled.length, 'C paid').to.equal(1);
+			expect(endsText(w, from.ends).sort(), 'each end once').to.deep.equal(
+				[
+					`incoming fulfilled ${hex8(w.p.channelId)}`,
+					`outgoing fulfilled ${hex8(w.outLane.id)}`,
+					...ids
+						.slice(0, 8)
+						.flatMap((): string[] => [
+							`incoming fulfilled ${hex8(w.lane.id)}`,
+							`outgoing fulfilled ${hex8(w.p.channelId)}`
+						])
+				].sort()
+			);
+			expect(w.links()).to.deep.equal([]);
+			expect(w.rows()).to.deep.equal([]);
+			for (const side of [w.B, w.C])
+				expect(heldOn(w, side)).to.deep.equal(QUIET);
+		});
+	});
 });
