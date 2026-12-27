@@ -685,6 +685,8 @@ export interface IElectrumFaults {
 	proofs: number;
 	/** Every branch is answered with a wrong sibling: a refusal, not a failed read. */
 	wrongBranch?: boolean;
+	/** The next failed header read answers only once this settles (taken by that read). */
+	hold?: Promise<void>;
 }
 
 /**
@@ -702,6 +704,9 @@ export function electrumOver(
 		getBlockHex: async ({ height }: { height: number }): Promise<unknown> => {
 			if (faults.headers > 0) {
 				faults.headers--;
+				const hold = faults.hold;
+				faults.hold = undefined;
+				await hold;
 				return { isErr: (): boolean => true, error: new Error('Timed Out.') };
 			}
 			return { isErr: (): boolean => false, value: chain.hexAt(height) };

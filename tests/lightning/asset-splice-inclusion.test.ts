@@ -2,6 +2,7 @@ import { strict as assert } from 'assert';
 import { Block, crypto, Transaction } from 'bitcoinjs-lib';
 import { AssetSpliceTipChangedError } from '../../src/lightning/chain/asset-splice-inclusion';
 import { ChainBackendUnavailableError } from '../../src/lightning/chain/chain-watcher';
+import { isUnansweredRead } from '../../src/lightning/chain/unanswered-read';
 import { ElectrumBackend } from '../../src/lightning/chain/electrum-backend';
 
 const fundingHeight = 101;
@@ -241,6 +242,27 @@ describe('Electrum inclusion for an asset splice candidate', () => {
 				!(e instanceof ChainBackendUnavailableError) &&
 				(e as Error).message ===
 					'Invalid asset splice transaction proof position'
+		);
+	});
+
+	it('marks a missing merkle reply as unanswered, and refuses a reply that is not an object unmarked, as before, its text unchanged (#2383)', async () => {
+		const { txid, server, backend } = fixture();
+		const text = 'Asset splice transaction proof unavailable';
+		server.getTransactionMerkle = async (): Promise<unknown> => null;
+		await assert.rejects(
+			backend.getAssetSpliceInclusion(txid, fundingHeight),
+			(e: unknown): boolean =>
+				e instanceof ChainBackendUnavailableError &&
+				isUnansweredRead(e) &&
+				e.message === text
+		);
+		server.getTransactionMerkle = async (): Promise<unknown> => 'not a branch';
+		await assert.rejects(
+			backend.getAssetSpliceInclusion(txid, fundingHeight),
+			(e: unknown): boolean =>
+				!(e instanceof ChainBackendUnavailableError) &&
+				!isUnansweredRead(e) &&
+				(e as Error).message === text
 		);
 	});
 

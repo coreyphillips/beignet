@@ -355,6 +355,73 @@ describe("a closed or restored channel's asset splice is not verified at every b
 		expect(errors).to.deep.equal([]);
 	});
 
+	it('reports a header read that fails three current checks in a row on an open channel once a row, the channel unavailable meanwhile (#2383)', async () => {
+		const chain = new HeaderChain(MINED - 5);
+		chain.include(txid, MINED, tip);
+		const faults = { headers: 0, proofs: 0 };
+		const electrum = electrumOver(chain, faults);
+		backend.getAssetSpliceInclusion = (
+			t,
+			h,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			lookups++;
+			return electrum.getAssetSpliceInclusion(t, h, recovery);
+		};
+		await watch();
+		await peerLock();
+		const fail = async (): Promise<void> => {
+			faults.headers = 1;
+			chain.extend(tip + 1);
+			expect(await block()).to.deep.equal(looked);
+			expect(available()).to.equal(false);
+		};
+		await fail();
+		await fail();
+		expect(errors, 'two in a row').to.deep.equal([]);
+		await fail();
+		expect(errors, 'three in a row').to.deep.equal([
+			'Asset splice header unavailable'
+		]);
+		await fail();
+		expect(errors, 'once a row').to.have.length(1);
+		chain.extend(tip + 1);
+		expect(await block(), 'an answer').to.deep.equal(once);
+		expect(available()).to.equal(true);
+		for (let n = 0; n < 3; n++) await fail();
+		expect(errors, 'the next row').to.have.length(2);
+	});
+
+	it("reports an unsettled splice's first proof that fails its header read three checks in a row once, and locks it at the next answer (#2383)", async () => {
+		const chain = new HeaderChain(MINED - 5);
+		chain.include(txid, MINED, tip);
+		const faults = { headers: 3, proofs: 0 };
+		const electrum = electrumOver(chain, faults);
+		backend.getAssetSpliceInclusion = (
+			t,
+			h,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			lookups++;
+			return electrum.getAssetSpliceInclusion(t, h, recovery);
+		};
+		await watch();
+		expect({ verifies, lookups }, 'the first proof').to.deep.equal(looked);
+		chain.extend(tip + 1);
+		expect(await block()).to.deep.equal(looked);
+		expect(errors, 'two in a row').to.deep.equal([]);
+		chain.extend(tip + 1);
+		expect(await block()).to.deep.equal(looked);
+		expect(errors, 'three in a row').to.deep.equal([
+			'Asset splice header unavailable'
+		]);
+		chain.extend(tip + 1);
+		expect(await block(), 'the answer').to.deep.equal(once);
+		await peerLock();
+		expect(available(), 'adopted and imported').to.equal(true);
+		expect(errors, 'once').to.have.length(1);
+	});
+
 	for (const [where, refusal] of [
 		['code', Object.assign(new Error(RECOVERY_TEXT), { code: RECOVERY })],
 		['message', new Error(RECOVERY + ': ' + RECOVERY_TEXT)]

@@ -34,7 +34,10 @@ import {
 	DIRECTION,
 	LOCK_TEXTS,
 	lockBoth,
+	lockedSent,
+	lockKinds,
 	lockRun,
+	lockSide,
 	PAIRS,
 	reportsOf,
 	retractsOf,
@@ -459,6 +462,125 @@ describe('Asset conversion re-proof stop (#2383)', function () {
 					]);
 			} finally {
 				w.stop();
+			}
+		});
+
+		it('R1. a header read that fails three current lookups in a row is reported once, and an answer between failures starts the count again', async () => {
+			const { r, w, c } = await convertedWorld(s, 'plain');
+			const fail = async (): Promise<void> => {
+				w.faults.headers = 1;
+				expect(await w.block()).to.deep.equal([c.txid]);
+			};
+			try {
+				expect(await w.block()).to.deep.equal([c.txid]);
+				await fail();
+				await fail();
+				expect(await w.block(), 'an answer').to.deep.equal([c.txid]);
+				await fail();
+				await fail();
+				expect(readReports(r, r.G), 'two in a row').to.deep.equal([]);
+				await fail();
+				expect(readReports(r, r.G), 'three in a row').to.deep.equal([HEADER]);
+				await fail();
+				expect(readReports(r, r.G), 'once').to.deep.equal([HEADER]);
+				expect(w.errors, 'at the watcher').to.deep.equal([]);
+			} finally {
+				w.stop();
+			}
+		});
+
+		it('R2. a failed read whose lookup the tip moved under is not counted', async () => {
+			const { r, w, c } = await convertedWorld(s, 'plain');
+			try {
+				const mark = w.outcomes.length;
+				for (let n = 0; n < 2; n++) {
+					w.faults.headers = 1;
+					expect(await w.block(), 'a current failure').to.deep.equal([c.txid]);
+				}
+				let release = (): void => undefined;
+				w.faults.hold = new Promise<void>((done): void => {
+					release = done;
+				});
+				w.faults.headers = 1;
+				expect(await w.block(), 'the held lookup').to.deep.equal([c.txid]);
+				expect(await w.block(), 'a block during it').to.deep.equal([]);
+				release();
+				await w.settle();
+				expect(w.outcomes.slice(mark)).to.deep.equal([
+					'throws: ' + HEADER,
+					'throws: ' + HEADER,
+					'throws: ' + HEADER,
+					'ok'
+				]);
+				expect(readReports(r, r.G)).to.deep.equal([]);
+			} finally {
+				w.stop();
+			}
+		});
+
+		it("F1. an unconfirmed candidate's first proof that fails its header read is not reported below three failures in a row, is reported once at the third, and locks and adopts at the next answer", async () => {
+			const r = await lockRun(s, 'plain');
+			const i = r.G;
+			const w = await world(r, i);
+			const c = fundingOf(r);
+			w.unspent(c, r.height);
+			try {
+				w.faults.headers = 3;
+				await w.watch(c);
+				expect(w.outcomes, 'the first proof').to.deep.equal([
+					'throws: ' + HEADER
+				]);
+				expect(await w.block()).to.deep.equal([c.txid]);
+				expect(readReports(r, i), 'two in a row').to.deep.equal([]);
+				expect(lockKinds(r, i), 'nothing written').to.deep.equal([]);
+				expect(await w.block()).to.deep.equal([c.txid]);
+				expect(readReports(r, i), 'three in a row').to.deep.equal([HEADER]);
+				expect(lockKinds(r, i), 'still nothing written').to.deep.equal([]);
+				expect(await w.block(), 'the answer').to.deep.equal([c.txid]);
+				expect(lockKinds(r, i), 'our lock').to.deep.equal(['local']);
+				expect(lockedSent(r, i), 'our splice_locked').to.deep.equal([c.txid]);
+				await lockSide(r, (1 - i) as 0 | 1);
+				await w.settle();
+				expect(adopted(r, i), 'adopted').to.equal(true);
+				expect(readReports(r, i), 'once').to.deep.equal([HEADER]);
+			} finally {
+				w.stop();
+			}
+		});
+
+		it('T4b. a candidate mined again in another block at its height while the node is down is reconciled by the one lookup after the start, retracted at its old block, then not looked up', async () => {
+			const { r, w, c } = await convertedWorld(s, 'plain');
+			const i = r.G;
+			let at = 0;
+			try {
+				at = await closeBelowDepth(w, c);
+				expect(await w.block(), 'settled').to.deep.equal([]);
+			} finally {
+				w.stop();
+			}
+			const before = r.chain.hashAt(r.height);
+			r.chain.remine(r.height);
+			const retracted = retractsOf(r, i).length;
+			await r.p.restart(i);
+			r.p.managers[i].handleNewBlock(r.chain.tipHeight);
+			r.p.managers[i].restoreFinalOpeningBroadcasts();
+			await settleLong(r.p);
+			const again = await world(r, i);
+			try {
+				again.spentBy(c, r.height, closeOf(c), at);
+				await again.watch(c);
+				expect(again.lookups, 'the first observation').to.deep.equal([c.txid]);
+				expect(
+					retractsOf(r, i)
+						.slice(retracted)
+						.map((x) => (x.args[0] as { blockHash: string }).blockHash),
+					'retracted at the old block'
+				).to.deep.equal([before]);
+				expect(reportsOf(r, i, LOCK_TEXTS.leftChain)).to.have.length(1);
+				for (let n = 0; n < 2; n++)
+					expect(await again.block(), 'reconciled').to.deep.equal([]);
+			} finally {
+				again.stop();
 			}
 		});
 
