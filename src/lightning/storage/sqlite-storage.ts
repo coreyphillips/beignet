@@ -5388,7 +5388,9 @@ export class SqliteStorage implements IStorageBackend {
 	 * (#2151 Step 6c2, section 2.2): `conversion-parent-closed`, read
 	 * strictly and refused for a reverted or adopted digest and for anything
 	 * the parser refuses (another close once one is on disk among them).
-	 * False, with nothing appended, for an identical repeat.
+	 * False, with nothing appended, for an identical repeat, which releases
+	 * the inputs again: the write that put the row on the device may have
+	 * thrown before it did.
 	 */
 	private recordConversionParentClosed(
 		channelId: string,
@@ -5399,17 +5401,28 @@ export class SqliteStorage implements IStorageBackend {
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
 		if (this.conversionAdopted(channelId, found))
 			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.parentAdopted);
-		const known = found.parentClosed;
-		if (known?.closeTxid === close.txid && known.height === close.height)
-			return false;
-		this.appendCheckedConversionEvent(channelId, {
-			kind: 'conversion-parent-closed',
-			digest,
-			closeTxid: close.txid,
-			height: close.height
-		});
+		const written = (c?: IFinalConversionState): boolean =>
+			c?.parentClosed?.closeTxid === close.txid &&
+			c.parentClosed.height === close.height;
+		const known = written(found);
+		if (!known)
+			try {
+				this.appendCheckedConversionEvent(channelId, {
+					kind: 'conversion-parent-closed',
+					digest,
+					closeTxid: close.txid,
+					height: close.height
+				});
+			} catch (error) {
+				// The device commits the row before the wallet does, so an append
+				// that throws may still have ended the conversion.
+				const now = this.finalConversions(channelId, true).find(
+					(c): boolean => c.digest === digest
+				);
+				if (!written(now)) throw error;
+			}
 		this.releaseAfterConversionEnd(channelId, [digest]);
-		return true;
+		return !known;
 	}
 
 	/**

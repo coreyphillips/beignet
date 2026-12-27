@@ -396,7 +396,9 @@ export interface IFinalBranchReaders {
 	/**
 	 * #2151 Step 6c2 (section 2.2): append `conversion-parent-closed`,
 	 * refused for a reverted or adopted digest and for anything the parser
-	 * refuses; false, with nothing appended, for an identical repeat.
+	 * refuses; false, with nothing appended, for an identical repeat. Either
+	 * way the conversion's inputs go back to the device. It throws only when
+	 * the row does not read back.
 	 */
 	recordConversionParentClosed(
 		channelId: string,
