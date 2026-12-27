@@ -100,6 +100,7 @@ property BeignetConfig.largeChannels?: boolean
 property BeignetConfig.leaseRates?: beignet/lightning#gossip.ILeaseRates
 property BeignetConfig.listenPort?: number
 property BeignetConfig.logLevel?: beignet#TLogLevel
+property BeignetConfig.mainnetRulesOnRegtest?: boolean
 property BeignetConfig.maxInboundPeers?: number
 property BeignetConfig.metricsPublic?: boolean
 property BeignetConfig.mnemonic?: string
@@ -673,6 +674,7 @@ property BeignetNodeOptions.leaseRates?: beignet/lightning#gossip.ILeaseRates
 property BeignetNodeOptions.listenPort?: number
 property BeignetNodeOptions.logLevel?: LogLevel
 property BeignetNodeOptions.logger?: beignet#ILogger
+property BeignetNodeOptions.mainnetRulesOnRegtest?: boolean
 property BeignetNodeOptions.maxInboundPeers?: number
 property BeignetNodeOptions.maxPaymentSats?: number
 property BeignetNodeOptions.mnemonic?: string

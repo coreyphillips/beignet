@@ -163,6 +163,40 @@ export function finalNetworkOf(holder?: object): IFinalWalletNetwork {
 	return REGTEST;
 }
 
+/**
+ * One wallet's choice, so it is kept on that wallet's store and chain backend
+ * and not in the record, which every wallet of the network shares.
+ */
+const rulesKey = Symbol('mainnet-rules-on-regtest');
+
+/** Run a regtest wallet under mainnet's rules, for tests (`mainnetRulesOnRegtest`). */
+export function turnOnMainnetRules(holder: object): void {
+	if (finalNetworkOf(holder) !== REGTEST)
+		throw new Error('Only a regtest wallet can turn on the rules of mainnet');
+	Object.defineProperty(holder, rulesKey, { value: true });
+}
+
+/**
+ * Whether a final wallet runs under mainnet's rules, asked of its store or
+ * its chain backend: on every network but regtest, and on regtest where a
+ * test turned them on. An ordinary wallet's store has no answer once the gate
+ * admits two networks, as for finalNetworkOf.
+ */
+export function underMainnetRules(holder?: object): boolean {
+	return (
+		finalNetworkOf(holder) !== REGTEST ||
+		(holder as { [rulesKey]?: true } | undefined)?.[rulesKey] === true
+	);
+}
+
+/** Give a wallet's chain backend the network and the rules of its store, so the two cannot disagree. */
+export function bindFinalBackend(store: object, backend: object): void {
+	const network = finalNetworkOf(store);
+	Object.defineProperty(backend, networkKey, { value: network });
+	if (network === REGTEST && underMainnetRules(store))
+		turnOnMainnetRules(backend);
+}
+
 /** Whether a chain hash is that of a network final wallets may run on. */
 export function isFinalChainHash(hash: Buffer): boolean {
 	return NETWORKS.some(
