@@ -224,6 +224,16 @@ describe('An original wallet on another device number (#2399)', function () {
 			expect(opened(nextKey)).to.equal(3);
 		});
 
+	it('goes by the number too where the file system reports no birth time', (): void => {
+		volume.mount(undefined, true);
+		SqliteStorage.createFinalWallet(file, binding).close();
+		expect(opened(nextKey)).to.equal(1);
+		volume.mount(volume.own + 1n, true);
+		refused();
+		volume.mount(undefined, true);
+		expect(opened(nextKey)).to.equal(2);
+	});
+
 	const both = (
 		put: (from: string, to: string) => void,
 		...to: string[]

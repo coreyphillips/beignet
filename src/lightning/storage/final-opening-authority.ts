@@ -105,12 +105,16 @@ function descriptor(file: string, canonicalFile = file): string {
 
 /**
  * Both files without their device number: the system hands it out at each
- * mount, so a reboot can change it. A copy differs in one of the others.
+ * mount, so a reboot can change it. A file copy differs in one of the
+ * others; a clone or snapshot of the whole volume does not. A file system
+ * that reports no birth time keeps the number: two volumes can give two
+ * files the same inode.
  */
 function filesHash(files: FileFields[]): string {
 	return fieldsHash(
-		files.map(([location, , inode, birthTime]): string[] => [
+		files.map(([location, device, inode, birthTime]): string[] => [
 			location,
+			...(birthTime === '0' ? [device] : []),
 			inode,
 			birthTime
 		])
