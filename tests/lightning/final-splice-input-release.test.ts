@@ -474,7 +474,7 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 				assetSpliceScope(id: string): unknown[];
 			};
 			const read = scope.assetSpliceScope.bind(store);
-			sinon.stub(scope, 'assetSpliceScope').callsFake((id) => [
+			sinon.stub(scope, 'assetSpliceScope').callsFake((id: string) => [
 				{
 					kind: 'exit-proofs',
 					evidence: {

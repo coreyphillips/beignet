@@ -33,6 +33,7 @@ import {
 import { performAssetChannelRestore } from '../../src/cli/restore';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { setupAssetSplicePeerTransport } from '../lightning/helpers/asset-splice-peer-transport';
+import { reportedVolume } from '../lightning/helpers/reported-volume';
 
 type Device = ReturnType<
 	typeof setupAssetSplicePeerTransport
@@ -223,6 +224,57 @@ describe('Original-device asset channel RecoveryFrame files', function () {
 					.get(unrelated),
 				{ channel_index: 103 }
 			);
+		}
+	});
+
+	it('restores a frame and a snapshot on the original device after its volume got another device number', async (): Promise<void> => {
+		const {
+			id,
+			devices: [local]
+		} = pair.f;
+		const early = join(dir, 'early.frame'),
+			late = join(dir, 'late.frame'),
+			snapshot = join(dir, 'snapshot.db');
+		const opening = local.store.loadFinalDaemonOpening(id)!.candidate;
+		await exportFrame(local, id, early);
+		await local.store.backup(snapshot);
+		local.store.close();
+		const volume = reportedVolume(dir);
+		try {
+			volume.mount(volume.own + 1n);
+			const { file, party, seed } = local;
+			local.store = SqliteStorage.openFinalWallet(file, party.binding);
+			await exportFrame(local, id, late);
+			local.store.close();
+			type Restored = { openingRestored: boolean };
+			const restore = (from: string): Restored | Promise<Restored> =>
+				from === snapshot
+					? SqliteStorage.repairAssetSpliceChannel(
+							file,
+							party.binding,
+							from,
+							id
+					  )
+					: performAssetChannelRestore(
+							from,
+							file,
+							join(dir, 'restore.lock'),
+							party.binding,
+							id,
+							deriveBackupMacKey(seed)
+					  );
+			for (const from of [early, late, snapshot]) {
+				removeChannelRows(local, id);
+				assert.equal((await restore(from)).openingRestored, true);
+				local.store = SqliteStorage.openFinalWallet(file, party.binding);
+				assert.deepEqual(
+					local.store.loadFinalDaemonOpening(id)!.candidate,
+					opening
+				);
+				local.store.close();
+			}
+		} finally {
+			volume.restore();
 		}
 	});
 

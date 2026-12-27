@@ -11,6 +11,7 @@ import { daemonOptions } from '../../src/cli/daemon-options';
 import { deriveLightningKeysFromSeed } from '../../src/lightning/keys/wallet-keys';
 import { deriveStorageKey } from '../../src/lightning/storage/encryption';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { reportedVolume } from '../lightning/helpers/reported-volume';
 
 const offline = {
 	network: 'regtest' as const,
@@ -100,6 +101,44 @@ describe('Fresh final wallet daemon admission', function () {
 		await refuses(() =>
 			BeignetNode.create({ ...offline, dataDir: dir, mnemonic: importedWords })
 		);
+	});
+
+	it('starts again after its volume got another device number, and after the next one', async (): Promise<void> => {
+		const fresh = await BeignetNode.create({ ...offline, dataDir: dir });
+		const words = fresh.getMnemonic();
+		const { nodeId } = fresh.getInfo();
+		await fresh.destroy();
+		const copyDir = path.join(dir, 'copy');
+		fs.mkdirSync(copyDir);
+		for (const suffix of ['', '.opening-signer'])
+			fs.copyFileSync(file + suffix, path.join(copyDir, 'regtest.db' + suffix));
+		const volume = reportedVolume(dir);
+		try {
+			for (const dev of [volume.own + 1n, volume.own + 2n]) {
+				volume.mount(dev);
+				const node = await BeignetNode.create({
+					...offline,
+					dataDir: dir,
+					mnemonic: words
+				});
+				try {
+					expect(node.getInfo().nodeId).to.equal(nodeId);
+				} finally {
+					await node.destroy();
+				}
+				await rejects(
+					(): Promise<BeignetNode> =>
+						BeignetNode.create({
+							...offline,
+							dataDir: copyDir,
+							mnemonic: words
+						}),
+					/New opening signatures require the original wallet device/
+				);
+			}
+		} finally {
+			volume.restore();
+		}
 	});
 
 	it('refuses SCB and guardian recovery on an enrolled original', async () => {

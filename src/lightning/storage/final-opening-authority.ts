@@ -16,6 +16,11 @@ const REPLAY_ONLY = 'replay-only';
  * 32 bytes of hex.
  */
 const RELEASED_INPUT = 'released';
+/**
+ * The claim on the wallet's two files (#2399). Its transcript is their
+ * filesHash(). An earlier version reads it as any other claim.
+ */
+const FILES_SLOT = 'original-files';
 const TRANSCRIPT = /^[0-9a-f]{64}$/;
 const OUTPOINT = /^[0-9a-f]{64}:(0|[1-9][0-9]*)$/;
 const RELEASE_KEY = /^[0-9a-z][0-9a-z/_-]{0,199}$/;
@@ -65,7 +70,14 @@ export function openingReleaseKey(channelId: string): string {
 	return 'opening/' + channelId;
 }
 
-function descriptor(file: string, canonicalFile = file): string {
+type FileFields = [
+	location: string,
+	device: string,
+	inode: string,
+	birthTime: string
+];
+
+function fileFields(file: string, canonicalFile = file): FileFields {
 	const fs = nodeFs();
 	const info = fs.lstatSync(file, { bigint: true });
 	if (!info.isFile() || info.ino === 0n)
@@ -74,16 +86,39 @@ function descriptor(file: string, canonicalFile = file): string {
 		fs.realpathSync(path.dirname(canonicalFile)),
 		path.basename(canonicalFile)
 	);
-	return sha256(
-		Buffer.from(
-			JSON.stringify([
-				location,
-				String(info.dev),
-				String(info.ino),
-				String(info.birthtimeNs)
-			])
-		)
-	).toString('hex');
+	return [
+		location,
+		String(info.dev),
+		String(info.ino),
+		String(info.birthtimeNs)
+	];
+}
+
+function fieldsHash(fields: unknown[]): string {
+	return sha256(Buffer.from(JSON.stringify(fields))).toString('hex');
+}
+
+/** One file as the wallet's origin names it, device number included. */
+function descriptor(file: string, canonicalFile = file): string {
+	return fieldsHash(fileFields(file, canonicalFile));
+}
+
+/**
+ * Both files without their device number: the system hands it out at each
+ * mount, so a reboot can change it. A file copy differs in one of the
+ * others; a clone or snapshot of the whole volume does not. A file system
+ * that reports no birth time keeps the number: two volumes can give two
+ * files the same inode.
+ */
+function filesHash(files: FileFields[]): string {
+	return fieldsHash(
+		files.map(([location, device, inode, birthTime]): string[] => [
+			location,
+			...(birthTime === '0' ? [device] : []),
+			inode,
+			birthTime
+		])
+	);
 }
 
 function bindingKey(key: Buffer, identity: string): Buffer {
@@ -326,8 +361,7 @@ export class FinalOpeningAuthority {
 		private readonly db: Database.Database,
 		private readonly secret: Buffer,
 		private readonly wallet: string,
-		private readonly walletFile: string,
-		private readonly signerFile: string,
+		private readonly files: string,
 		private readonly daemonGenerated: boolean
 	) {}
 
@@ -341,9 +375,13 @@ export class FinalOpeningAuthority {
 		if (!origin.files) return null;
 		const [walletFile, signerFile] = origin.files;
 		const signerPath = file + SIGNER_SUFFIX;
-		if (descriptor(file) !== walletFile) return null;
+		const walletFields = fileFields(file);
 		const stat = nodeFs().lstatSync(signerPath, { throwIfNoEntry: false });
-		if (!stat?.isFile() || descriptor(signerPath) !== signerFile) return null;
+		if (!stat?.isFile()) return null;
+		const signerFields = fileFields(signerPath);
+		const enrolled =
+			fieldsHash(walletFields) === walletFile &&
+			fieldsHash(signerFields) === signerFile;
 		const Sqlite = loadBetterSqlite3();
 		let db: Database.Database | undefined;
 		try {
@@ -381,8 +419,7 @@ export class FinalOpeningAuthority {
 				db,
 				secret,
 				file,
-				walletFile,
-				signerFile,
+				filesHash([walletFields, signerFields]),
 				daemonGenerated === true
 			);
 			for (const row of db
@@ -390,6 +427,7 @@ export class FinalOpeningAuthority {
 				.iterate() as Iterable<{ slot: string; claim: string }>) {
 				authority.decodeClaim(row.slot, row.claim);
 			}
+			authority.admitFiles(enrolled);
 			return authority;
 		} catch {
 			// Public replay and an already signed exit survive a lost or damaged signer.
@@ -403,11 +441,27 @@ export class FinalOpeningAuthority {
 		this.db.close();
 	}
 
+	/**
+	 * The signer's claim on its files decides. A new wallet or one of an
+	 * earlier version has none yet: there the origin decides, `enrolled`, and
+	 * the claim is made. If that fails the wallet still opens, held to these
+	 * files like any other, and the next open tries again.
+	 */
+	private admitFiles(enrolled: boolean): void {
+		const claim = this.read(FILES_SLOT);
+		if (claim ? claim.transcript !== this.files : !enrolled)
+			throw new Error('Original opening signer files have changed');
+		if (claim) return;
+		try {
+			this.claim(FILES_SLOT, this.files);
+		} catch {
+			// The origin admits this wallet without it.
+		}
+	}
+
 	private verifyFiles(): void {
-		if (
-			descriptor(this.wallet) !== this.walletFile ||
-			descriptor(this.wallet + SIGNER_SUFFIX) !== this.signerFile
-		)
+		const signer = this.wallet + SIGNER_SUFFIX;
+		if (filesHash([fileFields(this.wallet), fileFields(signer)]) !== this.files)
 			throw new Error('Original opening signer files have changed');
 	}
 
