@@ -23,6 +23,7 @@ import {
 	lockKinds,
 	lockRun,
 	lockSide,
+	LOCK_TEXTS,
 	PAIRS,
 	remine,
 	settleLong,
@@ -31,6 +32,8 @@ import {
 import { FundingServer } from './helpers/funding-proof-server';
 
 const DEEP = 5000;
+const LEFT_OUT =
+	'Asset conversion funding locked 144 or more blocks ago but the server does not list it';
 
 /** Side i's own server, asked through the engine's backend, as a wallet has it since its start. */
 class Side {
@@ -111,4 +114,61 @@ describe('A conversion of any age under the rules for real blocks', function () 
 			expect(lockKinds(r, i).at(-1)).to.equal('reconcile');
 		});
 	}
+
+	describe('finished, and left out by the server', () => {
+		/**
+		 * A finished conversion that is not listed at two tips in a row, the second
+		 * `depth` blocks above its own: the rows it wrote for that, and its reports.
+		 */
+		const leftOut = async (
+			depth: number,
+			rules: boolean
+		): Promise<{ r: ILockRun; rows: string[]; reports: string[] }> => {
+			const r = await lockRun(s, PAIRS[0]);
+			await adoptBoth(r);
+			const { G: i } = r;
+			if (rules) turnOnMainnetRules(r.p.stores[i]);
+			const before = lockKinds(r, i).length;
+			for (const tip of [r.height + depth - 1, r.height + depth]) {
+				r.chain.extend(tip);
+				expect(lockKinds(r, i)).to.have.length(before);
+				expect(await lockSide(r, i, { height: undefined })).to.equal('ok');
+			}
+			return {
+				r,
+				rows: lockKinds(r, i).slice(before),
+				reports: r.p.errors[i]
+			};
+		};
+
+		it('is held for good up to 143 blocks deep, where a reorganisation can still go, and on regtest at any depth', async () => {
+			for (const [depth, rules] of [
+				[143, true],
+				[144, false],
+				[1000, false]
+			] as const) {
+				const { rows, reports } = await leftOut(depth, rules);
+				expect(rows, String(depth)).to.deep.equal(['reconcile']);
+				expect(reports, String(depth)).to.deep.equal([LOCK_TEXTS.leftChain]);
+			}
+		});
+
+		it('is reported and nothing more from 144 blocks deep, and goes on once it is listed again', async () => {
+			for (const depth of [144, DEEP]) {
+				const { r, rows, reports } = await leftOut(depth, true);
+				const { G: i } = r;
+				expect(rows, String(depth)).to.deep.equal([]);
+				expect(reports, String(depth)).to.deep.equal([LEFT_OUT]);
+				r.chain.extend(r.height + depth + 1);
+				await lockSide(r, i, { height: undefined });
+				expect(await new Side(r, i).check()).to.deep.equal([
+					'ok',
+					`headers ${r.height} 145`,
+					`branch ${r.height}`
+				]);
+				expect(lockKinds(r, i)).to.not.include('reconcile');
+				expect(r.p.errors[i], 'said once').to.deep.equal([LEFT_OUT]);
+			}
+		});
+	});
 });

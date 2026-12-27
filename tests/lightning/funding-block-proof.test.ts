@@ -121,6 +121,38 @@ const branch =
 			? change(honest() as { merkle: string[]; pos: number })
 			: honest();
 
+/** A hash as a txid shows it. */
+const id = (hash: Buffer): string =>
+	Buffer.from(hash).reverse().toString('hex');
+
+/** Transactions of 64 bytes: one input, one output, and 4 bytes of script between the two. */
+const SMALL = [0, 1, 2, 3, 4].map(
+	(script): Buffer =>
+		Buffer.concat([
+			Buffer.from('02000000' + '01' + '77'.repeat(36), 'hex'),
+			Buffer.from([script, ...Array(script).fill(0x51)]),
+			Buffer.from('ffffffff' + '01' + 'e803000000000000', 'hex'),
+			Buffer.from([4 - script, ...Array(4 - script).fill(0x51)]),
+			Buffer.alloc(4)
+		])
+);
+
+/**
+ * A wallet with `node` beside the coinbase in the tree of the block at HEIGHT,
+ * and a server that leads what it is asked for to it, at `pos` past `siblings`.
+ */
+function overTree(node: Buffer, pos: number, ...siblings: Buffer[]): Wallet {
+	const { chain, server, wallet } = underRules(3);
+	chain.include(id(node), HEIGHT, HEIGHT + 3);
+	const { merkle } = chain.branch(id(node), HEIGHT) as { merkle: string[] };
+	server.answer = branch(() => ({
+		block_height: HEIGHT,
+		pos,
+		merkle: [...siblings.map(id), ...merkle]
+	}));
+	return wallet;
+}
+
 describe('The proof of a funding under the rules for real blocks', function () {
 	this.timeout(60000);
 	let clock: { tick(ms: number): void; restore(): void };
@@ -244,6 +276,13 @@ describe('The proof of a funding under the rules for real blocks', function () {
 				swap(5, (hex) => altered(hex, (raw) => raw.writeUInt32LE(0, 72))),
 				WORK
 			],
+			// Without the sign it would be the target of every regtest header.
+			'a header that claims a negative target': [
+				swap(5, (hex) =>
+					altered(hex, (raw) => raw.writeUInt32LE(0x20ffffff, 72))
+				),
+				WORK
+			],
 			'headers of the height before': [
 				function (this: FundingServer, request, honest): unknown {
 					const [, first, count] = request.split(' ').map(Number);
@@ -363,38 +402,44 @@ describe('The proof of a funding under the rules for real blocks', function () {
 		});
 
 		it('refuses a branch that takes a 64 byte transaction for two hashes', async (): Promise<void> => {
-			const id = (hash: Buffer): string =>
-				Buffer.from(hash).reverse().toString('hex');
-			for (const script of [0, 1, 2, 3, 4]) {
-				// One input, one output, and 4 bytes of script between them.
-				const small = Buffer.concat([
-					Buffer.from('02000000' + '01' + '77'.repeat(36), 'hex'),
-					Buffer.from([script, ...Array(script).fill(0x51)]),
-					Buffer.from('ffffffff' + '01' + 'e803000000000000', 'hex'),
-					Buffer.from([4 - script, ...Array(4 - script).fill(0x51)]),
-					Buffer.alloc(4)
-				]);
+			for (const small of SMALL) {
 				expect(small.length).to.equal(64);
-				const { chain, server, wallet } = underRules(3);
-				chain.include(id(crypto.hash256(small)), HEIGHT, HEIGHT + 3);
 				// Its second half passes for a transaction one level further down.
-				const made = id(small.subarray(32));
-				server.answer = branch(() => {
-					const real = chain.branch(id(crypto.hash256(small)), HEIGHT) as {
-						merkle: string[];
-					};
-					return {
-						block_height: HEIGHT,
-						pos: 3,
-						merkle: [id(small.subarray(0, 32)), ...real.merkle]
-					};
-				});
-				expect(await wallet.ask(HEIGHT, made)).to.deep.equal([
+				const [before, made] = [small.subarray(0, 32), small.subarray(32)];
+				const wallet = overTree(crypto.hash256(small), 3, before);
+				expect(await wallet.ask(HEIGHT, id(made))).to.deep.equal([
 					PAIR,
 					...both(3)
 				]);
 			}
 		});
+	});
+
+	it('proves a transaction whatever hash somebody chose to have behind it', async (): Promise<void> => {
+		// Who is paid by a funding can vary what follows it in the block until the
+		// two hashes read as such a transaction, here the same 64 bytes.
+		for (const small of SMALL) {
+			const [funding, chosen] = [small.subarray(0, 32), small.subarray(32)];
+			const wallet = overTree(crypto.hash256(small), 2, chosen);
+			expect(await wallet.ask(HEIGHT, id(funding))).to.deep.equal([
+				'proved 4',
+				...both(3)
+			]);
+		}
+		// And one level up, behind the hash over the funding and the one before it.
+		const before = Buffer.alloc(32);
+		const funding = Buffer.from(TX, 'hex').reverse();
+		let node: Buffer;
+		do {
+			before.writeUInt32LE(before.readUInt32LE() + 1);
+			node = crypto.hash256(Buffer.concat([before, funding]));
+		} while (node[4] !== 1);
+		for (const small of SMALL) {
+			const chosen = small.subarray(32);
+			const top = crypto.hash256(Buffer.concat([node, chosen]));
+			const wallet = overTree(top, 5, before, chosen);
+			expect(await wallet.ask()).to.deep.equal(['proved 4', ...both(3)]);
+		}
 	});
 
 	describe('told nothing', () => {
