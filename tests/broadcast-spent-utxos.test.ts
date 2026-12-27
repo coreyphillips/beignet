@@ -295,6 +295,48 @@ describe('Broadcast drops the coins it spends', function () {
 		expect(wallet.getBalance()).to.equal(60000);
 	});
 
+	// Issue #2257: the chain watcher counts these refusals as a broadcast that
+	// is done, so nothing would broadcast the transaction again and drop them.
+	for (const refusal of [
+		'the transaction was rejected by network rules.\n\ntxn-already-in-mempool',
+		'Transaction already in block chain',
+		'Transaction outputs already in utxo set'
+	]) {
+		it(`drops them when the server already has the transaction (${refusal
+			.split('\n')
+			.pop()})`, async () => {
+			broadcast.resolves({ error: true, data: refusal });
+			const res = await wallet.electrum.broadcastTransaction({
+				rawTx: txSpending([utxoA]),
+				subscribeToOutputAddress: false
+			});
+			if (res.isOk()) throw new Error('The refusal must reach the caller.');
+			expect(res.error.message).to.equal(refusal);
+			expect(outpoints(wallet.listUtxos())).to.deep.equal(outpoints([utxoB]));
+			expect(wallet.getBalance()).to.equal(40000);
+		});
+	}
+
+	it('keeps them when the server refuses the transaction itself', async () => {
+		for (const refusal of [
+			'bad-txns-inputs-missingorspent',
+			'txn-mempool-conflict',
+			'min relay fee not met',
+			'Timed Out.'
+		]) {
+			broadcast.resolves({ error: true, data: refusal });
+			const res = await wallet.electrum.broadcastTransaction({
+				rawTx: txSpending([utxoA]),
+				subscribeToOutputAddress: false
+			});
+			expect(res.isErr(), refusal).to.equal(true);
+			expect(outpoints(wallet.listUtxos()), refusal).to.deep.equal(
+				outpoints([utxoA, utxoB])
+			);
+		}
+		expect(wallet.getBalance()).to.equal(100000);
+	});
+
 	it('leaves the set alone for a transaction spending nothing of ours', async () => {
 		const foreign: IUtxo = { ...utxoA, tx_hash: TXID_FOREIGN };
 		const res = await wallet.broadcastTransaction(txSpending([foreign]));

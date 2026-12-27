@@ -10,9 +10,15 @@
  * coin list stays stale while a separate chain model answers the server's
  * unspent list for each script. The node case runs a real LightningNode with
  * a NORMAL channel injected into its manager, as the #2227 tests do.
+ *
+ * The second suite holds the other users of that list to the same check: fee
+ * bumps, v2 open contributions and the quotes (issue #2257).
  */
 import { expect } from 'chai';
 import crypto from 'crypto';
+import net from 'net';
+import sinon from 'sinon';
+import tls from 'tls';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { ECPairFactory } from 'ecpair';
@@ -30,6 +36,18 @@ import { IChannelBasepoints } from '../../src/lightning/keys/derivation';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { WalletFundingProvider } from '../../src/lightning/wallet/wallet-funding-provider';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
+import {
+	EAddressType,
+	EAvailableNetworks,
+	EProtocol,
+	IGetUtxosResponse,
+	IUtxo,
+	Result,
+	Wallet,
+	createMemoryStorage,
+	err as walletErr,
+	ok as walletOk
+} from '../../src';
 
 bitcoin.initEccLib(ecc);
 const ECPair = ECPairFactory(ecc);
@@ -86,6 +104,8 @@ function makeWallet(
 ): {
 	wallet: Record<string, unknown>;
 	cache: ICoin[];
+	/** The last scan issued, and the one the cache shows. */
+	scans: { issued: number; applied: number };
 	frozen: Map<string, { freezeTag?: string }>;
 	chain: {
 		/** Outputs the server lists unspent now. */
@@ -102,6 +122,7 @@ function makeWallet(
 	/** A fresh wallet script paying `value`, as the child's change. */
 	changeScript: Buffer;
 	changeAddress: string;
+	changeWif: string;
 } {
 	const wifByPath = new Map<string, string>();
 	const hexByTxid = new Map<string, string>();
@@ -185,10 +206,12 @@ function makeWallet(
 		}
 	};
 	const frozen = new Map<string, { freezeTag?: string }>();
+	const scans = { issued: 0, applied: 0 };
 	const wallet = {
 		network: 'regtest',
 		send: async (): Promise<IResultLike> => ok(''),
 		listUtxos: (): ICoin[] => cache,
+		utxoScans: (): typeof scans => scans,
 		getPrivateKey: (path: string): string => wifByPath.get(path)!,
 		getChangeAddress: async (): Promise<IResultLike> =>
 			ok({ address: change.address! }),
@@ -282,10 +305,12 @@ function makeWallet(
 	return {
 		wallet,
 		cache,
+		scans,
 		frozen,
 		chain,
 		changeScript: change.output!,
-		changeAddress: change.address!
+		changeAddress: change.address!,
+		changeWif: changeKey.toWIF()
 	};
 }
 
@@ -390,30 +415,49 @@ const tick = (ms = 30): Promise<void> =>
 		setTimeout(resolve, ms);
 	});
 
+function makeNode(provider: WalletFundingProvider): LightningNode {
+	const seed = crypto.createHash('sha256').update('spent-input').digest();
+	return new LightningNode({
+		nodePrivateKey: crypto
+			.createHash('sha256')
+			.update('spent-input-priv')
+			.digest(),
+		channelBasepoints: makeBasepoints(seed),
+		perCommitmentSeed: seed,
+		fundingPrivkey: crypto
+			.createHash('sha256')
+			.update(seed)
+			.update(Buffer.from([0]))
+			.digest(),
+		network: Network.REGTEST,
+		fundingProvider: provider
+	});
+}
+
+/**
+ * Coin 0 (500,000 sat, the largest, so the first a selection takes) was
+ * spent by a confirmed anchor child; the wallet still lists it, and the
+ * child's change is not listed yet.
+ */
+function spentFixture(others: number[]): {
+	provider: WalletFundingProvider;
+	w: ReturnType<typeof makeWallet>;
+	spent: ICoin;
+	child: bitcoin.Transaction;
+} {
+	const w = makeWallet([
+		{ value: 500_000 },
+		...others.map((value): { value: number } => ({ value }))
+	]);
+	const spent = w.cache[0];
+	const child = anchorChild(spent, w.changeScript);
+	w.chain.confirm(child, 120);
+	const provider = new WalletFundingProvider(w.wallet as never);
+	return { provider, w, spent, child };
+}
+
 describe('Splice-in and a coin a confirmed anchor child spent (issue #2246)', function () {
 	this.timeout(30_000);
-
-	/**
-	 * Coin 0 (500,000 sat, the largest, so the first a selection takes) was
-	 * spent by a confirmed anchor child; the wallet still lists it, and the
-	 * child's change is not listed yet.
-	 */
-	function spentFixture(others: number[]): {
-		provider: WalletFundingProvider;
-		w: ReturnType<typeof makeWallet>;
-		spent: ICoin;
-		child: bitcoin.Transaction;
-	} {
-		const w = makeWallet([
-			{ value: 500_000 },
-			...others.map((value): { value: number } => ({ value }))
-		]);
-		const spent = w.cache[0];
-		const child = anchorChild(spent, w.changeScript);
-		w.chain.confirm(child, 120);
-		const provider = new WalletFundingProvider(w.wallet as never);
-		return { provider, w, spent, child };
-	}
 
 	describe('automatic selection', function () {
 		it('leaves the spent coin out and funds the splice from the coins still unspent', async function () {
@@ -593,22 +637,7 @@ describe('Splice-in and a coin a confirmed anchor child spent (issue #2246)', fu
 			await provider.pledgeTransactionInputs(obligation.toHex());
 			expect(w.frozen.has(outpoint(owed))).to.equal(true);
 
-			const seed = crypto.createHash('sha256').update('spent-input').digest();
-			const node = new LightningNode({
-				nodePrivateKey: crypto
-					.createHash('sha256')
-					.update('spent-input-priv')
-					.digest(),
-				channelBasepoints: makeBasepoints(seed),
-				perCommitmentSeed: seed,
-				fundingPrivkey: crypto
-					.createHash('sha256')
-					.update(seed)
-					.update(Buffer.from([0]))
-					.digest(),
-				network: Network.REGTEST,
-				fundingProvider: provider
-			});
+			const node = makeNode(provider);
 			try {
 				const errors: string[] = [];
 				node.on('node:error', (e: { code: string; message: string }): number =>
@@ -661,5 +690,383 @@ describe('Splice-in and a coin a confirmed anchor child spent (issue #2246)', fu
 				node.destroy();
 			}
 		});
+	});
+});
+
+describe('The other users of the cached coin list (issue #2257)', function () {
+	this.timeout(30_000);
+
+	type TSelection = ReturnType<WalletFundingProvider['selectSpliceInputs']>;
+
+	describe('a fee bump', function () {
+		const bump = (
+			provider: WalletFundingProvider,
+			opts?: Parameters<WalletFundingProvider['selectFeeBumpInputs']>[2]
+		): ReturnType<WalletFundingProvider['selectFeeBumpInputs']> =>
+			provider.selectFeeBumpInputs(2_000n, 2_500, opts);
+
+		it('is built on a coin still unspent, not on the spent one', async function () {
+			const { provider, w, spent } = spentFixture([300_000]);
+			const { inputs } = await bump(provider);
+			expect(selected(inputs)).to.deep.equal([outpoint(w.cache[1])]);
+			expect([...w.frozen.keys()]).to.deep.equal([outpoint(w.cache[1])]);
+			expect(w.chain.reads.flat()).to.include(spent.scriptHash);
+		});
+
+		it('goes ahead on the cached list when the server cannot be read', async function () {
+			const { provider, w, spent } = spentFixture([300_000]);
+			w.chain.failWith = 'server timed out';
+			const { inputs } = await bump(provider);
+			expect(w.chain.reads, 'the server was asked').to.have.length(1);
+			expect(selected(inputs)).to.deep.equal([outpoint(spent)]);
+		});
+
+		it('waits out one failed read, not one for each bump in the queue', async function () {
+			const { provider, w } = spentFixture([300_000, 80_000, 70_000]);
+			const clock = sinon.useFakeTimers({ toFake: ['Date'] });
+			try {
+				w.chain.failWith = 'server timed out';
+				const queued = await Promise.all([
+					bump(provider),
+					bump(provider),
+					bump(provider)
+				]);
+				expect(w.chain.reads).to.have.length(1);
+				expect(
+					queued.flatMap(({ inputs }): string[] => selected(inputs))
+				).to.deep.equal(w.cache.slice(0, 3).map(outpoint));
+
+				// The check comes back, on a server that answers again.
+				w.chain.failWith = undefined;
+				clock.tick(60_000);
+				await bump(provider);
+				expect(w.chain.reads).to.have.length(2);
+			} finally {
+				clock.restore();
+			}
+		});
+
+		it('leaves out a coin already known spent when the check fails or is skipped', async function () {
+			const { provider, w } = spentFixture([300_000, 80_000]);
+			await provider.checkFundingCoins();
+			w.chain.failWith = 'server timed out';
+			const failed = await bump(provider);
+			expect(selected(failed.inputs)).to.deep.equal([outpoint(w.cache[1])]);
+
+			w.chain.failWith = undefined;
+			const skipped = await bump(provider);
+			expect(w.chain.reads, 'the quote check and one bump').to.have.length(2);
+			expect(selected(skipped.inputs)).to.deep.equal([outpoint(w.cache[2])]);
+		});
+
+		it('names the spent coin when no other can pay, holding nothing', async function () {
+			const { provider, w, spent } = spentFixture([]);
+			expect(await rejection(bump(provider))).to.equal(
+				`insufficient wallet funds for fee-bump: the wallet's spendable coins are all spent: ${outpoint(
+					spent
+				)} ${NOT_LISTED}`
+			);
+			expect([...w.frozen.keys()]).to.deep.equal([]);
+		});
+
+		it('takes the coin a wallet refresh brings once the spent one is left out', async function () {
+			const { provider, w, child } = spentFixture([]);
+			let refreshes = 0;
+			// A scan: the wallet lists what the server does, which is now the
+			// change of the child that spent the coin.
+			w.wallet.refreshWallet = async (): Promise<IResultLike> => {
+				refreshes++;
+				w.cache.splice(0, w.cache.length, ...w.chain.unspent.values());
+				return ok('');
+			};
+			w.wallet.getPrivateKey = (): string => w.changeWif;
+			(w.wallet.electrum as Record<string, unknown>).getTransactions =
+				async (): Promise<IResultLike> =>
+					ok({
+						data: [{ result: { txid: child.getId(), hex: child.toHex() } }]
+					});
+			const { inputs } = await bump(provider, { confirmedOnly: true });
+			expect(refreshes).to.equal(1);
+			expect(selected(inputs)).to.deep.equal([`${child.getId()}:0`]);
+		});
+	});
+
+	describe('a v2 open contribution', function () {
+		const contributions: Array<
+			[string, (provider: WalletFundingProvider) => TSelection]
+		> = [
+			[
+				'v2 open contribution',
+				(p): TSelection => p.selectDualFundingInputs(120_000n, 253, true)
+			],
+			[
+				'v2 open contribution top-up',
+				(p): TSelection => p.selectDualFundingInputs(120_000n, 253, true, true)
+			]
+		];
+		for (const [purpose, contribute] of contributions) {
+			it(`pledges only a coin still unspent (${purpose})`, async function () {
+				const { provider, w } = spentFixture([300_000]);
+				const { inputs } = await contribute(provider);
+				expect(selected(inputs)).to.deep.equal([outpoint(w.cache[1])]);
+				expect([...w.frozen.keys()]).to.deep.equal([outpoint(w.cache[1])]);
+			});
+
+			it(`stops when the server cannot be read, holding nothing (${purpose})`, async function () {
+				const { provider, w } = spentFixture([300_000]);
+				w.chain.failWith = 'server timed out';
+				expect(await rejection(contribute(provider))).to.match(
+					new RegExp(`^failed to check ${purpose} inputs against the chain: `)
+				);
+				expect([...w.frozen.keys()]).to.deep.equal([]);
+			});
+		}
+
+		it('refuses a named spent coin by name', async function () {
+			const { provider, w, spent } = spentFixture([300_000]);
+			expect(
+				await rejection(
+					provider.selectDualFundingInputs(120_000n, 253, true, false, {
+						utxos: [{ txid: spent.tx_hash, vout: spent.tx_pos }],
+						allowTopUp: true
+					})
+				)
+			).to.equal(
+				`requested funding utxo not spendable: ${outpoint(spent)} ${NOT_LISTED}`
+			);
+			expect([...w.frozen.keys()]).to.deep.equal([]);
+		});
+
+		it('refuses a max open quoted with the spent coin, and funds the next one without it', async function () {
+			const { provider, w, spent } = spentFixture([300_000, 80_000]);
+			expect(provider.quoteDualFundingMax(253).spendableSats).to.equal(
+				880_000n
+			);
+			expect(await rejection(provider.selectMaxDualFundingInputs())).to.include(
+				`${outpoint(spent)} ${NOT_LISTED}`
+			);
+			expect([...w.frozen.keys()]).to.deep.equal([]);
+
+			expect(provider.quoteDualFundingMax(253).spendableSats).to.equal(
+				380_000n
+			);
+			const { inputs } = await provider.selectMaxDualFundingInputs();
+			expect(selected(inputs)).to.deep.equal([
+				outpoint(w.cache[1]),
+				outpoint(w.cache[2])
+			]);
+		});
+	});
+
+	describe('a splice-in quote', function () {
+		it('counts what the splice-in would take, once the server was asked', async function () {
+			const { provider, w } = spentFixture([300_000, 80_000]);
+			await provider.checkFundingCoins();
+			const quote = provider.quoteSpliceIn(253);
+			expect(quote.spendableSats).to.equal(380_000n);
+			expect(quote.inputCount).to.equal(2);
+			// The quoted maximum is one the selection funds.
+			const { inputs } = await provider.selectSpliceInputs(
+				quote.maxAmountSats,
+				253
+			);
+			expect(selected(inputs)).to.deep.equal([
+				outpoint(w.cache[1]),
+				outpoint(w.cache[2])
+			]);
+		});
+
+		it('leaves out a coin that a selection found spent, with no read of its own', async function () {
+			const { provider, w } = spentFixture([300_000, 80_000]);
+			await provider.selectFeeBumpInputs(2_000n, 2_500);
+			const reads = w.chain.reads.length;
+			// 300,000 is pledged to the bump and 500,000 is spent.
+			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(80_000n);
+			expect(w.chain.reads).to.have.length(reads);
+		});
+
+		it('counts the coin again once a reorg undoes the spend', async function () {
+			const { provider, w, child } = spentFixture([300_000]);
+			await provider.checkFundingCoins();
+			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(300_000n);
+			w.chain.undo(child);
+			await provider.checkFundingCoins();
+			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(800_000n);
+		});
+
+		it('counts the coin again once a scan lists it, with no read of its own', async function () {
+			const { provider, w } = spentFixture([]);
+			await provider.checkFundingCoins();
+			expect(provider.quoteDualFundingMax(253).spendableSats).to.equal(0n);
+			// A scan issued after the check lists the coin.
+			w.scans.issued++;
+			w.scans.applied++;
+			expect(provider.quoteDualFundingMax(253).spendableSats).to.equal(
+				500_000n
+			);
+			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(500_000n);
+		});
+
+		it('stands on the last answer when the server cannot be read', async function () {
+			const { provider, w } = spentFixture([300_000]);
+			w.chain.failWith = 'server timed out';
+			await provider.checkFundingCoins();
+			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(800_000n);
+			w.chain.failWith = undefined;
+			await provider.checkFundingCoins();
+			w.chain.failWith = 'server timed out';
+			await provider.checkFundingCoins();
+			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(300_000n);
+		});
+
+		it('does not make a disconnected client dial a server', async function () {
+			const { provider, w } = spentFixture([300_000]);
+			(w.wallet.electrum as Record<string, unknown>).connectedToElectrum =
+				false;
+			await provider.checkFundingCoins();
+			expect(w.chain.reads).to.deep.equal([]);
+			expect(provider.quoteSpliceIn(253).spendableSats).to.equal(800_000n);
+		});
+
+		it('reaches the node: spliceQuote after checkFundingCoins', async function () {
+			const { provider } = spentFixture([300_000]);
+			const node = makeNode(provider);
+			try {
+				const { channelId } = injectChannel(node.getChannelManager());
+				await node.checkFundingCoins();
+				const quote = node.spliceQuote(channelId, 'in', 253);
+				expect(quote.spendableSats).to.equal(300_000);
+				expect(quote.inputCount).to.equal(1);
+			} finally {
+				node.destroy();
+			}
+		});
+	});
+
+	describe('a scan of the real wallet issued before the check', function () {
+		let wallet: Wallet;
+		afterEach(async function () {
+			sinon.restore();
+			await wallet?.stop();
+		});
+
+		for (const lands of ['while the check is out', 'after the check']) {
+			it(`does not bring a spent coin back when it lands ${lands}`, async function () {
+				const created = await Wallet.create({
+					mnemonic: `${'abandon '.repeat(11)}about`,
+					name: 'spentscan',
+					network: EAvailableNetworks.regtest,
+					storage: createMemoryStorage(),
+					// Unreachable: the test answers for the server.
+					electrumOptions: {
+						net,
+						tls,
+						servers: {
+							host: '127.0.0.1',
+							ssl: 65529,
+							tcp: 65529,
+							protocol: EProtocol.tcp
+						}
+					}
+				});
+				if (created.isErr()) throw created.error;
+				wallet = created.value;
+				// The offline refresh fails but derives the first addresses.
+				await wallet.refreshWallet({});
+				await wallet.updateData({
+					header: { ...wallet.data.header, height: 1_000 }
+				});
+				const { address, index, path, scriptHash, publicKey } =
+					wallet.data.addressIndex[EAddressType.p2wpkh];
+				const parents = new Map<string, string>();
+				const coins = [500_000, 300_000, 80_000].map((value): IUtxo => {
+					const parent = new bitcoin.Transaction();
+					parent.addInput(crypto.randomBytes(32), 0);
+					parent.addOutput(
+						bitcoin.address.toOutputScript(address, network),
+						value
+					);
+					const tx_hash = parent.getId();
+					parents.set(tx_hash, parent.toHex());
+					return {
+						...{ address, index, path, scriptHash, publicKey },
+						...{ tx_hash, tx_pos: 0, value, height: 100 }
+					};
+				});
+				const list = (utxos: IUtxo[]): Result<IGetUtxosResponse> =>
+					walletOk({
+						utxos: utxos.map((u): IUtxo => ({ ...u })),
+						balance: utxos.reduce((sum, u): number => sum + u.value, 0)
+					});
+
+				const { electrum } = wallet;
+				electrum.connectedToElectrum = true;
+				sinon
+					.stub(wallet, 'checkElectrumConnection')
+					.resolves(walletOk('connected'));
+				sinon.stub(electrum, 'getTransactions').callsFake((async (params: {
+					txHashes: Array<{ tx_hash: string }>;
+				}) =>
+					walletOk({
+						data: params.txHashes.map(({ tx_hash }) => ({
+							result: { txid: tx_hash, hex: parents.get(tx_hash) }
+						}))
+					})) as unknown as typeof electrum.getTransactions);
+				const scans = sinon.stub(electrum, 'getUtxos').resolves(list(coins));
+				const checks = sinon.stub(electrum, 'listUnspentAddressScriptHashes');
+				await wallet.refreshUtxos({});
+				const provider = new WalletFundingProvider(wallet);
+				const spendable = (): bigint =>
+					provider.quoteSpliceIn(253).spendableSats;
+				expect(spendable()).to.equal(880_000n);
+
+				// The scan reads the server before the spend, the check after it.
+				let landScan!: () => void;
+				scans.returns(
+					new Promise((resolve): void => {
+						landScan = (): void => resolve(list(coins));
+					})
+				);
+				let answerCheck!: () => void;
+				checks.returns(
+					new Promise((resolve): void => {
+						answerCheck = (): void => resolve(list(coins.slice(1)));
+					})
+				);
+				const scan = wallet.refreshUtxos({});
+				const check = provider.checkFundingCoins();
+				await tick();
+				if (lands === 'while the check is out') {
+					landScan();
+					await scan;
+					answerCheck();
+					await check;
+				} else {
+					answerCheck();
+					await check;
+					landScan();
+					await scan;
+				}
+				expect(wallet.listUtxos()).to.have.length(3);
+				expect(spendable()).to.equal(380_000n);
+
+				// The first bump's own read fails, the second skips its read.
+				checks.reset();
+				checks.resolves(walletErr('server timed out'));
+				const bumps = [
+					await provider.selectFeeBumpInputs(2_000n, 2_500),
+					await provider.selectFeeBumpInputs(2_000n, 2_500)
+				];
+				expect(checks.callCount).to.equal(1);
+				expect(
+					bumps.flatMap(({ inputs }): string[] => selected(inputs))
+				).to.deep.equal(coins.slice(1).map(outpoint));
+
+				// A scan issued after the check is believed.
+				scans.resolves(list(coins));
+				await wallet.refreshUtxos({});
+				expect(spendable()).to.equal(500_000n);
+			});
+		}
 	});
 });

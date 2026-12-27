@@ -63,6 +63,7 @@ import {
 	sleep,
 	splitAddresses
 } from '../utils';
+import { isDuplicateBroadcastRejection } from '../lightning/chain/broadcast-rejection';
 import type { Wallet } from '../wallet';
 import { liveWalletData, refreshLiveWallet } from '../wallet/live-data';
 import {
@@ -1406,7 +1407,8 @@ export class Electrum {
 	 * Queries Electrum to return the available UTXO's and balance of the provided addresses.
 	 * @param {TUnspentAddressScriptHashData} addresses
 	 * @param {boolean} [rejectFailedEntries] Err when the server answers any
-	 * one script hash with an error, instead of counting it as empty.
+	 * one script hash with an error, or not at all, instead of counting it as
+	 * empty.
 	 * @returns {Promise<Result<IGetUtxosResponse>>}
 	 */
 	async listUnspentAddressScriptHashes({
@@ -1437,10 +1439,16 @@ export class Electrum {
 
 			const responses = await Promise.all(promises);
 			responses.forEach((response) => this.noteAnswer(response));
-			for (const unspentAddressResult of responses) {
+			for (const [i, unspentAddressResult] of responses.entries()) {
 				if (unspentAddressResult.error) {
 					return err(JSON.stringify(unspentAddressResult?.data ?? ''));
 				}
+				if (
+					rejectFailedEntries &&
+					unspentAddressResult.data.length <
+						Object.keys(addressBatches[i]).length
+				)
+					return err('The server left a script hash unanswered.');
 				const failed =
 					rejectFailedEntries &&
 					unspentAddressResult.data.find((e) => !Array.isArray(e.result));
@@ -3373,6 +3381,11 @@ export class Electrum {
 		});
 		// TODO: This needs to be resolved in rn-electrum-client
 		if (broadcastResponse.error || broadcastResponse.data.includes(' ')) {
+			// Still an Err, as callers read the refusal themselves, but this one
+			// says the network has the transaction, so its coins are spent as
+			// surely as after a broadcast that was accepted (issue #2257).
+			if (isDuplicateBroadcastRejection(String(broadcastResponse.data)))
+				await this._wallet.removeSpentUtxos(rawTx);
 			return err(broadcastResponse.data);
 		}
 		// The mirror of the output subscription above. Nothing else removes the

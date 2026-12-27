@@ -2445,6 +2445,28 @@ describe('Electrum lifecycle and disconnect races', () => {
 		}
 	});
 
+	it('refuses a UTXO batch missing a reply only when every entry must answer', async () => {
+		const addresses = Object.fromEntries(
+			['aaaa', 'bbbb'].map((scriptHash, index) => [
+				scriptHash,
+				{ scriptHash, index, path: `${index}`, address: '', publicKey: '' }
+			])
+		);
+		sinon
+			.stub(electrumHelpers, 'listUnspentAddressScriptHashes')
+			.resolves({ error: false, data: [{ data: addresses.aaaa, result: [] }] });
+
+		const strict = await electrum.listUnspentAddressScriptHashes({
+			addresses,
+			rejectFailedEntries: true
+		});
+		expect(strict.isErr()).to.equal(true);
+		const lenient = await electrum.listUnspentAddressScriptHashes({
+			addresses
+		});
+		expect(lenient.isOk()).to.equal(true);
+	});
+
 	it('stops a transaction scan before the next batch after disconnect', async () => {
 		const read = sinon
 			.stub(electrumHelpers, 'getTransactions')

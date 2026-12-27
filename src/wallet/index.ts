@@ -3578,6 +3578,16 @@ export class Wallet {
 	}
 
 	/**
+	 * Numbers the UTXO scans, so that a caller that learned a coin is spent can
+	 * tell whether listUtxos shows a scan issued before or after that.
+	 * @returns {{ issued: number; applied: number }} The number of the last scan
+	 * issued, and of the scan listUtxos shows (0 before the first).
+	 */
+	utxoScans(): { issued: number; applied: number } {
+		return { issued: this._scanSeq, applied: this._appliedScanSeq };
+	}
+
+	/**
 	 * Returns the coinbase outputs the last scan left out of listUtxos and the
 	 * balance because they have not matured: a transaction in the next block
 	 * cannot spend them yet. Each one is listed again once a later scan finds

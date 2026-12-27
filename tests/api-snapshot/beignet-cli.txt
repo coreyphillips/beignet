@@ -310,6 +310,7 @@ method BeignetNode.cancelOnchainSweep(requestId: string): Promise<OnchainSweepIn
 method BeignetNode.cancelPayment(paymentHash: PaymentHashHex): { ok: true; }
 method BeignetNode.cancelQueuedPayment(id: string): boolean
 method BeignetNode.cancelSwap(id: string): { ok: boolean; reason?: string; }
+method BeignetNode.checkFundingCoins(): Promise<void>
 method BeignetNode.closeChannel(channelId: ChannelIdHex, acceptStaleStateRisk?: boolean, address?: string): Promise<{ ok: boolean; error?: string; }>
 method BeignetNode.closeQuote(channelId: ChannelIdHex, address?: string, acceptStaleStateRisk?: boolean): Promise<ReturnType<beignet/lightning#node.LightningNode['closeQuote']>>
 method BeignetNode.combinePsbts(psbts: string[]): { psbtBase64: string; }

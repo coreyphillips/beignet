@@ -268,6 +268,42 @@ describe('Daemon splice-out address passthrough', function () {
 		}
 	});
 
+	it('checks the wallet coins before it quotes a splice-in, and only then (issue #2257)', async () => {
+		const engine = (daemon.node as unknown as { node: LightningNode }).node;
+		const { spliceQuote, checkFundingCoins } = engine;
+		const calls: string[] = [];
+		engine.checkFundingCoins = async (): Promise<void> => {
+			await new Promise((resolve) => setImmediate(resolve));
+			calls.push('checked');
+		};
+		engine.spliceQuote = (_id, direction) => {
+			calls.push(direction);
+			return { direction, feeSats: 1, spendableSats: 2, maxAmountSats: 1 };
+		};
+		try {
+			for (const direction of ['in', 'out']) {
+				const res = await request(
+					port,
+					{ channelId: UNKNOWN_CHANNEL_ID, direction, feeratePerkw: 253 },
+					'/channel/splice-quote'
+				);
+				expect(res.status).to.equal(200);
+			}
+			expect(calls).to.deep.equal(['in', 'checked', 'in', 'out']);
+
+			calls.length = 0;
+			const refused = await request(
+				port,
+				{ channelId: 'zz', direction: 'in', feeratePerkw: 253 },
+				'/channel/splice-quote'
+			);
+			expect(refused.status).to.equal(400);
+			expect(calls, 'no read for a refused request').to.deep.equal([]);
+		} finally {
+			Object.assign(engine, { spliceQuote, checkFundingCoins });
+		}
+	});
+
 	for (const route of ['/channel/close', '/channel/close-quote']) {
 		for (const address of ['not-an-address', '', 42, null, MAINNET_ADDRESS]) {
 			it(`refuses invalid ${route} address ${JSON.stringify(
