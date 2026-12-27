@@ -9,6 +9,7 @@ import {
 	type AssetSpliceExitEvent,
 	type IAssetSpliceExitProofs
 } from '../storage/asset-splice-exit-proofs';
+import { rememberedAssetUpdate } from '../storage/asset-update-history';
 import type { IFinalJournalHead } from '../storage/final-device-journal';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalFundingReference } from './final-splice-candidate';
@@ -303,6 +304,13 @@ export class AssetSpliceConfirmationCoordinator {
 					);
 					if (!sample.current())
 						throw new Error('Asset splice chain observation expired');
+					// The peer signs a round we sent on both fundings, since it has
+					// no lock of ours. Locking here would adopt the splice under
+					// that round, so the answer is dropped. The round's end, or the
+					// next check, asks again.
+					const state = entry.lock.state();
+					if (state.peerLocked && !state.localLocked && this.roundSent(id))
+						entry.lock.suspend();
 				},
 				() => !this.store.assetSpliceUpdateHead(id).inProgress
 			)
@@ -423,11 +431,25 @@ export class AssetSpliceConfirmationCoordinator {
 	 * and our own adoption still to come (#2346). The peer can have adopted it
 	 * already and sign the next round on the splice alone. A round that starts
 	 * on different fundings on each side never ends, so none starts until we
-	 * adopt it too.
+	 * adopt it too. A round in progress, begun while the splice was out of its
+	 * block, goes on: the adoption waits for its end.
 	 */
 	awaitsAdoption(id: string, txid: string): boolean {
 		const e = this.entries.get(key(id, txid));
-		return !!e?.adopting && !!e.sample && !e.lock.state().adopted;
+		return (
+			!!e?.adopting &&
+			!!e.sample &&
+			!e.lock.state().adopted &&
+			!this.store.assetSpliceUpdateHead(id).inProgress
+		);
+	}
+	/** Whether a round of ours is out that the peer has not acknowledged: the head reads none in progress until then. */
+	private roundSent(id: string): boolean {
+		const head = this.store.assetSpliceUpdateHead(id);
+		return (
+			!head.inProgress &&
+			!!rememberedAssetUpdate(this.store, id, head.nextNumber)?.entry.origin
+		);
 	}
 	status(id: string, txid: string) {
 		const e = this.entries.get(key(id, txid));

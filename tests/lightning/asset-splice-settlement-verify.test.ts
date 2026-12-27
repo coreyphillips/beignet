@@ -7,8 +7,8 @@
  * The world: a device's manager over a released splice at its lock depth. Both
  * locks came while an update was in progress, so the adoption is deferred to
  * that update's end. `updating` stands in for the update, and
- * `retryAssetSpliceLocks` is what its settlement awaits. The last test runs
- * real rounds between both devices instead.
+ * `retryAssetSpliceLocks` is what its settlement awaits. The tests of two sides
+ * run real rounds between both devices instead.
  */
 import { expect } from 'chai';
 import fs from 'fs';
@@ -40,7 +40,7 @@ async function turns(n: number): Promise<void> {
 		});
 }
 
-interface IHeldVerify {
+interface IHeldCall {
 	answer(): void;
 	refuse(error: Error): void;
 }
@@ -49,7 +49,9 @@ interface IWorld {
 	txid: string;
 	/** While set, a verify stays open and is kept in `held`. */
 	holding: boolean;
-	held: IHeldVerify[];
+	/** While set, an import does. */
+	importing: boolean;
+	held: IHeldCall[];
 	/** Whether the store reads an update in progress, whatever its journal says. */
 	updating: boolean;
 	imports: number;
@@ -57,6 +59,8 @@ interface IWorld {
 	errors: string[];
 	/** The chain watcher's check, at the splice's block or with no block. */
 	observe(mined?: boolean): Promise<void>;
+	/** With the splice out of its block, the opening is unspent again. */
+	openingAtDepth(): void;
 	peerLock(): Promise<boolean>;
 	/** Whether the settlement's retry returned within a few turns. */
 	settle(): Promise<boolean>;
@@ -94,19 +98,19 @@ describe('A settled asset update does not wait for the splice wallet (#2346)', f
 			...head(channel),
 			...(x.updating && { inProgress: { stateNumber: 1n, changes: [] } })
 		});
+		const hold = (): Promise<void> =>
+			new Promise<void>((answer, refuse) => x.held.push({ answer, refuse }));
 		const manager = new ChannelManager({
 			finalOpening: {
 				storage: store,
 				root: party.root,
 				dualFunding: {
 					verifySpliceFunding: async (): Promise<void> => {
-						if (x.holding)
-							await new Promise<void>((answer, refuse) =>
-								x.held.push({ answer, refuse })
-							);
+						if (x.holding) await hold();
 					},
 					confirmSpliceFunding: async (): Promise<void> => {
 						x.imports++;
+						if (x.importing) await hold();
 					}
 				}
 			},
@@ -118,11 +122,15 @@ describe('A settled asset update does not wait for the splice wallet (#2346)', f
 			assetSpliceConfirmation: {
 				awaitsAdoption(id: string, txid: string): boolean;
 			};
+			finalTransport: {
+				assetSpliceSpendable(id: string, ready: boolean): void;
+			};
 		};
 		const x: IWorld = {
 			manager,
 			txid,
 			holding: false,
+			importing: false,
 			held: [],
 			updating: true,
 			imports: 0,
@@ -141,6 +149,8 @@ describe('A settled asset update does not wait for the splice wallet (#2346)', f
 					() => true
 				);
 			},
+			openingAtDepth: (): void =>
+				seen.finalTransport.assetSpliceSpendable(id, true),
 			peerLock: (): Promise<boolean> =>
 				manager.receiveAssetSpliceLocked(
 					peer,
@@ -252,14 +262,15 @@ describe('A settled asset update does not wait for the splice wallet (#2346)', f
 		expect(w.awaits()).to.equal(false);
 	});
 
-	it('two sides: a round the peer starts on the splice alone waits for our adoption, then completes', async () => {
+	/** Both devices with real rounds between them, their frames held until pumped. */
+	function peers() {
 		const id = pair.f.id,
 			sides = [w, world(1)],
 			errors: string[] = [],
 			packets: { from: number; type: number; wire: Buffer }[] = [];
 		const node = (i: number): string => pair.f.devices[i].party.binding.nodeId;
-		const next = (): bigint[] =>
-			pair.f.devices.map((d) => d.store.assetSpliceUpdateHead(id).nextNumber);
+		const heads = () =>
+			pair.f.devices.map((d) => d.store.assetSpliceUpdateHead(id));
 		const transports = pair.f.devices.map(
 			({ store, party }, i) =>
 				new AssetSpliceUpdateTransport(
@@ -305,45 +316,137 @@ describe('A settled asset update does not wait for the splice wallet (#2346)', f
 			}
 			expect(errors).to.deep.equal([]);
 		};
-		const add = (n: bigint): AssetUpdateChange => ({
-			kind: 'add',
-			htlc: {
-				offeredBy: 'local',
-				id: n,
-				amountMsat: 5000000n,
-				cltvExpiry: 601000,
-				paymentHash: sha256(Buffer.alloc(32, 13)),
-				allocations: [{ assetId: '4c'.repeat(32), units: 3n }]
-			}
-		});
-		for (const x of sides) await x.observe();
-		await transports[0].start(id, [add(0n)]);
-		await pump(() =>
-			pair.f.devices.every(
-				(d) => !!d.store.assetSpliceUpdateHead(id).inProgress
-			)
-		);
-		for (const x of sides) expect(await x.peerLock()).to.equal(true);
-		expect(sides.map((x) => x.adopted())).to.deep.equal([false, false]);
-		sides[1].holding = true;
-		await pump();
-		expect(next(), 'the round settled on both sides').to.deep.equal([2n, 2n]);
-		expect(sides.map((x) => x.adopted())).to.deep.equal([true, false]);
+		/** One side's add of its HTLC `n`. */
+		const start = (from: number, n: bigint): Promise<void> => {
+			const add: AssetUpdateChange = {
+				kind: 'add',
+				htlc: {
+					offeredBy: 'local',
+					id: n,
+					amountMsat: 5000000n,
+					cltvExpiry: 601000,
+					paymentHash: sha256(Buffer.alloc(32, 13)),
+					allocations: [{ assetId: '4c'.repeat(32), units: 3n }]
+				}
+			};
+			return transports[from].start(id, [add]);
+		};
+		return {
+			sides,
+			pump,
+			start,
+			next: (): bigint[] => heads().map((h) => h.nextNumber),
+			staged: (): boolean[] => heads().map((h) => !!h.inProgress),
+			adopted: (): boolean[] => sides.map((x) => x.adopted()),
+			errors: (): string[] => sides.flatMap((x) => x.errors),
+			settled: (i: number): Promise<void> => transports[i].settled(id)
+		};
+	}
+	/** Both locks came during a round, and side 1's wallet holds the retry at its end. */
+	async function oneSideAdopted(): Promise<ReturnType<typeof peers>> {
+		const p = peers();
+		for (const x of p.sides) await x.observe();
+		await p.start(0, 0n);
+		await p.pump(() => p.staged().every(Boolean));
+		for (const x of p.sides) expect(await x.peerLock()).to.equal(true);
+		expect(p.adopted()).to.deep.equal([false, false]);
+		p.sides[1].holding = true;
+		await p.pump();
+		expect(p.next(), 'the round settled on both sides').to.deep.equal([2n, 2n]);
+		expect(p.adopted()).to.deep.equal([true, false]);
+		return p;
+	}
 
-		await transports[0].start(id, [add(1n)]);
-		await pump();
-		expect(next()).to.deep.equal([2n, 2n]);
+	it('two sides: a round the peer starts on the splice alone waits for our adoption, then completes', async () => {
+		const p = await oneSideAdopted();
+		await p.start(0, 1n);
+		await p.pump();
+		expect(p.next()).to.deep.equal([2n, 2n]);
 		let free = false;
-		void transports[1].settled(id).then((): void => {
+		void p.settled(1).then((): void => {
 			free = true;
 		});
 		await turns(5);
 		expect(free, "our side's queue is free").to.equal(true);
 
-		for (const call of sides[1].held) call.answer();
-		await pump();
-		expect(sides.map((x) => x.adopted())).to.deep.equal([true, true]);
-		expect(next(), 'the second round settled').to.deep.equal([3n, 3n]);
-		expect(sides.flatMap((x) => x.errors)).to.deep.equal([]);
+		for (const call of p.sides[1].held) call.answer();
+		await p.pump();
+		expect(p.adopted()).to.deep.equal([true, true]);
+		expect(p.next(), 'the second round settled').to.deep.equal([3n, 3n]);
+		expect(p.errors()).to.deep.equal([]);
+	});
+
+	it('two sides: a round the peer starts while our wallet imports the splice is kept, then completes', async () => {
+		const p = await oneSideAdopted(),
+			side = p.sides[1];
+		side.importing = true;
+		side.held.shift()!.answer();
+		await turns(10);
+		expect(side.held, 'the import is out').to.have.length(1);
+		await p.start(0, 1n);
+		await p.pump();
+		expect(p.next()).to.deep.equal([2n, 2n]);
+		side.held[0].answer();
+		await p.pump();
+		expect(p.next(), 'the second round settled').to.deep.equal([3n, 3n]);
+		expect(p.errors()).to.deep.equal([]);
+	});
+
+	it('two sides: a first answer does not adopt the splice under a round this side has sent', async () => {
+		const p = peers(),
+			[side, peer] = p.sides;
+		await peer.observe();
+		side.holding = true;
+		void side.observe();
+		await turns(5);
+		await p.start(0, 0n);
+		await p.pump(() => p.staged().every(Boolean));
+		void side.peerLock();
+		await p.pump();
+		expect(p.next()).to.deep.equal([2n, 2n]);
+
+		await p.start(0, 1n);
+		await p.pump(() => p.staged()[1]);
+		expect(p.staged(), 'the acknowledgement is on its way').to.deep.equal([
+			false,
+			true
+		]);
+		side.holding = false;
+		for (const call of side.held) call.answer();
+		await turns(10);
+		expect(p.adopted()).to.deep.equal([false, false]);
+		await p.pump();
+		expect(p.next(), 'the second round settled').to.deep.equal([3n, 3n]);
+		expect(p.adopted(), 'adopted at its end').to.deep.equal([true, false]);
+		expect(p.errors()).to.deep.equal([]);
+	});
+
+	it('two sides: a round begun while the splice was out of its block completes once it returns', async () => {
+		const p = peers();
+		for (const x of p.sides) await x.observe();
+		await p.start(0, 0n);
+		await p.pump(() => p.staged().every(Boolean));
+		for (const x of p.sides) {
+			expect(await x.peerLock()).to.equal(true);
+			x.holding = true;
+		}
+		await p.pump();
+		expect(p.next()).to.deep.equal([2n, 2n]);
+		expect(p.sides.map((x) => x.awaits())).to.deep.equal([true, true]);
+
+		for (const x of p.sides) {
+			await x.observe(false);
+			x.openingAtDepth();
+		}
+		await p.start(0, 1n);
+		await p.pump(() => p.staged().every(Boolean));
+		for (const x of p.sides) {
+			x.holding = false;
+			await x.observe();
+		}
+		await p.pump();
+		expect(p.next(), 'the second round settled').to.deep.equal([3n, 3n]);
+		expect(p.adopted()).to.deep.equal([true, true]);
+		expect(p.errors()).to.deep.equal([]);
 	});
 });
