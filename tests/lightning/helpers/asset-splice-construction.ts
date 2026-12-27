@@ -1,4 +1,3 @@
-import { REGTEST_CHAIN_HASH } from '../../../src/lightning/chain/hashes';
 import { AssetSpliceConstruction } from '../../../src/lightning/channel/asset-splice-construction';
 import {
 	assetSpliceLayoutDigest,
@@ -15,6 +14,9 @@ import {
 	setupAssetSpliceProofs,
 	type AssetSpliceGeneration
 } from './asset-splice-proof-release';
+import { fixtureNetwork } from './final-network';
+
+type Verified = ReturnType<typeof verifyAssetSpliceCandidate>;
 
 const tag = (n: number) => Buffer.alloc(32, n);
 export function localPromise(channelId: Buffer, i: number) {
@@ -38,7 +40,7 @@ export function constructionFixture(
 		channelId = Buffer.from(f.id, 'hex');
 	const layout: IAssetSpliceLayout = {
 		channelId,
-		chainHash: REGTEST_CHAIN_HASH,
+		chainHash: fixtureNetwork().chainHash,
 		attempt: tag(73),
 		stateNumber: 0n,
 		parent: t.parent,
@@ -87,24 +89,29 @@ export function constructionFixture(
 			descriptorHash: tag(79 + i)
 		}))
 	};
-	const tx = f.candidates[0].tx,
-		digest = assetSpliceLayoutDigest(layout);
-	const verified = [0, 1].map((i) =>
-		verifyAssetSpliceCandidate(
-			layout,
-			digest,
-			i === 0,
-			tx,
-			{
-				layoutDigest: digest,
-				transaction: tx.toBuffer(),
-				fundingRoot: t.assetFundingRoots!.candidate,
-				proofDigest: tag(85),
-				fundingProofs: Buffer.from('b0c1', 'hex')
-			},
-			[tag(86), tag(87)]
-		)
-	);
+	const tx = f.candidates[0].tx;
+	/** Both sides' check of the candidate against `of`, this layout or another. */
+	const verify = (of: IAssetSpliceLayout): Verified[] => {
+		const digest = assetSpliceLayoutDigest(of);
+		return [0, 1].map(
+			(i): Verified =>
+				verifyAssetSpliceCandidate(
+					of,
+					digest,
+					i === 0,
+					tx,
+					{
+						layoutDigest: digest,
+						transaction: tx.toBuffer(),
+						fundingRoot: t.assetFundingRoots!.candidate,
+						proofDigest: tag(85),
+						fundingProofs: Buffer.from('b0c1', 'hex')
+					},
+					[tag(86), tag(87)]
+				)
+		);
+	};
+	const verified = verify(layout);
 	const payloads = [0, 1].map((i) => localPromise(channelId, i));
 	const open = (i: number) =>
 		new AssetSpliceConstruction(
@@ -113,5 +120,5 @@ export function constructionFixture(
 			payloads[i],
 			f.devices[i].store
 		);
-	return { f, tx, layout, verified, payloads, open };
+	return { f, tx, layout, verify, verified, payloads, open };
 }

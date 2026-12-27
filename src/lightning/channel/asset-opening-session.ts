@@ -5,9 +5,7 @@ import {
 import { Transaction } from 'bitcoinjs-lib';
 import { MAX_PEER_PREVTX_BYTES_PER_SESSION } from '../interactive-tx/validation';
 import { MAX_LIGHTNING_PAYLOAD } from '../message/custom-records';
-import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import { sha256 } from '../crypto/provider';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import {
 	ASSET_OPEN_CHUNK_SIZE,
 	ASSET_OPEN_OBJECT_LIMIT,
@@ -57,6 +55,10 @@ import {
 	ASSET_SPLICE_RECOVERY_TYPE_HEX
 } from '../features/asset-opening';
 import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 
 type Phase = IAssetOpenFrame['phase'] | 'consent';
 type ObjectPhase = 'layout' | 'authorization' | 'final' | 'exit';
@@ -128,7 +130,7 @@ export class AssetOpeningSession {
 			accept.revocationBasepoint
 		);
 		if (
-			!open.chainHash?.equals(REGTEST_CHAIN_HASH) ||
+			!open.chainHash?.equals(finalNetworkOf(runtime.storage).chainHash) ||
 			open.channelFlags !== 0 ||
 			accept.minimumDepth < 1 ||
 			open.channelType?.toString('hex') !==
@@ -633,7 +635,11 @@ export class AssetOpeningSession {
 			};
 		}
 		const { candidate, turns, funding, digest } = this.frozen;
-		const keys = deriveChannelKeys(runtime.root, 1, this.start.index);
+		const keys = finalChannelKeys(
+			finalNetworkOf(runtime.storage),
+			runtime.root,
+			this.start.index
+		);
 		const constructed = this.read('constructed');
 		if (constructed && !constructed.equals(digest))
 			throw new Error('Stored funding construction changed');

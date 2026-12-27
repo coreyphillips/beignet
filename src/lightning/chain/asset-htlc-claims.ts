@@ -16,7 +16,6 @@ import type { IAssetSpliceLeaves } from '../channel/final-opening-commitment';
 import { sha256 } from '../crypto/provider';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
 import { getPerCommitmentPoint } from '../channel/channel-helpers';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import { MessageType } from '../message/types';
 import {
@@ -35,6 +34,10 @@ import {
 	type AssetSpliceExitEvent
 } from '../storage/asset-splice-exit-proofs';
 import { assetSpliceSignatureFrame } from '../storage/asset-splice-release-replay';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import {
 	ASSET_HTLC_CHANGE_OUTPUT,
 	assetHtlcSweepSigner,
@@ -757,7 +760,11 @@ export function assetHtlcClaims(
 		}
 	}
 	if (!view.htlcs.length) return [];
-	const keys = deriveChannelKeys(runtime.root, 1, session.channelKeyIndex);
+	const keys = finalChannelKeys(
+		finalNetworkOf(storage),
+		runtime.root,
+		session.channelKeyIndex
+	);
 	const local = holder === 'local';
 	if (
 		local &&

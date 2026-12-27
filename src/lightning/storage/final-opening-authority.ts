@@ -4,6 +4,7 @@ import path from 'path';
 import { nodeFs } from '../../utils/node-builtins';
 import { hmacSha256, randomBytes, sha256 } from '../crypto/provider';
 import { hkdfKey, encryptValue, decryptValue } from './encryption';
+import { bindFinalNetwork } from './final-wallet-network';
 import { loadBetterSqlite3 } from './sqlite-binding';
 
 export const SIGNER_SUFFIX = '.opening-signer';
@@ -428,6 +429,7 @@ export class FinalOpeningAuthority {
 				authority.decodeClaim(row.slot, row.claim);
 			}
 			authority.admitFiles(enrolled);
+			bindFinalNetwork(authority, identity);
 			return authority;
 		} catch {
 			// Public replay and an already signed exit survive a lost or damaged signer.

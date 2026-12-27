@@ -51,6 +51,11 @@ import { installProcessFaultHandlers } from './process-faults';
 import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import type { ApiResponse, BeignetConfig } from './types';
 import type { IEarlierSignatureOperatorValues } from '../lightning/channel/earlier-signature';
+import { finalWalletGeneration } from '../lightning/storage/final-wallet-generation';
+import {
+	admitsFinalNetwork,
+	finalNetworkNamed
+} from '../lightning/storage/final-wallet-network';
 
 const args = process.argv.slice(2);
 const pretty = args.includes('--pretty');
@@ -496,7 +501,16 @@ function initializeConfig(file: string): void {
 		'mainnet';
 	if (
 		finalTaprootWallet &&
-		(network !== 'regtest' ||
+		(!admitsFinalNetwork(
+			finalWalletGeneration(
+				updates,
+				assets,
+				assetSplice,
+				assetSpliceRecovery,
+				assetConversion
+			),
+			network
+		) ||
 			process.env.BEIGNET_MNEMONIC ||
 			(config.mnemonic !== undefined &&
 				(config.finalTaprootWallet !== true ||
@@ -516,6 +530,7 @@ function initializeConfig(file: string): void {
 	const alias = parseFlag('--alias') || config.alias;
 
 	if (finalTaprootWallet) {
+		const finalNetwork = finalNetworkNamed(network)!;
 		let apiToken: string | undefined;
 		const enrolled = provisionFinalConfig(
 			file,
@@ -526,7 +541,7 @@ function initializeConfig(file: string): void {
 					...config,
 					mnemonic,
 					dataDir,
-					network: 'regtest',
+					network: finalNetwork.name,
 					finalTaprootWallet: true,
 					...(updates && { finalCommitmentUpdates: true }),
 					...(assets && { dualFundedAssets: true }),
@@ -542,7 +557,8 @@ function initializeConfig(file: string): void {
 			assets,
 			assetSplice,
 			assetSpliceRecovery,
-			assetConversion
+			assetConversion,
+			finalNetwork
 		);
 		if (config.mnemonic) {
 			apiToken = mintApiTokenIfAbsent(enrolled);
@@ -3602,8 +3618,13 @@ async function handleRestore(): Promise<void> {
 				bip39.mnemonicToSeedSync(config.mnemonic)
 			);
 			if (sub === 'asset-channel' && channelId) {
+				const generation = config.assetConversion
+					? 6
+					: config.assetSpliceRecovery
+					? 5
+					: 4;
 				if (
-					network !== 'regtest' ||
+					!admitsFinalNetwork(generation, network) ||
 					!config.finalTaprootWallet ||
 					(!config.assetSplice &&
 						!config.assetSpliceRecovery &&
@@ -3618,7 +3639,8 @@ async function handleRestore(): Promise<void> {
 					lockPath,
 					finalWalletBinding(
 						config.mnemonic,
-						config.assetConversion ? 6 : config.assetSpliceRecovery ? 5 : 4
+						generation,
+						finalNetworkNamed(network)
 					),
 					channelId,
 					macKey

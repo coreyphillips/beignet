@@ -1,10 +1,14 @@
 import type { BIP32Interface } from 'bip32';
 import { Transaction } from 'bitcoinjs-lib';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import { MessageType } from '../message/types';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate';
 import type { FinalFundingWitnessSigner } from '../storage/final-opening-funding';
+import {
+	finalChannelKeys,
+	finalNetworkOf,
+	finalNodeKeys
+} from '../storage/final-wallet-network';
 
 export interface IFinalOpeningRuntime {
 	dualFunding?: import('./asset-opening-provider').IAuxiliaryDualFunding;
@@ -71,7 +75,7 @@ export function localSendsFirst(
 		: balance < 0n;
 }
 
-/** Drive a remembered regtest opening. Every returned wire message has already committed. */
+/** Drive a remembered opening. Every returned wire message has already committed. */
 export function resumeFinalOpening(
 	runtime: IFinalOpeningRuntime,
 	peer: string,
@@ -88,9 +92,10 @@ export function resumeFinalOpening(
 	const ourShare = storage.loadFinalPeerCommitment(id);
 	const ourFunding = storage.loadFinalLocalTxSignatures(id);
 	const theirFunding = storage.loadFinalPeerTxSignatures(id);
+	const network = finalNetworkOf(storage);
 	const localFirst = localSendsFirst(
 		candidate,
-		deriveLightningKeys(root, 1).nodePublicKey,
+		finalNodeKeys(network, root).nodePublicKey,
 		peer
 	);
 	const messages: IFinalOpeningMessage[] = [];
@@ -120,7 +125,7 @@ export function resumeFinalOpening(
 	}
 	let nonce = localNonce;
 	if (!nonce && original) {
-		const keys = deriveChannelKeys(root, 1, session.channelKeyIndex);
+		const keys = finalChannelKeys(network, root, session.channelKeyIndex);
 		nonce = storage.finalOpeningTxComplete(id, keys.fundingPrivkey);
 	}
 	if (nonce && (!message || !localNonce))

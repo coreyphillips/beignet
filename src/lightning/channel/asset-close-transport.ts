@@ -24,6 +24,7 @@ import {
 	type IAssetCloseFunding
 } from '../storage/asset-close';
 import type { IFinalSimpleCloseState } from '../storage/final-simple-close';
+import { finalNetworkOf } from '../storage/final-wallet-network';
 import {
 	ASSET_CLOSE_MAX_FEERATE,
 	ASSET_CLOSE_MIN_FEERATE,
@@ -480,7 +481,8 @@ export class AssetCloseTransport {
 			host,
 			s.ctx,
 			s.facts,
-			pair(first, mine, theirs)
+			pair(first, mine, theirs),
+			finalNetworkOf(this.store)
 		);
 		this.alive(s);
 		this.ack(s, 'layout_ack', agreement.agreement);

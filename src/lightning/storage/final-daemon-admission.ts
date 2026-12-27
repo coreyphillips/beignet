@@ -1,8 +1,7 @@
 import type { BIP32Interface } from 'bip32';
-import { deriveLightningKeys } from '../keys/wallet-keys';
 import type { INodeConfig } from '../node/types';
-import { Network } from '../invoice/types';
 import { getPublicKey } from '../crypto/ecdh';
+import { finalNetworkOf, finalNodeKeys } from './final-wallet-network';
 import type { SqliteStorage } from './sqlite-storage';
 import { requireLegacyWallet } from './wallet-format-guard';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
@@ -22,7 +21,10 @@ export function bindFinalDaemonView(
 	fundingProvider: Admission['fundingProvider'],
 	chainBackend: Admission['chainBackend']
 ): void {
-	const nodeId = deriveLightningKeys(root, 1).nodePublicKey.toString('hex');
+	const nodeId = finalNodeKeys(
+		finalNetworkOf(storage),
+		root
+	).nodePublicKey.toString('hex');
 	storage.assertFinalDaemonIdentity(nodeId);
 	if (typeof fundingProvider.resolveFinalOpeningInputs !== 'function')
 		throw new Error(
@@ -45,7 +47,7 @@ export function finalDaemonForNode(config: INodeConfig): Admission | undefined {
 		return;
 	}
 	if (
-		config.network !== Network.REGTEST ||
+		config.network !== finalNetworkOf(storage).network ||
 		config.recovery?.enabled ||
 		config.chainBackend !== entry.chainBackend ||
 		config.fundingProvider !== entry.fundingProvider ||

@@ -5,7 +5,6 @@ import { join } from 'path';
 import { nodeStorageView } from '../../../src/cli/node-storage-view';
 import type { IAuxiliaryDualFunding } from '../../../src/lightning/channel/asset-opening-provider';
 import type { FeatureFlags } from '../../../src/lightning/features/flags';
-import { Network } from '../../../src/lightning/invoice/types';
 import { bip32RootFromSeed } from '../../../src/lightning/keys/wallet-keys';
 import { LightningNode } from '../../../src/lightning/node/lightning-node';
 import type { IFundingProvider } from '../../../src/lightning/node/types';
@@ -17,6 +16,7 @@ import {
 	generateFinalGeneration,
 	type FinalGeneration
 } from './final-generation';
+import { fixtureNetwork } from './final-network';
 
 /**
  * The six conversion members of step 3b: step 3a's three terms calls and
@@ -231,7 +231,8 @@ export function finalTestNode(
 	const host =
 		options.host === undefined ? completeRecoveryHost(calls) : options.host;
 	const node = LightningNode.fromMnemonic(mnemonic, {
-		network: Network.REGTEST,
+		network: fixtureNetwork().network,
+		coinType: fixtureNetwork().coinType,
 		seed,
 		storage,
 		chainBackend,

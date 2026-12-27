@@ -1,10 +1,13 @@
 import { Transaction } from 'bitcoinjs-lib';
 import { ecc } from '../../utils/ecc';
 import type { BIP32Interface } from 'bip32';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import type { IFinalOpeningNonces } from './final-opening-nonces';
 import type { FinalOpeningAuthority } from './final-opening-authority';
 import { readyKeys } from './final-opening-ready';
+import {
+	finalChannelKeys,
+	finalNetworkOfIdentity
+} from './final-wallet-network';
 import { isValidShutdownScript } from '../channel/validation';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { generateNonce } from '../crypto/musig';
@@ -99,9 +102,9 @@ export function driveFinalSimpleClose(
 ): { messages: IFinalOpeningMessage[]; transaction?: Buffer } {
 	const cid = Buffer.from(id, 'hex');
 	readyKeys(root, opening, identity);
-	const key = deriveChannelKeys(
+	const key = finalChannelKeys(
+		finalNetworkOfIdentity(identity),
 		root,
-		1,
 		candidate.localFundingKeyIndex
 	).fundingPrivkey;
 	if (getPublicKey(key).toString('hex') !== candidate.localFundingPubkey)

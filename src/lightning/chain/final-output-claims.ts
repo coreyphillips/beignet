@@ -7,7 +7,6 @@ import {
 } from '../channel/final-opening-commitment';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import {
 	buildTaprootToLocalOutput,
 	buildTaprootSecondLevelOutput,
@@ -30,6 +29,10 @@ import {
 	type FinalResolutionStates,
 	type IFinalChannelFunding
 } from '../storage/final-branch-readers';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import {
 	finalSpendBranch,
 	hasFinalBranchRows,
@@ -469,9 +472,9 @@ export function finalOpeningOutputClaims(
 	const openingView = (side: 'local' | 'remote'): Resolution['local'] => {
 		const candidate = opening!;
 		const terms = session.terms;
-		const rootKeys = deriveChannelKeys(
+		const rootKeys = finalChannelKeys(
+			finalNetworkOf(storage),
 			runtime.root,
-			1,
 			session.channelKeyIndex
 		);
 		const point =
@@ -545,7 +548,11 @@ export function finalOpeningOutputClaims(
 			trimmed(htlc.paymentHash, htlc.id, preimage);
 		}
 	}
-	const keys = deriveChannelKeys(runtime.root, 1, session.channelKeyIndex);
+	const keys = finalChannelKeys(
+		finalNetworkOf(storage),
+		runtime.root,
+		session.channelKeyIndex
+	);
 	const delayedKey = derivePrivateKey(
 		keys.delayedPaymentBasepointSecret,
 		state.point,

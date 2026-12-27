@@ -13,6 +13,7 @@ import {
 	BeignetCustomSubtype as Sub,
 	encodeCustomMessage
 } from '../message/custom';
+import { finalNetworkOf } from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { AssetOpenPair } from './asset-opening-provider';
 import {
@@ -219,7 +220,8 @@ export class AssetSpliceExchange {
 			this.terms,
 			this.init,
 			this.ack,
-			blobs
+			blobs,
+			finalNetworkOf(this.store)
 		);
 		const plan = this.plan;
 		await this.publish('layout_ack', () => plan.agreement);
