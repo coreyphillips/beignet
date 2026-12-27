@@ -114,6 +114,25 @@ export function admitsFinalIdentity(identity: string): boolean {
 }
 
 /**
+ * How the file of a wallet's unfinished creation names its network: not at
+ * all for regtest, so that file stays as every release wrote it.
+ */
+export function pendingNetworkField(network: IFinalWalletNetwork): {
+	network?: IFinalWalletNetwork['name'];
+} {
+	return network === REGTEST ? {} : { network: network.name };
+}
+
+/** The network of such a file, or undefined for a name that is never written there. */
+export function pendingFinalNetwork(file: {
+	network?: string;
+}): IFinalWalletNetwork | undefined {
+	if (!('network' in file)) return REGTEST;
+	const named = finalNetworkNamed(file.network);
+	return named === REGTEST ? undefined : named;
+}
+
+/**
  * A symbol-keyed value on a wallet's store and on its opening signer, not a
  * declared member, so it stays out of the public types. The node's fenced
  * view of a store hands it out as it is.

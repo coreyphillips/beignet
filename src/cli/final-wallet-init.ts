@@ -17,6 +17,8 @@ import {
 import {
 	finalNetworkOf,
 	finalNodeKeysFromSeed,
+	pendingFinalNetwork,
+	pendingNetworkField,
 	type IFinalWalletNetwork
 } from '../lightning/storage/final-wallet-network';
 import { ensurePrivateDir } from './fs-utils';
@@ -27,6 +29,8 @@ interface Pending {
 	base: string;
 	mnemonic: string;
 	dataDir: string;
+	/** Absent for regtest. */
+	network?: IFinalWalletBinding['network'];
 }
 
 function syncDir(dir: string): void {
@@ -84,7 +88,11 @@ function loadPending(file: string): Pending | undefined {
 	}
 	if (
 		!p ||
-		Object.keys(p).sort().join(',') !== 'base,dataDir,mnemonic,version' ||
+		Object.keys(p)
+			.filter((k): boolean => k !== 'network')
+			.sort()
+			.join(',') !== 'base,dataDir,mnemonic,version' ||
+		!pendingFinalNetwork(p) ||
 		![1, 2, 3, 4, 5, 6].includes(p.version) ||
 		typeof p.base !== 'string' ||
 		!/^[a-f0-9]{64}$/.test(p.base) ||
@@ -171,6 +179,11 @@ export function provisionFinalConfig(
 	const dir = path.dirname(configFile);
 	const pendingFile = path.join(dir, 'final-wallet-init.pending');
 	const previous = loadPending(pendingFile);
+	const started = previous && pendingFinalNetwork(previous);
+	if (started && started !== network)
+		throw new Error(
+			`The unfinished final wallet is for ${started.name}. Run init with --network ${started.name} to finish it.`
+		);
 	const base = createHash('sha256')
 		.update(JSON.stringify([path.resolve(configFile), config]))
 		.digest('hex');
@@ -257,7 +270,8 @@ export function provisionFinalConfig(
 			version: generation,
 			base,
 			mnemonic: fresh.mnemonic,
-			dataDir
+			dataDir,
+			...pendingNetworkField(network)
 		};
 		publish(pendingFile, pending);
 		const { SqliteStorage } =
