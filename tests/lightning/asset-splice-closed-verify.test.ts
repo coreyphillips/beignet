@@ -422,6 +422,50 @@ describe("a closed or restored channel's asset splice is not verified at every b
 		expect(errors, 'once').to.have.length(1);
 	});
 
+	it("ends a run of failed reads at an answer of a mempool splice parent's lookup, so only three in a row are emitted (#2383)", async () => {
+		// The splice in the mempool, its parent confirmed at PARENT, proved
+		// by the engine's own lookup.
+		const funding = f.evidence(0).parent.funding;
+		const parentTx = Transaction.fromHex(funding.fundingTxHex);
+		const PARENT = MINED - 5;
+		const chain = new HeaderChain(PARENT - 5);
+		chain.include(parentTx.getId(), PARENT, tip);
+		const faults = { headers: 0, proofs: 0 };
+		const electrum = electrumOver(chain, faults);
+		backend.getAssetSpliceInclusion = (
+			t,
+			h,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			lookups++;
+			return electrum.getAssetSpliceInclusion(t, h, recovery);
+		};
+		backend.coins.set(script, [
+			{ txid, outputIndex, valueSat: coin.value, height: 0 }
+		]);
+		backend.setHistory(script, [{ txid, height: 0 }]);
+		backend.setHistory(
+			computeScriptHash(parentTx.outs[funding.fundingOutputIndex].script),
+			[
+				{ txid: parentTx.getId(), height: PARENT },
+				{ txid, height: 0 }
+			]
+		);
+		await watch();
+		expect({ verifies, lookups }, "the parent's lookup").to.deep.equal(looked);
+		const check = async (fail: boolean): Promise<void> => {
+			faults.headers = fail ? 1 : 0;
+			chain.extend(tip + 1);
+			expect(await block()).to.deep.equal(looked);
+		};
+		for (const fail of [true, true, false, true]) await check(fail);
+		expect(errors, 'an answer between').to.deep.equal([]);
+		for (const fail of [true, true]) await check(fail);
+		expect(errors, 'three in a row').to.deep.equal([
+			'Asset splice header unavailable'
+		]);
+	});
+
 	for (const [where, refusal] of [
 		['code', Object.assign(new Error(RECOVERY_TEXT), { code: RECOVERY })],
 		['message', new Error(RECOVERY + ': ' + RECOVERY_TEXT)]
