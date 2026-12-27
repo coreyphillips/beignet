@@ -47,6 +47,9 @@ export interface IFinalWalletNetwork {
 /** The target of every regtest header. */
 export const REGTEST_HEADER_TARGET = 0x207fffff;
 
+/** Under the rules for real blocks no reorganisation reaches a block with this many on it. */
+export const DEEP_BLOCKS = 144;
+
 /**
  * An eighth of the difficulty in force when this was written: eight times the
  * target of block 981,792 (0x170238da, difficulty 126.67 T). A made-up header

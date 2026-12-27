@@ -25,6 +25,7 @@ import { Block } from 'bitcoinjs-lib';
 import type { Electrum } from '../../electrum';
 import type { IHeader } from '../../types/electrum';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
+import { DEEP_BLOCKS } from '../storage/final-wallet-network';
 import {
 	AssetSpliceTipChangedError,
 	checkMerkleBranch
@@ -32,8 +33,6 @@ import {
 import { ChainBackendUnavailableError } from './chain-watcher';
 import { isUnansweredRead, unansweredRead } from './unanswered-read';
 
-/** With this many blocks on its own a funding is proved for good, whatever becomes of the tip. */
-const DEEP = 144;
 const MAX_PROOFS = 256;
 /** A proof in use is asked for every minute. One left alone this long is of a closed channel. */
 const UNUSED_MS = 10 * 60_000;
@@ -130,7 +129,7 @@ class Run {
 
 	async prove(): Promise<IAssetSpliceAnchor> {
 		const { txid, height, tip } = this;
-		const last = Math.min(height + DEEP, tip.height);
+		const last = Math.min(height + DEEP_BLOCKS, tip.height);
 		const [, branch] = await Promise.all([
 			this.readHeaders(last),
 			this.need('blockchain.transaction.get_merkle', [txid, height], NO_BRANCH)
@@ -358,7 +357,7 @@ export class FundingBlockProofs {
 		const parent = Buffer.from(block.prevHash!).reverse().toString('hex');
 		if (!last || (parent === last.hash && height === last.height + 1)) return;
 		for (const [key, proof] of this.proofs) {
-			proof.deep ||= last.height - proof.height >= DEEP;
+			proof.deep ||= last.height - proof.height >= DEEP_BLOCKS;
 			if (!proof.deep) this.proofs.delete(key);
 		}
 	}
@@ -370,7 +369,7 @@ export class FundingBlockProofs {
 				this.keep(key, {
 					height: run.height,
 					blockHash: anchor.blockHash,
-					deep: anchor.confirmations > DEEP,
+					deep: anchor.confirmations > DEEP_BLOCKS,
 					asked: Date.now()
 				});
 			return anchor;

@@ -39,7 +39,10 @@ import {
 	UNANSWERED_READS_REPORTED
 } from '../chain/unanswered-read';
 import type { IFinalBranchReaders } from '../storage/final-branch-readers';
-import { underMainnetRules } from '../storage/final-wallet-network';
+import {
+	DEEP_BLOCKS,
+	underMainnetRules
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type {
 	IAssetConversionFundingConfirmation,
@@ -60,6 +63,9 @@ export const CONVERSION_LOCK_TEXTS = {
 	adoptionRefused: 'Asset conversion adoption was refused: ',
 	confirmFailed: 'Asset conversion host confirm failed: ',
 	leftChain: 'Asset conversion funding left the chain after adoption',
+	/** In its place once our lock block is too deep for a reorganisation, under the rules for real blocks: the channel is not held. */
+	leftOut:
+		'Asset conversion funding locked 144 or more blocks ago but the server does not list it',
 	historyChanged: 'Asset conversion lock history changed',
 	invalidJournal: 'Invalid asset conversion lock journal',
 	expired: 'Asset conversion chain observation expired',
@@ -739,6 +745,18 @@ export class ConversionLockCoordinator {
 					if (e.sighting !== undefined && tip <= e.sighting) return;
 					if (e.absent === undefined) e.absent = tip;
 					if (tip <= e.absent) return;
+					// Too deep for a reorganisation: the server leaves it out,
+					// unless it left the chain while the wallet was away. The
+					// channel has no funding depth until it is listed again.
+					const lock = this.lastLocal(e);
+					if (
+						lock &&
+						tip - lock.height >= DEEP_BLOCKS &&
+						underMainnetRules(this.deps.storage)
+					) {
+						this.reportOnce(e.id, T.leftOut);
+						return;
+					}
 				}
 				await e.lock.observe(null);
 				if (current()) await this.settled(e);
