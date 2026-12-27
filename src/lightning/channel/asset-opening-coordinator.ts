@@ -163,6 +163,12 @@ export class AssetOpeningCoordinator {
 			if (!raw) continue;
 			const start = JSON.parse(raw.toString()) as IAssetOpeningStart;
 			if (start.peer !== peer) continue;
+			if (this.runtime.storage.finalOpeningAbandoned(id)) {
+				// A stop before the host's answer left the stage open.
+				if (!this.sessions.has(id)) this.sessions.set(id, this.make(start));
+				this.abandoned(id);
+				continue;
+			}
 			if (
 				this.runtime.storage.loadFinalFundingTransaction(id) ||
 				this.runtime.storage.loadFinalOpeningExit(id)
@@ -187,6 +193,15 @@ export class AssetOpeningCoordinator {
 		}
 	}
 
+	/**
+	 * A remembered opening ended unsigned. The host hears it only while the
+	 * stage still holds the opening's terms, which are dropped once this side
+	 * has its exit and the peer sends on.
+	 */
+	abandoned(id: string): void {
+		this.sessions.get(id)?.abandonAdmitted();
+	}
+
 	custom(peer: string, subtype: number, raw: Buffer): void {
 		const start = subtype === BeignetCustomSubtype.ASSET_OPEN_CONSENT ? 1 : 2;
 		if (raw.length < start + 32) return;
@@ -202,6 +217,12 @@ export class AssetOpeningCoordinator {
 			s = this.sessions.get(id);
 		if (!s || s.start.peer !== peer) return false;
 		if (this.runtime.storage.loadFinalOpeningSession(id)) {
+			// An abort may abandon the opening, which needs the stage's terms.
+			if (
+				type === MessageType.TX_ABORT ||
+				this.runtime.storage.finalOpeningAbandoned(id)
+			)
+				return false;
 			if (
 				this.runtime.storage.loadFinalFundingTransaction(id) ||
 				this.runtime.storage.loadFinalOpeningExit(id)

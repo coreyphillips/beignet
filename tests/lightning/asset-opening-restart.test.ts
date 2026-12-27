@@ -134,6 +134,44 @@ describe('Offline asset opening terms', () => {
 		}
 	});
 
+	it('tells the host of a remembered opening abandoned unsigned, and finishes its stage instead of replaying it (#2311)', async () => {
+		const { id, start } = terms(Date.now() + 60000);
+		const told: string[] = [];
+		const host = {
+			abandon: async (ctx: { attempt: Buffer }) => {
+				told.push(ctx.attempt.toString('hex'));
+			}
+		} as unknown as IAuxiliaryDualFunding;
+		db.saveAssetOpenStage(id, 'start', Buffer.from(JSON.stringify(start)));
+		// Remembered and abandoned, before a stop lost the host's answer.
+		sinon.stub(db, 'loadFinalOpeningSession').returns({} as never);
+		sinon.stub(db, 'finalOpeningAbandoned').returns(true);
+		const coordinator = new AssetOpeningCoordinator(
+			{ storage: db, root: alice.root },
+			host,
+			() => {
+				throw new Error('Unexpected replay');
+			},
+			async () => false,
+			() => {
+				throw new Error('Unexpected opening admission');
+			},
+			() => undefined
+		);
+		try {
+			for (let i = 0; i < 2; i++) {
+				coordinator.reconnect(bob.binding.nodeId);
+				await new Promise<void>((done) => setImmediate(done));
+				expect(told).to.deep.equal([id]);
+				expect(db.listAssetOpenStages()).to.deep.equal([]);
+				expect(coordinator.pending(id)).to.equal(false);
+			}
+		} finally {
+			coordinator.destroy();
+			sinon.restore();
+		}
+	});
+
 	it('checks the deadline when a host returns even before the expiry timer runs', async () => {
 		const now = Date.now(),
 			deadline = now + 1000;

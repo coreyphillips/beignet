@@ -163,6 +163,7 @@ import {
 	type IAssetOpeningEvidence
 } from './asset-opening-evidence';
 import {
+	boundOpeningInputs,
 	prepareAssetWitnessRelease,
 	recordOpeningFunding,
 	type FinalFundingWitnessSigner
@@ -268,7 +269,10 @@ import {
 import {
 	FinalOpeningAuthority,
 	finalSpliceWalletFamily,
-	installOpeningAuthority
+	installOpeningAuthority,
+	openingReleaseKey,
+	spliceAttemptReleaseKey,
+	spliceParentReleaseKey
 } from './final-opening-authority';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { loadBetterSqlite3 } from './sqlite-binding';
@@ -452,6 +456,38 @@ const PLAIN_TYPE_WITHOUT_ALIAS = '0100000000000000000000';
 /** The dust limit both sides of a plain opening need to turn asset, as the asset type has it. */
 const ASSET_DUST_LIMIT = Number(AUXILIARY_CHANNEL_DUST_LIMIT);
 const copyJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+/** A channel's funding output, as one key. */
+function spliceParent(channelId: string, outpoint: string): string {
+	return channelId + '/' + outpoint;
+}
+
+function parentOutpoint(funding: IFinalFundingReference): string {
+	return (
+		Transaction.fromHex(funding.fundingTxHex).getId() +
+		':' +
+		funding.fundingOutputIndex
+	);
+}
+
+function spliceIntentOutpoints(a: IFinalSpliceAttempt): string[] {
+	return a.intent.inputs.map(
+		(input): string =>
+			Transaction.fromHex(input.prevTxHex).getId() + ':' + input.vout
+	);
+}
+
+/** The family a splice of `parent`, a `txid:vout`, binds its wallet inputs to. */
+function spliceFamily(channelId: string, parent: string): string {
+	const [txid, index] = parent.split(':');
+	const hash = Buffer.from(txid, 'hex').reverse();
+	return finalSpliceWalletFamily(
+		Buffer.from(channelId, 'hex'),
+		hash,
+		hash,
+		Number(index)
+	);
+}
 
 /**
  * A conversion whose own wallet inputs go back to the device (#2308): it
@@ -1006,7 +1042,8 @@ export class SqliteStorage implements IStorageBackend {
 			root,
 			this.finalJournal(),
 			this.requireOpeningAuthority(),
-			() => this.readFinalSpliceAttempts(id).slice(-1)[0]
+			() => this.readFinalSpliceAttempts(id).slice(-1)[0],
+			() => this.releaseAbortedSpliceInputs([id])
 		);
 	}
 	private finalJournal(): FinalDeviceJournal {
@@ -1358,7 +1395,13 @@ export class SqliteStorage implements IStorageBackend {
 		tolerant?: boolean;
 		report?: (text: string) => void;
 	}): Set<string> {
-		const reserved = this.spliceWalletOutpoints();
+		return this.finalWalletOutpoints(options);
+	}
+	private finalWalletOutpoints(
+		options?: { tolerant?: boolean; report?: (text: string) => void },
+		closing?: string
+	): Set<string> {
+		const reserved = this.spliceWalletOutpoints(closing);
 		if (this.supportsAssetConversion)
 			this.addConversionReservations(reserved, options);
 		return reserved;
@@ -1445,8 +1488,14 @@ export class SqliteStorage implements IStorageBackend {
 		).map((r) => r.id);
 	}
 
-	private spliceWalletOutpoints(): Set<string> {
+	/** `closing`, a `spliceParent`, is left out as if its close were on record. */
+	private spliceWalletOutpoints(closing?: string): Set<string> {
 		const reserved = new Set<string>();
+		const closed =
+			(id: string) =>
+			(parent: string): boolean =>
+				closing === spliceParent(id, parent) ||
+				this.spliceParentClosed(id, parent);
 		if (this.assetSpliceWallet) {
 			for (const c of this.loadFinalOpenings()) {
 				// Every asset opening's, and every channel's whose current type
@@ -1461,7 +1510,8 @@ export class SqliteStorage implements IStorageBackend {
 				)
 					continue;
 				for (const input of assetWalletInputState(
-					this.assetWalletInputHistory(c.channelId).records
+					this.assetWalletInputHistory(c.channelId).records,
+					closed(c.channelId)
 				).reserved)
 					reserved.add(input);
 			}
@@ -1475,11 +1525,14 @@ export class SqliteStorage implements IStorageBackend {
 		// inputs are spent, and aborted ones, which reserve nothing.
 		for (const c of this.loadFinalOpenings()) {
 			for (const a of this.readFinalSpliceAttempts(c.channelId)) {
-				if (a.aborted !== undefined) continue;
-				for (const input of a.intent.inputs)
-					reserved.add(
-						Transaction.fromHex(input.prevTxHex).getId() + ':' + input.vout
-					);
+				if (
+					a.aborted !== undefined ||
+					(!a.adopted &&
+						a.intent.inputs.length &&
+						closed(c.channelId)(parentOutpoint(a.intent.parent)))
+				)
+					continue;
+				for (const input of spliceIntentOutpoints(a)) reserved.add(input);
 			}
 		}
 		return reserved;
@@ -1662,6 +1715,8 @@ export class SqliteStorage implements IStorageBackend {
 				id
 			): { attempt: string; adopted: boolean }[] =>
 				this.releasedConversionAttempts(id),
+			releaseClosedSpliceInputs: (id, closeTxid, spends): void =>
+				this.releaseClosedSpliceInputs(id, closeTxid, spends),
 			conversionOfFunding: (
 				id,
 				txid
@@ -2319,6 +2374,7 @@ export class SqliteStorage implements IStorageBackend {
 			storage.channelTypesReady = storage.openingAuthority !== null;
 			storage.reconcileFinalUpdateOpenings();
 			storage.reconcileFinalExitRequests();
+			storage.releaseEndedSpliceInputs();
 			if (storage.canOpenDualFundedAssets) {
 				storage.openingAuthority!.assertEnforceableExits((id) =>
 					storage.openingExitBytes(id)
@@ -6218,6 +6274,149 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
+	// ---- The ended splices' and openings' wallet inputs (#2311) ----
+
+	/**
+	 * Release the wallet inputs of every aborted plain splice attempt of
+	 * `ids`, once per attempt. The parser takes no abort after this side's
+	 * witness left, so its row is the proof that none did. An outpoint another
+	 * attempt still holds stays bound until that attempt's own end. A failure
+	 * leaves the inputs bound, which is safe, and the next start completes it.
+	 */
+	private releaseAbortedSpliceInputs(ids: readonly string[]): void {
+		const authority = this.openingAuthority;
+		if (!authority) return;
+		let held: Set<string> | undefined;
+		for (const id of ids)
+			try {
+				for (const a of this.spliceScopeAttempts(id)) {
+					if (a.aborted === undefined || !a.intent.inputs.length) continue;
+					const key = spliceAttemptReleaseKey(
+						id,
+						a.intent.localFundingKeyIndex
+					);
+					if (authority.fundingInputsReleased(key)) continue;
+					const holds = (held ??= this.loadFinalSpliceWalletOutpoints());
+					authority.releaseFundingInputs(
+						key,
+						spliceIntentOutpoints(a).filter((o): boolean => !holds.has(o)),
+						spliceFamily(id, parentOutpoint(a.intent.parent))
+					);
+				}
+			} catch {
+				// This channel's inputs stay bound until a later start.
+			}
+	}
+
+	/** The start pass, for a crash between an abort and its release. */
+	private releaseEndedSpliceInputs(): void {
+		if (!this.updateWallet || !this.openingAuthority) return;
+		const rows = this._stmt(
+			"SELECT DISTINCT channel_id AS id FROM final_lifecycle_log WHERE scope = 'splice' ORDER BY channel_id"
+		).all() as { id: string }[];
+		this.releaseAbortedSpliceInputs(rows.map((r): string => r.id));
+	}
+
+	/** Whether a close of `parent`, a funding output of the channel, is on record as final. */
+	private spliceParentClosed(channelId: string, parent: string): boolean {
+		const [txid, index] = parent.split(':');
+		return !!this.openingAuthority?.fundingInputsReleased(
+			spliceParentReleaseKey(channelId, txid, Number(index))
+		);
+	}
+
+	/**
+	 * A close of the channel is final: `closeTxid`, which spends `spends`.
+	 * No splice of an output it spent can confirm, signed or not, so the
+	 * wallet inputs of every such splice go back, plain and asset. The
+	 * device's release is the record of the end, and the engine's own
+	 * reservation reads it, so the two cannot disagree after a crash.
+	 */
+	private releaseClosedSpliceInputs(
+		channelId: string,
+		closeTxid: string,
+		spends: readonly string[]
+	): void {
+		const authority = this.openingAuthority;
+		if (!authority) return;
+		const inputs = new Map<string, Set<string>>();
+		const spliced = new Set<string>();
+		for (const a of this.spliceScopeAttempts(channelId)) {
+			if (a.aborted !== undefined || a.adopted) continue;
+			const parent = parentOutpoint(a.intent.parent);
+			const held = inputs.get(parent) ?? new Set<string>();
+			for (const o of spliceIntentOutpoints(a)) held.add(o);
+			inputs.set(parent, held);
+			if (
+				a.candidate &&
+				Transaction.fromHex(a.candidate.funding.fundingTxHex).getId() ===
+					closeTxid
+			)
+				spliced.add(parent);
+		}
+		const rows = this.assetSpliceScope<AssetWalletJournalEvent>(channelId);
+		for (const [parent, held] of assetWalletInputState(rows).byParent)
+			inputs.set(parent, new Set([...(inputs.get(parent) ?? []), ...held]));
+		for (const r of rows)
+			if (
+				r.kind === 'exit-proofs' &&
+				r.evidence.candidate.fundingTxid === closeTxid
+			)
+				spliced.add(
+					r.evidence.parent.fundingTxid + ':' + r.evidence.parent.outputIndex
+				);
+		for (const [parent, own] of inputs) {
+			if (
+				!spends.includes(parent) ||
+				spliced.has(parent) ||
+				this.spliceParentClosed(channelId, parent)
+			)
+				continue;
+			const held = this.finalWalletOutpoints(
+				undefined,
+				spliceParent(channelId, parent)
+			);
+			const [txid, index] = parent.split(':');
+			authority.releaseFundingInputs(
+				spliceParentReleaseKey(channelId, txid, Number(index)),
+				[...own].filter((o): boolean => !held.has(o)),
+				spliceFamily(channelId, parent)
+			);
+		}
+	}
+
+	/**
+	 * End a remembered opening this side has not signed, and give its wallet
+	 * inputs back. False when it cannot be abandoned: this side adds no input,
+	 * so the peer could still confirm it alone, or its witness exists. The
+	 * device writes the end and the release together, and an opening it holds
+	 * as ended never binds or signs again, so nothing is left for a restart.
+	 */
+	abandonFinalOpening(channelId: string): boolean {
+		if (this.db.inTransaction)
+			throw new Error('Opening end requires a top-level commit');
+		const authority = this.openingAuthority;
+		const record = this.finalOpeningRecord(channelId);
+		if (!authority || !record?.nonces.session) return false;
+		if (record.nonces.signing?.fundingLocal !== undefined) return false;
+		const { outpoints, transcript } = boundOpeningInputs(
+			record.candidate,
+			record.nonces,
+			record.nonceKey
+		);
+		return (
+			outpoints.length > 0 &&
+			authority.abandonOpening(channelId, outpoints, transcript)
+		);
+	}
+
+	/** Whether `abandonFinalOpening` ended this opening. */
+	finalOpeningAbandoned(channelId: string): boolean {
+		return !!this.openingAuthority?.fundingInputsReleased(
+			openingReleaseKey(channelId)
+		);
+	}
+
 	// ---- The ended conversions' wallet inputs (#2308) ----
 
 	/**
@@ -7010,11 +7209,25 @@ export class SqliteStorage implements IStorageBackend {
 		return this.finalOpeningRecord(channelId)?.candidate ?? null;
 	}
 
-	/** Discover the remembered openings after a restart, before any live channel exists. */
+	/**
+	 * Discover the remembered openings after a restart, before any live channel
+	 * exists. An abandoned one is left out, so nothing tracks it and the wallet
+	 * no longer holds its inputs.
+	 */
 	loadFinalOpenings(): IFinalOpeningCandidate[] {
 		const candidates: IFinalOpeningCandidate[] = [];
-		this.readFinalOpenings((candidate) => candidates.push(candidate));
+		this.readFinalOpenings((candidate, record) => {
+			if (!this.openingEnded(record)) candidates.push(candidate);
+		});
 		return candidates;
+	}
+
+	/** A signed opening is never abandoned, so only an unsigned one asks the device. */
+	private openingEnded(record: IFinalOpeningRecord): boolean {
+		return (
+			record.nonces.signing?.fundingLocal === undefined &&
+			this.finalOpeningAbandoned(record.candidate.channelId)
+		);
 	}
 
 	private finalOpeningRecord(channelId: string): IFinalOpeningRecord | null {
@@ -8596,11 +8809,10 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	loadFinalDaemonOpenings(): IFinalDaemonOpening[] {
-		const ids: string[] = [];
-		this.readFinalOpenings((candidate) => ids.push(candidate.channelId));
+		const ids = this.loadFinalOpenings().map((c): string => c.channelId);
 		const results: IFinalDaemonOpening[] = [];
 		// Selecting the enforceable exit may reconcile entries from the device journal.
-		// Close the candidate iterator before opening its write transaction.
+		// The candidate iterator is closed before its write transaction opens.
 		for (const id of ids) {
 			const opening = this.loadFinalDaemonOpening(id);
 			if (opening) results.push(opening);

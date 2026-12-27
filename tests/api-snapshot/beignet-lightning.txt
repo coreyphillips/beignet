@@ -1959,6 +1959,7 @@ property channel.ChannelManagerEvents.'htlc:local-add-abandoned': (channelId: Bu
 property channel.ChannelManagerEvents.'htlc:never-offered': (channelId: Buffer, htlcId: bigint) => void
 property channel.ChannelManagerEvents.'message:outbound': (peerPubkey: string, type: message.MessageType, payload: Buffer) => void
 property channel.ChannelManagerEvents.'monitor:updated': (channelIdHex: string, monitor: chain.ChainMonitor) => void
+property channel.ChannelManagerEvents.'opening:abandoned': (channelId: Buffer, reason: string) => void
 property channel.ChannelManagerEvents.'outbox:sent': (ids: Array<number | null>) => void
 property channel.ChannelManagerEvents.'output:resolved': (txid: string, outputIndex: number, channelId: Buffer | undefined, outputType: chain.OutputType, paymentHash: Buffer | undefined, htlcId: bigint | undefined) => void
 property channel.ChannelManagerEvents.'peer:disconnect-needed': (peerPubkey: string, reason: string) => void

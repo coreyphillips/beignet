@@ -335,6 +335,15 @@ export interface IFinalBranchReaders {
 	/** The current type's commitment height on the live funding, or undefined when it does not read (#2151 Step 5a, v2.4 item 5). */
 	typeLedgerHeight(channelId: string): number | undefined;
 	/**
+	 * A final close of the channel, `closeTxid` spending `spends`: the wallet
+	 * inputs of every splice of an output it spent are released (#2311).
+	 */
+	releaseClosedSpliceInputs(
+		id: string,
+		closeTxid: string,
+		spends: readonly string[]
+	): void;
+	/**
 	 * The released conversion whose candidate is `txid`, read tolerantly: its
 	 * lock depth and confirmation (v2.1 item 3), its parent's txid and the
 	 * peer's N + 1 commit nonce on the candidate (section 7). Since #2151

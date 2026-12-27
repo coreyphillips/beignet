@@ -251,6 +251,17 @@ export class AssetOpeningSession {
 	abort(reason: string): void {
 		this.stop(reason);
 	}
+	/**
+	 * The remembered opening was abandoned unsigned: the host releases what
+	 * it reserved, and the stage finishes once it has.
+	 */
+	abandonAdmitted(): void {
+		this.stopped = true;
+		this.generation++;
+		this.chunks.clear();
+		clearTimeout(this.timer);
+		this.cleanup();
+	}
 	detach(): void {
 		this.detached = true;
 		clearTimeout(this.timer);

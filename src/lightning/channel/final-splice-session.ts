@@ -71,7 +71,9 @@ export class FinalSpliceSession {
 		private readonly root: BIP32Interface,
 		private readonly journal: FinalDeviceJournal,
 		private readonly authority: FinalOpeningAuthority,
-		private readonly read: () => IFinalSpliceAttempt | undefined
+		private readonly read: () => IFinalSpliceAttempt | undefined,
+		/** An abort is on disk. Never throws. */
+		private readonly aborted?: () => void
 	) {
 		this.id = Buffer.from(idHex, 'hex');
 	}
@@ -664,6 +666,7 @@ export class FinalSpliceSession {
 	}
 	abort(reason: string, awaitingEcho = false): IFinalOpeningMessage {
 		this.append({ kind: 'abort', reason, awaitingEcho });
+		this.aborted?.();
 		return {
 			type: M.TX_ABORT,
 			payload: encodeTxAbortMessage({
