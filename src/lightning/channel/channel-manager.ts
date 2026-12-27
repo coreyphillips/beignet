@@ -27,6 +27,7 @@ import type {
 import {
 	ASSET_UPDATE_OUTBOX_TEXTS,
 	assetUpdateExitDue,
+	assetUpdateUnofferedDue,
 	type AssetUpdateOutboxChange,
 	type IAssetUpdateDelivery,
 	type IAssetUpdateOutcome,
@@ -3339,6 +3340,30 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			storage.finalHtlcTimedOut(idHex, paymentHash, htlcId)
 			? { end: 'timed-out' }
 			: read;
+	}
+
+	/**
+	 * Issue #2404: the height at which this side's add of a channel of the
+	 * private splice profile is closed as never offered, while it is in no
+	 * round of this side; undefined once it is in one, and off the profile.
+	 * The node reads it by name.
+	 */
+	// @ts-expect-error read only by the node, by name, so this file sees no read
+	private assetPaymentsUnofferedDue(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): number | undefined {
+		const idHex = channelId.toString('hex');
+		if (!this.assetPaymentsChannel(idHex)) return undefined;
+		const storage = this.config.finalOpening!.storage;
+		return assetUpdateUnofferedDue(
+			storage,
+			idHex,
+			assetUpdateOutbox(storage, idHex),
+			htlcId,
+			paymentHash
+		);
 	}
 
 	/**

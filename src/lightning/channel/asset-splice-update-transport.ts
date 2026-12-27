@@ -2016,9 +2016,9 @@ export class AssetSpliceUpdateTransport {
 	 * MUST-5), whatever the connection or the funding. An exit closes every
 	 * pending add outside a round this side signed for the peer, and ends
 	 * the step. This side's own stalled version 2 record closes its adds, and
-	 * the opener drops it for 3a's replacement. Otherwise the lowest add
-	 * whose expiry reaches the tip plus 24 closes, or the lowest of all once
-	 * the channel is closing (#2226), unless a record standing
+	 * the opener drops it for 3a's replacement. With no add closed so, the
+	 * lowest whose expiry reaches the tip plus 24 closes, or the lowest of
+	 * all once the channel is closing (#2226), unless a record standing
 	 * at the next height carries it. Unacked deliveries then go again. True
 	 * when the step ends here: an exit, or nothing pending or unacked.
 	 */
@@ -2068,7 +2068,9 @@ export class AssetSpliceUpdateTransport {
 		const closed = !!own && this.closedSince(id, own.entry, own.changes);
 		// A pending add's round past its margin can never be staged; no stage
 		// here means none at the peer (3a 4.4). Its adds and every later one
-		// are the pending tail, so nothing is left to expire.
+		// are the pending tail, so nothing is left to expire. A round that
+		// carries no add closes none: one that waits behind it expires below
+		// (#2404).
 		if (stalled && !closed) this.closeAdds(id, own!.changes, 'expiry');
 		if (stalled && opening?.candidate.isInitiator) {
 			store.appendAssetSpliceEvent(id, store.readAssetSpliceJournal(id), {
@@ -2077,9 +2079,8 @@ export class AssetSpliceUpdateTransport {
 				attempt: own!.entry.attempt
 			} satisfies AssetUpdateEndRecord);
 			this.replacing.add(id);
-			return false;
 		}
-		if (stalled && !closed) return false;
+		if (stalled && !closed && localAdds(own!.changes).length) return false;
 		const carried = own && !closed ? localAdds(own.changes) : [];
 		const tip = this.payments!.tip();
 		const closing = !!this.shutting(id);
