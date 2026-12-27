@@ -440,6 +440,22 @@ export interface IFinalBranchReaders {
 		channelId: string,
 		height: bigint
 	): 'revoked' | 'unrevoked' | 'unread';
+	/**
+	 * The channels that need the extension which runs asset channels, read
+	 * strictly (#2403). `settled` names the `output-claim` records that end
+	 * a channel's close, any one of them.
+	 */
+	finalAssetChannels(
+		settled: (channelId: string) => readonly string[]
+	): IFinalAssetChannels;
+}
+
+/** What a wallet's records say of its channels' assets (#2403). */
+export interface IFinalAssetChannels {
+	/** The channels with units of this side at stake, by channel id. */
+	channels: string[];
+	/** The channels whose records do not say, by channel id with the reason. */
+	unreadable: Map<string, string>;
 }
 
 /** A released conversion of a funding, read tolerantly (#2151 Steps 5a and 5b). */

@@ -1562,7 +1562,7 @@ not repeat a 4xx unchanged.
 | `NOT_BOOSTABLE` | Wallet | 409 | Transaction cannot be fee-bumped (unknown, confirmed, or not RBF/CPFP-able) |
 | `NOTHING_TO_CONSOLIDATE` | Wallet | 409 | Consolidation needs at least two spendable UTXOs |
 | `INSTANCE_ALREADY_RUNNING` | Wallet | n/a | Another instance holds the data-dir lock (startup only, never over HTTP) |
-| `ASSET_PROVIDER_REQUIRED` | Node | 409 | The database holds asset channels and no attached extension supplies the provider that runs them; the node is not started and no row is changed ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). From a capsule restore, `error.details.assetChannels` lists the channels, and `omitAssetChannels` restores without them |
+| `ASSET_PROVIDER_REQUIRED` | Node | 409 | The database holds asset channels and no attached extension supplies the provider that runs them; the node is not started and no channel row is changed ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). A final wallet is refused the same way, also when a channel's records do not read, and while a payment is in flight in an asset channel beside an extension that does not declare payments; `error.details.channelIds` and `error.details.unreadable` name the channels. From a capsule restore, `error.details.assetChannels` lists the channels, and `omitAssetChannels` restores without them |
 | `ASSET_PROVIDER_CONFLICT` | Node | 409 | Two attached extensions both supply an asset channel provider; the node is not started |
 | `ASSET_PROVIDER_FAILED` | Node | 409 | The extension whose asset channel provider the node was built with refused the node in `bind()`; the node is not started. All three refuse a start, and reach HTTP only from a route that rebuilds the node |
 | `ASSET_RESTORE_REFUSED` | Node | 409 | A restore holds asset channels and the extension that supplies the node's asset channels did not say it can restore them (`canRestore`); nothing of the restore was installed. With no such extension attached the refusal is `ASSET_PROVIDER_REQUIRED`. From a capsule restore, `error.details.assetChannels` lists the channels as `{ channelId, peerPubkey, capacitySats }`, and `POST /recovery/restore-capsule` with `omitAssetChannels: true` restores without them |
@@ -2052,6 +2052,9 @@ beignet channel forceclose <channelId> --offline [--network <network>] [--accept
 # (closing nothing if it never answers) and up to a minute for the broadcast,
 # then prints the commitment txid. Run it again on a channel already force
 # closed and it rebroadcasts the commitment.
+# It is no way round ASSET_PROVIDER_REQUIRED: it does not open a final wallet,
+# and refuses an ordinary one that holds an asset channel. Such a wallet opens
+# only with its extension; without it you cannot close its channels either.
 beignet channel rebroadcast-close <channelId>
 beignet channel export-earlier-signature <channelId> [--offline [--network <network>]] [--out <file>]
 # For a peer whose channel is held on a zero-conf splice it adopted before

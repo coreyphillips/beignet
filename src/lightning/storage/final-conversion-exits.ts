@@ -1101,6 +1101,19 @@ export function checkedFinalConversions(
 	return out;
 }
 
+/**
+ * Whether a conversion's candidate can hold units the host has not taken
+ * (#2403): from the release, which is on disk before our signature leaves,
+ * until the host confirmed the candidate, it was reverted, or its parent was
+ * closed. A confirmed one that a reorganisation took back counts again, and
+ * so does a reverted one that confirmed after all.
+ */
+export function conversionAtStake(c: IFinalConversionState): boolean {
+	if (!c.released || c.parentClosed) return false;
+	if (c.reverted) return !!c.revertedConfirmed;
+	return !c.confirmed || c.locks.some((l): boolean => l.kind === 'reconcile');
+}
+
 /** Either end of #2151 Step 6c2: a parent close or a stuck row; after either only `conversion-revert-told`. */
 function ended(c: IFinalConversionState): boolean {
 	return !!c.parentClosed || !!c.stuck;

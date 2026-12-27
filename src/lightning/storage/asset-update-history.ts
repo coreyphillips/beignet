@@ -590,6 +590,36 @@ export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 }
 
 /**
+ * Whether the channel holds a payment of the node's, or its round in
+ * progress adds one (#2403). Those adds are version 2, each with an onion;
+ * a version 1 add is the host's own, which its own rounds settle.
+ */
+export function assetPaymentInFlight(
+	store: SqliteStorage,
+	id: string
+): boolean {
+	const { committed, inProgress } = assetSpliceUpdateHead(store, id);
+	const payments = (changes: readonly AssetUpdateChange[]): string[] =>
+		changes.flatMap((c): string[] =>
+			c.kind === 'add' && c.onion ? [c.htlc.offeredBy + '/' + c.htlc.id] : []
+		);
+	if (inProgress && payments(inProgress.changes).length) return true;
+	if (!committed?.htlcs.length) return false;
+	const held = new Set(
+		committed.htlcs.map((h): string => h.offeredBy + '/' + h.id)
+	);
+	const { isInitiator } = store.loadFinalOpening(id)!;
+	return [...assetUpdateHistory(store, id).stages].some(
+		([stage, bytes]): boolean =>
+			stage.endsWith('/intent-v2') &&
+			payments(
+				readAssetUpdateIntent(id, isInitiator, Buffer.from(bytes, 'hex'))
+					.changes
+			).some((key): boolean => held.has(key))
+	);
+}
+
+/**
  * The prior digest an asset splice binds at a secured state (#2151 Step
  * 5c2b2, decision 1): none at an asset record's seed of 0, as at an
  * opening's state 0, else the state's own. The record keeps its seed's

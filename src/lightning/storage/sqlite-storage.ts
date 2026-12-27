@@ -42,6 +42,7 @@ import {
 	branchCommitmentType,
 	canonicalFinalConversionExits,
 	checkedFinalConversions,
+	conversionAtStake,
 	conversionRecoveryView,
 	conversionViewContext,
 	CONVERSION_PARENT_CLOSE_TEXTS,
@@ -90,6 +91,7 @@ import {
 	type IConversionConflict,
 	type IConversionOfFunding,
 	type IEndedConversion,
+	type IFinalAssetChannels,
 	type IFinalBranchReaders,
 	type IFinalChannelFunding,
 	type IFinalFundingSource,
@@ -1769,7 +1771,9 @@ export class SqliteStorage implements IStorageBackend {
 				id,
 				height
 			): ReturnType<IFinalBranchReaders['candidateOwnRevocation']> =>
-				this.candidateOwnRevocation(id, height)
+				this.candidateOwnRevocation(id, height),
+			finalAssetChannels: (settled): IFinalAssetChannels =>
+				this.finalAssetChannels(settled)
 		});
 	}
 
@@ -4845,6 +4849,53 @@ export class SqliteStorage implements IStorageBackend {
 			!c.dropped &&
 			(!!c.reverted || !!c.parentClosed || this.conversionAdopted(channelId, c))
 		);
+	}
+
+	/**
+	 * #2403: each channel of the wallet that holds an asset, or whose records
+	 * do not say. One that does not read hides none of the others.
+	 */
+	private finalAssetChannels(
+		settled: (channelId: string) => readonly string[]
+	): IFinalAssetChannels {
+		const found: IFinalAssetChannels = { channels: [], unreadable: new Map() };
+		if (this.finalGeneration !== 3 && !this.assetSpliceWallet) return found;
+		const rows = this._stmt(
+			'SELECT channel_id AS id FROM final_opening_candidates ORDER BY channel_id'
+		).all() as { id: string }[];
+		for (const { id } of rows)
+			try {
+				if (this.holdsAsset(id, settled(id))) found.channels.push(id);
+			} catch (error) {
+				found.unreadable.set(
+					id,
+					error instanceof Error ? error.message : String(error)
+				);
+			}
+		return found;
+	}
+
+	/**
+	 * Whether units of this side are, or may come to be, in the channel's
+	 * outputs (#2403). With an `output-claim` record under one of `settled`
+	 * its close owes this side nothing more.
+	 */
+	private holdsAsset(id: string, settled: readonly string[]): boolean {
+		const { nonces } = this.finalOpeningRecord(id)!;
+		// Until the peer's tx_signatures are stored or its funding is seen: a
+		// peer that gave the opening up leaves it signed by this side for good.
+		if (!nonces.signing?.fundingTransaction) return false;
+		if (!nonces.session?.assetEvidence && !this.finalBranchRows(id))
+			return false;
+		if (
+			this.assetSpliceWallet &&
+			this.finalJournal()
+				.read<{ template: string }>('output-claim', id)
+				.records.some((r): boolean => settled.includes(r.template))
+		)
+			return false;
+		const atStake = this.finalConversions(id).some(conversionAtStake);
+		return atStake || this.loadFinalChannelKind(id) === 'asset';
 	}
 
 	/**
