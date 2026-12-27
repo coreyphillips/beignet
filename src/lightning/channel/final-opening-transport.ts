@@ -672,7 +672,8 @@ export class FinalOpeningTransport {
 			: ChannelState.AWAITING_CHANNEL_READY;
 	}
 
-	private sendReady(id: string): void {
+	/** `peerCurrent` is what the peer's reestablish showed, when it is the caller. */
+	private sendReady(id: string, peerCurrent?: boolean): void {
 		const connection = this.connections.get(id);
 		if (
 			!connection?.established ||
@@ -703,7 +704,7 @@ export class FinalOpeningTransport {
 		connection.readySent = true;
 		try {
 			this.send(connection.peer, MessageType.CHANNEL_READY, payload);
-			this.resumeAssetSplice?.(connection.peer, id);
+			this.resumeAssetSplice?.(connection.peer, id, peerCurrent);
 		} catch (error) {
 			connection.readySent = false;
 			throw error;
@@ -1216,7 +1217,7 @@ export class FinalOpeningTransport {
 								msg.nextCommitmentNumber === 1n &&
 								!storage.assetSpliceUpdateHead(id).committed
 							) {
-								this.sendReady(id);
+								this.sendReady(id, current);
 								if (!connection.readySent)
 									this.resumeAssetSplice?.(peer, id, current);
 							} else {

@@ -1603,7 +1603,12 @@ export class AssetSpliceUpdateTransport {
 				this.intents.delete(id);
 			}
 	}
-	resume(peer: string, id: string, peerCurrent = true) {
+	/**
+	 * `peerCurrent` is whether the peer's reestablish showed it holds this
+	 * side's last revocation. A resume with no reestablish behind it, as when
+	 * the funding's depth returns, leaves it undefined.
+	 */
+	resume(peer: string, id: string, peerCurrent?: boolean) {
 		const p = this.channel(id);
 		if (p?.peer !== peer) return;
 		const current = this.connectionCurrent(id, peer);
@@ -1674,11 +1679,13 @@ export class AssetSpliceUpdateTransport {
 				// task names a round this replay did not cover, so nothing is
 				// recorded; an older entry names an older height and never clears
 				// the stop, and the next resume records.
+				// With no reestablish behind this resume the peer can still lack
+				// that revocation, so the record stays as it was (#2347).
 				try {
 					const at = this.head(id).nextNumber;
 					if (peerCurrent) {
 						if (at === startNext) this.resumed.set(id, at);
-					} else {
+					} else if (peerCurrent === false) {
 						this.resumed.delete(id);
 						this.behind.set(id, (this.behind.get(id) ?? 0) + 1);
 					}
