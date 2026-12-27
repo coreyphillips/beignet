@@ -2461,7 +2461,11 @@ export enum ChannelFundingUnavailableCode {
 	FUNDING_PROVIDER_REQUIRED = 'FUNDING_PROVIDER_REQUIRED',
 	/** Spendable balance cannot cover the funding fee. */
 	INSUFFICIENT_BALANCE = 'INSUFFICIENT_BALANCE',
-	/** The estimator has not delivered a sample yet; a retry succeeds. */
+	/**
+	 * The estimator has not delivered a sample yet; a retry succeeds. A private
+	 * final opening under mainnet's rules is also refused with this when the
+	 * last sample is too old or too high to go by.
+	 */
 	FEE_ESTIMATE_NOT_READY = 'FEE_ESTIMATE_NOT_READY',
 	/** No such channel on this node. */
 	CHANNEL_NOT_FOUND = 'CHANNEL_NOT_FOUND'

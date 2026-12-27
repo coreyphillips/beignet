@@ -91,7 +91,7 @@ export enum BeignetErrorCode {
 	 * settles.
 	 */
 	NEW_CHANNELS_REFUSED = 'NEW_CHANNELS_REFUSED',
-	/** The fee estimator has not delivered its first sample; retry shortly. */
+	/** The fee estimator has no sample to go by; retry shortly. */
 	FEE_ESTIMATE_NOT_READY = 'FEE_ESTIMATE_NOT_READY',
 	/** option_splice/option_quiesce is missing on one side of the pair. */
 	SPLICING_NOT_NEGOTIATED = 'SPLICING_NOT_NEGOTIATED',
