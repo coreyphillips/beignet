@@ -15,7 +15,8 @@
  * funding's block and each one after it up to the tip, or 144 of them, with the
  * floor's work. At the difficulty the floor was made from that is 3/8 of a
  * block's work for 3 confirmations, 3/4 for 6, and 18 blocks' work for more
- * than 144.
+ * than 144. The same blocks can hold a funding of every wallet that asks this
+ * server, so that is the price of all of them together.
  *
  * Splices and conversions ask for this proof. The opening of a channel does
  * not: it rests on the height the server gives.
@@ -49,8 +50,11 @@ const unavailable = (text: string): Error =>
 /** The time since `at`, either way, so a clock that is set back holds nothing up. */
 const since = (at: number): number => Math.abs(Date.now() - at);
 
+/** The target in a header's compact form: 0, which no hash meets, for a negative one. */
 const targetOf = (bits: number): bigint =>
-	BigInt(bits & 0x7fffff) << BigInt(8 * ((bits >>> 24) - 3));
+	bits & 0x800000
+		? 0n
+		: BigInt(bits & 0x7fffff) << BigInt(8 * ((bits >>> 24) - 3));
 
 /** A header that claims at least the floor's work and has the work it claims. */
 function checkedHeader(hex: unknown, floor: number): Block {
@@ -81,7 +85,7 @@ function headersIn(answer: unknown, asked: number): unknown[] {
  * Refuses a step of a branch that reads as a transaction. One of 64 bytes in a
  * real block passes for two hashes, and its second half for a transaction below
  * them, at less work than a block takes. It has one input, one output, and 4
- * bytes of script between the two. Hashes read as one by chance in about 2 of
+ * bytes of script between the two. Hashes read as one by chance in about 1 of
  * 10^12 proofs.
  */
 function refuseTransaction(pair: Buffer): void {

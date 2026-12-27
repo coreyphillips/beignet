@@ -32,7 +32,12 @@ export function checkMerkleBranch(
 	height: number,
 	response: unknown,
 	root: Buffer,
-	/** Looks at the two hashes, as one, that each step is made of. */
+	/**
+	 * Looks at the two hashes of a step, as one, where ours is the second. Where
+	 * ours is the first they cannot be a transaction, since 27 bytes of ours
+	 * would have to begin the txid it spends, and somebody paid by ours could
+	 * choose the second to have a true branch refused.
+	 */
 	checkPair?: (pair: Buffer) => void
 ): void {
 	// No answer, or an error answer: the chain is unavailable for this
@@ -77,7 +82,7 @@ export function checkMerkleBranch(
 		const pair = Buffer.concat(
 			position % 2 === 0 ? [node, hash] : [hash, node]
 		);
-		checkPair?.(pair);
+		if (position % 2 === 1) checkPair?.(pair);
 		node = crypto.hash256(pair);
 		position = Math.floor(position / 2);
 	}
