@@ -458,13 +458,16 @@ export function finalOpeningOutputClaims(
 		if (!ledger && (branch.source !== 'opening' || session.assetEvidence))
 			return [];
 	}
-	const opening = ledger
-		? undefined
-		: storage.loadFinalDaemonOpening(channelId);
-	if (!ledger && !opening?.funding) return [];
+	// The exit is not selected here: a commitment is claimed also while the
+	// requested exit cannot be (#2363).
+	const opening =
+		ledger || !storage.loadFinalFundingTransaction(channelId)
+			? null
+			: storage.loadFinalOpening(channelId);
+	if (!ledger && !opening) return [];
 	type Resolution = NonNullable<typeof ledger>;
 	const openingView = (side: 'local' | 'remote'): Resolution['local'] => {
-		const { candidate } = opening!;
+		const candidate = opening!;
 		const terms = session.terms;
 		const rootKeys = deriveChannelKeys(
 			runtime.root,
@@ -489,7 +492,7 @@ export function finalOpeningOutputClaims(
 		};
 	};
 	const states: Resolution = ledger ?? {
-		candidate: opening!.candidate,
+		candidate: opening!,
 		terms: session.terms,
 		local: openingView('local'),
 		locals: [],
@@ -684,9 +687,10 @@ function conversionResolutionStates(
 	>,
 	side: 'parent' | 'candidate'
 ): ReturnType<typeof storage.loadFinalResolutionStates> {
-	const opening = storage.loadFinalDaemonOpening(channelId);
+	const candidate = storage.loadFinalOpening(channelId),
+		session = storage.loadFinalOpeningSession(channelId);
 	const branch = exits?.[side];
-	if (!opening || !exits || branch?.type !== 'plain') return null;
+	if (!candidate || !session || !exits || branch?.type !== 'plain') return null;
 	const height = BigInt(exits.stateNumber);
 	type View = NonNullable<
 		ReturnType<typeof storage.loadFinalResolutionStates>
@@ -711,8 +715,8 @@ function conversionResolutionStates(
 	};
 	const local = view('local');
 	return {
-		candidate: opening.candidate,
-		terms: opening.session.terms,
+		candidate,
+		terms: session.terms,
 		local,
 		locals: [local],
 		remote: [view('remote')],
