@@ -12,6 +12,8 @@
  * - a force close takes the candidate's exit;
  * - the peer's lock, by `splice_locked` or by its reestablish, ends it and
  *   the adoption goes on.
+ * Our lock on disk and the candidate's reported height are enough for it: a
+ * proof or a host check that fails does not stop it.
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -28,6 +30,8 @@ import { scratch } from './helpers/channel-type-pairs';
 import { kindsOf, MessageType } from './helpers/conversion-funding';
 import { never, STUB_COIN } from './helpers/conversion-managers';
 import { conversionEvents } from './helpers/conversion-signing';
+import { deviceOf } from './helpers/conversion-input-release';
+import { closeAt, rowsOf } from './helpers/conversion-stuck';
 import {
 	adoptBoth,
 	adopted,
@@ -54,8 +58,11 @@ import {
 } from './helpers/conversion-lock';
 import {
 	candidateConfirmed,
+	dropCandidate,
+	exitOn,
 	forceExit,
 	listedState,
+	report,
 	SCRIPT,
 	watchCandidateOutput
 } from './helpers/conversion-two-exits';
@@ -107,6 +114,14 @@ async function overdue(r: ILockRun, i: 0 | 1): Promise<Listing> {
 	expect(holdRows(r, i), 'held').to.deep.equal([ROW]);
 	expect(heldListing(r, i), 'listed held').to.deep.equal(heldOf(before));
 	return before;
+}
+
+/** Side i restarts, reads the chain's tip and is connected again. */
+async function restarted(r: ILockRun, i: 0 | 1): Promise<void> {
+	await r.p.restart(i);
+	r.p.managers[i].handleNewBlock(r.chain.tipHeight);
+	r.p.managers[i].restoreFinalOpeningBroadcasts();
+	await r.p.reconnect();
 }
 
 /** The run as payIn reads it to offer in the parent's type, since this side adopted nothing. */
@@ -277,10 +292,7 @@ describe("A conversion the peer never locks holds the channel once the peer's lo
 				for (let n = 0; n < 2; n++) expect(await lockSide(r, i)).to.equal('ok');
 				expect(lockKinds(r, i)).to.deep.equal(['local']);
 				expect(holdRows(r, i), 'the same tip').to.deep.equal([]);
-				await r.p.restart(i);
-				r.p.managers[i].handleNewBlock(r.chain.tipHeight);
-				r.p.managers[i].restoreFinalOpeningBroadcasts();
-				await r.p.reconnect();
+				await restarted(r, i);
 				await lockAt(r, i, r.chain.tipHeight + 1);
 				expect(holdRows(r, i), 'the first tip of a start').to.deep.equal([]);
 				await lockAt(r, i, r.chain.tipHeight + 1);
@@ -409,6 +421,113 @@ describe("A conversion the peer never locks holds the channel once the peer's lo
 					expect(reportsOf(r, i, HELD)).to.deep.equal([]);
 					expect(heldListing(r, i).held).to.equal(undefined);
 				}
+			});
+
+			it('P11. after a restart, a candidate past the proof window is held at the second tip', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				const before = heldListing(r, i);
+				expect(await lockSide(r, i)).to.equal('ok');
+				await restarted(r, i);
+				const past = r.height + 2016;
+				await lockAt(r, i, past);
+				expect(holdRows(r, i), 'the first tip').to.deep.equal([]);
+				await lockAt(r, i, past + 1);
+				expect(holdRows(r, i)).to.deep.equal([ROW]);
+				expect(heldListing(r, i)).to.deep.equal(heldOf(before));
+			});
+
+			for (const [what, verify] of [
+				[
+					'throws',
+					(): never => {
+						throw new Error('planted verify failure');
+					}
+				],
+				['never answers', (): Promise<void> => never()]
+			] as const)
+				it(`P12. after a restart, a host check that ${what} does not stop the hold`, async () => {
+					const r = await lockRun(s, kind);
+					const i = r.G;
+					const before = heldListing(r, i);
+					expect(await lockSide(r, i)).to.equal('ok');
+					await restarted(r, i);
+					r.p.hosts[i].lockVerify = verify;
+					for (const tip of [overdueTip(r), overdueTip(r) + 1]) {
+						expect(holdRows(r, i), 'before ' + tip).to.deep.equal([]);
+						r.chain.extend(tip);
+						// Not awaited: with no answer the observation does not end.
+						void lockSide(r, i);
+						await settleLong(r.p);
+					}
+					expect(holdRows(r, i)).to.deep.equal([ROW]);
+					expect(heldListing(r, i)).to.deep.equal(heldOf(before));
+				});
+
+			it('P13. a throw after the device took the row holds the channel at once, listed held inside the one report, and a late lock ends it', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				const before = heldListing(r, i);
+				expect(await lockSide(r, i)).to.equal('ok');
+				const seen: Listing[] = [];
+				r.p.managers[i].on('error', (_id: unknown, text: string): void => {
+					if (text === HELD) seen.push(heldListing(r, i));
+				});
+				const device = deviceOf(r.p.stores[i]);
+				const commit = device.commitLifecycleEntry;
+				device.commitLifecycleEntry = function (slot, value): void {
+					commit.call(this, slot, value);
+					if (!slot.startsWith('conversion/')) return;
+					device.commitLifecycleEntry = commit;
+					throw new Error('planted throw after the device');
+				};
+				await lockAt(r, i, overdueTip(r));
+				expect(device.commitLifecycleEntry, 'it threw').to.equal(commit);
+				expect(heldListing(r, i)).to.deep.equal(heldOf(before));
+				expect(seen, 'in the report').to.deep.equal([heldOf(before)]);
+				await lockAt(r, i, overdueTip(r) + 1);
+				expect(holdRows(r, i)).to.deep.equal([ROW]);
+				expect(reportsOf(r, i, HELD)).to.deep.equal([HELD]);
+				deliverNow(r, i, [peerLock(r)]);
+				expect(heldListing(r, i).held).to.equal(undefined);
+				expect(heldListing(r, i).state).to.not.equal(ChannelState.ERRORED);
+			});
+
+			it('P14. a parent close that ends the held conversion ends the hold: with the close reorganised out the channel is as it was', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				const before = heldListing(r, i);
+				await overdue(r, i);
+				// A reorganisation puts a close of the parent in the candidate's place.
+				const tip = r.chain.tipHeight;
+				r.chain.vanish(r.cand);
+				r.chain.extend(tip + 1);
+				expect(await lockSide(r, i, { height: undefined })).to.equal('ok');
+				dropCandidate(r, i);
+				const close = Transaction.fromBuffer(exitOn(r, other(i), r.parent));
+				for (let d = 1; d <= 6; d++)
+					await closeAt(r, [i], close, tip + 2, tip + 1 + d);
+				expect(rowsOf(r, i, 'conversion-parent-closed')).to.have.length(1);
+				// The close leaves the chain and the parent's output is unspent again.
+				r.p.managers[i].handleNewBlock(tip + 8);
+				report(r, i, r.parent, r.height - 1, true);
+				await settleLong(r.p);
+				expect(heldListing(r, i)).to.deep.equal(before);
+			});
+
+			it('P15. the host is told of the hold of each conversion of a channel', async () => {
+				const r = await lockRun(s, kind);
+				const i = r.G;
+				await overdue(r, i);
+				expect(await lockSide(r, other(i))).to.equal('ok');
+				expect(await lockSide(r, i)).to.equal('ok');
+				expect(adopted(r, i)).to.equal(true);
+				await r.p.reconnect();
+				const { r2 } = await convertAgain(r, 'P15');
+				expect(await lockSide(r2, i)).to.equal('ok');
+				await lockAt(r2, i, overdueTip(r2));
+				expect(holdRows(r2, i)).to.deep.equal([ROW, ROW]);
+				expect(reportsOf(r2, i, HELD)).to.deep.equal([HELD, HELD]);
 			});
 		});
 	}

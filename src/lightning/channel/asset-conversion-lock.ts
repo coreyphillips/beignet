@@ -694,6 +694,7 @@ export class ConversionLockCoordinator {
 			fresh,
 			tip: tip ?? this.deps.tip?.() ?? 0
 		};
+		this.contained(e.id, (): void => this.awaitPeer(e, height, args.tip));
 		if (e.pending) {
 			e.pending.args = args;
 			return e.pending.promise;
@@ -809,7 +810,7 @@ export class ConversionLockCoordinator {
 			) {
 				e.sighting = tip;
 				e.anchoredAt = at;
-				if (!lower) this.awaitPeer(e, tip);
+				e.waiting ??= tip;
 			}
 			if (current()) await this.settled(e);
 		} catch (error) {
@@ -865,34 +866,41 @@ export class ConversionLockCoordinator {
 	}
 
 	/**
-	 * Our lock was just sighted at the lock depth, at `tip` (#2317). With no
-	 * lock from the peer `PEER_LOCK_BLOCKS` past that depth the channel is
-	 * held: its row, its report once, and the hold's memo read again. Never
-	 * at the first tip this process sees it at: a start, or a first look at a
-	 * candidate already deep, leaves the peer a block to answer. A row that
-	 * cannot be written is reported once and tried at the next observation.
+	 * Hold the channel when the candidate is reported `PEER_LOCK_BLOCKS` past
+	 * its lock depth, our lock is on disk and the peer's is not (#2317). Never
+	 * at the first tip this process sees our lock at, so a start, or a first
+	 * look at a candidate already deep, leaves the peer a block to answer. It
+	 * runs before the proof and the host's check: our lock already proved the
+	 * candidate, and either can fail for good. A row that cannot be written is
+	 * reported once and tried again at the next observation.
 	 */
-	private awaitPeer(e: IEntry, tip: number): void {
+	private awaitPeer(e: IEntry, height: number | undefined, tip: number): void {
+		if (e.overdue || e.refused || e.confirmed) return;
+		if (!height || height < 0 || (e.tip !== undefined && tip < e.tip)) return;
 		const st = e.lock.state();
-		if (e.overdue || st.peerLocked || st.adopted || st.needsReconciliation)
-			return;
+		if (!st.localLocked || st.peerLocked || st.needsReconciliation) return;
+		if (this.deps.closed(e.id)) return;
 		e.waiting ??= tip;
-		const local = this.lastLocal(e);
 		if (
-			!local ||
 			tip <= e.waiting ||
-			tip - local.height + 1 < e.terms.minimumDepth + PEER_LOCK_BLOCKS
+			tip - height + 1 < e.terms.minimumDepth + PEER_LOCK_BLOCKS
 		)
 			return;
 		try {
 			this.readers().recordConversionPeerOverdue(e.id, e.source.digest);
 		} catch (error) {
-			this.reportOnce(e.id, message(error));
-			return;
+			// A throw past the device slot that left the row counts as written.
+			if (!this.readers().conversionPeerOverdue(e.id)) {
+				this.reportOnce(e.id, message(error));
+				return;
+			}
 		}
 		e.overdue = true;
-		this.reportOnce(e.id, T.peerOverdue);
+		// The memo first, so a host that lists the channel from the report reads
+		// it held.
 		this.contained(e.id, (): void => this.deps.heldChanged?.(e.id));
+		// Not `reportOnce`: a later conversion of the channel has its own hold.
+		this.contained(e.id, (): void => this.deps.report(e.id, T.peerOverdue));
 	}
 
 	/**

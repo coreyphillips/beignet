@@ -2536,6 +2536,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			}
 			return;
 		}
+		// A hold of the ended conversion went with it: the memo is read again.
+		this.conversionHolds.delete(id);
 		const report = (text: unknown): void =>
 			this.emitContained(
 				'error',
