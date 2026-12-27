@@ -1943,6 +1943,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// #2366: a refused adoption's hold, or its end, is on disk.
 				heldChanged: (id): void => {
 					this.conversionHolds.delete(id);
+				},
+				// #2383: a close of the channel 6 deep, or another unspent
+				// funding above the candidate 6 deep, the lineage's head, which
+				// spends it.
+				buried: (id, txid, height): boolean => {
+					const deep = (at: number | undefined): boolean =>
+						at !== undefined &&
+						at > 0 &&
+						this._currentBlockHeight - at + 1 >= SPLICE_CONFLICT_DEPTH;
+					if (deep(this.finalObservedClose.get(id)?.height)) return true;
+					for (const [other, seen] of this.finalObservedFunding.get(id) ?? [])
+						if (other !== txid && seen.height > height && deep(seen.height))
+							return true;
+					return false;
 				}
 			});
 		}
@@ -7970,7 +7984,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	handleNewBlock(blockHeight: number, linked = false): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
-		if (!linked) this.assetSpliceConfirmation?.tipUnlinked();
+		if (!linked) {
+			this.assetSpliceConfirmation?.tipUnlinked();
+			this.conversionLock?.tipUnlinked();
+		}
 		// First, before anything this block starts, so no check started in
 		// this block sees its own block's increment (#2151 Step 6c2, v1.3
 		// item 1).
@@ -13722,7 +13739,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * (#2151 Step 5a, 2.3): `prove` is the backend's inclusion lookup with
 	 * no recovery, absent when the backend has none. Since #2151 Step 5b also
 	 * the adopted candidate after its confirmation (6.1), with the watcher's
-	 * tip (v1.1 item 1), else the manager's.
+	 * tip (v1.1 item 1), else the manager's. `unspent`: the watcher's scan
+	 * found the candidate's output unspent (#2383).
 	 */
 	async observeConversionFunding(
 		id: string,
@@ -13730,7 +13748,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		height: number | undefined,
 		prove: ConversionInclusionLookup | undefined,
 		fresh: () => boolean,
-		tip?: number
+		tip?: number,
+		unspent?: boolean
 	): Promise<void> {
 		// A clean absence (no height) sends our signed candidate again,
 		// before the lock's await (#2151 Step 6c2, section 1). It never
@@ -13748,7 +13767,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			height,
 			prove,
 			fresh,
-			tip ?? this._currentBlockHeight
+			tip ?? this._currentBlockHeight,
+			unspent
 		);
 	}
 	async receiveAssetSpliceLocked(

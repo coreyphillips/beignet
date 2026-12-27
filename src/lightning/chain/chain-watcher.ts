@@ -8,6 +8,7 @@
 
 import { collectFinalPeerSecretConflicts } from '../storage/final-peer-secrets';
 import { clearReportMark, markReportCurrent } from './report-tip';
+import { isUnansweredRead } from './unanswered-read';
 import { EventEmitter } from 'events';
 import type { IAssetSpliceInclusionRecovery } from './asset-splice-inclusion';
 import type {
@@ -568,14 +569,15 @@ export interface IChainWatcherChannelManager {
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
-	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b). */
+	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b); `unspent`: this scan found the candidate's output unspent (#2383). */
 	observeConversionFunding?(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: ((height: number) => Promise<IAssetSpliceAnchor>) | undefined,
 		fresh: () => boolean,
-		tip?: number
+		tip?: number,
+		unspent?: boolean
 	): Promise<void>;
 	/** `txid` is the watched funding's (#2151 Step 4c2, section 5). */
 	assetOpeningAnchor?(
@@ -3778,7 +3780,9 @@ export class ChainWatcher extends EventEmitter {
 						fresh,
 						// The tip of this check, which the lock's guard compares
 						// (#2151 Step 5b, v1.1 item 1).
-						this.currentBlockHeight
+						this.currentBlockHeight,
+						// Whether the candidate is still the live funding (#2383).
+						!!funding
 					)
 					?.catch((error: unknown): void => {
 						if (current()) this.emitError(error as Error);
@@ -3809,7 +3813,10 @@ export class ChainWatcher extends EventEmitter {
 						);
 					} catch (error) {
 						finish?.();
-						if (current()) this.emitError(error as Error);
+						// A read the server answered with an error is asked again
+						// at the next block, not reported (#2383).
+						if (current() && !isUnansweredRead(error))
+							this.emitError(error as Error);
 					}
 					if (!fresh()) return;
 				}
