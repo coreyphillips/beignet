@@ -76,6 +76,7 @@ import {
 	type IPlainTypePair,
 	type Scratch
 } from './channel-type-pairs';
+import { fixtureNetwork } from './final-network';
 import type { Side } from './final-update-pair';
 import { plantFundingRelease } from './conversion-funding';
 
@@ -422,7 +423,11 @@ export function buildConversion(
 			? 'asset'
 			: 'plain');
 	const openKeys = devices.map((d, i) =>
-		deriveChannelKeys(d.root, 1, openings[i].session.channelKeyIndex)
+		deriveChannelKeys(
+			d.root,
+			fixtureNetwork().coinType,
+			openings[i].session.channelKeyIndex
+		)
 	);
 	const keyIndices = (o.keyIndices ??
 		devices.map((d) => d.store.allocateFinalChannelKeyIndex(2))) as [
@@ -430,7 +435,7 @@ export function buildConversion(
 		number
 	];
 	const keys = devices.map((d, i) =>
-		deriveChannelKeys(d.root, 1, keyIndices[i])
+		deriveChannelKeys(d.root, fixtureNetwork().coinType, keyIndices[i])
 	);
 	const fee = o.fee ?? 600;
 	const root =
@@ -1379,7 +1384,8 @@ export function revealedSecret(
 	const index =
 		devices[peer].store.loadFinalOpeningSession(id)!.channelKeyIndex;
 	const secret = generateFromSeed(
-		deriveChannelKeys(devices[peer].root, 1, index).perCommitmentSeed,
+		deriveChannelKeys(devices[peer].root, fixtureNetwork().coinType, index)
+			.perCommitmentSeed,
 		MAX_INDEX - BigInt(h)
 	);
 	return { secret, point: getPublicKey(secret) };
