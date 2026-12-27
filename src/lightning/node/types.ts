@@ -25,6 +25,7 @@ import type {
 import type { FeatureFlags } from '../features/flags';
 import type { IStorageBackend, IInvoiceInfo } from '../storage/types';
 import type { IChainBackend } from '../chain/chain-watcher';
+import type { IFeeEstimate } from '../chain/types';
 import type { ILogger } from '../../logger';
 import type { IPerChannelKeys } from '../channel/channel-manager';
 import type { SignerFactory } from '../keys/signer';
@@ -66,6 +67,12 @@ export interface IResourceConfig {
 export interface IFeeEstimator {
 	/** Estimate fee in sat/vByte for a given confirmation target. Returns -1 if unavailable. */
 	estimateFee(targetBlocks: number): Promise<number>;
+	/**
+	 * The estimate that the estimator holds now, without asking anyone, or null
+	 * when it has had none. Private final channels under mainnet's rules take
+	 * their feerates from here, and an estimator without it counts as none.
+	 */
+	lastEstimate?(targetBlocks: number): IFeeEstimate | null;
 }
 
 /** Ceiling for estimator-supplied feerates fed into LN operations (sat/vB).

@@ -961,6 +961,7 @@ method chain.ElectrumBackend.getConsecutiveFailures(): number
 method chain.ElectrumBackend.getScriptHashHistory(scriptHash: string): Promise<Array<{ txid: string; height: number; }>>
 method chain.ElectrumBackend.getTransaction(txid: string): Promise<Buffer>
 method chain.ElectrumBackend.getTransactionMerkleProof(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
+method chain.ElectrumBackend.lastEstimate(targetBlocks: number): chain.IFeeEstimate | null
 method chain.ElectrumBackend.listUnspent(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
 method chain.ElectrumBackend.notifyNewBlock(height: number): void
 property chain.ElectrumBackend.onFailoverNeeded: ((consecutiveFailures: number) => void | Promise<void>) | null
@@ -1125,6 +1126,9 @@ property chain.IFeeBumpAndBroadcastChainAction.taprootAnchorMerkleRoot?: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.taprootAnchorScript?: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.tx: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.type: chain.ChainActionType.FEE_BUMP_AND_BROADCAST
+interface chain.IFeeEstimate
+property chain.IFeeEstimate.satPerVbyte: number
+property chain.IFeeEstimate.timestamp: number
 interface chain.IFundingSpendScan
 property chain.IFundingSpendScan.expectedSpendTxid?: string
 property chain.IFundingSpendScan.outputIndex: number
@@ -6910,6 +6914,7 @@ property node.IFeeBumpSelectionOpts.replacementInputs?: readonly { txid: string;
 property node.IFeeBumpSelectionOpts.sponsorCoins?: 'first' | 'never'
 interface node.IFeeEstimator
 method node.IFeeEstimator.estimateFee(targetBlocks: number): Promise<number>
+method node.IFeeEstimator.lastEstimate?(targetBlocks: number): chain.IFeeEstimate | null
 interface node.IFinalSponsorStatus
 property node.IFinalSponsorStatus.coinSatoshis: bigint
 property node.IFinalSponsorStatus.needed: number
