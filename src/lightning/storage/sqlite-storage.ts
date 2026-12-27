@@ -282,7 +282,8 @@ import {
 	admitsFinalNetwork,
 	bindFinalNetwork,
 	finalChannelKeys,
-	finalNetworkOf
+	finalNetworkOf,
+	underMainnetRules
 } from './final-wallet-network';
 import { finalWalletStorage } from './wallet-format-guard';
 import {
@@ -7878,7 +7879,8 @@ export class SqliteStorage implements IStorageBackend {
 		return {
 			...record,
 			identity: this.walletIdentity!,
-			authority: this.requireOpeningAuthority()
+			authority: this.requireOpeningAuthority(),
+			mainnetRules: underMainnetRules(this)
 		};
 	}
 
@@ -8103,6 +8105,13 @@ export class SqliteStorage implements IStorageBackend {
 					: this.finalPeerSimpleShutdownReceived(id))
 			)
 				throw new Error('Final channel shutdown forbids new HTLCs');
+			// A fee round after our own shutdown leaves the close open for good.
+			if (
+				type === MessageType.UPDATE_FEE &&
+				direction === 'local' &&
+				this.finalSimpleCloseStarted(id)
+			)
+				throw new Error('Final channel shutdown forbids a fee update');
 			for (const { ctx, s } of views)
 				stageFinalLedgerUpdate(ctx, s, direction, type, payload);
 		});
