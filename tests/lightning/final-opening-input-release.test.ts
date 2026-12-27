@@ -51,7 +51,7 @@ const refuses = (): never => {
 
 describe('An abandoned final opening releases its wallet inputs (#2311)', function () {
 	this.timeout(60000);
-	let dir: string, id: string, coin: string;
+	let dir: string, id: string, coin: string, commitment: Buffer;
 	let a: SqliteStorage, b: SqliteStorage;
 	const peer = bob.binding.nodeId;
 	const reopen = (): void => {
@@ -73,7 +73,7 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 	function bound(
 		store: SqliteStorage,
 		left: Side
-	): { id: string; coin: string } {
+	): { id: string; coin: string; commitment: Buffer } {
 		const f = signingFixture(false, left, bob);
 		// Inputs each side's key can sign.
 		for (const [i, side] of [left, bob].entries()) {
@@ -101,7 +101,12 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 		];
 		store.rememberFinalPeerTxComplete(f.id, nonces[1]);
 		b.rememberFinalPeerTxComplete(f.id, nonces[0]);
-		store.signFinalPeerCommitment(f.id, f.terms, left.root, left.index);
+		const share = store.signFinalPeerCommitment(
+			f.id,
+			f.terms,
+			left.root,
+			left.index
+		);
 		store.acceptFinalPeerCommitment(
 			f.id,
 			f.terms,
@@ -116,14 +121,14 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 		const outpoint =
 			Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index;
 		expect(bindProbe(store, outpoint)).to.equal(BOUND);
-		return { id: f.id, coin: outpoint };
+		return { id: f.id, coin: outpoint, commitment: share };
 	}
 
 	beforeEach(() => {
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opening-input-release-'));
 		a = SqliteStorage.createFinalWallet(path.join(dir, 'a'), alice.binding);
 		b = SqliteStorage.createFinalWallet(path.join(dir, 'b'), bob.binding);
-		({ id, coin } = bound(a, alice));
+		({ id, coin, commitment } = bound(a, alice));
 	});
 	afterEach(() => {
 		sinon.restore();
@@ -172,8 +177,13 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 		expect(sign()).to.be.instanceOf(Buffer);
 	});
 
-	/** A manager on alice's store, with what it sends, reports, ends and unpledges. */
-	function connect(): {
+	/** A manager, by default on alice's store, with what it sends, reports, ends and unpledges. */
+	function connect(
+		store = a,
+		side = alice,
+		verifyRemoteFundingInput: IChannelManagerConfig['verifyRemoteFundingInput'] = async () =>
+			'unspent'
+	): {
 		manager: ChannelManager;
 		sent: { type: MessageType; payload: Buffer }[];
 		errors: string[];
@@ -181,8 +191,8 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 		unpledged: { txid: string; vout: number }[];
 	} {
 		const manager = new ChannelManager({
-			finalOpening: { storage: a, root: alice.root },
-			verifyRemoteFundingInput: async () => 'unspent',
+			finalOpening: { storage: store, root: side.root },
+			verifyRemoteFundingInput,
 			persistence: { persist: () => 'committed' }
 		} as unknown as IChannelManagerConfig);
 		const seen = {
@@ -193,6 +203,8 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 			unpledged: [] as { txid: string; vout: number }[]
 		};
 		manager.setFundingProvider({
+			resolveFinalOpeningInputs: async () =>
+				walletSigner(side.keys.fundingPrivkey, side === alice ? 0 : 1, []),
 			releaseInputPledges: async (
 				outpoints: { txid: string; vout: number }[]
 			) => {
@@ -247,6 +259,53 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 		expect(later.ended).to.deep.equal([]);
 	});
 
+	for (const aborts of [true, false])
+		it(
+			aborts
+				? "ends at the peer's tx_abort while its inputs are verified, unsigned"
+				: 'signs once its inputs are verified, with no tx_abort',
+			async () => {
+				// Bob adds less, so he signs once alice's commitment is in.
+				let verified = (): void => undefined;
+				const paused = new Promise<void>((resolve) => (verified = resolve));
+				const now = connect(b, bob, async () => {
+					await paused;
+					return 'unspent';
+				});
+				const from = alice.binding.nodeId;
+				now.manager.handleMessage(
+					from,
+					MessageType.COMMITMENT_SIGNED,
+					commitment
+				);
+				await settle();
+				expect(now.sent).to.deep.equal([]);
+				if (aborts)
+					now.manager.handleMessage(from, MessageType.TX_ABORT, abortWire());
+				verified();
+				for (let i = 0; i < 10; i++) await settle();
+				expect(now.errors).to.deep.equal([]);
+				expect(now.sent.map((m) => m.type)).to.deep.equal([
+					aborts ? MessageType.TX_ABORT : MessageType.TX_SIGNATURES
+				]);
+				expect(now.ended).to.have.length(aborts ? 1 : 0);
+				expect(b.finalOpeningAbandoned(id)).to.equal(aborts);
+			}
+		);
+
+	it('frees the pledges and tells the host even if the abort cannot be sent', () => {
+		const { manager, ended, unpledged } = connect();
+		manager.handlePeerReconnected(peer);
+		manager.on('message:outbound', () => {
+			throw new Error('socket is gone');
+		});
+		expect(
+			manager.forceClose(Buffer.from(id, 'hex'), Buffer.alloc(0)).ok
+		).to.equal(true);
+		expect(ended).to.have.length(1);
+		expect(unpledged).to.deep.equal([pledge()]);
+	});
+
 	it('stands at a tx_abort once our witness has left', async () => {
 		sign();
 		const now = connect();
@@ -288,7 +347,9 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 		b = SqliteStorage.createFinalWallet(path.join(dir, 'b2'), bob.binding);
 		const opening = bound(store, side);
 		const storage = nodeStorageView(store);
-		const chainBackend = new TestChainBackend(new TestChain());
+		const chainBackend = Object.assign(new TestChainBackend(new TestChain()), {
+			listUnspent: async (): Promise<never[]> => []
+		});
 		const fundingProvider = {
 			resolveFinalOpeningInputs: async () => []
 		} as unknown as IFundingProvider;
@@ -310,12 +371,21 @@ describe('An abandoned final opening releases its wallet inputs (#2311)', functi
 			node.on('node:error', (e) => errors.push(e.code + ': ' + e.message));
 			const channel = Buffer.from(opening.id, 'hex');
 			expect(node.listChannels()).to.have.length(1);
+			const { channelManager, chainWatcher } = node as unknown as {
+				channelManager: ChannelManager;
+				chainWatcher: { watchedFundings: Map<string, unknown> };
+			};
+			const watches = chainWatcher.watchedFundings;
+			channelManager.restoreFinalOpeningBroadcasts();
+			await settle();
+			expect([...watches.keys()]).to.deep.equal([opening.id]);
 			expect(node.forceCloseChannel(channel, Buffer.alloc(22))).to.deep.equal({
 				ok: true,
 				commitmentTxid: undefined
 			});
 			expect(voided).to.deep.equal([opening.id]);
 			expect(errors).to.deep.equal([]);
+			expect([...watches.keys()]).to.deep.equal([]);
 			expect(node.listChannels()).to.deep.equal([]);
 			expect(node.getChannel(channel)).to.equal(undefined);
 			expect(bindProbe(store, opening.coin)).to.equal('binds');

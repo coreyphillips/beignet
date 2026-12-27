@@ -494,9 +494,29 @@ export class FinalOpeningTransport {
 		)
 			return false;
 		this.closed(session.peer, id);
-		if (connected) this.sendAbort(session.peer, id);
+		if (connected)
+			try {
+				this.sendAbort(session.peer, id);
+			} catch {
+				// The end is on disk: the peer's next reestablish is answered with it.
+			}
 		this.abandoned?.(candidate, reason);
 		return true;
+	}
+
+	/**
+	 * The peer has dropped the opening. Without our witness it can never
+	 * confirm; once that has left, the opening stands. An echo of our refusal
+	 * of a fee replacement ends nothing.
+	 */
+	private peerAborted(peer: string, id: string, payload: Buffer): boolean {
+		const { storage } = this.runtime;
+		return (
+			!this.connections.get(id)?.openingRbfRefused &&
+			storage.loadFinalOpeningSession(id)?.peer === peer &&
+			!storage.loadFinalLocalTxSignatures(id) &&
+			this.abandon(id, abortReason(payload), true)
+		);
 	}
 
 	private sendAbort(peer: string, id: string): void {
@@ -566,7 +586,10 @@ export class FinalOpeningTransport {
 				if (result !== 'unspent')
 					throw new Error('Opening input is not verified unspent');
 			}
-			if (storage.loadFinalDaemonOpening(id)?.exitToBroadcast)
+			if (
+				storage.loadFinalDaemonOpening(id)?.exitToBroadcast ||
+				storage.finalOpeningAbandoned(id)
+			)
 				throw new Error('Asset opening is closing');
 			const stacks = await dualFunding.signFunding(
 				candidate,
@@ -1025,6 +1048,12 @@ export class FinalOpeningTransport {
 	}
 
 	queue(peer: string, id: string, message?: IFinalOpeningMessage): void {
+		// Taken at receipt: behind a running task, our witness could leave first.
+		if (
+			message?.type === MessageType.TX_ABORT &&
+			this.peerAborted(peer, id, message.payload)
+		)
+			return;
 		this.enqueue(peer, id, message, false);
 	}
 	private enqueue(
@@ -1099,14 +1128,6 @@ export class FinalOpeningTransport {
 						return;
 					}
 				}
-				// The peer has dropped the opening. Without our witness it can never
-				// confirm; once that has left, the opening stands.
-				if (
-					message?.type === MessageType.TX_ABORT &&
-					!opening.funding &&
-					this.abandon(id, abortReason(message.payload), true)
-				)
-					return;
 				const activeUpdate =
 					update &&
 					(update.pending ||

@@ -23,6 +23,7 @@ import {
 	releaseSlots,
 	TRANSCRIPT_CHANGED
 } from './helpers/conversion-input-release';
+import { boundParticipant } from './helpers/final-opening-signing';
 import {
 	fundReadyPair,
 	generateSide,
@@ -80,8 +81,10 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 			a.close();
 			a = SqliteStorage.openFinalWallet(path.join(dir, 'a'), alice.binding);
 		};
-		const session = (): ReturnType<SqliteStorage['finalSpliceSession']> =>
-			a.finalSpliceSession(id, alice.root);
+		const session = (
+			channel = id
+		): ReturnType<SqliteStorage['finalSpliceSession']> =>
+			a.finalSpliceSession(channel, alice.root);
 		const attemptKey = (n: number): string =>
 			'wallet-release/splice/' +
 			id +
@@ -108,8 +111,8 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 			b.close();
 		});
 
-		function begin(): void {
-			session().begin(true, {
+		function begin(channel = id): void {
+			session(channel).begin(true, {
 				localDelta: '10000',
 				feeBudget: '500',
 				feerate: 253,
@@ -204,6 +207,61 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 			expect(releaseSlots(a)).to.deep.equal([attemptKey(0)]);
 			expect(bindProbe(a, outpoint())).to.equal(BOUND);
 			abort();
+			expect(bindProbe(a, outpoint())).to.equal('binds');
+		});
+
+		it('completes a cut off release while another channel holds the coin', () => {
+			spliceIn('refuses');
+			sinon
+				.stub(deviceOf(a), 'releaseFundingInputs')
+				.throws(new Error('device cut off'));
+			abort();
+			sinon.restore();
+			const carol = generateSide();
+			const c = SqliteStorage.createFinalWallet(
+				path.join(dir, 'c'),
+				carol.binding
+			);
+			try {
+				begin(
+					fundReadyPair(
+						a,
+						c,
+						boundParticipant(alice.root, 2, alice.binding),
+						carol
+					)
+				);
+			} finally {
+				c.close();
+			}
+			expect([...a.loadFinalSpliceWalletOutpoints()]).to.deep.equal([
+				outpoint()
+			]);
+			reopen();
+			expect(releaseSlots(a)).to.deep.equal([attemptKey(0)]);
+			expect(bindProbe(a, outpoint())).to.equal('binds');
+		});
+
+		it('frees an adopted splice a reorg undid, once a close of its parent is 6 blocks deep', () => {
+			const close = Transaction.fromBuffer(a.loadFinalOpeningExit(id)!);
+			spliceIn('signs');
+			session().next();
+			const child = Transaction.fromHex(
+				a.loadFinalSpliceAttempts(id)[0].funded!
+			).getId();
+			const theirs = b.finalSpliceSession(id, bob.root);
+			theirs.next();
+			theirs.receive(session().lock(child)!);
+			session().receive(theirs.lock(child)!);
+			expect(session().next(undefined, child)?.adopted).to.equal(child);
+			const manager = managerOf(a, alice);
+			report(manager, id, close, CLOSE_HEIGHT + 4);
+			expect(bindProbe(a, outpoint())).to.equal(BOUND);
+			expect([...a.loadFinalSpliceWalletOutpoints()]).to.deep.equal([
+				outpoint()
+			]);
+			report(manager, id, close, CLOSE_HEIGHT + 5);
+			expect([...a.loadFinalSpliceWalletOutpoints()]).to.deep.equal([]);
 			expect(bindProbe(a, outpoint())).to.equal('binds');
 		});
 

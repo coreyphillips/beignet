@@ -1565,6 +1565,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						Buffer.from(candidate.channelId, 'hex'),
 						hash
 					);
+					this.assetOpening?.funded(candidate.channelId);
 				},
 				(id, reason) => this.emitContained('error', id, reason),
 				(peer) => {

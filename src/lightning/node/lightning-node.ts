@@ -7642,6 +7642,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					channelId: channelId.toString('hex'),
 					reason
 				});
+				this.chainWatcher?.removeWatchedFunding(channelId);
 				this.emit('channel:voided', { channelId });
 			}
 		);

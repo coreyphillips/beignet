@@ -59,7 +59,11 @@ export class AssetOpeningCoordinator {
 		private readonly error: (peer: string, id: Buffer, reason: string) => void
 	) {
 		for (const id of runtime.storage.listAssetOpenStages()) {
-			if (runtime.storage.loadFinalOpeningSession(id)) continue;
+			if (runtime.storage.loadFinalOpeningSession(id)) {
+				// A stop before the host's answer left the stage open.
+				if (runtime.storage.finalOpeningAbandoned(id)) this.abandoned(id);
+				continue;
+			}
 			const raw = runtime.storage.loadAssetOpenStage(id, 'start');
 			if (!raw) throw new Error('Missing asset opening restart terms');
 			const session = this.make(
@@ -164,42 +168,53 @@ export class AssetOpeningCoordinator {
 			const start = JSON.parse(raw.toString()) as IAssetOpeningStart;
 			if (start.peer !== peer) continue;
 			if (this.runtime.storage.finalOpeningAbandoned(id)) {
-				// A stop before the host's answer left the stage open.
-				if (!this.sessions.has(id)) this.sessions.set(id, this.make(start));
 				this.abandoned(id);
 				continue;
 			}
-			if (
-				this.runtime.storage.loadFinalFundingTransaction(id) ||
-				this.runtime.storage.loadFinalOpeningExit(id)
-			) {
-				this.sessions.get(id)?.detach();
-				this.runtime.storage.saveAssetOpenStage(
-					id,
-					'finished',
-					Buffer.alloc(0)
-				);
-				this.sessions.delete(id);
-				continue;
-			}
+			if (this.retire(id)) continue;
 			let s = this.sessions.get(id);
 			if (!s) {
 				s = this.make(start);
 				if (s.id !== id) throw new Error('Invalid saved opening identity');
 				this.sessions.set(id, s);
 			}
+			// Our exit holds the peer's commitment signature, so the peer has
+			// admitted the opening too and misses nothing of the stage.
+			if (this.runtime.storage.loadFinalOpeningExit(id)) continue;
 			if (this.runtime.storage.loadFinalOpeningSession(id)) s.replayAdmitted();
 			else s.resume();
 		}
 	}
 
-	/**
-	 * A remembered opening ended unsigned. The host hears it only while the
-	 * stage still holds the opening's terms, which are dropped once this side
-	 * has its exit and the peer sends on.
-	 */
+	/** A remembered opening ended unsigned: the host hears it, with the stage's terms. */
 	abandoned(id: string): void {
-		this.sessions.get(id)?.abandonAdmitted();
+		let s = this.sessions.get(id);
+		if (!s) {
+			// A restart leaves an admitted opening's stage without a session.
+			const raw = this.runtime.storage.loadAssetOpenStage(id, 'start');
+			if (!raw) return;
+			s = this.make(JSON.parse(raw.toString()) as IAssetOpeningStart);
+			this.sessions.set(id, s);
+		}
+		s.abandonAdmitted();
+	}
+
+	/** The funding is signed by both sides. */
+	funded(id: string): void {
+		if (this.sessions.has(id)) this.retire(id);
+	}
+
+	/**
+	 * Finish the stage once our funding witness exists. Until then the opening
+	 * can still be abandoned, which the host hears with the stage's terms.
+	 */
+	private retire(id: string): boolean {
+		const { storage } = this.runtime;
+		if (!storage.loadFinalLocalTxSignatures(id)) return false;
+		this.sessions.get(id)?.detach();
+		storage.saveAssetOpenStage(id, 'finished', Buffer.alloc(0));
+		this.sessions.delete(id);
+		return true;
 	}
 
 	custom(peer: string, subtype: number, raw: Buffer): void {
@@ -223,18 +238,7 @@ export class AssetOpeningCoordinator {
 				this.runtime.storage.finalOpeningAbandoned(id)
 			)
 				return false;
-			if (
-				this.runtime.storage.loadFinalFundingTransaction(id) ||
-				this.runtime.storage.loadFinalOpeningExit(id)
-			) {
-				s.detach();
-				this.runtime.storage.saveAssetOpenStage(
-					id,
-					'finished',
-					Buffer.alloc(0)
-				);
-				this.sessions.delete(id);
-			}
+			this.retire(id);
 			return false;
 		}
 		if (

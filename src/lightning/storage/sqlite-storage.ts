@@ -457,11 +457,6 @@ const PLAIN_TYPE_WITHOUT_ALIAS = '0100000000000000000000';
 const ASSET_DUST_LIMIT = Number(AUXILIARY_CHANNEL_DUST_LIMIT);
 const copyJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
-/** A channel's funding output, as one key. */
-function spliceParent(channelId: string, outpoint: string): string {
-	return channelId + '/' + outpoint;
-}
-
 function parentOutpoint(funding: IFinalFundingReference): string {
 	return (
 		Transaction.fromHex(funding.fundingTxHex).getId() +
@@ -1395,13 +1390,7 @@ export class SqliteStorage implements IStorageBackend {
 		tolerant?: boolean;
 		report?: (text: string) => void;
 	}): Set<string> {
-		return this.finalWalletOutpoints(options);
-	}
-	private finalWalletOutpoints(
-		options?: { tolerant?: boolean; report?: (text: string) => void },
-		closing?: string
-	): Set<string> {
-		const reserved = this.spliceWalletOutpoints(closing);
+		const reserved = this.spliceWalletOutpoints();
 		if (this.supportsAssetConversion)
 			this.addConversionReservations(reserved, options);
 		return reserved;
@@ -1488,13 +1477,11 @@ export class SqliteStorage implements IStorageBackend {
 		).map((r) => r.id);
 	}
 
-	/** `closing`, a `spliceParent`, is left out as if its close were on record. */
-	private spliceWalletOutpoints(closing?: string): Set<string> {
+	private spliceWalletOutpoints(): Set<string> {
 		const reserved = new Set<string>();
 		const closed =
 			(id: string) =>
 			(parent: string): boolean =>
-				closing === spliceParent(id, parent) ||
 				this.spliceParentClosed(id, parent);
 		if (this.assetSpliceWallet) {
 			for (const c of this.loadFinalOpenings()) {
@@ -1522,13 +1509,13 @@ export class SqliteStorage implements IStorageBackend {
 		// The current era's attempts hold every input a plain splice still
 		// reserves (#2151 Step 5c2a, section 2): a conversion requires no
 		// pending splice, so an earlier era holds only adopted attempts, whose
-		// inputs are spent, and aborted ones, which reserve nothing.
+		// inputs are spent, and aborted ones, which reserve nothing. A close of
+		// the parent ends an adopted attempt too: a reorg can undo its splice.
 		for (const c of this.loadFinalOpenings()) {
 			for (const a of this.readFinalSpliceAttempts(c.channelId)) {
 				if (
 					a.aborted !== undefined ||
-					(!a.adopted &&
-						a.intent.inputs.length &&
+					(a.intent.inputs.length &&
 						closed(c.channelId)(parentOutpoint(a.intent.parent)))
 				)
 					continue;
@@ -6280,32 +6267,62 @@ export class SqliteStorage implements IStorageBackend {
 	 * Release the wallet inputs of every aborted plain splice attempt of
 	 * `ids`, once per attempt. The parser takes no abort after this side's
 	 * witness left, so its row is the proof that none did. An outpoint another
-	 * attempt still holds stays bound until that attempt's own end. A failure
-	 * leaves the inputs bound, which is safe, and the next start completes it.
+	 * holder of the same family has stays bound until that one's own end. A
+	 * failure leaves the inputs bound, which is safe, and the next start
+	 * completes it.
 	 */
 	private releaseAbortedSpliceInputs(ids: readonly string[]): void {
 		const authority = this.openingAuthority;
 		if (!authority) return;
-		let held: Set<string> | undefined;
 		for (const id of ids)
 			try {
-				for (const a of this.spliceScopeAttempts(id)) {
+				const attempts = this.spliceScopeAttempts(id);
+				for (const a of attempts) {
 					if (a.aborted === undefined || !a.intent.inputs.length) continue;
 					const key = spliceAttemptReleaseKey(
 						id,
 						a.intent.localFundingKeyIndex
 					);
 					if (authority.fundingInputsReleased(key)) continue;
-					const holds = (held ??= this.loadFinalSpliceWalletOutpoints());
+					const parent = parentOutpoint(a.intent.parent);
+					const held = this.spliceFamilyHolds(id, parent, attempts);
 					authority.releaseFundingInputs(
 						key,
-						spliceIntentOutpoints(a).filter((o): boolean => !holds.has(o)),
-						spliceFamily(id, parentOutpoint(a.intent.parent))
+						spliceIntentOutpoints(a).filter((o): boolean => !held.has(o)),
+						spliceFamily(id, parent)
 					);
 				}
 			} catch {
 				// This channel's inputs stay bound until a later start.
 			}
+	}
+
+	/**
+	 * The outpoints still held under the family of `parent`: by a splice of it,
+	 * or by a conversion of it, which binds to the same family. Another
+	 * channel's hold does not count. It needs a family of its own, and this
+	 * binding is what stands in its way.
+	 */
+	private spliceFamilyHolds(
+		channelId: string,
+		parent: string,
+		attempts: readonly IFinalSpliceAttempt[]
+	): Set<string> {
+		const held = new Set<string>();
+		for (const a of attempts)
+			if (
+				a.aborted === undefined &&
+				a.intent.inputs.length &&
+				parentOutpoint(a.intent.parent) === parent
+			)
+				for (const o of spliceIntentOutpoints(a)) held.add(o);
+		for (const c of this.finalConversions(channelId))
+			if (
+				!conversionInputsEnded(c) &&
+				c.parent.fundingTxid + ':' + c.parent.outputIndex === parent
+			)
+				for (const o of c.reserved ?? []) held.add(o);
+		return held;
 	}
 
 	/** The start pass, for a crash between an abort and its release. */
@@ -6342,7 +6359,7 @@ export class SqliteStorage implements IStorageBackend {
 		const inputs = new Map<string, Set<string>>();
 		const spliced = new Set<string>();
 		for (const a of this.spliceScopeAttempts(channelId)) {
-			if (a.aborted !== undefined || a.adopted) continue;
+			if (a.aborted !== undefined) continue;
 			const parent = parentOutpoint(a.intent.parent);
 			const held = inputs.get(parent) ?? new Set<string>();
 			for (const o of spliceIntentOutpoints(a)) held.add(o);
@@ -6372,14 +6389,10 @@ export class SqliteStorage implements IStorageBackend {
 				this.spliceParentClosed(channelId, parent)
 			)
 				continue;
-			const held = this.finalWalletOutpoints(
-				undefined,
-				spliceParent(channelId, parent)
-			);
 			const [txid, index] = parent.split(':');
 			authority.releaseFundingInputs(
 				spliceParentReleaseKey(channelId, txid, Number(index)),
-				[...own].filter((o): boolean => !held.has(o)),
+				[...own],
 				spliceFamily(channelId, parent)
 			);
 		}

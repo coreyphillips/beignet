@@ -20,6 +20,7 @@ import {
 	encodeOpenChannel2Message,
 	encodeAcceptChannel2Message
 } from '../../src/lightning/message/dual-funding';
+import { MessageType } from '../../src/lightning/message/types';
 import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { alice, bob } from './helpers/final-opening-signing';
@@ -134,42 +135,89 @@ describe('Offline asset opening terms', () => {
 		}
 	});
 
-	it('tells the host of a remembered opening abandoned unsigned, and finishes its stage instead of replaying it (#2311)', async () => {
-		const { id, start } = terms(Date.now() + 60000);
-		const told: string[] = [];
-		const host = {
-			abandon: async (ctx: { attempt: Buffer }) => {
-				told.push(ctx.attempt.toString('hex'));
-			}
-		} as unknown as IAuxiliaryDualFunding;
-		db.saveAssetOpenStage(id, 'start', Buffer.from(JSON.stringify(start)));
-		// Remembered and abandoned, before a stop lost the host's answer.
-		sinon.stub(db, 'loadFinalOpeningSession').returns({} as never);
-		sinon.stub(db, 'finalOpeningAbandoned').returns(true);
-		const coordinator = new AssetOpeningCoordinator(
-			{ storage: db, root: alice.root },
-			host,
-			() => {
-				throw new Error('Unexpected replay');
-			},
-			async () => false,
-			() => {
-				throw new Error('Unexpected opening admission');
-			},
-			() => undefined
-		);
-		try {
-			for (let i = 0; i < 2; i++) {
-				coordinator.reconnect(bob.binding.nodeId);
-				await new Promise<void>((done) => setImmediate(done));
-				expect(told).to.deep.equal([id]);
-				expect(db.listAssetOpenStages()).to.deep.equal([]);
-				expect(coordinator.pending(id)).to.equal(false);
-			}
-		} finally {
+	describe('of a remembered opening (#2311)', () => {
+		let id: string, told: string[], coordinator: AssetOpeningCoordinator;
+		const peer = bob.binding.nodeId;
+		const settle = (): Promise<void> =>
+			new Promise((done) => setImmediate(done));
+		const start = (): AssetOpeningCoordinator =>
+			new AssetOpeningCoordinator(
+				{ storage: db, root: alice.root },
+				{
+					abandon: async (ctx: { attempt: Buffer }) => {
+						told.push(ctx.attempt.toString('hex'));
+					}
+				} as unknown as IAuxiliaryDualFunding,
+				() => {
+					throw new Error('Unexpected replay');
+				},
+				async () => false,
+				() => {
+					throw new Error('Unexpected opening admission');
+				},
+				() => undefined
+			);
+		beforeEach(() => {
+			const opening = terms(Date.now() + 60000);
+			id = opening.id;
+			told = [];
+			db.saveAssetOpenStage(
+				id,
+				'start',
+				Buffer.from(JSON.stringify(opening.start))
+			);
+			sinon.stub(db, 'loadFinalOpeningSession').returns({} as never);
+		});
+		afterEach(() => {
 			coordinator.destroy();
 			sinon.restore();
+		});
+		async function expectTold(): Promise<void> {
+			await settle();
+			expect(told).to.deep.equal([id]);
+			expect(db.listAssetOpenStages()).to.deep.equal([]);
+			expect(coordinator.pending(id)).to.equal(false);
 		}
+
+		it('tells the host at the next start of one abandoned before a stop, with the peer away', async () => {
+			sinon.stub(db, 'finalOpeningAbandoned').returns(true);
+			coordinator = start();
+			await expectTold();
+			coordinator.reconnect(peer);
+			await expectTold();
+		});
+
+		it('tells the host of one abandoned after a restart, with the peer away', async () => {
+			coordinator = start();
+			coordinator.abandoned(id);
+			await expectTold();
+		});
+
+		it('keeps the terms past the exit, until our funding witness exists', async () => {
+			sinon.stub(db, 'loadFinalOpeningExit').returns(Buffer.of(1));
+			coordinator = start();
+			coordinator.reconnect(peer);
+			coordinator.handle(
+				peer,
+				MessageType.TX_SIGNATURES,
+				Buffer.from(id, 'hex')
+			);
+			expect(db.listAssetOpenStages()).to.deep.equal([id]);
+			coordinator.abandoned(id);
+			await expectTold();
+		});
+
+		it('drops the terms once our funding witness exists', async () => {
+			coordinator = start();
+			sinon.stub(db, 'loadFinalOpeningExit').returns(Buffer.of(1));
+			coordinator.reconnect(peer);
+			sinon.stub(db, 'loadFinalLocalTxSignatures').returns(Buffer.of(1));
+			coordinator.funded(id);
+			expect(db.listAssetOpenStages()).to.deep.equal([]);
+			expect(coordinator.pending(id)).to.equal(false);
+			await settle();
+			expect(told).to.deep.equal([]);
+		});
 	});
 
 	it('checks the deadline when a host returns even before the expiry timer runs', async () => {
