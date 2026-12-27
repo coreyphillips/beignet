@@ -9,6 +9,7 @@ import {
 	type AssetSpliceExitEvent,
 	type IAssetSpliceExitProofs
 } from '../storage/asset-splice-exit-proofs';
+import { rememberedAssetUpdate } from '../storage/asset-update-history';
 import type { IFinalJournalHead } from '../storage/final-device-journal';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalFundingReference } from './final-splice-candidate';
@@ -105,6 +106,8 @@ interface Entry {
 	sent?: string;
 	/** The import in flight, and the asks its burst of crossing observations made, this one included (#2344). */
 	importing?: { block: string; pending: Promise<void>; attempt: number };
+	/** An update ended with both locks on record and this splice not adopted yet (#2346). */
+	adopting?: boolean;
 }
 const key = (channel: string, txid: string) => channel + '/' + txid;
 /** Lookups of one observation when each fails only because the tip moved (#2286). */
@@ -302,7 +305,13 @@ export class AssetSpliceConfirmationCoordinator {
 					if (!sample.current())
 						throw new Error('Asset splice chain observation expired');
 				},
-				() => !this.store.assetSpliceUpdateHead(id).inProgress
+				// A round only sent does not hold the adoption: its layout can be
+				// lost, and a peer that adopted meanwhile needs us to adopt too.
+				() => !this.store.assetSpliceUpdateHead(id).inProgress,
+				// The peer signs a round we sent on both fundings, since it has
+				// no lock of ours. Locking now would adopt the splice under that
+				// round. The round's end, or the next check, asks again.
+				() => !this.roundSent(id)
 			)
 		};
 		this.entries.set(k, entry);
@@ -414,6 +423,32 @@ export class AssetSpliceConfirmationCoordinator {
 			!!entry?.verified &&
 			entry.verified.ticket === entry.ticket &&
 			this.hasCurrentInclusion(id, txid, height)
+		);
+	}
+	/**
+	 * Whether an update ended with both locks of this mined splice on record
+	 * and our own adoption still to come (#2346). The peer can have adopted it
+	 * already and sign the next round on the splice alone. A round that starts
+	 * on different fundings on each side never ends, so none starts until we
+	 * adopt it too. A round sent or in progress, begun while the splice was out
+	 * of its block, goes on.
+	 */
+	awaitsAdoption(id: string, txid: string): boolean {
+		const e = this.entries.get(key(id, txid));
+		return (
+			!!e?.adopting &&
+			!!e.sample &&
+			!e.lock.state().adopted &&
+			!this.store.assetSpliceUpdateHead(id).inProgress &&
+			!this.roundSent(id)
+		);
+	}
+	/** Whether a round of ours is out that the peer has not acknowledged: the head reads none in progress until then. */
+	private roundSent(id: string): boolean {
+		const head = this.store.assetSpliceUpdateHead(id);
+		return (
+			!head.inProgress &&
+			!!rememberedAssetUpdate(this.store, id, head.nextNumber)?.entry.origin
 		);
 	}
 	status(id: string, txid: string) {
@@ -622,7 +657,9 @@ export class AssetSpliceConfirmationCoordinator {
 		current: () => boolean,
 		proveMempoolParent?: AssetSpliceParentLookup,
 		/** What a scan read. Absent when its sample is proved again. */
-		unspent?: boolean
+		unspent?: boolean,
+		/** Told when the chain lookup is done and only the wallet's steps are left. */
+		asked?: () => void
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !current()) return;
@@ -715,6 +752,7 @@ export class AssetSpliceConfirmationCoordinator {
 			e.verified = undefined;
 			return this.reportRecovery(id);
 		}
+		asked?.();
 		try {
 			await e.lock.observe(anchor).catch((error): never => {
 				if (fresh()) e.verified = undefined;
@@ -747,9 +785,19 @@ export class AssetSpliceConfirmationCoordinator {
 			await this.observe(id, txid, sample.height, sample.prove, sample.current);
 		return true;
 	}
-	/** Complete a crossing lock only after the update batch and its revocations are durable. */
-	async retry(id: string): Promise<void> {
+	/**
+	 * Complete a crossing lock only after the update batch and its revocations
+	 * are durable. `asked` is told once only the wallet's answers are left,
+	 * which may never come (#2346), and `ended` at each check's own end, proved
+	 * or not.
+	 */
+	async retry(
+		id: string,
+		asked?: () => void,
+		ended?: (txid: string) => void
+	): Promise<void> {
 		if (this.store.assetSpliceUpdateHead(id).inProgress) return;
+		const checks: Promise<void>[] = [];
 		for (const e of this.entries.values()) {
 			if (e.terms.channelId !== id) continue;
 			const lock = e.lock.state();
@@ -760,16 +808,27 @@ export class AssetSpliceConfirmationCoordinator {
 				(lock.adopted && e.imported && !lock.needsReconciliation)
 			)
 				continue;
+			if (lock.localLocked && !lock.adopted) e.adopting = true;
 			const sample = e.sample;
-			if (sample?.current())
-				await this.observe(
+			if (!sample?.current()) continue;
+			// The next splice's lookup does not wait for this one's wallet.
+			await new Promise<void>((resolve) => {
+				const check = this.observe(
 					id,
 					e.terms.txid,
 					sample.height,
 					sample.prove,
-					sample.current
-				);
+					sample.current,
+					undefined,
+					undefined,
+					resolve
+				).finally(() => ended?.(e.terms.txid));
+				checks.push(check);
+				check.then(resolve, () => resolve());
+			});
 		}
+		asked?.();
+		await Promise.all(checks);
 	}
 	/**
 	 * Prove each of the peer's splices again, in turn. `ended` is told at

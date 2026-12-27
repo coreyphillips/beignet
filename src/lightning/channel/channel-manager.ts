@@ -13584,6 +13584,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// that gives none, the pending block below.
 		const funding = store!.loadAssetSpliceFundingInfo(id);
 		if (funding.reconciliation || funding.awaitingImport) return;
+		if (
+			funding.pending.some(
+				({ candidate }): boolean =>
+					!!this.assetSpliceConfirmation?.awaitsAdoption(
+						id,
+						candidate.fundingTxid
+					)
+			)
+		)
+			return;
 		const adopted =
 			record &&
 			funding.active?.candidate.fundingTxid ===
@@ -13694,8 +13704,34 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 		this.finalSplice.start(hex, plan);
 	}
+	/**
+	 * A settled update's retry of the channel's deferred locks. The channel's
+	 * update queue waits for this, so it resolves once only the wallet's
+	 * answers are left: one that never comes must not hold the queue (#2346).
+	 * The rest runs on, and what the answer opens goes at that answer. Never
+	 * rejects: the update is durable, so a failure is reported here.
+	 */
 	async retryAssetSpliceLocks(channelId: string): Promise<void> {
-		await this.assetSpliceConfirmation?.retry(channelId);
+		await new Promise<void>((resolve) => {
+			this.retryAssetSpliceLocksToEnd(channelId, resolve)
+				.catch((error: unknown): void =>
+					this.emitContained(
+						'error',
+						Buffer.from(channelId, 'hex'),
+						error instanceof Error ? error.message : String(error)
+					)
+				)
+				.finally(resolve);
+		});
+	}
+	/** `asked` is told once only the wallet's answers are left. */
+	private async retryAssetSpliceLocksToEnd(
+		channelId: string,
+		asked: () => void
+	): Promise<void> {
+		await this.assetSpliceConfirmation?.retry(channelId, asked, (txid): void =>
+			this.assetSpliceChecked(channelId, txid)
+		);
 		this.settleAssetSpliceDepth(channelId);
 		// An adopted splice's availability (#2187 Step 7, 7c, 1.4 (d); #2310).
 		this.assetFundingVerified(channelId);

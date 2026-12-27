@@ -853,7 +853,9 @@ export class AssetSpliceUpdateTransport {
 	 * A peer layout this side does not take now (#2187 Step 3a, 5.2), at the
 	 * intake or at a deferred admission (v1.1 MUST-1). A passing reason keeps
 	 * it: an expired funding sample, and with the payments pair a busy
-	 * funding. Otherwise it throws, after answering a lasting refusal with
+	 * funding. Without the pair a busy funding keeps it too while there is no
+	 * signing height, as during the wallet's import of a splice (#2346).
+	 * Otherwise it throws, after answering a lasting refusal with
 	 * `layout_refused` when the peer reads one (the pair, or a version 2
 	 * layout) and this side recorded and staged nothing of it there.
 	 */
@@ -868,7 +870,8 @@ export class AssetSpliceUpdateTransport {
 	): void {
 		if (
 			error instanceof AssetUpdateFundingUnavailable ||
-			(p.payments && error instanceof AssetUpdateFundingBusy)
+			(error instanceof AssetUpdateFundingBusy &&
+				(p.payments || !this.currentHeight(id)))
 		)
 			return;
 		const identity = digest.toString('hex');
