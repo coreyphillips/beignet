@@ -1,6 +1,7 @@
 import { strict as assert } from 'assert';
 import { Block, crypto, Transaction } from 'bitcoinjs-lib';
 import { AssetSpliceTipChangedError } from '../../src/lightning/chain/asset-splice-inclusion';
+import { ChainBackendUnavailableError } from '../../src/lightning/chain/chain-watcher';
 import { ElectrumBackend } from '../../src/lightning/chain/electrum-backend';
 
 const fundingHeight = 101;
@@ -204,6 +205,43 @@ describe('Electrum inclusion for an asset splice candidate', () => {
 		};
 		await assert.rejects(backend.getAssetSpliceInclusion(txid, fundingHeight));
 		assert.equal(lookups, 0);
+	});
+
+	it('throws a header or merkle read the server answered with an error as the chain being unavailable, its text unchanged, and a wrong position as before (#2383)', async () => {
+		const { txid, branch, server, backend } = fixture();
+		const unavailable =
+			(text: string): ((e: unknown) => boolean) =>
+			(e: unknown): boolean =>
+				e instanceof ChainBackendUnavailableError && e.message === text;
+		const correct = server.getBlockHex;
+		server.getBlockHex = async (): Promise<{
+			isErr: () => boolean;
+			value: string;
+		}> => ({ isErr: (): boolean => true, value: '' });
+		await assert.rejects(
+			backend.getAssetSpliceInclusion(txid, fundingHeight),
+			unavailable('Asset splice header unavailable')
+		);
+		server.getBlockHex = correct;
+		server.getTransactionMerkle = async (): Promise<unknown> => ({
+			error: true,
+			data: branch
+		});
+		await assert.rejects(
+			backend.getAssetSpliceInclusion(txid, fundingHeight),
+			unavailable('Asset splice transaction proof unavailable')
+		);
+		server.getTransactionMerkle = async (): Promise<unknown> => ({
+			error: false,
+			data: { ...branch, pos: 0 }
+		});
+		await assert.rejects(
+			backend.getAssetSpliceInclusion(txid, fundingHeight),
+			(e: unknown): boolean =>
+				!(e instanceof ChainBackendUnavailableError) &&
+				(e as Error).message ===
+					'Invalid asset splice transaction proof position'
+		);
 	});
 
 	it('requires the regtest backend and valid regtest work in every linked header', async () => {

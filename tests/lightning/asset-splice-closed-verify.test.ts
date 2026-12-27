@@ -29,7 +29,11 @@ import {
 } from '../../src/lightning/channel/channel-manager';
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
-import { TwoExitBackend } from './helpers/conversion-two-exits';
+import {
+	electrumOver,
+	HeaderChain,
+	TwoExitBackend
+} from './helpers/conversion-two-exits';
 
 const MINED = 20;
 const CLOSED = 23;
@@ -318,6 +322,37 @@ describe("a closed or restored channel's asset splice is not verified at every b
 			(): boolean => true
 		);
 		expect({ verifies, lookups }).to.deep.equal(once);
+	});
+
+	it('asks again at the next block, reporting nothing, after a header or a merkle read the server answered with an error on an open channel (#2383)', async () => {
+		// The engine's own lookup over headers that hold the splice at MINED.
+		const chain = new HeaderChain(MINED - 5);
+		chain.include(txid, MINED, tip);
+		const faults = { headers: 0, proofs: 0 };
+		const electrum = electrumOver(chain, faults);
+		backend.getAssetSpliceInclusion = (
+			t,
+			h,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			lookups++;
+			return electrum.getAssetSpliceInclusion(t, h, recovery);
+		};
+		await watch();
+		await peerLock();
+		expect(available(), 'adopted and imported').to.equal(true);
+		for (const fault of ['headers', 'proofs'] as const) {
+			faults[fault] = 1;
+			chain.extend(tip + 1);
+			expect(await block(), 'the failed ' + fault + ' read').to.deep.equal(
+				looked
+			);
+			expect(available(), 'until a lookup proves it').to.equal(false);
+			chain.extend(tip + 1);
+			expect(await block(), 'the next block').to.deep.equal(once);
+			expect(available()).to.equal(true);
+		}
+		expect(errors).to.deep.equal([]);
 	});
 
 	for (const [where, refusal] of [
