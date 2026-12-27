@@ -12,9 +12,10 @@ import {
 	verifyAssetSpliceInclusion,
 	type IAssetSpliceInclusionRecovery
 } from './asset-splice-inclusion';
+import { FundingBlockProofs } from './funding-block-proof';
 import { unansweredRead } from './unanswered-read';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
-import { checksElectrumHeaders } from '../storage/final-wallet-network';
+import { fundingProofRule } from '../storage/final-wallet-network';
 import * as bitcoin from 'bitcoinjs-lib';
 
 /** A get_merkle answer, in either the wrapped or the bare shape. */
@@ -109,6 +110,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	private _reconnectTimer: ReturnType<typeof setInterval> | null = null;
 	/** Timeout in ms for individual Electrum RPC calls (default 30s) */
 	readonly callTimeoutMs: number;
+	/** The proofs of fundings under the rules for real blocks. */
+	private readonly fundingProofs: FundingBlockProofs;
 	/** Consecutive reconnect failures — used for failover signaling */
 	private _consecutiveFailures = 0;
 	/** Threshold of consecutive failures before emitting failover request */
@@ -127,6 +130,10 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	) {
 		this.electrum = electrum;
 		this.callTimeoutMs = callTimeoutMs;
+		this.fundingProofs = new FundingBlockProofs(
+			(): Electrum => this.electrum,
+			callTimeoutMs
+		);
 		this.failoverThreshold = failoverThreshold;
 	}
 
@@ -714,8 +721,11 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	): Promise<IAssetSpliceAnchor> {
 		const source = this.electrum;
 		const network = source.electrumNetwork;
-		if (!checksElectrumHeaders(network))
+		const rule = fundingProofRule(this, network);
+		if (!rule)
 			throw new Error('Asset splice inclusion requires a regtest backend');
+		if (rule.realBlocks)
+			return this.fundingProofs.prove(txid, height, rule.headerFloor);
 		const generation = this.serverGeneration;
 		const tip = { ...source.getBlockHeader() };
 		let active = true;

@@ -36,9 +36,26 @@ export interface IFinalWalletNetwork {
 	/** Every key of the wallet is under m/1017'/coinType'. */
 	readonly coinType: number;
 	readonly electrumNetwork: `${EElectrumNetworks}`;
-	/** Whether the engine can check this network's block headers, which the proof of an asset funding needs. */
-	readonly checksHeaders: boolean;
+	/**
+	 * The easiest target a header may claim in the proof of an asset funding, in
+	 * the compact form of a header. Absent where the engine has no rule for
+	 * headers, so that no funding is proved there.
+	 */
+	readonly headerFloor?: number;
 }
+
+/** The target of every regtest header. */
+export const REGTEST_HEADER_TARGET = 0x207fffff;
+
+/**
+ * An eighth of the difficulty in force when this was written: eight times the
+ * target of block 981,792 (0x170238da, difficulty 126.67 T). A made-up header
+ * costs at least this much work. Every proof stops once the network's own
+ * difficulty is below it, so a release lowers it well before that; the largest
+ * fall from a peak so far is 45%, in 2021. A release may raise it only as far
+ * as the block of every funding still in use passes: today any since 697,536.
+ */
+const MAINNET_HEADER_FLOOR = 0x1711c6d0;
 
 const REGTEST: IFinalWalletNetwork = Object.freeze({
 	name: 'regtest',
@@ -46,7 +63,7 @@ const REGTEST: IFinalWalletNetwork = Object.freeze({
 	chainHash: REGTEST_CHAIN_HASH,
 	coinType: LnCoinType.REGTEST,
 	electrumNetwork: 'bitcoinRegtest',
-	checksHeaders: true
+	headerFloor: REGTEST_HEADER_TARGET
 });
 const MAINNET: IFinalWalletNetwork = Object.freeze({
 	name: 'mainnet',
@@ -54,7 +71,7 @@ const MAINNET: IFinalWalletNetwork = Object.freeze({
 	chainHash: BITCOIN_CHAIN_HASH,
 	coinType: LnCoinType.BITCOIN,
 	electrumNetwork: 'bitcoin',
-	checksHeaders: false
+	headerFloor: MAINNET_HEADER_FLOOR
 });
 const NETWORKS: readonly IFinalWalletNetwork[] = [
 	REGTEST,
@@ -64,16 +81,14 @@ const NETWORKS: readonly IFinalWalletNetwork[] = [
 		network: Network.TESTNET,
 		chainHash: TESTNET_CHAIN_HASH,
 		coinType: LnCoinType.TESTNET,
-		electrumNetwork: 'bitcoinTestnet',
-		checksHeaders: false
+		electrumNetwork: 'bitcoinTestnet'
 	}),
 	Object.freeze({
 		name: 'signet',
 		network: Network.SIGNET,
 		chainHash: SIGNET_CHAIN_HASH,
 		coinType: LnCoinType.SIGNET,
-		electrumNetwork: 'bitcoinSignet',
-		checksHeaders: false
+		electrumNetwork: 'bitcoinSignet'
 	})
 ];
 
@@ -176,6 +191,9 @@ export function turnOnMainnetRules(holder: object): void {
 	Object.defineProperty(holder, rulesKey, { value: true });
 }
 
+const rulesTurnedOn = (holder?: object): boolean =>
+	(holder as { [rulesKey]?: true } | undefined)?.[rulesKey] === true;
+
 /**
  * Whether a final wallet runs under mainnet's rules, asked of its store or
  * its chain backend: on every network but regtest, and on regtest where a
@@ -183,10 +201,7 @@ export function turnOnMainnetRules(holder: object): void {
  * admits two networks, as for finalNetworkOf.
  */
 export function underMainnetRules(holder?: object): boolean {
-	return (
-		finalNetworkOf(holder) !== REGTEST ||
-		(holder as { [rulesKey]?: true } | undefined)?.[rulesKey] === true
-	);
+	return finalNetworkOf(holder) !== REGTEST || rulesTurnedOn(holder);
 }
 
 /** Give a wallet's chain backend the network and the rules of its store, so the two cannot disagree. */
@@ -204,11 +219,38 @@ export function isFinalChainHash(hash: Buffer): boolean {
 	);
 }
 
-/** Whether the engine can check the headers an Electrum server of this network serves. */
-export function checksElectrumHeaders(electrumNetwork: string): boolean {
-	return NETWORKS.some(
-		(n): boolean => n.electrumNetwork === electrumNetwork && n.checksHeaders
+/** How a chain backend proves an asset funding. */
+export interface IFundingProofRule {
+	/** By the rules for real blocks, or by regtest's own. */
+	realBlocks: boolean;
+	headerFloor: number;
+}
+
+/**
+ * The rule for the backend's Electrum network, or undefined where no funding
+ * is proved: a network that no final wallet may run on, one without a floor,
+ * or another than its wallet's.
+ */
+export function fundingProofRule(
+	backend: object,
+	electrumNetwork: string
+): IFundingProofRule | undefined {
+	const network = NETWORKS.find(
+		(n): boolean => n.electrumNetwork === electrumNetwork
 	);
+	const bound = (backend as { [networkKey]?: IFinalWalletNetwork })[networkKey];
+	if (
+		!network?.headerFloor ||
+		!admitsFinalNetwork(6, network.name) ||
+		(bound && bound !== network)
+	)
+		return undefined;
+	return {
+		// Not underMainnetRules, which has no answer for a backend that was never
+		// bound to a store once the gate admits two networks.
+		realBlocks: network !== REGTEST || rulesTurnedOn(backend),
+		headerFloor: network.headerFloor
+	};
 }
 
 export function finalNodeKeys(
