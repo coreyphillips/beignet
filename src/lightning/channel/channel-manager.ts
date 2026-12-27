@@ -257,7 +257,10 @@ import {
 	buildAnchorScript
 } from '../script/anchor';
 import type { IFundingProvider, IChannelInfo } from '../node/types';
-import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate';
+import {
+	finalOpeningWalletOutpoints,
+	type IFinalOpeningCandidate
+} from '../storage/final-opening-candidate';
 import {
 	canSelectDualFundingInputs,
 	releaseInputPledgesBestEffort,
@@ -1562,6 +1565,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						Buffer.from(candidate.channelId, 'hex'),
 						hash
 					);
+					this.assetOpening?.funded(candidate.channelId);
 				},
 				(id, reason) => this.emitContained('error', id, reason),
 				(peer) => {
@@ -1642,7 +1646,24 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						return false;
 					}
 				},
-				(id): void => this.assetSpliceGateOpened(id)
+				(id): void => this.assetSpliceGateOpened(id),
+				(candidate, reason): void => {
+					this.assetOpening?.abandoned(candidate.channelId);
+					releaseInputPledgesBestEffort(
+						this.fundingProvider,
+						[...finalOpeningWalletOutpoints([candidate])].map(
+							(o): { txid: string; vout: number } => {
+								const [txid, vout] = o.split(':');
+								return { txid, vout: Number(vout) };
+							}
+						)
+					);
+					this.emitContained(
+						'opening:abandoned',
+						Buffer.from(candidate.channelId, 'hex'),
+						reason
+					);
+				}
 			);
 			const host = config.auxiliaryChannels?.dualFunding;
 			const recovery = config.finalOpening.storage.canRecoverAssetSplice;
@@ -2385,8 +2406,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * put the candidate where the close was leaves it stale. Never throws;
 	 * `handleFundingSpent`'s answer is unchanged.
 	 */
-	private parentCloseReported(id: string, blockHeight: number): void {
+	private parentCloseReported(
+		id: string,
+		blockHeight: number,
+		txid: string,
+		spends: readonly string[]
+	): void {
 		if (blockHeight <= 0) return;
+		this.releaseClosedSplices(id, blockHeight, txid, spends);
 		try {
 			// A stale report counts nothing: the next block's scan, which
 			// starts at the new tip, reports again.
@@ -2412,6 +2439,34 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			});
 		} catch {
 			// Contained: the next report tries again.
+		}
+	}
+
+	/**
+	 * The same report ends every splice of an output the close spent, at the
+	 * same depth (#2311): none can confirm, so their wallet inputs are free.
+	 */
+	private releaseClosedSplices(
+		id: string,
+		blockHeight: number,
+		txid: string,
+		spends: readonly string[]
+	): void {
+		try {
+			if (
+				reportCurrent(this) === false ||
+				this._currentBlockHeight - blockHeight + 1 < SPLICE_CONFLICT_DEPTH
+			)
+				return;
+			const storage = this.config.finalOpening?.storage;
+			if (storage)
+				finalBranchReaders(storage)?.releaseClosedSpliceInputs(
+					id,
+					txid,
+					spends
+				);
+		} catch {
+			// Contained: the inputs stay bound and the next report tries again.
 		}
 	}
 
@@ -7210,6 +7265,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (storage && finalSession) {
 			let exit: Buffer;
 			try {
+				// Unsigned, it has nothing to broadcast and can only be dropped.
+				if (this.finalTransport?.abandon(idHex, 'Opening closed locally'))
+					return { ok: true, actions: [] };
 				exit = this.requestFinalExit(idHex, finalSession.peer);
 			} catch (err) {
 				return {
@@ -7623,7 +7681,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.finalTransport?.assetFundingSpendable(channelIdHex, false);
 					// A close of the released candidate's parent 6 deep ends the
 					// conversion (#2151 Step 6c2, v1.1 item 2).
-					this.parentCloseReported(channelIdHex, blockHeight);
+					this.parentCloseReported(
+						channelIdHex,
+						blockHeight,
+						spendingTx.getId(),
+						spends
+					);
 				}
 				return [];
 			}
@@ -7685,7 +7748,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				this.finalTransport?.fundingDepth(channelIdHex, false);
 				// A close of the released candidate's parent 6 deep ends the
 				// conversion (#2151 Step 6c2, v1.1 item 2).
-				this.parentCloseReported(channelIdHex, blockHeight);
+				this.parentCloseReported(channelIdHex, blockHeight, txid, spends);
 			}
 			return [];
 		}
@@ -15457,7 +15520,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (!storage) return [];
 		const opening = id && storage.loadFinalDaemonOpening(id.toString('hex'));
 		const openings = id
-			? opening
+			? opening &&
+			  (opening.funding ||
+					!storage.finalOpeningAbandoned(opening.candidate.channelId))
 				? [opening]
 				: []
 			: storage.loadFinalDaemonOpenings();

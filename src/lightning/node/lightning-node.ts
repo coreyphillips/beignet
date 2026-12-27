@@ -7633,6 +7633,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		);
 
+		// A final opening ended before this side signed it. Its record stays:
+		// the peer's reconnect is answered from it.
+		this.channelManager.on(
+			'opening:abandoned',
+			(channelId: Buffer, reason: string) => {
+				this.emitStructuredLog('channel', 'open_abandoned', {
+					channelId: channelId.toString('hex'),
+					reason
+				});
+				this.chainWatcher?.removeWatchedFunding(channelId);
+				this.emit('channel:voided', { channelId });
+			}
+		);
+
 		// The manager abandoned an unfunded open outright (a v2 RBF
 		// renegotiation dropped on disconnect): its row must go with it, or
 		// the next restart restores a channel the manager already removed.

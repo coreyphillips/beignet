@@ -43,6 +43,28 @@ export function finalSpliceWalletFamily(
 	).toString('hex');
 }
 
+/** The release key of a plain splice attempt that ended before its witness left. */
+export function spliceAttemptReleaseKey(
+	channelId: string,
+	localFundingKeyIndex: number
+): string {
+	return 'splice/' + channelId + '/' + localFundingKeyIndex;
+}
+
+/** The release key of every splice of one parent output, which a close spent for good. */
+export function spliceParentReleaseKey(
+	channelId: string,
+	parentTxid: string,
+	parentIndex: number
+): string {
+	return 'splice-parent/' + channelId + '/' + parentTxid + '/' + parentIndex;
+}
+
+/** The release key of an abandoned opening. */
+export function openingReleaseKey(channelId: string): string {
+	return 'opening/' + channelId;
+}
+
 function descriptor(file: string, canonicalFile = file): string {
 	const fs = nodeFs();
 	const info = fs.lstatSync(file, { bigint: true });
@@ -924,16 +946,24 @@ export class FinalOpeningAuthority {
 
 	/**
 	 * Reserve all wallet inputs together before the signer can release any
-	 * funding witness. A slot an ended conversion released (#2308) takes the
-	 * transcript in place, so the claim count stays the same.
+	 * funding witness. A slot an ended attempt released (#2308, #2311) takes
+	 * the transcript in place, so the claim count stays the same. A bind that
+	 * names the release key `endedBy` is refused once that key is claimed: a
+	 * release is recorded once, so a later bind would stay for good.
 	 */
-	bindFundingInputs(outpoints: readonly string[], transcript: string): void {
+	bindFundingInputs(
+		outpoints: readonly string[],
+		transcript: string,
+		endedBy?: string
+	): void {
 		if (typeof transcript !== 'string' || !TRANSCRIPT.test(transcript))
 			throw new Error('Invalid wallet input binding');
 		if (!outpoints.length) return;
 		this.verifyFiles();
 		this.db
 			.transaction(() => {
+				if (endedBy !== undefined && this.fundingInputsReleased(endedBy))
+					throw new Error('Funding attempt has ended');
 				for (const outpoint of outpoints) {
 					const slot = 'wallet-input/' + outpoint;
 					if (this.read(slot)?.transcript === RELEASED_INPUT)
@@ -944,13 +974,19 @@ export class FinalOpeningAuthority {
 			.immediate();
 	}
 
+	/** Whether the release `key` is on record. */
+	fundingInputsReleased(key: string): boolean {
+		return this.claimed('wallet-release/' + key);
+	}
+
 	/**
-	 * Release the wallet inputs an ended conversion bound to `family`
-	 * (#2308), once per `key`, in one transaction: the `wallet-release/<key>`
-	 * claim, then each listed slot that holds exactly `family` becomes a
-	 * released marker, in place. A slot of another family, or one bound
-	 * again, is left alone; an outpoint with no slot gets none. False, with
-	 * nothing written, when `key` was claimed before.
+	 * Release the wallet inputs an ended attempt bound to `family`: a
+	 * conversion's (#2308), a splice's or an opening's (#2311), once per
+	 * `key`, in one transaction: the `wallet-release/<key>` claim, then each
+	 * listed slot that holds exactly `family` becomes a released marker, in
+	 * place. A slot of another family, or one bound again, is left alone; an
+	 * outpoint with no slot gets none. False, with nothing written, when
+	 * `key` was claimed before.
 	 */
 	releaseFundingInputs(
 		key: string,
@@ -977,6 +1013,37 @@ export class FinalOpeningAuthority {
 					if (this.read(input)?.transcript === family)
 						this.rewriteInput(input, RELEASED_INPUT);
 				}
+				return true;
+			})
+			.immediate();
+	}
+
+	/**
+	 * End an opening whose local funding witness this device never produced,
+	 * and release the inputs it bound to `transcript`, in one transaction.
+	 * The release is the end's record: from it on the opening cannot bind,
+	 * so it cannot sign. False, with nothing written, once a witness exists.
+	 * A wallet that cannot name the `transcript` has bound nothing, or was
+	 * rolled back: the witness claim then still names it.
+	 */
+	abandonOpening(
+		id: string,
+		outpoints: readonly string[],
+		transcript?: string
+	): boolean {
+		if (typeof id !== 'string' || !TRANSCRIPT.test(id))
+			throw new Error('Invalid wallet input release');
+		return this.db
+			.transaction((): boolean => {
+				if (this.fundingWitnessResult(id, 'fundingLocal')) return false;
+				const bound =
+					transcript ??
+					this.read('funding-witness/fundingLocal/' + id)?.transcript;
+				this.releaseFundingInputs(
+					openingReleaseKey(id),
+					bound === undefined ? [] : outpoints,
+					bound ?? id
+				);
 				return true;
 			})
 			.immediate();

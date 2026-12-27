@@ -47,7 +47,10 @@ import type {
 } from './asset-opening-provider';
 import { buildAssetOpeningCommitment } from './final-opening-commitment';
 import { openingTerms } from './final-opening-negotiation';
-import type { IFinalOpeningRuntime } from './final-opening-runtime';
+import {
+	hostSigningSettled,
+	type IFinalOpeningRuntime
+} from './final-opening-runtime';
 import { deriveV2ChannelId } from './validation';
 import {
 	ASSET_OPENING_TYPE_HEX,
@@ -230,6 +233,8 @@ export class AssetOpeningSession {
 		this.releasing = true;
 		this.tail = this.tail
 			.then(async () => {
+				// A host still signing can reserve until it answers.
+				await hostSigningSettled(this.provider, this.id);
 				if (this.detached) return;
 				await this.provider.abandon(this.ctx);
 				if (this.detached) return;
@@ -250,6 +255,17 @@ export class AssetOpeningSession {
 
 	abort(reason: string): void {
 		this.stop(reason);
+	}
+	/**
+	 * The remembered opening was abandoned unsigned: the host releases what
+	 * it reserved, and the stage finishes once it has.
+	 */
+	abandonAdmitted(): void {
+		this.stopped = true;
+		this.generation++;
+		this.chunks.clear();
+		clearTimeout(this.timer);
+		this.cleanup();
 	}
 	detach(): void {
 		this.detached = true;

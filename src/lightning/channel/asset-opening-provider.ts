@@ -880,7 +880,11 @@ export interface IAuxiliaryDualFunding
 		isInitiator: boolean,
 		openerSats: bigint
 	): bigint | undefined;
-	/** Release the local reservations of a durably abandoned unsigned opening. Idempotent. */
+	/**
+	 * Release the local reservations of a durably abandoned unsigned opening.
+	 * Idempotent. Called once this object has answered every `signFunding` of
+	 * it; a wallet that outlives the process must order the two itself.
+	 */
 	abandon(ctx: IAssetOpenContext): Promise<void>;
 	propose(ctx: IAssetOpenContext): Promise<Buffer>;
 	describe(

@@ -11,6 +11,36 @@ export interface IFinalOpeningRuntime {
 	storage: SqliteStorage;
 	root: BIP32Interface;
 }
+
+// Kept by host, not by node: a restarted node can share the host of a
+// signature the node before it still awaits.
+const hostSigning = new WeakMap<object, Map<string, Promise<void>>>();
+
+/** Note a funding signature the opening's host has yet to answer. */
+export function noteHostSigning(
+	host: object,
+	id: string,
+	answer: Promise<unknown>
+): void {
+	const openings = hostSigning.get(host) ?? new Map<string, Promise<void>>();
+	hostSigning.set(host, openings);
+	const settled: Promise<void> = Promise.allSettled([
+		openings.get(id),
+		answer
+	]).then(() => {
+		if (openings.get(id) === settled) openings.delete(id);
+	});
+	openings.set(id, settled);
+}
+
+/** Resolves once the host has answered every funding signature of the opening. */
+export async function hostSigningSettled(
+	host: object,
+	id: string
+): Promise<void> {
+	await hostSigning.get(host)?.get(id);
+}
+
 export interface IFinalOpeningMessage {
 	signatureBatch?: Buffer[];
 	batchError?: string;

@@ -36,6 +36,7 @@ import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate'
 import type { IChannelManagerConfig } from './channel-manager';
 import {
 	localSendsFirst,
+	noteHostSigning,
 	resumeFinalOpening,
 	type IFinalOpeningMessage,
 	type IFinalOpeningRuntime
@@ -88,6 +89,12 @@ export interface IFinalConversionReconnect {
 		peer: string,
 		current: { txid: Buffer; retransmitFlags: number } | undefined
 	): { txid: Buffer; retransmitFlags: number } | undefined;
+}
+
+function abortReason(payload: Buffer): string {
+	const { data } = decodeTxAbortMessage(payload);
+	const text = data.subarray(0, 240).toString('utf8');
+	return 'Peer aborted the opening' + (text ? ': ' + text : '');
 }
 
 /** Bind the durable opening transcript to one peer and serialize wallet and chain lookups. */
@@ -146,7 +153,12 @@ export class FinalOpeningTransport {
 		/** Whether an asset channel's live funding takes updates now. Never throws. */
 		private readonly assetFunded: (id: string) => boolean = () => false,
 		/** The asset splice gate went from closed to open (#2324). Never throws. */
-		private readonly assetSpliceOpened?: (id: string) => void
+		private readonly assetSpliceOpened?: (id: string) => void,
+		/** An unsigned opening ended and its inputs are free (#2311). Never throws. */
+		private readonly abandoned?: (
+			candidate: IFinalOpeningCandidate,
+			reason: string
+		) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
@@ -461,6 +473,64 @@ export class FinalOpeningTransport {
 		this.queues.delete(id);
 	}
 
+	/**
+	 * End an opening whose funding witness this side never produced, tell a
+	 * connected peer, and free its wallet inputs. False when it cannot be
+	 * ended, or already was.
+	 */
+	abandon(
+		id: string,
+		reason: string,
+		connected = this.connections.has(id)
+	): boolean {
+		const { storage } = this.runtime;
+		const candidate = storage.loadFinalOpening(id);
+		const session = storage.loadFinalOpeningSession(id);
+		if (
+			!candidate ||
+			!session ||
+			storage.loadFinalLocalTxSignatures(id) ||
+			storage.finalOpeningAbandoned(id) ||
+			!storage.abandonFinalOpening(id)
+		)
+			return false;
+		this.closed(session.peer, id);
+		if (connected)
+			try {
+				this.sendAbort(session.peer, id);
+			} catch {
+				// The end is on disk: the peer's next reestablish is answered with it.
+			}
+		this.abandoned?.(candidate, reason);
+		return true;
+	}
+
+	/**
+	 * The peer has dropped the opening. Without our witness it can never
+	 * confirm; once that has left, the opening stands. An echo of our refusal
+	 * of a fee replacement ends nothing.
+	 */
+	private peerAborted(peer: string, id: string, payload: Buffer): boolean {
+		const { storage } = this.runtime;
+		return (
+			!this.connections.get(id)?.openingRbfRefused &&
+			storage.loadFinalOpeningSession(id)?.peer === peer &&
+			!storage.loadFinalLocalTxSignatures(id) &&
+			this.abandon(id, abortReason(payload), true)
+		);
+	}
+
+	private sendAbort(peer: string, id: string): void {
+		this.send(
+			peer,
+			MessageType.TX_ABORT,
+			encodeTxAbortMessage({
+				channelId: Buffer.from(id, 'hex'),
+				data: Buffer.from('Opening was abandoned')
+			})
+		);
+	}
+
 	opened(peer: string, id: string, reconnected = false): void {
 		this.track(peer, id);
 		if (reconnected) {
@@ -517,16 +587,20 @@ export class FinalOpeningTransport {
 				if (result !== 'unspent')
 					throw new Error('Opening input is not verified unspent');
 			}
-			if (storage.loadFinalDaemonOpening(id)?.exitToBroadcast)
+			if (
+				storage.loadFinalDaemonOpening(id)?.exitToBroadcast ||
+				storage.finalOpeningAbandoned(id)
+			)
 				throw new Error('Asset opening is closing');
-			const stacks = await dualFunding.signFunding(
+			const signing = dualFunding.signFunding(
 				candidate,
 				Buffer.from(evidence.fundingProofs, 'hex'),
 				inputs.tx,
 				inputs.local,
 				inputs.prevouts
 			);
-			return storage.storeAssetOpeningWitnesses(id, stacks);
+			noteHostSigning(dualFunding, id, signing);
+			return storage.storeAssetOpeningWitnesses(id, await signing);
 		})().finally(() => this.assetFunding.delete(id));
 		this.assetFunding.set(id, pending);
 		return pending;
@@ -976,6 +1050,12 @@ export class FinalOpeningTransport {
 	}
 
 	queue(peer: string, id: string, message?: IFinalOpeningMessage): void {
+		// Taken at receipt: behind a running task, our witness could leave first.
+		if (
+			message?.type === MessageType.TX_ABORT &&
+			this.peerAborted(peer, id, message.payload)
+		)
+			return;
 		this.enqueue(peer, id, message, false);
 	}
 	private enqueue(
@@ -1004,6 +1084,12 @@ export class FinalOpeningTransport {
 					throw new Error('Opening does not belong to this peer');
 				const opening = storage.loadFinalDaemonOpening(id)!;
 				if (opening.exitToBroadcast) return;
+				if (!opening.funding && storage.finalOpeningAbandoned(id)) {
+					// A peer that was away at the end still waits for our witness.
+					if (message?.type === MessageType.CHANNEL_REESTABLISH)
+						this.sendAbort(peer, id);
+					return;
+				}
 				const candidate = opening.candidate;
 				if (message?.batchError)
 					throw new FinalUpdateProtocolError(message.batchError);
