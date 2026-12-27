@@ -48,21 +48,30 @@ const SHUT: readonly NetworkName[] = ['mainnet', 'testnet', 'signet'];
 /** Each network's facts, written out: the engine's records have to agree. */
 const FACTS: Record<
 	NetworkName,
-	{ network: Network; coinType: number; chainHash: string; electrum: string }
+	{
+		network: Network;
+		coinType: number;
+		chainHash: string;
+		electrum: string;
+		/** The easiest target of a header, in compact form; none where headers have no rule. */
+		floor?: number;
+	}
 > = {
 	regtest: {
 		network: Network.REGTEST,
 		coinType: 1,
 		chainHash:
 			'06226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f',
-		electrum: 'bitcoinRegtest'
+		electrum: 'bitcoinRegtest',
+		floor: 0x207fffff
 	},
 	mainnet: {
 		network: Network.MAINNET,
 		coinType: 0,
 		chainHash:
 			'6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000',
-		electrum: 'bitcoin'
+		electrum: 'bitcoin',
+		floor: 0x1711c6d0
 	},
 	testnet: {
 		network: Network.TESTNET,
@@ -115,7 +124,7 @@ describe('The network of a final wallet', function () {
 		const { finalNetworkNamed } = records();
 		for (const name of NAMES) {
 			const record = finalNetworkNamed(name)!;
-			const { network, coinType, chainHash, electrum } = FACTS[name];
+			const { network, coinType, chainHash, electrum, floor } = FACTS[name];
 			expect(
 				{ ...record, chainHash: record.chainHash.toString('hex') },
 				name
@@ -125,7 +134,7 @@ describe('The network of a final wallet', function () {
 				coinType,
 				chainHash,
 				electrumNetwork: electrum,
-				checksHeaders: name === 'regtest'
+				...(floor && { headerFloor: floor })
 			});
 			expect(Object.isFrozen(record), name).to.equal(true);
 		}
@@ -334,32 +343,25 @@ describe('The gate of final wallets', function () {
 				'Final wallet runtime identity mismatch'
 			);
 
-			const undo = name === 'mainnet' ? openGate() : undefined;
-			try {
-				// The engine cannot check these headers yet, whatever the gate says.
-				let proof: unknown;
-				await new ElectrumBackend({
+			// Only mainnet's headers have a rule, and only with the gate open.
+			const prove = (): Promise<string> =>
+				new ElectrumBackend({
 					electrumNetwork: FACTS[name].electrum,
 					getBlockHeader: (): object => ({ height: 1, hash: '', hex: '' })
 				} as never)
 					.getAssetSpliceInclusion('00'.repeat(32), 1)
-					.catch((error: unknown): unknown => (proof = error));
-				expect(String(proof)).to.contain(
-					'Asset splice inclusion requires a regtest backend'
+					.then(String, (error: Error): string => error.message);
+			const shut = 'Asset splice inclusion requires a regtest backend';
+			expect(await prove()).to.equal(shut);
+			const undo = enterNetwork('mainnet');
+			try {
+				expect(await prove()).to.equal(
+					name === 'mainnet' ? 'Invalid asset splice block header' : shut
 				);
 			} finally {
-				undo?.();
+				undo();
 			}
 		});
-	}
-
-	/** Open the gate where there is one; the base has none to open. */
-	function openGate(): (() => void) | undefined {
-		try {
-			return enterNetwork('mainnet');
-		} catch {
-			return undefined;
-		}
 	}
 
 	it('refuses a name that is no network', (): void => {
