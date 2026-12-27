@@ -1193,8 +1193,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * conversion receiver's chain check that crossed a header is no answer.
 	 */
 	private _tipSeq = 0;
-	/** Channels whose failed parent-close write was logged in this process (#2151 Step 6c2, section 2.3 step 2). */
-	private readonly parentCloseLogged = new Set<string>();
+	/**
+	 * Channels whose parent-close write failed in this process: logged once
+	 * (#2151 Step 6c2, section 2.3 step 2), and each block looks for the row
+	 * the device may hold all the same (#2352).
+	 */
+	private readonly parentCloseFailed = new Set<string>();
 	// Channels whose channel_announcement is signed by both sides but whose
 	// SCID is not yet 6 blocks deep (BOLT 7). Rebuilt and released by the block
 	// that takes it there.
@@ -2405,22 +2409,24 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * close; one a record adopts writes nothing (v1.1 item 3). The row is
 	 * the commit point: a throw before it is logged once per process and
 	 * the next report tries again. A throw can also hide a row the device
-	 * holds: the released entry then still stands, and the next report
-	 * finishes the end from that row. After the row the attempt record's
-	 * close, the transport's entry, the voided broadcasts, the lock's
-	 * unregister, the report and the host each run, a failure reported, and
-	 * the next start's sweep closes a record left open. The depth is not
-	 * read again here: the close branch of `handleFundingSpent` turned it
-	 * off in this same turn. In the node, LN's `funding:depth-lost` listener
-	 * has already forgotten the parent's depth mark, so `updateFinalDepth`
-	 * would change nothing; a manager driven without that listener would
-	 * take the parent's earlier sighting as confirmed and clear the close
-	 * just recorded, listing the channel open until the next report.
+	 * holds: the released entry then still stands, and each block calls this
+	 * with no `close`, which writes nothing and finishes the end from that
+	 * row, since a reorganisation may leave no close to report. After the row
+	 * the attempt record's close, the transport's entry, the voided
+	 * broadcasts, the lock's unregister, the depth, the report and the host
+	 * each run, a failure reported, and the next start's sweep closes a
+	 * record left open. The depth is not read again while a close is
+	 * observed: the close branch of `handleFundingSpent` turned it off. In
+	 * the node, LN's `funding:depth-lost` listener has already forgotten the
+	 * parent's depth mark, so `updateFinalDepth` would change nothing; a
+	 * manager driven without that listener would take the parent's earlier
+	 * sighting as confirmed and clear the close just recorded, listing the
+	 * channel open until the next report.
 	 */
 	private endOnParentClose(
 		id: string,
 		candidate: string,
-		close: { txid: string; height: number }
+		close?: { txid: string; height: number }
 	): void {
 		const storage = this.config.finalOpening?.storage;
 		const readers = storage && finalBranchReaders(storage);
@@ -2429,6 +2435,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		try {
 			const found = storage.releasedFinalConversions(id)[0];
 			if (found?.candidate === candidate) {
+				if (!close) return;
 				const { digest, funding } = found;
 				if (readers.conversionRebroadcastState(id, digest).adopted) return;
 				readers.recordConversionParentClosed(id, digest, close);
@@ -2441,14 +2448,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							c.candidate === candidate && c.cause === 'parent-close'
 					);
 				if (!row) return;
-				// With the row's own close, which this report's may differ from,
-				// it is a repeat: nothing is appended.
+				// With the row's own close, which a report's may differ from, it
+				// is a repeat: nothing is appended.
 				readers.recordConversionParentClosed(id, row.digest, row.conflict);
 				ended = row;
 			}
 		} catch (error) {
-			if (this.parentCloseLogged.has(id)) return;
-			this.parentCloseLogged.add(id);
+			if (this.parentCloseFailed.has(id)) return;
+			this.parentCloseFailed.add(id);
 			try {
 				conversionChainOf(this)?.log?.('conversion_parent_close_failed', {
 					channelId: id,
@@ -2488,6 +2495,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			...(cancel ? [cancel] : [])
 		]);
 		this.conversionLock?.unregister(id, candidate);
+		// A reorganisation that put the candidate where the close was cleared
+		// the close, and the entry that just went held the depth.
+		if (!this.finalObservedClose.has(id))
+			try {
+				this.updateFinalDepth(id);
+			} catch (error) {
+				report(error);
+			}
 		report(CONVERSION_PARENT_CLOSE_TEXTS.parentClosed);
 		this.assetConversion?.tellEnded(id, ended.digest);
 	}
@@ -7993,6 +8008,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// Before the feature's block hooks, as on master: a hook that throws
 		// leaves no earlier block's pending raise to act at this tip unread.
 		this._blockPass++;
+		// Before the conversion's own block work, which an ended one is past.
+		for (const id of this.parentCloseFailed) {
+			const candidate = this.releasedConversion(id)?.candidate;
+			if (candidate) this.endOnParentClose(id, candidate);
+		}
 		// A conversion's conflict asks again, and a refuted claim may be
 		// fetched again (#2151 Step 6b, section 6).
 		this.conversionConflict?.block(blockHeight);

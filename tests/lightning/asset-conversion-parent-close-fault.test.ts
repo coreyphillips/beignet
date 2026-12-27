@@ -5,9 +5,11 @@
  * that throws may still have ended the conversion:
  * - F1: the row landed and reads back at once: the end finishes in the
  *   same report;
- * - F2: the row landed and does not read until the next block: the next
- *   report finishes it from the row, whichever close it names;
- * - F3: the row never landed: the next report writes it.
+ * - F2: the row landed and does not read until the next block: that block
+ *   finishes it from the row, whichever close is reported then;
+ * - F3: the row never landed: the next report writes it;
+ * - F4: as F2, on a fork that confirms the candidate, so no close is
+ *   reported again.
  * In each the giver's device releases the coin and its host hears the
  * close once, with one row and no restart.
  */
@@ -16,7 +18,7 @@ import sinon from 'sinon';
 import * as bitcoin from 'bitcoinjs-lib';
 import type { FinalOpeningAuthority } from '../../src/lightning/storage/final-opening-authority';
 import { scratch } from './helpers/channel-type-pairs';
-import { DIRECTION, PAIRS } from './helpers/conversion-lock';
+import { depthOf, DIRECTION, PAIRS } from './helpers/conversion-lock';
 import { lastAttemptRow } from './helpers/conversion-revert';
 import { deviceOf, releaseSlots } from './helpers/conversion-input-release';
 import {
@@ -32,6 +34,7 @@ import {
 	STUCK_TEXTS,
 	type IP9World
 } from './helpers/conversion-stuck';
+import { dropParent, report } from './helpers/conversion-two-exits';
 
 const SCOPE = 'conversion/';
 
@@ -141,7 +144,7 @@ describe('Asset conversion parent close fault (#2352: a failed write of the end)
 				expectFinished(w, 'restarted');
 			});
 
-			it('F2. the row landed and does not read until the next block: the next report finishes the end from the row', async () => {
+			it('F2. the row landed and does not read until the next block: the next block finishes the end from the row', async () => {
 				const { w, fault } = await toFiveDeep('after', true);
 				fault.heal();
 				expectUnfinished(w);
@@ -167,6 +170,27 @@ describe('Asset conversion parent close fault (#2352: a failed write of the end)
 				expectUnfinished(w);
 				await p9Depth(w, 7);
 				expectFinished(w, '7 deep');
+			});
+
+			it('F4. as F2, on a fork that confirms the candidate: with no close reported again, the next block finishes the end from the row and the depth the entry held goes', async () => {
+				const { w, fault } = await toFiveDeep('after', true);
+				const { x } = w;
+				const forkBlock = async (tip: number): Promise<void> => {
+					x.p.managers[x.G].handleNewBlock(tip);
+					report(x, x.G, x.cand, w.H);
+					await settleLong(x.p);
+				};
+				dropParent(x, x.G);
+				await forkBlock(w.H + 6);
+				fault.heal();
+				expectUnfinished(w);
+				expect(depthOf(x, x.G), 'the entry holds the depth').to.equal(true);
+				x.p.managers[x.G].handleNewBlock(w.H + 7);
+				await settleLong(x.p);
+				expectFinished(w, 'the next block');
+				expect(depthOf(x, x.G), 'the depth went').to.equal(false);
+				await forkBlock(w.H + 8);
+				expectFinished(w, 'a later block');
 			});
 		});
 });
