@@ -3400,9 +3400,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * holds toward this node at once (#2187 Step 4b, section 1). Undefined
 	 * off the profile, before any read. Ready is the opening's exchanged
 	 * ready, no close or exit, no conversion refusal or hold, and its
-	 * funding verified; now adds the pair on the connection, later the peer
-	 * away. The count is the fewer of the HTLCs either side accepts, 0
-	 * without negotiated limits. No journal is read.
+	 * funding verified, or an adopted splice being proved again (#2398);
+	 * now adds the pair on the connection, later the peer away. The count
+	 * is the fewer of the HTLCs either side accepts, 0 without negotiated
+	 * limits. No journal is read.
 	 */
 	assetPaymentsReceiving(
 		channelId: Buffer
@@ -3418,7 +3419,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			!this.finalChannelClosing(idHex) &&
 			this.conversionRefusal(idHex) === undefined &&
 			!this.assetConversion?.held(idHex) &&
-			this.assetUpdateHeight(idHex) !== undefined;
+			(this.assetUpdateHeight(idHex) !== undefined ||
+				this.assetSpliceReproving(idHex));
 		const limits = storage.loadFinalOpeningSession(idHex)?.updateLimits;
 		return {
 			now: ready && this.assetUpdates!.takesAdds(idHex),
@@ -13617,6 +13619,37 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return releasedAssetUpdateFunding(store!, id, e.candidate, e.finalDigest)
 			? height
 			: undefined;
+	}
+	/**
+	 * Whether the adopted splice a channel lives on is still available while
+	 * a check proves it again (#2398): the update height's rule for it, less
+	 * the running check's own proof. A change admitted now waits in the
+	 * outbox for that check's end (`assetSpliceChecked`); no round starts
+	 * before it.
+	 */
+	private assetSpliceReproving(id: string): boolean {
+		const height = this._currentBlockHeight;
+		const store = this.config.finalOpening?.storage;
+		if (
+			height < 1 ||
+			this.finalObservedClose.has(id) ||
+			!store?.canSpliceDualFundedAssets ||
+			!this.assetSpliceConfirmation?.hasChannel(id)
+		)
+			return false;
+		const record = channelTypeRecordsOf(store, id).at(-1);
+		if (record && !this.assetRecordLive(id, record)) return false;
+		const { active, reconciliation, awaitingImport } =
+			store.loadAssetSpliceFundingInfo(id);
+		if (!active || reconciliation || awaitingImport) return false;
+		const txid = active.candidate.fundingTxid;
+		const mined = this.finalObservedFunding.get(id)?.get(txid)?.height;
+		return (
+			mined !== undefined &&
+			mined > 0 &&
+			height - mined + 1 >= active.minimumDepth &&
+			this.assetSpliceConfirmation.status(id, txid)?.available === true
+		);
 	}
 	async startAssetSpliceUpdate(
 		channelId: Buffer,
