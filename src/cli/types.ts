@@ -1260,6 +1260,8 @@ export interface BeignetConfig
 	assetSpliceRecovery?: boolean;
 	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
 	assetConversion?: boolean;
+	/** For tests on regtest: run the final wallet under the rules real blocks need. Config file only. */
+	mainnetRulesOnRegtest?: boolean;
 	/** option_wumbo: advertise large_channels and lift the 2^24 sat funding cap. */
 	largeChannels?: boolean;
 	/** Legacy single API bearer token. Still honored with implicit admin scope. */

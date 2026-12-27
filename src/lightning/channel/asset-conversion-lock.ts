@@ -39,6 +39,10 @@ import {
 	UNANSWERED_READS_REPORTED
 } from '../chain/unanswered-read';
 import type { IFinalBranchReaders } from '../storage/final-branch-readers';
+import {
+	DEEP_BLOCKS,
+	underMainnetRules
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type {
 	IAssetConversionFundingConfirmation,
@@ -59,6 +63,9 @@ export const CONVERSION_LOCK_TEXTS = {
 	adoptionRefused: 'Asset conversion adoption was refused: ',
 	confirmFailed: 'Asset conversion host confirm failed: ',
 	leftChain: 'Asset conversion funding left the chain after adoption',
+	/** In its place once our lock block is too deep for a reorganisation, under the rules for real blocks: the channel is not held. */
+	leftOut:
+		'Asset conversion funding locked 144 or more blocks ago but the server does not list it',
 	historyChanged: 'Asset conversion lock history changed',
 	invalidJournal: 'Invalid asset conversion lock journal',
 	expired: 'Asset conversion chain observation expired',
@@ -88,13 +95,18 @@ const CONFIRM_ATTEMPTS = 5;
 /**
  * The inclusion lookup's header window (`chain/asset-splice-inclusion.ts`):
  * a funding deeper than this below the tip cannot be proved without a
- * recovery path, which the conversion's lookup never passes.
+ * recovery path, which the conversion's lookup never passes. It is regtest's:
+ * the rules for real blocks prove a funding of any depth.
  */
 const INCLUSION_WINDOW = 2016;
 
 /** A funding at `height` is deeper than the inclusion window below `tip` (#2151 Step 5b, v1.1 item 6); no tip known is never past it. */
-const pastWindow = (height: number, tip: number): boolean =>
-	tip > 0 && tip - height + 1 > INCLUSION_WINDOW;
+const pastWindow = (
+	height: number,
+	tip: number,
+	storage: SqliteStorage
+): boolean =>
+	tip > 0 && tip - height + 1 > INCLUSION_WINDOW && !underMainnetRules(storage);
 
 /** The candidate's inclusion at a height, proved over the accepted chain. */
 export type ConversionInclusionLookup = (
@@ -288,7 +300,7 @@ export class ConversionLockCoordinator {
 			state.confirmed &&
 			!state.locks.some((l): boolean => l.event.kind === 'reconcile') &&
 			local !== undefined &&
-			pastWindow(local, tip)
+			pastWindow(local, tip, this.deps.storage)
 		)
 			return;
 		const terms: IAssetSpliceLockTerms = {
@@ -733,6 +745,18 @@ export class ConversionLockCoordinator {
 					if (e.sighting !== undefined && tip <= e.sighting) return;
 					if (e.absent === undefined) e.absent = tip;
 					if (tip <= e.absent) return;
+					// Too deep for a reorganisation: the server leaves it out,
+					// unless it left the chain while the wallet was away. The
+					// channel has no funding depth until it is listed again.
+					const lock = this.lastLocal(e);
+					if (
+						lock &&
+						tip - lock.height >= DEEP_BLOCKS &&
+						underMainnetRules(this.deps.storage)
+					) {
+						this.reportOnce(e.id, T.leftOut);
+						return;
+					}
 				}
 				await e.lock.observe(null);
 				if (current()) await this.settled(e);
@@ -866,7 +890,8 @@ export class ConversionLockCoordinator {
 	private retired(e: IEntry, height: number | undefined, tip: number): boolean {
 		const at =
 			height !== undefined && height > 0 ? height : this.lastLocal(e)?.height;
-		if (at === undefined || !pastWindow(at, tip)) return false;
+		if (at === undefined || !pastWindow(at, tip, this.deps.storage))
+			return false;
 		this.entries.delete(key(e.id, e.terms.txid));
 		return true;
 	}

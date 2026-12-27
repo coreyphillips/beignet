@@ -1,7 +1,11 @@
 import type { BIP32Interface } from 'bip32';
 import type { INodeConfig } from '../node/types';
 import { getPublicKey } from '../crypto/ecdh';
-import { finalNetworkOf, finalNodeKeys } from './final-wallet-network';
+import {
+	bindFinalBackend,
+	finalNetworkOf,
+	finalNodeKeys
+} from './final-wallet-network';
 import type { SqliteStorage } from './sqlite-storage';
 import { requireLegacyWallet } from './wallet-format-guard';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
@@ -30,6 +34,7 @@ export function bindFinalDaemonView(
 		throw new Error(
 			'Final daemon requires wallet-owned funding input resolution'
 		);
+	bindFinalBackend(storage, chainBackend);
 	admitted.set(storage, {
 		runtime: { storage, root },
 		storage,

@@ -82,6 +82,7 @@ property Electrum.batchDelay: number
 property Electrum.batchLimit: number
 method Electrum.broadcastTransaction({ rawTx, subscribeToOutputAddress }: { rawTx: string; subscribeToOutputAddress?: boolean; }): Promise<Result<string>>
 method Electrum.connectToElectrum(args: { network?: Network; servers?: TServer | TServer[]; disableRegtestCheck?: boolean; }): Promise<Result<TConnectToElectrumRes>>
+get Electrum.connectedServer(): string
 property Electrum.connectedToElectrum: boolean
 get Electrum.currentServer(): TServer | null
 method Electrum.disconnect(): Promise<void>
@@ -107,6 +108,7 @@ property Electrum.network: Network
 property Electrum.onReceive?: (data: unknown, rollback?: boolean) => void
 method Electrum.pingHeaderSubscription(): Promise<Result<IHeader>>
 method Electrum.removeScriptHashCallback({ scriptHash, onReceive }: { scriptHash: string; onReceive: (data: TSubscribedReceive) => void; }): boolean
+method Electrum.requestFromServer(method: string, params: unknown[]): Promise<unknown>
 get Electrum.rotationCount(): number
 property Electrum.servers?: TServer | TServer[]
 method Electrum.startConnectionPolling(): void

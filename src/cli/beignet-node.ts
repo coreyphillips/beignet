@@ -89,7 +89,8 @@ import {
 } from '../lightning/storage/final-wallet-generation';
 import {
 	admitsFinalNetwork,
-	finalNetworkNamed
+	finalNetworkNamed,
+	turnOnMainnetRules
 } from '../lightning/storage/final-wallet-network';
 import { bindFinalDaemonView } from '../lightning/storage/final-daemon-admission';
 import { requireFinalAssetProvider } from '../lightning/node/final-asset-provider';
@@ -553,6 +554,12 @@ export interface BeignetNodeOptions
 	assetSpliceRecovery?: boolean;
 	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
 	assetConversion?: boolean;
+	/**
+	 * For tests on regtest: run the final wallet under the rules real blocks
+	 * need, with regtest's difficulty as the floor. Refused on every other
+	 * network. The wallet does not keep it, so each start needs it.
+	 */
+	mainnetRulesOnRegtest?: boolean;
 	/**
 	 * option_wumbo (large_channels, default false): advertise the bit and lift
 	 * the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it.
@@ -3362,6 +3369,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				'Asset conversion requires a separately enrolled final wallet'
 			);
 		if (
+			opts.mainnetRulesOnRegtest !== undefined &&
+			(typeof opts.mainnetRulesOnRegtest !== 'boolean' ||
+				(opts.mainnetRulesOnRegtest &&
+					(opts.finalTaprootWallet !== true || opts.network !== 'regtest')))
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'mainnetRulesOnRegtest requires a final wallet on regtest'
+			);
+		if (
 			opts.finalTaprootWallet !== undefined &&
 			typeof opts.finalTaprootWallet !== 'boolean'
 		)
@@ -3517,6 +3534,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			this.generatedFinalBinding = undefined;
 			this.storage = store;
 			store.assertFinalDaemonIdentity(nodeId);
+			if (opts.mainnetRulesOnRegtest) turnOnMainnetRules(store);
 			this._bootOpts = opts;
 			return;
 		}

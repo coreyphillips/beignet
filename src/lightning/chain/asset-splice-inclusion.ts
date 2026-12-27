@@ -3,6 +3,7 @@ import { ChainBackendUnavailableError } from './chain-watcher';
 import { unansweredRead } from './unanswered-read';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { loadAssetSpliceExitProofs } from '../storage/asset-splice-exit-proofs';
+import { REGTEST_HEADER_TARGET } from '../storage/final-wallet-network';
 import type { IHeader } from '../../types/electrum';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 
@@ -15,7 +16,7 @@ function regtestHeader(hex: string): Block {
 	if (typeof hex !== 'string' || hex.length !== 160 || !headerHex.test(hex))
 		throw new Error('Invalid asset splice block header');
 	const block = Block.fromHex(hex);
-	if (block.bits !== 0x207fffff || !block.checkProofOfWork())
+	if (block.bits !== REGTEST_HEADER_TARGET || !block.checkProofOfWork())
 		throw new Error('Invalid regtest proof of work for asset splice funding');
 	return block;
 }
@@ -25,11 +26,19 @@ interface IMerkleBranch {
 	merkle?: unknown;
 	pos?: unknown;
 }
-function checkMerkleBranch(
+/** Throws unless a `get_merkle` answer proves the transaction under `root`, off position 0. */
+export function checkMerkleBranch(
 	txid: string,
 	height: number,
 	response: unknown,
-	root: Buffer
+	root: Buffer,
+	/**
+	 * Looks at the two hashes of a step, as one, where ours is the second. Where
+	 * ours is the first they cannot be a transaction, since 27 bytes of ours
+	 * would have to begin the txid it spends, and somebody paid by ours could
+	 * choose the second to have a true branch refused.
+	 */
+	checkPair?: (pair: Buffer) => void
 ): void {
 	// No answer, or an error answer: the chain is unavailable for this
 	// lookup (#2383). Any other reply that is not an object is a malformed
@@ -70,9 +79,11 @@ function checkMerkleBranch(
 		)
 			throw new Error('Invalid asset splice transaction proof branch');
 		const hash = Buffer.from(sibling, 'hex').reverse();
-		node = crypto.hash256(
-			Buffer.concat(position % 2 === 0 ? [node, hash] : [hash, node])
+		const pair = Buffer.concat(
+			position % 2 === 0 ? [node, hash] : [hash, node]
 		);
+		if (position % 2 === 1) checkPair?.(pair);
+		node = crypto.hash256(pair);
 		position = Math.floor(position / 2);
 	}
 	if (!node.equals(root))
