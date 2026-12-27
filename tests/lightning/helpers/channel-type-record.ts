@@ -861,12 +861,20 @@ export async function assetRound(
 	devices: readonly ITypeDevice[],
 	id: string,
 	changes: (i: number) => AssetUpdateChange[],
-	blockHeight = 600000
+	blockHeight = 600000,
+	version: 1 | 2 = 1
 ): Promise<bigint> {
 	const { assetUpdateTestHost } = await import('./asset-splice-update');
 	const h = assetSpliceUpdateHead(devices[0].store, id).nextNumber;
 	const rounds = devices.map((d, i) =>
-		d.store.assetSpliceUpdateBatch(id, d.root, h, changes(i), () => blockHeight)
+		d.store.assetSpliceUpdateBatch(
+			id,
+			d.root,
+			h,
+			changes(i),
+			() => blockHeight,
+			version
+		)
 	);
 	const hosts = rounds.map((_, i) => assetUpdateTestHost(i, [], 1));
 	const offers = rounds.map((r) => r.offer());
@@ -908,6 +916,51 @@ export interface IHtlcRoundOptions {
 }
 export const HTLC_ASSET_ID = '4c'.repeat(32);
 
+interface IAssetHtlcOptions extends IHtlcRoundOptions {
+	units?: bigint;
+	/** A payment of the node's, in version 2 rounds, and not an HTLC of the host's own. */
+	payment?: true;
+}
+
+const htlcSide = (i: number): 'local' | 'peer' => (i === 0 ? 'local' : 'peer');
+
+/** Device 0 offers an asset HTLC in one whole round, and it stays in flight. */
+export async function assetHtlcAdd(
+	devices: readonly ITypeDevice[],
+	id: string,
+	o: IAssetHtlcOptions = {}
+): Promise<Omit<IHtlcRound, 'settled'>> {
+	const preimage = o.preimage ?? Buffer.alloc(32, 0x5e);
+	const paymentHash = sha256(preimage);
+	const htlcId = BigInt(
+		assetSpliceUpdateHead(devices[0].store, id).nextLocalId
+	);
+	const added = await assetRound(
+		devices,
+		id,
+		(i) => [
+			{
+				kind: 'add',
+				htlc: {
+					offeredBy: htlcSide(i),
+					id: htlcId,
+					amountMsat: o.amountMsat ?? 5000000n,
+					cltvExpiry: o.cltvExpiry ?? 601000,
+					paymentHash,
+					allocations: [{ assetId: HTLC_ASSET_ID, units: o.units ?? 3n }]
+				},
+				...(o.payment && {
+					onion: Buffer.alloc(1366, 1),
+					hostRecord: Buffer.alloc(0)
+				})
+			}
+		],
+		undefined,
+		o.payment && 2
+	);
+	return { htlcId, preimage, paymentHash, added };
+}
+
 /**
  * Device 0 offers an asset HTLC in one round and device 1 settles it in the
  * next, so the commitments of the first round hold the HTLC and the ledger
@@ -916,32 +969,25 @@ export const HTLC_ASSET_ID = '4c'.repeat(32);
 export async function assetHtlcRound(
 	devices: readonly ITypeDevice[],
 	id: string,
-	o: IHtlcRoundOptions & { units?: bigint } = {}
+	o: IAssetHtlcOptions = {}
 ): Promise<IHtlcRound> {
-	const preimage = o.preimage ?? Buffer.alloc(32, 0x5e);
-	const paymentHash = sha256(preimage);
-	const htlcId = BigInt(
-		assetSpliceUpdateHead(devices[0].store, id).nextLocalId
-	);
-	const side = (i: number): 'local' | 'peer' => (i === 0 ? 'local' : 'peer');
-	const added = await assetRound(devices, id, (i) => [
-		{
-			kind: 'add',
-			htlc: {
-				offeredBy: side(i),
-				id: htlcId,
-				amountMsat: o.amountMsat ?? 5000000n,
-				cltvExpiry: o.cltvExpiry ?? 601000,
-				paymentHash,
-				allocations: [{ assetId: HTLC_ASSET_ID, units: o.units ?? 3n }]
-			}
-		}
-	]);
+	const live = await assetHtlcAdd(devices, id, o);
 	o.added?.();
-	const settled = await assetRound(devices, id, (i) => [
-		{ kind: 'fulfill', offeredBy: side(i), id: htlcId, preimage }
-	]);
-	return { htlcId, preimage, paymentHash, added, settled };
+	const settled = await assetRound(
+		devices,
+		id,
+		(i) => [
+			{
+				kind: 'fulfill',
+				offeredBy: htlcSide(i),
+				id: live.htlcId,
+				preimage: live.preimage
+			}
+		],
+		undefined,
+		o.payment && 2
+	);
+	return { ...live, settled };
 }
 
 /** The plain counterpart: device 0 adds an HTLC in one round and device 1 fulfills it in the next. */

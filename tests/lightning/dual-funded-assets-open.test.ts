@@ -44,6 +44,11 @@ import {
 import { completeRecoveryHost } from './helpers/asset-conversion-node';
 import { referenceProvider } from './helpers/auxiliary-pair';
 import { generateFinalGeneration } from './helpers/final-generation';
+import {
+	startAnswer,
+	startNode,
+	type IStartedNode
+} from './helpers/final-start';
 
 function open(node: LightningNode, peer: LightningNode) {
 	const options = {
@@ -172,6 +177,7 @@ function host(
 	);
 	return {
 		node,
+		root: bip32RootFromSeed(seed),
 		/** Stop the node and start another on the same wallet file and host. */
 		restart() {
 			node.destroy();
@@ -203,14 +209,18 @@ function announce(node: LightningNode, remote: FeatureFlags) {
 		() => remote;
 }
 
+/** The key of side 0's coin. */
+const PEER_COIN_KEY = Buffer.alloc(32, 41);
+
 // This host signs real Bitcoin inputs. The independent regtest host verifies the asset proofs.
 function signedHosts(
 	chain: TestChain,
 	wallets: (boolean | IRecoveryWallet)[] = [true, true],
-	hooks?: Partial<IAuxiliaryDualFunding>
+	/** Each side's own. */
+	hooks: Partial<IAuxiliaryDualFunding>[] = []
 ) {
 	const fundingRoot = Buffer.alloc(32, 5),
-		keys = [Buffer.alloc(32, 41), Buffer.alloc(32, 42)];
+		keys = [PEER_COIN_KEY, Buffer.alloc(32, 42)];
 	const previous = keys.map((key, side) => {
 		const prev = new Transaction();
 		prev.addInput(Buffer.alloc(32, 3 + side), 0);
@@ -320,7 +330,7 @@ function signedHosts(
 					)
 				]);
 			},
-			...hooks
+			...hooks[side]
 		})
 	);
 }
@@ -491,7 +501,11 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 						events.push('abandoned');
 					}
 				};
-				const [alice, bob] = signedHosts(new TestChain(), [true, true], pause);
+				const [alice, bob] = signedHosts(
+					new TestChain(),
+					[true, true],
+					[pause, pause]
+				);
 				const owners = [alice, bob];
 				let current: { db: SqliteStorage; node: LightningNode } = bob;
 				const tick = (): Promise<void> =>
@@ -771,4 +785,205 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 			}
 		);
 	}
+
+	describe("an opening whose peer's signatures never came, and a start without the extension (#2403)", function () {
+		this.timeout(60000);
+		const PEER = 0;
+		/** Bob adds less, so he signs the funding first. */
+		const SIGNS_FIRST = 1;
+		const WALLETS = [{ pool: true }, { pool: true }];
+		type Owner = ReturnType<typeof signedHosts>[number];
+
+		const settle = async (): Promise<void> => {
+			for (let i = 0; i < 20; i++)
+				await new Promise<void>((done): void => {
+					setImmediate(done);
+				});
+		};
+
+		/** Hands each side's messages to the other until none is left; `keep` holds one back for good. */
+		function relayOf(
+			owners: Owner[],
+			keep: (side: number, type: number) => boolean
+		): () => Promise<void> {
+			const read = [0, 0];
+			return async (): Promise<void> => {
+				for (let more = true; more; ) {
+					more = false;
+					for (const side of [PEER, SIGNS_FIRST])
+						for (const msg of owners[side].sent.slice(read[side])) {
+							read[side]++;
+							more = true;
+							if (keep(side, msg.type)) continue;
+							owners[1 - side].node.handlePeerMessage(
+								owners[side].node.getNodeId(),
+								msg.type,
+								msg.payload
+							);
+						}
+					await settle();
+				}
+			};
+		}
+
+		/** Alice's opening to Bob, as far as the messages that arrive bring it. */
+		async function opened(
+			[alice, bob]: Owner[],
+			relay: () => Promise<void>
+		): Promise<string> {
+			announce(alice.node, bob.node.getLocalFeatures());
+			announce(bob.node, alice.node.getLocalFeatures());
+			for (const { node } of [alice, bob]) await node.startChainWatcher();
+			open(alice.node, bob.node);
+			await relay();
+			const { channelId } = bob.db.loadFinalOpenings()[0];
+			expect(bob.db.loadFinalLocalTxSignatures(channelId)).to.not.equal(null);
+			expect(bob.db.loadFinalFundingTransaction(channelId)).to.equal(null);
+			return channelId;
+		}
+
+		const close = (
+			node: LightningNode,
+			id: string
+		): ReturnType<LightningNode['forceCloseChannel']> =>
+			node.forceCloseChannel(Buffer.from(id, 'hex'), Buffer.alloc(22));
+
+		for (const refuses of [false, true])
+			it(`starts: the peer gave it up ${
+				refuses
+					? 'when its host would not sign'
+					: "before this side's signatures came"
+			}, and nothing ends it here`, async (): Promise<void> => {
+				const chain = new TestChain();
+				const owners = signedHosts(chain, WALLETS, [
+					refuses
+						? {
+								signFunding: async (): Promise<never> => {
+									throw new Error('this coin is gone');
+								}
+						  }
+						: {}
+				]);
+				const [alice, bob] = owners;
+				let current: { db: SqliteStorage; node: LightningNode } = bob;
+				const answer = (): string => startAnswer(current.db, bob.root);
+				const relay = relayOf(
+					owners,
+					(side, type): boolean =>
+						!refuses &&
+						side === SIGNS_FIRST &&
+						type === MessageType.TX_SIGNATURES
+				);
+				try {
+					const id = await opened(owners, relay);
+					expect(alice.errors).to.deep.equal(
+						refuses ? ['this coin is gone'] : []
+					);
+					expect(answer(), 'signed by this side alone').to.equal('starts');
+
+					expect(close(alice.node, id).ok).to.equal(true);
+					await relay();
+					expect(alice.db.finalOpeningAbandoned(id)).to.equal(true);
+					expect(bob.db.finalOpeningAbandoned(id)).to.equal(false);
+					const coin = Transaction.fromHex(
+						bob.db.loadFinalOpenings()[0].fundingTxHex
+					).ins[PEER];
+					const prev = chain.transaction(
+						Buffer.from(coin.hash).reverse().toString('hex')
+					)!.outs[coin.index];
+					const elsewhere = new Transaction();
+					elsewhere.version = 2;
+					elsewhere.addInput(coin.hash, coin.index);
+					elsewhere.addOutput(
+						Buffer.concat([Buffer.from('0014', 'hex'), Buffer.alloc(20, 9)]),
+						prev.value - 1000
+					);
+					elsewhere.setWitness(0, [
+						Buffer.from(
+							ecc.signSchnorr(
+								elsewhere.hashForWitnessV1(0, [prev.script], [prev.value], 0),
+								PEER_COIN_KEY
+							)
+						)
+					]);
+					chain.mine(elsewhere);
+					chain.advance(200);
+					await settle();
+					expect(answer(), 'the funding can never exist').to.equal('starts');
+
+					current = bob.restart();
+					announce(current.node, alice.node.getLocalFeatures());
+					await current.node.startChainWatcher();
+					chain.mine();
+					await settle();
+					expect(answer(), 'after a run with the extension').to.equal('starts');
+					expect(close(current.node, id).ok).to.equal(true);
+					chain.advance(200);
+					await settle();
+					expect(current.db.finalOpeningAbandoned(id)).to.equal(false);
+					expect(answer(), 'closed by this side too').to.equal('starts');
+				} finally {
+					if (current !== bob) current.node.destroy();
+					bob.close();
+					alice.close();
+				}
+			});
+
+		it("starts once when the peer published the funding and its signatures never came; the node's first sight of the funding refuses the next, and this side's units come home with the extension", async (): Promise<void> => {
+			const chain = new TestChain();
+			const owners = signedHosts(chain, WALLETS);
+			const [alice, bob] = owners;
+			let current: { db: SqliteStorage; node: LightningNode } = bob;
+			const answer = (): string => startAnswer(current.db, bob.root);
+			const relay = relayOf(
+				owners,
+				(side, type): boolean =>
+					side === PEER && type === MessageType.TX_SIGNATURES
+			);
+			let alone: IStartedNode | undefined;
+			try {
+				const id = await opened(owners, relay);
+				const funding = alice.db.loadFinalFundingTransaction(id)!;
+				bob.node.destroy();
+				chain.mine(Transaction.fromBuffer(funding));
+				expect(answer(), 'published, not seen here').to.equal('starts');
+
+				alone = await startNode(bob.db, bob.root, undefined, chain);
+				await alone.node.startChainWatcher();
+				chain.advance(8);
+				await settle();
+				expect(bob.db.loadFinalFundingTransaction(id)).to.deep.equal(funding);
+				expect(answer(), 'seen').to.equal('refused');
+
+				const exit = Transaction.fromBuffer(alice.db.loadFinalOpeningExit(id)!);
+				const mine = exit.outs.findIndex((o): boolean => o.value === 200_000);
+				chain.mine(exit);
+				chain.advance(200);
+				await settle();
+				expect(alone.errors).to.deep.equal([]);
+				alone.close();
+				expect(answer(), 'closed by the peer').to.equal('refused');
+				expect(chain.output(exit.getId(), mine)).to.not.equal(undefined);
+
+				current = bob.restart();
+				await current.node.startChainWatcher();
+				for (let i = 0; i < 3; i++) {
+					chain.mine();
+					await settle();
+				}
+				const spend = chain.spender(exit.getId(), mine);
+				expect(spend, "this side's units").to.not.equal(undefined);
+				expect(
+					chain
+						.transaction(spend!)!
+						.outs.map((o): string => o.script.toString('hex'))
+				).to.deep.equal(['0014' + '02'.repeat(20)]);
+			} finally {
+				alone?.close();
+				if (current !== bob) current.node.destroy();
+				bob.close();
+				alice.close();
+			}
+		});
+	});
 });

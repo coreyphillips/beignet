@@ -25,10 +25,9 @@ import {
 } from './helpers/asset-close-run';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import {
-	HOST_OUTPUT,
 	outpointOf,
-	sponsorWorld,
-	type ISponsorWorld
+	payBalances,
+	sponsorWorld
 } from './helpers/asset-payments-sponsor';
 import {
 	setupAssetSpliceProofs,
@@ -153,57 +152,41 @@ describe('A final wallet that holds an asset needs its extension to start (#2403
 			});
 
 		for (const g of [3, 4, 5, 6] as const)
-			it(`generation ${g}: an asset opening counts once this side signed its funding, not before`, (): void => {
+			it(`generation ${g}: an asset opening counts once its funding is complete here, not before`, (): void => {
 				const w = opening(g);
-				const { store, party } = w.devices[0];
-				const answers: StartAnswer[] = [];
-				const ask = (): void => {
-					answers.push(startAnswer(store, party.root));
+				const answers: StartAnswer[][] = [[], []];
+				const ask = (i: number): void => {
+					const { store, party } = w.devices[i];
+					answers[i].push(startAnswer(store, party.root));
 				};
-				ask();
-				const sign = store.storeAssetOpeningWitnesses.bind(store);
-				store.storeAssetOpeningWitnesses = (
-					...args
-				): ReturnType<typeof sign> => {
-					ask();
-					const wire = sign(...args);
-					ask();
-					return wire;
-				};
+				for (const [i, { store }] of w.devices.entries()) {
+					ask(i);
+					const sign = store.storeAssetOpeningWitnesses.bind(store);
+					store.storeAssetOpeningWitnesses = (
+						...args
+					): ReturnType<typeof sign> => {
+						ask(i);
+						const wire = sign(...args);
+						ask(i);
+						return wire;
+					};
+				}
 				w.fundOpening();
-				ask();
+				for (const i of [0, 1]) ask(i);
 				expect(answers).to.deep.equal([
-					'starts',
-					'starts',
-					'refused',
-					'refused'
+					// It signs first: the other may still give the opening up.
+					['starts', 'starts', 'starts', 'refused'],
+					// Its own signature completes the funding.
+					['starts', 'starts', 'refused', 'refused']
 				]);
-				expect(
-					startAnswer(store, party.root, extension(completeRecoveryHost()))
-				).to.equal('starts');
+				for (const { store, party } of w.devices)
+					expect(
+						startAnswer(store, party.root, extension(completeRecoveryHost()))
+					).to.equal('starts');
 			});
 	});
 
 	describe('closed channels', (): void => {
-		/** Each side's host pays its balance outputs and takes every import. */
-		function payBalances(c: ISponsorWorld): void {
-			for (const i of [0, 1] as const)
-				Object.assign(c.w.p.dualFunding[i], {
-					recoverOutput: async (
-						ctx: Parameters<IAuxiliaryDualFunding['recoverOutput']>[0]
-					): Promise<Transaction> => {
-						const { parent, outputIndex } = ctx;
-						const tx = new Transaction();
-						tx.version = 2;
-						tx.addInput(parent.getHash(), outputIndex, ctx.delay);
-						tx.addOutput(HOST_OUTPUT, parent.outs[outputIndex].value - 400);
-						tx.setWitness(0, ctx.signSweep(tx, [parent]));
-						return tx;
-					},
-					restoreOutputReceipt: async (): Promise<void> => undefined
-				});
-		}
-
 		for (const generation of [5, 6] as const)
 			it(`generation ${generation}: a force close refuses the start until each side recovered its own`, async (): Promise<void> => {
 				await withPaymentsSwitch(async (): Promise<void> => {
