@@ -555,8 +555,8 @@ export interface BeignetNodeOptions
 	assetConversion?: boolean;
 	/**
 	 * For tests on regtest: run the final wallet under the rules real blocks
-	 * and fees need, with regtest's difficulty as the floor. Refused on every
-	 * other network. The wallet does not keep it, so each start needs it.
+	 * need, with regtest's difficulty as the floor. Refused on every other
+	 * network. The wallet does not keep it, so each start needs it.
 	 */
 	mainnetRulesOnRegtest?: boolean;
 	/**

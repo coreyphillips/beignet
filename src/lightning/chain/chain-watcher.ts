@@ -100,7 +100,7 @@ export interface IChainBackend {
 		txid: string,
 		height: number
 	): Promise<{ blockHeight: number; txIndex: number }>;
-	/** Bind a regtest splice txid to its funding block and a locally accepted chain tip. */
+	/** Bind a splice's or a conversion's txid to its funding block and a locally accepted chain tip. */
 	getAssetSpliceInclusion?(
 		txid: string,
 		height: number,
