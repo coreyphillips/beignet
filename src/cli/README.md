@@ -2015,7 +2015,7 @@ Use the ordinary splice-in and splice-out commands to change the channel capacit
 
 Use `beignet channel close <channelId>` for a cooperative close or `beignet channel forceclose <channelId>` to publish the current unilateral exit. An original daemon with a chain connection claims its eligible outputs to the wallet after the applicable delay. A local HTLC second-stage transaction also needs a spendable wallet fee input.
 
-Restart with the original wallet directory and device journal. An encrypted SQLite backup preserves public messages and recovery records. Selecting a current unilateral exit or issuing new signatures requires the original device journal. Keep the original device through final settlement. A whole-device rollback can also roll back that journal.
+Restart with the original wallet directory and device journal. An encrypted SQLite backup preserves public messages and recovery records. Selecting a current unilateral exit or issuing new signatures requires the original device journal. Keep the original device through final settlement. A whole-device rollback can also roll back that journal. The same goes for a clone or a snapshot of its volume: the signer cannot tell it from the original, so never start one beside the original, and never go back to one. With Docker Desktop for Mac, keep the wallet directory in a Docker volume: files in a bind mount there can get new inodes, and the wallet then refuses to start.
 
 The earlier `--final-taproot-wallet` enrollment still provides the opening and readiness profile for existing regtest wallets. It reaches `CHANNEL_READY`. Commitment updates require fresh enrollment with the new switch.
 
