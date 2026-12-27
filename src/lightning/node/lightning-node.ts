@@ -1715,6 +1715,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private conversionChain?: IConversionChainHandle;
 	private currentBlockHeight = 0;
+	/**
+	 * Issue #2404: the last height this process ran its block work at, and
+	 * the last one before it that differs, 0 with none. An add of an outbox
+	 * that fell due between the two has had no expiry pass yet.
+	 */
+	private heardBlockHeight = 0;
+	private previousBlockHeight = 0;
 	/** Composite splice-out engine (issue #1922); built once the manager exists. */
 	private compositeSplices: CompositeSpliceEngine | null = null;
 	/**
@@ -35773,7 +35780,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (this.decidedProfilePreimage(id, htlcId, hash)) return true;
 			const linked = this.linkedForward(Buffer.from(id, 'hex'), htlcId);
 			return (
-				!!linked && !this.isOutgoingLegTerminallyFailed(linked.outKey, hash)
+				!!linked &&
+				!this.isOutgoingLegTerminallyFailed(linked.outKey, hash) &&
+				!this.unofferedLegExpires(linked.outKey, hash, this.currentBlockHeight)
 			);
 		} catch {
 			return true;
@@ -46613,6 +46622,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private runPerBlockWork(blockHeight: number): void {
 		// #2187 Step 6a (section 7): the chain's tip is known from here on.
 		this.chainTipSeen = true;
+		// Issue #2404: a resubscription hands the tip on again, which is no
+		// new height.
+		if (blockHeight !== this.heardBlockHeight) {
+			this.previousBlockHeight = this.heardBlockHeight;
+			this.heardBlockHeight = blockHeight;
+		}
 		// Issue #2098, step 6: the deadlines of the forwards' outgoing
 		// timeouts, for the monitors' next look at the chain, and the fee
 		// coins of a node that forwards, prepared ahead (it yields to any
@@ -48096,6 +48111,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						outKey &&
 						!this.isOutgoingLegTerminallyFailed(outKey, htlc.paymentHash)
 					) {
+						// Issue #2404: as scanForwardTimeouts passes one over.
+						if (
+							this.unofferedLegExpires(outKey, htlc.paymentHash, blockHeight)
+						) {
+							continue;
+						}
 						if (
 							this.skipAutoCloseRecoveryGated(
 								channelId,
@@ -48477,6 +48498,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					continue;
 				}
 
+				// Issue #2404: an add that was never offered is closed, and the
+				// forward failed back, by a pass this block has queued.
+				if (
+					!errored &&
+					this.unofferedLegExpires(outKey, htlc.paymentHash, blockHeight)
+				) {
+					continue;
+				}
+
 				// Outbound unresolved: never fail upstream on time alone. Force-close
 				// the inbound channel so resolution moves on-chain, and keep the forward
 				// mapping so a late downstream settlement can still be honored.
@@ -48599,6 +48629,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			} catch (err) {
 				this.reportProfileFault(forward.inChannelId, err);
 			}
+		}
+	}
+
+	/**
+	 * Issue #2404: whether a forward's outgoing add was never offered and is
+	 * closed by the pass this block queued, which then fails the forward
+	 * back, so no channel has to go to the chain for it. That pass runs once
+	 * the block's turn is over: after a jump of the tip, later than the
+	 * scans. Only an add that fell due since the block heard before counts.
+	 * One that was due then has had its pass, and is judged as any
+	 * unresolved leg, as is one that cannot be read.
+	 */
+	private unofferedLegExpires(
+		outKey: string,
+		paymentHash: Buffer,
+		blockHeight: number
+	): boolean {
+		if (this.preimages.has(paymentHash.toString('hex'))) return false;
+		const [outHex, part] = outKey.split(':offered-');
+		try {
+			const due = this.channelManager['assetPaymentsUnofferedDue'](
+				Buffer.from(outHex, 'hex'),
+				BigInt(part),
+				paymentHash
+			);
+			return (
+				due !== undefined &&
+				due > this.previousBlockHeight &&
+				due <= blockHeight
+			);
+		} catch {
+			return false;
 		}
 	}
 
