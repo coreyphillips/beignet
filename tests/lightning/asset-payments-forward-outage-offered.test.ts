@@ -28,6 +28,7 @@ import {
 	neverOffered,
 	openRound,
 	outageWorld,
+	refuseCloses,
 	roundsWith,
 	stopAnswers,
 	type IOutageWorld,
@@ -246,4 +247,50 @@ describe('A forward whose add was or may have been offered, and one header after
 			expectClosed();
 		});
 	});
+
+	// The one way from passed over to offered: the store refuses the pass of
+	// that block, and the chain then goes back below the add's due height.
+	for (const kind of ['asset', 'bitcoin', 'profile'] as const)
+		it(`O2 (${kind}). passed over, then offered after a rollback: closed for at the next jump`, async () => {
+			await withPaymentsSwitch(async () => {
+				o = await outageWorld(s, kind);
+				const start = o.book.tip;
+				await openRound(o);
+				const expiry = await o.pay();
+				expectNeverOffered(o, 1n);
+				const store = refuseCloses(o);
+				await o.hear(expiry - MARGIN[kind]);
+				expect(store.refused).to.be.greaterThan(0);
+				expect(o.closed(), 'passed over').to.equal(false);
+				expectNeverOffered(o, 1n);
+				store.lift();
+
+				o.away('payee');
+				await o.settle();
+				const link = o.out.link as unknown as {
+					rules: unknown[];
+					held: unknown[];
+				};
+				link.rules.splice(0);
+				link.held.splice(0);
+				for (const chain of o.book.chains.values()) {
+					chain.height = start + 2;
+					chain.mine();
+				}
+				o.book.tip = start + 3;
+				// The nodes with no chain of their own hear it here.
+				await (o.w as unknown as { jump(to: number): Promise<void> }).jump(
+					start + 3
+				);
+				await o.settle();
+				expect(o.closed(), 'after the rollback').to.equal(false);
+				await o.back('payee');
+				await o.settle();
+				expect(roundsWith(o, 1n), 'in a round now').to.equal(1);
+				expect(neverOffered(o)).to.deep.equal([]);
+
+				await o.hear(expiry - MARGIN[kind]);
+				expectClosed();
+			});
+		});
 });
