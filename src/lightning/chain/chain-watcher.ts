@@ -8,6 +8,7 @@
 
 import { collectFinalPeerSecretConflicts } from '../storage/final-peer-secrets';
 import { clearReportMark, markReportCurrent } from './report-tip';
+import { isUnansweredRead, UNANSWERED_READS_REPORTED } from './unanswered-read';
 import { EventEmitter } from 'events';
 import type { IAssetSpliceInclusionRecovery } from './asset-splice-inclusion';
 import type {
@@ -141,6 +142,8 @@ interface IWatchedFunding {
 	 * different txid and must trigger the breach path.
 	 */
 	ignoreSpendTxid?: string;
+	/** Current asset splice checks in a row whose read had no answer (#2383). */
+	unansweredReads?: number;
 	/**
 	 * Consecutive confirmation checks in which the funding tx was absent from
 	 * the script's history entirely (neither mempool nor chain). A zero-conf
@@ -568,14 +571,15 @@ export interface IChainWatcherChannelManager {
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
-	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b). */
+	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b); `unspent`: this scan found the candidate's output unspent (#2383). */
 	observeConversionFunding?(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: ((height: number) => Promise<IAssetSpliceAnchor>) | undefined,
 		fresh: () => boolean,
-		tip?: number
+		tip?: number,
+		unspent?: boolean
 	): Promise<void>;
 	/** `txid` is the watched funding's (#2151 Step 4c2, section 5). */
 	assetOpeningAnchor?(
@@ -3778,7 +3782,9 @@ export class ChainWatcher extends EventEmitter {
 						fresh,
 						// The tip of this check, which the lock's guard compares
 						// (#2151 Step 5b, v1.1 item 1).
-						this.currentBlockHeight
+						this.currentBlockHeight,
+						// Whether the candidate is still the live funding (#2383).
+						!!funding
 					)
 					?.catch((error: unknown): void => {
 						if (current()) this.emitError(error as Error);
@@ -3793,8 +3799,14 @@ export class ChainWatcher extends EventEmitter {
 							id,
 							watched.txid,
 							height,
-							(h, recovery) =>
-								prove.call(this.backend, watched.txid, h, recovery),
+							(h, recovery): Promise<IAssetSpliceAnchor> =>
+								prove
+									.call(this.backend, watched.txid, h, recovery)
+									.then((anchor): IAssetSpliceAnchor => {
+										// An answer ends a run of unanswered reads (#2383).
+										watched.unansweredReads = undefined;
+										return anchor;
+									}),
 							fresh,
 							mempoolCandidate
 								? (parent, recovery): Promise<boolean> =>
@@ -3802,14 +3814,25 @@ export class ChainWatcher extends EventEmitter {
 											watched.txid,
 											parent,
 											recovery,
-											fresh
+											fresh,
+											(): void => {
+												// An answer ends a run of unanswered reads (#2383).
+												watched.unansweredReads = undefined;
+											}
 										)
 								: undefined,
 							!!funding
 						);
 					} catch (error) {
 						finish?.();
-						if (current()) this.emitError(error as Error);
+						// A read the server answered with an error is asked again
+						// at the next block, and reported only once it fails that
+						// many current checks in a row (#2383).
+						if (
+							current() &&
+							this.reportedSpliceFailure(watched, error, fresh())
+						)
+							this.emitError(error as Error);
 					}
 					if (!fresh()) return;
 				}
@@ -3858,12 +3881,38 @@ export class ChainWatcher extends EventEmitter {
 			await this.checkFundingSpent(watched, generation, key);
 	}
 
-	/** A known mempool splice can hide its confirmed parent from listunspent. */
+	/**
+	 * Whether an asset splice check's failure is reported (#2383): a refusal
+	 * always, a read the server answered with an error only at the current
+	 * check that makes it fail that many in a row, once a row. A refusal and
+	 * an answered lookup end the row; a check that looks nothing up does not.
+	 */
+	private reportedSpliceFailure(
+		watched: IWatchedFunding,
+		error: unknown,
+		fresh: boolean
+	): boolean {
+		if (!isUnansweredRead(error)) {
+			watched.unansweredReads = undefined;
+			return true;
+		}
+		// Stale here only on a fault path: a throw in handleNewBlock before its
+		// funding loop leaves the tip moved with no new check of the watch.
+		if (!fresh) return false;
+		watched.unansweredReads = (watched.unansweredReads ?? 0) + 1;
+		return watched.unansweredReads === UNANSWERED_READS_REPORTED;
+	}
+
+	/**
+	 * A known mempool splice can hide its confirmed parent from listunspent.
+	 * `answered` is told when the parent's inclusion lookup answers (#2383).
+	 */
 	private async proveMempoolSpliceParent(
 		candidate: string,
 		parent: IFinalFundingReference,
 		recovery: IAssetSpliceInclusionRecovery,
-		current: () => boolean
+		current: () => boolean,
+		answered?: () => void
 	): Promise<boolean> {
 		const tx = bitcoin.Transaction.fromHex(parent.fundingTxHex);
 		const txid = tx.getId(),
@@ -3903,6 +3952,7 @@ export class ChainWatcher extends EventEmitter {
 			height,
 			recovery
 		);
+		answered?.();
 		return (
 			current() &&
 			proof.txid === txid &&

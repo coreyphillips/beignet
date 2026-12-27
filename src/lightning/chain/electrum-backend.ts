@@ -12,6 +12,7 @@ import {
 	verifyAssetSpliceInclusion,
 	type IAssetSpliceInclusionRecovery
 } from './asset-splice-inclusion';
+import { unansweredRead } from './unanswered-read';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 import * as bitcoin from 'bitcoinjs-lib';
 
@@ -734,10 +735,15 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 					txid,
 					height,
 					tip,
-					async (requested) => {
+					async (requested): Promise<string> => {
 						const answer = await source.getBlockHex({ height: requested });
+						// No answer: the chain is unavailable for this lookup (#2383).
 						if (answer.isErr())
-							throw new Error('Asset splice header unavailable');
+							throw unansweredRead(
+								new ChainBackendUnavailableError(
+									'Asset splice header unavailable'
+								)
+							);
 						return answer.value;
 					},
 					() => source.getTransactionMerkle({ tx_hash: txid, height }),

@@ -20,12 +20,24 @@
  * and the entry asks nothing more until the candidate leaves the chain, or
  * a start finds the rules passing, when `conversion-refused-left` gives the
  * channel back.
+ *
+ * #2383: a confirmed entry whose output is spent, found at the height of
+ * its last sighting on tips each known to build on the last, is looked up
+ * no more while a close of its channel, or the channel's newer unspent
+ * funding, is 6 deep. A header or merkle read the server answers with an
+ * error is no answer: the next observation asks again, and it is reported
+ * only once it fails `UNANSWERED_READS_REPORTED` current lookups of the
+ * entry in a row.
  */
 import type { BIP32Interface } from 'bip32';
 import {
 	decodeSpliceLockedMessage,
 	encodeSpliceLockedMessage
 } from '../message/splice';
+import {
+	isUnansweredRead,
+	UNANSWERED_READS_REPORTED
+} from '../chain/unanswered-read';
 import type { IFinalBranchReaders } from '../storage/final-branch-readers';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type {
@@ -124,6 +136,8 @@ export interface IConversionLockDeps {
 	adopted?: (id: string) => void;
 	/** A refused adoption's hold, or its end, is on disk (#2366): the hold's memo is read again. */
 	heldChanged?: (id: string) => void;
+	/** A close of the channel, or another of its unspent fundings above `height`, is 6 deep (#2383): what buries a confirmed candidate found at `height`. */
+	buried?: (id: string, txid: string, height: number) => boolean;
 }
 
 interface ISample {
@@ -180,6 +194,12 @@ interface IEntry {
 	rebroadcast?: boolean;
 	/** The standing refusal of the adoption, from disk (#2366): nothing is asked while it stands. */
 	refused?: IRefusedAt;
+	/** The height of the last sighting, while each new tip is known to build on the last (#2383). */
+	anchoredAt?: number;
+	/** Whether the last scan found the candidate's output unspent, the live funding (#2383). */
+	unspent?: boolean;
+	/** Current lookups in a row whose read had no answer (#2383). */
+	unanswered?: number;
 }
 
 /** Where a final refusal met the candidate (#2366): the anchor's block and the candidate's height. */
@@ -629,10 +649,14 @@ export class ConversionLockCoordinator {
 		prove: ConversionInclusionLookup | undefined,
 		fresh: () => boolean,
 		// The chain watcher's tip (#2151 Step 5b, v1.1 item 1). APPENDED.
-		tip?: number
+		tip?: number,
+		// What the watcher's scan read (#2383), absent when a sample is
+		// proved again. APPENDED.
+		unspent?: boolean
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !fresh()) return Promise.resolve();
+		if (unspent !== undefined) e.unspent = unspent;
 		// At most one observation waits on the entry's chain: while a host
 		// verify is out, each later check replaces the waiting one's
 		// arguments, so the chain does not grow (#2151 Step 5a, v2.5 item 2).
@@ -691,6 +715,14 @@ export class ConversionLockCoordinator {
 				height !== undefined && height > 0
 					? { height, prove, current: fresh, tip }
 					: undefined;
+			// Nothing left to prove (#2383): the skip stands for the sighting
+			// the lookup would make. Read at each observation, so a
+			// reorganisation of the close or of the spend resumes the lookups.
+			if (e.sample && this.buried(e, e.sample.height)) {
+				e.sighting = tip;
+				return;
+			}
+			e.anchoredAt = undefined;
 			if (!e.sample) {
 				// No height: an adopted lock that lost its anchor needs
 				// reconciliation, on a second absence at a higher tip with no
@@ -706,13 +738,22 @@ export class ConversionLockCoordinator {
 				if (current()) await this.settled(e);
 				return;
 			}
+			const at = e.sample.height;
 			let anchor: IAssetSpliceAnchor;
 			try {
-				anchor = await prove(e.sample.height);
+				anchor = await prove(at);
 			} catch (error) {
-				if (current()) this.reportOnce(e.id, message(error));
+				if (!current()) return;
+				// No answer: the next observation asks again, and a read that
+				// fails that many current lookups in a row is reported (#2383).
+				if (isUnansweredRead(error)) {
+					e.unanswered = (e.unanswered ?? 0) + 1;
+					if (e.unanswered < UNANSWERED_READS_REPORTED) return;
+				} else e.unanswered = undefined;
+				this.reportOnce(e.id, message(error));
 				return;
 			}
+			e.unanswered = undefined;
 			if (!current()) return;
 			if (anchor.txid !== e.terms.txid) throw new Error(T.differs);
 			// On our lock's block, an adopted entry takes only an anchor with
@@ -737,8 +778,10 @@ export class ConversionLockCoordinator {
 				Number.isSafeInteger(anchor.confirmations) &&
 				anchor.confirmations >= e.terms.minimumDepth &&
 				this.lastLocal(e)?.blockHash === anchor.blockHash
-			)
+			) {
 				e.sighting = tip;
+				e.anchoredAt = at;
+			}
 			if (current()) await this.settled(e);
 		} catch (error) {
 			if (error instanceof LockReport) {
@@ -790,6 +833,27 @@ export class ConversionLockCoordinator {
 		e.refused = undefined;
 		e.verified = undefined;
 		this.contained(e.id, (): void => this.deps.heldChanged?.(e.id));
+	}
+
+	/**
+	 * Whether a confirmed candidate found at `height` is buried (#2383): its
+	 * output spent, so it is not the live funding; its last sighting at this
+	 * height, with every tip since known to build on the last; and a close
+	 * of the channel, or its newer unspent funding, 6 deep. Nothing is owed:
+	 * its confirm answered, and a reconciled or refused entry proves nothing.
+	 */
+	private buried(e: IEntry, height: number): boolean {
+		return (
+			e.confirmed &&
+			e.unspent === false &&
+			e.anchoredAt === height &&
+			!!this.deps.buried?.(e.id, e.terms.txid, height)
+		);
+	}
+
+	/** A tip not known to build on the last one (#2383): each candidate's block is looked up again. */
+	tipUnlinked(): void {
+		for (const e of this.entries.values()) e.anchoredAt = undefined;
 	}
 
 	/**

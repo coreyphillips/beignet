@@ -27,6 +27,7 @@ import {
 	computeScriptHash,
 	type IChainBackend
 } from '../../../src/lightning/chain/chain-watcher';
+import { ElectrumBackend } from '../../../src/lightning/chain/electrum-backend';
 import { FINAL_CONVERSION_TEXTS } from '../../../src/lightning/storage/final-conversion-exits';
 import {
 	verifyAssetSpliceInclusion,
@@ -642,6 +643,11 @@ export class HeaderChain {
 		return { height: this.tipHeight, hash: b.getId(), hex: b.toHex(true) };
 	}
 
+	/** The 80-byte header at `height`, hex, as `blockchain.block.header` answers it. */
+	hexAt(height: number): string {
+		return this.block(height).toHex(true);
+	}
+
 	/** The electrum `blockchain.transaction.get_merkle` answer. */
 	branch(txid: string, height: number): unknown {
 		if (this.placed.get(height) !== txid) return { error: 'not in block' };
@@ -669,6 +675,57 @@ export class HeaderChain {
 			recovery
 		);
 	}
+}
+
+/** The reads `electrumOver`'s source answers with an error, each counted down as it is read. */
+export interface IElectrumFaults {
+	/** Header reads (`getBlockHex`). */
+	headers: number;
+	/** Merkle branch reads (`getTransactionMerkle`). */
+	proofs: number;
+	/** Every branch is answered with a wrong sibling: a refusal, not a failed read. */
+	wrongBranch?: boolean;
+	/** The next failed header read answers only once this settles (taken by that read). */
+	hold?: Promise<void>;
+}
+
+/**
+ * #2383: the engine's `ElectrumBackend.getAssetSpliceInclusion` over a stub
+ * Electrum source serving `chain`'s headers and branches, so a read that
+ * fails throws from the production site.
+ */
+export function electrumOver(
+	chain: HeaderChain,
+	faults: IElectrumFaults
+): ElectrumBackend {
+	const source = {
+		electrumNetwork: 'bitcoinRegtest',
+		getBlockHeader: (): IHeader => chain.tip(),
+		getBlockHex: async ({ height }: { height: number }): Promise<unknown> => {
+			if (faults.headers > 0) {
+				faults.headers--;
+				const hold = faults.hold;
+				faults.hold = undefined;
+				await hold;
+				return { isErr: (): boolean => true, error: new Error('Timed Out.') };
+			}
+			return { isErr: (): boolean => false, value: chain.hexAt(height) };
+		},
+		getTransactionMerkle: async (q: {
+			tx_hash: string;
+			height: number;
+		}): Promise<unknown> => {
+			if (faults.proofs > 0) {
+				faults.proofs--;
+				return { error: true, data: 'Timed Out.' };
+			}
+			const branch = chain.branch(q.tx_hash, q.height) as object;
+			return faults.wrongBranch
+				? { ...branch, merkle: ['00'.repeat(32)] }
+				: branch;
+		}
+	};
+	return new ElectrumBackend(source as never, 4000);
 }
 
 export class TwoExitBackend implements IChainBackend {
