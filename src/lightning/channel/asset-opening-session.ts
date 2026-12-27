@@ -253,13 +253,18 @@ export class AssetOpeningSession {
 	}
 	/**
 	 * The remembered opening was abandoned unsigned: the host releases what
-	 * it reserved, and the stage finishes once it has.
+	 * it reserved, and the stage finishes once it has. A host still `signing`
+	 * the funding can reserve until it answers, so it hears the end after.
 	 */
-	abandonAdmitted(): void {
+	abandonAdmitted(signing?: Promise<unknown>): void {
 		this.stopped = true;
 		this.generation++;
 		this.chunks.clear();
 		clearTimeout(this.timer);
+		if (signing)
+			this.tail = Promise.allSettled([this.tail, signing]).then(
+				() => undefined
+			);
 		this.cleanup();
 	}
 	detach(): void {

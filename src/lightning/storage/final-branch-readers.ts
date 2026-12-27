@@ -336,7 +336,8 @@ export interface IFinalBranchReaders {
 	typeLedgerHeight(channelId: string): number | undefined;
 	/**
 	 * A final close of the channel, `closeTxid` spending `spends`: the wallet
-	 * inputs of every splice of an output it spent are released (#2311).
+	 * inputs of every splice of an output it spent, or built on such a
+	 * splice or conversion, are released (#2311).
 	 */
 	releaseClosedSpliceInputs(
 		id: string,

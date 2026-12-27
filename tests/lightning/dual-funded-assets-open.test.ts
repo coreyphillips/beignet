@@ -29,6 +29,7 @@ import {
 	decodeAcceptChannel2Message,
 	encodeOpenChannel2Message
 } from '../../src/lightning/message/dual-funding';
+import { encodeTxAbortMessage } from '../../src/lightning/message/interactive-tx';
 import { MessageType } from '../../src/lightning/message/types';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
 import type { IFundingProvider } from '../../src/lightning/node/types';
@@ -192,7 +193,8 @@ function announce(node: LightningNode, remote: FeatureFlags) {
 // This host signs real Bitcoin inputs. The independent regtest host verifies the asset proofs.
 function signedHosts(
 	chain: TestChain,
-	wallets: (boolean | IRecoveryWallet)[] = [true, true]
+	wallets: (boolean | IRecoveryWallet)[] = [true, true],
+	hooks?: Partial<IAuxiliaryDualFunding>
 ) {
 	const fundingRoot = Buffer.alloc(32, 5),
 		keys = [Buffer.alloc(32, 41), Buffer.alloc(32, 42)];
@@ -304,7 +306,8 @@ function signedHosts(
 						)
 					)
 				]);
-			}
+			},
+			...hooks
 		})
 	);
 }
@@ -449,6 +452,69 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 			expect(types).not.to.include(MessageType.TX_SIGNATURES);
 			expect(types).not.to.include(MessageType.COMMITMENT_SIGNED);
 			expect(types).not.to.include(MessageType.CHANNEL_READY);
+		} finally {
+			bob.close();
+			alice.close();
+		}
+	});
+	it('tells a host still signing the funding of the abandoned opening once it has answered (#2311)', async function () {
+		this.timeout(60000);
+		const events: string[] = [];
+		let resume!: () => void;
+		const paused = new Promise<void>((done) => (resume = done));
+		const pause = {
+			signFunding: async (): Promise<Buffer[][]> => {
+				events.push('signing');
+				await paused;
+				events.push('signed');
+				return [[Buffer.alloc(64, 1)]];
+			},
+			abandon: async (): Promise<void> => {
+				events.push('abandoned');
+			}
+		};
+		const [alice, bob] = signedHosts(new TestChain(), [true, true], pause);
+		const owners = [alice, bob];
+		const tick = (): Promise<void> =>
+			new Promise<void>((done) => setImmediate(done));
+		try {
+			announce(alice.node, bob.node.getLocalFeatures());
+			announce(bob.node, alice.node.getLocalFeatures());
+			await Promise.all(owners.map((o) => o.node.startChainWatcher()));
+			open(alice.node, bob.node);
+			const sent = [0, 0];
+			for (let n = 0; n < 60 && !events.length; n++) {
+				for (const side of [0, 1])
+					for (const msg of owners[side].sent.slice(sent[side])) {
+						sent[side]++;
+						owners[1 - side].node.handlePeerMessage(
+							owners[side].node.getNodeId(),
+							msg.type,
+							msg.payload
+						);
+					}
+				await tick();
+			}
+			expect(events).to.deep.equal(['signing']);
+			// Bob adds less, so his host signs first.
+			const { channelId } = bob.db.loadFinalOpenings()[0];
+			bob.node.handlePeerMessage(
+				alice.node.getNodeId(),
+				MessageType.TX_ABORT,
+				encodeTxAbortMessage({
+					channelId: Buffer.from(channelId, 'hex'),
+					data: Buffer.alloc(0)
+				})
+			);
+			await tick();
+			expect(bob.db.finalOpeningAbandoned(channelId)).to.equal(true);
+			expect(events).to.deep.equal(['signing']);
+			expect(bob.db.listAssetOpenStages()).to.deep.equal([channelId]);
+			resume();
+			for (let i = 0; i < 5; i++) await tick();
+			expect(events).to.deep.equal(['signing', 'signed', 'abandoned']);
+			expect(bob.db.listAssetOpenStages()).to.deep.equal([]);
+			expect(bob.db.loadFinalLocalTxSignatures(channelId)).to.equal(null);
 		} finally {
 			bob.close();
 			alice.close();

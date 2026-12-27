@@ -14,15 +14,26 @@ import {
 	ChannelManager,
 	type IChannelManagerConfig
 } from '../../src/lightning/channel/channel-manager';
+import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { MessageType } from '../../src/lightning/message/types';
+import type { IFundingProvider } from '../../src/lightning/node/types';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
+import { scratch } from './helpers/channel-type-pairs';
 import {
 	bindProbe,
 	deviceOf,
 	releaseSlots,
 	TRANSCRIPT_CHANGED
 } from './helpers/conversion-input-release';
+import {
+	adoptBoth,
+	ERA_SPLICE_OUT,
+	lockRun,
+	setEraProvider,
+	settleLong
+} from './helpers/conversion-lock';
 import { boundParticipant } from './helpers/final-opening-signing';
 import {
 	fundReadyPair,
@@ -47,15 +58,24 @@ function report(
 	manager: ChannelManager,
 	id: string,
 	spend: Transaction,
-	tip: number
+	tip: number,
+	height = CLOSE_HEIGHT
 ): void {
 	manager.handleNewBlock(tip);
 	manager.handleFundingSpent(
 		Buffer.from(id, 'hex'),
 		spend,
-		CLOSE_HEIGHT,
+		height,
 		Buffer.alloc(0)
 	);
+}
+
+/** Some close of the funding output `index` of `funding`. */
+function closeOf(funding: Transaction, index: number): Transaction {
+	const tx = new Transaction();
+	tx.addInput(funding.getHash(), index);
+	tx.addOutput(payments.p2wpkh({ hash: Buffer.alloc(20, 9) }).output!, 1000);
+	return tx;
 }
 
 describe('An ended splice releases its wallet inputs (#2311)', function () {
@@ -97,20 +117,24 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 			a = SqliteStorage.createFinalWallet(path.join(dir, 'a'), alice.binding);
 			b = SqliteStorage.createFinalWallet(path.join(dir, 'b'), bob.binding);
 			id = fundReadyPair(a, b, alice, bob);
-			coin = new Transaction();
-			coin.addInput(Buffer.alloc(32, 55), 1);
-			coin.addOutput(
-				payments.p2wpkh({
-					pubkey: alice.keys.channelBasepoints.fundingPubkey
-				}).output!,
-				17000
-			);
+			coin = walletCoin(55);
 		});
 		afterEach(() => {
 			a.close();
 			b.close();
 		});
 
+		function walletCoin(tag: number): Transaction {
+			const tx = new Transaction();
+			tx.addInput(Buffer.alloc(32, tag), 1);
+			tx.addOutput(
+				payments.p2wpkh({
+					pubkey: alice.keys.channelBasepoints.fundingPubkey
+				}).output!,
+				17000
+			);
+			return tx;
+		}
 		function begin(channel = id): void {
 			session(channel).begin(true, {
 				localDelta: '10000',
@@ -163,6 +187,20 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 					}
 				}
 			throw new Error('The splice never reached the wallet');
+		}
+		/** Splice the coin in, signed, and lock it on both sides. */
+		function adopt(): void {
+			spliceIn('signs');
+			session().next();
+			const child = Transaction.fromHex(
+				a.loadFinalSpliceAttempts(id).at(-1)!.funded!
+			).getId();
+			const theirs = b.finalSpliceSession(id, bob.root);
+			theirs.next();
+			theirs.receive(session().lock(child)!);
+			session().receive(theirs.lock(child)!);
+			expect(session().next(undefined, child)?.adopted).to.equal(child);
+			theirs.next(undefined, child);
 		}
 		/** End alice's attempt. Bob, who signs first here, keeps his. */
 		function abort(): void {
@@ -244,16 +282,7 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 
 		it('frees an adopted splice a reorg undid, once a close of its parent is 6 blocks deep', () => {
 			const close = Transaction.fromBuffer(a.loadFinalOpeningExit(id)!);
-			spliceIn('signs');
-			session().next();
-			const child = Transaction.fromHex(
-				a.loadFinalSpliceAttempts(id)[0].funded!
-			).getId();
-			const theirs = b.finalSpliceSession(id, bob.root);
-			theirs.next();
-			theirs.receive(session().lock(child)!);
-			session().receive(theirs.lock(child)!);
-			expect(session().next(undefined, child)?.adopted).to.equal(child);
+			adopt();
 			const manager = managerOf(a, alice);
 			report(manager, id, close, CLOSE_HEIGHT + 4);
 			expect(bindProbe(a, outpoint())).to.equal(BOUND);
@@ -262,6 +291,42 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 			]);
 			report(manager, id, close, CLOSE_HEIGHT + 5);
 			expect([...a.loadFinalSpliceWalletOutpoints()]).to.deep.equal([]);
+			expect(bindProbe(a, outpoint())).to.equal('binds');
+		});
+
+		it('frees the splices built on one a close of its parent undid', () => {
+			const close = Transaction.fromBuffer(a.loadFinalOpeningExit(id)!);
+			const coins: string[] = [];
+			for (const tag of [56, 57]) {
+				coin = walletCoin(tag);
+				adopt();
+				coins.push(outpoint());
+			}
+			coin = walletCoin(58);
+			spliceIn('signs');
+			coins.push(outpoint());
+			const manager = managerOf(a, alice);
+			report(manager, id, close, CLOSE_HEIGHT + 4);
+			for (const o of coins) expect(bindProbe(a, o)).to.equal(BOUND);
+			report(manager, id, close, CLOSE_HEIGHT + 5);
+			expect([...a.loadFinalSpliceWalletOutpoints()]).to.deep.equal([]);
+			reopen();
+			expect([...a.loadFinalSpliceWalletOutpoints()]).to.deep.equal([]);
+			for (const o of coins) expect(bindProbe(a, o)).to.equal('binds');
+		});
+
+		it('frees only the splices built on the one a close spends', () => {
+			adopt();
+			const kept = outpoint();
+			const { funding } = a.loadFinalSpliceAttempts(id)[0].candidate!;
+			const close = closeOf(
+				Transaction.fromHex(funding.fundingTxHex),
+				funding.fundingOutputIndex
+			);
+			coin = walletCoin(56);
+			spliceIn('signs');
+			report(managerOf(a, alice), id, close, CLOSE_HEIGHT + 5);
+			expect(bindProbe(a, kept)).to.equal(BOUND);
 			expect(bindProbe(a, outpoint())).to.equal('binds');
 		});
 
@@ -317,6 +382,56 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 		});
 	});
 
+	it('frees a splice built on a conversion a close of its parent undid', async () => {
+		const s = scratch('splice-input-release-');
+		try {
+			const r = await lockRun(s, 'asset');
+			await adoptBoth(r);
+			const store = r.p.stores[0];
+			const key = Buffer.alloc(32, 21);
+			const { output } = payments.p2wpkh({ pubkey: getPublicKey(key) });
+			const coin = new Transaction();
+			coin.addInput(Buffer.alloc(32, 58), 0);
+			coin.addOutput(output!, 17000);
+			const outpoint = coin.getId() + ':0';
+			setEraProvider(r.p);
+			const [manager] = r.p.managers;
+			manager.setFundingProvider({
+				resolveFinalSpliceInputs:
+					async (): Promise<ReturnType<typeof walletSigner>> =>
+					(tx, indices, prevouts) =>
+						walletSigner(key, indices[0], [])(tx, indices, prevouts)
+			} as unknown as IFundingProvider);
+			manager.startFinalSplice(r.p.channelId, {
+				...ERA_SPLICE_OUT,
+				localDelta: '10000',
+				inputs: [{ prevTxHex: coin.toHex(), vout: 0, sequence: 0xfffffffd }],
+				outputs: [{ value: '6500', script: output!.toString('hex') }]
+			});
+			await settleLong(r.p);
+			expect([...store.loadFinalSpliceWalletOutpoints()]).to.include(outpoint);
+			expect(bindProbe(store, outpoint)).to.equal(BOUND);
+			const opening = store.loadFinalOpening(r.p.id)!;
+			const height = r.height + 100;
+			report(
+				manager,
+				r.p.id,
+				closeOf(
+					Transaction.fromHex(opening.fundingTxHex),
+					opening.fundingOutputIndex
+				),
+				height + 5,
+				height
+			);
+			expect([...store.loadFinalSpliceWalletOutpoints()]).not.to.include(
+				outpoint
+			);
+			expect(bindProbe(store, outpoint)).to.equal('binds');
+		} finally {
+			s.release();
+		}
+	});
+
 	describe('an asset splice', () => {
 		let f: ReturnType<typeof setupAssetSpliceProofs>;
 		beforeEach(() => {
@@ -343,6 +458,40 @@ describe('An ended splice releases its wallet inputs (#2311)', function () {
 			expect(releaseSlots(store)).to.deep.equal([
 				`wallet-release/splice-parent/${f.id}/${e.parent.fundingTxid}/${e.parent.outputIndex}`
 			]);
+			expect([...store.loadFinalSpliceWalletOutpoints()]).to.deep.equal([]);
+			expect(bindProbe(store, outpoint)).to.equal('binds');
+		});
+
+		it('frees a splice built on one a close of its parent undid', () => {
+			const { store } = f.devices[0];
+			const e = f.evidence(0);
+			const [outpoint] = [...store.loadFinalSpliceWalletOutpoints()];
+			// The fixture's splice, read as built on an earlier splice of `first`.
+			const first = new Transaction();
+			first.addInput(Buffer.alloc(32, 9), 0);
+			first.addOutput(Buffer.from('6a', 'hex'), 0);
+			const scope = store as unknown as {
+				assetSpliceScope(id: string): unknown[];
+			};
+			const read = scope.assetSpliceScope.bind(store);
+			sinon.stub(scope, 'assetSpliceScope').callsFake((id) => [
+				{
+					kind: 'exit-proofs',
+					evidence: {
+						finalDigest: 'e0'.repeat(32),
+						parent: { fundingTxid: first.getId(), outputIndex: 0 },
+						candidate: e.parent
+					}
+				},
+				...read(id)
+			]);
+			const release = (closeTxid: string): void =>
+				finalBranchReaders(store)!.releaseClosedSpliceInputs(f.id, closeTxid, [
+					first.getId() + ':0'
+				]);
+			release(e.parent.fundingTxid);
+			expect(bindProbe(store, outpoint)).to.equal(BOUND);
+			release(closeOf(first, 0).getId());
 			expect([...store.loadFinalSpliceWalletOutpoints()]).to.deep.equal([]);
 			expect(bindProbe(store, outpoint)).to.equal('binds');
 		});

@@ -6344,8 +6344,9 @@ export class SqliteStorage implements IStorageBackend {
 
 	/**
 	 * A close of the channel is final: `closeTxid`, which spends `spends`.
-	 * No splice of an output it spent can confirm, signed or not, so the
-	 * wallet inputs of every such splice go back, plain and asset. The
+	 * No splice of an output it spent can confirm, signed or not, nor can one
+	 * built on such a splice or on a conversion of that output. The wallet
+	 * inputs of every such splice go back, plain and asset. The
 	 * device's release is the record of the end, and the engine's own
 	 * reservation reads it, so the two cannot disagree after a crash.
 	 */
@@ -6357,37 +6358,37 @@ export class SqliteStorage implements IStorageBackend {
 		const authority = this.openingAuthority;
 		if (!authority) return;
 		const inputs = new Map<string, Set<string>>();
-		const spliced = new Set<string>();
+		// The output each splice or conversion spends, and the one it creates.
+		const fundings: { parent: string; child: string }[] = [];
 		for (const a of this.spliceScopeAttempts(channelId)) {
 			if (a.aborted !== undefined) continue;
 			const parent = parentOutpoint(a.intent.parent);
 			const held = inputs.get(parent) ?? new Set<string>();
 			for (const o of spliceIntentOutpoints(a)) held.add(o);
 			inputs.set(parent, held);
-			if (
-				a.candidate &&
-				Transaction.fromHex(a.candidate.funding.fundingTxHex).getId() ===
-					closeTxid
-			)
-				spliced.add(parent);
+			if (a.candidate)
+				fundings.push({ parent, child: parentOutpoint(a.candidate.funding) });
 		}
 		const rows = this.assetSpliceScope<AssetWalletJournalEvent>(channelId);
 		for (const [parent, held] of assetWalletInputState(rows).byParent)
 			inputs.set(parent, new Set([...(inputs.get(parent) ?? []), ...held]));
-		for (const r of rows)
-			if (
-				r.kind === 'exit-proofs' &&
-				r.evidence.candidate.fundingTxid === closeTxid
-			)
-				spliced.add(
-					r.evidence.parent.fundingTxid + ':' + r.evidence.parent.outputIndex
-				);
+		for (const { parent: p, candidate: c } of [
+			...rows.flatMap((r) => (r.kind === 'exit-proofs' ? [r.evidence] : [])),
+			...this.finalConversions(channelId, true)
+		])
+			fundings.push({
+				parent: p.fundingTxid + ':' + p.outputIndex,
+				child: c.fundingTxid + ':' + c.outputIndex
+			});
+		const dead = new Set(spends);
+		for (const { parent, child } of fundings)
+			if (child.startsWith(closeTxid + ':')) dead.delete(parent);
+		// A Set's loop visits what it adds, so this follows a chain of any length.
+		for (const output of dead)
+			for (const { parent, child } of fundings)
+				if (parent === output) dead.add(child);
 		for (const [parent, own] of inputs) {
-			if (
-				!spends.includes(parent) ||
-				spliced.has(parent) ||
-				this.spliceParentClosed(channelId, parent)
-			)
+			if (!dead.has(parent) || this.spliceParentClosed(channelId, parent))
 				continue;
 			const [txid, index] = parent.split(':');
 			authority.releaseFundingInputs(

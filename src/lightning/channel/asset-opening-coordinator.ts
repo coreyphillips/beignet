@@ -187,7 +187,7 @@ export class AssetOpeningCoordinator {
 	}
 
 	/** A remembered opening ended unsigned: the host hears it, with the stage's terms. */
-	abandoned(id: string): void {
+	abandoned(id: string, signing?: Promise<unknown>): void {
 		let s = this.sessions.get(id);
 		if (!s) {
 			// A restart leaves an admitted opening's stage without a session.
@@ -196,7 +196,7 @@ export class AssetOpeningCoordinator {
 			s = this.make(JSON.parse(raw.toString()) as IAssetOpeningStart);
 			this.sessions.set(id, s);
 		}
-		s.abandonAdmitted();
+		s.abandonAdmitted(signing);
 	}
 
 	/** The funding is signed by both sides. */

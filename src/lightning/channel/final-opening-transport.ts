@@ -153,10 +153,14 @@ export class FinalOpeningTransport {
 		private readonly assetFunded: (id: string) => boolean = () => false,
 		/** The asset splice gate went from closed to open (#2324). Never throws. */
 		private readonly assetSpliceOpened?: (id: string) => void,
-		/** An unsigned opening ended and its inputs are free (#2311). Never throws. */
+		/**
+		 * An unsigned opening ended and its inputs are free (#2311). `signing` is
+		 * the host's signature of its funding, if still in flight. Never throws.
+		 */
 		private readonly abandoned?: (
 			candidate: IFinalOpeningCandidate,
-			reason: string
+			reason: string,
+			signing?: Promise<unknown>
 		) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
@@ -500,7 +504,7 @@ export class FinalOpeningTransport {
 			} catch {
 				// The end is on disk: the peer's next reestablish is answered with it.
 			}
-		this.abandoned?.(candidate, reason);
+		this.abandoned?.(candidate, reason, this.assetFunding.get(id));
 		return true;
 	}
 

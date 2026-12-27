@@ -1647,8 +1647,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					}
 				},
 				(id): void => this.assetSpliceGateOpened(id),
-				(candidate, reason): void => {
-					this.assetOpening?.abandoned(candidate.channelId);
+				(candidate, reason, signing): void => {
+					this.assetOpening?.abandoned(candidate.channelId, signing);
 					releaseInputPledgesBestEffort(
 						this.fundingProvider,
 						[...finalOpeningWalletOutpoints([candidate])].map(
