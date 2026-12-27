@@ -388,6 +388,7 @@ import {
 	isAssetOpeningType
 } from '../features/asset-opening';
 import { completeAssetOpeningHost } from '../channel/asset-opening-coordinator';
+import { requireFinalAssetProvider } from './final-asset-provider';
 import {
 	PEER_STORAGE_MAX_BYTES,
 	encodePeerStorageMessage,
@@ -2472,6 +2473,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const leaveLifecycleToCreate = constructingForCreate;
 		constructingForCreate = false;
 		const finalDaemon = finalDaemonForNode(nodeConfig);
+		// Before anything below writes, watches or dials (#2403).
+		if (finalDaemon)
+			requireFinalAssetProvider(
+				finalDaemon.storage,
+				nodeConfig.auxiliaryChannels
+			);
 		const config = resolveNodeConfig(nodeConfig);
 		// Peers ignore a node_announcement whose alias breaks the BOLT 1 string
 		// rule, so the node would silently vanish from their graphs.

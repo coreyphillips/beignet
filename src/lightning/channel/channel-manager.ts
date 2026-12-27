@@ -121,7 +121,10 @@ import {
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
 import { endAnchorGroups } from '../chain/asset-anchor-child';
-import { assetCloseRecoveredKey } from '../chain/asset-close-recovery';
+import {
+	assetCloseImportedKey,
+	assetCloseRecoveredKey
+} from '../chain/asset-close-recovery';
 import { SPLICE_CONFLICT_DEPTH } from '../chain/chain-watcher';
 import { reportCurrent } from '../chain/report-tip';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
@@ -13816,7 +13819,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * A cooperative close of an asset channel 6 deep (#2226): the host imports
 	 * this side's outputs. A throw is tried again at the next block, as the
-	 * caller's other work is.
+	 * caller's other work is. The record says that a host took them (#2403),
+	 * so a start with no host asks for none. One that is there is asked again
+	 * at each start, since it may have lost its own records.
 	 */
 	private async confirmAssetClose(
 		id: string,
@@ -13835,8 +13840,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			)
 		)
 			return;
-		if (!completeAssetCloseHost(host))
+		const imported = assetCloseImportedKey(id);
+		if (!completeAssetCloseHost(host)) {
+			if (storage.finalSponsoredClaim(id, imported)) return;
 			throw new Error('Asset close confirmation requires its wallet host');
+		}
 		const { attempt, finalDigest } = close.asset.agreed;
 		await host.confirmClose({
 			channelId: id,
@@ -13846,6 +13854,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			txid: bitcoin.Transaction.fromBuffer(raw).getId(),
 			transaction: raw
 		});
+		storage.finalSponsoredClaim(id, imported, raw.toString('hex'));
 	}
 	async observeAssetSpliceFunding(
 		id: string,

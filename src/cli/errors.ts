@@ -257,7 +257,9 @@ export enum BeignetErrorCode {
 	/**
 	 * The database holds asset channels and no attached extension supplies
 	 * the provider that runs them. The node was not started and no stored row
-	 * was changed: start it with that extension and it runs.
+	 * was changed: start it with that extension and it runs. A final wallet
+	 * is refused the same way, also when a channel's records do not say
+	 * whether it holds an asset (#2403).
 	 */
 	ASSET_PROVIDER_REQUIRED = 'ASSET_PROVIDER_REQUIRED',
 	/** Two attached extensions both supply an asset channel provider. */
@@ -329,7 +331,9 @@ export class BeignetError extends CodedError<BeignetErrorCodeValue> {
 	 * What the refusal is about, for a caller that shows it. Set only where
 	 * the code documents it: ASSET_RESTORE_REFUSED and ASSET_PROVIDER_REQUIRED
 	 * of a capsule restore carry `assetChannels`, the asset channels the
-	 * restore holds.
+	 * restore holds. ASSET_PROVIDER_REQUIRED of a start carries `channelIds`,
+	 * the stored asset channels, and `unreadable`, `{ channelId, reason }` for
+	 * each final channel whose records do not read, when there is one.
 	 */
 	details?: Record<string, unknown>;
 

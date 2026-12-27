@@ -92,6 +92,7 @@ import {
 	finalNetworkNamed
 } from '../lightning/storage/final-wallet-network';
 import { bindFinalDaemonView } from '../lightning/storage/final-daemon-admission';
+import { requireFinalAssetProvider } from '../lightning/node/final-asset-provider';
 import type { IFinalWalletBinding } from '../lightning/storage/final-wallet-format';
 import { requireLegacyWallet } from '../lightning/storage/wallet-format-guard';
 import { assertLegacyWalletFile } from '../lightning/storage/final-wallet-format';
@@ -3432,7 +3433,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 		const instance = new BeignetNode(mnemonic, networkName, dataDir);
 		instance.generatedFinalBinding = fresh?.binding;
-		await instance.init(opts);
+		try {
+			await instance.init(opts);
+		} catch (err) {
+			// A final wallet's database opens once at a time, in this process
+			// too, so a refused start gives it back for the next one (#2403).
+			if (opts.finalTaprootWallet)
+				await instance.destroy().catch((): void => undefined);
+			throw err;
+		}
 		if (dirMode?.error) {
 			instance.log('warn', 'Could not restrict data directory permissions', {
 				dataDir,
@@ -3865,31 +3874,57 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * provider (issue #2093), as the daemon's own: a stable code and a
 	 * sentence an operator can act on. Anything else comes back undefined.
 	 * The engine threw before it rewrote a row, so the same database starts
-	 * once the extension that supplies the provider is attached.
+	 * once the extension that supplies the provider is attached. A final
+	 * wallet's channel that does not read has a sentence of its own (#2403).
 	 */
 	private assetProviderRequired(err: unknown): BeignetError | undefined {
 		if (!(err instanceof AuxiliaryProviderRequiredError)) return undefined;
-		const count = err.channelIds.length;
+		const channelIds = [...err.channelIds];
+		const count = channelIds.length;
+		const unreadable = [...err.unreadable].map(
+			([channelId, reason]): { channelId: string; reason: string } => ({
+				channelId,
+				reason
+			})
+		);
 		const failed = (this._extensionHost?.describe() ?? []).filter(
 			(extension) => extension.state === 'failed'
 		);
-		this.log('error', 'Asset channels are stored and nothing can run them', {
-			channelIds: [...err.channelIds]
-		});
-		return new BeignetError(
-			'ASSET_PROVIDER_REQUIRED',
-			`This wallet has ${count} asset channel${count === 1 ? '' : 's'} and ` +
-				'no extension attached to it can run them, so it was not started ' +
-				'and nothing was changed. Start it with the extension that ' +
-				'opened them.' +
-				failed
-					.map(
-						(extension) =>
-							` Extension "${extension.id}" failed: ` +
-							`${extension.error ?? 'unknown error'}.`
-					)
-					.join('')
+		const details = {
+			channelIds,
+			...(unreadable.length > 0 && { unreadable })
+		};
+		this.log(
+			'error',
+			'Asset channels are stored and nothing can run them',
+			details
 		);
+		const refusal = new BeignetError(
+			'ASSET_PROVIDER_REQUIRED',
+			[
+				...unreadable.map(
+					({ channelId, reason }): string =>
+						`The records of channel ${channelId} do not read (${reason}), ` +
+						'so whether this wallet holds an asset there is not known.'
+				),
+				count > 0
+					? `This wallet has ${count} asset channel${
+							count === 1 ? '' : 's'
+					  } and no extension attached to it can run them, so it was not ` +
+					  'started and nothing was changed. Start it with the extension ' +
+					  'that opened them.'
+					: 'It was not started and nothing was changed. Start it with ' +
+					  'the release that last ran it, and with the extension that ' +
+					  'opened its asset channels.',
+				...failed.map(
+					(extension): string =>
+						`Extension "${extension.id}" failed: ` +
+						`${extension.error ?? 'unknown error'}.`
+				)
+			].join(' ')
+		);
+		refusal.details = details;
+		return refusal;
 	}
 
 	/**
@@ -4111,6 +4146,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// before anything is built on either. Without one, everything below
 		// is as it was before the members existed.
 		const supplied = this._extensionHost?.auxiliarySupply();
+		// The node asks this too; here it comes before the coins of the final
+		// wallet's openings are pledged again (#2403).
+		if (opts.finalTaprootWallet)
+			requireFinalAssetProvider(this.sqlite()!, supplied?.auxiliaryChannels);
 
 		// 4. Create funding provider from wallet
 		const fundingProvider = this.walletFundingProvider(supplied);

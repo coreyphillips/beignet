@@ -928,7 +928,9 @@ export interface INodeConfig {
 	 * The provider is never stored: it is attached again to every asset
 	 * channel on restore. A node started without it over storage that holds
 	 * asset channels throws `AuxiliaryProviderRequiredError` before it
-	 * rewrites any row, rather than run those channels as ordinary ones.
+	 * rewrites any row, rather than run those channels as ordinary ones. So
+	 * does one over a final wallet that holds an asset, also when
+	 * `dualFunding` is absent or cannot run its channels.
 	 */
 	auxiliaryChannels?: IAuxiliaryChannelConfig;
 	/**
@@ -2535,20 +2537,56 @@ export interface ISpliceRequestResult extends Partial<ISpliceRefusal> {
  * run them. Thrown before any stored row is rewritten, so nothing has
  * changed: configure the provider and start again. Running such a channel
  * without its provider would sign commitments that leave out the asset.
+ *
+ * A final wallet is refused the same way (#2403), also for a conversion or a
+ * close whose units its host has not taken, beside a provider whose
+ * `dualFunding` cannot run its channels, and for a channel whose records do
+ * not read (`unreadable`).
  */
 export class AuxiliaryProviderRequiredError extends CodedError<'AUXILIARY_PROVIDER_REQUIRED'> {
 	/** The stored channels that carry asset state, as channel id hex. */
 	readonly channelIds: readonly string[];
+	/**
+	 * A final wallet's channels whose records do not read, so that whether
+	 * they hold an asset is not known: the reason, by channel id hex. None of
+	 * them is in `channelIds`.
+	 */
+	readonly unreadable: ReadonlyMap<string, string>;
 
-	constructor(channelIds: readonly string[]) {
-		super(
-			'AUXILIARY_PROVIDER_REQUIRED',
-			`Storage holds ${channelIds.length} asset channel(s) ` +
-				`(${channelIds.join(', ')}) and no auxiliaryChannels provider is ` +
-				`configured; refusing to start without it`
-		);
+	constructor(
+		channelIds: readonly string[],
+		opts: {
+			unreadable?: ReadonlyMap<string, string>;
+			/** A provider is configured, and it cannot run them. */
+			configured?: boolean;
+		} = {}
+	) {
+		const unreadable = new Map(opts.unreadable ?? []);
+		const found: string[] = [];
+		if (channelIds.length > 0 || unreadable.size === 0)
+			found.push(
+				`Storage holds ${channelIds.length} asset channel(s) ` +
+					`(${channelIds.join(', ')}) and ` +
+					(opts.configured
+						? 'the configured auxiliaryChannels provider cannot run them; ' +
+						  'refusing to start without one that can'
+						: 'no auxiliaryChannels provider is configured; refusing to ' +
+						  'start without it')
+			);
+		if (unreadable.size > 0)
+			found.push(
+				`Storage holds ${unreadable.size} channel(s) whose records do not ` +
+					'read, so whether they hold an asset is not known: ' +
+					[...unreadable]
+						.map(([id, why]): string => `${id} (${why})`)
+						.join(', ') +
+					'; refusing to start without an auxiliaryChannels provider' +
+					(opts.configured ? ' that can run them' : '')
+			);
+		super('AUXILIARY_PROVIDER_REQUIRED', found.join('. '));
 		this.name = 'AuxiliaryProviderRequiredError';
 		this.channelIds = [...channelIds];
+		this.unreadable = unreadable;
 	}
 }
 
