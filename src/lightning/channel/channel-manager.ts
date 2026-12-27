@@ -1945,8 +1945,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.conversionHolds.delete(id);
 				},
 				// #2383: a close of the channel 6 deep, or another unspent
-				// funding above the candidate 6 deep, the lineage's head, which
-				// spends it.
+				// funding above the candidate 6 deep: the lineage's head, which
+				// descends from it.
 				buried: (id, txid, height): boolean => {
 					const deep = (at: number | undefined): boolean =>
 						at !== undefined &&

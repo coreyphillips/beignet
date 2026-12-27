@@ -31,17 +31,21 @@ function checkMerkleBranch(
 	response: unknown,
 	root: Buffer
 ): void {
-	// No answer: the chain is unavailable for this lookup (#2383).
+	// No answer, or an error answer: the chain is unavailable for this
+	// lookup (#2383). Any other reply that is not an object is a malformed
+	// answer, refused as before.
 	if (
-		!response ||
-		typeof response !== 'object' ||
-		('error' in response && response.error)
+		response === null ||
+		response === undefined ||
+		(typeof response === 'object' && 'error' in response && response.error)
 	)
 		throw unansweredRead(
 			new ChainBackendUnavailableError(
 				'Asset splice transaction proof unavailable'
 			)
 		);
+	if (typeof response !== 'object')
+		throw new Error('Asset splice transaction proof unavailable');
 	const body = (
 		'data' in response ? response.data : response
 	) as IMerkleBranch | null;

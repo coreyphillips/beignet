@@ -8,7 +8,7 @@
 
 import { collectFinalPeerSecretConflicts } from '../storage/final-peer-secrets';
 import { clearReportMark, markReportCurrent } from './report-tip';
-import { isUnansweredRead } from './unanswered-read';
+import { isUnansweredRead, UNANSWERED_READS_REPORTED } from './unanswered-read';
 import { EventEmitter } from 'events';
 import type { IAssetSpliceInclusionRecovery } from './asset-splice-inclusion';
 import type {
@@ -142,6 +142,8 @@ interface IWatchedFunding {
 	 * different txid and must trigger the breach path.
 	 */
 	ignoreSpendTxid?: string;
+	/** Current asset splice checks in a row whose read had no answer (#2383). */
+	unansweredReads?: number;
 	/**
 	 * Consecutive confirmation checks in which the funding tx was absent from
 	 * the script's history entirely (neither mempool nor chain). A zero-conf
@@ -3797,8 +3799,14 @@ export class ChainWatcher extends EventEmitter {
 							id,
 							watched.txid,
 							height,
-							(h, recovery) =>
-								prove.call(this.backend, watched.txid, h, recovery),
+							(h, recovery): Promise<IAssetSpliceAnchor> =>
+								prove
+									.call(this.backend, watched.txid, h, recovery)
+									.then((anchor): IAssetSpliceAnchor => {
+										// An answer ends a run of unanswered reads (#2383).
+										watched.unansweredReads = undefined;
+										return anchor;
+									}),
 							fresh,
 							mempoolCandidate
 								? (parent, recovery): Promise<boolean> =>
@@ -3814,8 +3822,12 @@ export class ChainWatcher extends EventEmitter {
 					} catch (error) {
 						finish?.();
 						// A read the server answered with an error is asked again
-						// at the next block, not reported (#2383).
-						if (current() && !isUnansweredRead(error))
+						// at the next block, and reported only once it fails that
+						// many current checks in a row (#2383).
+						if (
+							current() &&
+							this.reportedSpliceFailure(watched, error, fresh())
+						)
 							this.emitError(error as Error);
 					}
 					if (!fresh()) return;
@@ -3863,6 +3875,26 @@ export class ChainWatcher extends EventEmitter {
 		this.setFinalFundingDepth(watched, funding?.height ?? 0);
 		if (!funding && !splice && !conversion)
 			await this.checkFundingSpent(watched, generation, key);
+	}
+
+	/**
+	 * Whether an asset splice check's failure is reported (#2383): a refusal
+	 * always, a read the server answered with an error only at the current
+	 * check that makes it fail that many in a row, once a row. A refusal and
+	 * an answered lookup end the row; a check that looks nothing up does not.
+	 */
+	private reportedSpliceFailure(
+		watched: IWatchedFunding,
+		error: unknown,
+		fresh: boolean
+	): boolean {
+		if (!isUnansweredRead(error)) {
+			watched.unansweredReads = undefined;
+			return true;
+		}
+		if (!fresh) return false;
+		watched.unansweredReads = (watched.unansweredReads ?? 0) + 1;
+		return watched.unansweredReads === UNANSWERED_READS_REPORTED;
 	}
 
 	/** A known mempool splice can hide its confirmed parent from listunspent. */

@@ -23,16 +23,21 @@
  *
  * #2383: a confirmed entry whose output is spent, found at the height of
  * its last sighting on tips each known to build on the last, is looked up
- * no more while a close of its channel, or a later funding, is 6 deep. A
- * header or merkle read the server answers with an error is no answer: the
- * next observation asks again, and nothing is reported.
+ * no more while a close of its channel, or the channel's newer unspent
+ * funding, is 6 deep. A header or merkle read the server answers with an
+ * error is no answer: the next observation asks again, and it is reported
+ * only once it fails `UNANSWERED_READS_REPORTED` current lookups of the
+ * entry in a row.
  */
 import type { BIP32Interface } from 'bip32';
 import {
 	decodeSpliceLockedMessage,
 	encodeSpliceLockedMessage
 } from '../message/splice';
-import { isUnansweredRead } from '../chain/unanswered-read';
+import {
+	isUnansweredRead,
+	UNANSWERED_READS_REPORTED
+} from '../chain/unanswered-read';
 import type { IFinalBranchReaders } from '../storage/final-branch-readers';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type {
@@ -193,6 +198,8 @@ interface IEntry {
 	anchoredAt?: number;
 	/** Whether the last scan found the candidate's output unspent, the live funding (#2383). */
 	unspent?: boolean;
+	/** Current lookups in a row whose read had no answer (#2383). */
+	unanswered?: number;
 }
 
 /** Where a final refusal met the candidate (#2366): the anchor's block and the candidate's height. */
@@ -736,11 +743,17 @@ export class ConversionLockCoordinator {
 			try {
 				anchor = await prove(at);
 			} catch (error) {
-				// No answer: the next observation asks again (#2383).
-				if (current() && !isUnansweredRead(error))
-					this.reportOnce(e.id, message(error));
+				if (!current()) return;
+				// No answer: the next observation asks again, and a read that
+				// fails that many current lookups in a row is reported (#2383).
+				if (isUnansweredRead(error)) {
+					e.unanswered = (e.unanswered ?? 0) + 1;
+					if (e.unanswered < UNANSWERED_READS_REPORTED) return;
+				} else e.unanswered = undefined;
+				this.reportOnce(e.id, message(error));
 				return;
 			}
+			e.unanswered = undefined;
 			if (!current()) return;
 			if (anchor.txid !== e.terms.txid) throw new Error(T.differs);
 			// On our lock's block, an adopted entry takes only an anchor with
@@ -826,8 +839,8 @@ export class ConversionLockCoordinator {
 	 * Whether a confirmed candidate found at `height` is buried (#2383): its
 	 * output spent, so it is not the live funding; its last sighting at this
 	 * height, with every tip since known to build on the last; and a close
-	 * of the channel, or a later funding, 6 deep. Nothing is owed: its
-	 * confirm answered, and a reconciled or refused entry proves nothing.
+	 * of the channel, or its newer unspent funding, 6 deep. Nothing is owed:
+	 * its confirm answered, and a reconciled or refused entry proves nothing.
 	 */
 	private buried(e: IEntry, height: number): boolean {
 		return (
