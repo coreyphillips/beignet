@@ -930,7 +930,8 @@ export interface INodeConfig {
 	 * asset channels throws `AuxiliaryProviderRequiredError` before it
 	 * rewrites any row, rather than run those channels as ordinary ones. So
 	 * does one over a final wallet that holds an asset, also when
-	 * `dualFunding` is absent or cannot run its channels.
+	 * `dualFunding` is absent, cannot run its channels, or does not declare
+	 * payments while one is in flight.
 	 */
 	auxiliaryChannels?: IAuxiliaryChannelConfig;
 	/**
@@ -2540,8 +2541,9 @@ export interface ISpliceRequestResult extends Partial<ISpliceRefusal> {
  *
  * A final wallet is refused the same way (#2403), also for a conversion or a
  * close whose units its host has not taken, beside a provider whose
- * `dualFunding` cannot run its channels, and for a channel whose records do
- * not read (`unreadable`).
+ * `dualFunding` cannot run its channels, for a channel whose records do not
+ * read (`unreadable`), and while a payment is in flight beside a
+ * `dualFunding` that does not declare payments (`paymentsUndeclared`).
  */
 export class AuxiliaryProviderRequiredError extends CodedError<'AUXILIARY_PROVIDER_REQUIRED'> {
 	/** The stored channels that carry asset state, as channel id hex. */
@@ -2552,6 +2554,12 @@ export class AuxiliaryProviderRequiredError extends CodedError<'AUXILIARY_PROVID
 	 * them is in `channelIds`.
 	 */
 	readonly unreadable: ReadonlyMap<string, string>;
+	/**
+	 * The configured provider runs a final wallet's channels, but its
+	 * `dualFunding` does not declare `assetSplicePaymentsVersion` and each of
+	 * `channelIds` has a payment in flight. Declare it again to start.
+	 */
+	readonly paymentsUndeclared: boolean;
 
 	constructor(
 		channelIds: readonly string[],
@@ -2559,11 +2567,21 @@ export class AuxiliaryProviderRequiredError extends CodedError<'AUXILIARY_PROVID
 			unreadable?: ReadonlyMap<string, string>;
 			/** A provider is configured, and it cannot run them. */
 			configured?: boolean;
+			paymentsUndeclared?: boolean;
 		} = {}
 	) {
 		const unreadable = new Map(opts.unreadable ?? []);
 		const found: string[] = [];
-		if (channelIds.length > 0 || unreadable.size === 0)
+		if (opts.paymentsUndeclared)
+			found.push(
+				`Storage holds ${channelIds.length} asset channel(s) with a payment ` +
+					`in flight (${channelIds.join(', ')}) and the configured ` +
+					'auxiliaryChannels provider does not declare ' +
+					'assetSplicePaymentsVersion, so nothing would bring such a ' +
+					'payment to its end; refusing to start until the provider ' +
+					'declares it again'
+			);
+		else if (channelIds.length > 0 || unreadable.size === 0)
 			found.push(
 				`Storage holds ${channelIds.length} asset channel(s) ` +
 					`(${channelIds.join(', ')}) and ` +
@@ -2587,6 +2605,7 @@ export class AuxiliaryProviderRequiredError extends CodedError<'AUXILIARY_PROVID
 		this.name = 'AuxiliaryProviderRequiredError';
 		this.channelIds = [...channelIds];
 		this.unreadable = unreadable;
+		this.paymentsUndeclared = !!opts.paymentsUndeclared;
 	}
 }
 

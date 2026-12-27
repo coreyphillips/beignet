@@ -11,6 +11,7 @@ import type { IAuxiliaryChannelConfig } from '../channel/auxiliary-funding';
 import { completeAssetOpeningHost } from '../channel/asset-opening-coordinator';
 import { completeAssetSpliceHost } from '../channel/asset-splice-transport';
 import { completeAssetSpliceRecoveryHost } from '../channel/asset-splice-update-transport';
+import { assetPaymentInFlight } from '../storage/asset-update-history';
 import { finalBranchReaders } from '../storage/final-branch-readers';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { AuxiliaryProviderRequiredError } from './types';
@@ -29,23 +30,49 @@ function runsAssetChannels(
 }
 
 /**
+ * Whether a payment is in flight in the asset channel `id`. No when that does
+ * not read: a host that declares payments could not end such a one either.
+ */
+function paymentInFlight(storage: SqliteStorage, id: string): boolean {
+	try {
+		return assetPaymentInFlight(storage, id);
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Throws AuxiliaryProviderRequiredError when `storage`, a final wallet's,
  * holds an asset, or does not read whether it does, and `auxiliaryChannels`
- * does not run its asset channels. It only reads, and nothing at all when
- * they run.
+ * does not run its asset channels; and when it runs them, does not declare
+ * payments, and one is in flight. It only reads, and nothing at all beside a
+ * provider that does all of it.
  */
 export function requireFinalAssetProvider(
 	storage: SqliteStorage,
 	auxiliaryChannels: IAuxiliaryChannelConfig | undefined
 ): void {
-	if (runsAssetChannels(storage, auxiliaryChannels?.dualFunding)) return;
-	const readers = finalBranchReaders(storage)!;
-	const { channels, unreadable } = readers.finalAssetChannels(
+	const host = auxiliaryChannels?.dualFunding;
+	const runs = runsAssetChannels(storage, host);
+	// A wallet without the recovery profile has no asset payments. In one with
+	// it, a host that does not declare them settles none, does not close
+	// before a deadline, and keeps no record that a close is over.
+	const paymentsUndeclared =
+		runs &&
+		storage.supportsAssetSpliceRecovery &&
+		host?.assetSplicePaymentsVersion !== 1;
+	if (runs && !paymentsUndeclared) return;
+	const found = finalBranchReaders(storage)!.finalAssetChannels(
 		(id): string[] => [assetCloseRecoveredKey(id), assetCloseImportedKey(id)]
 	);
-	if (channels.length === 0 && unreadable.size === 0) return;
+	const channels = runs
+		? found.channels.filter((id): boolean => paymentInFlight(storage, id))
+		: found.channels;
+	const unreadable = runs ? undefined : found.unreadable;
+	if (channels.length === 0 && !unreadable?.size) return;
 	throw new AuxiliaryProviderRequiredError(channels, {
 		unreadable,
-		configured: !!auxiliaryChannels
+		configured: !!auxiliaryChannels,
+		paymentsUndeclared
 	});
 }

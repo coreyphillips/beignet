@@ -977,7 +977,8 @@ export interface IAuxiliaryDualFunding
 	/**
 	 * Routed asset payments on the private splice profile (#2187): the
 	 * host's update members, its hooks and `checkAssetUpdate` read version 2
-	 * rounds, a malformed fail, and an asset era a conversion made.
+	 * rounds, a malformed fail, and an asset era a conversion made. While a
+	 * payment is in flight the node does not start without it (#2403).
 	 */
 	assetSplicePaymentsVersion?: 1;
 	/**

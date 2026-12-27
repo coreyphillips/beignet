@@ -4882,8 +4882,9 @@ export class SqliteStorage implements IStorageBackend {
 	 */
 	private holdsAsset(id: string, settled: readonly string[]): boolean {
 		const { nonces } = this.finalOpeningRecord(id)!;
-		// Nothing of this side's can confirm before its tx_signatures are stored.
-		if (!nonces.signing?.fundingLocal) return false;
+		// Until the peer's tx_signatures are stored or its funding is seen: a
+		// peer that gave the opening up leaves it signed by this side for good.
+		if (!nonces.signing?.fundingTransaction) return false;
 		if (!nonces.session?.assetEvidence && !this.finalBranchRows(id))
 			return false;
 		if (

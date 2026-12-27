@@ -3896,9 +3896,32 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		};
 		this.log(
 			'error',
-			'Asset channels are stored and nothing can run them',
+			err.paymentsUndeclared
+				? 'Asset channels have a payment in flight and nothing can end it'
+				: 'Asset channels are stored and nothing can run them',
 			details
 		);
+		const held =
+			`This wallet has ${count} asset channel` + (count === 1 ? '' : 's');
+		let why: string;
+		if (err.paymentsUndeclared) {
+			why =
+				`${held} with a payment in flight, and the extension attached to ` +
+				'it does not declare payments (assetSplicePaymentsVersion), so ' +
+				'nothing would bring such a payment to its end. It was not started ' +
+				'and nothing was changed. Start it with an extension that declares ' +
+				'payments again.';
+		} else if (count > 0) {
+			why =
+				`${held} and no extension attached to it can run them, so it was ` +
+				'not started and nothing was changed. Start it with the extension ' +
+				'that opened them.';
+		} else {
+			why =
+				'It was not started and nothing was changed. Start it with the ' +
+				'release that last ran it, and with the extension that opened its ' +
+				'asset channels.';
+		}
 		const refusal = new BeignetError(
 			'ASSET_PROVIDER_REQUIRED',
 			[
@@ -3907,15 +3930,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						`The records of channel ${channelId} do not read (${reason}), ` +
 						'so whether this wallet holds an asset there is not known.'
 				),
-				count > 0
-					? `This wallet has ${count} asset channel${
-							count === 1 ? '' : 's'
-					  } and no extension attached to it can run them, so it was not ` +
-					  'started and nothing was changed. Start it with the extension ' +
-					  'that opened them.'
-					: 'It was not started and nothing was changed. Start it with ' +
-					  'the release that last ran it, and with the extension that ' +
-					  'opened its asset channels.',
+				why,
 				...failed.map(
 					(extension): string =>
 						`Extension "${extension.id}" failed: ` +
@@ -4014,6 +4029,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * restore-pending.
 	 */
 	private async initNode(opts: BeignetNodeOptions): Promise<void> {
+		// With no extension nothing answers later either, so this comes before
+		// the on-chain wallet writes a row (#2403).
+		if (opts.finalTaprootWallet && !this._extensionHost)
+			requireFinalAssetProvider(this.sqlite()!, undefined);
 		const networkName = this.networkName;
 		const defaults = DEFAULT_ELECTRUM[networkName];
 		const rawElectrumHost = opts.electrumHost || defaults.host;

@@ -256,10 +256,12 @@ export enum BeignetErrorCode {
 	// answer to a request.
 	/**
 	 * The database holds asset channels and no attached extension supplies
-	 * the provider that runs them. The node was not started and no stored row
-	 * was changed: start it with that extension and it runs. A final wallet
-	 * is refused the same way, also when a channel's records do not say
-	 * whether it holds an asset (#2403).
+	 * the provider that runs them. The node was not started and no channel
+	 * row was changed: start it with that extension and it runs. A final
+	 * wallet is refused the same way, also when a channel's records do not
+	 * say whether it holds an asset, and while a payment is in flight in an
+	 * asset channel beside an extension that does not declare payments
+	 * (#2403).
 	 */
 	ASSET_PROVIDER_REQUIRED = 'ASSET_PROVIDER_REQUIRED',
 	/** Two attached extensions both supply an asset channel provider. */

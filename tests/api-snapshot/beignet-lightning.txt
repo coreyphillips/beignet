@@ -6669,8 +6669,9 @@ readonly property node.AuxiliaryPaymentError.reason?: string
 type node.AuxiliaryPaymentErrorCode = 'ASSET_PAYMENT_INVALID' | 'ASSET_PAYMENT_CHANNEL_MISMATCH' | 'ASSET_PAYMENT_ROUTE_REQUIRED' | 'ASSET_PAYMENT_UNSUPPORTED' | 'ASSET_PAYMENT_CIRCUIT_CHANGED' | 'ASSET_PAYMENT_NOT_RECORDED' | 'ASSET_CHANNEL_NEEDS_ASSET_PAYMENT' | 'ASSET_PAYMENT_REFUSED' | 'ASSET_OUTCOMES_UNDELIVERED' | 'ASSET_HTLC_LIMIT_REACHED' | 'ASSET_HTLC_NOT_ADMITTED'
 type node.AuxiliaryPaymentGate = (payment: { paymentHash: Buffer; channelId: Buffer; amountMsat: bigint; wireAmountMsat: bigint; routeAmountMsat: bigint; totalMsat?: bigint; htlcId?: bigint; }) => string | node.IAuxiliaryPaymentRefusal | undefined
 class node.AuxiliaryProviderRequiredError extends beignet#CodedError<'AUXILIARY_PROVIDER_REQUIRED'>
-constructor node.AuxiliaryProviderRequiredError(channelIds: readonly string[], opts?: { unreadable?: ReadonlyMap<string, string>; configured?: boolean; })
+constructor node.AuxiliaryProviderRequiredError(channelIds: readonly string[], opts?: { unreadable?: ReadonlyMap<string, string>; configured?: boolean; paymentsUndeclared?: boolean; })
 readonly property node.AuxiliaryProviderRequiredError.channelIds: readonly string[]
+readonly property node.AuxiliaryProviderRequiredError.paymentsUndeclared: boolean
 readonly property node.AuxiliaryProviderRequiredError.unreadable: ReadonlyMap<string, string>
 const node.COMPOSITE_SPLICE_RETENTION_MS: number
 enum node.ChannelFundingUnavailableCode
