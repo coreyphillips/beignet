@@ -1365,7 +1365,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * The close seen for a channel; `spends` lists the outpoints an asset
 	 * channel's close spent, or a released conversion's channel's (#2151
 	 * Step 4c2), as `txid:index`; `height` is the height the spend was
-	 * reported at, 0 or -1 in the mempool.
+	 * reported at, 0 or -1 in the mempool; `outranked` holds the fundings a
+	 * confirmed close outranks (`outrankedByClose`).
 	 */
 	private readonly finalObservedClose = new Map<
 		string,
@@ -1374,6 +1375,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			state: ChannelState;
 			spends?: readonly string[];
 			height?: number;
+			outranked?: Set<string>;
 		}
 	>();
 	/** Contained exit switch failures reported, by channel and text, until a switch succeeds (#2151 Step 4c2, 1.4). */
@@ -2409,11 +2411,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * report and the host each run, a failure reported, and the next
 	 * start's sweep closes a record left open. The depth is not read again
 	 * here: the close branch of `handleFundingSpent` turned it off in this
-	 * same turn. In the node, LN's `funding:depth-lost` listener has
-	 * already forgotten the parent's depth mark, so `updateFinalDepth`
-	 * would change nothing; a manager driven without that listener would
-	 * take the parent's earlier sighting as confirmed and clear the close
-	 * just recorded, listing the channel open until the next report.
+	 * same turn.
 	 */
 	private endOnParentClose(
 		id: string,
@@ -7023,6 +7021,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				const known = this.finalDepthByChannel.get(id) ?? new Set<string>();
 				known.add(confirmedTxidHex);
 				this.finalDepthByChannel.set(id, known);
+				this.finalObservedClose.get(id)?.outranked?.delete(confirmedTxidHex);
 				const a =
 					storage.canUpdateFinalCommitments &&
 					storage.loadFinalSpliceAttempts(id).slice(-1)[0];
@@ -7571,7 +7570,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							? ChannelState.CLOSED
 							: ChannelState.FORCE_CLOSED,
 						spends,
-						height: blockHeight
+						height: blockHeight,
+						outranked: this.fundingsOutranked(channelIdHex, blockHeight)
 					});
 					this.finalTransport?.assetFundingSpendable(channelIdHex, false);
 					// A close of the released candidate's parent 6 deep ends the
@@ -7633,6 +7633,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					txid,
 					state: mutual ? ChannelState.CLOSED : ChannelState.FORCE_CLOSED,
 					height: blockHeight,
+					outranked: this.fundingsOutranked(channelIdHex, blockHeight),
 					...((released || assetCurrent) && { spends })
 				});
 				this.finalTransport?.fundingDepth(channelIdHex, false);
@@ -14246,6 +14247,33 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return close.height === undefined || close.height > 0;
 	}
 
+	/** The fundings a close reported at `height` outranks: all with a report now, if it is in a block. */
+	private fundingsOutranked(id: string, height: number): Set<string> {
+		if (height <= 0) return new Set();
+		return new Set([
+			...(this.finalDepthByChannel.get(id) ?? []),
+			...(this.finalObservedFunding.get(id)?.keys() ?? [])
+		]);
+	}
+
+	/**
+	 * The funding's last report is older than the channel's confirmed close
+	 * (#2364). A reorganisation can have put the close in its place with its
+	 * watch still reading, so its depth neither clears the close nor opens
+	 * the gate until that watch reports it in a block again.
+	 */
+	private outrankedByClose(id: string, txid: string): boolean {
+		return !!this.finalObservedClose.get(id)?.outranked?.has(txid);
+	}
+
+	/** The funding's watch has it at depth, and no confirmed close outranks that. */
+	private watchedAtDepth(id: string, txid: string): boolean {
+		return (
+			!!this.finalDepthByChannel.get(id)?.has(txid) &&
+			!this.outrankedByClose(id, txid)
+		);
+	}
+
 	/** A close spends the released candidate's parent output (#2151 Step 4c2). */
 	private static closeSpendsParent(
 		close: { spends?: readonly string[] },
@@ -14383,6 +14411,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.finalObservedClose.delete(id);
 			if (collateral) delete collateral.spentPayoutParent;
 		}
+		// The watcher drops a lost depth before it reports, so a depth still
+		// held here is one this report's check found.
+		if (height !== undefined && height > 0)
+			this.finalObservedClose.get(id)?.outranked?.delete(txid);
 		this.followReconciled(id, txid, height);
 		const seen = this.finalObservedFunding.get(id) ?? new Map();
 		if (height === undefined) seen.delete(txid);
@@ -14965,12 +14997,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const adopted = [...attempts].reverse().find((a): boolean => !!a.adopted);
 		const active = adopted?.adopted ?? root;
 		const candidate = releasedFinalSpliceFunding(attempts[attempts.length - 1]);
-		const live = this.finalDepthByChannel.get(id);
 		const pending = attempts[attempts.length - 1];
 		const next =
 			candidate && bitcoin.Transaction.fromHex(candidate.fundingTxHex).getId();
-		if (pending?.localLock) return !!live?.has(pending.localLock);
-		if (live && (live.has(active) || (!!next && live.has(next)))) return true;
+		if (pending?.localLock) return this.watchedAtDepth(id, pending.localLock);
+		if (
+			this.watchedAtDepth(id, active) ||
+			(!!next && this.watchedAtDepth(id, next))
+		)
+			return true;
 		const parentSecured =
 			!!next &&
 			!pending.adopted &&
@@ -15050,7 +15085,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			!(funding.reconciliation && this.eraReconciled(id, record))
 		)
 			return false;
-		const watched = !!child && !!this.finalDepthByChannel.get(id)?.has(child);
+		const watched = !!child && this.watchedAtDepth(id, child);
 		if (watched) this.finalObservedClose.delete(id);
 		this.finalTransport?.assetSpliceSpendable(
 			id,
@@ -15119,7 +15154,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 		if (!parent || parent === outpointOf(opening)) return false;
 		const [txid] = parent.split(':');
-		const watched = !!this.finalDepthByChannel.get(id)?.has(txid);
+		const watched = this.watchedAtDepth(id, txid);
 		const depth = watched || this.releasedDepthHeld(id);
 		const storage = this.config.finalOpening!.storage;
 		// The parent's own type picks the gate (#2151 Step 5c2a, section 6),
@@ -15172,7 +15207,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const txid = bitcoin.Transaction.fromHex(
 			record.funding.fundingTxHex
 		).getId();
-		const watched = !!this.finalDepthByChannel.get(id)?.has(txid);
+		const watched = this.watchedAtDepth(id, txid);
 		const confirmed = watched || this.recordAtDepth(id, record) || held;
 		// Only the watch's depth clears a close; the lock-depth rule never does.
 		if (watched && clear) this.finalObservedClose.delete(id);
@@ -15235,7 +15270,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * The record's funding is at depth (#2151 Step 5a, 5.5 and amendment
 	 * v2.1 item 3): its watch reported it at depth, or its conversion is
 	 * confirmed and its observed height has the conversion's lock depth
-	 * against the tip.
+	 * against the tip. Neither counts while a confirmed close outranks it.
 	 */
 	private recordAtDepth(
 		id: string,
@@ -15244,6 +15279,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const live = bitcoin.Transaction.fromHex(
 			record.funding.fundingTxHex
 		).getId();
+		if (this.outrankedByClose(id, live)) return false;
 		if (this.finalDepthByChannel.get(id)?.has(live)) return true;
 		const storage = this.config.finalOpening?.storage;
 		const conversion =

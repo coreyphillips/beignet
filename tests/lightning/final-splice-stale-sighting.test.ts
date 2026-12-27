@@ -6,7 +6,8 @@
  * block stays, with the depth off, until a funding's own watch is at depth.
  * So it does while the opening's asset marker outlives a conversion to plain,
  * which it does until the next block (#2294). A candidate we locked, back in
- * the mempool, does not clear one by the depth it had before (#2351).
+ * the mempool, does not clear one by the depth it had before (#2351), nor
+ * does any funding by a depth reported before the close (#2364).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -22,8 +23,10 @@ import {
 	closeOf,
 	exitOn,
 	listedState,
+	parentOutpoint,
 	report,
 	spent,
+	strangerOn,
 	TwoExitBackend,
 	type IExitPair
 } from './helpers/conversion-two-exits';
@@ -91,6 +94,36 @@ async function closeOverSighting(
 	return commitment.getId();
 }
 
+/**
+ * Side 0, with `funding` at depth, sees `close` spend its parent in a
+ * block: only `funding`'s next report in a block clears it.
+ */
+async function expectOutranked(
+	x: IExitPair,
+	close: Transaction,
+	parent: { txid: string; outputIndex: number },
+	funding: string
+): Promise<void> {
+	const m = x.p.managers[0];
+	const closed = (label: string): void => {
+		expect(closeOf(m, x.p.id)?.txid, label).to.equal(close.getId());
+		expect(depthOf(x, 0), label).to.equal(false);
+		expect(listedState(x, 0), label).to.equal(ChannelState.FORCE_CLOSED);
+	};
+	spent(x, 0, close, SPENT_AT, parent);
+	closed('the close is reported');
+	report(x, 0, parent.txid, undefined);
+	closed("the parent's watch reports");
+	m.forgetFinalFundingConfirmation(x.p.channelId, parent.txid);
+	closed("the parent's depth is forgotten");
+	report(x, 0, funding, SPENT_AT, true);
+	await settleLong(x.p);
+	expect(closeOf(m, x.p.id), 'the funding is reported again').to.equal(
+		undefined
+	);
+	expect(depthOf(x, 0), 'the funding is reported again').to.equal(true);
+}
+
 describe('A stale splice sighting and an observed close (#2176)', function () {
 	this.timeout(180000);
 	const s = scratch('final-splice-stale-sighting-');
@@ -153,7 +186,35 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 				expect(depthOf(x, 0), 'reported at height ' + height).to.equal(true);
 			}
 		});
+
+		it(`keeps a confirmed close over a depth reported before it in ${era}, until the candidate is reported again (#2364)`, async () => {
+			const { x, live, child } = await setup(s);
+			const m = x.p.managers[0];
+			report(x, 0, child.txid, SPENT_AT, true);
+			m.handleFundingConfirmed(x.p.channelId, child.txid as never);
+			forgetFunding(x, 0, live.txid);
+			await settleLong(x.p);
+			expect(depthOf(x, 0), 'the candidate is at depth').to.equal(true);
+			const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+			await expectOutranked(x, commitment, live, child.txid);
+		});
 	}
+
+	it("keeps a confirmed close of a conversion's parent over the depth its funding had before (#2364)", async () => {
+		const x = await lockRun(s, 'asset');
+		await adoptBoth(x);
+		const m = x.p.managers[0];
+		m.handleNewBlock(x.chain.tipHeight);
+		report(x, 0, x.cand, SPENT_AT);
+		m.handleFundingConfirmed(x.p.channelId, x.cand as never);
+		forgetFunding(x, 0, x.parent);
+		await settleLong(x.p);
+		expect(depthOf(x, 0), "the conversion's funding is at depth").to.equal(
+			true
+		);
+		const parent = parentOutpoint(x);
+		await expectOutranked(x, strangerOn(parent), parent, x.cand);
+	});
 
 	it("keeps a confirmed close when the candidate's check, held since before the close, reports after it and before the first block (#2294)", async () => {
 		const x = await lockRun(s, 'asset');
@@ -445,6 +506,60 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 					} finally {
 						parentCoins.resolve();
 						hold.release();
+						watcher.stop();
+					}
+				}
+			);
+
+		for (const mined of [false, true])
+			it(
+				"keeps the confirmed close when the parent's next spend scan fails while the candidate's coin is read, " +
+					(mined
+						? 'until the candidate is read in a block again'
+						: 'and after the candidate is read in the mempool') +
+					' (#2364)',
+				async () => {
+					const r = await lockedRun();
+					const { x, watcher, backend } = r;
+					const coins = deferred();
+					const list = backend.listUnspent.bind(backend);
+					backend.listUnspent = async (hash): ReturnType<typeof list> => {
+						if (hash === r.childHash) await coins.promise;
+						return list(hash);
+					};
+					const settled = backend.coins.get(r.childHash)!;
+					try {
+						r.reorganise();
+						watcher.recheckAllWatches();
+						await settleLong(x.p);
+						r.closed("the parent's watch reports the close");
+						const read = backend.getScriptHashHistory.bind(backend);
+						backend.getScriptHashHistory = async (
+							hash
+						): ReturnType<typeof read> => {
+							if (hash !== r.parentHash) return read(hash);
+							backend.getScriptHashHistory = read;
+							throw new Error('chain unavailable');
+						};
+						watcher.recheckAllWatches();
+						await settleLong(x.p);
+						expect(r.errors.map((e) => e.message)).to.deep.equal([
+							'chain unavailable'
+						]);
+						expect(r.candidateDepth(), 'the candidate is still read').to.equal(
+							true
+						);
+						r.closed("the parent's spend scan fails");
+						if (mined) backend.coins.set(r.childHash, settled);
+						coins.resolve();
+						await settleLong(x.p);
+						expect(r.candidateDepth(), "the candidate's depth").to.equal(mined);
+						if (mined) {
+							expect(closeOf(x.p.managers[0], x.p.id)).to.equal(undefined);
+							expect(depthOf(x, 0)).to.equal(true);
+						} else r.closed('the candidate is read in the mempool');
+					} finally {
+						coins.resolve();
 						watcher.stop();
 					}
 				}

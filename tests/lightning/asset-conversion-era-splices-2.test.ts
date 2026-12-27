@@ -58,6 +58,7 @@ import {
 	exitOn,
 	spendWatch,
 	spent,
+	strangerOn,
 	watchOf
 } from './helpers/conversion-two-exits';
 import {
@@ -479,6 +480,21 @@ describe('Plain splices on a converted channel 2 (#2151 Step 5c2a, sections 5, 6
 						i +
 						"'s close of the child is cleared by the child's own watch"
 				).to.equal(false);
+				// A block takes the child's place with a close of record 1, and
+				// the child's watch has not read it yet (#2364).
+				const parent = outpoint(r.cand, r.candIndex);
+				const height = r2.chain.tipHeight;
+				spent(r2, i, strangerOn(parent), height, parent);
+				expect(
+					[depthGates(r2, i), closeKept(r2, i)],
+					'side ' + i + ": the child's earlier depth clears no confirmed close"
+				).to.deep.equal([[['fundingDepth', false]], true]);
+				const m = r2.p.managers[i];
+				m.observeFinalFunding(r2.p.id, child.txid, height, false);
+				expect(
+					[depthGates(r2, i), closeKept(r2, i)],
+					'side ' + i + ': the child reported again clears it'
+				).to.deep.equal([[['fundingDepth', true]], false]);
 			}
 		});
 

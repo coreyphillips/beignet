@@ -231,6 +231,17 @@ export function spent(
 	);
 }
 
+/** A transaction the channel does not know, spending `outpoint`. */
+export function strangerOn(outpoint: {
+	txid: string;
+	outputIndex: number;
+}): bitcoin.Transaction {
+	const tx = new bitcoin.Transaction();
+	tx.addInput(internalHash(outpoint.txid), outpoint.outputIndex);
+	tx.addOutput(SCRIPT, 1000);
+	return tx;
+}
+
 export const parentOutpoint = (
 	x: IExitPair
 ): { txid: string; outputIndex: number } => ({
