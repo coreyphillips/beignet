@@ -194,7 +194,8 @@ export interface INetworkWatch {
 	stop(): void;
 }
 
-const LN_PURPOSE = 0x80000000 + 1017;
+const HARDENED = 0x80000000;
+const LN_PURPOSE = HARDENED + 1017;
 
 /** The first frame under src/ that is neither the derivation nor its helper. */
 function callerOf(stack: string): string {
@@ -232,28 +233,25 @@ export function watchNetwork(): INetworkWatch {
 						watch.wrongHashes.push(`message ${type}: ${other.name}`);
 		},
 		stop(): void {
-			node.deriveHardened = derive;
+			node.derive = derive;
 			setCryptoProvider(null);
 		}
 	};
 
-	// derivePath takes each step through this method too.
+	// derivePath and deriveHardened take each step through this method too.
 	const node = Object.getPrototypeOf(
 		bip32.fromSeed(Buffer.alloc(32, 1))
 	) as BIP32Interface;
-	const derive = node.deriveHardened;
+	const { derive } = node;
 	const lines = new Map<string, string>();
-	node.deriveHardened = function (
-		this: BIP32Interface,
-		index: number
-	): BIP32Interface {
+	node.derive = function (this: BIP32Interface, index: number): BIP32Interface {
 		if (this.depth !== 1 || this.index !== LN_PURPOSE)
 			return derive.call(this, index);
 		const caller = callerAt(lines);
-		if (index !== own.coinType) {
-			watch.wrongKeys.push(`${caller} asked for coin type ${index}`);
+		if (index !== HARDENED + own.coinType) {
+			watch.wrongKeys.push(`${caller} asked for coin type ${index - HARDENED}`);
 			throw new Error(
-				`A ${own.name} wallet asked for a key of coin type ${index}`
+				`A ${own.name} wallet asked for a key of coin type ${index - HARDENED}`
 			);
 		}
 		watch.callers.add(caller);

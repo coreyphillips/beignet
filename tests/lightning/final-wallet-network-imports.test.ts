@@ -16,8 +16,15 @@ const SCOPE = [
 	'lightning/storage',
 	'lightning/channel',
 	'lightning/chain',
-	'cli/final-wallet-init.ts'
+	'lightning/features',
+	'lightning/message/asset-open.ts',
+	'cli/asset-channel-frame.ts',
+	'cli/cli.ts',
+	'cli/final-wallet-init.ts',
+	'cli/restore.ts'
 ];
+/** Final and asset files that live among the node's own. */
+const NODE_FILES = /^lightning\/node\/(asset|final)-/;
 
 const NODE_KEYS =
 	'finalNodeKeys(finalNetworkOf(storage), root), or finalNodeKeysFromSeed(network, seed)';
@@ -35,20 +42,32 @@ const INSTEAD: Record<string, string> = {
 	deriveHardened: EITHER_KEYS,
 	LnCoinType: EITHER_KEYS,
 	REGTEST_CHAIN_HASH: 'finalNetworkOf(storage).chainHash',
+	BITCOIN_CHAIN_HASH: 'finalNetworkOf(storage).chainHash',
+	SIGNET_CHAIN_HASH: 'finalNetworkOf(storage).chainHash',
+	TESTNET_CHAIN_HASH: 'finalNetworkOf(storage).chainHash',
+	chainHashForNetwork: 'finalNetworkOf(storage).chainHash',
 	REGTEST: 'finalNetworkOf(storage).network',
+	regtest: 'finalNetworkOf(storage).network',
 	mainnetFinalWallets: GATE
 };
 const WORD = 'the word regtest';
 INSTEAD[WORD] = `finalNetworkOf(storage).name, or to refuse a network ${GATE}`;
 
+const HASHES = ['BITCOIN', 'REGTEST', 'SIGNET', 'TESTNET'].map(
+	(n): string => n + '_CHAIN_HASH'
+);
 /** What stays, and why. An entry nothing needs any more fails too. */
 const ALLOWED: Record<string, { uses: string[]; why: string }> = {
 	'lightning/chain/hashes.ts': {
-		uses: ['REGTEST_CHAIN_HASH'],
+		uses: HASHES,
 		why: 'defines the chain hashes the records take'
 	},
+	'lightning/channel/channel.ts': {
+		uses: Array(3).fill('BITCOIN_CHAIN_HASH'),
+		why: 'the chain of an ordinary channel whose node names none'
+	},
 	'lightning/channel/types.ts': {
-		uses: ['REGTEST_CHAIN_HASH'],
+		uses: HASHES,
 		why: 'exports the chain hashes to the package, for ordinary channels'
 	},
 	'lightning/storage/final-wallet-format.ts': {
@@ -121,7 +140,10 @@ const advice = (file: string, use: IUse): string =>
 	} instead (src/${RECORDS}).`;
 
 describe('The network of a final wallet is spelled in one file', function () {
-	const files = SCOPE.flatMap(filesUnder).filter((f): boolean => f !== RECORDS);
+	const files = [
+		...SCOPE.flatMap(filesUnder),
+		...filesUnder('lightning/node').filter((f): boolean => NODE_FILES.test(f))
+	].filter((f): boolean => f !== RECORDS);
 
 	it('no final or asset code derives keys, names regtest or takes its chain hash itself', function () {
 		expect(files.length, 'files read').to.be.greaterThan(150);

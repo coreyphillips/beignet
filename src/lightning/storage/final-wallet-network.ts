@@ -1,9 +1,10 @@
 /**
  * The network of a final wallet, as one record per network. A wallet seals
- * its network in its identity when it is made, and the record that identity
- * names is the only source of what depends on it: the chain hash its messages
- * and digests carry, the coin type of its keys, and the node's and Electrum's
- * name for the network.
+ * its network in its identity when it is made, and final and asset code takes
+ * what depends on it only from the record that identity names: the chain hash
+ * of its digests and messages, the coin type of its keys, and the node's and
+ * Electrum's name for the network. `open_channel2` alone carries the node's own
+ * chain hash, which the daemon makes from the same name.
  *
  * The key helpers at the end are the only ones final and asset code calls.
  * They take the record, so no caller can spell a coin type.
