@@ -304,15 +304,14 @@ export class AssetSpliceConfirmationCoordinator {
 					);
 					if (!sample.current())
 						throw new Error('Asset splice chain observation expired');
-					// The peer signs a round we sent on both fundings, since it has
-					// no lock of ours. Locking here would adopt the splice under
-					// that round, so the answer is dropped. The round's end, or the
-					// next check, asks again.
-					const state = entry.lock.state();
-					if (state.peerLocked && !state.localLocked && this.roundSent(id))
-						entry.lock.suspend();
 				},
-				() => !this.store.assetSpliceUpdateHead(id).inProgress
+				// A round only sent does not hold the adoption: its layout can be
+				// lost, and a peer that adopted meanwhile needs us to adopt too.
+				() => !this.store.assetSpliceUpdateHead(id).inProgress,
+				// The peer signs a round we sent on both fundings, since it has
+				// no lock of ours. Locking now would adopt the splice under that
+				// round. The round's end, or the next check, asks again.
+				() => !this.roundSent(id)
 			)
 		};
 		this.entries.set(k, entry);
@@ -431,8 +430,8 @@ export class AssetSpliceConfirmationCoordinator {
 	 * and our own adoption still to come (#2346). The peer can have adopted it
 	 * already and sign the next round on the splice alone. A round that starts
 	 * on different fundings on each side never ends, so none starts until we
-	 * adopt it too. A round in progress, begun while the splice was out of its
-	 * block, goes on: the adoption waits for its end.
+	 * adopt it too. A round sent or in progress, begun while the splice was out
+	 * of its block, goes on.
 	 */
 	awaitsAdoption(id: string, txid: string): boolean {
 		const e = this.entries.get(key(id, txid));
@@ -440,7 +439,8 @@ export class AssetSpliceConfirmationCoordinator {
 			!!e?.adopting &&
 			!!e.sample &&
 			!e.lock.state().adopted &&
-			!this.store.assetSpliceUpdateHead(id).inProgress
+			!this.store.assetSpliceUpdateHead(id).inProgress &&
+			!this.roundSent(id)
 		);
 	}
 	/** Whether a round of ours is out that the peer has not acknowledged: the head reads none in progress until then. */

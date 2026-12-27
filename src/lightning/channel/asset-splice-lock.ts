@@ -53,7 +53,9 @@ export class AssetSpliceLock {
 			terms: IAssetSpliceLockTerms,
 			anchor: IAssetSpliceAnchor
 		) => Promise<void>,
-		private readonly mayAdopt: () => boolean = () => true
+		private readonly mayAdopt: () => boolean = () => true,
+		/** Whether our first lock may join the peer's. A refusal drops the answer. */
+		private readonly mayLock: () => boolean = () => true
 	) {
 		if (
 			!hash.test(terms.channelId) ||
@@ -146,6 +148,8 @@ export class AssetSpliceLock {
 			this.write({ kind: 'reconcile' }, current.length);
 			return;
 		}
+		// Not in `verify`: what it reads can change before its answer gets here.
+		if (current.peer && !current.block && !this.mayLock()) return;
 		if (current.block !== sample.blockHash)
 			this.write(
 				{ kind: 'local', blockHash: sample.blockHash },
