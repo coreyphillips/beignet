@@ -10,6 +10,10 @@ import {
 	type IAssetSpliceExitProofs
 } from '../storage/asset-splice-exit-proofs';
 import type { IFinalJournalHead } from '../storage/final-device-journal';
+import {
+	DEEP_BLOCKS,
+	underMainnetRules
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import {
@@ -95,10 +99,19 @@ interface Entry {
 	anchored?: { blockHash: string; height: number };
 	/** Whether the last scan found the splice's output unspent, so any close still recorded for the channel is stale (#2319). */
 	unspent?: boolean;
+	/** The highest tip an observation came at (#2417): a lower one is a lagging server's. At a start, the tip our own lock saw. */
+	tip: number;
+	/** The last tip that found the splice on our lock's block at the lock's depth, or at a start the tip our own lock saw. */
+	sighting: number;
+	/** The tip of the first absence since that counts. */
+	absent?: number;
+	/** `LEFT_OUT` was reported. */
+	leftOut?: boolean;
 	sample?: {
 		height: number;
 		prove: AssetSpliceInclusionLookup;
 		current: () => boolean;
+		tip: number;
 	};
 	imported?: string;
 	retracted?: string;
@@ -123,6 +136,9 @@ const HOST_LOCK_MOVED =
  * cross one call.
  */
 const CONFIRM_ATTEMPTS = 5;
+/** An adopted splice's absence once our lock's block is too deep for a reorganisation, under the rules for real blocks (#2417). */
+const LEFT_OUT =
+	'Asset splice funding locked 144 or more blocks ago but the server does not list it';
 /** The code of a host's refusal to verify a restored channel, which only recovers (#2319). */
 const HOST_RECOVERY = 'ERR_BEIGNET_LN_RECOVERY';
 const message = (error: unknown): string =>
@@ -263,6 +279,8 @@ export class AssetSpliceConfirmationCoordinator {
 			parent,
 			parentFunding: e.parent.funding,
 			ticket: 0,
+			tip: 0,
+			sighting: 0,
 			lock: new AssetSpliceLock(
 				terms,
 				{
@@ -305,6 +323,9 @@ export class AssetSpliceConfirmationCoordinator {
 				() => !this.store.assetSpliceUpdateHead(id).inProgress
 			)
 		};
+		const local = this.localBlock(entry);
+		if (local)
+			entry.tip = entry.sighting = local.height + terms.minimumDepth - 1;
 		this.entries.set(k, entry);
 		try {
 			this.watch(id, b.funding, terms.minimumDepth);
@@ -476,6 +497,55 @@ export class AssetSpliceConfirmationCoordinator {
 			? { blockHash: last.event.blockHash, height: last.blockHeight }
 			: undefined;
 	}
+	/**
+	 * Whether an absence reaches the lock, where it takes an adopted splice back
+	 * for good: the second at a rising tip above the last sighting (#2417), as a
+	 * conversion's does. One answer without the splice only makes it wait.
+	 */
+	private absenceCounts(e: Entry, tip: number, lower: boolean): boolean {
+		const { adopted, needsReconciliation } = e.lock.state();
+		if (!adopted || needsReconciliation) return true;
+		if (lower || tip <= e.sighting) return false;
+		e.absent ??= tip;
+		if (tip <= e.absent) return false;
+		// Too deep for a reorganisation: the server leaves it out, unless it left
+		// the chain while the wallet was away.
+		const local = this.localBlock(e);
+		if (
+			!local ||
+			tip - local.height < DEEP_BLOCKS ||
+			!underMainnetRules(this.store)
+		)
+			return true;
+		if (e.leftOut) return false;
+		e.leftOut = true;
+		throw new Error(LEFT_OUT);
+	}
+	/** The splice on our lock's block at the lock's depth: absences count from here (#2417). */
+	private sighted(e: Entry, anchor: IAssetSpliceAnchor, tip: number): void {
+		if (
+			!(anchor.confirmations >= e.terms.minimumDepth) ||
+			this.localBlock(e)?.blockHash !== anchor.blockHash
+		)
+			return;
+		e.sighting = Math.max(e.sighting, tip);
+		e.absent = undefined;
+	}
+	/**
+	 * Whether an adopted splice's anchor is only a lagging server's view (#2417):
+	 * our lock's block with too few confirmations, or another at a lower tip.
+	 */
+	private lagging(
+		e: Entry,
+		anchor: IAssetSpliceAnchor,
+		lower: boolean
+	): boolean {
+		const { adopted, needsReconciliation } = e.lock.state();
+		if (!adopted || needsReconciliation) return false;
+		return this.localBlock(e)?.blockHash === anchor.blockHash
+			? !(anchor.confirmations >= e.terms.minimumDepth)
+			: lower;
+	}
 	/** Whether the host is still owed an import, or a retraction of one from another block. */
 	private hostOwed(e: Entry): boolean {
 		const id = e.terms.channelId,
@@ -622,11 +692,16 @@ export class AssetSpliceConfirmationCoordinator {
 		current: () => boolean,
 		proveMempoolParent?: AssetSpliceParentLookup,
 		/** What a scan read. Absent when its sample is proved again. */
-		unspent?: boolean
+		unspent?: boolean,
+		/** The chain watcher's tip (#2417). Absent, the highest seen. */
+		seenAt?: number
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !current()) return;
 		if (unspent !== undefined) e.unspent = unspent;
+		const tip = seenAt ?? e.tip;
+		const lower = tip < e.tip;
+		if (!lower) e.tip = tip;
 		const ticket = ++e.ticket;
 		const fresh = (): boolean => ticket === e.ticket && current();
 		e.lock.suspend();
@@ -637,9 +712,10 @@ export class AssetSpliceConfirmationCoordinator {
 		if (e.verified?.height !== height) e.verified = undefined;
 		e.mined = false;
 		e.mempoolParentCurrent = undefined;
-		e.sample = height && height > 0 ? { height, prove, current } : undefined;
+		e.sample =
+			height && height > 0 ? { height, prove, current, tip } : undefined;
 		if (!e.sample) {
-			await e.lock.observe(null);
+			if (this.absenceCounts(e, tip, lower)) await e.lock.observe(null);
 			if (!fresh()) return;
 			await this.settled(e, ticket);
 			if (
@@ -663,6 +739,7 @@ export class AssetSpliceConfirmationCoordinator {
 		// looked up again first.
 		if (e.anchored?.height === e.sample.height && this.closeSettled(e)) {
 			e.verified = undefined;
+			e.absent = undefined;
 			return this.reportRecovery(id);
 		}
 		// A failed lookup clears the verified result, so one that fails only
@@ -701,6 +778,7 @@ export class AssetSpliceConfirmationCoordinator {
 			/^[0-9a-f]{64}$/.test(anchor.blockHash) &&
 			Number.isSafeInteger(anchor.confirmations) &&
 			anchor.confirmations > 0;
+		this.sighted(e, anchor, tip);
 		// A close seen spending this candidate's output before the splice
 		// locks leaves nothing to lock: the wallet would refuse to verify the
 		// spent funding on every block. A reorg or eviction that leaves the
@@ -715,12 +793,18 @@ export class AssetSpliceConfirmationCoordinator {
 			e.verified = undefined;
 			return this.reportRecovery(id);
 		}
+		if (this.lagging(e, anchor, lower)) {
+			e.verified = undefined;
+			return;
+		}
 		try {
 			await e.lock.observe(anchor).catch((error): never => {
 				if (fresh()) e.verified = undefined;
 				throw error;
 			});
 			if (!fresh()) return;
+			// Also the sighting that wrote our lock.
+			this.sighted(e, anchor, tip);
 			e.verified = e.lock.outboundLock()
 				? { blockHash: anchor.blockHash, height: e.sample.height, ticket }
 				: undefined;
@@ -743,9 +827,22 @@ export class AssetSpliceConfirmationCoordinator {
 		e.lock.suspend();
 		++e.ticket;
 		await e.lock.peerLocked(txid);
-		if (sample?.current())
-			await this.observe(id, txid, sample.height, sample.prove, sample.current);
+		if (sample?.current()) await this.again(e, sample);
 		return true;
+	}
+	/** Prove a sample again, at the tip it was taken at. */
+	private again(e: Entry, s: NonNullable<Entry['sample']>): Promise<void> {
+		const { channelId, txid } = e.terms;
+		return this.observe(
+			channelId,
+			txid,
+			s.height,
+			s.prove,
+			s.current,
+			undefined,
+			undefined,
+			s.tip
+		);
 	}
 	/** Complete a crossing lock only after the update batch and its revocations are durable. */
 	async retry(id: string): Promise<void> {
@@ -761,14 +858,7 @@ export class AssetSpliceConfirmationCoordinator {
 			)
 				continue;
 			const sample = e.sample;
-			if (sample?.current())
-				await this.observe(
-					id,
-					e.terms.txid,
-					sample.height,
-					sample.prove,
-					sample.current
-				);
+			if (sample?.current()) await this.again(e, sample);
 		}
 	}
 	/**
@@ -788,15 +878,7 @@ export class AssetSpliceConfirmationCoordinator {
 				try {
 					// Awaited with nothing to prove too, so `ended` never runs
 					// inside the caller's turn.
-					await (sample?.current()
-						? this.observe(
-								channelId,
-								txid,
-								sample.height,
-								sample.prove,
-								sample.current
-						  )
-						: undefined);
+					await (sample?.current() ? this.again(e, sample) : undefined);
 				} finally {
 					ended(channelId, txid);
 				}

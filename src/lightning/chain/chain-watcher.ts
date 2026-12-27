@@ -559,7 +559,7 @@ export interface IChainWatcherChannelManager {
 	suspendAssetSpliceFunding?(id: string, txid: string): void;
 	/** Takes the watcher's spend check, or none (ChannelManager.setSpendCheck). */
 	setSpendCheck?(check: SpendCheck | undefined): void;
-	/** `unspent`: this scan found the splice's output unspent. */
+	/** `unspent`: this scan found the splice's output unspent. `tip` is the watcher's (#2417). */
 	observeAssetSpliceFunding?(
 		id: string,
 		txid: string,
@@ -567,7 +567,8 @@ export interface IChainWatcherChannelManager {
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
 		proveMempoolParent?: AssetSpliceParentLookup,
-		unspent?: boolean
+		unspent?: boolean,
+		tip?: number
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
@@ -3821,7 +3822,8 @@ export class ChainWatcher extends EventEmitter {
 											}
 										)
 								: undefined,
-							!!funding
+							!!funding,
+							this.currentBlockHeight
 						);
 					} catch (error) {
 						finish?.();

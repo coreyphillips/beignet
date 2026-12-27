@@ -13917,7 +13917,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
 		proveMempoolParent?: AssetSpliceParentLookup,
-		unspent?: boolean
+		unspent?: boolean,
+		/** The chain watcher's tip (#2417), else the manager's. */
+		tip?: number
 	): Promise<void> {
 		await this.assetSpliceConfirmation?.observe(
 			id,
@@ -13926,7 +13928,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			prove,
 			current,
 			proveMempoolParent,
-			unspent
+			unspent,
+			tip ?? (this._currentBlockHeight || undefined)
 		);
 		this.assetSpliceChecked(id, txid);
 	}
