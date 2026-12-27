@@ -3814,7 +3814,11 @@ export class ChainWatcher extends EventEmitter {
 											watched.txid,
 											parent,
 											recovery,
-											fresh
+											fresh,
+											(): void => {
+												// An answer ends a run of unanswered reads (#2383).
+												watched.unansweredReads = undefined;
+											}
 										)
 								: undefined,
 							!!funding
@@ -3892,17 +3896,23 @@ export class ChainWatcher extends EventEmitter {
 			watched.unansweredReads = undefined;
 			return true;
 		}
+		// Stale here only on a fault path: a throw in handleNewBlock before its
+		// funding loop leaves the tip moved with no new check of the watch.
 		if (!fresh) return false;
 		watched.unansweredReads = (watched.unansweredReads ?? 0) + 1;
 		return watched.unansweredReads === UNANSWERED_READS_REPORTED;
 	}
 
-	/** A known mempool splice can hide its confirmed parent from listunspent. */
+	/**
+	 * A known mempool splice can hide its confirmed parent from listunspent.
+	 * `answered` is told when the parent's inclusion lookup answers (#2383).
+	 */
 	private async proveMempoolSpliceParent(
 		candidate: string,
 		parent: IFinalFundingReference,
 		recovery: IAssetSpliceInclusionRecovery,
-		current: () => boolean
+		current: () => boolean,
+		answered?: () => void
 	): Promise<boolean> {
 		const tx = bitcoin.Transaction.fromHex(parent.fundingTxHex);
 		const txid = tx.getId(),
@@ -3942,6 +3952,7 @@ export class ChainWatcher extends EventEmitter {
 			height,
 			recovery
 		);
+		answered?.();
 		return (
 			current() &&
 			proof.txid === txid &&
