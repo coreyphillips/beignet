@@ -16,7 +16,6 @@ import {
 	isFinalCommitmentUpdate
 } from './final-commitment-transport';
 import { FinalUpdateProtocolError } from '../storage/final-channel-updates';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import { Transaction } from 'bitcoinjs-lib';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { ChannelState } from './types';
@@ -33,6 +32,11 @@ import {
 } from '../message/channel-reestablish';
 import { FinalChannelReadyProtocolError } from '../storage/final-opening-ready';
 import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate';
+import {
+	finalChannelKeys,
+	finalNetworkOf,
+	finalNodeKeys
+} from '../storage/final-wallet-network';
 import type { IChannelManagerConfig } from './channel-manager';
 import {
 	localSendsFirst,
@@ -565,7 +569,7 @@ export class FinalOpeningTransport {
 			!storage.loadFinalPeerCommitment(id) ||
 			(!localSendsFirst(
 				candidate,
-				deriveLightningKeys(root, 1).nodePublicKey,
+				finalNodeKeys(finalNetworkOf(storage), root).nodePublicKey,
 				peer
 			) &&
 				!storage.loadFinalPeerTxSignatures(id))
@@ -918,9 +922,9 @@ export class FinalOpeningTransport {
 			// Admission and nonce persistence can be separated by a power cut.
 			// Reestablish must carry the verification nonce promised during construction.
 			if (!storage.loadFinalLocalTxComplete(id)) {
-				const keys = deriveChannelKeys(
+				const keys = finalChannelKeys(
+					finalNetworkOf(storage),
 					this.runtime.root,
-					1,
 					session.channelKeyIndex
 				);
 				storage.finalOpeningTxComplete(id, keys.fundingPrivkey);

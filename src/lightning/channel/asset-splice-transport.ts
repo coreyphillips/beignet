@@ -13,7 +13,6 @@ import { INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER } from '../node/config';
 import { Transaction } from 'bitcoinjs-lib';
 import { sha256 } from '../crypto/provider';
 import { isValidPublicKey } from '../crypto/ecdh';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { MessageType as M } from '../message/types';
 import { MAX_LIGHTNING_PAYLOAD } from '../message/custom-records';
 import {
@@ -40,6 +39,10 @@ import {
 	SPLICE_LOCK_DEPTH_ACCEPT_MAX
 } from '../message/splice';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type {
 	IAssetSpliceContext,
@@ -1102,8 +1105,11 @@ export class AssetSpliceTransport {
 			encodeStfuMessage({ channelId: cid, initiator: b.initiator })
 		);
 		if (!this.saved(id, b, 'peer-stfu')) return;
-		const pub = deriveChannelKeys(this.runtime.root, 1, b.index)
-			.channelBasepoints.fundingPubkey;
+		const pub = finalChannelKeys(
+			finalNetworkOf(this.store),
+			this.runtime.root,
+			b.index
+		).channelBasepoints.fundingPubkey;
 		let init = this.saved(id, b, 'init'),
 			ack = this.saved(id, b, 'ack');
 		if (!init && !b.initiator) return;
@@ -1283,8 +1289,11 @@ export class AssetSpliceTransport {
 			const key = init
 				? decodeSpliceMessage(init).fundingPubkey
 				: s.begin.initiator
-				? deriveChannelKeys(this.runtime.root, 1, s.begin.index)
-						.channelBasepoints.fundingPubkey
+				? finalChannelKeys(
+						finalNetworkOf(this.store),
+						this.runtime.root,
+						s.begin.index
+				  ).channelBasepoints.fundingPubkey
 				: undefined;
 			if (key) this.context(id, s, key);
 		}

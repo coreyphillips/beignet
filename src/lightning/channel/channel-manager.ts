@@ -69,7 +69,10 @@ import { releasedFinalSpliceFunding } from './final-splice-state';
 import { FinalSpliceTransport } from './final-splice-transport';
 import type { FinalSplicePlan } from './final-splice-session';
 import type { IFinalFundingReference } from './final-splice-candidate';
-import { deriveChannelKeys } from '../keys/wallet-keys';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import { InteractiveTxState } from '../interactive-tx/types';
 import { v2ReserveWeKeep, v2ReserveWeEnforce } from './htlc-policy';
 import type { SqliteStorage } from '../storage/sqlite-storage';
@@ -16956,7 +16959,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (index === undefined || index === null)
 			throw new Error('Missing opening key index');
 		if (!agreed) {
-			const key = deriveChannelKeys(runtime.root, 1, index).fundingPrivkey;
+			const key = finalChannelKeys(
+				finalNetworkOf(runtime.storage),
+				runtime.root,
+				index
+			).fundingPrivkey;
 			this.sendMessage(
 				peer,
 				MessageType.TX_COMPLETE,
@@ -17007,7 +17014,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (complete?.tx === candidate.fundingTxHex && complete.localSent) {
 			// This peer already received our final turn. Persist its exact nonce
 			// pair without sending another tx_complete after construction.
-			const key = deriveChannelKeys(runtime.root, 1, index).fundingPrivkey;
+			const key = finalChannelKeys(
+				finalNetworkOf(runtime.storage),
+				runtime.root,
+				index
+			).fundingPrivkey;
 			runtime.storage.finalOpeningTxComplete(candidate.channelId, key);
 		}
 		this.finalPeerComplete.delete(channel);

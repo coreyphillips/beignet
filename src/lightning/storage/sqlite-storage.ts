@@ -218,7 +218,6 @@ import {
 } from './final-update-journal';
 import { decodeChannelReadyMessage } from '../message/channel-funding';
 import { decodeRevokeAndAckMessage } from '../message/channel-commitment';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
 import {
 	spliceCommitmentNonceContext,
@@ -277,6 +276,12 @@ import {
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { loadBetterSqlite3 } from './sqlite-binding';
 import { takeFinalDaemonGeneration } from './final-wallet-generation';
+import {
+	admitsFinalNetwork,
+	bindFinalNetwork,
+	finalChannelKeys,
+	finalNetworkOf
+} from './final-wallet-network';
 import { finalWalletStorage } from './wallet-format-guard';
 import {
 	assertExistingWalletFile,
@@ -1591,6 +1596,7 @@ export class SqliteStorage implements IStorageBackend {
 			this.walletIdentity && JSON.parse(this.walletIdentity)[0];
 		this.updateWallet =
 			this.finalGeneration === 2 || this.finalGeneration === 6;
+		if (this.walletIdentity) bindFinalNetwork(this, this.walletIdentity);
 		this.db = this.walletIdentity
 			? new Sqlite(dbPath, { fileMustExist: true, timeout: 0 })
 			: new Sqlite(dbPath);
@@ -3124,9 +3130,9 @@ export class SqliteStorage implements IStorageBackend {
 		});
 		// The local points and nonces are this device's derivation from its root.
 		if (!root) throw new Error('Channel type record requires the wallet root');
-		const seedOf = deriveChannelKeys(
+		const seedOf = finalChannelKeys(
+			finalNetworkOf(this),
 			root,
-			1,
 			session.channelKeyIndex
 		).perCommitmentSeed;
 		const n = BigInt(canonical.stateNumber);
@@ -3154,7 +3160,11 @@ export class SqliteStorage implements IStorageBackend {
 		r: IFinalChannelTypeInput,
 		root: BIP32Interface
 	): void {
-		const key = deriveChannelKeys(root, 1, r.funding.localFundingKeyIndex);
+		const key = finalChannelKeys(
+			finalNetworkOf(this),
+			root,
+			r.funding.localFundingKeyIndex
+		);
 		if (
 			key.channelBasepoints.fundingPubkey.toString('hex') !==
 			r.funding.localFundingPubkey
@@ -4532,9 +4542,9 @@ export class SqliteStorage implements IStorageBackend {
 		)
 			throw new Error('Conversion candidate reuses a funding key');
 		if (
-			deriveChannelKeys(
+			finalChannelKeys(
+				finalNetworkOf(this),
 				root,
-				1,
 				index
 			).channelBasepoints.fundingPubkey.toString('hex') !==
 			candidate.funding.localFundingPubkey
@@ -4558,7 +4568,8 @@ export class SqliteStorage implements IStorageBackend {
 		// The candidate's own commitment is at this device's point for N.
 		const ownPoint = getPublicKey(
 			generateFromSeed(
-				deriveChannelKeys(root, 1, session.channelKeyIndex).perCommitmentSeed,
+				finalChannelKeys(finalNetworkOf(this), root, session.channelKeyIndex)
+					.perCommitmentSeed,
 				MAX_INDEX - BigInt(old.height)
 			)
 		).toString('hex');
@@ -7413,9 +7424,11 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	assertFinalDaemonIdentity(nodeId: string): void {
+		const { name } = finalNetworkOf(this);
 		if (
+			!admitsFinalNetwork(this.finalGeneration ?? 0, name) ||
 			this.walletIdentity !==
-			JSON.stringify([this.finalGeneration, nodeId, 'regtest'])
+				JSON.stringify([this.finalGeneration, nodeId, name])
 		)
 			throw new Error('Expected the enrolled regtest final wallet identity');
 		const authority = this.requireOpeningAuthority();

@@ -19,11 +19,14 @@ import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
 import type { IFinalChannelFunding } from '../storage/final-branch-readers';
 import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
+import {
 	assetPayoutRevocationTweak,
 	type IAssetPayoutScope
 } from '../channel/asset-payout-revocation';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import {
 	buildTaprootToLocalOutput,
 	buildTaprootToRemoteOutput,
@@ -76,7 +79,11 @@ export function assetOpeningOutputClaims(
 	)
 		return [];
 	const parent = detached(observed);
-	const keys = deriveChannelKeys(root, 1, session.channelKeyIndex);
+	const keys = finalChannelKeys(
+		finalNetworkOf(storage),
+		root,
+		session.channelKeyIndex
+	);
 	const [match] = matchedAssetPayoutViews(storage, id, parent, branch);
 	if (!match) return [];
 	const {

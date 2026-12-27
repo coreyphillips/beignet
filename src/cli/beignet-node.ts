@@ -83,7 +83,14 @@ import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import { dbRestoreMarkerPath, holdDbRestoredChannels } from './restore';
 import { writeAssetChannelFrame } from './asset-channel-frame';
 import { deriveBackupMacKey, writeBackupMac } from './backup-mac';
-import { generateFinalDaemonWallet } from '../lightning/storage/final-wallet-generation';
+import {
+	finalWalletGeneration,
+	generateFinalDaemonWallet
+} from '../lightning/storage/final-wallet-generation';
+import {
+	admitsFinalNetwork,
+	finalNetworkNamed
+} from '../lightning/storage/final-wallet-network';
 import { bindFinalDaemonView } from '../lightning/storage/final-daemon-admission';
 import type { IFinalWalletBinding } from '../lightning/storage/final-wallet-format';
 import { requireLegacyWallet } from '../lightning/storage/wallet-format-guard';
@@ -3363,7 +3370,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			);
 		if (
 			opts.finalTaprootWallet &&
-			(opts.network !== 'regtest' ||
+			(!admitsFinalNetwork(
+				finalWalletGeneration(
+					opts.finalCommitmentUpdates,
+					opts.dualFundedAssets,
+					opts.assetSplice,
+					opts.assetSpliceRecovery,
+					opts.assetConversion
+				),
+				opts.network
+			) ||
 				opts.storage ||
 				opts.storageEncryption === false ||
 				(opts.recoveryMode !== undefined && opts.recoveryMode !== 'off') ||
@@ -3387,7 +3403,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						opts.dualFundedAssets,
 						opts.assetSplice,
 						opts.assetSpliceRecovery,
-						opts.assetConversion
+						opts.assetConversion,
+						finalNetworkNamed(opts.network)
 				  )
 				: undefined;
 		const mnemonic = fresh?.mnemonic ?? (opts.mnemonic || generateMnemonic());

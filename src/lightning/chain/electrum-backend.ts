@@ -14,6 +14,7 @@ import {
 } from './asset-splice-inclusion';
 import { unansweredRead } from './unanswered-read';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
+import { checksElectrumHeaders } from '../storage/final-wallet-network';
 import * as bitcoin from 'bitcoinjs-lib';
 
 /** A get_merkle answer, in either the wrapped or the bare shape. */
@@ -712,7 +713,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		recovery?: IAssetSpliceInclusionRecovery
 	): Promise<IAssetSpliceAnchor> {
 		const source = this.electrum;
-		if (source.electrumNetwork !== 'bitcoinRegtest')
+		const network = source.electrumNetwork;
+		if (!checksElectrumHeaders(network))
 			throw new Error('Asset splice inclusion requires a regtest backend');
 		const generation = this.serverGeneration;
 		const tip = { ...source.getBlockHeader() };
@@ -722,7 +724,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			if (
 				!active ||
 				generation !== this.serverGeneration ||
-				source.electrumNetwork !== 'bitcoinRegtest' ||
+				source.electrumNetwork !== network ||
 				current.height !== tip.height ||
 				current.hash !== tip.hash ||
 				current.hex !== tip.hex

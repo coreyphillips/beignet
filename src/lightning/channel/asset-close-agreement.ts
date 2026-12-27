@@ -1,7 +1,10 @@
 import { Transaction } from 'bitcoinjs-lib';
-import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import { isDustOutput, minRelayFeeForWeight } from '../chain/closing';
 import { sha256 } from '../crypto/provider';
+import {
+	finalNetworkOf,
+	type IFinalWalletNetwork
+} from '../storage/final-wallet-network';
 import type { AssetOpenPair } from './asset-opening-provider';
 import type {
 	IAssetCloseBitcoin,
@@ -171,7 +174,8 @@ export function assetCloseLayoutDigest(
 	ctx: IAssetCloseContext,
 	bitcoin: IAssetCloseBitcoin,
 	proposals: Pair<Buffer>,
-	d: IAssetCloseDescription
+	d: IAssetCloseDescription,
+	network: IFinalWalletNetwork
 ): Buffer {
 	const hex = (pair: Pair<Buffer>): string[] =>
 		pair.map((b) => b.toString('hex'));
@@ -179,7 +183,7 @@ export function assetCloseLayoutDigest(
 		Buffer.from(
 			JSON.stringify([
 				'asset-close-layout/v1',
-				REGTEST_CHAIN_HASH.toString('hex'),
+				network.chainHash.toString('hex'),
 				ctx.channelId,
 				ctx.attempt.toString('hex'),
 				ctx.oldOutpoint.hash.toString('hex'),
@@ -264,7 +268,8 @@ export async function prepareAssetCloseAgreement(
 	host: IAssetCloseHost,
 	ctx: IAssetCloseContext,
 	facts: IAssetCloseBitcoin,
-	offered: Pair<Buffer>
+	offered: Pair<Buffer>,
+	network = finalNetworkOf()
 ): Promise<IAssetCloseAgreement> {
 	fresh(ctx);
 	if (
@@ -289,7 +294,8 @@ export async function prepareAssetCloseAgreement(
 		ctx,
 		facts,
 		proposals,
-		description
+		description,
+		network
 	);
 	const plan = await host.prepareClose(
 		ctx,

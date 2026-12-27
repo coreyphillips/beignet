@@ -12,7 +12,6 @@ import {
 import { MAX_INDEX, generateFromSeed } from '../keys/shachain';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { sha256 } from '../crypto/provider';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import type { IChannelReestablishMessage } from '../message/channel-reestablish';
 import { MessageType } from '../message/types';
@@ -38,6 +37,10 @@ import type {
 	IFinalPlainSeed
 } from './final-channel-type';
 import { readyKeys } from './final-opening-ready';
+import {
+	finalChannelKeys,
+	finalNetworkOfIdentity
+} from './final-wallet-network';
 import {
 	signFinalUpdate,
 	FinalUpdateProtocolError,
@@ -163,8 +166,11 @@ function fundingSigner(ctx: IFinalUpdateContext, root: BIP32Interface) {
 	return ctx.funding
 		? {
 				reference: ctx.funding,
-				privateKey: deriveChannelKeys(root, 1, ctx.funding.localFundingKeyIndex)
-					.fundingPrivkey
+				privateKey: finalChannelKeys(
+					finalNetworkOfIdentity(ctx.identity),
+					root,
+					ctx.funding.localFundingKeyIndex
+				).fundingPrivkey
 		  }
 		: undefined;
 }

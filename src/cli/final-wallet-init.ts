@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { mnemonicToSeedSync, validateMnemonic } from 'bip39';
-import { deriveLightningKeysFromSeed } from '../lightning/keys/wallet-keys';
 import { deriveStorageKey } from '../lightning/storage/encryption';
 import {
 	assertUnusedWalletPath,
@@ -12,8 +11,14 @@ import {
 import { SIGNER_SUFFIX } from '../lightning/storage/final-opening-authority';
 import {
 	finalWalletGeneration,
-	generateFinalDaemonWallet
+	generateFinalDaemonWallet,
+	type FinalWalletModes
 } from '../lightning/storage/final-wallet-generation';
+import {
+	finalNetworkOf,
+	finalNodeKeysFromSeed,
+	type IFinalWalletNetwork
+} from '../lightning/storage/final-wallet-network';
 import { ensurePrivateDir } from './fs-utils';
 import type { BeignetConfig } from './types';
 
@@ -94,30 +99,32 @@ function loadPending(file: string): Pending | undefined {
 
 export function finalWalletBinding(
 	words: string,
-	generation: Pending['version']
+	generation: Pending['version'],
+	network = finalNetworkOf()
 ): IFinalWalletBinding {
 	const seed = mnemonicToSeedSync(words);
 	return {
-		network: 'regtest',
+		network: network.name,
 		finalCommitmentUpdates: generation === 2,
 		dualFundedAssets: generation === 3,
 		assetSplice: generation === 4,
 		assetSpliceRecovery: generation === 5,
 		assetConversion: generation === 6,
-		nodeId: deriveLightningKeysFromSeed(seed, 1).nodePublicKey.toString('hex'),
+		nodeId: finalNodeKeysFromSeed(network, seed).nodePublicKey.toString('hex'),
 		encryptionKey: deriveStorageKey(seed)
 	};
 }
 function verifyEnrolledWallet(
 	dataDir: string,
 	words: string,
-	generation: Pending['version']
+	generation: Pending['version'],
+	network: IFinalWalletNetwork
 ): void {
 	const { SqliteStorage } =
 		require('../lightning/storage/sqlite-storage') as typeof import('../lightning/storage/sqlite-storage');
-	const binding = finalWalletBinding(words, generation);
+	const binding = finalWalletBinding(words, generation, network);
 	const store = SqliteStorage.openFinalWallet(
-		path.join(dataDir, 'regtest.db'),
+		path.join(dataDir, network.name + '.db'),
 		binding
 	);
 	try {
@@ -133,11 +140,26 @@ export function provisionFinalConfig(
 	config: BeignetConfig,
 	fallbackDir: (words: string) => string,
 	makeConfig: (words: string, dataDir: string) => BeignetConfig,
+	...modes: FinalWalletModes
+): BeignetConfig;
+export function provisionFinalConfig(
+	configFile: string,
+	config: BeignetConfig,
+	fallbackDir: (words: string) => string,
+	makeConfig: (words: string, dataDir: string) => BeignetConfig,
+	...args: [...modes: FinalWalletModes, network?: IFinalWalletNetwork]
+): BeignetConfig;
+export function provisionFinalConfig(
+	configFile: string,
+	config: BeignetConfig,
+	fallbackDir: (words: string) => string,
+	makeConfig: (words: string, dataDir: string) => BeignetConfig,
 	updates = false,
 	assets = false,
 	assetSplice = false,
 	assetSpliceRecovery = false,
-	assetConversion = false
+	assetConversion = false,
+	network = finalNetworkOf()
 ): BeignetConfig {
 	const generation = finalWalletGeneration(
 		updates,
@@ -159,7 +181,8 @@ export function provisionFinalConfig(
 		verifyEnrolledWallet(
 			dataDirFor(config.mnemonic),
 			config.mnemonic,
-			generation
+			generation,
+			network
 		);
 		return config;
 	}
@@ -178,7 +201,7 @@ export function provisionFinalConfig(
 				config.assetSpliceRecovery,
 				config.assetConversion
 			) === generation &&
-			config.network === 'regtest' &&
+			config.network === network.name &&
 			config.mnemonic === pending.mnemonic &&
 			config.dataDir === pending.dataDir;
 		if (
@@ -188,7 +211,7 @@ export function provisionFinalConfig(
 			throw new Error(
 				'Wallet configuration changed during final initialization'
 			);
-		const wallet = path.join(pending.dataDir, 'regtest.db');
+		const wallet = path.join(pending.dataDir, network.name + '.db');
 		if (
 			!complete &&
 			!fs.lstatSync(wallet, { throwIfNoEntry: false }) &&
@@ -196,10 +219,15 @@ export function provisionFinalConfig(
 		)
 			finishStagedDaemonWallet(
 				wallet,
-				finalWalletBinding(pending.mnemonic, generation)
+				finalWalletBinding(pending.mnemonic, generation, network)
 			);
 		if (fs.lstatSync(wallet, { throwIfNoEntry: false })) {
-			verifyEnrolledWallet(pending.dataDir, pending.mnemonic, generation);
+			verifyEnrolledWallet(
+				pending.dataDir,
+				pending.mnemonic,
+				generation,
+				network
+			);
 			if (complete) {
 				fs.unlinkSync(pendingFile);
 				syncDir(dir);
@@ -218,11 +246,12 @@ export function provisionFinalConfig(
 			assets,
 			assetSplice,
 			assetSpliceRecovery,
-			assetConversion
+			assetConversion,
+			network
 		);
 		const dataDir = dataDirFor(fresh.mnemonic);
 		ensurePrivateDir(dataDir);
-		const file = path.join(dataDir, 'regtest.db');
+		const file = path.join(dataDir, network.name + '.db');
 		assertUnusedWalletPath(file);
 		pending = {
 			version: generation,

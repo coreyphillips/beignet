@@ -5,7 +5,6 @@
  * the barrel.
  */
 import { Transaction } from 'bitcoinjs-lib';
-import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { sha256 } from '../crypto/provider';
 import {
@@ -29,6 +28,7 @@ import {
 	encodeSpliceMessage
 } from '../message/splice';
 import { createTaprootFundingScript } from '../script/funding-taproot';
+import { finalNetworkOf } from '../storage/final-wallet-network';
 import {
 	assetConversionTermsDigest,
 	type IAssetConversionTerms
@@ -152,7 +152,8 @@ const owner = (serialId: bigint): 0 | 1 => (serialId & 1n ? 1 : 0);
  */
 export function checkConversionLayout(
 	layout: IAssetConversionLayout,
-	expectation: IAssetConversionLayoutExpectation
+	expectation: IAssetConversionLayoutExpectation,
+	network = finalNetworkOf()
 ): void {
 	const l = layout,
 		x = expectation,
@@ -181,7 +182,7 @@ export function checkConversionLayout(
 			encodeSpliceAckMessage(ack).equals(l.ack) &&
 			tlv(init.conversion) &&
 			tlv(ack.conversion) &&
-			l.chainHash.equals(REGTEST_CHAIN_HASH) &&
+			l.chainHash.equals(network.chainHash) &&
 			l.channelId.toString('hex') === t.channelId &&
 			init.channelId.equals(l.channelId) &&
 			ack.channelId.equals(l.channelId) &&

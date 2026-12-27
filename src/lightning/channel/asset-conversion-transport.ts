@@ -32,11 +32,9 @@
  * and the retained candidate (`conversion-exits`) with its drop.
  */
 import { Transaction } from 'bitcoinjs-lib';
-import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import { MIN_FEERATE_PER_KW } from '../chain/types';
 import { randomBytes, sha256 } from '../crypto/provider';
 import { isValidPublicKey } from '../crypto/ecdh';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { ASSET_SPLICE_RECOVERY_TYPE_HEX } from '../features/asset-opening';
 import { assetConversionNegotiated } from '../features/asset-conversion';
 import type { FeatureFlags } from '../features/flags';
@@ -83,6 +81,10 @@ import {
 	type IConversionAttemptFields,
 	type ISweptConversionAttempt
 } from '../storage/final-conversion-attempt';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ConversionLockCoordinator } from './asset-conversion-lock';
 import type {
@@ -5971,13 +5973,20 @@ export class AssetConversionTransport {
 				order(t.contributions).map(BigInt) as [bigint, bigint],
 				described.value
 			);
-			checkConversionLayout(layout, {
-				terms: termsCopy(t),
-				isInitiator: a.initiator,
-				isOpener: s.opener,
-				parentValueSats: s.parentValueSats,
-				relativeSatoshis: order(t.contributions).map(BigInt) as [bigint, bigint]
-			});
+			checkConversionLayout(
+				layout,
+				{
+					terms: termsCopy(t),
+					isInitiator: a.initiator,
+					isOpener: s.opener,
+					parentValueSats: s.parentValueSats,
+					relativeSatoshis: order(t.contributions).map(BigInt) as [
+						bigint,
+						bigint
+					]
+				},
+				finalNetworkOf(this.runtime!.storage)
+			);
 		} catch (error) {
 			this.fail(a, message(error));
 			return;
@@ -6178,7 +6187,7 @@ export class AssetConversionTransport {
 			order(p).map(BigInt) as [bigint, bigint];
 		return {
 			attempt: Buffer.from(a.attempt!),
-			chainHash: Buffer.from(REGTEST_CHAIN_HASH),
+			chainHash: Buffer.from(finalNetworkOf(this.runtime!.storage).chainHash),
 			channelId: this.channelId(a),
 			init: Buffer.from(a.init!),
 			ack: Buffer.from(a.ack!),
@@ -6777,7 +6786,8 @@ export class AssetConversionTransport {
 		try {
 			const index = storage.allocateFinalChannelKeyIndex(1);
 			a.keyIndex = index;
-			return deriveChannelKeys(root, 1, index).channelBasepoints.fundingPubkey;
+			return finalChannelKeys(finalNetworkOf(storage), root, index)
+				.channelBasepoints.fundingPubkey;
 		} catch {
 			this.fail(a, KEY_FAILED);
 			return undefined;

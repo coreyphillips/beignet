@@ -3,7 +3,6 @@ import type { BIP32Interface } from 'bip32';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { generateNonce } from '../crypto/musig';
 import { hmacSha256, sha256 } from '../crypto/provider';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import {
 	createTaprootFundingScript,
 	taprootKeySpendSighash
@@ -27,6 +26,7 @@ import {
 	type IFinalSimpleCloseState
 } from './final-simple-close';
 import { channelTypeRecordsOf } from './final-channel-type';
+import { finalChannelKeys, finalNetworkOf } from './final-wallet-network';
 import {
 	rememberedAssetUpdate,
 	spliceBoundDigest
@@ -161,9 +161,9 @@ export class AssetCloseSteps {
 		private readonly close: IFinalSimpleCloseState
 	) {
 		const { funding } = parent;
-		this.key = deriveChannelKeys(
+		this.key = finalChannelKeys(
+			finalNetworkOf(authority),
 			root,
-			1,
 			funding.localFundingKeyIndex
 		).fundingPrivkey;
 		if (
