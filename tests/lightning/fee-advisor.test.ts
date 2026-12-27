@@ -158,4 +158,19 @@ describe('FeeAdvisor', () => {
 		// 10 sat/vB * 154 vB = 1540
 		expect(snapshot.estimatedOpenChannelCostSats).to.equal(1540);
 	});
+
+	it("estimatedOpenChannelCostSats uses the wallet's 256 vB minimum below 2 sat/vB (issue #2263)", () => {
+		for (const [rate, cost] of [
+			[1, 256],
+			[1.5, 384],
+			[1.99, 510],
+			[2, 308]
+		]) {
+			advisor.recordSample(rate);
+			expect(
+				advisor.getSnapshot()!.estimatedOpenChannelCostSats,
+				`${rate} sat/vB`
+			).to.equal(cost);
+		}
+	});
 });

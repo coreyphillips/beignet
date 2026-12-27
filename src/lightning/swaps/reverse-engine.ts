@@ -138,11 +138,18 @@ export interface IReverseSwapProviderConfig {
 	maxRequestsPerSecond: number;
 	requestBurstMultiplier: number;
 	/**
-	 * The funding transaction's size the miner fee is quoted on. Below
-	 * 2 sat/vB the quote uses the wallet's 256 vB minimum when this is
-	 * smaller (issue #2249).
+	 * The funding transaction's size the miner fee is quoted on when the
+	 * wallet cannot price the funding itself. Below 2 sat/vB the quote uses
+	 * the wallet's 256 vB minimum when this is smaller (issue #2249).
 	 */
 	fundingVbytesEstimate: number;
+	/**
+	 * A funding builds at the rate its swap was quoted at. Once the live
+	 * estimate is over this many times that rate the swap fails instead and
+	 * its hold is cancelled: the funding is never fee-bumped, so one built
+	 * that far under the market could stay unconfirmed (issue #2263).
+	 */
+	maxFundingRateMultiple: number;
 	refundVbytesEstimate: number;
 	/**
 	 * Blocks a terminal row is kept past its refund height (or its later
@@ -177,6 +184,7 @@ export const REVERSE_SWAP_DEFAULTS: Omit<
 	maxRequestsPerSecond: 5,
 	requestBurstMultiplier: 4,
 	fundingVbytesEstimate: 200,
+	maxFundingRateMultiple: 2,
 	refundVbytesEstimate: 160,
 	terminalRetentionBlocks: 144
 };
@@ -231,6 +239,17 @@ export interface IReverseSwapProviderDeps {
 	onHoldCancelled(
 		cb: (event: { paymentHash: Buffer; reason: string }) => void
 	): () => void;
+	/**
+	 * The miner fee fundOutput would pay now for the same arguments, 'refused'
+	 * when the wallet will not send at this rate, or null when it cannot price
+	 * the send. Reserves nothing. Without it, or on null, the quote uses
+	 * fundingVbytesEstimate. On 'refused' the swap is refused.
+	 */
+	quoteFundingFee?(
+		address: string,
+		amountSat: bigint,
+		feeRateSatPerVbyte: number
+	): Promise<bigint | 'refused' | null>;
 	/** Build and sign, never broadcast, a transaction paying the address. */
 	fundOutput(
 		address: string,
@@ -363,7 +382,10 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		this.config = {
 			...REVERSE_SWAP_DEFAULTS,
 			exposure: REVERSE_SWAP_DEFAULT_EXPOSURE,
-			...config
+			...config,
+			maxFundingRateMultiple:
+				config.maxFundingRateMultiple ??
+				REVERSE_SWAP_DEFAULTS.maxFundingRateMultiple
 		};
 		validateSwapExposurePolicy(this.config.exposure);
 		if (
@@ -386,6 +408,9 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 			this.config.terminalRetentionBlocks < 0
 		) {
 			throw new Error('terminalRetentionBlocks must be a non-negative integer');
+		}
+		if (!(this.config.maxFundingRateMultiple >= 1)) {
+			throw new Error('maxFundingRateMultiple must be at least 1');
 		}
 		this.requestBudget = new PeerRateLimiter({
 			maxHtlcsPerSecond: this.config.maxRequestsPerSecond,
@@ -622,24 +647,24 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		}
 	}
 
-	/**
-	 * The fees for a swap of `amountSat` at the funding estimate. The wallet
-	 * prices the funding send at no less than its size floor, 256 vB below
-	 * 2 sat/vB, so the miner fee is priced on that floor when the estimate is
-	 * smaller (issue #2249).
-	 */
+	/** The fees for a swap of `amountSat` at the funding estimate. */
 	private async quoteFee(amountSat: bigint): Promise<{
 		feeRate: number;
 		minerFeeSat: bigint;
 		totalFeeSat: bigint;
 	} | null> {
-		const feeRate = await this.safeEstimate(this.config.fundingFeeTargetBlocks);
-		if (feeRate === null) return null;
-		const fundingVbytes = Math.max(
-			this.config.fundingVbytesEstimate,
-			sizeFloorVbytes(feeRate)
+		const live = await this.safeEstimate(
+			this.config.fundingFeeTargetBlocks,
+			false
 		);
-		const minerFeeSat = BigInt(Math.ceil(feeRate * fundingVbytes));
+		if (live === null) return null;
+		const feeRate = Math.min(live, this.config.maxFeeRateSatPerVbyte);
+		// Capped this far under the market, the swap would fail once paid.
+		if (live > feeRate * this.config.maxFundingRateMultiple) return null;
+		const priced = await this.walletFundingFee(amountSat, feeRate);
+		// The funding builds at this rate, so it would be refused again once paid.
+		if (priced === 'refused') return null;
+		const minerFeeSat = priced ?? this.estimatedFundingFee(feeRate);
 		const totalFeeSat = reverseSwapFee(amountSat, {
 			flatFeeSat: this.config.flatFeeSat,
 			feePpm: this.config.feePpm,
@@ -648,30 +673,71 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		return { feeRate, minerFeeSat, totalFeeSat };
 	}
 
-	private async safeEstimate(targetBlocks: number): Promise<number | null> {
+	/** The wallet's own answer for the funding (see quoteFundingFee). */
+	private async walletFundingFee(
+		amountSat: bigint,
+		feeRate: number
+	): Promise<bigint | 'refused' | null> {
+		if (!this.deps.quoteFundingFee) return null;
+		try {
+			// A quote request names no claim key, so there is no contract yet.
+			// Every contract is a P2WSH output, and the script type alone sets
+			// what the output costs.
+			const { address } = bitcoin.payments.p2wsh({
+				hash: Buffer.alloc(32),
+				network: this.deps.network
+			});
+			const fee = await this.deps.quoteFundingFee(address!, amountSat, feeRate);
+			if (fee === 'refused') return fee;
+			return fee !== null && fee > 0n ? fee : null;
+		} catch (err) {
+			this.deps.log('swap_funding_quote_failed', {
+				error: err instanceof Error ? err.message : String(err)
+			});
+			return null;
+		}
+	}
+
+	/**
+	 * The miner fee on fundingVbytesEstimate. The wallet prices the funding
+	 * send at no less than its size floor, 256 vB below 2 sat/vB, so the fee
+	 * is priced on that floor when the estimate is smaller (issue #2249).
+	 */
+	private estimatedFundingFee(feeRate: number): bigint {
+		const fundingVbytes = Math.max(
+			this.config.fundingVbytesEstimate,
+			sizeFloorVbytes(feeRate)
+		);
+		return BigInt(Math.ceil(feeRate * fundingVbytes));
+	}
+
+	private async safeEstimate(
+		targetBlocks: number,
+		clamp = true
+	): Promise<number | null> {
 		try {
 			const rate = await this.deps.estimateFee(targetBlocks);
 			if (rate === null || !(rate > 0)) return null;
-			return Math.min(rate, this.config.maxFeeRateSatPerVbyte);
+			return clamp ? Math.min(rate, this.config.maxFeeRateSatPerVbyte) : rate;
 		} catch {
 			return null;
 		}
 	}
 
 	/**
-	 * The rate a funding builds at when no estimate is available: the rate
-	 * the swap was quoted at. Its miner fee no longer gives that rate back,
-	 * since below 2 sat/vB the quote prices at least the wallet's 256 vB
-	 * (issue #2249). A row written before the rate was kept was quoted on
-	 * fundingVbytesEstimate alone, so its miner fee still does.
+	 * The rate a funding builds at: the rate the swap was quoted at, which is
+	 * what the client paid for. The miner fee does not give that rate back,
+	 * since it is the wallet's price of the whole send. A row written before
+	 * the rate was kept was quoted on fundingVbytesEstimate alone, so its
+	 * miner fee still does.
 	 */
-	private fallbackFundingRate(record: ISwapRecord): number {
+	private quotedFundingRate(record: ISwapRecord): number {
 		const quoted = record.quotedFeeRateSatPerVbyte;
 		if (typeof quoted === 'number' && Number.isFinite(quoted) && quoted > 0)
-			return Math.max(1, quoted);
+			return quoted;
 		return Math.max(
 			1,
-			Math.ceil(Number(record.minerFeeSat) / this.config.fundingVbytesEstimate)
+			Number(record.minerFeeSat) / this.config.fundingVbytesEstimate
 		);
 	}
 
@@ -737,7 +803,10 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		}
 		const fee = await this.quoteFee(req.amountSat);
 		if (!fee)
-			return refuse(SwapRefusalReason.CHAIN_UNAVAILABLE, 'no fee estimate');
+			return refuse(
+				SwapRefusalReason.CHAIN_UNAVAILABLE,
+				'no usable funding rate'
+			);
 		const verdict = evaluateSwapExposure(this.config.exposure, {
 			resolutionConfirmations: this.config.resolutionConfirmations,
 			direction: 'reverse',
@@ -852,7 +921,10 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		}
 		const fee = await this.quoteFee(req.onchainAmountSat);
 		if (!fee)
-			return refuse(SwapRefusalReason.CHAIN_UNAVAILABLE, 'no fee estimate');
+			return refuse(
+				SwapRefusalReason.CHAIN_UNAVAILABLE,
+				'no usable funding rate'
+			);
 		if (fee.totalFeeSat > req.maxTotalFeeSat) {
 			return refuse(
 				SwapRefusalReason.FEE_CEILING,
@@ -1582,9 +1654,28 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 			});
 			if (counted.outcome !== 'applied') return;
 			current = counted.record!;
-			const feeRate =
-				(await this.safeEstimate(this.config.fundingFeeTargetBlocks)) ??
-				this.fallbackFundingRate(current);
+			const feeRate = this.quotedFundingRate(current);
+			// Uncapped: the rate cap would hide a rise past the bound.
+			const live = await this.safeEstimate(
+				this.config.fundingFeeTargetBlocks,
+				false
+			);
+			if (
+				live !== null &&
+				live > feeRate * this.config.maxFundingRateMultiple
+			) {
+				const moved = this.deps.ledger.move(current.id, 'FAILED', {
+					failureReason: `funding rate moved from ${feeRate} to ${live} sat/vB since the quote`,
+					holdCancelReason: 'funding_rate_moved'
+				});
+				if (moved.outcome === 'applied') {
+					this.cancelHoldFor(current.id, 'funding_rate_moved');
+					this.emitSwap('swap:failed', moved.record!, {
+						reason: moved.record!.failureReason
+					});
+				}
+				return;
+			}
 			let built: { txHex: string; txid: Buffer; vout: number };
 			try {
 				built = await this.deps.fundOutput(

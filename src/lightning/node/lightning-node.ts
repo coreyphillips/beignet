@@ -46246,6 +46246,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					this.on('hold:cancelled', handler);
 					return () => this.removeListener('hold:cancelled', handler);
 				},
+				quoteFundingFee: async (address, amountSat, feeRate) =>
+					(await this.fundingProvider?.quoteFundingFee?.(
+						address,
+						amountSat,
+						feeRate
+					)) ?? null,
 				fundOutput: async (address, amountSat, feeRate) => {
 					const fp = this.fundingProvider;
 					if (!fp) throw new Error('swaps need a funding provider');

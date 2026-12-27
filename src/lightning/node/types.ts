@@ -254,6 +254,19 @@ export interface IFundingProvider {
 		max?: boolean
 	): Promise<{ txHex: string; txid: Buffer; outputIndex: number }>;
 
+	/**
+	 * The miner fee buildFundingTransaction would pay for a fixed amount at
+	 * this rate, over the coins it would select now (optional). 'refused' when
+	 * the wallet will not send at this rate, null when it cannot price the
+	 * send. Must not reserve anything. A reverse swap quotes its funding on it
+	 * (issue #2263).
+	 */
+	quoteFundingFee?(
+		address: string,
+		amountSats: bigint,
+		satsPerByte: number
+	): Promise<bigint | 'refused' | null>;
+
 	broadcastTransaction(txHex: string): Promise<string>;
 
 	/**
@@ -1917,6 +1930,11 @@ export interface ISwapNodeConfig {
 		maxFeeRateSatPerVbyte?: number;
 		refundBumpIntervalBlocks?: number;
 		maxFundingAttempts?: number;
+		/**
+		 * A reverse swap's funding builds at its quoted rate, and the swap fails
+		 * once the live estimate is over this many times that rate (default 2).
+		 */
+		maxFundingRateMultiple?: number;
 		maxCreatedPerPeer?: number;
 		/** Unpaid reverse swaps across every peer (default 64). */
 		maxUnpaidSwaps?: number;
