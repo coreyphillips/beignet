@@ -308,7 +308,11 @@ export interface IFinalBranchReaders {
 	recordConversionRefusedLeft(channelId: string, digest: string): boolean;
 	/** Whether a released conversion's adoption refusal stands (#2366), read tolerantly. */
 	conversionAdoptionRefused(channelId: string): boolean;
-	/** A released conversion's lock events, confirmation, lock depth, adoption and standing refusal (#2366), read strictly; null when not released. */
+	/** Append `conversion-peer-overdue` (#2317): the peer has not locked the confirmed candidate; false while one stands. */
+	recordConversionPeerOverdue(channelId: string, digest: string): boolean;
+	/** Whether a released conversion waits on an overdue peer lock (#2317), read tolerantly. */
+	conversionPeerOverdue(channelId: string): boolean;
+	/** A released conversion's lock events, confirmation, lock depth, adoption, standing refusal (#2366) and overdue peer lock (#2317), read strictly; null when not released. */
 	conversionLockState(
 		channelId: string,
 		digest: string
@@ -322,6 +326,7 @@ export interface IFinalBranchReaders {
 		minimumDepth: number;
 		adopted: boolean;
 		refused?: { blockHash: string; height: number };
+		overdue?: true;
 	} | null;
 	/** The next HTLC ids, by opening role, in the seed of the record that adopts a conversion, read strictly; undefined before the record. */
 	conversionSeedHtlcIds(
@@ -361,11 +366,11 @@ export interface IFinalBranchReaders {
 	 * Whether the latest record's conversion holds `reconcile` after its
 	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7), or a reverted
 	 * candidate's residual is on disk (#2151 Step 6a, v1.1 item 8), or a
-	 * refused adoption stands (#2366): one count of the
-	 * channel's `channel-type` and `conversion` rows, generation 6 only, and
-	 * the scope read again only when that count changed. It throws when the
-	 * channel has a record and `conversion` rows whose scope does not read
-	 * strictly, so its callers fail closed.
+	 * refused adoption (#2366) or an overdue peer lock (#2317) stands: one
+	 * count of the channel's `channel-type` and `conversion` rows, generation
+	 * 6 only, and the scope read again only when that count changed. It
+	 * throws when the channel has a record and `conversion` rows whose scope
+	 * does not read strictly, so its callers fail closed.
 	 */
 	conversionHeld(channelId: string): boolean;
 	/**

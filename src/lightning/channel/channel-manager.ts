@@ -1965,7 +1965,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						this.emitContained('channel:final-usable', Buffer.from(id, 'hex'));
 					else this.finalTransport?.assetAdopted(id);
 				},
-				// #2366: a refused adoption's hold, or its end, is on disk.
+				// #2366 and #2317: a refused adoption's or an overdue peer lock's
+				// hold, or its end, is on disk.
 				heldChanged: (id): void => {
 					this.conversionHolds.delete(id);
 				},
@@ -2867,8 +2868,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * The hold's text (#2151 Step 6a, section 5): the late confirmation's
 	 * once a reverted candidate was seen spending the parent, in this
-	 * process or with its residual on disk; then, since #2366, a refused
-	 * adoption's while it stands; else 5b's.
+	 * process or with its residual on disk; then a refused adoption's
+	 * (#2366) or an overdue peer lock's (#2317) while it stands; else 5b's.
 	 */
 	private holdText(id: string): string {
 		if (
@@ -2876,17 +2877,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.revertedConversions(id).some((r): boolean => !!r.residual)
 		)
 			return CONVERSION_REVERT_TEXTS.confirmedLate;
-		return this.conversionRefusedHold(id)
-			? CONVERSION_LOCK_TEXTS.refusedHeld
+		if (this.unadoptedHold(id, 'conversionAdoptionRefused'))
+			return CONVERSION_LOCK_TEXTS.refusedHeld;
+		return this.unadoptedHold(id, 'conversionPeerOverdue')
+			? CONVERSION_LOCK_TEXTS.peerOverdue
 			: CONVERSION_LOCK_TEXTS.leftChain;
 	}
 
-	/** Whether a refused adoption holds the channel (#2366), read tolerantly: a throw answers false. */
-	private conversionRefusedHold(id: string): boolean {
+	/** Whether a hold with no adoption stands: a refused one (#2366) or an overdue peer lock (#2317). Read tolerantly: a throw answers false. */
+	private unadoptedHold(
+		id: string,
+		hold: 'conversionAdoptionRefused' | 'conversionPeerOverdue'
+	): boolean {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canConvertAssetChannels) return false;
 		try {
-			return !!finalBranchReaders(storage)?.conversionAdoptionRefused(id);
+			return !!finalBranchReaders(storage)?.[hold](id);
 		} catch {
 			return false;
 		}
@@ -3070,13 +3076,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				admissionRejected: true,
 				// A conversion's hold reads as its own text (#2151 Step 5b, the
 				// hold's too, since Step 6a, v1.4 item 2, the late
-				// confirmation's, and since #2366 a refused adoption's).
+				// confirmation's, since #2366 a refused adoption's, and since
+				// #2317 an overdue peer lock's).
 				error:
 					err instanceof Error &&
 					(err.message === ASSET_CONVERSION_TEXTS.held ||
 						err.message === CONVERSION_LOCK_TEXTS.leftChain ||
 						err.message === CONVERSION_REVERT_TEXTS.confirmedLate ||
-						err.message === CONVERSION_LOCK_TEXTS.refusedHeld)
+						err.message === CONVERSION_LOCK_TEXTS.refusedHeld ||
+						err.message === CONVERSION_LOCK_TEXTS.peerOverdue)
 						? err.message
 						: String(err)
 			};
