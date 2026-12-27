@@ -38,7 +38,8 @@ import {
 	matchRevokedHtlcSnapshotOutputs,
 	resolveSecondLevelHtlcOutput,
 	resolveRevokedSecondLevelOutput,
-	selectTheirPerCommitmentPoint
+	selectTheirPerCommitmentPoint,
+	offeredHtlcCorrections
 } from './output-resolver';
 import { csvFromToLocalScript } from '../script/commitment';
 import type { IChannelState } from '../channel/channel-state';
@@ -3677,7 +3678,24 @@ export class ChainMonitor {
 			this._state = MonitorState.WATCHING;
 			return this.handleFundingSpent(spendingTx, blockHeight, knownOutpoint);
 		}
-		const recorded = this._commitmentBroadcast.blockHeight;
+		// Before the height is adopted, which can release a held sweep: a timeout
+		// the peer never signed must not go out. Scheduled after it, since the
+		// corrected timeout's maturity counts from the reported height.
+		const corrected =
+			recordedType === CommitmentType.OUR_COMMITMENT &&
+			liveType === CommitmentType.OUR_COMMITMENT
+				? this._correctOfferedOutputs(spendingTx)
+				: [];
+		const actions = this._adoptReportedHeight(blockHeight);
+		for (const timeout of corrected) {
+			this._scheduleSweep(actions, timeout, 'HTLC-timeout');
+		}
+		return actions;
+	}
+
+	/** Bind the recorded funding spend to the height it is now reported at. */
+	private _adoptReportedHeight(blockHeight: number): ChainAction[] {
+		const recorded = this._commitmentBroadcast?.blockHeight ?? 0;
 		if (blockHeight <= 0) {
 			// The recorded spend is now reported UNCONFIRMED: a reorg pushed it
 			// back to the mempool. A no-op here left the depth clock counting
@@ -3692,6 +3710,75 @@ export class ChainMonitor {
 		// re-confirmation at a different height. Either way the reported height is
 		// the chain's current truth; bind everything to it.
 		return this._rebindCommitmentConfirmation(blockHeight);
+	}
+
+	/**
+	 * Give each offered output of OUR commitment to the part of the payment the
+	 * peer signed it for, where the stored signature refutes the recorded one
+	 * (issue #2345). A record from before issue #2272 can name a same-hash part
+	 * that is not on the commitment, and its HTLC-timeout can never confirm.
+	 *
+	 * Returns the corrected timeouts for the caller to schedule. An output whose
+	 * spend is recorded keeps that record, and only its stored timeout is
+	 * replaced: a reorg that evicts the spend sends that one out.
+	 */
+	private _correctOfferedOutputs(
+		commitmentTx: bitcoin.Transaction
+	): IResolvedOutput[] {
+		const broadcast = this._commitmentBroadcast;
+		if (!broadcast) return [];
+		const refuted: Array<[ITrackedOutput, IResolvedOutput[]]> = [];
+		// Two outputs never share a part, or one leg of a forward is ended
+		// twice and another never.
+		const held = new Set<bigint | undefined>();
+		for (const output of this._trackedOutputs) {
+			if (
+				output.txid !== broadcast.txid ||
+				output.outputType !== OutputType.OFFERED_HTLC
+			) {
+				continue;
+			}
+			let corrections: IResolvedOutput[] = [];
+			try {
+				corrections = offeredHtlcCorrections(
+					this._channelState,
+					commitmentTx,
+					broadcast.commitmentNumber,
+					output,
+					this._htlcBasepointSecret
+				);
+			} catch {
+				// A malformed retained output must not abort the report.
+			}
+			if (corrections.length > 0) refuted.push([output, corrections]);
+			else held.add(output.htlcId);
+		}
+
+		const unspent: IResolvedOutput[] = [];
+		for (const [output, corrections] of refuted) {
+			// Its ending was already told under the recorded id.
+			if (output.status === OutputStatus.IRREVOCABLY_RESOLVED) continue;
+			const timeout = corrections.find(
+				(candidate) => !held.has(candidate.trackedOutput.htlcId)
+			);
+			if (!timeout?.spendTx || !timeout.witness) continue;
+			held.add(timeout.trackedOutput.htlcId);
+			output.htlcId = timeout.trackedOutput.htlcId;
+			output.cltvExpiry = timeout.trackedOutput.cltvExpiry;
+			// The fee raises of the refuted timeout bid for nothing.
+			output.currentFeeRate = undefined;
+			output.maturityHeight = undefined;
+			if (output.status === OutputStatus.SPEND_CONFIRMED) {
+				timeout.spendTx.setWitness(0, timeout.witness);
+				output.sweepTxHex = timeout.spendTx.toHex();
+				continue;
+			}
+			output.status = OutputStatus.CONFIRMED;
+			output.sweepTxHex = undefined;
+			output.broadcastHeight = undefined;
+			unspent.push({ ...timeout, trackedOutput: output });
+		}
+		return unspent;
 	}
 
 	/**
