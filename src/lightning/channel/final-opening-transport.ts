@@ -36,6 +36,7 @@ import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate'
 import type { IChannelManagerConfig } from './channel-manager';
 import {
 	localSendsFirst,
+	noteHostSigning,
 	resumeFinalOpening,
 	type IFinalOpeningMessage,
 	type IFinalOpeningRuntime
@@ -153,14 +154,10 @@ export class FinalOpeningTransport {
 		private readonly assetFunded: (id: string) => boolean = () => false,
 		/** The asset splice gate went from closed to open (#2324). Never throws. */
 		private readonly assetSpliceOpened?: (id: string) => void,
-		/**
-		 * An unsigned opening ended and its inputs are free (#2311). `signing` is
-		 * the host's signature of its funding, if still in flight. Never throws.
-		 */
+		/** An unsigned opening ended and its inputs are free (#2311). Never throws. */
 		private readonly abandoned?: (
 			candidate: IFinalOpeningCandidate,
-			reason: string,
-			signing?: Promise<unknown>
+			reason: string
 		) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
@@ -504,7 +501,7 @@ export class FinalOpeningTransport {
 			} catch {
 				// The end is on disk: the peer's next reestablish is answered with it.
 			}
-		this.abandoned?.(candidate, reason, this.assetFunding.get(id));
+		this.abandoned?.(candidate, reason);
 		return true;
 	}
 
@@ -595,14 +592,15 @@ export class FinalOpeningTransport {
 				storage.finalOpeningAbandoned(id)
 			)
 				throw new Error('Asset opening is closing');
-			const stacks = await dualFunding.signFunding(
+			const signing = dualFunding.signFunding(
 				candidate,
 				Buffer.from(evidence.fundingProofs, 'hex'),
 				inputs.tx,
 				inputs.local,
 				inputs.prevouts
 			);
-			return storage.storeAssetOpeningWitnesses(id, stacks);
+			noteHostSigning(dualFunding, id, signing);
+			return storage.storeAssetOpeningWitnesses(id, await signing);
 		})().finally(() => this.assetFunding.delete(id));
 		this.assetFunding.set(id, pending);
 		return pending;

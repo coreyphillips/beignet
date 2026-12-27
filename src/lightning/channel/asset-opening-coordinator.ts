@@ -76,7 +76,12 @@ export class AssetOpeningCoordinator {
 	}
 
 	contribution(peer: string, isInitiator: boolean, opener: bigint): bigint {
-		if (this.runtime.storage.listAssetOpenStages().length >= 8)
+		const { storage } = this.runtime;
+		// A signed opening is past abandoning, so it holds no slot, even while
+		// its peer stays away.
+		if (
+			storage.listAssetOpenStages().filter((id) => !this.retire(id)).length >= 8
+		)
 			throw new Error('Too many unfinished asset openings');
 		const answer = this.host.contribution(peer, isInitiator, opener);
 		if (
@@ -187,7 +192,7 @@ export class AssetOpeningCoordinator {
 	}
 
 	/** A remembered opening ended unsigned: the host hears it, with the stage's terms. */
-	abandoned(id: string, signing?: Promise<unknown>): void {
+	abandoned(id: string): void {
 		let s = this.sessions.get(id);
 		if (!s) {
 			// A restart leaves an admitted opening's stage without a session.
@@ -196,7 +201,7 @@ export class AssetOpeningCoordinator {
 			s = this.make(JSON.parse(raw.toString()) as IAssetOpeningStart);
 			this.sessions.set(id, s);
 		}
-		s.abandonAdmitted(signing);
+		s.abandonAdmitted();
 	}
 
 	/** The funding is signed by both sides. */

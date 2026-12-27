@@ -220,6 +220,36 @@ describe('Offline asset opening terms', () => {
 		});
 	});
 
+	it('frees the slots of signed openings whose peer stays away (#2311)', () => {
+		const { start } = terms(Date.now() + 60000);
+		const ids = Array.from({ length: 8 }, (_, i) =>
+			i.toString(16).padStart(64, '0')
+		);
+		for (const id of ids)
+			db.saveAssetOpenStage(id, 'start', Buffer.from(JSON.stringify(start)));
+		sinon.stub(db, 'loadFinalOpeningSession').returns({} as never);
+		const signed = sinon.stub(db, 'loadFinalLocalTxSignatures').returns(null);
+		const coordinator = new AssetOpeningCoordinator(
+			{ storage: db, root: alice.root },
+			{ contribution: () => 1n } as unknown as IAuxiliaryDualFunding,
+			() => undefined,
+			async () => false,
+			() => undefined,
+			() => undefined
+		);
+		const contribute = (): bigint =>
+			coordinator.contribution(start.peer, true, 1n);
+		try {
+			expect(contribute).to.throw('Too many unfinished asset openings');
+			signed.withArgs(ids[0]).returns(Buffer.of(1));
+			expect(contribute()).to.equal(1n);
+			expect(db.listAssetOpenStages()).to.deep.equal(ids.slice(1));
+		} finally {
+			coordinator.destroy();
+			sinon.restore();
+		}
+	});
+
 	it('checks the deadline when a host returns even before the expiry timer runs', async () => {
 		const now = Date.now(),
 			deadline = now + 1000;

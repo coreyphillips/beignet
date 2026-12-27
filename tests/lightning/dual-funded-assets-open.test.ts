@@ -76,7 +76,6 @@ function host(
 		fresh.binding
 	);
 	const seed = mnemonicToSeedSync(fresh.mnemonic);
-	const storage = nodeStorageView(db) as SqliteStorage;
 	const chainBackend = Object.assign(new TestChainBackend(chain), {
 		async listUnspent(hash: string) {
 			return chain
@@ -142,25 +141,29 @@ function host(
 			restoreFeeBumpInputs: unexpected
 		})
 	};
-	bindFinalDaemonView(
-		storage,
-		bip32RootFromSeed(seed),
-		fundingProvider,
-		chainBackend
-	);
-	const node = LightningNode.fromMnemonic(fresh.mnemonic, {
-		network: Network.REGTEST,
-		seed,
-		storage,
-		chainBackend,
-		fundingProvider,
-		peerStorageEnabled: false,
-		auxiliaryChannels: {
-			provider: referenceProvider(),
-			resolveIncoming: () => undefined,
-			dualFunding: provider
-		}
-	});
+	const start = (wallet: SqliteStorage): LightningNode => {
+		const storage = nodeStorageView(wallet) as SqliteStorage;
+		bindFinalDaemonView(
+			storage,
+			bip32RootFromSeed(seed),
+			fundingProvider,
+			chainBackend
+		);
+		return LightningNode.fromMnemonic(fresh.mnemonic, {
+			network: Network.REGTEST,
+			seed,
+			storage,
+			chainBackend,
+			fundingProvider,
+			peerStorageEnabled: false,
+			auxiliaryChannels: {
+				provider: referenceProvider(),
+				resolveIncoming: () => undefined,
+				dualFunding: provider
+			}
+		});
+	};
+	const node = start(db);
 	const errors: string[] = [];
 	node.getChannelManager().on('error', (_id, message) => errors.push(message));
 	const sent: { type: number; payload: Buffer }[] = [];
@@ -169,6 +172,16 @@ function host(
 	);
 	return {
 		node,
+		/** Stop the node and start another on the same wallet file and host. */
+		restart() {
+			node.destroy();
+			db.close();
+			const again = SqliteStorage.openFinalWallet(
+				join(dir, 'lightning.db'),
+				fresh.binding
+			);
+			return { db: again, node: start(again) };
+		},
 		chainBackend,
 		db,
 		errors,
@@ -457,69 +470,85 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 			alice.close();
 		}
 	});
-	it('tells a host still signing the funding of the abandoned opening once it has answered (#2311)', async function () {
-		this.timeout(60000);
-		const events: string[] = [];
-		let resume!: () => void;
-		const paused = new Promise<void>((done) => (resume = done));
-		const pause = {
-			signFunding: async (): Promise<Buffer[][]> => {
-				events.push('signing');
-				await paused;
-				events.push('signed');
-				return [[Buffer.alloc(64, 1)]];
-			},
-			abandon: async (): Promise<void> => {
-				events.push('abandoned');
-			}
-		};
-		const [alice, bob] = signedHosts(new TestChain(), [true, true], pause);
-		const owners = [alice, bob];
-		const tick = (): Promise<void> =>
-			new Promise<void>((done) => setImmediate(done));
-		try {
-			announce(alice.node, bob.node.getLocalFeatures());
-			announce(bob.node, alice.node.getLocalFeatures());
-			await Promise.all(owners.map((o) => o.node.startChainWatcher()));
-			open(alice.node, bob.node);
-			const sent = [0, 0];
-			for (let n = 0; n < 60 && !events.length; n++) {
-				for (const side of [0, 1])
-					for (const msg of owners[side].sent.slice(sent[side])) {
-						sent[side]++;
-						owners[1 - side].node.handlePeerMessage(
-							owners[side].node.getNodeId(),
-							msg.type,
-							msg.payload
-						);
+	for (const then of ['', ', across a restart', ', across a reconnect'])
+		it(
+			'tells a host still signing the funding of the abandoned opening once it has answered' +
+				then +
+				' (#2311)',
+			async function () {
+				this.timeout(60000);
+				const events: string[] = [];
+				let resume!: () => void;
+				const paused = new Promise<void>((done) => (resume = done));
+				const pause = {
+					signFunding: async (): Promise<Buffer[][]> => {
+						events.push('signing');
+						await paused;
+						events.push('signed');
+						return [[Buffer.alloc(64, 1)]];
+					},
+					abandon: async (): Promise<void> => {
+						events.push('abandoned');
 					}
-				await tick();
+				};
+				const [alice, bob] = signedHosts(new TestChain(), [true, true], pause);
+				const owners = [alice, bob];
+				let current: { db: SqliteStorage; node: LightningNode } = bob;
+				const tick = (): Promise<void> =>
+					new Promise<void>((done) => setImmediate(done));
+				try {
+					announce(alice.node, bob.node.getLocalFeatures());
+					announce(bob.node, alice.node.getLocalFeatures());
+					await Promise.all(owners.map((o) => o.node.startChainWatcher()));
+					open(alice.node, bob.node);
+					const sent = [0, 0];
+					for (let n = 0; n < 60 && !events.length; n++) {
+						for (const side of [0, 1])
+							for (const msg of owners[side].sent.slice(sent[side])) {
+								sent[side]++;
+								owners[1 - side].node.handlePeerMessage(
+									owners[side].node.getNodeId(),
+									msg.type,
+									msg.payload
+								);
+							}
+						await tick();
+					}
+					expect(events).to.deep.equal(['signing']);
+					// Bob adds less, so his host signs first.
+					const { channelId } = bob.db.loadFinalOpenings()[0];
+					if (then === ', across a reconnect')
+						bob.node.on('message:outbound', (peer, type) => {
+							if (type === MessageType.TX_ABORT)
+								bob.node.getChannelManager().handlePeerReconnected(peer);
+						});
+					bob.node.handlePeerMessage(
+						alice.node.getNodeId(),
+						MessageType.TX_ABORT,
+						encodeTxAbortMessage({
+							channelId: Buffer.from(channelId, 'hex'),
+							data: Buffer.alloc(0)
+						})
+					);
+					if (then === ', across a restart') current = bob.restart();
+					await tick();
+					expect(current.db.finalOpeningAbandoned(channelId)).to.equal(true);
+					expect(events).to.deep.equal(['signing']);
+					expect(current.db.listAssetOpenStages()).to.deep.equal([channelId]);
+					resume();
+					for (let i = 0; i < 5; i++) await tick();
+					expect(events).to.deep.equal(['signing', 'signed', 'abandoned']);
+					expect(current.db.listAssetOpenStages()).to.deep.equal([]);
+					expect(current.db.loadFinalLocalTxSignatures(channelId)).to.equal(
+						null
+					);
+				} finally {
+					if (current !== bob) current.node.destroy();
+					bob.close();
+					alice.close();
+				}
 			}
-			expect(events).to.deep.equal(['signing']);
-			// Bob adds less, so his host signs first.
-			const { channelId } = bob.db.loadFinalOpenings()[0];
-			bob.node.handlePeerMessage(
-				alice.node.getNodeId(),
-				MessageType.TX_ABORT,
-				encodeTxAbortMessage({
-					channelId: Buffer.from(channelId, 'hex'),
-					data: Buffer.alloc(0)
-				})
-			);
-			await tick();
-			expect(bob.db.finalOpeningAbandoned(channelId)).to.equal(true);
-			expect(events).to.deep.equal(['signing']);
-			expect(bob.db.listAssetOpenStages()).to.deep.equal([channelId]);
-			resume();
-			for (let i = 0; i < 5; i++) await tick();
-			expect(events).to.deep.equal(['signing', 'signed', 'abandoned']);
-			expect(bob.db.listAssetOpenStages()).to.deep.equal([]);
-			expect(bob.db.loadFinalLocalTxSignatures(channelId)).to.equal(null);
-		} finally {
-			bob.close();
-			alice.close();
-		}
-	});
+		);
 	for (const [interrupt, poolless] of [
 		[false, false],
 		[true, false],
