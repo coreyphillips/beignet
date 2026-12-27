@@ -3148,16 +3148,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * alone, whatever the switch and the host (#2187 Step 4a, v1.1 MUST-3):
 	 * no `Channel`, and an opening whose current type is asset. The node's
 	 * outgoing view reads a mapped part on one as offered until its end is
-	 * delivered, never as gone.
+	 * delivered, never as gone. The requested exit is not selected: the chain
+	 * watcher reports an HTLC's end once, and a throw here would lose it (#2363).
 	 */
 	private assetProfileChannel(idHex: string): boolean {
 		if (this.channels.has(idHex)) return false;
 		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canRecoverAssetSplice) return false;
-		const opening = storage.loadFinalDaemonOpening(idHex);
-		return (
-			!!opening && this.currentAssetType(idHex, !!opening.session.assetEvidence)
-		);
+		const session = storage.loadFinalOpeningSession(idHex);
+		return !!session && this.currentAssetType(idHex, !!session.assetEvidence);
 	}
 
 	/**
@@ -3355,15 +3354,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): { now: boolean; later: boolean; maxHtlcs: number } | undefined {
 		const idHex = channelId.toString('hex');
 		if (!this.assetPaymentsChannel(idHex)) return undefined;
-		const opening =
-			this.config.finalOpening!.storage.loadFinalDaemonOpening(idHex);
+		// The node's profile predicate is this read, so the exit is not selected
+		// here either (see assetProfileChannel).
+		const storage = this.config.finalOpening!.storage;
 		const ready =
-			!!opening?.readyExchanged &&
+			!!storage.loadFinalLocalChannelReady(idHex) &&
+			!!storage.loadFinalPeerChannelReady(idHex) &&
 			!this.finalChannelClosing(idHex) &&
 			this.conversionRefusal(idHex) === undefined &&
 			!this.assetConversion?.held(idHex) &&
 			this.assetUpdateHeight(idHex) !== undefined;
-		const limits = opening?.session.updateLimits;
+		const limits = storage.loadFinalOpeningSession(idHex)?.updateLimits;
 		return {
 			now: ready && this.assetUpdates!.takesAdds(idHex),
 			later: ready && !this.finalTransport?.connected(idHex),
@@ -7553,7 +7554,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		)
 			return [];
 		if (runtime?.storage.canOpenDualFundedAssets) {
-			const opening = runtime.storage.loadFinalDaemonOpening(channelIdHex);
+			// Not loadFinalDaemonOpening: a requested exit that cannot be selected
+			// would throw here and hold the spend's report and claims (#2363).
+			const candidate = runtime.storage.loadFinalOpening(channelIdHex);
 			// The asset branch is the opening era's: it follows the current type,
 			// on the opening's evidence, while no record exists. A recorded
 			// channel of either type takes the plain branch below, as an asset
@@ -7565,7 +7568,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// and the record chain's lineage, and drives the depth off by the
 			// current kind.
 			if (
-				opening?.session.assetEvidence &&
+				candidate &&
+				runtime.storage.loadAssetOpeningEvidence(channelIdHex) &&
 				!records.length &&
 				this.currentAssetType(channelIdHex, true)
 			) {
@@ -7582,7 +7586,6 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				);
 				if (kind === 'splice') return [];
 
-				const { candidate } = opening;
 				const funding = bitcoin.Transaction.fromHex(candidate.fundingTxHex);
 				// A commitment on a released conversion candidate closes the
 				// channel too, matched by its inputs (#2151 Step 4c2, section 3);
@@ -13706,7 +13709,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
 				1 ||
 			!storage?.canRecoverAssetSplice ||
-			!storage.loadFinalDaemonOpening(id)
+			!storage.loadFinalOpeningSession(id)
 		)
 			return;
 		await endAnchorGroups(storage, id, outpoint, spender);
