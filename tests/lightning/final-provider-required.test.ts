@@ -8,6 +8,7 @@ import { expect } from 'chai';
 import { mnemonicToSeedSync } from 'bip39';
 import { Transaction } from 'bitcoinjs-lib';
 import { join } from 'path';
+import { CONVERSION_LOCK_TEXTS } from '../../src/lightning/channel/asset-conversion-lock';
 import type { IAuxiliaryDualFunding } from '../../src/lightning/channel/asset-opening-provider';
 import { bip32RootFromSeed } from '../../src/lightning/keys/wallet-keys';
 import { AuxiliaryProviderRequiredError } from '../../src/lightning/node/types';
@@ -39,6 +40,7 @@ import { referenceProvider } from './helpers/auxiliary-pair';
 import { plainTypePair, scratch } from './helpers/channel-type-pairs';
 import { cancelPair } from './helpers/conversion-cancel';
 import { kindsOf } from './helpers/conversion-funding';
+import { lockRun, lockSide } from './helpers/conversion-lock';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
 import { diffDumps, dumpDb } from './helpers/conversion-restore';
 import { plantConversionEvent } from './helpers/conversion-signing';
@@ -483,6 +485,14 @@ describe('A final wallet that holds an asset needs its extension to start (#2403
 
 		it('starts with a wallet host that lacks only the conversion or the close part, which say so themselves', async (): Promise<void> => {
 			expect(answers(6, CONVERSION_HOST_KEYS)).to.equal('starts');
+			const lock = await lockRun(s, 'asset');
+			lock.p.crash(lock.K, { conversion: false });
+			await lock.p.reconnect();
+			await settleLong(lock.p);
+			await lockSide(lock, lock.K);
+			expect(lock.p.errors[lock.K]).to.include(
+				'Asset conversion host verify failed: ' + CONVERSION_LOCK_TEXTS.noHost
+			);
 			await withPaymentsSwitch(async (): Promise<void> => {
 				const r = await closeRun(s, 6);
 				const { p, O } = r;
