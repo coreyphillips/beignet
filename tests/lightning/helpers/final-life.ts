@@ -39,7 +39,10 @@ import {
 	decodeOpenChannel2Message
 } from '../../../src/lightning/message/dual-funding';
 import { MessageType } from '../../../src/lightning/message/types';
-import type { IFundingProvider } from '../../../src/lightning/node/types';
+import type {
+	IFeeEstimator,
+	IFundingProvider
+} from '../../../src/lightning/node/types';
 import { createTaprootFundingScript } from '../../../src/lightning/script/funding-taproot';
 import type { FinalFundingWitnessSigner } from '../../../src/lightning/storage/final-opening-funding';
 import type { IFinalSimpleCloseState } from '../../../src/lightning/storage/final-simple-close';
@@ -91,21 +94,26 @@ import {
 	stubCoinKey
 } from './conversion-managers';
 import { feedOf, removeRows } from './conversion-restore';
-import { generateFinalGeneration } from './final-generation';
+import {
+	finalGenerationFlags,
+	generateFinalGeneration
+} from './final-generation';
 import {
 	enterNetwork,
 	fixtureNetwork,
 	fixtureRecord,
 	keySites,
+	records,
 	watchNetwork,
 	type FixtureNetworkName
 } from './final-network';
 import { plainUpdates } from './final-plain-wire';
 import { walletSigner, type Side } from './final-update-pair';
 import { installRecordSplice, RECORD_SPLICE } from './record-splice-host';
+import type { IReleasedFinal } from './released-final';
 
 /** A wallet's file and what opens it. */
-interface ILifeWallet {
+export interface ILifeWallet {
 	file: string;
 	mnemonic: string;
 	binding: IFinalWalletBinding;
@@ -115,19 +123,22 @@ interface ILifeWallet {
 	reopen(meanwhile?: () => void): SqliteStorage;
 }
 
-function lifeWallet(s: Scratch): ILifeWallet {
-	const { mnemonic, binding } = generateFinalGeneration(6);
+function lifeWallet(s: Scratch, release?: IReleasedFinal): ILifeWallet {
+	const { mnemonic, binding } = release
+		? release.generateFinalDaemonWallet(...finalGenerationFlags(6))
+		: generateFinalGeneration(6);
+	const { SqliteStorage: Storage } = release ?? { SqliteStorage };
 	const file = path.join(s.dir(), fixtureNetwork().name + '.db');
 	const wallet: ILifeWallet = {
 		file,
 		mnemonic,
 		binding: finalWalletBinding(mnemonic, 6, fixtureRecord()),
 		root: bip32RootFromSeed(mnemonicToSeedSync(mnemonic)),
-		store: SqliteStorage.createFinalWallet(file, binding),
+		store: Storage.createFinalWallet(file, binding),
 		reopen(meanwhile): SqliteStorage {
 			wallet.store.close();
 			meanwhile?.();
-			wallet.store = SqliteStorage.openFinalWallet(file, wallet.binding);
+			wallet.store = Storage.openFinalWallet(file, wallet.binding);
 			return wallet.store;
 		}
 	};
@@ -135,14 +146,26 @@ function lifeWallet(s: Scratch): ILifeWallet {
 	return wallet;
 }
 
-interface IWireMessage {
+export interface IWireMessage {
 	from: 0 | 1;
 	type: number;
 	payload: Buffer;
 }
 
+/** One of two live nodes. */
+export interface ILifeSide {
+	coin?: Transaction;
+	provider?: Partial<IFundingProvider>;
+	host?: IAuxiliaryDualFunding;
+	/** A regtest wallet under mainnet's rules (`mainnetRulesOnRegtest`). */
+	rules?: boolean;
+	feeEstimator?: IFeeEstimator;
+	/** An earlier release, which runs this side's wallet and node. */
+	release?: IReleasedFinal;
+}
+
 /** Two nodes over two wallets, each with a chain of its own, and the wire between them. */
-interface ILiveNodes {
+export interface ILiveNodes {
 	wallets: [ILifeWallet, ILifeWallet];
 	nodes: [IFinalTestNode, IFinalTestNode];
 	chains: [TestChain, TestChain];
@@ -160,15 +183,10 @@ interface ILiveNodes {
 const tick = (): Promise<void> =>
 	new Promise<void>((done): NodeJS.Immediate => setImmediate(done));
 
-function liveNodes(
-	s: Scratch,
-	sides: readonly {
-		coin?: Transaction;
-		provider?: Partial<IFundingProvider>;
-		host?: IAuxiliaryDualFunding;
-	}[]
-): ILiveNodes {
-	const wallets = [lifeWallet(s), lifeWallet(s)] as [ILifeWallet, ILifeWallet];
+function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
+	const wallets = sides.map(
+		({ release }): ILifeWallet => lifeWallet(s, release)
+	) as [ILifeWallet, ILifeWallet];
 	const chains: TestChain[] = [];
 	const backends: TestChainBackend[] = [];
 	const nodes: IFinalTestNode[] = [];
@@ -210,10 +228,14 @@ function liveNodes(
 		};
 	const start = (i: 0 | 1): void => {
 		const { store: db, mnemonic } = wallets[i];
+		const { host, rules, feeEstimator, release } = sides[i];
+		if (rules) records().turnOnMainnetRules(db);
 		nodes[i] = finalTestNode(6, {
 			wallet: { db, mnemonic },
 			provider: provider(i),
-			...(sides[i].host && { host: sides[i].host })
+			...(host && { host }),
+			...(feeEstimator && { feeEstimator }),
+			...(release && { release })
 		});
 		nodes[i].node.on('message:outbound', (_peer, type, payload): number =>
 			sent.push({ from: i, type, payload: Buffer.from(payload) })
@@ -282,8 +304,11 @@ const AMOUNTS = {
 	commitmentFeeratePerkw: 1000
 };
 
-/** Two nodes that open a plain channel, funded by side 0's one P2WPKH coin. */
-async function openPlainChannel(s: Scratch): Promise<ILiveNodes> {
+/** Two nodes that can open a plain channel, which side 0's one P2WPKH coin funds. */
+export function plainNodes(
+	s: Scratch,
+	sides: readonly [ILifeSide?, ILifeSide?] = []
+): ILiveNodes {
 	const key = Buffer.alloc(32, 7);
 	const script = payments.p2wpkh({ pubkey: getPublicKey(key) }).output!;
 	const coin = new Transaction();
@@ -304,7 +329,7 @@ async function openPlainChannel(s: Scratch): Promise<ILiveNodes> {
 		): (() => Promise<FinalFundingWitnessSigner>) =>
 		async (): Promise<FinalFundingWitnessSigner> =>
 			sign;
-	const live = liveNodes(s, [
+	return liveNodes(s, [
 		{
 			coin,
 			provider: {
@@ -313,12 +338,26 @@ async function openPlainChannel(s: Scratch): Promise<ILiveNodes> {
 					inputs: (typeof input)[];
 					changeScript: Buffer;
 				}> => ({ inputs: [input], changeScript: script })
-			}
+			},
+			...sides[0]
 		},
-		{ provider: { resolveFinalOpeningInputs: signer((): Buffer[][] => []) } }
+		{
+			provider: { resolveFinalOpeningInputs: signer((): Buffer[][] => []) },
+			...sides[1]
+		}
 	]);
+}
+
+/** Two nodes that open a plain channel, side 0 asking for `amounts`. */
+export async function openPlainChannel(
+	s: Scratch,
+	amounts: Partial<typeof AMOUNTS> = AMOUNTS,
+	sides?: readonly [ILifeSide?, ILifeSide?]
+): Promise<ILiveNodes> {
+	const live = plainNodes(s, sides);
 	live.nodes[0].node.openChannelV2(live.nodes[1].node.getNodeId(), {
-		...AMOUNTS,
+		fundingSatoshis: AMOUNTS.fundingSatoshis,
+		...amounts,
 		finalTaproot: true
 	});
 	await live.pump();
@@ -326,7 +365,7 @@ async function openPlainChannel(s: Scratch): Promise<ILiveNodes> {
 }
 
 /** The id (hex) of the channel two nodes opened, from their first messages. */
-function channelOf(live: ILiveNodes): string {
+export function channelOf(live: ILiveNodes): string {
 	const payload = (type: MessageType): Buffer =>
 		live.sent.find((m): boolean => m.type === type)!.payload;
 	return deriveV2ChannelId(
@@ -338,9 +377,35 @@ function channelOf(live: ILiveNodes): string {
 }
 
 /** What a part of the life put on the wire and on the chain, in order. */
-interface ILifeTrace {
+export interface ILifeTrace {
 	sent: readonly IWireMessage[];
 	transactions: Transaction[];
+}
+
+/** Mine `blocks` on both chains, the first with `tx`, and deliver after each. */
+export async function mineOnBoth(
+	live: ILiveNodes,
+	tx?: Transaction,
+	blocks = 1
+): Promise<void> {
+	for (let n = 0; n < blocks; n++) {
+		for (const chain of live.chains) chain.mine(n ? undefined : tx);
+		await live.pump();
+	}
+}
+
+/** Confirm the funding on both chains until both sides are ready. */
+export async function readyChannel(live: ILiveNodes): Promise<void> {
+	const { fundingTxHex } = live.wallets[0].store.loadFinalOpening(
+		channelOf(live)
+	)!;
+	for (const { node } of live.nodes) await node.startChainWatcher();
+	await mineOnBoth(live, Transaction.fromHex(fundingTxHex), 7);
+	expect(
+		live.sent.filter((m): boolean => m.type === MessageType.CHANNEL_READY)
+			.length,
+		'channel_ready messages'
+	).to.equal(2);
 }
 
 /**
@@ -354,23 +419,14 @@ async function exitChannel(
 ): Promise<ILifeTrace> {
 	const id = channelOf(live);
 	const { store } = live.wallets[0];
-	for (const { node } of live.nodes) await node.startChainWatcher();
-	const mine = async (tx?: Transaction): Promise<void> => {
-		for (const chain of live.chains) chain.mine(tx);
-		await live.pump();
-	};
 	const funding = Transaction.fromHex(store.loadFinalOpening(id)!.fundingTxHex);
 	const exit = Transaction.fromBuffer(store.loadFinalOpeningExit(id)!);
-	if (ready) {
-		await mine(funding);
-		for (let n = 0; n < 6; n++) await mine();
-		expect(
-			live.sent.filter((m): boolean => m.type === MessageType.CHANNEL_READY)
-				.length,
-			'channel_ready messages'
-		).to.equal(2);
-	} else for (const chain of live.chains) chain.mine(funding);
-	await mine(exit);
+	if (ready) await readyChannel(live);
+	else {
+		for (const { node } of live.nodes) await node.startChainWatcher();
+		for (const chain of live.chains) chain.mine(funding);
+	}
+	await mineOnBoth(live, exit);
 	for (let n = 0; n < 4; n++) {
 		for (const chain of live.chains) chain.advance(144);
 		await live.pump();
@@ -934,7 +990,7 @@ export interface ILifeDigest {
 	transactions: string[];
 }
 
-function digestOf({ sent, transactions }: ILifeTrace): ILifeDigest {
+export function digestOf({ sent, transactions }: ILifeTrace): ILifeDigest {
 	return {
 		messages: sent.length,
 		wire: sha256(
@@ -959,7 +1015,7 @@ function digestOf({ sent, transactions }: ILifeTrace): ILifeDigest {
  * Run `part` with fixed wallet words, randomness and time, so that what it
  * sends and signs is the same in every run.
  */
-async function repeatable<T>(
+export async function repeatable<T>(
 	label: string,
 	part: () => Promise<T>
 ): Promise<T> {

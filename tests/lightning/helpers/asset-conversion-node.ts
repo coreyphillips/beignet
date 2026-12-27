@@ -7,7 +7,10 @@ import type { IAuxiliaryDualFunding } from '../../../src/lightning/channel/asset
 import type { FeatureFlags } from '../../../src/lightning/features/flags';
 import { bip32RootFromSeed } from '../../../src/lightning/keys/wallet-keys';
 import { LightningNode } from '../../../src/lightning/node/lightning-node';
-import type { IFundingProvider } from '../../../src/lightning/node/types';
+import type {
+	IFeeEstimator,
+	IFundingProvider
+} from '../../../src/lightning/node/types';
 import { bindFinalDaemonView } from '../../../src/lightning/storage/final-daemon-admission';
 import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { TestChain, TestChainBackend } from './auxiliary-chain';
@@ -17,6 +20,7 @@ import {
 	type FinalGeneration
 } from './final-generation';
 import { fixtureNetwork } from './final-network';
+import type { IReleasedFinal } from './released-final';
 
 /**
  * The six conversion members of step 3b: step 3a's three terms calls and
@@ -188,8 +192,17 @@ export function finalTestNode(
 		provider?: ProviderOf;
 		/** #2359, opt-in: no `auxiliaryChannels` at all, a wallet without asset channels. */
 		withoutAssets?: boolean;
+		/** Opt-in: the node's fee estimator, which it has none of otherwise. */
+		feeEstimator?: IFeeEstimator;
+		/** Opt-in: an earlier release that runs the node over `wallet`, a store of its own. */
+		release?: IReleasedFinal;
 	} = {}
 ): IFinalTestNode {
+	const release = options.release ?? {
+		LightningNode,
+		bindFinalDaemonView,
+		nodeStorageView
+	};
 	const dir = mkdtempSync(join(tmpdir(), 'asset-conversion-node-'));
 	let db: SqliteStorage, mnemonic: string;
 	if (options.wallet) ({ db, mnemonic } = options.wallet);
@@ -202,7 +215,7 @@ export function finalTestNode(
 		);
 	}
 	const seed = mnemonicToSeedSync(mnemonic);
-	const storage = nodeStorageView(db) as SqliteStorage;
+	const storage = release.nodeStorageView(db) as SqliteStorage;
 	const chain = new TestChain();
 	const chainBackend = new TestChainBackend(chain);
 	const calls: string[] = [];
@@ -222,7 +235,7 @@ export function finalTestNode(
 		// coins; a refusal case sets its own number (readyAt).
 		sponsorCoinsReady: (): number => 1_000_000
 	};
-	bindFinalDaemonView(
+	release.bindFinalDaemonView(
 		storage,
 		bip32RootFromSeed(seed),
 		fundingProvider,
@@ -230,7 +243,7 @@ export function finalTestNode(
 	);
 	const host =
 		options.host === undefined ? completeRecoveryHost(calls) : options.host;
-	const node = LightningNode.fromMnemonic(mnemonic, {
+	const node = release.LightningNode.fromMnemonic(mnemonic, {
 		network: fixtureNetwork().network,
 		coinType: fixtureNetwork().coinType,
 		seed,
@@ -238,6 +251,7 @@ export function finalTestNode(
 		chainBackend,
 		fundingProvider,
 		peerStorageEnabled: false,
+		...(options.feeEstimator && { feeEstimator: options.feeEstimator }),
 		...(options.localFeatures && { localFeatures: options.localFeatures }),
 		...(!options.withoutAssets && {
 			auxiliaryChannels: {
