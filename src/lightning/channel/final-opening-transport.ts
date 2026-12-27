@@ -35,7 +35,8 @@ import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate'
 import {
 	finalChannelKeys,
 	finalNetworkOf,
-	finalNodeKeys
+	finalNodeKeys,
+	underMainnetRules
 } from '../storage/final-wallet-network';
 import type { IChannelManagerConfig } from './channel-manager';
 import {
@@ -297,6 +298,11 @@ export class FinalOpeningTransport {
 		return latest?.type === kind ? latest : undefined;
 	}
 
+	private renewConnection(connection: IOpeningConnection): void {
+		connection.established = false;
+		this.reconnectFunding?.(connection.peer);
+	}
+
 	private reconnectAfterFundingReplay(id: string): boolean {
 		const conn = this.connections.get(id);
 		if (
@@ -305,9 +311,22 @@ export class FinalOpeningTransport {
 		)
 			return false;
 		// The witness owner has queued the original tx_signatures; a new socket now exchanges both funding nonces.
-		conn.established = false;
-		this.reconnectFunding?.(conn.peer);
+		this.renewConnection(conn);
 		return true;
+	}
+
+	/**
+	 * Whether the peer's stfu crossed a fee update of ours on the way. The peer
+	 * takes no update while its splice waits, so only a new connection brings
+	 * the round to its end. It ends that splice too, and the peer starts it again.
+	 */
+	private stfuCrossedOurs(id: string): boolean {
+		const { storage } = this.runtime;
+		if (!underMainnetRules(storage)) return false;
+		const pending = storage.loadFinalUpdateStatus(id)?.pending;
+		return (
+			pending?.direction === 'local' && pending.type === MessageType.UPDATE_FEE
+		);
 	}
 
 	initiateShutdown(id: string, script: Buffer): void {
@@ -1164,6 +1183,10 @@ export class FinalOpeningTransport {
 					}
 					if (message.type === MessageType.TX_ABORT)
 						delete connection.deferredSplice;
+					if (message.type === MessageType.STFU && this.stfuCrossedOurs(id)) {
+						this.renewConnection(connection);
+						return;
+					}
 					await this.splice.receive(
 						id,
 						message,

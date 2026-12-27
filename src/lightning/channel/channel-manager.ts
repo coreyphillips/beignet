@@ -57,6 +57,7 @@ import {
 	type AssetSpliceParentLookup
 } from './asset-splice-confirmation';
 import { finalHtlcLimits } from './final-commitment-reserve';
+import { offeredFeerateRefusal, type IFinalFeerate } from './final-feerates';
 import {
 	AssetOpeningCoordinator,
 	completeAssetOpeningHost
@@ -72,7 +73,8 @@ import type { FinalSplicePlan } from './final-splice-session';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import {
 	finalChannelKeys,
-	finalNetworkOf
+	finalNetworkOf,
+	underMainnetRules
 } from '../storage/final-wallet-network';
 import { InteractiveTxState } from '../interactive-tx/types';
 import { v2ReserveWeKeep, v2ReserveWeEnforce } from './htlc-policy';
@@ -570,6 +572,14 @@ const CONVERSION_PAYMENTS_TEXTS = {
  * closed, the depth every end of the private splice profile uses.
  */
 const FINAL_CLOSED_DEPTH = 6;
+/** The states of a final channel that signs no further commitment. */
+const FINAL_ENDING: ReadonlySet<ChannelState> = new Set([
+	ChannelState.SHUTTING_DOWN,
+	ChannelState.NEGOTIATING_CLOSING,
+	ChannelState.CLOSED,
+	ChannelState.FORCE_CLOSED,
+	ChannelState.ERRORED
+]);
 
 /** One channel's held batches, released strictly in order. */
 interface IBarrierQueue {
@@ -6017,7 +6027,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	updateChannelFee(channelId: Buffer, feeratePerKw: number): ChannelResult {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
-		if (!channel && this.finalUpdateStatus(idHex)) {
+		const final = !channel && this.finalUpdateStatus(idHex);
+		if (final) {
 			if (
 				!Number.isSafeInteger(feeratePerKw) ||
 				feeratePerKw < 253 ||
@@ -6027,6 +6038,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					ok: false,
 					actions: [],
 					error: 'Commitment feerate is outside the permitted range'
+				};
+			const highest = final.highestFeeratePerKw;
+			if (
+				this.finalRules() &&
+				highest !== null &&
+				feeratePerKw > Math.max(highest, final.feeratePerKw)
+			)
+				return {
+					ok: false,
+					actions: [],
+					error: `Commitment feerate ${feeratePerKw} sat/kw needs more than this side has beyond its reserve and what the peer could add: ${highest} sat/kw is the highest`
 				};
 			return this.sendFinalUpdate(
 				idHex,
@@ -15585,6 +15607,58 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
+	/** Whether this manager's final wallet runs under mainnet's rules. */
+	private finalRules(): boolean {
+		const storage = this.config.finalOpening?.storage;
+		return !!storage && underMainnetRules(storage);
+	}
+
+	/**
+	 * The commitment feerate of each open final channel, or of `only`, and the
+	 * highest one this side can set where it may set one now.
+	 */
+	finalFeerates(only?: string): IFinalFeerate[] {
+		const storage = this.config.finalOpening?.storage;
+		if (!storage) return [];
+		const rates: IFinalFeerate[] = [];
+		for (const id of only
+			? [only]
+			: new Set([
+					...this.finalDepthByChannel.keys(),
+					...this.finalObservedFunding.keys()
+			  ])) {
+			if (this.finalObservedClose.has(id)) continue;
+			const channelId = Buffer.from(id, 'hex');
+			try {
+				const [row] = this.finalOpeningInfo(channelId);
+				if (row?.feeratePerKw === undefined || FINAL_ENDING.has(row.state))
+					continue;
+				const status = this.finalUpdateStatus(id);
+				const settable =
+					status &&
+					!status.pending &&
+					!status.multipleFunding &&
+					this.finalTransport?.updatesReady(id) &&
+					this.conversionRefusal(id, true) === undefined;
+				rates.push({
+					channelId: id,
+					feeratePerKw: row.feeratePerKw,
+					...(settable &&
+						status.highestFeeratePerKw !== null && {
+							highestFeeratePerKw: status.highestFeeratePerKw
+						})
+				});
+			} catch (err) {
+				this.emitContained(
+					'error',
+					channelId,
+					err instanceof Error ? err.message : String(err)
+				);
+			}
+		}
+		return rates;
+	}
+
 	finalOpeningInfo(id?: Buffer): IChannelInfo[] {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage) return [];
@@ -15776,6 +15850,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						: (asset || typeRecord?.type === 'asset') && !dataLoss
 						? { htlcCount: live?.htlcs.length ?? 0 }
 						: {}),
+					...(!dataLoss && {
+						feeratePerKw:
+							status?.feeratePerKw ??
+							latest?.feerate ??
+							session.terms.commitmentFeeratePerKw
+					}),
 					spendableOutboundMsat:
 						enabled && status && !status.pending
 							? status.spendableOutboundMsat
@@ -15922,8 +16002,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					localFeatures,
 					remoteInit?.features
 			  );
-		if (typeRefusal) {
-			const reason = `open_channel2 refused: ${typeRefusal}`;
+		const refusal =
+			typeRefusal ??
+			(final && !asset && this.finalRules()
+				? offeredFeerateRefusal(
+						msg.fundingFeeratePerkw,
+						msg.commitmentFeeratePerkw
+				  )
+				: null);
+		if (refusal) {
+			const reason = `open_channel2 refused: ${refusal}`;
 			this.refuseInboundOpen(peerPubkey, msg.channelId, reason);
 			return;
 		}

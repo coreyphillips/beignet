@@ -158,6 +158,10 @@ property IFinalCommitmentView.keys: channel.ICommitmentKeys
 property IFinalCommitmentView.outputMap: script.ICommitmentTxResult['outputMap']
 property IFinalCommitmentView.toSelfDelay: number
 property IFinalCommitmentView.tx: bitcoinjs-lib#Transaction
+unexported interface IFinalFeerate
+property IFinalFeerate.channelId: string
+property IFinalFeerate.feeratePerKw: number
+property IFinalFeerate.highestFeeratePerKw?: number
 unexported interface IFinalFundingReference
 property IFinalFundingReference.fundingOutputIndex: number
 property IFinalFundingReference.fundingTxHex: string
@@ -1777,6 +1781,7 @@ method channel.ChannelManager.fforSetupTimeout(channelId: Buffer): channel.Chann
 method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
+method channel.ChannelManager.finalFeerates(only?: string): IFinalFeerate[]
 method channel.ChannelManager.finalFulfilUndelivered(id: string, htlcId: bigint): boolean
 method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
