@@ -35,8 +35,7 @@ import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate'
 import {
 	finalChannelKeys,
 	finalNetworkOf,
-	finalNodeKeys,
-	underMainnetRules
+	finalNodeKeys
 } from '../storage/final-wallet-network';
 import type { IChannelManagerConfig } from './channel-manager';
 import {
@@ -316,17 +315,13 @@ export class FinalOpeningTransport {
 	}
 
 	/**
-	 * Whether the peer's stfu crossed a fee update of ours on the way. The peer
+	 * Whether the peer's stfu crossed an update of ours on the way. The peer
 	 * takes no update while its splice waits, so only a new connection brings
 	 * the round to its end. It ends that splice too, and the peer starts it again.
 	 */
 	private stfuCrossedOurs(id: string): boolean {
 		const { storage } = this.runtime;
-		if (!underMainnetRules(storage)) return false;
-		const pending = storage.loadFinalUpdateStatus(id)?.pending;
-		return (
-			pending?.direction === 'local' && pending.type === MessageType.UPDATE_FEE
-		);
+		return storage.loadFinalUpdateStatus(id)?.pending?.direction === 'local';
 	}
 
 	initiateShutdown(id: string, script: Buffer): void {
@@ -1159,9 +1154,14 @@ export class FinalOpeningTransport {
 						update.last ||
 						splicing ||
 						!!this.recordedType(id, 'plain'));
+				// Behind a channel_reestablish that waits for the funding's depth the
+				// splice's messages wait too, or the peer's signature is lost.
+				const behindReestablish =
+					!!connection?.deferred && !connection.established;
 				if (
 					message &&
 					!message.signatureBatch &&
+					!behindReestablish &&
 					this.splice?.handles(id, message.type, message.payload)
 				) {
 					if (!connection?.established || !this.negotiated(peer).splice)
@@ -1209,6 +1209,8 @@ export class FinalOpeningTransport {
 					message &&
 					!this.confirmed.has(id) &&
 					((replay && activeUpdate) ||
+						(behindReestablish &&
+							this.splice?.handles(id, message.type, message.payload)) ||
 						(opening.readyExchanged && updateMessage))
 				) {
 					const deferred = connection.deferred ?? (connection.deferred = []);

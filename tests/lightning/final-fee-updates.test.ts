@@ -17,6 +17,7 @@ import {
 	agreeOnTerms,
 	conversionInit,
 	startConversion,
+	STUB_COIN,
 	track,
 	type IConversionPair,
 	type WireMatch
@@ -53,7 +54,10 @@ describe('A fee update of a plain final channel', function () {
 	beforeEach((): void => {
 		s = scratch('final-fee-');
 	});
-	afterEach((): void => s.release());
+	afterEach((): void => {
+		STUB_COIN.salt = '';
+		s.release();
+	});
 
 	/** The messages since `from`, as `<opener|acceptor> <name>`. */
 	const wire = (p: IRatedPair, from = 0): string[] =>
@@ -245,38 +249,31 @@ describe('A fee update of a plain final channel', function () {
 		): ReturnType<IConversionPair['stores'][0]['loadFinalSpliceAttempts']>[0] =>
 			p.stores[i].loadFinalSpliceAttempts(p.id).at(-1)!;
 
-		it('that the acceptor starts at the same moment: the connection is made again, once, and both go on', async () => {
-			const p = await ratedPair(s);
-			expect(setRate(p, 1000)).to.include({ ok: true });
-			expect(spliceOf(p, p.acceptor)).to.equal('ok');
-			await p.settle();
-			expect(p.recycled[p.opener], 'the opener asked for it').to.have.length(1);
-			expect(p.recycled[p.acceptor]).to.have.length(0);
-			await p.reconnect();
-			await settleLong(p);
-			expectAgreed(p, 1000);
-			expect(p.recycled[p.opener]).to.have.length(1);
-			await payBothWays(p);
-			// The acceptor starts its splice again.
-			await fundEraSplice({ p }, 'again', ERA_SPLICE_OUT, p.acceptor);
-			expect(p.recycled).to.deep.equal([[p.nodeIds[p.acceptor]], []]);
-			// Not refused, as it was before.
-			expect(p.errors[p.opener].join()).to.not.match(/quiescent/);
-		});
-
-		it('without the rules: both wait for the next connection, as before', async () => {
-			const p = await ratedPair(s, {
-				rules: { opener: false, acceptor: false }
+		for (const under of [true, false])
+			it(`that the acceptor starts at the same moment, ${
+				under ? 'under' : 'without'
+			} the rules: the connection is made again, once, and both go on`, async () => {
+				const p = await ratedPair(s, {
+					rules: { opener: under, acceptor: under }
+				});
+				expect(setRate(p, 1000)).to.include({ ok: true });
+				expect(spliceOf(p, p.acceptor)).to.equal('ok');
+				await p.settle();
+				expect(p.recycled[p.opener], 'the opener asked for it').to.have.length(
+					1
+				);
+				expect(p.recycled[p.acceptor]).to.have.length(0);
+				await p.reconnect();
+				await settleLong(p);
+				expectAgreed(p, 1000);
+				expect(p.recycled[p.opener]).to.have.length(1);
+				await payBothWays(p);
+				// The acceptor starts its splice again.
+				await fundEraSplice({ p }, 'again', ERA_SPLICE_OUT, p.acceptor);
+				expect(p.recycled).to.deep.equal([[p.nodeIds[p.acceptor]], []]);
+				// Not refused, as it was before.
+				expect(p.errors[p.opener].join()).to.not.match(/quiescent/);
 			});
-			expect(setRate(p, 1000)).to.include({ ok: true });
-			expect(spliceOf(p, p.acceptor)).to.equal('ok');
-			await p.settle();
-			expect(p.recycled).to.deep.equal([[], []]);
-			p.disconnect();
-			await p.reconnect();
-			await settleLong(p);
-			expectAgreed(p, 1000);
-		});
 
 		it('of our own: nothing is sent until it is adopted, and the splice keeps the rate', async () => {
 			const p = await ratedPair(s);
