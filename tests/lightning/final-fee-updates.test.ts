@@ -4,7 +4,6 @@
  * and what becomes of it when a message or a side is lost.
  */
 import { expect } from 'chai';
-import type { FinalOpeningAuthority } from '../../src/lightning/storage/final-opening-authority';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import {
 	adoptBoth,
@@ -27,6 +26,7 @@ import { records } from './helpers/final-network';
 import {
 	expectAgreed,
 	feerateOf,
+	losePowerAt,
 	offer,
 	payBothWays,
 	ratedPair,
@@ -43,12 +43,6 @@ const ROUND: { from: 'opener' | 'acceptor'; name: string }[] = [
 	{ from: 'acceptor', name: 'COMMITMENT_SIGNED' },
 	{ from: 'opener', name: 'REVOKE_AND_ACK' }
 ];
-const sinkPeers = {
-	sendToPeer: (): void => undefined,
-	getPeer: (): undefined => undefined,
-	recyclePeer: (): void => undefined,
-	disconnectPeer: (): void => undefined
-};
 
 describe('A fee update of a plain final channel', function () {
 	this.timeout(120_000);
@@ -119,49 +113,6 @@ describe('A fee update of a plain final channel', function () {
 			await payBothWays(p);
 			expect(p.errors).to.deep.equal([[], []]);
 		});
-
-	/**
-	 * Side i loses power at its `nth` write of the channel from now on: when
-	 * the signer's file has it and the wallet's has not, or right after both
-	 * have it. Nothing this side does later goes out or is kept.
-	 */
-	function losePowerAt(
-		p: IRatedPair,
-		i: 0 | 1,
-		nth: number,
-		where: 'between the two files' | 'after both'
-	): { lost: boolean } {
-		const store = p.stores[i] as unknown as {
-			openingAuthority: FinalOpeningAuthority;
-			updateFinalLedger(...args: unknown[]): unknown;
-		};
-		const signer = store.openingAuthority;
-		const write = signer.commitLifecycleEntry.bind(signer);
-		const change = store.updateFinalLedger.bind(store);
-		const power = { lost: false };
-		let writes = 0;
-		const off = (): never => {
-			power.lost = true;
-			(p.managers[i] as unknown as { peerManager: unknown }).peerManager =
-				sinkPeers;
-			throw new Error('no power');
-		};
-		signer.commitLifecycleEntry = (slot, value): void => {
-			if (power.lost) off();
-			write(slot, value);
-			if (!slot.startsWith('update/')) return;
-			writes++;
-			if (where === 'between the two files' && writes === nth) off();
-		};
-		store.updateFinalLedger = (...args): unknown => {
-			if (power.lost) off();
-			const before = writes;
-			const result = change(...args);
-			if (where === 'after both' && before < nth && writes >= nth) off();
-			return result;
-		};
-		return power;
-	}
 
 	for (const role of ['opener', 'acceptor'] as const)
 		for (const where of ['between the two files', 'after both'] as const)
