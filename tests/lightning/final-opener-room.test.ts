@@ -54,8 +54,6 @@ describe('The room of the opener of a plain final channel', function () {
 	> => p.stores[i].loadFinalUpdateStatus(p.id)!;
 	const highest = (p: IRatedPair): number =>
 		feerateOf(p, p.opener)!.highestFeeratePerKw!;
-	const closedByForce = (p: IRatedPair): boolean =>
-		p.broadcasts.some((all): boolean => all.length > 0);
 
 	describe('for a higher rate', () => {
 		// The peer has 6 payments left to add: 2,000 weight units with them.
@@ -98,7 +96,7 @@ describe('The room of the opener of a plain final channel', function () {
 				expectAgreed(p, rate);
 			});
 
-		it('one above it, sent without the rules, has the acceptor close by force', async () => {
+		it('one above it, sent without the rules, is paid out of the reserve', async () => {
 			const p = await ratedPair(s, {
 				openerSats: least(1000),
 				terms: SLOTS,
@@ -107,7 +105,11 @@ describe('The room of the opener of a plain final channel', function () {
 			expect(setRate(p, 1001)).to.include({ ok: true });
 			for (let n = 0; n < 6; n++) offer(p, p.acceptor);
 			await p.settle();
-			expect(closedByForce(p)).to.equal(true);
+			expectAgreed(p, 1001, 6);
+			expect(least(1000) - commitmentCost(1001, 6)).to.equal(RESERVE - 2);
+			expect(rowOf(p, p.opener).localBalanceMsat).to.equal(
+				BigInt(least(1000)) * 1000n
+			);
 		});
 
 		it('counts what the peer can still add: its free slots, or what its own balance can fill', async () => {
@@ -298,6 +300,10 @@ describe('The room of the opener of a plain final channel', function () {
 				expect(offer(p, p.acceptor).error).to.equal(undefined);
 			await p.settle();
 			expectAgreed(p, 253, 9);
+			// None out of the reserve: 0.47.11 and earlier would close by force.
+			const balance = Number(status(p).localBalanceMsat) / 1000;
+			expect(balance - commitmentCost(253, 9)).to.be.at.least(RESERVE);
+			expect(balance - commitmentCost(253, 10)).to.be.below(RESERVE);
 		});
 
 		it('keeps one payment more for an amount below dust', async () => {

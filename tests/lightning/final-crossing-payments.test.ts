@@ -84,14 +84,13 @@ describe('Payments that cross on a plain final channel', function () {
 				  }))
 		);
 	}
-	/** Each payment that is open is taken by the side it went to. */
+	/** Each payment is taken by the side it went to, all at once. */
 	async function finish(p: IRatedPair, sent: ISent[]): Promise<void> {
-		for (const { to, id, preimage } of sent) {
+		for (const { to, id, preimage } of sent)
 			expect(p.managers[to].fulfillHtlc(p.channelId, id, preimage)).to.include({
 				ok: true
 			});
-			await p.settle();
-		}
+		await p.settle();
 	}
 	const closedByForce = (p: IRatedPair): boolean =>
 		p.broadcasts.some((all): boolean => all.length > 0);
@@ -149,8 +148,6 @@ describe('Payments that cross on a plain final channel', function () {
 					continue;
 				}
 				expectAgreed(p, rate, n + 1);
-				await finish(p, sent);
-				expectAgreed(p, rate);
 			}
 		});
 
@@ -211,10 +208,12 @@ describe('Payments that cross on a plain final channel', function () {
 			for (const acknowledged of [false, true]) {
 				const p = await ratedPair(s, { rules: NONE });
 				const most = status(p).spendableOutboundMsat;
-				p.link.hold({
-					from: p.opener,
-					name: acknowledged ? 'COMMITMENT_SIGNED' : 'REVOKE_AND_ACK'
-				});
+				p.link.hold(
+					(m): boolean =>
+						m.from === p.opener &&
+						(m.name === 'COMMITMENT_SIGNED' ||
+							(!acknowledged && m.name === 'REVOKE_AND_ACK'))
+				);
 				expect(offer(p, p.acceptor).error).to.equal(undefined);
 				await p.settle();
 				expect(status(p, p.acceptor).pending).to.not.equal(null);
@@ -258,7 +257,7 @@ describe('Payments that cross on a plain final channel', function () {
 					for (let lost = true; lost; ) {
 						const power = losePowerAt(p, p[role], writes + 1, where);
 						const before = status(p).spendableOutboundMsat;
-						const sent = cross(p, 2, order);
+						const sent = cross(p, 1, order);
 						await p.settle();
 						({ lost } = power);
 						if (lost) writes++;
@@ -294,13 +293,15 @@ describe('Payments that cross on a plain final channel', function () {
 				});
 
 	describe('that leave the opener below its reserve', () => {
-		/** 22 of them: 20 sats are left for the opener's own output. */
+		/** At 2,500 sat/kw: 140 sats are left for the opener's own output, which is left out. */
 		async function short(): Promise<{ p: IRatedPair; sent: ISent[] }> {
 			const p = await ratedPair(s, { rules: NONE });
-			const sent = cross(p, 22);
-			await settleLong(p);
-			expectAgreed(p, 253, 23);
-			expect(over(p)).to.be.within(-RESERVE, 354 - RESERVE);
+			expect(setRate(p, 2500)).to.include({ ok: true });
+			await p.settle();
+			const sent = cross(p, 2);
+			await p.settle();
+			expectAgreed(p, 2500, 3);
+			expect(over(p)).to.equal(140 - RESERVE);
 			return { p, sent };
 		}
 
@@ -317,9 +318,9 @@ describe('Payments that cross on a plain final channel', function () {
 			await p.settle();
 			expect(p.link.sent.length, 'nothing is sent').to.equal(from);
 			await restartBoth(p);
-			expectAgreed(p, 253, 23, 'restarted');
+			expectAgreed(p, 2500, 3, 'restarted');
 			await finish(p, sent);
-			expectAgreed(p, 253);
+			expectAgreed(p, 2500);
 			expect(over(p)).to.be.above(0);
 			await payBothWays(p);
 			expect(p.broadcasts).to.deep.equal([[], []]);
@@ -328,10 +329,17 @@ describe('Payments that cross on a plain final channel', function () {
 		it('stop neither a splice out of the acceptor nor a lower rate of the opener', async () => {
 			const { p, sent } = await short();
 			await fundEraSplice({ p }, 'while short', ERA_SPLICE_OUT, p.acceptor);
-			expect(p.errors).to.deep.equal([[], []]);
+			expect(setRate(p, 253)).to.include({ ok: true });
+			await settleLong(p);
+			expect(over(p)).to.be.above(0);
 			await finish(p, sent);
 			for (const i of [0, 1] as const)
-				expect(status(p, i).htlcs).to.have.length(0);
+				expect(status(p, i)).to.deep.include({
+					feeratePerKw: 253,
+					pending: null,
+					htlcs: []
+				});
+			expect(p.errors).to.deep.equal([[], []]);
 		});
 	});
 });

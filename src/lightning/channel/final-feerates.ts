@@ -152,9 +152,10 @@ export function followingFeerate(
 }
 
 /**
- * How far an update may raise the rate. The peer counts its own payments that
- * the opener has not seen yet, and closes by force when they leave the opener
- * without its reserve, so every payment that it could still add is counted.
+ * How far an update may raise the rate. The peer's payments that the opener has
+ * not seen yet cost the opener their fee too, and a peer of 0.47.11 or earlier
+ * closes by force when they leave the opener without its reserve. So every
+ * payment that the peer could still add is counted.
  */
 export function highestFeerate(room: {
 	balanceMsat: bigint;
