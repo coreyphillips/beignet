@@ -140,6 +140,14 @@ export async function restartBoth(p: IConversionPair): Promise<void> {
 	await p.settle();
 }
 
+/** The two connect and talk. A side that came back does not know the depth yet. */
+export async function connectBeforeDepth(p: IConversionPair): Promise<void> {
+	p.link.connected = true;
+	for (const i of [0, 1] as const)
+		p.managers[i].handlePeerReconnected(p.nodeIds[1 - i]);
+	await p.settle();
+}
+
 const sinkPeers = {
 	sendToPeer: (): void => undefined,
 	getPeer: (): undefined => undefined,
