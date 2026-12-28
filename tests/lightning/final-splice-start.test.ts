@@ -22,11 +22,13 @@ import {
 } from './helpers/conversion-managers';
 import { settleLong } from './helpers/conversion-two-exits';
 import {
+	connectBeforeDepth,
 	expectAgreed,
 	losePowerAt,
 	offer,
 	payBothWays,
 	ratedPair,
+	reportDepth,
 	type IRatedPair
 } from './helpers/final-rates';
 
@@ -181,6 +183,53 @@ describe('An update that crosses the start of a splice', function () {
 			}
 			expect(stops).to.be.above(3);
 		});
+
+	describe('a splice waits for the depth, and goes through', () => {
+		async function funds(p: IRatedPair, late: 0 | 1): Promise<void> {
+			reportDepth(p, late);
+			await settleLong(p);
+			const [a, b] = p.stores.map(
+				(store) => store.loadFinalSpliceAttempts(p.id).at(-1)?.funded
+			);
+			expect(a).to.be.a('string');
+			expect(b).to.equal(a);
+			expect(p.errors).to.deep.equal([[], []]);
+			expect(p.recycled).to.deep.equal([[], []]);
+		}
+
+		for (const role of ROLES)
+			it(`that starts right after a restart of the ${role}, on a channel without an update before`, async () => {
+				const p = await ratedPair(s, { rules: NONE });
+				const late = p[role];
+				const starter = (1 - late) as 0 | 1;
+				p.crash(late, { reopen: true });
+				setEraProvider(p);
+				await connectBeforeDepth(p);
+				p.managers[starter].startFinalSplice(p.channelId, ERA_SPLICE_OUT);
+				await p.settle();
+				expect(p.link.delivered.at(-1)!.name).to.equal('STFU');
+				await funds(p, late);
+			});
+
+		it('that starts right behind the last message of an update, while the depth is lost', async () => {
+			const p = await ratedPair(s, { rules: NONE });
+			const last = ['REVOKE_AND_ACK', 'STFU'];
+			p.link.hold((m): boolean => m.from === 1 && last.includes(m.name));
+			expect(offer(p, 1).error).to.equal(undefined);
+			await p.settle();
+			p.managers[1].startFinalSplice(p.channelId, ERA_SPLICE_OUT);
+			await p.settle();
+			expect(p.link.held.map((m) => m.name)).to.deep.equal(last);
+			p.managers[0].forgetFinalFundingConfirmation(p.channelId);
+			p.link.clearRules();
+			p.link.release();
+			await p.settle();
+			expect(p.stores[0].loadFinalUpdateStatus(p.id)!.pending).to.not.equal(
+				null
+			);
+			await funds(p, 0);
+		});
+	});
 
 	describe('a conversion does not hang', () => {
 		/** The side that starts has no payment open, as a conversion asks. */

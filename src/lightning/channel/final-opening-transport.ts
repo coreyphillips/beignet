@@ -451,6 +451,19 @@ export class FinalOpeningTransport {
 		this.commitments.deliverLocked(id, true);
 	}
 
+	/** Keep a message until the depth is known, in the order of the wire. */
+	private awaitDepth(
+		connection: IOpeningConnection,
+		message: IFinalOpeningMessage
+	): void {
+		const deferred = connection.deferred ?? (connection.deferred = []);
+		if (deferred.length >= MAX_WAITING)
+			throw new Error(
+				'Too many final commitment messages awaiting funding depth'
+			);
+		deferred.push(message);
+	}
+
 	private resumeUpdates(id: string): void {
 		const connection = this.connections.get(id);
 		if (!connection || !this.confirmed.has(id)) return;
@@ -1188,6 +1201,15 @@ export class FinalOpeningTransport {
 						deferred.push(message);
 						return;
 					}
+					// The stfu that starts a splice needs the depth as well. It keeps its
+					// place behind the updates that came before it.
+					if (
+						!this.confirmed.has(id) &&
+						this.splice.startsSplice(id, message.type)
+					) {
+						this.awaitDepth(connection, message);
+						return;
+					}
 					if (message.type === MessageType.TX_ABORT)
 						delete connection.deferredSplice;
 					if (message.type === MessageType.STFU && this.stfuCrossedOurs(id)) {
@@ -1220,12 +1242,7 @@ export class FinalOpeningTransport {
 							this.splice?.handles(id, message.type, message.payload)) ||
 						(opening.readyExchanged && updateMessage))
 				) {
-					const deferred = connection.deferred ?? (connection.deferred = []);
-					if (deferred.length >= MAX_WAITING)
-						throw new Error(
-							'Too many final commitment messages awaiting funding depth'
-						);
-					deferred.push(message);
+					this.awaitDepth(connection, message);
 					return;
 				}
 				if (replay) {
