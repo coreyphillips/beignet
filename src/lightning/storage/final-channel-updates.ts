@@ -431,6 +431,47 @@ function keptFromOurs(ctx: IFinalUpdateContext, book: Funds, ours = 0): bigint {
 		  )
 		: reservation(ctx, book, 'local', ours);
 }
+/**
+ * The funds that the sender of an update is held to its reserve on. BOLT 2 asks
+ * it to count the update on its own commitment transaction, which has none of
+ * the other side's that it had not heard of. So a peer answers for its own
+ * updates and for what both sides have, not for ours that are under way. Nor
+ * for one that it has revoked for: after a reconnect it sends its updates again
+ * behind that revocation, the ones from before it too.
+ */
+function senderFunds(s: IFinalLedgerState, update: WireUpdate): Funds {
+	const known = s.waiting.filter(
+		(u) =>
+			// Unlocked removals never increase the sender's available balance.
+			affectsAvailableFunds(u) &&
+			(u.direction === 'peer' || update.direction === 'local')
+	);
+	return applyFunds(s.locked, [...known, update]);
+}
+/** Whether the opener can pay for all of a book, out of its reserve if it has to. */
+function openerCanPay(ctx: IFinalUpdateContext, book: Funds): boolean {
+	return (
+		BigInt(ctx.candidate.isInitiator ? book.local : book.peer) >=
+		finalFunderCostMsat(termsFor(ctx, book), publicHtlcs(book))
+	);
+}
+/** A book at the highest rate that a commitment still to be signed can have. */
+function atHighestRate(
+	ctx: IFinalUpdateContext,
+	s: IFinalLedgerState,
+	book: Funds
+): Funds {
+	const underWay = s.waiting
+		.filter((u) => u.type === MessageType.UPDATE_FEE)
+		.map((u) => decodeUpdateFeeMessage(Buffer.from(u.payload, 'hex')));
+	return {
+		...book,
+		feeratePerKw: Math.max(
+			termsFor(ctx, s.locked).commitmentFeeratePerKw,
+			...underWay.map((fee) => fee.feeratePerKw)
+		)
+	};
+}
 /** The highest feerate that this side has the room to set, as the one that pays the fee. */
 function highestSettable(ctx: IFinalUpdateContext, book: Funds): number {
 	const { terms, updateLimits } = ctx.nonces.session!;
@@ -507,9 +548,10 @@ export function stageFinalLedgerUpdate(
 				msg.feeratePerKw <= highest * 10,
 			'Unacceptable commitment fee rate'
 		);
-		const book = applyFunds(prior, [update]);
+		const known = senderFunds(s, update);
 		protocol(
-			BigInt(book[dir]) >= reservation(ctx, book, dir),
+			BigInt(known[dir]) >= reservation(ctx, known, dir) &&
+				openerCanPay(ctx, applyFunds(prior, [update])),
 			'Commitment fee would spend the opener channel reserve'
 		);
 	} else if ('amountMsat' in msg) {
@@ -523,7 +565,6 @@ export function stageFinalLedgerUpdate(
 				msg.cltvExpiry < 500000000,
 			'Invalid HTLC add id, amount or expiry'
 		);
-		// Unlocked removals never increase the sender's available balance.
 		const book = applyFunds(s.locked, [
 			...s.waiting.filter(affectsAvailableFunds),
 			update
@@ -535,25 +576,24 @@ export function stageFinalLedgerUpdate(
 					BigInt(receivingLimit.maxHtlcValueInFlightMsat),
 			'HTLC exceeds negotiated in-flight limits'
 		);
+		const known = senderFunds(s, update);
 		protocol(
-			BigInt(book[dir]) >=
+			BigInt(known[dir]) >=
 				(dir === 'local'
-					? keptFromOurs(ctx, book)
-					: reservation(ctx, book, dir)),
+					? keptFromOurs(ctx, known)
+					: reservation(ctx, known, dir)),
 			'HTLC would spend the channel reserve'
 		);
-		// A non-opener's untrimmed HTLC can also add weight to the opener's commitment.
-		if (ctx.candidate.isInitiator !== (dir === 'local')) {
-			const payer = dir === 'local' ? 'peer' : 'local';
-			const minimum =
-				dir === 'local'
-					? reservation(ctx, book, payer)
-					: finalFunderCostMsat(termsFor(ctx, book), publicHtlcs(book));
-			protocol(
-				BigInt(book[payer]) >= minimum,
-				'Opener cannot fund the additional HTLC commitment cost'
-			);
-		}
+		// The opener pays for every untrimmed HTLC. One of ours leaves it its
+		// reserve, and can be signed before a lower rate of the opener holds; one
+		// of the peer may have crossed ours, and the reserve pays.
+		protocol(
+			dir === 'local' && !ctx.candidate.isInitiator
+				? BigInt(book.peer) >= reservation(ctx, book, 'peer') &&
+						openerCanPay(ctx, atHighestRate(ctx, s, book))
+				: openerCanPay(ctx, book),
+			'Opener cannot fund the additional HTLC commitment cost'
+		);
 		s[next] = (msg.id + 1n).toString();
 	} else {
 		applyFunds(s.locked, [update]);

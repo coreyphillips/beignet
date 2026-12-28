@@ -1,8 +1,8 @@
 /**
  * A node of this version under mainnet's rules against one of an earlier
  * release, each as the opener and as the acceptor of a plain final channel:
- * the feerates it opens with, the updates it sends, and payments both ways
- * across them.
+ * the feerates it opens with, the updates it sends, payments both ways across
+ * them, and a payment that crosses the most its opener can send.
  *
  * The releases are not a dependency of this repository, so each suite runs
  * when its variable names an installed copy, and is skipped without it:
@@ -171,6 +171,46 @@ for (const version of ['0.47.10', '0.47.11']) {
 					agreed(live, rate);
 				}
 			});
+
+			const older = (): ILifeSide => ({ release: releasedFinal(at) });
+			for (const [name, sides, closes] of [
+				[
+					'this version takes the payment from its opener',
+					(): [ILifeSide, ILifeSide] => [older(), {}],
+					false
+				],
+				[
+					'it takes the payment from an opener under the rules, which keeps room',
+					(): [ILifeSide, ILifeSide] => [
+						{ rules: true, feeEstimator: new SetEstimate(1) },
+						older()
+					],
+					false
+				],
+				[
+					'it closes by force on an opener without them, as it always did',
+					(): [ILifeSide, ILifeSide] => [{}, older()],
+					true
+				]
+			] as const)
+				it(`the most that the opener can send crosses a payment: ${name}`, async () => {
+					const live = await opened(sides());
+					pay(live, 0, 100_000);
+					await live.pump();
+					const most = live.wallets[0].store.loadFinalUpdateStatus(
+						channelOf(live)
+					)!.spendableOutboundMsat;
+					const paid = [pay(live, 0, Number(most / 1000n)), pay(live, 1, 1000)];
+					await live.pump();
+					if (closes)
+						expect(live.nodes[1].errors.join()).to.match(
+							/HTLC would spend the channel reserve/
+						);
+					else {
+						for (const done of paid) done();
+						agreed(live, 253);
+					}
+				});
 		}
 	);
 }

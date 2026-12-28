@@ -4,6 +4,7 @@
  * says how old it is, or that there is none yet.
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import {
 	btcPerKbToSatPerVbyte,
 	EAvailableNetworks,
@@ -206,6 +207,25 @@ describe('The fee estimate of a final wallet', () => {
 				satPerVbyte: 10,
 				timestamp: old.timestamp
 			});
+		});
+
+		it('is asked for again when the clock was set back, and is a new one then', async () => {
+			const { wallet, backend, asked } = fake({ estimateFeesOnRegtest: true });
+			await wallet.updateFeeEstimates(true);
+			await wallet.updateFeeEstimates();
+			expect(asked, 'once a minute at most').to.have.length(4);
+			const now = Date.now() - 60 * 60 * 1000;
+			const clock = sinon.stub(Date, 'now').returns(now);
+			try {
+				for (let n = 0; n < 2; n++) await wallet.updateFeeEstimates();
+				expect(asked).to.have.length(8);
+				expect(backend.lastEstimate(6)).to.deep.equal({
+					satPerVbyte: 10,
+					timestamp: now
+				});
+			} finally {
+				clock.restore();
+			}
 		});
 
 		it('is none on regtest without the option, since that number is made up at every look', async () => {

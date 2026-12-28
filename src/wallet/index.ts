@@ -7920,7 +7920,9 @@ export class Wallet {
 	): Promise<Result<IOnchainFees>> {
 		const timestamp = this.feeEstimates.timestamp;
 		const difference = Math.floor((Date.now() - timestamp) / 1000);
-		if (!forceUpdate && difference < 60) {
+		// Below 0 when the clock was set back: nothing would be asked until it
+		// has caught up with the last answer.
+		if (!forceUpdate && difference >= 0 && difference < 60) {
 			return ok(this.feeEstimates);
 		}
 		const feeEstimates = await this.fetchFeeEstimates();

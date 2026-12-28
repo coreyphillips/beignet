@@ -10,6 +10,7 @@ import type {
 	IChannelInfo,
 	IFeeEstimator
 } from '../../../src/lightning/node/types';
+import type { FinalOpeningAuthority } from '../../../src/lightning/storage/final-opening-authority';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { FIT_TERMS, type Scratch } from './channel-type-pairs';
 import { setEraProvider } from './conversion-lock';
@@ -137,6 +138,55 @@ export async function restartBoth(p: IConversionPair): Promise<void> {
 	setEraProvider(p);
 	await p.reconnect();
 	await p.settle();
+}
+
+const sinkPeers = {
+	sendToPeer: (): void => undefined,
+	getPeer: (): undefined => undefined,
+	recyclePeer: (): void => undefined,
+	disconnectPeer: (): void => undefined
+};
+/**
+ * Side i loses power at its `nth` write of the channel from now on: when
+ * the signer's file has it and the wallet's has not, or right after both
+ * have it. Nothing this side does later goes out or is kept.
+ */
+export function losePowerAt(
+	p: IConversionPair,
+	i: 0 | 1,
+	nth: number,
+	where: 'between the two files' | 'after both'
+): { lost: boolean } {
+	const store = p.stores[i] as unknown as {
+		openingAuthority: FinalOpeningAuthority;
+		updateFinalLedger(...args: unknown[]): unknown;
+	};
+	const signer = store.openingAuthority;
+	const write = signer.commitLifecycleEntry.bind(signer);
+	const change = store.updateFinalLedger.bind(store);
+	const power = { lost: false };
+	let writes = 0;
+	const off = (): never => {
+		power.lost = true;
+		(p.managers[i] as unknown as { peerManager: unknown }).peerManager =
+			sinkPeers;
+		throw new Error('no power');
+	};
+	signer.commitLifecycleEntry = (slot, value): void => {
+		if (power.lost) off();
+		write(slot, value);
+		if (!slot.startsWith('update/')) return;
+		writes++;
+		if (where === 'between the two files' && writes === nth) off();
+	};
+	store.updateFinalLedger = (...args): unknown => {
+		if (power.lost) off();
+		const before = writes;
+		const result = change(...args);
+		if (where === 'after both' && before < nth && writes >= nth) off();
+		return result;
+	};
+	return power;
 }
 
 /** What side i lists of the channel. */
