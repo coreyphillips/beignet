@@ -117,7 +117,7 @@ describe('A plain final channel between two nodes under the rules', function () 
 		expect(live.nodes.map((n): string[] => n.errors)).to.deep.equal([[], []]);
 	});
 
-	it('waits while a splice-in that was answered ok chooses its coins', async () => {
+	it('waits while a splice-in that was answered ok chooses its coins, and still knows when it last sent', async () => {
 		const { live, id, ours, updates } = await opened();
 		const node = live.nodes[0].node as unknown as Pick<
 			LightningNode,
@@ -128,15 +128,20 @@ describe('A plain final channel between two nodes under the rules', function () 
 			selectSpliceInputs: () => new Promise((_, fail) => (none = fail)),
 			resolveFinalSpliceInputs: (): void => undefined
 		});
-		expect(node.spliceIn(id, 10_000n, 1000)).to.include({ ok: true });
-		await live.pump();
-		ours.satPerVbyte = 5;
-		await mineOnBoth(live);
-		expect(updates()).to.deep.equal([]);
-		none(new Error('No coins'));
-		await live.pump();
-		await mineOnBoth(live);
-		expect(updates()).to.deep.equal([0]);
+		for (const [satPerVbyte, afterwards] of [
+			[5, [0]],
+			[10, []]
+		] as const) {
+			expect(node.spliceIn(id, 10_000n, 1000)).to.include({ ok: true });
+			await live.pump();
+			ours.satPerVbyte = satPerVbyte;
+			await mineOnBoth(live);
+			expect(updates()).to.deep.equal([]);
+			none(new Error('No coins'));
+			await live.pump();
+			await mineOnBoth(live);
+			expect(updates()).to.deep.equal(afterwards);
+		}
 	});
 
 	it('without the rules keeps the rate it opened with', async () => {
