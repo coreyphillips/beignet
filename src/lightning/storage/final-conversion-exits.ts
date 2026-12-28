@@ -279,7 +279,12 @@ export type FinalConversionEvent =
 			height: number;
 	  }
 	/** The refused candidate left the chain (#2366): the standing refusal ends. */
-	| { kind: 'conversion-refused-left'; digest: string };
+	| { kind: 'conversion-refused-left'; digest: string }
+	/**
+	 * Our lock stands on the confirmed candidate and the peer's is overdue
+	 * (#2317): the channel is held until the peer's `peer` lock event.
+	 */
+	| { kind: 'conversion-peer-overdue'; digest: string };
 
 /** A recorded cancel (#2151 Step 6c1, section 2 and v1.3 item 4). */
 export interface IConversionCancelled {
@@ -338,6 +343,8 @@ export type IFinalConversionState = IFinalConversionExits & {
 	bumped?: IConversionBumped;
 	/** The standing refusal of the candidate's adoption (#2366), until it left the chain. */
 	adoptionRefused?: { blockHash: string; height: number };
+	/** The peer's lock is overdue (#2317), until it arrives. */
+	peerOverdue?: boolean;
 };
 
 /** A released, undropped candidate as the transport's released entries read it (section 6.3). */
@@ -717,9 +724,12 @@ export function canonicalFinalExitBranch(
  * confirmation or `reconcile` may be followed by one
  * `conversion-adoption-refused` at a block hash and height, and while it
  * stands by no `local`; one `conversion-refused-left` ends it, before any
- * revert or end, and another refusal may follow. The shapes are checked,
- * not the signatures, and the channel id is the writer's to check. Anything
- * else, and any other kind, throws "Invalid conversion exits".
+ * revert or end, and another refusal may follow. Since #2317 a release
+ * whose only lock events are `local` ones, with no revert, end or standing
+ * refusal, may be followed by one `conversion-peer-overdue`, which the
+ * `peer` lock event ends. The shapes are checked, not the signatures, and
+ * the channel id is the writer's to check. Anything else, and any other
+ * kind, throws "Invalid conversion exits".
  */
 export function checkedFinalConversions(
 	events: readonly unknown[]
@@ -830,6 +840,7 @@ export function checkedFinalConversions(
 				invalid();
 			c.locks.push(lock);
 			c.lockHeights.push(event.blockHeight);
+			if (lock.kind === 'peer') delete c.peerOverdue;
 		} else if (event.kind === 'conversion-reverted') {
 			keysOf(event, ['kind', 'digest', 'conflictTxid', 'inputIndex', 'height']);
 			const c = retained(event.digest);
@@ -1096,6 +1107,16 @@ export function checkedFinalConversions(
 			const c = retained(event.digest);
 			if (!c.adoptionRefused || c.reverted || ended(c)) invalid();
 			delete c.adoptionRefused;
+		} else if (event.kind === 'conversion-peer-overdue') {
+			keysOf(event, ['kind', 'digest']);
+			const c = retained(event.digest);
+			if (!c.funding || c.reverted || ended(c) || c.adoptionRefused) invalid();
+			// Our own lock alone: a `peer` leaves nothing overdue, and a
+			// confirmation or a `reconcile` follows one.
+			if (!c.locks.length || c.locks.some((l): boolean => l.kind !== 'local'))
+				invalid();
+			if (c.peerOverdue) invalid();
+			c.peerOverdue = true;
 		} else invalid();
 	}
 	return out;

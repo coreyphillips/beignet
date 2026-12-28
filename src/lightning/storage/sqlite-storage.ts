@@ -1693,6 +1693,10 @@ export class SqliteStorage implements IStorageBackend {
 				this.recordConversionRefusedLeft(id, digest),
 			conversionAdoptionRefused: (id): boolean =>
 				this.conversionAdoptionRefused(id),
+			// #2317: an overdue peer lock's hold and its read.
+			recordConversionPeerOverdue: (id, digest): boolean =>
+				this.recordConversionPeerOverdue(id, digest),
+			conversionPeerOverdue: (id): boolean => this.conversionPeerOverdue(id),
 			// The claims' read: a failure counts as unrevoked (v1.5 item 1).
 			candidateOwnRevoked: (id, height): boolean =>
 				this.candidateOwnRevoked(id, height, false),
@@ -5471,15 +5475,52 @@ export class SqliteStorage implements IStorageBackend {
 		return true;
 	}
 
-	/**
-	 * Whether a released conversion's adoption refusal stands (#2366), read
-	 * tolerantly behind the row count: no record adopts it, and no revert
-	 * or parent close ended it.
-	 */
+	/** Whether a released conversion's adoption refusal stands (#2366). */
 	private conversionAdoptionRefused(channelId: string): boolean {
+		return this.unadoptedConversion(
+			channelId,
+			(c): boolean => !!c.adoptionRefused
+		);
+	}
+
+	/**
+	 * The peer has not locked the released candidate our own lock stands on
+	 * (#2317): its `conversion-peer-overdue`, which holds the channel until
+	 * the peer's lock. Refused for a digest a record adopts and for anything
+	 * the parser refuses; false, with nothing appended, while one stands.
+	 */
+	private recordConversionPeerOverdue(
+		channelId: string,
+		digest: string
+	): boolean {
+		const found = this.releasedForWrite(channelId, digest);
+		if (found.peerOverdue) return false;
+		if (this.conversionAdopted(channelId, found))
+			throw new Error('Asset conversion is already adopted');
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-peer-overdue',
+			digest
+		});
+		return true;
+	}
+
+	/** Whether a released conversion waits on an overdue peer lock (#2317). */
+	private conversionPeerOverdue(channelId: string): boolean {
+		return this.unadoptedConversion(channelId, (c): boolean => !!c.peerOverdue);
+	}
+
+	/**
+	 * Whether `test` holds for a released conversion that no record adopts
+	 * and no revert or parent close ended, read tolerantly behind the row
+	 * count.
+	 */
+	private unadoptedConversion(
+		channelId: string,
+		test: (c: IFinalConversionState) => boolean
+	): boolean {
 		return this.finalConversions(channelId, true).some(
 			(c): boolean =>
-				!!c.adoptionRefused &&
+				test(c) &&
 				c.released &&
 				!c.dropped &&
 				!c.reverted &&
@@ -5638,6 +5679,7 @@ export class SqliteStorage implements IStorageBackend {
 		minimumDepth: number;
 		adopted: boolean;
 		refused?: { blockHash: string; height: number };
+		overdue?: true;
 	} | null {
 		const c = this.finalConversions(channelId).find(
 			(x): boolean => x.digest === digest
@@ -5659,7 +5701,9 @@ export class SqliteStorage implements IStorageBackend {
 			minimumDepth: c.candidate.minimumDepth,
 			adopted: this.conversionAdopted(channelId, c),
 			// The standing refusal of its adoption (#2366).
-			...(c.adoptionRefused && { refused: { ...c.adoptionRefused } })
+			...(c.adoptionRefused && { refused: { ...c.adoptionRefused } }),
+			// The peer's lock is overdue (#2317).
+			...(c.peerOverdue && { overdue: true as const })
 		};
 	}
 
@@ -5770,9 +5814,9 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * Whether the latest record's conversion holds `reconcile` after its
 	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7), or since #2151 Step 6a
-	 * (v1.1 item 8) a reverted candidate's residual is on disk, or since
-	 * #2366 a refused adoption stands. One row count, in
-	 * generation 6 only; the scope is read again only when the count
+	 * (v1.1 item 8) a reverted candidate's residual is on disk, or a refused
+	 * adoption (#2366) or an overdue peer lock (#2317) stands. One row count,
+	 * in generation 6 only; the scope is read again only when the count
 	 * changed, so an update gate does not parse it on each call. A record
 	 * with `conversion` rows whose scope does not read strictly throws, and
 	 * the callers fail closed.
@@ -5851,8 +5895,9 @@ export class SqliteStorage implements IStorageBackend {
 			isInitiator: r.isInitiator,
 			agreementDigest: r.agreement,
 			// N6: the hold lists the channel ERRORED whatever the newest
-			// attempt's state: a reconcile after its adoption, also once stuck,
-			// or a reverted candidate's residual, an earlier conversion's too.
+			// attempt's state: a reconcile after its adoption, also once stuck, a
+			// refused adoption, an overdue peer lock, or a reverted candidate's
+			// residual, an earlier conversion's too.
 			...(this.conversionHeld(channelId) && { held: true as const })
 		};
 		const c = this.finalConversions(channelId)
@@ -5916,6 +5961,9 @@ export class SqliteStorage implements IStorageBackend {
 		// (#2366), until the candidate leaves the chain, a record adopts it or
 		// a revert or parent close ends it; read as tolerantly.
 		if (this.conversionAdoptionRefused(channelId)) return true;
+		// So does a peer lock overdue on a candidate that took the parent's
+		// output (#2317), until it arrives.
+		if (this.conversionPeerOverdue(channelId)) return true;
 		return !!this.reconciledState(channelId);
 	}
 

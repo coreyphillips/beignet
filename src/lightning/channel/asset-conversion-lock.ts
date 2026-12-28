@@ -21,6 +21,11 @@
  * a start finds the rules passing, when `conversion-refused-left` gives the
  * channel back.
  *
+ * #2317: a candidate that stays on our lock `PEER_LOCK_BLOCKS` past its
+ * lock depth with no lock from the peer holds the channel too: the parent's
+ * output is spent, and a peer that adopted and was then reconciled never
+ * locks. The peer's lock ends that hold, and the adoption goes on.
+ *
  * #2383: a confirmed entry whose output is spent, found at the height of
  * its last sighting on tips each known to build on the last, is looked up
  * no more while a close of its channel, or the channel's newer unspent
@@ -75,7 +80,11 @@ export const CONVERSION_LOCK_TEXTS = {
 	/** #2151 Step 5b (section 9): the host's retraction threw; the message follows. */
 	retractFailed: 'Asset conversion host retract failed: ',
 	/** #2366: the hold's report and refusal once a rule of the record writer refused the confirmed candidate. */
-	refusedHeld: 'Asset conversion funding confirmed but its adoption was refused'
+	refusedHeld:
+		'Asset conversion funding confirmed but its adoption was refused',
+	/** #2317: the hold's report and refusal while the peer's lock of the confirmed candidate is overdue. */
+	peerOverdue:
+		'Asset conversion funding confirmed but the peer has not locked it'
 } as const;
 const T = CONVERSION_LOCK_TEXTS;
 
@@ -99,6 +108,14 @@ const CONFIRM_ATTEMPTS = 5;
  * the rules for real blocks prove a funding of any depth.
  */
 const INCLUSION_WINDOW = 2016;
+
+/**
+ * The blocks past the lock depth the peer has to lock a candidate our own
+ * lock stands on (#2317). Both sides read one chain, so an online peer
+ * locks within a block or two. The bound is short since the hold costs a
+ * late peer nothing: the channel takes no update before its lock anyway.
+ */
+const PEER_LOCK_BLOCKS = 6;
 
 /** A funding at `height` is deeper than the inclusion window below `tip` (#2151 Step 5b, v1.1 item 6); no tip known is never past it. */
 const pastWindow = (
@@ -146,7 +163,7 @@ export interface IConversionLockDeps {
 	reconciled?: (id: string) => void;
 	/** A record adopted the conversion (#2151 Step 5c2b1, v1.1 item 18): the earlier era's asset splice entries go, as a start drops them. */
 	adopted?: (id: string) => void;
-	/** A refused adoption's hold, or its end, is on disk (#2366): the hold's memo is read again. */
+	/** A refused adoption's hold (#2366) or an overdue peer lock's (#2317), or its end, is on disk: the hold's memo is read again. */
 	heldChanged?: (id: string) => void;
 	/** A close of the channel, or another of its unspent fundings above `height`, is 6 deep (#2383): what buries a confirmed candidate found at `height`. */
 	buried?: (id: string, txid: string, height: number) => boolean;
@@ -206,6 +223,10 @@ interface IEntry {
 	rebroadcast?: boolean;
 	/** The standing refusal of the adoption, from disk (#2366): nothing is asked while it stands. */
 	refused?: IRefusedAt;
+	/** The tip at which this process first found our lock waiting for the peer's (#2317). */
+	waiting?: number;
+	/** The overdue peer lock's hold is on disk (#2317). */
+	overdue?: boolean;
 	/** The height of the last sighting, while each new tip is known to build on the last (#2383). */
 	anchoredAt?: number;
 	/** Whether the last scan found the candidate's output unspent, the live funding (#2383). */
@@ -326,7 +347,8 @@ export class ConversionLockCoordinator {
 				tip: proved + state.minimumDepth - 1,
 				sighting: proved + state.minimumDepth - 1
 			}),
-			...(state.refused && { refused: { ...state.refused } })
+			...(state.refused && { refused: { ...state.refused } }),
+			...(state.overdue && { overdue: true })
 		};
 		const e = entry as IEntry;
 		e.lock = new AssetSpliceLock(
@@ -472,6 +494,12 @@ export class ConversionLockCoordinator {
 		} catch (error) {
 			if (event.kind === 'peer') e.peerWriteError = error;
 			throw error;
+		} finally {
+			// The peer's lock ends the hold of an overdue one (#2317), in this
+			// turn, so what the peer sends next is parked and not refused. Also
+			// after a throw, which can leave the row written.
+			if (event.kind === 'peer' && e.overdue)
+				this.contained(e.id, (): void => this.deps.heldChanged?.(e.id));
 		}
 		// The hold is read from disk again (#2151 Step 5b, 6.4).
 		if (event.kind === 'reconcile')
@@ -678,6 +706,7 @@ export class ConversionLockCoordinator {
 			fresh,
 			tip: tip ?? this.deps.tip?.() ?? 0
 		};
+		this.contained(e.id, (): void => this.awaitPeer(e, height, args.tip));
 		if (e.pending) {
 			e.pending.args = args;
 			return e.pending.promise;
@@ -805,6 +834,7 @@ export class ConversionLockCoordinator {
 			) {
 				e.sighting = tip;
 				e.anchoredAt = at;
+				e.waiting ??= tip;
 			}
 			if (current()) await this.settled(e);
 		} catch (error) {
@@ -857,6 +887,44 @@ export class ConversionLockCoordinator {
 		e.refused = undefined;
 		e.verified = undefined;
 		this.contained(e.id, (): void => this.deps.heldChanged?.(e.id));
+	}
+
+	/**
+	 * Hold the channel when the candidate is reported `PEER_LOCK_BLOCKS` past
+	 * its lock depth, our lock is on disk and the peer's is not (#2317). Never
+	 * at the first tip this process sees our lock at, so a start, or a first
+	 * look at a candidate already deep, leaves the peer a block to answer. It
+	 * runs before the proof and the host's check: our lock already proved the
+	 * candidate, and either can fail for good. A row that cannot be written is
+	 * reported once and tried again at the next observation.
+	 */
+	private awaitPeer(e: IEntry, height: number | undefined, tip: number): void {
+		if (e.overdue || e.refused || e.confirmed) return;
+		if (!height || height < 0 || (e.tip !== undefined && tip < e.tip)) return;
+		const st = e.lock.state();
+		if (!st.localLocked || st.peerLocked || st.needsReconciliation) return;
+		if (this.deps.closed(e.id)) return;
+		e.waiting ??= tip;
+		if (
+			tip <= e.waiting ||
+			tip - height + 1 < e.terms.minimumDepth + PEER_LOCK_BLOCKS
+		)
+			return;
+		try {
+			this.readers().recordConversionPeerOverdue(e.id, e.source.digest);
+		} catch (error) {
+			// A throw past the device slot that left the row counts as written.
+			if (!this.readers().conversionPeerOverdue(e.id)) {
+				this.reportOnce(e.id, message(error));
+				return;
+			}
+		}
+		e.overdue = true;
+		// The memo first, so a host that lists the channel from the report reads
+		// it held.
+		this.contained(e.id, (): void => this.deps.heldChanged?.(e.id));
+		// Not `reportOnce`: a later conversion of the channel has its own hold.
+		this.contained(e.id, (): void => this.deps.report(e.id, T.peerOverdue));
 	}
 
 	/**

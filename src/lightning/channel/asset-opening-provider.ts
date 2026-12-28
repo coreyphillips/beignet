@@ -776,7 +776,7 @@ export interface IConversionStatus {
 	bumpTxid?: string;
 	/** This side's recorded cancel, in any state after it. */
 	cancelTxid?: string;
-	/** From the records: the conversion holds the channel, so it is listed ERRORED (after a reconcile, also once stuck, or a reverted candidate's residual, an earlier conversion's too). */
+	/** From the records: the conversion holds the channel, so it is listed ERRORED (after a reconcile, also once stuck, a refused adoption, an overdue peer lock until it arrives, or a reverted candidate's residual, an earlier conversion's too). */
 	held?: true;
 	/** `reverted` only: the reverted candidate confirmed later. */
 	revertedConfirmed?: true;
