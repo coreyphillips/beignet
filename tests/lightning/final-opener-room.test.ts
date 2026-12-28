@@ -172,6 +172,61 @@ describe('The room of the opener of a plain final channel', function () {
 			await p.settle();
 			expectAgreed(p, 500);
 		});
+
+		/**
+		 * The acceptor has the update that is under way, and the opener has not
+		 * heard so: the acceptor offers `n` payments, and the opener's ledger
+		 * would let the rate go to 2500.
+		 */
+		const refusedMeanwhile = async (
+			p: IRatedPair,
+			n: number,
+			open: number
+		): Promise<void> => {
+			for (let i = 0; i < n; i++)
+				expect(offer(p, p.acceptor, DUST).error).to.equal(undefined);
+			const refused = setRate(p, 2500);
+			expect(refused).to.include({ ok: false });
+			expect(refused.error).to.match(/under way/);
+			p.link.clearRules();
+			p.link.release();
+			await settleLong(p);
+			expectAgreed(p, 253, open);
+		};
+
+		it('is refused while a fall of ours is under way: the acceptor may fill the room of the lower rate', async () => {
+			const p = await ratedPair(s, { openerSats: 45_000 });
+			expect(setRate(p, 2500)).to.include({ ok: true });
+			await p.settle();
+			const most = status(p).spendableOutboundMsat;
+			const { id, preimage, error } = offer(p, p.opener, most);
+			expect(error).to.equal(undefined);
+			await p.settle();
+			p.managers[p.acceptor].fulfillHtlc(p.channelId, id, preimage);
+			await settleLong(p);
+			p.link.hold((m): boolean => m.from === p.acceptor);
+			expect(setRate(p, 253)).to.include({ ok: true });
+			await p.settle();
+			await refusedMeanwhile(p, 3, 3);
+		});
+
+		it('is refused while the acceptor takes a payment of ours: it can spend that before we know', async () => {
+			// The acceptor has its reserve and nothing over it.
+			const p = await ratedPair(s, { openerSats: CAPACITY - RESERVE });
+			const { id, preimage } = offer(p, p.opener, 100_000_000n);
+			await p.settle();
+			offer(p, p.opener, 25_000_000n);
+			await p.settle();
+			// The last message of its round is on the way.
+			let last = false;
+			p.link.hold(
+				(m): boolean =>
+					m.from === p.acceptor && (last ||= m.name === 'REVOKE_AND_ACK')
+			);
+			p.managers[p.acceptor].fulfillHtlc(p.channelId, id, preimage);
+			await p.settle();
+			await refusedMeanwhile(p, 40, 41);
+		});
 	});
 
 	describe('of what it can send', () => {

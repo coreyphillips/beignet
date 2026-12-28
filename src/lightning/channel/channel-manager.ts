@@ -6040,16 +6040,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					error: 'Commitment feerate is outside the permitted range'
 				};
 			const highest = final.highestFeeratePerKw;
-			if (
-				this.finalRules() &&
-				highest !== null &&
-				feeratePerKw > Math.max(highest, final.feeratePerKw)
-			)
-				return {
-					ok: false,
-					actions: [],
-					error: `Commitment feerate ${feeratePerKw} sat/kw needs more than this side has beyond its reserve and what the peer could add: ${highest} sat/kw is the highest`
-				};
+			if (this.finalRules() && highest !== null) {
+				// The peer may have payments, or room for more, out of an update
+				// under way that this side's ledger does not show yet.
+				if (final.pending)
+					return {
+						ok: false,
+						actions: [],
+						error:
+							'Another update of the channel is under way, try again shortly'
+					};
+				if (feeratePerKw > Math.max(highest, final.feeratePerKw))
+					return {
+						ok: false,
+						actions: [],
+						error: `Commitment feerate ${feeratePerKw} sat/kw needs more than this side has beyond its reserve and what the peer could add: ${highest} sat/kw is the highest`
+					};
+			}
 			return this.sendFinalUpdate(
 				idHex,
 				MessageType.UPDATE_FEE,
