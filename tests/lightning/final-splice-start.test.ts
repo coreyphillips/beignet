@@ -6,8 +6,15 @@
  * not need it, since its terms go first.
  */
 import { expect } from 'chai';
+import { lastSpliceWire } from '../../src/lightning/channel/final-splice-transcript';
+import { MessageType } from '../../src/lightning/message/types';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
-import { ERA_SPLICE_OUT, fundEraSplice } from './helpers/conversion-lock';
+import {
+	ERA_SPLICE_OUT,
+	fundEraSplice,
+	setEraProvider,
+	startEraSplice
+} from './helpers/conversion-lock';
 import {
 	agreeOnTerms,
 	conversionInit,
@@ -101,41 +108,78 @@ describe('An update that crosses the start of a splice', function () {
 					expect(p.recycled[starter]).to.have.length(0);
 				});
 
-	for (const where of ['between the two files', 'after both'] as const)
-		it(`survives a stop of the side with the update at each of its writes, ${where}`, async () => {
-			let writes = 0;
-			for (let lost = true; lost; ) {
-				const c = await start('opener');
-				const { p } = c;
-				const power = losePowerAt(p, c.other, writes + 1, where, [
-					'update/',
-					'splice/'
-				]);
-				for (const step of [
-					(): void => send(c, 'payment'),
-					(): void => splice(c)
-				])
-					try {
-						step();
-					} catch (e) {
-						// The side has no power, so its own caller hears of nothing.
-						expect(power.lost, String(e)).to.equal(true);
+	for (const who of ['starter', 'other'] as const)
+		for (const where of ['between the two files', 'after both'] as const)
+			it(`survives a stop of the ${
+				who === 'starter' ? 'side that starts' : 'side with the update'
+			} at each of its writes, ${where}`, async () => {
+				let writes = 0;
+				for (let lost = true; lost; ) {
+					const c = await start('opener');
+					const { p } = c;
+					const power = losePowerAt(p, c[who], writes + 1, where, [
+						'update/',
+						'splice/'
+					]);
+					for (const step of [
+						(): void => send(c, 'payment'),
+						(): void => splice(c)
+					])
+						try {
+							step();
+						} catch (e) {
+							// The side has no power, so its own caller hears of nothing.
+							expect(power.lost, String(e)).to.equal(true);
+						}
+					await p.settle();
+					if (!power.lost) {
+						await p.reconnect();
+						await settleLong(p);
 					}
-				await p.settle();
-				if (!power.lost) {
+					({ lost } = power);
+					if (lost) writes++;
+					p.crash(c[who], { reopen: true });
 					await p.reconnect();
 					await settleLong(p);
+					const { htlcs } = p.stores[c.other].loadFinalUpdateStatus(p.id)!;
+					expect(htlcs.length, `write ${writes}`).to.be.within(1, 2);
+					await goesOn(c, htlcs.length);
 				}
+				expect(writes).to.be.above(3);
+			});
+
+	for (const role of ROLES)
+		it(`a splice that is signed goes through when the ${role} stops at a write, though its peer's messages come before the depth`, async () => {
+			const signed = (p: IRatedPair): boolean =>
+				!!lastSpliceWire(
+					p.stores[p[role]].loadFinalSpliceAttempts(p.id).at(-1)!,
+					true,
+					MessageType.COMMITMENT_SIGNED
+				);
+			let stops = 0;
+			// The writes before these are the construction's, which ends there.
+			for (let write = 12, lost = true; lost; write++) {
+				const p = await ratedPair(s, { rules: NONE });
+				const power = losePowerAt(p, p[role], write, 'after both', ['splice/']);
+				await startEraSplice({ p }, ERA_SPLICE_OUT);
 				({ lost } = power);
-				if (lost) writes++;
-				p.crash(c.other, { reopen: true });
+				if (!signed(p)) continue;
+				p.crash(p[role], { reopen: true });
+				setEraProvider(p);
 				await p.reconnect();
 				await settleLong(p);
-				const { htlcs } = p.stores[c.other].loadFinalUpdateStatus(p.id)!;
-				expect(htlcs.length, `write ${writes}`).to.be.within(1, 2);
-				await goesOn(c, htlcs.length);
+				// The side that is funded first asks for one connection more.
+				if (p.recycled.flat().length) await p.reconnect();
+				await settleLong(p);
+				for (const store of p.stores)
+					expect(
+						store.loadFinalSpliceAttempts(p.id).at(-1)!.funded,
+						`write ${write}`
+					).to.be.a('string');
+				expect(p.broadcasts.flat()).to.not.deep.equal([]);
+				stops++;
 			}
-			expect(writes).to.be.above(3);
+			expect(stops).to.be.above(3);
 		});
 
 	describe('a conversion does not hang', () => {

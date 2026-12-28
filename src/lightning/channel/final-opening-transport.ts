@@ -1154,9 +1154,14 @@ export class FinalOpeningTransport {
 						update.last ||
 						splicing ||
 						!!this.recordedType(id, 'plain'));
+				// Behind a channel_reestablish that waits for the funding's depth the
+				// splice's messages wait too, or the peer's signature is lost.
+				const behindReestablish =
+					!!connection?.deferred && !connection.established;
 				if (
 					message &&
 					!message.signatureBatch &&
+					!behindReestablish &&
 					this.splice?.handles(id, message.type, message.payload)
 				) {
 					if (!connection?.established || !this.negotiated(peer).splice)
@@ -1204,6 +1209,8 @@ export class FinalOpeningTransport {
 					message &&
 					!this.confirmed.has(id) &&
 					((replay && activeUpdate) ||
+						(behindReestablish &&
+							this.splice?.handles(id, message.type, message.payload)) ||
 						(opening.readyExchanged && updateMessage))
 				) {
 					const deferred = connection.deferred ?? (connection.deferred = []);
