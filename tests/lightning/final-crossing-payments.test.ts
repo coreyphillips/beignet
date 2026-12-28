@@ -166,7 +166,12 @@ describe('Payments that cross on a plain final channel', function () {
 				expect(offer(p, p.acceptor).error).to.equal(undefined);
 			await settleLong(p);
 			expect(closedByForce(p), `${n} payments`).to.equal(closed);
-			if (!closed) expectAgreed(p, 2000, n);
+			// Refused at the update already, not first at the signature.
+			if (closed)
+				expect(p.errors[p.acceptor].join()).to.match(
+					/Commitment fee would spend the opener channel reserve/
+				);
+			else expectAgreed(p, 2000, n);
 		}
 	});
 
