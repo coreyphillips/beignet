@@ -2,7 +2,8 @@
  * A node of this version under mainnet's rules against one of an earlier
  * release, each as the opener and as the acceptor of a plain final channel:
  * the feerates it opens with, the updates it sends, payments both ways across
- * them, and a payment that crosses the most its opener can send.
+ * them, a payment that crosses the most its opener can send, and one that
+ * crosses the start of a splice.
  *
  * The releases are not a dependency of this repository, so each suite runs
  * when its variable names an installed copy, and is skipped without it:
@@ -13,9 +14,11 @@
  */
 import { Transaction } from 'bitcoinjs-lib';
 import { expect } from 'chai';
+import { FeatureFlags } from '../../src/lightning/features/flags';
 import { MessageType } from '../../src/lightning/message/types';
 import { PaymentStatus } from '../../src/lightning/node/types';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
+import { ERA_SPLICE_OUT } from './helpers/conversion-lock';
 import { conversionInit } from './helpers/conversion-managers';
 import {
 	channelOf,
@@ -210,6 +213,81 @@ for (const version of ['0.47.10', '0.47.11']) {
 						for (const done of paid) done();
 						agreed(live, 253);
 					}
+				});
+
+			/** Both managers can splice with each other. Returns which of them ask for a new connection. */
+			const peersOf = (live: ILiveNodes): number[] => {
+				const asked: number[] = [];
+				for (const i of [0, 1] as const) {
+					const features = FeatureFlags.fromBuffer(
+						live.nodes[1 - i].node.getLocalFeatures().toBuffer()
+					);
+					const manager = live.nodes[i].node.getChannelManager();
+					// The splice spends no coin of the wallet, so there is nothing to sign.
+					manager.setFundingProvider({
+						resolveFinalSpliceInputs:
+							async () =>
+							(_tx: unknown, indices: readonly number[]): Buffer[][] =>
+								indices.map((): Buffer[] => [])
+					} as never);
+					Object.assign(manager, {
+						peerManager: {
+							getPeer: (): object => ({
+								getRemoteInit: (): object => ({ features })
+							}),
+							sendToPeer: (_: string, type: number, payload: Buffer): void => {
+								live.sent.push({ from: i, type, payload });
+							},
+							recyclePeer: (): void => {
+								asked.push(i);
+							}
+						}
+					});
+				}
+				return asked;
+			};
+			for (const [name, sides, asks] of [
+				[
+					'this version sends it, and makes the connection again',
+					(): [ILifeSide, ILifeSide] => [{}, older()],
+					[0]
+				],
+				[
+					'it sends it, and both wait for the next connection, as before',
+					(): [ILifeSide, ILifeSide] => [older(), {}],
+					[]
+				]
+			] as const)
+				it(`a payment crosses the start of a splice: ${name}`, async () => {
+					const live = await opened(sides());
+					const id = channelOf(live);
+					const asked = peersOf(live);
+					const splice = async (): Promise<void> => {
+						live.nodes[1].node
+							.getChannelManager()
+							.startFinalSplice(Buffer.from(id, 'hex'), ERA_SPLICE_OUT);
+						await live.pump();
+					};
+					pay(live, 0, 100_000);
+					await live.pump();
+					const done = pay(live, 0, 1000);
+					await splice();
+					expect(asked).to.deep.equal(asks);
+					const waiting = (): unknown[] =>
+						live.wallets.map(
+							({ store }) => store.loadFinalUpdateStatus(id)!.pending
+						);
+					expect(waiting()[0], 'the payment waits').to.not.equal(null);
+					live.reconnect();
+					await live.pump();
+					done();
+					expect(waiting()).to.deep.equal([null, null]);
+					await splice();
+					for (const { store } of live.wallets)
+						expect(
+							store.loadFinalSpliceAttempts(id).at(-1)!.funded,
+							'the splice, started again'
+						).to.be.a('string');
 				});
 		}
 	);
