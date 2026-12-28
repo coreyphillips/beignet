@@ -46,6 +46,13 @@ import {
 	type IFinalOpeningRuntime
 } from './final-opening-runtime';
 
+/**
+ * The most messages of a channel that wait for their turn, or for the depth.
+ * More are refused, so that a peer cannot fill the memory.
+ * No honest peer gets there: after 483 adds and 483 ends it needs an answer.
+ */
+const MAX_WAITING = 1024;
+
 interface IOpeningQueue {
 	peer: string;
 	tail: Promise<void>;
@@ -442,6 +449,19 @@ export class FinalOpeningTransport {
 	/** Irrevocable wallet settlements survive peer disconnect, exit intent and chain spend. */
 	restoreFinalSettlements(id: string): void {
 		this.commitments.deliverLocked(id, true);
+	}
+
+	/** Keep a message until the depth is known, in the order of the wire. */
+	private awaitDepth(
+		connection: IOpeningConnection,
+		message: IFinalOpeningMessage
+	): void {
+		const deferred = connection.deferred ?? (connection.deferred = []);
+		if (deferred.length >= MAX_WAITING)
+			throw new Error(
+				'Too many final commitment messages awaiting funding depth'
+			);
+		deferred.push(message);
 	}
 
 	private resumeUpdates(id: string): void {
@@ -1089,7 +1109,7 @@ export class FinalOpeningTransport {
 		}
 		if (queue.peer !== peer)
 			throw new Error('Opening does not belong to this peer');
-		if (queue.pending >= 16)
+		if (queue.pending >= MAX_WAITING)
 			throw new Error('Too many pending opening messages');
 		const active = queue;
 		active.pending++;
@@ -1181,6 +1201,15 @@ export class FinalOpeningTransport {
 						deferred.push(message);
 						return;
 					}
+					// The stfu that starts a splice needs the depth as well. It keeps its
+					// place behind the updates that came before it.
+					if (
+						!this.confirmed.has(id) &&
+						this.splice.startsSplice(id, message.type)
+					) {
+						this.awaitDepth(connection, message);
+						return;
+					}
 					if (message.type === MessageType.TX_ABORT)
 						delete connection.deferredSplice;
 					if (message.type === MessageType.STFU && this.stfuCrossedOurs(id)) {
@@ -1213,12 +1242,7 @@ export class FinalOpeningTransport {
 							this.splice?.handles(id, message.type, message.payload)) ||
 						(opening.readyExchanged && updateMessage))
 				) {
-					const deferred = connection.deferred ?? (connection.deferred = []);
-					if (deferred.length >= 16)
-						throw new Error(
-							'Too many final commitment messages awaiting funding depth'
-						);
-					deferred.push(message);
+					this.awaitDepth(connection, message);
 					return;
 				}
 				if (replay) {
