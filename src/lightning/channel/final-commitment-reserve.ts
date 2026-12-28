@@ -27,18 +27,27 @@ export function finalFundingReserveSats(
 	);
 }
 
-/** Price the more expensive commitment: its holder trims at the lower dust limit. */
+/** The least payment that weighs on the more expensive commitment: its holder trims at the lower dust limit. */
+export function finalLeastUntrimmedMsat(terms: Policy): bigint {
+	return (
+		BigInt(
+			Math.min(terms.localDustLimitSatoshis, terms.remoteDustLimitSatoshis)
+		) * 1000n
+	);
+}
+
+export function finalUntrimmedCount(terms: Policy, htlcs: Amounts): number {
+	const least = finalLeastUntrimmedMsat(terms);
+	return htlcs.filter((h) => h.amountMsat >= least).length;
+}
+
+/** The price of the more expensive commitment. */
 export function finalFunderCostMsat(
 	terms: Policy,
 	htlcs: Amounts,
 	additionalUntrimmed = 0
 ): bigint {
-	const dust =
-		BigInt(
-			Math.min(terms.localDustLimitSatoshis, terms.remoteDustLimitSatoshis)
-		) * 1000n;
-	const count =
-		htlcs.filter((h) => h.amountMsat >= dust).length + additionalUntrimmed;
+	const count = finalUntrimmedCount(terms, htlcs) + additionalUntrimmed;
 	return (
 		(calculateCommitmentFee(terms.commitmentFeeratePerKw, count, true, true) +
 			ANCHOR_TOTAL_COST) *
@@ -97,10 +106,14 @@ export function finalSpliceWithdrawalSats(
 	terms: Policy,
 	localMsat: bigint,
 	htlcs: Amounts,
-	localIsOpener: boolean
+	localIsOpener: boolean,
+	additionalUntrimmed = 0
 ): bigint {
 	const free =
-		(localMsat - (localIsOpener ? finalFunderCostMsat(terms, htlcs) : 0n)) /
+		(localMsat -
+			(localIsOpener
+				? finalFunderCostMsat(terms, htlcs, additionalUntrimmed)
+				: 0n)) /
 		1000n;
 	let lower = 0n;
 	let upper = free;

@@ -436,6 +436,7 @@ export class Wallet {
 	public rbf: boolean;
 	public selectedFeeId: EFeeId;
 	public feeEstimationSource: TFeeEstimationSource;
+	public readonly estimateFeesOnRegtest: boolean;
 	public disableMessages: boolean;
 	public gapLimitOptions: TGapLimitOptions;
 	// Leveled diagnostic logger. Defaults to a console-backed logger at
@@ -464,6 +465,7 @@ export class Wallet {
 		rbf = false,
 		selectedFeeId = EFeeId.normal,
 		feeEstimationSource = 'auto',
+		estimateFeesOnRegtest = false,
 		disableMessages = false,
 		disableMessagesOnCreate = false,
 		disableRefreshOnCreate = false,
@@ -613,6 +615,7 @@ export class Wallet {
 		this.rbf = rbf;
 		this.selectedFeeId = selectedFeeId;
 		this.feeEstimationSource = feeEstimationSource;
+		this.estimateFeesOnRegtest = estimateFeesOnRegtest;
 		this.isRefreshing = false;
 		this.isSwitchingNetworks = false;
 		this.addressTypesToMonitor = addressTypesToMonitor;
@@ -5880,6 +5883,7 @@ export class Wallet {
 	 * - 'auto' (default): Electrum first, HTTP only when Electrum is
 	 *   disconnected or returns unusable values.
 	 * All remote-sourced rates are clamped to [1, MAX_FEE_RATE_SAT_PER_VBYTE].
+	 * On regtest they are made up, or with estimateFeesOnRegtest as 'electrum'.
 	 * @async
 	 * @returns {Promise<IOnchainFees>}
 	 */
@@ -5887,7 +5891,11 @@ export class Wallet {
 		network = this._network
 	): Promise<IOnchainFees> {
 		if (network === Network.regtest) {
-			return { ...defaultFeesShape, timestamp: Date.now() };
+			if (!this.estimateFeesOnRegtest) {
+				return { ...defaultFeesShape, timestamp: Date.now() };
+			}
+			const fees = await this.fetchFeeEstimatesFromElectrum();
+			return fees.isOk() ? fees.value : this.feeEstimates;
 		}
 		if (this.feeEstimationSource !== 'http') {
 			const electrumFees = await this.fetchFeeEstimatesFromElectrum();
@@ -5899,6 +5907,19 @@ export class Wallet {
 			}
 		}
 		return this.fetchFeeEstimatesFromHttp(network);
+	}
+
+	/**
+	 * The last fee estimates that a server gave, with their time, or null when
+	 * there are none: feeEstimates then holds the numbers a wallet starts with,
+	 * or the ones it makes up on regtest.
+	 * @returns {IOnchainFees | null}
+	 */
+	public lastFeeEstimates(): IOnchainFees | null {
+		return this.feeEstimates.timestamp === defaultFeesShape.timestamp ||
+			(this._network === Network.regtest && !this.estimateFeesOnRegtest)
+			? null
+			: this.feeEstimates;
 	}
 
 	/**

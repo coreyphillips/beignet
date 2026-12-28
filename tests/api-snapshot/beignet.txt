@@ -581,6 +581,7 @@ property IWallet.disableMessages?: boolean
 property IWallet.disableMessagesOnCreate?: boolean
 property IWallet.disableRefreshOnCreate?: boolean
 property IWallet.electrumOptions: { net: Net; tls: Tls; servers?: TServer | TServer[]; batchLimit?: number; batchDelay?: number; }
+property IWallet.estimateFeesOnRegtest?: boolean
 property IWallet.feeEstimationSource?: TFeeEstimationSource
 property IWallet.gapLimitOptions?: TGapLimitOptions
 property IWallet.id?: string
@@ -758,6 +759,7 @@ method Wallet.derivePublicNode(path: string): Result<bip32#BIP32Interface>
 property Wallet.disableMessages: boolean
 property Wallet.electrum: Electrum
 property Wallet.electrumOptions?: { net: Net; tls: Tls; servers?: TServer | TServer[]; batchLimit?: number; batchDelay?: number; }
+readonly property Wallet.estimateFeesOnRegtest: boolean
 method Wallet.exportDescriptors(): Result<IExportDescriptorsResponse>
 property Wallet.feeEstimates: IOnchainFees
 property Wallet.feeEstimationSource: TFeeEstimationSource
@@ -830,6 +832,7 @@ method Wallet.isUtxoFrozen(outpoint: IOutpoint): boolean
 method Wallet.isUtxoFrozen(txid: string, index: number): boolean
 method Wallet.isValid(mnemonic: string): boolean
 readonly property Wallet.isWatchOnly: boolean
+method Wallet.lastFeeEstimates(): IOnchainFees | null
 method Wallet.listAddressLabels(): TAddressLabels
 method Wallet.listFrozenUtxos(): IUtxo[]
 method Wallet.listImmatureUtxos(): IUtxo[]

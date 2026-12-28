@@ -116,6 +116,15 @@ import {
 	type IProfileClaims
 } from '../chain/asset-htlc-claims';
 import { finalDaemonForNode } from '../storage/final-daemon-admission';
+import { underMainnetRules } from '../storage/final-wallet-network';
+import {
+	finalOpeningFeerates,
+	type IOpeningFeerates
+} from '../channel/final-feerates';
+import {
+	FinalFeerateFollower,
+	type FinalFeerateEvent
+} from './final-feerate-follower';
 import { requireLegacyWallet } from '../storage/wallet-format-guard';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import {
@@ -625,7 +634,7 @@ import {
 import type { SpliceConflictRead } from '../chain/chain-watcher';
 import { signP2wpkhInput } from '../chain/sweep';
 import { isDuplicateBroadcastRejection } from '../chain/broadcast-rejection';
-import type { ISweepUneconomicChainAction } from '../chain/types';
+import type { IFeeEstimate, ISweepUneconomicChainAction } from '../chain/types';
 import {
 	satPerVbyteToSatPerKw,
 	MIN_FEERATE_PER_KW,
@@ -1674,6 +1683,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private readonly assetOpeningType: string;
 	/** A generation 6 wallet negotiates the plain final type through bit 463 only. */
 	private readonly conversionWallet: boolean;
+	/** Whether this is a final wallet's node under mainnet's rules. */
+	private readonly finalRules: boolean;
+	/** Only on a final wallet's node. */
+	private readonly feerateFollower?: FinalFeerateFollower;
 	/** Safety transition committer; null when the node persists nothing. */
 	private recovery: RecoveryManager | null = null;
 	/**
@@ -2739,6 +2752,27 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			completeAssetSpliceRecoveryHost(config.auxiliaryChannels?.dualFunding);
 		const conversionWallet = !!finalDaemon?.storage.supportsAssetConversion;
 		this.conversionWallet = conversionWallet;
+		this.finalRules = !!finalDaemon && underMainnetRules(finalDaemon.storage);
+		if (finalDaemon)
+			this.feerateFollower = new FinalFeerateFollower({
+				height: (): number => this.getCurrentBlockHeight(),
+				estimate: (): IFeeEstimate | null => this.lastFeeEstimate(),
+				feerates: (only): ReturnType<ChannelManager['finalFeerates']> =>
+					this.channelManager.finalFeerates(only).map((rate) =>
+						// A splice-in that was answered ok is choosing its coins.
+						this._spliceInSelections.has(rate.channelId)
+							? { ...rate, highestFeeratePerKw: undefined }
+							: rate
+					),
+				...(this.finalRules && {
+					update: (channelId, feeratePerKw): ChannelResult =>
+						this.channelManager.updateChannelFee(
+							Buffer.from(channelId, 'hex'),
+							feeratePerKw
+						)
+				}),
+				tell: (event): void => this.tellFinalFeerate(event)
+			});
 		// Bit 463 needs the whole conversion surface (#2151 step 3b).
 		const conversionHost =
 			!!finalDaemon?.storage.canConvertAssetChannels &&
@@ -7270,7 +7304,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			(channelId: Buffer): void => {
 				this.exchangeFinalPolicy(channelId);
 				setImmediate((): void => {
-					if (!this._destroyed) this.settleForwardsOwedUpstream(channelId);
+					if (this._destroyed) return;
+					this.settleForwardsOwedUpstream(channelId);
+					this.followFeeEstimate(channelId.toString('hex'));
 				});
 			}
 		);
@@ -15217,6 +15253,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** Far more than any node has opens in flight; a backstop, not a budget. */
 	private static readonly MAX_REQUESTED_FUNDING_FEE_RATES = 256;
 
+	/** The feerates of a private final opening under mainnet's rules. */
+	private finalOpeningRates(
+		named: Partial<IOpeningFeerates>
+	): IOpeningFeerates {
+		const rates = finalOpeningFeerates(
+			named,
+			this.lastFeeEstimate(),
+			Date.now()
+		);
+		if ('invalid' in rates) throw new InvalidChannelOpenError(rates.invalid);
+		if ('notReady' in rates)
+			throw new ChannelFundingUnavailableError(
+				ChannelFundingUnavailableCode.FEE_ESTIMATE_NOT_READY,
+				rates.notReady
+			);
+		return rates;
+	}
+
 	/**
 	 * Open a dual-funded (v2) channel with a peer.
 	 * Both peers can contribute funding to the channel.
@@ -15455,14 +15509,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			localPerCommitmentSeed: Buffer;
 		};
 		const localConfig = config.localConfig || DEFAULT_CHANNEL_CONFIG;
+		const feerates =
+			final && !params.dualFundedAssets && this.finalRules
+				? this.finalOpeningRates(params)
+				: {
+						fundingFeeratePerkw:
+							params.fundingFeeratePerkw ?? localConfig.feeratePerKw,
+						commitmentFeeratePerkw:
+							params.commitmentFeeratePerkw ?? localConfig.feeratePerKw
+				  };
 
 		const dualParams: import('../channel/dual-funding').IDualFundingParams = {
 			...(final ? { channelFlags: 0 } : {}),
 			fundingSatoshis: params.fundingSatoshis,
-			fundingFeeratePerkw:
-				params.fundingFeeratePerkw ?? localConfig.feeratePerKw,
-			commitmentFeeratePerkw:
-				params.commitmentFeeratePerkw ?? localConfig.feeratePerKw,
+			...feerates,
 			dustLimitSatoshis: localConfig.dustLimitSatoshis,
 			maxHtlcValueInFlightMsat: localConfig.maxHtlcValueInFlightMsat,
 			htlcMinimumMsat: localConfig.htlcMinimumMsat,
@@ -17536,6 +17596,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return this.channelManager.startAssetSplice(channelId, options);
 	}
 
+	/** Why a splice cannot have this feerate, or null. Under mainnet's rules a private final channel takes none below the relay floor. */
+	private spliceFeerateRefusal(
+		channelId: Buffer,
+		feeratePerKw: number
+	): string | null {
+		const floor =
+			this.finalRules &&
+			this.channelManager.finalUpdateStatus(channelId.toString('hex'));
+		return validateU32(feeratePerKw, 'fundingFeeratePerkw', {
+			min: floor ? MIN_FEERATE_PER_KW : 1,
+			max: MAX_SPLICE_FEERATE_PERKW
+		});
+	}
+
 	/**
 	 * Splice-in: add funds to an existing channel.
 	 * The channel must first be quiesced. This method handles quiescence
@@ -17563,10 +17637,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// splice_init carries funding_feerate_perkw as a u32. Refuse a bad one
 		// here: encoding happens AFTER the channel has moved to SPLICING and
 		// persisted, so a throw there leaves the channel wedged until restart.
-		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
-			min: 1,
-			max: MAX_SPLICE_FEERATE_PERKW
-		});
+		const feeErr = this.spliceFeerateRefusal(channelId, fundingFeeratePerkw);
 		if (feeErr) throw new InvalidSpliceError(feeErr);
 		if (fundingUtxos) {
 			const optsErr = validateUtxoSelectionOpts(fundingUtxos, 'fundingUtxos');
@@ -18267,10 +18338,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	} {
 		const cidErr = validateBuffer(channelId, 32, 'channelId');
 		if (cidErr) throw new InvalidSpliceError(cidErr);
-		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
-			min: 1,
-			max: MAX_SPLICE_FEERATE_PERKW
-		});
+		const feeErr = this.spliceFeerateRefusal(channelId, fundingFeeratePerkw);
 		if (feeErr) throw new InvalidSpliceError(feeErr);
 		const final = this.channelManager.finalUpdateStatus(
 			channelId.toString('hex')
@@ -18448,10 +18516,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// splice_init carries funding_feerate_perkw as a u32. Refuse a bad one
 		// here: encoding happens AFTER the channel has moved to SPLICING and
 		// persisted, so a throw there leaves the channel wedged until restart.
-		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
-			min: 1,
-			max: MAX_SPLICE_FEERATE_PERKW
-		});
+		const feeErr = this.spliceFeerateRefusal(channelId, fundingFeeratePerkw);
 		if (feeErr) throw new InvalidSpliceError(feeErr);
 		const destination = this._spliceOutDestination(destinationScript);
 
@@ -46783,7 +46848,45 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Keep the fee advisor warm so a (synchronous) force-close can resolve a live
 		// feerate for its commitment CPFP + time-sensitive HTLC txs (H2). Non-blocking.
 		this.warmFeeAdvisor();
+		this.followFeeEstimate();
 		this.emit('block:processed', blockHeight);
+	}
+
+	/** The estimate that private final channels go by: the one for 6 blocks. */
+	private lastFeeEstimate(): IFeeEstimate | null {
+		return this.feeEstimator?.lastEstimate?.(6) ?? null;
+	}
+
+	/**
+	 * Compare the feerate of every private final channel, or of one, with the
+	 * estimate, and under mainnet's rules move the ones this node pays for.
+	 * Never throws: the block's other work and a channel's return do not
+	 * depend on it.
+	 */
+	private followFeeEstimate(only?: string): void {
+		try {
+			this.feerateFollower?.look(only);
+		} catch (err) {
+			this.emitStructuredLog('fee', 'final_feerates_failed', {
+				message: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	private tellFinalFeerate(event: FinalFeerateEvent): void {
+		const { action, ...data } = event;
+		this.emitStructuredLog('fee', action, data);
+		const channel = `Commitment feerate of channel ${event.channelId}`;
+		if (event.action === 'final_update_withheld')
+			this.logger.warn(
+				`${channel} stays at ${event.feeratePerKw} sat/kw instead of ${event.to}: ` +
+					(event.error ??
+						`there is room for ${event.highestFeeratePerKw} at most`)
+			);
+		else if (event.action === 'final_feerate_far_below')
+			this.logger.warn(
+				`${channel}, ${event.feeratePerKw} sat/kw, has been under half the fee estimate of ${event.estimatePerKw} for ${event.blocks} blocks`
+			);
 	}
 
 	/**

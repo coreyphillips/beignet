@@ -95,7 +95,7 @@ await node.destroy();
 | `assetSplice?` | `boolean` | Enroll a fresh regtest wallet for asset channel splices. |
 | `assetSpliceRecovery?` | `boolean` | Enroll a fresh regtest wallet for revocable asset payouts across splices. |
 | `assetConversion?` | `boolean` | Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. |
-| `mainnetRulesOnRegtest?` | `boolean` | For tests on regtest: run the final wallet under the rules real blocks need, with regtest's difficulty as the floor. Refused on every other network. The wallet does not keep it, so each start needs it. |
+| `mainnetRulesOnRegtest?` | `boolean` | For tests on regtest: run the final wallet under the rules real blocks and fees need, with regtest's difficulty as the floor and the Electrum server's fee estimates. Refused on every other network. The wallet does not keep it, so each start needs it. |
 | `largeChannels?` | `boolean` | option_wumbo (large_channels, default false): advertise the bit and lift the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it. |
 | `autoBootstrap?` | `boolean` | Connect to DNS seed peers (BOLT 10) at startup (default false). |
 | `autoReconnect?` | `boolean` | Enable auto-reconnection to peers (default true) |
@@ -1586,7 +1586,7 @@ not repeat a 4xx unchanged.
 | `FORCE_CLOSE_FAILED` | Channels | 500 | Force close failed |
 | `ZERO_CONF_FAILED` | Channels | 500 | Zero-conf channel open failed |
 | `FUNDING_PROVIDER_REQUIRED` | Channels | 409 | The node has no funding provider able to serve this open or splice |
-| `FEE_ESTIMATE_NOT_READY` | Channels | 503 | The fee estimator has not delivered its first sample; retry shortly |
+| `FEE_ESTIMATE_NOT_READY` | Channels | 503 | The fee estimator has no sample to go by; retry shortly |
 | `SPLICING_NOT_NEGOTIATED` | Channels | 409 | `option_splice`/`option_quiesce` is missing on one side of the pair |
 | `SPLICE_REFUSED` | Channels | 409 | The channel exists but would not start the splice (state, peer, size) |
 | `SPLICE_BUSY` | Channels | 503 | The channel would splice but is held off by a state that ends on its own; retry the same request |
@@ -2011,6 +2011,12 @@ For a two-contributor asset opening, initialize both fresh regtest wallets with 
 
 
 Each original wallet saves its unilateral exit before sending funding witnesses. After the funding reaches the negotiated depth and the peers exchange `channel_ready`, `GET /channels` reports `NORMAL`. The daemon can then pay and receive invoices. It also forwards: a payment through this node to the peer of a plain final channel, or from that peer onward, is routed like an ordinary private channel's, by the alias this node sent in `channel_ready`. A node with no usable ordinary channel, such as a wallet behind its primary, puts a route hint for the channel in its invoices, with the fee and CLTV delta its peer sent it. The forwarding history lists these forwards. The channel's forwarding fee is the node's forwarding default; per-channel policies do not apply to it yet. Keep a confirmed wallet coin for fees: a forwarded payment's claim on the chain needs one. After restart it checks the funding and reestablishes with the peer before sending another update. A reorg that removes the necessary funding depth suspends payments.
+
+`feeratePerKw` in `GET /channels` is the rate of this node's current commitment. When it stays under half the fee estimate for 144 blocks, the node says so in its log once. With `mainnetRulesOnRegtest`, which is for tests, the feerates of a plain final channel follow the Electrum server's estimate for 6 blocks:
+
+- `POST /channel/open-v2` without `fundingFeeratePerkw` and `commitmentFeeratePerkw` takes both from the estimate, held between 253 and 125,000 sat/kw for the funding and between 253 and 2,500 for the commitment. With no estimate, one older than 2 hours or one above 500 sat/vB it answers 503 `FEE_ESTIMATE_NOT_READY`; a request that names `fundingFeeratePerkw` (253 to 250,000) goes ahead.
+- The side that opened the channel sends `update_fee` when the estimate is a quarter or more away from the commitment's rate, at most once in 6 blocks and only as far as its balance has room. It also keeps room for the fee of two more payments at up to twice the rate, which `maxSendableSats` leaves out.
+- An opening whose commitment feerate is outside 253 to 100,000 sat/kw or whose funding feerate is below 253 is refused, and so is a splice below 253.
 
 Use the ordinary splice-in and splice-out commands to change the channel capacity. Both parties retain enforceable commitments for the old and new funding while the splice awaits matching locks. Ordinary payments during that interval commit to each live funding outpoint. The daemon supports one pending splice per channel. It declines fee replacement during opening and splicing. Once both peers lock the new funding at the negotiated depth, subsequent updates spend the new outpoint. If a peer discards an unsigned splice on disconnect, the original wallet releases its selected inputs and a retry uses new funding keys.
 

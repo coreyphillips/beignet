@@ -1,5 +1,6 @@
 import { Transaction } from 'bitcoinjs-lib';
 import type { BIP32Interface } from 'bip32';
+import { MIN_FEERATE_PER_KW } from '../chain/types';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { MessageType as M } from '../message/types';
 import { encodeStfuMessage, decodeStfuMessage } from '../message/stfu';
@@ -54,6 +55,7 @@ import {
 	finalChannelKeys,
 	finalNetworkOf,
 	finalNodeKeys,
+	underMainnetRules,
 	type IFinalWalletNetwork
 } from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
@@ -93,6 +95,10 @@ export class FinalSpliceSession {
 			throw new Error('Splice requires a quiescent commitment ledger');
 		return s;
 	}
+	/** Refused on both sides under mainnet's rules: a splice that no node relays holds the channel. */
+	private belowRelay(feerate: number): boolean {
+		return underMainnetRules(this.store) && feerate < MIN_FEERATE_PER_KW;
+	}
 	private append(event: FinalSpliceEvent) {
 		const head = this.journal.read<FinalSpliceEvent>('splice', this.idHex);
 		finalSpliceAttempts(this.idHex, [...head.records, event]);
@@ -113,6 +119,10 @@ export class FinalSpliceSession {
 		)
 			throw new Error('Channel is busy or closing');
 		const snapshot = this.snapshot;
+		if (initiator && this.belowRelay(plan.feerate))
+			throw new Error(
+				`Splice feerate ${plan.feerate} sat/kw is below ${MIN_FEERATE_PER_KW}`
+			);
 		if (
 			!Number.isSafeInteger(plan.feerate) ||
 			plan.feerate < 1 ||
@@ -369,6 +379,7 @@ export class FinalSpliceSession {
 					a.intent.initiator ||
 					!lastSpliceWire(a, true, M.STFU) ||
 					!p.fundingFeeratePerkw ||
+					this.belowRelay(p.fundingFeeratePerkw) ||
 					p.fundingFeeratePerkw > MAX_SPLICE_FEERATE_PERKW ||
 					p.lockDepth ||
 					p.requireConfirmedInputs ||

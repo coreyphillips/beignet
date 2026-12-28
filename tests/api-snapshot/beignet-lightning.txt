@@ -158,6 +158,10 @@ property IFinalCommitmentView.keys: channel.ICommitmentKeys
 property IFinalCommitmentView.outputMap: script.ICommitmentTxResult['outputMap']
 property IFinalCommitmentView.toSelfDelay: number
 property IFinalCommitmentView.tx: bitcoinjs-lib#Transaction
+unexported interface IFinalFeerate
+property IFinalFeerate.channelId: string
+property IFinalFeerate.feeratePerKw: number
+property IFinalFeerate.highestFeeratePerKw?: number
 unexported interface IFinalFundingReference
 property IFinalFundingReference.fundingOutputIndex: number
 property IFinalFundingReference.fundingTxHex: string
@@ -961,6 +965,7 @@ method chain.ElectrumBackend.getConsecutiveFailures(): number
 method chain.ElectrumBackend.getScriptHashHistory(scriptHash: string): Promise<Array<{ txid: string; height: number; }>>
 method chain.ElectrumBackend.getTransaction(txid: string): Promise<Buffer>
 method chain.ElectrumBackend.getTransactionMerkleProof(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
+method chain.ElectrumBackend.lastEstimate(targetBlocks: number): chain.IFeeEstimate | null
 method chain.ElectrumBackend.listUnspent(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
 method chain.ElectrumBackend.notifyNewBlock(height: number): void
 property chain.ElectrumBackend.onFailoverNeeded: ((consecutiveFailures: number) => void | Promise<void>) | null
@@ -1125,6 +1130,9 @@ property chain.IFeeBumpAndBroadcastChainAction.taprootAnchorMerkleRoot?: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.taprootAnchorScript?: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.tx: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.type: chain.ChainActionType.FEE_BUMP_AND_BROADCAST
+interface chain.IFeeEstimate
+property chain.IFeeEstimate.satPerVbyte: number
+property chain.IFeeEstimate.timestamp: number
 interface chain.IFundingSpendScan
 property chain.IFundingSpendScan.expectedSpendTxid?: string
 property chain.IFundingSpendScan.outputIndex: number
@@ -1773,6 +1781,7 @@ method channel.ChannelManager.fforSetupTimeout(channelId: Buffer): channel.Chann
 method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
+method channel.ChannelManager.finalFeerates(only?: string): IFinalFeerate[]
 method channel.ChannelManager.finalFulfilUndelivered(id: string, htlcId: bigint): boolean
 method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
@@ -6910,6 +6919,7 @@ property node.IFeeBumpSelectionOpts.replacementInputs?: readonly { txid: string;
 property node.IFeeBumpSelectionOpts.sponsorCoins?: 'first' | 'never'
 interface node.IFeeEstimator
 method node.IFeeEstimator.estimateFee(targetBlocks: number): Promise<number>
+method node.IFeeEstimator.lastEstimate?(targetBlocks: number): chain.IFeeEstimate | null
 interface node.IFinalSponsorStatus
 property node.IFinalSponsorStatus.coinSatoshis: bigint
 property node.IFinalSponsorStatus.needed: number

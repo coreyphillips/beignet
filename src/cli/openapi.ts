@@ -5143,7 +5143,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						},
 						'503': {
 							description:
-								'FEE_ESTIMATE_NOT_READY: the estimator has not sampled yet, retry shortly'
+								'FEE_ESTIMATE_NOT_READY: the estimator has no sample to go by, retry shortly or name fundingFeeratePerkw'
 						}
 					}
 				}

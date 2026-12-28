@@ -25,6 +25,7 @@ import type {
 import type { FeatureFlags } from '../features/flags';
 import type { IStorageBackend, IInvoiceInfo } from '../storage/types';
 import type { IChainBackend } from '../chain/chain-watcher';
+import type { IFeeEstimate } from '../chain/types';
 import type { ILogger } from '../../logger';
 import type { IPerChannelKeys } from '../channel/channel-manager';
 import type { SignerFactory } from '../keys/signer';
@@ -66,6 +67,12 @@ export interface IResourceConfig {
 export interface IFeeEstimator {
 	/** Estimate fee in sat/vByte for a given confirmation target. Returns -1 if unavailable. */
 	estimateFee(targetBlocks: number): Promise<number>;
+	/**
+	 * The estimate that the estimator holds now, without asking anyone, or null
+	 * when it has had none. Private final channels under mainnet's rules take
+	 * their feerates from here, and an estimator without it counts as none.
+	 */
+	lastEstimate?(targetBlocks: number): IFeeEstimate | null;
 }
 
 /** Ceiling for estimator-supplied feerates fed into LN operations (sat/vB).
@@ -2454,7 +2461,11 @@ export enum ChannelFundingUnavailableCode {
 	FUNDING_PROVIDER_REQUIRED = 'FUNDING_PROVIDER_REQUIRED',
 	/** Spendable balance cannot cover the funding fee. */
 	INSUFFICIENT_BALANCE = 'INSUFFICIENT_BALANCE',
-	/** The estimator has not delivered a sample yet; a retry succeeds. */
+	/**
+	 * The estimator has not delivered a sample yet; a retry succeeds. A private
+	 * final opening under mainnet's rules is also refused with this when the
+	 * last sample is too old or too high to go by.
+	 */
 	FEE_ESTIMATE_NOT_READY = 'FEE_ESTIMATE_NOT_READY',
 	/** No such channel on this node. */
 	CHANNEL_NOT_FOUND = 'CHANNEL_NOT_FOUND'

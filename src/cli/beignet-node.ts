@@ -556,8 +556,9 @@ export interface BeignetNodeOptions
 	assetConversion?: boolean;
 	/**
 	 * For tests on regtest: run the final wallet under the rules real blocks
-	 * need, with regtest's difficulty as the floor. Refused on every other
-	 * network. The wallet does not keep it, so each start needs it.
+	 * and fees need, with regtest's difficulty as the floor and the Electrum
+	 * server's fee estimates. Refused on every other network. The wallet does
+	 * not keep it, so each start needs it.
 	 */
 	mainnetRulesOnRegtest?: boolean;
 	/**
@@ -4129,6 +4130,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			...(opts.feeEstimationSource
 				? { feeEstimationSource: opts.feeEstimationSource }
 				: {}),
+			...(opts.mainnetRulesOnRegtest ? { estimateFeesOnRegtest: true } : {}),
 			electrumOptions: {
 				net: nodeNet(),
 				tls: walletTls,
@@ -15737,6 +15739,21 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 	// ─────────────── Dual-Funding (v2 Channels) ───────────────
 
+	/** An opening refused for want of a usable fee estimate asks for one, so that trying again shortly finds it. */
+	private openOrRefuse<T>(run: () => T): T {
+		try {
+			return fundingOrRefuse(run);
+		} catch (err) {
+			// Forced: by itself the wallet asks once a minute at most.
+			if (
+				err instanceof BeignetError &&
+				err.code === BeignetErrorCode.FEE_ESTIMATE_NOT_READY
+			)
+				void this.wallet.updateFeeEstimates(true).catch(() => undefined);
+			throw err;
+		}
+	}
+
 	openChannelV2(
 		peerPubkey: string,
 		params: {
@@ -15835,7 +15852,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				);
 			}
 		}
-		const channel = fundingOrRefuse(() =>
+		const channel = this.openOrRefuse(() =>
 			this.node.openChannelV2(peerPubkey, {
 				fundingSatoshis: BigInt(params.amountSats),
 				...(params.dualFundedAssets === undefined

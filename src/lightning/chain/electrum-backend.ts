@@ -6,6 +6,7 @@
 import type { IChainBackend } from './chain-watcher';
 import { ChainBackendUnavailableError } from './chain-watcher';
 import type { IFeeEstimator } from '../node/types';
+import type { IFeeEstimate } from './types';
 import type { Electrum } from '../../electrum';
 import {
 	AssetSpliceTipChangedError,
@@ -52,6 +53,12 @@ function buildsOn(hex: unknown, hash: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+/** The wallet's fee tier for a confirmation target. */
+function feeTier(targetBlocks: number): 'fast' | 'normal' | 'slow' {
+	if (targetBlocks <= 2) return 'fast';
+	return targetBlocks <= 6 ? 'normal' : 'slow';
 }
 
 /**
@@ -811,13 +818,20 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			if (!wallet) return -1;
 			const fees = wallet.feeEstimates;
 			if (!fees) return -1;
-			// Map target blocks to fee tier: <=2 = fast, <=6 = normal, >6 = slow
-			if (targetBlocks <= 2) return fees.fast > 0 ? fees.fast : -1;
-			if (targetBlocks <= 6) return fees.normal > 0 ? fees.normal : -1;
-			return fees.slow > 0 ? fees.slow : -1;
+			const rate = fees[feeTier(targetBlocks)];
+			return rate > 0 ? rate : -1;
 		} catch {
 			return -1;
 		}
+	}
+
+	/** The wallet's last estimate for a confirmation target that a server gave. */
+	lastEstimate(targetBlocks: number): IFeeEstimate | null {
+		const fees = this.electrum.wallet?.lastFeeEstimates();
+		const satPerVbyte = fees?.[feeTier(targetBlocks)] ?? 0;
+		return fees && satPerVbyte > 0
+			? { satPerVbyte, timestamp: fees.timestamp }
+			: null;
 	}
 
 	async broadcastTransaction(rawTxHex: string): Promise<string> {
