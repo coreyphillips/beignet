@@ -149,21 +149,24 @@ const sinkPeers = {
 /**
  * Side i loses power at its `nth` write of the channel from now on: when
  * the signer's file has it and the wallet's has not, or right after both
- * have it. Nothing this side does later goes out or is kept.
+ * have it. Nothing this side does later goes out or is kept. `slots` says
+ * which writes count: those of its updates, and those of its splices if asked.
  */
 export function losePowerAt(
 	p: IConversionPair,
 	i: 0 | 1,
 	nth: number,
-	where: 'between the two files' | 'after both'
+	where: 'between the two files' | 'after both',
+	slots: readonly ('update/' | 'splice/')[] = ['update/']
 ): { lost: boolean } {
 	const store = p.stores[i] as unknown as {
 		openingAuthority: FinalOpeningAuthority;
 		updateFinalLedger(...args: unknown[]): unknown;
+		finalJournal(): { append(...args: unknown[]): unknown };
 	};
 	const signer = store.openingAuthority;
 	const write = signer.commitLifecycleEntry.bind(signer);
-	const change = store.updateFinalLedger.bind(store);
+	const journal = store.finalJournal.bind(store);
 	const power = { lost: false };
 	let writes = 0;
 	const off = (): never => {
@@ -175,16 +178,24 @@ export function losePowerAt(
 	signer.commitLifecycleEntry = (slot, value): void => {
 		if (power.lost) off();
 		write(slot, value);
-		if (!slot.startsWith('update/')) return;
+		if (!slots.some((of): boolean => slot.startsWith(of))) return;
 		writes++;
 		if (where === 'between the two files' && writes === nth) off();
 	};
-	store.updateFinalLedger = (...args): unknown => {
-		if (power.lost) off();
-		const before = writes;
-		const result = change(...args);
-		if (where === 'after both' && before < nth && writes >= nth) off();
-		return result;
+	const upTo =
+		(change: (...args: unknown[]) => unknown) =>
+		(...args: unknown[]): unknown => {
+			if (power.lost) off();
+			const before = writes;
+			const result = change(...args);
+			if (where === 'after both' && before < nth && writes >= nth) off();
+			return result;
+		};
+	store.updateFinalLedger = upTo(store.updateFinalLedger.bind(store));
+	store.finalJournal = (): ReturnType<typeof journal> => {
+		const made = journal();
+		made.append = upTo(made.append.bind(made));
+		return made;
 	};
 	return power;
 }

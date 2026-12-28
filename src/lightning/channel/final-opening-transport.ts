@@ -35,8 +35,7 @@ import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate'
 import {
 	finalChannelKeys,
 	finalNetworkOf,
-	finalNodeKeys,
-	underMainnetRules
+	finalNodeKeys
 } from '../storage/final-wallet-network';
 import type { IChannelManagerConfig } from './channel-manager';
 import {
@@ -316,17 +315,13 @@ export class FinalOpeningTransport {
 	}
 
 	/**
-	 * Whether the peer's stfu crossed a fee update of ours on the way. The peer
+	 * Whether the peer's stfu crossed an update of ours on the way. The peer
 	 * takes no update while its splice waits, so only a new connection brings
 	 * the round to its end. It ends that splice too, and the peer starts it again.
 	 */
 	private stfuCrossedOurs(id: string): boolean {
 		const { storage } = this.runtime;
-		if (!underMainnetRules(storage)) return false;
-		const pending = storage.loadFinalUpdateStatus(id)?.pending;
-		return (
-			pending?.direction === 'local' && pending.type === MessageType.UPDATE_FEE
-		);
+		return storage.loadFinalUpdateStatus(id)?.pending?.direction === 'local';
 	}
 
 	initiateShutdown(id: string, script: Buffer): void {
