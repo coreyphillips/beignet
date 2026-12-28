@@ -5,6 +5,7 @@
  */
 import { expect } from 'chai';
 import { MessageType } from '../../src/lightning/message/types';
+import type { LightningNode } from '../../src/lightning/node/lightning-node';
 import type { IStructuredLog } from '../../src/lightning/node/types';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { conversionInit } from './helpers/conversion-managers';
@@ -114,6 +115,28 @@ describe('A plain final channel between two nodes under the rules', function () 
 		expect(updates()).to.deep.equal([0]);
 		expect(rates()).to.deep.equal([253, 253]);
 		expect(live.nodes.map((n): string[] => n.errors)).to.deep.equal([[], []]);
+	});
+
+	it('waits while a splice-in that was answered ok chooses its coins', async () => {
+		const { live, id, ours, updates } = await opened();
+		const node = live.nodes[0].node as unknown as Pick<
+			LightningNode,
+			'spliceIn'
+		> & { fundingProvider: object };
+		let none!: (error: Error) => void;
+		Object.assign(node.fundingProvider, {
+			selectSpliceInputs: () => new Promise((_, fail) => (none = fail)),
+			resolveFinalSpliceInputs: (): void => undefined
+		});
+		expect(node.spliceIn(id, 10_000n, 1000)).to.include({ ok: true });
+		await live.pump();
+		ours.satPerVbyte = 5;
+		await mineOnBoth(live);
+		expect(updates()).to.deep.equal([]);
+		none(new Error('No coins'));
+		await live.pump();
+		await mineOnBoth(live);
+		expect(updates()).to.deep.equal([0]);
 	});
 
 	it('without the rules keeps the rate it opened with', async () => {

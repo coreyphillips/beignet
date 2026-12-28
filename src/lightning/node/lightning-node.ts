@@ -2758,7 +2758,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				height: (): number => this.getCurrentBlockHeight(),
 				estimate: (): IFeeEstimate | null => this.lastFeeEstimate(),
 				feerates: (only): ReturnType<ChannelManager['finalFeerates']> =>
-					this.channelManager.finalFeerates(only),
+					this.channelManager.finalFeerates(only).map((rate) =>
+						// A splice-in that was answered ok is choosing its coins.
+						this._spliceInSelections.has(rate.channelId)
+							? { ...rate, highestFeeratePerKw: undefined }
+							: rate
+					),
 				...(this.finalRules && {
 					update: (channelId, feeratePerKw): ChannelResult =>
 						this.channelManager.updateChannelFee(

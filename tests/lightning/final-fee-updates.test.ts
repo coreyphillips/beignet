@@ -15,6 +15,7 @@ import {
 	outcome
 } from './helpers/conversion-lock';
 import {
+	agreeOnTerms,
 	conversionInit,
 	startConversion,
 	track,
@@ -405,16 +406,34 @@ describe('A fee update of a plain final channel', function () {
 	});
 
 	describe('and a conversion', () => {
-		it('that the acceptor starts at the same moment: the update goes through', async () => {
+		it('that the acceptor starts at the same moment: the update goes through, and the attempt ends', async () => {
 			const p = await ratedPair(s);
+			agreeOnTerms(p);
+			const from = p.link.sent.length;
+			// The update is on the way until the terms are too.
+			p.link.hold((m): boolean => m.from === p.opener);
+			expect(setRate(p, 1000)).to.include({ ok: true });
 			const start = track(
 				startConversion(p.managers[p.acceptor], p.channelId, {
 					reference: Buffer.alloc(8, 0x31)
 				})
 			);
-			expect(setRate(p, 1000)).to.include({ ok: true });
+			await settleLong(p);
+			expect(wire(p, from)).to.deep.equal([
+				'opener UPDATE_FEE',
+				'opener COMMITMENT_SIGNED',
+				'acceptor conversion_terms',
+				'opener conversion_reply'
+			]);
+			p.link.clearRules();
+			p.link.release();
 			await settleLong(p);
 			expect(start.settled).to.equal(true);
+			expect(start.error).to.equal(undefined);
+			expect(rowOf(p, p.acceptor).conversion).to.include({
+				state: 'withdrawn',
+				reason: 'Asset conversion requires a quiescent channel'
+			});
 			expectAgreed(p, 1000);
 			await payBothWays(p);
 		});
