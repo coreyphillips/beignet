@@ -17,6 +17,7 @@ import {
 	agreeOnTerms,
 	conversionInit,
 	startConversion,
+	STUB_COIN,
 	track,
 	type IConversionPair,
 	type WireMatch
@@ -53,7 +54,10 @@ describe('A fee update of a plain final channel', function () {
 	beforeEach((): void => {
 		s = scratch('final-fee-');
 	});
-	afterEach((): void => s.release());
+	afterEach((): void => {
+		STUB_COIN.salt = '';
+		s.release();
+	});
 
 	/** The messages since `from`, as `<opener|acceptor> <name>`. */
 	const wire = (p: IRatedPair, from = 0): string[] =>
