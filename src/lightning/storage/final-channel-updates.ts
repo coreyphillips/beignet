@@ -455,6 +455,23 @@ function openerCanPay(ctx: IFinalUpdateContext, book: Funds): boolean {
 		finalFunderCostMsat(termsFor(ctx, book), publicHtlcs(book))
 	);
 }
+/** A book at the highest rate that a commitment still to be signed can have. */
+function atHighestRate(
+	ctx: IFinalUpdateContext,
+	s: IFinalLedgerState,
+	book: Funds
+): Funds {
+	const underWay = s.waiting
+		.filter((u) => u.type === MessageType.UPDATE_FEE)
+		.map((u) => decodeUpdateFeeMessage(Buffer.from(u.payload, 'hex')));
+	return {
+		...book,
+		feeratePerKw: Math.max(
+			termsFor(ctx, s.locked).commitmentFeeratePerKw,
+			...underWay.map((fee) => fee.feeratePerKw)
+		)
+	};
+}
 /** The highest feerate that this side has the room to set, as the one that pays the fee. */
 function highestSettable(ctx: IFinalUpdateContext, book: Funds): number {
 	const { terms, updateLimits } = ctx.nonces.session!;
@@ -568,10 +585,12 @@ export function stageFinalLedgerUpdate(
 			'HTLC would spend the channel reserve'
 		);
 		// The opener pays for every untrimmed HTLC. One of ours leaves it its
-		// reserve; one of the peer may have crossed ours, and the reserve pays.
+		// reserve, and can be signed before a lower rate of the opener holds; one
+		// of the peer may have crossed ours, and the reserve pays.
 		protocol(
 			dir === 'local' && !ctx.candidate.isInitiator
-				? BigInt(book.peer) >= reservation(ctx, book, 'peer')
+				? BigInt(book.peer) >= reservation(ctx, book, 'peer') &&
+						openerCanPay(ctx, atHighestRate(ctx, s, book))
 				: openerCanPay(ctx, book),
 			'Opener cannot fund the additional HTLC commitment cost'
 		);

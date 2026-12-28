@@ -382,4 +382,42 @@ describe('Payments that cross on a plain final channel', function () {
 			expect(p.errors).to.deep.equal([[], []]);
 		});
 	});
+
+	// Until the opener's signature is here, the commitment that the acceptor
+	// signs next still has the old rate.
+	for (const [rates, theirs] of [
+		[[2500], 2],
+		[[2500, 10_000], 0]
+	] as const) {
+		const rate = rates[rates.length - 1];
+		it(`one more, offered while a fall from ${rate} is on its way, waits until the opener can pay for it`, async () => {
+			const p = await ratedPair(s, { rules: NONE });
+			for (const to of rates) {
+				expect(setRate(p, to)).to.include({ ok: true });
+				await p.settle();
+			}
+			const sent = cross(p, theirs);
+			await p.settle();
+			expectAgreed(p, rate, 1 + theirs);
+			// All that follows the update, in its order.
+			p.link.hold(
+				(m): boolean => m.from === p.opener && m.name !== 'UPDATE_FEE'
+			);
+			expect(setRate(p, 253)).to.include({ ok: true });
+			await p.settle();
+			expect(status(p, p.acceptor).pending).to.not.equal(null);
+			const early = offer(p, p.acceptor);
+			p.link.clearRules();
+			p.link.release();
+			await settleLong(p);
+			expect(p.errors).to.deep.equal([[], []]);
+			expect(early.error).to.match(/cannot fund the additional HTLC/);
+			expectAgreed(p, 253, 1 + theirs);
+			sent.push({ to: p.opener, ...offer(p, p.acceptor) });
+			await p.settle();
+			expectAgreed(p, 253, 2 + theirs);
+			await finish(p, sent);
+			expectAgreed(p, 253);
+		});
+	}
 });
