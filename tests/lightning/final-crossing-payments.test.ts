@@ -2,8 +2,8 @@
  * Payments of the two sides of a plain final channel that cross on the wire.
  * Its opener pays the commitment's fee for each of them, and neither side can
  * count the other's when it sends its own. The other side holds the opener to
- * its reserve without the payments that the opener has not acknowledged, so
- * their fee comes out of that reserve, and both go through.
+ * its reserve without its own payments that are still under way, so their fee
+ * comes out of that reserve, and both go through.
  */
 import { expect } from 'chai';
 import { sha256 } from '../../src/lightning/crypto/provider';
@@ -171,14 +171,14 @@ describe('Payments that cross on a plain final channel', function () {
 	});
 
 	describe('are not an excuse for an opener that knew better', () => {
-		/** The opener's own ledger would refuse it. */
-		const force = (p: IRatedPair, amountMsat: bigint): void =>
+		/** The opener's own ledger would refuse it, or has not heard of it. */
+		const force = (p: IRatedPair, amountMsat: bigint, nth = 0n): void =>
 			p.link.inject(
 				p.opener,
 				MessageType.UPDATE_ADD_HTLC,
 				encodeUpdateAddHtlcMessage({
 					channelId: p.channelId,
-					id: status(p).nextLocalHtlcId,
+					id: status(p).nextLocalHtlcId + nth,
 					amountMsat,
 					paymentHash: sha256(Buffer.alloc(32, 0x77)),
 					cltvExpiry: PAIR_HEIGHT + 200,
@@ -191,47 +191,49 @@ describe('Payments that cross on a plain final channel', function () {
 			it(`with nothing on the way, ${
 				rules === BOTH ? 'under' : 'without'
 			} the rules`, async () => {
-				const least = BigInt(RESERVE + commitmentCost(253, 1)) * 1000n;
-				for (const [more, closed] of [
-					[0n, false],
-					[1n, true]
-				] as const) {
-					const p = await ratedPair(s, { rules });
-					force(p, 90_000_000n - least + more);
-					await p.settle();
-					expect(closedByForce(p)).to.equal(closed);
-					if (closed) expect(p.errors[p.acceptor].join()).to.match(SPENDS);
-				}
+				for (const parts of [1n, 2n])
+					for (const [more, closed] of [
+						[0n, false],
+						[1n, true]
+					] as const) {
+						const p = await ratedPair(s, { rules });
+						const least = RESERVE + commitmentCost(253, Number(parts));
+						for (let n = 1n; n < parts; n++) force(p, 1_000_000n, n - 1n);
+						force(
+							p,
+							90_000_000n -
+								BigInt(least) * 1000n -
+								(parts - 1n) * 1_000_000n +
+								more,
+							parts - 1n
+						);
+						await p.settle();
+						expect(closedByForce(p), `${parts} ${more}`).to.equal(closed);
+						if (closed) expect(p.errors[p.acceptor].join()).to.match(SPENDS);
+					}
 			});
 
-		it('with a payment on the way that it has acknowledged, before the acceptor holds it signed', async () => {
-			for (const acknowledged of [false, true]) {
+		it('with a payment of the acceptor that it has signed for', async () => {
+			for (const signed of [false, true]) {
 				const p = await ratedPair(s, { rules: NONE });
 				const most = status(p).spendableOutboundMsat;
-				p.link.hold(
-					(m): boolean =>
-						m.from === p.opener &&
-						(m.name === 'COMMITMENT_SIGNED' ||
-							(!acknowledged && m.name === 'REVOKE_AND_ACK'))
-				);
+				if (!signed) p.link.hold({ from: p.opener, name: 'COMMITMENT_SIGNED' });
 				expect(offer(p, p.acceptor).error).to.equal(undefined);
 				await p.settle();
-				expect(status(p, p.acceptor).pending).to.not.equal(null);
 				expect(status(p).spendableOutboundMsat < most).to.equal(true);
 				force(p, most);
 				await p.settle();
-				expect(closedByForce(p), String(acknowledged)).to.equal(acknowledged);
-				if (acknowledged) expect(p.errors[p.acceptor].join()).to.match(SPENDS);
+				expect(closedByForce(p), String(signed)).to.equal(signed);
+				if (signed) expect(p.errors[p.acceptor].join()).to.match(SPENDS);
 			}
 		});
 
-		it('with an update to a rate that it could not pay on what it had acknowledged', async () => {
+		it('with an update to a rate that it cannot pay for what both have', async () => {
 			for (const [openerSats, closed] of [
 				[RESERVE + commitmentCost(2000, 1), false],
 				[RESERVE + commitmentCost(2000, 1) - 1, true]
 			] as const) {
 				const p = await ratedPair(s, { openerSats, rules: NONE });
-				p.link.hold({ from: p.opener, name: 'COMMITMENT_SIGNED' });
 				expect(offer(p, p.acceptor).error).to.equal(undefined);
 				await p.settle();
 				const payload = Buffer.alloc(36);
@@ -247,6 +249,44 @@ describe('Payments that cross on a plain final channel', function () {
 			}
 		});
 	});
+
+	// After a reconnect the opener sends an update again behind a revocation that
+	// it gave later, so the acceptor cannot tell that the two had crossed.
+	for (const again of ['payment', 'rate'] as const)
+		for (const order of ORDERS)
+			it(`are no reason to close when the opener's ${again} is sent again after a reconnect, ${order[0]} first`, async () => {
+				const rate = again === 'rate' ? 2000 : 253;
+				const p = await ratedPair(s, {
+					rules: NONE,
+					openerSats:
+						5000 +
+						RESERVE +
+						commitmentCost(rate, 1) +
+						(again === 'rate' ? 50 : 5000)
+				});
+				const sent: ISent[] = order.map((from) => ({
+					to: p[from === 'opener' ? 'acceptor' : 'opener'],
+					...offer(p, p[from], from === 'opener' ? 5_000_000n : 1_000_000n)
+				}));
+				// It waits for the round, and the opener knows of no payment to it.
+				if (again === 'rate') expect(setRate(p, rate)).to.include({ ok: true });
+				else
+					sent.push({
+						to: p.acceptor,
+						...offer(p, p.opener, status(p).spendableOutboundMsat)
+					});
+				for (const { error } of sent) expect(error).to.equal(undefined);
+				await p.link.flush(4);
+				p.link.lose();
+				p.disconnect();
+				await p.reconnect();
+				await p.settle();
+				expect(p.errors).to.deep.equal([[], []]);
+				expectAgreed(p, rate, sent.length);
+				expect(over(p), 'paid out of the reserve').to.be.below(0);
+				await finish(p, sent);
+				expectAgreed(p, rate);
+			});
 
 	for (const role of ['opener', 'acceptor'] as const)
 		for (const where of ['between the two files', 'after both'] as const)

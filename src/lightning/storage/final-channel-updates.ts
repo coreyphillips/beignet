@@ -433,15 +433,20 @@ function keptFromOurs(ctx: IFinalUpdateContext, book: Funds, ours = 0): bigint {
 }
 /**
  * The funds that the sender of an update is held to its reserve on. BOLT 2 asks
- * it to count the update on its own commitment transaction, so a peer answers
- * for its own updates and for ours that it has revoked for. It could not know
- * of one that is still on its way.
+ * it to count the update on its own commitment transaction, which has none of
+ * the other side's that it had not heard of. So a peer answers for its own
+ * updates and for what both sides have, not for ours that are under way. Nor
+ * for one that it has revoked for: after a reconnect it sends its updates again
+ * behind that revocation, the ones from before it too.
  */
 function senderFunds(s: IFinalLedgerState, update: WireUpdate): Funds {
-	const known =
-		update.direction === 'local' ? s.waiting : forCommit(s, 'local');
-	// Unlocked removals never increase the sender's available balance.
-	return applyFunds(s.locked, [...known.filter(affectsAvailableFunds), update]);
+	const known = s.waiting.filter(
+		(u) =>
+			// Unlocked removals never increase the sender's available balance.
+			affectsAvailableFunds(u) &&
+			(u.direction === 'peer' || update.direction === 'local')
+	);
+	return applyFunds(s.locked, [...known, update]);
 }
 /** Whether the opener can pay for all of a book, out of its reserve if it has to. */
 function openerCanPay(ctx: IFinalUpdateContext, book: Funds): boolean {
