@@ -3886,7 +3886,7 @@ method directFunding.DfRelayLaneFactory.destroy(): void
 method directFunding.DfRelayLaneFactory.open(descriptor: directFunding.DfTransportDescriptor, ctx: directFunding.IDfOpenContext): Promise<directFunding.IDfTransport | null>
 get directFunding.DfRelayLaneFactory.openLaneCount(): number
 readonly property directFunding.DfRelayLaneFactory.type = directFunding.DfTransportType.LSP_RELAY
-type directFunding.DfTransportDescriptor = directFunding.IDfDirectPeerTransport | directFunding.IDfOnionTransport | directFunding.IDfRelayTransport | directFunding.IDfUnknownTransport
+type directFunding.DfTransportDescriptor = directFunding.IDfDirectPeerTransport | directFunding.IDfOnionTransport | directFunding.IDfRelayTransport | directFunding.IDfIrohOnionTransport | directFunding.IDfIrohRelayTransport | directFunding.IDfUnknownTransport
 type directFunding.DfTransportLog = (action: string, data: Record<string, unknown>) => void
 class directFunding.DfTransportRegistry
 constructor directFunding.DfTransportRegistry(log?: directFunding.DfTransportLog, peerView?: directFunding.IDfRegistryPeerView)
@@ -3899,6 +3899,8 @@ method directFunding.DfTransportRegistry.run<T>(transports: readonly directFundi
 method directFunding.DfTransportRegistry.warm(transports: readonly directFunding.DfTransportDescriptor[], receiverNodeId: Buffer, timeoutMs?: number): directFunding.IDfWarmResult
 enum directFunding.DfTransportType
 member directFunding.DfTransportType.DIRECT_PEER = 1
+member directFunding.DfTransportType.IROH_ONION = 5
+member directFunding.DfTransportType.IROH_RELAY = 6
 member directFunding.DfTransportType.LSP_RELAY = 3
 member directFunding.DfTransportType.ONION_MESSAGE = 2
 member directFunding.DfTransportType.RENDEZVOUS = 4
@@ -4061,6 +4063,19 @@ property directFunding.IDfInboundFrame.relayAssertedFrom?: string
 property directFunding.IDfInboundFrame.reply: directFunding.IDfLaneSender
 property directFunding.IDfInboundFrame.subtype: number
 readonly property directFunding.IDfInboundFrame.type: number
+interface directFunding.IDfIrohAddress
+property directFunding.IDfIrohAddress.endpointId: string
+property directFunding.IDfIrohAddress.relayUrl: string
+interface directFunding.IDfIrohOnionTransport
+property directFunding.IDfIrohOnionTransport.hops: directFunding.IDfBlindedHop[]
+property directFunding.IDfIrohOnionTransport.introNodeId: Buffer
+property directFunding.IDfIrohOnionTransport.iroh: directFunding.IDfIrohAddress | null
+property directFunding.IDfIrohOnionTransport.pathKey: Buffer
+property directFunding.IDfIrohOnionTransport.type: directFunding.DfTransportType.IROH_ONION
+interface directFunding.IDfIrohRelayTransport
+property directFunding.IDfIrohRelayTransport.iroh: directFunding.IDfIrohAddress | null
+property directFunding.IDfIrohRelayTransport.relayNodeId: Buffer
+property directFunding.IDfIrohRelayTransport.type: directFunding.DfTransportType.IROH_RELAY
 interface directFunding.IDfLaneFactory
 method directFunding.IDfLaneFactory.attachInbound(sink: directFunding.DfFrameHandler): () => void
 method directFunding.IDfLaneFactory.destroy?(): void
@@ -4170,6 +4185,7 @@ interface directFunding.IDfPaymentStoreDeps
 property directFunding.IDfPaymentStoreDeps.now?: () => number
 property directFunding.IDfPaymentStoreDeps.storage?: { saveWalletData(key: string, value: string): void; loadWalletData(key: string): string | null; }
 interface directFunding.IDfPeerMessaging
+method directFunding.IDfPeerMessaging.connectIrohPeer?(peer: string, address: directFunding.IDfIrohAddress | null, timeoutMs?: number): Promise<void>
 method directFunding.IDfPeerMessaging.connectPeer(peerPubkeyHex: string, host: string, port: number, timeoutMs?: number, options?: { reconnect?: boolean; }): Promise<void>
 method directFunding.IDfPeerMessaging.isPeerConnected(peerPubkeyHex: string): boolean
 method directFunding.IDfPeerMessaging.keepReconnecting?(peerPubkeyHex: string): void
@@ -4456,7 +4472,7 @@ property directFunding.IDfWitness.witness: Buffer[]
 function directFunding.attestationMessage(offerId: Buffer, rawTx: Buffer, fundingOutputIndex: number, localFundingPubkey: Buffer): string
 function directFunding.bip21WithRequest(uri: string, encoded: string): string
 function directFunding.bitcoinMessageHash(message: string): Buffer
-function directFunding.blindedPathFromDescriptor(t: directFunding.IDfOnionTransport): onion.IBlindedPath | null
+function directFunding.blindedPathFromDescriptor(t: directFunding.IDfOnionTransport | directFunding.IDfIrohOnionTransport): onion.IBlindedPath | null
 function directFunding.canonicalRequestMessage(unsignedBytes: Buffer): string
 function directFunding.chainHashForNetwork(network: invoice.Network): Buffer
 function directFunding.classifyOfferedCoin(chain: directFunding.IDfChainSource, outpoint: { txidDisplayHex: string; vout: number; script: Buffer; }): Promise<{ spent: boolean; confirmed?: boolean; unanswered?: boolean; }>
@@ -6890,6 +6906,7 @@ property node.ICreateInvoiceResult.paymentHash: Buffer
 property node.ICreateInvoiceResult.paymentSecret: Buffer
 interface node.IDirectFundingNodeConfig
 property node.IDirectFundingNodeConfig.directPeer?: boolean
+property node.IDirectFundingNodeConfig.irohPeer?: { pubkey: string; endpointId: string; relayUrl: string; }
 property node.IDirectFundingNodeConfig.onion?: boolean
 property node.IDirectFundingNodeConfig.policy?: node.IDirectFundingPolicy
 property node.IDirectFundingNodeConfig.relay?: boolean
@@ -7526,7 +7543,7 @@ method node.LightningNode.listenPorch(): void
 method node.LightningNode.listenWebSocket(port: number, host?: string): Promise<void>
 method node.LightningNode.loadRapidGossipSnapshot(data: Buffer): gossip.IRapidGossipResult
 method node.LightningNode.loadRapidGossipSnapshotAsync(data: Buffer, opts?: { cancelled?: () => boolean; onSlice?: (ms: number) => void; }): Promise<gossip.IRapidGossipResult>
-method node.LightningNode.mintDirectFundingRequest(opts: { host?: string; port?: number; amountSat?: bigint; ttlMs?: number; liquidityPeer?: string; liquidityHost?: string; liquidityPort?: number; }): { record: directFunding.IDfRequestRecord; request: string; expiresAt: number; }
+method node.LightningNode.mintDirectFundingRequest(opts: { host?: string; port?: number; amountSat?: bigint; ttlMs?: number; liquidityPeer?: string; liquidityHost?: string; liquidityPort?: number; liquidityIroh?: directFunding.IDfIrohAddress | null; }): { record: directFunding.IDfRequestRecord; request: string; expiresAt: number; }
 method node.LightningNode.openAuxiliaryChannel(peerPubkey: string, fundingSatoshis: bigint, descriptor: channel.IAuxiliaryFundingDescriptor, pushMsat?: bigint): channel.Channel
 method node.LightningNode.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, satsPerVbyte?: number, fundMax?: boolean, trusted?: boolean): channel.Channel
 method node.LightningNode.openChannelV2(peerPubkey: string, params: { fundingSatoshis: bigint; finalTaproot?: boolean; dualFundedAssets?: boolean; fundingFeeratePerkw?: number; commitmentFeeratePerkw?: number; locktime?: number; requestFunds?: message.IRequestFunds; maxLeaseRates?: gossip.ILeaseRates; channelType?: Buffer; fundMax?: boolean; trusted?: boolean; fundingUtxos?: { utxos: Array<{ txid: string; vout: number; }>; allowTopUp?: boolean; }; contribution?: { inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }; }): channel.Channel

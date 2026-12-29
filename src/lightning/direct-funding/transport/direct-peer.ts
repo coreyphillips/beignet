@@ -74,7 +74,7 @@ export class DfDirectPeerLaneFactory implements IDfLaneFactory {
 		const awaiting = ctx.awaitReceiverConnection === true;
 		if (
 			!awaiting &&
-			!(await establishPeer(this.peers, ctx, peerHex, host, port))
+			!(await establishPeer(this.peers, ctx, peerHex, { host, port }))
 		) {
 			return null;
 		}

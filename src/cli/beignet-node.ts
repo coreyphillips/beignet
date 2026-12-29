@@ -8,7 +8,7 @@
 
 import { isAssetOpeningType } from '../lightning/features/asset-opening';
 import type { IrohDaemonConfig } from './iroh-config';
-import { validateIrohConfig } from './iroh-config';
+import { fundingPeer, validateIrohConfig } from './iroh-config';
 import type { PorchDaemonConfig } from './porch-config';
 import {
 	parsePorchProxy,
@@ -2703,6 +2703,10 @@ interface IRecencyHold {
 	reestablishSecretMissing?: true;
 }
 
+type FundingAddress =
+	| { host: string; port: number }
+	| { iroh: { endpointId: string; relayUrl: string } | null };
+
 /** The inbound listeners a node can be asked to bind. */
 type ListenerKind = 'tcp' | 'websocket' | 'iroh' | 'porch';
 
@@ -4361,6 +4365,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				fundingProvider,
 				electrumBackend
 			);
+		const dfPeer = opts.dfIrohPeer ? fundingPeer(opts.dfIrohPeer) : undefined;
 		const constructStarted = Date.now();
 		this.node = LightningNode.fromMnemonic(this.mnemonic, {
 			coinType,
@@ -4383,6 +4388,14 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						relays: opts.irohRelays,
 						discovery: opts.irohDiscovery,
 						...(opts.irohRelayOnly ? { relayOnly: true } : {})
+				  }
+				: dfPeer
+				? {
+						// Outbound only. Do not start a listener or publish an endpoint.
+						factory: createNodeIrohEndpoint,
+						relays: [dfPeer.relayUrl],
+						discovery: false,
+						relayOnly: true
 				  }
 				: undefined,
 			autoReconnect: opts.autoReconnect ?? true,
@@ -4569,6 +4582,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			// in a previous run arrives, and nothing is served until an operator
 			// names a liquidity peer through POST /direct-funding/configure.
 			directFunding: {
+				irohPeer: dfPeer,
 				relayServer: opts.dfRelay === true,
 				policy:
 					opts.dfMinAmountSat !== undefined
@@ -12483,8 +12497,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * list stores for it, else the policy's address for it, else the one this
 	 * node dialed it at, and the receiver opens the channel with it when the
 	 * offer arrives, whatever the direct-funding policy says by then. Omitted,
-	 * the ranked primaries choose when any are configured: the first in
-	 * `listPrimaries` selection order with a known address is bound, the
+	 * the ranked primaries choose when any are configured: the first with a TCP address or
+	 * an Iroh introduction in selection order is bound, the
 	 * others are listed in `skipped`, and NO_PRIMARY_AVAILABLE answers when
 	 * none has one. Nothing is dialed, since the request is paid later and
 	 * the payer reaches this node through that primary's relay. With no
@@ -12495,6 +12509,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * (DF_MAX_REQUEST_TTL_MS); omitted, the store's default (an hour) applies.
 	 */
 	createDirectFundingRequest(opts: {
+		/** Share only an exact, already known public primary link. */
+		publicIrohUri?: string;
 		host?: string;
 		port?: number;
 		amountSats?: number;
@@ -12526,11 +12542,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			this.requireLiquidityPeerConfigured(pubkey);
 			return this.mintDirectFundingRequestAt(base, {
 				pubkey,
-				address: this.liquidityAddressOf(pubkey)
+				address: this.liquidityAddressOf(pubkey, opts.publicIrohUri)
 			});
 		}
 		if (this.primariesStore().get().primaries.length > 0) {
-			return this.steeredDirectFundingRequest(base);
+			return this.steeredDirectFundingRequest(base, opts.publicIrohUri);
 		}
 		return this.mintDirectFundingRequestAt(base);
 	}
@@ -12538,7 +12554,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	/** The mint at one peer, or at the policy's: the library call and its typed failures. */
 	private mintDirectFundingRequestAt(
 		base: { host?: string; port?: number; amountSat?: bigint; ttlMs?: number },
-		bound?: { pubkey: string; address?: { host: string; port: number } }
+		bound?: { pubkey: string; address?: FundingAddress }
 	): DirectFundingRequestInfo {
 		try {
 			const minted = this.node.mintDirectFundingRequest({
@@ -12546,7 +12562,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				...(bound
 					? {
 							liquidityPeer: bound.pubkey,
-							...(bound.address
+							...(bound.address && 'iroh' in bound.address
+								? { liquidityIroh: bound.address.iroh }
+								: bound.address
 								? {
 										liquidityHost: bound.address.host,
 										liquidityPort: bound.address.port
@@ -12606,8 +12624,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * socket's source port, which is ephemeral.
 	 */
 	private liquidityAddressOf(
-		pubkey: string
-	): { host: string; port: number } | undefined {
+		pubkey: string,
+		publicIrohUri?: string
+	): FundingAddress | undefined {
 		const stored = this.primariesStore()
 			.get()
 			.primaries.find((p) => p.pubkey === pubkey);
@@ -12621,6 +12640,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		) {
 			return { host: policy.liquidityHost, port: policy.liquidityPort };
 		}
+		// Keep a configured onion fallback compatible with existing payers.
+		// Do not publish a private pairing URL, or a stale TCP dial for a node
+		// which has since moved to Iroh.
+		if (stored?.uri && /^[^@]+@iroh:/i.test(stored.uri)) {
+			if (stored.uri === publicIrohUri) {
+				const { pubkey: key, endpointId, relayUrl } = fundingPeer(stored.uri);
+				if (key === pubkey) return { iroh: { endpointId, relayUrl } };
+			}
+			return { iroh: null };
+		}
 		return relayAddressOf(undefined, this.getPeerAddress(pubkey));
 	}
 
@@ -12629,15 +12658,18 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * payer could be told how to reach. A primary with no known address is
 	 * passed over and listed in `skipped`; with none left, NO_PRIMARY_AVAILABLE.
 	 */
-	private steeredDirectFundingRequest(base: {
-		host?: string;
-		port?: number;
-		amountSat?: bigint;
-		ttlMs?: number;
-	}): DirectFundingRequestInfo {
+	private steeredDirectFundingRequest(
+		base: {
+			host?: string;
+			port?: number;
+			amountSat?: bigint;
+			ttlMs?: number;
+		},
+		publicIrohUri?: string
+	): DirectFundingRequestInfo {
 		const skipped: ISteerSkip[] = [];
 		for (const candidate of this.receiveCandidates()) {
-			const address = this.liquidityAddressOf(candidate.pubkey);
+			const address = this.liquidityAddressOf(candidate.pubkey, publicIrohUri);
 			if (!address) {
 				const skip: ISteerSkip = {
 					pubkey: candidate.pubkey,

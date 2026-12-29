@@ -474,6 +474,10 @@ export function resolveConfig(cliFlags: Partial<BeignetConfig>): BeignetConfig {
 				? parseInt(process.env.BEIGNET_LISTEN_PORT, 10)
 				: undefined) ||
 			file.listenPort,
+		dfIrohPeer:
+			cliFlags.dfIrohPeer ??
+			process.env.BEIGNET_DF_IROH_PEER ??
+			file.dfIrohPeer,
 		iroh: cliFlags.iroh ?? irohBooleanEnv('BEIGNET_IROH') ?? file.iroh,
 		irohDiscovery:
 			cliFlags.irohDiscovery ??

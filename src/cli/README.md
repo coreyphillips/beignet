@@ -192,6 +192,7 @@ await node.destroy();
 | `autoTuneFees.floorPpm?` | `number` | Lowest ppm the tuner sets (default 1). |
 | `autoTuneFees.ceilPpm?` | `number` | Highest ppm the tuner sets (default 10,000). |
 | `iroh?` | `boolean` | Experimental phone link. Peers and relays can see your IP address. |
+| `dfIrohPeer?` | `string` | The operator's exact Iroh peer for outbound direct funding. |
 | `irohRelays?` | `string[]` | Custom relays replace the public defaults. Empty disables relays. |
 | `irohDiscovery?` | `boolean` | Public endpoint discovery and publication (default true when enabled). |
 | `irohRelayOnly?` | `boolean` | Keep every Iroh connection on the relay (default false). No direct path is offered or taken, so someone who holds the node's Iroh link cannot learn its IP address; the relay operator still sees it. Slower than a direct path. Needs a relay, and learned addresses are then dialed through the SOCKS5 proxy or not at all. The node dials out over Iroh only with irohDiscovery off, and only to a peer on one of its own relays: any other relay would see its address. With an Iroh binding that cannot remove its IP transport, the node stops serving Iroh on a network whose router grants port mappings (see the Iroh section). |
@@ -2002,6 +2003,20 @@ relay descriptors name that peer and the receiver negotiates the funding with
 it when the offer arrives, whatever the direct-funding policy's liquidity peer
 is by then. Nothing is dialed for a mint: the payer reaches this node through
 that primary's relay later.
+
+An Iroh primary works without a Tor fallback. Signed v3 descriptors 5 and 6
+carry a blinded introduction or a relay. By default they identify the primary
+by its Lightning key alone. Passing `publicIrohUri` equal to the stored public
+link includes its endpoint id and HTTPS relay. A private link stays local.
+The primary itself can pay over the phone connection, including when the
+phone returns during the offer window. Other payers need a connection to
+that primary or an operator pin in `BEIGNET_DF_IROH_PEER` (the full Iroh URI).
+A payment request cannot supply or replace this pin. Without an existing
+Iroh configuration the pin enables outbound relay-only Iroh with discovery
+off and no listener. Relay-only mode also restricts learned TCP addresses
+to the proxy. A configured Iroh endpoint keeps its own relay and discovery
+rules. An older sender may skip these descriptors and offer an address
+payment instead. Check the selected method before paying.
 
 ### Channels
 

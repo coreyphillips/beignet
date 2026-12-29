@@ -34,7 +34,11 @@ import { BeignetCustomSubtype } from '../../message/custom';
 import { decodeSealedFrame } from '../frames';
 import type { IDfRelayFrame } from '../messages';
 import { decodeDfRelayFrame, encodeDfRelayFrame } from '../messages';
-import type { DfTransportDescriptor, IDfRelayTransport } from '../types';
+import type {
+	DfTransportDescriptor,
+	IDfRelayTransport,
+	IDfIrohRelayTransport
+} from '../types';
 import { DF_MAX_MESSAGE_BYTES, DfTransportType, malformed } from '../types';
 import { DfLaneTable, deliverIsolated } from './lane-table';
 import type {
@@ -95,16 +99,18 @@ export class DfRelayLaneFactory implements IDfLaneFactory {
 		descriptor: DfTransportDescriptor,
 		ctx: IDfOpenContext
 	): Promise<IDfTransport | null> {
-		if (descriptor.type !== DfTransportType.LSP_RELAY) return null;
-		const relay = descriptor as IDfRelayTransport;
+		if (
+			descriptor.type !== DfTransportType.LSP_RELAY &&
+			descriptor.type !== DfTransportType.IROH_RELAY
+		)
+			return null;
+		const relay = descriptor as IDfRelayTransport | IDfIrohRelayTransport;
 		const relayHex = relay.relayNodeId.toString('hex');
 		const targetHex = ctx.receiverNodeId.toString('hex');
 		// A relay that is also the counterparty is not a relay; it would stamp a
 		// frame it sent to itself.
 		if (relayHex === targetHex) return null;
-		if (
-			!(await establishPeer(this.peers, ctx, relayHex, relay.host, relay.port))
-		) {
+		if (!(await establishPeer(this.peers, ctx, relayHex, relay))) {
 			return null;
 		}
 		this.ensureSubscribed();
