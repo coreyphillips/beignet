@@ -1138,6 +1138,8 @@ export interface IDirectFundingPolicy {
 }
 
 export interface IDirectFundingNodeConfig {
+	/** Explicitly approved dial target. Requests cannot add peers or override this address. */
+	irohPeer?: { pubkey: string; endpointId: string; relayUrl: string };
 	/** Which lanes this node runs; every one is on unless switched off. */
 	directPeer?: boolean;
 	onion?: boolean;

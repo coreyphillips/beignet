@@ -5,6 +5,7 @@ import * as path from 'path';
 import { AddressInfo } from 'net';
 import {
 	irohBooleanEnv,
+	fundingPeer,
 	irohRelaysEnv,
 	validateIrohConfig
 } from '../../src/cli/iroh-config';
@@ -22,6 +23,24 @@ const MNEMONIC =
 	'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 
 describe('Iroh daemon configuration', () => {
+	it('pins an outbound funding peer to its exact Lightning key, endpoint and HTTPS relay', () => {
+		const pubkey = '02' + 'ab'.repeat(32);
+		const endpointId = 'fe'.repeat(32);
+		const base = pubkey + '@iroh:' + endpointId;
+		const relayUrl = 'https://relay.example/';
+		const dfIrohPeer = base + '?relay=' + encodeURIComponent(relayUrl);
+		expect(fundingPeer(dfIrohPeer)).to.deep.equal({
+			pubkey,
+			endpointId,
+			relayUrl
+		});
+		for (const uri of [
+			base,
+			base + '?relay=http://relay.example',
+			pubkey + '@example.com:9735'
+		])
+			expect(() => validateIrohConfig({ dfIrohPeer: uri })).to.throw();
+	});
 	it('allows an empty relay environment variable to disable relays', () => {
 		const previous = process.env.BEIGNET_IROH_RELAYS;
 		try {

@@ -32,6 +32,7 @@ export function daemonOptions(
 		listenPort: config.listenPort,
 		websocketPort: config.websocketPort,
 		iroh: config.iroh,
+		dfIrohPeer: config.dfIrohPeer,
 		irohRelays: config.irohRelays,
 		irohDiscovery: config.irohDiscovery,
 		irohRelayOnly: config.irohRelayOnly,

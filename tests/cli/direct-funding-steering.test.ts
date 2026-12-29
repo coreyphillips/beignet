@@ -136,6 +136,39 @@ describe('direct-funding requests bound to a peer (issue #1922)', function () {
 		fs.rmSync(dataDir, { recursive: true, force: true });
 	});
 
+	it('binds an Iroh primary without disclosing a private link or reusing a stale TCP address', async () => {
+		const endpointId = 'a1'.repeat(32);
+		const relayUrl = 'https://relay.example/';
+		const uri =
+			REACHABLE +
+			'@iroh:' +
+			endpointId +
+			'?relay=' +
+			encodeURIComponent(relayUrl);
+		daemon.node.addPrimary({ pubkey: REACHABLE, uri });
+		try {
+			dialed = { [REACHABLE]: { host: 'old.example', port: 9735 } };
+			for (const publicIrohUri of [undefined, uri + 'other', uri]) {
+				const { status, json } = await mint({
+					amountSats: 50000,
+					publicIrohUri
+				});
+				expect(status).to.equal(200);
+				const result = json.result as { paymentHash: string; request: string };
+				const env = decodeRequestEnvelope(result.request);
+				expect(boundPeerOf(daemon, result.paymentHash)).to.equal(REACHABLE);
+				expect(env.transports).to.have.length(1);
+				expect(env.transports[0]).to.deep.include({
+					type: DfTransportType.IROH_ONION,
+					introNodeId: Buffer.from(REACHABLE, 'hex'),
+					iroh: publicIrohUri === uri ? { endpointId, relayUrl } : null
+				});
+			}
+		} finally {
+			daemon.node.removePrimary(REACHABLE);
+		}
+	});
+
 	it('refuses a named peer that is neither a primary nor the policy peer with 400 INVALID_PARAMS', async () => {
 		// The route runs at invoice scope, and the peer a direct-funded channel
 		// opens with holds every payment it receives: which peers can be named

@@ -439,7 +439,7 @@ import type {
 	DfRelayForwarder,
 	DfTransportRegistry,
 	IDfRequestRecord,
-	IDfOnionTransport,
+	IDfIrohAddress,
 	DfTransportDescriptor
 } from '../direct-funding';
 import {
@@ -45630,6 +45630,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		liquidityPeer?: string;
 		liquidityHost?: string;
 		liquidityPort?: number;
+		liquidityIroh?: IDfIrohAddress | null;
 	}): { record: IDfRequestRecord; request: string; expiresAt: number } {
 		const df = this.directFunding;
 		if (!df) throw new Error('direct funding is not configured on this node');
@@ -45645,17 +45646,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// Resolved after the mint, from the record's bound peer: validated and
 			// lower-cased by the store, so a malformed one is refused typed there
 			// rather than tripping on a string method here.
-			const relay = this.directFundingRelay({
-				...(record.liquidityPeer !== undefined
-					? { liquidityPeer: record.liquidityPeer }
-					: {}),
-				...(opts.liquidityHost !== undefined
-					? { liquidityHost: opts.liquidityHost }
-					: {}),
-				...(opts.liquidityPort !== undefined
-					? { liquidityPort: opts.liquidityPort }
-					: {})
-			});
+			const relay =
+				record.liquidityPeer && opts.liquidityIroh !== undefined
+					? { peer: record.liquidityPeer, iroh: opts.liquidityIroh }
+					: this.directFundingRelay({
+							...(record.liquidityPeer !== undefined
+								? { liquidityPeer: record.liquidityPeer }
+								: {}),
+							...(opts.liquidityHost !== undefined
+								? { liquidityHost: opts.liquidityHost }
+								: {}),
+							...(opts.liquidityPort !== undefined
+								? { liquidityPort: opts.liquidityPort }
+								: {})
+					  });
 			envelope = encodeRequestEnvelope(
 				mintRequestEnvelope(
 					{
@@ -45722,7 +45726,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private directFundingTransports(
 		record: IDfRequestRecord,
 		opts: { host?: string; port?: number },
-		relay: { peer: string; host: string; port: number } | null
+		relay:
+			| { peer: string; host: string; port: number }
+			| { peer: string; iroh: IDfIrohAddress | null }
+			| null
 	): DfTransportDescriptor[] {
 		const df = this.directFunding;
 		if (!df) return [];
@@ -45735,38 +45742,45 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			});
 		}
 		if (!relay) return transports;
-		const {
-			peer: liquidityPeer,
-			host: liquidityHost,
-			port: liquidityPort
-		} = relay;
+		const { peer: liquidityPeer } = relay;
 		try {
 			const path = mintDfBlindedPath(
 				Buffer.from(liquidityPeer, 'hex'),
 				Buffer.from(this.getNodeId(), 'hex'),
 				Buffer.from(record.onionPathSecretHex, 'hex')
 			);
-			const onion: IDfOnionTransport = {
-				type: DfTransportType.ONION_MESSAGE,
-				host: liquidityHost,
-				port: liquidityPort,
+			const blinded = {
 				introNodeId: path.introductionNodeId,
 				pathKey: path.blindingPoint,
 				hops: path.blindedHops
 			};
-			transports.push(onion);
+			transports.push(
+				'iroh' in relay
+					? { ...blinded, type: DfTransportType.IROH_ONION, iroh: relay.iroh }
+					: {
+							...blinded,
+							type: DfTransportType.ONION_MESSAGE,
+							host: relay.host,
+							port: relay.port
+					  }
+			);
 		} catch (err) {
 			// A path we could not mint is one descriptor short, not a failed
 			// request: the relay descriptor below still reaches us.
 			this.emitStructuredLog('channel', 'df_blinded_path_failed', {
 				error: err instanceof Error ? err.message : String(err)
 			});
-			transports.push({
-				type: DfTransportType.LSP_RELAY,
-				relayNodeId: Buffer.from(liquidityPeer, 'hex'),
-				host: liquidityHost,
-				port: liquidityPort
-			});
+			const relayNodeId = Buffer.from(liquidityPeer, 'hex');
+			transports.push(
+				'iroh' in relay
+					? { relayNodeId, type: DfTransportType.IROH_RELAY, iroh: relay.iroh }
+					: {
+							relayNodeId,
+							type: DfTransportType.LSP_RELAY,
+							host: relay.host,
+							port: relay.port
+					  }
+			);
 		}
 		return transports;
 	}
@@ -45816,6 +45830,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					},
 					isPeerConnected: (peer): boolean =>
 						this.listPeers().some((p) => p.pubkey === peer),
+					connectIrohPeer: async (peer, address, timeoutMs): Promise<void> => {
+						// Only an operator-selected peer can initiate a new dial. Use
+						// its local address, including for an invitation by node id alone.
+						const pin = config.irohPeer;
+						if (
+							!pin ||
+							peer === this.getNodeId() ||
+							pin.pubkey !== peer ||
+							(address &&
+								(address.endpointId !== pin.endpointId ||
+									address.relayUrl !== pin.relayUrl))
+						) {
+							throw new Error(
+								'Iroh introduction is not the configured funding peer'
+							);
+						}
+						await this.connectPeer(
+							peer,
+							pin.endpointId,
+							0,
+							{
+								type: 'iroh',
+								endpointId: pin.endpointId,
+								relayUrl: pin.relayUrl
+							},
+							{ timeoutMs, reconnect: false }
+						);
+					},
 					keepReconnecting: (peer): void =>
 						this.peerManager?.keepReconnecting(peer),
 					connectPeer: async (
