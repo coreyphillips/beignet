@@ -580,7 +580,7 @@ describe('learnedAddressDials', function () {
 			],
 			[
 				'src/lightning/direct-funding/transport/types.ts',
-				'peerHex, host, port, remainingMs',
+				'peerHex, target.host, target.port, remainingMs',
 				'via hook'
 			],
 			// Start-up reconnect: an announced address, then a stored one.
@@ -631,6 +631,12 @@ describe('learnedAddressDials', function () {
 				'src/lightning/node/lightning-node.ts',
 				'pubkeyHex, peer.host, peer.port, undefined, { learned: true }',
 				'learned'
+			],
+			// The Iroh funding hook dials only the operator's configured endpoint and relay.
+			[
+				'src/lightning/node/lightning-node.ts',
+				"peer, pin.endpointId, 0, { type: 'iroh', endpointId: pin.endpointId, relayUrl: pin.relayUrl }, { timeoutMs, reconnect: false }",
+				'operator'
 			],
 			// The hooks direct-funding lanes and the swap provider dial through.
 			[
