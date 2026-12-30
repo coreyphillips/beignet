@@ -1063,8 +1063,8 @@ export class AssetSpliceUpdateTransport {
 				}
 			}
 			if (!s.retained) await this.advance(s, p);
-			const batch = s.batch;
-			if (!batch || !s.retained || this.sessions.get(s.id) !== s) return;
+			if (!s.retained || this.sessions.get(s.id) !== s) return;
+			const batch = this.batchOf(s);
 			this.emit(s, 'revocation', M.REVOKE_AND_ACK, batch.revocation());
 			if (s.peerRevocation) {
 				try {
@@ -1087,6 +1087,17 @@ export class AssetSpliceUpdateTransport {
 			s.waitingForFunding = true;
 		}
 	}
+	private batchOf(s: Session): NonNullable<Session['batch']> {
+		return (s.batch ??= this.runtime.storage.assetSpliceUpdateBatch(
+			s.id,
+			this.runtime.root,
+			BigInt(s.entry.height),
+			s.changes,
+			() =>
+				this.sessions.get(s.id) === s ? this.currentHeight(s.id) : undefined,
+			s.version
+		));
+	}
 	private async advance(s: Session, p: Params): Promise<void> {
 		if (s.entry.origin)
 			this.object(s, 'layout', Buffer.from(s.entry.bytes, 'hex'));
@@ -1097,16 +1108,7 @@ export class AssetSpliceUpdateTransport {
 		// (#2187 Step 3a, 4.4).
 		if (!s.entry.origin && s.version === 2 && !s.received.get('authorization'))
 			return;
-		s.batch ??= this.runtime.storage.assetSpliceUpdateBatch(
-			s.id,
-			this.runtime.root,
-			BigInt(s.entry.height),
-			s.changes,
-			() =>
-				this.sessions.get(s.id) === s ? this.currentHeight(s.id) : undefined,
-			s.version
-		);
-		const b = s.batch;
+		const b = this.batchOf(s);
 		this.object(s, 'authorization', b.offer());
 		const peerOffer = s.received.get('authorization');
 		if (!peerOffer) return;
@@ -1517,15 +1519,18 @@ export class AssetSpliceUpdateTransport {
 		const session = this.sessionFor(id, p.peer);
 		void this.run(id, async () => {
 			const s = session();
-			if (!s?.batch) return;
+			if (!s) return;
 			const history = assetUpdateHistory(this.runtime.storage, id);
 			const height = BigInt(s.entry.height);
+			// A round secured before this connection has no batch yet. A peer
+			// that has gone on to its next round sends nothing else of it.
+			const secured = history.states.has(height);
+			if (!s.batch && !secured) return;
 			if (
 				history.stages.get(height - 1n + '/peer-revoke') === msg.toString('hex')
 			)
 				return;
-			// A restarted device can already have secured this exact round.
-			if (history.states.has(height)) s.retained = true;
+			if (secured) s.retained = true;
 			if (
 				!s.retained &&
 				!(
