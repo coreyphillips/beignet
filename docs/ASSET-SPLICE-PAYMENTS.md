@@ -529,7 +529,7 @@ Rounds wait while the splice is built (`asset-splice-update-batch.ts:296-304`), 
 | Out: the row, before the link | the row | Its outgoing leg is ended never offered (Step 5a), and the inbound is dispatched or delivered again |
 | Out: the link, before the outbox add | the row and the link | No outbox add of its id and hash: the link is dropped before the channel resumes, and the inbound is dispatched or delivered again (Step 5a) |
 | Out: the outbox add, before a round, or in a lost crossing | the link and the outbox record | the outbox sends it in the next round, under the same id |
-| Out: a round secured, without both revocations | the outbox and the secured round | reestablish replays the round, which goes once the live funding is verified (7c) |
+| Out: a round secured, without both revocations | the outbox and the secured round | reestablish replays the round, which goes once the live funding is verified (7c). A peer that has gone on to its next round sends only its revocation again, then its next layout: the revocation is taken for the secured round, with no `layout_ack` before it |
 | Out: the peer's fulfil irrevocable and not delivered | the link and the round | delivered at start: the preimage, then the settle upstream. The node reads no failure meanwhile |
 | Out: the peer's fulfil delivered and acked, its preimage not on disk | the link, and the round (the profile) or the ledger's history (a plain final out) | the owed pass reads the preimage there, commits it, then settles upstream; never a fail (Step 5a; the ends PR for a plain final out, within its current plain era) |
 | In: a round irrevocable, the add not delivered | the round | delivered at start |
