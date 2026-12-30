@@ -29,6 +29,14 @@ import {
 	settleLong,
 	type ILockRun
 } from './helpers/conversion-lock';
+import { conflictLockRun } from './helpers/conversion-conflict';
+import {
+	claimsOnParent,
+	parentCommitmentOf,
+	stuckRows,
+	stuckVerdict
+} from './helpers/conversion-stuck';
+import { forceExit } from './helpers/conversion-two-exits';
 import { FundingServer } from './helpers/funding-proof-server';
 
 const DEEP = 5000;
@@ -170,5 +178,43 @@ describe('A conversion of any age under the rules for real blocks', function () 
 				expect(r.p.errors[i], 'said once').to.deep.equal([LEFT_OUT]);
 			}
 		});
+
+		for (const kind of PAIRS)
+			it(`has no exit of its own when it was double-spent meanwhile, and is paid by the peer's close of the parent (${DIRECTION[kind]})`, async () => {
+				const r = await conflictLockRun(s, kind);
+				await adoptBoth(r);
+				const { G: away, K: peer } = r;
+				const locked = r.chain.tipHeight;
+				const goneAt = async (i: 0 | 1, tip: number): Promise<void> => {
+					for (const at of [tip, tip + 1]) {
+						r.chain.extend(at);
+						expect(await lockSide(r, i, { height: undefined })).to.equal('ok');
+					}
+					stuckVerdict(r, i);
+					await settleLong(r.p);
+				};
+				await goneAt(peer, locked + 1);
+				expect(forceExit(r, peer), 'the peer, online').to.deep.equal({
+					ok: true,
+					branch: 'parent'
+				});
+
+				turnOnMainnetRules(r.p.stores[away]);
+				await goneAt(away, locked + DEEP);
+				expect(r.p.errors[away]).to.deep.equal([LEFT_OUT]);
+				expect(lockKinds(r, away)).to.not.include('reconcile');
+				expect(stuckRows(r, away)).to.deep.equal([]);
+				const { claims, values } = await claimsOnParent(
+					r,
+					away,
+					parentCommitmentOf(r, peer)
+				);
+				expect(claims.map((c): number => c.delay)).to.deep.equal([1]);
+				expect(values).to.include(claims[0].out);
+				expect(forceExit(r, away), 'its own').to.deep.equal({
+					ok: true,
+					branch: 'candidate'
+				});
+			});
 	});
 });
