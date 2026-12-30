@@ -238,6 +238,15 @@ describe("Routed asset payments: the ends of a forward taken while its channel's
 			await r.block();
 			reads.prove(w.B.side);
 			await w.settle();
+			// One answer without it only makes the splice wait (#2417).
+			expect(
+				w.B.store.loadAssetSpliceFundingInfo(w.p.id).reconciliation,
+				'after one answer without it'
+			).to.equal(false);
+			const once = await refusesNow(r, 'after one answer without it');
+			stillWaits(r, from, id);
+			await r.block();
+			await w.settle();
 			expect(
 				w.B.store.loadAssetSpliceFundingInfo(w.p.id).reconciliation,
 				'the splice is to reconcile'
@@ -245,7 +254,7 @@ describe("Routed asset payments: the ends of a forward taken while its channel's
 			const late = await refusesNow(r, 'out of its block');
 			stillWaits(r, from, id);
 			while (w.tip() < expiry - 24) await r.block();
-			failedBack(r, from, id, 'expiry', [late]);
+			failedBack(r, from, id, 'expiry', [once, late]);
 		});
 	});
 
