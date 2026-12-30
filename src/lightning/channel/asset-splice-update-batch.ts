@@ -11,7 +11,6 @@ import { sha256 } from '../crypto/provider';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { derivePrivateKey } from '../keys/derivation';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import {
 	decodeCommitmentSignedMessage,
 	encodeCommitmentSignedMessage,
@@ -32,6 +31,11 @@ import {
 	verifyTaprootHtlcLeaf
 } from '../script/htlc-taproot';
 import type { ITaprootAuxLeaf } from '../script/commitment-taproot';
+import {
+	finalChannelKeys,
+	finalNetworkOf,
+	finalNodeKeys
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { FinalOpeningAuthority } from '../storage/final-opening-authority';
 import {
@@ -224,11 +228,20 @@ export class AssetSpliceUpdateBatch {
 			history.seedHeight !== undefined && history.seedHeight === height - 1n
 				? history.seed
 				: undefined;
-		this.identity = deriveLightningKeys(root, 1);
+		const network = finalNetworkOf(store);
+		this.identity = finalNodeKeys(network, root);
 		store.assertFinalDaemonIdentity(hex(this.identity.nodePublicKey));
-		this.keys = deriveChannelKeys(root, 1, opening.session.channelKeyIndex);
+		this.keys = finalChannelKeys(
+			network,
+			root,
+			opening.session.channelKeyIndex
+		);
 		this.sourceKeys = sources.map((s) => {
-			const key = deriveChannelKeys(root, 1, s.funding.localFundingKeyIndex);
+			const key = finalChannelKeys(
+				network,
+				root,
+				s.funding.localFundingKeyIndex
+			);
 			if (
 				hex(key.channelBasepoints.fundingPubkey) !==
 				s.funding.localFundingPubkey

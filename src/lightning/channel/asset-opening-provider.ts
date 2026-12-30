@@ -880,7 +880,11 @@ export interface IAuxiliaryDualFunding
 		isInitiator: boolean,
 		openerSats: bigint
 	): bigint | undefined;
-	/** Release the local reservations of a durably abandoned unsigned opening. Idempotent. */
+	/**
+	 * Release the local reservations of a durably abandoned unsigned opening.
+	 * Idempotent. Called once this object has answered every `signFunding` of
+	 * it; a wallet that outlives the process must order the two itself.
+	 */
 	abandon(ctx: IAssetOpenContext): Promise<void>;
 	propose(ctx: IAssetOpenContext): Promise<Buffer>;
 	describe(
@@ -973,7 +977,8 @@ export interface IAuxiliaryDualFunding
 	/**
 	 * Routed asset payments on the private splice profile (#2187): the
 	 * host's update members, its hooks and `checkAssetUpdate` read version 2
-	 * rounds, a malformed fail, and an asset era a conversion made.
+	 * rounds, a malformed fail, and an asset era a conversion made. While a
+	 * payment is in flight the node does not start without it (#2403).
 	 */
 	assetSplicePaymentsVersion?: 1;
 	/**

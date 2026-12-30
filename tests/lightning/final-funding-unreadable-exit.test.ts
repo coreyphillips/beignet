@@ -3,7 +3,8 @@
  * opening still reads, so the output's depth is recorded and confirmed on that
  * scan, and the exit's failure is reported on its own. So too at a chain
  * start (#2349): the opening's watch is registered without its exit, which
- * the first scan that selects it sends (#2362).
+ * the first scan that selects it sends (#2362). A close mined meanwhile is
+ * reported and claimed on the scan that finds it (#2363).
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -19,7 +20,17 @@ import {
 	PAIR_HEIGHT,
 	type IConversionPair
 } from './helpers/conversion-managers';
-import { TwoExitBackend } from './helpers/conversion-two-exits';
+import { claimBytes } from './helpers/channel-type-record';
+import {
+	candidateTx,
+	dispatcher,
+	exitOn,
+	parentTx,
+	releasedPair,
+	spendWatch,
+	TwoExitBackend,
+	watchOf
+} from './helpers/conversion-two-exits';
 
 const FAILED = 'simulated exit read failure';
 
@@ -294,4 +305,102 @@ describe('Funding confirmation with an unreadable exit (#2293)', function () {
 			watcher.stop();
 		}
 	});
+
+	/** Side 0 watching `funding`, which `close` spends in a block: what the first scan reported and claimed. */
+	async function scanClose(
+		p: IConversionPair,
+		funding: Transaction,
+		outputIndex: number,
+		close: Transaction
+	): Promise<{ spent: string[]; claims: unknown[][] }> {
+		const watch = await spendWatch(
+			p.managers[0],
+			p.channelId,
+			watchOf(funding, outputIndex, 3),
+			[funding, close],
+			[
+				{ txid: funding.getId(), height: PAIR_HEIGHT },
+				{ txid: close.getId(), height: PAIR_HEIGHT + 1 }
+			],
+			PAIR_HEIGHT + 2,
+			dispatcher(p.stores[0], p.roots[0])
+		);
+		watch.stop();
+		return {
+			spent: watch.spent,
+			claims: watch.built.map((b) => claimBytes(b.claims))
+		};
+	}
+
+	/** The first scan while the exit cannot be selected reports `close`, and claims what a scan that selects it does. */
+	async function claimedUnselected(
+		p: IConversionPair,
+		funding: Transaction,
+		outputIndex: number,
+		close: Transaction
+	): Promise<void> {
+		const selection = failSelection(p.stores[0]);
+		const scanned = await scanClose(p, funding, outputIndex, close);
+		expect(scanned.spent).to.deep.equal([close.getId()]);
+		expect(scanned.claims[0]).to.not.be.empty;
+		selection.restore();
+		expect(scanned).to.deep.equal(
+			await scanClose(p, funding, outputIndex, close)
+		);
+	}
+
+	for (const [kind, generation, rounds, ledger] of [
+		['plain', 6, 0, 'before channel_ready'],
+		['plain', 6, 0, 'before a round'],
+		['plain', 6, 1, 'after a round'],
+		['asset', 5, 1, 'after a round'],
+		['asset', 6, 0, 'before a round'],
+		['asset', 6, 1, 'after a round']
+	] as const)
+		it(`a mined close is reported and claimed on that scan: ${kind}, generation ${generation}, ${ledger} (#2363)`, async () => {
+			const p = await conversionPair(s, kind, {
+				skipDepth: true,
+				connect: false,
+				rounds,
+				generations: [generation, generation]
+			});
+			const closes = p.stores.map((store) =>
+				Transaction.fromBuffer(store.requestFinalOpeningExit(p.id))
+			);
+			p.crash(0, { reopen: true });
+			// The store has no commitment ledger until both sides are ready.
+			if (ledger === 'before channel_ready')
+				sinon
+					.stub(
+						p.stores[0] as unknown as { finalUpdateView(): null },
+						'finalUpdateView'
+					)
+					.returns(null);
+			const { fundingTxHex, fundingOutputIndex } = p.stores[0].loadFinalOpening(
+				p.id
+			)!;
+			for (const close of closes)
+				await claimedUnselected(
+					p,
+					Transaction.fromHex(fundingTxHex),
+					fundingOutputIndex,
+					close
+				);
+		});
+
+	for (const kind of ['plain', 'asset'] as const)
+		for (const branch of ['parent', 'candidate'] as const)
+			it(`a mined close of a released conversion's ${branch} is claimed on that scan, from ${kind} (#2363)`, async () => {
+				const x = await releasedPair(s, kind);
+				const [tx, index, txid] =
+					branch === 'parent'
+						? [parentTx(x, 0), x.parentIndex, x.parent]
+						: [candidateTx(x), x.candIndex, x.cand];
+				const close = Transaction.fromBuffer(exitOn(x, 1, txid));
+				x.p.stores[0].requestFinalOpeningExit(
+					x.p.id,
+					Buffer.from(txid, 'hex').reverse()
+				);
+				await claimedUnselected(x.p, tx, index, close);
+			});
 });

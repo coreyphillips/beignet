@@ -29,7 +29,11 @@ import {
 } from '../../src/lightning/channel/channel-manager';
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
-import { TwoExitBackend } from './helpers/conversion-two-exits';
+import {
+	electrumOver,
+	HeaderChain,
+	TwoExitBackend
+} from './helpers/conversion-two-exits';
 
 const MINED = 20;
 const CLOSED = 23;
@@ -318,6 +322,148 @@ describe("a closed or restored channel's asset splice is not verified at every b
 			(): boolean => true
 		);
 		expect({ verifies, lookups }).to.deep.equal(once);
+	});
+
+	it('asks again at the next block, reporting nothing, after a header or a merkle read the server answered with an error on an open channel (#2383)', async () => {
+		// The engine's own lookup over headers that hold the splice at MINED.
+		const chain = new HeaderChain(MINED - 5);
+		chain.include(txid, MINED, tip);
+		const faults = { headers: 0, proofs: 0 };
+		const electrum = electrumOver(chain, faults);
+		backend.getAssetSpliceInclusion = (
+			t,
+			h,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			lookups++;
+			return electrum.getAssetSpliceInclusion(t, h, recovery);
+		};
+		await watch();
+		await peerLock();
+		expect(available(), 'adopted and imported').to.equal(true);
+		for (const fault of ['headers', 'proofs'] as const) {
+			faults[fault] = 1;
+			chain.extend(tip + 1);
+			expect(await block(), 'the failed ' + fault + ' read').to.deep.equal(
+				looked
+			);
+			expect(available(), 'until a lookup proves it').to.equal(false);
+			chain.extend(tip + 1);
+			expect(await block(), 'the next block').to.deep.equal(once);
+			expect(available()).to.equal(true);
+		}
+		expect(errors).to.deep.equal([]);
+	});
+
+	it('reports a header read that fails three current checks in a row on an open channel once a row, the channel unavailable meanwhile (#2383)', async () => {
+		const chain = new HeaderChain(MINED - 5);
+		chain.include(txid, MINED, tip);
+		const faults = { headers: 0, proofs: 0 };
+		const electrum = electrumOver(chain, faults);
+		backend.getAssetSpliceInclusion = (
+			t,
+			h,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			lookups++;
+			return electrum.getAssetSpliceInclusion(t, h, recovery);
+		};
+		await watch();
+		await peerLock();
+		const fail = async (): Promise<void> => {
+			faults.headers = 1;
+			chain.extend(tip + 1);
+			expect(await block()).to.deep.equal(looked);
+			expect(available()).to.equal(false);
+		};
+		await fail();
+		await fail();
+		expect(errors, 'two in a row').to.deep.equal([]);
+		await fail();
+		expect(errors, 'three in a row').to.deep.equal([
+			'Asset splice header unavailable'
+		]);
+		await fail();
+		expect(errors, 'once a row').to.have.length(1);
+		chain.extend(tip + 1);
+		expect(await block(), 'an answer').to.deep.equal(once);
+		expect(available()).to.equal(true);
+		for (let n = 0; n < 3; n++) await fail();
+		expect(errors, 'the next row').to.have.length(2);
+	});
+
+	it("reports an unsettled splice's first proof that fails its header read three checks in a row once, and locks it at the next answer (#2383)", async () => {
+		const chain = new HeaderChain(MINED - 5);
+		chain.include(txid, MINED, tip);
+		const faults = { headers: 3, proofs: 0 };
+		const electrum = electrumOver(chain, faults);
+		backend.getAssetSpliceInclusion = (
+			t,
+			h,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			lookups++;
+			return electrum.getAssetSpliceInclusion(t, h, recovery);
+		};
+		await watch();
+		expect({ verifies, lookups }, 'the first proof').to.deep.equal(looked);
+		chain.extend(tip + 1);
+		expect(await block()).to.deep.equal(looked);
+		expect(errors, 'two in a row').to.deep.equal([]);
+		chain.extend(tip + 1);
+		expect(await block()).to.deep.equal(looked);
+		expect(errors, 'three in a row').to.deep.equal([
+			'Asset splice header unavailable'
+		]);
+		chain.extend(tip + 1);
+		expect(await block(), 'the answer').to.deep.equal(once);
+		await peerLock();
+		expect(available(), 'adopted and imported').to.equal(true);
+		expect(errors, 'once').to.have.length(1);
+	});
+
+	it("ends a run of failed reads at an answer of a mempool splice parent's lookup, so only three in a row are emitted (#2383)", async () => {
+		// The splice in the mempool, its parent confirmed at PARENT, proved
+		// by the engine's own lookup.
+		const funding = f.evidence(0).parent.funding;
+		const parentTx = Transaction.fromHex(funding.fundingTxHex);
+		const PARENT = MINED - 5;
+		const chain = new HeaderChain(PARENT - 5);
+		chain.include(parentTx.getId(), PARENT, tip);
+		const faults = { headers: 0, proofs: 0 };
+		const electrum = electrumOver(chain, faults);
+		backend.getAssetSpliceInclusion = (
+			t,
+			h,
+			recovery
+		): Promise<IAssetSpliceAnchor> => {
+			lookups++;
+			return electrum.getAssetSpliceInclusion(t, h, recovery);
+		};
+		backend.coins.set(script, [
+			{ txid, outputIndex, valueSat: coin.value, height: 0 }
+		]);
+		backend.setHistory(script, [{ txid, height: 0 }]);
+		backend.setHistory(
+			computeScriptHash(parentTx.outs[funding.fundingOutputIndex].script),
+			[
+				{ txid: parentTx.getId(), height: PARENT },
+				{ txid, height: 0 }
+			]
+		);
+		await watch();
+		expect({ verifies, lookups }, "the parent's lookup").to.deep.equal(looked);
+		const check = async (fail: boolean): Promise<void> => {
+			faults.headers = fail ? 1 : 0;
+			chain.extend(tip + 1);
+			expect(await block()).to.deep.equal(looked);
+		};
+		for (const fail of [true, true, false, true]) await check(fail);
+		expect(errors, 'an answer between').to.deep.equal([]);
+		for (const fail of [true, true]) await check(fail);
+		expect(errors, 'three in a row').to.deep.equal([
+			'Asset splice header unavailable'
+		]);
 	});
 
 	for (const [where, refusal] of [

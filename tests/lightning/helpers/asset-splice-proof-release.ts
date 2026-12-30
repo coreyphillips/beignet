@@ -30,7 +30,8 @@ import {
 } from '../../../src/lightning/features/asset-opening';
 import {
 	bip32RootFromSeed,
-	deriveChannelKeys
+	deriveChannelKeys,
+	type IChannelKeys
 } from '../../../src/lightning/keys/wallet-keys';
 import { createTaprootFundingScript } from '../../../src/lightning/script/funding-taproot';
 import {
@@ -41,6 +42,7 @@ import type { FinalOpeningAuthority } from '../../../src/lightning/storage/final
 import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { inputTransaction } from './final-opening';
 import { generateFinalGeneration } from './final-generation';
+import { fixtureNetwork } from './final-network';
 import { otherOpeningView } from './final-opening-commitment';
 import { boundParticipant, signingFixture } from './final-opening-signing';
 import { walletSigner } from './final-update-pair';
@@ -99,7 +101,9 @@ export function setupAssetSpliceProofs(
 	const keyIndex = (i: number): number => (i === 0 ? left?.keyIndex ?? 1 : 1);
 	const parties = devices.map((d) => d.party);
 	const oldKeys = parties.map((p) => p.keys);
-	const newKeys = parties.map((p) => deriveChannelKeys(p.root, 1, 2));
+	const newKeys = parties.map(
+		(p): IChannelKeys => deriveChannelKeys(p.root, fixtureNetwork().coinType, 2)
+	);
 	const {
 		candidate: opening,
 		terms: openingTerms,

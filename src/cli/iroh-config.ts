@@ -1,8 +1,11 @@
+import { parsePeerUri } from '../lightning/transport/peer-uri';
 import { validateIrohRelayUrl } from '../lightning/transport/iroh';
 
 export interface IrohDaemonConfig {
 	/** Experimental phone link. Peers and relays can see your IP address. */
 	iroh?: boolean;
+	/** The operator's exact Iroh peer for outbound direct funding. */
+	dfIrohPeer?: string;
 	/** Custom relays replace the public defaults. Empty disables relays. */
 	irohRelays?: string[];
 	/** Public endpoint discovery and publication (default true when enabled). */
@@ -35,7 +38,24 @@ export function irohRelaysEnv(): string[] | undefined {
 		.filter(Boolean);
 }
 
+export function fundingPeer(uri: string): {
+	pubkey: string;
+	endpointId: string;
+	relayUrl: string;
+} {
+	const { pubkey, host, transport } = parsePeerUri(uri);
+	const relayUrl = transport?.relayUrl;
+	if (
+		transport?.type !== 'iroh' ||
+		!relayUrl?.startsWith('https://') ||
+		Buffer.byteLength(relayUrl) > 255
+	)
+		throw new Error('dfIrohPeer requires an Iroh URI with an HTTPS relay');
+	return { pubkey, endpointId: host, relayUrl };
+}
+
 export function validateIrohConfig(config: IrohDaemonConfig): void {
+	if (config.dfIrohPeer !== undefined) fundingPeer(config.dfIrohPeer);
 	for (const name of ['iroh', 'irohDiscovery', 'irohRelayOnly'] as const) {
 		if (config[name] !== undefined && typeof config[name] !== 'boolean')
 			throw new Error(`${name} must be a boolean`);

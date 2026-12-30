@@ -80,3 +80,15 @@ export function assetCloseRecoveredKey(channelId: string): string {
 		'hex'
 	);
 }
+
+/**
+ * The `output-claim` key of a channel's cooperative close that this side's
+ * host took (#2403): the hash of `asset-close-imported/<channel id>`, raw
+ * the close. Written once, after `confirmClose` returned, never removed, and
+ * skipped by every other reader of the records.
+ */
+export function assetCloseImportedKey(channelId: string): string {
+	return sha256(Buffer.from('asset-close-imported/' + channelId)).toString(
+		'hex'
+	);
+}

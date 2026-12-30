@@ -95,6 +95,7 @@ await node.destroy();
 | `assetSplice?` | `boolean` | Enroll a fresh regtest wallet for asset channel splices. |
 | `assetSpliceRecovery?` | `boolean` | Enroll a fresh regtest wallet for revocable asset payouts across splices. |
 | `assetConversion?` | `boolean` | Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. |
+| `mainnetRulesOnRegtest?` | `boolean` | For tests on regtest: run the final wallet under the rules real blocks and fees need, with regtest's difficulty as the floor and the Electrum server's fee estimates. Refused on every other network. The wallet does not keep it, so each start needs it. |
 | `largeChannels?` | `boolean` | option_wumbo (large_channels, default false): advertise the bit and lift the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it. |
 | `autoBootstrap?` | `boolean` | Connect to DNS seed peers (BOLT 10) at startup (default false). |
 | `autoReconnect?` | `boolean` | Enable auto-reconnection to peers (default true) |
@@ -191,6 +192,7 @@ await node.destroy();
 | `autoTuneFees.floorPpm?` | `number` | Lowest ppm the tuner sets (default 1). |
 | `autoTuneFees.ceilPpm?` | `number` | Highest ppm the tuner sets (default 10,000). |
 | `iroh?` | `boolean` | Experimental phone link. Peers and relays can see your IP address. |
+| `dfIrohPeer?` | `string` | The operator's exact Iroh peer for outbound direct funding. |
 | `irohRelays?` | `string[]` | Custom relays replace the public defaults. Empty disables relays. |
 | `irohDiscovery?` | `boolean` | Public endpoint discovery and publication (default true when enabled). |
 | `irohRelayOnly?` | `boolean` | Keep every Iroh connection on the relay (default false). No direct path is offered or taken, so someone who holds the node's Iroh link cannot learn its IP address; the relay operator still sees it. Slower than a direct path. Needs a relay, and learned addresses are then dialed through the SOCKS5 proxy or not at all. The node dials out over Iroh only with irohDiscovery off, and only to a peer on one of its own relays: any other relay would see its address. With an Iroh binding that cannot remove its IP transport, the node stops serving Iroh on a network whose router grants port mappings (see the Iroh section). |
@@ -1562,7 +1564,7 @@ not repeat a 4xx unchanged.
 | `NOT_BOOSTABLE` | Wallet | 409 | Transaction cannot be fee-bumped (unknown, confirmed, or not RBF/CPFP-able) |
 | `NOTHING_TO_CONSOLIDATE` | Wallet | 409 | Consolidation needs at least two spendable UTXOs |
 | `INSTANCE_ALREADY_RUNNING` | Wallet | n/a | Another instance holds the data-dir lock (startup only, never over HTTP) |
-| `ASSET_PROVIDER_REQUIRED` | Node | 409 | The database holds asset channels and no attached extension supplies the provider that runs them; the node is not started and no row is changed ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). From a capsule restore, `error.details.assetChannels` lists the channels, and `omitAssetChannels` restores without them |
+| `ASSET_PROVIDER_REQUIRED` | Node | 409 | The database holds asset channels and no attached extension supplies the provider that runs them; the node is not started and no channel row is changed ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). A final wallet is refused the same way, also when a channel's records do not read, and while a payment is in flight in an asset channel beside an extension that does not declare payments; `error.details.channelIds` and `error.details.unreadable` name the channels. From a capsule restore, `error.details.assetChannels` lists the channels, and `omitAssetChannels` restores without them |
 | `ASSET_PROVIDER_CONFLICT` | Node | 409 | Two attached extensions both supply an asset channel provider; the node is not started |
 | `ASSET_PROVIDER_FAILED` | Node | 409 | The extension whose asset channel provider the node was built with refused the node in `bind()`; the node is not started. All three refuse a start, and reach HTTP only from a route that rebuilds the node |
 | `ASSET_RESTORE_REFUSED` | Node | 409 | A restore holds asset channels and the extension that supplies the node's asset channels did not say it can restore them (`canRestore`); nothing of the restore was installed. With no such extension attached the refusal is `ASSET_PROVIDER_REQUIRED`. From a capsule restore, `error.details.assetChannels` lists the channels as `{ channelId, peerPubkey, capacitySats }`, and `POST /recovery/restore-capsule` with `omitAssetChannels: true` restores without them |
@@ -1585,7 +1587,7 @@ not repeat a 4xx unchanged.
 | `FORCE_CLOSE_FAILED` | Channels | 500 | Force close failed |
 | `ZERO_CONF_FAILED` | Channels | 500 | Zero-conf channel open failed |
 | `FUNDING_PROVIDER_REQUIRED` | Channels | 409 | The node has no funding provider able to serve this open or splice |
-| `FEE_ESTIMATE_NOT_READY` | Channels | 503 | The fee estimator has not delivered its first sample; retry shortly |
+| `FEE_ESTIMATE_NOT_READY` | Channels | 503 | The fee estimator has no sample to go by; retry shortly |
 | `SPLICING_NOT_NEGOTIATED` | Channels | 409 | `option_splice`/`option_quiesce` is missing on one side of the pair |
 | `SPLICE_REFUSED` | Channels | 409 | The channel exists but would not start the splice (state, peer, size) |
 | `SPLICE_BUSY` | Channels | 503 | The channel would splice but is held off by a state that ends on its own; retry the same request |
@@ -2002,6 +2004,20 @@ it when the offer arrives, whatever the direct-funding policy's liquidity peer
 is by then. Nothing is dialed for a mint: the payer reaches this node through
 that primary's relay later.
 
+An Iroh primary works without a Tor fallback. Signed v3 descriptors 5 and 6
+carry a blinded introduction or a relay. By default they identify the primary
+by its Lightning key alone. Passing `publicIrohUri` equal to the stored public
+link includes its endpoint id and HTTPS relay. A private link stays local.
+The primary itself can pay over the phone connection, including when the
+phone returns during the offer window. Other payers need a connection to
+that primary or an operator pin in `BEIGNET_DF_IROH_PEER` (the full Iroh URI).
+A payment request cannot supply or replace this pin. Without an existing
+Iroh configuration the pin enables outbound relay-only Iroh with discovery
+off and no listener. Relay-only mode also restricts learned TCP addresses
+to the proxy. A configured Iroh endpoint keeps its own relay and discovery
+rules. An older sender may skip these descriptors and offer an address
+payment instead. Check the selected method before paying.
+
 ### Channels
 
 For a private Bitcoin type-80 channel, initialize a fresh regtest wallet on each Beignet peer with `beignet init --network regtest --final-commitment-updates`. Fund the opener, connect the peers and run `beignet channel open-v2 <pubkey> <sats> --final-taproot`. HTTP clients can send `POST /channel/open-v2` with `finalTaproot` set to `true`.
@@ -2011,11 +2027,17 @@ For a two-contributor asset opening, initialize both fresh regtest wallets with 
 
 Each original wallet saves its unilateral exit before sending funding witnesses. After the funding reaches the negotiated depth and the peers exchange `channel_ready`, `GET /channels` reports `NORMAL`. The daemon can then pay and receive invoices. It also forwards: a payment through this node to the peer of a plain final channel, or from that peer onward, is routed like an ordinary private channel's, by the alias this node sent in `channel_ready`. A node with no usable ordinary channel, such as a wallet behind its primary, puts a route hint for the channel in its invoices, with the fee and CLTV delta its peer sent it. The forwarding history lists these forwards. The channel's forwarding fee is the node's forwarding default; per-channel policies do not apply to it yet. Keep a confirmed wallet coin for fees: a forwarded payment's claim on the chain needs one. After restart it checks the funding and reestablishes with the peer before sending another update. A reorg that removes the necessary funding depth suspends payments.
 
+`feeratePerKw` in `GET /channels` is the rate of this node's current commitment. When it stays under half the fee estimate for 144 blocks, the node says so in its log once. With `mainnetRulesOnRegtest`, which is for tests, the feerates of a plain final channel follow the Electrum server's estimate for 6 blocks:
+
+- `POST /channel/open-v2` without `fundingFeeratePerkw` and `commitmentFeeratePerkw` takes both from the estimate, held between 253 and 125,000 sat/kw for the funding and between 253 and 2,500 for the commitment. With no estimate, one older than 2 hours or one above 500 sat/vB it answers 503 `FEE_ESTIMATE_NOT_READY`; a request that names `fundingFeeratePerkw` (253 to 250,000) goes ahead.
+- The side that opened the channel sends `update_fee` when the estimate is a quarter or more away from the commitment's rate, at most once in 6 blocks and only as far as its balance has room. It also keeps room for the fee of two more payments at up to twice the rate, which `maxSendableSats` leaves out.
+- An opening whose commitment feerate is outside 253 to 100,000 sat/kw or whose funding feerate is below 253 is refused, and so is a splice below 253.
+
 Use the ordinary splice-in and splice-out commands to change the channel capacity. Both parties retain enforceable commitments for the old and new funding while the splice awaits matching locks. Ordinary payments during that interval commit to each live funding outpoint. The daemon supports one pending splice per channel. It declines fee replacement during opening and splicing. Once both peers lock the new funding at the negotiated depth, subsequent updates spend the new outpoint. If a peer discards an unsigned splice on disconnect, the original wallet releases its selected inputs and a retry uses new funding keys.
 
 Use `beignet channel close <channelId>` for a cooperative close or `beignet channel forceclose <channelId>` to publish the current unilateral exit. An original daemon with a chain connection claims its eligible outputs to the wallet after the applicable delay. A local HTLC second-stage transaction also needs a spendable wallet fee input.
 
-Restart with the original wallet directory and device journal. An encrypted SQLite backup preserves public messages and recovery records. Selecting a current unilateral exit or issuing new signatures requires the original device journal. Keep the original device through final settlement. A whole-device rollback can also roll back that journal.
+Restart with the original wallet directory and device journal. An encrypted SQLite backup preserves public messages and recovery records. Selecting a current unilateral exit or issuing new signatures requires the original device journal. Keep the original device through final settlement. A whole-device rollback can also roll back that journal. The same goes for a clone or a snapshot of its volume: the signer cannot tell it from the original, so never start one beside the original, and never go back to one. With Docker Desktop for Mac, keep the wallet directory in a Docker volume: files in a bind mount there can get new inodes, and the wallet then refuses to start.
 
 The earlier `--final-taproot-wallet` enrollment still provides the opening and readiness profile for existing regtest wallets. It reaches `CHANNEL_READY`. Commitment updates require fresh enrollment with the new switch.
 
@@ -2052,6 +2074,9 @@ beignet channel forceclose <channelId> --offline [--network <network>] [--accept
 # (closing nothing if it never answers) and up to a minute for the broadcast,
 # then prints the commitment txid. Run it again on a channel already force
 # closed and it rebroadcasts the commitment.
+# It is no way round ASSET_PROVIDER_REQUIRED: it does not open a final wallet,
+# and refuses an ordinary one that holds an asset channel. Such a wallet opens
+# only with its extension; without it you cannot close its channels either.
 beignet channel rebroadcast-close <channelId>
 beignet channel export-earlier-signature <channelId> [--offline [--network <network>]] [--out <file>]
 # For a peer whose channel is held on a zero-conf splice it adopted before

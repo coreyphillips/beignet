@@ -3,7 +3,7 @@ import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { generateNonce } from '../crypto/musig';
 import { hmacSha256 } from '../crypto/provider';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
+import type { IChannelKeys } from '../keys/wallet-keys';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import {
 	decodeChannelReadyMessage,
@@ -15,6 +15,12 @@ import type {
 	IFinalOpeningNonces,
 	IFinalReestablishNonce
 } from './final-opening-nonces';
+import {
+	admitsFinalIdentity,
+	finalChannelKeys,
+	finalNetworkOfIdentity,
+	finalNodeKeys
+} from './final-wallet-network';
 
 export class FinalChannelReadyProtocolError extends Error {}
 
@@ -185,15 +191,16 @@ export function readyKeys(
 	root: BIP32Interface,
 	state: IFinalOpeningNonces,
 	identity: string
-): ReturnType<typeof deriveChannelKeys> {
+): IChannelKeys {
 	const session = state.session!;
-	const [, nodeId, network] = JSON.parse(identity);
+	const network = finalNetworkOfIdentity(identity);
 	if (
-		network !== 'regtest' ||
-		nodeId !== deriveLightningKeys(root, 1).nodePublicKey.toString('hex')
+		!admitsFinalIdentity(identity) ||
+		JSON.parse(identity)[1] !==
+			finalNodeKeys(network, root).nodePublicKey.toString('hex')
 	)
 		throw new Error('Readiness requires the enrolled regtest wallet');
-	const keys = deriveChannelKeys(root, 1, session.channelKeyIndex);
+	const keys = finalChannelKeys(network, root, session.channelKeyIndex);
 	if (
 		keys.channelBasepoints.fundingPubkey.toString('hex') !==
 		session.terms.localBasepoints.fundingPubkey
@@ -223,7 +230,7 @@ export function readyVerificationNonce(
 
 export function makeReadyPayload(
 	id: string,
-	keys: ReturnType<typeof deriveChannelKeys>,
+	keys: IChannelKeys,
 	context: Buffer
 ): Buffer {
 	const alias = Buffer.from(

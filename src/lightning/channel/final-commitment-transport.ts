@@ -64,10 +64,12 @@ export class FinalCommitmentTransport {
 			throw new Error(ASSET_CONVERSION_TEXTS.held);
 		const { storage, root } = this.runtime;
 		storage.stageFinalHtlcUpdate(id, 'local', type, payload);
+		// Before the signature, which can fail: the next one covers this update
+		// too, so the peer has to know of it by then.
+		this.send(id, { type, payload });
 		const signatures = storage.loadFinalUpdateStatus(id)?.needsPeerCommitment
 			? storage.signFinalUpdateCommitmentBatch(id, root)
 			: [];
-		this.send(id, { type, payload });
 		for (const frame of signatureFrames(id, signatures)) this.send(id, frame);
 	}
 

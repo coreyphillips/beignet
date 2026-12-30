@@ -55,6 +55,7 @@ declare module 'bip21' {
 }
 
 declare module 'rn-electrum-client/helpers';
+declare module 'rn-electrum-client/helpers/clients';
 
 declare module 'sinon' {
 	namespace sinon {

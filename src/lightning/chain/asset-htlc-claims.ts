@@ -16,7 +16,6 @@ import type { IAssetSpliceLeaves } from '../channel/final-opening-commitment';
 import { sha256 } from '../crypto/provider';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
 import { getPerCommitmentPoint } from '../channel/channel-helpers';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import { MessageType } from '../message/types';
 import {
@@ -35,6 +34,10 @@ import {
 	type AssetSpliceExitEvent
 } from '../storage/asset-splice-exit-proofs';
 import { assetSpliceSignatureFrame } from '../storage/asset-splice-release-replay';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import {
 	ASSET_HTLC_CHANGE_OUTPUT,
 	assetHtlcSweepSigner,
@@ -633,11 +636,10 @@ function absentOffered(
 	const outputs = new Set(
 		match.view.htlcs.map((h): string => h.htlc.offeredBy + '/' + h.htlc.id)
 	);
-	const opening = storage.loadFinalDaemonOpening(id)!;
 	const disclosed = disclosedPreimages(
 		history,
 		id,
-		opening.candidate.isInitiator
+		storage.loadFinalOpening(id)!.isInitiator
 	);
 	const found = new Map<
 		string,
@@ -726,7 +728,8 @@ export function assetHtlcClaims(
 		(!view.htlcs.length && (!trimmed || state === 0n))
 	)
 		return [];
-	const opening = storage.loadFinalDaemonOpening(id)!;
+	const candidate = storage.loadFinalOpening(id)!,
+		session = storage.loadFinalOpeningSession(id)!;
 	const history = match.history ?? assetUpdateHistory(storage, id),
 		secured = history.states.get(state),
 		// A peer commitment we signed in an unsecured round names the same obligations.
@@ -737,11 +740,7 @@ export function assetHtlcClaims(
 				: undefined);
 	if (!ledger) throw Error('Missing signed asset HTLC state');
 	// A version 2 round's intent is staged as `intent-v2` (#2187 Step 3a, 3.5).
-	const disclosures = disclosedPreimages(
-		history,
-		id,
-		opening.candidate.isInitiator
-	);
+	const disclosures = disclosedPreimages(history, id, candidate.isInitiator);
 	const preimageFor = (hash: Buffer): Buffer | undefined =>
 		[...disclosures, storage.loadPreimage(hash.toString('hex'))].find(
 			(p): p is Buffer => !!p && p.length === 32 && sha256(p).equals(hash)
@@ -761,10 +760,10 @@ export function assetHtlcClaims(
 		}
 	}
 	if (!view.htlcs.length) return [];
-	const keys = deriveChannelKeys(
+	const keys = finalChannelKeys(
+		finalNetworkOf(storage),
 		runtime.root,
-		1,
-		opening.session.channelKeyIndex
+		session.channelKeyIndex
 	);
 	const local = holder === 'local';
 	if (
@@ -1501,7 +1500,7 @@ export function assetHtlcClaims(
 					retainedAssetFundingLineage(
 						storage,
 						id,
-						opening.candidate,
+						candidate,
 						Buffer.from(parent.ins[0].hash).reverse().toString('hex'),
 						parent.ins[0].index
 					);
@@ -1575,9 +1574,7 @@ export function assetHtlcClaims(
 				const context = {
 					walletGeneration: 5 as const,
 					fundingLineage,
-					candidate: JSON.parse(
-						JSON.stringify(opening.candidate)
-					) as typeof opening.candidate,
+					candidate: JSON.parse(JSON.stringify(candidate)) as typeof candidate,
 					holder,
 					virtualPayout: {
 						channelId: id,

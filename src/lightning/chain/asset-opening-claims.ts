@@ -19,11 +19,14 @@ import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
 import type { IFinalChannelFunding } from '../storage/final-branch-readers';
 import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
+import {
 	assetPayoutRevocationTweak,
 	type IAssetPayoutScope
 } from '../channel/asset-payout-revocation';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import {
 	buildTaprootToLocalOutput,
 	buildTaprootToRemoteOutput,
@@ -58,7 +61,10 @@ export function assetOpeningOutputClaims(
 		feeRate <= 0
 	)
 		return [];
-	const opening = storage.loadFinalDaemonOpening(id);
+	// The exit is not selected here: a commitment is claimed also while the
+	// requested exit cannot be (#2363).
+	const candidate = storage.loadFinalOpening(id),
+		session = storage.loadFinalOpeningSession(id);
 	// A branch (#2151 step 2b) carries its own asset base, also on a plain
 	// opening. Collateral stays keyed by the current asset markers: an old
 	// asset era after a record to plain has no marker and no listing
@@ -66,14 +72,18 @@ export function assetOpeningOutputClaims(
 	// their branch's asset type (#2151 Step 5b, section 4).
 	if (
 		(!branch &&
-			(recordedChannelType(storage, id) || !opening?.session.assetEvidence)) ||
-		!opening ||
+			(recordedChannelType(storage, id) || !session?.assetEvidence)) ||
+		!candidate ||
+		!session ||
 		!storage.loadFinalLocalTxSignatures(id)
 	)
 		return [];
-	const { candidate, session } = opening;
 	const parent = detached(observed);
-	const keys = deriveChannelKeys(root, 1, session.channelKeyIndex);
+	const keys = finalChannelKeys(
+		finalNetworkOf(storage),
+		root,
+		session.channelKeyIndex
+	);
 	const [match] = matchedAssetPayoutViews(storage, id, parent, branch);
 	if (!match) return [];
 	const {

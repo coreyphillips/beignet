@@ -335,6 +335,16 @@ export interface IFinalBranchReaders {
 	/** The current type's commitment height on the live funding, or undefined when it does not read (#2151 Step 5a, v2.4 item 5). */
 	typeLedgerHeight(channelId: string): number | undefined;
 	/**
+	 * A final close of the channel, `closeTxid` spending `spends`: the wallet
+	 * inputs of every splice of an output it spent, or built on such a
+	 * splice or conversion, are released (#2311).
+	 */
+	releaseClosedSpliceInputs(
+		id: string,
+		closeTxid: string,
+		spends: readonly string[]
+	): void;
+	/**
 	 * The released conversion whose candidate is `txid`, read tolerantly: its
 	 * lock depth and confirmation (v2.1 item 3), its parent's txid and the
 	 * peer's N + 1 commit nonce on the candidate (section 7). Since #2151
@@ -396,7 +406,9 @@ export interface IFinalBranchReaders {
 	/**
 	 * #2151 Step 6c2 (section 2.2): append `conversion-parent-closed`,
 	 * refused for a reverted or adopted digest and for anything the parser
-	 * refuses; false, with nothing appended, for an identical repeat.
+	 * refuses; false, with nothing appended, for an identical repeat. Either
+	 * way the conversion's inputs go back to the device. It throws only when
+	 * the row does not read back.
 	 */
 	recordConversionParentClosed(
 		channelId: string,
@@ -428,6 +440,22 @@ export interface IFinalBranchReaders {
 		channelId: string,
 		height: bigint
 	): 'revoked' | 'unrevoked' | 'unread';
+	/**
+	 * The channels that need the extension which runs asset channels, read
+	 * strictly (#2403). `settled` names the `output-claim` records that end
+	 * a channel's close, any one of them.
+	 */
+	finalAssetChannels(
+		settled: (channelId: string) => readonly string[]
+	): IFinalAssetChannels;
+}
+
+/** What a wallet's records say of its channels' assets (#2403). */
+export interface IFinalAssetChannels {
+	/** The channels with units of this side at stake, by channel id. */
+	channels: string[];
+	/** The channels whose records do not say, by channel id with the reason. */
+	unreadable: Map<string, string>;
 }
 
 /** A released conversion of a funding, read tolerantly (#2151 Steps 5a and 5b). */

@@ -1,0 +1,47 @@
+/**
+ * A regtest wallet's whole life, with the keys and the chain hash of regtest
+ * only, and byte for byte as it was before a final wallet's network became a
+ * record. The goldens (fixtures/final-wallet-network-goldens.json) were
+ * captured from this file on the engine without the record: run it with
+ * CAPTURE_FINAL_NETWORK_GOLDENS=1 to capture them again.
+ */
+import fs from 'fs';
+import path from 'path';
+import { expect } from 'chai';
+import { finalWalletBinding } from '../../src/cli/final-wallet-init';
+import { finalWalletIdentity } from '../../src/lightning/storage/final-wallet-format';
+import { itLivesOn } from './helpers/final-life';
+
+const FILE = path.join(
+	__dirname,
+	'fixtures',
+	'final-wallet-network-goldens.json'
+);
+const WORDS =
+	'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+
+function expectGolden(title: string, value: unknown): void {
+	const goldens = fs.existsSync(FILE)
+		? (JSON.parse(fs.readFileSync(FILE, 'utf8')) as Record<string, unknown>)
+		: {};
+	if (process.env.CAPTURE_FINAL_NETWORK_GOLDENS) {
+		goldens[title] = value;
+		fs.writeFileSync(FILE, JSON.stringify(goldens, null, '\t') + '\n');
+	}
+	expect(value).to.deep.equal(goldens[title]);
+}
+
+describe('A regtest wallet keeps the bytes of its whole life', function () {
+	this.timeout(180000);
+
+	it('seals the same identity in every generation', function () {
+		expectGolden(
+			this.test!.title,
+			([1, 2, 3, 4, 5, 6] as const).map((generation): string =>
+				finalWalletIdentity('regtest.db', finalWalletBinding(WORDS, generation))
+			)
+		);
+	});
+
+	itLivesOn('regtest', expectGolden);
+});

@@ -100,13 +100,13 @@ function fixture(): ITransportFixture {
 }
 
 describe('final commitment transport', () => {
-	it('remembers our add and its covering signature before either crosses the wire', () => {
+	it('remembers our add before it crosses the wire, and then its covering signature before that does', () => {
 		const f = fixture();
 		f.transport.local(f.id, M.UPDATE_ADD_HTLC, f.update);
 		expect(f.steps).to.deep.equal([
 			'stage local',
-			'save commitment',
 			'send UPDATE_ADD_HTLC',
+			'save commitment',
 			'send COMMITMENT_SIGNED'
 		]);
 	});

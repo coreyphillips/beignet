@@ -11,6 +11,11 @@ import { loadBetterSqlite3 } from './sqlite-binding';
 import { nodeFs } from '../../utils/node-builtins';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { finalWalletGeneration } from './final-wallet-generation';
+import {
+	admitsFinalIdentity,
+	admitsFinalNetwork,
+	finalNetworkNamed
+} from './final-wallet-network';
 import { decryptValue, encryptValue, hkdfKey } from './encryption';
 
 export interface IFinalWalletBinding {
@@ -54,7 +59,7 @@ export function finalWalletIdentity(
 		!isValidPublicKey(Buffer.from(binding.nodeId, 'hex'))
 	)
 		throw new Error('Invalid final wallet node ID');
-	if (!['mainnet', 'testnet', 'regtest', 'signet'].includes(binding.network))
+	if (!finalNetworkNamed(binding.network))
 		throw new Error('Invalid final wallet network');
 	const generation = finalWalletGeneration(
 		binding.finalCommitmentUpdates,
@@ -63,7 +68,7 @@ export function finalWalletIdentity(
 		binding.assetSpliceRecovery,
 		binding.assetConversion
 	);
-	if (generation !== 1 && binding.network !== 'regtest')
+	if (generation !== 1 && !admitsFinalNetwork(generation, binding.network))
 		throw new Error('This final wallet generation requires regtest');
 	return JSON.stringify([generation, binding.nodeId, binding.network]);
 }
@@ -172,7 +177,7 @@ export function finishStagedDaemonWallet(
 ): void {
 	const fs = nodeFs();
 	const identity = finalWalletIdentity(file, binding);
-	if (binding.network !== 'regtest')
+	if (!admitsFinalIdentity(identity))
 		throw new Error('Expected a regtest wallet');
 	const signerFile = file + SIGNER_SUFFIX;
 	const installed = fs.lstatSync(signerFile, { bigint: true });

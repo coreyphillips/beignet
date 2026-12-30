@@ -43,7 +43,11 @@ export function boundParticipant(
 	index: number,
 	binding: IFinalWalletBinding
 ) {
-	const keys = deriveChannelKeys(root, 1, index);
+	const keys = deriveChannelKeys(
+		root,
+		binding.network === 'mainnet' ? 0 : 1,
+		index
+	);
 	const bp = keys.channelBasepoints;
 	return {
 		root,
