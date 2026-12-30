@@ -334,6 +334,8 @@ export class FinalOpeningTransport {
 	}
 
 	initiateShutdown(id: string, script: Buffer): void {
+		// A close that is asked for again before its replay goes on whole.
+		this.replayClose(id);
 		this.driveClose(id, undefined, script);
 	}
 

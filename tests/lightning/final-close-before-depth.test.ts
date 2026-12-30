@@ -91,17 +91,41 @@ describe('A cooperative close that a restart cuts', function () {
 	it('is not sent again on the connection that the channel was opened on', async () => {
 		const p = await ratedPair(s, { rules: NONE });
 		// No reconnect asked there for a close to go on with.
-		const { finalTransport } = p.managers[0] as unknown as {
-			finalTransport: { connections: Map<string, { closeReplayed?: boolean }> };
-		};
-		finalTransport.connections.get(p.id)!.closeReplayed = undefined;
+		for (const manager of p.managers) {
+			const { finalTransport } = manager as unknown as {
+				finalTransport: {
+					connections: Map<string, { closeReplayed?: boolean }>;
+				};
+			};
+			finalTransport.connections.get(p.id)!.closeReplayed = undefined;
+		}
 		start(p);
 		await p.settle();
-		reportDepth(p, 0);
+		for (const i of [0, 1] as const) {
+			p.managers[i].forgetFinalFundingConfirmation(p.channelId);
+			reportDepth(p, i);
+		}
 		await settleLong(p);
 		expectClosed(p);
 		expect(closeMessages(p, 0)).to.have.length(2 * CLOSE.length);
 	});
+
+	for (const who of [0, 1] as const)
+		it(`goes on when the ${ROLES[who]} asks for it again as soon as the channel is usable`, async () => {
+			const p = await ratedPair(s, { rules: NONE });
+			await payBothWays(p);
+			p.link.cutAt({ from: who === 0 ? 1 : 0, name: 'CLOSING_COMPLETE' });
+			start(p);
+			await p.settle();
+			expect(p.link.connected).to.equal(false);
+			p.link.clearRules();
+			p.managers[who].on('channel:final-usable', (): void => {
+				p.managers[who].initiateShutdown(p.channelId, p.closeScripts[who]);
+			});
+			await connectBeforeDepth(p);
+			await settleLong(p);
+			expectClosed(p);
+		});
 
 	it('keeps the depth when the close cannot go on then', async () => {
 		const p = await ratedPair(s, { rules: NONE });
