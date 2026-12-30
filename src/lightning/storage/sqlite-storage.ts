@@ -8429,12 +8429,13 @@ export class SqliteStorage implements IStorageBackend {
 		return matchFinalSimpleCloseSpend(this.loadFinalSimpleClose(id), rawTx);
 	}
 
-	finalSimpleCloseTransactions(id: string): Buffer[] {
+	/** The closes that both sides signed, with `newest` none that a newer one replaced. */
+	finalSimpleCloseTransactions(id: string, newest = false): Buffer[] {
 		const close = this.loadFinalSimpleClose(id);
 		const all = [
 			close?.localTransaction,
 			close?.peerTransaction,
-			...(close?.priorTransactions ?? [])
+			...(newest ? [] : close?.priorTransactions ?? [])
 		];
 		return [...new Set(all)]
 			.filter((hex): hex is string => !!hex)

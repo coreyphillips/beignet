@@ -303,3 +303,19 @@ export function releasedAssetSplice(
 		}
 	};
 }
+
+/** The released splices of a channel that create one of `fundings`, each with both sides' signatures. */
+export function releasedAssetSpliceFundings(
+	store: SqliteStorage,
+	id: string,
+	fundings: ReadonlySet<string>
+): Transaction[] {
+	if (!store.canSpliceDualFundedAssets) return [];
+	return store
+		.readAssetSpliceJournal<AssetSpliceConstructionEvent>(id)
+		.records.flatMap((e) =>
+			e.kind === 'construction-start' && fundings.has(e.txid)
+				? releasedAssetSplice(store, id, e.attempt)?.transaction() ?? []
+				: []
+		);
+}

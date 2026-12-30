@@ -553,8 +553,8 @@ describe('#2187 P0 final forwards, part 5: pins of the mutation check', function
 					watcher.finalOutputClaims(id, new Transaction(), destination, 1);
 					const args = stub.lastCall.args as unknown[];
 					// #2187 Step 6a (section 3): the generation 6 builder takes the
-					// profile's claims after the owed preimage, last.
-					const owed = args[args.length - (generation === 6 ? 2 : 1)] as (
+					// profile's claims after the owed preimage; mainnet's rules are last.
+					const owed = args[args.length - (generation === 6 ? 3 : 2)] as (
 						hash: Buffer,
 						htlcId: bigint
 					) => Buffer | undefined;

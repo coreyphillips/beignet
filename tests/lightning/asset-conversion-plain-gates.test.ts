@@ -110,6 +110,9 @@ function deadlineManager(
 		finalObservedFunding: new Map(),
 		finalDepthByChannel: new Map([[id, new Set(depth)]]),
 		finalObservedClose: new Map(),
+		finalReads: new Map(),
+		deadlinesChecked: new Set(),
+		deadlineErrors: new Map(),
 		finalTransport: { closed: () => {} }
 	}) as ChannelManager;
 	const broadcasts: Transaction[] = [],
