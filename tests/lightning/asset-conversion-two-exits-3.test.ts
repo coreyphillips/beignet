@@ -448,7 +448,7 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 		expect(p.errors[i].slice(errors), 'one contained report').to.deep.equal([
 			'Exit switch failed: daemon read failed'
 		]);
-		// The close: the base's entry, with no released channel's spends.
+		// The close: recorded all the same, by what it spends (#2350).
 		const tx = new bitcoin.Transaction();
 		tx.addInput(funding.getHash(), index);
 		tx.addOutput(SCRIPT, 1000);
@@ -466,7 +466,8 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 		expect(closeOf(m, p.id), 'the close').to.deep.equal({
 			txid: tx.getId(),
 			state: ChannelState.FORCE_CLOSED,
-			height: PAIR_HEIGHT + 2
+			height: PAIR_HEIGHT + 2,
+			spends: [funding.getId() + ':' + index]
 		});
 		// Control: with the count reading again, the force close goes through.
 		count.restore();
