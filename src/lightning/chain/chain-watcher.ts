@@ -3482,11 +3482,9 @@ export class ChainWatcher extends EventEmitter {
 				this.currentBlockHeight < claim.absoluteHeight
 			)
 				return;
+			const now = { sourceHeight: height, tip: this.currentBlockHeight };
 			if (claim.bid) {
-				const tx = await claim.bid({
-					sourceHeight: height,
-					tip: this.currentBlockHeight
-				});
+				const tx = await claim.bid(now);
 				if (tx && !superseded()) await this.broadcastTransaction(tx.toBuffer());
 				return;
 			}
@@ -3497,7 +3495,7 @@ export class ChainWatcher extends EventEmitter {
 				: undefined;
 			if (superseded()) return;
 			const tx = claim.recover
-				? await claim.recover(sponsored)
+				? await claim.recover(sponsored, now)
 				: sponsored ?? claim.tx;
 			if (tx && claim.recover && !superseded()) {
 				// Proof construction can span a tip change or an intervening spend.

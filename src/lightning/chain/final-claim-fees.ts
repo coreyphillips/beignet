@@ -11,7 +11,7 @@ import { closingOutputDustLimit } from './closing';
 /** In sat/vB, whatever an estimate says. */
 const MAX_CLAIM_RATE = MAX_ESTIMATED_FUNDING_FEERATE / 250;
 /** In sat/vB: what an output without a deadline pays whatever it is worth, and without the rules always. */
-const PLAIN_RATE = 10;
+export const PLAIN_RATE = 10;
 
 /** The most that a claim worth `value` pays with its child, at `vsize` in all. */
 export function mostForClaim(value: number, vsize: number): number {

@@ -326,6 +326,11 @@ export class AssetSpliceUpdateBatch {
 	get fundingCount(): number {
 		return this.sources.length;
 	}
+	/** How many HTLCs of the peer the round leaves open. */
+	get peerHtlcs(): number {
+		return this.next.htlcs.filter((h): boolean => h.offeredBy === 'peer')
+			.length;
+	}
 	private fundingMembership() {
 		const history = this.store.readAssetSpliceJournal<{
 			kind: string;

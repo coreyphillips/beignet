@@ -349,7 +349,9 @@ export interface IAuxiliaryChannelConfig {
 	 * sent. Each open HTLC is an output the node must spend in time, with a
 	 * fee input of its own, if the channel goes to the chain, so keep it
 	 * within what the fee pool can pay for. Ordinary channels are not
-	 * touched.
+	 * touched. Under mainnet's rules a number above 8 counts as 8, and a
+	 * channel of the private splice profile fails back what the peer adds
+	 * beyond a lower one.
 	 */
 	maxHtlcs?: number;
 	/**

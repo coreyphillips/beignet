@@ -11,7 +11,12 @@ import { sha256 } from '../crypto/provider';
 import type { IFundingProvider } from '../node/types';
 import { ASSET_HTLC_CHANGE_OUTPUT } from './asset-htlc-bitcoin';
 import { isDustOutput } from './closing';
-import { boundedClaimFee, mostForClaim } from './final-claim-fees';
+import {
+	boundedClaimFee,
+	mostForClaim,
+	PLAIN_RATE,
+	restFee
+} from './final-claim-fees';
 import type { IFinalOutputClaim } from './final-output-claims';
 import { FIXED_OUTPUT_FEE_TIMING, satPerVbyteToSatPerKw } from './types';
 
@@ -218,6 +223,8 @@ export interface IClaimRaise {
 	due: (top: Transaction | undefined) => boolean;
 	/** The rate that the cap of ten times counts from, the claim's own where left out. */
 	first?: number;
+	/** It has no deadline: a raise brings it to `rate` once that is half as high again, and no higher. */
+	follow?: boolean;
 	/** The most the claim and its child pay at `vsize` in all, in sats. */
 	most?: (vsize: number) => number;
 	atCap?: () => void;
@@ -275,11 +282,13 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 	}));
 	const last = recorded[recorded.length - 1];
 	const first = claimFee / claimVsize;
-	const target = assetHtlcRaiseTarget({
-		first: o.first ?? first,
-		current: last ? (claimFee + last.fee) / (claimVsize + last.vsize) : first,
-		rate: o.rate
-	});
+	const current = last
+		? (claimFee + last.fee) / (claimVsize + last.vsize)
+		: first;
+	if (o.follow && o.rate < 1.5 * current) return resend;
+	const target = o.follow
+		? o.rate
+		: assetHtlcRaiseTarget({ first: o.first ?? first, current, rate: o.rate });
 	const capped = (): Transaction | null => {
 		o.atCap?.();
 		return resend;
@@ -426,8 +435,10 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 
 /** Mainnet's rules for what the claims of one final channel pay. */
 export interface IFinalClaimRules {
-	/** The live rate, in sat/vB: what an output without a deadline pays. */
-	live: number;
+	/** The live rate, in sat/vB: what an output without a deadline pays. None without a fresh estimate. */
+	live: number | undefined;
+	/** The blocks that this run has seen since it last had one. */
+	unpriced: number;
 	wallet: ClaimWalletCalls | null | undefined;
 	/** The claims this process sent that pay from their own output, by outpoint. */
 	sent: Map<string, IClaimVersion>;
@@ -435,6 +446,8 @@ export interface IFinalClaimRules {
 	running: Set<string>;
 	/** Whether an offered payment is a forward's outgoing leg. */
 	forwarded(htlcId: bigint): boolean;
+	/** Told whenever the claim of `outpoint` waits for an estimate. */
+	waits(outpoint: string): void;
 	report(error: Error): void;
 }
 
@@ -461,15 +474,61 @@ export interface IRisingClaim {
 /** By itself, while the estimate stays low, a claim rises to ten times this, in sat/vB. */
 const FIRST_RATE = 10;
 
-type ClaimAt = { sourceHeight: number; tip: number };
+export type ClaimAt = { sourceHeight: number; tip: number };
 
 /** The height from which `claim` can be in a block. */
-const dueHeight = (claim: IFinalOutputClaim, at: ClaimAt): number =>
+const dueHeight = (
+	claim: Pick<IFinalOutputClaim, 'relativeDelay' | 'absoluteHeight'>,
+	at: ClaimAt
+): number =>
 	Math.max(
 		at.sourceHeight + claim.relativeDelay - 1,
 		claim.absoluteHeight,
 		at.sourceHeight
 	);
+
+/** A start asks for an estimate at once, so this many blocks without one mean that none comes. */
+const UNPRICED_BLOCKS = 3;
+/** What has waited this long since it could be claimed goes without an estimate, at 10 sat/vB. */
+const LONG_WAIT_BLOCKS = 144;
+
+/**
+ * Whether the claim of `outpoint` waits for an estimate, which this run may
+ * still get. One without a deadline waits longer than that.
+ */
+export function waitsForEstimate(
+	rules: IFinalClaimRules,
+	outpoint: string,
+	claim?: Pick<IFinalOutputClaim, 'relativeDelay' | 'absoluteHeight'>,
+	at?: ClaimAt
+): boolean {
+	const waits =
+		rules.live === undefined &&
+		(rules.unpriced < UNPRICED_BLOCKS ||
+			(!!claim && (!at || at.tip - dueHeight(claim, at) < LONG_WAIT_BLOCKS)));
+	if (waits) rules.waits(outpoint);
+	return waits;
+}
+
+/** The claim that `make` builds of output `index` of `source`, which has no deadline. */
+export function restingClaim(
+	rules: IFinalClaimRules,
+	source: Transaction,
+	index: number,
+	make: (fee: ClaimFee) => IFinalOutputClaim | null
+): IFinalOutputClaim | null {
+	const value = source.outs[index]?.value ?? 0;
+	const claim = make((vsize) =>
+		restFee(value, rules.live ?? PLAIN_RATE, vsize)
+	);
+	if (!claim || rules.live !== undefined) return claim;
+	const outpoint = source.getId() + ':' + index;
+	return {
+		...claim,
+		bid: async (at): Promise<Transaction | null> =>
+			waitsForEstimate(rules, outpoint, claim, at) ? null : claim.tx
+	};
+}
 
 const raiseDue = (
 	o: IRisingClaim,

@@ -36,6 +36,7 @@ method AssetSpliceUpdateBatch.check(host: Pick<beignet/lightning#channel.IAuxili
 method AssetSpliceUpdateBatch.commitments(): Buffer[]
 get AssetSpliceUpdateBatch.fundingCount(): number
 method AssetSpliceUpdateBatch.offer(): Buffer
+get AssetSpliceUpdateBatch.peerHtlcs(): number
 method AssetSpliceUpdateBatch.receiveRevocation(raw: Buffer): void
 method AssetSpliceUpdateBatch.revocation(): Buffer
 method AssetSpliceUpdateBatch.signAssetHtlcs(host: beignet/lightning#channel.IAssetSpliceUpdateHost, shares: beignet/lightning#channel.AssetOpenPair<Buffer>): Promise<Buffer>

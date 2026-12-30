@@ -37,7 +37,8 @@ import {
 	assetUpdateChannelView,
 	assetUpdateOfferedEnd,
 	assetUpdateOutbox,
-	assetUpdateReceivedHtlc
+	assetUpdateReceivedHtlc,
+	assetUpdateTakenBefore
 } from '../storage/asset-update-outbox';
 import {
 	ownRefusedAt,
@@ -80,6 +81,7 @@ import type { IFinalFundingReference } from './final-splice-candidate';
 import {
 	finalChannelKeys,
 	finalNetworkOf,
+	mostAssetPayments,
 	underMainnetRules
 } from '../storage/final-wallet-network';
 import { InteractiveTxState } from '../interactive-tx/types';
@@ -1869,8 +1871,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						{
 							enabled: (id): boolean => this.assetPaymentsChannel(id),
 							tip: (): number => this._currentBlockHeight,
-							maxHtlcs: (): number =>
-								auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs),
+							maxHtlcs: (): number => this.maxAssetHtlcs(),
 							deliver: (id, d): void =>
 								this.deliverAssetUpdate(Buffer.from(id, 'hex'), d),
 							// A close seen with no exit of this side (#2187 Step 6a,
@@ -3422,6 +3423,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				onion?: Buffer;
 				hostRecord?: Buffer;
 				resolved?: 'fulfill' | 'fail';
+				/** Under mainnet's rules: the peer already has as many open as this side takes. */
+				overLimit?: true;
 				onChain?: true;
 		  }
 		| undefined {
@@ -3430,9 +3433,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening!.storage;
 		const htlc = assetUpdateReceivedHtlc(storage, idHex, htlcId);
 		if (!htlc) return undefined;
-		const own = assetUpdateOutbox(storage, idHex).ownResolutions.get(
-			'peer/' + htlcId
-		);
+		const outbox = assetUpdateOutbox(storage, idHex);
+		const own = outbox.ownResolutions.get('peer/' + htlcId);
+		const overLimit =
+			this.finalRules() &&
+			assetUpdateTakenBefore(outbox, htlcId) >= this.maxAssetHtlcs();
 		return {
 			amountMsat: htlc.amountMsat,
 			paymentHash: Buffer.from(htlc.paymentHash),
@@ -3449,6 +3454,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				resolved:
 					own.kind === 'fulfill' ? ('fulfill' as const) : ('fail' as const)
 			}),
+			...(overLimit && { overLimit: true as const }),
 			// The channel is going to the chain (#2187 Step 6a, section 6).
 			...(this.finalChannelClosing(idHex) && { onChain: true as const })
 		};
@@ -3463,7 +3469,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * funding verified, or an adopted splice being proved again (#2398);
 	 * now adds the pair on the connection, later the peer away. The count
 	 * is the fewer of the HTLCs either side accepts, 0 without negotiated
-	 * limits. No journal is read.
+	 * limits, and under mainnet's rules no more than `maxAssetHtlcs`. No
+	 * journal is read.
 	 */
 	assetPaymentsReceiving(
 		channelId: Buffer
@@ -3488,7 +3495,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			maxHtlcs: limits
 				? Math.min(
 						limits.local.maxAcceptedHtlcs,
-						limits.remote.maxAcceptedHtlcs
+						limits.remote.maxAcceptedHtlcs,
+						this.finalRules() ? this.maxAssetHtlcs() : Infinity
 				  )
 				: 0
 		};
@@ -4507,11 +4515,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			localPerCommitmentSeed: chKeys.perCommitmentSeed
 		});
 		if (opts?.auxiliary) {
-			applyAuxiliaryFunding(
-				state,
-				opts.auxiliary,
-				auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs)
-			);
+			applyAuxiliaryFunding(state, opts.auxiliary, this.maxAssetHtlcs());
 			if (auxiliaryOpen?.csvPolicy) {
 				state.auxiliaryState!.openingCsvPolicy = auxiliaryOpen.csvPolicy;
 			}
@@ -9396,7 +9400,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				applyAuxiliaryFunding(
 					state,
 					auxiliaryOpen.descriptor,
-					auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs)
+					this.maxAssetHtlcs()
 				);
 				if (auxiliaryOpen.csvPolicy) {
 					state.auxiliaryState!.openingCsvPolicy = auxiliaryOpen.csvPolicy;
@@ -13493,7 +13497,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				this.config.finalOpening?.storage.canSpliceDualFundedAssets && {
 					maxAcceptedHtlcs: Math.min(
 						params.maxAcceptedHtlcs,
-						auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs)
+						this.maxAssetHtlcs()
 					)
 				}),
 			chainHash: params.chainHash ?? this.config.chainHash,
@@ -15935,6 +15939,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * The most payments that an asset channel has open each way: the host's
+	 * `maxHtlcs`, and under mainnet's rules no more than the wallet's coins
+	 * can claim.
+	 */
+	maxAssetHtlcs(): number {
+		const storage = this.config.finalOpening?.storage;
+		return Math.min(
+			auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs),
+			storage ? mostAssetPayments(storage) : Infinity
+		);
+	}
+
+	/**
 	 * Under mainnet's rules, what this final channel hands to the server after
 	 * the checks `reads` of its fundings at one tip. Nothing more once its
 	 * close is 100 deep.
@@ -16590,10 +16607,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				toSelfDelay: own.toSelfDelay,
 				maxAcceptedHtlcs:
 					asset && this.config.finalOpening?.storage.canSpliceDualFundedAssets
-						? Math.min(
-								own.maxAcceptedHtlcs,
-								auxiliaryMaxHtlcs(this.config.auxiliaryChannels?.maxHtlcs)
-						  )
+						? Math.min(own.maxAcceptedHtlcs, this.maxAssetHtlcs())
 						: own.maxAcceptedHtlcs,
 				locktime: msg.locktime,
 				localBasepoints: chKeys.basepoints,

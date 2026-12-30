@@ -4,13 +4,15 @@ import {
 	ownAssetPayout,
 	retainAssetPayout
 } from './asset-payout-receipt';
+import { AssetClaimBudget } from './asset-claim-budget';
+import { assetHtlcClaims, type IProfileClaims } from './asset-htlc-claims';
 import {
-	assetClaimBudget,
-	assetHtlcClaims,
-	type IProfileClaims
-} from './asset-htlc-claims';
-import type { ClaimFee, IFinalClaimRules } from './claim-raise';
-import { cappedClaimRate, restFee } from './final-claim-fees';
+	waitsForEstimate,
+	type ClaimAt,
+	type ClaimFee,
+	type IFinalClaimRules
+} from './claim-raise';
+import { cappedClaimRate, PLAIN_RATE, restFee } from './final-claim-fees';
 import { assetAnchorClaim } from './asset-anchor-child';
 import { markAssetCloseBuild } from './asset-close-recovery';
 import { ecc } from '../../utils/ecc';
@@ -44,7 +46,7 @@ import {
 	finalLeafClaim,
 	type IFinalOutputClaim,
 	recordedChannelType,
-	restRate,
+	resting,
 	rising
 } from './final-output-claims';
 
@@ -54,20 +56,40 @@ const PAYOUT_VBYTES = 155;
 const PAYOUT_DUST = 330;
 
 /**
- * The rate at which the wallet host pays a balance of `value` sats out. Under
- * mainnet's rules this side's own goes at the live rate, or waits (undefined),
- * and one that the peer revoked at the deadline `rate`. That one may take all
- * the sats: what the asset with them is worth is not known here.
+ * The rate at which the wallet host pays a balance of `value` sats out, or
+ * undefined while it waits: the host keeps the first payout that it makes.
+ * Under mainnet's rules this side's own goes at the live rate, and one that
+ * the peer revoked at the deadline `rate`. That one may take all the sats: what
+ * the asset with them is worth is not known here.
  */
-function payoutRate(
-	value: number,
-	rate: number,
-	rules: IFinalClaimRules | undefined,
-	penalty: boolean
-): number | undefined {
-	if (!rules) return rate;
-	if (penalty) return cappedClaimRate(rate, value - PAYOUT_DUST, PAYOUT_VBYTES);
-	const fee = restFee(value, rules.live, PAYOUT_VBYTES);
+function payoutRate(o: {
+	outpoint: string;
+	value: number;
+	rate: number;
+	rules: IFinalClaimRules | undefined;
+	at: ClaimAt | undefined;
+	/** The blocks until its own claim of it can be in one. */
+	delay: number;
+	/** The peer's delay on one that it revoked. */
+	penalty?: number;
+}): number | undefined {
+	const { outpoint, value, rules, at } = o;
+	if (!rules) return o.rate;
+	if (o.penalty !== undefined) {
+		// The peer can take it back once its delay is over.
+		const late = !!at && 2 * (at.tip - at.sourceHeight) >= o.penalty;
+		return !late && waitsForEstimate(rules, outpoint)
+			? undefined
+			: cappedClaimRate(
+					// The pass's rate can still be from before the estimate.
+					Math.max(o.rate, 1.5 * (rules.live ?? 0)),
+					value - PAYOUT_DUST,
+					PAYOUT_VBYTES
+			  );
+	}
+	const claim = { relativeDelay: o.delay, absoluteHeight: 0 };
+	if (waitsForEstimate(rules, outpoint, claim, at)) return undefined;
+	const fee = restFee(value, rules.live ?? PLAIN_RATE, PAYOUT_VBYTES);
 	return fee === undefined ? undefined : fee / PAYOUT_VBYTES;
 }
 
@@ -235,7 +257,7 @@ export function assetOpeningOutputClaims(
 							},
 							make
 					  )
-					: make(restRate(parent, outputIndex, feeRate, rules));
+					: resting(parent, outputIndex, feeRate, rules, make);
 				return [
 					{
 						...balanceOutput,
@@ -285,15 +307,21 @@ export function assetOpeningOutputClaims(
 				(virtualPayout && provider.assetSpliceRecoveryVersion !== 1)
 			)
 				return [claim];
-			const recover = async (): Promise<Transaction | null> => {
+			const recover = async (
+				_sponsored?: Transaction,
+				at?: ClaimAt
+			): Promise<Transaction | null> => {
 				const cached = retained();
 				if (cached) return Transaction.fromBuffer(cached);
-				const satPerVbyte = payoutRate(
-					parent.outs[outputIndex].value,
-					feeRate,
+				const satPerVbyte = payoutRate({
+					outpoint: parent.getId() + ':' + outputIndex,
+					value: parent.outs[outputIndex].value,
+					rate: feeRate,
 					rules,
-					penalty
-				);
+					at,
+					delay,
+					...(penalty && { penalty: view.toSelfDelay })
+				});
 				if (satPerVbyte === undefined) return null;
 				let authorized:
 						| { txid: string; index: number; stack: Buffer[] }
@@ -478,7 +506,14 @@ export function assetOpeningOutputClaims(
 		}
 	);
 	const budget =
-		rules && assetClaimBudget(storage, id, parent.getId(), view.htlcs.length);
+		rules &&
+		new AssetClaimBudget(
+			storage,
+			id,
+			parent.getId(),
+			view.htlcs.length,
+			!!revoked
+		);
 	const htlcs = assetHtlcClaims(
 		runtime,
 		id,
@@ -489,7 +524,7 @@ export function assetOpeningOutputClaims(
 		provider,
 		trimmed,
 		payments,
-		budget
+		rules && budget && { rules, budget }
 	);
 	// #2187 Step 6c4 (1.1): this node's anchor, after the HTLC claims whose
 	// `need` it reads.
