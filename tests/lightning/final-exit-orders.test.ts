@@ -332,13 +332,15 @@ describe('The saved force close over orders of chain events (#2350, #2364)', fun
 				}
 			});
 
+	/** The funding that side 0's saved exit spends. */
+	const savedOn = ({ p }: IExitPair): string =>
+		spendsOf(p.stores[0].loadFinalDaemonOpening(p.id)!.exitToBroadcast!);
+
 	it("answers a force close over the parent's mined close with the splice's exit once the channel was used on the splice", async () => {
 		const { p, child, opening } = await splicedPlainPair(s, 'after');
 		const x = { p } as IExitPair;
 		const { fundingOutputIndex } = p.stores[0].loadFinalOpening(p.id)!;
 		const live = { txid: opening, outputIndex: fundingOutputIndex };
-		const saved = (): string =>
-			spendsOf(p.stores[0].loadFinalDaemonOpening(p.id)!.exitToBroadcast!);
 		// A reorganisation puts a commitment on the parent in the splice's place.
 		forgetFunding(x, 0, opening);
 		forgetFunding(x, 0, child.getId());
@@ -349,8 +351,52 @@ describe('The saved force close over orders of chain events (#2350, #2364)', fun
 				finalTransport: { fail(peer: string, id: Buffer, why: string): void };
 			}
 		).finalTransport.fail(p.nodeIds[1], p.channelId, 'a fault of the peer');
-		expect(saved(), 'the fault').to.equal(child.getId());
+		expect(savedOn(x), 'the fault').to.equal(child.getId());
 		expect(forceExit(x, 0).ok, 'the force close').to.equal(true);
-		expect(saved(), 'the force close').to.equal(child.getId());
+		expect(savedOn(x), 'the force close').to.equal(child.getId());
+	});
+
+	it('leaves the exit on a funding that is reported in a block when a scan of it, which can be the older one, finds the splice', async () => {
+		const p = await fundingPair(s, 'plain');
+		const x = { p } as IExitPair;
+		const { fundingOutputIndex } = p.stores[0].loadFinalActiveFunding(p.id)!;
+		const live = { txid: p.fundingTxid, outputIndex: fundingOutputIndex };
+		const splice = await fundEraSplice(x, 'the splice');
+		p.managers[0].observeFinalFunding(p.id, live.txid, PAIR_HEIGHT, false);
+		expect(forceExit(x, 0).ok, 'the force close').to.equal(true);
+		expect(savedOn(x), 'the force close').to.equal(live.txid);
+		const scan = (): unknown => spent(x, 0, splice.tx, 0, live);
+		scan();
+		expect(savedOn(x), 'the scan').to.equal(live.txid);
+		// The funding's own check finds its coin gone.
+		forgetFunding(x, 0, live.txid);
+		scan();
+		expect(savedOn(x), 'the next scan').to.equal(splice.txid);
+	});
+
+	it('leaves the exit on a second splice when a scan of the first funding finds the first splice', async () => {
+		const { p, child, childIndex, opening } = await splicedPlainPair(s);
+		const x = { p } as IExitPair;
+		const second = await fundEraSplice(x, 'the second splice');
+		const m = p.managers[0];
+		m.observeFinalFunding(p.id, second.txid, 0, true);
+		expect(forceExit(x, 0).ok, 'the force close').to.equal(true);
+		expect(savedOn(x), 'the force close').to.equal(second.txid);
+		// A commitment in the mempool spends the second splice's coin, so no
+		// check reports any of the three.
+		const last = { txid: second.txid, outputIndex: second.index };
+		spent(x, 0, strangerOn(last), 0, last);
+		for (const txid of [opening, child.getId(), second.txid])
+			forgetFunding(x, 0, txid);
+		const { fundingOutputIndex } = p.stores[0].loadFinalOpening(p.id)!;
+		m.handleFundingSpendAbsent(p.channelId, {
+			txid: opening,
+			outputIndex: fundingOutputIndex,
+			expectedSpendTxid: child.getId()
+		});
+		expect(savedOn(x), 'the scan of the opening').to.equal(second.txid);
+		const first = { txid: child.getId(), outputIndex: childIndex };
+		spent(x, 0, second.tx, 0, first);
+		expect(savedOn(x), 'the scan of the first splice').to.equal(second.txid);
 	});
 });
