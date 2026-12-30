@@ -25,9 +25,10 @@
  *   finds it in place evaluates once, by the receive's own settle.
  * - I3 (red at base): the gate stays closed while a re-proof holds it. An
  *   import answered for a proof the re-proof superseded evaluates nothing
- *   and asks nothing; the re-proof's own import opens the gate at its
- *   answer, before any report, and with the peer away its opening asks the
- *   update transport nothing; the reestablish then emits restore-ready once.
+ *   and asks nothing; the re-proof lands that answer, with no second import,
+ *   and opens the gate at its own end, before any report, and with the peer
+ *   away its opening asks the update transport nothing; the reestablish then
+ *   emits restore-ready once.
  * - I4 (red at base): a reconnect re-proof that finds the import in place,
  *   after a check that could not prove the child closed the gate. At the
  *   re-proof's end the gate is evaluated once and opens, before the
@@ -491,7 +492,7 @@ describe('An asset era child imported again after a restart: its gate opens at t
 		});
 	});
 
-	it("I3 (red at base). the gate stays closed while a re-proof holds it: the superseded proof's import answer evaluates nothing; the re-proof's own import opens the gate at its answer, its opening with the peer away asks nothing, and the reestablish emits restore-ready once", async (): Promise<void> => {
+	it("I3 (red at base). the gate stays closed while a re-proof holds it: the superseded proof's import answer evaluates nothing; the re-proof lands it and opens the gate at its end, its opening with the peer away asks nothing, and the reestablish emits restore-ready once", async (): Promise<void> => {
 		await withPaymentsSwitch(async (): Promise<void> => {
 			const { r, child } = await eraWorld(s, 'I3');
 			const { p } = r;
@@ -536,7 +537,7 @@ describe('An asset era child imported again after a restart: its gate opens at t
 			await second;
 			expect(
 				{ gate: gateOf(p, i), evaluated: [...evaluated] },
-				"the re-proof's own import opens the gate at its answer, before any report"
+				'the re-proof lands the answer and opens the gate at its end, before any report'
 			).to.deep.equal({ gate: true, evaluated: [p.id] });
 			reportChild(r, i, child);
 			await settleLong(p);
@@ -547,8 +548,8 @@ describe('An asset era child imported again after a restart: its gate opens at t
 					asked: [...asked],
 					ready: [...ready]
 				},
-				"the re-proof's import lands and the gate opens, which with the peer away asks nothing"
-			).to.deep.equal({ imports: 2, gate: true, asked: [], ready: [] });
+				'the import is asked once and the gate opens, which with the peer away asks nothing'
+			).to.deep.equal({ imports: 1, gate: true, asked: [], ready: [] });
 			await reestablish(p);
 			expect(
 				{ gate: gateOf(p, i), ready },

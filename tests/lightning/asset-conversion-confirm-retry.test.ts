@@ -6,7 +6,10 @@
  * recheck. Every other refusal still waits for the next observation, the
  * retries are bounded, and none is made for an observation that is no longer
  * the entry's newest. The hosts here check `currentLock()` last, as a wallet
- * host does. Each case runs on both pairs.
+ * host does. A newer observation ends the call's context when its scan found
+ * the output spent where the last had it unspent, or the reverse, as each one
+ * here does; one that found the candidate as it was does not
+ * (slow-wallet-host-conversion.test.ts). Each case runs on both pairs.
  */
 import { expect } from 'chai';
 import type { IAssetSpliceAnchor } from '../../src/lightning/channel/asset-splice-lock';
@@ -41,7 +44,10 @@ const NOT_AT_DEPTH =
 /** The most confirms one observation may lead to. */
 const ATTEMPTS = 5;
 
-/** One observation of the candidate at side i, as the chain watcher or a reconnect makes it. */
+/** Whether the scan of a run's last observation found the output unspent. */
+const unspent = new WeakMap<ILockRun, boolean>();
+
+/** One observation of the candidate at side i, as the chain watcher or a reconnect makes it, that ends the context of the call in flight. */
 const reobserve = (
 	r: ILockRun,
 	i: 0 | 1,
@@ -49,16 +55,19 @@ const reobserve = (
 		prove?: (height: number) => Promise<IAssetSpliceAnchor>;
 		fresh?: () => boolean;
 	} = {}
-): Promise<void> =>
-	observeOf(r.p.managers[i])(
+): Promise<void> => {
+	unspent.set(r, !unspent.get(r));
+	return observeOf(r.p.managers[i])(
 		r.p.id,
 		r.cand,
 		r.height,
 		options.prove ??
 			((h: number): Promise<IAssetSpliceAnchor> => r.chain.prove(r.cand, h)),
 		options.fresh ?? ((): boolean => true),
-		r.chain.tipHeight
+		r.chain.tipHeight,
+		unspent.get(r)
 	);
+};
 
 /**
  * Side i's host runs `during(n)` inside its nth confirm, then checks the
@@ -111,7 +120,7 @@ describe('Asset conversion confirm retry (issue #2312)', function () {
 
 	for (const kind of PAIRS) {
 		describe(`${kind} parent (${DIRECTION[kind]})`, () => {
-			it('C1. a confirm refused because re-proofs crossed it is asked again at once at the same block, answered, and not reported', async () => {
+			it('C1. a confirm refused because re-proofs ended its context is asked again at once at the same block, answered, and not reported', async () => {
 				const r = await lockRun(s, kind);
 				const i = r.K;
 				const ends = lockCheckingHost(r, i, async (n) => {

@@ -44,6 +44,7 @@ import {
 	underMainnetRules
 } from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
+import { AssetHostVerify } from './asset-host-verify';
 import type {
 	IAssetConversionFundingConfirmation,
 	IAssetConversionHost
@@ -171,6 +172,7 @@ interface IEntry {
 	sample?: ISample;
 	/** The block our host verified in this process: it is not asked again for it. */
 	verified?: string;
+	hostVerify: AssetHostVerify;
 	/** The block of the splice_locked sent on this connection. */
 	sent?: string;
 	/** The block whose host confirmation is pending. */
@@ -206,10 +208,12 @@ interface IEntry {
 	rebroadcast?: boolean;
 	/** The standing refusal of the adoption, from disk (#2366): nothing is asked while it stands. */
 	refused?: IRefusedAt;
-	/** The height of the last sighting, while each new tip is known to build on the last (#2383). */
+	/** The height of the last sighting, while each new tip is known to build on the last and no later scan names another (#2383). */
 	anchoredAt?: number;
 	/** Whether the last scan found the candidate's output unspent, the live funding (#2383). */
 	unspent?: boolean;
+	/** How often a scan found that otherwise than the one before. */
+	turns: number;
 	/** Current lookups in a row whose read had no answer (#2383). */
 	unanswered?: number;
 }
@@ -321,6 +325,8 @@ export class ConversionLockCoordinator {
 			terms,
 			chain: Promise.resolve(),
 			ticket: 0,
+			turns: 0,
+			hostVerify: new AssetHostVerify(),
 			confirmed: !!state.confirmed,
 			...(proved > 0 && {
 				tip: proved + state.minimumDepth - 1,
@@ -552,22 +558,30 @@ export class ConversionLockCoordinator {
 	 * asked again.
 	 */
 	private async verify(e: IEntry, anchor: IAssetSpliceAnchor): Promise<void> {
-		const sample = e.sample;
+		const { sample, ticket } = e;
 		if (!sample?.current()) throw new Error(T.expired);
 		if (this.adopted(e) || e.verified === anchor.blockHash) return;
 		const before = this.journal(e).length;
-		const host = this.deps.host();
+		let heard: boolean;
 		try {
-			if (typeof host?.verifyConversionFunding !== 'function')
-				throw new Error(T.noHost);
-			await host.verifyConversionFunding(
-				this.context(e, anchor.blockHash, sample.height)
+			heard = await e.hostVerify.hear(
+				anchor.blockHash,
+				sample.tip,
+				(): boolean => ticket === e.ticket && sample.current(),
+				async (stands): Promise<void> => {
+					const host = this.deps.host();
+					if (typeof host?.verifyConversionFunding !== 'function')
+						throw new Error(T.noHost);
+					await host.verifyConversionFunding(
+						this.context(e, anchor.blockHash, sample.height, stands)
+					);
+				},
+				(): boolean => !!e.pending?.args.fresh()
 			);
 		} catch (error) {
-			if (!sample.current()) throw new Error(T.expired);
 			throw new LockReport(T.verifyFailed + message(error));
 		}
-		if (!sample.current()) throw new Error(T.expired);
+		if (!heard) throw new Error(T.expired);
 		if (this.journal(e).length !== before) throw new Error(T.historyChanged);
 		// The root and the record's input can come back; a rule of the record
 		// writer, with both in hand, is final (#2366).
@@ -592,10 +606,12 @@ export class ConversionLockCoordinator {
 		e.verified = anchor.blockHash;
 	}
 
+	/** Its lock answers while the call `stands`, by default (a retraction) until the next observation. */
 	private context(
 		e: IEntry,
 		blockHash: string,
-		blockHeight: number
+		blockHeight: number,
+		stands?: () => boolean
 	): IAssetConversionFundingConfirmation {
 		const t = e.terms,
 			ticket = e.ticket;
@@ -619,16 +635,14 @@ export class ConversionLockCoordinator {
 			...(nextHtlcIds && { nextHtlcIds }),
 			currentLock: (): IWalletSpliceLock | undefined => {
 				if (
-					e.ticket !== ticket ||
+					!(stands ? stands() : e.ticket === ticket) ||
 					this.entries.get(key(t.channelId, t.txid)) !== e
 				)
 					return undefined;
-				const h = e.lock.state();
-				// A reconciled entry takes no new sample, and nothing follows its
-				// `reconcile`: its lock stands past the last sample's tip.
-				if (!h.needsReconciliation && e.sample && !e.sample.current())
-					return undefined;
-				const local = this.lastLocal(e);
+				const h = e.lock.state(),
+					local = this.lastLocal(e);
+				// Also when the candidate is in the call's block again: it is taken back.
+				if (stands && h.needsReconciliation) return undefined;
 				return {
 					...identity,
 					...(local && { localBlockHash: local.blockHash }),
@@ -673,7 +687,11 @@ export class ConversionLockCoordinator {
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !fresh()) return Promise.resolve();
-		if (unspent !== undefined) e.unspent = unspent;
+		if (unspent !== undefined && unspent !== e.unspent) {
+			e.unspent = unspent;
+			e.turns++;
+			e.hostVerify.end();
+		}
 		// At most one observation waits on the entry's chain: while a host
 		// verify is out, each later check replaces the waiting one's
 		// arguments, so the chain does not grow (#2151 Step 5a, v2.5 item 2).
@@ -739,7 +757,7 @@ export class ConversionLockCoordinator {
 				e.sighting = tip;
 				return;
 			}
-			e.anchoredAt = undefined;
+			if (e.anchoredAt !== e.sample?.height) e.anchoredAt = undefined;
 			if (!e.sample) {
 				// No height: an adopted lock that lost its anchor needs
 				// reconciliation, on a second absence at a higher tip with no
@@ -1103,8 +1121,14 @@ export class ConversionLockCoordinator {
 		}
 		// Before `confirming` is set: the context reads the store, and a throw
 		// after it would keep the host from being asked again.
-		const ctx = this.context(e, local.blockHash, local.height);
-		const ticket = e.ticket;
+		const { ticket, turns } = e;
+		const ctx = this.context(
+			e,
+			local.blockHash,
+			local.height,
+			// Whatever began since, while the candidate is known to be there.
+			(): boolean => e.anchoredAt !== undefined && e.turns === turns
+		);
 		e.confirming = local.blockHash;
 		const host = this.deps.host();
 		// The confirmation in flight, which a retraction of its block waits

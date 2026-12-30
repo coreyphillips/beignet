@@ -7,12 +7,15 @@
  * #2312. Every other refusal stands and is reported as before, the asks
  * are bounded, an answered confirm is not asked again, and the import
  * lands once. The hosts here check `currentLock()` last, as a wallet host
- * does.
+ * does. A newer observation ends the context when its scan found the output
+ * spent where the last had it unspent, or the reverse; one that found the
+ * splice as it was does not (slow-wallet-host.test.ts).
  *
  * The world: device 0's coordinator over the retained splice, the peer's
  * `splice_locked` taken, then one observation at the lock depth, which
  * verifies, adopts and asks the import. A crossing observation is one that
- * a confirm in flight begins: it proves, verifies and waits for that call.
+ * a confirm in flight begins: it ends the context, proves, verifies and waits
+ * for that call.
  */
 import { expect } from 'chai';
 import fs from 'fs';
@@ -78,6 +81,8 @@ interface IWorld {
 	refusal: (n: number) => string | undefined;
 	/** Whether an observation that begins now stays current. */
 	current: () => boolean;
+	/** Whether the scan of an observation that begins now finds the output unspent. */
+	unspent: boolean;
 	/** What each observation came to, in the order begun: 'running', 'resolved' or its rejection. */
 	outcomes: string[];
 	verifies: number;
@@ -147,6 +152,7 @@ describe('An asset splice confirm refused during a burst of re-proofs is asked a
 			after: (): void => {},
 			refusal: (): undefined => undefined,
 			current: (): boolean => true,
+			unspent: true,
 			outcomes: [],
 			verifies: 0,
 			retracts: 0,
@@ -226,14 +232,16 @@ describe('An asset splice confirm refused during a burst of re-proofs is asked a
 			const n = w.outcomes.length;
 			w.outcomes.push('running');
 			const current = w.current;
-			const done = c.observe(id, txid, 4, prove, current).then(
-				(): void => {
-					w.outcomes[n] = 'resolved';
-				},
-				(error: Error): void => {
-					w.outcomes[n] = error.message;
-				}
-			);
+			const done = c
+				.observe(id, txid, 4, prove, current, undefined, w.unspent)
+				.then(
+					(): void => {
+						w.outcomes[n] = 'resolved';
+					},
+					(error: Error): void => {
+						w.outcomes[n] = error.message;
+					}
+				);
 			running.push(done);
 			return done;
 		};
@@ -241,12 +249,14 @@ describe('An asset splice confirm refused during a burst of re-proofs is asked a
 	}
 
 	/**
-	 * A newer observation that crosses the confirm in flight: it begins,
-	 * proves and verifies, and is left waiting for the call.
+	 * A newer observation that crosses the confirm in flight and ends its
+	 * context: it begins, proves and verifies, and is left waiting for the
+	 * call.
 	 */
 	async function cross(w: IWorld): Promise<void> {
 		const verifies = w.verifies,
 			n = w.outcomes.length;
+		w.unspent = !w.unspent;
 		void w.observe();
 		await until((): boolean => w.verifies > verifies);
 		await turns(3);

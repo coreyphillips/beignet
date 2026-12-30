@@ -632,6 +632,20 @@ export class HeaderChain {
 			}
 	}
 
+	/** Keep the chain as it is. The answer puts it back: its branch wins again. */
+	keep(): () => void {
+		const blocks = [...this.blocks],
+			placed = [...this.placed],
+			salts = [...this.salts];
+		return (): void => {
+			this.blocks = [...blocks];
+			this.placed.clear();
+			for (const [h, t] of placed) this.placed.set(h, t);
+			this.salts.clear();
+			for (const [h, n] of salts) this.salts.set(h, n);
+		};
+	}
+
 	/** The height `txid` is placed at, if any. */
 	heightOf(txid: string): number | undefined {
 		for (const [h, t] of this.placed) if (t === txid) return h;
