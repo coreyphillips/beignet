@@ -32,3 +32,42 @@ export function unansweredRead<E extends Error>(error: E): E {
 export function isUnansweredRead(error: unknown): boolean {
 	return typeof error === 'object' && error !== null && marked.has(error);
 }
+
+/**
+ * The reads of one script's history that the server refused in a row (#2440):
+ * a busy server refuses one now and then, and one that finds a history too
+ * long refuses it at every read.
+ */
+export interface IRefusedHistory {
+	times: number;
+	reported?: true;
+}
+
+const refusals = new WeakMap<object, IRefusedHistory>();
+
+/** Mark `error` as one more refusal in `row`, and return it. */
+export function refusedHistory<E extends Error>(
+	error: E,
+	row: IRefusedHistory
+): E {
+	row.times++;
+	refusals.set(error, row);
+	return error;
+}
+
+/** Whether `error` is a history that `refusedHistory` marked. */
+export function isRefusedHistory(error: unknown): boolean {
+	return typeof error === 'object' && error !== null && refusals.has(error);
+}
+
+/**
+ * Whether the watcher reports `error`: a refused history once a row, from its
+ * `UNANSWERED_READS_REPORTED`th refusal on, and anything else always.
+ */
+export function isReported(error: Error): boolean {
+	const row = refusals.get(error);
+	if (!row) return true;
+	if (row.reported || row.times < UNANSWERED_READS_REPORTED) return false;
+	row.reported = true;
+	return true;
+}

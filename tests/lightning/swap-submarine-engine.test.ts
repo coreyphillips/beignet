@@ -13,6 +13,7 @@ import * as bitcoin from 'bitcoinjs-lib';
 import { BeignetCustomSubtype } from '../../src/lightning/message/custom';
 import { Network } from '../../src/lightning/invoice/types';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
+import { computeScriptHash } from '../../src/lightning/chain/chain-watcher';
 import {
 	ISwapQuote,
 	ISwapRecord,
@@ -36,6 +37,7 @@ import {
 	verifySubmarineSwapTerms
 } from '../../src/lightning/swaps';
 import { FakeDfNetwork, FakeDfPeer } from './helpers/df-transport';
+import { refusingHistories } from './helpers/refusing-server';
 import {
 	FakeOutgoing,
 	ISubmarineClient,
@@ -1327,6 +1329,165 @@ describe('Submarine swap provider engine (issue #743)', function () {
 			expect(isSwapExposure(record(h, client), 2)).to.equal(true);
 			const h2 = await h.restart();
 			expect(isSwapExposure(record(h2, client), 2)).to.equal(false);
+		});
+	});
+
+	describe("a server's error on the contract's history (#2440)", function () {
+		it('loses no funding it saw and exposes no claim it owes, in ten blocks of it at each state', async function () {
+			const h = await submarineHarness({
+				config: { unresolvedAfterBlocks: 60 }
+			});
+			const server = refusingHistories(h.chain);
+			const client = submarineClient();
+			await create(h, client);
+			const funding = fundContract(
+				h.chain,
+				Buffer.from(record(h, client).outputScriptHex, 'hex'),
+				AMOUNT,
+				0
+			);
+			/** Ten blocks of it, and then one with an answer. */
+			const through = async (state: string): Promise<void> => {
+				expect(record(h, client).state).to.equal(state);
+				server.refuse();
+				await tick(h, 10);
+				expect(record(h, client).state).to.equal(state);
+				server.refused.clear();
+				await tick(h);
+			};
+			await tick(h);
+			await through('FUNDING_SEEN');
+			h.spendableMsat = 0n;
+			h.chain.confirm(funding.getId(), h.chain.height);
+			await tick(h);
+			await through('FUNDED');
+			h.spendableMsat = 10_000_000_000n;
+			await tick(h);
+			await through('PAYING');
+			h.outgoing.fulfil(client.paymentHash, client.preimage);
+			await settle();
+			await through('CLAIM_BROADCAST');
+			h.chain.confirm(record(h, client).claimTxid!, h.chain.height);
+			await tick(h, 2);
+			expect(record(h, client).state).to.equal('CLAIM_CONFIRMED');
+			expect(names(h)).to.not.include('swap:funding-lost');
+			expect(names(h)).to.not.include('swap:exposed');
+			expect(h.outgoing.calls).to.have.length(1);
+		});
+
+		it('still ends a funded swap at its deadline, with nothing paid', async function () {
+			const h = await submarineHarness();
+			const server = refusingHistories(h.chain);
+			const client = submarineClient();
+			await create(h, client);
+			h.spendableMsat = 0n;
+			fundContract(
+				h.chain,
+				Buffer.from(record(h, client).outputScriptHex, 'hex'),
+				AMOUNT,
+				h.chain.height
+			);
+			await tick(h);
+			server.refuse();
+			h.chain.height = 1130; // 1130 + 20 + 40 + 3 > 1182
+			await tick(h);
+			const r = record(h, client);
+			expect(r.state).to.equal('FAILED');
+			expect(r.failureReason).to.match(/ceiling/);
+			expect(names(h)).to.include('swap:failed');
+			expect(h.outgoing.calls).to.have.length(0);
+		});
+
+		it('leaves a payment that never left for the next answer, or for its deadline', async function () {
+			for (const answers of [true, false]) {
+				const h = await submarineHarness();
+				const server = refusingHistories(h.chain);
+				const { client } = await paidSwap(h);
+				server.refuse();
+				const outgoing = new FakeOutgoing(
+					(hashHex) => h.ledger.byPaymentHash(hashHex)[0]?.state
+				);
+				const after = await h.restart({ outgoing });
+				await tick(after, 10);
+				expect(record(after, client).state).to.equal('PAYING');
+				expect(outgoing.calls).to.have.length(0);
+				if (answers) server.refused.clear();
+				else after.chain.height = 1130;
+				await tick(after);
+				expect(outgoing.calls).to.have.length(answers ? 1 : 0);
+				const r = record(after, client);
+				expect(r.state).to.equal(answers ? 'PAYING' : 'PAYMENT_FAILED');
+				if (!answers)
+					expect(r.failureReason).to.match(/^re-dispatch refused: .*ceiling/);
+			}
+		});
+
+		for (const built of [true, false])
+			it(`exposes a claim ${
+				built ? 'it cannot raise' : 'it could not build'
+			} so near the refund height, and claims at the first answer`, async function () {
+				const h = await submarineHarness();
+				const server = refusingHistories(h.chain);
+				const { client } = built ? await claimedSwap(h) : await paidSwap(h);
+				server.refuse();
+				if (!built) {
+					h.outgoing.fulfil(client.paymentHash, client.preimage);
+					await settle();
+				}
+				const { state, refundHeight, claimBumps = -1 } = record(h, client);
+				expect(state).to.equal(built ? 'CLAIM_BROADCAST' : 'PREIMAGE_KNOWN');
+				h.chain.height = refundHeight - 14;
+				await tick(h);
+				expect(record(h, client).state).to.equal(state);
+				// A lost connection says nothing of the contract, and comes back.
+				h.chain.getScriptHashHistory = async (): Promise<never> => {
+					throw new Error('The server is gone');
+				};
+				await tick(h);
+				expect(record(h, client).state).to.equal(state);
+				h.chain.getScriptHashHistory = server.history;
+				await h.engine.onBlock(h.chain.height);
+				expect(record(h, client).state).to.equal('EXPOSED');
+				// Refused for some blocks more, it stays so and is told once.
+				await tick(h, 3);
+				expect(record(h, client).state).to.equal('EXPOSED');
+				const told = h.events.filter((e) => e.name === 'swap:exposed');
+				expect(told).to.have.length(1);
+				expect(told[0].data).to.include({
+					reason: 'the server refuses its history',
+					preimageKnown: true
+				});
+				server.refused.clear();
+				await tick(h);
+				const r = record(h, client);
+				expect(r.state).to.equal('CLAIM_BROADCAST');
+				expect(r.claimBumps ?? 0).to.be.greaterThan(claimBumps);
+			});
+
+		it('holds up no other swap at a start: a preimage that came late claims beside it', async function () {
+			const h = await submarineHarness();
+			const server = refusingHistories(h.chain);
+			const [refused, other] = [submarineClient(), submarineClient()];
+			for (const client of [refused, other]) {
+				await paidSwap(h, client);
+				h.outgoing.fail(client.paymentHash);
+				await settle();
+				expect(record(h, client).state).to.equal('PAYMENT_FAILED');
+				h.outgoing.fulfil(client.paymentHash, client.preimage, false);
+			}
+			const { id, outputScriptHex } = record(h, refused);
+			server.refuse(computeScriptHash(Buffer.from(outputScriptHex, 'hex')));
+			const after = await h.restart();
+			expect(record(after, other).state).to.equal('CLAIM_BROADCAST');
+			expect(record(after, refused).state).to.equal('PREIMAGE_KNOWN');
+			expect(
+				after.logs
+					.filter((l) => l.action === 'swap_process_failed')
+					.map((l) => l.data.swapId)
+			).to.deep.equal([id]);
+			server.refused.clear();
+			await tick(after);
+			expect(record(after, refused).state).to.equal('CLAIM_BROADCAST');
 		});
 	});
 

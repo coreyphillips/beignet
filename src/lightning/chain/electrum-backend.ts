@@ -14,7 +14,11 @@ import {
 	type IAssetSpliceInclusionRecovery
 } from './asset-splice-inclusion';
 import { FundingBlockProofs } from './funding-block-proof';
-import { unansweredRead } from './unanswered-read';
+import {
+	refusedHistory,
+	unansweredRead,
+	type IRefusedHistory
+} from './unanswered-read';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 import { fundingProofRule } from '../storage/final-wallet-network';
 import * as bitcoin from 'bitcoinjs-lib';
@@ -115,6 +119,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		}
 	>();
 	private _reconnectTimer: ReturnType<typeof setInterval> | null = null;
+	/** The scripts whose last history read the server refused (#2440). */
+	private readonly refusedHistories = new Map<string, IRefusedHistory>();
 	/** Timeout in ms for individual Electrum RPC calls (default 30s) */
 	readonly callTimeoutMs: number;
 	/** The proofs of fundings under the rules for real blocks. */
@@ -600,23 +606,28 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			throw new Error(`Failed to get script hash history: ${result.error}`);
 		}
 
-		const response = result.value;
-		const history: Array<{ txid: string; height: number }> = [];
-
-		if (response.data && Array.isArray(response.data)) {
-			for (const entry of response.data) {
-				if (entry.result && Array.isArray(entry.result)) {
-					for (const tx of entry.result) {
-						history.push({
-							txid: tx.tx_hash,
-							height: tx.height ?? 0
-						});
-					}
-				}
-			}
+		// The request can be answered while its one script is not: a busy server,
+		// or a history longer than it gives. Callers read an empty list as "no
+		// such transaction", so that is an error and never one (#2440).
+		const entry = result.value.data?.[0];
+		if (!Array.isArray(entry?.result)) {
+			const row = this.refusedHistories.get(scriptHash) ?? { times: 0 };
+			this.refusedHistories.set(scriptHash, row);
+			const script = scriptHash.slice(0, 8);
+			// The server's words go into logs and into an answer to a peer.
+			const reason = describeError(entry?.error ?? 'no answer').slice(0, 120);
+			throw refusedHistory(
+				new ChainBackendUnavailableError(
+					`The server refused the history of script ${script}...: ${reason}`
+				),
+				row
+			);
 		}
-
-		return history;
+		this.refusedHistories.delete(scriptHash);
+		return entry.result.map((tx): { txid: string; height: number } => ({
+			txid: tx.tx_hash,
+			height: tx.height ?? 0
+		}));
 	}
 
 	/**

@@ -89,7 +89,7 @@ function makeSlowElectrum(delayMs: number): Record<string, unknown> {
 			delay({ isErr: () => false, value: { height: 100 } }),
 		subscribeToAddresses: () => delay({ isErr: () => false, value: {} }),
 		getAddressScriptHashesHistory: () =>
-			delay({ isErr: () => false, value: { data: [] } }),
+			delay({ isErr: () => false, value: { data: [{ result: [] }] } }),
 		getTransactions: () =>
 			delay({
 				isErr: () => false,
