@@ -8778,7 +8778,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 	private getLightningBalanceSats(): number {
 		// Use the canonical balance, which counts only channels whose funds are
-		// still live on Lightning (NORMAL / AWAITING_REESTABLISH). Force-closed
+		// still live on Lightning (open, the peer there or away). Force-closed
 		// and closing channels are excluded: their funds are no longer spendable
 		// over Lightning — they are being swept back to the on-chain wallet from
 		// the (CSV-locked) force-close outputs, and would otherwise be

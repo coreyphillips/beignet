@@ -116,6 +116,7 @@ import {
 	type IAssetSponsorLedgerHtlc,
 	type IProfileClaims
 } from '../chain/asset-htlc-claims';
+import { channelTypeRecordsOf } from '../storage/final-channel-type';
 import { finalDaemonForNode } from '../storage/final-daemon-admission';
 import {
 	mostAssetPayments,
@@ -126,6 +127,7 @@ import {
 	usableEstimate,
 	type IOpeningFeerates
 } from '../channel/final-feerates';
+import { releasedFinalSpliceFunding } from '../channel/final-splice-state';
 import {
 	FinalFeerateFollower,
 	type FinalFeerateEvent
@@ -888,11 +890,12 @@ export const ASSET_FORWARD_MIN_CLTV_DELTA = 40;
 export const ASSET_FORWARD_FAIL_BACK_DEPTH = 6;
 
 /**
- * #2187 Step 1, SHOULD 1: the listed states in which a plain final channel
- * is hinted: usable now, in a plain splice's quiet window, or with its peer
- * away (a wallet offline at invoice time keeps its hint).
+ * The listed states of an open plain final channel: usable now, in a plain
+ * splice's quiet window, or with its peer away. It is hinted in them (#2187
+ * Step 1, SHOULD 1: a wallet offline at invoice time keeps its hint) and
+ * counted in the balance.
  */
-const FINAL_HINT_STATES: ReadonlySet<ChannelState> = new Set([
+const FINAL_OPEN_STATES: ReadonlySet<ChannelState> = new Set([
 	ChannelState.NORMAL,
 	ChannelState.CHANNEL_READY,
 	ChannelState.AWAITING_REESTABLISH
@@ -20358,7 +20361,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const kept = this.finalPeerPolicies.get(hex);
 			if (
 				info.auxiliary ||
-				!FINAL_HINT_STATES.has(info.state) ||
+				!FINAL_OPEN_STATES.has(info.state) ||
 				kept?.disabled ||
 				!this.finalStatusOf(hex)
 			)
@@ -47366,7 +47369,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel)
 			return (
-				this.channelManager.assetOpeningCollateral(channelId)?.funded ?? false
+				this.channelManager.assetOpeningCollateral(channelId)?.funded ??
+				// A switch to an asset locks at its funding's depth, and is on
+				// record without a marker until the host has confirmed the lock.
+				channelTypeRecordsOf(
+					this.finalStorage() ?? {},
+					channelId.toString('hex')
+				).at(-1)?.type === 'asset'
 			);
 		const state = channel.getFullState();
 		if (!state.fundingTxid) return false;
@@ -51780,8 +51789,30 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		});
 	}
 
+	/** Where a final wallet keeps its channels. */
+	private finalStorage(): SqliteStorage | undefined {
+		const { finalOpening } = this.channelManager['config'] as {
+			finalOpening?: { storage: SqliteStorage };
+		};
+		return finalOpening?.storage;
+	}
+
 	/**
-	 * Get aggregate balance across all NORMAL channels.
+	 * What a plain splice takes out of this side of a final channel, in msat,
+	 * from the moment this side has signed its funding: that may be on chain
+	 * from then on. 0 without one, and for a splice-in.
+	 */
+	private finalSpliceOutMsat(id: string): bigint {
+		const latest = this.finalStorage()?.loadFinalSpliceAttempts(id).at(-1);
+		if (!latest || latest.adopted || !releasedFinalSpliceFunding(latest))
+			return 0n;
+		const delta = BigInt(latest.candidate!.localDelta) * 1000n;
+		return delta < 0n ? -delta : 0n;
+	}
+
+	/**
+	 * Get aggregate balance across all open channels, those of a final wallet
+	 * included while they hold bitcoin.
 	 */
 	getBalance(): ILightningBalance {
 		let localBalanceMsat = 0n;
@@ -51855,6 +51886,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					unsettledBalanceMsat += htlc.amountMsat;
 				}
 			}
+		}
+
+		// Final channels are not in that list. An open one counts while its
+		// type is plain, which a switch changes at its lock: up to the lock of a
+		// switch to an asset, and from the lock of a switch back. The states are
+		// those of the channel list, so one that is still listed as waiting for
+		// its funding does not count, though it may be open: after a restart,
+		// until the chain has shown its funding again.
+		for (const info of this.channelManager.finalOpeningInfo()) {
+			if (info.auxiliary || !FINAL_OPEN_STATES.has(info.state)) continue;
+			const id = info.channelId.toString('hex');
+			// Only its ledger knows the balance. Without one (a wallet that makes
+			// no updates) the list has what the opening put in.
+			const status = this.finalStatusOf(id);
+			if (!status) continue;
+			localBalanceMsat += status.localBalanceMsat - this.finalSpliceOutMsat(id);
+			remoteBalanceMsat += status.remoteBalanceMsat;
+			for (const htlc of status.htlcs) unsettledBalanceMsat += htlc.amountMsat;
 		}
 
 		return {

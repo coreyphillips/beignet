@@ -137,7 +137,7 @@ describe('LightningNode.getBalance mid-splice accounting', () => {
 			getPendingSpliceLocalBalanceMsat: () => c.pending ?? null
 		}));
 		const result = (LightningNode.prototype as any).getBalance.call({
-			channelManager: { listChannels: () => fakes }
+			channelManager: { listChannels: () => fakes, finalOpeningInfo: () => [] }
 		});
 		return result.localBalanceMsat;
 	}
