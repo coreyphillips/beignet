@@ -1388,9 +1388,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * The close seen for a channel; `spends` lists the outpoints it spent, as
 	 * `txid:index`; `height` is the height the spend was reported at, 0 or -1
-	 * in the mempool; `absent` once a later scan of its outpoint found no
-	 * spend (#2350); `outranked` holds the fundings a confirmed close
-	 * outranks (`outrankedByClose`).
+	 * in the mempool; `absent` once a later scan of its outpoint did not find
+	 * it (#2350); `outranked` holds the fundings a confirmed close outranks
+	 * (`outrankedByClose`).
 	 */
 	private readonly finalObservedClose = new Map<
 		string,
@@ -7826,7 +7826,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A splice seen before this block can have taken the saved exit,
 				// and no later report of it moves the exit back (#2350).
 				if (blockHeight > 0) this.reselectPlainExit(channelIdHex);
-			}
+			} else if (spentOutpoint)
+				// The scan found the channel's next funding where a close was.
+				this.finalCloseAbsent(channelIdHex, spentOutpoint);
 			return [];
 		}
 		let monitor = this.monitors.get(channelIdHex);
@@ -8120,9 +8122,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * A reorganisation took a final channel's close off the chain, so it no
-	 * longer names the exit's funding (#2350). The funding that is back on the
-	 * chain can have reported before this scan did, so the exit is chosen again.
+	 * A reorganisation took a final channel's close off the chain, so it has no
+	 * say in the exit any more (#2350): a scan of the output that it spent found
+	 * no spend, or a splice. The funding that is back on the chain can have
+	 * reported before this scan did, so the exit is chosen again.
 	 */
 	private finalCloseAbsent(id: string, scan: IFundingSpendScan): void {
 		const close = this.finalObservedClose.get(id);
@@ -15045,14 +15048,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				: undefined;
 		// The newest observed descendant spends its ancestors, irrespective of journal order.
 		for (const txid of txids.reverse()) {
-			// A report older than a confirmed close chooses nothing (#2364).
-			const observed = this.outrankedByClose(id, txid)
-				? undefined
-				: seen?.get(txid);
+			// A report older than that close chooses nothing (#2364).
+			const outranked = confirmed?.outranked?.has(txid);
+			const observed = outranked ? undefined : seen?.get(txid);
 			if (
 				(observed &&
 					(observed.height > 0 || (observed.parentAtDepth && !confirmed))) ||
-				this.watchedAtDepth(id, txid) ||
+				(!outranked && this.finalDepthByChannel.get(id)?.has(txid)) ||
 				confirmed?.spends?.some((o): boolean => o.startsWith(txid + ':'))
 			)
 				// A released conversion's exit is the parent's or none.

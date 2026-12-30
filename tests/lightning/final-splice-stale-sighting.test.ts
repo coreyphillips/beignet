@@ -311,6 +311,39 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			}
 		});
 
+		it(`moves the saved exit to the splice when the parent's own scan finds it where a mined close was in ${era} (#2350)`, async () => {
+			const { x, live, child } = await setup(s);
+			forceCloseOnParent(x, live);
+			forgetFunding(x, 0, live.txid);
+			const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+			const sighting = (): void => report(x, 0, child.txid, 0, true);
+			const steps: [string, () => unknown, string][] = [
+				['the splice in the mempool', sighting, child.txid],
+				[
+					'the close',
+					(): unknown => spent(x, 0, commitment, SPENT_AT, live),
+					live.txid
+				],
+				['a sighting that can be older', sighting, live.txid],
+				// A reorganisation: the watcher drops a scan older than the last.
+				[
+					"the parent's scan",
+					(): unknown => spent(x, 0, child.tx, 0, live),
+					child.txid
+				],
+				[
+					'the close, mined again',
+					(): unknown => spent(x, 0, commitment, SPENT_AT + 1, live),
+					live.txid
+				]
+			];
+			for (const [label, run, on] of steps) {
+				run();
+				expect(savedExitOn(x), label).to.equal(on);
+			}
+			expect(exitsSent(x, child.txid), 'broadcasts on the splice').to.equal(2);
+		});
+
 		it(`keeps the saved splice exit when the splice's own close is confirmed in ${era} and only the parent's last height is left (#2350)`, async () => {
 			const { x, live, child } = await setup(s);
 			const m = x.p.managers[0];
