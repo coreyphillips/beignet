@@ -14,22 +14,40 @@ import { isDustOutput } from './closing';
 import { satPerVbyteToSatPerKw } from './types';
 import type { matchedAssetPayoutViews } from './asset-splice-output-view';
 import {
-	ASSET_HTLC_CLAIM_TEXTS,
 	assetAnchorChildKey,
 	assetAnchorCoins,
 	assetAnchorEndedKey,
+	assetHtlcHasDeadline
+} from './anchor-children';
+import {
 	assetHtlcChildFee,
-	assetHtlcHasDeadline,
 	assetHtlcRaiseDue,
 	assetHtlcRaiseTarget,
-	type IProfileClaims
-} from './asset-htlc-claims';
-import type { AssetClaimBudget } from './asset-claim-budget';
-import { mostAtRate } from './final-claim-fees';
+	CLAIM_RAISE_TEXTS,
+	FIRST_RATE,
+	waitsForEstimate,
+	type IFinalClaimRules
+} from './claim-raise';
+import {
+	EXIT_CHILD_VBYTES,
+	exitChildPrice,
+	type IExitChildPrice,
+	type IExitWorth
+} from './exit-child-price';
 import type { IFinalOutputClaim } from './final-output-claims';
+import { isUnansweredRead } from './unanswered-read';
 
 type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
+/** What is read of a commitment. */
+type Commitment = Pick<Match, 'holder' | 'point'> & {
+	view: Pick<Match['view'], 'outputMap' | 'htlcs'>;
+};
+/** What is read of the rules for the claims. */
+type ClaimHost = Partial<
+	Pick<IFinalClaimRules, 'wallet' | 'running' | 'report' | 'blockRenewed'>
+>;
 type Spec = { prevTx: Buffer; prevOutputIndex: number; sequence: number };
+type AnchorAt = Parameters<NonNullable<IFinalOutputClaim['anchor']>>[0];
 
 /** Every input of a child (BIP 125). */
 const RBF = 0xfffffffd;
@@ -54,20 +72,26 @@ const reason = (e: unknown): string =>
  * until it is recorded; at 6 deep its `ended` writes the end of the
  * funding outpoint, which frees every commitment's children. None when
  * the commitment has no anchor of this node's key.
+ *
+ * Under mainnet's rules a commitment of any final channel has it, whether or
+ * not a payment is open, and `exitChildPrice` says what the child pays.
  */
 export function assetAnchorClaim(o: {
 	storage: IFinalOpeningRuntime['storage'];
 	id: string;
 	parent: Transaction;
-	match: Match;
+	match: Commitment;
 	keys: IChannelKeys;
 	rate: number;
-	payments: IProfileClaims;
+	payments: ClaimHost;
 	claims: readonly IFinalOutputClaim[];
-	/** Under mainnet's rules. */
-	budget?: AssetClaimBudget;
+	mainnet?: {
+		rules: IFinalClaimRules;
+		/** What the commitment brings, given the first deadline of the claims that count. */
+		worth: (deadline: number | undefined) => IExitWorth;
+	};
 }): IFinalOutputClaim | undefined {
-	const { storage, id, parent, match, keys, payments } = o;
+	const { storage, id, parent, match, keys, payments, mainnet } = o;
 	const { view } = match;
 	const remote = match.holder === 'remote';
 	const index = remote
@@ -114,7 +138,7 @@ export function assetAnchorClaim(o: {
 	};
 	const waits = (why: string): Error =>
 		Error(
-			ASSET_HTLC_CLAIM_TEXTS.anchorWaits +
+			CLAIM_RAISE_TEXTS.anchorWaits +
 				why +
 				' (channel ' +
 				id +
@@ -170,13 +194,13 @@ export function assetAnchorClaim(o: {
 	 * names the top once its coins restore by name.
 	 */
 	const childOnce = async (
-		tip: number,
-		fundingValue: number,
+		at: AnchorAt,
 		pass: { resend: Transaction | null }
 	): Promise<Transaction | null> => {
+		const { tip, fundingValue } = at;
 		// 1. A claim that counts a coin, else nothing.
 		const needs = needing();
-		if (!needs.length) return null;
+		if (!needs.length && !mainnet) return null;
 		// 2. The recorded children, the top last.
 		const kids = kidsOf(txid);
 		const top = kids[kids.length - 1];
@@ -199,6 +223,7 @@ export function assetAnchorClaim(o: {
 		}
 		const resend = sendable ? top : null;
 		pass.resend = resend;
+		if (resend && at.offered === false) return resend;
 		// 4. The cadence (3.2): child 0 at once, then 6b2's from the top's
 		// locktime, by the earliest expiry of the claims that count.
 		const expiry = Math.min(
@@ -210,6 +235,7 @@ export function assetAnchorClaim(o: {
 		);
 		if (
 			top &&
+			!mainnet &&
 			!assetHtlcRaiseDue({
 				kind: 'htlc_success',
 				since: top.locktime,
@@ -227,7 +253,7 @@ export function assetAnchorClaim(o: {
 		const paid = (tx: Transaction): number =>
 			tx.ins.reduce((a, x): number => {
 				const prev = prevOf(x);
-				if (!prev) throw waits(ASSET_HTLC_CLAIM_TEXTS.unpriced);
+				if (!prev) throw waits(CLAIM_RAISE_TEXTS.unpriced);
 				return a + prev.outs[x.index].value;
 			}, 0) - tx.outs.reduce((a, y): number => a + y.value, 0);
 		const claimFee = Math.max(
@@ -240,17 +266,46 @@ export function assetAnchorClaim(o: {
 			vsize: k.virtualSize()
 		}));
 		const last = sendable ? recorded[recorded.length - 1] : undefined;
-		const target = assetHtlcRaiseTarget({
-			first: 0,
-			current: last
-				? (claimFee + last.fee) / (claimVsize + last.vsize)
-				: claimFee / claimVsize,
-			rate: o.rate
-		});
-		if (target === null) return resend;
+		const current = last
+			? (claimFee + last.fee) / (claimVsize + last.vsize)
+			: claimFee / claimVsize;
+		const priceUnder = ({
+			rules,
+			worth
+		}: NonNullable<typeof mainnet>): IExitChildPrice => {
+			const brings = worth(needs.length ? expiry : undefined);
+			// What comes home without a deadline goes at the live rate.
+			const unpriced =
+				brings.rest > 0 && waitsForEstimate(rules, txid + ':' + index);
+			return exitChildPrice({
+				worth: brings,
+				commitment: { fee: claimFee, vsize: claimVsize },
+				children: recorded,
+				current,
+				tip,
+				since: top?.locktime,
+				vsize: top?.virtualSize() ?? EXIT_CHILD_VBYTES,
+				rate: o.rate,
+				live: unpriced ? undefined : rules.live ?? FIRST_RATE,
+				refused: at.refused,
+				again: at.went === top?.getId()
+			});
+		};
+		const price = mainnet && priceUnder(mainnet);
+		if (price?.held) at.waits?.('fee', 'the child is at its limit');
+		const target = price
+			? price.target
+			: assetHtlcRaiseTarget({ first: 0, current, rate: o.rate }) ?? undefined;
+		if (target === undefined) return resend;
+		/** No child of a higher rate for now. */
+		const without = (why: string, error?: unknown): Transaction | null => {
+			if (!mainnet) throw waits(why);
+			at.waits?.(isUnansweredRead(error) ? 'server' : 'coin', why);
+			return resend;
+		};
 		// 6. The wallet, then the coins (3.4 with v1.1 SHOULD-1).
 		if (!wallet?.selectFeeBumpInputs || !wallet.restoreFeeBumpInputs)
-			throw waits(ASSET_HTLC_CLAIM_TEXTS.noWallet);
+			return without(CLAIM_RAISE_TEXTS.noWallet);
 		const restore = wallet.restoreFeeBumpInputs.bind(wallet);
 		const named = async (
 			input: { hash: Buffer; index: number },
@@ -301,7 +356,7 @@ export function assetAnchorClaim(o: {
 				tx.setWitness(n + 1, [Buffer.alloc(72), Buffer.alloc(33)])
 			);
 			const vsize = tx.virtualSize();
-			const at = (rate: number): number =>
+			const feeAt = (rate: number): number =>
 				assetHtlcChildFee({
 					target: rate,
 					claimFee,
@@ -309,10 +364,8 @@ export function assetAnchorClaim(o: {
 					vsize,
 					children: recorded
 				});
-			const most = o.budget
-				? mostAtRate(o.budget.most(txid), claimVsize + vsize)
-				: Infinity;
-			const fee = Math.min(at(target), most);
+			const most = price?.most(vsize) ?? Infinity;
+			const fee = Math.min(feeAt(target), most);
 			tx.ins.forEach((_, n): void => tx.setWitness(n, []));
 			return {
 				tx,
@@ -321,7 +374,7 @@ export function assetAnchorClaim(o: {
 					coins.reduce((a, c): number => a + Number(c.value), 0) -
 					fee,
 				rate: fee / vsize,
-				atCap: most < at(0)
+				atCap: most < feeAt(0)
 			};
 		};
 		const dust = (value: number): boolean =>
@@ -356,7 +409,11 @@ export function assetAnchorClaim(o: {
 			}
 			built = make();
 		}
-		if (built.atCap) return resend;
+		const capped = (): Transaction | null => {
+			at.waits?.('fee', 'the child is at its limit');
+			return resend;
+		};
+		if (built.atCap) return capped();
 		if (dust(built.value)) {
 			try {
 				const chosen = await wallet.selectFeeBumpInputs(
@@ -364,16 +421,19 @@ export function assetAnchorClaim(o: {
 					satPerVbyteToSatPerKw(Math.min(target, built.rate)),
 					// 3.4: child 0 takes kept coins first (the owner's order), a
 					// re-bid free coins only.
-					{ confirmedOnly: true, sponsorCoins: kids.length ? 'never' : 'first' }
+					{
+						confirmedOnly: true,
+						sponsorCoins: kids.length || !counted.length ? 'never' : 'first'
+					}
 				);
 				chosen.inputs.forEach(add);
 				if (!kids.length) script = Buffer.from(chosen.changeScript);
 			} catch (e) {
-				throw waits(reason(e));
+				return without(reason(e), e);
 			}
 			built = make();
-			if (built.atCap) return resend;
-			if (dust(built.value)) throw waits(ASSET_HTLC_CLAIM_TEXTS.change);
+			if (built.atCap) return capped();
+			if (dust(built.value)) return without(CLAIM_RAISE_TEXTS.change);
 		}
 		// 3.5: each coin signed by its signer, then the anchor by the key
 		// path over every prevout.
@@ -427,7 +487,7 @@ export function assetAnchorClaim(o: {
 			payments.running?.add(busy);
 			const pass: { resend: Transaction | null } = { resend: null };
 			try {
-				return await childOnce(at.tip, at.fundingValue, pass);
+				return await childOnce(at, pass);
 			} catch (e) {
 				// 3.2 with the diff review's MUST-1: a pass that builds no child
 				// sends the top again once its coins restore; its reason is
@@ -450,7 +510,7 @@ export function assetAnchorClaim(o: {
 				);
 			} catch (e) {
 				const error = Error(
-					ASSET_HTLC_CLAIM_TEXTS.endUnrecorded +
+					CLAIM_RAISE_TEXTS.endUnrecorded +
 						reason(e) +
 						' (channel ' +
 						id +

@@ -43,7 +43,7 @@ const givenBack = (tx: Transaction): number =>
 	tx.outs.reduce((sum, { value }) => sum + value, 0);
 
 /** The exit that was asked for. */
-function requestedExit(store: SqliteStorage, id: string): Transaction[] {
+export function requestedExit(store: SqliteStorage, id: string): Transaction[] {
 	if (!store.finalOpeningExitRequested(id)) return [];
 	const exit = store.loadFinalDaemonOpening(id)?.exitToBroadcast;
 	return exit ? [Transaction.fromBuffer(exit)] : [];

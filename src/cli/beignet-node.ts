@@ -11560,6 +11560,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		restoreRevokedRisk?: boolean;
 		auxiliary?: true;
 		conversion?: IConversionStatus;
+		exit?: import('../lightning/channel/final-exit-waits').IFinalExitWait;
+		fundingUnreadSince?: number;
 		fundingUnaccounted?: boolean;
 		payThroughSplice?: boolean;
 		revertedSplices?: Array<{
@@ -11676,6 +11678,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.auxiliary) info.auxiliary = true;
 		// #2151 E1b (B1): the engine's status, every field a JSON primitive.
 		if (ch.conversion) info.conversion = { ...ch.conversion };
+		if (ch.exit) info.exit = { ...ch.exit };
+		if (ch.fundingUnreadSince !== undefined)
+			info.fundingUnreadSince = ch.fundingUnreadSince;
 		if (ch.fundingUnaccounted) info.fundingUnaccounted = ch.fundingUnaccounted;
 		if (ch.payThroughSplice !== undefined)
 			info.payThroughSplice = ch.payThroughSplice;

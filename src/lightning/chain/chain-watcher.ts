@@ -23,6 +23,7 @@ import type {
 } from '../channel/asset-splice-confirmation';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import type { IFinalFundingRead } from '../channel/final-resend';
+import type { FinalExitWait } from '../channel/final-exit-waits';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 import { sha256 } from '../crypto/provider';
 import * as bitcoin from 'bitcoinjs-lib';
@@ -103,6 +104,13 @@ export interface IChainBackend {
 	getTransaction(txid: string): Promise<Buffer>;
 	/** Broadcast a raw transaction hex. Returns txid on success. */
 	broadcastTransaction(rawTxHex: string): Promise<string>;
+	/**
+	 * Broadcast a transaction and the child that pays for it, in this order,
+	 * for a mempool that judges the two together and refuses the first alone.
+	 * False when the server takes no two at once; rejects when it refuses
+	 * these.
+	 */
+	broadcastPackage?(rawTxHexes: string[]): Promise<boolean>;
 	/**
 	 * Get transaction position in a block. Returns { blockHeight, txIndex }.
 	 * Optional. Rejects when the position is unknown rather than reporting a
@@ -637,6 +645,17 @@ export interface IChainWatcherChannelManager {
 	/** Whether the final channels run under mainnet's rules. */
 	finalRules?(): boolean;
 	noteFinalFundingRead?(id: string, txid: string, unspent?: boolean): void;
+	/** A check of a final funding ended; `known`: its history had an answer. */
+	finalFundingChecked?(id: string, txid: string, known: boolean): void;
+	/** Whether `txid`, which goes to the server now, is the channel's requested exit. `lost`: the server took it before. */
+	finalExitSent?(id: string, txid: string, lost: boolean): boolean;
+	/** What the channel's end waits for, or null once a block has it. */
+	noteFinalExit?(
+		id: string,
+		waitsFor: FinalExitWait | null,
+		why?: string,
+		idle?: boolean
+	): void;
 	finalResends?(id: string, reads: readonly IFinalFundingRead[]): Buffer[];
 	finalEndings?(id: string, outpoint: string): bitcoin.Transaction[];
 	finalCloseHeight?(id: string): number | undefined;
@@ -741,6 +760,9 @@ export interface IChainWatcherConfig {
 }
 
 const DEFAULT_MISSING_DEBOUNCE_MS = 30_000;
+
+const errorText = (error: unknown): string =>
+	error instanceof Error ? error.message : String(error);
 
 /** Whether `tx` spends the output `at`. */
 function spendsOutpoint(
@@ -1144,6 +1166,12 @@ export class ChainWatcher extends EventEmitter {
 	private finalRefusals = new Map<string, Set<string>>();
 	/** The exits and closes among them that were refused for a spent funding. */
 	private refusedAsSpent = new Set<string>();
+	/** The exits that the server took, or showed. */
+	private takenExits = new Set<string>();
+	/** The child that last went with a transaction which the server does not show, by txid. */
+	private wentWith = new Map<string, string>();
+	/** Whether the server's last answer was that it takes no two at once. */
+	private noPackages = false;
 	private currentBlockHeight = 0;
 	private tipGeneration?: number;
 	private tipObservation = 0;
@@ -1440,6 +1468,9 @@ export class ChainWatcher extends EventEmitter {
 		this.sentAtTip.clear();
 		this.finalRefusals.clear();
 		this.refusedAsSpent.clear();
+		this.takenExits.clear();
+		this.wentWith.clear();
+		this.noPackages = false;
 
 		// Detach from the ChannelManager, so a stopped watcher stops acting on
 		// channel events. It used to keep broadcasting after node.destroy().
@@ -2443,9 +2474,7 @@ export class ChainWatcher extends EventEmitter {
 
 	/** A broadcast refusal that says the network already has the tx. */
 	private isDuplicateRejection(err: unknown): boolean {
-		return isDuplicateBroadcastRejection(
-			err instanceof Error ? err.message : String(err)
-		);
+		return isDuplicateBroadcastRejection(errorText(err));
 	}
 
 	/**
@@ -2571,16 +2600,23 @@ export class ChainWatcher extends EventEmitter {
 			);
 			return;
 		}
+		let exit: string | undefined;
+		let watched: IWatchedFunding | undefined;
 		try {
 			const txid = bitcoin.Transaction.fromBuffer(tx).getId();
 			// A transaction that was given up and is offered again counts again.
 			this.voidBroadcasts.delete(txid);
 			this.sentAtTip.add(txid);
+			watched = this.finalFundingOf(tx);
+			if (this.exitSent(watched, txid)) exit = txid;
 		} catch {
 			// Not a decodable transaction: the failure path below says so.
 		}
 		const generation = this.lifecycleGeneration;
-		this.broadcastTransaction(tx).catch((err) => {
+		const taken = (): void => {
+			if (exit) this.takenExits.add(exit);
+		};
+		this.broadcastTransaction(tx).then(taken, async (err) => {
 			// A rejection that lands after teardown must not repopulate the retry
 			// queue of a watcher that is no longer retrying anything.
 			if (!this.isCurrentGeneration(generation)) return;
@@ -2597,9 +2633,12 @@ export class ChainWatcher extends EventEmitter {
 			// mempool: that is the success path. Queued, every retry would hear
 			// the same answer until the permanent failure (issue #921).
 			if (txidHex !== undefined && this.isDuplicateRejection(err)) {
+				taken();
 				this.broadcastSucceeded(txidHex, tx);
 				return;
 			}
+			if (exit && (await this.sendWithChild(watched!, tx, err))) return taken();
+			if (!this.isCurrentGeneration(generation)) return;
 			// What a final channel sends at each tip is not queued.
 			const final = txidHex !== undefined ? this.finalFundingOf(tx) : undefined;
 			if (final && !this.tellFinalRefusal(final, tx, err)) return;
@@ -2639,6 +2678,153 @@ export class ChainWatcher extends EventEmitter {
 		);
 	}
 
+	/** Whether `txid` is the exit that a final channel asked for, with nothing in the server's mempool in its place. */
+	private exitSent(
+		watched: IWatchedFunding | undefined,
+		txid: string
+	): boolean {
+		return (
+			!!watched &&
+			!watched.finalRead?.spentBy &&
+			!!this.channelManager.finalExitSent?.(
+				watched.channelId.toString('hex'),
+				txid,
+				this.takenExits.delete(txid)
+			)
+		);
+	}
+
+	/**
+	 * An exit that the server refused goes again, now with the child that pays
+	 * for the two. True once the server took them, which its mempool has yet
+	 * to show. Otherwise the channel's word says what keeps them.
+	 */
+	private async sendWithChild(
+		watched: IWatchedFunding,
+		raw: Buffer,
+		error: unknown
+	): Promise<boolean> {
+		const generation = this.lifecycleGeneration;
+		let word: FinalExitWait = 'server';
+		let why = errorText(error);
+		const note = (): false => {
+			if (this.isCurrentGeneration(generation) && !watched.finalRead?.spentBy)
+				this.channelManager.noteFinalExit?.(
+					watched.channelId.toString('hex'),
+					word,
+					why
+				);
+			return false;
+		};
+		// A child needs the tip that it is made at.
+		if (isSpentInputRejection(why) || this.tipGeneration !== generation)
+			return note();
+		if (!this.backend.broadcastPackage) {
+			word = 'package';
+			return note();
+		}
+		const parent = bitcoin.Transaction.fromBuffer(raw);
+		let child: bitcoin.Transaction | null | undefined;
+		try {
+			child = await this.finalOutputClaims?.(
+				watched.channelId,
+				parent,
+				this.destinationScript,
+				this.getSweepFeeRatePerVbyte?.() ?? 10
+			).find((claim) => claim.anchor)?.anchor!({
+				tip: this.currentBlockHeight,
+				fundingValue: watched.finalFundingValueSat!,
+				refused: true,
+				offered: !this.noPackages,
+				went: this.wentWith.get(parent.getId()),
+				waits: (what, reason): void => {
+					word = what;
+					why = reason;
+				}
+			});
+		} catch (err) {
+			why = errorText(err);
+			if (this.firstRefusal(parent.getId(), why)) this.emitError(err);
+		}
+		if (!child || !this.isCurrentGeneration(generation)) return note();
+		try {
+			if (await this.sendTogether(parent, child)) return true;
+			word = 'package';
+			why = errorText(error);
+		} catch (err) {
+			why = errorText(err);
+		}
+		return note();
+	}
+
+	/** Offer the server a transaction with its child: false where it takes no two at once. */
+	private async sendTogether(
+		parent: bitcoin.Transaction,
+		child: bitcoin.Transaction
+	): Promise<boolean> {
+		const generation = this.lifecycleGeneration;
+		let taken = true;
+		try {
+			taken = await this.backend.broadcastPackage!([
+				parent.toHex(),
+				child.toHex()
+			]);
+		} finally {
+			this.noPackages = !taken;
+			if (taken) this.wentWith.set(parent.getId(), child.getId());
+		}
+		if (taken && this.isCurrentGeneration(generation))
+			for (const tx of [parent, child])
+				this.broadcastSucceeded(tx.getId(), tx.toBuffer());
+		return taken;
+	}
+
+	/**
+	 * Under mainnet's rules, a claim that the server refused goes again with a
+	 * child of its change. True once the server took them.
+	 */
+	private async sendClaimWithChild(
+		claim: IFinalOutputClaim,
+		tx: bitcoin.Transaction,
+		at: { sourceHeight: number; tip: number },
+		error: unknown
+	): Promise<boolean> {
+		if (
+			!claim.raise ||
+			!this.backend.broadcastPackage ||
+			!this.channelManager.finalRules?.() ||
+			this.isDuplicateRejection(error) ||
+			isSpentInputRejection(errorText(error))
+		)
+			return false;
+		const generation = this.lifecycleGeneration;
+		try {
+			const child = await claim.raise(tx, {
+				...at,
+				refused: true,
+				offered: !this.noPackages
+			});
+			return (
+				!!child &&
+				this.isCurrentGeneration(generation) &&
+				(await this.sendTogether(tx, child))
+			);
+		} catch (err) {
+			if (this.firstRefusal(tx.getId(), errorText(err))) this.emitError(err);
+			return false;
+		}
+	}
+
+	/** Whether the server's `reason` to refuse `txid`, its numbers left out, is a new one. */
+	private firstRefusal(txid: string, reason: string): boolean {
+		const told = this.finalRefusals.get(txid) ?? new Set<string>();
+		this.finalRefusals.set(txid, told);
+		const text = reason.replace(/\d+/g, '#');
+		if (told.has(text)) return false;
+		told.add(text);
+		return true;
+	}
+
 	/**
 	 * Whether to report that the server refused what a final channel sends at
 	 * each tip: once for each reason, and never once a block has the
@@ -2653,7 +2839,7 @@ export class ChainWatcher extends EventEmitter {
 		const tx = bitcoin.Transaction.fromBuffer(raw);
 		const txid = tx.getId();
 		const id = watched.channelId.toString('hex');
-		const reason = error instanceof Error ? error.message : String(error);
+		const reason = errorText(error);
 		if (this.channelManager.finalCloseHeight?.(id) !== undefined) return false;
 		if (
 			watched.txid !== txid &&
@@ -2664,12 +2850,7 @@ export class ChainWatcher extends EventEmitter {
 			this.refusedAsSpent.add(txid);
 			this.emit('final:refused-as-spent', watched.channelId, txid, reason);
 		}
-		const told = this.finalRefusals.get(txid) ?? new Set<string>();
-		this.finalRefusals.set(txid, told);
-		const text = reason.replace(/\d+/g, '#');
-		if (told.has(text)) return false;
-		told.add(text);
-		return true;
+		return this.firstRefusal(txid, reason);
 	}
 
 	private onWatchOutput = (txid: string, outputIndex: number): void => {
@@ -3156,8 +3337,10 @@ export class ChainWatcher extends EventEmitter {
 		/** The funding output's value (#2187 Step 6c4, 2.2). */
 		fundingValue?: number
 	): Promise<boolean> {
-		if (!this.backend.listUnspent || !this.finalOutputClaims || superseded())
-			return false;
+		if (superseded()) return false;
+		const idHex = channelId.toString('hex');
+		if (height > 0) this.channelManager.noteFinalExit?.(idHex, null);
+		if (!this.backend.listUnspent || !this.finalOutputClaims) return false;
 		const rate = this.getSweepFeeRatePerVbyte?.() ?? 10;
 		const irrevocable =
 			height > 0 && this.currentBlockHeight - height >= IRREVOCABLE_DEPTH;
@@ -3261,6 +3444,8 @@ export class ChainWatcher extends EventEmitter {
 			this.tipGeneration === this.lifecycleGeneration
 				? new Set<number>()
 				: undefined;
+		let waitsFor: FinalExitWait = 'block';
+		let why: string | undefined;
 		for (const claim of claims) {
 			try {
 				// #2187 Step 6c4 (2.2): this node's anchor takes its own arm.
@@ -3271,7 +3456,11 @@ export class ChainWatcher extends EventEmitter {
 						claim,
 						fundingValue,
 						superseded,
-						needs
+						needs,
+						(what, reason): void => {
+							waitsFor = what;
+							why = reason;
+						}
 					);
 				else
 					await this.claimFinalOutput(
@@ -3307,8 +3496,16 @@ export class ChainWatcher extends EventEmitter {
 				if (needs && was !== undefined) needs.set(at, was);
 			}
 		}
-		if (needs && !superseded())
-			this.finalSponsorNeeds.set(channelId.toString('hex'), needs);
+		if (
+			height <= 0 &&
+			this.tipGeneration === this.lifecycleGeneration &&
+			!superseded()
+		) {
+			this.takenExits.add(parent.getId());
+			this.wentWith.delete(parent.getId());
+			this.channelManager.noteFinalExit?.(idHex, waitsFor, why, !claims.length);
+		}
+		if (needs && !superseded()) this.finalSponsorNeeds.set(idHex, needs);
 		if (
 			balances.size &&
 			!superseded() &&
@@ -3407,7 +3604,8 @@ export class ChainWatcher extends EventEmitter {
 		claim: IFinalOutputClaim,
 		fundingValue: number | undefined,
 		superseded: () => boolean,
-		needs?: Map<string, number>
+		needs: Map<string, number> | undefined,
+		waits: (what: 'coin' | 'fee' | 'server', why: string) => void
 	): Promise<void> {
 		if (superseded()) return;
 		const at = parent.getId() + ':' + claim.outputIndex;
@@ -3437,11 +3635,20 @@ export class ChainWatcher extends EventEmitter {
 		}
 		const tx = await claim.anchor!({
 			tip: this.currentBlockHeight,
-			fundingValue
+			fundingValue,
+			waits
 		});
 		if (needs && claim.need !== undefined) needs.set(at, claim.need);
-		if (superseded()) return;
-		if (tx) await this.broadcastTransaction(tx.toBuffer());
+		if (superseded() || !tx) return;
+		try {
+			await this.broadcastTransaction(tx.toBuffer());
+		} catch (err) {
+			// It goes again at each tip, so a refusal is told once.
+			if (!this.channelManager.finalRules?.() || this.isDuplicateRejection(err))
+				throw err;
+			waits('server', errorText(err));
+			if (this.firstRefusal(tx.getId(), errorText(err))) throw err;
+		}
 	}
 
 	private async claimFinalOutput(
@@ -3513,7 +3720,12 @@ export class ChainWatcher extends EventEmitter {
 				)
 					return;
 			}
-			if (tx && !superseded()) await this.broadcastTransaction(tx.toBuffer());
+			if (!tx || superseded()) return;
+			try {
+				await this.broadcastTransaction(tx.toBuffer());
+			} catch (err) {
+				if (!(await this.sendClaimWithChild(claim, tx, now, err))) throw err;
+			}
 			return;
 		}
 		if (
@@ -3797,6 +4009,11 @@ export class ChainWatcher extends EventEmitter {
 			await spendScan;
 			if (current()) {
 				read.ended = true;
+				this.channelManager.finalFundingChecked?.(
+					watched.channelId.toString('hex'),
+					watched.txid,
+					read.known !== undefined
+				);
 				this.finalFundingChecked(watched.channelId);
 			}
 		}

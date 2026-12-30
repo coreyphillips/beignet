@@ -6,6 +6,7 @@ import type { MessageType } from '../message/types';
 import type { Channel } from './channel';
 import type { ChannelErrorCode } from './channel-actions';
 import type { IAbandonedLocalAdd } from './channel-state';
+import type { FinalExitWait } from './final-exit-waits';
 
 /**
  * Every event ChannelManager emits, with its listener's signature. Arguments
@@ -40,6 +41,18 @@ export interface ChannelManagerEvents {
 	'channel:final-usable': (channelId: Buffer) => void;
 	/** An asset channel of the private splice profile is ready, with the asset splice payments switch on: after channel_ready, after each reestablish once its live funding takes updates, and at a conversion's adoption to asset. Fires on every such event. */
 	'channel:asset-usable': (channelId: Buffer) => void;
+	/** Under mainnet's rules: what the way out of a final channel waits for (`IChannelInfo.exit`) changed. Null once a block has it, or once there is nothing to wait for. */
+	'final:exit-waits': (
+		channelId: Buffer,
+		waitsFor: FinalExitWait | null,
+		reason?: string
+	) => void;
+	/** Under mainnet's rules: the server stopped answering for a final channel's funding (`IChannelInfo.fundingUnreadSince`), or answers again. */
+	'final:funding-unread': (
+		channelId: Buffer,
+		fundingTxid: string,
+		unread: boolean
+	) => void;
 	/** The connection to a peer ended; its channels are being marked for reestablish. Emitted before any of them is. */
 	'peer:disconnected': (peerPubkey: string) => void;
 	/** A protocol violation was answered with a warning and the connection must close. Emitted only when no PeerManager holds the peer's connection. */

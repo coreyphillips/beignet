@@ -41,6 +41,35 @@ function describeError(data: unknown): string {
 	return typeof message === 'string' ? message : String(data);
 }
 
+/** How the servers say that they do not know a method. */
+const UNKNOWN_METHOD =
+	/(unknown|unsupported|invalid|no such) (rpc )?method|unsupported request|method not (found|supported|allowed)|not implemented/i;
+
+/**
+ * Why a server took no package, or undefined when it took it. It answers in
+ * the protocol's own form, or hands on that of bitcoind.
+ */
+function packageRefusal(answer: unknown): string | undefined {
+	const {
+		success,
+		errors,
+		package_msg: message,
+		'tx-results': results
+	} = (answer ?? {}) as Record<string, unknown>;
+	if (success === true || message === 'success') return undefined;
+	const reasons = [
+		...(Array.isArray(errors) ? errors : []),
+		...Object.values(results ?? {})
+	].flatMap((entry): string[] => {
+		const reason = (entry as { error?: unknown } | null)?.error ?? entry;
+		return typeof reason === 'string' ? [reason] : [];
+	});
+	return (
+		reasons.join('; ') ||
+		(typeof message === 'string' ? message : 'no reason given')
+	);
+}
+
 /** The block id an 80 byte header hex names, or undefined without one. */
 function headerHash(hex: unknown): string | undefined {
 	if (typeof hex !== 'string' || !hex) return undefined;
@@ -885,5 +914,30 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		}
 
 		return result.value;
+	}
+
+	/**
+	 * The server names the method from protocol 1.6 on. Some take it before
+	 * that, so it is asked, and one that does not know it says so.
+	 */
+	async broadcastPackage(rawTxHexes: string[]): Promise<boolean> {
+		let answer: unknown;
+		try {
+			answer = await this.withTimeout(
+				this.electrum.requestFromServer(
+					'blockchain.transaction.broadcast_package',
+					[rawTxHexes]
+				),
+				'broadcastPackage'
+			);
+		} catch (error) {
+			const text = error instanceof Error ? error.message : String(error);
+			if (UNKNOWN_METHOD.test(text)) return false;
+			throw new Error(`Failed to broadcast package: ${text}`);
+		}
+		const refusal = packageRefusal(answer);
+		if (refusal !== undefined)
+			throw new Error(`Failed to broadcast package: ${refusal}`);
+		return true;
 	}
 }

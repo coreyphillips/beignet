@@ -372,6 +372,23 @@ export interface ChannelInfo {
 	/** A final channel's asset conversion status (#2151 E1b), absent while it has no conversion attempt. */
 	conversion?: IConversionStatus;
 	/**
+	 * Under mainnet's rules, what the way out of a final channel waits for:
+	 * from the request for this side's exit, or from the peer's commitment in
+	 * the mempool, until a block has the close. `since` is in ms since the
+	 * epoch, of this run. docs/CLOSING-ON-CHAIN.md says what each word means
+	 * for a person.
+	 */
+	exit?: {
+		waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server';
+		since: number;
+	};
+	/**
+	 * Under mainnet's rules, since when (ms since the epoch, of this run) no
+	 * read of a final channel's funding has an answer. Absent while one has,
+	 * and once a block has the close.
+	 */
+	fundingUnreadSince?: number;
+	/**
 	 * Neither mempool nor chain can account for the funding, so the channel is
 	 * quarantined: no new HTLCs, no router edge, no routing hint. Reversible
 	 * and not a close; it clears by itself when the funding is seen again.
