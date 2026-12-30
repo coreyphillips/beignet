@@ -14651,10 +14651,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// N4): its watch stays armed, and it can be a commitment's funding.
 		// A marker outlives a conversion to plain until the next block, and
 		// clears nothing then (#2294): `updateFinalDepth` clears a plain era's
-		// close.
+		// close. A sighting in the mempool can be older than a close seen in a
+		// block and clears none, as in a plain era (#2364).
+		const recorded = this.finalObservedClose.get(id);
 		if (
 			collateral &&
 			height !== undefined &&
+			(height > 0 || !recorded || !ChannelManager.confirmedClose(recorded)) &&
 			!candidateReport &&
 			(!collateral.record || recordReport) &&
 			!this.revertedCandidate(id, txid) &&
@@ -15235,7 +15238,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					!!funding &&
 					!summary.reconciliation &&
 					this.isAssetSpliceFundingAvailable(id, funding) &&
-					!!this.finalDepthByChannel.get(id)?.has(funding);
+					this.watchedAtDepth(id, funding);
 				// An asset-spliced parent keeps its depth as well (#2151 Step 4c2, 4.2).
 				this.finalTransport?.assetSpliceSpendable(
 					id,

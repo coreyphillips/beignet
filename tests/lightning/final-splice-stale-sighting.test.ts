@@ -139,6 +139,8 @@ async function expectOutranked(
 	closed("the parent's watch reports");
 	m.forgetFinalFundingConfirmation(x.p.channelId, parent.txid);
 	closed("the parent's depth is forgotten");
+	report(x, 0, funding, 0, true);
+	closed('the funding is reported in the mempool');
 	report(x, 0, funding, SPENT_AT, true);
 	await settleLong(x.p);
 	expect(closeOf(m, x.p.id), 'the funding is reported again').to.equal(
@@ -342,21 +344,25 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 		});
 	}
 
-	it("keeps a confirmed close of a conversion's parent over the depth its funding had before (#2364)", async () => {
-		const x = await lockRun(s, 'asset');
-		await adoptBoth(x);
-		const m = x.p.managers[0];
-		m.handleNewBlock(x.chain.tipHeight);
-		report(x, 0, x.cand, SPENT_AT);
-		m.handleFundingConfirmed(x.p.channelId, x.cand as never);
-		forgetFunding(x, 0, x.parent);
-		await settleLong(x.p);
-		expect(depthOf(x, 0), "the conversion's funding is at depth").to.equal(
-			true
-		);
-		const parent = parentOutpoint(x);
-		await expectOutranked(x, strangerOn(parent), parent, x.cand);
-	});
+	for (const [from, to] of [
+		['asset', 'plain'],
+		['plain', 'asset']
+	] as const)
+		it(`keeps a confirmed close of a conversion's parent over the depth its funding had before, and over its late sighting, on a channel converted to ${to} (#2364)`, async () => {
+			const x = await lockRun(s, from);
+			await adoptBoth(x);
+			const m = x.p.managers[0];
+			m.handleNewBlock(x.chain.tipHeight);
+			report(x, 0, x.cand, SPENT_AT);
+			m.handleFundingConfirmed(x.p.channelId, x.cand as never);
+			forgetFunding(x, 0, x.parent);
+			await settleLong(x.p);
+			expect(depthOf(x, 0), "the conversion's funding is at depth").to.equal(
+				true
+			);
+			const parent = parentOutpoint(x);
+			await expectOutranked(x, strangerOn(parent), parent, x.cand);
+		});
 
 	it("takes the splice's exit when the splice and its own close are mined before the splice was seen (#2350)", async () => {
 		const { x, live, child } = await openingEra(s);
