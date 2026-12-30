@@ -2472,7 +2472,7 @@ export class WalletFundingProvider implements IFundingProvider {
 		}[],
 		spentBy: readonly string[]
 	): Promise<ISpliceWalletInput[]> {
-		const derive = this.wallet.getAddressFromScriptHash;
+		const derive = this.wallet.getAddressFromScriptHash?.bind(this.wallet);
 		if (!derive || !this.wallet.getPrivateKey)
 			throw new Error('Wallet fee input restoration is unavailable');
 		const refused = (): Error =>
