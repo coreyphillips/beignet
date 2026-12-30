@@ -260,12 +260,13 @@ describe("Mainnet's rules: the ceiling of what an asset channel's end costs", fu
 
 	describe('with 8 payments each way, on the commitment of this side', () => {
 		/**
-		 * It is in a block at an estimate of 300 sat/vB. This side has settled
+		 * It is in a block at an estimate of `satPerVbyte`. This side has settled
 		 * what it takes, and what it sent ends at `E`, `cltvDelta` blocks on.
 		 */
-		const inBlock = async (
-			cltvDelta?: number
-		): Promise<{
+		const inBlock = async ({
+			cltvDelta,
+			satPerVbyte = 300
+		}: { cltvDelta?: number; satPerVbyte?: number } = {}): Promise<{
 			h: number;
 			E: number;
 			/** The outputs of the payments that this side sent, and of those it takes. */
@@ -289,10 +290,10 @@ describe("Mainnet's rules: the ceiling of what an asset channel's end costs", fu
 			for (const { paymentHash } of received)
 				expect(c.w.sender.node.settleHeldHtlc(paymentHash)).to.equal(true);
 			await c.w.settle();
-			estimate(c, S, 300);
+			estimate(c, S, satPerVbyte);
 			(
 				c.node(S) as unknown as { liveFeeRatePerVbyte: () => number }
-			).liveFeeRatePerVbyte = (): number => 300;
+			).liveFeeRatePerVbyte = (): number => satPerVbyte;
 			const E = expiryOf(c, 0);
 			const parent = c.exit(S);
 			const from = (sats: number): number[] =>
@@ -324,10 +325,27 @@ describe("Mainnet's rules: the ceiling of what an asset channel's end costs", fu
 				})
 			));
 
+		it('counts what the claims made with them, to the same sum', () =>
+			withPaymentsSwitch(() =>
+				curveOnce(async () => {
+					const { E, sent, taken, paid, paidAfter } = await inBlock({
+						satPerVbyte: 30
+					});
+					for (const blocks of [1, 2, 150]) await world!.advanceTo(E + blocks);
+					const all = [...sent, ...taken];
+					expect(sumOf(paid(all)) + sumOf(paidAfter(all))).to.be.within(
+						CEILING - 5_000,
+						CEILING
+					);
+				})
+			));
+
 		it('keeps the parts of those that end only after the claims of the others have paid out', () =>
 			withPaymentsSwitch(() =>
 				curveOnce(async () => {
-					const { h, E, sent, taken, paid, paidAfter } = await inBlock(500);
+					const { h, E, sent, taken, paid, paidAfter } = await inBlock({
+						cltvDelta: 500
+					});
 					expect(E).to.be.above(h + 150);
 					for (const blocks of [1, 150]) await world!.advanceTo(h + blocks);
 					for (const fee of paidAfter(taken))
@@ -343,11 +361,11 @@ describe("Mainnet's rules: the ceiling of what an asset channel's end costs", fu
 			));
 	});
 
-	it('counts a payment of a revoked commitment once, though the peer moves it on', () =>
+	it('counts each payment of a revoked commitment once, though the peer moves two of them on', () =>
 		withPaymentsSwitch(async () => {
 			const c = (world = await raiseWorld(s, {
 				generation: 6,
-				coins: { R: Array<number>(6).fill(90_000) }
+				coins: { R: Array<number>(8).fill(90_000) }
 			}));
 			const { R } = c;
 			const held: Buffer[] = [];
@@ -360,15 +378,29 @@ describe("Mainnet's rules: the ceiling of what an asset channel's end costs", fu
 			keepRules(c, R);
 			estimate(c, R, 300);
 			const old = Transaction.fromHex(full.members[0].remoteCommitment);
-			const [at] = [0, 1, 2].map((n) => outputOfValue(old, carrierSat(n)));
 			await c.mine(old, PERMISSIVE);
-			expect(sumOf(coinsPaid(c, R, old))).to.be.within(69_700, 70_000);
-			const next = secondLevelOf(c, old, at);
+			const first = coinsPaid(c, R, old);
+			expect(sumOf(first)).to.be.within(69_700, 70_000);
+			// Two had the most that a claim can have, and have it again.
+			const moved = [0, 1, 2]
+				.map((n) => outputOfValue(old, carrierSat(n)))
+				.filter((at) => (first[at] ?? 0) > CLAIM_CAP - 300);
+			expect(moved.length).to.equal(2);
+			const next = moved.map((at) => secondLevelOf(c, old, at));
 			await stall(c, E, { skip: true });
-			for (const tx of c.spends(R, outpointOf(old, at))) c.drop(R, tx.getId());
-			await c.advanceTo((await c.mine(next, PERMISSIVE)) + 1);
-			const [again] = c.spends(R, outpointOf(next, 0));
-			expect(claimFee(c, R, again)).to.be.within(CLAIM_CAP - 300, CLAIM_CAP);
+			let h = 0;
+			for (const tx of next) {
+				// A block takes all that waits, and R sends its claims again.
+				for (const at of moved)
+					for (const claim of c.spends(R, outpointOf(old, at)))
+						c.drop(R, claim.getId());
+				h = await c.mine(tx, PERMISSIVE);
+			}
+			await c.advanceTo(h + 1);
+			for (const tx of next) {
+				const [again] = c.spends(R, outpointOf(tx, 0));
+				expect(claimFee(c, R, again)).to.be.within(CLAIM_CAP - 300, CLAIM_CAP);
+			}
 		}));
 
 	it('is shared by 17 payments of this side by their units, on the commitment in force', () =>

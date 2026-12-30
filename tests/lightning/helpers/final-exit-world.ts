@@ -11,10 +11,12 @@ import { refusedHistory } from '../../../src/lightning/chain/unanswered-read';
 import { sha256 } from '../../../src/lightning/crypto/provider';
 import {
 	encodeUpdateAddHtlcMessage,
+	encodeUpdateFeeMessage,
 	encodeUpdateFulfillHtlcMessage
 } from '../../../src/lightning/message/channel-update';
 import { MessageType } from '../../../src/lightning/message/types';
 import type {
+	IChannelInfo,
 	IFundingProvider,
 	INodeConfig
 } from '../../../src/lightning/node/types';
@@ -53,6 +55,10 @@ export interface IExitWorldOptions {
 	estimate?: number;
 	/** No block has the channel's funding yet, and the server does not know it. */
 	unfunded?: boolean;
+	/** The server takes two transactions at once, or does not know how to. */
+	packages?: 'taken' | 'unknown';
+	/** What both commitments pay, in sat/kw (default 300). */
+	feeratePerKw?: number;
 }
 
 /** One line of what happened: a send with its answer, or a word to the application. */
@@ -84,6 +90,15 @@ type ChainInside = {
 };
 
 const idOf = (tx: Transaction): string => tx.getId();
+
+/** What an anchor of a commitment holds, in sats, and nothing else here does. */
+const ANCHOR = 330;
+
+/**
+ * A rate as the tests compare it. A signature can come out a byte or two
+ * shorter than the one that is paid for, which moves the third digit.
+ */
+export const twoDigits = (rate: number): number => Number(rate.toPrecision(2));
 
 /** The transactions that were sent, by name. */
 export const sent = (events: readonly IExitEvent[]): string[] =>
@@ -125,6 +140,12 @@ export class ExitWorld {
 	readonly peersOld: Transaction;
 	/** What the server answers to a transaction, in place of taking it. */
 	refuse?: (tx: Transaction) => string | undefined;
+	/** The same for each transaction of two that go at once. */
+	refusePackage?: (tx: Transaction) => string | undefined;
+	/** What the server's mempool asks of a transaction, or of two at once, in sat/vB. */
+	floor = 0;
+	/** Whether the server keeps two that it took at once. */
+	keepsPackages = true;
 	/** The scripts whose reads have no answer, by read. */
 	readonly unread = new Map<string, Set<string>>();
 	/** Every read fails, as without a connection. */
@@ -174,6 +195,18 @@ export class ExitWorld {
 			wire.exchange(1);
 			if (received) wire.exchange(0);
 			wire.deliver();
+		}
+		if (options.feeratePerKw) {
+			wire.stage(
+				0,
+				MessageType.UPDATE_FEE,
+				encodeUpdateFeeMessage({
+					channelId: Buffer.from(id, 'hex'),
+					feeratePerKw: options.feeratePerKw
+				})
+			);
+			wire.exchange(0);
+			wire.exchange(1);
 		}
 		// This side released these preimages, and the peer has not answered.
 		for (const [htlc, n] of settled)
@@ -268,9 +301,12 @@ export class ExitWorld {
 		for (const [name, of] of this.known) this.names.set(idOf(of), name);
 		const [{ hash, index }] = tx.ins;
 		const from = Buffer.from(hash).reverse().toString('hex');
+		const parent = this.known.find(([, of]) => idOf(of) === from)?.[1];
 		const name =
 			this.names.get(idOf(tx)) ??
-			`spend of output ${index} of ${this.names.get(from) ?? from}`;
+			(parent?.outs[index].value === ANCHOR
+				? `child of ${this.names.get(from)}`
+				: `spend of output ${index} of ${this.names.get(from) ?? from}`);
 		this.names.set(idOf(tx), name);
 		return name;
 	}
@@ -297,8 +333,14 @@ export class ExitWorld {
 					Object.assign(fundingProvider, {
 						selectFeeBumpInputs: coins.selectFeeBumpInputs.bind(coins),
 						restoreFeeBumpInputs: coins.restoreFeeBumpInputs.bind(coins),
-						pledgeTransactionInputs: coins.pledgeTransactionInputs.bind(coins)
+						pledgeTransactionInputs: coins.pledgeTransactionInputs.bind(coins),
+						keepSponsorCoins: coins.keepSponsorCoins.bind(coins),
+						renewFinalOpeningPledges: coins.renewFinalOpeningPledges.bind(coins)
 					});
+					// The rule for the coins goes to the provider that was given.
+					(
+						built as unknown as { sponsorRuleGiven?: unknown }
+					).sponsorRuleGiven = undefined;
 					built.on('log', ({ category, action, data }): void => {
 						if (category === 'channel') this.logs.push({ action, data });
 					});
@@ -330,17 +372,10 @@ export class ExitWorld {
 				said: 'taken',
 				tx
 			};
-			const values = tx.ins.map((input): number | undefined => {
-				const from = Buffer.from(input.hash).reverse().toString('hex');
-				return this.chain.transaction(from)?.outs[input.index].value;
-			});
-			if (values.every((v): v is number => v !== undefined))
-				event.fee =
-					values.reduce((a, v): number => a + v, 0) -
-					tx.outs.reduce((a, o): number => a + o.value, 0);
+			event.fee = this.feeOf(tx);
 			this.events.push(event);
 			try {
-				const refused = this.refuse?.(tx);
+				const refused = this.refuse?.(tx) ?? this.below([tx]);
 				if (refused) throw new Error(refused);
 				if (this.options.unfunded && idOf(tx) === idOf(this.funding)) {
 					// Its input is made up, so this chain cannot judge it.
@@ -354,6 +389,11 @@ export class ExitWorld {
 				throw error;
 			}
 		};
+		if (this.options.packages)
+			Object.assign(backend, {
+				broadcastPackage: (raws: string[]): Promise<boolean> =>
+					this.takePackage(raws.map((raw) => Transaction.fromHex(raw)))
+			});
 		const inside = backend as unknown as Record<
 			string,
 			(...args: unknown[]) => Promise<unknown>
@@ -377,6 +417,85 @@ export class ExitWorld {
 				}
 				return answer(...args);
 			};
+		}
+	}
+
+	/**
+	 * The children sent for the commitment `parent`, alone or with it, each
+	 * once: when, and the rate in sat/vB of the two together.
+	 */
+	children(
+		events: readonly IExitEvent[],
+		parent: Transaction
+	): { height: number; rate: number; fee: number; tx: Transaction }[] {
+		const name = `child of ${this.nameOf(parent)}`;
+		const seen = new Set<string>();
+		return events.flatMap(({ what, txid, tx, fee, height }) => {
+			if (!tx || !what.endsWith(name) || seen.has(txid!)) return [];
+			seen.add(txid!);
+			const all = fee! + this.feeOf(parent, [this.funding])!;
+			const rate = all / (tx.virtualSize() + parent.virtualSize());
+			return [{ height, rate: twoDigits(rate), fee: fee!, tx }];
+		});
+	}
+
+	/** What a transaction pays, in sats, where its inputs are on the chain or in `among`. */
+	private feeOf(
+		tx: Transaction,
+		among: readonly Transaction[] = []
+	): number | undefined {
+		const values = tx.ins.map(({ hash, index }): number | undefined => {
+			const from = Buffer.from(hash).reverse().toString('hex');
+			return (
+				among.find((each) => idOf(each) === from) ??
+				this.chain.transaction(from)
+			)?.outs[index].value;
+		});
+		return values.every((v): v is number => v !== undefined)
+			? values.reduce((a, v): number => a + v, 0) -
+					tx.outs.reduce((a, o): number => a + o.value, 0)
+			: undefined;
+	}
+
+	/** Why the server's mempool does not take `txs` together, if so. */
+	private below(txs: readonly Transaction[]): string | undefined {
+		const fee = txs.reduce(
+			(a, tx): number => a + (this.feeOf(tx, txs) ?? 0),
+			0
+		);
+		const least =
+			this.floor * txs.reduce((a, tx): number => a + tx.virtualSize(), 0);
+		return fee < least
+			? `min relay fee not met, ${fee} < ${Math.ceil(least)}`
+			: undefined;
+	}
+
+	/** Two transactions at once: the server judges what they pay together. */
+	private async takePackage(txs: readonly Transaction[]): Promise<boolean> {
+		const last = txs[txs.length - 1];
+		const event: IExitEvent = {
+			height: this.chain.height,
+			what: txs.map((tx): string => this.nameOf(tx)).join(' with '),
+			txid: idOf(last),
+			said: 'taken',
+			tx: last,
+			fee: this.feeOf(last, txs)
+		};
+		this.events.push(event);
+		if (this.options.packages === 'unknown') {
+			event.said = 'unknown method';
+			return false;
+		}
+		try {
+			const refused =
+				txs.map((tx) => this.refusePackage?.(tx)).find(Boolean) ??
+				this.below(txs);
+			if (refused) throw new Error(refused);
+			if (this.keepsPackages) for (const tx of txs) this.chain.admit(tx);
+			return true;
+		} catch (error) {
+			event.said = 'refused: ' + (error as Error).message;
+			throw error;
 		}
 	}
 
@@ -465,6 +584,12 @@ export class ExitWorld {
 		for (const known of byScript.values()) known.delete(txid);
 	}
 
+	/** Drop all that waits, what spends another first. */
+	forgetAll(): void {
+		for (const txid of [...this.chain.mempool.keys()].reverse())
+			this.forget(txid);
+	}
+
 	/** Leave these reads of output `index` of `tx` without an answer from now on. */
 	leaveUnread(
 		tx: Transaction,
@@ -489,6 +614,13 @@ export class ExitWorld {
 		if (at.filter((v): boolean => v === value).length !== 1)
 			throw new Error(`fixture: ${value} is not one output of ${at.join()}`);
 		return `spend of output ${at.indexOf(value)} of ${this.nameOf(tx)}`;
+	}
+
+	/** The channel's row, as the application lists it. */
+	get row(): IChannelInfo {
+		return this.started!.node.listChannels().find(
+			({ channelId }) => channelId.toString('hex') === this.id
+		)!;
 	}
 
 	/** The output of the funding transaction that funds the channel. */

@@ -29,6 +29,7 @@ import { conversionInit } from './helpers/conversion-managers';
 import {
 	exitWorld,
 	preimageOf,
+	twoDigits,
 	type ExitWorld,
 	type IExitEvent,
 	type IExitWorldOptions
@@ -58,7 +59,7 @@ function rates(
 		children.add(e.txid!);
 		const fee = e.fee! + (child ? claim!.fee! : 0);
 		const vsize = e.tx.virtualSize() + (child ? claim!.tx!.virtualSize() : 0);
-		all.push([e.height, Math.round((10 * fee) / vsize) / 10]);
+		all.push([e.height, twoDigits(fee / vsize)]);
 	}
 	return all;
 }
@@ -163,8 +164,8 @@ describe("Mainnet's rules: what this side claims from a commitment", function ()
 			expect(rates(at.events, claim)).to.deep.equal([
 				[MINED, 10],
 				[MINED + 3, 15],
-				[MINED + 5, 22.5],
-				[MINED + 7, 33.8]
+				[MINED + 5, 23],
+				[MINED + 7, 34]
 			]);
 		});
 
@@ -183,7 +184,7 @@ describe("Mainnet's rules: what this side claims from a commitment", function ()
 			expect(rates(at.events, at.w.claimOf(at.of, 60_000))).to.deep.equal([
 				[MINED, 10],
 				[MINED + 2, 15],
-				[MINED + 4, 22.5]
+				[MINED + 4, 23]
 			]);
 		});
 
@@ -374,7 +375,7 @@ describe("Mainnet's rules: what this side claims from a commitment", function ()
 				expect(rates(at.events, claim)).to.deep.equal([
 					...blocks.map((n): [number, number] => [MINED + n, 10]),
 					...blocks.map((n): [number, number] => [MINED + every + n, 15]),
-					[MINED + 2 * every, 22.5]
+					[MINED + 2 * every, 23]
 				]);
 			});
 

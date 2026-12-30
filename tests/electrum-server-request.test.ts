@@ -261,6 +261,65 @@ describe('Electrum: one request to the connected server and to no other', functi
 		);
 	});
 
+	it('offers a transaction with its child at once, and tells a server that cannot from one that refuses them', async () => {
+		const [server, at] = await newServer();
+		const backend = new ElectrumBackend(await connected(at));
+		const method = 'blockchain.transaction.broadcast_package';
+		const said = (answer: object): Promise<string> => {
+			server.answers[method] = answer;
+			return refusal(backend.broadcastPackage(['aa', 'bb']));
+		};
+		const no = 'Failed to broadcast package: ';
+		const low = 'mempool min fee not met, 100 < 240';
+		for (const [result, expected] of [
+			// The protocol's own form.
+			[{ success: true }, 'answered: true'],
+			[
+				{ success: false, errors: [{ txid: 'aa'.repeat(32), error: low }] },
+				no + low
+			],
+			[{ success: false }, no + 'no reason given'],
+			// That of bitcoind, handed on.
+			[
+				{
+					package_msg: 'success',
+					'tx-results': { ['ab'.repeat(32)]: { txid: 'aa'.repeat(32) } }
+				},
+				'answered: true'
+			],
+			[
+				{
+					package_msg: 'transaction failed',
+					'tx-results': {
+						['ab'.repeat(32)]: { txid: 'aa'.repeat(32), error: low },
+						['cd'.repeat(32)]: {
+							txid: 'bb'.repeat(32),
+							error: 'bad-txns-inputs-missingorspent'
+						}
+					}
+				},
+				no + low + '; bad-txns-inputs-missingorspent'
+			],
+			[{ package_msg: 'package-not-sorted' }, no + 'package-not-sorted'],
+			[null, no + 'no reason given']
+		] as const)
+			expect(await said({ result })).to.equal(expected);
+		for (const message of [
+			// As electrs 0.10.10 says it, and others.
+			'method not found',
+			`unknown method "${method}"`,
+			`Unsupported request: ${method}`
+		])
+			expect(
+				await said({ error: { code: -32601, message } }),
+				message
+			).to.equal('answered: false');
+		expect(await said({ error: { code: 1, message: 'busy' } })).to.equal(
+			no + 'busy'
+		);
+		expect(server.requests[0]).to.deep.equal([method, [['aa', 'bb']]]);
+	});
+
 	it("keeps out of another network's connection", async () => {
 		const [server, at] = await newServer();
 		await connected(at);
