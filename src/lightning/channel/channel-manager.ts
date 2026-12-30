@@ -14535,8 +14535,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	/**
 	 * The funding's last report is older than the channel's confirmed close
 	 * (#2364). A reorganisation can have put the close in its place with its
-	 * watch still reading, so its depth neither clears the close nor opens
-	 * the gate until that watch reports it in a block again.
+	 * watch still reading, so its depth neither clears the close, opens the
+	 * gate nor takes the exit until that watch reports it in a block again.
 	 */
 	private outrankedByClose(id: string, txid: string): boolean {
 		return !!this.finalObservedClose.get(id)?.outranked?.has(txid);
@@ -15042,11 +15042,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				: undefined;
 		// The newest observed descendant spends its ancestors, irrespective of journal order.
 		for (const txid of txids.reverse()) {
-			const observed = seen?.get(txid);
+			// A report older than a confirmed close chooses nothing (#2364).
+			const observed = this.outrankedByClose(id, txid)
+				? undefined
+				: seen?.get(txid);
 			if (
 				(observed &&
 					(observed.height > 0 || (observed.parentAtDepth && !confirmed))) ||
-				this.finalDepthByChannel.get(id)?.has(txid) ||
+				this.watchedAtDepth(id, txid) ||
 				confirmed?.spends?.some((o): boolean => o.startsWith(txid + ':'))
 			)
 				// A released conversion's exit is the parent's or none.

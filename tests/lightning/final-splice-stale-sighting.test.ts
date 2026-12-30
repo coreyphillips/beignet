@@ -11,7 +11,8 @@
  * sighting over a close seen in a block replace a saved force-close exit, nor
  * does the last height of an ancestor of the funding that close spent, until a
  * reorganisation takes that close off the chain. A close seen in a block moves
- * the saved exit to the funding it spent (#2350).
+ * the saved exit to the funding it spent (#2350), over a depth of the splice
+ * from before it too (#2364).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -220,6 +221,28 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
 			await expectOutranked(x, commitment, live, child.txid);
 		});
+
+		it(`takes the parent's exit over a depth its splice had before the parent's mined close in ${era}, until the splice is reported again (#2350, #2364)`, async () => {
+			const { x, live, child } = await setup(s);
+			const m = x.p.managers[0];
+			report(x, 0, child.txid, SPENT_AT, true);
+			m.handleFundingConfirmed(x.p.channelId, child.txid as never);
+			forgetFunding(x, 0, live.txid);
+			expect(forceExit(x, 0).ok, 'the force close').to.equal(true);
+			expect(savedExitOn(x), 'the splice at depth').to.equal(child.txid);
+			// A block takes the splice's place with the peer's commitment, and the
+			// splice's watch has not read it yet.
+			const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+			spent(x, 0, commitment, SPENT_AT, live);
+			expect(savedExitOn(x), 'the close').to.equal(live.txid);
+			expect(forceExit(x, 0).ok, 'a repeated force close').to.equal(true);
+			expect(savedExitOn(x), 'a repeated force close').to.equal(live.txid);
+			forgetFunding(x, 0, child.txid);
+			expect(savedExitOn(x), 'the splice absent').to.equal(live.txid);
+			report(x, 0, child.txid, SPENT_AT, true);
+			expect(savedExitOn(x), 'the splice in a block').to.equal(child.txid);
+		});
+
 		it(`keeps the saved parent exit when the sighting follows a confirmed close in ${era}, until the candidate is in a block (#2350)`, async () => {
 			const { x, live, child } = await setup(s);
 			forceCloseOnParent(x, live);
