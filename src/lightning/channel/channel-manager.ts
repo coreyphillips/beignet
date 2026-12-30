@@ -7827,8 +7827,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// and no later report of it moves the exit back (#2350).
 				if (blockHeight > 0) this.reselectPlainExit(channelIdHex);
 			} else if (spentOutpoint)
-				// The scan found the channel's next funding where a close was.
-				this.finalCloseAbsent(channelIdHex, spentOutpoint);
+				// The scan found the channel's next funding, no close.
+				this.finalCloseAbsent(channelIdHex, {
+					...spentOutpoint,
+					expectedSpendTxid: txid
+				});
 			return [];
 		}
 		let monitor = this.monitors.get(channelIdHex);
@@ -8099,7 +8102,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		feeRatePerVbyte = 10
 	): boolean {
 		const channelIdHex = channelId.toString('hex');
-		if (scan) this.finalCloseAbsent(channelIdHex, scan);
+		// Only a final channel's scan names a splice that it found: an ordinary
+		// channel's leg names the one it ignores, there or not.
+		if (scan && !this.channels.has(channelIdHex))
+			this.finalCloseAbsent(channelIdHex, scan);
 		const monitor = this.monitors.get(channelIdHex);
 		if (!monitor) return false;
 		const wasCommitmentConfirmed = monitor.isCommitmentConfirmed();
@@ -8122,29 +8128,35 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * A reorganisation took a final channel's close off the chain, so it has no
-	 * say in the exit any more (#2350): a scan of the output that it spent found
-	 * no spend, or a splice. The funding that is back on the chain can have
-	 * reported before this scan did, so the exit is chosen again.
+	 * A scan of a final channel's funding output found no close: no spend, or
+	 * the splice `expectedSpendTxid`. A reorganisation took a close seen there
+	 * before off the chain, so it has no say in the exit any more, and the exit
+	 * is chosen again: the funding that is back on the chain can have reported
+	 * before this scan did (#2350). The same whenever a splice was found: an
+	 * adopted one in the mempool does not name itself, nor does one whose coin a
+	 * commitment in the mempool spends.
 	 */
 	private finalCloseAbsent(id: string, scan: IFundingSpendScan): void {
 		const close = this.finalObservedClose.get(id);
-		if (
-			!close ||
-			close.absent ||
-			!close.spends?.includes(scan.txid + ':' + scan.outputIndex)
-		)
-			return;
-		close.absent = true;
-		this.reselectPlainExit(id);
+		const left =
+			!!close &&
+			!close.absent &&
+			!!close.spends?.includes(scan.txid + ':' + scan.outputIndex);
+		if (left) close.absent = true;
+		if (left || scan.expectedSpendTxid)
+			this.reselectPlainExit(id, undefined, scan);
 	}
 
 	/**
 	 * The exit chosen again, for a close that names its funding by a block or
-	 * no longer names one (#2350). `unspent` is the funding the report found
-	 * unspent, if any.
+	 * no longer names one, or for the splice that `scan` found (#2350).
+	 * `unspent` is the funding the report found unspent, if any.
 	 */
-	private reselectPlainExit(id: string, unspent?: string): void {
+	private reselectPlainExit(
+		id: string,
+		unspent?: string,
+		scan?: IFundingSpendScan
+	): void {
 		const storage = this.config.finalOpening?.storage;
 		// A conversion's exits stay where a confirmed close left them, as in
 		// `observeFinalFunding`.
@@ -8159,7 +8171,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				id,
 				storage,
 				unspent,
-				'Exit switch failed: '
+				'Exit switch failed: ',
+				scan
 			);
 	}
 
@@ -14662,12 +14675,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// A marker outlives a conversion to plain until the next block, and
 		// clears nothing then (#2294): `updateFinalDepth` clears a plain era's
 		// close. A sighting in the mempool can be older than a close seen in a
-		// block and clears none, as in a plain era (#2364).
+		// block and clears none, as in a plain era (#2364), until a scan of the
+		// output that the close spent did not find it any more.
 		const recorded = this.finalObservedClose.get(id);
 		if (
 			collateral &&
 			height !== undefined &&
-			(height > 0 || !recorded || !ChannelManager.confirmedClose(recorded)) &&
+			(height > 0 ||
+				!recorded ||
+				recorded.absent ||
+				!ChannelManager.confirmedClose(recorded)) &&
 			!candidateReport &&
 			(!collateral.record || recordReport) &&
 			!this.revertedCandidate(id, txid) &&
@@ -14792,10 +14809,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		id: string,
 		storage: SqliteStorage,
 		unspent: string | undefined,
-		prefix = 'Asset conversion exit switch failed: '
+		prefix = 'Asset conversion exit switch failed: ',
+		scan?: IFundingSpendScan
 	): void {
 		try {
-			if (this.switchFinalExit(id, storage, unspent))
+			if (this.switchFinalExit(id, storage, unspent, scan))
 				this.exitSwitchReports.delete(id);
 		} catch (error) {
 			const text = prefix + describeThrown(error);
@@ -14892,17 +14910,25 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * its broadcast, so the observed branch's exit goes out then too, and so
 	 * does a channel's only exit once the scan reports its funding `unspent`.
 	 * The saved exit a start missed goes out as it is, on that same report.
+	 * Where no report or close names a branch, the splice that `scan` found on
+	 * the saved exit's own funding does: that exit cannot confirm (#2350).
 	 */
 	private switchFinalExit(
 		id: string,
 		storage: SqliteStorage,
-		unspent: string | undefined
+		unspent: string | undefined,
+		scan?: IFundingSpendScan
 	): boolean {
 		const opening = storage.loadFinalDaemonOpening(id);
 		const close = opening?.exitToBroadcast;
 		if (!close) return false;
-		const hash = this.observedFinalExit(id);
 		const funding = bitcoin.Transaction.fromBuffer(close).ins[0].hash;
+		const splice =
+			scan?.expectedSpendTxid &&
+			Buffer.from(funding).reverse().toString('hex') === scan.txid
+				? Buffer.from(scan.expectedSpendTxid, 'hex').reverse()
+				: undefined;
+		const hash = this.observedFinalExit(id) ?? splice;
 		const request = hash
 			? funding.equals(hash)
 				? opening.exitUnsaved
@@ -15058,18 +15084,32 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			// A report older than that close chooses nothing (#2364).
 			const outranked = confirmed?.outranked?.has(txid);
 			const observed = outranked ? undefined : seen?.get(txid);
-			if (
+			const reported =
 				(observed &&
 					(observed.height > 0 || (observed.parentAtDepth && !confirmed))) ||
-				(!outranked && this.finalDepthByChannel.get(id)?.has(txid)) ||
-				confirmed?.spends?.some((o): boolean => o.startsWith(txid + ':'))
+				(!outranked && this.finalDepthByChannel.get(id)?.has(txid));
+			if (
+				!reported &&
+				!confirmed?.spends?.some((o): boolean => o.startsWith(txid + ':'))
 			)
-				// A released conversion's exit is the parent's or none.
-				return candidate &&
-					released?.parentOutpoint &&
-					!released.parentOutpoint.startsWith(txid + ':')
-					? undefined
-					: Buffer.from(txid, 'hex').reverse();
+				continue;
+			// A released conversion's exit is the parent's or none.
+			if (
+				candidate &&
+				released?.parentOutpoint &&
+				!released.parentOutpoint.startsWith(txid + ':')
+			)
+				return undefined;
+			// The close names its funding only while our exit there is on offer.
+			// Once the channel was used on a locked splice, only the splice's is,
+			// and a force close takes that one.
+			const hash = Buffer.from(txid, 'hex').reverse();
+			return reported ||
+				storage
+					.loadFinalFundingExits(id)
+					.some((v): boolean => v.fundingTxid.equals(hash))
+				? hash
+				: undefined;
 		}
 		return undefined;
 	}
