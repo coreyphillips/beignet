@@ -1797,15 +1797,22 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 				/* logged on the funding path; a pledge miss is not fatal */
 			}
 		}
-		const observation = await this.deps.resolver.observe({
-			htlc: htlcOf(current),
-			funding: { txid: fundingTxid, vout: fundingVout },
-			recorded: {
-				fundingHeight: current.fundingHeight,
-				resolutionTxid: current.resolution?.txid,
-				resolutionHeight: current.resolution?.height
-			}
-		});
+		let observation: ISwapChainObservation;
+		try {
+			observation = await this.deps.resolver.observe({
+				htlc: htlcOf(current),
+				funding: { txid: fundingTxid, vout: fundingVout },
+				recorded: {
+					fundingHeight: current.fundingHeight,
+					resolutionTxid: current.resolution?.txid,
+					resolutionHeight: current.resolution?.height
+				}
+			});
+		} catch (err) {
+			// The preimage is recorded: the settle owed waits on no read (#2440).
+			if (current.state === 'CLAIMED') await this.settle(current);
+			throw err;
+		}
 		const height = observation.height;
 
 		// A recorded resolution the chain no longer shows is history, not
