@@ -146,7 +146,20 @@ describe('asset splice balances and commitment admission on the original devices
 			assert.deepEqual(adopted.previousFundingTxids, [e.parent.fundingTxid]);
 			assert.equal(adopted.htlcCount, 0);
 			assert.equal(adopted.htlcUsable, false);
-			await c.observe(f.id, txid, undefined, proof, () => true);
+			// The second answer without it, at a higher tip, takes it back (#2417).
+			for (const tip of [15, 16]) {
+				assert.notEqual(row().state, ChannelState.ERRORED);
+				await c.observe(
+					f.id,
+					txid,
+					undefined,
+					proof,
+					() => true,
+					undefined,
+					undefined,
+					tip
+				);
+			}
 			assert.equal(row().state, ChannelState.ERRORED);
 			assert.equal(row().localBalanceMsat, 0n);
 			assert.equal(row().remoteBalanceMsat, 0n);
