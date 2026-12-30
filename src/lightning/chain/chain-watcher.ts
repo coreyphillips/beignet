@@ -8,7 +8,12 @@
 
 import { collectFinalPeerSecretConflicts } from '../storage/final-peer-secrets';
 import { clearReportMark, markReportCurrent } from './report-tip';
-import { isUnansweredRead, UNANSWERED_READS_REPORTED } from './unanswered-read';
+import {
+	isRefusedHistory,
+	isReported,
+	isUnansweredRead,
+	UNANSWERED_READS_REPORTED
+} from './unanswered-read';
 import { EventEmitter } from 'events';
 import type { IAssetSpliceInclusionRecovery } from './asset-splice-inclusion';
 import type {
@@ -83,6 +88,8 @@ export interface IChainBackend {
 	 * height}. height=0 means unconfirmed. It lists mempool transactions
 	 * (height 0 or below): a released conversion's timeout reads a candidate
 	 * missing from it as absent and cancels it (#2151 Step 6c1, section 7).
+	 * An empty list says that the script has no transaction. A backend that
+	 * could not learn it, or got an error for this script, rejects (#2440).
 	 */
 	getScriptHashHistory(
 		scriptHash: string
@@ -426,7 +433,8 @@ type SpliceInputCheck =
 
 /**
  * The per-input first read of an adopted splice's inputs (issue #2248,
- * readSpliceInputsNow), one answer per watched input.
+ * readSpliceInputsNow), one answer per watched input the server gave a
+ * history for.
  */
 export type SpliceInputRead = { inputIndex: number } & (
 	| { outcome: 'none' }
@@ -1166,7 +1174,7 @@ export class ChainWatcher extends EventEmitter {
 	 * background chain failure must not become a process crash.
 	 */
 	private emitError(err: Error): void {
-		if (this.listenerCount('error') === 0) return;
+		if (this.listenerCount('error') === 0 || !isReported(err)) return;
 		this.emit('error', err);
 	}
 
@@ -1823,9 +1831,10 @@ export class ChainWatcher extends EventEmitter {
 	 * events and latched the same way. One answer per watched input:
 	 * `none`, `conflict` with its depth, or `not-ready` before the first
 	 * header (or when the watch was replaced during the read, or a header
-	 * overtook it, so what it reported was stale). Rejects on a
-	 * transport failure, and when the server's parent transaction does not
-	 * name the watched outpoint.
+	 * overtook it, so what it reported was stale). An input whose history
+	 * the server refuses is reported and has no answer: the caller still
+	 * waits for the others' (#2440). Rejects on a transport failure, and when
+	 * the server's parent transaction does not name the watched outpoint.
 	 */
 	async readSpliceInputsNow(
 		channelId: Buffer,
@@ -1836,25 +1845,29 @@ export class ChainWatcher extends EventEmitter {
 		const watches = [...this.watchedSpliceInputs].filter(([key]) =>
 			key.startsWith(prefix)
 		);
-		return Promise.all(
-			watches.map(async ([key, watched]): Promise<SpliceInputRead> => {
-				const read = await this.checkSpliceInputConflict(
-					key,
-					watched,
-					generation
-				);
+		const reads = await Promise.all(
+			watches.map(async ([key, watched]): Promise<SpliceInputRead[]> => {
+				let read: SpliceInputCheck;
+				try {
+					read = await this.checkSpliceInputConflict(key, watched, generation);
+				} catch (err) {
+					if (!isRefusedHistory(err)) throw err;
+					this.reportSpliceInputCheckError(watched, err);
+					return [];
+				}
 				switch (read.outcome) {
 					case 'stale':
-						return { inputIndex: watched.inputIndex, outcome: 'not-ready' };
+						return [{ inputIndex: watched.inputIndex, outcome: 'not-ready' }];
 					case 'unresolved':
 						throw new Error(
 							`the server's transaction ${watched.txid} names no output ${watched.vout}`
 						);
 					default:
-						return { inputIndex: watched.inputIndex, ...read };
+						return [{ inputIndex: watched.inputIndex, ...read }];
 				}
 			})
 		);
+		return reads.flat();
 	}
 
 	/**
@@ -3538,17 +3551,24 @@ export class ChainWatcher extends EventEmitter {
 			const child = claim.child?.(spend, index);
 			let childSettled = !child;
 			if (child)
-				await this.claimFinalOutput(
-					id,
-					spend,
-					Math.max(0, entry.height),
-					child,
-					rate,
-					superseded,
-					undefined,
-					needs,
-					settled && ((): void => void (childSettled = true))
-				);
+				try {
+					await this.claimFinalOutput(
+						id,
+						spend,
+						Math.max(0, entry.height),
+						child,
+						rate,
+						superseded,
+						undefined,
+						needs,
+						settled && ((): void => void (childSettled = true))
+					);
+				} catch (err) {
+					// A refused history of the child holds up nothing below, which
+					// is this claim's own (#2440).
+					if (!isRefusedHistory(err)) throw err;
+					this.emitError(err as Error);
+				}
 			// #2187 Step 6b2 (section 1 with v1.1 NIT-2): a claim in the mempool
 			// is raised by a wallet child of its change; a fault is reported as
 			// the claims pass reports one, and the loop goes on.
@@ -3724,9 +3744,16 @@ export class ChainWatcher extends EventEmitter {
 			let mempoolCandidate = height === 0 || height === -1;
 			if (height === undefined) {
 				// A valid funding transaction can be spent and still be deep enough for its proofs.
-				const history = await this.backend.getScriptHashHistory(
-					watched.scriptHash
-				);
+				let history;
+				try {
+					history = await this.backend.getScriptHashHistory(watched.scriptHash);
+				} catch (error) {
+					// No answer, and so no absence: as with the list above (#2440).
+					if (!current()) return;
+					this.loseFinalFunding(watched);
+					if (asset) startSpendScan();
+					throw error;
+				}
 				if (!current()) return;
 				height = history.find((e) => e.txid === watched.txid)?.height;
 				if (splice && (height === 0 || height === -1)) {
@@ -3868,10 +3895,17 @@ export class ChainWatcher extends EventEmitter {
 					this.currentBlockHeight - inclusion.height + 1 >=
 						watched.minimumDepth;
 			} catch (err) {
-				finish?.();
-				if (!current()) return;
-				this.loseFinalFunding(watched);
-				throw err;
+				// The list gave the funding's own height, which a refused history
+				// of its parent does not take back (#2440).
+				if (isRefusedHistory(err)) {
+					if (!current()) return;
+					this.emitError(err as Error);
+				} else {
+					finish?.();
+					if (!current()) return;
+					this.loseFinalFunding(watched);
+					throw err;
+				}
 			}
 		}
 		// An older view does not bring back a conversion that a newer one left out.

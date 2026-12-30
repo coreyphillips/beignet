@@ -18,6 +18,7 @@
 
 import * as bitcoin from 'bitcoinjs-lib';
 import { computeScriptHash } from '../chain/chain-watcher';
+import { isRefusedHistory } from '../chain/unanswered-read';
 import type { ISwapHtlc } from './htlc';
 import { buildSwapHtlc } from './htlc';
 import { extractSwapPreimage } from './transactions';
@@ -48,7 +49,7 @@ export interface ISwapChainSource {
 		scriptHash: string,
 		onChange: () => void
 	): Promise<() => void>;
-	/** Electrum shape: height 0 means the mempool. */
+	/** Electrum shape: height 0 means the mempool. Rejects when not answered. */
 	getScriptHashHistory(
 		scriptHash: string
 	): Promise<Array<{ txid: string; height: number }>>;
@@ -382,9 +383,16 @@ export class SwapChainResolver {
 			);
 			const spent = parent.outs[input.index];
 			if (!spent) continue;
-			const history = await this.source.getScriptHashHistory(
-				computeScriptHash(spent.script)
-			);
+			let history;
+			try {
+				history = await this.source.getScriptHashHistory(
+					computeScriptHash(spent.script)
+				);
+			} catch (err) {
+				// The next input's spend is as good a proof (#2440).
+				if (!isRefusedHistory(err)) throw err;
+				continue;
+			}
 			for (const entry of history) {
 				if (entry.txid === txid || entry.height <= 0) continue;
 				if (height - entry.height + 1 < this.policy.resolutionConfirmations) {

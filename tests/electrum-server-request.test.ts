@@ -16,6 +16,7 @@ import {
 	TServer,
 	Wallet
 } from '../src';
+import { ElectrumBackend } from '../src/lightning/chain/electrum-backend';
 
 type Request = { id: number; method: string; params: unknown[] };
 
@@ -30,7 +31,7 @@ const raw = (electrum: Electrum): IRawRequests =>
 /** An Electrum server that answers what a connect asks, and `answers` to the rest. */
 class Server {
 	readonly requests: [string, unknown[]][] = [];
-	answers: Record<string, object> = {};
+	answers: Record<string, object | ((params: unknown[]) => object)> = {};
 	private readonly sockets = new Set<net.Socket>();
 	private readonly listener = net.createServer((socket): void => {
 		this.sockets.add(socket);
@@ -66,7 +67,9 @@ class Server {
 		};
 		if (method in known) return { jsonrpc: '2.0', id, result: known[method] };
 		this.requests.push([method, params]);
-		return { jsonrpc: '2.0', id, ...this.answers[method] };
+		const given = this.answers[method];
+		const answer = typeof given === 'function' ? given(params) : given;
+		return { jsonrpc: '2.0', id, ...answer };
 	}
 
 	/** Every connection ends, as when a server goes down. */
@@ -226,6 +229,36 @@ describe('Electrum: one request to the connected server and to no other', functi
 			'two'
 		);
 		expect(one.requests).to.deep.equal([]);
+	});
+
+	it("hands on one script's error among the answers of a batch, and the chain backend rejects with it (#2440)", async () => {
+		const [server, at] = await newServer();
+		const electrum = await connected(at);
+		const [used, refused, unused] = ['aa', 'bb', 'cc'].map((b) => b.repeat(32));
+		const row = { tx_hash: 'dd'.repeat(32), height: 7 };
+		const error = { code: 1, message: 'history too large' };
+		server.answers['blockchain.scripthash.get_history'] = ([script]): object =>
+			script === refused ? { error } : { result: script === used ? [row] : [] };
+		const batch = await electrum.getAddressScriptHashesHistory([
+			used,
+			refused,
+			unused
+		]);
+		if (batch.isErr()) throw batch.error;
+		const entries = batch.value.data as { result?: object; error?: object }[];
+		expect(entries.map((e) => e.error ?? e.result)).to.deep.equal([
+			[row],
+			error,
+			[]
+		]);
+		const backend = new ElectrumBackend(electrum);
+		expect(await backend.getScriptHashHistory(used)).to.deep.equal([
+			{ txid: row.tx_hash, height: 7 }
+		]);
+		expect(await backend.getScriptHashHistory(unused)).to.deep.equal([]);
+		expect(await refusal(backend.getScriptHashHistory(refused))).to.match(
+			/^The server refused .*: history too large$/
+		);
 	});
 
 	it("keeps out of another network's connection", async () => {
