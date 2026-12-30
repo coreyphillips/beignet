@@ -8,7 +8,7 @@
 import { Transaction } from 'bitcoinjs-lib';
 import { ecc } from '../../utils/ecc';
 import { isFinalTaprootTypeHex } from '../channel/commitment-profile';
-import { finalFundingReserveSats } from '../channel/final-commitment-reserve';
+import { validateBothFinalReserves } from '../channel/final-commitment-reserve';
 import {
 	buildAssetSpliceCommitment,
 	buildFinalCommitmentView,
@@ -519,20 +519,31 @@ function verifyFundingSignature(
 	if (!ecc.verifySchnorr(digest, out.script.subarray(2), sig))
 		seedRefused('signature');
 }
+/**
+ * Both sides at their reserve on the record's funding, the opener after its
+ * commitment fee and anchors at the seed's feerate: the rule the layout and
+ * every asset update round hold too (#2365).
+ */
 function verifyReserves(
 	ctx: IFinalSeedContext,
 	ref: IFinalFundingReference,
-	localMsat: bigint,
-	remoteMsat: bigint
+	feeratePerKw: number,
+	balances: { localBalanceMsat: bigint; remoteBalanceMsat: bigint }
 ): void {
 	const capacity = BigInt(
 		Transaction.fromHex(ref.fundingTxHex).outs[ref.fundingOutputIndex].value
 	);
-	if (
-		localMsat / 1000n < finalFundingReserveSats(capacity, ctx.terms, true) ||
-		remoteMsat / 1000n < finalFundingReserveSats(capacity, ctx.terms, false)
-	)
+	try {
+		validateBothFinalReserves(
+			capacity,
+			{ ...ctx.terms, commitmentFeeratePerKw: feeratePerKw },
+			balances,
+			[],
+			ctx.candidate.isInitiator
+		);
+	} catch {
 		seedRefused('reserve');
+	}
 }
 function verifyIds(
 	seed: { nextLocalId: string; nextPeerId: string },
@@ -621,12 +632,7 @@ export function verifyFinalChannelTypeSeed(
 		if (seed.local.nextNonce.pub === seed.remote.nextNonce.pub)
 			seedRefused('nonces');
 		verifyIds(seed, ctx);
-		verifyReserves(
-			ctx,
-			ref,
-			balances.localBalanceMsat,
-			balances.remoteBalanceMsat
-		);
+		verifyReserves(ctx, ref, terms.commitmentFeeratePerKw, balances);
 		return;
 	}
 	const seed = input.seed as Unseeded<IFinalAssetSeed>;
@@ -705,12 +711,10 @@ export function verifyFinalChannelTypeSeed(
 		finalAssetSeedDigest(channelId, ctx.candidate.isInitiator, input)
 	)
 		seedRefused('digest');
-	verifyReserves(
-		ctx,
-		ref,
-		BigInt(m.localRecovery.localBalanceMsat),
-		BigInt(m.localRecovery.remoteBalanceMsat)
-	);
+	verifyReserves(ctx, ref, seed.feerate, {
+		localBalanceMsat: BigInt(m.localRecovery.localBalanceMsat),
+		remoteBalanceMsat: BigInt(m.localRecovery.remoteBalanceMsat)
+	});
 }
 
 /**

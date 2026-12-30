@@ -14,6 +14,7 @@
  *   second T1, and one payment:htlc-resolved (v1.1 SHOULD-3).
  * - E2: S's commitment mined and its second-level timeout stood in: the
  *   same at 6.
+ * - E2b (#2363): E2 while S's requested exit cannot be selected: the same.
  * - E4 (v1.1 NIT-5): R's stand-in claim of HTLC 0 with the preimage: S's
  *   payment COMPLETED, T2 once, no key, and the part's view fulfilled.
  * - E5 (guard, green at base; control E1): a spend in the mempool never
@@ -23,6 +24,7 @@
  * worker's mutants-<head>.log names each).
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import type { Transaction } from 'bitcoinjs-lib';
 import { scratch } from './helpers/channel-type-pairs';
 import {
@@ -178,6 +180,29 @@ describe('Routed asset payments: an offered HTLC of the private splice profile e
 				'key=false end=offered pay=PENDING view=onchain-pending/false T1=0 T2=0'
 			);
 			await c.advanceTo(h + 6);
+			expect(stateOf(c, x)).to.equal(
+				'key=true end=timed-out pay=FAILED view=onchain-resolved/true T1=1 T2=0'
+			);
+		});
+	});
+
+	it("E2b. E2 while S's requested exit cannot be selected: the same ends at h + 6 (#2363)", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await profileChainWorld(s, { generation: 5 });
+			const x = await send(c);
+			const parent = c.exit(c.S);
+			const selection = sinon
+				.stub(
+					c.store(c.S) as unknown as { selectedFinalExit(): string },
+					'selectedFinalExit'
+				)
+				.throws(new Error('simulated exit read failure'));
+			await c.mine(parent);
+			await c.advanceTo(x.E);
+			const h = await c.standIn(parent, outputOfValue(parent, carrierSat(0)));
+			await c.advanceTo(h + 6);
+			// The watcher reports an end once: one lost here would stay lost.
+			selection.restore();
 			expect(stateOf(c, x)).to.equal(
 				'key=true end=timed-out pay=FAILED view=onchain-resolved/true T1=1 T2=0'
 			);

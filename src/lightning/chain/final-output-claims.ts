@@ -7,7 +7,6 @@ import {
 } from '../channel/final-opening-commitment';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import {
 	buildTaprootToLocalOutput,
 	buildTaprootSecondLevelOutput,
@@ -30,6 +29,10 @@ import {
 	type FinalResolutionStates,
 	type IFinalChannelFunding
 } from '../storage/final-branch-readers';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import {
 	finalSpendBranch,
 	hasFinalBranchRows,
@@ -63,6 +66,12 @@ export interface IFinalOutputClaim {
 	matchesAssetPayout?: (spend: Transaction) => boolean;
 	/** Import an exact confirmed terminal payout using its original-device receipt. */
 	confirmAssetPayout?: (spend: Transaction) => Promise<boolean>;
+	/**
+	 * #2360 review SHOULD-1: beside `confirmAssetPayout`, whether a spend is
+	 * a payout of this node's by txid; undefined when it cannot tell. Read
+	 * only by the watcher's recovered-close verdict.
+	 */
+	ownAssetPayout?: (spend: Transaction) => boolean | undefined;
 	sponsor?: boolean;
 	paymentHash?: Buffer;
 	htlcId?: bigint;
@@ -452,17 +461,20 @@ export function finalOpeningOutputClaims(
 		if (!ledger && (branch.source !== 'opening' || session.assetEvidence))
 			return [];
 	}
-	const opening = ledger
-		? undefined
-		: storage.loadFinalDaemonOpening(channelId);
-	if (!ledger && !opening?.funding) return [];
+	// The exit is not selected here: a commitment is claimed also while the
+	// requested exit cannot be (#2363).
+	const opening =
+		ledger || !storage.loadFinalFundingTransaction(channelId)
+			? null
+			: storage.loadFinalOpening(channelId);
+	if (!ledger && !opening) return [];
 	type Resolution = NonNullable<typeof ledger>;
 	const openingView = (side: 'local' | 'remote'): Resolution['local'] => {
-		const { candidate } = opening!;
+		const candidate = opening!;
 		const terms = session.terms;
-		const rootKeys = deriveChannelKeys(
+		const rootKeys = finalChannelKeys(
+			finalNetworkOf(storage),
 			runtime.root,
-			1,
 			session.channelKeyIndex
 		);
 		const point =
@@ -483,7 +495,7 @@ export function finalOpeningOutputClaims(
 		};
 	};
 	const states: Resolution = ledger ?? {
-		candidate: opening!.candidate,
+		candidate: opening!,
 		terms: session.terms,
 		local: openingView('local'),
 		locals: [],
@@ -536,7 +548,11 @@ export function finalOpeningOutputClaims(
 			trimmed(htlc.paymentHash, htlc.id, preimage);
 		}
 	}
-	const keys = deriveChannelKeys(runtime.root, 1, session.channelKeyIndex);
+	const keys = finalChannelKeys(
+		finalNetworkOf(storage),
+		runtime.root,
+		session.channelKeyIndex
+	);
 	const delayedKey = derivePrivateKey(
 		keys.delayedPaymentBasepointSecret,
 		state.point,
@@ -678,9 +694,10 @@ function conversionResolutionStates(
 	>,
 	side: 'parent' | 'candidate'
 ): ReturnType<typeof storage.loadFinalResolutionStates> {
-	const opening = storage.loadFinalDaemonOpening(channelId);
+	const candidate = storage.loadFinalOpening(channelId),
+		session = storage.loadFinalOpeningSession(channelId);
 	const branch = exits?.[side];
-	if (!opening || !exits || branch?.type !== 'plain') return null;
+	if (!candidate || !session || !exits || branch?.type !== 'plain') return null;
 	const height = BigInt(exits.stateNumber);
 	type View = NonNullable<
 		ReturnType<typeof storage.loadFinalResolutionStates>
@@ -705,8 +722,8 @@ function conversionResolutionStates(
 	};
 	const local = view('local');
 	return {
-		candidate: opening.candidate,
-		terms: opening.session.terms,
+		candidate,
+		terms: session.terms,
 		local,
 		locals: [local],
 		remote: [view('remote')],
@@ -730,6 +747,11 @@ export function finalHtlcClaim(params: {
 	toSelfDelay: number;
 	/** #2187 Step 6b (2.1): a claim the output cannot pay is the whole template. */
 	whole?: boolean;
+	/**
+	 * #2360: a second-level output of ours that the rate cannot sweep now
+	 * is still a child claim, with nothing to build (the profile's rules).
+	 */
+	keepSecondLevel?: boolean;
 }): IFinalOutputClaim | null {
 	const {
 		h,
@@ -744,7 +766,8 @@ export function finalHtlcClaim(params: {
 		peerSignature,
 		second,
 		toSelfDelay,
-		whole = false
+		whole = false,
+		keepSecondLevel = false
 	} = params;
 	const { outputIndex, htlc, tree } = h;
 	const offered = htlc.offeredBy === 'local';
@@ -815,7 +838,7 @@ export function finalHtlcClaim(params: {
 				spender.outs[inputIndex].value !== parent.outs[outputIndex].value
 			)
 				return null;
-			return revoked
+			const built = revoked
 				? keyPathClaim(
 						spender,
 						inputIndex,
@@ -838,6 +861,15 @@ export function finalHtlcClaim(params: {
 						[],
 						whole
 				  );
+			// #2360: the watcher builds nothing for it, and a recovered close
+			// waits for its spend.
+			if (built || !keepSecondLevel) return built;
+			return {
+				outputIndex: inputIndex,
+				relativeDelay: revoked ? 0 : toSelfDelay,
+				absoluteHeight: 0,
+				tx: null
+			};
 		};
 	return claim;
 }

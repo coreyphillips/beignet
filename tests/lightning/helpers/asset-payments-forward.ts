@@ -83,6 +83,8 @@ export interface ILaneAdd {
 	secret?: Buffer;
 	/** What the onion asks B to forward, and C to receive (default 5,000 msat). */
 	amountMsat?: bigint;
+	/** #2398, opt-in: the total C's onion names, for one part of a set (default the amount). */
+	totalMsat?: bigint;
 	/** What A's HTLC carries (default the amount and B's fee by the defaults). */
 	incomingMsat?: bigint;
 	/** A's HTLC's expiry (default the outgoing one plus 40). */
@@ -427,7 +429,7 @@ export async function profileForwardWorld(
 							amountToForwardMsat: amountMsat,
 							outgoingCltvValue: outgoingCltv,
 							paymentSecret: a.secret ?? Buffer.alloc(32, 7),
-							totalMsat: amountMsat
+							totalMsat: a.totalMsat ?? amountMsat
 						}
 					}
 				],

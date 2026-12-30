@@ -29,6 +29,7 @@
  * worker's mutants-<head>.log names each).
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
 import { scratch } from './helpers/channel-type-pairs';
@@ -121,8 +122,14 @@ describe('Routed asset payments: more chain ends of an offered HTLC of the priva
 		s.release();
 	});
 
-	for (const g of [5, 6] as const)
-		it(`E3 (${g}). S's add in flight, S's secured commitment without it mined: nothing at h + 5; at h + 6 the key, timed-out, FAILED`, async () => {
+	for (const [g, selected] of [
+		[5, true],
+		[6, true],
+		[6, false]
+	] as const)
+		it(`E3 (${g}). S's add in flight, S's secured commitment without it mined${
+			selected ? '' : ', its requested exit unselectable (#2363)'
+		}: nothing at h + 5; at h + 6 the key, timed-out, FAILED`, async () => {
 			await withPaymentsSwitch(async () => {
 				c = await profileChainWorld(s, { generation: g });
 				const R = c.R;
@@ -137,6 +144,13 @@ describe('Routed asset payments: more chain ends of an offered HTLC of the priva
 					parent.outs.some((o) => o.value === carrierSat(0)),
 					'the add has no output'
 				).to.equal(false);
+				if (!selected)
+					sinon
+						.stub(
+							c.store(c.S) as unknown as { selectedFinalExit(): string },
+							'selectedFinalExit'
+						)
+						.throws(new Error('simulated exit read failure'));
 				const h = await c.mine(parent);
 				await c.advanceTo(h + 5);
 				expect(stateOf(c, x)).to.equal(

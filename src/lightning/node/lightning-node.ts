@@ -116,6 +116,15 @@ import {
 	type IProfileClaims
 } from '../chain/asset-htlc-claims';
 import { finalDaemonForNode } from '../storage/final-daemon-admission';
+import { underMainnetRules } from '../storage/final-wallet-network';
+import {
+	finalOpeningFeerates,
+	type IOpeningFeerates
+} from '../channel/final-feerates';
+import {
+	FinalFeerateFollower,
+	type FinalFeerateEvent
+} from './final-feerate-follower';
 import { requireLegacyWallet } from '../storage/wallet-format-guard';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import {
@@ -388,6 +397,7 @@ import {
 	isAssetOpeningType
 } from '../features/asset-opening';
 import { completeAssetOpeningHost } from '../channel/asset-opening-coordinator';
+import { requireFinalAssetProvider } from './final-asset-provider';
 import {
 	PEER_STORAGE_MAX_BYTES,
 	encodePeerStorageMessage,
@@ -429,7 +439,7 @@ import type {
 	DfRelayForwarder,
 	DfTransportRegistry,
 	IDfRequestRecord,
-	IDfOnionTransport,
+	IDfIrohAddress,
 	DfTransportDescriptor
 } from '../direct-funding';
 import {
@@ -624,7 +634,7 @@ import {
 import type { SpliceConflictRead } from '../chain/chain-watcher';
 import { signP2wpkhInput } from '../chain/sweep';
 import { isDuplicateBroadcastRejection } from '../chain/broadcast-rejection';
-import type { ISweepUneconomicChainAction } from '../chain/types';
+import type { IFeeEstimate, ISweepUneconomicChainAction } from '../chain/types';
 import {
 	satPerVbyteToSatPerKw,
 	MIN_FEERATE_PER_KW,
@@ -1673,6 +1683,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private readonly assetOpeningType: string;
 	/** A generation 6 wallet negotiates the plain final type through bit 463 only. */
 	private readonly conversionWallet: boolean;
+	/** Whether this is a final wallet's node under mainnet's rules. */
+	private readonly finalRules: boolean;
+	/** Only on a final wallet's node. */
+	private readonly feerateFollower?: FinalFeerateFollower;
 	/** Safety transition committer; null when the node persists nothing. */
 	private recovery: RecoveryManager | null = null;
 	/**
@@ -1715,6 +1729,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private conversionChain?: IConversionChainHandle;
 	private currentBlockHeight = 0;
+	/**
+	 * Issue #2404: the last height this process ran its block work at, and
+	 * the last one before it that differs, 0 with none. An add of an outbox
+	 * that fell due between the two has had no expiry pass yet.
+	 */
+	private heardBlockHeight = 0;
+	private previousBlockHeight = 0;
 	/** Composite splice-out engine (issue #1922); built once the manager exists. */
 	private compositeSplices: CompositeSpliceEngine | null = null;
 	/**
@@ -2472,6 +2493,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const leaveLifecycleToCreate = constructingForCreate;
 		constructingForCreate = false;
 		const finalDaemon = finalDaemonForNode(nodeConfig);
+		// Before anything below writes, watches or dials (#2403).
+		if (finalDaemon)
+			requireFinalAssetProvider(
+				finalDaemon.storage,
+				nodeConfig.auxiliaryChannels
+			);
 		const config = resolveNodeConfig(nodeConfig);
 		// Peers ignore a node_announcement whose alias breaks the BOLT 1 string
 		// rule, so the node would silently vanish from their graphs.
@@ -2725,6 +2752,27 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			completeAssetSpliceRecoveryHost(config.auxiliaryChannels?.dualFunding);
 		const conversionWallet = !!finalDaemon?.storage.supportsAssetConversion;
 		this.conversionWallet = conversionWallet;
+		this.finalRules = !!finalDaemon && underMainnetRules(finalDaemon.storage);
+		if (finalDaemon)
+			this.feerateFollower = new FinalFeerateFollower({
+				height: (): number => this.getCurrentBlockHeight(),
+				estimate: (): IFeeEstimate | null => this.lastFeeEstimate(),
+				feerates: (only): ReturnType<ChannelManager['finalFeerates']> =>
+					this.channelManager.finalFeerates(only).map((rate) =>
+						// A splice-in that was answered ok is choosing its coins.
+						this._spliceInSelections.has(rate.channelId)
+							? { ...rate, highestFeeratePerKw: undefined }
+							: rate
+					),
+				...(this.finalRules && {
+					update: (channelId, feeratePerKw): ChannelResult =>
+						this.channelManager.updateChannelFee(
+							Buffer.from(channelId, 'hex'),
+							feeratePerKw
+						)
+				}),
+				tell: (event): void => this.tellFinalFeerate(event)
+			});
 		// Bit 463 needs the whole conversion surface (#2151 step 3b).
 		const conversionHost =
 			!!finalDaemon?.storage.canConvertAssetChannels &&
@@ -7256,7 +7304,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			(channelId: Buffer): void => {
 				this.exchangeFinalPolicy(channelId);
 				setImmediate((): void => {
-					if (!this._destroyed) this.settleForwardsOwedUpstream(channelId);
+					if (this._destroyed) return;
+					this.settleForwardsOwedUpstream(channelId);
+					this.followFeeEstimate(channelId.toString('hex'));
 				});
 			}
 		);
@@ -7630,6 +7680,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					temporaryChannelId: temporaryChannelId.toString('hex'),
 					reason
 				});
+			}
+		);
+
+		// A final opening ended before this side signed it. Its record stays:
+		// the peer's reconnect is answered from it.
+		this.channelManager.on(
+			'opening:abandoned',
+			(channelId: Buffer, reason: string) => {
+				this.emitStructuredLog('channel', 'open_abandoned', {
+					channelId: channelId.toString('hex'),
+					reason
+				});
+				this.chainWatcher?.removeWatchedFunding(channelId);
+				this.emit('channel:voided', { channelId });
 			}
 		);
 
@@ -15189,6 +15253,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** Far more than any node has opens in flight; a backstop, not a budget. */
 	private static readonly MAX_REQUESTED_FUNDING_FEE_RATES = 256;
 
+	/** The feerates of a private final opening under mainnet's rules. */
+	private finalOpeningRates(
+		named: Partial<IOpeningFeerates>
+	): IOpeningFeerates {
+		const rates = finalOpeningFeerates(
+			named,
+			this.lastFeeEstimate(),
+			Date.now()
+		);
+		if ('invalid' in rates) throw new InvalidChannelOpenError(rates.invalid);
+		if ('notReady' in rates)
+			throw new ChannelFundingUnavailableError(
+				ChannelFundingUnavailableCode.FEE_ESTIMATE_NOT_READY,
+				rates.notReady
+			);
+		return rates;
+	}
+
 	/**
 	 * Open a dual-funded (v2) channel with a peer.
 	 * Both peers can contribute funding to the channel.
@@ -15427,14 +15509,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			localPerCommitmentSeed: Buffer;
 		};
 		const localConfig = config.localConfig || DEFAULT_CHANNEL_CONFIG;
+		const feerates =
+			final && !params.dualFundedAssets && this.finalRules
+				? this.finalOpeningRates(params)
+				: {
+						fundingFeeratePerkw:
+							params.fundingFeeratePerkw ?? localConfig.feeratePerKw,
+						commitmentFeeratePerkw:
+							params.commitmentFeeratePerkw ?? localConfig.feeratePerKw
+				  };
 
 		const dualParams: import('../channel/dual-funding').IDualFundingParams = {
 			...(final ? { channelFlags: 0 } : {}),
 			fundingSatoshis: params.fundingSatoshis,
-			fundingFeeratePerkw:
-				params.fundingFeeratePerkw ?? localConfig.feeratePerKw,
-			commitmentFeeratePerkw:
-				params.commitmentFeeratePerkw ?? localConfig.feeratePerKw,
+			...feerates,
 			dustLimitSatoshis: localConfig.dustLimitSatoshis,
 			maxHtlcValueInFlightMsat: localConfig.maxHtlcValueInFlightMsat,
 			htlcMinimumMsat: localConfig.htlcMinimumMsat,
@@ -17508,6 +17596,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return this.channelManager.startAssetSplice(channelId, options);
 	}
 
+	/** Why a splice cannot have this feerate, or null. Under mainnet's rules a private final channel takes none below the relay floor. */
+	private spliceFeerateRefusal(
+		channelId: Buffer,
+		feeratePerKw: number
+	): string | null {
+		const floor =
+			this.finalRules &&
+			this.channelManager.finalUpdateStatus(channelId.toString('hex'));
+		return validateU32(feeratePerKw, 'fundingFeeratePerkw', {
+			min: floor ? MIN_FEERATE_PER_KW : 1,
+			max: MAX_SPLICE_FEERATE_PERKW
+		});
+	}
+
 	/**
 	 * Splice-in: add funds to an existing channel.
 	 * The channel must first be quiesced. This method handles quiescence
@@ -17535,10 +17637,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// splice_init carries funding_feerate_perkw as a u32. Refuse a bad one
 		// here: encoding happens AFTER the channel has moved to SPLICING and
 		// persisted, so a throw there leaves the channel wedged until restart.
-		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
-			min: 1,
-			max: MAX_SPLICE_FEERATE_PERKW
-		});
+		const feeErr = this.spliceFeerateRefusal(channelId, fundingFeeratePerkw);
 		if (feeErr) throw new InvalidSpliceError(feeErr);
 		if (fundingUtxos) {
 			const optsErr = validateUtxoSelectionOpts(fundingUtxos, 'fundingUtxos');
@@ -18239,10 +18338,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	} {
 		const cidErr = validateBuffer(channelId, 32, 'channelId');
 		if (cidErr) throw new InvalidSpliceError(cidErr);
-		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
-			min: 1,
-			max: MAX_SPLICE_FEERATE_PERKW
-		});
+		const feeErr = this.spliceFeerateRefusal(channelId, fundingFeeratePerkw);
 		if (feeErr) throw new InvalidSpliceError(feeErr);
 		const final = this.channelManager.finalUpdateStatus(
 			channelId.toString('hex')
@@ -18420,10 +18516,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// splice_init carries funding_feerate_perkw as a u32. Refuse a bad one
 		// here: encoding happens AFTER the channel has moved to SPLICING and
 		// persisted, so a throw there leaves the channel wedged until restart.
-		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
-			min: 1,
-			max: MAX_SPLICE_FEERATE_PERKW
-		});
+		const feeErr = this.spliceFeerateRefusal(channelId, fundingFeeratePerkw);
 		if (feeErr) throw new InvalidSpliceError(feeErr);
 		const destination = this._spliceOutDestination(destinationScript);
 
@@ -35759,7 +35852,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (this.decidedProfilePreimage(id, htlcId, hash)) return true;
 			const linked = this.linkedForward(Buffer.from(id, 'hex'), htlcId);
 			return (
-				!!linked && !this.isOutgoingLegTerminallyFailed(linked.outKey, hash)
+				!!linked &&
+				!this.isOutgoingLegTerminallyFailed(linked.outKey, hash) &&
+				!this.unofferedLegExpires(linked.outKey, hash, this.currentBlockHeight)
 			);
 		} catch {
 			return true;
@@ -45535,6 +45630,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		liquidityPeer?: string;
 		liquidityHost?: string;
 		liquidityPort?: number;
+		liquidityIroh?: IDfIrohAddress | null;
 	}): { record: IDfRequestRecord; request: string; expiresAt: number } {
 		const df = this.directFunding;
 		if (!df) throw new Error('direct funding is not configured on this node');
@@ -45550,17 +45646,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// Resolved after the mint, from the record's bound peer: validated and
 			// lower-cased by the store, so a malformed one is refused typed there
 			// rather than tripping on a string method here.
-			const relay = this.directFundingRelay({
-				...(record.liquidityPeer !== undefined
-					? { liquidityPeer: record.liquidityPeer }
-					: {}),
-				...(opts.liquidityHost !== undefined
-					? { liquidityHost: opts.liquidityHost }
-					: {}),
-				...(opts.liquidityPort !== undefined
-					? { liquidityPort: opts.liquidityPort }
-					: {})
-			});
+			const relay =
+				record.liquidityPeer && opts.liquidityIroh !== undefined
+					? { peer: record.liquidityPeer, iroh: opts.liquidityIroh }
+					: this.directFundingRelay({
+							...(record.liquidityPeer !== undefined
+								? { liquidityPeer: record.liquidityPeer }
+								: {}),
+							...(opts.liquidityHost !== undefined
+								? { liquidityHost: opts.liquidityHost }
+								: {}),
+							...(opts.liquidityPort !== undefined
+								? { liquidityPort: opts.liquidityPort }
+								: {})
+					  });
 			envelope = encodeRequestEnvelope(
 				mintRequestEnvelope(
 					{
@@ -45627,7 +45726,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private directFundingTransports(
 		record: IDfRequestRecord,
 		opts: { host?: string; port?: number },
-		relay: { peer: string; host: string; port: number } | null
+		relay:
+			| { peer: string; host: string; port: number }
+			| { peer: string; iroh: IDfIrohAddress | null }
+			| null
 	): DfTransportDescriptor[] {
 		const df = this.directFunding;
 		if (!df) return [];
@@ -45640,38 +45742,45 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			});
 		}
 		if (!relay) return transports;
-		const {
-			peer: liquidityPeer,
-			host: liquidityHost,
-			port: liquidityPort
-		} = relay;
+		const { peer: liquidityPeer } = relay;
 		try {
 			const path = mintDfBlindedPath(
 				Buffer.from(liquidityPeer, 'hex'),
 				Buffer.from(this.getNodeId(), 'hex'),
 				Buffer.from(record.onionPathSecretHex, 'hex')
 			);
-			const onion: IDfOnionTransport = {
-				type: DfTransportType.ONION_MESSAGE,
-				host: liquidityHost,
-				port: liquidityPort,
+			const blinded = {
 				introNodeId: path.introductionNodeId,
 				pathKey: path.blindingPoint,
 				hops: path.blindedHops
 			};
-			transports.push(onion);
+			transports.push(
+				'iroh' in relay
+					? { ...blinded, type: DfTransportType.IROH_ONION, iroh: relay.iroh }
+					: {
+							...blinded,
+							type: DfTransportType.ONION_MESSAGE,
+							host: relay.host,
+							port: relay.port
+					  }
+			);
 		} catch (err) {
 			// A path we could not mint is one descriptor short, not a failed
 			// request: the relay descriptor below still reaches us.
 			this.emitStructuredLog('channel', 'df_blinded_path_failed', {
 				error: err instanceof Error ? err.message : String(err)
 			});
-			transports.push({
-				type: DfTransportType.LSP_RELAY,
-				relayNodeId: Buffer.from(liquidityPeer, 'hex'),
-				host: liquidityHost,
-				port: liquidityPort
-			});
+			const relayNodeId = Buffer.from(liquidityPeer, 'hex');
+			transports.push(
+				'iroh' in relay
+					? { relayNodeId, type: DfTransportType.IROH_RELAY, iroh: relay.iroh }
+					: {
+							relayNodeId,
+							type: DfTransportType.LSP_RELAY,
+							host: relay.host,
+							port: relay.port
+					  }
+			);
 		}
 		return transports;
 	}
@@ -45721,6 +45830,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					},
 					isPeerConnected: (peer): boolean =>
 						this.listPeers().some((p) => p.pubkey === peer),
+					connectIrohPeer: async (peer, address, timeoutMs): Promise<void> => {
+						// Only an operator-selected peer can initiate a new dial. Use
+						// its local address, including for an invitation by node id alone.
+						const pin = config.irohPeer;
+						if (
+							!pin ||
+							peer === this.getNodeId() ||
+							pin.pubkey !== peer ||
+							(address &&
+								(address.endpointId !== pin.endpointId ||
+									address.relayUrl !== pin.relayUrl))
+						) {
+							throw new Error(
+								'Iroh introduction is not the configured funding peer'
+							);
+						}
+						await this.connectPeer(
+							peer,
+							pin.endpointId,
+							0,
+							{
+								type: 'iroh',
+								endpointId: pin.endpointId,
+								relayUrl: pin.relayUrl
+							},
+							{ timeoutMs, reconnect: false }
+						);
+					},
 					keepReconnecting: (peer): void =>
 						this.peerManager?.keepReconnecting(peer),
 					connectPeer: async (
@@ -46599,6 +46736,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private runPerBlockWork(blockHeight: number): void {
 		// #2187 Step 6a (section 7): the chain's tip is known from here on.
 		this.chainTipSeen = true;
+		// Issue #2404: a resubscription hands the tip on again, which is no
+		// new height.
+		if (blockHeight !== this.heardBlockHeight) {
+			this.previousBlockHeight = this.heardBlockHeight;
+			this.heardBlockHeight = blockHeight;
+		}
 		// Issue #2098, step 6: the deadlines of the forwards' outgoing
 		// timeouts, for the monitors' next look at the chain, and the fee
 		// coins of a node that forwards, prepared ahead (it yields to any
@@ -46747,7 +46890,45 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Keep the fee advisor warm so a (synchronous) force-close can resolve a live
 		// feerate for its commitment CPFP + time-sensitive HTLC txs (H2). Non-blocking.
 		this.warmFeeAdvisor();
+		this.followFeeEstimate();
 		this.emit('block:processed', blockHeight);
+	}
+
+	/** The estimate that private final channels go by: the one for 6 blocks. */
+	private lastFeeEstimate(): IFeeEstimate | null {
+		return this.feeEstimator?.lastEstimate?.(6) ?? null;
+	}
+
+	/**
+	 * Compare the feerate of every private final channel, or of one, with the
+	 * estimate, and under mainnet's rules move the ones this node pays for.
+	 * Never throws: the block's other work and a channel's return do not
+	 * depend on it.
+	 */
+	private followFeeEstimate(only?: string): void {
+		try {
+			this.feerateFollower?.look(only);
+		} catch (err) {
+			this.emitStructuredLog('fee', 'final_feerates_failed', {
+				message: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	private tellFinalFeerate(event: FinalFeerateEvent): void {
+		const { action, ...data } = event;
+		this.emitStructuredLog('fee', action, data);
+		const channel = `Commitment feerate of channel ${event.channelId}`;
+		if (event.action === 'final_update_withheld')
+			this.logger.warn(
+				`${channel} stays at ${event.feeratePerKw} sat/kw instead of ${event.to}: ` +
+					(event.error ??
+						`there is room for ${event.highestFeeratePerKw} at most`)
+			);
+		else if (event.action === 'final_feerate_far_below')
+			this.logger.warn(
+				`${channel}, ${event.feeratePerKw} sat/kw, has been under half the fee estimate of ${event.estimatePerKw} for ${event.blocks} blocks`
+			);
 	}
 
 	/**
@@ -48082,6 +48263,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						outKey &&
 						!this.isOutgoingLegTerminallyFailed(outKey, htlc.paymentHash)
 					) {
+						// Issue #2404: as scanForwardTimeouts passes one over.
+						if (
+							this.unofferedLegExpires(outKey, htlc.paymentHash, blockHeight)
+						) {
+							continue;
+						}
 						if (
 							this.skipAutoCloseRecoveryGated(
 								channelId,
@@ -48463,6 +48650,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					continue;
 				}
 
+				// Issue #2404: an add that was never offered is closed, and the
+				// forward failed back, by a pass this block has queued.
+				if (
+					!errored &&
+					this.unofferedLegExpires(outKey, htlc.paymentHash, blockHeight)
+				) {
+					continue;
+				}
+
 				// Outbound unresolved: never fail upstream on time alone. Force-close
 				// the inbound channel so resolution moves on-chain, and keep the forward
 				// mapping so a late downstream settlement can still be honored.
@@ -48585,6 +48781,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			} catch (err) {
 				this.reportProfileFault(forward.inChannelId, err);
 			}
+		}
+	}
+
+	/**
+	 * Issue #2404: whether a forward's outgoing add was never offered and is
+	 * closed by the pass this block queued, which then fails the forward
+	 * back, so no channel has to go to the chain for it. That pass runs once
+	 * the block's turn is over: after a jump of the tip, later than the
+	 * scans. Only an add that fell due since the block heard before counts.
+	 * One that was due then has had its pass, and is judged as any
+	 * unresolved leg, as is one that cannot be read.
+	 */
+	private unofferedLegExpires(
+		outKey: string,
+		paymentHash: Buffer,
+		blockHeight: number
+	): boolean {
+		if (this.preimages.has(paymentHash.toString('hex'))) return false;
+		const [outHex, part] = outKey.split(':offered-');
+		try {
+			const due = this.channelManager['assetPaymentsUnofferedDue'](
+				Buffer.from(outHex, 'hex'),
+				BigInt(part),
+				paymentHash
+			);
+			return (
+				due !== undefined &&
+				due > this.previousBlockHeight &&
+				due <= blockHeight
+			);
+		} catch {
+			return false;
 		}
 	}
 

@@ -42,6 +42,7 @@ import {
 	branchCommitmentType,
 	canonicalFinalConversionExits,
 	checkedFinalConversions,
+	conversionAtStake,
 	conversionRecoveryView,
 	conversionViewContext,
 	CONVERSION_PARENT_CLOSE_TEXTS,
@@ -90,6 +91,7 @@ import {
 	type IConversionConflict,
 	type IConversionOfFunding,
 	type IEndedConversion,
+	type IFinalAssetChannels,
 	type IFinalBranchReaders,
 	type IFinalChannelFunding,
 	type IFinalFundingSource,
@@ -163,6 +165,7 @@ import {
 	type IAssetOpeningEvidence
 } from './asset-opening-evidence';
 import {
+	boundOpeningInputs,
 	prepareAssetWitnessRelease,
 	recordOpeningFunding,
 	type FinalFundingWitnessSigner
@@ -217,7 +220,6 @@ import {
 } from './final-update-journal';
 import { decodeChannelReadyMessage } from '../message/channel-funding';
 import { decodeRevokeAndAckMessage } from '../message/channel-commitment';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
 import {
 	spliceCommitmentNonceContext,
@@ -268,11 +270,21 @@ import {
 import {
 	FinalOpeningAuthority,
 	finalSpliceWalletFamily,
-	installOpeningAuthority
+	installOpeningAuthority,
+	openingReleaseKey,
+	spliceAttemptReleaseKey,
+	spliceParentReleaseKey
 } from './final-opening-authority';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { loadBetterSqlite3 } from './sqlite-binding';
 import { takeFinalDaemonGeneration } from './final-wallet-generation';
+import {
+	admitsFinalNetwork,
+	bindFinalNetwork,
+	finalChannelKeys,
+	finalNetworkOf,
+	underMainnetRules
+} from './final-wallet-network';
 import { finalWalletStorage } from './wallet-format-guard';
 import {
 	assertExistingWalletFile,
@@ -305,7 +317,11 @@ import type {
 	IWatchtowerSession,
 	IWatchtowerUpdate
 } from '../watchtower/types';
-import type { IAuxiliaryCommitmentData } from '../channel/auxiliary';
+import {
+	AUXILIARY_CHANNEL_DUST_LIMIT,
+	MAX_AUXILIARY_HTLCS_PER_PARTY,
+	type IAuxiliaryCommitmentData
+} from '../channel/auxiliary';
 import { auxiliaryRevokedViewsToStore } from '../channel/auxiliary-revoked';
 import type { IChannelState } from '../channel/channel-state';
 import type { IHtlcSnapshotEntry } from '../channel/types';
@@ -445,7 +461,36 @@ interface IChannelTypeState {
 }
 /** The plain final Taproot type without the SCID alias bit, the only plain type after an asset one. */
 const PLAIN_TYPE_WITHOUT_ALIAS = '0100000000000000000000';
+/** The dust limit both sides of a plain opening need to turn asset, as the asset type has it. */
+const ASSET_DUST_LIMIT = Number(AUXILIARY_CHANNEL_DUST_LIMIT);
 const copyJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+function parentOutpoint(funding: IFinalFundingReference): string {
+	return (
+		Transaction.fromHex(funding.fundingTxHex).getId() +
+		':' +
+		funding.fundingOutputIndex
+	);
+}
+
+function spliceIntentOutpoints(a: IFinalSpliceAttempt): string[] {
+	return a.intent.inputs.map(
+		(input): string =>
+			Transaction.fromHex(input.prevTxHex).getId() + ':' + input.vout
+	);
+}
+
+/** The family a splice of `parent`, a `txid:vout`, binds its wallet inputs to. */
+function spliceFamily(channelId: string, parent: string): string {
+	const [txid, index] = parent.split(':');
+	const hash = Buffer.from(txid, 'hex').reverse();
+	return finalSpliceWalletFamily(
+		Buffer.from(channelId, 'hex'),
+		hash,
+		hash,
+		Number(index)
+	);
+}
 
 /**
  * A conversion whose own wallet inputs go back to the device (#2308): it
@@ -1000,7 +1045,8 @@ export class SqliteStorage implements IStorageBackend {
 			root,
 			this.finalJournal(),
 			this.requireOpeningAuthority(),
-			() => this.readFinalSpliceAttempts(id).slice(-1)[0]
+			() => this.readFinalSpliceAttempts(id).slice(-1)[0],
+			() => this.releaseAbortedSpliceInputs([id])
 		);
 	}
 	private finalJournal(): FinalDeviceJournal {
@@ -1441,6 +1487,10 @@ export class SqliteStorage implements IStorageBackend {
 
 	private spliceWalletOutpoints(): Set<string> {
 		const reserved = new Set<string>();
+		const closed =
+			(id: string) =>
+			(parent: string): boolean =>
+				this.spliceParentClosed(id, parent);
 		if (this.assetSpliceWallet) {
 			for (const c of this.loadFinalOpenings()) {
 				// Every asset opening's, and every channel's whose current type
@@ -1455,7 +1505,8 @@ export class SqliteStorage implements IStorageBackend {
 				)
 					continue;
 				for (const input of assetWalletInputState(
-					this.assetWalletInputHistory(c.channelId).records
+					this.assetWalletInputHistory(c.channelId).records,
+					closed(c.channelId)
 				).reserved)
 					reserved.add(input);
 			}
@@ -1466,14 +1517,17 @@ export class SqliteStorage implements IStorageBackend {
 		// The current era's attempts hold every input a plain splice still
 		// reserves (#2151 Step 5c2a, section 2): a conversion requires no
 		// pending splice, so an earlier era holds only adopted attempts, whose
-		// inputs are spent, and aborted ones, which reserve nothing.
+		// inputs are spent, and aborted ones, which reserve nothing. A close of
+		// the parent ends an adopted attempt too: a reorg can undo its splice.
 		for (const c of this.loadFinalOpenings()) {
 			for (const a of this.readFinalSpliceAttempts(c.channelId)) {
-				if (a.aborted !== undefined) continue;
-				for (const input of a.intent.inputs)
-					reserved.add(
-						Transaction.fromHex(input.prevTxHex).getId() + ':' + input.vout
-					);
+				if (
+					a.aborted !== undefined ||
+					(a.intent.inputs.length &&
+						closed(c.channelId)(parentOutpoint(a.intent.parent)))
+				)
+					continue;
+				for (const input of spliceIntentOutpoints(a)) reserved.add(input);
 			}
 		}
 		return reserved;
@@ -1545,6 +1599,7 @@ export class SqliteStorage implements IStorageBackend {
 			this.walletIdentity && JSON.parse(this.walletIdentity)[0];
 		this.updateWallet =
 			this.finalGeneration === 2 || this.finalGeneration === 6;
+		if (this.walletIdentity) bindFinalNetwork(this, this.walletIdentity);
 		this.db = this.walletIdentity
 			? new Sqlite(dbPath, { fileMustExist: true, timeout: 0 })
 			: new Sqlite(dbPath);
@@ -1627,6 +1682,18 @@ export class SqliteStorage implements IStorageBackend {
 				this.latestConversionReverted(id),
 			recordConversionRevertedConfirmed: (id, digest, txid, height): boolean =>
 				this.recordConversionRevertedConfirmed(id, digest, txid, height),
+			// #2366: a refused adoption's hold, its end and its read.
+			recordConversionAdoptionRefused: (
+				id,
+				digest,
+				blockHash,
+				height
+			): boolean =>
+				this.recordConversionAdoptionRefused(id, digest, blockHash, height),
+			recordConversionRefusedLeft: (id, digest): boolean =>
+				this.recordConversionRefusedLeft(id, digest),
+			conversionAdoptionRefused: (id): boolean =>
+				this.conversionAdoptionRefused(id),
 			// The claims' read: a failure counts as unrevoked (v1.5 item 1).
 			candidateOwnRevoked: (id, height): boolean =>
 				this.candidateOwnRevoked(id, height, false),
@@ -1644,6 +1711,8 @@ export class SqliteStorage implements IStorageBackend {
 				id
 			): { attempt: string; adopted: boolean }[] =>
 				this.releasedConversionAttempts(id),
+			releaseClosedSpliceInputs: (id, closeTxid, spends): void =>
+				this.releaseClosedSpliceInputs(id, closeTxid, spends),
 			conversionOfFunding: (
 				id,
 				txid
@@ -1703,7 +1772,9 @@ export class SqliteStorage implements IStorageBackend {
 				id,
 				height
 			): ReturnType<IFinalBranchReaders['candidateOwnRevocation']> =>
-				this.candidateOwnRevocation(id, height)
+				this.candidateOwnRevocation(id, height),
+			finalAssetChannels: (settled): IFinalAssetChannels =>
+				this.finalAssetChannels(settled)
 		});
 	}
 
@@ -2301,6 +2372,7 @@ export class SqliteStorage implements IStorageBackend {
 			storage.channelTypesReady = storage.openingAuthority !== null;
 			storage.reconcileFinalUpdateOpenings();
 			storage.reconcileFinalExitRequests();
+			storage.releaseEndedSpliceInputs();
 			if (storage.canOpenDualFundedAssets) {
 				storage.openingAuthority!.assertEnforceableExits((id) =>
 					storage.openingExitBytes(id)
@@ -3025,10 +3097,10 @@ export class SqliteStorage implements IStorageBackend {
 		if (
 			canonical.type === 'asset' &&
 			!state.openingAsset &&
-			(session.terms.localDustLimitSatoshis !== 354 ||
-				session.terms.remoteDustLimitSatoshis !== 354 ||
-				limits.local.maxAcceptedHtlcs > 83 ||
-				limits.remote.maxAcceptedHtlcs > 83)
+			(session.terms.localDustLimitSatoshis !== ASSET_DUST_LIMIT ||
+				session.terms.remoteDustLimitSatoshis !== ASSET_DUST_LIMIT ||
+				limits.local.maxAcceptedHtlcs > MAX_AUXILIARY_HTLCS_PER_PARTY ||
+				limits.remote.maxAcceptedHtlcs > MAX_AUXILIARY_HTLCS_PER_PARTY)
 		)
 			throw new Error('Channel opening terms do not fit the new type');
 		validateUpdateLimits(limits);
@@ -3063,9 +3135,9 @@ export class SqliteStorage implements IStorageBackend {
 		});
 		// The local points and nonces are this device's derivation from its root.
 		if (!root) throw new Error('Channel type record requires the wallet root');
-		const seedOf = deriveChannelKeys(
+		const seedOf = finalChannelKeys(
+			finalNetworkOf(this),
 			root,
-			1,
 			session.channelKeyIndex
 		).perCommitmentSeed;
 		const n = BigInt(canonical.stateNumber);
@@ -3093,7 +3165,11 @@ export class SqliteStorage implements IStorageBackend {
 		r: IFinalChannelTypeInput,
 		root: BIP32Interface
 	): void {
-		const key = deriveChannelKeys(root, 1, r.funding.localFundingKeyIndex);
+		const key = finalChannelKeys(
+			finalNetworkOf(this),
+			root,
+			r.funding.localFundingKeyIndex
+		);
 		if (
 			key.channelBasepoints.fundingPubkey.toString('hex') !==
 			r.funding.localFundingPubkey
@@ -3582,10 +3658,10 @@ export class SqliteStorage implements IStorageBackend {
 		if (
 			current.type === 'plain' &&
 			!state.openingAsset &&
-			(terms.localDustLimitSatoshis !== 354 ||
-				terms.remoteDustLimitSatoshis !== 354 ||
-				limits.local.maxAcceptedHtlcs > 83 ||
-				limits.remote.maxAcceptedHtlcs > 83)
+			(terms.localDustLimitSatoshis !== ASSET_DUST_LIMIT ||
+				terms.remoteDustLimitSatoshis !== ASSET_DUST_LIMIT ||
+				limits.local.maxAcceptedHtlcs > MAX_AUXILIARY_HTLCS_PER_PARTY ||
+				limits.remote.maxAcceptedHtlcs > MAX_AUXILIARY_HTLCS_PER_PARTY)
 		)
 			throw new Error(
 				'Asset conversion requires channel parameters that fit the asset type'
@@ -4471,9 +4547,9 @@ export class SqliteStorage implements IStorageBackend {
 		)
 			throw new Error('Conversion candidate reuses a funding key');
 		if (
-			deriveChannelKeys(
+			finalChannelKeys(
+				finalNetworkOf(this),
 				root,
-				1,
 				index
 			).channelBasepoints.fundingPubkey.toString('hex') !==
 			candidate.funding.localFundingPubkey
@@ -4497,7 +4573,8 @@ export class SqliteStorage implements IStorageBackend {
 		// The candidate's own commitment is at this device's point for N.
 		const ownPoint = getPublicKey(
 			generateFromSeed(
-				deriveChannelKeys(root, 1, session.channelKeyIndex).perCommitmentSeed,
+				finalChannelKeys(finalNetworkOf(this), root, session.channelKeyIndex)
+					.perCommitmentSeed,
 				MAX_INDEX - BigInt(old.height)
 			)
 		).toString('hex');
@@ -4773,6 +4850,53 @@ export class SqliteStorage implements IStorageBackend {
 			!c.dropped &&
 			(!!c.reverted || !!c.parentClosed || this.conversionAdopted(channelId, c))
 		);
+	}
+
+	/**
+	 * #2403: each channel of the wallet that holds an asset, or whose records
+	 * do not say. One that does not read hides none of the others.
+	 */
+	private finalAssetChannels(
+		settled: (channelId: string) => readonly string[]
+	): IFinalAssetChannels {
+		const found: IFinalAssetChannels = { channels: [], unreadable: new Map() };
+		if (this.finalGeneration !== 3 && !this.assetSpliceWallet) return found;
+		const rows = this._stmt(
+			'SELECT channel_id AS id FROM final_opening_candidates ORDER BY channel_id'
+		).all() as { id: string }[];
+		for (const { id } of rows)
+			try {
+				if (this.holdsAsset(id, settled(id))) found.channels.push(id);
+			} catch (error) {
+				found.unreadable.set(
+					id,
+					error instanceof Error ? error.message : String(error)
+				);
+			}
+		return found;
+	}
+
+	/**
+	 * Whether units of this side are, or may come to be, in the channel's
+	 * outputs (#2403). With an `output-claim` record under one of `settled`
+	 * its close owes this side nothing more.
+	 */
+	private holdsAsset(id: string, settled: readonly string[]): boolean {
+		const { nonces } = this.finalOpeningRecord(id)!;
+		// Until the peer's tx_signatures are stored or its funding is seen: a
+		// peer that gave the opening up leaves it signed by this side for good.
+		if (!nonces.signing?.fundingTransaction) return false;
+		if (!nonces.session?.assetEvidence && !this.finalBranchRows(id))
+			return false;
+		if (
+			this.assetSpliceWallet &&
+			this.finalJournal()
+				.read<{ template: string }>('output-claim', id)
+				.records.some((r): boolean => settled.includes(r.template))
+		)
+			return false;
+		const atStake = this.finalConversions(id).some(conversionAtStake);
+		return atStake || this.loadFinalChannelKind(id) === 'asset';
 	}
 
 	/**
@@ -5305,11 +5429,74 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	/**
+	 * A rule of the record writer refused the released candidate's adoption
+	 * with the candidate in a block at its lock depth (#2366): its
+	 * `conversion-adoption-refused` at that block, which holds the channel
+	 * while it stands. Refused for a digest a record adopts and for anything
+	 * the parser refuses; false, with nothing appended, while one stands.
+	 */
+	private recordConversionAdoptionRefused(
+		channelId: string,
+		digest: string,
+		blockHash: string,
+		height: number
+	): boolean {
+		const found = this.releasedForWrite(channelId, digest);
+		if (found.adoptionRefused) return false;
+		if (this.conversionAdopted(channelId, found))
+			throw new Error('Asset conversion is already adopted');
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-adoption-refused',
+			digest,
+			blockHash,
+			height
+		});
+		return true;
+	}
+
+	/**
+	 * The refused candidate left the chain (#2366): its
+	 * `conversion-refused-left`, which ends the standing refusal and gives
+	 * the channel back. False, with nothing appended, when none stands.
+	 */
+	private recordConversionRefusedLeft(
+		channelId: string,
+		digest: string
+	): boolean {
+		const found = this.releasedForWrite(channelId, digest);
+		if (!found.adoptionRefused) return false;
+		this.appendCheckedConversionEvent(channelId, {
+			kind: 'conversion-refused-left',
+			digest
+		});
+		return true;
+	}
+
+	/**
+	 * Whether a released conversion's adoption refusal stands (#2366), read
+	 * tolerantly behind the row count: no record adopts it, and no revert
+	 * or parent close ended it.
+	 */
+	private conversionAdoptionRefused(channelId: string): boolean {
+		return this.finalConversions(channelId, true).some(
+			(c): boolean =>
+				!!c.adoptionRefused &&
+				c.released &&
+				!c.dropped &&
+				!c.reverted &&
+				!c.parentClosed &&
+				!this.conversionAdopted(channelId, c)
+		);
+	}
+
+	/**
 	 * A close of the released candidate's parent reached 6 blocks deep
 	 * (#2151 Step 6c2, section 2.2): `conversion-parent-closed`, read
 	 * strictly and refused for a reverted or adopted digest and for anything
 	 * the parser refuses (another close once one is on disk among them).
-	 * False, with nothing appended, for an identical repeat.
+	 * False, with nothing appended, for an identical repeat, which releases
+	 * the inputs again: the write that put the row on the device may have
+	 * thrown before it did.
 	 */
 	private recordConversionParentClosed(
 		channelId: string,
@@ -5320,17 +5507,28 @@ export class SqliteStorage implements IStorageBackend {
 		if (found.reverted) throw new Error(CONVERSION_REVERT_TEXTS.reverted);
 		if (this.conversionAdopted(channelId, found))
 			throw new Error(CONVERSION_PARENT_CLOSE_TEXTS.parentAdopted);
-		const known = found.parentClosed;
-		if (known?.closeTxid === close.txid && known.height === close.height)
-			return false;
-		this.appendCheckedConversionEvent(channelId, {
-			kind: 'conversion-parent-closed',
-			digest,
-			closeTxid: close.txid,
-			height: close.height
-		});
+		const written = (c?: IFinalConversionState): boolean =>
+			c?.parentClosed?.closeTxid === close.txid &&
+			c.parentClosed.height === close.height;
+		const known = written(found);
+		if (!known)
+			try {
+				this.appendCheckedConversionEvent(channelId, {
+					kind: 'conversion-parent-closed',
+					digest,
+					closeTxid: close.txid,
+					height: close.height
+				});
+			} catch (error) {
+				// The device commits the row before the wallet does, so an append
+				// that throws may still have ended the conversion.
+				const now = this.finalConversions(channelId, true).find(
+					(c): boolean => c.digest === digest
+				);
+				if (!written(now)) throw error;
+			}
 		this.releaseAfterConversionEnd(channelId, [digest]);
-		return true;
+		return !known;
 	}
 
 	/**
@@ -5440,6 +5638,7 @@ export class SqliteStorage implements IStorageBackend {
 		dropped: boolean;
 		minimumDepth: number;
 		adopted: boolean;
+		refused?: { blockHash: string; height: number };
 	} | null {
 		const c = this.finalConversions(channelId).find(
 			(x): boolean => x.digest === digest
@@ -5459,7 +5658,9 @@ export class SqliteStorage implements IStorageBackend {
 			// section 2.2).
 			dropped: c.dropped || !!c.reverted || !!c.parentClosed,
 			minimumDepth: c.candidate.minimumDepth,
-			adopted: this.conversionAdopted(channelId, c)
+			adopted: this.conversionAdopted(channelId, c),
+			// The standing refusal of its adoption (#2366).
+			...(c.adoptionRefused && { refused: { ...c.adoptionRefused } })
 		};
 	}
 
@@ -5570,7 +5771,8 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * Whether the latest record's conversion holds `reconcile` after its
 	 * adoption (#2151 Step 5b, 6.4 and v1.1 item 7), or since #2151 Step 6a
-	 * (v1.1 item 8) a reverted candidate's residual is on disk. One row count, in
+	 * (v1.1 item 8) a reverted candidate's residual is on disk, or since
+	 * #2366 a refused adoption stands. One row count, in
 	 * generation 6 only; the scope is read again only when the count
 	 * changed, so an update gate does not parse it on each call. A record
 	 * with `conversion` rows whose scope does not read strictly throws, and
@@ -5711,6 +5913,10 @@ export class SqliteStorage implements IStorageBackend {
 			)
 		)
 			return true;
+		// A refused adoption whose candidate is in a block holds it too
+		// (#2366), until the candidate leaves the chain, a record adopts it or
+		// a revert or parent close ends it; read as tolerantly.
+		if (this.conversionAdoptionRefused(channelId)) return true;
 		return !!this.reconciledState(channelId);
 	}
 
@@ -6115,6 +6321,176 @@ export class SqliteStorage implements IStorageBackend {
 		this.releaseAfterConversionEnd(
 			channelId,
 			conversions.map((c): string => c.digest)
+		);
+	}
+
+	// ---- The ended splices' and openings' wallet inputs (#2311) ----
+
+	/**
+	 * Release the wallet inputs of every aborted plain splice attempt of
+	 * `ids`, once per attempt. The parser takes no abort after this side's
+	 * witness left, so its row is the proof that none did. An outpoint another
+	 * holder of the same family has stays bound until that one's own end. A
+	 * failure leaves the inputs bound, which is safe, and the next start
+	 * completes it.
+	 */
+	private releaseAbortedSpliceInputs(ids: readonly string[]): void {
+		const authority = this.openingAuthority;
+		if (!authority) return;
+		for (const id of ids)
+			try {
+				const attempts = this.spliceScopeAttempts(id);
+				for (const a of attempts) {
+					if (a.aborted === undefined || !a.intent.inputs.length) continue;
+					const key = spliceAttemptReleaseKey(
+						id,
+						a.intent.localFundingKeyIndex
+					);
+					if (authority.fundingInputsReleased(key)) continue;
+					const parent = parentOutpoint(a.intent.parent);
+					const held = this.spliceFamilyHolds(id, parent, attempts);
+					authority.releaseFundingInputs(
+						key,
+						spliceIntentOutpoints(a).filter((o): boolean => !held.has(o)),
+						spliceFamily(id, parent)
+					);
+				}
+			} catch {
+				// This channel's inputs stay bound until a later start.
+			}
+	}
+
+	/**
+	 * The outpoints still held under the family of `parent`: by a splice of it,
+	 * or by a conversion of it, which binds to the same family. Another
+	 * channel's hold does not count. It needs a family of its own, and this
+	 * binding is what stands in its way.
+	 */
+	private spliceFamilyHolds(
+		channelId: string,
+		parent: string,
+		attempts: readonly IFinalSpliceAttempt[]
+	): Set<string> {
+		const held = new Set<string>();
+		for (const a of attempts)
+			if (
+				a.aborted === undefined &&
+				a.intent.inputs.length &&
+				parentOutpoint(a.intent.parent) === parent
+			)
+				for (const o of spliceIntentOutpoints(a)) held.add(o);
+		for (const c of this.finalConversions(channelId))
+			if (
+				!conversionInputsEnded(c) &&
+				c.parent.fundingTxid + ':' + c.parent.outputIndex === parent
+			)
+				for (const o of c.reserved ?? []) held.add(o);
+		return held;
+	}
+
+	/** The start pass, for a crash between an abort and its release. */
+	private releaseEndedSpliceInputs(): void {
+		if (!this.updateWallet || !this.openingAuthority) return;
+		const rows = this._stmt(
+			"SELECT DISTINCT channel_id AS id FROM final_lifecycle_log WHERE scope = 'splice' ORDER BY channel_id"
+		).all() as { id: string }[];
+		this.releaseAbortedSpliceInputs(rows.map((r): string => r.id));
+	}
+
+	/** Whether a close of `parent`, a funding output of the channel, is on record as final. */
+	private spliceParentClosed(channelId: string, parent: string): boolean {
+		const [txid, index] = parent.split(':');
+		return !!this.openingAuthority?.fundingInputsReleased(
+			spliceParentReleaseKey(channelId, txid, Number(index))
+		);
+	}
+
+	/**
+	 * A close of the channel is final: `closeTxid`, which spends `spends`.
+	 * No splice of an output it spent can confirm, signed or not, nor can one
+	 * built on such a splice or on a conversion of that output. The wallet
+	 * inputs of every such splice go back, plain and asset. The
+	 * device's release is the record of the end, and the engine's own
+	 * reservation reads it, so the two cannot disagree after a crash.
+	 */
+	private releaseClosedSpliceInputs(
+		channelId: string,
+		closeTxid: string,
+		spends: readonly string[]
+	): void {
+		const authority = this.openingAuthority;
+		if (!authority) return;
+		const inputs = new Map<string, Set<string>>();
+		// The output each splice or conversion spends, and the one it creates.
+		const fundings: { parent: string; child: string }[] = [];
+		for (const a of this.spliceScopeAttempts(channelId)) {
+			if (a.aborted !== undefined) continue;
+			const parent = parentOutpoint(a.intent.parent);
+			const held = inputs.get(parent) ?? new Set<string>();
+			for (const o of spliceIntentOutpoints(a)) held.add(o);
+			inputs.set(parent, held);
+			if (a.candidate)
+				fundings.push({ parent, child: parentOutpoint(a.candidate.funding) });
+		}
+		const rows = this.assetSpliceScope<AssetWalletJournalEvent>(channelId);
+		for (const [parent, held] of assetWalletInputState(rows).byParent)
+			inputs.set(parent, new Set([...(inputs.get(parent) ?? []), ...held]));
+		for (const { parent: p, candidate: c } of [
+			...rows.flatMap((r) => (r.kind === 'exit-proofs' ? [r.evidence] : [])),
+			...this.finalConversions(channelId, true)
+		])
+			fundings.push({
+				parent: p.fundingTxid + ':' + p.outputIndex,
+				child: c.fundingTxid + ':' + c.outputIndex
+			});
+		const dead = new Set(spends);
+		for (const { parent, child } of fundings)
+			if (child.startsWith(closeTxid + ':')) dead.delete(parent);
+		// A Set's loop visits what it adds, so this follows a chain of any length.
+		for (const output of dead)
+			for (const { parent, child } of fundings)
+				if (parent === output) dead.add(child);
+		for (const [parent, own] of inputs) {
+			if (!dead.has(parent) || this.spliceParentClosed(channelId, parent))
+				continue;
+			const [txid, index] = parent.split(':');
+			authority.releaseFundingInputs(
+				spliceParentReleaseKey(channelId, txid, Number(index)),
+				[...own],
+				spliceFamily(channelId, parent)
+			);
+		}
+	}
+
+	/**
+	 * End a remembered opening this side has not signed, and give its wallet
+	 * inputs back. False when it cannot be abandoned: this side adds no input,
+	 * so the peer could still confirm it alone, or its witness exists. The
+	 * device writes the end and the release together, and an opening it holds
+	 * as ended never binds or signs again, so nothing is left for a restart.
+	 */
+	abandonFinalOpening(channelId: string): boolean {
+		if (this.db.inTransaction)
+			throw new Error('Opening end requires a top-level commit');
+		const authority = this.openingAuthority;
+		const record = this.finalOpeningRecord(channelId);
+		if (!authority || !record?.nonces.session) return false;
+		if (record.nonces.signing?.fundingLocal !== undefined) return false;
+		const { outpoints, transcript } = boundOpeningInputs(
+			record.candidate,
+			record.nonces,
+			record.nonceKey
+		);
+		return (
+			outpoints.length > 0 &&
+			authority.abandonOpening(channelId, outpoints, transcript)
+		);
+	}
+
+	/** Whether `abandonFinalOpening` ended this opening. */
+	finalOpeningAbandoned(channelId: string): boolean {
+		return !!this.openingAuthority?.fundingInputsReleased(
+			openingReleaseKey(channelId)
 		);
 	}
 
@@ -6910,11 +7286,25 @@ export class SqliteStorage implements IStorageBackend {
 		return this.finalOpeningRecord(channelId)?.candidate ?? null;
 	}
 
-	/** Discover the remembered openings after a restart, before any live channel exists. */
+	/**
+	 * Discover the remembered openings after a restart, before any live channel
+	 * exists. An abandoned one is left out, so nothing tracks it and the wallet
+	 * no longer holds its inputs.
+	 */
 	loadFinalOpenings(): IFinalOpeningCandidate[] {
 		const candidates: IFinalOpeningCandidate[] = [];
-		this.readFinalOpenings((candidate) => candidates.push(candidate));
+		this.readFinalOpenings((candidate, record) => {
+			if (!this.openingEnded(record)) candidates.push(candidate);
+		});
 		return candidates;
+	}
+
+	/** A signed opening is never abandoned, so only an unsigned one asks the device. */
+	private openingEnded(record: IFinalOpeningRecord): boolean {
+		return (
+			record.nonces.signing?.fundingLocal === undefined &&
+			this.finalOpeningAbandoned(record.candidate.channelId)
+		);
 	}
 
 	private finalOpeningRecord(channelId: string): IFinalOpeningRecord | null {
@@ -7086,9 +7476,11 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	assertFinalDaemonIdentity(nodeId: string): void {
+		const { name } = finalNetworkOf(this);
 		if (
+			!admitsFinalNetwork(this.finalGeneration ?? 0, name) ||
 			this.walletIdentity !==
-			JSON.stringify([this.finalGeneration, nodeId, 'regtest'])
+				JSON.stringify([this.finalGeneration, nodeId, name])
 		)
 			throw new Error('Expected the enrolled regtest final wallet identity');
 		const authority = this.requireOpeningAuthority();
@@ -7487,7 +7879,8 @@ export class SqliteStorage implements IStorageBackend {
 		return {
 			...record,
 			identity: this.walletIdentity!,
-			authority: this.requireOpeningAuthority()
+			authority: this.requireOpeningAuthority(),
+			mainnetRules: underMainnetRules(this)
 		};
 	}
 
@@ -7712,6 +8105,13 @@ export class SqliteStorage implements IStorageBackend {
 					: this.finalPeerSimpleShutdownReceived(id))
 			)
 				throw new Error('Final channel shutdown forbids new HTLCs');
+			// A fee round after our own shutdown leaves the close open for good.
+			if (
+				type === MessageType.UPDATE_FEE &&
+				direction === 'local' &&
+				this.finalSimpleCloseStarted(id)
+			)
+				throw new Error('Final channel shutdown forbids a fee update');
 			for (const { ctx, s } of views)
 				stageFinalLedgerUpdate(ctx, s, direction, type, payload);
 		});
@@ -8496,11 +8896,10 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	loadFinalDaemonOpenings(): IFinalDaemonOpening[] {
-		const ids: string[] = [];
-		this.readFinalOpenings((candidate) => ids.push(candidate.channelId));
+		const ids = this.loadFinalOpenings().map((c): string => c.channelId);
 		const results: IFinalDaemonOpening[] = [];
 		// Selecting the enforceable exit may reconcile entries from the device journal.
-		// Close the candidate iterator before opening its write transaction.
+		// The candidate iterator is closed before its write transaction opens.
 		for (const id of ids) {
 			const opening = this.loadFinalDaemonOpening(id);
 			if (opening) results.push(opening);

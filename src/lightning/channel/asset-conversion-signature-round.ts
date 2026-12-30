@@ -14,7 +14,6 @@ import { sha256 } from '../crypto/provider';
 import { getPublicKey } from '../crypto/ecdh';
 import { ASSET_SPLICE_RECOVERY_TYPE_HEX } from '../features/asset-opening';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { encodeTxCompleteMessage } from '../message/interactive-tx';
 import { ASSET_OPEN_OBJECT_LIMIT } from '../message/asset-open';
 import type { IAssetConversionParent } from '../storage/final-branch-readers';
@@ -36,6 +35,10 @@ import {
 	spliceCommitmentNonceContext,
 	updateVerificationNonce
 } from '../storage/final-update-signing';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type {
@@ -218,12 +221,13 @@ export class ConversionSignatureRound {
 		this.opening = opening.candidate;
 		this.session = session;
 		const terms = f.verified.terms;
-		this.keys = deriveChannelKeys(root, 1, session.channelKeyIndex);
-		const newKeys = deriveChannelKeys(root, 1, f.keyIndex);
+		const network = finalNetworkOf(store);
+		this.keys = finalChannelKeys(network, root, session.channelKeyIndex);
+		const newKeys = finalChannelKeys(network, root, f.keyIndex);
 		this.newKey = newKeys.fundingPrivkey;
-		const old = deriveChannelKeys(
+		const old = finalChannelKeys(
+			network,
 			root,
-			1,
 			f.parent.funding.localFundingKeyIndex
 		);
 		this.oldKey = old.fundingPrivkey;

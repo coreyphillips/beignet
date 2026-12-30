@@ -158,6 +158,10 @@ property IFinalCommitmentView.keys: channel.ICommitmentKeys
 property IFinalCommitmentView.outputMap: script.ICommitmentTxResult['outputMap']
 property IFinalCommitmentView.toSelfDelay: number
 property IFinalCommitmentView.tx: bitcoinjs-lib#Transaction
+unexported interface IFinalFeerate
+property IFinalFeerate.channelId: string
+property IFinalFeerate.feeratePerKw: number
+property IFinalFeerate.highestFeeratePerKw?: number
 unexported interface IFinalFundingReference
 property IFinalFundingReference.fundingOutputIndex: number
 property IFinalFundingReference.fundingTxHex: string
@@ -203,6 +207,7 @@ property IFinalOutputClaim.htlcId?: bigint
 property IFinalOutputClaim.matchesAssetPayout?: (spend: bitcoinjs-lib#Transaction) => boolean
 property IFinalOutputClaim.need?: number
 property IFinalOutputClaim.outputIndex: number
+property IFinalOutputClaim.ownAssetPayout?: (spend: bitcoinjs-lib#Transaction) => boolean | undefined
 property IFinalOutputClaim.paymentHash?: Buffer
 property IFinalOutputClaim.raise?: (spend: bitcoinjs-lib#Transaction, at: { sourceHeight: number; tip: number; }) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.received?: true
@@ -960,6 +965,7 @@ method chain.ElectrumBackend.getConsecutiveFailures(): number
 method chain.ElectrumBackend.getScriptHashHistory(scriptHash: string): Promise<Array<{ txid: string; height: number; }>>
 method chain.ElectrumBackend.getTransaction(txid: string): Promise<Buffer>
 method chain.ElectrumBackend.getTransactionMerkleProof(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
+method chain.ElectrumBackend.lastEstimate(targetBlocks: number): chain.IFeeEstimate | null
 method chain.ElectrumBackend.listUnspent(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
 method chain.ElectrumBackend.notifyNewBlock(height: number): void
 property chain.ElectrumBackend.onFailoverNeeded: ((consecutiveFailures: number) => void | Promise<void>) | null
@@ -968,7 +974,7 @@ method chain.ElectrumBackend.resubscribeAll(): Promise<void>
 method chain.ElectrumBackend.setElectrum(electrum: beignet#Electrum): void
 method chain.ElectrumBackend.startReconnectMonitor(intervalMs?: number): void
 method chain.ElectrumBackend.stopReconnectMonitor(): void
-method chain.ElectrumBackend.subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>
+method chain.ElectrumBackend.subscribeToHeaders(onNewBlock: (height: number, linked?: boolean) => void): Promise<void>
 method chain.ElectrumBackend.subscribeToScriptHash(scriptHash: string, onChange: () => void): Promise<void>
 method chain.ElectrumBackend.unsubscribeScriptHash(scriptHash: string): boolean
 method chain.ElectrumBackend.watchScriptHash(scriptHash: string, onChange: () => void): Promise<() => void>
@@ -1004,7 +1010,7 @@ method chain.IChainBackend.getScriptHashHistory(scriptHash: string): Promise<Arr
 method chain.IChainBackend.getTransaction(txid: string): Promise<Buffer>
 method chain.IChainBackend.getTransactionMerkleProof?(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
 method chain.IChainBackend.listUnspent?(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
-method chain.IChainBackend.subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>
+method chain.IChainBackend.subscribeToHeaders(onNewBlock: (height: number, linked?: boolean) => void): Promise<void>
 method chain.IChainBackend.subscribeToScriptHash(scriptHash: string, onChange: () => void): Promise<void>
 method chain.IChainBackend.watchScriptHash?(scriptHash: string, onChange: () => void): Promise<() => void>
 interface chain.IChainErrorAction
@@ -1026,18 +1032,19 @@ method chain.IChainWatcherChannelManager.fundingLineageSpend?(channelIdHex: stri
 method chain.IChainWatcherChannelManager.handleFundingConfirmed(channelId: Buffer, confirmedTxidHex?: beignet/cli#TxidHex): void
 method chain.IChainWatcherChannelManager.handleFundingSpendAbsent(channelId: Buffer, scan?: chain.IFundingSpendScan, feeRatePerVbyte?: number): boolean
 method chain.IChainWatcherChannelManager.handleFundingSpent(channelId: Buffer, spendingTx: bitcoinjs-lib#Transaction, blockHeight: number, destinationScript: Buffer, feeRatePerVbyte?: number, revocationBasepointSecret?: Buffer, paymentPrivkey?: Buffer, network?: bitcoinjs-lib#Network, spentOutpoint?: { txid: string; outputIndex: number; }): void
-method chain.IChainWatcherChannelManager.handleNewBlock(blockHeight: number): void
+method chain.IChainWatcherChannelManager.handleNewBlock(blockHeight: number, linked?: boolean): void
 method chain.IChainWatcherChannelManager.handleOutputSpent(txid: string, outputIndex: number, spendingTx: bitcoinjs-lib#Transaction, blockHeight: number): void
 method chain.IChainWatcherChannelManager.handleOutputUnspent(txid: string, outputIndex: number): void
 method chain.IChainWatcherChannelManager.hasAssetSpliceWatch?(id: string, txid: string): boolean
 method chain.IChainWatcherChannelManager.hasConversionLock?(id: string, txid: string): boolean
 method chain.IChainWatcherChannelManager.isAssetSpliceSuccessor?(id: string, txid: string, parentOutpoint: string): boolean
 method chain.IChainWatcherChannelManager.listChannels(): channel.Channel[]
+method chain.IChainWatcherChannelManager.observeAssetCloseRecovered?(id: Buffer, close: bitcoinjs-lib#Transaction): boolean
 method chain.IChainWatcherChannelManager.observeAssetFundingBroadcast?(txid: string, raw: Buffer): void
 method chain.IChainWatcherChannelManager.observeAssetOpeningAnchor?(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method chain.IChainWatcherChannelManager.observeAssetOpeningPayout?(id: Buffer, parent: string, confirmed: boolean): void
-method chain.IChainWatcherChannelManager.observeAssetSpliceFunding?(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup): Promise<void>
-method chain.IChainWatcherChannelManager.observeConversionFunding?(id: string, txid: string, height: number | undefined, prove: ((height: number) => Promise<channel.IAssetSpliceAnchor>) | undefined, fresh: () => boolean, tip?: number): Promise<void>
+method chain.IChainWatcherChannelManager.observeAssetSpliceFunding?(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup, unspent?: boolean): Promise<void>
+method chain.IChainWatcherChannelManager.observeConversionFunding?(id: string, txid: string, height: number | undefined, prove: ((height: number) => Promise<channel.IAssetSpliceAnchor>) | undefined, fresh: () => boolean, tip?: number, unspent?: boolean): Promise<void>
 method chain.IChainWatcherChannelManager.observeConversionSpend?(channelIdHex: string, spendingTx: bitcoinjs-lib#Transaction, height: number): boolean
 method chain.IChainWatcherChannelManager.observeFinalFunding?(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
 method chain.IChainWatcherChannelManager.off<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
@@ -1123,6 +1130,9 @@ property chain.IFeeBumpAndBroadcastChainAction.taprootAnchorMerkleRoot?: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.taprootAnchorScript?: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.tx: Buffer
 property chain.IFeeBumpAndBroadcastChainAction.type: chain.ChainActionType.FEE_BUMP_AND_BROADCAST
+interface chain.IFeeEstimate
+property chain.IFeeEstimate.satPerVbyte: number
+property chain.IFeeEstimate.timestamp: number
 interface chain.IFundingSpendScan
 property chain.IFundingSpendScan.expectedSpendTxid?: string
 property chain.IFundingSpendScan.outputIndex: number
@@ -1335,7 +1345,7 @@ function chain.signP2wpkhInput(tx: bitcoinjs-lib#Transaction, inputIndex: number
 function chain.signSweepInput(tx: bitcoinjs-lib#Transaction, inputIndex: number, witnessScript: Buffer, value: number, privateKey: Buffer, sighashType?: number): Buffer
 function chain.sweepVbytes(witness: readonly Buffer[], destinationScript: Buffer): number
 namespace channel
-const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]; declared: readonly [ "assetClose:v1" ]; }>
+const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "finalProviderRequired:v1", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]; declared: readonly [ "assetClose:v1" ]; }>
 const channel.AUXILIARY_CHANNEL_DUST_LIMIT = 354n
 const channel.AUXILIARY_CLOSE_ASSET_OUTPUT_MINIMUM = 330n
 type channel.AssetOpenPair<T> = readonly [ initiator: T, acceptor: T ]
@@ -1771,6 +1781,7 @@ method channel.ChannelManager.fforSetupTimeout(channelId: Buffer): channel.Chann
 method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
+method channel.ChannelManager.finalFeerates(only?: string): IFinalFeerate[]
 method channel.ChannelManager.finalFulfilUndelivered(id: string, htlcId: bigint): boolean
 method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
@@ -1809,7 +1820,7 @@ method channel.ChannelManager.handleFundingConfirmed(channelId: Buffer, confirme
 method channel.ChannelManager.handleFundingSpendAbsent(channelId: Buffer, scan?: chain.IFundingSpendScan, feeRatePerVbyte?: number): boolean
 method channel.ChannelManager.handleFundingSpent(channelId: Buffer, spendingTx: bitcoinjs-lib#Transaction, blockHeight: number, destinationScript: Buffer, feeRatePerVbyte?: number, revocationBasepointSecret?: Buffer, paymentPrivkey?: Buffer, network?: bitcoinjs-lib#Network, spentOutpoint?: { txid: string; outputIndex: number; }): chain.ChainAction[]
 method channel.ChannelManager.handleMessage(peerPubkey: string, type: number, payload: Buffer): void
-method channel.ChannelManager.handleNewBlock(blockHeight: number): chain.ChainAction[]
+method channel.ChannelManager.handleNewBlock(blockHeight: number, linked?: boolean): chain.ChainAction[]
 method channel.ChannelManager.handleOutputSpent(txid: string, outputIndex: number, spendingTx: bitcoinjs-lib#Transaction, blockHeight: number): chain.ChainAction[]
 method channel.ChannelManager.handleOutputUnspent(txid: string, outputIndex: number): chain.ChainAction[]
 method channel.ChannelManager.handlePeerDisconnected(peerPubkey: string, cause?: { initiator: 'local' | 'remote'; reason?: string; }): void
@@ -1839,11 +1850,12 @@ method channel.ChannelManager.markChannelRestoredFromDisk(channelId: Buffer): vo
 method channel.ChannelManager.newChannelRefusal(): string | null
 get channel.ChannelManager.nextChannelIndex(): number
 set channel.ChannelManager.nextChannelIndex(value: number)
+method channel.ChannelManager.observeAssetCloseRecovered(id: Buffer, close: bitcoinjs-lib#Transaction): boolean
 method channel.ChannelManager.observeAssetFundingBroadcast(txid: string, raw: Buffer): void
 method channel.ChannelManager.observeAssetOpeningAnchor(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
 method channel.ChannelManager.observeAssetOpeningPayout(id: Buffer, parent: string, confirmed: boolean): void
-method channel.ChannelManager.observeAssetSpliceFunding(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup): Promise<void>
-method channel.ChannelManager.observeConversionFunding(id: string, txid: string, height: number | undefined, prove: channel.ConversionInclusionLookup | undefined, fresh: () => boolean, tip?: number): Promise<void>
+method channel.ChannelManager.observeAssetSpliceFunding(id: string, txid: string, height: number | undefined, prove: AssetSpliceInclusionLookup, current: () => boolean, proveMempoolParent?: AssetSpliceParentLookup, unspent?: boolean): Promise<void>
+method channel.ChannelManager.observeConversionFunding(id: string, txid: string, height: number | undefined, prove: channel.ConversionInclusionLookup | undefined, fresh: () => boolean, tip?: number, unspent?: boolean): Promise<void>
 method channel.ChannelManager.observeConversionSpend(idHex: string, spendingTx: bitcoinjs-lib#Transaction, _height: number): boolean
 method channel.ChannelManager.observeFinalFunding(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
 method channel.ChannelManager.offerHeldSplice(channelId: Buffer, spliceTxidDisplayHex: string): boolean
@@ -1956,6 +1968,7 @@ property channel.ChannelManagerEvents.'htlc:local-add-abandoned': (channelId: Bu
 property channel.ChannelManagerEvents.'htlc:never-offered': (channelId: Buffer, htlcId: bigint) => void
 property channel.ChannelManagerEvents.'message:outbound': (peerPubkey: string, type: message.MessageType, payload: Buffer) => void
 property channel.ChannelManagerEvents.'monitor:updated': (channelIdHex: string, monitor: chain.ChainMonitor) => void
+property channel.ChannelManagerEvents.'opening:abandoned': (channelId: Buffer, reason: string) => void
 property channel.ChannelManagerEvents.'outbox:sent': (ids: Array<number | null>) => void
 property channel.ChannelManagerEvents.'output:resolved': (txid: string, outputIndex: number, channelId: Buffer | undefined, outputType: chain.OutputType, paymentHash: Buffer | undefined, htlcId: bigint | undefined) => void
 property channel.ChannelManagerEvents.'peer:disconnect-needed': (peerPubkey: string, reason: string) => void
@@ -2537,6 +2550,7 @@ property channel.IAuxiliaryChannelHtlc.wireAmountMsat: bigint
 interface channel.IAuxiliaryChannelInfo
 property channel.IAuxiliaryChannelInfo.channelData: Buffer
 property channel.IAuxiliaryChannelInfo.channelId: Buffer
+property channel.IAuxiliaryChannelInfo.closeRecovered?: true
 property channel.IAuxiliaryChannelInfo.dustLimitSatoshis: bigint
 property channel.IAuxiliaryChannelInfo.forwardsInFlight?: number
 property channel.IAuxiliaryChannelInfo.htlcs: channel.IAuxiliaryChannelHtlc[]
@@ -3583,6 +3597,7 @@ function channel.applyAuxiliaryFunding(state: channel.IChannelState, descriptor:
 function channel.assetConversionTermsDigest(terms: channel.IAssetConversionTerms): Buffer
 function channel.assetHtlcSighashType(channelType: Buffer | null | undefined): 0x81 | 0x83
 function channel.assetPayoutRevocationKey(scope: channel.IAssetPayoutScope, assetId: string): Buffer
+function channel.assetTypeChannelConfig<T extends { dustLimitSatoshis: bigint; maxAcceptedHtlcs: number; }>(config: T): T
 function channel.auxiliaryCarrierError(opening: channel.IAuxiliaryCarrier): string | undefined
 function channel.auxiliaryClosingRelayProfile(state: channel.IChannelState, feeSatoshis: bigint): { weight: number; feePaid: bigint; }
 function channel.auxiliaryClosingWeight(state: channel.IChannelState, baseWeight: number): number
@@ -3871,7 +3886,7 @@ method directFunding.DfRelayLaneFactory.destroy(): void
 method directFunding.DfRelayLaneFactory.open(descriptor: directFunding.DfTransportDescriptor, ctx: directFunding.IDfOpenContext): Promise<directFunding.IDfTransport | null>
 get directFunding.DfRelayLaneFactory.openLaneCount(): number
 readonly property directFunding.DfRelayLaneFactory.type = directFunding.DfTransportType.LSP_RELAY
-type directFunding.DfTransportDescriptor = directFunding.IDfDirectPeerTransport | directFunding.IDfOnionTransport | directFunding.IDfRelayTransport | directFunding.IDfUnknownTransport
+type directFunding.DfTransportDescriptor = directFunding.IDfDirectPeerTransport | directFunding.IDfOnionTransport | directFunding.IDfRelayTransport | directFunding.IDfIrohOnionTransport | directFunding.IDfIrohRelayTransport | directFunding.IDfUnknownTransport
 type directFunding.DfTransportLog = (action: string, data: Record<string, unknown>) => void
 class directFunding.DfTransportRegistry
 constructor directFunding.DfTransportRegistry(log?: directFunding.DfTransportLog, peerView?: directFunding.IDfRegistryPeerView)
@@ -3884,6 +3899,8 @@ method directFunding.DfTransportRegistry.run<T>(transports: readonly directFundi
 method directFunding.DfTransportRegistry.warm(transports: readonly directFunding.DfTransportDescriptor[], receiverNodeId: Buffer, timeoutMs?: number): directFunding.IDfWarmResult
 enum directFunding.DfTransportType
 member directFunding.DfTransportType.DIRECT_PEER = 1
+member directFunding.DfTransportType.IROH_ONION = 5
+member directFunding.DfTransportType.IROH_RELAY = 6
 member directFunding.DfTransportType.LSP_RELAY = 3
 member directFunding.DfTransportType.ONION_MESSAGE = 2
 member directFunding.DfTransportType.RENDEZVOUS = 4
@@ -4046,6 +4063,19 @@ property directFunding.IDfInboundFrame.relayAssertedFrom?: string
 property directFunding.IDfInboundFrame.reply: directFunding.IDfLaneSender
 property directFunding.IDfInboundFrame.subtype: number
 readonly property directFunding.IDfInboundFrame.type: number
+interface directFunding.IDfIrohAddress
+property directFunding.IDfIrohAddress.endpointId: string
+property directFunding.IDfIrohAddress.relayUrl: string
+interface directFunding.IDfIrohOnionTransport
+property directFunding.IDfIrohOnionTransport.hops: directFunding.IDfBlindedHop[]
+property directFunding.IDfIrohOnionTransport.introNodeId: Buffer
+property directFunding.IDfIrohOnionTransport.iroh: directFunding.IDfIrohAddress | null
+property directFunding.IDfIrohOnionTransport.pathKey: Buffer
+property directFunding.IDfIrohOnionTransport.type: directFunding.DfTransportType.IROH_ONION
+interface directFunding.IDfIrohRelayTransport
+property directFunding.IDfIrohRelayTransport.iroh: directFunding.IDfIrohAddress | null
+property directFunding.IDfIrohRelayTransport.relayNodeId: Buffer
+property directFunding.IDfIrohRelayTransport.type: directFunding.DfTransportType.IROH_RELAY
 interface directFunding.IDfLaneFactory
 method directFunding.IDfLaneFactory.attachInbound(sink: directFunding.DfFrameHandler): () => void
 method directFunding.IDfLaneFactory.destroy?(): void
@@ -4155,6 +4185,7 @@ interface directFunding.IDfPaymentStoreDeps
 property directFunding.IDfPaymentStoreDeps.now?: () => number
 property directFunding.IDfPaymentStoreDeps.storage?: { saveWalletData(key: string, value: string): void; loadWalletData(key: string): string | null; }
 interface directFunding.IDfPeerMessaging
+method directFunding.IDfPeerMessaging.connectIrohPeer?(peer: string, address: directFunding.IDfIrohAddress | null, timeoutMs?: number): Promise<void>
 method directFunding.IDfPeerMessaging.connectPeer(peerPubkeyHex: string, host: string, port: number, timeoutMs?: number, options?: { reconnect?: boolean; }): Promise<void>
 method directFunding.IDfPeerMessaging.isPeerConnected(peerPubkeyHex: string): boolean
 method directFunding.IDfPeerMessaging.keepReconnecting?(peerPubkeyHex: string): void
@@ -4441,7 +4472,7 @@ property directFunding.IDfWitness.witness: Buffer[]
 function directFunding.attestationMessage(offerId: Buffer, rawTx: Buffer, fundingOutputIndex: number, localFundingPubkey: Buffer): string
 function directFunding.bip21WithRequest(uri: string, encoded: string): string
 function directFunding.bitcoinMessageHash(message: string): Buffer
-function directFunding.blindedPathFromDescriptor(t: directFunding.IDfOnionTransport): onion.IBlindedPath | null
+function directFunding.blindedPathFromDescriptor(t: directFunding.IDfOnionTransport | directFunding.IDfIrohOnionTransport): onion.IBlindedPath | null
 function directFunding.canonicalRequestMessage(unsignedBytes: Buffer): string
 function directFunding.chainHashForNetwork(network: invoice.Network): Buffer
 function directFunding.classifyOfferedCoin(chain: directFunding.IDfChainSource, outpoint: { txidDisplayHex: string; vout: number; script: Buffer; }): Promise<{ spent: boolean; confirmed?: boolean; unanswered?: boolean; }>
@@ -6663,8 +6694,10 @@ readonly property node.AuxiliaryPaymentError.reason?: string
 type node.AuxiliaryPaymentErrorCode = 'ASSET_PAYMENT_INVALID' | 'ASSET_PAYMENT_CHANNEL_MISMATCH' | 'ASSET_PAYMENT_ROUTE_REQUIRED' | 'ASSET_PAYMENT_UNSUPPORTED' | 'ASSET_PAYMENT_CIRCUIT_CHANGED' | 'ASSET_PAYMENT_NOT_RECORDED' | 'ASSET_CHANNEL_NEEDS_ASSET_PAYMENT' | 'ASSET_PAYMENT_REFUSED' | 'ASSET_OUTCOMES_UNDELIVERED' | 'ASSET_HTLC_LIMIT_REACHED' | 'ASSET_HTLC_NOT_ADMITTED'
 type node.AuxiliaryPaymentGate = (payment: { paymentHash: Buffer; channelId: Buffer; amountMsat: bigint; wireAmountMsat: bigint; routeAmountMsat: bigint; totalMsat?: bigint; htlcId?: bigint; }) => string | node.IAuxiliaryPaymentRefusal | undefined
 class node.AuxiliaryProviderRequiredError extends beignet#CodedError<'AUXILIARY_PROVIDER_REQUIRED'>
-constructor node.AuxiliaryProviderRequiredError(channelIds: readonly string[])
+constructor node.AuxiliaryProviderRequiredError(channelIds: readonly string[], opts?: { unreadable?: ReadonlyMap<string, string>; configured?: boolean; paymentsUndeclared?: boolean; })
 readonly property node.AuxiliaryProviderRequiredError.channelIds: readonly string[]
+readonly property node.AuxiliaryProviderRequiredError.paymentsUndeclared: boolean
+readonly property node.AuxiliaryProviderRequiredError.unreadable: ReadonlyMap<string, string>
 const node.COMPOSITE_SPLICE_RETENTION_MS: number
 enum node.ChannelFundingUnavailableCode
 member node.ChannelFundingUnavailableCode.CHANNEL_NOT_FOUND = "CHANNEL_NOT_FOUND"
@@ -6873,6 +6906,7 @@ property node.ICreateInvoiceResult.paymentHash: Buffer
 property node.ICreateInvoiceResult.paymentSecret: Buffer
 interface node.IDirectFundingNodeConfig
 property node.IDirectFundingNodeConfig.directPeer?: boolean
+property node.IDirectFundingNodeConfig.irohPeer?: { pubkey: string; endpointId: string; relayUrl: string; }
 property node.IDirectFundingNodeConfig.onion?: boolean
 property node.IDirectFundingNodeConfig.policy?: node.IDirectFundingPolicy
 property node.IDirectFundingNodeConfig.relay?: boolean
@@ -6902,6 +6936,7 @@ property node.IFeeBumpSelectionOpts.replacementInputs?: readonly { txid: string;
 property node.IFeeBumpSelectionOpts.sponsorCoins?: 'first' | 'never'
 interface node.IFeeEstimator
 method node.IFeeEstimator.estimateFee(targetBlocks: number): Promise<number>
+method node.IFeeEstimator.lastEstimate?(targetBlocks: number): chain.IFeeEstimate | null
 interface node.IFinalSponsorStatus
 property node.IFinalSponsorStatus.coinSatoshis: bigint
 property node.IFinalSponsorStatus.needed: number
@@ -7508,7 +7543,7 @@ method node.LightningNode.listenPorch(): void
 method node.LightningNode.listenWebSocket(port: number, host?: string): Promise<void>
 method node.LightningNode.loadRapidGossipSnapshot(data: Buffer): gossip.IRapidGossipResult
 method node.LightningNode.loadRapidGossipSnapshotAsync(data: Buffer, opts?: { cancelled?: () => boolean; onSlice?: (ms: number) => void; }): Promise<gossip.IRapidGossipResult>
-method node.LightningNode.mintDirectFundingRequest(opts: { host?: string; port?: number; amountSat?: bigint; ttlMs?: number; liquidityPeer?: string; liquidityHost?: string; liquidityPort?: number; }): { record: directFunding.IDfRequestRecord; request: string; expiresAt: number; }
+method node.LightningNode.mintDirectFundingRequest(opts: { host?: string; port?: number; amountSat?: bigint; ttlMs?: number; liquidityPeer?: string; liquidityHost?: string; liquidityPort?: number; liquidityIroh?: directFunding.IDfIrohAddress | null; }): { record: directFunding.IDfRequestRecord; request: string; expiresAt: number; }
 method node.LightningNode.openAuxiliaryChannel(peerPubkey: string, fundingSatoshis: bigint, descriptor: channel.IAuxiliaryFundingDescriptor, pushMsat?: bigint): channel.Channel
 method node.LightningNode.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, satsPerVbyte?: number, fundMax?: boolean, trusted?: boolean): channel.Channel
 method node.LightningNode.openChannelV2(peerPubkey: string, params: { fundingSatoshis: bigint; finalTaproot?: boolean; dualFundedAssets?: boolean; fundingFeeratePerkw?: number; commitmentFeeratePerkw?: number; locktime?: number; requestFunds?: message.IRequestFunds; maxLeaseRates?: gossip.ILeaseRates; channelType?: Buffer; fundMax?: boolean; trusted?: boolean; fundingUtxos?: { utxos: Array<{ txid: string; vout: number; }>; allowTopUp?: boolean; }; contribution?: { inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }; }): channel.Channel

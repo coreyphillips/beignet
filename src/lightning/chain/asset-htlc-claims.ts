@@ -1,6 +1,7 @@
 import {
 	confirmAssetPayout,
 	detached,
+	ownAssetPayout,
 	retainAssetPayout
 } from './asset-payout-receipt';
 import { Transaction } from 'bitcoinjs-lib';
@@ -15,7 +16,6 @@ import type { IAssetSpliceLeaves } from '../channel/final-opening-commitment';
 import { sha256 } from '../crypto/provider';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
 import { getPerCommitmentPoint } from '../channel/channel-helpers';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import { MessageType } from '../message/types';
 import {
@@ -34,6 +34,10 @@ import {
 	type AssetSpliceExitEvent
 } from '../storage/asset-splice-exit-proofs';
 import { assetSpliceSignatureFrame } from '../storage/asset-splice-release-replay';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import {
 	ASSET_HTLC_CHANGE_OUTPUT,
 	assetHtlcSweepSigner,
@@ -632,11 +636,10 @@ function absentOffered(
 	const outputs = new Set(
 		match.view.htlcs.map((h): string => h.htlc.offeredBy + '/' + h.htlc.id)
 	);
-	const opening = storage.loadFinalDaemonOpening(id)!;
 	const disclosed = disclosedPreimages(
 		history,
 		id,
-		opening.candidate.isInitiator
+		storage.loadFinalOpening(id)!.isInitiator
 	);
 	const found = new Map<
 		string,
@@ -725,7 +728,8 @@ export function assetHtlcClaims(
 		(!view.htlcs.length && (!trimmed || state === 0n))
 	)
 		return [];
-	const opening = storage.loadFinalDaemonOpening(id)!;
+	const candidate = storage.loadFinalOpening(id)!,
+		session = storage.loadFinalOpeningSession(id)!;
 	const history = match.history ?? assetUpdateHistory(storage, id),
 		secured = history.states.get(state),
 		// A peer commitment we signed in an unsecured round names the same obligations.
@@ -736,11 +740,7 @@ export function assetHtlcClaims(
 				: undefined);
 	if (!ledger) throw Error('Missing signed asset HTLC state');
 	// A version 2 round's intent is staged as `intent-v2` (#2187 Step 3a, 3.5).
-	const disclosures = disclosedPreimages(
-		history,
-		id,
-		opening.candidate.isInitiator
-	);
+	const disclosures = disclosedPreimages(history, id, candidate.isInitiator);
 	const preimageFor = (hash: Buffer): Buffer | undefined =>
 		[...disclosures, storage.loadPreimage(hash.toString('hex'))].find(
 			(p): p is Buffer => !!p && p.length === 32 && sha256(p).equals(hash)
@@ -760,10 +760,10 @@ export function assetHtlcClaims(
 		}
 	}
 	if (!view.htlcs.length) return [];
-	const keys = deriveChannelKeys(
+	const keys = finalChannelKeys(
+		finalNetworkOf(storage),
 		runtime.root,
-		1,
-		opening.session.channelKeyIndex
+		session.channelKeyIndex
 	);
 	const local = holder === 'local';
 	if (
@@ -914,7 +914,9 @@ export function assetHtlcClaims(
 			second,
 			toSelfDelay: view.toSelfDelay,
 			// #2187 Step 6b (2.2): the claim a wallet coin pays keeps the carrier whole.
-			whole: !!payments && !!aux
+			whole: !!payments && !!aux,
+			// #2360: with the profile's rules a recovered close waits for it.
+			keepSecondLevel: !!payments
 		});
 		// #2187 Step 6b (5.1): a received HTLC with no decision is watched,
 		// so the payer's timeout of it is seen.
@@ -1010,7 +1012,7 @@ export function assetHtlcClaims(
 				sponsor: false,
 				child: undefined
 			};
-			if (!plain.sponsor)
+			if (!plain.sponsor) {
 				wrapped.confirmAssetPayout = confirmAssetPayout(
 					storage,
 					provider,
@@ -1019,6 +1021,16 @@ export function assetHtlcClaims(
 					plain.outputIndex,
 					payments ? generation : undefined
 				);
+				// #2360 review SHOULD-1: its generations counted strictly.
+				wrapped.ownAssetPayout = ownAssetPayout(
+					storage,
+					provider,
+					id,
+					source.getId(),
+					plain.outputIndex,
+					payments ? (): number => generation(true) : undefined
+				);
+			}
 			// #2187 Step 6c1 (1.4, 2.1): every claim of the profile counts the
 			// coins it may still take and marks the end of its output.
 			if (payments) {
@@ -1488,7 +1500,7 @@ export function assetHtlcClaims(
 					retainedAssetFundingLineage(
 						storage,
 						id,
-						opening.candidate,
+						candidate,
 						Buffer.from(parent.ins[0].hash).reverse().toString('hex'),
 						parent.ins[0].index
 					);
@@ -1562,9 +1574,7 @@ export function assetHtlcClaims(
 				const context = {
 					walletGeneration: 5 as const,
 					fundingLineage,
-					candidate: JSON.parse(
-						JSON.stringify(opening.candidate)
-					) as typeof opening.candidate,
+					candidate: JSON.parse(JSON.stringify(candidate)) as typeof candidate,
 					holder,
 					virtualPayout: {
 						channelId: id,

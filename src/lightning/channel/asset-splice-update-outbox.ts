@@ -7,6 +7,7 @@ import {
 import {
 	encodeAssetUpdateIntent,
 	malformedAsAssetUpdateFail,
+	readAssetUpdateIntent,
 	type AssetUpdateIntentVersion
 } from './asset-splice-update-intent';
 import type { AssetUpdateChange } from './asset-splice-update-provider';
@@ -367,6 +368,45 @@ export function assetUpdateExitDue(
 			)
 		].some((h): boolean => h.cltvExpiry <= tip + WINDOW)
 	);
+}
+
+/**
+ * Issue #2404: the height at which the pump closes this side's pending add
+ * `htlcId` as never offered, for an add that no round of this side has
+ * carried since it was admitted; undefined for any other. A round's record
+ * is written before its first byte goes out, so an add in none was never on
+ * the wire, and one in a record may have been, whatever became of the round.
+ */
+export function assetUpdateUnofferedDue(
+	store: SqliteStorage,
+	id: string,
+	outbox: AssetUpdateOutbox,
+	htlcId: bigint,
+	paymentHash: Buffer
+): number | undefined {
+	const add = outbox.adds.find(
+		(e): boolean =>
+			e.change.htlc.id === htlcId &&
+			e.change.htlc.paymentHash.equals(paymentHash)
+	);
+	if (!add) return undefined;
+	const { isInitiator } = store.loadFinalOpening(id)!;
+	const carried = store
+		.readAssetSpliceJournal<{ kind: string; bytes: string }>(id)
+		.records.slice(add.seq)
+		.some(
+			(r): boolean =>
+				r.kind === 'asset-update-peer' &&
+				readAssetUpdateIntent(
+					id,
+					isInitiator,
+					Buffer.from(r.bytes, 'hex')
+				).changes.some(
+					(c): boolean =>
+						isAdd(c) && c.htlc.offeredBy === 'local' && c.htlc.id === htlcId
+				)
+		);
+	return carried ? undefined : add.change.htlc.cltvExpiry - ADD_MARGIN;
 }
 
 /** What the pump's formation gives (#2187 Step 3b, section 4 steps 5 to 7). */

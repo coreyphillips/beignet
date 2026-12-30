@@ -25,6 +25,10 @@
  *   being built is admitted within `maxHtlcs` and waits in S's outbox
  *   while the candidate is pending; once the splice locks it commits on
  *   the child, R settles it, and both records are COMPLETED.
+ * - S2 (6) (#2347): R's revocation of S's fee round on the locked child is
+ *   lost, then R's funding recheck fails its inclusion lookup and the next
+ *   one proves it again: R still holds `reconnect` and recycles S, until a
+ *   reestablish of S shows it has the revocation.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
@@ -47,6 +51,13 @@ import {
 	type ISponsorWorld
 } from './helpers/asset-payments-sponsor';
 import { block } from './helpers/asset-payments-anchor';
+import {
+	countRecycles,
+	drainOf,
+	holdsOf,
+	recycled,
+	wrapResume
+} from './helpers/asset-payments-drain';
 import { assetFundingOf, roundMembersOf } from './helpers/conversion-lock';
 import { HeaderChain } from './helpers/conversion-two-exits';
 import { RECORD_SPLICE, spliceCoin } from './helpers/record-splice-host';
@@ -54,6 +65,7 @@ import {
 	assembled,
 	installHtlcSplice,
 	seedBook,
+	splicedChild,
 	startSplice
 } from './helpers/asset-payments-anchor-6d';
 
@@ -211,6 +223,69 @@ describe('Routed asset payments: an asset splice with a routed HTLC settled acro
 				expect(c.w.managerErrors, 'no manager error').to.deep.equal([[], []]);
 			});
 		});
+
+	it("S2 (6) (#2347). R's revocation of a fee round lost on an adopted splice: a funding recheck that takes the depth and one that returns it leave R's reconnect hold, the drain recycles S, and only a reestablish that shows S has it clears it", async () => {
+		await withPaymentsSwitch(async () => {
+			c = await sponsorWorld(s, { generation: 6 });
+			const { S, R } = c;
+			const id = c.w.p.channelId;
+			const link = c.w.p.link;
+			await pay(c, 0);
+			await lock(c, await splicedChild(c, 's2'));
+			const holds = (): string[][] =>
+				[S, R].map((i): string[] => holdsOf(c!.node(i), id));
+			const { committed, nextNumber } = c
+				.store(S)
+				.assetSpliceUpdateHead(c.w.p.id);
+
+			link.drop((m): boolean => m.from === R && m.type === 133);
+			await c
+				.manager(S)
+				.startAssetSpliceUpdate(id, [
+					{ kind: 'fee', feeratePerKw: committed!.feerate }
+				]);
+			await c.w.settle();
+			const lost = [['roundInProgress'], ['reconnect']];
+			expect(holds(), "R's revocation lost").to.deep.equal(lost);
+
+			// R's channel_ready at the depth's return reaches nobody either.
+			link.drop((): boolean => true);
+			const resumes = wrapResume(c.manager(R));
+			const recheck = async (): Promise<boolean> => {
+				(c!.node(R) as Any).chainWatcher.recheckAllWatches();
+				await c!.w.settle();
+				return (c!.manager(R) as Any).finalTransport.hasDepth(c!.w.p.id);
+			};
+			const backend = (c.node(R) as Any)._chainBackend;
+			const prove = backend.getAssetSpliceInclusion;
+			backend.getAssetSpliceInclusion = (): Promise<never> =>
+				Promise.reject(new Error('test: no inclusion'));
+			expect(await recheck(), 'a failed lookup takes the depth').to.equal(
+				false
+			);
+			backend.getAssetSpliceInclusion = prove;
+			expect(await recheck(), 'the next one returns it').to.equal(true);
+			expect(resumes.ended, 'which resumed the channel').to.equal(1);
+			expect(holds(), 'after the rechecks').to.deep.equal(lost);
+
+			const counts = countRecycles(c.manager(R));
+			drainOf(c.node(R), true);
+			expect(recycled(counts), 'the drain recycles S').to.equal(1);
+			link.clearRules();
+			c.w.cut();
+			await c.w.reconnect();
+			expect(
+				c.store(S).assetSpliceUpdateHead(c.w.p.id).nextNumber,
+				"S's replay took R's revocation"
+			).to.equal(nextNumber + 1n);
+			expect(holdsOf(c.node(R), id), 'S asked for it').to.deep.equal([
+				'reconnect'
+			]);
+			c.w.cut();
+			await c.w.reconnect();
+			expect(holds(), 'S showed it has it').to.deep.equal([[], []]);
+		});
+	});
 
 	it("K20 (6) (pin, green at base; control: S's outbox count). a second HTLC paid while the splice is built waits in S's outbox within maxHtlcs, and commits on the child once it locks", async () => {
 		await withPaymentsSwitch(async () => {

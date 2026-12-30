@@ -1,0 +1,242 @@
+/**
+ * The two members of Electrum that the proof of a funding under the rules for
+ * real blocks stands on: which server the wallet is connected to, and one
+ * request to it as it is. Neither may dial. The client's own helpers connect
+ * to a random public server when there is no client, so every connect of this
+ * process is counted here, and answered only by a server on the loopback.
+ */
+import { expect } from 'chai';
+import * as net from 'net';
+import sinon from 'sinon';
+import * as tls from 'tls';
+import {
+	EAvailableNetworks,
+	Electrum,
+	EProtocol,
+	TServer,
+	Wallet
+} from '../src';
+
+type Request = { id: number; method: string; params: unknown[] };
+
+/** As `Electrum` has them. */
+interface IRawRequests {
+	readonly connectedServer: string;
+	requestFromServer(method: string, params: unknown[]): Promise<unknown>;
+}
+const raw = (electrum: Electrum): IRawRequests =>
+	electrum as unknown as IRawRequests;
+
+/** An Electrum server that answers what a connect asks, and `answers` to the rest. */
+class Server {
+	readonly requests: [string, unknown[]][] = [];
+	answers: Record<string, object> = {};
+	private readonly sockets = new Set<net.Socket>();
+	private readonly listener = net.createServer((socket): void => {
+		this.sockets.add(socket);
+		let rest = '';
+		socket.on('error', (): void => undefined);
+		socket.on('data', (chunk): void => {
+			const lines = (rest + chunk).split('\n');
+			rest = lines.pop()!;
+			for (const line of lines) {
+				const asked = JSON.parse(line) as Request | Request[];
+				const answer = Array.isArray(asked)
+					? asked.map((r) => this.answer(r))
+					: this.answer(asked);
+				socket.write(JSON.stringify(answer) + '\n');
+			}
+		});
+	});
+
+	async listen(): Promise<TServer> {
+		await new Promise<void>((done) =>
+			this.listener.listen(0, '127.0.0.1', done)
+		);
+		const { port } = this.listener.address() as net.AddressInfo;
+		return { host: '127.0.0.1', ssl: 0, tcp: port, protocol: EProtocol.tcp };
+	}
+
+	private answer({ id, method, params }: Request): object {
+		const known: Record<string, unknown> = {
+			'server.version': ['test', '1.4'],
+			'server.ping': null,
+			'blockchain.scripthash.get_balance': { confirmed: 0, unconfirmed: 0 },
+			'blockchain.headers.subscribe': { height: 1, hex: '00'.repeat(80) }
+		};
+		if (method in known) return { jsonrpc: '2.0', id, result: known[method] };
+		this.requests.push([method, params]);
+		return { jsonrpc: '2.0', id, ...this.answers[method] };
+	}
+
+	/** Every connection ends, as when a server goes down. */
+	drop(): void {
+		for (const socket of this.sockets) socket.destroy();
+	}
+
+	async close(): Promise<void> {
+		this.drop();
+		await new Promise((done) => this.listener.close(done));
+	}
+}
+
+const key = (server: TServer): string => `127.0.0.1|tcp|${server.tcp}`;
+
+/** What a promise was rejected with, as text. */
+const refusal = (promise: Promise<unknown>): Promise<string> =>
+	promise.then(
+		(value): string => 'answered: ' + JSON.stringify(value),
+		(error): string => (error instanceof Error ? error.message : String(error))
+	);
+
+describe('Electrum: one request to the connected server and to no other', function () {
+	this.timeout(20000);
+	const servers: Server[] = [];
+	const wallets: Electrum[] = [];
+	/** Every address this process connected to. */
+	let dialled: string[];
+
+	const newServer = async (): Promise<[Server, TServer]> => {
+		const server = new Server();
+		servers.push(server);
+		return [server, await server.listen()];
+	};
+	const newElectrum = (
+		server: TServer,
+		network = EAvailableNetworks.regtest
+	): Electrum => {
+		const electrum = new Electrum({
+			wallet: {
+				sendMessage: (): void => undefined,
+				isSwitchingNetworks: false
+			} as unknown as Wallet,
+			network,
+			net,
+			tls,
+			servers: [server],
+			pollConnection: false
+		});
+		// Nothing here is about the wallet's own subscriptions.
+		(
+			electrum as unknown as { restoreSubscriptionsBestEffort(): void }
+		).restoreSubscriptionsBestEffort = (): void => undefined;
+		wallets.push(electrum);
+		return electrum;
+	};
+	const connected = async (server: TServer): Promise<Electrum> => {
+		const electrum = newElectrum(server);
+		const result = await electrum.connectToElectrum({});
+		if (result.isErr()) throw result.error;
+		return electrum;
+	};
+
+	beforeEach((): void => {
+		dialled = [];
+		const connect = net.Socket.prototype.connect;
+		sinon.stub(net.Socket.prototype, 'connect').callsFake(function (
+			this: net.Socket,
+			...args: unknown[]
+		): net.Socket {
+			// connect(options), connect(port, host), or either in one list.
+			const flat = args.flat() as unknown[];
+			const options = flat[0] as { host?: string; port?: number };
+			const [host, port] =
+				typeof options === 'object'
+					? [options.host, options.port]
+					: [String(flat[1]), Number(flat[0])];
+			dialled.push(`${host}:${port}`);
+			if (host !== '127.0.0.1') return this;
+			return (connect as (...a: unknown[]) => net.Socket).apply(this, args);
+		});
+	});
+	afterEach(async (): Promise<void> => {
+		for (const wallet of wallets.splice(0)) await wallet.disconnect();
+		sinon.restore();
+		for (const server of servers.splice(0)) await server.close();
+	});
+
+	it('sends the method as it is and hands on the result, also an empty one', async () => {
+		const [server, at] = await newServer();
+		const electrum = await connected(at);
+		expect(raw(electrum).connectedServer).to.equal(key(at));
+		for (const result of [
+			{ count: 1, hex: 'ab', max: 2016 },
+			['ab', 'cd'],
+			'ab',
+			// The client hands on the whole message for each of these.
+			null,
+			'',
+			0
+		]) {
+			server.answers['blockchain.block.headers'] = { result };
+			expect(
+				await raw(electrum).requestFromServer(
+					'blockchain.block.headers',
+					[7, 1]
+				)
+			).to.deep.equal(result);
+		}
+		expect(server.requests).to.deep.equal(
+			Array(6).fill(['blockchain.block.headers', [7, 1]])
+		);
+		expect(dialled).to.deep.equal([`127.0.0.1:${at.tcp}`]);
+	});
+
+	it('is rejected with what the server says, and when the server is gone', async () => {
+		const [server, at] = await newServer();
+		const electrum = await connected(at);
+		server.answers['blockchain.block.headers'] = {
+			error: { code: -32601, message: 'unknown method' }
+		};
+		const ask = (): Promise<string> =>
+			refusal(raw(electrum).requestFromServer('blockchain.block.headers', [7]));
+		expect(await ask()).to.equal('unknown method');
+		server.drop();
+		for (let n = 0; n < 2; n++) expect(await ask()).to.match(/^(?!answered)/);
+		expect(server.requests).to.have.length(1);
+		expect(dialled).to.deep.equal([`127.0.0.1:${at.tcp}`]);
+	});
+
+	it('names no server and sends nothing before a connect and after a disconnect', async () => {
+		const [server, at] = await newServer();
+		const electrum = newElectrum(at);
+		const nothing = async (): Promise<void> => {
+			expect(raw(electrum).connectedServer).to.equal('');
+			expect(
+				await refusal(raw(electrum).requestFromServer('blockchain.x', []))
+			).to.equal('Electrum instance is disconnected.');
+		};
+		await nothing();
+		expect(dialled).to.deep.equal([]);
+		await electrum.connectToElectrum({});
+		await electrum.disconnect();
+		await nothing();
+		expect(server.requests).to.deep.equal([]);
+		expect(dialled).to.deep.equal([`127.0.0.1:${at.tcp}`]);
+	});
+
+	it('names the server the wallet moved to, and asks only that one', async () => {
+		const [one, first] = await newServer();
+		const [two, second] = await newServer();
+		const electrum = await connected(first);
+		await electrum.connectToElectrum({ servers: [second] });
+		expect(raw(electrum).connectedServer).to.equal(key(second));
+		two.answers['blockchain.x'] = { result: 'two' };
+		expect(await raw(electrum).requestFromServer('blockchain.x', [])).to.equal(
+			'two'
+		);
+		expect(one.requests).to.deep.equal([]);
+	});
+
+	it("keeps out of another network's connection", async () => {
+		const [server, at] = await newServer();
+		await connected(at);
+		const other = newElectrum(at, EAvailableNetworks.testnet);
+		expect(raw(other).connectedServer).to.equal('');
+		expect(
+			await refusal(raw(other).requestFromServer('blockchain.x', []))
+		).to.equal('Electrum instance is disconnected.');
+		expect(server.requests).to.deep.equal([]);
+		expect(dialled).to.have.length(1);
+	});
+});

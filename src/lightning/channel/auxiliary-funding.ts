@@ -138,6 +138,27 @@ export interface IAuxiliaryChannelInfo {
 	 * round is replayed at each reestablish. Present only when true.
 	 */
 	roundStuck?: true;
+	/**
+	 * #2360: on a channel of the private splice profile, its confirmed force
+	 * close is recovered: every output of the commitment this node claims or
+	 * may take, and every second-level output of its own, is spent 6 blocks
+	 * deep, by this node or the peer, and each spend that is this node's
+	 * asset payout is imported (the host's `restoreOutputReceipt` returned).
+	 * Bitcoin-only outputs count the same, with nothing to import; this
+	 * node's anchor does not, as it is never claimed once the commitment
+	 * confirms. Nothing more of this node's moves on that close. Stored once
+	 * set, so it reads the same after a restart, before any chain pass, and
+	 * never goes back. Present only when true. Absent means not known
+	 * recovered, not pending: it is never set for a cooperative close, this
+	 * node's own revoked commitment, a commitment the engine cannot match to
+	 * one it holds, a close with an output nobody ever spends (a received
+	 * HTLC the payer never times out, an output neither side claims), or,
+	 * once the peer has taken an asset output, a host with no output import
+	 * (`restoreOutputReceipt`). It is not set while the switch is off or the
+	 * host declares no payments version, and is set at the next chain pass
+	 * once both hold again.
+	 */
+	closeRecovered?: true;
 	/** The HTLCs in flight on the channel, each side's, with what they carry. */
 	htlcs: IAuxiliaryChannelHtlc[];
 }
@@ -579,6 +600,30 @@ export function auxiliaryDustLimit(configured: bigint): bigint {
 		: configured;
 }
 
+/**
+ * The channel parameters of the asset type, given the configured ones: the
+ * dust limit of an asset channel, and no more accepted HTLCs than either
+ * side of an asset channel may hold. The overlay asset opening
+ * (applyAuxiliaryFunding) takes them before the host's maxHtlcs, and so
+ * does a plain final opening between two peers that negotiate asset
+ * conversion (#2359), so that its channel can later convert. The
+ * dual-funded asset opening does not use them: it keeps its configured
+ * dust limit, and applies the host's maxHtlcs where the wallet can splice
+ * asset channels.
+ */
+export function assetTypeChannelConfig<
+	T extends { dustLimitSatoshis: bigint; maxAcceptedHtlcs: number }
+>(config: T): T {
+	return {
+		...config,
+		dustLimitSatoshis: auxiliaryDustLimit(config.dustLimitSatoshis),
+		maxAcceptedHtlcs: Math.min(
+			config.maxAcceptedHtlcs,
+			MAX_AUXILIARY_HTLCS_PER_PARTY
+		)
+	};
+}
+
 /** The type every asset channel has at least: the overlay bit alone. */
 const OVERLAY_CHANNEL_TYPE = ((): Buffer => {
 	const flags = FeatureFlags.empty();
@@ -649,14 +694,10 @@ export function applyAuxiliaryFunding(
 	if (!descriptor.temporaryChannelId.equals(state.temporaryChannelId)) {
 		throw new Error('Invalid asset funding identity');
 	}
+	const asset = assetTypeChannelConfig(state.localConfig);
 	state.localConfig = {
-		...state.localConfig,
-		dustLimitSatoshis: auxiliaryDustLimit(state.localConfig.dustLimitSatoshis),
-		maxAcceptedHtlcs: Math.min(
-			state.localConfig.maxAcceptedHtlcs,
-			MAX_AUXILIARY_HTLCS_PER_PARTY,
-			maxHtlcs
-		)
+		...asset,
+		maxAcceptedHtlcs: Math.min(asset.maxAcceptedHtlcs, maxHtlcs)
 	};
 	state.fundingTaprootMerkleRoot = Buffer.from(
 		descriptor.fundingTaprootMerkleRoot

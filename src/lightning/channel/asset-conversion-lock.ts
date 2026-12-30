@@ -13,13 +13,36 @@
  * candidate is deeper than the inclusion window. An adopted entry writes
  * `reconcile` only on positive evidence (v1.1 item 1), and a reconciled one
  * reports, rebroadcasts the candidate and asks the host to retract (6.3).
+ *
+ * #2366: a rule of the record writer that refuses the adoption, dry before
+ * our lock or at the adoption, with the candidate in a block at its lock
+ * depth, is final: its `conversion-adoption-refused` row holds the channel,
+ * and the entry asks nothing more until the candidate leaves the chain, or
+ * a start finds the rules passing, when `conversion-refused-left` gives the
+ * channel back.
+ *
+ * #2383: a confirmed entry whose output is spent, found at the height of
+ * its last sighting on tips each known to build on the last, is looked up
+ * no more while a close of its channel, or the channel's newer unspent
+ * funding, is 6 deep. A header or merkle read the server answers with an
+ * error is no answer: the next observation asks again, and it is reported
+ * only once it fails `UNANSWERED_READS_REPORTED` current lookups of the
+ * entry in a row.
  */
 import type { BIP32Interface } from 'bip32';
 import {
 	decodeSpliceLockedMessage,
 	encodeSpliceLockedMessage
 } from '../message/splice';
+import {
+	isUnansweredRead,
+	UNANSWERED_READS_REPORTED
+} from '../chain/unanswered-read';
 import type { IFinalBranchReaders } from '../storage/final-branch-readers';
+import {
+	DEEP_BLOCKS,
+	underMainnetRules
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type {
 	IAssetConversionFundingConfirmation,
@@ -40,6 +63,9 @@ export const CONVERSION_LOCK_TEXTS = {
 	adoptionRefused: 'Asset conversion adoption was refused: ',
 	confirmFailed: 'Asset conversion host confirm failed: ',
 	leftChain: 'Asset conversion funding left the chain after adoption',
+	/** In its place once our lock block is too deep for a reorganisation, under the rules for real blocks: the channel is not held. */
+	leftOut:
+		'Asset conversion funding locked 144 or more blocks ago but the server does not list it',
 	historyChanged: 'Asset conversion lock history changed',
 	invalidJournal: 'Invalid asset conversion lock journal',
 	expired: 'Asset conversion chain observation expired',
@@ -47,7 +73,9 @@ export const CONVERSION_LOCK_TEXTS = {
 	noRoot: 'Channel type record requires the wallet root',
 	notAdoptedAttempt: 'Asset conversion attempt record is not the adopted one',
 	/** #2151 Step 5b (section 9): the host's retraction threw; the message follows. */
-	retractFailed: 'Asset conversion host retract failed: '
+	retractFailed: 'Asset conversion host retract failed: ',
+	/** #2366: the hold's report and refusal once a rule of the record writer refused the confirmed candidate. */
+	refusedHeld: 'Asset conversion funding confirmed but its adoption was refused'
 } as const;
 const T = CONVERSION_LOCK_TEXTS;
 
@@ -67,13 +95,18 @@ const CONFIRM_ATTEMPTS = 5;
 /**
  * The inclusion lookup's header window (`chain/asset-splice-inclusion.ts`):
  * a funding deeper than this below the tip cannot be proved without a
- * recovery path, which the conversion's lookup never passes.
+ * recovery path, which the conversion's lookup never passes. It is regtest's:
+ * the rules for real blocks prove a funding of any depth.
  */
 const INCLUSION_WINDOW = 2016;
 
 /** A funding at `height` is deeper than the inclusion window below `tip` (#2151 Step 5b, v1.1 item 6); no tip known is never past it. */
-const pastWindow = (height: number, tip: number): boolean =>
-	tip > 0 && tip - height + 1 > INCLUSION_WINDOW;
+const pastWindow = (
+	height: number,
+	tip: number,
+	storage: SqliteStorage
+): boolean =>
+	tip > 0 && tip - height + 1 > INCLUSION_WINDOW && !underMainnetRules(storage);
 
 /** The candidate's inclusion at a height, proved over the accepted chain. */
 export type ConversionInclusionLookup = (
@@ -113,6 +146,10 @@ export interface IConversionLockDeps {
 	reconciled?: (id: string) => void;
 	/** A record adopted the conversion (#2151 Step 5c2b1, v1.1 item 18): the earlier era's asset splice entries go, as a start drops them. */
 	adopted?: (id: string) => void;
+	/** A refused adoption's hold, or its end, is on disk (#2366): the hold's memo is read again. */
+	heldChanged?: (id: string) => void;
+	/** A close of the channel, or another of its unspent fundings above `height`, is 6 deep (#2383): what buries a confirmed candidate found at `height`. */
+	buried?: (id: string, txid: string, height: number) => boolean;
 }
 
 interface ISample {
@@ -167,6 +204,20 @@ interface IEntry {
 	retracting?: string;
 	/** The candidate was handed to the backend in this process (6.3). */
 	rebroadcast?: boolean;
+	/** The standing refusal of the adoption, from disk (#2366): nothing is asked while it stands. */
+	refused?: IRefusedAt;
+	/** The height of the last sighting, while each new tip is known to build on the last (#2383). */
+	anchoredAt?: number;
+	/** Whether the last scan found the candidate's output unspent, the live funding (#2383). */
+	unspent?: boolean;
+	/** Current lookups in a row whose read had no answer (#2383). */
+	unanswered?: number;
+}
+
+/** Where a final refusal met the candidate (#2366): the anchor's block and the candidate's height. */
+interface IRefusedAt {
+	blockHash: string;
+	height: number;
 }
 
 interface IObservationArgs {
@@ -176,8 +227,19 @@ interface IObservationArgs {
 	tip: number;
 }
 
-/** A refusal reported once per channel and text; the observation ends with no throw. */
-class LockReport extends Error {}
+/**
+ * A refusal reported once per channel and text; the observation ends with
+ * no throw. `refused` names where a final refusal met the candidate
+ * (#2366), which holds the channel.
+ */
+class LockReport extends Error {
+	constructor(
+		text: string,
+		readonly refused?: IRefusedAt
+	) {
+		super(text);
+	}
+}
 
 const key = (channel: string, txid: string): string => channel + '/' + txid;
 const message = (error: unknown): string =>
@@ -238,7 +300,7 @@ export class ConversionLockCoordinator {
 			state.confirmed &&
 			!state.locks.some((l): boolean => l.event.kind === 'reconcile') &&
 			local !== undefined &&
-			pastWindow(local, tip)
+			pastWindow(local, tip, this.deps.storage)
 		)
 			return;
 		const terms: IAssetSpliceLockTerms = {
@@ -248,6 +310,11 @@ export class ConversionLockCoordinator {
 			finalDigest: source.digest,
 			minimumDepth: state.minimumDepth
 		};
+		// Our own lock, or a final refusal (#2366), proved the chain at its
+		// block plus the lock depth less one, the terms' lockDepth being
+		// `minimumDepth`: the highest tip seen and the last sighting at a start
+		// (v1.4 items 1 and 2).
+		const proved = Math.max(local ?? 0, state.refused?.height ?? 0);
 		const entry = {
 			id,
 			source,
@@ -255,13 +322,11 @@ export class ConversionLockCoordinator {
 			chain: Promise.resolve(),
 			ticket: 0,
 			confirmed: !!state.confirmed,
-			// Our own lock proved the chain at its block plus the lock depth
-			// less one, the terms' lockDepth being `minimumDepth`: the highest
-			// tip seen and the last sighting at a start (v1.4 items 1 and 2).
-			...(local !== undefined && {
-				tip: local + state.minimumDepth - 1,
-				sighting: local + state.minimumDepth - 1
-			})
+			...(proved > 0 && {
+				tip: proved + state.minimumDepth - 1,
+				sighting: proved + state.minimumDepth - 1
+			}),
+			...(state.refused && { refused: { ...state.refused } })
 		};
 		const e = entry as IEntry;
 		e.lock = new AssetSpliceLock(
@@ -275,6 +340,11 @@ export class ConversionLockCoordinator {
 			(): boolean => !this.deps.closed(id)
 		);
 		this.entries.set(k, e);
+		// A standing refusal is checked again once at a start (#2366): rules
+		// that now pass, with the root and the input in hand, end it, so a
+		// refusal that a restart or a later build clears does not hold the
+		// channel for good. The next observation at the lock depth asks again.
+		if (e.refused && this.rulesAnswer(e) === 'passed') this.endRefusal(e);
 	}
 
 	/**
@@ -408,7 +478,12 @@ export class ConversionLockCoordinator {
 			this.contained(e.id, (): void => this.deps.reconciled?.(e.id));
 	}
 
-	/** The adoption: the record's input from disk, then the writer. A throw past the device slot that left the record counts as written (N6). */
+	/**
+	 * The adoption: the record's input from disk, then the writer. A throw
+	 * past the device slot that left the record counts as written (N6). A
+	 * refusal whose rules then refuse dry too is final (#2366), at our last
+	 * lock's block; one whose rules pass is the append's and can clear.
+	 */
 	private adopt(e: IEntry): void {
 		let failure: unknown;
 		try {
@@ -427,7 +502,38 @@ export class ConversionLockCoordinator {
 			written = false;
 		}
 		if (written) return;
-		throw new LockReport(T.adoptionRefused + message(failure));
+		const block = this.lastLocal(e)?.blockHash;
+		const height = e.sample?.height;
+		throw new LockReport(
+			T.adoptionRefused + message(failure),
+			block && height !== undefined && this.rulesAnswer(e) === 'refused'
+				? { blockHash: block, height }
+				: undefined
+		);
+	}
+
+	/**
+	 * The record writer's rules, dry (#2366): 'refused' when one refuses
+	 * with the root and the record's input in hand, 'passed' when none
+	 * does, and undefined when the root or the input is not there, since
+	 * either can come back.
+	 */
+	private rulesAnswer(e: IEntry): 'refused' | 'passed' | undefined {
+		let root: BIP32Interface | undefined;
+		let input: ReturnType<IFinalBranchReaders['conversionTypeInput']>;
+		try {
+			root = this.deps.root();
+			if (!root) return undefined;
+			input = this.readers().conversionTypeInput(e.id, e.source.digest);
+		} catch {
+			return undefined;
+		}
+		try {
+			this.readers().checkFinalChannelType(e.id, input, root);
+			return 'passed';
+		} catch {
+			return 'refused';
+		}
 	}
 
 	private adopted(e: IEntry): boolean {
@@ -458,17 +564,25 @@ export class ConversionLockCoordinator {
 		}
 		if (!sample.current()) throw new Error(T.expired);
 		if (this.journal(e).length !== before) throw new Error(T.historyChanged);
+		// The root and the record's input can come back; a rule of the record
+		// writer, with both in hand, is final (#2366).
+		let root: BIP32Interface;
+		let input: ReturnType<IFinalBranchReaders['conversionTypeInput']>;
 		try {
-			const root = this.deps.root();
-			if (!root) throw new Error(T.noRoot);
-			const readers = this.readers();
-			readers.checkFinalChannelType(
-				e.id,
-				this.readers().conversionTypeInput(e.id, e.source.digest),
-				root
-			);
+			const known = this.deps.root();
+			if (!known) throw new Error(T.noRoot);
+			root = known;
+			input = this.readers().conversionTypeInput(e.id, e.source.digest);
 		} catch (error) {
 			throw new LockReport(T.adoptionRefused + message(error));
+		}
+		try {
+			this.readers().checkFinalChannelType(e.id, input, root);
+		} catch (error) {
+			throw new LockReport(T.adoptionRefused + message(error), {
+				blockHash: anchor.blockHash,
+				height: sample.height
+			});
 		}
 		e.verified = anchor.blockHash;
 	}
@@ -547,10 +661,14 @@ export class ConversionLockCoordinator {
 		prove: ConversionInclusionLookup | undefined,
 		fresh: () => boolean,
 		// The chain watcher's tip (#2151 Step 5b, v1.1 item 1). APPENDED.
-		tip?: number
+		tip?: number,
+		// What the watcher's scan read (#2383), absent when a sample is
+		// proved again. APPENDED.
+		unspent?: boolean
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !fresh()) return Promise.resolve();
+		if (unspent !== undefined) e.unspent = unspent;
 		// At most one observation waits on the entry's chain: while a host
 		// verify is out, each later check replaces the waiting one's
 		// arguments, so the chain does not grow (#2151 Step 5a, v2.5 item 2).
@@ -591,6 +709,11 @@ export class ConversionLockCoordinator {
 				if (current()) await this.settled(e);
 				return;
 			}
+			// A refused adoption asks nothing while it stands (#2366).
+			if (e.refused) {
+				this.refusedObserved(e, a, lower);
+				return;
+			}
 			// An adopted entry's guard: a lower tip writes nothing and ends,
 			// before `settled` (v1.1 item 1, v1.2 item 3).
 			if (lower && st.adopted) return;
@@ -604,6 +727,14 @@ export class ConversionLockCoordinator {
 				height !== undefined && height > 0
 					? { height, prove, current: fresh, tip }
 					: undefined;
+			// Nothing left to prove (#2383): the skip stands for the sighting
+			// the lookup would make. Read at each observation, so a
+			// reorganisation of the close or of the spend resumes the lookups.
+			if (e.sample && this.buried(e, e.sample.height)) {
+				e.sighting = tip;
+				return;
+			}
+			e.anchoredAt = undefined;
 			if (!e.sample) {
 				// No height: an adopted lock that lost its anchor needs
 				// reconciliation, on a second absence at a higher tip with no
@@ -614,18 +745,39 @@ export class ConversionLockCoordinator {
 					if (e.sighting !== undefined && tip <= e.sighting) return;
 					if (e.absent === undefined) e.absent = tip;
 					if (tip <= e.absent) return;
+					// Too deep for a reorganisation: the server leaves it out,
+					// unless it left the chain while the wallet was away. The
+					// channel has no funding depth until it is listed again.
+					const lock = this.lastLocal(e);
+					if (
+						lock &&
+						tip - lock.height >= DEEP_BLOCKS &&
+						underMainnetRules(this.deps.storage)
+					) {
+						this.reportOnce(e.id, T.leftOut);
+						return;
+					}
 				}
 				await e.lock.observe(null);
 				if (current()) await this.settled(e);
 				return;
 			}
+			const at = e.sample.height;
 			let anchor: IAssetSpliceAnchor;
 			try {
-				anchor = await prove(e.sample.height);
+				anchor = await prove(at);
 			} catch (error) {
-				if (current()) this.reportOnce(e.id, message(error));
+				if (!current()) return;
+				// No answer: the next observation asks again, and a read that
+				// fails that many current lookups in a row is reported (#2383).
+				if (isUnansweredRead(error)) {
+					e.unanswered = (e.unanswered ?? 0) + 1;
+					if (e.unanswered < UNANSWERED_READS_REPORTED) return;
+				} else e.unanswered = undefined;
+				this.reportOnce(e.id, message(error));
 				return;
 			}
+			e.unanswered = undefined;
 			if (!current()) return;
 			if (anchor.txid !== e.terms.txid) throw new Error(T.differs);
 			// On our lock's block, an adopted entry takes only an anchor with
@@ -650,16 +802,82 @@ export class ConversionLockCoordinator {
 				Number.isSafeInteger(anchor.confirmations) &&
 				anchor.confirmations >= e.terms.minimumDepth &&
 				this.lastLocal(e)?.blockHash === anchor.blockHash
-			)
+			) {
 				e.sighting = tip;
+				e.anchoredAt = at;
+			}
 			if (current()) await this.settled(e);
 		} catch (error) {
 			if (error instanceof LockReport) {
-				if (current()) this.refused(e, error.message);
+				if (current()) this.refused(e, error.message, error.refused, tip);
 				return;
 			}
 			if (current()) throw error;
 		}
+	}
+
+	/**
+	 * An observation of a candidate whose refusal stands (#2366): no host
+	 * call, no dry run and no report. In a block it is a sighting. At no
+	 * block height, at a tip above the last sighting and with no exit or
+	 * close, the candidate left the chain: `conversion-refused-left` ends
+	 * the hold, and the next observation at the lock depth asks again. A
+	 * lower tip is a lagging view and changes nothing.
+	 */
+	private refusedObserved(
+		e: IEntry,
+		a: IObservationArgs,
+		lower: boolean
+	): void {
+		const { height, prove, fresh, tip } = a;
+		if (height !== undefined && height > 0) {
+			e.sample = prove ? { height, prove, current: fresh, tip } : undefined;
+			if (!lower && (e.sighting === undefined || tip > e.sighting))
+				e.sighting = tip;
+			return;
+		}
+		e.sample = undefined;
+		if (lower || (e.sighting !== undefined && tip <= e.sighting)) return;
+		if (this.deps.closed(e.id)) return;
+		this.endRefusal(e);
+	}
+
+	/**
+	 * The standing refusal ends (#2366): its `conversion-refused-left`, then
+	 * the hold's memo read again. A write that fails is reported once and
+	 * keeps the refusal.
+	 */
+	private endRefusal(e: IEntry): void {
+		try {
+			this.readers().recordConversionRefusedLeft(e.id, e.source.digest);
+		} catch (error) {
+			this.reportOnce(e.id, message(error));
+			return;
+		}
+		e.refused = undefined;
+		e.verified = undefined;
+		this.contained(e.id, (): void => this.deps.heldChanged?.(e.id));
+	}
+
+	/**
+	 * Whether a confirmed candidate found at `height` is buried (#2383): its
+	 * output spent, so it is not the live funding; its last sighting at this
+	 * height, with every tip since known to build on the last; and a close
+	 * of the channel, or its newer unspent funding, 6 deep. Nothing is owed:
+	 * its confirm answered, and a reconciled or refused entry proves nothing.
+	 */
+	private buried(e: IEntry, height: number): boolean {
+		return (
+			e.confirmed &&
+			e.unspent === false &&
+			e.anchoredAt === height &&
+			!!this.deps.buried?.(e.id, e.terms.txid, height)
+		);
+	}
+
+	/** A tip not known to build on the last one (#2383): each candidate's block is looked up again. */
+	tipUnlinked(): void {
+		for (const e of this.entries.values()) e.anchoredAt = undefined;
 	}
 
 	/**
@@ -672,15 +890,26 @@ export class ConversionLockCoordinator {
 	private retired(e: IEntry, height: number | undefined, tip: number): boolean {
 		const at =
 			height !== undefined && height > 0 ? height : this.lastLocal(e)?.height;
-		if (at === undefined || !pastWindow(at, tip)) return false;
+		if (at === undefined || !pastWindow(at, tip, this.deps.storage))
+			return false;
 		this.entries.delete(key(e.id, e.terms.txid));
 		return true;
 	}
 
-	/** A reported refusal; one of the adoption after the peer's lock is the fault state of v2.1 item 4. */
-	private refused(e: IEntry, text: string): void {
+	/**
+	 * A reported refusal; one of the adoption after the peer's lock is the
+	 * fault state of v2.1 item 4. A final one holds the channel first
+	 * (#2366), so what parking held is dropped under the hold.
+	 */
+	private refused(
+		e: IEntry,
+		text: string,
+		at: IRefusedAt | undefined,
+		tip: number
+	): void {
 		this.reportOnce(e.id, text);
 		if (!text.startsWith(T.adoptionRefused)) return;
+		if (at) this.hold(e, at, tip);
 		let peer = false;
 		try {
 			peer = e.lock.state().peerLocked;
@@ -688,6 +917,30 @@ export class ConversionLockCoordinator {
 			peer = true;
 		}
 		if (peer) this.contained(e.id, (): void => this.deps.parking(e.id, false));
+	}
+
+	/**
+	 * A final refusal at `at` (#2366): its row, then the hold's report once
+	 * and the hold's memo read again. A row that cannot be written holds
+	 * nothing, and the next observation refuses again.
+	 */
+	private hold(e: IEntry, at: IRefusedAt, tip: number): void {
+		try {
+			this.readers().recordConversionAdoptionRefused(
+				e.id,
+				e.source.digest,
+				at.blockHash,
+				at.height
+			);
+		} catch (error) {
+			this.reportOnce(e.id, message(error));
+			return;
+		}
+		e.refused = { ...at };
+		e.verified = undefined;
+		if (e.sighting === undefined || tip > e.sighting) e.sighting = tip;
+		this.reportOnce(e.id, T.refusedHeld);
+		this.contained(e.id, (): void => this.deps.heldChanged?.(e.id));
 	}
 
 	private contained(id: string, run: () => void): void {

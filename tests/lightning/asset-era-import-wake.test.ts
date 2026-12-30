@@ -28,15 +28,18 @@
  *   and asks nothing; the re-proof's own import opens the gate at its
  *   answer, before any report, and with the peer away its opening asks the
  *   update transport nothing; the reestablish then emits restore-ready once.
- * - I4 (red at base): a reconnect re-proof that finds the import in place.
- *   The watcher's report of a check the re-proof superseded closes the gate
- *   inside it (#2304's dip); at the re-proof's end the gate is evaluated
- *   once and opens, before the reestablish has run, so nothing pumps ahead
- *   of its resume; after it the listing is ready, with no block and the
- *   peer's splice_locked still held.
- * - I5 (pin, green at base): a reconnect re-proof that a chain check
- *   supersedes during its lookup ends with the gate closed while the check
+ * - I4 (red at base): a reconnect re-proof that finds the import in place,
+ *   after a check that could not prove the child closed the gate. At the
+ *   re-proof's end the gate is evaluated once and opens, before the
+ *   reestablish has run, so nothing pumps ahead of its resume; after it the
+ *   listing is ready, with no block and the peer's splice_locked still held.
+ * - I5 (pin, green at base): the same, its re-proof superseded by a chain
+ *   check during its lookup: it ends with the gate closed while the check
  *   holds it, asking nothing; the check's report opens it.
+ * - I6 (#2314): a reconnect re-proof whose lookup outlasts the reestablish,
+ *   with the gate open throughout: restore-ready is emitted once at the
+ *   re-proof's end, with no block, no report and the peer's splice_locked
+ *   still held.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log.
  */
@@ -262,13 +265,17 @@ interface IHeldLookups {
 	holds: (() => void)[];
 	/** Whether a lookup that starts now is held. */
 	holding: boolean;
+	/** Whether a lookup that starts now fails. */
+	failing: boolean;
 	prove(h: number): Promise<IAssetSpliceAnchor>;
 }
 function heldLookups(r: ILockRun, child: IAssetEraChild): IHeldLookups {
 	const lookups: IHeldLookups = {
 		holds: [],
 		holding: false,
+		failing: false,
 		async prove(h: number): Promise<IAssetSpliceAnchor> {
+			if (lookups.failing) throw new Error('Asset splice header unavailable');
 			if (lookups.holding)
 				await new Promise<void>((resolve): void => {
 					lookups.holds.push(resolve);
@@ -292,6 +299,23 @@ const checkThrough = (
 		(h: number): Promise<IAssetSpliceAnchor> => lookups.prove(h),
 		(): boolean => true
 	);
+/** A chain check of side i that cannot prove the child, and the report after it, which closes the gate. */
+async function failedCheck(
+	r: ILockRun,
+	i: 0 | 1,
+	child: IAssetEraChild,
+	lookups: IHeldLookups
+): Promise<void> {
+	lookups.failing = true;
+	const outcome = await checkThrough(r, i, child, lookups).then(
+		(): string => 'proved',
+		(e: Error): string => e.message
+	);
+	lookups.failing = false;
+	expect(outcome).to.equal('Asset splice header unavailable');
+	reportChild(r, i, child);
+	expect(gateOf(r.p, i), 'the failed check closes the gate').to.equal(false);
+}
 /** Whether side i's final transport holds an established connection. */
 const connectedOf = (p: IConversionPair, i: 0 | 1): boolean =>
 	(
@@ -534,7 +558,7 @@ describe('An asset era child imported again after a restart: its gate opens at t
 		});
 	});
 
-	it("I4 (red at base). a reconnect re-proof finds the import in place while the watcher's report of a superseded check closes the gate: at the re-proof's end the gate is evaluated once and opens, nothing pumps before the reestablish's resume, and the listing is ready after it", async (): Promise<void> => {
+	it("I4 (red at base). a reconnect re-proof finds the import in place after a failed check closed the gate: at the re-proof's end the gate is evaluated once and opens, nothing pumps before the reestablish's resume, and the listing is ready after it", async (): Promise<void> => {
 		await withPaymentsSwitch(async (): Promise<void> => {
 			const { r, child } = await eraWorld(s, 'I4');
 			const { p } = r;
@@ -551,26 +575,16 @@ describe('An asset era child imported again after a restart: its gate opens at t
 				"the boot's check and the report open the gate"
 			).to.equal(true);
 			p.link.hold({ from: k, name: 'SPLICE_LOCKED' });
-			// The watcher's check, its lookup held.
+			await failedCheck(r, i, child, lookups);
+			// The reconnect proves the child again, its lookup held.
 			lookups.holding = true;
-			const watcher = checkThrough(r, i, child, lookups);
-			await until((): boolean => lookups.holds.length === 1);
-			// The reconnect proves the child again, its lookup held too.
 			reconnect(p);
-			await until((): boolean => lookups.holds.length === 2);
+			await until((): boolean => lookups.holds.length === 1);
 			lookups.holding = false;
 			const before = tips(p);
-			// The superseded check ends, and the watcher reports after it.
-			lookups.holds[0]();
-			await watcher;
-			reportChild(r, i, child);
-			expect(
-				gateOf(p, i),
-				"the report inside the reconnect's re-proof closes the gate"
-			).to.equal(false);
 			const evaluated = evaluations(m),
 				asked = asks(m);
-			lookups.holds[1]();
+			lookups.holds[0]();
 			await until((): boolean =>
 				m.isAssetSpliceFundingAvailable(p.id, child.txid)
 			);
@@ -629,6 +643,7 @@ describe('An asset era child imported again after a restart: its gate opens at t
 				"the boot's check and the report open the gate"
 			).to.equal(true);
 			p.link.hold({ from: k, name: 'SPLICE_LOCKED' });
+			await failedCheck(r, i, child, lookups);
 			// The reconnect proves the child again, its lookup held.
 			lookups.holding = true;
 			reconnect(p);
@@ -640,7 +655,7 @@ describe('An asset era child imported again after a restart: its gate opens at t
 			reportChild(r, i, child);
 			expect(
 				gateOf(p, i),
-				'the report inside the check closes the gate'
+				'the report inside the check leaves the gate closed'
 			).to.equal(false);
 			const asked = asks(m);
 			lookups.holds[0]();
@@ -661,6 +676,48 @@ describe('An asset era child imported again after a restart: its gate opens at t
 				{ gate: gateOf(p, i), state: stateOf(p, i) },
 				"the check's report opens the gate, and after the reestablish the listing is ready"
 			).to.deep.equal({ gate: true, state: ChannelState.CHANNEL_READY });
+			expect(p.errors, 'no error').to.deep.equal([[], []]);
+		});
+	});
+
+	it("I6. a reconnect re-proof whose lookup outlasts the reestablish, the gate open throughout: restore-ready is emitted once at the re-proof's end, with no block, no report and the peer's splice_locked held", async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const { r, child } = await eraWorld(s, 'I6');
+			const { p } = r;
+			const i = p.opener,
+				k = (1 - i) as 0 | 1;
+			const ready = boot(r, i);
+			const lookups = heldLookups(r, child);
+			await checkThrough(r, i, child, lookups);
+			reportChild(r, i, child);
+			const before = tips(p);
+			p.link.hold({ from: k, name: 'SPLICE_LOCKED' });
+			lookups.holding = true;
+			await reestablish(p);
+			expect(
+				{
+					holds: lookups.holds.length,
+					connected: connectedOf(p, i),
+					gate: gateOf(p, i),
+					ready: [...ready]
+				},
+				'the reestablish is done, the gate is open and the lookup is held'
+			).to.deep.equal({ holds: 1, connected: true, gate: true, ready: [] });
+			lookups.holds[0]();
+			await settleLong(p);
+			expect(
+				{
+					gate: gateOf(p, i),
+					ready,
+					held: p.link.held.map((x): string => x.from + ':' + x.name)
+				},
+				"restore-ready is emitted at the re-proof's end"
+			).to.deep.equal({
+				gate: true,
+				ready: [p.id],
+				held: [`${k}:SPLICE_LOCKED`]
+			});
+			expect(tips(p), 'no block').to.deep.equal(before);
 			expect(p.errors, 'no error').to.deep.equal([[], []]);
 		});
 	});

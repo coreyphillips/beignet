@@ -32,11 +32,9 @@
  * and the retained candidate (`conversion-exits`) with its drop.
  */
 import { Transaction } from 'bitcoinjs-lib';
-import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import { MIN_FEERATE_PER_KW } from '../chain/types';
 import { randomBytes, sha256 } from '../crypto/provider';
 import { isValidPublicKey } from '../crypto/ecdh';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import { ASSET_SPLICE_RECOVERY_TYPE_HEX } from '../features/asset-opening';
 import { assetConversionNegotiated } from '../features/asset-conversion';
 import type { FeatureFlags } from '../features/flags';
@@ -83,6 +81,10 @@ import {
 	type IConversionAttemptFields,
 	type ISweptConversionAttempt
 } from '../storage/final-conversion-attempt';
+import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ConversionLockCoordinator } from './asset-conversion-lock';
 import type {
@@ -164,11 +166,14 @@ import { ecc } from '../../utils/ecc';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import { MAX_SPLICE_FEERATE_PERKW } from './splice-weight';
+import { validateBothFinalReserves } from './final-commitment-reserve';
 
 const NOT_OFFERED = 'Asset conversion is not offered by this node';
 const NOT_CONNECTED = 'Asset conversion requires a connected peer';
 const NOT_NEGOTIATED = 'Asset conversion is not negotiated with this peer';
 const OTHER_ATTEMPT = 'Another conversion of this channel is in progress';
+const BELOW_RESERVE =
+	'Asset conversion requires both sides at their channel reserve';
 const DECLINED = 'Asset conversion host declined the terms';
 const WITHDRAWN = 'Asset conversion withdrawn';
 const TIMED_OUT = 'Asset conversion timed out';
@@ -4217,6 +4222,7 @@ export class AssetConversionTransport {
 				Date.now()
 			);
 			if (failure) throw new Error(failure);
+			this.candidateReserves(id, parent, terms);
 			a.terms = terms;
 			a.bytes = Buffer.from(JSON.stringify(terms), 'utf8');
 			a.digest = assetConversionBytesDigest(a.bytes);
@@ -4817,6 +4823,7 @@ export class AssetConversionTransport {
 				Date.now()
 			);
 			if (failure) throw new Error(failure);
+			this.candidateReserves(a.id, parent, a.terms!);
 			// The peer initiates, so its role names the id.
 			if (
 				!attemptId(
@@ -5966,13 +5973,20 @@ export class AssetConversionTransport {
 				order(t.contributions).map(BigInt) as [bigint, bigint],
 				described.value
 			);
-			checkConversionLayout(layout, {
-				terms: termsCopy(t),
-				isInitiator: a.initiator,
-				isOpener: s.opener,
-				parentValueSats: s.parentValueSats,
-				relativeSatoshis: order(t.contributions).map(BigInt) as [bigint, bigint]
-			});
+			checkConversionLayout(
+				layout,
+				{
+					terms: termsCopy(t),
+					isInitiator: a.initiator,
+					isOpener: s.opener,
+					parentValueSats: s.parentValueSats,
+					relativeSatoshis: order(t.contributions).map(BigInt) as [
+						bigint,
+						bigint
+					]
+				},
+				finalNetworkOf(this.runtime!.storage)
+			);
 		} catch (error) {
 			this.fail(a, message(error));
 			return;
@@ -6173,7 +6187,7 @@ export class AssetConversionTransport {
 			order(p).map(BigInt) as [bigint, bigint];
 		return {
 			attempt: Buffer.from(a.attempt!),
-			chainHash: Buffer.from(REGTEST_CHAIN_HASH),
+			chainHash: Buffer.from(finalNetworkOf(this.runtime!.storage).chainHash),
 			channelId: this.channelId(a),
 			init: Buffer.from(a.init!),
 			ack: Buffer.from(a.ack!),
@@ -6586,6 +6600,7 @@ export class AssetConversionTransport {
 				'Asset conversion requires an original conversion wallet'
 			);
 		const parent = reader(id, digest);
+		this.reserves(id, parent);
 		if (!this.deps.hasDepth(id))
 			throw new Error('Asset conversion requires a confirmed live funding');
 		if (this.deps.busy(id))
@@ -6596,6 +6611,74 @@ export class AssetConversionTransport {
 		return parent;
 	}
 
+	/**
+	 * Both sides of the parent at their channel reserve, the opener after its
+	 * commitment fee and anchors (#2365), before anything is signed or
+	 * funded. The layout, the adoption and every asset update round hold the
+	 * same rule on the candidate. A parent below it is refused here even
+	 * where the trade or a contribution would lift that side to its reserve
+	 * on the candidate: a fresh channel converts once a payment puts its
+	 * acceptor at its reserve. The candidate's own reserves are checked once
+	 * the terms are known.
+	 */
+	private reserves(id: string, parent: IAssetConversionParent): void {
+		const { terms } = this.runtime!.storage.loadFinalOpeningSession(id)!;
+		try {
+			validateBothFinalReserves(
+				parent.parentValueSats,
+				{ ...terms, commitmentFeeratePerKw: parent.commitmentFeeratePerKw },
+				{
+					localBalanceMsat: parent.localBalanceMsat,
+					remoteBalanceMsat: parent.remoteBalanceMsat
+				},
+				[],
+				parent.opener
+			);
+		} catch {
+			throw new Error(BELOW_RESERVE);
+		}
+	}
+
+	/**
+	 * The terms' first commitment held to the same rule at the candidate's
+	 * capacity, the parent's value plus both contributions (#2365), so a
+	 * trade or a contribution that leaves a side below its reserve is also
+	 * refused at the start, with its text, before this side's host verifies
+	 * the terms. Check 12 holds the same numbers: check 1 binds the layout's
+	 * first commitment to the terms', and check 6 its capacity.
+	 */
+	private candidateReserves(
+		id: string,
+		parent: IAssetConversionParent,
+		t: IAssetConversionTerms
+	): void {
+		const { terms } = this.runtime!.storage.loadFinalOpeningSession(id)!;
+		const balance = t.firstCommitment.balanceMsat;
+		try {
+			validateBothFinalReserves(
+				parent.parentValueSats +
+					BigInt(t.contributions.opener) +
+					BigInt(t.contributions.acceptor),
+				{
+					...terms,
+					commitmentFeeratePerKw: t.firstCommitment.commitmentFeeratePerKw
+				},
+				{
+					localBalanceMsat: BigInt(
+						parent.opener ? balance.opener : balance.acceptor
+					),
+					remoteBalanceMsat: BigInt(
+						parent.opener ? balance.acceptor : balance.opener
+					)
+				},
+				[],
+				parent.opener
+			);
+		} catch {
+			throw new Error(BELOW_RESERVE);
+		}
+	}
+
 	/** The engine's checks of the attempt's terms against the parent now. */
 	private recheck(a: IAttempt, parent: IAssetConversionParent): void {
 		const failure = assetConversionTermsFailure(
@@ -6604,6 +6687,7 @@ export class AssetConversionTransport {
 			Date.now()
 		);
 		if (failure) throw new Error(failure);
+		this.candidateReserves(a.id, parent, a.terms!);
 	}
 
 	private expectation(
@@ -6702,7 +6786,8 @@ export class AssetConversionTransport {
 		try {
 			const index = storage.allocateFinalChannelKeyIndex(1);
 			a.keyIndex = index;
-			return deriveChannelKeys(root, 1, index).channelBasepoints.fundingPubkey;
+			return finalChannelKeys(finalNetworkOf(storage), root, index)
+				.channelBasepoints.fundingPubkey;
 		} catch {
 			this.fail(a, KEY_FAILED);
 			return undefined;

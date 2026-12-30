@@ -6,13 +6,17 @@
 import type { IChainBackend } from './chain-watcher';
 import { ChainBackendUnavailableError } from './chain-watcher';
 import type { IFeeEstimator } from '../node/types';
+import type { IFeeEstimate } from './types';
 import type { Electrum } from '../../electrum';
 import {
 	AssetSpliceTipChangedError,
 	verifyAssetSpliceInclusion,
 	type IAssetSpliceInclusionRecovery
 } from './asset-splice-inclusion';
+import { FundingBlockProofs } from './funding-block-proof';
+import { unansweredRead } from './unanswered-read';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
+import { fundingProofRule } from '../storage/final-wallet-network';
 import * as bitcoin from 'bitcoinjs-lib';
 
 /** A get_merkle answer, in either the wrapped or the bare shape. */
@@ -51,6 +55,12 @@ function buildsOn(hex: unknown, hash: string): boolean {
 	}
 }
 
+/** The wallet's fee tier for a confirmation target. */
+function feeTier(targetBlocks: number): 'fast' | 'normal' | 'slow' {
+	if (targetBlocks <= 2) return 'fast';
+	return targetBlocks <= 6 ? 'normal' : 'slow';
+}
+
 /**
  * Wraps beignet's Electrum class to implement IChainBackend.
  *
@@ -60,7 +70,8 @@ function buildsOn(hex: unknown, hash: string): boolean {
 export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	private electrum: Electrum;
 	private serverGeneration = 0;
-	private headerCallback: ((height: number) => void) | null = null;
+	private headerCallback: ((height: number, linked?: boolean) => void) | null =
+		null;
 	/**
 	 * The header last handed on, by hash, with the callback it went to. The
 	 * callback carries a height alone, and a watcher reads a height at or
@@ -106,6 +117,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	private _reconnectTimer: ReturnType<typeof setInterval> | null = null;
 	/** Timeout in ms for individual Electrum RPC calls (default 30s) */
 	readonly callTimeoutMs: number;
+	/** The proofs of fundings under the rules for real blocks. */
+	private readonly fundingProofs: FundingBlockProofs;
 	/** Consecutive reconnect failures — used for failover signaling */
 	private _consecutiveFailures = 0;
 	/** Threshold of consecutive failures before emitting failover request */
@@ -124,6 +137,10 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	) {
 		this.electrum = electrum;
 		this.callTimeoutMs = callTimeoutMs;
+		this.fundingProofs = new FundingBlockProofs(
+			(): Electrum => this.electrum,
+			callTimeoutMs
+		);
 		this.failoverThreshold = failoverThreshold;
 	}
 
@@ -232,7 +249,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	}
 
 	async subscribeToHeaders(
-		onNewBlock: (height: number) => void
+		onNewBlock: (height: number, linked?: boolean) => void
 	): Promise<void> {
 		this.headerCallback = onNewBlock;
 
@@ -274,7 +291,12 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 						const { height, hex } = data[0];
 						if (rollback)
 							this.forwardRollback(this.headerCallback, height, hex);
-						this.forwardHeader(this.headerCallback, height, headerHash(hex));
+						this.forwardHeader(
+							this.headerCallback,
+							height,
+							headerHash(hex),
+							hex
+						);
 					}
 				}
 			};
@@ -295,7 +317,12 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		const stored = electrum.getBlockHeader?.();
 		const header = stored?.hash && stored.height ? stored : result.value;
 		if (header && header.height) {
-			this.forwardHeader(onNewBlock, header.height, header.hash || undefined);
+			this.forwardHeader(
+				onNewBlock,
+				header.height,
+				header.hash || undefined,
+				header.hex
+			);
 		}
 
 		// Auto-start reconnect monitor after successful header subscription
@@ -406,15 +433,19 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	 * watcher started again, or another one) gets the tip, repeat or not.
 	 */
 	private forwardHeader(
-		onNewBlock: (height: number) => void,
+		onNewBlock: (height: number, linked?: boolean) => void,
 		height: number,
-		hash: string | undefined
+		hash: string | undefined,
+		hex: unknown
 	): void {
 		const last = this.lastForwarded;
 		if (last?.onNewBlock === onNewBlock && last.hash === hash) return;
 		this.lastForwarded =
 			hash === undefined ? null : { onNewBlock, height, hash };
-		onNewBlock(height);
+		onNewBlock(
+			height,
+			last?.onNewBlock === onNewBlock && buildsOn(hex, last.hash)
+		);
 	}
 
 	/**
@@ -696,8 +727,12 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		recovery?: IAssetSpliceInclusionRecovery
 	): Promise<IAssetSpliceAnchor> {
 		const source = this.electrum;
-		if (source.electrumNetwork !== 'bitcoinRegtest')
+		const network = source.electrumNetwork;
+		const rule = fundingProofRule(this, network);
+		if (!rule)
 			throw new Error('Asset splice inclusion requires a regtest backend');
+		if (rule.realBlocks)
+			return this.fundingProofs.prove(txid, height, rule.headerFloor);
 		const generation = this.serverGeneration;
 		const tip = { ...source.getBlockHeader() };
 		let active = true;
@@ -706,7 +741,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			if (
 				!active ||
 				generation !== this.serverGeneration ||
-				source.electrumNetwork !== 'bitcoinRegtest' ||
+				source.electrumNetwork !== network ||
 				current.height !== tip.height ||
 				current.hash !== tip.hash ||
 				current.hex !== tip.hex
@@ -719,10 +754,15 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 					txid,
 					height,
 					tip,
-					async (requested) => {
+					async (requested): Promise<string> => {
 						const answer = await source.getBlockHex({ height: requested });
+						// No answer: the chain is unavailable for this lookup (#2383).
 						if (answer.isErr())
-							throw new Error('Asset splice header unavailable');
+							throw unansweredRead(
+								new ChainBackendUnavailableError(
+									'Asset splice header unavailable'
+								)
+							);
 						return answer.value;
 					},
 					() => source.getTransactionMerkle({ tx_hash: txid, height }),
@@ -778,13 +818,20 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			if (!wallet) return -1;
 			const fees = wallet.feeEstimates;
 			if (!fees) return -1;
-			// Map target blocks to fee tier: <=2 = fast, <=6 = normal, >6 = slow
-			if (targetBlocks <= 2) return fees.fast > 0 ? fees.fast : -1;
-			if (targetBlocks <= 6) return fees.normal > 0 ? fees.normal : -1;
-			return fees.slow > 0 ? fees.slow : -1;
+			const rate = fees[feeTier(targetBlocks)];
+			return rate > 0 ? rate : -1;
 		} catch {
 			return -1;
 		}
+	}
+
+	/** The wallet's last estimate for a confirmation target that a server gave. */
+	lastEstimate(targetBlocks: number): IFeeEstimate | null {
+		const fees = this.electrum.wallet?.lastFeeEstimates();
+		const satPerVbyte = fees?.[feeTier(targetBlocks)] ?? 0;
+		return fees && satPerVbyte > 0
+			? { satPerVbyte, timestamp: fees.timestamp }
+			: null;
 	}
 
 	async broadcastTransaction(rawTxHex: string): Promise<string> {
