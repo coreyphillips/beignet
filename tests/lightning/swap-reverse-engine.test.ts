@@ -36,6 +36,7 @@ import * as exposure from '../../src/lightning/swaps/exposure';
 import { IDfCustomMessage } from '../../src/lightning/direct-funding/transport';
 import { WalletFundingProvider } from '../../src/lightning/wallet/wallet-funding-provider';
 import { FakeDfPeer } from './helpers/df-transport';
+import { refusingHistories } from './helpers/refusing-server';
 import {
 	FakeWallet,
 	IClientSwap,
@@ -1349,6 +1350,43 @@ describe('Reverse swap provider engine (issue #737)', function () {
 			expect(r.state).to.equal('SETTLED');
 			expect(h.holds.settled).to.have.length(1);
 			expect(h.holds.cancelled).to.have.length(0);
+		});
+	});
+
+	describe("a server's error on the contract's history (#2440)", function () {
+		it('takes no confirmed funding back in ten blocks of it, and the refund follows its answer', async function () {
+			const h = await harness();
+			const server = refusingHistories(h.chain);
+			const { swap } = await fundedSwap(h);
+			h.chain.confirm(record(h, swap).fundingTxid!, 1001);
+			h.chain.height = 1001;
+			await h.engine.onBlock(1001);
+			const funded = record(h, swap);
+			expect(funded.state).to.equal('FUNDED');
+			const sent = h.chain.broadcasts.length;
+			server.refuse();
+			h.chain.height = funded.refundHeight - 5;
+			for (let n = 0; n < 10; n++) await h.engine.onBlock(h.chain.height++);
+			expect(record(h, swap)).to.deep.equal(funded);
+			expect(h.chain.broadcasts).to.have.length(sent);
+			server.refused.clear();
+			await h.engine.onBlock(h.chain.height);
+			expect(record(h, swap).state).to.equal('REFUND_PENDING');
+		});
+
+		it('still settles the held payment of a claimed swap', async function () {
+			const h = await harness();
+			const server = refusingHistories(h.chain);
+			const { swap } = await fundedSwap(h);
+			h.holds.settleReturns = false;
+			h.chain.place(claimTxFor(record(h, swap), swap), 0);
+			await h.engine.onBlock(1000);
+			expect(record(h, swap).state).to.equal('CLAIMED');
+			server.refuse();
+			h.holds.settleReturns = undefined;
+			await h.engine.onBlock(1001);
+			expect(record(h, swap).state).to.equal('SETTLED');
+			expect(h.holds.settled).to.have.length(1);
 		});
 	});
 
