@@ -243,7 +243,8 @@ type Observe = (
 	height: number | undefined,
 	prove: (height: number, recovery?: unknown) => Promise<IAssetSpliceAnchor>,
 	fresh: () => boolean,
-	tip?: number
+	tip?: number,
+	unspent?: boolean
 ) => Promise<void>;
 
 /** The manager's new `observeConversionFunding` (2.3), asserted present. */

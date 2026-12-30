@@ -8,9 +8,9 @@
  * confirmed again), the retraction's wait for a confirm in flight, the
  * rebroadcast that never waits on it, member 13 and bit 463, and the
  * confirmation step that goes on after a throwing updateFinalDepth (D19
- * part 2), and the lock a retraction's context answers past the tip of the
- * last sample (issue #2277). Each pair case runs on both pairs. The hold of
- * 6.4 is in asset-conversion-reorg-3.test.ts.
+ * part 2), the lock a retraction's context answers past the tip of the last
+ * sample (issue #2277), and what ends the lock of a confirm's. Each pair case
+ * runs on both pairs. The hold of 6.4 is in asset-conversion-reorg-3.test.ts.
  */
 import { expect } from 'chai';
 import { CONVERSION_LOCK_TEXTS } from '../../src/lightning/channel/asset-conversion-lock';
@@ -392,19 +392,34 @@ describe('Asset conversion reorganisation 2 (#2151 Step 5b, sections 6.3, 6.5 an
 				expect(reportsOf(r, i, LOCK_5B_TEXTS.retractFailed)).to.deep.equal([]);
 			});
 
-			it("R11. without a reconcile a context's lock still ends with its sample's tip", async () => {
+			it("R11. without a reconcile a confirm's lock outlives its sample's tip, and ends with a tip that may not build on it", async () => {
 				const r = await lockRun(s, kind);
 				const i = r.K;
 				const block = tips();
 				await lockSide(r, r.G);
 				await lockSide(r, i, { fresh: block() });
 				const [confirm] = callsOf(r, i, 'confirmConversionFunding').map(ctxOf);
-				expect(confirm.currentLock!(), 'at its tip').to.include({
-					adopted: true,
-					needsReconciliation: false
-				});
+				const lock = { adopted: true, needsReconciliation: false };
+				expect(confirm.currentLock!(), 'at its tip').to.include(lock);
 				block();
-				expect(confirm.currentLock!(), 'past it').to.equal(undefined);
+				expect(confirm.currentLock!(), 'past it').to.include(lock);
+				r.p.managers[i].handleNewBlock(r.chain.tipHeight + 1);
+				expect(confirm.currentLock!(), 'past the link').to.equal(undefined);
+			});
+
+			it("R12. a reconcile ends a confirm's lock for good, though the candidate is in its block again", async () => {
+				const r = await lockRun(s, kind);
+				const i = r.K;
+				await lockBoth(r, r.G);
+				const [confirm] = callsOf(r, i, 'confirmConversionFunding').map(ctxOf);
+				const back = r.chain.keep();
+				remine(r);
+				await lockSide(r, i);
+				expect(lockKinds(r, i).at(-1)).to.equal('reconcile');
+				expect(confirm.currentLock!(), 'elsewhere').to.equal(undefined);
+				back();
+				await lockSide(r, i);
+				expect(confirm.currentLock!(), 'there again').to.equal(undefined);
 			});
 		});
 	}
