@@ -92,3 +92,18 @@ export function assetCloseImportedKey(channelId: string): string {
 		'hex'
 	);
 }
+
+/**
+ * The `output-claim` key of an agreed close whose end this side's host was
+ * told of (#2283): the hash of `asset-close-abandoned/<channel id>/<attempt>`,
+ * raw the close. Written once, after `abandonClose` returned, never removed,
+ * and skipped by every other reader of the records.
+ */
+export function assetCloseAbandonedKey(
+	channelId: string,
+	attempt: string
+): string {
+	return sha256(
+		Buffer.from('asset-close-abandoned/' + channelId + '/' + attempt)
+	).toString('hex');
+}

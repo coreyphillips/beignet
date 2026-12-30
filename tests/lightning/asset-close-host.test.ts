@@ -7,11 +7,13 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { ChannelState } from '../../src/lightning/channel/types';
+import type { LightningNode } from '../../src/lightning/node/lightning-node';
 import {
 	decodeShutdownMessage,
 	encodeShutdownMessage
 } from '../../src/lightning/message/channel-close';
 import { MessageType } from '../../src/lightning/message/types';
+import { txidToDisplayHex } from '../../src/utils/identifiers';
 import { scratch } from './helpers/channel-type-pairs';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
 import { settleLong } from './helpers/conversion-two-exits';
@@ -21,9 +23,10 @@ import {
 	profileChainWorld,
 	type IProfileChainWorld
 } from './helpers/asset-payments-chain';
-import type { TestChain } from './helpers/auxiliary-chain';
+import { electrumScriptHash, type TestChain } from './helpers/auxiliary-chain';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { CloseHostStub } from './helpers/asset-close-host';
+import { records } from './helpers/final-network';
 import {
 	SCRIPTS,
 	blocks,
@@ -81,14 +84,26 @@ function forget(chain: IChainParts, tx: Transaction): void {
 	tx.outs.forEach((_out, n) => chain.outputs.delete(txid + ':' + n));
 	for (const known of chain.byScript.values()) known.delete(txid);
 }
-/** `tx` in a block, where the close waited in every mempool. */
+/** `tx` in the block at `height`, its signature not checked. */
+function put(chain: IChainParts, tx: Transaction, height: number): void {
+	const tip = chain.height;
+	chain.height = height;
+	for (const point of outpointsOf(tx)) chain.spentBy.set(point, tx.getId());
+	chain.seed(tx);
+	chain.height = tip;
+}
+/** `tx` in the next block, where the close waited in every mempool. */
 async function mineInstead(
 	c: IProfileChainWorld,
 	close: Transaction,
 	tx: Transaction
 ): Promise<number> {
-	for (const chain of chainsOf(c)) forget(chain, close);
-	const height = await c.mine(tx);
+	const height = c.book.tip + 1;
+	for (const chain of chainsOf(c)) {
+		forget(chain, close);
+		put(chain, tx, height);
+	}
+	await c.advanceTo(height);
 	await c.w.settle();
 	return height;
 }
@@ -99,28 +114,44 @@ function replace(
 	next: Transaction
 ): void {
 	for (const chain of chainsOf(c)) {
-		const at = chain.confirmed.get(tx.getId())!.height;
-		const tip = chain.height;
+		const { height } = chain.confirmed.get(tx.getId())!;
 		forget(chain, tx);
-		chain.height = at;
-		for (const point of outpointsOf(next))
-			chain.spentBy.set(point, next.getId());
-		chain.seed(next);
-		chain.height = tip;
+		put(chain, next, height);
 	}
 }
-/** Side `i`'s server refuses every history until the returned lift. */
-function refuseReads(c: IProfileChainWorld, i: 0 | 1): () => void {
-	const own = c.node(i) as unknown as {
-		_chainBackend: {
-			getScriptHashHistory?: (hash: string) => Promise<unknown>;
-		};
+/** Side `i`'s server refuses `member`, or that `only`, until the returned lift. */
+function refuse(
+	c: IProfileChainWorld,
+	i: 0 | 1,
+	member: 'getScriptHashHistory' | 'broadcastTransaction',
+	o: { asked?: string[]; only?: string } = {}
+): () => void {
+	const own = (
+		c.node(i) as unknown as {
+			_chainBackend: Record<string, (hex: string) => Promise<unknown>>;
+		}
+	)._chainBackend;
+	const answer = own[member];
+	own[member] = async (hex): Promise<unknown> => {
+		if (o.only !== undefined && hex !== o.only) return answer.call(own, hex);
+		o.asked?.push(hex);
+		throw new Error('refused by the server');
 	};
-	own._chainBackend.getScriptHashHistory = async (): Promise<never> => {
-		throw new Error('history too large');
-	};
-	return () => void delete own._chainBackend.getScriptHashHistory;
+	return () => void delete own[member];
 }
+/** Every build of a node runs under mainnet's rules, its fee estimate `rate()`. */
+const underRules =
+	(rate: () => number) =>
+	(node: LightningNode): void => {
+		const own = node as unknown as {
+			storage: object;
+			finalRules: boolean;
+			feeAdvisor: { getCurrentRate(): number };
+		};
+		records().turnOnMainnetRules(own.storage);
+		own.finalRules = true;
+		own.feeAdvisor.getCurrentRate = rate;
+	};
 
 describe('The wallet host of an asset channel close (#2283)', function () {
 	this.timeout(300000);
@@ -396,7 +427,26 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 					}
 				]);
 				expect(r.hosts[i].confirmed).to.deep.equal([]);
+				await end(i, other);
+				expect(r.hosts[i].abandoned).to.have.length(1);
 			}
+			// One agreed later, once a reorganisation gave the funding back.
+			const later = 'cd'.repeat(32);
+			const read = p.stores[A].loadFinalSimpleClose.bind(p.stores[A]);
+			p.stores[A].loadFinalSimpleClose = (id): ReturnType<typeof read> => {
+				const state = read(id)!;
+				const { asset } = state;
+				const was = asset!.agreed!;
+				return {
+					...state,
+					asset: { ...asset!, agreed: { ...was, attempt: later } }
+				};
+			};
+			for (let n = 0; n < 2; n++) await end(A, other);
+			expect(r.hosts[A].abandoned.map((a) => a.attempt)).to.deep.equal([
+				attempt,
+				later
+			]);
 		});
 	});
 
@@ -407,9 +457,10 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 		/** A pair on the chain whose hosts close, with a close that `signed` sides signed. */
 		async function agreed(
 			generation: 5 | 6,
-			signed: 1 | 2
+			signed: 1 | 2,
+			afterAttach?: (node: LightningNode) => void
 		): Promise<{ c: IProfileChainWorld; hosts: Hosts; attempt: string }> {
-			const c = await profileChainWorld(s, { generation });
+			const c = await profileChainWorld(s, { generation, afterAttach });
 			s.closing(() => c.close());
 			const { p } = c.w;
 			const hosts: Hosts = [new CloseHostStub(0), new CloseHostStub(1)];
@@ -455,6 +506,9 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 						for (const h of hosts) expect(h.abandoned).to.deep.equal([]);
 						await reach(c, height + 6);
 						await reach(c, height + 8);
+						for (const i of [0, 1] as const) await c.restart(i);
+						await c.w.settle();
+						await reach(c, height + 10);
 						for (const h of hosts) {
 							expect(h.retained).to.have.length(1);
 							expect(h.abandoned).to.deep.equal([told(attempt, commitment)]);
@@ -463,22 +517,26 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 					});
 				});
 
-		for (const holder of ['S', 'R'] as const)
-			it(`a close both sides signed that a deep reorganisation brings back, in place of the ${
-				holder === 'S' ? 'opener' : 'acceptor'
-			}'s commitment, is confirmed at both hosts with no restart`, async () => {
+		for (const [by, holder] of [
+			["the opener's commitment", 'S'],
+			["the acceptor's commitment", 'R'],
+			['a transaction neither side knows', undefined]
+		] as const)
+			it(`a close both sides signed that a deep reorganisation brings back, in place of ${by}, is confirmed at both hosts with no restart`, async () => {
 				await withPaymentsSwitch(async () => {
 					const { c, hosts, attempt } = await agreed(5, 2);
 					const { id } = c.w.p;
 					const raw = c.store(c.S).loadFinalSimpleClose(id)!.localTransaction!;
 					const close = Transaction.fromHex(raw);
-					const commitment = c.exit(c[holder]);
-					const height = await mineInstead(c, close, commitment);
+					const unknown = close.clone();
+					unknown.outs.sort((a, b) => b.value - a.value)[0].value -= 1;
+					const other = holder ? c.exit(c[holder]) : unknown;
+					const height = await mineInstead(c, close, other);
 					await reach(c, height + 6);
 					for (const h of hosts)
-						expect(h.abandoned).to.deep.equal([told(attempt, commitment)]);
+						expect(h.abandoned).to.deep.equal([told(attempt, other)]);
 					// The chain that has the close instead, from the same height on.
-					replace(c, commitment, close);
+					replace(c, other, close);
 					await reach(c, height + 7);
 					for (const h of hosts) {
 						expect(h.abandoned).to.have.length(1);
@@ -493,23 +551,97 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 				});
 			});
 
-		it('the answer of a host that needs longer than the time between two blocks counts', async () => {
+		it('a host that needs longer than the time between two blocks is asked once, and again after it threw', async () => {
 			await withPaymentsSwitch(async () => {
 				const { c, hosts } = await agreed(5, 1);
 				const height = await c.mine(c.exit(c.S));
 				await reach(c, height + 5);
-				const answers: (() => void)[] = [];
+				const calls: { ok(): void; fail(e: Error): void }[] = [];
 				hosts[c.R].gate = (): Promise<void> =>
-					new Promise((resolve) => answers.push(resolve));
+					new Promise((ok, fail) => calls.push({ ok, fail }));
 				await reach(c, height + 6);
-				await reach(c, height + 7);
-				expect(answers).to.have.length(2);
-				// The first call's, which a later scan did not wait for.
-				answers[0]();
-				await c.w.settle();
 				await reach(c, height + 8);
+				expect(calls).to.have.length(1);
+				const BUSY = 'the host is busy';
+				const busy = (): string[] =>
+					c.w.nodeErrors[c.R].filter((m) => m.includes(BUSY));
+				calls[0].fail(new Error(BUSY));
+				await c.w.settle();
+				expect(busy()).to.have.length(1);
 				await reach(c, height + 9);
-				expect(answers).to.have.length(2);
+				expect(calls).to.have.length(2);
+				calls[1].fail(new Error(BUSY));
+				await c.w.settle();
+				await reach(c, height + 10);
+				expect(calls).to.have.length(3);
+				expect(busy(), 'told once').to.have.length(1);
+				calls[2].ok();
+				await c.w.settle();
+				await c.restart(c.R);
+				await reach(c, height + 12);
+				expect(calls).to.have.length(3);
+			});
+		});
+
+		it("under mainnet's rules an exit that goes to the server at each block is named once, and the payout that waited for its rate is asked for after it", async () => {
+			await withPaymentsSwitch(async () => {
+				let estimate = 100;
+				const { c, hosts, attempt } = await agreed(
+					6,
+					1,
+					underRules(() => estimate)
+				);
+				const payouts: number[] = [];
+				Object.assign(c.w.p.dualFunding[c.R], {
+					recoverOutput: async ({ feeRate }: { feeRate: number }) => {
+						payouts.push(feeRate);
+						return null;
+					}
+				});
+				const commitment = c.exit(c.S);
+				const sent: string[] = [];
+				const lift = refuse(c, c.S, 'broadcastTransaction', { asked: sent });
+				const tip = c.book.tip;
+				for (const n of [1, 2, 3]) await reach(c, tip + n);
+				expect(sent).to.deep.equal(Array(3).fill(commitment.toHex()));
+				lift();
+				const height = await c.mine(commitment);
+				for (const n of [1, 2, 3, 4, 5]) await reach(c, height + n);
+				for (const h of hosts) expect(h.abandoned).to.deep.equal([]);
+				for (const n of [6, 7, 8]) await reach(c, height + n);
+				const once = [told(attempt, commitment)];
+				for (const h of hosts) expect(h.abandoned).to.deep.equal(once);
+				expect(payouts, 'at 100 sat/vB').to.deep.equal([]);
+				for (const i of [0, 1] as const) await c.restart(i);
+				estimate = 20;
+				for (const n of [9, 10]) await reach(c, height + n);
+				expect(payouts, 'at 20 sat/vB').to.include(20);
+				for (const h of hosts) expect(h.abandoned).to.deep.equal(once);
+			});
+		});
+
+		it("under mainnet's rules the side that exits names the close by its exit's own outputs where the funding's history has no answer, and once", async () => {
+			await withPaymentsSwitch(async () => {
+				const { c, hosts, attempt } = await agreed(
+					6,
+					1,
+					underRules(() => 20)
+				);
+				const commitment = c.exit(c.S);
+				const [{ hash, index }] = commitment.ins;
+				const funding = chainsOf(c)[0].confirmed.get(txidToDisplayHex(hash))!;
+				const lift = refuse(c, c.S, 'getScriptHashHistory', {
+					only: electrumScriptHash(funding.tx.outs[index].script)
+				});
+				const height = await c.mine(commitment);
+				for (const n of [1, 2, 3, 4, 5]) await reach(c, height + n);
+				expect(hosts[c.S].abandoned).to.deep.equal([]);
+				for (const n of [6, 7]) await reach(c, height + n);
+				const once = [told(attempt, commitment)];
+				expect(hosts[c.S].abandoned).to.deep.equal(once);
+				lift();
+				for (const n of [8, 9]) await reach(c, height + n);
+				for (const h of hosts) expect(h.abandoned).to.deep.equal(once);
 			});
 		});
 
@@ -519,7 +651,9 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 				const commitment = c.exit(c.S);
 				const height = await c.mine(commitment);
 				await reach(c, height + 5);
-				const lift = ([0, 1] as const).map((i) => refuseReads(c, i));
+				const lift = ([0, 1] as const).map((i) =>
+					refuse(c, i, 'getScriptHashHistory')
+				);
 				await reach(c, height + 6);
 				await reach(c, height + 7);
 				for (const h of hosts) expect(h.abandoned).to.deep.equal([]);

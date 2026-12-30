@@ -131,6 +131,7 @@ import {
 } from '../storage/final-conversion-exits';
 import { endAnchorGroups } from '../chain/asset-anchor-child';
 import {
+	assetCloseAbandonedKey,
 	assetCloseImportedKey,
 	assetCloseRecoveredKey
 } from '../chain/asset-close-recovery';
@@ -13967,11 +13968,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * The funding output an agreed close of an asset channel spends is spent 6
 	 * deep (#2226). By the close, the host imports this side's outputs, and a
 	 * record says that it took them (#2403), so a start with no host asks for
-	 * none. By any other transaction, such as a commitment, the host hears that
-	 * the close can no longer confirm (#2283); with no host, nobody is told. A
-	 * host that is there is asked again at each start, since it may have lost
-	 * its own records. A throw is tried again at the next block, as the
-	 * caller's other work is.
+	 * none. A host that is there is asked again at each start, since it may
+	 * have lost its own records. By any other transaction, such as a
+	 * commitment, the host hears once that the close can no longer confirm
+	 * (#2283), and a record says so; with no host, nobody is told. A throw is
+	 * tried again at the next block, as the caller's other work is.
 	 */
 	async endAssetClose(
 		id: string,
@@ -14012,13 +14013,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			peer: storage.loadFinalOpeningSession(id)!.peer,
 			attempt: Buffer.from(agreed.attempt, 'hex')
 		};
-		if (!mutual)
-			return host.abandonClose(
+		if (!mutual) {
+			const told = assetCloseAbandonedKey(id, agreed.attempt);
+			if (storage.finalSponsoredClaim(id, told)) return;
+			await host.abandonClose(
 				receipt,
 				'Asset close can no longer confirm: ' +
 					tx.getId() +
 					' spent the funding output'
 			);
+			storage.finalSponsoredClaim(id, told, agreed.transaction);
+			return;
+		}
 		await host.confirmClose({
 			...receipt,
 			finalDigest: agreed.finalDigest,

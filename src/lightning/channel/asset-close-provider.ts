@@ -164,13 +164,13 @@ export interface IAssetCloseHost {
 	 * is unspent that is one no signature of this side went out for, and never
 	 * the last close agreed, which can still be signed. The last one, signed or
 	 * not, is named once another transaction, such as a commitment, spent the
-	 * funding output 6 blocks deep. Nothing that this transaction's outputs
-	 * need may go with it, and a host may keep the close's proofs even then: a
-	 * reorganisation deeper than that can bring the close back, and
-	 * `confirmClose` then names it. The attempt is not proposed again until
-	 * this returns. Idempotent, and may name an attempt this process never saw.
-	 * After such a spend it comes again at the next block after a throw, and
-	 * at each start of the node, where the host may not have started yet.
+	 * funding output 6 blocks deep: at the next block again after a throw, and
+	 * no more once this returned. Nothing that this transaction's outputs need
+	 * may go with it, since the claims of those can come long after. A host may
+	 * keep the close's proofs even then: a reorganisation deeper than that can
+	 * bring the close back, and `confirmClose` then names it. The attempt is
+	 * not proposed again until this returns. Idempotent, and may name an
+	 * attempt this process never saw.
 	 */
 	abandonClose(
 		ctx: Pick<IAssetCloseReceipt, 'channelId' | 'peer' | 'attempt'>,

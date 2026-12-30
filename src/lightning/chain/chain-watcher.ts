@@ -4834,6 +4834,9 @@ export class ChainWatcher extends EventEmitter {
 				this.observedFinalTimeouts.has(anchors)
 			)
 				return false;
+			// Before the answer: the wallet host can need longer than the time
+			// between two scans, and is not asked again meanwhile (#2452).
+			this.observedFinalTimeouts.add(anchors);
 			try {
 				await this.channelManager[end]!(
 					idHex,
@@ -4842,17 +4845,13 @@ export class ChainWatcher extends EventEmitter {
 						this.getHistoryTransaction(entry.txid, entry.height)
 				);
 			} catch (err) {
-				if (superseded()) return true;
+				if (!this.isCurrentGeneration(generation)) return true;
+				this.observedFinalTimeouts.delete(anchors);
 				if (!this.anchorEndFaults.has(anchors)) {
 					this.anchorEndFaults.add(anchors);
 					this.emitError(err instanceof Error ? err : new Error(String(err)));
 				}
-				return false;
 			}
-			// The wallet host can need longer than the time between two scans:
-			// what it was told of this spender stands (#2452).
-			if (this.isCurrentGeneration(generation))
-				this.observedFinalTimeouts.add(anchors);
 			return superseded();
 		};
 
