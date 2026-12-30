@@ -9,7 +9,8 @@
  * the mempool, does not clear one by the depth it had before (#2351). Nor does
  * a sighting over a close seen in a block replace a saved force-close exit, nor
  * does the last height of an ancestor of the funding that close spent, until a
- * reorganisation takes that close off the chain (#2350).
+ * reorganisation takes that close off the chain. A close seen in a block moves
+ * the saved exit to the funding it spent (#2350).
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -208,6 +209,39 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			expect(exitsSent(x, child.txid)).to.equal(1);
 		});
 
+		it(`moves the saved exit back to the parent when a close of it is mined after the splice took the exit in ${era}, through a restart (#2350)`, async () => {
+			const { x, live, child } = await setup(s);
+			forceCloseOnParent(x, live);
+			forgetFunding(x, 0, live.txid);
+			report(x, 0, child.txid, 0, true);
+			expect(savedExitOn(x), 'the splice in the mempool').to.equal(child.txid);
+			const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+			const close = (): unknown => spent(x, 0, commitment, SPENT_AT, live);
+			const steps: [string, () => unknown, number][] = [
+				['the close', close, 2],
+				['the close, reported at the next block', close, 2],
+				[
+					'the splice absent',
+					(): void => report(x, 0, child.txid, undefined),
+					2
+				],
+				[
+					'a restart',
+					(): void => {
+						x.p.crash(0, { reopen: true });
+						x.p.managers[0].restoreFinalOpeningBroadcasts();
+					},
+					3
+				]
+			];
+			for (const [label, run, onParent] of steps) {
+				run();
+				expect(savedExitOn(x), label).to.equal(live.txid);
+				expect(exitsSent(x, live.txid), label).to.equal(onParent);
+				expect(exitsSent(x, child.txid), label).to.equal(1);
+			}
+		});
+
 		it(`keeps the saved splice exit when the splice's own close is confirmed in ${era} and only the parent's last height is left (#2350)`, async () => {
 			const { x, live, child } = await setup(s);
 			const m = x.p.managers[0];
@@ -240,6 +274,30 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			}
 		});
 	}
+
+	it("takes the splice's exit when the splice and its own close are mined before the splice was seen (#2350)", async () => {
+		const { x, live, child } = await openingEra(s);
+		forceCloseOnParent(x, live);
+		forgetFunding(x, 0, live.txid);
+		spent(x, 0, Transaction.fromBuffer(exitOn(x, 1, child.txid)), SPENT_AT, {
+			txid: child.txid,
+			outputIndex: child.index
+		});
+		expect(savedExitOn(x)).to.equal(child.txid);
+		expect(exitsSent(x, child.txid)).to.equal(1);
+	});
+
+	it('keeps the saved parent exit when a reorganisation puts its close back in the mempool over a late sighting (#2350)', async () => {
+		const { x, live, child } = await openingEra(s);
+		forceCloseOnParent(x, live);
+		forgetFunding(x, 0, live.txid);
+		const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+		spent(x, 0, commitment, SPENT_AT, live);
+		report(x, 0, child.txid, 0, true);
+		spent(x, 0, commitment, 0, live);
+		expect(savedExitOn(x)).to.equal(live.txid);
+		expect(exitsSent(x, child.txid)).to.equal(0);
+	});
 
 	it("keeps the first splice's saved exit when a second one's sighting follows the first's confirmed close (#2350)", async () => {
 		const x = await lockRun(s, 'asset');

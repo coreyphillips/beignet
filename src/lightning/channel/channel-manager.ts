@@ -7823,6 +7823,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A close of the released candidate's parent 6 deep ends the
 				// conversion (#2151 Step 6c2, v1.1 item 2).
 				this.parentCloseReported(channelIdHex, blockHeight, txid, spends);
+				// A splice seen before this block can have taken the saved exit,
+				// and no later report of it moves the exit back (#2350).
+				if (blockHeight > 0) this.reselectPlainExit(channelIdHex);
 			}
 			return [];
 		}
@@ -8134,8 +8137,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * The exit chosen again, for a close that no longer names its funding
-	 * (#2350). `unspent` is the funding the report found unspent, if any.
+	 * The exit chosen again, for a close that names its funding by a block or
+	 * no longer names one (#2350). `unspent` is the funding the report found
+	 * unspent, if any.
 	 */
 	private reselectPlainExit(id: string, unspent?: string): void {
 		const storage = this.config.finalOpening?.storage;
