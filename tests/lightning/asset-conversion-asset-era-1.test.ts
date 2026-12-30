@@ -25,6 +25,7 @@
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
+import { openingParent } from './helpers/channel-type-record';
 import { STUB_COIN } from './helpers/conversion-managers';
 import { ChannelState } from '../../src/lightning/channel/types';
 import {
@@ -64,6 +65,11 @@ async function spliceOnAssetRecord(
 ): Promise<IAssetEraChild> {
 	const record = recordOutpoint(recordsOf(r, 0).at(-1)!);
 	const recordTxid = record.split(':')[0];
+	// Every funding before the splice: the opening's, then each record's.
+	const before = [
+		openingParent(r.p.stores[0], r.p.id).tx.getId(),
+		...recordsOf(r, 0).map((rec) => recordOutpoint(rec).split(':')[0])
+	];
 	for (const i of [0, 1] as const)
 		expect(
 			currentTypeOf(r, i),
@@ -159,12 +165,12 @@ async function spliceOnAssetRecord(
 			label +
 				': side ' +
 				i +
-				"'s listing names the child, its value, and the record before it (v1.1 item 23)"
+				"'s listing names the child, its value, and every funding before it (v1.1 item 23)"
 		).to.deep.equal({
 			outpoint: child.outpoint,
 			satoshis: String(child.value),
-			previous: [recordTxid],
-			locked: [recordTxid, child.txid],
+			previous: before,
+			locked: [...before, child.txid],
 			pending: undefined
 		});
 	}

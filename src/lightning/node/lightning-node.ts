@@ -51890,15 +51890,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Final channels are not in that list. An open one counts while its
 		// type is plain, which a switch changes at its lock: up to the lock of a
-		// switch to an asset, and from the lock of a switch back. The states are
-		// those of the channel list, so one that is still listed as waiting for
-		// its funding does not count, though it may be open: after a restart,
-		// until the chain has shown its funding again.
+		// switch to an asset, and from the lock of a switch back. The list can
+		// have an open one wait for its funding too, above all after a restart,
+		// until the chain has shown it again.
 		for (const info of this.channelManager.finalOpeningInfo()) {
-			if (info.auxiliary || !FINAL_OPEN_STATES.has(info.state)) continue;
+			if (
+				info.auxiliary ||
+				(!FINAL_OPEN_STATES.has(info.state) &&
+					info.state !== ChannelState.AWAITING_FUNDING_CONFIRMED)
+			)
+				continue;
 			const id = info.channelId.toString('hex');
-			// Only its ledger knows the balance. Without one (a wallet that makes
-			// no updates) the list has what the opening put in.
+			// Only its ledger knows the balance. Without one (a new channel until
+			// both sides are ready, or a wallet that makes no updates) the list has
+			// what the opening put in.
 			const status = this.finalStatusOf(id);
 			if (!status) continue;
 			localBalanceMsat += status.localBalanceMsat - this.finalSpliceOutMsat(id);

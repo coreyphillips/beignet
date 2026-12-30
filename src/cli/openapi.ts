@@ -6524,13 +6524,13 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							type: 'array',
 							items: { type: 'string' },
 							description:
-								'Funding transaction ids this channel ran on before fundingTxid, oldest first, display byte order, one per adopted splice; absent on a channel that has never been spliced (issue #1060)'
+								'Funding transaction ids this channel ran on before fundingTxid, oldest first, display byte order, one per adopted splice or asset conversion; absent on a channel that has had neither (issue #1060)'
 						},
 						lockedFundingTxids: {
 							type: 'array',
 							items: { type: 'string' },
 							description:
-								"Funding transaction ids this channel has locked, oldest first, display byte order: the open's funding once both channel_ready messages crossed, and each splice's funding once both splice_locked messages did. Kept through close, so it still answers after the channel closed or while its peer is away; a force close that adopts a confirmed splice locks nothing. Complete for locks recorded by this version: a channel written by an earlier one is seeded on load with what its stored state proves, so a txid not listed, or an absent field, means not known rather than never locked. On a zero-conf channel a lock comes before the funding confirms, so a listed txid is not proof of confirmation (issue #1899)"
+								"Funding transaction ids this channel has locked, oldest first, display byte order: the open's funding once both channel_ready messages crossed, and the funding of each splice or asset conversion once both splice_locked messages did. Kept through close, so it still answers after the channel closed or while its peer is away; a force close that adopts a confirmed splice locks nothing. Complete for locks recorded by this version: a channel written by an earlier one is seeded on load with what its stored state proves, so a txid not listed, or an absent field, means not known rather than never locked. On a zero-conf channel a lock comes before the funding confirms, so a listed txid is not proof of confirmation (issue #1899)"
 						},
 						htlcUsable: {
 							type: 'boolean',

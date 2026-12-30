@@ -20,6 +20,7 @@
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
+import { openingParent } from './helpers/channel-type-record';
 import { STUB_COIN } from './helpers/conversion-managers';
 import { ChannelState } from '../../src/lightning/channel/types';
 import {
@@ -57,6 +58,11 @@ const DEPTH = 5;
 async function spliceAtSeedOfZero(r: ILockRun, label: string): Promise<void> {
 	const record = recordOutpoint(recordsOf(r, 0).at(-1)!);
 	const recordTxid = record.split(':')[0];
+	// Every funding before the splice: the opening's, then each record's.
+	const before = [
+		openingParent(r.p.stores[0], r.p.id).tx.getId(),
+		...recordsOf(r, 0).map((rec) => recordOutpoint(rec).split(':')[0])
+	];
 	const child = await fundAssetEraSplice(r, label, { depth: DEPTH });
 	expect(
 		child.state,
@@ -135,11 +141,11 @@ async function spliceAtSeedOfZero(r: ILockRun, label: string): Promise<void> {
 			label +
 				': side ' +
 				i +
-				"'s listing names the child, its value, and the record before it"
+				"'s listing names the child, its value, and every funding before it"
 		).to.deep.equal({
 			outpoint: child.outpoint,
 			satoshis: String(child.value),
-			previous: [recordTxid],
+			previous: before,
 			pending: undefined
 		});
 	}
