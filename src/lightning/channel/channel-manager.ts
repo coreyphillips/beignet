@@ -13977,7 +13977,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
 		proveMempoolParent?: AssetSpliceParentLookup,
-		unspent?: boolean
+		unspent?: boolean,
+		/** The chain watcher's tip (#2417), else the manager's. */
+		tip?: number
 	): Promise<void> {
 		await this.assetSpliceConfirmation?.observe(
 			id,
@@ -13986,13 +13988,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			prove,
 			current,
 			proveMempoolParent,
-			unspent
+			unspent,
+			tip ?? (this._currentBlockHeight || undefined)
 		);
 		this.assetSpliceChecked(id, txid);
 	}
 	/** Whether a released conversion candidate has a lock entry (#2151 Step 5a, 2.3): the chain watcher's conversion case. */
 	hasConversionLock(id: string, txid: string): boolean {
 		return !!this.conversionLock?.has(id, txid);
+	}
+	/** Whether a view newer than `tip` left an adopted conversion out (#2417). */
+	conversionLeftOutAfter(id: string, txid: string, tip: number): boolean {
+		return !!this.conversionLock?.leftOutAfter(id, txid, tip);
 	}
 	/**
 	 * The chain watcher's observation of a released conversion candidate
