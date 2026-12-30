@@ -191,6 +191,8 @@ export interface ISponsorWorldOptions {
 	wrap?: (provider: Any, i: 0 | 1) => void;
 	/** #2187 Step 7, opt-in: profileNodePair's, passed through (the restore). */
 	afterTypePair?: IProfileChainWorldOptions['afterTypePair'];
+	/** Opt-in: called with each build of side i's node, before it restores. */
+	beforeRestore?: (node: LightningNode, i: 0 | 1) => void;
 }
 
 export interface ISponsorWorld extends IProfileChainWorld {
@@ -357,6 +359,7 @@ export async function sponsorWorld(
 				watcher.getSweepFeeRatePerVbyte = (): number =>
 					rate[i] ?? (own ? own() : 10);
 			}
+			o.beforeRestore?.(node, i);
 		}
 	});
 	box.S = c.S;
