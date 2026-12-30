@@ -34,6 +34,7 @@ import {
 	type AssetSpliceExitEvent
 } from '../storage/asset-splice-exit-proofs';
 import { assetSpliceSignatureFrame } from '../storage/asset-splice-release-replay';
+import { finalBranchReaders } from '../storage/final-branch-readers';
 import {
 	finalChannelKeys,
 	finalNetworkOf
@@ -45,10 +46,17 @@ import {
 	fundAssetHtlcClaim,
 	type IAssetHtlcFee
 } from './asset-htlc-bitcoin';
-import { isDustOutput } from './closing';
+import { cappedClaimRate, mostAtRate } from './final-claim-fees';
 import type { ISpliceWalletInput } from '../channel/channel';
 import type { IFundingProvider } from '../node/types';
-import { FIXED_OUTPUT_FEE_TIMING, satPerVbyteToSatPerKw } from './types';
+import { satPerVbyteToSatPerKw } from './types';
+import {
+	assetHtlcChildKey,
+	assetHtlcRaiseDue,
+	CLAIM_RAISE_TEXTS,
+	paysAssetHtlcClaims,
+	raiseClaim
+} from './claim-raise';
 import { assetHtlcVirtualSigner } from './asset-htlc-signing';
 import {
 	type matchedAssetPayoutViews,
@@ -61,6 +69,14 @@ import {
 	sponsorFinalClaim
 } from './final-output-claims';
 
+export {
+	assetHtlcChildFee,
+	assetHtlcChildKey,
+	assetHtlcRaiseDue,
+	assetHtlcRaiseTarget,
+	paysAssetHtlcClaims
+} from './claim-raise';
+
 type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
 
 type Purpose = IAssetOpeningHtlcPayout['kind'];
@@ -72,24 +88,14 @@ type History = ReturnType<typeof assetUpdateHistory>;
  */
 export const ASSET_HTLC_CLAIM_TEXTS = {
 	waits: 'Asset HTLC claim waits for a wallet coin: ',
-	change: 'the wallet coin leaves change below the dust limit',
-	noWallet: 'the node has no fee wallet',
+	...CLAIM_RAISE_TEXTS,
 	coinGone: "the wallet coin selected for the claim is no longer the wallet's",
 	raiseWaits: 'Asset HTLC claim raise waits: ',
 	atCap: 'the claim and its child pay their cap',
-	changeAbsent: "the claim's change is not in the wallet yet",
-	unpriced: "the claim's coins are not on record",
 	endUnrecorded: 'Asset HTLC claim end could not be recorded: ',
 	/** #2187 Step 6c4 (section 6, T1): an anchor child that waits. */
 	anchorWaits: 'Asset HTLC anchor child waits: '
 } as const;
-
-/** The `output-claim` key of a sponsored claim's child n (#2187 Step 6b2, 2.6). */
-export function assetHtlcChildKey(txid: string, n: number): string {
-	return sha256(Buffer.from('asset-htlc-fee-child/' + txid + '/' + n)).toString(
-		'hex'
-	);
-}
 
 /**
  * #2187 Step 6c4 (4.1): the `output-claim` key of child n of this node's
@@ -110,91 +116,6 @@ export function assetAnchorEndedKey(txid: string, index: number): string {
 	return sha256(
 		Buffer.from('asset-anchor-ended/' + txid + ':' + index)
 	).toString('hex');
-}
-
-/**
- * #2187 Step 6b2 (2.2 with v1.1 SHOULD-1): whether a sponsored claim in the
- * mempool is due a raise at `tip`, counted `since` its top child's
- * locktime, else the height this process sent it, else its due height.
- * Within 18 blocks of its deadline every 2 blocks, else every 6, as the
- * overlay raises a spend that waits. The deadline is the HTLC's expiry for
- * a success claim, first-level or second-level (where the peer's timeout
- * path opens, #2187 Step 6c2, 4.4), the peer's delayed path for a penalty
- * of its second-level output, and the due height for a forward's outgoing
- * timeout, first-level or second-level, whose inbound can expire behind
- * it; the others lose nothing to time: the node's own payment's timeout
- * pays it if the peer's preimage spend wins, and a penalty that loses
- * leaves the second-level one.
- */
-export function assetHtlcRaiseDue(o: {
-	kind: string;
-	since: number;
-	tip: number;
-	due: number;
-	sourceHeight: number;
-	cltvExpiry: number;
-	toSelfDelay: number;
-	forwarded?: boolean;
-}): boolean {
-	const deadline =
-		o.kind === 'htlc_success' || o.kind === 'htlc_second_level_success'
-			? o.cltvExpiry
-			: o.kind === 'second_level_revocation'
-			? o.sourceHeight + o.toSelfDelay
-			: (o.kind === 'htlc_timeout' || o.kind === 'htlc_second_level_timeout') &&
-			  o.forwarded
-			? o.due
-			: undefined;
-	const interval =
-		deadline !== undefined &&
-		deadline - o.tip <= FIXED_OUTPUT_FEE_TIMING.nearDeadlineBlocks
-			? FIXED_OUTPUT_FEE_TIMING.splitRaiseBlocksNearDeadline
-			: FIXED_OUTPUT_FEE_TIMING.splitRaiseBlocks;
-	return o.tip - o.since >= interval;
-}
-
-/**
- * #2187 Step 6b2 (2.3): the package rate a raise brings a claim and its
- * child to: 1.5 times the package's current rate (the overlay's bump
- * factor) or the node's deadline rate, whichever is larger, capped at 10
- * times the claim's first rate or the deadline rate, whichever is larger.
- * Null at the cap.
- */
-export function assetHtlcRaiseTarget(o: {
-	first: number;
-	current: number;
-	rate: number;
-}): number | null {
-	const cap = Math.max(10 * o.first, o.rate);
-	const target = Math.min(cap, Math.max(o.rate, 1.5 * o.current));
-	return target <= o.current ? null : target;
-}
-
-/**
- * #2187 Step 6b2 (2.4): a child's fee: the package of the claim and the
- * child at `target`, at least the child's vsize (the relay floor), and
- * over every recorded child, whichever is in the mempool, the largest fee
- * plus the vsize and a higher rate than each (BIP 125, as the chain judges
- * a replacement).
- */
-export function assetHtlcChildFee(o: {
-	target: number;
-	claimFee: number;
-	claimVsize: number;
-	vsize: number;
-	children: readonly { fee: number; vsize: number }[];
-}): number {
-	let fee = Math.max(
-		Math.ceil(o.target * (o.claimVsize + o.vsize)) - o.claimFee,
-		o.vsize
-	);
-	for (const k of o.children)
-		fee = Math.max(
-			fee,
-			k.fee + o.vsize,
-			Math.floor((k.fee * o.vsize) / k.vsize) + 1
-		);
-	return fee;
 }
 
 /**
@@ -509,6 +430,111 @@ export function assetHtlcHeldOutpoints(
 }
 
 /**
+ * Under mainnet's rules, what the wallet's coins may pay for each way out of
+ * an asset channel's `commitment`, in sats: for an output's claim with its
+ * children, by outpoint, and for the commitment's own child, by its txid.
+ */
+export function assetClaimBudget(
+	storage: IFinalOpeningRuntime['storage'],
+	id: string,
+	commitment: string,
+	/** How many payments are open in it. */
+	payments: number
+): (at: string) => number {
+	const caps = finalNetworkOf(storage).assetFeeCaps ?? { claim: 0, payment: 0 };
+	const most = caps.claim + payments * caps.payment;
+	return (at) => {
+		const costs = assetClaimCosts(
+			finalBranchReaders(storage)?.finalOutputClaimRecords(id) ?? [],
+			(txid, index, g): Buffer | undefined =>
+				storage.assetOpeningPayout(
+					id,
+					txid,
+					undefined,
+					index,
+					undefined,
+					...(g ? [g] : [])
+				) ?? undefined,
+			commitment
+		);
+		costs.delete(at);
+		let others = 0;
+		for (const cost of costs.values()) others += cost;
+		return Math.min(caps.claim, most - others);
+	};
+}
+
+/** The rate at which the first version of `claim` keeps to `most` sats, by the number of its wallet coins. */
+const rateWithin =
+	(claim: Transaction, rate: number, most: () => number) =>
+	(coins: number): number =>
+		// A P2WPKH change and as many P2WPKH inputs.
+		cappedClaimRate(rate, most(), claim.virtualSize() + 31 + 68 * coins);
+
+/**
+ * What the fee wallet's coins pay for an asset channel's way out, in sats, by
+ * its `output-claim` records: for the claim of each output with the last of
+ * its children, by outpoint, and for the last child of the commitment `txid`,
+ * by that txid. `payoutOf` as for `assetHtlcHeldOutpoints`.
+ */
+function assetClaimCosts(
+	records: readonly { template: string; raw: string }[],
+	payoutOf: (txid: string, index: number, g: number) => Buffer | undefined,
+	txid: string
+): Map<string, number> {
+	const byKey = new Map(
+		records.map((r): [string, Transaction] => [
+			r.template,
+			Transaction.fromHex(r.raw)
+		])
+	);
+	const keys = new Set(byKey.keys());
+	const idOf = (input: { hash: Buffer }): string =>
+		Buffer.from(input.hash).reverse().toString('hex');
+	/** The coins of `tx` on record from its input `from` on, less `out`. */
+	const net = (tx: Transaction, from: number, out: number): number =>
+		tx.ins
+			.slice(from)
+			.reduce(
+				(a, x): number => a + (byKey.get(idOf(x))?.outs[x.index].value ?? 0),
+				-out
+			);
+	const lastOf = (key: (n: number) => string): Transaction | undefined => {
+		let n = 0;
+		while (byKey.has(key(n))) n++;
+		return byKey.get(key(n - 1));
+	};
+	const costs = new Map<string, number>();
+	for (const [key, tx] of byKey) {
+		const input = tx.ins[0];
+		// A coin's previous transaction is keyed by its own txid.
+		if (!input || key === tx.getId() || tx.ins.length < 2) continue;
+		const at = idOf(input),
+			g = generationIn(keys, at, input.index);
+		const template = tx.clone();
+		template.ins.length = template.outs.length = 1;
+		if (
+			key !== assetHtlcSelectionKey(at, input.index, g) &&
+			(g > 0 || key !== template.getId())
+		)
+			continue;
+		const raw = payoutOf(at, input.index, g);
+		const payout = raw ? Transaction.fromBuffer(raw) : tx;
+		if (payout.ins.length < 2) continue;
+		const change = tx.outs[ASSET_HTLC_CHANGE_OUTPUT]?.value ?? 0;
+		const child = lastOf((n) => assetHtlcChildKey(payout.getId(), n));
+		costs.set(
+			at + ':' + input.index,
+			net(tx, 1, change) +
+				(child ? change + net(child, 1, child.outs[0].value) : 0)
+		);
+	}
+	const child = lastOf((n) => assetAnchorChildKey(txid, n));
+	if (child) costs.set(txid, net(child, 0, child.outs[0].value));
+	return costs;
+}
+
+/**
  * The private splice profile's chain rules for asset HTLCs (#2187 Step 6a,
  * sections 3 and 4.2), given only with the switch on and a host that
  * declares the payments version.
@@ -570,25 +596,6 @@ export interface IProfileClaims {
 	 * review R2-a): before it, an ended claim leaves the release to it.
 	 */
 	blockRenewed?(): boolean;
-}
-
-type ClaimWalletCalls = Pick<
-	IFundingProvider,
-	'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'restoreFeeBumpInputs'
->;
-
-/**
- * Whether a fee wallet can pay the claims their carrier cannot: it has the
- * calls the coin path makes, none of which needs the fixed output fee pool.
- */
-export function paysAssetHtlcClaims<T extends ClaimWalletCalls>(
-	wallet: T | null | undefined
-): wallet is T & Required<ClaimWalletCalls> {
-	return (
-		!!wallet?.selectFeeBumpInputs &&
-		!!wallet.pledgeTransactionInputs &&
-		!!wallet.restoreFeeBumpInputs
-	);
 }
 
 /** The fulfils of every intent stage, either version (#2187 Step 3a, 3.5). */
@@ -699,7 +706,9 @@ export function assetHtlcClaims(
 	match: Match,
 	provider?: IAuxiliaryDualFunding,
 	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
-	payments?: IProfileClaims
+	payments?: IProfileClaims,
+	/** Under mainnet's rules: see `assetClaimBudget`. */
+	budget?: (outpoint: string) => number
 ): IFinalOutputClaim[] {
 	const { storage } = runtime,
 		{ view, point, state, holder } = match;
@@ -948,6 +957,10 @@ export function assetHtlcClaims(
 			return [watched];
 		}
 		if (!claim) return [];
+		if (budget && claim.sponsor)
+			claim.sponsorRate = rateWithin(claim.tx!, rate, () =>
+				budget(parent.getId() + ':' + claim.outputIndex)
+			);
 		if (!aux) return [claim];
 		const kind: Purpose = revoked
 			? 'htlc_revocation'
@@ -1180,6 +1193,9 @@ export function assetHtlcClaims(
 			const fees = !!payments && !!aux && !sponsored;
 			const outpoint = source.getId() + ':' + plain.outputIndex;
 			const busy = id + ':' + outpoint;
+			const rateWith = budget
+				? rateWithin(template, rate, () => budget(outpoint))
+				: (): number => rate;
 			const wait = (reason: string): Error =>
 				Error(
 					ASSET_HTLC_CLAIM_TEXTS.waits +
@@ -1235,9 +1251,10 @@ export function assetHtlcClaims(
 						ReturnType<NonNullable<IFundingProvider['selectFeeBumpInputs']>>
 					>;
 					try {
+						const at = rateWith(1);
 						chosen = await wallet.selectFeeBumpInputs(
-							BigInt(Math.ceil(template!.virtualSize() * rate)),
-							satPerVbyteToSatPerKw(rate),
+							BigInt(Math.ceil(template!.virtualSize() * at)),
+							satPerVbyteToSatPerKw(at),
 							// #2187 Step 6c3 (1.3): the smallest kept coin that pays alone.
 							{
 								confirmedOnly: true,
@@ -1253,7 +1270,7 @@ export function assetHtlcClaims(
 								template!,
 								chosen.inputs,
 								chosen.changeScript,
-								rate
+								rateWith(chosen.inputs.length)
 						  )
 						: null;
 					if (!funded) throw wait(ASSET_HTLC_CLAIM_TEXTS.change);
@@ -1557,7 +1574,7 @@ export function assetHtlcClaims(
 									payments!.wallet ?? null,
 									Buffer.from(id, 'hex'),
 									template,
-									rate,
+									rateWith,
 									true,
 									keptKey(gen)
 								);
@@ -1732,16 +1749,11 @@ export function assetHtlcClaims(
 					return kept;
 				}
 			};
-			/**
-			 * #2187 Step 6b2 (2.4 and 2.5 with v1.1 MUST-1 to MUST-3): one raise
-			 * of the claim, under its key, after the checks of step 0. Every
-			 * read after the key is inside its finally.
-			 */
-			const raiseOnce = async (
+			/** One raise of the claim, under its key. */
+			const raiseOnce = (
 				payout: Transaction,
 				at: { sourceHeight: number; tip: number }
 			): Promise<Transaction | null> => {
-				const txid = payout.getId();
 				const raiseWait = (why: string): Error =>
 					Error(
 						ASSET_HTLC_CLAIM_TEXTS.raiseWaits +
@@ -1752,249 +1764,55 @@ export function assetHtlcClaims(
 							outpoint +
 							')'
 					);
-				// 2. The children, the top last.
-				const kids: Transaction[] = [];
-				for (;;) {
-					const raw = storage.finalSponsoredClaim(
-						id,
-						assetHtlcChildKey(txid, kids.length)
-					);
-					if (!raw) break;
-					kids.push(Transaction.fromBuffer(raw));
-				}
-				const top = kids[kids.length - 1];
-				// 3. The wallet.
-				const wallet = payments!.wallet;
-				if (
-					!wallet?.selectFeeBumpInputs ||
-					!wallet.pledgeTransactionInputs ||
-					!wallet.restoreFeeBumpInputs
-				)
-					throw raiseWait(ASSET_HTLC_CLAIM_TEXTS.noWallet);
-				// 4. MUST-1 and MUST-3: the change and the top's output stay
-				// pledged while the wallet lists them, so no other spend takes
-				// them; no other coin of a child, which another spend may hold.
-				const script = Buffer.from(
-					payout.outs[ASSET_HTLC_CHANGE_OUTPUT].script
-				);
-				const draft = new Transaction();
-				draft.addInput(payout.getHash(), ASSET_HTLC_CHANGE_OUTPUT);
-				// #2187 Step 6b2 (diff review NOTE-2): every recorded child's
-				// output 0, so whichever child stands keeps its output pledged
-				// when the top never reached the mempool; the wallet skips the
-				// outputs it does not list.
-				for (const k of kids) draft.addInput(k.getHash(), 0);
-				draft.addOutput(script, 0);
-				try {
-					await wallet.pledgeTransactionInputs(draft.toHex());
-				} catch (e) {
-					payments!.report?.(raiseWait(reason(e)));
-				}
-				// 5. Not due: the top again, only when it spends the change
-				// alone; a coin of a larger top may be another spend's now.
-				const resend = top?.ins.length === 1 ? top : null;
 				const due = Math.max(
 					at.sourceHeight + plain.relativeDelay - 1,
 					plain.absoluteHeight,
 					at.sourceHeight
 				);
-				let forwarded = false;
-				// #2187 Step 6c2 (4.4 with v1.1 MUST-2): both timeout kinds, as
-				// the claim's need reads them.
-				if (
-					purpose === 'htlc_timeout' ||
-					purpose === 'htlc_second_level_timeout'
-				)
-					try {
-						forwarded = !!payments!.forwarded?.(htlc.id);
-					} catch {
-						// SHOULD-1: a read that throws counts as a forward.
-						forwarded = true;
-					}
-				if (
-					!assetHtlcRaiseDue({
-						kind: purpose,
-						since: top
-							? top.locktime
-							: payments!.sent?.get(id + ':' + txid) ?? due,
-						tip: at.tip,
-						due,
-						sourceHeight: at.sourceHeight,
-						cltvExpiry: htlc.cltvExpiry,
-						toSelfDelay: view.toSelfDelay,
-						forwarded
-					})
-				)
-					return resend;
-				// 6. The price, from the records of every coin.
-				const prevOf = (input: { hash: Buffer }): Transaction => {
-					const prev = Buffer.from(input.hash).reverse().toString('hex');
-					if (prev === txid) return payout;
-					const raw = storage.finalSponsoredClaim(id, prev);
-					if (!raw) throw raiseWait(ASSET_HTLC_CLAIM_TEXTS.unpriced);
-					return Transaction.fromBuffer(raw);
-				};
-				const paid = (tx: Transaction, from: number): number =>
-					tx.ins
-						.slice(from)
-						.reduce((a, x): number => a + prevOf(x).outs[x.index].value, 0) -
-					tx.outs.reduce((a, o): number => a + o.value, 0);
-				const claimFee = source.outs[plain.outputIndex].value + paid(payout, 1);
-				const claimVsize = payout.virtualSize();
-				const recorded = kids.map((k): { fee: number; vsize: number } => ({
-					fee: paid(k, 0),
-					vsize: k.virtualSize()
-				}));
-				const last = recorded[recorded.length - 1];
-				const first = claimFee / claimVsize;
-				const target = assetHtlcRaiseTarget({
-					first,
-					current: last
-						? (claimFee + last.fee) / (claimVsize + last.vsize)
-						: first,
-					rate
-				});
-				if (target === null) {
-					payments!.report?.(raiseWait(ASSET_HTLC_CLAIM_TEXTS.atCap));
-					return resend;
-				}
-				// 7. MUST-1: the change through its pledge, else, spent by a
-				// recorded child, by name; of the top's other inputs only those a
-				// recorded child still spends, so a coin another spend took since
-				// stays that spend's.
-				const spentBy = kids.map((k): string => k.getId());
-				const restore = async (
-					input: { hash: Buffer; index: number },
-					named: boolean
-				): Promise<ISpliceWalletInput | undefined> => {
-					try {
-						const spec = {
-							prevTx: prevOf(input).toBuffer(),
-							prevOutputIndex: input.index,
-							sequence: 0xfffffffd
-						};
-						return (
-							await (named
-								? wallet.restoreFeeBumpInputs!([spec], { spentBy })
-								: wallet.restoreFeeBumpInputs!([spec]))
-						)[0];
-					} catch {
-						return undefined;
-					}
-				};
-				const change = {
-					hash: payout.getHash(),
-					index: ASSET_HTLC_CHANGE_OUTPUT
-				};
-				const held =
-					(await restore(change, false)) ??
-					(kids.length ? await restore(change, true) : undefined);
-				if (!held) throw raiseWait(ASSET_HTLC_CLAIM_TEXTS.changeAbsent);
-				const coins = [held];
-				for (const input of top?.ins.slice(1) ?? []) {
-					const kept = await restore(input, true);
-					if (kept) coins.push(kept);
-				}
-				// 8. The fee, measured with a 72-byte signature and a 33-byte
-				// key on each input; more coins when the output would be dust.
-				const make = (
-					signers: readonly ISpliceWalletInput[]
-				): { tx: Transaction; value: number } => {
-					const tx = new Transaction();
-					tx.version = 2;
-					tx.locktime = at.tip;
-					for (const signer of signers)
-						tx.addInput(
-							Transaction.fromBuffer(signer.prevTx).getHash(),
-							signer.prevOutputIndex,
-							0xfffffffd
-						);
-					tx.addOutput(script, 0);
-					signers.forEach((_, n): void =>
-						tx.setWitness(n, [Buffer.alloc(72), Buffer.alloc(33)])
-					);
-					const fee = assetHtlcChildFee({
-						target,
-						claimFee,
-						claimVsize,
-						vsize: tx.virtualSize(),
-						children: recorded
-					});
-					signers.forEach((_, n): void => tx.setWitness(n, []));
-					return {
-						tx,
-						value:
-							signers.reduce((a, c): number => a + Number(c.value), 0) - fee
-					};
-				};
-				const dust = (value: number): boolean =>
-					value <= 0 || isDustOutput(script, BigInt(value));
-				let built = make(coins);
-				// #2187 Step 6c3 (1.4): before a new coin, the older children's
-				// coins, each restored by name as the top's are; a coin another
-				// spend took does not restore.
-				if (dust(built.value)) {
-					const taken = new Set(
-						coins.map(
-							(c): string =>
-								Transaction.fromBuffer(c.prevTx).getId() +
-								':' +
-								c.prevOutputIndex
+				return raiseClaim({
+					storage,
+					id,
+					claim: payout,
+					value: source.outs[plain.outputIndex].value,
+					wallet: payments!.wallet,
+					rate,
+					tip: at.tip,
+					due: (top): boolean => {
+						let forwarded = false;
+						// #2187 Step 6c2 (4.4 with v1.1 MUST-2): both timeout kinds, as
+						// the claim's need reads them.
+						if (
+							purpose === 'htlc_timeout' ||
+							purpose === 'htlc_second_level_timeout'
 						)
-					);
-					for (const k of kids.slice(0, -1))
-						for (const input of k.ins.slice(1)) {
-							const coinAt =
-								Buffer.from(input.hash).reverse().toString('hex') +
-								':' +
-								input.index;
-							if (taken.has(coinAt)) continue;
-							const again = await restore(input, true);
-							if (!again) continue;
-							coins.push(again);
-							taken.add(coinAt);
-						}
-					built = make(coins);
-				}
-				if (dust(built.value)) {
-					try {
-						const chosen = await wallet.selectFeeBumpInputs(
-							BigInt(Math.max(1, -built.value)),
-							satPerVbyteToSatPerKw(target),
-							// 1.4: the first raise takes kept coins first, a later
-							// one free coins only, never another HTLC's.
-							{
-								confirmedOnly: true,
-								excludeTxids: [txid],
-								sponsorCoins: kids.length ? 'never' : 'first'
+							try {
+								forwarded = !!payments!.forwarded?.(htlc.id);
+							} catch {
+								// SHOULD-1: a read that throws counts as a forward.
+								forwarded = true;
 							}
-						);
-						coins.push(...chosen.inputs);
-					} catch (e) {
-						throw raiseWait(reason(e));
-					}
-					built = make(coins);
-					if (dust(built.value)) throw raiseWait(ASSET_HTLC_CLAIM_TEXTS.change);
-				}
-				// 9. Every input signed by its signer.
-				const child = built.tx;
-				child.outs[0].value = built.value;
-				coins.forEach((coin, n): void =>
-					child.setWitness(n, coin.signWitness(child, n, coin.value))
-				);
-				// 10. The records before the broadcast: each new coin's previous
-				// transaction, then the child; the stored raw wins.
-				for (const coin of coins.slice(1)) {
-					const prev = Transaction.fromBuffer(coin.prevTx);
-					storage.finalSponsoredClaim(id, prev.getId(), prev.toHex());
-				}
-				return Transaction.fromBuffer(
-					storage.finalSponsoredClaim(
-						id,
-						assetHtlcChildKey(txid, kids.length),
-						child.toHex()
-					)!
-				);
+						return assetHtlcRaiseDue({
+							kind: purpose,
+							since: top
+								? top.locktime
+								: payments!.sent?.get(id + ':' + payout.getId()) ?? due,
+							tip: at.tip,
+							due,
+							sourceHeight: at.sourceHeight,
+							cltvExpiry: htlc.cltvExpiry,
+							toSelfDelay: view.toSelfDelay,
+							forwarded
+						});
+					},
+					...(budget && {
+						most: (vsize: number): number => mostAtRate(budget(outpoint), vsize)
+					}),
+					atCap: (): void =>
+						payments!.report?.(raiseWait(ASSET_HTLC_CLAIM_TEXTS.atCap)),
+					keptCoins: true,
+					report: (e): void => payments!.report?.(e),
+					fault: raiseWait
+				});
 			};
 			// #2187 Step 6b2 (2.1, 2.5 step 0 and 1 with v1.1 NIT-3 and
 			// NIT-4): only the outpoint's retained payout of two inputs or

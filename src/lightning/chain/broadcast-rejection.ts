@@ -29,3 +29,15 @@ const DUPLICATE_BROADCAST_REJECTION =
 export function isDuplicateBroadcastRejection(message: string): boolean {
 	return DUPLICATE_BROADCAST_REJECTION.test(message);
 }
+
+/**
+ * Refusals that say another transaction spends an input: in a block or the
+ * mempool, or in the mempool at a price that this one does not replace.
+ */
+const SPENT_INPUT_REJECTION =
+	/missing-?or-?spent|missing[- ]inputs|already spent|conflict|replacement/i;
+
+/** Whether a broadcast refusal says that another transaction spends an input. */
+export function isSpentInputRejection(message: string): boolean {
+	return SPENT_INPUT_REJECTION.test(message);
+}

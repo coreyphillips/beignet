@@ -102,6 +102,7 @@ import {
 	finalOpeningOutputClaims,
 	sponsorFinalClaim
 } from '../chain/final-output-claims';
+import type { IFinalClaimRules } from '../chain/claim-raise';
 import { assetOpeningOutputClaims } from '../chain/asset-opening-claims';
 import {
 	assetAnchorCoins,
@@ -2151,6 +2152,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private chainTipSeen = false;
 	/** Offered asset HTLCs whose chain claim was logged (#2187 Step 6a, T2). */
 	private readonly assetClaimsLogged = new Set<string>();
+	/** Mainnet's rules: see `finalClaimRules`. */
+	private readonly finalClaimsSent: IFinalClaimRules['sent'] = new Map();
+	private readonly finalClaimCalls = new Set<string>();
 	/** #2187 Step 6b (2.3 step 2, v1.1 NIT-1): the coin path calls under way. */
 	private readonly profileClaimCalls = new Set<string>();
 	/** #2187 Step 6b2 (v1.1 NIT-1): the heights the claims the coins paid went out. */
@@ -3735,7 +3739,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								(hash, htlcId): Buffer | undefined =>
 									this.owedFinalPreimage(id.toString('hex'), htlcId, hash),
 								// #2187 Step 6a, section 3: the profile's claim rules.
-								this.profileClaims(id, absent)
+								this.profileClaims(id, absent),
+								this.finalClaimRules(id)
 							)
 					: finalDaemon?.storage.canOpenDualFundedAssets
 					? (id, parent, destination, rate, trimmed, absent) =>
@@ -3749,7 +3754,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								trimmed,
 								undefined,
 								// #2187 Step 6a, section 3: the profile's claim rules.
-								this.profileClaims(id, absent)
+								this.profileClaims(id, absent),
+								this.finalClaimRules(id)
 							)
 					: finalDaemon?.storage.canUpdateFinalCommitments
 					? (id, parent, destination, rate, trimmed) =>
@@ -3763,21 +3769,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								undefined,
 								// #2187 Step 1, section 5: a forward's owed preimage.
 								(hash, htlcId): Buffer | undefined =>
-									this.owedFinalPreimage(id.toString('hex'), htlcId, hash)
+									this.owedFinalPreimage(id.toString('hex'), htlcId, hash),
+								this.finalClaimRules(id)
 							)
 					: undefined,
 				sponsorFinalClaim:
 					finalDaemon &&
 					(finalDaemon.storage.canUpdateFinalCommitments ||
 						finalDaemon.storage.canRecoverAssetSplice)
-						? (id, tx, rate) =>
+						? (id, tx, rate, rateWith) =>
 								sponsorFinalClaim(
 									finalDaemon.runtime,
 									this.fundingProvider,
 									id,
 									tx,
-									rate,
-									this.sponsorCoinRecords(id)
+									rateWith ?? rate,
+									this.finalRules || this.sponsorCoinRecords(id)
 								)
 						: undefined,
 				finalPreimage: (hash, preimage) =>
@@ -12693,6 +12700,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				timestamp: Date.now()
 			});
 		});
+		this.chainWatcher.on('final:checked', (id: Buffer, early: boolean) =>
+			this.checkFinalDeadlines(this.chainWatcher!.getCurrentBlockHeight(), {
+				id: id.toString('hex'),
+				early
+			})
+		);
+		this.chainWatcher.on(
+			'final:refused-as-spent',
+			(id: Buffer, txid: string, reason: string) =>
+				this.emitStructuredLog('channel', 'final_exit_refused_as_spent', {
+					channelId: id.toString('hex'),
+					txid,
+					reason
+				})
+		);
 		// A close tx we registered reached the network: record it so
 		// closeStatus.broadcast can answer honestly before the spend is
 		// observed. broadcast:failure carries no txid, so failures simply
@@ -35474,6 +35496,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return this.owedFinalPreimage(channelHex, htlcId, hash);
 	}
 
+	/** What mainnet's rules say of a channel's claims, read at each build; none without them. */
+	private finalClaimRules(id: Buffer): IFinalClaimRules | undefined {
+		if (!this.finalRules) return undefined;
+		const out = id.toString('hex') + ':offered-';
+		return {
+			live: this.resolveNoDeadlineFeeRatePerVbyte(),
+			wallet: this.fundingProvider,
+			sent: this.finalClaimsSent,
+			running: this.finalClaimCalls,
+			forwarded: (htlcId): boolean => this.forwardedHtlcs.has(out + htlcId),
+			report: (error): void => this.reportProfileFault(id, error)
+		};
+	}
+
 	/**
 	 * #2187 Step 6a (section 3): the claim rules the watcher's builders take
 	 * for a channel, read at each build: none unless the switch is on and the
@@ -46768,6 +46804,35 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * Close the final channels with a payment at its deadline: at each block,
+	 * and `only` one after a read of its funding, since a start's first block
+	 * comes before any read. An `early` check leaves the peer the time
+	 * to settle that it has until the watcher's first recheck: it closes only
+	 * for a claim of this side with `FINAL_CLAIM_LAST_BLOCKS` blocks left.
+	 */
+	private checkFinalDeadlines(
+		height: number,
+		only?: { id: string; early: boolean }
+	): void {
+		this.channelManager.checkFinalHtlcDeadlines(
+			height,
+			only?.early
+				? LightningNode.FINAL_CLAIM_LAST_BLOCKS
+				: Math.max(
+						INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+						this.htlcSafetyMargin
+				  ),
+			only?.early
+				? Infinity
+				: LightningNode.OFFERED_HTLC_FORCE_CLOSE_GRACE_BLOCKS,
+			(id, htlcId, hash): Buffer | undefined =>
+				this.owedFinalPreimage(id, htlcId, hash),
+			(id, htlcId, hash): boolean => this.profileExitDue(id, htlcId, hash),
+			only
+		);
+	}
+
+	/**
 	 * Every per-block obligation the NODE owns, for one header.
 	 *
 	 * Split out of handleNewBlock because a node with a configured chain
@@ -46863,14 +46928,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.reportProfilePartsNeverSent();
 		// #2187 Step 5a (section 8): the forward rows' ends owed the host.
 		this.tellForwardLegEnds();
-		this.channelManager.checkFinalHtlcDeadlines(
-			blockHeight,
-			Math.max(INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER, this.htlcSafetyMargin),
-			LightningNode.OFFERED_HTLC_FORCE_CLOSE_GRACE_BLOCKS,
-			(id, htlcId, hash): Buffer | undefined =>
-				this.owedFinalPreimage(id, htlcId, hash),
-			(id, htlcId, hash): boolean => this.profileExitDue(id, htlcId, hash)
-		);
+		this.checkFinalDeadlines(blockHeight);
 		this.scanExpiringHtlcs(blockHeight);
 		// Invariant keeper for HTLC dispatches parked during quiescence: the
 		// terminal quiescence exits (disconnect, errored, force close) emit no
@@ -50575,6 +50633,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * triggers a force-close (the off-chain fail was not accepted by the peer).
 	 */
 	private static readonly OFFERED_HTLC_FORCE_CLOSE_GRACE_BLOCKS = 6;
+
+	/**
+	 * With this many blocks left to a received HTLC's expiry, its claim does not
+	 * wait the minute that a start gives the peer to settle.
+	 */
+	private static readonly FINAL_CLAIM_LAST_BLOCKS = 6;
 
 	/**
 	 * Publicly fail a payment by its payment hash.

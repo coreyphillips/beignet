@@ -22,13 +22,14 @@ import type {
 	AssetSpliceParentLookup
 } from '../channel/asset-splice-confirmation';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
+import type { IFinalFundingRead } from '../channel/final-resend';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 import { sha256 } from '../crypto/provider';
 import * as bitcoin from 'bitcoinjs-lib';
 import { ecc } from '../../utils/ecc';
 import type { Channel } from '../channel/channel';
 import type { ChannelManagerEvents } from '../channel/events';
-import type { TxidHex } from '../../utils/identifiers';
+import { txidToDisplayHex, type TxidHex } from '../../utils/identifiers';
 import { createFundingScript } from '../script/funding';
 import { createTaprootFundingScript } from '../script/funding-taproot';
 import { isTaprootChannel } from '../channel/types';
@@ -37,7 +38,10 @@ import type { IFinalOutputClaim } from './final-output-claims';
 import type { IFundingSpendScan, SpendCheck } from './types';
 import { IRREVOCABLE_DEPTH } from './types';
 
-import { isDuplicateBroadcastRejection } from './broadcast-rejection';
+import {
+	isDuplicateBroadcastRejection,
+	isSpentInputRejection
+} from './broadcast-rejection';
 import { assetCloseBuild, carriesPreimage } from './asset-close-recovery';
 
 /**
@@ -156,6 +160,8 @@ interface IWatchedFunding {
 	ignoreSpendTxid?: string;
 	/** Current asset splice checks in a row whose read had no answer (#2383). */
 	unansweredReads?: number;
+	/** What the last check of a final funding showed, and the tip it began at. */
+	finalRead?: IFinalFundingRead & { observation: number; ended?: true };
 	/**
 	 * Consecutive confirmation checks in which the funding tx was absent from
 	 * the script's history entirely (neither mempool nor chain). A zero-conf
@@ -628,6 +634,12 @@ export interface IChainWatcherChannelManager {
 		height: number | undefined,
 		parentAtDepth: boolean
 	): void;
+	/** Whether the final channels run under mainnet's rules. */
+	finalRules?(): boolean;
+	noteFinalFundingRead?(id: string, txid: string, unspent?: boolean): void;
+	finalResends?(id: string, reads: readonly IFinalFundingRead[]): Buffer[];
+	finalEndings?(id: string, outpoint: string): bitcoin.Transaction[];
+	finalCloseHeight?(id: string): number | undefined;
 	handleFundingSpent(
 		channelId: Buffer,
 		spendingTx: bitcoin.Transaction,
@@ -671,7 +683,9 @@ export interface IChainWatcherConfig {
 	sponsorFinalClaim?: (
 		id: Buffer,
 		tx: bitcoin.Transaction,
-		rate: number
+		rate: number,
+		/** The claim's own rate, by the number of the wallet's coins, in place of `rate`. */
+		rateWith?: (coins: number) => number
 	) => Promise<bitcoin.Transaction>;
 	finalPreimage?: (hash: Buffer, preimage: Buffer) => void;
 	finalTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void;
@@ -727,6 +741,17 @@ export interface IChainWatcherConfig {
 }
 
 const DEFAULT_MISSING_DEBOUNCE_MS = 30_000;
+
+/** Whether `tx` spends the output `at`. */
+function spendsOutpoint(
+	tx: bitcoin.Transaction,
+	at: { txid: string; outputIndex: number }
+): boolean {
+	return tx.ins.some(
+		({ hash, index }) =>
+			index === at.outputIndex && txidToDisplayHex(hash) === at.txid
+	);
+}
 
 /**
  * Compute the Electrum-style script hash for a given scriptPubkey.
@@ -1110,10 +1135,21 @@ export class ChainWatcher extends EventEmitter {
 	// commitment of an asset channel and its children, once another
 	// transaction spent the funding output in a block.
 	private voidBroadcasts = new Set<string>();
+	/** The transactions handed to the server since the last header. */
+	private sentAtTip = new Set<string>();
+	/**
+	 * Under mainnet's rules, the refusals told of what a final channel sends
+	 * again at each tip, by transaction and with their numbers left out.
+	 */
+	private finalRefusals = new Map<string, Set<string>>();
+	/** The exits and closes among them that were refused for a spent funding. */
+	private refusedAsSpent = new Set<string>();
 	private currentBlockHeight = 0;
 	private tipGeneration?: number;
 	private tipObservation = 0;
 	private started = false;
+	/** Whether the recheck timer has run since the start. */
+	private recheckRan = false;
 	/**
 	 * Bumped on every start() and stop(). Chain work captures the generation it
 	 * began in and re-checks it after every await, so a request that resolves
@@ -1208,6 +1244,7 @@ export class ChainWatcher extends EventEmitter {
 		if (this.started) return;
 		this.acceptingWork = true;
 		this.started = true;
+		this.recheckRan = false;
 		const generation = ++this.lifecycleGeneration;
 
 		// stop() detaches the ChannelManager subscriptions, so a restarted
@@ -1245,6 +1282,7 @@ export class ChainWatcher extends EventEmitter {
 		if (!this._recheckTimer) {
 			this._recheckTimer = setInterval(() => {
 				if (!this.isCurrentGeneration(generation)) return;
+				this.recheckRan = true;
 				this.recheckAllWatches();
 			}, RECHECK_INTERVAL_MS);
 			if (this._recheckTimer.unref) this._recheckTimer.unref();
@@ -1399,6 +1437,9 @@ export class ChainWatcher extends EventEmitter {
 		this.failedOutputWatches.length = 0;
 		this.failedBroadcasts.length = 0;
 		this.voidBroadcasts.clear();
+		this.sentAtTip.clear();
+		this.finalRefusals.clear();
+		this.refusedAsSpent.clear();
 
 		// Detach from the ChannelManager, so a stopped watcher stops acting on
 		// channel events. It used to keep broadcasting after node.destroy().
@@ -2530,13 +2571,13 @@ export class ChainWatcher extends EventEmitter {
 			);
 			return;
 		}
-		// A transaction that was given up and is offered again counts again.
-		if (this.voidBroadcasts.size > 0) {
-			try {
-				this.voidBroadcasts.delete(bitcoin.Transaction.fromBuffer(tx).getId());
-			} catch {
-				// Not a decodable transaction: the failure path below says so.
-			}
+		try {
+			const txid = bitcoin.Transaction.fromBuffer(tx).getId();
+			// A transaction that was given up and is offered again counts again.
+			this.voidBroadcasts.delete(txid);
+			this.sentAtTip.add(txid);
+		} catch {
+			// Not a decodable transaction: the failure path below says so.
 		}
 		const generation = this.lifecycleGeneration;
 		this.broadcastTransaction(tx).catch((err) => {
@@ -2559,8 +2600,12 @@ export class ChainWatcher extends EventEmitter {
 				this.broadcastSucceeded(txidHex, tx);
 				return;
 			}
+			// What a final channel sends at each tip is not queued.
+			const final = txidHex !== undefined ? this.finalFundingOf(tx) : undefined;
+			if (final && !this.tellFinalRefusal(final, tx, err)) return;
 			// Queue for retry on next block, deduped by txid.
 			if (
+				!final &&
 				txidHex !== undefined &&
 				!this.voidBroadcasts.has(txidHex) &&
 				!this.failedBroadcasts.some((fb) => fb.txidHex === txidHex)
@@ -2577,6 +2622,55 @@ export class ChainWatcher extends EventEmitter {
 			this.emit('broadcast:failure', err, txidHex);
 		});
 	};
+
+	/**
+	 * Under mainnet's rules, the watched final funding that `raw` creates or
+	 * spends: what the channel sends again at each tip by itself.
+	 */
+	private finalFundingOf(raw: Buffer): IWatchedFunding | undefined {
+		if (!this.channelManager.finalRules?.()) return undefined;
+		const tx = bitcoin.Transaction.fromBuffer(raw);
+		const watches = [...this.watchedFundings.values()].filter(
+			(w) => w.finalFundingValueSat !== undefined
+		);
+		return (
+			watches.find((w) => w.txid === tx.getId()) ??
+			watches.find((w) => spendsOutpoint(tx, w))
+		);
+	}
+
+	/**
+	 * Whether to report that the server refused what a final channel sends at
+	 * each tip: once for each reason, and never once a block has the
+	 * channel's close. A refusal of an exit or a close that something else
+	 * spends the funding goes to the log as well, once.
+	 */
+	private tellFinalRefusal(
+		watched: IWatchedFunding,
+		raw: Buffer,
+		error: unknown
+	): boolean {
+		const tx = bitcoin.Transaction.fromBuffer(raw);
+		const txid = tx.getId();
+		const id = watched.channelId.toString('hex');
+		const reason = error instanceof Error ? error.message : String(error);
+		if (this.channelManager.finalCloseHeight?.(id) !== undefined) return false;
+		if (
+			watched.txid !== txid &&
+			watched.finalRead?.known !== false &&
+			isSpentInputRejection(reason) &&
+			!this.refusedAsSpent.has(txid)
+		) {
+			this.refusedAsSpent.add(txid);
+			this.emit('final:refused-as-spent', watched.channelId, txid, reason);
+		}
+		const told = this.finalRefusals.get(txid) ?? new Set<string>();
+		this.finalRefusals.set(txid, told);
+		const text = reason.replace(/\d+/g, '#');
+		if (told.has(text)) return false;
+		told.add(text);
+		return true;
+	}
 
 	private onWatchOutput = (txid: string, outputIndex: number): void => {
 		this.emit('watch:output:requested', txid, outputIndex);
@@ -2716,6 +2810,8 @@ export class ChainWatcher extends EventEmitter {
 		const generation = this.lifecycleGeneration;
 		const replacedTip =
 			this.tipGeneration === generation && height <= this.currentBlockHeight;
+		// What a start sent before its first header counts for that tip.
+		if (this.tipGeneration === generation) this.sentAtTip.clear();
 		this.tipGeneration = generation;
 		this.currentBlockHeight = height;
 		++this.tipObservation;
@@ -3386,10 +3482,18 @@ export class ChainWatcher extends EventEmitter {
 				this.currentBlockHeight < claim.absoluteHeight
 			)
 				return;
+			if (claim.bid) {
+				const tx = await claim.bid({
+					sourceHeight: height,
+					tip: this.currentBlockHeight
+				});
+				if (tx && !superseded()) await this.broadcastTransaction(tx.toBuffer());
+				return;
+			}
 			if (claim.sponsor && !this.sponsorFinalClaim)
 				throw new Error('Final HTLC claim needs a wallet fee input');
 			const sponsored = claim.sponsor
-				? await this.sponsorFinalClaim!(id, claim.tx!, rate)
+				? await this.sponsorFinalClaim!(id, claim.tx!, rate, claim.sponsorRate)
 				: undefined;
 			if (superseded()) return;
 			const tx = claim.recover
@@ -3417,6 +3521,7 @@ export class ChainWatcher extends EventEmitter {
 		if (
 			!settled &&
 			!claim.child &&
+			!claim.raise &&
 			!claim.paymentHash &&
 			!claim.assetBalanceOutput &&
 			!claim.confirmAssetPayout &&
@@ -3426,8 +3531,11 @@ export class ChainWatcher extends EventEmitter {
 		for (const entry of await this.backend.getScriptHashHistory(scriptHash)) {
 			if (superseded()) return;
 			if (entry.txid === parent.getId()) continue;
+			// A revoked balance's claim that waits can rise.
+			const rises = !!claim.raise && entry.height <= 0;
 			if (
 				claim.assetBalanceOutput &&
+				!rises &&
 				(height <= 0 ||
 					entry.height < height ||
 					entry.height > this.currentBlockHeight)
@@ -3476,7 +3584,7 @@ export class ChainWatcher extends EventEmitter {
 				(!claim.confirmAssetPayout ||
 					imported ||
 					claim.ownAssetPayout?.(spend) === false);
-			if (claim.assetBalanceOutput) {
+			if (claim.assetBalanceOutput && !rises) {
 				if (
 					imported &&
 					(!claim.matchesAssetPayout || claim.matchesAssetPayout(spend))
@@ -3655,13 +3763,22 @@ export class ChainWatcher extends EventEmitter {
 			watched.minimumDepth,
 			() => current() && this.tipObservation === tipObservation
 		);
+		const { txid, outputIndex } = watched;
+		const read: IWatchedFunding['finalRead'] = {
+			txid,
+			outputIndex,
+			observation: tipObservation
+		};
+		watched.finalRead = read;
 		let spendScan: Promise<void> | undefined;
-		const startSpendScan = (): void => {
-			spendScan = this.checkFundingSpent(watched, generation, key).catch(
+		const startSpendScan = (listError?: unknown): void => {
+			spendScan = this.checkFinalSpend(watched, generation, key).catch(
 				(err) => {
 					if (
 						this.isCurrentGeneration(generation) &&
-						this.watchedFundings.get(key) === watched
+						this.watchedFundings.get(key) === watched &&
+						// The list's own error is reported, in an outage the same one.
+						String(err) !== String(listError)
 					)
 						this.emitError(err);
 				}
@@ -3680,15 +3797,104 @@ export class ChainWatcher extends EventEmitter {
 		} finally {
 			finish?.();
 			await spendScan;
+			if (current()) {
+				read.ended = true;
+				this.finalFundingChecked(watched.channelId);
+			}
 		}
 	}
+
+	/**
+	 * After a check of a final channel's funding at a tip that is known: its
+	 * deadlines, which a start's first block passes over, and what it sends
+	 * again at each tip.
+	 */
+	private finalFundingChecked(channelId: Buffer): void {
+		if (this.tipGeneration !== this.lifecycleGeneration) return;
+		this.emit('final:checked', channelId, !this.recheckRan);
+		const reads = [...this.watchedFundings.values()].flatMap(
+			({ channelId: id, finalRead }) =>
+				id.equals(channelId) &&
+				finalRead?.ended &&
+				finalRead.observation === this.tipObservation
+					? [finalRead]
+					: []
+		);
+		const id = channelId.toString('hex');
+		const now = new Set<string>();
+		for (const raw of this.channelManager.finalResends?.(id, reads) ?? []) {
+			const tx = bitcoin.Transaction.fromBuffer(raw);
+			// Once a tip, and after the transaction that it spends.
+			if (
+				this.sentAtTip.has(tx.getId()) &&
+				!tx.ins.some(({ hash }) => now.has(txidToDisplayHex(hash)))
+			)
+				continue;
+			now.add(tx.getId());
+			this.onBroadcastTx(raw);
+		}
+	}
+
+	/**
+	 * `checkFundingSpent` for a final funding. Where its history has no answer,
+	 * the exit and the closes of this side that spend it are looked for in the
+	 * history of their own outputs, under mainnet's rules.
+	 */
+	private async checkFinalSpend(
+		watched: IWatchedFunding,
+		generation: number,
+		key: string
+	): Promise<void> {
+		try {
+			await this.checkFundingSpent(watched, generation, key);
+		} catch (error) {
+			const { txid, outputIndex } = watched;
+			const endings =
+				this.channelManager.finalEndings?.(
+					watched.channelId.toString('hex'),
+					txid + ':' + outputIndex
+				) ?? [];
+			for (const tx of endings) {
+				const seen = await this.historyByOutputs(tx);
+				if (
+					!this.isCurrentGeneration(generation) ||
+					this.watchedFundings.get(key) !== watched
+				)
+					return;
+				if (!seen) continue;
+				await this.checkFundingSpent(watched, generation, key, {
+					history: [seen],
+					outpoint: { txid, outputIndex }
+				});
+				break;
+			}
+			throw error;
+		}
+	}
+
+	/** Where the server has `tx`, by the first of its outputs whose history has an answer. */
+	private async historyByOutputs(
+		tx: bitcoin.Transaction
+	): Promise<{ txid: string; height: number } | undefined> {
+		for (const { script } of tx.outs)
+			try {
+				const history = await this.backend.getScriptHashHistory(
+					computeScriptHash(script)
+				);
+				return history.find((entry) => entry.txid === tx.getId());
+			} catch (error) {
+				if (!isRefusedHistory(error)) return undefined;
+			}
+		return undefined;
+	}
+
 	private async readFinalFundingDepth(
 		key: string,
 		watched: IWatchedFunding,
 		generation: number,
 		tipObservation: number,
 		current: () => boolean,
-		startSpendScan: () => void,
+		startSpendScan: (listError?: unknown) => void,
 		finish?: () => void
 	): Promise<void> {
 		let coins;
@@ -3699,11 +3905,12 @@ export class ChainWatcher extends EventEmitter {
 		} catch (error) {
 			finish?.();
 			if (!current()) return;
-			this.channelManager.suspendAssetSpliceFunding?.(
-				watched.channelId.toString('hex'),
-				watched.txid
-			);
+			const channelId = watched.channelId.toString('hex');
+			this.channelManager.suspendAssetSpliceFunding?.(channelId, watched.txid);
+			this.channelManager.noteFinalFundingRead?.(channelId, watched.txid);
 			this.loseFinalFunding(watched);
+			// The history shows the spends that the list would have led to.
+			if (this.channelManager.finalRules?.()) startSpendScan(error);
 			throw error;
 		}
 		if (!current()) return;
@@ -3712,6 +3919,12 @@ export class ChainWatcher extends EventEmitter {
 				coin.txid === watched.txid &&
 				coin.outputIndex === watched.outputIndex &&
 				coin.valueSat === watched.finalFundingValueSat
+		);
+		if (watched.finalRead) watched.finalRead.unspent = funding?.height;
+		this.channelManager.noteFinalFundingRead?.(
+			watched.channelId.toString('hex'),
+			watched.txid,
+			!!funding
 		);
 		if (
 			!funding?.height ||
@@ -3938,7 +4151,7 @@ export class ChainWatcher extends EventEmitter {
 		);
 		this.setFinalFundingDepth(watched, height ?? 0);
 		if (!funding && !splice && !conversion)
-			await this.checkFundingSpent(watched, generation, key);
+			await this.checkFinalSpend(watched, generation, key);
 	}
 
 	/**
@@ -4556,6 +4769,21 @@ export class ChainWatcher extends EventEmitter {
 			input?.history ??
 			(await this.backend.getScriptHashHistory(watched.scriptHash));
 		if (superseded()) return;
+		const read =
+			watched.finalRead?.observation === scanObservation
+				? watched.finalRead
+				: undefined;
+		if (read && !input)
+			read.known = history.some(({ txid }) => txid === outpoint.txid);
+		const spentBy = ({
+			txid,
+			height
+		}: {
+			txid: string;
+			height: number;
+		}): void => {
+			if (read) read.spentBy = { txid, height: Math.max(0, height) };
+		};
 
 		// Look for the transaction that spends our funding output. The script's
 		// history can contain MULTIPLE non-spending entries sharing the same
@@ -4638,6 +4866,7 @@ export class ChainWatcher extends EventEmitter {
 				if (entry.height > 0 && entry.txid === watched.ignoreSpendTxid) {
 					ignoredSpend = { txid: entry.txid, height: entry.height };
 				}
+				spentBy(entry);
 				// #2187 Step 6d (diff review NOTE-5): a final watch only, so a
 				// plain or overlay scan takes no new await here.
 				if (
@@ -4688,6 +4917,7 @@ export class ChainWatcher extends EventEmitter {
 				// A known splice spends this outpoint without settling the channel.
 				// A sibling funding watch can still be recovering its closing payout.
 				expectedSpender = entry.txid;
+				spentBy(entry);
 				// #2187 Step 6d (3.1): a successor ends the outpoint's groups.
 				if (await endAnchorGroups(entry)) return;
 				continue;
@@ -4695,6 +4925,7 @@ export class ChainWatcher extends EventEmitter {
 
 			// Use 0 for mempool txs (Electrum returns height <= 0 for unconfirmed)
 			const height = entry.height > 0 ? entry.height : 0;
+			spentBy(entry);
 			this.recordSpendVerdict(idHex, ticket);
 			this.recordScanCompleted(idHex, outKey, ticket);
 			// A final watch's scan always reads its own history, so whether

@@ -59,6 +59,12 @@ import {
 import { finalHtlcLimits } from './final-commitment-reserve';
 import { offeredFeerateRefusal, type IFinalFeerate } from './final-feerates';
 import {
+	finalEndings,
+	finalResends,
+	type ContainedRead,
+	type IFinalFundingRead
+} from './final-resend';
+import {
 	AssetOpeningCoordinator,
 	completeAssetOpeningHost
 } from './asset-opening-coordinator';
@@ -162,7 +168,7 @@ import { applyAuxiliaryClose } from './auxiliary-close';
 import { auxiliaryChannelOpens, assetSplicePayments } from './auxiliary-switch';
 import type { CustomRecords } from '../message/custom-records';
 import { TypedEmitter } from '../../utils/typed-emitter';
-import type { TxidHex } from '../../utils/identifiers';
+import { txidToDisplayHex, type TxidHex } from '../../utils/identifiers';
 import type { ChannelManagerEvents } from './events';
 import { randomBytes, sha256 } from '../crypto/provider';
 import { MessageType } from '../message/types';
@@ -1417,6 +1423,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * 3): until then a confirmed one counts as present.
 	 */
 	private readonly revertedLeft = new Set<string>();
+	/**
+	 * Under mainnet's rules, for each final channel and funding, whether its
+	 * last read had no answer, and whether the last answer had it unspent.
+	 */
+	private readonly finalReads = new Map<
+		string,
+		Map<string, { unread: boolean; unspent: boolean }>
+	>();
+	/** What a read for `finalResends` threw, by channel and text. */
+	private readonly finalReadReports = new Set<string>();
+	/** The final channels whose deadlines were checked at this tip. */
+	private readonly deadlinesChecked = new Set<string>();
+	/** The tip at which such a check last threw an error, by channel and text. */
+	private readonly deadlineErrors = new Map<string, number>();
 	private readonly finalPeerComplete = new WeakMap<
 		Channel,
 		{ tx: string; payload: Buffer; localSent: boolean }
@@ -14272,6 +14292,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		};
 		const openings =
 			this.config.finalOpening?.storage.loadFinalOpenings() ?? [];
+		// Mainnet's rules: an opening's funding and a splice wait for the first
+		// reads (`finalResends`), which say whether they still may go.
+		const rules = this.finalRules();
 		// A channel whose splice watches did not restore is left out below: with
 		// its funding watched alone, its own splice would be read as a close.
 		const ids = openings
@@ -14353,17 +14376,17 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					for (const a of store.loadFinalSpliceAttempts(id)) {
 						if (a.aborted !== undefined) continue;
 						if (a.candidate) this.watchFinalSplice(id, a.candidate.funding);
-						if (a.funded && !a.adopted)
+						if (a.funded && !a.adopted && !rules)
 							this.emit('broadcast:tx', Buffer.from(a.funded, 'hex'));
 					}
 				}
 				// A signed close of either type goes out again (#2226).
 				if (store.canUpdateFinalCommitments || store.canRecoverAssetSplice)
-					for (const raw of store.finalSimpleCloseTransactions(id))
+					for (const raw of store.finalSimpleCloseTransactions(id, rules))
 						this.emit('broadcast:tx', raw);
 				// A later funding spent the opening's once a record exists: it is not
 				// handed to the backend again (#2151 Step 5b, section 8).
-				if (funding && !record) this.emit('broadcast:tx', funding);
+				if (funding && !record && !rules) this.emit('broadcast:tx', funding);
 				if (!exitRequestRead) return;
 				contained(id, (): void => {
 					const exit = store.loadFinalDaemonOpening(id)?.exitToBroadcast;
@@ -14671,7 +14694,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			);
 			const hash = branch
 				? Buffer.from(branch.split(':')[0], 'hex').reverse()
-				: this.observedFinalExit(id);
+				: this.exitFunding(id);
 			if (hash) return { exit: storage.requestFinalOpeningExit(id, hash) };
 			const recorded = storage.loadFinalDaemonOpening(id)?.exitToBroadcast;
 			return recorded ? { exit: recorded } : { error: F.unobservedClose };
@@ -15328,7 +15351,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			bitcoin.Transaction.fromHex(c.fundingTxHex).getId(),
 			attempts
 		);
-		if (confirmed) this.finalObservedClose.delete(id);
+		if (confirmed || this.closeGoneUnderLock(id, attempts))
+			this.finalObservedClose.delete(id);
 		// The parent's depth held for a released conversion, outside the
 		// localLock ternary, clearing no close (#2151 Step 4c2, 4.2).
 		const depth = confirmed || this.releasedDepthHeld(id);
@@ -15383,6 +15407,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * Whether a close that left the chain is still on record though this side
+	 * has locked the splice it had replaced. `spliceFundingConfirmed` then
+	 * waits for that splice's own depth, and the channel would count as closed
+	 * until it is there (#2446).
+	 */
+	private closeGoneUnderLock(
+		id: string,
+		attempts: ReturnType<SqliteStorage['loadFinalSpliceAttempts']>
+	): boolean {
+		return (
+			!!attempts[attempts.length - 1]?.localLock &&
+			!!this.finalObservedClose.get(id)?.absent
+		);
+	}
+
+	/**
 	 * The depth of a plain record's era with a plain splice (#2151 Step 5c2a,
 	 * section 6 with v1.1 items 1, 2 and 7, v1.2 item 1 and v1.4 item 2): the
 	 * era's live funding, read as era 0 reads its own. While a released
@@ -15412,7 +15452,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			bitcoin.Transaction.fromHex(record.funding.fundingTxHex).getId(),
 			attempts
 		);
-		if (confirmed) this.finalObservedClose.delete(id);
+		if (confirmed || this.closeGoneUnderLock(id, attempts))
+			this.finalObservedClose.delete(id);
 		this.finalTransport?.plainFundingDepth(id, confirmed);
 		return true;
 	}
@@ -15669,7 +15710,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (lifted && 'error' in lifted) throw new Error(lifted.error);
 		const exit =
 			lifted?.exit ??
-			storage.requestFinalOpeningExit(idHex, this.observedFinalExit(idHex));
+			storage.requestFinalOpeningExit(idHex, this.exitFunding(idHex));
 		this.finalTransport?.closed(peer, idHex);
 		this.assetConversion?.closed(idHex);
 		return exit;
@@ -15687,10 +15728,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			hash: Buffer
 		) => Buffer | undefined,
 		/** Whether the node settles a received asset HTLC of the private splice profile (#2187 Step 6a, section 2). */
-		profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean
+		profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean,
+		/**
+		 * This channel alone, after a read of its funding, unless this tip's
+		 * check passed it already. An `early` one is not that check: it comes
+		 * before the peer had its time to settle, with margins of its own.
+		 */
+		only?: { id: string; early: boolean }
 	): void {
-		this.assetSplice?.checkHtlcDeadlines(height, claimMargin);
+		const ids = this.deadlineChannels(only);
+		if (!only) this.deadlinesChecked.clear();
+		if (!only?.early)
+			for (const id of ids)
+				if (!this.finalCloseStands(id)) this.deadlinesChecked.add(id);
+		if (!only) this.assetSplice?.checkHtlcDeadlines(height, claimMargin);
 		this.checkProfileHtlcDeadlines(
+			ids,
 			height,
 			claimMargin,
 			offeredGrace,
@@ -15698,12 +15751,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		);
 		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canUpdateFinalCommitments) return;
-		for (const id of new Set([
-			...this.finalDepthByChannel.keys(),
-			...this.finalObservedFunding.keys()
-		])) {
-			if (this.finalObservedClose.has(id)) continue;
-			const channelId = Buffer.from(id, 'hex');
+		for (const id of ids) {
+			if (this.finalCloseStands(id)) continue;
 			try {
 				const status = storage.loadFinalUpdateStatus(id);
 				if (!status || (!status.pending && !status.htlcs.length)) continue;
@@ -15711,8 +15760,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				if (!opening || opening.exitToBroadcast) continue;
 				const resolution = storage.loadFinalResolutionStates(id);
 				if (!resolution) continue;
-				const observed = this.observedFinalExit(id);
-				if (!observed) continue;
+				const observed = this.exitFunding(id);
+				if (!observed) {
+					// A read at this tip may show it yet.
+					this.deadlinesChecked.delete(id);
+					continue;
+				}
 				const known = new Set(
 					resolution.preimages.map((p) => sha256(p).toString('hex'))
 				);
@@ -15733,13 +15786,21 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					break;
 				}
 			} catch (err) {
-				this.emit(
-					'error',
-					channelId,
-					err instanceof Error ? err.message : String(err)
-				);
+				this.deadlineCheckFailed(id, height, err);
 			}
 		}
+	}
+
+	/**
+	 * A deadline check that threw is done again after the tip's next read,
+	 * which may show the funding to close on. Its error is told once a tip.
+	 */
+	private deadlineCheckFailed(id: string, tip: number, error: unknown): void {
+		this.deadlinesChecked.delete(id);
+		const text = error instanceof Error ? error.message : String(error);
+		if (this.deadlineErrors.get(id + text) === tip) return;
+		this.deadlineErrors.set(id + text, tip);
+		this.emit('error', Buffer.from(id, 'hex'), text);
 	}
 
 	/**
@@ -15749,6 +15810,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * once, as forceClose's final branch does; each channel is contained.
 	 */
 	private checkProfileHtlcDeadlines(
+		ids: ReadonlySet<string>,
 		height: number,
 		claimMargin: number,
 		offeredGrace: number,
@@ -15756,13 +15818,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): void {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage) return;
-		for (const id of new Set([
-			...this.finalDepthByChannel.keys(),
-			...this.finalObservedFunding.keys()
-		])) {
+		for (const id of ids) {
 			try {
 				// The switch and the host's version first: no read with it off.
-				if (!this.assetPaymentsChannel(id) || this.finalObservedClose.has(id))
+				if (!this.assetPaymentsChannel(id) || this.finalCloseStands(id))
 					continue;
 				const opening = storage.loadFinalDaemonOpening(id);
 				if (!opening || opening.exitToBroadcast) continue;
@@ -15786,19 +15845,139 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					this.requestFinalExit(id, opening.session.peer)
 				);
 			} catch (err) {
-				this.emit(
-					'error',
-					Buffer.from(id, 'hex'),
-					err instanceof Error ? err.message : String(err)
-				);
+				this.deadlineCheckFailed(id, height, err);
 			}
 		}
 	}
 
+	/** The final channels with a funding to exit on, or `only` if it is one. */
+	private deadlineChannels(only?: {
+		id: string;
+		early: boolean;
+	}): ReadonlySet<string> {
+		if (only && this.deadlinesChecked.has(only.id)) return new Set();
+		const ids = new Set([
+			...this.finalDepthByChannel.keys(),
+			...this.finalObservedFunding.keys()
+		]);
+		if (!only?.early)
+			for (const [id, reads] of this.finalReads)
+				if ([...reads.values()].some((r) => r.unread)) ids.add(id);
+		return only ? new Set(ids.has(only.id) ? [only.id] : []) : ids;
+	}
+
+	/** Whether a close of this final channel is on record and still found (#2446). */
+	private finalCloseStands(id: string): boolean {
+		const close = this.finalObservedClose.get(id);
+		return !!close && !close.absent;
+	}
+
+	/**
+	 * Record a read of a final channel's funding: whether the server has it
+	 * unspent, or undefined when it did not answer.
+	 */
+	noteFinalFundingRead(id: string, txid: string, unspent?: boolean): void {
+		if (!this.finalRules()) return;
+		const reads = this.finalReads.get(id) ?? new Map();
+		this.finalReads.set(id, reads);
+		reads.set(txid, {
+			unread: unspent === undefined,
+			unspent: unspent ?? !!reads.get(txid)?.unspent
+		});
+	}
+
+	/**
+	 * The funding whose exit this side takes: an observed one, else, while no
+	 * read of a funding has an answer, the one that the last answer had
+	 * unspent, or the only one.
+	 */
+	private exitFunding(id: string): Buffer | undefined {
+		const unread = (): Buffer | undefined => {
+			const reads = this.finalReads.get(id);
+			if (!reads || this.finalCloseStands(id)) return undefined;
+			const exits = this.config
+				.finalOpening!.storage.loadFinalFundingExits(id)
+				.map(({ fundingTxid }) => ({
+					fundingTxid,
+					read: reads.get(txidToDisplayHex(fundingTxid))
+				}))
+				.filter((e) => e.read?.unread);
+			const unspent = exits.filter((e) => e.read!.unspent);
+			return (unspent.length ? unspent : exits).length === 1
+				? (unspent[0] ?? exits[0]).fundingTxid
+				: undefined;
+		};
+		let observed: Buffer | undefined;
+		try {
+			observed = this.observedFinalExit(id);
+		} catch (error) {
+			const last = unread();
+			if (last) return last;
+			throw error;
+		}
+		return observed ?? unread();
+	}
+
 	/** Whether this manager's final wallet runs under mainnet's rules. */
-	private finalRules(): boolean {
+	finalRules(): boolean {
 		const storage = this.config.finalOpening?.storage;
 		return !!storage && underMainnetRules(storage);
+	}
+
+	/**
+	 * Under mainnet's rules, what this final channel hands to the server after
+	 * the checks `reads` of its fundings at one tip. Nothing more once its
+	 * close is 100 deep.
+	 */
+	finalResends(id: string, reads: readonly IFinalFundingRead[]): Buffer[] {
+		const height = this.finalCloseHeight(id);
+		if (
+			!this.finalRules() ||
+			(height !== undefined &&
+				this._currentBlockHeight - height >= IRREVOCABLE_DEPTH)
+		)
+			return [];
+		return finalResends(
+			this.config.finalOpening!.storage,
+			id,
+			reads,
+			this.containedFinalRead(id)
+		);
+	}
+
+	/** Under mainnet's rules, this side's exit and closes that spend `outpoint`. */
+	finalEndings(id: string, outpoint: string): bitcoin.Transaction[] {
+		if (!this.finalRules()) return [];
+		return finalEndings(
+			this.config.finalOpening!.storage,
+			id,
+			outpoint,
+			this.containedFinalRead(id)
+		);
+	}
+
+	/** The height of the block in which this final channel was closed, while that is on record. */
+	finalCloseHeight(id: string): number | undefined {
+		const close = this.finalObservedClose.get(id);
+		return close && !close.absent && (close.height ?? 0) > 0
+			? close.height
+			: undefined;
+	}
+
+	/** Undefined where the store cannot say, which is reported once for each text. */
+	private containedFinalRead(id: string): ContainedRead {
+		return (read) => {
+			try {
+				return read();
+			} catch (error) {
+				const text = describeThrown(error);
+				if (!this.finalReadReports.has(id + text)) {
+					this.finalReadReports.add(id + text);
+					this.emitContained('error', Buffer.from(id, 'hex'), text);
+				}
+				return undefined;
+			}
+		};
 	}
 
 	/**
