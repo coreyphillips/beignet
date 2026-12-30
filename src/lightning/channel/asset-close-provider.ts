@@ -120,6 +120,11 @@ export interface IAssetCloseHost {
 	 * `shutdown` is asked about again on the next connection or 6 blocks later,
 	 * however often the peer sends it. HTLCs, a round or a splice under way can
 	 * still change the state and the balances.
+	 *
+	 * It is also asked at a local start while the peer's close on record waits
+	 * for a round, since no address of this side is fixed yet. A throw then
+	 * refuses that start alone: the peer's close goes on, to the wallet's own
+	 * address.
 	 */
 	checkClose?(
 		ctx: IAssetCloseCheckContext,
@@ -148,13 +153,14 @@ export interface IAssetCloseHost {
 	/**
 	 * Persist the close's proofs before this side acknowledges or signs it.
 	 * From its return the peer may broadcast the transaction at any time, so
-	 * the proofs stay until `confirmClose` or `abandonClose`. Idempotent.
+	 * the proofs stay at least until `confirmClose` or `abandonClose`.
+	 * Idempotent.
 	 */
 	retainClose(receipt: IAssetCloseReceipt): Promise<void>;
 	/**
 	 * The transaction is 6 blocks deep: import this side's outputs. Called
-	 * again after a restart, so it is idempotent. A throw is tried again at
-	 * the next block.
+	 * again after a restart, and when a reorganisation brings the close back,
+	 * so it is idempotent. A throw is tried again at the next block.
 	 */
 	confirmClose(
 		receipt: IAssetCloseReceipt & { transaction: Buffer }
@@ -165,12 +171,19 @@ export interface IAssetCloseHost {
 	 * the last close agreed, which can still be signed. The last one, signed or
 	 * not, is named once another transaction, such as a commitment, spent the
 	 * funding output 6 blocks deep: at the next block again after a throw, and
-	 * no more once this returned. Nothing that this transaction's outputs need
-	 * may go with it, since the claims of those can come long after. A host may
-	 * keep the close's proofs even then: a reorganisation deeper than that can
-	 * bring the close back, and `confirmClose` then names it. The attempt is
-	 * not proposed again until this returns. Idempotent, and may name an
-	 * attempt this process never saw.
+	 * no more once this returned. It can come after `confirmClose` too, when a
+	 * reorganisation put another transaction in the place of a close that had
+	 * confirmed: what the host imported is then gone.
+	 *
+	 * Nothing that the other transaction's outputs need may go with it, since
+	 * the claims of those can come long after. The spender and its depth are
+	 * what the wallet's server says, without a proof, and a deeper
+	 * reorganisation can bring the close back, which `confirmClose` then names.
+	 * A host that lets the close's proofs go loses its units if the close
+	 * confirms after all, so it is safest to keep them.
+	 *
+	 * The attempt is not proposed again until this returns. Idempotent, and may
+	 * name an attempt this process never saw.
 	 */
 	abandonClose(
 		ctx: Pick<IAssetCloseReceipt, 'channelId' | 'peer' | 'attempt'>,

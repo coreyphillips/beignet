@@ -34,6 +34,8 @@ import {
 } from './asset-close-agreement';
 import type {
 	IAssetCloseBitcoin,
+	IAssetCloseCheckBitcoin,
+	IAssetCloseCheckContext,
 	IAssetCloseContext,
 	IAssetCloseHost,
 	IAssetCloseParent
@@ -183,9 +185,9 @@ export class AssetCloseTransport {
 		{ peer: string; frames: { subtype?: number; raw: Buffer }[] }
 	>();
 	/**
-	 * The peer's `shutdown`s this side's host refused, nothing of them on
-	 * record. The peer sends its `shutdown` once a connection, so a later start
-	 * of this side takes it from here.
+	 * The peer's `shutdown`s this side's host has not agreed to, nothing of
+	 * them on record. The peer sends its `shutdown` once a connection, so a
+	 * later start of this side takes it from here.
 	 */
 	private readonly refused = new Map<
 		string,
@@ -219,16 +221,22 @@ export class AssetCloseTransport {
 	 */
 	assertCanStart(id: string, script: Buffer): void {
 		this.assertStartable(id);
-		if (this.store.loadFinalSimpleClose(id)) return;
+		const close = this.store.loadFinalSimpleClose(id);
+		// Once an address of this side is on record, no other is taken. The
+		// peer's `shutdown` alone can be there while a round is under way.
+		if (close?.localShutdown || close?.requestedScript) return;
 		if (!isValidShutdownScript(script, true, false))
 			throw new Error('Invalid local asset close destination');
-		const refused = this.refused.get(id);
-		this.ask(
+		const theirs = close?.peerShutdown
+			? Buffer.from(close.peerShutdown, 'hex')
+			: this.refused.get(id)?.raw;
+		const refusal = this.ask(
 			id,
 			'local',
 			script,
-			refused && readPeerAssetShutdown(id, refused.raw).scriptPubkey
+			theirs && readPeerAssetShutdown(id, theirs).scriptPubkey
 		);
+		if (refusal !== undefined) throw new Error(refusal);
 	}
 
 	private assertStartable(id: string): void {
@@ -253,45 +261,44 @@ export class AssetCloseTransport {
 		this.recorded(id);
 	}
 
-	/** The host's word on a close not on record yet. Throws its refusal. */
+	/** Why the host refuses a close, if it does. A throw is the engine's own. */
 	private ask(
 		id: string,
 		startedBy: 'local' | 'peer',
 		ours: Buffer,
 		theirs?: Buffer
-	): void {
+	): string | undefined {
 		const { host } = this;
-		if (typeof host.checkClose !== 'function') return;
+		if (typeof host.checkClose !== 'function') return undefined;
 		const parent = this.parent(id);
 		if (!parent)
 			throw new Error('Funding is unavailable for cooperative close');
 		const first = parent.isInitiator;
+		const ctx: IAssetCloseCheckContext = {
+			...parentState(parent),
+			channelId: id,
+			peer: this.ports.knownPeer(id)!,
+			isInitiator: first,
+			walletGeneration: 5,
+			startedBy
+		};
+		const bitcoin: IAssetCloseCheckBitcoin = {
+			...channelFacts(parent),
+			scripts: pair(first, Buffer.from(ours), theirs),
+			feeratePerKw: this.feerate()
+		};
 		let answer: unknown;
 		try {
-			answer = host.checkClose(
-				{
-					...parentState(parent),
-					channelId: id,
-					peer: this.ports.knownPeer(id)!,
-					isInitiator: first,
-					walletGeneration: 5,
-					startedBy
-				},
-				{
-					...channelFacts(parent),
-					scripts: pair(first, Buffer.from(ours), theirs),
-					feeratePerKw: this.feerate()
-				}
-			);
+			answer = host.checkClose(ctx, bitcoin);
 		} catch (error) {
-			throw new Error(errorText(error) || 'Asset close refused by its host');
+			return errorText(error) || 'Asset close refused by its host';
 		}
-		if (answer === undefined) return;
+		if (answer === undefined) return undefined;
 		// A promise's later rejection must not go unhandled.
 		const then = (answer as { then?: unknown } | null)?.then;
 		if (typeof then === 'function')
 			then.call(answer, undefined, (): void => undefined);
-		throw new Error('Asset close check must be synchronous');
+		return 'Asset close check must be synchronous';
 	}
 
 	/** The peer's `shutdown`. False when this side does not negotiate the close. */
@@ -315,17 +322,18 @@ export class AssetCloseTransport {
 					refused.raw = Buffer.from(payload);
 					return true;
 				}
-				try {
-					this.ask(id, 'peer', script, theirs);
-				} catch (error) {
-					this.refused.set(id, {
-						peer,
-						raw: Buffer.from(payload),
-						retryAt: this.ports.height() + RETRY_BLOCKS
-					});
-					this.sendRefusal(id, peer, shutdownDigest(payload), error);
-					throw new Error(ASSET_CLOSE_TEXTS.peer + errorText(error));
+				// Kept until the host agrees: a throw of `ask` asks again too.
+				this.refused.set(id, {
+					peer,
+					raw: Buffer.from(payload),
+					retryAt: this.ports.height() + RETRY_BLOCKS
+				});
+				const refusal = this.ask(id, 'peer', script, theirs);
+				if (refusal !== undefined) {
+					this.sendRefusal(id, peer, shutdownDigest(payload), refusal);
+					throw new Error(ASSET_CLOSE_TEXTS.peer + refusal);
 				}
+				this.refused.delete(id);
 			}
 			this.store.assetCloseStep(id, this.runtime.root, (close) =>
 				close.shutdown({ script, message: payload })
@@ -403,8 +411,8 @@ export class AssetCloseTransport {
 			}
 		for (const [id, at] of this.retryAt)
 			if (height >= at) this.retryAt.delete(id);
-		// Not while a splice or a conversion has the channel: a held channel's
-		// peer is refused its `shutdown` before it comes here.
+		// Not while a splice or a conversion has the channel. The first question,
+		// at the peer's `shutdown`, does not wait for its end.
 		for (const [id, { peer, raw, retryAt }] of [...this.refused])
 			if (height >= retryAt && !this.ports.busy(id)) {
 				this.refused.delete(id);

@@ -13945,7 +13945,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * groups of that outpoint's commitments end with that spend. Behind the
 	 * switch and the host's version, for a store that recovers asset
 	 * splices and holds the channel's opening; the current type is not
-	 * read, since a conversion makes the channel plain at its adoption.
+	 * read, since a conversion makes the channel plain at its adoption. An
+	 * agreed close ends after them: the groups' coins do not wait for the
+	 * wallet host's answer (#2283).
 	 */
 	async endAssetAnchorGroups(
 		id: string,
@@ -13953,16 +13955,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		spender: () => Promise<Buffer>
 	): Promise<void> {
 		const storage = this.config.finalOpening?.storage;
-		await this.endAssetClose(id, outpoint, spender);
-		if (
-			!assetSplicePayments.enabled ||
-			this.config.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion !==
-				1 ||
-			!storage?.canRecoverAssetSplice ||
-			!storage.loadFinalOpeningSession(id)
-		)
-			return;
-		await endAnchorGroups(storage, id, outpoint, spender);
+		try {
+			if (
+				assetSplicePayments.enabled &&
+				this.config.auxiliaryChannels?.dualFunding
+					?.assetSplicePaymentsVersion === 1 &&
+				storage?.canRecoverAssetSplice &&
+				storage.loadFinalOpeningSession(id)
+			)
+				await endAnchorGroups(storage, id, outpoint, spender);
+		} finally {
+			await this.endAssetClose(id, outpoint, spender);
+		}
 	}
 	/**
 	 * The funding output an agreed close of an asset channel spends is spent 6

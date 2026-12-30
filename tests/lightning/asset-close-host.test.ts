@@ -13,6 +13,7 @@ import {
 	encodeShutdownMessage
 } from '../../src/lightning/message/channel-close';
 import { MessageType } from '../../src/lightning/message/types';
+import { assetAnchorChildKey } from '../../src/lightning/chain/asset-htlc-claims';
 import { txidToDisplayHex } from '../../src/utils/identifiers';
 import { scratch } from './helpers/channel-type-pairs';
 import { PAIR_HEIGHT } from './helpers/conversion-managers';
@@ -25,7 +26,7 @@ import {
 } from './helpers/asset-payments-chain';
 import { electrumScriptHash, type TestChain } from './helpers/auxiliary-chain';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
-import { CloseHostStub } from './helpers/asset-close-host';
+import { CloseHostStub, assetScript } from './helpers/asset-close-host';
 import { records } from './helpers/final-network';
 import {
 	SCRIPTS,
@@ -139,6 +140,14 @@ function refuse(
 	};
 	return () => void delete own[member];
 }
+/** The coins side i's node keeps for its claims. */
+const heldBy = (c: IProfileChainWorld, i: 0 | 1): string[] => [
+	...(
+		c.node(i) as unknown as {
+			sponsorCount(): { rule: { held: ReadonlySet<string> } };
+		}
+	).sponsorCount().rule.held
+];
 /** Every build of a node runs under mainnet's rules, its fee estimate `rate()`. */
 const underRules =
 	(rate: () => number) =>
@@ -348,6 +357,89 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 		});
 	});
 
+	it("is asked about another address at a start while the peer's close on record waits for a round, and a refusal leaves that close to the wallet's own", async () => {
+		await withPaymentsSwitch(async () => {
+			const r = await run(s, 6);
+			const { p, O, A } = r;
+			const other = assetScript(7);
+			const NO_KEY = 'this wallet has no key for that address';
+			const another = (): { ok: boolean; error?: string } =>
+				p.managers[O].initiateShutdown(p.channelId, other);
+			// The peer's shutdown is on its way while this side offers a round.
+			p.link.hold({ from: A, name: 'SHUTDOWN' });
+			p.link.hold({ from: O, name: 'asset_update' });
+			expect(start(r, A).ok).to.equal(true);
+			const id = nextIdOf(p.stores[O], p.id);
+			expect(
+				profileAdd(p.managers[O], p.channelId, id, 151, {
+					cltvExpiry: PAIR_HEIGHT + 400
+				}).ok
+			).to.equal(true);
+			await settleLong(p);
+			p.link.clearRules();
+			p.link.hold({ from: O, name: 'asset_update' });
+			p.link.release({ from: A, name: 'SHUTDOWN' });
+			await settleLong(p);
+			const recorded = closeOf(r, O)!;
+			expect(!!recorded.peerShutdown).to.equal(true);
+			expect(recorded.localShutdown).to.equal(undefined);
+			expect(r.hosts[O].asked).to.have.length(1);
+			r.hosts[O].refusal = NO_KEY;
+			expect(another()).to.deep.equal({
+				ok: false,
+				actions: [],
+				error: 'Error: ' + NO_KEY
+			});
+			expect(closeOf(r, O)).to.deep.equal(recorded);
+			const { ctx, bitcoin } = r.hosts[O].asked[1];
+			expect(ctx.startedBy).to.equal('local');
+			expect(bitcoin.scripts).to.deep.equal([other, SCRIPTS[A]]);
+			// The round ends: this side's address is on record, and no other is taken.
+			p.link.clearRules();
+			p.link.release();
+			await settleLong(p);
+			expect(
+				decodeShutdownMessage(Buffer.from(closeOf(r, O)!.localShutdown!, 'hex'))
+					.scriptPubkey
+			).to.deep.equal(SCRIPTS[O]);
+			expect(another().error).to.contain('already chosen');
+			expect(r.hosts[O].asked).to.have.length(2);
+			expect(
+				p.managers[A].fulfillHtlc(p.channelId, id, preimageOf(151)).ok
+			).to.equal(true);
+			await settleLong(p);
+			closed(r);
+		});
+	});
+
+	it("a failure of the engine's own in the question is no refusal: the peer hears nothing, and the host is asked 6 blocks later", async () => {
+		await withPaymentsSwitch(async () => {
+			const r = await run(s, 5);
+			const { p, O, A } = r;
+			const { assetClose } = p.managers[O] as unknown as {
+				assetClose: { parent?(id: string): undefined };
+			};
+			assetClose.parent = (): undefined => undefined;
+			const said = (): string[] =>
+				p.link.trace().filter((m) => m.startsWith(O + ':'));
+			const before = said();
+			expect(start(r, A).ok).to.equal(true);
+			await settleLong(p);
+			expect(p.errors[O]).to.deep.equal([
+				'Funding is unavailable for cooperative close'
+			]);
+			expect(p.errors[A]).to.deep.equal([]);
+			expect(said()).to.deep.equal(before);
+			expect(closeOf(r, O)).to.equal(null);
+			expect(r.hosts[O].asked).to.deep.equal([]);
+			delete assetClose.parent;
+			blocks(r, 6);
+			await settleLong(p);
+			expect(r.hosts[O].asked).to.have.length(1);
+			closed(r);
+		});
+	});
+
 	it('an answer that is not synchronous refuses, a host without the member is not asked, and an invalid destination or shutdown never reaches it', async () => {
 		await withPaymentsSwitch(async () => {
 			const r = await run(s, 5);
@@ -548,6 +640,89 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 						expect(
 							c.manager(i).finalOpeningInfo(c.w.p.channelId)[0].state
 						).to.equal(ChannelState.CLOSED);
+				});
+			});
+
+		it('a close that had confirmed, lost its place to a commitment and came back is confirmed again at both hosts with no restart', async () => {
+			await withPaymentsSwitch(async () => {
+				const { c, hosts, attempt } = await agreed(5, 2);
+				const close = Transaction.fromHex(
+					c.store(c.S).loadFinalSimpleClose(c.w.p.id)!.localTransaction!
+				);
+				const commitment = c.exit(c.S);
+				const height = await mineInstead(c, close, close);
+				await reach(c, height + 6);
+				for (const h of hosts) expect(h.confirmed).to.have.length(1);
+				replace(c, close, commitment);
+				await reach(c, height + 7);
+				for (const h of hosts)
+					expect(h.abandoned).to.deep.equal([told(attempt, commitment)]);
+				replace(c, commitment, close);
+				await reach(c, height + 8);
+				for (const h of hosts) {
+					expect(h.confirmed).to.have.length(2);
+					expect(h.confirmed[1]).to.deep.equal(h.confirmed[0]);
+					expect(h.abandoned).to.have.length(1);
+				}
+			});
+		});
+
+		for (const [what, member, answer] of [
+			[
+				'abandonClose throws at each block',
+				'abandonClose',
+				(): Promise<void> => Promise.reject(new Error('the host is busy'))
+			],
+			[
+				'abandonClose never answers',
+				'abandonClose',
+				(): Promise<void> => new Promise((): void => undefined)
+			],
+			[
+				'confirmClose throws at each block',
+				'confirmClose',
+				(): Promise<void> => Promise.reject(new Error('the host is busy'))
+			]
+		] as const)
+			it(`a host whose ${what} keeps no coin of an anchor group`, async () => {
+				await withPaymentsSwitch(async () => {
+					const { c } = await agreed(5, 2);
+					const { p } = c.w;
+					let asked = 0;
+					Object.assign(p.dualFunding[c.R], {
+						[member]: (): Promise<void> => {
+							asked++;
+							return answer();
+						}
+					});
+					// A child that this node's wallet paid, on the opener's commitment.
+					const commitment = c.exit(c.S);
+					const child = new Transaction();
+					child.version = 2;
+					child.addInput(commitment.getHash(), 0);
+					child.addInput(Buffer.alloc(32, 9), 1);
+					child.addOutput(SCRIPTS[0], 1000);
+					for (const [key, tx] of [
+						[commitment.getId(), commitment],
+						[assetAnchorChildKey(commitment.getId(), 0), child]
+					] as const)
+						c.store(c.R).finalSponsoredClaim(p.id, key, tx.toHex());
+					const coins = [child.getId() + ':0', outpointsOf(child)[1]];
+					const close = Transaction.fromHex(
+						c.store(c.S).loadFinalSimpleClose(p.id)!.localTransaction!
+					);
+					const unknown = close.clone();
+					unknown.outs.sort((a, b) => b.value - a.value)[0].value -= 1;
+					const height = await mineInstead(
+						c,
+						close,
+						member === 'confirmClose' ? close : unknown
+					);
+					await reach(c, height + 5);
+					expect(heldBy(c, c.R)).to.have.members(coins);
+					await reach(c, height + 6);
+					expect(asked).to.equal(1);
+					expect(heldBy(c, c.R)).to.deep.equal([]);
 				});
 			});
 

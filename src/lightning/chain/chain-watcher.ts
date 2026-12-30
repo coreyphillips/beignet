@@ -4834,6 +4834,13 @@ export class ChainWatcher extends EventEmitter {
 				this.observedFinalTimeouts.has(anchors)
 			)
 				return false;
+			// Another spender's marks go: a reorganisation can bring it back.
+			for (const mark of this.observedFinalTimeouts)
+				if (
+					mark.startsWith(outKey + ':') &&
+					!mark.startsWith(outKey + ':' + entry.txid + ':')
+				)
+					this.observedFinalTimeouts.delete(mark);
 			// Before the answer: the wallet host can need longer than the time
 			// between two scans, and is not asked again meanwhile (#2452).
 			this.observedFinalTimeouts.add(anchors);
