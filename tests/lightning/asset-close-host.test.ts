@@ -328,6 +328,29 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 		});
 	});
 
+	it('is asked in its turn after a close that was seen in the mempool and went away again', async () => {
+		await withPaymentsSwitch(async () => {
+			const r = await run(s, 5);
+			const { p, O, A } = r;
+			r.hosts[O].refusal = FEE;
+			expect(start(r, A).ok).to.equal(true);
+			await settleLong(p);
+			r.hosts[O].refusal = undefined;
+			const { finalObservedClose } = p.managers[O] as unknown as {
+				finalObservedClose: Map<string, unknown>;
+			};
+			finalObservedClose.set(p.id, {});
+			blocks(r, 7);
+			await settleLong(p);
+			expect(r.hosts[O].asked).to.have.length(1);
+			finalObservedClose.delete(p.id);
+			blocks(r, 1);
+			await settleLong(p);
+			expect(r.hosts[O].asked).to.have.length(2);
+			closed(r);
+		});
+	});
+
 	it("goes by the newest shutdown of a peer that changed it, and an invalid one takes nothing's place", async () => {
 		await withPaymentsSwitch(async () => {
 			const r = await run(s, 5);
@@ -412,33 +435,45 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 		});
 	});
 
-	it("a failure of the engine's own in the question is no refusal: the peer hears nothing, and the host is asked 6 blocks later", async () => {
-		await withPaymentsSwitch(async () => {
-			const r = await run(s, 5);
-			const { p, O, A } = r;
-			const { assetClose } = p.managers[O] as unknown as {
-				assetClose: { parent?(id: string): undefined };
-			};
-			assetClose.parent = (): undefined => undefined;
-			const said = (): string[] =>
-				p.link.trace().filter((m) => m.startsWith(O + ':'));
-			const before = said();
-			expect(start(r, A).ok).to.equal(true);
-			await settleLong(p);
-			expect(p.errors[O]).to.deep.equal([
-				'Funding is unavailable for cooperative close'
-			]);
-			expect(p.errors[A]).to.deep.equal([]);
-			expect(said()).to.deep.equal(before);
-			expect(closeOf(r, O)).to.equal(null);
-			expect(r.hosts[O].asked).to.deep.equal([]);
-			delete assetClose.parent;
-			blocks(r, 6);
-			await settleLong(p);
-			expect(r.hosts[O].asked).to.have.length(1);
-			closed(r);
+	for (const [what, parent, text] of [
+		[
+			'no funding',
+			(): undefined => undefined,
+			'Funding is unavailable for cooperative close'
+		],
+		[
+			'a store that throws',
+			(): undefined => {
+				throw new Error('disk I/O error');
+			},
+			'disk I/O error'
+		]
+	] as const)
+		it(`a failure of the engine's own in the question (${what}) is no refusal: the peer hears nothing, and the host is asked 6 blocks later`, async () => {
+			await withPaymentsSwitch(async () => {
+				const r = await run(s, 5);
+				const { p, O, A } = r;
+				const { assetClose } = p.managers[O] as unknown as {
+					assetClose: { parent?(id: string): undefined };
+				};
+				assetClose.parent = parent;
+				const said = (): string[] =>
+					p.link.trace().filter((m) => m.startsWith(O + ':'));
+				const before = said();
+				expect(start(r, A).ok).to.equal(true);
+				await settleLong(p);
+				expect(p.errors[O]).to.deep.equal([text]);
+				expect(p.errors[A]).to.deep.equal([]);
+				expect(said()).to.deep.equal(before);
+				expect(closeOf(r, O)).to.equal(null);
+				expect(r.hosts[O].asked).to.deep.equal([]);
+				delete assetClose.parent;
+				blocks(r, 6);
+				await settleLong(p);
+				expect(r.hosts[O].asked).to.have.length(1);
+				closed(r);
+			});
 		});
-	});
 
 	it('an answer that is not synchronous refuses, a host without the member is not asked, and an invalid destination or shutdown never reaches it', async () => {
 		await withPaymentsSwitch(async () => {

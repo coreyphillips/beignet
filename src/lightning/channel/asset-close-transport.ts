@@ -185,9 +185,10 @@ export class AssetCloseTransport {
 		{ peer: string; frames: { subtype?: number; raw: Buffer }[] }
 	>();
 	/**
-	 * The peer's `shutdown`s this side's host has not agreed to, nothing of
-	 * them on record. The peer sends its `shutdown` once a connection, so a
-	 * later start of this side takes it from here.
+	 * The peer's `shutdown`s with nothing of them on record: this side's host
+	 * has not agreed, or a splice is not over here (`retryAt` 0). The peer
+	 * sends its `shutdown` once a connection, so a later start of this side
+	 * takes it from here.
 	 */
 	private readonly refused = new Map<
 		string,
@@ -322,12 +323,19 @@ export class AssetCloseTransport {
 					refused.raw = Buffer.from(payload);
 					return true;
 				}
-				// Kept until the host agrees: a throw of `ask` asks again too.
-				this.refused.set(id, {
+				const held = {
 					peer,
 					raw: Buffer.from(payload),
 					retryAt: this.ports.height() + RETRY_BLOCKS
-				});
+				};
+				// Kept until the host agrees: a throw from here on asks again too.
+				this.refused.set(id, held);
+				// A splice brings the funding key that this side's nonce is made
+				// with, and the balances that the host is asked about.
+				if (this.parent(id)?.splicing) {
+					held.retryAt = 0;
+					return true;
+				}
 				const refusal = this.ask(id, 'peer', script, theirs);
 				if (refusal !== undefined) {
 					this.sendRefusal(id, peer, shutdownDigest(payload), refusal);
@@ -411,10 +419,14 @@ export class AssetCloseTransport {
 			}
 		for (const [id, at] of this.retryAt)
 			if (height >= at) this.retryAt.delete(id);
-		// Not while a splice or a conversion has the channel. The first question,
-		// at the peer's `shutdown`, does not wait for its end.
+		// Not while a splice or a conversion has the channel, or a close that was
+		// seen and may go away again.
 		for (const [id, { peer, raw, retryAt }] of [...this.refused])
-			if (height >= retryAt && !this.ports.busy(id)) {
+			if (
+				height >= retryAt &&
+				!this.ports.busy(id) &&
+				this.ports.peer(id) === peer
+			) {
 				this.refused.delete(id);
 				this.shutdown(peer, id, raw);
 			}
@@ -432,7 +444,15 @@ export class AssetCloseTransport {
 	 */
 	wake(id: string): void {
 		try {
-			this.advance(id);
+			const held = this.refused.get(id);
+			if (
+				held?.retryAt === 0 &&
+				this.ports.peer(id) === held.peer &&
+				!this.parent(id)?.splicing
+			) {
+				this.refused.delete(id);
+				this.shutdown(held.peer, id, held.raw);
+			} else this.advance(id);
 		} catch (error) {
 			this.ports.report(id, errorText(error));
 		}
