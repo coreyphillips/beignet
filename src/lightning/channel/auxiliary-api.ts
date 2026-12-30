@@ -120,10 +120,11 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 		// on regtest in both directions.
 		'assetConversion:v1'
 	] as const),
-	// Built, and not yet run against a wallet host on regtest.
+	// Built, and not yet a surface.
 	declared: Object.freeze([
 		// The cooperative close of an asset channel of the private splice
-		// profile (#2226): IAssetCloseHost.
+		// profile (#2226): IAssetCloseHost. It has run against a wallet host
+		// on regtest.
 		'assetClose:v1'
 	] as const)
 });

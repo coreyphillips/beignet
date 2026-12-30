@@ -568,6 +568,15 @@ export interface IChainWatcherChannelManager {
 		outpoint: string,
 		spender: () => Promise<Buffer>
 	): Promise<void>;
+	/**
+	 * The part of `endAssetAnchorGroups` that ends an agreed asset close, for
+	 * a spend whose anchor groups this node's anchor claim ends (#2283).
+	 */
+	endAssetClose?(
+		id: string,
+		outpoint: string,
+		spender: () => Promise<Buffer>
+	): Promise<void>;
 	beginFinalFundingObservation?(
 		id: string,
 		txid: string,
@@ -4799,44 +4808,58 @@ export class ChainWatcher extends EventEmitter {
 		let expectedSpender = this.expectedSpenderFor(watched);
 		// #2187 Step 6d (3.1 with v1.1 NIT-4): a spend of a final funding
 		// outpoint 6 deep, read at the tip this scan began at, ends the
-		// anchor groups of its commitments, once an outpoint a process: the
+		// anchor groups of its commitments, once a spender a process: the
 		// expected spender, a successor, and a close whose claims hold no
 		// anchor claim of this node's (one that does ends them itself). A
 		// throw is reported once and tried again at the next block. True
-		// when the scan is superseded.
-		const endAnchorGroups = async (entry: {
-			txid: string;
-			height: number;
-		}): Promise<boolean> => {
-			const anchors = outKey + ':anchors';
+		// when the scan is superseded. `anchored` is a close whose groups end
+		// with this node's claim: only an agreed asset close ends here (#2283).
+		const endAnchorGroups = async (
+			entry: {
+				txid: string;
+				height: number;
+			},
+			anchored = false
+		): Promise<boolean> => {
+			const anchors =
+				outKey + ':' + entry.txid + (anchored ? ':close' : ':anchors');
+			const end = anchored ? 'endAssetClose' : 'endAssetAnchorGroups';
 			if (superseded()) return true;
 			if (
 				watched.finalFundingValueSat === undefined ||
-				!this.channelManager.endAssetAnchorGroups ||
+				!this.channelManager[end] ||
 				entry.height <= 0 ||
 				this.currentBlockHeight - entry.height < ASSET_FAIL_BACK_DEPTH ||
 				scanObservation !== this.tipObservation ||
 				this.observedFinalTimeouts.has(anchors)
 			)
 				return false;
+			// Another spender's marks go: a reorganisation can bring it back.
+			for (const mark of this.observedFinalTimeouts)
+				if (
+					mark.startsWith(outKey + ':') &&
+					!mark.startsWith(outKey + ':' + entry.txid + ':')
+				)
+					this.observedFinalTimeouts.delete(mark);
+			// Before the answer: the wallet host can need longer than the time
+			// between two scans, and is not asked again meanwhile (#2452).
+			this.observedFinalTimeouts.add(anchors);
 			try {
-				await this.channelManager.endAssetAnchorGroups(
+				await this.channelManager[end]!(
 					idHex,
 					outKey,
 					(): Promise<Buffer> =>
 						this.getHistoryTransaction(entry.txid, entry.height)
 				);
 			} catch (err) {
-				if (superseded()) return true;
+				if (!this.isCurrentGeneration(generation)) return true;
+				this.observedFinalTimeouts.delete(anchors);
 				if (!this.anchorEndFaults.has(anchors)) {
 					this.anchorEndFaults.add(anchors);
 					this.emitError(err instanceof Error ? err : new Error(String(err)));
 				}
-				return false;
 			}
-			if (superseded()) return true;
-			this.observedFinalTimeouts.add(anchors);
-			return false;
+			return superseded();
 		};
 
 		for (const entry of history) {
@@ -4962,8 +4985,8 @@ export class ChainWatcher extends EventEmitter {
 				// node's (no output of its own, or a builder that throws) ends
 				// the outpoint's groups here, after the claims. A final watch
 				// only (diff review NOTE-5).
-				if (!anchored && watched.finalFundingValueSat !== undefined)
-					await endAnchorGroups(entry);
+				if (watched.finalFundingValueSat !== undefined)
+					await endAnchorGroups(entry, anchored);
 			}
 			return;
 		}

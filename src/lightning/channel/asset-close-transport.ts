@@ -20,6 +20,7 @@ import {
 import { MessageType } from '../message/types';
 import {
 	assetCloseFunding,
+	readPeerAssetShutdown,
 	type IAssetCloseAgreed,
 	type IAssetCloseFunding
 } from '../storage/asset-close';
@@ -28,10 +29,13 @@ import { finalNetworkOf } from '../storage/final-wallet-network';
 import {
 	ASSET_CLOSE_MAX_FEERATE,
 	ASSET_CLOSE_MIN_FEERATE,
+	assetCloseFacts,
 	prepareAssetCloseAgreement
 } from './asset-close-agreement';
 import type {
 	IAssetCloseBitcoin,
+	IAssetCloseCheckBitcoin,
+	IAssetCloseCheckContext,
 	IAssetCloseContext,
 	IAssetCloseHost,
 	IAssetCloseParent
@@ -39,6 +43,7 @@ import type {
 import type { AssetOpenPair } from './asset-opening-provider';
 import { refusalReason } from './asset-splice-update-transport';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
+import { isValidShutdownScript } from './validation';
 
 /** The phases one side waits for, in order. */
 type Phase =
@@ -60,7 +65,9 @@ const EARLY_FRAMES = 8;
 export const ASSET_CLOSE_TEXTS = {
 	unsupported:
 		'Asset channel needs a connected peer and wallets that close asset channels cooperatively. Force close it instead',
-	splice: 'Asset close refused: a splice of the channel is in flight'
+	splice: 'Asset close refused: a splice of the channel is in flight',
+	/** Before the host's text, when it refuses the peer's `shutdown`. */
+	peer: 'Asset close that the peer asked for was refused: '
 } as const;
 
 export interface IAssetClosePorts {
@@ -119,6 +126,36 @@ const u64 = (n: bigint): Buffer => {
 	b.writeBigUInt64BE(n);
 	return b;
 };
+/** What a refusal of a `shutdown` names: no attempt exists yet. */
+const shutdownDigest = (shutdown: Buffer): Buffer =>
+	sha256(Buffer.concat([Buffer.from('asset-close-shutdown/v1\0'), shutdown]));
+const parentState = (now: IAssetCloseFunding): IAssetCloseParent => ({
+	oldOutpoint: {
+		hash: Buffer.from(now.hash),
+		index: now.funding.fundingOutputIndex
+	},
+	stateNumber: BigInt(now.stateNumber),
+	...(now.priorDigest && {
+		priorDigest: Buffer.from(now.priorDigest, 'hex')
+	})
+});
+/** The facts of a close that the channel's own state gives. */
+const channelFacts = (
+	parent: IAssetCloseFunding
+): Omit<IAssetCloseBitcoin, 'scripts' | 'feeratePerKw'> => ({
+	fundingKeys: pair(
+		parent.isInitiator,
+		Buffer.from(parent.funding.localFundingPubkey, 'hex'),
+		Buffer.from(parent.funding.remoteFundingPubkey, 'hex')
+	),
+	fundingRoot: Buffer.from(parent.fundingRoot, 'hex'),
+	fundingSats: BigInt(parent.value),
+	balances: pair(
+		parent.isInitiator,
+		parent.localBalanceMsat / 1000n,
+		parent.remoteBalanceMsat / 1000n
+	)
+});
 
 /**
  * The cooperative close of an asset channel of the private splice profile
@@ -147,6 +184,15 @@ export class AssetCloseTransport {
 		string,
 		{ peer: string; frames: { subtype?: number; raw: Buffer }[] }
 	>();
+	/**
+	 * The peer's `shutdown`s this side's host has not agreed to, nothing of
+	 * them on record. The peer sends its `shutdown` once a connection, so a
+	 * later start of this side takes it from here.
+	 */
+	private readonly refused = new Map<
+		string,
+		{ peer: string; raw: Buffer; retryAt: number }
+	>();
 	/** Signature objects arriving for the fixed close. */
 	private readonly finals = new Map<string, AssetOpenObjectReceiver>();
 	/** Channels with a close on record and not yet signed by both. */
@@ -169,8 +215,31 @@ export class AssetCloseTransport {
 		return this.runtime.storage;
 	}
 
-	/** Throws when a local close cannot start. HTLCs and a round only delay one. */
-	assertCanStart(id: string): void {
+	/**
+	 * Throws when a local close cannot start, or when its host refuses it.
+	 * HTLCs and a round only delay one.
+	 */
+	assertCanStart(id: string, script: Buffer): void {
+		this.assertStartable(id);
+		const close = this.store.loadFinalSimpleClose(id);
+		// Once an address of this side is on record, no other is taken. The
+		// peer's `shutdown` alone can be there while a round is under way.
+		if (close?.localShutdown || close?.requestedScript) return;
+		if (!isValidShutdownScript(script, true, false))
+			throw new Error('Invalid local asset close destination');
+		const theirs = close?.peerShutdown
+			? Buffer.from(close.peerShutdown, 'hex')
+			: this.refused.get(id)?.raw;
+		const refusal = this.ask(
+			id,
+			'local',
+			script,
+			theirs && readPeerAssetShutdown(id, theirs).scriptPubkey
+		);
+		if (refusal !== undefined) throw new Error(refusal);
+	}
+
+	private assertStartable(id: string): void {
 		if (!this.ports.peer(id)) throw new Error(ASSET_CLOSE_TEXTS.unsupported);
 		if (this.ports.splicing(id) || this.parent(id)?.splicing)
 			throw new Error(ASSET_CLOSE_TEXTS.splice);
@@ -178,13 +247,58 @@ export class AssetCloseTransport {
 			throw new Error('Asset close is waiting for verified live funding');
 	}
 
+	/** Records the close `assertCanStart` allowed. */
 	start(id: string, script: Buffer): void {
-		this.assertCanStart(id);
+		this.assertStartable(id);
 		this.store.assetCloseStep(id, this.runtime.root, (close) =>
-			close.shutdown({ script, start: true })
+			close.shutdown({
+				script,
+				start: true,
+				message: this.refused.get(id)?.raw
+			})
 		);
 		this.retryAt.delete(id);
 		this.recorded(id);
+	}
+
+	/** Why the host refuses a close, if it does. A throw is the engine's own. */
+	private ask(
+		id: string,
+		startedBy: 'local' | 'peer',
+		ours: Buffer,
+		theirs?: Buffer
+	): string | undefined {
+		const { host } = this;
+		if (typeof host.checkClose !== 'function') return undefined;
+		const parent = this.parent(id);
+		if (!parent)
+			throw new Error('Funding is unavailable for cooperative close');
+		const first = parent.isInitiator;
+		const ctx: IAssetCloseCheckContext = {
+			...parentState(parent),
+			channelId: id,
+			peer: this.ports.knownPeer(id)!,
+			isInitiator: first,
+			walletGeneration: 5,
+			startedBy
+		};
+		const bitcoin: IAssetCloseCheckBitcoin = {
+			...channelFacts(parent),
+			scripts: pair(first, Buffer.from(ours), theirs),
+			feeratePerKw: this.feerate()
+		};
+		let answer: unknown;
+		try {
+			answer = host.checkClose(ctx, bitcoin);
+		} catch (error) {
+			return errorText(error) || 'Asset close refused by its host';
+		}
+		if (answer === undefined) return undefined;
+		// A promise's later rejection must not go unhandled.
+		const then = (answer as { then?: unknown } | null)?.then;
+		if (typeof then === 'function')
+			then.call(answer, undefined, (): void => undefined);
+		return 'Asset close check must be synchronous';
 	}
 
 	/** The peer's `shutdown`. False when this side does not negotiate the close. */
@@ -199,11 +313,30 @@ export class AssetCloseTransport {
 			);
 		}
 		try {
+			const { script } = this.ports.terms();
+			if (!this.store.loadFinalSimpleClose(id)) {
+				const theirs = readPeerAssetShutdown(id, payload).scriptPubkey;
+				const refused = this.refused.get(id);
+				if (refused) {
+					// Sent again on one connection: `block` asks about the newest.
+					refused.raw = Buffer.from(payload);
+					return true;
+				}
+				// Kept until the host agrees: a throw of `ask` asks again too.
+				this.refused.set(id, {
+					peer,
+					raw: Buffer.from(payload),
+					retryAt: this.ports.height() + RETRY_BLOCKS
+				});
+				const refusal = this.ask(id, 'peer', script, theirs);
+				if (refusal !== undefined) {
+					this.sendRefusal(id, peer, shutdownDigest(payload), refusal);
+					throw new Error(ASSET_CLOSE_TEXTS.peer + refusal);
+				}
+				this.refused.delete(id);
+			}
 			this.store.assetCloseStep(id, this.runtime.root, (close) =>
-				close.shutdown({
-					script: this.ports.terms().script,
-					message: payload
-				})
+				close.shutdown({ script, message: payload })
 			);
 			this.recorded(id);
 		} catch (error) {
@@ -213,6 +346,7 @@ export class AssetCloseTransport {
 	}
 
 	private recorded(id: string): void {
+		this.refused.delete(id);
 		this.ports.closing(id);
 		this.wake(id);
 	}
@@ -253,6 +387,8 @@ export class AssetCloseTransport {
 			if (offer.peer === peer) this.offers.delete(id);
 		for (const [id, early] of this.early)
 			if (early.peer === peer) this.early.delete(id);
+		for (const [id, refused] of this.refused)
+			if (refused.peer === peer) this.refused.delete(id);
 		for (const id of [...this.told, ...this.signed, ...this.finals.keys()])
 			if (this.ports.knownPeer(id) === peer) {
 				this.told.delete(id);
@@ -275,6 +411,13 @@ export class AssetCloseTransport {
 			}
 		for (const [id, at] of this.retryAt)
 			if (height >= at) this.retryAt.delete(id);
+		// Not while a splice or a conversion has the channel. The first question,
+		// at the peer's `shutdown`, does not wait for its end.
+		for (const [id, { peer, raw, retryAt }] of [...this.refused])
+			if (height >= retryAt && !this.ports.busy(id)) {
+				this.refused.delete(id);
+				this.shutdown(peer, id, raw);
+			}
 		for (const id of [...this.open]) {
 			// An unanswered signature goes again: the acceptor may have failed
 			// on it, and answers a repeat with what it answered before.
@@ -331,17 +474,18 @@ export class AssetCloseTransport {
 		}
 		if (this.retryAt.has(id)) return;
 		const header = Buffer.concat([randomBytes(32), Buffer.alloc(4)]);
-		header.writeUInt32BE(
-			Math.min(
-				ASSET_CLOSE_MAX_FEERATE,
-				Math.max(
-					ASSET_CLOSE_MIN_FEERATE,
-					Math.ceil(this.ports.terms().feeratePerKw)
-				)
-			),
-			32
-		);
+		header.writeUInt32BE(this.feerate(), 32);
 		this.begin(id, peer, close, parent, header);
+	}
+
+	private feerate(): number {
+		return Math.min(
+			ASSET_CLOSE_MAX_FEERATE,
+			Math.max(
+				ASSET_CLOSE_MIN_FEERATE,
+				Math.ceil(this.ports.terms().feeratePerKw)
+			)
+		);
 	}
 
 	private parent(id: string): IAssetCloseFunding | undefined {
@@ -390,16 +534,6 @@ export class AssetCloseTransport {
 				offered.subarray(0, LAYOUT_HEADER)
 			])
 		);
-		const at = (now: IAssetCloseFunding): IAssetCloseParent => ({
-			oldOutpoint: {
-				hash: Buffer.from(now.hash),
-				index: now.funding.fundingOutputIndex
-			},
-			stateNumber: BigInt(now.stateNumber),
-			...(now.priorDigest && {
-				priorDigest: Buffer.from(now.priorDigest, 'hex')
-			})
-		});
 		const s: ISession = {
 			id,
 			peer,
@@ -407,7 +541,7 @@ export class AssetCloseTransport {
 			isInitiator: first,
 			height: this.ports.height(),
 			ctx: {
-				...at(parent),
+				...parentState(parent),
 				channelId: id,
 				peer,
 				attempt: Buffer.from(attempt),
@@ -416,22 +550,11 @@ export class AssetCloseTransport {
 				currentParent: () => {
 					if (this.sessions.get(id) !== s) return undefined;
 					const now = this.parent(id);
-					return now && this.drained(id, now) ? at(now) : undefined;
+					return now && this.drained(id, now) ? parentState(now) : undefined;
 				}
 			},
 			facts: {
-				fundingKeys: pair(
-					first,
-					Buffer.from(parent.funding.localFundingPubkey, 'hex'),
-					Buffer.from(parent.funding.remoteFundingPubkey, 'hex')
-				),
-				fundingRoot: Buffer.from(parent.fundingRoot, 'hex'),
-				fundingSats: BigInt(parent.value),
-				balances: pair(
-					first,
-					parent.localBalanceMsat / 1000n,
-					parent.remoteBalanceMsat / 1000n
-				),
+				...channelFacts(parent),
 				scripts: [
 					decodeShutdownMessage(shutdowns[0]).scriptPubkey,
 					decodeShutdownMessage(shutdowns[1]).scriptPubkey
@@ -467,7 +590,9 @@ export class AssetCloseTransport {
 		// Each layout has its own attempt. An agreed one is not negotiated again.
 		if (this.agreedTo(s.id, s.attempt))
 			throw new Error('Asset close layout was already agreed');
-		const mine = Buffer.from(await host.proposeClose(s.ctx));
+		const mine = Buffer.from(
+			await host.proposeClose(s.ctx, assetCloseFacts(s.facts))
+		);
 		this.alive(s);
 		let theirs: Buffer;
 		if (first) {
@@ -646,13 +771,11 @@ export class AssetCloseTransport {
 				if (this.offers.get(id)?.attempt.equals(f.attempt))
 					this.offers.delete(id);
 				const s = this.current(id, f.attempt);
-				if (s)
-					this.fail(
-						s,
-						new Error(
-							'Asset close refused by the peer: ' + declineReason(f.bytes)
-						)
-					);
+				const refusal =
+					'Asset close refused by the peer: ' + declineReason(f.bytes);
+				if (s) this.fail(s, new Error(refusal));
+				else if (this.unanswered(id)?.equals(f.attempt))
+					this.ports.report(id, refusal);
 			} else if (f.phase === 'layout' && !this.parent(id)?.isInitiator)
 				this.offer(id, peer, f);
 			else this.negotiated(id, f);
@@ -661,6 +784,14 @@ export class AssetCloseTransport {
 			if (s) this.refuse(s, error);
 			else this.ports.report(id, errorText(error));
 		}
+	}
+
+	/** What the peer's refusal of this side's `shutdown` names, until it answers. */
+	private unanswered(id: string): Buffer | undefined {
+		const close = this.store.loadFinalSimpleClose(id);
+		return close?.localShutdown && !close.peerShutdown
+			? shutdownDigest(Buffer.from(close.localShutdown, 'hex'))
+			: undefined;
 	}
 
 	private current(id: string, attempt: Buffer): ISession | undefined {
@@ -747,17 +878,26 @@ export class AssetCloseTransport {
 
 	/** End a negotiation and tell the peer why. */
 	private refuse(s: ISession, error: unknown): void {
-		const reason = refusalReason(errorText(error));
 		if (this.ports.peer(s.id) === s.peer)
-			this.sendFrame(s.id, s.peer, {
-				phase: 'layout_refused',
-				attempt: s.attempt,
-				digest: s.attempt,
-				total: reason.length,
-				offset: 0,
-				bytes: reason
-			});
+			this.sendRefusal(s.id, s.peer, s.attempt, error);
 		this.fail(s, error);
+	}
+
+	private sendRefusal(
+		id: string,
+		peer: string,
+		attempt: Buffer,
+		error: unknown
+	): void {
+		const reason = refusalReason(errorText(error));
+		this.sendFrame(id, peer, {
+			phase: 'layout_refused',
+			attempt,
+			digest: attempt,
+			total: reason.length,
+			offset: 0,
+			bytes: reason
+		});
 	}
 
 	private fail(s: ISession, error: unknown): void {
