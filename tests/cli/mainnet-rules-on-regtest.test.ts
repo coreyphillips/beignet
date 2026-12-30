@@ -16,6 +16,10 @@ import { BeignetNode } from '../../src/cli/beignet-node';
 import { resolveConfig } from '../../src/cli/config';
 import { startDaemon } from '../../src/cli/daemon';
 import { daemonOptions } from '../../src/cli/daemon-options';
+import {
+	EXTENSION_API_VERSION,
+	type IExtensionAttachment
+} from '../../src/cli/extension';
 import type { BeignetConfig } from '../../src/cli/types';
 import { bip32RootFromSeed } from '../../src/lightning/keys/wallet-keys';
 import { bindFinalDaemonView } from '../../src/lightning/storage/final-daemon-admission';
@@ -109,6 +113,29 @@ describe('mainnetRulesOnRegtest', function () {
 			});
 			expect(rulesOf(again), String(option)).to.deep.equal(everywhere(on));
 			await nodes.pop()!.destroy();
+		}
+	});
+
+	it('is what an extension hears from canProveBlocks, already in bind', async (): Promise<void> => {
+		for (const on of [false, true]) {
+			const heard: boolean[] = [];
+			await open({
+				dataDir: s.dir(),
+				...(on && { mainnetRulesOnRegtest: true }),
+				extensions: [
+					{
+						id: 'host',
+						version: '1.0.0',
+						api: EXTENSION_API_VERSION,
+						attach: (): IExtensionAttachment => ({
+							bind: (node): void => {
+								heard.push(node.canProveBlocks());
+							}
+						})
+					}
+				]
+			});
+			expect(heard).to.deep.equal([on]);
 		}
 	});
 

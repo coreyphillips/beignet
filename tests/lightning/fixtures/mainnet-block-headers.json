@@ -1,5 +1,5 @@
 {
-	"source": "The Bitcoin main chain, read on 2026-12-27 from the public block explorer blockstream.info (/api/blocks/<height>, /api/block/<hash>/header, /api/tx/<txid>/merkle-proof). The last hash and the branch read the same at mempool.space.",
+	"source": "The Bitcoin main chain, read on 2026-12-27 from the public block explorer blockstream.info (/api/blocks/<height>, /api/block/<hash>/header, /api/tx/<txid>/merkle-proof). The last hash and the branch read the same at mempool.space. Block 711,648 was read on 2026-12-30 and is the same at both; of the difficulties since 709,632 (mempool.space, /api/v1/mining/difficulty-adjustments) its is the least.",
 	"firstHeight": 981710,
 	"headers": [
 		"00e0ff3f9a279d026d1da9b0f6575929edd94f83963802882f1c00000000000000000000f6e850186c0ee121fe7bf528ae922844ffc3bc181851422643df342d8d2a4ecc9ff62f6b0917021743099016",
@@ -213,5 +213,6 @@
 			"1dbb9c53705150c874f15f88b808479c118c8b65c25c76261fbf523304a66ac5"
 		]
 	},
-	"headerOf697535": "04000020ae955920f2bb9c75106ac82f38b9ff7a2911a664a0a50000000000000000000088a9b650cb868224ee5f24c4de5a3b2ff7607f00f1929b873af73c03bf2e88c8a35526610b1812175e3ea814"
+	"headerOf697535": "04000020ae955920f2bb9c75106ac82f38b9ff7a2911a664a0a50000000000000000000088a9b650cb868224ee5f24c4de5a3b2ff7607f00f1929b873af73c03bf2e88c8a35526610b1812175e3ea814",
+	"headerOf711648": "04008020986b3d1bf30e7ef20a0ba4ae55347d52a05da6431f8701000000000000000000562a2c0e5f514e29e058055f27384159954fa52fd81d161aa35dc206674a7ca9305aa361139a0c1705c17383"
 }

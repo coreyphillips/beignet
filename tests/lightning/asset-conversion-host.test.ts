@@ -301,6 +301,7 @@ describe('What the build names (#2151 step 3b, section 1, and Step 8)', () => {
 			'createInvoice:assetInvoice',
 			// #2403: a final wallet's start asks for its extension.
 			'finalProviderRequired:v1',
+			'proveBlocks:v1',
 			'dualFunding:v1',
 			'assetSplice:v1',
 			'assetSpliceRecovery:v1',
