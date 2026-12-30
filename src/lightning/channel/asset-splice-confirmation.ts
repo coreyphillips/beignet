@@ -15,6 +15,7 @@ import {
 	underMainnetRules
 } from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
+import { AssetHostVerify } from './asset-host-verify';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import {
 	AssetSpliceLock,
@@ -43,9 +44,9 @@ export interface IAssetSpliceConfirmation {
 	currentLock(): IWalletSpliceLock | undefined;
 }
 export interface IAssetSpliceConfirmationProvider {
-	/** Check the splice's funding at its block. Asked at each observation until a close of the channel is 6 deep and no import or retraction is owed. A throw is a refusal, asked again at the next observation; one whose `code` is `ERR_BEIGNET_LN_RECOVERY`, or whose message names it, is final for the channel in this process: it is reported once and no splice of the channel is verified again (#2319). */
+	/** Check the splice's funding at its block. Asked at each observation until a close of the channel is 6 deep and no import or retraction is owed, but not again while it works: its answer is the newest observation's that finds the splice in that block. A throw is a refusal, asked again at the next observation, or at once if a new tip came during the call; one whose `code` is `ERR_BEIGNET_LN_RECOVERY`, or whose message names it, is final for the channel in this process: it is reported once and no splice of the channel is verified again (#2319). */
 	verifySpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
-	/** At adoption: import the splice's confirmed proofs at the lock block. An answer means the import is done. It is asked again on each start, and at later observations until it answers in this process, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because a newer observation ended the context's `currentLock()` during the call, is asked again at once by that observation, a bounded number of times, or once an asset update in progress ends (#2344). */
+	/** At adoption: import the splice's confirmed proofs at the lock block. An answer means the import is done. It is asked again on each start, and at later observations until it answers in this process, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because a newer observation ended the context's `currentLock()` during the call, is asked again at once by that observation, a bounded number of times, or once an asset update in progress ends (#2344). One ends it that finds the splice's output spent, or unspent again; after a tip not known to build on the last, or an observation that no longer finds the splice in the block, it answers nothing until one does; the others leave it, however long the call takes. A host that looks at it and writes in the same turn never has to undo the write itself: `retractSpliceFunding` follows if the splice has left the block. */
 	confirmSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 	retractSpliceFunding(ctx: IAssetSpliceConfirmation): Promise<void>;
 }
@@ -99,6 +100,9 @@ interface Entry {
 	anchored?: { blockHash: string; height: number };
 	/** Whether the last scan found the splice's output unspent, so any close still recorded for the channel is stale (#2319). */
 	unspent?: boolean;
+	/** How often a scan found that otherwise than the one before. */
+	turns: number;
+	hostVerify: AssetHostVerify;
 	/** The highest tip an observation came at (#2417): a lower one is a lagging server's. At a start, the tip our own lock saw. */
 	tip: number;
 	/** The last tip that found the splice on our lock's block at the lock's depth, or at a start the tip our own lock saw. */
@@ -116,7 +120,7 @@ interface Entry {
 	imported?: string;
 	retracted?: string;
 	sent?: string;
-	/** The import in flight, and the asks its burst of crossing observations made, this one included (#2344). */
+	/** The import, out or answered, and the asks its burst of crossing observations made, this one included (#2344). */
 	importing?: { block: string; pending: Promise<void>; attempt: number };
 }
 const key = (channel: string, txid: string) => channel + '/' + txid;
@@ -279,6 +283,8 @@ export class AssetSpliceConfirmationCoordinator {
 			parent,
 			parentFunding: e.parent.funding,
 			ticket: 0,
+			turns: 0,
+			hostVerify: new AssetHostVerify(),
 			tip: 0,
 			sighting: 0,
 			lock: new AssetSpliceLock(
@@ -311,13 +317,19 @@ export class AssetSpliceConfirmationCoordinator {
 					}
 				},
 				async (_terms, anchor) => {
-					const sample = entry.sample;
-					if (!sample?.current())
-						throw new Error('Asset splice chain observation expired');
-					await this.verifyFunding(
-						this.context(entry, anchor.blockHash, sample.height)
-					);
-					if (!sample.current())
+					const { sample, ticket } = entry;
+					if (
+						!sample?.current() ||
+						!(await entry.hostVerify.hear(
+							anchor.blockHash,
+							sample.tip,
+							(): boolean => ticket === entry.ticket && sample.current(),
+							(stands): Promise<void> =>
+								this.verifyFunding(
+									this.context(entry, anchor.blockHash, sample.height, stands)
+								)
+						))
+					)
 						throw new Error('Asset splice chain observation expired');
 				},
 				() => !this.store.assetSpliceUpdateHead(id).inProgress
@@ -452,10 +464,12 @@ export class AssetSpliceConfirmationCoordinator {
 					!!this.checking?.(id, txid + ':' + e.terms.outputIndex))
 		};
 	}
+	/** Its lock answers while the call `stands`, by default (a retraction) until the next observation. */
 	private context(
 		e: Entry,
 		blockHash: string,
-		blockHeight: number
+		blockHeight: number,
+		stands?: () => boolean
 	): IAssetSpliceConfirmation {
 		const t = e.terms,
 			ticket = e.ticket;
@@ -471,13 +485,16 @@ export class AssetSpliceConfirmationCoordinator {
 			blockHeight,
 			currentLock: () => {
 				if (
-					e.ticket !== ticket ||
-					this.entries.get(key(t.channelId, t.txid)) !== e ||
-					(e.sample && !e.sample.current())
+					!(stands
+						? stands()
+						: e.ticket === ticket && (!e.sample || e.sample.current())) ||
+					this.entries.get(key(t.channelId, t.txid)) !== e
 				)
 					return;
 				const h = e.lock.state(),
 					local = this.localBlock(e);
+				// Also when the splice is in the call's block again: it is taken back.
+				if (stands && h.needsReconciliation) return;
 				return {
 					...identity,
 					...(local && { localBlockHash: local.blockHash }),
@@ -607,9 +624,9 @@ export class AssetSpliceConfirmationCoordinator {
 			if (active) {
 				try {
 					await active.pending;
-					// The host answered. This observation began during the call and
-					// waited for it, so if it is still the newest and current, it
-					// lands that answer below rather than asking again (#2344).
+					// The host answered, and nothing landed that yet. If this
+					// observation is still the newest and current, it does so below
+					// rather than asking again (#2344).
 					answered = true;
 				} catch (error) {
 					// Refused only because a newer observation ended the call's
@@ -633,16 +650,27 @@ export class AssetSpliceConfirmationCoordinator {
 			}
 			if (e.imported !== local.blockHash) {
 				if (!answered) {
+					const { turns } = e;
 					const pending = this.walletAction(
 						'confirmSpliceFunding',
-						this.context(e, local.blockHash, local.height)
+						this.context(
+							e,
+							local.blockHash,
+							local.height,
+							// Whatever began since, while the splice is known to be there.
+							(): boolean =>
+								e.anchored?.blockHash === local.blockHash &&
+								e.absent === undefined &&
+								e.turns === turns
+						)
 					);
 					const task = { block: local.blockHash, pending, attempt };
 					e.importing = task;
 					try {
 						await pending;
-					} finally {
+					} catch (error) {
 						if (e.importing === task) e.importing = undefined;
+						throw error;
 					}
 				}
 				if (
@@ -701,7 +729,11 @@ export class AssetSpliceConfirmationCoordinator {
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !current()) return;
-		if (unspent !== undefined) e.unspent = unspent;
+		if (unspent !== undefined && unspent !== e.unspent) {
+			e.unspent = unspent;
+			e.turns++;
+			e.hostVerify.end();
+		}
 		const tip = seenAt ?? e.tip;
 		const lower = tip < e.tip;
 		if (!lower) e.tip = tip;

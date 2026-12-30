@@ -488,11 +488,11 @@ export interface IAssetConversionHost {
 		indices: number[],
 		prevouts: { scripts: Buffer[]; values: bigint[] }
 	): Promise<Buffer[][]>;
-	/** #2151 Step 5a: the host's check of a released candidate at the terms' lock depth, before this side's splice_locked. A throw is a refusal; it is asked again at the next observation. */
+	/** #2151 Step 5a: the host's check of a released candidate at the terms' lock depth, before this side's splice_locked. It is not asked again while it works: its answer is the newest observation's that finds the candidate in that block. A throw is a refusal; it is asked again at the next observation, or at once if a new tip came during the call. */
 	verifyConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
-	/** At adoption: to an asset, import the candidate's confirmed proofs; to bitcoin, confirm the buyer's withdrawal receipts. Called again on each start until the engine records it, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because newer observations ended the context's `currentLock()` during the call, is asked again at once, a bounded number of times (#2312). */
+	/** At adoption: to an asset, import the candidate's confirmed proofs; to bitcoin, confirm the buyer's withdrawal receipts. Called again on each start until the engine records it, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because newer observations ended the context's `currentLock()` during the call, is asked again at once, a bounded number of times (#2312). What ends it is as for `confirmSpliceFunding`. */
 	confirmConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
