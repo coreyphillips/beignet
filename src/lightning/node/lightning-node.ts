@@ -647,6 +647,11 @@ import {
 } from '../chain/types';
 import { ChainMonitor } from '../chain/chain-monitor';
 import type { ElectrumBackend } from '../chain/electrum-backend';
+import {
+	noBlockProofs,
+	type BlockAnswer,
+	type IBlockQuestion
+} from '../chain/block-proof';
 import type { IWatchtowerStore, IJusticeContext } from '../watchtower';
 import { WatchtowerClient, chainHashForNetwork } from '../watchtower';
 import {
@@ -46154,6 +46159,30 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			throw new Error('direct funding needs a chain backend');
 		}
 		return this._chainBackend;
+	}
+
+	// ─────────────── Blocks the wallet host asks about ───────────────
+
+	/**
+	 * Whether `proveBlocks` proves anything on this node. It asks no server and
+	 * stays the same while the node runs, from an extension's `bind` on.
+	 */
+	canProveBlocks(): boolean {
+		return this._chainBackend?.provesBlocks?.() ?? false;
+	}
+
+	/**
+	 * Whether each block is in the chain the wallet follows, by the work and the
+	 * links of its headers. For a wallet host that has a transaction and its
+	 * branch in a proof of its own: it checks both itself and asks for the block.
+	 *
+	 * One answer for each block, in the order asked. No server makes it reject.
+	 * Only `wrong` speaks against a block: `unavailable` says nothing of it.
+	 */
+	async proveBlocks(blocks: readonly IBlockQuestion[]): Promise<BlockAnswer[]> {
+		return (
+			(await this._chainBackend?.proveBlocks?.(blocks)) ?? noBlockProofs(blocks)
+		);
 	}
 
 	// ─────────────── Swap provider foundations (issue #737) ───────────────

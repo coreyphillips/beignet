@@ -56,7 +56,7 @@ const targetOf = (bits: number): bigint =>
 		: BigInt(bits & 0x7fffff) << BigInt(8 * ((bits >>> 24) - 3));
 
 /** A header that claims at least the floor's work and has the work it claims. */
-function checkedHeader(hex: unknown, floor: number): Block {
+export function checkedHeader(hex: unknown, floor: number): Block {
 	if (typeof hex !== 'string' || !/^[0-9a-f]{160}$/.test(hex))
 		throw new Error('Invalid asset splice block header');
 	const block = Block.fromHex(hex);
@@ -68,8 +68,16 @@ function checkedHeader(hex: unknown, floor: number): Block {
 	return block;
 }
 
+/** The wallet's tip, which passes the same rules. */
+export function acceptedBlock(tip: IHeader, floor: number): Block {
+	const block = checkedHeader(tip.hex, floor);
+	if (block.getId() !== tip.hash)
+		throw new Error('Asset splice tip hash disagrees with the accepted header');
+	return block;
+}
+
 /** The headers of a list: one text, or an array since protocol 1.6. */
-function headersIn(answer: unknown, asked: number): unknown[] {
+export function headersIn(answer: unknown, asked: number): unknown[] {
 	const { hex, headers } = answer as { hex?: unknown; headers?: unknown };
 	const list =
 		typeof hex === 'string' && hex.length % 160 === 0
@@ -78,6 +86,32 @@ function headersIn(answer: unknown, asked: number): unknown[] {
 	if (!Array.isArray(list) || list.length > asked)
 		throw new Error('Invalid asset splice block header');
 	return list;
+}
+
+/**
+ * Adds headers to those from the height `first` on. Each is linked to the one
+ * before, and the tip's is the tip.
+ */
+export function appendHeaders(
+	blocks: Block[],
+	headers: unknown[],
+	first: number,
+	tip: IHeader,
+	floor: number
+): void {
+	for (const hex of headers) {
+		const block = checkedHeader(hex, floor);
+		const before = blocks.at(-1);
+		if (before && !block.prevHash!.equals(before.getHash()))
+			throw new Error(
+				'Asset splice funding block is outside the accepted header chain'
+			);
+		if (first + blocks.length === tip.height && block.getId() !== tip.hash)
+			throw new Error(
+				'Serving peer does not corroborate the accepted splice tip'
+			);
+		blocks.push(block);
+	}
 }
 
 /**
@@ -182,24 +216,8 @@ class Run {
 		);
 	}
 
-	/** Each header is linked to the one before, and the tip's is the tip. */
 	private take(headers: unknown[]): void {
-		for (const hex of headers) {
-			const block = checkedHeader(hex, this.floor);
-			const before = this.blocks.at(-1);
-			if (before && !block.prevHash!.equals(before.getHash()))
-				throw new Error(
-					'Asset splice funding block is outside the accepted header chain'
-				);
-			if (
-				this.height + this.blocks.length === this.tip.height &&
-				block.getId() !== this.tip.hash
-			)
-				throw new Error(
-					'Serving peer does not corroborate the accepted splice tip'
-				);
-			this.blocks.push(block);
-		}
+		appendHeaders(this.blocks, headers, this.height, this.tip, this.floor);
 	}
 
 	/** An answer the proof cannot do without. */
@@ -251,12 +269,67 @@ class Run {
 	}
 }
 
-interface IProof {
+interface IProvedBlock {
 	height: number;
-	blockHash: string;
 	/** 144 links were on it once. */
 	deep: boolean;
-	asked: number;
+}
+
+/**
+ * Proved blocks, in memory only: a new table would break every backup made so
+ * far, and a start proves each again by one or two requests. A change of server
+ * drops none. A proof is work and links under the tip the wallet accepted, not a
+ * server's word, and the tip of the new server passes the same rules before it
+ * moves anything here.
+ */
+export class ProvedBlocks<T extends IProvedBlock> {
+	/** In the order they were last asked for. */
+	private readonly blocks = new Map<string, T & { asked: number }>();
+	/** The last tip. Every block that is not deep is linked to it. */
+	private tip?: { height: number; hash: string };
+
+	constructor(private readonly max: number) {}
+
+	/**
+	 * A tip that names the last one as its parent carries every block along.
+	 * Under any other only a deep one stands.
+	 */
+	follow({ height, hash }: IHeader, block: Block): 'same' | 'next' | 'other' {
+		const last = this.tip;
+		if (last?.hash === hash && last.height === height) return 'same';
+		this.tip = { height, hash };
+		const parent = Buffer.from(block.prevHash!).reverse().toString('hex');
+		if (!last || (parent === last.hash && height === last.height + 1))
+			return 'next';
+		for (const [key, proved] of this.blocks) {
+			proved.deep ||= last.height - proved.height >= DEEP_BLOCKS;
+			if (!proved.deep) this.blocks.delete(key);
+		}
+		return 'other';
+	}
+
+	get(key: string): T | undefined {
+		const proved = this.blocks.get(key);
+		if (!proved) return undefined;
+		proved.asked = Date.now();
+		this.blocks.delete(key);
+		this.blocks.set(key, proved);
+		return proved;
+	}
+
+	/** With no room, one still in use is not dropped for a new one. */
+	keep(key: string, proved: T): void {
+		if (this.blocks.size >= this.max) {
+			const [[oldest, { asked }]] = this.blocks;
+			if (since(asked) <= UNUSED_MS) return;
+			this.blocks.delete(oldest);
+		}
+		this.blocks.set(key, { ...proved, asked: Date.now() });
+	}
+}
+
+interface IProof extends IProvedBlock {
+	blockHash: string;
 }
 
 interface IRefusal {
@@ -269,25 +342,22 @@ interface IRefusal {
 	again: boolean;
 }
 
-/**
- * The proofs of one chain backend, in memory only: a new table would break
- * every backup made so far, and a start proves each funding again by two
- * requests. A change of server drops none. A proof is work and links under the
- * tip the wallet accepted, not a server's word, and the tip of the new server
- * passes the same rules before it moves anything here.
- */
+/** The proofs of one chain backend. */
 export class FundingBlockProofs {
-	/** In the order they were last asked for. */
-	private readonly proofs = new Map<string, IProof>();
+	private readonly proofs = new ProvedBlocks<IProof>(MAX_PROOFS);
 	private readonly runs = new Map<string, Run>();
 	/** One for each transaction, since the server also says at what height it is. */
 	private readonly refusals = new Map<string, IRefusal>();
-	/** The last tip. Every proof that is not deep is linked to it. */
-	private tip?: { height: number; hash: string };
 
 	constructor(
 		private readonly electrum: () => Electrum,
-		private readonly timeoutMs: number
+		private readonly timeoutMs: number,
+		/** Told of the block of each funding proved, and of the tip then. */
+		private readonly proved: (
+			height: number,
+			hash: string,
+			tip: IHeader
+		) => void
 	) {}
 
 	async prove(
@@ -306,25 +376,19 @@ export class FundingBlockProofs {
 			tip.height < height
 		)
 			throw new Error('Invalid or unsupported asset splice funding height');
-		const accepted = checkedHeader(tip.hex, floor);
-		if (accepted.getId() !== tip.hash)
-			throw new Error(
-				'Asset splice tip hash disagrees with the accepted header'
-			);
-		this.follow(tip, accepted);
+		if (this.proofs.follow(tip, acceptedBlock(tip, floor)) !== 'same') {
+			for (const run of this.runs.values()) run.over = true;
+			this.runs.clear();
+		}
 
 		const key = `${source.electrumNetwork}/${txid}/${height}`;
 		const proof = this.proofs.get(key);
-		if (proof) {
-			proof.asked = Date.now();
-			this.proofs.delete(key);
-			this.proofs.set(key, proof);
+		if (proof)
 			return {
 				txid,
 				blockHash: proof.blockHash,
 				confirmations: tip.height - height + 1
 			};
-		}
 		const server = source.connectedServer;
 		if (!server) throw unavailable(NO_HEADER);
 		const held = this.refusals.get(`${source.electrumNetwork}/${txid}`);
@@ -344,34 +408,17 @@ export class FundingBlockProofs {
 		return run.result;
 	}
 
-	/**
-	 * A tip that names the last one as its parent carries every proof along.
-	 * Under any other only a deep one stands. What runs is over either way.
-	 */
-	private follow({ height, hash }: IHeader, block: Block): void {
-		const last = this.tip;
-		if (last?.hash === hash && last.height === height) return;
-		this.tip = { height, hash };
-		for (const run of this.runs.values()) run.over = true;
-		this.runs.clear();
-		const parent = Buffer.from(block.prevHash!).reverse().toString('hex');
-		if (!last || (parent === last.hash && height === last.height + 1)) return;
-		for (const [key, proof] of this.proofs) {
-			proof.deep ||= last.height - proof.height >= DEEP_BLOCKS;
-			if (!proof.deep) this.proofs.delete(key);
-		}
-	}
-
 	private async finish(key: string, run: Run): Promise<IAssetSpliceAnchor> {
 		try {
 			const anchor = await run.prove();
-			if (!run.over)
-				this.keep(key, {
+			if (!run.over) {
+				this.proofs.keep(key, {
 					height: run.height,
 					blockHash: anchor.blockHash,
-					deep: anchor.confirmations > DEEP_BLOCKS,
-					asked: Date.now()
+					deep: anchor.confirmations > DEEP_BLOCKS
 				});
+				this.proved(run.height, anchor.blockHash, run.tip);
+			}
 			return anchor;
 		} catch (error) {
 			if (
@@ -384,16 +431,6 @@ export class FundingBlockProofs {
 			run.over = true;
 			if (this.runs.get(key) === run) this.runs.delete(key);
 		}
-	}
-
-	/** With no room, a proof still in use is not dropped for a new one. */
-	private keep(key: string, proof: IProof): void {
-		if (this.proofs.size >= MAX_PROOFS) {
-			const [[oldest, { asked }]] = this.proofs;
-			if (since(asked) <= UNUSED_MS) return;
-			this.proofs.delete(oldest);
-		}
-		this.proofs.set(key, proof);
 	}
 
 	/**

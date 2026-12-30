@@ -56,7 +56,9 @@ export const DEEP_BLOCKS = 144;
  * costs at least this much work. Every proof stops once the network's own
  * difficulty is below it, so a release lowers it well before that; the largest
  * fall from a peak so far is 45%, in 2021. A release may raise it only as far
- * as the block of every funding still in use passes: today any since 697,536.
+ * as the block of every funding still in use passes, today any since 697,536,
+ * and every block the wallet host asks about: any since taproot is active, of
+ * which 711,648 has the least difficulty, 22.34 T.
  */
 const MAINNET_HEADER_FLOOR = 0x1711c6d0;
 

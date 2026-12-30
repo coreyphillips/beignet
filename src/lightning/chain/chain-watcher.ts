@@ -16,6 +16,7 @@ import {
 } from './unanswered-read';
 import { EventEmitter } from 'events';
 import type { IAssetSpliceInclusionRecovery } from './asset-splice-inclusion';
+import type { BlockAnswer, IBlockQuestion } from './block-proof';
 import type {
 	AssetSpliceInclusionLookup,
 	AssetSpliceParentLookup
@@ -113,6 +114,10 @@ export interface IChainBackend {
 		height: number,
 		recovery?: IAssetSpliceInclusionRecovery
 	): Promise<{ txid: string; blockHash: string; confirmations: number }>;
+	/** Whether `proveBlocks` proves anything here, known without a request. */
+	provesBlocks?(): boolean;
+	/** Whether each block is in the chain this backend follows. Never rejects. */
+	proveBlocks?(blocks: readonly IBlockQuestion[]): Promise<BlockAnswer[]>;
 	/**
 	 * List unspent outputs for a script hash (Electrum
 	 * blockchain.scripthash.listunspent). Optional; used to verify that a
