@@ -96,8 +96,8 @@ interface Entry {
 	/** The last result, and the ticket of the check that proved it. */
 	verified?: { blockHash: string; height: number; ticket: number };
 	mined?: boolean;
-	/** The block the last lookup found the splice in, while each new tip is known to build on the last (#2319). */
-	anchored?: { blockHash: string; height: number };
+	/** The block the last lookup found the splice in, while each new tip is known to build on the last (#2319), and whether a scan has it elsewhere since. */
+	anchored?: { blockHash: string; height: number; left?: true };
 	/** Whether the last scan found the splice's output unspent, so any close still recorded for the channel is stale (#2319). */
 	unspent?: boolean;
 	/** How often a scan found that otherwise than the one before. */
@@ -437,9 +437,9 @@ export class AssetSpliceConfirmationCoordinator {
 		);
 	}
 	/**
-	 * Whether the newest check itself proved this splice, the wallet's verify
-	 * included. `status().available` can still rest on the check before it,
-	 * and an asset update must not sign on that (#2304).
+	 * Whether the newest check itself proved this splice, the wallet's answer
+	 * about its block included. `status().available` can still rest on the
+	 * check before it, and an asset update must not sign on that (#2304).
 	 */
 	hasCurrentProof(id: string, txid: string, height?: number): boolean {
 		const entry = this.entries.get(key(id, txid));
@@ -660,6 +660,7 @@ export class AssetSpliceConfirmationCoordinator {
 							// Whatever began since, while the splice is known to be there.
 							(): boolean =>
 								e.anchored?.blockHash === local.blockHash &&
+								!e.anchored.left &&
 								e.absent === undefined &&
 								e.turns === turns
 						)
@@ -749,6 +750,9 @@ export class AssetSpliceConfirmationCoordinator {
 		e.mempoolParentCurrent = undefined;
 		e.sample =
 			height && height > 0 ? { height, prove, current, tip } : undefined;
+		// An import's lock answers nothing until a lookup finds the splice there again.
+		if (e.anchored && e.anchored.height !== e.sample?.height)
+			e.anchored.left = true;
 		if (!e.sample) {
 			if (this.absenceCounts(e, tip, lower)) await e.lock.observe(null);
 			if (!fresh()) return;

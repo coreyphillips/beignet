@@ -6,6 +6,8 @@ interface ICall {
 	/** The tip of the check that asked. */
 	tip: number;
 	at: number;
+	/** The host answered, whoever hears it. */
+	done?: true;
 	answer: Promise<void>;
 }
 
@@ -41,7 +43,8 @@ export class AssetHostVerify {
 	): Promise<boolean> {
 		const out = this.call;
 		const joined =
-			out?.blockHash === blockHash && Date.now() - out.at < LOST_MS;
+			out?.blockHash === blockHash &&
+			(out.done || Date.now() - out.at < LOST_MS);
 		const call = joined ? out! : this.begin(blockHash, tip, ask);
 		try {
 			await call.answer;
@@ -69,9 +72,11 @@ export class AssetHostVerify {
 			tip,
 			at: Date.now(),
 			// Not in this turn: the host looks first at whether its call stands.
-			answer: Promise.resolve().then(
-				(): Promise<void> => ask((): boolean => this.call === call)
-			)
+			answer: Promise.resolve()
+				.then((): Promise<void> => ask((): boolean => this.call === call))
+				.finally((): void => {
+					call.done = true;
+				})
 		};
 		this.call = call;
 		return call;
