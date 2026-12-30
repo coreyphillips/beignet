@@ -117,9 +117,9 @@ export interface IAssetCloseHost {
 	 * before anything of the close is on record: at a local start, and at the
 	 * peer's `shutdown` when this side has not started one. A throw refuses it
 	 * with its message, and this side's channel stays open. A refused
-	 * `shutdown` is asked about again on the next connection or 6 blocks later.
-	 * HTLCs, a round or a splice under way can still change the state and the
-	 * balances.
+	 * `shutdown` is asked about again on the next connection or 6 blocks later,
+	 * however often the peer sends it. HTLCs, a round or a splice under way can
+	 * still change the state and the balances.
 	 */
 	checkClose?(
 		ctx: IAssetCloseCheckContext,
@@ -163,10 +163,14 @@ export interface IAssetCloseHost {
 	 * Release an attempt that can no longer confirm. While the funding output
 	 * is unspent that is one no signature of this side went out for, and never
 	 * the last close agreed, which can still be signed. The last one, signed or
-	 * not, is released once another transaction, such as a commitment, spent
-	 * the funding output 6 blocks deep. The attempt is not proposed again until
+	 * not, is named once another transaction, such as a commitment, spent the
+	 * funding output 6 blocks deep. Nothing that this transaction's outputs
+	 * need may go with it, and a host may keep the close's proofs even then: a
+	 * reorganisation deeper than that can bring the close back, and
+	 * `confirmClose` then names it. The attempt is not proposed again until
 	 * this returns. Idempotent, and may name an attempt this process never saw.
-	 * After such a spend a throw is tried again at the next block.
+	 * After such a spend it comes again at the next block after a throw, and
+	 * at each start of the node, where the host may not have started yet.
 	 */
 	abandonClose(
 		ctx: Pick<IAssetCloseReceipt, 'channelId' | 'peer' | 'attempt'>,

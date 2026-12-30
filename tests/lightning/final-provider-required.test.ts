@@ -17,12 +17,15 @@ import {
 	CONVERSION_HOST_KEYS,
 	completeRecoveryHost
 } from './helpers/asset-conversion-node';
+import { CloseHostStub } from './helpers/asset-close-host';
 import {
+	SCRIPTS,
 	closed,
 	run as closeRun,
 	start as startClose,
 	type IRun
 } from './helpers/asset-close-run';
+import { chainOf } from './helpers/asset-payments-chain';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import {
 	outpointOf,
@@ -276,6 +279,58 @@ describe('A final wallet that holds an asset needs its extension to start (#2403
 					expect(answers(), 'both took it').to.deep.equal(['starts', 'starts']);
 				});
 			});
+
+		it('a commitment that confirmed over an agreed close: once its own part is home, a wallet starts without its extension, quietly', async (): Promise<void> => {
+			await withPaymentsSwitch(async (): Promise<void> => {
+				const c = await sponsorWorld(s, { generation: 5 });
+				try {
+					const { S, R } = c;
+					const { p } = c.w;
+					const hosts = [new CloseHostStub(0), new CloseHostStub(1)];
+					for (const i of [0, 1] as const) {
+						Object.assign(p.dualFunding[i], hosts[i]);
+						p.inits[i].setBit(467);
+						await c.restart(i);
+					}
+					payBalances(c);
+					await c.w.settle();
+					p.link.drop({ from: S, name: 'asset_close:final' }, true);
+					expect(c.node(S).closeChannel(p.channelId, SCRIPTS[S]).ok).to.equal(
+						true
+					);
+					await c.w.settle();
+					expect(hosts[R].retained).to.have.length(1);
+					const parent = c.exit(S);
+					const [own] = c
+						.claimsOf(R, parent, 10)
+						.filter((x): boolean => !!x.assetBalanceOutput);
+					await c.mine(parent);
+					const home = await c.mineSpend(
+						R,
+						outpointOf(parent, own.outputIndex)
+					);
+					await c.advanceTo(home + 6);
+					await c.w.settle();
+					expect(hosts[R].abandoned).to.have.length(1);
+
+					// Its next start, with no extension to tell.
+					const chain = chainOf(c.node(R));
+					const alone = await startNode(
+						c.store(R),
+						p.roots[R],
+						undefined,
+						chain
+					);
+					await settleLong(p);
+					chain.advance(1);
+					await settleLong(p);
+					alone.close();
+					expect(alone.errors).to.deep.equal([]);
+				} finally {
+					c.close();
+				}
+			});
+		});
 
 		it('a wallet that closed under an earlier release starts once with its extension, and without it from then on, quietly', async (): Promise<void> => {
 			await withPaymentsSwitch(async (): Promise<void> => {

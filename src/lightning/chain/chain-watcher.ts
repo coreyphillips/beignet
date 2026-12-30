@@ -4580,7 +4580,7 @@ export class ChainWatcher extends EventEmitter {
 		let expectedSpender = this.expectedSpenderFor(watched);
 		// #2187 Step 6d (3.1 with v1.1 NIT-4): a spend of a final funding
 		// outpoint 6 deep, read at the tip this scan began at, ends the
-		// anchor groups of its commitments, once an outpoint a process: the
+		// anchor groups of its commitments, once a spender a process: the
 		// expected spender, a successor, and a close whose claims hold no
 		// anchor claim of this node's (one that does ends them itself). A
 		// throw is reported once and tried again at the next block. True
@@ -4593,7 +4593,8 @@ export class ChainWatcher extends EventEmitter {
 			},
 			anchored = false
 		): Promise<boolean> => {
-			const anchors = outKey + (anchored ? ':close' : ':anchors');
+			const anchors =
+				outKey + ':' + entry.txid + (anchored ? ':close' : ':anchors');
 			const end = anchored ? 'endAssetClose' : 'endAssetAnchorGroups';
 			if (superseded()) return true;
 			if (
@@ -4620,9 +4621,11 @@ export class ChainWatcher extends EventEmitter {
 				}
 				return false;
 			}
-			if (superseded()) return true;
-			this.observedFinalTimeouts.add(anchors);
-			return false;
+			// The wallet host can need longer than the time between two scans:
+			// what it was told of this spender stands (#2452).
+			if (this.isCurrentGeneration(generation))
+				this.observedFinalTimeouts.add(anchors);
+			return superseded();
 		};
 
 		for (const entry of history) {

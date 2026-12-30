@@ -63,7 +63,9 @@ const EARLY_FRAMES = 8;
 export const ASSET_CLOSE_TEXTS = {
 	unsupported:
 		'Asset channel needs a connected peer and wallets that close asset channels cooperatively. Force close it instead',
-	splice: 'Asset close refused: a splice of the channel is in flight'
+	splice: 'Asset close refused: a splice of the channel is in flight',
+	/** Before the host's text, when it refuses the peer's `shutdown`. */
+	peer: 'Asset close that the peer asked for was refused: '
 } as const;
 
 export interface IAssetClosePorts {
@@ -307,6 +309,12 @@ export class AssetCloseTransport {
 			const { script } = this.ports.terms();
 			if (!this.store.loadFinalSimpleClose(id)) {
 				const theirs = readPeerAssetShutdown(id, payload).scriptPubkey;
+				const refused = this.refused.get(id);
+				if (refused) {
+					// Sent again on one connection: `block` asks about the newest.
+					refused.raw = Buffer.from(payload);
+					return true;
+				}
 				try {
 					this.ask(id, 'peer', script, theirs);
 				} catch (error) {
@@ -316,7 +324,7 @@ export class AssetCloseTransport {
 						retryAt: this.ports.height() + RETRY_BLOCKS
 					});
 					this.sendRefusal(id, peer, shutdownDigest(payload), error);
-					throw error;
+					throw new Error(ASSET_CLOSE_TEXTS.peer + errorText(error));
 				}
 			}
 			this.store.assetCloseStep(id, this.runtime.root, (close) =>
@@ -395,8 +403,10 @@ export class AssetCloseTransport {
 			}
 		for (const [id, at] of this.retryAt)
 			if (height >= at) this.retryAt.delete(id);
+		// Not while a splice or a conversion has the channel: a held channel's
+		// peer is refused its `shutdown` before it comes here.
 		for (const [id, { peer, raw, retryAt }] of [...this.refused])
-			if (height >= retryAt) {
+			if (height >= retryAt && !this.ports.busy(id)) {
 				this.refused.delete(id);
 				this.shutdown(peer, id, raw);
 			}
