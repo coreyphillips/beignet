@@ -70,6 +70,8 @@ interface IOpeningConnection {
 	deferredSplice?: IFinalOpeningMessage[];
 	/** `assetUsable` was told on this connection. */
 	assetTold?: boolean;
+	/** What this side has to send of a close went out on this connection. */
+	closeReplayed?: boolean;
 }
 
 /** The asset conversion's reconnect hooks (#2151 Step 4c1, section 11). */
@@ -332,6 +334,8 @@ export class FinalOpeningTransport {
 	}
 
 	initiateShutdown(id: string, script: Buffer): void {
+		// A close that is asked for again before its replay goes on whole.
+		this.replayClose(id);
 		this.driveClose(id, undefined, script);
 	}
 
@@ -351,17 +355,22 @@ export class FinalOpeningTransport {
 			...(script && { script, start: true }),
 			message
 		});
-		const peer = this.connections.get(id)!.peer;
+		const connection = this.connections.get(id)!;
+		connection.closeReplayed = true;
 		if (result.transaction) this.broadcastClose?.(result.transaction);
 		for (const response of result.messages)
-			this.send(peer, response.type, response.payload);
+			this.send(connection.peer, response.type, response.payload);
 	}
 
+	/** Once for each connection, as soon as its channel takes updates. */
 	private replayClose(id: string): void {
-		if (!this.updatesReady(id)) return;
+		const connection = this.connections.get(id);
+		if (!connection || connection.closeReplayed || !this.updatesReady(id))
+			return;
+		connection.closeReplayed = true;
 		const close = this.runtime.storage.loadFinalSimpleClose(id);
 		if (!close) return;
-		const peer = this.connections.get(id)!.peer;
+		const { peer } = connection;
 		for (const [type, hex] of [
 			[MessageType.SHUTDOWN, close.localShutdown],
 			[MessageType.CLOSING_COMPLETE, close.localProposal],
@@ -754,6 +763,12 @@ export class FinalOpeningTransport {
 			this.confirmed.add(id);
 			this.sendReady(id);
 			this.resumeUpdates(id);
+			// A connection made before the depth was known has not sent it yet.
+			try {
+				this.replayClose(id);
+			} catch (error) {
+				this.refuse(Buffer.from(id, 'hex'), String(error));
+			}
 			// Contained: in the import's tail a throw would read as a failed
 			// import, unset the depth and refuse the channel (#2187 Step 7,
 			// 7c, 1.4 (a)).
@@ -1233,6 +1248,10 @@ export class FinalOpeningTransport {
 						(message.type === MessageType.COMMITMENT_SIGNED &&
 							update &&
 							opening.readyExchanged));
+				const closeMessage =
+					message?.type === MessageType.SHUTDOWN ||
+					message?.type === MessageType.CLOSING_COMPLETE ||
+					message?.type === MessageType.CLOSING_SIG;
 				if (
 					connection &&
 					message &&
@@ -1240,7 +1259,7 @@ export class FinalOpeningTransport {
 					((replay && activeUpdate) ||
 						(behindReestablish &&
 							this.splice?.handles(id, message.type, message.payload)) ||
-						(opening.readyExchanged && updateMessage))
+						(opening.readyExchanged && (updateMessage || closeMessage)))
 				) {
 					this.awaitDepth(connection, message);
 					return;
@@ -1430,12 +1449,7 @@ export class FinalOpeningTransport {
 					this.resumeUpdates(id);
 					return;
 				}
-				if (
-					message &&
-					(message.type === MessageType.SHUTDOWN ||
-						message.type === MessageType.CLOSING_COMPLETE ||
-						message.type === MessageType.CLOSING_SIG)
-				) {
+				if (closeMessage) {
 					this.driveClose(id, message);
 					return;
 				}
