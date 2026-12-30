@@ -338,6 +338,25 @@ describe('What takes an adopted asset splice back (#2417)', function () {
 			await held(LOCKED + 5);
 		});
 
+		it('stands for an older view that lists the splice in its block, and the splice waits there too', async () => {
+			await says(LOCKED + 3);
+			await says(LOCKED + 4, 'nowhere');
+			await says(LOCKED + 3);
+			expect(available(), 'at the older view').to.equal(false);
+			await says(LOCKED + 5, 'nowhere');
+			await held(LOCKED + 6);
+		});
+
+		it('is forgotten once the splice is found again at its own tip', async () => {
+			await says(LOCKED + 3);
+			await says(LOCKED + 4, 'nowhere');
+			await says(LOCKED + 3);
+			await says(LOCKED + 4);
+			expect(available()).to.equal(true);
+			await says(LOCKED + 5, 'nowhere');
+			await goesOn(LOCKED + 6);
+		});
+
 		it('counts from the highest tip that found the splice', async () => {
 			await says(LOCKED + 3);
 			await says(LOCKED);
@@ -377,57 +396,67 @@ describe('What takes an adopted asset splice back (#2417)', function () {
 		await held(LOCKED + 3);
 	});
 
-	it('is not taken back in a closed channel by two answers without it that have one with it between them', async () => {
-		const { store } = f.devices[0];
-		let closed = false;
-		const done = async (): Promise<void> => undefined;
-		const lock = new AssetSpliceConfirmationCoordinator(
-			store,
-			{
-				verifySpliceFunding: done,
-				confirmSpliceFunding: done,
-				retractSpliceFunding: done
-			},
-			(): void => undefined,
-			(): void => undefined,
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			(): boolean => closed
-		);
-		lock.restore(f.id);
-		const proofs: number[] = [];
-		const check = (at: number, height?: number): Promise<void> =>
-			lock.observe(
-				f.id,
-				txid,
-				height,
-				async (): Promise<IAssetSpliceAnchor> => {
-					proofs.push(at);
-					return {
-						txid,
-						blockHash: HERE.block,
-						confirmations: at - HEIGHT + 1
-					};
+	describe('in a closed channel, with nothing left to prove', () => {
+		let check: (at: number, height?: number) => Promise<void>;
+		beforeEach(async () => {
+			let closed = false;
+			const done = async (): Promise<void> => undefined;
+			const lock = new AssetSpliceConfirmationCoordinator(
+				f.devices[0].store,
+				{
+					verifySpliceFunding: done,
+					confirmSpliceFunding: done,
+					retractSpliceFunding: done
 				},
-				(): boolean => true,
+				(): void => undefined,
+				(): void => undefined,
 				undefined,
-				false,
-				at
+				undefined,
+				undefined,
+				undefined,
+				(): boolean => closed
 			);
-		await check(LOCKED, HEIGHT);
-		await lock.receive(f.devices[1].party.binding.nodeId, lockMessage());
-		expect(rows()).to.deep.equal(['local', 'peer', 'adopt']);
-		proofs.length = 0;
-		closed = true;
-		await check(LOCKED + 1);
-		await check(LOCKED + 2, HEIGHT);
-		expect(proofs, 'a closed channel has nothing left to prove').to.be.empty;
-		await check(LOCKED + 3);
-		expect(after()).to.deep.equal([]);
-		await check(LOCKED + 4);
-		expect(after()).to.deep.equal(HELD);
+			lock.restore(f.id);
+			check = (at, height): Promise<void> =>
+				lock.observe(
+					f.id,
+					txid,
+					height,
+					async (): Promise<IAssetSpliceAnchor> => {
+						expect(closed, 'a proof in a closed channel').to.equal(false);
+						return {
+							txid,
+							blockHash: HERE.block,
+							confirmations: at - HEIGHT + 1
+						};
+					},
+					(): boolean => true,
+					undefined,
+					false,
+					at
+				);
+			await check(LOCKED, HEIGHT);
+			await lock.receive(f.devices[1].party.binding.nodeId, lockMessage());
+			expect(rows()).to.deep.equal(['local', 'peer', 'adopt']);
+			closed = true;
+		});
+
+		it('is not taken back by two answers without it that have one with it between them', async () => {
+			await check(LOCKED + 1);
+			await check(LOCKED + 2, HEIGHT);
+			await check(LOCKED + 3);
+			expect(after()).to.deep.equal([]);
+			await check(LOCKED + 4);
+			expect(after()).to.deep.equal(HELD);
+		});
+
+		it('is taken back by two that have only an older view with it between them', async () => {
+			await check(LOCKED + 2);
+			await check(LOCKED + 1, HEIGHT);
+			expect(after()).to.deep.equal([]);
+			await check(LOCKED + 3);
+			expect(after()).to.deep.equal(HELD);
+		});
 	});
 
 	for (const at of [LOCKED, LOCKED + 1])

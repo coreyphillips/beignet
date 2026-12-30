@@ -529,11 +529,13 @@ export class AssetSpliceConfirmationCoordinator {
 		)
 			return;
 		e.sighting = Math.max(e.sighting, tip);
-		e.absent = undefined;
+		// An older view does not take back what a newer one left out.
+		if (e.absent !== undefined && tip >= e.absent) e.absent = undefined;
 	}
 	/**
 	 * Whether an adopted splice's anchor is only a lagging server's view (#2417):
-	 * our lock's block with too few confirmations, or another at a lower tip.
+	 * our lock's block with too few confirmations or below a tip that left the
+	 * splice out, or another at a lower tip.
 	 */
 	private lagging(
 		e: Entry,
@@ -543,7 +545,8 @@ export class AssetSpliceConfirmationCoordinator {
 		const { adopted, needsReconciliation } = e.lock.state();
 		if (!adopted || needsReconciliation) return false;
 		return this.localBlock(e)?.blockHash === anchor.blockHash
-			? !(anchor.confirmations >= e.terms.minimumDepth)
+			? !(anchor.confirmations >= e.terms.minimumDepth) ||
+					e.absent !== undefined
 			: lower;
 	}
 	/** Whether the host is still owed an import, or a retraction of one from another block. */
@@ -739,7 +742,7 @@ export class AssetSpliceConfirmationCoordinator {
 		// looked up again first.
 		if (e.anchored?.height === e.sample.height && this.closeSettled(e)) {
 			e.verified = undefined;
-			e.absent = undefined;
+			if (e.absent !== undefined && tip >= e.absent) e.absent = undefined;
 			return this.reportRecovery(id);
 		}
 		// A failed lookup clears the verified result, so one that fails only
