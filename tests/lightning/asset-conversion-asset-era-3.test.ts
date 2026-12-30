@@ -34,6 +34,7 @@ import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
 import { plant } from './helpers/conversion-funding';
 import { STUB_COIN, type IWireMessage } from './helpers/conversion-managers';
+import { spent, strangerOn } from './helpers/conversion-two-exits';
 import { ChannelState } from '../../src/lightning/channel/types';
 import {
 	addAssetHtlc,
@@ -269,6 +270,23 @@ describe('Asset splices on a converted channel 3 (#2151 Step 5c2b1, sections 3 a
 				'M9: side ' + i + "'s close is cleared by the child's watch at depth"
 			).to.equal(false);
 			gate(i, "the child's watch at depth again gives depth", true);
+			// A block takes the child's place with a close of the record's
+			// funding, and the child's watch has not read it yet (#2364).
+			const parent = { txid: r.cand, outputIndex: r.candIndex };
+			spent(r, i, strangerOn(parent), child.height!, parent);
+			gate(i, "the child's depth from before a confirmed close", false);
+			expect(
+				closeKept(r, i),
+				'side ' +
+					i +
+					"'s confirmed close is kept over the child's earlier depth"
+			).to.equal(true);
+			m.observeFinalFunding(r.p.id, child.txid, child.height!, false);
+			expect(
+				closeKept(r, i),
+				'side ' + i + "'s close is cleared by the child's next report"
+			).to.equal(false);
+			gate(i, "the child's next report gives depth", true);
 		}
 	});
 

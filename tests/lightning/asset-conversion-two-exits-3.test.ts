@@ -467,7 +467,8 @@ describe('Asset conversion two exits 3: the force close (#2151 Step 4c2, 11.3)',
 			txid: tx.getId(),
 			state: ChannelState.FORCE_CLOSED,
 			height: PAIR_HEIGHT + 2,
-			spends: [funding.getId() + ':' + index]
+			spends: [funding.getId() + ':' + index],
+			outranked: new Set([funding.getId()])
 		});
 		// Control: with the count reading again, the force close goes through.
 		count.restore();

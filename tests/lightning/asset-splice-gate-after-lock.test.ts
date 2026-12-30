@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { Transaction } from 'bitcoinjs-lib';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -9,8 +10,9 @@ import {
 } from '../../src/lightning/channel/channel-manager';
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
+import { closeOf } from './helpers/conversion-two-exits';
 
-/** An adopted asset splice's depth gate after the peer's lock and after a lookup the tip moved under (#2300, #2286). */
+/** An adopted asset splice's depth gate after the peer's lock, after a lookup the tip moved under (#2300, #2286) and after a mined close of its parent (#2364). */
 describe('an asset splice depth gate after the lock (#2300, #2286)', function () {
 	this.timeout(30000);
 	let dir: string, f: ReturnType<typeof setupAssetSpliceProofs>;
@@ -102,6 +104,96 @@ describe('an asset splice depth gate after the lock (#2300, #2286)', function ()
 		expect(manager.isAssetSpliceFundingAvailable(f.id, txid)).to.equal(true);
 		expect(gate(manager)).to.equal(true);
 	});
+
+	/** A block takes the splice's place with another spend of the opening. */
+	const closedInstead = (
+		manager: ChannelManager
+	): { close: string; parent: { txid: string; outputIndex: number } } => {
+		const opening = f.devices[0].store.loadFinalOpening(f.id)!;
+		const parent = Transaction.fromHex(opening.fundingTxHex);
+		const close = new Transaction();
+		close.addInput(parent.getHash(), opening.fundingOutputIndex);
+		close.addOutput(Buffer.from('0014' + '22'.repeat(20), 'hex'), 1000);
+		manager.handleFundingSpent(
+			Buffer.from(f.id, 'hex'),
+			close,
+			21,
+			Buffer.from('0014' + 'cd'.repeat(20), 'hex')
+		);
+		return {
+			close: close.getId(),
+			parent: {
+				txid: parent.getId(),
+				outputIndex: opening.fundingOutputIndex
+			}
+		};
+	};
+
+	it("keeps a mined close of the splice's parent, and the gate shut, over the depth and the sighting the splice had before (#2364)", async () => {
+		const { manager, txid } = managerOf();
+		// A start sets the opening's asset marker, which clears a close.
+		manager.restoreFinalOpeningBroadcasts();
+		const prove = async (): Promise<{
+			txid: string;
+			blockHash: string;
+			confirmations: number;
+		}> => ({ txid, blockHash: 'b0'.repeat(32), confirmations: 3 });
+		await lockedLocally(manager, txid, prove);
+		await peerLock(manager, txid);
+		expect(gate(manager), 'the splice adopted').to.equal(true);
+
+		// The splice's watch has not read that block yet.
+		const { close, parent } = closedInstead(manager);
+		const closed = (label: string): void => {
+			expect(closeOf(manager, f.id)?.txid, label + ': the close').to.equal(
+				close
+			);
+			expect(gate(manager), label + ': the gate').to.equal(false);
+		};
+		closed('the close');
+		manager.observeFinalFunding(f.id, parent.txid, undefined, false);
+		closed("the opening's watch reports");
+		manager.observeFinalFunding(f.id, txid, 0, true);
+		closed('the splice is reported in the mempool');
+
+		manager.observeFinalFunding(f.id, txid, 20, false);
+		expect(closeOf(manager, f.id), 'the splice in a block').to.equal(undefined);
+		expect(gate(manager), 'the splice in a block').to.equal(true);
+	});
+
+	for (const adopted of [false, true])
+		it(`drops that close once a scan of the parent found the ${
+			adopted ? 'adopted' : 'pending'
+		} splice in its place, and keeps the gate shut (#2364)`, async () => {
+			const { manager, txid } = managerOf();
+			const id = Buffer.from(f.id, 'hex');
+			manager.restoreFinalOpeningBroadcasts();
+			if (adopted) {
+				await lockedLocally(manager, txid, async () => ({
+					txid,
+					blockHash: 'b0'.repeat(32),
+					confirmations: 3
+				}));
+				await peerLock(manager, txid);
+			} else manager.observeFinalFunding(f.id, txid, 0, true);
+			const { close, parent } = closedInstead(manager);
+			manager.observeFinalFunding(f.id, txid, undefined, false);
+			manager.forgetFinalFundingConfirmation(id, txid);
+
+			// A reorganisation puts the splice back in the mempool. Its report
+			// alone can be older than the close.
+			const sighted = (): void =>
+				manager.observeFinalFunding(f.id, txid, 0, !adopted);
+			sighted();
+			expect(closeOf(manager, f.id)?.txid, 'its report').to.equal(close);
+			manager.handleFundingSpendAbsent(id, {
+				...parent,
+				expectedSpendTxid: txid
+			});
+			sighted();
+			expect(closeOf(manager, f.id), 'after the scan').to.equal(undefined);
+			expect(gate(manager), 'in the mempool').to.equal(false);
+		});
 
 	describe('a lookup the tip moved under (#2286)', () => {
 		/** An adopted and available splice, and a lookup that throws the next `fails` errors given. */
