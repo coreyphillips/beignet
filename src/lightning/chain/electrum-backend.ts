@@ -13,6 +13,11 @@ import {
 	verifyAssetSpliceInclusion,
 	type IAssetSpliceInclusionRecovery
 } from './asset-splice-inclusion';
+import {
+	BlockProofs,
+	type BlockAnswer,
+	type IBlockQuestion
+} from './block-proof';
 import { FundingBlockProofs } from './funding-block-proof';
 import {
 	refusedHistory,
@@ -125,6 +130,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	readonly callTimeoutMs: number;
 	/** The proofs of fundings under the rules for real blocks. */
 	private readonly fundingProofs: FundingBlockProofs;
+	/** The wallet host's questions about blocks, under the same rules. */
+	private readonly blockProofs: BlockProofs;
 	/** Consecutive reconnect failures — used for failover signaling */
 	private _consecutiveFailures = 0;
 	/** Threshold of consecutive failures before emitting failover request */
@@ -143,9 +150,15 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	) {
 		this.electrum = electrum;
 		this.callTimeoutMs = callTimeoutMs;
+		this.blockProofs = new BlockProofs(
+			(): Electrum => this.electrum,
+			callTimeoutMs,
+			(): number | undefined => this.realBlockFloor()
+		);
 		this.fundingProofs = new FundingBlockProofs(
 			(): Electrum => this.electrum,
-			callTimeoutMs
+			callTimeoutMs,
+			(height, hash, tip): void => this.blockProofs.learn(height, hash, tip)
 		);
 		this.failoverThreshold = failoverThreshold;
 	}
@@ -787,6 +800,20 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		} finally {
 			active = false;
 		}
+	}
+
+	/** The floor of the rules for real blocks, or undefined where they do not run. */
+	private realBlockFloor(): number | undefined {
+		const rule = fundingProofRule(this, this.electrum.electrumNetwork);
+		return rule?.realBlocks ? rule.headerFloor : undefined;
+	}
+
+	provesBlocks(): boolean {
+		return this.realBlockFloor() !== undefined;
+	}
+
+	proveBlocks(blocks: readonly IBlockQuestion[]): Promise<BlockAnswer[]> {
+		return this.blockProofs.prove(blocks);
 	}
 
 	async getTransactionMerkleProof(

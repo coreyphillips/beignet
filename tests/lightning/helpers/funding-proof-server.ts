@@ -40,6 +40,8 @@ export const realBlocks = JSON.parse(
 	coinbase: IRealProof;
 	/** The last block easier than the floor, from 2021. */
 	headerOf697535: string;
+	/** The block of the least difficulty since taproot is active (709,632). */
+	headerOf711648: string;
 };
 
 /** The real blocks, with `top` as the last. */
@@ -85,6 +87,29 @@ export function altered(
 
 /** What an answer is made of: the request as `requests` has it, and the honest answer. */
 export type Answer = (request: string, honest: () => unknown) => unknown;
+
+export const inHex = (headers: string[]): object => ({
+	count: headers.length,
+	hex: headers.join(''),
+	max: 2016
+});
+/** Another answer in the place of the list of headers. */
+export const list =
+	(change: (headers: string[]) => unknown): Answer =>
+	(request, honest): unknown =>
+		request.startsWith('headers')
+			? change((honest() as { hex: string }).hex.match(/.{160}/g) ?? [])
+			: honest();
+/** The list with its header at `at` changed. */
+export const swap = (at: number, change: (hex: string) => string): Answer =>
+	list((headers) =>
+		inHex(headers.map((hex, i): string => (i === at ? change(hex) : hex)))
+	);
+
+/** Time for what is on its way, requests that should not go out included. */
+export const idle = async (): Promise<void> => {
+	for (let n = 0; n < 6; n++) await new Promise((done) => setImmediate(done));
+};
 
 export class FundingServer {
 	/** In order: 'headers <first> <count>', 'header <height>' or 'branch <height>'. */

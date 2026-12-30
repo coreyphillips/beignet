@@ -23,10 +23,14 @@ import {
 	altered,
 	FundingServer,
 	headerAt,
+	idle,
+	inHex,
+	list,
 	outcome,
 	realBlocks,
 	realChain,
 	refusing,
+	swap,
 	type Answer
 } from './helpers/funding-proof-server';
 
@@ -51,11 +55,6 @@ const QUESTION = 'wrong: Invalid or unsupported asset splice funding height';
 const NO_HEADER = 'unavailable: Asset splice header unavailable';
 const NO_PROOF = 'unavailable: Asset splice transaction proof unavailable';
 const SHUT = 'wrong: Asset splice inclusion requires a regtest backend';
-
-/** Time for what is on its way, requests that should not go out included. */
-const idle = async (): Promise<void> => {
-	for (let n = 0; n < 6; n++) await new Promise((done) => setImmediate(done));
-};
 
 class Wallet {
 	readonly backend: ElectrumBackend;
@@ -96,23 +95,6 @@ const both = (depth: number, height = HEIGHT): string[] => [
 	`branch ${height}`
 ];
 
-/** Another answer in the place of the list of headers. */
-const list =
-	(change: (headers: string[]) => unknown): Answer =>
-	(request, honest): unknown =>
-		request.startsWith('headers')
-			? change((honest() as { hex: string }).hex.match(/.{160}/g) ?? [])
-			: honest();
-const inHex = (headers: string[]): object => ({
-	count: headers.length,
-	hex: headers.join(''),
-	max: 2016
-});
-/** The list with its header at `at` changed. */
-const swap = (at: number, change: (hex: string) => string): Answer =>
-	list((headers) =>
-		inHex(headers.map((hex, i): string => (i === at ? change(hex) : hex)))
-	);
 /** Another answer in the place of the branch. */
 const branch =
 	(change: (honest: { merkle: string[]; pos: number }) => unknown): Answer =>

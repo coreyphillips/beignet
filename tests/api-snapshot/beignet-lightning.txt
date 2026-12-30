@@ -859,6 +859,7 @@ function bootstrap.resolveDnsSeed(seed: bootstrap.IDnsSeedConfig, timeoutMs?: nu
 function bootstrap.resolveSrvRecords(hostname: string): Promise<Array<{ name: string; port: number; priority: number; weight: number; }>>
 namespace chain
 type chain.AnnouncedFundingVerdict = 'proven' | 'refuted' | 'unknown' | 'unavailable'
+type chain.BlockAnswer = { status: 'proved'; confirmations: number; reachesTip: boolean; } | { status: 'wrong'; reason: string; } | { status: 'unavailable'; reason: string; otherBlock?: true; }
 type chain.ChainAction = chain.IBroadcastTxChainAction | chain.IFeeBumpAndBroadcastChainAction | chain.IWatchOutputChainAction | chain.IWatchTxChainAction | chain.IOutputResolvedChainAction | chain.IChannelFullyResolvedChainAction | chain.IPreimageLearnedChainAction | chain.IRebuildSweepChainAction | chain.ISweepUneconomicChainAction | chain.IChainErrorAction
 enum chain.ChainActionType
 member chain.ChainActionType.BROADCAST_TX = "CHAIN_BROADCAST_TX"
@@ -970,6 +971,8 @@ method chain.ElectrumBackend.listUnspent(scriptHash: string): Promise<Array<{ tx
 method chain.ElectrumBackend.notifyNewBlock(height: number): void
 property chain.ElectrumBackend.onFailoverNeeded: ((consecutiveFailures: number) => void | Promise<void>) | null
 property chain.ElectrumBackend.onResubscribed: (() => void) | null
+method chain.ElectrumBackend.proveBlocks(blocks: readonly chain.IBlockQuestion[]): Promise<chain.BlockAnswer[]>
+method chain.ElectrumBackend.provesBlocks(): boolean
 method chain.ElectrumBackend.resubscribeAll(): Promise<void>
 method chain.ElectrumBackend.setElectrum(electrum: beignet#Electrum): void
 method chain.ElectrumBackend.startReconnectMonitor(intervalMs?: number): void
@@ -998,6 +1001,9 @@ property chain.IAttachFeeInputsParams.feeratePerVbyte: number
 property chain.IAttachFeeInputsParams.htlcTx: bitcoinjs-lib#Transaction
 property chain.IAttachFeeInputsParams.htlcWitness: Buffer[]
 property chain.IAttachFeeInputsParams.walletInputs: channel.ISpliceWalletInput[]
+interface chain.IBlockQuestion
+property chain.IBlockQuestion.header: Buffer
+property chain.IBlockQuestion.height: number
 interface chain.IBroadcastTxChainAction
 property chain.IBroadcastTxChainAction.description: string
 property chain.IBroadcastTxChainAction.requiresMonitorPersistence?: true
@@ -1010,6 +1016,8 @@ method chain.IChainBackend.getScriptHashHistory(scriptHash: string): Promise<Arr
 method chain.IChainBackend.getTransaction(txid: string): Promise<Buffer>
 method chain.IChainBackend.getTransactionMerkleProof?(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
 method chain.IChainBackend.listUnspent?(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
+method chain.IChainBackend.proveBlocks?(blocks: readonly chain.IBlockQuestion[]): Promise<chain.BlockAnswer[]>
+method chain.IChainBackend.provesBlocks?(): boolean
 method chain.IChainBackend.subscribeToHeaders(onNewBlock: (height: number, linked?: boolean) => void): Promise<void>
 method chain.IChainBackend.subscribeToScriptHash(scriptHash: string, onChange: () => void): Promise<void>
 method chain.IChainBackend.watchScriptHash?(scriptHash: string, onChange: () => void): Promise<() => void>
@@ -1346,7 +1354,7 @@ function chain.signP2wpkhInput(tx: bitcoinjs-lib#Transaction, inputIndex: number
 function chain.signSweepInput(tx: bitcoinjs-lib#Transaction, inputIndex: number, witnessScript: Buffer, value: number, privateKey: Buffer, sighashType?: number): Buffer
 function chain.sweepVbytes(witness: readonly Buffer[], destinationScript: Buffer): number
 namespace channel
-const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "finalProviderRequired:v1", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]; declared: readonly [ "assetClose:v1" ]; }>
+const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "finalProviderRequired:v1", "proveBlocks:v1", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]; declared: readonly [ "assetClose:v1" ]; }>
 const channel.AUXILIARY_CHANNEL_DUST_LIMIT = 354n
 const channel.AUXILIARY_CLOSE_ASSET_OUTPUT_MINIMUM = 330n
 type channel.AssetOpenPair<T> = readonly [ initiator: T, acceptor: T ]
@@ -7397,6 +7405,7 @@ method node.LightningNode.awaitPaymentResolution(paymentHash: Buffer, timeoutMs?
 method node.LightningNode.bootstrapPeers(config?: bootstrap.IBootstrapConfig): Promise<bootstrap.IPeerAddress[]>
 method node.LightningNode.buildStaticChannelBackupData(): { network: string; channels: backup.IScbChannelEntry[]; }
 method node.LightningNode.bumpConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<channel.IConversionBumpResult>
+method node.LightningNode.canProveBlocks(): boolean
 method node.LightningNode.cancelConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<channel.IConversionCancelResult>
 method node.LightningNode.cancelHeldHtlc(paymentHash: Buffer, failureCode?: number, cancelReason?: node.HoldCancelReason, bindWhenRefused?: boolean): boolean
 method node.LightningNode.cancelHoldInvoice(paymentHash: Buffer): { htlcsFailed: number; } | null
@@ -7560,6 +7569,7 @@ method node.LightningNode.peerSupportsSplicing(peerPubkey: string): boolean | nu
 method node.LightningNode.planCompositeSpliceOut(request: node.ICompositeSpliceOutRequest): Promise<node.ICompositeSplicePlanResult>
 method node.LightningNode.planRebalanceRecommendations(minImbalancePct?: number): advisor.IRebalancePlan[]
 method node.LightningNode.probeRoute(destination: string, amountSats: number): { success: boolean; feeSats?: number; feeMsat?: bigint; hops?: number; path?: Array<{ pubkey: string; shortChannelId: string; }>; }
+method node.LightningNode.proveBlocks(blocks: readonly chain.IBlockQuestion[]): Promise<chain.BlockAnswer[]>
 method node.LightningNode.provideSpliceExternalWitness(channelId: Buffer, prevTxid: Buffer, prevOutputIndex: number, witness: Buffer[]): { ok: boolean; error?: string; sendsWithheld?: boolean; }
 method node.LightningNode.provideV2ExternalWitness(channelId: Buffer, prevTxid: Buffer, prevOutputIndex: number, witness: Buffer[]): { ok: boolean; error?: string; sendsWithheld?: boolean; }
 method node.LightningNode.provisionFforIssuer(channelIdHex: string, issuerNodeIdHex: string, opts: { offer: offer.IOffer; witnessHops: ffor.IFforIssuerHop[]; issueUntil?: number; timeoutMs?: number; }): Promise<{ mailboxId: Buffer; blindedNodeIds: Buffer[]; }>
