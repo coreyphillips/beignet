@@ -3750,7 +3750,6 @@ export class ChainWatcher extends EventEmitter {
 				} catch (error) {
 					// No answer, and so no absence: as with the list above (#2440).
 					if (!current()) return;
-					this.channelManager.suspendAssetSpliceFunding?.(id, watched.txid);
 					this.loseFinalFunding(watched);
 					if (asset) startSpendScan();
 					throw error;

@@ -34,30 +34,41 @@ import {
 	TwoExitBackend,
 	watchCandidateOutput
 } from './helpers/conversion-two-exits';
-import { refusingHistories } from './helpers/refusing-server';
+import {
+	refusingHistories,
+	type RefusingServer
+} from './helpers/refusing-server';
 
 describe("a server's error on the history of an adopted funding (#2440)", function () {
 	this.timeout(180000);
 
-	it('takes the depth of an adopted asset splice in ten blocks of it, and not the splice', async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asset-splice-history-'));
-		const f = setupAssetSpliceProofs(dir);
-		try {
+	describe('an asset splice', () => {
+		let dir: string, f: ReturnType<typeof setupAssetSpliceProofs>;
+		let manager: ChannelManager, watcher: ChainWatcher;
+		let backend: TwoExitBackend, server: RefusingServer;
+		let txid: string, script: string, tip: number;
+		/** What the host's check of the funding waits for. */
+		let verifying: Promise<void> | undefined;
+		let watch: () => Promise<void>;
+		/** Whether the server lists the splice's coin. */
+		let list: (listed: boolean) => void;
+
+		beforeEach(async () => {
+			dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asset-splice-history-'));
+			f = setupAssetSpliceProofs(dir);
 			f.fundOpening();
 			f.retain(0);
 			f.sign(0, f.context(0));
 			const { store, party } = f.devices[0];
-			const {
-				fundingTxid: txid,
-				outputIndex,
-				funding
-			} = f.evidence(0).candidate;
-			const manager = new ChannelManager({
+			const { outputIndex, funding } = f.evidence(0).candidate;
+			txid = f.evidence(0).candidate.fundingTxid;
+			verifying = undefined;
+			manager = new ChannelManager({
 				finalOpening: {
 					storage: store,
 					root: party.root,
 					dualFunding: {
-						verifySpliceFunding: async (): Promise<void> => undefined,
+						verifySpliceFunding: async (): Promise<void> => verifying,
 						confirmSpliceFunding: async (): Promise<void> => undefined,
 						retractSpliceFunding: async (): Promise<void> => undefined
 					}
@@ -68,9 +79,9 @@ describe("a server's error on the history of an adopted funding (#2440)", functi
 			manager.on('error', (): void => undefined);
 			manager.restoreAssetSpliceWatches(f.id);
 			const out = Transaction.fromHex(funding.fundingTxHex).outs[outputIndex];
-			const script = computeScriptHash(out.script);
-			let tip = 22;
-			const backend = new TwoExitBackend();
+			script = computeScriptHash(out.script);
+			tip = 22;
+			backend = new TwoExitBackend();
 			backend.getAssetSpliceInclusion =
 				async (): Promise<IAssetSpliceAnchor> => ({
 					txid,
@@ -78,36 +89,63 @@ describe("a server's error on the history of an adopted funding (#2440)", functi
 					confirmations: tip - 20 + 1
 				});
 			const coin = { txid, outputIndex, valueSat: out.value, height: 20 };
-			backend.coins.set(script, [coin]);
+			list = (listed): void =>
+				void backend.coins.set(script, listed ? [coin] : []);
+			list(true);
 			backend.setHistory(script, [{ txid, height: 20 }]);
-			const server = refusingHistories(backend);
-			const watcher = new ChainWatcher({ backend, channelManager: manager });
+			server = refusingHistories(backend);
+			watcher = new ChainWatcher({ backend, channelManager: manager });
 			watcher.on('error', (): void => undefined);
 			// As the node does.
 			watcher.on('funding:depth-lost', (id: Buffer, lost?: string): void =>
 				manager.forgetFinalFundingConfirmation(id, lost)
 			);
-			/** Whether the splice counts as adopted, `count` blocks later. */
-			const after = async (count: number): Promise<boolean> => {
-				for (let n = 0; n < count; n++) {
-					backend.newBlock(++tip);
-					for (let i = 0; i < 10; i++)
-						await new Promise<void>((done): void => {
-							setImmediate(done);
-						});
-				}
-				return manager.isAssetSpliceFundingAvailable(f.id, txid);
-			};
 			await watcher.start();
-			await after(1);
-			await watcher.watchFinalFundingOutput(
-				Buffer.from(f.id, 'hex'),
-				txid,
-				outputIndex,
-				3,
-				out.script,
-				out.value
-			);
+			await blocks(1);
+			watch = (): Promise<void> =>
+				watcher.watchFinalFundingOutput(
+					Buffer.from(f.id, 'hex'),
+					txid,
+					outputIndex,
+					3,
+					out.script,
+					out.value
+				);
+		});
+		afterEach(() => {
+			watcher?.stop();
+			for (const d of f.devices) d.store.close();
+			fs.rmSync(dir, { recursive: true, force: true });
+		});
+		const settle = async (): Promise<void> => {
+			for (let i = 0; i < 10; i++)
+				await new Promise<void>((done): void => {
+					setImmediate(done);
+				});
+		};
+		const blocks = async (count: number): Promise<void> => {
+			for (let n = 0; n < count; n++) {
+				backend.newBlock(++tip);
+				await settle();
+			}
+		};
+		/** Whether the splice counts as adopted, a block later. */
+		const next = async (): Promise<boolean> => {
+			await blocks(1);
+			return manager.isAssetSpliceFundingAvailable(f.id, txid);
+		};
+		/** The lock's rows on disk. */
+		const rows = (): string[] =>
+			(
+				f.devices[0].store.readAssetSpliceJournal(f.id) as {
+					records: { kind: string; event?: { kind: string } }[];
+				}
+			).records
+				.filter((r): boolean => r.kind === 'asset-splice-lock')
+				.map((r): string => r.event!.kind);
+
+		it('loses its depth in ten blocks of it once adopted, and writes nothing', async () => {
+			await watch();
 			await manager.receiveAssetSpliceLocked(
 				f.devices[1].party.binding.nodeId,
 				encodeSpliceLockedMessage({
@@ -115,19 +153,37 @@ describe("a server's error on the history of an adopted funding (#2440)", functi
 					fundingTxid: Buffer.from(txid, 'hex').reverse()
 				})
 			);
-			expect(await after(1), 'adopted').to.equal(true);
-			backend.coins.set(script, []);
+			expect(await next(), 'adopted').to.equal(true);
+			expect(rows()).to.deep.equal(['local', 'peer', 'adopt']);
+			list(false);
 			server.refuse(script);
 			for (let n = 0; n < 10; n++)
-				expect(await after(1), 'refused').to.equal(false);
+				expect(await next(), 'refused').to.equal(false);
+			expect(rows()).to.deep.equal(['local', 'peer', 'adopt']);
 			server.refused.clear();
-			backend.coins.set(script, [coin]);
-			expect(await after(1), 'answered').to.equal(true);
-			watcher.stop();
-		} finally {
-			for (const d of f.devices) d.store.close();
-			fs.rmSync(dir, { recursive: true, force: true });
-		}
+			list(true);
+			expect(await next(), 'answered').to.equal(true);
+		});
+
+		it("does not lock on the host's check of an earlier block", async () => {
+			let verified!: () => void;
+			verifying = new Promise<void>((done): void => {
+				verified = done;
+			});
+			const watching = watch();
+			await settle();
+			list(false);
+			server.refuse(script);
+			await blocks(1);
+			verified();
+			await watching;
+			await settle();
+			expect(rows()).to.deep.equal([]);
+			server.refused.clear();
+			list(true);
+			await blocks(1);
+			expect(rows()).to.deep.equal(['local']);
+		});
 	});
 
 	describe('an adopted conversion', () => {
