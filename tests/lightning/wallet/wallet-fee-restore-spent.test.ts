@@ -34,12 +34,18 @@
  * - P13 (pin, the 6b2 diff review's NOTE-6): X spent by A in the mempool,
  *   `spentBy` naming only Y's funding, the server's answer carrying A as
  *   well: refused; A named, restored.
+ * - P14: P1's coin, restored over the real `Wallet`, a class whose methods
+ *   need their object.
  *
  * Texts are literals. Mutants are listed in the worker's mutants log (the
  * worker's mutants-<head>.log names each).
  */
+import net from 'net';
+import tls from 'tls';
 import { expect } from 'chai';
-import { Transaction } from 'bitcoinjs-lib';
+import { address, networks, Transaction } from 'bitcoinjs-lib';
+import { EAddressType, EAvailableNetworks, ok, Wallet } from '../../../src';
+import { WalletFundingProvider } from '../../../src/lightning/wallet/wallet-funding-provider';
 import { TestChain, TestChainBackend } from '../helpers/auxiliary-chain';
 import {
 	chainWallet,
@@ -422,5 +428,51 @@ describe("Wallet fee inputs: a coin the wallet's own unconfirmed transaction spe
 				x.p.restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] })
 			)
 		).to.equal('restored');
+	});
+
+	it('P14. X spent by A: restored over the real `Wallet`', async () => {
+		const created = await Wallet.create({
+			mnemonic: 'abandon '.repeat(11) + 'about',
+			network: EAvailableNetworks.regtest,
+			addressType: EAddressType.p2wpkh,
+			electrumOptions: { net, tls },
+			remainOffline: true,
+			disableRefreshOnCreate: true
+		});
+		if (created.isErr()) throw created.error;
+		const wallet = created.value;
+		try {
+			await wallet.refreshWallet({});
+			const [own] = Object.values(wallet.data.addresses.p2wpkh);
+			const script = address.toOutputScript(own.address, networks.regtest);
+			const X = new Transaction();
+			X.addInput(Buffer.alloc(32, 7), 0);
+			X.addOutput(script, 20_000);
+			const A = spendOf(X, 2_000, script);
+			const listed = await wallet.updateData({
+				utxos: [
+					{ ...own, tx_hash: A.getId(), tx_pos: 0, value: 18_000, height: 0 }
+				]
+			});
+			if (listed.isErr()) throw listed.error;
+			wallet.electrum.getTransactions = async (): Promise<Any> =>
+				ok({
+					data: [
+						{
+							data: { tx_hash: A.getId() },
+							result: { txid: A.getId(), hex: A.toHex() }
+						}
+					]
+				});
+			const [signer] = await new WalletFundingProvider(
+				wallet
+			).restoreFeeBumpInputs([specOf(X, 0)], { spentBy: [A.getId()] });
+			expect(signer.value).to.equal(20_000n);
+			const [signature, key] = signer.signWitness(A, 0, signer.value);
+			expect(signature.length).to.be.within(68, 73);
+			expect(key.toString('hex')).to.equal(own.publicKey);
+		} finally {
+			await wallet.stop({ refreshTimeout: 1000 });
+		}
 	});
 });

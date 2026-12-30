@@ -245,7 +245,7 @@ describe('Routed asset payments: the coins of a raise and its waits (#2187 Step 
 			const R = c.R;
 			const { claim, h } = await stalledClaim(c);
 			const wallet = c.wallet[R].wallet as Any;
-			const list = wallet.listUtxos;
+			const list = wallet.listUtxos.bind(wallet);
 			wallet.listUtxos = (): Any[] =>
 				list().filter((u: { height: number }) => u.height > 0);
 			try {

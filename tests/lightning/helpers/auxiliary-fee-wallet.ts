@@ -41,6 +41,23 @@ const err = (
 	error: { message }
 });
 
+/**
+ * `object`, whose methods fail when they are called without it, as those of
+ * the real `Wallet` do.
+ */
+function withMethods<T extends object>(object: T): T {
+	for (const [name, method] of Object.entries(object))
+		if (typeof method === 'function')
+			Object.assign(object, {
+				[name](this: unknown, ...args: unknown[]): unknown {
+					if (!this)
+						throw new TypeError(`${name} was called without its object`);
+					return method(...args);
+				}
+			});
+	return object;
+}
+
 /** The journal of the fee pool, kept across a restart of its node. */
 export class FeeJournal implements ILedgerKeyValueStorage {
 	rows = new Map<string, string>();
@@ -125,7 +142,7 @@ export function chainWallet(
 		return found;
 	};
 
-	const wallet: IWalletLike = {
+	const wallet = withMethods<IWalletLike>({
 		id: `fee-wallet-${tag}`,
 		network: 'regtest',
 		send: async () => ok(''),
@@ -191,7 +208,7 @@ export function chainWallet(
 				return err((error as Error).message);
 			}
 		},
-		electrum: {
+		electrum: withMethods<IWalletLike['electrum']>({
 			getTransactions: async ({ txHashes }) =>
 				ok({
 					data: txHashes.map(({ tx_hash }) => ({
@@ -217,8 +234,8 @@ export function chainWallet(
 					return err((error as Error).message);
 				}
 			}
-		}
-	};
+		})
+	});
 
 	const whole: IFixedOutputFeePolicy = {
 		storage: journal,
