@@ -572,6 +572,8 @@ export interface IChainWatcherChannelManager {
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
+	/** Whether a view newer than `tip` left an adopted conversion out (#2417). */
+	conversionLeftOutAfter?(id: string, txid: string, tip: number): boolean;
 	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b); `unspent`: this scan found the candidate's output unspent (#2383). */
 	observeConversionFunding?(
 		id: string,
@@ -3872,13 +3874,21 @@ export class ChainWatcher extends EventEmitter {
 				throw err;
 			}
 		}
+		// An older view does not bring back a conversion that a newer one left out.
+		const height = this.channelManager.conversionLeftOutAfter?.(
+			id,
+			watched.txid,
+			this.currentBlockHeight
+		)
+			? undefined
+			: funding?.height;
 		this.channelManager.observeFinalFunding?.(
 			id,
 			watched.txid,
-			funding?.height,
+			height,
 			parentAtDepth
 		);
-		this.setFinalFundingDepth(watched, funding?.height ?? 0);
+		this.setFinalFundingDepth(watched, height ?? 0);
 		if (!funding && !splice && !conversion)
 			await this.checkFundingSpent(watched, generation, key);
 	}

@@ -371,6 +371,11 @@ export class ConversionLockCoordinator {
 		return !!this.entries.get(key(id, txid))?.sample;
 	}
 
+	/** Whether a view newer than `tip` left the adopted candidate out (#2417). */
+	leftOutAfter(id: string, txid: string, tip: number): boolean {
+		return (this.entries.get(key(id, txid))?.absent ?? 0) > tip;
+	}
+
 	/** The candidate has an entry whose journal reads (2.5: an unreadable one takes nothing). */
 	has(id: string, txid: string): boolean {
 		const e = this.entries.get(key(id, txid));

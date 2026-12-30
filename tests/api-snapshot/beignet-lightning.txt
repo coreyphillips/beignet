@@ -1025,6 +1025,7 @@ property chain.IChainMonitorState.trackedOutputs: chain.ITrackedOutput[]
 interface chain.IChainWatcherChannelManager
 method chain.IChainWatcherChannelManager.assetOpeningAnchor?(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
 method chain.IChainWatcherChannelManager.beginFinalFundingObservation?(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
+method chain.IChainWatcherChannelManager.conversionLeftOutAfter?(id: string, txid: string, tip: number): boolean
 method chain.IChainWatcherChannelManager.endAssetAnchorGroups?(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
 method chain.IChainWatcherChannelManager.finalSpliceParent?(id: string, txid: string): IFinalFundingReference | undefined
 method chain.IChainWatcherChannelManager.forgetFinalFundingConfirmation?(id: Buffer, txid?: string): void
@@ -1761,6 +1762,7 @@ get channel.ChannelManager.channelIndexTipFloorArmed(): boolean
 method channel.ChannelManager.channelsAwaitingDurability(): Set<string>
 method channel.ChannelManager.checkFinalHtlcDeadlines(height: number, claimMargin: number, offeredGrace: number, owedPreimage?: (id: string, htlcId: bigint, hash: Buffer) => Buffer | undefined, profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean): void
 method channel.ChannelManager.closeFforEpoch(channelId: Buffer): channel.ChannelResult
+method channel.ChannelManager.conversionLeftOutAfter(id: string, txid: string, tip: number): boolean
 method channel.ChannelManager.countChannelsWithPeer(pubkey: string): number
 method channel.ChannelManager.createDualFundedChannel(peerPubkey: string, params: channel.IDualFundingParams, opts?: { trusted?: boolean; contribution?: { inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }; }): channel.Channel
 method channel.ChannelManager.createFunding(channel: channel.Channel, fundingTxid: Buffer, fundingOutputIndex: number, signature: Buffer): Buffer | null

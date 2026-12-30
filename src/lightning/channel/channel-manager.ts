@@ -13937,6 +13937,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	hasConversionLock(id: string, txid: string): boolean {
 		return !!this.conversionLock?.has(id, txid);
 	}
+	/** Whether a view newer than `tip` left an adopted conversion out (#2417). */
+	conversionLeftOutAfter(id: string, txid: string, tip: number): boolean {
+		return !!this.conversionLock?.leftOutAfter(id, txid, tip);
+	}
 	/**
 	 * The chain watcher's observation of a released conversion candidate
 	 * (#2151 Step 5a, 2.3): `prove` is the backend's inclusion lookup with
