@@ -15,6 +15,7 @@ import { assetCloseNegotiated } from '../features/asset-close';
 import { assetConversionNegotiated } from '../features/asset-conversion';
 import {
 	channelTypeRecordsOf,
+	fundingOutpoint,
 	currentKindOf,
 	type IFinalChannelTypeRecord
 } from '../storage/final-channel-type';
@@ -16053,6 +16054,49 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return rates;
 	}
 
+	/**
+	 * What `finalFundingsUpTo` read. Made on first use, so a manager built from
+	 * its prototype reads it too.
+	 */
+	private finalFundingsRead?: Map<string, string[]>;
+
+	/**
+	 * The txids of a final channel's fundings up to `ref`, oldest first: the
+	 * opening's, and each splice's and switch's of every era, by the funding
+	 * that each one spent. They never change behind a funding, so they are read
+	 * once for each: the forwards list the channel for every payment. Read
+	 * tolerantly: a history that cannot be read takes no channel off the list.
+	 */
+	private finalFundingsUpTo(
+		id: string,
+		ref: Pick<IFinalFundingReference, 'fundingTxHex' | 'fundingOutputIndex'>
+	): readonly string[] {
+		const tip = fundingOutpoint(ref);
+		const read = (this.finalFundingsRead ??= new Map());
+		const known = read.get(tip.txid);
+		if (known) return known;
+		let fundings: IFinalChannelFunding[];
+		try {
+			fundings =
+				finalBranchReaders(
+					this.config.finalOpening!.storage
+				)?.finalChannelFundings(id) ?? [];
+		} catch {
+			return [tip.txid];
+		}
+		const txids: string[] = [];
+		let at: IFinalChannelFunding['parent'] = tip;
+		while (at && !txids.includes(at.txid)) {
+			const { txid, outputIndex } = at;
+			txids.unshift(txid);
+			at = fundings.find(
+				(f): boolean => f.txid === txid && f.outputIndex === outputIndex
+			)?.parent;
+		}
+		read.set(tip.txid, txids);
+		return txids;
+	}
+
 	finalOpeningInfo(id?: Buffer): IChannelInfo[] {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage) return [];
@@ -16127,9 +16171,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// spent (#2151 Step 5c2a, section 7 and v1.1 item 14): the attempts
 				// are the current era's, so an earlier era's splice, which a
 				// record replaced, is never listed (#2151 Step 5a, 5.4).
-				const fundingRef =
-					active?.funding ?? adopted ?? typeRecord?.funding ?? candidate;
+				const adoptedRef =
+					asset?.active?.candidate.funding ??
+					adopted ??
+					typeRecord?.funding ??
+					candidate;
+				const fundingRef = asset?.closing?.funding ?? adoptedRef;
 				const activeTx = bitcoin.Transaction.fromHex(fundingRef.fundingTxHex);
+				const previousFundingTxids = this.finalFundingsUpTo(
+					candidate.channelId,
+					fundingRef
+				).slice(0, -1);
+				// A splice or a switch locks on a funding that has locked. The
+				// funding of a force close can be one that has not.
+				const locked = this.finalFundingsUpTo(candidate.channelId, adoptedRef);
+				const lockedFundingTxids =
+					readyExchanged || locked.length > 1 ? [...locked] : [];
 				// An asset record's balances are its current asset ledger's.
 				const latest =
 					asset || typeRecord?.type === 'asset'
@@ -16232,13 +16289,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								.localRecovery.localBalanceMsat
 						)
 					}),
-					...(asset?.previousFundingTxids.length && {
-						previousFundingTxids: asset.previousFundingTxids,
-						lockedFundingTxids: [
-							...asset.previousFundingTxids,
-							asset.active!.candidate.fundingTxid
-						]
-					}),
+					...(previousFundingTxids.length && { previousFundingTxids }),
+					...(lockedFundingTxids.length && { lockedFundingTxids }),
 					...(status
 						? { htlcCount: status.htlcs.length }
 						: (asset || typeRecord?.type === 'asset') && !dataLoss

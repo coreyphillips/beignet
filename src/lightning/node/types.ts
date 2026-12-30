@@ -1479,17 +1479,17 @@ export interface IChannelInfo {
 	pendingSpliceTxid?: string;
 	/**
 	 * Funding txids this channel ran on before fundingTxid, oldest first
-	 * (display byte order), one per adopted splice. Absent on a channel
-	 * that has never been spliced (issue #1060).
+	 * (display byte order), one per adopted splice or asset conversion.
+	 * Absent on a channel that has had neither (issue #1060).
 	 */
 	previousFundingTxids?: string[];
 	/**
 	 * Funding txids this channel has locked, oldest first (display byte
 	 * order): the open's funding once both channel_ready messages crossed,
-	 * and each splice's funding once both splice_locked messages did (issue
-	 * #1899). Kept through close, so it still answers once the channel has
-	 * closed or while its peer is away. A force close that adopts a confirmed
-	 * splice locks nothing.
+	 * and the funding of each splice or asset conversion once both
+	 * splice_locked messages did (issue #1899). Kept through close, so it
+	 * still answers once the channel has closed or while its peer is away. A
+	 * force close that adopts a confirmed splice locks nothing.
 	 *
 	 * Complete for the locks this version recorded. A channel written by an
 	 * earlier version is seeded on load with what its stored state proves

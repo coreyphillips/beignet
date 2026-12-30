@@ -1,10 +1,12 @@
 /**
  * The answers of a daemon over a wallet with an open plain final channel:
- * `GET /balance` and `GET /info` count the bitcoin that `GET /channels` lists.
+ * `GET /balance` and `GET /info` count the bitcoin that `GET /channels` lists,
+ * and that one names each funding that the channel ran on.
  *
- * Two nodes open the channel over the fake chain of the tests. The daemon
- * then starts from the opener's own files, on regtest, dials a port nothing
- * listens on, and is told of the funding as its chain watcher would tell it.
+ * Two nodes open the channel over the fake chain of the tests, and their two
+ * stores splice it once. The daemon then starts from the opener's own files, on
+ * regtest, and dials a port nothing listens on. What its chain watcher would
+ * tell it of the funding comes later, as after each start.
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
@@ -26,6 +28,8 @@ import {
 	openPlainChannel,
 	readyChannel
 } from '../lightning/helpers/final-life';
+import { boundParticipant } from '../lightning/helpers/final-opening-signing';
+import { plainWire } from '../lightning/helpers/final-plain-wire';
 
 /** A conversion wallet runs only with a complete asset host. */
 const assets: IBeignetExtension = {
@@ -41,7 +45,7 @@ const assets: IBeignetExtension = {
 	})
 };
 
-describe('GET /balance of a daemon with a plain final channel', function () {
+describe('A daemon with a plain final channel', function () {
 	this.timeout(120_000);
 	const s = scratch('final-balance-cli-');
 	const { HOME } = process.env;
@@ -72,15 +76,26 @@ describe('GET /balance of a daemon with a plain final channel', function () {
 				.on('error', reject);
 		});
 
-	it('has its bitcoin in lightning and total, as the channel list has it', async () => {
+	it('has its bitcoin in lightning and total from the start on, as the channel list has it, and lists its fundings', async () => {
 		const live = await openPlainChannel(s);
 		await readyChannel(live);
 		const [{ store, file, mnemonic }] = live.wallets;
 		const id = channelOf(live);
-		const txid = Transaction.fromHex(
+		const opening = Transaction.fromHex(
 			store.loadFinalOpening(id)!.fundingTxHex
 		).getId();
 		live.close();
+		const wire = plainWire(
+			live.wallets.map((wallet) => wallet.store),
+			live.wallets.map(({ root, binding }) =>
+				boundParticipant(root, 1, binding)
+			),
+			id
+		);
+		const splice = await wire.spliceOut();
+		wire.adopt(splice);
+		wire.destroy();
+		const txid = splice.getId();
 		store.close();
 		daemon = await startDaemon({
 			network: 'regtest',
@@ -99,31 +114,37 @@ describe('GET /balance of a daemon with a plain final channel', function () {
 			assetConversion: true,
 			extensions: [assets]
 		});
+		const answers = async (state: string): Promise<void> => {
+			const [row] = await get<Record<string, unknown>[]>('/channels');
+			expect(row).to.include({
+				channelId: id,
+				state,
+				localBalanceSats: 389_500,
+				fundingTxid: txid
+			});
+			expect(row.previousFundingTxids).to.deep.equal([opening]);
+			expect(row.lockedFundingTxids).to.deep.equal([opening, txid]);
+			expect(await get('/balance')).to.deep.equal({
+				onchain: 0,
+				lightning: 389_500,
+				total: 389_500,
+				unsettledSats: 0,
+				splicingSats: 0
+			});
+			expect(await get('/info')).to.include({
+				onchainBalanceSats: 0,
+				lightningBalanceSats: 389_500,
+				pendingCloseBalanceSats: 0,
+				erroredBalanceSats: 0,
+				splicingBalanceSats: 0
+			});
+		};
+		await answers('AWAITING_FUNDING_CONFIRMED');
 		const manager = (
 			daemon.node as unknown as { node: LightningNode }
 		).node.getChannelManager();
 		manager.observeFinalFunding(id, txid, 100, false);
 		manager.handleFundingConfirmed(Buffer.from(id, 'hex'), txid as never);
-
-		const [row] = await get<Record<string, unknown>[]>('/channels');
-		expect(row).to.include({
-			channelId: id,
-			state: 'AWAITING_REESTABLISH',
-			localBalanceSats: 400_000
-		});
-		expect(await get('/balance')).to.deep.equal({
-			onchain: 0,
-			lightning: 400_000,
-			total: 400_000,
-			unsettledSats: 0,
-			splicingSats: 0
-		});
-		expect(await get('/info')).to.include({
-			onchainBalanceSats: 0,
-			lightningBalanceSats: 400_000,
-			pendingCloseBalanceSats: 0,
-			erroredBalanceSats: 0,
-			splicingBalanceSats: 0
-		});
+		await answers('AWAITING_REESTABLISH');
 	});
 });

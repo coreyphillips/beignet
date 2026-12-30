@@ -52,6 +52,12 @@ describe('asset splice balances and commitment admission on the original devices
 				BigInt(branch.localRecovery.localBalanceMsat)
 			);
 			assert.equal(row.pendingSpliceTxid, undefined);
+			assert.deepEqual(
+				row.previousFundingTxids,
+				i ? undefined : [e.parent.fundingTxid]
+			);
+			// Neither side sent its channel_ready here, and the splice never locked.
+			assert.equal(row.lockedFundingTxids, undefined);
 		}
 	});
 	it('reports the original balance until both locks and import, the exact candidate after import, and zero available after reconciliation', async () => {
@@ -144,6 +150,10 @@ describe('asset splice balances and commitment admission on the original devices
 			assert.equal(adopted.fundingSatoshis, 150000n);
 			assert.equal(adopted.pendingSpliceTxid, undefined);
 			assert.deepEqual(adopted.previousFundingTxids, [e.parent.fundingTxid]);
+			assert.deepEqual(adopted.lockedFundingTxids, [
+				e.parent.fundingTxid,
+				txid
+			]);
 			assert.equal(adopted.htlcCount, 0);
 			assert.equal(adopted.htlcUsable, false);
 			// The second answer without it, at a higher tip, takes it back (#2417).

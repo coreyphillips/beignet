@@ -1187,7 +1187,7 @@ interface ChannelInfo {
   htlcCount?: number;       // number of active HTLCs
   pendingSpliceLocalBalanceSats?: number;  // local balance once the in-flight splice locks; present only mid-splice
   pendingSpliceTxid?: string;              // the in-flight splice's txid, display order; present exactly when pendingSpliceLocalBalanceSats is (issue #1060)
-  previousFundingTxids?: string[];         // fundings retired by adopted splices, oldest first, display order; absent when never spliced (issue #1060)
+  previousFundingTxids?: string[];         // fundings retired by adopted splices and asset conversions, oldest first, display order; absent with neither (issue #1060)
   lockedFundingTxids?: string[];           // fundings this channel locked (both channel_ready, or both splice_locked), oldest first, display order; kept through close. Not listed or absent means not known, not never locked: a channel from an earlier version is seeded only with what its stored state proves. On a zero-conf channel a lock comes before confirmation (issue #1899)
   conversion?: {            // a final channel's asset conversion status, its newest attempt; absent with none (#2151 E1b)
     state: 'pending' | 'withdrawn' | 'released' | 'funded' | 'cancelled'

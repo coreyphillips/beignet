@@ -284,13 +284,13 @@ describe('A plain final channel in the balance', function () {
 			]);
 		});
 
-		it('is back after a restart once the chain has shown its funding again', async () => {
+		it('counts after a restart too, before the chain has shown its funding again', async () => {
 			const w = await openedAndReady();
 			w.live.restart(0);
 			w.trail.seen();
 			await confirmAt(w, 0);
 			expect(w.trail.seen()[0]).to.deep.equal([
-				[ChannelState.AWAITING_FUNDING_CONFIRMED, {}],
+				[ChannelState.AWAITING_FUNDING_CONFIRMED, { lightning: 400_000 }],
 				[ChannelState.AWAITING_REESTABLISH, { lightning: 400_000 }]
 			]);
 		});
@@ -415,9 +415,6 @@ describe('A plain final channel in the balance', function () {
 				outputs: []
 			});
 			expect(both(r.p)[0], 'before its lock').to.deep.equal({ lightning });
-			await mineChild(r, into);
-			const more = { lightning: lightning + 10_000 };
-			expect(both(r.p)[0]).to.deep.equal(more);
 
 			// Side 0 at each message: at its own as it sends them, at the peer's
 			// as they arrive. None is held.
@@ -432,6 +429,16 @@ describe('A plain final channel in the balance', function () {
 				if (m.from === 1) look(m);
 				return false;
 			});
+			await mineChild(r, into);
+			const more = { lightning: lightning + 10_000 };
+			expect(both(r.p)[0]).to.deep.equal(more);
+			// Its lock is one of the moments when the list has an open channel
+			// wait for its funding.
+			expect(at['0 SPLICE_LOCKED']).to.deep.equal([
+				ChannelState.AWAITING_FUNDING_CONFIRMED,
+				{ lightning }
+			]);
+
 			const out = await fundEraSplice(r, 'out', ERA_SPLICE_OUT);
 			const less = { lightning: lightning - 500 };
 			// No payment starts while the two agree on it.
