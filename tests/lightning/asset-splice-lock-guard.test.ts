@@ -441,12 +441,12 @@ describe('What takes an adopted asset splice back (#2417)', function () {
 			closed = true;
 		});
 
-		it('is not taken back by two answers without it that have one with it between them', async () => {
+		it('is not taken back by two answers without it that have one with it between them, at the tip of the first', async () => {
 			await check(LOCKED + 1);
-			await check(LOCKED + 2, HEIGHT);
-			await check(LOCKED + 3);
+			await check(LOCKED + 1, HEIGHT);
+			await check(LOCKED + 2);
 			expect(after()).to.deep.equal([]);
-			await check(LOCKED + 4);
+			await check(LOCKED + 3);
 			expect(after()).to.deep.equal(HELD);
 		});
 
