@@ -8,7 +8,7 @@
 
 import { isAssetOpeningType } from '../lightning/features/asset-opening';
 import type { IrohDaemonConfig } from './iroh-config';
-import { validateIrohConfig } from './iroh-config';
+import { fundingPeer, validateIrohConfig } from './iroh-config';
 import type { PorchDaemonConfig } from './porch-config';
 import {
 	parsePorchProxy,
@@ -83,8 +83,17 @@ import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import { dbRestoreMarkerPath, holdDbRestoredChannels } from './restore';
 import { writeAssetChannelFrame } from './asset-channel-frame';
 import { deriveBackupMacKey, writeBackupMac } from './backup-mac';
-import { generateFinalDaemonWallet } from '../lightning/storage/final-wallet-generation';
+import {
+	finalWalletGeneration,
+	generateFinalDaemonWallet
+} from '../lightning/storage/final-wallet-generation';
+import {
+	admitsFinalNetwork,
+	finalNetworkNamed,
+	turnOnMainnetRules
+} from '../lightning/storage/final-wallet-network';
 import { bindFinalDaemonView } from '../lightning/storage/final-daemon-admission';
+import { requireFinalAssetProvider } from '../lightning/node/final-asset-provider';
 import type { IFinalWalletBinding } from '../lightning/storage/final-wallet-format';
 import { requireLegacyWallet } from '../lightning/storage/wallet-format-guard';
 import { assertLegacyWalletFile } from '../lightning/storage/final-wallet-format';
@@ -545,6 +554,13 @@ export interface BeignetNodeOptions
 	assetSpliceRecovery?: boolean;
 	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
 	assetConversion?: boolean;
+	/**
+	 * For tests on regtest: run the final wallet under the rules real blocks
+	 * and fees need, with regtest's difficulty as the floor and the Electrum
+	 * server's fee estimates. Refused on every other network. The wallet does
+	 * not keep it, so each start needs it.
+	 */
+	mainnetRulesOnRegtest?: boolean;
 	/**
 	 * option_wumbo (large_channels, default false): advertise the bit and lift
 	 * the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it.
@@ -2687,6 +2703,10 @@ interface IRecencyHold {
 	reestablishSecretMissing?: true;
 }
 
+type FundingAddress =
+	| { host: string; port: number }
+	| { iroh: { endpointId: string; relayUrl: string } | null };
+
 /** The inbound listeners a node can be asked to bind. */
 type ListenerKind = 'tcp' | 'websocket' | 'iroh' | 'porch';
 
@@ -3354,6 +3374,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				'Asset conversion requires a separately enrolled final wallet'
 			);
 		if (
+			opts.mainnetRulesOnRegtest !== undefined &&
+			(typeof opts.mainnetRulesOnRegtest !== 'boolean' ||
+				(opts.mainnetRulesOnRegtest &&
+					(opts.finalTaprootWallet !== true || opts.network !== 'regtest')))
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'mainnetRulesOnRegtest requires a final wallet on regtest'
+			);
+		if (
 			opts.finalTaprootWallet !== undefined &&
 			typeof opts.finalTaprootWallet !== 'boolean'
 		)
@@ -3363,7 +3393,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			);
 		if (
 			opts.finalTaprootWallet &&
-			(opts.network !== 'regtest' ||
+			(!admitsFinalNetwork(
+				finalWalletGeneration(
+					opts.finalCommitmentUpdates,
+					opts.dualFundedAssets,
+					opts.assetSplice,
+					opts.assetSpliceRecovery,
+					opts.assetConversion
+				),
+				opts.network
+			) ||
 				opts.storage ||
 				opts.storageEncryption === false ||
 				(opts.recoveryMode !== undefined && opts.recoveryMode !== 'off') ||
@@ -3387,7 +3426,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						opts.dualFundedAssets,
 						opts.assetSplice,
 						opts.assetSpliceRecovery,
-						opts.assetConversion
+						opts.assetConversion,
+						finalNetworkNamed(opts.network)
 				  )
 				: undefined;
 		const mnemonic = fresh?.mnemonic ?? (opts.mnemonic || generateMnemonic());
@@ -3415,7 +3455,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 		const instance = new BeignetNode(mnemonic, networkName, dataDir);
 		instance.generatedFinalBinding = fresh?.binding;
-		await instance.init(opts);
+		try {
+			await instance.init(opts);
+		} catch (err) {
+			// A final wallet's database opens once at a time, in this process
+			// too, so a refused start gives it back for the next one (#2403).
+			if (opts.finalTaprootWallet)
+				await instance.destroy().catch((): void => undefined);
+			throw err;
+		}
 		if (dirMode?.error) {
 			instance.log('warn', 'Could not restrict data directory permissions', {
 				dataDir,
@@ -3491,6 +3539,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			this.generatedFinalBinding = undefined;
 			this.storage = store;
 			store.assertFinalDaemonIdentity(nodeId);
+			if (opts.mainnetRulesOnRegtest) turnOnMainnetRules(store);
 			this._bootOpts = opts;
 			return;
 		}
@@ -3848,31 +3897,72 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * provider (issue #2093), as the daemon's own: a stable code and a
 	 * sentence an operator can act on. Anything else comes back undefined.
 	 * The engine threw before it rewrote a row, so the same database starts
-	 * once the extension that supplies the provider is attached.
+	 * once the extension that supplies the provider is attached. A final
+	 * wallet's channel that does not read has a sentence of its own (#2403).
 	 */
 	private assetProviderRequired(err: unknown): BeignetError | undefined {
 		if (!(err instanceof AuxiliaryProviderRequiredError)) return undefined;
-		const count = err.channelIds.length;
+		const channelIds = [...err.channelIds];
+		const count = channelIds.length;
+		const unreadable = [...err.unreadable].map(
+			([channelId, reason]): { channelId: string; reason: string } => ({
+				channelId,
+				reason
+			})
+		);
 		const failed = (this._extensionHost?.describe() ?? []).filter(
 			(extension) => extension.state === 'failed'
 		);
-		this.log('error', 'Asset channels are stored and nothing can run them', {
-			channelIds: [...err.channelIds]
-		});
-		return new BeignetError(
-			'ASSET_PROVIDER_REQUIRED',
-			`This wallet has ${count} asset channel${count === 1 ? '' : 's'} and ` +
-				'no extension attached to it can run them, so it was not started ' +
-				'and nothing was changed. Start it with the extension that ' +
-				'opened them.' +
-				failed
-					.map(
-						(extension) =>
-							` Extension "${extension.id}" failed: ` +
-							`${extension.error ?? 'unknown error'}.`
-					)
-					.join('')
+		const details = {
+			channelIds,
+			...(unreadable.length > 0 && { unreadable })
+		};
+		this.log(
+			'error',
+			err.paymentsUndeclared
+				? 'Asset channels have a payment in flight and nothing can end it'
+				: 'Asset channels are stored and nothing can run them',
+			details
 		);
+		const held =
+			`This wallet has ${count} asset channel` + (count === 1 ? '' : 's');
+		let why: string;
+		if (err.paymentsUndeclared) {
+			why =
+				`${held} with a payment in flight, and the extension attached to ` +
+				'it does not declare payments (assetSplicePaymentsVersion), so ' +
+				'nothing would bring such a payment to its end. It was not started ' +
+				'and nothing was changed. Start it with an extension that declares ' +
+				'payments again.';
+		} else if (count > 0) {
+			why =
+				`${held} and no extension attached to it can run them, so it was ` +
+				'not started and nothing was changed. Start it with the extension ' +
+				'that opened them.';
+		} else {
+			why =
+				'It was not started and nothing was changed. Start it with the ' +
+				'release that last ran it, and with the extension that opened its ' +
+				'asset channels.';
+		}
+		const refusal = new BeignetError(
+			'ASSET_PROVIDER_REQUIRED',
+			[
+				...unreadable.map(
+					({ channelId, reason }): string =>
+						`The records of channel ${channelId} do not read (${reason}), ` +
+						'so whether this wallet holds an asset there is not known.'
+				),
+				why,
+				...failed.map(
+					(extension): string =>
+						`Extension "${extension.id}" failed: ` +
+						`${extension.error ?? 'unknown error'}.`
+				)
+			].join(' ')
+		);
+		refusal.details = details;
+		return refusal;
 	}
 
 	/**
@@ -3962,6 +4052,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * restore-pending.
 	 */
 	private async initNode(opts: BeignetNodeOptions): Promise<void> {
+		// With no extension nothing answers later either, so this comes before
+		// the on-chain wallet writes a row (#2403).
+		if (opts.finalTaprootWallet && !this._extensionHost)
+			requireFinalAssetProvider(this.sqlite()!, undefined);
 		const networkName = this.networkName;
 		const defaults = DEFAULT_ELECTRUM[networkName];
 		const rawElectrumHost = opts.electrumHost || defaults.host;
@@ -4040,6 +4134,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			...(opts.feeEstimationSource
 				? { feeEstimationSource: opts.feeEstimationSource }
 				: {}),
+			...(opts.mainnetRulesOnRegtest ? { estimateFeesOnRegtest: true } : {}),
 			electrumOptions: {
 				net: nodeNet(),
 				tls: walletTls,
@@ -4094,6 +4189,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// before anything is built on either. Without one, everything below
 		// is as it was before the members existed.
 		const supplied = this._extensionHost?.auxiliarySupply();
+		// The node asks this too; here it comes before the coins of the final
+		// wallet's openings are pledged again (#2403).
+		if (opts.finalTaprootWallet)
+			requireFinalAssetProvider(this.sqlite()!, supplied?.auxiliaryChannels);
 
 		// 4. Create funding provider from wallet
 		const fundingProvider = this.walletFundingProvider(supplied);
@@ -4266,6 +4365,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				fundingProvider,
 				electrumBackend
 			);
+		const dfPeer = opts.dfIrohPeer ? fundingPeer(opts.dfIrohPeer) : undefined;
 		const constructStarted = Date.now();
 		this.node = LightningNode.fromMnemonic(this.mnemonic, {
 			coinType,
@@ -4288,6 +4388,14 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						relays: opts.irohRelays,
 						discovery: opts.irohDiscovery,
 						...(opts.irohRelayOnly ? { relayOnly: true } : {})
+				  }
+				: dfPeer
+				? {
+						// Outbound only. Do not start a listener or publish an endpoint.
+						factory: createNodeIrohEndpoint,
+						relays: [dfPeer.relayUrl],
+						discovery: false,
+						relayOnly: true
 				  }
 				: undefined,
 			autoReconnect: opts.autoReconnect ?? true,
@@ -4474,6 +4582,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			// in a previous run arrives, and nothing is served until an operator
 			// names a liquidity peer through POST /direct-funding/configure.
 			directFunding: {
+				irohPeer: dfPeer,
 				relayServer: opts.dfRelay === true,
 				policy:
 					opts.dfMinAmountSat !== undefined
@@ -12388,8 +12497,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * list stores for it, else the policy's address for it, else the one this
 	 * node dialed it at, and the receiver opens the channel with it when the
 	 * offer arrives, whatever the direct-funding policy says by then. Omitted,
-	 * the ranked primaries choose when any are configured: the first in
-	 * `listPrimaries` selection order with a known address is bound, the
+	 * the ranked primaries choose when any are configured: the first with a TCP address or
+	 * an Iroh introduction in selection order is bound, the
 	 * others are listed in `skipped`, and NO_PRIMARY_AVAILABLE answers when
 	 * none has one. Nothing is dialed, since the request is paid later and
 	 * the payer reaches this node through that primary's relay. With no
@@ -12400,6 +12509,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * (DF_MAX_REQUEST_TTL_MS); omitted, the store's default (an hour) applies.
 	 */
 	createDirectFundingRequest(opts: {
+		/** Share only an exact, already known public primary link. */
+		publicIrohUri?: string;
 		host?: string;
 		port?: number;
 		amountSats?: number;
@@ -12431,11 +12542,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			this.requireLiquidityPeerConfigured(pubkey);
 			return this.mintDirectFundingRequestAt(base, {
 				pubkey,
-				address: this.liquidityAddressOf(pubkey)
+				address: this.liquidityAddressOf(pubkey, opts.publicIrohUri)
 			});
 		}
 		if (this.primariesStore().get().primaries.length > 0) {
-			return this.steeredDirectFundingRequest(base);
+			return this.steeredDirectFundingRequest(base, opts.publicIrohUri);
 		}
 		return this.mintDirectFundingRequestAt(base);
 	}
@@ -12443,7 +12554,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	/** The mint at one peer, or at the policy's: the library call and its typed failures. */
 	private mintDirectFundingRequestAt(
 		base: { host?: string; port?: number; amountSat?: bigint; ttlMs?: number },
-		bound?: { pubkey: string; address?: { host: string; port: number } }
+		bound?: { pubkey: string; address?: FundingAddress }
 	): DirectFundingRequestInfo {
 		try {
 			const minted = this.node.mintDirectFundingRequest({
@@ -12451,7 +12562,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				...(bound
 					? {
 							liquidityPeer: bound.pubkey,
-							...(bound.address
+							...(bound.address && 'iroh' in bound.address
+								? { liquidityIroh: bound.address.iroh }
+								: bound.address
 								? {
 										liquidityHost: bound.address.host,
 										liquidityPort: bound.address.port
@@ -12511,8 +12624,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * socket's source port, which is ephemeral.
 	 */
 	private liquidityAddressOf(
-		pubkey: string
-	): { host: string; port: number } | undefined {
+		pubkey: string,
+		publicIrohUri?: string
+	): FundingAddress | undefined {
 		const stored = this.primariesStore()
 			.get()
 			.primaries.find((p) => p.pubkey === pubkey);
@@ -12526,6 +12640,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		) {
 			return { host: policy.liquidityHost, port: policy.liquidityPort };
 		}
+		// Keep a configured onion fallback compatible with existing payers.
+		// Do not publish a private pairing URL, or a stale TCP dial for a node
+		// which has since moved to Iroh.
+		if (stored?.uri && /^[^@]+@iroh:/i.test(stored.uri)) {
+			if (stored.uri === publicIrohUri) {
+				const { pubkey: key, endpointId, relayUrl } = fundingPeer(stored.uri);
+				if (key === pubkey) return { iroh: { endpointId, relayUrl } };
+			}
+			return { iroh: null };
+		}
 		return relayAddressOf(undefined, this.getPeerAddress(pubkey));
 	}
 
@@ -12534,15 +12658,18 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * payer could be told how to reach. A primary with no known address is
 	 * passed over and listed in `skipped`; with none left, NO_PRIMARY_AVAILABLE.
 	 */
-	private steeredDirectFundingRequest(base: {
-		host?: string;
-		port?: number;
-		amountSat?: bigint;
-		ttlMs?: number;
-	}): DirectFundingRequestInfo {
+	private steeredDirectFundingRequest(
+		base: {
+			host?: string;
+			port?: number;
+			amountSat?: bigint;
+			ttlMs?: number;
+		},
+		publicIrohUri?: string
+	): DirectFundingRequestInfo {
 		const skipped: ISteerSkip[] = [];
 		for (const candidate of this.receiveCandidates()) {
-			const address = this.liquidityAddressOf(candidate.pubkey);
+			const address = this.liquidityAddressOf(candidate.pubkey, publicIrohUri);
 			if (!address) {
 				const skip: ISteerSkip = {
 					pubkey: candidate.pubkey,
@@ -15644,6 +15771,21 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 	// ─────────────── Dual-Funding (v2 Channels) ───────────────
 
+	/** An opening refused for want of a usable fee estimate asks for one, so that trying again shortly finds it. */
+	private openOrRefuse<T>(run: () => T): T {
+		try {
+			return fundingOrRefuse(run);
+		} catch (err) {
+			// Forced: by itself the wallet asks once a minute at most.
+			if (
+				err instanceof BeignetError &&
+				err.code === BeignetErrorCode.FEE_ESTIMATE_NOT_READY
+			)
+				void this.wallet.updateFeeEstimates(true).catch(() => undefined);
+			throw err;
+		}
+	}
+
 	openChannelV2(
 		peerPubkey: string,
 		params: {
@@ -15742,7 +15884,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				);
 			}
 		}
-		const channel = fundingOrRefuse(() =>
+		const channel = this.openOrRefuse(() =>
 			this.node.openChannelV2(peerPubkey, {
 				fundingSatoshis: BigInt(params.amountSats),
 				...(params.dualFundedAssets === undefined

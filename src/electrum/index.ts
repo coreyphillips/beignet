@@ -5,6 +5,7 @@ import {
 	script as bitcoinScript
 } from 'bitcoinjs-lib';
 import * as electrum from 'rn-electrum-client/helpers';
+import electrumClients from 'rn-electrum-client/helpers/clients';
 
 import type {
 	EAddressType,
@@ -1318,6 +1319,34 @@ export class Electrum {
 		// its own list, and that client is still the one carrying the shared
 		// router's subscriptions. Only a peer nobody here chose is a stray dial.
 		return isConnectedServer(this.electrumNetwork, key);
+	}
+
+	/**
+	 * The server this wallet is connected to, as a key that changes with the
+	 * server, or '' when there is none. Never dials.
+	 */
+	public get connectedServer(): string {
+		return this._disconnected || !this.isOurPeer() ? '' : this.peerKey();
+	}
+
+	/**
+	 * One request to the server this wallet is connected to: its result as it
+	 * is, or a rejection with its error. Never dials: with no connection it
+	 * throws, where the client's own helpers connect to a random public server.
+	 * It has no time limit.
+	 */
+	public async requestFromServer(
+		method: string,
+		params: unknown[]
+	): Promise<unknown> {
+		const client =
+			this.connectedServer && electrumClients.mainClient[this.electrumNetwork];
+		if (!client) throw new Error(DISCONNECTED_ERROR);
+		const answer = await client.request(method, params);
+		// The client hands on the whole message when the result is empty.
+		return answer && typeof answer === 'object' && 'id' in answer
+			? answer.result
+			: answer;
 	}
 
 	/**

@@ -1,16 +1,50 @@
 import type { BIP32Interface } from 'bip32';
 import { Transaction } from 'bitcoinjs-lib';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import { MessageType } from '../message/types';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate';
 import type { FinalFundingWitnessSigner } from '../storage/final-opening-funding';
+import {
+	finalChannelKeys,
+	finalNetworkOf,
+	finalNodeKeys
+} from '../storage/final-wallet-network';
 
 export interface IFinalOpeningRuntime {
 	dualFunding?: import('./asset-opening-provider').IAuxiliaryDualFunding;
 	storage: SqliteStorage;
 	root: BIP32Interface;
 }
+
+// Kept by host, not by node: a restarted node can share the host of a
+// signature the node before it still awaits.
+const hostSigning = new WeakMap<object, Map<string, Promise<void>>>();
+
+/** Note a funding signature the opening's host has yet to answer. */
+export function noteHostSigning(
+	host: object,
+	id: string,
+	answer: Promise<unknown>
+): void {
+	const openings = hostSigning.get(host) ?? new Map<string, Promise<void>>();
+	hostSigning.set(host, openings);
+	const settled: Promise<void> = Promise.allSettled([
+		openings.get(id),
+		answer
+	]).then(() => {
+		if (openings.get(id) === settled) openings.delete(id);
+	});
+	openings.set(id, settled);
+}
+
+/** Resolves once the host has answered every funding signature of the opening. */
+export async function hostSigningSettled(
+	host: object,
+	id: string
+): Promise<void> {
+	await hostSigning.get(host)?.get(id);
+}
+
 export interface IFinalOpeningMessage {
 	signatureBatch?: Buffer[];
 	batchError?: string;
@@ -41,7 +75,7 @@ export function localSendsFirst(
 		: balance < 0n;
 }
 
-/** Drive a remembered regtest opening. Every returned wire message has already committed. */
+/** Drive a remembered opening. Every returned wire message has already committed. */
 export function resumeFinalOpening(
 	runtime: IFinalOpeningRuntime,
 	peer: string,
@@ -58,9 +92,10 @@ export function resumeFinalOpening(
 	const ourShare = storage.loadFinalPeerCommitment(id);
 	const ourFunding = storage.loadFinalLocalTxSignatures(id);
 	const theirFunding = storage.loadFinalPeerTxSignatures(id);
+	const network = finalNetworkOf(storage);
 	const localFirst = localSendsFirst(
 		candidate,
-		deriveLightningKeys(root, 1).nodePublicKey,
+		finalNodeKeys(network, root).nodePublicKey,
 		peer
 	);
 	const messages: IFinalOpeningMessage[] = [];
@@ -90,7 +125,7 @@ export function resumeFinalOpening(
 	}
 	let nonce = localNonce;
 	if (!nonce && original) {
-		const keys = deriveChannelKeys(root, 1, session.channelKeyIndex);
+		const keys = finalChannelKeys(network, root, session.channelKeyIndex);
 		nonce = storage.finalOpeningTxComplete(id, keys.fundingPrivkey);
 	}
 	if (nonce && (!message || !localNonce))

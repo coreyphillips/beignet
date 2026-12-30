@@ -89,8 +89,9 @@ describe('Routed asset payments: pins of the outbox, the pump and its closes (#2
 		// Measured at 99902cac in the same world, with no port there (815),
 		// plus six journal reads from `revocation()` checking its stored
 		// `local-revoke` before it saves (the revocation replay, #2187 Step 6
-		// R1c).
-		expect(reads).to.equal(821);
+		// R1c), plus four from #2339's two named writes (the peer exits and
+		// the secured state, which read once each, on each side).
+		expect(reads).to.equal(825);
 		expect(heads(w)).to.deep.equal([
 			'next=2 inProgress=false',
 			'next=2 inProgress=false'

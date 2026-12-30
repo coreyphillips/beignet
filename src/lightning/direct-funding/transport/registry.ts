@@ -20,6 +20,8 @@
 import type {
 	DfTransportDescriptor,
 	IDfDirectPeerTransport,
+	IDfIrohOnionTransport,
+	IDfIrohRelayTransport,
 	IDfOnionTransport,
 	IDfRelayTransport
 } from '../types';
@@ -73,6 +75,14 @@ export interface IDfRegistryPeerView {
 	): Promise<void>;
 }
 
+// The Iroh descriptors change how the peer is reached. Both use the same
+// message handlers, reply paths and exchange limits as the TCP descriptors.
+function laneType(type: number): number {
+	if (type === DfTransportType.IROH_ONION) return DfTransportType.ONION_MESSAGE;
+	if (type === DfTransportType.IROH_RELAY) return DfTransportType.LSP_RELAY;
+	return type;
+}
+
 export class DfTransportRegistry {
 	private readonly lanes = new Map<number, IResolvedRegistration>();
 
@@ -88,7 +98,7 @@ export class DfTransportRegistry {
 
 	/** Whether a lane of this type is registered and switched on. */
 	isEnabled(type: number): boolean {
-		return this.lanes.get(type)?.enabled === true;
+		return this.lanes.get(laneType(type))?.enabled === true;
 	}
 
 	/** Registered and enabled types, in registration order. */
@@ -160,7 +170,7 @@ export class DfTransportRegistry {
 				this.skip(descriptor.type, selfReason);
 				continue;
 			}
-			const registration = this.lanes.get(descriptor.type);
+			const registration = this.lanes.get(laneType(descriptor.type));
 			if (!registration) {
 				this.skip(descriptor.type, DfLaneSkipReason.UNKNOWN_TYPE);
 				continue;
@@ -249,7 +259,7 @@ export class DfTransportRegistry {
 			receiverNodeId
 		)) {
 			if (self && namesSelf(descriptor, self)) continue;
-			const registration = this.lanes.get(descriptor.type);
+			const registration = this.lanes.get(laneType(descriptor.type));
 			if (!registration?.enabled || registration.unavailable) continue;
 			if (awaiting.has(descriptor)) {
 				return { connection: 'awaiting_receiver', peerNodeId: receiverHex };
@@ -259,6 +269,8 @@ export class DfTransportRegistry {
 			if (this.peerView.isPeerConnected?.(target.peer)) {
 				return { connection: 'connected', peerNodeId: target.peer };
 			}
+			// Pasting a request is not consent to contact its Iroh endpoint.
+			if (!('host' in target)) return { connection: 'none' };
 			const connectPeer = this.peerView.connectPeer;
 			if (!connectPeer) return { connection: 'none' };
 			// Nobody awaits this dial. A failure is the send's to meet, and it dials
@@ -354,8 +366,16 @@ function laneName(type: number): string {
 function dialTarget(
 	descriptor: DfTransportDescriptor,
 	receiverHex: string
-): { peer: string; host: string; port: number } | null {
+): { peer: string; host: string; port: number } | { peer: string } | null {
 	switch (descriptor.type) {
+		case DfTransportType.IROH_ONION:
+			return {
+				peer: (descriptor as IDfIrohOnionTransport).introNodeId.toString('hex')
+			};
+		case DfTransportType.IROH_RELAY:
+			return {
+				peer: (descriptor as IDfIrohRelayTransport).relayNodeId.toString('hex')
+			};
 		case DfTransportType.DIRECT_PEER: {
 			const { host, port } = descriptor as IDfDirectPeerTransport;
 			return { peer: receiverHex, host, port };
@@ -390,14 +410,18 @@ function namesSelf(
 	self: Buffer
 ): DfLaneSkipReason | null {
 	if (
-		descriptor.type === DfTransportType.LSP_RELAY &&
-		(descriptor as IDfRelayTransport).relayNodeId.equals(self)
+		laneType(descriptor.type) === DfTransportType.LSP_RELAY &&
+		(
+			descriptor as IDfRelayTransport | IDfIrohRelayTransport
+		).relayNodeId.equals(self)
 	) {
 		return DfLaneSkipReason.SELF_RELAY;
 	}
 	if (
-		descriptor.type === DfTransportType.ONION_MESSAGE &&
-		(descriptor as IDfOnionTransport).introNodeId.equals(self)
+		laneType(descriptor.type) === DfTransportType.ONION_MESSAGE &&
+		(
+			descriptor as IDfOnionTransport | IDfIrohOnionTransport
+		).introNodeId.equals(self)
 	) {
 		return DfLaneSkipReason.SELF_INTRODUCTION;
 	}
@@ -449,11 +473,20 @@ export function withSynthesizedRelay(
 	transports: readonly DfTransportDescriptor[]
 ): DfTransportDescriptor[] {
 	const ordered = [...transports];
-	if (ordered.some((t) => t.type === DfTransportType.LSP_RELAY)) return ordered;
+	if (ordered.some((t) => laneType(t.type) === DfTransportType.LSP_RELAY))
+		return ordered;
 	const onion = ordered.find(
-		(t) => t.type === DfTransportType.ONION_MESSAGE
-	) as IDfOnionTransport | undefined;
+		(t) => laneType(t.type) === DfTransportType.ONION_MESSAGE
+	) as IDfOnionTransport | IDfIrohOnionTransport | undefined;
 	if (!onion) return ordered;
+	if (onion.type === DfTransportType.IROH_ONION) {
+		ordered.push({
+			type: DfTransportType.IROH_RELAY,
+			relayNodeId: onion.introNodeId,
+			iroh: onion.iroh
+		});
+		return ordered;
+	}
 	const synthesized: IDfRelayTransport = {
 		type: DfTransportType.LSP_RELAY,
 		relayNodeId: onion.introNodeId,

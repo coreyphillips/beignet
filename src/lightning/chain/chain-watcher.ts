@@ -8,8 +8,15 @@
 
 import { collectFinalPeerSecretConflicts } from '../storage/final-peer-secrets';
 import { clearReportMark, markReportCurrent } from './report-tip';
+import {
+	isRefusedHistory,
+	isReported,
+	isUnansweredRead,
+	UNANSWERED_READS_REPORTED
+} from './unanswered-read';
 import { EventEmitter } from 'events';
 import type { IAssetSpliceInclusionRecovery } from './asset-splice-inclusion';
+import type { BlockAnswer, IBlockQuestion } from './block-proof';
 import type {
 	AssetSpliceInclusionLookup,
 	AssetSpliceParentLookup
@@ -31,6 +38,7 @@ import type { IFundingSpendScan, SpendCheck } from './types';
 import { IRREVOCABLE_DEPTH } from './types';
 
 import { isDuplicateBroadcastRejection } from './broadcast-rejection';
+import { assetCloseBuild, carriesPreimage } from './asset-close-recovery';
 
 /**
  * The depth at which an offered asset HTLC of the private splice profile
@@ -58,8 +66,14 @@ export class ChainBackendUnavailableError extends Error {
  * Abstract chain backend interface. Can be backed by Electrum, Esplora, etc.
  */
 export interface IChainBackend {
-	/** Subscribe to new block headers. Callback receives block height. */
-	subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>;
+	/**
+	 * Subscribe to new block headers. Callback receives block height, and
+	 * `linked` when the block is known to build on the one handed on before
+	 * it. Without it a taller block can belong to a replacement chain (#2319).
+	 */
+	subscribeToHeaders(
+		onNewBlock: (height: number, linked?: boolean) => void
+	): Promise<void>;
 	/** Changes, including the mempool. The returned disposer removes just this watch. */
 	watchScriptHash?(
 		scriptHash: string,
@@ -75,6 +89,8 @@ export interface IChainBackend {
 	 * height}. height=0 means unconfirmed. It lists mempool transactions
 	 * (height 0 or below): a released conversion's timeout reads a candidate
 	 * missing from it as absent and cancels it (#2151 Step 6c1, section 7).
+	 * An empty list says that the script has no transaction. A backend that
+	 * could not learn it, or got an error for this script, rejects (#2440).
 	 */
 	getScriptHashHistory(
 		scriptHash: string
@@ -92,12 +108,16 @@ export interface IChainBackend {
 		txid: string,
 		height: number
 	): Promise<{ blockHeight: number; txIndex: number }>;
-	/** Bind a regtest splice txid to its funding block and a locally accepted chain tip. */
+	/** Bind a splice's or a conversion's txid to its funding block and a locally accepted chain tip. */
 	getAssetSpliceInclusion?(
 		txid: string,
 		height: number,
 		recovery?: IAssetSpliceInclusionRecovery
 	): Promise<{ txid: string; blockHash: string; confirmations: number }>;
+	/** Whether `proveBlocks` proves anything here, known without a request. */
+	provesBlocks?(): boolean;
+	/** Whether each block is in the chain this backend follows. Never rejects. */
+	proveBlocks?(blocks: readonly IBlockQuestion[]): Promise<BlockAnswer[]>;
 	/**
 	 * List unspent outputs for a script hash (Electrum
 	 * blockchain.scripthash.listunspent). Optional; used to verify that a
@@ -134,6 +154,8 @@ interface IWatchedFunding {
 	 * different txid and must trigger the breach path.
 	 */
 	ignoreSpendTxid?: string;
+	/** Current asset splice checks in a row whose read had no answer (#2383). */
+	unansweredReads?: number;
 	/**
 	 * Consecutive confirmation checks in which the funding tx was absent from
 	 * the script's history entirely (neither mempool nor chain). A zero-conf
@@ -416,7 +438,8 @@ type SpliceInputCheck =
 
 /**
  * The per-input first read of an adopted splice's inputs (issue #2248,
- * readSpliceInputsNow), one answer per watched input.
+ * readSpliceInputsNow), one answer per watched input the server gave a
+ * history for.
  */
 export type SpliceInputRead = { inputIndex: number } & (
 	| { outcome: 'none' }
@@ -485,7 +508,7 @@ export interface IChainWatcherChannelManager {
 		listener: ChannelManagerEvents[K]
 	): void;
 	listChannels(): Channel[];
-	handleNewBlock(blockHeight: number): void;
+	handleNewBlock(blockHeight: number, linked?: boolean): void;
 	handleFundingConfirmed(channelId: Buffer, confirmedTxidHex?: TxidHex): void;
 	observeAssetFundingBroadcast?(txid: string, raw: Buffer): void;
 	observeAssetOpeningPayout?(
@@ -493,6 +516,16 @@ export interface IChainWatcherChannelManager {
 		parent: string,
 		confirmed: boolean
 	): void;
+	/**
+	 * #2360: one claims pass, at a tip this session has seen, found every
+	 * claim of this node's on `close`, a commitment the asset builder
+	 * matched with the profile's rules, done: each output it claims or may
+	 * take, and each second-level output of its own, spent 6 deep, with
+	 * each import of that spend answered. Called at each such pass until it
+	 * answers true, the record held: that close is then read no more in
+	 * this process (review NOTE-1).
+	 */
+	observeAssetCloseRecovered?(id: Buffer, close: bitcoin.Transaction): boolean;
 	hasAssetSpliceWatch?(id: string, txid: string): boolean;
 	/**
 	 * Whether a spend of a final funding output is a released asset
@@ -548,24 +581,30 @@ export interface IChainWatcherChannelManager {
 	suspendAssetSpliceFunding?(id: string, txid: string): void;
 	/** Takes the watcher's spend check, or none (ChannelManager.setSpendCheck). */
 	setSpendCheck?(check: SpendCheck | undefined): void;
+	/** `unspent`: this scan found the splice's output unspent. `tip` is the watcher's (#2417). */
 	observeAssetSpliceFunding?(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: AssetSpliceInclusionLookup,
 		current: () => boolean,
-		proveMempoolParent?: AssetSpliceParentLookup
+		proveMempoolParent?: AssetSpliceParentLookup,
+		unspent?: boolean,
+		tip?: number
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
-	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b). */
+	/** Whether a view newer than `tip` left an adopted conversion out (#2417). */
+	conversionLeftOutAfter?(id: string, txid: string, tip: number): boolean;
+	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b); `unspent`: this scan found the candidate's output unspent (#2383). */
 	observeConversionFunding?(
 		id: string,
 		txid: string,
 		height: number | undefined,
 		prove: ((height: number) => Promise<IAssetSpliceAnchor>) | undefined,
 		fresh: () => boolean,
-		tip?: number
+		tip?: number,
+		unspent?: boolean
 	): Promise<void>;
 	/** `txid` is the watched funding's (#2151 Step 4c2, section 5). */
 	assetOpeningAnchor?(
@@ -1149,7 +1188,7 @@ export class ChainWatcher extends EventEmitter {
 	 * background chain failure must not become a process crash.
 	 */
 	private emitError(err: Error): void {
-		if (this.listenerCount('error') === 0) return;
+		if (this.listenerCount('error') === 0 || !isReported(err)) return;
 		this.emit('error', err);
 	}
 
@@ -1180,9 +1219,9 @@ export class ChainWatcher extends EventEmitter {
 			// callback and re-invokes it across reconnects, and stopping the
 			// watcher does not clear it. Gate it on the generation, or headers
 			// arriving after teardown still advance the ChannelManager.
-			await this.backend.subscribeToHeaders((height: number) => {
+			await this.backend.subscribeToHeaders((height, linked) => {
 				if (!this.isCurrentGeneration(generation)) return;
-				this.handleNewBlock(height);
+				this.handleNewBlock(height, linked);
 			});
 		} catch (err) {
 			if (this.lifecycleGeneration === generation) {
@@ -1806,9 +1845,10 @@ export class ChainWatcher extends EventEmitter {
 	 * events and latched the same way. One answer per watched input:
 	 * `none`, `conflict` with its depth, or `not-ready` before the first
 	 * header (or when the watch was replaced during the read, or a header
-	 * overtook it, so what it reported was stale). Rejects on a
-	 * transport failure, and when the server's parent transaction does not
-	 * name the watched outpoint.
+	 * overtook it, so what it reported was stale). An input whose history
+	 * the server refuses is reported and has no answer: the caller still
+	 * waits for the others' (#2440). Rejects on a transport failure, and when
+	 * the server's parent transaction does not name the watched outpoint.
 	 */
 	async readSpliceInputsNow(
 		channelId: Buffer,
@@ -1819,25 +1859,29 @@ export class ChainWatcher extends EventEmitter {
 		const watches = [...this.watchedSpliceInputs].filter(([key]) =>
 			key.startsWith(prefix)
 		);
-		return Promise.all(
-			watches.map(async ([key, watched]): Promise<SpliceInputRead> => {
-				const read = await this.checkSpliceInputConflict(
-					key,
-					watched,
-					generation
-				);
+		const reads = await Promise.all(
+			watches.map(async ([key, watched]): Promise<SpliceInputRead[]> => {
+				let read: SpliceInputCheck;
+				try {
+					read = await this.checkSpliceInputConflict(key, watched, generation);
+				} catch (err) {
+					if (!isRefusedHistory(err)) throw err;
+					this.reportSpliceInputCheckError(watched, err);
+					return [];
+				}
 				switch (read.outcome) {
 					case 'stale':
-						return { inputIndex: watched.inputIndex, outcome: 'not-ready' };
+						return [{ inputIndex: watched.inputIndex, outcome: 'not-ready' }];
 					case 'unresolved':
 						throw new Error(
 							`the server's transaction ${watched.txid} names no output ${watched.vout}`
 						);
 					default:
-						return { inputIndex: watched.inputIndex, ...read };
+						return [{ inputIndex: watched.inputIndex, ...read }];
 				}
 			})
 		);
+		return reads.flat();
 	}
 
 	/**
@@ -2664,7 +2708,7 @@ export class ChainWatcher extends EventEmitter {
 		);
 	}
 
-	private handleNewBlock(height: number): void {
+	private handleNewBlock(height: number, linked?: boolean): void {
 		// A retained backend header callback can fire after teardown. Advancing
 		// the ChannelManager then would resolve HTLCs and drive closes for a
 		// watcher that is no longer watching.
@@ -2747,7 +2791,7 @@ export class ChainWatcher extends EventEmitter {
 		}
 
 		// Advance all chain monitors
-		this.channelManager.handleNewBlock(height);
+		this.channelManager.handleNewBlock(height, linked);
 
 		// Check all watched fundings for confirmation, announcement depth and
 		// the spend that closes the channel.
@@ -2990,6 +3034,21 @@ export class ChainWatcher extends EventEmitter {
 		}
 	}
 
+	/**
+	 * Report a final funding whose check failed. The depth goes first: the
+	 * manager weighs the report against the depths it holds, and an old one
+	 * clears a confirmed close.
+	 */
+	private loseFinalFunding(watched: IWatchedFunding): void {
+		this.setFinalFundingDepth(watched, 0);
+		this.channelManager.observeFinalFunding?.(
+			watched.channelId.toString('hex'),
+			watched.txid,
+			undefined,
+			false
+		);
+	}
+
 	/** Rebuild from the observed commitment on every header and after restart.
 	 * A confirmed sweep disappears from the unspent set. An orphaned one may be retried.
 	 */
@@ -3094,6 +3153,18 @@ export class ChainWatcher extends EventEmitter {
 				? new Map<string, number>()
 				: undefined;
 		const last = this.finalSponsorNeeds.get(channelId.toString('hex'));
+		// #2360: a build the asset builder marked, its commitment 6 deep at a
+		// current tip: each claim's pass says whether its output is settled.
+		const close = assetCloseBuild(claims);
+		const observation = this.tipObservation;
+		const settled =
+			close &&
+			!this.observedFinalTimeouts.has(parent.getId() + ':recovered') &&
+			height > 0 &&
+			this.currentBlockHeight - height >= ASSET_FAIL_BACK_DEPTH &&
+			this.tipGeneration === this.lifecycleGeneration
+				? new Set<number>()
+				: undefined;
 		for (const claim of claims) {
 			try {
 				// #2187 Step 6c4 (2.2): this node's anchor takes its own arm.
@@ -3115,7 +3186,21 @@ export class ChainWatcher extends EventEmitter {
 						rate,
 						superseded,
 						() => confirmed.add(claim.outputIndex),
-						needs
+						needs,
+						settled &&
+							((spend, index): void => {
+								// #2360 review: a received claim with no child and no
+								// import (its decision not read in this pass) is not
+								// settled by this node's own success of it.
+								if (
+									claim.received &&
+									!claim.child &&
+									!claim.confirmAssetPayout &&
+									carriesPreimage(spend, index, claim.paymentHash)
+								)
+									return;
+								settled.add(claim.outputIndex);
+							})
 					);
 			} catch (err) {
 				if (!this.isDuplicateRejection(err)) this.emitError(err);
@@ -3138,9 +3223,77 @@ export class ChainWatcher extends EventEmitter {
 				parent.getId(),
 				confirmed.size === balances.size
 			);
+		if (close && settled)
+			await this.reportAssetCloseRecovered(
+				channelId,
+				parent,
+				height,
+				claims,
+				close.unclaimed,
+				close.ownHashes,
+				settled,
+				rate,
+				(): boolean => superseded() || this.tipObservation !== observation
+			);
 		// #2187 Step 6d (3.1): this node's anchor claim ends the outpoint's
 		// groups itself, 6 deep.
 		return claims.some((claim): boolean => !!claim.anchor);
+	}
+
+	/**
+	 * #2360: after the claims pass of a marked build whose commitment is 6
+	 * deep, once every listed claim but the anchor is settled: each output
+	 * the build gave no claim for is read as a claim with nothing to build,
+	 * and once each is settled too, the manager hears the close recovered.
+	 * Contained, so the pass's anchor arms are as before: a throw is
+	 * reported and the next pass reads again.
+	 */
+	private async reportAssetCloseRecovered(
+		channelId: Buffer,
+		parent: bitcoin.Transaction,
+		height: number,
+		claims: readonly IFinalOutputClaim[],
+		unclaimed: readonly number[],
+		ownHashes: ReadonlyMap<number, Buffer> | undefined,
+		settled: Set<number>,
+		rate: number,
+		superseded: () => boolean
+	): Promise<void> {
+		if (
+			claims.some(
+				(claim): boolean => !claim.anchor && !settled.has(claim.outputIndex)
+			)
+		)
+			return;
+		try {
+			for (const outputIndex of unclaimed) {
+				await this.claimFinalOutput(
+					channelId,
+					parent,
+					height,
+					{ outputIndex, relativeDelay: 0, absoluteHeight: 0, tx: null },
+					rate,
+					superseded,
+					undefined,
+					undefined,
+					(spend, index): void => {
+						// #2360 review: this node's second-level success of it
+						// leaves an output of its own.
+						if (!carriesPreimage(spend, index, ownHashes?.get(outputIndex)))
+							settled.add(outputIndex);
+					}
+				);
+				if (!settled.has(outputIndex)) return;
+			}
+			if (superseded() || this.tipGeneration !== this.lifecycleGeneration)
+				return;
+			// Review NOTE-1: once held, that close is read no more this process.
+			if (this.channelManager.observeAssetCloseRecovered?.(channelId, parent))
+				this.observedFinalTimeouts.add(parent.getId() + ':recovered');
+		} catch (err) {
+			if (!superseded())
+				this.emitError(err instanceof Error ? err : new Error(String(err)));
+		}
 	}
 
 	/**
@@ -3203,7 +3356,9 @@ export class ChainWatcher extends EventEmitter {
 		rate: number,
 		superseded: () => boolean,
 		confirmedPayout?: () => void,
-		needs?: Map<string, number>
+		needs?: Map<string, number>,
+		/** #2360: called with the spend when the output is settled (see reportAssetCloseRecovered). */
+		settled?: (spend: bitcoin.Transaction, index: number) => void
 	): Promise<void> {
 		if (superseded()) return;
 		const out = parent.outs[claim.outputIndex];
@@ -3260,6 +3415,7 @@ export class ChainWatcher extends EventEmitter {
 			return;
 		}
 		if (
+			!settled &&
 			!claim.child &&
 			!claim.paymentHash &&
 			!claim.assetBalanceOutput &&
@@ -3304,14 +3460,32 @@ export class ChainWatcher extends EventEmitter {
 				imported = await claim.confirmAssetPayout(spend);
 				if (superseded() || this.tipObservation !== tip) return;
 			}
+			// #2360: a spend 6 deep at a current tip settles the output once
+			// its import (if any) answered just above, and the child of it, if
+			// any, is settled: true is this node's payout, imported; false
+			// counts only when no payout of this node's has the spend's txid,
+			// the peer's spend (review SHOULD-1), as false can also mean that
+			// the import could not tell.
+			const deep =
+				!!settled &&
+				height > 0 &&
+				entry.height >= height &&
+				entry.height <= this.currentBlockHeight &&
+				this.currentBlockHeight - entry.height >= ASSET_FAIL_BACK_DEPTH &&
+				this.tipGeneration === this.lifecycleGeneration &&
+				(!claim.confirmAssetPayout ||
+					imported ||
+					claim.ownAssetPayout?.(spend) === false);
 			if (claim.assetBalanceOutput) {
 				if (
 					imported &&
 					(!claim.matchesAssetPayout || claim.matchesAssetPayout(spend))
 				) {
 					confirmedPayout?.();
+					if (deep) settled!(spend, index);
 					break;
 				}
+				if (deep) settled!(spend, index);
 				continue;
 			}
 			if (claim.paymentHash && claim.received) {
@@ -3389,17 +3563,26 @@ export class ChainWatcher extends EventEmitter {
 				}
 			}
 			const child = claim.child?.(spend, index);
+			let childSettled = !child;
 			if (child)
-				await this.claimFinalOutput(
-					id,
-					spend,
-					Math.max(0, entry.height),
-					child,
-					rate,
-					superseded,
-					undefined,
-					needs
-				);
+				try {
+					await this.claimFinalOutput(
+						id,
+						spend,
+						Math.max(0, entry.height),
+						child,
+						rate,
+						superseded,
+						undefined,
+						needs,
+						settled && ((): void => void (childSettled = true))
+					);
+				} catch (err) {
+					// A refused history of the child holds up nothing below, which
+					// is this claim's own (#2440).
+					if (!isRefusedHistory(err)) throw err;
+					this.emitError(err as Error);
+				}
 			// #2187 Step 6b2 (section 1 with v1.1 NIT-2): a claim in the mempool
 			// is raised by a wallet child of its change; a fault is reported as
 			// the claims pass reports one, and the loop goes on.
@@ -3436,6 +3619,7 @@ export class ChainWatcher extends EventEmitter {
 				} catch {
 					// Reported by the claim (T2); the next pass writes it.
 				}
+			if (deep && childSettled) settled!(spend, index);
 		}
 	}
 
@@ -3519,13 +3703,7 @@ export class ChainWatcher extends EventEmitter {
 				watched.channelId.toString('hex'),
 				watched.txid
 			);
-			this.channelManager.observeFinalFunding?.(
-				watched.channelId.toString('hex'),
-				watched.txid,
-				undefined,
-				false
-			);
-			this.setFinalFundingDepth(watched, 0);
+			this.loseFinalFunding(watched);
 			throw error;
 		}
 		if (!current()) return;
@@ -3539,8 +3717,12 @@ export class ChainWatcher extends EventEmitter {
 			!funding?.height ||
 			funding.height < 1 ||
 			this.currentBlockHeight - funding.height + 1 < watched.minimumDepth
-		)
+		) {
 			finish?.();
+			// Before the reads below: another watch can report a confirmed close
+			// meanwhile, and the manager clears one while this depth stands.
+			this.setFinalFundingDepth(watched, 0);
+		}
 		const id = watched.channelId.toString('hex');
 		if (funding) {
 			// This UTXO also supersedes any spend lookup still reading an older history.
@@ -3576,9 +3758,16 @@ export class ChainWatcher extends EventEmitter {
 			let mempoolCandidate = height === 0 || height === -1;
 			if (height === undefined) {
 				// A valid funding transaction can be spent and still be deep enough for its proofs.
-				const history = await this.backend.getScriptHashHistory(
-					watched.scriptHash
-				);
+				let history;
+				try {
+					history = await this.backend.getScriptHashHistory(watched.scriptHash);
+				} catch (error) {
+					// No answer, and so no absence: as with the list above (#2440).
+					if (!current()) return;
+					this.loseFinalFunding(watched);
+					if (asset) startSpendScan();
+					throw error;
+				}
 				if (!current()) return;
 				height = history.find((e) => e.txid === watched.txid)?.height;
 				if (splice && (height === 0 || height === -1)) {
@@ -3637,7 +3826,9 @@ export class ChainWatcher extends EventEmitter {
 						fresh,
 						// The tip of this check, which the lock's guard compares
 						// (#2151 Step 5b, v1.1 item 1).
-						this.currentBlockHeight
+						this.currentBlockHeight,
+						// Whether the candidate is still the live funding (#2383).
+						!!funding
 					)
 					?.catch((error: unknown): void => {
 						if (current()) this.emitError(error as Error);
@@ -3652,8 +3843,14 @@ export class ChainWatcher extends EventEmitter {
 							id,
 							watched.txid,
 							height,
-							(h, recovery) =>
-								prove.call(this.backend, watched.txid, h, recovery),
+							(h, recovery): Promise<IAssetSpliceAnchor> =>
+								prove
+									.call(this.backend, watched.txid, h, recovery)
+									.then((anchor): IAssetSpliceAnchor => {
+										// An answer ends a run of unanswered reads (#2383).
+										watched.unansweredReads = undefined;
+										return anchor;
+									}),
 							fresh,
 							mempoolCandidate
 								? (parent, recovery): Promise<boolean> =>
@@ -3661,13 +3858,26 @@ export class ChainWatcher extends EventEmitter {
 											watched.txid,
 											parent,
 											recovery,
-											fresh
+											fresh,
+											(): void => {
+												// An answer ends a run of unanswered reads (#2383).
+												watched.unansweredReads = undefined;
+											}
 										)
-								: undefined
+								: undefined,
+							!!funding,
+							this.currentBlockHeight
 						);
 					} catch (error) {
 						finish?.();
-						if (current()) this.emitError(error as Error);
+						// A read the server answered with an error is asked again
+						// at the next block, and reported only once it fails that
+						// many current checks in a row (#2383).
+						if (
+							current() &&
+							this.reportedSpliceFailure(watched, error, fresh())
+						)
+							this.emitError(error as Error);
 					}
 					if (!fresh()) return;
 				}
@@ -3699,35 +3909,70 @@ export class ChainWatcher extends EventEmitter {
 					this.currentBlockHeight - inclusion.height + 1 >=
 						watched.minimumDepth;
 			} catch (err) {
-				finish?.();
-				if (!current()) return;
-				this.channelManager.observeFinalFunding?.(
-					id,
-					watched.txid,
-					undefined,
-					false
-				);
-				this.setFinalFundingDepth(watched, 0);
-				throw err;
+				// The list gave the funding's own height, which a refused history
+				// of its parent does not take back (#2440).
+				if (isRefusedHistory(err)) {
+					if (!current()) return;
+					this.emitError(err as Error);
+				} else {
+					finish?.();
+					if (!current()) return;
+					this.loseFinalFunding(watched);
+					throw err;
+				}
 			}
 		}
+		// An older view does not bring back a conversion that a newer one left out.
+		const height = this.channelManager.conversionLeftOutAfter?.(
+			id,
+			watched.txid,
+			this.currentBlockHeight
+		)
+			? undefined
+			: funding?.height;
 		this.channelManager.observeFinalFunding?.(
 			id,
 			watched.txid,
-			funding?.height,
+			height,
 			parentAtDepth
 		);
-		this.setFinalFundingDepth(watched, funding?.height ?? 0);
+		this.setFinalFundingDepth(watched, height ?? 0);
 		if (!funding && !splice && !conversion)
 			await this.checkFundingSpent(watched, generation, key);
 	}
 
-	/** A known mempool splice can hide its confirmed parent from listunspent. */
+	/**
+	 * Whether an asset splice check's failure is reported (#2383): a refusal
+	 * always, a read the server answered with an error only at the current
+	 * check that makes it fail that many in a row, once a row. A refusal and
+	 * an answered lookup end the row; a check that looks nothing up does not.
+	 */
+	private reportedSpliceFailure(
+		watched: IWatchedFunding,
+		error: unknown,
+		fresh: boolean
+	): boolean {
+		if (!isUnansweredRead(error)) {
+			watched.unansweredReads = undefined;
+			return true;
+		}
+		// Stale here only on a fault path: a throw in handleNewBlock before its
+		// funding loop leaves the tip moved with no new check of the watch.
+		if (!fresh) return false;
+		watched.unansweredReads = (watched.unansweredReads ?? 0) + 1;
+		return watched.unansweredReads === UNANSWERED_READS_REPORTED;
+	}
+
+	/**
+	 * A known mempool splice can hide its confirmed parent from listunspent.
+	 * `answered` is told when the parent's inclusion lookup answers (#2383).
+	 */
 	private async proveMempoolSpliceParent(
 		candidate: string,
 		parent: IFinalFundingReference,
 		recovery: IAssetSpliceInclusionRecovery,
-		current: () => boolean
+		current: () => boolean,
+		answered?: () => void
 	): Promise<boolean> {
 		const tx = bitcoin.Transaction.fromHex(parent.fundingTxHex);
 		const txid = tx.getId(),
@@ -3767,6 +4012,7 @@ export class ChainWatcher extends EventEmitter {
 			height,
 			recovery
 		);
+		answered?.();
 		return (
 			current() &&
 			proof.txid === txid &&

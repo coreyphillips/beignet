@@ -35,7 +35,10 @@ function holding(
 	return {
 		type: factory.type,
 		async open(descriptor, ctx): Promise<IDfTransport | null> {
-			if (descriptor.type !== factory.type)
+			if (
+				descriptor.type !== factory.type &&
+				descriptor.type !== DfTransportType.IROH_RELAY
+			)
 				return factory.open(descriptor, ctx);
 			const release = peers.holdPeer(peerFor(descriptor, ctx));
 			let lane: IDfTransport | null;

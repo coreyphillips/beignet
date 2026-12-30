@@ -13,7 +13,6 @@
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
-import { auxiliaryCarrierError } from '../../src/lightning/channel/auxiliary-funding';
 import { funderCommitmentCostSats } from '../../src/lightning/channel/commitment-builder';
 import {
 	finalFunderCostMsat,
@@ -1271,7 +1270,10 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 		]);
 	});
 
-	describe('check 12, the reserves and the trade rule', () => {
+	describe('check 12, the reserves of both sides', () => {
+		// #2365: both sides at their reserve, the opener after its fee and
+		// anchors, whether or not a side owns an output or its balance drops,
+		// as the adoption and every asset update round hold them.
 		const capacity = (s: ILayoutSpec): bigint =>
 			s.parentValue + s.contributions.opener + s.contributions.acceptor;
 		/** The buyer to bitcoin (the opener) exactly at its reserve and fees. */
@@ -1293,6 +1295,17 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 		/** To bitcoin, the acceptor sells with no output of its own. */
 		const tradeToPlain = (s: ILayoutSpec, paid: bigint): void =>
 			balances(s, 199_000_000n, 194_800_000n + paid);
+		/** The acceptor, with no output, at its reserve less `less` msat, its balance unchanged. */
+		const acceptorAtReserve = (s: ILayoutSpec, less: bigint): void => {
+			if (s.direction === 'to-asset') openerSells(s);
+			const c = capacity(s);
+			const kept = finalFundingReserveSats(c, policy(s), false) * 1000n - less;
+			s.parentBalances = {
+				opener: s.parentValue * 1000n - kept,
+				acceptor: kept
+			};
+			s.firstBalances = { opener: c * 1000n - kept, acceptor: kept };
+		};
 		/** The opener holds no output and no unit, its balance covering only its fees. */
 		const openerAtCost = (s: ILayoutSpec, less: bigint): void => {
 			s.firstUnits = s.firstUnits.map((u) => ({
@@ -1301,6 +1314,14 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 				acceptor: u.opener + u.acceptor
 			}));
 			balances(s, costMsat(s), costMsat(s) - less);
+		};
+		/** The same opener at its reserve and its fees, less `less` msat. */
+		const openerAtFloor = (s: ILayoutSpec, less: bigint): void => {
+			openerAtCost(s, 0n);
+			const floor =
+				finalFundingReserveSats(capacity(s), policy(s), true) * 1000n +
+				costMsat(s);
+			balances(s, floor, floor - less);
 		};
 		runCases('check 12', [
 			{
@@ -1321,11 +1342,11 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 				what: "a side with no output below the reserve, its balance at its parent's",
 				in: TO_ASSET,
 				spec: (s): unknown => tradeToAsset(s, 0n),
-				text: undefined,
+				text: T.reserve,
 				roles: true
 			},
 			{
-				what: "a side with no output below the reserve, one msat below its parent's (the trade rule)",
+				what: "a side with no output below the reserve, one msat below its parent's",
 				in: TO_ASSET,
 				spec: (s): unknown => tradeToAsset(s, 1n),
 				text: T.reserve,
@@ -1335,13 +1356,27 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 				what: "a side with no output below the reserve, its balance at its parent's",
 				in: TO_PLAIN,
 				spec: (s): unknown => tradeToPlain(s, 0n),
+				text: T.reserve,
+				roles: true
+			},
+			{
+				what: "a side with no output below the reserve, one msat below its parent's",
+				in: TO_PLAIN,
+				spec: (s): unknown => tradeToPlain(s, 1n),
+				text: T.reserve,
+				roles: true
+			},
+			{
+				what: 'the acceptor, with no output, exactly at its reserve',
+				in: BOTH,
+				spec: (s): unknown => acceptorAtReserve(s, 0n),
 				text: undefined,
 				roles: true
 			},
 			{
-				what: "a side with no output below the reserve, one msat below its parent's (the trade rule)",
-				in: TO_PLAIN,
-				spec: (s): unknown => tradeToPlain(s, 1n),
+				what: 'the acceptor, with no output, one msat below its reserve',
+				in: BOTH,
+				spec: (s): unknown => acceptorAtReserve(s, 1n),
 				text: T.reserve,
 				roles: true
 			},
@@ -1349,7 +1384,7 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 				what: 'the opener, with no output, exactly at the commitment fee and anchors',
 				in: TO_ASSET,
 				spec: (s): unknown => openerAtCost(s, 0n),
-				text: undefined,
+				text: T.reserve,
 				roles: true
 			},
 			{
@@ -1358,11 +1393,28 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 				spec: (s): unknown => openerAtCost(s, 1n),
 				text: T.reserve,
 				roles: true
+			},
+			{
+				what: 'the opener, with no output, exactly at its reserve and the commitment fee',
+				in: TO_ASSET,
+				spec: (s): unknown => openerAtFloor(s, 0n),
+				text: undefined,
+				roles: true
+			},
+			{
+				what: 'the opener, with no output, one msat below its reserve and the commitment fee',
+				in: TO_ASSET,
+				spec: (s): unknown => openerAtFloor(s, 1n),
+				text: T.reserve,
+				roles: true
 			}
 		]);
 	});
 
 	describe('check 13, the carriers to an asset', () => {
+		// #2365: check 12 holds each side to its reserve first, which is at
+		// least the larger dust limit, so a side short of its carrier is
+		// refused there, with the reserve's text.
 		/** The opener sells; the acceptor buys units with no output, pushed `push` msat. */
 		const acceptorCarries = (s: ILayoutSpec, push: bigint): void => {
 			openerSells(s);
@@ -1382,20 +1434,30 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 			const floor = (354n + carrierCostSats(s)) * 1000n;
 			balances(s, floor - 1n, kept);
 		};
-		const carrierText = (s: ISample): string => auxiliaryCarrierErrorText(s);
 		runCases('check 13', [
 			{
 				what: 'the acceptor holding units pushed exactly the larger dust limit',
 				in: TO_ASSET,
 				spec: (s): unknown => acceptorCarries(s, 400_000n),
-				text: undefined,
+				text: T.reserve,
 				roles: true
 			},
 			{
 				what: 'the acceptor holding units pushed one msat below the larger dust limit',
 				in: TO_ASSET,
 				spec: (s): unknown => acceptorCarries(s, 399_999n),
-				text: 'The acceptor of an asset channel holds asset units and has to be pushed at least 400 satoshis to carry them',
+				text: T.reserve,
+				roles: true
+			},
+			{
+				what: 'the acceptor holding units pushed its reserve',
+				in: TO_ASSET,
+				spec: (s): unknown =>
+					acceptorCarries(
+						s,
+						finalFundingReserveSats(s.parentValue, policy(s), false) * 1000n
+					),
+				text: undefined,
 				roles: true
 			},
 			{
@@ -1403,7 +1465,7 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 				in: TO_ASSET,
 				spec: (s): unknown =>
 					openerCarries(s, (354n + carrierCostSats(s)) * 1000n),
-				text: undefined,
+				text: T.reserve,
 				roles: true
 			},
 			{
@@ -1411,37 +1473,12 @@ describe('Asset conversion layout checks (#2151 step 3b, section 4)', function (
 				in: TO_ASSET,
 				spec: (s): unknown =>
 					openerCarries(s, (354n + carrierCostSats(s)) * 1000n - 1n),
-				text: carrierText,
+				text: T.reserve,
 				roles: true
 			}
 		]);
 	});
 });
-
-/** The opener's carrier text for a sample, by auxiliaryCarrierError itself. */
-function auxiliaryCarrierErrorText(s: ISample): string {
-	const t = s.terms.firstCommitment;
-	const sum = (role: 'opener' | 'acceptor'): bigint =>
-		(t.units ?? []).reduce((a, u) => a + BigInt(u[role]), 0n);
-	const text = auxiliaryCarrierError({
-		fundingSatoshis:
-			s.spec.parentValue +
-			s.spec.contributions.opener +
-			s.spec.contributions.acceptor,
-		pushMsat: BigInt(t.balanceMsat.acceptor),
-		feeratePerKw: t.commitmentFeeratePerKw,
-		openerAssetBalance: sum('opener'),
-		acceptorAssetBalance: sum('acceptor'),
-		dustLimitSatoshis:
-			s.spec.dust.opener > s.spec.dust.acceptor
-				? s.spec.dust.opener
-				: s.spec.dust.acceptor
-	});
-	expect(text, 'the sample breaks the carrier rule').to.match(
-		/^The opener of an asset channel/
-	);
-	return text!;
-}
 
 describe('The asset conversion layout digest (#2151 step 3b, section 4)', () => {
 	const digestOf = (l: IConversionLayout): Buffer =>

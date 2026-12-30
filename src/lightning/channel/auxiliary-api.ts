@@ -99,6 +99,12 @@ export const AUXILIARY_CHANNELS_API = Object.freeze({
 		// an invoice carries only its host's routing hints and offers
 		// basic_mpp only where its parts can be collected.
 		'createInvoice:assetInvoice',
+		// #2403: a final wallet that holds an asset does not start without a
+		// provider whose dualFunding runs its channels.
+		'finalProviderRequired:v1',
+		// The node says for the host whether blocks are in the chain the wallet
+		// follows: canProveBlocks and proveBlocks.
+		'proveBlocks:v1',
 		'dualFunding:v1',
 		'assetSplice:v1',
 		'assetSpliceRecovery:v1',

@@ -146,9 +146,8 @@ export function dialTargetOf(candidate: ISteerCandidate): {
  * `dialed`, the address this node last dialed the peer at, when that is TCP.
  * The address a peer is merely up on is never consulted: for a peer that
  * dialed us it is the far end of its socket, whose port is ephemeral, so a
- * payer sent there would reach nothing. A ws or iroh address is no use to a
- * payer dialing a Lightning relay either, so none of those count. Undefined
- * when nothing is known.
+ * payer sent there would reach nothing. Iroh introductions are selected separately and
+ * never pass through this TCP-only helper.
  */
 export function relayAddressOf(
 	stored: { host?: string; port?: number; uri?: string } | undefined,

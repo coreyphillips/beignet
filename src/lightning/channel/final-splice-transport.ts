@@ -70,6 +70,12 @@ export class FinalSpliceTransport {
 		// Its matching witnesses can still be received and assembled to recover the funding watch.
 		return !!a && a.aborted === undefined && !a.adopted && this.unsigned(a);
 	}
+	/** Whether the peer's stfu starts a splice, since none is under way. */
+	startsSplice(id: string, type: M): boolean {
+		if (type !== M.STFU) return false;
+		const a = this.latest(id);
+		return !a || !!a.adopted || a.aborted !== undefined;
+	}
 	private session(id: string) {
 		return this.runtime.storage.finalSpliceSession(id, this.runtime.root);
 	}
@@ -331,10 +337,7 @@ export class FinalSpliceTransport {
 			});
 			return;
 		}
-		if (
-			msg.type === M.STFU &&
-			(!prior || prior.adopted || prior.aborted !== undefined)
-		) {
+		if (this.startsSplice(id, msg.type)) {
 			if (!live || msg.payload.length !== 33 || msg.payload[32] !== 1)
 				throw new Error('New splice requires a live, quiescent channel');
 			session.begin(false, {

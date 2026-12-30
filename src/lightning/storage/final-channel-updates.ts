@@ -7,12 +7,18 @@ import {
 import {
 	finalFunderCostMsat,
 	finalFundingReserveSats,
-	finalSpliceWithdrawalSats
+	finalLeastUntrimmedMsat,
+	finalSpliceWithdrawalSats,
+	finalUntrimmedCount
 } from '../channel/final-commitment-reserve';
+import {
+	highestFeerate,
+	RESERVED_PAYMENTS,
+	reservedFeerate
+} from '../channel/final-feerates';
 import { MAX_INDEX, generateFromSeed } from '../keys/shachain';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { sha256 } from '../crypto/provider';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import type { IChannelReestablishMessage } from '../message/channel-reestablish';
 import { MessageType } from '../message/types';
@@ -38,6 +44,10 @@ import type {
 	IFinalPlainSeed
 } from './final-channel-type';
 import { readyKeys } from './final-opening-ready';
+import {
+	finalChannelKeys,
+	finalNetworkOfIdentity
+} from './final-wallet-network';
 import {
 	signFinalUpdate,
 	FinalUpdateProtocolError,
@@ -134,6 +144,8 @@ export interface IFinalUpdateContext {
 	openingRoot?: Buffer;
 	/** The state number of the record this ledger was seeded at. */
 	recordStateNumber?: number;
+	/** Whether the wallet is under mainnet's rules, where an opener keeps room for its fee. */
+	mainnetRules?: boolean;
 }
 
 /** The type the builders and the signer take for a context, when a record set it. */
@@ -163,8 +175,11 @@ function fundingSigner(ctx: IFinalUpdateContext, root: BIP32Interface) {
 	return ctx.funding
 		? {
 				reference: ctx.funding,
-				privateKey: deriveChannelKeys(root, 1, ctx.funding.localFundingKeyIndex)
-					.fundingPrivkey
+				privateKey: finalChannelKeys(
+					finalNetworkOfIdentity(ctx.identity),
+					root,
+					ctx.funding.localFundingKeyIndex
+				).fundingPrivkey
 		  }
 		: undefined;
 }
@@ -366,26 +381,115 @@ function affectsAvailableFunds(u: WireUpdate): boolean {
 		u.type === MessageType.UPDATE_ADD_HTLC || u.type === MessageType.UPDATE_FEE
 	);
 }
+function reserveSats(ctx: IFinalUpdateContext, dir: Side): bigint {
+	const { terms, updateLimits } = ctx.nonces.session!;
+	return ctx.funding
+		? finalFundingReserveSats(fundingCapacity(ctx), terms, dir === 'local')
+		: BigInt(
+				(dir === 'local' ? updateLimits!.remote : updateLimits!.local)
+					.channelReserveSats
+		  );
+}
 function reservation(
 	ctx: IFinalUpdateContext,
 	book: Funds,
 	dir: Side,
-	additionalUntrimmed = 0
+	additionalUntrimmed = 0,
+	terms = termsFor(ctx, book)
 ): bigint {
-	const terms = termsFor(ctx, book);
-	const limits = ctx.nonces.session!.updateLimits!;
-	const reserve = ctx.funding
-		? finalFundingReserveSats(fundingCapacity(ctx), terms, dir === 'local')
-		: BigInt(
-				(dir === 'local' ? limits.remote : limits.local).channelReserveSats
-		  );
 	const paysFees = ctx.candidate.isInitiator === (dir === 'local');
 	return (
-		reserve * 1000n +
+		reserveSats(ctx, dir) * 1000n +
 		(paysFees
 			? finalFunderCostMsat(terms, publicHtlcs(book), additionalUntrimmed)
 			: 0n)
 	);
+}
+/** Whether what this side does itself has to leave room for its fee to rise. */
+function keepsRoom(ctx: IFinalUpdateContext): boolean {
+	return !!ctx.mainnetRules && ctx.candidate.isInitiator;
+}
+function roomTerms(
+	ctx: IFinalUpdateContext,
+	book: Funds
+): ReturnType<typeof termsFor> {
+	const terms = termsFor(ctx, book);
+	return {
+		...terms,
+		commitmentFeeratePerKw: reservedFeerate(terms.commitmentFeeratePerKw)
+	};
+}
+/** What our own payments have to leave us, `ours` of them not in the book yet. */
+function keptFromOurs(ctx: IFinalUpdateContext, book: Funds, ours = 0): bigint {
+	return keepsRoom(ctx)
+		? reservation(
+				ctx,
+				book,
+				'local',
+				RESERVED_PAYMENTS - 1 + ours,
+				roomTerms(ctx, book)
+		  )
+		: reservation(ctx, book, 'local', ours);
+}
+/**
+ * The funds that the sender of an update is held to its reserve on. BOLT 2 asks
+ * it to count the update on its own commitment transaction, which has none of
+ * the other side's that it had not heard of. So a peer answers for its own
+ * updates and for what both sides have, not for ours that are under way. Nor
+ * for one that it has revoked for: after a reconnect it sends its updates again
+ * behind that revocation, the ones from before it too.
+ */
+function senderFunds(s: IFinalLedgerState, update: WireUpdate): Funds {
+	const known = s.waiting.filter(
+		(u) =>
+			// Unlocked removals never increase the sender's available balance.
+			affectsAvailableFunds(u) &&
+			(u.direction === 'peer' || update.direction === 'local')
+	);
+	return applyFunds(s.locked, [...known, update]);
+}
+/** Whether the opener can pay for all of a book, out of its reserve if it has to. */
+function openerCanPay(ctx: IFinalUpdateContext, book: Funds): boolean {
+	return (
+		BigInt(ctx.candidate.isInitiator ? book.local : book.peer) >=
+		finalFunderCostMsat(termsFor(ctx, book), publicHtlcs(book))
+	);
+}
+/** A book at the highest rate that a commitment still to be signed can have. */
+function atHighestRate(
+	ctx: IFinalUpdateContext,
+	s: IFinalLedgerState,
+	book: Funds
+): Funds {
+	const underWay = s.waiting
+		.filter((u) => u.type === MessageType.UPDATE_FEE)
+		.map((u) => decodeUpdateFeeMessage(Buffer.from(u.payload, 'hex')));
+	return {
+		...book,
+		feeratePerKw: Math.max(
+			termsFor(ctx, s.locked).commitmentFeeratePerKw,
+			...underWay.map((fee) => fee.feeratePerKw)
+		)
+	};
+}
+/** The highest feerate that this side has the room to set, as the one that pays the fee. */
+function highestSettable(ctx: IFinalUpdateContext, book: Funds): number {
+	const { terms, updateLimits } = ctx.nonces.session!;
+	const htlcs = publicHtlcs(book);
+	const free = BigInt(book.peer) - reservation(ctx, book, 'peer');
+	return highestFeerate({
+		balanceMsat: BigInt(book.local),
+		reserveSats: reserveSats(ctx, 'local'),
+		openHtlcs: finalUntrimmedCount(terms, htlcs),
+		peerCanAdd:
+			free > 0n
+				? Math.min(
+						updateLimits!.local.maxAcceptedHtlcs -
+							htlcs.filter((h) => h.offeredBy === 'peer').length,
+						Number(free / finalLeastUntrimmedMsat(terms))
+				  )
+				: 0
+	});
 }
 
 export function stageFinalLedgerUpdate(
@@ -444,9 +548,10 @@ export function stageFinalLedgerUpdate(
 				msg.feeratePerKw <= highest * 10,
 			'Unacceptable commitment fee rate'
 		);
-		const book = applyFunds(prior, [update]);
+		const known = senderFunds(s, update);
 		protocol(
-			BigInt(book[dir]) >= reservation(ctx, book, dir),
+			BigInt(known[dir]) >= reservation(ctx, known, dir) &&
+				openerCanPay(ctx, applyFunds(prior, [update])),
 			'Commitment fee would spend the opener channel reserve'
 		);
 	} else if ('amountMsat' in msg) {
@@ -460,7 +565,6 @@ export function stageFinalLedgerUpdate(
 				msg.cltvExpiry < 500000000,
 			'Invalid HTLC add id, amount or expiry'
 		);
-		// Unlocked removals never increase the sender's available balance.
 		const book = applyFunds(s.locked, [
 			...s.waiting.filter(affectsAvailableFunds),
 			update
@@ -472,22 +576,24 @@ export function stageFinalLedgerUpdate(
 					BigInt(receivingLimit.maxHtlcValueInFlightMsat),
 			'HTLC exceeds negotiated in-flight limits'
 		);
+		const known = senderFunds(s, update);
 		protocol(
-			BigInt(book[dir]) >= reservation(ctx, book, dir),
+			BigInt(known[dir]) >=
+				(dir === 'local'
+					? keptFromOurs(ctx, known)
+					: reservation(ctx, known, dir)),
 			'HTLC would spend the channel reserve'
 		);
-		// A non-opener's untrimmed HTLC can also add weight to the opener's commitment.
-		if (ctx.candidate.isInitiator !== (dir === 'local')) {
-			const payer = dir === 'local' ? 'peer' : 'local';
-			const minimum =
-				dir === 'local'
-					? reservation(ctx, book, payer)
-					: finalFunderCostMsat(termsFor(ctx, book), publicHtlcs(book));
-			protocol(
-				BigInt(book[payer]) >= minimum,
-				'Opener cannot fund the additional HTLC commitment cost'
-			);
-		}
+		// The opener pays for every untrimmed HTLC. One of ours leaves it its
+		// reserve, and can be signed before a lower rate of the opener holds; one
+		// of the peer may have crossed ours, and the reserve pays.
+		protocol(
+			dir === 'local' && !ctx.candidate.isInitiator
+				? BigInt(book.peer) >= reservation(ctx, book, 'peer') &&
+						openerCanPay(ctx, atHighestRate(ctx, s, book))
+				: openerCanPay(ctx, book),
+			'Opener cannot fund the additional HTLC commitment cost'
+		);
 		s[next] = (msg.id + 1n).toString();
 	} else {
 		applyFunds(s.locked, [update]);
@@ -802,17 +908,16 @@ export function finalLedgerStatus(
 	const remainingCap =
 		BigInt(limits.maxHtlcValueInFlightMsat) -
 		offered.reduce((sum, h) => sum + h.amountMsat, 0n);
-	const dust =
-		BigInt(
-			Math.min(terms.localDustLimitSatoshis, terms.remoteDustLimitSatoshis)
-		) * 1000n;
 	const min = (a: bigint, b: bigint) => (a < b ? a : b);
-	const trimmed = min(dust - 1n, local - reservation(ctx, available, 'local'));
+	const trimmed = min(
+		finalLeastUntrimmedMsat(terms) - 1n,
+		local - keptFromOurs(ctx, available)
+	);
 	const remoteCanPay = (extra: number) =>
 		ctx.candidate.isInitiator ||
 		BigInt(available.peer) >= reservation(ctx, available, 'peer', extra);
 	const untrimmed = remoteCanPay(1)
-		? local - reservation(ctx, available, 'local', 1)
+		? local - keptFromOurs(ctx, available, 1)
 		: 0n;
 	const availableMsat =
 		offered.length >= limits.maxAcceptedHtlcs
@@ -821,22 +926,28 @@ export function finalLedgerStatus(
 					remainingCap,
 					remoteCanPay(0) && trimmed > untrimmed ? trimmed : untrimmed
 			  );
+	const busy = !!s.waiting.length || !!s.inFlight;
 	return {
 		localHeight: BigInt(s.local.height),
 		remoteHeight: BigInt(s.remote.height),
 		localBalanceMsat: BigInt(s.locked.local),
 		remoteBalanceMsat: BigInt(s.locked.peer),
-		feeratePerKw: termsFor(ctx, s.locked).commitmentFeeratePerKw,
-		spendableSpliceOutSats:
-			s.waiting.length || s.inFlight
-				? 0n
-				: finalSpliceWithdrawalSats(
-						fundingCapacity(ctx),
-						termsFor(ctx, s.locked),
-						BigInt(s.locked.local),
-						publicHtlcs(s.locked),
-						ctx.candidate.isInitiator
-				  ),
+		/** Of the commitment that this side holds now. */
+		feeratePerKw: termsFor(ctx, s.local.funds).commitmentFeeratePerKw,
+		/** That this side has the room to set. Null where the other side pays the fee. */
+		highestFeeratePerKw: ctx.candidate.isInitiator
+			? highestSettable(ctx, available)
+			: null,
+		spendableSpliceOutSats: busy
+			? 0n
+			: finalSpliceWithdrawalSats(
+					fundingCapacity(ctx),
+					(keepsRoom(ctx) ? roomTerms : termsFor)(ctx, s.locked),
+					BigInt(s.locked.local),
+					publicHtlcs(s.locked),
+					ctx.candidate.isInitiator,
+					keepsRoom(ctx) ? RESERVED_PAYMENTS : 0
+			  ),
 		spendableOutboundMsat:
 			availableMsat > 0n && availableMsat >= BigInt(limits.htlcMinimumMsat)
 				? availableMsat

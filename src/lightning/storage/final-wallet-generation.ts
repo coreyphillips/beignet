@@ -1,9 +1,26 @@
 import { generateMnemonic, mnemonicToSeedSync } from 'bip39';
-import { deriveLightningKeysFromSeed } from '../keys/wallet-keys';
 import { deriveStorageKey } from './encryption';
 import type { IFinalWalletBinding } from './final-wallet-format';
+import {
+	finalNetworkOf,
+	finalNodeKeysFromSeed,
+	type IFinalWalletNetwork
+} from './final-wallet-network';
 
 const generated = new WeakSet<IFinalWalletBinding>();
+
+/** The modes of generations 2 to 6, in that order. A wallet has one at most. */
+export type FinalWalletModes = [
+	finalCommitmentUpdates?: boolean,
+	dualFundedAssets?: boolean,
+	assetSplice?: boolean,
+	assetSpliceRecovery?: boolean,
+	assetConversion?: boolean
+];
+interface IGeneratedFinalWallet {
+	mnemonic: string;
+	binding: IFinalWalletBinding;
+}
 
 /** The authenticated wallet marker and pending init must name the same capability. */
 export function finalWalletGeneration(
@@ -35,17 +52,21 @@ export function finalWalletGeneration(
 	return finalCommitmentUpdates ? 2 : 1;
 }
 
-/** Only the generation path can enroll a wallet in the first regtest daemon. */
+/** Only the generation path can enroll a wallet in the daemon. */
+export function generateFinalDaemonWallet(
+	...modes: FinalWalletModes
+): IGeneratedFinalWallet;
+export function generateFinalDaemonWallet(
+	...args: [...modes: FinalWalletModes, network?: IFinalWalletNetwork]
+): IGeneratedFinalWallet;
 export function generateFinalDaemonWallet(
 	finalCommitmentUpdates = false,
 	dualFundedAssets = false,
 	assetSplice = false,
 	assetSpliceRecovery = false,
-	assetConversion = false
-): {
-	mnemonic: string;
-	binding: IFinalWalletBinding;
-} {
+	assetConversion = false,
+	network = finalNetworkOf()
+): IGeneratedFinalWallet {
 	finalWalletGeneration(
 		finalCommitmentUpdates,
 		dualFundedAssets,
@@ -57,13 +78,13 @@ export function generateFinalDaemonWallet(
 	const seed = mnemonicToSeedSync(mnemonic);
 	const encryptionKey = deriveStorageKey(seed);
 	const binding: IFinalWalletBinding = Object.freeze({
-		network: 'regtest',
+		network: network.name,
 		...(finalCommitmentUpdates && { finalCommitmentUpdates: true }),
 		...(dualFundedAssets && { dualFundedAssets: true }),
 		...(assetSplice && { assetSplice: true }),
 		...(assetSpliceRecovery && { assetSpliceRecovery: true }),
 		...(assetConversion && { assetConversion: true }),
-		nodeId: deriveLightningKeysFromSeed(seed, 1).nodePublicKey.toString('hex'),
+		nodeId: finalNodeKeysFromSeed(network, seed).nodePublicKey.toString('hex'),
 		get encryptionKey(): Buffer {
 			return Buffer.from(encryptionKey);
 		}

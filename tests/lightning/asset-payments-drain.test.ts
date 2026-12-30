@@ -18,6 +18,9 @@
  *   that revocation again), R recycled S a second time, and a further
  *   read recycles nothing more. D1f, with S's replay taking it, is in
  *   `asset-payments-drain-2.test.ts`.
+ * - D1h (5, #2347): the same revocation lost, then R's opening depth lost
+ *   to a replaced tip and set again with no reconnect: R still holds
+ *   `['reconnect']`.
  * - D2 (6): a held hold-invoice HTLC holds `htlcs` on both sides;
  *   cancelled, then a second hold settled: clear of `htlcs`, then
  *   `reconnect` after the round, then `[]` after a reconnect.
@@ -78,7 +81,8 @@ import {
 	holdsOf,
 	recycled,
 	resumedAtOf,
-	updatesOf
+	updatesOf,
+	wrapResume
 } from './helpers/asset-payments-drain';
 import {
 	LightningNode as LightningNodeClass,
@@ -429,6 +433,47 @@ describe("Routed asset payments: the drained stop's read (#2187 Step 6d, section
 			expect(recycled(counts), 'again, the peer was behind').to.equal(2);
 			drainOf(w.receiver.node, true);
 			expect(recycled(counts), 'once a resume behind').to.equal(2);
+		});
+	});
+
+	it("D1h (5, #2347). R's revocation of S's fee round lost, then R's opening depth lost to a replaced tip and set again: R still holds reconnect, and counts no resume behind", async () => {
+		await withPaymentsSwitch(async () => {
+			w = await profileNodePair(s, { generation: 5 });
+			const S = w.sender.side,
+				R = w.receiver.side;
+			await paid(w, 'd1h');
+			const feerate = w.p.stores[S].assetSpliceUpdateHead(w.p.id).committed!
+				.feerate;
+			w.p.link.drop((m): boolean => m.from === R && m.type === 133);
+			await w.sender.manager.startAssetSpliceUpdate(w.p.channelId, [
+				{ kind: 'fee', feeratePerKw: feerate }
+			]);
+			await w.settle();
+			const lost = [['roundInProgress'], ['reconnect']];
+			expect(both(w), "R's revocation lost").to.deep.equal(lost);
+			w.p.link.drop((): boolean => true);
+			const resumes = wrapResume(w.receiver.manager);
+			const depth = (): boolean =>
+				(
+					w!.receiver.manager as unknown as {
+						finalTransport: { hasDepth(id: string): boolean };
+					}
+				).finalTransport.hasDepth(w!.p.id);
+			// As the chain watcher does at a replaced tip, then its next check.
+			w.receiver.manager.forgetFinalFundingConfirmation(w.p.channelId);
+			expect(depth(), 'the depth lost').to.equal(false);
+			await w.fund(R);
+			expect(depth(), 'the depth again').to.equal(true);
+			expect(resumes.ended, 'which resumed the channel').to.equal(1);
+			expect(both(w), 'after the resume').to.deep.equal(lost);
+			expect(
+				(
+					updatesOf(w.receiver.manager) as unknown as {
+						resumedBehind(id: string): number;
+					}
+				).resumedBehind(w.p.id),
+				'no resume behind'
+			).to.equal(0);
 		});
 	});
 

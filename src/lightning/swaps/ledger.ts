@@ -45,8 +45,12 @@
  *   PAYING | PAYMENT_UNRESOLVED | PREIMAGE_KNOWN | CLAIM_BROADCAST -> EXPOSED
  *                                                  (a payment is out while the
  *                                                  contract is not claimable:
- *                                                  the funding vanished or a
- *                                                  foreign spend confirmed)
+ *                                                  the funding vanished, a
+ *                                                  foreign spend confirmed, or,
+ *                                                  from claimSafetyBlocks before
+ *                                                  the refund height on, the
+ *                                                  server refuses the
+ *                                                  contract's history)
  *   EXPOSED -> CLAIM_BROADCAST | PAYMENT_FAILED    (the funding came back, or
  *                                                  every HTLC failed and
  *                                                  nothing was lost)

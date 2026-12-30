@@ -146,8 +146,10 @@ describe('Routed asset payments: pins of the Step 4b mutation check (#2187 Step 
 			expect(read()).to.deep.equal({ now: true, later: false, maxHtlcs: 20 });
 			w.cut();
 			expect(read()).to.deep.equal({ now: false, later: true, maxHtlcs: 20 });
-			const loadOpening = (
-				store.loadFinalDaemonOpening as (id: string) => Record<string, unknown>
+			const loadSession = (
+				store.loadFinalOpeningSession as (id: string) => {
+					updateLimits: { local: object; remote: object };
+				}
 			).bind(w.store(w.N));
 			const later = (stub: () => () => void): unknown => {
 				const undo = stub();
@@ -169,12 +171,7 @@ describe('Routed asset payments: pins of the Step 4b mutation check (#2187 Step 
 					};
 				};
 			expect(
-				later(
-					own(store, 'loadFinalDaemonOpening', (id: string) => ({
-						...loadOpening(id),
-						readyExchanged: undefined
-					}))
-				),
+				later(own(store, 'loadFinalPeerChannelReady', () => null)),
 				'ready not exchanged'
 			).to.equal(false);
 			expect(
@@ -189,18 +186,13 @@ describe('Routed asset payments: pins of the Step 4b mutation check (#2187 Step 
 				later(own(m, 'assetUpdateHeight', () => undefined)),
 				'funding not verified'
 			).to.equal(false);
-			const undo = own(store, 'loadFinalDaemonOpening', (id: string) => {
-				const o = loadOpening(id) as {
-					session: { updateLimits: { local: object; remote: object } };
-				};
+			const undo = own(store, 'loadFinalOpeningSession', (id: string) => {
+				const o = loadSession(id);
 				return {
 					...o,
-					session: {
-						...o.session,
-						updateLimits: {
-							local: { ...o.session.updateLimits.local, maxAcceptedHtlcs: 3 },
-							remote: { ...o.session.updateLimits.remote, maxAcceptedHtlcs: 20 }
-						}
+					updateLimits: {
+						local: { ...o.updateLimits.local, maxAcceptedHtlcs: 3 },
+						remote: { ...o.updateLimits.remote, maxAcceptedHtlcs: 20 }
 					}
 				};
 			})();

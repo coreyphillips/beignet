@@ -41,6 +41,11 @@ export interface IReadyPairTerms {
 	localDustLimitSatoshis?: number;
 	remoteDustLimitSatoshis?: number;
 	maxAcceptedHtlcs?: number;
+	/**
+	 * #2365, opt-in: the acceptor's contribution in sats, 50 000 when unset.
+	 * The opener funds the rest of the 140 000, from its own input.
+	 */
+	acceptorSats?: number;
 }
 function openingWithChange(
 	alice: Side,
@@ -63,10 +68,17 @@ function openingWithChange(
 			payments.p2wpkh({ pubkey: side.keys.channelBasepoints.fundingPubkey })
 				.output!
 	);
+	// The value the acceptor's contribution moves to the opener's input.
+	const moved =
+		overrides.acceptorSats === undefined
+			? 0
+			: candidate.remoteContributionSats - overrides.acceptorSats;
+	candidate.localContributionSats += moved;
+	candidate.remoteContributionSats -= moved;
 	for (const [i, input] of candidate.inputs.entries()) {
 		const prev = Transaction.fromHex(input.prevTxHex);
 		prev.outs[0].script = scripts[i];
-		prev.outs[0].value += i === 1 ? 110_030 : 70;
+		prev.outs[0].value += i === 1 ? 110_030 - moved : 70 + moved;
 		input.prevTxHex = prev.toHex();
 		funding.ins[i].hash = prev.getHash();
 	}

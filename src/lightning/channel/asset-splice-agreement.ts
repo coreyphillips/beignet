@@ -1,8 +1,8 @@
 import { Transaction } from 'bitcoinjs-lib';
-import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import { sha256 } from '../crypto/provider';
 import type { IAssetSpliceWireRecordLimit } from '../features/asset-splice';
 import { decodeSpliceMessage, decodeSpliceAckMessage } from '../message/splice';
+import { finalNetworkOf } from '../storage/final-wallet-network';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import type {
 	AssetOpenPair,
@@ -147,7 +147,8 @@ export async function prepareAssetSpliceAgreement(
 	channel: IAssetSpliceChannelTerms,
 	offered: Buffer,
 	accepted: Buffer,
-	originals: Pair<Buffer>
+	originals: Pair<Buffer>,
+	network = finalNetworkOf()
 ) {
 	const ctx: IAssetSpliceContext = {
 		...source,
@@ -205,7 +206,7 @@ export async function prepareAssetSpliceAgreement(
 		throw new Error('Wallet and BOLT splice contributions differ');
 	const layout: IAssetSpliceLayout = {
 		attempt: ctx.attempt,
-		chainHash: REGTEST_CHAIN_HASH,
+		chainHash: network.chainHash,
 		channelId: Buffer.from(ctx.channelId, 'hex'),
 		init,
 		ack,

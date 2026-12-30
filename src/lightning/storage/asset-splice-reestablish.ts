@@ -9,7 +9,7 @@ import {
 	updateVerificationNonce,
 	type IFinalUpdateNonce
 } from './final-update-signing';
-import { deriveChannelKeys } from '../keys/wallet-keys';
+import { finalChannelKeys, finalNetworkOf } from './final-wallet-network';
 import { MAX_INDEX, generateFromSeed } from '../keys/shachain';
 import { getPublicKey } from '../crypto/ecdh';
 import { decodeRevokeAndAckMessage } from '../message/channel-commitment';
@@ -178,7 +178,12 @@ export function assetSpliceReestablish(
 ): IChannelReestablishMessage {
 	const c = context(store, id),
 		height = c.secured + 1n;
-	const keys = deriveChannelKeys(root, 1, c.opening.session.channelKeyIndex);
+	const network = finalNetworkOf(store);
+	const keys = finalChannelKeys(
+		network,
+		root,
+		c.opening.session.channelKeyIndex
+	);
 	const frozen = c.history.stages.get(height + '/offer');
 	const offered: string[] | undefined =
 		frozen && JSON.parse(Buffer.from(frozen, 'hex').toString()).nonces;
@@ -195,7 +200,7 @@ export function assetSpliceReestablish(
 				throw Error('Stored asset offer conflicts with reconnect nonce');
 			return old ?? { txid, nonce };
 		}
-		const key = deriveChannelKeys(root, 1, funding.localFundingKeyIndex),
+		const key = finalChannelKeys(network, root, funding.localFundingKeyIndex),
 			locator = spliceCommitmentNonceContext(
 				id,
 				tx.getHash(),
@@ -286,7 +291,11 @@ export function acceptAssetSpliceReestablish(
 	const c = context(store, id),
 		localNext = c.secured + 1n,
 		remote = msg.nextCommitmentNumber;
-	const keys = deriveChannelKeys(root, 1, c.opening.session.channelKeyIndex);
+	const keys = finalChannelKeys(
+		finalNetworkOf(store),
+		root,
+		c.opening.session.channelKeyIndex
+	);
 	const sentHeight = c.rev(c.secured, true)
 		? c.secured
 		: c.secured > 0n

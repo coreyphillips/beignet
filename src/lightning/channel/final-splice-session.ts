@@ -1,7 +1,7 @@
 import { Transaction } from 'bitcoinjs-lib';
 import type { BIP32Interface } from 'bip32';
+import { MIN_FEERATE_PER_KW } from '../chain/types';
 import { isValidPublicKey } from '../crypto/ecdh';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import { MessageType as M } from '../message/types';
 import { encodeStfuMessage, decodeStfuMessage } from '../message/stfu';
 import {
@@ -51,6 +51,13 @@ import {
 	updateVerificationNonce,
 	signFinalUpdate
 } from '../storage/final-update-signing';
+import {
+	finalChannelKeys,
+	finalNetworkOf,
+	finalNodeKeys,
+	underMainnetRules,
+	type IFinalWalletNetwork
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
 import { MAX_SPLICE_FEERATE_PERKW } from './splice-weight';
@@ -71,7 +78,9 @@ export class FinalSpliceSession {
 		private readonly root: BIP32Interface,
 		private readonly journal: FinalDeviceJournal,
 		private readonly authority: FinalOpeningAuthority,
-		private readonly read: () => IFinalSpliceAttempt | undefined
+		private readonly read: () => IFinalSpliceAttempt | undefined,
+		/** An abort is on disk. Never throws. */
+		private readonly aborted?: () => void
 	) {
 		this.id = Buffer.from(idHex, 'hex');
 	}
@@ -85,6 +94,10 @@ export class FinalSpliceSession {
 		if (!s || !s.quiescent)
 			throw new Error('Splice requires a quiescent commitment ledger');
 		return s;
+	}
+	/** Refused on both sides under mainnet's rules: a splice that no node relays holds the channel. */
+	private belowRelay(feerate: number): boolean {
+		return underMainnetRules(this.store) && feerate < MIN_FEERATE_PER_KW;
 	}
 	private append(event: FinalSpliceEvent) {
 		const head = this.journal.read<FinalSpliceEvent>('splice', this.idHex);
@@ -106,6 +119,10 @@ export class FinalSpliceSession {
 		)
 			throw new Error('Channel is busy or closing');
 		const snapshot = this.snapshot;
+		if (initiator && this.belowRelay(plan.feerate))
+			throw new Error(
+				`Splice feerate ${plan.feerate} sat/kw is below ${MIN_FEERATE_PER_KW}`
+			);
 		if (
 			!Number.isSafeInteger(plan.feerate) ||
 			plan.feerate < 1 ||
@@ -118,8 +135,8 @@ export class FinalSpliceSession {
 		)
 			throw new Error('Invalid splice contribution');
 		const index = this.store.allocateFinalChannelKeyIndex(1);
-		const pub = deriveChannelKeys(this.root, 1, index).channelBasepoints
-			.fundingPubkey;
+		const pub = finalChannelKeys(this.network, this.root, index)
+			.channelBasepoints.fundingPubkey;
 		this.append({
 			kind: 'begin',
 			intent: {
@@ -130,6 +147,9 @@ export class FinalSpliceSession {
 				localFundingPubkey: pub.toString('hex')
 			}
 		});
+	}
+	private get network(): IFinalWalletNetwork {
+		return finalNetworkOf(this.store);
 	}
 	private terms(a: IFinalSpliceAttempt) {
 		const o = this.opening.terms;
@@ -155,14 +175,14 @@ export class FinalSpliceSession {
 			c.tx.getHash(),
 			c.fundingIndex
 		);
-		const key = deriveChannelKeys(
+		const key = finalChannelKeys(
+			this.network,
 			this.root,
-			1,
 			a.intent.localFundingKeyIndex
 		).fundingPrivkey;
-		const oldKey = deriveChannelKeys(
+		const oldKey = finalChannelKeys(
+			this.network,
 			this.root,
-			1,
 			a.intent.parent.localFundingKeyIndex
 		).fundingPrivkey;
 		return { funding, context, key, oldKey };
@@ -249,7 +269,11 @@ export class FinalSpliceSession {
 			funding,
 			s.commitmentType
 		);
-		const keys = deriveChannelKeys(this.root, 1, this.opening.channelKeyIndex);
+		const keys = finalChannelKeys(
+			this.network,
+			this.root,
+			this.opening.channelKeyIndex
+		);
 		return signFinalUpdate(
 			s.candidate,
 			view,
@@ -278,7 +302,7 @@ export class FinalSpliceSession {
 			local < peer ||
 			(local === peer &&
 				Buffer.compare(
-					deriveLightningKeys(this.root, 1).nodePublicKey,
+					finalNodeKeys(this.network, this.root).nodePublicKey,
 					Buffer.from(this.opening.peer, 'hex')
 				) < 0)
 		);
@@ -355,6 +379,7 @@ export class FinalSpliceSession {
 					a.intent.initiator ||
 					!lastSpliceWire(a, true, M.STFU) ||
 					!p.fundingFeeratePerkw ||
+					this.belowRelay(p.fundingFeeratePerkw) ||
 					p.fundingFeeratePerkw > MAX_SPLICE_FEERATE_PERKW ||
 					p.lockDepth ||
 					p.requireConfirmedInputs ||
@@ -664,6 +689,7 @@ export class FinalSpliceSession {
 	}
 	abort(reason: string, awaitingEcho = false): IFinalOpeningMessage {
 		this.append({ kind: 'abort', reason, awaitingEcho });
+		this.aborted?.();
 		return {
 			type: M.TX_ABORT,
 			payload: encodeTxAbortMessage({

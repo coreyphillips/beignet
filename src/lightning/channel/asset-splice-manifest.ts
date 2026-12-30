@@ -1,5 +1,4 @@
 import { Transaction } from 'bitcoinjs-lib';
-import { REGTEST_CHAIN_HASH } from '../chain/hashes';
 import {
 	assetSpliceCommitmentBytes,
 	type IAssetSpliceWireRecordLimit
@@ -25,6 +24,7 @@ import {
 	SPLICE_LOCK_DEPTH_ACCEPT_MAX
 } from '../message/splice';
 import { createTaprootFundingScript } from '../script/funding-taproot';
+import { isFinalChainHash } from '../storage/final-wallet-network';
 import {
 	planAssetSpliceBalances,
 	type IAssetSpliceBalanceState,
@@ -126,7 +126,7 @@ function checkLayout(layout: IAssetSpliceLayout) {
 	if (
 		!encodeSpliceMessage(init).equals(layout.init) ||
 		!encodeSpliceAckMessage(ack).equals(layout.ack) ||
-		!layout.chainHash.equals(REGTEST_CHAIN_HASH) ||
+		!isFinalChainHash(layout.chainHash) ||
 		!init.channelId.equals(layout.channelId) ||
 		!ack.channelId.equals(layout.channelId) ||
 		init.requireConfirmedInputs ||

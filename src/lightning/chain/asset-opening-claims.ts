@@ -1,10 +1,12 @@
 import {
 	confirmAssetPayout,
 	detached,
+	ownAssetPayout,
 	retainAssetPayout
 } from './asset-payout-receipt';
 import { assetHtlcClaims, type IProfileClaims } from './asset-htlc-claims';
 import { assetAnchorClaim } from './asset-anchor-child';
+import { markAssetCloseBuild } from './asset-close-recovery';
 import { ecc } from '../../utils/ecc';
 import { getPublicKey, privateAdd } from '../crypto/ecdh';
 import { Transaction } from 'bitcoinjs-lib';
@@ -17,11 +19,14 @@ import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
 import type { IFinalChannelFunding } from '../storage/final-branch-readers';
 import {
+	finalChannelKeys,
+	finalNetworkOf
+} from '../storage/final-wallet-network';
+import {
 	assetPayoutRevocationTweak,
 	type IAssetPayoutScope
 } from '../channel/asset-payout-revocation';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
-import { deriveChannelKeys } from '../keys/wallet-keys';
 import {
 	buildTaprootToLocalOutput,
 	buildTaprootToRemoteOutput,
@@ -56,7 +61,10 @@ export function assetOpeningOutputClaims(
 		feeRate <= 0
 	)
 		return [];
-	const opening = storage.loadFinalDaemonOpening(id);
+	// The exit is not selected here: a commitment is claimed also while the
+	// requested exit cannot be (#2363).
+	const candidate = storage.loadFinalOpening(id),
+		session = storage.loadFinalOpeningSession(id);
 	// A branch (#2151 step 2b) carries its own asset base, also on a plain
 	// opening. Collateral stays keyed by the current asset markers: an old
 	// asset era after a record to plain has no marker and no listing
@@ -64,14 +72,18 @@ export function assetOpeningOutputClaims(
 	// their branch's asset type (#2151 Step 5b, section 4).
 	if (
 		(!branch &&
-			(recordedChannelType(storage, id) || !opening?.session.assetEvidence)) ||
-		!opening ||
+			(recordedChannelType(storage, id) || !session?.assetEvidence)) ||
+		!candidate ||
+		!session ||
 		!storage.loadFinalLocalTxSignatures(id)
 	)
 		return [];
-	const { candidate, session } = opening;
 	const parent = detached(observed);
-	const keys = deriveChannelKeys(root, 1, session.channelKeyIndex);
+	const keys = finalChannelKeys(
+		finalNetworkOf(storage),
+		root,
+		session.channelKeyIndex
+	);
 	const [match] = matchedAssetPayoutViews(storage, id, parent, branch);
 	if (!match) return [];
 	const {
@@ -202,6 +214,13 @@ export function assetOpeningOutputClaims(
 				...balanceOutput,
 				...(virtualPayout && {
 					confirmAssetPayout: confirmAssetPayout(
+						storage,
+						provider,
+						id,
+						parent.getId(),
+						outputIndex
+					),
+					ownAssetPayout: ownAssetPayout(
 						storage,
 						provider,
 						id,
@@ -426,5 +445,24 @@ export function assetOpeningOutputClaims(
 					claims: htlcs
 			  })
 			: undefined;
-	return balances.concat(htlcs, anchor ? [anchor] : []);
+	const built = balances.concat(htlcs, anchor ? [anchor] : []);
+	if (!payments || !storage.canRecoverAssetSplice) return built;
+	// #2360: a commitment matched with the profile's rules, so its close can
+	// be read recovered; the view's HTLC outputs with no claim go with it.
+	const claimed = new Set(htlcs.map((c): number => c.outputIndex));
+	const unclaimed = view.htlcs.filter(
+		(h): boolean => !claimed.has(h.outputIndex)
+	);
+	return markAssetCloseBuild(
+		built,
+		unclaimed.map((h): number => h.outputIndex),
+		holder === 'local'
+			? new Map(
+					unclaimed.map((h): [number, Buffer] => [
+						h.outputIndex,
+						Buffer.from(h.htlc.paymentHash)
+					])
+			  )
+			: undefined
+	);
 }

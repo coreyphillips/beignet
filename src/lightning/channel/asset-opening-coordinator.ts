@@ -59,7 +59,11 @@ export class AssetOpeningCoordinator {
 		private readonly error: (peer: string, id: Buffer, reason: string) => void
 	) {
 		for (const id of runtime.storage.listAssetOpenStages()) {
-			if (runtime.storage.loadFinalOpeningSession(id)) continue;
+			if (runtime.storage.loadFinalOpeningSession(id)) {
+				// A stop before the host's answer left the stage open.
+				if (runtime.storage.finalOpeningAbandoned(id)) this.abandoned(id);
+				continue;
+			}
 			const raw = runtime.storage.loadAssetOpenStage(id, 'start');
 			if (!raw) throw new Error('Missing asset opening restart terms');
 			const session = this.make(
@@ -72,7 +76,12 @@ export class AssetOpeningCoordinator {
 	}
 
 	contribution(peer: string, isInitiator: boolean, opener: bigint): bigint {
-		if (this.runtime.storage.listAssetOpenStages().length >= 8)
+		const { storage } = this.runtime;
+		// A signed opening is past abandoning, so it holds no slot, even while
+		// its peer stays away.
+		if (
+			storage.listAssetOpenStages().filter((id) => !this.retire(id)).length >= 8
+		)
 			throw new Error('Too many unfinished asset openings');
 		const answer = this.host.contribution(peer, isInitiator, opener);
 		if (
@@ -163,28 +172,54 @@ export class AssetOpeningCoordinator {
 			if (!raw) continue;
 			const start = JSON.parse(raw.toString()) as IAssetOpeningStart;
 			if (start.peer !== peer) continue;
-			if (
-				this.runtime.storage.loadFinalFundingTransaction(id) ||
-				this.runtime.storage.loadFinalOpeningExit(id)
-			) {
-				this.sessions.get(id)?.detach();
-				this.runtime.storage.saveAssetOpenStage(
-					id,
-					'finished',
-					Buffer.alloc(0)
-				);
-				this.sessions.delete(id);
+			if (this.runtime.storage.finalOpeningAbandoned(id)) {
+				this.abandoned(id);
 				continue;
 			}
+			if (this.retire(id)) continue;
 			let s = this.sessions.get(id);
 			if (!s) {
 				s = this.make(start);
 				if (s.id !== id) throw new Error('Invalid saved opening identity');
 				this.sessions.set(id, s);
 			}
+			// Our exit holds the peer's commitment signature, so the peer has
+			// admitted the opening too and misses nothing of the stage.
+			if (this.runtime.storage.loadFinalOpeningExit(id)) continue;
 			if (this.runtime.storage.loadFinalOpeningSession(id)) s.replayAdmitted();
 			else s.resume();
 		}
+	}
+
+	/** A remembered opening ended unsigned: the host hears it, with the stage's terms. */
+	abandoned(id: string): void {
+		let s = this.sessions.get(id);
+		if (!s) {
+			// A restart leaves an admitted opening's stage without a session.
+			const raw = this.runtime.storage.loadAssetOpenStage(id, 'start');
+			if (!raw) return;
+			s = this.make(JSON.parse(raw.toString()) as IAssetOpeningStart);
+			this.sessions.set(id, s);
+		}
+		s.abandonAdmitted();
+	}
+
+	/** The funding is signed by both sides. */
+	funded(id: string): void {
+		if (this.sessions.has(id)) this.retire(id);
+	}
+
+	/**
+	 * Finish the stage once our funding witness exists. Until then the opening
+	 * can still be abandoned, which the host hears with the stage's terms.
+	 */
+	private retire(id: string): boolean {
+		const { storage } = this.runtime;
+		if (!storage.loadFinalLocalTxSignatures(id)) return false;
+		this.sessions.get(id)?.detach();
+		storage.saveAssetOpenStage(id, 'finished', Buffer.alloc(0));
+		this.sessions.delete(id);
+		return true;
 	}
 
 	custom(peer: string, subtype: number, raw: Buffer): void {
@@ -202,18 +237,13 @@ export class AssetOpeningCoordinator {
 			s = this.sessions.get(id);
 		if (!s || s.start.peer !== peer) return false;
 		if (this.runtime.storage.loadFinalOpeningSession(id)) {
+			// An abort may abandon the opening, which needs the stage's terms.
 			if (
-				this.runtime.storage.loadFinalFundingTransaction(id) ||
-				this.runtime.storage.loadFinalOpeningExit(id)
-			) {
-				s.detach();
-				this.runtime.storage.saveAssetOpenStage(
-					id,
-					'finished',
-					Buffer.alloc(0)
-				);
-				this.sessions.delete(id);
-			}
+				type === MessageType.TX_ABORT ||
+				this.runtime.storage.finalOpeningAbandoned(id)
+			)
+				return false;
+			this.retire(id);
 			return false;
 		}
 		if (

@@ -3,8 +3,8 @@
  * `wallet-release/<key>` once, in the device itself, and turns each listed
  * `wallet-input/` slot that holds exactly the ended attempt's family into
  * a released marker, in place; a bind over a marker is an update in
- * place. Plain splice and opening bindings are never released: they still
- * refuse another family.
+ * place. A binding of another family, a splice's or an opening's, is left
+ * alone; those are released at their own ends (#2311).
  */
 import { expect } from 'chai';
 import { randomBytes } from 'crypto';
@@ -158,7 +158,7 @@ describe('Final opening authority: wallet input release (#2308)', function () {
 		expect(bindProbe(store, a), 'still bound').to.equal(REFUSED);
 	});
 
-	it("U6. the plain splice and opening bindings are unchanged: a conversion's release of another family leaves them, and they refuse another family", () => {
+	it("U6. a conversion's release leaves the splice and opening bindings, which still refuse another family", () => {
 		const { store } = wallet();
 		const channel = randomBytes(32).toString('hex');
 		const parent = { txid: randomBytes(32).toString('hex'), outputIndex: 1 };
@@ -186,5 +186,23 @@ describe('Final opening authority: wallet input release (#2308)', function () {
 				'binds'
 			);
 		}
+	});
+
+	it('U7. a bind that names a claimed release key is refused, and writes nothing (#2311)', () => {
+		const { store } = wallet();
+		const [a, b] = [outpoint(), outpoint()];
+		const ended = 'opening/' + randomBytes(32).toString('hex');
+		const family = otherFamily();
+		const device = deviceOf(store);
+		device.bindFundingInputs([a], family, ended);
+		expect(device.fundingInputsReleased(ended)).to.equal(false);
+		expect(device.releaseFundingInputs(ended, [a], family)).to.equal(true);
+		expect(device.fundingInputsReleased(ended)).to.equal(true);
+		const before = claimCount(store);
+		expect(() => device.bindFundingInputs([a, b], family, ended)).to.throw(
+			'Funding attempt has ended'
+		);
+		expect(claimCount(store)).to.equal(before);
+		expect(bindProbe(store, a)).to.equal('binds');
 	});
 });

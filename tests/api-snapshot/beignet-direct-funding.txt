@@ -36,7 +36,7 @@ method DfRelayLaneFactory.destroy(): void
 method DfRelayLaneFactory.open(descriptor: DfTransportDescriptor, ctx: IDfOpenContext): Promise<IDfTransport | null>
 get DfRelayLaneFactory.openLaneCount(): number
 readonly property DfRelayLaneFactory.type = DfTransportType.LSP_RELAY
-type DfTransportDescriptor = beignet/lightning#directFunding.IDfDirectPeerTransport | beignet/lightning#directFunding.IDfOnionTransport | beignet/lightning#directFunding.IDfRelayTransport | beignet/lightning#directFunding.IDfUnknownTransport
+type DfTransportDescriptor = beignet/lightning#directFunding.IDfDirectPeerTransport | beignet/lightning#directFunding.IDfOnionTransport | beignet/lightning#directFunding.IDfRelayTransport | beignet/lightning#directFunding.IDfIrohOnionTransport | beignet/lightning#directFunding.IDfIrohRelayTransport | beignet/lightning#directFunding.IDfUnknownTransport
 type DfTransportLog = (action: string, data: Record<string, unknown>) => void
 class DfTransportRegistry
 constructor DfTransportRegistry(log?: DfTransportLog, peerView?: beignet/lightning#directFunding.IDfRegistryPeerView)
@@ -49,6 +49,8 @@ method DfTransportRegistry.run<T>(transports: readonly DfTransportDescriptor[], 
 method DfTransportRegistry.warm(transports: readonly DfTransportDescriptor[], receiverNodeId: Buffer, timeoutMs?: number): beignet/lightning#directFunding.IDfWarmResult
 enum DfTransportType
 member DfTransportType.DIRECT_PEER = 1
+member DfTransportType.IROH_ONION = 5
+member DfTransportType.IROH_RELAY = 6
 member DfTransportType.LSP_RELAY = 3
 member DfTransportType.ONION_MESSAGE = 2
 member DfTransportType.RENDEZVOUS = 4
@@ -157,6 +159,7 @@ property IDfPaymentRecord.witnessSent?: boolean
 interface IDfPeerHolds
 method IDfPeerHolds.holdPeer(peerNodeId: string): () => void
 interface IDfPeerMessaging
+method IDfPeerMessaging.connectIrohPeer?(peer: string, address: beignet/lightning#directFunding.IDfIrohAddress | null, timeoutMs?: number): Promise<void>
 method IDfPeerMessaging.connectPeer(peerPubkeyHex: string, host: string, port: number, timeoutMs?: number, options?: { reconnect?: boolean; }): Promise<void>
 method IDfPeerMessaging.isPeerConnected(peerPubkeyHex: string): boolean
 method IDfPeerMessaging.keepReconnecting?(peerPubkeyHex: string): void

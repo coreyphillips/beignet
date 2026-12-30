@@ -15,7 +15,11 @@ import {
 } from '../../src/lightning/script/htlc-taproot';
 import { encodeCommitmentSignedMessage } from '../../src/lightning/message/channel-commitment';
 import type { IFinalOpeningRuntime } from '../../src/lightning/channel/final-opening-runtime';
-import { finalOpeningOutputClaims } from '../../src/lightning/chain/final-output-claims';
+import {
+	finalHtlcClaim,
+	finalOpeningOutputClaims
+} from '../../src/lightning/chain/final-output-claims';
+import { buildTaprootSecondLevelOutput } from '../../src/lightning/script/commitment-taproot';
 import { alice, bob, signingFixture } from './helpers/final-opening-signing';
 
 function fixture(
@@ -188,6 +192,50 @@ describe('final commitment on-chain claims', () => {
 			expect(second.tx!.ins[0].witness).to.have.length(1);
 		}
 	});
+	it('#2360 review: with the profile rules a second-level output of ours that the rate cannot sweep now is still a claim, with nothing to build; without them, none', () => {
+		const { view, preimage } = fixture('local', false, 200);
+		const second = buildTaprootSecondLevelOutput(
+			view.keys.revocationPubkey,
+			view.keys.localDelayedPubkey,
+			view.toSelfDelay,
+			undefined,
+			'final'
+		);
+		const key = Buffer.alloc(32, 3);
+		for (const keepSecondLevel of [true, false])
+			for (const h of view.htlcs) {
+				const claim = finalHtlcClaim({
+					h,
+					parent: view.tx,
+					local: true,
+					delayedKey: key,
+					htlcKey: key,
+					destination: Buffer.from('0014' + 'ac'.repeat(20), 'hex'),
+					feeRate: 200,
+					preimage,
+					peerSignature: Buffer.alloc(64, 1),
+					second,
+					toSelfDelay: view.toSelfDelay,
+					keepSecondLevel
+				})!;
+				const child = claim.child!(claim.tx!, 0);
+				if (!keepSecondLevel) {
+					expect(child, 'no rules').to.equal(null);
+					continue;
+				}
+				expect(child, 'output ' + h.outputIndex).to.deep.equal({
+					outputIndex: 0,
+					relativeDelay: view.toSelfDelay,
+					absoluteHeight: 0,
+					tx: null
+				});
+				// A spender that is not the second level still gives none.
+				const other = claim.tx!.clone();
+				other.outs[0].value -= 1;
+				expect(claim.child!(other, 0)).to.equal(null);
+			}
+	});
+
 	it('retains a watched peer offer when sweeping it at the current rate would consume the output', () => {
 		const { view, claims } = fixture('remote', false, 200);
 		const offered = view.htlcs.find((h) => h.htlc.offeredBy === 'local')!;

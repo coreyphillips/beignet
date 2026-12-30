@@ -409,6 +409,10 @@ export interface IWallet {
 	rbf?: boolean;
 	selectedFeeId?: EFeeId;
 	feeEstimationSource?: TFeeEstimationSource;
+	/** For tests: ask the Electrum server for fees on regtest too, and never an
+	 *  HTTP service. Without it a regtest wallet makes its estimates up.
+	 *  Ignored on every other network. */
+	estimateFeesOnRegtest?: boolean;
 	disableMessages?: boolean;
 	/** Hold onMessage until the first refresh ends, so stored history does not
 	 *  replay as news. A storageWriteFailed message still passes: it is the

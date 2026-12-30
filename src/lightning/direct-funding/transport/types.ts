@@ -23,7 +23,11 @@ import {
 	BeignetCustomSubtype
 } from '../../message/custom';
 import { DF_FRAME_NONCE_BYTES, DF_FRAME_TAG_BYTES } from '../frames';
-import type { DfTransportDescriptor, DfTransportType } from '../types';
+import type {
+	DfTransportDescriptor,
+	DfTransportType,
+	IDfIrohAddress
+} from '../types';
 import {
 	DF_MAX_MESSAGE_BYTES,
 	DF_NODE_ID_BYTES,
@@ -251,6 +255,12 @@ export function isSupportedDfVersion(version: number): boolean {
 export interface IDfPeerMessaging {
 	/** Our own node id, hex. */
 	nodeIdHex(): string;
+	/** Optional, never reinterpret an unsupported Iroh address as TCP. */
+	connectIrohPeer?(
+		peer: string,
+		address: IDfIrohAddress | null,
+		timeoutMs?: number
+	): Promise<void>;
 	sendCustomMessage(
 		peerPubkeyHex: string,
 		subtype: number,
@@ -331,7 +341,7 @@ export interface IDfWarmResult {
 }
 
 /**
- * Make sure the payer holds a connection to `peerHex`, dialing `host:port`
+ * Make sure the payer holds a connection to `peerHex`, dialing the supplied address
  * when it does not. Resolves false when there is no connection to use: the
  * address already failed in this run, the window is spent, or the dial failed
  * or outlived the window. A dial still running at the deadline is left to
@@ -341,8 +351,7 @@ export async function establishPeer(
 	peers: IDfPeerMessaging,
 	ctx: IDfOpenContext,
 	peerHex: string,
-	host: string,
-	port: number
+	target: { host: string; port: number } | { iroh: IDfIrohAddress | null }
 ): Promise<boolean> {
 	if (peers.isPeerConnected(peerHex)) {
 		// A dial without `reconnect: false` would clear a warm dial's mark, and
@@ -350,14 +359,26 @@ export async function establishPeer(
 		peers.keepReconnecting?.(peerHex);
 		return true;
 	}
-	const address = `${peerHex}|${host}|${port}`;
+	const address =
+		'iroh' in target
+			? JSON.stringify([
+					peerHex,
+					'iroh',
+					target.iroh?.endpointId,
+					target.iroh?.relayUrl
+			  ])
+			: `${peerHex}|${target.host}|${target.port}`;
 	if (ctx.failedDials?.has(address)) return false;
 	const remainingMs =
 		ctx.deadline === undefined ? undefined : ctx.deadline - Date.now();
 	if (remainingMs !== undefined && remainingMs <= 0) return false;
 	let timer: NodeJS.Timeout | undefined;
 	try {
-		const dial = peers.connectPeer(peerHex, host, port, remainingMs);
+		const dial =
+			'iroh' in target
+				? peers.connectIrohPeer?.(peerHex, target.iroh, remainingMs)
+				: peers.connectPeer(peerHex, target.host, target.port, remainingMs);
+		if (!dial) return false;
 		if (remainingMs === undefined) {
 			await dial;
 		} else {

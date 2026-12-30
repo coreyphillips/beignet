@@ -45,7 +45,11 @@ import type { IBlindedPath } from '../../onion/blinded-path';
 import { constructBlindedPath } from '../../onion/blinded-path';
 import { BEIGNET_CUSTOM_MESSAGE_TYPE } from '../../message/custom';
 import { decodeSealedFrame } from '../frames';
-import type { DfTransportDescriptor, IDfOnionTransport } from '../types';
+import type {
+	DfTransportDescriptor,
+	IDfOnionTransport,
+	IDfIrohOnionTransport
+} from '../types';
 import {
 	DF_PATH_SECRET_BYTES,
 	DfTransportType,
@@ -125,7 +129,7 @@ export function mintDfBlindedPath(
 
 /** The blinded path a receiver's onion descriptor describes. */
 export function blindedPathFromDescriptor(
-	t: IDfOnionTransport
+	t: IDfOnionTransport | IDfIrohOnionTransport
 ): IBlindedPath | null {
 	if (t.hops.length === 0) return null;
 	return {
@@ -176,8 +180,12 @@ export class DfOnionLaneFactory implements IDfLaneFactory {
 		descriptor: DfTransportDescriptor,
 		ctx: IDfOpenContext
 	): Promise<IDfTransport | null> {
-		if (descriptor.type !== DfTransportType.ONION_MESSAGE) return null;
-		const onion = descriptor as IDfOnionTransport;
+		if (
+			descriptor.type !== DfTransportType.ONION_MESSAGE &&
+			descriptor.type !== DfTransportType.IROH_ONION
+		)
+			return null;
+		const onion = descriptor as IDfOnionTransport | IDfIrohOnionTransport;
 		const sendPath = blindedPathFromDescriptor(onion);
 		if (!sendPath) return null;
 		// This node as the introduction node is not a lane: it would dial itself
@@ -185,15 +193,7 @@ export class DfOnionLaneFactory implements IDfLaneFactory {
 		// skips such a descriptor and waits on the direct connection instead.
 		if (onion.introNodeId.equals(this.deps.nodeId())) return null;
 		const introHex = onion.introNodeId.toString('hex');
-		if (
-			!(await establishPeer(
-				this.deps.peers,
-				ctx,
-				introHex,
-				onion.host,
-				onion.port
-			))
-		) {
+		if (!(await establishPeer(this.deps.peers, ctx, introHex, onion))) {
 			return null;
 		}
 		// Minted per lane, never derived from anything the receiver holds: this

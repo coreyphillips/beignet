@@ -11,7 +11,6 @@ import { sha256 } from '../crypto/provider';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { derivePrivateKey } from '../keys/derivation';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import {
 	decodeCommitmentSignedMessage,
 	encodeCommitmentSignedMessage,
@@ -32,6 +31,11 @@ import {
 	verifyTaprootHtlcLeaf
 } from '../script/htlc-taproot';
 import type { ITaprootAuxLeaf } from '../script/commitment-taproot';
+import {
+	finalChannelKeys,
+	finalNetworkOf,
+	finalNodeKeys
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { FinalOpeningAuthority } from '../storage/final-opening-authority';
 import {
@@ -42,6 +46,8 @@ import {
 } from '../storage/final-update-signing';
 import {
 	assetUpdateHistory,
+	namedBundles,
+	peerExitsBytes,
 	type AssetUpdateEvent,
 	type IAssetUpdatePeerExits,
 	type IAssetUpdateSecured
@@ -222,11 +228,20 @@ export class AssetSpliceUpdateBatch {
 			history.seedHeight !== undefined && history.seedHeight === height - 1n
 				? history.seed
 				: undefined;
-		this.identity = deriveLightningKeys(root, 1);
+		const network = finalNetworkOf(store);
+		this.identity = finalNodeKeys(network, root);
 		store.assertFinalDaemonIdentity(hex(this.identity.nodePublicKey));
-		this.keys = deriveChannelKeys(root, 1, opening.session.channelKeyIndex);
+		this.keys = finalChannelKeys(
+			network,
+			root,
+			opening.session.channelKeyIndex
+		);
 		this.sourceKeys = sources.map((s) => {
-			const key = deriveChannelKeys(root, 1, s.funding.localFundingKeyIndex);
+			const key = finalChannelKeys(
+				network,
+				root,
+				s.funding.localFundingKeyIndex
+			);
 			if (
 				hex(key.channelBasepoints.fundingPubkey) !==
 				s.funding.localFundingPubkey
@@ -369,15 +384,20 @@ export class AssetSpliceUpdateBatch {
 		return j;
 	}
 	private stage(name: Stage) {
-		const s = this.fresh().stages.get(this.height + '/' + name);
+		const j = this.fresh(),
+			s = j.stages.get(this.height + '/' + name);
+		// The peer exits as packed, their bundles in place (#2334).
+		if (s && name === 'peer-exits') return peerExitsBytes(s, j.bundles);
 		return s ? bytes(s) : undefined;
 	}
-	private save(name: Stage, raw: Buffer) {
+	/** `stored` gives the bytes to keep, when they are not `raw` (#2334). */
+	private save(name: Stage, raw: Buffer, stored?: () => Buffer) {
 		const old = this.stage(name);
 		if (old) {
 			if (!old.equals(raw)) throw new Error('Conflicting asset update replay');
 			return Buffer.from(old);
 		}
+		const kept = stored?.() ?? raw;
 		const head = this.store.readAssetSpliceJournal(this.id);
 		this.store.appendAssetSpliceEvent(this.id, head, {
 			kind: 'asset-update-stage',
@@ -385,7 +405,7 @@ export class AssetSpliceUpdateBatch {
 			digest: this.digest,
 			height: String(this.height),
 			stage: name,
-			bytes: hex(raw)
+			bytes: hex(kept)
 		} satisfies AssetUpdateEvent);
 		return Buffer.from(raw);
 	}
@@ -857,10 +877,16 @@ export class AssetSpliceUpdateBatch {
 			remote: this.checkHolder(s, 'remote', ev[i].remote).tx,
 			remoteEvidence: ev[i].remote
 		}));
-		const record = pack(this.peerExits());
+		const record = this.peerExits();
 		await host.retainAssetUpdatePeerViews?.(this.request(), exact);
-		// Bounded like the secured round it precedes, by its canonical fields.
-		this.save('peer-exits', record);
+		// Bounded like the secured round it precedes, by its canonical fields,
+		// and kept with each funding's bundle named, not copied (#2334).
+		this.save('peer-exits', pack(record), () =>
+			pack({
+				...record,
+				members: namedBundles(this.store, this.id, record.members)
+			})
+		);
 	}
 	private recovery(
 		s: UpdateSource,
@@ -1123,10 +1149,15 @@ export class AssetSpliceUpdateBatch {
 				throw new Error('Conflicting secured update receipt');
 			return;
 		}
+		// Each funding's bundle named, not copied (#2334).
+		const stored = {
+			...secured,
+			members: namedBundles(this.store, this.id, secured.members)
+		};
 		this.store.appendAssetSpliceEvent(
 			this.id,
 			this.store.readAssetSpliceJournal(this.id),
-			secured
+			stored
 		);
 	}
 	revocation(): Buffer {

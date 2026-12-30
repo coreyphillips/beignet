@@ -16,7 +16,6 @@ import {
 	isFinalCommitmentUpdate
 } from './final-commitment-transport';
 import { FinalUpdateProtocolError } from '../storage/final-channel-updates';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import { Transaction } from 'bitcoinjs-lib';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { ChannelState } from './types';
@@ -33,13 +32,26 @@ import {
 } from '../message/channel-reestablish';
 import { FinalChannelReadyProtocolError } from '../storage/final-opening-ready';
 import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate';
+import {
+	finalChannelKeys,
+	finalNetworkOf,
+	finalNodeKeys
+} from '../storage/final-wallet-network';
 import type { IChannelManagerConfig } from './channel-manager';
 import {
 	localSendsFirst,
+	noteHostSigning,
 	resumeFinalOpening,
 	type IFinalOpeningMessage,
 	type IFinalOpeningRuntime
 } from './final-opening-runtime';
+
+/**
+ * The most messages of a channel that wait for their turn, or for the depth.
+ * More are refused, so that a peer cannot fill the memory.
+ * No honest peer gets there: after 483 adds and 483 ends it needs an answer.
+ */
+const MAX_WAITING = 1024;
 
 interface IOpeningQueue {
 	peer: string;
@@ -88,6 +100,12 @@ export interface IFinalConversionReconnect {
 		peer: string,
 		current: { txid: Buffer; retransmitFlags: number } | undefined
 	): { txid: Buffer; retransmitFlags: number } | undefined;
+}
+
+function abortReason(payload: Buffer): string {
+	const { data } = decodeTxAbortMessage(payload);
+	const text = data.subarray(0, 240).toString('utf8');
+	return 'Peer aborted the opening' + (text ? ': ' + text : '');
 }
 
 /** Bind the durable opening transcript to one peer and serialize wallet and chain lookups. */
@@ -146,7 +164,12 @@ export class FinalOpeningTransport {
 		/** Whether an asset channel's live funding takes updates now. Never throws. */
 		private readonly assetFunded: (id: string) => boolean = () => false,
 		/** The asset splice gate went from closed to open (#2324). Never throws. */
-		private readonly assetSpliceOpened?: (id: string) => void
+		private readonly assetSpliceOpened?: (id: string) => void,
+		/** An unsigned opening ended and its inputs are free (#2311). Never throws. */
+		private readonly abandoned?: (
+			candidate: IFinalOpeningCandidate,
+			reason: string
+		) => void
 	) {
 		this.commitments = new FinalCommitmentTransport(
 			runtime,
@@ -281,6 +304,11 @@ export class FinalOpeningTransport {
 		return latest?.type === kind ? latest : undefined;
 	}
 
+	private renewConnection(connection: IOpeningConnection): void {
+		connection.established = false;
+		this.reconnectFunding?.(connection.peer);
+	}
+
 	private reconnectAfterFundingReplay(id: string): boolean {
 		const conn = this.connections.get(id);
 		if (
@@ -289,9 +317,18 @@ export class FinalOpeningTransport {
 		)
 			return false;
 		// The witness owner has queued the original tx_signatures; a new socket now exchanges both funding nonces.
-		conn.established = false;
-		this.reconnectFunding?.(conn.peer);
+		this.renewConnection(conn);
 		return true;
+	}
+
+	/**
+	 * Whether the peer's stfu crossed an update of ours on the way. The peer
+	 * takes no update while its splice waits, so only a new connection brings
+	 * the round to its end. It ends that splice too, and the peer starts it again.
+	 */
+	private stfuCrossedOurs(id: string): boolean {
+		const { storage } = this.runtime;
+		return storage.loadFinalUpdateStatus(id)?.pending?.direction === 'local';
 	}
 
 	initiateShutdown(id: string, script: Buffer): void {
@@ -414,6 +451,19 @@ export class FinalOpeningTransport {
 		this.commitments.deliverLocked(id, true);
 	}
 
+	/** Keep a message until the depth is known, in the order of the wire. */
+	private awaitDepth(
+		connection: IOpeningConnection,
+		message: IFinalOpeningMessage
+	): void {
+		const deferred = connection.deferred ?? (connection.deferred = []);
+		if (deferred.length >= MAX_WAITING)
+			throw new Error(
+				'Too many final commitment messages awaiting funding depth'
+			);
+		deferred.push(message);
+	}
+
 	private resumeUpdates(id: string): void {
 		const connection = this.connections.get(id);
 		if (!connection || !this.confirmed.has(id)) return;
@@ -461,6 +511,64 @@ export class FinalOpeningTransport {
 		this.queues.delete(id);
 	}
 
+	/**
+	 * End an opening whose funding witness this side never produced, tell a
+	 * connected peer, and free its wallet inputs. False when it cannot be
+	 * ended, or already was.
+	 */
+	abandon(
+		id: string,
+		reason: string,
+		connected = this.connections.has(id)
+	): boolean {
+		const { storage } = this.runtime;
+		const candidate = storage.loadFinalOpening(id);
+		const session = storage.loadFinalOpeningSession(id);
+		if (
+			!candidate ||
+			!session ||
+			storage.loadFinalLocalTxSignatures(id) ||
+			storage.finalOpeningAbandoned(id) ||
+			!storage.abandonFinalOpening(id)
+		)
+			return false;
+		this.closed(session.peer, id);
+		if (connected)
+			try {
+				this.sendAbort(session.peer, id);
+			} catch {
+				// The end is on disk: the peer's next reestablish is answered with it.
+			}
+		this.abandoned?.(candidate, reason);
+		return true;
+	}
+
+	/**
+	 * The peer has dropped the opening. Without our witness it can never
+	 * confirm; once that has left, the opening stands. An echo of our refusal
+	 * of a fee replacement ends nothing.
+	 */
+	private peerAborted(peer: string, id: string, payload: Buffer): boolean {
+		const { storage } = this.runtime;
+		return (
+			!this.connections.get(id)?.openingRbfRefused &&
+			storage.loadFinalOpeningSession(id)?.peer === peer &&
+			!storage.loadFinalLocalTxSignatures(id) &&
+			this.abandon(id, abortReason(payload), true)
+		);
+	}
+
+	private sendAbort(peer: string, id: string): void {
+		this.send(
+			peer,
+			MessageType.TX_ABORT,
+			encodeTxAbortMessage({
+				channelId: Buffer.from(id, 'hex'),
+				data: Buffer.from('Opening was abandoned')
+			})
+		);
+	}
+
 	opened(peer: string, id: string, reconnected = false): void {
 		this.track(peer, id);
 		if (reconnected) {
@@ -495,7 +603,7 @@ export class FinalOpeningTransport {
 			!storage.loadFinalPeerCommitment(id) ||
 			(!localSendsFirst(
 				candidate,
-				deriveLightningKeys(root, 1).nodePublicKey,
+				finalNodeKeys(finalNetworkOf(storage), root).nodePublicKey,
 				peer
 			) &&
 				!storage.loadFinalPeerTxSignatures(id))
@@ -517,16 +625,20 @@ export class FinalOpeningTransport {
 				if (result !== 'unspent')
 					throw new Error('Opening input is not verified unspent');
 			}
-			if (storage.loadFinalDaemonOpening(id)?.exitToBroadcast)
+			if (
+				storage.loadFinalDaemonOpening(id)?.exitToBroadcast ||
+				storage.finalOpeningAbandoned(id)
+			)
 				throw new Error('Asset opening is closing');
-			const stacks = await dualFunding.signFunding(
+			const signing = dualFunding.signFunding(
 				candidate,
 				Buffer.from(evidence.fundingProofs, 'hex'),
 				inputs.tx,
 				inputs.local,
 				inputs.prevouts
 			);
-			return storage.storeAssetOpeningWitnesses(id, stacks);
+			noteHostSigning(dualFunding, id, signing);
+			return storage.storeAssetOpeningWitnesses(id, await signing);
 		})().finally(() => this.assetFunding.delete(id));
 		this.assetFunding.set(id, pending);
 		return pending;
@@ -672,7 +784,8 @@ export class FinalOpeningTransport {
 			: ChannelState.AWAITING_CHANNEL_READY;
 	}
 
-	private sendReady(id: string): void {
+	/** `peerCurrent` is what the peer's reestablish showed, when it is the caller. */
+	private sendReady(id: string, peerCurrent?: boolean): void {
 		const connection = this.connections.get(id);
 		if (
 			!connection?.established ||
@@ -703,7 +816,7 @@ export class FinalOpeningTransport {
 		connection.readySent = true;
 		try {
 			this.send(connection.peer, MessageType.CHANNEL_READY, payload);
-			this.resumeAssetSplice?.(connection.peer, id);
+			this.resumeAssetSplice?.(connection.peer, id, peerCurrent);
 		} catch (error) {
 			connection.readySent = false;
 			throw error;
@@ -843,9 +956,9 @@ export class FinalOpeningTransport {
 			// Admission and nonce persistence can be separated by a power cut.
 			// Reestablish must carry the verification nonce promised during construction.
 			if (!storage.loadFinalLocalTxComplete(id)) {
-				const keys = deriveChannelKeys(
+				const keys = finalChannelKeys(
+					finalNetworkOf(storage),
 					this.runtime.root,
-					1,
 					session.channelKeyIndex
 				);
 				storage.finalOpeningTxComplete(id, keys.fundingPrivkey);
@@ -975,6 +1088,12 @@ export class FinalOpeningTransport {
 	}
 
 	queue(peer: string, id: string, message?: IFinalOpeningMessage): void {
+		// Taken at receipt: behind a running task, our witness could leave first.
+		if (
+			message?.type === MessageType.TX_ABORT &&
+			this.peerAborted(peer, id, message.payload)
+		)
+			return;
 		this.enqueue(peer, id, message, false);
 	}
 	private enqueue(
@@ -990,7 +1109,7 @@ export class FinalOpeningTransport {
 		}
 		if (queue.peer !== peer)
 			throw new Error('Opening does not belong to this peer');
-		if (queue.pending >= 16)
+		if (queue.pending >= MAX_WAITING)
 			throw new Error('Too many pending opening messages');
 		const active = queue;
 		active.pending++;
@@ -1003,6 +1122,12 @@ export class FinalOpeningTransport {
 					throw new Error('Opening does not belong to this peer');
 				const opening = storage.loadFinalDaemonOpening(id)!;
 				if (opening.exitToBroadcast) return;
+				if (!opening.funding && storage.finalOpeningAbandoned(id)) {
+					// A peer that was away at the end still waits for our witness.
+					if (message?.type === MessageType.CHANNEL_REESTABLISH)
+						this.sendAbort(peer, id);
+					return;
+				}
 				const candidate = opening.candidate;
 				if (message?.batchError)
 					throw new FinalUpdateProtocolError(message.batchError);
@@ -1049,9 +1174,14 @@ export class FinalOpeningTransport {
 						update.last ||
 						splicing ||
 						!!this.recordedType(id, 'plain'));
+				// Behind a channel_reestablish that waits for the funding's depth the
+				// splice's messages wait too, or the peer's signature is lost.
+				const behindReestablish =
+					!!connection?.deferred && !connection.established;
 				if (
 					message &&
 					!message.signatureBatch &&
+					!behindReestablish &&
 					this.splice?.handles(id, message.type, message.payload)
 				) {
 					if (!connection?.established || !this.negotiated(peer).splice)
@@ -1071,8 +1201,21 @@ export class FinalOpeningTransport {
 						deferred.push(message);
 						return;
 					}
+					// The stfu that starts a splice needs the depth as well. It keeps its
+					// place behind the updates that came before it.
+					if (
+						!this.confirmed.has(id) &&
+						this.splice.startsSplice(id, message.type)
+					) {
+						this.awaitDepth(connection, message);
+						return;
+					}
 					if (message.type === MessageType.TX_ABORT)
 						delete connection.deferredSplice;
+					if (message.type === MessageType.STFU && this.stfuCrossedOurs(id)) {
+						this.renewConnection(connection);
+						return;
+					}
 					await this.splice.receive(
 						id,
 						message,
@@ -1095,14 +1238,11 @@ export class FinalOpeningTransport {
 					message &&
 					!this.confirmed.has(id) &&
 					((replay && activeUpdate) ||
+						(behindReestablish &&
+							this.splice?.handles(id, message.type, message.payload)) ||
 						(opening.readyExchanged && updateMessage))
 				) {
-					const deferred = connection.deferred ?? (connection.deferred = []);
-					if (deferred.length >= 16)
-						throw new Error(
-							'Too many final commitment messages awaiting funding depth'
-						);
-					deferred.push(message);
+					this.awaitDepth(connection, message);
 					return;
 				}
 				if (replay) {
@@ -1216,7 +1356,7 @@ export class FinalOpeningTransport {
 								msg.nextCommitmentNumber === 1n &&
 								!storage.assetSpliceUpdateHead(id).committed
 							) {
-								this.sendReady(id);
+								this.sendReady(id, current);
 								if (!connection.readySent)
 									this.resumeAssetSplice?.(peer, id, current);
 							} else {

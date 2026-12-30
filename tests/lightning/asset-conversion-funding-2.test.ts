@@ -537,8 +537,9 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 
 		describe('F13. the plain and asset signers keep their bytes (golden captured on db2a86b0)', () => {
 			// The proof release vector of `helpers/asset-splice-proof-release.ts`,
-			// made deterministic: fixed mnemonics and a counter stream for the
-			// device secrets, so the shared nonce and partial repeat.
+			// made deterministic: fixed mnemonics and the two device secrets of
+			// the captured run, so the shared nonce and partial repeat however many
+			// claims a signer seals.
 			const MNEMONICS = [
 				'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
 				'legal winner thank year wave sausage worth useful legal winner thank yellow'
@@ -546,12 +547,14 @@ describe('Asset conversion funding 2: inputs, fee and witnesses (#2151 Step 4c1,
 			function deterministic(): () => void {
 				let n = 0;
 				let counter = 0;
+				const secrets = ['golden 1', 'golden 5'];
 				const a = sinon
 					.stub(bip39, 'generateMnemonic')
 					.callsFake(() => MNEMONICS[n++ % MNEMONICS.length]);
 				const b = sinon
 					.stub(provider, 'randomBytes')
 					.callsFake((size: number): Buffer => {
+						if (size === 32) return sha256(Buffer.from(secrets.shift()!));
 						const out = Buffer.alloc(size);
 						for (let o = 0; o < size; o += 32)
 							sha256(Buffer.from('golden ' + counter++)).copy(out, o);

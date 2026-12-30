@@ -132,8 +132,21 @@ describe('Splice lock, confirmed wallet receipt and offline recovery', function 
 		const successful = calls.filter((v) => v === 'confirm').length;
 		await c.observe(id, e.candidate.fundingTxid, 4, prove, () => true);
 		expect(calls.filter((v) => v === 'confirm')).to.have.length(successful);
-		await c.observe(id, e.candidate.fundingTxid, undefined, prove, () => true);
-		expect(c.status(id, e.candidate.fundingTxid)!.available).to.equal(false);
+		// One absence only waits; the second at a rising tip counts (#2417).
+		for (const tip of [7, 8]) {
+			expect(calls).to.not.include('retract');
+			await c.observe(
+				id,
+				e.candidate.fundingTxid,
+				undefined,
+				prove,
+				(): boolean => true,
+				undefined,
+				undefined,
+				tip
+			);
+			expect(c.status(id, e.candidate.fundingTxid)!.available).to.equal(false);
+		}
 		expect(calls.at(-1)).to.equal('retract');
 		expect(() => d.store.loadAdoptedAssetSpliceReceipt(id)).to.throw(
 			/reconciliation/

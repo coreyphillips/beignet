@@ -2600,11 +2600,13 @@ async function bootDaemon(
 		'POST /direct-funding/request': (body) => {
 			const {
 				host: dfHost,
+				publicIrohUri,
 				port: dfPort,
 				amountSats,
 				lspPubkey,
 				expirySecs
 			} = body as {
+				publicIrohUri?: string;
 				host?: string;
 				port?: number;
 				amountSats?: number;
@@ -2614,6 +2616,7 @@ async function bootDaemon(
 			return success(
 				node.createDirectFundingRequest({
 					...(dfHost !== undefined ? { host: dfHost } : {}),
+					...(publicIrohUri !== undefined ? { publicIrohUri } : {}),
 					...(dfPort !== undefined ? { port: dfPort } : {}),
 					...(amountSats !== undefined ? { amountSats } : {}),
 					...(lspPubkey !== undefined ? { lspPubkey } : {}),

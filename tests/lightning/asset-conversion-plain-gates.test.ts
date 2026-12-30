@@ -667,7 +667,8 @@ describe('Current type at each reachable site (#2151 step 2a, items 3 and 8)', f
 		loadFinalResolutionStates: null,
 		loadFinalSimpleClose: null,
 		loadFinalSpliceAttempts: 0,
-		readAssetSpliceJournal: 12,
+		// With #2339's bundle event in the journal.
+		readAssetSpliceJournal: 13,
 		assetSpliceUpdateHead: '2',
 		loadAssetSpliceFundingInfo: 'none',
 		finalSpliceSession: {
@@ -746,8 +747,9 @@ describe('Current type at each reachable site (#2151 step 2a, items 3 and 8)', f
 			loadFinalChannelKind: 'plain',
 			loadFinalUpdateStatus: '1/1',
 			loadFinalResolutionStates: '1',
-			// The asset era's journal stays readable.
-			readAssetSpliceJournal: 12
+			// The asset era's journal stays readable (13 with #2339's bundle
+			// event).
+			readAssetSpliceJournal: 13
 		};
 		const a = asset.devices[0];
 		expect(

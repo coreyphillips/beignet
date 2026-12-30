@@ -46,19 +46,36 @@ export interface IFinalJournalHead {
 export interface IFinalJournalRead<T> extends IFinalJournalHead {
 	records: T[];
 }
+/**
+ * A read after a head (#2338): the records after `after`, when the journal's
+ * chain at that sequence is that head's hash, else every record.
+ */
+export interface IFinalJournalTail<T> extends IFinalJournalRead<T> {
+	/** The sequence the records follow: the head asked after, or 0 with every record. */
+	after: number;
+}
 
 /**
  * One journal's verified prefix on one handle (#2187, the cached journal
- * reader, section 2): for each sequence 1..n the row's bytes, the decrypted
- * plaintext and the chain hash after it, with the derived key and the
- * authority object it was verified under.
+ * reader, section 2): for each sequence 1..n the row's bytes, its event as
+ * parsed when it was verified (#2338: never handed out, only copied) and the
+ * chain hash after it, with the derived key and the authority object it was
+ * verified under.
  */
 interface IVerifiedPrefix {
 	key: Buffer;
 	authority: FinalOpeningAuthority | null;
 	encoded: string[];
-	plain: string[];
+	events: unknown[];
 	hashes: string[];
+	/**
+	 * #2338: how many leading slots are known to equal the rows while `stamp`
+	 * holds. Set to every slot when a top-level read, append or reconcile
+	 * that kept this prefix commits (`trust`), and carried, never raised,
+	 * by a read inside a transaction.
+	 */
+	trusted: number;
+	stamp?: string;
 }
 
 /**
@@ -80,8 +97,7 @@ const verifiedPrefixes = new WeakMap<
 
 /**
  * The prefix held for this journal, only under the same derived key and the
- * same authority object (section 2 step 2); a hit becomes the most recently
- * used (v1.1 item 6).
+ * same authority object (section 2 step 2).
  */
 function heldPrefix(
 	db: Database.Database,
@@ -98,9 +114,24 @@ function heldPrefix(
 		held.authority !== authority
 	)
 		return undefined;
+	return held;
+}
+
+/** A hit becomes the most recently used (v1.1 item 6), after the read's SELECT. */
+function touchPrefix(
+	db: Database.Database,
+	prefix: string,
+	held: IVerifiedPrefix
+): void {
+	const journals = verifiedPrefixes.get(db)!;
 	journals.delete(prefix);
 	journals.set(prefix, held);
-	return held;
+}
+
+/** The held prefix's rows are all compared again at its next read (#2338). */
+function distrust(db: Database.Database, prefix: string): void {
+	const held = verifiedPrefixes.get(db)?.get(prefix);
+	if (held) held.trusted = 0;
 }
 
 /**
@@ -122,13 +153,161 @@ function keepPrefix(
 }
 
 /**
+ * The change watch (#2338): TEMP objects on one handle, never in the wallet
+ * file. Any UPDATE or DELETE of a journal's row, or an INSERT at or below one
+ * of its rows (a REPLACE among them), bumps that journal's version in the
+ * TEMP table, inside the same transaction, so a rollback takes both back. An
+ * append past a journal's last row bumps nothing.
+ */
+const MARKS = 'beignet_journal_marks';
+const MARK_TRIGGERS = [
+	'beignet_journal_insert',
+	'beignet_journal_update',
+	'beignet_journal_delete'
+];
+const mark = (row: 'NEW' | 'OLD'): string =>
+	`INSERT INTO ${MARKS} VALUES (${row}.scope, ${row}.channel_id, 1) ON CONFLICT DO UPDATE SET version = version + 1;`;
+const WATCH = `
+	CREATE TEMP TABLE IF NOT EXISTS ${MARKS} (
+		scope TEXT NOT NULL,
+		channel_id TEXT NOT NULL,
+		version INTEGER NOT NULL,
+		PRIMARY KEY (scope, channel_id)
+	);
+	CREATE TEMP TRIGGER IF NOT EXISTS ${MARK_TRIGGERS[0]}
+	BEFORE INSERT ON main.final_lifecycle_log
+	WHEN EXISTS (
+		SELECT 1 FROM main.final_lifecycle_log
+		WHERE scope = NEW.scope AND channel_id = NEW.channel_id AND sequence >= NEW.sequence
+	)
+	BEGIN ${mark('NEW')} END;
+	CREATE TEMP TRIGGER IF NOT EXISTS ${MARK_TRIGGERS[1]}
+	AFTER UPDATE ON main.final_lifecycle_log
+	BEGIN ${mark('OLD')} ${mark('NEW')} END;
+	CREATE TEMP TRIGGER IF NOT EXISTS ${MARK_TRIGGERS[2]}
+	AFTER DELETE ON main.final_lifecycle_log
+	BEGIN ${mark('OLD')} END;
+`;
+/**
+ * A journal's stamp, but for the TEMP schema version: its version in the
+ * watch, the handle's `data_version` (another connection's commit changes
+ * it) and the wallet schema's version.
+ */
+const STAMP = `SELECT ifnull((SELECT version FROM temp.${MARKS} WHERE scope=? AND channel_id=?), 0) || '/' || (SELECT data_version FROM pragma_data_version) || '/' || (SELECT schema_version FROM pragma_schema_version)`;
+
+/**
+ * Each handle's TEMP and wallet schema versions when its watch was last
+ * found whole, or false when it cannot keep one (its reads then run as
+ * before #2338). Both: an ALTER TABLE RENAME of the journal's table moves
+ * its TEMP triggers to the renamed table and leaves the TEMP schema version
+ * as it was.
+ */
+const watched = new WeakMap<Database.Database, string | false>();
+
+const schemaVersions = (db: Database.Database): string =>
+	String(db.pragma('temp.schema_version', { simple: true })) +
+	'/' +
+	String(db.pragma('main.schema_version', { simple: true }));
+
+/**
+ * Install or find the watch, outside any transaction, so that no rollback
+ * can take it back: its schema versions, or undefined.
+ */
+function watch(db: Database.Database): string | undefined {
+	const known = watched.get(db);
+	if (known === false) return undefined;
+	try {
+		if (known === schemaVersions(db)) return known;
+		db.transaction((): void => {
+			db.exec(WATCH);
+		})();
+		const objects = db
+			.prepare(
+				`SELECT name, tbl_name AS target FROM sqlite_temp_master WHERE name IN (?,?,?,?)`
+			)
+			.all(MARKS, ...MARK_TRIGGERS) as { name: string; target: string }[];
+		if (
+			objects.length !== 4 ||
+			objects.some(
+				(o): boolean => o.name !== MARKS && o.target !== 'final_lifecycle_log'
+			)
+		)
+			throw new Error('Final journal watch is incomplete');
+		const version = schemaVersions(db);
+		watched.set(db, version);
+		return version;
+	} catch {
+		watched.set(db, false);
+		return undefined;
+	}
+}
+
+/**
+ * One journal's stamp while the handle's watch is whole, else undefined: a
+ * stamp equal to the one kept with a prefix means no row of that journal
+ * changed through this handle or another since it was kept.
+ */
+function stampOf(
+	db: Database.Database,
+	scope: Scope,
+	id: string
+): string | undefined {
+	const version = watched.get(db);
+	if (version === undefined || version === false) return undefined;
+	try {
+		if (schemaVersions(db) !== version) return undefined;
+		return (
+			String(db.prepare(STAMP).pluck().get(scope, id)) + '/' + String(version)
+		);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * A prefix a transaction kept, with the journal's stamp when it was kept, or
+ * '' when no stamp could be taken then. The transaction found or installed
+ * the watch before it began, so the stamp is taken on the transaction's own
+ * snapshot, before any commit of another connection that the snapshot
+ * missed.
+ */
+type Kept = [scope: Scope, id: string, verified: IVerifiedPrefix, at: string];
+
+function keptStamp(db: Database.Database, scope: Scope, id: string): string {
+	return stampOf(db, scope, id) ?? '';
+}
+
+/**
+ * After the top-level transaction that kept `verified` commits (#2338): its
+ * slots are the committed rows, so they are trusted under the stamp taken
+ * now, if it is still the journal's held prefix, the watch is whole, and no
+ * change the watch sees came between the keep and the commit.
+ */
+function trust(db: Database.Database, [scope, id, verified, at]: Kept): void {
+	if (verifiedPrefixes.get(db)?.get(scope + '/' + id) !== verified) return;
+	if (watch(db) === undefined) return;
+	const stamp = stampOf(db, scope, id);
+	if (stamp === undefined || at !== stamp) return;
+	verified.trusted = verified.encoded.length;
+	verified.stamp = stamp;
+}
+
+/**
  * Only the original device can extend these logs. A copied wallet can inspect its authenticated prefix.
  * Each handle keeps an `asset-splice` journal's verified prefix (#2187, the cached journal reader): a
  * read compares its rows with it byte for byte and asks the device only past its end, since a lifecycle
  * slot is written once and a prefix is used only under the authority that verified it, which holds the
- * signer's exclusive lock (G1).
+ * signer's exclusive lock (G1). While the handle's change watch shows none of a prefix's rows changed
+ * since a top-level transaction committed it, a read selects only the rows past it (#2338, G2). The
+ * watch sees every SQL change through the handle and, by `data_version`, every other connection's
+ * commit. It does not see a raw edit of the wallet file behind SQLite: a read of trusted rows does not
+ * meet one (it returns the device-verified events) until the store is reopened, and a reconcile, which
+ * comes before every backup, compares every held row with the file again.
  */
 export class FinalDeviceJournal {
+	/** The prefixes the open top-level transaction kept, trusted once it commits (#2338). */
+	private kept?: Kept[];
+
 	constructor(
 		private readonly db: Database.Database,
 		private readonly walletKey: Buffer,
@@ -145,10 +324,38 @@ export class FinalDeviceJournal {
 		return scope + '/' + channelId;
 	}
 
+	/**
+	 * `run` in its own transaction, or a savepoint of the caller's. A
+	 * top-level one that commits trusts the prefixes it kept (#2338): their
+	 * slots are then the committed rows.
+	 */
+	private transaction<R>(run: () => R, begin: 'deferred' | 'immediate'): R {
+		if (this.db.inTransaction) return this.db.transaction(run)[begin]();
+		// The watch first, outside the transaction, so that every prefix the
+		// transaction keeps has a stamp from its snapshot to compare at the
+		// commit (`trust`).
+		watch(this.db);
+		const kept: Kept[] = [];
+		this.kept = kept;
+		let result: R;
+		try {
+			result = this.db.transaction(run)[begin]();
+		} finally {
+			this.kept = undefined;
+		}
+		for (const k of kept) trust(this.db, k);
+		return result;
+	}
+
+	/**
+	 * `after` (#2338): undefined for every record in the read's own form, or
+	 * a head (null for none) for the records after it in the tail's form.
+	 */
 	private readPrefix<T>(
 		scope: Scope,
 		id: string,
-		checkpoint?: IFinalJournalHead
+		checkpoint?: IFinalJournalHead,
+		after?: IFinalJournalHead | null
 	): IFinalJournalRead<T> {
 		if (
 			checkpoint &&
@@ -162,11 +369,6 @@ export class FinalDeviceJournal {
 			this.walletKey,
 			'beignet-final-journal-v1/' + this.identity + '/' + prefix
 		);
-		const rows = this.db
-			.prepare(
-				'SELECT sequence,record FROM final_lifecycle_log WHERE scope=? AND channel_id=? ORDER BY sequence'
-			)
-			.all(scope, id) as JournalRow[];
 		// #2187, the cached journal reader (section 7): the asset-splice scope
 		// only, never with a checkpoint; any other read runs from slot 1 and
 		// neither reads nor keeps a prefix.
@@ -174,29 +376,50 @@ export class FinalDeviceJournal {
 		const held = cached
 			? heldPrefix(this.db, prefix, key, this.authority)
 			: undefined;
+		// #2338: the held slots that no change since their commit can have
+		// reached (G2) are not selected again. Any other read selects every
+		// row, as before.
+		const t =
+			held?.trusted &&
+			held.stamp !== undefined &&
+			held.stamp === stampOf(this.db, scope, id)
+				? held.trusted
+				: 0;
+		const rows = (
+			t
+				? this.db
+						.prepare(
+							'SELECT sequence,record FROM final_lifecycle_log WHERE scope=? AND channel_id=? AND sequence>? ORDER BY sequence'
+						)
+						.all(scope, id, t)
+				: this.db
+						.prepare(
+							'SELECT sequence,record FROM final_lifecycle_log WHERE scope=? AND channel_id=? ORDER BY sequence'
+						)
+						.all(scope, id)
+		) as JournalRow[];
+		if (held) touchPrefix(this.db, prefix, held);
 		// Section 2 step 3: the held slots that this transaction's rows still
 		// hold byte for byte. The first row out of sequence or rewritten ends
-		// the prefix, and the loop below meets it as before.
-		let m = 0;
+		// the prefix, and the loop below meets it as before. Row i of `rows`
+		// is slot t + i + 1.
+		let m = t;
 		while (
 			held &&
 			m < held.encoded.length &&
-			rows[m]?.sequence === m + 1 &&
-			rows[m].record === held.encoded[m]
+			rows[m - t]?.sequence === m + 1 &&
+			rows[m - t].record === held.encoded[m]
 		)
 			m++;
 		const verified: IVerifiedPrefix = {
 			key,
 			authority: this.authority,
 			encoded: held ? held.encoded.slice(0, m) : [],
-			plain: held ? held.plain.slice(0, m) : [],
-			hashes: held ? held.hashes.slice(0, m) : []
+			events: held ? held.events.slice(0, m) : [],
+			hashes: held ? held.hashes.slice(0, m) : [],
+			trusted: t,
+			...(t && { stamp: held!.stamp })
 		};
-		// Section 6: the kept plaintext parsed again, so each read returns
-		// fresh objects, the same as a decrypt would give.
-		const records: T[] = verified.plain.map(
-			(p): T => (JSON.parse(p) as { event: T }).event
-		);
 		let hash = m
 			? verified.hashes[m - 1]
 			: sha256(Buffer.from(prefix)).toString('hex');
@@ -205,7 +428,7 @@ export class FinalDeviceJournal {
 		// the authority that verified it, which holds the signer's exclusive
 		// lock. Every read still asks past the end.
 		for (let seq = m + 1; ; seq++) {
-			const row = rows[seq - 1],
+			const row = rows[seq - 1 - t],
 				slot = prefix + '/' + seq;
 			if (checkpoint?.sequence === seq - 1 && checkpoint.hash !== hash)
 				throw new Error(
@@ -226,9 +449,13 @@ export class FinalDeviceJournal {
 				// Kept at the loop's return, not after commit (section 4): a held
 				// prefix is a memo of verified bytes, compared with the rows of
 				// each later read before any of it is used. A throw keeps the
-				// held prefix as it was.
-				if (cached) keepPrefix(this.db, prefix, verified);
-				return { records, sequence: seq - 1, hash };
+				// held prefix as it was. It is trusted only once a top-level
+				// transaction commits it (#2338).
+				if (cached) {
+					keepPrefix(this.db, prefix, verified);
+					this.kept?.push([scope, id, verified, keptStamp(this.db, scope, id)]);
+				}
+				return readOf(verified, seq - 1, hash, after);
 			}
 			const encoded = row?.record ?? device!;
 			if (this.authority && encoded !== device)
@@ -252,9 +479,8 @@ export class FinalDeviceJournal {
 					)
 					.run(scope, id, seq, encoded);
 			hash = sha256(Buffer.from(encoded)).toString('hex');
-			records.push(entry.event);
 			verified.encoded.push(encoded);
-			verified.plain.push(plain);
+			verified.events.push(entry.event);
 			verified.hashes.push(hash);
 		}
 	}
@@ -265,13 +491,17 @@ export class FinalDeviceJournal {
 		includeAssetFrames = false,
 		reconciled: readonly Scope[] = scopes
 	): void {
-		this.db
-			.transaction(() => {
-				for (const scope of reconciled) this.readPrefix(scope, channelId);
-				if (includeAssetFrames)
-					this.readPrefix('asset-recovery-frame', channelId);
-			})
-			.deferred();
+		this.transaction((): void => {
+			for (const scope of reconciled) {
+				// A snapshot may follow (a backup): every held row is compared
+				// with the file again, as before #2338, and trusted again at the
+				// commit.
+				distrust(this.db, this.prefix(scope, channelId));
+				this.readPrefix(scope, channelId);
+			}
+			if (includeAssetFrames)
+				this.readPrefix('asset-recovery-frame', channelId);
+		}, 'deferred');
 	}
 
 	read<T>(
@@ -279,11 +509,37 @@ export class FinalDeviceJournal {
 		id: string,
 		checkpoint?: IFinalJournalHead
 	): IFinalJournalRead<T> {
-		// The transaction and its SELECT come before any held prefix (#2187,
-		// the cached journal reader, section 4): a closed handle throws first.
-		return this.db
-			.transaction(() => this.readPrefix<T>(scope, id, checkpoint))
-			.deferred();
+		// The transaction and its SELECT come before any held prefix is used
+		// (#2187, the cached journal reader, section 4): a closed handle
+		// throws first.
+		return this.transaction(
+			(): IFinalJournalRead<T> => this.readPrefix<T>(scope, id, checkpoint),
+			'deferred'
+		);
+	}
+
+	/**
+	 * The read above, verified the same way, returning only the records after
+	 * `after` when the journal's chain at `after.sequence` is `after.hash`
+	 * (#2338): then the records through it are the ones that head was read
+	 * with, byte for byte. Otherwise, or with no head, every record, with
+	 * `after` 0. Only the records returned are copied.
+	 */
+	readAfter<T>(
+		scope: Scope,
+		id: string,
+		after?: IFinalJournalHead
+	): IFinalJournalTail<T> {
+		return this.transaction(
+			(): IFinalJournalTail<T> =>
+				this.readPrefix<T>(
+					scope,
+					id,
+					undefined,
+					after ?? null
+				) as IFinalJournalTail<T>,
+			'deferred'
+		);
 	}
 
 	append<T>(
@@ -295,34 +551,85 @@ export class FinalDeviceJournal {
 		const authority = this.authority;
 		if (!authority)
 			throw new Error('Final journal requires the original wallet device');
-		return this.db
-			.transaction(() => {
-				// The cached reader inside this transaction (#2187, the cached
-				// journal reader, section 4, T3). The append keeps nothing: the
-				// next read decrypts the new record once (decision 6).
-				const prior = this.readPrefix(scope, id);
-				if (prior.sequence !== head.sequence || prior.hash !== head.hash)
-					throw new Error('Final journal head changed');
-				const prefix = this.prefix(scope, id),
-					sequence = head.sequence + 1;
-				const key = hkdfKey(
-					this.walletKey,
-					'beignet-final-journal-v1/' + this.identity + '/' + prefix
-				);
-				const encoded = encryptValue(
-					key,
-					JSON.stringify({ sequence, previous: head.hash, event })
-				);
-				authority.commitLifecycleEntry(prefix + '/' + sequence, encoded);
-				this.db
-					.prepare(
-						'INSERT INTO final_lifecycle_log (scope,channel_id,sequence,record) VALUES(?,?,?,?)'
-					)
-					.run(scope, id, sequence, encoded);
-				return { sequence, hash: sha256(Buffer.from(encoded)).toString('hex') };
-			})
-			.immediate();
+		return this.transaction((): IFinalJournalHead => {
+			// The cached reader inside this transaction (#2187, the cached
+			// journal reader, section 4, T3). The append keeps nothing: the
+			// next read decrypts the new record once (decision 6). Its prior
+			// read copies only what follows the head (#2338).
+			const prior = this.readPrefix(scope, id, undefined, head);
+			if (prior.sequence !== head.sequence || prior.hash !== head.hash)
+				throw new Error('Final journal head changed');
+			const prefix = this.prefix(scope, id),
+				sequence = head.sequence + 1;
+			const key = hkdfKey(
+				this.walletKey,
+				'beignet-final-journal-v1/' + this.identity + '/' + prefix
+			);
+			const encoded = encryptValue(
+				key,
+				JSON.stringify({ sequence, previous: head.hash, event })
+			);
+			authority.commitLifecycleEntry(prefix + '/' + sequence, encoded);
+			this.db
+				.prepare(
+					'INSERT INTO final_lifecycle_log (scope,channel_id,sequence,record) VALUES(?,?,?,?)'
+				)
+				.run(scope, id, sequence, encoded);
+			return { sequence, hash: sha256(Buffer.from(encoded)).toString('hex') };
+		}, 'immediate');
 	}
+}
+
+/**
+ * A fresh copy of a parsed JSON value (#2338): new objects and arrays with
+ * the same keys in the same order, sharing only its strings, numbers,
+ * booleans and nulls, which cannot be changed. So it is what `JSON.parse` of
+ * the same text gives (a `__proto__` key stays an own property), at the cost
+ * of its objects and arrays, not of its text.
+ */
+function copyParsed(value: unknown): unknown {
+	if (typeof value !== 'object' || value === null) return value;
+	if (Array.isArray(value)) return value.map(copyParsed);
+	const copy: Record<string, unknown> = {};
+	for (const key of Object.keys(value)) {
+		const v = copyParsed((value as Record<string, unknown>)[key]);
+		if (key === '__proto__')
+			Object.defineProperty(copy, key, {
+				value: v,
+				writable: true,
+				enumerable: true,
+				configurable: true
+			});
+		else copy[key] = v;
+	}
+	return copy;
+}
+
+/**
+ * What a read returns (#2338): with `after` undefined every record, as
+ * before; else the tail form, with only the records after `after` when the
+ * verified chain at its sequence is its hash. Each record is a fresh copy of
+ * the event parsed when its row was verified (#2187 section 6: each read
+ * returns fresh objects, the same as a decrypt would give), so a record is
+ * parsed once per held prefix and copied, not parsed, on each read.
+ */
+function readOf<T>(
+	verified: IVerifiedPrefix,
+	sequence: number,
+	hash: string,
+	after: IFinalJournalHead | null | undefined
+): IFinalJournalRead<T> | IFinalJournalTail<T> {
+	const from =
+		after &&
+		after.sequence > 0 &&
+		after.sequence <= sequence &&
+		verified.hashes[after.sequence - 1] === after.hash
+			? after.sequence
+			: 0;
+	const records = verified.events.slice(from).map((e): T => copyParsed(e) as T);
+	return after === undefined
+		? { records, sequence, hash }
+		: { records, sequence, hash, after: from };
 }
 
 /** All existing recovery bytes must be included in a backup refresh. */

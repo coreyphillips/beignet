@@ -499,6 +499,63 @@ describe('Direct-funding transport node wiring', () => {
 
 	const peerHex = '02' + 'ab'.repeat(32);
 
+	it('dials only the pinned Iroh peer, only on send, for a blinded path and its relay', async () => {
+		const address = {
+			endpointId: 'ab'.repeat(32),
+			relayUrl: 'https://relay.example/'
+		};
+		const pin = { pubkey: peerHex, ...address };
+		const node = makeNode(undefined, { irohPeer: pin, onion: false });
+		const ctx = {
+			requestId: Buffer.alloc(16, 1),
+			receiverNodeId: getPublicKey(Buffer.alloc(32, 2))
+		};
+		const registry = node.getDirectFundingRegistry()!;
+		const calls: Parameters<LightningNode['connectPeer']>[] = [];
+		node.connectPeer = async (...args) => {
+			calls.push(args);
+		};
+		try {
+			for (const iroh of [
+				null,
+				address,
+				{ ...address, relayUrl: 'https://different.example/' },
+				{ ...address, endpointId: 'cd'.repeat(32) }
+			]) {
+				const descriptor = {
+					type: DfTransportType.IROH_ONION as const,
+					iroh,
+					introNodeId: Buffer.from(peerHex, 'hex'),
+					pathKey: ctx.receiverNodeId,
+					hops: []
+				};
+				expect(
+					registry.warm([descriptor], ctx.receiverNodeId).connection
+				).to.equal('none');
+				expect(calls).to.have.length(0);
+				const result = await registry
+					.run([descriptor], ctx, async (lane) => lane.type)
+					.catch((error) => error.code);
+				if (iroh === null || iroh === address) {
+					expect(result).to.equal(DfTransportType.LSP_RELAY);
+					expect(calls).to.have.length(1);
+					expect(calls[0].slice(0, 4)).to.deep.equal([
+						peerHex,
+						address.endpointId,
+						0,
+						{ type: 'iroh', ...address }
+					]);
+					calls.length = 0;
+				} else {
+					expect(result).to.equal('UNREACHABLE');
+					expect(calls).to.have.length(0);
+				}
+			}
+		} finally {
+			node.destroy();
+		}
+	});
+
 	it('reaches the lane through the real custom-message dispatch', () => {
 		const node = makeNode();
 		const factory = new DfDirectPeerLaneFactory(peerMessagingFor(node));

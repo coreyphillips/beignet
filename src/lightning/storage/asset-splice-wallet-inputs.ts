@@ -65,8 +65,14 @@ export function checkedWalletInputs(inputs: readonly string[]): string[] {
 	return [...seen].sort();
 }
 
+/**
+ * `closed` names the parent outputs a close spent for good (#2311): no
+ * candidate on one can confirm, so its attempts reserve nothing any more,
+ * whatever they signed.
+ */
 export function assetWalletInputState(
-	records: readonly AssetWalletJournalEvent[]
+	records: readonly AssetWalletJournalEvent[],
+	closed: (parent: string) => boolean = (): boolean => false
 ) {
 	const attempts = new Map<
 		string,
@@ -75,6 +81,12 @@ export function assetWalletInputState(
 	const irreversible = new Set<string>();
 	const priorProofs = new Map<string, string>();
 	const signedParents = new Set<string>();
+	const byParent = new Map<string, Set<string>>();
+	const hold = (parent: string, inputs: readonly string[]): void => {
+		const held = byParent.get(parent) ?? new Set<string>();
+		for (const input of inputs) held.add(input);
+		byParent.set(parent, held);
+	};
 	for (const event of records) {
 		if (event.kind === 'exit-proofs') {
 			const { parent, finalDigest } = event.evidence;
@@ -87,8 +99,9 @@ export function assetWalletInputState(
 			if (!parent)
 				throw new Error('Asset funding reservation lacks its prior receipt');
 			signedParents.add(parent);
-			for (const input of checkedWalletInputs(event.localInputs))
-				irreversible.add(input);
+			const inputs = checkedWalletInputs(event.localInputs);
+			for (const input of inputs) irreversible.add(input);
+			hold(parent, inputs);
 		} else if (event.kind === 'wallet-inputs') {
 			assetSpliceAttemptId(event.attempt);
 			checkedWalletInputs([event.parent]);
@@ -112,11 +125,11 @@ export function assetWalletInputState(
 			attempt.aborted = true;
 		}
 	}
-	const reserved = new Set(irreversible);
-	for (const a of attempts.values()) {
-		if (!a.aborted) for (const input of a.inputs) reserved.add(input);
-	}
-	return { attempts, irreversible, signedParents, reserved };
+	for (const a of attempts.values()) if (!a.aborted) hold(a.parent, a.inputs);
+	const reserved = new Set<string>();
+	for (const [parent, inputs] of byParent)
+		if (!closed(parent)) for (const input of inputs) reserved.add(input);
+	return { attempts, irreversible, signedParents, byParent, reserved };
 }
 
 /** Replay bilateral adoption and the independent wallet import in journal order. */

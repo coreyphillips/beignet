@@ -224,7 +224,10 @@ export async function performAssetChannelRestore(
 		if (
 			[
 				dbRestoreMarkerPath(dbPath),
-				path.join(path.dirname(dbPath), 'regtest.capsule-restore.json')
+				path.join(
+					path.dirname(dbPath),
+					`${binding.network}.capsule-restore.json`
+				)
 			].some((p) => fs.lstatSync(p, { throwIfNoEntry: false }))
 		)
 			throw new Error('Final wallet has a pending legacy restore');

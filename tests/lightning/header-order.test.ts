@@ -127,6 +127,8 @@ interface IFixture {
 	blocks: number[];
 	/** Every height ChannelManager.handleNewBlock was called with. */
 	managerHeights: number[];
+	/** Whether each of those was told as built on the one before it. */
+	managerLinked: Array<boolean | undefined>;
 	fundingEvents: IFundingEvent[];
 	/** forgetFinalFundingConfirmation calls: a tip read as replaced. */
 	forgotten: { count: number };
@@ -350,12 +352,15 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		});
 		channelManager.on('error', (): void => {});
 		const managerHeights: number[] = [];
+		const managerLinked: Array<boolean | undefined> = [];
 		const realHandle = channelManager.handleNewBlock.bind(channelManager);
 		channelManager.handleNewBlock = (
-			h: number
+			h: number,
+			linked?: boolean
 		): ReturnType<ChannelManager['handleNewBlock']> => {
 			managerHeights.push(h);
-			return realHandle(h);
+			managerLinked.push(linked);
+			return realHandle(h, linked);
 		};
 		const forgotten = { count: 0 };
 		const realForget =
@@ -403,6 +408,7 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 			watcher,
 			blocks,
 			managerHeights,
+			managerLinked,
 			fundingEvents,
 			forgotten
 		};
@@ -413,6 +419,7 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 	const clear = (f: IFixture): void => {
 		f.blocks.length = 0;
 		f.managerHeights.length = 0;
+		f.managerLinked.length = 0;
 		f.fundingEvents.length = 0;
 		f.forgotten.count = 0;
 	};
@@ -489,6 +496,24 @@ describe('Header order into the chain watcher (issue #2228)', function () {
 		expect(f.blocks).to.deep.equal([one.height, two.height]);
 		expect(f.managerHeights).to.deep.equal([one.height, two.height]);
 		expect(f.watcher.getCurrentBlockHeight()).to.equal(two.height);
+	});
+
+	it('tells the manager a block builds on the last one only when its header names it, so a taller fork and a skipped block do not (#2319)', async function () {
+		const f = await setup();
+		clear(f);
+		const one = makeHead(walletTip(), 'linked-1');
+		const fork = makeHead(makeHead(parentOf(one), 'linked-fork'), 'linked-2');
+		const skipped = makeHead(makeHead(fork, 'linked-3'), 'linked-4');
+		const next = makeHead(skipped, 'linked-5');
+		for (const head of [one, fork, skipped, next]) await fire(head);
+		await sleep(50);
+		expect(f.managerHeights).to.deep.equal([
+			one.height,
+			fork.height,
+			skipped.height,
+			next.height
+		]);
+		expect(f.managerLinked).to.deep.equal([true, false, false, true]);
 	});
 
 	it('two headers whose handlers finish in reverse order never step the tip back, and a 6-deep funding confirms at its sixth block', async function () {

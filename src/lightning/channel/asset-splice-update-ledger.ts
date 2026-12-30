@@ -12,7 +12,7 @@ import type { IFinalUpdateLimits } from '../storage/final-channel-updates';
 import type { IFinalOpeningCandidate } from '../storage/final-opening-candidate';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { assertFinalTaprootHtlcExpiry } from '../script/commitment-taproot';
-import { validateFinalSpliceReserves } from './final-commitment-reserve';
+import { validateBothFinalReserves } from './final-commitment-reserve';
 import type { IFinalOpeningTerms } from './final-opening-commitment';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import type {
@@ -341,13 +341,12 @@ export function applyAssetChanges(
 		throw new Error('A pending asset HTLC needs a timely chain exit');
 	for (const s of sources) {
 		const tx = Transaction.fromHex(s.funding.fundingTxHex);
-		validateFinalSpliceReserves(
+		validateBothFinalReserves(
 			BigInt(tx.outs[s.funding.fundingOutputIndex].value),
 			{ ...terms, commitmentFeeratePerKw: feerate },
 			s,
 			htlcs,
-			candidate.isInitiator,
-			[true, true]
+			candidate.isInitiator
 		);
 	}
 	return { htlcs, next, feerate, signedChanges };

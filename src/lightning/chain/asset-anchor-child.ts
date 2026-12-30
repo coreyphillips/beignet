@@ -3,7 +3,7 @@ import type { ISpliceWalletInput } from '../channel/channel';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
 import { getPublicKey } from '../crypto/ecdh';
 import { derivePrivateKey } from '../keys/derivation';
-import type { deriveChannelKeys } from '../keys/wallet-keys';
+import type { IChannelKeys } from '../keys/wallet-keys';
 import {
 	buildTaprootAnchorOutput,
 	tweakTaprootKeyPathPrivkey
@@ -58,7 +58,7 @@ export function assetAnchorClaim(o: {
 	id: string;
 	parent: Transaction;
 	match: Match;
-	keys: ReturnType<typeof deriveChannelKeys>;
+	keys: IChannelKeys;
 	rate: number;
 	payments: IProfileClaims;
 	claims: readonly IFinalOutputClaim[];

@@ -14,7 +14,6 @@ import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import { generateNonce, type SessionKey } from '../crypto/musig';
 import { hmacSha256, sha256 } from '../crypto/provider';
 import { generateFromSeed, MAX_INDEX } from '../keys/shachain';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import {
 	decodeCommitmentSignedMessage,
 	encodeCommitmentSignedMessage
@@ -26,6 +25,11 @@ import {
 	openingVerificationNonce,
 	type IFinalOpeningNonces
 } from './final-opening-nonces';
+import {
+	finalChannelKeys,
+	finalNetworkOfIdentity,
+	finalNodeKeys
+} from './final-wallet-network';
 
 export interface IFinalOpeningSigning {
 	terms: IFinalOpeningTerms;
@@ -74,13 +78,13 @@ function fundingSecret(
 	terms: IFinalOpeningTerms
 ): Buffer {
 	assertIndex(index);
-	const [, nodeId, network] = JSON.parse(identity);
-	const coinType = network === 'mainnet' ? 0 : 1;
+	const network = finalNetworkOfIdentity(identity);
 	if (
-		deriveLightningKeys(root, coinType).nodePublicKey.toString('hex') !== nodeId
+		finalNodeKeys(network, root).nodePublicKey.toString('hex') !==
+		JSON.parse(identity)[1]
 	)
 		throw new Error('Opening signer does not match the enrolled wallet');
-	const keys = deriveChannelKeys(root, coinType, index);
+	const keys = finalChannelKeys(network, root, index);
 	const points = keys.channelBasepoints;
 	points.firstPerCommitmentPoint = getPublicKey(
 		generateFromSeed(keys.perCommitmentSeed, MAX_INDEX)

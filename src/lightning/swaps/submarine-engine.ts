@@ -27,7 +27,9 @@
  *   PAYMENT_FAILED      every HTLC terminal without a preimage; a preimage
  *                       learned later still promotes the row
  *   EXPOSED             a payment is out while the contract is not claimable
- *                       (the funding vanished, or a foreign spend confirmed)
+ *                       (the funding vanished, a foreign spend confirmed,
+ *                       or, from claimSafetyBlocks before the refund height
+ *                       on, the server refuses the contract's history)
  *   CANCELLED | FAILED  nothing was ever paid
  *
  * Rules the engine never breaks: it never pays before the exact output is
@@ -59,6 +61,7 @@ import type {
 } from '../direct-funding/transport/types';
 import type { IOutgoingPaymentResolution, IPaymentInfo } from '../node/types';
 import { PeerRateLimiter } from '../node/rate-limiter';
+import { isRefusedHistory } from '../chain/unanswered-read';
 import type { ISwapHtlc } from './htlc';
 import { buildSwapHtlc } from './htlc';
 import { buildSwapClaimTx } from './transactions';
@@ -442,8 +445,18 @@ export class SubmarineSwapProvider extends TypedEmitter<SubmarineSwapEvents> {
 			// A preimage learned while this process was down promotes a row
 			// the block loop no longer visits.
 			for (const record of this.rows()) {
-				if (record.state === 'PAYMENT_FAILED')
+				if (record.state !== 'PAYMENT_FAILED') continue;
+				try {
 					await this.settlePaymentView(record, 'start');
+				} catch (err) {
+					// One contract the server refuses holds up no other (#2440).
+					this.deps.log('swap_process_failed', {
+						swapId: record.id,
+						state: record.state,
+						trigger: 'start',
+						error: err instanceof Error ? err.message : String(err)
+					});
+				}
 			}
 		});
 	}
@@ -1521,11 +1534,23 @@ export class SubmarineSwapProvider extends TypedEmitter<SubmarineSwapEvents> {
 	 */
 	private async processFunded(record: ISwapRecord): Promise<void> {
 		if (!record.fundingTxid || record.fundingVout === undefined) return;
-		const observation = await this.deps.resolver.observe({
-			htlc: htlcOfRecord(record),
-			funding: { txid: record.fundingTxid, vout: record.fundingVout },
-			recorded: { fundingHeight: record.fundingHeight }
-		});
+		let observation: ISwapChainObservation;
+		try {
+			observation = await this.deps.resolver.observe({
+				htlc: htlcOfRecord(record),
+				funding: { txid: record.fundingTxid, vout: record.fundingVout },
+				recorded: { fundingHeight: record.fundingHeight }
+			});
+		} catch (err) {
+			// The deadline ends it unread too: a server can refuse one contract's
+			// history for good (#2440).
+			const unread = this.deps.ledger.get(record.id);
+			if (unread?.state === 'FUNDED') {
+				const late = this.deadlineProblem(unread, this.deps.currentHeight());
+				if (late) this.endBeforePayment(unread, late);
+			}
+			throw err;
+		}
 		const live = this.deps.ledger.get(record.id);
 		if (!live || live.state !== 'FUNDED') return;
 		const height = observation.height;
@@ -1679,11 +1704,32 @@ export class SubmarineSwapProvider extends TypedEmitter<SubmarineSwapEvents> {
 			return;
 		}
 		if (!current.fundingTxid || current.fundingVout === undefined) return;
-		const observation = await this.deps.resolver.observe({
-			htlc: htlcOfRecord(current),
-			funding: { txid: current.fundingTxid, vout: current.fundingVout },
-			recorded: { fundingHeight: current.fundingHeight }
-		});
+		const refuse = (row: ISwapRecord, reason: string): void => {
+			const moved = this.deps.ledger.move(row.id, 'PAYMENT_FAILED', {
+				failureReason: reason
+			});
+			if (moved.outcome === 'applied') {
+				this.emitSwap('swap:payment-failed', moved.record!, {
+					reason: moved.record!.failureReason
+				});
+			}
+		};
+		let observation: ISwapChainObservation;
+		try {
+			observation = await this.deps.resolver.observe({
+				htlc: htlcOfRecord(current),
+				funding: { txid: current.fundingTxid, vout: current.fundingVout },
+				recorded: { fundingHeight: current.fundingHeight }
+			});
+		} catch (err) {
+			// As a funded one: the deadline ends it unread too (#2440).
+			const unread = this.deps.ledger.get(current.id);
+			if (unread?.state === 'PAYING') {
+				const late = this.deadlineProblem(unread, this.deps.currentHeight());
+				if (late) refuse(unread, `re-dispatch refused: ${late}`);
+			}
+			throw err;
+		}
 		const live = this.deps.ledger.get(current.id);
 		if (!live || live.state !== 'PAYING') return;
 		if (
@@ -1692,26 +1738,12 @@ export class SubmarineSwapProvider extends TypedEmitter<SubmarineSwapEvents> {
 			!observation.funding.meetsPolicy
 		) {
 			// Nothing was paid and the coins are not ours to claim: end it.
-			const moved = this.deps.ledger.move(live.id, 'PAYMENT_FAILED', {
-				failureReason: 'funding no longer confirmed and unspent at re-dispatch'
-			});
-			if (moved.outcome === 'applied') {
-				this.emitSwap('swap:payment-failed', moved.record!, {
-					reason: moved.record!.failureReason
-				});
-			}
+			refuse(live, 'funding no longer confirmed and unspent at re-dispatch');
 			return;
 		}
 		const deadline = this.deadlineProblem(live, observation.height);
 		if (deadline) {
-			const moved = this.deps.ledger.move(live.id, 'PAYMENT_FAILED', {
-				failureReason: `re-dispatch refused: ${deadline}`
-			});
-			if (moved.outcome === 'applied') {
-				this.emitSwap('swap:payment-failed', moved.record!, {
-					reason: moved.record!.failureReason
-				});
-			}
+			refuse(live, `re-dispatch refused: ${deadline}`);
 			return;
 		}
 		const counted = this.deps.ledger.patch(live.id, {
@@ -1858,15 +1890,31 @@ export class SubmarineSwapProvider extends TypedEmitter<SubmarineSwapEvents> {
 		)
 			return;
 		let current = record;
-		const observation = await this.deps.resolver.observe({
-			htlc: htlcOfRecord(current),
-			funding: { txid: record.fundingTxid, vout: record.fundingVout },
-			recorded: {
-				fundingHeight: current.fundingHeight,
-				resolutionTxid: current.resolution?.txid,
-				resolutionHeight: current.resolution?.height
-			}
-		});
+		let observation: ISwapChainObservation;
+		try {
+			observation = await this.deps.resolver.observe({
+				htlc: htlcOfRecord(current),
+				funding: { txid: record.fundingTxid, vout: record.fundingVout },
+				recorded: {
+					fundingHeight: current.fundingHeight,
+					resolutionTxid: current.resolution?.txid,
+					resolutionHeight: current.resolution?.height
+				}
+			});
+		} catch (err) {
+			// No claim is built or raised without the history. This near the
+			// refund height the operator has to know (#2440).
+			const unread = this.deps.ledger.get(current.id);
+			if (
+				isRefusedHistory(err) &&
+				(unread?.state === 'PREIMAGE_KNOWN' ||
+					unread?.state === 'CLAIM_BROADCAST') &&
+				this.deps.currentHeight() >=
+					unread.refundHeight - this.config.claimSafetyBlocks
+			)
+				await this.expose(unread, 'the server refuses its history');
+			throw err;
+		}
 		const live = this.deps.ledger.get(current.id);
 		if (
 			!live ||

@@ -76,6 +76,8 @@ export interface ChannelManagerEvents {
 	'channel:aborted': (temporaryChannelId: Buffer, reason: string) => void;
 	/** An unfunded open was removed outright (a v2 open aborted, or dead on disconnect). */
 	'channel:abandoned': (channelId: Buffer, reason: string) => void;
+	/** A remembered final opening ended before this side signed its funding. */
+	'opening:abandoned': (channelId: Buffer, reason: string) => void;
 	/** The channel failed. */
 	'channel:errored': (channelId: Buffer, reason: string) => void;
 	/** A cooperative close started. */

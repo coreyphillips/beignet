@@ -201,11 +201,12 @@ export interface IAssetConversionParentFacts {
 	parentValueSats: string;
 	/**
 	 * Decimal msat: each role's balance at state N before the commitment fee
-	 * and the anchors. The engine reads them in two checks only: the
-	 * candidate's two balances must add up to `parentValueSats` plus both
-	 * contributions, times 1000 (layout check 8), and a role whose candidate
-	 * balance is below its fact here keeps its reserve on the candidate
-	 * (check 12's trade rule). How the trade splits them is the hosts'
+	 * and the anchors. The start holds both of them to their channel
+	 * reserve, the opener after the commitment fee and the anchors (#2365).
+	 * The candidate's two balances must add up to `parentValueSats` plus
+	 * both contributions, times 1000 (layout check 8), and hold the same
+	 * rule at the candidate's capacity, at the start from the terms and at
+	 * check 12 from the layout. How the trade splits them is the hosts'
 	 * agreement.
 	 */
 	balanceMsat: { opener: string; acceptor: string };
@@ -487,11 +488,11 @@ export interface IAssetConversionHost {
 		indices: number[],
 		prevouts: { scripts: Buffer[]; values: bigint[] }
 	): Promise<Buffer[][]>;
-	/** #2151 Step 5a: the host's check of a released candidate at the terms' lock depth, before this side's splice_locked. A throw is a refusal; it is asked again at the next observation. */
+	/** #2151 Step 5a: the host's check of a released candidate at the terms' lock depth, before this side's splice_locked. It is not asked again while it works: its answer is the newest observation's that finds the candidate in that block. A throw is a refusal; it is asked again at the next observation, or at once if a new tip came during the call. */
 	verifyConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
-	/** At adoption: to an asset, import the candidate's confirmed proofs; to bitcoin, confirm the buyer's withdrawal receipts. Called again on each start until the engine records it, so it must be idempotent per final digest and block hash. */
+	/** At adoption: to an asset, import the candidate's confirmed proofs; to bitcoin, confirm the buyer's withdrawal receipts. Called again on each start until the engine records it, so it must be idempotent per final digest and block hash. A throw is a refusal, asked again at the next observation; one whose message ends with "Original device lock disagrees with the candidate or chain", because newer observations ended the context's `currentLock()` during the call, is asked again at once, a bounded number of times (#2312). What ends it is as for `confirmSpliceFunding`. */
 	confirmConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void>;
@@ -879,7 +880,11 @@ export interface IAuxiliaryDualFunding
 		isInitiator: boolean,
 		openerSats: bigint
 	): bigint | undefined;
-	/** Release the local reservations of a durably abandoned unsigned opening. Idempotent. */
+	/**
+	 * Release the local reservations of a durably abandoned unsigned opening.
+	 * Idempotent. Called once this object has answered every `signFunding` of
+	 * it; a wallet that outlives the process must order the two itself.
+	 */
 	abandon(ctx: IAssetOpenContext): Promise<void>;
 	propose(ctx: IAssetOpenContext): Promise<Buffer>;
 	describe(
@@ -972,7 +977,8 @@ export interface IAuxiliaryDualFunding
 	/**
 	 * Routed asset payments on the private splice profile (#2187): the
 	 * host's update members, its hooks and `checkAssetUpdate` read version 2
-	 * rounds, a malformed fail, and an asset era a conversion made.
+	 * rounds, a malformed fail, and an asset era a conversion made. While a
+	 * payment is in flight the node does not start without it (#2403).
 	 */
 	assetSplicePaymentsVersion?: 1;
 	/**

@@ -70,6 +70,44 @@ function mint(over: Partial<IDfEnvelopeMintParams> = {}): IDfRequestEnvelope {
 	return mintRequestEnvelope(params(over), sign(NODE_PRIVKEY), NOW);
 }
 
+describe('Iroh funding addresses', () => {
+	it('round trips a signed relay descriptor in v3', () => {
+		const iroh = {
+			endpointId: 'ab'.repeat(32),
+			relayUrl: 'https://relay.example/'
+		};
+		const envelope = mint({
+			transports: [
+				{ type: DfTransportType.IROH_RELAY, relayNodeId: NODE_ID, iroh }
+			]
+		});
+		const encoded = encodeRequestEnvelope(envelope);
+		expect(
+			decodeAndVerifyRequestEnvelope(encoded, verifyOpts()).transports
+		).to.deep.equal(envelope.transports);
+	});
+	it('refuses malformed endpoints and unsafe relay hints', () => {
+		const valid = {
+			endpointId: 'ab'.repeat(32),
+			relayUrl: 'https://relay.example/'
+		};
+		for (const iroh of [
+			{ ...valid, endpointId: 'ab' },
+			{ ...valid, relayUrl: 'http://relay.example/' },
+			{ ...valid, relayUrl: 'https://user@relay.example/' },
+			{ ...valid, relayUrl: 'https://relay.example/' + 'a'.repeat(256) }
+		]) {
+			expect(() =>
+				mint({
+					transports: [
+						{ type: DfTransportType.IROH_RELAY, relayNodeId: NODE_ID, iroh }
+					]
+				})
+			).to.throw(DirectFundingError);
+		}
+	});
+});
+
 function verifyOpts(over: Partial<IDfVerifyOptions> = {}): IDfVerifyOptions {
 	return { expectedChainHash: CHAIN_HASH, now: NOW, ...over };
 }

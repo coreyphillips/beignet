@@ -169,6 +169,14 @@ export function fundingAdmission(views: IFundingLedger[]) {
 			primary.spendableOutboundMsat = other.spendableOutboundMsat;
 		if (other.spendableSpliceOutSats < primary.spendableSpliceOutSats)
 			primary.spendableSpliceOutSats = other.spendableSpliceOutSats;
+		if (
+			primary.highestFeeratePerKw !== null &&
+			other.highestFeeratePerKw !== null
+		)
+			primary.highestFeeratePerKw = Math.min(
+				primary.highestFeeratePerKw,
+				other.highestFeeratePerKw
+			);
 	}
 	return {
 		...primary,

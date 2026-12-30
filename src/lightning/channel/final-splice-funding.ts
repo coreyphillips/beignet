@@ -24,6 +24,7 @@ import {
 } from '../storage/asset-update-history';
 import {
 	finalSpliceWalletFamily,
+	spliceParentReleaseKey,
 	type FinalOpeningAuthority
 } from '../storage/final-opening-authority';
 import type { FinalFundingWitnessSigner } from '../storage/final-opening-funding';
@@ -355,6 +356,11 @@ function prepareFinalSpliceFunding(
 				id,
 				terms.parent.getHash(),
 				c.tx.ins[c.sharedIndex].hash,
+				terms.parentIndex
+			),
+			spliceParentReleaseKey(
+				id.toString('hex'),
+				terms.parent.getId(),
 				terms.parentIndex
 			)
 		);

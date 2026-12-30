@@ -475,6 +475,23 @@ export async function sponsorWorld(
 	};
 }
 
+/** Each side's host pays its balance outputs and takes every import. */
+export function payBalances(c: ISponsorWorld): void {
+	for (const i of [0, 1] as const)
+		Object.assign(c.w.p.dualFunding[i], {
+			recoverOutput: async (ctx: Any): Promise<Transaction> => {
+				const parent = ctx.parent as Transaction;
+				const tx = new Transaction();
+				tx.version = 2;
+				tx.addInput(parent.getHash(), ctx.outputIndex, ctx.delay);
+				tx.addOutput(HOST_OUTPUT, parent.outs[ctx.outputIndex].value - 400);
+				tx.setWitness(0, ctx.signSweep(tx, [parent]));
+				return tx;
+			},
+			restoreOutputReceipt: async (): Promise<void> => undefined
+		});
+}
+
 /** The outpoint of `parent`'s output `index`. */
 export const outpointOf = (parent: Transaction, index: number): IOutpoint => ({
 	txid: parent.getId(),

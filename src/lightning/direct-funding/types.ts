@@ -171,7 +171,10 @@ export enum DfTransportType {
 	 * Non-Lightning rendezvous (the deferred hyperswarm transport, #533).
 	 * Decoded and skipped, never emitted by anything in this campaign.
 	 */
-	RENDEZVOUS = 4
+	RENDEZVOUS = 4,
+	/** Blinded introduction and relay over an Iroh peer connection. */
+	IROH_ONION = 5,
+	IROH_RELAY = 6
 }
 
 export interface IDfDirectPeerTransport {
@@ -212,10 +215,32 @@ export interface IDfUnknownTransport {
 	value: Buffer;
 }
 
+export interface IDfIrohAddress {
+	endpointId: string;
+	relayUrl: string;
+}
+
+/** A null address needs an existing connection or a local pin. It keeps private links private. */
+export interface IDfIrohOnionTransport {
+	type: DfTransportType.IROH_ONION;
+	iroh: IDfIrohAddress | null;
+	introNodeId: Buffer;
+	pathKey: Buffer;
+	hops: IDfBlindedHop[];
+}
+
+export interface IDfIrohRelayTransport {
+	type: DfTransportType.IROH_RELAY;
+	iroh: IDfIrohAddress | null;
+	relayNodeId: Buffer;
+}
+
 export type DfTransportDescriptor =
 	| IDfDirectPeerTransport
 	| IDfOnionTransport
 	| IDfRelayTransport
+	| IDfIrohOnionTransport
+	| IDfIrohRelayTransport
 	| IDfUnknownTransport;
 
 export function isUnknownTransport(

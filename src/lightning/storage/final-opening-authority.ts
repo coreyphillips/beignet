@@ -4,6 +4,7 @@ import path from 'path';
 import { nodeFs } from '../../utils/node-builtins';
 import { hmacSha256, randomBytes, sha256 } from '../crypto/provider';
 import { hkdfKey, encryptValue, decryptValue } from './encryption';
+import { bindFinalNetwork } from './final-wallet-network';
 import { loadBetterSqlite3 } from './sqlite-binding';
 
 export const SIGNER_SUFFIX = '.opening-signer';
@@ -16,6 +17,11 @@ const REPLAY_ONLY = 'replay-only';
  * 32 bytes of hex.
  */
 const RELEASED_INPUT = 'released';
+/**
+ * The claim on the wallet's two files (#2399). Its transcript is their
+ * filesHash(). An earlier version reads it as any other claim.
+ */
+const FILES_SLOT = 'original-files';
 const TRANSCRIPT = /^[0-9a-f]{64}$/;
 const OUTPOINT = /^[0-9a-f]{64}:(0|[1-9][0-9]*)$/;
 const RELEASE_KEY = /^[0-9a-z][0-9a-z/_-]{0,199}$/;
@@ -43,7 +49,36 @@ export function finalSpliceWalletFamily(
 	).toString('hex');
 }
 
-function descriptor(file: string, canonicalFile = file): string {
+/** The release key of a plain splice attempt that ended before its witness left. */
+export function spliceAttemptReleaseKey(
+	channelId: string,
+	localFundingKeyIndex: number
+): string {
+	return 'splice/' + channelId + '/' + localFundingKeyIndex;
+}
+
+/** The release key of every splice of one parent output, which a close spent for good. */
+export function spliceParentReleaseKey(
+	channelId: string,
+	parentTxid: string,
+	parentIndex: number
+): string {
+	return 'splice-parent/' + channelId + '/' + parentTxid + '/' + parentIndex;
+}
+
+/** The release key of an abandoned opening. */
+export function openingReleaseKey(channelId: string): string {
+	return 'opening/' + channelId;
+}
+
+type FileFields = [
+	location: string,
+	device: string,
+	inode: string,
+	birthTime: string
+];
+
+function fileFields(file: string, canonicalFile = file): FileFields {
 	const fs = nodeFs();
 	const info = fs.lstatSync(file, { bigint: true });
 	if (!info.isFile() || info.ino === 0n)
@@ -52,16 +87,39 @@ function descriptor(file: string, canonicalFile = file): string {
 		fs.realpathSync(path.dirname(canonicalFile)),
 		path.basename(canonicalFile)
 	);
-	return sha256(
-		Buffer.from(
-			JSON.stringify([
-				location,
-				String(info.dev),
-				String(info.ino),
-				String(info.birthtimeNs)
-			])
-		)
-	).toString('hex');
+	return [
+		location,
+		String(info.dev),
+		String(info.ino),
+		String(info.birthtimeNs)
+	];
+}
+
+function fieldsHash(fields: unknown[]): string {
+	return sha256(Buffer.from(JSON.stringify(fields))).toString('hex');
+}
+
+/** One file as the wallet's origin names it, device number included. */
+function descriptor(file: string, canonicalFile = file): string {
+	return fieldsHash(fileFields(file, canonicalFile));
+}
+
+/**
+ * Both files without their device number: the system hands it out at each
+ * mount, so a reboot can change it. A file copy differs in one of the
+ * others; a clone or snapshot of the whole volume does not. A file system
+ * that reports no birth time keeps the number: two volumes can give two
+ * files the same inode.
+ */
+function filesHash(files: FileFields[]): string {
+	return fieldsHash(
+		files.map(([location, device, inode, birthTime]): string[] => [
+			location,
+			...(birthTime === '0' ? [device] : []),
+			inode,
+			birthTime
+		])
+	);
 }
 
 function bindingKey(key: Buffer, identity: string): Buffer {
@@ -304,8 +362,7 @@ export class FinalOpeningAuthority {
 		private readonly db: Database.Database,
 		private readonly secret: Buffer,
 		private readonly wallet: string,
-		private readonly walletFile: string,
-		private readonly signerFile: string,
+		private readonly files: string,
 		private readonly daemonGenerated: boolean
 	) {}
 
@@ -319,9 +376,13 @@ export class FinalOpeningAuthority {
 		if (!origin.files) return null;
 		const [walletFile, signerFile] = origin.files;
 		const signerPath = file + SIGNER_SUFFIX;
-		if (descriptor(file) !== walletFile) return null;
+		const walletFields = fileFields(file);
 		const stat = nodeFs().lstatSync(signerPath, { throwIfNoEntry: false });
-		if (!stat?.isFile() || descriptor(signerPath) !== signerFile) return null;
+		if (!stat?.isFile()) return null;
+		const signerFields = fileFields(signerPath);
+		const enrolled =
+			fieldsHash(walletFields) === walletFile &&
+			fieldsHash(signerFields) === signerFile;
 		const Sqlite = loadBetterSqlite3();
 		let db: Database.Database | undefined;
 		try {
@@ -359,8 +420,7 @@ export class FinalOpeningAuthority {
 				db,
 				secret,
 				file,
-				walletFile,
-				signerFile,
+				filesHash([walletFields, signerFields]),
 				daemonGenerated === true
 			);
 			for (const row of db
@@ -368,6 +428,8 @@ export class FinalOpeningAuthority {
 				.iterate() as Iterable<{ slot: string; claim: string }>) {
 				authority.decodeClaim(row.slot, row.claim);
 			}
+			authority.admitFiles(enrolled);
+			bindFinalNetwork(authority, identity);
 			return authority;
 		} catch {
 			// Public replay and an already signed exit survive a lost or damaged signer.
@@ -381,11 +443,27 @@ export class FinalOpeningAuthority {
 		this.db.close();
 	}
 
+	/**
+	 * The signer's claim on its files decides. A new wallet or one of an
+	 * earlier version has none yet: there the origin decides, `enrolled`, and
+	 * the claim is made. If that fails the wallet still opens, held to these
+	 * files like any other, and the next open tries again.
+	 */
+	private admitFiles(enrolled: boolean): void {
+		const claim = this.read(FILES_SLOT);
+		if (claim ? claim.transcript !== this.files : !enrolled)
+			throw new Error('Original opening signer files have changed');
+		if (claim) return;
+		try {
+			this.claim(FILES_SLOT, this.files);
+		} catch {
+			// The origin admits this wallet without it.
+		}
+	}
+
 	private verifyFiles(): void {
-		if (
-			descriptor(this.wallet) !== this.walletFile ||
-			descriptor(this.wallet + SIGNER_SUFFIX) !== this.signerFile
-		)
+		const signer = this.wallet + SIGNER_SUFFIX;
+		if (filesHash([fileFields(this.wallet), fileFields(signer)]) !== this.files)
 			throw new Error('Original opening signer files have changed');
 	}
 
@@ -924,16 +1002,24 @@ export class FinalOpeningAuthority {
 
 	/**
 	 * Reserve all wallet inputs together before the signer can release any
-	 * funding witness. A slot an ended conversion released (#2308) takes the
-	 * transcript in place, so the claim count stays the same.
+	 * funding witness. A slot an ended attempt released (#2308, #2311) takes
+	 * the transcript in place, so the claim count stays the same. A bind that
+	 * names the release key `endedBy` is refused once that key is claimed: a
+	 * release is recorded once, so a later bind would stay for good.
 	 */
-	bindFundingInputs(outpoints: readonly string[], transcript: string): void {
+	bindFundingInputs(
+		outpoints: readonly string[],
+		transcript: string,
+		endedBy?: string
+	): void {
 		if (typeof transcript !== 'string' || !TRANSCRIPT.test(transcript))
 			throw new Error('Invalid wallet input binding');
 		if (!outpoints.length) return;
 		this.verifyFiles();
 		this.db
 			.transaction(() => {
+				if (endedBy !== undefined && this.fundingInputsReleased(endedBy))
+					throw new Error('Funding attempt has ended');
 				for (const outpoint of outpoints) {
 					const slot = 'wallet-input/' + outpoint;
 					if (this.read(slot)?.transcript === RELEASED_INPUT)
@@ -944,13 +1030,19 @@ export class FinalOpeningAuthority {
 			.immediate();
 	}
 
+	/** Whether the release `key` is on record. */
+	fundingInputsReleased(key: string): boolean {
+		return this.claimed('wallet-release/' + key);
+	}
+
 	/**
-	 * Release the wallet inputs an ended conversion bound to `family`
-	 * (#2308), once per `key`, in one transaction: the `wallet-release/<key>`
-	 * claim, then each listed slot that holds exactly `family` becomes a
-	 * released marker, in place. A slot of another family, or one bound
-	 * again, is left alone; an outpoint with no slot gets none. False, with
-	 * nothing written, when `key` was claimed before.
+	 * Release the wallet inputs an ended attempt bound to `family`: a
+	 * conversion's (#2308), a splice's or an opening's (#2311), once per
+	 * `key`, in one transaction: the `wallet-release/<key>` claim, then each
+	 * listed slot that holds exactly `family` becomes a released marker, in
+	 * place. A slot of another family, or one bound again, is left alone; an
+	 * outpoint with no slot gets none. False, with nothing written, when
+	 * `key` was claimed before.
 	 */
 	releaseFundingInputs(
 		key: string,
@@ -977,6 +1069,37 @@ export class FinalOpeningAuthority {
 					if (this.read(input)?.transcript === family)
 						this.rewriteInput(input, RELEASED_INPUT);
 				}
+				return true;
+			})
+			.immediate();
+	}
+
+	/**
+	 * End an opening whose local funding witness this device never produced,
+	 * and release the inputs it bound to `transcript`, in one transaction.
+	 * The release is the end's record: from it on the opening cannot bind,
+	 * so it cannot sign. False, with nothing written, once a witness exists.
+	 * A wallet that cannot name the `transcript` has bound nothing, or was
+	 * rolled back: the witness claim then still names it.
+	 */
+	abandonOpening(
+		id: string,
+		outpoints: readonly string[],
+		transcript?: string
+	): boolean {
+		if (typeof id !== 'string' || !TRANSCRIPT.test(id))
+			throw new Error('Invalid wallet input release');
+		return this.db
+			.transaction((): boolean => {
+				if (this.fundingWitnessResult(id, 'fundingLocal')) return false;
+				const bound =
+					transcript ??
+					this.read('funding-witness/fundingLocal/' + id)?.transcript;
+				this.releaseFundingInputs(
+					openingReleaseKey(id),
+					bound === undefined ? [] : outpoints,
+					bound ?? id
+				);
 				return true;
 			})
 			.immediate();

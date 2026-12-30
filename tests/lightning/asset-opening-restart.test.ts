@@ -20,6 +20,7 @@ import {
 	encodeOpenChannel2Message,
 	encodeAcceptChannel2Message
 } from '../../src/lightning/message/dual-funding';
+import { MessageType } from '../../src/lightning/message/types';
 import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { alice, bob } from './helpers/final-opening-signing';
@@ -131,6 +132,121 @@ describe('Offline asset opening terms', () => {
 		} finally {
 			coordinator.destroy();
 			clock.restore();
+		}
+	});
+
+	describe('of a remembered opening (#2311)', () => {
+		let id: string, told: string[], coordinator: AssetOpeningCoordinator;
+		const peer = bob.binding.nodeId;
+		const settle = (): Promise<void> =>
+			new Promise((done) => setImmediate(done));
+		const start = (): AssetOpeningCoordinator =>
+			new AssetOpeningCoordinator(
+				{ storage: db, root: alice.root },
+				{
+					abandon: async (ctx: { attempt: Buffer }) => {
+						told.push(ctx.attempt.toString('hex'));
+					}
+				} as unknown as IAuxiliaryDualFunding,
+				() => {
+					throw new Error('Unexpected replay');
+				},
+				async () => false,
+				() => {
+					throw new Error('Unexpected opening admission');
+				},
+				() => undefined
+			);
+		beforeEach(() => {
+			const opening = terms(Date.now() + 60000);
+			id = opening.id;
+			told = [];
+			db.saveAssetOpenStage(
+				id,
+				'start',
+				Buffer.from(JSON.stringify(opening.start))
+			);
+			sinon.stub(db, 'loadFinalOpeningSession').returns({} as never);
+		});
+		afterEach(() => {
+			coordinator.destroy();
+			sinon.restore();
+		});
+		async function expectTold(): Promise<void> {
+			await settle();
+			expect(told).to.deep.equal([id]);
+			expect(db.listAssetOpenStages()).to.deep.equal([]);
+			expect(coordinator.pending(id)).to.equal(false);
+		}
+
+		it('tells the host at the next start of one abandoned before a stop, with the peer away', async () => {
+			sinon.stub(db, 'finalOpeningAbandoned').returns(true);
+			coordinator = start();
+			await expectTold();
+			coordinator.reconnect(peer);
+			await expectTold();
+		});
+
+		it('tells the host of one abandoned after a restart, with the peer away', async () => {
+			coordinator = start();
+			coordinator.abandoned(id);
+			await expectTold();
+		});
+
+		it('keeps the terms past the exit, until our funding witness exists', async () => {
+			sinon.stub(db, 'loadFinalOpeningExit').returns(Buffer.of(1));
+			coordinator = start();
+			coordinator.reconnect(peer);
+			coordinator.handle(
+				peer,
+				MessageType.TX_SIGNATURES,
+				Buffer.from(id, 'hex')
+			);
+			expect(db.listAssetOpenStages()).to.deep.equal([id]);
+			coordinator.abandoned(id);
+			await expectTold();
+		});
+
+		it('drops the terms once our funding witness exists', async () => {
+			coordinator = start();
+			sinon.stub(db, 'loadFinalOpeningExit').returns(Buffer.of(1));
+			coordinator.reconnect(peer);
+			sinon.stub(db, 'loadFinalLocalTxSignatures').returns(Buffer.of(1));
+			coordinator.funded(id);
+			expect(db.listAssetOpenStages()).to.deep.equal([]);
+			expect(coordinator.pending(id)).to.equal(false);
+			await settle();
+			expect(told).to.deep.equal([]);
+		});
+	});
+
+	it('frees the slots of signed openings whose peer stays away (#2311)', () => {
+		const { start } = terms(Date.now() + 60000);
+		const ids = Array.from({ length: 8 }, (_, i) =>
+			i.toString(16).padStart(64, '0')
+		);
+		for (const id of ids)
+			db.saveAssetOpenStage(id, 'start', Buffer.from(JSON.stringify(start)));
+		sinon.stub(db, 'loadFinalOpeningSession').returns({} as never);
+		const signed = sinon.stub(db, 'loadFinalLocalTxSignatures').returns(null);
+		const coordinator = new AssetOpeningCoordinator(
+			{ storage: db, root: alice.root },
+			{ contribution: () => 1n } as unknown as IAuxiliaryDualFunding,
+			() => undefined,
+			async () => false,
+			() => undefined,
+			() => undefined
+		);
+		const contribute = (): bigint =>
+			coordinator.contribution(start.peer, true, 1n);
+		try {
+			expect(contribute).to.throw('Too many unfinished asset openings');
+			signed.withArgs(ids[0]).returns(Buffer.of(1));
+			expect(contribute()).to.equal(1n);
+			expect(db.listAssetOpenStages()).to.deep.equal(ids.slice(1));
+		} finally {
+			coordinator.destroy();
+			sinon.restore();
 		}
 	});
 

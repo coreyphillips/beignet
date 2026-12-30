@@ -21,7 +21,6 @@ import { signTaprootHtlcLeaf } from '../script/htlc-taproot';
 import type { BIP32Interface } from 'bip32';
 import { Transaction } from 'bitcoinjs-lib';
 import { isDeepStrictEqual } from 'util';
-import { deriveChannelKeys, deriveLightningKeys } from '../keys/wallet-keys';
 import { ASSET_OPEN_OBJECT_LIMIT } from '../message/asset-open';
 import { encodeTxCompleteMessage } from '../message/interactive-tx';
 import { MessageType as M } from '../message/types';
@@ -42,6 +41,11 @@ import {
 	signFinalUpdate
 } from '../storage/final-update-signing';
 import { assetSpliceSignatureFrame } from '../storage/asset-splice-release-replay';
+import {
+	finalChannelKeys,
+	finalNetworkOf,
+	finalNodeKeys
+} from '../storage/final-wallet-network';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { AssetOpenPair, IAssetOpenExit } from './asset-opening-provider';
 import type { IAssetSpliceContext } from './asset-splice-agreement';
@@ -51,7 +55,7 @@ import {
 	type IAssetSpliceLayout,
 	type verifyAssetSpliceCandidate
 } from './asset-splice-manifest';
-import { validateFinalSpliceReserves } from './final-commitment-reserve';
+import { validateBothFinalReserves } from './final-commitment-reserve';
 import {
 	buildAssetSpliceCommitment,
 	type IFinalCommitmentType
@@ -228,6 +232,9 @@ export class AssetSpliceSignatureRound {
 	) {
 		store.assertAssetSpliceAuthority(authority);
 		const frozen = assetSpliceConstructionView(layout, verified);
+		const network = finalNetworkOf(store);
+		if (!layout.chainHash.equals(network.chainHash))
+			throw new Error('Asset splice names another network than its wallet');
 		if (!frozen.fundingProofHash)
 			throw new Error(
 				'Asset splice signing requires the authenticated funding proof bytes'
@@ -366,19 +373,19 @@ export class AssetSpliceSignatureRound {
 			throw new Error('Missing original enforceable parent commitment');
 		this.oldSigned = Buffer.from(signed);
 		authority.requireAllocatedChannelKey(index);
-		this.keys = deriveChannelKeys(root, 1, this.session.channelKeyIndex);
-		this.oldKey = deriveChannelKeys(
+		this.keys = finalChannelKeys(network, root, this.session.channelKeyIndex);
+		this.oldKey = finalChannelKeys(
+			network,
 			root,
-			1,
 			old.localFundingKeyIndex
 		).fundingPrivkey;
-		const newKeys = deriveChannelKeys(root, 1, index);
+		const newKeys = finalChannelKeys(network, root, index);
 		this.newKey = newKeys.fundingPrivkey;
 		if (
 			!newKeys.channelBasepoints.fundingPubkey.equals(this.terms.newLocalKey) ||
-			!deriveChannelKeys(
+			!finalChannelKeys(
+				network,
 				root,
-				1,
 				old.localFundingKeyIndex
 			).channelBasepoints.fundingPubkey.equals(this.terms.oldLocalKey) ||
 			!this.keys.channelBasepoints.fundingPubkey.equals(
@@ -430,17 +437,17 @@ export class AssetSpliceSignatureRound {
 			ours < peer ||
 			(ours === peer &&
 				Buffer.compare(
-					deriveLightningKeys(root, 1).nodePublicKey,
+					finalNodeKeys(network, root).nodePublicKey,
 					Buffer.from(this.session.peer, 'hex')
 				) < 0);
+		// Both sides, as every asset update round holds them (#2374).
 		const ledger = this.balances('candidate', 'local');
-		validateFinalSpliceReserves(
+		validateBothFinalReserves(
 			BigInt(tx.outs[this.candidate.fundingIndex].value),
 			this.commitmentTerms,
 			ledger,
 			ledger.htlcs,
-			this.opening.isInitiator,
-			this.candidate.outputOwners
+			this.opening.isInitiator
 		);
 	}
 	private readonly first: boolean;

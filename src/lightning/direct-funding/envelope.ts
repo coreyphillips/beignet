@@ -33,9 +33,11 @@ import {
 	zbase32Decode,
 	zbase32Encode
 } from '../crypto/message-signing';
+import { validateIrohRelayUrl } from '../transport/iroh';
 import { isValidPublicKey } from '../crypto/ecdh';
 import type {
 	DfTransportDescriptor,
+	IDfIrohAddress,
 	IDfRequestEnvelope,
 	IDfUnknownTransport
 } from './types';
@@ -78,7 +80,9 @@ const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const EMITTABLE_TRANSPORTS: ReadonlySet<number> = new Set([
 	DfTransportType.DIRECT_PEER,
 	DfTransportType.ONION_MESSAGE,
-	DfTransportType.LSP_RELAY
+	DfTransportType.LSP_RELAY,
+	DfTransportType.IROH_ONION,
+	DfTransportType.IROH_RELAY
 ]);
 
 // ─────────────── base64url ───────────────
@@ -147,6 +151,39 @@ function hostField(host: string, port: number): Buffer {
 	return Buffer.concat([u8(h.length), h, u16(port, 'transport port')]);
 }
 
+// A zero length identifies an introduction by node id alone. Otherwise
+// the length counts the relay URL bytes following the fixed 32-byte id.
+function irohField(address: IDfIrohAddress | null): Buffer {
+	if (address === null) return u8(0);
+	const { endpointId, relayUrl } = address;
+	if (!/^[0-9a-f]{64}$/.test(endpointId))
+		throw malformed('invalid Iroh endpoint');
+	const relay = Buffer.from(relayUrl, 'utf8');
+	if (relay.length > 255 || !relayUrl.startsWith('https://'))
+		throw malformed('invalid Iroh relay');
+	try {
+		if (validateIrohRelayUrl(relayUrl) !== relayUrl) throw new Error();
+	} catch {
+		throw malformed('invalid Iroh relay');
+	}
+	return Buffer.concat([
+		u8(relay.length),
+		Buffer.from(endpointId, 'hex'),
+		relay
+	]);
+}
+
+function readIroh(r: ByteReader): IDfIrohAddress | null {
+	const length = r.u8('relay URL length');
+	if (!length) return null;
+	const endpointId = r.take(32, 'Iroh endpoint').toString('hex');
+	const relay = r.take(length, 'Iroh relay');
+	const address = { endpointId, relayUrl: relay.toString('utf8') };
+	if (!irohField(address).subarray(33).equals(relay))
+		throw malformed('invalid Iroh relay bytes');
+	return address;
+}
+
 /** One `u8 type || u16 value_length || value` descriptor. */
 export function encodeTransportDescriptor(t: DfTransportDescriptor): Buffer {
 	let value: Buffer;
@@ -156,12 +193,17 @@ export function encodeTransportDescriptor(t: DfTransportDescriptor): Buffer {
 		value = t.value;
 	} else if (t.type === DfTransportType.DIRECT_PEER) {
 		value = hostField(t.host, t.port);
-	} else if (t.type === DfTransportType.ONION_MESSAGE) {
+	} else if (
+		t.type === DfTransportType.ONION_MESSAGE ||
+		t.type === DfTransportType.IROH_ONION
+	) {
 		if (t.hops.length > DF_MAX_BLINDED_HOPS) {
 			throw malformed(`onion transport has ${t.hops.length} hops, max 8`);
 		}
 		const parts = [
-			hostField(t.host, t.port),
+			t.type === DfTransportType.IROH_ONION
+				? irohField(t.iroh)
+				: hostField(t.host, t.port),
 			pubkey(t.introNodeId, 'intro node id'),
 			pubkey(t.pathKey, 'path key'),
 			u8(t.hops.length)
@@ -174,10 +216,15 @@ export function encodeTransportDescriptor(t: DfTransportDescriptor): Buffer {
 			);
 		}
 		value = Buffer.concat(parts);
-	} else if (t.type === DfTransportType.LSP_RELAY) {
+	} else if (
+		t.type === DfTransportType.LSP_RELAY ||
+		t.type === DfTransportType.IROH_RELAY
+	) {
 		value = Buffer.concat([
 			pubkey(t.relayNodeId, 'relay node id'),
-			hostField(t.host, t.port)
+			t.type === DfTransportType.IROH_RELAY
+				? irohField(t.iroh)
+				: hostField(t.host, t.port)
 		]);
 	} else {
 		// The only descriptor this module emits for a type it does not
@@ -338,9 +385,18 @@ function decodeTransportValue(
 		const host = r.take(r.u8('host length'), 'host').toString('utf8');
 		return { type: DfTransportType.DIRECT_PEER, host, port: r.u16('port') };
 	}
-	if (type === DfTransportType.ONION_MESSAGE) {
-		const host = r.take(r.u8('host length'), 'host').toString('utf8');
-		const port = r.u16('port');
+	if (
+		type === DfTransportType.ONION_MESSAGE ||
+		type === DfTransportType.IROH_ONION
+	) {
+		const target =
+			type === DfTransportType.IROH_ONION
+				? ({ type, iroh: readIroh(r) } as const)
+				: ({
+						type,
+						host: r.take(r.u8('host length'), 'host').toString('utf8'),
+						port: r.u16('port')
+				  } as const);
 		const introNodeId = Buffer.from(r.take(DF_NODE_ID_BYTES, 'intro node id'));
 		const pathKey = Buffer.from(r.take(DF_NODE_ID_BYTES, 'path key'));
 		const hopCount = r.u8('hop count');
@@ -357,14 +413,27 @@ function decodeTransportValue(
 			);
 			hops.push({ blindedNodeId, encryptedData });
 		}
+		if (type === DfTransportType.IROH_ONION) {
+			if (r.remaining()) throw malformed('trailing Iroh path bytes');
+			pubkey(introNodeId, 'intro node id');
+			pubkey(pathKey, 'path key');
+			for (const hop of hops) pubkey(hop.blindedNodeId, 'blinded node id');
+		}
 		return {
-			type: DfTransportType.ONION_MESSAGE,
-			host,
-			port,
+			...target,
 			introNodeId,
 			pathKey,
 			hops
 		};
+	}
+	if (type === DfTransportType.IROH_RELAY) {
+		const relayNodeId = pubkey(
+			Buffer.from(r.take(DF_NODE_ID_BYTES, 'relay node id')),
+			'relay node id'
+		);
+		const iroh = readIroh(r);
+		if (r.remaining()) throw malformed('trailing Iroh relay bytes');
+		return { type, relayNodeId, iroh };
 	}
 	if (type === DfTransportType.LSP_RELAY) {
 		const relayNodeId = Buffer.from(r.take(DF_NODE_ID_BYTES, 'relay node id'));

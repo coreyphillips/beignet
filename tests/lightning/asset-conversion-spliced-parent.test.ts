@@ -493,6 +493,10 @@ describe('Asset conversion over a spliced plain parent (#2151 Step 5c1, sections
 			} finally {
 				live.stop();
 			}
+			// A reorganisation puts the candidate where the commitment was. The
+			// lock waits until the candidate's report in a block has cleared that
+			// close (#2364), and `lockBoth` reports only after it observes.
+			p.managers[i].observeFinalFunding(p.id, r.cand, r.height, false);
 			await lockBoth(r);
 			for (const j of [0, 1] as const) {
 				expect(

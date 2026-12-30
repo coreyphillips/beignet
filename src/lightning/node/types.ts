@@ -25,6 +25,7 @@ import type {
 import type { FeatureFlags } from '../features/flags';
 import type { IStorageBackend, IInvoiceInfo } from '../storage/types';
 import type { IChainBackend } from '../chain/chain-watcher';
+import type { IFeeEstimate } from '../chain/types';
 import type { ILogger } from '../../logger';
 import type { IPerChannelKeys } from '../channel/channel-manager';
 import type { SignerFactory } from '../keys/signer';
@@ -66,6 +67,12 @@ export interface IResourceConfig {
 export interface IFeeEstimator {
 	/** Estimate fee in sat/vByte for a given confirmation target. Returns -1 if unavailable. */
 	estimateFee(targetBlocks: number): Promise<number>;
+	/**
+	 * The estimate that the estimator holds now, without asking anyone, or null
+	 * when it has had none. Private final channels under mainnet's rules take
+	 * their feerates from here, and an estimator without it counts as none.
+	 */
+	lastEstimate?(targetBlocks: number): IFeeEstimate | null;
 }
 
 /** Ceiling for estimator-supplied feerates fed into LN operations (sat/vB).
@@ -928,7 +935,10 @@ export interface INodeConfig {
 	 * The provider is never stored: it is attached again to every asset
 	 * channel on restore. A node started without it over storage that holds
 	 * asset channels throws `AuxiliaryProviderRequiredError` before it
-	 * rewrites any row, rather than run those channels as ordinary ones.
+	 * rewrites any row, rather than run those channels as ordinary ones. So
+	 * does one over a final wallet that holds an asset, also when
+	 * `dualFunding` is absent, cannot run its channels, or does not declare
+	 * payments while one is in flight.
 	 */
 	auxiliaryChannels?: IAuxiliaryChannelConfig;
 	/**
@@ -1128,6 +1138,8 @@ export interface IDirectFundingPolicy {
 }
 
 export interface IDirectFundingNodeConfig {
+	/** Explicitly approved dial target. Requests cannot add peers or override this address. */
+	irohPeer?: { pubkey: string; endpointId: string; relayUrl: string };
 	/** Which lanes this node runs; every one is on unless switched off. */
 	directPeer?: boolean;
 	onion?: boolean;
@@ -2451,7 +2463,11 @@ export enum ChannelFundingUnavailableCode {
 	FUNDING_PROVIDER_REQUIRED = 'FUNDING_PROVIDER_REQUIRED',
 	/** Spendable balance cannot cover the funding fee. */
 	INSUFFICIENT_BALANCE = 'INSUFFICIENT_BALANCE',
-	/** The estimator has not delivered a sample yet; a retry succeeds. */
+	/**
+	 * The estimator has not delivered a sample yet; a retry succeeds. A private
+	 * final opening under mainnet's rules is also refused with this when the
+	 * last sample is too old or too high to go by.
+	 */
 	FEE_ESTIMATE_NOT_READY = 'FEE_ESTIMATE_NOT_READY',
 	/** No such channel on this node. */
 	CHANNEL_NOT_FOUND = 'CHANNEL_NOT_FOUND'
@@ -2535,20 +2551,74 @@ export interface ISpliceRequestResult extends Partial<ISpliceRefusal> {
  * run them. Thrown before any stored row is rewritten, so nothing has
  * changed: configure the provider and start again. Running such a channel
  * without its provider would sign commitments that leave out the asset.
+ *
+ * A final wallet is refused the same way (#2403), also for a conversion or a
+ * close whose units its host has not taken, beside a provider whose
+ * `dualFunding` cannot run its channels, for a channel whose records do not
+ * read (`unreadable`), and while a payment is in flight beside a
+ * `dualFunding` that does not declare payments (`paymentsUndeclared`).
  */
 export class AuxiliaryProviderRequiredError extends CodedError<'AUXILIARY_PROVIDER_REQUIRED'> {
 	/** The stored channels that carry asset state, as channel id hex. */
 	readonly channelIds: readonly string[];
+	/**
+	 * A final wallet's channels whose records do not read, so that whether
+	 * they hold an asset is not known: the reason, by channel id hex. None of
+	 * them is in `channelIds`.
+	 */
+	readonly unreadable: ReadonlyMap<string, string>;
+	/**
+	 * The configured provider runs a final wallet's channels, but its
+	 * `dualFunding` does not declare `assetSplicePaymentsVersion` and each of
+	 * `channelIds` has a payment in flight. Declare it again to start.
+	 */
+	readonly paymentsUndeclared: boolean;
 
-	constructor(channelIds: readonly string[]) {
-		super(
-			'AUXILIARY_PROVIDER_REQUIRED',
-			`Storage holds ${channelIds.length} asset channel(s) ` +
-				`(${channelIds.join(', ')}) and no auxiliaryChannels provider is ` +
-				`configured; refusing to start without it`
-		);
+	constructor(
+		channelIds: readonly string[],
+		opts: {
+			unreadable?: ReadonlyMap<string, string>;
+			/** A provider is configured, and it cannot run them. */
+			configured?: boolean;
+			paymentsUndeclared?: boolean;
+		} = {}
+	) {
+		const unreadable = new Map(opts.unreadable ?? []);
+		const found: string[] = [];
+		if (opts.paymentsUndeclared)
+			found.push(
+				`Storage holds ${channelIds.length} asset channel(s) with a payment ` +
+					`in flight (${channelIds.join(', ')}) and the configured ` +
+					'auxiliaryChannels provider does not declare ' +
+					'assetSplicePaymentsVersion, so nothing would bring such a ' +
+					'payment to its end; refusing to start until the provider ' +
+					'declares it again'
+			);
+		else if (channelIds.length > 0 || unreadable.size === 0)
+			found.push(
+				`Storage holds ${channelIds.length} asset channel(s) ` +
+					`(${channelIds.join(', ')}) and ` +
+					(opts.configured
+						? 'the configured auxiliaryChannels provider cannot run them; ' +
+						  'refusing to start without one that can'
+						: 'no auxiliaryChannels provider is configured; refusing to ' +
+						  'start without it')
+			);
+		if (unreadable.size > 0)
+			found.push(
+				`Storage holds ${unreadable.size} channel(s) whose records do not ` +
+					'read, so whether they hold an asset is not known: ' +
+					[...unreadable]
+						.map(([id, why]): string => `${id} (${why})`)
+						.join(', ') +
+					'; refusing to start without an auxiliaryChannels provider' +
+					(opts.configured ? ' that can run them' : '')
+			);
+		super('AUXILIARY_PROVIDER_REQUIRED', found.join('. '));
 		this.name = 'AuxiliaryProviderRequiredError';
 		this.channelIds = [...channelIds];
+		this.unreadable = unreadable;
+		this.paymentsUndeclared = !!opts.paymentsUndeclared;
 	}
 }
 

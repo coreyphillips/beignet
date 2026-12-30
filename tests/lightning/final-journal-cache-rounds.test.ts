@@ -79,7 +79,9 @@ describe('The cached journal reader in payment rounds (#2187, J10)', function ()
 					});
 					expect(world.errors).to.deep.equal([[], []]);
 					expect(seen).to.deep.equal([
-						'fee: appended 13 and 13, decrypted 13 and 13',
+						// #2339: the fee round also appends the channel's two bundle
+						// events on each side.
+						'fee: appended 15 and 15, decrypted 15 and 15',
 						'add: appended 14 and 14, decrypted 14 and 14',
 						'fulfil: appended 15 and 15, decrypted 15 and 15'
 					]);

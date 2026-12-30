@@ -11,6 +11,9 @@
  * confirmed entry
  * and an adopted, unconfirmed one, on both pairs; the other guard rules
  * are in asset-conversion-reorg-guard.test.ts.
+ *
+ * V12 (#2417) runs the engine's chain watcher as well: the depth the watcher
+ * gives the candidate follows the noted absence.
  */
 import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
@@ -18,6 +21,7 @@ import {
 	adoptBoth,
 	adopted,
 	confirmedRows,
+	depthOf,
 	DIRECTION,
 	hasConversionLock,
 	lockBoth,
@@ -27,8 +31,11 @@ import {
 	PAIRS,
 	remine,
 	settleLong,
+	updateHeightOf,
+	updatesReadyOf,
 	type ILockRun
 } from './helpers/conversion-lock';
+import { watchCandidateOutput } from './helpers/conversion-two-exits';
 
 type State = 'confirmed' | 'unconfirmed';
 
@@ -103,4 +110,64 @@ describe('Asset conversion reorganisation guard 2 (#2151 Step 5b, v1.4 item 2)',
 					expect(lockKinds(r, i)).to.deep.equal([...rows, 'reconcile']);
 				});
 			});
+
+	for (const kind of PAIRS)
+		it(`V12 (#2417). a view older than one without the candidate gives it no depth back, one at that tip does (${kind} parent, ${DIRECTION[kind]})`, async () => {
+			const { r, i, tip: T } = await adoptedRun(kind, 'confirmed');
+			const manager = r.p.managers[i];
+			const { watcher, backend } = await watchCandidateOutput(r, i, r.height, {
+				chain: r.chain,
+				depth: r.depth
+			});
+			let tip = T,
+				listed = true;
+			const coins = backend.listUnspent.bind(backend);
+			const history = backend.getScriptHashHistory.bind(backend);
+			backend.listUnspent = async (sh): ReturnType<typeof coins> =>
+				listed ? coins(sh) : [];
+			backend.getScriptHashHistory = async (sh): ReturnType<typeof history> =>
+				listed ? history(sh) : [];
+			backend.getAssetSpliceInclusion = async (
+				txid,
+				height
+			): Promise<{
+				txid: string;
+				blockHash: string;
+				confirmations: number;
+			}> => ({
+				txid,
+				blockHash: r.chain.hashAt(r.height),
+				confirmations: tip - height + 1
+			});
+			// As the node does.
+			watcher.on('funding:depth-lost', (id: Buffer, lost?: string): void =>
+				manager.forgetFinalFundingConfirmation(id, lost)
+			);
+			/** The server's next words; whether the channel has depth and takes updates then. */
+			const says = async (at: number, lists: boolean): Promise<boolean[]> => {
+				tip = at;
+				listed = lists;
+				backend.newBlock(tip);
+				for (let n = 0; n < 3; n++) await settleLong(r.p);
+				return [
+					depthOf(r, i),
+					kind === 'plain'
+						? updateHeightOf(r, i) !== undefined
+						: updatesReadyOf(r, i)
+				];
+			};
+			const open = [true, true],
+				shut = [false, false];
+			const rows = lockKinds(r, i);
+			expect(await says(T + 1, true), 'listed').to.deep.equal(open);
+			expect(await says(T + 2, false), 'left out').to.deep.equal(shut);
+			expect(await says(T + 1, true), 'the older view').to.deep.equal(shut);
+			expect(await says(T + 2, true), 'back at its tip').to.deep.equal(open);
+			expect(await says(T + 3, false), 'left out again').to.deep.equal(shut);
+			expect(await says(T + 2, true), 'older again').to.deep.equal(shut);
+			expect(lockKinds(r, i)).to.deep.equal(rows);
+			expect(await says(T + 4, false), 'held').to.deep.equal(shut);
+			expect(lockKinds(r, i)).to.deep.equal([...rows, 'reconcile']);
+			watcher.stop();
+		});
 });

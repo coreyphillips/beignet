@@ -81,3 +81,38 @@ export function confirmAssetPayout(
 		return false;
 	};
 }
+
+/**
+ * #2360 review SHOULD-1: whether a spend is a payout of this node's, by
+ * txid: true when a receipt row of generations 0 to `generations()` (read
+ * strictly) holds a transaction of the spend's txid, false when none does
+ * and every read answered, undefined when a read throws or the host has no
+ * `restoreOutputReceipt`. A close is read recovered on an import that
+ * answered false only when this reads false: the spend is the peer's.
+ */
+export function ownAssetPayout(
+	store: SqliteStorage,
+	provider: IAuxiliaryDualFunding | undefined,
+	id: string,
+	parent: string,
+	index: number,
+	generations?: () => number
+): (spend: Transaction) => boolean | undefined {
+	return (spend: Transaction): boolean | undefined => {
+		if (!provider?.restoreOutputReceipt) return undefined;
+		try {
+			const txid = spend.getId();
+			const last = generations?.() ?? 0;
+			for (let g = 0; g <= last; g++) {
+				const row = g
+					? store.assetOpeningPayoutReceipt(id, parent, index, g)
+					: store.assetOpeningPayoutReceipt(id, parent, index);
+				if (row && Transaction.fromBuffer(row.transaction).getId() === txid)
+					return true;
+			}
+			return false;
+		} catch {
+			return undefined;
+		}
+	};
+}

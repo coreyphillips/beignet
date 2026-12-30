@@ -124,6 +124,7 @@ describe('Routed asset payments: ids, done and crossings of the outbox (#2187 St
 			expect(w.nextId(0)).to.equal(1n);
 			// No record for "done"; the reestablish's first delivery pass
 			// writes the delivery start (#2187 Step 3b2, section 8 step 1).
+			// The first round stores each funding's bundle once (#2334).
 			expect([
 				...new Set(
 					w
@@ -133,6 +134,7 @@ describe('Routed asset payments: ids, done and crossings of the outbox (#2187 St
 				)
 			]).to.have.members([
 				'asset-update-peer',
+				'asset-update-bundle',
 				'asset-update-stage',
 				'asset-update-secured',
 				'asset-update-delivery-start'

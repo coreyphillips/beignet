@@ -118,6 +118,7 @@ async function setup(
 		 * a minted request carries, naming the payer.
 		 */
 		payerIntroduces?: boolean;
+		iroh?: boolean;
 		offerTimeoutMs?: number;
 		/**
 		 * The payer is not connected when the send starts, and its dial to the
@@ -153,9 +154,13 @@ async function setup(
 				transports: opts.payerIntroduces
 					? [
 							{
-								type: DfTransportType.ONION_MESSAGE,
-								host: 'primary.example',
-								port: 9735,
+								...(opts.iroh
+									? { type: DfTransportType.IROH_ONION as const, iroh: null }
+									: {
+											type: DfTransportType.ONION_MESSAGE as const,
+											host: 'primary.example',
+											port: 9735
+									  }),
 								introNodeId: payerPeer.pubkey,
 								pathKey: receiverPeer.pubkey,
 								hops: [
@@ -658,32 +663,39 @@ describe('Direct funding end to end: payer against receiver', () => {
 	// the background (disconnected) when the send starts and comes back a
 	// moment later. The payer used to dial its own node id for the whole offer
 	// window and answer EXCHANGE_TIMEOUT.
-	it('the introduction node pays a receiver that connects after the send starts', async () => {
-		const e2e = await setup({ payerIntroduces: true });
-		try {
-			const send = e2e.sender.send(e2e.request, {
-				amountSat: AMOUNT,
-				maxTotalFeeSat: FEE_CEILING
-			});
-			await flush(8);
-			expect(
-				e2e.node.opens,
-				'nothing can reach an absent receiver'
-			).to.have.length(0);
-			e2e.connectReceiver();
-			await flush(8);
-			expect(e2e.node.opens, 'the held offer never arrived').to.have.length(1);
-			e2e.node.completeNegotiation(e2e.coin, e2e.expectedOffer(), {
-				fundingScript: e2e.fundingScript
-			});
-			const result = await send;
-			expect(result.status).to.equal('SIGNED_PENDING');
-			expect(result.attested).to.equal(true);
-			expect(e2e.payerDials(), 'the payer dialed').to.equal(0);
-		} finally {
-			e2e.stop();
-		}
-	});
+	for (const iroh of [false, true])
+		it(
+			'the introduction node pays a receiver that connects after the send starts over ' +
+				(iroh ? 'Iroh' : 'TCP'),
+			async () => {
+				const e2e = await setup({ payerIntroduces: true, iroh });
+				try {
+					const send = e2e.sender.send(e2e.request, {
+						amountSat: AMOUNT,
+						maxTotalFeeSat: FEE_CEILING
+					});
+					await flush(8);
+					expect(
+						e2e.node.opens,
+						'nothing can reach an absent receiver'
+					).to.have.length(0);
+					e2e.connectReceiver();
+					await flush(8);
+					expect(e2e.node.opens, 'the held offer never arrived').to.have.length(
+						1
+					);
+					e2e.node.completeNegotiation(e2e.coin, e2e.expectedOffer(), {
+						fundingScript: e2e.fundingScript
+					});
+					const result = await send;
+					expect(result.status).to.equal('SIGNED_PENDING');
+					expect(result.attested).to.equal(true);
+					expect(e2e.payerDials(), 'the payer dialed').to.equal(0);
+				} finally {
+					e2e.stop();
+				}
+			}
+		);
 
 	it('the introduction node refuses pre-witness when the receiver never connects', async () => {
 		const e2e = await setup({ payerIntroduces: true, offerTimeoutMs: 60 });

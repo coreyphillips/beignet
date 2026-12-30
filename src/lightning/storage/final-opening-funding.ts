@@ -10,7 +10,10 @@ import {
 	decodeTxSignaturesMessage,
 	encodeTxSignaturesMessage
 } from '../message/interactive-tx';
-import type { FinalOpeningAuthority } from './final-opening-authority';
+import {
+	openingReleaseKey,
+	type FinalOpeningAuthority
+} from './final-opening-authority';
 import type { IFinalOpeningCandidate } from './final-opening-candidate';
 import type { IFinalOpeningNonces } from './final-opening-nonces';
 import type { IFinalOpeningSigning } from './final-opening-signing';
@@ -264,14 +267,41 @@ function reserveOpeningInputs(
 ): void {
 	authority.requireEnforceableExit(id, exit);
 	authority.bindFundingInputs(
-		local.map((i) => {
-			const input = tx.ins[i];
-			return (
-				Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index
-			);
-		}),
-		transcript
+		localOutpoints(tx, local),
+		transcript,
+		// An abandoned opening never signs, even if a host's answer lands late.
+		openingReleaseKey(id)
 	);
+}
+
+/**
+ * The inputs an opening bound and the transcript it bound them to, which
+ * needs both commitments: without them nothing is bound yet.
+ */
+export function boundOpeningInputs(
+	candidate: IFinalOpeningCandidate,
+	state: IFinalOpeningNonces,
+	nonceKey: Buffer
+): { outpoints: string[]; transcript?: string } {
+	const { tx, local } = finalFundingInputs(candidate);
+	const { exit, outgoing, peer } = state.signing ?? {};
+	return {
+		outpoints: localOutpoints(tx, local),
+		...(exit !== undefined &&
+			outgoing !== undefined &&
+			peer !== undefined && {
+				transcript: fundingTranscript(nonceKey, state)
+			})
+	};
+}
+
+function localOutpoints(tx: Transaction, local: readonly number[]): string[] {
+	return local.map((i): string => {
+		const input = tx.ins[i];
+		return (
+			Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index
+		);
+	});
 }
 
 /** Reserve the asset exit and pledge each input before the host gets a signing request. */

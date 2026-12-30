@@ -20,6 +20,7 @@ import {
 	buildSwapHtlc,
 	buildSwapRefundTx
 } from '../../src/lightning/swaps';
+import { refusingHistories } from './helpers/refusing-server';
 
 interface IVector {
 	claimPrivateKey: string;
@@ -381,6 +382,44 @@ describe('Swap chain resolver (issue #737 phase 2)', function () {
 		expect(claimed.spends[0].preimage!.toString('hex')).to.equal(
 			vector.preimage
 		);
+	});
+
+	it('looks for a conflict at the next input when the server refuses the history of one (#2440)', async function () {
+		const source = new FakeSource();
+		const r = resolver(source);
+		const script = (n: number): Buffer =>
+			Buffer.from('0014' + `0${n}`.repeat(20), 'hex');
+		const parents = [1, 2].map((n): bitcoin.Transaction => {
+			const tx = new bitcoin.Transaction();
+			tx.addInput(Buffer.alloc(32, n), 0);
+			tx.addOutput(script(n), 10_000);
+			return tx;
+		});
+		const spends = (
+			of: bitcoin.Transaction[],
+			value: number
+		): bitcoin.Transaction => {
+			const tx = new bitcoin.Transaction();
+			for (const parent of of) tx.addInput(parent.getHash(), 0);
+			tx.addOutput(script(3), value);
+			return tx;
+		};
+		const ours = spends(parents, 19_000);
+		const other = spends([parents[1]], 9_000);
+		for (const tx of [...parents, other])
+			source.txs.set(tx.getId(), tx.toBuffer());
+		source.history.set(computeScriptHash(script(2)), [
+			{ txid: other.getId(), height: 800_000 }
+		]);
+		const server = refusingHistories(source);
+		server.refuse(computeScriptHash(script(1)));
+		expect(await r.conflictingSpend(ours)).to.equal(other.getId());
+		expect(server.asked).to.have.length(2);
+		source.getScriptHashHistory = async (): Promise<never> => {
+			throw new Error('The server is gone');
+		};
+		const gone = await r.conflictingSpend(ours).catch(String);
+		expect(gone).to.include('The server is gone');
 	});
 
 	it('broadcast verifies the reported txid', async function () {

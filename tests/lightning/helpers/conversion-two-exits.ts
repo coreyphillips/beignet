@@ -27,6 +27,7 @@ import {
 	computeScriptHash,
 	type IChainBackend
 } from '../../../src/lightning/chain/chain-watcher';
+import { ElectrumBackend } from '../../../src/lightning/chain/electrum-backend';
 import { FINAL_CONVERSION_TEXTS } from '../../../src/lightning/storage/final-conversion-exits';
 import {
 	verifyAssetSpliceInclusion,
@@ -229,6 +230,17 @@ export function spent(
 		undefined,
 		outpoint
 	);
+}
+
+/** A transaction the channel does not know, spending `outpoint`. */
+export function strangerOn(outpoint: {
+	txid: string;
+	outputIndex: number;
+}): bitcoin.Transaction {
+	const tx = new bitcoin.Transaction();
+	tx.addInput(internalHash(outpoint.txid), outpoint.outputIndex);
+	tx.addOutput(SCRIPT, 1000);
+	return tx;
 }
 
 export const parentOutpoint = (
@@ -620,6 +632,20 @@ export class HeaderChain {
 			}
 	}
 
+	/** Keep the chain as it is. The answer puts it back: its branch wins again. */
+	keep(): () => void {
+		const blocks = [...this.blocks],
+			placed = [...this.placed],
+			salts = [...this.salts];
+		return (): void => {
+			this.blocks = [...blocks];
+			this.placed.clear();
+			for (const [h, t] of placed) this.placed.set(h, t);
+			this.salts.clear();
+			for (const [h, n] of salts) this.salts.set(h, n);
+		};
+	}
+
 	/** The height `txid` is placed at, if any. */
 	heightOf(txid: string): number | undefined {
 		for (const [h, t] of this.placed) if (t === txid) return h;
@@ -640,6 +666,11 @@ export class HeaderChain {
 	tip(): IHeader {
 		const b = this.block(this.tipHeight);
 		return { height: this.tipHeight, hash: b.getId(), hex: b.toHex(true) };
+	}
+
+	/** The 80-byte header at `height`, hex, as `blockchain.block.header` answers it. */
+	hexAt(height: number): string {
+		return this.block(height).toHex(true);
 	}
 
 	/** The electrum `blockchain.transaction.get_merkle` answer. */
@@ -671,8 +702,59 @@ export class HeaderChain {
 	}
 }
 
+/** The reads `electrumOver`'s source answers with an error, each counted down as it is read. */
+export interface IElectrumFaults {
+	/** Header reads (`getBlockHex`). */
+	headers: number;
+	/** Merkle branch reads (`getTransactionMerkle`). */
+	proofs: number;
+	/** Every branch is answered with a wrong sibling: a refusal, not a failed read. */
+	wrongBranch?: boolean;
+	/** The next failed header read answers only once this settles (taken by that read). */
+	hold?: Promise<void>;
+}
+
+/**
+ * #2383: the engine's `ElectrumBackend.getAssetSpliceInclusion` over a stub
+ * Electrum source serving `chain`'s headers and branches, so a read that
+ * fails throws from the production site.
+ */
+export function electrumOver(
+	chain: HeaderChain,
+	faults: IElectrumFaults
+): ElectrumBackend {
+	const source = {
+		electrumNetwork: 'bitcoinRegtest',
+		getBlockHeader: (): IHeader => chain.tip(),
+		getBlockHex: async ({ height }: { height: number }): Promise<unknown> => {
+			if (faults.headers > 0) {
+				faults.headers--;
+				const hold = faults.hold;
+				faults.hold = undefined;
+				await hold;
+				return { isErr: (): boolean => true, error: new Error('Timed Out.') };
+			}
+			return { isErr: (): boolean => false, value: chain.hexAt(height) };
+		},
+		getTransactionMerkle: async (q: {
+			tx_hash: string;
+			height: number;
+		}): Promise<unknown> => {
+			if (faults.proofs > 0) {
+				faults.proofs--;
+				return { error: true, data: 'Timed Out.' };
+			}
+			const branch = chain.branch(q.tx_hash, q.height) as object;
+			return faults.wrongBranch
+				? { ...branch, merkle: ['00'.repeat(32)] }
+				: branch;
+		}
+	};
+	return new ElectrumBackend(source as never, 4000);
+}
+
 export class TwoExitBackend implements IChainBackend {
-	private heads: Array<(height: number) => void> = [];
+	private heads: Array<(height: number, linked?: boolean) => void> = [];
 	/**
 	 * #2151 Step 5a: the inclusion lookup, set only by `withHeaders`, so a
 	 * backend built without headers has none (contract 2.3, N12).
@@ -709,10 +791,12 @@ export class TwoExitBackend implements IChainBackend {
 	setTransaction(tx: bitcoin.Transaction): void {
 		this.txs.set(tx.getId(), tx.toBuffer());
 	}
-	newBlock(height: number): void {
-		for (const cb of this.heads) cb(height);
+	newBlock(height: number, linked?: boolean): void {
+		for (const cb of this.heads) cb(height, linked);
 	}
-	async subscribeToHeaders(cb: (height: number) => void): Promise<void> {
+	async subscribeToHeaders(
+		cb: (height: number, linked?: boolean) => void
+	): Promise<void> {
 		this.heads.push(cb);
 	}
 	async subscribeToScriptHash(): Promise<void> {

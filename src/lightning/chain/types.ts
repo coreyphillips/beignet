@@ -539,6 +539,13 @@ export type SpendCheck = (check: {
 	channels: ReadonlyArray<Buffer>;
 }) => Promise<void>;
 
+/** A fee estimate and when the estimator got it. */
+export interface IFeeEstimate {
+	satPerVbyte: number;
+	/** Milliseconds since the epoch. */
+	timestamp: number;
+}
+
 /** Minimum feerate per kw (BOLT 2 minimum) */
 export const MIN_FEERATE_PER_KW = 253;
 
