@@ -27,7 +27,9 @@
  *   PAYMENT_FAILED      every HTLC terminal without a preimage; a preimage
  *                       learned later still promotes the row
  *   EXPOSED             a payment is out while the contract is not claimable
- *                       (the funding vanished, or a foreign spend confirmed)
+ *                       (the funding vanished, a foreign spend confirmed,
+ *                       or, from claimSafetyBlocks before the refund height
+ *                       on, the server refuses the contract's history)
  *   CANCELLED | FAILED  nothing was ever paid
  *
  * Rules the engine never breaks: it never pays before the exact output is
@@ -443,8 +445,18 @@ export class SubmarineSwapProvider extends TypedEmitter<SubmarineSwapEvents> {
 			// A preimage learned while this process was down promotes a row
 			// the block loop no longer visits.
 			for (const record of this.rows()) {
-				if (record.state === 'PAYMENT_FAILED')
+				if (record.state !== 'PAYMENT_FAILED') continue;
+				try {
 					await this.settlePaymentView(record, 'start');
+				} catch (err) {
+					// One contract the server refuses holds up no other (#2440).
+					this.deps.log('swap_process_failed', {
+						swapId: record.id,
+						state: record.state,
+						trigger: 'start',
+						error: err instanceof Error ? err.message : String(err)
+					});
+				}
 			}
 		});
 	}

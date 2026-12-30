@@ -634,6 +634,7 @@ import {
 import type { SpliceConflictRead } from '../chain/chain-watcher';
 import { signP2wpkhInput } from '../chain/sweep';
 import { isDuplicateBroadcastRejection } from '../chain/broadcast-rejection';
+import { isRefusedHistory, isReported } from '../chain/unanswered-read';
 import type { IFeeEstimate, ISweepUneconomicChainAction } from '../chain/types';
 import {
 	satPerVbyteToSatPerKw,
@@ -46176,8 +46177,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			currentHeight: () => this.currentBlockHeight,
 			getTransaction: (txid) => backend.getTransaction(txid),
 			watchScriptHash: backend.watchScriptHash?.bind(backend),
-			getScriptHashHistory: (scriptHash) =>
-				backend.getScriptHashHistory(scriptHash),
+			getScriptHashHistory: async (
+				scriptHash
+			): Promise<Array<{ txid: string; height: number }>> => {
+				try {
+					return await backend.getScriptHashHistory(scriptHash);
+				} catch (err) {
+					// The chain watcher reads no swap contract, so a refusal that
+					// stays is told here, once a row as there (#2440).
+					if (isRefusedHistory(err) && isReported(err as Error)) {
+						this.emit('node:error', {
+							code: 'CHAIN_WATCHER_ERROR',
+							message: (err as Error).message,
+							timestamp: Date.now()
+						});
+					}
+					throw err;
+				}
+			},
 			listUnspent: backend.listUnspent
 				? (scriptHash) => backend.listUnspent!(scriptHash)
 				: undefined,

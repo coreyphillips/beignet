@@ -2,9 +2,9 @@
  * A server's error on one script's history (#2440). The request is answered,
  * the script is not, and that says nothing about the chain: no channel,
  * recorded close, spend or claim changes on it, no other script's reads wait
- * for it, and the watcher tells it once. The managers of asset splices and
- * conversions are in history-read-errors-final.test.ts, the swaps in the
- * tests of their engines.
+ * for it, and the watcher, or the node for a swap's contract, tells it once.
+ * The managers of asset splices and conversions are in
+ * history-read-errors-final.test.ts, the swaps in the tests of their engines.
  */
 import { expect } from 'chai';
 import crypto from 'crypto';
@@ -17,11 +17,12 @@ import {
 } from '../../src/lightning/chain/chain-watcher';
 import { ElectrumBackend } from '../../src/lightning/chain/electrum-backend';
 import type { IFinalOutputClaim } from '../../src/lightning/chain/final-output-claims';
+import { LightningNode } from '../../src/lightning/node/lightning-node';
 import { ok } from '../../src/utils';
 import {
 	refusingHistories,
-	TOO_LONG,
-	type RefusingServer
+	RefusingServer,
+	TOO_LONG
 } from './helpers/refusing-server';
 import { FakeSwapChain } from './helpers/swap-harness';
 
@@ -96,6 +97,7 @@ describe("a server's error on one script's history (#2440)", function () {
 			for (const [entry, reason] of [
 				[{ error: TOO_LONG }, 'history too large'],
 				[{ error: 'Too many history entries' }, 'Too many history entries'],
+				[{ error: 'x'.repeat(5000) }, `: ${'x'.repeat(120)}`],
 				[{ result: null }, 'no answer'],
 				[undefined, 'no answer']
 			] as const) {
@@ -103,6 +105,8 @@ describe("a server's error on one script's history (#2440)", function () {
 				expect(error, reason).to.be.instanceOf(ChainBackendUnavailableError);
 				expect(error.message).to.include(reason);
 				expect(error.message).to.include(hash(1).slice(0, 8));
+				// It goes to a peer behind some words, in 256 bytes at most.
+				expect(error.message.length).to.be.lessThan(180);
 			}
 		});
 
@@ -113,6 +117,38 @@ describe("a server's error on one script's history (#2440)", function () {
 				{ txid: 'ab', height: 7 },
 				{ txid: 'cd', height: 0 }
 			]);
+		});
+	});
+
+	describe('the node', () => {
+		it('tells of a refused swap contract, which the watcher does not read, at the third refusal and once a row', async () => {
+			const server = new RefusingServer(async () => []);
+			const node = Object.assign(Object.create(LightningNode.prototype), {
+				_chainBackend: server.backend
+			}) as LightningNode;
+			const heard: string[] = [];
+			node.on('node:error', ({ code, message }) => {
+				heard.push(`${code}: ${message}`);
+			});
+			const read = (): Promise<unknown> =>
+				outcome(node.swapChain().getScriptHashHistory(hash(1)));
+			for (const row of [1, 2]) {
+				server.refuse(hash(1));
+				for (let n = 1; n <= 6; n++) {
+					expect(await read()).to.be.instanceOf(ChainBackendUnavailableError);
+					expect(heard).to.have.length(n < 3 ? row - 1 : row);
+				}
+				server.refused.clear();
+				expect(await read()).to.deep.equal([]);
+			}
+			expect(heard[0]).to.match(/^CHAIN_WATCHER_ERROR: .*history too large$/);
+			// The engine alone hears of a server that is gone, as before.
+			server.backend.getScriptHashHistory = async (): Promise<never> => {
+				throw new Error('The server is gone');
+			};
+			for (let n = 0; n < 4; n++)
+				expect(await read()).to.have.property('message', 'The server is gone');
+			expect(heard).to.have.length(2);
 		});
 	});
 

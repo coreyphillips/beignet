@@ -13,6 +13,7 @@ import * as bitcoin from 'bitcoinjs-lib';
 import { BeignetCustomSubtype } from '../../src/lightning/message/custom';
 import { Network } from '../../src/lightning/invoice/types';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
+import { computeScriptHash } from '../../src/lightning/chain/chain-watcher';
 import {
 	ISwapQuote,
 	ISwapRecord,
@@ -1447,9 +1448,12 @@ describe('Submarine swap provider engine (issue #743)', function () {
 				h.chain.getScriptHashHistory = server.history;
 				await h.engine.onBlock(h.chain.height);
 				expect(record(h, client).state).to.equal('EXPOSED');
-				expect(
-					h.events.find((e) => e.name === 'swap:exposed')!.data
-				).to.include({
+				// Refused for some blocks more, it stays so and is told once.
+				await tick(h, 3);
+				expect(record(h, client).state).to.equal('EXPOSED');
+				const told = h.events.filter((e) => e.name === 'swap:exposed');
+				expect(told).to.have.length(1);
+				expect(told[0].data).to.include({
 					reason: 'the server refuses its history',
 					preimageKnown: true
 				});
@@ -1459,6 +1463,32 @@ describe('Submarine swap provider engine (issue #743)', function () {
 				expect(r.state).to.equal('CLAIM_BROADCAST');
 				expect(r.claimBumps ?? 0).to.be.greaterThan(claimBumps);
 			});
+
+		it('holds up no other swap at a start: a preimage that came late claims beside it', async function () {
+			const h = await submarineHarness();
+			const server = refusingHistories(h.chain);
+			const [refused, other] = [submarineClient(), submarineClient()];
+			for (const client of [refused, other]) {
+				await paidSwap(h, client);
+				h.outgoing.fail(client.paymentHash);
+				await settle();
+				expect(record(h, client).state).to.equal('PAYMENT_FAILED');
+				h.outgoing.fulfil(client.paymentHash, client.preimage, false);
+			}
+			const { id, outputScriptHex } = record(h, refused);
+			server.refuse(computeScriptHash(Buffer.from(outputScriptHex, 'hex')));
+			const after = await h.restart();
+			expect(record(after, other).state).to.equal('CLAIM_BROADCAST');
+			expect(record(after, refused).state).to.equal('PREIMAGE_KNOWN');
+			expect(
+				after.logs
+					.filter((l) => l.action === 'swap_process_failed')
+					.map((l) => l.data.swapId)
+			).to.deep.equal([id]);
+			server.refused.clear();
+			await tick(after);
+			expect(record(after, refused).state).to.equal('CLAIM_BROADCAST');
+		});
 	});
 
 	describe('status', function () {

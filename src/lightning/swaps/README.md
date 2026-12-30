@@ -309,7 +309,10 @@ Residual risks an operator accepts: a reorg deeper than
 `resolutionConfirmations` after REFUNDED; a funding transaction stuck under
 fee with no replacement; a chain stall long enough that the sweeper's cancel
 height arrives before the refund resolves (bounded by the admission margins,
-never eliminated); no fee estimate fails quotes closed rather than guessing.
+never eliminated); no fee estimate fails quotes closed rather than guessing;
+an Electrum server that refuses the contract's history, for example one with a
+low limit for long ones: neither a claim nor a refund is built until a server
+answers. Use one with a high limit.
 
 Daemon: `GET /swaps/status`, `GET /swaps`, `POST /swaps/cancel` (CREATED,
 HELD, or a stranded EXPOSED row); env `BEIGNET_SWAPS`,
@@ -398,11 +401,13 @@ PAYMENT_FAILED every HTLC terminal without a preimage (the node's view, never
               a wall clock, a FAILED record or a thrown call); a preimage
               learned later still promotes the row and the claim is pursued
 EXPOSED       a payment is out while the contract is not claimable: the funding
-              vanished, or a foreign spend confirmed; the payment keeps being
-              read (a failure with nothing paid ends in PAYMENT_FAILED, a
-              returned funding is claimed) and a confirmed refund with the
-              preimage known is logged as a realised loss and stops counting
-              as exposure once verified at policy depth
+              vanished, a foreign spend confirmed, or, from claimSafetyBlocks
+              before the refund height on, the server refuses the contract's
+              history; the payment keeps being read (a failure with nothing
+              paid ends in PAYMENT_FAILED, a returned funding is claimed) and
+              a confirmed refund with the preimage known is logged as a
+              realised loss and stops counting as exposure once verified at
+              policy depth
 CANCELLED / FAILED before anything was paid: the invoice expired, the ceiling
               stopped fitting, the client spent the funding, or the operator
               cancelled (allowed until PAYING)
@@ -427,7 +432,9 @@ that the whole output cannot outbid; a reorg deeper than
 payment until the ceiling, settles, and refunds at once leaves exactly
 `claimSafetyBlocks + resolutionSafetyBlocks` blocks for the claim; a hash
 the node already holds (a failed earlier payment among them) cannot be swapped
-again, the client needs a new invoice.
+again, the client needs a new invoice; an Electrum server that refuses the
+contract's history, for example one with a low limit for long ones: neither a
+claim nor a refund is built until a server answers. Use one with a high limit.
 
 Daemon: `GET /swaps/status` reports the direction under `submarine`,
 `GET /swaps` rows carry `direction`, `POST /swaps/cancel` cancels a submarine

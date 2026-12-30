@@ -614,7 +614,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			const row = this.refusedHistories.get(scriptHash) ?? { times: 0 };
 			this.refusedHistories.set(scriptHash, row);
 			const script = scriptHash.slice(0, 8);
-			const reason = describeError(entry?.error ?? 'no answer');
+			// The server's words go into logs and into an answer to a peer.
+			const reason = describeError(entry?.error ?? 'no answer').slice(0, 120);
 			throw refusedHistory(
 				new ChainBackendUnavailableError(
 					`The server refused the history of script ${script}...: ${reason}`

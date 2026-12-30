@@ -1388,6 +1388,26 @@ describe('Reverse swap provider engine (issue #737)', function () {
 			expect(record(h, swap).state).to.equal('SETTLED');
 			expect(h.holds.settled).to.have.length(1);
 		});
+
+		it('hears of a hold cancelled meanwhile, and refunds at the first answer', async function () {
+			const h = await harness();
+			const server = refusingHistories(h.chain);
+			const { swap } = await fundedSwap(h);
+			h.chain.confirm(record(h, swap).fundingTxid!, 1001);
+			h.chain.height = 1001;
+			await h.engine.onBlock(1001);
+			server.refuse();
+			h.holds.sweep(swap.paymentHash);
+			await settle();
+			h.chain.height = record(h, swap).refundHeight + 1;
+			for (let n = 0; n < 3; n++) await h.engine.onBlock(h.chain.height++);
+			expect(record(h, swap).state).to.equal('EXPOSED');
+			expect(record(h, swap).refundTxHex).to.equal(undefined);
+			expect(names(h).filter((n) => n === 'swap:exposed')).to.have.length(1);
+			server.refused.clear();
+			await h.engine.onBlock(h.chain.height);
+			expect(record(h, swap).refundTxHex).to.be.a('string');
+		});
 	});
 
 	describe('refund', function () {
