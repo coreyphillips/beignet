@@ -57,6 +57,8 @@ describe('A slow wallet host', function () {
 	let tip: number, listed: typeof HERE | undefined, spent: boolean;
 	/** How many of its next answers are errors: the coins of a script, a block's proof. */
 	let failing: number, unproved: number;
+	/** What its answers on the coins of a script wait for. */
+	let held: Promise<void> | undefined;
 	let watched: { txid: string; index: number; depth: number };
 
 	/** A wallet's start: its manager and its watcher, over the store it has. */
@@ -98,6 +100,7 @@ describe('A slow wallet host', function () {
 		backend.listUnspent = async (): Promise<
 			{ txid: string; outputIndex: number; valueSat: number; height: number }[]
 		> => {
+			await held;
 			if (failing) {
 				failing--;
 				throw new Error('The server is busy');
@@ -162,6 +165,18 @@ describe('A slow wallet host', function () {
 	const twoTips = (linked: [boolean, boolean]): void => {
 		for (const l of linked) backend.newBlock(++tip, l);
 	};
+	/** The next block, whose check the server leaves waiting until the answer is called. */
+	const heldBlock = async (): Promise<() => Promise<void>> => {
+		let serve!: () => void;
+		held = new Promise<void>((resolve): void => {
+			serve = resolve;
+		});
+		await block(true);
+		return async (): Promise<void> => {
+			serve();
+			await tick();
+		};
+	};
 
 	beforeEach(() => {
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slow-wallet-host-'));
@@ -172,6 +187,7 @@ describe('A slow wallet host', function () {
 		listed = HERE;
 		spent = false;
 		failing = unproved = 0;
+		held = undefined;
 		host = new SlowHost();
 	});
 	afterEach(() => {
@@ -271,6 +287,18 @@ describe('A slow wallet host', function () {
 				expect(rows()).to.deep.equal(['local']);
 				await host.until(310);
 				expect(host.times('verify')).to.deep.equal([0, 300]);
+			});
+
+			it('has an answer that comes while the server keeps the newest check waiting heard by that one', async () => {
+				await start();
+				await host.until(185);
+				const serve = await heldBlock();
+				await host.until(200);
+				expect(host.ends('verify', blocks)).to.deep.equal(['0 here: answered']);
+				expect(rows(), 'before the server answers').to.deep.equal([]);
+				await serve();
+				expect(rows()).to.deep.equal(['local']);
+				expect(host.asked('verify')).to.have.length(1);
 			});
 
 			it('has its refusal reported, once, and is asked again at the next check', async () => {
@@ -487,6 +515,18 @@ describe('A slow wallet host', function () {
 				expect(rows()).to.deep.equal(['local', 'peer', 'adopt', 'imported']);
 			});
 
+			it('has an answer that comes while the server keeps the newest check waiting landed by that one', async () => {
+				await adopt();
+				await host.until(185);
+				const serve = await heldBlock();
+				await host.until(200);
+				expect(host.ends('import', blocks)).to.deep.equal(['0 here: answered']);
+				expect(rows(), 'before the server answers').to.not.include('imported');
+				await serve();
+				expect(rows()).to.deep.equal(['local', 'peer', 'adopt', 'imported']);
+				expect(host.asked('import')).to.have.length(1);
+			});
+
 			it('gets its answer in though the last check got no proof', async () => {
 				await adopt();
 				await host.until(170);
@@ -601,6 +641,46 @@ describe('A slow wallet host', function () {
 					]);
 					expect(rows()).to.deep.equal(['local', 'peer', 'adopt', 'imported']);
 				});
+
+			for (const [what, where] of Object.entries({
+				'in no block': UNMINED,
+				'at another height, without a proof': { ...ELSEWHERE, height: 21 }
+			}))
+				it(`reads no lock once a check finds the funding ${what}, though no new tip was told`, async () => {
+					await adopt();
+					await host.until(100);
+					const [call] = host.asked('import');
+					expect(call.holds(), 'before it').to.equal(true);
+					listed = where;
+					unproved = 1;
+					await host.until(125);
+					expect(call.holds(), 'after it').to.equal(false);
+					listed = HERE;
+					unproved = 0;
+					await host.until(250);
+					expect(host.ends('import', blocks)).to.deep.equal([
+						'0 here: answered'
+					]);
+					expect(rows()).to.deep.equal(['local', 'peer', 'adopt', 'imported']);
+				});
+
+			it('reads no lock while only an older view has the funding in its block again', async () => {
+				await adopt();
+				await host.until(100);
+				const [call] = host.asked('import');
+				await block(true, UNMINED);
+				listed = HERE;
+				const newer = tip;
+				for (const at of [newer - 1, newer]) {
+					tip = at;
+					backend.newBlock(tip);
+					await tick();
+					expect(call.holds(), 'at ' + at).to.equal(at === newer);
+				}
+				await host.until(250);
+				expect(host.ends('import', blocks)).to.deep.equal(['0 here: answered']);
+				expect(rows()).to.deep.equal(['local', 'peer', 'adopt', 'imported']);
+			});
 
 			it('has what it wrote as the tip changed counted by the next check that finds the funding in its block', async () => {
 				await adopt();

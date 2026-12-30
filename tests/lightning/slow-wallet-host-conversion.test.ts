@@ -254,6 +254,14 @@ describe('A slow wallet host of a conversion', function () {
 			expect(host.asked('verify')).to.have.length(1);
 		});
 
+		it('gets its answer in though it needed more than an hour, asked once', async () => {
+			host.takes = { verify: 3700 * 1000 };
+			await watch();
+			await host.until(3750);
+			expect(host.ends('verify', blocks)).to.deep.equal(['0 here: answered']);
+			expect(rows()).to.deep.equal(['local']);
+		});
+
 		it('has its refusal reported, once, and is asked again at the next check', async () => {
 			host.refuses = { verify: 'The proof does not verify' };
 			await watch();

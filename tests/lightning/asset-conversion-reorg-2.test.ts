@@ -14,6 +14,7 @@
  */
 import { expect } from 'chai';
 import { CONVERSION_LOCK_TEXTS } from '../../src/lightning/channel/asset-conversion-lock';
+import type { IAssetSpliceAnchor } from '../../src/lightning/channel/asset-splice-lock';
 import { Feature } from '../../src/lightning/features/flags';
 import {
 	completeRecoveryHost,
@@ -45,6 +46,7 @@ import {
 	lockRun,
 	lockSide,
 	NEW_TYPE,
+	observeOf,
 	openAttempt,
 	PAIRS,
 	paymentOf,
@@ -412,13 +414,28 @@ describe('Asset conversion reorganisation 2 (#2151 Step 5b, sections 6.3, 6.5 an
 				const i = r.K;
 				await lockBoth(r, r.G);
 				const [confirm] = callsOf(r, i, 'confirmConversionFunding').map(ctxOf);
+				// No tip is told with it, which could end the lock by itself.
+				const look = (): Promise<void> =>
+					observeOf(r.p.managers[i])(
+						r.p.id,
+						r.cand,
+						r.height,
+						(h: number): Promise<IAssetSpliceAnchor> =>
+							r.chain.prove(r.cand, h),
+						(): boolean => true,
+						r.chain.tipHeight
+					);
 				const back = r.chain.keep();
+				await look();
+				expect(confirm.currentLock!(), 'in its block').to.include({
+					adopted: true
+				});
 				remine(r);
-				await lockSide(r, i);
+				await look();
 				expect(lockKinds(r, i).at(-1)).to.equal('reconcile');
 				expect(confirm.currentLock!(), 'elsewhere').to.equal(undefined);
 				back();
-				await lockSide(r, i);
+				await look();
 				expect(confirm.currentLock!(), 'there again').to.equal(undefined);
 			});
 		});
