@@ -24,6 +24,7 @@ import {
 	assetHtlcRaiseTarget,
 	type IProfileClaims
 } from './asset-htlc-claims';
+import type { AssetClaimBudget } from './asset-claim-budget';
 import { mostAtRate } from './final-claim-fees';
 import type { IFinalOutputClaim } from './final-output-claims';
 
@@ -63,8 +64,8 @@ export function assetAnchorClaim(o: {
 	rate: number;
 	payments: IProfileClaims;
 	claims: readonly IFinalOutputClaim[];
-	/** Under mainnet's rules: see `assetClaimBudget`. */
-	budget?: (txid: string) => number;
+	/** Under mainnet's rules. */
+	budget?: AssetClaimBudget;
 }): IFinalOutputClaim | undefined {
 	const { storage, id, parent, match, keys, payments } = o;
 	const { view } = match;
@@ -309,7 +310,7 @@ export function assetAnchorClaim(o: {
 					children: recorded
 				});
 			const most = o.budget
-				? mostAtRate(o.budget(txid), claimVsize + vsize)
+				? mostAtRate(o.budget.most(txid), claimVsize + vsize)
 				: Infinity;
 			const fee = Math.min(at(target), most);
 			tx.ins.forEach((_, n): void => tx.setWitness(n, []));

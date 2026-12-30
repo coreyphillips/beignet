@@ -117,9 +117,13 @@ import {
 	type IProfileClaims
 } from '../chain/asset-htlc-claims';
 import { finalDaemonForNode } from '../storage/final-daemon-admission';
-import { underMainnetRules } from '../storage/final-wallet-network';
+import {
+	mostAssetPayments,
+	underMainnetRules
+} from '../storage/final-wallet-network';
 import {
 	finalOpeningFeerates,
+	usableEstimate,
 	type IOpeningFeerates
 } from '../channel/final-feerates';
 import {
@@ -1743,6 +1747,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private heardBlockHeight = 0;
 	private previousBlockHeight = 0;
+	/** The blocks since this run last had a fee estimate, under mainnet's rules. */
+	private unpricedBlocks = 0;
 	/** Composite splice-out engine (issue #1922); built once the manager exists. */
 	private compositeSplices: CompositeSpliceEngine | null = null;
 	/**
@@ -2155,6 +2161,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** Mainnet's rules: see `finalClaimRules`. */
 	private readonly finalClaimsSent: IFinalClaimRules['sent'] = new Map();
 	private readonly finalClaimCalls = new Set<string>();
+	/** The outputs whose claim has waited for a fee estimate in this run. */
+	private readonly finalClaimsUnpriced = new Set<string>();
 	/** #2187 Step 6b (2.3 step 2, v1.1 NIT-1): the coin path calls under way. */
 	private readonly profileClaimCalls = new Set<string>();
 	/** #2187 Step 6b2 (v1.1 NIT-1): the heights the claims the coins paid went out. */
@@ -2918,7 +2926,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (config.auxiliaryChannels) {
 			// A number for the HTLCs of an asset channel that cannot be one
 			// is refused here, not at the first open or payment.
-			auxiliaryMaxHtlcs(config.auxiliaryChannels.maxHtlcs);
+			const maxHtlcs = auxiliaryMaxHtlcs(config.auxiliaryChannels.maxHtlcs);
+			const most = finalDaemon
+				? mostAssetPayments(finalDaemon.storage)
+				: Infinity;
+			if (maxHtlcs > most)
+				try {
+					this.emitStructuredLog('channel', 'asset_payments_limited', {
+						maxHtlcs,
+						most
+					});
+				} catch {
+					// A listener's throw does not stop the construction.
+				}
 			for (const feature of [
 				Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS,
 				Feature.OPTION_ASSET_CHILD_CUSTODY
@@ -23082,7 +23102,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				: assetChannelState
 				? countPendingHtlcs(assetChannelState, HtlcDirection.OFFERED)
 				: 0;
-			const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+			const offeredMost = this.channelManager.maxAssetHtlcs();
 			if (offeredNow >= offeredMost) {
 				throw new AuxiliaryPaymentError(
 					'ASSET_HTLC_LIMIT_REACHED',
@@ -24041,7 +24061,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			: state
 			? countPendingHtlcs(state, HtlcDirection.OFFERED)
 			: 0;
-		const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+		const offeredMost = this.channelManager.maxAssetHtlcs();
 		if (offeredNow >= offeredMost) {
 			throw new AuxiliaryPaymentError(
 				'ASSET_HTLC_LIMIT_REACHED',
@@ -26058,6 +26078,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			});
 			policyCode = finalHop
 				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+				: TEMPORARY_CHANNEL_FAILURE;
+		} else if (profile?.overLimit) {
+			// The host takes fewer, or the channel had more before the rules. The
+			// sender may try again: a last hop says so of the node, not of a channel.
+			this.emitStructuredLog('htlc', 'refused_over_limit', {
+				channelId: channelId.toString('hex'),
+				htlcId: htlcId.toString(),
+				finalHop
+			});
+			policyCode = finalHop
+				? TEMPORARY_NODE_FAILURE
 				: TEMPORARY_CHANNEL_FAILURE;
 		} else if (
 			this.currentBlockHeight > 0 &&
@@ -35501,11 +35532,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (!this.finalRules) return undefined;
 		const out = id.toString('hex') + ':offered-';
 		return {
-			live: this.resolveNoDeadlineFeeRatePerVbyte(),
+			live: this.liveFeeRatePerVbyte(),
+			unpriced: this.unpricedBlocks,
 			wallet: this.fundingProvider,
 			sent: this.finalClaimsSent,
 			running: this.finalClaimCalls,
 			forwarded: (htlcId): boolean => this.forwardedHtlcs.has(out + htlcId),
+			waits: (output): void => {
+				if (this.finalClaimsUnpriced.has(output)) return;
+				this.finalClaimsUnpriced.add(output);
+				this.emitStructuredLog('channel', 'claim_waits_for_estimate', {
+					channelId: id.toString('hex'),
+					output
+				});
+			},
 			report: (error): void => this.reportProfileFault(id, error)
 		};
 	}
@@ -36414,7 +36454,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return 'the outgoing asset channel takes no new HTLC now';
 		}
 		const offeredNow = countPendingHtlcs(state, HtlcDirection.OFFERED);
-		const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+		const offeredMost = this.channelManager.maxAssetHtlcs();
 		if (offeredNow >= offeredMost) {
 			return `the node has ${offeredNow} asset HTLCs open on the outgoing channel and offers no more than ${offeredMost} at once`;
 		}
@@ -36598,7 +36638,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		if (!info) return PROFILE_FORWARD_TEXTS.takesNone;
 		const offeredNow = LightningNode.profileOffered(info);
-		const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+		const offeredMost = this.channelManager.maxAssetHtlcs();
 		if (offeredNow >= offeredMost)
 			return `the node has ${offeredNow} asset HTLCs open on the outgoing channel and offers no more than ${offeredMost} at once`;
 		const undelivered = info.undeliveredOutcomes ?? 0;
@@ -38285,7 +38325,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (!this.keepsFixedOutputFeeReserve()) return undefined;
 		let most: number;
 		try {
-			most = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+			most = this.channelManager.maxAssetHtlcs();
 		} catch {
 			return undefined;
 		}
@@ -46850,6 +46890,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Issue #2404: a resubscription hands the tip on again, which is no
 		// new height.
 		if (blockHeight !== this.heardBlockHeight) {
+			// The first one is where this run starts.
+			if (this.heardBlockHeight && this.finalRules)
+				this.unpricedBlocks =
+					this.liveFeeRatePerVbyte() === undefined
+						? this.unpricedBlocks + 1
+						: 0;
 			this.previousBlockHeight = this.heardBlockHeight;
 			this.heardBlockHeight = blockHeight;
 		}
@@ -47001,6 +47047,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** The estimate that private final channels go by: the one for 6 blocks. */
 	private lastFeeEstimate(): IFeeEstimate | null {
 		return this.feeEstimator?.lastEstimate?.(6) ?? null;
+	}
+
+	/**
+	 * The live rate in sat/vB, or undefined without a fresh estimate. A wallet
+	 * starts with numbers it makes up, which `lastEstimate` leaves out; an
+	 * estimator that does not have it counts from its first number.
+	 */
+	private liveFeeRatePerVbyte(): number | undefined {
+		if (!this.feeEstimator?.lastEstimate)
+			return Math.ceil(this.feeAdvisor.getCurrentRate()) || undefined;
+		const estimate = this.lastFeeEstimate();
+		return 'perKw' in usableEstimate(estimate, Date.now())
+			? Math.ceil(estimate!.satPerVbyte)
+			: undefined;
 	}
 
 	/**

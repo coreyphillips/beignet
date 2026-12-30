@@ -218,7 +218,7 @@ property IFinalOutputClaim.ownAssetPayout?: (spend: bitcoinjs-lib#Transaction) =
 property IFinalOutputClaim.paymentHash?: Buffer
 property IFinalOutputClaim.raise?: (spend: bitcoinjs-lib#Transaction, at: { sourceHeight: number; tip: number; }) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.received?: true
-property IFinalOutputClaim.recover?: (sponsored?: bitcoinjs-lib#Transaction) => Promise<bitcoinjs-lib#Transaction | null>
+property IFinalOutputClaim.recover?: (sponsored?: bitcoinjs-lib#Transaction, at?: { sourceHeight: number; tip: number; }) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.relativeDelay: number
 property IFinalOutputClaim.sponsor?: boolean
 property IFinalOutputClaim.sponsorRate?: (coins: number) => number
@@ -1766,7 +1766,7 @@ method channel.ChannelManager.assetPaymentsChannelInfo(channelId: Buffer): chann
 method channel.ChannelManager.assetPaymentsOffered(channelId: Buffer): { htlcs: { id: bigint; paymentHash: Buffer; amountMsat: bigint; cltvExpiry: number; }[]; nextLocalHtlcId: bigint; } | undefined
 method channel.ChannelManager.assetPaymentsOfferedEnd(channelId: Buffer, htlcId: bigint, paymentHash?: Buffer): { end: 'offered' | 'fulfil-undelivered' | 'fulfilled' | 'failed' | 'closed' | 'none' | 'timed-out'; preimage?: Buffer; } | undefined
 method channel.ChannelManager.assetPaymentsReceivedFulfilled(channelId: Buffer, htlcId: bigint, paymentHash: Buffer): boolean
-method channel.ChannelManager.assetPaymentsReceivedHtlc(channelId: Buffer, htlcId: bigint): { amountMsat: bigint; paymentHash: Buffer; cltvExpiry: number; allocations: channel.IAssetUpdateAmount[]; onion?: Buffer; hostRecord?: Buffer; resolved?: 'fulfill' | 'fail'; onChain?: true; } | undefined
+method channel.ChannelManager.assetPaymentsReceivedHtlc(channelId: Buffer, htlcId: bigint): { amountMsat: bigint; paymentHash: Buffer; cltvExpiry: number; allocations: channel.IAssetUpdateAmount[]; onion?: Buffer; hostRecord?: Buffer; resolved?: 'fulfill' | 'fail'; overLimit?: true; onChain?: true; } | undefined
 method channel.ChannelManager.assetPaymentsReceiving(channelId: Buffer): { now: boolean; later: boolean; maxHtlcs: number; } | undefined
 method channel.ChannelManager.attachToPeerManager(peerManager: transport.PeerManager): void
 method channel.ChannelManager.autoSignAndSendCommitment(channelId: Buffer): channel.ChannelResult
@@ -1877,6 +1877,7 @@ method channel.ChannelManager.listChannels(): channel.Channel[]
 method channel.ChannelManager.listTrustedPeers(): string[]
 method channel.ChannelManager.markChannelResolved(channelId: Buffer): boolean
 method channel.ChannelManager.markChannelRestoredFromDisk(channelId: Buffer): void
+method channel.ChannelManager.maxAssetHtlcs(): number
 method channel.ChannelManager.newChannelRefusal(): string | null
 get channel.ChannelManager.nextChannelIndex(): number
 set channel.ChannelManager.nextChannelIndex(value: number)

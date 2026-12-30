@@ -24,12 +24,12 @@ import { satPerVbyteToSatPerKw } from './types';
 import { isDustOutput } from './closing';
 import {
 	fundedClaim,
+	restingClaim,
 	risingClaim,
 	type ClaimFee,
 	type IFinalClaimRules,
 	type IRisingClaim
 } from './claim-raise';
-import { restFee } from './final-claim-fees';
 import type { IAuxiliaryDualFunding } from '../channel/asset-opening-provider';
 import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import {
@@ -65,7 +65,10 @@ export interface IFinalOutputClaim {
 	/** Absent when the output is uneconomic at the current rate but its spend still settles a payment. */
 	tx: Transaction | null;
 	/** Builds an asset-preserving payout only once the exact outpoint is spendable. */
-	recover?: (sponsored?: Transaction) => Promise<Transaction | null>;
+	recover?: (
+		sponsored?: Transaction,
+		at?: { sourceHeight: number; tip: number }
+	) => Promise<Transaction | null>;
 	/** Asset HTLC proofs must bind a confirmed block and its observed parent. */
 	confirmedOnly?: boolean;
 	/** The reconstructed local balance output of a dual-funded asset opening. */
@@ -109,7 +112,8 @@ export interface IFinalOutputClaim {
 	) => Promise<Transaction | null>;
 	/**
 	 * Under mainnet's rules, the claim to send while its output is unspent, at
-	 * the rate it has reached, in place of `tx`; null where none is worth it.
+	 * the rate it has reached, in place of `tx`; null where none is worth it,
+	 * and while one without a deadline waits for an estimate.
 	 */
 	bid?: (at: {
 		sourceHeight: number;
@@ -633,31 +637,34 @@ export function finalOpeningOutputClaims(
 	const index = (script: Buffer): number =>
 		parent.outs.findIndex((out) => out.script.equals(script));
 	const mine = index(local ? toLocal.output : toRemote.output);
-	const rest = restRate(parent, mine, feeRate, rules);
 	if (local)
 		add(
-			finalLeafClaim(
-				parent,
-				mine,
-				toLocal.output,
-				toLocal.delay,
-				delayedKey,
-				destination,
-				rest,
-				view.toSelfDelay
+			resting(parent, mine, feeRate, rules, (rest) =>
+				finalLeafClaim(
+					parent,
+					mine,
+					toLocal.output,
+					toLocal.delay,
+					delayedKey,
+					destination,
+					rest,
+					view.toSelfDelay
+				)
 			)
 		);
 	else {
 		add(
-			finalLeafClaim(
-				parent,
-				mine,
-				toRemote.output,
-				toRemote.spend,
-				keys.paymentBasepointSecret,
-				destination,
-				rest,
-				1
+			resting(parent, mine, feeRate, rules, (rest) =>
+				finalLeafClaim(
+					parent,
+					mine,
+					toRemote.output,
+					toRemote.spend,
+					keys.paymentBasepointSecret,
+					destination,
+					rest,
+					1
+				)
 			)
 		);
 		if (revoked)
@@ -718,17 +725,18 @@ export function finalOpeningOutputClaims(
 	return claims;
 }
 
-/** What an output without a deadline pays: `rate`, or under mainnet's rules the live rate (#2442). */
-export function restRate(
+/**
+ * The claim that `make` builds of an output without a deadline: at `rate`, or
+ * under mainnet's rules at the live rate, once there is one (#2442).
+ */
+export function resting(
 	source: Transaction,
 	index: number,
 	rate: number,
-	rules: IFinalClaimRules | undefined
-): number | ClaimFee {
-	const value = source.outs[index]?.value ?? 0;
-	return rules
-		? (vsize): number | undefined => restFee(value, rules.live, vsize)
-		: rate;
+	rules: IFinalClaimRules | undefined,
+	make: (fee: number | ClaimFee) => IFinalOutputClaim | null
+): IFinalOutputClaim | null {
+	return rules ? restingClaim(rules, source, index, make) : make(rate);
 }
 
 /** The claim that `make` builds, under mainnet's rules one that rises while it waits. */
@@ -831,6 +839,8 @@ export function finalHtlcClaim(params: {
 		storage: IFinalOpeningRuntime['storage'];
 		id: string;
 	};
+	/** What the output of this side's own second-level transaction pays on an asset channel under them. */
+	delayedRate?: number;
 }): IFinalOutputClaim | null {
 	const {
 		h,
@@ -847,7 +857,8 @@ export function finalHtlcClaim(params: {
 		toSelfDelay,
 		whole = false,
 		keepSecondLevel = false,
-		mainnet
+		mainnet,
+		delayedRate = feeRate
 	} = params;
 	const { outputIndex, htlc, tree } = h;
 	const offered = htlc.offeredBy === 'local';
@@ -963,18 +974,20 @@ export function finalHtlcClaim(params: {
 								height
 							)
 				  )
-				: finalLeafClaim(
-						spender,
-						inputIndex,
-						second.output,
-						second.delay,
-						delayedKey,
-						destination,
-						restRate(spender, inputIndex, feeRate, mainnet?.rules),
-						toSelfDelay,
-						0,
-						[],
-						whole
+				: resting(spender, inputIndex, delayedRate, mainnet?.rules, (rest) =>
+						finalLeafClaim(
+							spender,
+							inputIndex,
+							second.output,
+							second.delay,
+							delayedKey,
+							destination,
+							rest,
+							toSelfDelay,
+							0,
+							[],
+							whole
+						)
 				  );
 			// #2360: the watcher builds nothing for it, and a recovered close
 			// waits for its spend.

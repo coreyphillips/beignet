@@ -737,6 +737,25 @@ export function assetUpdateReceivedHtlc(
 	};
 }
 
+/**
+ * How many of the peer's HTLCs before `htlcId` the latest acknowledged state
+ * still holds, without those that this side has failed. They only get fewer.
+ */
+export function assetUpdateTakenBefore(
+	{
+		head,
+		ownResolutions
+	}: Pick<ReturnType<typeof assetUpdateOutbox>, 'head' | 'ownResolutions'>,
+	htlcId: bigint
+): number {
+	return (head.committed?.htlcs ?? []).filter(
+		(h): boolean =>
+			h.offeredBy === 'peer' &&
+			BigInt(h.id) < htlcId &&
+			(ownResolutions.get('peer/' + h.id)?.kind ?? 'fulfill') === 'fulfill'
+	).length;
+}
+
 /** One HTLC of a channel of the private splice profile as the node reads it (#2187 Step 4a, section 1). */
 export interface IAssetUpdateViewHtlc {
 	id: bigint;

@@ -46,12 +46,21 @@ export interface IFinalWalletNetwork {
 	 * Under mainnet's rules, the most that the fee wallet's coins pay for the
 	 * way out of an asset channel, whose payments have no worth in sats here:
 	 * `claim` sats for one claim with its raises, and for all of them and the
-	 * commitment's child together `payment` more for each payment open in it.
+	 * commitment's child together `payment` more for each payment open in it, up
+	 * to `channel`.
 	 */
-	readonly assetFeeCaps?: { readonly claim: number; readonly payment: number };
+	readonly assetFeeCaps?: {
+		readonly claim: number;
+		readonly payment: number;
+		readonly channel: number;
+	};
 }
 
-const ASSET_FEE_CAPS = Object.freeze({ claim: 25_000, payment: 15_000 });
+const ASSET_FEE_CAPS = Object.freeze({
+	claim: 25_000,
+	payment: 15_000,
+	channel: 265_000
+});
 
 /** The target of every regtest header. */
 export const REGTEST_HEADER_TARGET = 0x207fffff;
@@ -218,6 +227,17 @@ const rulesTurnedOn = (holder?: object): boolean =>
  */
 export function underMainnetRules(holder?: object): boolean {
 	return finalNetworkOf(holder) !== REGTEST || rulesTurnedOn(holder);
+}
+
+/**
+ * Under mainnet's rules, the most payments that each side of an asset channel
+ * may have open, so that each has its part of what the wallet's coins pay.
+ */
+export function mostAssetPayments(store: object): number {
+	const caps = finalNetworkOf(store).assetFeeCaps;
+	return caps && underMainnetRules(store)
+		? Math.floor((caps.channel - caps.claim) / caps.payment / 2)
+		: Infinity;
 }
 
 /** Give a wallet's chain backend the network and the rules of its store, so the two cannot disagree. */

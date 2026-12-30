@@ -33,6 +33,7 @@ import {
 import { AssetUpdateFundingBusy } from './asset-splice-update-ledger';
 import { completeAssetOpeningHost } from './asset-opening-coordinator';
 import { completeAssetSpliceHost } from './asset-splice-transport';
+import { mostAssetPayments } from '../storage/final-wallet-network';
 import type { IAuxiliaryDualFunding } from './asset-opening-provider';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
@@ -565,6 +566,19 @@ export class AssetSpliceUpdateTransport {
 						!(!p.originalInitiator && !origin && existing.version === 2)))
 			)
 				throw Error('Another asset update has priority at this height');
+			// Under mainnet's rules no commitment holds more payments than the
+			// wallet's coins can claim, not even until this side has failed them:
+			// the peer can publish it once it is revoked. A peer under the same
+			// rules never offers so many.
+			const most = mostAssetPayments(this.runtime.storage);
+			if (
+				!origin &&
+				batch.peerHtlcs > most &&
+				changes.some((c): boolean => c.kind === 'add')
+			)
+				throw new AssetUpdateRefused(
+					`The round would leave ${batch.peerHtlcs} asset HTLCs of its sender open, and this wallet takes ${most} at most`
+				);
 			// The host judges each new attempt before its record (#2187 Step 3a, section 2).
 			batch.check(this.host);
 			this.runtime.storage.appendAssetSpliceEvent(
