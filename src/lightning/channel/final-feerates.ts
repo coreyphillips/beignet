@@ -18,8 +18,8 @@ import { calculateCommitmentFee } from './commitment-builder';
 
 /** 10 sat/vB: a child pays for a commitment that needs more. */
 export const MAX_COMMITMENT_FEERATE = 2_500;
-/** 500 sat/vB, the most an opening's funding takes from an estimate by itself. */
-const MAX_ESTIMATED_FUNDING_FEERATE = 125_000;
+/** 500 sat/vB, the most an opening's funding takes from an estimate by itself, and a claim at all. */
+export const MAX_ESTIMATED_FUNDING_FEERATE = 125_000;
 /** 1,000 sat/vB, the most a caller may name for it. */
 const MAX_NAMED_FUNDING_FEERATE = 250_000;
 /** The most an acceptor takes for the commitment, the ceiling update_fee has. */

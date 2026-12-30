@@ -768,7 +768,7 @@ method SqliteStorage.finalPeerSimpleShutdownReceived(id: string): boolean
 method SqliteStorage.finalSimpleCloseLocked(id: string): boolean
 method SqliteStorage.finalSimpleCloseStarted(id: string): boolean
 method SqliteStorage.finalSimpleCloseStep(id: string, root: bip32#BIP32Interface, request: IFinalCloseRequest): ReturnType<typeof driveFinalSimpleClose>
-method SqliteStorage.finalSimpleCloseTransactions(id: string): Buffer[]
+method SqliteStorage.finalSimpleCloseTransactions(id: string, newest?: boolean): Buffer[]
 method SqliteStorage.finalSpliceSession(id: string, root: bip32#BIP32Interface): FinalSpliceSession
 method SqliteStorage.finalSponsoredClaim(channelId: string, template: string, signed?: string): Buffer | null
 method SqliteStorage.finalUpdateReestablish(id: string, root: bip32#BIP32Interface): { nextLocalNonces: { fundingTxid: Buffer; nonce: Buffer; }[]; channelId: Buffer; nextCommitmentNumber: bigint; nextRevocationNumber: bigint; yourLastPerCommitmentSecret: Buffer; myCurrentPerCommitmentPoint: Buffer; }

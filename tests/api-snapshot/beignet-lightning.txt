@@ -162,6 +162,12 @@ unexported interface IFinalFeerate
 property IFinalFeerate.channelId: string
 property IFinalFeerate.feeratePerKw: number
 property IFinalFeerate.highestFeeratePerKw?: number
+unexported interface IFinalFundingRead
+property IFinalFundingRead.known?: boolean
+property IFinalFundingRead.outputIndex: number
+property IFinalFundingRead.spentBy?: { txid: string; height: number; }
+property IFinalFundingRead.txid: string
+property IFinalFundingRead.unspent?: number
 unexported interface IFinalFundingReference
 property IFinalFundingReference.fundingOutputIndex: number
 property IFinalFundingReference.fundingTxHex: string
@@ -198,6 +204,7 @@ unexported interface IFinalOutputClaim
 property IFinalOutputClaim.absoluteHeight: number
 property IFinalOutputClaim.anchor?: (at: { tip: number; fundingValue: number; }) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.assetBalanceOutput?: boolean
+property IFinalOutputClaim.bid?: (at: { sourceHeight: number; tip: number; }) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.child?: (tx: bitcoinjs-lib#Transaction, inputIndex: number) => IFinalOutputClaim | null
 property IFinalOutputClaim.confirmAssetPayout?: (spend: bitcoinjs-lib#Transaction) => Promise<boolean>
 property IFinalOutputClaim.confirmedOnly?: boolean
@@ -214,6 +221,7 @@ property IFinalOutputClaim.received?: true
 property IFinalOutputClaim.recover?: (sponsored?: bitcoinjs-lib#Transaction) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.relativeDelay: number
 property IFinalOutputClaim.sponsor?: boolean
+property IFinalOutputClaim.sponsorRate?: (coins: number) => number
 property IFinalOutputClaim.tx: bitcoinjs-lib#Transaction | null
 unexported interface IFinalSpliceCandidate
 property IFinalSpliceCandidate.digest: Buffer
@@ -1035,6 +1043,10 @@ method chain.IChainWatcherChannelManager.assetOpeningAnchor?(id: string, txid?: 
 method chain.IChainWatcherChannelManager.beginFinalFundingObservation?(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
 method chain.IChainWatcherChannelManager.conversionLeftOutAfter?(id: string, txid: string, tip: number): boolean
 method chain.IChainWatcherChannelManager.endAssetAnchorGroups?(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
+method chain.IChainWatcherChannelManager.finalCloseHeight?(id: string): number | undefined
+method chain.IChainWatcherChannelManager.finalEndings?(id: string, outpoint: string): bitcoinjs-lib#Transaction[]
+method chain.IChainWatcherChannelManager.finalResends?(id: string, reads: readonly IFinalFundingRead[]): Buffer[]
+method chain.IChainWatcherChannelManager.finalRules?(): boolean
 method chain.IChainWatcherChannelManager.finalSpliceParent?(id: string, txid: string): IFinalFundingReference | undefined
 method chain.IChainWatcherChannelManager.forgetFinalFundingConfirmation?(id: Buffer, txid?: string): void
 method chain.IChainWatcherChannelManager.fundingLineageSpend?(channelIdHex: string, spent: { txid: string; outputIndex: number; }, spendingTxid: string): boolean
@@ -1048,6 +1060,7 @@ method chain.IChainWatcherChannelManager.hasAssetSpliceWatch?(id: string, txid: 
 method chain.IChainWatcherChannelManager.hasConversionLock?(id: string, txid: string): boolean
 method chain.IChainWatcherChannelManager.isAssetSpliceSuccessor?(id: string, txid: string, parentOutpoint: string): boolean
 method chain.IChainWatcherChannelManager.listChannels(): channel.Channel[]
+method chain.IChainWatcherChannelManager.noteFinalFundingRead?(id: string, txid: string, unspent?: boolean): void
 method chain.IChainWatcherChannelManager.observeAssetCloseRecovered?(id: Buffer, close: bitcoinjs-lib#Transaction): boolean
 method chain.IChainWatcherChannelManager.observeAssetFundingBroadcast?(txid: string, raw: Buffer): void
 method chain.IChainWatcherChannelManager.observeAssetOpeningAnchor?(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void
@@ -1073,7 +1086,7 @@ property chain.IChainWatcherConfig.finalPreimage?: (hash: Buffer, preimage: Buff
 property chain.IChainWatcherConfig.finalTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void
 property chain.IChainWatcherConfig.getSweepFeeRatePerVbyte?: () => number
 property chain.IChainWatcherConfig.missingDebounceMs?: number
-property chain.IChainWatcherConfig.sponsorFinalClaim?: (id: Buffer, tx: bitcoinjs-lib#Transaction, rate: number) => Promise<bitcoinjs-lib#Transaction>
+property chain.IChainWatcherConfig.sponsorFinalClaim?: (id: Buffer, tx: bitcoinjs-lib#Transaction, rate: number, rateWith?: (coins: number) => number) => Promise<bitcoinjs-lib#Transaction>
 interface chain.IChannelFullyResolvedChainAction
 property chain.IChannelFullyResolvedChainAction.channelId: Buffer
 property chain.IChannelFullyResolvedChainAction.type: chain.ChainActionType.CHANNEL_FULLY_RESOLVED
@@ -1339,6 +1352,7 @@ const chain.fixedOutputFeeWaitMakesDeadline: (blockHeight: number, deadlineHeigh
 function chain.fixedOutputHtlcFeeActionId(channelId: Buffer, txid: string, outputIndex: number): string
 function chain.isDustOutput(scriptPubkey: Buffer, amountSat: bigint): boolean
 function chain.isOpReturnScript(scriptPubkey: Buffer): boolean
+function chain.leastClaimedOutput(store: object, script: Buffer, own: boolean, satPerVbyte?: number): number
 function chain.matchRevokedHtlcSnapshotOutputs(state: channel.IChannelState, commitmentNumber: bigint, revokedTx: bitcoinjs-lib#Transaction, network?: bitcoinjs-lib#Network): Map<number, chain.IRevokedHtlcSnapshotOutput>
 function chain.minRelayFeeForWeight(weightUnits: number | bigint): bigint
 function chain.parseFixedOutputHtlcFeeActionId(value: string): { channelId: Buffer; txid: string; outputIndex: number; } | undefined
@@ -1768,7 +1782,7 @@ method channel.ChannelManager.canOpenZeroConfTo(pubkeyHex: string): boolean
 method channel.ChannelManager.cancelConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<Omit<channel.IConversionCancelResult, 'broadcastOk' | 'broadcastError'>>
 get channel.ChannelManager.channelIndexTipFloorArmed(): boolean
 method channel.ChannelManager.channelsAwaitingDurability(): Set<string>
-method channel.ChannelManager.checkFinalHtlcDeadlines(height: number, claimMargin: number, offeredGrace: number, owedPreimage?: (id: string, htlcId: bigint, hash: Buffer) => Buffer | undefined, profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean): void
+method channel.ChannelManager.checkFinalHtlcDeadlines(height: number, claimMargin: number, offeredGrace: number, owedPreimage?: (id: string, htlcId: bigint, hash: Buffer) => Buffer | undefined, profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean, only?: { id: string; early: boolean; }): void
 method channel.ChannelManager.closeFforEpoch(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.conversionLeftOutAfter(id: string, txid: string, tip: number): boolean
 method channel.ChannelManager.countChannelsWithPeer(pubkey: string): number
@@ -1791,6 +1805,8 @@ method channel.ChannelManager.fforSetupTimeout(channelId: Buffer): channel.Chann
 method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
+method channel.ChannelManager.finalCloseHeight(id: string): number | undefined
+method channel.ChannelManager.finalEndings(id: string, outpoint: string): bitcoinjs-lib#Transaction[]
 method channel.ChannelManager.finalFeerates(only?: string): IFinalFeerate[]
 method channel.ChannelManager.finalFulfilUndelivered(id: string, htlcId: bigint): boolean
 method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined
@@ -1799,6 +1815,8 @@ method channel.ChannelManager.finalOpeningInfo(id?: Buffer): node.IChannelInfo[]
 method channel.ChannelManager.finalOpeningPeers(): string[]
 method channel.ChannelManager.finalReceivedHtlc(id: Buffer, htlcId: bigint): channel.IHtlcEntry | undefined
 method channel.ChannelManager.finalRemoteHtlcMinimum(id: Buffer): bigint
+method channel.ChannelManager.finalResends(id: string, reads: readonly IFinalFundingRead[]): Buffer[]
+method channel.ChannelManager.finalRules(): boolean
 method channel.ChannelManager.finalSpliceDust(id: string): bigint
 method channel.ChannelManager.finalSpliceParent(id: string, txid: string): IFinalFundingReference | undefined
 method channel.ChannelManager.finalSpliceQuiescent(id: string): boolean
@@ -1860,6 +1878,7 @@ method channel.ChannelManager.markChannelRestoredFromDisk(channelId: Buffer): vo
 method channel.ChannelManager.newChannelRefusal(): string | null
 get channel.ChannelManager.nextChannelIndex(): number
 set channel.ChannelManager.nextChannelIndex(value: number)
+method channel.ChannelManager.noteFinalFundingRead(id: string, txid: string, unspent?: boolean): void
 method channel.ChannelManager.observeAssetCloseRecovered(id: Buffer, close: bitcoinjs-lib#Transaction): boolean
 method channel.ChannelManager.observeAssetFundingBroadcast(txid: string, raw: Buffer): void
 method channel.ChannelManager.observeAssetOpeningAnchor(id: string, atDepth: boolean, observed?: bitcoinjs-lib#Transaction, height?: number): void

@@ -55,6 +55,8 @@ const FACTS: Record<
 		electrum: string;
 		/** The easiest target of a header, in compact form; none where headers have no rule. */
 		floor?: number;
+		/** What an asset channel's way out may take of the wallet's coins, in sats. */
+		caps?: { claim: number; payment: number };
 	}
 > = {
 	regtest: {
@@ -63,7 +65,8 @@ const FACTS: Record<
 		chainHash:
 			'06226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f',
 		electrum: 'bitcoinRegtest',
-		floor: 0x207fffff
+		floor: 0x207fffff,
+		caps: { claim: 25_000, payment: 15_000 }
 	},
 	mainnet: {
 		network: Network.MAINNET,
@@ -71,7 +74,8 @@ const FACTS: Record<
 		chainHash:
 			'6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000',
 		electrum: 'bitcoin',
-		floor: 0x1711c6d0
+		floor: 0x1711c6d0,
+		caps: { claim: 25_000, payment: 15_000 }
 	},
 	testnet: {
 		network: Network.TESTNET,
@@ -124,7 +128,8 @@ describe('The network of a final wallet', function () {
 		const { finalNetworkNamed } = records();
 		for (const name of NAMES) {
 			const record = finalNetworkNamed(name)!;
-			const { network, coinType, chainHash, electrum, floor } = FACTS[name];
+			const { network, coinType, chainHash, electrum, floor, caps } =
+				FACTS[name];
 			expect(
 				{ ...record, chainHash: record.chainHash.toString('hex') },
 				name
@@ -134,7 +139,8 @@ describe('The network of a final wallet', function () {
 				coinType,
 				chainHash,
 				electrumNetwork: electrum,
-				...(floor && { headerFloor: floor })
+				...(floor && { headerFloor: floor }),
+				...(caps && { assetFeeCaps: caps })
 			});
 			expect(Object.isFrozen(record), name).to.equal(true);
 		}

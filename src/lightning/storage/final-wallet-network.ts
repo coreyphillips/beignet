@@ -42,7 +42,16 @@ export interface IFinalWalletNetwork {
 	 * headers, so that no funding is proved there.
 	 */
 	readonly headerFloor?: number;
+	/**
+	 * Under mainnet's rules, the most that the fee wallet's coins pay for the
+	 * way out of an asset channel, whose payments have no worth in sats here:
+	 * `claim` sats for one claim with its raises, and for all of them and the
+	 * commitment's child together `payment` more for each payment open in it.
+	 */
+	readonly assetFeeCaps?: { readonly claim: number; readonly payment: number };
 }
+
+const ASSET_FEE_CAPS = Object.freeze({ claim: 25_000, payment: 15_000 });
 
 /** The target of every regtest header. */
 export const REGTEST_HEADER_TARGET = 0x207fffff;
@@ -68,7 +77,8 @@ const REGTEST: IFinalWalletNetwork = Object.freeze({
 	chainHash: REGTEST_CHAIN_HASH,
 	coinType: LnCoinType.REGTEST,
 	electrumNetwork: 'bitcoinRegtest',
-	headerFloor: REGTEST_HEADER_TARGET
+	headerFloor: REGTEST_HEADER_TARGET,
+	assetFeeCaps: ASSET_FEE_CAPS
 });
 const MAINNET: IFinalWalletNetwork = Object.freeze({
 	name: 'mainnet',
@@ -76,7 +86,8 @@ const MAINNET: IFinalWalletNetwork = Object.freeze({
 	chainHash: BITCOIN_CHAIN_HASH,
 	coinType: LnCoinType.BITCOIN,
 	electrumNetwork: 'bitcoin',
-	headerFloor: MAINNET_HEADER_FLOOR
+	headerFloor: MAINNET_HEADER_FLOOR,
+	assetFeeCaps: ASSET_FEE_CAPS
 });
 const NETWORKS: readonly IFinalWalletNetwork[] = [
 	REGTEST,

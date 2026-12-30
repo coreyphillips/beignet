@@ -24,6 +24,7 @@ import {
 	assetHtlcRaiseTarget,
 	type IProfileClaims
 } from './asset-htlc-claims';
+import { mostAtRate } from './final-claim-fees';
 import type { IFinalOutputClaim } from './final-output-claims';
 
 type Match = ReturnType<typeof matchedAssetPayoutViews>[number];
@@ -62,6 +63,8 @@ export function assetAnchorClaim(o: {
 	rate: number;
 	payments: IProfileClaims;
 	claims: readonly IFinalOutputClaim[];
+	/** Under mainnet's rules: see `assetClaimBudget`. */
+	budget?: (txid: string) => number;
 }): IFinalOutputClaim | undefined {
 	const { storage, id, parent, match, keys, payments } = o;
 	const { view } = match;
@@ -274,7 +277,13 @@ export function assetAnchorClaim(o: {
 			for (const input of top?.ins.slice(1) ?? [])
 				add(await named(input, spentBy));
 		let script = top ? Buffer.from(top.outs[0].script) : P2WPKH_PLACEHOLDER;
-		const make = (): { tx: Transaction; value: number } => {
+		const make = (): {
+			tx: Transaction;
+			value: number;
+			/** What the child itself pays, in sat/vB. */
+			rate: number;
+			atCap: boolean;
+		} => {
 			const tx = new Transaction();
 			tx.version = 2;
 			tx.locktime = tip;
@@ -290,20 +299,28 @@ export function assetAnchorClaim(o: {
 			coins.forEach((_, n): void =>
 				tx.setWitness(n + 1, [Buffer.alloc(72), Buffer.alloc(33)])
 			);
-			const fee = assetHtlcChildFee({
-				target,
-				claimFee,
-				claimVsize,
-				vsize: tx.virtualSize(),
-				children: recorded
-			});
+			const vsize = tx.virtualSize();
+			const at = (rate: number): number =>
+				assetHtlcChildFee({
+					target: rate,
+					claimFee,
+					claimVsize,
+					vsize,
+					children: recorded
+				});
+			const most = o.budget
+				? mostAtRate(o.budget(txid), claimVsize + vsize)
+				: Infinity;
+			const fee = Math.min(at(target), most);
 			tx.ins.forEach((_, n): void => tx.setWitness(n, []));
 			return {
 				tx,
 				value:
 					out.value +
 					coins.reduce((a, c): number => a + Number(c.value), 0) -
-					fee
+					fee,
+				rate: fee / vsize,
+				atCap: most < at(0)
 			};
 		};
 		const dust = (value: number): boolean =>
@@ -338,11 +355,12 @@ export function assetAnchorClaim(o: {
 			}
 			built = make();
 		}
+		if (built.atCap) return resend;
 		if (dust(built.value)) {
 			try {
 				const chosen = await wallet.selectFeeBumpInputs(
 					BigInt(Math.max(1, -built.value)),
-					satPerVbyteToSatPerKw(target),
+					satPerVbyteToSatPerKw(Math.min(target, built.rate)),
 					// 3.4: child 0 takes kept coins first (the owner's order), a
 					// re-bid free coins only.
 					{ confirmedOnly: true, sponsorCoins: kids.length ? 'never' : 'first' }
@@ -353,6 +371,7 @@ export function assetAnchorClaim(o: {
 				throw waits(reason(e));
 			}
 			built = make();
+			if (built.atCap) return resend;
 			if (dust(built.value)) throw waits(ASSET_HTLC_CLAIM_TEXTS.change);
 		}
 		// 3.5: each coin signed by its signer, then the anchor by the key

@@ -4,7 +4,13 @@ import {
 	ownAssetPayout,
 	retainAssetPayout
 } from './asset-payout-receipt';
-import { assetHtlcClaims, type IProfileClaims } from './asset-htlc-claims';
+import {
+	assetClaimBudget,
+	assetHtlcClaims,
+	type IProfileClaims
+} from './asset-htlc-claims';
+import type { ClaimFee, IFinalClaimRules } from './claim-raise';
+import { cappedClaimRate, restFee } from './final-claim-fees';
 import { assetAnchorClaim } from './asset-anchor-child';
 import { markAssetCloseBuild } from './asset-close-recovery';
 import { ecc } from '../../utils/ecc';
@@ -37,8 +43,33 @@ import { MAX_STANDARD_TX_WEIGHT } from '../interactive-tx/validation';
 import {
 	finalLeafClaim,
 	type IFinalOutputClaim,
-	recordedChannelType
+	recordedChannelType,
+	restRate,
+	rising
 } from './final-output-claims';
+
+/** What the wallet host's payout of a balance weighs at most, in vB: one input, one output. */
+const PAYOUT_VBYTES = 155;
+/** What it leaves in that output at least, in sats. */
+const PAYOUT_DUST = 330;
+
+/**
+ * The rate at which the wallet host pays a balance of `value` sats out. Under
+ * mainnet's rules this side's own goes at the live rate, or waits (undefined),
+ * and one that the peer revoked at the deadline `rate`. That one may take all
+ * the sats: what the asset with them is worth is not known here.
+ */
+function payoutRate(
+	value: number,
+	rate: number,
+	rules: IFinalClaimRules | undefined,
+	penalty: boolean
+): number | undefined {
+	if (!rules) return rate;
+	if (penalty) return cappedClaimRate(rate, value - PAYOUT_DUST, PAYOUT_VBYTES);
+	const fee = restFee(value, rules.live, PAYOUT_VBYTES);
+	return fee === undefined ? undefined : fee / PAYOUT_VBYTES;
+}
 
 /** Identify the wallet's output by reconstructing the complete signed commitment and its tree. */
 export function assetOpeningOutputClaims(
@@ -51,7 +82,8 @@ export function assetOpeningOutputClaims(
 	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
 	branch?: IFinalChannelFunding,
 	/** The private splice profile's claim rules (#2187 Step 6a, section 3). */
-	payments?: IProfileClaims
+	payments?: IProfileClaims,
+	rules?: IFinalClaimRules
 ): IFinalOutputClaim[] {
 	const { storage, root } = runtime,
 		id = channelId.toString('hex');
@@ -175,16 +207,35 @@ export function assetOpeningOutputClaims(
 				assetBalanceOutput: true
 			};
 			if (!aux) {
-				const claim = finalLeafClaim(
-					parent,
-					outputIndex,
-					output,
-					leaf,
-					secret,
-					destination,
-					feeRate,
-					delay
-				);
+				const make = (
+					fee: number | ClaimFee,
+					height?: number
+				): IFinalOutputClaim | null =>
+					finalLeafClaim(
+						parent,
+						outputIndex,
+						output,
+						leaf,
+						secret,
+						destination,
+						fee,
+						delay,
+						height
+					);
+				// The peer can take a revoked one back once its own delay is over.
+				const claim = penalty
+					? rising(
+							{
+								rules,
+								rate: feeRate,
+								source: parent,
+								index: outputIndex,
+								kind: 'second_level_revocation',
+								toSelfDelay: view.toSelfDelay
+							},
+							make
+					  )
+					: make(restRate(parent, outputIndex, feeRate, rules));
 				return [
 					{
 						...balanceOutput,
@@ -237,6 +288,13 @@ export function assetOpeningOutputClaims(
 			const recover = async (): Promise<Transaction | null> => {
 				const cached = retained();
 				if (cached) return Transaction.fromBuffer(cached);
+				const satPerVbyte = payoutRate(
+					parent.outs[outputIndex].value,
+					feeRate,
+					rules,
+					penalty
+				);
+				if (satPerVbyte === undefined) return null;
 				let authorized:
 						| { txid: string; index: number; stack: Buffer[] }
 						| undefined,
@@ -341,7 +399,7 @@ export function assetOpeningOutputClaims(
 						parent: detached(parent),
 						outputIndex,
 						delay,
-						feeRate,
+						feeRate: satPerVbyte,
 						fundingProofs: Buffer.from(fundingProofs, 'hex'),
 						exitProofs: Buffer.from(exitProofs, 'hex'),
 						...(splice && { splice: { ...splice } }),
@@ -419,6 +477,8 @@ export function assetOpeningOutputClaims(
 			return [{ ...claim, recover }];
 		}
 	);
+	const budget =
+		rules && assetClaimBudget(storage, id, parent.getId(), view.htlcs.length);
 	const htlcs = assetHtlcClaims(
 		runtime,
 		id,
@@ -428,7 +488,8 @@ export function assetOpeningOutputClaims(
 		match,
 		provider,
 		trimmed,
-		payments
+		payments,
+		budget
 	);
 	// #2187 Step 6c4 (1.1): this node's anchor, after the HTLC claims whose
 	// `need` it reads.
@@ -442,7 +503,8 @@ export function assetOpeningOutputClaims(
 					keys,
 					rate: feeRate,
 					payments,
-					claims: htlcs
+					claims: htlcs,
+					budget
 			  })
 			: undefined;
 	const built = balances.concat(htlcs, anchor ? [anchor] : []);

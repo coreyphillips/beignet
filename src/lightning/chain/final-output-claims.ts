@@ -22,6 +22,14 @@ import type { IFundingProvider } from '../node/types';
 import { attachFeeInputsToZeroFeeHtlcTx } from './sweep';
 import { satPerVbyteToSatPerKw } from './types';
 import { isDustOutput } from './closing';
+import {
+	fundedClaim,
+	risingClaim,
+	type ClaimFee,
+	type IFinalClaimRules,
+	type IRisingClaim
+} from './claim-raise';
+import { restFee } from './final-claim-fees';
 import type { IAuxiliaryDualFunding } from '../channel/asset-opening-provider';
 import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import {
@@ -73,6 +81,8 @@ export interface IFinalOutputClaim {
 	 */
 	ownAssetPayout?: (spend: Transaction) => boolean | undefined;
 	sponsor?: boolean;
+	/** What the wallet's coins pay for it, by their number, in place of the pass's rate. */
+	sponsorRate?: (coins: number) => number;
 	paymentHash?: Buffer;
 	htlcId?: bigint;
 	/** The depth at which a spend of this offered asset HTLC's output that shows no preimage ends it failed (#2187 Step 6a). */
@@ -90,12 +100,21 @@ export interface IFinalOutputClaim {
 	 * (#2187 Step 6b2): given the claim as the watcher reads it from the
 	 * output's history, the height of the output's transaction and the tip,
 	 * the wallet child of the claim's change to broadcast, or null. Called
-	 * only for a spend at height 0 or below.
+	 * only for a spend at height 0 or below. A claim with `bid` that pays
+	 * from its own output gives its replacement.
 	 */
 	raise?: (
 		spend: Transaction,
 		at: { sourceHeight: number; tip: number }
 	) => Promise<Transaction | null>;
+	/**
+	 * Under mainnet's rules, the claim to send while its output is unspent, at
+	 * the rate it has reached, in place of `tx`; null where none is worth it.
+	 */
+	bid?: (at: {
+		sourceHeight: number;
+		tip: number;
+	}) => Promise<Transaction | null>;
 	child?: (tx: Transaction, inputIndex: number) => IFinalOutputClaim | null;
 	/**
 	 * The coins this claim of the private splice profile may still take
@@ -124,6 +143,15 @@ export interface IFinalOutputClaim {
 	}) => Promise<Transaction | null>;
 }
 
+/** What is left of `value` at a rate in sat/vB or by a fee of its own, or no safe number. */
+const lessFee = (
+	value: number,
+	fee: number | ClaimFee,
+	vsize: number
+): number =>
+	value -
+	(typeof fee === 'number' ? Math.ceil(vsize * fee) : fee(vsize) ?? Infinity);
+
 /**
  * Price the exact witness and destination before signing a wallet-owned
  * leaf. With `whole` (#2187 Step 6b, section 2.1) an output that cannot pay
@@ -137,7 +165,7 @@ export function finalLeafClaim(
 	leaf: ITaprootLeafSpend,
 	privateKey: Buffer,
 	destination: Buffer,
-	feeRate: number,
+	feeRate: number | ClaimFee,
 	delay: number,
 	height = 0,
 	stack: Buffer[] = [],
@@ -146,8 +174,7 @@ export function finalLeafClaim(
 	const output = parent.outs[index];
 	if (
 		!output?.script.equals(outputScript) ||
-		!Number.isFinite(feeRate) ||
-		feeRate <= 0
+		(typeof feeRate === 'number' && !(Number.isFinite(feeRate) && feeRate > 0))
 	)
 		return null;
 	const tx = new Transaction();
@@ -157,7 +184,7 @@ export function finalLeafClaim(
 	tx.addOutput(destination, output.value);
 	const tail = [...stack, leaf.script, leaf.controlBlock];
 	tx.setWitness(0, [Buffer.alloc(64), ...tail]);
-	const amount = output.value - Math.ceil(tx.virtualSize() * feeRate);
+	const amount = lessFee(output.value, feeRate, tx.virtualSize());
 	if (
 		!Number.isSafeInteger(amount) ||
 		amount <= 0 ||
@@ -191,17 +218,19 @@ function keyPathClaim(
 	output: { output: Buffer; merkleRoot: Buffer },
 	secret: Buffer,
 	destination: Buffer,
-	feeRate: number,
-	whole = false
+	feeRate: number | ClaimFee,
+	whole = false,
+	height = 0
 ): IFinalOutputClaim | null {
 	const coin = parent.outs[index];
 	if (!coin?.script.equals(output.output)) return null;
 	const tx = new Transaction();
 	tx.version = 2;
+	tx.locktime = height;
 	tx.addInput(parent.getHash(), index, 0xfffffffd);
 	tx.addOutput(destination, coin.value);
 	tx.setWitness(0, [Buffer.alloc(64)]);
-	const amount = coin.value - Math.ceil(tx.virtualSize() * feeRate);
+	const amount = lessFee(coin.value, feeRate, tx.virtualSize());
 	if (
 		!Number.isSafeInteger(amount) ||
 		amount <= 0 ||
@@ -253,7 +282,8 @@ export function finalChannelOutputClaims(
 	/** A forward's preimage owed on a received HTLC (#2187 Step 1, section 5). */
 	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined,
 	/** The profile's claim by decision and absent report (#2187 Step 6a, section 3). */
-	payments?: ProfileClaims
+	payments?: ProfileClaims,
+	rules?: IFinalClaimRules
 ): IFinalOutputClaim[] {
 	const channelId = id.toString('hex');
 	const spend =
@@ -279,7 +309,8 @@ export function finalChannelOutputClaims(
 				provider,
 				trimmed,
 				owedPreimage,
-				payments
+				payments,
+				rules
 			)
 		);
 	return dispatch(
@@ -294,7 +325,8 @@ export function finalChannelOutputClaims(
 		provider,
 		trimmed,
 		owedPreimage,
-		payments
+		payments,
+		rules
 	);
 }
 
@@ -315,7 +347,8 @@ function dispatch(
 		| ((hash: Buffer, htlcId: bigint, preimage?: Buffer) => void)
 		| undefined,
 	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined,
-	payments?: ProfileClaims
+	payments?: ProfileClaims,
+	rules?: IFinalClaimRules
 ): IFinalOutputClaim[] {
 	const kind = spend ? spend.type : kindOf(id.toString('hex'));
 	// The branch goes positionally, possibly undefined, so the owed preimage
@@ -329,7 +362,8 @@ function dispatch(
 			feeRate,
 			trimmed,
 			spend,
-			owedPreimage
+			owedPreimage,
+			rules
 		);
 	if (kind === 'asset')
 		return (
@@ -347,7 +381,8 @@ function dispatch(
 			provider,
 			trimmed,
 			spend,
-			payments
+			payments,
+			rules
 		);
 	return [];
 }
@@ -380,7 +415,8 @@ export function finalOpeningOutputClaims(
 	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
 	branch?: IFinalChannelFunding,
 	/** A forward's preimage owed on a received HTLC (#2187 Step 1, section 5). */
-	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined,
+	rules?: IFinalClaimRules
 ): IFinalOutputClaim[] {
 	const storage = runtime.storage;
 	if (
@@ -596,16 +632,18 @@ export function finalOpeningOutputClaims(
 	};
 	const index = (script: Buffer): number =>
 		parent.outs.findIndex((out) => out.script.equals(script));
+	const mine = index(local ? toLocal.output : toRemote.output);
+	const rest = restRate(parent, mine, feeRate, rules);
 	if (local)
 		add(
 			finalLeafClaim(
 				parent,
-				index(toLocal.output),
+				mine,
 				toLocal.output,
 				toLocal.delay,
 				delayedKey,
 				destination,
-				feeRate,
+				rest,
 				view.toSelfDelay
 			)
 		);
@@ -613,26 +651,38 @@ export function finalOpeningOutputClaims(
 		add(
 			finalLeafClaim(
 				parent,
-				index(toRemote.output),
+				mine,
 				toRemote.output,
 				toRemote.spend,
 				keys.paymentBasepointSecret,
 				destination,
-				feeRate,
+				rest,
 				1
 			)
 		);
 		if (revoked)
 			add(
-				finalLeafClaim(
-					parent,
-					index(toLocal.output),
-					toLocal.output,
-					toLocal.revoke,
-					revoked,
-					destination,
-					feeRate,
-					0
+				rising(
+					{
+						rules,
+						rate: feeRate,
+						source: parent,
+						index: index(toLocal.output),
+						kind: 'second_level_revocation',
+						toSelfDelay: view.toSelfDelay
+					},
+					(fee, height) =>
+						finalLeafClaim(
+							parent,
+							index(toLocal.output),
+							toLocal.output,
+							toLocal.revoke,
+							revoked,
+							destination,
+							fee,
+							0,
+							height
+						)
 				)
 			);
 	}
@@ -660,11 +710,34 @@ export function finalOpeningOutputClaims(
 			preimage,
 			peerSignature: sigs?.[n],
 			second,
-			toSelfDelay: view.toSelfDelay
+			toSelfDelay: view.toSelfDelay,
+			...(rules && { mainnet: { rules, storage, id: channelId } })
 		});
 		if (claim) claims.push(claim);
 	}
 	return claims;
+}
+
+/** What an output without a deadline pays: `rate`, or under mainnet's rules the live rate (#2442). */
+export function restRate(
+	source: Transaction,
+	index: number,
+	rate: number,
+	rules: IFinalClaimRules | undefined
+): number | ClaimFee {
+	const value = source.outs[index]?.value ?? 0;
+	return rules
+		? (vsize): number | undefined => restFee(value, rules.live, vsize)
+		: rate;
+}
+
+/** The claim that `make` builds, under mainnet's rules one that rises while it waits. */
+export function rising(
+	o: Omit<IRisingClaim, 'rules'> & { rules?: IFinalClaimRules },
+	make: (fee: number | ClaimFee, height?: number) => IFinalOutputClaim | null
+): IFinalOutputClaim | null {
+	const { rules } = o;
+	return rules ? risingClaim({ ...o, rules }, make) : make(o.rate);
 }
 
 /** Whether `states` hold `parent` as the claim below looks it up: our commitment, or the peer's revoked or current one. */
@@ -752,6 +825,12 @@ export function finalHtlcClaim(params: {
 	 * is still a child claim, with nothing to build (the profile's rules).
 	 */
 	keepSecondLevel?: boolean;
+	/** For a plain channel under mainnet's rules. */
+	mainnet?: {
+		rules: IFinalClaimRules;
+		storage: IFinalOpeningRuntime['storage'];
+		id: string;
+	};
 }): IFinalOutputClaim | null {
 	const {
 		h,
@@ -767,37 +846,54 @@ export function finalHtlcClaim(params: {
 		second,
 		toSelfDelay,
 		whole = false,
-		keepSecondLevel = false
+		keepSecondLevel = false,
+		mainnet
 	} = params;
 	const { outputIndex, htlc, tree } = h;
 	const offered = htlc.offeredBy === 'local';
+	const terms = {
+		rules: mainnet?.rules,
+		rate: feeRate,
+		source: parent,
+		index: outputIndex,
+		cltvExpiry: htlc.cltvExpiry,
+		toSelfDelay,
+		...(offered && { htlcId: htlc.id })
+	};
 	let claim: IFinalOutputClaim | null;
 	if (revoked) {
-		claim = keyPathClaim(
-			parent,
-			outputIndex,
-			tree,
-			revoked,
-			destination,
-			feeRate,
-			whole
+		claim = rising({ ...terms, kind: 'htlc_revocation' }, (fee, height) =>
+			keyPathClaim(
+				parent,
+				outputIndex,
+				tree,
+				revoked,
+				destination,
+				fee,
+				whole,
+				height
+			)
 		);
 	} else if (!offered && !preimage) {
 		return null;
 	} else if (!local) {
 		const leaf = offered ? tree.timeout : tree.success;
-		claim = finalLeafClaim(
-			parent,
-			outputIndex,
-			tree.output,
-			leaf,
-			htlcKey,
-			destination,
-			feeRate,
-			1,
-			offered ? htlc.cltvExpiry : 0,
-			offered ? [] : [preimage!],
-			whole
+		claim = rising(
+			{ ...terms, kind: offered ? 'htlc_timeout' : 'htlc_success' },
+			(fee, height = 0) =>
+				finalLeafClaim(
+					parent,
+					outputIndex,
+					tree.output,
+					leaf,
+					htlcKey,
+					destination,
+					fee,
+					1,
+					offered ? Math.max(height, htlc.cltvExpiry) : height,
+					offered ? [] : [preimage!],
+					whole
+				)
 		);
 	} else {
 		if (!peerSignature)
@@ -813,13 +909,22 @@ export function finalHtlcClaim(params: {
 			h.leaf.script,
 			h.leaf.controlBlock
 		]);
-		claim = {
+		const funded = {
 			outputIndex,
 			relativeDelay: 1,
 			absoluteHeight: offered ? htlc.cltvExpiry : 0,
 			tx: child,
 			sponsor: true
 		};
+		claim = mainnet
+			? fundedClaim(funded, {
+					...terms,
+					...mainnet,
+					kind: offered
+						? 'htlc_second_level_timeout'
+						: 'htlc_second_level_success'
+			  })
+			: funded;
 	}
 	if (!claim) {
 		if (!offered && !revoked) return null;
@@ -839,14 +944,24 @@ export function finalHtlcClaim(params: {
 			)
 				return null;
 			const built = revoked
-				? keyPathClaim(
-						spender,
-						inputIndex,
-						second,
-						revoked,
-						destination,
-						feeRate,
-						whole
+				? rising(
+						{
+							...terms,
+							source: spender,
+							index: inputIndex,
+							kind: 'second_level_revocation'
+						},
+						(fee, height) =>
+							keyPathClaim(
+								spender,
+								inputIndex,
+								second,
+								revoked,
+								destination,
+								fee,
+								whole,
+								height
+							)
 				  )
 				: finalLeafClaim(
 						spender,
@@ -855,7 +970,7 @@ export function finalHtlcClaim(params: {
 						second.delay,
 						delayedKey,
 						destination,
-						feeRate,
+						restRate(spender, inputIndex, feeRate, mainnet?.rules),
 						toSelfDelay,
 						0,
 						[],
@@ -892,7 +1007,8 @@ export async function sponsorFinalClaim(
 	> | null,
 	id: Buffer,
 	child: Transaction,
-	rate: number,
+	/** In sat/vB, or by the number of the wallet's coins. */
+	rate: number | ((coins: number) => number),
 	record?: boolean,
 	key = child.getId()
 ): Promise<Transaction> {
@@ -904,9 +1020,11 @@ export async function sponsorFinalClaim(
 	}
 	if (!wallet?.selectFeeBumpInputs)
 		throw new Error('No fee wallet available for final HTLC child');
+	const rateWith = (coins: number): number =>
+		typeof rate === 'number' ? rate : rate(coins);
 	const { inputs, changeScript } = await wallet.selectFeeBumpInputs(
-		BigInt(Math.ceil(child.virtualSize() * rate)),
-		satPerVbyteToSatPerKw(rate),
+		BigInt(Math.ceil(child.virtualSize() * rateWith(1))),
+		satPerVbyteToSatPerKw(rateWith(1)),
 		{
 			confirmedOnly: true,
 			excludeTxids: [Buffer.from(child.ins[0].hash).reverse().toString('hex')],
@@ -918,7 +1036,7 @@ export async function sponsorFinalClaim(
 		htlcWitness: child.ins[0].witness,
 		walletInputs: inputs,
 		changeScript,
-		feeratePerVbyte: rate
+		feeratePerVbyte: rateWith(inputs.length)
 	});
 	if (record)
 		for (const input of inputs) {

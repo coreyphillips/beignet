@@ -333,6 +333,9 @@ function exitManager(
 		]),
 		finalDepthByChannel: new Map([[id, new Set([txid])]]),
 		finalObservedClose: new Map(),
+		finalReads: new Map(),
+		deadlinesChecked: new Set(),
+		deadlineErrors: new Map(),
 		finalTransport: { closed: () => {} }
 	}) as ChannelManager;
 	const broadcasts: Transaction[] = [],
