@@ -200,16 +200,24 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 
 		it(`clears a mempool close in ${era}`, async () => {
 			const pending = await setup(s);
-			const { x, live } = pending;
+			const { x, live, child } = pending;
+			const m = x.p.managers[0];
+			const cleared = (label: string): void => {
+				report(x, 0, live.txid, undefined);
+				expect(closeOf(m, x.p.id), label).to.equal(undefined);
+				expect(depthOf(x, 0), label).to.equal(true);
+			};
 			for (const height of [0, -1]) {
 				await closeOverSighting(pending, height);
-				report(x, 0, live.txid, undefined);
-				expect(
-					closeOf(x.p.managers[0], x.p.id),
-					'reported at height ' + height
-				).to.equal(undefined);
-				expect(depthOf(x, 0), 'reported at height ' + height).to.equal(true);
+				cleared('reported at height ' + height);
 			}
+			// It outranks no depth from before it either (#2364).
+			report(x, 0, child.txid, SPENT_AT, true);
+			m.handleFundingConfirmed(x.p.channelId, child.txid as never);
+			const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
+			spent(x, 0, commitment, 0, live);
+			expect(closeOf(m, x.p.id)?.txid).to.equal(commitment.getId());
+			cleared('over a depth from before it');
 		});
 
 		it(`keeps a confirmed close over a depth reported before it in ${era}, until the candidate is reported again (#2364)`, async () => {
@@ -222,6 +230,12 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			expect(depthOf(x, 0), 'the candidate is at depth').to.equal(true);
 			const commitment = Transaction.fromBuffer(exitOn(x, 1, live.txid));
 			await expectOutranked(x, commitment, live, child.txid);
+			// So does its depth, reported again without its height.
+			spent(x, 0, commitment, SPENT_AT, live);
+			expect(closeOf(m, x.p.id)?.txid).to.equal(commitment.getId());
+			m.handleFundingConfirmed(x.p.channelId, child.txid as never);
+			expect(closeOf(m, x.p.id), 'the depth alone').to.equal(undefined);
+			expect(depthOf(x, 0), 'the depth alone').to.equal(true);
 		});
 
 		it(`takes the parent's exit over a depth its splice had before the parent's mined close in ${era}, until the splice is reported again (#2350, #2364)`, async () => {
@@ -243,6 +257,9 @@ describe('A stale splice sighting and an observed close (#2176)', function () {
 			expect(savedExitOn(x), 'the splice absent').to.equal(live.txid);
 			report(x, 0, child.txid, SPENT_AT, true);
 			expect(savedExitOn(x), 'the splice in a block').to.equal(child.txid);
+			// The same over its height alone, before it is at depth.
+			spent(x, 0, commitment, SPENT_AT + 1, live);
+			expect(savedExitOn(x), 'a close over its height').to.equal(live.txid);
 		});
 
 		it(`keeps the saved parent exit when the sighting follows a confirmed close in ${era}, until the candidate is in a block (#2350)`, async () => {
