@@ -12624,8 +12624,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.emitStructuredLog('splice', action, data),
 			// The giver's timeout lookup (#2151 Step 6c1, section 7, v1.1 item
 			// 1): an absence only from a history that lists the parent, so a
-			// backend that drops an entry's error to an empty history (as
-			// Electrum's batch read does) reads as a failed lookup.
+			// backend that drops an entry's error to an empty history reads as
+			// a failed lookup.
 			find: async (candidate, parent, script): Promise<Buffer | null> => {
 				const backend = this._chainBackend;
 				if (!backend) throw new Error('No chain backend');
@@ -44448,10 +44448,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * finds is reported through the watcher's events, so the verdict path
 	 * records it before this resolves. With `gate` (startup) the channel's
 	 * channel_reestablish waits while the read answers not-ready, until the
-	 * first header, and goes on none or conflict; a throw goes too, and the
-	 * channel manager bounds the wait at REESTABLISH_CHAIN_READ_WAIT_MS from
-	 * the peer's connection. Without it a not-ready read is left to the next
-	 * block's sweep.
+	 * first header, and goes on none, conflict or no answer; a throw goes
+	 * too, and the channel manager bounds the wait at
+	 * REESTABLISH_CHAIN_READ_WAIT_MS from the peer's connection. Without it a
+	 * not-ready read is left to the next block's sweep.
 	 */
 	private async readAdoptedSpliceInputsFirst(
 		channelId: Buffer,
