@@ -23468,6 +23468,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Fail closed BEFORE any record, mapping or HTLC exists: the router
 		// bound above is advisory, this is the guarantee (issue #737).
 		this.assertWithinCltvCeiling(paymentHash, cltvExpiry);
+		const ceiling = this.cltvCeilingOf(paymentHash);
 
 		// Create payment info BEFORE addHtlc because in synchronous loopback
 		// the entire fulfill chain runs during addHtlc
@@ -23486,6 +23487,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			amountMsat: amount,
 			status: PaymentStatus.PENDING,
 			direction: PaymentDirection.OUTGOING,
+			...(ceiling !== undefined && { maxCltvExpiryHeight: ceiling }),
 			cltvBaseHeight: baseHeight,
 			// The WIRE-TRUE route: for a self-introduction send this is the
 			// sliced tail with the intro fee removed from the totals, so
@@ -24908,17 +24910,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * The ceiling that a payment is being sent under. The retry context has it,
+	 * so that it binds every attempt, retry and MPP part without each call site
+	 * threading the value.
+	 */
+	private cltvCeilingOf(paymentHash: Buffer): number | undefined {
+		return this.paymentRetryContexts.get(paymentHash.toString('hex'))
+			?.maxCltvExpiryHeight;
+	}
+
+	/**
 	 * The dispatch gate for the outgoing expiry ceiling: the absolute wire
 	 * expiry of an HTLC about to be added must not exceed the ceiling the
-	 * payment was sent under. Reads the retry context so it binds every
-	 * attempt, retry and MPP part without each call site threading the value.
+	 * payment was sent under.
 	 */
 	private cltvCeilingViolation(
 		paymentHash: Buffer,
 		absoluteCltvExpiry: number
 	): string | undefined {
-		const ceiling = this.paymentRetryContexts.get(paymentHash.toString('hex'))
-			?.maxCltvExpiryHeight;
+		const ceiling = this.cltvCeilingOf(paymentHash);
 		if (ceiling === undefined || absoluteCltvExpiry <= ceiling)
 			return undefined;
 		return `HTLC expiry ${absoluteCltvExpiry} exceeds the payment's ceiling ${ceiling}`;
@@ -47114,11 +47124,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 		const hash = paymentHash.toString('hex');
-		// What pays for a swap has the time limit of the swap.
-		return this.htlcPaymentMap.get(key) === hash &&
-			!this.swapLedger?.byPaymentHash(hash).length
-			? null
-			: Infinity;
+		if (this.htlcPaymentMap.get(key) !== hash) return Infinity;
+		// What pays for a swap has the time limit of the swap: its ceiling, or
+		// not known where an earlier release sent it.
+		return (
+			this.payments.get(hash)?.maxCltvExpiryHeight ??
+			(this.swapLedger?.byPaymentHash(hash).length ? Infinity : null)
+		);
 	}
 
 	/**

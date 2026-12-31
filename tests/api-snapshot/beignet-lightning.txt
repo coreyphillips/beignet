@@ -7377,6 +7377,7 @@ property node.IPaymentInfo.direction: node.PaymentDirection
 property node.IPaymentInfo.failureCode?: number
 property node.IPaymentInfo.failureReason?: string
 property node.IPaymentInfo.failureSourceIndex?: number
+property node.IPaymentInfo.maxCltvExpiryHeight?: number
 property node.IPaymentInfo.metadata?: Record<string, string>
 property node.IPaymentInfo.payAll?: node.IPayAllPayment
 property node.IPaymentInfo.paymentHash: Buffer
@@ -9973,6 +9974,7 @@ property storage.ISerializedPaymentInfo.direction: string
 property storage.ISerializedPaymentInfo.failureCode?: number
 property storage.ISerializedPaymentInfo.failureReason?: string
 property storage.ISerializedPaymentInfo.failureSourceIndex?: number
+property storage.ISerializedPaymentInfo.maxCltvExpiryHeight?: number
 property storage.ISerializedPaymentInfo.metadata?: Record<string, string>
 property storage.ISerializedPaymentInfo.payAll?: { debitMsat: string; maxFeeMsat: string; deliveredMsat: string; feeMsat: string; remainderMsat: string; }
 property storage.ISerializedPaymentInfo.paymentHash: string

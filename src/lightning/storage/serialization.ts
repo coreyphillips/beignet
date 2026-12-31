@@ -2290,6 +2290,8 @@ export interface ISerializedPaymentInfo {
 	failureCode?: number;
 	failureSourceIndex?: number;
 	failureReason?: string;
+	/** OUTGOING: the ceiling it was sent with; present only then. */
+	maxCltvExpiryHeight?: number;
 	createdAt: number;
 	completedAt?: number;
 	settledHtlcs?: string[];
@@ -2349,6 +2351,9 @@ export function serializePaymentInfo(p: IPaymentInfo): ISerializedPaymentInfo {
 		failureCode: p.failureCode,
 		failureSourceIndex: p.failureSourceIndex,
 		failureReason: p.failureReason,
+		...(p.maxCltvExpiryHeight !== undefined
+			? { maxCltvExpiryHeight: p.maxCltvExpiryHeight }
+			: {}),
 		createdAt: p.createdAt,
 		completedAt: p.completedAt,
 		settledHtlcs: p.settledHtlcs,
@@ -2407,6 +2412,9 @@ export function deserializePaymentInfo(
 		failureCode: s.failureCode,
 		failureSourceIndex: s.failureSourceIndex,
 		failureReason: s.failureReason,
+		...(s.maxCltvExpiryHeight !== undefined
+			? { maxCltvExpiryHeight: s.maxCltvExpiryHeight }
+			: {}),
 		createdAt: s.createdAt,
 		completedAt: s.completedAt,
 		settledHtlcs: s.settledHtlcs,

@@ -686,10 +686,10 @@ export interface IChannelManagerConfig {
 	/**
 	 * The height at which money is lost where a payment on a final channel is
 	 * not decided by then: its own time limit if this side receives it, that of
-	 * the payment it goes on if this side forwards it, Infinity where that is
-	 * not known. Null for one that this side sent for itself. Given, this side's
-	 * exit for a time limit waits for the word of the peer
-	 * (`FinalDeadlineWaits`).
+	 * the payment it goes on if this side forwards it, the ceiling that it was
+	 * sent with if there is one, Infinity where that is not known. Null for any
+	 * other one that this side sent for itself. Given, this side's exit for a
+	 * time limit waits for the word of the peer (`FinalDeadlineWaits`).
 	 */
 	finalPaymentLimit?: (
 		channelId: string,
