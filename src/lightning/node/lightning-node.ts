@@ -11316,8 +11316,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * Final wallets: let go, once a run, of the coins that a talk about an
 	 * opening or a splice had chosen when the last run ended (issue #2431).
-	 * Queued right behind the renewals of a start or a block, so whatever is
-	 * still owed has pledged its coins again before.
+	 * Queued right behind the renewals of a block, the first being the tip at the
+	 * start, so whatever is still owed has pledged its coins again before.
 	 */
 	private releaseUnfinishedPledges(): void {
 		const storage = this.finalStorage();
@@ -13814,7 +13814,6 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.restorePendingFundingFromChannels();
 			this.retryPendingFundingBroadcasts();
 			this.retryPendingSpliceBroadcasts();
-			this.releaseUnfinishedPledges();
 			// Start reconnect monitor on ElectrumBackend to resume subscriptions after drops
 			if (
 				this._chainBackend &&

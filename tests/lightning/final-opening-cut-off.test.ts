@@ -7,6 +7,7 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
+import type { IFundingProvider } from '../../src/lightning/node/types';
 import { WalletFundingProvider } from '../../src/lightning/wallet/wallet-funding-provider';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { conversionInit } from './helpers/conversion-managers';
@@ -118,9 +119,18 @@ describe('Final wallets: a stop in the middle of an opening', function () {
 	it('does so once a run: the coins of a talk of this run stay its own', async () => {
 		const w = await cutOff(false);
 		await w.start();
+		const { fundingProvider } = w.started!.node as unknown as {
+			fundingProvider: IFundingProvider;
+		};
+		let asked = 0;
+		fundingProvider.releaseUnfinishedPledges = async (): Promise<boolean> => {
+			asked++;
+			return true;
+		};
 		await w.provider.selectDualFundingInputs(100_000n, 253, true);
 		await w.block(3);
 		expect(frozen(w)).to.have.length(2);
+		expect(asked).to.equal(0);
 	});
 
 	it('keeps what a person or another part of the wallet froze', async () => {

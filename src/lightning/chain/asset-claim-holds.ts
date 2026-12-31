@@ -243,15 +243,19 @@ function spareClaimCoins(
 ): ISpareCoin[] {
 	const { records, holds } = recordedHolds(storage, id);
 	const here = holds.filter(({ from }) => from.includes(commitment));
+	const others = holds.filter(({ from }) => !from.includes(commitment));
 	const taken = new Set(here.flatMap(({ held }) => [...held]));
+	const parents = new Set(others.flatMap(({ from }) => from));
+	/** What builds on another commitment is gone with it, and so is what it gave back. */
+	const gone = (txid: string): boolean =>
+		parents.has(txid) ||
+		!!records.get(txid)?.ins.some((input) => gone(idOf(input)));
 	const coins: ISpareCoin[] = [];
-	for (const { from, by, held, change } of holds) {
-		if (from.includes(commitment)) continue;
+	for (const { by, held, change } of others)
 		for (const outpoint of held) {
 			const [txid, index] = outpoint.split(':');
 			const coin = records.get(txid)?.outs[Number(index)];
-			// What its own transactions give back is no coin without them.
-			if (!coin || by.includes(txid) || taken.has(outpoint)) continue;
+			if (!coin || taken.has(outpoint) || gone(txid)) continue;
 			taken.add(outpoint);
 			coins.push({
 				spec: {
@@ -264,7 +268,6 @@ function spareClaimCoins(
 				change: change ?? coin.script
 			});
 		}
-	}
 	return coins;
 }
 

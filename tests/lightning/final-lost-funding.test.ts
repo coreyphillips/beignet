@@ -253,6 +253,7 @@ describe("Mainnet's rules: the coins of an opening that can never confirm", func
 		await w.block();
 		expect(sent(w.take())).to.include('child of our commitment');
 		expect(frozen(w)).to.deep.equal([child]);
+		expect([...w.provider.heldSponsorCoins()]).to.include(child);
 		expect(w.chain.mempool.has(w.ours.getId())).to.equal(true);
 	});
 
@@ -358,8 +359,8 @@ describe("Mainnet's rules: the coins of an opening that can never confirm", func
 	it('stay set aside for a transaction that does not spend the input', async () => {
 		const { w, own, child, peers, spend } = await lost();
 		w.forget(spend.getId());
-		// To the same script, and what spends that, both deep.
-		const other = spendOf('ab'.repeat(32) + ':0');
+		// From the output beside it, to the same script, and what spends that, both deep.
+		const other = spendOf(peers.getId() + ':1');
 		other.outs[0].script = peers.outs[0].script;
 		const from = spendOf(other.getId() + ':0');
 		w.inBlock(other, w.chain.height);

@@ -238,6 +238,37 @@ describe("Mainnet's rules: the claims on a commitment that a reorganisation took
 		expect(coinsOf([await raised(own)])).to.deep.equal(coinsOf([first]));
 	});
 
+	test('never give what a claim that is gone gave back, where it had paid for the next one', async () => {
+		const { c, theirs, own, claimsOn } = await start({
+			coins: [200_000],
+			count: 2
+		});
+		await mined(c, theirs);
+		const [first, none] = claimsOn(theirs);
+		expect(none, 'one coin').to.equal(undefined);
+		const { wallet } = c.wallet[c.R];
+		const list = wallet.listUtxos!.bind(wallet);
+		let before = list();
+		wallet.listUtxos = (): typeof before => {
+			const now = list();
+			if (now.some(({ tx_hash }) => tx_hash === first.getId())) before = now;
+			return now;
+		};
+		await advanced(c, (await mined(c, first)) + 6);
+		const [, second] = claimsOn(theirs);
+		expect(coinsOf([second])[0].split(':')[0]).to.equal(first.getId());
+		// The wallet hears of the last two blocks late.
+		wallet.listUtxos = (): typeof before => before;
+		takeBack(c, theirs);
+		await mined(c, own);
+		expect(coinsOf(claimsOn(own))).to.deep.equal([]);
+		wallet.listUtxos = list;
+		await advanced(c, c.book.tip + 1);
+		const [again] = claimsOn(own);
+		expect(coinsOf([again])).to.deep.equal(coinsOf([first]));
+		taken(c, [again]);
+	});
+
 	test('go again byte for byte once it is back', async () => {
 		const { c, theirs, own, claimsOn } = await start();
 		await mined(c, theirs);

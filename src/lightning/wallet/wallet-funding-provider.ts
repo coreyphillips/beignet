@@ -860,11 +860,8 @@ export class WalletFundingProvider implements IFundingProvider {
 		return this.runSelection(async (): Promise<boolean> => {
 			if (!this.wallet.listUtxos?.().length) return false;
 			this.adoptStalePledges();
-			const tags = this.frozenTags();
-			const left = [...this.adoptedOnly].filter(
-				(key): boolean =>
-					this.pledged.has(key) &&
-					tags.get(key) === WalletFundingProvider.PLEDGE_TAG
+			const left = [...this.adoptedOnly].filter((key): boolean =>
+				this.pledged.has(key)
 			);
 			if (!left.length) return true;
 			const named = new Set([

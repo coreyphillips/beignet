@@ -288,10 +288,10 @@ export interface IFundingProvider {
 	/**
 	 * Let go of the coins that a talk about an opening or a splice had chosen
 	 * when an earlier run ended in the middle of it (optional, issue #2431).
-	 * The node asks once a run, behind the renewals of a start or a block:
-	 * only pledges of an earlier run that nothing pledged again or names are
-	 * released. `owed` gives the coins (`txid:vout`) of what the node may still
-	 * send. False asks to be called again at the next block.
+	 * The node asks once a run, behind the renewals of a block: only pledges of
+	 * an earlier run that nothing pledged again or names are released. `owed`
+	 * gives the coins (`txid:vout`) of what the node may still send. False asks
+	 * to be called again at the next block.
 	 */
 	releaseUnfinishedPledges?(owed: () => ReadonlySet<string>): Promise<boolean>;
 	/**

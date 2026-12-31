@@ -172,6 +172,24 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 		expect(frozen(w)).to.include.members(held);
 	});
 
+	it('stay set aside also while the store cannot give that exit', async () => {
+		const { w, held } = await left();
+		w.floor = 1000;
+		expect(w.forceClose()).to.deep.equal({ ok: true });
+		await idle();
+		const load = w.store.loadFinalDaemonOpening.bind(w.store);
+		w.store.loadFinalDaemonOpening = (): never => {
+			throw new Error('test: no read');
+		};
+		w.take();
+		await w.block(10);
+		expect(w.sends()).to.not.include(OURS);
+		expect(frozen(w)).to.include.members(held);
+		w.store.loadFinalDaemonOpening = load;
+		await w.block(1);
+		expect(w.sends()).to.include(OURS);
+	});
+
 	it('pay for an exit that this side asks for once they are free', async () => {
 		const { w, held } = await left();
 		await w.block(7);
