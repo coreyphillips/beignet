@@ -1203,7 +1203,7 @@ export interface IWatchCall {
 	depth: number;
 }
 
-/** config.verifyRemoteFundingInput (the AssetSpliceInputVerifier shape). */
+/** config.verifyRemoteFundingInput (the SpliceInputVerifier shape). */
 export type InputVerifier = (input: {
 	txid: Buffer;
 	vout: number;

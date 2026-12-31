@@ -35,6 +35,22 @@ const toChannelInfo = (
 		}
 	).toChannelInfo.call(host, input);
 
+describe('what a splice waits for on a daemon channel row', () => {
+	const spliceWait = { waitsFor: 'server', since: 1_800_000_000_000 };
+	it('passes through as a copy, and is no key at all on a row without it', () => {
+		const info = toChannelInfo({ ...row, spliceWait });
+		expect(info.spliceWait).to.deep.equal(spliceWait);
+		expect(info.spliceWait).to.not.equal(spliceWait);
+		expect('spliceWait' in toChannelInfo(row)).to.equal(false);
+	});
+	it('is documented for the API with all of its words', () => {
+		const spec = JSON.stringify(getOpenApiSpec());
+		expect(spec).to.match(
+			/"spliceWait":\{[^}]*"properties":\{"waitsFor":\{[^}]*"enum":\["server","wallet","peer"\]/
+		);
+	});
+});
+
 describe('the asset flag on a daemon channel row', () => {
 	it('is true on an asset channel and is no key at all on any other', () => {
 		const ordinary = toChannelInfo(row);

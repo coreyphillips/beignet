@@ -395,8 +395,9 @@ export interface IFinalBranchReaders {
 	 */
 	finalFundingReferences(channelId: string): IFinalFundingSource[];
 	/**
-	 * What the funding `txid` of the channel spends: the opening's, or a
-	 * splice's that still stands. Undefined for any other.
+	 * What the funding `txid` of the channel spends: the opening's, or that of a
+	 * splice which still stands and has this side's signatures. Undefined for
+	 * any other.
 	 */
 	fundingInputs(channelId: string, txid: string): IFundingInputs | undefined;
 	/**

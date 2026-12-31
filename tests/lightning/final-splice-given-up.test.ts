@@ -91,12 +91,21 @@ describe('A plain final splice that one side gave up', function () {
 					expect(expectSame(p, 'released')).to.be.a('string');
 				});
 
-		it('nor one that the peer has signed for release: we do not go on as if it were unnamed', async () => {
+		it('nor one that the peer has signed for release, which an earlier version gave up: we do not go on as if it were unnamed', async () => {
 			const p = await pair();
-			// The wallet of the side that signs second does not find the funding unspent.
-			p.verifiers[0] = async (): Promise<'unknown'> => 'unknown';
+			p.link.hold({ from: 1, name: 'TX_SIGNATURES' });
 			await startSplice(p, 0);
-			expect(attemptOf(p, 0).aborted).to.be.a('string');
+			// An earlier version did that where its server did not answer.
+			(
+				p.managers[0] as unknown as {
+					finalSplice: {
+						session(id: string): { abort(why: string, send: boolean): unknown };
+					};
+				}
+			).finalSplice
+				.session(p.id)
+				.abort('Refused splice negotiation', true);
+			p.link.clearRules();
 			expect(
 				lastSpliceWire(attemptOf(p, 1), true, MessageType.TX_SIGNATURES)
 			).to.not.equal(undefined);
@@ -120,9 +129,10 @@ describe('A plain final splice that one side gave up', function () {
 
 	it('and whose signature comes again before the peer has answered is not answered twice', async () => {
 		const p = await pair();
-		// The wallet of the side that signs first does not find the funding unspent.
+		// The server of the side that signs first says that the funding is spent.
 		const [found] = p.verifiers;
-		p.verifiers[1] = async (): Promise<'unknown'> => 'unknown';
+		p.verifiers[1] = async (): Promise<'spent-or-missing'> =>
+			'spent-or-missing';
 		p.link.hold({ from: 0, name: 'TX_ABORT' });
 		const mark = p.link.sent.length;
 		await startSplice(p, 0);

@@ -6665,6 +6665,24 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							description:
 								"This node's data of a final channel is older than its peer's, as after a disk or a virtual machine was put back to an earlier day (issue #2434). The peer has shown it, or the chain has a commitment that both sides signed and that the data here does not have. The node signs nothing more on the channel, and only the peer can close it: a force close, a payment, a splice and a close with the peer are refused. The two balances are not known and read 0, and unknownBalanceChannels of the balance counts the channel. It stays after the close, whose closeStatus.outputs say what comes home. docs/CLOSING-ON-CHAIN.md says what to tell a person"
 						},
+						spliceWait: {
+							type: 'object',
+							description:
+								"What a splice of a final channel waits for once a side has signed it for release or, on an asset channel, once both wallets have signed the asset's part. Until both sides have signed it for release, the channel takes no payment and no cooperative close. Absent otherwise",
+							required: ['waitsFor', 'since'],
+							properties: {
+								waitsFor: {
+									type: 'string',
+									enum: ['server', 'wallet', 'peer'],
+									description:
+										"server: this node's chain server has no answer about an input of the splice, and is asked again at each block and each connection. wallet: it has, and this node's wallet cannot sign yet. peer: this side has signed, and the peer has not"
+								},
+								since: {
+									type: 'integer',
+									description: 'ms since the epoch, of this run'
+								}
+							}
+						},
 						restoreRevokedRisk: {
 							type: 'boolean',
 							description:

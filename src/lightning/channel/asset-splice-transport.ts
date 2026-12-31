@@ -58,6 +58,11 @@ import type { IAssetSpliceSigningHost } from './asset-splice-signature-round';
 import type { IAssetSpliceConfirmationProvider } from './asset-splice-confirmation';
 import type { IChannelManagerConfig } from './channel-manager';
 import type { IFinalFundingReference } from './final-splice-candidate';
+import {
+	SpliceInputsUnread,
+	SpliceWaits,
+	type ISpliceWait
+} from './splice-look';
 import { MAX_SPLICE_FEERATE_PERKW } from './splice-weight';
 import { validateBothFinalReserves } from './final-commitment-reserve';
 import type { IFinalOpeningTerms } from './final-opening-commitment';
@@ -222,6 +227,10 @@ type Live = {
 	replayConstruction?: boolean;
 	expired?: boolean;
 	expires?: ReturnType<typeof setTimeout>;
+	/** Both sides are bound, and only signatures for release are missing. */
+	signing?: boolean;
+	/** The next block asks the server, or this side's wallet, again. */
+	asksAgain?: boolean;
 };
 const interactive = [
 	M.TX_ADD_INPUT,
@@ -266,6 +275,7 @@ export class AssetSpliceTransport {
 	private retiring = new Set<string>();
 	/** Channels, by peer, whose peer has not answered yet that we close and take no splice. */
 	private refused = new Map<string, string>();
+	private readonly waits = new SpliceWaits();
 	constructor(
 		private runtime: IFinalOpeningRuntime,
 		private host: AssetSpliceHost,
@@ -487,7 +497,8 @@ export class AssetSpliceTransport {
 			begin: b,
 			sent: new Set<string>(),
 			replayConstruction: true,
-			expired: !!this.saved(id, b, 'expired')
+			expired: !!this.saved(id, b, 'expired'),
+			signing: !!this.saved(id, b, 'peer-share')
 		};
 		this.live.set(id, live);
 		if (!this.saved(id, b, 'assembled') && !live.expired) {
@@ -524,13 +535,17 @@ export class AssetSpliceTransport {
 	private atMargin(b: Pick<Begin, 'htlcDeadline'>, height: number): boolean {
 		return height >= this.exitDue(b);
 	}
+	/**
+	 * A splice that only signatures for release are missing for goes on until the
+	 * payment's own deadline: no side can give it up, and nobody has to answer for
+	 * it to be signed.
+	 */
 	private ended(s: Live): boolean {
 		const b = s.begin;
 		return (
 			!!b.htlcDeadline &&
-			(Date.now() >= b.deadline ||
-				this.atMargin(b, this.height()) ||
-				!!s.expired)
+			(this.atMargin(b, this.height()) ||
+				(!s.signing && (Date.now() >= b.deadline || !!s.expired)))
 		);
 	}
 	private expire(id: string, s: Live, height: number): void {
@@ -924,12 +939,28 @@ export class AssetSpliceTransport {
 		if (this.store.loadFinalDaemonOpening(id)?.exitToBroadcast) return true;
 		this.sendOnce(id, s, 'funding', M.TX_SIGNATURES, released.wire);
 		const full = released.transaction();
-		if (full && !s.sent.has('broadcast')) {
+		if (!full) this.waits.note(id, 'peer');
+		else if (!s.sent.has('broadcast')) {
 			this.record(id, s.begin, 'assembled', full.toBuffer());
+			this.waits.end(id);
 			this.broadcast(full.toBuffer());
 			s.sent.add('broadcast');
 		}
 		return true;
+	}
+	/** What a splice that both sides are bound to waits for. */
+	waitsFor(id: string): ISpliceWait | undefined {
+		return this.waits.get(id);
+	}
+	/** A splice whose inputs had no answer asks again. Never throws. */
+	block(): void {
+		for (const [id, s] of this.live) {
+			if (!s.asksAgain) continue;
+			s.asksAgain = false;
+			void this.enqueue(id, () => this.drive(id, s)).catch((error) =>
+				this.failure(id, error)
+			);
+		}
 	}
 
 	/**
@@ -1320,6 +1351,7 @@ export class AssetSpliceTransport {
 		s.peerCommitment = undefined;
 		round.acceptCommitmentSigned(s.leaves, peerCommit);
 		this.record(id, b, 'peer-share', peerCommit);
+		s.signing = true;
 		if (!s.retained) {
 			await round.retainExits(this.host, ctx, s.leaves);
 			s.retained = true;
@@ -1331,14 +1363,31 @@ export class AssetSpliceTransport {
 			round.receiveFunding(peerFunding);
 			this.record(id, b, 'peer-witness', peerFunding);
 		}
-		const funding = await round.nextFunding(this.host, ctx, this.verify);
+		// Asked on this connection already: only a block asks again.
+		if (s.asksAgain) return;
+		let funding: Buffer | undefined;
+		try {
+			funding = await round.nextFunding(this.host, ctx, this.verify);
+		} catch (error) {
+			if (this.live.get(id) !== s || !ctx.currentParent()) throw error;
+			s.asksAgain = true;
+			this.waits.note(
+				id,
+				error instanceof SpliceInputsUnread ? 'server' : 'wallet'
+			);
+			const reason = error instanceof Error ? error.message : String(error);
+			if (this.waits.tells(id, reason)) this.report(id, reason);
+			return;
+		}
 		if (this.live.get(id) !== s) return;
 		if (funding) {
 			this.watch(id);
 			this.sendOnce(id, s, 'funding', M.TX_SIGNATURES, funding);
+			this.waits.note(id, 'peer');
 		}
 		const done = round.transaction();
 		if (done) {
+			this.waits.end(id);
 			this.record(id, b, 'assembled', done.toBuffer());
 			this.watch(id);
 			if (!s.sent.has('broadcast')) {
@@ -1378,6 +1427,7 @@ export class AssetSpliceTransport {
 				);
 		}
 		this.record(id, s.begin, 'retired', Buffer.alloc(0));
+		this.waits.end(id);
 		if (reply) this.sendAbort(id, s.peer);
 		if (s.expires) clearTimeout(s.expires);
 		this.live.delete(id);

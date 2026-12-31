@@ -110,7 +110,7 @@ unexported interface IAssetSpliceSigningHost
 method IAssetSpliceSigningHost.retainSpliceExits(ctx: channel.IAssetSpliceContext, views: channel.IAssetSpliceHostExitViews, exact: Both<bitcoinjs-lib#Transaction>): Promise<channel.IAssetSpliceExitProofs>
 method IAssetSpliceSigningHost.signSpliceExitHtlcs?(ctx: channel.IAssetSpliceContext, views: channel.IAssetSpliceHostExitViews, jointShares: channel.AssetOpenPair<Buffer>, signer: channel.IAssetUpdateHtlcSigner): Promise<Buffer>
 method IAssetSpliceSigningHost.signSpliceExits(ctx: channel.IAssetSpliceContext, views: channel.IAssetSpliceHostExitViews): Promise<Buffer>
-method IAssetSpliceSigningHost.signSpliceFunding(ctx: channel.IAssetSpliceContext, finalDigest: Buffer, ...args: Parameters<FinalFundingWitnessSigner>): Promise<Buffer[][]>
+method IAssetSpliceSigningHost.signSpliceFunding(ctx: channel.IAssetSpliceContext, finalDigest: Buffer, ...args: [ ...signer: Parameters<FinalFundingWitnessSigner>, spent?: readonly number[] ]): Promise<Buffer[][]>
 method IAssetSpliceSigningHost.verifySpliceExits(ctx: channel.IAssetSpliceContext, views: channel.IAssetSpliceHostExitViews, shares: channel.AssetOpenPair<Buffer>, htlcShares?: channel.AssetOpenPair<Buffer>): Promise<Both<IAssetSpliceExitEvidence>>
 unexported interface IAssetSpliceUnitMovement
 property IAssetSpliceUnitMovement.assetId: string
@@ -425,6 +425,7 @@ property ISerializedAuxiliaryState.unrecordedCloseTxid?: string
 unexported interface ISpliceSignatureRequest
 property ISpliceSignatureRequest.candidate: IFinalSpliceCandidate
 property ISpliceSignatureRequest.intent: IFinalSpliceIntent
+property ISpliceSignatureRequest.spent?: readonly number[]
 unexported interface ISpliceUtxo
 property ISpliceUtxo.address: string
 property ISpliceUtxo.height: number
@@ -433,6 +434,9 @@ property ISpliceUtxo.publicKey: string
 property ISpliceUtxo.tx_hash: string
 property ISpliceUtxo.tx_pos: number
 property ISpliceUtxo.value: number
+unexported interface ISpliceWait
+property ISpliceWait.since: number
+property ISpliceWait.waitsFor: SpliceWait
 unexported interface IStoredSpliceHtlc
 property IStoredSpliceHtlc.amountMsat: string
 property IStoredSpliceHtlc.cltvExpiry: number
@@ -484,6 +488,7 @@ unexported type Prevouts = { scripts: Buffer[]; values: bigint[]; }
 unexported const SURFACES: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "finalProviderRequired:v1", "proveBlocks:v1", "mainnetFinalWallets:v1", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]
 unexported type SeedDerivedNodeConfigKey = 'nodePrivateKey' | 'channelBasepoints' | 'perCommitmentSeed' | 'fundingPrivkey' | 'htlcBasepointSecret' | 'revocationBasepointSecret' | 'paymentBasepointSecret' | 'delayedPaymentBasepointSecret'
 unexported type SerializedCustomRecords = [ string, string ][]
+unexported type SpliceWait = 'server' | 'wallet' | 'peer'
 unexported type SubmarineSwapEventName = 'swap:created' | 'swap:funding-seen' | 'swap:funded' | 'swap:funding-lost' | 'swap:paying' | 'swap:payment-unresolved' | 'swap:preimage' | 'swap:claim-broadcast' | 'swap:claim-confirmed' | 'swap:payment-failed' | 'swap:exposed' | 'swap:cancelled' | 'swap:failed'
 unexported type SwapEventName = 'swap:created' | 'swap:held' | 'swap:funding' | 'swap:funded' | 'swap:claimed' | 'swap:settled' | 'swap:refund-broadcast' | 'swap:refunded' | 'swap:hold-cancelled' | 'swap:exposed' | 'swap:failed'
 unexported type SyncSnapshot = Pick<ffor.IFforSyncReplyMessage, 'numSlots' | 'settled' | 'preimages'>
@@ -6943,6 +6948,7 @@ property node.IChannelInfo.restoreRevokedRisk?: boolean
 property node.IChannelInfo.revertedSplices?: Array<{ spliceTxid: string; conflictTxid: string; revertedAt: number; }>
 property node.IChannelInfo.shortChannelId?: string
 property node.IChannelInfo.spendableOutboundMsat?: bigint
+property node.IChannelInfo.spliceWait?: ISpliceWait
 property node.IChannelInfo.state: channel.ChannelState
 interface node.IChannelPolicy
 property node.IChannelPolicy.cltvExpiryDelta: number

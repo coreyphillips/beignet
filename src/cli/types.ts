@@ -431,6 +431,17 @@ export interface ChannelInfo {
 	 */
 	localDataLoss?: true;
 	/**
+	 * What a splice of a final channel waits for once a side has signed it for
+	 * release or, on an asset channel, once both wallets have signed the asset's
+	 * part, and since when (ms since the epoch, of this run). Until both sides
+	 * have signed it for release, the channel takes no payment. The README says
+	 * what each word means for a person.
+	 */
+	spliceWait?: {
+		waitsFor: 'server' | 'wallet' | 'peer';
+		since: number;
+	};
+	/**
 	 * Neither mempool nor chain can account for the funding, so the channel is
 	 * quarantined: no new HTLCs, no router edge, no routing hint. Reversible
 	 * and not a close; it clears by itself when the funding is seen again.

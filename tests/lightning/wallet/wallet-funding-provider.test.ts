@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { rejects } from 'assert';
 import { opening } from '../helpers/final-opening';
+import type { ISpliceSignatureRequest } from '../../../src/lightning/channel/final-splice-session';
 import crypto from 'crypto';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
@@ -629,6 +630,65 @@ describe('WalletFundingProvider', () => {
 			wallet.listUtxos = (): ISpliceUtxo[] => [other];
 			expect(() => sign(tx, [0], prevouts)).to.throw();
 			await rejects(provider.resolveFinalOpeningInputs(candidate));
+		});
+
+		it('signs for its own coin of a splice that was spent elsewhere, from the record of the splice, and only for one that it is told of', async () => {
+			const f = finalWalletInputFixture();
+			const { provider, wallet, coin, other, tx, peer, prevouts } = f;
+			const change = tx.outs.at(-1)!;
+			// The peer has signed for release, and the server names the inputs of `spent`.
+			const request = (spent?: number[]): ISpliceSignatureRequest =>
+				({
+					candidate: {
+						tx,
+						localInputs: [0],
+						scripts: prevouts.scripts,
+						values: prevouts.values.map(Number)
+					},
+					intent: {
+						localDelta: '1',
+						inputs: [
+							{
+								prevTxHex: f.candidate.inputs[0].prevTxHex,
+								vout: tx.ins[0].index,
+								sequence: tx.ins[0].sequence
+							}
+						],
+						outputs: [
+							{
+								value: String(change.value),
+								script: change.script.toString('hex')
+							}
+						]
+					},
+					...(spent && { spent })
+				}) as unknown as ISpliceSignatureRequest;
+			const signs = async (spent?: number[]): Promise<string> => {
+				const sign = await provider.resolveFinalSpliceInputs(request(spent));
+				return sign(tx, [0], prevouts)[0]
+					.map((b) => b.toString('hex'))
+					.join();
+			};
+			const witness = await signs();
+			// The wallet lists it no longer, and has let its pledge go.
+			wallet.listUtxos = (): ISpliceUtxo[] => [other];
+			wallet.listFrozenUtxos = (): never[] => [];
+			wallet.isUtxoFrozen = (): boolean => false;
+			await rejects(signs(), 'not told of any');
+			await rejects(signs([1]), "told of the peer's");
+			expect(await signs([0])).to.equal(witness);
+			expect(await signs([0, 1])).to.equal(witness);
+
+			const theirs = f.descriptors.get(f.scriptHash(peer.outs[0].script));
+			expect(theirs).to.equal(undefined);
+			f.descriptors.set(f.scriptHash(peer.outs[0].script), other);
+			await rejects(signs([0, 1]), "the peer's input is the wallet's");
+			f.descriptors.delete(f.scriptHash(peer.outs[0].script));
+			f.descriptors.delete(f.scriptHash(prevouts.scripts[0]));
+			await rejects(signs([0]), "the script is not the wallet's");
+			f.descriptors.set(f.scriptHash(prevouts.scripts[0]), coin);
+			prevouts.values[0] += 1n;
+			await rejects(signs([0]), 'another amount than its record');
 		});
 
 		it('refuses stale amounts, foreign change, unowned pledges and a peer-designated wallet coin', async () => {

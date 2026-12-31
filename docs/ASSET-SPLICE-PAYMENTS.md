@@ -489,7 +489,7 @@ With an outgoing expiry E and the delta of 40: the exit goes at E + 6, the timeo
 **An asset splice with HTLCs in flight** is allowed today:
 - it starts only while every pending HTLC is outside its claim margin (`src/lightning/channel/asset-splice-transport.ts:602-613`);
 - it carries every committed HTLC into the candidate (ASSET-SPLICING.md, "While several funding outputs are live");
-- it ends quiescence after 60 seconds or at the claim margin (`:93`).
+- it ends quiescence after 60 seconds or at the claim margin (`:93`). Once a side has the peer's commitment signatures, its splice goes on over the next connection, until the claim margin.
 
 Rounds wait while the splice is built (`asset-splice-update-batch.ts:296-304`), and from its funding signatures each round signs every live funding. For payments, admission goes on, and the outbox waits within `maxHtlcs`. An asset splice is refused while a version 2 round is in progress, since the head reads `intent-v2` too.
 

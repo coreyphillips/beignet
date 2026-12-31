@@ -14,13 +14,12 @@ method AssetCloseSteps.offer(): Buffer
 method AssetCloseSteps.shutdown(req: { script: Buffer; start?: boolean; message?: Buffer; }): Buffer | undefined
 unexported type AssetEraRow = IAssetSpliceBeginRow | AssetSpliceExitEvent | AssetSpliceLockJournalEvent
 unexported type AssetSpliceExitEvent = { kind: 'exit-proofs'; evidence: beignet/lightning#channel.IAssetSpliceExitProofs; } | { kind: 'funding-reserved'; localInputs: string[]; finalDigest: string; stateNumber: string; evidenceHash: string; } | { kind: 'funding-released'; finalDigest: string; stateNumber: string; evidenceHash: string; wire: string; }
-unexported type AssetSpliceInputVerifier = (coin: { txid: Buffer; vout: number; scriptPubKey: Buffer; }) => Promise<'unspent' | 'spent-or-missing' | 'spent' | 'unknown'>
 unexported type AssetSpliceLockJournalEvent = { kind: 'asset-splice-lock'; event: IAssetSpliceLockEvent; blockHeight?: number; } | { kind: 'asset-splice-imported'; finalDigest: string; txid: string; blockHash: string; }
 unexported class AssetSpliceSignatureRound
 constructor AssetSpliceSignatureRound(store: SqliteStorage, authority: FinalOpeningAuthority, root: bip32#BIP32Interface, layout: IAssetSpliceLayout, verified: Verified, index: number)
 method AssetSpliceSignatureRound.acceptCommitmentSigned(handle: VerifiedSpliceExitLeaves, wire: Buffer): Buffer
 method AssetSpliceSignatureRound.commitmentSigned(handle: VerifiedSpliceExitLeaves): Buffer
-method AssetSpliceSignatureRound.nextFunding(host: IAssetSpliceSigningHost, ctx: beignet/lightning#channel.IAssetSpliceContext, verify: AssetSpliceInputVerifier): Promise<Buffer | undefined>
+method AssetSpliceSignatureRound.nextFunding(host: IAssetSpliceSigningHost, ctx: beignet/lightning#channel.IAssetSpliceContext, verify: SpliceInputVerifier): Promise<Buffer | undefined>
 method AssetSpliceSignatureRound.receiveFunding(wire: Buffer): void
 method AssetSpliceSignatureRound.retainExits(host: IAssetSpliceSigningHost, ctx: beignet/lightning#channel.IAssetSpliceContext, handle: VerifiedSpliceExitLeaves): Promise<beignet/lightning#channel.IAssetSpliceExitProofs>
 method AssetSpliceSignatureRound.signExitHtlcs(host: IAssetSpliceSigningHost, ctx: beignet/lightning#channel.IAssetSpliceContext, shares: beignet/lightning#channel.AssetOpenPair<Buffer>): Promise<Buffer>
@@ -259,7 +258,7 @@ unexported interface IAssetSpliceSigningHost
 method IAssetSpliceSigningHost.retainSpliceExits(ctx: beignet/lightning#channel.IAssetSpliceContext, views: beignet/lightning#channel.IAssetSpliceHostExitViews, exact: Both<bitcoinjs-lib#Transaction>): Promise<beignet/lightning#channel.IAssetSpliceExitProofs>
 method IAssetSpliceSigningHost.signSpliceExitHtlcs?(ctx: beignet/lightning#channel.IAssetSpliceContext, views: beignet/lightning#channel.IAssetSpliceHostExitViews, jointShares: beignet/lightning#channel.AssetOpenPair<Buffer>, signer: beignet/lightning#channel.IAssetUpdateHtlcSigner): Promise<Buffer>
 method IAssetSpliceSigningHost.signSpliceExits(ctx: beignet/lightning#channel.IAssetSpliceContext, views: beignet/lightning#channel.IAssetSpliceHostExitViews): Promise<Buffer>
-method IAssetSpliceSigningHost.signSpliceFunding(ctx: beignet/lightning#channel.IAssetSpliceContext, finalDigest: Buffer, ...args: Parameters<FinalFundingWitnessSigner>): Promise<Buffer[][]>
+method IAssetSpliceSigningHost.signSpliceFunding(ctx: beignet/lightning#channel.IAssetSpliceContext, finalDigest: Buffer, ...args: [ ...signer: Parameters<FinalFundingWitnessSigner>, spent?: readonly number[] ]): Promise<Buffer[][]>
 method IAssetSpliceSigningHost.verifySpliceExits(ctx: beignet/lightning#channel.IAssetSpliceContext, views: beignet/lightning#channel.IAssetSpliceHostExitViews, shares: beignet/lightning#channel.AssetOpenPair<Buffer>, htlcShares?: beignet/lightning#channel.AssetOpenPair<Buffer>): Promise<Both<IAssetSpliceExitEvidence>>
 unexported interface IAssetSpliceUnitMovement
 property IAssetSpliceUnitMovement.assetId: string
@@ -671,6 +670,7 @@ property IReleasedFinalConversion.unanswered?: boolean
 unexported interface ISpliceSignatureRequest
 property ISpliceSignatureRequest.candidate: IFinalSpliceCandidate
 property ISpliceSignatureRequest.intent: IFinalSpliceIntent
+property ISpliceSignatureRequest.spent?: readonly number[]
 unexported interface IStoredAssetLeaf
 property IStoredAssetLeaf.leafVersion?: number
 property IStoredAssetLeaf.script: string
@@ -696,6 +696,7 @@ unexported type Pair<T> = readonly [ initiator: T, acceptor: T ]
 unexported type Prevouts = { scripts: Buffer[]; values: bigint[]; }
 unexported type Scope = (typeof scopes)[number] | 'asset-recovery-frame'
 unexported type Side = 'local' | 'peer'
+unexported type SpliceInputVerifier = (coin: { txid: Buffer; vout: number; scriptPubKey: Buffer; }) => Promise<'unspent' | 'spent-or-missing' | 'spent' | 'unknown'>
 class SqliteStorage implements beignet/lightning#storage.IStorageBackend
 constructor SqliteStorage(dbPath: string, onCorruptRow?: (error: unknown) => void, opts?: { encryptionKey?: Buffer; [boundWallet]?: string; })
 static readonly property SqliteStorage.CURRENT_SCHEMA_VERSION = 21

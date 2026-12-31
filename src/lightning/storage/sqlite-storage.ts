@@ -6616,11 +6616,12 @@ export class SqliteStorage implements IStorageBackend {
 				own: [...finalOpeningWalletOutpoints([candidate])],
 				signed: nonces.signing?.fundingLocal !== undefined
 			};
+		// Only of a splice that this side has signed. Until then it may still have
+		// to, with all of its coins: the peer cannot take its own signature back.
 		const splice = (
 			funding: IFinalFundingReference,
 			parent: string,
 			own: string[],
-			signed: boolean,
 			known: readonly string[]
 		): IFundingInputs | undefined =>
 			this.spliceParentClosed(channelId, parent)
@@ -6632,19 +6633,19 @@ export class SqliteStorage implements IStorageBackend {
 						).filter((input) => input.txid + ':' + input.vout !== parent),
 						own,
 						parent,
-						signed
+						signed: true
 				  };
 		for (const a of this.spliceScopeAttempts(channelId))
 			if (
 				a.aborted === undefined &&
 				a.candidate &&
+				releasedFinalSpliceFunding(a) &&
 				candidateTxid(a.candidate) === txid
 			)
 				return splice(
 					a.candidate.funding,
 					parentOutpoint(a.intent.parent),
 					spliceIntentOutpoints(a),
-					!!releasedFinalSpliceFunding(a),
 					a.intent.inputs.map(({ prevTxHex }) => prevTxHex)
 				);
 		const rows = this.assetSpliceScope<AssetSpliceExitEvent>(channelId);
@@ -6656,12 +6657,13 @@ export class SqliteStorage implements IStorageBackend {
 			(r) => r.kind !== 'exit-proofs' && r.finalDigest === proofs?.finalDigest
 		);
 		const reserved = phases.find((r) => r.kind === 'funding-reserved');
-		return proofs && reserved?.kind === 'funding-reserved'
+		return proofs &&
+			reserved?.kind === 'funding-reserved' &&
+			phases.some((r) => r.kind === 'funding-released')
 			? splice(
 					proofs.candidate.funding,
 					proofs.parent.fundingTxid + ':' + proofs.parent.outputIndex,
 					reserved.localInputs,
-					phases.some((r) => r.kind === 'funding-released'),
 					[]
 			  )
 			: undefined;

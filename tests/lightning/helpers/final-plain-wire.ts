@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { payments, Transaction } from 'bitcoinjs-lib';
 import { FinalOpeningTransport } from '../../../src/lightning/channel/final-opening-transport';
 import type { IFinalOpeningMessage } from '../../../src/lightning/channel/final-opening-runtime';
+import type { FinalSplicePlan } from '../../../src/lightning/channel/final-splice-session';
 import { FinalSpliceTransport } from '../../../src/lightning/channel/final-splice-transport';
 import type { FinalFundingWitnessSigner } from '../../../src/lightning/storage/final-opening-funding';
 import { sha256 } from '../../../src/lightning/crypto/provider';
@@ -117,6 +118,27 @@ export function closeCooperatively(
 	return txs as Buffer[];
 }
 
+/** A splice of output 0 of each of these coins of side 0's wallet into the channel. */
+export const spliceInOf = (coins: readonly Transaction[]): FinalSplicePlan => ({
+	localDelta: '10000',
+	feeBudget: '1000',
+	feerate: 253,
+	locktime: 0,
+	inputs: coins.map((coin) => ({
+		prevTxHex: coin.toHex(),
+		vout: 0,
+		sequence: 0xfffffffd
+	})),
+	outputs: [
+		{
+			value: String(
+				coins.reduce((sum, { outs }) => sum + outs[0].value, 0) - 11_000
+			),
+			script: coins[0].outs[0].script.toString('hex')
+		}
+	]
+});
+
 /** The final opening and splice transports of both devices, joined by an in-memory wire. */
 export function plainWire(
 	stores: readonly SqliteStorage[],
@@ -209,31 +231,13 @@ export function plainWire(
 				}
 			]
 		});
-	/** The same for a splice of output 0 of each of these coins of side 0's wallet into the channel. */
+	/** The same for `spliceInOf` these coins. */
 	const spliceIn = (
 		coins: readonly Transaction[],
 		signs: FinalFundingWitnessSigner
 	): Promise<Transaction> => {
 		sign = signs;
-		return splice({
-			localDelta: '10000',
-			feeBudget: '1000',
-			feerate: 253,
-			locktime: 0,
-			inputs: coins.map((coin) => ({
-				prevTxHex: coin.toHex(),
-				vout: 0,
-				sequence: 0xfffffffd
-			})),
-			outputs: [
-				{
-					value: String(
-						coins.reduce((sum, { outs }) => sum + outs[0].value, 0) - 11_000
-					),
-					script: coins[0].outs[0].script.toString('hex')
-				}
-			]
-		});
+		return splice(spliceInOf(coins));
 	};
 	async function splice(
 		intent: Parameters<FinalSpliceTransport['start']>[1]

@@ -1211,6 +1211,10 @@ interface ChannelInfo {
   };
   fundingUnreadSince?: number;  // under mainnet's rules, since when no read of a final channel's funding has an answer; absent while one has
   localDataLoss?: true;     // a final channel whose data here is older than its peer's: only the peer can close it, and its balances are not known (they read 0): see docs/CLOSING-ON-CHAIN.md
+  spliceWait?: {            // a final channel's splice, once a side has signed it for release (on an asset channel: once both wallets have signed the asset's part), until both sides have
+    waitsFor: 'server' | 'wallet' | 'peer';
+    since: number;          // ms since the epoch, of this run
+  };
   closeStatus?: {           // present for closing/closed channels
     closer: 'local' | 'remote' | 'cooperative' | 'unknown';
     reason?: string;        // 'user' or an automatic close code; absent for peer closes
@@ -2096,6 +2100,18 @@ It also limits which final channels there are:
 - Without an extension for asset channels, a wallet made with `--asset-conversion` opens a plain final channel only with a peer whose node ID is in `finalChannelPeers`, a list in config.json. That holds for the side that asks and for the side that accepts, so each has to name the other. While the list is empty the node does not tell its peers that it takes such channels (feature bit 81). Only openings read the list: a channel that is open does not need its peer on it. With an extension for asset channels the list is not read, and bit 463 decides as it does without the option.
 
 Use the ordinary splice-in and splice-out commands to change the channel capacity. Both parties retain enforceable commitments for the old and new funding while the splice awaits matching locks. Ordinary payments during that interval commit to each live funding outpoint. The daemon supports one pending splice per channel. It declines fee replacement during opening and splicing. Once both peers lock the new funding at the negotiated depth, subsequent updates spend the new outpoint. If a peer discards an unsigned splice on disconnect, the original wallet releases its selected inputs and a retry uses new funding keys.
+
+Before a side signs a splice for release, it asks its chain server whether every input is unspent. In a plain splice, the first to sign gives it up when it has no answer within 12 seconds. The second cannot, since the first cannot take its signature back. On an asset channel neither side gives up, since both wallets have signed the asset's part by then. A side that does not give up asks again at each block and at each connection, and the splice goes on by itself at the first answer. Until then the channel takes no payment and no cooperative close, and `spliceWait` in `GET /channels` says what it waits for:
+
+| `waitsFor` | What it means | What a person can do |
+|---|---|---|
+| `server` | The server has no answer about an input of the splice. | Wait. If it stays so for hours while the wallet is online, use another server. If another server does not help, a coin of the splice may be gone, and only a force close ends the wait. |
+| `wallet` | The server has answered, and this wallet cannot sign yet, for instance because its list of coins is not loaded. | Wait for the next block. If it stays so, the log has the reason. |
+| `peer` | This side has signed, and the peer has not. | Wait for the peer, or ask who runs it to look at its server. |
+
+`beignet channel forceclose` ends the wait in each case. A payment under way whose deadline comes closes the channel by force too.
+
+If the answer is that another transaction has spent a wallet coin of a plain channel's splice, the second side signs all the same. That splice can never confirm, but payments go on in both directions, as they do while any splice waits for its block. A cooperative close and another splice are refused, so such a channel ends with a force close. On an asset channel the wallet host decides. One that refuses such a coin, as today's does, leaves the splice waiting with `wallet`, and a force close ends the wait.
 
 Use `beignet channel close <channelId>` for a cooperative close or `beignet channel forceclose <channelId>` to publish the current unilateral exit. An original daemon with a chain connection claims its eligible outputs to the wallet after the applicable delay. A local HTLC second-stage transaction also needs a spendable wallet fee input. A payment that reaches its deadline unsettled closes the channel by itself, at a block or within a minute of a start.
 

@@ -15,6 +15,12 @@ import {
 import type { IFundingProvider } from '../node/types';
 import type { IFinalSpliceAttempt } from './final-splice-state';
 import { lastSpliceWire } from './final-splice-transcript';
+import {
+	spentSpliceInputs,
+	SpliceInputsUnread,
+	SpliceWaits,
+	type ISpliceWait
+} from './splice-look';
 import type {
 	IFinalOpeningRuntime,
 	IFinalOpeningMessage
@@ -56,7 +62,11 @@ export class FinalSpliceTransport {
 	) {}
 	// A fresh object distinguishes depth returning while an earlier prevout lookup was in flight.
 	private readonly fundingEvidence = new Map<string, object>();
+	/** Splices whose next step needs their funding's depth or the server's answer. */
 	private readonly paused = new Set<string>();
+	/** The depth evidence with which this connection has asked the server. */
+	private readonly looked = new Map<string, object>();
+	private readonly waits = new SpliceWaits();
 	/** Channels whose peer has not answered yet that we take no part in a splice of its. */
 	private readonly refused = new Set<string>();
 
@@ -65,15 +75,36 @@ export class FinalSpliceTransport {
 			if (!this.fundingEvidence.has(id)) this.fundingEvidence.set(id, {});
 		} else this.fundingEvidence.delete(id);
 	}
-	awaitingDepth(id: string): boolean {
-		return this.paused.has(id);
+	/** Whether a step of its own may take the splice on (`resume`). */
+	resumes(id: string): boolean {
+		return this.paused.has(id) && this.fundingEvidence.has(id);
+	}
+	/**
+	 * Whether that step is the connection's first look at the inputs. After it
+	 * only a block asks again, whatever the peer repeats.
+	 */
+	looksFirst(id: string): boolean {
+		return (
+			this.resumes(id) && this.looked.get(id) !== this.fundingEvidence.get(id)
+		);
+	}
+	/** What a splice that this side or the peer has signed for release waits for. */
+	waitsFor(id: string): ISpliceWait | undefined {
+		return this.waits.get(id);
 	}
 	forget(id: string): void {
 		this.fundingEvidence.delete(id);
 		this.paused.delete(id);
 		this.refused.delete(id);
+		this.settled(id);
+	}
+	/** The splice has both signatures, or is given up: nothing waits for it. */
+	private settled(id: string): void {
+		this.looked.delete(id);
+		this.waits.end(id);
 	}
 	disconnected(id: string): void {
+		this.looked.delete(id);
 		this.refused.delete(id);
 	}
 	requiresDepth(id: string, type: M): boolean {
@@ -226,7 +257,7 @@ export class FinalSpliceTransport {
 			!a ||
 			a.aborted !== undefined ||
 			!this.unsigned(a) ||
-			lastSpliceWire(a, false, M.TX_SIGNATURES)
+			this.signedByPeer(a)
 		)
 			return;
 		await this.retire(
@@ -254,24 +285,38 @@ export class FinalSpliceTransport {
 		});
 	}
 	private async resolve(
-		request: ISpliceSignatureRequest
+		id: string,
+		request: ISpliceSignatureRequest,
+		current: () => boolean
 	): Promise<FinalFundingWitnessSigner> {
-		const { candidate: c } = request;
-		for (const [index, v] of c.tx.ins.entries()) {
-			const verdict = await this.verify({
-				txid: v.hash,
-				vout: v.index,
-				scriptPubKey: c.scripts[index]
-			});
-			if (verdict !== 'unspent')
-				throw new Error('Splice input is not verified unspent');
-		}
+		const spent = await spentSpliceInputs(
+			request.candidate,
+			this.verify,
+			() => {
+				if (!current()) throw new Error('Splice went on without this answer');
+			},
+			this.signedByPeer(this.latest(id))
+		);
 		const wallet = this.wallet();
 		if (!wallet?.resolveFinalSpliceInputs)
 			throw new Error('Missing original splice wallet input verifier');
-		return wallet.resolveFinalSpliceInputs(request);
+		// With a coin that is spent the splice can never confirm. It is signed all
+		// the same: the peer cannot take its signature back, and only a splice that
+		// both have signed lets the channel go on.
+		return wallet.resolveFinalSpliceInputs(
+			spent.length ? { ...request, spent } : request
+		);
 	}
-	async drive(id: string, current: () => boolean): Promise<void> {
+	/**
+	 * Take the splice as far as it goes, and ask the server about its inputs only
+	 * where `look` says so: that takes a while. No channel_reestablish waits for
+	 * it, and the peer's next messages for the channel do.
+	 */
+	private async drive(
+		id: string,
+		current: () => boolean,
+		look = false
+	): Promise<void> {
 		const session = this.session(id);
 		const a = this.latest(id);
 		this.paused.delete(id);
@@ -290,13 +335,14 @@ export class FinalSpliceTransport {
 		while (result && current()) {
 			if (result.verify) {
 				const before = this.fundingEvidence.get(id);
-				if (!before) {
+				if (!before || !look) {
 					this.paused.add(id);
 					return;
 				}
+				this.looked.set(id, before);
 				let signer: FinalFundingWitnessSigner;
 				try {
-					signer = await this.resolve(result.verify);
+					signer = await this.resolve(id, result.verify, current);
 				} catch (error) {
 					if (!current()) return;
 					if (this.fundingEvidence.get(id) !== before) continue;
@@ -320,6 +366,50 @@ export class FinalSpliceTransport {
 			if (!current()) return;
 			result = next();
 		}
+		const now = this.latest(id);
+		if (now.funded) this.settled(id);
+		else if (!this.unsigned(now)) this.waits.note(id, 'peer');
+	}
+	/** The step that asks the server, and signs for release on its answer. */
+	async resume(id: string, current: () => boolean): Promise<void> {
+		try {
+			await this.drive(id, current, true);
+		} catch (error) {
+			if (current()) await this.failed(id, error, true);
+		}
+	}
+	/**
+	 * The peer cannot take back its signature for release, so a splice that has
+	 * it stays, whatever fails here. Any other ends, unless this side has signed.
+	 */
+	private async failed(
+		id: string,
+		error: unknown,
+		look = false
+	): Promise<void> {
+		// Re-read the durable witness record after asynchronous wallet and chain checks.
+		const a = this.latest(id);
+		if (!a || !this.unsigned(a) || a.adopted || a.aborted !== undefined)
+			throw error;
+		if (!this.signedByPeer(a)) {
+			await this.retire(id, 'Refused splice negotiation', 'send');
+			return;
+		}
+		const reason = error instanceof Error ? error.message : String(error);
+		if (look) {
+			// The next block or connection asks again.
+			this.paused.add(id);
+			this.waits.note(
+				id,
+				error instanceof SpliceInputsUnread ? 'server' : 'wallet'
+			);
+			if (!this.waits.tells(id, reason)) return;
+		}
+		// Told as an error of its own: some that a message causes close a channel.
+		throw new Error(reason);
+	}
+	private signedByPeer(a: Pick<IFinalSpliceAttempt, 'messages'>): boolean {
+		return !!lastSpliceWire(a, false, M.TX_SIGNATURES);
 	}
 	private unsigned(
 		a: Pick<IFinalSpliceAttempt, 'messages' | 'funded'>
@@ -350,6 +440,7 @@ export class FinalSpliceTransport {
 	): Promise<void> {
 		const response = this.session(id).abort(reason, wire === 'send');
 		this.paused.delete(id);
+		this.settled(id);
 		if (wire !== 'none') this.sendFor(id, response);
 		await this.release(id);
 		this.aborted(id, reason);
@@ -488,12 +579,7 @@ export class FinalSpliceTransport {
 			session.receive(msg, previous);
 			await this.drive(id, current);
 		} catch (error) {
-			if (!current()) return;
-			const a = this.latest(id);
-			if (!a || !this.unsigned(a) || a.adopted || a.aborted !== undefined)
-				throw error;
-			// Re-read the durable witness record after asynchronous wallet and chain checks.
-			await this.retire(id, 'Refused splice negotiation', 'send');
+			if (current()) await this.failed(id, error);
 		}
 	}
 	reconnectFields(id: string): Partial<IChannelReestablishMessage> {

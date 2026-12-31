@@ -12,6 +12,7 @@ import type { IChannelConfig, ChannelState } from '../channel/types';
 import type { IConversionStatus } from '../channel/asset-opening-provider';
 import type { IFinalCloseOutput } from '../channel/final-closes';
 import type { IFinalExitWait } from '../channel/final-exit-waits';
+import type { ISpliceWait } from '../channel/splice-look';
 import type {
 	IAuxiliaryChannelConfig,
 	IAuxiliaryPayment
@@ -1679,6 +1680,14 @@ export interface IChannelInfo {
 	 * what comes home.
 	 */
 	localDataLoss?: true;
+	/**
+	 * What a splice of a final channel waits for once a side has signed it for
+	 * release or, on an asset channel, once both wallets have signed the asset's
+	 * part, and since when (ms since the epoch, of this run). Until both sides
+	 * have signed it for release, the channel takes no payment. The README of the
+	 * CLI says what each word means for a person.
+	 */
+	spliceWait?: ISpliceWait;
 }
 
 /**
