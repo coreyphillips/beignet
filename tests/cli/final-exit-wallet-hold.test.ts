@@ -28,6 +28,7 @@ import {
 	type ExitWorld,
 	type IExitWorldOptions
 } from '../lightning/helpers/final-exit-world';
+import { named } from '../lightning/helpers/final-network';
 
 const MNEMONIC =
 	'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -254,7 +255,7 @@ describe("Mainnet's rules: the wallet's own sends after a child went out", funct
 
 	it('without the rules a send picks as before', async () => {
 		const { w, node, provider, sent, child } = await app();
-		Object.assign(node, { storage: {} });
+		Object.assign(node, { storage: named({}) });
 		provider.keepSponsorCoins(() => {
 			throw new Error('the rule was asked');
 		});

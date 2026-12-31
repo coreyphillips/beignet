@@ -87,6 +87,7 @@ import {
 import { writableState } from './helpers/writable-state';
 import { createNode, openReadyChannel } from './helpers/loopback-nodes';
 import type { LightningNode } from '../../src/lightning/node/lightning-node';
+import { fixtureRecord } from './helpers/final-network';
 import {
 	assetTypePair,
 	plainTypePair,
@@ -980,7 +981,8 @@ describe('Asset splice agreement and layout refuse the asset conversion TLV (#21
 			channel,
 			l.init,
 			l.ack,
-			[hash(11), hash(12)]
+			[hash(11), hash(12)],
+			fixtureRecord()
 		).then(
 			() => null,
 			(e: Error) => e.message
@@ -1002,7 +1004,8 @@ describe('Asset splice agreement and layout refuse the asset conversion TLV (#21
 				channel,
 				init,
 				ack,
-				[hash(11), hash(12)]
+				[hash(11), hash(12)],
+				fixtureRecord()
 			).then(
 				() => null,
 				(e: Error) => e.message

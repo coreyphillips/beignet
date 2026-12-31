@@ -57,6 +57,22 @@ export interface IFinalWalletNetwork {
 		readonly payment: number;
 		readonly channel: number;
 	};
+	/**
+	 * Under mainnet's rules, the most sats that one final channel holds, both
+	 * sides together. It keeps a channel from growing, and never from shrinking,
+	 * from closing or from the way back to bitcoin, whatever a side adds there.
+	 *
+	 * A release that lowers it has more to do. After a restart an asset splice
+	 * asks again, also one whose signing has begun, and a refusal there would
+	 * leave it without an end: that release asks only before the signing.
+	 */
+	readonly channelCap?: number;
+	/**
+	 * Whether a channel can be opened with an asset in it. Where it cannot, a
+	 * channel opens with bitcoin and is switched to the asset: the engine
+	 * proves the funding of a switch, and not that of such an opening.
+	 */
+	readonly directAssetOpenings?: boolean;
 }
 
 const ASSET_FEE_CAPS = Object.freeze({
@@ -64,6 +80,7 @@ const ASSET_FEE_CAPS = Object.freeze({
 	payment: 15_000,
 	channel: 265_000
 });
+const CHANNEL_CAP = 1_000_000;
 
 /** The target of every regtest header. */
 export const REGTEST_HEADER_TARGET = 0x207fffff;
@@ -91,7 +108,9 @@ const REGTEST: IFinalWalletNetwork = Object.freeze({
 	electrumNetwork: 'bitcoinRegtest',
 	addresses: networks.regtest,
 	headerFloor: REGTEST_HEADER_TARGET,
-	assetFeeCaps: ASSET_FEE_CAPS
+	assetFeeCaps: ASSET_FEE_CAPS,
+	channelCap: CHANNEL_CAP,
+	directAssetOpenings: true
 });
 const MAINNET: IFinalWalletNetwork = Object.freeze({
 	name: 'mainnet',
@@ -101,7 +120,8 @@ const MAINNET: IFinalWalletNetwork = Object.freeze({
 	electrumNetwork: 'bitcoin',
 	addresses: networks.bitcoin,
 	headerFloor: MAINNET_HEADER_FLOOR,
-	assetFeeCaps: ASSET_FEE_CAPS
+	assetFeeCaps: ASSET_FEE_CAPS,
+	channelCap: CHANNEL_CAP
 });
 const NETWORKS: readonly IFinalWalletNetwork[] = [
 	REGTEST,
@@ -130,6 +150,11 @@ const NETWORKS: readonly IFinalWalletNetwork[] = [
  * refused on every network but regtest. Tests turn it on to drive a mainnet
  * wallet over a fake chain; nothing else may, and the package does not
  * export it.
+ *
+ * Once a release has it on, no later one may turn it off. Such a release would
+ * refuse to open the wallets made in between, and nobody would watch their
+ * channels. The brake is the record's `channelCap`: a release that lowers it
+ * keeps channels from opening and growing. What else it has to do is said there.
  */
 export const mainnetFinalWallets = { enabled: false };
 
@@ -155,6 +180,14 @@ export function finalNetworkOfIdentity(identity: string): IFinalWalletNetwork {
 	const network = finalNetworkNamed(JSON.parse(identity)[2]);
 	if (!network) throw new Error('Invalid final wallet network');
 	return network;
+}
+
+/**
+ * Whether whoever makes a wallet on this network has to accept first that its
+ * channels are lost with its folder: wherever its coins have a worth.
+ */
+export function asksForConsent(network: IFinalWalletNetwork): boolean {
+	return network !== REGTEST;
 }
 
 export function admitsFinalIdentity(identity: string): boolean {
@@ -248,12 +281,49 @@ export function mostAssetPayments(store: object): number {
 		: Infinity;
 }
 
+/**
+ * Why a final channel of this wallet may not come to hold `capacity` sats,
+ * or null. `now` is what it holds already.
+ */
+export function finalCapacityRefusal(
+	store: object,
+	capacity: bigint,
+	now = 0n
+): string | null {
+	const { channelCap } = finalNetworkOf(store);
+	return channelCap !== undefined &&
+		underMainnetRules(store) &&
+		capacity > BigInt(channelCap) &&
+		capacity > now
+		? `A final channel holds at most ${channelCap} sats, and this one would hold ${capacity}`
+		: null;
+}
+
+/** The sats that still fit in a final channel that holds `now`, or undefined without a cap. */
+export function finalChannelRoom(
+	store: object,
+	now: bigint
+): bigint | undefined {
+	const { channelCap } = finalNetworkOf(store);
+	if (channelCap === undefined || !underMainnetRules(store)) return undefined;
+	return now < BigInt(channelCap) ? BigInt(channelCap) - now : 0n;
+}
+
 /** Give a wallet's chain backend the network and the rules of its store, so the two cannot disagree. */
 export function bindFinalBackend(store: object, backend: object): void {
 	const network = finalNetworkOf(store);
 	Object.defineProperty(backend, networkKey, { value: network });
 	if (network === REGTEST && underMainnetRules(store))
 		turnOnMainnetRules(backend);
+}
+
+/**
+ * Mark another view of a store like the store, so that whoever holds only the
+ * view asks for the right network and rules. An ordinary wallet's store has
+ * no mark, and its view gets none.
+ */
+export function markFinalView(store: object, view: object): void {
+	if (networkKey in store) bindFinalBackend(store, view);
 }
 
 /** Whether a chain hash is that of a network final wallets may run on. */

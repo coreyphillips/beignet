@@ -11,8 +11,8 @@ import { randomBytes } from 'crypto';
 import path from 'path';
 import { scratch } from './helpers/channel-type-pairs';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import type { IFinalWalletBinding } from '../../src/lightning/storage/final-wallet-format';
+import { generateFinalGeneration } from './helpers/final-generation';
 import {
 	bindProbe,
 	claimCount,
@@ -37,7 +37,7 @@ describe('Final opening authority: wallet input release (#2308)', function () {
 		file: string;
 		binding: IFinalWalletBinding;
 	} {
-		const { binding } = generateFinalDaemonWallet(true);
+		const { binding } = generateFinalGeneration(2);
 		const file = path.join(s.dir(), 'wallet.db');
 		const store = SqliteStorage.createFinalWallet(file, binding);
 		s.closing(() => store.close());

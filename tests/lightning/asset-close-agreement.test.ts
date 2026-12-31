@@ -16,6 +16,7 @@ import type {
 	IAssetCloseParent
 } from '../../src/lightning/channel';
 import { sha256 } from '../../src/lightning/crypto/provider';
+import { fixtureRecord } from './helpers/final-network';
 import {
 	CLOSE_ASSET,
 	CloseHostStub,
@@ -152,7 +153,13 @@ describe('Asset close agreement (#2226)', function () {
 		host: CloseHostStub,
 		ctx = context(true)
 	): Promise<{ agreement: Buffer; finalDigest: Buffer; tx: Transaction }> => {
-		const a = await prepareAssetCloseAgreement(host, ctx, facts(), PROPOSALS);
+		const a = await prepareAssetCloseAgreement(
+			host,
+			ctx,
+			facts(),
+			PROPOSALS,
+			fixtureRecord()
+		);
 		const result = await a.finalize(
 			[Buffer.alloc(64, 1), Buffer.alloc(64, 2)],
 			[Buffer.of(3), Buffer.of(4)]

@@ -56,6 +56,7 @@ property BeignetConfig.fforReceiveFunding?: FforReceiveFunding
 property BeignetConfig.fforSettle?: { enabled: boolean; maxBudgetMsat?: string | number; maxEpochBlocks?: number; feeBaseMsat?: number; feePpm?: number; }
 property BeignetConfig.fforSettleConcurrent?: boolean
 property BeignetConfig.fforWitness?: { enabled: boolean; maxMailboxes?: number; maxBytes?: number; }
+property BeignetConfig.finalChannelPeers?: string[]
 property BeignetConfig.finalCommitmentUpdates?: boolean
 property BeignetConfig.finalTaprootWallet?: boolean
 property BeignetConfig.forwardingEnabled?: boolean
@@ -597,6 +598,7 @@ property BeignetNodeEvents.'transaction:received': (info: OnchainTxInfo) => void
 property BeignetNodeEvents.'transaction:sent': (info: OnchainTxInfo) => void
 property BeignetNodeEvents.log: (entry: { level: string; message: string; data?: Record<string, unknown>; timestamp: number; }) => void
 interface BeignetNodeOptions extends IrohDaemonConfig, PorchDaemonConfig, ElectrumTlsConfig
+property BeignetNodeOptions.acceptDeviceBoundChannels?: boolean
 property BeignetNodeOptions.addressType?: 'p2wpkh' | 'p2tr'
 property BeignetNodeOptions.alias?: string
 property BeignetNodeOptions.allowMultipleInstances?: boolean
@@ -632,6 +634,7 @@ property BeignetNodeOptions.fforReceiveFunding?: FforReceiveFunding
 property BeignetNodeOptions.fforSettle?: { enabled: boolean; maxBudgetMsat?: string | number; maxEpochBlocks?: number; feeBaseMsat?: number; feePpm?: number; }
 property BeignetNodeOptions.fforSettleConcurrent?: boolean
 property BeignetNodeOptions.fforWitness?: { enabled: boolean; maxMailboxes?: number; maxBytes?: number; }
+property BeignetNodeOptions.finalChannelPeers?: string[]
 property BeignetNodeOptions.finalCommitmentUpdates?: boolean
 property BeignetNodeOptions.finalTaprootWallet?: boolean
 property BeignetNodeOptions.forwardingEnabled?: boolean

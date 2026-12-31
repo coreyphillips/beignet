@@ -24,9 +24,8 @@ export function generateFinalGeneration(
 	generation: FinalGeneration,
 	network = fixtureRecord()
 ): ReturnType<typeof generateFinalDaemonWallet> {
-	const flags = finalGenerationFlags(generation);
-	if (network)
-		return (generateFinalDaemonWallet as Generate)(...flags, network);
-	while (flags.length && !flags[flags.length - 1]) flags.pop();
-	return (generateFinalDaemonWallet as Generate)(...flags);
+	return (generateFinalDaemonWallet as Generate)(
+		...finalGenerationFlags(generation),
+		network
+	);
 }

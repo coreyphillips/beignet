@@ -976,6 +976,14 @@ export interface INodeConfig {
 	 */
 	beforeRestore?: (node: import('./lightning-node').LightningNode) => void;
 	/**
+	 * For a final wallet made for conversions that runs under mainnet's rules
+	 * without `auxiliaryChannels`: the node IDs of the peers that it opens
+	 * plain final channels with, by either side. Without one it opens none and
+	 * does not set the bit for them. Read at an opening only. Every other
+	 * wallet ignores it.
+	 */
+	finalChannelPeers?: string[];
+	/**
 	 * Liquidity ads (bLIP-0051) SELLER policy: when set, an inbound
 	 * open_channel2 carrying request_funds is answered with a signed will_fund
 	 * at these rates and the requested contribution is funded from the node's

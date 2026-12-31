@@ -34,7 +34,6 @@ import { MessageType } from '../../src/lightning/message/types';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
 import type { IFundingProvider } from '../../src/lightning/node/types';
 import { bindFinalDaemonView } from '../../src/lightning/storage/final-daemon-admission';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import {
 	TestChain,
@@ -75,7 +74,7 @@ function host(
 	const recovery = typeof enrolled === 'object' ? enrolled : undefined;
 	const fresh = recovery
 		? generateFinalGeneration(5)
-		: generateFinalDaemonWallet(false, !!enrolled);
+		: generateFinalGeneration(enrolled ? 3 : 1);
 	const db = SqliteStorage.createFinalWallet(
 		join(dir, 'lightning.db'),
 		fresh.binding

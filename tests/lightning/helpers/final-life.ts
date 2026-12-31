@@ -164,6 +164,10 @@ export interface ILifeSide {
 	/** A regtest wallet under mainnet's rules (`mainnetRulesOnRegtest`). */
 	rules?: boolean;
 	feeEstimator?: IFeeEstimator;
+	/** No host for asset channels, and the peers its operator names, by the ID of the other side. */
+	peers?: (other: string) => string[];
+	/** The value of the coin that funds the plain channels of `plainNodes`, in sats. */
+	funds?: number;
 	/** An earlier release, which runs this side's wallet and node. */
 	release?: IReleasedFinal;
 }
@@ -232,12 +236,16 @@ function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
 		};
 	const start = (i: 0 | 1): void => {
 		const { store: db, mnemonic } = wallets[i];
-		const { host, rules, feeEstimator, release } = sides[i];
+		const { host, rules, feeEstimator, peers, release } = sides[i];
 		if (rules) records().turnOnMainnetRules(db);
 		nodes[i] = finalTestNode(6, {
 			wallet: { db, mnemonic },
 			provider: provider(i),
 			...(host && { host }),
+			...(peers && {
+				withoutAssets: true,
+				finalChannelPeers: peers(wallets[1 - i].binding.nodeId)
+			}),
 			...(feeEstimator && { feeEstimator }),
 			...(release && { release })
 		});
@@ -315,13 +323,14 @@ export function plainNodes(
 ): ILiveNodes {
 	const key = Buffer.alloc(32, 7);
 	const script = payments.p2wpkh({ pubkey: getPublicKey(key) }).output!;
+	const funds = sides[0]?.funds ?? 500_000;
 	const coin = new Transaction();
 	coin.addInput(Buffer.alloc(32, 9), 0);
-	coin.addOutput(script, 500_000);
+	coin.addOutput(script, funds);
 	const input = {
 		prevTx: coin.toBuffer(),
 		prevOutputIndex: 0,
-		value: 500_000n,
+		value: BigInt(funds),
 		sequence: 0xfffffffd,
 		signWitness: (): Buffer[] => {
 			throw new Error('The final opening signs through its store');
@@ -366,6 +375,85 @@ export async function openPlainChannel(
 	});
 	await live.pump();
 	return live;
+}
+
+/**
+ * Both managers get a peer manager that hands their messages to the wire and
+ * knows the other's init, which a splice asks for. Without `provider` no
+ * splice spends a coin of the wallet, so there is nothing to sign. Set again
+ * after a restart. Returns the sides that asked for a new connection.
+ */
+export function connectManagers(
+	live: ILiveNodes,
+	provider: Partial<IFundingProvider> = {
+		resolveFinalSpliceInputs:
+			async (): Promise<FinalFundingWitnessSigner> =>
+			(_tx, indices): Buffer[][] =>
+				indices.map((): Buffer[] => [])
+	}
+): number[] {
+	const asked: number[] = [];
+	for (const i of [0, 1] as const) {
+		const features = FeatureFlags.fromBuffer(
+			live.nodes[1 - i].node.getLocalFeatures().toBuffer()
+		);
+		const manager = live.nodes[i].node.getChannelManager();
+		manager.setFundingProvider(provider as IFundingProvider);
+		Object.assign(manager, {
+			peerManager: {
+				getPeer: (): object => ({
+					getRemoteInit: (): object => ({ features })
+				}),
+				sendToPeer: (_: string, type: number, payload: Buffer): void => {
+					live.sent.push({ from: i, type, payload });
+				},
+				recyclePeer: (): void => {
+					asked.push(i);
+				}
+			}
+		});
+	}
+	return asked;
+}
+
+/**
+ * A P2WPKH coin of `sats` that a splice-in spends, and the funding provider
+ * that chooses and signs it: for `connectManagers`, and for the node that asks.
+ */
+export function spliceCoin(sats: number): {
+	coin: Transaction;
+	provider: Partial<IFundingProvider>;
+} {
+	const key = Buffer.alloc(32, 0x77);
+	const script = payments.p2wpkh({ pubkey: getPublicKey(key) }).output!;
+	const coin = new Transaction();
+	coin.addInput(Buffer.alloc(32, 0x78), 0);
+	coin.addOutput(script, sats);
+	return {
+		coin,
+		provider: {
+			selectSpliceInputs: async () => ({
+				inputs: [
+					{
+						prevTx: coin.toBuffer(),
+						prevOutputIndex: 0,
+						value: BigInt(sats),
+						sequence: 0xfffffffd,
+						signWitness: (): Buffer[] => {
+							throw new Error('The final splice signs through its store');
+						}
+					}
+				],
+				changeScript: script
+			}),
+			resolveFinalSpliceInputs:
+				async (): Promise<FinalFundingWitnessSigner> =>
+				(tx, indices, prevouts): Buffer[][] =>
+					indices.length
+						? walletSigner(key, indices[0], [])(tx, indices, prevouts)
+						: []
+		}
+	};
 }
 
 /** The id (hex) of the channel two nodes opened, from their first messages. */
@@ -599,6 +687,22 @@ function assetHosts(): IAssetFunder[] {
 	});
 }
 
+/** Two nodes that can open a channel with an asset in it, which both fund. */
+export function assetNodes(s: Scratch, side: ILifeSide = {}): ILiveNodes {
+	return liveNodes(
+		s,
+		assetHosts().map((host): ILifeSide => ({ ...side, ...host }))
+	);
+}
+
+/** Side i asks its peer for any channel, and takes any, as one of another build may. */
+export function withoutOpeningLimits(live: ILiveNodes, i: 0 | 1): void {
+	Object.assign(live.nodes[i].node.getChannelManager(), {
+		finalOpeningLimit: (): null => null,
+		finalCapacityLimit: (): null => null
+	});
+}
+
 /**
  * An asset channel both sides fund over the wire, then left by side 0's first
  * commitment. Side 0 loses power between remembering the opening and its own
@@ -606,7 +710,11 @@ function assetHosts(): IAssetFunder[] {
  * that nonce again.
  */
 async function openAssetAndExit(s: Scratch): Promise<ILifeTrace> {
-	const live = liveNodes(s, assetHosts());
+	const live = assetNodes(s);
+	// A mainnet wallet opens no such channel (final-opening-limits.test.ts).
+	// Past that limit it uses the keys of mainnet all the same.
+	if (fixtureNetwork().name === 'mainnet')
+		for (const i of [0, 1] as const) withoutOpeningLimits(live, i);
 	let cut = false;
 	live.wallets[0].store.finalOpeningTxComplete = (): never => {
 		cut = true;

@@ -1,8 +1,13 @@
 /**
- * A final wallet creation that stopped half way is finished on the network it
- * was started for. Its record names any network but regtest, whose record is
- * as it always was, and a run for another network is refused. The command
- * line itself takes no network but regtest.
+ * Who may make a final wallet on the command line, and on which network. The
+ * network has to be named, and off regtest one more word accepts that its
+ * channels are lost with its folder. No release takes another network than
+ * regtest yet, so the cases for mainnet open the gate themselves; `init`
+ * makes files and dials nobody.
+ *
+ * A creation that stopped half way is finished on the network it was started
+ * for. Its record names any network but regtest, whose record is as it always
+ * was, and a run for another network is refused.
  */
 import { expect } from 'chai';
 import { spawnSync } from 'child_process';
@@ -35,6 +40,17 @@ const DIST_RECORDS = path.join(
 );
 const NAMES = Object.keys(FIXTURE_NETWORKS) as FixtureNetworkName[];
 const INVALID = 'Invalid pending final wallet initialization';
+/** What is lost with the folder of such a wallet, in the words that whoever makes one has to accept. */
+const DEVICE_BOUND =
+	"This wallet's channels live on this disk only. " +
+	'Your recovery words bring back on-chain coins, never a channel. ' +
+	'A copy of this folder cannot sign, close or claim. ' +
+	'If the disk is lost while channels are open, their balance is lost unless the other side closes, and even then no tool collects it yet. ' +
+	'Never copy, move or roll back this folder. ' +
+	'Keep it online: never off for more than a few hours, and never while a payment is open. ' +
+	'Keep a confirmed coin of 25,000 sats for fees. ' +
+	'Such wallets are new: one final channel holds 1,000,000 sats at most. ' +
+	'An ordinary channel has no such limit and is lost with the disk too.';
 const refusal = (name: string): string =>
 	`The unfinished final wallet is for ${name}. Run init with --network ${name} to finish it.`;
 
@@ -182,7 +198,15 @@ describe('The network of a final wallet on the command line', function () {
 	function beignet(
 		args: string[],
 		env: Record<string, string> = {}
-	): { signal: NodeJS.Signals | null; output: string } {
+	): {
+		signal: NodeJS.Signals | null;
+		output: string;
+		answer: () => {
+			ok: boolean;
+			result?: Record<string, string>;
+			error?: { code: string; message: string };
+		};
+	} {
 		const result = spawnSync(process.execPath, [DIST_CLI, ...args], {
 			env: {
 				...Object.fromEntries(
@@ -197,8 +221,157 @@ describe('The network of a final wallet on the command line', function () {
 			timeout: 90000
 		});
 		if (result.error) throw result.error;
-		return { signal: result.signal, output: result.stdout + result.stderr };
+		return {
+			signal: result.signal,
+			output: result.stdout + result.stderr,
+			answer: () => JSON.parse(result.stdout)
+		};
 	}
+
+	/** The gate for mainnet as the next release may ship it, for one run of the CLI. */
+	const open = (more = ''): Record<string, string> => {
+		const preload = path.join(home, 'open.cjs');
+		fs.writeFileSync(
+			preload,
+			`require(${JSON.stringify(
+				DIST_RECORDS
+			)}).mainnetFinalWallets.enabled = true;${more}`
+		);
+		return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` };
+	};
+	const conversion = ['init', '--network', 'mainnet', '--asset-conversion'];
+	const ACCEPT = '--accept-device-bound';
+	/** Everything in the home but the preload. */
+	const made = (): Record<string, string> => {
+		const { [path.join(home, 'open.cjs')]: _, ...files } = snapshot(home);
+		return files;
+	};
+
+	it('has to be named: with none no final wallet of any kind is made', (): void => {
+		const before = made();
+		for (const env of [{}, open()])
+			for (const option of [
+				'--final-taproot-wallet',
+				'--final-commitment-updates',
+				'--dual-funded-assets',
+				'--asset-splice',
+				'--asset-splice-recovery',
+				'--asset-conversion'
+			]) {
+				expect(
+					beignet(['init', option, ACCEPT], env).answer(),
+					option
+				).to.deep.equal({
+					ok: false,
+					error: {
+						code: 'INVALID_PARAMS',
+						message:
+							'A final wallet needs its network named: add --network and its name'
+					}
+				});
+				expect(made(), option).to.deep.equal(before);
+			}
+	});
+
+	for (const [how, args, env, network] of [
+		['--network', ['--network', 'regtest'], {}, undefined],
+		['BEIGNET_NETWORK', [], { BEIGNET_NETWORK: 'regtest' }, undefined],
+		['config.json', [], {}, 'regtest']
+	] as const)
+		it(`is taken from ${how}, and regtest asks for no word`, (): void => {
+			if (network)
+				fs.writeFileSync(config, JSON.stringify({ dataDir, network }));
+			const { result } = beignet(
+				['init', ...args, '--asset-conversion'],
+				env
+			).answer();
+			expect(result).to.include({ message: 'Initialized', network: 'regtest' });
+			expect(result).to.not.have.property('deviceBound');
+			expect(fs.readdirSync(dataDir)).to.include('regtest.db');
+		});
+
+	it('takes the word on regtest too, where it changes nothing', (): void => {
+		const { result } = beignet([
+			...conversion.map((a): string => (a === 'mainnet' ? 'regtest' : a)),
+			ACCEPT
+		]).answer();
+		expect(result).to.include({ message: 'Initialized', network: 'regtest' });
+		expect(result).to.not.have.property('deviceBound');
+		expect(fs.readFileSync(config, 'utf8')).to.not.match(/bound/i);
+	});
+
+	it('makes no wallet on mainnet without the word, and says what it stands for', (): void => {
+		const env = open();
+		const before = made();
+		const { ok, error } = beignet(conversion, env).answer();
+		expect(ok).to.equal(false);
+		expect(error).to.deep.equal({
+			code: 'INVALID_PARAMS',
+			message:
+				'A final wallet on mainnet is made only with --accept-device-bound, which accepts this. ' +
+				DEVICE_BOUND
+		});
+		expect(made()).to.deep.equal(before);
+	});
+
+	it('makes one on mainnet with the word, says the same again, and never asks or says it after that', (): void => {
+		const env = open();
+		const { result } = beignet([...conversion, ACCEPT], env).answer();
+		expect(result).to.include({
+			message: 'Initialized',
+			network: 'mainnet',
+			deviceBound: DEVICE_BOUND
+		});
+		expect(result!.mnemonic.split(' ')).to.have.length(12);
+		expect(fs.readFileSync(config, 'utf8')).to.not.match(/bound/i);
+		const files = made();
+		expect(beignet(conversion, env).answer()).to.deep.equal({
+			ok: true,
+			result: { message: 'Config already exists', network: 'mainnet' }
+		});
+		expect(made()).to.deep.equal(files);
+		// The build with the gate shut knows the same wallet and refuses it.
+		expect(beignet(conversion).answer().error?.message).to.equal(
+			'Final wallet initialization requires a new regtest mnemonic'
+		);
+		expect(made()).to.deep.equal(files);
+	});
+
+	it('makes only a wallet for conversions on mainnet, whatever is accepted', (): void => {
+		const env = open();
+		const before = made();
+		for (const option of [
+			'--final-taproot-wallet',
+			'--final-commitment-updates',
+			'--dual-funded-assets',
+			'--asset-splice',
+			'--asset-splice-recovery'
+		])
+			expect(
+				beignet(['init', '--network', 'mainnet', option, ACCEPT], env).answer()
+					.error?.message,
+				option
+			).to.equal('Final wallet initialization requires a new regtest mnemonic');
+		expect(made()).to.deep.equal(before);
+	});
+
+	it('turns no wallet that exists into a final one, and leaves its files as they are', (): void => {
+		const env = open();
+		const mnemonic = generateMnemonic();
+		for (const [file, more] of [
+			[{ dataDir, mnemonic, network: 'mainnet' }, {}],
+			[{ dataDir, mnemonic }, {}],
+			[{ dataDir }, { BEIGNET_MNEMONIC: mnemonic }]
+		] as const) {
+			fs.writeFileSync(config, JSON.stringify(file));
+			const before = made();
+			expect(
+				beignet([...conversion, ACCEPT], { ...env, ...more }).answer().error
+					?.message
+			).to.equal('Final wallet initialization requires a new regtest mnemonic');
+			expect(made()).to.deep.equal(before);
+		}
+	});
 
 	it('is refused for every network but regtest, by init and by the repair of an asset channel', (): void => {
 		const wallet = {
@@ -232,35 +405,38 @@ describe('The network of a final wallet on the command line', function () {
 	});
 
 	it('is mainnet to the end for a creation that began there, once mainnet is open', (): void => {
-		// The constant that only tests flip, and a kill once the signer is linked.
-		const preload = path.join(home, 'open.cjs');
-		fs.writeFileSync(
-			preload,
-			`
+		// A kill once the signer is linked.
+		const env = open(`
 const fs = require('node:fs');
 const link = fs.linkSync;
-require(${JSON.stringify(DIST_RECORDS)}).mainnetFinalWallets.enabled = true;
 fs.linkSync = function(from, to) {
 	const result = link.apply(fs, arguments);
 	if (process.env.STOP && to.endsWith('.opening-signer'))
 		process.kill(process.pid, 'SIGKILL');
 	return result;
 };
-`
-		);
-		const init = (network: string, stop = false): ReturnType<typeof beignet> =>
-			beignet(['init', '--network', network, '--asset-conversion'], {
-				NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+`);
+		const init = (
+			network: string,
+			stop = false,
+			...word: string[]
+		): ReturnType<typeof beignet> =>
+			beignet(['init', '--network', network, '--asset-conversion', ...word], {
+				...env,
 				...(stop && { STOP: '1' })
 			});
 
-		expect(init('mainnet', true).signal).to.equal('SIGKILL');
+		expect(init('mainnet', true, ACCEPT).signal).to.equal('SIGKILL');
 		const started = fs.readFileSync(pending, 'utf8');
 		expect(JSON.parse(started).network).to.equal('mainnet');
+		expect(started).to.not.match(/bound/i);
 		expect(init('regtest').output).to.contain(refusal('mainnet'));
+		// The run that finishes it is asked too: the first may have said nothing.
+		expect(init('mainnet').output).to.contain(DEVICE_BOUND);
 		expect(fs.readFileSync(pending, 'utf8')).to.equal(started);
 
-		const finished = init('mainnet');
+		const finished = init('mainnet', false, ACCEPT);
+		expect(finished.output).to.contain(DEVICE_BOUND);
 		expect(fs.existsSync(pending), finished.output).to.equal(false);
 		expect(JSON.parse(fs.readFileSync(config, 'utf8'))).to.include({
 			network: 'mainnet',

@@ -15,9 +15,9 @@ import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { generateFromSeed, MAX_INDEX } from '../../src/lightning/keys/shachain';
 import { bip32RootFromSeed } from '../../src/lightning/keys/wallet-keys';
 import { createTaprootFundingScript } from '../../src/lightning/script/funding-taproot';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { ecc } from '../../src/utils/ecc';
+import { generateFinalGeneration } from './helpers/final-generation';
 import {
 	boundParticipant,
 	signingFixture
@@ -25,7 +25,7 @@ import {
 import { otherOpeningView } from './helpers/final-opening-commitment';
 
 function contributor() {
-	const { binding, mnemonic } = generateFinalDaemonWallet(false, true);
+	const { binding, mnemonic } = generateFinalGeneration(3);
 	return boundParticipant(
 		bip32RootFromSeed(mnemonicToSeedSync(mnemonic)),
 		1,

@@ -23,6 +23,8 @@ import {
 	type IExtensionAttachment
 } from '../../src/cli/extension';
 import type { BeignetConfig } from '../../src/cli/types';
+import { leastClaimedOutput } from '../../src/lightning/chain';
+import { Network } from '../../src/lightning/invoice/types';
 import { bip32RootFromSeed } from '../../src/lightning/keys/wallet-keys';
 import { bindFinalDaemonView } from '../../src/lightning/storage/final-daemon-admission';
 import {
@@ -76,16 +78,28 @@ const everywhere = (on: boolean): Record<string, boolean> => ({
 	backend: on
 });
 
-/** An extension that notes the network and the rules its context names. */
+/** The least of an own output that comes back, at 40 sat/vB: under the rules, and at the 10 sat/vB of a wallet without them. */
+const P2WPKH = Buffer.from('0014' + 'ab'.repeat(20), 'hex');
+const LIVE = 50_400;
+const PLAIN = 1_554;
+
+/** An extension that notes the network and the rules its context names, and what comes back by its storage. */
 const reader = (told: unknown[]): IBeignetExtension => ({
 	id: 'host',
 	version: '1.0.0',
 	api: EXTENSION_API_VERSION,
-	attach: ({ network, mainnetRules }): IExtensionAttachment => {
-		told.push([network, mainnetRules]);
+	attach: ({ network, mainnetRules, storage }): IExtensionAttachment => {
+		let least: unknown;
+		try {
+			least = leastClaimedOutput(storage, P2WPKH, true, 40);
+		} catch (error) {
+			least = (error as Error).message;
+		}
+		told.push([network, mainnetRules, least]);
 		return {};
 	}
 });
+const NOBODYS = 'No final wallet identity names a network here';
 
 describe('mainnetRulesOnRegtest', function () {
 	this.timeout(60000);
@@ -129,10 +143,10 @@ describe('mainnetRulesOnRegtest', function () {
 		}
 	});
 
-	it('is what an extension hears from canProveBlocks, already in bind', async (): Promise<void> => {
+	it('is what an extension hears from canProveBlocks, already in bind, beside the network and ID of the node', async (): Promise<void> => {
 		for (const on of [false, true]) {
-			const heard: boolean[] = [];
-			await open({
+			const heard: unknown[] = [];
+			const node = await open({
 				dataDir: s.dir(),
 				...(on && { mainnetRulesOnRegtest: true }),
 				extensions: [
@@ -141,14 +155,17 @@ describe('mainnetRulesOnRegtest', function () {
 						version: '1.0.0',
 						api: EXTENSION_API_VERSION,
 						attach: (): IExtensionAttachment => ({
-							bind: (node): void => {
-								heard.push(node.canProveBlocks());
+							bind: (bound): void => {
+								const { network, nodeId } = bound.getNodeInfo();
+								heard.push([bound.canProveBlocks(), network, nodeId]);
 							}
 						})
 					}
 				]
 			});
-			expect(heard).to.deep.equal([on]);
+			const { nodeId } = await node.getInfo();
+			expect(nodeId).to.match(/^0[23][0-9a-f]{64}$/);
+			expect(heard).to.deep.equal([[on, Network.REGTEST, nodeId]]);
 		}
 	});
 
@@ -156,19 +173,24 @@ describe('mainnetRulesOnRegtest', function () {
 		finalTaprootWallet: undefined,
 		assetConversion: undefined
 	};
-	for (const [label, options, on] of [
-		['a final wallet started with it', { mainnetRulesOnRegtest: true }, true],
-		['a final wallet started without it', {}, false],
-		['an ordinary wallet', ordinary, false]
+	for (const [label, options, on, least] of [
+		[
+			'a final wallet started with it',
+			{ mainnetRulesOnRegtest: true },
+			true,
+			LIVE
+		],
+		['a final wallet started without it', {}, false, PLAIN],
+		['an ordinary wallet', ordinary, false, PLAIN]
 	] as const)
-		it(`is ${on} in the context of an extension of ${label}`, async (): Promise<void> => {
+		it(`is ${on} in the context of an extension of ${label}, whose storage says the same`, async (): Promise<void> => {
 			const told: unknown[] = [];
 			await open({
 				dataDir: s.dir(),
 				...options,
 				extensions: [reader(told)]
 			});
-			expect(told).to.deep.equal([['regtest', on]]);
+			expect(told).to.deep.equal([['regtest', on, least]]);
 		});
 
 	it('is not asked of an ordinary wallet, which starts also once the gate admits mainnet', async (): Promise<void> => {
@@ -183,7 +205,7 @@ describe('mainnetRulesOnRegtest', function () {
 		} finally {
 			shut();
 		}
-		expect(told).to.deep.equal([['regtest', false]]);
+		expect(told).to.deep.equal([['regtest', false, NOBODYS]]);
 	});
 
 	it('comes from the config file, and from no flag or variable, to the wallet of a started daemon', async (): Promise<void> => {
@@ -347,11 +369,13 @@ describe('The rules a final wallet runs under', function () {
 				finalTaprootWallet: true,
 				assetConversion: true
 			})
-		).to.deep.equal([['mainnet', true]]);
+		).to.deep.equal([['mainnet', true, LIVE]]);
 		const store = new SqliteStorage(':memory:');
 		store.open();
 		s.closing((): void => store.close());
-		expect(await attached(store, {})).to.deep.equal([['mainnet', false]]);
+		expect(await attached(store, {})).to.deep.equal([
+			['mainnet', false, NOBODYS]
+		]);
 	});
 
 	it("are regtest's for a test's double, which has no identity, until it turns them on", (): void => {

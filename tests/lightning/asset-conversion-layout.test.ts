@@ -22,6 +22,7 @@ import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { assetSpliceCommitmentBytes } from '../../src/lightning/features/asset-splice';
 import { Feature, FeatureFlags } from '../../src/lightning/features/flags';
 import { MAX_MONEY_SATS } from '../../src/lightning/interactive-tx/validation';
+import { fixtureRecord } from './helpers/final-network';
 import {
 	decodeSpliceAck,
 	decodeSpliceInit,
@@ -85,7 +86,7 @@ function verdict(
 	const check = conversionLayout().checkConversionLayout;
 	let out: unknown;
 	try {
-		out = check(layout, expectation);
+		out = check(layout, expectation, fixtureRecord());
 	} catch (error) {
 		return error instanceof Error ? error.message : String(error);
 	}

@@ -204,6 +204,8 @@ export function finalTestNode(
 		provider?: ProviderOf;
 		/** #2359, opt-in: no `auxiliaryChannels` at all, a wallet without asset channels. */
 		withoutAssets?: boolean;
+		/** Opt-in: the peers that the node's operator names. */
+		finalChannelPeers?: string[];
 		/** Opt-in: the node's fee estimator, which it has none of otherwise. */
 		feeEstimator?: IFeeEstimator;
 		/** Opt-in: an earlier release that runs the node over `wallet`, a store of its own. */
@@ -263,6 +265,9 @@ export function finalTestNode(
 		chainBackend,
 		fundingProvider,
 		peerStorageEnabled: false,
+		...(options.finalChannelPeers && {
+			finalChannelPeers: options.finalChannelPeers
+		}),
 		...(options.feeEstimator && { feeEstimator: options.feeEstimator }),
 		...(options.localFeatures && { localFeatures: options.localFeatures }),
 		...(!options.withoutAssets && {

@@ -71,11 +71,15 @@ export const FIXTURE_NETWORKS: Record<FixtureNetworkName, IFixtureNetwork> = {
 let current = FIXTURE_NETWORKS.regtest;
 export const fixtureNetwork = (): IFixtureNetwork => current;
 
-/** The engine's record to enroll a fixture wallet with, or undefined for regtest, its default. */
-export const fixtureRecord = (): IFinalWalletNetwork | undefined =>
-	current.name === 'regtest'
-		? undefined
-		: records().finalNetworkNamed(current.name);
+/** The engine's record to enroll a fixture wallet with, named also where it is the only one admitted. */
+export const fixtureRecord = (): IFinalWalletNetwork =>
+	records().finalNetworkNamed(current.name)!;
+
+/** A final wallet's store or chain backend that a test made itself names the fixtures' network here. */
+export function named<T extends object>(store: T): T {
+	records().bindFinalNetwork(store, JSON.stringify([6, 'node', current.name]));
+	return store;
+}
 
 /**
  * Enroll the fixtures' wallets on `name` from now on, with the engine's gate

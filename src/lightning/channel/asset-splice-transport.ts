@@ -40,6 +40,7 @@ import {
 } from '../message/splice';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import {
+	finalCapacityRefusal,
 	finalChannelKeys,
 	finalNetworkOf
 } from '../storage/final-wallet-network';
@@ -833,6 +834,7 @@ export class AssetSpliceTransport {
 	 * secured state as the signature round reads it: the state's member on
 	 * the parent, else the adopted splice's candidate, else the opening's
 	 * contributions. A parent this cannot read is left to the later checks.
+	 * A candidate above the cap of a final channel is refused before that.
 	 */
 	private reserves(id: string, b: Begin, init: Buffer, ack: Buffer): void {
 		const opening = this.store.loadFinalDaemonOpening(id);
@@ -842,6 +844,13 @@ export class AssetSpliceTransport {
 		const parent = Transaction.fromHex(b.parent.fundingTxHex);
 		const txid = parent.getId(),
 			index = b.parent.fundingOutputIndex;
+		const now = BigInt(parent.outs[index].value);
+		const over = finalCapacityRefusal(
+			this.store,
+			now + request.relativeSatoshis + reply.relativeSatoshis,
+			now
+		);
+		if (over) throw new Error(over);
 		const state = BigInt(b.state);
 		const ledger =
 			state > 0n
@@ -871,7 +880,7 @@ export class AssetSpliceTransport {
 			: [reply.relativeSatoshis, request.relativeSatoshis];
 		try {
 			validateAssetSpliceReserves(
-				BigInt(parent.outs[index].value),
+				now,
 				{
 					...opening.session.terms,
 					commitmentFeeratePerKw:

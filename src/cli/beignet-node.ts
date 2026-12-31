@@ -83,6 +83,8 @@ import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import { dbRestoreMarkerPath, holdDbRestoredChannels } from './restore';
 import { writeAssetChannelFrame } from './asset-channel-frame';
 import { deriveBackupMacKey, writeBackupMac } from './backup-mac';
+import { deviceBoundRefusal } from './device-bound';
+import { readFinalChannelPeers } from './final-channel-peers';
 import {
 	finalWalletGeneration,
 	generateFinalDaemonWallet
@@ -561,6 +563,21 @@ export interface BeignetNodeOptions
 	assetSpliceRecovery?: boolean;
 	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
 	assetConversion?: boolean;
+	/**
+	 * Accept that the channels of the final wallet that create() is about to
+	 * make are lost with its data directory. Needed off regtest, where no
+	 * release makes such a wallet yet. A later start does not ask.
+	 */
+	acceptDeviceBoundChannels?: boolean;
+	/**
+	 * For a wallet made with assetConversion that runs under mainnet's rules
+	 * without an extension for asset channels: the node IDs of the peers it
+	 * opens plain final channels with, by either side. With none it opens no
+	 * such channel and does not tell its peers that it could. Channels that are
+	 * open already do not need it. What is no node ID is left out with a
+	 * warning, and the node starts.
+	 */
+	finalChannelPeers?: string[];
 	/**
 	 * For tests on regtest: run the final wallet under the rules real blocks
 	 * and fees need, with regtest's difficulty as the floor and the Electrum
@@ -3428,6 +3445,14 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			!bip39.validateMnemonic(opts.mnemonic)
 		)
 			throw new BeignetError('INVALID_PARAMS', 'Invalid final wallet mnemonic');
+		if (opts.finalTaprootWallet && opts.mnemonic === undefined) {
+			const refusal = deviceBoundRefusal(
+				finalNetworkNamed(opts.network)!,
+				opts.acceptDeviceBoundChannels === true,
+				'acceptDeviceBoundChannels: true'
+			);
+			if (refusal) throw new BeignetError('INVALID_PARAMS', refusal);
+		}
 		const fresh =
 			opts.finalTaprootWallet && opts.mnemonic === undefined
 				? generateFinalDaemonWallet(
@@ -4381,6 +4406,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				fundingProvider,
 				electrumBackend
 			);
+		const finalPeers = readFinalChannelPeers(opts);
+		if (finalPeers.warning) this.log('warn', finalPeers.warning);
 		const dfPeer = opts.dfIrohPeer ? fundingPeer(opts.dfIrohPeer) : undefined;
 		const constructStarted = Date.now();
 		this.node = LightningNode.fromMnemonic(this.mnemonic, {
@@ -4613,6 +4640,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			announcedAddresses,
 			fundingProvider,
 			...(auxiliary ? { auxiliaryChannels: auxiliary.auxiliaryChannels } : {}),
+			finalChannelPeers: finalPeers.peers,
 			// Extensions that asked for the node are given it by the node
 			// itself, as soon as it is constructed and before it restores a
 			// stored channel: no hook of a provider runs unbound. The one

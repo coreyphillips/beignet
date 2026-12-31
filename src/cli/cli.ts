@@ -30,6 +30,9 @@ import { extensionPathsFromEnv, loadExtensions } from './extension-loader';
 import { unpatchedNodeWarning } from '../utils/node-version';
 import { BeignetNode, defaultDataDirForMnemonic } from './beignet-node';
 import { BeignetError } from './errors';
+import { asksForHelp, checkLine } from './cli-args';
+import { deviceBoundRefusal, deviceBoundText } from './device-bound';
+import { readFinalChannelPeers } from './final-channel-peers';
 import {
 	OFFLINE_FORCE_CLOSE_DEFAULTS,
 	offlineForceCloseOptions,
@@ -54,6 +57,7 @@ import type { IEarlierSignatureOperatorValues } from '../lightning/channel/earli
 import { finalWalletGeneration } from '../lightning/storage/final-wallet-generation';
 import {
 	admitsFinalNetwork,
+	asksForConsent,
 	finalNetworkNamed
 } from '../lightning/storage/final-wallet-network';
 
@@ -185,6 +189,18 @@ async function httpRequest(
 	});
 }
 
+/** Answer a line that asks for what is not done. */
+function refuse(message: string): void {
+	output({ ok: false, error: { code: 'INVALID_PARAMS', message } });
+	process.exitCode = 1;
+}
+
+/** Answer a line that is not understood, in the log of a service too. */
+function refuseLine(message: string): void {
+	process.stderr.write(`beignet: ${message}\n`);
+	refuse(message);
+}
+
 /**
  * Owner-only creation for every file this process makes (issue #1004): the
  * paths that write secrets set their modes explicitly, but SQLite's WAL and
@@ -197,20 +213,24 @@ function restrictUmask(): void {
 }
 
 async function main(): Promise<void> {
-	const cmd = filteredArgs[0];
-
-	if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
+	// Both before anything is written or started (#2470).
+	if (asksForHelp(filteredArgs)) {
 		printHelp();
 		return;
 	}
+	const { refusal, warnings } = checkLine(filteredArgs);
+	for (const warning of warnings)
+		process.stderr.write(`beignet: warning: ${warning}\n`);
+	const cmd = filteredArgs[0];
 
 	switch (cmd) {
 		case 'init':
+			if (refusal) return refuseLine(refusal);
 			restrictUmask();
 			return handleInit();
 		case 'start':
 			restrictUmask();
-			return handleStart();
+			return handleStart(refusal);
 		case 'stop':
 			return handleStop();
 		case 'porch-relay':
@@ -494,11 +514,16 @@ function initializeConfig(file: string): void {
 			'INVALID_PARAMS',
 			'Select one final wallet enrollment mode'
 		);
-	const network =
+	const named =
 		parseFlag('--network') ||
 		(finalTaprootWallet ? process.env.BEIGNET_NETWORK : undefined) ||
-		config.network ||
-		'mainnet';
+		config.network;
+	// Left out it means mainnet, which nobody asks for by leaving it out.
+	if (finalTaprootWallet && !named)
+		return refuse(
+			'A final wallet needs its network named: add --network and its name'
+		);
+	const network = named || 'mainnet';
 	if (
 		finalTaprootWallet &&
 		(!admitsFinalNetwork(
@@ -531,6 +556,15 @@ function initializeConfig(file: string): void {
 
 	if (finalTaprootWallet) {
 		const finalNetwork = finalNetworkNamed(network)!;
+		// Only to make a wallet, or to finish one that was interrupted.
+		const refusal =
+			!config.mnemonic &&
+			deviceBoundRefusal(
+				finalNetwork,
+				hasFlag('--accept-device-bound'),
+				'--accept-device-bound'
+			);
+		if (refusal) return refuse(refusal);
 		let apiToken: string | undefined;
 		const enrolled = provisionFinalConfig(
 			file,
@@ -570,6 +604,9 @@ function initializeConfig(file: string): void {
 				message: config.mnemonic ? 'Config already exists' : 'Initialized',
 				network,
 				...(!config.mnemonic ? { mnemonic: enrolled.mnemonic } : {}),
+				...(!config.mnemonic && asksForConsent(finalNetwork)
+					? { deviceBound: deviceBoundText(finalNetwork) }
+					: {}),
 				...(apiToken ? { apiToken, note: API_TOKEN_NOTE } : {})
 			}
 		});
@@ -615,7 +652,17 @@ function initializeConfig(file: string): void {
 	});
 }
 
-async function handleStart(): Promise<void> {
+/** Whether a start would make a new wallet: its folder has nothing of its network. */
+function makesWallet({ dataDir, mnemonic, network }: BeignetConfig): boolean {
+	const folder = dataDir || defaultDataDirForMnemonic(mnemonic!);
+	return !(
+		fs.existsSync(folder) &&
+		fs.readdirSync(folder).some((file) => file.startsWith(`${network}.`))
+	);
+}
+
+/** `slip` is what the line has that `start` does not understand. */
+async function handleStart(slip?: string): Promise<void> {
 	const existing = readPidFile();
 	if (existing) {
 		// Check if process is still alive
@@ -709,6 +756,10 @@ async function handleStart(): Promise<void> {
 		process.exitCode = 1;
 		return;
 	}
+	if (slip && makesWallet(config))
+		return refuseLine(
+			`${slip} No wallet here fits this line, and it makes no new one.`
+		);
 
 	const daemonPort = config.daemonPort || 2112;
 	const isDaemon = hasFlag('--daemon');
@@ -757,6 +808,11 @@ async function handleStart(): Promise<void> {
 		const nodeWarning = unpatchedNodeWarning(process.versions.node);
 		if (nodeWarning && !daemonWarns) {
 			process.stderr.write(`beignet: warning: ${nodeWarning}\n`);
+		}
+		// And for what cannot be read in finalChannelPeers.
+		const { warning: peersWarning } = readFinalChannelPeers(config);
+		if (peersWarning && !daemonWarns) {
+			process.stderr.write(`beignet: warning: ${peersWarning}\n`);
 		}
 
 		// A fault nothing caught (an unhandled rejection, an uncaught
@@ -4240,7 +4296,8 @@ Start flags:
   --guardian-serve                       Serve the reference guardian to other
                                          beignet nodes at this node's Lightning
                                          address, over bolt8 sessions; needs
-                                         --listen-port (env BEIGNET_GUARDIAN_SERVE;
+                                         BEIGNET_LISTEN_PORT, or listenPort in
+                                         config.json (env BEIGNET_GUARDIAN_SERVE;
                                          BEIGNET_GUARDIAN_TOKEN, _MAX_BYTES,
                                          _MAX_SETS, _MAX_CIPHERTEXT_BYTES tune it)
   --guardian-token <token>               Bearer token guardian sessions must present
