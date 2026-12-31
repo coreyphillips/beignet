@@ -7,10 +7,15 @@
  */
 import { expect } from 'chai';
 import { ChannelErrorCode } from '../../src/lightning/channel/channel-actions';
-import { encodeShutdownMessage } from '../../src/lightning/message/channel-close';
+import { lastSpliceWire } from '../../src/lightning/channel/final-splice-transcript';
 import { MessageType } from '../../src/lightning/message/types';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
-import { cross, sentOf } from './helpers/close-messages';
+import {
+	cross,
+	expectClosed,
+	madeShutdown,
+	sentOf
+} from './helpers/close-messages';
 import { releasedEntry } from './helpers/conversion-funding';
 import { ERA_SPLICE_OUT } from './helpers/conversion-lock';
 import {
@@ -21,7 +26,12 @@ import {
 } from './helpers/conversion-managers';
 import { toPhase } from './helpers/conversion-signing';
 import { settleLong } from './helpers/conversion-two-exits';
-import { payBothWays, ratedPair, type IRatedPair } from './helpers/final-rates';
+import {
+	payBothWays,
+	ratedPair,
+	reportDepth,
+	type IRatedPair
+} from './helpers/final-rates';
 import {
 	attemptOf,
 	connectAgain,
@@ -43,17 +53,6 @@ describe('A cooperative close of a plain final channel that crosses', function (
 	});
 	afterEach((): void => s.release());
 
-	/** Both sides hold both transactions of the close, on the first connection. */
-	function expectClosed(p: IRatedPair): void {
-		const [a, b] = p.stores.map((store) => store.loadFinalSimpleClose(p.id)!);
-		for (const state of [a, b]) {
-			expect(state?.localTransaction).to.be.a('string');
-			expect(state.peerTransaction).to.be.a('string');
-		}
-		expect(a.localTransaction).to.equal(b.peerTransaction);
-		expect(b.localTransaction).to.equal(a.peerTransaction);
-		expect(p.recycled).to.deep.equal([[], []]);
-	}
 	/** Each side's `shutdown`, whose bytes are the same each time it is sent. */
 	function expectOneShutdown(p: IRatedPair, i: 0 | 1, times: number): void {
 		const sent = p.link.sent
@@ -136,6 +135,38 @@ describe('A cooperative close of a plain final channel that crosses', function (
 				expectOneShutdown(p, C as 0 | 1, 2);
 			});
 
+		/** Side i reads a `shutdown`, though our own peer sends none during a splice. */
+		const readsShutdown = async (p: IRatedPair, i: number): Promise<void> => {
+			p.managers[i].handleMessage(
+				p.nodeIds[1 - i],
+				MessageType.SHUTDOWN,
+				madeShutdown(p, p.closeScripts[1 - i])
+			);
+			await settleLong(p);
+		};
+
+		for (const splicing of ROLES)
+			it(`of the ${splicing}, though both had agreed to it: the peer hears of the end before it hears of our close`, async () => {
+				const p = await pair();
+				const S = p[splicing];
+				p.link.hold('SPLICE_ACK');
+				await startSplice(p, S);
+				const mark = p.link.sent.length;
+				// The peer here answers with one of its own, which is another.
+				p.link.drop({ from: (1 - S) as 0 | 1, name: 'SHUTDOWN' });
+				await readsShutdown(p, S);
+				expect(
+					p.link.sent.slice(mark, mark + 3).map((m) => m.from + ':' + m.name)
+				).to.deep.equal([
+					`${S}:TX_ABORT`,
+					`${S}:SHUTDOWN`,
+					`${S}:CLOSING_COMPLETE`
+				]);
+				expect(p.errors[S]).to.deep.equal([]);
+				for (const i of [0, 1] as const)
+					expect(attemptOf(p, i).aborted).to.be.a('string');
+			});
+
 		for (const splicing of ROLES)
 			it(`of the ${splicing}, but not after a side has signed it for release`, async () => {
 				const p = await pair();
@@ -143,17 +174,7 @@ describe('A cooperative close of a plain final channel that crosses', function (
 				// The side that did not start it signs for release first.
 				p.link.hold({ from: other as 0 | 1, name: 'TX_SIGNATURES' });
 				await startSplice(p, S as 0 | 1);
-				const shutdown = (from: number): Buffer =>
-					encodeShutdownMessage({
-						channelId: p.channelId,
-						scriptPubkey: p.closeScripts[from]
-					});
-				p.managers[other].handleMessage(
-					p.nodeIds[S],
-					MessageType.SHUTDOWN,
-					shutdown(S)
-				);
-				await settleLong(p);
+				await readsShutdown(p, other);
 				expect(attemptOf(p, other as 0 | 1).aborted).to.equal(undefined);
 				expect(p.stores[other].loadFinalSimpleClose(p.id)).to.equal(null);
 				expect(p.errors[other].join()).to.include(
@@ -164,6 +185,37 @@ describe('A cooperative close of a plain final channel that crosses', function (
 				await settleLong(p);
 				expect(expectSame(p, 'released')).to.be.a('string');
 			});
+
+		it('nor one that only its peer has signed for release', async () => {
+			const p = await pair();
+			const [found] = p.verifiers;
+			// The opener signs second here. It waits for its chain backend, and the
+			// depth of the funding is gone when that answers.
+			let answer!: (verdict: 'unspent') => void;
+			p.verifiers[0] = (): Promise<'unspent'> =>
+				new Promise((resolve) => (answer = resolve));
+			await startSplice(p, 0);
+			p.managers[0].forgetFinalFundingConfirmation(p.channelId);
+			answer('unspent');
+			await settleLong(p);
+			// The close is read when the depth is back and the backend is not.
+			p.verifiers[0] = async (): Promise<'unknown'> => 'unknown';
+			await readsShutdown(p, 0);
+			reportDepth(p, 0);
+			await settleLong(p);
+			expect(
+				[false, true].map(
+					(local) =>
+						!!lastSpliceWire(attemptOf(p, 0), local, MessageType.TX_SIGNATURES)
+				)
+			).to.deep.equal([true, false]);
+			expect(p.errors[0].join()).to.include(
+				'Final close requires live funding'
+			);
+			p.verifiers[0] = found;
+			await connectAgain(p, 0);
+			expect(expectSame(p, 'released')).to.be.a('string');
+		});
 
 		it('and is written before its peer reads the close: a stop there leaves nothing to undo', async () => {
 			const p = await pair();

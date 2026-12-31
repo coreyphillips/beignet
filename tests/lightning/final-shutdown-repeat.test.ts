@@ -5,7 +5,6 @@
  * asked only when there is something left to make.
  */
 import { expect } from 'chai';
-import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { MessageType } from '../../src/lightning/message/types';
 import {
 	decodeShutdownMessage,
@@ -13,6 +12,7 @@ import {
 } from '../../src/lightning/message/channel-close';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import {
+	madeShutdown,
 	NOTHING,
 	rootOf,
 	sentOf,
@@ -151,13 +151,7 @@ describe('A shutdown of a plain final channel that comes again', function () {
 					feeratePerKw,
 					message: {
 						type: MessageType.SHUTDOWN,
-						payload: encodeShutdownMessage({
-							channelId: p.channelId,
-							scriptPubkey: p.closeScripts[1],
-							shutdownNonce: Buffer.concat(
-								[1, 2].map((byte) => getPublicKey(Buffer.alloc(32, byte)))
-							)
-						})
+						payload: madeShutdown(p, p.closeScripts[1])
 					}
 				})
 				.messages.map((m) => m.type);

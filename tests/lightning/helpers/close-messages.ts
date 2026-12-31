@@ -2,6 +2,8 @@
 import type { BIP32Interface } from 'bip32';
 import { expect } from 'chai';
 import type { ChannelManager } from '../../../src/lightning/channel/channel-manager';
+import { getPublicKey } from '../../../src/lightning/crypto/ecdh';
+import { encodeShutdownMessage } from '../../../src/lightning/message/channel-close';
 import { MessageType } from '../../../src/lightning/message/types';
 import type { IConversionPair } from './conversion-managers';
 import { settleLong } from './conversion-two-exits';
@@ -38,6 +40,21 @@ export async function cross(
 	return closing;
 }
 
+/**
+ * Both sides of a plain final channel hold both transactions of its close, and
+ * neither asked for another connection.
+ */
+export function expectClosed(p: IConversionPair): void {
+	const [a, b] = p.stores.map((store) => store.loadFinalSimpleClose(p.id)!);
+	for (const state of [a, b]) {
+		expect(state?.localTransaction).to.be.a('string');
+		expect(state.peerTransaction).to.be.a('string');
+	}
+	expect(a.localTransaction).to.equal(b.peerTransaction);
+	expect(b.localTransaction).to.equal(a.peerTransaction);
+	expect(p.recycled).to.deep.equal([[], []]);
+}
+
 /** What each side sent of `names` since `from`. */
 export const sentOf = (
 	p: IConversionPair,
@@ -55,6 +72,16 @@ export const rootOf = (p: IConversionPair, i: 0 | 1): BIP32Interface =>
 			config: { finalOpening: { root: BIP32Interface } };
 		}
 	).config.finalOpening.root;
+
+/** A valid `shutdown` of a plain final channel that neither store of the pair made. */
+export const madeShutdown = (p: IConversionPair, script: Buffer): Buffer =>
+	encodeShutdownMessage({
+		channelId: p.channelId,
+		scriptPubkey: script,
+		shutdownNonce: Buffer.concat(
+			[1, 2].map((byte) => getPublicKey(Buffer.alloc(32, byte)))
+		)
+	});
 
 /** Counts what side i's signer is asked: its keys, its nonces and its file. */
 export function signerOf(p: IConversionPair, i: 0 | 1): { asked: number } {

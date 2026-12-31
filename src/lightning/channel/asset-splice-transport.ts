@@ -257,6 +257,8 @@ export class AssetSpliceTransport {
 	private epochs = new Map<string, number>();
 	private claimMargin = INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER;
 	private retiring = new Set<string>();
+	/** Channels, by peer, whose peer has not answered yet that we close and take no splice. */
+	private refused = new Map<string, string>();
 	constructor(
 		private runtime: IFinalOpeningRuntime,
 		private host: AssetSpliceHost,
@@ -278,7 +280,13 @@ export class AssetSpliceTransport {
 		 */
 		private refusal: (id: string) => string | undefined = ():
 			| string
-			| undefined => undefined
+			| undefined => undefined,
+		/**
+		 * A splice has ended for a close on record, which can go on. With `again`
+		 * it was the peer's, which may not have taken our `shutdown` meanwhile.
+		 */
+		private closeGoesOn: (id: string, again: boolean) => void = (): void =>
+			undefined
 	) {}
 	/**
 	 * Whether the channel has a splice under way: a durable begin record, an
@@ -552,6 +560,38 @@ export class AssetSpliceTransport {
 				.finally(() => this.retiring.delete(id));
 		} catch (e) {
 			this.report(id, e instanceof Error ? e.message : String(e));
+		}
+	}
+	/**
+	 * A close is on record, and it cannot be taken back: a splice that neither
+	 * side has signed for release ends. The peer is told only if it has stopped
+	 * its updates for it. Never throws.
+	 */
+	endForClose(id: string): void {
+		const report = (e: unknown): void =>
+			this.report(id, e instanceof Error ? e.message : String(e));
+		try {
+			const b = this.pending(id);
+			const s = b && this.session(id, b);
+			if (!s || this.retiring.has(id)) return;
+			this.retiring.add(id);
+			void this.enqueue(id, async () => {
+				if (this.hasAuthorization(id, s) || this.saved(id, b, 'retired'))
+					return;
+				this.report(id, 'Asset splice ended: the channel is closing');
+				await this.retire(id, s, !!this.saved(id, b, 'peer-stfu'));
+			})
+				.catch(report)
+				.then(async () => {
+					this.retiring.delete(id);
+					// The channel is free once its queue is empty.
+					while (this.queues.has(id))
+						await this.queues.get(id)!.catch(() => undefined);
+					this.closeGoesOn(id, false);
+				})
+				.catch(report);
+		} catch (e) {
+			report(e);
 		}
 	}
 	/** Check original-device attempts even when no peer is connected or the wallet just restarted. */
@@ -874,8 +914,8 @@ export class AssetSpliceTransport {
 
 	/**
 	 * A started close takes no new splice (#2226). Only a start reads this: a
-	 * splice under way when the peer's `shutdown` arrives still finishes, and
-	 * the close waits for its funding.
+	 * splice that is signed for release when the peer's `shutdown` arrives still
+	 * finishes, and the close waits for its funding.
 	 */
 	private refuseClosing(id: string): void {
 		if (this.store.finalSimpleCloseStarted(id))
@@ -887,7 +927,11 @@ export class AssetSpliceTransport {
 	private receiveStfu(id: string, peer: string): void {
 		if (this.inbound.has(id)) return;
 		refuseRecordedAssetSplice(this.store, id);
-		this.refuseClosing(id);
+		if (this.store.finalSimpleCloseStarted(id)) {
+			this.refused.set(id, peer);
+			this.sendAbort(id, peer);
+			return;
+		}
 		this.store.assertAssetSpliceCanStart(id);
 		const parent = this.parentBinding(id);
 		if (!parent)
@@ -1425,6 +1469,12 @@ export class AssetSpliceTransport {
 			if (request?.peer === peer && this.inboundControl(id, request, type, raw))
 				return true;
 			if (type !== M.TX_ABORT) return false;
+			if (this.refused.get(id) === peer) {
+				decodeTxAbortMessage(raw);
+				this.refused.delete(id);
+				this.closeGoesOn(id, true);
+				return true;
+			}
 			const last = this.store
 				.readAssetSpliceJournal<Record>(id)
 				.records.filter((r): r is Begin => r.kind === 'peer-splice')
@@ -1618,6 +1668,10 @@ export class AssetSpliceTransport {
 			return;
 		}
 	}
+	/**
+	 * Whether this side may have signed for release. It starts to as soon as both
+	 * have consented, and so before it can read the peer's authorization.
+	 */
 	private hasAuthorization(id: string, s: Live) {
 		const init = this.saved(id, s.begin, 'init');
 		if (!init) return false;
@@ -1666,6 +1720,7 @@ export class AssetSpliceTransport {
 			if (request.peer === peer) this.dropInbound(id, request);
 		for (const [key, route] of this.restoring)
 			if (route.peer === peer) this.restoring.delete(key);
+		for (const [id, p] of this.refused) if (p === peer) this.refused.delete(id);
 		for (const [id, s] of this.live)
 			if (s.peer === peer) {
 				this.epochs.set(id, (this.epochs.get(id) ?? 0) + 1);

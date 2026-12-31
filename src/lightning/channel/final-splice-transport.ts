@@ -8,7 +8,10 @@ import {
 	decodeTxSignaturesMessage
 } from '../message/interactive-tx';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
-import type { IChannelReestablishMessage } from '../message/channel-reestablish';
+import {
+	decodeChannelReestablishMessage,
+	type IChannelReestablishMessage
+} from '../message/channel-reestablish';
 import type { IFundingProvider } from '../node/types';
 import type { IFinalSpliceAttempt } from './final-splice-state';
 import { lastSpliceWire } from './final-splice-transcript';
@@ -23,6 +26,10 @@ import type {
 import type { IFinalFundingReference } from './final-splice-candidate';
 import type { FinalFundingWitnessSigner } from '../storage/final-opening-funding';
 import type { IChannelManagerConfig } from './channel-manager';
+
+/** What the peer reads of a splice that has ended here, and of one that a close ends. */
+export const SPLICE_ENDED = 'Splice has ended';
+const CLOSING = 'Channel is closing';
 
 export class FinalSpliceTransport {
 	constructor(
@@ -50,6 +57,8 @@ export class FinalSpliceTransport {
 	// A fresh object distinguishes depth returning while an earlier prevout lookup was in flight.
 	private readonly fundingEvidence = new Map<string, object>();
 	private readonly paused = new Set<string>();
+	/** Channels whose peer has not answered yet that we take no part in a splice of its. */
+	private readonly refused = new Set<string>();
 
 	fundingDepth(id: string, confirmed: boolean): void {
 		if (confirmed) {
@@ -62,6 +71,10 @@ export class FinalSpliceTransport {
 	forget(id: string): void {
 		this.fundingEvidence.delete(id);
 		this.paused.delete(id);
+		this.refused.delete(id);
+	}
+	disconnected(id: string): void {
+		this.refused.delete(id);
 	}
 	requiresDepth(id: string, type: M): boolean {
 		if (type === M.TX_ABORT) return false;
@@ -92,6 +105,8 @@ export class FinalSpliceTransport {
 	start(id: string, plan: FinalSplicePlan): void {
 		if (!this.fundingEvidence.has(id))
 			throw new Error('Starting a splice requires live funding depth');
+		if (this.refused.has(id))
+			throw new Error('Previous splice abort is incomplete');
 		const session = this.session(id);
 		session.begin(true, plan);
 		const first = session.next();
@@ -118,7 +133,11 @@ export class FinalSpliceTransport {
 			return true;
 		const a = this.latest(id);
 		if (!a) return false;
-		if (a.aborted !== undefined) return type === M.TX_ABORT;
+		if (a.aborted !== undefined)
+			return (
+				type === M.TX_ABORT ||
+				(type === M.COMMITMENT_SIGNED && this.signedLate(a, payload))
+			);
 		if (
 			type === M.TX_ABORT &&
 			a.funded &&
@@ -143,6 +162,96 @@ export class FinalSpliceTransport {
 			!a.adopted &&
 			((type >= M.TX_ADD_INPUT && type <= M.TX_COMPLETE) || type === M.TX_ABORT)
 		);
+	}
+	/**
+	 * Whether a peer's commitment_signed is for the splice `a`, which this side
+	 * gave up. A peer that stopped just before it signed has not heard of that.
+	 */
+	private signedLate(
+		a: Pick<IFinalSpliceAttempt, 'messages'>,
+		payload: Buffer
+	): boolean {
+		const ours = lastSpliceWire(a, true, M.COMMITMENT_SIGNED);
+		if (!ours) return false;
+		const txid = (raw: Buffer): Buffer | undefined =>
+			decodeCommitmentSignedMessage(raw).fundingTxid;
+		try {
+			return !!txid(payload)?.equals(txid(Buffer.from(ours.payload, 'hex'))!);
+		} catch {
+			// Malformed: whoever takes it next says so.
+			return false;
+		}
+	}
+	/**
+	 * Whether the peer waits for a splice that has ended here, or that this side
+	 * has not signed. As it asks for our commitment_signed it has signed nothing
+	 * for release, and it gives the splice up at our own channel_reestablish,
+	 * which names none.
+	 */
+	keptByPeer(id: string, reestablish: Buffer): boolean {
+		const a = this.latest(id);
+		if (
+			!a ||
+			(a.aborted === undefined &&
+				(!this.unsigned(a) || !!lastSpliceWire(a, true, M.COMMITMENT_SIGNED)))
+		)
+			return false;
+		try {
+			const msg = decodeChannelReestablishMessage(reestablish, {
+				finalTaproot: true
+			});
+			return !!msg.nextFundingTxid && msg.nextFundingRetransmitFlags === 1;
+		} catch {
+			return false;
+		}
+	}
+	/** The splice of `keptByPeer` ends here as well. */
+	async endKept(id: string): Promise<void> {
+		if (!this.latestAborted(id))
+			await this.retire(
+				id,
+				'Splice was not signed before the connection was lost',
+				'none'
+			);
+	}
+	/**
+	 * The peer closes the channel, which it cannot take back: a splice that
+	 * neither side has signed for release ends. The peer is told only if it has
+	 * stopped its updates for it, and its answer is not awaited, since no other
+	 * splice begins.
+	 */
+	async endForClose(id: string): Promise<void> {
+		const a = this.latest(id);
+		if (
+			!a ||
+			a.aborted !== undefined ||
+			!this.unsigned(a) ||
+			lastSpliceWire(a, false, M.TX_SIGNATURES)
+		)
+			return;
+		await this.retire(
+			id,
+			CLOSING,
+			lastSpliceWire(a, false, M.STFU) ? 'echo' : 'none'
+		);
+	}
+	/** The peer waits for an answer to a splice that this side takes no part in. */
+	private refuse(id: string, reason: string): void {
+		this.refused.add(id);
+		this.sendAbort(id, reason);
+	}
+	/** Whether the peer's tx_abort is its answer to that. */
+	answered(id: string): boolean {
+		return this.refused.delete(id);
+	}
+	sendAbort(id: string, reason: string): void {
+		this.sendFor(id, {
+			type: M.TX_ABORT,
+			payload: encodeTxAbortMessage({
+				channelId: Buffer.from(id, 'hex'),
+				data: Buffer.from(reason)
+			})
+		});
 	}
 	private async resolve(
 		request: ISpliceSignatureRequest
@@ -259,6 +368,11 @@ export class FinalSpliceTransport {
 			await this.release(id);
 			return;
 		}
+		if (msg.type === M.COMMITMENT_SIGNED && prior?.aborted !== undefined) {
+			// Otherwise our tx_abort is on its way already.
+			if (!prior.awaitingAbortEcho) this.refuse(id, SPLICE_ENDED);
+			return;
+		}
 		if (msg.type === M.TX_ABORT && prior && this.unsigned(prior)) {
 			decodeTxAbortMessage(msg.payload);
 			await this.retire(id, 'Peer aborted splice', 'echo');
@@ -328,18 +442,16 @@ export class FinalSpliceTransport {
 				prior.rbf === 'quiescent')
 		) {
 			if (prior?.rbf === 'quiescent') session.replacement('refused');
-			this.sendFor(id, {
-				type: M.TX_ABORT,
-				payload: encodeTxAbortMessage({
-					channelId: Buffer.from(id, 'hex'),
-					data: Buffer.from('Splice fee replacement is unavailable')
-				})
-			});
+			this.sendAbort(id, 'Splice fee replacement is unavailable');
 			return;
 		}
 		if (this.startsSplice(id, msg.type)) {
 			if (!live || msg.payload.length !== 33 || msg.payload[32] !== 1)
 				throw new Error('New splice requires a live, quiescent channel');
+			if (this.runtime.storage.finalSimpleCloseStarted(id)) {
+				this.refuse(id, CLOSING);
+				return;
+			}
 			session.begin(false, {
 				localDelta: '0',
 				feeBudget: '0',

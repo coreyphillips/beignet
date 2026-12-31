@@ -237,9 +237,22 @@ describe('Many messages of a plain final channel at once', function () {
 			const { payload } = p.link.delivered
 				.filter((m) => m.from === 1 && m.name === 'CHANNEL_REESTABLISH')
 				.at(-1)!;
+			const { finalTransport } = p.managers[0] as unknown as {
+				finalTransport: {
+					connections: Map<string, { deferred?: unknown[] }>;
+				};
+			};
+			const parked = (): number =>
+				finalTransport.connections.get(p.id)?.deferred?.length ?? 0;
 			flood(p, 40, LARGEST);
+			// Those that have had their turn wait for the depth, and count once. Only
+			// the one whose turn it is can count twice.
+			for (let n = 0; n < 10_000 && parked() < 20; n++) await Promise.resolve();
+			expect(parked()).to.equal(20);
+			flood(p, 22, LARGEST);
+			expect(p.errors[0]).to.deep.equal([]);
 			await p.settle();
-			flood(p, 23, LARGEST);
+			flood(p, 1, LARGEST);
 			flood(p, 1, BYTES - 63 * LARGEST - payload.length);
 			expect(p.errors[0]).to.deep.equal([]);
 			flood(p, 1);

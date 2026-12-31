@@ -235,6 +235,9 @@ export const ASSET_CONVERSION_FUNDING_TEXTS = {
 	 */
 	releasedClose:
 		'This channel cannot close while its asset conversion funding is released; cancel the conversion or wait for it to confirm',
+	/** A cooperative close of a taker whose giver may have released the funding (#2454). */
+	signingClose:
+		'This channel cannot close while a switch of it is being signed; try again in two minutes',
 	/** A force close of a released entry whose scope did not read (#2151 Step 4c2, 2.3). */
 	unreadableClose:
 		'This channel cannot force close while its asset conversion records do not read',
@@ -952,6 +955,8 @@ export interface IAssetConversionDeps {
 	 * when the read throws (#2151 Step 6c2, v1.1 item 1, guard 7a).
 	 */
 	exitOrClosing?: (id: string) => boolean;
+	/** An attempt has ended on a live connection, and released nothing. */
+	ended?: (id: string) => void;
 }
 
 const message = (error: unknown): string =>
@@ -4093,10 +4098,14 @@ export class AssetConversionTransport {
 	 * Why a local cooperative close is refused (10.3): a released candidate
 	 * of the channel, also one whose scope did not read. Since #2151 Step
 	 * 4c2 (2.1) the force close and the two close hooks take an exit of the
-	 * observed branch instead, and only `initiateShutdown` asks this.
+	 * observed branch instead, and only `initiateShutdown` asks this. A taker
+	 * whose commitment_signed has left cannot tell whether the giver has
+	 * released, until it reads that or the attempt has ended.
 	 */
 	refusesClose(id: string): string | undefined {
-		return this.releasedFor(id) ? F.releasedClose : undefined;
+		if (this.releasedFor(id)) return F.releasedClose;
+		const a = this.attempts.get(id);
+		return a?.ownCommitSent && !a.giver ? F.signingClose : undefined;
 	}
 
 	/**
@@ -6376,6 +6385,8 @@ export class AssetConversionTransport {
 		if (this.attempts.get(a.id) === a) this.attempts.delete(a.id);
 		// A released attempt (8.1 step 3): no tombstone, no withdrawal, no tell.
 		if (released) return;
+		if (text !== DISCONNECTED)
+			queueMicrotask(() => this.contained(a.id, () => this.deps.ended?.(a.id)));
 		// B3 step 2 (M1): only a start of this side, past its attempt id, that
 		// wrote no record. An acceptor's end would hide a release the store
 		// shows, and a start refused before its id gave its caller the text.

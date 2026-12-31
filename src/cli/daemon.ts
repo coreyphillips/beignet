@@ -18,6 +18,7 @@ import * as fs from 'fs';
 import { createHash } from 'crypto';
 import { Console } from 'console';
 import type { BeignetNodeOptions } from './beignet-node';
+import { ChannelErrorCode } from '../lightning/channel/channel-actions';
 import type { IEarlierSignatureOperatorValues } from '../lightning/channel/earlier-signature';
 import {
 	BeignetNode,
@@ -2129,7 +2130,12 @@ async function bootDaemon(
 				address
 			);
 			if (!result.ok)
-				return failure('CLOSE_FAILED', result.error || 'Close failed');
+				return failure(
+					result.code === ChannelErrorCode.BUSY
+						? 'CLOSE_UNAVAILABLE'
+						: 'CLOSE_FAILED',
+					result.error || 'Close failed'
+				);
 			return success({ closed: true });
 		},
 		'POST /channel/forceclose': (body) => {

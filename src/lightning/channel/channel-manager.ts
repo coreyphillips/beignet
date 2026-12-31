@@ -1814,7 +1814,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							this.broadcastFinalExit(id, exit);
 						}
 					},
-					(id): string | undefined => this.conversionRefusal(id, true)
+					(id): string | undefined => this.conversionRefusal(id, true),
+					(id, again): void => this.assetClose?.wake(id, again)
 				);
 				if (hasAssetUpdateHost(host)) {
 					// The peer of an update round, whatever the connection's state.
@@ -2072,6 +2073,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						this.assetUpdates?.settled(id)
 					]);
 				},
+				ended: (id): void => this.assetClose?.wake(id),
 				height: (): number => this._currentBlockHeight,
 				send: (peer, type, payload): void =>
 					this.sendMessage(peer, type, payload),
@@ -3256,7 +3258,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			},
 			report: (id, reason): void =>
 				this.emitContained('error', Buffer.from(id, 'hex'), reason),
-			closing: (id): void => this.assetUpdates?.shutdown(id)
+			closing: (id): void => {
+				this.assetUpdates?.shutdown(id);
+				this.assetSplice?.endForClose(id);
+			}
 		};
 	}
 
@@ -5979,8 +5984,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				};
 			// A released conversion refuses the cooperative close (#2151 Step
 			// 4c1, 10.3), on either parent kind (Step 4c2, 2.2).
+			// While it is being signed the same close can succeed later (#2454).
 			const refused = this.assetConversion?.refusesClose(idHex);
-			if (refused) return { ok: false, actions: [], error: refused };
+			if (refused)
+				return {
+					ok: false,
+					actions: [],
+					error: refused,
+					...(refused === ASSET_CONVERSION_FUNDING_TEXTS.signingClose && {
+						code: ChannelErrorCode.BUSY,
+						transient: true
+					})
+				};
 		}
 		if (!channel && this.finalUpdateStatus(idHex)) {
 			try {
