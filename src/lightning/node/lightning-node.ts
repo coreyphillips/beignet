@@ -492,6 +492,8 @@ import type {
 	INodeConfig,
 	LightningNodeSeedOptions,
 	IResourceConfig,
+	IIncomingSettlementInfo,
+	IDirectionalSettlement,
 	IPaymentInfo,
 	ICreateInvoiceOptions,
 	ICreateInvoiceResult,
@@ -5449,6 +5451,108 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * profile: none is fulfilled once its expiry has passed, as the
 	 * overlay's retry rule (#2187 Step 4b, v1.1 SHOULD-2).
 	 */
+	/**
+	 * Whether a payment record reflects a completed incoming settlement:
+	 * either an ordinary COMPLETED INCOMING record, or an OUTGOING record on
+	 * a circular self-payment whose incoming leg already settled.
+	 */
+	private static hasIncomingCompletion(payment?: IPaymentInfo): boolean {
+		if (!payment) return false;
+		if (payment.direction === PaymentDirection.INCOMING) {
+			return payment.status === PaymentStatus.COMPLETED;
+		}
+		return payment.incomingSettlement?.status === PaymentStatus.COMPLETED;
+	}
+
+	/**
+	 * Received HTLC keys (`channelIdHex:htlcId`) settled for the incoming leg
+	 * of a payment, covering both ordinary receives and circular self-payments.
+	 */
+	private static incomingSettledHtlcs(
+		payment?: IPaymentInfo
+	): string[] | undefined {
+		if (!payment) return undefined;
+		if (payment.direction === PaymentDirection.OUTGOING) {
+			return payment.incomingSettlement?.settledHtlcs ?? payment.settledHtlcs;
+		}
+		return payment.settledHtlcs;
+	}
+
+	/**
+	 * Build an incoming-shaped `IPaymentInfo` projection for events
+	 * (`payment:received`, `invoice:settled`) when the incoming leg of a
+	 * circular self-payment settles alongside an OUTGOING record.
+	 */
+	private static circularIncomingProjection(
+		payment: IPaymentInfo,
+		incoming: IIncomingSettlementInfo,
+		preimage?: Buffer
+	): IPaymentInfo {
+		return {
+			paymentHash: payment.paymentHash,
+			...(preimage ? { preimage } : {}),
+			amountMsat: incoming.amountMsat,
+			...(incoming.receivedMsat !== undefined
+				? { receivedMsat: incoming.receivedMsat }
+				: {}),
+			...(incoming.auxiliary === true ? { auxiliary: true as const } : {}),
+			status: PaymentStatus.COMPLETED,
+			direction: PaymentDirection.INCOMING,
+			createdAt: payment.createdAt,
+			completedAt: incoming.completedAt,
+			settledHtlcs: [...incoming.settledHtlcs]
+		};
+	}
+
+	/**
+	 * Build the durable incoming-leg settlement record for a circular
+	 * self-payment, validating against the issued invoice amount (or
+	 * onion-declared amount for any-amount invoices) rather than the
+	 * outgoing leg's amountMsat.
+	 */
+	private buildCircularIncoming(
+		hashHex: string,
+		htlcKey: string,
+		declaredMsat: bigint,
+		htlcMsat: bigint,
+		carriesUnits: boolean
+	): IIncomingSettlementInfo {
+		const invoice = this.invoices.get(hashHex);
+		const incomingAmountMsat =
+			invoice?.amountMsat && invoice.amountMsat > 0n
+				? invoice.amountMsat
+				: declaredMsat;
+		return {
+			status: PaymentStatus.COMPLETED,
+			amountMsat: incomingAmountMsat,
+			...(htlcMsat !== incomingAmountMsat ? { receivedMsat: htlcMsat } : {}),
+			...(carriesUnits ? { auxiliary: true as const } : {}),
+			completedAt: Date.now(),
+			settledHtlcs: [htlcKey]
+		};
+	}
+
+	/**
+	 * Outgoing-leg preimage proof for a payment hash.
+	 *
+	 * When this node issued the invoice (`this.invoices.has(hashHex)`),
+	 * `this.preimages` already holds the invoice preimage from creation before
+	 * any outgoing HTLC leaves, so preimage possession does not prove outgoing
+	 * settlement. Only `payment.preimage` on the OUTGOING record (written when
+	 * the peer fulfills the offered HTLC) establishes outgoing fulfillment.
+	 */
+	private outgoingPreimage(
+		hashHex: string,
+		payment = this.payments.get(hashHex)
+	): Buffer | undefined {
+		if (this.invoices.has(hashHex)) {
+			return payment?.direction === PaymentDirection.OUTGOING
+				? payment.preimage
+				: undefined;
+		}
+		return this.preimages.get(hashHex);
+	}
+
 	private fulfillSettledReceivedHtlc(
 		channelId: Buffer,
 		htlcId: bigint,
@@ -5459,8 +5563,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const htlcKey = `${channelId.toString('hex')}:${htlcId}`;
 		const payment = this.payments.get(hashHex);
 		if (
-			payment?.status !== PaymentStatus.COMPLETED ||
-			!payment.settledHtlcs?.includes(htlcKey)
+			!LightningNode.hasIncomingCompletion(payment) ||
+			!LightningNode.incomingSettledHtlcs(payment)?.includes(htlcKey)
 		) {
 			return false;
 		}
@@ -5483,12 +5587,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			cltvExpiry <= this.currentBlockHeight
 		)
 			return true;
-		const preimage = this.preimages.get(hashHex) ?? payment.preimage;
+		const preimage = this.preimages.get(hashHex) ?? payment?.preimage;
 		if (!preimage) return false;
 		if (this.channelManager.fulfillHtlc(channelId, htlcId, preimage).ok) {
 			this.cleanupHtlcSharedSecret(htlcKey);
 		} else if (
-			this.committedSetParts(payment)?.[htlcKey] ||
+			this.committedSetParts(payment!)?.[htlcKey] ||
 			this.plainHtlcOnAssetChannel(channelId, htlcId)
 		) {
 			// Issue #2098, step 8: a part of a committed asset set whose fulfil
@@ -5537,7 +5641,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * preimage are what fulfillSettledReceivedHtlcs reads to send it.
 	 */
 	private owesSettledFulfill(payment: IPaymentInfo): boolean {
-		if (payment.status !== PaymentStatus.COMPLETED) return false;
+		if (!LightningNode.hasIncomingCompletion(payment)) return false;
 		// Issue #2098, step 8: a committed asset set's record also stays while
 		// a part it names is open in a channel that has gone to the chain:
 		// the part's decision, and the claim by it, are made from this record.
@@ -5548,7 +5652,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		) {
 			return true;
 		}
-		for (const htlcKey of payment.settledHtlcs ?? []) {
+		for (const htlcKey of LightningNode.incomingSettledHtlcs(payment) ?? []) {
 			const [channelHex, htlcId] = htlcKey.split(':');
 			const channelId = Buffer.from(channelHex, 'hex');
 			const channel = this.channelManager.getChannel(channelId);
@@ -5651,7 +5755,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private profileHoldDecided(hashHex: string): boolean {
 		return (
 			this.profilePaymentsOn() &&
-			this.payments.get(hashHex)?.status === PaymentStatus.COMPLETED
+			LightningNode.hasIncomingCompletion(this.payments.get(hashHex))
 		);
 	}
 
@@ -5690,8 +5794,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	): boolean {
 		const payment = this.payments.get(paymentHash.toString('hex'));
 		return (
-			payment?.status === PaymentStatus.COMPLETED &&
-			!!payment.settledHtlcs?.includes(`${channelId.toString('hex')}:${htlcId}`)
+			LightningNode.hasIncomingCompletion(payment) &&
+			!!LightningNode.incomingSettledHtlcs(payment)?.includes(
+				`${channelId.toString('hex')}:${htlcId}`
+			)
 		);
 	}
 
@@ -5972,8 +6078,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const hashHex = paymentHash.toString('hex');
 		const key = `${channelId.toString('hex')}:${htlcId}`;
 		const payment = this.payments.get(hashHex);
+		const isCircular =
+			payment?.direction === PaymentDirection.OUTGOING &&
+			this.invoices.has(hashHex);
 		// 1. No record to write the decision in: failed back.
-		if (payment?.direction !== PaymentDirection.INCOMING) {
+		if (payment?.direction !== PaymentDirection.INCOMING && !isCircular) {
 			const sharedSecret = this.receivedHtlcSharedSecrets.get(key);
 			const reason = sharedSecret
 				? createFailureMessage(
@@ -5988,17 +6097,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		// 2. The decision, on a copy.
 		const carriesUnits = this.receivedHtlcCarriesUnits(channelId, htlcId);
-		const completed: IPaymentInfo = {
-			...payment,
-			status: PaymentStatus.COMPLETED,
-			preimage,
-			completedAt: Date.now(),
-			settledHtlcs: [key],
-			...(carriesUnits ? { auxiliary: true as const } : {})
-		};
-		delete completed.unresolved;
-		if (completed.amountMsat === 0n) completed.amountMsat = declaredMsat;
-		recordReceivedMsat(completed, htlcMsat);
+		const circularIncoming = isCircular
+			? this.buildCircularIncoming(
+					hashHex,
+					key,
+					declaredMsat,
+					htlcMsat,
+					carriesUnits
+			  )
+			: undefined;
+		const completed: IPaymentInfo = circularIncoming
+			? {
+					...payment,
+					incomingSettlement: circularIncoming,
+					settledHtlcs: [key]
+			  }
+			: {
+					...payment,
+					status: PaymentStatus.COMPLETED,
+					preimage,
+					completedAt: Date.now(),
+					settledHtlcs: [key],
+					...(carriesUnits ? { auxiliary: true as const } : {})
+			  };
+		if (!circularIncoming) {
+			delete completed.unresolved;
+			if (completed.amountMsat === 0n) completed.amountMsat = declaredMsat;
+			recordReceivedMsat(completed, htlcMsat);
+		}
 		const invoice = this.invoices.get(hashHex);
 		const markedInvoice: IInvoiceInfo | undefined =
 			carriesUnits && invoice && invoice.auxiliary !== true
@@ -6027,7 +6153,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			throw new Error(PROFILE_RECEIVE_TEXTS.decision);
 		// 4. Memory takes the decision.
 		Object.assign(payment, completed);
-		delete payment.unresolved;
+		if (!circularIncoming) delete payment.unresolved;
 		if (invoice && markedInvoice) invoice.auxiliary = true;
 		this.preimages.set(hashHex, preimage);
 		this.paymentSecrets.delete(hashHex);
@@ -6056,12 +6182,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				error: result.error ?? 'refused'
 			});
 		// 6. Received at the decision.
-		this.emit('payment:received', payment);
-		this.emitInvoiceSettled(paymentHash, payment);
+		const receivedEvent = circularIncoming
+			? LightningNode.circularIncomingProjection(
+					payment,
+					circularIncoming,
+					preimage
+			  )
+			: payment;
+		this.emit('payment:received', receivedEvent);
+		this.emitInvoiceSettled(paymentHash, receivedEvent);
 		this.emitStructuredLog('payment', 'received', {
 			paymentHash: hashHex,
-			amountMsat: Number(payment.amountMsat),
-			status: payment.status
+			amountMsat: Number(receivedEvent.amountMsat),
+			status: receivedEvent.status
 		});
 	}
 
@@ -15182,8 +15315,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		};
 		const stillLive = (hash: string, payment: IPaymentInfo): boolean =>
 			payment.direction === PaymentDirection.OUTGOING
-				? mayHaveLiveHtlc(hash) &&
-				  !this.getOutgoingHtlcs(Buffer.from(hash, 'hex')).resolved
+				? (mayHaveLiveHtlc(hash) &&
+						!this.getOutgoingHtlcs(Buffer.from(hash, 'hex')).resolved) ||
+				  this.owesSettledFulfill(payment)
 				: this.owesSettledFulfill(payment);
 
 		const forget = (hash: string, payment: IPaymentInfo): void => {
@@ -23332,7 +23466,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				metadata,
 				payAll,
 				paymentMetadata,
-				options.assetPayment
+				options.assetPayment,
+				options.allowSelfInvoice === true
 			);
 		}
 
@@ -24092,7 +24227,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (!this.assetPartFailedOnChain(channelId, htlcId, paymentHash))
 			return false;
 		const completed =
-			payment.status === PaymentStatus.COMPLETED || this.preimages.has(hashHex);
+			payment.status === PaymentStatus.COMPLETED ||
+			this.outgoingPreimage(hashHex, payment) !== undefined;
 		if (!this.markAssetPartFailed(payment, key)) return false;
 		this.assetPartSends.delete(key);
 		this.persistPayment(paymentHash);
@@ -24218,7 +24354,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		metadata: Record<string, string> | undefined,
 		payAll: IPayAllBudget | undefined,
 		paymentMetadata: Buffer | undefined,
-		given: NonNullable<ISendToRouteOptions['assetPayment']>
+		given: NonNullable<ISendToRouteOptions['assetPayment']>,
+		allowSelfInvoice = false
 	): IPaymentInfo {
 		const hashHex = paymentHash.toString('hex');
 		// The call's own checks, as for any asset payment.
@@ -24274,12 +24411,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const prior = this.payments.get(hashHex);
 		const view = this.getOutgoingHtlcs(paymentHash);
 		const inFlight = LightningNode.viewHasHtlcInFlight(view);
-		if (prior?.direction === PaymentDirection.INCOMING) {
-			throw new AuxiliaryPaymentError(
-				'ASSET_PAYMENT_UNSUPPORTED',
-				channelId,
-				'An asset payment is not sent to an invoice of this node'
-			);
+		const selfInvoice = prior?.direction === PaymentDirection.INCOMING;
+		if (selfInvoice) {
+			const ownInvoice = this.invoices.get(hashHex);
+			const allowedSelfInvoice =
+				allowSelfInvoice &&
+				value === total &&
+				!inFlight &&
+				prior.status === PaymentStatus.PENDING &&
+				!prior.auxiliary &&
+				!ownInvoice?.hold &&
+				!this.heldInvoiceHashes.has(hashHex);
+			if (!allowedSelfInvoice) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_UNSUPPORTED',
+					channelId,
+					'An asset payment is not sent to an invoice of this node'
+				);
+			}
 		}
 		const priorAsset =
 			prior !== undefined &&
@@ -24321,6 +24470,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			ordinaryOut ||
 			(prior !== undefined &&
 				!priorAsset &&
+				!selfInvoice &&
 				(prior.status === PaymentStatus.PENDING || inFlight))
 		) {
 			throw new AuxiliaryPaymentError(
@@ -28631,10 +28781,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// again. An HTLC the payment itself settled never gets here after a
 		// restart: redispatchUnresolvedReceivedHtlcs fulfills it first.
 		const completed = this.payments.get(hashHex);
-		if (
-			completed?.direction === PaymentDirection.INCOMING &&
-			completed.status === PaymentStatus.COMPLETED
-		) {
+		if (LightningNode.hasIncomingCompletion(completed)) {
 			this.emitStructuredLog('htlc', 'payment_already_completed', {
 				paymentHash: hashHex
 			});
@@ -33589,13 +33736,27 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.paymentSecrets.delete(hashHex);
 
 		const payment = this.payments.get(hashHex);
+		const htlcKey = `${channelId.toString('hex')}:${htlcId}`;
+		let circularIncoming: IIncomingSettlementInfo | undefined;
 		if (payment) {
-			payment.status = PaymentStatus.COMPLETED;
-			delete payment.unresolved;
-			payment.completedAt = Date.now();
-			payment.settledHtlcs = [`${channelId.toString('hex')}:${htlcId}`];
-			if (payment.amountMsat === 0n) payment.amountMsat = declaredMsat;
-			recordReceivedMsat(payment, htlcMsat);
+			if (payment.direction === PaymentDirection.OUTGOING) {
+				circularIncoming = this.buildCircularIncoming(
+					hashHex,
+					htlcKey,
+					declaredMsat,
+					htlcMsat,
+					false
+				);
+				payment.incomingSettlement = circularIncoming;
+				payment.settledHtlcs = [htlcKey];
+			} else {
+				payment.status = PaymentStatus.COMPLETED;
+				delete payment.unresolved;
+				payment.completedAt = Date.now();
+				payment.settledHtlcs = [htlcKey];
+				if (payment.amountMsat === 0n) payment.amountMsat = declaredMsat;
+				recordReceivedMsat(payment, htlcMsat);
+			}
 		}
 
 		// Persist BEFORE sending fulfill message: on crash, reestablish
@@ -33653,12 +33814,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		if (payment) {
-			this.emit('payment:received', payment);
-			this.emitInvoiceSettled(paymentHash, payment);
+			const receivedEvent = circularIncoming
+				? LightningNode.circularIncomingProjection(
+						payment,
+						circularIncoming,
+						preimage
+				  )
+				: payment;
+			this.emit('payment:received', receivedEvent);
+			this.emitInvoiceSettled(paymentHash, receivedEvent);
 			this.emitStructuredLog('payment', 'received', {
 				paymentHash: hashHex,
-				amountMsat: Number(payment.amountMsat),
-				status: payment.status
+				amountMsat: Number(receivedEvent.amountMsat),
+				status: receivedEvent.status
 			});
 		}
 	}
@@ -33707,16 +33875,32 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				.getChannel(channelId)
 				?.getFullState()
 				.htlcs.get(`received-${htlcId}`)?.auxiliaryAmount !== undefined;
+		const circularIncoming =
+			payment?.direction === PaymentDirection.OUTGOING
+				? this.buildCircularIncoming(
+						hashHex,
+						key,
+						declaredMsat,
+						htlcMsat,
+						carriesUnits
+				  )
+				: undefined;
 		const completed: IPaymentInfo | undefined = payment
-			? {
-					...payment,
-					status: PaymentStatus.COMPLETED,
-					completedAt: Date.now(),
-					settledHtlcs: [key],
-					...(carriesUnits ? { auxiliary: true as const } : {})
-			  }
+			? circularIncoming
+				? {
+						...payment,
+						incomingSettlement: circularIncoming,
+						settledHtlcs: [key]
+				  }
+				: {
+						...payment,
+						status: PaymentStatus.COMPLETED,
+						completedAt: Date.now(),
+						settledHtlcs: [key],
+						...(carriesUnits ? { auxiliary: true as const } : {})
+				  }
 			: undefined;
-		if (completed) {
+		if (completed && !circularIncoming) {
 			if (completed.amountMsat === 0n) completed.amountMsat = declaredMsat;
 			recordReceivedMsat(completed, htlcMsat);
 		}
@@ -33788,7 +33972,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (payment && completed) {
 			Object.assign(payment, completed);
 			// Settled by an HTLC this wallet holds: no longer unresolved.
-			delete payment.unresolved;
+			if (!circularIncoming) delete payment.unresolved;
 		}
 		if (invoice && markedInvoice) invoice.auxiliary = true;
 		if (this.storage) {
@@ -33799,12 +33983,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 		if (payment) {
-			this.emit('payment:received', payment);
-			this.emitInvoiceSettled(paymentHash, payment);
+			const receivedEvent = circularIncoming
+				? LightningNode.circularIncomingProjection(
+						payment,
+						circularIncoming,
+						preimage
+				  )
+				: payment;
+			this.emit('payment:received', receivedEvent);
+			this.emitInvoiceSettled(paymentHash, receivedEvent);
 			this.emitStructuredLog('payment', 'received', {
 				paymentHash: hashHex,
-				amountMsat: Number(payment.amountMsat),
-				status: payment.status
+				amountMsat: Number(receivedEvent.amountMsat),
+				status: receivedEvent.status
 			});
 		}
 		return result;
@@ -35866,10 +36057,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const hashHex = hash.toString('hex');
 		const payment = this.payments.get(hashHex);
 		if (
-			payment?.status === PaymentStatus.COMPLETED &&
-			payment.settledHtlcs?.includes(`${channelHex}:${htlcId}`)
+			LightningNode.hasIncomingCompletion(payment) &&
+			LightningNode.incomingSettledHtlcs(payment)?.includes(
+				`${channelHex}:${htlcId}`
+			)
 		) {
-			const preimage = this.preimages.get(hashHex) ?? payment.preimage;
+			const preimage = this.preimages.get(hashHex) ?? payment?.preimage;
 			if (preimage && sha256(preimage).equals(hash)) return preimage;
 		}
 		// #2187 Step 6b (section 7, NOTE-5): a forward's out fulfilled in an
@@ -40601,7 +40794,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// backstop skips such channels and the stuck-payment sweep counts
 			// the kept entry as active. So the payment is failed here, unless
 			// another HTLC of it is still out (issue #976).
-			if (!this.preimages.has(hashHex)) {
+			if (!this.outgoingPreimage(hashHex)) {
 				this.failPaymentUnlessInFlight(paymentHash, 'HTLC timed out on chain');
 			}
 		}
@@ -40765,9 +40958,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				) &&
 				// Issue #2098, step 9: a part of an asset payment sent in parts
 				// whose mapping a stop left behind still has it released.
+				// Also release any remaining outgoing mapping on an OUTGOING
+				// record without a recorded outgoing preimage (e.g., a circular
+				// self-payment replayed after restart).
 				!(
 					this.htlcPaymentMap.get(outKey) === hashHex &&
-					this.isAssetPartOf(owed, outKey)
+					owed?.direction === PaymentDirection.OUTGOING &&
+					(this.isAssetPartOf(owed, outKey) || owed.preimage === undefined)
 				)
 			) {
 				this.retriesAwaitingRemoval.delete(outKey);
@@ -40847,7 +41044,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			payment &&
 			payment.direction === PaymentDirection.OUTGOING &&
 			(payment.status === PaymentStatus.PENDING ||
-				payment.status === PaymentStatus.FAILED)
+				payment.status === PaymentStatus.FAILED ||
+				(payment.preimage === undefined &&
+					this.htlcPaymentMap.get(outKey) === hashHex))
 		) {
 			payment.status = PaymentStatus.COMPLETED;
 			delete payment.unresolved;
@@ -48293,7 +48492,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				payment.direction !== PaymentDirection.OUTGOING ||
 				(!part &&
 					(payment.status !== PaymentStatus.PENDING ||
-						this.preimages.has(hashHex)))
+						this.outgoingPreimage(hashHex, payment) !== undefined))
 			) {
 				continue;
 			}
@@ -48339,7 +48538,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				}
 				if (
 					payment.status === PaymentStatus.PENDING &&
-					!this.preimages.has(hashHex)
+					this.outgoingPreimage(hashHex, payment) === undefined
 				) {
 					this.failPaymentUnlessInFlight(
 						paymentHash,
@@ -51450,7 +51649,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		let durablePreimage: Buffer | null = null;
 		try {
 			durable = this.storage.loadPayment(hashHex);
-			if (durable?.direction === PaymentDirection.OUTGOING) {
+			if (
+				durable?.direction === PaymentDirection.OUTGOING &&
+				!this.invoices.has(hashHex)
+			) {
 				durablePreimage = this.storage.loadPreimage(hashHex);
 			}
 		} catch (err) {
@@ -51601,7 +51803,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				!channel &&
 				this.channelManager.finalOfferedHtlc(channelIdHex, htlcId, paymentHash);
 			if (final) {
-				const fulfilled = this.preimages.has(hashHex);
+				const fulfilled = this.outgoingPreimage(hashHex, payment) !== undefined;
 				views.set(key, {
 					channelId,
 					htlcId,
@@ -51643,7 +51845,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				// Off-chain channel with the HTLC gone from its state: the add
 				// concluded and its entry was pruned.
 				terminal = true;
-				state = this.preimages.has(hashHex) ? 'fulfilled' : 'failed';
+				state =
+					this.outgoingPreimage(hashHex, payment) !== undefined
+						? 'fulfilled'
+						: 'failed';
 			} else {
 				terminal = true;
 				state = 'onchain-resolved';
@@ -51674,7 +51879,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// would otherwise call a paid payment failed (#743 audit).
 		const preimage =
 			status !== null || htlcs.length > 0
-				? this.preimages.get(hashHex)
+				? this.outgoingPreimage(hashHex, payment)
 				: undefined;
 		return {
 			paymentHash,
@@ -51689,6 +51894,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			...(status === PaymentStatus.PENDING && payment?.unresolved
 				? { unresolved: payment.unresolved }
 				: {})
+		};
+	}
+
+	/**
+	 * Independent directional settlement view for a payment hash.
+	 *
+	 * On a circular self-payment, `outgoing` carries the outgoing leg's record
+	 * while `incoming` carries `IIncomingSettlementInfo` once received, and
+	 * `outgoingHtlcs` reports the live channel/monitor state of offered HTLCs
+	 * without conflating invoice preimage possession with outgoing fulfillment.
+	 */
+	getDirectionalSettlement(paymentHash: Buffer): IDirectionalSettlement {
+		const hashHex = paymentHash.toString('hex');
+		const payment = this.payments.get(hashHex);
+		const outgoingHtlcs = this.getOutgoingHtlcs(paymentHash);
+		if (!payment) {
+			return { paymentHash, outgoingHtlcs };
+		}
+		if (payment.direction === PaymentDirection.OUTGOING) {
+			return {
+				paymentHash,
+				outgoing: payment,
+				...(payment.incomingSettlement
+					? { incoming: payment.incomingSettlement }
+					: {}),
+				outgoingHtlcs
+			};
+		}
+		return {
+			paymentHash,
+			incoming: payment,
+			outgoingHtlcs
 		};
 	}
 
@@ -51731,7 +51968,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				?.htlcs.find(
 					(h): boolean => h.id === htlcId && h.paymentHash.equals(paymentHash)
 				);
-			const fulfilled = this.preimages.has(hashHex);
+			const fulfilled = this.outgoingPreimage(hashHex) !== undefined;
 			const closing =
 				!fulfilled && this.channelManager['finalChannelClosing'](hex);
 			// #2187 Step 6a (section 5): the chain's timeout ends it.
@@ -52206,8 +52443,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 			const cleanup = (): void => {
 				clearTimeout(timer);
-				this.removeListener('payment:received', onPayment);
-				this.removeListener('payment:sent', onPayment);
+				this.removeListener('payment:received', onReceived);
+				this.removeListener('payment:sent', onSent);
 				this.removeListener('payment:failed', onFailed);
 				this._activeWaitCleanups.delete(destroyCleanup);
 			};
@@ -52218,7 +52455,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			};
 			this._activeWaitCleanups.add(destroyCleanup);
 
-			const onPayment = (info: IPaymentInfo): void => {
+			const onReceived = (info: IPaymentInfo): void => {
+				if (info.paymentHash.toString('hex') !== hashHex) return;
+				// On a circular self-payment (OUTGOING record on this hash),
+				// wait for the outgoing leg (`payment:sent` / `payment:failed`)
+				// instead of resolving when only the incoming leg settles.
+				if (this.payments.get(hashHex)?.direction === PaymentDirection.OUTGOING)
+					return;
+				cleanup();
+				resolve(info);
+			};
+			const onSent = (info: IPaymentInfo): void => {
 				if (info.paymentHash.toString('hex') === hashHex) {
 					cleanup();
 					resolve(info);
@@ -52239,8 +52486,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				}
 			};
 
-			this.on('payment:received', onPayment);
-			this.on('payment:sent', onPayment);
+			this.on('payment:received', onReceived);
+			this.on('payment:sent', onSent);
 			this.on('payment:failed', onFailed);
 		});
 	}
