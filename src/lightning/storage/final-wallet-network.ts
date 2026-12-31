@@ -59,8 +59,12 @@ export interface IFinalWalletNetwork {
 	};
 	/**
 	 * Under mainnet's rules, the most sats that one final channel holds, both
-	 * sides together. It keeps a channel from growing and never from shrinking
-	 * or closing, so a release can lower it.
+	 * sides together. It keeps a channel from growing, and never from shrinking,
+	 * from closing or from the way back to bitcoin, whatever a side adds there.
+	 *
+	 * A release that lowers it has more to do. After a restart an asset splice
+	 * asks again, also one whose signing has begun, and a refusal there would
+	 * leave it without an end: that release asks only before the signing.
 	 */
 	readonly channelCap?: number;
 	/**
@@ -150,8 +154,7 @@ const NETWORKS: readonly IFinalWalletNetwork[] = [
  * Once a release has it on, no later one may turn it off. Such a release would
  * refuse to open the wallets made in between, and nobody would watch their
  * channels. The brake is the record's `channelCap`: a release that lowers it
- * keeps channels from opening and growing, and leaves every other part of them
- * alone.
+ * keeps channels from opening and growing. What else it has to do is said there.
  */
 export const mainnetFinalWallets = { enabled: false };
 

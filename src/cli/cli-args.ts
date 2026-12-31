@@ -69,9 +69,9 @@ export const COMMAND_OPTIONS: Readonly<Record<'init' | 'start', Options>> = {
 
 /**
  * Options of `start` that a release read, or its help named, and that this
- * one does not read. They are ignored with a warning and never refused, since
- * a node that no longer starts after an update watches no channel. So an
- * option that leaves the list above moves here.
+ * one does not read. Their warning says what to set instead, and with one of
+ * them a new wallet is still made. So an option that leaves the list above
+ * moves here.
  */
 const FORMER_OPTIONS = new Map([
 	[
@@ -130,17 +130,24 @@ function nearest(name: string, options: Options): string | undefined {
 }
 
 export interface ILineCheck {
-	/** Why the line is not run, on one line. */
+	/**
+	 * The first thing on the line that the command does not understand, on one
+	 * line. `init` is not run then, and `start` makes no wallet.
+	 */
 	refusal?: string;
-	/** What it names that this release does not read. */
+	/** What `start` says before it goes on. */
 	warnings: string[];
 }
 
 /**
  * Whether `init` and `start` understand every word of the line; other
  * commands take free text and are not asked. A line can hold a token or
- * recovery words, which belong in no log, so a refusal repeats a word only
- * when it looks like an option, is near one or names a network.
+ * recovery words, which belong in no log, so nothing here repeats a word
+ * unless it looks like an option, is near one or names a network.
+ *
+ * `init` makes a wallet, so it has to understand all of it. A node that does
+ * not start watches no channel, so what `start` does not understand is a
+ * warning there.
  */
 export function checkLine(args: readonly string[]): ILineCheck {
 	const [command, ...words] = args;
@@ -149,10 +156,15 @@ export function checkLine(args: readonly string[]): ILineCheck {
 	const options = COMMAND_OPTIONS[command];
 	const isOption = (word: string | undefined): boolean =>
 		word !== undefined && Object.keys(options).includes(word);
-	const refuse = (why: string, hint?: string): ILineCheck => ({
-		refusal: `${command} ${why}.${hint ? ` ${hint}` : ''}`,
-		warnings
-	});
+	let refusal: string | undefined;
+	const warn = (text: string): void => {
+		if (!warnings.includes(text)) warnings.push(text);
+	};
+	const refuse = (why: string, hint?: string): void => {
+		const text = `${command} ${why}.${hint ? ` ${hint}` : ''}`;
+		refusal ??= text;
+		if (command === 'start') warn(text);
+	};
 
 	for (let i = 0; i < words.length; i++) {
 		const word = words[i];
@@ -164,18 +176,18 @@ export function checkLine(args: readonly string[]): ILineCheck {
 			if (value === null) continue;
 			// Without a path, --extension is refused where it is read.
 			if (word !== '--extension' && (next === undefined || isOption(next)))
-				return refuse(`needs ${value} after ${word}`);
-			i++;
+				refuse(`needs ${value} after ${word}`);
+			else i++;
 			continue;
 		}
-		const former = command === 'start' ? FORMER_OPTIONS.get(word) : undefined;
+		const [name, ...rest] = word.split('=');
+		const former = command === 'start' ? FORMER_OPTIONS.get(name) : undefined;
 		if (former) {
-			warnings.push(`start does not read ${word}. ${former.instead}`);
-			if (former.takesValue && !isOption(next)) i++;
+			warn(`start does not read ${name}. ${former.instead}`);
+			if (former.takesValue && !rest.length && !isOption(next)) i++;
 			continue;
 		}
 
-		const [name, ...rest] = word.split('=');
 		const bare = name.replace(DASHES, '');
 		const shown = name + (rest.length ? '=' : '');
 		const plain = /^[a-z][a-z0-9-]{0,39}$/i.test(bare);
@@ -193,17 +205,17 @@ export function checkLine(args: readonly string[]): ILineCheck {
 				: meant && rest.length && options[meant]
 				? `Did you mean ${meant} with a space before its value?`
 				: meant && `Did you mean ${meant}?`;
-		if (DASHES.test(word))
-			return refuse(
-				`does not know ${plain ? shown : 'an option on the line'}`,
-				hint
-			);
-		if (meant) return refuse(`does not know the word ${shown}`, hint);
 		const before = words[i - 1];
-		return refuse(
-			'takes only options, and one word on the line belongs to none',
-			isOption(before) ? `${before} takes no value.` : undefined
-		);
+		if (DASHES.test(word)) {
+			refuse(`does not know ${plain ? shown : 'an option on the line'}`, hint);
+			// A word after it is its value, and no slip of its own.
+			if (!rest.length && next !== undefined && !DASHES.test(next)) i++;
+		} else if (meant) refuse(`does not know the word ${shown}`, hint);
+		else
+			refuse(
+				'takes only options, and one word on the line belongs to none',
+				isOption(before) ? `${before} takes no value.` : undefined
+			);
 	}
-	return { warnings };
+	return { ...(refusal !== undefined && { refusal }), warnings };
 }

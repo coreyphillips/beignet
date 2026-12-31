@@ -15,6 +15,7 @@ import { resolveConfig } from '../../src/cli/config';
 import { startDaemon } from '../../src/cli/daemon';
 import { daemonOptions } from '../../src/cli/daemon-options';
 import type { BeignetConfig } from '../../src/cli/types';
+import { noopLogger } from '../../src/logger';
 import { Feature, type FeatureFlags } from '../../src/lightning/features';
 import type { IFinalWalletBinding } from '../../src/lightning/storage/final-wallet-format';
 import { scratch } from '../lightning/helpers/channel-type-pairs';
@@ -43,9 +44,10 @@ const DEVICE_BOUND =
 	'A copy of this folder cannot sign, close or claim. ' +
 	'If the disk is lost while channels are open, their balance is lost unless the other side closes, and even then no tool collects it yet. ' +
 	'Never copy, move or roll back this folder. ' +
-	'Be online at least once a day. ' +
+	'Keep it online: never off for more than a few hours, and never while a payment is open. ' +
 	'Keep a confirmed coin of 25,000 sats for fees. ' +
-	'Such wallets are new: one channel holds 1,000,000 sats at most.';
+	'Such wallets are new: one final channel holds 1,000,000 sats at most. ' +
+	'An ordinary channel has no such limit and is lost with the disk too.';
 const ONLY_REGTEST =
 	'Final wallet requires regtest, encrypted local SQLite and full database backup';
 
@@ -291,44 +293,60 @@ describe('finalChannelPeers', function () {
 		}
 	});
 
-	it('is refused before anything is made: on a wallet of another kind, and with an entry that is no node ID', async (): Promise<void> => {
-		for (const [label, over] of Object.entries({
-			'an ordinary wallet': {
-				finalTaprootWallet: undefined,
-				assetConversion: undefined
-			},
-			'a wallet for payments': {
-				assetConversion: undefined,
-				finalCommitmentUpdates: true
-			},
-			'a wallet for asset channels': {
-				assetConversion: undefined,
-				assetSpliceRecovery: true
-			},
-			'an ordinary wallet, an empty list': {
-				finalTaprootWallet: undefined,
-				assetConversion: undefined,
-				finalChannelPeers: []
-			},
-			'a text': { finalChannelPeers: peer },
-			null: { finalChannelPeers: null },
-			'an address': { finalChannelPeers: [peer, `${peer}@10.0.0.1:9735`] },
-			'a short ID': { finalChannelPeers: [peer.slice(2)] },
-			'a number': { finalChannelPeers: [2] }
-		})) {
-			const dataDir = path.join(s.dir(), 'data');
-			const { code, message } = await refusalOf(
-				open({
-					dataDir,
-					finalChannelPeers: [peer],
-					...over
-				} as unknown as Options)
-			);
-			expect([code, message], label).to.deep.equal([
-				'INVALID_PARAMS',
-				'finalChannelPeers takes a list of node IDs, and only for a final wallet made with assetConversion'
-			]);
-			expect(fs.existsSync(dataDir), label).to.equal(false);
+	it('never keeps a wallet from starting: what is no node ID is left out with a warning, and a wallet of another kind does not read it', async (): Promise<void> => {
+		const others =
+			'finalChannelPeers is not used. Only a final wallet made with assetConversion reads it.';
+		const noList =
+			'finalChannelPeers is not used. It takes a list of node IDs.';
+		const without = (entries: string): string =>
+			`finalChannelPeers is read without these, which are no node IDs: ${entries}`;
+		const address = `${peer}@10.0.0.1:9735`;
+		const kind = (options: object): object => ({
+			assetConversion: undefined,
+			mainnetRulesOnRegtest: undefined,
+			...options
+		});
+		for (const [label, over, warning, tells] of [
+			['an ordinary wallet', kind({ finalTaprootWallet: undefined }), others],
+			['for payments', kind({ finalCommitmentUpdates: true }), others],
+			['for asset channels', kind({ assetSpliceRecovery: true }), others],
+			[
+				'an ordinary wallet, an empty list',
+				kind({ finalTaprootWallet: undefined, finalChannelPeers: [] }),
+				others
+			],
+			['a text', { finalChannelPeers: peer }, noList, false],
+			['null', { finalChannelPeers: null }, noList, false],
+			[
+				'an address and a number beside an ID',
+				{ finalChannelPeers: [address, peer, 2] },
+				without(`${address}, 2`),
+				true
+			],
+			[
+				'a short ID',
+				{ finalChannelPeers: [peer.slice(2)] },
+				without(peer.slice(2)),
+				false
+			]
+		] as Array<[string, object, string, boolean?]>) {
+			const said: string[] = [];
+			const node = await open({
+				dataDir: s.dir(),
+				mainnetRulesOnRegtest: true,
+				finalChannelPeers: [peer],
+				logLevel: 'warn',
+				logger: {
+					...noopLogger,
+					warn: (text: string): void => void said.push(text)
+				},
+				...over
+			} as unknown as Options);
+			expect(
+				said.filter((text): boolean => text.startsWith('finalChannelPeers')),
+				label
+			).to.deep.equal([warning]);
+			if (tells !== undefined) expect(tellsOfThem(node), label).to.equal(tells);
 		}
 	});
 });

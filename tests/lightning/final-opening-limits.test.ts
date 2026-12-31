@@ -240,6 +240,42 @@ describe('Plain final channels without a host', function () {
 				expect(sent(live, MessageType.ACCEPT_CHANNEL2)).to.have.length(1);
 			});
 
+			for (const [message, answer, openWith] of [
+				[
+					MessageType.OPEN_CHANNEL,
+					MessageType.ACCEPT_CHANNEL,
+					(live): void => {
+						const [a, b] = live.nodes;
+						a.node.openChannel(b.node.getNodeId(), 5_000_000n, undefined, 4);
+					}
+				],
+				[
+					MessageType.OPEN_CHANNEL2,
+					MessageType.ACCEPT_CHANNEL2,
+					(live): void => {
+						const [a, b] = live.nodes;
+						a.node.openChannelV2(b.node.getNodeId(), {
+							fundingSatoshis: 5_000_000n,
+							...RATES
+						});
+					}
+				]
+			] as Array<[MessageType, MessageType, (live: ILiveNodes) => void]>)
+				it(`are all that is limited: an ordinary channel opens with a peer that nobody names, above the cap too, by ${MessageType[message]}`, async () => {
+					const live = between(
+						hostless(network, none, { funds: 10_000_000 }),
+						hostless(network, none)
+					);
+					openWith(live);
+					// To the answer: the fixture's wallet funds final channels only.
+					await live.pump((): boolean => sent(live, answer).length > 0);
+					expect(sent(live, message)).to.have.length(1);
+					expect(sent(live, answer)).to.have.length(1);
+					expect(live.nodes.map((n) => n.errors)).to.deep.equal([[], []]);
+					for (const { node } of live.nodes)
+						expect(node.listChannels()[0].fundingSatoshis).to.equal(5_000_000n);
+				});
+
 			/** A payment of an invoice of the other side, to its end. */
 			const pay = async (
 				live: ILiveNodes,

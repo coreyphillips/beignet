@@ -1,8 +1,8 @@
 /**
- * The options that `init` and `start` know (issue #2470). The table refuses
- * every other word on their line, so it has to name what the code reads, what
- * the help offers, and what any release read before: a node that no longer
- * starts after an update watches no channel.
+ * The options that `init` and `start` know (issue #2470). `init` refuses
+ * every other word on its line and `start` warns of it, so the table has to
+ * name what the code reads, what the help offers, and what any release read
+ * before.
  */
 import { expect } from 'chai';
 import fs from 'fs';
@@ -135,7 +135,7 @@ describe('The options of init and start', function () {
 			expect(checkLine(line), line.join(' ')).to.deep.equal({ warnings: [] });
 	});
 
-	it('warn of --listen-port, with a port or without one, and go on', (): void => {
+	it('warn of --listen-port, with a port or without one, and are no slip for it', (): void => {
 		const warnings = [
 			'start does not read --listen-port. ' +
 				'Set BEIGNET_LISTEN_PORT, or listenPort in config.json.'
@@ -143,6 +143,8 @@ describe('The options of init and start', function () {
 		for (const line of [
 			['--listen-port'],
 			['--listen-port', '9735'],
+			['--listen-port=9735'],
+			['--listen-port=9735', '--daemon'],
 			['--guardian-serve', '--listen-port', '--daemon'],
 			['--listen-port', '9735', '--port', '2113']
 		])
@@ -153,10 +155,8 @@ describe('The options of init and start', function () {
 });
 
 describe('A line that init or start does not understand', function () {
-	const refusal = (...line: string[]): string | undefined =>
-		checkLine(line).refusal;
-
 	it('is told what was probably meant', (): void => {
+		// `start` says it as a warning too, and so goes on with its wallet.
 		for (const [line, words] of [
 			[
 				['init', '--asset-conversoin', '--network', 'regtest'],
@@ -217,7 +217,60 @@ describe('A line that init or start does not understand', function () {
 				'start needs a level (debug, info, warn, error or silent) after --log-level.'
 			]
 		] as const)
-			expect(refusal(...line), line.join(' ')).to.equal(words);
+			expect(checkLine(line), line.join(' ')).to.deep.equal({
+				refusal: words,
+				warnings: line[0] === 'start' ? [words] : []
+			});
+	});
+
+	it('is told once for each slip that start goes on past, the first one first', (): void => {
+		const none =
+			'start takes only options, and one word on the line belongs to none.';
+		for (const [line, warnings] of [
+			[
+				['--prot', '2113', '--insecure', 'true', '--daemon=true', '--daemon'],
+				[
+					'start does not know --prot. Did you mean --port?',
+					`${none} --insecure takes no value.`,
+					'start does not know --daemon=. Did you mean --daemon?'
+				]
+			],
+			[
+				['--alias', '--port', '2113', 'regtest'],
+				[
+					'start needs a name after --alias.',
+					'start does not know the word regtest. Did you mean --network regtest?'
+				]
+			],
+			[
+				['--prot=2113', 'one', '--listen-port', '9735', 'two', 'three'],
+				[
+					'start does not know --prot=. Did you mean --port with a space before its value?',
+					none,
+					'start does not read --listen-port. Set BEIGNET_LISTEN_PORT, or listenPort in config.json.'
+				]
+			],
+			// The word after a value that is there already belongs to nothing.
+			[
+				['--prot=2113', 'one'],
+				[
+					'start does not know --prot=. Did you mean --port with a space before its value?',
+					none
+				]
+			],
+			[['--daemon\r'], ['start does not know an option on the line.']]
+		] as const)
+			expect(checkLine(['start', ...line]), line.join(' ')).to.deep.equal({
+				refusal: warnings[0],
+				warnings
+			});
+		expect(checkLine(['start', '--listen-port=9735', 'one'])).to.deep.equal({
+			refusal: none,
+			warnings: [
+				'start does not read --listen-port. Set BEIGNET_LISTEN_PORT, or listenPort in config.json.',
+				none
+			]
+		});
 	});
 
 	it('is one line, and repeats no word that may be a secret', (): void => {
@@ -238,13 +291,15 @@ describe('A line that init or start does not understand', function () {
 			['start', '--daemon\nlegal winner'],
 			['start', 'daemon\n']
 		]) {
-			const said = refusal(...line) ?? 'nothing';
-			expect(said, line[1]).to.match(
-				/^(init|start) (does not know|takes only options)[ -~]*[.?]$/
-			);
-			for (const secret of [token, 'legal', 'winner', 'yellow'])
-				expect(said, line[1]).to.not.contain(secret);
-			expect(said, line[1]).to.not.contain('\n');
+			const { refusal = 'nothing', warnings } = checkLine(line);
+			for (const said of [refusal, ...warnings]) {
+				expect(said, line[1]).to.match(
+					/^(init|start) (does not know|takes only options)[ -~]*[.?]$/
+				);
+				for (const secret of [token, 'legal', 'winner', 'yellow'])
+					expect(said, line[1]).to.not.contain(secret);
+				expect(said, line[1]).to.not.contain('\n');
+			}
 		}
 	});
 

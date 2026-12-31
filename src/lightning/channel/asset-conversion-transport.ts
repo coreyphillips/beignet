@@ -6699,7 +6699,9 @@ export class AssetConversionTransport {
 	 * refused at the start, with its text, before this side's host verifies
 	 * the terms. Check 12 holds the same numbers: check 1 binds the layout's
 	 * first commitment to the terms', and check 6 its capacity. The cap of a
-	 * final channel is held against the same capacity.
+	 * final channel is held against the same capacity on the way to an asset.
+	 * The way back to bitcoin is open at any size: no limit may keep a balance
+	 * in an asset.
 	 */
 	private candidateReserves(
 		id: string,
@@ -6712,7 +6714,8 @@ export class AssetConversionTransport {
 		const now = parent.parentValueSats;
 		const capacity =
 			now + BigInt(t.contributions.opener) + BigInt(t.contributions.acceptor);
-		const over = finalCapacityRefusal(storage, capacity, now);
+		const over =
+			parent.type === 'plain' && finalCapacityRefusal(storage, capacity, now);
 		if (over) throw new Error(over);
 		try {
 			validateBothFinalReserves(

@@ -47,9 +47,10 @@ const DEVICE_BOUND =
 	'A copy of this folder cannot sign, close or claim. ' +
 	'If the disk is lost while channels are open, their balance is lost unless the other side closes, and even then no tool collects it yet. ' +
 	'Never copy, move or roll back this folder. ' +
-	'Be online at least once a day. ' +
+	'Keep it online: never off for more than a few hours, and never while a payment is open. ' +
 	'Keep a confirmed coin of 25,000 sats for fees. ' +
-	'Such wallets are new: one channel holds 1,000,000 sats at most.';
+	'Such wallets are new: one final channel holds 1,000,000 sats at most. ' +
+	'An ordinary channel has no such limit and is lost with the disk too.';
 const refusal = (name: string): string =>
 	`The unfinished final wallet is for ${name}. Run init with --network ${name} to finish it.`;
 

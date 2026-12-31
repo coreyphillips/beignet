@@ -19,11 +19,13 @@ export function deviceBoundText(network: IFinalWalletNetwork): string {
 		'If the disk is lost while channels are open, their balance is lost ' +
 			'unless the other side closes, and even then no tool collects it yet.',
 		'Never copy, move or roll back this folder.',
-		'Be online at least once a day.',
+		'Keep it online: never off for more than a few hours, and never while ' +
+			'a payment is open.',
 		`Keep a confirmed coin of ${sats(network.assetFeeCaps?.claim)} for fees.`,
-		`Such wallets are new: one channel holds ${sats(
+		`Such wallets are new: one final channel holds ${sats(
 			network.channelCap
-		)} at most.`
+		)} at most.`,
+		'An ordinary channel has no such limit and is lost with the disk too.'
 	].join(' ');
 }
 

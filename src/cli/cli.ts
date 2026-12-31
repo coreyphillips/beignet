@@ -32,6 +32,7 @@ import { BeignetNode, defaultDataDirForMnemonic } from './beignet-node';
 import { BeignetError } from './errors';
 import { asksForHelp, checkLine } from './cli-args';
 import { deviceBoundRefusal, deviceBoundText } from './device-bound';
+import { readFinalChannelPeers } from './final-channel-peers';
 import {
 	OFFLINE_FORCE_CLOSE_DEFAULTS,
 	offlineForceCloseOptions,
@@ -194,6 +195,12 @@ function refuse(message: string): void {
 	process.exitCode = 1;
 }
 
+/** Answer a line that is not understood, in the log of a service too. */
+function refuseLine(message: string): void {
+	process.stderr.write(`beignet: ${message}\n`);
+	refuse(message);
+}
+
 /**
  * Owner-only creation for every file this process makes (issue #1004): the
  * paths that write secrets set their modes explicitly, but SQLite's WAL and
@@ -214,19 +221,16 @@ async function main(): Promise<void> {
 	const { refusal, warnings } = checkLine(filteredArgs);
 	for (const warning of warnings)
 		process.stderr.write(`beignet: warning: ${warning}\n`);
-	if (refusal) {
-		process.stderr.write(`beignet: ${refusal}\n`);
-		return refuse(refusal);
-	}
 	const cmd = filteredArgs[0];
 
 	switch (cmd) {
 		case 'init':
+			if (refusal) return refuseLine(refusal);
 			restrictUmask();
 			return handleInit();
 		case 'start':
 			restrictUmask();
-			return handleStart();
+			return handleStart(refusal);
 		case 'stop':
 			return handleStop();
 		case 'porch-relay':
@@ -648,7 +652,17 @@ function initializeConfig(file: string): void {
 	});
 }
 
-async function handleStart(): Promise<void> {
+/** Whether a start would make a new wallet: its folder has nothing of its network. */
+function makesWallet({ dataDir, mnemonic, network }: BeignetConfig): boolean {
+	const folder = dataDir || defaultDataDirForMnemonic(mnemonic!);
+	return !(
+		fs.existsSync(folder) &&
+		fs.readdirSync(folder).some((file) => file.startsWith(`${network}.`))
+	);
+}
+
+/** `slip` is what the line has that `start` does not understand. */
+async function handleStart(slip?: string): Promise<void> {
 	const existing = readPidFile();
 	if (existing) {
 		// Check if process is still alive
@@ -742,6 +756,10 @@ async function handleStart(): Promise<void> {
 		process.exitCode = 1;
 		return;
 	}
+	if (slip && makesWallet(config))
+		return refuseLine(
+			`${slip} No wallet here fits this line, and it makes no new one.`
+		);
 
 	const daemonPort = config.daemonPort || 2112;
 	const isDaemon = hasFlag('--daemon');
@@ -790,6 +808,11 @@ async function handleStart(): Promise<void> {
 		const nodeWarning = unpatchedNodeWarning(process.versions.node);
 		if (nodeWarning && !daemonWarns) {
 			process.stderr.write(`beignet: warning: ${nodeWarning}\n`);
+		}
+		// And for what cannot be read in finalChannelPeers.
+		const { warning: peersWarning } = readFinalChannelPeers(config);
+		if (peersWarning && !daemonWarns) {
+			process.stderr.write(`beignet: warning: ${peersWarning}\n`);
 		}
 
 		// A fault nothing caught (an unhandled rejection, an uncaught

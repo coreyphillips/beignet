@@ -1,8 +1,10 @@
 /**
  * What the command line does before any command runs (issue #2470). `--help`
- * or `-h` anywhere on it prints the help and does nothing else. `init` and
- * `start` refuse a line they do not understand whole, before they write or
- * start anything: `init --netwrok regtest` made a wallet on mainnet.
+ * or `-h` anywhere on it prints the help and does nothing else. `init` refuses
+ * a line it does not understand whole, before it writes anything: `init
+ * --netwrok regtest` made a wallet on mainnet. `start` warns of the same and
+ * starts, since a node that is off watches no channel. Where it would have to
+ * make a new wallet it refuses too.
  *
  * Every case runs the built CLI in a home of its own, behind a guard that
  * ends the process at the first write, connection or child process. So no case
@@ -18,6 +20,7 @@ import { assertDistCliFresh, DIST_CLI } from './helpers/dist-cli';
 /** The exit code of a run that the guard ended. */
 const GUARDED = 97;
 const HELP = 'beignet - AI-friendly Bitcoin + Lightning CLI';
+const WORDS = `${'abandon '.repeat(11)}about`;
 
 const GUARD = `
 const fs = require('node:fs');
@@ -164,13 +167,20 @@ describe('The command line, before any command runs', function () {
 		onlyHelps([[], ['help'], ['help', 'init'], ['--help'], ['-h', 'start']]);
 	});
 
-	/** A config that has a wallet, so that a start would go on to make its folder. */
-	const configured = (): void => {
+	/**
+	 * A config with the words of a wallet, and what its folder holds: the files
+	 * `held`, or no folder at all. The guard ends each start at that folder.
+	 */
+	const configured = (...held: string[]): void => {
+		for (const file of held) {
+			fs.mkdirSync(path.join(home, 'data'), { recursive: true });
+			fs.writeFileSync(path.join(home, 'data', file), '');
+		}
 		fs.mkdirSync(path.join(home, '.beignet'), { mode: 0o700 });
 		fs.writeFileSync(
 			path.join(home, '.beignet', 'config.json'),
 			JSON.stringify({
-				mnemonic: `${'abandon '.repeat(11)}about`,
+				mnemonic: WORDS,
 				network: 'regtest',
 				dataDir: path.join(home, 'data'),
 				electrumHost: '127.0.0.1',
@@ -184,56 +194,102 @@ describe('The command line, before any command runs', function () {
 		String.fromCodePoint(c)
 	);
 
-	for (const command of ['init', 'start']) {
-		const refused: Array<[args: string[], words: string]> = [
-			[
-				['--netwrok', 'regtest'],
-				'does not know --netwrok. Did you mean --network regtest?'
-			],
-			[
-				['--network=regtest'],
-				'does not know --network=. Did you mean --network regtest?'
-			],
-			[
-				['-network', 'regtest'],
-				'does not know -network. Did you mean --network regtest?'
-			],
-			...DASHES.map((dash): [string[], string] => [
-				[`${dash}network`, 'regtest'],
-				`does not know ${dash}network. Did you mean --network regtest?`
-			]),
-			[
-				['regtest'],
-				'does not know the word regtest. Did you mean --network regtest?'
-			],
-			[
-				['--alias', 'bob', 'mainnet'],
-				'does not know the word mainnet. Did you mean --network mainnet?'
-			],
-			[
-				['--network'],
-				'needs a network (mainnet, testnet, signet or regtest) after --network.'
-			],
-			[
-				['--network', '--alias', 'bob'],
-				'needs a network (mainnet, testnet, signet or regtest) after --network.'
-			],
-			[['--frobnicate'], 'does not know --frobnicate.']
-		];
-		for (const [args, words] of refused)
-			it(`refuses ${command} ${args.join(
-				' '
-			)} and touches nothing`, (): void => {
-				if (command === 'start') configured();
-				const { code, stdout, stderr } = beignet(command, ...args);
-				const message = `${command} ${words}`;
-				expect([code, stderr]).to.deep.equal([1, `beignet: ${message}\n`]);
-				expect(JSON.parse(stdout)).to.deep.equal({
-					ok: false,
-					error: { code: 'INVALID_PARAMS', message }
-				});
-			});
+	const slips: Array<[args: string[], words: string]> = [
+		[
+			['--netwrok', 'regtest'],
+			'does not know --netwrok. Did you mean --network regtest?'
+		],
+		[
+			['--network=regtest'],
+			'does not know --network=. Did you mean --network regtest?'
+		],
+		[
+			['-network', 'regtest'],
+			'does not know -network. Did you mean --network regtest?'
+		],
+		...DASHES.map((dash): [string[], string] => [
+			[`${dash}network`, 'regtest'],
+			`does not know ${dash}network. Did you mean --network regtest?`
+		]),
+		[
+			['regtest'],
+			'does not know the word regtest. Did you mean --network regtest?'
+		],
+		[
+			['--alias', 'bob', 'mainnet'],
+			'does not know the word mainnet. Did you mean --network mainnet?'
+		],
+		[
+			['--network'],
+			'needs a network (mainnet, testnet, signet or regtest) after --network.'
+		],
+		[['--frobnicate'], 'does not know --frobnicate.']
+	];
+	const expectRefusal = (said: IRun, message: string, before = ''): void => {
+		expect([said.code, said.stderr]).to.deep.equal([
+			1,
+			`${before}beignet: ${message}\n`
+		]);
+		expect(JSON.parse(said.stdout)).to.deep.equal({
+			ok: false,
+			error: { code: 'INVALID_PARAMS', message }
+		});
+	};
+	const NO_WALLET = 'No wallet here fits this line, and it makes no new one.';
+
+	for (const [args, words] of slips) {
+		const line = args.join(' ');
+		it(`refuses init ${line} and touches nothing`, (): void => {
+			expectRefusal(beignet('init', ...args), `init ${words}`);
+		});
+
+		it(`warns of start ${line} and goes on with its wallet, or makes none`, (): void => {
+			configured('regtest.db');
+			const { code, stderr } = beignet('start', ...args);
+			const warning = `beignet: warning: start ${words}\n`;
+			expect([code, stderr]).to.deep.equal([
+				GUARDED,
+				`${warning}GUARD: mkdir ${path.join(home, 'data')}\n`
+			]);
+			for (const other of [['mainnet.db'], []]) {
+				for (const folder of ['data', '.beignet'])
+					fs.rmSync(path.join(home, folder), { recursive: true });
+				configured(...other);
+				fs.mkdirSync(path.join(home, 'data'), { recursive: true });
+				expectRefusal(
+					beignet('start', ...args),
+					`start ${words} ${NO_WALLET}`,
+					warning
+				);
+			}
+		});
 	}
+
+	it('goes on with a wallet whose database a restore had moved aside', (): void => {
+		configured('regtest.capsule-restore.json');
+		expect(beignet('start', '--frobnicate').code).to.equal(GUARDED);
+	});
+
+	it('looks for the wallet where a start would make it, with the words alone too', (): void => {
+		const start = (...args: string[]): IRun =>
+			run(DIST_CLI, ['start', ...args], {
+				BEIGNET_MNEMONIC: WORDS,
+				BEIGNET_NETWORK: 'regtest'
+			});
+		// Private already, or the guard ends the start where it makes it so.
+		fs.mkdirSync(path.join(home, '.beignet'), { mode: 0o700 });
+		expect(start('--frobnicate').code).to.equal(1);
+		const { stderr } = start();
+		const [, folder] = /^GUARD: mkdir (.+)\n$/.exec(stderr)!;
+		fs.mkdirSync(folder, { recursive: true });
+		fs.writeFileSync(path.join(folder, 'regtest.db'), '');
+		// As far as the start without the slip.
+		const { code, stderr: said } = start('--frobnicate');
+		expect([code, said]).to.deep.equal([
+			GUARDED,
+			`beignet: warning: start does not know --frobnicate.\n${stderr}`
+		]);
+	});
 
 	it('goes on with every line it understands, up to the first write', (): void => {
 		// The guard ends each at the folder that init, or the start, makes first.
@@ -262,15 +318,17 @@ describe('The command line, before any command runs', function () {
 		}
 	});
 
-	it('starts with a warning on --listen-port, which the help of every release named and none read', (): void => {
+	it('starts with a warning on --listen-port, which the help of every release named and none read, with a new wallet too', (): void => {
 		configured();
-		const { code, stderr } = beignet('start', '--listen-port', '9735');
-		expect([code, stderr]).to.deep.equal([
-			GUARDED,
-			'beignet: warning: start does not read --listen-port. ' +
-				'Set BEIGNET_LISTEN_PORT, or listenPort in config.json.\n' +
-				`GUARD: mkdir ${path.join(home, 'data')}\n`
-		]);
+		for (const args of [['--listen-port', '9735'], ['--listen-port=9735']]) {
+			const { code, stderr } = beignet('start', ...args);
+			expect([code, stderr], args.join(' ')).to.deep.equal([
+				GUARDED,
+				'beignet: warning: start does not read --listen-port. ' +
+					'Set BEIGNET_LISTEN_PORT, or listenPort in config.json.\n' +
+					`GUARD: mkdir ${path.join(home, 'data')}\n`
+			]);
+		}
 		expect(beignet('init', '--listen-port', '9735').code).to.equal(1);
 	});
 

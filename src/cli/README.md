@@ -96,7 +96,7 @@ await node.destroy();
 | `assetSpliceRecovery?` | `boolean` | Enroll a fresh regtest wallet for revocable asset payouts across splices. |
 | `assetConversion?` | `boolean` | Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. |
 | `acceptDeviceBoundChannels?` | `boolean` | Accept that the channels of the final wallet that create() is about to make are lost with its data directory. Needed off regtest, where no release makes such a wallet yet. A later start does not ask. |
-| `finalChannelPeers?` | `string[]` | For a wallet made with assetConversion that runs under mainnet's rules without an extension for asset channels: the node IDs of the peers it opens plain final channels with, by either side. With none it opens no such channel and does not tell its peers that it could. Channels that are open already do not need it. |
+| `finalChannelPeers?` | `string[]` | For a wallet made with assetConversion that runs under mainnet's rules without an extension for asset channels: the node IDs of the peers it opens plain final channels with, by either side. With none it opens no such channel and does not tell its peers that it could. Channels that are open already do not need it. What is no node ID is left out with a warning, and the node starts. |
 | `mainnetRulesOnRegtest?` | `boolean` | For tests on regtest: run the final wallet under the rules real blocks and fees need, with regtest's difficulty as the floor and the Electrum server's fee estimates. Refused on every other network. The wallet does not keep it, so each start needs it. |
 | `largeChannels?` | `boolean` | option_wumbo (large_channels, default false): advertise the bit and lift the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it. |
 | `autoBootstrap?` | `boolean` | Connect to DNS seed peers (BOLT 10) at startup (default false). |
@@ -1783,12 +1783,13 @@ beignet stop
 ```
 
 `init` and `start` read every word of the line before they write or start
-anything. An option that they do not know, a word that is no option and an
-option with nothing after it are refused with what was probably meant: as one
-line on stderr, as JSON with the code `INVALID_PARAMS` on stdout, and with exit
-code 1. `start` only warns of an option that an earlier release had and this one
-does not read, so that a node still starts after an update. `--help` or `-h`
-anywhere on the line, of any command, prints the help and does nothing else.
+anything. `init` refuses an option that it does not know, a word that is no
+option and an option with nothing after it, and says what was probably meant: as
+one line on stderr, as JSON with the code `INVALID_PARAMS` on stdout, and with
+exit code 1. `start` says the same as a warning on stderr and starts, since a
+node that is off watches no channel. Only where it would have to make a new
+wallet it refuses as `init` does. `--help` or `-h` anywhere on the line, of any
+command, prints the help and does nothing else.
 
 With an option for a final wallet, `init` asks for the network by its name:
 `--network`, `BEIGNET_NETWORK` or `network` in config.json. Without such an
@@ -2091,7 +2092,7 @@ The same option holds the way out of a final channel to these rules:
 
 It also limits which final channels there are:
 
-- A final channel holds 1,000,000 sats at most, the parts of both sides together. Each side refuses an opening, a splice or a switch between bitcoin and an asset that would leave more in it. A channel that holds more already goes on, and may shrink. `channel splice-in` answers with the reason, and the quote of a splice-in offers no more than still fits.
+- A final channel holds 1,000,000 sats at most, the parts of both sides together. Each side refuses an opening, a splice or a switch to an asset that would leave more in it. A switch back to bitcoin is never refused for it, whatever a side adds. A channel that holds more already goes on, and may shrink. `channel splice-in` answers with the reason, and the quote of a splice-in offers no more than still fits.
 - Without an extension for asset channels, a wallet made with `--asset-conversion` opens a plain final channel only with a peer whose node ID is in `finalChannelPeers`, a list in config.json. That holds for the side that asks and for the side that accepts, so each has to name the other. While the list is empty the node does not tell its peers that it takes such channels (feature bit 81). Only openings read the list: a channel that is open does not need its peer on it. With an extension for asset channels the list is not read, and bit 463 decides as it does without the option.
 
 Use the ordinary splice-in and splice-out commands to change the channel capacity. Both parties retain enforceable commitments for the old and new funding while the splice awaits matching locks. Ordinary payments during that interval commit to each live funding outpoint. The daemon supports one pending splice per channel. It declines fee replacement during opening and splicing. Once both peers lock the new funding at the negotiated depth, subsequent updates spend the new outpoint. If a peer discards an unsigned splice on disconnect, the original wallet releases its selected inputs and a retry uses new funding keys.

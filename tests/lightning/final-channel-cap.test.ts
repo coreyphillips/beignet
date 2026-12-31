@@ -3,7 +3,8 @@
  * holds at most 1,000,000 sats, both sides' parts together. Each side holds
  * the cap by itself at each of the four places where a channel's size is
  * agreed: an opening, a splice of a bitcoin channel, a splice of an asset
- * channel, and a switch.
+ * channel, and a switch to an asset. The way back to bitcoin is open at any
+ * size.
  *
  * A channel that already holds more may stay as it is or shrink, and may not
  * grow. Without the rules, on regtest, no size is refused.
@@ -25,12 +26,13 @@ import { MessageType } from '../../src/lightning/message/types';
 import { SpliceRefusalCode } from '../../src/lightning/node/types';
 import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { FIT_TERMS, scratch, type Scratch } from './helpers/channel-type-pairs';
-import { REF } from './helpers/conversion-funding';
+import { REF, startFunding } from './helpers/conversion-funding';
 import {
 	adoptBoth,
 	assembledChildOf,
 	assetEraSplice,
 	ERA_SPLICE_OUT,
+	laterRun,
 	lockRun,
 	startAssetEraSplice,
 	type ILockRun
@@ -41,9 +43,14 @@ import {
 	conversionInit,
 	conversionPair,
 	startConversion,
+	STUB_COIN,
+	STUB_FEE_SATS,
+	STUB_WITHDRAWAL_SATS,
+	stubConversionDescription,
 	type IConversionPair,
 	type IPairOptions
 } from './helpers/conversion-managers';
+import { settleLong } from './helpers/conversion-two-exits';
 import {
 	channelOf,
 	connectManagers,
@@ -85,6 +92,7 @@ describe('The cap of a final channel', function () {
 	});
 	afterEach((): void => {
 		sinon.restore();
+		STUB_COIN.salt = '';
 		for (const live of lives.splice(0)) live.close();
 		s.release();
 	});
@@ -209,6 +217,50 @@ describe('The cap of a final channel', function () {
 			return textOf(error);
 		}
 	}
+	/**
+	 * Side `from` switches an asset channel back while the opener, who holds the
+	 * units, adds `sats`, until both sides have adopted the bitcoin channel. The
+	 * opener's coin pays what it adds, the fee and the output of its units.
+	 */
+	async function switchBack(
+		r: ILockRun,
+		sats: bigint,
+		from: 0 | 1
+	): Promise<void> {
+		const { p } = r;
+		STUB_COIN.salt = ' back';
+		for (const host of p.hosts)
+			host.describe = (ctx, _proposals, bitcoin): unknown => {
+				const d = stubConversionDescription(ctx, host.termsFor(ctx), bitcoin);
+				const paid = sats + STUB_WITHDRAWAL_SATS + STUB_FEE_SATS;
+				return {
+					...d,
+					outputs: d.outputs.map((o) =>
+						o.kind === 'withdrawal'
+							? { ...o, valueSats: STUB_WITHDRAWAL_SATS }
+							: o.kind === 'change'
+							? { ...o, valueSats: o.valueSats - paid }
+							: o
+					)
+				};
+			};
+		const { start } = await startFunding(p, from, {
+			contributions: { opener: String(sats), acceptor: '0' }
+		});
+		expect(start.error).to.equal(undefined);
+		await settleLong(p);
+		expect(p.errors).to.deep.equal([[], []]);
+		await adoptBoth(laterRun(r, 'asset'));
+	}
+	const typesOf = (p: IConversionPair): string[] =>
+		p.stores.map((store): string => store.loadFinalChannelType(p.id)!.type);
+	/** What the live funding output of a channel holds, by a side's own record. */
+	const heldBy = (store: SqliteStorage, id: string): bigint => {
+		const live = store.loadFinalActiveFunding(id)!;
+		return BigInt(
+			Transaction.fromHex(live.fundingTxHex).outs[live.fundingOutputIndex].value
+		);
+	};
 	const typesFrom = (p: IConversionPair, i: 0 | 1, mark = 0): number[] =>
 		p.link.sent
 			.slice(mark)
@@ -421,14 +473,37 @@ describe('The cap of a final channel', function () {
 			expect(await switchWith(q, 0n)).to.equal('started');
 		});
 
-		it('lets it switch both ways', async () => {
+		it('lets it switch to an asset', async () => {
 			const r = await asset(MORE, rules);
-			expect(
-				r.p.stores.map((store) => store.loadFinalChannelType(r.p.id)!.type)
-			).to.deep.equal(['asset', 'asset']);
-			agreeOnTerms(r.p);
-			await startConversion(r.p.managers[0], r.p.channelId, { reference: REF });
+			expect(typesOf(r.p)).to.deep.equal(['asset', 'asset']);
 		});
+	});
+
+	// -------------------------------------------------------------------
+	// The way back to bitcoin
+	// -------------------------------------------------------------------
+
+	describe('and the way back to bitcoin', () => {
+		for (const [holds, adds, from] of [
+			[CAP, 1n, 0],
+			[CAP - 5_000n, 5_001n, 1],
+			[CAP + 200_000n, 1n, 0]
+		] as const)
+			it(`is open from ${holds} sats with ${adds} more, whose ${
+				from ? 'acceptor' : 'opener'
+			} starts it`, async () => {
+				const r = await asset(holds, [true, true]);
+				await switchBack(r, adds, from);
+				expect(typesOf(r.p)).to.deep.equal(['plain', 'plain']);
+				expect(r.p.stores.map((store) => heldBy(store, r.p.id))).to.deep.equal([
+					holds + adds,
+					holds + adds
+				]);
+				// It is a bitcoin channel now, which the cap holds again.
+				expect(await switchWith(r.p, 1n, from)).to.equal(
+					over(holds + adds + 1n)
+				);
+			});
 	});
 
 	// -------------------------------------------------------------------
