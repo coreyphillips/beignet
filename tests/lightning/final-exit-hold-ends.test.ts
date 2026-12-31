@@ -1,0 +1,227 @@
+/**
+ * How long the coins of a child are set aside when its commitment leaves the
+ * server and the channel goes on. No block can have it for now, so they are
+ * free 6 blocks after the first that shows no commitment. A server without an
+ * answer says nothing of it. A commitment that comes back has them again, and
+ * so has an exit that this side asks for.
+ */
+import { expect } from 'chai';
+import { Transaction } from 'bitcoinjs-lib';
+import { scratch, type Scratch } from './helpers/channel-type-pairs';
+import { conversionInit } from './helpers/conversion-managers';
+import { exitWorld, idle, type ExitWorld } from './helpers/final-exit-world';
+
+const OURS = 'our commitment';
+/** Without a payment the peer's old commitment is its present one. */
+const THEIRS = "the peer's old commitment";
+const ON_SPLICE = "the peer's commitment on the splice";
+
+/** The wallet's coins that a child spends beside the anchor. */
+const coinsOf = (tx: Transaction): string[] =>
+	tx.ins
+		.slice(1)
+		.map(
+			({ hash, index }) =>
+				Buffer.from(hash).reverse().toString('hex') + ':' + index
+		);
+const frozen = (w: ExitWorld): string[] =>
+	w.fees.wallet.listFrozenUtxos!().map((u) => `${u.tx_hash}:${u.tx_pos}`);
+const childrenIn = (w: ExitWorld, parent: string): Transaction[] =>
+	w
+		.take()
+		.filter(({ what }) => what.endsWith(`child of ${parent}`))
+		.map(({ tx }) => tx!);
+const idsOf = (all: readonly Transaction[]): string[] =>
+	all.map((tx) => tx.getId());
+
+describe("Mainnet's rules: the coins of a child whose commitment has left the server", function () {
+	this.timeout(180_000);
+	let s: Scratch;
+	before((): void => {
+		conversionInit();
+	});
+	beforeEach((): void => {
+		s = scratch('final-exit-hold-ends-');
+	});
+	afterEach((): void => s.release());
+
+	const world = (coins: readonly number[] = [200_000]): ExitWorld =>
+		exitWorld(s, { rules: true, packages: 'taken', estimate: 15, coins });
+
+	/** The server shows `commitment`, which gets a child of this side. */
+	const shown = async (
+		w: ExitWorld,
+		commitment: Transaction,
+		name: string
+	): Promise<Transaction> => {
+		w.take();
+		w.chain.admit(commitment);
+		await idle();
+		const [child] = childrenIn(w, name);
+		expect(coinsOf(child), name).to.have.length(1);
+		expect(frozen(w)).to.include.members(coinsOf(child));
+		return child;
+	};
+
+	/** The peer's commitment had a child, and one block has passed without it. */
+	const left = async (
+		coins?: readonly number[]
+	): Promise<{ w: ExitWorld; child: Transaction; held: string[] }> => {
+		const w = world(coins);
+		await w.start();
+		await w.block(1);
+		const child = await shown(w, w.peers, THEIRS);
+		w.forgetAll();
+		await w.block(1);
+		return { w, child, held: coinsOf(child) };
+	};
+
+	it('are free 6 blocks after the first that shows none', async () => {
+		const { w, held } = await left();
+		await w.block(5);
+		expect(frozen(w), '5 blocks').to.include.members(held);
+		await w.block(1);
+		expect(frozen(w)).to.deep.equal([]);
+		await w.block(3);
+		expect(frozen(w), 'and stay so').to.deep.equal([]);
+	});
+
+	it('are free also where the wallet runs for a moment now and then', async () => {
+		const { w, held } = await left();
+		w.stop();
+		w.chain.height += 5;
+		await w.start();
+		expect(frozen(w), '5 blocks').to.include.members(held);
+		w.stop();
+		w.chain.height += 1;
+		await w.start();
+		expect(frozen(w)).to.deep.equal([]);
+	});
+
+	it('wait for an answer of the server', async () => {
+		const { w, held } = await left();
+		w.leaveUnread(w.funding, w.fundingIndex);
+		await w.block(9);
+		expect(frozen(w)).to.include.members(held);
+		w.answerAll();
+		await w.block(1);
+		expect(frozen(w)).to.deep.equal([]);
+	});
+
+	it('wait for one at a start as well', async () => {
+		const { w, held } = await left();
+		w.stop();
+		w.chain.height += 9;
+		w.leaveUnread(w.funding, w.fundingIndex);
+		await w.start();
+		await w.block(1);
+		expect(frozen(w)).to.include.members(held);
+		w.answerAll();
+		await w.block(1);
+		expect(frozen(w)).to.deep.equal([]);
+	});
+
+	it('are counted anew when it comes back meanwhile', async () => {
+		const { w, child, held } = await left();
+		await w.block(3);
+		expect(idsOf([await shown(w, w.peers, THEIRS)])).to.deep.equal(
+			idsOf([child])
+		);
+		w.forgetAll();
+		await w.block(6);
+		expect(frozen(w), '5 blocks').to.include.members(held);
+		await w.block(1);
+		expect(frozen(w)).to.deep.equal([]);
+	});
+
+	it('pay for it again when it comes back later', async () => {
+		const { w, child, held } = await left();
+		await w.block(7);
+		expect(frozen(w)).to.deep.equal([]);
+		expect(idsOf([await shown(w, w.peers, THEIRS)])).to.deep.equal(
+			idsOf([child])
+		);
+		expect(w.chain.mempool.has(child.getId())).to.equal(true);
+		// And as before once a block has it.
+		await w.mine();
+		await w.block(5);
+		expect(w.store.loadMetadataByPrefix('final-quiet/')).to.deep.equal([]);
+		expect(coinsOf(child)).to.deep.equal(held);
+	});
+
+	it('leave it to another coin where they were spent meanwhile', async () => {
+		const { w, held } = await left([200_000, 150_000]);
+		await w.block(7);
+		expect(frozen(w)).to.deep.equal([]);
+		const [txid, index] = held[0].split(':');
+		const spend = new Transaction();
+		spend.addInput(Buffer.from(txid, 'hex').reverse(), Number(index));
+		spend.addOutput(w.peers.outs[0].script, 100_000);
+		w.inBlock(spend, w.chain.height);
+		const next = await shown(w, w.peers, THEIRS);
+		expect(coinsOf(next)).to.not.deep.equal(held);
+		expect(w.chain.mempool.has(next.getId())).to.equal(true);
+	});
+
+	it('stay set aside while an exit that this side asked for waits', async () => {
+		const { w, held } = await left();
+		w.floor = 1000;
+		expect(w.forceClose()).to.deep.equal({ ok: true });
+		await idle();
+		await w.block(10);
+		expect(frozen(w)).to.include.members(held);
+	});
+
+	it('pay for an exit that this side asks for once they are free', async () => {
+		const { w, held } = await left();
+		await w.block(7);
+		w.take();
+		// The server takes the exit only with a child.
+		w.floor = 12;
+		expect(w.forceClose()).to.deep.equal({ ok: true });
+		await idle();
+		const [next] = childrenIn(w, OURS);
+		expect(next && coinsOf(next)).to.deep.equal(held);
+		expect(w.chain.mempool.has(w.ours.getId())).to.equal(true);
+		w.forgetAll();
+		w.floor = 1000;
+		await w.block(10);
+		expect(frozen(w)).to.include.members(held);
+	});
+
+	for (const dropped of [false, true])
+		it(`are free also on a splice that ${
+			dropped ? 'is gone as well' : 'waits still'
+		}`, async () => {
+			const w = world();
+			const splice = await w.splice();
+			const theirs = w.pair.stores[1]
+				.loadFinalFundingExits(w.id)
+				.map(({ exit }) => Transaction.fromBuffer(exit))
+				.find((tx) => tx.ins[0].hash.equals(splice.getHash()))!;
+			w.known.push([ON_SPLICE, theirs]);
+			await w.start();
+			await w.block(2);
+			const child = await shown(w, theirs, ON_SPLICE);
+			if (dropped) {
+				w.forgetAll();
+				w.refuse = (tx): string | undefined =>
+					tx.getId() === splice.getId() ? 'missingorspent' : undefined;
+			} else {
+				w.forget(child.getId());
+				w.forget(theirs.getId());
+			}
+			await w.block(6);
+			expect(frozen(w), '5 blocks').to.include.members(coinsOf(child));
+			await w.block(1);
+			expect(w.chain.mempool.has(splice.getId())).to.equal(!dropped);
+			expect(frozen(w)).to.deep.equal([]);
+		});
+
+	it('leave no line in the store for a channel without a child', async () => {
+		const w = world();
+		await w.start();
+		await w.block(8);
+		expect(w.store.loadMetadataByPrefix('final-quiet/')).to.deep.equal([]);
+	});
+});

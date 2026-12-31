@@ -3,6 +3,7 @@ import { payments, Transaction } from 'bitcoinjs-lib';
 import { FinalOpeningTransport } from '../../../src/lightning/channel/final-opening-transport';
 import type { IFinalOpeningMessage } from '../../../src/lightning/channel/final-opening-runtime';
 import { FinalSpliceTransport } from '../../../src/lightning/channel/final-splice-transport';
+import type { FinalFundingWitnessSigner } from '../../../src/lightning/storage/final-opening-funding';
 import { sha256 } from '../../../src/lightning/crypto/provider';
 import {
 	encodeUpdateAddHtlcMessage,
@@ -132,6 +133,7 @@ export function plainWire(
 		stores[0].loadFinalOpening(id)!.fundingTxHex
 	).getId();
 	const depths = [new Set([parent]), new Set([parent])];
+	let sign: FinalFundingWitnessSigner = () => [];
 	for (const i of [0, 1]) {
 		const runtime = { storage: stores[i], root: sides[i].root };
 		const send = (_peer: string, type: M, payload: Buffer) =>
@@ -139,7 +141,10 @@ export function plainWire(
 		const verify = async () => 'unspent' as const;
 		const splicer = new FinalSpliceTransport(
 			runtime,
-			() => ({ resolveFinalSpliceInputs: async () => () => [] }),
+			() => ({
+				resolveFinalSpliceInputs: async () => (tx, indices, prevouts) =>
+					i ? [] : sign(tx, indices, prevouts)
+			}),
 			verify,
 			undefined,
 			send,
@@ -188,19 +193,53 @@ export function plainWire(
 		throw new Error('Plain final wire did not settle');
 	}
 	/** Splice 10500 sat out of side 0 and stop with the child funded and unadopted. */
-	async function spliceOut(): Promise<Transaction> {
-		await drain();
-		const script = payments.p2wpkh({
-			pubkey: sides[0].keys.channelBasepoints.fundingPubkey
-		}).output!;
-		splices[0].start(id, {
+	const spliceOut = (): Promise<Transaction> =>
+		splice({
 			localDelta: '-10500',
 			feeBudget: '500',
 			feerate: 253,
 			locktime: 0,
 			inputs: [],
-			outputs: [{ value: '10000', script: script.toString('hex') }]
+			outputs: [
+				{
+					value: '10000',
+					script: payments
+						.p2wpkh({ pubkey: sides[0].keys.channelBasepoints.fundingPubkey })
+						.output!.toString('hex')
+				}
+			]
 		});
+	/** The same for a splice of output 0 of each of these coins of side 0's wallet into the channel. */
+	const spliceIn = (
+		coins: readonly Transaction[],
+		signs: FinalFundingWitnessSigner
+	): Promise<Transaction> => {
+		sign = signs;
+		return splice({
+			localDelta: '10000',
+			feeBudget: '1000',
+			feerate: 253,
+			locktime: 0,
+			inputs: coins.map((coin) => ({
+				prevTxHex: coin.toHex(),
+				vout: 0,
+				sequence: 0xfffffffd
+			})),
+			outputs: [
+				{
+					value: String(
+						coins.reduce((sum, { outs }) => sum + outs[0].value, 0) - 11_000
+					),
+					script: coins[0].outs[0].script.toString('hex')
+				}
+			]
+		});
+	};
+	async function splice(
+		intent: Parameters<FinalSpliceTransport['start']>[1]
+	): Promise<Transaction> {
+		await drain();
+		splices[0].start(id, intent);
 		await drain();
 		expect(errors).to.deep.equal([]);
 		const funded = stores[0].loadFinalSpliceAttempts(id)[0]?.funded;
@@ -238,6 +277,7 @@ export function plainWire(
 		parent,
 		drain,
 		spliceOut,
+		spliceIn,
 		adopt,
 		destroy
 	};

@@ -8,6 +8,7 @@
 
 import * as bitcoin from 'bitcoinjs-lib';
 import type { ILedgerKeyValueStorage } from '../../../src/lightning/storage/durable-ledger';
+import type { FinalFundingWitnessSigner } from '../../../src/lightning/storage/final-opening-funding';
 import type { IFixedOutputFeePolicy } from '../../../src/lightning/wallet/fixed-output-fees';
 import {
 	WalletFundingProvider,
@@ -92,6 +93,8 @@ export interface IChainWallet {
 	coins(): ISpliceUtxo[];
 	/** Use another connection to the chain, as after a restart. */
 	attach(backend: TestChainBackend): void;
+	/** The wallet's signatures for these inputs of `tx`, as a splice asks for them. */
+	sign: FinalFundingWitnessSigner;
 	/**
 	 * The provider a node is given: the real one, over this wallet and
 	 * policy, or with `pool` false over this wallet alone (#2239).
@@ -263,6 +266,23 @@ export function chainWallet(
 		attach(next: TestChainBackend): void {
 			backend = next;
 		},
+		sign: (tx, indices, { values }) =>
+			indices.map((n) => [
+				bitcoin.script.signature.encode(
+					Buffer.from(
+						owner.sign(
+							tx.hashForWitnessV0(
+								n,
+								bitcoin.payments.p2pkh({ pubkey: publicKey }).output!,
+								Number(values[n]),
+								bitcoin.Transaction.SIGHASH_ALL
+							)
+						)
+					),
+					bitcoin.Transaction.SIGHASH_ALL
+				),
+				publicKey
+			]),
 		provider: (pool = true) =>
 			new WalletFundingProvider(wallet, pool ? { fixedOutputFees: whole } : {})
 	};

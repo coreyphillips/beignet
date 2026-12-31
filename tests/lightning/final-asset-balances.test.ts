@@ -101,11 +101,11 @@ describe("Mainnet's rules: a balance on an asset channel's commitment", function
 			expect(await claim.recover!()).to.equal(null);
 			return asked[0];
 		};
-		// A payout is 155 vB at most.
-		expect(await rateFor('own', 50_000, 32)).to.equal(32);
-		expect(await rateFor('own', 50_000, 33)).to.equal(undefined);
-		expect(await rateFor('own', 2_000, 10)).to.equal(10);
-		expect(await rateFor('own', 2_000, 11)).to.equal(undefined);
+		// A payout is 155 vB at most, and its own one is 1 sat/vB above the estimate.
+		expect(await rateFor('own', 50_000, 31)).to.equal(32);
+		expect(await rateFor('own', 50_000, 32)).to.equal(undefined);
+		expect(await rateFor('own', 2_000, 9)).to.equal(10);
+		expect(await rateFor('own', 2_000, 10)).to.equal(undefined);
 		expect(await rateFor('own', 2_000, 20, false)).to.equal(30);
 		expect(await rateFor('revoked', 50_000, 20)).to.equal(30);
 		expect(await rateFor('revoked', 200_000, 5_000)).to.equal(500);
@@ -130,7 +130,7 @@ describe("Mainnet's rules: a balance on an asset channel's commitment", function
 		feeAdvisor.getCurrentRate = (): number => satPerVbyte;
 	};
 
-	it('waits for its rate at a tip, and then goes at the live one', () =>
+	it('waits for its rate at a tip, and then goes 1 sat/vB above the live one', () =>
 		withPaymentsSwitch(async () => {
 			const c = await world();
 			const asked = askedOf(c.w.p.dualFunding[c.R]);
@@ -140,7 +140,7 @@ describe("Mainnet's rules: a balance on an asset channel's commitment", function
 			expect(asked, 'at 100 sat/vB').to.deep.equal([]);
 			estimate(c, c.R, 20);
 			await stall(c, h + 2, { skip: true });
-			expect(asked, 'at 20 sat/vB').to.deep.equal([20]);
+			expect(asked, 'at 20 sat/vB').to.deep.equal([21]);
 		}));
 
 	it('is taken back without an asset at 1.5 times the estimate, and rises 2 blocks later', () =>

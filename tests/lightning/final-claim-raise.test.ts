@@ -29,6 +29,7 @@ import { conversionInit } from './helpers/conversion-managers';
 import {
 	exitWorld,
 	preimageOf,
+	told,
 	twoDigits,
 	type ExitWorld,
 	type IExitEvent,
@@ -492,6 +493,100 @@ describe("Mainnet's rules: what this side claims from a commitment", function ()
 				return Math.round(fee / tx!.virtualSize());
 			};
 			expect([paid(), paid({ live: 3 })]).to.deep.equal([10, 3]);
+		});
+
+		describe('at a server whose floor has decimals, which the estimate has lost', () => {
+			/** The server says 20 sat/vB, and takes nothing below 20.02. */
+			const full = (w: ExitWorld): void => {
+				w.floor = 20.02;
+			};
+
+			it("goes 1 sat/vB above the estimate for this side's output of the peer's commitment", async () => {
+				const at = await settled('peers', { estimate: 20 }, full);
+				const claim = at.w.claimOf(at.of, own(at.of));
+				await wait(at, 3);
+				expect(rates(at.events, claim)).to.deep.equal([
+					[MINED, 20],
+					[MINED, 21]
+				]);
+				expect(at.events.at(-1)!.said).to.equal('taken');
+				expect(told(at.events)).to.deep.equal([]);
+			});
+
+			it('goes so for a delayed output, and for that of a claimed payment', async () => {
+				const at = await settled('ours', {
+					payments: [{ sat: 30_000, expiry: 180 }],
+					estimate: 20
+				});
+				await at.w.mine();
+				full(at.w);
+				const { remoteToSelfDelay } = at.w.store.loadFinalOpeningSession(
+					at.w.id
+				)!.terms;
+				at.w.chain.height += remoteToSelfDelay - 3;
+				at.events.length = 0;
+				await wait(at, 4);
+				const both = (height: number): [number, number][] => [
+					[height, 20],
+					[height, 21]
+				];
+				expect(rates(at.events, at.w.claimOf(at.of, own(at.of)))).to.deep.equal(
+					both(MINED + remoteToSelfDelay - 1)
+				);
+				const claim = at.w.claimOf(at.of, 30_000);
+				expect(rates(at.events, `spend of output 0 of ${claim}`)).to.deep.equal(
+					both(MINED + remoteToSelfDelay)
+				);
+			});
+
+			it('goes so once after each refusal while the server wants more, and is told once', async () => {
+				const at = await settled('peers', { estimate: 20 }, (w) => {
+					w.floor = 30;
+				});
+				const claim = at.w.claimOf(at.of, own(at.of));
+				await wait(at, 2);
+				expect(rates(at.events, claim)).to.deep.equal(
+					[0, 1, 2].flatMap((n) => [
+						[MINED + n, 20],
+						[MINED + n, 21]
+					])
+				);
+				expect(told(at.events).map((x) => x.split(':')[0])).to.deep.equal(
+					[0, 1, 2].map((n) => `${MINED + n} CHAIN_WATCHER_ERROR`)
+				);
+			});
+
+			for (const [what, answer] of [
+				['has it already', 'txn-already-in-mempool'],
+				['says that it is spent', 'bad-txns-inputs-missingorspent']
+			])
+				it(`does not go again where the server ${what}`, async () => {
+					const at = await settled('peers', { estimate: 20 }, (w) => {
+						w.refuse = (tx): string | undefined =>
+							tx.ins.length === 1 && tx.outs.length === 1 ? answer : undefined;
+					});
+					const claim = at.w.claimOf(at.of, own(at.of));
+					expect(rates(at.events, claim)).to.deep.equal([[MINED, 20]]);
+				});
+
+			it('does not go for more than a tenth of what it claims', async () => {
+				const at = await settled('peers', { estimate: 20 }, full);
+				const value = own(at.of);
+				const [first] = at.events.filter(
+					(e) => e.what === at.w.claimOf(at.of, value)
+				);
+				const vsize = first.tx!.virtualSize();
+				at.w.stop();
+				s.release();
+				// The estimate just below a tenth of it, and 1 more just above.
+				const most = Math.floor(value / 10 / vsize);
+				const tight = await settled('peers', { estimate: most }, (w) => {
+					w.floor = most + 0.02;
+				});
+				expect(
+					rates(tight.events, tight.w.claimOf(tight.of, value)).length
+				).to.equal(1);
+			});
 		});
 
 		it('waits while the live rate takes more than a tenth of it', async () => {
