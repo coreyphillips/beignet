@@ -973,8 +973,10 @@ export class Electrum {
 			tls: this.tls,
 			customPeers: [server]
 		});
-		// start() has put this dial's client in place by now.
+		// start() has put this dial's client in place by now. Nothing is
+		// subscribed on it yet, whatever the client before it has left noted.
 		const built = electrumClients.mainClient[electrumNetwork];
+		if (built !== before) this.forgetSubscriptions(electrumNetwork);
 		const startResponse = await Promise.race([dial, tooLong]).finally(() =>
 			clearTimeout(timer)
 		);
@@ -983,12 +985,30 @@ export class Electrum {
 		// of another wallet of this process. The closed one stays in its place,
 		// as after a refused dial: where there is none, the client's helpers
 		// dial a random public server.
-		if (built !== before && startResponse?.error !== false) built.close();
+		if (built !== before && startResponse?.error !== false) {
+			built.close();
+			// Another wallet's dial has its own by now.
+			if (electrumClients.mainClient[electrumNetwork] === built)
+				this.forgetSubscriptions(electrumNetwork);
+		}
 		if (startResponse) return { error: startResponse.error };
 		return {
 			error: 'The Electrum server did not answer.',
 			siblingConnected: this.isOurPeer(electrumNetwork)
 		};
+	}
+
+	/**
+	 * Clears what rn-electrum-client notes about the subscriptions of a network.
+	 * It keeps that per network and not per connection, and clears it only in
+	 * stop(). Left over from a client that was closed, it has a subscribe
+	 * answered "Already Subscribed." on one that never asked its server, and no
+	 * block is heard there.
+	 */
+	private forgetSubscriptions(electrumNetwork: EElectrumNetworks): void {
+		electrumClients.subscribedHeaders[electrumNetwork] = false;
+		electrumClients.subscribedAddresses[electrumNetwork] = [];
+		electrumClients.onAddressReceive[electrumNetwork] = undefined;
 	}
 
 	/**

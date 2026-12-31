@@ -104,6 +104,8 @@ function basepoints(seed: Buffer): IChannelBasepoints {
 	};
 }
 
+const LATE = [{ action: 'watcher_started_late', data: { failures: 1 } }];
+
 describe('A chain watcher whose start failed', () => {
 	let clock: sinon.SinonFakeTimers;
 	let node: LightningNode | undefined;
@@ -255,6 +257,22 @@ describe('A chain watcher whose start failed', () => {
 		refuse(new Error('too late'));
 		await clock.tickAsync(300 * SECOND);
 		expect(third.asked).to.have.length(1);
+
+		// Shut down between two starts, and it waits for a payment under way.
+		const fourth = stub(Infinity);
+		const closing = open(fourth);
+		await clock.tickAsync(1 * SECOND);
+		const htlcs = new Map([[0, {}]]);
+		(
+			closing as unknown as { channelManager: { listChannels(): object[] } }
+		).channelManager.listChannels = (): object[] =>
+			htlcs.size ? [{ getFullState: (): object => ({ htlcs }) }] : [];
+		const closed = closing.gracefulShutdown();
+		await clock.tickAsync(20 * SECOND);
+		expect(fourth.asked).to.deep.equal([0]);
+		htlcs.clear();
+		await clock.tickAsync(1 * SECOND);
+		await closed;
 	});
 
 	it('a start made by hand meanwhile is the one that counts', async () => {
@@ -332,39 +350,112 @@ describe('A chain watcher whose start failed', () => {
 		await clock.tickAsync(1 * SECOND);
 		expect(errors).to.deep.equal(['CHAIN_WATCHER_START_FAILED']);
 		expect(height(n)).to.equal(700);
-		await clock.tickAsync(5 * SECOND);
-		expect(logs).to.deep.equal([
-			{ action: 'watcher_started_late', data: { failures: 1 } }
-		]);
+		// The fundings are read, and no failure of the server is counted.
 		expect(
 			await n.importEarlierSignature(id, {} as never)
 		).to.not.have.property('code', 'FUNDINGS_UNREAD');
 		await clock.tickAsync(300 * SECOND);
 		expect(s.asked).to.deep.equal([0]);
+		expect(s.noted).to.equal(0);
+		expect(logs).to.deep.equal([]);
 	});
 
-	it('of two starts at once, the one that the server answers ends the waiting', async () => {
+	it('a start made by hand ends the waiting once it has read the restored fundings, also where it fails after that', async () => {
 		const s = stub(1);
 		const n = open(s);
+		const id = crypto.randomBytes(32);
+		const own = n as unknown as {
+			restoreChainWatches(): Promise<void>;
+			retryPendingFundingBroadcasts(): void;
+		};
 		await clock.tickAsync(1 * SECOND);
+		own.restoreChainWatches = (): Promise<void> =>
+			new Promise((resolve) => setTimeout(resolve, 20 * SECOND));
+		own.retryPendingFundingBroadcasts = (): void => {
+			throw new Error('a later step');
+		};
+		const said = n.startChainWatcher().catch((err: Error) => err.message);
+		// The node's next one was due after four seconds of it.
+		await clock.tickAsync(10 * SECOND);
+		expect(height(n)).to.equal(700);
+		expect(await n.importEarlierSignature(id, {} as never)).to.include({
+			code: 'FUNDINGS_UNREAD'
+		});
+		expect(logs).to.deep.equal([]);
+		await clock.tickAsync(10 * SECOND);
+		expect(await said).to.equal('a later step');
+		expect(logs).to.deep.equal(LATE);
+		expect(
+			await n.importEarlierSignature(id, {} as never)
+		).to.not.have.property('code', 'FUNDINGS_UNREAD');
+		await clock.tickAsync(300 * SECOND);
+		expect(s.asked).to.deep.equal([0, 1]);
+	});
+
+	it('a watcher that is stopped by hand during its start stays stopped', async () => {
+		const s = stub(0);
 		const { subscribeToHeaders } = s;
 		s.subscribeToHeaders = async (onNewBlock): Promise<void> => {
 			await new Promise((resolve) => setTimeout(resolve, 10 * SECOND));
 			return subscribeToHeaders(onNewBlock);
 		};
-		// The node's own waits for its answer when one made by hand joins it.
+		const n = open(s);
+		await clock.tickAsync(1 * SECOND);
+		n.getChainWatcher()!.stop();
+		await clock.tickAsync(300 * SECOND);
+		expect(s.asked).to.deep.equal([10]);
+		expect(height(n)).to.equal(0);
+	});
+
+	for (const reads of [0, 20])
+		it(`of two starts at once, the last to end ends the waiting, where one reads for ${reads} seconds`, async () => {
+			const s = stub(1);
+			const n = open(s);
+			await clock.tickAsync(1 * SECOND);
+			const { subscribeToHeaders } = s;
+			s.subscribeToHeaders = async (onNewBlock): Promise<void> => {
+				await new Promise((resolve) => setTimeout(resolve, 10 * SECOND));
+				return subscribeToHeaders(onNewBlock);
+			};
+			// The node's own waits for its answer when one made by hand joins it.
+			await clock.tickAsync(5 * SECOND);
+			(
+				n as unknown as { restoreChainWatches(): Promise<void> }
+			).restoreChainWatches = (): Promise<void> =>
+				new Promise((resolve) => setTimeout(resolve, reads * SECOND));
+			void n.startChainWatcher();
+			await clock.tickAsync(8 * SECOND);
+			expect(height(n)).to.equal(0);
+			expect(logs).to.deep.equal([]);
+			// Its answer comes after 15 seconds, and the other's reads end after 26.
+			await clock.tickAsync(11 * SECOND);
+			expect(height(n)).to.equal(700);
+			expect(logs).to.deep.equal(reads ? [] : LATE);
+			await clock.tickAsync(2 * SECOND);
+			expect(logs).to.deep.equal(LATE);
+			expect(
+				await n.importEarlierSignature(crypto.randomBytes(32), {} as never)
+			).to.not.have.property('code', 'FUNDINGS_UNREAD');
+		});
+
+	it("a start made by hand that joins the node's own changes nothing about the next one, where that fails", async () => {
+		const s = stub(1);
+		const n = open(s);
+		await clock.tickAsync(1 * SECOND);
+		const { subscribeToHeaders } = s;
+		s.subscribeToHeaders = async (): Promise<void> => {
+			await new Promise((resolve) => setTimeout(resolve, 10 * SECOND));
+			throw new Error('no answer');
+		};
 		await clock.tickAsync(5 * SECOND);
 		await n.startChainWatcher();
-		expect(height(n)).to.equal(0);
-		expect(logs).to.deep.equal([]);
-		await clock.tickAsync(10 * SECOND);
+		await clock.tickAsync(9 * SECOND);
+		// The second failure, after 15 seconds: ten more to the next start.
+		expect(s.noted).to.equal(2);
+		s.subscribeToHeaders = subscribeToHeaders;
+		await clock.tickAsync(60 * SECOND);
+		expect(s.asked).to.deep.equal([0, 25]);
 		expect(height(n)).to.equal(700);
-		expect(logs).to.deep.equal([
-			{ action: 'watcher_started_late', data: { failures: 1 } }
-		]);
-		expect(
-			await n.importEarlierSignature(crypto.randomBytes(32), {} as never)
-		).to.not.have.property('code', 'FUNDINGS_UNREAD');
 	});
 
 	it('an import has its answer after a start made by hand too, and waits for one that is under way', async () => {

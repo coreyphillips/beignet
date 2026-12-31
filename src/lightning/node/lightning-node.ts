@@ -2294,6 +2294,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * (issue #2248, d).
 	 */
 	private chainWatcherFailures = 0;
+	/** The starts under way: the node's own, and those made by hand. */
+	private chainWatcherStarts = 0;
 	/** The next start after one that failed (restartChainWatcherLater). */
 	private chainWatcherRestart: ReturnType<typeof setTimeout> | null = null;
 	/** The restore's commitment CPFP re-arm, while it waits for that start. */
@@ -4409,10 +4411,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * payment run out of time.
 	 */
 	private autoStartChainWatcher(): void {
-		void this.startChainWatcher()
+		const started = this.startChainWatcher();
+		const generation = this.chainStartupGeneration;
+		void started
 			.catch((err) => {
-				const failures = ++this.chainWatcherFailures;
-				this.restartChainWatcherLater();
+				// With a watcher that runs, a later step has failed.
+				const runs = this.chainWatcher?.state === 'running';
+				const failures = runs ? 0 : ++this.chainWatcherFailures;
+				if (!runs) this.restartChainWatcherLater();
 				const message = (err as Error).message;
 				// Said once; what follows is in the log.
 				if (failures > 1) {
@@ -4434,8 +4440,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			.then(() => {
 				this.releaseAdoptedFirstReadHolds();
 				this.settleRestoredFundingsRead();
-				// A start by hand took this one over, and can still fail.
-				if (!this.chainWatcherRestart && this.chainWatcher?.state !== 'running')
+				// A start made by hand took this one over, and can still fail.
+				if (
+					generation !== this.chainStartupGeneration &&
+					!this.chainWatcherRestart
+				)
 					this.restartChainWatcherLater(1);
 			});
 	}
@@ -4449,13 +4458,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			() => {
 				this.chainWatcherRestart = null;
 				const state = this.chainWatcher?.state;
-				if (this._destroyed) return;
-				if (state === 'running') {
-					// A start made by hand has worked, or the node's own failed
-					// only in a later step.
-					if (this.chainWatcherFailures) this.chainWatcherStartedLate();
-					return;
-				}
+				// A start made by hand has worked.
+				if (this._destroyed || state === 'running') return;
 				// One is under way, and can fail as well.
 				if (state === 'starting') {
 					this.restartChainWatcherLater(looks + 1);
@@ -13885,10 +13889,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	async startChainWatcher(): Promise<void> {
-		await this.startChainWatcherInner();
-		// Of two at once, the one that the server answered ends the waiting.
-		if (this.chainWatcherFailures && this.chainWatcher?.state === 'running')
-			this.chainWatcherStartedLate();
+		this.chainWatcherStarts++;
+		try {
+			await this.startChainWatcherInner();
+		} finally {
+			// Of several at once, the last to end has the restored fundings read.
+			if (
+				!--this.chainWatcherStarts &&
+				this.chainWatcherFailures &&
+				this.chainWatcher?.state === 'running'
+			)
+				this.chainWatcherStartedLate();
+		}
 	}
 
 	private async startChainWatcherInner(): Promise<void> {

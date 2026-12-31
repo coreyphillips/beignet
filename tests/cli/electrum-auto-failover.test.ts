@@ -1,7 +1,11 @@
 import { expect } from 'chai';
-import { BeignetNodeOptions } from '../../src/cli/beignet-node';
+import sinon from 'sinon';
+import { TServer, Wallet } from '../../src';
+import { BeignetNode, BeignetNodeOptions } from '../../src/cli/beignet-node';
 import { BeignetNodeEvents } from '../../src/cli/types';
 import { ElectrumBackend } from '../../src/lightning/chain/electrum-backend';
+import { err, ok, Result } from '../../src/utils';
+import { scratch } from '../lightning/helpers/channel-type-pairs';
 
 describe('Electrum Auto-Failover — Actual Reconnection', () => {
 	function createMockElectrum(): any {
@@ -142,6 +146,116 @@ describe('Electrum Auto-Failover — Actual Reconnection', () => {
 			// Second attempt after first completes — should proceed
 			await failoverFn();
 			expect(attemptCount).to.equal(2);
+		});
+	});
+
+	describe("the daemon's own, over three servers", function () {
+		this.timeout(60000);
+		const s = scratch('failover-');
+		// Nobody listens on these.
+		const ports = [65526, 65527, 65528];
+		let node: BeignetNode;
+		/** The servers that were tried, counted from one. */
+		let tried: number[];
+		/** What a connect to one of them says. */
+		let says: (server: number) => boolean | Promise<boolean>;
+		let told: unknown[];
+		let failOver: () => Promise<void>;
+
+		beforeEach(async () => {
+			tried = [];
+			told = [];
+			node = await BeignetNode.create({
+				network: 'regtest',
+				dataDir: s.dir(),
+				electrumHost: '127.0.0.1',
+				electrumPort: ports[0],
+				electrumTls: false,
+				electrumServers: ports.map((port) => ({
+					host: '127.0.0.1',
+					port,
+					tls: false
+				})),
+				autoBootstrap: false,
+				autoReconnect: false,
+				logLevel: 'silent'
+			});
+			node.on('electrum:failover', ({ from, to }) =>
+				told.push([ports.indexOf(from.port) + 1, ports.indexOf(to.port) + 1])
+			);
+			node.on('node:error', ({ code }) => {
+				if (code.startsWith('ELECTRUM')) told.push(code);
+			});
+			const { wallet, node: inner } = node as unknown as {
+				wallet: Wallet;
+				node: { _chainBackend: ElectrumBackend };
+			};
+			const backend = inner._chainBackend;
+			sinon
+				.stub(wallet, 'connectToElectrum')
+				.callsFake(
+					async (server?: TServer | TServer[]): Promise<Result<string>> => {
+						const n = ports.indexOf((server as TServer).tcp) + 1;
+						tried.push(n);
+						return (await says(n)) ? ok('') : err('no answer');
+					}
+				);
+			sinon.stub(backend, 'resubscribeAll').resolves();
+			failOver = async (): Promise<void> => backend.onFailoverNeeded!(3);
+		});
+		afterEach(async () => {
+			await node.destroy();
+			sinon.restore();
+			s.release();
+		});
+
+		it('moves to the next one that answers', async () => {
+			says = (server): boolean => server === 2;
+			await failOver();
+			expect(tried).to.deep.equal([2]);
+			expect(told).to.deep.equal([[1, 2]]);
+			// And on from there.
+			says = (server): boolean => server === 1;
+			await failOver();
+			expect(tried).to.deep.equal([2, 3, 1]);
+			expect(told).to.deep.equal([
+				[1, 2],
+				[3, 1]
+			]);
+		});
+
+		it('is back on the one it began with, where only that one answers again', async () => {
+			says = (server): boolean => server === 1;
+			await failOver();
+			expect(tried).to.deep.equal([2, 3, 1]);
+			// It moved nowhere.
+			expect(told).to.deep.equal([]);
+			says = (): boolean => true;
+			await failOver();
+			expect(tried).to.deep.equal([2, 3, 1, 2]);
+			expect(told).to.deep.equal([[1, 2]]);
+		});
+
+		it('says so where none answers, and asks all of them the next time', async () => {
+			says = (): boolean => false;
+			await failOver();
+			await failOver();
+			expect(tried).to.deep.equal([2, 3, 1, 2, 3, 1]);
+			expect(told).to.deep.equal(Array(2).fill('ELECTRUM_FAILOVER_FAILED'));
+		});
+
+		it('ends with the daemon', async () => {
+			let refuse = (_: boolean): void => undefined;
+			says = (): Promise<boolean> =>
+				new Promise((resolve) => {
+					refuse = resolve;
+				});
+			const over = failOver();
+			await node.destroy();
+			refuse(false);
+			await over;
+			expect(tried).to.deep.equal([2]);
+			expect(told).to.deep.equal([]);
 		});
 	});
 

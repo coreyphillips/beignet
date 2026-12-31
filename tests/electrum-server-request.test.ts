@@ -36,7 +36,9 @@ class Server {
 	answers: Record<string, object | ((params: unknown[]) => object)> = {};
 	/** Connections that begin now are taken, and never answered. */
 	silent = false;
-	/** How often one of those said something. */
+	/** A request that gets no answer for now, while the others do. */
+	owed = '';
+	/** How often something was left without an answer. */
 	unanswered = 0;
 	/** How long an answer takes, in milliseconds. */
 	delay = 0;
@@ -53,6 +55,10 @@ class Server {
 			rest = lines.pop()!;
 			for (const line of lines) {
 				const asked = JSON.parse(line) as Request | Request[];
+				if (!Array.isArray(asked) && asked.method === this.owed) {
+					this.unanswered++;
+					continue;
+				}
 				const answer = Array.isArray(asked)
 					? asked.map((r) => this.answer(r))
 					: this.answer(asked);
@@ -63,9 +69,9 @@ class Server {
 		});
 	});
 
-	async listen(): Promise<TServer> {
+	async listen(at = 0): Promise<TServer> {
 		await new Promise<void>((done) =>
-			this.listener.listen(0, '127.0.0.1', done)
+			this.listener.listen(at, '127.0.0.1', done)
 		);
 		const { port } = this.listener.address() as net.AddressInfo;
 		return { host: '127.0.0.1', ssl: 0, tcp: port, protocol: EProtocol.tcp };
@@ -87,6 +93,12 @@ class Server {
 
 	get connections(): number {
 		return this.sockets.size;
+	}
+
+	/** Tells every connection something that nobody asked for just now. */
+	tell(method: string, ...params: unknown[]): void {
+		for (const socket of this.sockets)
+			socket.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
 	}
 
 	/** Every connection ends, as when a server goes down. */
@@ -393,6 +405,30 @@ describe('Electrum: one request to the connected server and to no other', functi
 			(await refusal(raw(electrum).requestFromServer('server.ping', []))) ===
 				'answered: null';
 
+		/** Subscribes as the wallet does, and notes what is heard. */
+		const watches = (): {
+			blocks(): Promise<{ error?: unknown; data?: unknown }>;
+			script(): Promise<{ error?: unknown; data?: unknown }>;
+			hears(server: Server): Promise<unknown[]>;
+		} => {
+			const network = 'bitcoinRegtest';
+			const scriptHash = '11'.repeat(32);
+			const heard: unknown[] = [];
+			const onReceive = (data: unknown): void => void heard.push(data);
+			return {
+				blocks: () => electrumClient.subscribeHeader({ network, onReceive }),
+				script: () =>
+					electrumClient.subscribeAddress({ network, scriptHash, onReceive }),
+				hears: async (server) => {
+					server.tell('blockchain.headers.subscribe', { height: 2 });
+					server.tell('blockchain.scripthash.subscribe', scriptHash, 'paid');
+					await wait(50);
+					return heard.splice(0);
+				}
+			};
+		};
+		const BOTH = [[{ height: 2 }], ['11'.repeat(32), 'paid']];
+
 		it('is given up, and connects once it answers', async () => {
 			const [server, at] = await newServer();
 			server.silent = true;
@@ -424,6 +460,52 @@ describe('Electrum: one request to the connected server and to no other', functi
 			expect(dialled).to.deep.equal(Array(2).fill(`127.0.0.1:${at.tcp}`));
 		});
 
+		it('has answered a subscribe before it is given up, and the next connection hears of blocks and payments', async () => {
+			const [server, at] = await newServer();
+			server.answers['blockchain.scripthash.subscribe'] = { result: 'before' };
+			server.owed = 'server.version';
+			const electrum = impatient(newElectrum(at));
+			const ends = answer(electrum);
+			await asked(server);
+			const { blocks, script, hears } = watches();
+			expect((await blocks()).error).to.not.equal(true);
+			expect((await script()).error).to.not.equal(true);
+			expect(await hears(server)).to.deep.equal(BOTH);
+			expect(await ends).to.equal(NONE);
+			// Nothing is heard now, and a look at either says so.
+			expect((await blocks()).error).to.equal(true);
+			expect((await script()).error).to.equal(true);
+
+			server.owed = '';
+			expect(await answer(electrum)).to.equal(DONE);
+			expect((await blocks()).data).to.not.equal('Already Subscribed.');
+			expect((await script()).data).to.not.equal('Already Subscribed.');
+			expect(await hears(server)).to.deep.equal(BOTH);
+
+			// Connected anew where it is, it keeps both, and hears each once.
+			expect(await answer(electrum)).to.equal(DONE);
+			await blocks();
+			await script();
+			expect(await hears(server)).to.deep.equal(BOTH);
+			expect(dialled).to.have.length(2);
+		});
+
+		it('or refuses it: what is asked for meanwhile is heard over the next connection', async () => {
+			const [server, at] = await newServer();
+			server.answers['blockchain.scripthash.subscribe'] = { result: 'before' };
+			await server.close();
+			const electrum = newElectrum(at);
+			expect(await answer(electrum)).to.not.equal(DONE);
+			const { blocks, script, hears } = watches();
+			expect((await blocks()).error).to.equal(true);
+			expect((await script()).error).to.equal(true);
+			await server.listen(at.tcp);
+			expect(await answer(electrum)).to.equal(DONE);
+			await blocks();
+			await script();
+			expect(await hears(server)).to.deep.equal(BOTH);
+		});
+
 		it('gives way to the next server of the wallet', async () => {
 			const [silent, first] = await newServer();
 			const [, second] = await newServer();
@@ -450,8 +532,12 @@ describe('Electrum: one request to the connected server and to no other', functi
 				const waiting = answer(electrum);
 				await asked(silent);
 				const other = await connected(second);
+				const { blocks } = watches();
+				expect((await blocks()).data).to.be.an('object');
 				expect(await waiting).to.equal(NONE);
 				await gone(silent);
+				// Asked for twice, each block of the other's would come twice.
+				expect((await blocks()).data).to.equal('Already Subscribed.');
 				expect(raw(other).connectedServer).to.equal(key(second));
 				expect(await served(other)).to.equal(true);
 				expect(dialled).to.not.include(`127.0.0.1:${third.tcp}`);
