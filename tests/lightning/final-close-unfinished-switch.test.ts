@@ -11,6 +11,7 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import { ChannelErrorCode } from '../../src/lightning/channel/channel-actions';
 import { closed, run, SCRIPTS } from './helpers/asset-close-run';
+import { nextIdOf, profileAdd } from './helpers/asset-payments-outbox';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { expectClosed } from './helpers/close-messages';
 import { CancelPort, cancelled } from './helpers/conversion-cancel';
@@ -28,14 +29,17 @@ import {
 	kindsOf,
 	startFunding
 } from './helpers/conversion-funding';
+import { ERA_SPLICE_OUT } from './helpers/conversion-lock';
 import {
 	attemptOf,
 	conversionInit,
+	PAIR_HEIGHT,
 	type IConversionPair,
-	type IWireMessage
+	type IWireMessage,
+	type Role
 } from './helpers/conversion-managers';
 import { settleLong } from './helpers/conversion-two-exits';
-import { ratedPair } from './helpers/final-rates';
+import { offer, ratedPair, setRate } from './helpers/final-rates';
 
 const SIGNING =
 	'This channel cannot close while a switch of it is being signed; try again in three minutes';
@@ -133,7 +137,7 @@ for (const kind of ['plain', 'asset'] as const)
 			s.release();
 		});
 
-		async function pair(): Promise<ISwitch> {
+		async function pair(giver?: Role): Promise<ISwitch> {
 			let p: IConversionPair;
 			let expectBoth: () => void;
 			if (kind === 'asset') {
@@ -147,7 +151,7 @@ for (const kind of ['plain', 'asset'] as const)
 				});
 				expectBoth = (): void => expectClosed(p);
 			}
-			const G = giverSide(p);
+			const G = giverSide(p, giver);
 			chain = conflictModule().attachConversionChain(
 				p.managers[G],
 				new CancelPort()
@@ -178,8 +182,8 @@ for (const kind of ['plain', 'asset'] as const)
 			await settleLong(p);
 		}
 		/** The switch has ended at the taker, and the giver holds its release. */
-		async function unfinished(end: IEnd): Promise<ISwitch> {
-			const w = await pair();
+		async function unfinished(end: IEnd, giver?: Role): Promise<ISwitch> {
+			const w = await pair(giver);
 			const { p, G, K } = w;
 			end.before(w);
 			if (end.seconds)
@@ -187,7 +191,7 @@ for (const kind of ['plain', 'asset'] as const)
 					now: Date.now(),
 					toFake: ['Date', 'setTimeout', 'clearTimeout']
 				});
-			await startFunding(p, 0);
+			await startFunding(p, 0, { giver });
 			await settleLong(p);
 			for (let n = 0; n < (end.seconds ?? 0); n++) {
 				if (n % 10 === 0 || n + 1 === end.seconds)
@@ -244,6 +248,59 @@ for (const kind of ['plain', 'asset'] as const)
 				w.expectClosed();
 				expectNobodyHungUp(w);
 			});
+
+		it('is not all that waits for that: no payment, feerate or splice of ours begins either', async () => {
+			// The opener is the side that sets the feerate.
+			const w = await unfinished(CUT, 'acceptor');
+			const { p, K } = w;
+			const asked = async (ask: () => unknown): Promise<string | undefined> => {
+				try {
+					return ((await ask()) as { error?: string } | undefined)?.error;
+				} catch (error) {
+					return (error as Error).message;
+				}
+			};
+			const pays = (): unknown =>
+				kind === 'plain'
+					? offer(p, K)
+					: profileAdd(
+							p.managers[K],
+							p.channelId,
+							nextIdOf(p.stores[K], p.id),
+							1,
+							{ cltvExpiry: PAIR_HEIGHT + 400 }
+					  );
+			const setsRate = (): unknown =>
+				kind === 'plain'
+					? setRate(p, 300, K)
+					: p.managers[K].startAssetSpliceUpdate(p.channelId, [
+							{ kind: 'fee', feeratePerKw: 300 }
+					  ]);
+			const splices = (): void =>
+				p.managers[K].startFinalSplice(p.channelId, ERA_SPLICE_OUT);
+			const sent = p.link.sent.length;
+			for (const ask of [
+				pays,
+				setsRate,
+				...(kind === 'plain' ? [splices] : [])
+			])
+				expect(await asked(ask)).to.equal(
+					'A conversion of this channel is in progress'
+				);
+			await settleLong(p);
+			expect(p.link.sent).to.have.length(sent);
+			expectNobodyHungUp(w);
+			await cancelIsDeep(w);
+			expectReverted(w);
+			for (const ask of [setsRate, pays]) {
+				const mark = p.link.sent.length;
+				expect(await asked(ask)).to.equal(undefined);
+				await settleLong(p);
+				expect(p.link.sent.length).to.be.above(mark);
+			}
+			expectNobodyHungUp(w);
+			expect(p.errors[K]).to.deep.equal([]);
+		});
 
 		it('goes through on a later connection than the one that ended the switch', async () => {
 			const w = await unfinished(CUT);

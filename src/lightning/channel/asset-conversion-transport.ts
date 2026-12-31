@@ -1197,7 +1197,8 @@ export class AssetConversionTransport {
 
 	/** Whether local starts of adds, fee updates, splices and conversions are refused. */
 	held(id: string): boolean {
-		return !!this.attempts.get(id)?.held;
+		// A giver whose release came to nothing here hangs up on these too (#2454).
+		return !!this.attempts.get(id)?.held || this.peerHolds(id);
 	}
 
 	/**
