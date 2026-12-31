@@ -142,6 +142,13 @@ export interface IExtensionContext {
 	/** 1 for the node built at boot, one more for each in-process rebuild. */
 	generation: number;
 	network: ExtensionNetwork;
+	/**
+	 * Whether the wallet runs under the rules for real blocks and fees: a final
+	 * wallet on mainnet, or one on regtest started with `mainnetRulesOnRegtest`.
+	 * False for every other wallet, also an ordinary one on mainnet. It does not
+	 * change while the node runs.
+	 */
+	mainnetRules: boolean;
 	/** The node's data directory; undefined on injected storage without one. */
 	dataDir: string | undefined;
 	/** The engine's package version. */
@@ -621,6 +628,8 @@ export function carryExtensionRows(
 /** What the node hands the host for each build. */
 export interface IExtensionBuild {
 	network: ExtensionNetwork;
+	/** As the context gives it to an extension. */
+	mainnetRules: boolean;
 	dataDir: string | undefined;
 	wallet: Wallet;
 	/** The node's storage, read on every call. */
@@ -791,6 +800,7 @@ export class ExtensionHost {
 			const context: IExtensionContext = {
 				generation,
 				network: build.network,
+				mainnetRules: build.mainnetRules,
 				dataDir: build.dataDir,
 				engineVersion: this.opts.engineVersion,
 				wallet: build.wallet,

@@ -1046,6 +1046,7 @@ property IExtensionAuxiliarySupply.fixedOutputFees?: ExtensionFixedOutputFees
 property IExtensionAuxiliarySupply.id: string
 unexported interface IExtensionBuild
 property IExtensionBuild.dataDir: string | undefined
+property IExtensionBuild.mainnetRules: boolean
 property IExtensionBuild.network: ExtensionNetwork
 property IExtensionBuild.storage: () => beignet/lightning#storage.IStorageBackend
 property IExtensionBuild.wallet: beignet#Wallet
@@ -1055,6 +1056,7 @@ method IExtensionContext.emit(event: string, data: unknown): void
 property IExtensionContext.engineVersion: string
 property IExtensionContext.generation: number
 property IExtensionContext.logger: beignet#ILogger
+property IExtensionContext.mainnetRules: boolean
 property IExtensionContext.network: ExtensionNetwork
 property IExtensionContext.storage: IExtensionStorage
 property IExtensionContext.wallet: beignet#Wallet
