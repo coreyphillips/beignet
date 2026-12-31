@@ -95,6 +95,8 @@ import {
 	type IFinalBranchReaders,
 	type IFinalChannelFunding,
 	type IFinalFundingSource,
+	type IFundingInput,
+	type IFundingInputs,
 	type IReconciledConversion,
 	type IRevertedConversion
 } from './final-branch-readers';
@@ -256,6 +258,7 @@ import {
 	ASSET_SPLICE_RECOVERY_TYPE_HEX
 } from '../features/asset-opening';
 import {
+	finalOpeningWalletOutpoints,
 	validateAssetOpening,
 	validateFinalOpening
 } from './final-opening-candidate';
@@ -298,6 +301,7 @@ import {
 } from './final-wallet-format';
 
 import { hmacSha256, sha256 } from '../crypto/provider';
+import { txidToDisplayHex } from '../../utils/identifiers';
 import { nodeFs } from '../../utils/node-builtins';
 import type {
 	IStorageBackend,
@@ -472,6 +476,23 @@ function parentOutpoint(funding: IFinalFundingReference): string {
 		':' +
 		funding.fundingOutputIndex
 	);
+}
+
+const candidateTxid = (c: { funding: IFinalFundingReference }): string =>
+	Transaction.fromHex(c.funding.fundingTxHex).getId();
+
+/** What `tx` spends, with the scripts that the transactions `known` have. */
+function inputsOf(tx: Transaction, known: readonly string[]): IFundingInput[] {
+	const scripts = new Map<string, Buffer>();
+	for (const hex of known) {
+		const from = Transaction.fromHex(hex);
+		for (const [n, { script }] of from.outs.entries())
+			scripts.set(from.getId() + ':' + n, script);
+	}
+	return tx.ins.map(({ hash, index }) => {
+		const txid = txidToDisplayHex(hash);
+		return { txid, vout: index, script: scripts.get(txid + ':' + index) };
+	});
 }
 
 function spliceIntentOutpoints(a: IFinalSpliceAttempt): string[] {
@@ -1507,7 +1528,8 @@ export class SqliteStorage implements IStorageBackend {
 					continue;
 				for (const input of assetWalletInputState(
 					this.assetWalletInputHistory(c.channelId).records,
-					closed(c.channelId)
+					closed(c.channelId),
+					this.lostFundingsOf(c.channelId)
 				).reserved)
 					reserved.add(input);
 			}
@@ -1521,11 +1543,13 @@ export class SqliteStorage implements IStorageBackend {
 		// inputs are spent, and aborted ones, which reserve nothing. A close of
 		// the parent ends an adopted attempt too: a reorg can undo its splice.
 		for (const c of this.loadFinalOpenings()) {
+			const lost = this.lostFundingsOf(c.channelId);
 			for (const a of this.readFinalSpliceAttempts(c.channelId)) {
 				if (
 					a.aborted !== undefined ||
 					(a.intent.inputs.length &&
-						closed(c.channelId)(parentOutpoint(a.intent.parent)))
+						closed(c.channelId)(parentOutpoint(a.intent.parent))) ||
+					(lost.size && a.candidate && lost.has(candidateTxid(a.candidate)))
 				)
 					continue;
 				for (const input of spliceIntentOutpoints(a)) reserved.add(input);
@@ -1725,6 +1749,12 @@ export class SqliteStorage implements IStorageBackend {
 				this.conversionStatusRecords(id),
 			finalFundingReferences: (id): IFinalFundingSource[] =>
 				this.finalFundingReferences(id),
+			fundingInputs: (id, txid): IFundingInputs | undefined =>
+				this.fundingInputs(id, txid),
+			noteFundingLost: (id, txid, lost): boolean =>
+				this.noteFundingLost(id, txid, lost),
+			lostFundings: (id): ReadonlySet<string> => this.lostFundingsOf(id),
+			fundableOpenings: (): IFinalOpeningCandidate[] => this.fundableOpenings(),
 			assetConversionParent: (id, digest) =>
 				this.assetConversionParent(id, digest),
 			recordConversionAttempt: (id, fields) =>
@@ -6461,6 +6491,142 @@ export class SqliteStorage implements IStorageBackend {
 				spliceFamily(channelId, parent)
 			);
 		}
+	}
+
+	// ---- Fundings that can never confirm ----
+
+	/** By channel, their txids. The chain gives them anew in each run. */
+	private readonly lostFundings = new Map<string, Set<string>>();
+
+	private lostFundingsOf(channelId: string): ReadonlySet<string> {
+		return this.lostFundings.get(channelId) ?? new Set();
+	}
+
+	private fundableOpenings(): IFinalOpeningCandidate[] {
+		return this.loadFinalOpenings().filter(
+			({ channelId, fundingTxHex }) =>
+				!this.lostFundings.get(channelId)?.size ||
+				!this.lostFundingsOf(channelId).has(
+					Transaction.fromHex(fundingTxHex).getId()
+				)
+		);
+	}
+
+	private fundingInputs(
+		channelId: string,
+		txid: string
+	): IFundingInputs | undefined {
+		const record = this.finalOpeningRecord(channelId);
+		if (!record || this.openingEnded(record)) return undefined;
+		const { candidate, nonces } = record;
+		const opening = Transaction.fromHex(candidate.fundingTxHex);
+		if (opening.getId() === txid)
+			return {
+				inputs: inputsOf(
+					opening,
+					candidate.inputs.map(({ prevTxHex }) => prevTxHex)
+				),
+				own: [...finalOpeningWalletOutpoints([candidate])],
+				signed: nonces.signing?.fundingLocal !== undefined
+			};
+		const splice = (
+			funding: IFinalFundingReference,
+			parent: string,
+			own: string[],
+			signed: boolean,
+			known: readonly string[]
+		): IFundingInputs | undefined =>
+			this.spliceParentClosed(channelId, parent)
+				? undefined
+				: {
+						inputs: inputsOf(
+							Transaction.fromHex(funding.fundingTxHex),
+							known
+						).filter((input) => input.txid + ':' + input.vout !== parent),
+						own,
+						parent,
+						signed
+				  };
+		for (const a of this.spliceScopeAttempts(channelId))
+			if (
+				a.aborted === undefined &&
+				a.candidate &&
+				candidateTxid(a.candidate) === txid
+			)
+				return splice(
+					a.candidate.funding,
+					parentOutpoint(a.intent.parent),
+					spliceIntentOutpoints(a),
+					!!releasedFinalSpliceFunding(a),
+					a.intent.inputs.map(({ prevTxHex }) => prevTxHex)
+				);
+		const rows = this.assetSpliceScope<AssetSpliceExitEvent>(channelId);
+		const proofs = rows.find(
+			(r): r is Extract<AssetSpliceExitEvent, { kind: 'exit-proofs' }> =>
+				r.kind === 'exit-proofs' && r.evidence.candidate.fundingTxid === txid
+		)?.evidence;
+		const phases = rows.filter(
+			(r) => r.kind !== 'exit-proofs' && r.finalDigest === proofs?.finalDigest
+		);
+		const reserved = phases.find((r) => r.kind === 'funding-reserved');
+		return proofs && reserved?.kind === 'funding-reserved'
+			? splice(
+					proofs.candidate.funding,
+					proofs.parent.fundingTxid + ':' + proofs.parent.outputIndex,
+					reserved.localInputs,
+					phases.some((r) => r.kind === 'funding-released'),
+					[]
+			  )
+			: undefined;
+	}
+
+	/**
+	 * The word stays in memory. What the device bound for a funding that this
+	 * side has signed is released on disk, once a funding, so that the coins can
+	 * be signed for another: a word that falls again leaves them to the wallet's
+	 * own reservation. A failure leaves both as they were.
+	 */
+	private noteFundingLost(
+		channelId: string,
+		txid: string,
+		lost: boolean
+	): boolean {
+		const known = this.lostFundings.get(channelId) ?? new Set<string>();
+		const was = known.has(txid);
+		if (!lost) return known.delete(txid);
+		const funding = this.fundingInputs(channelId, txid);
+		if (!funding) return false;
+		this.lostFundings.set(channelId, known.add(txid));
+		try {
+			this.releaseLostFundingInputs(channelId, txid, funding);
+		} catch (error) {
+			if (!was) known.delete(txid);
+			throw error;
+		}
+		return !was;
+	}
+
+	private releaseLostFundingInputs(
+		channelId: string,
+		txid: string,
+		{ own, parent, signed }: IFundingInputs
+	): void {
+		const authority = this.openingAuthority;
+		const key = parent
+			? 'splice-spent/' + channelId + '/' + txid
+			: 'opening-spent/' + channelId;
+		if (
+			!authority ||
+			!signed ||
+			!own.length ||
+			authority.fundingInputsReleased(key)
+		)
+			return;
+		const { candidate, nonces, nonceKey } = this.finalOpeningRecord(channelId)!;
+		const family = parent
+			? spliceFamily(channelId, parent)
+			: boundOpeningInputs(candidate, nonces, nonceKey).transcript;
+		if (family) authority.releaseFundingInputs(key, own, family);
 	}
 
 	/**

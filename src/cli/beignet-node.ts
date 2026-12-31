@@ -191,6 +191,7 @@ import type { IPeerTransportOptions } from '../lightning/transport/duplex-transp
 import { normalizeHexPubkey } from '../lightning/validation';
 import { FixedOutputFeeError } from '../lightning/wallet/fixed-output-fees';
 import { WalletFundingProvider } from '../lightning/wallet/wallet-funding-provider';
+import { finalBranchReaders } from '../lightning/storage/final-branch-readers';
 import { finalOpeningWalletOutpoints } from '../lightning/storage/final-opening-candidate';
 import type {
 	IStoredPaymentRef,
@@ -3989,7 +3990,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	): WalletFundingProvider {
 		const finalOpeningCandidates = this._bootOpts?.finalTaprootWallet
 			? (): ReturnType<SqliteStorage['loadFinalOpenings']> =>
-					this.sqlite()!.loadFinalOpenings()
+					finalBranchReaders(this.sqlite()!)!.fundableOpenings()
 			: undefined;
 		const finalSpliceOutpoints =
 			this._bootOpts?.finalCommitmentUpdates ||
@@ -9893,9 +9894,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			);
 		if (
 			this._bootOpts?.finalTaprootWallet &&
-			finalOpeningWalletOutpoints(this.sqlite()!.loadFinalOpenings()).has(
-				txid.toLowerCase() + ':' + index
-			)
+			finalOpeningWalletOutpoints(
+				finalBranchReaders(this.sqlite()!)!.fundableOpenings()
+			).has(txid.toLowerCase() + ':' + index)
 		)
 			throw new BeignetError(
 				'INVALID_PARAMS',
@@ -9941,6 +9942,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					BeignetErrorCode.INVALID_PARAMS,
 					res.error.message
 				);
+			this._fundingProvider?.forgetPledge(txid.toLowerCase(), index);
 			return { unfrozen: `${txid}:${index}` };
 		});
 	}

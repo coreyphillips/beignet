@@ -18,7 +18,6 @@ import { signTaprootHtlcLeaf, tapleafHash } from '../script/htlc-taproot';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import { sha256 } from '../crypto/provider';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
-import type { IFundingProvider } from '../node/types';
 import { attachFeeInputsToZeroFeeHtlcTx } from './sweep';
 import { satPerVbyteToSatPerKw } from './types';
 import { assetAnchorClaim } from './asset-anchor-child';
@@ -31,6 +30,7 @@ import {
 	restingClaim,
 	risingClaim,
 	type ClaimFee,
+	type ClaimWalletCalls,
 	type IFinalClaimRules,
 	type IRisingClaim
 } from './claim-raise';
@@ -131,6 +131,12 @@ export interface IFinalOutputClaim {
 		sourceHeight: number;
 		tip: number;
 	}) => Promise<Transaction | null>;
+	/**
+	 * Under mainnet's rules, what goes where the server refused `tx`, a claim
+	 * without a deadline: the same at 1 sat/vB above the estimate, whose
+	 * decimals the wallet has cut. Null where that costs too much.
+	 */
+	above?: () => Transaction | null;
 	child?: (tx: Transaction, inputIndex: number) => IFinalOutputClaim | null;
 	/**
 	 * The coins this claim of the private splice profile may still take
@@ -1069,8 +1075,8 @@ export function finalHtlcClaim(params: {
 export async function sponsorFinalClaim(
 	runtime: IFinalOpeningRuntime,
 	wallet: Pick<
-		IFundingProvider,
-		'selectFeeBumpInputs' | 'pledgeTransactionInputs'
+		ClaimWalletCalls,
+		'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'recheck'
 	> | null,
 	id: Buffer,
 	child: Transaction,
@@ -1105,6 +1111,7 @@ export async function sponsorFinalClaim(
 		changeScript,
 		feeratePerVbyte: rateWith(inputs.length)
 	});
+	wallet.recheck?.(inputs, child.ins[0]);
 	if (record)
 		for (const input of inputs) {
 			const prev = Transaction.fromBuffer(input.prevTx);

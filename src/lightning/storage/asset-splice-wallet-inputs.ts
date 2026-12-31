@@ -68,11 +68,13 @@ export function checkedWalletInputs(inputs: readonly string[]): string[] {
 /**
  * `closed` names the parent outputs a close spent for good (#2311): no
  * candidate on one can confirm, so its attempts reserve nothing any more,
- * whatever they signed.
+ * whatever they signed. `lost` has the candidates that can never confirm,
+ * since something else spent one of their inputs: each frees its own attempt.
  */
 export function assetWalletInputState(
 	records: readonly AssetWalletJournalEvent[],
-	closed: (parent: string) => boolean = (): boolean => false
+	closed: (parent: string) => boolean = (): boolean => false,
+	lost: ReadonlySet<string> = new Set()
 ) {
 	const attempts = new Map<
 		string,
@@ -80,6 +82,8 @@ export function assetWalletInputState(
 	>();
 	const irreversible = new Set<string>();
 	const priorProofs = new Map<string, string>();
+	const candidates = new Map<string, string>();
+	const ended: string[] = [];
 	const signedParents = new Set<string>();
 	const byParent = new Map<string, Set<string>>();
 	const hold = (parent: string, inputs: readonly string[]): void => {
@@ -89,11 +93,12 @@ export function assetWalletInputState(
 	};
 	for (const event of records) {
 		if (event.kind === 'exit-proofs') {
-			const { parent, finalDigest } = event.evidence;
+			const { parent, candidate, finalDigest } = event.evidence;
 			priorProofs.set(
 				finalDigest,
 				parent.fundingTxid + ':' + parent.outputIndex
 			);
+			candidates.set(finalDigest, candidate.fundingTxid);
 		} else if (event.kind === 'funding-reserved') {
 			const parent = priorProofs.get(event.finalDigest);
 			if (!parent)
@@ -101,7 +106,9 @@ export function assetWalletInputState(
 			signedParents.add(parent);
 			const inputs = checkedWalletInputs(event.localInputs);
 			for (const input of inputs) irreversible.add(input);
-			hold(parent, inputs);
+			if (lost.has(candidates.get(event.finalDigest)!))
+				ended.push(parent + '/' + inputs.join());
+			else hold(parent, inputs);
 		} else if (event.kind === 'wallet-inputs') {
 			assetSpliceAttemptId(event.attempt);
 			checkedWalletInputs([event.parent]);
@@ -125,7 +132,12 @@ export function assetWalletInputState(
 			attempt.aborted = true;
 		}
 	}
-	for (const a of attempts.values()) if (!a.aborted) hold(a.parent, a.inputs);
+	for (const a of attempts.values()) {
+		if (a.aborted) continue;
+		const at = ended.indexOf(a.parent + '/' + a.inputs.join());
+		if (at < 0) hold(a.parent, a.inputs);
+		else ended.splice(at, 1);
+	}
 	const reserved = new Set<string>();
 	for (const [parent, inputs] of byParent)
 		if (!closed(parent)) for (const input of inputs) reserved.add(input);

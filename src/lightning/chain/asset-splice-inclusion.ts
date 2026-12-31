@@ -1,11 +1,13 @@
 import { Block, crypto } from 'bitcoinjs-lib';
 import { ChainBackendUnavailableError } from './chain-watcher';
-import { unansweredRead } from './unanswered-read';
+import { AssetSpliceTipChangedError, unansweredRead } from './unanswered-read';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { loadAssetSpliceExitProofs } from '../storage/asset-splice-exit-proofs';
 import { REGTEST_HEADER_TARGET } from '../storage/final-wallet-network';
 import type { IHeader } from '../../types/electrum';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
+
+export { AssetSpliceTipChangedError };
 
 const hashHex = /^[0-9a-f]{64}$/;
 const headerHex = /^[0-9a-f]{160}$/;
@@ -224,20 +226,6 @@ async function historicalInclusion(
 	)
 		store.appendAssetSpliceEvent(channelId, head, cursor);
 	return { txid, blockHash: nextHash, confirmations: tip.height - height + 1 };
-}
-
-/**
- * The accepted tip or server moved while an inclusion lookup ran. The lookup
- * then says nothing about the transaction, so a caller may ask again at once
- * (#2286).
- */
-export class AssetSpliceTipChangedError extends Error {
-	constructor() {
-		super(
-			'The accepted tip or server changed during asset splice verification'
-		);
-		this.name = 'AssetSpliceTipChangedError';
-	}
 }
 
 /** Follow header hashes up to the wallet's accepted tip, which must remain current throughout the lookup. */

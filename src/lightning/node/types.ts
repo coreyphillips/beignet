@@ -286,6 +286,15 @@ export interface IFundingProvider {
 	/** Renew locally owned inputs assigned to durable final opening candidates. */
 	renewFinalOpeningPledges?(): Promise<void>;
 	/**
+	 * Let go of the coins that a talk about an opening or a splice had chosen
+	 * when an earlier run ended in the middle of it (optional, issue #2431).
+	 * The node asks once a run, behind the renewals of a start or a block:
+	 * only pledges of an earlier run that nothing pledged again or names are
+	 * released. `owed` gives the coins (`txid:vout`) of what the node may still
+	 * send. False asks to be called again at the next block.
+	 */
+	releaseUnfinishedPledges?(owed: () => ReadonlySet<string>): Promise<boolean>;
+	/**
 	 * Keep coins for the chain spends of the private splice profile's
 	 * channels (#2187 Step 6c1, section 3). The node gives the rule once
 	 * to each provider it holds; the provider reads it at every selection

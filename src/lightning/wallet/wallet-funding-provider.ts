@@ -847,6 +847,71 @@ export class WalletFundingProvider implements IFundingProvider {
 	}
 
 	/**
+	 * Let go of the coins that a talk about an opening or a splice had chosen
+	 * when an earlier run ended in the middle of it (issue #2431): the freeze
+	 * is on disk, and nothing knows the talk any more. They are the pledges of
+	 * an earlier run that nothing in this one has made again and that nothing
+	 * names: no stored opening or splice, not what the node's transactions on
+	 * the chain hold or keep, not the fee pool, and not `owed`, the coins of
+	 * what the node may still send. False where the wallet lists no coin,
+	 * which is one that has not loaded, or refused: the caller asks again.
+	 */
+	releaseUnfinishedPledges(owed: () => ReadonlySet<string>): Promise<boolean> {
+		return this.runSelection(async (): Promise<boolean> => {
+			if (!this.wallet.listUtxos?.().length) return false;
+			this.adoptStalePledges();
+			const tags = this.frozenTags();
+			const left = [...this.adoptedOnly].filter(
+				(key): boolean =>
+					this.pledged.has(key) &&
+					tags.get(key) === WalletFundingProvider.PLEDGE_TAG
+			);
+			if (!left.length) return true;
+			const named = new Set([
+				...this.finalOpeningOutpoints(),
+				...(this.readSponsorRule()?.held ?? []),
+				...this.sponsorHeld,
+				...this.sponsorKept,
+				...(this.fixedOutputFeePool?.reservedOutpoints() ?? []),
+				...owed()
+			]);
+			let refused = false;
+			for (const key of left) {
+				if (named.has(key)) continue;
+				const sep = key.lastIndexOf(':');
+				if (
+					await this.releasePledge(
+						key.slice(0, sep),
+						Number(key.slice(sep + 1))
+					)
+				)
+					this.forget(key);
+				else refused = true;
+			}
+			return !refused;
+		});
+	}
+
+	/**
+	 * A person lifted the freeze of this coin by hand, so no selection of this
+	 * provider leaves it out any more either (issue #2431). A coin of the fee
+	 * pool stays the pool's. It does not queue behind a selection, which may be
+	 * waiting for the send lock that the caller has.
+	 */
+	forgetPledge(txid: string, vout: number): void {
+		if (!this.fixedOutputFeePool?.isReserved(txid, vout))
+			this.forget(`${txid}:${vout}`);
+	}
+
+	private forget(key: string): void {
+		this.pledged.delete(key);
+		this.renewedPledges.delete(key);
+		this.ownedFreezes.delete(key);
+		this.adoptedOnly.delete(key);
+		this.sponsorKept.delete(key);
+	}
+
+	/**
 	 * #2187 Step 6c1 (3.1): the node's rule for the coins its chain spends
 	 * of the private splice profile keep, read at every prune.
 	 */

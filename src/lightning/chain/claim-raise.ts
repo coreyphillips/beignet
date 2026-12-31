@@ -34,6 +34,7 @@ export const CLAIM_RAISE_TEXTS = {
 	noWallet: 'the node has no fee wallet',
 	changeAbsent: "the claim's change is not in the wallet yet",
 	unpriced: "the claim's coins are not on record",
+	coinTaken: 'another claim has taken the coin meanwhile',
 	endUnrecorded: 'The end of a claim could not be recorded: ',
 	/** #2187 Step 6c4 (section 6, T1): an anchor child that waits. */
 	anchorWaits: 'The child of a commitment waits: '
@@ -134,10 +135,16 @@ export function assetHtlcChildFee(o: {
 	return fee;
 }
 
-type ClaimWalletCalls = Pick<
+export type ClaimWalletCalls = Pick<
 	IFundingProvider,
 	'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'restoreFeeBumpInputs'
->;
+> & {
+	/** Throws where another claim than that of `output` has recorded one of the coins since they were chosen. */
+	recheck?(
+		inputs: readonly ISpliceWalletInput[],
+		output: { hash: Buffer; index: number }
+	): void;
+};
 
 /**
  * Whether a fee wallet can pay the claims their carrier cannot: it has the
@@ -407,9 +414,10 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 		built = make(coins);
 	}
 	if (built.atCap) return capped();
+	let chosen: ISpliceWalletInput[] = [];
 	if (dust(built.value)) {
 		try {
-			const chosen = await wallet.selectFeeBumpInputs(
+			({ inputs: chosen } = await wallet.selectFeeBumpInputs(
 				BigInt(Math.max(1, -built.value)),
 				satPerVbyteToSatPerKw(Math.min(target, built.rate)),
 				{
@@ -419,8 +427,8 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 						sponsorCoins: kids.length ? 'never' : 'first'
 					})
 				}
-			);
-			coins.push(...chosen.inputs);
+			));
+			coins.push(...chosen);
 		} catch (e) {
 			throw o.fault(faultText(e));
 		}
@@ -433,6 +441,11 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 	coins.forEach((coin, n): void =>
 		child.setWitness(n, coin.signWitness(child, n, coin.value))
 	);
+	try {
+		wallet.recheck?.(chosen, claim.ins[0]);
+	} catch (e) {
+		throw o.fault(faultText(e));
+	}
 	return record(
 		storage,
 		id,
@@ -529,7 +542,10 @@ export function waitsForEstimate(
 	return waits;
 }
 
-/** The claim that `make` builds of output `index` of `source`, which has no deadline. */
+/**
+ * The claim that `make` builds of output `index` of `source`, which has no
+ * deadline. At an estimate it has one for a server that refuses it, too.
+ */
 export function restingClaim(
 	rules: IFinalClaimRules,
 	source: Transaction,
@@ -537,10 +553,13 @@ export function restingClaim(
 	make: (fee: ClaimFee) => IFinalOutputClaim | null
 ): IFinalOutputClaim | null {
 	const value = source.outs[index]?.value ?? 0;
-	const claim = make((vsize) =>
-		restFee(value, rules.live ?? PLAIN_RATE, vsize)
-	);
-	if (!claim || rules.live !== undefined) return claim;
+	const { live } = rules;
+	const paying = (rate: number): IFinalOutputClaim | null =>
+		make((vsize) => restFee(value, rate, vsize));
+	const claim = paying(live ?? PLAIN_RATE);
+	if (!claim) return claim;
+	if (live !== undefined)
+		return { ...claim, above: () => paying(live + 1)?.tx ?? null };
 	const outpoint = source.getId() + ':' + index;
 	return {
 		...claim,

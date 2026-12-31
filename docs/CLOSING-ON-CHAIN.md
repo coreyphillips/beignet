@@ -10,8 +10,22 @@ It is about final channels. The parts up to [What the close brings](#what-the-cl
 - **A child pays for it.** Where the exit pays less than it should, the node spends the exit's anchor and confirmed coins of the wallet in a transaction that pays for the two. It does the same for the peer's commitment when that is the one that the server has.
 - **The two go together.** Where the server refuses the exit alone, the node offers it both at once (`blockchain.transaction.broadcast_package`). It goes by what the server lists afterwards, whatever it said.
 - **The child rises.** There is a new one every 6 blocks at most, or every 2 once a payment has 18 blocks or fewer left. For payments with a deadline it rises by half each time, and at least to 1.5 times the estimate. For the rest it follows the estimate, once that is half as high again. Where the server refused the exit alone, the rest goes 1 sat/vB above the estimate, whose decimals the wallet cuts. While the server does not show the two, it rises by half each time, up to its limit below or to 100 sat/vB. While there is no estimate, the rest waits for one for 3 blocks, and then counts it as 10 sat/vB.
-- **Claims rise too.** On an asset channel, a claim with a deadline that the wallet's coins pay and that the server refuses alone goes with a child of its own.
-- **Its coins are set aside.** The wallet's coins that a child spends, and what it gives back, are set aside until the close is 6 blocks deep. The balance counts them, and a send cannot use them. `GET /utxos` lists them as `frozen`. A send that finds no other coin fails with `No inputs specified in setupTransaction.`, and `POST /utxo/unfreeze` refuses them until then.
+- **Claims rise too.** On an asset channel, a claim with a deadline that the wallet's coins pay and that the server refuses alone goes with a child of its own. A claim without a deadline goes at the estimate, and 1 sat/vB above it once the server has refused that. One that is signed only once, as those of assets are, pays that much more from the start.
+- **Coins are set aside.** The wallet's coins that a child or a claim spends, and what it gives back, are set aside, as those of an opening and a splice are. The balance counts them, and a send cannot use them. `GET /utxos` lists them as `frozen`. A send that finds no other coin fails with `No inputs specified in setupTransaction.`, and `POST /utxo/unfreeze` refuses them until they are free.
+
+### When the coins are free again
+
+| Coins | Set aside until |
+|---|---|
+| Of a child, or of a claim on an asset channel | The close is 6 blocks deep. |
+| Of these, where no close is left: the peer's commitment has left the server, or a reorganisation took the close away, and nobody here has asked for the exit | The server has shown no close for 6 blocks. A block or two are enough for one that somebody still wants. If it comes back later, its coins are set aside again and the same transactions go again. |
+| Of claims on a commitment that a reorganisation took away, where another one is in a block | The claims on the other one take them first. The rest is free once that close is 6 blocks deep. |
+| Of an opening or a splice, and of a child on its commitment | A block has the funding, or it can never have it: something else has spent one of its inputs, and that is 6 blocks deep. If a reorganisation takes that spend back, the coins are set aside again. |
+| Of an opening or a splice that the two nodes still talked about when this one stopped | The next start, also without mainnet's rules. |
+
+Only the coins are let go. The channel's record stays, and its funding and its exit go to the server at each block as before. While the server has no answer nothing changes, and a start sets the coins aside until there is one.
+
+For a funding that can never confirm, the wallet proves the block that has the other spend. Where the server does not give what that takes, the coins stay set aside, and the log has the line `coins_held_unproven`. Another server helps.
 
 ### What it may cost
 
@@ -121,3 +135,4 @@ The figures go by the transaction that closed the channel, and not by the channe
 | `final_exit_waits` | At each change of the word, with the reason the server or the wallet gave. `waitsFor` is `null` once a block has the close. |
 | `final_funding_unread` | The server has no answer for a funding. |
 | `final_funding_read` | It has one again. |
+| `coins_held_unproven` | Something else has spent what a funding needs, and nothing proves the block that has it, with the reason. The coins that wait for the funding stay set aside. Once for each funding. |

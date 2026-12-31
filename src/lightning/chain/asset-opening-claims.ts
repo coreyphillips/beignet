@@ -14,8 +14,8 @@ import {
 } from './claim-raise';
 import {
 	cappedClaimRate,
+	keptClaimRate,
 	leastFees,
-	PLAIN_RATE,
 	restFee
 } from './final-claim-fees';
 import { assetAnchorClaim } from './asset-anchor-child';
@@ -65,9 +65,9 @@ const PAYOUT_DUST = 330;
 /**
  * The rate at which the wallet host pays a balance of `value` sats out, or
  * undefined while it waits: the host keeps the first payout that it makes.
- * Under mainnet's rules this side's own goes at the live rate, and one that
- * the peer revoked at the deadline `rate`. That one may take all the sats: what
- * the asset with them is worth is not known here.
+ * Under mainnet's rules this side's own goes at 1 sat/vB above the live rate,
+ * and one that the peer revoked at the deadline `rate`. That one may take all
+ * the sats: what the asset with them is worth is not known here.
  */
 function payoutRate(o: {
 	outpoint: string;
@@ -96,7 +96,7 @@ function payoutRate(o: {
 	}
 	const claim = { relativeDelay: o.delay, absoluteHeight: 0 };
 	if (waitsForEstimate(rules, outpoint, claim, at)) return undefined;
-	const fee = restFee(value, rules.live ?? PLAIN_RATE, PAYOUT_VBYTES);
+	const fee = restFee(value, keptClaimRate(rules.live), PAYOUT_VBYTES);
 	return fee === undefined ? undefined : fee / PAYOUT_VBYTES;
 }
 

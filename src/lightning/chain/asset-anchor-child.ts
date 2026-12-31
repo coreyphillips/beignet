@@ -19,6 +19,7 @@ import {
 	assetAnchorEndedKey,
 	assetHtlcHasDeadline
 } from './anchor-children';
+import { assetHtlcEndedKey, otherClaims } from './asset-claim-holds';
 import {
 	assetHtlcChildFee,
 	assetHtlcRaiseDue,
@@ -505,13 +506,17 @@ export function assetAnchorClaim(o: {
 		},
 		// 4.3: the end of the funding outpoint, raw the commitment, the
 		// first record wins; the release as 6c1's ends land it. Under
-		// mainnet's rules the children on the other fundings end with it.
+		// mainnet's rules the children on the other fundings end with it, and
+		// the claims on every other commitment.
 		ended: (): void => {
 			try {
-				endGroups(storage, id, parent, [
-					fundingAt,
-					...(mainnet ? openGroups(storage, id) : [])
-				]);
+				endGroups(
+					storage,
+					id,
+					parent,
+					[fundingAt, ...(mainnet ? openGroups(storage, id) : [])],
+					mainnet && otherClaims(storage, id, txid)
+				);
 			} catch (e) {
 				const error = Error(
 					CLAIM_RAISE_TEXTS.endUnrecorded +
@@ -572,11 +577,15 @@ export async function endAnchorGroups(
 	id: string,
 	outpoint: string,
 	spender: () => Promise<Buffer>,
-	/** The channel's close, with which the groups of its other fundings end as well. */
+	/**
+	 * The channel's close, with which the groups of its other fundings end as
+	 * well, and the claims on its other commitments.
+	 */
 	close?: string
 ): Promise<void> {
 	const open = openGroups(storage, id);
-	if (!open.has(outpoint) && !(close && open.size)) return;
+	const claims = close ? otherClaims(storage, id, close) : [];
+	if (!open.has(outpoint) && !(close && open.size) && !claims.length) return;
 	const raw = await spender();
 	const spend = Transaction.fromBuffer(raw);
 	if (
@@ -585,7 +594,7 @@ export async function endAnchorGroups(
 		)
 	)
 		return;
-	if (spend.getId() === close) endGroups(storage, id, spend, open);
+	if (spend.getId() === close) endGroups(storage, id, spend, open, claims);
 	else if (open.has(outpoint)) endGroups(storage, id, spend, [outpoint]);
 }
 
@@ -613,19 +622,20 @@ function openGroups(
 	return open;
 }
 
-/** Write that the groups of these funding outpoints end with `spend`. */
+/** Write that the groups of these funding outpoints, and these claims, end with `spend`. */
 function endGroups(
 	storage: IFinalOpeningRuntime['storage'],
 	id: string,
 	spend: Transaction,
-	outpoints: Iterable<string>
+	outpoints: Iterable<string>,
+	claims: ReturnType<typeof otherClaims> = []
 ): void {
+	const end = (key: string): void => {
+		storage.finalSponsoredClaim(id, key, spend.toHex());
+	};
 	for (const outpoint of outpoints) {
 		const [txid, index] = outpoint.split(':');
-		storage.finalSponsoredClaim(
-			id,
-			assetAnchorEndedKey(txid, Number(index)),
-			spend.toHex()
-		);
+		end(assetAnchorEndedKey(txid, Number(index)));
 	}
+	for (const { txid, index } of claims) end(assetHtlcEndedKey(txid, index));
 }

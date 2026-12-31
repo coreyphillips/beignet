@@ -23,6 +23,8 @@ import type {
 } from '../channel/asset-splice-confirmation';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import type { IFinalFundingRead } from '../channel/final-resend';
+import type { IFundingInput } from '../storage/final-branch-readers';
+import { LostFunding } from './lost-funding';
 import type { FinalExitWait } from '../channel/final-exit-waits';
 import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 import { sha256 } from '../crypto/provider';
@@ -173,6 +175,8 @@ interface IWatchedFunding {
 	unansweredReads?: number;
 	/** What the last check of a final funding showed, and the tip it began at. */
 	finalRead?: IFinalFundingRead & { observation: number; ended?: true };
+	/** Whether something else has spent what a final funding spends, asked once at a tip. */
+	lostFunding?: { check: LostFunding; observation?: number; told?: true };
 	/**
 	 * Consecutive confirmation checks in which the funding tx was absent from
 	 * the script's history entirely (neither mempool nor chain). A zero-conf
@@ -660,6 +664,12 @@ export interface IChainWatcherChannelManager {
 		why?: string,
 		idle?: boolean
 	): void;
+	/** The server shows a close of this final channel, or none by a read of each of its fundings at this tip. True where the channel goes on without one, under mainnet's rules. */
+	noteFinalClose?(id: string, shown: boolean): boolean;
+	/** What this final funding spends besides the channel's own output, while coins of this wallet wait for it. */
+	finalFundingInputs?(id: string, txid: string): IFundingInput[] | undefined;
+	/** Something else has spent an input of this final funding for good, or that does not hold (any more). */
+	noteFundingLost?(id: string, txid: string, lost: boolean): void;
 	finalResends?(id: string, reads: readonly IFinalFundingRead[]): Buffer[];
 	finalEndings?(id: string, outpoint: string): bitcoin.Transaction[];
 	finalCloseHeight?(id: string): number | undefined;
@@ -3875,8 +3885,18 @@ export class ChainWatcher extends EventEmitter {
 			try {
 				await this.sendFinalClaim(tx, seen);
 			} catch (err) {
-				if (!(await this.sendClaimWithChild(claim, tx, now, err))) throw err;
-				seen?.sent(tx);
+				if (await this.sendClaimWithChild(claim, tx, now, err)) {
+					seen?.sent(tx);
+					return;
+				}
+				const above =
+					superseded() ||
+					this.isDuplicateRejection(err) ||
+					isSpentInputRejection(errorText(err))
+						? null
+						: claim.above?.();
+				if (!above) throw err;
+				await this.sendFinalClaim(above, seen);
 			}
 			return;
 		}
@@ -4176,6 +4196,8 @@ export class ChainWatcher extends EventEmitter {
 					read.known !== undefined
 				);
 				this.finalFundingChecked(watched.channelId);
+				// Beside the checks, which wait for nothing here.
+				void this.checkLostFunding(key, watched, generation, read);
 			}
 		}
 		await left?.host;
@@ -4189,15 +4211,26 @@ export class ChainWatcher extends EventEmitter {
 	private finalFundingChecked(channelId: Buffer): void {
 		if (this.tipGeneration !== this.lifecycleGeneration) return;
 		this.emit('final:checked', channelId, !this.recheckRan);
-		const reads = [...this.watchedFundings.values()].flatMap(
-			({ channelId: id, finalRead }) =>
-				id.equals(channelId) &&
-				finalRead?.ended &&
-				finalRead.observation === this.tipObservation
-					? [finalRead]
-					: []
+		const fundings = this.finalFundings(channelId);
+		const reads = fundings.flatMap(({ finalRead }) =>
+			finalRead?.ended && finalRead.observation === this.tipObservation
+				? [finalRead]
+				: []
 		);
 		const id = channelId.toString('hex');
+		if (
+			reads.length === fundings.length &&
+			reads.every(
+				({ unspent, known, spentBy }) =>
+					// A funding that the server does not have is spent by nothing.
+					(!spentBy && (unspent !== undefined || known === false)) ||
+					// A splice's own reads show what spends it.
+					fundings.some(({ txid }) => txid === spentBy?.txid)
+			) &&
+			this.channelManager.noteFinalClose?.(id, false)
+		)
+			// The claims on a commitment that is gone need no coin any more.
+			this.finalSponsorNeeds.delete(id);
 		const now = new Set<string>();
 		for (const raw of this.channelManager.finalResends?.(id, reads) ?? []) {
 			const tx = bitcoin.Transaction.fromBuffer(raw);
@@ -4210,6 +4243,63 @@ export class ChainWatcher extends EventEmitter {
 			now.add(tx.getId());
 			this.onBroadcastTx(raw);
 		}
+	}
+
+	/**
+	 * Under mainnet's rules, after a check that did not find this final funding:
+	 * whether something else has spent one of its inputs for good, so that the
+	 * coins that wait for it are free. Asked once at a tip. Where the block of
+	 * that spend cannot be proved the coins wait on, which is told once.
+	 */
+	private async checkLostFunding(
+		key: string,
+		watched: IWatchedFunding,
+		generation: number,
+		{ known, unspent, observation }: IFinalFundingRead & { observation: number }
+	): Promise<void> {
+		const { channelId, txid } = watched;
+		const id = channelId.toString('hex');
+		if (this.tipGeneration !== this.lifecycleGeneration) return;
+		if (known || unspent !== undefined)
+			return this.channelManager.noteFundingLost?.(id, txid, false);
+		if (known === undefined || watched.lostFunding?.observation === observation)
+			return;
+		const inputs = this.channelManager.finalFundingInputs?.(id, txid);
+		if (!inputs) return;
+		const run = (watched.lostFunding ??= { check: new LostFunding(txid) });
+		run.observation = observation;
+		const current = (): boolean =>
+			this.isCurrentGeneration(generation) &&
+			this.watchedFundings.get(key) === watched &&
+			this.tipObservation === observation;
+		const prove = this.backend.getAssetSpliceInclusion;
+		try {
+			const lost = await run.check.check(inputs, {
+				tip: this.currentBlockHeight,
+				// The id fixes all that is read of it, so it is kept as one in a block.
+				transaction: (of) => this.getHistoryTransaction(of, 1),
+				history: (script) =>
+					this.backend.getScriptHashHistory(computeScriptHash(script)),
+				...(prove && {
+					prove: (of, height): Promise<IAssetSpliceAnchor> =>
+						prove.call(this.backend, of, height)
+				})
+			});
+			if (current() && lost !== undefined)
+				this.channelManager.noteFundingLost?.(id, txid, lost);
+		} catch (error) {
+			if (!current() || run.told) return;
+			run.told = true;
+			this.emit('final:coins-held', channelId, txid, errorText(error));
+		}
+	}
+
+	/** The watches of a final channel's fundings, those of its splices among them. */
+	private finalFundings(channelId: Buffer): IWatchedFunding[] {
+		return [...this.watchedFundings.values()].filter(
+			({ channelId: id, finalFundingValueSat }) =>
+				finalFundingValueSat !== undefined && id.equals(channelId)
+		);
 	}
 
 	/**
@@ -5343,11 +5433,12 @@ export class ChainWatcher extends EventEmitter {
 			// report (#2151 Step 6c2, v1.2 item 1). The mark lives for this
 			// synchronous call only.
 			const finalWatch = watched.finalFundingValueSat !== undefined;
-			if (finalWatch)
+			if (finalWatch) {
 				markReportCurrent(
 					this.channelManager,
 					scanObservation === this.tipObservation
 				);
+			}
 			try {
 				this.channelManager.handleFundingSpent(
 					watched.channelId,
