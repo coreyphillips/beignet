@@ -2,6 +2,7 @@ import { Channel } from './channel';
 import {
 	applyAssetChanges,
 	assetUpdateSources,
+	readUpdateHtlc,
 	type UpdateSource
 } from './asset-splice-update-ledger';
 import {
@@ -10,7 +11,10 @@ import {
 	readAssetUpdateIntent,
 	type AssetUpdateIntentVersion
 } from './asset-splice-update-intent';
-import type { AssetUpdateChange } from './asset-splice-update-provider';
+import type {
+	AssetUpdateChange,
+	IAssetUpdateHtlc
+} from './asset-splice-update-provider';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { HtlcDirection } from './types';
 import type {
@@ -320,7 +324,8 @@ export function stalledAssetUpdate(
  * - a round past this side's offer whose next state keeps an HTLC within
  *   the ledger's window: no later stage of it can run.
  *
- * Returns the reason that the close is listed with.
+ * Returns the reason that the close is listed with. A payment for which `goes`
+ * says no wants its exit too, and waits (#2434).
  */
 export function assetUpdateExitDue(
 	store: SqliteStorage,
@@ -329,7 +334,8 @@ export function assetUpdateExitDue(
 	tip: number,
 	claimMargin: number,
 	offeredGrace: number,
-	decided: (htlcId: bigint, hash: Buffer) => boolean
+	decided: (htlcId: bigint, hash: Buffer) => boolean,
+	goes: (htlc: IAssetUpdateHtlc) => boolean = (): boolean => true
 ): 'HTLC_CLAIM_FORCE_CLOSE' | 'HTLC_EXPIRY_FORCE_CLOSE' | undefined {
 	const head = outbox.head;
 	const committed = head.committed?.htlcs ?? [];
@@ -337,16 +343,19 @@ export function assetUpdateExitDue(
 		if (h.offeredBy !== 'peer' || tip < h.cltvExpiry - claimMargin) continue;
 		const own = outbox.ownResolutions.get('peer/' + h.id);
 		if (
-			own
+			(own
 				? own.kind === 'fulfill'
-				: decided(BigInt(h.id), Buffer.from(h.paymentHash, 'hex'))
+				: decided(BigInt(h.id), Buffer.from(h.paymentHash, 'hex'))) &&
+			goes(readUpdateHtlc(h))
 		)
 			return 'HTLC_CLAIM_FORCE_CLOSE';
 	}
 	const offeredDue = (htlcs: readonly IAssetUpdateSavedHtlc[]): boolean =>
 		htlcs.some(
 			(h): boolean =>
-				h.offeredBy === 'local' && tip >= h.cltvExpiry + offeredGrace
+				h.offeredBy === 'local' &&
+				tip >= h.cltvExpiry + offeredGrace &&
+				goes(readUpdateHtlc(h))
 		);
 	if (offeredDue(committed)) return 'HTLC_EXPIRY_FORCE_CLOSE';
 	const round = head.inProgress;
@@ -363,11 +372,9 @@ export function assetUpdateExitDue(
 		return 'HTLC_EXPIRY_FORCE_CLOSE';
 	return history.stages.has(head.nextNumber + '/offer') &&
 		[
-			...keptAssetHtlcs(committed, round.changes),
-			...round.changes.flatMap((c): { cltvExpiry: number }[] =>
-				isAdd(c) ? [c.htlc] : []
-			)
-		].some((h): boolean => h.cltvExpiry <= tip + WINDOW)
+			...keptAssetHtlcs(committed, round.changes).map(readUpdateHtlc),
+			...round.changes.flatMap((c) => (isAdd(c) ? [c.htlc] : []))
+		].some((h): boolean => h.cltvExpiry <= tip + WINDOW && goes(h))
 		? 'HTLC_EXPIRY_FORCE_CLOSE'
 		: undefined;
 }

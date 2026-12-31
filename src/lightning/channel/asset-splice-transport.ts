@@ -100,7 +100,8 @@ const HTLC_QUIESCENCE_MS = 60000;
 type HtlcDeadline = { expiry: number; claimHeight: number };
 type SpliceWatchdog = {
 	disconnect(peer: string): void;
-	close(id: string): void;
+	/** Take the exit, for the payments whose time limit is `expiry`. */
+	close(id: string, expiry: number): void;
 	timeoutMs?: number;
 	observingFunding?(id: string, txid: string, outputIndex: number): boolean;
 };
@@ -545,7 +546,7 @@ export class AssetSpliceTransport {
 					this.atMargin(b, height) &&
 					!this.store.loadFinalDaemonOpening(id)?.exitToBroadcast
 				)
-					this.watchdog?.close(id);
+					this.watchdog?.close(id, b.htlcDeadline!.expiry);
 				return;
 			}
 			if (this.retiring.has(id)) return;

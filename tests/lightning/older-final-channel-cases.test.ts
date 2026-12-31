@@ -7,10 +7,7 @@ import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { laterCommitment } from '../../src/lightning/chain/later-commitment';
 import { sha256 } from '../../src/lightning/crypto/provider';
-import {
-	PaymentDirection,
-	PaymentStatus
-} from '../../src/lightning/node/payment-types';
+import { PaymentStatus } from '../../src/lightning/node/payment-types';
 import {
 	finalDataLoss,
 	finalDataLossKey
@@ -32,7 +29,8 @@ import {
 	olderAsset,
 	olderPlain,
 	olderSwitched,
-	PAID
+	PAID,
+	pays
 } from './helpers/older-data';
 
 const LOSS = 'Peer proved a later commitment; original exit is unsafe';
@@ -60,18 +58,6 @@ function marks({ id, pair: { stores, sides } }: ExitWorld): void {
 }
 
 const HASH = sha256(preimageOf(0));
-/** The first of the payments is one that the node sent for itself. */
-function pays({ store, id }: ExitWorld): void {
-	const hex = HASH.toString('hex');
-	store.savePayment(hex, {
-		paymentHash: HASH,
-		amountMsat: BigInt(PAYMENTS[0].sat) * 1000n,
-		status: PaymentStatus.PENDING,
-		direction: PaymentDirection.OUTGOING,
-		createdAt: 1
-	});
-	store.saveHtlcPaymentMapping(`${id}:offered-0`, hex);
-}
 const payment = ({ started }: ExitWorld): string =>
 	started!.node.listPayments().find((p) => p.paymentHash.equals(HASH))!.status;
 

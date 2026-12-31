@@ -1202,9 +1202,10 @@ interface ChannelInfo {
     held?: true;            // the conversion holds the channel: listed ERRORED
     revertedConfirmed?: true;
   };
-  exit?: {                  // under mainnet's rules, a final channel's way out until a block has it: see docs/CLOSING-ON-CHAIN.md
-    waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server';
+  exit?: {                  // a final channel's way out until a block has it, but for 'peer' under mainnet's rules only: see docs/CLOSING-ON-CHAIN.md
+    waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server' | 'peer';
     since: number;          // ms since the epoch, of this run
+    untilHeight?: number;   // with 'peer': a payment's time limit wants the channel closed, and this block closes it without the peer's word
   };
   fundingUnreadSince?: number;  // under mainnet's rules, since when no read of a final channel's funding has an answer; absent while one has
   localDataLoss?: true;     // a final channel whose data here is older than its peer's: only the peer can close it, and its balances are not known (they read 0): see docs/CLOSING-ON-CHAIN.md

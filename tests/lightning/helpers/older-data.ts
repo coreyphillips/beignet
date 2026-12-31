@@ -5,8 +5,13 @@
  * them for its own.
  */
 import { Transaction } from 'bitcoinjs-lib';
+import { sha256 } from '../../../src/lightning/crypto/provider';
 import { encodeChannelReestablishMessage } from '../../../src/lightning/message/channel-reestablish';
 import { MessageType } from '../../../src/lightning/message/types';
+import {
+	PaymentDirection,
+	PaymentStatus
+} from '../../../src/lightning/node/payment-types';
 import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { keepFile, plainTypePair, type Scratch } from './channel-type-pairs';
 import { assetRound, plainRounds } from './channel-type-record';
@@ -28,6 +33,7 @@ import { candidateTx } from './conversion-two-exits';
 import {
 	ExitWorld,
 	idle,
+	preimageOf,
 	type IExitPair,
 	type IExitWorldOptions,
 	type IOpenPayment
@@ -95,7 +101,12 @@ export async function olderPlain(s: Scratch, o: IOlder): Promise<Watched> {
 	plainRounds(devices, pair.id, before);
 	const { payments = [] } = o;
 	let putBack = keepFile(pair.stores[0]);
-	const w = new ExitWorld(pair, { rules: false, payments, ...o.options });
+	const w = new ExitWorld(pair, {
+		rules: false,
+		peerAway: true,
+		payments,
+		...o.options
+	});
 	s.closing((): void => w.stop());
 	await o.has?.(w);
 	if (o.knows !== false) putBack = keepFile(pair.stores[0]);
@@ -128,15 +139,18 @@ export const olderAsset = (
 		/** The copy has the payments. */
 		known?: true;
 		options?: Partial<IExitWorldOptions>;
+		/** What else the copy has. */
+		has?: (w: ExitWorld) => unknown;
 		act?: (w: ExitWorld) => unknown;
 	}
 ): Promise<Watched> =>
 	assetClose(s, {
-		options: o.options,
+		options: { peerAway: true, ...o.options },
 		act: o.act,
 		...(o.known && { payments: o.payments }),
 		before: async (w) => {
 			const { stores, sides } = w.pair;
+			await o.has?.(w);
 			const putBack = keepFile(stores[0]);
 			const devices = stores.map((store, i) => ({
 				store,
@@ -173,7 +187,11 @@ export async function olderSwitched(
 	await updateRound(now);
 	const putBack = keepFile(r.p.stores[0]);
 	await updateRound(now);
-	const w = new ExitWorld(pairOf(r.p, 0), { rules: false, at: AT });
+	const w = new ExitWorld(pairOf(r.p, 0), {
+		rules: false,
+		peerAway: true,
+		at: AT
+	});
 	s.closing((): void => w.stop());
 	nameLatest(w);
 	putBack(w.pair.stores[0]);
@@ -181,6 +199,25 @@ export async function olderSwitched(
 	w.inBlock(candidateTx(r), AT.funded);
 	return opened(watched(w, payoutHost()), act);
 }
+
+const HASH = sha256(preimageOf(0));
+
+/** The first of the payments is one that the node sent for itself. */
+export function pays({ store, id }: ExitWorld): void {
+	const hex = HASH.toString('hex');
+	store.savePayment(hex, {
+		paymentHash: HASH,
+		amountMsat: BigInt(PAYMENTS[0].sat) * 1000n,
+		status: PaymentStatus.PENDING,
+		direction: PaymentDirection.OUTGOING,
+		createdAt: 1
+	});
+	store.saveHtlcPaymentMapping(`${id}:offered-0`, hex);
+}
+
+/** The first of the payments goes on what the node received with the first from the peer. */
+export const forwards = ({ store, id }: ExitWorld): void =>
+	store.saveForwardedHtlc(`${id}:offered-0`, Buffer.from(id, 'hex'), 0n);
 
 /** The peer connects and says how far it is. */
 export async function meet({ started, pair, id }: ExitWorld): Promise<void> {

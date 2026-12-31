@@ -6634,18 +6634,23 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						exit: {
 							type: 'object',
 							description:
-								"Under mainnet's rules, what the way out of a final channel waits for: from the request for this side's exit, or from the peer's commitment in the mempool, until a block has the close. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
+								"Under mainnet's rules, what the way out of a final channel waits for: from the request for this side's exit, or from the peer's commitment in the mempool, until a block has the close. The word peer comes before that, and under any rules. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
 							required: ['waitsFor', 'since'],
 							properties: {
 								waitsFor: {
 									type: 'string',
-									enum: ['block', 'coin', 'package', 'fee', 'server'],
+									enum: ['block', 'coin', 'package', 'fee', 'server', 'peer'],
 									description:
-										'block: the server has the close, and a block will take it. coin: to pay more it needs a confirmed coin that the wallet does not have. package: the server refuses the exit alone and takes no two transactions at once. fee: it is at the most that it may cost, and that is too little now. server: the server refuses it for another reason, or has not shown it yet'
+										'block: the server has the close, and a block will take it. coin: to pay more it needs a confirmed coin that the wallet does not have. package: the server refuses the exit alone and takes no two transactions at once. fee: it is at the most that it may cost, and that is too little now. server: the server refuses it for another reason, or has not shown it yet. peer: nothing is sent yet. The time limit of a payment wants the channel closed, and that waits until the peer has spoken in this run'
 								},
 								since: {
 									type: 'integer',
 									description: 'ms since the epoch, of this run'
+								},
+								untilHeight: {
+									type: 'integer',
+									description:
+										"With peer: the block at which the node closes the channel without the peer's word"
 								}
 							}
 						},

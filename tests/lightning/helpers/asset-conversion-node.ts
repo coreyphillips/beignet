@@ -166,6 +166,18 @@ export interface IFinalTestNode {
 	close(): void;
 }
 
+/**
+ * This side's exit for the time limit of a payment waits until the peer has
+ * spoken (#2434, `final-exit-peer-word.test.ts`). Here every peer did so long
+ * ago. An earlier release has no such wait.
+ */
+export function peersHaveSpoken(node: LightningNode): void {
+	const { finalTransport } = node.getChannelManager() as unknown as {
+		finalTransport?: { heardAt?: (id: string) => number };
+	};
+	if (finalTransport?.heardAt) finalTransport.heardAt = (): number => 0;
+}
+
 /** Makes a node's funding provider over the node's own chain. */
 export type ProviderOf = (
 	chain: TestChain,
@@ -263,6 +275,7 @@ export function finalTestNode(
 		}),
 		...(options.beforeRestore && { beforeRestore: options.beforeRestore })
 	});
+	peersHaveSpoken(node);
 	const errors: string[] = [];
 	node.getChannelManager().on('error', (_id, message) => errors.push(message));
 	return {

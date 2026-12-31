@@ -2,7 +2,7 @@
 
 A channel's way out is a transaction that both sides signed before anybody needed it. Its fee was fixed then, and blocks may cost more when it goes out. This document says what the node does about that, what it may cost, and what an app can tell a person who waits. After that it says where the money is once the close is there, when everything is over, and what is different where the data here is older than the peer's.
 
-It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, and `exit` and `fundingUnreadSince` are absent. The rest holds for every final channel.
+It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, `fundingUnreadSince` is absent, and the only word of `exit` is `peer`. The rest holds for every final channel.
 
 ## What the node does by itself
 
@@ -51,7 +51,7 @@ On an asset channel the child shares one sum with all claims: 25,000 sats, and 1
 
 ### `exit`
 
-`exit.waitsFor` says what the way out waits for now, and `exit.since` since when, in ms since the epoch. The field is there from the request for the exit on, or from when the server has the peer's commitment, until a block has the close.
+`exit.waitsFor` says what the way out waits for now, and `exit.since` since when, in ms since the epoch. The field is there from the request for the exit on, or from when the server has the peer's commitment, until a block has the close. The word `peer` comes before all that.
 
 | Word | What it means | What a person can do |
 |---|---|---|
@@ -60,6 +60,7 @@ On an asset channel the child shares one sum with all claims: 25,000 sats, and 1
 | `package` | The server refuses the exit alone, and takes no two transactions at once. | Wait until blocks cost less, or connect the wallet to a server that takes packages. |
 | `fee` | The exit is at the most that it may cost, and blocks cost more now. | Wait until they cost less. The node tries at each block. |
 | `server` | The server refuses the exit for another reason, or has not shown it yet. The log has the reason. | Wait for the next block. If it stays so, look at the server, or use another one. |
+| `peer` | Nothing is sent yet. The time limit of a payment wants the channel closed, and the node waits for [the word of the peer](#before-the-peer-has-spoken). It closes without it at the block `exit.untilHeight`. | Nothing. Keep the wallet online, so that the peer can connect. |
 
 A word can change back. `block` becomes `server` when the server had the transaction and has it no more, and the node sends it again.
 
@@ -141,6 +142,21 @@ One of two things has to prove it. A word of the peer alone does not:
 
 From then on the channel's row has `localDataLoss: true`, for good.
 
+### Before the peer has spoken
+
+The node closes a channel by itself where a payment is still open at its time limit. An older copy can have such a payment that was settled long ago, and it cannot know that before the peer has said how far the channel is. So a close of this kind waits until the peer has connected in this run of the node, and one minute more, in which it can settle the payment.
+
+If the peer stays away, the node closes without its word, in a run that has lasted for a minute, since a peer that is online needs some seconds to connect. The blocks count from the first one at which it wanted to, over all its runs:
+
+| The payment | The close waits at most |
+|---|---|
+| Sent by this wallet | 144 blocks, about a day. That costs nothing but time. |
+| To this wallet, forwarded by it, or for a swap | 6 blocks, or until 12 are left before the money could be lost, but one block in any case |
+
+A close that a person asks for does not wait. On a copy that is older than the peer's it can lose the channel's money, so let the peer connect first if a backup was put back.
+
+A virtual machine that is put back together with its memory goes on in the same run of the node, and there the peer has spoken already. Restart the node right after that.
+
 ### Until the peer closes
 
 `state` is `ERRORED`. The two balances are not known. They read 0, and `unknownBalanceChannels` of `GET /balance` counts the channel, so that an app can say that a figure is missing.
@@ -166,7 +182,7 @@ Only the peer can close the channel. The node tells it at each connection how fa
 
 | Line | When |
 |---|---|
-| `final_exit_waits` | At each change of the word, with the reason the server or the wallet gave. `waitsFor` is `null` once a block has the close. |
+| `final_exit_waits` | At each change of the word, with the reason the server or the wallet gave. `waitsFor` is `null` once a block has the close, and once the wait for the peer is over. |
 | `final_funding_unread` | The server has no answer for a funding. |
 | `final_funding_read` | It has one again. |
 | `coins_held_unproven` | The server does not have a funding that coins wait for, and the wallet cannot tell whether something else has spent for good what that funding needs. Either nothing proves the block that has such a spend, or a read has failed at three blocks in a row. With the reason. The coins stay set aside. Once for each funding. |

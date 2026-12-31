@@ -1654,7 +1654,7 @@ export interface IChannelInfo {
 	 * from the request for this side's exit, or from the peer's commitment in
 	 * the mempool, until a block has the close. `since` is in ms since the
 	 * epoch, of this run. docs/CLOSING-ON-CHAIN.md says what each word means
-	 * for a person.
+	 * for a person. The word `peer` comes before that, and under any rules.
 	 */
 	exit?: IFinalExitWait;
 	/**

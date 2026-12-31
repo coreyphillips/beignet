@@ -712,7 +712,7 @@ property ChannelInfo.channelId: ChannelIdHex
 property ChannelInfo.closeStatus?: CloseStatus
 property ChannelInfo.cltvExpiryDelta?: number
 property ChannelInfo.conversion?: beignet/lightning#channel.IConversionStatus
-property ChannelInfo.exit?: { waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server'; since: number; }
+property ChannelInfo.exit?: { waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server' | 'peer'; since: number; untilHeight?: number; }
 property ChannelInfo.feeBaseMsat?: number
 property ChannelInfo.feeProportionalMillionths?: number
 property ChannelInfo.feeratePerKw?: number

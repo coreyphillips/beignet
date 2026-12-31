@@ -121,7 +121,8 @@ describe('Asset splice quiescence with an irrevocable HTLC', function () {
 			() => undefined,
 			{
 				disconnect: (p: string) => disconnected.push(p),
-				close: (c: string) => {
+				close: (c: string, limit: number) => {
+					assert.equal(limit, expiry);
 					exits.push(d.store.requestFinalOpeningExit(c));
 				}
 			}

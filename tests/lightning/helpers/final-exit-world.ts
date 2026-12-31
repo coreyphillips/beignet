@@ -28,6 +28,7 @@ import type { IAssetSpliceAnchor } from '../../../src/lightning/channel/asset-sp
 import { finalBranchReaders } from '../../../src/lightning/storage/final-branch-readers';
 import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { WalletFundingProvider } from '../../../src/lightning/wallet/wallet-funding-provider';
+import { peersHaveSpoken } from './asset-conversion-node';
 import {
 	electrumScriptHash,
 	TestChain,
@@ -80,6 +81,11 @@ export interface IExitWorldOptions {
 	reserves?: boolean;
 	/** Of the wallets that `exitWorld` makes (default 6). Those of 1 and 3 have no updates, and no record of their claims. */
 	generation?: FinalGeneration;
+	/**
+	 * The peer has not spoken since the start, and an exit for the time limit of
+	 * a payment waits for its word. By default it has.
+	 */
+	peerAway?: true;
 }
 
 /** One line of what happened: a send with its answer, or a word to the application. */
@@ -509,6 +515,7 @@ export class ExitWorld {
 			release
 		);
 		this.started = node;
+		if (!this.options.peerAway) peersHaveSpoken(node.node);
 		this.fees.attach(node.backend);
 		if (this.proof)
 			Object.assign(node.backend, {

@@ -130,6 +130,7 @@ import {
 	usableEstimate,
 	type IOpeningFeerates
 } from '../channel/final-feerates';
+import type { IFinalDeadlinePayment } from '../channel/final-deadline-waits';
 import { releasedFinalSpliceFunding } from '../channel/final-splice-state';
 import {
 	FinalFeerateFollower,
@@ -876,8 +877,10 @@ export const OUTGOING_CLTV_REJECT_DELTA = 3;
  * expiry with a fee coin ready. An incoming asset leg whose outgoing leg is
  * still unresolved goes to the chain INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER
  * blocks before its own expiry. Below about 33 blocks the second comes
- * first, and the incoming channel is closed for a forward that failed. The
- * hint of a quote names 40, as lnd with tapd does.
+ * first, and the incoming channel is closed for a forward that failed. Below
+ * about 39 it does so where the outgoing peer has not spoken since the start,
+ * for whose word the exit waits 6 blocks more (`FinalDeadlineWaits`). The hint
+ * of a quote names 40, as lnd with tapd does.
  */
 export const ASSET_FORWARD_MIN_CLTV_DELTA = 40;
 /**
@@ -3075,6 +3078,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					channelIdHex,
 					commitmentNumber
 				),
+			finalPaymentLimit: (channelId, payment) =>
+				this.finalPaymentLimit(channelId, payment),
 			isMonitorPersisted: (channelIdHex) =>
 				!this.recovery ||
 				(!this.dirtyMonitors.has(channelIdHex) &&
@@ -47089,6 +47094,31 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			(id, htlcId, hash): boolean => this.profileExitDue(id, htlcId, hash),
 			only
 		);
+	}
+
+	/** See `IChannelManagerConfig.finalPaymentLimit`. */
+	private finalPaymentLimit(
+		channelId: string,
+		{ offeredBy, id, paymentHash, cltvExpiry }: IFinalDeadlinePayment
+	): number | null {
+		if (offeredBy === 'peer') return cltvExpiry;
+		const key = `${channelId}:offered-${id}`;
+		const forward = this.forwardedHtlcs.get(key);
+		if (forward) {
+			const { inChannelId, inHtlcId } = forward;
+			try {
+				const incoming = this.receivedEntryOf(inChannelId, inHtlcId);
+				return incoming?.cltvExpiry ?? Infinity;
+			} catch {
+				return Infinity;
+			}
+		}
+		const hash = paymentHash.toString('hex');
+		// What pays for a swap has the time limit of the swap.
+		return this.htlcPaymentMap.get(key) === hash &&
+			!this.swapLedger?.byPaymentHash(hash).length
+			? null
+			: Infinity;
 	}
 
 	/**

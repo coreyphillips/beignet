@@ -19,7 +19,10 @@ import {
 	currentKindOf,
 	type IFinalChannelTypeRecord
 } from '../storage/final-channel-type';
-import { releasedAssetUpdateFunding } from './asset-splice-update-ledger';
+import {
+	readUpdateHtlc,
+	releasedAssetUpdateFunding
+} from './asset-splice-update-ledger';
 import { publishableAssetSpliceEvidence } from '../storage/asset-splice-exit-proofs';
 import type {
 	AssetUpdateChange,
@@ -60,6 +63,10 @@ import {
 } from './asset-splice-confirmation';
 import { finalHtlcLimits } from './final-commitment-reserve';
 import { offeredFeerateRefusal, type IFinalFeerate } from './final-feerates';
+import {
+	FinalDeadlineWaits,
+	type IFinalDeadlinePayment
+} from './final-deadline-waits';
 import { FinalExitWaits, type FinalExitWait } from './final-exit-waits';
 import { FinalQuiet } from './final-quiet';
 import {
@@ -676,6 +683,18 @@ export interface IChannelManagerConfig {
 	 * spend does not leave. LightningNode supplies one backed by its storage.
 	 */
 	isMonitorPersisted?: (channelIdHex: string) => boolean;
+	/**
+	 * The height at which money is lost where a payment on a final channel is
+	 * not decided by then: its own time limit if this side receives it, that of
+	 * the payment it goes on if this side forwards it, Infinity where that is
+	 * not known. Null for one that this side sent for itself. Given, this side's
+	 * exit for a time limit waits for the word of the peer
+	 * (`FinalDeadlineWaits`).
+	 */
+	finalPaymentLimit?: (
+		channelId: string,
+		payment: IFinalDeadlinePayment
+	) => number | null;
 	/**
 	 * The view of one revoked commitment of an asset channel, from the
 	 * storage's store of revoked views. Asked when a revoked commitment of
@@ -1508,6 +1527,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		changed: (id) =>
 			this.emitContained('final:coins-changed', Buffer.from(id, 'hex'))
 	});
+	private waits?: FinalDeadlineWaits;
+	private get deadlineWaits(): FinalDeadlineWaits {
+		return (this.waits ??= new FinalDeadlineWaits({
+			store: () => this.config.finalOpening!.storage,
+			heard: (id) =>
+				this.finalDataIsOlder(id) ? 0 : this.finalTransport?.heardAt(id),
+			limit: (id, payment) => this.config.finalPaymentLimit?.(id, payment),
+			waits: (id, untilHeight) =>
+				this.emitContained(
+					'final:exit-waits',
+					Buffer.from(id, 'hex'),
+					untilHeight === undefined ? null : 'peer',
+					untilHeight === undefined ? undefined : `until block ${untilHeight}`
+				),
+			failed: (id, error) =>
+				this.containedFinalRead(id)(() => {
+					throw error;
+				})
+		}));
+	}
 	/** The final channels whose deadlines were checked at this tip. */
 	private readonly deadlinesChecked = new Set<string>();
 	/** The tip at which such a check last threw an error, by channel and text. */
@@ -1838,8 +1877,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							this.finalFundingChecks.get(id + '/' + txid + ':' + index)?.() ===
 								true,
 						disconnect: (peer) => this.peerManager?.recyclePeer(peer, 1000),
-						close: (id) => {
-							if (this.finalObservedClose.has(id)) return;
+						close: (id, expiry) => {
+							if (
+								this.finalObservedClose.has(id) ||
+								this.spliceExitWaits(id, expiry)
+							)
+								return;
 							// A released conversion takes the observed branch's exit, or
 							// reports why it cannot (#2151 Step 4c2, 2.1).
 							const lifted = this.conversionForceExit(id);
@@ -15883,6 +15926,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		 */
 		only?: { id: string; early: boolean }
 	): void {
+		const storage = this.config.finalOpening?.storage;
+		if (storage)
+			this.deadlineWaits.check(
+				(id) =>
+					this.finalCloseStands(id) ||
+					!!this.containedFinalRead(id)(() =>
+						storage.loadFinalDaemonOpening(id)
+					)?.exitToBroadcast
+			);
 		const ids = this.deadlineChannels(only);
 		if (!only) this.deadlinesChecked.clear();
 		if (!only?.early)
@@ -15896,7 +15948,6 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			offeredGrace,
 			profileExitDue
 		);
-		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canUpdateFinalCommitments) return;
 		for (const id of ids) {
 			if (this.finalCloseStands(id)) continue;
@@ -15919,12 +15970,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				for (const local of resolution.locals) {
 					const funding = bitcoin.Transaction.fromBuffer(local.tx).ins[0].hash;
 					if (!funding.equals(observed)) continue;
-					const due = local.htlcs.find((htlc) =>
-						htlc.offeredBy === 'local'
-							? height >= htlc.cltvExpiry + offeredGrace
-							: height >= htlc.cltvExpiry - claimMargin &&
-							  (known.has(htlc.paymentHash.toString('hex')) ||
-									!!owedPreimage?.(id, htlc.id, htlc.paymentHash))
+					const due = local.htlcs.find(
+						(htlc) =>
+							(htlc.offeredBy === 'local'
+								? height >= htlc.cltvExpiry + offeredGrace
+								: height >= htlc.cltvExpiry - claimMargin &&
+								  (known.has(htlc.paymentHash.toString('hex')) ||
+										!!owedPreimage?.(id, htlc.id, htlc.paymentHash))) &&
+							this.deadlineGoes(id, htlc, height)
 					);
 					if (!due) continue;
 					const exit = storage.requestFinalOpeningExit(id, funding);
@@ -15943,6 +15996,31 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				this.deadlineCheckFailed(id, height, err);
 			}
 		}
+	}
+
+	/** Whether the exit that `payment` wants goes out now, or waits for the peer's word (#2434). */
+	private deadlineGoes(
+		id: string,
+		payment: IFinalDeadlinePayment,
+		height: number
+	): boolean {
+		const goes = this.deadlineWaits.goes(id, payment, height);
+		// The peer can speak before the next block, and a run can end before it.
+		if (!goes) this.deadlinesChecked.delete(id);
+		return goes;
+	}
+
+	/** The same for the exit that an asset splice takes for the payments of time limit `expiry`. */
+	private spliceExitWaits(id: string, expiry: number): boolean {
+		const { committed } =
+			this.config.finalOpening!.storage.assetSpliceUpdateHead(id);
+		const due = committed?.htlcs.filter((h) => h.cltvExpiry <= expiry) ?? [];
+		return (
+			due.length > 0 &&
+			!due.some((h) =>
+				this.deadlineGoes(id, readUpdateHtlc(h), this._currentBlockHeight)
+			)
+		);
 	}
 
 	/**
@@ -15991,7 +16069,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					height,
 					claimMargin,
 					offeredGrace,
-					(htlcId, hash): boolean => !!profileExitDue?.(id, htlcId, hash)
+					(htlcId, hash): boolean => !!profileExitDue?.(id, htlcId, hash),
+					(payment): boolean => this.deadlineGoes(id, payment, height)
 				);
 				if (!due) continue;
 				this.emit(
@@ -16691,6 +16770,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								ending,
 								exitTxid
 						  );
+				// Nothing closes it, and what would waits for the peer's word.
+				const exit =
+					!dataLoss && !seenClose && !exitToBroadcast
+						? this.deadlineWaits.row(candidate.channelId)
+						: undefined;
 				return {
 					...(kind === 'asset' && { auxiliary: true as const }),
 					channelId: Buffer.from(candidate.channelId, 'hex'),
@@ -16751,6 +16835,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					...(older && { localDataLoss: true as const }),
 					...(conversion && { conversion }),
 					...(closeStatus && { closeStatus }),
+					...(exit && { exit }),
 					...waits
 				};
 			}

@@ -28,7 +28,7 @@ method FinalCloseRead.unspent(): void
 property FinalCloseRead.waits?: 'coin' | 'fee' | 'host' | 'server'
 get FinalCloseRead.whole(): boolean
 unexported type FinalCloseWait = 'block' | 'time' | 'preimage' | 'fee' | 'coin' | 'host' | 'server' | 'depth'
-unexported type FinalExitWait = 'block' | 'coin' | 'package' | 'fee' | 'server'
+unexported type FinalExitWait = 'block' | 'coin' | 'package' | 'fee' | 'server' | 'peer'
 unexported type FinalFundingWitnessSigner = (unsigned: bitcoinjs-lib#Transaction, indices: readonly number[], prevouts: Prevouts) => Buffer[][]
 unexported type FinalSplicePlan = Pick<IFinalSpliceIntent, 'localDelta' | 'feeBudget' | 'feerate' | 'locktime' | 'inputs' | 'outputs'>
 unexported type Holder = 'local' | 'remote'
@@ -210,8 +210,14 @@ property IFinalCommitmentView.keys: channel.ICommitmentKeys
 property IFinalCommitmentView.outputMap: script.ICommitmentTxResult['outputMap']
 property IFinalCommitmentView.toSelfDelay: number
 property IFinalCommitmentView.tx: bitcoinjs-lib#Transaction
+unexported interface IFinalDeadlinePayment
+property IFinalDeadlinePayment.cltvExpiry: number
+property IFinalDeadlinePayment.id: bigint
+property IFinalDeadlinePayment.offeredBy: 'local' | 'peer'
+property IFinalDeadlinePayment.paymentHash: Buffer
 unexported interface IFinalExitWait
 property IFinalExitWait.since: number
+property IFinalExitWait.untilHeight?: number
 property IFinalExitWait.waitsFor: FinalExitWait
 unexported interface IFinalFeerate
 property IFinalFeerate.channelId: string
@@ -3013,6 +3019,7 @@ property channel.IChannelManagerConfig.durabilityBarrier?: channel.IWireDurabili
 property channel.IChannelManagerConfig.fforVoucherLookup?: (paymentHash: string) => ffor.IFforVoucherArchive | undefined
 property channel.IChannelManagerConfig.finalOpening?: IFinalOpeningRuntime
 property channel.IChannelManagerConfig.finalOpeningNegotiated?: (peerPubkey: string, channelType: Buffer) => boolean
+property channel.IChannelManagerConfig.finalPaymentLimit?: (channelId: string, payment: IFinalDeadlinePayment) => number | null
 property channel.IChannelManagerConfig.getClosingFeeratePerKw?: () => number | undefined
 property channel.IChannelManagerConfig.getFinalPreviousTransaction?: (displayTxid: string) => Promise<Buffer>
 property channel.IChannelManagerConfig.hasResumableChannelRow?: (channelId: Buffer) => boolean
