@@ -593,6 +593,8 @@ export class Electrum {
 	/** Shared in-flight connect, so concurrent callers don't race (see connectToElectrum). */
 	private _connectInFlight: Promise<Result<TConnectToElectrumRes>> | null =
 		null;
+	/** The servers it was made for (serverKeys). */
+	private _connectTarget = '';
 	/** Per-server failure tracking for rotation (keyed by host|protocol|port). */
 	private _serverFailures: Map<
 		string,
@@ -748,6 +750,10 @@ export class Electrum {
 	 * mid-connect so the losing attempt returns an error and logs a spurious
 	 * "Unable to connect to Electrum server." De-duping collapses them into one
 	 * real connect, so the others simply join its result.
+	 *
+	 * A caller that names another server, as a failover does or a person who
+	 * changes it, connects after the attempt under way. Joined to that one, it
+	 * would only hear how the old server ended.
 	 */
 	async connectToElectrum(args: {
 		network?: Network;
@@ -759,7 +765,21 @@ export class Electrum {
 		// disconnect landing mid-connect keeps the flag set, so the attempt it
 		// interrupted still declines to re-register the instance.
 		this._disconnected = false;
-		if (this._connectInFlight) return this._connectInFlight;
+		const { servers } = args;
+		if (this._connectInFlight) {
+			// The poll and the wallet name the servers that they have.
+			const another =
+				servers !== this.servers &&
+				servers !== this._wallet.electrumOptions?.servers &&
+				!!this.serverKeys(servers) &&
+				this.serverKeys(servers) !== this._connectTarget;
+			if (!another) return this._connectInFlight;
+			await this._connectInFlight.catch(() => undefined);
+			if (this._disconnected) return err(DISCONNECTED_ERROR);
+			return this.connectToElectrum(args);
+		}
+		this._connectTarget =
+			this.serverKeys(servers) || this.serverKeys(this.servers);
 		this._connectInFlight = this._doConnect(args).finally(() => {
 			this._connectInFlight = null;
 		});
@@ -811,6 +831,9 @@ export class Electrum {
 					this.recordServerFailure(candidate);
 				}
 				lastError = String(startResponse.error);
+				// The next poll finds the peer that another wallet has connected
+				// meanwhile. The next candidate would take it from that wallet.
+				if (startResponse.siblingConnected) break;
 				continue;
 			}
 			// disconnect() may have landed during the dial. It released this
@@ -925,6 +948,7 @@ export class Electrum {
 	): Promise<{
 		error: unknown;
 		teardownRefused?: boolean;
+		siblingConnected?: boolean;
 	}> {
 		const teardown = await this.stopPeerIfServerChanged(
 			server,
@@ -940,26 +964,31 @@ export class Electrum {
 		const tooLong = new Promise<undefined>((resolve) => {
 			timer = setTimeout(() => resolve(undefined), this.dialTimeoutMs);
 		});
-		const startResponse = await Promise.race([
-			electrum.start({
-				clientName: 'beignet',
-				protocolVersion: '1.4',
-				network: electrumNetwork,
-				net: this.net,
-				tls: this.tls,
-				customPeers: [server]
-			}),
-			tooLong
-		]).finally(() => clearTimeout(timer));
+		const before = electrumClients.mainClient[electrumNetwork];
+		const dial = electrum.start({
+			clientName: 'beignet',
+			protocolVersion: '1.4',
+			network: electrumNetwork,
+			net: this.net,
+			tls: this.tls,
+			customPeers: [server]
+		});
+		// start() has put this dial's client in place by now.
+		const built = electrumClients.mainClient[electrumNetwork];
+		const startResponse = await Promise.race([dial, tooLong]).finally(() =>
+			clearTimeout(timer)
+		);
+		// The client of a dial that failed is closed, and no other: a stop()
+		// closes whatever client the network has by now, and that can be the one
+		// of another wallet of this process. The closed one stays in its place,
+		// as after a refused dial: where there is none, the client's helpers
+		// dial a random public server.
+		if (built !== before && startResponse?.error !== false) built.close();
 		if (startResponse) return { error: startResponse.error };
-		// The client this dial built is closed, and that is awaited: the end of a
-		// stop clears the network's client, which by then could be the next
-		// dial's. A peer here is another wallet's of this process, connected
-		// meanwhile, and stays.
-		if (!electrum.getConnectedPeer(electrumNetwork)?.host) {
-			await electrum.stop({ network: electrumNetwork });
-		}
-		return { error: 'The Electrum server did not answer.' };
+		return {
+			error: 'The Electrum server did not answer.',
+			siblingConnected: this.isOurPeer(electrumNetwork)
+		};
 	}
 
 	/**
@@ -1234,6 +1263,12 @@ export class Electrum {
 		return `${server.host}|${server.protocol}|${port}`;
 	}
 
+	private serverKeys(servers?: TServer | TServer[]): string {
+		return toServerList(servers)
+			.map((server) => this.serverKey(server))
+			.join();
+	}
+
 	private recordServerFailure(server: TServer): void {
 		const key = this.serverKey(server);
 		const failure = this._serverFailures.get(key);
@@ -1335,15 +1370,15 @@ export class Electrum {
 	 * silently connect to a default peer and the health check would report a
 	 * live connection forever with zero script hashes subscribed to it.
 	 */
-	private isOurPeer(): boolean {
-		const peer = electrum.getConnectedPeer(this.electrumNetwork);
+	private isOurPeer(network = this.electrumNetwork): boolean {
+		const peer = electrum.getConnectedPeer(network);
 		if (!peer?.host) return false;
 		const key = `${peer.host}|${peer.protocol}|${peer.port}`;
 		// Any instance in this process, not only this one: there is a single
 		// client per network, so a sibling may have moved it to a server from
 		// its own list, and that client is still the one carrying the shared
 		// router's subscriptions. Only a peer nobody here chose is a stray dial.
-		return isConnectedServer(this.electrumNetwork, key);
+		return isConnectedServer(network, key);
 	}
 
 	/**

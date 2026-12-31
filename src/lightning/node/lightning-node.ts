@@ -4434,6 +4434,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			.then(() => {
 				this.releaseAdoptedFirstReadHolds();
 				this.settleRestoredFundingsRead();
+				// A start by hand took this one over, and can still fail.
+				if (!this.chainWatcherRestart && this.chainWatcher?.state !== 'running')
+					this.restartChainWatcherLater(1);
 			});
 	}
 
@@ -4446,8 +4449,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			() => {
 				this.chainWatcherRestart = null;
 				const state = this.chainWatcher?.state;
-				// A start made by hand has worked.
-				if (this._destroyed || state === 'running') return;
+				if (this._destroyed) return;
+				if (state === 'running') {
+					// A start made by hand has worked, or the node's own failed
+					// only in a later step.
+					if (this.chainWatcherFailures) this.chainWatcherStartedLate();
+					return;
+				}
 				// One is under way, and can fail as well.
 				if (state === 'starting') {
 					this.restartChainWatcherLater(looks + 1);

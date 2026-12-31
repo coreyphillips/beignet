@@ -280,6 +280,8 @@ describe('A chain watcher whose start failed', () => {
 			});
 		const said = n.startChainWatcher().catch((err: Error) => err.message);
 		await clock.tickAsync(29 * SECOND);
+		// The node's own waits for it, and runs none of its later steps.
+		expect(s.monitors).to.equal(0);
 		s.subscribeToHeaders = subscribeToHeaders;
 		await clock.tickAsync(1 * SECOND);
 		expect(await said).to.equal('no answer');
@@ -287,6 +289,58 @@ describe('A chain watcher whose start failed', () => {
 		await clock.tickAsync(1 * SECOND);
 		expect(s.asked).to.deep.equal([0, 35]);
 		expect(height(n)).to.equal(700);
+	});
+
+	it("a start made by hand that takes over from the node's own, and fails, is followed by another", async () => {
+		const s = stub(2);
+		const n = open(s);
+		await clock.tickAsync(1 * SECOND);
+		// The node's own renews the coins of its claims before it asks the
+		// server, and that takes ten seconds here.
+		const own = n as unknown as {
+			fundingProvider: object;
+			profilePaymentsOn(): boolean;
+			profileClaimSelections(): object[];
+			renewProfileClaimCoins(): Promise<void>;
+		};
+		own.fundingProvider = {};
+		own.profilePaymentsOn = (): boolean => true;
+		own.profileClaimSelections = (): object[] => [{}];
+		own.renewProfileClaimCoins = (): Promise<void> =>
+			new Promise((resolve) => setTimeout(resolve, 10 * SECOND));
+		await clock.tickAsync(5 * SECOND);
+		own.profilePaymentsOn = (): boolean => false;
+		const said = await n.startChainWatcher().catch((err: Error) => err.message);
+		expect(said).to.match(/no answer/);
+		expect(s.asked).to.deep.equal([0, 6]);
+		await clock.tickAsync(60 * SECOND);
+		// Five seconds after the one that was overtaken has ended.
+		expect(s.asked).to.deep.equal([0, 6, 20]);
+		expect(height(n)).to.equal(700);
+		expect(s.monitors).to.equal(1);
+	});
+
+	it("a start that fails in a step after the watcher's own is made once", async () => {
+		const s = stub(0);
+		const n = open(s);
+		(
+			n as unknown as { retryPendingFundingBroadcasts(): void }
+		).retryPendingFundingBroadcasts = (): void => {
+			throw new Error('a later step');
+		};
+		const id = crypto.randomBytes(32);
+		await clock.tickAsync(1 * SECOND);
+		expect(errors).to.deep.equal(['CHAIN_WATCHER_START_FAILED']);
+		expect(height(n)).to.equal(700);
+		await clock.tickAsync(5 * SECOND);
+		expect(logs).to.deep.equal([
+			{ action: 'watcher_started_late', data: { failures: 1 } }
+		]);
+		expect(
+			await n.importEarlierSignature(id, {} as never)
+		).to.not.have.property('code', 'FUNDINGS_UNREAD');
+		await clock.tickAsync(300 * SECOND);
+		expect(s.asked).to.deep.equal([0]);
 	});
 
 	it('of two starts at once, the one that the server answers ends the waiting', async () => {
