@@ -519,7 +519,8 @@ export function resolveConfig(cliFlags: Partial<BeignetConfig>): BeignetConfig {
 		assetSpliceRecovery:
 			cliFlags.assetSpliceRecovery ?? file.assetSpliceRecovery,
 		assetConversion: cliFlags.assetConversion ?? file.assetConversion,
-		// For tests on regtest: from the file only, with no flag and no variable.
+		// Both from the file only, with no flag and no variable.
+		finalChannelPeers: file.finalChannelPeers,
 		mainnetRulesOnRegtest: file.mainnetRulesOnRegtest,
 		preferAnchors:
 			cliFlags.preferAnchors ??

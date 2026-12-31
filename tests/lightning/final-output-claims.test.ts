@@ -20,6 +20,7 @@ import {
 	finalOpeningOutputClaims
 } from '../../src/lightning/chain/final-output-claims';
 import { buildTaprootSecondLevelOutput } from '../../src/lightning/script/commitment-taproot';
+import { named } from './helpers/final-network';
 import { alice, bob, signingFixture } from './helpers/final-opening-signing';
 
 function fixture(
@@ -115,7 +116,7 @@ function fixture(
 		view = owner === 'local' ? local.v : remote.v;
 	const runtime = {
 		root: alice.root,
-		storage: {
+		storage: named({
 			canUpdateFinalCommitments: true,
 			loadMetadata: () => (older ? '{}' : null),
 			loadFinalOpeningSession: () => ({ channelKeyIndex: alice.index }),
@@ -127,7 +128,7 @@ function fixture(
 				terms,
 				preimages: [preimage]
 			})
-		}
+		})
 	} as unknown as IFinalOpeningRuntime;
 	const destination = Buffer.from('0014' + 'ac'.repeat(20), 'hex');
 	const trimmed: bigint[] = [];

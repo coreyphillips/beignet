@@ -21,8 +21,8 @@ import {
 	encodeAcceptChannel2Message
 } from '../../src/lightning/message/dual-funding';
 import { MessageType } from '../../src/lightning/message/types';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { generateFinalGeneration } from './helpers/final-generation';
 import { alice, bob } from './helpers/final-opening-signing';
 
 function terms(deadline: number) {
@@ -73,9 +73,9 @@ function terms(deadline: number) {
 
 describe('Offline asset opening terms', () => {
 	let dir: string, db: SqliteStorage;
-	let fresh: ReturnType<typeof generateFinalDaemonWallet>;
+	let fresh: ReturnType<typeof generateFinalGeneration>;
 	beforeEach(() => {
-		fresh = generateFinalDaemonWallet(false, true);
+		fresh = generateFinalGeneration(3);
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asset-opening-terms-'));
 		db = SqliteStorage.createFinalWallet(
 			path.join(dir, 'wallet.db'),

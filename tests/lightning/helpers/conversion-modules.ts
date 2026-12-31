@@ -11,6 +11,7 @@ import type {
 	IAssetConversionContext,
 	IAssetConversionTerms
 } from '../../../src/lightning/channel';
+import type { IFinalWalletNetwork } from '../../../src/lightning/storage/final-wallet-network';
 
 type TermsModule =
 	typeof import('../../../src/lightning/channel/asset-conversion-terms');
@@ -221,7 +222,8 @@ export interface IConversionLayoutExpectation {
 interface LayoutModule {
 	checkConversionLayout(
 		layout: IConversionLayout,
-		expectation: IConversionLayoutExpectation
+		expectation: IConversionLayoutExpectation,
+		network: IFinalWalletNetwork
 	): unknown;
 	assetConversionLayoutDigest(layout: IConversionLayout): Buffer;
 	/**

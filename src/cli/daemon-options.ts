@@ -51,6 +51,7 @@ export function daemonOptions(
 		assetSplice: config.assetSplice,
 		assetSpliceRecovery: config.assetSpliceRecovery,
 		assetConversion: config.assetConversion,
+		finalChannelPeers: config.finalChannelPeers,
 		mainnetRulesOnRegtest: config.mainnetRulesOnRegtest,
 		largeChannels: config.largeChannels,
 		apiToken: config.apiToken,

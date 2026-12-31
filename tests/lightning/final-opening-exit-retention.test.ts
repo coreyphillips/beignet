@@ -9,8 +9,8 @@ import {
 	deriveChannelKeys
 } from '../../src/lightning/keys/wallet-keys';
 import { generateFromSeed, MAX_INDEX } from '../../src/lightning/keys/shachain';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { generateFinalGeneration } from './helpers/final-generation';
 import { alice, bob, signingFixture } from './helpers/final-opening-signing';
 
 describe('Enrolled daemon retains an enforceable exit', () => {
@@ -24,7 +24,7 @@ describe('Enrolled daemon retains an enforceable exit', () => {
 				);
 				const file = path.join(dir, 'wallet.db');
 				const snapshot = path.join(dir, 'before-exit.db');
-				const enrolled = generateFinalDaemonWallet();
+				const enrolled = generateFinalGeneration(1);
 				const root = bip32RootFromSeed(mnemonicToSeedSync(enrolled.mnemonic));
 				const keys = deriveChannelKeys(root, 1, 7);
 				const bp = keys.channelBasepoints;

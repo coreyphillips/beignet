@@ -32,6 +32,7 @@ import {
 	isStorageTransactionActive,
 	withStorageTransaction
 } from '../lightning/storage/transaction';
+import { markFinalView } from '../lightning/storage/final-wallet-network';
 import { BeignetError } from './errors';
 
 /**
@@ -198,8 +199,9 @@ export interface IExtensionAttachment {
 	 * before it restores its stored channels, so before any hook of
 	 * `auxiliaryChannels` can be called, outside any storage transaction and
 	 * before any start(). The node has restored and started nothing yet, so
-	 * keep it and ask nothing of it here but canProveBlocks(). Synchronous; a
-	 * promise it returns is not waited for.
+	 * keep it and ask nothing of it here but canProveBlocks() and getNodeInfo(),
+	 * for the network and the node's own ID. Synchronous; a promise it returns
+	 * is not waited for.
 	 */
 	bind?(node: LightningNode): void;
 	/** Runs once the node is built and serving. */
@@ -820,6 +822,7 @@ export class ExtensionHost {
 			};
 			let attachment: IExtensionAttachment | undefined;
 			try {
+				markFinalView(build.storage(), view.storage);
 				attachment = await this.boundedAttach(extension, context);
 				if (!open || pass !== this.pass) {
 					// Torn down while attach() was still running, or a shutdown

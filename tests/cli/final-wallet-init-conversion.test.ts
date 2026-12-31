@@ -20,6 +20,7 @@ import type { BeignetConfig } from '../../src/cli/types';
 import { deriveLightningKeysFromSeed } from '../../src/lightning/keys/wallet-keys';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { generateFinalGeneration } from '../lightning/helpers/final-generation';
+import { fixtureRecord } from '../lightning/helpers/final-network';
 import { assertDistCliFresh, DIST_CLI } from './helpers/dist-cli';
 
 type Interruption = 'kill-signer';
@@ -44,18 +45,34 @@ fs.linkSync = function(from, to) {
 };
 `;
 
-type Provision = (
+const provision = (
 	configFile: string,
 	config: BeignetConfig,
 	fallbackDir: (words: string) => string,
 	makeConfig: (words: string, dataDir: string) => BeignetConfig,
-	...flags: boolean[]
-) => BeignetConfig;
-const provision = provisionFinalConfig as Provision;
-const bindingFor = finalWalletBinding as (
+	updates: boolean,
+	assets: boolean,
+	splice: boolean,
+	recovery: boolean,
+	conversion = false
+): BeignetConfig =>
+	provisionFinalConfig(
+		configFile,
+		config,
+		fallbackDir,
+		makeConfig,
+		updates,
+		assets,
+		splice,
+		recovery,
+		conversion,
+		fixtureRecord()
+	);
+const bindingFor = (
 	words: string,
-	generation: number
-) => ReturnType<typeof finalWalletBinding>;
+	generation: 5 | 6
+): ReturnType<typeof finalWalletBinding> =>
+	finalWalletBinding(words, generation, fixtureRecord());
 
 describe('Asset conversion wallet CLI initialization (#2151 step 1, item 2)', function () {
 	this.timeout(150000);

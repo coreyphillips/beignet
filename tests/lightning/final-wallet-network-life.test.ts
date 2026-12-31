@@ -16,6 +16,7 @@ import { expect } from 'chai';
 import { finalWalletBinding } from '../../src/cli/final-wallet-init';
 import { finalWalletIdentity } from '../../src/lightning/storage/final-wallet-format';
 import { itLivesOn } from './helpers/final-life';
+import { fixtureRecord } from './helpers/final-network';
 
 const FILE = path.join(
 	__dirname,
@@ -43,7 +44,10 @@ describe('A regtest wallet keeps the bytes of its whole life', function () {
 		expectGolden(
 			this.test!.title,
 			([1, 2, 3, 4, 5, 6] as const).map((generation): string =>
-				finalWalletIdentity('regtest.db', finalWalletBinding(WORDS, generation))
+				finalWalletIdentity(
+					'regtest.db',
+					finalWalletBinding(WORDS, generation, fixtureRecord())
+				)
 			)
 		);
 	});

@@ -46,6 +46,8 @@ export interface IReadyPairTerms {
 	 * The opener funds the rest of the 140 000, from its own input.
 	 */
 	acceptorSats?: number;
+	/** Opt-in: what the opener funds on top of that, so the channel holds as much more. */
+	moreSats?: number;
 }
 function openingWithChange(
 	alice: Side,
@@ -73,12 +75,14 @@ function openingWithChange(
 		overrides.acceptorSats === undefined
 			? 0
 			: candidate.remoteContributionSats - overrides.acceptorSats;
-	candidate.localContributionSats += moved;
+	const more = overrides.moreSats ?? 0;
+	candidate.localContributionSats += moved + more;
 	candidate.remoteContributionSats -= moved;
+	funding.outs[candidate.fundingOutputIndex].value += more;
 	for (const [i, input] of candidate.inputs.entries()) {
 		const prev = Transaction.fromHex(input.prevTxHex);
 		prev.outs[0].script = scripts[i];
-		prev.outs[0].value += i === 1 ? 110_030 - moved : 70 + moved;
+		prev.outs[0].value += i === 1 ? 110_030 - moved : 70 + moved + more;
 		input.prevTxHex = prev.toHex();
 		funding.ins[i].hash = prev.getHash();
 	}

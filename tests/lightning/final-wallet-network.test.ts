@@ -11,6 +11,7 @@ import { mnemonicToSeedSync } from 'bip39';
 import { networks } from 'bitcoinjs-lib';
 import { BeignetNode } from '../../src/cli/beignet-node';
 import { ElectrumBackend } from '../../src/lightning/chain/electrum-backend';
+import { AUXILIARY_CHANNELS_API } from '../../src/lightning/channel/auxiliary-api';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { Network } from '../../src/lightning/invoice/types';
 import {
@@ -60,6 +61,10 @@ const FACTS: Record<
 		floor?: number;
 		/** What an asset channel's way out may take of the wallet's coins, in sats. */
 		caps?: { claim: number; payment: number; channel: number };
+		/** The most sats a final channel holds under mainnet's rules. */
+		most?: number;
+		/** Whether a channel opens with an asset in it. */
+		assetOpenings?: true;
 	}
 > = {
 	regtest: {
@@ -70,7 +75,9 @@ const FACTS: Record<
 		electrum: 'bitcoinRegtest',
 		addresses: networks.regtest,
 		floor: 0x207fffff,
-		caps: { claim: 25_000, payment: 15_000, channel: 265_000 }
+		caps: { claim: 25_000, payment: 15_000, channel: 265_000 },
+		most: 1_000_000,
+		assetOpenings: true
 	},
 	mainnet: {
 		network: Network.MAINNET,
@@ -80,7 +87,8 @@ const FACTS: Record<
 		electrum: 'bitcoin',
 		addresses: networks.bitcoin,
 		floor: 0x1711c6d0,
-		caps: { claim: 25_000, payment: 15_000, channel: 265_000 }
+		caps: { claim: 25_000, payment: 15_000, channel: 265_000 },
+		most: 1_000_000
 	},
 	testnet: {
 		network: Network.TESTNET,
@@ -135,7 +143,8 @@ describe('The network of a final wallet', function () {
 		const { finalNetworkNamed } = records();
 		for (const name of NAMES) {
 			const record = finalNetworkNamed(name)!;
-			const { chainHash, electrum, floor, caps, ...same } = FACTS[name];
+			const { chainHash, electrum, floor, caps, most, assetOpenings, ...same } =
+				FACTS[name];
 			expect(
 				{ ...record, chainHash: record.chainHash.toString('hex') },
 				name
@@ -145,12 +154,107 @@ describe('The network of a final wallet', function () {
 				chainHash,
 				electrumNetwork: electrum,
 				...(floor && { headerFloor: floor }),
-				...(caps && { assetFeeCaps: caps })
+				...(caps && { assetFeeCaps: caps }),
+				...(most && { channelCap: most }),
+				...(assetOpenings && { directAssetOpenings: true })
 			});
 			expect(Object.isFrozen(record), name).to.equal(true);
 		}
 		for (const name of ['bitcoin', 'Regtest', '', undefined])
 			expect(finalNetworkNamed(name), String(name)).to.equal(undefined);
+	});
+
+	it('caps a channel under the rules of mainnet alone, and never keeps one from shrinking', (): void => {
+		const { finalCapacityRefusal, finalChannelRoom, finalNetworkNamed } =
+			records();
+		const stores = (name: FixtureNetworkName): SqliteStorage[] =>
+			[0, 1].map((n): SqliteStorage => {
+				const { binding } = generateFinalGeneration(6, finalNetworkNamed(name));
+				const file = path.join(s.dir(), `${n}.db`);
+				const store = SqliteStorage.createFinalWallet(file, binding);
+				s.closing((): void => store.close());
+				return store;
+			});
+		const undo = enterNetwork('mainnet');
+		try {
+			const [mainnet] = stores('mainnet');
+			const [free, held] = stores('regtest');
+			records().turnOnMainnetRules(held);
+			const refused = (sats: bigint): string =>
+				`A final channel holds at most 1000000 sats, and this one would hold ${sats}`;
+			const cases: [capacity: bigint, now: bigint, refusal: boolean][] = [
+				[1n, 0n, false],
+				[1_000_000n, 0n, false],
+				[1_000_001n, 0n, true],
+				[1_000_000n, 999_999n, false],
+				[1_000_001n, 1_000_000n, true],
+				// One that holds more already.
+				[1_100_000n, 1_200_000n, false],
+				[1_200_000n, 1_200_000n, false],
+				[1_200_001n, 1_200_000n, true]
+			];
+			for (const [capacity, now, refusal] of cases) {
+				const at = `${capacity} from ${now}`;
+				for (const store of [mainnet, held])
+					expect(finalCapacityRefusal(store, capacity, now), at).to.equal(
+						refusal ? refused(capacity) : null
+					);
+				expect(finalCapacityRefusal(free, capacity, now), at).to.equal(null);
+			}
+			expect(finalCapacityRefusal(mainnet, 1_000_001n)).to.equal(
+				refused(1_000_001n)
+			);
+			for (const store of [mainnet, held])
+				expect(
+					[0n, 1n, 999_999n, 1_000_000n, 1_200_000n].map((now) =>
+						finalChannelRoom(store, now)
+					)
+				).to.deep.equal([1_000_000n, 999_999n, 1n, 0n, 0n]);
+			expect(finalChannelRoom(free, 1n)).to.equal(undefined);
+		} finally {
+			undo();
+		}
+	});
+
+	it('asks whoever makes a wallet to accept the loss everywhere but on regtest', (): void => {
+		const { asksForConsent, finalNetworkNamed } = records();
+		expect(
+			NAMES.filter((name): boolean => asksForConsent(finalNetworkNamed(name)!))
+		).to.deep.equal(SHUT);
+	});
+
+	it('marks a view of a store like the store, and one of an ordinary store with nothing', (): void => {
+		const { finalNetworkOf, markFinalView, turnOnMainnetRules } = records();
+		const { underMainnetRules } = records();
+		const [free, held] = [0, 1].map((n): SqliteStorage => {
+			const { binding } = generateFinalGeneration(6);
+			const file = path.join(s.dir(), `${n}.db`);
+			const store = SqliteStorage.createFinalWallet(file, binding);
+			s.closing((): void => store.close());
+			return store;
+		});
+		turnOnMainnetRules(held);
+		const ordinary = new SqliteStorage(':memory:');
+		s.closing((): void => ordinary.close());
+		const views = [free, held, ordinary].map((store): object => {
+			const view = {};
+			markFinalView(store, view);
+			return view;
+		});
+		const undo = enterNetwork('mainnet');
+		try {
+			expect(finalNetworkOf(views[0]).name).to.equal('regtest');
+			expect(finalNetworkOf(views[1]).name).to.equal('regtest');
+			expect(views.slice(0, 2).map(underMainnetRules)).to.deep.equal([
+				false,
+				true
+			]);
+			expect((): unknown => finalNetworkOf(views[2])).to.throw(
+				'No final wallet identity names a network here'
+			);
+		} finally {
+			undo();
+		}
 	});
 
 	it('gives keys under its own coin type only', (): void => {
@@ -385,6 +489,26 @@ describe('The gate of final wallets', function () {
 					}),
 				`generation ${generation}`
 			).to.throw('Invalid final wallet network');
+	});
+
+	it('is named to a host only while it is open', (): void => {
+		const named = (): boolean =>
+			AUXILIARY_CHANNELS_API.surfaces.includes('mainnetFinalWallets:v1');
+		const others = (): string[] =>
+			AUXILIARY_CHANNELS_API.surfaces.filter(
+				(name): boolean => name !== 'mainnetFinalWallets:v1'
+			);
+		const shut = others();
+		expect(named()).to.equal(false);
+		const undo = enterNetwork('mainnet');
+		try {
+			expect(named()).to.equal(true);
+			expect(others()).to.deep.equal(shut);
+			expect(Object.isFrozen(AUXILIARY_CHANNELS_API.surfaces)).to.equal(true);
+		} finally {
+			undo();
+		}
+		expect(named()).to.equal(false);
 	});
 
 	it('admits mainnet for generation 6 alone once the constant is on, and testnet and signet never', (): void => {

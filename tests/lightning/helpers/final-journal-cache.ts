@@ -32,8 +32,8 @@ import type {
 } from '../../../src/lightning/storage/final-device-journal';
 import { FinalOpeningAuthority } from '../../../src/lightning/storage/final-opening-authority';
 import type { IFinalWalletBinding } from '../../../src/lightning/storage/final-wallet-format';
-import { generateFinalDaemonWallet } from '../../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
+import { generateFinalGeneration } from './final-generation';
 import { bob, boundParticipant, signingFixture } from './final-opening-signing';
 
 /** The store's private members these helpers and cases reach. */
@@ -78,13 +78,7 @@ export function openedAssetStore(
 	file: string,
 	generation: 5 | 6
 ): IOpenedAssetStore {
-	const { binding, mnemonic } = generateFinalDaemonWallet(
-		false,
-		false,
-		false,
-		generation === 5,
-		generation === 6
-	);
+	const { binding, mnemonic } = generateFinalGeneration(generation);
 	const store = SqliteStorage.createFinalWallet(file, binding);
 	const alice = boundParticipant(
 		bip32RootFromSeed(mnemonicToSeedSync(mnemonic)),

@@ -23,6 +23,7 @@ import {
 	verifyAssetSpliceCandidate,
 	type IAssetSpliceLayout
 } from '../../src/lightning/channel/asset-splice-manifest';
+import { fixtureRecord, named } from './helpers/final-network';
 
 const hash = (n: number) => Buffer.alloc(32, n);
 const key = (n: number) => getPublicKey(hash(n));
@@ -289,7 +290,8 @@ describe('Asset splice manifests', () => {
 			},
 			l.init,
 			l.ack,
-			blobs
+			blobs,
+			fixtureRecord()
 		);
 		async function rejected(action: () => Promise<unknown>) {
 			const result = await action().then(
@@ -326,7 +328,7 @@ describe('Asset splice manifests', () => {
 		};
 		const journal = () => {
 			const records: unknown[] = [];
-			return {
+			return named({
 				readAssetSpliceJournal: () => ({
 					records,
 					sequence: records.length,
@@ -340,7 +342,7 @@ describe('Asset splice manifests', () => {
 					expect(head.sequence).to.equal(records.length);
 					records.push(entry);
 				}
-			} as unknown as SqliteStorage;
+			}) as unknown as SqliteStorage;
 		};
 		const wire: { side: number; raw: Buffer }[] = [];
 		const stores = [journal(), journal()];

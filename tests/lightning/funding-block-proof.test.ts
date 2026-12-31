@@ -18,7 +18,7 @@ import {
 	turnOnMainnetRules
 } from '../../src/lightning/storage/final-wallet-network';
 import { HeaderChain } from './helpers/conversion-two-exits';
-import { enterNetwork } from './helpers/final-network';
+import { enterNetwork, named } from './helpers/final-network';
 import {
 	altered,
 	FundingServer,
@@ -85,7 +85,7 @@ function underRules(depth: number): {
 	chain.include(TX, HEIGHT, HEIGHT + depth);
 	const server = new FundingServer(chain);
 	const wallet = new Wallet(server);
-	turnOnMainnetRules(wallet.backend);
+	turnOnMainnetRules(named(wallet.backend));
 	return { chain, server, wallet };
 }
 
@@ -826,7 +826,7 @@ describe('The proof of a funding under the rules for real blocks', function () {
 			chain.extend(HEIGHT + 302);
 			const server = new FundingServer(chain);
 			const wallet = new Wallet(server);
-			turnOnMainnetRules(wallet.backend);
+			turnOnMainnetRules(named(wallet.backend));
 			const round = async (of = heights): Promise<number> => {
 				const ends = await Promise.all(
 					of.map((h) =>

@@ -3,14 +3,14 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
+import { generateFinalGeneration } from './helpers/final-generation';
 
 describe('Asset opening stage journal', () => {
 	it('pins packet bytes and signing reservations across restart on the original device', async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asset-open-stage-'));
 		const file = path.join(dir, 'original.db'),
 			copy = path.join(dir, 'copy.db');
-		const { binding } = generateFinalDaemonWallet(false, true);
+		const { binding } = generateFinalGeneration(3);
 		const id = '6b'.repeat(32);
 		let db = SqliteStorage.createFinalWallet(file, binding);
 		try {
@@ -68,7 +68,7 @@ describe('Asset opening stage journal', () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asset-open-retire-'));
 		const file = path.join(dir, 'wallet.db'),
 			before = path.join(dir, 'before.db');
-		const { binding } = generateFinalDaemonWallet(false, true),
+		const { binding } = generateFinalGeneration(3),
 			id = '37'.repeat(32);
 		let db = SqliteStorage.createFinalWallet(file, binding);
 		try {

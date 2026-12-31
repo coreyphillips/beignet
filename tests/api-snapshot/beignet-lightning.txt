@@ -481,6 +481,7 @@ property ParentView.stateNumber: bigint
 property ParentView.walletGeneration: 4 | 5
 unexported type PeerState = 'disconnected' | 'connecting' | 'handshaking' | 'init' | 'ready' | 'closing'
 unexported type Prevouts = { scripts: Buffer[]; values: bigint[]; }
+unexported const SURFACES: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "finalProviderRequired:v1", "proveBlocks:v1", "mainnetFinalWallets:v1", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]
 unexported type SeedDerivedNodeConfigKey = 'nodePrivateKey' | 'channelBasepoints' | 'perCommitmentSeed' | 'fundingPrivkey' | 'htlcBasepointSecret' | 'revocationBasepointSecret' | 'paymentBasepointSecret' | 'delayedPaymentBasepointSecret'
 unexported type SerializedCustomRecords = [ string, string ][]
 unexported type SubmarineSwapEventName = 'swap:created' | 'swap:funding-seen' | 'swap:funded' | 'swap:funding-lost' | 'swap:paying' | 'swap:payment-unresolved' | 'swap:preimage' | 'swap:claim-broadcast' | 'swap:claim-confirmed' | 'swap:payment-failed' | 'swap:exposed' | 'swap:cancelled' | 'swap:failed'
@@ -1444,7 +1445,7 @@ function chain.signP2wpkhInput(tx: bitcoinjs-lib#Transaction, inputIndex: number
 function chain.signSweepInput(tx: bitcoinjs-lib#Transaction, inputIndex: number, witnessScript: Buffer, value: number, privateKey: Buffer, sighashType?: number): Buffer
 function chain.sweepVbytes(witness: readonly Buffer[], destinationScript: Buffer): number
 namespace channel
-const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; surfaces: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "finalProviderRequired:v1", "proveBlocks:v1", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]; declared: readonly [ "assetClose:v1" ]; }>
+const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; readonly surfaces: readonly ("getFixedOutputFeeStatus" | "queryAuxiliaryRoute" | "getAuxiliaryPaymentHtlcs" | "valueIncomingHtlc:three-outcome" | "sendPaymentToRoute:assetPayment" | "onHtlcResolved:htlcId" | "fundAuxiliaryChannel:unsigned" | "onFundingSigned" | "abandonAuxiliaryOpen" | "IChannelInfo.auxiliary" | "setAuxiliaryPaymentGate" | "getChannelMonitorState" | "IPaymentInfo.auxiliary" | "IPaymentInfo.auxiliaryValueMsat" | "IInvoiceInfo.auxiliary" | "IAuxiliaryChannelInfo.undeliveredOutcomes" | "onHtlcResolved:never-sent" | "IPaymentInfo.unresolved" | "IHoldInvoiceStateEvent.auxiliary" | "prepareForward" | "getFixedOutputFeeStatus:splitCoins" | "getFixedOutputFeeStatus:reserve" | "requireFeeCoinsToSettle" | "onForwardLegResolved:quote" | "IForwardingEvent.auxiliary" | "setAuxiliaryForwardGate" | "receiveInParts" | "sendInParts" | "createInvoice:assetInvoice" | "finalProviderRequired:v1" | "proveBlocks:v1" | "mainnetFinalWallets:v1" | "dualFunding:v1" | "assetSplice:v1" | "assetSpliceRecovery:v1" | "assetSplicePayments:v1" | "assetConversion:v1")[]; declared: readonly [ "assetClose:v1" ]; }>
 const channel.AUXILIARY_CHANNEL_DUST_LIMIT = 354n
 const channel.AUXILIARY_CLOSE_ASSET_OUTPUT_MINIMUM = 330n
 type channel.AssetOpenPair<T> = readonly [ initiator: T, acceptor: T ]
@@ -1455,7 +1456,7 @@ constructor channel.AuxiliaryChannelUnsupportedError(channelId: string, operatio
 readonly property channel.AuxiliaryChannelUnsupportedError.channelId: string
 readonly property channel.AuxiliaryChannelUnsupportedError.operation: channel.AuxiliaryUnsupportedOperation
 type channel.AuxiliaryChannelsDeclared = (typeof channel.AUXILIARY_CHANNELS_API.declared)[number]
-type channel.AuxiliaryChannelsSurface = (typeof channel.AUXILIARY_CHANNELS_API.surfaces)[number]
+type channel.AuxiliaryChannelsSurface = (typeof SURFACES)[number]
 class channel.AuxiliaryOpenError extends beignet#CodedError<channel.AuxiliaryOpenErrorCode>
 constructor channel.AuxiliaryOpenError(code: channel.AuxiliaryOpenErrorCode, channelId: Buffer, message: string)
 readonly property channel.AuxiliaryOpenError.channelId: string
@@ -1884,6 +1885,7 @@ method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
 method channel.ChannelManager.finalAssetHtlcs(id: string): readonly { amountMsat: string; }[]
+method channel.ChannelManager.finalCapacityLimit(capacity: bigint, now?: bigint): string | null
 method channel.ChannelManager.finalCloseHeight(id: string): number | undefined
 method channel.ChannelManager.finalCoinsFree(id: string): boolean
 method channel.ChannelManager.finalEndings(id: string, outpoint: string): bitcoinjs-lib#Transaction[]
@@ -1895,6 +1897,7 @@ method channel.ChannelManager.finalFundingInputs(id: string, txid: string): IFun
 method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
 method channel.ChannelManager.finalOpeningInfo(id?: Buffer): node.IChannelInfo[]
+method channel.ChannelManager.finalOpeningLimit(peer: string, type: Buffer): string | null
 method channel.ChannelManager.finalOpeningPeers(): string[]
 method channel.ChannelManager.finalReceivedHtlc(id: Buffer, htlcId: bigint, marked?: boolean): channel.IHtlcEntry | undefined
 method channel.ChannelManager.finalRemoteHtlcMinimum(id: Buffer): bigint
@@ -1903,6 +1906,7 @@ method channel.ChannelManager.finalRules(): boolean
 method channel.ChannelManager.finalSpliceDust(id: string): bigint
 method channel.ChannelManager.finalSpliceParent(id: string, txid: string): IFinalFundingReference | undefined
 method channel.ChannelManager.finalSpliceQuiescent(id: string): boolean
+method channel.ChannelManager.finalSpliceRoom(channelId: Buffer): bigint | undefined
 method channel.ChannelManager.finalUpdateStatus(id: string, marked?: boolean): ReturnType<beignet/lightning/sqlite#SqliteStorage['loadFinalUpdateStatus']>
 method channel.ChannelManager.fixedOutputFeeNeed(): { spends: number; revoked: number; }
 method channel.ChannelManager.fixedOutputFeesWaiting(): boolean
@@ -3018,6 +3022,7 @@ property channel.IChannelManagerConfig.conversionFeerateEstimate?: () => Promise
 property channel.IChannelManagerConfig.delayedPaymentBasepointSecret?: Buffer
 property channel.IChannelManagerConfig.durabilityBarrier?: channel.IWireDurabilityBarrier
 property channel.IChannelManagerConfig.fforVoucherLookup?: (paymentHash: string) => ffor.IFforVoucherArchive | undefined
+property channel.IChannelManagerConfig.finalChannelPeers?: ReadonlySet<string>
 property channel.IChannelManagerConfig.finalOpening?: IFinalOpeningRuntime
 property channel.IChannelManagerConfig.finalOpeningNegotiated?: (peerPubkey: string, channelType: Buffer) => boolean
 property channel.IChannelManagerConfig.finalPaymentLimit?: (channelId: string, payment: IFinalDeadlinePayment) => number | null
@@ -7253,6 +7258,7 @@ property node.INodeConfig.fforConcurrent?: { enabled: boolean; }
 property node.INodeConfig.fforIssuer?: ffor.IFforIssuerConfig
 property node.INodeConfig.fforSettle?: ffor.IFforSettlePolicy
 property node.INodeConfig.fforWitness?: ffor.IFforWitnessConfig
+property node.INodeConfig.finalChannelPeers?: string[]
 property node.INodeConfig.forwarding?: { enabled?: boolean; cltvDelta?: number; feeBaseMsat?: number; feePropMillionths?: number; policyGraceMs?: number; }
 property node.INodeConfig.forwardingCltvDelta?: number
 property node.INodeConfig.forwardingEnabled?: boolean

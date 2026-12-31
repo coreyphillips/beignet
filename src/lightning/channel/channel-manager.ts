@@ -96,7 +96,9 @@ import { FinalSpliceTransport } from './final-splice-transport';
 import type { FinalSplicePlan } from './final-splice-session';
 import type { IFinalFundingReference } from './final-splice-candidate';
 import {
+	finalCapacityRefusal,
 	finalChannelKeys,
+	finalChannelRoom,
 	finalNetworkOf,
 	mostAssetPayments,
 	underMainnetRules
@@ -670,6 +672,11 @@ export interface IChannelManagerConfig {
 	finalOpening?: IFinalOpeningRuntime;
 	getFinalPreviousTransaction?: (displayTxid: string) => Promise<Buffer>;
 	finalOpeningNegotiated?: (peerPubkey: string, channelType: Buffer) => boolean;
+	/**
+	 * Set for a conversion wallet under mainnet's rules without a host: the
+	 * only peers a plain final channel opens with, by either side.
+	 */
+	finalChannelPeers?: ReadonlySet<string>;
 	/**
 	 * Where each batch's PERSIST_STATE commits before the sends it authorizes
 	 * leave (Recovery Protocol 5.1). Required, and the constructor throws
@@ -13602,6 +13609,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		if (typeRefusal) {
 			throw new Error(`Cannot open a dual-funded (v2) channel: ${typeRefusal}`);
 		}
+		const over = final && this.finalCapacityLimit(params.fundingSatoshis);
+		if (over)
+			throw new Error(`Cannot open a dual-funded (v2) channel: ${over}`);
 		if (asset)
 			this.assetOpening!.contribution(peerPubkey, true, params.fundingSatoshis);
 		const convertible =
@@ -16856,12 +16866,46 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		);
 	}
 
+	/**
+	 * Why this wallet opens no final channel of `type` with `peer`, whoever
+	 * asks and whatever both inits allow, or null.
+	 */
+	finalOpeningLimit(peer: string, type: Buffer): string | null {
+		const storage = this.config.finalOpening?.storage;
+		const network = storage && finalNetworkOf(storage);
+		if (
+			network &&
+			!network.directAssetOpenings &&
+			isAssetOpeningType(type.toString('hex'))
+		)
+			return `On ${network.name} no channel opens with an asset in it: open one with bitcoin and switch it`;
+		const named = this.config.finalChannelPeers;
+		return named && !named.has(peer)
+			? 'Without an extension for asset channels, this wallet opens a final channel only with a peer that its finalChannelPeers names'
+			: null;
+	}
+
+	/** Why a final channel may not come to hold `capacity` sats, from the `now` that it holds, or null. */
+	finalCapacityLimit(capacity: bigint, now = 0n): string | null {
+		const storage = this.config.finalOpening?.storage;
+		return storage ? finalCapacityRefusal(storage, capacity, now) : null;
+	}
+
+	/** The sats that still fit in a final channel, or undefined without a cap. */
+	finalSpliceRoom(channelId: Buffer): bigint | undefined {
+		const storage = this.config.finalOpening?.storage;
+		const [row] = this.finalOpeningInfo(channelId);
+		return storage && row && finalChannelRoom(storage, row.fundingSatoshis);
+	}
+
 	private finalOpeningRefusal(
 		peer: string,
 		type: Buffer,
 		flags: number | undefined,
 		unsupported: boolean
 	): string | null {
+		const limit = this.finalOpeningLimit(peer, type);
+		if (limit) return limit;
 		if (
 			isAssetOpeningType(type.toString('hex')) &&
 			(!this.assetOpening ||
@@ -16887,9 +16931,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * asset type's channel parameters (#2359): when both inits negotiate
 	 * asset conversion, as the conversion's own gate reads them, so the
 	 * channel can later convert. Each side reads its own config and the
-	 * peer's init, so an acceptor's limits stay its own.
+	 * peer's init, so an acceptor's limits stay its own. Without a host, a
+	 * conversion wallet under mainnet's rules opens every plain final channel
+	 * so, for the host that may come.
 	 */
 	private convertibleOpening(peer: string, type: Buffer): boolean {
+		if (this.config.finalChannelPeers) return true;
 		const local = this.config.localFeatures;
 		const remote = this.config.auxiliaryPeerFeatures
 			? this.config.auxiliaryPeerFeatures(peer)
@@ -17117,6 +17164,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				);
 				return;
 			}
+		}
+		const over =
+			final && this.finalCapacityLimit(msg.fundingSatoshis + assetContribution);
+		if (over) {
+			this.refuseInboundOpen(
+				peerPubkey,
+				msg.channelId,
+				`open_channel2 refused: ${over}`
+			);
+			return;
 		}
 		const chKeys = this.deriveKeysForNewChannel();
 		// Issue #906: the index is consumed HERE, ahead of the parameter
@@ -17458,6 +17515,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					msg.channelId,
 					'Invalid accept_channel2 for the final opening'
 				)
+			);
+			return;
+		}
+		const over =
+			isFinalNegotiation(channel) &&
+			this.finalCapacityLimit(
+				(session?.getOpenMsg()?.fundingSatoshis ?? 0n) + msg.fundingSatoshis
+			);
+		if (over) {
+			this.processActions(
+				peerPubkey,
+				channel,
+				this.refusalActions(msg.channelId, over)
 			);
 			return;
 		}

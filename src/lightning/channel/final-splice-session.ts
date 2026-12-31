@@ -52,6 +52,7 @@ import {
 	signFinalUpdate
 } from '../storage/final-update-signing';
 import {
+	finalCapacityRefusal,
 	finalChannelKeys,
 	finalNetworkOf,
 	finalNodeKeys,
@@ -99,6 +100,16 @@ export class FinalSpliceSession {
 	private belowRelay(feerate: number): boolean {
 		return underMainnetRules(this.store) && feerate < MIN_FEERATE_PER_KW;
 	}
+	/** Refused on both sides: a splice that leaves more in the channel than the cap. */
+	private withinCap(parent: IFinalFundingReference, ...parts: bigint[]): void {
+		const { value } = Transaction.fromHex(parent.fundingTxHex).outs[
+			parent.fundingOutputIndex
+		];
+		const now = BigInt(value);
+		const capacity = parts.reduce((sum, part): bigint => sum + part, now);
+		const over = finalCapacityRefusal(this.store, capacity, now);
+		if (over) throw new Error(over);
+	}
 	private append(event: FinalSpliceEvent) {
 		const head = this.journal.read<FinalSpliceEvent>('splice', this.idHex);
 		finalSpliceAttempts(this.idHex, [...head.records, event]);
@@ -134,6 +145,7 @@ export class FinalSpliceSession {
 			snapshot.localBalanceMsat + BigInt(plan.localDelta) * 1000n < 0n
 		)
 			throw new Error('Invalid splice contribution');
+		this.withinCap(parent, BigInt(plan.localDelta));
 		const index = this.store.allocateFinalChannelKeyIndex(1);
 		const pub = finalChannelKeys(this.network, this.root, index)
 			.channelBasepoints.fundingPubkey;
@@ -388,6 +400,7 @@ export class FinalSpliceSession {
 					!isValidPublicKey(p.fundingPubkey)
 				)
 					throw new Error('Unsupported splice proposal');
+				this.withinCap(a.intent.parent, p.relativeSatoshis);
 				break;
 			}
 			case M.SPLICE_ACK: {
@@ -400,6 +413,11 @@ export class FinalSpliceSession {
 					!isValidPublicKey(ack.fundingPubkey)
 				)
 					throw new Error('Unexpected splice acknowledgment');
+				this.withinCap(
+					a.intent.parent,
+					BigInt(a.intent.localDelta),
+					ack.relativeSatoshis
+				);
 				break;
 			}
 			case M.COMMITMENT_SIGNED: {

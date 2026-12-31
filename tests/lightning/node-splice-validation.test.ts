@@ -33,6 +33,7 @@ import {
 	ISpliceRequestResult,
 	SpliceRefusalCode
 } from '../../src/lightning/node/types';
+import { named } from './helpers/final-network';
 
 function makeBasepoints(seed: Buffer): IChannelBasepoints {
 	const keys: Buffer[] = [];
@@ -1161,14 +1162,16 @@ describe('LightningNode transient splice refusals', function () {
 			const released: Array<typeof outpoint> = [];
 			let selected = false;
 			manager.finalUpdateStatus = () => ({});
-			manager.finalOpeningInfo = () => [{ htlcUsable: true }];
+			manager.finalOpeningInfo = () => [
+				{ htlcUsable: true, fundingSatoshis: 300_000n }
+			];
 			manager.finalSpliceDust = () => 546n;
 			manager.config.finalOpening = {
-				storage: {
+				storage: named({
 					loadFinalOpeningSession: () => ({ peer: 'peer' }),
 					loadFinalSpliceAttempts: () =>
 						selected ? [{ intent: { initiator: false, inputs: [] } }] : []
-				}
+				})
 			};
 			manager.finalSplice = {};
 			manager.finalTransport = { updatesReady: () => !selected };

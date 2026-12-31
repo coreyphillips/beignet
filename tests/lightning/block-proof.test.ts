@@ -27,7 +27,7 @@ import {
 } from '../../src/lightning/storage/final-wallet-network';
 import type { IHeader } from '../../src/types/electrum';
 import { HeaderChain } from './helpers/conversion-two-exits';
-import { enterNetwork } from './helpers/final-network';
+import { enterNetwork, named } from './helpers/final-network';
 import {
 	altered,
 	FundingServer,
@@ -100,7 +100,7 @@ function underRules(depth: number): {
 	chain.include(TX, HEIGHT, HEIGHT + depth);
 	const server = new FundingServer(chain);
 	const host = new Host(server);
-	turnOnMainnetRules(host.backend);
+	turnOnMainnetRules(named(host.backend));
 	return { chain, server, host };
 }
 
@@ -791,7 +791,7 @@ describe('Whether a block is real, for the wallet host', function () {
 		});
 		const over = (chain: IChainSource): Host => {
 			const host = new Host(new FundingServer(chain));
-			turnOnMainnetRules(host.backend);
+			turnOnMainnetRules(named(host.backend));
 			return host;
 		};
 		/** The requests out so far: how many, and how many headers they are for. */

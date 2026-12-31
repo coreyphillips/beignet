@@ -2,8 +2,8 @@ import { expect } from 'chai';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { generateFinalGeneration } from './helpers/final-generation';
 
 describe('Fresh regtest commitment update enrollment', () => {
 	let dir: string;
@@ -15,7 +15,7 @@ describe('Fresh regtest commitment update enrollment', () => {
 	});
 
 	it('authenticates the update generation on every open and withholds unilateral exits from backups', async () => {
-		const { binding } = generateFinalDaemonWallet(true);
+		const { binding } = generateFinalGeneration(2);
 		const file = path.join(dir, 'active.db');
 		const copy = path.join(dir, 'backup.db');
 		const original = SqliteStorage.createFinalWallet(file, binding);
@@ -52,7 +52,7 @@ describe('Fresh regtest commitment update enrollment', () => {
 	});
 
 	it('keeps existing openings and supplied seeds out of the revocable format', () => {
-		const { binding } = generateFinalDaemonWallet();
+		const { binding } = generateFinalGeneration(1);
 		const file = path.join(dir, 'old.db');
 		const store = SqliteStorage.createFinalWallet(file, binding);
 		try {

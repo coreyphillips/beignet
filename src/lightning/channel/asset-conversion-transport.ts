@@ -82,6 +82,7 @@ import {
 	type ISweptConversionAttempt
 } from '../storage/final-conversion-attempt';
 import {
+	finalCapacityRefusal,
 	finalChannelKeys,
 	finalNetworkOf
 } from '../storage/final-wallet-network';
@@ -6697,20 +6698,25 @@ export class AssetConversionTransport {
 	 * trade or a contribution that leaves a side below its reserve is also
 	 * refused at the start, with its text, before this side's host verifies
 	 * the terms. Check 12 holds the same numbers: check 1 binds the layout's
-	 * first commitment to the terms', and check 6 its capacity.
+	 * first commitment to the terms', and check 6 its capacity. The cap of a
+	 * final channel is held against the same capacity.
 	 */
 	private candidateReserves(
 		id: string,
 		parent: IAssetConversionParent,
 		t: IAssetConversionTerms
 	): void {
-		const { terms } = this.runtime!.storage.loadFinalOpeningSession(id)!;
+		const { storage } = this.runtime!;
+		const { terms } = storage.loadFinalOpeningSession(id)!;
 		const balance = t.firstCommitment.balanceMsat;
+		const now = parent.parentValueSats;
+		const capacity =
+			now + BigInt(t.contributions.opener) + BigInt(t.contributions.acceptor);
+		const over = finalCapacityRefusal(storage, capacity, now);
+		if (over) throw new Error(over);
 		try {
 			validateBothFinalReserves(
-				parent.parentValueSats +
-					BigInt(t.contributions.opener) +
-					BigInt(t.contributions.acceptor),
+				capacity,
 				{
 					...terms,
 					commitmentFeeratePerKw: t.firstCommitment.commitmentFeeratePerKw

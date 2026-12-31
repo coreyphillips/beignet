@@ -3,8 +3,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { generateFinalGeneration } from '../lightning/helpers/final-generation';
 import {
 	alice,
 	bob,
@@ -140,7 +140,7 @@ describe('Public final opening input reservations', () => {
 			path.join(os.tmpdir(), 'beignet-final-unfreeze-')
 		);
 		const file = path.join(dir, 'regtest.db');
-		const { binding } = generateFinalDaemonWallet();
+		const { binding } = generateFinalGeneration(1);
 		const { candidate, terms, funding, id } = signingFixture();
 		const index = candidate.inputs.findIndex((input) => input.isLocal);
 		const input = funding.ins[index];

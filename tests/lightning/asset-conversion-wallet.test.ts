@@ -61,6 +61,11 @@ import {
 	assetUpdateTestHost,
 	setupFundedAssetUpdatePair
 } from './helpers/asset-splice-update';
+import {
+	generateFinalGeneration,
+	type FinalGeneration
+} from './helpers/final-generation';
+import { fixtureRecord } from './helpers/final-network';
 import { boundParticipant } from './helpers/final-opening-signing';
 import { fundReadyPair, type Side } from './helpers/final-update-pair';
 import {
@@ -79,7 +84,7 @@ const flagsFor = (index?: number) =>
 		boolean,
 		boolean
 	];
-const conversion = () => generateFinalDaemonWallet(...flagsFor(4));
+const conversion = () => generateFinalGeneration(6);
 const earlier: Array<Partial<IFinalWalletBinding>> = [
 	{},
 	{ finalCommitmentUpdates: true },
@@ -151,9 +156,9 @@ describe('Generation 6 enrollment (#2151 step 1)', () => {
 			expect(() => finalWalletGeneration(...pair), 'pair ' + other).to.throw(
 				'Invalid or conflicting final wallet capabilities'
 			);
-			expect(() => generateFinalDaemonWallet(...pair)).to.throw(
-				'Invalid or conflicting final wallet capabilities'
-			);
+			expect(() =>
+				generateFinalDaemonWallet(...pair, fixtureRecord())
+			).to.throw('Invalid or conflicting final wallet capabilities');
 			expect(finalWalletGeneration(...flagsFor(other))).to.equal(other + 2);
 		}
 		expect(() =>
@@ -173,7 +178,7 @@ describe('Generation 6 enrollment (#2151 step 1)', () => {
 			JSON.stringify([6, binding.nodeId, 'regtest'])
 		);
 		expect(() =>
-			finalWalletIdentity(file, { ...binding, network: 'mainnet' })
+			finalWalletIdentity(file, { ...binding, network: 'testnet' })
 		).to.throw('This final wallet generation requires regtest');
 	});
 
@@ -219,9 +224,9 @@ describe('Generation 6 enrollment (#2151 step 1)', () => {
 		expect(backup.supportsAssetSpliceRecovery).to.equal(true);
 		expect(backup.supportsAssetConversion).to.equal(true);
 		expect(() =>
-			SqliteStorage.createFinalWallet(path.join(dir, 'main.db'), {
+			SqliteStorage.createFinalWallet(path.join(dir, 'test.db'), {
 				...conversion().binding,
-				network: 'mainnet'
+				network: 'testnet'
 			})
 		).to.throw(/regtest/);
 		// The live original holds its signer under an exclusive lock, so the
@@ -239,7 +244,7 @@ describe('Generation 6 enrollment (#2151 step 1)', () => {
 		for (let g = 0; g < 4; g++) {
 			const store = SqliteStorage.createFinalWallet(
 				path.join(dir, 'g' + (g + 2)),
-				generateFinalDaemonWallet(...flagsFor(g)).binding
+				generateFinalGeneration((g + 2) as FinalGeneration).binding
 			);
 			open.push(store);
 			expect(store.supportsAssetConversion, 'generation ' + (g + 2)).to.equal(
@@ -300,7 +305,7 @@ describe('Generation 6 downgrade fence (#2151 step 1, section 4)', () => {
 	});
 
 	it('refuses a generation 5 wallet under a conversion binding', () => {
-		const { binding } = generateFinalDaemonWallet(...flagsFor(3));
+		const { binding } = generateFinalGeneration(5);
 		const file = path.join(dir, 'recovery.db');
 		SqliteStorage.createFinalWallet(file, binding).close();
 		expect(() =>

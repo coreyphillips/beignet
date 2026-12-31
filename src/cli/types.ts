@@ -1333,6 +1333,10 @@ export interface BeignetConfig
 	assetSpliceRecovery?: boolean;
 	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
 	assetConversion?: boolean;
+	/** Node IDs of the peers a final wallet made with assetConversion opens
+	 *  plain final channels with, under mainnet's rules and without an
+	 *  extension for asset channels. Config file only. */
+	finalChannelPeers?: string[];
 	/** For tests on regtest: run the final wallet under the rules real blocks and fees need. Config file only. */
 	mainnetRulesOnRegtest?: boolean;
 	/** option_wumbo: advertise large_channels and lift the 2^24 sat funding cap. */

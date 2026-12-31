@@ -95,6 +95,8 @@ await node.destroy();
 | `assetSplice?` | `boolean` | Enroll a fresh regtest wallet for asset channel splices. |
 | `assetSpliceRecovery?` | `boolean` | Enroll a fresh regtest wallet for revocable asset payouts across splices. |
 | `assetConversion?` | `boolean` | Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. |
+| `acceptDeviceBoundChannels?` | `boolean` | Accept that the channels of the final wallet that create() is about to make are lost with its data directory. Needed off regtest, where no release makes such a wallet yet. A later start does not ask. |
+| `finalChannelPeers?` | `string[]` | For a wallet made with assetConversion that runs under mainnet's rules without an extension for asset channels: the node IDs of the peers it opens plain final channels with, by either side. With none it opens no such channel and does not tell its peers that it could. Channels that are open already do not need it. |
 | `mainnetRulesOnRegtest?` | `boolean` | For tests on regtest: run the final wallet under the rules real blocks and fees need, with regtest's difficulty as the floor and the Electrum server's fee estimates. Refused on every other network. The wallet does not keep it, so each start needs it. |
 | `largeChannels?` | `boolean` | option_wumbo (large_channels, default false): advertise the bit and lift the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it. |
 | `autoBootstrap?` | `boolean` | Connect to DNS seed peers (BOLT 10) at startup (default false). |
@@ -531,7 +533,7 @@ After a regtest channel enrolled with `--asset-splice-recovery` is funded and re
 
 Both `--asset-splice` and `--asset-splice-recovery` wallets also support a full SQLite snapshot through `beignet backup <destPath>`. Keep its `.hmac` file. To repair one channel, stop the daemon on the enrolled device and run `beignet restore asset-channel <channelId> <backupFile>` with its original database, signer and device journal present. The command recognizes either supported format, restores missing opening records and checks the saved journal prefix against the device's current history. The result reports `snapshotSequence` and `currentSequence` for the splice journal, plus `frameSequence` for a channel frame. A generation 6 repair also reports `currentType`, the per-stream `streams` sequences, and `unreadable` when the channel's conversion records do not read. The repair then commits, and the next start holds that channel as a restart would: one report, wallet funding held for sends, opens and splices, and a released entry's force close refused. Check `unreadable` even when `ok` is true. An earlier backup can recover later confirmed payouts using the records on that device. Guardian and peer-storage recovery have their own formats.
 
-A wallet initialized with `--asset-conversion` (generation 6) runs plain final Taproot channels and asset channels of the `--asset-splice-recovery` profile side by side. Its channels, plain and asset, take the same recovery frames, snapshots and `beignet restore asset-channel` repair, each by its recorded type. It opens and accepts a plain channel only with a peer that also advertises bit 463 ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)).
+A wallet initialized with `--asset-conversion` (generation 6) runs plain final Taproot channels and asset channels of the `--asset-splice-recovery` profile side by side. Its channels, plain and asset, take the same recovery frames, snapshots and `beignet restore asset-channel` repair, each by its recorded type. It opens and accepts a plain channel only with a peer that also advertises bit 463 ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). Under mainnet's rules and without an extension for asset channels, it does so only with the peers that `finalChannelPeers` names ([Channels](#channels-1)).
 
 
 - **SCB restore = on-chain recovery only.** The backup holds no commitment
@@ -1780,6 +1782,18 @@ beignet start [--port 2112] [--host 0.0.0.0] [--daemon] [--anchors] [--api-token
 beignet stop
 ```
 
+`init` and `start` read every word of the line before they write or start
+anything. An option that they do not know, a word that is no option and an
+option with nothing after it are refused with what was probably meant: as one
+line on stderr, as JSON with the code `INVALID_PARAMS` on stdout, and with exit
+code 1. `start` only warns of an option that an earlier release had and this one
+does not read, so that a node still starts after an update. `--help` or `-h`
+anywhere on the line, of any command, prints the help and does nothing else.
+
+With an option for a final wallet, `init` asks for the network by its name:
+`--network`, `BEIGNET_NETWORK` or `network` in config.json. Without such an
+option it still makes an ordinary mainnet wallet when none is named.
+
 `--extension` (repeatable, or `BEIGNET_EXTENSIONS`) names a host extension to
 run inside the daemon, by the absolute path of its module. A flag with no path
 after it refuses the start. See [docs/EXTENSIONS.md](../../docs/EXTENSIONS.md).
@@ -2074,6 +2088,11 @@ The same option holds the way out of a final channel to these rules:
 - Without an estimate since the start, or with one older than 2 hours, such a claim waits for one, and the node's log says so once (`claim_waits_for_estimate`). It goes at 10 sat/vB once it could have been made for 144 blocks and this run has seen 3 blocks. A balance with an asset that the peer revoked waits for 3 blocks, and for none once half of the peer's delay is over. The claim of a payment waits for nothing.
 - For an asset channel, the wallet's coins pay 25,000 sats at most for one claim with its raises. For all of them together they pay 25,000 and 15,000 more for each payment open in the commitment, up to 265,000: enough for the 16 that it can hold. Past the sum the claim of such a payment, and of what that claim made, still goes out, at 1 sat/vB.
 - Each side of an asset channel has 8 payments open at most, since the 265,000 sats pay for no more. An update of the peer that adds payments and would leave more of its own open is refused: they end at the peer as never sent, and the channel goes on. Where the `maxHtlcs` of the node's host is lower, the node sends the next payment back at once, also on a channel that was opened with bitcoin and announced more. A higher one counts as 8, which the log says at each start (`asset_payments_limited`).
+
+It also limits which final channels there are:
+
+- A final channel holds 1,000,000 sats at most, the parts of both sides together. Each side refuses an opening, a splice or a switch between bitcoin and an asset that would leave more in it. A channel that holds more already goes on, and may shrink. `channel splice-in` answers with the reason, and the quote of a splice-in offers no more than still fits.
+- Without an extension for asset channels, a wallet made with `--asset-conversion` opens a plain final channel only with a peer whose node ID is in `finalChannelPeers`, a list in config.json. That holds for the side that asks and for the side that accepts, so each has to name the other. While the list is empty the node does not tell its peers that it takes such channels (feature bit 81). Only openings read the list: a channel that is open does not need its peer on it. With an extension for asset channels the list is not read, and bit 463 decides as it does without the option.
 
 Use the ordinary splice-in and splice-out commands to change the channel capacity. Both parties retain enforceable commitments for the old and new funding while the splice awaits matching locks. Ordinary payments during that interval commit to each live funding outpoint. The daemon supports one pending splice per channel. It declines fee replacement during opening and splicing. Once both peers lock the new funding at the negotiated depth, subsequent updates spend the new outpoint. If a peer discards an unsigned splice on disconnect, the original wallet releases its selected inputs and a retry uses new funding keys.
 

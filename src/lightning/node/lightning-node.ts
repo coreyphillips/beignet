@@ -1708,8 +1708,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 	private storage: IStorageBackend | null = null;
 	private readonly assetOpeningType: string;
-	/** A generation 6 wallet negotiates the plain final type through bit 463 only. */
-	private readonly conversionWallet: boolean;
+	/** Whether bit 463 stands for the plain final type: on a conversion wallet, unless the operator names its peers. */
+	private readonly opensByConversionBit: boolean;
 	/** Whether this is a final wallet's node under mainnet's rules. */
 	private readonly finalRules: boolean;
 	/** Only on a final wallet's node. */
@@ -2789,8 +2789,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			recoveryWallet &&
 			completeAssetSpliceRecoveryHost(config.auxiliaryChannels?.dualFunding);
 		const conversionWallet = !!finalDaemon?.storage.supportsAssetConversion;
-		this.conversionWallet = conversionWallet;
 		this.finalRules = !!finalDaemon && underMainnetRules(finalDaemon.storage);
+		// Bit 463 stands for the plain final type only between two hosts.
+		// Without one, the peers that the operator names open such channels,
+		// through the bits of the type itself.
+		const finalChannelPeers =
+			conversionWallet && this.finalRules && !config.auxiliaryChannels
+				? new Set((config.finalChannelPeers ?? []).map(normalizeHexPubkey))
+				: undefined;
+		this.opensByConversionBit = conversionWallet && !finalChannelPeers;
 		if (finalDaemon)
 			this.feerateFollower = new FinalFeerateFollower({
 				height: (): number => this.getCurrentBlockHeight(),
@@ -2861,7 +2868,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				paysAssetHtlcClaims(config.fundingProvider));
 		const localFeatures = new NodeFeatureFlags(
 			config.localFeatures ?? LightningNode.defaultFeatures(),
-			Boolean(finalDaemon),
+			Boolean(finalDaemon) && finalChannelPeers?.size !== 0,
 			paysProfileClaims &&
 				!!finalDaemon?.storage.canOpenDualFundedAssets &&
 				completeAssetOpeningHost(config.auxiliaryChannels?.dualFunding),
@@ -3138,9 +3145,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 									localFeatures,
 									this.peerInitFeatures(peerPubkey),
 									channelType,
-									conversionWallet
+									this.opensByConversionBit
 							  )
 				: undefined,
+			finalChannelPeers,
 			allocateChannelKeyIndex: finalDaemon
 				? (minimum) => finalDaemon.storage.allocateFinalChannelKeyIndex(minimum)
 				: undefined,
@@ -15575,7 +15583,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					Feature.OPTION_SIMPLE_TAPROOT
 				));
 		if (final) {
-			const conversionWallet = this.conversionWallet;
+			const byConversionBit = this.opensByConversionBit;
+			const limit =
+				channelType &&
+				(this.channelManager.finalOpeningLimit(peerPubkey, channelType) ??
+					this.channelManager.finalCapacityLimit(params.fundingSatoshis));
+			if (limit) throw new InvalidChannelOpenError(limit);
 			if (
 				!channelType ||
 				!(params.dualFundedAssets
@@ -15588,13 +15601,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							this.localFeatures,
 							this.peerInitFeatures(peerPubkey),
 							channelType,
-							conversionWallet
+							byConversionBit
 					  ))
 			)
 				throw new InvalidChannelOpenError(
 					params.dualFundedAssets
 						? 'Asset opening requires an enrolled original wallet and negotiated asset funding'
-						: conversionWallet
+						: byConversionBit
 						? 'Final Taproot opening of a conversion wallet requires the enrolled original and negotiated asset conversion (bit 463), channel type, shutdown anysegwit and dual funding'
 						: 'Final Taproot opening requires the enrolled original and negotiated channel type, simple close, shutdown anysegwit, dual funding and final Taproot'
 				);
@@ -17853,7 +17866,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				};
 			const busy = this._spliceSelectionBusy(channelId);
 			if (busy) return busy;
-			if (!this.channelManager.finalOpeningInfo(channelId)[0]?.htlcUsable)
+			const [row] = this.channelManager.finalOpeningInfo(channelId);
+			if (!row?.htlcUsable)
 				return {
 					ok: false,
 					error: 'Channel is busy',
@@ -17864,6 +17878,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				return {
 					ok: false,
 					error: 'Splice amount below negotiated dust limit',
+					code: SpliceRefusalCode.INVALID_PARAMS
+				};
+			const now = row.fundingSatoshis;
+			const over = this.channelManager.finalCapacityLimit(
+				now + amountSats,
+				now
+			);
+			if (over)
+				return {
+					ok: false,
+					error: over,
 					code: SpliceRefusalCode.INVALID_PARAMS
 				};
 			this._spliceInSelections.add(id);
@@ -18558,10 +18583,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					'Missing splice wallet quote'
 				);
 			const q = this.fundingProvider.quoteSpliceIn(fundingFeeratePerkw, true);
+			const room = this.channelManager.finalSpliceRoom(channelId);
+			const fits = room !== undefined && room < q.maxAmountSats;
 			return {
 				direction,
 				feeSats: Number(q.feeSats),
-				maxAmountSats: Number(q.maxAmountSats),
+				maxAmountSats: Number(fits ? room : q.maxAmountSats),
 				spendableSats: Number(q.spendableSats),
 				inputCount: q.inputCount
 			};

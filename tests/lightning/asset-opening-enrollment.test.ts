@@ -4,6 +4,8 @@ import os from 'os';
 import path from 'path';
 import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { generateFinalGeneration } from './helpers/final-generation';
+import { fixtureRecord } from './helpers/final-network';
 
 describe('Fresh regtest asset opening wallet', () => {
 	let dir: string;
@@ -15,7 +17,7 @@ describe('Fresh regtest asset opening wallet', () => {
 	});
 
 	it('binds opening authority to generation three and the original device', async () => {
-		const { binding } = generateFinalDaemonWallet(false, true);
+		const { binding } = generateFinalGeneration(3);
 		expect(binding.dualFundedAssets).to.equal(true);
 		const file = path.join(dir, 'original.db');
 		const copy = path.join(dir, 'copy.db');
@@ -54,9 +56,18 @@ describe('Fresh regtest asset opening wallet', () => {
 	});
 
 	it('keeps imported seeds, older enrollments, and conflicting generations out', () => {
-		expect(() => generateFinalDaemonWallet(true, true)).to.throw();
+		expect(() =>
+			generateFinalDaemonWallet(
+				true,
+				true,
+				false,
+				false,
+				false,
+				fixtureRecord()
+			)
+		).to.throw('Invalid or conflicting final wallet capabilities');
 		for (const updates of [false, true]) {
-			const { binding } = generateFinalDaemonWallet(updates);
+			const { binding } = generateFinalGeneration(updates ? 2 : 1);
 			const file = path.join(dir, String(updates) + '.db');
 			const original = SqliteStorage.createFinalWallet(file, binding);
 			try {

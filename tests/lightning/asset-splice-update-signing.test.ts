@@ -28,7 +28,7 @@ import {
 	updateVerificationNonce
 } from '../../src/lightning/storage/final-update-signing';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
-import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
+import { generateFinalGeneration } from './helpers/final-generation';
 import {
 	boundParticipant,
 	signingFixture
@@ -42,7 +42,7 @@ const leaf = (tag: number) => ({ script: Buffer.from([0x6a, 1, tag]) });
 type Generation = 'opening' | 'splice';
 
 function device(dir: string, name: string, rooted: boolean) {
-	const generated = generateFinalDaemonWallet(!rooted, rooted);
+	const generated = generateFinalGeneration(rooted ? 3 : 2);
 	const party = boundParticipant(
 		bip32RootFromSeed(mnemonicToSeedSync(generated.mnemonic)),
 		1,

@@ -336,6 +336,7 @@ describe('LightningNode.fromMnemonic options', () => {
 			preferTaproot: undefined,
 			auxiliaryChannels: undefined,
 			beforeRestore: undefined,
+			finalChannelPeers: undefined,
 			leaseRates: undefined,
 			peerStorageEnabled: undefined,
 			feeEstimator: undefined,

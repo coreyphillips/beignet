@@ -14,7 +14,6 @@
  */
 import { Transaction } from 'bitcoinjs-lib';
 import { expect } from 'chai';
-import { FeatureFlags } from '../../src/lightning/features/flags';
 import { MessageType } from '../../src/lightning/message/types';
 import { PaymentStatus } from '../../src/lightning/node/types';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
@@ -22,6 +21,7 @@ import { ERA_SPLICE_OUT } from './helpers/conversion-lock';
 import { conversionInit } from './helpers/conversion-managers';
 import {
 	channelOf,
+	connectManagers,
 	mineOnBoth,
 	openPlainChannel,
 	readyChannel,
@@ -215,37 +215,6 @@ for (const version of ['0.47.10', '0.47.11']) {
 					}
 				});
 
-			/** Both managers can splice with each other. Returns which of them ask for a new connection. */
-			const peersOf = (live: ILiveNodes): number[] => {
-				const asked: number[] = [];
-				for (const i of [0, 1] as const) {
-					const features = FeatureFlags.fromBuffer(
-						live.nodes[1 - i].node.getLocalFeatures().toBuffer()
-					);
-					const manager = live.nodes[i].node.getChannelManager();
-					// The splice spends no coin of the wallet, so there is nothing to sign.
-					manager.setFundingProvider({
-						resolveFinalSpliceInputs:
-							async () =>
-							(_tx: unknown, indices: readonly number[]): Buffer[][] =>
-								indices.map((): Buffer[] => [])
-					} as never);
-					Object.assign(manager, {
-						peerManager: {
-							getPeer: (): object => ({
-								getRemoteInit: (): object => ({ features })
-							}),
-							sendToPeer: (_: string, type: number, payload: Buffer): void => {
-								live.sent.push({ from: i, type, payload });
-							},
-							recyclePeer: (): void => {
-								asked.push(i);
-							}
-						}
-					});
-				}
-				return asked;
-			};
 			for (const [name, sides, asks] of [
 				[
 					'this version sends it, and makes the connection again',
@@ -261,7 +230,7 @@ for (const version of ['0.47.10', '0.47.11']) {
 				it(`a payment crosses the start of a splice: ${name}`, async () => {
 					const live = await opened(sides());
 					const id = channelOf(live);
-					const asked = peersOf(live);
+					const asked = connectManagers(live);
 					const splice = async (): Promise<void> => {
 						live.nodes[1].node
 							.getChannelManager()

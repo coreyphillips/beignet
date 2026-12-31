@@ -14,6 +14,8 @@ import {
 	generateFinalDaemonWallet
 } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
+import { generateFinalGeneration } from './helpers/final-generation';
+import { fixtureRecord } from './helpers/final-network';
 import {
 	bob,
 	boundParticipant,
@@ -41,7 +43,7 @@ describe('Original-device asset splice storage', () => {
 	});
 
 	it('uses a fresh regtest identity that each earlier opener rejects on the original and its backup', async () => {
-		const { binding } = generateFinalDaemonWallet(false, false, true);
+		const { binding } = generateFinalGeneration(4);
 		expect(finalWalletGeneration(false, false, true)).to.equal(4);
 		expect(binding.assetSplice).to.equal(true);
 		store = SqliteStorage.createFinalWallet(file, binding);
@@ -73,7 +75,7 @@ describe('Original-device asset splice storage', () => {
 	});
 
 	it('enrolls recovery only on a fresh original and binds its copies to the same generation', async () => {
-		const { binding } = generateFinalDaemonWallet(false, false, false, true);
+		const { binding } = generateFinalGeneration(5);
 		expect(finalWalletGeneration(false, false, false, true)).to.equal(5);
 		expect(() => finalWalletGeneration(false, false, true, true)).to.throw();
 		store = SqliteStorage.createFinalWallet(file, binding);
@@ -112,7 +114,7 @@ describe('Original-device asset splice storage', () => {
 	});
 
 	it('recognizes only the live original signing authority of this splice wallet outside a transaction', () => {
-		const fresh = () => generateFinalDaemonWallet(false, false, true).binding;
+		const fresh = () => generateFinalGeneration(4).binding;
 		const a = SqliteStorage.createFinalWallet(file, fresh());
 		const b = SqliteStorage.createFinalWallet(
 			path.join(dir, 'other.db'),
@@ -120,7 +122,7 @@ describe('Original-device asset splice storage', () => {
 		);
 		const openingOnly = SqliteStorage.createFinalWallet(
 			path.join(dir, 'old.db'),
-			generateFinalDaemonWallet(false, true).binding
+			generateFinalGeneration(3).binding
 		);
 		try {
 			const authority = a['openingAuthority']!;
@@ -140,9 +142,8 @@ describe('Original-device asset splice storage', () => {
 	});
 	it('preserves previous enrollments and rejects imported, mixed or non-regtest enrollment', () => {
 		for (const old of older) {
-			const { binding } = generateFinalDaemonWallet(
-				old.finalCommitmentUpdates,
-				old.dualFundedAssets
+			const { binding } = generateFinalGeneration(
+				finalWalletGeneration(old.finalCommitmentUpdates, old.dualFundedAssets)
 			);
 			const loc = path.join(
 				dir,
@@ -177,8 +178,20 @@ describe('Original-device asset splice storage', () => {
 				})
 			).to.throw(/regtest/);
 		}
-		expect(() => generateFinalDaemonWallet(true, false, true)).to.throw();
-		expect(() => generateFinalDaemonWallet(false, true, true)).to.throw();
+		for (const [updates, assets] of [
+			[true, false],
+			[false, true]
+		])
+			expect(() =>
+				generateFinalDaemonWallet(
+					updates,
+					assets,
+					true,
+					false,
+					false,
+					fixtureRecord()
+				)
+			).to.throw('Invalid or conflicting final wallet capabilities');
 	});
 
 	const limits = {
@@ -196,12 +209,7 @@ describe('Original-device asset splice storage', () => {
 		}
 	};
 	function opened(recovery = false, type = ASSET_OPENING_TYPE_HEX) {
-		const { binding, mnemonic } = generateFinalDaemonWallet(
-			false,
-			false,
-			!recovery,
-			recovery
-		);
+		const { binding, mnemonic } = generateFinalGeneration(recovery ? 5 : 4);
 		store = SqliteStorage.createFinalWallet(file, binding);
 		const alice = boundParticipant(
 			bip32RootFromSeed(mnemonicToSeedSync(mnemonic)),
