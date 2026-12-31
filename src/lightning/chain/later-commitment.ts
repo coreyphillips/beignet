@@ -88,7 +88,7 @@ export function laterCommitment(
 ): ILaterCommitment | undefined {
 	const session = storage.loadFinalOpeningSession(id);
 	const readers = finalBranchReaders(storage);
-	// The form of a commitment (BOLT 3), which no close or splice has.
+	// The form of a commitment (BOLT 3), which no close has.
 	if (
 		!session ||
 		!readers ||
@@ -97,6 +97,9 @@ export function laterCommitment(
 		parent.ins[0].sequence >>> 24 !== 0x80
 	)
 		return undefined;
+	const fundings = readers.finalFundingReferences(id);
+	// The side that starts a splice can give it that form too.
+	if (fundings.some(({ txid }) => txid === parent.getId())) return undefined;
 	const { terms } = session;
 	const local = channelBasepoints(terms.localBasepoints);
 	const remote = channelBasepoints(terms.remoteBasepoints);
@@ -110,7 +113,7 @@ export function laterCommitment(
 	);
 	if (
 		height <= readers.finalOwnStates(id).signed ||
-		!signedByFunding(parent, readers.finalFundingReferences(id))
+		!signedByFunding(parent, fundings)
 	)
 		return undefined;
 

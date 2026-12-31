@@ -6155,7 +6155,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						unknownBalanceChannels: {
 							type: 'integer',
 							description:
-								"How many channels have a balance of this wallet that is not known, and that no figure counts: this node's data is older than the peer's (the row's localDataLoss). A channel leaves the count once its close is seen and closeStatus.outputs has it. Present only while there is one"
+								"How many channels have a balance of this wallet that is not known, and that no figure counts: this node's data is older than the peer's (the row's localDataLoss), or a reorganisation took back the splice that an asset channel is on (the row is ERRORED with nothing on either side). A channel leaves the count once its close is seen and closeStatus.outputs has it. Present only while there is one"
 						}
 					}
 				},

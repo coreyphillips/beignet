@@ -8376,13 +8376,22 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 	/**
 	 * Whether this wallet's balance in a channel is not known, so that no figure
-	 * counts it: the data here is older than the peer's, and no close is seen
-	 * whose outputs tell it.
+	 * counts it, and no close is seen whose outputs tell it. The data here is
+	 * older than the peer's, or a reorganisation took back the splice that an
+	 * asset channel is on: that one is ERRORED with nothing on either side.
 	 */
 	private isBalanceUnknown(
 		ch: ReturnType<LightningNode['listChannels']>[number]
 	): boolean {
-		return !!ch.localDataLoss && !this.finalCloseOwed(ch);
+		const { localDataLoss, auxiliary, state } = ch;
+		return (
+			(localDataLoss ||
+				(!!auxiliary &&
+					state === ChannelState.ERRORED &&
+					!ch.localBalanceMsat &&
+					!ch.remoteBalanceMsat)) &&
+			!this.finalCloseOwed(ch)
+		);
 	}
 
 	/**

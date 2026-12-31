@@ -4,6 +4,7 @@
  * lines are read the same way.
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import { laterCommitment } from '../../src/lightning/chain/later-commitment';
 import {
@@ -11,6 +12,10 @@ import {
 	type AssetSpliceHost
 } from '../../src/lightning/channel/asset-splice-transport';
 import { sha256 } from '../../src/lightning/crypto/provider';
+import {
+	decodeTxAddInputMessage,
+	encodeTxAddInputMessage
+} from '../../src/lightning/message/interactive-tx';
 import { encodeStfuMessage } from '../../src/lightning/message/stfu';
 import { MessageType } from '../../src/lightning/message/types';
 import { PaymentStatus } from '../../src/lightning/node/payment-types';
@@ -20,6 +25,7 @@ import {
 } from '../../src/lightning/storage/final-data-loss';
 import { run } from './helpers/asset-close-run';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
+import { assetClose } from './helpers/closed-asset';
 import { PAYMENTS, plainClose, type Watched } from './helpers/closed-channel';
 import { conversionInit, conversionPair } from './helpers/conversion-managers';
 import {
@@ -446,6 +452,59 @@ describe('A final channel with older data, case by case', function () {
 		}
 	});
 
+	it('is not told by a splice, in whatever form its starter gives it', async () => {
+		// The one that starts it names its lock time and the sequence of the input
+		// that both hold: here those of a commitment (BOLT 3).
+		// eslint-disable-next-line @typescript-eslint/no-require-imports
+		const transcript = require('../../src/lightning/channel/final-splice-transcript');
+		const made = transcript.localSpliceContributions;
+		const stub = sinon
+			.stub(transcript, 'localSpliceContributions')
+			.callsFake((...args: unknown[]) =>
+				made(...args).map((message: { type: number; payload: Buffer }) =>
+					message.type === MessageType.TX_ADD_INPUT
+						? {
+								...message,
+								payload: encodeTxAddInputMessage({
+									...decodeTxAddInputMessage(message.payload, {
+										taproot: true
+									}),
+									sequence: 0x80000001
+								})
+						  }
+						: message
+				)
+			);
+		let x: Watched;
+		try {
+			x = await plainClose(s, {
+				before: (w) => w.splice(true, undefined, 0x20000001)
+			});
+		} finally {
+			stub.restore();
+		}
+		const { w } = x;
+		const splice = named(w, 'the splice');
+		expect([splice.locktime, splice.ins[0].sequence]).to.deep.equal([
+			0x20000001, 0x80000001
+		]);
+		expect(
+			laterCommitment(
+				{ storage: w.store, root: w.pair.sides[0].root },
+				w.id,
+				splice
+			)
+		).to.equal(undefined);
+		w.chain.admit(splice);
+		await idle();
+		await x.mine(3);
+		const healthy = 'AWAITING_REESTABLISH | L 79500';
+		expect(x.line).to.equal(healthy);
+		w.stop();
+		await x.start();
+		expect(x.line).to.equal(healthy);
+	});
+
 	it('says once that a splice of an asset channel is at its margin, where it can take no exit', async () => {
 		const x = await olderAsset(s, {
 			payments: [{ ...UNITS[0], expiry: START + 20 }],
@@ -460,6 +519,19 @@ describe('A final channel with older data, case by case', function () {
 			'202 CHANNEL_ERROR: Asset splice reached its HTLC quiescence deadline'
 		]);
 		expect(sent(events)).to.deep.equal([]);
+	});
+
+	it('is not the only one whose balance is unknown: an asset channel that is to be reconciled is too', async () => {
+		const x = await assetClose(s, {});
+		const { store } = x.w;
+		const info = store.loadAssetSpliceFundingInfo.bind(store);
+		store.loadAssetSpliceFundingInfo = (...args): ReturnType<typeof info> => ({
+			...info(...args),
+			reconciliation: true
+		});
+		expect(x.line).to.equal(
+			'ERRORED | nothing | 1 balance unknown | unknown unseen pending | ?'
+		);
 	});
 
 	it('tells a payment by its amount too', async () => {

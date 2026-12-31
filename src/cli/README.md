@@ -1163,7 +1163,7 @@ interface BalanceInfo {
   unsettledSats?: number;   // sats locked in in-flight HTLCs, also those of a final asset channel, and of a closing final channel until they are decided
   assetChannelSats?: number;        // sats on this side of asset channels that are not closing and not over (opening, open, peer away, failed); only with one, in neither lightning nor total
   assetChannelClosingSats?: number; // sats on this side of asset channels that are closing (see below); only with one
-  unknownBalanceChannels?: number;  // how many channels have a balance that is not known and in no figure (localDataLoss); only with one
+  unknownBalanceChannels?: number;  // how many channels have a balance that is not known and in no figure (localDataLoss, or an asset channel whose splice a reorganisation took back); only with one
 }
 
 interface PeerInfo {
@@ -1534,7 +1534,7 @@ interface LogEntry {
 
 A final channel whose close the node has seen counts by the outputs of the transaction that closed it (`closeStatus.outputs`), whatever its type and whoever sent it. What is not home yet is in `pendingCloseBalanceSats`, or in `assetChannelClosingSats` where the close is an asset channel's. A payment that is not decided is in `unsettledSats`. An output leaves its figure in the read in which the wallet history holds the transaction that brings it home, and the sats under units once a block has their payout and the wallet host has it. So does an agreed close, whichever side's version the network has. An output that is too small to pay for its own claim is in no figure. [docs/CLOSING-ON-CHAIN.md](../../docs/CLOSING-ON-CHAIN.md#in-the-balance) has the table.
 
-A final channel whose data here is older than its peer's (`localDataLoss`) has a balance that nobody here knows. No figure has it, and `unknownBalanceChannels` counts the channel, until the peer has closed it and `closeStatus.outputs` says what is on its way.
+A final channel whose data here is older than its peer's (`localDataLoss`) has a balance that nobody here knows. No figure has it, and `unknownBalanceChannels` counts the channel, until the peer has closed it and `closeStatus.outputs` says what is on its way. It also counts an asset channel whose splice a reorganisation took back, which is `ERRORED` with nothing on either side.
 
 ### Channel States
 

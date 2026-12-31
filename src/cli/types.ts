@@ -1180,8 +1180,9 @@ export interface BalanceInfo {
 	conflictedIncludesSplice?: true;
 	/**
 	 * How many channels have a balance of this wallet that is not known, and
-	 * that no figure counts: `localDataLoss`, until the close is seen and its
-	 * outputs are told. Present only while there is one.
+	 * that no figure counts: `localDataLoss`, or an asset channel whose splice a
+	 * reorganisation took back, until the close is seen and its outputs are
+	 * told. Present only while there is one.
 	 */
 	unknownBalanceChannels?: number;
 }
