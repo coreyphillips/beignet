@@ -165,6 +165,7 @@ describe('asset splice Bitcoin commit and funding signature round', () => {
 	for (const outcome of [
 		'unspent',
 		'spent',
+		'coin spent',
 		'unknown',
 		'parent changed'
 	] as const) {
@@ -197,6 +198,14 @@ describe('asset splice Bitcoin commit and funding signature round', () => {
 				}));
 				assert(coins.length >= 2);
 				assert.notEqual(coins[0].script, coins[1].script);
+				// The channel's own funding, or a coin of a wallet.
+				const gone =
+					coins[
+						outcome === 'coin spent'
+							? 1 - candidate.sharedIndex
+							: candidate.sharedIndex
+					];
+				const lost = coins.find((c) => c.script !== gone.script)!;
 				const reads: string[] = [];
 				const calls = (script: string) =>
 					reads.filter((s) => s === script).length;
@@ -216,7 +225,7 @@ describe('asset splice Bitcoin commit and funding signature round', () => {
 						const owned = coins.filter((c) => c.script === script);
 						assert(owned.length);
 						if (
-							script === coins[1].script &&
+							script === lost.script &&
 							(calls(script) === 1 || outcome === 'unknown')
 						) {
 							if (outcome === 'parent changed')
@@ -229,9 +238,9 @@ describe('asset splice Bitcoin commit and funding signature round', () => {
 							};
 						}
 						const spent =
-							outcome === 'spent' &&
-							script === coins[0].script &&
-							calls(script) > 1;
+							['spent', 'coin spent'].includes(outcome) &&
+							script === gone.script &&
+							calls(lost.script) > 0;
 						return {
 							isErr: () => false,
 							value: {
@@ -268,13 +277,15 @@ describe('asset splice Bitcoin commit and funding signature round', () => {
 					currentParent: () => (connected ? initial.currentParent() : undefined)
 				};
 				let signed = false;
+				let named: readonly number[] | undefined;
 				const host = {
 					...t.hosts[0],
 					async signSpliceFunding(
 						...args: Parameters<IAssetSpliceSigningHost['signSpliceFunding']>
 					) {
 						signed = true;
-						const [, , tx, indices, prevouts] = args;
+						const [, , tx, indices, prevouts, spent] = args;
+						named = spent;
 						return walletSigner(device.party.keys.fundingPrivkey, 1, t.f.calls)(
 							tx,
 							indices,
@@ -294,13 +305,21 @@ describe('asset splice Bitcoin commit and funding signature round', () => {
 						})
 					);
 					const result =
-						outcome === 'unspent'
+						outcome === 'unspent' || outcome === 'coin spent'
 							? funding.then((wire) => assert(wire))
 							: assert.rejects(funding);
 					await Promise.all([result, clock.runAllAsync()]);
-					assert.equal(signed, outcome === 'unspent');
-					if (outcome === 'unspent') {
-						assert.equal(calls(coins[1].script), 2);
+					// A coin that is spent elsewhere takes nothing back that the peer has
+					// signed for: the splice can never confirm, and the channel goes on.
+					const releases = outcome === 'unspent' || outcome === 'coin spent';
+					assert.equal(signed, releases);
+					// The wallet host hears which input that is.
+					assert.deepEqual(
+						named,
+						outcome === 'coin spent' ? [1 - candidate.sharedIndex] : undefined
+					);
+					if (releases) {
+						assert.equal(calls(lost.script), 2);
 						assert.deepEqual(
 							reads.slice(-coins.length),
 							coins.map((c) => c.script)
@@ -310,12 +329,10 @@ describe('asset splice Bitcoin commit and funding signature round', () => {
 							device.store.readAssetSpliceJournal(t.f.id),
 							before
 						);
-						if (outcome === 'spent')
-							assert.equal(reads.at(-1), coins[0].script);
+						if (outcome === 'spent') assert.equal(reads.at(-1), gone.script);
 						if (outcome === 'parent changed')
-							assert.equal(calls(coins[1].script), 1);
-						if (outcome === 'unknown')
-							assert(calls(coins[1].script) > 1 && calls(coins[1].script) <= 5);
+							assert.equal(calls(lost.script), 1);
+						if (outcome === 'unknown') assert.equal(calls(lost.script), 5);
 					}
 				} finally {
 					clock.restore();

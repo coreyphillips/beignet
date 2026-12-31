@@ -42,6 +42,7 @@ import {
 	expectSame,
 	startSplice
 } from './helpers/final-splice-cut';
+import { LOOK_SECONDS, LookClock } from './helpers/silent-server';
 
 const NONE = { opener: false, acceptor: false };
 const ROLES = ['opener', 'acceptor'] as const;
@@ -49,13 +50,18 @@ const ROLES = ['opener', 'acceptor'] as const;
 describe('A cooperative close of a plain final channel that crosses', function () {
 	this.timeout(120_000);
 	let s: Scratch;
+	let looks: LookClock | undefined;
 	before((): void => {
 		conversionInit();
 	});
 	beforeEach((): void => {
 		s = scratch('final-close-crossing-');
 	});
-	afterEach((): void => s.release());
+	afterEach((): void => {
+		looks?.stop();
+		looks = undefined;
+		s.release();
+	});
 
 	/** Each side's `shutdown`, whose bytes are the same each time it is sent. */
 	function expectOneShutdown(p: IRatedPair, i: 0 | 1, times: number): void {
@@ -191,6 +197,7 @@ describe('A cooperative close of a plain final channel that crosses', function (
 			});
 
 		it('nor one that only its peer has signed for release', async () => {
+			looks = new LookClock();
 			const p = await pair();
 			const [found] = p.verifiers;
 			// The opener signs second here. It waits for its chain backend, and the
@@ -206,7 +213,7 @@ describe('A cooperative close of a plain final channel that crosses', function (
 			p.verifiers[0] = async (): Promise<'unknown'> => 'unknown';
 			await readsShutdown(p, 0);
 			reportDepth(p, 0);
-			await settleLong(p);
+			await looks.pass(p, LOOK_SECONDS);
 			expect(
 				[false, true].map(
 					(local) =>

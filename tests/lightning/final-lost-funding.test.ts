@@ -31,7 +31,11 @@ import {
 	type ExitWorld,
 	type IExitWorldOptions
 } from './helpers/final-exit-world';
-import { plainUpdates } from './helpers/final-plain-wire';
+import {
+	plainUpdates,
+	plainWire,
+	spliceInOf
+} from './helpers/final-plain-wire';
 
 const GONE = 'bad-txns-inputs-missingorspent';
 
@@ -591,6 +595,44 @@ describe("Mainnet's rules: the coins of a splice that can never confirm", functi
 		w.forget(spend.getId());
 		await w.block();
 		expect(frozen(w)).to.have.members([kept, used]);
+	});
+
+	it('stay with one that only the peer has signed: this side signs it with them, and they are free a block later', async () => {
+		const w = world();
+		const coins = [20_000, 30_000].map((sat) => w.fees.fund(sat));
+		const [kept, used] = coins.map((tx) => tx.getId() + ':0');
+		const { stores, sides } = w.pair;
+		const wire = plainWire(stores, sides, w.id, false);
+		await wire.drain();
+		// This side's wallet cannot sign yet.
+		wire.splices[0].start(w.id, spliceInOf(coins));
+		await wire.drain();
+		wire.destroy();
+		const session = w.store.finalSpliceSession(w.id, sides[0].root);
+		const { verify } = session.next()!;
+		expect(verify, 'the peer has signed, and this side has not').to.be.an(
+			'object'
+		);
+		await w.start();
+		await w.block();
+		expect(frozen(w)).to.have.members([kept, used]);
+		w.inBlock(spendOf(used), w.chain.height + 1);
+		await w.block(9);
+		expect(frozen(w)).to.deep.equal([kept]);
+		expect(spliced(w)).to.have.members([kept, used]);
+		const { tx } = verify!.candidate;
+		const signer = await w.provider.resolveFinalSpliceInputs({
+			...verify!,
+			spent: tx.ins.flatMap(({ hash }, i) =>
+				hash.equals(coins[1].getHash()) ? [i] : []
+			)
+		});
+		expect(session.next(signer)?.wire?.type).to.equal(
+			MessageType.TX_SIGNATURES
+		);
+		await w.block();
+		expect(frozen(w)).to.deep.equal([]);
+		expect(spliced(w)).to.deep.equal([]);
 	});
 
 	for (const paid of [false, true])
