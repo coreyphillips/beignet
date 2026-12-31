@@ -317,33 +317,67 @@ describe("Mainnet's rules: the coins of an opening that can never confirm", func
 		expect(frozen(w)).to.deep.equal([]);
 	});
 
-	for (const [name, error] of [
-		['has no answer', (): Error => unansweredRead(new Error('busy'))],
-		['is of an older tip', (): Error => new AssetSpliceTipChangedError()]
+	for (const [name, error, lines] of [
+		['has no answer', (): Error => unansweredRead(new Error('busy')), 1],
+		['is of an older tip', (): Error => new AssetSpliceTipChangedError(), 0]
 	] as const)
-		it(`wait for the next tip where the proof ${name}, and no line says so`, async () => {
+		it(`wait for the next tip where the proof ${name}, ${
+			lines ? 'with a line from the third on' : 'and no line says so'
+		}`, async () => {
 			const { w, own, child } = await lost();
 			const proof = w.proof!;
 			w.proof = async (): Promise<never> => {
 				throw error();
 			};
 			await w.block(7);
+			expect(heldLines(w)).to.deep.equal([]);
+			await w.block(3);
 			expect(frozen(w)).to.have.members([own, child]);
 			w.proof = proof;
 			await w.block();
 			expect(frozen(w)).to.deep.equal([]);
-			expect(heldLines(w)).to.deep.equal([]);
+			expect(heldLines(w).map(({ reason }) => reason)).to.deep.equal(
+				Array(lines).fill('busy')
+			);
 		});
 
-	it('do not change while the history of an input has no answer', async () => {
+	it('stay free where the server proves nothing any more, and no line says otherwise', async () => {
+		const { w } = await lost();
+		await w.block(6);
+		expect(frozen(w)).to.deep.equal([]);
+		for (const error of [
+			unansweredRead(new Error('busy')),
+			new Error('claims too little work')
+		]) {
+			w.proof = async (): Promise<never> => {
+				throw error;
+			};
+			await w.block(3);
+		}
+		expect(frozen(w)).to.deep.equal([]);
+		expect(heldLines(w)).to.deep.equal([]);
+	});
+
+	it('do not change while the history of an input has no answer, with a line from the third on', async () => {
 		const { w, own, child, peers, spend } = await lost();
-		w.leaveUnread(peers, 0, ['getScriptHashHistory']);
-		await w.block(8);
+		const unread = (): void =>
+			w.leaveUnread(peers, 0, ['getScriptHashHistory']);
+		unread();
+		await w.block(2);
+		w.answerAll();
+		await w.block();
+		unread();
+		await w.block(2);
+		expect(heldLines(w)).to.deep.equal([]);
+		await w.block(3);
+		expect(heldLines(w).map(({ reason }) => reason)).to.deep.equal([
+			'no answer for this script'
+		]);
 		expect(frozen(w)).to.have.members([own, child]);
 		w.answerAll();
 		await w.block();
 		expect(frozen(w)).to.deep.equal([]);
-		w.leaveUnread(peers, 0, ['getScriptHashHistory']);
+		unread();
 		w.forget(spend.getId());
 		await w.block(2);
 		expect(frozen(w)).to.deep.equal([]);
@@ -375,7 +409,9 @@ describe("Mainnet's rules: the coins of an opening that can never confirm", func
 			txid === lie ? spend.toBuffer() : get(txid);
 		await w.block(8);
 		expect(frozen(w)).to.have.members([own, child]);
-		expect(heldLines(w)).to.deep.equal([]);
+		expect(heldLines(w).map(({ reason }) => reason)).to.deep.equal([
+			`The server gave another transaction for ${lie}`
+		]);
 	});
 
 	it('are asked after once at each tip', async () => {

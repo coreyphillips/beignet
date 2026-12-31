@@ -10,7 +10,8 @@ import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 import type { IFundingInput } from '../storage/final-branch-readers';
 import {
 	AssetSpliceTipChangedError,
-	isUnansweredRead
+	isUnansweredRead,
+	UNANSWERED_READS_REPORTED
 } from './unanswered-read';
 
 /** As deep as a close that ends what its channel holds (`ASSET_FAIL_BACK_DEPTH`). */
@@ -34,26 +35,35 @@ export class LostFunding {
 	private readonly scripts = new Map<string, Buffer>();
 	/** Which transactions spend an input, by outpoint and txid. */
 	private readonly spends = new Map<string, boolean>();
+	/** How many checks in a row a failed read has left open. */
+	private failed = 0;
 
 	constructor(private readonly funding: string) {}
 
 	/**
 	 * Whether something else has spent one of `inputs` for good. Undefined
-	 * where a read without an answer leaves that open.
+	 * where a failed read leaves that open, and the error of that read from the
+	 * `UNANSWERED_READS_REPORTED`th such check in a row on.
 	 */
 	async check(
 		inputs: readonly IFundingInput[],
 		chain: ILostFundingReads
 	): Promise<boolean | undefined> {
+		const before = this.failed;
+		this.failed = 0;
 		let open = false;
-		let unproven: UnprovenSpendError | undefined;
+		let unproven: unknown;
+		let failed: unknown;
 		for (const input of inputs)
 			try {
 				if (await this.spent(input, chain)) return true;
 			} catch (error) {
-				if (error instanceof UnprovenSpendError) unproven = error;
 				open = true;
+				if (error instanceof UnprovenSpendError) unproven = error;
+				else if (!(error instanceof AssetSpliceTipChangedError)) failed = error;
 			}
+		if (failed) this.failed = before + 1;
+		if (this.failed >= UNANSWERED_READS_REPORTED) unproven ??= failed;
 		if (unproven) throw unproven;
 		return open ? undefined : false;
 	}

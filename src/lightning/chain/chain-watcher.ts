@@ -176,7 +176,13 @@ interface IWatchedFunding {
 	/** What the last check of a final funding showed, and the tip it began at. */
 	finalRead?: IFinalFundingRead & { observation: number; ended?: true };
 	/** Whether something else has spent what a final funding spends, asked once at a tip. */
-	lostFunding?: { check: LostFunding; observation?: number; told?: true };
+	lostFunding?: {
+		check: LostFunding;
+		observation?: number;
+		/** What the last answer said. */
+		lost?: boolean;
+		told?: true;
+	};
 	/**
 	 * Consecutive confirmation checks in which the funding tx was absent from
 	 * the script's history entirely (neither mempool nor chain). A zero-conf
@@ -4249,7 +4255,8 @@ export class ChainWatcher extends EventEmitter {
 	 * Under mainnet's rules, after a check that did not find this final funding:
 	 * whether something else has spent one of its inputs for good, so that the
 	 * coins that wait for it are free. Asked once at a tip. Where the block of
-	 * that spend cannot be proved the coins wait on, which is told once.
+	 * that spend cannot be proved, or a read fails again and again, the coins
+	 * wait on, which is told once.
 	 */
 	private async checkLostFunding(
 		key: string,
@@ -4260,8 +4267,10 @@ export class ChainWatcher extends EventEmitter {
 		const { channelId, txid } = watched;
 		const id = channelId.toString('hex');
 		if (this.tipGeneration !== this.lifecycleGeneration) return;
-		if (known || unspent !== undefined)
+		if (known || unspent !== undefined) {
+			if (watched.lostFunding) watched.lostFunding.lost = false;
 			return this.channelManager.noteFundingLost?.(id, txid, false);
+		}
 		if (known === undefined || watched.lostFunding?.observation === observation)
 			return;
 		const inputs = this.channelManager.finalFundingInputs?.(id, txid);
@@ -4285,10 +4294,12 @@ export class ChainWatcher extends EventEmitter {
 						prove.call(this.backend, of, height)
 				})
 			});
-			if (current() && lost !== undefined)
-				this.channelManager.noteFundingLost?.(id, txid, lost);
+			if (!current() || lost === undefined) return;
+			run.lost = lost;
+			this.channelManager.noteFundingLost?.(id, txid, lost);
 		} catch (error) {
-			if (!current() || run.told) return;
+			// While it is lost the coins are free, whatever the server fails to say.
+			if (!current() || run.lost || run.told) return;
 			run.told = true;
 			this.emit('final:coins-held', channelId, txid, errorText(error));
 		}

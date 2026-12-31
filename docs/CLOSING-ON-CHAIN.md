@@ -26,7 +26,7 @@ It is about final channels. The parts up to [What the close brings](#what-the-cl
 
 Only the coins are let go. The channel's record stays, and its funding and its exit go to the server at each block as before. While the server has no answer nothing changes, and a start sets the coins aside until there is one.
 
-For a funding that can never confirm, the wallet proves the block that has the other spend. Where the server does not give what that takes, the coins stay set aside, and the log has the line `coins_held_unproven`. Another server helps.
+For a funding that can never confirm, the wallet proves the block that has the other spend. Where the server does not give what that takes, or keeps failing to say what has spent an input, the coins stay set aside, and the log has the line `coins_held_unproven`. Another server helps.
 
 ### What it may cost
 
@@ -136,4 +136,4 @@ The figures go by the transaction that closed the channel, and not by the channe
 | `final_exit_waits` | At each change of the word, with the reason the server or the wallet gave. `waitsFor` is `null` once a block has the close. |
 | `final_funding_unread` | The server has no answer for a funding. |
 | `final_funding_read` | It has one again. |
-| `coins_held_unproven` | Something else has spent what a funding needs, and nothing proves the block that has it, with the reason. The coins that wait for the funding stay set aside. Once for each funding. |
+| `coins_held_unproven` | The server does not have a funding that coins wait for, and the wallet cannot tell whether something else has spent for good what that funding needs. Either nothing proves the block that has such a spend, or a read has failed at three blocks in a row. With the reason. The coins stay set aside. Once for each funding. |
