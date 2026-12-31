@@ -488,7 +488,12 @@ export interface IRisingClaim {
 /** By itself, while the estimate stays low, a claim or a child rises to ten times this, in sat/vB. */
 export const FIRST_RATE = 10;
 
-export type ClaimAt = { sourceHeight: number; tip: number };
+export type ClaimAt = {
+	sourceHeight: number;
+	tip: number;
+	/** Told why there is no claim, where that is not the wallet host. */
+	waits?: (what: 'fee') => void;
+};
 
 /** The height from which `claim` can be in a block. */
 const dueHeight = (

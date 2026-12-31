@@ -10,6 +10,7 @@ import type { IRoutingHintHop, Network } from '../invoice/types';
 import type { IBolt12Invoice } from '../offer/types';
 import type { IChannelConfig, ChannelState } from '../channel/types';
 import type { IConversionStatus } from '../channel/asset-opening-provider';
+import type { IFinalCloseOutput } from '../channel/final-closes';
 import type { IFinalExitWait } from '../channel/final-exit-waits';
 import type {
 	IAuxiliaryChannelConfig,
@@ -1678,6 +1679,26 @@ export interface ICloseStatus {
 	 * spendable. Only present for our own force close once computable.
 	 */
 	fundsAvailableHeight?: number;
+	/**
+	 * Of a final channel only, as the two below: the transaction that closed it
+	 * is an asset channel's. The channel's own `auxiliary` is its current type,
+	 * and a close in the middle of a switch can be of the other one.
+	 */
+	auxiliary?: true;
+	/**
+	 * The outputs of the close that are this side's, or may become it, each at
+	 * the place where it is now. One that the peer took in a block is not in the
+	 * list any more. Absent before the close is seen, and where this side has no
+	 * data of the transaction.
+	 */
+	outputs?: IFinalCloseOutput[];
+	/**
+	 * Always there on a final channel, and absent on every other: nothing more
+	 * is to come of the close. True once every output is settled and all of it
+	 * is 6 blocks deep. A reorganisation takes it back, and so does the preimage
+	 * of a payment that this side did not have at its expiry.
+	 */
+	over?: boolean;
 }
 
 // ─── Channel Routing Policy ───

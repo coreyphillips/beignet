@@ -319,6 +319,8 @@ export function stalledAssetUpdate(
  *   state or of any state above it, which one side can still broadcast;
  * - a round past this side's offer whose next state keeps an HTLC within
  *   the ledger's window: no later stage of it can run.
+ *
+ * Returns the reason that the close is listed with.
  */
 export function assetUpdateExitDue(
 	store: SqliteStorage,
@@ -328,7 +330,7 @@ export function assetUpdateExitDue(
 	claimMargin: number,
 	offeredGrace: number,
 	decided: (htlcId: bigint, hash: Buffer) => boolean
-): boolean {
+): 'HTLC_CLAIM_FORCE_CLOSE' | 'HTLC_EXPIRY_FORCE_CLOSE' | undefined {
 	const head = outbox.head;
 	const committed = head.committed?.htlcs ?? [];
 	for (const h of committed) {
@@ -339,16 +341,16 @@ export function assetUpdateExitDue(
 				? own.kind === 'fulfill'
 				: decided(BigInt(h.id), Buffer.from(h.paymentHash, 'hex'))
 		)
-			return true;
+			return 'HTLC_CLAIM_FORCE_CLOSE';
 	}
 	const offeredDue = (htlcs: readonly IAssetUpdateSavedHtlc[]): boolean =>
 		htlcs.some(
 			(h): boolean =>
 				h.offeredBy === 'local' && tip >= h.cltvExpiry + offeredGrace
 		);
-	if (offeredDue(committed)) return true;
+	if (offeredDue(committed)) return 'HTLC_EXPIRY_FORCE_CLOSE';
 	const round = head.inProgress;
-	if (!round) return false;
+	if (!round) return undefined;
 	const history = assetUpdateHistory(store, id);
 	if (
 		[...history.states.values()].some(
@@ -358,16 +360,16 @@ export function assetUpdateExitDue(
 			offeredDue(s.htlcs)
 		)
 	)
-		return true;
-	return (
-		history.stages.has(head.nextNumber + '/offer') &&
+		return 'HTLC_EXPIRY_FORCE_CLOSE';
+	return history.stages.has(head.nextNumber + '/offer') &&
 		[
 			...keptAssetHtlcs(committed, round.changes),
 			...round.changes.flatMap((c): { cltvExpiry: number }[] =>
 				isAdd(c) ? [c.htlc] : []
 			)
 		].some((h): boolean => h.cltvExpiry <= tip + WINDOW)
-	);
+		? 'HTLC_EXPIRY_FORCE_CLOSE'
+		: undefined;
 }
 
 /**

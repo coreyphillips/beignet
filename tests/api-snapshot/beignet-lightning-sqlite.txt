@@ -179,6 +179,7 @@ property IAssetCloseFunding.remoteBalanceMsat: bigint
 property IAssetCloseFunding.script: Buffer
 property IAssetCloseFunding.splicing: boolean
 property IAssetCloseFunding.stateNumber: string
+property IAssetCloseFunding.units: readonly [ boolean, boolean ]
 property IAssetCloseFunding.updating: boolean
 property IAssetCloseFunding.value: number
 unexported interface IAssetOpeningEvidence

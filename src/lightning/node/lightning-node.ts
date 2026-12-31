@@ -901,6 +901,12 @@ const FINAL_OPEN_STATES: ReadonlySet<ChannelState> = new Set([
 	ChannelState.CHANNEL_READY,
 	ChannelState.AWAITING_REESTABLISH
 ]);
+/** The states of a final channel on its way to the chain. */
+const FINAL_CLOSING_STATES: ReadonlySet<ChannelState> = new Set([
+	ChannelState.SHUTTING_DOWN,
+	ChannelState.NEGOTIATING_CLOSING,
+	ChannelState.FORCE_CLOSED
+]);
 
 /**
  * #2187 Step 1 (section 10, MUST 3): the texts of a forward over a plain
@@ -18935,13 +18941,33 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const channels = this.channelManager.listChannels();
 		return channels
 			.map((ch) => this.buildChannelInfo(ch))
-			.concat(this.channelManager.finalOpeningInfo());
+			.concat(this.finalChannelInfo());
 	}
 
 	getChannel(channelId: Buffer): IChannelInfo | undefined {
 		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) return this.channelManager.finalOpeningInfo(channelId)[0];
+		if (!channel) return this.finalChannelInfo(channelId)[0];
 		return this.buildChannelInfo(channel);
+	}
+
+	/** The rows of final channels. That a server took this side's exit, this node alone knows. */
+	private finalChannelInfo(id?: Buffer): IChannelInfo[] {
+		return this.channelManager
+			.finalOpeningInfo(id)
+			.map(({ closeStatus, ...row }) =>
+				closeStatus
+					? {
+							...row,
+							closeStatus: {
+								...closeStatus,
+								broadcast:
+									closeStatus.broadcast ||
+									!!this._lastCloseBroadcast.get(row.channelId.toString('hex'))
+										?.ok
+							}
+					  }
+					: row
+			);
 	}
 
 	getChannelHealth(channelId: Buffer): IChannelHealth | null {
@@ -51925,11 +51951,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// type is plain, which a switch changes at its lock: up to the lock of a
 		// switch to an asset, and from the lock of a switch back. The list can
 		// have an open one wait for its funding too, above all after a restart,
-		// until the chain has shown it again.
+		// until the chain has shown it again. Of one that closes only what is not
+		// decided counts here, on every type once the close is seen: until then
+		// the ledger has it.
 		for (const info of this.channelManager.finalOpeningInfo()) {
+			const seen = (
+				info.closeStatus ??
+				(info.exit && this.channelManager.seenFinalClose(info.channelId))
+			)?.outputs;
+			for (const output of seen ?? [])
+				if (output.unsettled)
+					unsettledBalanceMsat += BigInt(output.valueSats) * 1000n;
+			const closing = FINAL_CLOSING_STATES.has(info.state);
 			if (
+				seen ||
 				info.auxiliary ||
-				(!FINAL_OPEN_STATES.has(info.state) &&
+				(!closing &&
+					!FINAL_OPEN_STATES.has(info.state) &&
 					info.state !== ChannelState.AWAITING_FUNDING_CONFIRMED)
 			)
 				continue;
@@ -51939,9 +51977,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// what the opening put in.
 			const status = this.finalStatusOf(id);
 			if (!status) continue;
+			for (const htlc of status.htlcs) unsettledBalanceMsat += htlc.amountMsat;
+			if (closing) continue;
 			localBalanceMsat += status.localBalanceMsat - this.finalSpliceOutMsat(id);
 			remoteBalanceMsat += status.remoteBalanceMsat;
-			for (const htlc of status.htlcs) unsettledBalanceMsat += htlc.amountMsat;
 		}
 
 		return {

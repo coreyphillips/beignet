@@ -1160,7 +1160,7 @@ interface BalanceInfo {
   onchain: number;          // sats
   lightning: number;        // sats
   total: number;            // sats
-  unsettledSats?: number;   // sats locked in in-flight HTLCs
+  unsettledSats?: number;   // sats locked in in-flight HTLCs, also those of a closing final channel until they are decided
   assetChannelSats?: number;        // sats on this side of asset channels that are not closing and not over (opening, open, peer away, failed); only with one, in neither lightning nor total
   assetChannelClosingSats?: number; // sats on this side of asset channels that are closing (see below); only with one
 }
@@ -1214,6 +1214,24 @@ interface ChannelInfo {
     confirmationHeight: number;  // 0 while unconfirmed
     resolution: 'pending' | 'sweeping' | 'resolved';
     fundsAvailableHeight?: number;  // to_local CSV maturity, our force close only
+    // On a final channel only: see docs/CLOSING-ON-CHAIN.md
+    over?: boolean;         // always there: nothing more is to come, and all of it is 6 blocks deep
+    auxiliary?: true;       // an asset channel's transaction closed it, whatever the channel's own type is
+    outputs?: {             // what the close has for this wallet, each output where it is now; absent until the close is seen
+      txid: string;
+      vout?: number;        // absent for the units of an agreed close
+      valueSats: number;
+      kind: 'balance' | 'sent' | 'received' | 'penalty';
+      asset?: true;         // it carries units of an asset
+      address?: string;     // what an agreed close pays
+      unsettled?: true;     // a payment that the peer can still take
+      waitsFor?: 'time' | 'block' | 'depth' | 'preimage' | 'fee' | 'coin' | 'host' | 'server';
+      fromHeight?: number;  // the first block that can have its claim, while it waits for 'time'
+      untilHeight?: number; // the expiry of a payment to this wallet
+      spendingTxid?: string;
+      spendingHeight?: number;  // 0 in the mempool
+      left?: true;          // too small to pay for its own claim: it stays behind
+    }[];
   };
 }
 
@@ -1506,9 +1524,11 @@ interface LogEntry {
 }
 ```
 
-`assetChannelClosingSats` (on `getBalance()` and `GET /balance`) is the local balance of every asset channel that is SHUTTING_DOWN, NEGOTIATING_CLOSING, or FORCE_CLOSED with this wallet's balance output not yet spent in a block. An asset channel is in no figure for bitcoin on its way back to the wallet, `pendingCloseBalanceSats` included, because its bitcoin stays under the asset outputs that the close or the sweep pays; this figure is where it is read while the channel closes, which after a force close is the whole of the closer's delay. It is absent from the answer of a wallet with no such channel. Every asset channel that is not over is in exactly one of the two figures: `assetChannelSats` holds each one that is not closing, whatever its state (still opening; open; waiting for its peer; failed and not yet closed), and `assetChannelClosingSats` each one that is. A channel is counted once its funding transaction is out: one this wallet funds from the moment the node has broadcast the transaction and the network took it, one the peer funds from the moment the node has seen it confirmed. Until then it is in neither, whatever its state, because the coins a funding transaction spends are still in `onchain` while the transaction only exists: an opening given up between `funding_created` and the broadcast is never counted. A funding the host signs and publishes itself is counted from its confirmation, since the node does not see that broadcast. The broadcast is what the running node saw: after a restart a channel whose funding is still unconfirmed is counted again once the node has handed the retained transaction to the network again, which it does when it starts and on every block. A closed channel and a force closed one whose balance output has been spent are in neither.
+`assetChannelClosingSats` (on `getBalance()` and `GET /balance`) is the local balance of every asset channel that is SHUTTING_DOWN, NEGOTIATING_CLOSING, or FORCE_CLOSED with this wallet's balance output not yet spent in a block. An asset channel is in no figure for bitcoin on its way back to the wallet, `pendingCloseBalanceSats` included, because its bitcoin stays under the asset outputs that the close or the sweep pays; this figure is where it is read while the channel closes, which after a force close is the whole of the closer's delay. It is absent from the answer of a wallet with no such channel. Every asset channel that is not over is in exactly one of the two figures: `assetChannelSats` holds each one that is not closing, whatever its state (still opening; open; waiting for its peer; failed and not yet closed), and `assetChannelClosingSats` each one that is. A channel is counted once its funding transaction is out: one this wallet funds from the moment the node has broadcast the transaction and the network took it, one the peer funds from the moment the node has seen it confirmed. Until then it is in neither, whatever its state, because the coins a funding transaction spends are still in `onchain` while the transaction only exists: an opening given up between `funding_created` and the broadcast is never counted. A funding the host signs and publishes itself is counted from its confirmation, since the node does not see that broadcast. The broadcast is what the running node saw: after a restart a channel whose funding is still unconfirmed is counted again once the node has handed the retained transaction to the network again, which it does when it starts and on every block. A closed channel and a force closed one whose balance output has been spent are in neither. A final channel whose close is seen counts by that close instead, see below.
 
 `pendingCloseBalanceSats` is the local balance of every SHUTTING_DOWN, NEGOTIATING_CLOSING and FORCE_CLOSED channel whose funds the wallet does not count yet. A FORCE_CLOSED channel leaves the figure in the same read in which the wallet history first holds the sweep of its balance output (our to_remote on the peer's commitment, our to_local on ours), which the wallet counts from the mempool on, so a sat of the channel is in `onchainBalanceSats` or in `pendingCloseBalanceSats`, never both. If the wallet drops the sweep again (evicted, replaced, a restart before its first sync), the channel is back in the figure in that read. A sweep that paid the funding-key fallback address, which the wallet does not scan, ends the count in the read in which the wallet history first holds the transaction that spends it: the automatic timeout force closes of earlier versions swept there even with a wallet address available, and a node with no wallet address still does. `recover-fallback-funds`, which the daemon also runs at start once Electrum is connected, is that transaction: it pays those sats into the wallet, which counts them from the mempool on. Until it runs the sats stay in `pendingCloseBalanceSats`, also once the sweep is in a block, so while the channel is force closed they are in one figure, never in both and never in neither.
+
+A final channel whose close the node has seen counts by the outputs of the transaction that closed it (`closeStatus.outputs`), whatever its type and whoever sent it. What is not home yet is in `pendingCloseBalanceSats`, or in `assetChannelClosingSats` where the close is an asset channel's. A payment that is not decided is in `unsettledSats`. An output leaves its figure in the read in which the wallet history holds the transaction that brings it home, and the sats under units once a block has their payout and the wallet host has it. So does an agreed close, whichever side's version the network has. An output that is too small to pay for its own claim is in no figure. [docs/CLOSING-ON-CHAIN.md](../../docs/CLOSING-ON-CHAIN.md#in-the-balance) has the table.
 
 ### Channel States
 
@@ -1523,8 +1543,8 @@ Channels progress through these states:
 | `AWAITING_REESTABLISH` | No | Reconnected after disconnect, re-syncing state |
 | `SHUTTING_DOWN` | No | Cooperative close initiated, no new HTLCs |
 | `NEGOTIATING_CLOSING` | No | Exchanging closing fee proposals |
-| `FORCE_CLOSED` | No | A unilateral close is on chain and the chain monitor is sweeping our outputs |
-| `CLOSED` | No | Channel closed (cooperative or forced). A force close gets here once every output that is ours to claim is swept and 100 blocks deep; the peer's own output (its to_remote on our commitment, its to_local on its own current one) does not hold the transition, since only the peer can spend it |
+| `FORCE_CLOSED` | No | A unilateral close is on chain and the chain monitor is sweeping our outputs. A final channel stays here: `closeStatus.over` says when nothing more is to come |
+| `CLOSED` | No | Channel closed (cooperative or forced). A force close gets here once every output that is ours to claim is swept and 100 blocks deep; the peer's own output (its to_remote on our commitment, its to_local on its own current one) does not hold the transition, since only the peer can spend it. A final channel is here from when both sides have signed a close: `closeStatus` says how far that is |
 
 Only channels in `NORMAL` state can send/receive payments.
 

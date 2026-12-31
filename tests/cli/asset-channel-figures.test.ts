@@ -29,6 +29,7 @@ describe('The daemon and an asset channel: bitcoin figures (#2093)', () => {
 			methods.getPendingCloseBalanceSats.call({
 				isForceCloseBalanceInWallet: (): boolean => false,
 				isForceCloseBalanceRecoveredFromFallback: (): boolean => false,
+				finalCloseOwed: methods.finalCloseOwed,
 				node: {
 					listChannels: (): Row[] => rows,
 					getChannelManager: (): unknown => ({

@@ -146,7 +146,8 @@ export interface IAuxiliaryChannelInfo {
 	 * asset payout is imported (the host's `restoreOutputReceipt` returned).
 	 * Bitcoin-only outputs count the same, with nothing to import; this
 	 * node's anchor does not, as it is never claimed once the commitment
-	 * confirms. Nothing more of this node's moves on that close. Stored once
+	 * confirms, nor does an output too small to pay for its own claim, which
+	 * stays behind. Nothing more of this node's moves on that close. Stored once
 	 * set, so it reads the same after a restart, before any chain pass, and
 	 * never goes back. Present only when true. Absent means not known
 	 * recovered, not pending: it is never set for a cooperative close, this
@@ -156,7 +157,10 @@ export interface IAuxiliaryChannelInfo {
 	 * once the peer has taken an asset output, a host with no output import
 	 * (`restoreOutputReceipt`). It is not set while the switch is off or the
 	 * host declares no payments version, and is set at the next chain pass
-	 * once both hold again.
+	 * once both hold again. The row's `closeStatus.over` answers for every
+	 * close of a final channel, also a cooperative one: a received HTLC
+	 * without its preimage holds it up until its expiry only, and it goes
+	 * back where a reorganisation does.
 	 */
 	closeRecovered?: true;
 	/** The HTLCs in flight on the channel, each side's, with what they carry. */

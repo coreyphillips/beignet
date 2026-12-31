@@ -5996,7 +5996,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						blockHeight: { type: 'integer' },
 						onchainBalanceSats: { type: 'integer' },
 						lightningBalanceSats: { type: 'integer' },
-						pendingCloseBalanceSats: { type: 'integer' },
+						pendingCloseBalanceSats: {
+							type: 'integer',
+							description:
+								"The local balance of closing channels that the wallet does not count yet. Of a final channel whose close is seen it is what the outputs of that close still have to bring (closeStatus.outputs), unless the close is an asset channel's: that one is in assetChannelClosingSats of GET /balance"
+						},
 						erroredBalanceSats: { type: 'integer' },
 						splicingBalanceSats: {
 							type: 'integer',
@@ -6113,7 +6117,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						onchain: { type: 'integer' },
 						lightning: { type: 'integer' },
 						total: { type: 'integer' },
-						unsettledSats: { type: 'integer' },
+						unsettledSats: {
+							type: 'integer',
+							description:
+								'Sats in payments under way, also those that were open in a final channel when it closed, until they are decided'
+						},
 						splicingSats: {
 							type: 'integer',
 							description:
@@ -6127,7 +6135,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						assetChannelClosingSats: {
 							type: 'integer',
 							description:
-								"The sats on this wallet's side of its asset channels that are closing: shutting down, negotiating a close, or force closed with its balance output not yet spent in a block. Present only while it has one. A closing asset channel is in no other figure, pendingCloseBalanceSats included: its bitcoin stays under the asset outputs the close or the sweep pays. Excluded from lightning and from total"
+								"The sats on this wallet's side of its asset channels that are closing: shutting down, negotiating a close, or force closed with its balance output not yet spent in a block. Present only while it has one. A closing asset channel is in no other figure, pendingCloseBalanceSats included: its bitcoin stays under the asset outputs the close or the sweep pays. Excluded from lightning and from total. A final channel whose close is seen counts here when an asset channel's transaction closed it (closeStatus.auxiliary), with what its outputs still have to bring"
 						},
 						conflictedSats: {
 							type: 'integer',
@@ -6778,6 +6786,100 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							type: 'integer',
 							description:
 								'Height at which the to_local CSV matures and our main balance becomes spendable; only present for our own force close once computable'
+						},
+						over: {
+							type: 'boolean',
+							description:
+								'Of a final channel, where it is always present: nothing more is to come of the close. True once every output is settled and 6 blocks deep, false as long as the node does not know that. A reorganisation takes it back, and so does the preimage of a payment that this wallet did not have at its expiry'
+						},
+						auxiliary: {
+							type: 'boolean',
+							enum: [true],
+							description:
+								"Of a final channel: the transaction that closed it is an asset channel's. The row's own auxiliary is the channel's current type, and a close in the middle of a switch can be of the other one"
+						},
+						outputs: {
+							type: 'array',
+							description:
+								"Of a final channel: the outputs of the close that are this wallet's, or may become it, each at the place where it is now. One that the peer took in a block is not in the list any more. Absent before the close is seen, and where this wallet has no data of the transaction. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
+							items: { $ref: '#/components/schemas/FinalCloseOutput' }
+						}
+					}
+				},
+				FinalCloseOutput: {
+					type: 'object',
+					required: ['txid', 'valueSats', 'kind'],
+					properties: {
+						txid: {
+							type: 'string',
+							description:
+								'The closing transaction, or the one that claimed a payment for this wallet and holds it now'
+						},
+						vout: {
+							type: 'integer',
+							description:
+								'Absent for the units of an agreed close, whose outputs the wallet host knows'
+						},
+						valueSats: { type: 'integer' },
+						kind: {
+							type: 'string',
+							enum: ['balance', 'sent', 'received', 'penalty'],
+							description:
+								'sent and received: a payment that was open. penalty: what the peer gave up by closing with an old state'
+						},
+						asset: {
+							type: 'boolean',
+							enum: [true],
+							description: 'It carries units of an asset'
+						},
+						address: {
+							type: 'string',
+							description: 'The address that an agreed close pays'
+						},
+						unsettled: {
+							type: 'boolean',
+							enum: [true],
+							description:
+								'A payment that is not decided: the peer can still take it. It counts in unsettledSats'
+						},
+						waitsFor: {
+							type: 'string',
+							enum: [
+								'block',
+								'time',
+								'preimage',
+								'fee',
+								'coin',
+								'host',
+								'server',
+								'depth'
+							],
+							description:
+								'Absent once nothing more is to come of it. block: the transaction that has it, or the one that spends it, is in no block. time: its claim can be in a block from fromHeight on. preimage: a payment to this wallet that nobody has settled. fee: its claim costs too much now, or there is no estimate. coin: its claim needs a confirmed coin of the wallet. host: the wallet host has yet to pay its units out, or to take them in. server: the server has not taken the claim, or has not shown it. depth: it is home, in a block that is not 6 deep'
+						},
+						fromHeight: {
+							type: 'integer',
+							description:
+								'While it waits for time, the first block that can have its claim'
+						},
+						untilHeight: {
+							type: 'integer',
+							description:
+								'The expiry of a payment to this wallet, from which on the payer can take it back'
+						},
+						spendingTxid: {
+							type: 'string',
+							description: 'The transaction that spends it'
+						},
+						spendingHeight: {
+							type: 'integer',
+							description: 'The height of its block, 0 in the mempool'
+						},
+						left: {
+							type: 'boolean',
+							enum: [true],
+							description:
+								'It is too small to pay for its own claim: it stays behind, and counts in no figure'
 						}
 					}
 				},

@@ -23,7 +23,7 @@ const MAX_UNITS = 0xffffffffffffffffn;
 /** A taproot script of any key: only its length and form matter to dust and weight. */
 const TAPROOT = Buffer.concat([Buffer.from('5120', 'hex'), Buffer.alloc(32)]);
 /** The smallest taproot output a default node relays. */
-const ASSET_OUTPUT_SATS = 330n;
+export const ASSET_OUTPUT_SATS = 330n;
 /**
  * What the opener may lose above the fee for the weight: one dust balance
  * of each side, which no output can carry.

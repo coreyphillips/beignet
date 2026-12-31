@@ -62,7 +62,10 @@ import type {
 	IAssetOpeningPayout,
 	IAuxiliaryDualFunding
 } from '../../../src/lightning/channel/asset-opening-provider';
-import type { AssetUpdateChange } from '../../../src/lightning/channel/asset-splice-update-provider';
+import type {
+	AssetUpdateChange,
+	IAssetSpliceUpdateHost
+} from '../../../src/lightning/channel/asset-splice-update-provider';
 import type { IFinalOutputClaim } from '../../../src/lightning/chain/final-output-claims';
 import { sha256 } from '../../../src/lightning/crypto/provider';
 import {
@@ -862,7 +865,8 @@ export async function assetRound(
 	id: string,
 	changes: (i: number) => AssetUpdateChange[],
 	blockHeight = 600000,
-	version: 1 | 2 = 1
+	version: 1 | 2 = 1,
+	hostOf?: (i: number) => IAssetSpliceUpdateHost
 ): Promise<bigint> {
 	const { assetUpdateTestHost } = await import('./asset-splice-update');
 	const h = assetSpliceUpdateHead(devices[0].store, id).nextNumber;
@@ -876,7 +880,9 @@ export async function assetRound(
 			version
 		)
 	);
-	const hosts = rounds.map((_, i) => assetUpdateTestHost(i, [], 1));
+	const hosts = rounds.map(
+		(_, i) => hostOf?.(i) ?? assetUpdateTestHost(i, [], 1)
+	);
 	const offers = rounds.map((r) => r.offer());
 	rounds.forEach((r, i) => r.acceptOffer(offers[1 - i]));
 	const joint = (await Promise.all(

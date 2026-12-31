@@ -13,6 +13,7 @@ import {
 	startCommitmentSigningSession,
 	verifyPartialCommitmentSig
 } from '../channel/commitment-musig';
+import { ASSET_OUTPUT_SATS } from '../channel/asset-close-agreement';
 import { isValidShutdownScript } from '../channel/validation';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import {
@@ -47,6 +48,8 @@ export interface IAssetCloseFunding {
 	priorDigest?: string;
 	localBalanceMsat: bigint;
 	remoteBalanceMsat: bigint;
+	/** Whether each side has units: this one, and the peer. */
+	units: readonly [boolean, boolean];
 	isInitiator: boolean;
 	htlcs: number;
 	/** An update round is under way, or either side's layout of one stands. */
@@ -57,14 +60,16 @@ export interface IAssetCloseFunding {
 
 export function assetCloseFunding(
 	store: SqliteStorage,
-	id: string
+	id: string,
+	/** Also once this side has asked for an exit. */
+	exiting = false
 ): IAssetCloseFunding | undefined {
 	const opening = store.loadFinalDaemonOpening(id);
 	if (
 		!store.canRecoverAssetSplice ||
 		!opening?.readyExchanged ||
 		!opening.funding ||
-		opening.exitToBroadcast
+		(opening.exitToBroadcast && !exiting)
 	)
 		return undefined;
 	const record = channelTypeRecordsOf(store, id).at(-1);
@@ -96,6 +101,7 @@ export function assetCloseFunding(
 		record && BigInt(record.stateNumber),
 		committed
 	);
+	const leaves = live ?? opening.session.assetEvidence?.local;
 	return {
 		funding,
 		fundingRoot,
@@ -111,6 +117,7 @@ export function assetCloseFunding(
 		remoteBalanceMsat: live
 			? BigInt(live.remoteBalanceMsat)
 			: BigInt(opening.candidate.remoteContributionSats) * 1000n,
+		units: [!!leaves?.toLocal, !!leaves?.toRemote],
 		isInitiator: opening.candidate.isInitiator,
 		htlcs: committed?.htlcs.length ?? 0,
 		// A layout either side offered may still be acknowledged.
@@ -119,6 +126,42 @@ export function assetCloseFunding(
 		splicing:
 			!!info.pending.length || !!info.reconciliation || !!info.awaitingImport
 	};
+}
+
+/**
+ * The sats that the agreed close `tx` pays under this side's units. Each side
+ * gets its balance, the acceptor at least the smallest output for its units,
+ * and the opener pays the fee (`checkAssetCloseDescription`). Which outputs are
+ * whose, the wallet host knows.
+ */
+export function assetCloseUnitSats(
+	store: SqliteStorage,
+	id: string,
+	tx: Transaction,
+	/** The scripts of the two bitcoin outputs: this side's, and the peer's. */
+	...scripts: readonly [Buffer, Buffer]
+): number {
+	const held = assetCloseFunding(store, id, true);
+	if (!held?.units[0]) return 0;
+	const paid = scripts.map(
+		(script) => tx.outs.find((out) => out.script.equals(script))?.value ?? 0
+	);
+	const acceptor = held.isInitiator ? 1 : 0;
+	const balance = held.isInitiator
+		? held.remoteBalanceMsat
+		: held.localBalanceMsat;
+	const carried = held.units[acceptor]
+		? Math.max(
+				Number(balance / 1000n) - paid[acceptor],
+				Number(ASSET_OUTPUT_SATS)
+		  )
+		: 0;
+	return held.isInitiator
+		? tx.outs.reduce((sum, out) => sum + out.value, 0) -
+				paid[0] -
+				paid[1] -
+				carried
+		: carried;
 }
 
 /**

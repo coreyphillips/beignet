@@ -35,6 +35,7 @@ import { createFundingScript } from '../script/funding';
 import { createTaprootFundingScript } from '../script/funding-taproot';
 import { isTaprootChannel } from '../channel/types';
 import { decodeShortChannelId } from '../gossip/types';
+import type { FinalCloseRead, IFinalClosePass } from './final-close';
 import type { IFinalOutputClaim } from './final-output-claims';
 import type { IFundingSpendScan, SpendCheck } from './types';
 import { IRREVOCABLE_DEPTH } from './types';
@@ -52,6 +53,8 @@ import { assetCloseBuild, carriesPreimage } from './asset-close-recovery';
  * imports only types from the claims.
  */
 const ASSET_FAIL_BACK_DEPTH = 6;
+/** How the claim of an asset HTLC says that it needs a coin (ASSET_HTLC_CLAIM_TEXTS.waits). */
+const CLAIM_NEEDS_COIN = 'Asset HTLC claim waits for a wallet coin: ';
 
 bitcoin.initEccLib(ecc);
 
@@ -659,6 +662,17 @@ export interface IChainWatcherChannelManager {
 	finalResends?(id: string, reads: readonly IFinalFundingRead[]): Buffer[];
 	finalEndings?(id: string, outpoint: string): bitcoin.Transaction[];
 	finalCloseHeight?(id: string): number | undefined;
+	/**
+	 * A claims pass over `parent`, which closed the channel, begins: what it
+	 * reads of the outputs goes to the channel's row. Undefined for a close
+	 * that the manager does not hold.
+	 */
+	beginFinalClose?(
+		id: string,
+		parent: bitcoin.Transaction,
+		height: number,
+		claims: readonly IFinalOutputClaim[]
+	): IFinalClosePass | undefined;
 	handleFundingSpent(
 		channelId: Buffer,
 		spendingTx: bitcoin.Transaction,
@@ -2468,6 +2482,20 @@ export class ChainWatcher extends EventEmitter {
 		return txid;
 	}
 
+	/** Sends this side's claim of an output of a final channel's close. */
+	private async sendFinalClaim(
+		tx: bitcoin.Transaction,
+		seen: FinalCloseRead | undefined
+	): Promise<void> {
+		try {
+			await this.broadcastTransaction(tx.toBuffer());
+		} catch (err) {
+			if (this.isDuplicateRejection(err)) seen?.sent(tx);
+			throw err;
+		}
+		seen?.sent(tx);
+	}
+
 	private broadcastSucceeded(txid: string, raw: Buffer): void {
 		this.channelManager.observeAssetFundingBroadcast?.(txid, raw);
 		this.emit('broadcast:success', txid);
@@ -3468,6 +3496,20 @@ export class ChainWatcher extends EventEmitter {
 			this.tipGeneration === this.lifecycleGeneration
 				? new Set<number>()
 				: undefined;
+		const pass = this.channelManager.beginFinalClose?.(
+			idHex,
+			parent,
+			height,
+			claims
+		);
+		const reads = new Map<number, FinalCloseRead>();
+		for (const read of pass?.reads ?? []) {
+			const { outputIndex, left, next } = read.part;
+			// 0.47.12 paid for a payment's second stage at any price.
+			if (read.open || (left && next)) reads.set(outputIndex, read);
+			// What can never pay for its own claim holds up no recovered close.
+			if (left) settled?.add(outputIndex);
+		}
 		let waitsFor: FinalExitWait = 'block';
 		let why: string | undefined;
 		for (const claim of claims) {
@@ -3509,7 +3551,8 @@ export class ChainWatcher extends EventEmitter {
 								)
 									return;
 								settled.add(claim.outputIndex);
-							})
+							}),
+						reads.get(claim.outputIndex)
 					);
 			} catch (err) {
 				if (!this.isDuplicateRejection(err)) this.emitError(err);
@@ -3552,6 +3595,25 @@ export class ChainWatcher extends EventEmitter {
 				rate,
 				(): boolean => superseded() || this.tipObservation !== observation
 			);
+		if (pass) {
+			for (const claim of claims) reads.delete(claim.outputIndex);
+			for (const [outputIndex, read] of reads)
+				if (read.open)
+					await this.readFinalOutput(
+						channelId,
+						parent,
+						height,
+						outputIndex,
+						rate,
+						superseded,
+						read
+					);
+			if (!superseded())
+				pass.end(
+					this.tipGeneration === this.lifecycleGeneration &&
+						this.tipObservation === observation
+				);
+		}
 		// #2187 Step 6d (3.1): this node's anchor claim ends the outpoint's
 		// groups itself, 6 deep.
 		return claims.some((claim): boolean => !!claim.anchor);
@@ -3584,6 +3646,7 @@ export class ChainWatcher extends EventEmitter {
 			return;
 		try {
 			for (const outputIndex of unclaimed) {
+				if (settled.has(outputIndex)) continue;
 				await this.claimFinalOutput(
 					channelId,
 					parent,
@@ -3675,6 +3738,34 @@ export class ChainWatcher extends EventEmitter {
 		}
 	}
 
+	/** Reads an output that no claim is built for, for the channel's row. */
+	private async readFinalOutput(
+		id: Buffer,
+		parent: bitcoin.Transaction,
+		height: number,
+		outputIndex: number,
+		rate: number,
+		superseded: () => boolean,
+		seen: FinalCloseRead
+	): Promise<void> {
+		try {
+			await this.claimFinalOutput(
+				id,
+				parent,
+				height,
+				{ outputIndex, relativeDelay: 0, absoluteHeight: 0, tx: null },
+				rate,
+				superseded,
+				undefined,
+				undefined,
+				undefined,
+				seen
+			);
+		} catch (err) {
+			this.emitError(err as Error);
+		}
+	}
+
 	private async claimFinalOutput(
 		id: Buffer,
 		parent: bitcoin.Transaction,
@@ -3685,12 +3776,33 @@ export class ChainWatcher extends EventEmitter {
 		confirmedPayout?: () => void,
 		needs?: Map<string, number>,
 		/** #2360: called with the spend when the output is settled (see reportAssetCloseRecovered). */
-		settled?: (spend: bitcoin.Transaction, index: number) => void
+		settled?: (spend: bitcoin.Transaction, index: number) => void,
+		/** Notes what is read of the output, for the channel's row. Decides nothing here. */
+		seen?: FinalCloseRead
 	): Promise<void> {
 		if (superseded()) return;
 		const out = parent.outs[claim.outputIndex];
 		const at = parent.getId() + ':' + claim.outputIndex;
 		const scriptHash = computeScriptHash(out.script);
+		/** Its spend settles nothing but the output. */
+		const plain =
+			!settled &&
+			!claim.child &&
+			!claim.raise &&
+			!claim.paymentHash &&
+			!claim.assetBalanceOutput &&
+			!claim.confirmAssetPayout &&
+			!claim.ended;
+		if (plain && seen?.spend && !seen.part.next) {
+			const { txid } = seen.spend;
+			const history = await this.backend.getScriptHashHistory(scriptHash);
+			if (superseded()) return;
+			const entry = history.find((e) => e.txid === txid);
+			if (entry) return seen.still(entry.height);
+		}
+		const waits = (what: NonNullable<FinalCloseRead['waits']>): void => {
+			if (seen) seen.waits = what;
+		};
 		const coins = await this.backend.listUnspent!(scriptHash);
 		if (superseded()) return;
 		const coin = coins.find(
@@ -3700,8 +3812,12 @@ export class ChainWatcher extends EventEmitter {
 				c.valueSat === out.value
 		);
 		if (coin) {
+			seen?.unspent();
 			if (needs && claim.need !== undefined) needs.set(at, claim.need);
-			if (!claim.tx && !claim.recover) return;
+			if (!claim.tx && !claim.recover) {
+				waits(seen?.part.asset ? 'host' : 'fee');
+				return;
+			}
 			if (claim.recover && this.tipGeneration !== this.lifecycleGeneration)
 				return;
 			if (
@@ -3715,19 +3831,29 @@ export class ChainWatcher extends EventEmitter {
 				return;
 			const now = { sourceHeight: height, tip: this.currentBlockHeight };
 			if (claim.bid) {
+				waits('coin');
 				const tx = await claim.bid(now);
-				if (tx && !superseded()) await this.broadcastTransaction(tx.toBuffer());
+				waits(tx ? 'server' : 'fee');
+				if (tx && !superseded()) await this.sendFinalClaim(tx, seen);
 				return;
 			}
+			if (claim.sponsor) waits('coin');
 			if (claim.sponsor && !this.sponsorFinalClaim)
 				throw new Error('Final HTLC claim needs a wallet fee input');
 			const sponsored = claim.sponsor
 				? await this.sponsorFinalClaim!(id, claim.tx!, rate, claim.sponsorRate)
 				: undefined;
 			if (superseded()) return;
-			const tx = claim.recover
-				? await claim.recover(sponsored, now)
-				: sponsored ?? claim.tx;
+			let tx = sponsored ?? claim.tx;
+			if (claim.recover)
+				try {
+					waits('host');
+					tx = await claim.recover(sponsored, { ...now, waits });
+				} catch (err) {
+					if (errorText(err).startsWith(CLAIM_NEEDS_COIN)) waits('coin');
+					throw err;
+				}
+			if (tx) waits('server');
 			if (tx && claim.recover && !superseded()) {
 				// Proof construction can span a tip change or an intervening spend.
 				const unspent = await this.backend.listUnspent!(scriptHash);
@@ -3746,35 +3872,30 @@ export class ChainWatcher extends EventEmitter {
 			}
 			if (!tx || superseded()) return;
 			try {
-				await this.broadcastTransaction(tx.toBuffer());
+				await this.sendFinalClaim(tx, seen);
 			} catch (err) {
 				if (!(await this.sendClaimWithChild(claim, tx, now, err))) throw err;
+				seen?.sent(tx);
 			}
 			return;
 		}
-		if (
-			!settled &&
-			!claim.child &&
-			!claim.raise &&
-			!claim.paymentHash &&
-			!claim.assetBalanceOutput &&
-			!claim.confirmAssetPayout &&
-			!claim.ended
-		)
-			return;
+		if (plain && !seen) return;
 		for (const entry of await this.backend.getScriptHashHistory(scriptHash)) {
 			if (superseded()) return;
 			if (entry.txid === parent.getId()) continue;
 			// A revoked balance's claim that waits can rise.
 			const rises = !!claim.raise && entry.height <= 0;
-			if (
+			const early =
 				claim.assetBalanceOutput &&
 				!rises &&
 				(height <= 0 ||
 					entry.height < height ||
-					entry.height > this.currentBlockHeight)
-			)
+					entry.height > this.currentBlockHeight);
+			if (early && (!seen || entry.height > 0)) continue;
+			if (early && seen!.spend?.txid === entry.txid) {
+				seen!.still(entry.height);
 				continue;
+			}
 			const raw = await this.getHistoryTransaction(entry.txid, entry.height);
 			if (superseded()) return;
 			const spend = bitcoin.Transaction.fromBuffer(raw);
@@ -3783,6 +3904,8 @@ export class ChainWatcher extends EventEmitter {
 				(i) => i.index === claim.outputIndex && i.hash.equals(parent.getHash())
 			);
 			if (index < 0) continue;
+			const moved = seen?.spentBy(spend, index, entry.height);
+			if (early) continue;
 			// #2187 Step 6c1 (v1.1 MUST-2): while a spend waits in the mempool
 			// its raise may take the child coin; a confirmed spend needs
 			// nothing, whatever a later entry of the history reads.
@@ -3802,6 +3925,7 @@ export class ChainWatcher extends EventEmitter {
 				imported = await claim.confirmAssetPayout(spend);
 				if (superseded() || this.tipObservation !== tip) return;
 			}
+			if (imported) seen?.taken();
 			// #2360: a spend 6 deep at a current tip settles the output once
 			// its import (if any) answered just above, and the child of it, if
 			// any, is settled: true is this node's payout, imported; false
@@ -3917,7 +4041,8 @@ export class ChainWatcher extends EventEmitter {
 						superseded,
 						undefined,
 						needs,
-						settled && ((): void => void (childSettled = true))
+						settled && ((): void => void (childSettled = true)),
+						moved
 					);
 				} catch (err) {
 					// A refused history of the child holds up nothing below, which
@@ -3925,6 +4050,16 @@ export class ChainWatcher extends EventEmitter {
 					if (!isRefusedHistory(err)) throw err;
 					this.emitError(err as Error);
 				}
+			else if (moved?.open)
+				await this.readFinalOutput(
+					id,
+					spend,
+					Math.max(0, entry.height),
+					moved.part.outputIndex,
+					rate,
+					superseded,
+					moved
+				);
 			// #2187 Step 6b2 (section 1 with v1.1 NIT-2): a claim in the mempool
 			// is raised by a wallet child of its change; a fault is reported as
 			// the claims pass reports one, and the loop goes on.
@@ -3940,7 +4075,7 @@ export class ChainWatcher extends EventEmitter {
 						tip: this.currentBlockHeight
 					});
 					if (superseded()) return;
-					if (raised) await this.broadcastTransaction(raised.toBuffer());
+					if (raised) await this.sendFinalClaim(raised, seen);
 				} catch (err) {
 					if (!this.isDuplicateRejection(err)) this.emitError(err);
 				}
