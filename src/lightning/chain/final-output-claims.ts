@@ -19,11 +19,12 @@ import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import { sha256 } from '../crypto/provider';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import { attachFeeInputsToZeroFeeHtlcTx } from './sweep';
-import { satPerVbyteToSatPerKw } from './types';
+import { FIXED_OUTPUT_FEE_TIMING, satPerVbyteToSatPerKw } from './types';
 import { assetAnchorClaim } from './asset-anchor-child';
 import { afterFee, leastFees } from './final-claim-fees';
 import { markFinalClose, partsOfCommitment } from './final-close';
 import {
+	CLAIM_COIN_VBYTES,
 	claimCanWait,
 	plainExitWorth,
 	type IExitWorth
@@ -753,15 +754,26 @@ export function finalOpeningOutputClaims(
 		open.push({ htlc: h.htlc, outputIndex: h.outputIndex, claim });
 	}
 	// The wallet's coins pay for the claims on this side's own commitment, one
-	// after the other: first for those with a deadline, and of these and of the
-	// others for the one that is worth most.
-	if (rules && local)
-		open.sort(
-			(a, b) =>
-				Number(claimCanWait(a.htlc, rules.forwarded)) -
-					Number(claimCanWait(b.htlc, rules.forwarded)) ||
-				parent.outs[b.outputIndex].value - parent.outs[a.outputIndex].value
-		);
+	// after the other: first for those that end soon and can pay today's rate,
+	// then for the others with a deadline, then for those that can wait, and of
+	// each kind for the one that is worth most.
+	if (rules && local) {
+		type Open = (typeof open)[number];
+		const worthOf = ({ outputIndex }: Open): number =>
+			parent.outs[outputIndex].value;
+		const today = Math.max(feeRate, rules.live ?? 0);
+		const turn = (one: Open): number => {
+			const { offeredBy, cltvExpiry } = one.htlc;
+			if (claimCanWait(one.htlc, rules.forwarded)) return 2;
+			const soon =
+				offeredBy === 'local' ||
+				cltvExpiry - (rules.tip ?? 0) <=
+					FIXED_OUTPUT_FEE_TIMING.nearDeadlineBlocks;
+			const vsize = (one.claim?.tx?.virtualSize() ?? 0) + CLAIM_COIN_VBYTES;
+			return soon && worthOf(one) / 2 >= today * vsize ? 0 : 1;
+		};
+		open.sort((a, b) => turn(a) - turn(b) || worthOf(b) - worthOf(a));
+	}
 	for (const { claim } of open) add(claim);
 	markFinalClose(
 		claims,

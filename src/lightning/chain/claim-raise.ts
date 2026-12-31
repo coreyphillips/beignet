@@ -511,6 +511,8 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 
 /** Mainnet's rules for what the claims of one final channel pay. */
 export interface IFinalClaimRules {
+	/** The height at which the claims are built. */
+	tip?: number;
 	/** The live rate, in sat/vB: what an output without a deadline pays. None without a fresh estimate. */
 	live: number | undefined;
 	/** The blocks that this run has seen since it last had one. */

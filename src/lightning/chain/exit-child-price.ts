@@ -23,7 +23,7 @@ import { FIXED_OUTPUT_FEE_TIMING } from './types';
 /** The anchor, one coin of the wallet and one output, in vB. */
 export const EXIT_CHILD_VBYTES = 167;
 /** What a coin of the wallet and its change add to a claim that has no fee, in vB. */
-const CLAIM_COIN_VBYTES = 99;
+export const CLAIM_COIN_VBYTES = 99;
 
 /** What a commitment brings this side. */
 export interface IExitWorth {

@@ -390,6 +390,113 @@ describe("Mainnet's rules: what this side claims from a commitment", function ()
 					expect(claimed(at, 9_000, 20_000)).to.deep.equal([9_000]);
 				});
 
+			describe('beside a larger payment with 150 blocks left', () => {
+				const larger = {
+					received: true,
+					sat: 26_000,
+					expiry: MINED + 150
+				} as const;
+
+				// At the deadline rate, 15 sat/vB, a claim with its coin costs about 4,300 sats.
+				for (const [goes, what, sat, left] of [
+					['goes first', 'has 18', 20_000, 18],
+					['goes first', 'has 18 and pays the rate with its half', 9_000, 18],
+					['waits', 'does not pay the rate with its half', 8_000, 18],
+					['waits', 'has 19', 20_000, 19]
+				] as const)
+					it(`a payment ${goes} that ${what}`, async () => {
+						const at = await settled('ours', {
+							estimate: 10,
+							payments: [larger, { received: true, sat, expiry: MINED + left }],
+							coins: [200_000]
+						});
+						expect(claimed(at, sat, larger.sat)).to.deep.equal([
+							goes === 'waits' ? larger.sat : sat
+						]);
+					});
+
+				it('a payment goes first that it sent on for another', async () => {
+					const at = await settled(
+						'ours',
+						{
+							payments: [larger, { sat: 20_000, expiry: 180 }],
+							coins: [200_000]
+						},
+						(w) => {
+							const { forwardedHtlcs } = w.started!.node as unknown as {
+								forwardedHtlcs: Map<string, unknown>;
+							};
+							forwardedHtlcs.has = (key): boolean =>
+								key === `${w.id}:offered-0`;
+						}
+					);
+					expect(claimed(at, 20_000, larger.sat)).to.deep.equal([20_000]);
+				});
+			});
+
+			/**
+			 * The heights at which blocks have the claims of two received payments,
+			 * by their values. One comes every ten minutes and takes a claim with its
+			 * child for `price` sat/vB or more.
+			 */
+			const inBlocks = async (
+				price: number,
+				left: { [sat: number]: number }
+			): Promise<{ [sat: number]: number }> => {
+				const clock = sinon.useFakeTimers({
+					now: Date.now(),
+					toFake: ['Date']
+				});
+				const { w, of } = await settled('ours', {
+					payments: Object.entries(left).map(([sat, blocks]) => ({
+						received: true,
+						sat: Number(sat),
+						expiry: MINED + blocks
+					})),
+					coins: [200_000]
+				});
+				const { chain } = w;
+				for (let n = 0; n < 40; n++) {
+					clock.tick(600_000);
+					const waits = [...chain.mempool.values()];
+					const paid = waits.some(({ tx }) => {
+						if (!tx.ins[0].hash.equals(of.getHash())) return false;
+						const both = waits.filter(
+							(each) =>
+								each.tx === tx ||
+								each.tx.ins.some(({ hash }) => hash.equals(tx.getHash()))
+						);
+						const fee = both.reduce((a, each): number => a + each.fee, 0);
+						return (
+							fee / both.reduce((a, each): number => a + each.vsize, 0) >= price
+						);
+					});
+					await (paid ? w.mine() : w.block());
+				}
+				return Object.fromEntries(
+					Object.keys(left).map((sat) => {
+						const at = of.outs.findIndex(({ value }) => value === Number(sat));
+						const by = chain.spender(of.getId(), at);
+						return [sat, chain.confirmed.get(by ?? '')?.height ?? Infinity];
+					})
+				);
+			};
+
+			for (const [price, left] of [
+				[12, { 26_000: 150, 20_000: 18 }],
+				[12, { 26_000: 150, 20_000: 12 }],
+				[16, { 26_000: 150, 20_000: 18 }],
+				[16, { 26_000: 150, 20_000: 12 }],
+				[20, { 26_000: 150, 20_000: 18 }],
+				[20, { 26_000: 150, 20_000: 12 }],
+				[16, { 26_000: 18, 20_000: 150 }]
+			] as const)
+				it(`has two payments in time one after the other, at ${price} sat/vB with ${left[26_000]} and ${left[20_000]} blocks left`, async () => {
+					const had = await inBlocks(price, left);
+					expect(had[26_000]).to.be.below(MINED + left[26_000]);
+					expect(had[20_000]).to.be.below(MINED + left[20_000]);
+				});
+
 			it('asks for none for a raise that costs too much with one more', async () => {
 				// The first raise pays 2,970 sats of the change, and the next would need
 				// 1.6 times that with a second coin. Half of the payment has 4,000 left.

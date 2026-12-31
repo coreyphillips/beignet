@@ -35691,6 +35691,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.giveSponsorRule();
 		const out = id.toString('hex') + ':offered-';
 		return {
+			tip: this.chainWatcher?.getCurrentBlockHeight(),
 			live: this.liveFeeRatePerVbyte(),
 			unpriced: this.unpricedBlocks,
 			wallet: this.fundingProvider,
