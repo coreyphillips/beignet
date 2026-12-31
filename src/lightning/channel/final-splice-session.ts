@@ -70,6 +70,11 @@ export type FinalSplicePlan = Pick<
 export interface ISpliceSignatureRequest {
 	candidate: IFinalSpliceCandidate;
 	intent: IFinalSpliceIntent;
+	/**
+	 * Inputs, by index, that another transaction has spent, which a wallet lists
+	 * no more. The peer has signed for release, so the splice is signed anyway.
+	 */
+	spent?: readonly number[];
 }
 export class FinalSpliceSession {
 	private readonly id: Buffer;

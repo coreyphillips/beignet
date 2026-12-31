@@ -8439,6 +8439,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		this.assetUpdates?.block();
 		// A drained or refused close takes its next step (#2226).
 		this.assetClose?.block();
+		// A splice whose inputs the server had no answer for asks again.
+		this.finalTransport?.block();
+		this.assetSplice?.block();
 		// A restored channel whose funding no other trigger reported
 		// (#2187 Step 7, 7c, 1.4 (c)).
 		for (const id of [...this.assetPaymentsAwaitingFunding])
@@ -16799,6 +16802,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					!dataLoss && !seenClose && !exitToBroadcast
 						? this.deadlineWaits.row(candidate.channelId)
 						: undefined;
+				const spliceWait =
+					closingTxid || dataLoss
+						? undefined
+						: this.finalSplice?.waitsFor(candidate.channelId) ??
+						  this.assetSplice?.waitsFor(candidate.channelId);
 				return {
 					...(kind === 'asset' && { auxiliary: true as const }),
 					channelId: Buffer.from(candidate.channelId, 'hex'),
@@ -16857,6 +16865,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							: 0n,
 					htlcUsable: !!enabled && !status?.pending,
 					...(older && { localDataLoss: true as const }),
+					...(spliceWait && { spliceWait }),
 					...(conversion && { conversion }),
 					...(closeStatus && { closeStatus }),
 					...(exit && { exit }),

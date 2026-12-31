@@ -11800,6 +11800,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		exit?: import('../lightning/channel/final-exit-waits').IFinalExitWait;
 		fundingUnreadSince?: number;
 		localDataLoss?: true;
+		spliceWait?: import('../lightning/channel/splice-look').ISpliceWait;
 		fundingUnaccounted?: boolean;
 		payThroughSplice?: boolean;
 		revertedSplices?: Array<{
@@ -11920,6 +11921,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.fundingUnreadSince !== undefined)
 			info.fundingUnreadSince = ch.fundingUnreadSince;
 		if (ch.localDataLoss) info.localDataLoss = ch.localDataLoss;
+		if (ch.spliceWait) info.spliceWait = { ...ch.spliceWait };
 		if (ch.fundingUnaccounted) info.fundingUnaccounted = ch.fundingUnaccounted;
 		if (ch.payThroughSplice !== undefined)
 			info.payThroughSplice = ch.payThroughSplice;

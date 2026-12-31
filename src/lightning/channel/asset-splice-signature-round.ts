@@ -72,6 +72,7 @@ import {
 	signAssetSpliceFunding,
 	verifyFinalSpliceContribution
 } from './final-splice-funding';
+import { spentSpliceInputs, type SpliceInputVerifier } from './splice-look';
 
 type Holder = 'local' | 'remote';
 type Branch = 'parent' | 'candidate';
@@ -143,10 +144,20 @@ export interface IAssetSpliceSigningHost {
 		views: IAssetSpliceHostExitViews,
 		exact: Both<Transaction>
 	): Promise<IAssetSpliceExitProofs>;
+	/**
+	 * Sign this wallet's coins of the splice, also when another transaction has
+	 * spent a coin of it meanwhile, this wallet's or the peer's. `spent` names
+	 * those inputs by index, and is absent when there is none. Both wallets are
+	 * bound by then: a refusal leaves the splice waiting, and only one that both
+	 * have signed for release lets the channel go on.
+	 */
 	signSpliceFunding(
 		ctx: IAssetSpliceContext,
 		finalDigest: Buffer,
-		...args: Parameters<FinalFundingWitnessSigner>
+		...args: [
+			...signer: Parameters<FinalFundingWitnessSigner>,
+			spent?: readonly number[]
+		]
 	): Promise<Buffer[][]>;
 }
 
@@ -177,11 +188,6 @@ const retainedLeaves = new WeakMap<
 		leaves: Both<IAssetSpliceExitEvidence>;
 	}
 >();
-export type AssetSpliceInputVerifier = (coin: {
-	txid: Buffer;
-	vout: number;
-	scriptPubKey: Buffer;
-}) => Promise<'unspent' | 'spent-or-missing' | 'spent' | 'unknown'>;
 
 function proofLeaf(v: IAssetOpenExit['toLocal']) {
 	if (!v) return;
@@ -1140,37 +1146,10 @@ export class AssetSpliceSignatureRound {
 				(r) => r.kind === 'funding-released' && r.finalDigest === this.digest
 			)?.wire;
 	}
-	private async verifyUnspentInputs(
-		ctx: IAssetSpliceContext,
-		verify: AssetSpliceInputVerifier
-	): Promise<void> {
-		// The wallet polls its Electrum connection every ten seconds. A transient
-		// unknown gets a bounded window to recover. Each pass reads every prevout
-		// again so an earlier positive result cannot survive a later spend.
-		for (const delay of [0, 250, 1250, 4000, 6500]) {
-			if (delay)
-				await new Promise<void>((resolve) => setTimeout(resolve, delay));
-			this.current(ctx);
-			let allUnspent = true;
-			for (const [i, coin] of this.candidate.tx.ins.entries()) {
-				const verdict = await verify({
-					txid: Buffer.from(coin.hash),
-					vout: coin.index,
-					scriptPubKey: Buffer.from(this.candidate.scripts[i])
-				});
-				this.current(ctx);
-				if (verdict === 'unknown') allUnspent = false;
-				else if (verdict !== 'unspent')
-					throw new Error('Asset splice input is spent or missing');
-			}
-			if (allUnspent) return;
-		}
-		throw new Error('Asset splice input is not verified unspent');
-	}
 	async nextFunding(
 		host: IAssetSpliceSigningHost,
 		ctx: IAssetSpliceContext,
-		verify: AssetSpliceInputVerifier
+		verify: SpliceInputVerifier
 	): Promise<Buffer | undefined> {
 		const g = this.agreement(),
 			e = this.release(),
@@ -1182,8 +1161,12 @@ export class AssetSpliceSignatureRound {
 		}
 		this.current(ctx);
 		if (!this.first && !this.wire(false, M.TX_SIGNATURES)) return;
-		await this.verifyUnspentInputs(ctx, verify);
-		this.current(ctx);
+		// Both wallets have signed the asset's part. A coin of theirs that is spent
+		// elsewhere leaves a splice that can never confirm, and a channel that goes
+		// on once both have signed it for release.
+		const spent = await spentSpliceInputs(this.candidate, verify, () =>
+			this.current(ctx)
+		);
 		const branch = (name: Branch) => {
 			const b = e[name];
 			return {
@@ -1215,7 +1198,8 @@ export class AssetSpliceSignatureRound {
 					Buffer.from(this.digest, 'hex'),
 					tx,
 					indices,
-					prevouts
+					prevouts,
+					spent.length ? spent : undefined
 				);
 				this.current(ctx);
 				return w;

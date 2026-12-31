@@ -75,6 +75,8 @@ interface IOpeningQueue {
 	tail: Promise<void>;
 	pending: number;
 	bytes: number;
+	/** A step that takes a splice on waits or runs. */
+	resuming?: boolean;
 }
 
 const bytesOf = (messages: (IFinalOpeningMessage | undefined)[] = []): number =>
@@ -518,12 +520,7 @@ export class FinalOpeningTransport {
 		const splice = connection.deferredSplice;
 		delete connection.deferredSplice;
 		for (const msg of splice ?? []) this.queue(connection.peer, id, msg);
-		if (
-			!splice?.length &&
-			connection.established &&
-			this.splice?.awaitingDepth(id)
-		)
-			this.enqueue(connection.peer, id, undefined, true);
+		if (this.splice?.looksFirst(id)) this.resumeSplice(id);
 		const deferred = connection.deferred;
 		delete connection.deferred;
 		for (const msg of deferred ?? []) this.queue(connection.peer, id, msg);
@@ -532,6 +529,27 @@ export class FinalOpeningTransport {
 			// Told after the locked deliveries, so a listener reads them applied.
 			this.usable?.(connection.peer, id);
 		} else this.tellAssetUsable(id);
+	}
+
+	/** One step at a time: what comes while it runs starts no other. */
+	private resumeSplice(id: string): void {
+		const connection = this.connections.get(id);
+		if (
+			connection?.established &&
+			this.splice?.resumes(id) &&
+			!this.queues.get(id)?.resuming
+		)
+			this.enqueue(connection.peer, id, undefined, true);
+	}
+
+	/** A splice that waits for the server asks it again. Never throws. */
+	block(): void {
+		for (const id of this.connections.keys())
+			try {
+				this.resumeSplice(id);
+			} catch {
+				// Too much waits on the channel's queue: the next block asks again.
+			}
 	}
 
 	peers(): IterableIterator<string> {
@@ -1195,6 +1213,7 @@ export class FinalOpeningTransport {
 		this.queues.set(id, active);
 		active.pending++;
 		active.bytes += bytes;
+		if (resumeSplice) active.resuming = true;
 		active.tail = active.tail
 			.then(async () => {
 				if (this.queues.get(id) !== active) return;
@@ -1220,8 +1239,10 @@ export class FinalOpeningTransport {
 					throw new FinalUpdateDataLossError();
 				const connection = this.connections.get(id);
 				if (resumeSplice) {
-					if (connection?.established && this.splice?.awaitingDepth(id))
-						await this.splice.drive(id, () => this.queues.get(id) === active);
+					if (!connection?.established || !this.splice?.resumes(id)) return;
+					await this.splice.resume(id, () => this.queues.get(id) === active);
+					if (this.queues.get(id) === active)
+						this.reconnectAfterFundingReplay(id);
 					return;
 				}
 				const update =
@@ -1328,6 +1349,7 @@ export class FinalOpeningTransport {
 					);
 					if (message.type === MessageType.TX_SIGNATURES)
 						this.reconnectAfterFundingReplay(id);
+					if (this.splice.looksFirst(id)) this.resumeSplice(id);
 					return;
 				}
 				const updateMessage =
@@ -1691,6 +1713,7 @@ export class FinalOpeningTransport {
 			.finally(() => {
 				active.pending--;
 				active.bytes -= bytes;
+				if (resumeSplice) active.resuming = false;
 				if (!active.pending && this.queues.get(id) === active)
 					this.queues.delete(id);
 			});

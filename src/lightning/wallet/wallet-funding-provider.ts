@@ -2279,7 +2279,8 @@ export class WalletFundingProvider implements IFundingProvider {
 			},
 			[...c.localInputs],
 			change,
-			scripts
+			scripts,
+			request.spent
 		);
 	}
 
@@ -2288,7 +2289,8 @@ export class WalletFundingProvider implements IFundingProvider {
 		prevouts: { scripts: Buffer[]; values: bigint[] },
 		local: number[],
 		change: readonly { script: Buffer }[],
-		inputHex: string[]
+		inputHex: string[],
+		spent: readonly number[] = []
 	): Promise<FinalFundingWitnessSigner> {
 		const expectedHex = tx.toHex();
 		const checkWallet = (): ISpliceUtxo[] => {
@@ -2346,6 +2348,25 @@ export class WalletFundingProvider implements IFundingProvider {
 				if (!local.includes(i)) {
 					if (owned || coin)
 						throw new Error('Peer funding input belongs to the wallet');
+					continue;
+				}
+				if (owned && !coin && spent.includes(i)) {
+					// The wallet lists it no more, and has let its pledge go. What it had
+					// of it is in the transaction that the splice was started with.
+					const { value, script } = bitcoin.Transaction.fromHex(inputHex[i])
+						.outs[input.index];
+					if (
+						value !== Number(prevouts.values[i]) ||
+						!script.equals(prevouts.scripts[i])
+					)
+						throw new Error('Spent splice input differs from its record');
+					coins.push({
+						...owned,
+						tx_hash: hash,
+						tx_pos: input.index,
+						value,
+						height: 0
+					});
 					continue;
 				}
 				if (

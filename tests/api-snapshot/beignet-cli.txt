@@ -784,6 +784,7 @@ property ChannelInfo.restoreRecencyUnproven?: boolean
 property ChannelInfo.restoreRevokedRisk?: boolean
 property ChannelInfo.revertedSplices?: Array<{ spliceTxid: TxidHex; conflictTxid: TxidHex; revertedAt: number; }>
 property ChannelInfo.shortChannelId?: string
+property ChannelInfo.spliceWait?: { waitsFor: 'server' | 'wallet' | 'peer'; since: number; }
 property ChannelInfo.state: ChannelStateString
 interface ChannelPolicyInfo
 property ChannelPolicyInfo.channelId: ChannelIdHex
