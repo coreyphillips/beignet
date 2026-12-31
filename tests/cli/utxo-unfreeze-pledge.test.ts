@@ -14,6 +14,7 @@ import {
 	Wallet
 } from '../../src';
 import { BeignetNode } from '../../src/cli/beignet-node';
+import { LightningNode } from '../../src/lightning/node/lightning-node';
 import { WalletFundingProvider } from '../../src/lightning/wallet/wallet-funding-provider';
 
 const MNEMONIC =
@@ -102,6 +103,30 @@ describe('A coin that a person unfreezes', function () {
 		expect((await pick())[0]).to.match(/insufficient wallet funds/);
 		await node.unfreezeUtxo(coin.getId() as never, 0);
 		expect(await pick()).to.deep.equal([`${coin.getId()}:0`]);
+	});
+
+	it('is for no other opening while a signed funding still needs it', async () => {
+		await pick();
+		const funding = new Transaction();
+		funding.addInput(coin.getHash(), 0);
+		funding.addOutput(Buffer.alloc(34), 90_000);
+		const channel = {
+			getFullState: (): object => ({ pendingFundingTxHex: funding.toHex() }),
+			heldSpliceTxids: (): string[] => []
+		};
+		Object.assign(node, {
+			node: Object.assign(Object.create(LightningNode.prototype), {
+				pendingFundingTxs: new Map(),
+				finalClaimCoins: new Map(),
+				channelManager: { listChannels: (): object[] => [channel] }
+			})
+		});
+		await node.unfreezeUtxo(coin.getId() as never, 0);
+		// As before, a send can take it now.
+		expect(wallet.isUtxoFrozen({ txid: coin.getId(), vout: 0 })).to.equal(
+			false
+		);
+		expect((await pick())[0]).to.match(/insufficient wallet funds/);
 	});
 
 	it('is theirs from then on: a freeze by hand holds, whatever ends the talk', async () => {

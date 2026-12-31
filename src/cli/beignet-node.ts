@@ -9942,7 +9942,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					BeignetErrorCode.INVALID_PARAMS,
 					res.error.message
 				);
-			this._fundingProvider?.forgetPledge(txid.toLowerCase(), index);
+			// What a funding, a splice or a swap still needs is for no other one.
+			const coin = txid.toLowerCase();
+			if (!this.node?.['coinsOwed'](true).has(`${coin}:${index}`))
+				this._fundingProvider?.forgetPledge(coin, index);
 			return { unfrozen: `${txid}:${index}` };
 		});
 	}
