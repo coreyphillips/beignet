@@ -7,6 +7,7 @@
  * follows the live rate, and waits while that takes more than a tenth of it.
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import type { IFundingProvider } from '../../src/lightning/node/types';
 import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
@@ -49,7 +50,10 @@ describe("Mainnet's rules: a child pays for the commitment that waits", function
 	beforeEach((): void => {
 		s = scratch('final-exit-child-');
 	});
-	afterEach((): void => s.release());
+	afterEach((): void => {
+		sinon.restore();
+		s.release();
+	});
 
 	const started = async (
 		options: Partial<IExitWorldOptions> = {}
@@ -330,6 +334,12 @@ describe("Mainnet's rules: a child pays for the commitment that waits", function
 			w.fees.wallet.listFrozenUtxos!().map(
 				({ tx_hash, tx_pos }) => `${tx_hash}:${tx_pos}`
 			);
+		const providerOf = (w: ExitWorld): Required<IFundingProvider> =>
+			(
+				w.started!.node as unknown as {
+					fundingProvider: Required<IFundingProvider>;
+				}
+			).fundingProvider;
 
 		it('waits for a confirmed one, and goes with it', async () => {
 			const w = await started({ estimate: 20, coins: [] });
@@ -352,16 +362,13 @@ describe("Mainnet's rules: a child pays for the commitment that waits", function
 			const [coin] = w.fees.coins();
 			const opening = new Transaction();
 			opening.addInput(Buffer.from(coin.tx_hash, 'hex').reverse(), coin.tx_pos);
-			const { fundingProvider } = w.started!.node as unknown as {
-				fundingProvider: IFundingProvider;
-			};
-			await fundingProvider.pledgeTransactionInputs!(opening.toHex());
+			await providerOf(w).pledgeTransactionInputs(opening.toHex());
 			await close(w);
 			await w.block(2);
 			expect(w.children(w.take(), w.ours)).to.deep.equal([]);
 		});
 
-		it('takes none that would bring it over its limit', async () => {
+		it('asks for none that would bring it over its limit', async () => {
 			// The third child pays 10,000 sats, and one with two coins at least 14,000.
 			const w = await started({
 				payments: [{ received: true, sat: 40_000, expiry: START + 18 }],
@@ -371,6 +378,7 @@ describe("Mainnet's rules: a child pays for the commitment that waits", function
 			const events = w.take();
 			await w.block(5);
 			const more = `${w.fees.fund(200_000).getId()}:0`;
+			const asked = sinon.spy(providerOf(w), 'selectFeeBumpInputs');
 			await w.block(6);
 			events.push(...w.take());
 			expect(
@@ -380,6 +388,7 @@ describe("Mainnet's rules: a child pays for the commitment that waits", function
 				[START + 2, 15],
 				[START + 4, 23]
 			]);
+			expect(asked.callCount, 'asked').to.equal(0);
 			expect(frozen(w)).to.not.include(more);
 		});
 
