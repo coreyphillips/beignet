@@ -156,6 +156,16 @@ describe("Mainnet's rules: the claims on a commitment that a reorganisation took
 	];
 	const kept = (c: IRaiseWorld): number =>
 		(c.node(c.R) as Any).sponsorCount().rule.spends;
+	/** The child that R sent last for a commitment that waits. */
+	const childOf = (
+		c: IRaiseWorld,
+		parent: Transaction
+	): Transaction | undefined =>
+		c
+			.published(c.R)
+			.filter(({ ins }) => ins[0].hash.equals(parent.getHash()))
+			.filter(({ outs }) => outs.length === 1)
+			.at(-1);
 	const taken = (c: IRaiseWorld, all: readonly Transaction[]): void => {
 		const { chain } = (c.node(c.R) as Any)._chainBackend;
 		for (const tx of all)
@@ -177,17 +187,41 @@ describe("Mainnet's rules: the claims on a commitment that a reorganisation took
 		expect(c.waits(c.R)).to.deep.equal([]);
 	});
 
-	test('give them after a start as well', async () => {
-		const { c, theirs, own, claimsOn } = await start();
+	test('give them after a start as well, one of them to the child of the exit', async () => {
+		const { c, theirs, own, claimsOn } = await start({
+			coins: [...COINS, 300_000]
+		});
 		await mined(c, theirs);
 		const first = claimsOn(theirs);
+		const [{ tx_hash, tx_pos }] = c.wallet[c.R].coins();
 		takeBack(c, theirs);
 		await c.restart(c.R);
 		keepRules(c, c.R);
 		await mined(c, own);
 		const second = claimsOn(own);
 		expect(second.length).to.equal(COUNT);
-		expect(coinsOf(second)).to.deep.equal(coinsOf(first));
+		const child = childOf(c, own)!;
+		expect(coinsOf(first)).to.include.members(coinsOf([child]));
+		expect(coinsOf([...second, child])).to.deep.equal(
+			[...coinsOf(first), `${tx_hash}:${tx_pos}`].sort()
+		);
+	});
+
+	test('give one to the child of another that waits for a block', async () => {
+		const { c, theirs, own, claimsOn } = await start({
+			coins: [200_000],
+			count: 1
+		});
+		await mined(c, theirs);
+		const coins = coinsOf(claimsOn(theirs));
+		expect(coins.length).to.equal(1);
+		takeBack(c, theirs);
+		for (const chain of c.book.chains.values()) chain.admit(own);
+		await stall(c, c.book.tip + 1);
+		await passes(c);
+		const child = childOf(c, own);
+		expect(child && coinsOf([child])).to.deep.equal(coins);
+		taken(c, [child!]);
 	});
 
 	test('give none of them without the rules', async () => {

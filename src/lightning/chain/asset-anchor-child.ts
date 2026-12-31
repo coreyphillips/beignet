@@ -19,7 +19,11 @@ import {
 	assetAnchorEndedKey,
 	assetHtlcHasDeadline
 } from './anchor-children';
-import { assetHtlcEndedKey, otherClaims } from './asset-claim-holds';
+import {
+	assetHtlcEndedKey,
+	claimWallet,
+	otherClaims
+} from './asset-claim-holds';
 import {
 	assetHtlcChildFee,
 	assetHtlcRaiseDue,
@@ -164,16 +168,16 @@ export function assetAnchorClaim(o: {
 	/**
 	 * SHOULD-1: the recorded children of every other commitment of the
 	 * funding outpoint (stored under its own txid, one input) while its
-	 * end is not written; under mainnet's rules of each other funding of the
-	 * channel too, since one of its commitments at most can confirm.
+	 * end is not written.
 	 */
 	const otherGroups = (): Transaction[][] => {
-		const ended = (at: { hash: Buffer; index: number }): boolean =>
-			!!storage.finalSponsoredClaim(
+		if (
+			storage.finalSponsoredClaim(
 				id,
-				assetAnchorEndedKey(idOf(at), at.index)
-			);
-		if (ended(funding)) return [];
+				assetAnchorEndedKey(idOf(funding), funding.index)
+			)
+		)
+			return [];
 		const groups: Transaction[][] = [];
 		for (const r of finalBranchReaders(storage)?.finalOutputClaimRecords(id) ??
 			[]) {
@@ -182,9 +186,7 @@ export function assetAnchorClaim(o: {
 				r.template !== tx.getId() ||
 				r.template === txid ||
 				tx.ins.length !== 1 ||
-				(mainnet
-					? ended(tx.ins[0])
-					: idOf(tx.ins[0]) + ':' + tx.ins[0].index !== fundingAt)
+				idOf(tx.ins[0]) + ':' + tx.ins[0].index !== fundingAt
 			)
 				continue;
 			const kids = kidsOf(r.template);
@@ -209,7 +211,11 @@ export function assetAnchorClaim(o: {
 		const kids = kidsOf(txid);
 		const top = kids[kids.length - 1];
 		const spentBy = kids.map((k): string => k.getId());
-		const wallet = payments.wallet;
+		// Only one commitment of the channel can be in a block, so the coins that
+		// the claims and the children on the others hold can pay for this one too.
+		const wallet = mainnet
+			? claimWallet(payments.wallet, storage, id, txid)
+			: payments.wallet;
 		// 3. MUST-1: the top can be sent when its coins restore by name in
 		// one call: listed and held (6c3's exception), or spent by a
 		// recorded child that stands (6b2's MUST-1).
@@ -396,7 +402,7 @@ export function assetAnchorClaim(o: {
 					for (const input of k.ins.slice(1))
 						if (!taken.has(idOf(input) + ':' + input.index))
 							add(await named(input, spentBy));
-			} else {
+			} else if (!mainnet) {
 				// SHOULD-1: child 0 first reuses the held coins of the children
 				// of every other commitment of the funding outpoint, each by name;
 				// at most one of the two commitments confirms.
