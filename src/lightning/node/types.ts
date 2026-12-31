@@ -174,6 +174,11 @@ export interface ISponsorCoinRule {
 	spends: number;
 	/** The smallest coin kept or counted. */
 	coinSatoshis: bigint;
+	/**
+	 * Under mainnet's rules, the coins of what the node may still send for others.
+	 * They stay pledged where a hold of its transactions on the chain ends.
+	 */
+	owed?: () => ReadonlySet<string>;
 }
 
 /**
@@ -328,9 +333,14 @@ export interface IFundingProvider {
 	 *
 	 * Implementations must only unfreeze coins they themselves pledged (never
 	 * user freezes), must ignore unknown outpoints, and must be idempotent.
+	 *
+	 * With `lost`, they were pledged for a funding that can never confirm. That
+	 * can be said more than once, so what has another owner since stays pledged:
+	 * what the rule's `owed` names, and for its own time what a talk has chosen.
 	 */
 	releaseInputPledges?(
-		outpoints: Array<{ txid: string; vout: number }>
+		outpoints: Array<{ txid: string; vout: number }>,
+		lost?: true
 	): Promise<void>;
 
 	/**

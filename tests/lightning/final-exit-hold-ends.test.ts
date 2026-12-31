@@ -9,7 +9,15 @@ import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { conversionInit } from './helpers/conversion-managers';
-import { exitWorld, idle, type ExitWorld } from './helpers/final-exit-world';
+import {
+	exitWorld,
+	frozen,
+	given,
+	idle,
+	owing,
+	spendOf,
+	type ExitWorld
+} from './helpers/final-exit-world';
 
 const OURS = 'our commitment';
 /** Without a payment the peer's old commitment is its present one. */
@@ -24,8 +32,6 @@ const coinsOf = (tx: Transaction): string[] =>
 			({ hash, index }) =>
 				Buffer.from(hash).reverse().toString('hex') + ':' + index
 		);
-const frozen = (w: ExitWorld): string[] =>
-	w.fees.wallet.listFrozenUtxos!().map((u) => `${u.tx_hash}:${u.tx_pos}`);
 const childrenIn = (w: ExitWorld, parent: string): Transaction[] =>
 	w
 		.take()
@@ -248,6 +254,37 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 			expect(w.chain.mempool.has(splice.getId())).to.equal(!dropped);
 			expect(frozen(w)).to.deep.equal([]);
 		});
+
+	describe('that a signed funding has since', () => {
+		const owned = async (): Promise<{ w: ExitWorld; held: string[] }> => {
+			const { w, held } = await left();
+			await w.block(6);
+			expect(frozen(w)).to.deep.equal([]);
+			w.prepare = owing(spendOf(...held));
+			w.prepare(w.started!.node);
+			await w.block(1);
+			expect(frozen(w)).to.deep.equal(held);
+			return { w, held };
+		};
+
+		for (const busy of [false, true])
+			it(`stay with it at a start${
+				busy ? ' with a busy server' : ''
+			}`, async () => {
+				const { w, held } = await owned();
+				w.stop();
+				if (busy) w.leaveUnread(w.funding, w.fundingIndex);
+				await w.start();
+				if (busy) {
+					w.answerAll();
+					await w.minute();
+				}
+				expect(frozen(w)).to.deep.equal(held);
+				expect(await given(w, 20_000n), 'an opening').to.deep.equal([]);
+				await w.block(2);
+				expect(frozen(w)).to.deep.equal(held);
+			});
+	});
 
 	it('leave no line in the store for a channel without a child', async () => {
 		const w = world();

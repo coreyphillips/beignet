@@ -93,7 +93,7 @@ import {
 } from '../storage/asset-update-outbox';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import { TypedEmitter } from '../../utils/typed-emitter';
-import type { TxidHex } from '../../utils/identifiers';
+import { txidToDisplayHex, type TxidHex } from '../../utils/identifiers';
 import type { LightningNodeEvents, NodeErrorCode } from './events';
 import { randomBytes, sha256 } from '../crypto/provider';
 import type { ILogger } from '../../logger';
@@ -1208,6 +1208,9 @@ const ASSET_INVOICE_MAX_HINTS = 20;
 /** BOLT 2: a node forgets an unconfirmed funding only after 2016 blocks. */
 const FUNDING_FORGET_BLOCKS = 2016;
 
+/** As long as a pledge lasts that a claim has renewed (`RENEWED_PLEDGE_TTL_MS`). */
+const CLAIM_COIN_MS = 60 * 60_000;
+
 /**
  * What a splice refusal says when the channel gave no reason of its own. The
  * message reaches a caller as the whole explanation, so an absent one used to
@@ -2172,6 +2175,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** Mainnet's rules: see `finalClaimRules`. */
 	private readonly finalClaimsSent: IFinalClaimRules['sent'] = new Map();
 	private readonly finalClaimCalls = new Set<string>();
+	/** The wallet's coins in the claims on channels without assets, and when each was asked for last. */
+	private readonly finalClaimCoins = new Map<string, number>();
 	/** The outputs whose claim has waited for a fee estimate in this run. */
 	private readonly finalClaimsUnpriced = new Set<string>();
 	/** #2187 Step 6b (2.3 step 2, v1.1 NIT-1): the coin path calls under way. */
@@ -11338,19 +11343,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	/** The coins (`txid:vout`) of every transaction that this node may still send. */
 	private coinsStillOwed(storage: SqliteStorage): Set<string> {
-		const owed: (string | undefined)[] = [];
-		for (const { txHex } of this.pendingFundingTxs.values()) owed.push(txHex);
-		for (const channel of this.channelManager.listChannels()) {
-			const state = channel.getFullState();
-			owed.push(
-				state.pendingFundingTxHex,
-				state.v2InFlight?.fundingTxHex,
-				state.spliceInFlight?.spliceTxHex,
-				...(state.unconfirmedSpliceTxs ?? []).map(({ txHex }) => txHex)
-			);
-		}
-		for (const record of this.swapLedger?.unresolved() ?? [])
-			if (record.direction === 'reverse') owed.push(record.fundingTxHex);
+		const owed = this.coinsOwed(true);
 		const claims = recordsClaims(storage)
 			? finalBranchReaders(storage)
 			: undefined;
@@ -11358,12 +11351,50 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			for (const { raw } of claims?.finalOutputClaimRecords(
 				candidate.channelId
 			) ?? [])
-				owed.push(raw);
-		return new Set(
-			owed
+				for (const { txid, vout } of txInputOutpoints(raw))
+					owed.add(`${txid}:${vout}`);
+		return owed;
+	}
+
+	/**
+	 * The coins that each block sets aside again: those of the signed fundings
+	 * and splices, of the swaps, and of the claims on channels without assets.
+	 * With `all` also those that nothing sets aside again, though their
+	 * transaction can still come to a block: of what is not signed yet, of an
+	 * earlier attempt of an opening, and of a splice that another spend holds up.
+	 */
+	private coinsOwed(all = false): Set<string> {
+		const owed: (string | undefined)[] = [];
+		for (const { txHex } of this.pendingFundingTxs.values()) owed.push(txHex);
+		for (const channel of this.channelManager.listChannels()) {
+			const state = channel.getFullState();
+			const splice = state.spliceInFlight;
+			const held = all ? [] : channel.heldSpliceTxids();
+			for (const { txid, txHex } of [
+				...(state.unconfirmedSpliceTxs ?? []),
+				...(splice && (all || splice.fullySigned)
+					? [{ txid: splice.spliceTxid, txHex: splice.spliceTxHex }]
+					: [])
+			])
+				if (!held.includes(txidToDisplayHex(txid))) owed.push(txHex);
+			owed.push(state.pendingFundingTxHex);
+			if (all)
+				for (const attempt of [
+					state.v2InFlight,
+					...(state.v2PreviousAttempts ?? [])
+				])
+					owed.push(attempt?.fundingTxHex);
+		}
+		for (const record of this.swapLedger?.unresolved() ?? [])
+			if (record.direction === 'reverse') owed.push(record.fundingTxHex);
+		return new Set([
+			...owed
 				.flatMap((hex) => (hex ? txInputOutpoints(hex) : []))
-				.map(({ txid, vout }): string => `${txid}:${vout}`)
-		);
+				.map(({ txid, vout }): string => `${txid}:${vout}`),
+			...[...this.finalClaimCoins]
+				.filter(([, at]) => Date.now() - at <= CLAIM_COIN_MS)
+				.map(([coin]) => coin)
+		]);
 	}
 
 	/**
@@ -35665,6 +35696,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			wallet: this.fundingProvider,
 			sent: this.finalClaimsSent,
 			running: this.finalClaimCalls,
+			holds: (claim): void => {
+				for (const { txid, vout } of txInputOutpoints(claim.toHex()))
+					this.finalClaimCoins.set(`${txid}:${vout}`, Date.now());
+			},
 			forwarded: (htlcId): boolean => this.forwardedHtlcs.has(out + htlcId),
 			waits: (output): void => {
 				if (this.finalClaimsUnpriced.has(output)) return;
@@ -35822,11 +35857,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const provider = this.fundingProvider;
 		if (!provider || provider === this.sponsorRuleGiven) return;
 		try {
-			provider.keepSponsorCoins?.((): ISponsorCoinRule | undefined =>
-				this.finalRules || this.profilePaymentsOn()
-					? this.sponsorCount().rule
-					: undefined
-			);
+			provider.keepSponsorCoins?.((): ISponsorCoinRule | undefined => {
+				if (!this.finalRules && !this.profilePaymentsOn()) return undefined;
+				const { rule } = this.sponsorCount();
+				return this.finalRules
+					? { ...rule, owed: () => this.coinsOwed(true) }
+					: rule;
+			});
 			// Diff review NOTE-5: only once taken, so a setter that throws is
 			// given the rule again at the next block.
 			this.sponsorRuleGiven = provider;

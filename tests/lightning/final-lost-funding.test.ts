@@ -8,36 +8,32 @@
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
+import sinon from 'sinon';
 import { computeScriptHash } from '../../src/lightning/chain/chain-watcher';
 import { AssetSpliceTipChangedError } from '../../src/lightning/chain/asset-splice-inclusion';
 import { unansweredRead } from '../../src/lightning/chain/unanswered-read';
+import { sha256 } from '../../src/lightning/crypto/provider';
+import { encodeUpdateAddHtlcMessage } from '../../src/lightning/message/channel-update';
+import { MessageType } from '../../src/lightning/message/types';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { conversionInit } from './helpers/conversion-managers';
 import {
 	exitWorld,
+	frozen,
+	given,
 	idle,
+	owing,
+	preimageOf,
 	sent,
+	spendOf,
+	START,
 	told,
 	type ExitWorld,
 	type IExitWorldOptions
 } from './helpers/final-exit-world';
+import { plainUpdates } from './helpers/final-plain-wire';
 
 const GONE = 'bad-txns-inputs-missingorspent';
-
-const frozen = (w: ExitWorld): string[] =>
-	w.fees.wallet.listFrozenUtxos!().map((u) => `${u.tx_hash}:${u.tx_pos}`);
-
-/** A transaction of somebody else, or of this wallet elsewhere, that spends these. */
-const spendOf = (...outpoints: string[]): Transaction => {
-	const tx = new Transaction();
-	tx.version = 2;
-	for (const outpoint of outpoints) {
-		const [txid, index] = outpoint.split(':');
-		tx.addInput(Buffer.from(txid, 'hex').reverse(), Number(index));
-	}
-	tx.addOutput(Buffer.concat([Buffer.of(0, 20), Buffer.alloc(20, 9)]), 900);
-	return tx;
-};
 
 /** The lines of the log about coins that wait for a proof. */
 const heldLines = (w: ExitWorld): Record<string, unknown>[] =>
@@ -397,6 +393,114 @@ describe("Mainnet's rules: the coins of an opening that can never confirm", func
 		expect(reads()).to.equal(3);
 	});
 
+	describe('that have a new owner since', () => {
+		let clock: sinon.SinonFakeTimers;
+		beforeEach((): void => {
+			clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+		});
+		afterEach((): void => clock.restore());
+
+		/** They are free, and the server can show the other spend or not. */
+		const free = async (): Promise<
+			ILost & { both: string[]; hide(): Promise<void>; show(): Promise<void> }
+		> => {
+			const made = await lost();
+			const { w, own, child, spend, at } = made;
+			await w.block(6);
+			expect(frozen(w)).to.deep.equal([]);
+			return {
+				...made,
+				both: [own, child],
+				hide: (): Promise<void> => {
+					w.forget(spend.getId());
+					return w.block();
+				},
+				show: (): Promise<void> => {
+					w.inBlock(spend, at);
+					return w.block();
+				}
+			};
+		};
+		const theirs = async (w: ExitWorld, coins: string[]): Promise<void> => {
+			expect(frozen(w)).to.have.members(coins);
+			expect(await given(w, 20_000n), 'another opening').to.deep.equal([]);
+		};
+
+		for (const busy of [false, true])
+			it(`stay with a signed funding at a start${
+				busy ? ' with a busy server' : ''
+			}`, async () => {
+				const { w, both, peers } = await free();
+				const owes = owing(spendOf(...both));
+				owes(w.started!.node);
+				await w.block();
+				await theirs(w, both);
+				w.prepare = (built): void => {
+					owes(built);
+					// Until the first renewal has set aside again what is still owed,
+					// nothing asks which of the coins are left.
+					const { channelManager, fundingProvider } = built as unknown as {
+						channelManager: { emit(event: string, id: Buffer): void };
+						fundingProvider: { renewFinalOpeningPledges(): Promise<void> };
+					};
+					const renews = sinon.spy(fundingProvider, 'renewFinalOpeningPledges');
+					channelManager.emit('final:coins-changed', Buffer.from(w.id, 'hex'));
+					expect(renews.callCount).to.equal(0);
+					renews.restore();
+				};
+				w.stop();
+				if (busy) w.leaveUnread(peers, 0, ['getScriptHashHistory']);
+				await w.start();
+				if (busy) {
+					w.answerAll();
+					await w.block();
+				}
+				await theirs(w, both);
+				await w.block();
+				await theirs(w, both);
+			});
+
+		it('stay with it where the server hides the other spend for a block', async () => {
+			const { w, both, hide, show } = await free();
+			owing(spendOf(...both))(w.started!.node);
+			await w.block();
+			await hide();
+			await show();
+			await theirs(w, both);
+			await w.block();
+			await theirs(w, both);
+		});
+
+		it('stay with a talk that has only chosen them, for its own 10 minutes', async () => {
+			const { w, both, hide, show } = await free();
+			expect(await given(w, 250_000n)).to.have.members(both);
+			for (let n = 0; n < 2; n++) {
+				clock.tick(5 * 60_000);
+				await hide();
+				await show();
+				await theirs(w, both);
+			}
+			clock.tick(1);
+			await w.block();
+			expect(frozen(w)).to.deep.equal([]);
+		});
+
+		it('are free at once where that talk has ended meanwhile', async () => {
+			const { w, both, hide, show } = await free();
+			expect(await given(w, 250_000n)).to.have.members(both);
+			await hide();
+			await w.provider.releaseInputPledges(
+				both.map((coin) => {
+					const [txid, vout] = coin.split(':');
+					return { txid, vout: Number(vout) };
+				})
+			);
+			expect(frozen(w)).to.have.members(both);
+			await show();
+			expect(frozen(w)).to.deep.equal([]);
+		});
+	});
+
 	it('are held as before without the rules, and nothing asks', async () => {
 		const { w, own, peers } = await lost({ rules: false });
 		const reads = readsOf(w, peers);
@@ -487,6 +591,76 @@ describe("Mainnet's rules: the coins of a splice that can never confirm", functi
 			expect(frozen(w)).to.deep.equal(paid ? [child] : []);
 			expect(w.chain.mempool.has(w.ours.getId())).to.equal(!paid);
 		});
+
+	it('stay with a claim that one of them pays for since, also at a start', async () => {
+		const w = world({ coins: [600] });
+		const coins = [90_000, 30_000].map((sat) => w.fees.fund(sat));
+		const [kept, used] = coins.map((tx) => tx.getId() + ':0');
+		const splice = await w.splice(false, coins);
+		// A payment that this side sends, on both fundings.
+		const { stores, sides } = w.pair;
+		const wire = plainUpdates(stores, sides, w.id);
+		wire.stage(
+			0,
+			MessageType.UPDATE_ADD_HTLC,
+			encodeUpdateAddHtlcMessage({
+				channelId: Buffer.from(w.id, 'hex'),
+				id: 0n,
+				amountMsat: 40_000_000n,
+				paymentHash: sha256(preimageOf(0)),
+				cltvExpiry: START + 12,
+				onionRoutingPacket: Buffer.alloc(1366)
+			})
+		);
+		for (const from of [0, 1]) {
+			const [one, two] = [from, 1 - from];
+			stores[one].acceptFinalUpdateRevocation(
+				w.id,
+				stores[two].acceptFinalUpdateCommitmentBatch(
+					w.id,
+					sides[two].root,
+					stores[one].signFinalUpdateCommitmentBatch(w.id, sides[one].root)
+				)
+			);
+		}
+		wire.deliver();
+		const [ours] = w.store
+			.loadFinalFundingExits(w.id)
+			.map(({ exit }) => Transaction.fromBuffer(exit))
+			.filter((tx) => !tx.ins[0].hash.equals(splice.getHash()));
+		await w.start();
+		await w.block();
+		w.forgetAll();
+		const claims = (tx: Transaction): boolean =>
+			tx.ins[0].hash.equals(ours.getHash()) &&
+			ours.outs[tx.ins[0].index].value === 40_000;
+		w.refuse = w.refusePackage = (tx): string | undefined =>
+			tx.getId() === splice.getId()
+				? GONE
+				: claims(tx)
+				? 'min relay fee not met'
+				: undefined;
+		w.inBlock(spendOf(used), w.chain.height + 1);
+		await w.block(7);
+		expect(frozen(w)).to.deep.equal([]);
+		// At this rate the exit needs no child.
+		w.estimate.satPerVbyte = 1;
+		expect(w.forceClose()).to.deep.equal({ ok: true });
+		await idle();
+		await w.mine();
+		w.take();
+		await w.block(4);
+		const pays = w.take().filter(({ tx }) => tx && claims(tx));
+		expect(pays[0].tx!.ins[1].hash.equals(coins[0].getHash())).to.equal(true);
+		for (let n = 0; n < 2; n++) {
+			w.stop();
+			await w.start();
+			expect(frozen(w)).to.deep.equal([kept]);
+			expect(await given(w, 20_000n), 'an opening').to.deep.equal([]);
+			await w.block();
+			expect(frozen(w)).to.deep.equal([kept]);
+		}
+	});
 
 	it('are free where it is the opening that can never confirm', async () => {
 		const w = world({ unfunded: true });

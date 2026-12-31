@@ -42,11 +42,12 @@ export function canSelectDualFundingInputs(
  */
 export function releaseInputPledgesBestEffort(
 	fp: IFundingProvider | null | undefined,
-	outpoints: Array<{ txid: string; vout: number }>
+	outpoints: Array<{ txid: string; vout: number }>,
+	lost?: true
 ): void {
 	if (!fp?.releaseInputPledges || outpoints.length === 0) return;
 	try {
-		void fp.releaseInputPledges(outpoints).catch(() => undefined);
+		void fp.releaseInputPledges(outpoints, lost).catch(() => undefined);
 	} catch {
 		// Cleanup is best effort. The pledge TTL remains the backstop.
 	}

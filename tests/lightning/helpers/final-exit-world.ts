@@ -141,6 +141,72 @@ export const told = (events: readonly IExitEvent[]): string[] =>
 		.filter((e): boolean => !e.txid)
 		.map(({ height, what, said }): string => `${height} ${what}: ${said}`);
 
+/** The wallet's coins that are set aside. */
+export const frozen = (w: ExitWorld): string[] =>
+	w.fees.wallet.listFrozenUtxos!().map((u) => `${u.tx_hash}:${u.tx_pos}`);
+
+/** A transaction of somebody else, or of this wallet elsewhere, that spends these. */
+export const spendOf = (...outpoints: string[]): Transaction => {
+	const tx = new Transaction();
+	tx.version = 2;
+	for (const outpoint of outpoints) {
+		const [txid, index] = outpoint.split(':');
+		tx.addInput(Buffer.from(txid, 'hex').reverse(), Number(index));
+	}
+	tx.addOutput(Buffer.concat([Buffer.of(0, 20), Buffer.alloc(20, 9)]), 900);
+	return tx;
+};
+
+/** The coins that an opening of so much is given now. */
+export const given = (w: ExitWorld, sats: bigint): Promise<string[]> =>
+	w.provider.selectDualFundingInputs(sats, 253, true).then(
+		({ inputs }) =>
+			inputs.map(
+				({ prevTx, prevOutputIndex }) =>
+					idOf(Transaction.fromBuffer(prevTx)) + ':' + prevOutputIndex
+			),
+		(): string[] => []
+	);
+
+/**
+ * A node, running or about to start, with an ordinary channel whose signed
+ * funding is this one. The server does not have it, so only its pledge keeps
+ * the coins that it spends from another.
+ */
+export const owing =
+	(funding: Transaction) =>
+	(built: LightningNode): void => {
+		const node = built as unknown as Record<string, () => unknown> & {
+			channelManager: { listChannels(): unknown[] };
+		};
+		const channel = {
+			getFullState: (): unknown => ({
+				fundingTxid: funding.getHash(),
+				pendingFundingTxHex: funding.toHex(),
+				channelId: Buffer.alloc(32, 7),
+				state: 'AWAITING_FUNDING_CONFIRMED'
+			}),
+			heldSpliceTxids: (): string[] => []
+		};
+		// The rest of the node would ask more of a channel than its state.
+		const list = node.channelManager.listChannels.bind(node.channelManager);
+		let asked = false;
+		node.channelManager.listChannels = (): unknown[] =>
+			asked ? [...list(), channel] : list();
+		for (const name of ['retryPendingFundingBroadcasts', 'coinsOwed']) {
+			const run = node[name].bind(built);
+			node[name] = (...args): unknown => {
+				const before = asked;
+				asked = true;
+				try {
+					return run(...args);
+				} finally {
+					asked = before;
+				}
+			};
+		}
+	};
+
 /** The wallets a world is built on. */
 export interface IExitPair {
 	id: string;

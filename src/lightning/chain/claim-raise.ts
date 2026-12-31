@@ -523,6 +523,8 @@ export interface IFinalClaimRules {
 	sent: Map<string, IClaimVersion>;
 	/** The claims that wait for the wallet now. */
 	running: Set<string>;
+	/** Told, each time it is asked for, of a claim that the wallet's coins pay. */
+	holds?(claim: Transaction): void;
 	/** Whether an offered payment is a forward's outgoing leg. */
 	forwarded(htlcId: bigint): boolean;
 	/** Told whenever the claim of `outpoint` waits for an estimate. */
@@ -889,12 +891,14 @@ export function fundedClaim(
 			alone(async () => {
 				const all = versions();
 				const last = all.at(-1);
-				if (last)
+				if (last) {
+					rules.holds?.(last);
 					try {
 						await rules.wallet?.pledgeTransactionInputs?.(last.toHex());
 					} catch (e) {
 						rules.report(fault(faultText(e)));
 					}
+				}
 				if (last && !raiseDue(o, claim, now, madeAt(last, now))) return last;
 				const paid = last && priceOf(last);
 				const rate = paid
@@ -906,7 +910,9 @@ export function fundedClaim(
 					: o.rate;
 				if (rate === null) return last ?? null;
 				try {
-					return (await fund(rate, now.tip, all, paid?.fee)) ?? last ?? null;
+					const made = await fund(rate, now.tip, all, paid?.fee);
+					if (made) rules.holds?.(made);
+					return made ?? last ?? null;
 				} catch (e) {
 					if (!last) throw e;
 					rules.report(e instanceof Error ? e : fault(faultText(e)));

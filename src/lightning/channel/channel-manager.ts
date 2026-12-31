@@ -16114,7 +16114,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				own.map((outpoint): { txid: string; vout: number } => {
 					const [of, vout] = outpoint.split(':');
 					return { txid: of, vout: Number(vout) };
-				})
+				}),
+				true
 			);
 		this.emitContained('final:coins-changed', Buffer.from(id, 'hex'));
 	}

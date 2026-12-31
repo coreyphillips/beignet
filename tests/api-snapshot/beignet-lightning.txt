@@ -7101,7 +7101,7 @@ method node.IFundingProvider.prepareFixedOutputFees?(request: wallet.IFixedOutpu
 method node.IFundingProvider.quoteDualFundingMax?(feeratePerKw: number): { fundingSatoshis: bigint; spendableSats: bigint; feeSats: bigint; inputCount: number; }
 method node.IFundingProvider.quoteSpliceIn?(feeratePerKw: number, taprootSharedInput?: boolean): { spendableSats: bigint; feeSats: bigint; maxAmountSats: bigint; inputCount: number; }
 method node.IFundingProvider.releaseFixedOutputFeeCoins?(): Promise<boolean>
-method node.IFundingProvider.releaseInputPledges?(outpoints: Array<{ txid: string; vout: number; }>): Promise<void>
+method node.IFundingProvider.releaseInputPledges?(outpoints: Array<{ txid: string; vout: number; }>, lost?: true): Promise<void>
 method node.IFundingProvider.releaseUnfinishedPledges?(owed: () => ReadonlySet<string>): Promise<boolean>
 method node.IFundingProvider.renewFinalOpeningPledges?(): Promise<void>
 method node.IFundingProvider.resolveFinalOpeningInputs?(candidate: IFinalOpeningCandidate, terms?: IFinalOpeningTerms): Promise<FinalFundingWitnessSigner>
@@ -7464,6 +7464,7 @@ property node.ISpliceRequestResult.ok: boolean
 interface node.ISponsorCoinRule
 property node.ISponsorCoinRule.coinSatoshis: bigint
 property node.ISponsorCoinRule.held: ReadonlySet<string>
+property node.ISponsorCoinRule.owed?: () => ReadonlySet<string>
 property node.ISponsorCoinRule.spends: number
 interface node.IStructuredLog
 property node.IStructuredLog.action: string
@@ -11495,7 +11496,7 @@ method wallet.WalletFundingProvider.prepareFixedOutputFees(request: wallet.IFixe
 method wallet.WalletFundingProvider.quoteDualFundingMax(feeratePerKw: number): { fundingSatoshis: bigint; spendableSats: bigint; feeSats: bigint; inputCount: number; }
 method wallet.WalletFundingProvider.quoteSpliceIn(feeratePerKw: number, taprootSharedInput?: boolean): { spendableSats: bigint; feeSats: bigint; maxAmountSats: bigint; inputCount: number; }
 method wallet.WalletFundingProvider.releaseFixedOutputFeeCoins(): Promise<boolean>
-method wallet.WalletFundingProvider.releaseInputPledges(outpoints: Array<{ txid: string; vout: number; }>): Promise<void>
+method wallet.WalletFundingProvider.releaseInputPledges(outpoints: Array<{ txid: string; vout: number; }>, lost?: true): Promise<void>
 method wallet.WalletFundingProvider.releaseUnfinishedPledges(owed: () => ReadonlySet<string>): Promise<boolean>
 method wallet.WalletFundingProvider.renewFinalOpeningPledges(): Promise<void>
 method wallet.WalletFundingProvider.resolveFinalOpeningInputs(candidate: IFinalOpeningCandidate, terms?: IFinalOpeningTerms): Promise<FinalFundingWitnessSigner>
