@@ -29,6 +29,7 @@ import { assetClose } from './helpers/closed-asset';
 import { PAYMENTS, plainClose, type Watched } from './helpers/closed-channel';
 import { conversionInit, conversionPair } from './helpers/conversion-managers';
 import {
+	frozen,
 	idle,
 	named,
 	preimageOf,
@@ -68,6 +69,15 @@ function marks({ id, pair: { stores, sides } }: ExitWorld): void {
 	expect(() =>
 		stores[0].acceptFinalUpdateReestablish(id, sides[0].root, msg)
 	).to.throw(LOSS);
+}
+
+/** A release before this one does not read the mark of an asset channel, and asks for its exit. */
+function asksForExit({ store, id }: ExitWorld): void {
+	const key = finalDataLossKey(id);
+	const mark = store.loadMetadata(key)!;
+	store.deleteMetadata(key);
+	store.requestFinalOpeningExit(id);
+	store.saveMetadata(key, mark);
 }
 
 /** A splice that the wallet host was asked to give units to, before the peer went away. */
@@ -279,11 +289,7 @@ describe('A final channel with older data, case by case', function () {
 	it('sends no exit that an earlier release asked for, which does not read the mark of an asset channel', async () => {
 		const x = await olderAsset(s, { bare: true, act: meet });
 		const { w } = x;
-		const key = finalDataLossKey(w.id);
-		const mark = w.store.loadMetadata(key)!;
-		w.store.deleteMetadata(key);
-		w.store.requestFinalOpeningExit(w.id);
-		w.store.saveMetadata(key, mark);
+		asksForExit(w);
 		await x.restart();
 		expect(x.line).to.equal(WAITS);
 		await x.mine(2);
@@ -294,6 +300,30 @@ describe('A final channel with older data, case by case', function () {
 		expect(x.line).to.equal(
 			'FORCE_CLOSED older | O 86525 | remote asset 203 sweeping over | balance 87695 claimed 204'
 		);
+	});
+
+	it('lets go the coins of a child once the server has no close any more, though an earlier release asked for the exit', async () => {
+		const x = await olderAsset(s, {
+			bare: true,
+			act: meet,
+			options: {
+				rules: true,
+				packages: 'taken',
+				estimate: 15,
+				coins: [200_000]
+			}
+		});
+		const { w } = x;
+		asksForExit(w);
+		closes(w);
+		await idle();
+		const held = frozen(w);
+		expect(held).to.have.length(1);
+		w.forgetAll();
+		await w.block(6);
+		expect(frozen(w), '5 blocks').to.include.members(held);
+		await w.block(1);
+		expect(frozen(w)).to.deep.equal([]);
 	});
 
 	it('is told by the mark of an earlier release alone', async () => {
