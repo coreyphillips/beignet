@@ -609,17 +609,9 @@ const FINAL_ENDING: ReadonlySet<ChannelState> = new Set([
 
 /** The address of a script on the network of `holder`, if it has one. */
 function addressOf(script: Buffer, holder: object): string | undefined {
-	const { networks, address } = bitcoin;
-	const { name } = finalNetworkOf(holder);
+	const { addresses } = finalNetworkOf(holder);
 	try {
-		return address.fromOutputScript(
-			script,
-			name === 'mainnet'
-				? networks.bitcoin
-				: name === 'regtest'
-				? networks.regtest
-				: networks.testnet
-		);
+		return bitcoin.address.fromOutputScript(script, addresses);
 	} catch {
 		return undefined;
 	}
