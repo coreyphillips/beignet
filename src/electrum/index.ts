@@ -1235,6 +1235,13 @@ export class Electrum {
 		this.restoreSubscriptions(electrumNetwork)
 			.then(
 				() => {
+					// A refresh that ended with an earlier connect, or with the
+					// connection, has left the chain unread, and the next one may
+					// only come with a block. Asked for here and not at the connect,
+					// where a status that has changed asks for it as well.
+					if (!this._disconnected && this._wallet.refreshFailed) {
+						void refreshLiveWallet(this._wallet);
+					}
 					if ((restoreDebtSeq.get(electrumNetwork) ?? 0) !== debtSeenAt) {
 						return;
 					}
@@ -3598,6 +3605,11 @@ export class Electrum {
 					this.publishConnectionChange(false);
 				}
 			} else {
+				// Another wallet of the process has made this connection. Its
+				// restore wired what the routers held, and this wallet may never
+				// have been in them, so it needs one of its own, as after a connect.
+				const found = !this.connectedToElectrum;
+				if (found) this._fullRefreshOwed = true;
 				this.publishConnectionChange(true);
 				// The socket is fine, so no reconnect will run the restore a
 				// previous connect left owed. This is its only other retry hook,
@@ -3610,9 +3622,9 @@ export class Electrum {
 					this._restoreOwed === this.electrumNetwork ||
 					subscriptionRestoreOwed.has(this.electrumNetwork);
 				if (
-					owed &&
 					!this._disconnected &&
-					!restoreIsRunning(this.electrumNetwork, Date.now())
+					(found ||
+						(owed && !restoreIsRunning(this.electrumNetwork, Date.now())))
 				) {
 					this.restoreSubscriptionsBestEffort(this.electrumNetwork);
 				}

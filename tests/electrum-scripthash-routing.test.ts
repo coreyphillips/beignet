@@ -763,7 +763,8 @@ describe('Electrum notifications during a running refresh (issue #808)', functio
 		expect(refreshUtxosStub.callCount).to.equal(2);
 	});
 
-	it('does not scan again after a reconnect when the queued refresh had started (issue #838)', async function () {
+	/** Disconnects while the queued refresh scans, and connects again after it. */
+	const disconnectDuringTheQueuedRefresh = async (): Promise<void> => {
 		await subscribeForReconnect();
 		const { running } = await holdARefresh();
 
@@ -776,7 +777,48 @@ describe('Electrum notifications during a running refresh (issue #808)', functio
 
 		await reconnect();
 		await new Promise((resolve) => setTimeout(resolve, 50));
+	};
+
+	it('does not scan again after a reconnect when the queued refresh had started (issue #838)', async function () {
+		// And ran to its end, the subscribes there included.
+		sinon
+			.stub(
+				wallet as unknown as { subscribeWindows(): Promise<void> },
+				'subscribeWindows'
+			)
+			.resolves();
+		await disconnectDuringTheQueuedRefresh();
 
 		expect(refreshUtxosStub.callCount).to.equal(2);
+	});
+
+	it('scans once more where the disconnect kept that refresh from its end', async function () {
+		await disconnectDuringTheQueuedRefresh();
+		expect(refreshUtxosStub.callCount).to.equal(3);
+
+		gates[2]();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(refreshUtxosStub.callCount).to.equal(3);
+		expect(wallet.refreshFailed).to.equal(false);
+	});
+
+	it('scans after a reconnect when a refresh had failed and no status changed', async function () {
+		await subscribeForReconnect();
+		subscribeStatuses.set('8080', 'S0');
+		await wallet.electrum.disconnect();
+		expect((await wallet.refreshWallet({})).isErr()).to.equal(true);
+		expect(refreshUtxosStub.callCount).to.equal(0);
+
+		await reconnect();
+		await waitFor(() => gates.length === 1, 'a scan after the reconnect');
+		gates[0]();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(refreshUtxosStub.callCount).to.equal(1);
+
+		// Nothing is owed after that.
+		await wallet.electrum.disconnect();
+		await reconnect();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(refreshUtxosStub.callCount).to.equal(1);
 	});
 });

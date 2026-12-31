@@ -2994,6 +2994,149 @@ describe('Electrum peer ownership across instances (issue #498)', () => {
 });
 
 /**
+ * A wallet whose own connect came to nothing finds the connection that another
+ * wallet of the process has made since. The restore of that one wired what the
+ * routers held, and a wallet that was never connected is in none of them.
+ */
+describe('Electrum connection that a sibling instance made', () => {
+	beforeEach(startTest);
+	afterEach(endTest);
+
+	/** The wallet has failed to connect. */
+	const fails = async (): Promise<void> => {
+		reachableHosts.clear();
+		const result = await electrum.connectToElectrum({ servers: serverA });
+		expect(result.isErr()).to.equal(true);
+		reachableHosts.add(serverA.host);
+	};
+	/** And a sibling has not. */
+	const siblingConnects = async (): Promise<void> => {
+		const sibling = createElectrum(
+			sinon.spy(),
+			sinon.spy(),
+			'cccc',
+			createWalletHeader()
+		);
+		await sibling.connectToElectrum({ servers: serverA });
+		await flush();
+		connectionEvents.length = 0;
+	};
+	const poll = async (): Promise<void> => {
+		await pollConnection(electrum);
+		await flush();
+		expect(electrum.connectedToElectrum).to.equal(true);
+		expect(connectionEvents).to.deep.equal([]);
+	};
+	const paid = async (): Promise<void> => {
+		await client.addressHandler!([walletScriptHash, 'paid']);
+		await flush();
+	};
+
+	it('tells the wallet of blocks and payments from the poll on that finds it', async () => {
+		await fails();
+		await siblingConnects();
+		await poll();
+		await fireHeader(101);
+		await flush();
+		expect(walletHeader.stored.height).to.equal(101);
+		expect(refreshSpy.callCount, 'the block after it').to.equal(1);
+		await paid();
+		expect(refreshSpy.callCount, 'the payment').to.equal(2);
+	});
+
+	it('does so also while the other wallet is still being subscribed', async () => {
+		Object.assign(electrum.wallet, { refreshFailed: true });
+		await fails();
+		const gate = createGate();
+		subscriptionGate = gate;
+		await siblingConnects();
+		await poll();
+		expect(refreshSpy.callCount).to.equal(0);
+		gate.release();
+		await flush();
+		expect(refreshSpy.callCount, 'what it had missed').to.equal(1);
+		Object.assign(electrum.wallet, { refreshFailed: false });
+		await fireHeader(101);
+		await paid();
+		expect(walletHeader.stored.height).to.equal(101);
+		expect(refreshSpy.callCount, 'the block, and the payment').to.equal(3);
+	});
+
+	it('has the next block refresh a wallet in full that was connected before', async () => {
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await fireHeader(101);
+		await fireHeader(102);
+		await flush();
+		expect(refreshSpy.callCount, 'once after a connect').to.equal(1);
+		await fails();
+		await siblingConnects();
+		await poll();
+		await fireHeader(103);
+		await fireHeader(104);
+		await flush();
+		expect(refreshSpy.callCount).to.equal(2);
+	});
+
+	it('is asked again by the next poll where a subscribe failed', async () => {
+		await fails();
+		await siblingConnects();
+		subscriptionFailures.add(walletScriptHash);
+		await poll();
+		expect(client.subscribedHashes).to.not.include(walletScriptHash);
+		await poll();
+		expect(client.subscribedHashes).to.include(walletScriptHash);
+	});
+
+	it('is read for what a refresh missed that had failed, and for nothing else', async () => {
+		await fails();
+		await siblingConnects();
+		await poll();
+		expect(refreshSpy.callCount, 'none had failed').to.equal(0);
+
+		Object.assign(electrum.wallet, { refreshFailed: true });
+		// Its own connection has worked, so the poll has nothing to do.
+		await poll();
+		expect(refreshSpy.callCount, 'nothing was lost').to.equal(0);
+		await fails();
+		await siblingConnects();
+		await poll();
+		expect(refreshSpy.callCount).to.equal(1);
+		// A connect of its own reads it as well, and only one that works.
+		await fails();
+		expect(refreshSpy.callCount).to.equal(1);
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		expect(refreshSpy.callCount).to.equal(2);
+	});
+
+	it('is not read for a wallet that was stopped meanwhile', async () => {
+		Object.assign(electrum.wallet, { refreshFailed: true });
+		const gate = createGate();
+		subscriptionGate = gate;
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		await electrum.disconnect();
+		gate.release();
+		await flush();
+		// A refresh would connect it again.
+		expect(refreshSpy.callCount).to.equal(0);
+	});
+
+	it('is read only once the wallet is subscribed', async () => {
+		Object.assign(electrum.wallet, { refreshFailed: true });
+		subscriptionFailures.add(walletScriptHash);
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		expect(refreshSpy.callCount).to.equal(0);
+		connectionEvents.length = 0;
+		await poll();
+		expect(client.subscribedHashes).to.include(walletScriptHash);
+		expect(refreshSpy.callCount).to.equal(1);
+	});
+});
+
+/**
  * Issue #808: a server only notifies a live subscription, so a deposit, or the
  * block confirming it, that landed while the socket was down reached nobody.
  * The restore re-issued every subscription and ignored what each answered, and
