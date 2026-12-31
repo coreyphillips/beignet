@@ -18631,10 +18631,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.config.finalOpening?.storage
 				.loadFinalDaemonOpenings()
 				.filter(
-					(opening) =>
-						!opening.candidate.isInitiator &&
-						opening.session.peer === peerPubkey &&
-						!this.finalTransport?.hasDepth(opening.candidate.channelId)
+					({ candidate, session }) =>
+						!candidate.isInitiator &&
+						session.peer === peerPubkey &&
+						!this.finalFundingSeen(candidate.channelId)
 				).length ?? 0;
 		for (const [tempId, channel] of this.tempChannels) {
 			if (
@@ -18658,6 +18658,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			pending++;
 		}
 		return pending >= MAX_PENDING_INBOUND_OPENS_PER_PEER;
+	}
+
+	/**
+	 * Whether the funding of a final channel was in a block. Its depth is of
+	 * this run alone, and gone once the funding is spent. This side's
+	 * channel_ready and the block of a close are on record.
+	 */
+	private finalFundingSeen(id: string): boolean {
+		return (
+			!!this.finalTransport?.hasDepth(id) ||
+			!!this.config.finalOpening?.storage.loadFinalLocalChannelReady(id) ||
+			!!this.finalClose(id)?.height
+		);
 	}
 
 	/** Whether this exact lifecycle may claim an id without replacing another. */
