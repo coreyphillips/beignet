@@ -34,9 +34,9 @@ export const CLAIM_RAISE_TEXTS = {
 	noWallet: 'the node has no fee wallet',
 	changeAbsent: "the claim's change is not in the wallet yet",
 	unpriced: "the claim's coins are not on record",
-	endUnrecorded: 'Asset HTLC claim end could not be recorded: ',
+	endUnrecorded: 'The end of a claim could not be recorded: ',
 	/** #2187 Step 6c4 (section 6, T1): an anchor child that waits. */
-	anchorWaits: 'Asset HTLC anchor child waits: '
+	anchorWaits: 'The child of a commitment waits: '
 } as const;
 
 const faultText = (e: unknown): string =>

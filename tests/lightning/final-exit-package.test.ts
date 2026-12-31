@@ -116,6 +116,45 @@ describe("Mainnet's rules: an exit that the server refuses alone, and what its r
 			).to.deep.equal([tx.getId()]);
 		});
 
+		it('that rises also for a wallet that starts at each block and stops again', async () => {
+			const w = await started({ estimate: 10 });
+			w.floor = 12;
+			await close(w);
+			const events = w.take();
+			for (let i = 0; i < 6; i++) {
+				w.stop();
+				w.chain.height += 1;
+				await w.start();
+			}
+			events.push(...w.take());
+			expect(
+				w.children(events, w.ours).map(({ height, rate }) => [height, rate])
+			).to.deep.equal([
+				[START, 11],
+				[START + 6, 17]
+			]);
+			// The one on record is refused first, once at each start.
+			expect(answers(events, BOTH)).to.deep.equal([
+				...Array(7).fill('refused'),
+				'taken'
+			]);
+		});
+
+		it('once at each height, while two at once have no answer', async () => {
+			const w = await started({ estimate: 3 });
+			w.floor = 4;
+			w.silent = true;
+			await close(w);
+			for (let i = 0; i < 3; i++) await w.reconnect();
+			expect(answers(w.take(), BOTH)).to.deep.equal(['no answer']);
+			expect(word(w)).to.equal('server');
+			w.silent = false;
+			await w.reconnect();
+			expect(answers(w.take(), BOTH)).to.deep.equal([]);
+			await w.block();
+			expect(answers(w.take(), BOTH)).to.deep.equal(['taken']);
+		});
+
 		it('with the same one at each block, until it rises', async () => {
 			const w = await started({ payments: [RECEIVED] });
 			w.floor = 20;

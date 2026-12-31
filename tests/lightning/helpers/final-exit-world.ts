@@ -7,7 +7,10 @@
 import { payments as scripts, Transaction } from 'bitcoinjs-lib';
 import type { IFinalOpeningMessage } from '../../../src/lightning/channel/final-opening-runtime';
 import { computeScriptHash } from '../../../src/lightning/chain/chain-watcher';
-import { refusedHistory } from '../../../src/lightning/chain/unanswered-read';
+import {
+	refusedHistory,
+	unansweredRead
+} from '../../../src/lightning/chain/unanswered-read';
 import { sha256 } from '../../../src/lightning/crypto/provider';
 import {
 	encodeUpdateAddHtlcMessage,
@@ -146,6 +149,8 @@ export class ExitWorld {
 	floor = 0;
 	/** Whether the server keeps two that it took at once. */
 	keepsPackages = true;
+	/** Whether two at once have no answer, as from a server that closes the connection at the method. */
+	silent = false;
 	/** The scripts whose reads have no answer, by read. */
 	readonly unread = new Map<string, Set<string>>();
 	/** Every read fails, as without a connection. */
@@ -485,6 +490,11 @@ export class ExitWorld {
 		if (this.options.packages === 'unknown') {
 			event.said = 'unknown method';
 			return false;
+		}
+		if (this.silent) {
+			event.said = 'no answer';
+			// As the Electrum backend marks it.
+			throw unansweredRead(new Error('close connect'));
 		}
 		try {
 			const refused =

@@ -9,8 +9,9 @@ It is about final channels under mainnet's rules. Today only `mainnetRulesOnRegt
 - **It sends the exit again at each block**, until a block has the channel's close.
 - **A child pays for it.** Where the exit pays less than it should, the node spends the exit's anchor and confirmed coins of the wallet in a transaction that pays for the two. It does the same for the peer's commitment when that is the one that the server has.
 - **The two go together.** Where the server refuses the exit alone, the node offers it both at once (`blockchain.transaction.broadcast_package`). It goes by what the server lists afterwards, whatever it said.
-- **The child rises.** There is a new one every 6 blocks at most, or every 2 once a payment has 18 blocks or fewer left. For payments with a deadline it rises by half each time, and at least to 1.5 times the estimate. For the rest it follows the estimate, once that is half as high again. Where the server refused the exit alone, the rest goes 1 sat/vB above the estimate, whose decimals the wallet cuts. While the server refuses the two as well, it rises by half each time, up to its limit below or to 100 sat/vB. While there is no estimate, the rest waits for one for 3 blocks, and then counts it as 10 sat/vB.
-- **Claims rise too.** On an asset channel, a claim that the wallet's coins pay and that the server refuses alone goes with a child of its own.
+- **The child rises.** There is a new one every 6 blocks at most, or every 2 once a payment has 18 blocks or fewer left. For payments with a deadline it rises by half each time, and at least to 1.5 times the estimate. For the rest it follows the estimate, once that is half as high again. Where the server refused the exit alone, the rest goes 1 sat/vB above the estimate, whose decimals the wallet cuts. While the server does not show the two, it rises by half each time, up to its limit below or to 100 sat/vB. While there is no estimate, the rest waits for one for 3 blocks, and then counts it as 10 sat/vB.
+- **Claims rise too.** On an asset channel, a claim with a deadline that the wallet's coins pay and that the server refuses alone goes with a child of its own.
+- **Its coins are set aside.** The wallet's coins that a child spends, and what it gives back, are set aside until the close is 6 blocks deep. The balance counts them, and a send cannot use them. `GET /utxos` lists them as `frozen`. A send that finds no other coin fails with `No inputs specified in setupTransaction.`, and `POST /utxo/unfreeze` refuses them until then.
 
 ### What it may cost
 
@@ -21,6 +22,8 @@ The wallet's coins pay for the child. No rate goes above 500 sat/vB.
 | Payments that can be claimed until a deadline | Half of them, less what their claims cost at the same rate | It goes at the rate that the limit reaches |
 | Its own balance and the payments that it sent | A tenth of them | It waits until the estimate is lower |
 | Anything on an asset channel | 25,000 sats | As above, for each of the two |
+
+The claim of a payment has a limit of its own, half of the payment. So for a small payment near its deadline the two together can cost most of it, which is still better than to lose it. With 40,000 sats, 18 blocks left and an estimate of 20 sat/vB the child took 12,266 sats and the claim, with a child of its own, 20,000: 81% in all.
 
 On an asset channel the child shares one sum with all claims: 25,000 sats, and 15,000 more for each payment open in the commitment, up to 265,000. Past the sum the claim of a payment still goes out, at 1 sat/vB.
 

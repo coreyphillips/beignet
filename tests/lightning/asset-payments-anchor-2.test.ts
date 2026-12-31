@@ -108,7 +108,7 @@ describe('Routed asset payments: the anchor child waits and ends (#2187 Step 6c4
 			expect(lines, 'once a pass').to.have.length(2);
 			for (const line of lines) {
 				expect(line).to.match(
-					/^Asset HTLC anchor child waits: insufficient wallet funds for fee-bump: /
+					/^The child of a commitment waits: insufficient wallet funds for fee-bump: /
 				);
 				expect(line.endsWith(suffix(c, parent))).to.equal(true);
 			}

@@ -18,7 +18,7 @@ import { member } from './asset-payments-held';
 type Any = any;
 
 /** T1 (section 6), as a literal. */
-export const ANCHOR_WAITS = 'Asset HTLC anchor child waits: ';
+export const ANCHOR_WAITS = 'The child of a commitment waits: ';
 
 const sha = (text: string): string =>
 	createHash('sha256').update(text).digest('hex');

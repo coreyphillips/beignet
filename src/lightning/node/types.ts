@@ -464,7 +464,7 @@ export interface IFundingProvider {
 	 * not list, spent by a named transaction whose every output pays a
 	 * P2WPKH script the wallet derives and of which the wallet lists an
 	 * output, and a listed coin only when it is the provider's owned pledge
-	 * held for an asset HTLC claim on the chain (`keepSponsorCoins`, #2187
+	 * held for a channel's close on the chain (`keepSponsorCoins`, #2187
 	 * Step 6c3). Such a coin is not pledged. It
 	 * trusts the wallet's server, as the wallet's listing does. An empty
 	 * `spentBy` is as none.

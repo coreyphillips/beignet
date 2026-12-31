@@ -1168,8 +1168,11 @@ export class ChainWatcher extends EventEmitter {
 	private refusedAsSpent = new Set<string>();
 	/** The exits that the server took, or showed. */
 	private takenExits = new Set<string>();
-	/** The child that last went with a transaction which the server does not show, by txid. */
-	private wentWith = new Map<string, string>();
+	/**
+	 * The child that last went with a transaction which the server does not
+	 * show, by txid, and the height at which the two had no answer.
+	 */
+	private wentWith = new Map<string, { child: string; silentAt?: number }>();
 	/** Whether the server's last answer was that it takes no two at once. */
 	private noPackages = false;
 	private currentBlockHeight = 0;
@@ -2702,7 +2705,8 @@ export class ChainWatcher extends EventEmitter {
 	private async sendWithChild(
 		watched: IWatchedFunding,
 		raw: Buffer,
-		error: unknown
+		error: unknown,
+		again = false
 	): Promise<boolean> {
 		const generation = this.lifecycleGeneration;
 		let word: FinalExitWait = 'server';
@@ -2724,6 +2728,8 @@ export class ChainWatcher extends EventEmitter {
 			return note();
 		}
 		const parent = bitcoin.Transaction.fromBuffer(raw);
+		const went = this.wentWith.get(parent.getId());
+		if (went?.silentAt === this.currentBlockHeight) return false;
 		let child: bitcoin.Transaction | null | undefined;
 		try {
 			child = await this.finalOutputClaims?.(
@@ -2736,7 +2742,7 @@ export class ChainWatcher extends EventEmitter {
 				fundingValue: watched.finalFundingValueSat!,
 				refused: true,
 				offered: !this.noPackages,
-				went: this.wentWith.get(parent.getId()),
+				went: went?.child,
 				waits: (what, reason): void => {
 					word = what;
 					why = reason;
@@ -2747,12 +2753,21 @@ export class ChainWatcher extends EventEmitter {
 			if (this.firstRefusal(parent.getId(), why)) this.emitError(err);
 		}
 		if (!child || !this.isCurrentGeneration(generation)) return note();
+		if (again && child.getId() === went?.child) return note();
 		try {
 			if (await this.sendTogether(parent, child)) return true;
 			word = 'package';
 			why = errorText(error);
 		} catch (err) {
 			why = errorText(err);
+			// After a start nothing says whether the server refused the child on
+			// record before. Now it has, and a higher one may be due.
+			if (
+				!went &&
+				child.locktime < this.currentBlockHeight &&
+				!isUnansweredRead(err)
+			)
+				return this.sendWithChild(watched, raw, error, true);
 		}
 		return note();
 	}
@@ -2763,15 +2778,23 @@ export class ChainWatcher extends EventEmitter {
 		child: bitcoin.Transaction
 	): Promise<boolean> {
 		const generation = this.lifecycleGeneration;
+		const tip = this.currentBlockHeight;
 		let taken = true;
+		let silentAt: number | undefined;
 		try {
 			taken = await this.backend.broadcastPackage!([
 				parent.toHex(),
 				child.toHex()
 			]);
+		} catch (error) {
+			// Not again at this height: a server that closes the connection at the
+			// method would do so at each new one.
+			if (isUnansweredRead(error)) silentAt = tip;
+			throw error;
 		} finally {
 			this.noPackages = !taken;
-			if (taken) this.wentWith.set(parent.getId(), child.getId());
+			if (taken)
+				this.wentWith.set(parent.getId(), { child: child.getId(), silentAt });
 		}
 		if (taken && this.isCurrentGeneration(generation))
 			for (const tx of [parent, child])
@@ -2780,8 +2803,8 @@ export class ChainWatcher extends EventEmitter {
 	}
 
 	/**
-	 * Under mainnet's rules, a claim that the server refused goes again with a
-	 * child of its change. True once the server took them.
+	 * Under mainnet's rules, a claim with a deadline that the server refused goes
+	 * again with a child of its change. True once the server took them.
 	 */
 	private async sendClaimWithChild(
 		claim: IFinalOutputClaim,
@@ -2793,6 +2816,7 @@ export class ChainWatcher extends EventEmitter {
 			!claim.raise ||
 			!this.backend.broadcastPackage ||
 			!this.channelManager.finalRules?.() ||
+			this.wentWith.get(tx.getId())?.silentAt === at.tip ||
 			this.isDuplicateRejection(error) ||
 			isSpentInputRejection(errorText(error))
 		)

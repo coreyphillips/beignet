@@ -918,7 +918,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 
 	/**
 	 * The server names the method from protocol 1.6 on. Some take it before
-	 * that, so it is asked, and one that does not know it says so.
+	 * that, so it is asked, and one that does not know it says so. A request
+	 * that failed is marked, as it is no word on the two.
 	 */
 	async broadcastPackage(rawTxHexes: string[]): Promise<boolean> {
 		let answer: unknown;
@@ -933,7 +934,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		} catch (error) {
 			const text = error instanceof Error ? error.message : String(error);
 			if (UNKNOWN_METHOD.test(text)) return false;
-			throw new Error(`Failed to broadcast package: ${text}`);
+			throw unansweredRead(new Error(`Failed to broadcast package: ${text}`));
 		}
 		const refusal = packageRefusal(answer);
 		if (refusal !== undefined)

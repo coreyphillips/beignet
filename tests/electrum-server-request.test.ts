@@ -17,6 +17,7 @@ import {
 	Wallet
 } from '../src';
 import { ElectrumBackend } from '../src/lightning/chain/electrum-backend';
+import { isUnansweredRead } from '../src/lightning/chain/unanswered-read';
 
 type Request = { id: number; method: string; params: unknown[] };
 
@@ -318,6 +319,20 @@ describe('Electrum: one request to the connected server and to no other', functi
 			no + 'busy'
 		);
 		expect(server.requests[0]).to.deep.equal([method, [['aa', 'bb']]]);
+
+		// No word on the two is told from a refusal of them.
+		const unanswered = (): Promise<boolean> =>
+			backend.broadcastPackage(['aa', 'bb']).then(
+				(): boolean => false,
+				(error): boolean => isUnansweredRead(error)
+			);
+		server.answers[method] = { result: { success: false } };
+		expect(await unanswered()).to.equal(false);
+		server.answers[method] = (): object => {
+			server.drop();
+			return {};
+		};
+		expect(await unanswered()).to.equal(true);
 	});
 
 	it("keeps out of another network's connection", async () => {

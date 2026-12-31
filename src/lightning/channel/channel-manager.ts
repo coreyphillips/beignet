@@ -13975,9 +13975,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * switch and the host's version, for a store that recovers asset
 	 * splices and holds the channel's opening; the current type is not
 	 * read, since a conversion makes the channel plain at its adoption. Under
-	 * mainnet's rules they are of every final channel. An agreed close ends
-	 * after them: the groups' coins do not wait for the wallet host's answer
-	 * (#2283).
+	 * mainnet's rules they are of every final channel, and the channel's close
+	 * ends those of its other fundings too. An agreed close ends after them:
+	 * the groups' coins do not wait for the wallet host's answer (#2283).
 	 */
 	async endAssetAnchorGroups(
 		id: string,
@@ -13996,7 +13996,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					  storage.canRecoverAssetSplice) &&
 				storage.loadFinalOpeningSession(id)
 			)
-				await endAnchorGroups(storage, id, outpoint, spender);
+				await endAnchorGroups(
+					storage,
+					id,
+					outpoint,
+					spender,
+					this.finalRules() ? this.finalObservedClose.get(id)?.txid : undefined
+				);
 		} finally {
 			await this.endAssetClose(id, outpoint, spender);
 		}

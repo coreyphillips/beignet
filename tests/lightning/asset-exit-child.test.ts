@@ -2,12 +2,17 @@
  * Under mainnet's rules, the way out of an asset channel while blocks are
  * expensive. A child pays for its commitment also where no payment is open, at
  * the live rate and for 25,000 sats at most, which count in the sum of what
- * the channel's end may cost. A claim that the wallet's coins pay, and that the
- * server refuses alone, goes with a child of its change. The same two go again
- * at each block until they rise.
+ * the channel's end may cost. A claim with a deadline that the wallet's coins
+ * pay, and that the server refuses alone, goes with a child of its change. The
+ * same two go again at each block until they rise.
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
+import {
+	assetAnchorChildKey,
+	assetAnchorEndedKey
+} from '../../src/lightning/chain/anchor-children';
+import { unansweredRead } from '../../src/lightning/chain/unanswered-read';
 import type { LightningNode } from '../../src/lightning/node/lightning-node';
 import {
 	anchorKids,
@@ -63,6 +68,8 @@ const idOf = (tx: Transaction): string => tx.getId();
 /** A server whose mempool asks for `floor` sat/vB, over a node's chain. */
 class Server {
 	floor = 0;
+	/** Whether two at once have no answer. */
+	silent = false;
 	/** What it was offered, one line each: the transactions, and what it said. */
 	offers: string[] = [];
 
@@ -100,6 +107,10 @@ class Server {
 		(backend as Any).broadcastPackage = async (
 			raws: string[]
 		): Promise<boolean> => {
+			if (this.silent) {
+				this.offers.push('no answer');
+				throw unansweredRead(new Error('close connect'));
+			}
 			if (this.packages) await offered(raws.map((x) => Transaction.fromHex(x)));
 			else this.offers.push('two at once');
 			return this.packages;
@@ -267,6 +278,60 @@ describe("Mainnet's rules: the way out of an asset channel while blocks are expe
 				expect(wordOf(c)).to.equal('block');
 			}));
 
+		for (const rules of [true, false])
+			it(
+				rules
+					? 'shares its coins and its end with a child on another funding of the channel'
+					: 'shares neither without the rules',
+				() =>
+					withPaymentsSwitch(async () => {
+						const c = await start(Array<number>(4).fill(60_000), { rules });
+						const { R } = c;
+						say(c, 20);
+						const store =
+							c.node(R)['channelManager']['config'].finalOpening!.storage;
+						const record = (key: string, tx: Transaction): unknown =>
+							store.finalSponsoredClaim(c.w.p.id, key, tx.toHex());
+						// What a splice leaves on record that fell out of the mempool.
+						const funding = Buffer.alloc(32, 9);
+						const other = new Transaction();
+						other.addInput(funding, 0);
+						other.addOutput(c.wallet[R].script, 330);
+						const coin = c.wallet[R].coins().at(-1)!;
+						const { chain } = (c.node(R) as Any)._chainBackend;
+						const before = new Transaction();
+						before.addInput(other.getHash(), 0);
+						before.addInput(
+							Buffer.from(coin.tx_hash, 'hex').reverse(),
+							coin.tx_pos
+						);
+						before.addOutput(c.wallet[R].script, 50_000);
+						record(idOf(other), other);
+						record(coin.tx_hash, chain.transaction(coin.tx_hash));
+						record(assetAnchorChildKey(idOf(other), 0), before);
+						c.refuseFulfils(R);
+						await pay(c, 0);
+						await blocks(c, 1);
+						const parent = await inMempool(c, c.S);
+						const [child] = anchorKids(c, R, parent);
+						expect(
+							child.ins
+								.map(inputText)
+								.includes(coin.tx_hash + ':' + coin.tx_pos)
+						).to.equal(rules);
+						await blocks(c, (await c.mine(parent)) + 7 - c.book.tip);
+						const ended = (txid: string, index: number): boolean =>
+							c
+								.records(R)
+								.some((r) => r.template === assetAnchorEndedKey(txid, index));
+						const [own] = parent.ins;
+						expect(
+							ended(Buffer.from(own.hash).reverse().toString('hex'), own.index)
+						).to.equal(true);
+						expect(ended(funding.toString('hex'), 0)).to.equal(rules);
+					})
+			);
+
 		it('counts in the sum that the claims after it share', () =>
 			withPaymentsSwitch(() =>
 				curveOnce(async () => {
@@ -397,6 +462,28 @@ describe("Mainnet's rules: the way out of an asset channel while blocks are expe
 				expect(last.ins.map(inputText)).to.include.members(
 					child.ins.map(inputText)
 				);
+			}));
+
+		it('goes with it once at each height, while two at once have no answer', () =>
+			withPaymentsSwitch(async () => {
+				const c = await start([60_000, 60_000, 60_000]);
+				say(c, 20);
+				c.server.floor = 40;
+				c.server.silent = true;
+				const { claim } = await refused(c);
+				const silences = (): number =>
+					c.server.take().filter((line) => line === 'no answer').length;
+				for (let n = 0; n < 2; n++) {
+					// The connection is back at the same height.
+					(c.node(c.R) as Any)._chainBackend.chain.announce([], true);
+					await passes(c);
+				}
+				expect(silences()).to.equal(1);
+				await blocks(c, 1);
+				expect(silences()).to.equal(1);
+				c.server.silent = false;
+				await blocks(c, 1);
+				expect(pooled(c, c.R, claim)).to.equal(true);
 			}));
 
 		it('goes with it again once the server has dropped both', () =>

@@ -854,6 +854,28 @@ export class WalletFundingProvider implements IFundingProvider {
 		this.sponsorRule = rule;
 	}
 
+	/** What the node's transactions on the chain hold now (`txid:vout`). */
+	heldSponsorCoins(): ReadonlySet<string> {
+		return this.sponsorRule?.()?.held ?? new Set();
+	}
+
+	/**
+	 * Freeze what they hold of the coins that the wallet lists now, for a
+	 * caller that has the wallet's send lock and is about to pick coins. It
+	 * does not queue behind a selection, which may be waiting for that lock.
+	 */
+	async freezeHeldSponsorCoins(): Promise<void> {
+		const held = this.heldSponsorCoins();
+		for (const { tx_hash, tx_pos } of this.wallet.listUtxos?.() ?? []) {
+			if (!held.has(`${tx_hash}:${tx_pos}`)) continue;
+			const refusal = await this.pledge(tx_hash, tx_pos, true);
+			if (refusal !== null)
+				throw new Error(
+					`Could not set ${tx_hash}:${tx_pos} aside for a channel's close: ${refusal}`
+				);
+		}
+	}
+
 	/**
 	 * #2187 Step 6c1 (3.4 with v1.1 MUST-3): the coins a sponsor coin of
 	 * `coinSatoshis` may be, the kept ones included. Never throws.
@@ -1757,7 +1779,7 @@ export class WalletFundingProvider implements IFundingProvider {
 					// Diff review NOTE-3: a held coin is named as held.
 					if (this.sponsorHeld.has(named))
 						throw new Error(
-							`SPONSOR_COINS_RESERVED: the wallet holds ${named} for an asset HTLC claim on the chain; ${purpose} names it`
+							`SPONSOR_COINS_RESERVED: the wallet holds ${named} for a channel's close on the chain; ${purpose} names it`
 						);
 					throw new Error(
 						`requested funding utxo not spendable: ${wantedTxid}:${wanted.vout}`

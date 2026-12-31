@@ -162,16 +162,16 @@ export function assetAnchorClaim(o: {
 	/**
 	 * SHOULD-1: the recorded children of every other commitment of the
 	 * funding outpoint (stored under its own txid, one input) while its
-	 * end is not written.
+	 * end is not written; under mainnet's rules of each other funding of the
+	 * channel too, since one of its commitments at most can confirm.
 	 */
 	const otherGroups = (): Transaction[][] => {
-		if (
-			storage.finalSponsoredClaim(
+		const ended = (at: { hash: Buffer; index: number }): boolean =>
+			!!storage.finalSponsoredClaim(
 				id,
-				assetAnchorEndedKey(idOf(funding), funding.index)
-			)
-		)
-			return [];
+				assetAnchorEndedKey(idOf(at), at.index)
+			);
+		if (ended(funding)) return [];
 		const groups: Transaction[][] = [];
 		for (const r of finalBranchReaders(storage)?.finalOutputClaimRecords(id) ??
 			[]) {
@@ -180,7 +180,9 @@ export function assetAnchorClaim(o: {
 				r.template !== tx.getId() ||
 				r.template === txid ||
 				tx.ins.length !== 1 ||
-				idOf(tx.ins[0]) + ':' + tx.ins[0].index !== fundingAt
+				(mainnet
+					? ended(tx.ins[0])
+					: idOf(tx.ins[0]) + ':' + tx.ins[0].index !== fundingAt)
 			)
 				continue;
 			const kids = kidsOf(r.template);
@@ -288,6 +290,8 @@ export function assetAnchorClaim(o: {
 				rate: o.rate,
 				live: unpriced ? undefined : rules.live ?? FIRST_RATE,
 				refused: at.refused,
+				// With no child yet both are undefined: the commitment was refused
+				// at what it pays itself.
 				again: at.went === top?.getId()
 			});
 		};
@@ -500,14 +504,14 @@ export function assetAnchorClaim(o: {
 			}
 		},
 		// 4.3: the end of the funding outpoint, raw the commitment, the
-		// first record wins; the release as 6c1's ends land it.
+		// first record wins; the release as 6c1's ends land it. Under
+		// mainnet's rules the children on the other fundings end with it.
 		ended: (): void => {
 			try {
-				storage.finalSponsoredClaim(
-					id,
-					assetAnchorEndedKey(idOf(funding), funding.index),
-					parent.toHex()
-				);
+				endGroups(storage, id, parent, [
+					fundingAt,
+					...(mainnet ? openGroups(storage, id) : [])
+				]);
 			} catch (e) {
 				const error = Error(
 					CLAIM_RAISE_TEXTS.endUnrecorded +
@@ -567,36 +571,61 @@ export async function endAnchorGroups(
 	storage: IFinalOpeningRuntime['storage'],
 	id: string,
 	outpoint: string,
-	spender: () => Promise<Buffer>
+	spender: () => Promise<Buffer>,
+	/** The channel's close, with which the groups of its other fundings end as well. */
+	close?: string
 ): Promise<void> {
-	const [fundingTxid, at] = outpoint.split(':');
-	const index = Number(at);
-	const ended = assetAnchorEndedKey(fundingTxid, index);
-	if (storage.finalSponsoredClaim(id, ended)) return;
-	const grouped = (
-		finalBranchReaders(storage)?.finalOutputClaimRecords(id) ?? []
-	)
-		.map((r): Transaction | undefined => {
-			const tx = Transaction.fromHex(r.raw);
-			return r.template === tx.getId() &&
-				tx.ins.length === 1 &&
-				idOf(tx.ins[0]) + ':' + tx.ins[0].index === outpoint
-				? tx
-				: undefined;
-		})
-		.some(
-			(tx): boolean =>
-				!!tx &&
-				!!storage.finalSponsoredClaim(id, assetAnchorChildKey(tx.getId(), 0))
-		);
-	if (!grouped) return;
+	const open = openGroups(storage, id);
+	if (!open.has(outpoint) && !(close && open.size)) return;
 	const raw = await spender();
 	const spend = Transaction.fromBuffer(raw);
 	if (
 		!spend.ins.some(
-			(input): boolean => idOf(input) === fundingTxid && input.index === index
+			(input): boolean => idOf(input) + ':' + input.index === outpoint
 		)
 	)
 		return;
-	storage.finalSponsoredClaim(id, ended, spend.toHex());
+	if (spend.getId() === close) endGroups(storage, id, spend, open);
+	else if (open.has(outpoint)) endGroups(storage, id, spend, [outpoint]);
+}
+
+/** The funding outpoints of the commitments that have a child and no end. */
+function openGroups(
+	storage: IFinalOpeningRuntime['storage'],
+	id: string
+): Set<string> {
+	const open = new Set<string>();
+	for (const r of finalBranchReaders(storage)?.finalOutputClaimRecords(id) ??
+		[]) {
+		const tx = Transaction.fromHex(r.raw);
+		if (
+			r.template !== tx.getId() ||
+			tx.ins.length !== 1 ||
+			!storage.finalSponsoredClaim(id, assetAnchorChildKey(r.template, 0))
+		)
+			continue;
+		const [at] = tx.ins;
+		if (
+			!storage.finalSponsoredClaim(id, assetAnchorEndedKey(idOf(at), at.index))
+		)
+			open.add(idOf(at) + ':' + at.index);
+	}
+	return open;
+}
+
+/** Write that the groups of these funding outpoints end with `spend`. */
+function endGroups(
+	storage: IFinalOpeningRuntime['storage'],
+	id: string,
+	spend: Transaction,
+	outpoints: Iterable<string>
+): void {
+	for (const outpoint of outpoints) {
+		const [txid, index] = outpoint.split(':');
+		storage.finalSponsoredClaim(
+			id,
+			assetAnchorEndedKey(txid, Number(index)),
+			spend.toHex()
+		);
+	}
 }
