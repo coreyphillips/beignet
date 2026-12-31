@@ -18,6 +18,8 @@ import { startDaemon } from '../../src/cli/daemon';
 import { daemonOptions } from '../../src/cli/daemon-options';
 import {
 	EXTENSION_API_VERSION,
+	ExtensionHost,
+	type IBeignetExtension,
 	type IExtensionAttachment
 } from '../../src/cli/extension';
 import type { BeignetConfig } from '../../src/cli/types';
@@ -72,6 +74,17 @@ const everywhere = (on: boolean): Record<string, boolean> => ({
 	store: on,
 	view: on,
 	backend: on
+});
+
+/** An extension that notes the network and the rules its context names. */
+const reader = (told: unknown[]): IBeignetExtension => ({
+	id: 'host',
+	version: '1.0.0',
+	api: EXTENSION_API_VERSION,
+	attach: ({ network, mainnetRules }): IExtensionAttachment => {
+		told.push([network, mainnetRules]);
+		return {};
+	}
 });
 
 describe('mainnetRulesOnRegtest', function () {
@@ -137,6 +150,40 @@ describe('mainnetRulesOnRegtest', function () {
 			});
 			expect(heard).to.deep.equal([on]);
 		}
+	});
+
+	const ordinary = {
+		finalTaprootWallet: undefined,
+		assetConversion: undefined
+	};
+	for (const [label, options, on] of [
+		['a final wallet started with it', { mainnetRulesOnRegtest: true }, true],
+		['a final wallet started without it', {}, false],
+		['an ordinary wallet', ordinary, false]
+	] as const)
+		it(`is ${on} in the context of an extension of ${label}`, async (): Promise<void> => {
+			const told: unknown[] = [];
+			await open({
+				dataDir: s.dir(),
+				...options,
+				extensions: [reader(told)]
+			});
+			expect(told).to.deep.equal([['regtest', on]]);
+		});
+
+	it('is not asked of an ordinary wallet, which starts also once the gate admits mainnet', async (): Promise<void> => {
+		const told: unknown[] = [];
+		const shut = enterNetwork('mainnet');
+		try {
+			await open({
+				dataDir: s.dir(),
+				...ordinary,
+				extensions: [reader(told)]
+			});
+		} finally {
+			shut();
+		}
+		expect(told).to.deep.equal([['regtest', false]]);
 	});
 
 	it('comes from the config file, and from no flag or variable, to the wallet of a started daemon', async (): Promise<void> => {
@@ -267,6 +314,44 @@ describe('The rules a final wallet runs under', function () {
 			(): void => turnOnMainnetRules({})
 		])
 			expect(ask).to.throw('No final wallet identity names a network here');
+	});
+
+	it('are told to the extensions of a mainnet wallet, and an ordinary one there is told false', async (): Promise<void> => {
+		s.closing(enterNetwork('mainnet'));
+		/** Only the step that attaches, over the wallet's store: no node and no wallet starts. */
+		const attached = async (
+			storage: object,
+			options: Partial<Options>
+		): Promise<unknown[]> => {
+			const told: unknown[] = [];
+			const node = Object.assign(
+				Object.create(BeignetNode.prototype) as {
+					_attachExtensions(): Promise<void>;
+				},
+				{
+					networkName: 'mainnet',
+					storage,
+					wallet: {},
+					_bootOpts: options,
+					_extensionHost: new ExtensionHost([reader(told)], {
+						engineVersion: '9.9.9',
+						log: (): void => undefined
+					})
+				}
+			);
+			await node._attachExtensions();
+			return told;
+		};
+		expect(
+			await attached(bound('mainnet').store, {
+				finalTaprootWallet: true,
+				assetConversion: true
+			})
+		).to.deep.equal([['mainnet', true]]);
+		const store = new SqliteStorage(':memory:');
+		store.open();
+		s.closing((): void => store.close());
+		expect(await attached(store, {})).to.deep.equal([['mainnet', false]]);
 	});
 
 	it("are regtest's for a test's double, which has no identity, until it turns them on", (): void => {

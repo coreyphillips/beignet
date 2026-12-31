@@ -4048,6 +4048,17 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 	}
 
+	/** Attach the extensions to the wallet of this build, and tell them what it is. */
+	private async _attachExtensions(): Promise<void> {
+		await this._extensionHost?.attach({
+			network: this.networkName,
+			mainnetRules: this._underMainnetRules(),
+			dataDir: this.dataDir,
+			wallet: this.wallet,
+			storage: () => this.storage
+		});
+	}
+
 	/**
 	 * Everything past the boot decision: on-chain wallet, Electrum, the
 	 * LightningNode itself and its listeners. Runs from init for a runnable
@@ -4180,12 +4191,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// before anything can spend from it, and before the node is built so
 		// an extension can stand between the two. attach() contains every
 		// failure: an extension that throws is reported and left out.
-		await this._extensionHost?.attach({
-			network: this.networkName,
-			dataDir: this.dataDir,
-			wallet: this.wallet,
-			storage: () => this.storage
-		});
+		await this._attachExtensions();
 
 		// 3c. Asset channels (issue #2093): what the attached extensions supply
 		// for the node about to be built. Two providers are refused here,
@@ -8840,15 +8846,24 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	}
 
 	/**
+	 * Whether this is a final wallet under mainnet's rules. The question is not
+	 * for an ordinary wallet's store, which names no network.
+	 */
+	private _underMainnetRules(): boolean {
+		return (
+			this._bootOpts?.finalTaprootWallet === true &&
+			underMainnetRules(this.storage)
+		);
+	}
+
+	/**
 	 * Under mainnet's rules, the provider that knows which coins the closes on
 	 * the chain hold. A block renews the freezes, and a transaction that goes
 	 * out in between gives back a coin that no block has frozen yet: so each
 	 * spend of the wallet asks first.
 	 */
 	private _closesProvider(): WalletFundingProvider | undefined {
-		return this._bootOpts?.finalTaprootWallet && underMainnetRules(this.storage)
-			? this._fundingProvider
-			: undefined;
+		return this._underMainnetRules() ? this._fundingProvider : undefined;
 	}
 
 	async sendOnchain(

@@ -662,6 +662,7 @@ describe('host extensions: the host across node builds', () => {
 
 	const build = (): IExtensionBuild => ({
 		network: 'regtest',
+		mainnetRules: false,
 		dataDir: undefined,
 		wallet: {} as Wallet,
 		storage: () => storage

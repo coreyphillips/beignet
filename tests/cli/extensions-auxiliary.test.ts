@@ -107,6 +107,7 @@ describe('host extensions: the members that reach the node, in the host', () => 
 
 	const build = (): IExtensionBuild => ({
 		network: 'regtest',
+		mainnetRules: false,
 		dataDir: undefined,
 		wallet: {} as Wallet,
 		storage: () => storage

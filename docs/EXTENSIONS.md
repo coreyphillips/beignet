@@ -185,6 +185,8 @@ The view needs a backend with `loadMetadataByPrefix` and `deleteMetadata`. SQLit
 - **Coins.** Anything the extension must keep out of ordinary coin selection (an output that carries something other than bitcoin) has to be frozen with the wallet's own freeze, which is persisted with the wallet's data. Do it in `attach`, before the node can spend.
 - **Fees and broadcasts** go through the wallet's API. The daemon's spending limits (`maxPaymentSats`, `dailySpendLimitSats`) apply to the daemon's own routes, not to what an extension spends through the wallet directly. An extension that spends states its own limits.
 
+`context.mainnetRules` says whether the wallet runs under the rules for real blocks and fees. It is `true` for a final wallet on mainnet, and for one on regtest that was started with the test option `mainnetRulesOnRegtest`. It is `false` for every other wallet, also for an ordinary one on mainnet, and does not change while the node runs. A host with rules of its own for real blocks turns them on by it, so a test on regtest runs both. An engine that predates the field leaves it `undefined`.
+
 The Lightning node is not in the context. An attachment that needs it asks for it with `bind(node)`.
 
 ## Asset channels
