@@ -1,0 +1,279 @@
+/**
+ * A cooperative close of a plain final channel that crosses a splice, or a
+ * switch to an asset, that the other side begins. A close cannot be taken back,
+ * so what is not agreed yet ends, the `shutdown` is read, and the close goes on
+ * by itself. What a side has signed for release is never given up: a close
+ * that would give it up is refused before anything is sent.
+ */
+import { expect } from 'chai';
+import { ChannelErrorCode } from '../../src/lightning/channel/channel-actions';
+import { encodeShutdownMessage } from '../../src/lightning/message/channel-close';
+import { MessageType } from '../../src/lightning/message/types';
+import { scratch, type Scratch } from './helpers/channel-type-pairs';
+import { cross, sentOf } from './helpers/close-messages';
+import { releasedEntry } from './helpers/conversion-funding';
+import { ERA_SPLICE_OUT } from './helpers/conversion-lock';
+import {
+	agreeOnTerms,
+	attemptOf as switchOf,
+	conversionInit,
+	startConversion
+} from './helpers/conversion-managers';
+import { toPhase } from './helpers/conversion-signing';
+import { settleLong } from './helpers/conversion-two-exits';
+import { payBothWays, ratedPair, type IRatedPair } from './helpers/final-rates';
+import {
+	attemptOf,
+	connectAgain,
+	expectSame,
+	startSplice
+} from './helpers/final-splice-cut';
+
+const NONE = { opener: false, acceptor: false };
+const ROLES = ['opener', 'acceptor'] as const;
+
+describe('A cooperative close of a plain final channel that crosses', function () {
+	this.timeout(120_000);
+	let s: Scratch;
+	before((): void => {
+		conversionInit();
+	});
+	beforeEach((): void => {
+		s = scratch('final-close-crossing-');
+	});
+	afterEach((): void => s.release());
+
+	/** Both sides hold both transactions of the close, on the first connection. */
+	function expectClosed(p: IRatedPair): void {
+		const [a, b] = p.stores.map((store) => store.loadFinalSimpleClose(p.id)!);
+		for (const state of [a, b]) {
+			expect(state?.localTransaction).to.be.a('string');
+			expect(state.peerTransaction).to.be.a('string');
+		}
+		expect(a.localTransaction).to.equal(b.peerTransaction);
+		expect(b.localTransaction).to.equal(a.peerTransaction);
+		expect(p.recycled).to.deep.equal([[], []]);
+	}
+	/** Each side's `shutdown`, whose bytes are the same each time it is sent. */
+	function expectOneShutdown(p: IRatedPair, i: 0 | 1, times: number): void {
+		const sent = p.link.sent
+			.filter((m) => m.from === i && m.name === 'SHUTDOWN')
+			.map((m) => m.payload.toString('hex'));
+		expect(sent).to.have.length(times);
+		expect(new Set(sent).size).to.equal(1);
+	}
+
+	describe("the other side's splice", () => {
+		const pair = (): Promise<IRatedPair> => ratedPair(s, { rules: NONE });
+		const splice =
+			(p: IRatedPair, i: 0 | 1): (() => void) =>
+			(): void =>
+				p.managers[i].startFinalSplice(p.channelId, ERA_SPLICE_OUT);
+
+		for (const splicing of ROLES)
+			for (const first of ['stfu', 'shutdown'] as const)
+				it(`of the ${splicing}, whose ${first} is read first: the splice ends and the close goes on`, async () => {
+					const p = await pair();
+					await payBothWays(p);
+					const [S, C] = splicing === 'opener' ? [0, 1] : [1, 0];
+					const ended: unknown[][] = [];
+					p.managers[S].on('splice:aborted', (...told) => ended.push(told));
+					const mark = p.link.sent.length;
+					const closing = await cross(p, {
+						begin: splice(p, S as 0 | 1),
+						closer: C as 0 | 1,
+						script: p.closeScripts[C],
+						read: 0,
+						first: (first === 'stfu' ? S : C) as 0 | 1
+					});
+					expect(closing).to.include({ ok: true });
+					expectClosed(p);
+					expect(p.errors).to.deep.equal([[], []]);
+					expect(attemptOf(p, S as 0 | 1).aborted).to.be.a('string');
+					expect(attemptOf(p, C as 0 | 1)).to.equal(undefined);
+					expect(ended).to.have.length(1);
+					expect(ended[0][0]).to.deep.equal(p.channelId);
+					expect(sentOf(p, mark, 'TX_ABORT')).to.deep.equal([`${C}:TX_ABORT`]);
+					expectOneShutdown(p, C as 0 | 1, 1);
+				});
+
+		for (const splicing of ROLES)
+			it(`of the ${splicing}, though a closing side of an earlier version does not answer the stfu`, async () => {
+				const p = await pair();
+				const [S, C] = splicing === 'opener' ? [0, 1] : [1, 0];
+				const mark = p.link.sent.length;
+				p.link.drop({ from: C as 0 | 1, name: 'TX_ABORT' });
+				p.managers[C].initiateShutdown(p.channelId, p.closeScripts[C]);
+				splice(p, S as 0 | 1)();
+				await settleLong(p);
+				expectClosed(p);
+				expect(p.errors).to.deep.equal([[], []]);
+				expect(sentOf(p, mark, 'TX_ABORT')).to.deep.equal([`${C}:TX_ABORT`]);
+			});
+
+		for (const splicing of ROLES)
+			it(`of the ${splicing}, though it is of an earlier version and does not end it at our shutdown`, async () => {
+				const p = await pair();
+				const [S, C] = splicing === 'opener' ? [0, 1] : [1, 0];
+				const { finalSplice } = p.managers[S] as unknown as {
+					finalSplice: { endForClose?(): Promise<void> };
+				};
+				finalSplice.endForClose = async (): Promise<void> => undefined;
+				const mark = p.link.sent.length;
+				await cross(p, {
+					begin: splice(p, S as 0 | 1),
+					closer: C as 0 | 1,
+					script: p.closeScripts[C],
+					read: 0,
+					first: C as 0 | 1
+				});
+				expectClosed(p);
+				expect(p.errors[C]).to.deep.equal([]);
+				expect(sentOf(p, mark, 'TX_ABORT')).to.deep.equal([
+					`${C}:TX_ABORT`,
+					`${S}:TX_ABORT`
+				]);
+				expectOneShutdown(p, C as 0 | 1, 2);
+			});
+
+		for (const splicing of ROLES)
+			it(`of the ${splicing}, but not after a side has signed it for release`, async () => {
+				const p = await pair();
+				const [S, other] = splicing === 'opener' ? [0, 1] : [1, 0];
+				// The side that did not start it signs for release first.
+				p.link.hold({ from: other as 0 | 1, name: 'TX_SIGNATURES' });
+				await startSplice(p, S as 0 | 1);
+				const shutdown = (from: number): Buffer =>
+					encodeShutdownMessage({
+						channelId: p.channelId,
+						scriptPubkey: p.closeScripts[from]
+					});
+				p.managers[other].handleMessage(
+					p.nodeIds[S],
+					MessageType.SHUTDOWN,
+					shutdown(S)
+				);
+				await settleLong(p);
+				expect(attemptOf(p, other as 0 | 1).aborted).to.equal(undefined);
+				expect(p.stores[other].loadFinalSimpleClose(p.id)).to.equal(null);
+				expect(p.errors[other].join()).to.include(
+					'Final close requires live funding'
+				);
+				p.link.clearRules();
+				p.link.release();
+				await settleLong(p);
+				expect(expectSame(p, 'released')).to.be.a('string');
+			});
+
+		it('and is written before its peer reads the close: a stop there leaves nothing to undo', async () => {
+			const p = await pair();
+			p.managers[1].initiateShutdown(p.channelId, p.closeScripts[1]);
+			p.link.hold({ from: 1, name: 'SHUTDOWN' });
+			splice(p, 0)();
+			await settleLong(p);
+			p.stores[0].finalSimpleCloseStep = (): never => {
+				throw new Error('no power');
+			};
+			p.link.clearRules();
+			p.link.release();
+			await settleLong(p);
+			expect(attemptOf(p, 0).aborted).to.be.a('string');
+			p.crash(0, { reopen: true });
+			await connectAgain(p, 0, 'after the depth');
+			const [a, b] = p.stores.map((store) => store.loadFinalSimpleClose(p.id)!);
+			expect(a.localTransaction).to.equal(b.peerTransaction);
+			expect(b.localTransaction).to.equal(a.peerTransaction);
+		});
+	});
+
+	describe("the other side's switch to an asset", () => {
+		const pair = async (): Promise<IRatedPair> => {
+			const p = await ratedPair(s, { rules: NONE, fundingSigner: 'sign' });
+			agreeOnTerms(p);
+			return p;
+		};
+		for (const switching of ROLES)
+			for (const read of [0, 1, 2, 3])
+				it(`of the ${switching}, after ${read} of its messages: the switch ends and the close goes on`, async () => {
+					const p = await pair();
+					const S = p[switching];
+					const C = (1 - S) as 0 | 1;
+					const closing = await cross(p, {
+						begin: () =>
+							void startConversion(p.managers[S], p.channelId, {
+								reference: Buffer.alloc(8, 0x31)
+							}).catch(() => undefined),
+						closer: C,
+						script: p.closeScripts[C],
+						read,
+						first: S
+					});
+					expect(closing).to.include({ ok: true });
+					expectClosed(p);
+					expect(switchOf(p.managers[S], p.id)).to.equal(undefined);
+				});
+
+		/** The opener gives, and so signs for release first. */
+		const [GIVER, TAKER] = [0, 1] as const;
+		const close = (
+			p: IRatedPair
+		): ReturnType<IRatedPair['managers'][0]['initiateShutdown']> =>
+			p.managers[TAKER].initiateShutdown(p.channelId, p.closeScripts[TAKER]);
+		const REFUSAL = {
+			ok: false,
+			code: ChannelErrorCode.BUSY,
+			error:
+				'This channel cannot close while a switch of it is being signed; try again in two minutes'
+		};
+		const released = (p: IRatedPair): boolean[] =>
+			p.managers.map((m) => !!releasedEntry(m, p.id));
+
+		for (const [when, held] of [
+			['before the giver has our commitment_signed', 'COMMITMENT_SIGNED'],
+			['when the giver has released it', 'TX_SIGNATURES']
+		])
+			it(`signed by us, ${when}: our close is refused, sends nothing, and the switch goes through`, async () => {
+				const p = await pair();
+				p.link.hold(held);
+				void startConversion(p.managers[GIVER], p.channelId, {
+					reference: Buffer.alloc(8, 0x31)
+				}).catch(() => undefined);
+				await settleLong(p);
+				expect(p.link.held.map((m) => m.from)).to.include(
+					held === 'TX_SIGNATURES' ? GIVER : TAKER
+				);
+				const sent = p.link.sent.length;
+				expect(close(p)).to.deep.include(REFUSAL);
+				await settleLong(p);
+				expect(p.link.sent).to.have.length(sent);
+				expect(p.stores[TAKER].loadFinalSimpleClose(p.id)).to.equal(null);
+				expect(released(p)).to.deep.equal([held === 'TX_SIGNATURES', false]);
+				p.link.clearRules();
+				p.link.release();
+				await settleLong(p);
+				expect(released(p)).to.deep.equal([true, true]);
+			});
+
+		it('signed by us, until the giver has given it up: our close is taken then', async () => {
+			// Its wallet does not sign for release.
+			const p = await ratedPair(s, { rules: NONE });
+			await toPhase(p, 'P7b');
+			expect(close(p)).to.deep.include(REFUSAL);
+			p.link.clearRules();
+			p.link.release();
+			await settleLong(p);
+			expect(switchOf(p.managers[TAKER], p.id)).to.equal(undefined);
+			expect(close(p)).to.include({ ok: true });
+			await settleLong(p);
+			expectClosed(p);
+		});
+
+		it('signed by us: a close by force is taken at any time', async () => {
+			const p = await ratedPair(s, { rules: NONE });
+			await toPhase(p, 'P7b');
+			expect(
+				p.managers[TAKER].forceClose(p.channelId, p.closeScripts[TAKER])
+			).to.include({ ok: true });
+		});
+	});
+});

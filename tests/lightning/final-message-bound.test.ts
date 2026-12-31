@@ -1,13 +1,14 @@
 /**
  * How many messages of a plain final channel can wait for their turn, or for
- * the depth of the funding. A peer sends many at once when it ends the parts
- * of one payment, and again after a reconnect. A message that is dropped
- * leaves the peer's next signature without its update, and the channel is
- * closed by force.
+ * the depth of the funding, and how many bytes they can hold. A peer sends
+ * many at once when it ends the parts of one payment, and again after a
+ * reconnect. A message that is dropped leaves the peer's next signature
+ * without its update, and the channel is closed by force.
  */
 import { expect } from 'chai';
 import type { AddressInfo, Server } from 'net';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
+import { encodeStartBatchMessage } from '../../src/lightning/message/splice';
 import { MessageType } from '../../src/lightning/message/types';
 import { PeerManager } from '../../src/lightning/transport/peer-manager';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
@@ -24,8 +25,11 @@ import {
 
 const NONE = { opener: false, acceptor: false };
 const PAYMENTS = 20;
-/** What may wait at a side. */
+/** What may wait at a side, in number and in bytes. */
 const BOUND = 1024;
+const BYTES = 4 * 1024 * 1024;
+/** The largest payload that a message can have. */
+const LARGEST = 65_533;
 
 describe('Many messages of a plain final channel at once', function () {
 	this.timeout(120_000);
@@ -145,14 +149,15 @@ describe('Many messages of a plain final channel at once', function () {
 
 	describe('from a peer that sends without end', () => {
 		/** The acceptor sends the opener `count` messages in one turn. */
-		const flood = (p: IRatedPair, count: number): void => {
-			const payload = Buffer.concat([p.channelId, Buffer.alloc(4)]);
+		const flood = (
+			p: IRatedPair,
+			count: number,
+			bytes = 36,
+			type = MessageType.UPDATE_FEE
+		): void => {
+			const payload = Buffer.concat([p.channelId, Buffer.alloc(bytes - 32)]);
 			for (let n = 0; n < count; n++)
-				p.managers[0].handleMessage(
-					p.nodeIds[1],
-					MessageType.UPDATE_FEE,
-					payload
-				);
+				p.managers[0].handleMessage(p.nodeIds[1], type, payload);
 		};
 		/** The messages went with the connection, and the channel is as before. */
 		async function isLeft(p: IRatedPair): Promise<void> {
@@ -187,6 +192,77 @@ describe('Many messages of a plain final channel at once', function () {
 			expect(p.errors[0]).to.deep.equal([
 				'Too many final commitment messages awaiting funding depth'
 			]);
+			await isLeft(p);
+		});
+
+		it('the byte after 4 MiB in one turn is refused', async () => {
+			const p = await pair();
+			const most = Math.floor(BYTES / LARGEST);
+			flood(p, most, LARGEST);
+			flood(p, 1, BYTES - most * LARGEST);
+			expect(p.errors[0]).to.deep.equal([]);
+			flood(p, 1);
+			expect(p.errors[0]).to.have.length(1);
+			expect(p.errors[0][0]).to.include('Too many pending opening messages');
+			await isLeft(p);
+		});
+
+		it('every signature of a batch counts', async () => {
+			const p = await pair();
+			const batch = (): void => {
+				p.managers[0].handleMessage(
+					p.nodeIds[1],
+					MessageType.START_BATCH,
+					encodeStartBatchMessage({
+						channelId: p.channelId,
+						batchSize: 20,
+						messageType: MessageType.COMMITMENT_SIGNED
+					})
+				);
+				flood(p, 20, LARGEST, MessageType.COMMITMENT_SIGNED);
+			};
+			for (let n = 0; n < 3; n++) batch();
+			expect(p.errors[0]).to.deep.equal([]);
+			batch();
+			expect(p.errors[0]).to.have.length(1);
+			expect(p.errors[0][0]).to.include('Too many pending opening messages');
+			await isLeft(p);
+		});
+
+		it('what waits for the depth and for its turn has one bound of 4 MiB', async () => {
+			const p = await pair();
+			await payBothWays(p);
+			p.crash(0, { reopen: true });
+			await connectBeforeDepth(p);
+			const { payload } = p.link.delivered
+				.filter((m) => m.from === 1 && m.name === 'CHANNEL_REESTABLISH')
+				.at(-1)!;
+			flood(p, 40, LARGEST);
+			await p.settle();
+			flood(p, 23, LARGEST);
+			flood(p, 1, BYTES - 63 * LARGEST - payload.length);
+			expect(p.errors[0]).to.deep.equal([]);
+			flood(p, 1);
+			expect(p.errors[0]).to.have.length(1);
+			expect(p.errors[0][0]).to.include(
+				'Too many final commitment messages awaiting funding depth'
+			);
+			await p.settle();
+			await isLeft(p);
+		});
+
+		it('leaves room for all that an honest peer sends before it needs an answer', async () => {
+			const p = await pair();
+			await payBothWays(p);
+			p.crash(0, { reopen: true });
+			await connectBeforeDepth(p);
+			// Its payments, their ends, and a signature for each of 20 fundings.
+			flood(p, 483, 1485, MessageType.UPDATE_ADD_HTLC);
+			flood(p, 483, 1260, MessageType.UPDATE_FAIL_HTLC);
+			for (let n = 0; n < 20; n++)
+				flood(p, 1, 62_100, MessageType.COMMITMENT_SIGNED);
+			await p.settle();
+			expect(p.errors[0]).to.deep.equal([]);
 			await isLeft(p);
 		});
 	});

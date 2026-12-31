@@ -17,6 +17,9 @@
  * - E2 (red at base): the cut lost the starter's first `shutdown`, so the
  *   other side has no close. The dropped `shutdown` was the only one: the
  *   other side never answered, and the close waited for another reconnect.
+ * - E3 (red at base): a `shutdown` that is on record already, read again on the
+ *   connection or on the next one, ran the whole signing step. It is answered
+ *   from what is stored, and the signer is not asked.
  * - G1 (green at base): on a plain final channel, with the asset close
  *   negotiated at both sides, a `shutdown` read with its sender's
  *   reestablish still goes to the channel's queue, behind the reestablish,
@@ -29,14 +32,17 @@ import { expect } from 'chai';
 import { scratch } from './helpers/channel-type-pairs';
 import {
 	conversionPair,
+	PAIR_HEIGHT,
 	type IConversionPair,
 	type IWireMessage
 } from './helpers/conversion-managers';
 import { settleLong } from './helpers/conversion-two-exits';
 import { encodeShutdownMessage } from '../../src/lightning/message/channel-close';
 import { MessageType } from '../../src/lightning/message/types';
-import { withPaymentsSwitch } from './helpers/asset-payments-round';
+import { preimageOf, withPaymentsSwitch } from './helpers/asset-payments-round';
+import { nextIdOf, profileAdd } from './helpers/asset-payments-outbox';
 import { CloseHostStub } from './helpers/asset-close-host';
+import { NOTHING, shutdownAgain } from './helpers/close-messages';
 import {
 	SCRIPTS,
 	closeOf,
@@ -148,6 +154,87 @@ describe("Cooperative close of an asset channel: a shutdown read with its sender
 				expect(errors(), 'no error at the other side').to.deep.equal([]);
 			});
 		});
+
+	for (const from of ['opener', 'acceptor'] as const)
+		it(`E3 (${from}). the ${from}'s shutdown again while the close is agreed asks nothing of the signer, and the close goes on`, async (): Promise<void> => {
+			await withPaymentsSwitch(async (): Promise<void> => {
+				const r = await run(s, 5);
+				const { p } = r;
+				p.link.hold((m) => m.name.startsWith('asset_close'));
+				expect(start(r, r.O).ok).to.equal(true);
+				await settleLong(p);
+				expect(
+					await shutdownAgain(p, from === 'opener' ? r.O : r.A)
+				).to.deep.equal(NOTHING);
+				p.link.clearRules();
+				p.link.release();
+				await settleLong(p);
+				closed(r);
+			});
+		});
+
+	it('E3 (round). again while a round is under way: ours is made when the round ends', async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const r = await run(s, 6);
+			const { p, O, A } = r;
+			p.link.hold('asset_update');
+			const id = nextIdOf(p.stores[O], p.id);
+			profileAdd(p.managers[O], p.channelId, id, 121, {
+				cltvExpiry: PAIR_HEIGHT + 400
+			});
+			await settleLong(p);
+			expect(start(r, A).ok).to.equal(true);
+			await settleLong(p);
+			expect(closeOf(r, O)!.localShutdown).to.equal(undefined);
+			expect(await shutdownAgain(p, A)).to.deep.equal(NOTHING);
+			p.link.clearRules();
+			p.link.release();
+			await settleLong(p);
+			expect(
+				p.managers[A].fulfillHtlc(p.channelId, id, preimageOf(121)).ok
+			).to.equal(true);
+			await settleLong(p);
+			closed(r);
+		});
+	});
+
+	it('E3 (reconnect). both sides send their stored shutdown again on a new connection, byte for byte and without a step of the signer', async (): Promise<void> => {
+		await withPaymentsSwitch(async (): Promise<void> => {
+			const r = await run(s, 5);
+			const { p, O, A } = r;
+			p.link.cutAt({ from: O, name: 'asset_close:layout' });
+			expect(start(r, O).ok).to.equal(true);
+			await settleLong(p);
+			expect(p.link.connected).to.equal(false);
+			const stored = ([0, 1] as const).map((i) => closeOf(r, i)!.localShutdown);
+			const steps = [0, 0];
+			for (const i of [O, A]) {
+				const store = p.stores[i];
+				const step = store.assetCloseStep.bind(store);
+				store.assetCloseStep = (...args): never => {
+					steps[i]++;
+					return step(...args) as never;
+				};
+			}
+			const mark = p.link.sent.length;
+			p.link.clearRules();
+			p.link.hold((m) => m.name.startsWith('asset_close'));
+			await p.reconnect();
+			await settleLong(p);
+			expect(steps).to.deep.equal([0, 0]);
+			for (const i of [0, 1])
+				expect(
+					p.link.sent
+						.slice(mark)
+						.filter((m) => m.from === i && m.name === 'SHUTDOWN')
+						.map((m) => m.payload.toString('hex'))
+				).to.deep.equal([stored[i]]);
+			p.link.clearRules();
+			p.link.release();
+			await settleLong(p);
+			closed(r);
+		});
+	});
 
 	/** The closing hosts of `run`, by side; `without` gets none. */
 	const closeHosts = (without?: 0 | 1): [object?, object?] => {

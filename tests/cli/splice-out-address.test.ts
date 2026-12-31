@@ -23,6 +23,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { AddressInfo } from 'net';
+import { ChannelErrorCode } from '../../src/lightning/channel/channel-actions';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
 import { IStartedDaemon, startDaemon } from '../../src/cli/daemon';
 
@@ -285,6 +286,35 @@ describe('Daemon splice-out address passthrough', function () {
 			});
 		}
 	}
+
+	it('answers a close that a passing state holds off with CLOSE_UNAVAILABLE, any other refusal with CLOSE_FAILED', async () => {
+		const close = daemon.node.closeChannel;
+		try {
+			for (const [code, status, expected] of [
+				[ChannelErrorCode.BUSY, 409, 'CLOSE_UNAVAILABLE'],
+				[ChannelErrorCode.WRONG_STATE, 500, 'CLOSE_FAILED'],
+				[undefined, 500, 'CLOSE_FAILED']
+			] as const) {
+				daemon.node.closeChannel = async () => ({
+					ok: false,
+					error: 'not now',
+					...(code && { code })
+				});
+				const res = await request(
+					port,
+					{ channelId: UNKNOWN_CHANNEL_ID },
+					'/channel/close'
+				);
+				expect(res.status, expected).to.equal(status);
+				expect(res.body.error).to.include({
+					code: expected,
+					message: 'not now'
+				});
+			}
+		} finally {
+			daemon.node.closeChannel = close;
+		}
+	});
 
 	it('forwards external close destination and exact stale-state acknowledgement', async () => {
 		const close = daemon.node.closeChannel;

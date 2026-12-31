@@ -31,6 +31,7 @@ import {
 	InvalidRequestError,
 	InvalidSpliceError
 } from '../../src/lightning/node/types';
+import { ChannelErrorCode } from '../../src/lightning/channel/channel-actions';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
 import { encodeOffer } from '../../src/lightning/offer/encode';
 
@@ -969,5 +970,16 @@ describe('Issue #474: the payment and invoice paths guard before BigInt()', () =
 		const result = await bn.closeChannel(CHANNEL_ID);
 		expect(result.ok).to.equal(false);
 		expect(result.error).to.equal('channel is quiescing');
+	});
+
+	it("keeps the channel's own code of a close that would work later", async () => {
+		const refusal = { ok: false, error: 'busy', code: ChannelErrorCode.BUSY };
+		const bn = nodeWithEngine({
+			getChannel: (): unknown => ({ channelId: Buffer.alloc(32) }),
+			getFundingAddress: (): string =>
+				'bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080',
+			closeChannel: (): unknown => refusal
+		});
+		expect(await bn.closeChannel(CHANNEL_ID)).to.deep.equal(refusal);
 	});
 });

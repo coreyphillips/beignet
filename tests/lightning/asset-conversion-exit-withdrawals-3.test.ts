@@ -358,8 +358,13 @@ describe('Every end of a signing attempt drops, then withdraws (#2151 step 4b, s
 	});
 
 	describe('A local close and a destroy (B7, B8)', () => {
+		// The side at P7b has signed the switch and waits for the giver's
+		// release: a cooperative close is refused (final-close-crossing).
 		for (const phase of ['P2', 'P5', 'P7b'] as const)
-			for (const close of ['initiateShutdown', 'forceClose'] as const)
+			for (const close of [
+				...(phase === 'P7b' ? [] : (['initiateShutdown'] as const)),
+				'forceClose'
+			] as const)
 				it(`B7. withdraws${
 					phase === 'P7b' ? ' and drops' : ''
 				} at ${close} at ${phase}, and the close goes on`, async () => {
