@@ -177,15 +177,28 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 		w.floor = 1000;
 		expect(w.forceClose()).to.deep.equal({ ok: true });
 		await idle();
-		const load = w.store.loadFinalDaemonOpening.bind(w.store);
-		w.store.loadFinalDaemonOpening = (): never => {
-			throw new Error('test: no read');
+		const { store } = w;
+		const one = store.loadFinalDaemonOpening.bind(store);
+		const all = store.loadFinalDaemonOpenings.bind(store);
+		// What counts the coins that are held reads the list of all channels.
+		let listing = false;
+		store.loadFinalDaemonOpening = (id): ReturnType<typeof one> => {
+			if (!listing) throw new Error('test: no read');
+			return one(id);
+		};
+		store.loadFinalDaemonOpenings = (): ReturnType<typeof all> => {
+			listing = true;
+			try {
+				return all();
+			} finally {
+				listing = false;
+			}
 		};
 		w.take();
 		await w.block(10);
 		expect(w.sends()).to.not.include(OURS);
 		expect(frozen(w)).to.include.members(held);
-		w.store.loadFinalDaemonOpening = load;
+		store.loadFinalDaemonOpening = one;
 		await w.block(1);
 		expect(w.sends()).to.include(OURS);
 	});
