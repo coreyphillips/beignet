@@ -18,20 +18,27 @@ import { signTaprootHtlcLeaf, tapleafHash } from '../script/htlc-taproot';
 import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
 import { sha256 } from '../crypto/provider';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
-import type { IFundingProvider } from '../node/types';
 import { attachFeeInputsToZeroFeeHtlcTx } from './sweep';
-import { satPerVbyteToSatPerKw } from './types';
+import { FIXED_OUTPUT_FEE_TIMING, satPerVbyteToSatPerKw } from './types';
 import { assetAnchorClaim } from './asset-anchor-child';
 import { afterFee, leastFees } from './final-claim-fees';
 import { markFinalClose, partsOfCommitment } from './final-close';
-import { plainExitWorth, type IExitWorth } from './exit-child-price';
+import {
+	CLAIM_COIN_VBYTES,
+	claimCanWait,
+	plainExitWorth,
+	type IExitWorth
+} from './exit-child-price';
 import {
 	type ClaimAt,
 	fundedClaim,
+	orGiveBack,
 	restingClaim,
 	risingClaim,
 	type ClaimFee,
+	type ClaimWalletCalls,
 	type IFinalClaimRules,
+	type IGivenBack,
 	type IRisingClaim
 } from './claim-raise';
 import type { IAuxiliaryDualFunding } from '../channel/asset-opening-provider';
@@ -131,6 +138,12 @@ export interface IFinalOutputClaim {
 		sourceHeight: number;
 		tip: number;
 	}) => Promise<Transaction | null>;
+	/**
+	 * Under mainnet's rules, what goes where the server refused `tx`, a claim
+	 * without a deadline: the same at 1 sat/vB above the estimate, whose
+	 * decimals the wallet has cut. Null where that costs too much.
+	 */
+	above?: () => Transaction | null;
 	child?: (tx: Transaction, inputIndex: number) => IFinalOutputClaim | null;
 	/**
 	 * The coins this claim of the private splice profile may still take
@@ -737,10 +750,31 @@ export function finalOpeningOutputClaims(
 			toSelfDelay: view.toSelfDelay,
 			...(rules && { mainnet: { rules, storage, id: channelId } })
 		});
-		if (claim) claims.push(claim);
 		if (preimage) known.add(h.outputIndex);
 		open.push({ htlc: h.htlc, outputIndex: h.outputIndex, claim });
 	}
+	// The wallet's coins pay for the claims on this side's own commitment, one
+	// after the other: first for those that end soon and can pay today's rate,
+	// then for the others with a deadline, then for those that can wait, and of
+	// each kind for the one that is worth most.
+	if (rules && local) {
+		type Open = (typeof open)[number];
+		const worthOf = ({ outputIndex }: Open): number =>
+			parent.outs[outputIndex].value;
+		const today = Math.max(feeRate, rules.live ?? 0);
+		const turn = (one: Open): number => {
+			const { offeredBy, cltvExpiry } = one.htlc;
+			if (claimCanWait(one.htlc, rules.forwarded)) return 2;
+			const soon =
+				offeredBy === 'local' ||
+				cltvExpiry - (rules.tip ?? 0) <=
+					FIXED_OUTPUT_FEE_TIMING.nearDeadlineBlocks;
+			const vsize = (one.claim?.tx?.virtualSize() ?? 0) + CLAIM_COIN_VBYTES;
+			return soon && worthOf(one) / 2 >= today * vsize ? 0 : 1;
+		};
+		open.sort((a, b) => turn(a) - turn(b) || worthOf(b) - worthOf(a));
+	}
+	for (const { claim } of open) add(claim);
 	markFinalClose(
 		claims,
 		partsOfCommitment({
@@ -895,6 +929,8 @@ export function finalHtlcClaim(params: {
 	};
 	/** What the output of this side's own second-level transaction pays on an asset channel under them. */
 	delayedRate?: number;
+	/** What it pays there where the server has refused that. */
+	aboveRate?: number;
 }): IFinalOutputClaim | null {
 	const {
 		h,
@@ -912,7 +948,8 @@ export function finalHtlcClaim(params: {
 		whole = false,
 		keepSecondLevel = false,
 		mainnet,
-		delayedRate = feeRate
+		delayedRate = feeRate,
+		aboveRate
 	} = params;
 	const { outputIndex, htlc, tree } = h;
 	const offered = htlc.offeredBy === 'local';
@@ -1008,6 +1045,20 @@ export function finalHtlcClaim(params: {
 				spender.outs[inputIndex].value !== parent.outs[outputIndex].value
 			)
 				return null;
+			const delayed = (rest: number | ClaimFee): IFinalOutputClaim | null =>
+				finalLeafClaim(
+					spender,
+					inputIndex,
+					second.output,
+					second.delay,
+					delayedKey,
+					destination,
+					rest,
+					toSelfDelay,
+					0,
+					[],
+					whole
+				);
 			const built = revoked
 				? rising(
 						{
@@ -1028,21 +1079,9 @@ export function finalHtlcClaim(params: {
 								height
 							)
 				  )
-				: resting(spender, inputIndex, delayedRate, mainnet?.rules, (rest) =>
-						finalLeafClaim(
-							spender,
-							inputIndex,
-							second.output,
-							second.delay,
-							delayedKey,
-							destination,
-							rest,
-							toSelfDelay,
-							0,
-							[],
-							whole
-						)
-				  );
+				: resting(spender, inputIndex, delayedRate, mainnet?.rules, delayed);
+			if (built && !revoked && aboveRate !== undefined)
+				built.above = (): Transaction | null => delayed(aboveRate)?.tx ?? null;
 			// #2360: the watcher builds nothing for it, and a recovered close
 			// waits for its spend.
 			if (built || !keepSecondLevel) return built;
@@ -1069,15 +1108,17 @@ export function finalHtlcClaim(params: {
 export async function sponsorFinalClaim(
 	runtime: IFinalOpeningRuntime,
 	wallet: Pick<
-		IFundingProvider,
-		'selectFeeBumpInputs' | 'pledgeTransactionInputs'
+		ClaimWalletCalls,
+		'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'recheck'
 	> | null,
 	id: Buffer,
 	child: Transaction,
 	/** In sat/vB, or by the number of the wallet's coins. */
 	rate: number | ((coins: number) => number),
 	record?: boolean,
-	key = child.getId()
+	key = child.getId(),
+	/** Under mainnet's rules: who has the coins again where the child is not made. */
+	back?: IGivenBack
 ): Promise<Transaction> {
 	const channel = id.toString('hex');
 	const retained = runtime.storage.finalSponsoredClaim(channel, key);
@@ -1098,19 +1139,26 @@ export async function sponsorFinalClaim(
 			...(record && { sponsorCoins: 'first' as const })
 		}
 	);
-	const { tx } = attachFeeInputsToZeroFeeHtlcTx({
-		htlcTx: child,
-		htlcWitness: child.ins[0].witness,
-		walletInputs: inputs,
-		changeScript,
-		feeratePerVbyte: rateWith(inputs.length)
+	return orGiveBack(back, inputs, () => {
+		const { tx } = attachFeeInputsToZeroFeeHtlcTx({
+			htlcTx: child,
+			htlcWitness: child.ins[0].witness,
+			walletInputs: inputs,
+			changeScript,
+			feeratePerVbyte: rateWith(inputs.length)
+		});
+		wallet.recheck?.(inputs, child.ins[0]);
+		if (record)
+			for (const input of inputs) {
+				const prev = Transaction.fromBuffer(input.prevTx);
+				runtime.storage.finalSponsoredClaim(
+					channel,
+					prev.getId(),
+					prev.toHex()
+				);
+			}
+		const raw = runtime.storage.finalSponsoredClaim(channel, key, tx.toHex());
+		if (!raw) throw new Error('Could not retain signed final HTLC child');
+		return Transaction.fromBuffer(raw);
 	});
-	if (record)
-		for (const input of inputs) {
-			const prev = Transaction.fromBuffer(input.prevTx);
-			runtime.storage.finalSponsoredClaim(channel, prev.getId(), prev.toHex());
-		}
-	const raw = runtime.storage.finalSponsoredClaim(channel, key, tx.toHex());
-	if (!raw) throw new Error('Could not retain signed final HTLC child');
-	return Transaction.fromBuffer(raw);
 }

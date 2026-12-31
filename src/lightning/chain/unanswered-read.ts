@@ -71,3 +71,17 @@ export function isReported(error: Error): boolean {
 	row.reported = true;
 	return true;
 }
+
+/**
+ * The accepted tip or server moved while an inclusion lookup ran. The lookup
+ * then says nothing about the transaction, so a caller may ask again at once
+ * (#2286).
+ */
+export class AssetSpliceTipChangedError extends Error {
+	constructor() {
+		super(
+			'The accepted tip or server changed during asset splice verification'
+		);
+		this.name = 'AssetSpliceTipChangedError';
+	}
+}

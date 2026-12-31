@@ -223,7 +223,8 @@ describe("Mainnet's rules: claims without an estimate of the feerate", function 
 				expect(waiting(c.node(c.R).getActionLog()).length).to.equal(1);
 				c.estimate.satPerVbyte = 20;
 				await stall(c, h + 6);
-				expect(c.asked.map((x) => x.split(' ')[1])).to.deep.equal(['20']);
+				// It is never signed again, so it goes 1 sat/vB above the estimate.
+				expect(c.asked.map((x) => x.split(' ')[1])).to.deep.equal(['21']);
 				c.estimate.satPerVbyte = 40;
 				await stall(c, h + 7);
 				expect(c.asked.length, 'the host keeps its payout').to.equal(1);
@@ -312,7 +313,7 @@ describe("Mainnet's rules: claims without an estimate of the feerate", function 
 			return { out: outpointOf(second, 0), h: h + remoteToSelfDelay - 1 };
 		};
 
-		it("holds back the output of an asset payment's own claim, which then pays the live rate", () =>
+		it("holds back the output of an asset payment's own claim, which then pays 1 sat/vB above the live rate", () =>
 			withPaymentsSwitch(async () => {
 				const c = await start([90_000, 90_000, 90_000]);
 				const { out, h } = await delayed(c);
@@ -328,7 +329,7 @@ describe("Mainnet's rules: claims without an estimate of the feerate", function 
 				await stall(c, h + 5);
 				const [claim, ...more] = c.spends(c.R, out);
 				expect(more).to.deep.equal([]);
-				expect(rateOf(c, claim)).to.equal(20);
+				expect(rateOf(c, claim)).to.equal(21);
 			}));
 
 		it('goes on with one that it began at an estimate, though there is none any more', () =>
@@ -348,7 +349,7 @@ describe("Mainnet's rules: claims without an estimate of the feerate", function 
 				c.estimate.satPerVbyte = null;
 				await stall(c, h + 1);
 				expect(c.spends(c.R, out).map((tx) => rateOf(c, tx))).to.deep.equal([
-					20
+					21
 				]);
 			}));
 
@@ -360,7 +361,7 @@ describe("Mainnet's rules: claims without an estimate of the feerate", function 
 				const { R } = c;
 				const { out, h } = await delayed(c);
 				const claim = c.spends(R, out).at(-1)!;
-				expect(rateOf(c, claim)).to.equal(20);
+				expect(rateOf(c, claim)).to.equal(21);
 				const raised = (): number[] =>
 					children(c, R, claim).map((child) =>
 						Math.round(
@@ -372,10 +373,10 @@ describe("Mainnet's rules: claims without an estimate of the feerate", function 
 				expect(raised(), 'at 29 sat/vB').to.deep.equal([]);
 				c.estimate.satPerVbyte = 40;
 				await stall(c, h + 24);
-				expect(raised(), 'at 40 sat/vB').to.deep.equal([40]);
+				expect(raised(), 'at 40 sat/vB').to.deep.equal([41]);
 				c.estimate.satPerVbyte = null;
 				await stall(c, h + 36);
-				expect(raised(), 'without one').to.deep.equal([40]);
+				expect(raised(), 'without one').to.deep.equal([41]);
 			}));
 	});
 });

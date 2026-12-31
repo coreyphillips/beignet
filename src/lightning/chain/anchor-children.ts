@@ -39,31 +39,60 @@ export function assetAnchorEndedKey(txid: string, index: number): string {
 	).toString('hex');
 }
 
+/** Coins of the fee wallet that this side's transactions for one commitment hold. */
+export interface ICoinHold {
+	/** What they build on, by txid: the commitment, and a second-level transaction between. */
+	from: readonly string[];
+	/** The output that a claim is for. None for the children of the anchor. */
+	at?: { txid: string; index: number };
+	/** Its transactions, by their txid. */
+	by: string[];
+	/** The outpoints: coins, and what its own transactions give back. */
+	held: Set<string>;
+	/** The script to which they give it back. */
+	change?: Buffer;
+}
+
+const outpointOf = (input: { hash: Buffer; index: number }): string =>
+	Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index;
+
 /**
- * The outputs that the children of a channel's commitments hold, from its
- * `output-claim` records by their key: each child's output and its coins,
- * never the anchor, until the end of the funding outpoint. A stored
- * transaction of one input may be such a commitment.
+ * What the children of a channel's commitments hold, from its `output-claim`
+ * records by their key: each child's output and its coins, never the anchor,
+ * until the end of the funding outpoint, and nothing for a funding in `lost`,
+ * which can never confirm. A stored transaction of one input may be such a
+ * commitment.
  */
-export function anchorChildOutpoints(
-	records: ReadonlyMap<string, Transaction>
-): Set<string> {
-	const held = new Set<string>();
-	const outpointOf = (input: { hash: Buffer; index: number }): string =>
-		Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index;
+export function anchorChildHolds(
+	records: ReadonlyMap<string, Transaction>,
+	lost: ReadonlySet<string> = new Set()
+): ICoinHold[] {
+	const holds: ICoinHold[] = [];
 	for (const [key, tx] of records) {
 		if (key !== tx.getId() || tx.ins.length !== 1) continue;
 		const [txid, index] = outpointOf(tx.ins[0]).split(':');
 		if (records.has(assetAnchorEndedKey(txid, Number(index)))) continue;
+		if (lost.has(txid)) continue;
+		const hold: ICoinHold = { from: [key], by: [], held: new Set() };
 		for (let n = 0; ; n++) {
 			const child = records.get(assetAnchorChildKey(key, n));
 			if (!child) break;
-			held.add(child.getId() + ':0');
-			for (const input of child.ins.slice(1)) held.add(outpointOf(input));
+			hold.by.push(child.getId());
+			hold.held.add(child.getId() + ':0');
+			hold.change = child.outs[0].script;
+			for (const input of child.ins.slice(1)) hold.held.add(outpointOf(input));
 		}
+		if (hold.by.length) holds.push(hold);
 	}
-	return held;
+	return holds;
 }
+
+/** The outputs that the children of a channel's commitments hold. */
+export const anchorChildOutpoints = (
+	records: ReadonlyMap<string, Transaction>,
+	lost?: ReadonlySet<string>
+): Set<string> =>
+	new Set(anchorChildHolds(records, lost).flatMap(({ held }) => [...held]));
 
 /**
  * #2187 Step 6c1 (1.2 with v1.1 MUST-5): the vbytes one sponsor coin pays

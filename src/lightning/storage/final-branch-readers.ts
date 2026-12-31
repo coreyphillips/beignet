@@ -21,6 +21,7 @@ import type {
 	ISweptConversionAttempt
 } from './final-conversion-attempt';
 import type { IFinalChannelTypeRecord } from './final-channel-type';
+import type { IFinalOpeningCandidate } from './final-opening-candidate';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import type { IFinalPeerSecret } from './final-peer-secrets';
 import type { SqliteStorage } from './sqlite-storage';
@@ -382,6 +383,22 @@ export interface IFinalBranchReaders {
 	 */
 	finalFundingReferences(channelId: string): IFinalFundingSource[];
 	/**
+	 * What the funding `txid` of the channel spends: the opening's, or a
+	 * splice's that still stands. Undefined for any other.
+	 */
+	fundingInputs(channelId: string, txid: string): IFundingInputs | undefined;
+	/**
+	 * Something else has spent an input of this funding for good, so it can
+	 * never confirm, or that no longer holds. Its wallet inputs are free
+	 * meanwhile, and nothing else changes. In memory only: each run reads the
+	 * chain anew. False when this was known.
+	 */
+	noteFundingLost(channelId: string, txid: string, lost: boolean): boolean;
+	/** The channel's fundings that can never confirm, by txid. */
+	lostFundings(channelId: string): ReadonlySet<string>;
+	/** The stored openings that hold wallet inputs: those whose funding can still confirm. */
+	fundableOpenings(): IFinalOpeningCandidate[];
+	/**
 	 * #2151 Step 6c2 (section 1, v1.1 item 1): an exit is requested or a
 	 * simple close started, the revert writer's two checks read directly;
 	 * true when the read throws.
@@ -540,6 +557,25 @@ export interface IReconciledConversion {
 	funding: IFinalConversionFunding;
 	/** Its `conversion-stuck` row, once on disk. */
 	stuck?: { conflictTxid: string; inputIndex: number; height: number };
+}
+
+/** One input of a funding, with the script that it spends where the store has it. */
+export interface IFundingInput {
+	txid: string;
+	vout: number;
+	script?: Buffer;
+}
+
+/** What a channel's funding spends. */
+export interface IFundingInputs {
+	/** All but the channel's own output. */
+	inputs: IFundingInput[];
+	/** Those of this wallet, as `txid:vout`. */
+	own: string[];
+	/** The channel's output that a splice spends, as `txid:vout`. */
+	parent?: string;
+	/** Whether this side's signatures have left. */
+	signed: boolean;
 }
 
 /** One funding output a channel has had, with its reference (#2151 Step 5b). */

@@ -23,7 +23,7 @@ import { FIXED_OUTPUT_FEE_TIMING } from './types';
 /** The anchor, one coin of the wallet and one output, in vB. */
 export const EXIT_CHILD_VBYTES = 167;
 /** What a coin of the wallet and its change add to a claim that has no fee, in vB. */
-const CLAIM_COIN_VBYTES = 99;
+export const CLAIM_COIN_VBYTES = 99;
 
 /** What a commitment brings this side. */
 export interface IExitWorth {
@@ -44,6 +44,12 @@ export interface IExitWorth {
 	 */
 	left?: number;
 }
+
+/** Whether the claim of an open payment has no deadline: this side sent it, and not on for another. */
+export const claimCanWait = (
+	{ offeredBy, id }: Pick<IFinalCommitmentHtlc, 'offeredBy' | 'id'>,
+	forwarded: (htlcId: bigint) => boolean
+): boolean => offeredBy === 'local' && !forwarded(id);
 
 /**
  * What the commitment `parent` of a plain channel brings this side: its own
@@ -66,7 +72,7 @@ export function plainExitWorth(
 	const payments = { value: 0, vsize: 0, expiry: Infinity };
 	for (const { htlc, outputIndex, claim } of open) {
 		const { value } = parent.outs[outputIndex];
-		if (htlc.offeredBy === 'local' && !forwarded(htlc.id)) rest += value;
+		if (claimCanWait(htlc, forwarded)) rest += value;
 		else if (claim?.tx) {
 			const { tx } = claim;
 			payments.value += value;

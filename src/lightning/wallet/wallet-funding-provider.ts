@@ -275,6 +275,12 @@ export class WalletFundingProvider implements IFundingProvider {
 	 */
 	private renewedPledges = new Set<string>();
 	/**
+	 * The coins that a hold of the node's transactions on the chain has let go in
+	 * this run, each with the time at which a talk has chosen it since, or 0. The
+	 * same hold can come back and end again, and then that choice still stands.
+	 */
+	private readonly letGo = new Map<string, number>();
+	/**
 	 * Pledged outpoints whose wallet freeze this provider placed. A pledge can
 	 * also stand on a freeze someone else holds (the user froze the coin first,
 	 * or froze it while a renewal the wallet refused held only the record), and
@@ -651,14 +657,23 @@ export class WalletFundingProvider implements IFundingProvider {
 		return this.pledge(txid, vout, true);
 	}
 
-	/** pledge() for a fresh selection, which must abort on a refusal. */
-	private async pledgeOrThrow(txid: string, vout: number): Promise<void> {
+	/**
+	 * pledge() for a fresh selection, which must abort on a refusal. A `talk`
+	 * goes on without a record of its coins; what a fee bump takes has one.
+	 */
+	private async pledgeOrThrow(
+		txid: string,
+		vout: number,
+		talk = true
+	): Promise<void> {
 		const refusal = await this.pledge(txid, vout);
 		if (refusal !== null) {
 			throw new Error(
 				`Failed to reserve funding input ${txid}:${vout}: ${refusal}`
 			);
 		}
+		const key = `${txid}:${vout}`;
+		if (talk && this.letGo.has(key)) this.letGo.set(key, Date.now());
 	}
 
 	/**
@@ -847,6 +862,68 @@ export class WalletFundingProvider implements IFundingProvider {
 	}
 
 	/**
+	 * Let go of the coins that a talk about an opening or a splice had chosen
+	 * when an earlier run ended in the middle of it (issue #2431): the freeze
+	 * is on disk, and nothing knows the talk any more. They are the pledges of
+	 * an earlier run that nothing in this one has made again and that nothing
+	 * names: no stored opening or splice, not what the node's transactions on
+	 * the chain hold or keep, not the fee pool, and not `owed`, the coins of
+	 * what the node may still send. False where the wallet lists no coin,
+	 * which is one that has not loaded, or refused: the caller asks again.
+	 */
+	releaseUnfinishedPledges(owed: () => ReadonlySet<string>): Promise<boolean> {
+		return this.runSelection(async (): Promise<boolean> => {
+			if (!this.wallet.listUtxos?.().length) return false;
+			this.adoptStalePledges();
+			const left = [...this.adoptedOnly].filter((key): boolean =>
+				this.pledged.has(key)
+			);
+			if (!left.length) return true;
+			const named = new Set([
+				...this.finalOpeningOutpoints(),
+				...(this.readSponsorRule()?.held ?? []),
+				...this.sponsorHeld,
+				...this.sponsorKept,
+				...(this.fixedOutputFeePool?.reservedOutpoints() ?? []),
+				...owed()
+			]);
+			let refused = false;
+			for (const key of left) {
+				if (named.has(key)) continue;
+				const sep = key.lastIndexOf(':');
+				if (
+					await this.releasePledge(
+						key.slice(0, sep),
+						Number(key.slice(sep + 1))
+					)
+				)
+					this.forget(key);
+				else refused = true;
+			}
+			return !refused;
+		});
+	}
+
+	/**
+	 * A person lifted the freeze of this coin by hand, so no selection of this
+	 * provider leaves it out any more either (issue #2431). A coin of the fee
+	 * pool stays the pool's. It does not queue behind a selection, which may be
+	 * waiting for the send lock that the caller has.
+	 */
+	forgetPledge(txid: string, vout: number): void {
+		if (!this.fixedOutputFeePool?.isReserved(txid, vout))
+			this.forget(`${txid}:${vout}`);
+	}
+
+	private forget(key: string): void {
+		this.pledged.delete(key);
+		this.renewedPledges.delete(key);
+		this.ownedFreezes.delete(key);
+		this.adoptedOnly.delete(key);
+		this.sponsorKept.delete(key);
+	}
+
+	/**
 	 * #2187 Step 6c1 (3.1): the node's rule for the coins its chain spends
 	 * of the private splice profile keep, read at every prune.
 	 */
@@ -984,29 +1061,48 @@ export class WalletFundingProvider implements IFundingProvider {
 	/**
 	 * #2187 Step 6c1 (3.3 with v1.1 MUST-3): lift a pledge the rule no
 	 * longer names, only one this provider placed that nothing else names.
-	 * False when the wallet refused, so the next read retries it.
+	 * False when the wallet refused or a read of what is owed failed, so the
+	 * next read retries it.
 	 */
 	private async releaseSponsorPledge(
 		key: string,
-		held: ReadonlySet<string>,
+		{ held, owed }: ISponsorCoinRule,
 		final: ReadonlySet<string>
 	): Promise<boolean> {
 		const sep = key.lastIndexOf(':');
 		const txid = key.slice(0, sep),
 			vout = Number(key.slice(sep + 1));
-		if (
-			!this.pledged.has(key) ||
-			!this.ownedFreezes.has(key) ||
-			held.has(key) ||
-			final.has(key) ||
-			this.fixedOutputFeePool?.isReserved(txid, vout)
-		)
-			return true;
 		try {
-			if (!(await this.releasePledge(txid, vout))) return false;
+			if (
+				!this.pledged.has(key) ||
+				!this.ownedFreezes.has(key) ||
+				held.has(key) ||
+				final.has(key) ||
+				owed?.().has(key) ||
+				this.fixedOutputFeePool?.isReserved(txid, vout)
+			)
+				return true;
+			return await this.endHold(txid, vout);
 		} catch {
 			return false;
 		}
+	}
+
+	/**
+	 * A hold of the node's transactions on the chain is over. The coin is free,
+	 * or goes back to the talk that has chosen it since an earlier end of it, for
+	 * the rest of its ten minutes. False when the wallet refused.
+	 */
+	private async endHold(txid: string, vout: number): Promise<boolean> {
+		const key = `${txid}:${vout}`;
+		const chosen = this.letGo.get(key) ?? 0;
+		this.letGo.set(key, chosen);
+		if (Date.now() - chosen <= WalletFundingProvider.PLEDGE_TTL_MS) {
+			this.pledged.set(key, chosen);
+			this.renewedPledges.delete(key);
+			return true;
+		}
+		if (!(await this.releasePledge(txid, vout))) return false;
 		this.pledged.delete(key);
 		this.renewedPledges.delete(key);
 		return true;
@@ -1051,7 +1147,7 @@ export class WalletFundingProvider implements IFundingProvider {
 			if (
 				!rule.held.has(key) &&
 				!chosen.has(key) &&
-				!(await this.releaseSponsorPledge(key, rule.held, final))
+				!(await this.releaseSponsorPledge(key, rule, final))
 			)
 				held.add(key);
 		this.sponsorHeld = held;
@@ -1059,7 +1155,7 @@ export class WalletFundingProvider implements IFundingProvider {
 			if (
 				!chosen.has(key) &&
 				(rule.held.has(key) ||
-					(await this.releaseSponsorPledge(key, rule.held, final)))
+					(await this.releaseSponsorPledge(key, rule, final)))
 			)
 				this.sponsorKept.delete(key);
 		for (const key of chosen) {
@@ -1178,29 +1274,38 @@ export class WalletFundingProvider implements IFundingProvider {
 	 * and unknown outpoints (including a double release) are no-ops.
 	 */
 	async releaseInputPledges(
-		outpoints: Array<{ txid: string; vout: number }>
+		outpoints: Array<{ txid: string; vout: number }>,
+		lost?: true
 	): Promise<void> {
 		if (outpoints.length === 0) return;
 		return this.runSelection(() => {
 			this.adoptStalePledges();
-			return this.releaseInputPledgesLocked(outpoints);
+			return this.releaseInputPledgesLocked(outpoints, lost);
 		});
 	}
 
 	private async releaseInputPledgesLocked(
-		outpoints: Array<{ txid: string; vout: number }>
+		outpoints: Array<{ txid: string; vout: number }>,
+		lost = false
 	): Promise<void> {
 		const final = this.finalOpeningOutpoints();
+		const owed = lost ? this.readSponsorRule()?.owed?.() : undefined;
 		for (const { txid, vout } of outpoints) {
 			const key = `${txid}:${vout}`;
+			const chosen = this.letGo.get(key) ?? 0;
+			// A talk that ends has not chosen the coin any more.
+			if (lost || this.letGo.has(key)) this.letGo.set(key, lost ? chosen : 0);
 			if (
 				!this.pledged.has(key) ||
 				final.has(key) ||
+				owed?.has(key) ||
 				this.sponsorHeld.has(key) ||
 				this.fixedOutputFeePool?.isReserved(txid, vout)
 			)
 				continue;
-			if (await this.releasePledge(txid, vout)) {
+			if (lost) {
+				if (await this.endHold(txid, vout)) continue;
+			} else if (await this.releasePledge(txid, vout)) {
 				this.pledged.delete(key);
 				this.renewedPledges.delete(key);
 				continue;
@@ -1995,7 +2100,11 @@ export class WalletFundingProvider implements IFundingProvider {
 		const acquired: Array<{ txid: string; vout: number }> = [];
 		try {
 			for (const coin of selected) {
-				await this.pledgeOrThrow(coin.tx_hash, coin.tx_pos);
+				await this.pledgeOrThrow(
+					coin.tx_hash,
+					coin.tx_pos,
+					purpose !== 'fee-bump'
+				);
 				acquired.push({ txid: coin.tx_hash, vout: coin.tx_pos });
 				// #2187 Step 6c1 (3.4 with v1.1 SHOULD-2): a kept coin a fee bump
 				// took is an ordinary selection pledge now.

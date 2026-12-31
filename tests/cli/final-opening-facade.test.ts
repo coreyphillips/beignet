@@ -2,6 +2,7 @@ import { rejects } from 'assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { generateFinalDaemonWallet } from '../../src/lightning/storage/final-wallet-generation';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import {
@@ -124,17 +125,25 @@ describe('Final opening public options', () => {
 });
 
 describe('Public final opening input reservations', () => {
-	it('unfreezes an unrelated coin and retains the original wallet input across restart', async () => {
+	/** A daemon over a stored opening, `coin` its own input and `released` what its wallet unfroze. */
+	const withOpening = async (
+		run: (of: {
+			facade: BeignetNode;
+			store: SqliteStorage;
+			id: string;
+			fundingTxid: string;
+			coin: { txid: string; index: number };
+			released: string[];
+		}) => Promise<void>
+	): Promise<void> => {
 		const dir = fs.mkdtempSync(
 			path.join(os.tmpdir(), 'beignet-final-unfreeze-')
 		);
 		const file = path.join(dir, 'regtest.db');
 		const { binding } = generateFinalDaemonWallet();
-		const { candidate, terms, funding } = signingFixture();
+		const { candidate, terms, funding, id } = signingFixture();
 		const index = candidate.inputs.findIndex((input) => input.isLocal);
 		const input = funding.ins[index];
-		const txid = Buffer.from(input.hash).reverse().toString('hex');
-		const unrelated = '98'.repeat(32);
 		const released: string[] = [];
 		let store: SqliteStorage | undefined;
 		try {
@@ -164,14 +173,51 @@ describe('Public final opening input reservations', () => {
 					}
 				}
 			);
-			expect(await facade.unfreezeUtxo(unrelated, 0)).to.deep.equal({
-				unfrozen: unrelated + ':0'
+			await run({
+				facade,
+				store,
+				id,
+				fundingTxid: funding.getId(),
+				coin: {
+					txid: Buffer.from(input.hash).reverse().toString('hex'),
+					index: input.index
+				},
+				released
 			});
-			await rejects(() => facade.unfreezeUtxo(txid, input.index));
-			expect(released).to.deep.equal([unrelated + ':0']);
 		} finally {
 			store?.close();
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
-	});
+	};
+
+	it('unfreezes an unrelated coin and retains the original wallet input across restart', () =>
+		withOpening(async ({ facade, coin, released }) => {
+			const unrelated = '98'.repeat(32);
+			expect(await facade.unfreezeUtxo(unrelated, 0)).to.deep.equal({
+				unfrozen: unrelated + ':0'
+			});
+			await rejects(() => facade.unfreezeUtxo(coin.txid, coin.index));
+			expect(released).to.deep.equal([unrelated + ':0']);
+		}));
+
+	it('retains it for as long as the opening can confirm', () =>
+		withOpening(async ({ facade, store, id, fundingTxid, coin, released }) => {
+			const provider = (
+				facade as unknown as {
+					walletFundingProvider(supply?: undefined): {
+						finalOpeningOutpoints(): Set<string>;
+					};
+				}
+			).walletFundingProvider();
+			const outpoint = coin.txid + ':' + coin.index;
+			const { noteFundingLost } = finalBranchReaders(store)!;
+			expect([...provider.finalOpeningOutpoints()]).to.deep.equal([outpoint]);
+			expect(noteFundingLost(id, fundingTxid, true)).to.equal(true);
+			expect([...provider.finalOpeningOutpoints()]).to.deep.equal([]);
+			await facade.unfreezeUtxo(coin.txid, coin.index);
+			expect(released).to.deep.equal([outpoint]);
+			expect(noteFundingLost(id, fundingTxid, false)).to.equal(true);
+			expect([...provider.finalOpeningOutpoints()]).to.deep.equal([outpoint]);
+			await rejects(() => facade.unfreezeUtxo(coin.txid, coin.index));
+		}));
 });

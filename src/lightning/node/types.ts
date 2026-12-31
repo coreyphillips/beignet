@@ -174,6 +174,11 @@ export interface ISponsorCoinRule {
 	spends: number;
 	/** The smallest coin kept or counted. */
 	coinSatoshis: bigint;
+	/**
+	 * Under mainnet's rules, the coins of what the node may still send for others.
+	 * They stay pledged where a hold of its transactions on the chain ends.
+	 */
+	owed?: () => ReadonlySet<string>;
 }
 
 /**
@@ -286,6 +291,15 @@ export interface IFundingProvider {
 	/** Renew locally owned inputs assigned to durable final opening candidates. */
 	renewFinalOpeningPledges?(): Promise<void>;
 	/**
+	 * Let go of the coins that a talk about an opening or a splice had chosen
+	 * when an earlier run ended in the middle of it (optional, issue #2431).
+	 * The node asks once a run, behind the renewals of a block: only pledges of
+	 * an earlier run that nothing pledged again or names are released. `owed`
+	 * gives the coins (`txid:vout`) of what the node may still send. False asks
+	 * to be called again at the next block.
+	 */
+	releaseUnfinishedPledges?(owed: () => ReadonlySet<string>): Promise<boolean>;
+	/**
 	 * Keep coins for the chain spends of the private splice profile's
 	 * channels (#2187 Step 6c1, section 3). The node gives the rule once
 	 * to each provider it holds; the provider reads it at every selection
@@ -319,9 +333,14 @@ export interface IFundingProvider {
 	 *
 	 * Implementations must only unfreeze coins they themselves pledged (never
 	 * user freezes), must ignore unknown outpoints, and must be idempotent.
+	 *
+	 * With `lost`, they were pledged for a funding that can never confirm. That
+	 * can be said more than once, so what has another owner since stays pledged:
+	 * what the rule's `owed` names, and for its own time what a talk has chosen.
 	 */
 	releaseInputPledges?(
-		outpoints: Array<{ txid: string; vout: number }>
+		outpoints: Array<{ txid: string; vout: number }>,
+		lost?: true
 	): Promise<void>;
 
 	/**

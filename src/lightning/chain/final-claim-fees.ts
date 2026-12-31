@@ -50,6 +50,17 @@ export function boundedClaimFee(o: {
 		: Math.min(most, Math.max(least, Math.ceil(o.rate * o.vsize)));
 }
 
+/**
+ * What a claim without a deadline pays, in sat/vB, that can never be signed
+ * again: 1 above the `live` rate, or `unpriced` without one. The wallet cuts
+ * an estimate's decimals, and a full server gives its own floor as the
+ * estimate.
+ */
+export const keptClaimRate = (
+	live: number | undefined,
+	unpriced = PLAIN_RATE
+): number => (live === undefined ? unpriced : live + 1);
+
 /** The fee of an output's claim without a deadline at the `live` rate, or undefined while it waits. */
 export function restFee(
 	value: number,

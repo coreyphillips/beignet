@@ -7,6 +7,7 @@
  * follows the live rate, and waits while that takes more than a tenth of it.
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { Transaction } from 'bitcoinjs-lib';
 import type { IFundingProvider } from '../../src/lightning/node/types';
 import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
@@ -49,7 +50,10 @@ describe("Mainnet's rules: a child pays for the commitment that waits", function
 	beforeEach((): void => {
 		s = scratch('final-exit-child-');
 	});
-	afterEach((): void => s.release());
+	afterEach((): void => {
+		sinon.restore();
+		s.release();
+	});
 
 	const started = async (
 		options: Partial<IExitWorldOptions> = {}
@@ -330,6 +334,12 @@ describe("Mainnet's rules: a child pays for the commitment that waits", function
 			w.fees.wallet.listFrozenUtxos!().map(
 				({ tx_hash, tx_pos }) => `${tx_hash}:${tx_pos}`
 			);
+		const providerOf = (w: ExitWorld): Required<IFundingProvider> =>
+			(
+				w.started!.node as unknown as {
+					fundingProvider: Required<IFundingProvider>;
+				}
+			).fundingProvider;
 
 		it('waits for a confirmed one, and goes with it', async () => {
 			const w = await started({ estimate: 20, coins: [] });
@@ -352,13 +362,48 @@ describe("Mainnet's rules: a child pays for the commitment that waits", function
 			const [coin] = w.fees.coins();
 			const opening = new Transaction();
 			opening.addInput(Buffer.from(coin.tx_hash, 'hex').reverse(), coin.tx_pos);
-			const { fundingProvider } = w.started!.node as unknown as {
-				fundingProvider: IFundingProvider;
-			};
-			await fundingProvider.pledgeTransactionInputs!(opening.toHex());
+			await providerOf(w).pledgeTransactionInputs(opening.toHex());
 			await close(w);
 			await w.block(2);
 			expect(w.children(w.take(), w.ours)).to.deep.equal([]);
+		});
+
+		it('asks for none that would bring it over its limit', async () => {
+			// The third child pays 10,000 sats, and one with two coins at least 14,000.
+			const w = await started({
+				payments: [{ received: true, sat: 40_000, expiry: START + 18 }],
+				coins: [11_000]
+			});
+			await close(w);
+			const events = w.take();
+			await w.block(5);
+			const more = `${w.fees.fund(200_000).getId()}:0`;
+			const asked = sinon.spy(providerOf(w), 'selectFeeBumpInputs');
+			await w.block(6);
+			events.push(...w.take());
+			expect(
+				w.children(events, w.ours).map(({ height, rate }) => [height, rate])
+			).to.deep.equal([
+				[START, 10],
+				[START + 2, 15],
+				[START + 4, 23]
+			]);
+			expect(asked.callCount, 'asked').to.equal(0);
+			expect(frozen(w)).to.not.include(more);
+		});
+
+		it('gives back one whose child the store cannot keep', async () => {
+			const w = await started({ estimate: 20, coins: [200_000] });
+			const write = w.store.finalSponsoredClaim.bind(w.store);
+			w.store.finalSponsoredClaim = (id, key, raw): Buffer | null => {
+				if (raw) throw new Error('the disk is full');
+				return write(id, key);
+			};
+			await close(w);
+			expect(w.children(w.take(), w.ours)).to.deep.equal([]);
+			expect(frozen(w)).to.deep.equal([]);
+			w.store.finalSponsoredClaim = write;
+			expect(await over(w, 1)).to.deep.equal([[START + 1, 20]]);
 		});
 
 		it('keeps its own until the close is 6 blocks deep, and frees it then', async () => {

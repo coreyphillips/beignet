@@ -14,6 +14,7 @@ import * as library from '../../src/lightning';
 import { assetOpeningOutputClaims } from '../../src/lightning/chain/asset-opening-claims';
 import * as views from '../../src/lightning/chain/asset-splice-output-view';
 import type { IFinalOutputClaim } from '../../src/lightning/chain/final-output-claims';
+import type { IFundingProvider } from '../../src/lightning/node/types';
 import { buildTaprootToRemoteOutput } from '../../src/lightning/script/commitment-taproot';
 import {
 	finalChannelKeys,
@@ -29,6 +30,7 @@ import { conversionInit } from './helpers/conversion-managers';
 import {
 	exitWorld,
 	preimageOf,
+	told,
 	twoDigits,
 	type ExitWorld,
 	type IExitEvent,
@@ -269,6 +271,333 @@ describe("Mainnet's rules: what this side claims from a commitment", function ()
 			expect(rates(at.events, claim)).to.deep.equal([[MINED + 3, 10]]);
 		});
 
+		describe('with few coins in the wallet', () => {
+			/** The coins that the wallet has set aside, by value. */
+			const aside = (w: ExitWorld): number[] =>
+				w.fees.wallet.listFrozenUtxos!()
+					.map(({ tx_hash, tx_pos }) => ({ tx_hash, tx_pos }))
+					.flatMap((f) =>
+						w.fees
+							.coins()
+							.filter((u) => u.tx_hash === f.tx_hash && u.tx_pos === f.tx_pos)
+							.map(({ value }) => value)
+					);
+			/** What the node asks the wallet for from now on. */
+			const watched = (w: ExitWorld): { callCount: number } => {
+				const { fundingProvider } = w.started!.node as unknown as {
+					fundingProvider: Required<IFundingProvider>;
+				};
+				return sinon.spy(fundingProvider, 'selectFeeBumpInputs');
+			};
+			/** The payments that are claimed, in the order in which their claims went. */
+			const claimed = (
+				{
+					w,
+					of,
+					events
+				}: { w: ExitWorld; of: Transaction; events: IExitEvent[] },
+				...values: readonly number[]
+			): number[] =>
+				events.flatMap(({ what, txid }) =>
+					txid ? values.filter((v) => what === w.claimOf(of, v)) : []
+				);
+
+			it('asks for none where a payment cannot pay for a claim that spends one', async () => {
+				let asked!: ReturnType<typeof watched>;
+				const at = await settled(
+					'ours',
+					{
+						payments: [
+							{ sat: 520, expiry: 180 },
+							{ received: true, sat: 540, expiry: MINED + 60 }
+						]
+					},
+					(w) => {
+						asked = watched(w);
+					}
+				);
+				await wait(at, 3);
+				expect(claimed(at, 520, 540)).to.deep.equal([]);
+				expect(asked.callCount, 'asked').to.equal(0);
+				expect(aside(at.w)).to.deep.equal([]);
+				expect(told(at.events)).to.deep.equal([]);
+			});
+
+			it('claims a larger payment beside such a one with the only coin', async () => {
+				const at = await settled('ours', {
+					payments: [
+						{ sat: 450, expiry: 180 },
+						{ sat: 9_000, expiry: 180 }
+					],
+					coins: [200_000]
+				});
+				expect(claimed(at, 450, 9_000)).to.deep.equal([9_000]);
+				expect(told(at.events)).to.deep.equal([]);
+			});
+
+			it('claims the payment that is worth most first', async () => {
+				const at = await settled('ours', {
+					payments: [
+						{ sat: 5_000, expiry: 180 },
+						{ sat: 20_000, expiry: 180 },
+						{ sat: 9_000, expiry: 180 }
+					],
+					coins: [200_000, 200_000]
+				});
+				expect(claimed(at, 5_000, 9_000, 20_000)).to.deep.equal([
+					20_000, 9_000
+				]);
+				// A coin is there again once the first of them is 6 blocks deep.
+				await at.w.mine();
+				await wait(at, 6);
+				expect(claimed(at, 5_000)).to.deep.equal([5_000]);
+			});
+
+			it('claims them in the order of their outputs without the rules, as before', async () => {
+				const at = await settled('ours', {
+					rules: false,
+					payments: [
+						{ sat: 20_000, expiry: 180 },
+						{ sat: 5_000, expiry: 180 }
+					],
+					coins: [200_000]
+				});
+				expect(claimed(at, 5_000, 20_000)).to.deep.equal([5_000]);
+			});
+
+			for (const [what, small, forwarded] of [
+				['that it received', { received: true, sat: 9_000 }, false],
+				['that it sent on for another', { sat: 9_000 }, true]
+			] as const)
+				it(`claims a payment ${what} before a larger one of its own, which can wait`, async () => {
+					const at = await settled(
+						'ours',
+						{
+							payments: [
+								{ sat: 20_000, expiry: 180 },
+								{ ...small, expiry: small.received ? MINED + 60 : 180 }
+							],
+							coins: [200_000]
+						},
+						(w) => {
+							const { forwardedHtlcs } = w.started!.node as unknown as {
+								forwardedHtlcs: Map<string, unknown>;
+							};
+							forwardedHtlcs.has = (key): boolean =>
+								forwarded && key === `${w.id}:offered-1`;
+						}
+					);
+					expect(claimed(at, 9_000, 20_000)).to.deep.equal([9_000]);
+				});
+
+			describe('beside a larger payment with 150 blocks left', () => {
+				const larger = {
+					received: true,
+					sat: 26_000,
+					expiry: MINED + 150
+				} as const;
+
+				// At the deadline rate, 15 sat/vB, a claim with its coin costs about 4,300 sats.
+				for (const [goes, what, sat, left] of [
+					['goes first', 'has 18', 20_000, 18],
+					['goes first', 'has 18 and pays the rate with its half', 9_000, 18],
+					['waits', 'does not pay the rate with its half', 8_000, 18],
+					['waits', 'has 19', 20_000, 19]
+				] as const)
+					it(`a payment ${goes} that ${what}`, async () => {
+						const at = await settled('ours', {
+							estimate: 10,
+							payments: [larger, { received: true, sat, expiry: MINED + left }],
+							coins: [200_000]
+						});
+						expect(claimed(at, sat, larger.sat)).to.deep.equal([
+							goes === 'waits' ? larger.sat : sat
+						]);
+					});
+
+				it('a payment goes first that it sent on for another', async () => {
+					const at = await settled(
+						'ours',
+						{
+							payments: [larger, { sat: 20_000, expiry: 180 }],
+							coins: [200_000]
+						},
+						(w) => {
+							const { forwardedHtlcs } = w.started!.node as unknown as {
+								forwardedHtlcs: Map<string, unknown>;
+							};
+							forwardedHtlcs.has = (key): boolean =>
+								key === `${w.id}:offered-0`;
+						}
+					);
+					expect(claimed(at, 20_000, larger.sat)).to.deep.equal([20_000]);
+				});
+			});
+
+			/**
+			 * The heights at which blocks have the claims of two received payments,
+			 * by their values. One comes every ten minutes and takes a claim with its
+			 * child for `price` sat/vB or more.
+			 */
+			const inBlocks = async (
+				price: number,
+				left: { [sat: number]: number }
+			): Promise<{ [sat: number]: number }> => {
+				const clock = sinon.useFakeTimers({
+					now: Date.now(),
+					toFake: ['Date']
+				});
+				const { w, of } = await settled('ours', {
+					payments: Object.entries(left).map(([sat, blocks]) => ({
+						received: true,
+						sat: Number(sat),
+						expiry: MINED + blocks
+					})),
+					coins: [200_000]
+				});
+				const { chain } = w;
+				for (let n = 0; n < 40; n++) {
+					clock.tick(600_000);
+					const waits = [...chain.mempool.values()];
+					const paid = waits.some(({ tx }) => {
+						if (!tx.ins[0].hash.equals(of.getHash())) return false;
+						const both = waits.filter(
+							(each) =>
+								each.tx === tx ||
+								each.tx.ins.some(({ hash }) => hash.equals(tx.getHash()))
+						);
+						const fee = both.reduce((a, each): number => a + each.fee, 0);
+						return (
+							fee / both.reduce((a, each): number => a + each.vsize, 0) >= price
+						);
+					});
+					await (paid ? w.mine() : w.block());
+				}
+				return Object.fromEntries(
+					Object.keys(left).map((sat) => {
+						const at = of.outs.findIndex(({ value }) => value === Number(sat));
+						const by = chain.spender(of.getId(), at);
+						return [sat, chain.confirmed.get(by ?? '')?.height ?? Infinity];
+					})
+				);
+			};
+
+			for (const [price, left] of [
+				[12, { 26_000: 150, 20_000: 18 }],
+				[12, { 26_000: 150, 20_000: 12 }],
+				[16, { 26_000: 150, 20_000: 18 }],
+				[16, { 26_000: 150, 20_000: 12 }],
+				[20, { 26_000: 150, 20_000: 18 }],
+				[20, { 26_000: 150, 20_000: 12 }],
+				[16, { 26_000: 18, 20_000: 150 }]
+			] as const)
+				it(`has two payments in time one after the other, at ${price} sat/vB with ${left[26_000]} and ${left[20_000]} blocks left`, async () => {
+					const had = await inBlocks(price, left);
+					expect(had[26_000]).to.be.below(MINED + left[26_000]);
+					expect(had[20_000]).to.be.below(MINED + left[20_000]);
+				});
+
+			it('asks for none for a raise that costs too much with one more', async () => {
+				// The first raise pays 2,970 sats of the change, and the next would need
+				// 1.6 times that with a second coin. Half of the payment has 4,000 left.
+				const at = await settled('ours', {
+					payments: [{ sat: 13_280, expiry: 180 }],
+					coins: [6_340]
+				});
+				const claim = at.w.claimOf(at.of, 13_280);
+				at.w.fees.fund(200_000);
+				const asked = watched(at.w);
+				await wait(at, 14);
+				expect(rates(at.events, claim)).to.deep.equal([
+					[MINED, 10],
+					[MINED + 6, 15]
+				]);
+				expect(asked.callCount, 'asked').to.equal(0);
+				expect(aside(at.w)).to.not.include(200_000);
+			});
+
+			for (const [why, breaks] of [
+				[
+					'the store cannot keep the claim',
+					({ store }): (() => void) => {
+						const write = store.finalSponsoredClaim.bind(store);
+						store.finalSponsoredClaim = (id, key, raw): Buffer | null => {
+							if (raw) throw new Error('the disk is full');
+							return write(id, key);
+						};
+						return () => {
+							store.finalSponsoredClaim = write;
+						};
+					}
+				],
+				[
+					'the wallet cannot sign for it',
+					(w): (() => void) => {
+						const { fundingProvider } = w.started!.node as unknown as {
+							fundingProvider: Required<IFundingProvider>;
+						};
+						const select = fundingProvider.selectFeeBumpInputs;
+						fundingProvider.selectFeeBumpInputs = async (...args) => {
+							const chosen = await select(...args);
+							for (const input of chosen.inputs)
+								input.signWitness = (): Buffer[] => {
+									throw new Error('no key');
+								};
+							return chosen;
+						};
+						return () => {
+							fundingProvider.selectFeeBumpInputs = select;
+						};
+					}
+				]
+			] as readonly [string, (w: ExitWorld) => () => void][]) {
+				it(`gives a coin back where ${why}`, async () => {
+					let mend!: () => void;
+					const at = await settled(
+						'ours',
+						{ payments: [{ sat: 60_000, expiry: 180 }], coins: [200_000] },
+						(w) => {
+							mend = breaks(w);
+						}
+					);
+					expect(claimed(at, 60_000)).to.deep.equal([]);
+					expect(aside(at.w)).to.deep.equal([]);
+					mend();
+					await wait(at, 1);
+					expect(claimed(at, 60_000)).to.deep.equal([60_000]);
+				});
+
+				it(`gives a raise's coin back where ${why}`, async () => {
+					const at = await settled('ours', {
+						payments: [{ sat: 60_000, expiry: 180 }],
+						coins: [3_400]
+					});
+					const claim = at.w.claimOf(at.of, 60_000);
+					at.w.fees.fund(200_000);
+					const mend = breaks(at.w);
+					await wait(at, 6);
+					expect(rates(at.events, claim)).to.deep.equal([[MINED, 10]]);
+					expect(aside(at.w)).to.not.include(200_000);
+					mend();
+					await wait(at, 1);
+					expect(rates(at.events, claim).at(-1)).to.deep.equal([MINED + 7, 15]);
+				});
+			}
+
+			it('gives them back where several cost too much for the payment', async () => {
+				const at = await settled('ours', {
+					payments: [{ sat: 600, expiry: 180 }],
+					coins: [500, 480]
+				});
+				await wait(at, 1);
+				expect(claimed(at, 600)).to.deep.equal([]);
+				expect(aside(at.w)).to.deep.equal([]);
+				at.w.fees.fund(3_000);
+				await wait(at, 1);
+				expect(claimed(at, 600)).to.deep.equal([600]);
+			});
+		});
+
 		it('goes on with the same claim and children after a stop at any write', async () => {
 			for (let nth = 1; nth <= 4; nth++) {
 				const at = await settled(
@@ -492,6 +821,100 @@ describe("Mainnet's rules: what this side claims from a commitment", function ()
 				return Math.round(fee / tx!.virtualSize());
 			};
 			expect([paid(), paid({ live: 3 })]).to.deep.equal([10, 3]);
+		});
+
+		describe('at a server whose floor has decimals, which the estimate has lost', () => {
+			/** The server says 20 sat/vB, and takes nothing below 20.02. */
+			const full = (w: ExitWorld): void => {
+				w.floor = 20.02;
+			};
+
+			it("goes 1 sat/vB above the estimate for this side's output of the peer's commitment", async () => {
+				const at = await settled('peers', { estimate: 20 }, full);
+				const claim = at.w.claimOf(at.of, own(at.of));
+				await wait(at, 3);
+				expect(rates(at.events, claim)).to.deep.equal([
+					[MINED, 20],
+					[MINED, 21]
+				]);
+				expect(at.events.at(-1)!.said).to.equal('taken');
+				expect(told(at.events)).to.deep.equal([]);
+			});
+
+			it('goes so for a delayed output, and for that of a claimed payment', async () => {
+				const at = await settled('ours', {
+					payments: [{ sat: 30_000, expiry: 180 }],
+					estimate: 20
+				});
+				await at.w.mine();
+				full(at.w);
+				const { remoteToSelfDelay } = at.w.store.loadFinalOpeningSession(
+					at.w.id
+				)!.terms;
+				at.w.chain.height += remoteToSelfDelay - 3;
+				at.events.length = 0;
+				await wait(at, 4);
+				const both = (height: number): [number, number][] => [
+					[height, 20],
+					[height, 21]
+				];
+				expect(rates(at.events, at.w.claimOf(at.of, own(at.of)))).to.deep.equal(
+					both(MINED + remoteToSelfDelay - 1)
+				);
+				const claim = at.w.claimOf(at.of, 30_000);
+				expect(rates(at.events, `spend of output 0 of ${claim}`)).to.deep.equal(
+					both(MINED + remoteToSelfDelay)
+				);
+			});
+
+			it('goes so once after each refusal while the server wants more, and is told once', async () => {
+				const at = await settled('peers', { estimate: 20 }, (w) => {
+					w.floor = 30;
+				});
+				const claim = at.w.claimOf(at.of, own(at.of));
+				await wait(at, 2);
+				expect(rates(at.events, claim)).to.deep.equal(
+					[0, 1, 2].flatMap((n) => [
+						[MINED + n, 20],
+						[MINED + n, 21]
+					])
+				);
+				expect(told(at.events).map((x) => x.split(':')[0])).to.deep.equal(
+					[0, 1, 2].map((n) => `${MINED + n} CHAIN_WATCHER_ERROR`)
+				);
+			});
+
+			for (const [what, answer] of [
+				['has it already', 'txn-already-in-mempool'],
+				['says that it is spent', 'bad-txns-inputs-missingorspent']
+			])
+				it(`does not go again where the server ${what}`, async () => {
+					const at = await settled('peers', { estimate: 20 }, (w) => {
+						w.refuse = (tx): string | undefined =>
+							tx.ins.length === 1 && tx.outs.length === 1 ? answer : undefined;
+					});
+					const claim = at.w.claimOf(at.of, own(at.of));
+					expect(rates(at.events, claim)).to.deep.equal([[MINED, 20]]);
+				});
+
+			it('does not go for more than a tenth of what it claims', async () => {
+				const at = await settled('peers', { estimate: 20 }, full);
+				const value = own(at.of);
+				const [first] = at.events.filter(
+					(e) => e.what === at.w.claimOf(at.of, value)
+				);
+				const vsize = first.tx!.virtualSize();
+				at.w.stop();
+				s.release();
+				// The estimate just below a tenth of it, and 1 more just above.
+				const most = Math.floor(value / 10 / vsize);
+				const tight = await settled('peers', { estimate: most }, (w) => {
+					w.floor = most + 0.02;
+				});
+				expect(
+					rates(tight.events, tight.w.claimOf(tight.of, value)).length
+				).to.equal(1);
+			});
 		});
 
 		it('waits while the live rate takes more than a tenth of it', async () => {

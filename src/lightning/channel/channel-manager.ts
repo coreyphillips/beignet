@@ -61,6 +61,7 @@ import {
 import { finalHtlcLimits } from './final-commitment-reserve';
 import { offeredFeerateRefusal, type IFinalFeerate } from './final-feerates';
 import { FinalExitWaits, type FinalExitWait } from './final-exit-waits';
+import { FinalQuiet } from './final-quiet';
 import {
 	FinalCloses,
 	type IFinalClose,
@@ -132,6 +133,7 @@ import {
 	type IFinalBranchReaders,
 	type IFinalChannelFunding,
 	type IFinalFundingSource,
+	type IFundingInput,
 	type IRevertedConversion
 } from '../storage/final-branch-readers';
 import {
@@ -142,6 +144,7 @@ import {
 import { assetCloseUnitSats } from '../storage/asset-close';
 import type { IFinalSimpleCloseState } from '../storage/final-simple-close';
 import { recordsClaims } from '../chain/anchor-children';
+import { claimsHoldCoins } from '../chain/asset-claim-holds';
 import { endAnchorGroups } from '../chain/asset-anchor-child';
 import {
 	assetCloseAbandonedKey,
@@ -1496,6 +1499,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				})
 		}));
 	}
+	private readonly finalQuiet = new FinalQuiet({
+		store: () => this.config.finalOpening!.storage,
+		asked: (id) =>
+			this.config.finalOpening!.storage.finalOpeningExitRequested(id),
+		holds: (id) => claimsHoldCoins(this.config.finalOpening!.storage, id),
+		changed: (id) =>
+			this.emitContained('final:coins-changed', Buffer.from(id, 'hex'))
+	});
 	/** The final channels whose deadlines were checked at this tip. */
 	private readonly deadlinesChecked = new Set<string>();
 	/** The tip at which such a check last threw an error, by channel and text. */
@@ -7865,6 +7876,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						height: blockHeight,
 						outranked: this.fundingsOutranked(channelIdHex, blockHeight)
 					});
+					this.noteFinalClose(channelIdHex, true);
 					this.finalTransport?.assetFundingSpendable(channelIdHex, false);
 					// A close of the released candidate's parent 6 deep ends the
 					// conversion (#2151 Step 6c2, v1.1 item 2).
@@ -7932,6 +7944,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					spends,
 					outranked: this.fundingsOutranked(channelIdHex, blockHeight)
 				});
+				this.noteFinalClose(channelIdHex, true);
 				this.finalTransport?.fundingDepth(channelIdHex, false);
 				// A close of the released candidate's parent 6 deep ends the
 				// conversion (#2151 Step 6c2, v1.1 item 2).
@@ -16033,7 +16046,78 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 
 	/** See `FinalExitWaits.sent`. */
 	finalExitSent(id: string, txid: string, lost: boolean): boolean {
-		return this.finalExitWaits.sent(id, txid, lost);
+		const exit = this.finalExitWaits.sent(id, txid, lost);
+		if (exit) this.noteFinalClose(id, true);
+		return exit;
+	}
+
+	/**
+	 * The server shows a close of this final channel, or none by a read of each
+	 * of its fundings at this tip. True, under mainnet's rules, where there is
+	 * none and this side has asked for none.
+	 */
+	noteFinalClose(id: string, shown: boolean): boolean {
+		if (!this.finalRules()) return false;
+		return !!this.containedFinalRead(id)(() =>
+			shown
+				? this.finalQuiet.shown(id)
+				: this.finalQuiet.none(id, this._currentBlockHeight)
+		);
+	}
+
+	/**
+	 * Whether the coins of this final channel's children and claims are free,
+	 * since the server has shown no close of it for 6 blocks.
+	 */
+	finalCoinsFree(id: string): boolean {
+		return this.finalQuiet.over(id);
+	}
+
+	/**
+	 * Under mainnet's rules, what this final funding spends besides the
+	 * channel's own output, while coins of this wallet wait for it: its own or
+	 * those of a child or a claim. Undefined where none do. A splice of a
+	 * funding that can never confirm cannot either.
+	 */
+	finalFundingInputs(id: string, txid: string): IFundingInput[] | undefined {
+		if (!this.finalRules()) return undefined;
+		const { storage } = this.config.finalOpening!;
+		return this.containedFinalRead(id)(() => {
+			const readers = finalBranchReaders(storage)!;
+			const found = readers.fundingInputs(id, txid);
+			if (!found || !(found.own.length || claimsHoldCoins(storage, id)))
+				return undefined;
+			const parent = found.parent?.split(':')[0];
+			if (!parent || !readers.lostFundings(id).has(parent)) return found.inputs;
+			this.noteFundingLost(id, txid, true);
+			return undefined;
+		});
+	}
+
+	/**
+	 * Something else has spent an input of this final funding for good, or that
+	 * does not hold (any more). Meanwhile the wallet's coins that wait for it are
+	 * free. The channel's record, keys, signatures and watches stay as they are.
+	 */
+	noteFundingLost(id: string, txid: string, lost: boolean): void {
+		if (!this.finalRules()) return;
+		const readers = finalBranchReaders(this.config.finalOpening!.storage)!;
+		const own = this.containedFinalRead(id)(() =>
+			readers.noteFundingLost(id, txid, lost)
+				? readers.fundingInputs(id, txid)?.own ?? []
+				: undefined
+		);
+		if (!own) return;
+		if (lost)
+			releaseInputPledgesBestEffort(
+				this.fundingProvider,
+				own.map((outpoint): { txid: string; vout: number } => {
+					const [of, vout] = outpoint.split(':');
+					return { txid: of, vout: Number(vout) };
+				}),
+				true
+			);
+		this.emitContained('final:coins-changed', Buffer.from(id, 'hex'));
 	}
 
 	/** See `FinalExitWaits.note`. */

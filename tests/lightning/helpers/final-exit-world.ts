@@ -18,12 +18,16 @@ import {
 	encodeUpdateFulfillHtlcMessage
 } from '../../../src/lightning/message/channel-update';
 import { MessageType } from '../../../src/lightning/message/types';
+import type { LightningNode } from '../../../src/lightning/node/lightning-node';
 import type {
 	IChannelInfo,
 	IFundingProvider,
 	INodeConfig
 } from '../../../src/lightning/node/types';
+import type { IAssetSpliceAnchor } from '../../../src/lightning/channel/asset-splice-lock';
+import { finalBranchReaders } from '../../../src/lightning/storage/final-branch-readers';
 import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
+import { WalletFundingProvider } from '../../../src/lightning/wallet/wallet-funding-provider';
 import {
 	electrumScriptHash,
 	TestChain,
@@ -70,7 +74,9 @@ export interface IExitWorldOptions {
 	feeratePerKw?: number;
 	/** The heights of the funding's block and of the start (default `FUNDED_AT` and `START`). */
 	at?: { funded: number; start: number };
-	/** Of the wallets that `exitWorld` makes (default 6). */
+	/** The wallet's provider keeps the inputs of openings and splices, as the daemon's does. */
+	reserves?: boolean;
+	/** Of the wallets that `exitWorld` makes (default 6). Those of 1 and 3 have no updates, and no record of their claims. */
 	generation?: FinalGeneration;
 }
 
@@ -135,6 +141,72 @@ export const told = (events: readonly IExitEvent[]): string[] =>
 		.filter((e): boolean => !e.txid)
 		.map(({ height, what, said }): string => `${height} ${what}: ${said}`);
 
+/** The wallet's coins that are set aside. */
+export const frozen = (w: ExitWorld): string[] =>
+	w.fees.wallet.listFrozenUtxos!().map((u) => `${u.tx_hash}:${u.tx_pos}`);
+
+/** A transaction of somebody else, or of this wallet elsewhere, that spends these. */
+export const spendOf = (...outpoints: string[]): Transaction => {
+	const tx = new Transaction();
+	tx.version = 2;
+	for (const outpoint of outpoints) {
+		const [txid, index] = outpoint.split(':');
+		tx.addInput(Buffer.from(txid, 'hex').reverse(), Number(index));
+	}
+	tx.addOutput(Buffer.concat([Buffer.of(0, 20), Buffer.alloc(20, 9)]), 900);
+	return tx;
+};
+
+/** The coins that an opening of so much is given now. */
+export const given = (w: ExitWorld, sats: bigint): Promise<string[]> =>
+	w.provider.selectDualFundingInputs(sats, 253, true).then(
+		({ inputs }) =>
+			inputs.map(
+				({ prevTx, prevOutputIndex }) =>
+					idOf(Transaction.fromBuffer(prevTx)) + ':' + prevOutputIndex
+			),
+		(): string[] => []
+	);
+
+/**
+ * A node, running or about to start, with an ordinary channel whose signed
+ * funding is this one. The server does not have it, so only its pledge keeps
+ * the coins that it spends from another.
+ */
+export const owing =
+	(funding: Transaction) =>
+	(built: LightningNode): void => {
+		const node = built as unknown as Record<string, () => unknown> & {
+			channelManager: { listChannels(): unknown[] };
+		};
+		const channel = {
+			getFullState: (): unknown => ({
+				fundingTxid: funding.getHash(),
+				pendingFundingTxHex: funding.toHex(),
+				channelId: Buffer.alloc(32, 7),
+				state: 'AWAITING_FUNDING_CONFIRMED'
+			}),
+			heldSpliceTxids: (): string[] => []
+		};
+		// The rest of the node would ask more of a channel than its state.
+		const list = node.channelManager.listChannels.bind(node.channelManager);
+		let asked = false;
+		node.channelManager.listChannels = (): unknown[] =>
+			asked ? [...list(), channel] : list();
+		for (const name of ['retryPendingFundingBroadcasts', 'coinsOwed']) {
+			const run = node[name].bind(built);
+			node[name] = (...args): unknown => {
+				const before = asked;
+				asked = true;
+				try {
+					return run(...args);
+				} finally {
+					asked = before;
+				}
+			};
+		}
+	};
+
 /** The wallets a world is built on. */
 export interface IExitPair {
 	id: string;
@@ -171,9 +243,15 @@ export class ExitWorld {
 	readonly unread = new Map<string, Set<string>>();
 	/** Every read fails, as without a connection. */
 	outage = false;
+	/** What the backend answers when it is asked to prove that a block has a transaction. Without it there is no such proof. */
+	proof?: (txid: string, height: number) => Promise<IAssetSpliceAnchor>;
 	/** The reads the server was asked for, by name, since the last `asked()`. */
 	private reads = new Map<string, number>();
 	started?: IStartedNode;
+	/** The provider over the fee wallet that the node of this run was given. */
+	provider!: WalletFundingProvider;
+	/** Called with each node before it restores. */
+	prepare?: (built: LightningNode) => void;
 	/** The earlier release that runs the wallet now. */
 	private older?: IReleasedFinal;
 	/** The transactions the events name, with what a test adds. */
@@ -274,13 +352,19 @@ export class ExitWorld {
 	}
 
 	/**
-	 * Splice 10,500 sats out, before the start. Both sides hold the child, and
-	 * with `lock` both have moved to it. The chain does not know it.
+	 * Splice 10,500 sats out, before the start, or these coins of the wallet in.
+	 * Both sides hold the child, and with `lock` both have moved to it. The chain
+	 * does not know it.
 	 */
-	async splice(lock = false): Promise<Transaction> {
+	async splice(
+		lock = false,
+		coins?: readonly Transaction[]
+	): Promise<Transaction> {
 		const { stores, sides } = this.pair;
 		const wire = plainWire(stores, sides, this.id);
-		const child = await wire.spliceOut();
+		const child = await (coins
+			? wire.spliceIn(coins, this.fees.sign)
+			: wire.spliceOut());
 		if (lock) wire.adopt(child);
 		wire.destroy();
 		const exit = this.store
@@ -367,7 +451,14 @@ export class ExitWorld {
 				: this.store;
 		this.older = release;
 		if (this.options.rules) records().turnOnMainnetRules(store);
-		const coins = this.fees.provider(false);
+		const coins = (this.provider = this.options.reserves
+			? new WalletFundingProvider(this.fees.wallet, {
+					finalOpeningCandidates: () =>
+						finalBranchReaders(store)!.fundableOpenings?.() ??
+						store.loadFinalOpenings(),
+					finalSpliceOutpoints: () => store.loadFinalSpliceWalletOutpoints()
+			  })
+			: this.fees.provider(false));
 		const node = await startNode(
 			store,
 			this.pair.sides[0].root,
@@ -386,9 +477,16 @@ export class ExitWorld {
 						selectFeeBumpInputs: coins.selectFeeBumpInputs.bind(coins),
 						restoreFeeBumpInputs: coins.restoreFeeBumpInputs.bind(coins),
 						pledgeTransactionInputs: coins.pledgeTransactionInputs.bind(coins),
+						releaseInputPledges: coins.releaseInputPledges.bind(coins),
 						keepSponsorCoins: coins.keepSponsorCoins.bind(coins),
 						renewFinalOpeningPledges: coins.renewFinalOpeningPledges.bind(coins)
 					});
+					if (this.options.reserves)
+						Object.assign(fundingProvider, {
+							releaseUnfinishedPledges:
+								coins.releaseUnfinishedPledges?.bind(coins)
+						});
+					this.prepare?.(built);
 					// The rule for the coins goes to the provider that was given.
 					(
 						built as unknown as { sponsorRuleGiven?: unknown }
@@ -409,6 +507,13 @@ export class ExitWorld {
 		);
 		this.started = node;
 		this.fees.attach(node.backend);
+		if (this.proof)
+			Object.assign(node.backend, {
+				getAssetSpliceInclusion: (
+					txid: string,
+					height: number
+				): Promise<IAssetSpliceAnchor> => this.proof!(txid, height)
+			});
 		this.listen(node.backend);
 		look?.();
 		await node.node.startChainWatcher();
@@ -609,6 +714,19 @@ export class ExitWorld {
 		wire.exchange(0);
 	}
 
+	/** The proof that the server's headers give, of what its blocks have. */
+	proveBlocks(): void {
+		this.proof = async (txid, height): Promise<IAssetSpliceAnchor> => {
+			if (this.chain.confirmed.get(txid)?.height !== height)
+				throw new Error('no such transaction in that block');
+			return {
+				txid,
+				blockHash: height.toString(16).padStart(64, '0'),
+				confirmations: this.chain.height - height + 1
+			};
+		};
+	}
+
 	/** Put a transaction in the block of this height. */
 	inBlock(tx: Transaction, height: number): void {
 		const now = this.chain.height;
@@ -764,7 +882,8 @@ export class ExitWorld {
 /** A ready channel of 140,000 sats, 90,000 of them this side's, after one round. */
 export function exitWorld(s: Scratch, options: IExitWorldOptions): ExitWorld {
 	const pair = plainTypePair(s, 0, options.generation);
-	plainRounds(pair.devices, pair.id, 1);
+	if (pair.stores[0].canUpdateFinalCommitments)
+		plainRounds(pair.devices, pair.id, 1);
 	const world = new ExitWorld(pair, options);
 	s.closing((): void => world.stop());
 	return world;
