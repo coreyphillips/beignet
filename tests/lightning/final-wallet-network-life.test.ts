@@ -4,6 +4,11 @@
  * record. The goldens (fixtures/final-wallet-network-goldens.json) were
  * captured from this file on the engine without the record: run it with
  * CAPTURE_FINAL_NETWORK_GOLDENS=1 to capture them again.
+ *
+ * One has changed since. This side now stores why it closes a channel (#2471),
+ * and the nonce that encrypts the row is one more draw from the fixed
+ * randomness. So the random bytes that an asset channel's close sends after it
+ * are other ones.
  */
 import fs from 'fs';
 import path from 'path';

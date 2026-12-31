@@ -10,6 +10,7 @@
  * They take the record, so no caller can spell a coin type.
  */
 import type { BIP32Interface } from 'bip32';
+import { networks, type Network as AddressFormat } from 'bitcoinjs-lib';
 import type { EElectrumNetworks } from '../../types/electrum';
 import {
 	BITCOIN_CHAIN_HASH,
@@ -36,6 +37,8 @@ export interface IFinalWalletNetwork {
 	/** Every key of the wallet is under m/1017'/coinType'. */
 	readonly coinType: number;
 	readonly electrumNetwork: `${EElectrumNetworks}`;
+	/** How an address is written there. */
+	readonly addresses: AddressFormat;
 	/**
 	 * The easiest target a header may claim in the proof of an asset funding, in
 	 * the compact form of a header. Absent where the engine has no rule for
@@ -86,6 +89,7 @@ const REGTEST: IFinalWalletNetwork = Object.freeze({
 	chainHash: REGTEST_CHAIN_HASH,
 	coinType: LnCoinType.REGTEST,
 	electrumNetwork: 'bitcoinRegtest',
+	addresses: networks.regtest,
 	headerFloor: REGTEST_HEADER_TARGET,
 	assetFeeCaps: ASSET_FEE_CAPS
 });
@@ -95,6 +99,7 @@ const MAINNET: IFinalWalletNetwork = Object.freeze({
 	chainHash: BITCOIN_CHAIN_HASH,
 	coinType: LnCoinType.BITCOIN,
 	electrumNetwork: 'bitcoin',
+	addresses: networks.bitcoin,
 	headerFloor: MAINNET_HEADER_FLOOR,
 	assetFeeCaps: ASSET_FEE_CAPS
 });
@@ -106,14 +111,17 @@ const NETWORKS: readonly IFinalWalletNetwork[] = [
 		network: Network.TESTNET,
 		chainHash: TESTNET_CHAIN_HASH,
 		coinType: LnCoinType.TESTNET,
-		electrumNetwork: 'bitcoinTestnet'
+		electrumNetwork: 'bitcoinTestnet',
+		addresses: networks.testnet
 	}),
 	Object.freeze({
 		name: 'signet',
 		network: Network.SIGNET,
 		chainHash: SIGNET_CHAIN_HASH,
 		coinType: LnCoinType.SIGNET,
-		electrumNetwork: 'bitcoinSignet'
+		electrumNetwork: 'bitcoinSignet',
+		// Its addresses are written as testnet's.
+		addresses: networks.testnet
 	})
 ];
 

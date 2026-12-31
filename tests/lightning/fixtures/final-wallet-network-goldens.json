@@ -52,7 +52,7 @@
 	},
 	"closes an asset channel together": {
 		"messages": 55,
-		"wire": "dd4d954b8dbea902b9ff10b0d03e50fab7efbb6696ec6011325101a55f07c4ea",
+		"wire": "645e8e14cec4b74ccd3504450211bfcd79fa80d3736f01a0f4f62cfa2eb24b00",
 		"transactions": [
 			"b54457424b30b32496706b3fdd2c93373dab3e4a00fc33050c01f3097a400c5a f18e335971990defbf5f109f1a05192bc5d88a14a919830151b2d949d8eabcf7"
 		]

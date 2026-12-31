@@ -8,6 +8,7 @@ import { expect } from 'chai';
 import fs from 'fs';
 import path from 'path';
 import { mnemonicToSeedSync } from 'bip39';
+import { networks } from 'bitcoinjs-lib';
 import { BeignetNode } from '../../src/cli/beignet-node';
 import { ElectrumBackend } from '../../src/lightning/chain/electrum-backend';
 import { getPublicKey } from '../../src/lightning/crypto/ecdh';
@@ -53,6 +54,8 @@ const FACTS: Record<
 		coinType: number;
 		chainHash: string;
 		electrum: string;
+		/** What its addresses are written with. */
+		addresses: typeof networks.bitcoin;
 		/** The easiest target of a header, in compact form; none where headers have no rule. */
 		floor?: number;
 		/** What an asset channel's way out may take of the wallet's coins, in sats. */
@@ -65,6 +68,7 @@ const FACTS: Record<
 		chainHash:
 			'06226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f',
 		electrum: 'bitcoinRegtest',
+		addresses: networks.regtest,
 		floor: 0x207fffff,
 		caps: { claim: 25_000, payment: 15_000, channel: 265_000 }
 	},
@@ -74,6 +78,7 @@ const FACTS: Record<
 		chainHash:
 			'6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000',
 		electrum: 'bitcoin',
+		addresses: networks.bitcoin,
 		floor: 0x1711c6d0,
 		caps: { claim: 25_000, payment: 15_000, channel: 265_000 }
 	},
@@ -82,14 +87,16 @@ const FACTS: Record<
 		coinType: 1,
 		chainHash:
 			'43497fd7f826957108f4a30fd9cec3aeba79972084e90ead01ea330900000000',
-		electrum: 'bitcoinTestnet'
+		electrum: 'bitcoinTestnet',
+		addresses: networks.testnet
 	},
 	signet: {
 		network: Network.SIGNET,
 		coinType: 1,
 		chainHash:
 			'f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000',
-		electrum: 'bitcoinSignet'
+		electrum: 'bitcoinSignet',
+		addresses: networks.testnet
 	}
 };
 const NAMES = Object.keys(FACTS) as NetworkName[];
@@ -128,15 +135,13 @@ describe('The network of a final wallet', function () {
 		const { finalNetworkNamed } = records();
 		for (const name of NAMES) {
 			const record = finalNetworkNamed(name)!;
-			const { network, coinType, chainHash, electrum, floor, caps } =
-				FACTS[name];
+			const { chainHash, electrum, floor, caps, ...same } = FACTS[name];
 			expect(
 				{ ...record, chainHash: record.chainHash.toString('hex') },
 				name
 			).to.deep.equal({
+				...same,
 				name,
-				network,
-				coinType,
 				chainHash,
 				electrumNetwork: electrum,
 				...(floor && { headerFloor: floor }),
