@@ -34,40 +34,51 @@ const raw = (electrum: Electrum): IRawRequests =>
 class Server {
 	readonly requests: [string, unknown[]][] = [];
 	answers: Record<string, object | ((params: unknown[]) => object)> = {};
-	/** Connections that begin now are taken, and never answered. */
+	/** What comes now gets no answer until goOn(). */
 	silent = false;
-	/** A request that gets no answer for now, while the others do. */
+	/** The same for this one request, while the others are answered. */
 	owed = '';
 	/** How often something was left without an answer. */
 	unanswered = 0;
-	/** How long an answer takes, in milliseconds. */
-	delay = 0;
-	private readonly sockets = new Set<net.Socket>();
+	/** The most connections that it had at once. */
+	most = 0;
+	/** What was asked over each connection. */
+	private readonly sockets = new Map<net.Socket, Set<string>>();
+	private waiting: (() => void)[] = [];
 	private readonly listener = net.createServer((socket): void => {
-		this.sockets.add(socket);
+		const methods = new Set<string>();
+		this.sockets.set(socket, methods);
+		this.most = Math.max(this.most, this.connections);
 		let rest = '';
 		socket.on('error', (): void => undefined);
 		socket.on('close', () => this.sockets.delete(socket));
-		if (this.silent)
-			return void socket.on('data', (): void => void this.unanswered++);
 		socket.on('data', (chunk): void => {
 			const lines = (rest + chunk).split('\n');
 			rest = lines.pop()!;
 			for (const line of lines) {
 				const asked = JSON.parse(line) as Request | Request[];
-				if (!Array.isArray(asked) && asked.method === this.owed) {
-					this.unanswered++;
-					continue;
-				}
-				const answer = Array.isArray(asked)
-					? asked.map((r) => this.answer(r))
-					: this.answer(asked);
-				setTimeout(() => {
+				const answers = (): void => {
+					for (const { method } of [asked].flat()) methods.add(method);
+					const answer = Array.isArray(asked)
+						? asked.map((r) => this.answer(r))
+						: this.answer(asked);
 					if (!socket.destroyed) socket.write(JSON.stringify(answer) + '\n');
-				}, this.delay);
+				};
+				if (!this.silent && [asked].flat()[0].method !== this.owed) answers();
+				else {
+					this.unanswered++;
+					this.waiting.push(answers);
+				}
 			}
 		});
 	});
+
+	/** Answers again, and what has waited first. */
+	goOn(): void {
+		this.silent = false;
+		this.owed = '';
+		for (const answers of this.waiting.splice(0)) answers();
+	}
 
 	async listen(at = 0): Promise<TServer> {
 		await new Promise<void>((done) =>
@@ -95,15 +106,16 @@ class Server {
 		return this.sockets.size;
 	}
 
-	/** Tells every connection something that nobody asked for just now. */
+	/** Tells of something over every connection that has subscribed to it. */
 	tell(method: string, ...params: unknown[]): void {
-		for (const socket of this.sockets)
-			socket.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+		for (const [socket, asked] of this.sockets)
+			if (asked.has(method))
+				socket.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
 	}
 
 	/** Every connection ends, as when a server goes down. */
 	drop(): void {
-		for (const socket of this.sockets) socket.destroy();
+		for (const socket of this.sockets.keys()) socket.destroy();
 	}
 
 	async close(): Promise<void> {
@@ -127,6 +139,8 @@ describe('Electrum: one request to the connected server and to no other', functi
 	const wallets: Electrum[] = [];
 	/** Every address this process connected to. */
 	let dialled: string[];
+	/** How long a connect takes, in milliseconds. */
+	let far: number;
 
 	const newServer = async (): Promise<[Server, TServer]> => {
 		const server = new Server();
@@ -165,6 +179,7 @@ describe('Electrum: one request to the connected server and to no other', functi
 
 	beforeEach((): void => {
 		dialled = [];
+		far = 0;
 		const connect = net.Socket.prototype.connect;
 		sinon.stub(net.Socket.prototype, 'connect').callsFake(function (
 			this: net.Socket,
@@ -179,7 +194,12 @@ describe('Electrum: one request to the connected server and to no other', functi
 					: [String(flat[1]), Number(flat[0])];
 			dialled.push(`${host}:${port}`);
 			if (host !== '127.0.0.1') return this;
-			return (connect as (...a: unknown[]) => net.Socket).apply(this, args);
+			const opens = (): net.Socket =>
+				(connect as (...a: unknown[]) => net.Socket).apply(this, args);
+			if (!far) return opens();
+			// Destroyed before that, it does not open any more.
+			setTimeout(() => this.destroyed || opens(), far);
+			return this;
 		});
 	});
 	afterEach(async (): Promise<void> => {
@@ -386,6 +406,8 @@ describe('Electrum: one request to the connected server and to no other', functi
 			const result = await electrum.connectToElectrum({});
 			return result.isErr() ? result.error.message : result.value;
 		};
+		const at = (...list: TServer[]): string[] =>
+			list.map((server) => `127.0.0.1:${server.tcp}`);
 		const NONE = 'The Electrum server did not answer.';
 		const DONE = 'Connected to Electrum server.';
 		const wait = (ms: number): Promise<void> =>
@@ -394,8 +416,9 @@ describe('Electrum: one request to the connected server and to no other', functi
 		const asked = async (server: Server): Promise<void> => {
 			while (!server.unanswered) await wait(5);
 		};
-		/** Until `server` has no connection left. */
+		/** Until `server` has no connection left, one that was only just made among them. */
 		const gone = async (server: Server): Promise<void> => {
+			await wait(50);
 			for (let n = 0; n < 100 && server.connections; n++) await wait(5);
 			expect(server.connections, 'open connections').to.equal(0);
 		};
@@ -430,9 +453,9 @@ describe('Electrum: one request to the connected server and to no other', functi
 		const BOTH = [[{ height: 2 }], ['11'.repeat(32), 'paid']];
 
 		it('is given up, and connects once it answers', async () => {
-			const [server, at] = await newServer();
+			const [server, only] = await newServer();
 			server.silent = true;
-			const electrum = impatient(newElectrum(at));
+			const electrum = impatient(newElectrum(only));
 			// Whoever asks meanwhile gets the same dial, and the same end.
 			expect(
 				await Promise.all([answer(electrum), answer(electrum)])
@@ -442,29 +465,80 @@ describe('Electrum: one request to the connected server and to no other', functi
 			await gone(server);
 			// The closed client stays in its place: a request of the client's own
 			// helpers fails there, and dials nobody.
-			const { error } = await electrumClient.getAddressScriptHashBalance({
+			const { error, data } = await electrumClient.getAddressScriptHashBalance({
 				scriptHash: '00'.repeat(32),
 				network: 'bitcoinRegtest'
 			});
 			expect(error).to.equal(true);
+			expect(String(data)).to.match(/Connection to server lost/);
 
 			server.silent = false;
 			expect(await answer(electrum)).to.equal(DONE);
-			expect(raw(electrum).connectedServer).to.equal(key(at));
+			expect(raw(electrum).connectedServer).to.equal(key(only));
 			// The dial that was given up takes nothing away later.
 			await new Promise((resolve) => setTimeout(resolve, 700));
 			server.answers['blockchain.x'] = { result: 'x' };
 			expect(
 				await raw(electrum).requestFromServer('blockchain.x', [])
 			).to.equal('x');
-			expect(dialled).to.deep.equal(Array(2).fill(`127.0.0.1:${at.tcp}`));
+			expect(dialled).to.deep.equal(at(only, only));
+		});
+
+		it('leaves no connection where it is given up, however far that had come', async () => {
+			const [server, only] = await newServer();
+			const electrum = impatient(newElectrum(only), 100);
+			// Before it was open.
+			far = 200;
+			expect(await answer(electrum)).to.equal(NONE);
+			await wait(300);
+			expect(server.most).to.equal(0);
+			// Made only when the server did not answer a ping over the one before.
+			far = 0;
+			expect(await answer(electrum)).to.equal(DONE);
+			server.owed = 'server.ping';
+			expect(await answer(impatient(electrum, 30_000))).to.not.be.oneOf([
+				DONE,
+				NONE
+			]);
+			await gone(server);
+			expect(dialled).to.deep.equal(at(only, only, only));
+			server.owed = '';
+			expect(await answer(electrum)).to.equal(DONE);
+			expect(server.connections).to.equal(1);
+			await electrum.disconnect();
+			// Open only after the wallet was stopped.
+			far = 600;
+			const ends = answer(electrum);
+			await wait(50);
+			await electrum.disconnect();
+			await ends;
+			await gone(server);
+			expect(dialled).to.deep.equal(at(only, only, only, only, only));
+		});
+
+		it('keeps nobody from the next dial, also where one ends with an exception', async () => {
+			const [, only] = await newServer();
+			const electrum = newElectrum(only);
+			const start = sinon
+				.stub(require('rn-electrum-client/helpers'), 'start')
+				.throws(new Error('no'));
+			expect(await refusal(answer(electrum))).to.equal('no');
+			start.restore();
+			expect(await answer(electrum)).to.equal(DONE);
+		});
+
+		it('is an error and no exception, where there cannot be a connection', async () => {
+			const none = { host: '127.0.0.1', tcp: 0, ssl: 1e6 };
+			const electrum = newElectrum({ ...none, protocol: EProtocol.ssl });
+			expect(await answer(electrum)).to.not.equal(DONE);
+			expect(raw(electrum).connectedServer).to.equal('');
 		});
 
 		it('has answered a subscribe before it is given up, and the next connection hears of blocks and payments', async () => {
-			const [server, at] = await newServer();
+			const [server, only] = await newServer();
 			server.answers['blockchain.scripthash.subscribe'] = { result: 'before' };
 			server.owed = 'server.version';
-			const electrum = impatient(newElectrum(at));
+			const electrum = impatient(newElectrum(only));
 			const ends = answer(electrum);
 			await asked(server);
 			const { blocks, script, hears } = watches();
@@ -491,15 +565,15 @@ describe('Electrum: one request to the connected server and to no other', functi
 		});
 
 		it('or refuses it: what is asked for meanwhile is heard over the next connection', async () => {
-			const [server, at] = await newServer();
+			const [server, only] = await newServer();
 			server.answers['blockchain.scripthash.subscribe'] = { result: 'before' };
 			await server.close();
-			const electrum = newElectrum(at);
+			const electrum = newElectrum(only);
 			expect(await answer(electrum)).to.not.equal(DONE);
 			const { blocks, script, hears } = watches();
 			expect((await blocks()).error).to.equal(true);
 			expect((await script()).error).to.equal(true);
-			await server.listen(at.tcp);
+			await server.listen(only.tcp);
 			expect(await answer(electrum)).to.equal(DONE);
 			await blocks();
 			await script();
@@ -514,70 +588,109 @@ describe('Electrum: one request to the connected server and to no other', functi
 			electrum.servers = [first, second];
 			expect(await answer(electrum)).to.equal(DONE);
 			expect(raw(electrum).connectedServer).to.equal(key(second));
-			expect(dialled).to.deep.equal([
-				`127.0.0.1:${first.tcp}`,
-				`127.0.0.1:${second.tcp}`
-			]);
+			expect(dialled).to.deep.equal(at(first, second));
 		});
 
 		describe('with another wallet on the same network', () => {
-			it('leaves the connection that the other has made meanwhile', async () => {
+			/** A wallet that dials the first of `list`, which does not answer, and another one that asks for `own` meanwhile. */
+			const dialling = async (
+				list: TServer[],
+				silent: Server,
+				own: TServer,
+				ms?: number
+			): Promise<[Electrum, Electrum, Promise<string>, Promise<string>]> => {
+				const [one, other] = [newElectrum(list[0]), newElectrum(own)];
+				one.servers = list;
+				const ends = answer(impatient(one, ms));
+				await asked(silent);
+				return [one, other, ends, answer(other)];
+			};
+
+			it('lets the other dial next, and leaves it the connection that this makes', async () => {
 				const [silent, first] = await newServer();
 				const [, second] = await newServer();
 				const [, third] = await newServer();
 				silent.silent = true;
-				const electrum = impatient(newElectrum(first), 600);
-				// Its next server would take the network's one client away.
-				electrum.servers = [first, third];
-				const waiting = answer(electrum);
-				await asked(silent);
-				const other = await connected(second);
-				const { blocks } = watches();
-				expect((await blocks()).data).to.be.an('object');
-				expect(await waiting).to.equal(NONE);
-				await gone(silent);
-				// Asked for twice, each block of the other's would come twice.
-				expect((await blocks()).data).to.equal('Already Subscribed.');
+				// Its own next server would take the network's one client away.
+				const [one, other, ends, moved] = await dialling(
+					[first, third],
+					silent,
+					second
+				);
+				expect(dialled).to.deep.equal(at(first));
+				expect([await ends, await moved]).to.deep.equal([NONE, DONE]);
+				expect(dialled).to.deep.equal(at(first, second));
 				expect(raw(other).connectedServer).to.equal(key(second));
-				expect(await served(other)).to.equal(true);
-				expect(dialled).to.not.include(`127.0.0.1:${third.tcp}`);
 				// Half a second after its end, too.
 				await wait(700);
-				expect(await served(other)).to.equal(true);
-				// What it has now is the other's.
-				expect(await served(electrum)).to.equal(true);
+				// What both have now is the other's.
+				for (const wallet of [one, other])
+					expect(await served(wallet)).to.equal(true);
 			});
 
-			it('leaves the dial that the other has under way', async () => {
-				const [server, at] = await newServer();
+			it('hears of each block once, also where the server answers late', async () => {
+				const [server, only] = await newServer();
+				server.answers['blockchain.scripthash.subscribe'] = { result: 'now' };
 				server.silent = true;
-				const waiting = answer(impatient(newElectrum(at), 300));
-				await asked(server);
-				await wait(200);
-				// The other begins just before that limit, and ends after it.
-				server.silent = false;
-				server.delay = 100;
-				const other = newElectrum(at);
-				expect(await answer(other)).to.equal(DONE);
-				expect(await waiting).to.equal(NONE);
-				expect(await served(other)).to.equal(true);
-				expect(server.connections).to.equal(1);
+				const [, , ends, moved] = await dialling([only], server, only, 5000);
+				const { blocks, script, hears } = watches();
+				// Asked over the first one's connection, and answered with the rest.
+				const both = [blocks(), script()];
+				await wait(50);
+				server.goOn();
+				expect([await ends, await moved]).to.deep.equal([DONE, DONE]);
+				await Promise.all(both);
+				await blocks();
+				await script();
+				expect(await hears(server)).to.deep.equal(BOTH);
+				expect(server.most).to.equal(1);
 			});
 
-			it('leaves no connection open when both dial at once', async () => {
-				const [server, at] = await newServer();
+			it('has one connection at a time where both dial at once, and none in the end', async () => {
+				const [server, only] = await newServer();
 				server.silent = true;
-				const both = [0, 0].map(() => impatient(newElectrum(at), 100));
-				for (let n = 0; n < 3; n++) {
-					// The first may ask over the second's connection, and fail at once.
-					expect((await Promise.all(both.map(answer)))[1]).to.equal(NONE);
-					await gone(server);
-				}
+				const both = [0, 0].map(() => impatient(newElectrum(only), 100));
+				for (let n = 0; n < 3; n++)
+					expect(await Promise.all(both.map(answer))).to.deep.equal([
+						NONE,
+						NONE
+					]);
+				await gone(server);
 				expect(dialled).to.have.length(6);
 				server.silent = false;
-				expect(await Promise.all(both.map(answer))).to.include(DONE);
-				await wait(50);
+				expect(await Promise.all(both.map(answer))).to.deep.equal([DONE, DONE]);
 				expect(server.connections).to.equal(1);
+				expect(server.most).to.equal(1);
+			});
+
+			it('dials nobody for one that is stopped while it waits', async () => {
+				const [silent, first] = await newServer();
+				const [, second] = await newServer();
+				silent.silent = true;
+				const [, other, ends, moved] = await dialling([first], silent, second);
+				await other.disconnect();
+				expect(await moved).to.match(/disconnected/);
+				await ends;
+				expect(dialled).to.deep.equal(at(first));
+			});
+
+			it('takes no connection from the other for one that is stopped while it waits', async () => {
+				const [server, first] = await newServer();
+				const [, second] = await newServer();
+				const one = await connected(first);
+				server.silent = true;
+				// It asks its server whether that is there still.
+				const ends = answer(one);
+				await asked(server);
+				const other = newElectrum(second);
+				const moved = answer(other);
+				// Its end closes the connection that both have, and this one makes another.
+				await other.disconnect();
+				server.goOn();
+				expect(await ends).to.equal(DONE);
+				expect(await moved).to.match(/disconnected/);
+				expect(await served(one)).to.equal(true);
+				expect(dialled).to.deep.equal(at(first, first));
 			});
 		});
 
@@ -607,9 +720,6 @@ describe('Electrum: one request to the connected server and to no other', functi
 				const result = await electrum.connectToElectrum({ servers: named });
 				return result.isErr() ? result.error.message : result.value;
 			};
-			const at = (...list: TServer[]): string[] =>
-				list.map((server) => `127.0.0.1:${server.tcp}`);
-
 			it('dials it after the one under way', async () => {
 				const { electrum, first, second, ends } = await dialling();
 				const moved = to(electrum, { ...second });
@@ -621,25 +731,25 @@ describe('Electrum: one request to the connected server and to no other', functi
 
 			it('is not undone by the poll, or by the wallet, that ask for the server they have', async () => {
 				const { electrum, first, second, ends, other } = await dialling();
+				other.silent = true;
 				const moved = to(electrum, { ...second });
 				await ends;
 				// Its dial is under way, and the wallet has the first server still.
-				other.delay = 50;
-				while (dialled.length < 2) await wait(1);
+				await asked(other);
 				const { servers: own } = electrum;
 				expect(own).to.deep.equal([first]);
 				const configured = electrum.wallet.electrumOptions?.servers;
 				expect(configured).to.deep.equal(first);
-				expect(
-					await Promise.all([
-						to(electrum, own),
-						to(electrum, configured),
-						to(electrum),
-						to(electrum, []),
-						to(electrum, [{ ...second }]),
-						moved
-					])
-				).to.deep.equal(Array(6).fill(DONE));
+				const all = [
+					to(electrum, own),
+					to(electrum, configured),
+					to(electrum),
+					to(electrum, []),
+					to(electrum, [{ ...second }]),
+					moved
+				];
+				other.goOn();
+				expect(await Promise.all(all)).to.deep.equal(Array(6).fill(DONE));
 				expect(raw(electrum).connectedServer).to.equal(key(second));
 				expect(dialled).to.deep.equal(at(first, second));
 			});

@@ -314,6 +314,18 @@ const HEADER_SUBSCRIBE_GATE_MS = 30_000;
 const DIAL_TIMEOUT_MS = 30_000;
 
 /**
+ * The last dial that was asked for on each network. The next one begins after
+ * it, whichever wallet of this process asks.
+ *
+ * The client has one place per network, and what it notes about subscriptions
+ * belongs to that place and not to a connection. With two dials at once, a
+ * subscribe sent over one connection was answered when the other had taken the
+ * place: it counted for that one, which never asked, and no wallet heard of a
+ * block again. Or both were asked, and each block was heard twice.
+ */
+const dials: Map<EElectrumNetworks, Promise<unknown>> = new Map();
+
+/**
  * Networks whose shared client may still hold unwired subscriptions because a
  * restore failed.
  *
@@ -373,6 +385,24 @@ const connectedServers: Map<
 	EElectrumNetworks,
 	Map<string, Set<Electrum>>
 > = new Map();
+
+/**
+ * Ends the connection of one of rn-electrum-client's clients. Its own close()
+ * leaves a connect that is still under way alone, and that one can open later,
+ * with nobody to close it.
+ */
+function endConnection(client: {
+	status: number;
+	close(): void;
+	conn?: { destroy?(): void };
+}): void {
+	try {
+		if (client.status) client.close();
+		else client.conn?.destroy?.();
+	} catch {
+		// There was none to end.
+	}
+}
 
 /** Whether any instance in this process holds `serverKey` on `network`. */
 function isConnectedServer(
@@ -831,9 +861,11 @@ export class Electrum {
 					this.recordServerFailure(candidate);
 				}
 				lastError = String(startResponse.error);
-				// The next poll finds the peer that another wallet has connected
-				// meanwhile. The next candidate would take it from that wallet.
-				if (startResponse.siblingConnected) break;
+				// Another wallet that has waited for this dial gets its turn now.
+				// The next poll finds the peer that it connects to, and the next
+				// candidate would take that peer from it.
+				await dials.get(electrumNetwork);
+				if (dialledAny && this.isOurPeer(electrumNetwork)) break;
 				continue;
 			}
 			// disconnect() may have landed during the dial. It released this
@@ -939,17 +971,31 @@ export class Electrum {
 	}
 
 	/**
-	 * Attempts a single connect to the given server. Isolated so tests can
-	 * exercise rotation with a fake connection layer.
+	 * Attempts a single connect to the given server, in its turn. Isolated so
+	 * tests can exercise rotation with a fake connection layer.
 	 */
-	private async attemptConnect(
+	private attemptConnect(
 		server: TServer,
 		electrumNetwork: EElectrumNetworks
-	): Promise<{
-		error: unknown;
-		teardownRefused?: boolean;
-		siblingConnected?: boolean;
-	}> {
+	): Promise<{ error: unknown; teardownRefused?: boolean }> {
+		const dial = (dials.get(electrumNetwork) ?? Promise.resolve()).then(() =>
+			this.dialServer(server, electrumNetwork)
+		);
+		dials.set(
+			electrumNetwork,
+			dial.catch(() => undefined)
+		);
+		return dial;
+	}
+
+	private async dialServer(
+		server: TServer,
+		electrumNetwork: EElectrumNetworks
+	): Promise<{ error: unknown; teardownRefused?: boolean }> {
+		// Stopped while it waited for its turn: the peer is another wallet's.
+		if (this._disconnected) {
+			return { error: DISCONNECTED_ERROR, teardownRefused: true };
+		}
 		const teardown = await this.stopPeerIfServerChanged(
 			server,
 			electrumNetwork
@@ -980,21 +1026,19 @@ export class Electrum {
 		const startResponse = await Promise.race([dial, tooLong]).finally(() =>
 			clearTimeout(timer)
 		);
-		// The client of a dial that failed is closed, and no other: a stop()
-		// closes whatever client the network has by now, and that can be the one
-		// of another wallet of this process. The closed one stays in its place,
-		// as after a refused dial: where there is none, the client's helpers
-		// dial a random public server.
-		if (built !== before && startResponse?.error !== false) {
-			built.close();
-			// Another wallet's dial has its own by now.
-			if (electrumClients.mainClient[electrumNetwork] === built)
-				this.forgetSubscriptions(electrumNetwork);
-		}
-		if (startResponse) return { error: startResponse.error };
+		if (startResponse && !startResponse.error) return { error: false };
+		// What a failed dial has built is closed, and stays in its place, as
+		// after a refused dial. A stop() would leave none there, and then the
+		// client's helpers dial a random public server. Where the peer was this
+		// server already and answered no ping, start() built it only then, and
+		// a disconnect() meanwhile has taken it out of its place.
+		endConnection(built);
+		endConnection(electrumClients.mainClient[electrumNetwork]);
+		this.forgetSubscriptions(electrumNetwork);
 		return {
-			error: 'The Electrum server did not answer.',
-			siblingConnected: this.isOurPeer(electrumNetwork)
+			error: startResponse
+				? startResponse.error
+				: 'The Electrum server did not answer.'
 		};
 	}
 

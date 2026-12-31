@@ -1074,6 +1074,29 @@ describe('Electrum failover to a different server (issue #482)', () => {
 		).to.deep.equal([serverA]);
 	});
 
+	it('tries the next server of the list after one that the peer did not stop for', async () => {
+		await electrum.connectToElectrum({ servers: serverA });
+		await flush();
+		connectionEvents = [];
+		disconnectFails = true;
+		const { push } = connectionEvents;
+		connectionEvents.push = (event: string): number => {
+			// The peer stops at the second try.
+			disconnectFails = false;
+			return push.call(connectionEvents, event);
+		};
+		const moved = await electrum.connectToElectrum({
+			servers: [{ ...serverB, host: 'c.example.com' }, serverB]
+		});
+		await flush();
+		expect(moved.isOk()).to.equal(true);
+		expect(connectionEvents.slice(0, 3)).to.deep.equal([
+			'disconnect-failed',
+			'disconnect:bitcoinTestnet',
+			`connect:${serverB.host}`
+		]);
+	});
+
 	it('does not retry a refused switch on every later call (issue #487)', async () => {
 		await electrum.connectToElectrum({ servers: serverA });
 		await flush();

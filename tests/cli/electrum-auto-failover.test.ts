@@ -161,6 +161,8 @@ describe('Electrum Auto-Failover — Actual Reconnection', () => {
 		let says: (server: number) => boolean | Promise<boolean>;
 		let told: unknown[];
 		let failOver: () => Promise<void>;
+		/** Its electrumServers. The wallet begins with the first of `ports`. */
+		let listed = ports;
 
 		beforeEach(async () => {
 			tried = [];
@@ -171,7 +173,7 @@ describe('Electrum Auto-Failover — Actual Reconnection', () => {
 				electrumHost: '127.0.0.1',
 				electrumPort: ports[0],
 				electrumTls: false,
-				electrumServers: ports.map((port) => ({
+				electrumServers: listed.map((port) => ({
 					host: '127.0.0.1',
 					port,
 					tls: false
@@ -209,39 +211,60 @@ describe('Electrum Auto-Failover — Actual Reconnection', () => {
 			s.release();
 		});
 
-		it('moves to the next one that answers', async () => {
-			says = (server): boolean => server === 2;
-			await failOver();
-			expect(tried).to.deep.equal([2]);
-			expect(told).to.deep.equal([[1, 2]]);
-			// And on from there.
-			says = (server): boolean => server === 1;
-			await failOver();
-			expect(tried).to.deep.equal([2, 3, 1]);
-			expect(told).to.deep.equal([
-				[1, 2],
-				[3, 1]
-			]);
-		});
+		for (const [name, list] of [
+			['', ports],
+			[', of which the list leaves out the first', ports.slice(1)]
+		] as const)
+			describe('that are down' + name, () => {
+				before(() => (listed = list as number[]));
+				after(() => (listed = ports));
 
-		it('is back on the one it began with, where only that one answers again', async () => {
-			says = (server): boolean => server === 1;
-			await failOver();
-			expect(tried).to.deep.equal([2, 3, 1]);
-			// It moved nowhere.
-			expect(told).to.deep.equal([]);
-			says = (): boolean => true;
-			await failOver();
-			expect(tried).to.deep.equal([2, 3, 1, 2]);
-			expect(told).to.deep.equal([[1, 2]]);
-		});
+				it('moves to the next one that answers', async () => {
+					says = (server): boolean => server === 2;
+					await failOver();
+					expect(tried).to.deep.equal([2]);
+					expect(told).to.deep.equal([[1, 2]]);
+					// And on from there.
+					says = (server): boolean => server === 1;
+					await failOver();
+					expect(tried).to.deep.equal([2, 3, 1]);
+					expect(told).to.deep.equal([
+						[1, 2],
+						[3, 1]
+					]);
+				});
 
-		it('says so where none answers, and asks all of them the next time', async () => {
-			says = (): boolean => false;
-			await failOver();
-			await failOver();
-			expect(tried).to.deep.equal([2, 3, 1, 2, 3, 1]);
-			expect(told).to.deep.equal(Array(2).fill('ELECTRUM_FAILOVER_FAILED'));
+				it('is back on the one it began with, where only that one answers again', async () => {
+					says = (server): boolean => server === 1;
+					await failOver();
+					expect(tried).to.deep.equal([2, 3, 1]);
+					// It moved nowhere.
+					expect(told).to.deep.equal([]);
+					says = (): boolean => true;
+					await failOver();
+					expect(tried).to.deep.equal([2, 3, 1, 2]);
+					expect(told).to.deep.equal([[1, 2]]);
+				});
+
+				it('says so where none answers, and asks all of them the next time', async () => {
+					says = (): boolean => false;
+					await failOver();
+					await failOver();
+					expect(tried).to.deep.equal([2, 3, 1, 2, 3, 1]);
+					expect(told).to.deep.equal(Array(2).fill('ELECTRUM_FAILOVER_FAILED'));
+				});
+			});
+
+		describe('of which it begins with the second', () => {
+			before(() => (listed = [ports[1], ports[0], ports[2]]));
+			after(() => (listed = ports));
+
+			it('goes on from there', async () => {
+				says = (server): boolean => server === 3;
+				await failOver();
+				expect(tried).to.deep.equal([3]);
+				expect(told).to.deep.equal([[1, 3]]);
+			});
 		});
 
 		it('ends with the daemon', async () => {
