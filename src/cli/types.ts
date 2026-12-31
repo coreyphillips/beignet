@@ -407,9 +407,9 @@ export interface ChannelInfo {
 	 * the mempool, until a block has the close. `since` is in ms since the
 	 * epoch, of this run. docs/CLOSING-ON-CHAIN.md says what each word means
 	 * for a person. `peer`, under any rules and before anything is sent: the
-	 * time limit of a payment wants the channel closed, which waits until the
-	 * peer has spoken in this run, and happens at the block `untilHeight`
-	 * without its word.
+	 * time limit of a payment wants the channel closed, now or within 6 blocks,
+	 * which waits until the peer has spoken in this run, and happens at the
+	 * block `untilHeight` without its word.
 	 */
 	exit?: {
 		waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server' | 'peer';

@@ -65,6 +65,7 @@ import { finalHtlcLimits } from './final-commitment-reserve';
 import { offeredFeerateRefusal, type IFinalFeerate } from './final-feerates';
 import {
 	FinalDeadlineWaits,
+	WAITS_AHEAD,
 	type IFinalDeadlinePayment
 } from './final-deadline-waits';
 import { FinalExitWaits, type FinalExitWait } from './final-exit-waits';
@@ -1877,11 +1878,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							this.finalFundingChecks.get(id + '/' + txid + ':' + index)?.() ===
 								true,
 						disconnect: (peer) => this.peerManager?.recyclePeer(peer, 1000),
-						close: (id, expiry) => {
-							if (
-								this.finalObservedClose.has(id) ||
-								this.spliceExitWaits(id, expiry)
-							)
+						goes: (id, expiry, due) => this.spliceExitGoes(id, expiry, due),
+						close: (id) => {
+							// With older data it has no exit, and its row says so (#2434).
+							if (this.finalObservedClose.has(id) || this.finalDataIsOlder(id))
 								return;
 							// A released conversion takes the observed branch's exit, or
 							// reports why it cannot (#2151 Step 4c2, 2.1).
@@ -15949,11 +15949,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			for (const id of ids)
 				if (!this.finalCloseStands(id)) this.deadlinesChecked.add(id);
 		if (!only) this.assetSplice?.checkHtlcDeadlines(height, claimMargin);
+		const ahead = only?.early ? 0 : WAITS_AHEAD;
 		this.checkProfileHtlcDeadlines(
 			ids,
 			height,
 			claimMargin,
 			offeredGrace,
+			ahead,
 			profileExitDue
 		);
 		if (!storage?.canUpdateFinalCommitments) return;
@@ -15978,15 +15980,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				for (const local of resolution.locals) {
 					const funding = bitcoin.Transaction.fromBuffer(local.tx).ins[0].hash;
 					if (!funding.equals(observed)) continue;
-					const due = local.htlcs.find(
-						(htlc) =>
-							(htlc.offeredBy === 'local'
-								? height >= htlc.cltvExpiry + offeredGrace
-								: height >= htlc.cltvExpiry - claimMargin &&
-								  (known.has(htlc.paymentHash.toString('hex')) ||
-										!!owedPreimage?.(id, htlc.id, htlc.paymentHash))) &&
-							this.deadlineGoes(id, htlc, height)
-					);
+					const due = local.htlcs.find((htlc) => {
+						const offered = htlc.offeredBy === 'local';
+						const at =
+							htlc.cltvExpiry + (offered ? offeredGrace : -claimMargin);
+						return (
+							height >= at - ahead &&
+							(offered ||
+								known.has(htlc.paymentHash.toString('hex')) ||
+								!!owedPreimage?.(id, htlc.id, htlc.paymentHash)) &&
+							this.deadlineGoes(id, htlc, at, height)
+						);
+					});
 					if (!due) continue;
 					const exit = storage.requestFinalOpeningExit(id, funding);
 					this.finalCloses.because(
@@ -16006,29 +16011,28 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
-	/** Whether the exit that `payment` wants goes out now, or waits for the peer's word (#2434). */
+	/** Whether the exit that `payment` wants from block `due` on goes out, or waits for the peer's word (#2434). */
 	private deadlineGoes(
 		id: string,
 		payment: IFinalDeadlinePayment,
+		due: number,
 		height: number
 	): boolean {
-		const goes = this.deadlineWaits.goes(id, payment, height);
+		const goes = this.deadlineWaits.goes(id, payment, due, height);
 		// The peer can speak before the next block, and a run can end before it.
-		if (!goes) this.deadlinesChecked.delete(id);
+		if (!goes && height >= due) this.deadlinesChecked.delete(id);
 		return goes;
 	}
 
 	/** The same for the exit that an asset splice takes for the payments of time limit `expiry`. */
-	private spliceExitWaits(id: string, expiry: number): boolean {
+	private spliceExitGoes(id: string, expiry: number, due: number): boolean {
+		const height = this._currentBlockHeight;
 		const { committed } =
 			this.config.finalOpening!.storage.assetSpliceUpdateHead(id);
-		const due = committed?.htlcs.filter((h) => h.cltvExpiry <= expiry) ?? [];
-		return (
-			due.length > 0 &&
-			!due.some((h) =>
-				this.deadlineGoes(id, readUpdateHtlc(h), this._currentBlockHeight)
-			)
-		);
+		const htlcs = committed?.htlcs.filter((h) => h.cltvExpiry <= expiry) ?? [];
+		return htlcs.length
+			? htlcs.some((h) => this.deadlineGoes(id, readUpdateHtlc(h), due, height))
+			: height >= due;
 	}
 
 	/**
@@ -16056,6 +16060,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		height: number,
 		claimMargin: number,
 		offeredGrace: number,
+		ahead: number,
 		profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean
 	): void {
 		const storage = this.config.finalOpening?.storage;
@@ -16078,7 +16083,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					claimMargin,
 					offeredGrace,
 					(htlcId, hash): boolean => !!profileExitDue?.(id, htlcId, hash),
-					(payment): boolean => this.deadlineGoes(id, payment, height)
+					(payment, at): boolean => this.deadlineGoes(id, payment, at, height),
+					ahead
 				);
 				if (!due) continue;
 				this.emit(

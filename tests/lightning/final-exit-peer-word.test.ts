@@ -1,14 +1,28 @@
 /**
  * This side's exit for the time limit of a payment waits for the word of its
  * peer (#2434). The data here can be older than the peer's. The payment was
- * settled long ago then, and the exit is an old commitment that gives the peer
- * everything. A peer that has spoken since the start says that it is not so,
+ * settled long ago then, and the exit is an old commitment, which can cost the
+ * whole balance. A peer that has spoken since the start says that it is not so,
  * and the exit goes out at once, as in every other test. Without its word the
- * exit goes out too, once the wait is over and with time left for its claim.
+ * exit goes out too, once the wait is over. The wait begins 6 blocks before the
+ * exit is due, so that a wallet that runs loses none of the blocks for its claim.
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
 import { finalDataLoss } from '../../src/lightning/storage/final-data-loss';
+import {
+	OUT_CARRIER,
+	acrossWorld
+} from './helpers/asset-payments-forward-across';
+import {
+	exitTx,
+	onChainWorld,
+	outputOfValue,
+	PERMISSIVE,
+	standIn
+} from './helpers/asset-payments-chain';
+import { withPaymentsSwitch } from './helpers/asset-payments-round';
+import { withAssetOpens } from './helpers/auxiliary-nodes';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { assetClose, type IAssetPayment } from './helpers/closed-asset';
 import { plainClose, type Watched } from './helpers/closed-channel';
@@ -17,6 +31,7 @@ import {
 	exitWorld,
 	FUNDED_AT,
 	idle,
+	preimageOf,
 	sentAt,
 	START,
 	told,
@@ -51,6 +66,16 @@ interface IKind {
 	ruled: string;
 }
 type Known = Pick<IKind, 'payments' | 'knows'>;
+/** The transport of asset splices, as the manager has it. */
+interface ISplices {
+	watchdog: {
+		goes(id: string, limit: number, at: number): boolean;
+		close(id: string): void;
+	};
+}
+const spliceOf = ({ started }: ExitWorld): ISplices =>
+	(started!.node.getChannelManager() as unknown as { assetSplice: ISplices })
+		.assetSplice;
 type IOld = Known & Pick<IOlder, 'before'>;
 
 const SENT = { sat, expiry: START - 6 };
@@ -122,6 +147,14 @@ describe("An exit for a payment's time limit and the word of the peer", function
 		await w.minute();
 	};
 	const exits = (w: ExitWorld, name = OURS): number[] => sentAt(w.take(), name);
+	/** The block that has the claim of the received payment of `value` sats. */
+	const claimedAt = ({ chain, ours }: ExitWorld, value = sat): number => {
+		const by = chain.spender(
+			ours.getId(),
+			ours.outs.findIndex((out) => out.value === value)
+		);
+		return (by && chain.confirmed.get(by)?.height) || Infinity;
+	};
 	const row = ({ store, id }: ExitWorld): unknown => {
 		const value = store.loadMetadata(ROW + id);
 		return value && JSON.parse(value);
@@ -167,23 +200,124 @@ describe("An exit for a payment's time limit and the word of the peer", function
 				expect(x.line).to.equal(rules ? ruled : end);
 			});
 
-	it('goes out with 12 blocks left at the latest, and after one block in every case', async () => {
+	it('goes out with 12 blocks left at the latest, after one block with fewer, and after the first minute with 1 or 2', async () => {
 		for (const [left, at] of [
 			[17, 5],
 			[14, 2],
 			[13, 1],
-			[2, 1]
+			[3, 1],
+			[2, 0],
+			[1, 0],
+			// It is late then, and the data here can well be older.
+			[0, 1],
+			[-1, 1]
 		]) {
 			// The time limit of a forward is that of the payment it came in with.
 			for (const kind of [{ payments: received(left) }, forwarded(left)]) {
 				const w = await away(kind);
-				await minute(w);
 				expect(exits(w), `${left} left, at once`).to.deep.equal([]);
+				await minute(w);
 				await blocks(w, 6);
 				expect(exits(w), `${left} left`).to.deep.equal([START + at]);
 				w.stop();
 			}
 		}
+	});
+
+	for (const left of [2, 3])
+		for (const rules of [false, true])
+			it(`has its claim in a block by the time limit where a run begins with ${left} left${
+				rules ? ", under mainnet's rules" : ''
+			}`, async () => {
+				const { w } = await plainClose(s, {
+					options: { payments: received(left), peerAway: true, rules }
+				});
+				await minute(w);
+				for (let i = 0; i < left; i++) {
+					clock.tick(10 * MINUTE);
+					await w.mine();
+				}
+				expect(claimedAt(w)).to.equal(START + left);
+			});
+
+	it('takes no block of a wallet that runs, and its row says it up to 6 blocks ahead', async () => {
+		for (const { payments, knows, out } of [
+			{ ...TO_US, out: START },
+			{ ...KINDS['that this side forwarded'], out: START },
+			// Its 144 blocks count from the time limit itself.
+			{ ...OWN, out: START + 138 }
+		]) {
+			const w = await away(
+				{ payments, knows },
+				{ at: { funded: FUNDED_AT, start: START - 8 } }
+			);
+			await minute(w);
+			await blocks(w, 1);
+			expect(w.row.exit).to.equal(undefined);
+			expect(row(w)).to.equal(null);
+			await blocks(w, 1);
+			expect(w.row.exit).to.include({ waitsFor: 'peer', untilHeight: out });
+			await blocks(w, out - START + 5);
+			expect(exits(w)).to.deep.equal([]);
+			await blocks(w, 1);
+			expect(exits(w)).to.deep.equal([out]);
+			w.stop();
+		}
+	});
+
+	it('never makes the exit go sooner, however few blocks its payment leaves', async () => {
+		for (const kind of [
+			// A ceiling at the time limit itself, as a swap has it.
+			{ payments: [SENT], knows: (w: ExitWorld) => pays(w, SENT.expiry) },
+			// A forward with 4 blocks between the two.
+			forwarded(-2)
+		]) {
+			const w = await away(kind, {
+				at: { funded: FUNDED_AT, start: START - 8 }
+			});
+			await minute(w);
+			await blocks(w, 7);
+			expect(w.row.exit).to.include({ waitsFor: 'peer', untilHeight: START });
+			expect(exits(w)).to.deep.equal([]);
+			await blocks(w, 1);
+			expect(exits(w)).to.deep.equal([START]);
+			w.stop();
+		}
+	});
+
+	it('is in time also where the blocks are dear, for a wallet that runs', async () => {
+		const x = await plainClose(s, {
+			options: {
+				payments: [{ received: true, sat: 40_000, expiry: START + 26 }],
+				peerAway: true,
+				rules: true,
+				estimate: 8
+			}
+		});
+		const { w } = x;
+		w.blockRate = 27.6;
+		await minute(w);
+		for (let i = 0; i < 26; i++) {
+			clock.tick(10 * MINUTE);
+			await x.mine(1);
+		}
+		expect(exits(w)[0]).to.equal(START + 8);
+		expect(claimedAt(w, 40_000)).to.be.at.most(START + 26);
+	});
+
+	it('counts for each payment from its own first block', async () => {
+		const w = await away({
+			payments: [SENT, { received: true, sat, expiry: START + 30 }],
+			knows: pays
+		});
+		await minute(w);
+		await blocks(w, 6);
+		// The wait of the first ends long after that of the second.
+		expect(row(w)).to.deep.equal({ 'local/0': START, 'peer/0': START + 6 });
+		await blocks(w, 5);
+		expect(exits(w)).to.deep.equal([]);
+		await blocks(w, 1);
+		expect(exits(w)).to.deep.equal([START + 12]);
 	});
 
 	it('waits as short for a payment that a swap hangs on, and for one that the node cannot place', async () => {
@@ -201,6 +335,28 @@ describe("An exit for a payment's time limit and the word of the peer", function
 			expect(exits(w)).to.deep.equal([START + 6]);
 			w.stop();
 		}
+	});
+
+	it('waits as short for a payment with a ceiling for its time limit, also after a restart', async () => {
+		for (const [ceiling, at] of [
+			[START + 40, 6],
+			[START + 14, 2],
+			[START + 2, 0]
+		])
+			for (const restarts of [false, true]) {
+				const w = await away({
+					payments: [SENT],
+					knows: (world) => pays(world, ceiling)
+				});
+				if (restarts) {
+					w.stop();
+					await w.start();
+				}
+				await minute(w);
+				await blocks(w, 7);
+				expect(exits(w)).to.deep.equal([START + at]);
+				w.stop();
+			}
 	});
 
 	it('goes out a minute after the word of a peer that does not settle, also in a run without a block', async () => {
@@ -323,6 +479,11 @@ describe("An exit for a payment's time limit and the word of the peer", function
 			]);
 			w.stop();
 		}
+		// The first look of a start has margins of its own, and tells no block by them.
+		const w = await away({ payments: received(10) });
+		expect(w.row.exit).to.equal(undefined);
+		await minute(w);
+		expect(w.row.exit).to.include({ waitsFor: 'peer', untilHeight: START + 1 });
 	});
 
 	it('ends also where the store does not take the row, and where its height is one that the chain does not have', async () => {
@@ -473,30 +634,113 @@ describe("An exit for a payment's time limit and the word of the peer", function
 			});
 		}
 
-		it('waits also where a splice under way wants the exit', async () => {
+		it('counts for each payment from its own first block', async () => {
+			const { w } = await assetClose(s, {
+				payments: [
+					sent,
+					{ n: 1, received: true, sat: 9_000, units: 1n, expiry: expiry + 22 }
+				],
+				options: from(expiry - 3),
+				before: pays
+			});
+			await minute(w);
+			await blocks(w, 3);
+			expect(row(w)).to.deep.equal({
+				'peer/0': expiry - 2,
+				'local/0': expiry
+			});
+			await blocks(w, 3);
+			expect(exits(w)).to.deep.equal([]);
+			await blocks(w, 1);
+			expect(exits(w)).to.deep.equal([expiry + 4]);
+		});
+
+		it('waits also where a splice under way wants the exit, from 6 blocks before on', async () => {
 			// Its preimage is not here, so that nothing else wants the exit.
 			const { payments, start } = ASSET_KINDS['to this side'];
 			const { w } = await assetClose(s, {
 				payments: payments.map((p) => ({ ...p, held: true })),
-				options: from(start)
+				options: from(start - 6)
 			});
-			const { assetSplice } =
-				w.started!.node.getChannelManager() as unknown as {
-					assetSplice: {
-						watchdog: { close: (id: string, limit: number) => void };
-					};
-				};
+			const { watchdog } = spliceOf(w);
 			await minute(w);
-			for (const [passed, out] of [
-				[0, []],
-				[5, []],
-				[1, [start + 6]]
-			] as [number, number[]][]) {
+			for (const [passed, goes] of [
+				[0, false],
+				[5, false],
+				[1, true]
+			] as [number, boolean][]) {
 				await blocks(w, passed);
-				assetSplice.watchdog.close(w.id, expiry);
-				await idle();
-				expect(exits(w)).to.deep.equal(out);
+				expect(watchdog.goes(w.id, expiry, start)).to.equal(goes);
 			}
+			expect(w.row.exit).to.equal(undefined);
+			watchdog.close(w.id);
+			await idle();
+			expect(exits(w)).to.deep.equal([start]);
+		});
+	});
+
+	describe('on a forward between two asset channels', () => {
+		withAssetOpens();
+		let close: (() => void) | undefined;
+		afterEach(() => {
+			close?.();
+			close = undefined;
+		});
+
+		it('leaves the incoming channel open, with 40 blocks between the two and one rise for the close and for the timeout', async () => {
+			await withPaymentsSwitch(async () => {
+				const { w, book } = await onChainWorld((beforeRestore) =>
+					acrossWorld(s, { generation: 5, beforeRestore })
+				);
+				close = (): void => w.close();
+				// A block takes only what the test puts in it.
+				for (const chain of book.chains.values()) {
+					const mine = chain.mine.bind(chain);
+					chain.mine = (tx, judge): number =>
+						mine(tx, judge, (txid) => txid === tx?.getId());
+				}
+				const { second, p } = w;
+				const { ok, id, cltv, outgoingCltv } = w.cAdd({
+					scid: second.alias(),
+					preimage: preimageOf(7)
+				});
+				expect([ok, cltv - outgoingCltv]).to.deep.equal([true, 40]);
+				await w.settle();
+				// The peer of the second channel has gone, and has not spoken in this run.
+				second.cut();
+				const { finalTransport } = w.B.manager as unknown as {
+					finalTransport: { heardAt(channel: string): number | undefined };
+				};
+				finalTransport.heardAt = (channel): number | undefined =>
+					channel === second.id ? undefined : 0;
+				const closed = (channel: string): boolean =>
+					!!w.B.store.loadFinalDaemonOpening(channel)?.exitToBroadcast;
+				const until = async (height: number): Promise<void> => {
+					while (w.tip() < height) {
+						clock.tick(10 * MINUTE);
+						await book.advanceTo(w.tip() + 1);
+					}
+				};
+				await book.advanceTo(outgoingCltv - 1);
+				await until(outgoingCltv + 5);
+				expect(closed(second.id)).to.equal(false);
+				await until(outgoingCltv + 6);
+				expect(closed(second.id)).to.equal(true);
+				// Each misses a block, and is in the next but one.
+				const parent = exitTx(w.B.store, second.id);
+				await until(outgoingCltv + 8);
+				expect(await book.mine(parent)).to.equal(outgoingCltv + 9);
+				await until(outgoingCltv + 11);
+				await book.mine(
+					standIn(parent, outputOfValue(parent, Number(OUT_CARRIER / 1000n))),
+					PERMISSIVE
+				);
+				await until(cltv - 18);
+				expect(w.cFailed.map((text) => text.split(' ')[0])).to.deep.equal([
+					String(id)
+				]);
+				expect(closed(p.id)).to.equal(false);
+			});
 		});
 	});
 });

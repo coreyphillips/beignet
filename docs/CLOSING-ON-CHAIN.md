@@ -60,7 +60,7 @@ On an asset channel the child shares one sum with all claims: 25,000 sats, and 1
 | `package` | The server refuses the exit alone, and takes no two transactions at once. | Wait until blocks cost less, or connect the wallet to a server that takes packages. |
 | `fee` | The exit is at the most that it may cost, and blocks cost more now. | Wait until they cost less. The node tries at each block. |
 | `server` | The server refuses the exit for another reason, or has not shown it yet. The log has the reason. | Wait for the next block. If it stays so, look at the server, or use another one. |
-| `peer` | Nothing is sent yet. The time limit of a payment wants the channel closed, and the node waits for [the word of the peer](#before-the-peer-has-spoken). It closes without it at the block `exit.untilHeight`. | Nothing. Keep the wallet online, so that the peer can connect. |
+| `peer` | Nothing is sent yet. The time limit of a payment wants the channel closed, and the node waits for [the word of the peer](#before-the-peer-has-spoken). It closes without it at the block `exit.untilHeight`. The word is there up to 6 blocks before the close is due. | Nothing. Keep the wallet online, so that the peer can connect. |
 
 A word can change back. `block` becomes `server` when the server had the transaction and has it no more, and the node sends it again.
 
@@ -133,7 +133,7 @@ The figures go by the transaction that closed the channel, and not by the channe
 
 ## When the data here is older than the peer's
 
-A disk or a virtual machine that is put back to an earlier day brings a wallet back whose channels have gone on since. Any state that this side could close with may be one that it has given up, and the peer could take everything for it. So the node sends nothing more on such a channel. It refuses a force close, a payment, a splice and a close with the peer.
+A disk or a virtual machine that is put back to an earlier day brings a wallet back whose channels have gone on since. Any state that this side could close with may be one that it has given up, and sending that can cost the channel's whole balance. So the node sends nothing more on such a channel. It refuses a force close, a payment, a splice and a close with the peer.
 
 One of two things has to prove it. A word of the peer alone does not:
 
@@ -146,12 +146,15 @@ From then on the channel's row has `localDataLoss: true`, for good.
 
 The node closes a channel by itself where a payment is still open at its time limit. An older copy can have such a payment that was settled long ago, and it cannot know that before the peer has said how far the channel is. So a close of this kind waits until the peer has connected in this run of the node, and one minute more, in which it can settle the payment.
 
-If the peer stays away, the node closes without its word, in a run that has lasted for a minute, since a peer that is online needs some seconds to connect. The blocks count from the first one at which it wanted to, over all its runs:
+If the peer stays away, the node closes without its word, in a run that has lasted for a minute, since a peer that is online needs some seconds to connect. The wait begins 6 blocks before the close is due, so where it is 6 blocks long a node that runs all the time closes no later by it. The blocks count from the first one at which a run sees the payment that near, over all runs:
 
 | The payment | The close waits at most |
 |---|---|
-| Sent by this wallet | 144 blocks, about a day. That costs nothing but time. |
-| To this wallet, forwarded by it, or for a swap | 6 blocks, or until 12 are left before the money could be lost, but one block in any case |
+| Sent by this wallet for itself | 144 blocks, about a day |
+| Sent by this wallet with a ceiling for its time limit (`cltvLimit`), as for a swap | 6 blocks, or until 12 are left before the ceiling |
+| To this wallet, or forwarded by it | 6 blocks, or until 12 are left before the money could be lost |
+
+With 12 or fewer left when a run begins it is one block, and with 1 or 2 left only the minute. An app that runs for minutes at a time can need one run more for its close. Where the peer stays away and few blocks are left, its claim can then come some blocks too late, so keep the app open while `exit.waitsFor` is `peer`.
 
 A close that a person asks for does not wait. On a copy that is older than the peer's it can lose the channel's money, so let the peer connect first if a backup was put back.
 

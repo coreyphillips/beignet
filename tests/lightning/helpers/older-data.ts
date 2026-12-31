@@ -141,6 +141,8 @@ export const olderAsset = (
 		options?: Partial<IExitWorldOptions>;
 		/** What else the copy has. */
 		has?: (w: ExitWorld) => unknown;
+		/** With the older file back, before the node starts. */
+		back?: (w: ExitWorld) => unknown;
 		act?: (w: ExitWorld) => unknown;
 	}
 ): Promise<Watched> =>
@@ -170,6 +172,7 @@ export const olderAsset = (
 			putBack(stores[0]);
 			w.pair.restart(0);
 			w.known.push(['our old commitment', exitOf(w.store, w.id)]);
+			await o.back?.(w);
 		}
 	});
 
@@ -202,15 +205,16 @@ export async function olderSwitched(
 
 const HASH = sha256(preimageOf(0));
 
-/** The first of the payments is one that the node sent for itself. */
-export function pays({ store, id }: ExitWorld): void {
+/** The first of the payments is one that the node sent for itself, up to `ceiling` if it has one. */
+export function pays({ store, id }: ExitWorld, ceiling?: number): void {
 	const hex = HASH.toString('hex');
 	store.savePayment(hex, {
 		paymentHash: HASH,
 		amountMsat: BigInt(PAYMENTS[0].sat) * 1000n,
 		status: PaymentStatus.PENDING,
 		direction: PaymentDirection.OUTGOING,
-		createdAt: 1
+		createdAt: 1,
+		...(ceiling !== undefined && { maxCltvExpiryHeight: ceiling })
 	});
 	store.saveHtlcPaymentMapping(`${id}:offered-0`, hex);
 }

@@ -6,7 +6,13 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { laterCommitment } from '../../src/lightning/chain/later-commitment';
+import {
+	AssetSpliceTransport,
+	type AssetSpliceHost
+} from '../../src/lightning/channel/asset-splice-transport';
 import { sha256 } from '../../src/lightning/crypto/provider';
+import { encodeStfuMessage } from '../../src/lightning/message/stfu';
+import { MessageType } from '../../src/lightning/message/types';
 import { PaymentStatus } from '../../src/lightning/node/payment-types';
 import {
 	finalDataLoss,
@@ -21,6 +27,7 @@ import {
 	named,
 	preimageOf,
 	sent,
+	START,
 	told,
 	type ExitWorld
 } from './helpers/final-exit-world';
@@ -55,6 +62,44 @@ function marks({ id, pair: { stores, sides } }: ExitWorld): void {
 	expect(() =>
 		stores[0].acceptFinalUpdateReestablish(id, sides[0].root, msg)
 	).to.throw(LOSS);
+}
+
+/** A splice that the wallet host was asked to give units to, before the peer went away. */
+async function authorisesSplice({ store, id, chain, pair }: ExitWorld) {
+	const [{ root }, { binding }] = pair.sides;
+	let attempt = '';
+	const host: Partial<AssetSpliceHost> = {
+		proposeSplice: async (ctx) => {
+			attempt = ctx.attempt.toString('hex');
+			return Buffer.from('proposal');
+		},
+		spliceContribution: () => 0n
+	};
+	const nothing = (): undefined => undefined;
+	const splices = new AssetSpliceTransport(
+		{ storage: store, root },
+		host as AssetSpliceHost,
+		() => true,
+		() => true,
+		() => chain.height,
+		nothing,
+		async () => 'unspent',
+		nothing,
+		nothing,
+		nothing
+	);
+	await splices.start(id, { fundingFeeratePerkw: 1000, minimumDepth: 3 });
+	splices.handle(
+		binding.nodeId,
+		MessageType.STFU,
+		encodeStfuMessage({ channelId: Buffer.from(id, 'hex'), initiator: false })
+	);
+	await idle();
+	store.appendAssetSpliceEvent(id, store.readAssetSpliceJournal(id), {
+		kind: 'splice-authorization-start',
+		attempt
+	});
+	splices.destroy();
 }
 
 const HASH = sha256(preimageOf(0));
@@ -399,6 +444,22 @@ describe('A final channel with older data, case by case', function () {
 				kind
 			).to.equal(undefined);
 		}
+	});
+
+	it('says once that a splice of an asset channel is at its margin, where it can take no exit', async () => {
+		const x = await olderAsset(s, {
+			payments: [{ ...UNITS[0], expiry: START + 20 }],
+			known: true,
+			back: authorisesSplice,
+			act: meet
+		});
+		x.w.take();
+		await x.mine(6);
+		const events = x.w.take();
+		expect(told(events)).to.deep.equal([
+			'202 CHANNEL_ERROR: Asset splice reached its HTLC quiescence deadline'
+		]);
+		expect(sent(events)).to.deep.equal([]);
 	});
 
 	it('tells a payment by its amount too', async () => {

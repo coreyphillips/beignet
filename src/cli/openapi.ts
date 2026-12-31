@@ -6641,7 +6641,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 									type: 'string',
 									enum: ['block', 'coin', 'package', 'fee', 'server', 'peer'],
 									description:
-										'block: the server has the close, and a block will take it. coin: to pay more it needs a confirmed coin that the wallet does not have. package: the server refuses the exit alone and takes no two transactions at once. fee: it is at the most that it may cost, and that is too little now. server: the server refuses it for another reason, or has not shown it yet. peer: nothing is sent yet. The time limit of a payment wants the channel closed, and that waits until the peer has spoken in this run'
+										'block: the server has the close, and a block will take it. coin: to pay more it needs a confirmed coin that the wallet does not have. package: the server refuses the exit alone and takes no two transactions at once. fee: it is at the most that it may cost, and that is too little now. server: the server refuses it for another reason, or has not shown it yet. peer: nothing is sent yet. The time limit of a payment wants the channel closed, now or within 6 blocks, and that waits until the peer has spoken in this run'
 								},
 								since: {
 									type: 'integer',

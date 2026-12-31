@@ -2,21 +2,27 @@
  * A final channel's exit for the time limit of a payment waits for the word of
  * the peer (#2434). The data here can be older than the peer's, as after a disk
  * was put back to an earlier day. The payment was settled long ago then, and
- * the exit is a commitment that this side has revoked since: with it the peer
- * takes everything. The peer's channel_reestablish tells, so until it was read
- * in this run the exit goes out only once its wait is over. The wait counts
- * from the block at which the exit was first wanted, and the store keeps that
+ * the exit is a commitment that this side has revoked since: sending it can
+ * cost the channel's whole balance. The peer's channel_reestablish tells, so
+ * until it was read in this run the exit goes out only once its wait is over.
+ * The wait begins WAITS_AHEAD blocks before the exit is due, so that a wallet
+ * that runs loses none of the blocks that its claim needs. It counts from the
+ * first block at which a run asks for the payment, and the store keeps that
  * block, so that short runs of an app add up.
  */
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalExitWait } from './final-exit-waits';
 
-/** The blocks that a payment waits which this side sent for itself: that costs nothing but time. */
+/** The blocks that a payment waits which no time limit binds: this side sent it for itself. */
 const OWN_PAYMENT = 144;
 /** The blocks that any other one waits. */
 const OTHER_PAYMENT = 6;
-/** With this many left to its time limit the exit goes out, though never at the block that first wants it. */
+/** So long before the exit is due the wait begins. */
+export const WAITS_AHEAD = OTHER_PAYMENT;
+/** With this many left to its time limit the exit goes out, after one block of the wait at least. */
 const LAST_BLOCKS = 12;
+/** With so few left that one block more is one too many for a claim, there is only the first minute. */
+const TOO_FEW = 2;
 /** What a peer that is online needs to speak after a start, and to settle after its word. */
 const PEER_MS = 60_000;
 /** A run that has checked nothing for so long was asleep: the peer has its time anew. */
@@ -32,6 +38,16 @@ export interface IFinalDeadlinePayment {
 	id: bigint;
 	paymentHash: Buffer;
 	cltvExpiry: number;
+}
+
+/** The block at which a wait ends that began at `from`. */
+function waitEnds(from: number, limit: number | null): number {
+	if (limit === null) return from + OWN_PAYMENT;
+	const left = limit - from;
+	return Math.max(
+		left > 0 && left <= TOO_FEW ? from : from + 1,
+		Math.min(from + OTHER_PAYMENT, limit - LAST_BLOCKS)
+	);
 }
 
 export class FinalDeadlineWaits {
@@ -111,22 +127,25 @@ export class FinalDeadlineWaits {
 		}
 	}
 
-	/** Whether the exit that `payment` wants at `tip` goes out now. */
-	goes(id: string, payment: IFinalDeadlinePayment, tip: number): boolean {
+	/**
+	 * Whether the exit that `payment` wants from block `due` on goes out at
+	 * `tip`. Asked for each payment from WAITS_AHEAD blocks before that on.
+	 */
+	goes(
+		id: string,
+		payment: IFinalDeadlinePayment,
+		due: number,
+		tip: number
+	): boolean {
 		const limit = this.on.limit(id, payment);
-		if (limit === undefined || this.hadTime(this.on.heard(id))) return true;
+		if (limit === undefined || this.hadTime(this.on.heard(id)))
+			return tip >= due;
 		const name = `${payment.offeredBy}/${payment.id}`;
 		const row = this.load().get(id) ?? {};
 		// A height above the tip is one of another chain, and counts anew.
-		const wanted = Math.min(row[name] ?? tip, tip);
-		if (wanted !== row[name]) this.save(id, { ...row, [name]: wanted });
-		const untilHeight =
-			limit === null
-				? wanted + OWN_PAYMENT
-				: Math.max(
-						wanted + 1,
-						Math.min(wanted + OTHER_PAYMENT, limit - LAST_BLOCKS)
-				  );
+		const from = Math.min(row[name] ?? tip, tip);
+		if (from !== row[name]) this.save(id, { ...row, [name]: from });
+		const untilHeight = Math.max(due, waitEnds(from, limit));
 		if (tip >= untilHeight && this.hadTime(this.awakeSince)) {
 			this.ended(id);
 			return true;

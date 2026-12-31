@@ -877,10 +877,8 @@ export const OUTGOING_CLTV_REJECT_DELTA = 3;
  * expiry with a fee coin ready. An incoming asset leg whose outgoing leg is
  * still unresolved goes to the chain INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER
  * blocks before its own expiry. Below about 33 blocks the second comes
- * first, and the incoming channel is closed for a forward that failed. Below
- * about 39 it does so where the outgoing peer has not spoken since the start,
- * for whose word the exit waits 6 blocks more (`FinalDeadlineWaits`). The hint
- * of a quote names 40, as lnd with tapd does.
+ * first, and the incoming channel is closed for a forward that failed. The
+ * hint of a quote names 40, as lnd with tapd does.
  */
 export const ASSET_FORWARD_MIN_CLTV_DELTA = 40;
 /**
@@ -25594,6 +25592,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			sentMsat: multiRoute.totalAmountMsat,
 			status: PaymentStatus.PENDING,
 			direction: PaymentDirection.OUTGOING,
+			...(maxCltvExpiryHeight !== undefined && { maxCltvExpiryHeight }),
 			createdAt: Date.now(),
 			...(metadata && {
 				metadata: { ...LightningNode.withoutPartKeys(metadata) }
@@ -47082,7 +47081,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * and `only` one after a read of its funding, since a start's first block
 	 * comes before any read. An `early` check leaves the peer the time
 	 * to settle that it has until the watcher's first recheck: it closes only
-	 * for a claim of this side with `FINAL_CLAIM_LAST_BLOCKS` blocks left.
+	 * for a claim of this side with `FINAL_CLAIM_LAST_BLOCKS` blocks left that
+	 * no longer waits for the word of the peer (`FinalDeadlineWaits`).
 	 */
 	private checkFinalDeadlines(
 		height: number,
@@ -50972,7 +50972,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	/**
 	 * With this many blocks left to a received HTLC's expiry, its claim does not
-	 * wait the minute that a start gives the peer to settle.
+	 * wait for the watcher's first recheck, a minute after a start. It waits for
+	 * the word of the peer all the same (`FinalDeadlineWaits`).
 	 */
 	private static readonly FINAL_CLAIM_LAST_BLOCKS = 6;
 

@@ -612,14 +612,20 @@ export class TestChain {
 	}
 
 	/**
-	 * Confirm the mempool in a new block and return its height. Given a
-	 * transaction, it is judged and taken into the mempool first.
+	 * Confirm the mempool, or what `takes` of it, in a new block and return its
+	 * height. Given a transaction, it is judged and taken into the mempool first.
 	 */
-	mine(tx?: bitcoin.Transaction, judge?: SpendJudge): number {
+	mine(
+		tx?: bitcoin.Transaction,
+		judge?: SpendJudge,
+		takes: (txid: string) => boolean = (): boolean => true
+	): number {
 		if (tx) this.admit(tx, judge);
 		this.height += 1;
 		const touched: string[] = [];
 		for (const [txid, entry] of this.mempool) {
+			if (!takes(txid)) continue;
+			this.mempool.delete(txid);
 			this.confirmed.set(txid, { tx: entry.tx, height: this.height });
 			for (const input of entry.tx.ins) {
 				const output = this.outputs.get(TestChain.outpoint(input));
@@ -631,7 +637,6 @@ export class TestChain {
 				touched.push(electrumScriptHash(out.script));
 			});
 		}
-		this.mempool.clear();
 		this.announce(touched, true);
 		return this.height;
 	}

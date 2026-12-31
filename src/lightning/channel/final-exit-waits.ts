@@ -13,7 +13,8 @@
  * at once. `fee`: the exit is at the most that it may cost, or that is not
  * enough for one that pays more. `server`: the server refuses it for another
  * reason, or has not shown it yet. `peer`: the time limit of a payment wants an
- * exit, which goes out once the peer has spoken, or at `untilHeight`.
+ * exit, now or within 6 blocks, which goes out once the peer has spoken, or at
+ * `untilHeight`.
  */
 export type FinalExitWait =
 	| 'block'
