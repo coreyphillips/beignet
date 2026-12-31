@@ -407,6 +407,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	 */
 	startReconnectMonitor(intervalMs = 30_000): void {
 		this.stopReconnectMonitor();
+		// It counts from the start that brought it here, not the ones before.
+		this._consecutiveFailures = 0;
 		const tick = async (): Promise<void> => {
 			// A stopped Electrum instance refuses every subscribe by design, and
 			// that refusal is not a server fault: counted, it drives

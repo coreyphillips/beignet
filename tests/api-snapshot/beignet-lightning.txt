@@ -1014,10 +1014,10 @@ method chain.ChainWatcher.readSpliceInputsNow(channelId: Buffer, spliceTxidDispl
 method chain.ChainWatcher.rearmAnnouncementTracking(channelId: Buffer, txidDisplayHex: string): void
 method chain.ChainWatcher.recheckAllWatches(): void
 method chain.ChainWatcher.removeWatchedFunding(channelId: Buffer): boolean
-get chain.ChainWatcher.running(): boolean
 method chain.ChainWatcher.setDestinationScript(destinationScript: Buffer): void
 method chain.ChainWatcher.spliceInputWatchesFor(channelId: Buffer): Array<{ spliceTxid: string; inputIndex: number; txid: string; vout: number; adopted?: true; }>
 method chain.ChainWatcher.start(): Promise<void>
+get chain.ChainWatcher.state(): 'stopped' | 'starting' | 'running'
 method chain.ChainWatcher.stop(): void
 method chain.ChainWatcher.unwatchPreSpliceSpend(channelId: Buffer, txid: string, outputIndex: number): boolean
 method chain.ChainWatcher.unwatchSpliceInputs(channelId: Buffer, spliceTxidDisplayHex?: string): void
