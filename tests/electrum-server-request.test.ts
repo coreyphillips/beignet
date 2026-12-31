@@ -33,11 +33,18 @@ const raw = (electrum: Electrum): IRawRequests =>
 class Server {
 	readonly requests: [string, unknown[]][] = [];
 	answers: Record<string, object | ((params: unknown[]) => object)> = {};
+	/** Connections that begin now are taken, and never answered. */
+	silent = false;
+	/** How often one of those said something. */
+	unanswered = 0;
 	private readonly sockets = new Set<net.Socket>();
 	private readonly listener = net.createServer((socket): void => {
 		this.sockets.add(socket);
 		let rest = '';
 		socket.on('error', (): void => undefined);
+		socket.on('close', () => this.sockets.delete(socket));
+		if (this.silent)
+			return void socket.on('data', (): void => void this.unanswered++);
 		socket.on('data', (chunk): void => {
 			const lines = (rest + chunk).split('\n');
 			rest = lines.pop()!;
@@ -71,6 +78,10 @@ class Server {
 		const given = this.answers[method];
 		const answer = typeof given === 'function' ? given(params) : given;
 		return { jsonrpc: '2.0', id, ...answer };
+	}
+
+	get connections(): number {
+		return this.sockets.size;
 	}
 
 	/** Every connection ends, as when a server goes down. */
@@ -345,5 +356,72 @@ describe('Electrum: one request to the connected server and to no other', functi
 		).to.equal('Electrum instance is disconnected.');
 		expect(server.requests).to.deep.equal([]);
 		expect(dialled).to.have.length(1);
+	});
+
+	describe('a server that takes the connection and never answers', () => {
+		/** Its dials end after `ms`, in place of half a minute. */
+		const impatient = (electrum: Electrum, ms = 300): Electrum => {
+			(electrum as unknown as { dialTimeoutMs: number }).dialTimeoutMs = ms;
+			return electrum;
+		};
+		const answer = async (electrum: Electrum): Promise<string> => {
+			const result = await electrum.connectToElectrum({});
+			return result.isErr() ? result.error.message : result.value;
+		};
+		const NONE = 'The Electrum server did not answer.';
+		const DONE = 'Connected to Electrum server.';
+
+		it('is given up, and connects once it answers', async () => {
+			const [server, at] = await newServer();
+			server.silent = true;
+			const electrum = impatient(newElectrum(at));
+			// Whoever asks meanwhile gets the same dial, and the same end.
+			expect(
+				await Promise.all([answer(electrum), answer(electrum)])
+			).to.deep.equal([NONE, NONE]);
+			expect(raw(electrum).connectedServer).to.equal('');
+			expect(server.connections, 'closed').to.equal(0);
+
+			server.silent = false;
+			expect(await answer(electrum)).to.equal(DONE);
+			expect(raw(electrum).connectedServer).to.equal(key(at));
+			// The dial that was given up takes nothing away later.
+			await new Promise((resolve) => setTimeout(resolve, 700));
+			server.answers['blockchain.x'] = { result: 'x' };
+			expect(
+				await raw(electrum).requestFromServer('blockchain.x', [])
+			).to.equal('x');
+			expect(dialled).to.deep.equal(Array(2).fill(`127.0.0.1:${at.tcp}`));
+		});
+
+		it('gives way to the next server of the wallet', async () => {
+			const [silent, first] = await newServer();
+			const [, second] = await newServer();
+			silent.silent = true;
+			const electrum = impatient(newElectrum(first));
+			electrum.servers = [first, second];
+			expect(await answer(electrum)).to.equal(DONE);
+			expect(raw(electrum).connectedServer).to.equal(key(second));
+			expect(dialled).to.deep.equal([
+				`127.0.0.1:${first.tcp}`,
+				`127.0.0.1:${second.tcp}`
+			]);
+		});
+
+		it('leaves the connection that another wallet of the process made meanwhile', async () => {
+			const [silent, first] = await newServer();
+			const [good, second] = await newServer();
+			silent.silent = true;
+			const waiting = answer(impatient(newElectrum(first), 600));
+			while (!silent.unanswered)
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			const other = await connected(second);
+			expect(await waiting).to.equal(NONE);
+			expect(raw(other).connectedServer).to.equal(key(second));
+			good.answers['blockchain.x'] = { result: 'x' };
+			expect(await raw(other).requestFromServer('blockchain.x', [])).to.equal(
+				'x'
+			);
+		});
 	});
 });

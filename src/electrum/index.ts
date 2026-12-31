@@ -306,6 +306,14 @@ const headerSubscribeGates: Map<EElectrumNetworks, Promise<void>> = new Map();
 const HEADER_SUBSCRIBE_GATE_MS = 30_000;
 
 /**
+ * How long one dial may take in all. It meets the same handshake, and every
+ * later connect of an instance joins the dial under way, so a server that took
+ * the connection and said nothing kept the wallet off every server for as long
+ * as that socket stayed open.
+ */
+const DIAL_TIMEOUT_MS = 30_000;
+
+/**
  * Networks whose shared client may still hold unwired subscriptions because a
  * restore failed.
  *
@@ -656,6 +664,8 @@ export class Electrum {
 	 *  before it, and when a history or UTXO listing is answered in part,
 	 *  since the failed part is left out rather than failing the listing. */
 	private _fullRefreshOwed = true;
+	/** Tests set a shorter one. */
+	private dialTimeoutMs = DIAL_TIMEOUT_MS;
 	/** When the server last answered a request without an error. */
 	private _answeredAt = 0;
 
@@ -926,15 +936,30 @@ export class Electrum {
 		if (this._disconnected) {
 			return { error: DISCONNECTED_ERROR, teardownRefused: true };
 		}
-		const startResponse = await electrum.start({
-			clientName: 'beignet',
-			protocolVersion: '1.4',
-			network: electrumNetwork,
-			net: this.net,
-			tls: this.tls,
-			customPeers: [server]
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const tooLong = new Promise<undefined>((resolve) => {
+			timer = setTimeout(() => resolve(undefined), this.dialTimeoutMs);
 		});
-		return { error: startResponse.error };
+		const startResponse = await Promise.race([
+			electrum.start({
+				clientName: 'beignet',
+				protocolVersion: '1.4',
+				network: electrumNetwork,
+				net: this.net,
+				tls: this.tls,
+				customPeers: [server]
+			}),
+			tooLong
+		]).finally(() => clearTimeout(timer));
+		if (startResponse) return { error: startResponse.error };
+		// The client this dial built is closed, and that is awaited: the end of a
+		// stop clears the network's client, which by then could be the next
+		// dial's. A peer here is another wallet's of this process, connected
+		// meanwhile, and stays.
+		if (!electrum.getConnectedPeer(electrumNetwork)?.host) {
+			await electrum.stop({ network: electrumNetwork });
+		}
+		return { error: 'The Electrum server did not answer.' };
 	}
 
 	/**
