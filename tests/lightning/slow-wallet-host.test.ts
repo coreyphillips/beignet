@@ -10,6 +10,9 @@
  * end it. The host here reads `currentLock()` first and last, as a wallet host
  * does.
  *
+ * The check itself waits for none of it: it ends once it has the chain's proof,
+ * so what a check sends again at each tip goes whatever the host does.
+ *
  * An asset splice and an opening run here; a conversion runs in
  * slow-wallet-host-conversion.test.ts. The chain watcher and the manager are the
  * engine's, on a clock that the test moves; the server is a tip and the block it
@@ -33,6 +36,7 @@ import {
 import { encodeSpliceLockedMessage } from '../../src/lightning/message/splice';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
 import { TwoExitBackend } from './helpers/conversion-two-exits';
+import { records } from './helpers/final-network';
 import {
 	LOCK_MOVED,
 	SLOW,
@@ -57,9 +61,11 @@ describe('A slow wallet host', function () {
 	let tip: number, listed: typeof HERE | undefined, spent: boolean;
 	/** How many of its next answers are errors: the coins of a script, a block's proof. */
 	let failing: number, unproved: number;
-	/** What its answers on the coins of a script wait for. */
-	let held: Promise<void> | undefined;
+	/** What its answers on the coins of a script wait for, and those on a block's proof. */
+	let held: Promise<void> | undefined, proving: Promise<void> | undefined;
 	let watched: { txid: string; index: number; depth: number };
+	/** What the wallet sent, each with the tip at which it did. */
+	let sent: { tip: number; txid: string }[];
 
 	/** A wallet's start: its manager and its watcher, over the store it has. */
 	const start = async (): Promise<void> => {
@@ -120,6 +126,7 @@ describe('A slow wallet host', function () {
 			_txid,
 			height
 		): Promise<IAssetSpliceAnchor> => {
+			await proving;
 			if (unproved) {
 				unproved--;
 				throw new Error('The server is busy');
@@ -129,6 +136,11 @@ describe('A slow wallet host', function () {
 				blockHash: listed!.block,
 				confirmations: tip - height + 1
 			};
+		};
+		const take = backend.broadcastTransaction.bind(backend);
+		backend.broadcastTransaction = async (hex): Promise<string> => {
+			sent.push({ tip, txid: Transaction.fromHex(hex).getId() });
+			return take(hex);
 		};
 		watcher = new ChainWatcher({ backend, channelManager: manager });
 		watcher.on('error', (error: Error): void => {
@@ -187,7 +199,8 @@ describe('A slow wallet host', function () {
 		listed = HERE;
 		spent = false;
 		failing = unproved = 0;
-		held = undefined;
+		held = proving = undefined;
+		sent = [];
 		host = new SlowHost();
 	});
 	afterEach(() => {
@@ -249,6 +262,13 @@ describe('A slow wallet host', function () {
 			);
 		const available = (): boolean =>
 			manager.isAssetSpliceFundingAvailable(f.id, txid);
+		/** Whether the channel takes payments on it. */
+		const open = (): boolean =>
+			(
+				manager as unknown as {
+					finalTransport: { hasDepth(id: string): boolean };
+				}
+			).finalTransport.hasDepth(f.id);
 
 		describe('that verifies the funding', () => {
 			beforeEach(async () => {
@@ -476,6 +496,178 @@ describe('A slow wallet host', function () {
 				}
 				expect(seconds, 'seconds it could pay').to.be.above(60);
 				expect(available()).to.equal(true);
+			});
+		});
+
+		describe('that never answers, or late', () => {
+			/** Longer than the test, and no more than a timer takes. */
+			const NEVER = 20 * 24 * 3600 * 1000;
+			let checked: number[];
+			beforeEach(() => {
+				// The rules under which a check sends an exit again.
+				records().turnOnMainnetRules(f.devices[0].store);
+				checked = [];
+			});
+			const begin = async (): Promise<void> => {
+				await start();
+				watcher.on('final:checked', (): void => {
+					checked.push(tip);
+				});
+			};
+			/** This side's exit of the splice's funding, asked for now. */
+			const exit = (): string => {
+				const result = manager.forceClose(
+					Buffer.from(f.id, 'hex'),
+					Buffer.concat([Buffer.of(0, 20), Buffer.alloc(20, 7)])
+				);
+				expect(result.error).to.equal(undefined);
+				const [action] = result.actions as { tx: Buffer }[];
+				return Transaction.fromBuffer(action.tx).getId();
+			};
+			/** The tips at which it went to the server. */
+			const tipsOf = (id: string): number[] => [
+				...new Set(sent.filter((s) => s.txid === id).map((s) => s.tip))
+			];
+			/** Blocks ten minutes apart, the first in ten minutes. */
+			const blocksCome = async (count: number): Promise<number[]> => {
+				const tips = [];
+				for (let n = 0; n < count; n++) {
+					await host.until(host.seconds + 600);
+					await block(true);
+					tips.push(tip);
+				}
+				return tips;
+			};
+
+			it('has an exit of the funding sent again at every tip', async () => {
+				await begin();
+				const id = exit();
+				await tick();
+				host.takes = { verify: NEVER };
+				const first = tip;
+				expect(tipsOf(id)).to.deep.equal([first]);
+				const tips = await blocksCome(5);
+				expect(tipsOf(id)).to.deep.equal([first, ...tips]);
+			});
+
+			it('has a close by force taken after a start, and its exit sent at every tip', async () => {
+				host.takes = { verify: NEVER };
+				await begin();
+				const id = exit();
+				await tick();
+				const first = tip;
+				const tips = await blocksCome(5);
+				expect(tipsOf(id)).to.deep.equal([first, ...tips]);
+				expect(rows(), 'without its answer').to.deep.equal([]);
+			});
+
+			it('has a check end at every tip while it takes an import back', async () => {
+				await begin();
+				await peerLock();
+				await tick();
+				expect(rows()).to.deep.equal(['local', 'peer', 'adopt', 'imported']);
+				host.takes = { retract: NEVER };
+				listed = UNMINED;
+				checked = [];
+				const tips = await blocksCome(4);
+				expect(rows().slice(-1)).to.deep.equal(['reconcile']);
+				expect([...new Set(checked)]).to.include.members(tips);
+				expect(open()).to.equal(false);
+			});
+
+			it('that answers after two blocks has the splice adopted once, though each check ended before it', async () => {
+				host.takes = { verify: 1300 * 1000 };
+				await begin();
+				void peerLock();
+				const tips = await blocksCome(2);
+				expect(rows(), 'before its answer').to.deep.equal(['peer']);
+				expect([...new Set(checked)]).to.include.members(tips);
+				await host.until(1320);
+				expect(rows()).to.deep.equal(['peer', 'local', 'adopt', 'imported']);
+				await blocksCome(3);
+				expect(rows()).to.deep.equal(['peer', 'local', 'adopt', 'imported']);
+				expect(host.times('import')).to.deep.equal([1300]);
+				expect(reports).to.deep.equal([]);
+			});
+
+			it('opens the channel for payments with its answer, not with the next check', async () => {
+				await begin();
+				await peerLock();
+				await tick();
+				expect(open()).to.equal(true);
+				host.takes = { verify: SLOW };
+				const at = host.seconds;
+				await restart();
+				await host.until(at + 185);
+				expect(open(), 'before its answer').to.equal(false);
+				await host.until(at + 192);
+				expect(open()).to.equal(true);
+			});
+
+			it('closes the channel for payments with its refusal', async () => {
+				await begin();
+				await peerLock();
+				await tick();
+				host.takes = { verify: 20 * 1000 };
+				host.refuses = { verify: 'The proof does not verify' };
+				await host.until(host.seconds + 65);
+				expect(open(), 'before its refusal').to.equal(true);
+				await host.until(host.seconds + 20);
+				expect(open()).to.equal(false);
+				expect(reports).to.deep.equal(['The proof does not verify']);
+			});
+
+			it('counts as a check that runs until its answer, so a new splice waits for it', async () => {
+				const runs = (): boolean =>
+					(
+						manager as unknown as {
+							finalFundingChecks: Map<string, () => boolean>;
+						}
+					).finalFundingChecks.get(`${f.id}/${txid}:${watched.index}`)?.() ===
+					true;
+				await begin();
+				await host.until(host.seconds + 65);
+				expect(runs(), 'a quick host').to.equal(false);
+				host.takes = { verify: 20 * 1000 };
+				await host.until(host.seconds + 60);
+				expect(runs()).to.equal(true);
+				await host.until(host.seconds + 20);
+				expect(runs()).to.equal(false);
+			});
+
+			it('says nothing of the funding with an answer that comes once that has left its block', async () => {
+				host.takes = { verify: SLOW };
+				await begin();
+				const told: string[] = [];
+				for (const event of ['funding:confirmed', 'funding:depth-lost'])
+					watcher.on(event, (): void => {
+						told.push(event);
+					});
+				await host.until(100);
+				await block(false, UNMINED);
+				await host.until(400);
+				expect(host.ends('verify', blocks)).to.deep.equal(['0 here: answered']);
+				expect(told).to.deep.equal(['funding:depth-lost']);
+			});
+
+			it('has a check run until the server proves the block, which says nothing once the funding has left that', async () => {
+				let serve!: () => void;
+				proving = new Promise<void>((resolve): void => {
+					serve = resolve;
+				});
+				await begin();
+				const told: string[] = [];
+				watcher.on('funding:confirmed', (): void => {
+					told.push('funding:confirmed');
+				});
+				await host.until(30);
+				expect(checked, 'before the proof').to.deep.equal([]);
+				await block(false, UNMINED);
+				expect(checked).to.deep.equal([tip]);
+				serve();
+				await tick();
+				expect(checked).to.deep.equal([tip]);
+				expect(told).to.deep.equal([]);
 			});
 		});
 
