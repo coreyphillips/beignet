@@ -726,7 +726,9 @@ export class AssetSpliceConfirmationCoordinator {
 		/** What a scan read. Absent when its sample is proved again. */
 		unspent?: boolean,
 		/** The chain watcher's tip (#2417). Absent, the highest seen. */
-		seenAt?: number
+		seenAt?: number,
+		/** Told once the chain's part is read, before a wait for the wallet host. */
+		proved?: () => void
 	): Promise<void> {
 		const e = this.entries.get(key(id, txid));
 		if (!e || !current()) return;
@@ -756,6 +758,8 @@ export class AssetSpliceConfirmationCoordinator {
 		if (!e.sample) {
 			if (this.absenceCounts(e, tip, lower)) await e.lock.observe(null);
 			if (!fresh()) return;
+			// The host has something to take back of an adopted splice only.
+			if (e.lock.state().adopted) proved?.();
 			await this.settled(e, ticket);
 			if (
 				(height === 0 || height === -1) &&
@@ -836,6 +840,7 @@ export class AssetSpliceConfirmationCoordinator {
 			e.verified = undefined;
 			return;
 		}
+		proved?.();
 		try {
 			await e.lock.observe(anchor).catch((error): never => {
 				if (fresh()) e.verified = undefined;

@@ -598,7 +598,7 @@ export interface IChainWatcherChannelManager {
 	suspendAssetSpliceFunding?(id: string, txid: string): void;
 	/** Takes the watcher's spend check, or none (ChannelManager.setSpendCheck). */
 	setSpendCheck?(check: SpendCheck | undefined): void;
-	/** `unspent`: this scan found the splice's output unspent. `tip` is the watcher's (#2417). */
+	/** `unspent`: this scan found the splice's output unspent. `tip` is the watcher's (#2417). `proved` is told once the chain's part is read; what is left waits for the wallet host. */
 	observeAssetSpliceFunding?(
 		id: string,
 		txid: string,
@@ -607,7 +607,8 @@ export interface IChainWatcherChannelManager {
 		current: () => boolean,
 		proveMempoolParent?: AssetSpliceParentLookup,
 		unspent?: boolean,
-		tip?: number
+		tip?: number,
+		proved?: () => void
 	): Promise<void>;
 	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
 	hasConversionLock?(id: string, txid: string): boolean;
@@ -4153,8 +4154,9 @@ export class ChainWatcher extends EventEmitter {
 				}
 			);
 		};
+		let left: { host?: Promise<void> } | void = undefined;
 		try {
-			await this.readFinalFundingDepth(
+			left = await this.readFinalFundingDepth(
 				key,
 				watched,
 				generation,
@@ -4164,7 +4166,7 @@ export class ChainWatcher extends EventEmitter {
 				finish
 			);
 		} finally {
-			finish?.();
+			if (!left?.host) finish?.();
 			await spendScan;
 			if (current()) {
 				read.ended = true;
@@ -4176,6 +4178,7 @@ export class ChainWatcher extends EventEmitter {
 				this.finalFundingChecked(watched.channelId);
 			}
 		}
+		await left?.host;
 	}
 
 	/**
@@ -4262,6 +4265,11 @@ export class ChainWatcher extends EventEmitter {
 		return undefined;
 	}
 
+	/**
+	 * Reads a final funding and reports what the chain shows of it. The wallet
+	 * host can need longer than a block for an asset splice, so what waits for
+	 * it is left as `host`: a check ends without it.
+	 */
 	private async readFinalFundingDepth(
 		key: string,
 		watched: IWatchedFunding,
@@ -4270,7 +4278,10 @@ export class ChainWatcher extends EventEmitter {
 		current: () => boolean,
 		startSpendScan: (listError?: unknown) => void,
 		finish?: () => void
-	): Promise<void> {
+	): Promise<{ host?: Promise<void> } | void> {
+		const fresh = (): boolean =>
+			current() && tipObservation === this.tipObservation;
+		const left: { host?: Promise<void> } = {};
 		let coins;
 		try {
 			if (!this.backend.listUnspent)
@@ -4395,8 +4406,6 @@ export class ChainWatcher extends EventEmitter {
 			}
 			if (conversion) {
 				const prove = this.backend.getAssetSpliceInclusion;
-				const fresh = (): boolean =>
-					current() && tipObservation === this.tipObservation;
 				// The lock's observation, and the host's verify in it, run on the
 				// lock's per-entry chain: the watcher never waits on them, so a
 				// host that does not answer holds no check of any watch (#2151
@@ -4423,49 +4432,56 @@ export class ChainWatcher extends EventEmitter {
 			} else if (splice) {
 				const prove = this.backend.getAssetSpliceInclusion;
 				if (prove) {
-					const fresh = (): boolean =>
-						current() && tipObservation === this.tipObservation;
-					try {
-						await this.channelManager.observeAssetSpliceFunding?.(
-							id,
-							watched.txid,
-							height,
-							(h, recovery): Promise<IAssetSpliceAnchor> =>
-								prove
-									.call(this.backend, watched.txid, h, recovery)
-									.then((anchor): IAssetSpliceAnchor => {
-										// An answer ends a run of unanswered reads (#2383).
-										watched.unansweredReads = undefined;
-										return anchor;
-									}),
-							fresh,
-							mempoolCandidate
-								? (parent, recovery): Promise<boolean> =>
-										this.proveMempoolSpliceParent(
-											watched.txid,
-											parent,
-											recovery,
-											fresh,
-											(): void => {
-												// An answer ends a run of unanswered reads (#2383).
-												watched.unansweredReads = undefined;
-											}
-										)
-								: undefined,
-							!!funding,
-							this.currentBlockHeight
-						);
-					} catch (error) {
-						finish?.();
-						// A read the server answered with an error is asked again
-						// at the next block, and reported only once it fails that
-						// many current checks in a row (#2383).
-						if (
-							current() &&
-							this.reportedSpliceFailure(watched, error, fresh())
-						)
-							this.emitError(error as Error);
-					}
+					const observe = async (proved: () => void): Promise<void> => {
+						try {
+							await this.channelManager.observeAssetSpliceFunding?.(
+								id,
+								watched.txid,
+								height,
+								(h, recovery): Promise<IAssetSpliceAnchor> =>
+									prove
+										.call(this.backend, watched.txid, h, recovery)
+										.then((anchor): IAssetSpliceAnchor => {
+											// An answer ends a run of unanswered reads (#2383).
+											watched.unansweredReads = undefined;
+											return anchor;
+										}),
+								fresh,
+								mempoolCandidate
+									? (parent, recovery): Promise<boolean> =>
+											this.proveMempoolSpliceParent(
+												watched.txid,
+												parent,
+												recovery,
+												fresh,
+												(): void => {
+													// An answer ends a run of unanswered reads (#2383).
+													watched.unansweredReads = undefined;
+												}
+											)
+									: undefined,
+								!!funding,
+								this.currentBlockHeight,
+								proved
+							);
+						} catch (error) {
+							finish?.();
+							// A read the server answered with an error is asked again
+							// at the next block, and reported only once it fails that
+							// many current checks in a row (#2383).
+							if (
+								current() &&
+								this.reportedSpliceFailure(watched, error, fresh())
+							)
+								this.emitError(error as Error);
+						}
+					};
+					await new Promise<void>((proved): void => {
+						left.host = observe(proved).then((): void => {
+							left.host = undefined;
+							proved();
+						});
+					});
 					if (!fresh()) return;
 				}
 			} else
@@ -4517,15 +4533,28 @@ export class ChainWatcher extends EventEmitter {
 		)
 			? undefined
 			: funding?.height;
-		this.channelManager.observeFinalFunding?.(
-			id,
-			watched.txid,
-			height,
-			parentAtDepth
-		);
-		this.setFinalFundingDepth(watched, height ?? 0);
+		const report = (): void => {
+			this.channelManager.observeFinalFunding?.(
+				id,
+				watched.txid,
+				height,
+				parentAtDepth
+			);
+			this.setFinalFundingDepth(watched, height ?? 0);
+		};
+		report();
 		if (!funding && !splice && !conversion)
 			await this.checkFinalSpend(watched, generation, key);
+		return {
+			// Its answer opens the channel for payments or closes it, so the same
+			// is reported again while no newer check has read the funding.
+			host: left.host
+				?.then((): void => {
+					if (fresh()) report();
+				})
+				.catch((error): void => this.emitError(error as Error))
+				.then(finish)
+		};
 	}
 
 	/**
