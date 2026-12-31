@@ -146,6 +146,7 @@ describe('Routed asset payments: a forward into a channel whose adopted splice i
 				config: { finalOpening: { storage: Record<string, unknown> } };
 				assetConversion: object;
 				assetUpdates: object;
+				finalTransport: object;
 				finalObservedClose: Map<string, unknown>;
 				suspendAssetSpliceFunding(id: string, txid: string): void;
 			};
@@ -178,7 +179,17 @@ describe('Routed asset payments: a forward into a channel whose adopted splice i
 						active: { ...x.active, minimumDepth: 1_000 }
 					}))
 				],
-				['no splice adopted', info((): object => ({ active: undefined }))],
+				[
+					// Then the channel stands on its opening.
+					'no splice adopted, and an opening below its depth',
+					(): Undo => {
+						const undo = [
+							info((): object => ({ active: undefined }))(),
+							replace(manager.finalTransport, 'hasDepth', (): boolean => false)
+						];
+						return (): void => undo.forEach((each): void => each());
+					}
+				],
 				[
 					'a conversion in progress',
 					(): Undo =>
