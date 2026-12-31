@@ -1061,7 +1061,8 @@ export class WalletFundingProvider implements IFundingProvider {
 	/**
 	 * #2187 Step 6c1 (3.3 with v1.1 MUST-3): lift a pledge the rule no
 	 * longer names, only one this provider placed that nothing else names.
-	 * False when the wallet refused, so the next read retries it.
+	 * False when the wallet refused or a read of what is owed failed, so the
+	 * next read retries it.
 	 */
 	private async releaseSponsorPledge(
 		key: string,
@@ -1071,16 +1072,16 @@ export class WalletFundingProvider implements IFundingProvider {
 		const sep = key.lastIndexOf(':');
 		const txid = key.slice(0, sep),
 			vout = Number(key.slice(sep + 1));
-		if (
-			!this.pledged.has(key) ||
-			!this.ownedFreezes.has(key) ||
-			held.has(key) ||
-			final.has(key) ||
-			owed?.().has(key) ||
-			this.fixedOutputFeePool?.isReserved(txid, vout)
-		)
-			return true;
 		try {
+			if (
+				!this.pledged.has(key) ||
+				!this.ownedFreezes.has(key) ||
+				held.has(key) ||
+				final.has(key) ||
+				owed?.().has(key) ||
+				this.fixedOutputFeePool?.isReserved(txid, vout)
+			)
+				return true;
 			return await this.endHold(txid, vout);
 		} catch {
 			return false;

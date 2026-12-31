@@ -5,6 +5,8 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
+import { TestChain, TestChainBackend } from './helpers/auxiliary-chain';
+import { chainWallet } from './helpers/auxiliary-fee-wallet';
 
 /** A transaction that spends coin `n`. */
 const of = (n: number): { txid: Buffer; txHex: string } => {
@@ -78,5 +80,36 @@ describe('The coins that a node may still need', () => {
 			...renewed,
 			...[11, 12, 13, 14, 15, 16].map(coin)
 		]);
+	});
+
+	it('keep no other coin from a claim while they cannot be read', async () => {
+		const chain = new TestChain();
+		const { wallet, attach, fund, provider } = chainWallet(chain, 'owed');
+		attach(new TestChainBackend(chain));
+		const [held, free] = [5_000, 60_000].map((sat) => fund(sat).getId());
+		const coins = provider();
+		const set = (): string[] => wallet.listFrozenUtxos!().map((u) => u.tx_hash);
+		let names = [held + ':0'];
+		let fails = true;
+		coins.keepSponsorCoins(() => ({
+			held: new Set(names),
+			spends: 0,
+			coinSatoshis: 0n,
+			owed: (): Set<string> => {
+				if (fails) throw new Error('the disk fails');
+				return new Set();
+			}
+		}));
+		await coins.renewFinalOpeningPledges();
+		expect(set()).to.deep.equal([held]);
+		names = [];
+		const { inputs } = await coins.selectFeeBumpInputs(2_000n, 2_500);
+		expect(
+			inputs.map(({ prevTx }) => Transaction.fromBuffer(prevTx).getId())
+		).to.deep.equal([free]);
+		expect(set()).to.have.members([held, free]);
+		fails = false;
+		await coins.renewFinalOpeningPledges();
+		expect(set()).to.deep.equal([free]);
 	});
 });
