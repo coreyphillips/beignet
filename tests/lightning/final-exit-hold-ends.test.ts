@@ -350,6 +350,32 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 				expect(frozen(w)).to.deep.equal(held);
 			});
 
+		it('are not let go in between where a read of what is owed has failed', async () => {
+			const { w, held } = await owned(funding, [200_000, 150_000]);
+			await shown(w, w.peers, THEIRS);
+			const { wallet } = w.fees;
+			const unfreeze = wallet.unfreezeUtxoIfTagged!.bind(wallet);
+			const letGo: string[] = [];
+			wallet.unfreezeUtxoIfTagged = (coin): ReturnType<typeof unfreeze> => {
+				letGo.push(coin.txid + ':' + coin.index);
+				return unfreeze(coin);
+			};
+			let fails = true;
+			Object.assign(w.started!.node, {
+				swapLedger: {
+					unresolved: (): [] => {
+						if (fails) throw new Error('the disk fails');
+						return [];
+					}
+				}
+			});
+			await w.block();
+			fails = false;
+			await w.block();
+			expect(letGo).to.not.include(held[0]);
+			expect(frozen(w)).to.include.members(held);
+		});
+
 		for (const [name, by] of [
 			['a signed funding', funding],
 			['a final opening', opening],
