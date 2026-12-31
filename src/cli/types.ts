@@ -260,7 +260,7 @@ export interface CloseStatus {
 	 */
 	fundsAvailableHeight?: number;
 	/**
-	 * Of a final channel only, as the two below: the transaction that closed it
+	 * Of a final channel only, as the three below: the transaction that closed it
 	 * is an asset channel's. The row's own `auxiliary` is the channel's current
 	 * type, and a close in the middle of a switch can be of the other one.
 	 */
@@ -268,10 +268,16 @@ export interface CloseStatus {
 	/**
 	 * The outputs of the close that are this wallet's, or may become it, each at
 	 * the place where it is now. One that the peer took in a block is not in the
-	 * list any more. Absent before the close is seen, and where this wallet has
-	 * no data of the transaction.
+	 * list any more. Absent before the close is seen, and where this wallet
+	 * cannot tell what is on it.
 	 */
 	outputs?: IFinalCloseOutput[];
+	/**
+	 * How many payments were open on the close, at least, that this wallet's
+	 * older data cannot tell (`localDataLoss`). Nothing looks after them. Absent
+	 * where there is none.
+	 */
+	unknownPayments?: number;
 	/**
 	 * Always there on a final channel, and absent on every other: nothing more
 	 * is to come of the close. True once every output is settled and 6 blocks
@@ -400,11 +406,15 @@ export interface ChannelInfo {
 	 * from the request for this side's exit, or from the peer's commitment in
 	 * the mempool, until a block has the close. `since` is in ms since the
 	 * epoch, of this run. docs/CLOSING-ON-CHAIN.md says what each word means
-	 * for a person.
+	 * for a person. `peer`, under any rules and before anything is sent: the
+	 * time limit of a payment wants the channel closed, now or within 6 blocks,
+	 * which waits until the peer has spoken in this run, and happens at the
+	 * block `untilHeight` without its word.
 	 */
 	exit?: {
-		waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server';
+		waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server' | 'peer';
 		since: number;
+		untilHeight?: number;
 	};
 	/**
 	 * Under mainnet's rules, since when (ms since the epoch, of this run) no
@@ -412,6 +422,14 @@ export interface ChannelInfo {
 	 * and once a block has the close.
 	 */
 	fundingUnreadSince?: number;
+	/**
+	 * This node's data of a final channel is older than its peer's, as after a
+	 * disk was put back to an earlier day (#2434). It signs nothing more on the
+	 * channel, and only the peer can close it. The two balances are not known:
+	 * they read 0. It stays after the close, whose `closeStatus.outputs` say
+	 * what comes home.
+	 */
+	localDataLoss?: true;
 	/**
 	 * Neither mempool nor chain can account for the funding, so the channel is
 	 * quarantined: no new HTLCs, no router edge, no routing hint. Reversible
@@ -1107,8 +1125,9 @@ export interface BalanceInfo {
 	 */
 	total: number;
 	/**
-	 * Sats in payments under way, also those that were open in a final channel
-	 * when it closed, until they are decided.
+	 * Sats in payments under way, also in those of a final asset channel, and
+	 * in those that were open in a final channel when it closed, until they are
+	 * decided.
 	 */
 	unsettledSats?: number;
 	/**
@@ -1133,9 +1152,9 @@ export interface BalanceInfo {
 	/**
 	 * The sats on this wallet's side of its asset channels that are closing:
 	 * shutting down, negotiating a close, or force closed with its balance
-	 * output not yet spent in a block. Present only while it has one. A
-	 * closing asset channel is in no other figure: not `assetChannelSats`,
-	 * which counts those that are not closing, and not
+	 * output not yet spent in a block. Present only while it has one. The
+	 * balance of a closing asset channel is in no other figure: not
+	 * `assetChannelSats`, which counts those that are not closing, and not
 	 * `pendingCloseBalanceSats`, since
 	 * this bitcoin does not come back to the wallet but stays under the asset
 	 * outputs the close or the sweep pays. In neither `lightning` nor
@@ -1159,6 +1178,13 @@ export interface BalanceInfo {
 	 * splice moved.
 	 */
 	conflictedIncludesSplice?: true;
+	/**
+	 * How many channels have a balance of this wallet that is not known, and
+	 * that no figure counts: `localDataLoss`, or an asset channel whose splice a
+	 * reorganisation took back, until the close is seen and its outputs are
+	 * told. Present only while there is one.
+	 */
+	unknownBalanceChannels?: number;
 }
 
 export interface OfferInfo {

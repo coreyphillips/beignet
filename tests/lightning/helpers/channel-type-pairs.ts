@@ -70,6 +70,23 @@ export function scratch(prefix: string): {
 }
 export type Scratch = ReturnType<typeof scratch>;
 
+/** Keep what is on disk of a wallet. What it returns closes the wallet and puts that back. */
+export function keepFile(store: SqliteStorage): (now: SqliteStorage) => void {
+	const { name } = (store as unknown as { db: { name: string } }).db;
+	const dir = path.dirname(name);
+	const each = (): string[] =>
+		fs
+			.readdirSync(dir)
+			.filter((file) => file.startsWith(path.basename(name)))
+			.map((file) => path.join(dir, file));
+	const kept = new Map(each().map((file) => [file, fs.readFileSync(file)]));
+	return (now): void => {
+		now.close();
+		for (const file of each()) if (!kept.has(file)) fs.unlinkSync(file);
+		for (const [file, bytes] of kept) fs.writeFileSync(file, bytes);
+	};
+}
+
 export interface IAssetTypePair {
 	p: ReturnType<typeof setupAssetSplicePeerTransport>;
 	id: string;

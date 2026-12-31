@@ -1,8 +1,8 @@
 # Closing on the chain when blocks are expensive
 
-A channel's way out is a transaction that both sides signed before anybody needed it. Its fee was fixed then, and blocks may cost more when it goes out. This document says what the node does about that, what it may cost, and what an app can tell a person who waits. Its last part says where the money is once the close is there, and when everything is over.
+A channel's way out is a transaction that both sides signed before anybody needed it. Its fee was fixed then, and blocks may cost more when it goes out. This document says what the node does about that, what it may cost, and what an app can tell a person who waits. After that it says where the money is once the close is there, when everything is over, and what is different where the data here is older than the peer's.
 
-It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, and `exit` and `fundingUnreadSince` are absent. The last part holds for every final channel.
+It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, `fundingUnreadSince` is absent, and the only word of `exit` is `peer`. The rest holds for every final channel.
 
 ## What the node does by itself
 
@@ -51,7 +51,7 @@ On an asset channel the child shares one sum with all claims: 25,000 sats, and 1
 
 ### `exit`
 
-`exit.waitsFor` says what the way out waits for now, and `exit.since` since when, in ms since the epoch. The field is there from the request for the exit on, or from when the server has the peer's commitment, until a block has the close.
+`exit.waitsFor` says what the way out waits for now, and `exit.since` since when, in ms since the epoch. The field is there from the request for the exit on, or from when the server has the peer's commitment, until a block has the close. The word `peer` comes before all that.
 
 | Word | What it means | What a person can do |
 |---|---|---|
@@ -60,6 +60,7 @@ On an asset channel the child shares one sum with all claims: 25,000 sats, and 1
 | `package` | The server refuses the exit alone, and takes no two transactions at once. | Wait until blocks cost less, or connect the wallet to a server that takes packages. |
 | `fee` | The exit is at the most that it may cost, and blocks cost more now. | Wait until they cost less. The node tries at each block. |
 | `server` | The server refuses the exit for another reason, or has not shown it yet. The log has the reason. | Wait for the next block. If it stays so, look at the server, or use another one. |
+| `peer` | Nothing is sent yet. The time limit of a payment wants the channel closed, and the node waits for [the word of the peer](#before-the-peer-has-spoken). It closes without it at the block `exit.untilHeight`. The word is there up to 6 blocks before the close is due. | Nothing. Keep the wallet online, so that the peer can connect. |
 
 A word can change back. `block` becomes `server` when the server had the transaction and has it no more, and the node sends it again.
 
@@ -79,7 +80,7 @@ A final channel has three more fields there.
 
 ### `closeStatus.outputs`
 
-The outputs of the close that are this side's, or may become it, each at the place where it is now. A payment that this side claims with a second transaction moves on to the output of that one. What the peer took in a block is not in the list any more. The list is absent until the close is seen, and where this side has no data of the transaction.
+The outputs of the close that are this side's, or may become it, each at the place where it is now. A payment that this side claims with a second transaction moves on to the output of that one. What the peer took in a block is not in the list any more. The list is absent until the close is seen, and where this side cannot tell what is on it.
 
 | Field | What it says |
 |---|---|
@@ -108,7 +109,7 @@ True once nothing more is to come: every output is settled, and all of it is 6 b
 
 A reorganisation takes it back, and so does the preimage of a payment that this side did not have when the payment expired. `resolution` is `resolved` once all of it is 100 blocks deep. A server that does not answer changes neither.
 
-It is `false` as long as the node does not know that. That is for good after a close that this side has no data of, and after this side closed with a state that it had given up, which the node does not claim. Nor does the node follow the close of a plain channel that makes no payments, in a wallet that has neither `--final-commitment-updates` nor `--asset-conversion`.
+It is `false` as long as the node does not know that. That is for good after a close whose outputs this side cannot tell, and after this side closed with a state that it had given up, which the node does not claim. Nor does the node follow the close of a plain channel that makes no payments, in a wallet that has neither `--final-commitment-updates` nor `--asset-conversion`.
 
 ### `closeStatus.auxiliary`
 
@@ -128,7 +129,55 @@ From the moment the node has seen the close, each sat of this side is in one fig
 
 Bitcoin is home once the wallet's history has the transaction that brings it, which can be before a block has that. So the coin of an agreed close counts as `onchain` from the mempool on, whichever side's version it is. The sats under units leave the figure once a block has their payout and the wallet host has it: they stay under the units.
 
-The figures go by the transaction that closed the channel, and not by the channel's type now. Until the node has seen it, the channel's balance is in the first or the second figure, by its type. The payments of a plain channel are in the third by then, and those of an asset channel in none.
+The figures go by the transaction that closed the channel, and not by the channel's type now. Until the node has seen it, the channel's balance is in the first or the second figure, by its type, and its payments under way are in the third.
+
+## When the data here is older than the peer's
+
+A disk or a virtual machine that is put back to an earlier day brings a wallet back whose channels have gone on since. Any state that this side could close with may be one that it has given up, and sending that can cost the channel's whole balance. So the node sends nothing more on such a channel. It refuses a force close, a payment, a splice and a close with the peer.
+
+One of two things has to prove it. A word of the peer alone does not:
+
+- The peer shows, when it connects, a secret that only this side can have given it.
+- The chain has a commitment that both sides have signed and that the data here does not have.
+
+From then on the channel's row has `localDataLoss: true`, for good.
+
+### Before the peer has spoken
+
+The node closes a channel by itself where a payment is still open at its time limit. An older copy can have such a payment that was settled long ago, and it cannot know that before the peer has said how far the channel is. So a close of this kind waits until the peer has connected in this run of the node, and one minute more, in which it can settle the payment.
+
+If the peer stays away, the node closes without its word, in a run that has lasted for a minute, since a peer that is online needs some seconds to connect. The wait begins 6 blocks before the close is due, so where it is 6 blocks long a node that runs all the time closes no later by it. The blocks count from the first one at which a run sees the payment that near, over all runs:
+
+| The payment | The close waits at most |
+|---|---|
+| Sent by this wallet for itself | 144 blocks, about a day |
+| Sent by this wallet with a ceiling for its time limit (`cltvLimit`), as for a swap | 6 blocks, or until 12 are left before the ceiling |
+| To this wallet, or forwarded by it | 6 blocks, or until 12 are left before the money could be lost |
+
+With 12 or fewer left when a run begins it is one block, and with 1 or 2 left only the minute. An app that runs for minutes at a time can need one run more for its close. Where the peer stays away and few blocks are left, its claim can then come some blocks too late, so keep the app open while `exit.waitsFor` is `peer`.
+
+A close that a person asks for does not wait. On a copy that is older than the peer's it can lose the channel's money, so let the peer connect first if a backup was put back.
+
+A virtual machine that is put back together with its memory goes on in the same run of the node, and there the peer has spoken already. Restart the node right after that.
+
+### Until the peer closes
+
+`state` is `ERRORED`. The two balances are not known. They read 0, and `unknownBalanceChannels` of `GET /balance` counts the channel, so that an app can say that a figure is missing.
+
+Only the peer can close the channel. The node tells it at each connection how far the data here is, and a peer that runs beignet closes a bitcoin channel by itself then. It does not do so for an asset channel: ask the one who runs it. For a person: "This wallet is an older copy. The other side has to close this channel. Your money comes back after that."
+
+### Once it has closed
+
+`closeStatus` is there as after any other close, and what is this side's comes home in the same way:
+
+| On the close | What becomes of it |
+|---|---|
+| This side's balance, in bitcoin alone | It comes home. |
+| On a bitcoin channel, a payment that the data here has | It is claimed, or taken back once it has expired, if the peer connected before it closed. |
+| Any other payment | Nothing looks after it. `closeStatus.unknownPayments` says how many there are, at least. |
+| This side's balance with units of an asset | It stays where it is, and so do the sats under it. `closeStatus.outputs` is absent, and the balance goes on being unknown. |
+
+`closeStatus.over` speaks of what is in `outputs`. It says nothing of `unknownPayments`.
 
 ## In the log
 
@@ -136,7 +185,7 @@ The figures go by the transaction that closed the channel, and not by the channe
 
 | Line | When |
 |---|---|
-| `final_exit_waits` | At each change of the word, with the reason the server or the wallet gave. `waitsFor` is `null` once a block has the close. |
+| `final_exit_waits` | At each change of the word, with the reason the server or the wallet gave. `waitsFor` is `null` once a block has the close, and once the wait for the peer is over. |
 | `final_funding_unread` | The server has no answer for a funding. |
 | `final_funding_read` | It has one again. |
 | `coins_held_unproven` | The server does not have a funding that coins wait for, and the wallet cannot tell whether something else has spent for good what that funding needs. Either nothing proves the block that has such a spend, or a read has failed at three blocks in a row. With the reason. The coins stay set aside. Once for each funding. |

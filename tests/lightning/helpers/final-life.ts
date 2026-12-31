@@ -2,7 +2,8 @@
  * The whole life of a generation 6 wallet's channels, in parts, on the
  * fixtures' network (final-network.ts): opened over the wire, paid both ways,
  * spliced, converted both ways, restarted, repaired, closed together, and
- * claimed from every commitment. A fake chain judges each exit and claim.
+ * claimed from every commitment, also with data that is older than it. A fake
+ * chain judges each exit and claim.
  *
  * Every part runs while a key of another network's coin type throws. A new
  * call for a key that no part reaches fails the last check: extend a part.
@@ -46,6 +47,7 @@ import type {
 import { createTaprootFundingScript } from '../../../src/lightning/script/funding-taproot';
 import type { FinalFundingWitnessSigner } from '../../../src/lightning/storage/final-opening-funding';
 import type { IFinalSimpleCloseState } from '../../../src/lightning/storage/final-simple-close';
+import { provesFinalDataLoss } from '../../../src/lightning/storage/final-data-loss';
 import type { IFinalWalletBinding } from '../../../src/lightning/storage/final-wallet-format';
 import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { ecc } from '../../../src/utils/ecc';
@@ -64,6 +66,7 @@ import {
 } from './auxiliary-chain';
 import {
 	assetTypePair,
+	keepFile,
 	plainTypePair,
 	scratch,
 	type Scratch
@@ -72,6 +75,7 @@ import {
 	assetRound,
 	exitOf,
 	HTLC_ASSET_ID,
+	plainRounds,
 	type ITypeDevice
 } from './channel-type-record';
 import { withFixedMnemonics } from './claim-goldens';
@@ -950,6 +954,25 @@ async function claimEveryCommitment(
 	return { sent: [], transactions };
 }
 
+/**
+ * Side 0 comes back with the file of an earlier state (#2434). The peer proves
+ * that, and side 0 claims from a commitment that its data does not have.
+ */
+async function claimWithOlderData(s: Scratch): Promise<ILifeTrace> {
+	const pair = plainTypePair(s, 1);
+	const { id, devices, sides, stores } = pair;
+	const putBack = keepFile(stores[0]);
+	plainRounds(devices, id, 1, (): number => 700);
+	putBack(stores[0]);
+	const store = pair.restart(0);
+	const word = stores[1].finalUpdateReestablish(id, sides[1].root);
+	expect(provesFinalDataLoss(store, id, sides[0].root, word)).to.equal(true);
+	const commitment = exitOf(devices[1], id);
+	const claims = await claimCommitment(devices[0], id, commitment);
+	expect(claims, 'the balance').to.have.length(1);
+	return { sent: [], transactions: [commitment, ...claims] };
+}
+
 // ---------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------
@@ -964,7 +987,8 @@ const PARTS: Record<string, (s: Scratch) => Promise<ILifeTrace>> = {
 		claimEveryCommitment(s, 'plain'),
 	'claims from every commitment of an asset channel': (
 		s
-	): Promise<ILifeTrace> => claimEveryCommitment(s, 'asset')
+	): Promise<ILifeTrace> => claimEveryCommitment(s, 'asset'),
+	'claims with data that is older than the commitment': claimWithOlderData
 };
 
 /** The call sites no part reaches, each with its reason. */

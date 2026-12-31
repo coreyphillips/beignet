@@ -90,7 +90,7 @@ const extraOf = (w: ExitWorld, host: IPayoutHost): Partial<INodeConfig> => ({
 });
 
 /** What an application sees of `w`, over a wallet that `host` belongs to. */
-function watched(
+export function watched(
 	w: ExitWorld,
 	host: IPayoutHost,
 	scripts: readonly Buffer[] = []
@@ -153,7 +153,7 @@ export function assetAdds(
 }
 
 /** The host of a round that leaves this side's balance in bitcoin alone. */
-function bareHost(i: number): IAssetSpliceUpdateHost {
+export function bareHost(i: number): IAssetSpliceUpdateHost {
 	const host = assetUpdateTestHost(i, [], 1);
 	return {
 		...host,
@@ -250,7 +250,7 @@ export async function assetClose(
 	return opened(x, act);
 }
 
-async function opened(
+export async function opened(
 	x: Watched,
 	act: ((w: ExitWorld) => unknown) | undefined
 ): Promise<Watched> {
@@ -262,7 +262,7 @@ async function opened(
 }
 
 /** The wallets of a pair whose managers are done, as an `ExitWorld` takes them, `first` as this side's. */
-function pairOf(p: IConversionPair, first: 0 | 1): IExitPair {
+export function pairOf(p: IConversionPair, first: 0 | 1): IExitPair {
 	const order = first ? [1, 0] : [0, 1];
 	for (const m of p.managers) m.removeAllListeners();
 	const stores = order.map((i) => p.stores[i]);
@@ -284,7 +284,7 @@ function pairOf(p: IConversionPair, first: 0 | 1): IExitPair {
 	};
 }
 
-const AT = { funded: PAIR_HEIGHT - 50, start: PAIR_HEIGHT };
+export const AT = { funded: PAIR_HEIGHT - 50, start: PAIR_HEIGHT };
 
 /**
  * A channel of `from` that closes in the middle of its switch to the other

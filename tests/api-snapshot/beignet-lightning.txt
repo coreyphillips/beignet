@@ -28,7 +28,7 @@ method FinalCloseRead.unspent(): void
 property FinalCloseRead.waits?: 'coin' | 'fee' | 'host' | 'server'
 get FinalCloseRead.whole(): boolean
 unexported type FinalCloseWait = 'block' | 'time' | 'preimage' | 'fee' | 'coin' | 'host' | 'server' | 'depth'
-unexported type FinalExitWait = 'block' | 'coin' | 'package' | 'fee' | 'server'
+unexported type FinalExitWait = 'block' | 'coin' | 'package' | 'fee' | 'server' | 'peer'
 unexported type FinalFundingWitnessSigner = (unsigned: bitcoinjs-lib#Transaction, indices: readonly number[], prevouts: Prevouts) => Buffer[][]
 unexported type FinalSplicePlan = Pick<IFinalSpliceIntent, 'localDelta' | 'feeBudget' | 'feerate' | 'locktime' | 'inputs' | 'outputs'>
 unexported type Holder = 'local' | 'remote'
@@ -210,8 +210,14 @@ property IFinalCommitmentView.keys: channel.ICommitmentKeys
 property IFinalCommitmentView.outputMap: script.ICommitmentTxResult['outputMap']
 property IFinalCommitmentView.toSelfDelay: number
 property IFinalCommitmentView.tx: bitcoinjs-lib#Transaction
+unexported interface IFinalDeadlinePayment
+property IFinalDeadlinePayment.cltvExpiry: number
+property IFinalDeadlinePayment.id: bigint
+property IFinalDeadlinePayment.offeredBy: 'local' | 'peer'
+property IFinalDeadlinePayment.paymentHash: Buffer
 unexported interface IFinalExitWait
 property IFinalExitWait.since: number
+property IFinalExitWait.untilHeight?: number
 property IFinalExitWait.waitsFor: FinalExitWait
 unexported interface IFinalFeerate
 property IFinalFeerate.channelId: string
@@ -1877,6 +1883,7 @@ method channel.ChannelManager.fforSetupTimeout(channelId: Buffer): channel.Chann
 method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
+method channel.ChannelManager.finalAssetHtlcs(id: string): readonly { amountMsat: string; }[]
 method channel.ChannelManager.finalCloseHeight(id: string): number | undefined
 method channel.ChannelManager.finalCoinsFree(id: string): boolean
 method channel.ChannelManager.finalEndings(id: string, outpoint: string): bitcoinjs-lib#Transaction[]
@@ -1889,14 +1896,14 @@ method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buf
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
 method channel.ChannelManager.finalOpeningInfo(id?: Buffer): node.IChannelInfo[]
 method channel.ChannelManager.finalOpeningPeers(): string[]
-method channel.ChannelManager.finalReceivedHtlc(id: Buffer, htlcId: bigint): channel.IHtlcEntry | undefined
+method channel.ChannelManager.finalReceivedHtlc(id: Buffer, htlcId: bigint, marked?: boolean): channel.IHtlcEntry | undefined
 method channel.ChannelManager.finalRemoteHtlcMinimum(id: Buffer): bigint
 method channel.ChannelManager.finalResends(id: string, reads: readonly IFinalFundingRead[]): Buffer[]
 method channel.ChannelManager.finalRules(): boolean
 method channel.ChannelManager.finalSpliceDust(id: string): bigint
 method channel.ChannelManager.finalSpliceParent(id: string, txid: string): IFinalFundingReference | undefined
 method channel.ChannelManager.finalSpliceQuiescent(id: string): boolean
-method channel.ChannelManager.finalUpdateStatus(id: string): ReturnType<beignet/lightning/sqlite#SqliteStorage['loadFinalUpdateStatus']>
+method channel.ChannelManager.finalUpdateStatus(id: string, marked?: boolean): ReturnType<beignet/lightning/sqlite#SqliteStorage['loadFinalUpdateStatus']>
 method channel.ChannelManager.fixedOutputFeeNeed(): { spends: number; revoked: number; }
 method channel.ChannelManager.fixedOutputFeesWaiting(): boolean
 method channel.ChannelManager.forceClose(channelId: Buffer, destinationScript: Buffer, feeRatePerVbyte?: number, network?: bitcoinjs-lib#Network, noDeadlineFeeRatePerVbyte?: number): channel.ChannelResult
@@ -3013,6 +3020,7 @@ property channel.IChannelManagerConfig.durabilityBarrier?: channel.IWireDurabili
 property channel.IChannelManagerConfig.fforVoucherLookup?: (paymentHash: string) => ffor.IFforVoucherArchive | undefined
 property channel.IChannelManagerConfig.finalOpening?: IFinalOpeningRuntime
 property channel.IChannelManagerConfig.finalOpeningNegotiated?: (peerPubkey: string, channelType: Buffer) => boolean
+property channel.IChannelManagerConfig.finalPaymentLimit?: (channelId: string, payment: IFinalDeadlinePayment) => number | null
 property channel.IChannelManagerConfig.getClosingFeeratePerKw?: () => number | undefined
 property channel.IChannelManagerConfig.getFinalPreviousTransaction?: (displayTxid: string) => Promise<Buffer>
 property channel.IChannelManagerConfig.hasResumableChannelRow?: (channelId: Buffer) => boolean
@@ -6910,6 +6918,7 @@ property node.IChannelInfo.htlcUsable?: boolean
 property node.IChannelInfo.isOpener?: boolean
 property node.IChannelInfo.isPrivate?: boolean
 property node.IChannelInfo.localBalanceMsat: bigint
+property node.IChannelInfo.localDataLoss?: true
 property node.IChannelInfo.localReserveMsat?: bigint
 property node.IChannelInfo.localReserveWaived?: boolean
 property node.IChannelInfo.lockedFundingTxids?: string[]
@@ -6954,6 +6963,7 @@ property node.ICloseStatus.outputs?: IFinalCloseOutput[]
 property node.ICloseStatus.over?: boolean
 property node.ICloseStatus.reason?: string
 property node.ICloseStatus.resolution: 'pending' | 'sweeping' | 'resolved'
+property node.ICloseStatus.unknownPayments?: number
 interface node.ICompositeSpliceChannelRefusal
 property node.ICompositeSpliceChannelRefusal.channelId: Buffer
 property node.ICompositeSpliceChannelRefusal.reason: string
@@ -7367,6 +7377,7 @@ property node.IPaymentInfo.direction: node.PaymentDirection
 property node.IPaymentInfo.failureCode?: number
 property node.IPaymentInfo.failureReason?: string
 property node.IPaymentInfo.failureSourceIndex?: number
+property node.IPaymentInfo.maxCltvExpiryHeight?: number
 property node.IPaymentInfo.metadata?: Record<string, string>
 property node.IPaymentInfo.payAll?: node.IPayAllPayment
 property node.IPaymentInfo.paymentHash: Buffer
@@ -9963,6 +9974,7 @@ property storage.ISerializedPaymentInfo.direction: string
 property storage.ISerializedPaymentInfo.failureCode?: number
 property storage.ISerializedPaymentInfo.failureReason?: string
 property storage.ISerializedPaymentInfo.failureSourceIndex?: number
+property storage.ISerializedPaymentInfo.maxCltvExpiryHeight?: number
 property storage.ISerializedPaymentInfo.metadata?: Record<string, string>
 property storage.ISerializedPaymentInfo.payAll?: { debitMsat: string; maxFeeMsat: string; deliveredMsat: string; feeMsat: string; remainderMsat: string; }
 property storage.ISerializedPaymentInfo.paymentHash: string

@@ -111,6 +111,14 @@ export interface IPaymentInfo {
 	 * live height.
 	 */
 	cltvBaseHeight?: number;
+	/**
+	 * OUTGOING: the ceiling that this payment was sent with
+	 * (`ISendPaymentOptions.maxCltvExpiryHeight`): no HTLC of it expires above
+	 * this height, by which the sender needs its outcome. Stored before the
+	 * first HTLC leaves. Absent where the payment was sent without one, and on
+	 * a record of 0.47.14 or earlier.
+	 */
+	maxCltvExpiryHeight?: number;
 	createdAt: number;
 	completedAt?: number;
 	/**

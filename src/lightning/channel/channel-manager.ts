@@ -19,7 +19,10 @@ import {
 	currentKindOf,
 	type IFinalChannelTypeRecord
 } from '../storage/final-channel-type';
-import { releasedAssetUpdateFunding } from './asset-splice-update-ledger';
+import {
+	readUpdateHtlc,
+	releasedAssetUpdateFunding
+} from './asset-splice-update-ledger';
 import { publishableAssetSpliceEvidence } from '../storage/asset-splice-exit-proofs';
 import type {
 	AssetUpdateChange,
@@ -60,6 +63,11 @@ import {
 } from './asset-splice-confirmation';
 import { finalHtlcLimits } from './final-commitment-reserve';
 import { offeredFeerateRefusal, type IFinalFeerate } from './final-feerates';
+import {
+	FinalDeadlineWaits,
+	WAITS_AHEAD,
+	type IFinalDeadlinePayment
+} from './final-deadline-waits';
 import { FinalExitWaits, type FinalExitWait } from './final-exit-waits';
 import { FinalQuiet } from './final-quiet';
 import {
@@ -99,6 +107,7 @@ import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ForwardingRow } from '../storage/types';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
+import { finalDataLoss } from '../storage/final-data-loss';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import {
 	ASSET_CONVERSION_BUMP_TEXTS,
@@ -675,6 +684,18 @@ export interface IChannelManagerConfig {
 	 * spend does not leave. LightningNode supplies one backed by its storage.
 	 */
 	isMonitorPersisted?: (channelIdHex: string) => boolean;
+	/**
+	 * The height at which money is lost where a payment on a final channel is
+	 * not decided by then: its own time limit if this side receives it, that of
+	 * the payment it goes on if this side forwards it, the ceiling that it was
+	 * sent with if there is one, Infinity where that is not known. Null for any
+	 * other one that this side sent for itself. Given, this side's exit for a
+	 * time limit waits for the word of the peer (`FinalDeadlineWaits`).
+	 */
+	finalPaymentLimit?: (
+		channelId: string,
+		payment: IFinalDeadlinePayment
+	) => number | null;
 	/**
 	 * The view of one revoked commitment of an asset channel, from the
 	 * storage's store of revoked views. Asked when a revoked commitment of
@@ -1507,6 +1528,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		changed: (id) =>
 			this.emitContained('final:coins-changed', Buffer.from(id, 'hex'))
 	});
+	private waits?: FinalDeadlineWaits;
+	private get deadlineWaits(): FinalDeadlineWaits {
+		return (this.waits ??= new FinalDeadlineWaits({
+			store: () => this.config.finalOpening!.storage,
+			heard: (id) =>
+				this.finalDataIsOlder(id) ? 0 : this.finalTransport?.heardAt(id),
+			limit: (id, payment) => this.config.finalPaymentLimit?.(id, payment),
+			waits: (id, untilHeight) =>
+				this.emitContained(
+					'final:exit-waits',
+					Buffer.from(id, 'hex'),
+					untilHeight === undefined ? null : 'peer',
+					untilHeight === undefined ? undefined : `until block ${untilHeight}`
+				),
+			failed: (id, error) =>
+				this.containedFinalRead(id)(() => {
+					throw error;
+				})
+		}));
+	}
 	/** The final channels whose deadlines were checked at this tip. */
 	private readonly deadlinesChecked = new Set<string>();
 	/** The tip at which such a check last threw an error, by channel and text. */
@@ -1837,8 +1878,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							this.finalFundingChecks.get(id + '/' + txid + ':' + index)?.() ===
 								true,
 						disconnect: (peer) => this.peerManager?.recyclePeer(peer, 1000),
+						goes: (id, expiry, due) => this.spliceExitGoes(id, expiry, due),
 						close: (id) => {
-							if (this.finalObservedClose.has(id)) return;
+							// With older data it has no exit, and its row says so (#2434).
+							if (this.finalObservedClose.has(id) || this.finalDataIsOlder(id))
+								return;
 							// A released conversion takes the observed branch's exit, or
 							// reports why it cannot (#2151 Step 4c2, 2.1).
 							const lifted = this.conversionForceExit(id);
@@ -3162,7 +3206,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.finalTransport.localUpdate(id, type, payload);
 			return { ok: true, actions: [] };
 		} catch (err) {
-			const pending = this.finalUpdateStatus(id)?.pending;
+			const pending = this.finalUpdateStatus(id, true)?.pending;
 			// Once admitted, a send or signer failure is recoverable through reestablish.
 			// The node must retain the payment record and mapping to this HTLC.
 			// `pending` is the oldest waiting update, so an add staged behind
@@ -3935,7 +3979,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canUpdateFinalCommitments) return undefined;
 		return storage
-			.loadFinalResolutionStates(id)
+			.loadFinalResolutionStates(id, true)
 			?.preimages.find((p): boolean => sha256(p).equals(hash));
 	}
 
@@ -3989,8 +4033,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		);
 	}
 
-	finalReceivedHtlc(id: Buffer, htlcId: bigint): IHtlcEntry | undefined {
-		const htlc = this.finalUpdateStatus(id.toString('hex'))?.htlcs.find(
+	/** With `marked` also of a channel whose data is known to be older than its peer's. */
+	finalReceivedHtlc(
+		id: Buffer,
+		htlcId: bigint,
+		marked = false
+	): IHtlcEntry | undefined {
+		const htlc = this.finalUpdateStatus(id.toString('hex'), marked)?.htlcs.find(
 			(entry) => entry.offeredBy === 'peer' && entry.id === htlcId
 		);
 		return (
@@ -4009,13 +4058,26 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		);
 	}
 
+	/**
+	 * Throws where the data here is known to be older than the peer's (#2434),
+	 * but with `marked`: then it is what this side still knows.
+	 */
 	finalUpdateStatus(
-		id: string
+		id: string,
+		marked = false
 	): ReturnType<SqliteStorage['loadFinalUpdateStatus']> {
 		const storage = this.config.finalOpening?.storage;
 		return storage?.canUpdateFinalCommitments
-			? storage.loadFinalUpdateStatus(id)
+			? storage.loadFinalUpdateStatus(id, marked)
 			: null;
+	}
+
+	/** The payments under way on a final channel whose type is an asset now. */
+	finalAssetHtlcs(id: string): readonly { amountMsat: string }[] {
+		return (
+			this.config.finalOpening?.storage.assetSpliceUpdateHead(id).committed
+				?.htlcs ?? []
+		);
 	}
 
 	/**
@@ -5386,7 +5448,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				preimage
 			});
 		}
-		if (!channel && this.finalUpdateStatus(idHex)) {
+		if (!channel && this.finalUpdateStatus(idHex, true)) {
 			this.recordPreimage(sha256(preimage), preimage);
 			return this.sendFinalUpdate(
 				idHex,
@@ -5674,7 +5736,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				reason
 			});
 		}
-		if (!channel && this.finalUpdateStatus(idHex)) {
+		if (!channel && this.finalUpdateStatus(idHex, true)) {
 			if (direction !== HtlcDirection.RECEIVED)
 				return { ok: false, actions: [], error: 'Final HTLC is not incoming' };
 			return this.sendFinalUpdate(
@@ -5751,7 +5813,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				sha256OfOnion,
 				failureCode
 			});
-		if (!channel && this.finalUpdateStatus(idHex)) {
+		if (!channel && this.finalUpdateStatus(idHex, true)) {
 			return this.sendFinalUpdate(
 				idHex,
 				MessageType.UPDATE_FAIL_MALFORMED_HTLC,
@@ -15872,20 +15934,30 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		 */
 		only?: { id: string; early: boolean }
 	): void {
+		const storage = this.config.finalOpening?.storage;
+		if (storage)
+			this.deadlineWaits.check(
+				(id) =>
+					this.finalCloseStands(id) ||
+					!!this.containedFinalRead(id)(() =>
+						storage.loadFinalDaemonOpening(id)
+					)?.exitToBroadcast
+			);
 		const ids = this.deadlineChannels(only);
 		if (!only) this.deadlinesChecked.clear();
 		if (!only?.early)
 			for (const id of ids)
 				if (!this.finalCloseStands(id)) this.deadlinesChecked.add(id);
 		if (!only) this.assetSplice?.checkHtlcDeadlines(height, claimMargin);
+		const ahead = only?.early ? 0 : WAITS_AHEAD;
 		this.checkProfileHtlcDeadlines(
 			ids,
 			height,
 			claimMargin,
 			offeredGrace,
+			ahead,
 			profileExitDue
 		);
-		const storage = this.config.finalOpening?.storage;
 		if (!storage?.canUpdateFinalCommitments) return;
 		for (const id of ids) {
 			if (this.finalCloseStands(id)) continue;
@@ -15908,13 +15980,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				for (const local of resolution.locals) {
 					const funding = bitcoin.Transaction.fromBuffer(local.tx).ins[0].hash;
 					if (!funding.equals(observed)) continue;
-					const due = local.htlcs.find((htlc) =>
-						htlc.offeredBy === 'local'
-							? height >= htlc.cltvExpiry + offeredGrace
-							: height >= htlc.cltvExpiry - claimMargin &&
-							  (known.has(htlc.paymentHash.toString('hex')) ||
-									!!owedPreimage?.(id, htlc.id, htlc.paymentHash))
-					);
+					const due = local.htlcs.find((htlc) => {
+						const offered = htlc.offeredBy === 'local';
+						const at =
+							htlc.cltvExpiry + (offered ? offeredGrace : -claimMargin);
+						return (
+							height >= at - ahead &&
+							(offered ||
+								known.has(htlc.paymentHash.toString('hex')) ||
+								!!owedPreimage?.(id, htlc.id, htlc.paymentHash)) &&
+							this.deadlineGoes(id, htlc, at, height)
+						);
+					});
 					if (!due) continue;
 					const exit = storage.requestFinalOpeningExit(id, funding);
 					this.finalCloses.because(
@@ -15934,11 +16011,37 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 	}
 
+	/** Whether the exit that `payment` wants from block `due` on goes out, or waits for the peer's word (#2434). */
+	private deadlineGoes(
+		id: string,
+		payment: IFinalDeadlinePayment,
+		due: number,
+		height: number
+	): boolean {
+		const goes = this.deadlineWaits.goes(id, payment, due, height);
+		// The peer can speak before the next block, and a run can end before it.
+		if (!goes && height >= due) this.deadlinesChecked.delete(id);
+		return goes;
+	}
+
+	/** The same for the exit that an asset splice takes for the payments of time limit `expiry`. */
+	private spliceExitGoes(id: string, expiry: number, due: number): boolean {
+		const height = this._currentBlockHeight;
+		const { committed } =
+			this.config.finalOpening!.storage.assetSpliceUpdateHead(id);
+		const htlcs = committed?.htlcs.filter((h) => h.cltvExpiry <= expiry) ?? [];
+		return htlcs.length
+			? htlcs.some((h) => this.deadlineGoes(id, readUpdateHtlc(h), due, height))
+			: height >= due;
+	}
+
 	/**
 	 * A deadline check that threw is done again after the tip's next read,
 	 * which may show the funding to close on. Its error is told once a tip.
 	 */
 	private deadlineCheckFailed(id: string, tip: number, error: unknown): void {
+		// It has no exit for good, and its row says so.
+		if (error instanceof FinalUpdateDataLossError) return;
 		this.deadlinesChecked.delete(id);
 		const text = error instanceof Error ? error.message : String(error);
 		if (this.deadlineErrors.get(id + text) === tip) return;
@@ -15957,6 +16060,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		height: number,
 		claimMargin: number,
 		offeredGrace: number,
+		ahead: number,
 		profileExitDue?: (id: string, htlcId: bigint, hash: Buffer) => boolean
 	): void {
 		const storage = this.config.finalOpening?.storage;
@@ -15978,7 +16082,9 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					height,
 					claimMargin,
 					offeredGrace,
-					(htlcId, hash): boolean => !!profileExitDue?.(id, htlcId, hash)
+					(htlcId, hash): boolean => !!profileExitDue?.(id, htlcId, hash),
+					(payment, at): boolean => this.deadlineGoes(id, payment, at, height),
+					ahead
 				);
 				if (!due) continue;
 				this.emit(
@@ -16235,15 +16341,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			const agreed =
 				seen.state === ChannelState.CLOSED && storage.loadFinalSimpleClose(id);
 			const found = finalCloseParts(claims);
+			// Both sides signed it, and the data here does not have it.
+			if (found?.later) finalBranchReaders(storage)?.markFinalDataLoss(id);
 			return this.finalCloses.begin(id, parent, {
 				height: Math.max(0, height),
 				closer: agreed
 					? 'cooperative'
-					: found
+					: found?.parts
 					? found.local
 						? 'local'
 						: 'remote'
 					: 'unknown',
+				...(found?.later && { later: found.later }),
 				spends: [...(seen.spends ?? [])],
 				asset: agreed ? !!agreed.asset : !!found?.asset,
 				...(agreed
@@ -16260,7 +16369,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								);
 							}
 					  }
-					: found && { parts: found.parts })
+					: found?.parts && { parts: found.parts })
 			});
 		});
 	}
@@ -16296,16 +16405,32 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	private finalClose(id: string): IFinalClose | undefined {
 		const seen = this.finalObservedClose.get(id);
-		if (!seen) return this.finalCloses.get(id);
-		if (seen.absent) return undefined;
-		return (
-			this.finalCloses.get(id, seen.txid) ?? {
+		if (seen?.absent) return undefined;
+		const close =
+			this.finalCloses.get(id, seen?.txid) ??
+			(seen && {
 				txid: seen.txid,
 				height: Math.max(0, seen.height ?? 0),
 				closer: seen.state === ChannelState.CLOSED ? 'cooperative' : 'unknown',
 				spends: []
-			}
-		);
+			});
+		// Where the data here is older than the peer's, a transaction that is not
+		// in it can be a splice too. Only a commitment is known to have closed it.
+		return close?.closer === 'unknown' &&
+			!close.later &&
+			this.finalDataIsOlder(id)
+			? undefined
+			: close;
+	}
+
+	/** Whether the data here of a final channel is known to be older than its peer's (#2434). */
+	private finalDataIsOlder(id: string): boolean {
+		try {
+			this.finalUpdateStatus(id);
+			return !!finalDataLoss(this.config.finalOpening!.storage, id);
+		} catch (error) {
+			return error instanceof FinalUpdateDataLossError;
+		}
 	}
 
 	/**
@@ -16480,13 +16605,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return openings.map(
 			({ candidate, session, funding, exitToBroadcast, readyExchanged }) => {
 				let status: ReturnType<ChannelManager['finalUpdateStatus']> = null;
-				let dataLoss = false;
+				// The data here is known to be older than the peer's (#2434).
+				let older = !!finalDataLoss(storage, candidate.channelId);
 				try {
-					status = this.finalUpdateStatus(candidate.channelId);
+					if (!older) status = this.finalUpdateStatus(candidate.channelId);
 				} catch (error) {
 					if (!(error instanceof FinalUpdateDataLossError)) throw error;
-					dataLoss = true;
+					older = true;
 				}
+				let dataLoss = older;
 				const close = storage.loadFinalSimpleClose(candidate.channelId);
 				const adopted = storage.canUpdateFinalCommitments
 					? storage
@@ -16496,14 +16623,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					: undefined;
 				const ending = this.finalClose(candidate.channelId);
 				const seenClose =
-					this.finalObservedClose.get(candidate.channelId) ??
-					(ending && {
-						txid: ending.txid,
-						state:
-							ending.closer === 'cooperative'
-								? ChannelState.CLOSED
-								: ChannelState.FORCE_CLOSED
-					});
+					older && !ending
+						? undefined
+						: this.finalObservedClose.get(candidate.channelId) ??
+						  (ending && {
+								txid: ending.txid,
+								state:
+									ending.closer === 'cooperative'
+										? ChannelState.CLOSED
+										: ChannelState.FORCE_CLOSED
+						  });
 				const exitTxid =
 					exitToBroadcast &&
 					bitcoin.Transaction.fromBuffer(exitToBroadcast).getId();
@@ -16603,38 +16732,43 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// #2151 E1b (B1): a fold of stored rows, caught and memoized, so
 				// the HTLC and forward paths that list a channel pay one count.
 				const conversion = this.assetConversion?.status(candidate.channelId);
-				const state = dataLoss
-					? ChannelState.ERRORED
-					: seenClose
-					? seenClose.state
-					: exitToBroadcast
-					? ChannelState.FORCE_CLOSED
-					: held
-					? ChannelState.ERRORED
-					: close?.localTransaction || close?.peerTransaction
-					? ChannelState.CLOSED
-					: close?.locked
-					? ChannelState.NEGOTIATING_CLOSING
-					: close
-					? ChannelState.SHUTTING_DOWN
-					: splicing
-					? ChannelState.SPLICING
-					: enabled
-					? ChannelState.NORMAL
-					: this.finalTransport?.state(
-							candidate.channelId,
-							!!funding,
-							!!readyExchanged
-					  ) ??
-					  (funding
-							? ChannelState.AWAITING_FUNDING_CONFIRMED
-							: ChannelState.AWAITING_TX_SIGNATURES);
+				const state =
+					older && seenClose
+						? seenClose.state
+						: dataLoss
+						? ChannelState.ERRORED
+						: seenClose
+						? seenClose.state
+						: exitToBroadcast
+						? ChannelState.FORCE_CLOSED
+						: held
+						? ChannelState.ERRORED
+						: close?.localTransaction || close?.peerTransaction
+						? ChannelState.CLOSED
+						: close?.locked
+						? ChannelState.NEGOTIATING_CLOSING
+						: close
+						? ChannelState.SHUTTING_DOWN
+						: splicing
+						? ChannelState.SPLICING
+						: enabled
+						? ChannelState.NORMAL
+						: this.finalTransport?.state(
+								candidate.channelId,
+								!!funding,
+								!!readyExchanged
+						  ) ??
+						  (funding
+								? ChannelState.AWAITING_FUNDING_CONFIRMED
+								: ChannelState.AWAITING_TX_SIGNATURES);
 				const waits = ending?.height
 					? {}
 					: this.finalExitWaits.row(candidate.channelId, () =>
-							storage
-								.loadFinalFundingExits(candidate.channelId)
-								.map(({ fundingTxid }) => txidToDisplayHex(fundingTxid))
+							older
+								? [activeTx.getId()]
+								: storage
+										.loadFinalFundingExits(candidate.channelId)
+										.map(({ fundingTxid }) => txidToDisplayHex(fundingTxid))
 					  );
 				// `exit` says it until a block has the close. An agreed one that is
 				// seen pays the wallet from then on, and its state stays while the
@@ -16650,6 +16784,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								ending,
 								exitTxid
 						  );
+				// Nothing closes it, and what would waits for the peer's word.
+				const exit =
+					!dataLoss && !seenClose && !exitToBroadcast
+						? this.deadlineWaits.row(candidate.channelId)
+						: undefined;
 				return {
 					...(kind === 'asset' && { auxiliary: true as const }),
 					channelId: Buffer.from(candidate.channelId, 'hex'),
@@ -16707,8 +16846,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							? status.spendableOutboundMsat
 							: 0n,
 					htlcUsable: !!enabled && !status?.pending,
+					...(older && { localDataLoss: true as const }),
 					...(conversion && { conversion }),
 					...(closeStatus && { closeStatus }),
+					...(exit && { exit }),
 					...waits
 				};
 			}

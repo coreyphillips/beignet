@@ -18,7 +18,11 @@ import {
 	FinalCommitmentTransport,
 	isFinalCommitmentUpdate
 } from './final-commitment-transport';
-import { FinalUpdateProtocolError } from '../storage/final-channel-updates';
+import {
+	FinalUpdateDataLossError,
+	FinalUpdateProtocolError
+} from '../storage/final-channel-updates';
+import { provesFinalDataLoss } from '../storage/final-data-loss';
 import { Transaction } from 'bitcoinjs-lib';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { ChannelState } from './types';
@@ -137,6 +141,8 @@ export class FinalOpeningTransport {
 	private readonly queues = new Map<string, IOpeningQueue>();
 	private readonly connections = new Map<string, IOpeningConnection>();
 	private readonly confirmed = new Set<string>();
+	/** When a channel's peer first said in this run how far it is, 0 for one opened in it. */
+	private readonly heard = new Map<string, number>();
 	private readonly openingsByPeer = new Map<string, Set<string>>();
 
 	constructor(
@@ -617,7 +623,13 @@ export class FinalOpeningTransport {
 			this.reestablish(peer, id);
 			return;
 		}
+		this.heard.set(id, 0);
 		this.connections.set(id, { peer, established: true, readySent: false });
+	}
+
+	/** Since when it is known in this run whether the data here is older than the peer's (#2434). */
+	heardAt(id: string): number | undefined {
+		return this.heard.get(id);
 	}
 
 	// A disconnect can replace the peer queue while the host is still signing.
@@ -922,6 +934,21 @@ export class FinalOpeningTransport {
 				}
 	}
 
+	/** Read how far the peer says it is: whether that proves the data here to be older. */
+	private provesDataLoss(id: string, payload: Buffer): boolean {
+		let msg: ReturnType<typeof decodeChannelReestablishMessage>;
+		try {
+			msg = decodeChannelReestablishMessage(payload, { finalTaproot: true });
+		} catch {
+			// The channel's own reading of it says what is wrong with it.
+			return false;
+		}
+		const { storage, root } = this.runtime;
+		const older = provesFinalDataLoss(storage, id, root, msg);
+		if (!this.heard.has(id)) this.heard.set(id, Date.now());
+		return older;
+	}
+
 	/** Our channel_reestablish for one opening, unless it is closing or already connected. */
 	private reestablish(peer: string, id: string): void {
 		const { storage } = this.runtime;
@@ -929,8 +956,11 @@ export class FinalOpeningTransport {
 		const { session, candidate } = opening;
 		if (session.peer !== peer) throw new Error('Final opening peer changed');
 		if (opening.exitToBroadcast || this.connections.has(id)) return;
+		// A channel whose data is older than the peer's says so at each connection:
+		// it is the peer that has to close it (#2434).
 		const update =
-			storage.canUpdateFinalCommitments && storage.loadFinalUpdateStatus(id);
+			storage.canUpdateFinalCommitments &&
+			storage.loadFinalUpdateStatus(id, true);
 		// With a plain record the channel takes the plain path in the record's era.
 		const recorded = this.recordedType(id, 'plain');
 		if (
@@ -1184,6 +1214,10 @@ export class FinalOpeningTransport {
 				if (message?.batchError)
 					throw new FinalUpdateProtocolError(message.batchError);
 				const replay = message?.type === MessageType.CHANNEL_REESTABLISH;
+				// Before all else that the message says, or that the channel waits for:
+				// whatever else differs then does so because this side is behind.
+				if (replay && this.provesDataLoss(id, message.payload))
+					throw new FinalUpdateDataLossError();
 				const connection = this.connections.get(id);
 				if (resumeSplice) {
 					if (connection?.established && this.splice?.awaitingDepth(id))

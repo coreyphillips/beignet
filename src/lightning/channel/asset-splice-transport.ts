@@ -61,6 +61,7 @@ import { MAX_SPLICE_FEERATE_PERKW } from './splice-weight';
 import { validateBothFinalReserves } from './final-commitment-reserve';
 import type { IFinalOpeningTerms } from './final-opening-commitment';
 import { readUpdateHtlc } from './asset-splice-update-ledger';
+import { WAITS_AHEAD } from './final-deadline-waits';
 
 export type AssetSpliceHost = IAssetSplicePlanner &
 	IAssetSpliceSigningHost &
@@ -100,6 +101,11 @@ const HTLC_QUIESCENCE_MS = 60000;
 type HtlcDeadline = { expiry: number; claimHeight: number };
 type SpliceWatchdog = {
 	disconnect(peer: string): void;
+	/**
+	 * Whether the exit goes out that the payments of time limit `expiry` want
+	 * from block `due` on. Asked from WAITS_AHEAD blocks before that on (#2434).
+	 */
+	goes?(id: string, expiry: number, due: number): boolean;
 	close(id: string): void;
 	timeoutMs?: number;
 	observingFunding?(id: string, txid: string, outputIndex: number): boolean;
@@ -505,15 +511,17 @@ export class AssetSpliceTransport {
 		const expiry = Math.min(...htlcs.map((h) => h.cltvExpiry));
 		return { expiry, claimHeight: expiry - this.claimMargin };
 	}
+	/** The block from which on its payments want the channel's exit. */
+	private exitDue({ htlcDeadline }: Pick<Begin, 'htlcDeadline'>): number {
+		return htlcDeadline
+			? Math.min(
+					htlcDeadline.claimHeight,
+					htlcDeadline.expiry - this.claimMargin
+			  )
+			: Infinity;
+	}
 	private atMargin(b: Pick<Begin, 'htlcDeadline'>, height: number): boolean {
-		return (
-			!!b.htlcDeadline &&
-			height >=
-				Math.min(
-					b.htlcDeadline.claimHeight,
-					b.htlcDeadline.expiry - this.claimMargin
-				)
-		);
+		return height >= this.exitDue(b);
 	}
 	private ended(s: Live): boolean {
 		const b = s.begin;
@@ -541,9 +549,12 @@ export class AssetSpliceTransport {
 			if (this.hasAuthorization(id, s)) {
 				// The wallet may have released its asset share. Keep its inputs locked and
 				// retry the chain-selected exit on every block until the observation is certain.
+				const due = this.exitDue(b);
 				if (
-					this.atMargin(b, height) &&
-					!this.store.loadFinalDaemonOpening(id)?.exitToBroadcast
+					height >= due - WAITS_AHEAD &&
+					!this.store.loadFinalDaemonOpening(id)?.exitToBroadcast &&
+					(this.watchdog?.goes?.(id, b.htlcDeadline!.expiry, due) ??
+						height >= due)
 				)
 					this.watchdog?.close(id);
 				return;

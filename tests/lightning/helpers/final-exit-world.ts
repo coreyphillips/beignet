@@ -28,6 +28,7 @@ import type { IAssetSpliceAnchor } from '../../../src/lightning/channel/asset-sp
 import { finalBranchReaders } from '../../../src/lightning/storage/final-branch-readers';
 import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
 import { WalletFundingProvider } from '../../../src/lightning/wallet/wallet-funding-provider';
+import { peersHaveSpoken } from './asset-conversion-node';
 import {
 	electrumScriptHash,
 	TestChain,
@@ -56,6 +57,8 @@ export interface IOpenPayment {
 	held?: boolean;
 	sat: number;
 	expiry: number;
+	/** Of its preimage (default its place): equal parts of one payment have the same. */
+	n?: number;
 }
 
 export interface IExitWorldOptions {
@@ -78,6 +81,11 @@ export interface IExitWorldOptions {
 	reserves?: boolean;
 	/** Of the wallets that `exitWorld` makes (default 6). Those of 1 and 3 have no updates, and no record of their claims. */
 	generation?: FinalGeneration;
+	/**
+	 * The peer has not spoken since the start, and an exit for the time limit of
+	 * a payment waits for its word. By default it has.
+	 */
+	peerAway?: true;
 }
 
 /** One line of what happened: a send with its answer, or a word to the application. */
@@ -235,6 +243,8 @@ export class ExitWorld {
 	refusePackage?: (tx: Transaction) => string | undefined;
 	/** What the server's mempool asks of a transaction, or of two at once, in sat/vB. */
 	floor = 0;
+	/** What a block asks of a transaction, in sat/vB: of a parent with its child, what the two pay. */
+	blockRate = 0;
 	/** Whether the server keeps two that it took at once. */
 	keepsPackages = true;
 	/** Whether two at once have no answer, as from a server that closes the connection at the method. */
@@ -272,7 +282,8 @@ export class ExitWorld {
 		const next = [0n, 0n];
 		const settled: [bigint, number][] = [];
 		const kept: [bigint, number][] = [];
-		for (const [n, { received, held, sat, expiry }] of payments.entries()) {
+		for (const [place, payment] of payments.entries()) {
+			const { received, held, sat, expiry, n = place } = payment;
 			const from = received ? 1 : 0;
 			const htlc = next[from]++;
 			wire.stage(
@@ -358,13 +369,14 @@ export class ExitWorld {
 	 */
 	async splice(
 		lock = false,
-		coins?: readonly Transaction[]
+		coins?: readonly Transaction[],
+		locktime?: number
 	): Promise<Transaction> {
 		const { stores, sides } = this.pair;
 		const wire = plainWire(stores, sides, this.id);
 		const child = await (coins
 			? wire.spliceIn(coins, this.fees.sign)
-			: wire.spliceOut());
+			: wire.spliceOut(locktime));
 		if (lock) wire.adopt(child);
 		wire.destroy();
 		const exit = this.store
@@ -506,6 +518,7 @@ export class ExitWorld {
 			release
 		);
 		this.started = node;
+		if (!this.options.peerAway) peersHaveSpoken(node.node);
 		this.fees.attach(node.backend);
 		if (this.proof)
 			Object.assign(node.backend, {
@@ -676,9 +689,22 @@ export class ExitWorld {
 		}
 	}
 
-	/** Mine what waits in the server's mempool, with `tx`. */
+	/** Mine what waits in the server's mempool and pays enough for a block, with `tx`. */
 	async mine(tx?: Transaction): Promise<void> {
-		this.chain.mine(tx);
+		const { mempool } = this.chain;
+		const taken = new Set<string>();
+		if (tx) this.chain.admit(tx);
+		for (const [txid, entry] of mempool) {
+			const parents = entry.tx.ins
+				.map(({ hash }) => Buffer.from(hash).reverse().toString('hex'))
+				.filter((from) => mempool.has(from));
+			const paid = [entry, ...parents.map((from) => mempool.get(from)!)];
+			const fee = paid.reduce((sum, each) => sum + each.fee, 0);
+			const size = paid.reduce((sum, { vsize }) => sum + vsize, 0);
+			if (fee >= this.blockRate * size)
+				for (const each of [txid, ...parents]) taken.add(each);
+		}
+		this.chain.mine(undefined, undefined, (txid) => taken.has(txid));
 		await idle();
 	}
 

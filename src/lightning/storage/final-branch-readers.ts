@@ -116,6 +116,18 @@ export interface IFinalBranchReaders {
 		era: number,
 		height: bigint
 	): boolean;
+	/**
+	 * What the data here has, over every era and funding (#2434): the number of
+	 * this side's newest commitment, how many of its commitments it has revoked,
+	 * and the highest number of a commitment that either side holds by it.
+	 */
+	finalOwnStates(channelId: string): {
+		newest: number;
+		revoked: number;
+		signed: number;
+	};
+	/** Mark a channel whose data here is older than its peer's (storage/final-data-loss.ts). */
+	markFinalDataLoss(channelId: string, point?: Buffer): void;
 	/** Every peer secret by height, for diagnostics; it throws on a disagreement and is never on a claim path. */
 	loadFinalPeerSecrets(channelId: string): Map<bigint, Buffer>;
 	/** Run one claim build with each channel's secret sources read once for every height. */

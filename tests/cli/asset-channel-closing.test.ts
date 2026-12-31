@@ -487,7 +487,10 @@ describe('The daemon and an asset channel that is closing: its bitcoin (#2093)',
 			// A channel held on an adopted zero-conf splice that can never
 			// confirm (issue #2248) is counted apart.
 			'conflictedSats',
-			'conflictedIncludesSplice'
+			'conflictedIncludesSplice',
+			// A channel whose data here is older than its peer's (#2434) is
+			// counted in no figure.
+			'unknownBalanceChannels'
 		]);
 		expect(balance.assetChannelClosingSats).to.include({ type: 'integer' });
 		expect(balance.conflictedSats).to.include({ type: 'integer' });

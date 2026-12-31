@@ -130,6 +130,7 @@ import {
 	usableEstimate,
 	type IOpeningFeerates
 } from '../channel/final-feerates';
+import type { IFinalDeadlinePayment } from '../channel/final-deadline-waits';
 import { releasedFinalSpliceFunding } from '../channel/final-splice-state';
 import {
 	FinalFeerateFollower,
@@ -3075,6 +3076,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					channelIdHex,
 					commitmentNumber
 				),
+			finalPaymentLimit: (channelId, payment) =>
+				this.finalPaymentLimit(channelId, payment),
 			isMonitorPersisted: (channelIdHex) =>
 				!this.recovery ||
 				(!this.dirtyMonitors.has(channelIdHex) &&
@@ -23463,6 +23466,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Fail closed BEFORE any record, mapping or HTLC exists: the router
 		// bound above is advisory, this is the guarantee (issue #737).
 		this.assertWithinCltvCeiling(paymentHash, cltvExpiry);
+		const ceiling = this.cltvCeilingOf(paymentHash);
 
 		// Create payment info BEFORE addHtlc because in synchronous loopback
 		// the entire fulfill chain runs during addHtlc
@@ -23481,6 +23485,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			amountMsat: amount,
 			status: PaymentStatus.PENDING,
 			direction: PaymentDirection.OUTGOING,
+			...(ceiling !== undefined && { maxCltvExpiryHeight: ceiling }),
 			cltvBaseHeight: baseHeight,
 			// The WIRE-TRUE route: for a self-introduction send this is the
 			// sliced tail with the intro fee removed from the totals, so
@@ -24903,17 +24908,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * The ceiling that a payment is being sent under. The retry context has it,
+	 * so that it binds every attempt, retry and MPP part without each call site
+	 * threading the value.
+	 */
+	private cltvCeilingOf(paymentHash: Buffer): number | undefined {
+		return this.paymentRetryContexts.get(paymentHash.toString('hex'))
+			?.maxCltvExpiryHeight;
+	}
+
+	/**
 	 * The dispatch gate for the outgoing expiry ceiling: the absolute wire
 	 * expiry of an HTLC about to be added must not exceed the ceiling the
-	 * payment was sent under. Reads the retry context so it binds every
-	 * attempt, retry and MPP part without each call site threading the value.
+	 * payment was sent under.
 	 */
 	private cltvCeilingViolation(
 		paymentHash: Buffer,
 		absoluteCltvExpiry: number
 	): string | undefined {
-		const ceiling = this.paymentRetryContexts.get(paymentHash.toString('hex'))
-			?.maxCltvExpiryHeight;
+		const ceiling = this.cltvCeilingOf(paymentHash);
 		if (ceiling === undefined || absoluteCltvExpiry <= ceiling)
 			return undefined;
 		return `HTLC expiry ${absoluteCltvExpiry} exceeds the payment's ceiling ${ceiling}`;
@@ -25579,6 +25592,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			sentMsat: multiRoute.totalAmountMsat,
 			status: PaymentStatus.PENDING,
 			direction: PaymentDirection.OUTGOING,
+			...(maxCltvExpiryHeight !== undefined && { maxCltvExpiryHeight }),
 			createdAt: Date.now(),
 			...(metadata && {
 				metadata: { ...LightningNode.withoutPartKeys(metadata) }
@@ -35572,7 +35586,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const channel = this.channelManager.getChannel(inChannelId);
 		if (channel)
 			return channel.getFullState().htlcs.get(`received-${inHtlcId}`);
-		const final = this.channelManager.finalReceivedHtlc(inChannelId, inHtlcId);
+		const final = this.channelManager.finalReceivedHtlc(
+			inChannelId,
+			inHtlcId,
+			true
+		);
 		if (final || !this.profilePaymentsOn()) return final;
 		// #2187 Step 5b1 (section 5): a profile inbound's read, committed
 		// whether or not this side resolved it; a read that throws is none,
@@ -35618,13 +35636,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * A final channel's update status, or null when it has none or cannot be
 	 * read (#2187 Step 1): the forward paths take a status that throws as no
-	 * channel to forward over, and keep what they hold.
+	 * channel to forward over, and keep what they hold. One whose data is older
+	 * than its peer's is such a channel, but with `marked`.
 	 */
 	private finalStatusOf(
-		idHex: string
+		idHex: string,
+		marked = false
 	): ReturnType<ChannelManager['finalUpdateStatus']> {
 		try {
-			return this.channelManager.finalUpdateStatus(idHex);
+			return this.channelManager.finalUpdateStatus(idHex, marked);
 		} catch {
 			return null;
 		}
@@ -36457,9 +36477,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		preimage: Buffer,
 		preimageHash: Buffer
 	): boolean {
+		// Where the data here is older than the peer's (#2434), the state below
+		// says no, and the claim takes the preimage by the link.
 		const entry = this.channelManager.finalReceivedHtlc(
 			forward.inChannelId,
-			forward.inHtlcId
+			forward.inHtlcId,
+			true
 		);
 		if (!entry?.paymentHash.equals(preimageHash)) return false;
 		// #2187 Step 1, NIT 5: toward an away peer, nothing is written each
@@ -36531,7 +36554,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (
 			!this.channelManager.finalReceivedHtlc(
 				forward.inChannelId,
-				forward.inHtlcId
+				forward.inHtlcId,
+				true
 			)
 		)
 			return false;
@@ -47057,7 +47081,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * and `only` one after a read of its funding, since a start's first block
 	 * comes before any read. An `early` check leaves the peer the time
 	 * to settle that it has until the watcher's first recheck: it closes only
-	 * for a claim of this side with `FINAL_CLAIM_LAST_BLOCKS` blocks left.
+	 * for a claim of this side with `FINAL_CLAIM_LAST_BLOCKS` blocks left that
+	 * no longer waits for the word of the peer (`FinalDeadlineWaits`).
 	 */
 	private checkFinalDeadlines(
 		height: number,
@@ -47078,6 +47103,33 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.owedFinalPreimage(id, htlcId, hash),
 			(id, htlcId, hash): boolean => this.profileExitDue(id, htlcId, hash),
 			only
+		);
+	}
+
+	/** See `IChannelManagerConfig.finalPaymentLimit`. */
+	private finalPaymentLimit(
+		channelId: string,
+		{ offeredBy, id, paymentHash, cltvExpiry }: IFinalDeadlinePayment
+	): number | null {
+		if (offeredBy === 'peer') return cltvExpiry;
+		const key = `${channelId}:offered-${id}`;
+		const forward = this.forwardedHtlcs.get(key);
+		if (forward) {
+			const { inChannelId, inHtlcId } = forward;
+			try {
+				const incoming = this.receivedEntryOf(inChannelId, inHtlcId);
+				return incoming?.cltvExpiry ?? Infinity;
+			} catch {
+				return Infinity;
+			}
+		}
+		const hash = paymentHash.toString('hex');
+		if (this.htlcPaymentMap.get(key) !== hash) return Infinity;
+		// What pays for a swap has the time limit of the swap: its ceiling, or
+		// not known where an earlier release sent it.
+		return (
+			this.payments.get(hash)?.maxCltvExpiryHeight ??
+			(this.swapLedger?.byPaymentHash(hash).length ? Infinity : null)
 		);
 	}
 
@@ -49375,6 +49427,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				outHtlcId,
 				inboundPaymentHash
 			);
+		// #2434: data older than the peer's knows of an end on the chain alone. An
+		// offer that is not in it can still be open.
+		if (!outState && this.finalStatusOf(outChannelIdHex, true))
+			return !!this.channelManager.finalOfferedHtlc(
+				outChannelIdHex,
+				outHtlcId,
+				inboundPaymentHash
+			)?.terminal;
 
 		// #2187 Step 5a (section 7 with v1.1 MUST-4): a leg on a channel of
 		// the private splice profile reads failed only from its delivered fail
@@ -50912,7 +50972,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	/**
 	 * With this many blocks left to a received HTLC's expiry, its claim does not
-	 * wait the minute that a start gives the peer to settle.
+	 * wait for the watcher's first recheck, a minute after a start. It waits for
+	 * the word of the peer all the same (`FinalDeadlineWaits`).
 	 */
 	private static readonly FINAL_CLAIM_LAST_BLOCKS = 6;
 
@@ -52099,9 +52160,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// type is plain, which a switch changes at its lock: up to the lock of a
 		// switch to an asset, and from the lock of a switch back. The list can
 		// have an open one wait for its funding too, above all after a restart,
-		// until the chain has shown it again. Of one that closes only what is not
-		// decided counts here, on every type once the close is seen: until then
-		// the ledger has it.
+		// until the chain has shown it again. Of one that closes, and of an asset
+		// channel, only what is not decided counts here. Once the close is seen
+		// that is what the close has of it, and until then what the ledger has.
 		for (const info of this.channelManager.finalOpeningInfo()) {
 			const seen = (
 				info.closeStatus ??
@@ -52110,16 +52171,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			for (const output of seen ?? [])
 				if (output.unsettled)
 					unsettledBalanceMsat += BigInt(output.valueSats) * 1000n;
+			if (seen) continue;
+			const id = info.channelId.toString('hex');
+			if (info.auxiliary) {
+				if (info.htlcCount)
+					for (const htlc of this.channelManager.finalAssetHtlcs(id))
+						unsettledBalanceMsat += BigInt(htlc.amountMsat);
+				continue;
+			}
 			const closing = FINAL_CLOSING_STATES.has(info.state);
 			if (
-				seen ||
-				info.auxiliary ||
-				(!closing &&
-					!FINAL_OPEN_STATES.has(info.state) &&
-					info.state !== ChannelState.AWAITING_FUNDING_CONFIRMED)
+				!closing &&
+				!FINAL_OPEN_STATES.has(info.state) &&
+				info.state !== ChannelState.AWAITING_FUNDING_CONFIRMED
 			)
 				continue;
-			const id = info.channelId.toString('hex');
 			// Only its ledger knows the balance. Without one (a new channel until
 			// both sides are ready, or a wallet that makes no updates) the list has
 			// what the opening put in.

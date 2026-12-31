@@ -6124,7 +6124,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						unsettledSats: {
 							type: 'integer',
 							description:
-								'Sats in payments under way, also those that were open in a final channel when it closed, until they are decided'
+								'Sats in payments under way, also in those of a final asset channel, and in those that were open in a final channel when it closed, until they are decided'
 						},
 						splicingSats: {
 							type: 'integer',
@@ -6139,7 +6139,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						assetChannelClosingSats: {
 							type: 'integer',
 							description:
-								"The sats on this wallet's side of its asset channels that are closing: shutting down, negotiating a close, or force closed with its balance output not yet spent in a block. Present only while it has one. A closing asset channel is in no other figure, pendingCloseBalanceSats included: its bitcoin stays under the asset outputs the close or the sweep pays. Excluded from lightning and from total. A final channel whose close is seen counts here when an asset channel's transaction closed it (closeStatus.auxiliary), with what its outputs still have to bring"
+								"The sats on this wallet's side of its asset channels that are closing: shutting down, negotiating a close, or force closed with its balance output not yet spent in a block. Present only while it has one. The balance of a closing asset channel is in no other figure, pendingCloseBalanceSats included: its bitcoin stays under the asset outputs the close or the sweep pays. Excluded from lightning and from total. A final channel whose close is seen counts here when an asset channel's transaction closed it (closeStatus.auxiliary), with what its outputs still have to bring"
 						},
 						conflictedSats: {
 							type: 'integer',
@@ -6151,6 +6151,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							enum: [true],
 							description:
 								"Present when a held channel's splice was adopted before the offsets were kept: its figure is then the live balance, which still counts what the splice moved"
+						},
+						unknownBalanceChannels: {
+							type: 'integer',
+							description:
+								"How many channels have a balance of this wallet that is not known, and that no figure counts: this node's data is older than the peer's (the row's localDataLoss), or a reorganisation took back the splice that an asset channel is on (the row is ERRORED with nothing on either side). A channel leaves the count once its close is seen and closeStatus.outputs has it. Present only while there is one"
 						}
 					}
 				},
@@ -6629,18 +6634,23 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						exit: {
 							type: 'object',
 							description:
-								"Under mainnet's rules, what the way out of a final channel waits for: from the request for this side's exit, or from the peer's commitment in the mempool, until a block has the close. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
+								"Under mainnet's rules, what the way out of a final channel waits for: from the request for this side's exit, or from the peer's commitment in the mempool, until a block has the close. The word peer comes before that, and under any rules. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
 							required: ['waitsFor', 'since'],
 							properties: {
 								waitsFor: {
 									type: 'string',
-									enum: ['block', 'coin', 'package', 'fee', 'server'],
+									enum: ['block', 'coin', 'package', 'fee', 'server', 'peer'],
 									description:
-										'block: the server has the close, and a block will take it. coin: to pay more it needs a confirmed coin that the wallet does not have. package: the server refuses the exit alone and takes no two transactions at once. fee: it is at the most that it may cost, and that is too little now. server: the server refuses it for another reason, or has not shown it yet'
+										'block: the server has the close, and a block will take it. coin: to pay more it needs a confirmed coin that the wallet does not have. package: the server refuses the exit alone and takes no two transactions at once. fee: it is at the most that it may cost, and that is too little now. server: the server refuses it for another reason, or has not shown it yet. peer: nothing is sent yet. The time limit of a payment wants the channel closed, now or within 6 blocks, and that waits until the peer has spoken in this run'
 								},
 								since: {
 									type: 'integer',
 									description: 'ms since the epoch, of this run'
+								},
+								untilHeight: {
+									type: 'integer',
+									description:
+										"With peer: the block at which the node closes the channel without the peer's word"
 								}
 							}
 						},
@@ -6648,6 +6658,12 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							type: 'integer',
 							description:
 								"Under mainnet's rules, since when (ms since the epoch, of this run) no read of a final channel's funding has an answer. Absent while one has, and once a block has the close"
+						},
+						localDataLoss: {
+							type: 'boolean',
+							enum: [true],
+							description:
+								"This node's data of a final channel is older than its peer's, as after a disk or a virtual machine was put back to an earlier day (issue #2434). The peer has shown it, or the chain has a commitment that both sides signed and that the data here does not have. The node signs nothing more on the channel, and only the peer can close it: a force close, a payment, a splice and a close with the peer are refused. The two balances are not known and read 0, and unknownBalanceChannels of the balance counts the channel. It stays after the close, whose closeStatus.outputs say what comes home. docs/CLOSING-ON-CHAIN.md says what to tell a person"
 						},
 						restoreRevokedRisk: {
 							type: 'boolean',
@@ -6805,8 +6821,13 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						outputs: {
 							type: 'array',
 							description:
-								"Of a final channel: the outputs of the close that are this wallet's, or may become it, each at the place where it is now. One that the peer took in a block is not in the list any more. Absent before the close is seen, and where this wallet has no data of the transaction. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
+								"Of a final channel: the outputs of the close that are this wallet's, or may become it, each at the place where it is now. One that the peer took in a block is not in the list any more. Absent before the close is seen, and where this wallet cannot tell what is on it. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
 							items: { $ref: '#/components/schemas/FinalCloseOutput' }
+						},
+						unknownPayments: {
+							type: 'integer',
+							description:
+								"Of a final channel whose data here is older than its peer's (localDataLoss): how many payments were open on the close, at least, that the data here cannot tell. Nothing looks after them. Absent where there is none"
 						}
 					}
 				},

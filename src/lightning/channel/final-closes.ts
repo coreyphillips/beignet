@@ -10,6 +10,7 @@ import {
 	FinalCloseRead,
 	type FinalClosePartKind,
 	type IFinalClosePart,
+	type IFinalCloseParts,
 	type IFinalClosePass,
 	type IFinalCloseSpend
 } from '../chain/final-close';
@@ -100,13 +101,15 @@ export interface IFinalClose {
 	txid: string;
 	/** 0 in the mempool. */
 	height: number;
-	/** `unknown`: a commitment that this side has no data of. */
+	/** `unknown`: a transaction that this side has no data of. */
 	closer: 'local' | 'remote' | 'cooperative' | 'unknown';
 	/** The outpoints that it spends, as `txid:index`. */
 	spends: string[];
 	/** It is an asset channel's. */
 	asset?: true;
-	/** Absent where this side does not know the transaction. */
+	/** A commitment that is newer than the data here (#2434). */
+	later?: IFinalCloseParts['later'];
+	/** Absent where this side does not know the transaction, or its balance on it. */
 	parts?: IPart[];
 	/** Up to which height all of it was settled, and how deep, at the last whole pass. */
 	end?: { settled: number; depth: number };
@@ -326,7 +329,7 @@ export class FinalCloses {
 	begin(
 		id: string,
 		tx: Transaction,
-		seen: Pick<IFinalClose, 'height' | 'closer' | 'spends'> & {
+		seen: Pick<IFinalClose, 'height' | 'closer' | 'spends' | 'later'> & {
 			asset: boolean;
 			/** The outputs that this side may have to claim. */
 			parts?: readonly IFinalClosePart[];
@@ -414,6 +417,7 @@ export class FinalCloses {
 				closer,
 				spends: [...spends],
 				...(seen.asset && { asset: true }),
+				...(seen.later && { later: seen.later }),
 				...((seen.parts || seen.paid) && {
 					parts: [...reads.map(partOf), ...paid]
 				})
@@ -460,10 +464,14 @@ export class FinalCloses {
 		close: IFinalClose
 	): Pick<
 		ICloseStatus,
-		'resolution' | 'over' | 'fundsAvailableHeight' | 'outputs'
+		| 'resolution'
+		| 'over'
+		| 'fundsAvailableHeight'
+		| 'outputs'
+		| 'unknownPayments'
 	> {
 		const { tip } = this;
-		const { height, parts, closer, end } = close;
+		const { height, parts, closer, end, later } = close;
 		const deep = (depth: number): boolean =>
 			!!end && end.depth >= depth && tip - end.settled >= depth;
 		const own =
@@ -480,6 +488,9 @@ export class FinalCloses {
 			...(own && { fundsAvailableHeight: height + own.delay }),
 			...(parts && {
 				outputs: parts.flatMap((part) => outputOf(part, tip) ?? [])
+			}),
+			...(later?.unknownPayments && {
+				unknownPayments: later.unknownPayments
 			}),
 			over: deep(OVER_DEPTH)
 		};

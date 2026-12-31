@@ -2,7 +2,8 @@
  * Under mainnet's rules, what the way out of a final channel waits for until a
  * block has it, and since when no read of the channel's funding has an answer.
  * Both are for the channel's row and the log. They are kept in memory, so that
- * a start tells them, and counts their time, anew.
+ * a start tells them, and counts their time, anew. What an exit waits for that
+ * nothing has asked for yet is in final-deadline-waits.ts, under any rules.
  */
 
 /**
@@ -11,14 +12,24 @@
  * `package`: the server refuses the exit alone and takes no two transactions
  * at once. `fee`: the exit is at the most that it may cost, or that is not
  * enough for one that pays more. `server`: the server refuses it for another
- * reason, or has not shown it yet.
+ * reason, or has not shown it yet. `peer`: the time limit of a payment wants an
+ * exit, now or within 6 blocks, which goes out once the peer has spoken, or at
+ * `untilHeight`.
  */
-export type FinalExitWait = 'block' | 'coin' | 'package' | 'fee' | 'server';
+export type FinalExitWait =
+	| 'block'
+	| 'coin'
+	| 'package'
+	| 'fee'
+	| 'server'
+	| 'peer';
 
 export interface IFinalExitWait {
 	waitsFor: FinalExitWait;
 	/** Since when, in ms since the epoch. */
 	since: number;
+	/** With `peer`: the block at which the exit goes out without its word. */
+	untilHeight?: number;
 }
 
 export class FinalExitWaits {

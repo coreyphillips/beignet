@@ -61,7 +61,10 @@ function readPoint(hex: string): Buffer {
 	return key;
 }
 
-function readBasepoints(points: OpeningBasepoints): IChannelBasepoints {
+/** A side's basepoints as the opening's terms have them. */
+export function channelBasepoints(
+	points: OpeningBasepoints
+): IChannelBasepoints {
 	if (
 		Object.keys(points).length !== 6 ||
 		![
@@ -299,8 +302,8 @@ function buildValidatedView(
 		throw new Error('Unexpected opening commitment terms');
 	if (owner !== 'local' && owner !== 'remote')
 		throw new Error('Invalid opening commitment owner');
-	const local = readBasepoints(terms.localBasepoints);
-	const remote = readBasepoints(terms.remoteBasepoints);
+	const local = channelBasepoints(terms.localBasepoints);
+	const remote = channelBasepoints(terms.remoteBasepoints);
 	if (
 		terms.localBasepoints.fundingPubkey !== candidate.localFundingPubkey ||
 		terms.remoteBasepoints.fundingPubkey !== candidate.remoteFundingPubkey ||
@@ -365,14 +368,9 @@ function buildValidatedView(
 	);
 	let total = balances.localBalanceMsat + balances.remoteBalanceMsat;
 	const seen = new Set<string>();
-	const prepared: {
-		htlc: IFinalCommitmentHtlc;
-		offered: boolean;
-		tree: ITaprootHtlcOutput;
-		amount: bigint;
-	}[] = [];
+	const prepared: ICommitmentPayment[] = [];
 	for (const htlc of htlcs) {
-		const { id, offeredBy, amountMsat, paymentHash, cltvExpiry } = htlc;
+		const { id, offeredBy, amountMsat, paymentHash } = htlc;
 		const htlcKey = offeredBy + '/' + id;
 		if (
 			typeof id !== 'bigint' ||
@@ -386,21 +384,13 @@ function buildValidatedView(
 			seen.has(htlcKey)
 		)
 			throw new Error('Invalid commitment HTLC');
-		assertFinalTaprootHtlcExpiry(cltvExpiry);
+		assertFinalTaprootHtlcExpiry(htlc.cltvExpiry);
 		seen.add(htlcKey);
 		total += amountMsat;
 		const amount = amountMsat / 1000n;
 		if (amount < dust) continue;
 		const offered = localOwner === (offeredBy === 'local');
-		const args = [
-			keys.revocationPubkey,
-			keys.localHtlcPubkey,
-			keys.remoteHtlcPubkey,
-			paymentHash
-		] as const;
-		const tree = offered
-			? buildTaprootOfferedHtlcOutput(...args, undefined, 'final')
-			: buildTaprootReceivedHtlcOutput(...args, cltvExpiry, undefined, 'final');
+		const tree = paymentTree(keys, htlc, offered);
 		prepared.push({ htlc, offered, tree, amount });
 	}
 	if (total !== BigInt(funding.outs[fundingIndex].value) * 1000n)
@@ -515,21 +505,9 @@ function buildValidatedView(
 		const h = item.htlc;
 		const leaves = byHtlc.get(h.offeredBy + '/' + h.id);
 		if (!leaves) continue;
-		const args = [
-			keys.revocationPubkey,
-			keys.localHtlcPubkey,
-			keys.remoteHtlcPubkey,
-			h.paymentHash
-		] as const;
-		const format = { finalLeaf: leaves.output };
-		item.tree = item.offered
-			? buildTaprootOfferedHtlcOutput(...args, undefined, format)
-			: buildTaprootReceivedHtlcOutput(
-					...args,
-					h.cltvExpiry,
-					undefined,
-					format
-			  );
+		item.tree = paymentTree(keys, h, item.offered, {
+			finalLeaf: leaves.output
+		});
 		tx.outs[index].script = item.tree.output;
 		attached++;
 	}
@@ -538,48 +516,93 @@ function buildValidatedView(
 			'Asset HTLC requires a matching untrimmed commitment output'
 		);
 	const signedHtlcs = outputMap.htlcs.map((outputIndex, i) => {
-		const { htlc, offered, tree, amount } =
-			prepared[outputMap.htlcOriginalIndices[i]];
-		const leaves = byHtlc.get(htlc.offeredBy + '/' + htlc.id);
-		const childFormat = leaves ? { finalLeaf: leaves.secondLevel } : 'final';
-		const childKeys = [
-			keys.revocationPubkey,
-			keys.localDelayedPubkey,
-			toSelfDelay
-		] as const;
-		const secondLevelTx = offered
-			? buildTaprootHtlcTimeoutTx(
-					tx.getId(),
-					outputIndex,
-					amount,
-					htlc.cltvExpiry,
-					...childKeys,
-					undefined,
-					childFormat
-			  )
-			: buildTaprootHtlcSuccessTx(
-					tx.getId(),
-					outputIndex,
-					amount,
-					...childKeys,
-					undefined,
-					childFormat
-			  );
-		const leaf = offered ? tree.timeout : tree.success;
-		return {
-			htlc,
-			offered,
+		const item = prepared[outputMap.htlcOriginalIndices[i]];
+		const leaves = byHtlc.get(item.htlc.offeredBy + '/' + item.htlc.id);
+		return paymentView(
+			tx,
+			keys,
+			toSelfDelay,
 			outputIndex,
-			tree,
-			leaf,
-			secondLevelTx,
-			digest: taprootHtlcLeafSighash(
-				secondLevelTx,
-				tree.output,
-				Number(amount),
-				leaf.script
-			)
-		};
+			item,
+			leaves && { finalLeaf: leaves.secondLevel }
+		);
 	});
 	return { tx, outputMap, keys, toSelfDelay, htlcs: signedHtlcs };
+}
+
+/** A payment that has an output of its own on a commitment. */
+export interface ICommitmentPayment {
+	htlc: IFinalCommitmentHtlc;
+	/** The commitment's holder offered it. */
+	offered: boolean;
+	tree: ITaprootHtlcOutput;
+	/** In sats. */
+	amount: bigint;
+}
+
+/** The output of `htlc` on the commitment with these keys. */
+export function paymentTree(
+	keys: ICommitmentKeys,
+	{ paymentHash, cltvExpiry }: IFinalCommitmentHtlc,
+	offered: boolean,
+	format: 'final' | { finalLeaf: ITaprootAuxLeaf } = 'final'
+): ITaprootHtlcOutput {
+	const args = [
+		keys.revocationPubkey,
+		keys.localHtlcPubkey,
+		keys.remoteHtlcPubkey,
+		paymentHash
+	] as const;
+	return offered
+		? buildTaprootOfferedHtlcOutput(...args, undefined, format)
+		: buildTaprootReceivedHtlcOutput(...args, cltvExpiry, undefined, format);
+}
+
+/** Output `outputIndex` of the commitment `tx`, with the holder's second-level transaction. */
+export function paymentView(
+	tx: Transaction,
+	keys: ICommitmentKeys,
+	toSelfDelay: number,
+	outputIndex: number,
+	{ htlc, offered, tree, amount }: ICommitmentPayment,
+	childFormat: 'final' | { finalLeaf: ITaprootAuxLeaf } = 'final'
+): IFinalCommitmentView['htlcs'][number] {
+	const childKeys = [
+		keys.revocationPubkey,
+		keys.localDelayedPubkey,
+		toSelfDelay
+	] as const;
+	const secondLevelTx = offered
+		? buildTaprootHtlcTimeoutTx(
+				tx.getId(),
+				outputIndex,
+				amount,
+				htlc.cltvExpiry,
+				...childKeys,
+				undefined,
+				childFormat
+		  )
+		: buildTaprootHtlcSuccessTx(
+				tx.getId(),
+				outputIndex,
+				amount,
+				...childKeys,
+				undefined,
+				childFormat
+		  );
+	const leaf = offered ? tree.timeout : tree.success;
+	return {
+		htlc,
+		offered,
+		outputIndex,
+		tree,
+		leaf,
+		secondLevelTx,
+		digest: taprootHtlcLeafSighash(
+			secondLevelTx,
+			tree.output,
+			Number(amount),
+			leaf.script
+		)
+	};
 }

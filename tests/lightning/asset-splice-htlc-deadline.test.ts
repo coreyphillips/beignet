@@ -93,7 +93,8 @@ describe('Asset splice quiescence with an irrevocable HTLC', function () {
 	function device(
 		proposal: (ctx: IAssetSpliceContext) => Promise<Buffer> = async () =>
 			Buffer.from('proposal'),
-		index = 0
+		index = 0,
+		goes?: (channel: string, limit: number, at: number) => boolean
 	) {
 		const d = fixture.f.devices[index],
 			id = fixture.f.id,
@@ -123,7 +124,8 @@ describe('Asset splice quiescence with an irrevocable HTLC', function () {
 				disconnect: (p: string) => disconnected.push(p),
 				close: (c: string) => {
 					exits.push(d.store.requestFinalOpeningExit(c));
-				}
+				},
+				...(goes && { goes })
 			}
 		);
 		transports.push(t);
@@ -227,7 +229,8 @@ describe('Asset splice quiescence with an irrevocable HTLC', function () {
 				.records.some((r) => r.field === 'retired')
 		);
 	});
-	it('preserves an irreversible wallet reservation on timeout and resolves the latest signed parent offline at the claim margin', async () => {
+	/** A splice that the wallet has authorised, and that has run out of time. */
+	async function authorised() {
 		let ctx: IAssetSpliceContext | undefined;
 		const n = device(async (c) => {
 			ctx = c;
@@ -246,6 +249,27 @@ describe('Asset splice quiescence with an irrevocable HTLC', function () {
 		});
 		clock!.tick(60000);
 		await nextTurn();
+		return { n, ctx };
+	}
+	it('asks at each block from 6 before the claim margin on whether its exit goes out, and takes it once', async () => {
+		const { n } = await authorised();
+		n.t.destroy();
+		const asked: number[] = [];
+		const offline = device(undefined, 0, (channel, limit, at) => {
+			assert.deepEqual([channel, limit, at], [n.id, expiry, expiry - 18]);
+			asked.push(tip);
+			return tip >= expiry - 16;
+		});
+		for (tip = expiry - 27; tip < expiry - 10; tip++)
+			offline.t.checkHtlcDeadlines(tip, 18);
+		assert.deepEqual(
+			asked.map((height) => height - expiry),
+			[-24, -23, -22, -21, -20, -19, -18, -17, -16]
+		);
+		assert.equal(offline.exits.length, 1);
+	});
+	it('preserves an irreversible wallet reservation on timeout and resolves the latest signed parent offline at the claim margin', async () => {
+		const { n, ctx } = await authorised();
 		assert.deepEqual(n.disconnected, [n.peer]);
 		assert(!ctx.currentParent());
 		assert.deepEqual(n.abandoned, []);

@@ -1654,7 +1654,7 @@ export interface IChannelInfo {
 	 * from the request for this side's exit, or from the peer's commitment in
 	 * the mempool, until a block has the close. `since` is in ms since the
 	 * epoch, of this run. docs/CLOSING-ON-CHAIN.md says what each word means
-	 * for a person.
+	 * for a person. The word `peer` comes before that, and under any rules.
 	 */
 	exit?: IFinalExitWait;
 	/**
@@ -1663,6 +1663,14 @@ export interface IChannelInfo {
 	 * and once a block has the close.
 	 */
 	fundingUnreadSince?: number;
+	/**
+	 * This node's data of a final channel is older than its peer's, as after a
+	 * disk was put back to an earlier day (#2434). It signs nothing more on the
+	 * channel, and only the peer can close it. The two balances are not known:
+	 * they read 0. It stays after the close, whose `closeStatus.outputs` say
+	 * what comes home.
+	 */
+	localDataLoss?: true;
 }
 
 /**
@@ -1699,7 +1707,7 @@ export interface ICloseStatus {
 	 */
 	fundsAvailableHeight?: number;
 	/**
-	 * Of a final channel only, as the two below: the transaction that closed it
+	 * Of a final channel only, as the three below: the transaction that closed it
 	 * is an asset channel's. The channel's own `auxiliary` is its current type,
 	 * and a close in the middle of a switch can be of the other one.
 	 */
@@ -1707,10 +1715,16 @@ export interface ICloseStatus {
 	/**
 	 * The outputs of the close that are this side's, or may become it, each at
 	 * the place where it is now. One that the peer took in a block is not in the
-	 * list any more. Absent before the close is seen, and where this side has no
-	 * data of the transaction.
+	 * list any more. Absent before the close is seen, and where this side cannot
+	 * tell what is on it.
 	 */
 	outputs?: IFinalCloseOutput[];
+	/**
+	 * How many payments were open on the close, at least, that this side's older
+	 * data cannot tell (`IChannelInfo.localDataLoss`). Nothing looks after them.
+	 * Absent where there is none.
+	 */
+	unknownPayments?: number;
 	/**
 	 * Always there on a final channel, and absent on every other: nothing more
 	 * is to come of the close. True once every output is settled and all of it

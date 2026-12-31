@@ -21,7 +21,8 @@ import {
 	type Watched
 } from './helpers/closed-channel';
 import { conversionInit } from './helpers/conversion-managers';
-import { idle, type ExitWorld } from './helpers/final-exit-world';
+import { idle, sent, type ExitWorld } from './helpers/final-exit-world';
+import { meet, olderAsset, olderPlain } from './helpers/older-data';
 import { releasedFinal } from './helpers/released-final';
 
 const byUs = (w: ExitWorld): unknown => w.forceClose();
@@ -120,6 +121,40 @@ for (const version of ['0.47.12', '0.47.14']) {
 					expect(x.line).to.equal(twin.line);
 				}
 				expect(x.line).to.contain(' resolved over ');
+			});
+
+			it("has it about one whose data is older than its peer's (#2434), whatever the release was asked", async () => {
+				for (const older of [olderPlain, olderAsset]) {
+					const make = (): Promise<Watched> =>
+						older(s, { rounds: [1, 1], bare: true, act: meet });
+					const [x, twin] = [await make(), await make()];
+					const closes = ({ chain, known }: ExitWorld): unknown =>
+						chain.admit(
+							known.find(
+								([name]) => name === "the peer's latest commitment"
+							)![1]
+						);
+					// The release does not read the mark of an asset channel. The server
+					// does not take the old exit.
+					x.w.refuse = (): string => 'min relay fee not met';
+					await back(x, 2, (w) =>
+						expect(w.forceClose().ok).to.equal(older === olderAsset)
+					);
+					x.w.refuse = undefined;
+					x.w.take();
+					await x.mine(2);
+					await twin.mine(4);
+					expect(x.line).to.equal(twin.line);
+					expect(sent(x.w.take())).to.not.include('our old commitment');
+					await back(x, 1, closes);
+					closes(twin.w);
+					await twin.mine(1);
+					expect(x.line).to.equal(twin.line);
+					await x.mine(8);
+					await twin.mine(8);
+					expect(x.line).to.equal(twin.line);
+					expect(x.line).to.contain(' sweeping over ');
+				}
 			});
 
 			it('has it about an asset channel, whose units the wallet host has by then', async () => {

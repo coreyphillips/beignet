@@ -193,12 +193,12 @@ export function plainWire(
 		throw new Error('Plain final wire did not settle');
 	}
 	/** Splice 10500 sat out of side 0 and stop with the child funded and unadopted. */
-	const spliceOut = (): Promise<Transaction> =>
+	const spliceOut = (locktime = 0): Promise<Transaction> =>
 		splice({
 			localDelta: '-10500',
 			feeBudget: '500',
 			feerate: 253,
-			locktime: 0,
+			locktime,
 			inputs: [],
 			outputs: [
 				{

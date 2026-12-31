@@ -227,6 +227,7 @@ function payment(seed: number): IPaymentInfo {
 		direction: PaymentDirection.OUTGOING,
 		sharedSecrets: [bytes(seed + 2), bytes(seed + 3)],
 		retryCount: 2,
+		maxCltvExpiryHeight: 900_000 + seed,
 		createdAt: 1_700_000_000_000 + seed,
 		completedAt: 1_700_000_001_000 + seed,
 		metadata: { label: `payment ${seed}` }

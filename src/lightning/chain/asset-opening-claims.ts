@@ -51,12 +51,14 @@ import {
 import { tapleafHash, signTaprootHtlcLeaf } from '../script/htlc-taproot';
 import { MAX_STANDARD_TX_WEIGHT } from '../interactive-tx/validation';
 import {
+	commitmentClaims,
 	finalLeafClaim,
 	type IFinalOutputClaim,
 	recordedChannelType,
 	resting,
 	rising
 } from './final-output-claims';
+import { laterCommitment } from './later-commitment';
 
 /** What the wallet host's payout of a balance weighs at most, in vB: one input, one output. */
 const PAYOUT_VBYTES = 155;
@@ -155,7 +157,20 @@ export function assetOpeningOutputClaims(
 		session.channelKeyIndex
 	);
 	const [match] = matchedAssetPayoutViews(storage, id, parent, branch);
-	if (!match) return [];
+	if (!match) {
+		const later = laterCommitment(runtime, id, parent);
+		if (!later) return [];
+		const { toLocal, toRemote } = later.view.outputMap;
+		const balance = later.holder === 'local' ? toLocal : toRemote;
+		// The keys tell this side's balance only where it has no units.
+		return balance === undefined
+			? markFinalClose([], { local: false, asset: true, later: {} })
+			: commitmentClaims(runtime, id, parent, destination, feeRate, rules, {
+					...later,
+					asset: true,
+					preimageOf: () => undefined
+			  });
+	}
 	const {
 		revoked,
 		holder,

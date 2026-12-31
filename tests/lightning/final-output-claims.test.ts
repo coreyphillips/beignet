@@ -25,7 +25,8 @@ import { alice, bob, signingFixture } from './helpers/final-opening-signing';
 function fixture(
 	owner: 'local' | 'remote' | 'revoked',
 	trimOffer = false,
-	rate = 1
+	rate = 1,
+	older = false
 ): {
 	view: IFinalCommitmentView;
 	claims: ReturnType<typeof finalOpeningOutputClaims>;
@@ -116,6 +117,7 @@ function fixture(
 		root: alice.root,
 		storage: {
 			canUpdateFinalCommitments: true,
+			loadMetadata: () => (older ? '{}' : null),
 			loadFinalOpeningSession: () => ({ channelKeyIndex: alice.index }),
 			loadFinalResolutionStates: () => ({
 				local: local.s,
@@ -147,6 +149,12 @@ describe('final commitment on-chain claims', () => {
 		expect(fixture('local', true).trimmed).to.deep.equal([0n]);
 		expect(fixture('remote', true).trimmed).to.deep.equal([0n]);
 		expect(fixture('local').trimmed).to.deep.equal([]);
+	});
+
+	it("says nothing of it where the data here is older than the peer's: it may have been paid since (#2434)", () => {
+		const { trimmed, claims } = fixture('remote', true, 1, true);
+		expect(trimmed).to.deep.equal([]);
+		expect(claims).to.have.length(fixture('remote', true).claims.length);
 	});
 
 	it('uses both presigned holder HTLC children, then waits for the second-level delayed outputs', () => {

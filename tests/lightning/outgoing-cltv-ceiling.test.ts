@@ -5,17 +5,32 @@
  * refund height: no HTLC it sends may expire past that height less its claim
  * margin, on any attempt, retry or MPP part. The router bound is advisory;
  * the dispatch gate in sendPaymentToRoute / sendPaymentMpp is the guarantee
- * and fails closed with no record, no mapping and no HTLC.
+ * and fails closed with no record, no mapping and no HTLC. The payment's record
+ * keeps the ceiling (#2434).
  */
 
 import { expect } from 'chai';
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
 import {
+	IPaymentInfo,
 	LightningErrorCode,
 	LightningPaymentError,
+	PaymentDirection,
 	PaymentStatus
 } from '../../src/lightning/node/types';
+import {
+	decodeFrame,
+	encodeFrame
+} from '../../src/lightning/recovery/frame-codec';
+import {
+	deserializePaymentInfo,
+	serializePaymentInfo
+} from '../../src/lightning/storage/serialization';
+import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { HtlcState } from '../../src/lightning/channel/types';
 import { NetworkGraph } from '../../src/lightning/gossip/network-graph';
 import { findRouteToBlindedPath } from '../../src/lightning/gossip/pathfinding';
@@ -55,14 +70,116 @@ function codeOf(fn: () => unknown): string | undefined {
 	}
 }
 
+/** The store has the ceiling of a payment when each of its `htlcs` leaves, and after a restart. */
+function expectKept(
+	seed: number,
+	make: (
+		seed: number,
+		storage: SqliteStorage
+	) => { alice: LightningNode; bob: LightningNode },
+	amountMsat: bigint,
+	htlcs: number
+): void {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cltv-ceiling-'));
+	const file = path.join(dir, 'node.db');
+	let storage = new SqliteStorage(file);
+	storage.open();
+	try {
+		const { alice, bob } = make(seed, storage);
+		const { hash } = makeExternalHash();
+		const { bolt11 } = bob.createInvoice({
+			amountMsat,
+			description: 'kept',
+			hold: true,
+			paymentHash: hash
+		});
+		const manager = alice.getChannelManager();
+		const add = manager.addHtlc.bind(manager);
+		const stored: (number | undefined)[] = [];
+		manager.addHtlc = (...args): ReturnType<typeof add> => {
+			const payment = storage.loadPayment(hash.toString('hex'));
+			stored.push(payment?.maxCltvExpiryHeight);
+			return add(...args);
+		};
+		alice.sendPaymentWithOptions(bolt11, { maxCltvExpiryHeight: 1200 });
+		expect(stored).to.deep.equal(Array(htlcs).fill(1200));
+		alice.destroy();
+		storage.close();
+		storage = new SqliteStorage(file);
+		storage.open();
+		const again = createNode(TAG, seed, storage);
+		expect(again.getPayment(hash)).to.include({
+			status: PaymentStatus.PENDING,
+			maxCltvExpiryHeight: 1200
+		});
+		again.destroy();
+	} finally {
+		storage.close();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 describe('Outgoing CLTV ceiling (issue #737 phase 2)', function () {
+	it('is in the row, the recovery frame and the snapshot of a payment that has one, and of no other', function () {
+		for (const kept of [{ maxCltvExpiryHeight: 1200 }, {}]) {
+			const payment: IPaymentInfo = {
+				paymentHash: crypto.randomBytes(32),
+				amountMsat: 1000n,
+				...kept,
+				status: PaymentStatus.PENDING,
+				direction: PaymentDirection.OUTGOING,
+				createdAt: 1
+			};
+			const paymentHash = payment.paymentHash.toString('hex');
+			const { mutations, snapshot } = decodeFrame(
+				encodeFrame({
+					version: 1,
+					writerEpoch: 1n,
+					sequence: 1n,
+					previousFrameHash: Buffer.alloc(32),
+					timestamp: 1,
+					mutations: [{ type: 'payment_state', paymentHash, payment }],
+					outboundMessages: [],
+					snapshot: {
+						channels: [],
+						keyIndices: [],
+						chainMonitors: [],
+						preimages: [],
+						payments: [{ paymentHash, payment }],
+						paymentSecrets: [],
+						htlcPaymentMappings: [],
+						forwardedHtlcs: [],
+						htlcSharedSecrets: [],
+						invoices: [],
+						invoicePathIds: [],
+						forwardingEvents: [],
+						outbox: []
+					}
+				})
+			);
+			for (const read of [
+				deserializePaymentInfo(serializePaymentInfo(payment)),
+				(mutations[0] as { payment: IPaymentInfo }).payment,
+				snapshot!.payments[0].payment
+			]) {
+				expect('maxCltvExpiryHeight' in read).to.equal(
+					'maxCltvExpiryHeight' in kept
+				);
+				expect(read).to.include(kept);
+			}
+		}
+	});
+
 	describe('single path', function () {
-		function pair(seed: number): {
+		function pair(
+			seed: number,
+			storage?: SqliteStorage
+		): {
 			alice: LightningNode;
 			bob: LightningNode;
 			channelId: Buffer;
 		} {
-			const alice = createNode(TAG, seed);
+			const alice = createNode(TAG, seed, storage);
 			const bob = createNode(TAG, seed + 1);
 			connectNodes(alice, bob);
 			alice.handleNewBlock(1000);
@@ -143,6 +260,10 @@ describe('Outgoing CLTV ceiling (issue #737 phase 2)', function () {
 			expect(live[0].cltvExpiry).to.equal(need);
 			expect(live[0].cltvExpiry).to.be.at.most(need);
 			bob.cancelHoldInvoice(hash);
+		});
+
+		it('is stored with the payment before its HTLC leaves', function () {
+			expectKept(11, pair, 1_000_000n, 1);
 		});
 
 		it('rejects a ceiling that is not above the current height', function () {
@@ -262,12 +383,15 @@ describe('Outgoing CLTV ceiling (issue #737 phase 2)', function () {
 	});
 
 	describe('MPP parts', function () {
-		function split(seed: number): {
+		function split(
+			seed: number,
+			storage?: SqliteStorage
+		): {
 			alice: LightningNode;
 			bob: LightningNode;
 			channels: Buffer[];
 		} {
-			const alice = createNode(TAG, seed);
+			const alice = createNode(TAG, seed, storage);
 			const bob = createNode(TAG, seed + 1);
 			connectNodes(alice, bob);
 			alice.handleNewBlock(1000);
@@ -307,6 +431,10 @@ describe('Outgoing CLTV ceiling (issue #737 phase 2)', function () {
 			expect(view.resolved).to.equal(false);
 			expect(view.latestOutstandingExpiry).to.equal(need);
 			bob.cancelHoldInvoice(hash);
+		});
+
+		it('is stored with the payment before its first part leaves', function () {
+			expectKept(26, split, 150_000_000n, 2);
 		});
 
 		it('a ceiling the parts cannot meet sends no part at all', function () {

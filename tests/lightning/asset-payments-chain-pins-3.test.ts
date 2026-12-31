@@ -11,7 +11,8 @@
  *   a in the window gives no exit at a's E - 18; at a's E + 6 S exits.
  * - K17 (section 2 c): S's round past S's offer fails R's HTLC b, which has
  *   the id of S's own HTLC a: a stays in the round's next state, so S
- *   exits at a's E - 18.
+ *   exits at a's E - 18. In a wallet that waits for the word of its peer
+ *   (#2434) it does so once R has spoken.
  *
  * Texts are literals.
  */
@@ -169,7 +170,7 @@ describe('Routed asset payments: pins of the Step 6a transport keep and round re
 
 	// H5 (a resolution of the other side's HTLC removes this side's HTLC of
 	// the same id from the round's next state).
-	it("K17. S's round past its offer fails R's HTLC b, of the id of S's HTLC a: S exits at a's E - 18", async () => {
+	const exitsInTheWindow = async (waits: boolean): Promise<void> => {
 		await withPaymentsSwitch(async () => {
 			const x = await managers(s);
 			const { p, S, R, tip } = x;
@@ -206,8 +207,28 @@ describe('Routed asset payments: pins of the Step 6a transport keep and round re
 					head.nextNumber + '/offer'
 				)
 			).to.equal(true);
-			expect(x.at(tip + 144 - 19)).to.have.length(0);
+			const manager = p.managers[S] as unknown as {
+				config: { finalPaymentLimit?: () => null };
+				finalTransport: { heardAt(): number | undefined };
+			};
+			if (waits) {
+				manager.config.finalPaymentLimit = (): null => null;
+				manager.finalTransport.heardAt = (): undefined => undefined;
+				const key = 'final-exit-wanted/' + p.id;
+				const counted = (): unknown => p.stores[S].loadMetadataByPrefix(key);
+				x.at(tip + 144 - 25);
+				expect(counted()).to.deep.equal([]);
+				x.at(tip + 144 - 24);
+				const value = JSON.stringify({ [`local/${a}`]: tip + 144 - 24 });
+				expect(counted()).to.deep.equal([{ key, value }]);
+				expect(x.at(tip + 144 - 18)).to.have.length(0);
+				manager.finalTransport.heardAt = (): number => 0;
+			} else expect(x.at(tip + 144 - 19)).to.have.length(0);
 			expect(x.at(tip + 144 - 18)).to.have.length(1);
 		});
-	});
+	};
+	it("K17. S's round past its offer fails R's HTLC b, of the id of S's HTLC a: S exits at a's E - 18", () =>
+		exitsInTheWindow(false));
+	it('K17. The same in a wallet that waits for the word of its peer (#2434), from 6 blocks before on: S exits once R has spoken', () =>
+		exitsInTheWindow(true));
 });
