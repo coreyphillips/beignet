@@ -2,8 +2,8 @@
  * A cooperative close of an asset channel that crosses a splice, or a switch
  * to bitcoin, that the other side begins. The close cannot be taken back, so
  * what is not agreed yet ends and the close goes on by itself: with no block,
- * no reconnect and no wait for the two minutes a proposal lives. What a side
- * has signed for release is never given up.
+ * no reconnect and no wait for the two minutes a proposal lives. It gives up
+ * nothing that a side has signed for release.
  */
 import { expect } from 'chai';
 import type { AssetSpliceHost } from '../../src/lightning/channel/asset-splice-transport';
@@ -18,7 +18,14 @@ import {
 } from './helpers/asset-close-run';
 import { withPaymentsSwitch } from './helpers/asset-payments-round';
 import { scratch } from './helpers/channel-type-pairs';
-import { cross, rootOf, sentOf } from './helpers/close-messages';
+import {
+	closeWhileSigning,
+	closeWhileWalletSigns,
+	cross,
+	rootOf,
+	sentOf,
+	WHILE_SIGNING
+} from './helpers/close-messages';
 import { releasedEntry } from './helpers/conversion-funding';
 import {
 	agreeOnTerms,
@@ -301,6 +308,19 @@ describe('A cooperative close of an asset channel that crosses', function () {
 						expect(r.p.recycled).to.deep.equal([[], []]);
 					});
 				});
+
+		for (const closing of ['giver', 'taker'] as const)
+			it(`closed by its ${closing} after each message with which the two sign it: the close goes on, or is refused and the switch goes on`, async () => {
+				expect(
+					await closeWhileSigning(switchRun, closing, closed)
+				).to.deep.equal(WHILE_SIGNING[closing]);
+			});
+
+		it('closed by its giver, whose wallet is signing it for release: the signature is not used, and the close goes on', async () => {
+			const r = await switchRun();
+			await closeWhileWalletSigns(r.p);
+			closed(r);
+		});
 
 		it('when the giver has released it: the taker refuses to close, and the switch goes through', async () => {
 			await withPaymentsSwitch(async () => {

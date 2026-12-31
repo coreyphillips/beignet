@@ -115,6 +115,8 @@ export interface IFinalConversionReconnect {
 	): Buffer | null;
 	/** The connection is established: the conversion's answer goes out. */
 	established(id: string, peer: string): void;
+	/** Whether the peer holds a release that is not funded here, and so takes no close (#2454). */
+	peerHolds?(id: string): boolean;
 	/** Our TLV 5 in place of `current` while a released candidate is locked, or undefined to keep it (#2151 Step 5a). */
 	locked?(
 		id: string,
@@ -382,10 +384,24 @@ export class FinalOpeningTransport {
 			this.send(connection.peer, response.type, response.payload);
 	}
 
-	/** Once for each connection, as soon as its channel takes updates. */
+	/** A stored close goes on, once what held it back is over. Never throws. */
+	resumeClose(id: string): void {
+		try {
+			this.replayClose(id);
+		} catch (error) {
+			this.refuse(Buffer.from(id, 'hex'), String(error));
+		}
+	}
+
+	/** Once for each connection, as soon as its channel takes updates and its peer a close. */
 	private replayClose(id: string): void {
 		const connection = this.connections.get(id);
-		if (!connection || connection.closeReplayed || !this.updatesReady(id))
+		if (
+			!connection ||
+			connection.closeReplayed ||
+			!this.updatesReady(id) ||
+			this.conversion?.peerHolds?.(id)
+		)
 			return;
 		connection.closeReplayed = true;
 		const close = this.runtime.storage.loadFinalSimpleClose(id);
@@ -781,11 +797,7 @@ export class FinalOpeningTransport {
 			this.sendReady(id);
 			this.resumeUpdates(id);
 			// A connection made before the depth was known has not sent it yet.
-			try {
-				this.replayClose(id);
-			} catch (error) {
-				this.refuse(Buffer.from(id, 'hex'), String(error));
-			}
+			this.resumeClose(id);
 			// Contained: in the import's tail a throw would read as a failed
 			// import, unset the depth and refuse the channel (#2187 Step 7,
 			// 7c, 1.4 (a)).

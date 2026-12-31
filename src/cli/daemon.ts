@@ -510,6 +510,8 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// Its transient sibling (issue #633): the splice was held off by a state
 	// that ends on its own, so waiting genuinely changes the answer.
 	SPLICE_BUSY: 503,
+	// The same for a cooperative close (#2454).
+	CLOSE_BUSY: 503,
 	// A commitment feerate the channel would not take: its state, the opener
 	// rule, an FFOR epoch's frozen feerate, the bounds or the reserve.
 	UPDATE_FEE_FAILED: 409,
@@ -2131,9 +2133,7 @@ async function bootDaemon(
 			);
 			if (!result.ok)
 				return failure(
-					result.code === ChannelErrorCode.BUSY
-						? 'CLOSE_UNAVAILABLE'
-						: 'CLOSE_FAILED',
+					result.code === ChannelErrorCode.BUSY ? 'CLOSE_BUSY' : 'CLOSE_FAILED',
 					result.error || 'Close failed'
 				);
 			return success({ closed: true });

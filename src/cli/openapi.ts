@@ -1071,9 +1071,9 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							description: 'Close result',
 							content: jsonContent(flagResult('closed'))
 						},
-						'409': {
+						'503': {
 							description:
-								'CLOSE_UNAVAILABLE: an asset conversion of the channel is being signed, so nothing was sent and the same close can succeed in two minutes; or, with address, what refuses its quote'
+								'CLOSE_BUSY: an asset conversion of the channel is being signed (three minutes at most), or the peer still holds one that did not go through (until its own cancel of it is 6 blocks deep). Nothing was sent. Retry the same request.'
 						}
 					}
 				}

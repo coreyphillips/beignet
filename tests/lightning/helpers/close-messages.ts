@@ -1,11 +1,14 @@
 /** What the tests of the messages of a cooperative close share. */
 import type { BIP32Interface } from 'bip32';
 import { expect } from 'chai';
+import { ChannelErrorCode } from '../../../src/lightning/channel/channel-actions';
 import type { ChannelManager } from '../../../src/lightning/channel/channel-manager';
 import { getPublicKey } from '../../../src/lightning/crypto/ecdh';
 import { encodeShutdownMessage } from '../../../src/lightning/message/channel-close';
 import { MessageType } from '../../../src/lightning/message/types';
 import type { IConversionPair } from './conversion-managers';
+import { SCRIPTS } from './asset-close-run';
+import { giverSide, releasedEntry, startFunding } from './conversion-funding';
 import { settleLong } from './conversion-two-exits';
 
 export interface ICrossing {
@@ -38,6 +41,89 @@ export async function cross(
 	p.link.release();
 	await settleLong(p);
 	return closing;
+}
+
+/** What the two sides of a switch sign it with, one after the other. */
+const SIGNED_WITH = [
+	'asset_splice:6',
+	'asset_splice:3',
+	'COMMITMENT_SIGNED',
+	'TX_SIGNATURES'
+];
+/**
+ * One side of a switch closes after each message with which the two sign it,
+ * each time on a pair of its own. Returns whether the close was taken, and then
+ * both hold it, or why not, and then the switch goes through. Nobody hangs up.
+ */
+export async function closeWhileSigning<T extends { p: IConversionPair }>(
+	pair: () => Promise<T>,
+	closing: 'giver' | 'taker',
+	expectBoth: (made: T) => void
+): Promise<string[]> {
+	const answers: string[] = [];
+	// Before the third of the eight nobody has sent a signature.
+	for (let read = 3; read < 8; read++) {
+		const made = await pair();
+		const { p } = made;
+		const from = p.link.delivered.length;
+		const signed = (): number =>
+			p.link.delivered.slice(from).filter((m) => SIGNED_WITH.includes(m.name))
+				.length;
+		p.link.hold((): boolean => signed() >= read);
+		await startFunding(p);
+		await settleLong(p);
+		expect(signed()).to.equal(read);
+		const G = giverSide(p);
+		const closer = closing === 'giver' ? G : ((1 - G) as 0 | 1);
+		const { ok, code } = p.managers[closer].initiateShutdown(
+			p.channelId,
+			SCRIPTS[closer]
+		);
+		p.link.clearRules();
+		p.link.release();
+		await settleLong(p);
+		if (ok) expectBoth(made);
+		else
+			for (const m of p.managers)
+				expect(!!releasedEntry(m, p.id), `message ${read}`).to.equal(true);
+		expect(p.recycled, `message ${read}`).to.deep.equal([[], []]);
+		expect(p.errors, `message ${read}`).to.deep.equal([[], []]);
+		answers.push(ok ? 'taken' : code ?? 'released');
+	}
+	return answers;
+}
+/** What that returns. The taker cannot see whether the giver has released it. */
+export const WHILE_SIGNING = {
+	giver: ['taken', 'taken', 'taken', 'released', 'released'],
+	taker: [
+		'taken',
+		ChannelErrorCode.BUSY,
+		ChannelErrorCode.BUSY,
+		ChannelErrorCode.BUSY,
+		'released'
+	]
+};
+
+/** The giver closes while its wallet signs the switch for release. */
+export async function closeWhileWalletSigns(p: IConversionPair): Promise<void> {
+	const G = giverSide(p);
+	const host = p.hosts[G];
+	const sign = host.signFunding.bind(host);
+	let answer: (() => void) | undefined;
+	host.signFunding = (...args): ReturnType<typeof sign> =>
+		new Promise((resolve) => {
+			answer = (): void => resolve(sign(...args));
+		}) as ReturnType<typeof sign>;
+	await startFunding(p);
+	await settleLong(p);
+	expect(answer, 'the wallet is asked').to.be.a('function');
+	expect(p.managers[G].initiateShutdown(p.channelId, SCRIPTS[G])).to.include({
+		ok: true
+	});
+	answer!();
+	await settleLong(p);
+	for (const m of p.managers) expect(!!releasedEntry(m, p.id)).to.equal(false);
+	expect(p.recycled).to.deep.equal([[], []]);
 }
 
 /**

@@ -48,7 +48,8 @@ export function describeStops(starter: Role): void {
 
 		for (const stopped of ['opener', 'acceptor'] as const)
 			for (const [where, from] of [
-				['before', 1],
+				// The files are then as after the write ahead of it.
+				['before', AGREED],
 				['between the two files', AGREED],
 				['after both', 1]
 			] as const)
@@ -56,8 +57,10 @@ export function describeStops(starter: Role): void {
 					let p = await pair();
 					let splices = 0;
 					for (let write = from, signed = false; !signed; write++)
-						// Until then nothing depends on the order of the messages.
-						for (const order of write < AGREED ? ORDERS.slice(0, 1) : ORDERS) {
+						// Until they agree nothing depends on the order of the messages.
+						for (const order of write < AGREED || where !== 'after both'
+							? ORDERS.slice(0, 1)
+							: ORDERS) {
 							const label = `write ${write}, ${order}`;
 							const power = losePowerAt(p, p[stopped], write, where, [
 								'splice/'

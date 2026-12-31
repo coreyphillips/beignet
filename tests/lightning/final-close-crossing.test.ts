@@ -2,19 +2,23 @@
  * A cooperative close of a plain final channel that crosses a splice, or a
  * switch to an asset, that the other side begins. A close cannot be taken back,
  * so what is not agreed yet ends, the `shutdown` is read, and the close goes on
- * by itself. What a side has signed for release is never given up: a close
- * that would give it up is refused before anything is sent.
+ * by itself. A close gives up nothing that a side has signed for release: one
+ * that would is refused before anything is sent.
  */
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { ChannelErrorCode } from '../../src/lightning/channel/channel-actions';
 import { lastSpliceWire } from '../../src/lightning/channel/final-splice-transcript';
 import { MessageType } from '../../src/lightning/message/types';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import {
+	closeWhileSigning,
+	closeWhileWalletSigns,
 	cross,
 	expectClosed,
 	madeShutdown,
-	sentOf
+	sentOf,
+	WHILE_SIGNING
 } from './helpers/close-messages';
 import { releasedEntry } from './helpers/conversion-funding';
 import { ERA_SPLICE_OUT } from './helpers/conversion-lock';
@@ -265,6 +269,23 @@ describe('A cooperative close of a plain final channel that crosses', function (
 					expect(switchOf(p.managers[S], p.id)).to.equal(undefined);
 				});
 
+		for (const closing of ['giver', 'taker'] as const)
+			it(`closed by its ${closing} after each message with which the two sign it: the close goes on, or is refused and the switch goes on`, async () => {
+				expect(
+					await closeWhileSigning(
+						async () => ({ p: await pair() }),
+						closing,
+						({ p }) => expectClosed(p)
+					)
+				).to.deep.equal(WHILE_SIGNING[closing]);
+			});
+
+		it('closed by its giver, whose wallet is signing it for release: the signature is not used, and the close goes on', async () => {
+			const p = await pair();
+			await closeWhileWalletSigns(p);
+			expectClosed(p);
+		});
+
 		/** The opener gives, and so signs for release first. */
 		const [GIVER, TAKER] = [0, 1] as const;
 		const close = (
@@ -275,7 +296,7 @@ describe('A cooperative close of a plain final channel that crosses', function (
 			ok: false,
 			code: ChannelErrorCode.BUSY,
 			error:
-				'This channel cannot close while a switch of it is being signed; try again in two minutes'
+				'This channel cannot close while a switch of it is being signed; try again in three minutes'
 		};
 		const released = (p: IRatedPair): boolean[] =>
 			p.managers.map((m) => !!releasedEntry(m, p.id));
@@ -318,6 +339,37 @@ describe('A cooperative close of a plain final channel that crosses', function (
 			expect(close(p)).to.include({ ok: true });
 			await settleLong(p);
 			expectClosed(p);
+		});
+
+		it('signed by us, though the giver signs late and says nothing more: our close is refused for less than three minutes', async () => {
+			const p = await pair();
+			const clock = sinon.useFakeTimers({
+				now: Date.now(),
+				toFake: ['Date', 'setTimeout', 'clearTimeout']
+			});
+			try {
+				const late = ['COMMITMENT_SIGNED', 'TX_SIGNATURES', 'TX_ABORT'];
+				p.link.hold((m) => m.from === GIVER && late.includes(m.name));
+				void startConversion(p.managers[GIVER], p.channelId, {
+					reference: Buffer.alloc(8, 0x31)
+				}).catch(() => undefined);
+				await settleLong(p);
+				let seconds = 0;
+				for (; close(p).error === REFUSAL.error; seconds++) {
+					// A second before the time for the agreement is over.
+					if (seconds === 59) {
+						const signature = late.shift();
+						p.link.release((m) => m.name === signature);
+						await settleLong(p);
+					}
+					await clock.tickAsync(1000);
+					await settleLong(p);
+				}
+				expect(seconds).to.be.within(60 + 84, 179);
+				expect(switchOf(p.managers[TAKER], p.id)).to.equal(undefined);
+			} finally {
+				clock.restore();
+			}
 		});
 
 		it('signed by us: a close by force is taken at any time', async () => {

@@ -253,6 +253,8 @@ export interface IConversionConflictDeps {
 	released: (id: string) => IConversionConflictView | undefined;
 	/** The channel's reverted conversions, read tolerantly. Never throws. */
 	reverted: (id: string) => IRevertedConversion[];
+	/** The peer has our answer that nothing is released here, on which it reverts alone (#2454). */
+	unreleased?: (id: string, peer: string) => void;
 	/** The channel's peer, from its opening session. Never throws. */
 	peerOf: (id: string) => string | undefined;
 	readers: () => IFinalBranchReaders | undefined;
@@ -763,7 +765,10 @@ export class AssetConversionConflict {
 				this.deps.reverted(id).some((r): boolean => r.candidate === candidate)
 			)
 				return agree();
-			return refuse(T.unknown);
+			refuse(T.unknown);
+			// What waited for that goes behind the answer.
+			this.deps.unreleased?.(id, peer);
+			return;
 		}
 		const f = e.funding!;
 		// 4.

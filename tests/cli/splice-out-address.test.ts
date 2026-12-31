@@ -287,11 +287,11 @@ describe('Daemon splice-out address passthrough', function () {
 		}
 	}
 
-	it('answers a close that a passing state holds off with CLOSE_UNAVAILABLE, any other refusal with CLOSE_FAILED', async () => {
+	it('answers a close that a passing state holds off with CLOSE_BUSY, any other refusal with CLOSE_FAILED', async () => {
 		const close = daemon.node.closeChannel;
 		try {
 			for (const [code, status, expected] of [
-				[ChannelErrorCode.BUSY, 409, 'CLOSE_UNAVAILABLE'],
+				[ChannelErrorCode.BUSY, 503, 'CLOSE_BUSY'],
 				[ChannelErrorCode.WRONG_STATE, 500, 'CLOSE_FAILED'],
 				[undefined, 500, 'CLOSE_FAILED']
 			] as const) {
