@@ -189,7 +189,8 @@ describe('Final wallets: a stop in the middle of an opening', function () {
 		];
 		const coins = new Map<string, Transaction>();
 		for (const name of names) coins.set(name, await left(w, TAG));
-		const hex = (name: string): string => spending(coins.get(name)!).toHex();
+		const spends = (name: string): Transaction => spending(coins.get(name)!);
+		const hex = (name: string): string => spends(name).toHex();
 		const nobodys = await left(w, TAG);
 		const provider = new WalletFundingProvider(w.fees.wallet);
 		const node = Object.assign(Object.create(LightningNode.prototype), {
@@ -197,6 +198,7 @@ describe('Final wallets: a stop in the middle of an opening', function () {
 			pendingFundingTxs: new Map([
 				['00'.repeat(32), { txHex: hex('pendingFundingTxs') }]
 			]),
+			finalClaimCoins: new Map(),
 			channelManager: {
 				config: { finalOpening: { storage: w.store } },
 				listChannels: () => [
@@ -204,8 +206,16 @@ describe('Final wallets: a stop in the middle of an opening', function () {
 						getFullState: () => ({
 							pendingFundingTxHex: hex('pendingFundingTxHex'),
 							v2InFlight: { fundingTxHex: hex('v2InFlight') },
-							spliceInFlight: { spliceTxHex: hex('spliceInFlight') },
-							unconfirmedSpliceTxs: [{ txHex: hex('unconfirmedSpliceTxs') }]
+							spliceInFlight: {
+								spliceTxid: spends('spliceInFlight').getHash(),
+								spliceTxHex: hex('spliceInFlight')
+							},
+							unconfirmedSpliceTxs: [
+								{
+									txid: spends('unconfirmedSpliceTxs').getHash(),
+									txHex: hex('unconfirmedSpliceTxs')
+								}
+							]
 						})
 					}
 				]
