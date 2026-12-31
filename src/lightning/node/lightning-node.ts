@@ -87,6 +87,7 @@ import type {
 	IConversionStartResult
 } from '../channel/asset-opening-provider';
 import { finalBranchReaders } from '../storage/final-branch-readers';
+import { finalOpeningWalletOutpoints } from '../storage/final-opening-candidate';
 import {
 	assetUpdateChainEnd,
 	assetUpdateOutbox
@@ -36009,6 +36010,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				if (!listed.has(hex)) this.sponsorTakenSince.delete(hex);
 			for (const hex of [...this.sponsorChannels.keys()])
 				if (!listed.has(hex)) this.sponsorChannels.delete(hex);
+			// A coin that was let go, and that a funding, a splice, a swap or
+			// another claim has taken since, stays theirs where its commitment
+			// comes back.
+			if (this.finalRules && held.size)
+				for (const x of [
+					...this.coinsOwed(),
+					...finalOpeningWalletOutpoints(readers!.fundableOpenings()),
+					...storage!.loadFinalSpliceWalletOutpoints()
+				])
+					held.delete(x);
 		} catch (err) {
 			fault('', Buffer.alloc(32), err);
 			short = true;

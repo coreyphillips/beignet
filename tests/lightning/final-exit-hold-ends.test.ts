@@ -7,6 +7,7 @@
  */
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
+import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import { conversionInit } from './helpers/conversion-managers';
 import {
@@ -51,8 +52,17 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 	});
 	afterEach((): void => s.release());
 
-	const world = (coins: readonly number[] = [200_000]): ExitWorld =>
-		exitWorld(s, { rules: true, packages: 'taken', estimate: 15, coins });
+	const world = (
+		coins: readonly number[] = [200_000],
+		reserves = false
+	): ExitWorld =>
+		exitWorld(s, {
+			rules: true,
+			packages: 'taken',
+			estimate: 15,
+			coins,
+			reserves
+		});
 
 	/** The server shows `commitment`, which gets a child of this side. */
 	const shown = async (
@@ -71,9 +81,10 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 
 	/** The peer's commitment had a child, and one block has passed without it. */
 	const left = async (
-		coins?: readonly number[]
+		coins?: readonly number[],
+		reserves?: boolean
 	): Promise<{ w: ExitWorld; child: Transaction; held: string[] }> => {
-		const w = world(coins);
+		const w = world(coins, reserves);
 		await w.start();
 		await w.block(1);
 		const child = await shown(w, w.peers, THEIRS);
@@ -138,6 +149,32 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 		expect(frozen(w), '5 blocks').to.include.members(held);
 		await w.block(1);
 		expect(frozen(w)).to.deep.equal([]);
+	});
+
+	it('go with the same child when it comes back, though an attempt that is over names them', async () => {
+		const w = world();
+		const [{ tx_hash, tx_pos }] = w.fees.wallet.listUtxos!();
+		const coin = `${tx_hash}:${tx_pos}`;
+		w.prepare = (node): void => {
+			const owes = node as unknown as {
+				coinsOwed(all?: boolean): Set<string>;
+			};
+			const read = owes.coinsOwed.bind(node);
+			// Nothing sets the coin aside for it any more, so the child could take it.
+			owes.coinsOwed = (all): Set<string> => {
+				const owed = read(all);
+				return all ? owed.add(coin) : owed;
+			};
+		};
+		await w.start();
+		await w.block(1);
+		const child = await shown(w, w.peers, THEIRS);
+		expect(coinsOf(child)).to.deep.equal([coin]);
+		w.forgetAll();
+		await w.block(1);
+		expect(idsOf([await shown(w, w.peers, THEIRS)])).to.deep.equal(
+			idsOf([child])
+		);
 	});
 
 	it('pay for it again when it comes back later', async () => {
@@ -255,20 +292,48 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 			expect(frozen(w)).to.deep.equal([]);
 		});
 
-	describe('that a signed funding has since', () => {
-		const owned = async (): Promise<{ w: ExitWorld; held: string[] }> => {
-			const { w, held } = await left();
+	describe('that something else has since', () => {
+		type Owner = (w: ExitWorld, coin: string) => void;
+		const funding: Owner = (w, coin) => {
+			w.prepare = owing(spendOf(coin));
+			w.prepare(w.started!.node);
+		};
+		const opening: Owner = ({ store }, coin) => {
+			const readers = finalBranchReaders(store)!;
+			const read = readers.fundableOpenings.bind(readers);
+			readers.fundableOpenings = (): ReturnType<typeof read> => {
+				const [one] = read();
+				return [
+					one,
+					{
+						...one,
+						fundingTxHex: spendOf(coin).toHex(),
+						inputs: [{ ...one.inputs[0], isLocal: true }]
+					}
+				];
+			};
+		};
+		const splice: Owner = ({ store }, coin) => {
+			const read = store.loadFinalSpliceWalletOutpoints.bind(store);
+			store.loadFinalSpliceWalletOutpoints = (how): Set<string> =>
+				read(how).add(coin);
+		};
+
+		const owned = async (
+			by = funding,
+			coins?: readonly number[]
+		): Promise<{ w: ExitWorld; held: string[] }> => {
+			const { w, held } = await left(coins, true);
 			await w.block(6);
 			expect(frozen(w)).to.deep.equal([]);
-			w.prepare = owing(spendOf(...held));
-			w.prepare(w.started!.node);
+			by(w, held[0]);
 			await w.block(1);
 			expect(frozen(w)).to.deep.equal(held);
 			return { w, held };
 		};
 
 		for (const busy of [false, true])
-			it(`stay with it at a start${
+			it(`stay with a signed funding at a start${
 				busy ? ' with a busy server' : ''
 			}`, async () => {
 				const { w, held } = await owned();
@@ -284,6 +349,32 @@ describe("Mainnet's rules: the coins of a child whose commitment has left the se
 				await w.block(2);
 				expect(frozen(w)).to.deep.equal(held);
 			});
+
+		for (const [name, by] of [
+			['a signed funding', funding],
+			['a final opening', opening],
+			['a final splice', splice]
+		] as const) {
+			it(`stay with ${name} when the commitment comes back, which has another one`, async () => {
+				const { w, held } = await owned(by, [200_000, 150_000]);
+				const child = await shown(w, w.peers, THEIRS);
+				expect(coinsOf(child)).to.not.deep.equal(held);
+				expect(w.chain.mempool.has(child.getId())).to.equal(true);
+				expect(frozen(w)).to.include.members([...held, ...coinsOf(child)]);
+				await w.block(2);
+				expect(frozen(w)).to.include.members(held);
+			});
+
+			it(`stay with ${name} also where the commitment that comes back has none then`, async () => {
+				const { w, held } = await owned(by);
+				w.take();
+				w.chain.admit(w.peers);
+				await idle();
+				await w.block(2);
+				expect(childrenIn(w, THEIRS)).to.deep.equal([]);
+				expect(frozen(w)).to.deep.equal(held);
+			});
+		}
 	});
 
 	it('leave no line in the store for a channel without a child', async () => {
