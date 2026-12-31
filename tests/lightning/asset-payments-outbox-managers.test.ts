@@ -315,5 +315,9 @@ describe("Routed asset payments: the manager's branches (#2187 Step 3b1, section
 	});
 });
 
-/** The base's journal reads of a reestablish and a block at 99902cac (measured there). */
-const BASE_READS = { resume: 44, block: 0 };
+/**
+ * The base's journal reads of a reestablish and a block at 99902cac (measured
+ * there), and one more on each side for what its peer's reestablish says of
+ * how far the channel is (#2434).
+ */
+const BASE_READS = { resume: 46, block: 0 };
