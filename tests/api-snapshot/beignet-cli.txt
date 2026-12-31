@@ -154,6 +154,7 @@ member BeignetErrorCode.CAPSULE_RESTORE_UNSUPPORTED = "CAPSULE_RESTORE_UNSUPPORT
 member BeignetErrorCode.CHAIN_NOT_SYNCED = "CHAIN_NOT_SYNCED"
 member BeignetErrorCode.CHANNEL_NOT_FOUND = "CHANNEL_NOT_FOUND"
 member BeignetErrorCode.CHANNEL_NOT_READY = "CHANNEL_NOT_READY"
+member BeignetErrorCode.CLOSE_BUSY = "CLOSE_BUSY"
 member BeignetErrorCode.CLOSE_FAILED = "CLOSE_FAILED"
 member BeignetErrorCode.CLOSE_UNAVAILABLE = "CLOSE_UNAVAILABLE"
 member BeignetErrorCode.CLTV_EXCEEDS_MAX = "CLTV_EXCEEDS_MAX"
@@ -311,7 +312,7 @@ method BeignetNode.cancelOnchainSweep(requestId: string): Promise<OnchainSweepIn
 method BeignetNode.cancelPayment(paymentHash: PaymentHashHex): { ok: true; }
 method BeignetNode.cancelQueuedPayment(id: string): boolean
 method BeignetNode.cancelSwap(id: string): { ok: boolean; reason?: string; }
-method BeignetNode.closeChannel(channelId: ChannelIdHex, acceptStaleStateRisk?: boolean, address?: string): Promise<{ ok: boolean; error?: string; }>
+method BeignetNode.closeChannel(channelId: ChannelIdHex, acceptStaleStateRisk?: boolean, address?: string): Promise<{ ok: boolean; error?: string; code?: beignet/lightning#channel.ChannelErrorCode; }>
 method BeignetNode.closeQuote(channelId: ChannelIdHex, address?: string, acceptStaleStateRisk?: boolean): Promise<ReturnType<beignet/lightning#node.LightningNode['closeQuote']>>
 method BeignetNode.combinePsbts(psbts: string[]): { psbtBase64: string; }
 method BeignetNode.configureDirectFunding(update: { lspPubkey?: string; lspHost?: string; lspPort?: number; targetInboundSat?: number; trusted?: boolean; allowSplice?: boolean; allowUnpairedSplice?: boolean; unpairedSpliceDepth?: number; minAmountSat?: number; }): DirectFundingConfigInfo

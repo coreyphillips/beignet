@@ -235,6 +235,12 @@ export const ASSET_CONVERSION_FUNDING_TEXTS = {
 	 */
 	releasedClose:
 		'This channel cannot close while its asset conversion funding is released; cancel the conversion or wait for it to confirm',
+	/** A cooperative close of a taker whose giver may have released the funding (#2454). */
+	signingClose:
+		'This channel cannot close while a switch of it is being signed; try again in three minutes',
+	/** A cooperative close whose peer holds a release that this side never made its own (#2454). */
+	peerReleasedClose:
+		'This channel cannot close while its other side still holds a switch that did not go through; try again in an hour',
 	/** A force close of a released entry whose scope did not read (#2151 Step 4c2, 2.3). */
 	unreadableClose:
 		'This channel cannot force close while its asset conversion records do not read',
@@ -952,6 +958,8 @@ export interface IAssetConversionDeps {
 	 * when the read throws (#2151 Step 6c2, v1.1 item 1, guard 7a).
 	 */
 	exitOrClosing?: (id: string) => boolean;
+	/** An attempt has ended on a live connection, and released nothing. */
+	ended?: (id: string) => void;
 }
 
 const message = (error: unknown): string =>
@@ -1134,6 +1142,15 @@ export class AssetConversionTransport {
 	/** Our tx_abort for a candidate not funded here, by channel, for this connection (section 11.2): its one echo is dropped. */
 	private readonly unknownSent = new Map<string, { peer: string }>();
 	/**
+	 * Channels whose peer showed a release that is not funded here (#2454), for
+	 * this connection. It hangs up on a close until its own cancel is deep and
+	 * our answer that nothing is released here has let it revert: `over` then.
+	 */
+	private readonly peerReleased = new Map<
+		string,
+		{ peer: string; over: boolean }
+	>();
+	/**
 	 * Channels whose conversion-attempt scope did not read for the recorded-id
 	 * check, with their peer: reported once per channel per connection, so a
 	 * burst of terms makes one report (#2151, the attempt-id nonce).
@@ -1180,7 +1197,8 @@ export class AssetConversionTransport {
 
 	/** Whether local starts of adds, fee updates, splices and conversions are refused. */
 	held(id: string): boolean {
-		return !!this.attempts.get(id)?.held;
+		// A giver whose release came to nothing here hangs up on these too (#2454).
+		return !!this.attempts.get(id)?.held || this.peerHolds(id);
 	}
 
 	/**
@@ -3946,6 +3964,9 @@ export class AssetConversionTransport {
 		// would make an unfunded giver record `conversion-unanswered`.
 		if (this.revertedCandidate(id, r.txid)) return;
 		this.unknownSent.set(id, { peer });
+		// Its question can be read, and answered, ahead of its reestablish.
+		if (!this.peerReleased.has(id))
+			this.peerReleased.set(id, { peer, over: false });
 		this.contained(id, () =>
 			this.deps.send(
 				peer,
@@ -4093,10 +4114,26 @@ export class AssetConversionTransport {
 	 * Why a local cooperative close is refused (10.3): a released candidate
 	 * of the channel, also one whose scope did not read. Since #2151 Step
 	 * 4c2 (2.1) the force close and the two close hooks take an exit of the
-	 * observed branch instead, and only `initiateShutdown` asks this.
+	 * observed branch instead, and only `initiateShutdown` asks this. A taker
+	 * whose commitment_signed has left cannot tell whether the giver has
+	 * released, until it reads that or the attempt has ended. A giver whose
+	 * release came to nothing here takes no close until it has ended that.
 	 */
 	refusesClose(id: string): string | undefined {
-		return this.releasedFor(id) ? F.releasedClose : undefined;
+		if (this.releasedFor(id)) return F.releasedClose;
+		if (this.peerHolds(id)) return F.peerReleasedClose;
+		const a = this.attempts.get(id);
+		return a?.ownCommitSent && !a.giver ? F.signingClose : undefined;
+	}
+
+	/** Whether the peer still holds a release that is not funded here. */
+	peerHolds(id: string): boolean {
+		return this.peerReleased.get(id)?.over === false;
+	}
+
+	/** Our answer that nothing is released here has gone out: the peer reverts alone. */
+	peerLetGo(id: string, peer: string): void {
+		this.peerReleased.set(id, { peer, over: true });
 	}
 
 	/**
@@ -4311,7 +4348,10 @@ export class AssetConversionTransport {
 			a.waiting!.push({ type, payload: Buffer.from(payload) });
 			return true;
 		}
-		if (type === M.TX_SIGNATURES && SIGNING.has(a.state)) {
+		if (
+			type === M.TX_SIGNATURES &&
+			(SIGNING.has(a.state) || a.state === 'aborting')
+		) {
 			this.peerFunding(a, payload);
 			return true;
 		}
@@ -4646,6 +4686,8 @@ export class AssetConversionTransport {
 			}
 		for (const [id, u] of [...this.unknownSent])
 			if (u.peer === peer) this.unknownSent.delete(id);
+		for (const [id, r] of [...this.peerReleased])
+			if (r.peer === peer) this.peerReleased.delete(id);
 		for (const [id, u] of [...this.unreadReported])
 			if (u.peer === peer) this.unreadReported.delete(id);
 		for (const [id, r] of [...this.reconnects])
@@ -5589,14 +5631,19 @@ export class AssetConversionTransport {
 	 * (section 2): the giver fails, since the taker never signs first; the
 	 * taker keeps the first copy in `securing` or `secured`, drops an
 	 * identical second one and fails on a different one, and runs its step
-	 * once it is secured. In `agreed` and `constructing` it is unexpected.
+	 * once it is secured. While `aborting` it only learns that the giver had
+	 * released (#2454). In `agreed` and `constructing` it is unexpected.
 	 */
 	private peerFunding(a: IAttempt, payload: Buffer): void {
 		if (a.giver) {
 			this.fail(a, F.takerFirst);
 			return;
 		}
-		if (a.state !== 'securing' && a.state !== 'secured') {
+		if (
+			a.state !== 'securing' &&
+			a.state !== 'secured' &&
+			a.state !== 'aborting'
+		) {
 			this.fail(a, UNEXPECTED);
 			return;
 		}
@@ -6376,6 +6423,11 @@ export class AssetConversionTransport {
 		if (this.attempts.get(a.id) === a) this.attempts.delete(a.id);
 		// A released attempt (8.1 step 3): no tombstone, no withdrawal, no tell.
 		if (released) return;
+		// The giver has released what ends here.
+		if (a.giverFunding)
+			this.peerReleased.set(a.id, { peer: a.peer, over: false });
+		if (text !== DISCONNECTED)
+			queueMicrotask(() => this.contained(a.id, () => this.deps.ended?.(a.id)));
 		// B3 step 2 (M1): only a start of this side, past its attempt id, that
 		// wrote no record. An acceptor's end would hide a release the store
 		// shows, and a start refused before its id gave its caller the text.
@@ -6820,11 +6872,12 @@ export class AssetConversionTransport {
 				(type === M.COMMITMENT_SIGNED && this.namesCandidate(a, payload))
 			);
 		// An aborting signing attempt drops its construction messages and its
-		// candidate's commitment_signed (W1).
+		// candidate's commitment_signed (W1), and notes a giver's tx_signatures.
 		if (
 			a.state === 'aborting' &&
 			a.signing &&
-			(CONSTRUCTION.has(type) ||
+			(type === M.TX_SIGNATURES ||
+				CONSTRUCTION.has(type) ||
 				(type === M.COMMITMENT_SIGNED && this.namesCandidate(a, payload)))
 		)
 			return true;

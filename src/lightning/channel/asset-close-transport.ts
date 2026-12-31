@@ -315,7 +315,8 @@ export class AssetCloseTransport {
 		}
 		try {
 			const { script } = this.ports.terms();
-			if (!this.store.loadFinalSimpleClose(id)) {
+			const close = this.store.loadFinalSimpleClose(id);
+			if (!close) {
 				const theirs = readPeerAssetShutdown(id, payload).scriptPubkey;
 				const refused = this.refused.get(id);
 				if (refused) {
@@ -343,9 +344,14 @@ export class AssetCloseTransport {
 				}
 				this.refused.delete(id);
 			}
-			this.store.assetCloseStep(id, this.runtime.root, (close) =>
-				close.shutdown({ script, message: payload })
-			);
+			// The one on record asks the signer only for our own, once that may go.
+			if (
+				close?.peerShutdown !== payload.toString('hex') ||
+				!(close.localShutdown || this.parent(id)?.updating)
+			)
+				this.store.assetCloseStep(id, this.runtime.root, (c) =>
+					c.shutdown({ script, message: payload })
+				);
 			this.recorded(id);
 		} catch (error) {
 			this.ports.report(id, errorText(error));
@@ -440,9 +446,11 @@ export class AssetCloseTransport {
 
 	/**
 	 * Take the next step the stored close allows. Called at every event that
-	 * can settle the channel; never throws.
+	 * can settle the channel; never throws. With `again` our `shutdown` goes out
+	 * once more, as it is stored.
 	 */
-	wake(id: string): void {
+	wake(id: string, again = false): void {
+		if (again) this.told.delete(id);
 		try {
 			const held = this.refused.get(id);
 			if (
@@ -468,9 +476,12 @@ export class AssetCloseTransport {
 		const peer = this.ports.peer(id);
 		if (!peer) return;
 		if (!this.told.has(id)) {
-			const shutdown = this.store.assetCloseStep(id, this.runtime.root, (c) =>
-				c.shutdown({ script: this.ports.terms().script })
-			);
+			let shutdown =
+				close.localShutdown && Buffer.from(close.localShutdown, 'hex');
+			if (!shutdown && !this.parent(id)?.updating)
+				shutdown = this.store.assetCloseStep(id, this.runtime.root, (c) =>
+					c.shutdown({ script: this.ports.terms().script })
+				);
 			if (!shutdown) return;
 			this.told.add(id);
 			this.ports.send(peer, MessageType.SHUTDOWN, shutdown);

@@ -1608,6 +1608,7 @@ not repeat a 4xx unchanged.
 | `CHANNEL_NOT_FOUND` | Channels | 404 | Channel ID does not exist |
 | `CHANNEL_NOT_READY` | Channels | 409 | Channel is not in NORMAL state |
 | `OPEN_FAILED` | Channels | 409 | Channel open failed |
+| `CLOSE_BUSY` | Channels | 503 | The channel would close cooperatively but is held off by a state that ends on its own; retry the same request |
 | `CLOSE_FAILED` | Channels | 500 | Cooperative close failed |
 | `FORCE_CLOSE_FAILED` | Channels | 500 | Force close failed |
 | `ZERO_CONF_FAILED` | Channels | 500 | Zero-conf channel open failed |
@@ -3092,7 +3093,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/channels/ensure-minimum` | `{ count, satsPerChannel, timeoutMs? }` | Auto-open channels to meet minimum count |
 | POST | `/channel/connect-and-open` | `{ pubkey, host, port, amountSats, pushSats? }` | Connect + open in one call |
 | POST | `/channel/open-and-wait` | `{ pubkey, amountSats, pushSats?, timeoutMs? }` | Open channel + wait for NORMAL state |
-| POST | `/channel/close` | `{ channelId, acceptStaleStateRisk? }` | Coop close; the payout goes to the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
+| POST | `/channel/close` | `{ channelId, acceptStaleStateRisk? }` | Coop close; the payout goes to the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel. 503 `CLOSE_BUSY` while an asset conversion of the channel is being signed (three minutes at most), or while the peer still holds one that did not go through (until its own cancel of it is 6 blocks deep) |
 | POST | `/channel/forceclose` | `{ channelId, acceptStaleStateRisk? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/rebroadcast-close` | `{ channelId }` | Rebroadcast the recorded close tx of a force-closed channel (or an unconfirmed mutual close); idempotent, always rebuilds from the latest state |
 | POST | `/channel/export-earlier-signature` | `{ channelId }` | This node's cached signature over the peer's commitment, read only, for a held peer's import (issue #2248). Admin only. A refusal is 409 `EARLIER_SIGNATURE_EXPORT_REFUSED` |

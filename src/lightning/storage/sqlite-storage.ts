@@ -126,6 +126,7 @@ import {
 } from './final-device-journal';
 import {
 	driveFinalSimpleClose,
+	finalShutdownIsStored,
 	matchFinalSimpleCloseSpend,
 	type IFinalSimpleCloseState,
 	type IFinalCloseRequest
@@ -8478,6 +8479,8 @@ export class SqliteStorage implements IStorageBackend {
 				const active = this.loadFinalActiveFunding(id);
 				if (!active)
 					throw new Error('Ambiguous final funding during cooperative close');
+				if (finalShutdownIsStored(state, view, request))
+					return { messages: [] };
 				const result = driveFinalSimpleClose(
 					id,
 					active,

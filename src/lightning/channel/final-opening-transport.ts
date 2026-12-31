@@ -8,7 +8,10 @@ import {
 	type IFinalChannelTypeRecord
 } from '../storage/final-channel-type';
 import { decodeStartBatchMessage } from '../message/splice';
-import type { FinalSpliceTransport } from './final-splice-transport';
+import {
+	SPLICE_ENDED,
+	type FinalSpliceTransport
+} from './final-splice-transport';
 import type { IFinalCloseRequest } from '../storage/final-simple-close';
 import { FinalCloseProtocolError } from '../storage/final-simple-close';
 import {
@@ -52,12 +55,28 @@ import {
  * No honest peer gets there: after 483 adds and 483 ends it needs an answer.
  */
 const MAX_WAITING = 1024;
+/**
+ * The most bytes of a channel that wait, for their turn and for the depth
+ * together. An honest peer needs an answer after 2.6 MB at most: 483 adds of
+ * 1.5 KB, 483 ends of 1.3 KB, and a commitment_signed of 62 KB for each of 20
+ * fundings.
+ */
+const MAX_WAITING_BYTES = 4 * 1024 * 1024;
+const TOO_MANY_PENDING = 'Too many pending opening messages';
+const TOO_MANY_PARKED =
+	'Too many final commitment messages awaiting funding depth';
 
 interface IOpeningQueue {
 	peer: string;
 	tail: Promise<void>;
 	pending: number;
+	bytes: number;
 }
+
+const bytesOf = (messages: (IFinalOpeningMessage | undefined)[] = []): number =>
+	messages
+		.flatMap((m) => m?.signatureBatch ?? m?.payload ?? [])
+		.reduce((sum, { length }) => sum + length, 0);
 
 interface IOpeningConnection {
 	peer: string;
@@ -96,6 +115,8 @@ export interface IFinalConversionReconnect {
 	): Buffer | null;
 	/** The connection is established: the conversion's answer goes out. */
 	established(id: string, peer: string): void;
+	/** Whether the peer holds a release that is not funded here, and so takes no close (#2454). */
+	peerHolds?(id: string): boolean;
 	/** Our TLV 5 in place of `current` while a released candidate is locked, or undefined to keep it (#2151 Step 5a). */
 	locked?(
 		id: string,
@@ -324,11 +345,12 @@ export class FinalOpeningTransport {
 	}
 
 	/**
-	 * Whether the peer's stfu crossed an update of ours on the way. The peer
-	 * takes no update while its splice waits, so only a new connection brings
-	 * the round to its end. It ends that splice too, and the peer starts it again.
+	 * Whether a message of the peer's splice crossed an update of ours on the way.
+	 * The peer takes no update while its splice waits, so only a new connection
+	 * brings the round to its end. It ends that splice too, and the peer starts it
+	 * again.
 	 */
-	private stfuCrossedOurs(id: string): boolean {
+	private updateCrossed(id: string): boolean {
 		const { storage } = this.runtime;
 		return storage.loadFinalUpdateStatus(id)?.pending?.direction === 'local';
 	}
@@ -362,10 +384,24 @@ export class FinalOpeningTransport {
 			this.send(connection.peer, response.type, response.payload);
 	}
 
-	/** Once for each connection, as soon as its channel takes updates. */
+	/** A stored close goes on, once what held it back is over. Never throws. */
+	resumeClose(id: string): void {
+		try {
+			this.replayClose(id);
+		} catch (error) {
+			this.refuse(Buffer.from(id, 'hex'), String(error));
+		}
+	}
+
+	/** Once for each connection, as soon as its channel takes updates and its peer a close. */
 	private replayClose(id: string): void {
 		const connection = this.connections.get(id);
-		if (!connection || connection.closeReplayed || !this.updatesReady(id))
+		if (
+			!connection ||
+			connection.closeReplayed ||
+			!this.updatesReady(id) ||
+			this.conversion?.peerHolds?.(id)
+		)
 			return;
 		connection.closeReplayed = true;
 		const close = this.runtime.storage.loadFinalSimpleClose(id);
@@ -466,10 +502,7 @@ export class FinalOpeningTransport {
 		message: IFinalOpeningMessage
 	): void {
 		const deferred = connection.deferred ?? (connection.deferred = []);
-		if (deferred.length >= MAX_WAITING)
-			throw new Error(
-				'Too many final commitment messages awaiting funding depth'
-			);
+		if (deferred.length >= MAX_WAITING) throw new Error(TOO_MANY_PARKED);
 		deferred.push(message);
 	}
 
@@ -764,11 +797,7 @@ export class FinalOpeningTransport {
 			this.sendReady(id);
 			this.resumeUpdates(id);
 			// A connection made before the depth was known has not sent it yet.
-			try {
-				this.replayClose(id);
-			} catch (error) {
-				this.refuse(Buffer.from(id, 'hex'), String(error));
-			}
+			this.resumeClose(id);
 			// Contained: in the import's tail a throw would read as a failed
 			// import, unset the depth and refuse the channel (#2187 Step 7,
 			// 7c, 1.4 (a)).
@@ -841,7 +870,9 @@ export class FinalOpeningTransport {
 	disconnected(peer: string): void {
 		this.batches.delete(peer);
 		for (const [id, connection] of this.connections) {
-			if (connection.peer === peer) this.connections.delete(id);
+			if (connection.peer !== peer) continue;
+			this.connections.delete(id);
+			this.splice?.disconnected(id);
 		}
 		for (const [id, queue] of this.queues) {
 			if (queue.peer === peer) this.queues.delete(id);
@@ -1117,17 +1148,23 @@ export class FinalOpeningTransport {
 		message: IFinalOpeningMessage | undefined,
 		resumeSplice: boolean
 	): void {
-		let queue = this.queues.get(id);
-		if (!queue) {
-			queue = { peer, tail: Promise.resolve(), pending: 0 };
-			this.queues.set(id, queue);
-		}
-		if (queue.peer !== peer)
+		const active = this.queues.get(id) ?? {
+			peer,
+			tail: Promise.resolve(),
+			pending: 0,
+			bytes: 0
+		};
+		if (active.peer !== peer)
 			throw new Error('Opening does not belong to this peer');
-		if (queue.pending >= MAX_WAITING)
-			throw new Error('Too many pending opening messages');
-		const active = queue;
+		if (active.pending >= MAX_WAITING) throw new Error(TOO_MANY_PENDING);
+		const bytes = bytesOf([message]);
+		const held = this.connections.get(id);
+		const parked = bytesOf(held?.deferred) + bytesOf(held?.deferredSplice);
+		if (active.bytes + parked + bytes > MAX_WAITING_BYTES)
+			throw new Error(parked ? TOO_MANY_PARKED : TOO_MANY_PENDING);
+		this.queues.set(id, active);
 		active.pending++;
+		active.bytes += bytes;
 		active.tail = active.tail
 			.then(async () => {
 				if (this.queues.get(id) !== active) return;
@@ -1183,6 +1220,18 @@ export class FinalOpeningTransport {
 						return;
 					}
 				}
+				if (
+					message?.type === MessageType.TX_ABORT &&
+					connection?.established &&
+					this.splice?.answered(id)
+				) {
+					decodeTxAbortMessage(message.payload);
+					// While its splice waited, a peer of an earlier version lost our
+					// shutdown.
+					connection.closeReplayed = false;
+					this.replayClose(id);
+					return;
+				}
 				const activeUpdate =
 					update &&
 					(update.pending ||
@@ -1227,7 +1276,13 @@ export class FinalOpeningTransport {
 					}
 					if (message.type === MessageType.TX_ABORT)
 						delete connection.deferredSplice;
-					if (message.type === MessageType.STFU && this.stfuCrossedOurs(id)) {
+					// The peer stopped its updates for this splice, or still has.
+					if (
+						(message.type === MessageType.STFU ||
+							(message.type === MessageType.COMMITMENT_SIGNED &&
+								this.splice.latestAborted(id))) &&
+						this.updateCrossed(id)
+					) {
 						this.renewConnection(connection);
 						return;
 					}
@@ -1297,6 +1352,7 @@ export class FinalOpeningTransport {
 									return (
 										!!splicing &&
 										(!!this.splice?.latestAborted(id) ||
+											!!this.splice?.keptByPeer(id, message.payload) ||
 											!!this.splice?.reconnectTxid(id)?.equals(txid))
 									);
 								if (assetBranch)
@@ -1323,6 +1379,15 @@ export class FinalOpeningTransport {
 								'Malformed final channel_reestablish'
 							);
 						}
+						// A splice that the peer still waits for and that is over here is
+						// read as unnamed, and BOLT 2 answers it with tx_abort (#2428).
+						const kept =
+							!!splicing && !!this.splice?.keptByPeer(id, reestablish);
+						if (kept) {
+							await this.splice?.endKept(id);
+							if (this.queues.get(id) !== active) return;
+							delete msg.nextFundingTxid;
+						}
 						if (splicing) this.splice?.validateReconnect(id, msg);
 						const responses = storage.acceptFinalUpdateReestablish(
 							id,
@@ -1339,6 +1404,7 @@ export class FinalOpeningTransport {
 						connection.peerReestablish = Buffer.from(message.payload);
 						connection.established = true;
 						this.conversion?.established(id, peer);
+						if (kept) this.splice?.sendAbort(id, SPLICE_ENDED);
 						// BOLT 2 only retransmits channel_ready when both next counters are one.
 						if (msg.nextCommitmentNumber === 1n && update.localHeight === 0n)
 							this.sendReady(id);
@@ -1450,6 +1516,10 @@ export class FinalOpeningTransport {
 					return;
 				}
 				if (closeMessage) {
+					if (message.type === MessageType.SHUTDOWN) {
+						await this.splice?.endForClose(id);
+						if (this.queues.get(id) !== active) return;
+					}
 					this.driveClose(id, message);
 					return;
 				}
@@ -1586,6 +1656,7 @@ export class FinalOpeningTransport {
 			})
 			.finally(() => {
 				active.pending--;
+				active.bytes -= bytes;
 				if (!active.pending && this.queues.get(id) === active)
 					this.queues.delete(id);
 			});

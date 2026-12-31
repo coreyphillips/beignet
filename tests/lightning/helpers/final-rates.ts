@@ -160,17 +160,21 @@ const sinkPeers = {
 	recyclePeer: (): void => undefined,
 	disconnectPeer: (): void => undefined
 };
+/** Where a stop falls at a write: neither file has it, one has, or both have. */
+export type StopAt = 'before' | 'between the two files' | 'after both';
+
 /**
- * Side i loses power at its `nth` write of the channel from now on: when
- * the signer's file has it and the wallet's has not, or right after both
- * have it. Nothing this side does later goes out or is kept. `slots` says
- * which writes count: those of its updates, and those of its splices if asked.
+ * Side i loses power at its `nth` write of the channel from now on: right
+ * before it, when the signer's file has it and the wallet's has not, or right
+ * after both have it. Nothing this side does later goes out or is kept.
+ * `slots` says which writes count: those of its updates, and those of its
+ * splices if asked.
  */
 export function losePowerAt(
 	p: IConversionPair,
 	i: 0 | 1,
 	nth: number,
-	where: 'between the two files' | 'after both',
+	where: StopAt,
 	slots: readonly ('update/' | 'splice/')[] = ['update/']
 ): { lost: boolean } {
 	const store = p.stores[i] as unknown as {
@@ -191,8 +195,10 @@ export function losePowerAt(
 	};
 	signer.commitLifecycleEntry = (slot, value): void => {
 		if (power.lost) off();
+		const counts = slots.some((of): boolean => slot.startsWith(of));
+		if (counts && where === 'before' && writes + 1 === nth) off();
 		write(slot, value);
-		if (!slots.some((of): boolean => slot.startsWith(of))) return;
+		if (!counts) return;
 		writes++;
 		if (where === 'between the two files' && writes === nth) off();
 	};

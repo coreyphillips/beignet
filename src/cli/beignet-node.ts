@@ -10462,7 +10462,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// and a stale one is peer-favourable by construction (issue #469).
 		acceptStaleStateRisk = false,
 		address?: string
-	): Promise<{ ok: boolean; error?: string }> {
+	): Promise<{ ok: boolean; error?: string; code?: ChannelErrorCode }> {
 		// Validated the way forceCloseChannel already validates: Buffer.from
 		// truncates at the first non-hex pair, so a caller's spelling is not an
 		// identity and a malformed id would silently address some other channel

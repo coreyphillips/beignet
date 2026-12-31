@@ -148,6 +148,8 @@ export enum BeignetErrorCode {
 	// Channels and payments
 	/** A cooperative close the channel cannot offer as asked. */
 	CLOSE_UNAVAILABLE = 'CLOSE_UNAVAILABLE',
+	/** The channel would close, but is busy with a state that ends on its own. */
+	CLOSE_BUSY = 'CLOSE_BUSY',
 	/** A first-hop peer the route names has no channel with this node. */
 	NO_CHANNEL_TO_HOP = 'NO_CHANNEL_TO_HOP',
 	/** A commitment feerate the channel would not take. */
@@ -433,6 +435,8 @@ export function isRetryableError(err: BeignetError): boolean {
 		// A splice held off by an unacknowledged abort, a peer-owned quiescence
 		// session or settling HTLCs: the same request works once that ends.
 		BeignetErrorCode.SPLICE_BUSY,
+		// A close held off by an asset conversion that is not over yet.
+		BeignetErrorCode.CLOSE_BUSY,
 		// Parked parts a disconnected channel refused go through once it
 		// reestablishes, and a set already settling reaches its end state.
 		BeignetErrorCode.HOLD_RESOLUTION_PENDING,

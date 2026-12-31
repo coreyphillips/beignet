@@ -1857,7 +1857,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							this.broadcastFinalExit(id, exit);
 						}
 					},
-					(id): string | undefined => this.conversionRefusal(id, true)
+					(id): string | undefined => this.conversionRefusal(id, true),
+					(id, again): void => this.assetClose?.wake(id, again)
 				);
 				if (hasAssetUpdateHost(host)) {
 					// The peer of an update round, whatever the connection's state.
@@ -2115,6 +2116,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						this.assetUpdates?.settled(id)
 					]);
 				},
+				ended: (id): void => this.assetClose?.wake(id),
 				height: (): number => this._currentBlockHeight,
 				send: (peer, type, payload): void =>
 					this.sendMessage(peer, type, payload),
@@ -2200,7 +2202,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				conversion.reconnectLocked(id, peer, current),
 			reconnect: (id, peer, payload, known) =>
 				conversion.reconnect(id, peer, payload, known),
-			established: (id, peer) => conversion.reconnectEstablished(id, peer)
+			established: (id, peer) => conversion.reconnectEstablished(id, peer),
+			peerHolds: (id) => conversion.peerHolds(id)
 		});
 		// The startup sweep (#2151 Step 4a, section 4.5): every attempt record
 		// an earlier process left open is withdrawn here, before anything can
@@ -2222,6 +2225,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				released: (id): IConversionConflictView | undefined =>
 					conversion.conflictView(id),
 				reverted: (id): IRevertedConversion[] => this.revertedConversions(id),
+				unreleased: (id, peer): void => {
+					conversion.peerLetGo(id, peer);
+					this.finalTransport?.resumeClose(id);
+					this.assetClose?.wake(id);
+				},
 				peerOf: (id): string | undefined => {
 					try {
 						return conversionStore.loadFinalOpeningSession(id)?.peer;
@@ -3267,7 +3275,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return {
 			knownPeer: (id) => storage.loadFinalOpeningSession(id)?.peer,
 			peer: (id): string | undefined =>
-				closePeer(id, (k) => this.finalTransport?.connected(k)),
+				closePeer(
+					id,
+					(k) =>
+						this.finalTransport?.connected(k) &&
+						!this.assetConversion?.peerHolds(k)
+				),
 			// A peer's shutdown read in the turn of its reestablish waits for it.
 			reestablishing: (id): string | undefined =>
 				closePeer(id, (k) => this.finalTransport?.reestablishing(k)),
@@ -3299,7 +3312,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			},
 			report: (id, reason): void =>
 				this.emitContained('error', Buffer.from(id, 'hex'), reason),
-			closing: (id): void => this.assetUpdates?.shutdown(id)
+			closing: (id): void => {
+				this.assetUpdates?.shutdown(id);
+				this.assetSplice?.endForClose(id);
+			}
 		};
 	}
 
@@ -6022,8 +6038,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				};
 			// A released conversion refuses the cooperative close (#2151 Step
 			// 4c1, 10.3), on either parent kind (Step 4c2, 2.2).
+			// Without a release of this side the same close can succeed later (#2454).
 			const refused = this.assetConversion?.refusesClose(idHex);
-			if (refused) return { ok: false, actions: [], error: refused };
+			if (refused)
+				return {
+					ok: false,
+					actions: [],
+					error: refused,
+					...(refused !== ASSET_CONVERSION_FUNDING_TEXTS.releasedClose && {
+						code: ChannelErrorCode.BUSY,
+						transient: true
+					})
+				};
 		}
 		if (!channel && this.finalUpdateStatus(idHex)) {
 			try {

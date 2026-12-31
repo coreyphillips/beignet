@@ -87,6 +87,35 @@ function peerNonce(bytes?: Buffer): Buffer {
 	return bytes;
 }
 
+/**
+ * Whether the peer's shutdown is the one on record and leaves this side nothing
+ * to make: no shutdown of its own, and no first closing_complete that it can
+ * pay for. All that answers it is stored, so no key is derived for it.
+ */
+export function finalShutdownIsStored(
+	close: IFinalSimpleCloseState,
+	view: IFinalCloseView,
+	{ message, start, feeratePerKw }: IFinalCloseRequest
+): boolean {
+	if (
+		start ||
+		message?.type !== MessageType.SHUTDOWN ||
+		message.payload.toString('hex') !== close.peerShutdown
+	)
+		return false;
+	if (view.pending) return true;
+	if (!close.localShutdown) return false;
+	if (view.htlcs.length || close.localProposal) return true;
+	const [ours, theirs] = [close.localShutdown, close.peerShutdown].map(
+		(hex) => decodeShutdownMessage(Buffer.from(hex, 'hex')).scriptPubkey.length
+	);
+	return (
+		!!close.locked &&
+		estimateSimpleCloseFee(feeratePerKw, ours, theirs) >
+			view.localBalanceMsat / 1000n
+	);
+}
+
 /** Persist all results in the caller before delivering the returned wire messages. */
 export function driveFinalSimpleClose(
 	id: string,
