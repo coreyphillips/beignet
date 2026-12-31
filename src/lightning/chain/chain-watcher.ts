@@ -5433,12 +5433,11 @@ export class ChainWatcher extends EventEmitter {
 			// report (#2151 Step 6c2, v1.2 item 1). The mark lives for this
 			// synchronous call only.
 			const finalWatch = watched.finalFundingValueSat !== undefined;
-			if (finalWatch) {
+			if (finalWatch)
 				markReportCurrent(
 					this.channelManager,
 					scanObservation === this.tipObservation
 				);
-			}
 			try {
 				this.channelManager.handleFundingSpent(
 					watched.channelId,

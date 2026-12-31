@@ -106,6 +106,10 @@ describe("Mainnet's rules: a balance on an asset channel's commitment", function
 		expect(await rateFor('own', 50_000, 32)).to.equal(undefined);
 		expect(await rateFor('own', 2_000, 9)).to.equal(10);
 		expect(await rateFor('own', 2_000, 10)).to.equal(undefined);
+		// One that is too small for that goes at the estimate, or never.
+		expect(await rateFor('own', 640, 1)).to.equal(2);
+		expect(await rateFor('own', 639, 1)).to.equal(1);
+		expect(await rateFor('own', 485, 1)).to.equal(1);
 		expect(await rateFor('own', 2_000, 20, false)).to.equal(30);
 		expect(await rateFor('revoked', 50_000, 20)).to.equal(30);
 		expect(await rateFor('revoked', 200_000, 5_000)).to.equal(500);

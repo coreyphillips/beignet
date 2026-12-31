@@ -45,7 +45,12 @@ import {
 	type IAssetHtlcFee
 } from './asset-htlc-bitcoin';
 import type { AssetClaimBudget } from './asset-claim-budget';
-import { cappedClaimRate, keptClaimRate, mostAtRate } from './final-claim-fees';
+import {
+	cappedClaimRate,
+	keptClaimRate,
+	mostAtRate,
+	PLAIN_RATE
+} from './final-claim-fees';
 import type { ISpliceWalletInput } from '../channel/channel';
 import type { IFundingProvider } from '../node/types';
 import { satPerVbyteToSatPerKw } from './types';
@@ -659,7 +664,14 @@ export function assetHtlcClaims(
 			whole: !!payments && !!aux,
 			// #2360: with the profile's rules a recovered close waits for it.
 			keepSecondLevel: !!payments,
-			...(pricing && { delayedRate: keptClaimRate(pricing.live) })
+			// The host keeps its payout of units. This side signs the others anew.
+			...(pricing &&
+				(aux
+					? { delayedRate: keptClaimRate(pricing.live) }
+					: {
+							delayedRate: pricing.live ?? PLAIN_RATE,
+							aboveRate: pricing.live && pricing.live + 1
+					  }))
 		});
 		// #2187 Step 6b (5.1): a received HTLC with no decision is watched,
 		// so the payer's timeout of it is seen.

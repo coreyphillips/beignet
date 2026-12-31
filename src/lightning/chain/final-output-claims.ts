@@ -917,6 +917,8 @@ export function finalHtlcClaim(params: {
 	};
 	/** What the output of this side's own second-level transaction pays on an asset channel under them. */
 	delayedRate?: number;
+	/** What it pays there where the server has refused that. */
+	aboveRate?: number;
 }): IFinalOutputClaim | null {
 	const {
 		h,
@@ -934,7 +936,8 @@ export function finalHtlcClaim(params: {
 		whole = false,
 		keepSecondLevel = false,
 		mainnet,
-		delayedRate = feeRate
+		delayedRate = feeRate,
+		aboveRate
 	} = params;
 	const { outputIndex, htlc, tree } = h;
 	const offered = htlc.offeredBy === 'local';
@@ -1030,6 +1033,20 @@ export function finalHtlcClaim(params: {
 				spender.outs[inputIndex].value !== parent.outs[outputIndex].value
 			)
 				return null;
+			const delayed = (rest: number | ClaimFee): IFinalOutputClaim | null =>
+				finalLeafClaim(
+					spender,
+					inputIndex,
+					second.output,
+					second.delay,
+					delayedKey,
+					destination,
+					rest,
+					toSelfDelay,
+					0,
+					[],
+					whole
+				);
 			const built = revoked
 				? rising(
 						{
@@ -1050,21 +1067,9 @@ export function finalHtlcClaim(params: {
 								height
 							)
 				  )
-				: resting(spender, inputIndex, delayedRate, mainnet?.rules, (rest) =>
-						finalLeafClaim(
-							spender,
-							inputIndex,
-							second.output,
-							second.delay,
-							delayedKey,
-							destination,
-							rest,
-							toSelfDelay,
-							0,
-							[],
-							whole
-						)
-				  );
+				: resting(spender, inputIndex, delayedRate, mainnet?.rules, delayed);
+			if (built && !revoked && aboveRate !== undefined)
+				built.above = (): Transaction | null => delayed(aboveRate)?.tx ?? null;
 			// #2360: the watcher builds nothing for it, and a recovered close
 			// waits for its spend.
 			if (built || !keepSecondLevel) return built;
