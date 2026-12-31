@@ -825,7 +825,8 @@ describe('The wallet host of an asset channel close (#2283)', function () {
 				for (const i of [0, 1] as const) await c.restart(i);
 				estimate = 20;
 				for (const n of [9, 10]) await reach(c, height + n);
-				expect(payouts, 'at 20 sat/vB').to.include(20);
+				// It is never signed again, so it goes 1 sat/vB above the estimate.
+				expect(payouts, 'at 20 sat/vB').to.include(21);
 				for (const h of hosts) expect(h.abandoned).to.deep.equal(once);
 			});
 		});
