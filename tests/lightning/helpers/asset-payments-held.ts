@@ -38,7 +38,7 @@ type Any = any;
 
 /** The texts of section 5 with v1.1, as literals. */
 export const T1 = 'SPONSOR_COINS_RESERVED: the wallet keeps ';
-export const T2 = 'Asset HTLC claim end could not be recorded: ';
+export const T2 = 'The end of a claim could not be recorded: ';
 export const T3 = 'Sponsor coins could not be counted: ';
 
 /** The rule a provider reads (section 3.1). */

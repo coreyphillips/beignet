@@ -402,7 +402,7 @@ describe('Routed asset payments: the kept set across reads, faults and T1 sites 
 		).to.deep.equal([
 			'refused: SPONSOR_COINS_RESERVED: the wallet holds ' +
 				key(X) +
-				' for an asset HTLC claim on the chain; splice-in names it'
+				" for a channel's close on the chain; splice-in names it"
 		]);
 	});
 

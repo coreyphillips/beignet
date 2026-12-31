@@ -331,6 +331,27 @@ describe("Mainnet's rules: claims without an estimate of the feerate", function 
 				expect(rateOf(c, claim)).to.equal(20);
 			}));
 
+		it('goes on with one that it began at an estimate, though there is none any more', () =>
+			withPaymentsSwitch(async () => {
+				const c = await start([90_000, 90_000, 90_000]);
+				c.estimate.satPerVbyte = 20;
+				c.rate[c.R] = 30;
+				const host = c.w.p.dualFunding[c.R] as Any;
+				const recover = host.recoverHtlc;
+				host.recoverHtlc = async (ctx: Any): Promise<unknown> => {
+					if (ctx.kind === 'second_level_delayed') throw new Error('no answer');
+					return recover(ctx);
+				};
+				const { out, h } = await delayed(c);
+				expect(c.spends(c.R, out)).to.deep.equal([]);
+				host.recoverHtlc = recover;
+				c.estimate.satPerVbyte = null;
+				await stall(c, h + 1);
+				expect(c.spends(c.R, out).map((tx) => rateOf(c, tx))).to.deep.equal([
+					20
+				]);
+			}));
+
 		it('raises it with the live rate, once that is half as high again, and no further', () =>
 			withPaymentsSwitch(async () => {
 				const c = await start([90_000, 90_000, 90_000]);

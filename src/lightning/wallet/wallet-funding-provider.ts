@@ -41,6 +41,7 @@ import type {
 	ISponsorCoinRule
 } from '../node/types';
 import type { ISpliceWalletInput } from '../channel/channel';
+import { unansweredRead } from '../chain/unanswered-read';
 import {
 	estimateSpliceTxWeight,
 	spliceFeeSats,
@@ -851,6 +852,28 @@ export class WalletFundingProvider implements IFundingProvider {
 	 */
 	keepSponsorCoins(rule: () => ISponsorCoinRule | undefined): void {
 		this.sponsorRule = rule;
+	}
+
+	/** What the node's transactions on the chain hold now (`txid:vout`). */
+	heldSponsorCoins(): ReadonlySet<string> {
+		return this.sponsorRule?.()?.held ?? new Set();
+	}
+
+	/**
+	 * Freeze what they hold of the coins that the wallet lists now, for a
+	 * caller that has the wallet's send lock and is about to pick coins. It
+	 * does not queue behind a selection, which may be waiting for that lock.
+	 */
+	async freezeHeldSponsorCoins(): Promise<void> {
+		const held = this.heldSponsorCoins();
+		for (const { tx_hash, tx_pos } of this.wallet.listUtxos?.() ?? []) {
+			if (!held.has(`${tx_hash}:${tx_pos}`)) continue;
+			const refusal = await this.pledge(tx_hash, tx_pos, true);
+			if (refusal !== null)
+				throw new Error(
+					`Could not set ${tx_hash}:${tx_pos} aside for a channel's close: ${refusal}`
+				);
+		}
 	}
 
 	/**
@@ -1709,10 +1732,12 @@ export class WalletFundingProvider implements IFundingProvider {
 		) {
 			const refreshed = await wallet.refreshWallet({});
 			if (refreshed.isErr())
-				throw new Error(
-					`wallet refresh for fee-bump failed: ${
-						(refreshed as IResultErr).error.message
-					}`
+				throw unansweredRead(
+					new Error(
+						`wallet refresh for fee-bump failed: ${
+							(refreshed as IResultErr).error.message
+						}`
+					)
 				);
 			await this.prunePledges(protectedInputs, tolerant);
 			candidates = eligible();
@@ -1754,7 +1779,7 @@ export class WalletFundingProvider implements IFundingProvider {
 					// Diff review NOTE-3: a held coin is named as held.
 					if (this.sponsorHeld.has(named))
 						throw new Error(
-							`SPONSOR_COINS_RESERVED: the wallet holds ${named} for an asset HTLC claim on the chain; ${purpose} names it`
+							`SPONSOR_COINS_RESERVED: the wallet holds ${named} for a channel's close on the chain; ${purpose} names it`
 						);
 					throw new Error(
 						`requested funding utxo not spendable: ${wantedTxid}:${wanted.vout}`
@@ -1912,10 +1937,12 @@ export class WalletFundingProvider implements IFundingProvider {
 					value: { data: [] }
 			  } as IResultOk<{ data: [] }>);
 		if (txResult.isErr()) {
-			throw new Error(
-				`failed to fetch ${purpose} prev txs: ${
-					(txResult as IResultErr).error.message
-				}`
+			throw unansweredRead(
+				new Error(
+					`failed to fetch ${purpose} prev txs: ${
+						(txResult as IResultErr).error.message
+					}`
+				)
 			);
 		}
 		const txData = (
@@ -2442,14 +2469,18 @@ export class WalletFundingProvider implements IFundingProvider {
 			prevOutputIndex: number;
 			sequence: number;
 		}[],
-		opts?: { spentBy?: readonly string[] }
+		opts?: { spentBy?: readonly string[]; unsent?: true }
 	): Promise<ISpliceWalletInput[]> {
 		const spentBy = opts?.spentBy;
 		// #2187 Step 6b2 (section 3, v1.1 SHOULD-2): an empty list is as none.
-		if (spentBy?.length)
+		if (spentBy?.length || opts?.unsent)
 			return this.runSelection(
 				(): Promise<ISpliceWalletInput[]> =>
-					this.restoreSpentFeeBumpInputsLocked(inputs, spentBy)
+					this.restoreSpentFeeBumpInputsLocked(
+						inputs,
+						spentBy ?? [],
+						opts?.unsent
+					)
 			);
 		return this.runSelection(() => this.restoreFeeBumpInputsLocked(inputs));
 	}
@@ -2462,7 +2493,8 @@ export class WalletFundingProvider implements IFundingProvider {
 	 * pays a P2WPKH the wallet derives and of which the wallet lists an
 	 * output; an owned pledge only when the rule holds it (#2187 Step 6c3).
 	 * Nothing is pledged or renewed: the next prune would drop a coin the
-	 * wallet does not list.
+	 * wallet does not list. With `unsent` no transaction is asked for: the
+	 * inputs spend what the caller has yet to send.
 	 */
 	private async restoreSpentFeeBumpInputsLocked(
 		inputs: readonly {
@@ -2470,7 +2502,8 @@ export class WalletFundingProvider implements IFundingProvider {
 			prevOutputIndex: number;
 			sequence: number;
 		}[],
-		spentBy: readonly string[]
+		spentBy: readonly string[],
+		unsent = false
 	): Promise<ISpliceWalletInput[]> {
 		const derive = this.wallet.getAddressFromScriptHash?.bind(this.wallet);
 		if (!derive || !this.wallet.getPrivateKey)
@@ -2532,7 +2565,7 @@ export class WalletFundingProvider implements IFundingProvider {
 		// whatever else the server's answer carries.
 		const ids = new Set(spentBy.map((txid): string => txid.toLowerCase()));
 		let named: bitcoin.Transaction[] = [];
-		if (held.includes(false))
+		if (!unsent && held.includes(false))
 			try {
 				named = [...(await this.previousTransactions(spentBy)).values()]
 					.map((hex): bitcoin.Transaction => bitcoin.Transaction.fromHex(hex))
@@ -2568,13 +2601,14 @@ export class WalletFundingProvider implements IFundingProvider {
 			if (
 				!held[n] &&
 				(live.has(key) ||
-					!named.some((tx): boolean =>
-						tx.ins.some(
-							(i): boolean =>
-								i.index === input.prevOutputIndex &&
-								Buffer.from(i.hash).reverse().toString('hex') === txid
-						)
-					))
+					(!unsent &&
+						!named.some((tx): boolean =>
+							tx.ins.some(
+								(i): boolean =>
+									i.index === input.prevOutputIndex &&
+									Buffer.from(i.hash).reverse().toString('hex') === txid
+							)
+						)))
 			)
 				throw refused();
 			const descriptor = derive(

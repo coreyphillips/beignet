@@ -1201,6 +1201,11 @@ interface ChannelInfo {
     held?: true;            // the conversion holds the channel: listed ERRORED
     revertedConfirmed?: true;
   };
+  exit?: {                  // under mainnet's rules, a final channel's way out until a block has it: see docs/CLOSING-ON-CHAIN.md
+    waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server';
+    since: number;          // ms since the epoch, of this run
+  };
+  fundingUnreadSince?: number;  // under mainnet's rules, since when no read of a final channel's funding has an answer; absent while one has
   closeStatus?: {           // present for closing/closed channels
     closer: 'local' | 'remote' | 'cooperative' | 'unknown';
     reason?: string;        // 'user' or an automatic close code; absent for peer closes
@@ -2036,6 +2041,7 @@ Each original wallet saves its unilateral exit before sending funding witnesses.
 The same option holds the way out of a final channel to these rules:
 
 - A force close, or a close that both sides signed, goes to the server again at each block until a block has it. The funding of an opening or a splice goes again when the server no longer has it.
+- Where the commitment on its way pays less than it should, a child of its anchor pays for the two with confirmed coins of the wallet. A server that refuses the commitment alone is offered both at once. `docs/CLOSING-ON-CHAIN.md` has the limits of its cost, and what `exit` and `fundingUnreadSince` in `GET /channels` mean for the person who waits.
 - The claim of a payment starts at one and a half times the estimate, at 10 sat/vB at least. While it waits it rises every 6 blocks, or every 2 near its deadline, to half of the payment at most and never above 500 sat/vB. On this node's own commitment a confirmed wallet coin pays it. On an asset channel, a claim that the payment's own sats can pay takes its fee from them, up to all of them, and does not rise. Nor does the claim of a balance that holds an asset.
 - The claim of this node's own balance pays the estimate, and so does the claim of what its own claim of a payment made. It waits while that is more than a tenth of the output, unless 10 sat/vB cover it. On an asset channel, what a payment's claim made does not wait for that: the wallet's coins pay it, within the limits below.
 - Without an estimate since the start, or with one older than 2 hours, such a claim waits for one, and the node's log says so once (`claim_waits_for_estimate`). It goes at 10 sat/vB once it could have been made for 144 blocks and this run has seen 3 blocks. A balance with an asset that the peer revoked waits for 3 blocks, and for none once half of the peer's delay is over. The claim of a payment waits for nothing.

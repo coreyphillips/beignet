@@ -15,6 +15,7 @@ import {
 import { cappedClaimRate, PLAIN_RATE, restFee } from './final-claim-fees';
 import { assetAnchorClaim } from './asset-anchor-child';
 import { markAssetCloseBuild } from './asset-close-recovery';
+import type { IExitWorth } from './exit-child-price';
 import { ecc } from '../../utils/ecc';
 import { getPublicKey, privateAdd } from '../crypto/ecdh';
 import { Transaction } from 'bitcoinjs-lib';
@@ -528,8 +529,9 @@ export function assetOpeningOutputClaims(
 	);
 	// #2187 Step 6c4 (1.1): this node's anchor, after the HTLC claims whose
 	// `need` it reads.
+	const claimHost = payments ?? rules;
 	const anchor =
-		payments && storage.canRecoverAssetSplice && !match.conversion
+		claimHost && storage.canRecoverAssetSplice && (rules || !match.conversion)
 			? assetAnchorClaim({
 					storage,
 					id,
@@ -537,9 +539,21 @@ export function assetOpeningOutputClaims(
 					match,
 					keys,
 					rate: feeRate,
-					payments,
+					payments: claimHost,
 					claims: htlcs,
-					budget
+					...(rules && {
+						mainnet: {
+							rules,
+							// Each output with an asset of this side's is worth it.
+							worth: (expiry): IExitWorth => ({
+								...(expiry !== undefined && {
+									payments: { value: 0, vsize: 0, expiry }
+								}),
+								rest: balances.length + htlcs.length,
+								left: budget!.most(parent.getId())
+							})
+						}
+					})
 			  })
 			: undefined;
 	const built = balances.concat(htlcs, anchor ? [anchor] : []);

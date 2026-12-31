@@ -740,6 +740,7 @@ property ChannelInfo.channelId: ChannelIdHex
 property ChannelInfo.closeStatus?: CloseStatus
 property ChannelInfo.cltvExpiryDelta?: number
 property ChannelInfo.conversion?: beignet/lightning#channel.IConversionStatus
+property ChannelInfo.exit?: { waitsFor: 'block' | 'coin' | 'package' | 'fee' | 'server'; since: number; }
 property ChannelInfo.feeBaseMsat?: number
 property ChannelInfo.feeProportionalMillionths?: number
 property ChannelInfo.feeratePerKw?: number
@@ -748,6 +749,7 @@ property ChannelInfo.fundingConflict?: { spliceTxid: TxidHex; conflictTxid: Txid
 property ChannelInfo.fundingOutputIndex?: number
 property ChannelInfo.fundingTxid?: TxidHex
 property ChannelInfo.fundingUnaccounted?: boolean
+property ChannelInfo.fundingUnreadSince?: number
 property ChannelInfo.htlcCount?: number
 property ChannelInfo.htlcMaximumMsat?: string
 property ChannelInfo.htlcMinimumMsat?: string

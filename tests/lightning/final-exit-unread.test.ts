@@ -57,6 +57,9 @@ describe("Mainnet's rules: a channel whose funding the server does not answer fo
 		expect(w.forceClose()).to.deep.equal({ ok: true });
 		await idle();
 	};
+	/** What was sent since the last call, without the child that pays for the commitment. */
+	const sends = (w: ExitWorld): string[] =>
+		w.sends().filter((name): boolean => name !== `child of ${OURS}`);
 	const claimsOn = (name: string, ...outputs: number[]): string[] =>
 		outputs.map((n): string => `spend of output ${n} of ${name}`);
 
@@ -92,7 +95,7 @@ describe("Mainnet's rules: a channel whose funding the server does not answer fo
 		]);
 		w.refuse = undefined;
 		await w.block(2);
-		expect(w.sends(), 'the server has it').to.deep.equal([OURS]);
+		expect(sends(w), 'the server has it').to.deep.equal([OURS]);
 		await w.mine();
 		await w.block(2);
 		const settled = sent(w.take());
@@ -132,10 +135,10 @@ describe("Mainnet's rules: a channel whose funding the server does not answer fo
 			);
 			w.refuse = undefined;
 			await w.block();
-			expect(w.sends()).to.deep.equal([OURS]);
-			w.forget(w.ours.getId());
+			expect(sends(w)).to.deep.equal([OURS]);
+			w.forgetAll();
 			await w.block();
-			expect(w.sends(), 'forgotten').to.deep.equal([OURS]);
+			expect(sends(w), 'forgotten').to.deep.equal([OURS]);
 			await w.mine();
 			await w.block(2);
 			const settled = sent(w.take());
@@ -215,14 +218,14 @@ describe("Mainnet's rules: a channel whose funding the server does not answer fo
 			`202 ${UNREAD}`
 		]);
 		await close(w);
-		w.forget(w.ours.getId());
+		w.forgetAll();
 		w.refuse = (tx): string | undefined =>
 			tx.getId() === w.ours.getId()
 				? 'bad-txns-inputs-missingorspent'
 				: undefined;
 		await w.mine(w.peers);
 		await w.block();
-		expect(new Set(w.sends()), 'unseen').to.deep.equal(new Set([OURS]));
+		expect(new Set(sends(w)), 'unseen').to.deep.equal(new Set([OURS]));
 		w.answerAll();
 		await w.block();
 		const seen = w.sends();

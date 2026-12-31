@@ -435,7 +435,7 @@ describe('Routed asset payments: the anchor child sent again, the other commitme
 					match,
 					keys,
 					rate: 10,
-					payments: { decided: (): undefined => undefined },
+					payments: {},
 					claims: []
 				});
 			const { index } = anchorOf(c, R, parent);

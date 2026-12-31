@@ -10,6 +10,7 @@ import type { IRoutingHintHop, Network } from '../invoice/types';
 import type { IBolt12Invoice } from '../offer/types';
 import type { IChannelConfig, ChannelState } from '../channel/types';
 import type { IConversionStatus } from '../channel/asset-opening-provider';
+import type { IFinalExitWait } from '../channel/final-exit-waits';
 import type {
 	IAuxiliaryChannelConfig,
 	IAuxiliaryPayment
@@ -463,10 +464,15 @@ export interface IFundingProvider {
 	 * not list, spent by a named transaction whose every output pays a
 	 * P2WPKH script the wallet derives and of which the wallet lists an
 	 * output, and a listed coin only when it is the provider's owned pledge
-	 * held for an asset HTLC claim on the chain (`keepSponsorCoins`, #2187
+	 * held for a channel's close on the chain (`keepSponsorCoins`, #2187
 	 * Step 6c3). Such a coin is not pledged. It
 	 * trusts the wallet's server, as the wallet's listing does. An empty
 	 * `spentBy` is as none.
+	 *
+	 * With `opts.unsent`, the inputs are the change of transactions of this
+	 * node's own that no server has yet. The caller sends them together with
+	 * what spends them. Their scripts have to be the wallet's, and nothing is
+	 * pledged.
 	 */
 	restoreFeeBumpInputs?(
 		inputs: readonly {
@@ -474,7 +480,7 @@ export interface IFundingProvider {
 			prevOutputIndex: number;
 			sequence: number;
 		}[],
-		opts?: { spentBy?: readonly string[] }
+		opts?: { spentBy?: readonly string[]; unsent?: true }
 	): Promise<import('../channel/channel').ISpliceWalletInput[]>;
 }
 
@@ -1623,6 +1629,20 @@ export interface IChannelInfo {
 	 * current type is `channelType`.
 	 */
 	conversion?: IConversionStatus;
+	/**
+	 * Under mainnet's rules, what the way out of a final channel waits for:
+	 * from the request for this side's exit, or from the peer's commitment in
+	 * the mempool, until a block has the close. `since` is in ms since the
+	 * epoch, of this run. docs/CLOSING-ON-CHAIN.md says what each word means
+	 * for a person.
+	 */
+	exit?: IFinalExitWait;
+	/**
+	 * Under mainnet's rules, since when (ms since the epoch, of this run) no
+	 * read of a final channel's funding has an answer. Absent while one has,
+	 * and once a block has the close.
+	 */
+	fundingUnreadSince?: number;
 }
 
 /**

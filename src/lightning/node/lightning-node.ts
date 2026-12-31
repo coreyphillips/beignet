@@ -104,6 +104,7 @@ import {
 } from '../chain/final-output-claims';
 import type { IFinalClaimRules } from '../chain/claim-raise';
 import { assetOpeningOutputClaims } from '../chain/asset-opening-claims';
+import { anchorChildOutpoints, recordsClaims } from '../chain/anchor-children';
 import {
 	assetAnchorCoins,
 	assetHtlcEndedKey,
@@ -7349,6 +7350,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// #2238: an asset channel of the private splice profile does the same.
 		this.channelManager.on('channel:asset-usable', (channelId: Buffer): void =>
 			this.exchangeFinalPolicy(channelId)
+		);
+		this.channelManager.on('final:exit-waits', (id, waitsFor, reason) =>
+			this.emitStructuredLog('channel', 'final_exit_waits', {
+				channelId: id.toString('hex'),
+				waitsFor,
+				...(reason && { reason })
+			})
+		);
+		this.channelManager.on('final:funding-unread', (id, fundingTxid, unread) =>
+			this.emitStructuredLog(
+				'channel',
+				unread ? 'final_funding_unread' : 'final_funding_read',
+				{ channelId: id.toString('hex'), fundingTxid }
+			)
 		);
 		// A peer that restarted may sign its next update at no later a timestamp
 		// than its last, so timestamps order the updates of one connection only.
@@ -35533,6 +35548,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** What mainnet's rules say of a channel's claims, read at each build; none without them. */
 	private finalClaimRules(id: Buffer): IFinalClaimRules | undefined {
 		if (!this.finalRules) return undefined;
+		this.giveSponsorRule();
 		const out = id.toString('hex') + ':offered-';
 		return {
 			live: this.liveFeeRatePerVbyte(),
@@ -35549,6 +35565,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					output
 				});
 			},
+			blockRenewed: (): boolean => this.blockRenewalRan,
 			report: (error): void => this.reportProfileFault(id, error)
 		};
 	}
@@ -35697,7 +35714,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (!provider || provider === this.sponsorRuleGiven) return;
 		try {
 			provider.keepSponsorCoins?.((): ISponsorCoinRule | undefined =>
-				this.profilePaymentsOn() ? this.sponsorCount().rule : undefined
+				this.finalRules || this.profilePaymentsOn()
+					? this.sponsorCount().rule
+					: undefined
 			);
 			// Diff review NOTE-5: only once taken, so a setter that throws is
 			// given the rule again at the next block.
@@ -35761,7 +35780,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				const id = Buffer.from(hex, 'hex');
 				let read = this.sponsorChannels.get(hex);
 				try {
-					if (!this.profileChannel(id)) continue;
+					if (!this.profileChannel(id)) {
+						if (this.finalRules && recordsClaims(storage!))
+							for (const x of anchorChildOutpoints(
+								new Map(
+									readers!
+										.finalOutputClaimRecords(hex)
+										.map(({ template, raw }) => [
+											template,
+											bitcoin.Transaction.fromHex(raw)
+										])
+								)
+							))
+								held.add(x);
+						continue;
+					}
 					const counted = this.sponsorChannelCount(
 						storage!,
 						id,

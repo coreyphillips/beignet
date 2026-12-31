@@ -60,9 +60,11 @@ import {
 } from './asset-splice-confirmation';
 import { finalHtlcLimits } from './final-commitment-reserve';
 import { offeredFeerateRefusal, type IFinalFeerate } from './final-feerates';
+import { FinalExitWaits, type FinalExitWait } from './final-exit-waits';
 import {
 	finalEndings,
 	finalResends,
+	requestedExit,
 	type ContainedRead,
 	type IFinalFundingRead
 } from './final-resend';
@@ -132,6 +134,7 @@ import {
 	CONVERSION_REVERT_TEXTS,
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
+import { recordsClaims } from '../chain/anchor-children';
 import { endAnchorGroups } from '../chain/asset-anchor-child';
 import {
 	assetCloseAbandonedKey,
@@ -1437,6 +1440,27 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	>();
 	/** What a read for `finalResends` threw, by channel and text. */
 	private readonly finalReadReports = new Set<string>();
+	private readonly finalExitWaits = new FinalExitWaits({
+		rules: () => this.finalRules(),
+		asked: (id, txid) =>
+			!!this.containedFinalRead(id)(() =>
+				requestedExit(this.config.finalOpening!.storage, id)
+			)?.some((exit) => txid === undefined || exit.getId() === txid),
+		exit: (id, waitsFor, why) =>
+			this.emitContained(
+				'final:exit-waits',
+				Buffer.from(id, 'hex'),
+				waitsFor,
+				why
+			),
+		funding: (id, txid, unread) =>
+			this.emitContained(
+				'final:funding-unread',
+				Buffer.from(id, 'hex'),
+				txid,
+				unread
+			)
+	});
 	/** The final channels whose deadlines were checked at this tip. */
 	private readonly deadlinesChecked = new Set<string>();
 	/** The tip at which such a check last threw an error, by channel and text. */
@@ -13950,9 +13974,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * groups of that outpoint's commitments end with that spend. Behind the
 	 * switch and the host's version, for a store that recovers asset
 	 * splices and holds the channel's opening; the current type is not
-	 * read, since a conversion makes the channel plain at its adoption. An
-	 * agreed close ends after them: the groups' coins do not wait for the
-	 * wallet host's answer (#2283).
+	 * read, since a conversion makes the channel plain at its adoption. Under
+	 * mainnet's rules they are of every final channel, and the channel's close
+	 * ends those of its other fundings too. An agreed close ends after them:
+	 * the groups' coins do not wait for the wallet host's answer (#2283).
 	 */
 	async endAssetAnchorGroups(
 		id: string,
@@ -13962,13 +13987,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const storage = this.config.finalOpening?.storage;
 		try {
 			if (
-				assetSplicePayments.enabled &&
-				this.config.auxiliaryChannels?.dualFunding
-					?.assetSplicePaymentsVersion === 1 &&
-				storage?.canRecoverAssetSplice &&
+				storage &&
+				(this.finalRules()
+					? recordsClaims(storage)
+					: assetSplicePayments.enabled &&
+					  this.config.auxiliaryChannels?.dualFunding
+							?.assetSplicePaymentsVersion === 1 &&
+					  storage.canRecoverAssetSplice) &&
 				storage.loadFinalOpeningSession(id)
 			)
-				await endAnchorGroups(storage, id, outpoint, spender);
+				await endAnchorGroups(
+					storage,
+					id,
+					outpoint,
+					spender,
+					this.finalRules() ? this.finalObservedClose.get(id)?.txid : undefined
+				);
 		} finally {
 			await this.endAssetClose(id, outpoint, spender);
 		}
@@ -15902,6 +15936,37 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * A check of a final channel's funding ended. `known` says whether the
+	 * history had an answer, `noteFinalFundingRead` before it whether the
+	 * unspent list had one.
+	 */
+	finalFundingChecked(id: string, txid: string, known: boolean): void {
+		const read = this.finalReads.get(id)?.get(txid);
+		if (!read || this.finalCloseHeight(id) !== undefined) return;
+		this.finalExitWaits.read(
+			id,
+			txid,
+			known || !read.unread,
+			!read.unread && read.unspent
+		);
+	}
+
+	/** See `FinalExitWaits.sent`. */
+	finalExitSent(id: string, txid: string, lost: boolean): boolean {
+		return this.finalExitWaits.sent(id, txid, lost);
+	}
+
+	/** See `FinalExitWaits.note`. */
+	noteFinalExit(
+		id: string,
+		waitsFor: FinalExitWait | null,
+		why?: string,
+		idle?: boolean
+	): void {
+		this.finalExitWaits.note(id, waitsFor, why, idle);
+	}
+
+	/**
 	 * The funding whose exit this side takes: an observed one, else, while no
 	 * read of a funding has an answer, the one that the last answer had
 	 * unspent, or the only one.
@@ -16307,7 +16372,13 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							? status.spendableOutboundMsat
 							: 0n,
 					htlcUsable: !!enabled && !status?.pending,
-					...(conversion && { conversion })
+					...(conversion && { conversion }),
+					...(this.finalCloseHeight(candidate.channelId) === undefined &&
+						this.finalExitWaits.row(candidate.channelId, () =>
+							storage
+								.loadFinalFundingExits(candidate.channelId)
+								.map(({ fundingTxid }) => txidToDisplayHex(fundingTxid))
+						))
 				};
 			}
 		);

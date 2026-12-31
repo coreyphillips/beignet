@@ -6614,6 +6614,29 @@ export function getOpenApiSpec(): Record<string, unknown> {
 								revertedConfirmed: { type: 'boolean' }
 							}
 						},
+						exit: {
+							type: 'object',
+							description:
+								"Under mainnet's rules, what the way out of a final channel waits for: from the request for this side's exit, or from the peer's commitment in the mempool, until a block has the close. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
+							required: ['waitsFor', 'since'],
+							properties: {
+								waitsFor: {
+									type: 'string',
+									enum: ['block', 'coin', 'package', 'fee', 'server'],
+									description:
+										'block: the server has the close, and a block will take it. coin: to pay more it needs a confirmed coin that the wallet does not have. package: the server refuses the exit alone and takes no two transactions at once. fee: it is at the most that it may cost, and that is too little now. server: the server refuses it for another reason, or has not shown it yet'
+								},
+								since: {
+									type: 'integer',
+									description: 'ms since the epoch, of this run'
+								}
+							}
+						},
+						fundingUnreadSince: {
+							type: 'integer',
+							description:
+								"Under mainnet's rules, since when (ms since the epoch, of this run) no read of a final channel's funding has an answer. Absent while one has, and once a block has the close"
+						},
 						restoreRevokedRisk: {
 							type: 'boolean',
 							description:

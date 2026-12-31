@@ -90,7 +90,8 @@ import {
 import {
 	admitsFinalNetwork,
 	finalNetworkNamed,
-	turnOnMainnetRules
+	turnOnMainnetRules,
+	underMainnetRules
 } from '../lightning/storage/final-wallet-network';
 import { bindFinalDaemonView } from '../lightning/storage/final-daemon-admission';
 import { requireFinalAssetProvider } from '../lightning/node/final-asset-provider';
@@ -3180,6 +3181,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private _maxPaymentSats?: number;
 	/** Tail of the queue _runOnchainSend runs whole on-chain sends through. */
 	private _onchainSendLock: Promise<unknown> = Promise.resolve();
+	/** The provider that the node was made with, which has its rule for the coins. */
+	private _fundingProvider?: WalletFundingProvider;
 	/**
 	 * Paid L402 credentials, so a gated API is paid for once rather than per
 	 * request. In memory by design: a credential is a bearer token for paid
@@ -4196,6 +4199,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 		// 4. Create funding provider from wallet
 		const fundingProvider = this.walletFundingProvider(supplied);
+		this._fundingProvider = fundingProvider;
 		if (opts.finalTaprootWallet)
 			await fundingProvider.renewFinalOpeningPledges();
 		const auxiliary = supplied;
@@ -8829,9 +8833,22 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					await this.walletFundingProvider(
 						undefined
 					).renewFinalOpeningPledges();
+				await this._closesProvider()?.freezeHeldSponsorCoins();
 				return fn(locked);
 			})
 		);
+	}
+
+	/**
+	 * Under mainnet's rules, the provider that knows which coins the closes on
+	 * the chain hold. A block renews the freezes, and a transaction that goes
+	 * out in between gives back a coin that no block has frozen yet: so each
+	 * spend of the wallet asks first.
+	 */
+	private _closesProvider(): WalletFundingProvider | undefined {
+		return this._bootOpts?.finalTaprootWallet && underMainnetRules(this.storage)
+			? this._fundingProvider
+			: undefined;
 	}
 
 	async sendOnchain(
@@ -9467,6 +9484,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		satsPerVbyte?: number
 	): Promise<BoostResult> {
 		return this._runOnchainSend(async () => {
+			await this._closesProvider()?.freezeHeldSponsorCoins();
 			const res = await this.wallet.boost({
 				txid,
 				type,
@@ -9734,6 +9752,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			throw new BeignetError(
 				'INVALID_PARAMS',
 				'Input is reserved by a final channel opening'
+			);
+		if (
+			this._closesProvider()
+				?.heldSponsorCoins()
+				.has(txid.toLowerCase() + ':' + index)
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				"Input is set aside for a channel's close until that is 6 blocks deep"
 			);
 	}
 
@@ -11560,6 +11587,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		restoreRevokedRisk?: boolean;
 		auxiliary?: true;
 		conversion?: IConversionStatus;
+		exit?: import('../lightning/channel/final-exit-waits').IFinalExitWait;
+		fundingUnreadSince?: number;
 		fundingUnaccounted?: boolean;
 		payThroughSplice?: boolean;
 		revertedSplices?: Array<{
@@ -11676,6 +11705,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.auxiliary) info.auxiliary = true;
 		// #2151 E1b (B1): the engine's status, every field a JSON primitive.
 		if (ch.conversion) info.conversion = { ...ch.conversion };
+		if (ch.exit) info.exit = { ...ch.exit };
+		if (ch.fundingUnreadSince !== undefined)
+			info.fundingUnreadSince = ch.fundingUnreadSince;
 		if (ch.fundingUnaccounted) info.fundingUnaccounted = ch.fundingUnaccounted;
 		if (ch.payThroughSplice !== undefined)
 			info.payThroughSplice = ch.payThroughSplice;
@@ -12816,6 +12848,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			if (reserving) this._pendingSpendSats += costSats;
 		}
 		try {
+			if (!replay) await this._closesProvider()?.freezeHeldSponsorCoins();
 			const result = await sender.send(opts.request, sendOpts);
 			// Only a witness that actually left is money spent, and only once: a
 			// retried send replays its recorded attempt rather than paying again,

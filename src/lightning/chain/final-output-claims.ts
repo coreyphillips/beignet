@@ -22,6 +22,8 @@ import type { IFundingProvider } from '../node/types';
 import { attachFeeInputsToZeroFeeHtlcTx } from './sweep';
 import { satPerVbyteToSatPerKw } from './types';
 import { isDustOutput } from './closing';
+import { assetAnchorClaim } from './asset-anchor-child';
+import { plainExitWorth, type IExitWorth } from './exit-child-price';
 import {
 	fundedClaim,
 	restingClaim,
@@ -104,11 +106,19 @@ export interface IFinalOutputClaim {
 	 * output's history, the height of the output's transaction and the tip,
 	 * the wallet child of the claim's change to broadcast, or null. Called
 	 * only for a spend at height 0 or below. A claim with `bid` that pays
-	 * from its own output gives its replacement.
+	 * from its own output gives its replacement. With `refused` the claim is
+	 * one that the server did not take alone, and the child goes with it;
+	 * where no such pair was `offered` to a server so far, the last child
+	 * stays as it is.
 	 */
 	raise?: (
 		spend: Transaction,
-		at: { sourceHeight: number; tip: number }
+		at: {
+			sourceHeight: number;
+			tip: number;
+			refused?: boolean;
+			offered?: boolean;
+		}
 	) => Promise<Transaction | null>;
 	/**
 	 * Under mainnet's rules, the claim to send while its output is unspent, at
@@ -144,6 +154,14 @@ export interface IFinalOutputClaim {
 	anchor?: (at: {
 		tip: number;
 		fundingValue: number;
+		/** Under mainnet's rules, the server has just refused the commitment alone. */
+		refused?: boolean;
+		/** False when the last child never went to a server with it: it does not rise then. */
+		offered?: boolean;
+		/** The child that went with it before, if the server has not shown it since. */
+		went?: string;
+		/** Under mainnet's rules, told what keeps the two from a higher rate. */
+		waits?: (what: 'coin' | 'fee' | 'server', why: string) => void;
 	}) => Promise<Transaction | null>;
 }
 
@@ -696,6 +714,7 @@ export function finalOpeningOutputClaims(
 	const sigs =
 		local?.commitmentSigned &&
 		decodeCommitmentSignedMessage(local.commitmentSigned).htlcSignatures;
+	const open: Parameters<typeof plainExitWorth>[2][number][] = [];
 	for (const [n, h] of view.htlcs.entries()) {
 		// A received HTLC also takes a preimage owed upstream on it.
 		const preimage =
@@ -721,7 +740,32 @@ export function finalOpeningOutputClaims(
 			...(rules && { mainnet: { rules, storage, id: channelId } })
 		});
 		if (claim) claims.push(claim);
+		open.push({ htlc: h.htlc, outputIndex: h.outputIndex, claim });
 	}
+	if (!rules) return claims;
+	// All that a revoked one holds is this side's, and has no deadline before
+	// a block has it.
+	const worth: IExitWorth = revoked
+		? {
+				rest: claims.reduce(
+					(a, c): number => a + parent.outs[c.outputIndex].value,
+					0
+				)
+		  }
+		: plainExitWorth(parent, mine, open, rules.forwarded);
+	add(
+		assetAnchorClaim({
+			storage,
+			id: channelId,
+			parent,
+			match: { view, holder: local ? 'local' : 'remote', point: state.point },
+			keys,
+			rate: feeRate,
+			payments: rules,
+			claims: [],
+			mainnet: { rules, worth: () => worth }
+		}) ?? null
+	);
 	return claims;
 }
 

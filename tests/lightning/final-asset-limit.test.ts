@@ -296,6 +296,24 @@ describe("Mainnet's rules: how many payments an asset channel takes from the pee
 	);
 
 	it(
+		'does not count one that goes back for another reason, for those after it in the same round',
+		inWorld(async () => {
+			const w = await pair({ receiverAuxiliary: FEW });
+			const unknown = {
+				paymentHash: hashOf(99),
+				paymentSecret: Buffer.alloc(32, 7)
+			};
+			const all = [unknown, ...Array.from({ length: 3 }, () => invoiceAt(w))];
+			for (const invoice of all) payInvoice(w, invoice);
+			await w.settle();
+			const [first, ...rest] = stand(w, all);
+			expect(first).to.match(/^failed \d+ at 0$/);
+			expect(rest).to.deep.equal(times(3, 'open'));
+			expect(refusals(w)).to.equal(0);
+		})
+	);
+
+	it(
 		'takes as many as before without the rules',
 		inWorld(async () => {
 			const w = await pair({ rules: false });
@@ -531,22 +549,38 @@ describe("Mainnet's rules: how many payments an asset channel takes from the pee
 		})
 	);
 
+	/** The receiver's wallet is under the rules when its node is made, and its host says `maxHtlcs`. */
+	const underRules = (maxHtlcs?: number): Promise<IProfileNodePair> =>
+		pair({
+			rules: false,
+			receiverAuxiliary: { maxHtlcs },
+			afterTypePair: ({ devices }) => {
+				for (const { store } of devices)
+					if (accepted(store)) records().turnOnMainnetRules(store);
+			}
+		});
+	const said = (node: Node): unknown[] =>
+		node
+			.getActionLog()
+			.filter(({ action }) => action === 'asset_payments_limited')
+			.map(({ category, data }) => ({ category, ...data }));
+
+	it(
+		'says nothing at a start where the host takes 8, or names no number',
+		inWorld(async () => {
+			for (const maxHtlcs of [8, undefined]) {
+				const w = await underRules(maxHtlcs);
+				expect(said(w.receiver.node), String(maxHtlcs)).to.deep.equal([]);
+				w.close();
+				open = undefined;
+			}
+		})
+	);
+
 	it(
 		"counts a host's number above 8 as 8, in what it offers and takes, and says so once at a start",
 		inWorld(async () => {
-			const w = await pair({
-				rules: false,
-				receiverAuxiliary: { maxHtlcs: 12 },
-				afterTypePair: ({ devices }) => {
-					for (const { store } of devices)
-						if (accepted(store)) records().turnOnMainnetRules(store);
-				}
-			});
-			const said = (node: Node): unknown[] =>
-				node
-					.getActionLog()
-					.filter(({ action }) => action === 'asset_payments_limited')
-					.map(({ category, data }) => ({ category, ...data }));
+			const w = await underRules(12);
 			expect(said(w.receiver.node)).to.deep.equal([
 				{ category: 'channel', maxHtlcs: 12, most: 8 }
 			]);

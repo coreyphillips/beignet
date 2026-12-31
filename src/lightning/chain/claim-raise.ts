@@ -33,7 +33,10 @@ export const CLAIM_RAISE_TEXTS = {
 	change: 'the wallet coin leaves change below the dust limit',
 	noWallet: 'the node has no fee wallet',
 	changeAbsent: "the claim's change is not in the wallet yet",
-	unpriced: "the claim's coins are not on record"
+	unpriced: "the claim's coins are not on record",
+	endUnrecorded: 'The end of a claim could not be recorded: ',
+	/** #2187 Step 6c4 (section 6, T1): an anchor child that waits. */
+	anchorWaits: 'The child of a commitment waits: '
 } as const;
 
 const faultText = (e: unknown): string =>
@@ -230,6 +233,8 @@ export interface IClaimRaise {
 	atCap?: () => void;
 	/** The first raise takes the wallet's kept coins first, a later one none of them. */
 	keptCoins?: boolean;
+	/** The server refused the claim alone, so its child goes with it, the last one again while its coins are the wallet's. */
+	refused?: boolean;
 	/** A fault that the raise goes on past. */
 	report?: (error: Error) => void;
 	fault: (why: string) => Error;
@@ -237,8 +242,9 @@ export interface IClaimRaise {
 
 /**
  * One raise of a claim that the fee wallet's coins pay, while it waits in the
- * mempool: a new child of its change, or the last one again, to broadcast, or
- * null. The caller lets one call at a time run for a claim.
+ * mempool or for a place there: a new child of its change, or the last one
+ * again, to broadcast, or null. The caller lets one call at a time run for a
+ * claim.
  */
 export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 	const { storage, id, claim } = o;
@@ -263,15 +269,40 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 	} catch (e) {
 		o.report?.(o.fault(faultText(e)));
 	}
-	// Not due: the top again, only when it spends the change alone; a coin of
-	// a larger top may be another spend's now.
-	const resend = top?.ins.length === 1 ? top : null;
-	if (!o.due(top)) return resend;
 	const prevOf = (input: { hash: Buffer }): Transaction => {
 		const prev = recordedCoin(storage, id, input, claim);
 		if (!prev) throw o.fault(CLAIM_RAISE_TEXTS.unpriced);
 		return prev;
 	};
+	// The change through its pledge, else, spent by a recorded child, by name;
+	// of the top's other inputs only those a recorded child still spends, so a
+	// coin another spend took since stays that spend's.
+	const spentBy = kids.map((k): string => k.getId());
+	const restore = async (
+		input: { hash: Buffer; index: number },
+		how?: { spentBy: string[] } | { unsent: true }
+	): Promise<ISpliceWalletInput | undefined> => {
+		try {
+			const spec = {
+				prevTx: prevOf(input).toBuffer(),
+				prevOutputIndex: input.index,
+				sequence: 0xfffffffd
+			};
+			return (await wallet.restoreFeeBumpInputs([spec], how))[0];
+		} catch {
+			return undefined;
+		}
+	};
+	// Not due: the top again, only when it spends the change alone; a coin of
+	// a larger top may be another spend's now.
+	let resend = top?.ins.length === 1 ? top : null;
+	if (o.refused && top && !resend) {
+		const others = await Promise.all(
+			top.ins.slice(1).map((input) => restore(input, { spentBy }))
+		);
+		if (others.every(Boolean)) resend = top;
+	}
+	if (!o.due(top)) return resend;
 	const paid = (tx: Transaction, from: number): number =>
 		paidFrom(tx, from, prevOf);
 	const claimFee = o.value + paid(claim, 1);
@@ -294,40 +325,18 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 		return resend;
 	};
 	if (target === null) return capped();
-	// The change through its pledge, else, spent by a recorded child, by name;
-	// of the top's other inputs only those a recorded child still spends, so a
-	// coin another spend took since stays that spend's.
-	const spentBy = kids.map((k): string => k.getId());
-	const restore = async (
-		input: { hash: Buffer; index: number },
-		named: boolean
-	): Promise<ISpliceWalletInput | undefined> => {
-		try {
-			const spec = {
-				prevTx: prevOf(input).toBuffer(),
-				prevOutputIndex: input.index,
-				sequence: 0xfffffffd
-			};
-			return (
-				await (named
-					? wallet.restoreFeeBumpInputs([spec], { spentBy })
-					: wallet.restoreFeeBumpInputs([spec]))
-			)[0];
-		} catch {
-			return undefined;
-		}
-	};
 	const change = {
 		hash: claim.getHash(),
 		index: ASSET_HTLC_CHANGE_OUTPUT
 	};
 	const held =
-		(await restore(change, false)) ??
-		(kids.length ? await restore(change, true) : undefined);
+		(await restore(change)) ??
+		(kids.length ? await restore(change, { spentBy }) : undefined) ??
+		(o.refused ? await restore(change, { unsent: true }) : undefined);
 	if (!held) throw o.fault(CLAIM_RAISE_TEXTS.changeAbsent);
 	const coins = [held];
 	for (const input of top?.ins.slice(1) ?? []) {
-		const kept = await restore(input, true);
+		const kept = await restore(input, { spentBy });
 		if (kept) coins.push(kept);
 	}
 	// The fee, measured with a 72-byte signature and a 33-byte key on each
@@ -390,7 +399,7 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 				const coinAt =
 					Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index;
 				if (taken.has(coinAt)) continue;
-				const again = await restore(input, true);
+				const again = await restore(input, { spentBy });
 				if (!again) continue;
 				coins.push(again);
 				taken.add(coinAt);
@@ -439,7 +448,10 @@ export interface IFinalClaimRules {
 	live: number | undefined;
 	/** The blocks that this run has seen since it last had one. */
 	unpriced: number;
-	wallet: ClaimWalletCalls | null | undefined;
+	wallet:
+		| (ClaimWalletCalls & Pick<IFundingProvider, 'renewFinalOpeningPledges'>)
+		| null
+		| undefined;
 	/** The claims this process sent that pay from their own output, by outpoint. */
 	sent: Map<string, IClaimVersion>;
 	/** The claims that wait for the wallet now. */
@@ -448,6 +460,8 @@ export interface IFinalClaimRules {
 	forwarded(htlcId: bigint): boolean;
 	/** Told whenever the claim of `outpoint` waits for an estimate. */
 	waits(outpoint: string): void;
+	/** Whether the wallet's coins were renewed since the start. */
+	blockRenewed?(): boolean;
 	report(error: Error): void;
 }
 
@@ -471,8 +485,8 @@ export interface IRisingClaim {
 	htlcId?: bigint;
 }
 
-/** By itself, while the estimate stays low, a claim rises to ten times this, in sat/vB. */
-const FIRST_RATE = 10;
+/** By itself, while the estimate stays low, a claim or a child rises to ten times this, in sat/vB. */
+export const FIRST_RATE = 10;
 
 export type ClaimAt = { sourceHeight: number; tip: number };
 
