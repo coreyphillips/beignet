@@ -220,6 +220,8 @@ export class FinalCloses {
 	private readonly stored = new Map<string, string>();
 	/** The tip of the last run, until this one has seen its own. */
 	private lastTip = 0;
+	/** The last tip that this run has seen. */
+	private seenTip = 0;
 	/** The channels whose close this run has seen: their stored row alone says nothing more. */
 	private readonly heard = new Set<string>();
 
@@ -290,6 +292,27 @@ export class FinalCloses {
 		return (txid ? close?.txid === txid : !this.heard.has(id))
 			? close
 			: undefined;
+	}
+
+	/**
+	 * A new tip. One below the last takes back the ends that it does not reach,
+	 * and blocks alone do not bring them again: only a whole pass does. The
+	 * first one of a run can be below that of the run before.
+	 */
+	atTip(tip: number): void {
+		const risen = !!this.seenTip && tip >= this.seenTip;
+		this.seenTip = tip;
+		if (risen) return;
+		this.row('');
+		for (const [id, row] of this.rows!) {
+			if (!row.close?.end) continue;
+			const { end, ...close } = row.close;
+			if (tip - end.settled < end.depth)
+				this.save(id, {
+					...row,
+					close: { ...close, ...endOf(close, end, tip, false) }
+				});
+		}
 	}
 
 	/** The close on record does not spend `funding`, a txid or an outpoint, any more. */

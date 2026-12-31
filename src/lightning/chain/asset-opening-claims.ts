@@ -578,10 +578,15 @@ export function assetOpeningOutputClaims(
 				const claim = htlcs.find((c) => c.outputIndex === outputIndex);
 				if (claim)
 					return !claim.received || !!claim.child || !!claim.confirmAssetPayout;
-				// One without units has no claim at a rate that it cannot pay.
-				return !!(payments
-					? payments.decided(htlc.paymentHash, htlc.id)
-					: storage.loadPreimage(htlc.paymentHash.toString('hex')));
+				// One without units has no claim at a rate that it cannot pay. This is
+				// for the channel's row alone, so a read that fails costs no claim.
+				try {
+					return !!(payments
+						? payments.decided(htlc.paymentHash, htlc.id)
+						: storage.loadPreimage(htlc.paymentHash.toString('hex')));
+				} catch {
+					return false;
+				}
 			}
 		})
 	);

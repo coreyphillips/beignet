@@ -8199,7 +8199,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const channelIdHex = channelId.toString('hex');
 		// Only a final channel's scan names a splice that it found: an ordinary
 		// channel's leg names the one it ignores, there or not.
-		if (scan && !this.channels.has(channelIdHex))
+		if (scan && this.config.finalOpening && !this.channels.has(channelIdHex))
 			this.finalCloseAbsent(channelIdHex, scan);
 		const monitor = this.monitors.get(channelIdHex);
 		if (!monitor) return false;
@@ -8311,6 +8311,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	handleNewBlock(blockHeight: number, linked = false): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
+		if (this.config.finalOpening) this.finalCloses.atTip(blockHeight);
 		if (!linked) {
 			this.assetSpliceConfirmation?.tipUnlinked();
 			this.conversionLock?.tipUnlinked();
@@ -16531,9 +16532,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 								.map(({ fundingTxid }) => txidToDisplayHex(fundingTxid))
 					  );
 				// `exit` says it until a block has the close. An agreed one that is
-				// seen pays the wallet from then on.
+				// seen pays the wallet from then on, and its state stays while the
+				// server has not said what became of it.
 				const closeStatus =
-					waits.exit && ending?.closer !== 'cooperative'
+					waits.exit &&
+					ending?.closer !== 'cooperative' &&
+					state !== ChannelState.CLOSED
 						? undefined
 						: this.finalCloseStatus(
 								candidate.channelId,

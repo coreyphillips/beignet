@@ -133,6 +133,40 @@ describe('A closed asset channel', function () {
 		}
 	});
 
+	it('stays in one figure when its agreed close is gone, an exit is asked for and the server answers in part', async () => {
+		const x = await agreedAssetClose(s, { side: 0, options: { rules: true } });
+		x.w.forceClose();
+		await idle();
+		x.w.floor = 50;
+		x.w.leaveUnread(x.w.funding, x.w.fundingIndex, ['listUnspent']);
+		x.w.forgetAll();
+		await x.w.block(2);
+		expect(x.line).to.equal(
+			'CLOSED | C 90000 | exit package | cooperative user unseen pending | ?'
+		);
+		x.w.answerAll();
+		await x.w.block();
+		expect(x.line).to.equal('FORCE_CLOSED | C 90000 | exit package');
+	});
+
+	it('claims its balance also when it cannot read whether a payment was settled', async () => {
+		const x = await assetClose(s, {
+			payments: [
+				{ n: 0, received: true, held: true, sat: 7_000, units: 0n, expiry: 250 }
+			]
+		});
+		Object.assign(x.w.started!.node, {
+			decidedProfilePreimage: (): never => {
+				throw new Error('test: it cannot be read');
+			}
+		});
+		byPeer(x.w);
+		await x.mine(1);
+		expect(x.line).to.equal(
+			'FORCE_CLOSED | U 7000 C 88085 | remote asset 201 sweeping | balance* 88085 block claimed, received 7000 open preimage until 250'
+		);
+	});
+
 	it('keeps its balance in the figure while no server has the agreed close', async () => {
 		const x = await agreedAssetClose(s, {
 			side: 0,

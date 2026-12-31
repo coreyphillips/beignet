@@ -153,7 +153,7 @@ export interface IAuxiliaryChannelInfo {
 	 * recovered, not pending: it is never set for a cooperative close, this
 	 * node's own revoked commitment, a commitment the engine cannot match to
 	 * one it holds, a close with an output nobody ever spends (a received
-	 * HTLC the payer never times out, an output neither side claims), or,
+	 * HTLC the payer never times out, another output neither side claims), or,
 	 * once the peer has taken an asset output, a host with no output import
 	 * (`restoreOutputReceipt`). It is not set while the switch is off or the
 	 * host declares no payments version, and is set at the next chain pass

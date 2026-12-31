@@ -106,7 +106,7 @@ From the moment the node has seen the close, each sat of this side is in one fig
 | Not home, after the close of an asset channel, under units or not | `assetChannelClosingSats` of `GET /balance` |
 | In a payment that is not decided | `unsettledSats` of `GET /balance` |
 | Home | `onchain` of `GET /balance` |
-| Paid as a fee, taken by the peer, `left`, or an anchor's 330 sats | None |
+| Paid as a fee, taken by the peer, `left`, an anchor's 330 sats, or paid by an agreed close to an address that is not the wallet's | None |
 
 Bitcoin is home once the wallet's history has the transaction that brings it, which can be before a block has that. So the coin of an agreed close counts as `onchain` from the mempool on, whichever side's version it is. The sats under units leave the figure once a block has their payout and the wallet host has it: they stay under the units.
 

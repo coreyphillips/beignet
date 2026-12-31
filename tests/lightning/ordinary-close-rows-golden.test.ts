@@ -210,6 +210,19 @@ const SCENES: Record<string, (p: Pair) => void> = {
 	}
 };
 
+it('A node without final channels has no word for a scan of a channel that it no longer has', () => {
+	const manager = nodeOf('alone').getChannelManager();
+	const errors: unknown[] = [];
+	manager.on('error', (_id: Buffer | null, error: string) =>
+		errors.push(error)
+	);
+	manager.handleFundingSpendAbsent(secret('gone'), {
+		txid: 'ab'.repeat(32),
+		outputIndex: 0
+	});
+	expect(errors).to.deep.equal([]);
+});
+
 describe("An ordinary channel's row and figures", function () {
 	this.timeout(60_000);
 

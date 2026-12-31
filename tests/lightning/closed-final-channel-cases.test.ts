@@ -12,9 +12,10 @@ import {
 	type TestChainBackend
 } from './helpers/auxiliary-chain';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
-import { PAYMENTS, plainClose, type Watched } from './helpers/closed-channel';
+import { PAYMENTS, plainClose, Watched } from './helpers/closed-channel';
 import { conversionInit } from './helpers/conversion-managers';
 import {
+	exitWorld,
 	idle,
 	named,
 	preimageOf,
@@ -318,6 +319,48 @@ describe('A closed plain final channel, case by case', function () {
 		}
 	});
 
+	it('stays in one figure when its agreed close is gone, an exit is asked for and the server answers in part', async () => {
+		const x = await plainClose(s, {
+			options: { rules: true },
+			before: (w) => w.closeTogether([600, 300])
+		});
+		// The server has the close, so it takes no commitment.
+		x.w.forceClose();
+		await idle();
+		x.w.floor = 50;
+		x.w.leaveUnread(x.w.funding, x.w.fundingIndex, ['listUnspent']);
+		x.w.forgetAll();
+		await x.w.block(2);
+		expect(x.line).to.equal(
+			'CLOSED | P 90000 | exit package | cooperative user unseen pending | ?'
+		);
+		x.w.answerAll();
+		await x.w.block();
+		expect(x.line).to.equal('FORCE_CLOSED | P 90000 | exit package');
+	});
+
+	it('is not over again by blocks alone once a reorganisation took the close, also while the wallet was off', async () => {
+		for (const wallet of ['on', 'started again', 'off']) {
+			const x = await plainClose(s, { act: byPeer });
+			await x.mine(8);
+			expect(x.line).to.contain(' 201 sweeping over ');
+			if (wallet === 'off') x.w.stop();
+			x.w.outage = true;
+			await x.w.reorganise(9, true);
+			if (wallet === 'started again') x.w.stop();
+			if (wallet !== 'on') await x.start();
+			for (let blocks = 0; blocks < 12; blocks++) {
+				const { over } = x.w.row.closeStatus!;
+				expect(over, `${wallet}, at ${x.w.chain.height}`).to.equal(false);
+				await x.w.mine();
+			}
+			x.w.outage = false;
+			await x.w.block();
+			expect(x.line).to.equal('AWAITING_REESTABLISH | L 90000');
+			x.w.stop();
+		}
+	});
+
 	it('is over only once a pass has read everything', async () => {
 		const x = await plainClose(s, { act: byPeer });
 		await x.mine(6);
@@ -388,8 +431,44 @@ describe('A closed plain final channel, case by case', function () {
 		expect(x.line).to.contain(' 201 sweeping over ');
 		await x.mine(1);
 		expect(x.line).to.contain(' 201 resolved over ');
-		await x.w.reorganise(1);
-		expect(x.line).to.contain(' 201 sweeping over ');
+		for (const silent of [false, true]) {
+			x.w.outage = silent;
+			await x.w.reorganise(1);
+			expect(x.line).to.contain(' 201 sweeping over ');
+			await x.mine(1);
+			expect(x.line).to.contain(
+				silent ? ' 201 sweeping over ' : ' 201 resolved over '
+			);
+		}
+		x.w.outage = false;
+		await x.mine(1);
+		expect(x.line).to.contain(' 201 resolved over ');
+	});
+
+	it("counts a claim at the funding key's address until the wallet has it back", async () => {
+		const w = exitWorld(s, { rules: false });
+		// It knows no address of the wallet to claim to.
+		const x = new Watched(w, {}, [w.fees.script]);
+		await x.start();
+		byPeer(w);
+		await idle();
+		await x.mine(10);
+		const home = '| remote 201 sweeping | balance 89050 claimed 202';
+		expect(x.line).to.equal('FORCE_CLOSED | P 89050 ' + home);
+		await x.restart();
+		const claim = w.chain.transaction(
+			x.row.closeStatus!.outputs![0].spendingTxid!
+		)!;
+		const back = new Transaction();
+		back.version = 2;
+		back.addInput(claim.getHash(), 0);
+		back.addOutput(w.fees.script, claim.outs[0].value - 200);
+		w.inBlock(back, 210);
+		// The fee of the claim, which the wallet's history does not have.
+		x.gone = (): number => 1_170;
+		expect(x.line).to.equal(
+			'FORCE_CLOSED | O 87680 ' + home.replace('sweeping', 'sweeping over')
+		);
 	});
 
 	it('tells why this side closed it', async () => {

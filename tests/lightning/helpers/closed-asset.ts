@@ -328,6 +328,7 @@ export async function agreedAssetClose(
 	o: {
 		kind?: Kind;
 		side: 0 | 1;
+		options?: Partial<IExitWorldOptions>;
 		host?: IPayoutHost;
 		/** It pays an address that is not the wallet's. */
 		foreign?: true;
@@ -340,7 +341,11 @@ export async function agreedAssetClose(
 	start(r, r.O);
 	await settleLong(r.p);
 	const close = closed(r);
-	const w = new ExitWorld(pairOf(r.p, o.side), { rules: false, at: AT });
+	const w = new ExitWorld(pairOf(r.p, o.side), {
+		rules: false,
+		at: AT,
+		...o.options
+	});
 	s.closing((): void => w.stop());
 	w.known.push(['the close', close]);
 	const record = channelTypeRecordsOf(w.store, w.id).at(-1);
