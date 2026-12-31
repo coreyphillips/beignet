@@ -1889,14 +1889,14 @@ method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buf
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
 method channel.ChannelManager.finalOpeningInfo(id?: Buffer): node.IChannelInfo[]
 method channel.ChannelManager.finalOpeningPeers(): string[]
-method channel.ChannelManager.finalReceivedHtlc(id: Buffer, htlcId: bigint): channel.IHtlcEntry | undefined
+method channel.ChannelManager.finalReceivedHtlc(id: Buffer, htlcId: bigint, marked?: boolean): channel.IHtlcEntry | undefined
 method channel.ChannelManager.finalRemoteHtlcMinimum(id: Buffer): bigint
 method channel.ChannelManager.finalResends(id: string, reads: readonly IFinalFundingRead[]): Buffer[]
 method channel.ChannelManager.finalRules(): boolean
 method channel.ChannelManager.finalSpliceDust(id: string): bigint
 method channel.ChannelManager.finalSpliceParent(id: string, txid: string): IFinalFundingReference | undefined
 method channel.ChannelManager.finalSpliceQuiescent(id: string): boolean
-method channel.ChannelManager.finalUpdateStatus(id: string): ReturnType<beignet/lightning/sqlite#SqliteStorage['loadFinalUpdateStatus']>
+method channel.ChannelManager.finalUpdateStatus(id: string, marked?: boolean): ReturnType<beignet/lightning/sqlite#SqliteStorage['loadFinalUpdateStatus']>
 method channel.ChannelManager.fixedOutputFeeNeed(): { spends: number; revoked: number; }
 method channel.ChannelManager.fixedOutputFeesWaiting(): boolean
 method channel.ChannelManager.forceClose(channelId: Buffer, destinationScript: Buffer, feeRatePerVbyte?: number, network?: bitcoinjs-lib#Network, noDeadlineFeeRatePerVbyte?: number): channel.ChannelResult
@@ -6910,6 +6910,7 @@ property node.IChannelInfo.htlcUsable?: boolean
 property node.IChannelInfo.isOpener?: boolean
 property node.IChannelInfo.isPrivate?: boolean
 property node.IChannelInfo.localBalanceMsat: bigint
+property node.IChannelInfo.localDataLoss?: true
 property node.IChannelInfo.localReserveMsat?: bigint
 property node.IChannelInfo.localReserveWaived?: boolean
 property node.IChannelInfo.lockedFundingTxids?: string[]
@@ -6954,6 +6955,7 @@ property node.ICloseStatus.outputs?: IFinalCloseOutput[]
 property node.ICloseStatus.over?: boolean
 property node.ICloseStatus.reason?: string
 property node.ICloseStatus.resolution: 'pending' | 'sweeping' | 'resolved'
+property node.ICloseStatus.unknownPayments?: number
 interface node.ICompositeSpliceChannelRefusal
 property node.ICompositeSpliceChannelRefusal.channelId: Buffer
 property node.ICompositeSpliceChannelRefusal.reason: string

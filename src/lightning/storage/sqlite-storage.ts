@@ -32,7 +32,8 @@ import type { AssetUpdateChange } from '../channel/asset-splice-update-provider'
 import {
 	assetEraHistory,
 	assetSpliceUpdateHead,
-	assetUpdateHistory
+	assetUpdateHistory,
+	inFlightAssetUpdates
 } from './asset-update-history';
 import {
 	assetUpdateDeliveries,
@@ -213,6 +214,11 @@ import {
 	type IFinalLedgerState,
 	type IFinalUpdateContext
 } from './final-channel-updates';
+import {
+	finalDataLoss,
+	finalDataLossKey,
+	finalDataLossRow
+} from './final-data-loss';
 import {
 	recoveryOpening,
 	finalJournalHistory,
@@ -1021,6 +1027,7 @@ export class SqliteStorage implements IStorageBackend {
 		currentHeight: () => number | undefined,
 		version: 1 | 2 = 1
 	) {
+		this.requireCurrentData(id);
 		return new AssetSpliceUpdateBatch(
 			this,
 			this.requireOpeningAuthority(),
@@ -1043,6 +1050,7 @@ export class SqliteStorage implements IStorageBackend {
 		verified: ReturnType<typeof verifyAssetSpliceCandidate>,
 		localFundingKeyIndex: number
 	): AssetSpliceSignatureRound {
+		this.requireCurrentData(layout.channelId.toString('hex'));
 		return new AssetSpliceSignatureRound(
 			this,
 			this.requireOpeningAuthority(),
@@ -1288,6 +1296,7 @@ export class SqliteStorage implements IStorageBackend {
 	): T {
 		const authority = this.requireOpeningAuthority();
 		this.assertAssetSpliceAuthority(authority);
+		this.requireCurrentData(id);
 		// Read before the commit: the asset journal's readers check the device
 		// outside a transaction, and nothing else runs in between.
 		const parent = assetCloseFunding(this, id);
@@ -1662,6 +1671,9 @@ export class SqliteStorage implements IStorageBackend {
 				this.finalPlainBranchType(id, branch),
 			finalOwnCommitmentRevoked: (id, era, height) =>
 				this.finalOwnCommitmentRevoked(id, era, height),
+			finalOwnStates: (id): ReturnType<IFinalBranchReaders['finalOwnStates']> =>
+				this.finalOwnStates(id),
+			markFinalDataLoss: (id, point): void => this.markFinalDataLoss(id, point),
 			loadFinalPeerSecrets: (id) => this.loadFinalPeerSecrets(id),
 			finalPeerSecretScope: (run) => this.finalPeerSecretScope(run),
 			conversionRows: (id) => this.finalBranchRows(id, 'conversion'),
@@ -4148,7 +4160,7 @@ export class SqliteStorage implements IStorageBackend {
 		)
 			return null;
 		if (era === state.records.length)
-			return this.loadFinalResolutionStates(channelId);
+			return this.loadFinalResolutionStates(channelId, true);
 		const base = this.finalUpdateContext(record);
 		const evidence = record.nonces.session?.assetEvidence;
 		const ctx = typeRecord
@@ -4314,9 +4326,83 @@ export class SqliteStorage implements IStorageBackend {
 		const current = state.current.type;
 		const local =
 			current === 'plain'
-				? this.loadFinalUpdateStatus(channelId)?.localHeight ?? 0n
+				? BigInt(this.finalOwnStates(channelId).newest)
 				: assetSpliceUpdateHead(this, channelId).nextNumber - 1n;
-		return height < BigInt(local);
+		return height < local;
+	}
+
+	/** What the data here has of a channel, also of one that is marked (storage/final-branch-readers.ts). */
+	private finalOwnStates(
+		channelId: string
+	): ReturnType<IFinalBranchReaders['finalOwnStates']> {
+		if (this.assetChannel(channelId)) {
+			const history = assetUpdateHistory(this, channelId);
+			const newest = Number(history.latest?.height ?? 0);
+			const revoked = history.stages.has(newest + '/local-revoke')
+				? newest
+				: newest - 1;
+			return {
+				newest,
+				revoked: Math.max(0, revoked),
+				signed: Math.max(
+					newest,
+					...[...inFlightAssetUpdates(history).keys()].map(Number)
+				)
+			};
+		}
+		const opening = this.finalOpeningRecord(channelId);
+		const ledger = opening && this.latestFinalUpdate(opening, true);
+		const ledgers = ledger
+			? [ledger, ...Object.values(ledger.alternatives ?? {})]
+			: [];
+		// The commitment that a plain round adds is stored with the revocation.
+		const newest = Math.max(0, ...ledgers.map(({ local }) => local.height));
+		return {
+			newest,
+			revoked: newest,
+			signed: Math.max(
+				newest,
+				...ledgers.flatMap(({ remote, inFlight }) => [
+					remote.height,
+					inFlight?.height ?? 0
+				])
+			)
+		};
+	}
+
+	/** Nothing is signed for a channel whose data here is older than its peer's. */
+	private requireCurrentData(channelId: string): void {
+		if (finalDataLoss(this, channelId)) throw new FinalUpdateDataLossError();
+	}
+
+	/**
+	 * Mark a channel whose data here is older than its peer's, for good, with
+	 * the peer's `point` where it is known (storage/final-data-loss.ts). Not one
+	 * whose exit was asked for: that is with the server. And not in a copy of the
+	 * wallet, which does not read how far its channels are.
+	 */
+	private markFinalDataLoss(channelId: string, point?: Buffer): void {
+		const marked = finalDataLoss(this, channelId);
+		if (
+			(marked && (!point || marked.point?.equals(point))) ||
+			!this.canSignFinalOpening ||
+			this.finalOpeningExitRequested(channelId)
+		)
+			return;
+		if (!this.assetChannel(channelId))
+			try {
+				// An earlier release reads the mark in the ledger alone.
+				this.updateFinalLedger(
+					channelId,
+					([{ s }]): void => {
+						s.dataLoss = true;
+					},
+					'reestablish'
+				);
+			} catch {
+				// It has the mark already, or the channel has no ledger yet.
+			}
+		this.saveMetadata(finalDataLossKey(channelId), finalDataLossRow(point));
 	}
 
 	/**
@@ -6276,6 +6362,7 @@ export class SqliteStorage implements IStorageBackend {
 		this.requireConversionAttemptWriter();
 		if (typeof channelId !== 'string' || !/^[0-9a-f]{64}$/.test(channelId))
 			throw new Error(CONVERSION_ATTEMPT_TEXTS.invalid);
+		this.requireCurrentData(channelId);
 		const record = canonicalConversionAttempt(fields);
 		const journal = this.finalJournal();
 		const { events, head } = this.readConversionAttempts(journal, channelId);
@@ -7865,7 +7952,9 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	private latestFinalUpdate(
-		record: IFinalOpeningRecord
+		record: IFinalOpeningRecord,
+		/** Also of a channel whose data is known to be older than its peer's. */
+		marked = false
 	): IFinalLedgerState | null {
 		if (
 			!this.canUpdateFinalCommitments ||
@@ -7885,7 +7974,11 @@ export class SqliteStorage implements IStorageBackend {
 			state
 		);
 		if (seeded) state = seeded.state;
-		if (state?.dataLoss) throw new FinalUpdateDataLossError();
+		if (
+			!marked &&
+			(state?.dataLoss || finalDataLoss(this, record.candidate.channelId))
+		)
+			throw new FinalUpdateDataLossError();
 		return state;
 	}
 
@@ -7930,6 +8023,7 @@ export class SqliteStorage implements IStorageBackend {
 	) {
 		const opening = record.nonces.signing?.exit;
 		if (!opening) return [];
+		this.requireCurrentData(record.candidate.channelId);
 		const retained = this.retainedAssetFundingExits(record);
 		let exits = retained.length ? retained : [opening];
 		// An asset session stores updateLimits too, so only a plain one takes the ledger.
@@ -8064,12 +8158,22 @@ export class SqliteStorage implements IStorageBackend {
 	private updateFinalLedger<T>(
 		id: string,
 		change: (views: IFundingLedger[]) => T,
-		access: 'commitment' | 'reestablish' | 'delivery' = 'commitment'
+		/**
+		 * `announce` is this side's channel_reestablish, `delivery` what the
+		 * wallet is told of a payment that has ended: a marked channel does
+		 * both, and signs nothing.
+		 */
+		access:
+			| 'commitment'
+			| 'reestablish'
+			| 'announce'
+			| 'delivery' = 'commitment'
 	): T {
 		if (!this.canUpdateFinalCommitments || this.db.inTransaction)
 			throw new Error(
 				'Final updates require an original update wallet and a top-level commit'
 			);
+		const reconnect = access === 'reestablish' || access === 'announce';
 		return this.db
 			.transaction(() => {
 				const record = this.finalOpeningRecord(id);
@@ -8097,12 +8201,7 @@ export class SqliteStorage implements IStorageBackend {
 					throw new Error(
 						'Final channel is quiescent during splice negotiation'
 					);
-				const views = finalFundingLedgers(
-					ctx,
-					state,
-					attempts,
-					access === 'reestablish'
-				);
+				const views = finalFundingLedgers(ctx, state, attempts, reconnect);
 				if (
 					access === 'commitment' &&
 					views.some((v) => v.s.awaitingFundingNonce)
@@ -8110,12 +8209,18 @@ export class SqliteStorage implements IStorageBackend {
 					throw new Error(
 						'Waiting for the peer verification nonce for its funded splice'
 					);
-				if (views.some((v) => v.s.dataLoss) || state.dataLoss)
+				if (
+					access !== 'announce' &&
+					access !== 'delivery' &&
+					(views.some((v) => v.s.dataLoss) ||
+						state.dataLoss ||
+						finalDataLoss(this, id))
+				)
 					throw new FinalUpdateDataLossError();
 				if (
 					this.finalSimpleCloseLocked(id) &&
 					(access === 'commitment' ||
-						(access === 'reestablish' &&
+						(reconnect &&
 							views.some((v) => v.s.waiting.length || v.s.inFlight)))
 				)
 					throw new Error('Final simple close already locked');
@@ -8136,7 +8241,7 @@ export class SqliteStorage implements IStorageBackend {
 			.immediate();
 	}
 
-	private finalUpdateView(id: string) {
+	private finalUpdateView(id: string, marked = false) {
 		if (!this.canUpdateFinalCommitments) return null;
 		const record = this.finalOpeningRecord(id);
 		const typeRecord = this.currentPlainRecord(id);
@@ -8150,7 +8255,7 @@ export class SqliteStorage implements IStorageBackend {
 		)
 			return null;
 		const base = this.finalUpdateContext(record);
-		const latest = this.latestFinalUpdate(record);
+		const latest = this.latestFinalUpdate(record, marked);
 		// A current plain record runs on its funding, under the opening's journal key.
 		const ctx = typeRecord ? this.seededPlain(record, base, latest)!.ctx : base;
 		const state = latest ?? this.initialUpdateState(ctx);
@@ -8165,8 +8270,9 @@ export class SqliteStorage implements IStorageBackend {
 		};
 	}
 
+	/** Also of a channel whose data is known to be older than its peer's: it is still open then, for all that this side knows. */
 	loadFinalOfferedHtlc(id: string, htlcId: bigint) {
-		const view = this.finalUpdateView(id);
+		const view = this.finalUpdateView(id, true);
 		if (!view) return null;
 		for (const { s } of view.views) {
 			const match = finalOfferedHtlc(s, htlcId);
@@ -8175,13 +8281,15 @@ export class SqliteStorage implements IStorageBackend {
 		return null;
 	}
 
-	loadFinalUpdateStatus(id: string) {
-		const view = this.finalUpdateView(id);
+	/** With `marked` also of a channel whose data is known to be older than its peer's. */
+	loadFinalUpdateStatus(id: string, marked = false) {
+		const view = this.finalUpdateView(id, marked);
 		return view ? fundingAdmission(view.views) : null;
 	}
 
-	loadFinalResolutionStates(id: string) {
-		const view = this.finalUpdateView(id);
+	/** With `marked` also of a channel whose data is known to be older than its peer's. */
+	loadFinalResolutionStates(id: string, marked = false) {
+		const view = this.finalUpdateView(id, marked);
 		if (!view) return null;
 		// A seeded ledger walks from its record's state number, on its funding.
 		const typeFunding = view.typeRecord?.funding.fundingTxHex;
@@ -8322,7 +8430,7 @@ export class SqliteStorage implements IStorageBackend {
 		return this.updateFinalLedger(
 			id,
 			(views) => fundingReestablish(views, root),
-			'reestablish'
+			'announce'
 		);
 	}
 
@@ -8429,7 +8537,7 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	loadFinalUpdateDeliveries(id: string) {
-		const view = this.finalUpdateView(id);
+		const view = this.finalUpdateView(id, true);
 		return view ? finalLedgerDeliveries(view.views[0].s) : [];
 	}
 
@@ -8893,7 +9001,8 @@ export class SqliteStorage implements IStorageBackend {
 				continue;
 			}
 			// The selection and compare the repair runs too (#2151 Step 7, 4.2).
-			const exit = this.requestedFinalExit(id, record, authority)!;
+			const exit = this.requestedFinalExit(id, record, authority);
+			if (!exit) continue;
 			if (signing.exitRequested) {
 				if (!authority.exitRequest(id)) authority.recordExitRequest(id, exit);
 			} else if (authority.chosenFundingExit(id)) pending.push(id);
@@ -8907,7 +9016,9 @@ export class SqliteStorage implements IStorageBackend {
 	/**
 	 * The open's selection of a requested exit and its compare with the
 	 * device's choice (#2151 Step 7, 4.2 step 4): null where the open selects
-	 * nothing. The open keeps its own two early checks before the call.
+	 * nothing. The open keeps its own two early checks before the call. An
+	 * earlier release can have asked for the exit of a channel whose data is
+	 * older than its peer's (#2434): that one is not selected.
 	 */
 	private requestedFinalExit(
 		id: string,
@@ -8917,6 +9028,7 @@ export class SqliteStorage implements IStorageBackend {
 		const signing = record.nonces.signing;
 		if (!signing?.exit || !signing.fundingLocal) return null;
 		if (!signing.exitRequested && !authority.exitRequest(id)) return null;
+		if (finalDataLoss(this, id)) return null;
 		const requested = authority.chosenFundingExit(id);
 		const exit = this.selectedFinalExit(record, requested);
 		if (
@@ -9044,11 +9156,13 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	private hasExitToBroadcast(record: IFinalOpeningRecord): boolean {
+		const id = record.candidate.channelId;
 		return (
 			((!this.updateWallet && !this.assetSpliceWallet) ||
 				this.canSignFinalOpening) &&
 			!!record.nonces.signing?.exit &&
-			this.finalExitRequested(record.candidate.channelId, record.nonces)
+			this.finalExitRequested(id, record.nonces) &&
+			!finalDataLoss(this, id)
 		);
 	}
 

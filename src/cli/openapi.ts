@@ -6151,6 +6151,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							enum: [true],
 							description:
 								"Present when a held channel's splice was adopted before the offsets were kept: its figure is then the live balance, which still counts what the splice moved"
+						},
+						unknownBalanceChannels: {
+							type: 'integer',
+							description:
+								"How many channels have a balance of this wallet that is not known, and that no figure counts: this node's data is older than the peer's (the row's localDataLoss). A channel leaves the count once its close is seen and closeStatus.outputs has it. Present only while there is one"
 						}
 					}
 				},
@@ -6649,6 +6654,12 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							description:
 								"Under mainnet's rules, since when (ms since the epoch, of this run) no read of a final channel's funding has an answer. Absent while one has, and once a block has the close"
 						},
+						localDataLoss: {
+							type: 'boolean',
+							enum: [true],
+							description:
+								"This node's data of a final channel is older than its peer's, as after a disk or a virtual machine was put back to an earlier day (issue #2434). The peer has shown it, or the chain has a commitment that both sides signed and that the data here does not have. The node signs nothing more on the channel, and only the peer can close it: a force close, a payment, a splice and a close with the peer are refused. The two balances are not known and read 0, and unknownBalanceChannels of the balance counts the channel. It stays after the close, whose closeStatus.outputs say what comes home. docs/CLOSING-ON-CHAIN.md says what to tell a person"
+						},
 						restoreRevokedRisk: {
 							type: 'boolean',
 							description:
@@ -6805,8 +6816,13 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						outputs: {
 							type: 'array',
 							description:
-								"Of a final channel: the outputs of the close that are this wallet's, or may become it, each at the place where it is now. One that the peer took in a block is not in the list any more. Absent before the close is seen, and where this wallet has no data of the transaction. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
+								"Of a final channel: the outputs of the close that are this wallet's, or may become it, each at the place where it is now. One that the peer took in a block is not in the list any more. Absent before the close is seen, and where this wallet cannot tell what is on it. docs/CLOSING-ON-CHAIN.md says what each word means for a person",
 							items: { $ref: '#/components/schemas/FinalCloseOutput' }
+						},
+						unknownPayments: {
+							type: 'integer',
+							description:
+								"Of a final channel whose data here is older than its peer's (localDataLoss): how many payments were open on the close, at least, that the data here cannot tell. Nothing looks after them. Absent where there is none"
 						}
 					}
 				},

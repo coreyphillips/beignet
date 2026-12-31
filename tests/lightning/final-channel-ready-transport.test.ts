@@ -71,6 +71,7 @@ function setup(): IReadyFixture {
 		loadFinalDaemonOpenings: () => [opening()],
 		finalOpeningExitRequested: () => closing,
 		loadFinalOpenings: () => [candidate],
+		loadMetadata: () => null,
 		loadFinalOpeningSession: (key) => (key === id ? session : null),
 		loadFinalOpening: (key) => (key === id ? candidate : null),
 		loadFinalSpliceAttempts: () => [],

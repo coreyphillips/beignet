@@ -260,7 +260,7 @@ export interface CloseStatus {
 	 */
 	fundsAvailableHeight?: number;
 	/**
-	 * Of a final channel only, as the two below: the transaction that closed it
+	 * Of a final channel only, as the three below: the transaction that closed it
 	 * is an asset channel's. The row's own `auxiliary` is the channel's current
 	 * type, and a close in the middle of a switch can be of the other one.
 	 */
@@ -268,10 +268,16 @@ export interface CloseStatus {
 	/**
 	 * The outputs of the close that are this wallet's, or may become it, each at
 	 * the place where it is now. One that the peer took in a block is not in the
-	 * list any more. Absent before the close is seen, and where this wallet has
-	 * no data of the transaction.
+	 * list any more. Absent before the close is seen, and where this wallet
+	 * cannot tell what is on it.
 	 */
 	outputs?: IFinalCloseOutput[];
+	/**
+	 * How many payments were open on the close, at least, that this wallet's
+	 * older data cannot tell (`localDataLoss`). Nothing looks after them. Absent
+	 * where there is none.
+	 */
+	unknownPayments?: number;
 	/**
 	 * Always there on a final channel, and absent on every other: nothing more
 	 * is to come of the close. True once every output is settled and 6 blocks
@@ -412,6 +418,14 @@ export interface ChannelInfo {
 	 * and once a block has the close.
 	 */
 	fundingUnreadSince?: number;
+	/**
+	 * This node's data of a final channel is older than its peer's, as after a
+	 * disk was put back to an earlier day (#2434). It signs nothing more on the
+	 * channel, and only the peer can close it. The two balances are not known:
+	 * they read 0. It stays after the close, whose `closeStatus.outputs` say
+	 * what comes home.
+	 */
+	localDataLoss?: true;
 	/**
 	 * Neither mempool nor chain can account for the funding, so the channel is
 	 * quarantined: no new HTLCs, no router edge, no routing hint. Reversible
@@ -1159,6 +1173,12 @@ export interface BalanceInfo {
 	 * splice moved.
 	 */
 	conflictedIncludesSplice?: true;
+	/**
+	 * How many channels have a balance of this wallet that is not known, and
+	 * that no figure counts: `localDataLoss`, until the close is seen and its
+	 * outputs are told. Present only while there is one.
+	 */
+	unknownBalanceChannels?: number;
 }
 
 export interface OfferInfo {

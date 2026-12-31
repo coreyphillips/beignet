@@ -48,7 +48,10 @@ export interface IFinalCloseParts {
 	local: boolean;
 	/** Whether it is an asset channel's. */
 	asset: boolean;
-	parts: IFinalClosePart[];
+	/** The data here does not have it (chain/later-commitment.ts). */
+	later?: { unknownPayments?: number };
+	/** Absent where this side's balance on it cannot be told: it has units. */
+	parts?: IFinalClosePart[];
 }
 
 /** The leaf that a script path spend ran. */

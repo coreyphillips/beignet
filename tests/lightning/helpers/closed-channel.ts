@@ -194,7 +194,8 @@ const closeText = (c: Close): string =>
 			.join(' '),
 		c.outputs
 			? c.outputs.map(outputText(c.closingTxid)).join(', ') || 'none'
-			: '?'
+			: '?',
+		...(c.unknownPayments ? [`${c.unknownPayments} payments unknown`] : [])
 	].join(' | ');
 
 /** An application over a world: what it sees now, and each change of it. */
@@ -240,7 +241,8 @@ export class Watched {
 	}
 
 	/**
-	 * The state, the figures with what the wallet gained (`O`), and the close.
+	 * The state, `older` where this side's data is, the figures with what the
+	 * wallet gained (`O`), how many balances are unknown, and the close.
 	 * Each sat of a close that is seen is in one figure, in the wallet, spent on
 	 * fees, or gone.
 	 */
@@ -257,11 +259,13 @@ export class Watched {
 			expect(sats, 'every sat of the close').to.equal(held.sats);
 		this.held = txid ? { txid, sats } : undefined;
 		if (gained) figures.O = gained;
+		const { unknownBalanceChannels: unknown } = daemon.getBalance();
 		return [
-			row.state,
+			row.state + (row.localDataLoss ? ' older' : ''),
 			Object.entries(figures)
 				.map(([name, figure]) => `${name} ${figure}`)
 				.join(' ') || 'nothing',
+			...(unknown ? [`${unknown} balance unknown`] : []),
 			...(row.exit ? [`exit ${row.exit.waitsFor}`] : []),
 			...(row.closeStatus ? [closeText(row.closeStatus)] : []),
 			...(this.also ? [this.also()] : [])

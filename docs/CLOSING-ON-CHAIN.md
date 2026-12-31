@@ -1,8 +1,8 @@
 # Closing on the chain when blocks are expensive
 
-A channel's way out is a transaction that both sides signed before anybody needed it. Its fee was fixed then, and blocks may cost more when it goes out. This document says what the node does about that, what it may cost, and what an app can tell a person who waits. Its last part says where the money is once the close is there, and when everything is over.
+A channel's way out is a transaction that both sides signed before anybody needed it. Its fee was fixed then, and blocks may cost more when it goes out. This document says what the node does about that, what it may cost, and what an app can tell a person who waits. After that it says where the money is once the close is there, when everything is over, and what is different where the data here is older than the peer's.
 
-It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, and `exit` and `fundingUnreadSince` are absent. The last part holds for every final channel.
+It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, and `exit` and `fundingUnreadSince` are absent. The rest holds for every final channel.
 
 ## What the node does by itself
 
@@ -79,7 +79,7 @@ A final channel has three more fields there.
 
 ### `closeStatus.outputs`
 
-The outputs of the close that are this side's, or may become it, each at the place where it is now. A payment that this side claims with a second transaction moves on to the output of that one. What the peer took in a block is not in the list any more. The list is absent until the close is seen, and where this side has no data of the transaction.
+The outputs of the close that are this side's, or may become it, each at the place where it is now. A payment that this side claims with a second transaction moves on to the output of that one. What the peer took in a block is not in the list any more. The list is absent until the close is seen, and where this side cannot tell what is on it.
 
 | Field | What it says |
 |---|---|
@@ -108,7 +108,7 @@ True once nothing more is to come: every output is settled, and all of it is 6 b
 
 A reorganisation takes it back, and so does the preimage of a payment that this side did not have when the payment expired. `resolution` is `resolved` once all of it is 100 blocks deep. A server that does not answer changes neither.
 
-It is `false` as long as the node does not know that. That is for good after a close that this side has no data of, and after this side closed with a state that it had given up, which the node does not claim. Nor does the node follow the close of a plain channel that makes no payments, in a wallet that has neither `--final-commitment-updates` nor `--asset-conversion`.
+It is `false` as long as the node does not know that. That is for good after a close whose outputs this side cannot tell, and after this side closed with a state that it had given up, which the node does not claim. Nor does the node follow the close of a plain channel that makes no payments, in a wallet that has neither `--final-commitment-updates` nor `--asset-conversion`.
 
 ### `closeStatus.auxiliary`
 
@@ -129,6 +129,36 @@ From the moment the node has seen the close, each sat of this side is in one fig
 Bitcoin is home once the wallet's history has the transaction that brings it, which can be before a block has that. So the coin of an agreed close counts as `onchain` from the mempool on, whichever side's version it is. The sats under units leave the figure once a block has their payout and the wallet host has it: they stay under the units.
 
 The figures go by the transaction that closed the channel, and not by the channel's type now. Until the node has seen it, the channel's balance is in the first or the second figure, by its type. The payments of a plain channel are in the third by then, and those of an asset channel in none.
+
+## When the data here is older than the peer's
+
+A disk or a virtual machine that is put back to an earlier day brings a wallet back whose channels have gone on since. Any state that this side could close with may be one that it has given up, and the peer could take everything for it. So the node sends nothing more on such a channel. It refuses a force close, a payment, a splice and a close with the peer.
+
+One of two things has to prove it. A word of the peer alone does not:
+
+- The peer shows, when it connects, a secret that only this side can have given it.
+- The chain has a commitment that both sides have signed and that the data here does not have.
+
+From then on the channel's row has `localDataLoss: true`, for good.
+
+### Until the peer closes
+
+`state` is `ERRORED`. The two balances are not known. They read 0, and `unknownBalanceChannels` of `GET /balance` counts the channel, so that an app can say that a figure is missing.
+
+Only the peer can close the channel. The node tells it at each connection how far the data here is, and a peer that runs beignet closes a bitcoin channel by itself then. It does not do so for an asset channel: ask the one who runs it. For a person: "This wallet is an older copy. The other side has to close this channel. Your money comes back after that."
+
+### Once it has closed
+
+`closeStatus` is there as after any other close, and what is this side's comes home in the same way:
+
+| On the close | What becomes of it |
+|---|---|
+| This side's balance, in bitcoin alone | It comes home. |
+| On a bitcoin channel, a payment that the data here has | It is claimed, or taken back once it has expired, if the peer connected before it closed. |
+| Any other payment | Nothing looks after it. `closeStatus.unknownPayments` says how many there are, at least. |
+| This side's balance with units of an asset | It stays where it is, and so do the sats under it. `closeStatus.outputs` is absent, and the balance goes on being unknown. |
+
+`closeStatus.over` speaks of what is in `outputs`. It says nothing of `unknownPayments`.
 
 ## In the log
 

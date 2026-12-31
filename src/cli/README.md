@@ -1163,6 +1163,7 @@ interface BalanceInfo {
   unsettledSats?: number;   // sats locked in in-flight HTLCs, also those of a closing final channel until they are decided
   assetChannelSats?: number;        // sats on this side of asset channels that are not closing and not over (opening, open, peer away, failed); only with one, in neither lightning nor total
   assetChannelClosingSats?: number; // sats on this side of asset channels that are closing (see below); only with one
+  unknownBalanceChannels?: number;  // how many channels have a balance that is not known and in no figure (localDataLoss); only with one
 }
 
 interface PeerInfo {
@@ -1206,6 +1207,7 @@ interface ChannelInfo {
     since: number;          // ms since the epoch, of this run
   };
   fundingUnreadSince?: number;  // under mainnet's rules, since when no read of a final channel's funding has an answer; absent while one has
+  localDataLoss?: true;     // a final channel whose data here is older than its peer's: only the peer can close it, and its balances are not known (they read 0): see docs/CLOSING-ON-CHAIN.md
   closeStatus?: {           // present for closing/closed channels
     closer: 'local' | 'remote' | 'cooperative' | 'unknown';
     reason?: string;        // 'user' or an automatic close code; absent for peer closes
@@ -1232,6 +1234,7 @@ interface ChannelInfo {
       spendingHeight?: number;  // 0 in the mempool
       left?: true;          // too small to pay for its own claim: it stays behind
     }[];
+    unknownPayments?: number;  // with localDataLoss: how many payments on the close, at least, nothing looks after
   };
 }
 
@@ -1529,6 +1532,8 @@ interface LogEntry {
 `pendingCloseBalanceSats` is the local balance of every SHUTTING_DOWN, NEGOTIATING_CLOSING and FORCE_CLOSED channel whose funds the wallet does not count yet. A FORCE_CLOSED channel leaves the figure in the same read in which the wallet history first holds the sweep of its balance output (our to_remote on the peer's commitment, our to_local on ours), which the wallet counts from the mempool on, so a sat of the channel is in `onchainBalanceSats` or in `pendingCloseBalanceSats`, never both. If the wallet drops the sweep again (evicted, replaced, a restart before its first sync), the channel is back in the figure in that read. A sweep that paid the funding-key fallback address, which the wallet does not scan, ends the count in the read in which the wallet history first holds the transaction that spends it: the automatic timeout force closes of earlier versions swept there even with a wallet address available, and a node with no wallet address still does. `recover-fallback-funds`, which the daemon also runs at start once Electrum is connected, is that transaction: it pays those sats into the wallet, which counts them from the mempool on. Until it runs the sats stay in `pendingCloseBalanceSats`, also once the sweep is in a block, so while the channel is force closed they are in one figure, never in both and never in neither.
 
 A final channel whose close the node has seen counts by the outputs of the transaction that closed it (`closeStatus.outputs`), whatever its type and whoever sent it. What is not home yet is in `pendingCloseBalanceSats`, or in `assetChannelClosingSats` where the close is an asset channel's. A payment that is not decided is in `unsettledSats`. An output leaves its figure in the read in which the wallet history holds the transaction that brings it home, and the sats under units once a block has their payout and the wallet host has it. So does an agreed close, whichever side's version the network has. An output that is too small to pay for its own claim is in no figure. [docs/CLOSING-ON-CHAIN.md](../../docs/CLOSING-ON-CHAIN.md#in-the-balance) has the table.
+
+A final channel whose data here is older than its peer's (`localDataLoss`) has a balance that nobody here knows. No figure has it, and `unknownBalanceChannels` counts the channel, until the peer has closed it and `closeStatus.outputs` says what is on its way.
 
 ### Channel States
 

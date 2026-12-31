@@ -56,6 +56,8 @@ export interface IOpenPayment {
 	held?: boolean;
 	sat: number;
 	expiry: number;
+	/** Of its preimage (default its place): equal parts of one payment have the same. */
+	n?: number;
 }
 
 export interface IExitWorldOptions {
@@ -272,7 +274,8 @@ export class ExitWorld {
 		const next = [0n, 0n];
 		const settled: [bigint, number][] = [];
 		const kept: [bigint, number][] = [];
-		for (const [n, { received, held, sat, expiry }] of payments.entries()) {
+		for (const [place, payment] of payments.entries()) {
+			const { received, held, sat, expiry, n = place } = payment;
 			const from = received ? 1 : 0;
 			const htlc = next[from]++;
 			wire.stage(

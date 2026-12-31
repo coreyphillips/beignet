@@ -3,6 +3,7 @@ import { getPerCommitmentPoint } from '../channel/channel-helpers';
 import {
 	buildFinalOpeningCommitment,
 	buildFinalCommitmentView,
+	type IFinalCommitmentHtlc,
 	type IFinalCommitmentView
 } from '../channel/final-opening-commitment';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
@@ -48,6 +49,7 @@ import {
 	type FinalResolutionStates,
 	type IFinalChannelFunding
 } from '../storage/final-branch-readers';
+import { finalDataLoss } from '../storage/final-data-loss';
 import {
 	finalChannelKeys,
 	finalNetworkOf
@@ -57,6 +59,7 @@ import {
 	hasFinalBranchRows,
 	spendsBranch
 } from './final-spend-branch';
+import { laterCommitment } from './later-commitment';
 
 type AssetClaimBuilder =
 	typeof import('./asset-opening-claims').assetOpeningOutputClaims;
@@ -469,7 +472,7 @@ export function finalOpeningOutputClaims(
 		if (recordedChannelType(storage, channelId)) return [];
 		// Plain channels only: an asset channel is claimed by assetOpeningOutputClaims.
 		if (!session || session.assetEvidence) return [];
-		ledger = storage.loadFinalResolutionStates(channelId);
+		ledger = storage.loadFinalResolutionStates(channelId, true);
 	} else {
 		// A plain branch of any era: its views, its type, and the store's secrets.
 		const readers = finalBranchReaders(storage);
@@ -580,7 +583,28 @@ export function finalOpeningOutputClaims(
 		| (typeof states.local & { funding?: IFinalFundingReference })
 		| undefined =
 		local ?? states.revoked.find(matches) ?? states.remote.find(matches);
-	if (!state) return [];
+	const claimsOf = (
+		commitment: Pick<
+			IClaimedCommitment,
+			'view' | 'holder' | 'point' | 'secret' | 'signatures' | 'later'
+		>
+	): IFinalOutputClaim[] =>
+		commitmentClaims(runtime, channelId, parent, destination, feeRate, rules, {
+			...commitment,
+			// A received HTLC also takes a preimage owed upstream on it.
+			preimageOf: (h) =>
+				states.preimages.find((p): boolean =>
+					sha256(p).equals(h.paymentHash)
+				) ??
+				(h.offeredBy === 'peer'
+					? owedPreimage?.(h.paymentHash, h.id)
+					: undefined)
+		});
+	if (!state) {
+		const known = [states.local, ...states.remote].flatMap((s) => s.htlcs);
+		const later = laterCommitment(runtime, channelId, parent, known);
+		return later ? claimsOf(later) : [];
+	}
 	// A branch's peer commitment is revoked when any ledger holds its height's
 	// secret; our own commitment revoked since by a later era is never claimed.
 	if (local && ownRevoked(state.height)) return [];
@@ -602,7 +626,8 @@ export function finalOpeningOutputClaims(
 	);
 	if (view.tx.getId() !== parent.getId())
 		throw new Error('Final commitment does not match its resolution data');
-	if (trimmed) {
+	// What became of a payment since is not in data that is older than the peer's.
+	if (trimmed && !finalDataLoss(storage, channelId)) {
 		const offeredOutputs = new Set(
 			view.htlcs
 				.filter((h) => h.htlc.offeredBy === 'local')
@@ -616,28 +641,70 @@ export function finalOpeningOutputClaims(
 			trimmed(htlc.paymentHash, htlc.id, preimage);
 		}
 	}
+	return claimsOf({
+		view,
+		holder: local ? 'local' : 'remote',
+		point: state.point,
+		secret: state.secret,
+		signatures:
+			local?.commitmentSigned &&
+			decodeCommitmentSignedMessage(local.commitmentSigned).htlcSignatures
+	});
+}
+
+/** A signed commitment of a channel, as its claims need it. */
+export interface IClaimedCommitment {
+	view: IFinalCommitmentView;
+	holder: 'local' | 'remote';
+	/** The holder's per-commitment point. */
+	point: Buffer;
+	/** The peer's secret, where it has revoked it. */
+	secret?: Buffer;
+	/** The peer's signatures for this side's second-level transactions. */
+	signatures?: readonly Buffer[];
+	/** The preimage of a payment, where this side has it. */
+	preimageOf: (htlc: IFinalCommitmentHtlc) => Buffer | undefined;
+	/** The data here does not have it (chain/later-commitment.ts). */
+	later?: { unknownPayments: number };
+	/** It is an asset channel's. */
+	asset?: true;
+}
+
+/** The claims of every output without units that is this side's on `parent`. */
+export function commitmentClaims(
+	{ storage, root }: IFinalOpeningRuntime,
+	channelId: string,
+	parent: Transaction,
+	destination: Buffer,
+	feeRate: number,
+	rules: IFinalClaimRules | undefined,
+	commitment: IClaimedCommitment
+): IFinalOutputClaim[] {
+	const { view, holder, point, secret, signatures, preimageOf } = commitment;
+	const { later, asset } = commitment;
+	const local = holder === 'local';
 	const keys = finalChannelKeys(
 		finalNetworkOf(storage),
-		runtime.root,
-		session.channelKeyIndex
+		root,
+		storage.loadFinalOpeningSession(channelId)!.channelKeyIndex
 	);
 	const delayedKey = derivePrivateKey(
 		keys.delayedPaymentBasepointSecret,
-		state.point,
+		point,
 		keys.channelBasepoints.delayedPaymentBasepoint
 	);
 	const htlcKey = derivePrivateKey(
 		keys.htlcBasepointSecret,
-		state.point,
+		point,
 		keys.channelBasepoints.htlcBasepoint
 	);
 	const revoked =
-		state.secret &&
+		secret &&
 		deriveRevocationPrivkey(
 			keys.revocationBasepointSecret,
-			state.secret,
+			secret,
 			keys.channelBasepoints.revocationBasepoint,
-			state.point
+			point
 		);
 	const toLocal = buildTaprootToLocalOutput(
 		view.keys.revocationPubkey,
@@ -721,31 +788,21 @@ export function finalOpeningOutputClaims(
 				)
 			);
 	}
-	const sigs =
-		local?.commitmentSigned &&
-		decodeCommitmentSignedMessage(local.commitmentSigned).htlcSignatures;
 	const open: Parameters<typeof plainExitWorth>[2][number][] = [];
 	const known = new Set<number>();
 	for (const [n, h] of view.htlcs.entries()) {
-		// A received HTLC also takes a preimage owed upstream on it.
-		const preimage =
-			states.preimages.find((p): boolean =>
-				sha256(p).equals(h.htlc.paymentHash)
-			) ??
-			(h.htlc.offeredBy === 'peer'
-				? owedPreimage?.(h.htlc.paymentHash, h.htlc.id)
-				: undefined);
+		const preimage = preimageOf(h.htlc);
 		const claim = finalHtlcClaim({
 			h,
 			parent,
-			local: !!local,
+			local,
 			revoked,
 			delayedKey,
 			htlcKey,
 			destination,
 			feeRate,
 			preimage,
-			peerSignature: sigs?.[n],
+			peerSignature: signatures?.[n],
 			second,
 			toSelfDelay: view.toSelfDelay,
 			...(rules && { mainnet: { rules, storage, id: channelId } })
@@ -775,17 +832,18 @@ export function finalOpeningOutputClaims(
 		open.sort((a, b) => turn(a) - turn(b) || worthOf(b) - worthOf(a));
 	}
 	for (const { claim } of open) add(claim);
-	markFinalClose(
-		claims,
-		partsOfCommitment({
+	markFinalClose(claims, {
+		...partsOfCommitment({
 			view,
 			of: local ? 'local' : revoked ? 'revoked' : 'remote',
 			paymentBasepoint: keys.channelBasepoints.paymentBasepoint,
 			destination,
 			least: leastFees(!!rules, feeRate),
 			known: ({ outputIndex }) => known.has(outputIndex)
-		})
-	);
+		}),
+		...(later && { later }),
+		...(asset && { asset })
+	});
 	if (!rules) return claims;
 	// All that a revoked one holds is this side's, and has no deadline before
 	// a block has it.
@@ -802,7 +860,7 @@ export function finalOpeningOutputClaims(
 			storage,
 			id: channelId,
 			parent,
-			match: { view, holder: local ? 'local' : 'remote', point: state.point },
+			match: { view, holder, point },
 			keys,
 			rate: feeRate,
 			payments: rules,

@@ -8347,6 +8347,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			'assetChannelClosingSats',
 			channels
 		);
+		const unknownBalanceChannels = channels.filter((ch) =>
+			this.isBalanceUnknown(ch)
+		).length;
 		return {
 			onchain,
 			lightning,
@@ -8366,8 +8369,20 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				: {}),
 			...(lnBalance.conflictedBalanceIncludesSplice
 				? { conflictedIncludesSplice: true as const }
-				: {})
+				: {}),
+			...(unknownBalanceChannels ? { unknownBalanceChannels } : {})
 		};
+	}
+
+	/**
+	 * Whether this wallet's balance in a channel is not known, so that no figure
+	 * counts it: the data here is older than the peer's, and no close is seen
+	 * whose outputs tell it.
+	 */
+	private isBalanceUnknown(
+		ch: ReturnType<LightningNode['listChannels']>[number]
+	): boolean {
+		return !!ch.localDataLoss && !this.finalCloseOwed(ch);
 	}
 
 	/**
@@ -8408,7 +8423,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	): 'assetChannelSats' | 'assetChannelClosingSats' | undefined {
 		// `auxiliary` and `channelType` are the channel's current type (#2151),
 		// as finalOpeningInfo reports them.
-		if (!ch.auxiliary || ch.fundingTxid === undefined) return undefined;
+		if (
+			!ch.auxiliary ||
+			ch.fundingTxid === undefined ||
+			this.isBalanceUnknown(ch)
+		)
+			return undefined;
 		if (!this.node.isFundingBroadcastOrConfirmed(ch.channelId)) {
 			return undefined;
 		}
@@ -11742,6 +11762,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		conversion?: IConversionStatus;
 		exit?: import('../lightning/channel/final-exit-waits').IFinalExitWait;
 		fundingUnreadSince?: number;
+		localDataLoss?: true;
 		fundingUnaccounted?: boolean;
 		payThroughSplice?: boolean;
 		revertedSplices?: Array<{
@@ -11861,6 +11882,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.exit) info.exit = { ...ch.exit };
 		if (ch.fundingUnreadSince !== undefined)
 			info.fundingUnreadSince = ch.fundingUnreadSince;
+		if (ch.localDataLoss) info.localDataLoss = ch.localDataLoss;
 		if (ch.fundingUnaccounted) info.fundingUnaccounted = ch.fundingUnaccounted;
 		if (ch.payThroughSplice !== undefined)
 			info.payThroughSplice = ch.payThroughSplice;

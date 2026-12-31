@@ -35572,7 +35572,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const channel = this.channelManager.getChannel(inChannelId);
 		if (channel)
 			return channel.getFullState().htlcs.get(`received-${inHtlcId}`);
-		const final = this.channelManager.finalReceivedHtlc(inChannelId, inHtlcId);
+		const final = this.channelManager.finalReceivedHtlc(
+			inChannelId,
+			inHtlcId,
+			true
+		);
 		if (final || !this.profilePaymentsOn()) return final;
 		// #2187 Step 5b1 (section 5): a profile inbound's read, committed
 		// whether or not this side resolved it; a read that throws is none,
@@ -35618,13 +35622,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * A final channel's update status, or null when it has none or cannot be
 	 * read (#2187 Step 1): the forward paths take a status that throws as no
-	 * channel to forward over, and keep what they hold.
+	 * channel to forward over, and keep what they hold. One whose data is older
+	 * than its peer's is such a channel, but with `marked`.
 	 */
 	private finalStatusOf(
-		idHex: string
+		idHex: string,
+		marked = false
 	): ReturnType<ChannelManager['finalUpdateStatus']> {
 		try {
-			return this.channelManager.finalUpdateStatus(idHex);
+			return this.channelManager.finalUpdateStatus(idHex, marked);
 		} catch {
 			return null;
 		}
@@ -36457,9 +36463,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		preimage: Buffer,
 		preimageHash: Buffer
 	): boolean {
+		// Where the data here is older than the peer's (#2434), the state below
+		// says no, and the claim takes the preimage by the link.
 		const entry = this.channelManager.finalReceivedHtlc(
 			forward.inChannelId,
-			forward.inHtlcId
+			forward.inHtlcId,
+			true
 		);
 		if (!entry?.paymentHash.equals(preimageHash)) return false;
 		// #2187 Step 1, NIT 5: toward an away peer, nothing is written each
@@ -36531,7 +36540,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (
 			!this.channelManager.finalReceivedHtlc(
 				forward.inChannelId,
-				forward.inHtlcId
+				forward.inHtlcId,
+				true
 			)
 		)
 			return false;
@@ -49375,6 +49385,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				outHtlcId,
 				inboundPaymentHash
 			);
+		// #2434: data older than the peer's knows of an end on the chain alone. An
+		// offer that is not in it can still be open.
+		if (!outState && this.finalStatusOf(outChannelIdHex, true))
+			return !!this.channelManager.finalOfferedHtlc(
+				outChannelIdHex,
+				outHtlcId,
+				inboundPaymentHash
+			)?.terminal;
 
 		// #2187 Step 5a (section 7 with v1.1 MUST-4): a leg on a channel of
 		// the private splice profile reads failed only from its delivered fail
