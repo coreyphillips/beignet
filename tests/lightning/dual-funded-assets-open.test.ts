@@ -759,14 +759,18 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 					await tick();
 					const id = alice.db.loadFinalOpenings()[0].channelId;
 					const holder = interrupt ? bob : alice;
-					chain.mine(
-						Transaction.fromBuffer(holder.db.loadFinalOpeningExit(id)!)
+					const exit = Transaction.fromBuffer(
+						holder.db.loadFinalOpeningExit(id)!
 					);
+					chain.mine(exit);
 					await tick();
+					// What the commitment holds: the opener paid its fee and both anchors.
+					const fee = 600000 - exit.outs.reduce((sum, o) => sum + o.value, 0);
+					const paid = 400000 - fee - 2 * 330;
 					expect(
 						daemons.map((d) => d.getBalance().assetChannelClosingSats),
 						'remote payout in mempool and local payout delayed'
-					).to.deep.equal([400000, 200000]);
+					).to.deep.equal([paid, 200000]);
 					expect(
 						daemons.map((d) => d.getBalance().assetChannelSats)
 					).to.deep.equal([undefined, undefined]);
@@ -775,9 +779,7 @@ describe('Dual-funded asset channel opening through openChannelV2', function () 
 					expect(
 						daemons.map((d) => d.getBalance().assetChannelClosingSats),
 						'only the exact mined wallet payout retires'
-					).to.deep.equal(
-						interrupt ? [undefined, 200000] : [400000, undefined]
-					);
+					).to.deep.equal(interrupt ? [undefined, 200000] : [paid, undefined]);
 				} finally {
 					bob.close();
 					alice.close();

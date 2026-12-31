@@ -62,6 +62,11 @@ import { finalHtlcLimits } from './final-commitment-reserve';
 import { offeredFeerateRefusal, type IFinalFeerate } from './final-feerates';
 import { FinalExitWaits, type FinalExitWait } from './final-exit-waits';
 import {
+	FinalCloses,
+	type IFinalClose,
+	type IFinalClosePayout
+} from './final-closes';
+import {
 	finalEndings,
 	finalResends,
 	requestedExit,
@@ -134,6 +139,8 @@ import {
 	CONVERSION_REVERT_TEXTS,
 	type IReleasedFinalConversion
 } from '../storage/final-conversion-exits';
+import { assetCloseUnitSats } from '../storage/asset-close';
+import type { IFinalSimpleCloseState } from '../storage/final-simple-close';
 import { recordsClaims } from '../chain/anchor-children';
 import { endAnchorGroups } from '../chain/asset-anchor-child';
 import {
@@ -278,7 +285,13 @@ import {
 	buildAnchorOutput,
 	buildAnchorScript
 } from '../script/anchor';
-import type { IFundingProvider, IChannelInfo } from '../node/types';
+import { finalCloseParts, type IFinalClosePass } from '../chain/final-close';
+import type { IFinalOutputClaim } from '../chain/final-output-claims';
+import type {
+	IFundingProvider,
+	IChannelInfo,
+	ICloseStatus
+} from '../node/types';
 import {
 	finalOpeningWalletOutpoints,
 	type IFinalOpeningCandidate
@@ -347,7 +360,7 @@ import {
 	auxiliaryDustLimit,
 	validateAuxiliaryFunding
 } from './auxiliary-funding';
-import type { IChannelState } from './channel-state';
+import type { ChannelCloseReason, IChannelState } from './channel-state';
 import { createOpenerState, createAcceptorState } from './channel-state';
 import {
 	assertLegacyCommitmentProfile,
@@ -593,6 +606,24 @@ const FINAL_ENDING: ReadonlySet<ChannelState> = new Set([
 	ChannelState.FORCE_CLOSED,
 	ChannelState.ERRORED
 ]);
+
+/** The address of a script on the network of `holder`, if it has one. */
+function addressOf(script: Buffer, holder: object): string | undefined {
+	const { networks, address } = bitcoin;
+	const { name } = finalNetworkOf(holder);
+	try {
+		return address.fromOutputScript(
+			script,
+			name === 'mainnet'
+				? networks.bitcoin
+				: name === 'regtest'
+				? networks.regtest
+				: networks.testnet
+		);
+	} catch {
+		return undefined;
+	}
+}
 
 /** One channel's held batches, released strictly in order. */
 interface IBarrierQueue {
@@ -1461,6 +1492,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				unread
 			)
 	});
+	private closes?: FinalCloses;
+	/** Made on first use, so a manager built from its prototype has it too. */
+	private get finalCloses(): FinalCloses {
+		return (this.closes ??= new FinalCloses({
+			store: () => this.config.finalOpening!.storage,
+			tip: () => this._currentBlockHeight,
+			failed: (id, error) =>
+				this.containedFinalRead(id)(() => {
+					throw error;
+				})
+		}));
+	}
 	/** The final channels whose deadlines were checked at this tip. */
 	private readonly deadlinesChecked = new Set<string>();
 	/** The tip at which such a check last threw an error, by channel and text. */
@@ -5989,6 +6032,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// A local close start ends a conversion attempt first (#2151).
 				this.assetConversion?.closed(idHex);
 				this.finalTransport.initiateShutdown(idHex, scriptPubkey);
+				this.finalCloses.because(idHex, 'user');
 				return { ok: true, actions: [] };
 			} catch (err) {
 				return { ok: false, actions: [], error: String(err) };
@@ -6003,6 +6047,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				this.assetClose.assertCanStart(idHex, scriptPubkey);
 				this.assetConversion?.closed(idHex);
 				this.assetClose.start(idHex, scriptPubkey);
+				this.finalCloses.because(idHex, 'user');
 				return { ok: true, actions: [] };
 			} catch (err) {
 				return { ok: false, actions: [], error: String(err) };
@@ -7391,7 +7436,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// Unsigned, it has nothing to broadcast and can only be dropped.
 				if (this.finalTransport?.abandon(idHex, 'Opening closed locally'))
 					return { ok: true, actions: [] };
-				exit = this.requestFinalExit(idHex, finalSession.peer);
+				exit = this.requestFinalExit(idHex, finalSession.peer, 'user');
 			} catch (err) {
 				return {
 					ok: false,
@@ -8154,7 +8199,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		const channelIdHex = channelId.toString('hex');
 		// Only a final channel's scan names a splice that it found: an ordinary
 		// channel's leg names the one it ignores, there or not.
-		if (scan && !this.channels.has(channelIdHex))
+		if (scan && this.config.finalOpening && !this.channels.has(channelIdHex))
 			this.finalCloseAbsent(channelIdHex, scan);
 		const monitor = this.monitors.get(channelIdHex);
 		if (!monitor) return false;
@@ -8187,6 +8232,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * commitment in the mempool spends.
 	 */
 	private finalCloseAbsent(id: string, scan: IFundingSpendScan): void {
+		this.finalCloses.forget(id, scan.txid + ':' + scan.outputIndex);
 		const close = this.finalObservedClose.get(id);
 		const left =
 			!!close &&
@@ -8265,6 +8311,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 */
 	handleNewBlock(blockHeight: number, linked = false): ChainAction[] {
 		this._currentBlockHeight = blockHeight;
+		if (this.config.finalOpening) this.finalCloses.atTip(blockHeight);
 		if (!linked) {
 			this.assetSpliceConfirmation?.tipUnlinked();
 			this.conversionLock?.tipUnlinked();
@@ -14075,6 +14122,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			transaction: raw
 		});
 		storage.finalSponsoredClaim(id, imported, raw.toString('hex'));
+		this.finalCloses.imported(id, tx.getId());
 	}
 	async observeAssetSpliceFunding(
 		id: string,
@@ -15753,13 +15801,18 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * conversion takes the observed branch's exit (#2151 Step 4c2, 2.1) or
 	 * throws why it cannot, else the observed funding's; the sessions close.
 	 */
-	private requestFinalExit(idHex: string, peer: string): Buffer {
+	private requestFinalExit(
+		idHex: string,
+		peer: string,
+		reason: ChannelCloseReason
+	): Buffer {
 		const storage = this.config.finalOpening!.storage;
 		const lifted = this.conversionForceExit(idHex);
 		if (lifted && 'error' in lifted) throw new Error(lifted.error);
 		const exit =
 			lifted?.exit ??
 			storage.requestFinalOpeningExit(idHex, this.exitFunding(idHex));
+		this.finalCloses.because(idHex, reason, true);
 		this.finalTransport?.closed(peer, idHex);
 		this.assetConversion?.closed(idHex);
 		return exit;
@@ -15821,15 +15874,22 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				for (const local of resolution.locals) {
 					const funding = bitcoin.Transaction.fromBuffer(local.tx).ins[0].hash;
 					if (!funding.equals(observed)) continue;
-					const atDeadline = local.htlcs.some((htlc) =>
+					const due = local.htlcs.find((htlc) =>
 						htlc.offeredBy === 'local'
 							? height >= htlc.cltvExpiry + offeredGrace
 							: height >= htlc.cltvExpiry - claimMargin &&
 							  (known.has(htlc.paymentHash.toString('hex')) ||
 									!!owedPreimage?.(id, htlc.id, htlc.paymentHash))
 					);
-					if (!atDeadline) continue;
+					if (!due) continue;
 					const exit = storage.requestFinalOpeningExit(id, funding);
+					this.finalCloses.because(
+						id,
+						due.offeredBy === 'local'
+							? 'HTLC_EXPIRY_FORCE_CLOSE'
+							: 'HTLC_CLAIM_FORCE_CLOSE',
+						true
+					);
 					this.finalTransport?.closed(opening.session.peer, id);
 					this.emit('broadcast:tx', exit);
 					break;
@@ -15877,21 +15937,19 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				const outbox = assetUpdateOutbox(storage, id);
 				if (!outbox.head.committed?.htlcs.length && !outbox.head.inProgress)
 					continue;
-				if (
-					!assetUpdateExitDue(
-						storage,
-						id,
-						outbox,
-						height,
-						claimMargin,
-						offeredGrace,
-						(htlcId, hash): boolean => !!profileExitDue?.(id, htlcId, hash)
-					)
-				)
-					continue;
+				const due = assetUpdateExitDue(
+					storage,
+					id,
+					outbox,
+					height,
+					claimMargin,
+					offeredGrace,
+					(htlcId, hash): boolean => !!profileExitDue?.(id, htlcId, hash)
+				);
+				if (!due) continue;
 				this.emit(
 					'broadcast:tx',
-					this.requestFinalExit(id, opening.session.peer)
+					this.requestFinalExit(id, opening.session.peer, due)
 				);
 			} catch (err) {
 				this.deadlineCheckFailed(id, height, err);
@@ -15926,6 +15984,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	 * unspent, or undefined when it did not answer.
 	 */
 	noteFinalFundingRead(id: string, txid: string, unspent?: boolean): void {
+		if (unspent) this.finalCloses.forget(id, txid);
 		if (!this.finalRules()) return;
 		const reads = this.finalReads.get(id) ?? new Map();
 		this.finalReads.set(id, reads);
@@ -16055,6 +16114,146 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return close && !close.absent && (close.height ?? 0) > 0
 			? close.height
 			: undefined;
+	}
+
+	/** See IChainWatcherChannelManager. */
+	beginFinalClose(
+		id: string,
+		parent: bitcoin.Transaction,
+		height: number,
+		claims: readonly IFinalOutputClaim[]
+	): IFinalClosePass | undefined {
+		const seen = this.finalObservedClose.get(id);
+		if (!seen || seen.absent || seen.txid !== parent.getId()) return undefined;
+		return this.containedFinalRead(id)(() => {
+			const { storage } = this.config.finalOpening!;
+			const agreed =
+				seen.state === ChannelState.CLOSED && storage.loadFinalSimpleClose(id);
+			const found = finalCloseParts(claims);
+			return this.finalCloses.begin(id, parent, {
+				height: Math.max(0, height),
+				closer: agreed
+					? 'cooperative'
+					: found
+					? found.local
+						? 'local'
+						: 'remote'
+					: 'unknown',
+				spends: [...(seen.spends ?? [])],
+				asset: agreed ? !!agreed.asset : !!found?.asset,
+				...(agreed
+					? {
+							paid: () => this.agreedPayouts(id, parent, agreed),
+							imported: () => {
+								const raw = storage.finalSponsoredClaim(
+									id,
+									assetCloseImportedKey(id)
+								);
+								return (
+									!!raw &&
+									bitcoin.Transaction.fromBuffer(raw).getId() === seen.txid
+								);
+							}
+					  }
+					: found && { parts: found.parts })
+			});
+		});
+	}
+
+	/** What the agreed close `tx` pays this side: to its own script, and under its units. */
+	private agreedPayouts(
+		id: string,
+		tx: bitcoin.Transaction,
+		close: IFinalSimpleCloseState
+	): IFinalClosePayout[] {
+		const { storage } = this.config.finalOpening!;
+		const [ours, peers] = [close.localShutdown!, close.peerShutdown!].map(
+			(raw) => decodeShutdownMessage(Buffer.from(raw, 'hex')).scriptPubkey
+		);
+		const vout = tx.outs.findIndex(({ script }) => script.equals(ours));
+		const units = close.asset
+			? assetCloseUnitSats(storage, id, tx, ours, peers)
+			: 0;
+		const address = addressOf(ours, storage);
+		return [
+			...(vout < 0
+				? []
+				: [{ vout, value: tx.outs[vout].value, ...(address && { address }) }]),
+			...(units ? [{ value: units }] : [])
+		];
+	}
+
+	/**
+	 * Which transaction closed a final channel, of which type it is, and what
+	 * became of each output of it that is this side's: the one answer that the
+	 * channel's row and the balances give (#2439). Undefined while no close is
+	 * seen. Before the first scan of a run it is the last run's.
+	 */
+	private finalClose(id: string): IFinalClose | undefined {
+		const seen = this.finalObservedClose.get(id);
+		if (!seen) return this.finalCloses.get(id);
+		if (seen.absent) return undefined;
+		return (
+			this.finalCloses.get(id, seen.txid) ?? {
+				txid: seen.txid,
+				height: Math.max(0, seen.height ?? 0),
+				closer: seen.state === ChannelState.CLOSED ? 'cooperative' : 'unknown',
+				spends: []
+			}
+		);
+	}
+
+	/**
+	 * `closeStatus` of a final channel whose close is seen, also while its row
+	 * has `exit` in place of it: a balance counts by it from then on.
+	 */
+	seenFinalClose(id: Buffer): ICloseStatus | undefined {
+		const close = this.finalClose(id.toString('hex'));
+		return (
+			close &&
+			this.finalCloseStatus(
+				id.toString('hex'),
+				ChannelState.FORCE_CLOSED,
+				close,
+				undefined
+			)
+		);
+	}
+
+	/** `closeStatus` of a final channel in `state`; `exit` is this side's requested one. */
+	private finalCloseStatus(
+		id: string,
+		state: ChannelState,
+		close: IFinalClose | undefined,
+		exit: string | undefined
+	): ICloseStatus | undefined {
+		if (!FINAL_ENDING.has(state)) return undefined;
+		const closer =
+			close && close.closer !== 'unknown'
+				? close.closer
+				: state === ChannelState.ERRORED
+				? 'unknown'
+				: state !== ChannelState.FORCE_CLOSED
+				? 'cooperative'
+				: exit && exit === (close?.txid ?? exit)
+				? 'local'
+				: 'unknown';
+		const closingTxid = close?.txid ?? (closer === 'local' ? exit : undefined);
+		const reason =
+			closer === 'local' || closer === 'cooperative'
+				? this.finalCloses.reason(id)
+				: undefined;
+		return {
+			closer,
+			...(reason && { reason }),
+			...(closingTxid && { closingTxid }),
+			broadcast: !!close,
+			confirmationHeight: close?.height ?? 0,
+			...(close?.asset && { auxiliary: true as const }),
+			...(close
+				? this.finalCloses.progress(close)
+				: { resolution: 'pending' as const, over: false })
+		};
 	}
 
 	/** Undefined where the store cannot say, which is reported once for each text. */
@@ -16190,11 +16389,20 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							.filter((a) => a.adopted)
 							.slice(-1)[0]?.candidate?.funding
 					: undefined;
-				const seenClose = this.finalObservedClose.get(candidate.channelId);
-				const closingTxid =
-					seenClose?.txid ??
-					(exitToBroadcast &&
-						bitcoin.Transaction.fromBuffer(exitToBroadcast).getId());
+				const ending = this.finalClose(candidate.channelId);
+				const seenClose =
+					this.finalObservedClose.get(candidate.channelId) ??
+					(ending && {
+						txid: ending.txid,
+						state:
+							ending.closer === 'cooperative'
+								? ChannelState.CLOSED
+								: ChannelState.FORCE_CLOSED
+					});
+				const exitTxid =
+					exitToBroadcast &&
+					bitcoin.Transaction.fromBuffer(exitToBroadcast).getId();
+				const closingTxid = seenClose?.txid ?? exitTxid;
 				const kind = currentKindOf(
 					storage,
 					candidate.channelId,
@@ -16290,6 +16498,53 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 				// #2151 E1b (B1): a fold of stored rows, caught and memoized, so
 				// the HTLC and forward paths that list a channel pay one count.
 				const conversion = this.assetConversion?.status(candidate.channelId);
+				const state = dataLoss
+					? ChannelState.ERRORED
+					: seenClose
+					? seenClose.state
+					: exitToBroadcast
+					? ChannelState.FORCE_CLOSED
+					: held
+					? ChannelState.ERRORED
+					: close?.localTransaction || close?.peerTransaction
+					? ChannelState.CLOSED
+					: close?.locked
+					? ChannelState.NEGOTIATING_CLOSING
+					: close
+					? ChannelState.SHUTTING_DOWN
+					: splicing
+					? ChannelState.SPLICING
+					: enabled
+					? ChannelState.NORMAL
+					: this.finalTransport?.state(
+							candidate.channelId,
+							!!funding,
+							!!readyExchanged
+					  ) ??
+					  (funding
+							? ChannelState.AWAITING_FUNDING_CONFIRMED
+							: ChannelState.AWAITING_TX_SIGNATURES);
+				const waits = ending?.height
+					? {}
+					: this.finalExitWaits.row(candidate.channelId, () =>
+							storage
+								.loadFinalFundingExits(candidate.channelId)
+								.map(({ fundingTxid }) => txidToDisplayHex(fundingTxid))
+					  );
+				// `exit` says it until a block has the close. An agreed one that is
+				// seen pays the wallet from then on, and its state stays while the
+				// server has not said what became of it.
+				const closeStatus =
+					waits.exit &&
+					ending?.closer !== 'cooperative' &&
+					state !== ChannelState.CLOSED
+						? undefined
+						: this.finalCloseStatus(
+								candidate.channelId,
+								state,
+								ending,
+								exitTxid
+						  );
 				return {
 					...(kind === 'asset' && { auxiliary: true as const }),
 					channelId: Buffer.from(candidate.channelId, 'hex'),
@@ -16300,32 +16555,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					peerPubkey: session.peer,
 					isPrivate: true,
 					isOpener: candidate.isInitiator,
-					state: dataLoss
-						? ChannelState.ERRORED
-						: seenClose
-						? seenClose.state
-						: exitToBroadcast
-						? ChannelState.FORCE_CLOSED
-						: held
-						? ChannelState.ERRORED
-						: close?.localTransaction || close?.peerTransaction
-						? ChannelState.CLOSED
-						: close?.locked
-						? ChannelState.NEGOTIATING_CLOSING
-						: close
-						? ChannelState.SHUTTING_DOWN
-						: splicing
-						? ChannelState.SPLICING
-						: enabled
-						? ChannelState.NORMAL
-						: this.finalTransport?.state(
-								candidate.channelId,
-								!!funding,
-								!!readyExchanged
-						  ) ??
-						  (funding
-								? ChannelState.AWAITING_FUNDING_CONFIRMED
-								: ChannelState.AWAITING_TX_SIGNATURES),
+					state,
 					fundingTxid: activeTx.getId(),
 					fundingOutputIndex: fundingRef.fundingOutputIndex,
 					localBalanceMsat:
@@ -16373,12 +16603,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							: 0n,
 					htlcUsable: !!enabled && !status?.pending,
 					...(conversion && { conversion }),
-					...(this.finalCloseHeight(candidate.channelId) === undefined &&
-						this.finalExitWaits.row(candidate.channelId, () =>
-							storage
-								.loadFinalFundingExits(candidate.channelId)
-								.map(({ fundingTxid }) => txidToDisplayHex(fundingTxid))
-						))
+					...(closeStatus && { closeStatus }),
+					...waits
 				};
 			}
 		);

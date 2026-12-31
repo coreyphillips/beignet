@@ -6,12 +6,26 @@
  */
 import { MAX_ESTIMATED_FUNDING_FEERATE } from '../channel/final-feerates';
 import { underMainnetRules } from '../storage/final-wallet-network';
-import { closingOutputDustLimit } from './closing';
+import { closingOutputDustLimit, isDustOutput } from './closing';
 
 /** In sat/vB, whatever an estimate says. */
 const MAX_CLAIM_RATE = MAX_ESTIMATED_FUNDING_FEERATE / 250;
 /** In sat/vB: what an output without a deadline pays whatever it is worth, and without the rules always. */
 export const PLAIN_RATE = 10;
+
+/** What a claim of `value` sats pays to `script` after `fee`, or undefined where that is dust. */
+export function afterFee(
+	value: number,
+	fee: number,
+	script: Buffer
+): number | undefined {
+	const amount = value - fee;
+	return Number.isSafeInteger(amount) &&
+		amount > 0 &&
+		!isDustOutput(script, BigInt(amount))
+		? amount
+		: undefined;
+}
 
 /** The most that a claim worth `value` pays with its child, at `vsize` in all. */
 export function mostForClaim(value: number, vsize: number): number {
@@ -44,6 +58,42 @@ export function restFee(
 ): number | undefined {
 	const fee = Math.ceil(Math.min(live, MAX_CLAIM_RATE) * vsize);
 	return fee > Math.max(value / 10, PLAIN_RATE * vsize) ? undefined : fee;
+}
+
+/** A fee in sats for a claim worth `value` at `vsize`, or undefined where it never goes. */
+type FeeFor = (value: number, vsize: number) => number | undefined;
+
+/** The least that the claims from a commitment ever pay, however little blocks cost. */
+export interface ILeastFees {
+	/** Of an output without a deadline: a balance, or what a second-level transaction of this side's holds. */
+	rest: FeeFor;
+	/** Of the balance in a state that the peer has revoked. */
+	penalty: FeeFor;
+	/** Of a payment that its own output pays for. */
+	payment: FeeFor;
+	/** Of a payment in this side's commitment, which a coin of the wallet pays for. */
+	funded: FeeFor;
+}
+
+/** The least fees of a commitment's claims, which an asset channel's payments bound another way. */
+export function leastFees(
+	rules: boolean,
+	feeRate: number,
+	asset = false
+): ILeastFees {
+	const rate = Math.min(feeRate, PLAIN_RATE);
+	const plain: FeeFor = (_value, vsize) => Math.ceil(rate * vsize);
+	const free: FeeFor = () => 0;
+	if (!rules)
+		return { rest: plain, penalty: plain, payment: plain, funded: free };
+	const bounded: FeeFor = (value, vsize) =>
+		boundedClaimFee({ value, rate, vsize });
+	return {
+		rest: (value, vsize) => restFee(value, 1, vsize),
+		penalty: bounded,
+		payment: asset ? plain : bounded,
+		funded: asset ? free : bounded
+	};
 }
 
 /**

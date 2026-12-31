@@ -8,7 +8,7 @@
  * from the node: each sat of the channel is in one of them.
  */
 import { expect } from 'chai';
-import { payments, Transaction } from 'bitcoinjs-lib';
+import { address, networks, payments, Transaction } from 'bitcoinjs-lib';
 import { BeignetNode } from '../../src/cli/beignet-node';
 import type { ChannelManager } from '../../src/lightning/channel/channel-manager';
 import { ChannelState } from '../../src/lightning/channel/types';
@@ -46,6 +46,12 @@ import { walletSigner } from './helpers/final-update-pair';
 /** What the wallet has on chain, whatever its channels do. */
 const ONCHAIN = 25_000;
 
+/** Where the sides' closes pay: the wallet's addresses. */
+const SCRIPTS = [0x11, 0x22].map(
+	(byte): Buffer =>
+		Buffer.concat([Buffer.from('0014', 'hex'), Buffer.alloc(20, byte)])
+);
+
 type Figures = Record<string, number>;
 /** What a node lists its channel as, and where it counts it. */
 type Step = [state: string, figures: Figures];
@@ -56,9 +62,20 @@ type Step = [state: string, figures: Figures];
  * out. The total and `lightningBalanceSats` are checked on the way.
  */
 function figuresOf(node: LightningNode): Figures {
+	const own = SCRIPTS.map((script, index) => [
+		index,
+		{ address: address.fromOutputScript(script, networks.regtest) }
+	]);
 	const daemon = Object.assign(Object.create(BeignetNode.prototype), {
 		node,
-		wallet: { getBalance: (): number => ONCHAIN, transactions: {} }
+		wallet: {
+			getBalance: (): number => ONCHAIN,
+			transactions: {},
+			data: {
+				addresses: { p2wpkh: Object.fromEntries(own) },
+				changeAddresses: {}
+			}
+		}
 	});
 	const { onchain, total, ...figures } = daemon.getBalance();
 	expect(onchain).to.equal(ONCHAIN);
@@ -110,11 +127,6 @@ const figuresIn = (steps: Step[]): Figures[] =>
 			(figures, n, all): boolean =>
 				JSON.stringify(figures) !== JSON.stringify(all[n - 1])
 		);
-
-const SCRIPTS = [0x11, 0x22].map(
-	(byte): Buffer =>
-		Buffer.concat([Buffer.from('0014', 'hex'), Buffer.alloc(20, byte)])
-);
 
 describe('A plain final channel in the balance', function () {
 	this.timeout(120_000);
@@ -232,7 +244,8 @@ describe('A plain final channel in the balance', function () {
 					ChannelState.NEGOTIATING_CLOSING,
 					{ pendingCloseBalanceSats: 400_000 }
 				],
-				[ChannelState.CLOSED, {}]
+				// Less the fee, until the wallet has heard of the close.
+				[ChannelState.CLOSED, { pendingCloseBalanceSats: 399_326 }]
 			]);
 		});
 
@@ -316,7 +329,8 @@ describe('A plain final channel in the balance', function () {
 		const nodesOf = (p: IConversionPair): LightningNode[] =>
 			p.managers.map((channelManager) =>
 				Object.assign(Object.create(LightningNode.prototype), {
-					channelManager
+					channelManager,
+					_lastCloseBroadcast: new Map()
 				})
 			);
 		/** Look at each message that either side sends from here on. */
@@ -352,9 +366,9 @@ describe('A plain final channel in the balance', function () {
 				p.managers[0].initiateShutdown(p.channelId, SCRIPTS[0])
 			).to.include({ ok: true });
 			await settleLong(p);
+			// Also once it is closed, which no server has heard of here.
 			expect(figuresIn(trail.seen()[0])).to.deep.equal([
-				{ pendingCloseBalanceSats: 87_200 },
-				{}
+				{ pendingCloseBalanceSats: 87_200 }
 			]);
 		});
 

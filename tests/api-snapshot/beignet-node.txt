@@ -804,11 +804,14 @@ property ChannelSuggestion.reason: string
 property ChannelSuggestion.score: number
 property ChannelSuggestion.totalCapacitySats: number
 interface CloseStatus
+property CloseStatus.auxiliary?: true
 property CloseStatus.broadcast: boolean
 property CloseStatus.closer: 'local' | 'remote' | 'cooperative' | 'unknown'
 property CloseStatus.closingTxid?: TxidHex
 property CloseStatus.confirmationHeight: number
 property CloseStatus.fundsAvailableHeight?: number
+property CloseStatus.outputs?: IFinalCloseOutput[]
+property CloseStatus.over?: boolean
 property CloseStatus.reason?: string
 property CloseStatus.resolution: 'pending' | 'sweeping' | 'resolved'
 class CodedError<C extends string = string> extends Error
@@ -920,6 +923,8 @@ constructor FforReceiveService(host: BeignetNode, settle: { enabled: boolean; fe
 method FforReceiveService.receipts(channelId: string): Promise<void>
 method FforReceiveService.request(peer: string, body: Record<string, unknown>, timeout?: number): Promise<any>
 method FforReceiveService.stop(): void
+unexported type FinalClosePartKind = 'balance' | 'sent' | 'received' | 'penalty'
+unexported type FinalCloseWait = 'block' | 'time' | 'preimage' | 'fee' | 'coin' | 'host' | 'server' | 'depth'
 interface ForwardingEventInfo
 property ForwardingEventInfo.amountInMsat: string
 property ForwardingEventInfo.amountOutMsat: string
@@ -1100,6 +1105,20 @@ method IExtensionStorage.get(key: string): string | null
 method IExtensionStorage.list(prefix: string): Array<{ key: string; value: string; }>
 method IExtensionStorage.set(key: string, value: string): void
 method IExtensionStorage.transaction<T>(fn: () => T): T
+unexported interface IFinalCloseOutput
+property IFinalCloseOutput.address?: string
+property IFinalCloseOutput.asset?: true
+property IFinalCloseOutput.fromHeight?: number
+property IFinalCloseOutput.kind: FinalClosePartKind
+property IFinalCloseOutput.left?: true
+property IFinalCloseOutput.spendingHeight?: number
+property IFinalCloseOutput.spendingTxid?: string
+property IFinalCloseOutput.txid: string
+property IFinalCloseOutput.unsettled?: true
+property IFinalCloseOutput.untilHeight?: number
+property IFinalCloseOutput.valueSats: number
+property IFinalCloseOutput.vout?: number
+property IFinalCloseOutput.waitsFor?: FinalCloseWait
 interface IGraphRestoreStats
 property IGraphRestoreStats.busyMs: number
 property IGraphRestoreStats.channelRows: number

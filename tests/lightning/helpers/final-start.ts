@@ -29,6 +29,7 @@ import {
 	TestChain,
 	TestChainBackend
 } from './auxiliary-chain';
+import type { IReleasedFinal } from './released-final';
 
 /** What supplies the node's asset channels; nothing by default. */
 export type Auxiliary = INodeConfig['auxiliaryChannels'];
@@ -37,14 +38,26 @@ type Unspent = Awaited<ReturnType<Required<IChainBackend>['listUnspent']>>;
 
 const BAD_ALIAS = 'Node alias contains';
 
+/** What a node over a final wallet is made of: this version's parts, or an earlier release's. */
+type NodeParts = Pick<
+	IReleasedFinal,
+	'LightningNode' | 'nodeStorageView' | 'bindFinalDaemonView'
+>;
+const PARTS: NodeParts = {
+	LightningNode,
+	nodeStorageView,
+	bindFinalDaemonView
+};
+
 function configOf(
 	store: SqliteStorage,
 	root: BIP32Interface,
 	auxiliaryChannels: Auxiliary,
-	chain: TestChain
+	chain: TestChain,
+	parts: NodeParts = PARTS
 ): INodeConfig & { chainBackend: TestChainBackend } {
 	const keys = deriveLightningKeys(root, 1);
-	const storage = nodeStorageView(store) as SqliteStorage;
+	const storage = parts.nodeStorageView(store) as SqliteStorage;
 	const chainBackend = Object.assign(new TestChainBackend(chain), {
 		// What the depth of a final funding is read from.
 		async listUnspent(hash: string): Promise<Unspent> {
@@ -70,7 +83,7 @@ function configOf(
 			chainBackend.broadcastTransaction(hex),
 		resolveFinalOpeningInputs: unexpected
 	};
-	bindFinalDaemonView(storage, root, fundingProvider, chainBackend);
+	parts.bindFinalDaemonView(storage, root, fundingProvider, chainBackend);
 	return {
 		...keys,
 		network: Network.REGTEST,
@@ -146,13 +159,14 @@ export async function startNode(
 	root: BIP32Interface,
 	auxiliaryChannels?: Auxiliary,
 	chain = new TestChain(),
-	extra: Partial<INodeConfig> = {}
+	extra: Partial<INodeConfig> = {},
+	parts: NodeParts = PARTS
 ): Promise<IStartedNode> {
-	const config = configOf(store, root, auxiliaryChannels, chain);
+	const config = configOf(store, root, auxiliaryChannels, chain, parts);
 	const errors: string[] = [];
 	let node: LightningNode;
 	try {
-		node = await LightningNode.create({
+		node = await parts.LightningNode.create({
 			...config,
 			...extra,
 			beforeRestore: (built): void => {

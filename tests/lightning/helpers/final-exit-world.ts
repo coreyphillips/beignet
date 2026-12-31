@@ -23,16 +23,22 @@ import type {
 	IFundingProvider,
 	INodeConfig
 } from '../../../src/lightning/node/types';
-import type { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
-import { TestChain, type TestChainBackend } from './auxiliary-chain';
+import { SqliteStorage } from '../../../src/lightning/storage/sqlite-storage';
+import {
+	electrumScriptHash,
+	TestChain,
+	type TestChainBackend
+} from './auxiliary-chain';
 import { chainWallet, type IChainWallet } from './auxiliary-fee-wallet';
 import { plainTypePair, type Scratch } from './channel-type-pairs';
 import { plainRounds } from './channel-type-record';
+import type { FinalGeneration } from './final-generation';
 import { records } from './final-network';
 import { plainUpdates, plainWire } from './final-plain-wire';
 import { SetEstimate } from './final-rates';
 import { startNode, type IStartedNode } from './final-start';
 import type { Side } from './final-update-pair';
+import type { IReleasedFinal } from './released-final';
 
 /** The height a world begins at. Its channel's funding has 94 confirmations. */
 export const START = 200;
@@ -62,6 +68,10 @@ export interface IExitWorldOptions {
 	packages?: 'taken' | 'unknown';
 	/** What both commitments pay, in sat/kw (default 300). */
 	feeratePerKw?: number;
+	/** The heights of the funding's block and of the start (default `FUNDED_AT` and `START`). */
+	at?: { funded: number; start: number };
+	/** Of the wallets that `exitWorld` makes (default 6). */
+	generation?: FinalGeneration;
 }
 
 /** One line of what happened: a send with its answer, or a word to the application. */
@@ -113,6 +123,12 @@ export const sentAt = (events: readonly IExitEvent[], name: string): number[] =>
 		.filter((e): boolean => !!e.txid && e.what === name)
 		.map(({ height }): number => height);
 
+/** The transaction that a world knows by `name`. */
+export const named = (
+	{ known }: { known: readonly [string, Transaction][] },
+	name: string
+): Transaction => known.find(([each]): boolean => each === name)![1];
+
 /** What the application was told, with the height. */
 export const told = (events: readonly IExitEvent[]): string[] =>
 	events
@@ -158,6 +174,8 @@ export class ExitWorld {
 	/** The reads the server was asked for, by name, since the last `asked()`. */
 	private reads = new Map<string, number>();
 	started?: IStartedNode;
+	/** The earlier release that runs the wallet now. */
+	private older?: IReleasedFinal;
 	/** The transactions the events name, with what a test adds. */
 	readonly known: [string, Transaction][];
 
@@ -213,18 +231,7 @@ export class ExitWorld {
 			wire.exchange(0);
 			wire.exchange(1);
 		}
-		// This side released these preimages, and the peer has not answered.
-		for (const [htlc, n] of settled)
-			stores[0].stageFinalHtlcUpdate(
-				id,
-				'local',
-				MessageType.UPDATE_FULFILL_HTLC,
-				encodeUpdateFulfillHtlcMessage({
-					channelId: Buffer.from(id, 'hex'),
-					id: htlc,
-					paymentPreimage: preimageOf(n)
-				})
-			);
+		for (const [htlc, n] of settled) this.release(htlc, n);
 		this.ours = exit(0);
 		this.peers = exit(1);
 		this.funding = Transaction.fromHex(
@@ -236,15 +243,30 @@ export class ExitWorld {
 			["the peer's commitment", this.peers],
 			["the peer's old commitment", this.peersOld]
 		];
-		this.chain.height = FUNDED_AT;
+		const at = options.at ?? { funded: FUNDED_AT, start: START };
+		this.chain.height = at.funded;
 		if (!options.unfunded) this.chain.seed(this.funding);
 		this.fees = chainWallet(this.chain, 'exit world');
 		for (const coin of coins) this.fees.fund(coin);
-		this.chain.height = START;
+		this.chain.height = at.start;
 	}
 
 	get store(): SqliteStorage {
 		return this.pair.stores[0];
+	}
+
+	/** This side releases the preimage of payment `n`, `htlc` of the peer's, and the peer does not answer. */
+	release(htlc: bigint, n: number): void {
+		this.store.stageFinalHtlcUpdate(
+			this.id,
+			'local',
+			MessageType.UPDATE_FULFILL_HTLC,
+			encodeUpdateFulfillHtlcMessage({
+				channelId: Buffer.from(this.id, 'hex'),
+				id: htlc,
+				paymentPreimage: preimageOf(n)
+			})
+		);
 	}
 
 	private get inside(): ChainInside {
@@ -316,9 +338,34 @@ export class ExitWorld {
 		return name;
 	}
 
-	/** Start the node over the wallet as it is on disk. The chain goes on from where it was. */
-	async start(extra: Partial<INodeConfig> = {}): Promise<void> {
-		const store = this.started ? this.pair.restart(0) : this.store;
+	/** Close this side's wallet, which a release has or is to have open, and open it again. */
+	private reopened(release?: IReleasedFinal): SqliteStorage {
+		const { stores, sides } = this.pair;
+		const { name } = (this.store as unknown as { db: { name: string } }).db;
+		this.store.close();
+		const { SqliteStorage: Storage } = release ?? { SqliteStorage };
+		const store = Storage.openFinalWallet(name, sides[0].binding);
+		(stores as SqliteStorage[])[0] = store;
+		return store;
+	}
+
+	/**
+	 * Start the node over the wallet as it is on disk. The chain goes on from
+	 * where it was. `look` is called before anything is read from it. `release`
+	 * runs it in place of this version.
+	 */
+	async start(
+		extra: Partial<INodeConfig> = {},
+		look?: () => void,
+		release?: IReleasedFinal
+	): Promise<void> {
+		const store =
+			release || this.older
+				? this.reopened(release)
+				: this.started
+				? this.pair.restart(0)
+				: this.store;
+		this.older = release;
 		if (this.options.rules) records().turnOnMainnetRules(store);
 		const coins = this.fees.provider(false);
 		const node = await startNode(
@@ -357,11 +404,13 @@ export class ExitWorld {
 						});
 					});
 				}
-			}
+			},
+			release
 		);
 		this.started = node;
 		this.fees.attach(node.backend);
 		this.listen(node.backend);
+		look?.();
 		await node.node.startChainWatcher();
 		await idle();
 	}
@@ -594,6 +643,62 @@ export class ExitWorld {
 		for (const known of byScript.values()) known.delete(txid);
 	}
 
+	/**
+	 * A reorganisation takes the last `n` blocks. What they held waits in the
+	 * mempool again, with what waited there before, as far as their locks let
+	 * them. With `gone` the server has nothing that was in these blocks.
+	 */
+	async reorganise(n: number, gone = false): Promise<void> {
+		const { confirmed, mempool } = this.chain;
+		const { outputs } = this.inside as unknown as {
+			outputs: Map<string, { height: number }>;
+		};
+		this.chain.height -= n;
+		const next = this.chain.height + 1;
+		const taken = [...confirmed].filter(([, { height }]) => height >= next);
+		const touched = new Set<string>();
+		for (const [, { tx }] of taken) {
+			for (const { hash, index } of tx.ins) {
+				const from = Buffer.from(hash).reverse().toString('hex');
+				const spent = this.chain.transaction(from)?.outs[index];
+				if (spent) touched.add(electrumScriptHash(spent.script));
+			}
+			for (const { script } of tx.outs) touched.add(electrumScriptHash(script));
+		}
+		for (const [txid, { tx }] of taken)
+			for (const index of tx.outs.keys())
+				outputs.get(txid + ':' + index)!.height = 0;
+		// A commitment's lock time is a time long past, not a height.
+		const waits = (tx: Transaction): boolean =>
+			(tx.locktime < next || tx.locktime >= 500_000_000) &&
+			tx.ins.every(({ hash, index, sequence }) => {
+				const from = Buffer.from(hash).reverse().toString('hex');
+				const known = outputs.get(from + ':' + index);
+				const lock = sequence >>> 31 ? 0 : sequence & 0xffff;
+				return (
+					!!known &&
+					(!lock || (known.height > 0 && known.height + lock <= next))
+				);
+			});
+		const waited = [...mempool];
+		mempool.clear();
+		for (const [txid, { tx }] of taken) {
+			if (gone || !waits(tx)) {
+				this.forget(txid);
+				continue;
+			}
+			confirmed.delete(txid);
+			const [fee, vsize] = [this.feeOf(tx) ?? 0, tx.virtualSize()];
+			mempool.set(txid, { tx, fee, vsize });
+		}
+		for (const [txid, entry] of waited) {
+			mempool.set(txid, entry);
+			if (!waits(entry.tx)) this.forget(txid);
+		}
+		this.inside.announce(touched, true);
+		await idle();
+	}
+
 	/** Drop all that waits, what spends another first. */
 	forgetAll(): void {
 		for (const txid of [...this.chain.mempool.keys()].reverse())
@@ -658,7 +763,7 @@ export class ExitWorld {
 
 /** A ready channel of 140,000 sats, 90,000 of them this side's, after one round. */
 export function exitWorld(s: Scratch, options: IExitWorldOptions): ExitWorld {
-	const pair = plainTypePair(s);
+	const pair = plainTypePair(s, 0, options.generation);
 	plainRounds(pair.devices, pair.id, 1);
 	const world = new ExitWorld(pair, options);
 	s.closing((): void => world.stop());

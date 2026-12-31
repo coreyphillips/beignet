@@ -13,6 +13,7 @@ import type { TLogLevel } from '../logger';
 import type { IGuardianConfigEntry } from '../lightning/recovery/assembly';
 import type { IGraphRestoreStats } from '../lightning/node/types';
 import type { ChannelErrorCode } from '../lightning/channel/channel-actions';
+import type { IFinalCloseOutput } from '../lightning/channel/final-closes';
 import type { IConversionStatus } from '../lightning/channel/asset-opening-provider';
 import type {
 	CompositeSpliceStage,
@@ -56,7 +57,9 @@ export interface NodeInfo {
 	 * Funds from force-closed / closing channels being recovered on-chain
 	 * (claimable, but not yet spendable in the wallet — some outputs are still
 	 * CSV/CLTV timelocked). May briefly overlap with onchainBalanceSats while a
-	 * sweep confirms.
+	 * sweep confirms. Of a final channel whose close is seen it is what the
+	 * outputs of that close still have to bring (`closeStatus.outputs`), and
+	 * never overlaps.
 	 */
 	pendingCloseBalanceSats: number;
 	/**
@@ -256,6 +259,27 @@ export interface CloseStatus {
 	 * spendable. Only present for our own force close once computable.
 	 */
 	fundsAvailableHeight?: number;
+	/**
+	 * Of a final channel only, as the two below: the transaction that closed it
+	 * is an asset channel's. The row's own `auxiliary` is the channel's current
+	 * type, and a close in the middle of a switch can be of the other one.
+	 */
+	auxiliary?: true;
+	/**
+	 * The outputs of the close that are this wallet's, or may become it, each at
+	 * the place where it is now. One that the peer took in a block is not in the
+	 * list any more. Absent before the close is seen, and where this wallet has
+	 * no data of the transaction.
+	 */
+	outputs?: IFinalCloseOutput[];
+	/**
+	 * Always there on a final channel, and absent on every other: nothing more
+	 * is to come of the close. True once every output is settled and 6 blocks
+	 * deep, and the wallet's history has what came home. A reorganisation takes
+	 * it back, and so does the preimage of a payment that this wallet did not
+	 * have at its expiry.
+	 */
+	over?: boolean;
 }
 
 export interface ChannelInfo {
@@ -1082,6 +1106,10 @@ export interface BalanceInfo {
 	 * spendable until their transitions complete.
 	 */
 	total: number;
+	/**
+	 * Sats in payments under way, also those that were open in a final channel
+	 * when it closed, until they are decided.
+	 */
 	unsettledSats?: number;
 	/**
 	 * Splice-in-transit funds (see NodeInfo.splicingBalanceSats). Rejoins
@@ -1111,7 +1139,9 @@ export interface BalanceInfo {
 	 * `pendingCloseBalanceSats`, since
 	 * this bitcoin does not come back to the wallet but stays under the asset
 	 * outputs the close or the sweep pays. In neither `lightning` nor
-	 * `total`.
+	 * `total`. A final channel whose close is seen counts here when an asset
+	 * channel's transaction closed it (`closeStatus.auxiliary`), with what its
+	 * outputs still have to bring.
 	 */
 	assetChannelClosingSats?: number;
 	/**

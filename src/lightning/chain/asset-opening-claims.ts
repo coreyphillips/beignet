@@ -12,9 +12,15 @@ import {
 	type ClaimFee,
 	type IFinalClaimRules
 } from './claim-raise';
-import { cappedClaimRate, PLAIN_RATE, restFee } from './final-claim-fees';
+import {
+	cappedClaimRate,
+	leastFees,
+	PLAIN_RATE,
+	restFee
+} from './final-claim-fees';
 import { assetAnchorClaim } from './asset-anchor-child';
 import { markAssetCloseBuild } from './asset-close-recovery';
+import { markFinalClose, partsOfCommitment } from './final-close';
 import type { IExitWorth } from './exit-child-price';
 import { ecc } from '../../utils/ecc';
 import { getPublicKey, privateAdd } from '../crypto/ecdh';
@@ -323,7 +329,10 @@ export function assetOpeningOutputClaims(
 					delay,
 					...(penalty && { penalty: view.toSelfDelay })
 				});
-				if (satPerVbyte === undefined) return null;
+				if (satPerVbyte === undefined) {
+					at?.waits?.('fee');
+					return null;
+				}
 				let authorized:
 						| { txid: string; index: number; stack: Buffer[] }
 						| undefined,
@@ -556,7 +565,31 @@ export function assetOpeningOutputClaims(
 					})
 			  })
 			: undefined;
-	const built = balances.concat(htlcs, anchor ? [anchor] : []);
+	const built = markFinalClose(
+		balances.concat(htlcs, anchor ? [anchor] : []),
+		partsOfCommitment({
+			view,
+			of: holder === 'local' ? 'local' : revoked ? 'revoked' : 'remote',
+			paymentBasepoint: keys.channelBasepoints.paymentBasepoint,
+			destination,
+			least: leastFees(!!rules, feeRate, true),
+			assets,
+			known: ({ htlc, outputIndex }): boolean => {
+				const claim = htlcs.find((c) => c.outputIndex === outputIndex);
+				if (claim)
+					return !claim.received || !!claim.child || !!claim.confirmAssetPayout;
+				// One without units has no claim at a rate that it cannot pay. This is
+				// for the channel's row alone, so a read that fails costs no claim.
+				try {
+					return !!(payments
+						? payments.decided(htlc.paymentHash, htlc.id)
+						: storage.loadPreimage(htlc.paymentHash.toString('hex')));
+				} catch {
+					return false;
+				}
+			}
+		})
+	);
 	if (!payments || !storage.canRecoverAssetSplice) return built;
 	// #2360: a commitment matched with the profile's rules, so its close can
 	// be read recovered; the view's HTLC outputs with no claim go with it.

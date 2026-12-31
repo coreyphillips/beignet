@@ -180,7 +180,12 @@ import {
 	MemoryL402CredentialStore,
 	readCappedBody
 } from '../lightning/l402';
-import type { ILightningError, IPaymentInfo } from '../lightning/node/types';
+import type { IFinalCloseOutput } from '../lightning/channel/final-closes';
+import type {
+	ICloseStatus,
+	ILightningError,
+	IPaymentInfo
+} from '../lightning/node/types';
 import type { IInvoiceInfo } from '../lightning/storage/types';
 import type { IPeerTransportOptions } from '../lightning/transport/duplex-transport';
 import { normalizeHexPubkey } from '../lightning/validation';
@@ -8242,6 +8247,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	getInfo(): NodeInfo {
 		const info = this.node.getNodeInfo();
 		const lightningBalance = this.getLightningBalanceSats();
+		const channels = this.node.listChannels();
 		const result: NodeInfo = {
 			irohAvailable: true,
 			porchAvailable: true,
@@ -8251,9 +8257,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			blockHeight: this.node.getCurrentBlockHeight(),
 			onchainBalanceSats: this.wallet.getBalance(),
 			lightningBalanceSats: lightningBalance,
-			pendingCloseBalanceSats: this.getPendingCloseBalanceSats(),
-			erroredBalanceSats: this.getErroredBalanceSats(),
-			splicingBalanceSats: this.getSplicingBalanceSats(),
+			pendingCloseBalanceSats: this.getPendingCloseBalanceSats(channels),
+			erroredBalanceSats: this.getErroredBalanceSats(channels),
+			splicingBalanceSats: this.getSplicingBalanceSats(channels),
 			channelCount: info.channelCount,
 			openChannelCount: info.openChannelCount,
 			peerCount: info.peerCount,
@@ -8330,10 +8336,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const lnBalance = this.node.getBalance();
 		const lightning = Number(lnBalance.localBalanceMsat / 1000n);
 		const unsettledSats = Number(lnBalance.unsettledBalanceMsat / 1000n);
-		const splicingSats = this.getSplicingBalanceSats();
-		const assetChannelSats = this.sumAssetChannelFigure('assetChannelSats');
+		const channels = this.node.listChannels();
+		const splicingSats = this.getSplicingBalanceSats(channels);
+		const assetChannelSats = this.sumAssetChannelFigure(
+			'assetChannelSats',
+			channels
+		);
 		const assetChannelClosingSats = this.sumAssetChannelFigure(
-			'assetChannelClosingSats'
+			'assetChannelClosingSats',
+			channels
 		);
 		return {
 			onchain,
@@ -8388,6 +8399,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * output spent in a block, by the sweep the provider made the asset side
 	 * of or by anything else. Before that (no monitor, no classified
 	 * commitment, a sweep that is only broadcast) the channel is counted.
+	 *
+	 * A final channel whose close is seen is counted by finalCloseOwed instead.
 	 */
 	private assetChannelFigureOf(
 		ch: ReturnType<LightningNode['listChannels']>[number]
@@ -8433,10 +8446,17 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * such a channel has the keys it always had.
 	 */
 	private sumAssetChannelFigure(
-		figure: 'assetChannelSats' | 'assetChannelClosingSats'
+		figure: 'assetChannelSats' | 'assetChannelClosingSats',
+		channels = this.node.listChannels()
 	): number | undefined {
 		let totalMsat: bigint | undefined;
-		for (const ch of this.node.listChannels()) {
+		for (const ch of channels) {
+			const close = this.finalCloseOwed(ch);
+			if (close) {
+				if (close.asset && close.sats && figure === 'assetChannelClosingSats')
+					totalMsat = (totalMsat ?? 0n) + BigInt(close.sats) * 1000n;
+				continue;
+			}
 			if (this.assetChannelFigureOf(ch) !== figure) continue;
 			totalMsat = (totalMsat ?? 0n) + ch.localBalanceMsat;
 		}
@@ -8462,16 +8482,24 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * as before. A sweep that paid the funding-key fallback, which the wallet
 	 * never holds, ends the count once the wallet history holds the recovery
 	 * that spends it instead (issue #2247,
-	 * isForceCloseBalanceRecoveredFromFallback).
+	 * isForceCloseBalanceRecoveredFromFallback). A final channel whose close is
+	 * seen is counted by finalCloseOwed instead.
 	 */
-	private getPendingCloseBalanceSats(): number {
+	private getPendingCloseBalanceSats(
+		channels = this.node.listChannels()
+	): number {
 		const recovering = new Set<ChannelState>([
 			ChannelState.FORCE_CLOSED,
 			ChannelState.SHUTTING_DOWN,
 			ChannelState.NEGOTIATING_CLOSING
 		]);
 		let totalMsat = 0n;
-		for (const ch of this.node.listChannels()) {
+		for (const ch of channels) {
+			const close = this.finalCloseOwed(ch);
+			if (close) {
+				if (!close.asset) totalMsat += BigInt(close.sats) * 1000n;
+				continue;
+			}
 			// An asset channel's bitcoin only carries asset outputs: it is
 			// not a Lightning balance on its way back to the wallet.
 			if (ch.auxiliary) continue;
@@ -8511,9 +8539,122 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 */
 	private isForceCloseBalanceInWallet(channelId: Buffer): boolean {
 		const sweepTxid = this.forceCloseBalanceSweepTxid(channelId);
-		if (!sweepTxid) return false;
-		const entry = this.wallet.transactions[sweepTxid];
+		return !!sweepTxid && this.inWalletHistory(sweepTxid);
+	}
+
+	/** Whether the wallet's history holds `txid`. A ghosted entry does not count. */
+	private inWalletHistory(txid: string): boolean {
+		const entry = this.wallet.transactions[txid];
 		return entry !== undefined && entry.exists !== false;
+	}
+
+	/** The wallet's transaction that spends an output of `txid`: output `vout`, or any. */
+	private walletSpendOf(
+		txid: string,
+		vout?: number
+	): IFormattedTransaction | undefined {
+		return Object.values(this.wallet.transactions).find(
+			(entry): boolean =>
+				entry.exists !== false &&
+				Array.isArray(entry.vin) &&
+				entry.vin.some(
+					(input): boolean =>
+						'txid' in input &&
+						input.txid === txid &&
+						(vout === undefined || input.vout === vout)
+				)
+		);
+	}
+
+	/**
+	 * What a closed final channel still has to pay this wallet, and whether it
+	 * is an asset channel's close that pays it. The engine says where each
+	 * output of the close is (`closeStatus.outputs`), whichever side closed. An
+	 * output stops counting in the read in which the wallet's history has what
+	 * it became, as the on-chain balance starts to count it then; the sats
+	 * under units once the wallet host has them. A payment that is not decided
+	 * counts as unsettled, and what can never pay for its own claim nowhere.
+	 * Undefined where the ledger counts: for every other channel, and until the
+	 * close is seen. An agreed close that no scan has seen can be in the
+	 * wallet's history before.
+	 */
+	private finalCloseOwed(ch: {
+		channelId: Buffer;
+		state: string;
+		localBalanceMsat: bigint;
+		fundingTxid?: string;
+		fundingOutputIndex?: number;
+		auxiliary?: true;
+		exit?: unknown;
+		closeStatus?: ICloseStatus;
+	}): { sats: number; asset: boolean } | undefined {
+		const status =
+			ch.closeStatus ??
+			(ch.exit
+				? this.node.getChannelManager().seenFinalClose(ch.channelId)
+				: undefined);
+		if (status?.over === undefined) return undefined;
+		const { closer, closingTxid, outputs } = status;
+		const agreed = (): IFormattedTransaction | undefined =>
+			this.walletSpendOf(ch.fundingTxid!, ch.fundingOutputIndex);
+		if (!outputs) {
+			if (ch.state !== ChannelState.CLOSED) return undefined;
+			const [paid, asset] = [agreed(), !!ch.auxiliary];
+			const owed = Number(ch.localBalanceMsat / 1000n);
+			return {
+				asset,
+				sats: !paid
+					? owed
+					: asset
+					? Math.max(0, owed - (paid.matchedOutputSats ?? 0))
+					: 0
+			};
+		}
+		const home = (o: IFinalCloseOutput): boolean => {
+			const { txid, vout, spendingTxid } = o;
+			if (o.asset)
+				return vout === undefined
+					? !o.waitsFor
+					: !!o.spendingHeight && o.waitsFor !== 'host';
+			if (closer === 'cooperative')
+				return (
+					this.inWalletHistory(txid) ||
+					!!agreed() ||
+					!!this.walletSpendOf(txid, vout) ||
+					!this.isWalletAddress(o.address)
+				);
+			// The wallet pays the fee of a payment's second stage, which pays the
+			// channel's keys: the payment goes on to the output of that one.
+			if (closer === 'local' && txid === closingTxid && o.kind !== 'balance')
+				return false;
+			return (
+				(!!spendingTxid &&
+					(this.inWalletHistory(spendingTxid) ||
+						!!this.walletSpendOf(spendingTxid))) ||
+				!!this.walletSpendOf(txid, vout)
+			);
+		};
+		return {
+			asset: !!status.auxiliary,
+			sats: outputs.reduce(
+				(sum, o) =>
+					o.left || o.unsettled || home(o) ? sum : sum + o.valueSats,
+				0
+			)
+		};
+	}
+
+	/** Whether an address is this wallet's, or that of the node's funding key, which it sweeps. */
+	private isWalletAddress(address: string | undefined): boolean {
+		const { addresses, changeAddresses } = liveWalletData(this.wallet);
+		return (
+			address === this.node.getFundingAddress() ||
+			[addresses, changeAddresses].some((byType) =>
+				Object.values(byType).some((group) =>
+					Object.values(group).some((own) => own.address === address)
+				)
+			)
+		);
 	}
 
 	/**
@@ -8541,15 +8682,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 */
 	private isForceCloseBalanceRecoveredFromFallback(channelId: Buffer): boolean {
 		const sweepTxid = this.forceCloseBalanceSweepTxid(channelId);
-		if (!sweepTxid) return false;
-		return Object.values(this.wallet.transactions).some(
-			(entry): boolean =>
-				entry.exists !== false &&
-				Array.isArray(entry.vin) &&
-				entry.vin.some(
-					(input): boolean => 'txid' in input && input.txid === sweepTxid
-				)
-		);
+		return !!sweepTxid && !!this.walletSpendOf(sweepTxid);
 	}
 
 	/**
@@ -8611,12 +8744,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * balance nor the pending-close balance; surfaced so they aren't invisible.
 	 * Recovering them typically requires force-closing the channel.
 	 */
-	private getErroredBalanceSats(): number {
+	private getErroredBalanceSats(channels = this.node.listChannels()): number {
 		let totalMsat = 0n;
-		for (const ch of this.node.listChannels()) {
+		for (const ch of channels) {
 			// An asset channel's bitcoin only carries asset outputs: it is
 			// not a Lightning balance, errored or not.
-			if (ch.auxiliary) continue;
+			if (ch.auxiliary || this.finalCloseOwed(ch)) continue;
 			if (ch.state === ChannelState.ERRORED) {
 				totalMsat += closingOrErroredLocalMsat(this.node, ch);
 			}
@@ -8636,9 +8769,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * the point of no return), when the wallet inputs are still visible in the
 	 * on-chain balance.
 	 */
-	private getSplicingBalanceSats(): number {
+	private getSplicingBalanceSats(channels = this.node.listChannels()): number {
 		let totalMsat = 0n;
-		for (const ch of this.node.listChannels()) {
+		for (const ch of channels) {
 			// payThroughSplice is present exactly when the channel is mid-splice
 			// by EFFECTIVE state — including one disconnected mid-splice, whose
 			// in-transit funds must not vanish from the bucket while the peer is
@@ -11623,7 +11756,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		cltvExpiryDelta?: number;
 		htlcMinimumMsat?: bigint;
 		htlcMaximumMsat?: bigint;
-		closeStatus?: import('../lightning/node/types').ICloseStatus;
+		closeStatus?: ICloseStatus;
 	}): ChannelInfo {
 		// Import ChannelStateString to satisfy the narrowed type
 		type CS = import('./types').ChannelStateString;
@@ -11742,8 +11875,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			info.htlcMinimumMsat = ch.htlcMinimumMsat.toString();
 		if (ch.htlcMaximumMsat !== undefined)
 			info.htlcMaximumMsat = ch.htlcMaximumMsat.toString();
-		// All fields are JSON-safe primitives; pass through untouched.
+		// All fields are JSON-safe; pass through untouched. A final channel's
+		// close is over once the wallet has what it was paid, too.
 		if (ch.closeStatus) info.closeStatus = ch.closeStatus;
+		if (ch.closeStatus?.over && this.finalCloseOwed(ch)?.sats)
+			info.closeStatus = { ...ch.closeStatus, over: false };
 		return info;
 	}
 

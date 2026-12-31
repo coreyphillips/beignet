@@ -6,9 +6,28 @@ unexported type AssetSpliceInclusionLookup = (height: number, recovery: IAssetSp
 unexported type AssetSpliceParentLookup = (parent: IFinalFundingReference, recovery: IAssetSpliceInclusionRecovery) => Promise<boolean>
 unexported type Both<T> = Record<Branch, Record<Holder, T>>
 unexported type Branch = 'parent' | 'candidate'
+unexported type ClaimAt = { sourceHeight: number; tip: number; waits?: (what: 'fee') => void; }
 unexported type DeprecatedNodeConfigKey = 'forwardingEnabled' | 'forwardingCltvDelta' | 'forwardingFeeBaseMsat' | 'forwardingFeePropMillionths' | 'forwardingPolicyGraceMs' | 'fforSettle' | 'fforConcurrent' | 'fforWitness' | 'fforIssuer'
 unexported type EncodedForwardingRow<T extends storage.ForwardingRow = storage.ForwardingRow> = Omit<T, 'amountInMsat' | 'amountOutMsat' | 'feeMsat' | (typeof AUXILIARY_AMOUNTS)[number]> & { amountInMsat: string; amountOutMsat: string; feeMsat: string; inAuxiliaryAmount?: string; inWireAmountMsat?: string; outAuxiliaryAmount?: string; outWireAmountMsat?: string; }
 unexported type EventMap<E> = { [K in keyof E]: (...args: any[]) => void; }
+unexported type FinalClosePartKind = 'balance' | 'sent' | 'received' | 'penalty'
+unexported class FinalCloseRead
+constructor FinalCloseRead(part: IFinalClosePart, source: bitcoinjs-lib#Transaction, height: number, known: (txid: string, index: number) => IFinalCloseSpend | undefined)
+property FinalCloseRead.answered: boolean
+readonly property FinalCloseRead.height: number
+get FinalCloseRead.last(): FinalCloseRead
+get FinalCloseRead.open(): boolean
+readonly property FinalCloseRead.part: IFinalClosePart
+method FinalCloseRead.sent(tx: bitcoinjs-lib#Transaction): void
+readonly property FinalCloseRead.source: bitcoinjs-lib#Transaction
+property FinalCloseRead.spend?: IFinalCloseSpend
+method FinalCloseRead.spentBy(tx: bitcoinjs-lib#Transaction, index: number, height: number): FinalCloseRead | undefined
+method FinalCloseRead.still(height: number): void
+method FinalCloseRead.taken(): void
+method FinalCloseRead.unspent(): void
+property FinalCloseRead.waits?: 'coin' | 'fee' | 'host' | 'server'
+get FinalCloseRead.whole(): boolean
+unexported type FinalCloseWait = 'block' | 'time' | 'preimage' | 'fee' | 'coin' | 'host' | 'server' | 'depth'
 unexported type FinalExitWait = 'block' | 'coin' | 'package' | 'fee' | 'server'
 unexported type FinalFundingWitnessSigner = (unsigned: bitcoinjs-lib#Transaction, indices: readonly number[], prevouts: Prevouts) => Buffer[][]
 unexported type FinalSplicePlan = Pick<IFinalSpliceIntent, 'localDelta' | 'feeBudget' | 'feerate' | 'locktime' | 'inputs' | 'outputs'>
@@ -147,6 +166,38 @@ method IDurableLedgerStore.transaction<T>(fn: () => T): T
 unexported interface IFinalBalances
 property IFinalBalances.localBalanceMsat: bigint
 property IFinalBalances.remoteBalanceMsat: bigint
+unexported interface IFinalCloseOutput
+property IFinalCloseOutput.address?: string
+property IFinalCloseOutput.asset?: true
+property IFinalCloseOutput.fromHeight?: number
+property IFinalCloseOutput.kind: FinalClosePartKind
+property IFinalCloseOutput.left?: true
+property IFinalCloseOutput.spendingHeight?: number
+property IFinalCloseOutput.spendingTxid?: string
+property IFinalCloseOutput.txid: string
+property IFinalCloseOutput.unsettled?: true
+property IFinalCloseOutput.untilHeight?: number
+property IFinalCloseOutput.valueSats: number
+property IFinalCloseOutput.vout?: number
+property IFinalCloseOutput.waitsFor?: FinalCloseWait
+unexported interface IFinalClosePart
+property IFinalClosePart.asset: boolean
+property IFinalClosePart.delay: number
+property IFinalClosePart.expiry?: number
+property IFinalClosePart.kind: FinalClosePartKind
+property IFinalClosePart.left: boolean
+method IFinalClosePart.mine(witness: readonly Buffer[]): boolean
+method IFinalClosePart.next?(spend: bitcoinjs-lib#Transaction, index: number): IFinalClosePart | undefined
+property IFinalClosePart.outputIndex: number
+property IFinalClosePart.undecided: boolean
+unexported interface IFinalClosePass
+method IFinalClosePass.end(whole: boolean): void
+readonly property IFinalClosePass.reads: readonly FinalCloseRead[]
+unexported interface IFinalCloseSpend
+property IFinalCloseSpend.height: number
+property IFinalCloseSpend.imported?: true
+property IFinalCloseSpend.mine: boolean
+property IFinalCloseSpend.txid: string
 unexported interface IFinalCommitmentHtlc
 property IFinalCommitmentHtlc.amountMsat: bigint
 property IFinalCommitmentHtlc.cltvExpiry: number
@@ -222,7 +273,7 @@ property IFinalOutputClaim.ownAssetPayout?: (spend: bitcoinjs-lib#Transaction) =
 property IFinalOutputClaim.paymentHash?: Buffer
 property IFinalOutputClaim.raise?: (spend: bitcoinjs-lib#Transaction, at: { sourceHeight: number; tip: number; refused?: boolean; offered?: boolean; }) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.received?: true
-property IFinalOutputClaim.recover?: (sponsored?: bitcoinjs-lib#Transaction, at?: { sourceHeight: number; tip: number; }) => Promise<bitcoinjs-lib#Transaction | null>
+property IFinalOutputClaim.recover?: (sponsored?: bitcoinjs-lib#Transaction, at?: ClaimAt) => Promise<bitcoinjs-lib#Transaction | null>
 property IFinalOutputClaim.relativeDelay: number
 property IFinalOutputClaim.sponsor?: boolean
 property IFinalOutputClaim.sponsorRate?: (coins: number) => number
@@ -1046,6 +1097,7 @@ property chain.IChainMonitorState.monitorState: chain.MonitorState
 property chain.IChainMonitorState.trackedOutputs: chain.ITrackedOutput[]
 interface chain.IChainWatcherChannelManager
 method chain.IChainWatcherChannelManager.assetOpeningAnchor?(id: string, txid?: string): { missingWitnesses: boolean; } | undefined
+method chain.IChainWatcherChannelManager.beginFinalClose?(id: string, parent: bitcoinjs-lib#Transaction, height: number, claims: readonly IFinalOutputClaim[]): IFinalClosePass | undefined
 method chain.IChainWatcherChannelManager.beginFinalFundingObservation?(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
 method chain.IChainWatcherChannelManager.conversionLeftOutAfter?(id: string, txid: string, tip: number): boolean
 method chain.IChainWatcherChannelManager.endAssetAnchorGroups?(id: string, outpoint: string, spender: () => Promise<Buffer>): Promise<void>
@@ -1784,6 +1836,7 @@ method channel.ChannelManager.auxiliaryClaimsLost(): Array<{ channelId: Buffer; 
 method channel.ChannelManager.auxiliaryHtlcChainEnding(channelId: Buffer, direction: channel.HtlcDirection, htlcId: bigint): 'fulfilled' | 'failed' | undefined
 method channel.ChannelManager.auxiliaryHtlcDecision(channelId: Buffer, htlcId: bigint): channel.IAuxiliaryHtlcDecision | undefined
 method channel.ChannelManager.auxiliaryRowWritten(channel: channel.Channel): void
+method channel.ChannelManager.beginFinalClose(id: string, parent: bitcoinjs-lib#Transaction, height: number, claims: readonly IFinalOutputClaim[]): IFinalClosePass | undefined
 method channel.ChannelManager.beginFinalFundingObservation(id: string, txid: string, index: number, minimumDepth: number, current: () => boolean): (() => void) | undefined
 method channel.ChannelManager.bumpCloseFee(channelId: Buffer, feeSatoshis: bigint): channel.ChannelResult
 method channel.ChannelManager.bumpConversion(channelId: Buffer, options?: { feeratePerKw?: number; }): Promise<Omit<channel.IConversionBumpResult, 'broadcastOk' | 'broadcastError'>>
@@ -1943,6 +1996,7 @@ method channel.ChannelManager.retractAuxiliarySettleDecision(channelId: Buffer, 
 method channel.ChannelManager.retryAssetSpliceLocks(channelId: string): Promise<void>
 method channel.ChannelManager.retryAuxiliaryOwed(settle?: (channelId: Buffer, htlcId: bigint, kind: 'fulfill' | 'fail') => channel.ChannelResult | undefined, now?: number): Array<{ channelId: Buffer; htlcId: bigint; kind: 'fulfill' | 'fail'; }>
 method channel.ChannelManager.revertConflictedSplice(channelId: Buffer): channel.ChannelResult
+method channel.ChannelManager.seenFinalClose(id: Buffer): node.ICloseStatus | undefined
 method channel.ChannelManager.sendRecoveryCloseRequest(channelId: Buffer): boolean
 method channel.ChannelManager.sendSpliceLocked(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.setAuxiliaryFundingData(peerPubkey: string, temporaryChannelId: Buffer, data: Buffer): void
@@ -6877,11 +6931,14 @@ property node.IChannelPolicyUpdate.feeProportionalMillionths?: number
 property node.IChannelPolicyUpdate.htlcMaximumMsat?: bigint
 property node.IChannelPolicyUpdate.htlcMinimumMsat?: bigint
 interface node.ICloseStatus
+property node.ICloseStatus.auxiliary?: true
 property node.ICloseStatus.broadcast: boolean
 property node.ICloseStatus.closer: 'local' | 'remote' | 'cooperative' | 'unknown'
 property node.ICloseStatus.closingTxid?: string
 property node.ICloseStatus.confirmationHeight: number
 property node.ICloseStatus.fundsAvailableHeight?: number
+property node.ICloseStatus.outputs?: IFinalCloseOutput[]
+property node.ICloseStatus.over?: boolean
 property node.ICloseStatus.reason?: string
 property node.ICloseStatus.resolution: 'pending' | 'sweeping' | 'resolved'
 interface node.ICompositeSpliceChannelRefusal

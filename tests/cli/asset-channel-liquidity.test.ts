@@ -58,7 +58,8 @@ const walletOf = (rows: Row[]): unknown => ({
 			recommendations: []
 		})
 	},
-	toChannelInfo: methods.toChannelInfo
+	toChannelInfo: methods.toChannelInfo,
+	finalCloseOwed: methods.finalCloseOwed
 });
 
 const figures = (

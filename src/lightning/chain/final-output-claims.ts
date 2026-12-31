@@ -21,10 +21,12 @@ import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import type { IFundingProvider } from '../node/types';
 import { attachFeeInputsToZeroFeeHtlcTx } from './sweep';
 import { satPerVbyteToSatPerKw } from './types';
-import { isDustOutput } from './closing';
 import { assetAnchorClaim } from './asset-anchor-child';
+import { afterFee, leastFees } from './final-claim-fees';
+import { markFinalClose, partsOfCommitment } from './final-close';
 import { plainExitWorth, type IExitWorth } from './exit-child-price';
 import {
+	type ClaimAt,
 	fundedClaim,
 	restingClaim,
 	risingClaim,
@@ -69,7 +71,7 @@ export interface IFinalOutputClaim {
 	/** Builds an asset-preserving payout only once the exact outpoint is spendable. */
 	recover?: (
 		sponsored?: Transaction,
-		at?: { sourceHeight: number; tip: number }
+		at?: ClaimAt
 	) => Promise<Transaction | null>;
 	/** Asset HTLC proofs must bind a confirmed block and its observed parent. */
 	confirmedOnly?: boolean;
@@ -165,14 +167,9 @@ export interface IFinalOutputClaim {
 	}) => Promise<Transaction | null>;
 }
 
-/** What is left of `value` at a rate in sat/vB or by a fee of its own, or no safe number. */
-const lessFee = (
-	value: number,
-	fee: number | ClaimFee,
-	vsize: number
-): number =>
-	value -
-	(typeof fee === 'number' ? Math.ceil(vsize * fee) : fee(vsize) ?? Infinity);
+/** The fee at a rate in sat/vB, or by a rule of its own, which can give none. */
+const feeOf = (fee: number | ClaimFee, vsize: number): number =>
+	typeof fee === 'number' ? Math.ceil(vsize * fee) : fee(vsize) ?? Infinity;
 
 /**
  * Price the exact witness and destination before signing a wallet-owned
@@ -206,12 +203,12 @@ export function finalLeafClaim(
 	tx.addOutput(destination, output.value);
 	const tail = [...stack, leaf.script, leaf.controlBlock];
 	tx.setWitness(0, [Buffer.alloc(64), ...tail]);
-	const amount = lessFee(output.value, feeRate, tx.virtualSize());
-	if (
-		!Number.isSafeInteger(amount) ||
-		amount <= 0 ||
-		isDustOutput(destination, BigInt(amount))
-	)
+	const amount = afterFee(
+		output.value,
+		feeOf(feeRate, tx.virtualSize()),
+		destination
+	);
+	if (amount === undefined)
 		return whole
 			? { outputIndex: index, relativeDelay: delay, absoluteHeight: height, tx }
 			: null;
@@ -252,12 +249,12 @@ function keyPathClaim(
 	tx.addInput(parent.getHash(), index, 0xfffffffd);
 	tx.addOutput(destination, coin.value);
 	tx.setWitness(0, [Buffer.alloc(64)]);
-	const amount = lessFee(coin.value, feeRate, tx.virtualSize());
-	if (
-		!Number.isSafeInteger(amount) ||
-		amount <= 0 ||
-		isDustOutput(destination, BigInt(amount))
-	)
+	const amount = afterFee(
+		coin.value,
+		feeOf(feeRate, tx.virtualSize()),
+		destination
+	);
+	if (amount === undefined)
 		return whole
 			? { outputIndex: index, relativeDelay: 0, absoluteHeight: 0, tx }
 			: null;
@@ -715,6 +712,7 @@ export function finalOpeningOutputClaims(
 		local?.commitmentSigned &&
 		decodeCommitmentSignedMessage(local.commitmentSigned).htlcSignatures;
 	const open: Parameters<typeof plainExitWorth>[2][number][] = [];
+	const known = new Set<number>();
 	for (const [n, h] of view.htlcs.entries()) {
 		// A received HTLC also takes a preimage owed upstream on it.
 		const preimage =
@@ -740,8 +738,20 @@ export function finalOpeningOutputClaims(
 			...(rules && { mainnet: { rules, storage, id: channelId } })
 		});
 		if (claim) claims.push(claim);
+		if (preimage) known.add(h.outputIndex);
 		open.push({ htlc: h.htlc, outputIndex: h.outputIndex, claim });
 	}
+	markFinalClose(
+		claims,
+		partsOfCommitment({
+			view,
+			of: local ? 'local' : revoked ? 'revoked' : 'remote',
+			paymentBasepoint: keys.channelBasepoints.paymentBasepoint,
+			destination,
+			least: leastFees(!!rules, feeRate),
+			known: ({ outputIndex }) => known.has(outputIndex)
+		})
+	);
 	if (!rules) return claims;
 	// All that a revoked one holds is this side's, and has no deadline before
 	// a block has it.
