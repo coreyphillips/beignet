@@ -4,6 +4,7 @@
  * `closed-final-channel.test.ts`; `*` is an output with units, whose sats count
  * until the wallet host has them.
  */
+import { expect } from 'chai';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
 import {
 	assetClose,
@@ -12,7 +13,7 @@ import {
 } from './helpers/closed-asset';
 import { Trail } from './helpers/closed-channel';
 import { conversionInit } from './helpers/conversion-managers';
-import { named } from './helpers/final-exit-world';
+import { idle, named } from './helpers/final-exit-world';
 
 interface IEnd extends IAssetClose {
 	name: string;
@@ -147,4 +148,16 @@ describe('An asset channel that closed with payments under way', function () {
 		describe(`by ${name}`, () => {
 			new Trail(trail, undone).checks(() => assetClose(s, end));
 		});
+
+	it('counts the sats under its payments before the close is seen as well', async () => {
+		const x = await assetClose(s, PAID);
+		expect(x.line).to.equal('AWAITING_REESTABLISH | U 33000 A 73000');
+		// Nobody has the exit that this side asks for.
+		x.w.refuse = (): string => 'min relay fee not met';
+		x.w.forceClose();
+		await idle();
+		expect(x.line).to.equal(
+			'FORCE_CLOSED | U 33000 C 73000 | local user unseen pending | ?'
+		);
+	});
 });

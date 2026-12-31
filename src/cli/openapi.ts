@@ -6124,7 +6124,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						unsettledSats: {
 							type: 'integer',
 							description:
-								'Sats in payments under way, also those that were open in a final channel when it closed, until they are decided'
+								'Sats in payments under way, also in those of a final asset channel, and in those that were open in a final channel when it closed, until they are decided'
 						},
 						splicingSats: {
 							type: 'integer',
@@ -6139,7 +6139,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						assetChannelClosingSats: {
 							type: 'integer',
 							description:
-								"The sats on this wallet's side of its asset channels that are closing: shutting down, negotiating a close, or force closed with its balance output not yet spent in a block. Present only while it has one. A closing asset channel is in no other figure, pendingCloseBalanceSats included: its bitcoin stays under the asset outputs the close or the sweep pays. Excluded from lightning and from total. A final channel whose close is seen counts here when an asset channel's transaction closed it (closeStatus.auxiliary), with what its outputs still have to bring"
+								"The sats on this wallet's side of its asset channels that are closing: shutting down, negotiating a close, or force closed with its balance output not yet spent in a block. Present only while it has one. The balance of a closing asset channel is in no other figure, pendingCloseBalanceSats included: its bitcoin stays under the asset outputs the close or the sweep pays. Excluded from lightning and from total. A final channel whose close is seen counts here when an asset channel's transaction closed it (closeStatus.auxiliary), with what its outputs still have to bring"
 						},
 						conflictedSats: {
 							type: 'integer',

@@ -52147,9 +52147,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// type is plain, which a switch changes at its lock: up to the lock of a
 		// switch to an asset, and from the lock of a switch back. The list can
 		// have an open one wait for its funding too, above all after a restart,
-		// until the chain has shown it again. Of one that closes only what is not
-		// decided counts here, on every type once the close is seen: until then
-		// the ledger has it.
+		// until the chain has shown it again. Of one that closes, and of an asset
+		// channel, only what is not decided counts here. Once the close is seen
+		// that is what the close has of it, and until then what the ledger has.
 		for (const info of this.channelManager.finalOpeningInfo()) {
 			const seen = (
 				info.closeStatus ??
@@ -52158,16 +52158,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			for (const output of seen ?? [])
 				if (output.unsettled)
 					unsettledBalanceMsat += BigInt(output.valueSats) * 1000n;
+			if (seen) continue;
+			const id = info.channelId.toString('hex');
+			if (info.auxiliary) {
+				if (info.htlcCount)
+					for (const htlc of this.channelManager.finalAssetHtlcs(id))
+						unsettledBalanceMsat += BigInt(htlc.amountMsat);
+				continue;
+			}
 			const closing = FINAL_CLOSING_STATES.has(info.state);
 			if (
-				seen ||
-				info.auxiliary ||
-				(!closing &&
-					!FINAL_OPEN_STATES.has(info.state) &&
-					info.state !== ChannelState.AWAITING_FUNDING_CONFIRMED)
+				!closing &&
+				!FINAL_OPEN_STATES.has(info.state) &&
+				info.state !== ChannelState.AWAITING_FUNDING_CONFIRMED
 			)
 				continue;
-			const id = info.channelId.toString('hex');
 			// Only its ledger knows the balance. Without one (a new channel until
 			// both sides are ready, or a wallet that makes no updates) the list has
 			// what the opening put in.

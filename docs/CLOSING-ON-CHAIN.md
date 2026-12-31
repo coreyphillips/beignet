@@ -129,7 +129,7 @@ From the moment the node has seen the close, each sat of this side is in one fig
 
 Bitcoin is home once the wallet's history has the transaction that brings it, which can be before a block has that. So the coin of an agreed close counts as `onchain` from the mempool on, whichever side's version it is. The sats under units leave the figure once a block has their payout and the wallet host has it: they stay under the units.
 
-The figures go by the transaction that closed the channel, and not by the channel's type now. Until the node has seen it, the channel's balance is in the first or the second figure, by its type. The payments of a plain channel are in the third by then, and those of an asset channel in none.
+The figures go by the transaction that closed the channel, and not by the channel's type now. Until the node has seen it, the channel's balance is in the first or the second figure, by its type, and its payments under way are in the third.
 
 ## When the data here is older than the peer's
 

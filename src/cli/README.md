@@ -1160,7 +1160,7 @@ interface BalanceInfo {
   onchain: number;          // sats
   lightning: number;        // sats
   total: number;            // sats
-  unsettledSats?: number;   // sats locked in in-flight HTLCs, also those of a closing final channel until they are decided
+  unsettledSats?: number;   // sats locked in in-flight HTLCs, also those of a final asset channel, and of a closing final channel until they are decided
   assetChannelSats?: number;        // sats on this side of asset channels that are not closing and not over (opening, open, peer away, failed); only with one, in neither lightning nor total
   assetChannelClosingSats?: number; // sats on this side of asset channels that are closing (see below); only with one
   unknownBalanceChannels?: number;  // how many channels have a balance that is not known and in no figure (localDataLoss); only with one

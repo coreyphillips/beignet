@@ -4072,6 +4072,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			: null;
 	}
 
+	/** The payments under way on a final channel whose type is an asset now. */
+	finalAssetHtlcs(id: string): readonly { amountMsat: string }[] {
+		return (
+			this.config.finalOpening?.storage.assetSpliceUpdateHead(id).committed
+				?.htlcs ?? []
+		);
+	}
+
 	/**
 	 * Provide the wallet funding provider used to fund anchor fee bumps
 	 * (zero-fee second-level HTLC txs and commitment CPFP). Without it, anchor

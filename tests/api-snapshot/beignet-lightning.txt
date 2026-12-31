@@ -1883,6 +1883,7 @@ method channel.ChannelManager.fforSetupTimeout(channelId: Buffer): channel.Chann
 method channel.ChannelManager.fforSync(channelId: Buffer): channel.ChannelResult
 method channel.ChannelManager.fforWitnessAcked(channelId: Buffer, mailboxId: Buffer, retentionUntil: number): channel.ChannelResult
 method channel.ChannelManager.finalAliases(id?: Buffer): { channelId: Buffer; local?: Buffer; peer?: Buffer; }[]
+method channel.ChannelManager.finalAssetHtlcs(id: string): readonly { amountMsat: string; }[]
 method channel.ChannelManager.finalCloseHeight(id: string): number | undefined
 method channel.ChannelManager.finalCoinsFree(id: string): boolean
 method channel.ChannelManager.finalEndings(id: string, outpoint: string): bitcoinjs-lib#Transaction[]
