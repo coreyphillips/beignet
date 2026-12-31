@@ -3825,7 +3825,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 									id,
 									tx,
 									rateWith ?? rate,
-									this.finalRules || profile
+									this.finalRules || profile,
+									undefined,
+									this.finalClaimRules(id)
 								);
 						  }
 						: undefined,

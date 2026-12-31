@@ -411,12 +411,12 @@ export class ExitWorld {
 						selectFeeBumpInputs: coins.selectFeeBumpInputs.bind(coins),
 						restoreFeeBumpInputs: coins.restoreFeeBumpInputs.bind(coins),
 						pledgeTransactionInputs: coins.pledgeTransactionInputs.bind(coins),
+						releaseInputPledges: coins.releaseInputPledges.bind(coins),
 						keepSponsorCoins: coins.keepSponsorCoins.bind(coins),
 						renewFinalOpeningPledges: coins.renewFinalOpeningPledges.bind(coins)
 					});
 					if (this.options.reserves)
 						Object.assign(fundingProvider, {
-							releaseInputPledges: coins.releaseInputPledges.bind(coins),
 							releaseUnfinishedPledges:
 								coins.releaseUnfinishedPledges?.bind(coins)
 						});

@@ -26,6 +26,7 @@ import {
 	assetHtlcRaiseTarget,
 	CLAIM_RAISE_TEXTS,
 	FIRST_RATE,
+	orGiveBack,
 	waitsForEstimate,
 	type IFinalClaimRules
 } from './claim-raise';
@@ -338,7 +339,10 @@ export function assetAnchorClaim(o: {
 			for (const input of top?.ins.slice(1) ?? [])
 				add(await named(input, spentBy));
 		let script = top ? Buffer.from(top.outs[0].script) : P2WPKH_PLACEHOLDER;
-		const make = (): {
+		/** With the weight of `more` coins that are not chosen yet. */
+		const make = (
+			more = 0
+		): {
 			tx: Transaction;
 			value: number;
 			/** What the child itself pays, in sat/vB. */
@@ -355,11 +359,11 @@ export function assetAnchorClaim(o: {
 					coin.prevOutputIndex,
 					RBF
 				);
+			for (let n = 0; n < more; n++) tx.addInput(Buffer.alloc(32), n);
 			tx.addOutput(script, 0);
 			tx.setWitness(0, [Buffer.alloc(64)]);
-			coins.forEach((_, n): void =>
-				tx.setWitness(n + 1, [Buffer.alloc(72), Buffer.alloc(33)])
-			);
+			for (let n = 1; n < tx.ins.length; n++)
+				tx.setWitness(n, [Buffer.alloc(72), Buffer.alloc(33)]);
 			const vsize = tx.virtualSize();
 			const feeAt = (rate: number): number =>
 				assetHtlcChildFee({
@@ -418,67 +422,74 @@ export function assetAnchorClaim(o: {
 			at.waits?.('fee', 'the child is at its limit');
 			return resend;
 		};
-		if (built.atCap) return capped();
-		if (dust(built.value)) {
-			try {
-				const chosen = await wallet.selectFeeBumpInputs(
-					BigInt(Math.max(1, -built.value)),
-					satPerVbyteToSatPerKw(Math.min(target, built.rate)),
-					// 3.4: child 0 takes kept coins first (the owner's order), a
-					// re-bid free coins only.
-					{
-						confirmedOnly: true,
-						sponsorCoins: kids.length || !counted.length ? 'never' : 'first'
-					}
-				);
-				chosen.inputs.forEach(add);
-				if (!kids.length) script = Buffer.from(chosen.changeScript);
-			} catch (e) {
-				return without(reason(e), e);
-			}
-			built = make();
-			if (built.atCap) return capped();
-			if (dust(built.value)) return without(CLAIM_RAISE_TEXTS.change);
-		}
-		// 3.5: each coin signed by its signer, then the anchor by the key
-		// path over every prevout.
-		const child = built.tx;
-		child.outs[0].value = built.value;
-		coins.forEach((coin, n): void =>
-			child.setWitness(n + 1, coin.signWitness(child, n + 1, coin.value))
-		);
-		const digest = child.hashForWitnessV1(
-			0,
-			[
-				out.script,
-				...coins.map(
-					(c): Buffer =>
-						Transaction.fromBuffer(c.prevTx).outs[c.prevOutputIndex].script
+		const keep = (): Transaction => {
+			// 3.5: each coin signed by its signer, then the anchor by the key
+			// path over every prevout.
+			const child = built.tx;
+			child.outs[0].value = built.value;
+			coins.forEach((coin, n): void =>
+				child.setWitness(n + 1, coin.signWitness(child, n + 1, coin.value))
+			);
+			const digest = child.hashForWitnessV1(
+				0,
+				[
+					out.script,
+					...coins.map(
+						(c): Buffer =>
+							Transaction.fromBuffer(c.prevTx).outs[c.prevOutputIndex].script
+					)
+				],
+				[out.value, ...coins.map((c): number => Number(c.value))],
+				Transaction.SIGHASH_DEFAULT
+			);
+			child.setWitness(0, [
+				signTaprootHtlcLeaf(
+					digest,
+					tweakTaprootKeyPathPrivkey(secret, anchor.merkleRoot)
 				)
-			],
-			[out.value, ...coins.map((c): number => Number(c.value))],
-			Transaction.SIGHASH_DEFAULT
-		);
-		child.setWitness(0, [
-			signTaprootHtlcLeaf(
-				digest,
-				tweakTaprootKeyPathPrivkey(secret, anchor.merkleRoot)
-			)
-		]);
-		// 3.6: the records before the broadcast: the commitment (child 0),
-		// each coin's previous transaction, then the child; the stored raw.
-		if (!kids.length) storage.finalSponsoredClaim(id, txid, parent.toHex());
-		for (const coin of coins) {
-			const prev = Transaction.fromBuffer(coin.prevTx);
-			storage.finalSponsoredClaim(id, prev.getId(), prev.toHex());
+			]);
+			// 3.6: the records before the broadcast: the commitment (child 0),
+			// each coin's previous transaction, then the child; the stored raw.
+			if (!kids.length) storage.finalSponsoredClaim(id, txid, parent.toHex());
+			for (const coin of coins) {
+				const prev = Transaction.fromBuffer(coin.prevTx);
+				storage.finalSponsoredClaim(id, prev.getId(), prev.toHex());
+			}
+			return Transaction.fromBuffer(
+				storage.finalSponsoredClaim(
+					id,
+					assetAnchorChildKey(txid, kids.length),
+					child.toHex()
+				)!
+			);
+		};
+		if (built.atCap) return capped();
+		if (!dust(built.value)) return keep();
+		// No coin is asked for whose weight alone takes the child over its limit.
+		if (make(1).atCap) return capped();
+		let chosen: Awaited<ReturnType<typeof wallet.selectFeeBumpInputs>>;
+		try {
+			chosen = await wallet.selectFeeBumpInputs(
+				BigInt(Math.max(1, -built.value)),
+				satPerVbyteToSatPerKw(Math.min(target, built.rate)),
+				// 3.4: child 0 takes kept coins first (the owner's order), a
+				// re-bid free coins only.
+				{
+					confirmedOnly: true,
+					sponsorCoins: kids.length || !counted.length ? 'never' : 'first'
+				}
+			);
+		} catch (e) {
+			return without(reason(e), e);
 		}
-		return Transaction.fromBuffer(
-			storage.finalSponsoredClaim(
-				id,
-				assetAnchorChildKey(txid, kids.length),
-				child.toHex()
-			)!
-		);
+		const child = orGiveBack(mainnet && payments, chosen.inputs, () => {
+			chosen.inputs.forEach(add);
+			if (!kids.length) script = Buffer.from(chosen.changeScript);
+			built = make();
+			return built.atCap || dust(built.value) ? undefined : keep();
+		});
+		if (child) return child;
+		return built.atCap ? capped() : without(CLAIM_RAISE_TEXTS.change);
 	};
 
 	const claim: IFinalOutputClaim = {

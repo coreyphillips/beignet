@@ -139,7 +139,10 @@ export type ClaimWalletCalls = Pick<
 	IFundingProvider,
 	'selectFeeBumpInputs' | 'pledgeTransactionInputs' | 'restoreFeeBumpInputs'
 > & {
-	/** Throws where another claim than that of `output` has recorded one of the coins since they were chosen. */
+	/**
+	 * Under mainnet's rules on an asset channel. Throws where another claim than
+	 * that of `output` has recorded one of the coins since they were chosen.
+	 */
 	recheck?(
 		inputs: readonly ISpliceWalletInput[],
 		output: { hash: Buffer; index: number }
@@ -158,6 +161,46 @@ export function paysAssetHtlcClaims<T extends ClaimWalletCalls>(
 		!!wallet.pledgeTransactionInputs &&
 		!!wallet.restoreFeeBumpInputs
 	);
+}
+
+/** The wallet that has a claim's coins again, and whether a block since the start has renewed its own. */
+export interface IGivenBack {
+	wallet?: Pick<
+		IFundingProvider,
+		'releaseInputPledges' | 'renewFinalOpeningPledges'
+	> | null;
+	blockRenewed?(): boolean;
+}
+
+/**
+ * What `make` makes with the coins that were `chosen` for it. Where nothing
+ * comes of it the wallet has them again at once, so that another claim can take
+ * them, and those that it keeps for open payments are set aside as before.
+ * Without mainnet's rules there is no `back`, and they are free when their
+ * pledge runs out.
+ */
+export function orGiveBack<T>(
+	back: IGivenBack | undefined,
+	chosen: readonly ISpliceWalletInput[],
+	make: () => T
+): T {
+	const giveBack = async (): Promise<void> => {
+		await back?.wallet?.releaseInputPledges?.(
+			chosen.map(({ prevTx, prevOutputIndex: vout }) => ({
+				txid: Transaction.fromBuffer(prevTx).getId(),
+				vout
+			}))
+		);
+		// Before that block its own renewal does it.
+		if (back?.blockRenewed?.() !== false)
+			await back?.wallet?.renewFinalOpeningPledges?.();
+	};
+	let made: T | undefined;
+	try {
+		return (made = make());
+	} finally {
+		if (!made) void giveBack().catch(() => undefined);
+	}
 }
 
 const childrenOf = (
@@ -237,6 +280,8 @@ export interface IClaimRaise {
 	follow?: boolean;
 	/** The most the claim and its child pay at `vsize` in all, in sats. */
 	most?: (vsize: number) => number;
+	/** Under mainnet's rules: who has the coins again that were chosen for a child that is not made. */
+	back?: IGivenBack;
 	atCap?: () => void;
 	/** The first raise takes the wallet's kept coins first, a later one none of them. */
 	keptCoins?: boolean;
@@ -347,9 +392,10 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 		if (kept) coins.push(kept);
 	}
 	// The fee, measured with a 72-byte signature and a 33-byte key on each
-	// input; more coins when the output would be dust.
+	// input, those of `more` coins that are not chosen yet among them; more
+	// coins when the output would be dust.
 	const make = (
-		signers: readonly ISpliceWalletInput[]
+		more = 0
 	): {
 		tx: Transaction;
 		value: number;
@@ -360,14 +406,15 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 		const tx = new Transaction();
 		tx.version = 2;
 		tx.locktime = o.tip;
-		for (const signer of signers)
+		for (const coin of coins)
 			tx.addInput(
-				Transaction.fromBuffer(signer.prevTx).getHash(),
-				signer.prevOutputIndex,
+				Transaction.fromBuffer(coin.prevTx).getHash(),
+				coin.prevOutputIndex,
 				0xfffffffd
 			);
+		for (let n = 0; n < more; n++) tx.addInput(Buffer.alloc(32), n);
 		tx.addOutput(script, 0);
-		signers.forEach((_, n): void =>
+		tx.ins.forEach((_, n): void =>
 			tx.setWitness(n, [Buffer.alloc(72), Buffer.alloc(33)])
 		);
 		const vsize = tx.virtualSize();
@@ -381,17 +428,17 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 			});
 		const most = (o.most?.(claimVsize + vsize) ?? Infinity) - claimFee;
 		const fee = Math.min(at(target), most);
-		signers.forEach((_, n): void => tx.setWitness(n, []));
+		tx.ins.forEach((_, n): void => tx.setWitness(n, []));
 		return {
 			tx,
-			value: signers.reduce((a, c): number => a + Number(c.value), 0) - fee,
+			value: coins.reduce((a, c): number => a + Number(c.value), 0) - fee,
 			rate: fee / vsize,
 			atCap: most < at(0)
 		};
 	};
 	const dust = (value: number): boolean =>
 		value <= 0 || isDustOutput(script, BigInt(value));
-	let built = make(coins);
+	let built = make();
 	// Before a new coin, the older children's coins, each restored by name as
 	// the top's are; a coin another spend took does not restore.
 	if (dust(built.value)) {
@@ -411,48 +458,55 @@ export async function raiseClaim(o: IClaimRaise): Promise<Transaction | null> {
 				coins.push(again);
 				taken.add(coinAt);
 			}
-		built = make(coins);
+		built = make();
 	}
-	if (built.atCap) return capped();
-	let chosen: ISpliceWalletInput[] = [];
-	if (dust(built.value)) {
+	const keep = (chosen: readonly ISpliceWalletInput[]): Transaction => {
+		const { tx: child, value } = built;
+		child.outs[0].value = value;
+		coins.forEach((coin, n): void =>
+			child.setWitness(n, coin.signWitness(child, n, coin.value))
+		);
 		try {
-			({ inputs: chosen } = await wallet.selectFeeBumpInputs(
-				BigInt(Math.max(1, -built.value)),
-				satPerVbyteToSatPerKw(Math.min(target, built.rate)),
-				{
-					confirmedOnly: true,
-					excludeTxids: [txid],
-					...(o.keptCoins && {
-						sponsorCoins: kids.length ? 'never' : 'first'
-					})
-				}
-			));
-			coins.push(...chosen);
+			wallet.recheck?.(chosen, claim.ins[0]);
 		} catch (e) {
 			throw o.fault(faultText(e));
 		}
-		built = make(coins);
-		if (built.atCap) return capped();
-		if (dust(built.value)) throw o.fault(CLAIM_RAISE_TEXTS.change);
-	}
-	const child = built.tx;
-	child.outs[0].value = built.value;
-	coins.forEach((coin, n): void =>
-		child.setWitness(n, coin.signWitness(child, n, coin.value))
-	);
+		return record(
+			storage,
+			id,
+			assetHtlcChildKey(txid, kids.length),
+			child,
+			coins.slice(1)
+		);
+	};
+	if (built.atCap) return capped();
+	if (!dust(built.value)) return keep([]);
+	// No coin is asked for whose weight alone takes the two over their limit.
+	if (make(1).atCap) return capped();
+	let chosen: ISpliceWalletInput[];
 	try {
-		wallet.recheck?.(chosen, claim.ins[0]);
+		({ inputs: chosen } = await wallet.selectFeeBumpInputs(
+			BigInt(Math.max(1, -built.value)),
+			satPerVbyteToSatPerKw(Math.min(target, built.rate)),
+			{
+				confirmedOnly: true,
+				excludeTxids: [txid],
+				...(o.keptCoins && {
+					sponsorCoins: kids.length ? 'never' : 'first'
+				})
+			}
+		));
 	} catch (e) {
 		throw o.fault(faultText(e));
 	}
-	return record(
-		storage,
-		id,
-		assetHtlcChildKey(txid, kids.length),
-		child,
-		coins.slice(1)
-	);
+	const child = orGiveBack(o.back, chosen, () => {
+		coins.push(...chosen);
+		built = make();
+		if (built.atCap) return undefined;
+		if (dust(built.value)) throw o.fault(CLAIM_RAISE_TEXTS.change);
+		return keep(chosen);
+	});
+	return child ?? capped();
 }
 
 /** Mainnet's rules for what the claims of one final channel pay. */
@@ -462,7 +516,7 @@ export interface IFinalClaimRules {
 	/** The blocks that this run has seen since it last had one. */
 	unpriced: number;
 	wallet:
-		| (ClaimWalletCalls & Pick<IFundingProvider, 'renewFinalOpeningPledges'>)
+		| (ClaimWalletCalls & NonNullable<IGivenBack['wallet']>)
 		| null
 		| undefined;
 	/** The claims this process sent that pay from their own output, by outpoint. */
@@ -760,18 +814,22 @@ export function fundedClaim(
 		}
 		return coins;
 	};
-	/** A version at `rate`, or undefined where that costs too much. */
+	/** The version after `all`, at `rate` and on record, or undefined where that costs too much. */
 	const fund = async (
 		rate: number,
 		tip: number,
-		last?: Transaction,
+		all: readonly Transaction[],
 		over?: number
-	): Promise<{ tx: Transaction; coins: ISpliceWalletInput[] } | undefined> => {
+	): Promise<Transaction | undefined> => {
 		const { wallet } = rules;
 		if (!paysAssetHtlcClaims(wallet)) throw fault(CLAIM_RAISE_TEXTS.noWallet);
+		const last = all.at(-1);
 		const coins = last ? await coinsOf(wallet, last) : [];
 		let script = last?.outs[1]?.script;
-		const make = (): {
+		/** With the weight of `more` coins that are not chosen yet. */
+		const make = (
+			more = 0
+		): {
 			tx: Transaction;
 			change: number;
 			rate: number;
@@ -783,10 +841,10 @@ export function fundedClaim(
 					prevOutputIndex,
 					MADE_AT + tip
 				);
+			for (let n = 0; n < more; n++) tx.addInput(Buffer.alloc(32), n);
 			tx.addOutput(script ?? Buffer.alloc(22), 0);
-			coins.forEach((_coin, n): void =>
-				tx.setWitness(n + 1, [Buffer.alloc(72), Buffer.alloc(33)])
-			);
+			for (let n = 1; n < tx.ins.length; n++)
+				tx.setWitness(n, [Buffer.alloc(72), Buffer.alloc(33)]);
 			const vsize = tx.virtualSize();
 			const fee = boundedClaimFee({ value, rate, vsize, over });
 			if (fee === undefined) return null;
@@ -795,25 +853,34 @@ export function fundedClaim(
 		};
 		const dust = (change: number): boolean =>
 			change <= 0 || isDustOutput(script ?? Buffer.alloc(22), BigInt(change));
-		let built = make();
-		if (built && dust(built.change)) {
-			const chosen = await wallet.selectFeeBumpInputs(
-				BigInt(Math.max(1, -built.change)),
-				satPerVbyteToSatPerKw(built.rate),
-				{ confirmedOnly: true, excludeTxids: [source.getId()] }
+		const keep = ({
+			tx,
+			change
+		}: NonNullable<ReturnType<typeof make>>): Transaction => {
+			tx.outs[1].value = change;
+			coins.forEach((coin, n): void =>
+				tx.setWitness(n + 1, coin.signWitness(tx, n + 1, coin.value))
 			);
+			return record(storage, id, versionKey(templateId, all.length), tx, coins);
+		};
+		const built = make();
+		if (!built) return undefined;
+		if (!dust(built.change)) return keep(built);
+		// No coin is asked for whose weight alone makes the claim cost too much.
+		if (!make(1)) return undefined;
+		const chosen = await wallet.selectFeeBumpInputs(
+			BigInt(Math.max(1, -built.change)),
+			satPerVbyteToSatPerKw(built.rate),
+			{ confirmedOnly: true, excludeTxids: [source.getId()] }
+		);
+		return orGiveBack(rules, chosen.inputs, () => {
 			coins.push(...chosen.inputs);
 			script ??= chosen.changeScript;
-			built = make();
-			if (built && dust(built.change)) throw fault(CLAIM_RAISE_TEXTS.change);
-		}
-		if (!built) return undefined;
-		const { tx, change } = built;
-		tx.outs[1].value = change;
-		coins.forEach((coin, n): void =>
-			tx.setWitness(n + 1, coin.signWitness(tx, n + 1, coin.value))
-		);
-		return { tx, coins };
+			const funded = make();
+			if (!funded) return undefined;
+			if (dust(funded.change)) throw fault(CLAIM_RAISE_TEXTS.change);
+			return keep(funded);
+		});
 	};
 	return {
 		...claim,
@@ -839,15 +906,7 @@ export function fundedClaim(
 					: o.rate;
 				if (rate === null) return last ?? null;
 				try {
-					const made = await fund(rate, now.tip, last, paid?.fee);
-					if (!made) return last ?? null;
-					return record(
-						storage,
-						id,
-						versionKey(templateId, all.length),
-						made.tx,
-						made.coins
-					);
+					return (await fund(rate, now.tip, all, paid?.fee)) ?? last ?? null;
 				} catch (e) {
 					if (!last) throw e;
 					rules.report(e instanceof Error ? e : fault(faultText(e)));
@@ -870,6 +929,7 @@ export function fundedClaim(
 						raiseDue(o, claim, now, top ? top.locktime : madeAt(version, now)),
 					first: FIRST_RATE,
 					most: (vsize): number => mostForClaim(value, vsize),
+					back: rules,
 					report: rules.report,
 					fault
 				});

@@ -23,15 +23,21 @@ import { satPerVbyteToSatPerKw } from './types';
 import { assetAnchorClaim } from './asset-anchor-child';
 import { afterFee, leastFees } from './final-claim-fees';
 import { markFinalClose, partsOfCommitment } from './final-close';
-import { plainExitWorth, type IExitWorth } from './exit-child-price';
+import {
+	claimCanWait,
+	plainExitWorth,
+	type IExitWorth
+} from './exit-child-price';
 import {
 	type ClaimAt,
 	fundedClaim,
+	orGiveBack,
 	restingClaim,
 	risingClaim,
 	type ClaimFee,
 	type ClaimWalletCalls,
 	type IFinalClaimRules,
+	type IGivenBack,
 	type IRisingClaim
 } from './claim-raise';
 import type { IAuxiliaryDualFunding } from '../channel/asset-opening-provider';
@@ -743,10 +749,20 @@ export function finalOpeningOutputClaims(
 			toSelfDelay: view.toSelfDelay,
 			...(rules && { mainnet: { rules, storage, id: channelId } })
 		});
-		if (claim) claims.push(claim);
 		if (preimage) known.add(h.outputIndex);
 		open.push({ htlc: h.htlc, outputIndex: h.outputIndex, claim });
 	}
+	// The wallet's coins pay for the claims on this side's own commitment, one
+	// after the other: first for those with a deadline, and of these and of the
+	// others for the one that is worth most.
+	if (rules && local)
+		open.sort(
+			(a, b) =>
+				Number(claimCanWait(a.htlc, rules.forwarded)) -
+					Number(claimCanWait(b.htlc, rules.forwarded)) ||
+				parent.outs[b.outputIndex].value - parent.outs[a.outputIndex].value
+		);
+	for (const { claim } of open) add(claim);
 	markFinalClose(
 		claims,
 		partsOfCommitment({
@@ -1083,7 +1099,9 @@ export async function sponsorFinalClaim(
 	/** In sat/vB, or by the number of the wallet's coins. */
 	rate: number | ((coins: number) => number),
 	record?: boolean,
-	key = child.getId()
+	key = child.getId(),
+	/** Under mainnet's rules: who has the coins again where the child is not made. */
+	back?: IGivenBack
 ): Promise<Transaction> {
 	const channel = id.toString('hex');
 	const retained = runtime.storage.finalSponsoredClaim(channel, key);
@@ -1104,20 +1122,26 @@ export async function sponsorFinalClaim(
 			...(record && { sponsorCoins: 'first' as const })
 		}
 	);
-	const { tx } = attachFeeInputsToZeroFeeHtlcTx({
-		htlcTx: child,
-		htlcWitness: child.ins[0].witness,
-		walletInputs: inputs,
-		changeScript,
-		feeratePerVbyte: rateWith(inputs.length)
+	return orGiveBack(back, inputs, () => {
+		const { tx } = attachFeeInputsToZeroFeeHtlcTx({
+			htlcTx: child,
+			htlcWitness: child.ins[0].witness,
+			walletInputs: inputs,
+			changeScript,
+			feeratePerVbyte: rateWith(inputs.length)
+		});
+		wallet.recheck?.(inputs, child.ins[0]);
+		if (record)
+			for (const input of inputs) {
+				const prev = Transaction.fromBuffer(input.prevTx);
+				runtime.storage.finalSponsoredClaim(
+					channel,
+					prev.getId(),
+					prev.toHex()
+				);
+			}
+		const raw = runtime.storage.finalSponsoredClaim(channel, key, tx.toHex());
+		if (!raw) throw new Error('Could not retain signed final HTLC child');
+		return Transaction.fromBuffer(raw);
 	});
-	wallet.recheck?.(inputs, child.ins[0]);
-	if (record)
-		for (const input of inputs) {
-			const prev = Transaction.fromBuffer(input.prevTx);
-			runtime.storage.finalSponsoredClaim(channel, prev.getId(), prev.toHex());
-		}
-	const raw = runtime.storage.finalSponsoredClaim(channel, key, tx.toHex());
-	if (!raw) throw new Error('Could not retain signed final HTLC child');
-	return Transaction.fromBuffer(raw);
 }

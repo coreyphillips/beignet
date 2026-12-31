@@ -560,6 +560,34 @@ describe("Mainnet's rules: the way out of an asset channel while blocks are expe
 					}
 			}));
 
+		it('goes with a child one block later where the store could not keep it', () =>
+			withPaymentsSwitch(async () => {
+				// One coin for the claim, and two for its child.
+				const c = await start([9_000, 9_000, 9_000]);
+				const { R } = c;
+				say(c, 20);
+				c.server.floor = 40;
+				const store = c.store(R) as Any;
+				const write = store.finalSponsoredClaim.bind(store);
+				const { claim } = await refused(c, 'S', (at) => {
+					store.finalSponsoredClaim = (
+						id: string,
+						key: string,
+						raw?: string
+					): unknown => {
+						// From the refusal of the claim on.
+						if (raw !== undefined && c.spends(R, at).length)
+							throw new Error('the disk is full');
+						return write(id, key, raw);
+					};
+				});
+				store.finalSponsoredClaim = write;
+				expect(children(c, R, claim)).to.have.length(0);
+				await blocks(c, 1);
+				expect(children(c, R, claim)).to.have.length(1);
+				expect(pooled(c, R, claim)).to.equal(true);
+			}));
+
 		it('goes alone where the server takes one at a time, and has one child on record', () =>
 			withPaymentsSwitch(async () => {
 				const c = await start([60_000, 60_000, 60_000], { packages: false });

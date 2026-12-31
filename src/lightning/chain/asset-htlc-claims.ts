@@ -61,6 +61,7 @@ import {
 	assetHtlcChildKey,
 	assetHtlcRaiseDue,
 	CLAIM_RAISE_TEXTS,
+	orGiveBack,
 	paysAssetHtlcClaims,
 	raiseClaim,
 	waitsForEstimate,
@@ -248,6 +249,7 @@ export interface IProfileClaims {
 		| 'selectFeeBumpInputs'
 		| 'pledgeTransactionInputs'
 		| 'restoreFeeBumpInputs'
+		| 'releaseInputPledges'
 		| 'renewFinalOpeningPledges'
 	>;
 	/** The node's coin path calls under way, keyed `<channel>:<txid>:<index>` (v1.1 NIT-1). */
@@ -1004,36 +1006,44 @@ export function assetHtlcClaims(
 					} catch (e) {
 						throw wait(reason(e));
 					}
-					const funded = chosen.inputs.length
-						? fundAssetHtlcClaim(
-								template!,
-								chosen.inputs,
-								chosen.changeScript,
-								rateWith(chosen.inputs.length)
-						  )
-						: null;
-					if (!funded) throw wait(ASSET_HTLC_CLAIM_TEXTS.change);
-					try {
-						wallet.recheck?.(chosen.inputs, template!.ins[0]);
-					} catch (e) {
-						throw wait(reason(e));
-					}
-					// The coins' previous transactions first, so a restart can
-					// restore their signers; the first record of a key holds.
-					for (const input of chosen.inputs) {
-						const prev = Transaction.fromBuffer(input.prevTx);
-						storage.finalSponsoredClaim(id, prev.getId(), prev.toHex());
-					}
-					// Its input names the payment that the claim is for.
-					if (budget && source !== parent)
-						storage.finalSponsoredClaim(id, source.getId(), source.toHex());
-					const raw = storage.finalSponsoredClaim(
-						id,
-						assetHtlcSelectionKey(source.getId(), plain.outputIndex, gen),
-						funded.toHex()
-					)!;
-					selection = Transaction.fromBuffer(raw);
-					if (raw.equals(funded.toBuffer())) signers = chosen.inputs;
+					({ selection, signers } = orGiveBack(
+						mainnet && payments,
+						chosen.inputs,
+						() => {
+							const funded = chosen.inputs.length
+								? fundAssetHtlcClaim(
+										template!,
+										chosen.inputs,
+										chosen.changeScript,
+										rateWith(chosen.inputs.length)
+								  )
+								: null;
+							if (!funded) throw wait(ASSET_HTLC_CLAIM_TEXTS.change);
+							try {
+								wallet.recheck?.(chosen.inputs, template!.ins[0]);
+							} catch (e) {
+								throw wait(reason(e));
+							}
+							// The coins' previous transactions first, so a restart can
+							// restore their signers; the first record of a key holds.
+							for (const input of chosen.inputs) {
+								const prev = Transaction.fromBuffer(input.prevTx);
+								storage.finalSponsoredClaim(id, prev.getId(), prev.toHex());
+							}
+							// Its input names the payment that the claim is for.
+							if (budget && source !== parent)
+								storage.finalSponsoredClaim(id, source.getId(), source.toHex());
+							const raw = storage.finalSponsoredClaim(
+								id,
+								assetHtlcSelectionKey(source.getId(), plain.outputIndex, gen),
+								funded.toHex()
+							)!;
+							return {
+								selection: Transaction.fromBuffer(raw),
+								...(raw.equals(funded.toBuffer()) && { signers: chosen.inputs })
+							};
+						}
+					));
 				}
 				// 2.3 step 4: renewed at every call while the claim is due.
 				await renew(selection);
@@ -1323,7 +1333,8 @@ export function assetHtlcClaims(
 									template,
 									rateWith,
 									true,
-									keptKey(gen)
+									keptKey(gen),
+									mainnet && payments
 								);
 							} catch (e) {
 								throw wait(reason(e));
@@ -1563,6 +1574,7 @@ export function assetHtlcClaims(
 						most: (vsize: number): number =>
 							mostAtRate(budget.most(payment, outpoint), vsize)
 					}),
+					back: mainnet && payments,
 					atCap: (): void =>
 						payments!.report?.(raiseWait(ASSET_HTLC_CLAIM_TEXTS.atCap)),
 					keptCoins: true,
