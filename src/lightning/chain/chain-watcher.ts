@@ -1299,6 +1299,11 @@ export class ChainWatcher extends EventEmitter {
 		this.destinationScript = destinationScript;
 	}
 
+	/** Whether the last start has worked, or is under way, and no stop came. */
+	get running(): boolean {
+		return this.started;
+	}
+
 	/**
 	 * Start watching the blockchain. Subscribes to block headers.
 	 */
