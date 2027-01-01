@@ -142,7 +142,7 @@ function gapAfter(
 		}
 	);
 	const errors: string[] = [];
-	us.getChannelManager().on('error', (_id: Buffer, message: string) => {
+	us.getChannelManager().on('error', (_id: Buffer | null, message: string) => {
 		errors.push(message);
 	});
 
