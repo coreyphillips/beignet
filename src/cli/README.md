@@ -1043,7 +1043,7 @@ The table is generated from `BeignetNodeEvents` by `npm run docs:tables`. The SS
 | `log` | `(entry: { level: string; message: string; data?: Record<string, unknown>; timestamp: number })` | no | A structured log entry at or above the logLevel option. |
 | `backup:completed` | `(data: { path: string; timestamp: number })` | no | A scheduled database backup (backupPath) was written. |
 | `backup:failed` | `(data: { path: string; error: string; timestamp: number })` | no | A scheduled database backup (backupPath) failed. |
-| `electrum:failover` | `(data: { from: { host: string; port: number }; to: { host: string; port: number }; timestamp: number })` | no | The wallet reconnected to the next of electrumServers after the current one failed. |
+| `electrum:failover` | `(data: { from: { host: string; port: number }; to: { host: string; port: number }; timestamp: number })` | no | The wallet moved to the next of its servers, electrumHost or one of electrumServers, after the current one failed. |
 | `recovery:durable` | `(data: { through: string })` | yes | Recovery Protocol (docs/RECOVERY-PROTOCOL.md section 8): the journal is durable through this frame sequence. |
 | `recovery:fenced` | `(data: { supersededBy: { epoch: string; writerPublicKey: string; sequence: string; frameHash: string } \| null })` | yes | A newer writer epoch owns this recovery namespace: this device must not send another channel message. supersededBy is the superseding writer's guardian state when the barrier saw one. |
 | `recovery:backfill-lost` | `(data: { detail: string })` | yes | The journal was compacted past frames a guardian had not yet received, so that guardian cannot be backfilled. |

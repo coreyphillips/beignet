@@ -4252,19 +4252,31 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 		// 5b. Wire Electrum failover if multiple servers configured
 		if (opts.electrumServers && opts.electrumServers.length > 1) {
-			let currentServerIndex = 0;
-			const servers = opts.electrumServers;
+			const listed = opts.electrumServers;
+			// The one that the wallet begins with is among them, also where the
+			// list leaves it out.
+			const at = listed.findIndex(
+				({ host, port }) => host === rawElectrumHost && port === electrumPort
+			);
+			const servers =
+				at < 0
+					? [
+							{ host: electrumHost, port: electrumPort, tls: electrumTls },
+							...listed
+					  ]
+					: listed;
+			let currentServerIndex = Math.max(at, 0);
 			electrumBackend.onFailoverNeeded = async (): Promise<void> => {
 				if (this._failoverInProgress) return;
 				this._failoverInProgress = true;
 				const startIndex = currentServerIndex;
 				try {
-					for (let i = 0; i < servers.length - 1; i++) {
+					// Last comes the server that it began with: where no other
+					// answers, that one may do so again by then.
+					for (let i = 0; i < servers.length; i++) {
+						if (this.destroyed) return;
 						const oldIndex = currentServerIndex;
 						currentServerIndex = (currentServerIndex + 1) % servers.length;
-						if (currentServerIndex === startIndex) {
-							currentServerIndex = (currentServerIndex + 1) % servers.length;
-						}
 						const oldServer = servers[oldIndex];
 						const newServer = servers[currentServerIndex];
 						this.log('warn', 'Electrum failover triggered', {
@@ -4282,6 +4294,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 							if (result.isErr()) continue;
 							electrumBackend.setElectrum(this.wallet.electrum);
 							await electrumBackend.resubscribeAll();
+							if (currentServerIndex === startIndex) {
+								this.log('info', 'The Electrum server answers again', {
+									server: `${newServer.host}:${newServer.port}`
+								});
+								return;
+							}
 							this.emit('electrum:failover', {
 								from: { host: oldServer.host, port: oldServer.port },
 								to: { host: newServer.host, port: newServer.port },

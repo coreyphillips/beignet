@@ -2290,7 +2290,7 @@ export interface BeignetNodeEvents {
 		error: string;
 		timestamp: number;
 	}) => void;
-	/** The wallet reconnected to the next of electrumServers after the current one failed. */
+	/** The wallet moved to the next of its servers, electrumHost or one of electrumServers, after the current one failed. */
 	'electrum:failover': (data: {
 		from: { host: string; port: number };
 		to: { host: string; port: number };

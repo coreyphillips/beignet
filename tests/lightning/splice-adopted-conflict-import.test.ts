@@ -1837,7 +1837,7 @@ describe('An adopted zero-conf splice that can never confirm: the import of the 
 			ok: false,
 			error:
 				IMPORT +
-				'the chain watcher did not start in this run, so no funding watch was read; restart the node once Electrum answers',
+				'the chain watcher did not start in this run, so no funding watch was read; try again once Electrum answers',
 			code: 'FUNDINGS_UNREAD'
 		});
 		unread.destroy();

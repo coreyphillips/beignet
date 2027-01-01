@@ -1021,6 +1021,16 @@ const PAYMENT_RESOLUTION_POLL_MS = 250;
  */
 const RESTORED_FUNDINGS_READ_WAIT_MS = 60_000;
 /**
+ * A start of the chain watcher that failed is made again after the first of
+ * these, then after twice as long each time, up to the second. While the
+ * wallet is on no server the node only looks, at the first's pace, and each
+ * CHAIN_WATCHER_LOOKS_PER_FAILURE looks count as one failure of the server:
+ * as often as the reconnect monitor counts one.
+ */
+const CHAIN_WATCHER_RESTART_MS = 5_000;
+const CHAIN_WATCHER_RESTART_MAX_MS = 60_000;
+const CHAIN_WATCHER_LOOKS_PER_FAILURE = 6;
+/**
  * How long the held-HTLC sweep waits for the swap provider's per-block
  * chain look before running anyway (#737 audit): long enough for an
  * Electrum round trip, short against an 18-block margin.
@@ -2272,18 +2282,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private chainStartupGeneration = 0;
 	/**
-	 * With a chain watcher: settles once the constructor's start of it has
-	 * ended, restoreChainWatches included, however it ended. The restore's
-	 * commitment CPFP re-arm waits for it.
+	 * With a chain watcher: settles once the start of it that is under way
+	 * has ended, restoreChainWatches included, however it ended. The
+	 * restore's commitment CPFP re-arm waits for the constructor's.
 	 */
 	private restoredFundingsRead: Promise<void> | undefined;
 	private settleRestoredFundingsRead: () => void = (): void => undefined;
 	/**
-	 * The constructor's start of the chain watcher failed: no restored
-	 * funding watch was armed or read in this run, and none will be (issue
-	 * #2248, d).
+	 * The starts of the chain watcher that failed since one worked. While there
+	 * are any, no restored funding watch was armed or read in this run yet
+	 * (issue #2248, d).
 	 */
-	private _chainWatcherStartFailed = false;
+	private chainWatcherFailures = 0;
+	/** The starts under way: the node's own, and those made by hand. */
+	private chainWatcherStarts = 0;
+	/** The next start after one that failed (restartChainWatcherLater). */
+	private chainWatcherRestart: ReturnType<typeof setTimeout> | null = null;
+	/** The restore's commitment CPFP re-arm, while it waits for that start. */
+	private rearmOnceStarted?: () => void;
 	/** Waits on restoredFundingsRead to end at destroy (awaitRestoredFundingsRead). */
 	private _restoredReadStops = new Set<() => void>();
 	private missionControlTimer: ReturnType<typeof setInterval> | null = null;
@@ -3886,9 +3902,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					this.resolveForceCloseFeeRatePerVbyte()
 			});
 			this.wireChainWatcherEvents();
-			this.restoredFundingsRead = new Promise<void>((resolve) => {
-				this.settleRestoredFundingsRead = resolve;
-			});
+			this.awaitRestoredFundings();
 		}
 
 		this.wireChannelManagerEvents();
@@ -4387,25 +4401,107 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		// Auto-start chain watcher if backend was provided
-		if (this.chainWatcher) {
-			void this.startChainWatcher()
-				.catch((err) => {
-					this._chainWatcherStartFailed = true;
-					this.emit('node:error', {
-						code: 'CHAIN_WATCHER_START_FAILED',
-						message: (err as Error).message,
-						timestamp: Date.now()
+		if (this.chainWatcher) this.autoStartChainWatcher();
+	}
+
+	/**
+	 * Starts the chain watcher for this run, and again after a start that
+	 * failed, until one works or the node ends. Without it the node hears of
+	 * no block: it sees no funding confirm, no channel closed on chain and no
+	 * payment run out of time.
+	 */
+	private autoStartChainWatcher(): void {
+		const started = this.startChainWatcher();
+		const generation = this.chainStartupGeneration;
+		void started
+			.catch((err) => {
+				// With a watcher that runs, a later step has failed.
+				const runs = this.chainWatcher?.state === 'running';
+				const failures = runs ? 0 : ++this.chainWatcherFailures;
+				if (!runs) this.restartChainWatcherLater();
+				const message = (err as Error).message;
+				// Said once; what follows is in the log.
+				if (failures > 1) {
+					this.emitStructuredLog('chain', 'watcher_start_failed', {
+						failures,
+						error: message
 					});
-				})
-				// Watches armed, or never to be by this start: the restore's
-				// commitment CPFP re-arm waits no longer, and neither does a
-				// reestablish held for a first read that never started (issue
-				// #2248).
-				.then(() => {
-					this.releaseAdoptedFirstReadHolds();
-					this.settleRestoredFundingsRead();
+					return;
+				}
+				this.emit('node:error', {
+					code: 'CHAIN_WATCHER_START_FAILED',
+					message,
+					timestamp: Date.now()
 				});
-		}
+			})
+			// Watches armed, or not by this start: the restore's commitment
+			// CPFP re-arm waits no longer, and neither does a reestablish held
+			// for a first read that never started (issue #2248).
+			.then(() => {
+				this.releaseAdoptedFirstReadHolds();
+				this.settleRestoredFundingsRead();
+				// A start made by hand took this one over, and can still fail.
+				if (
+					generation !== this.chainStartupGeneration &&
+					!this.chainWatcherRestart
+				)
+					this.restartChainWatcherLater(1);
+			});
+	}
+
+	/** The next start of the chain watcher after one that failed. */
+	private restartChainWatcherLater(looks = 0): void {
+		if (this._destroyed) return;
+		const backend = this._chainBackend as ElectrumBackend | null;
+		if (!looks) backend?.noteFailure?.();
+		this.chainWatcherRestart = setTimeout(
+			() => {
+				this.chainWatcherRestart = null;
+				const state = this.chainWatcher?.state;
+				// A start made by hand has worked.
+				if (this._destroyed || state === 'running') return;
+				// One is under way, and can fail as well.
+				if (state === 'starting') {
+					this.restartChainWatcherLater(looks + 1);
+					return;
+				}
+				// Without a connection there is nothing to ask, and the wallet's
+				// client would dial a server that nobody chose. The wallet
+				// connects again by itself.
+				if (backend?.isConnected?.() === false) {
+					if ((looks + 1) % CHAIN_WATCHER_LOOKS_PER_FAILURE === 0) {
+						backend.noteFailure?.();
+					}
+					this.restartChainWatcherLater(looks + 1);
+					return;
+				}
+				this.awaitRestoredFundings();
+				this.autoStartChainWatcher();
+			},
+			looks
+				? CHAIN_WATCHER_RESTART_MS
+				: Math.min(
+						CHAIN_WATCHER_RESTART_MS * 2 ** (this.chainWatcherFailures - 1),
+						CHAIN_WATCHER_RESTART_MAX_MS
+				  )
+		);
+		this.chainWatcherRestart.unref?.();
+	}
+
+	/** A start of the chain watcher has worked after some that failed. */
+	private chainWatcherStartedLate(): void {
+		const failures = this.chainWatcherFailures;
+		this.chainWatcherFailures = 0;
+		this.rearmOnceStarted?.();
+		this.rearmOnceStarted = undefined;
+		this.emitStructuredLog('chain', 'watcher_started_late', { failures });
+	}
+
+	/** Has restoredFundingsRead wait for the start that comes. */
+	private awaitRestoredFundings(): void {
+		this.restoredFundingsRead = new Promise<void>((resolve) => {
+			this.settleRestoredFundingsRead = resolve;
+		});
 	}
 
 	// ─────────────── Storage Restore ───────────────
@@ -5072,6 +5168,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// was away still reads unconfirmed.
 			const rearmAllCommitmentCpfp = (): void => {
 				this.afterRestoredFundingsRead(() => {
+					// Still unread: it waits for the start that works.
+					if (
+						this.chainWatcherFailures &&
+						this.chainWatcher?.state !== 'running'
+					) {
+						this.rearmOnceStarted = rearmAllCommitmentCpfp;
+						return;
+					}
 					for (const { channelId: monitorChannelId } of monitors) {
 						this.channelManager.rearmCommitmentCpfp(
 							Buffer.from(monitorChannelId, 'hex'),
@@ -13756,8 +13860,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * afterRestoredFundingsRead for a caller that has to answer (issue
 	 * #2248, d): `'read'` once the restored funding watches have read, at
-	 * once without a chain watcher; `'unread'` when the chain watcher's start
-	 * in this run failed, so nothing was or will be read; `'timedOut'` when
+	 * once without a chain watcher; `'unread'` when the chain watcher's last
+	 * start failed, so nothing was read in this run yet; `'timedOut'` when
 	 * the same wait ran out before the reads settled; `'stopped'` when the
 	 * node is destroyed first.
 	 */
@@ -13778,17 +13882,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.afterRestoredFundingsRead(() => {
 				this._restoredReadStops.delete(stop);
 				resolve(
-					this._chainWatcherStartFailed
-						? 'unread'
-						: settled
-						? 'read'
-						: 'timedOut'
+					this.chainWatcherFailures ? 'unread' : settled ? 'read' : 'timedOut'
 				);
 			});
 		});
 	}
 
 	async startChainWatcher(): Promise<void> {
+		this.chainWatcherStarts++;
+		try {
+			await this.startChainWatcherInner();
+		} finally {
+			// Of several at once, the last to end has the restored fundings read.
+			if (
+				!--this.chainWatcherStarts &&
+				this.chainWatcherFailures &&
+				this.chainWatcher?.state === 'running'
+			)
+				this.chainWatcherStartedLate();
+		}
+	}
+
+	private async startChainWatcherInner(): Promise<void> {
 		const generation = ++this.chainStartupGeneration;
 		// Bring up the watchtower client alongside on-chain monitoring: restore the
 		// persisted backlog and connect to towers (no-op when none configured).
@@ -13819,10 +13934,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// Guarded, because everything after it is startup work that is
 			// retried nowhere: the pending funding and splice rebroadcast
 			// sweeps, and the Electrum reconnect monitor whose onResubscribed
-			// hook is what re-scans every watch after a drop. The only caller of
-			// startChainWatcher is the constructor's auto-start, which reports
-			// and gives up. Individual watches already isolate their own
-			// failures; this catches whatever a future one forgets to.
+			// hook is what re-scans every watch after a drop. The auto-start
+			// comes back only for a watcher that did not start, and this one
+			// has. Individual watches already isolate their own failures; this
+			// catches whatever a future one forgets to.
 			try {
 				await this.restoreChainWatches(generation);
 			} catch (err) {
@@ -14827,6 +14942,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			cleanup();
 		}
 		this._activeWaitCleanups.clear();
+		if (this.chainWatcherRestart) {
+			clearTimeout(this.chainWatcherRestart);
+			this.chainWatcherRestart = null;
+		}
 		if (
 			this._chainBackend &&
 			typeof (this._chainBackend as ElectrumBackend).stopReconnectMonitor ===
@@ -17171,7 +17290,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (read === 'unread') {
 			return {
 				ok: false,
-				error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the chain watcher did not start in this run, so no funding watch was read; restart the node once Electrum answers`,
+				error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the chain watcher did not start in this run, so no funding watch was read; try again once Electrum answers`,
 				code: 'FUNDINGS_UNREAD'
 			};
 		}

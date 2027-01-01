@@ -1221,6 +1221,11 @@ export class ChainWatcher extends EventEmitter {
 	 */
 	private lifecycleGeneration = 0;
 	/**
+	 * Bumped by stop() alone. What was handed to the server, or waits to be,
+	 * outlives a start that failed, and only a stop() ends it.
+	 */
+	private stops = 0;
+	/**
 	 * Whether the watcher will accept NEW chain work. True from construction, so
 	 * registration on a watcher that has never been started keeps working, false
 	 * from an explicit stop() until the next start().
@@ -1299,6 +1304,12 @@ export class ChainWatcher extends EventEmitter {
 		this.destinationScript = destinationScript;
 	}
 
+	/** `starting` until the server has answered; after a refusal, `stopped`. */
+	get state(): 'stopped' | 'starting' | 'running' {
+		if (!this.started) return 'stopped';
+		return this._recheckTimer ? 'running' : 'starting';
+	}
+
 	/**
 	 * Start watching the blockchain. Subscribes to block headers.
 	 */
@@ -1327,10 +1338,12 @@ export class ChainWatcher extends EventEmitter {
 				// A watcher with no header subscription and no recheck timer would
 				// accept watches it can never check, so it stops accepting work
 				// until a start() succeeds. The throw is the loud half of this.
+				// What the ChannelManager sends meanwhile, a commitment for one,
+				// it asks for once: that waits for the next start's first header.
 				this.started = false;
 				this.acceptingWork = false;
 				++this.lifecycleGeneration;
-				this.unwireChannelManagerEvents();
+				this.unwireWatchEvents();
 			}
 			throw err;
 		}
@@ -1469,6 +1482,7 @@ export class ChainWatcher extends EventEmitter {
 		// Retires every in-flight operation: anything that resolves from here on
 		// sees a generation it does not own and returns without acting.
 		++this.lifecycleGeneration;
+		++this.stops;
 		if (this._recheckTimer) {
 			clearInterval(this._recheckTimer);
 			this._recheckTimer = null;
@@ -2488,12 +2502,12 @@ export class ChainWatcher extends EventEmitter {
 	 * Broadcast a transaction via the chain backend.
 	 */
 	async broadcastTransaction(rawTx: Buffer): Promise<string> {
-		const generation = this.lifecycleGeneration;
+		const { stops } = this;
 		const txid = await this.backend.broadcastTransaction(rawTx.toString('hex'));
 		// The txid still goes back to the caller; only the event is suppressed,
 		// so a stop() mid-broadcast does not announce a success to consumers that
 		// have already torn down.
-		if (this.isCurrentGeneration(generation)) {
+		if (this.stops === stops) {
 			this.broadcastSucceeded(txid, rawTx);
 		}
 		return txid;
@@ -2654,20 +2668,22 @@ export class ChainWatcher extends EventEmitter {
 			const txid = bitcoin.Transaction.fromBuffer(tx).getId();
 			// A transaction that was given up and is offered again counts again.
 			this.voidBroadcasts.delete(txid);
+			// The last start failed: the next one's first header sends it.
+			if (!this.acceptingWork) return this.queueBroadcast(txid, tx);
 			this.sentAtTip.add(txid);
 			watched = this.finalFundingOf(tx);
 			if (this.exitSent(watched, txid)) exit = txid;
 		} catch {
 			// Not a decodable transaction: the failure path below says so.
 		}
-		const generation = this.lifecycleGeneration;
+		const { stops } = this;
 		const taken = (): void => {
 			if (exit) this.takenExits.add(exit);
 		};
 		this.broadcastTransaction(tx).then(taken, async (err) => {
 			// A rejection that lands after teardown must not repopulate the retry
 			// queue of a watcher that is no longer retrying anything.
-			if (!this.isCurrentGeneration(generation)) return;
+			if (this.stops !== stops) return;
 			// Guard the decode so a malformed payload is logged and dropped
 			// rather than throwing an unhandled rejection inside this catch
 			// handler (which would crash the process).
@@ -2686,29 +2702,31 @@ export class ChainWatcher extends EventEmitter {
 				return;
 			}
 			if (exit && (await this.sendWithChild(watched!, tx, err))) return taken();
-			if (!this.isCurrentGeneration(generation)) return;
+			if (this.stops !== stops) return;
 			// What a final channel sends at each tip is not queued.
 			const final = txidHex !== undefined ? this.finalFundingOf(tx) : undefined;
 			if (final && !this.tellFinalRefusal(final, tx, err)) return;
-			// Queue for retry on next block, deduped by txid.
-			if (
-				!final &&
-				txidHex !== undefined &&
-				!this.voidBroadcasts.has(txidHex) &&
-				!this.failedBroadcasts.some((fb) => fb.txidHex === txidHex)
-			) {
-				this.failedBroadcasts.push({
-					rawTx: Buffer.from(tx),
-					txidHex,
-					retryCount: 0
-				});
-			}
+			if (!final && txidHex !== undefined) this.queueBroadcast(txidHex, tx);
 			// The txid rides as a second argument (issue #1062) so the node
 			// can say which transaction, and whose channel, the failure is
 			// about. Undefined when the payload did not decode.
 			this.emit('broadcast:failure', err, txidHex);
 		});
 	};
+
+	/** Has the next block send this, unless it was given up or waits already. */
+	private queueBroadcast(txidHex: string, tx: Buffer): void {
+		if (
+			this.voidBroadcasts.has(txidHex) ||
+			this.failedBroadcasts.some((fb) => fb.txidHex === txidHex)
+		)
+			return;
+		this.failedBroadcasts.push({
+			rawTx: Buffer.from(tx),
+			txidHex,
+			retryCount: 0
+		});
+	}
 
 	/**
 	 * Under mainnet's rules, the watched final funding that `raw` creates or
@@ -2942,9 +2960,14 @@ export class ChainWatcher extends EventEmitter {
 	}
 
 	private unwireChannelManagerEvents(): void {
-		this.channelManager.off('watch:funding', this.onWatchFunding);
+		this.unwireWatchEvents();
 		this.channelManager.off('broadcast:tx', this.onBroadcastTx);
 		this.channelManager.off('broadcast:void', this.onBroadcastVoid);
+	}
+
+	/** What a watcher without blocks cannot do: watch, and read a spend. */
+	private unwireWatchEvents(): void {
+		this.channelManager.off('watch:funding', this.onWatchFunding);
 		this.channelManager.off('watch:output', this.onWatchOutput);
 		this.channelManager.setSpendCheck?.(undefined);
 	}
@@ -3097,9 +3120,12 @@ export class ChainWatcher extends EventEmitter {
 
 		// Retry failed broadcasts
 		if (this.failedBroadcasts.length > 0) {
+			const { stops } = this;
 			const pendingBroadcasts = [...this.failedBroadcasts];
 			this.failedBroadcasts = [];
 			for (const fb of pendingBroadcasts) {
+				// Queued before its watch was armed: the channel sends it.
+				if (this.finalFundingOf(fb.rawTx)) continue;
 				fb.retryCount++;
 				if (fb.retryCount > MAX_BROADCAST_RETRIES) {
 					// The txid as a second argument (issue #1062): the node
@@ -3117,7 +3143,7 @@ export class ChainWatcher extends EventEmitter {
 				this.broadcastTransaction(fb.rawTx).catch((err) => {
 					// A rejection landing after teardown must not repopulate the
 					// queue stop() just cleared, or the next start retries it.
-					if (!this.isCurrentGeneration(generation)) return;
+					if (this.stops !== stops) return;
 					// Mined or in the mempool by now: done, as on a success.
 					if (this.isDuplicateRejection(err)) {
 						this.broadcastSucceeded(fb.txidHex, fb.rawTx);

@@ -1017,6 +1017,7 @@ method chain.ChainWatcher.removeWatchedFunding(channelId: Buffer): boolean
 method chain.ChainWatcher.setDestinationScript(destinationScript: Buffer): void
 method chain.ChainWatcher.spliceInputWatchesFor(channelId: Buffer): Array<{ spliceTxid: string; inputIndex: number; txid: string; vout: number; adopted?: true; }>
 method chain.ChainWatcher.start(): Promise<void>
+get chain.ChainWatcher.state(): 'stopped' | 'starting' | 'running'
 method chain.ChainWatcher.stop(): void
 method chain.ChainWatcher.unwatchPreSpliceSpend(channelId: Buffer, txid: string, outputIndex: number): boolean
 method chain.ChainWatcher.unwatchSpliceInputs(channelId: Buffer, spliceTxidDisplayHex?: string): void
@@ -1047,8 +1048,10 @@ method chain.ElectrumBackend.getConsecutiveFailures(): number
 method chain.ElectrumBackend.getScriptHashHistory(scriptHash: string): Promise<Array<{ txid: string; height: number; }>>
 method chain.ElectrumBackend.getTransaction(txid: string): Promise<Buffer>
 method chain.ElectrumBackend.getTransactionMerkleProof(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
+method chain.ElectrumBackend.isConnected(): boolean
 method chain.ElectrumBackend.lastEstimate(targetBlocks: number): chain.IFeeEstimate | null
 method chain.ElectrumBackend.listUnspent(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
+method chain.ElectrumBackend.noteFailure(): void
 method chain.ElectrumBackend.notifyNewBlock(height: number): void
 property chain.ElectrumBackend.onFailoverNeeded: ((consecutiveFailures: number) => void | Promise<void>) | null
 property chain.ElectrumBackend.onResubscribed: (() => void) | null

@@ -231,6 +231,28 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	}
 
 	/**
+	 * Counts one failure of the server, and asks for another one from the
+	 * threshold on. The reconnect monitor does so for a watcher that runs, and
+	 * the node for one that could not start. A wallet that was stopped has no
+	 * server to fail, and a failover would connect it again.
+	 */
+	noteFailure(): void {
+		if (this.electrum.isDisconnected) return;
+		this._consecutiveFailures++;
+		if (
+			this._consecutiveFailures >= this.failoverThreshold &&
+			this.onFailoverNeeded
+		) {
+			void this.onFailoverNeeded(this._consecutiveFailures);
+		}
+	}
+
+	/** Whether the wallet is on a server that it chose. Never dials. */
+	isConnected(): boolean {
+		return this.electrum.connectedServer !== '';
+	}
+
+	/**
 	 * Race a promise against a timeout. Rejects with a descriptive error if timeout fires.
 	 * The timeout timer is cleaned up in .finally() to prevent timer leaks.
 	 */
@@ -385,6 +407,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	 */
 	startReconnectMonitor(intervalMs = 30_000): void {
 		this.stopReconnectMonitor();
+		// It counts from the start that brought it here, not the ones before.
+		this._consecutiveFailures = 0;
 		const tick = async (): Promise<void> => {
 			// A stopped Electrum instance refuses every subscribe by design, and
 			// that refusal is not a server fault: counted, it drives
@@ -415,26 +439,14 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 					// the ping was in flight is what produced this error, not
 					// the server.
 					if (this.electrum.isDisconnected) return;
-					this._consecutiveFailures++;
-					if (
-						this._consecutiveFailures >= this.failoverThreshold &&
-						this.onFailoverNeeded
-					) {
-						void this.onFailoverNeeded(this._consecutiveFailures);
-					}
+					this.noteFailure();
 					await this.resubscribeAll();
 				} else {
 					this._consecutiveFailures = 0;
 				}
 			} catch {
 				if (this.electrum.isDisconnected) return;
-				this._consecutiveFailures++;
-				if (
-					this._consecutiveFailures >= this.failoverThreshold &&
-					this.onFailoverNeeded
-				) {
-					void this.onFailoverNeeded(this._consecutiveFailures);
-				}
+				this.noteFailure();
 				try {
 					await this.resubscribeAll();
 				} catch {
