@@ -27,6 +27,43 @@ import {
 import { LightningNode } from '../../../src/lightning/node/lightning-node';
 import { SpliceState } from '../../../src/lightning/channel/splice';
 
+/** Follows a splice until both sides have the transaction to sign, or until it ends. */
+async function reachesSignatures(
+	node: LightningNode,
+	channelId: Buffer
+): Promise<boolean> {
+	// Poll the splice session as it advances:
+	//   splice_init sent -> AWAITING_ACK
+	//   splice_ack from CLN -> TX_NEGOTIATION
+	//   our tx_add_input/output + both tx_complete -> AWAITING_TX_SIGNATURES
+	// The session is created only once quiescence completes over the real
+	// wire (spliceOut is fire-and-forget), and against a fast CLN the
+	// intermediate states can flash by between polls: so poll tightly,
+	// tolerate a missing session while quiescence is in flight, and treat
+	// any at-or-past-signatures state as proof the ack + negotiation
+	// happened.
+	let sawSession = false;
+	const deadline = Date.now() + 90_000;
+	while (Date.now() < deadline) {
+		const state = node
+			.getChannelManager()
+			.getChannel(channelId)
+			?.getSpliceSession()
+			?.getState();
+		if (state !== undefined) sawSession = true;
+		if (
+			state === SpliceState.AWAITING_TX_SIGNATURES ||
+			state === SpliceState.AWAITING_SPLICE_LOCKED ||
+			state === SpliceState.COMPLETE
+		)
+			return true;
+		if (state === SpliceState.ABORTED || (sawSession && state === undefined))
+			return false;
+		await sleep(200);
+	}
+	return false;
+}
+
 describe('Interop: Beignet ↔ CLN splice handshake (regtest)', function () {
 	this.timeout(180_000);
 
@@ -111,51 +148,53 @@ describe('Interop: Beignet ↔ CLN splice handshake (regtest)', function () {
 			true
 		);
 
-		// Poll the splice session as it advances:
-		//   splice_init sent -> AWAITING_ACK
-		//   splice_ack from CLN -> TX_NEGOTIATION
-		//   our tx_add_input/output + both tx_complete -> AWAITING_TX_SIGNATURES
-		// The session is created only once quiescence completes over the real
-		// wire (spliceOut is fire-and-forget), and against a fast CLN the
-		// intermediate states can flash by between polls — so poll tightly,
-		// tolerate a missing session while quiescence is in flight, and treat
-		// any at-or-past-signatures state as proof the ack + negotiation
-		// happened.
-		let sawTxNegotiation = false;
-		let reachedTxSigs = false;
-		let sawSession = false;
-		const deadline = Date.now() + 90_000;
-		while (Date.now() < deadline) {
-			const session = cm.getChannel(channelId)?.getSpliceSession();
-			const state = session?.getState();
-			if (state !== undefined) sawSession = true;
-			if (state === SpliceState.TX_NEGOTIATION) sawTxNegotiation = true;
-			if (
-				state === SpliceState.AWAITING_TX_SIGNATURES ||
-				state === SpliceState.AWAITING_SPLICE_LOCKED ||
-				state === SpliceState.COMPLETE
-			) {
-				reachedTxSigs = true;
-				break;
-			}
-			if (
-				state === SpliceState.ABORTED ||
-				(sawSession && state === undefined)
-			) {
-				break;
-			}
-			await sleep(200);
-		}
-
-		// The interactive-tx negotiation (shared input + outputs + tx_complete)
-		// completed with CLN — which implies splice_init/splice_ack succeeded
-		// even when the transient TX_NEGOTIATION state fell between polls (so
-		// we no longer assert sawTxNegotiation directly; reaching tx_signatures
-		// is strictly stronger).
-		void sawTxNegotiation;
 		expect(
-			reachedTxSigs,
+			await reachesSignatures(node, channelId),
 			'interactive-tx negotiation completed with CLN (AWAITING_TX_SIGNATURES)'
 		).to.equal(true);
+	});
+
+	it('a splice asked for before CLN has signed for our last settled payment starts', async function () {
+		if (skipAll) this.skip();
+
+		const setup = await setupClnChannel(
+			cln,
+			clnPubkey,
+			213,
+			500_000,
+			200_000_000
+		);
+		node = setup.node;
+		const own = node;
+		const channelId = setup.channelId;
+		const channel = own.getChannelManager().getChannel(channelId)!;
+
+		// CLN signs 10 ms after its revoke_and_ack. In between our removal is
+		// still on our own commitment, and CLN disconnects when it gets a stfu
+		// (issue #2489).
+		let asked: ReturnType<LightningNode['spliceOut']> | undefined;
+		const revoked = channel.handleRevokeAndAck.bind(channel);
+		channel.handleRevokeAndAck = (msg): ReturnType<typeof revoked> => {
+			const actions = revoked(msg);
+			if (!asked && channel.getFullState().signedLocalRemovals?.length)
+				setImmediate(() => {
+					asked = own.spliceOut(channelId, 50_000n, 3000);
+				});
+			return actions;
+		};
+		let dropped = false;
+		own.on('peer:disconnect', () => (dropped = true));
+
+		const invoice = own.createInvoice({
+			amountMsat: 20_000_000n,
+			description: 'settled right before a splice'
+		});
+		await cln.pay(invoice.bolt11);
+		const reached = await reachesSignatures(own, channelId);
+		expect(asked?.ok, asked?.error ?? 'the splice was asked for').to.equal(
+			true
+		);
+		expect(dropped, 'CLN stayed connected').to.equal(false);
+		expect(reached, 'the splice went on to its signatures').to.equal(true);
 	});
 });
