@@ -1,7 +1,6 @@
 import type { BIP32Interface } from 'bip32';
 import { Transaction } from 'bitcoinjs-lib';
 import { validateFinalSpliceExit } from '../channel/final-splice-exits';
-import { buildFinalCommitmentView } from '../channel/final-opening-commitment';
 import type { IFinalFundingReference } from '../channel/final-splice-candidate';
 import type { IFinalSpliceAttempt } from '../channel/final-splice-state';
 import {
@@ -29,6 +28,7 @@ import {
 	type IFinalLedgerState,
 	type IFinalUpdateContext
 } from './final-channel-updates';
+import { deriveCommitment } from './final-commitment-memo';
 
 export interface IFundingLedger {
 	ctx: IFinalUpdateContext;
@@ -78,7 +78,8 @@ function startSpliceView(
 		localBalanceMsat: BigInt(funds.local),
 		remoteBalanceMsat: BigInt(funds.peer)
 	};
-	const local = buildFinalCommitmentView(
+	const derive = ctx.derive ?? deriveCommitment;
+	const local = derive(
 		ctx.candidate,
 		snapshot.terms,
 		'local',
@@ -90,11 +91,11 @@ function startSpliceView(
 		contextType(ctx)
 	);
 	validateFinalSpliceExit(
-		{ expected: local.tx, signed: Transaction.fromHex(c.localExit) },
+		{ expected: local, signed: Transaction.fromHex(c.localExit) },
 		Transaction.fromHex(c.funding.fundingTxHex),
 		c.funding.fundingOutputIndex
 	);
-	const remote = buildFinalCommitmentView(
+	const remote = derive(
 		ctx.candidate,
 		snapshot.terms,
 		'remote',
@@ -116,7 +117,7 @@ function startSpliceView(
 	};
 	state.remote = {
 		...state.remote,
-		tx: remote.tx.toHex(),
+		tx: remote.toHex(),
 		signed: c.ourCommitment,
 		funds,
 		nextNonce: { pub: c.peerNextNonce }

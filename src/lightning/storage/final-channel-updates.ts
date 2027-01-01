@@ -43,6 +43,10 @@ import type {
 	IFinalChannelTypeRecord,
 	IFinalPlainSeed
 } from './final-channel-type';
+import {
+	deriveCommitment,
+	type DeriveCommitment
+} from './final-commitment-memo';
 import { readyKeys } from './final-opening-ready';
 import {
 	finalChannelKeys,
@@ -146,6 +150,8 @@ export interface IFinalUpdateContext {
 	recordStateNumber?: number;
 	/** Whether the wallet is under mainnet's rules, where an opener keeps room for its fee. */
 	mainnetRules?: boolean;
+	/** The store's own, which keeps what it derived (issue #2488). */
+	derive?: DeriveCommitment;
 }
 
 /** The type the builders and the signer take for a context, when a record set it. */
@@ -297,7 +303,8 @@ function applyFunds(base: Funds, updates: readonly WireUpdate[]): Funds {
 
 export function initialFinalLedger(
 	c: IFinalOpeningCandidate,
-	s: IFinalOpeningNonces
+	s: IFinalOpeningNonces,
+	derive: DeriveCommitment = deriveCommitment
 ): IFinalLedgerState {
 	if (
 		!s.session?.updateLimits ||
@@ -327,7 +334,7 @@ export function initialFinalLedger(
 		const point = basepoints.firstPerCommitmentPoint;
 		const tx = local
 			? s.signing!.exit!
-			: buildFinalCommitmentView(
+			: derive(
 					c,
 					s.session!.terms,
 					'remote',
@@ -338,7 +345,7 @@ export function initialFinalLedger(
 						remoteBalanceMsat: BigInt(locked.peer)
 					},
 					[]
-			  ).tx.toHex();
+			  ).toHex();
 		return {
 			height: 0,
 			point,
@@ -1333,7 +1340,8 @@ export function finalResolutionStates(
 ) {
 	// A seeded ledger starts at its record's state number, with no opening view.
 	let remote =
-		s.initialRemote ?? initialFinalLedger(ctx.candidate, ctx.nonces).remote;
+		s.initialRemote ??
+		initialFinalLedger(ctx.candidate, ctx.nonces, ctx.derive).remote;
 	const revoked: ReturnType<typeof resolutionView>[] = [];
 	const preimages = new Map<string, Buffer>();
 	for (const entry of history) {
