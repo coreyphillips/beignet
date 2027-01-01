@@ -3921,7 +3921,9 @@ export function resolveRevokedCommitmentOutputs(
 	paymentPrivkey: Buffer,
 	network: bitcoin.Network = bitcoin.networks.bitcoin,
 	currentHeight?: number,
-	claimedOutputIndices?: ClaimedOutputIndices
+	claimedOutputIndices?: ClaimedOutputIndices,
+	/** Each output gets a penalty of its own. */
+	apart?: boolean
 ): IResolvedOutput[] {
 	if (!state.remoteBasepoints) return [];
 
@@ -3937,7 +3939,8 @@ export function resolveRevokedCommitmentOutputs(
 			paymentPrivkey,
 			network,
 			currentHeight,
-			claimedOutputIndices
+			claimedOutputIndices,
+			apart
 		);
 	}
 
@@ -4222,10 +4225,10 @@ export function resolveRevokedCommitmentOutputs(
 			: [];
 	const batched = claimableIndices.filter((idx) => !urgent.includes(idx));
 
-	for (const idx of urgent) {
+	for (const idx of apart ? claimableIndices : urgent) {
 		buildAndSignPenalty([idx]);
 	}
-	if (batched.length > 0) {
+	if (batched.length > 0 && !apart) {
 		buildAndSignPenalty(batched);
 	}
 
@@ -4252,7 +4255,8 @@ function resolveRevokedTaprootCommitmentOutputs(
 	paymentPrivkey: Buffer,
 	network: bitcoin.Network,
 	currentHeight?: number,
-	claimedOutputIndices?: ClaimedOutputIndices
+	claimedOutputIndices?: ClaimedOutputIndices,
+	apart?: boolean
 ): IResolvedOutput[] {
 	if (!state.remoteBasepoints) return [];
 	const alreadyClaimed = claimedOutputIndices ?? new Set<number>();
@@ -4766,13 +4770,10 @@ function resolveRevokedTaprootCommitmentOutputs(
 			(pin) => !urgent.includes(pin) && !withUnits.includes(pin)
 		);
 
-		for (const pin of urgent) {
+		for (const pin of apart ? penaltyIns : [...urgent, ...withUnits]) {
 			buildAndSignPenalty([pin]);
 		}
-		for (const pin of withUnits) {
-			buildAndSignPenalty([pin]);
-		}
-		if (batched.length > 0) {
+		if (batched.length > 0 && !apart) {
 			buildAndSignPenalty(batched);
 		}
 	}

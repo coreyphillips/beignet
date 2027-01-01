@@ -25,6 +25,11 @@ import {
 	attachStoredRevokedHtlcSnapshots,
 	unsavedRevokedHtlcSnapshots
 } from '../channel/htlc-snapshots';
+import {
+	hasTxid,
+	peerCommitmentTxids,
+	PEER_COMMITMENT_TXIDS_KEPT
+} from './peer-commitment-txids';
 import type { IPaymentInfo } from '../node/payment-types';
 import type { IChainMonitorState } from '../chain/chain-monitor';
 import type { IGraphChannel, IGraphNode } from '../gossip/types';
@@ -274,6 +279,7 @@ export class MemoryStorage implements IStorageBackend {
 
 	private readonly channels = this.table<string, IChannelRow>();
 	private readonly revokedHtlcSnapshots = this.table<string, string>();
+	private readonly peerCommitmentTxids = this.table<string, Buffer>();
 	private readonly fforVouchers = this.table<string, string>();
 	private readonly compositeSplices = this.table<string, string>();
 	private readonly payments = this.table<string, string>();
@@ -397,7 +403,33 @@ export class MemoryStorage implements IStorageBackend {
 					snapshot
 				);
 			}
+			for (const [funding, txids] of peerCommitmentTxids(state)) {
+				const key = `${id}${SNAPSHOT_KEY_SEPARATOR}${funding}`;
+				const kept = this.peerCommitmentTxids.get(key) ?? Buffer.alloc(0);
+				const added = txids.filter((txid) => !hasTxid(kept, txid));
+				if (added.length)
+					this.peerCommitmentTxids.put(
+						key,
+						Buffer.concat([kept, ...added]).subarray(
+							-32 * PEER_COMMITMENT_TXIDS_KEPT
+						)
+					);
+			}
 		});
+	}
+
+	loadPeerCommitmentTxids(channelId: string, funding: string): Buffer {
+		return Buffer.from(
+			this.peerCommitmentTxids.get(
+				`${channelId}${SNAPSHOT_KEY_SEPARATOR}${funding}`
+			) ?? []
+		);
+	}
+
+	deletePeerCommitmentTxids(channelId: string, funding: string): void {
+		this.peerCommitmentTxids.delete(
+			`${channelId}${SNAPSHOT_KEY_SEPARATOR}${funding}`
+		);
 	}
 
 	revokedHtlcSnapshotStore(): object {
@@ -490,6 +522,9 @@ export class MemoryStorage implements IStorageBackend {
 			const prefix = `${id}${SNAPSHOT_KEY_SEPARATOR}`;
 			for (const [key] of this.revokedHtlcSnapshots.entries()) {
 				if (key.startsWith(prefix)) this.revokedHtlcSnapshots.delete(key);
+			}
+			for (const [key] of this.peerCommitmentTxids.entries()) {
+				if (key.startsWith(prefix)) this.peerCommitmentTxids.delete(key);
 			}
 			for (const [rowId, row] of this.outbox.entries()) {
 				if (row.channelId === id) this.outbox.delete(rowId);

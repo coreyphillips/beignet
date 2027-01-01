@@ -35,6 +35,8 @@ const raw = (electrum: Electrum): IRawRequests =>
 class Server {
 	readonly requests: [string, unknown[]][] = [];
 	answers: Record<string, object | ((params: unknown[]) => object)> = {};
+	/** How many requests each message had. */
+	readonly messages: number[] = [];
 	/** What comes now gets no answer until goOn(). */
 	silent = false;
 	/** The same for this one request, while the others are answered. */
@@ -55,6 +57,7 @@ class Server {
 			rest = lines.pop()!;
 			for (const line of lines) {
 				const asked = JSON.parse(line) as Request | Request[];
+				if (Array.isArray(asked)) this.messages.push(asked.length);
 				const answers = (): void => {
 					for (const { method } of [asked].flat()) methods.add(method);
 					const answer = Array.isArray(asked)
@@ -389,6 +392,284 @@ describe('Electrum: one request to the connected server and to no other', functi
 			return {};
 		};
 		expect(await unanswered()).to.equal(true);
+	});
+
+	const get = 'blockchain.transaction.get';
+	const ids = (count: number): string[] =>
+		Array.from({ length: count }, (_, i) => i.toString(16).padStart(64, '0'));
+	const missing = {
+		error: { code: 2, message: 'No such mempool or blockchain transaction' }
+	};
+
+	it('asks for several transactions in one message, and tells one that the server does not have from no answer', async () => {
+		const [server, at] = await newServer();
+		const backend = new ElectrumBackend(await connected(at));
+		const none = [
+			// bitcoind with its index, as it is and as ElectrumX and Fulcrum hand it on.
+			missing.error.message + '. Use gettransaction for wallet transactions.',
+			"daemon error: DaemonError({'code': -5, 'message': 'No such mempool or blockchain transaction. Use gettransaction for wallet transactions.'})",
+			// bitcoind without it, from electrs.
+			'No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries.',
+			// The electrs that has an index of its own.
+			'missing transaction'
+		];
+		const unknown = [
+			'No such mempool transaction. Blockchain transactions are still in the process of being indexed.',
+			"daemon error: DaemonError({'code': -5, 'message': 'No such mempool transaction. Use -txindex or provide a block hash'})",
+			'batch response budget exhausted; not executed',
+			'server busy - request timed out',
+			''
+		];
+		const said: object[] = [
+			...[...none, ...unknown].map((message) => ({
+				error: { code: 1, message }
+			})),
+			// Some send no more than the text.
+			{ error: 'missing transaction' },
+			{ error: 'busy' },
+			{ result: 'abcd' },
+			{ result: null },
+			{}
+		];
+		const asked = ids(said.length);
+		server.answers[get] = ([txid]): object =>
+			said[asked.indexOf(txid as string)];
+		expect(await backend.findTransactions(asked)).to.deep.equal([
+			...none.map(() => null),
+			...unknown.map(() => undefined),
+			null,
+			undefined,
+			Buffer.from('abcd', 'hex'),
+			undefined,
+			undefined
+		]);
+		expect(server.requests.slice(1)).to.deep.equal(
+			asked.map((txid) => [get, [txid, false]])
+		);
+		expect(server.messages.slice(-1)).to.deep.equal([said.length]);
+	});
+
+	it('asks an ElectrumX, which counts misses, for a few at once and then for one in a while', async () => {
+		const [server, at] = await newServer();
+		const electrum = await connected(at);
+		const backend = new ElectrumBackend(electrum);
+		server.answers['server.features'] = {
+			result: { server_version: 'ElectrumX 1.16.0' }
+		};
+		const has = new Set<unknown>();
+		server.answers[get] = ([txid]): object =>
+			has.has(txid) ? { result: 'ab' } : missing;
+		const asked = async (count: number): Promise<number> =>
+			(await backend.findTransactions(ids(count))).length;
+		const start = Date.now();
+		let passed = 0;
+		sinon.stub(Date, 'now').callsFake(() => start + passed);
+		expect(await asked(4)).to.equal(4);
+		expect(await asked(20)).to.equal(6);
+		const sent = server.messages.length;
+		expect(await asked(20)).to.equal(0);
+		expect(server.messages).to.have.length(sent);
+		passed += 199_000;
+		expect(await asked(20)).to.equal(0);
+		passed += 1000;
+		expect(await asked(20)).to.equal(1);
+		passed += 600_000;
+		expect(await asked(20)).to.equal(3);
+		// One that it has is no miss.
+		passed += 200_000;
+		has.add(ids(1)[0]);
+		for (let i = 0; i < 3; i++) expect(await asked(1)).to.equal(1);
+		passed += 24 * 3600_000;
+		expect(await asked(20)).to.equal(11 - 1);
+		// A clock that is set back does not end it.
+		passed -= 48 * 3600_000;
+		expect(await asked(20)).to.be.at.most(1);
+		passed += 2_000_000;
+		expect(await asked(20)).to.be.at.least(9);
+		expect(
+			server.requests.filter(([method]) => method === 'server.features')
+		).to.have.length(1);
+	});
+
+	it('asks a server once more what it is, where it was gone before it said so', async () => {
+		const [server, at] = await newServer();
+		const electrum = await connected(at);
+		const backend = new ElectrumBackend(electrum);
+		server.answers[get] = missing;
+		server.answers['server.features'] = (): object => {
+			server.drop();
+			return {};
+		};
+		expect(await refusal(backend.findTransactions(ids(20)))).to.match(
+			/^(?!answered)/
+		);
+		server.answers['server.features'] = {
+			result: { server_version: 'ElectrumX 1.16.0' }
+		};
+		await electrum.disconnect();
+		expect((await electrum.connectToElectrum({})).isOk()).to.equal(true);
+		expect(await backend.findTransactions(ids(20))).to.have.length(10);
+	});
+
+	it('asks nothing of a server that is busy when it is asked what it is, and then as that says', async () => {
+		const [server, at] = await newServer();
+		const backend = new ElectrumBackend(await connected(at));
+		server.answers[get] = missing;
+		// All that an ElectrumX says in place of an answer.
+		for (const [code, message] of [
+			[-102, 'server busy - request timed out'],
+			[-101, 'excessive resource usage'],
+			[-32603, 'internal server error']
+		]) {
+			server.answers['server.features'] = { error: { code, message } };
+			expect(await refusal(backend.findTransactions(ids(20)))).to.equal(
+				message
+			);
+		}
+		expect(server.messages.filter((count) => count > 4)).to.deep.equal([]);
+		server.answers['server.features'] = {
+			result: { server_version: 'ElectrumX 1.18.0' }
+		};
+		expect(await backend.findTransactions(ids(20))).to.have.length(10);
+	});
+
+	it('asks any other server for as many as it is given', async () => {
+		for (const features of [
+			{ result: { server_version: 'Fulcrum 1.9.1' } },
+			{ result: { server_version: 'electrs/0.10.10' } },
+			{ result: null },
+			// Those that do not tell, each in its own words, and for good.
+			{ error: { code: -32601, message: 'unknown method server.features' } },
+			{ error: { code: -32601, message: 'Method server.features not found' } },
+			{ error: { code: 1, message: 'discovery is disabled' } },
+			{ error: 'unknown method server.features []' },
+			{ error: 'discovery is disabled' }
+		]) {
+			const [server, at] = await newServer();
+			const backend = new ElectrumBackend(await connected(at));
+			server.answers['server.features'] = features;
+			server.answers[get] = missing;
+			for (let i = 0; i < 3; i++)
+				expect(await backend.findTransactions(ids(20))).to.deep.equal(
+					new Array(20).fill(null)
+				);
+		}
+	});
+
+	it('has no answer for any transaction without a connection, and connects nowhere', async () => {
+		const [server, at] = await newServer();
+		const electrum = await connected(at);
+		const backend = new ElectrumBackend(electrum);
+		server.answers['server.features'] = (): object => {
+			server.drop();
+			return {};
+		};
+		expect(await refusal(backend.findTransactions(ids(2)))).to.match(
+			/^(?!answered)/
+		);
+		await electrum.disconnect();
+		expect(await refusal(backend.findTransactions(ids(2)))).to.equal(
+			'Electrum instance is disconnected.'
+		);
+		expect(server.requests).to.deep.equal([['server.features', []]]);
+		expect(dialled).to.deep.equal([`127.0.0.1:${at.tcp}`]);
+	});
+
+	it('takes the height of a transaction from its depth, and its place in that block', async () => {
+		const [server, at] = await newServer();
+		const electrum = await connected(at);
+		sinon
+			.stub(electrum, 'getBlockHeader')
+			.returns({ height: 100, hash: '', hex: '' });
+		const backend = new ElectrumBackend(electrum);
+		const [txid] = ids(1);
+		let inBlock = 91;
+		server.answers['blockchain.transaction.get_merkle'] = ([
+			,
+			height
+		]): object =>
+			height === inBlock
+				? { result: { block_height: height, merkle: [], pos: 3 } }
+				: { error: { code: 1, message: 'not in block' } };
+		const height = async (
+			result: object
+		): Promise<number | null | undefined> => {
+			server.answers[get] = { result };
+			return backend.getTransactionHeight(txid);
+		};
+		expect(await height({ txid, confirmations: 10 })).to.equal(91);
+		// The server has a block more than the wallet, or one fewer.
+		inBlock = 92;
+		expect(await height({ txid, confirmations: 10 })).to.equal(92);
+		inBlock = 90;
+		expect(await height({ txid, confirmations: 10 })).to.equal(90);
+		// Neither its word nor its proof alone.
+		inBlock = 50;
+		expect(await height({ txid, confirmations: 10 })).to.equal(undefined);
+		expect(await height({ txid: ids(2)[1], confirmations: 10 })).to.equal(
+			undefined
+		);
+		expect(await height({ txid })).to.equal(0);
+		server.answers[get] = missing;
+		expect(await backend.getTransactionHeight(txid)).to.equal(null);
+		server.answers[get] = { error: { code: 1, message: 'busy' } };
+		expect(await refusal(backend.getTransactionHeight(txid))).to.equal('busy');
+	});
+
+	it('finds the block of a transaction on a server that gives none in the verbose form', async () => {
+		const [server, at] = await newServer();
+		const electrum = await connected(at);
+		sinon
+			.stub(electrum, 'getBlockHeader')
+			.returns({ height: 5000, hash: '', hex: '' });
+		const backend = new ElectrumBackend(electrum);
+		const [txid] = ids(1);
+		const merkle = 'blockchain.transaction.get_merkle';
+		const said = (message: string): object => ({ error: { code: 1, message } });
+		/** Its block, 0 where none has it, and what the server says of its bytes. */
+		let inBlock = 5000 - 199;
+		let bytes: object = { result: 'abcd' };
+		server.answers[get] = ([, verbose]): object =>
+			verbose ? said('verbose transactions are currently unsupported') : bytes;
+		server.answers[merkle] = ([, height]): object => {
+			if (!inBlock) return said('tx not found or is unconfirmed');
+			return height === inBlock
+				? { result: { block_height: height, merkle: [], pos: 0 } }
+				: said('invalid confirmation height provided');
+		};
+		const asked = (): string[] =>
+			server.requests.splice(0).map(([method, [id, value]]) => {
+				expect(id ?? txid).to.equal(txid);
+				return `${method.split('.').pop()} ${value}`;
+			});
+		expect(await backend.getTransactionHeight(txid)).to.equal(inBlock);
+		const first = asked();
+		// 200 blocks deep: the newest alone, and then eleven times 20 of them.
+		expect(first.slice(0, 2)).to.deep.equal(['get true', 'get_merkle 5000']);
+		expect(first).to.have.length(2 + 220);
+		expect(first[2]).to.equal('get_merkle 5001');
+		expect(await backend.getTransactionHeight(txid)).to.equal(inBlock);
+		expect(asked()).to.deep.equal([`get_merkle ${inBlock}`]);
+
+		// In the mempool, nowhere, or no answer.
+		inBlock = 0;
+		for (const [answer, height] of [
+			[{ result: 'abcd' }, 0],
+			[said('missing transaction'), null],
+			[said('busy'), undefined]
+		] as const) {
+			bytes = answer;
+			expect(await backend.getTransactionHeight(txid)).to.equal(height);
+		}
+		expect(asked()).to.include('get false').and.to.not.include('get true');
+
+		// Nothing else that it says is a place.
+		server.answers[merkle] = said('busy');
+		expect(await refusal(backend.getTransactionHeight(txid))).to.equal('busy');
+		server.answers[merkle] = { result: { merkle: [] } };
+		expect(await refusal(backend.getTransactionHeight(txid))).to.match(
+			/^No transaction position/
+		);
 	});
 
 	it("keeps out of another network's connection", async () => {

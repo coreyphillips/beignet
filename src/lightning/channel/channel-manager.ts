@@ -82,6 +82,7 @@ import {
 	type ContainedRead,
 	type IFinalFundingRead
 } from './final-resend';
+import { finalFundingSpends } from './final-funding-spends';
 import {
 	AssetOpeningCoordinator,
 	completeAssetOpeningHost
@@ -162,7 +163,10 @@ import {
 	assetCloseImportedKey,
 	assetCloseRecoveredKey
 } from '../chain/asset-close-recovery';
-import { SPLICE_CONFLICT_DEPTH } from '../chain/chain-watcher';
+import {
+	SPLICE_CONFLICT_DEPTH,
+	type IFundingSpends
+} from '../chain/chain-watcher';
 import { reportCurrent } from '../chain/report-tip';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
@@ -8675,6 +8679,24 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
+	 * The server keeps refusing the penalty `raw` for several outputs of an old
+	 * state: each is claimed by a transaction of its own
+	 * (ChainMonitor.splitPenalty). True where that is so, and `raw` is given up.
+	 */
+	splitPenalty(raw: Buffer): boolean {
+		for (const [channelIdHex, monitor] of this.monitors) {
+			const actions = monitor.splitPenalty(raw);
+			if (!actions) continue;
+			// On record before one of them is sent, then with what sending changed.
+			this.emit('monitor:updated', channelIdHex, monitor);
+			this.processChainActions(Buffer.from(channelIdHex, 'hex'), actions);
+			this.emit('monitor:updated', channelIdHex, monitor);
+			return true;
+		}
+		return false;
+	}
+
+	/**
 	 * 'htlc:claimed-onchain' for each received HTLC output `spendingTx` spends
 	 * with the preimage in its witness, other than the peer's HTLC-timeout,
 	 * which can carry it too: what is left is our claim, confirmed. A
@@ -16329,6 +16351,29 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			id,
 			outpoint,
 			this.containedFinalRead(id)
+		);
+	}
+
+	/** What can spend these outputs of a final channel, each as `txid:index`. */
+	finalFundingSpends(
+		id: string,
+		outpoints: readonly string[]
+	): IFundingSpends | undefined {
+		const store = this.config.finalOpening?.storage;
+		return (
+			store &&
+			finalFundingSpends(
+				store,
+				id,
+				outpoints,
+				this.finalClose(id),
+				() => {
+					const [row] = this.finalOpeningInfo(Buffer.from(id, 'hex'));
+					const locked = row?.lockedFundingTxids ?? [];
+					return outpoints.some((at) => locked.includes(at.split(':')[0]));
+				},
+				this.containedFinalRead(id)
+			)
 		);
 	}
 

@@ -67,6 +67,13 @@ export interface IAssetConversionParent {
 	priorDigest?: string;
 }
 
+/** A commitment of the peer, and what it gives the peer in bitcoin. */
+export interface IFinalPeerCommitment {
+	tx: Buffer;
+	height: bigint;
+	remoteBalanceMsat: bigint;
+}
+
 export type FinalResolutionStates = ReturnType<
 	SqliteStorage['loadFinalResolutionStates']
 >;
@@ -83,6 +90,11 @@ export interface IFinalBranchReaders {
 		channelId: string,
 		era: number
 	): FinalResolutionStates;
+	/**
+	 * The peer's current commitment and the one in flight on each funding of a
+	 * plain channel's ledger; null for a channel that has none now.
+	 */
+	finalCurrentPeerStates(channelId: string): IFinalPeerCommitment[] | null;
 	loadFinalPeerSecret(
 		channelId: string,
 		height: bigint,
@@ -93,6 +105,8 @@ export interface IFinalBranchReaders {
 		channelId: string,
 		digest: string
 	): IFinalConversionExits | null;
+	/** The exits of every retained conversion, dropped or not. */
+	finalConversionExits(channelId: string): readonly IFinalConversionExits[];
 	/**
 	 * The retained conversion, dropped or not, whose plain parent is
 	 * `outpoint` and holds the commitment `txid`, read tolerantly behind the

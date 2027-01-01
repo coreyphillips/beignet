@@ -109,6 +109,7 @@ property Electrum.onReceive?: (data: unknown, rollback?: boolean) => void
 method Electrum.pingHeaderSubscription(): Promise<Result<IHeader>>
 method Electrum.removeScriptHashCallback({ scriptHash, onReceive }: { scriptHash: string; onReceive: (data: TSubscribedReceive) => void; }): boolean
 method Electrum.requestFromServer(method: string, params: unknown[]): Promise<unknown>
+method Electrum.requestRawTransactions(txids: readonly string[]): Promise<{ hex?: string; error?: unknown; }[]>
 get Electrum.rotationCount(): number
 property Electrum.servers?: TServer | TServer[]
 method Electrum.startConnectionPolling(): void

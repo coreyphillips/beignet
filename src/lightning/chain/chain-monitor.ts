@@ -1675,22 +1675,59 @@ export class ChainMonitor {
 			if (survivors.length === 0) continue;
 			hasSurvivors = true;
 			for (const outputIndex of oldIndices) claimed.delete(outputIndex);
-			for (const survivor of survivors) {
-				survivor.status = OutputStatus.CONFIRMED;
-				survivor.sweepTxHex = undefined;
-				survivor.broadcastHeight = undefined;
-				survivor.originalFeeRate = undefined;
-				survivor.currentFeeRate = undefined;
-				survivor.maturityHeight = undefined;
-				survivor.resolutionTxid = undefined;
-				if (survivor.resolutionTxHex !== undefined)
-					delete survivor.resolutionTxHex;
-			}
+			for (const survivor of survivors) this._withoutSweep(survivor);
 		}
 		if (hasSurvivors) {
 			broadcast.claimedOutputIndices = [...claimed];
 			this._retryUnsweptRevokedSweeps(actions);
 		}
+	}
+
+	/** The transaction that had this output can no longer confirm: it is claimed anew. */
+	private _withoutSweep(output: ITrackedOutput): void {
+		output.status = OutputStatus.CONFIRMED;
+		output.sweepTxHex = undefined;
+		output.broadcastHeight = undefined;
+		output.originalFeeRate = undefined;
+		output.currentFeeRate = undefined;
+		output.maturityHeight = undefined;
+		output.resolutionTxid = undefined;
+		if (output.resolutionTxHex !== undefined) delete output.resolutionTxHex;
+	}
+
+	/**
+	 * The server keeps refusing the penalty `raw` for several outputs of an old
+	 * state. From here on each of them is claimed by a transaction of its own, so
+	 * that one holds up no other. Undefined where `raw` is for one alone, or is
+	 * not what these outputs wait for.
+	 */
+	splitPenalty(raw: Buffer): ChainAction[] | undefined {
+		const broadcast = this._commitmentBroadcast;
+		if (broadcast?.commitmentType !== CommitmentType.THEIR_REVOKED_COMMITMENT) {
+			return undefined;
+		}
+		const hex = raw.toString('hex');
+		const outputs = this._trackedOutputs.filter(
+			(output) =>
+				output.status === OutputStatus.SPEND_BROADCAST &&
+				output.sweepTxHex === hex
+		);
+		const indices = new Set(
+			bitcoin.Transaction.fromBuffer(raw).ins.flatMap(({ hash, index }) =>
+				Buffer.from(hash).reverse().toString('hex') === broadcast.txid
+					? [index]
+					: []
+			)
+		);
+		if (outputs.length === 0 || indices.size < 2) return undefined;
+		broadcast.penaltiesApart = true;
+		broadcast.claimedOutputIndices = broadcast.claimedOutputIndices?.filter(
+			(index) => !indices.has(index)
+		);
+		for (const output of outputs) this._withoutSweep(output);
+		const actions: ChainAction[] = [];
+		this._retryUnsweptRevokedSweeps(actions);
+		return actions;
 	}
 
 	/**
@@ -5167,7 +5204,8 @@ export class ChainMonitor {
 				this._currentBlockHeight,
 				// Never re-batch an outpoint one of our live sweeps already spends:
 				// the replacement would conflict with our own penalty.
-				claimed
+				claimed,
+				broadcast.penaltiesApart
 			);
 		} catch {
 			// A retry must never break block processing; the next one tries again.

@@ -319,6 +319,11 @@ function updateFinalBackup(
 						`SELECT type,name,sql FROM ${name}.sqlite_schema ORDER BY type,name`
 					)
 					.all() as SchemaEntry[];
+			// A backup from before the wallet had this table gets it here.
+			const added = ({ type, name }: SchemaEntry): boolean =>
+				type === 'table' && name === 'peer_commitment_txids';
+			const { sql } = schema('snapshot').find(added) ?? {};
+			if (sql && !schema('main').some(added)) db.exec(sql);
 			const objects = schema('main');
 			if (JSON.stringify(objects) !== JSON.stringify(schema('snapshot')))
 				throw new Error('Cannot update backups with different SQLite schemas');

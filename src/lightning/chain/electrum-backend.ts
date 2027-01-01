@@ -20,6 +20,11 @@ import {
 } from './block-proof';
 import { FundingBlockProofs } from './funding-block-proof';
 import {
+	TransactionPlaces,
+	type IPlaceHints,
+	type PlaceAnswer
+} from './transaction-places';
+import {
 	refusedHistory,
 	unansweredRead,
 	type IRefusedHistory
@@ -41,9 +46,74 @@ function describeError(data: unknown): string {
 	return typeof message === 'string' ? message : String(data);
 }
 
+/** The place of a transaction in its block, or an error where the answer has none. */
+function positionIn(
+	answer: IMerkleAnswer | null | undefined,
+	txid: string,
+	height: number
+): number {
+	// rn-electrum-client wraps the answer as { id, error, method, data, network },
+	// although Electrum declares the bare { merkle, block_height, pos }.
+	const body = answer && 'data' in answer ? answer.data : answer;
+	const pos = body?.pos;
+	// Index 0 is the coinbase, so a missing position must not default to it.
+	if (typeof pos !== 'number' || !Number.isSafeInteger(pos) || pos < 0)
+		throw new Error(`No transaction position for ${txid} at height ${height}`);
+	return pos;
+}
+
 /** How the servers say that they do not know a method. */
 const UNKNOWN_METHOD =
 	/(unknown|unsupported|invalid|no such) (rpc )?method|unsupported request|method not (found|supported|allowed)|not implemented/i;
+
+/**
+ * How the servers say that they have no transaction by a txid: bitcoind with
+ * and without its index, and the electrs that ask no bitcoind. A bitcoind that
+ * still builds its index says something else.
+ */
+const NO_SUCH_TRANSACTION =
+	/No such mempool or blockchain transaction|^No such mempool transaction\. Use -txindex|^missing transaction/;
+
+/** How the electrs that have an index of their own refuse the verbose form. */
+const NO_VERBOSE_FORM = /verbose transactions are .*unsupported/i;
+/** What they say of a transaction's place: another block, or none. */
+const IN_ANOTHER_BLOCK = /invalid confirmation height/i;
+const IN_NO_BLOCK = /not found or is unconfirmed/i;
+
+/**
+ * An ElectrumX counts 100 points for each answer that is an error, as "no such
+ * transaction" is. From 1,000 points on it slows a client down, at 10,000 it
+ * closes the connection, and it forgives one in a second. The others count
+ * none.
+ */
+const COUNTS_ERRORS = /electrumx/i;
+/** What it says in place of any answer while it has no time for one. */
+const BUSY = /^(server busy|excessive resource usage|internal server error)/;
+const MISSES_AT_ONCE = 10;
+const MS_PER_MISS = 200_000;
+
+/** For how many transactions that it does not have such a server can be asked. */
+class Misses {
+	private forgivenAt = 0;
+
+	constructor(private readonly counted: boolean) {}
+
+	/** Takes `wanted` of them, or as many as there are. */
+	take(wanted: number): number {
+		if (!this.counted) return wanted;
+		const most = MISSES_AT_ONCE * MS_PER_MISS;
+		const now = Date.now();
+		// The clock can be set back, too.
+		const owed = Math.min(most, Math.max(0, this.forgivenAt - now));
+		const taken = Math.min(wanted, Math.floor((most - owed) / MS_PER_MISS));
+		this.forgivenAt = now + owed + taken * MS_PER_MISS;
+		return taken;
+	}
+
+	giveBack(): void {
+		this.forgivenAt -= MS_PER_MISS;
+	}
+}
 
 /**
  * Why a server took no package, or undefined when it took it. It answers in
@@ -786,6 +856,129 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		);
 	}
 
+	/** By server, once it said what it is. */
+	private readonly misses = new Map<string, Misses>();
+
+	private async missesOf(server: string): Promise<Misses> {
+		let misses = this.misses.get(server);
+		if (!misses) {
+			let software: unknown;
+			try {
+				const features = await this.withTimeout(
+					this.electrum.requestFromServer('server.features', []),
+					'serverFeatures'
+				);
+				software = (features as { server_version?: unknown } | null)
+					?.server_version;
+			} catch (error) {
+				// The client hands on as a text what a server says. An ElectrumX
+				// knows the method, and says when it has no time for it.
+				if (typeof error !== 'string' || BUSY.test(error)) throw error;
+			}
+			misses = new Misses(COUNTS_ERRORS.test(String(software)));
+			this.misses.set(server, misses);
+		}
+		return misses;
+	}
+
+	async findTransactions(
+		txids: readonly string[]
+	): Promise<(Buffer | null | undefined)[]> {
+		const misses = await this.missesOf(this.electrum.connectedServer);
+		const asked = txids.slice(0, misses.take(txids.length));
+		if (!asked.length) return [];
+		const answers = await this.withTimeout(
+			this.electrum.requestRawTransactions(asked),
+			`findTransactions(${asked.length})`
+		);
+		return answers.map(({ hex, error }) => {
+			if (!hex)
+				return NO_SUCH_TRANSACTION.test(describeError(error))
+					? null
+					: undefined;
+			misses.giveBack();
+			return Buffer.from(hex, 'hex');
+		});
+	}
+
+	/** For the servers that give no transaction in the verbose form. */
+	private readonly places = new Map<string, TransactionPlaces>();
+
+	/**
+	 * The server says how deep a transaction is, which its place in a block
+	 * bears out. One without the verbose form is asked for the block itself.
+	 */
+	async getTransactionHeight(
+		txid: string,
+		hints?: IPlaceHints
+	): Promise<number | null | undefined> {
+		const server = this.electrum.connectedServer;
+		let places = this.places.get(server);
+		if (!places)
+			try {
+				return await this.heightByDepth(txid);
+			} catch (error) {
+				const said = typeof error === 'string' ? error : '';
+				if (NO_SUCH_TRANSACTION.test(said)) return null;
+				if (!NO_VERBOSE_FORM.test(said)) throw error;
+				places = new TransactionPlaces((id, heights) =>
+					this.withTimeout(
+						Promise.all(heights.map((height) => this.placeAt(id, height))),
+						`placesOf(${id.slice(0, 8)}...)`
+					)
+				);
+				this.places.set(server, places);
+			}
+		const { height: tip } = this.electrum.getBlockHeader();
+		const height = await places.find(txid, tip, hints);
+		if (height !== null) return height;
+		// In no block: in the mempool, or nowhere.
+		const [raw] = await this.findTransactions([txid]);
+		return raw ? 0 : raw;
+	}
+
+	private async heightByDepth(txid: string): Promise<number | undefined> {
+		const details = (await this.withTimeout(
+			this.electrum.requestFromServer('blockchain.transaction.get', [
+				txid,
+				true
+			]),
+			`getTransactionHeight(${txid.slice(0, 8)}...)`
+		)) as { txid?: unknown; confirmations?: unknown } | null;
+		if (details?.txid !== txid) return undefined;
+		const depth = Number(details.confirmations ?? 0);
+		if (depth === 0) return 0;
+		const { height: tip } = this.electrum.getBlockHeader();
+		// The server can be a block ahead of this wallet, or behind it.
+		for (const height of [0, 1, -1].map((off) => tip - depth + 1 + off))
+			try {
+				await this.withTimeout(
+					this.placeAt(txid, height),
+					`placeAt(${txid.slice(0, 8)}...)`
+				);
+				return height;
+			} catch {
+				// Not in that block.
+			}
+		return undefined;
+	}
+
+	private async placeAt(txid: string, height: number): Promise<PlaceAnswer> {
+		try {
+			const answer = await this.electrum.requestFromServer(
+				'blockchain.transaction.get_merkle',
+				[txid, height]
+			);
+			positionIn(answer as IMerkleAnswer, txid, height);
+			return 'here';
+		} catch (error) {
+			const said = typeof error === 'string' ? error : '';
+			if (IN_ANOTHER_BLOCK.test(said)) return 'elsewhere';
+			if (IN_NO_BLOCK.test(said)) return 'none';
+			throw error;
+		}
+	}
+
 	async getAssetSpliceInclusion(
 		txid: string,
 		height: number,
@@ -870,19 +1063,9 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 				`Failed to get merkle proof for ${txid}: ${describeError(res.data)}`
 			);
 		}
-		// rn-electrum-client wraps the answer as { id, error, method, data, network },
-		// although Electrum declares the bare { merkle, block_height, pos }.
-		const body = res && 'data' in res ? res.data : res;
-		const pos = body?.pos;
-		// Index 0 is the coinbase, so a missing position must not default to it.
-		if (typeof pos !== 'number' || !Number.isSafeInteger(pos) || pos < 0) {
-			throw new Error(
-				`No transaction position for ${txid} at height ${height}`
-			);
-		}
 		return {
 			blockHeight: height,
-			txIndex: pos
+			txIndex: positionIn(res, txid, height)
 		};
 	}
 

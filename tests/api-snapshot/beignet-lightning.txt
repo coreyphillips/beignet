@@ -149,6 +149,10 @@ unexported interface IAuxiliaryFeeFunding
 method IAuxiliaryFeeFunding.finalize(funded: bitcoinjs-lib#Transaction, prevouts: { scripts: Buffer[]; values: bigint[]; }): { ok: true; data?: Buffer; } | { ok: false; refusal: string; }
 property IAuxiliaryFeeFunding.ownVbytes?: number
 property IAuxiliaryFeeFunding.prevout: { script: Buffer; value: bigint; }
+unexported interface ICloseCandidates
+method ICloseCandidates.first(): readonly string[]
+method ICloseCandidates.rest(): Buffer
+property ICloseCandidates.within: number
 unexported interface ICompactHtlcHistory
 property ICompactHtlcHistory.entries: IHistoryEntry[]
 property ICompactHtlcHistory.snapshots: { commitmentNumber: string; prefix: number; remove: number; add: number[]; }[]
@@ -192,6 +196,7 @@ property IFinalClosePart.outputIndex: number
 property IFinalClosePart.undecided: boolean
 unexported interface IFinalClosePass
 method IFinalClosePass.end(whole: boolean): void
+readonly property IFinalClosePass.over?: true
 readonly property IFinalClosePass.reads: readonly FinalCloseRead[]
 unexported interface IFinalCloseSpend
 property IFinalCloseSpend.height: number
@@ -351,6 +356,9 @@ unexported interface ILedgerTransitionResult<R extends ILedgerRecord>
 property ILedgerTransitionResult.actualState?: string
 property ILedgerTransitionResult.outcome: LedgerTransitionOutcome
 property ILedgerTransitionResult.record?: R
+unexported interface IPlaceHints
+property IPlaceHints.known?: number
+property IPlaceHints.since?: number
 unexported interface IPlainHolderRecovery
 property IPlainHolderRecovery.feeratePerKw: number
 property IPlainHolderRecovery.htlcs: [ ]
@@ -999,6 +1007,7 @@ method chain.ChainMonitor.setChannelState(channelState: channel.IChannelState): 
 method chain.ChainMonitor.setDestinationScript(destinationScript: Buffer): void
 method chain.ChainMonitor.setOfferedHtlcDeadlines(deadlines: ReadonlyMap<bigint, number>): void
 method chain.ChainMonitor.spendShowsPreimage(output: chain.ITrackedOutput): boolean | undefined
+method chain.ChainMonitor.splitPenalty(raw: Buffer): chain.ChainAction[] | undefined
 method chain.ChainMonitor.stuckSpendsDue(): Array<{ txid: string; outputIndex: number; }>
 method chain.ChainMonitor.takeAuxiliaryClaimsPastExpiry(): Array<{ htlcId: bigint; cltvExpiry: number; }>
 method chain.ChainMonitor.updateFeeRate(feeRatePerKw: number): chain.ChainAction[]
@@ -1006,6 +1015,7 @@ method chain.ChainMonitor.wantsPreimage(paymentHash: Buffer): boolean
 class chain.ChainWatcher extends EventEmitter
 constructor chain.ChainWatcher(config: chain.IChainWatcherConfig)
 method chain.ChainWatcher.broadcastTransaction(rawTx: Buffer): Promise<string>
+method chain.ChainWatcher.fundingUnreadSince(channelId: Buffer): number | undefined
 method chain.ChainWatcher.getCurrentBlockHeight(): number
 method chain.ChainWatcher.getFundingPresence(channelId: Buffer): 'present' | 'absent' | 'unknown'
 method chain.ChainWatcher.hasProvisionalFunding(channelId: Buffer): boolean
@@ -1043,10 +1053,12 @@ method chain.ElectrumBackend.broadcastTransaction(rawTxHex: string): Promise<str
 readonly property chain.ElectrumBackend.callTimeoutMs: number
 method chain.ElectrumBackend.estimateFee(targetBlocks: number): Promise<number>
 readonly property chain.ElectrumBackend.failoverThreshold: number
+method chain.ElectrumBackend.findTransactions(txids: readonly string[]): Promise<(Buffer | null | undefined)[]>
 method chain.ElectrumBackend.getAssetSpliceInclusion(txid: string, height: number, recovery?: IAssetSpliceInclusionRecovery): Promise<channel.IAssetSpliceAnchor>
 method chain.ElectrumBackend.getConsecutiveFailures(): number
 method chain.ElectrumBackend.getScriptHashHistory(scriptHash: string): Promise<Array<{ txid: string; height: number; }>>
 method chain.ElectrumBackend.getTransaction(txid: string): Promise<Buffer>
+method chain.ElectrumBackend.getTransactionHeight(txid: string, hints?: IPlaceHints): Promise<number | null | undefined>
 method chain.ElectrumBackend.getTransactionMerkleProof(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
 method chain.ElectrumBackend.isConnected(): boolean
 method chain.ElectrumBackend.lastEstimate(targetBlocks: number): chain.IFeeEstimate | null
@@ -1096,9 +1108,11 @@ property chain.IBroadcastTxChainAction.type: chain.ChainActionType.BROADCAST_TX
 interface chain.IChainBackend
 method chain.IChainBackend.broadcastPackage?(rawTxHexes: string[]): Promise<boolean>
 method chain.IChainBackend.broadcastTransaction(rawTxHex: string): Promise<string>
+method chain.IChainBackend.findTransactions?(txids: readonly string[]): Promise<(Buffer | null | undefined)[]>
 method chain.IChainBackend.getAssetSpliceInclusion?(txid: string, height: number, recovery?: IAssetSpliceInclusionRecovery): Promise<{ txid: string; blockHash: string; confirmations: number; }>
 method chain.IChainBackend.getScriptHashHistory(scriptHash: string): Promise<Array<{ txid: string; height: number; }>>
 method chain.IChainBackend.getTransaction(txid: string): Promise<Buffer>
+method chain.IChainBackend.getTransactionHeight?(txid: string, hints?: IPlaceHints): Promise<number | null | undefined>
 method chain.IChainBackend.getTransactionMerkleProof?(txid: string, height: number): Promise<{ blockHeight: number; txIndex: number; }>
 method chain.IChainBackend.listUnspent?(scriptHash: string): Promise<Array<{ txid: string; outputIndex: number; valueSat: number; height: number; }>>
 method chain.IChainBackend.proveBlocks?(blocks: readonly chain.IBlockQuestion[]): Promise<chain.BlockAnswer[]>
@@ -1157,6 +1171,7 @@ method chain.IChainWatcherChannelManager.observeFinalFunding?(id: string, txid: 
 method chain.IChainWatcherChannelManager.off<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
 method chain.IChainWatcherChannelManager.on<K extends 'watch:funding' | 'broadcast:tx' | 'broadcast:void' | 'watch:output'>(event: K, listener: channel.ChannelManagerEvents[K]): void
 method chain.IChainWatcherChannelManager.setSpendCheck?(check: chain.SpendCheck | undefined): void
+method chain.IChainWatcherChannelManager.splitPenalty?(raw: Buffer): boolean
 method chain.IChainWatcherChannelManager.suspendAssetSpliceFunding?(id: string, txid: string): void
 interface chain.IChainWatcherConfig
 property chain.IChainWatcherConfig.backend: chain.IChainBackend
@@ -1169,6 +1184,7 @@ property chain.IChainWatcherConfig.finalAssetTimeout?: (id: Buffer, hash: Buffer
 property chain.IChainWatcherConfig.finalOutputClaims?: (channelId: Buffer, parent: bitcoinjs-lib#Transaction, destination: Buffer, feeRate: number, trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void, absent?: (hash: Buffer, htlcId: bigint, preimage?: Buffer, received?: true) => void) => IFinalOutputClaim[]
 property chain.IChainWatcherConfig.finalPreimage?: (hash: Buffer, preimage: Buffer) => void
 property chain.IChainWatcherConfig.finalTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void
+property chain.IChainWatcherConfig.fundingSpends?: (channelId: Buffer, outpoints: readonly { txid: string; outputIndex: number; }[], final: boolean) => chain.IFundingSpends | undefined
 property chain.IChainWatcherConfig.getSweepFeeRatePerVbyte?: () => number
 property chain.IChainWatcherConfig.missingDebounceMs?: number
 property chain.IChainWatcherConfig.sponsorFinalClaim?: (id: Buffer, tx: bitcoinjs-lib#Transaction, rate: number, rateWith?: (coins: number) => number) => Promise<bitcoinjs-lib#Transaction>
@@ -1209,6 +1225,7 @@ property chain.ICommitmentBroadcast.claimedOutputIndices?: number[]
 property chain.ICommitmentBroadcast.commitmentNumber: bigint
 property chain.ICommitmentBroadcast.commitmentType: chain.CommitmentType
 property chain.ICommitmentBroadcast.cooperativeTxHex?: string
+property chain.ICommitmentBroadcast.penaltiesApart?: true
 property chain.ICommitmentBroadcast.remotePerCommitmentPoint?: Buffer
 property chain.ICommitmentBroadcast.revokedTxHex?: string
 property chain.ICommitmentBroadcast.spentOutpoint?: { txid: string; outputIndex: number; }
@@ -1244,6 +1261,10 @@ interface chain.IFundingSpendScan
 property chain.IFundingSpendScan.expectedSpendTxid?: string
 property chain.IFundingSpendScan.outputIndex: number
 property chain.IFundingSpendScan.txid: string
+interface chain.IFundingSpends extends ICloseCandidates
+method chain.IFundingSpends.height(txid: string): number | undefined
+method chain.IFundingSpends.inBlock(): boolean
+method chain.IFundingSpends.scripts(): readonly Buffer[]
 interface chain.IOutputResolvedChainAction
 property chain.IOutputResolvedChainAction.channelId?: Buffer
 property chain.IOutputResolvedChainAction.htlcId?: bigint
@@ -1442,7 +1463,7 @@ function chain.matchRevokedHtlcSnapshotOutputs(state: channel.IChannelState, com
 function chain.minRelayFeeForWeight(weightUnits: number | bigint): bigint
 function chain.parseFixedOutputHtlcFeeActionId(value: string): { channelId: Buffer; txid: string; outputIndex: number; } | undefined
 function chain.resolveOurCommitmentOutputs(state: channel.IChannelState, trackedOutputs: chain.ITrackedOutput[], commitmentNumber: bigint, destinationScript: Buffer, feeRatePerVbyte: number, knownPreimages: Map<string, Buffer>, delayedPaymentBasepointSecret?: Buffer, htlcBasepointSecret?: Buffer, remoteHtlcSignatures?: Buffer[]): chain.IResolvedOutput[]
-function chain.resolveRevokedCommitmentOutputs(state: channel.IChannelState, trackedOutputs: chain.ITrackedOutput[], commitmentNumber: bigint, revokedTx: bitcoinjs-lib#Transaction, destinationScript: Buffer, feeRatePerVbyte: number, revocationBasepointSecret: Buffer, paymentPrivkey: Buffer, network?: bitcoinjs-lib#Network, currentHeight?: number, claimedOutputIndices?: chain.ClaimedOutputIndices): chain.IResolvedOutput[]
+function chain.resolveRevokedCommitmentOutputs(state: channel.IChannelState, trackedOutputs: chain.ITrackedOutput[], commitmentNumber: bigint, revokedTx: bitcoinjs-lib#Transaction, destinationScript: Buffer, feeRatePerVbyte: number, revocationBasepointSecret: Buffer, paymentPrivkey: Buffer, network?: bitcoinjs-lib#Network, currentHeight?: number, claimedOutputIndices?: chain.ClaimedOutputIndices, apart?: boolean): chain.IResolvedOutput[]
 function chain.resolveRevokedSecondLevelOutput(state: channel.IChannelState, spendingTx: bitcoinjs-lib#Transaction, confirmationHeight: number, commitmentNumber: bigint, destinationScript: Buffer, feeRatePerVbyte: number, revocationBasepointSecret: Buffer, network?: bitcoinjs-lib#Network): chain.IResolvedOutput[]
 function chain.resolveSecondLevelHtlcOutput(state: channel.IChannelState, htlcTx: bitcoinjs-lib#Transaction, confirmationHeight: number, commitmentNumber: bigint, destinationScript: Buffer, feeRatePerVbyte: number, delayedPaymentBasepointSecret: Buffer | undefined, network?: bitcoinjs-lib#Network, htlcOutput?: chain.ITrackedOutput): chain.IResolvedOutput | null
 function chain.resolveTheirCurrentCommitmentOutputs(state: channel.IChannelState, trackedOutputs: chain.ITrackedOutput[], destinationScript: Buffer, feeRatePerVbyte: number, knownPreimages: Map<string, Buffer>, paymentPrivkey: Buffer, htlcBasepointSecret?: Buffer, remotePerCommitmentPoint?: Buffer): chain.IResolvedOutput[]
@@ -1902,6 +1923,7 @@ method channel.ChannelManager.finalFeerates(only?: string): IFinalFeerate[]
 method channel.ChannelManager.finalFulfilUndelivered(id: string, htlcId: bigint): boolean
 method channel.ChannelManager.finalFundingChecked(id: string, txid: string, known: boolean): void
 method channel.ChannelManager.finalFundingInputs(id: string, txid: string): IFundingInput[] | undefined
+method channel.ChannelManager.finalFundingSpends(id: string, outpoints: readonly string[]): chain.IFundingSpends | undefined
 method channel.ChannelManager.finalLedgerPreimage(id: string, hash: Buffer): Buffer | undefined
 method channel.ChannelManager.finalOfferedHtlc(id: string, htlcId: bigint, hash: Buffer): { amountMsat: bigint; cltvExpiry: number; onChain: boolean; terminal: boolean; } | null
 method channel.ChannelManager.finalOpeningInfo(id?: Buffer): node.IChannelInfo[]
@@ -2041,6 +2063,7 @@ method channel.ChannelManager.setMonitorDestinationScript(destinationScript: Buf
 method channel.ChannelManager.setOfferedHtlcDeadlines(byChannel: ReadonlyMap<string, ReadonlyMap<bigint, number>>): void
 method channel.ChannelManager.setSpendCheck(check: chain.SpendCheck | undefined): void
 method channel.ChannelManager.signCommitment(channelId: Buffer, signature: Buffer, htlcSignatures: Buffer[]): channel.ChannelResult
+method channel.ChannelManager.splitPenalty(raw: Buffer): boolean
 method channel.ChannelManager.startAssetSplice(id: Buffer, options: channel.IStartAssetSplice): Promise<void>
 method channel.ChannelManager.startAssetSpliceUpdate(channelId: Buffer, changes: readonly channel.AssetUpdateChange[]): Promise<void>
 method channel.ChannelManager.startConversion(channelId: Buffer, request: { reference: Buffer; }): Promise<channel.IConversionStartResult>
@@ -9662,6 +9685,9 @@ interface storage.IPaymentRowMatch
 property storage.IPaymentRowMatch.direction?: string
 property storage.IPaymentRowMatch.metadata?: { key: string; value?: string; }
 property storage.IPaymentRowMatch.status?: string
+interface storage.IPeerCommitmentTxidStorage
+method storage.IPeerCommitmentTxidStorage.deletePeerCommitmentTxids(channelId: string, funding: string): void
+method storage.IPeerCommitmentTxidStorage.loadPeerCommitmentTxids(channelId: string, funding: string): Buffer
 interface storage.IPeerStorageBlobStorage
 method storage.IPeerStorageBlobStorage.deletePeerStorageBlob(peerPubkey: string): void
 method storage.IPeerStorageBlobStorage.loadPeerStorageBlob(peerPubkey: string): { blob: Buffer; receivedAt: number; } | null
@@ -10068,7 +10094,7 @@ property storage.ISerializedV2InFlight.remoteCommitmentSig: string | null
 property storage.ISerializedV2InFlight.remoteContributionSats: string
 property storage.ISerializedV2InFlight.sentTxSignatures: boolean
 property storage.ISerializedV2InFlight.weSignFirst: boolean
-interface storage.IStorageBackend extends storage.IStorageCore, Partial<storage.IFforStorage>, Partial<storage.ICompositeSpliceStorage>, Partial<storage.IInvoicePathIdStorage>, Partial<storage.IAnnouncedPeerAddressStorage>, Partial<storage.IChannelKeyIndexHistoryStorage>, Partial<storage.IMetadataScanStorage>, Partial<storage.IWalletDataStorage>, Partial<storage.IGossipPagingStorage>, Partial<storage.IGossipPruningStorage>, Partial<storage.IChannelPolicyStorage>, Partial<storage.IPeerStorageBlobStorage>, Partial<storage.IForwardingStorage>, Partial<storage.IActionLogStorage>, Partial<storage.IWatchtowerStorage>, Partial<storage.IRecoveryOutboxStorage>, Partial<storage.IRecoveryJournalStorage>, Partial<storage.IOfferStorage>
+interface storage.IStorageBackend extends storage.IStorageCore, Partial<storage.IFforStorage>, Partial<storage.ICompositeSpliceStorage>, Partial<storage.IInvoicePathIdStorage>, Partial<storage.IAnnouncedPeerAddressStorage>, Partial<storage.IChannelKeyIndexHistoryStorage>, Partial<storage.IMetadataScanStorage>, Partial<storage.IWalletDataStorage>, Partial<storage.IGossipPagingStorage>, Partial<storage.IGossipPruningStorage>, Partial<storage.IChannelPolicyStorage>, Partial<storage.IPeerStorageBlobStorage>, Partial<storage.IForwardingStorage>, Partial<storage.IActionLogStorage>, Partial<storage.IWatchtowerStorage>, Partial<storage.IRecoveryOutboxStorage>, Partial<storage.IRecoveryJournalStorage>, Partial<storage.IOfferStorage>, Partial<storage.IPeerCommitmentTxidStorage>
 method storage.IStorageBackend.auxiliaryRevokedCommitmentsSize?(channelId: string): { rows: number; bytes: number; }
 method storage.IStorageBackend.checkpoint?(): void
 method storage.IStorageBackend.corruptRowCount?(): number
@@ -10090,6 +10116,7 @@ property storage.IStorageCapabilities.gossipPruning: storage.IGossipPruningStora
 property storage.IStorageCapabilities.invoicePathIds: storage.IInvoicePathIdStorage
 property storage.IStorageCapabilities.metadataScan: storage.IMetadataScanStorage
 property storage.IStorageCapabilities.offers: storage.IOfferStorage
+property storage.IStorageCapabilities.peerCommitmentTxids: storage.IPeerCommitmentTxidStorage
 property storage.IStorageCapabilities.peerStorageBlobs: storage.IPeerStorageBlobStorage
 property storage.IStorageCapabilities.recoveryJournal: storage.IRecoveryJournalStorage
 property storage.IStorageCapabilities.recoveryOutbox: storage.IRecoveryOutboxStorage
@@ -10197,6 +10224,7 @@ method storage.MemoryStorage.deleteOutboxMessages(channelId: string, messageType
 method storage.MemoryStorage.deletePayment(paymentHash: string): void
 method storage.MemoryStorage.deletePaymentSecret(paymentHashHex: string): void
 method storage.MemoryStorage.deletePeerAddress(pubkey: string): void
+method storage.MemoryStorage.deletePeerCommitmentTxids(channelId: string, funding: string): void
 method storage.MemoryStorage.deletePeerStorageBlob(peerPubkey: string): void
 method storage.MemoryStorage.deletePreimage(paymentHash: string): void
 method storage.MemoryStorage.deleteRecoveryFramesBelow(sequence: number): void
@@ -10243,6 +10271,7 @@ method storage.MemoryStorage.loadMissionControl(): string | null
 method storage.MemoryStorage.loadNextChannelIndex(): number
 method storage.MemoryStorage.loadOutboxMessages(channelId?: string): storage.IRecoveryOutboxStoredMessage[]
 method storage.MemoryStorage.loadPayment(paymentHash: string): node.IPaymentInfo | null
+method storage.MemoryStorage.loadPeerCommitmentTxids(channelId: string, funding: string): Buffer
 method storage.MemoryStorage.loadPeerStorageBlob(peerPubkey: string): { blob: Buffer; receivedAt: number; } | null
 method storage.MemoryStorage.loadPendingWatchtowerUpdates(): Array<watchtower.IWatchtowerUpdate & { id: number; }>
 method storage.MemoryStorage.loadPreimage(paymentHash: string): Buffer | null

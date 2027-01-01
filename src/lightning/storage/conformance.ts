@@ -10,6 +10,7 @@
  * for a capability group the backend does not implement is skipped.
  */
 
+import { Transaction } from 'bitcoinjs-lib';
 import type { IChannelState } from '../channel/channel-state';
 import { createOpenerState } from '../channel/channel-state';
 import {
@@ -1688,6 +1689,73 @@ export function storageConformanceChecks(
 			'loadAllOffers'
 		);
 	});
+
+	optional(
+		'peerCommitmentTxids',
+		'saves list the txids of the peer commitments by funding',
+		(s) => {
+			const funding = (seed: number): string => `${hexId(seed)}:1`;
+			const commitment = (parent: number, seed: number): Transaction => {
+				const tx = new Transaction();
+				tx.addInput(Buffer.from(hexId(parent), 'hex').reverse(), 1);
+				tx.addOutput(bytes(seed, 34), 1000);
+				return tx;
+			};
+			const list = (...txs: Transaction[]): Buffer =>
+				Buffer.concat(txs.map((tx) => tx.getHash().reverse()));
+			const state = channelState(230);
+			const row = (...txs: Transaction[]): void => {
+				state.watchtowerRemoteCommitmentTxs = new Map([
+					['point', txs.map((tx) => tx.toBuffer())]
+				]);
+				s.saveChannel('c1', state, 'peer');
+			};
+			const [first, second, spliced] = [
+				commitment(231, 1),
+				commitment(231, 2),
+				commitment(232, 3)
+			];
+			row(first);
+			// The row lets go of one that the peer revoked; the list keeps it.
+			row(second, spliced);
+			s.saveChannel('c1', state, 'peer');
+			s.saveChannel('c2', state, 'peer');
+			same(
+				s.loadPeerCommitmentTxids('c1', funding(231)),
+				list(first, second),
+				'the first funding'
+			);
+			same(
+				s.loadPeerCommitmentTxids('c1', funding(232)),
+				list(spliced),
+				'the second funding'
+			);
+			ensure(
+				throwsError(() =>
+					s.transaction(() => {
+						row(commitment(231, 4));
+						throw new Error('rolled back');
+					})
+				),
+				'the throw was lost'
+			);
+			s.deletePeerCommitmentTxids('c1', funding(232));
+			s.deletePeerCommitmentTxids('c1', funding(233));
+			same(
+				[231, 232].map((parent) =>
+					s.loadPeerCommitmentTxids('c1', funding(parent))
+				),
+				[list(first, second), Buffer.alloc(0)],
+				'after a rollback and a delete'
+			);
+			s.deleteChannel('c1');
+			same(
+				['c1', 'c2'].map((id) => s.loadPeerCommitmentTxids(id, funding(231))),
+				[Buffer.alloc(0), list(second)],
+				'after the channel is gone'
+			);
+		}
+	);
 
 	return checks;
 }

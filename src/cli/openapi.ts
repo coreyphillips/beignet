@@ -6657,7 +6657,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						fundingUnreadSince: {
 							type: 'integer',
 							description:
-								"Under mainnet's rules, since when (ms since the epoch, of this run) no read of a final channel's funding has an answer. Absent while one has, and once a block has the close"
+								"Since when (ms since the epoch, of this run) no read of the channel's funding has an answer: on a final channel under mainnet's rules, and on an ordinary one from the third read on. Absent while one has, and once a block has the close"
 						},
 						localDataLoss: {
 							type: 'boolean',

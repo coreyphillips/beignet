@@ -642,7 +642,10 @@ import {
 	classifyRemoteFundingInput,
 	computeScriptHash
 } from '../chain/chain-watcher';
-import type { SpliceConflictRead } from '../chain/chain-watcher';
+import type {
+	IFundingSpends,
+	SpliceConflictRead
+} from '../chain/chain-watcher';
 import { signP2wpkhInput } from '../chain/sweep';
 import { isDuplicateBroadcastRejection } from '../chain/broadcast-rejection';
 import { isRefusedHistory, isReported } from '../chain/unanswered-read';
@@ -702,6 +705,7 @@ import { assertLegacyCommitmentProfile } from '../channel/commitment-profile';
 import type { IScbChannelEntry } from '../backup/scb';
 import { encodeScb, parseScbAddress, validateScbEntry } from '../backup/scb';
 import { signRemoteCommitment } from '../channel/commitment-builder';
+import { ordinaryFundingSpends } from '../channel/ordinary-funding-spends';
 import type { SignerFactory } from '../keys/signer';
 import { ChannelSigner } from '../keys/signer';
 import type { IPeerAddress, IBootstrapConfig } from '../bootstrap';
@@ -3899,7 +3903,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				// Remote force-close / breach sweeps must be built at a live rate,
 				// not the 10 sat/vB default (kept warm via handleNewBlock).
 				getSweepFeeRatePerVbyte: (): number =>
-					this.resolveForceCloseFeeRatePerVbyte()
+					this.resolveForceCloseFeeRatePerVbyte(),
+				fundingSpends: (id, outpoints, final) =>
+					this.fundingSpends(id, outpoints, final)
 			});
 			this.wireChainWatcherEvents();
 			this.awaitRestoredFundings();
@@ -14402,6 +14408,39 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel?.retirePreSpliceSpendWatch(txid, outputIndex)) return;
 		this.persistChannel(channelId);
+		this.safeStorage(
+			() =>
+				this.storage?.deletePeerCommitmentTxids?.(
+					channelId.toString('hex'),
+					txid + ':' + outputIndex
+				),
+			'delete_peer_commitment_txids'
+		);
+	}
+
+	/** What can spend these outputs of a channel, for the chain watcher. */
+	private fundingSpends(
+		channelId: Buffer,
+		outpoints: readonly { txid: string; outputIndex: number }[],
+		final: boolean
+	): IFundingSpends | undefined {
+		const id = channelId.toString('hex');
+		if (final)
+			return this.channelManager.finalFundingSpends(
+				id,
+				outpoints.map(({ txid, outputIndex }) => txid + ':' + outputIndex)
+			);
+		const channel = this.channelManager.getChannel(channelId);
+		return (
+			channel &&
+			ordinaryFundingSpends(
+				channel,
+				outpoints,
+				this.channelManager.getMonitor(channelId)?.getFullState()
+					.commitmentBroadcast,
+				(funding) => this.storage?.loadPeerCommitmentTxids?.(id, funding)
+			)
+		);
 	}
 
 	/**
@@ -20118,6 +20157,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		const closeStatus = this._buildCloseStatus(state, channelId);
 		if (closeStatus) info.closeStatus = closeStatus;
+		const unread = this.chainWatcher?.fundingUnreadSince(channelId);
+		if (unread !== undefined && !closeStatus?.confirmationHeight)
+			info.fundingUnreadSince = unread;
 		if (state.auxiliaryState !== undefined) info.auxiliary = true;
 		return info;
 	}

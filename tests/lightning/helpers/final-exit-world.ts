@@ -7,6 +7,7 @@
 import { payments as scripts, Transaction } from 'bitcoinjs-lib';
 import type { IFinalOpeningMessage } from '../../../src/lightning/channel/final-opening-runtime';
 import { computeScriptHash } from '../../../src/lightning/chain/chain-watcher';
+import type { IPlaceHints } from '../../../src/lightning/chain/transaction-places';
 import {
 	refusedHistory,
 	unansweredRead
@@ -73,6 +74,8 @@ export interface IExitWorldOptions {
 	unfunded?: boolean;
 	/** The server takes two transactions at once, or does not know how to. */
 	packages?: 'taken' | 'unknown';
+	/** The server can be asked for transactions by their txid. */
+	byTxid?: boolean;
 	/** What both commitments pay, in sat/kw (default 300). */
 	feeratePerKw?: number;
 	/** The heights of the funding's block and of the start (default `FUNDED_AT` and `START`). */
@@ -255,6 +258,10 @@ export class ExitWorld {
 	outage = false;
 	/** What the backend answers when it is asked to prove that a block has a transaction. Without it there is no such proof. */
 	proof?: (txid: string, height: number) => Promise<IAssetSpliceAnchor>;
+	/** The txids that the server was asked for, by message. */
+	readonly questions: string[][] = [];
+	/** The transactions whose block the server was asked for. */
+	readonly places: ({ txid: string } & IPlaceHints)[] = [];
 	/** The reads the server was asked for, by name, since the last `asked()`. */
 	private reads = new Map<string, number>();
 	started?: IStartedNode;
@@ -566,6 +573,28 @@ export class ExitWorld {
 				broadcastPackage: (raws: string[]): Promise<boolean> =>
 					this.takePackage(raws.map((raw) => Transaction.fromHex(raw)))
 			});
+		if (this.options.byTxid) {
+			const { confirmed, mempool } = this.chain;
+			Object.assign(backend, {
+				findTransactions: async (
+					txids: string[]
+				): Promise<(Buffer | null)[]> => {
+					this.questions.push([...txids]);
+					if (this.outage) throw new Error('no connection');
+					return txids.map(
+						(txid) => this.chain.transaction(txid)?.toBuffer() ?? null
+					);
+				},
+				getTransactionHeight: async (
+					txid: string,
+					hints: IPlaceHints
+				): Promise<number | null> => {
+					this.places.push({ txid, ...hints });
+					if (this.outage) throw new Error('no connection');
+					return confirmed.get(txid)?.height ?? (mempool.has(txid) ? 0 : null);
+				}
+			});
+		}
 		const inside = backend as unknown as Record<
 			string,
 			(...args: unknown[]) => Promise<unknown>

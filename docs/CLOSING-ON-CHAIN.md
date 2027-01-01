@@ -2,7 +2,7 @@
 
 A channel's way out is a transaction that both sides signed before anybody needed it. Its fee was fixed then, and blocks may cost more when it goes out. This document says what the node does about that, what it may cost, and what an app can tell a person who waits. After that it says where the money is once the close is there, when everything is over, and what is different where the data here is older than the peer's.
 
-It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, `fundingUnreadSince` is absent, and the only word of `exit` is `peer`. The rest holds for every final channel.
+It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, `fundingUnreadSince` is absent, and the only word of `exit` is `peer`. The rest holds for every final channel. An ordinary channel has [`fundingUnreadSince`](#fundingunreadsince) too.
 
 ## What the node does by itself
 
@@ -68,7 +68,9 @@ For a person, "Your money is on its way back. The network is busy, so it can tak
 
 ### `fundingUnreadSince`
 
-Since when the server has had no answer for the channel's funding, in ms since the epoch. It can be there while nobody closes the channel, and also while the wallet is offline. The first answer ends it. For a person: "We cannot check this channel right now." If it stays for hours while the wallet is online, use another server.
+Since when the server has had no answer for the channel's funding, in ms since the epoch. It can be there while nobody closes the channel, and also while the wallet is offline. The first answer ends it. An ordinary channel has it from the third read in a row without an answer on. For a person: "We cannot check this channel right now." If it stays for hours while the wallet is online, use another server.
+
+Meanwhile the node asks the server for the transactions that can end the channel by their ids, some at each block. One that the server has is handled as any other close.
 
 ## What the close brings
 
@@ -102,6 +104,8 @@ The outputs of the close that are this side's, or may become it, each at the pla
 | `coin` | A confirmed coin of the wallet has to pay for its claim, and there is none. | Send some bitcoin to the wallet, and wait until a block has it. |
 | `host` | The wallet host has yet to pay its units out, or to take them in. | Nothing. If it stays so, the host's log has the reason. |
 | `server` | The server has not taken the claim, or has not shown it. | Wait for the next block. If it stays so, look at the server, or use another one. |
+
+Under mainnet's rules the claims go out also while the server has no answer for an output, once it proves that a block has the close. What the peer does with such an output is not seen until there is an answer. If the peer takes it, it stays in the list with `server` until then.
 
 ### `closeStatus.over`
 
