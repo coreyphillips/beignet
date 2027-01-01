@@ -1449,6 +1449,159 @@ describe('Phase 4: Chain Watcher', () => {
 			expect(releases, 'no header accepted since restart').to.equal(1);
 		});
 
+		for (const kind of ['recover', 'bid'] as const)
+			describe(`a claim (${kind}) that is still being built when a newer scan goes by`, () => {
+				const tick = (): Promise<void> =>
+					new Promise((resolve) => setImmediate(resolve));
+				/** The scans that asked for the claim, and the one that builds it until `ready()`. */
+				let asked: number;
+				let ready: () => Promise<void>;
+				let coins: {
+					txid: string;
+					outputIndex: number;
+					height: number;
+					valueSat: number;
+				}[];
+				let claim: string;
+				let errors: Error[];
+				const delayed = { relativeDelay: 2, absoluteHeight: 0 };
+				let terms = delayed;
+
+				beforeEach(async () => {
+					watcher.stop();
+					const [script, payout] = ['71', '92'].map((byte) =>
+						Buffer.from('5120' + byte.repeat(32), 'hex')
+					);
+					const pays = (
+						from: Buffer,
+						to: Buffer,
+						value: number
+					): bitcoin.Transaction => {
+						const tx = new bitcoin.Transaction();
+						tx.addInput(from, 0);
+						tx.addOutput(to, value);
+						return tx;
+					};
+					const funding = pays(crypto.randomBytes(32), script, 50000);
+					const close = pays(funding.getHash(), payout, 49000);
+					const built = pays(close.getHash(), Buffer.of(0x51), 48000);
+					claim = built.toHex();
+					const row = { txid: close.getId(), height: 100 };
+					coins = [{ ...row, outputIndex: 0, valueSat: 49000 }];
+					backend.setHistory(computeScriptHash(script), [row]);
+					backend.setTransaction(close.getId(), close.toBuffer());
+					Object.assign(backend, {
+						listUnspent: async (hash: string) =>
+							hash === computeScriptHash(payout) ? coins : []
+					});
+					asked = 0;
+					let busy: Promise<void> | undefined;
+					let done!: () => void;
+					// As the claims do it: one at a time, and none for who asks meanwhile.
+					const build = async (): Promise<bitcoin.Transaction | null> => {
+						asked++;
+						if (busy) return null;
+						await (busy = new Promise<void>((resolve) => (done = resolve)));
+						busy = undefined;
+						return built;
+					};
+					watcher = new ChainWatcher({
+						backend,
+						channelManager,
+						finalOutputClaims: () => [
+							{
+								outputIndex: 0,
+								...terms,
+								tx: built,
+								[kind]: build
+							}
+						]
+					});
+					errors = [];
+					watcher.on('error', (error: Error) => errors.push(error));
+					await watcher.start();
+					backend.simulateNewBlock(101);
+					const first = watcher.watchFinalFundingOutput(
+						crypto.randomBytes(32),
+						funding.getId(),
+						0,
+						1,
+						script,
+						50000
+					);
+					await tick();
+					backend.simulateNewBlock(102);
+					await tick();
+					expect(asked).to.equal(2);
+					expect(backend.getBroadcastedTxs()).to.deep.equal([]);
+					ready = async (): Promise<void> => {
+						done();
+						await first;
+						expect(errors).to.deep.equal([]);
+					};
+				});
+
+				it('goes out as soon as it is built', async () => {
+					await ready();
+					expect(backend.getBroadcastedTxs()).to.deep.equal([claim]);
+				});
+
+				const gone: Record<string, () => void> = {
+					'its output is in another block by then': () => {
+						coins = [{ ...coins[0], height: 101 }];
+					},
+					'only another output like it is left': () => {
+						coins = [{ ...coins[0], outputIndex: 1 }];
+					},
+					'its delay is not over any more': () => backend.simulateNewBlock(100)
+				};
+				for (const why of Object.keys(gone))
+					it(`does not where ${why}`, async () => {
+						gone[why]();
+						await ready();
+						expect(backend.getBroadcastedTxs()).to.deep.equal([]);
+					});
+
+				describe('with a lock at a height', () => {
+					before(() => {
+						terms = { relativeDelay: 0, absoluteHeight: 101 };
+					});
+					after(() => {
+						terms = delayed;
+					});
+
+					it('goes out as soon as it is built', async () => {
+						await ready();
+						expect(backend.getBroadcastedTxs()).to.deep.equal([claim]);
+					});
+
+					it('does not where the chain is below that by then', async () => {
+						backend.simulateNewBlock(100);
+						await ready();
+						expect(backend.getBroadcastedTxs()).to.deep.equal([]);
+					});
+				});
+
+				it('does not once the watcher is stopped, which asks nothing any more', async () => {
+					watcher.stop();
+					let reads = 0;
+					Object.assign(backend, {
+						listUnspent: async () => (reads++, coins)
+					});
+					await ready();
+					expect(backend.getBroadcastedTxs()).to.deep.equal([]);
+					expect(reads).to.equal(0);
+				});
+
+				it('nor where the watcher is stopped while the server is asked', async () => {
+					Object.assign(backend, {
+						listUnspent: async () => (watcher.stop(), coins)
+					});
+					await ready();
+					expect(backend.getBroadcastedTxs()).to.deep.equal([]);
+				});
+			});
+
 		it('requires confirmed wallet receipts for every balance output of an observed commitment', async () => {
 			watcher.stop();
 			const funding = new bitcoin.Transaction();

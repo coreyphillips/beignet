@@ -2666,6 +2666,8 @@ export class WalletFundingProvider implements IFundingProvider {
 		// which only the other inputs need, so a server fault never reads a
 		// held coin as gone. The diff review's NOTE-3: a freeze under another
 		// tag is the user's, honoured as the owned-pledge restore honours it.
+		// A claim holds its coins from the moment it is on record, which the
+		// last prune can be too old to know.
 		const held = inputs.map((input): boolean => {
 			try {
 				const txid = bitcoin.Transaction.fromBuffer(input.prevTx).getId(),
@@ -2678,7 +2680,7 @@ export class WalletFundingProvider implements IFundingProvider {
 					);
 				return (
 					live.has(key) &&
-					this.sponsorHeld.has(key) &&
+					(this.sponsorHeld.has(key) || this.heldSponsorCoins().has(key)) &&
 					this.pledged.has(key) &&
 					this.ownedFreezes.has(key) &&
 					this.wallet.isUtxoFrozen?.(txid, vout) === true &&

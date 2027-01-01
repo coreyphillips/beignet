@@ -3873,11 +3873,34 @@ export class ChainWatcher extends EventEmitter {
 			)
 				return;
 			const now = { sourceHeight: height, tip: this.currentBlockHeight };
+			/**
+			 * Whether the output is still there as it was, once its claim has been
+			 * built: that can span a tip change or a spend of it. Asked in place of
+			 * superseded(). A newer scan that went by meanwhile was given no claim,
+			 * since none is built twice at once, and would leave this one unsent.
+			 */
+			const still = async (): Promise<boolean> => {
+				if (this.tipGeneration !== this.lifecycleGeneration) return false;
+				const unspent = await this.backend.listUnspent!(scriptHash);
+				return (
+					this.tipGeneration === this.lifecycleGeneration &&
+					this.currentBlockHeight - height + 1 >= claim.relativeDelay &&
+					this.currentBlockHeight >= claim.absoluteHeight &&
+					unspent.some(
+						(c) =>
+							c.txid === parent.getId() &&
+							c.outputIndex === claim.outputIndex &&
+							c.valueSat === out.value &&
+							c.height === height
+					)
+				);
+			};
 			if (claim.bid) {
 				waits('coin');
 				const tx = await claim.bid(now);
 				waits(tx ? 'server' : 'fee');
-				if (tx && !superseded()) await this.sendFinalClaim(tx, seen);
+				if (tx && (!superseded() || (await still())))
+					await this.sendFinalClaim(tx, seen);
 				return;
 			}
 			if (claim.sponsor) waits('coin');
@@ -3897,23 +3920,7 @@ export class ChainWatcher extends EventEmitter {
 					throw err;
 				}
 			if (tx) waits('server');
-			if (tx && claim.recover && !superseded()) {
-				// Proof construction can span a tip change or an intervening spend.
-				const unspent = await this.backend.listUnspent!(scriptHash);
-				if (
-					this.tipGeneration !== this.lifecycleGeneration ||
-					this.currentBlockHeight - height + 1 < claim.relativeDelay ||
-					!unspent.some(
-						(c) =>
-							c.txid === parent.getId() &&
-							c.outputIndex === claim.outputIndex &&
-							c.valueSat === out.value &&
-							c.height === height
-					)
-				)
-					return;
-			}
-			if (!tx || superseded()) return;
+			if (!tx || (claim.recover ? !(await still()) : superseded())) return;
 			try {
 				await this.sendFinalClaim(tx, seen);
 			} catch (err) {
