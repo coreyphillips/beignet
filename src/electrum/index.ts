@@ -2873,6 +2873,8 @@ export class Electrum {
 			if (
 				this._fullRefreshOwed ||
 				this._wallet.refreshFailed ||
+				// One that is made again takes the mark away, and may fail too.
+				this._refreshRetryWait > 0 ||
 				this._wallet.coinbaseMatured
 			) {
 				this._fullRefreshOwed = false;

@@ -3167,6 +3167,26 @@ describe('Electrum connection that a sibling instance made', () => {
 			}
 		});
 
+		it('does not keep a block that comes meanwhile from being read', async () => {
+			await connects();
+			await fireHeader(101);
+			await flush();
+			expect(refreshSpy.callCount, 'once after a connect').to.equal(1);
+			mark({ refreshFailed: true });
+			await poll();
+			expect(refreshSpy.callCount).to.equal(2);
+			// It has begun, and may fail too.
+			mark({ refreshFailed: false, isRefreshing: true });
+			await fireHeader(102);
+			await flush();
+			expect(refreshSpy.callCount, 'the block').to.equal(3);
+			mark({ isRefreshing: false });
+			await poll();
+			await fireHeader(103);
+			await flush();
+			expect(refreshSpy.callCount, 'and no later one').to.equal(3);
+		});
+
 		it('waits for the subscriptions that a connect is still restoring', async () => {
 			const gate = createGate();
 			subscriptionGate = gate;
