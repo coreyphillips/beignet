@@ -15635,7 +15635,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		peerPubkey: string,
 		params: {
 			fundingSatoshis: bigint;
-			/** Request the private, positive-depth regtest final Taproot opening profile. */
+			/** Request the private, positive-depth final Taproot opening profile. */
 			finalTaproot?: boolean;
 			/** Open the private two-contributor asset profile with the configured provider. */
 			dualFundedAssets?: boolean;
@@ -17949,7 +17949,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return this.channelManager.startAssetSpliceUpdate(channelId, changes);
 	}
 
-	/** Start a private regtest splice after both peers have enrolled asset funding wallets. */
+	/** Start a private splice after both peers have enrolled asset funding wallets. */
 	startAssetSplice(
 		channelId: Buffer,
 		options: IStartAssetSplice

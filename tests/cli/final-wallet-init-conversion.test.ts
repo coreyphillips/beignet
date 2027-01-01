@@ -198,11 +198,11 @@ describe('Asset conversion wallet CLI initialization (#2151 step 1, item 2)', fu
 		}
 	});
 
-	it('refuses mainnet and a supplied mnemonic', () => {
-		const mainnet = init(['--asset-conversion'], undefined, 'mainnet');
-		expect(mainnet.ok).to.equal(false);
-		expect(mainnet.output).to.contain(
-			'Final wallet initialization requires a new regtest mnemonic'
+	it('refuses testnet and a supplied mnemonic', () => {
+		const testnet = init(['--asset-conversion'], undefined, 'testnet');
+		expect(testnet.ok).to.equal(false);
+		expect(testnet.output).to.contain(
+			'Final wallet initialization requires a new mnemonic, on regtest or, with --asset-conversion, on mainnet'
 		);
 		expect(saved().mnemonic).to.equal(undefined);
 		const supplied = init(['--asset-conversion'], undefined, 'regtest', {

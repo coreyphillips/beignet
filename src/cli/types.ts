@@ -1343,7 +1343,7 @@ export interface BeignetConfig
 	assetSplice?: boolean;
 	/** Enroll a fresh regtest wallet for revocable asset payouts across splices. */
 	assetSpliceRecovery?: boolean;
-	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
+	/** Enroll a fresh wallet, on regtest or mainnet, that runs plain final channels and recoverable asset channels side by side. */
 	assetConversion?: boolean;
 	/** Node IDs of the peers a final wallet made with assetConversion opens
 	 *  plain final channels with, under mainnet's rules and without an

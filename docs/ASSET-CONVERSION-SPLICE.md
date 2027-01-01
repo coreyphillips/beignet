@@ -1,6 +1,6 @@
 # Converting a channel between an asset channel and a plain channel
 
-The design for two Beignet peers, issue [#2151](https://github.com/coreyphillips/beignet/issues/2151). It is implemented for regtest, where final wallets run, and its acceptance run passed there in Step 8; "Run in Step 8", below, names what it left to unit tests and to the wallet host.
+The design for two Beignet peers, issue [#2151](https://github.com/coreyphillips/beignet/issues/2151). It is implemented for regtest and mainnet, where generation 6 wallets run, and its acceptance run passed on regtest in Step 8; "Run in Step 8", below, names what it left to unit tests and to the wallet host.
 
 A conversion splice spends a channel's funding output and creates a funding output of the other type in one transaction:
 - an asset channel becomes a plain Taproot channel; or
@@ -37,8 +37,7 @@ A conversion does it in one. The peer whose host priced the trade is the **quote
   - a conversion with any HTLC in flight;
   - a channel whose peer does not run this profile, such as a channel a Lightning Labs peer opened;
   - a wallet of an earlier generation;
-  - an announced channel;
-  - mainnet.
+  - an announced channel.
 
 ## A wallet that runs both types
 
@@ -53,7 +52,7 @@ Today a final wallet is one generation, chosen when it is made, and the generati
   - `assetOpeningOutputClaims` (`src/lightning/chain/asset-opening-claims.ts`) returns no claim for a channel without asset evidence.
 - **What follows.** No wallet today can hold the plain parent of a conversion to an asset, or run the plain channel a conversion to bitcoin makes.
 
-**Generation 6.** A conversion therefore needs a wallet generation of its own, chosen at initialization (`beignet init --network regtest --asset-conversion`).
+**Generation 6.** A conversion therefore needs a wallet generation of its own, chosen at initialization (`beignet init --network regtest --asset-conversion`, or on mainnet as in [EXTENSIONS.md](EXTENSIONS.md#a-final-wallet-on-mainnet)).
 - **What it holds.** Everything generation 2 does for plain final channels, and everything generation 5 does for asset channels (`--asset-splice-recovery`).
 - **Tables.** They are created when the wallet is made (`installWalletMarker`), so wallets of generations 1 to 5 and their schema are untouched. No existing wallet migrates.
 - **Peers.** Both peers must be generation 6. The asset type of a conversion is `ASSET_SPLICE_RECOVERY_TYPE_HEX` only, since a generation 4 wallet has no remedy for a revoked asset commitment.
@@ -123,7 +122,7 @@ With no HTLC, the candidate's commitments have two balance outputs and their anc
 **What the engine checks by itself.** These checks do not rely on either host:
 - **Bitcoin.** It is conserved across the inputs, the outputs and the fee. Separately, the first commitment's balances add up to the new capacity times 1000 in millisatoshis.
 - **Reserves.** Both sides keep their reserve, the opener after the commitment fee and both anchors, whether or not a side owns a surviving non-funding output and whether or not its bitcoin falls in the trade. Every asset update round holds both sides to that rule, so a conversion holds the same one, through one function (`validateBothFinalReserves`, `src/lightning/channel/final-commitment-reserve.ts`), at three points: the start, on the parent and on the terms' first commitment at the candidate's capacity; the layout's check 12, on the first commitment; and the adoption, on the record's funding (#2365). A start whose parent breaks it is refused with "Asset conversion requires both sides at their channel reserve", at either side before that side's host hears of the attempt, and one whose terms leave a side below it on the candidate is refused with the same text before that side's host verifies them. Check 12 holds the same numbers on the layout, so no candidate that breaks it is funded. A fresh plain channel, whose acceptor contributed nothing to the opening, converts once a payment puts the acceptor at its reserve. Before #2365 the layout held only a side that owned such an output or whose bitcoin fell in the trade, and the adoption took the opener's bare reserve, so such a channel was funded and then refused at the adoption, or adopted and then refused every round.
-- **The cap.** Under mainnet's rules, terms to an asset that would leave more than 1,000,000 sats in the channel, and more than it holds now, are refused at the start, by both sides. The way back to bitcoin has no such limit, whatever a side adds.
+- **The cap.** Under mainnet's rules, terms to an asset that would leave more than 5,000,000 sats in the channel, and more than it holds now, are refused at the start, by both sides. The way back to bitcoin has no such limit, whatever a side adds.
 - **Carriers.** To an asset, each holder commitment meets the carrier rule of `src/lightning/channel/auxiliary-funding.ts`: the larger dust limit, with the opener's 354 sats counted after the commitment fee and both anchors. Since #2365 the reserves are checked first, and each side holds itself to at least the larger dust limit, so the carrier rule can no longer refuse a candidate that check 12 passes at both sides. When the two dust limits differ it can still be the first refusal at one side, toward a peer it holds to the smaller one.
 - **Withdrawal outputs.** To bitcoin, each withdrawal output holds at least the larger of the dust limit and `DUST_LIMIT_SATS`.
 - **Credits by serial parity.** Every output that credits a peer was added under that peer's own serial parity. The one exception is the shared funding output, which the initiator adds and which credits both. A peer's host then checks its recipients for exactly what the terms credit it, and a faulty host on one side cannot route the other peer's units.

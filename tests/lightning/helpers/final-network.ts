@@ -81,19 +81,12 @@ export function named<T extends object>(store: T): T {
 	return store;
 }
 
-/**
- * Enroll the fixtures' wallets on `name` from now on, with the engine's gate
- * open for mainnet. Returns the undo.
- */
+/** Enroll the fixtures' wallets on `name` from now on. Returns the undo. */
 export function enterNetwork(name: FixtureNetworkName): () => void {
 	const before = current;
-	const gate = name === 'mainnet' ? records().mainnetFinalWallets : undefined;
-	const was = gate?.enabled;
-	if (gate) gate.enabled = true;
 	current = FIXTURE_NETWORKS[name];
 	return (): void => {
 		current = before;
-		if (gate) gate.enabled = was!;
 	};
 }
 

@@ -1,8 +1,8 @@
 /**
  * The network of a final wallet is the record its sealed identity names. The
- * gate admits regtest alone: every other network is refused at each place
- * that asks, in the words it has always used. With the constant that only
- * tests flip, mainnet is admitted for generation 6, and nothing else is.
+ * gate admits regtest for every generation, and mainnet for generation 6
+ * alone. Everything else is refused at each place that asks, in the words it
+ * has always used.
  */
 import { expect } from 'chai';
 import fs from 'fs';
@@ -45,7 +45,7 @@ import { signatureRoundFixture } from './helpers/asset-splice-signature-round';
 
 const GENERATIONS: readonly FinalGeneration[] = [1, 2, 3, 4, 5, 6];
 type NetworkName = IFinalWalletBinding['network'];
-const SHUT: readonly NetworkName[] = ['mainnet', 'testnet', 'signet'];
+const OTHERS: readonly NetworkName[] = ['mainnet', 'testnet', 'signet'];
 
 /** Each network's facts, written out: the engine's records have to agree. */
 const FACTS: Record<
@@ -76,7 +76,7 @@ const FACTS: Record<
 		addresses: networks.regtest,
 		floor: 0x207fffff,
 		caps: { claim: 25_000, payment: 15_000, channel: 265_000 },
-		most: 1_000_000,
+		most: 5_000_000,
 		assetOpenings: true
 	},
 	mainnet: {
@@ -88,7 +88,7 @@ const FACTS: Record<
 		addresses: networks.bitcoin,
 		floor: 0x1711c6d0,
 		caps: { claim: 25_000, payment: 15_000, channel: 265_000 },
-		most: 1_000_000
+		most: 5_000_000
 	},
 	testnet: {
 		network: Network.TESTNET,
@@ -181,17 +181,17 @@ describe('The network of a final wallet', function () {
 			const [free, held] = stores('regtest');
 			records().turnOnMainnetRules(held);
 			const refused = (sats: bigint): string =>
-				`A final channel holds at most 1000000 sats, and this one would hold ${sats}`;
+				`A final channel holds at most 5000000 sats, and this one would hold ${sats}`;
 			const cases: [capacity: bigint, now: bigint, refusal: boolean][] = [
 				[1n, 0n, false],
-				[1_000_000n, 0n, false],
-				[1_000_001n, 0n, true],
-				[1_000_000n, 999_999n, false],
-				[1_000_001n, 1_000_000n, true],
+				[5_000_000n, 0n, false],
+				[5_000_001n, 0n, true],
+				[5_000_000n, 4_999_999n, false],
+				[5_000_001n, 5_000_000n, true],
 				// One that holds more already.
-				[1_100_000n, 1_200_000n, false],
-				[1_200_000n, 1_200_000n, false],
-				[1_200_001n, 1_200_000n, true]
+				[5_100_000n, 5_200_000n, false],
+				[5_200_000n, 5_200_000n, false],
+				[5_200_001n, 5_200_000n, true]
 			];
 			for (const [capacity, now, refusal] of cases) {
 				const at = `${capacity} from ${now}`;
@@ -201,15 +201,15 @@ describe('The network of a final wallet', function () {
 					);
 				expect(finalCapacityRefusal(free, capacity, now), at).to.equal(null);
 			}
-			expect(finalCapacityRefusal(mainnet, 1_000_001n)).to.equal(
-				refused(1_000_001n)
+			expect(finalCapacityRefusal(mainnet, 5_000_001n)).to.equal(
+				refused(5_000_001n)
 			);
 			for (const store of [mainnet, held])
 				expect(
-					[0n, 1n, 999_999n, 1_000_000n, 1_200_000n].map((now) =>
+					[0n, 1n, 4_999_999n, 5_000_000n, 5_200_000n].map((now) =>
 						finalChannelRoom(store, now)
 					)
-				).to.deep.equal([1_000_000n, 999_999n, 1n, 0n, 0n]);
+				).to.deep.equal([5_000_000n, 4_999_999n, 1n, 0n, 0n]);
 			expect(finalChannelRoom(free, 1n)).to.equal(undefined);
 		} finally {
 			undo();
@@ -220,7 +220,7 @@ describe('The network of a final wallet', function () {
 		const { asksForConsent, finalNetworkNamed } = records();
 		expect(
 			NAMES.filter((name): boolean => asksForConsent(finalNetworkNamed(name)!))
-		).to.deep.equal(SHUT);
+		).to.deep.equal(OTHERS);
 	});
 
 	it('marks a view of a store like the store, and one of an ordinary store with nothing', (): void => {
@@ -320,7 +320,6 @@ describe('The network of a final wallet', function () {
 		} finally {
 			undo();
 		}
-		expect(finalNetworkOf({}).name).to.equal('regtest');
 	});
 
 	it('is what a splice has to name, not another network that is open too', (): void => {
@@ -334,17 +333,9 @@ describe('The network of a final wallet', function () {
 			return store.assetSpliceSignatureRound(party.root, layout, verified, 2);
 		};
 		expect((): unknown => sign('mainnet')).to.throw(
-			'Invalid asset splice negotiation terms'
+			'Asset splice names another network than its wallet'
 		);
-		const undo = enterNetwork('mainnet');
-		try {
-			expect((): unknown => sign('mainnet')).to.throw(
-				'Asset splice names another network than its wallet'
-			);
-			expect(sign('regtest')).to.be.an('object');
-		} finally {
-			undo();
-		}
+		expect(sign('regtest')).to.be.an('object');
 	});
 });
 
@@ -353,9 +344,10 @@ describe('The gate of final wallets', function () {
 	const s = scratch('final-gate-');
 	afterEach((): void => s.release());
 
-	for (const name of SHUT) {
-		it(`refuses to make or open a wallet on ${name}`, (): void => {
+	for (const name of OTHERS) {
+		it(`refuses to make or open a wallet of another generation on ${name}`, (): void => {
 			for (const generation of GENERATIONS.slice(1)) {
+				if (name === 'mainnet' && generation === 6) continue;
 				const { binding } = walletNaming(generation, name);
 				const file = path.join(s.dir(), 'wallet.db');
 				for (const make of [
@@ -388,19 +380,17 @@ describe('The gate of final wallets', function () {
 						{} as never
 					)
 			])
-				expect(run).to.throw(
-					'Expected the enrolled regtest final wallet identity'
-				);
+				expect(run).to.throw('Expected the enrolled final wallet identity');
 			expect((): unknown =>
 				readyKeys(
 					root,
 					{ session: { channelKeyIndex: 1 } } as never,
 					finalWalletIdentity(file, binding)
 				)
-			).to.throw('Readiness requires the enrolled regtest wallet');
+			).to.throw('Readiness requires the enrolled wallet');
 			expect((): unknown =>
 				finishStagedDaemonWallet(path.join(s.dir(), 'other.db'), binding)
-			).to.throw('Expected a regtest wallet');
+			).to.throw('Expected a final wallet that may run on its network');
 		});
 
 		it(`refuses a daemon, a node and an Electrum server on ${name}`, async (): Promise<void> => {
@@ -411,7 +401,7 @@ describe('The gate of final wallets', function () {
 					await BeignetNode.create({
 						network: name,
 						finalTaprootWallet: true,
-						assetConversion: true,
+						...(name !== 'mainnet' && { assetConversion: true }),
 						dataDir,
 						electrumHost: '127.0.0.1',
 						electrumPort: 65529,
@@ -425,7 +415,7 @@ describe('The gate of final wallets', function () {
 				refusal = error;
 			}
 			expect(String(refusal)).to.contain(
-				'Final wallet requires regtest, encrypted local SQLite and full database backup'
+				'Final wallet requires regtest, or mainnet with assetConversion, encrypted local SQLite and full database backup'
 			);
 			expect(fs.readdirSync(dataDir)).to.deep.equal([]);
 
@@ -458,7 +448,7 @@ describe('The gate of final wallets', function () {
 				'Final wallet runtime identity mismatch'
 			);
 
-			// Only mainnet's headers have a rule, and only with the gate open.
+			// Only mainnet's headers have a rule.
 			const prove = (): Promise<string> =>
 				new ElectrumBackend({
 					electrumNetwork: FACTS[name].electrum,
@@ -466,16 +456,11 @@ describe('The gate of final wallets', function () {
 				} as never)
 					.getAssetSpliceInclusion('00'.repeat(32), 1)
 					.then(String, (error: Error): string => error.message);
-			const shut = 'Asset splice inclusion requires a regtest backend';
-			expect(await prove()).to.equal(shut);
-			const undo = enterNetwork('mainnet');
-			try {
-				expect(await prove()).to.equal(
-					name === 'mainnet' ? 'Invalid asset splice block header' : shut
-				);
-			} finally {
-				undo();
-			}
+			expect(await prove()).to.equal(
+				name === 'mainnet'
+					? 'Invalid asset splice block header'
+					: 'Asset splice inclusion requires a regtest or mainnet backend'
+			);
 		});
 	}
 
@@ -491,27 +476,14 @@ describe('The gate of final wallets', function () {
 			).to.throw('Invalid final wallet network');
 	});
 
-	it('is named to a host only while it is open', (): void => {
-		const named = (): boolean =>
-			AUXILIARY_CHANNELS_API.surfaces.includes('mainnetFinalWallets:v1');
-		const others = (): string[] =>
-			AUXILIARY_CHANNELS_API.surfaces.filter(
-				(name): boolean => name !== 'mainnetFinalWallets:v1'
-			);
-		const shut = others();
-		expect(named()).to.equal(false);
-		const undo = enterNetwork('mainnet');
-		try {
-			expect(named()).to.equal(true);
-			expect(others()).to.deep.equal(shut);
-			expect(Object.isFrozen(AUXILIARY_CHANNELS_API.surfaces)).to.equal(true);
-		} finally {
-			undo();
-		}
-		expect(named()).to.equal(false);
+	it('is named to a host', (): void => {
+		expect(AUXILIARY_CHANNELS_API.surfaces).to.include(
+			'mainnetFinalWallets:v1'
+		);
+		expect(Object.isFrozen(AUXILIARY_CHANNELS_API.surfaces)).to.equal(true);
 	});
 
-	it('admits mainnet for generation 6 alone once the constant is on, and testnet and signet never', (): void => {
+	it('admits mainnet for generation 6 alone, and testnet and signet never', (): void => {
 		const { admitsFinalNetwork, finalNetworkNamed, isFinalChainHash } =
 			records();
 		const admitted = (): string[] =>
@@ -527,30 +499,7 @@ describe('The gate of final wallets', function () {
 		const regtest = GENERATIONS.map(
 			(generation): string => `${generation} regtest`
 		);
-		expect(admitted()).to.deep.equal(regtest);
-		expect(hashes()).to.deep.equal(['regtest']);
-		const undo = enterNetwork('mainnet');
-		try {
-			expect(admitted()).to.deep.equal([...regtest, '6 mainnet']);
-			expect(hashes()).to.deep.equal(['regtest', 'mainnet']);
-			for (const [generation, name] of [
-				[5, 'mainnet'],
-				[6, 'testnet'],
-				[6, 'signet']
-			] as const) {
-				const { binding } = walletNaming(generation, name);
-				expect(
-					(): unknown =>
-						SqliteStorage.createFinalWallet(
-							path.join(s.dir(), 'wallet.db'),
-							binding
-						),
-					`${generation} ${name}`
-				).to.throw('This final wallet generation requires regtest');
-			}
-		} finally {
-			undo();
-		}
-		expect(admitted()).to.deep.equal(regtest);
+		expect(admitted()).to.deep.equal([...regtest, '6 mainnet']);
+		expect(hashes()).to.deep.equal(['regtest', 'mainnet']);
 	});
 });

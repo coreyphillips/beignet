@@ -169,10 +169,6 @@ describe('mainnetRulesOnRegtest', function () {
 		}
 	});
 
-	const ordinary = {
-		finalTaprootWallet: undefined,
-		assetConversion: undefined
-	};
 	for (const [label, options, on, least] of [
 		[
 			'a final wallet started with it',
@@ -180,8 +176,7 @@ describe('mainnetRulesOnRegtest', function () {
 			true,
 			LIVE
 		],
-		['a final wallet started without it', {}, false, PLAIN],
-		['an ordinary wallet', ordinary, false, PLAIN]
+		['a final wallet started without it', {}, false, PLAIN]
 	] as const)
 		it(`is ${on} in the context of an extension of ${label}, whose storage says the same`, async (): Promise<void> => {
 			const told: unknown[] = [];
@@ -193,18 +188,14 @@ describe('mainnetRulesOnRegtest', function () {
 			expect(told).to.deep.equal([['regtest', on, least]]);
 		});
 
-	it('is not asked of an ordinary wallet, which starts also once the gate admits mainnet', async (): Promise<void> => {
+	it('is not asked of an ordinary wallet, whose storage names no network', async (): Promise<void> => {
 		const told: unknown[] = [];
-		const shut = enterNetwork('mainnet');
-		try {
-			await open({
-				dataDir: s.dir(),
-				...ordinary,
-				extensions: [reader(told)]
-			});
-		} finally {
-			shut();
-		}
+		await open({
+			dataDir: s.dir(),
+			finalTaprootWallet: undefined,
+			assetConversion: undefined,
+			extensions: [reader(told)]
+		});
 		expect(told).to.deep.equal([['regtest', false, NOBODYS]]);
 	});
 
@@ -376,13 +367,5 @@ describe('The rules a final wallet runs under', function () {
 		expect(await attached(store, {})).to.deep.equal([
 			['mainnet', false, NOBODYS]
 		]);
-	});
-
-	it("are regtest's for a test's double, which has no identity, until it turns them on", (): void => {
-		expect(underMainnetRules()).to.equal(false);
-		const double = {};
-		expect(underMainnetRules(double)).to.equal(false);
-		turnOnMainnetRules(double);
-		expect(underMainnetRules(double)).to.equal(true);
 	});
 });

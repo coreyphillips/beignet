@@ -5,7 +5,7 @@ import { MAX_LIGHTNING_PAYLOAD } from '../message/custom-records';
 import { isAssetOpeningType, assetOpeningNegotiated } from './asset-opening';
 import { Feature, type FeatureFlags } from './flags';
 
-/** Private regtest extension. Each participant must explicitly select this profile. */
+/** Private extension. Each participant must explicitly select this profile. */
 export function assetSpliceNegotiated(
 	channelType: string,
 	local: FeatureFlags,

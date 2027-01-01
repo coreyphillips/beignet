@@ -988,7 +988,9 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		const network = source.electrumNetwork;
 		const rule = fundingProofRule(this, network);
 		if (!rule)
-			throw new Error('Asset splice inclusion requires a regtest backend');
+			throw new Error(
+				'Asset splice inclusion requires a regtest or mainnet backend'
+			);
 		if (rule.realBlocks)
 			return this.fundingProofs.prove(txid, height, rule.headerFloor);
 		const generation = this.serverGeneration;

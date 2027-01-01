@@ -153,23 +153,23 @@ export enum Feature {
 	OPTION_ASSET_CHILD_CUSTODY = 452,
 	/** Private, two-contributor asset opening version 1 (init pair 456/457). */
 	OPTION_DUAL_FUNDED_ASSETS = 456,
-	/** Private regtest asset splice v1, optional bit 459. */
+	/** Private asset splice v1, optional bit 459. */
 	OPTION_ASSET_SPLICE = 458,
 	OPTION_ASSET_SPLICE_RECOVERY = 460,
 	/**
-	 * Private regtest asset conversion v1, optional bit 463. Between two
+	 * Private asset conversion v1, optional bit 463. Between two
 	 * generation 6 peers it also stands for the plain final type and its
 	 * simple close.
 	 */
 	OPTION_ASSET_CONVERSION = 462,
 	/**
-	 * Private regtest routed asset payments (#2187), optional bit 465:
+	 * Private routed asset payments (#2187), optional bit 465:
 	 * version 2 update rounds carry an onion and a host record. Requires bit
 	 * 461, and so 459 and 457, with quiescence and splicing.
 	 */
 	OPTION_ASSET_SPLICE_PAYMENTS = 464,
 	/**
-	 * Private regtest cooperative close of an asset channel of the splice
+	 * Private cooperative close of an asset channel of the splice
 	 * profile (#2226), optional bit 467. Requires bit 461.
 	 */
 	OPTION_ASSET_CLOSE = 466

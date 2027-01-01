@@ -27,7 +27,7 @@ export interface IFinalWalletBinding {
 	assetSplice?: boolean;
 	/** Fresh regtest enrollment with a distinct recoverable asset channel type. */
 	assetSpliceRecovery?: boolean;
-	/** Fresh regtest enrollment that runs plain final channels and recoverable asset channels side by side. */
+	/** Fresh enrollment, on regtest or mainnet, that runs plain final channels and recoverable asset channels side by side. */
 	assetConversion?: boolean;
 	encryptionKey: Buffer;
 	nodeId: string;
@@ -170,7 +170,7 @@ export function installFreshWallet(
 	}
 }
 
-/** Finish only the second exclusive link of a fresh, authenticated regtest wallet. */
+/** Finish only the second exclusive link of a fresh, authenticated final wallet. */
 export function finishStagedDaemonWallet(
 	file: string,
 	binding: IFinalWalletBinding
@@ -178,7 +178,7 @@ export function finishStagedDaemonWallet(
 	const fs = nodeFs();
 	const identity = finalWalletIdentity(file, binding);
 	if (!admitsFinalIdentity(identity))
-		throw new Error('Expected a regtest wallet');
+		throw new Error('Expected a final wallet that may run on its network');
 	const signerFile = file + SIGNER_SUFFIX;
 	const installed = fs.lstatSync(signerFile, { bigint: true });
 	if (!installed.isFile())

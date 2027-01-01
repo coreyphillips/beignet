@@ -80,7 +80,7 @@ const ASSET_FEE_CAPS = Object.freeze({
 	payment: 15_000,
 	channel: 265_000
 });
-const CHANNEL_CAP = 1_000_000;
+const CHANNEL_CAP = 5_000_000;
 
 /** The target of every regtest header. */
 export const REGTEST_HEADER_TARGET = 0x207fffff;
@@ -146,17 +146,16 @@ const NETWORKS: readonly IFinalWalletNetwork[] = [
 ];
 
 /**
- * Whether a generation 6 wallet may run on mainnet. Off: a final wallet is
- * refused on every network but regtest. Tests turn it on to drive a mainnet
- * wallet over a fake chain; nothing else may, and the package does not
- * export it.
+ * Whether a generation 6 wallet may run on mainnet. Every earlier generation
+ * is refused there, and every generation on testnet and signet. The package
+ * does not export it.
  *
- * Once a release has it on, no later one may turn it off. Such a release would
- * refuse to open the wallets made in between, and nobody would watch their
- * channels. The brake is the record's `channelCap`: a release that lowers it
- * keeps channels from opening and growing. What else it has to do is said there.
+ * No later release may turn it off. Such a release would refuse to open the
+ * wallets made before it, and nobody would watch their channels. The brake is
+ * the record's `channelCap`: a release that lowers it keeps channels from
+ * opening and growing. What else it has to do is said there.
  */
-export const mainnetFinalWallets = { enabled: false };
+export const mainnetFinalWallets = { enabled: true };
 
 /** The one gate: whether a wallet of this generation may run on this network. */
 export function admitsFinalNetwork(
