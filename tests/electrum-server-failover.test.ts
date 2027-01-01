@@ -3088,26 +3088,96 @@ describe('Electrum connection that a sibling instance made', () => {
 		expect(client.subscribedHashes).to.include(walletScriptHash);
 	});
 
-	it('is read for what a refresh missed that had failed, and for nothing else', async () => {
-		await fails();
-		await siblingConnects();
-		await poll();
-		expect(refreshSpy.callCount, 'none had failed').to.equal(0);
+	describe('and a refresh that failed', () => {
+		const connects = async (): Promise<void> => {
+			await electrum.connectToElectrum({ servers: serverA });
+			await flush();
+			connectionEvents.length = 0;
+		};
+		const mark = (marks: object): void => {
+			Object.assign(electrum.wallet, marks);
+		};
 
-		Object.assign(electrum.wallet, { refreshFailed: true });
-		// Its own connection has worked, so the poll has nothing to do.
-		await poll();
-		expect(refreshSpy.callCount, 'nothing was lost').to.equal(0);
-		await fails();
-		await siblingConnects();
-		await poll();
-		expect(refreshSpy.callCount).to.equal(1);
-		// A connect of its own reads it as well, and only one that works.
-		await fails();
-		expect(refreshSpy.callCount).to.equal(1);
-		await electrum.connectToElectrum({ servers: serverA });
-		await flush();
-		expect(refreshSpy.callCount).to.equal(2);
+		it('is made again by the poll, whoever has repaired the connection', async () => {
+			await connects();
+			await poll();
+			expect(refreshSpy.callCount, 'none had failed').to.equal(0);
+			mark({ refreshFailed: true });
+			await poll();
+			expect(refreshSpy.callCount).to.equal(1);
+		});
+
+		it('is made again with a connect, and only with one that works', async () => {
+			mark({ refreshFailed: true });
+			await fails();
+			expect(refreshSpy.callCount).to.equal(0);
+			await connects();
+			expect(refreshSpy.callCount).to.equal(1);
+		});
+
+		for (const [how, next] of [
+			['while the connection stands', poll],
+			['where each of them ends the connection', connects]
+		] as const) {
+			it(`is made again less and less often, ${how}`, async () => {
+				await connects();
+				const clock = useFakeClock(['Date']);
+				try {
+					mark({ refreshFailed: true });
+					const asked: number[] = [];
+					for (let s = 0; s <= 1300; s += 10) {
+						await next();
+						if (refreshSpy.callCount > asked.length) asked.push(s);
+						clock.tick(10_000);
+					}
+					expect(asked).to.deep.equal([0, 20, 60, 140, 300, 620, 1220]);
+				} finally {
+					clock.restore();
+				}
+			});
+		}
+
+		it('has the short wait again once one has ended well, and not for one under way', async () => {
+			await connects();
+			const clock = useFakeClock(['Date']);
+			try {
+				mark({ refreshFailed: true });
+				await poll();
+				clock.tick(20_000);
+				await poll();
+				expect(refreshSpy.callCount).to.equal(2);
+				// A refresh takes the mark away when it begins.
+				mark({ refreshFailed: false, isRefreshing: true });
+				await poll();
+				mark({ refreshFailed: true, isRefreshing: false });
+				clock.tick(20_000);
+				await poll();
+				expect(refreshSpy.callCount, 'it has failed too').to.equal(2);
+
+				mark({ refreshFailed: false });
+				await poll();
+				mark({ refreshFailed: true });
+				await poll();
+				expect(refreshSpy.callCount, 'one had worked').to.equal(3);
+				clock.tick(20_000);
+				await poll();
+				expect(refreshSpy.callCount).to.equal(4);
+			} finally {
+				clock.restore();
+			}
+		});
+
+		it('waits for the subscriptions that a connect is still restoring', async () => {
+			const gate = createGate();
+			subscriptionGate = gate;
+			await connects();
+			mark({ refreshFailed: true });
+			await poll();
+			expect(refreshSpy.callCount).to.equal(0);
+			gate.release();
+			await flush();
+			expect(refreshSpy.callCount).to.equal(1);
+		});
 	});
 
 	it('is not read for a wallet that was stopped meanwhile', async () => {

@@ -794,6 +794,28 @@ describe('Electrum: one request to the connected server and to no other', functi
 				expect(wallet.refreshFailed).to.equal(false);
 			});
 
+			it('one does not go on asking for what ends its connection', async () => {
+				const [server, only] = await empty();
+				server.answers[HISTORY] = (): object => {
+					server.drop();
+					return {};
+				};
+				const { wallet, polls } = await opens(only);
+				await until('the first refresh has ended', () => wallet.refreshFailed);
+				for (let n = 0; n < 6; n++) {
+					await polls();
+					await wait(50);
+					await until('a refresh has ended', () => !wallet.isRefreshing);
+				}
+				expect(wallet.refreshFailed).to.equal(true);
+				expect(wallet.electrum.connectedToElectrum).to.equal(true);
+				expect(server.connections).to.equal(1);
+				expect(
+					dialled,
+					'the first, its repeat, and then no more'
+				).to.have.length(3);
+			});
+
 			it('one hears of blocks and payments over the connection that another has made', async () => {
 				const [server, only] = await empty();
 				server.silent = true;

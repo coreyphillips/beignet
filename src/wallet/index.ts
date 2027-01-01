@@ -723,8 +723,9 @@ export class Wallet {
 	}
 
 	/** Whether a refresh failed, or left a transaction unread or a window
-	 *  address unsubscribed, since the last refresh began. The next block or
-	 *  connect refreshes in full while it is set. */
+	 *  address unsubscribed, since the last refresh began. While it is set
+	 *  the next block refreshes in full, and the connection poll asks for
+	 *  another refresh, less and less often. */
 	public get refreshFailed(): boolean {
 		return this._refreshFailed;
 	}

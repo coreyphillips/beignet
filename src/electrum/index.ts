@@ -95,6 +95,9 @@ const DISCONNECTED_ERROR = 'Electrum instance is disconnected.';
 /** Answer of every call that needs a server, for a wallet created offline. */
 const OFFLINE_ERROR = 'The wallet was created with remainOffline.';
 
+/** The longest wait until a refresh that failed is asked for again. */
+const REFRESH_RETRY_MOST_MS = 600_000;
+
 /** A script in the ASM form bitcoind prints, or '' for one it cannot read. */
 const bitcoinScriptAsm = (script: Buffer): string => {
 	try {
@@ -696,6 +699,10 @@ export class Electrum {
 	 *  before it, and when a history or UTXO listing is answered in part,
 	 *  since the failed part is left out rather than failing the listing. */
 	private _fullRefreshOwed = true;
+	/** From when on a refresh that failed may be asked for again, and the wait
+	 *  before that. See retryRefresh. */
+	private _refreshRetryAt = 0;
+	private _refreshRetryWait = 0;
 	/** Tests set a shorter one. */
 	private dialTimeoutMs = DIAL_TIMEOUT_MS;
 	/** When the server last answered a request without an error. */
@@ -1235,13 +1242,9 @@ export class Electrum {
 		this.restoreSubscriptions(electrumNetwork)
 			.then(
 				() => {
-					// A refresh that ended with an earlier connect, or with the
-					// connection, has left the chain unread, and the next one may
-					// only come with a block. Asked for here and not at the connect,
-					// where a status that has changed asks for it as well.
-					if (!this._disconnected && this._wallet.refreshFailed) {
-						void refreshLiveWallet(this._wallet);
-					}
+					// Here and not at the connect, where a status that has changed
+					// asks for a refresh as well.
+					this.retryRefresh();
 					if ((restoreDebtSeq.get(electrumNetwork) ?? 0) !== debtSeenAt) {
 						return;
 					}
@@ -1275,6 +1278,32 @@ export class Electrum {
 				if (at >= 0) left.splice(at, 1);
 				if (left.length === 0) restoresInFlight.delete(electrumNetwork);
 			});
+	}
+
+	/**
+	 * Asks again for a refresh that failed. It has left the chain unread, and
+	 * the next one may only come with a block. Less and less often for as long
+	 * as it goes on failing: the refresh can itself be what ends the connection,
+	 * and nothing is sent or heard while there is none.
+	 */
+	private retryRefresh(): void {
+		if (this._disconnected) return;
+		if (!this._wallet.refreshFailed) {
+			// One that is under way has not ended well yet.
+			if (!this._wallet.isRefreshing) {
+				this._refreshRetryAt = 0;
+				this._refreshRetryWait = 0;
+			}
+			return;
+		}
+		const now = Date.now();
+		if (now < this._refreshRetryAt) return;
+		this._refreshRetryWait = Math.min(
+			Math.max(2 * this._refreshRetryWait, 2 * POLLING_INTERVAL),
+			REFRESH_RETRY_MOST_MS
+		);
+		this._refreshRetryAt = now + this._refreshRetryWait;
+		void refreshLiveWallet(this._wallet);
 	}
 
 	/**
@@ -3621,12 +3650,14 @@ export class Electrum {
 				const owed =
 					this._restoreOwed === this.electrumNetwork ||
 					subscriptionRestoreOwed.has(this.electrumNetwork);
-				if (
-					!this._disconnected &&
-					(found ||
-						(owed && !restoreIsRunning(this.electrumNetwork, Date.now())))
-				) {
+				if (this._disconnected) return;
+				const running = restoreIsRunning(this.electrumNetwork, Date.now());
+				if (found || (owed && !running)) {
 					this.restoreSubscriptionsBestEffort(this.electrumNetwork);
+				} else if (!running) {
+					// The connection may have stood all the time, or another wallet
+					// has repaired it.
+					this.retryRefresh();
 				}
 			}
 		} catch (e) {
