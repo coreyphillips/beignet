@@ -14026,7 +14026,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	): Promise<void> {
 		if (!Buffer.isBuffer(id) || id.length !== 32 || !this.assetSplice)
 			throw Error(
-				'Asset splicing requires an enrolled regtest wallet and its splice provider'
+				'Asset splicing requires an enrolled wallet and its splice provider'
 			);
 		await this.assetSplice.start(id.toString('hex'), options);
 	}

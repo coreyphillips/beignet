@@ -1,6 +1,6 @@
 # Routed asset payments on the private splice profile
 
-The design for two Beignet peers, issue [#2187](https://github.com/coreyphillips/beignet/issues/2187), written at its Step 2. It is implemented for regtest, and its three-party regtest between a bitcoin payer, a primary and a wallet behind it passed in Step 7. Code in the sections written at Step 2 is cited at `e768e977`, the integration branch after Step 1.
+The design for two Beignet peers, issue [#2187](https://github.com/coreyphillips/beignet/issues/2187), written at its Step 2. It is implemented for regtest and, in generation 6 wallets, mainnet, and its three-party regtest between a bitcoin payer, a primary and a wallet behind it passed in Step 7. Code in the sections written at Step 2 is cited at `e768e977`, the integration branch after Step 1.
 
 An asset channel of the private splice profile (a dual-funded asset opening, or the asset era of a [conversion](ASSET-CONVERSION-SPLICE.md)) changes its commitments only in update rounds of its own (`startAssetSpliceUpdate`, [EXTENSIONS.md](EXTENSIONS.md), "Private asset splices on regtest"). A round already carries HTLCs with allocations by asset ID, and the commitment already has their outputs, second-level spends and claims. What a routed payment needs above that is missing: an onion, a way into the node's payment layer, the node's asset rules, and a chain exit at each HTLC's deadline.
 
@@ -32,7 +32,7 @@ Each row was read at `e768e977`, and those marked "checked" were run on a scratc
 ## Scope
 
 - **Which channels.** An asset current type of the recovery profile: an asset opening of generation 5, and an asset era of a generation 6 channel, which keeps the generation 5 type. Not generations 3 and 4: they have no remedy for a revoked asset commitment with HTLCs (ASSET-CONVERSION-SPLICE.md, "A wallet that runs both types").
-- **Where.** Private channels on regtest, as the profile is (final wallets are refused off regtest, `src/lightning/storage/final-daemon-admission.ts:48`), between two Beignet peers that both set the feature pair below.
+- **Where.** Private channels, as the profile is, on regtest and, in generation 6 wallets, on mainnet (`src/lightning/storage/final-daemon-admission.ts`), between two Beignet peers that both set the feature pair below.
 - **Refused on asset legs**, as on the overlay, for unchanged reasons:
   - blinded paths: a path is built from the node's own channels, and a blinded asset part is refused;
   - holds for an offline receiver: `hold_htlc` rides a blinded path;
@@ -671,7 +671,7 @@ Taken by the owner:
 Decided here:
 8. The sponsor coins are reserved from the wallet's own sends, opens, splices and conversions (`SPONSOR_COINS_RESERVED`), a visible change, since ordinary coins are not frozen as the overlay's fee coins are.
 9. Only the recovery type carries payments, since generations 3 and 4 cannot punish a revoked asset commitment with HTLCs.
-10. Private and regtest only, like the profile.
+10. Private only, like the profile.
 11. Blinded paths, holds for an offline receiver and announcement stay refused on asset legs: nothing in the profile changes their reasons.
 12. A version 2 intent rather than BOLT 2 adds beside the round, since the round is already the unit both hosts sign and both sides replay. A second transcript would be a second ledger.
 13. The pair is 464/465, not 463: 463 is the conversion's, and an earlier peer refuses a version 2 intent.

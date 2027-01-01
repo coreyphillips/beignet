@@ -1676,7 +1676,7 @@ export class ChainWatcher extends EventEmitter {
 		);
 	}
 
-	/** Keep checking the authenticated regtest funding output after it reaches depth. */
+	/** Keep checking the authenticated funding output of a final channel after it reaches depth. */
 	watchFinalFundingOutput(
 		channelId: Buffer,
 		txid: string,

@@ -19,7 +19,6 @@ import { noopLogger } from '../../src/logger';
 import { Feature, type FeatureFlags } from '../../src/lightning/features';
 import type { IFinalWalletBinding } from '../../src/lightning/storage/final-wallet-format';
 import { scratch } from '../lightning/helpers/channel-type-pairs';
-import { enterNetwork } from '../lightning/helpers/final-network';
 
 type Options = NonNullable<Parameters<typeof BeignetNode.create>[0]>;
 
@@ -40,16 +39,16 @@ const wallet = {
 /** What `init` says too (final-wallet-init-network.test.ts). */
 const DEVICE_BOUND =
 	"This wallet's channels live on this disk only. " +
-	'Your recovery words bring back on-chain coins, never a channel. ' +
+	'Your recovery words bring back on-chain bitcoin, never a channel or an asset. ' +
 	'A copy of this folder cannot sign, close or claim. ' +
 	'If the disk is lost while channels are open, their balance is lost unless the other side closes, and even then no tool collects it yet. ' +
 	'Never copy, move or roll back this folder. ' +
 	'Keep it online: never off for more than a few hours, and never while a payment is open. ' +
 	'Keep a confirmed coin of 25,000 sats for fees. ' +
-	'Such wallets are new: one final channel holds 1,000,000 sats at most. ' +
+	'Such wallets are new: one final channel holds 5,000,000 sats at most. ' +
 	'An ordinary channel has no such limit and is lost with the disk too.';
-const ONLY_REGTEST =
-	'Final wallet requires regtest, encrypted local SQLite and full database backup';
+const REFUSED =
+	'Final wallet requires regtest, or mainnet with assetConversion, encrypted local SQLite and full database backup';
 
 const refusalOf = async (
 	making: Promise<BeignetNode>
@@ -87,7 +86,6 @@ describe('A final wallet that create() makes', function () {
 	const mainnet = { ...wallet, network: 'mainnet' as const };
 
 	it('needs the word on mainnet, which is true and nothing else, and says what it stands for', async (): Promise<void> => {
-		s.closing(enterNetwork('mainnet'));
 		for (const word of [undefined, false, null, 1, 'true']) {
 			const dataDir = path.join(s.dir(), 'data');
 			const { code, message } = await refusalOf(
@@ -108,7 +106,6 @@ describe('A final wallet that create() makes', function () {
 	});
 
 	it('is a mainnet wallet of generation 6 with the word, and is not asked for it again', async (): Promise<void> => {
-		s.closing(enterNetwork('mainnet'));
 		await BeignetNode.create({
 			...mainnet,
 			dataDir: s.dir(),
@@ -128,7 +125,7 @@ describe('A final wallet that create() makes', function () {
 		expect(letThrough[1]).to.equal(undefined);
 	});
 
-	it('is of no other kind on mainnet, and of none while the gate is shut, whatever is accepted', async (): Promise<void> => {
+	it('is of no other kind on mainnet, and of none on testnet and signet, whatever is accepted', async (): Promise<void> => {
 		const kinds: Array<Partial<Options>> = [
 			{ assetConversion: undefined },
 			{ assetConversion: undefined, finalCommitmentUpdates: true },
@@ -152,21 +149,11 @@ describe('A final wallet that create() makes', function () {
 				const label = `${network} ${JSON.stringify(kind)}`;
 				expect([code, message], label).to.deep.equal([
 					'INVALID_PARAMS',
-					ONLY_REGTEST
+					REFUSED
 				]);
 				expect(fs.existsSync(dataDir), label).to.equal(false);
 			}
 		};
-		for (const kind of kinds) await refused(kind);
-		const { code, message } = await refusalOf(
-			BeignetNode.create({
-				...mainnet,
-				dataDir: s.dir(),
-				acceptDeviceBoundChannels: true
-			})
-		);
-		expect([code, message]).to.deep.equal(['INVALID_PARAMS', ONLY_REGTEST]);
-		s.closing(enterNetwork('mainnet'));
 		for (const kind of [...kinds, { assetConversion: true }])
 			await refused(kind);
 		expect(letThrough).to.deep.equal([]);

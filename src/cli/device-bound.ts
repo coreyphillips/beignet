@@ -14,7 +14,7 @@ const sats = (amount = 0): string => `${amount.toLocaleString('en-US')} sats`;
 export function deviceBoundText(network: IFinalWalletNetwork): string {
 	return [
 		"This wallet's channels live on this disk only.",
-		'Your recovery words bring back on-chain coins, never a channel.',
+		'Your recovery words bring back on-chain bitcoin, never a channel or an asset.',
 		'A copy of this folder cannot sign, close or claim.',
 		'If the disk is lost while channels are open, their balance is lost ' +
 			'unless the other side closes, and even then no tool collects it yet.',

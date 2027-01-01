@@ -54,7 +54,8 @@ const PAIR =
 const QUESTION = 'wrong: Invalid or unsupported asset splice funding height';
 const NO_HEADER = 'unavailable: Asset splice header unavailable';
 const NO_PROOF = 'unavailable: Asset splice transaction proof unavailable';
-const SHUT = 'wrong: Asset splice inclusion requires a regtest backend';
+const SHUT =
+	'wrong: Asset splice inclusion requires a regtest or mainnet backend';
 
 class Wallet {
 	readonly backend: ElectrumBackend;
@@ -183,8 +184,7 @@ describe('The proof of a funding under the rules for real blocks', function () {
 			);
 		});
 
-		it('is refused while mainnet is shut, and on testnet and signet always', async (): Promise<void> => {
-			expect(await at(height).ask(height, txid)).to.deep.equal([SHUT]);
+		it('is refused on testnet and signet', async (): Promise<void> => {
 			shut = enterNetwork('mainnet');
 			for (const network of ['bitcoinTestnet', 'bitcoinSignet', 'other'])
 				expect(

@@ -1542,6 +1542,7 @@ describe('Asset payments (issue #2093, step 8)', function () {
 				// #2403: a final wallet's start asks for its extension.
 				'finalProviderRequired:v1',
 				'proveBlocks:v1',
+				'mainnetFinalWallets:v1',
 				'dualFunding:v1',
 				'assetSplice:v1',
 				'assetSpliceRecovery:v1',

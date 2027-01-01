@@ -225,7 +225,7 @@ describe('The network of a final wallet is spelled in one file', function () {
 
 	it('leaves sentences, types and the record helpers alone', function () {
 		for (const text of [
-			"throw new Error('Expected a regtest wallet');",
+			"throw new Error('Asset splice inclusion requires a regtest or mainnet backend');",
 			'// regtest',
 			"import type { IChannelKeys } from '../keys/wallet-keys';",
 			"import { bip32RootFromSeed } from '../keys/wallet-keys';",

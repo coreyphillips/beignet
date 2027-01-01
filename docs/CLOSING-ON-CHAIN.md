@@ -2,7 +2,7 @@
 
 A channel's way out is a transaction that both sides signed before anybody needed it. Its fee was fixed then, and blocks may cost more when it goes out. This document says what the node does about that, what it may cost, and what an app can tell a person who waits. After that it says where the money is once the close is there, when everything is over, and what is different where the data here is older than the peer's.
 
-It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules. Today only `mainnetRulesOnRegtest` turns these rules on, for tests. Without them nothing of that happens, `fundingUnreadSince` is absent, and the only word of `exit` is `peer`. The rest holds for every final channel. An ordinary channel has [`fundingUnreadSince`](#fundingunreadsince) too.
+It is about final channels. The parts up to [What the close brings](#what-the-close-brings) hold under mainnet's rules: on mainnet, and on regtest with the option `mainnetRulesOnRegtest`, for tests. Without them nothing of that happens, `fundingUnreadSince` is absent, and the only word of `exit` is `peer`. The rest holds for every final channel. An ordinary channel has [`fundingUnreadSince`](#fundingunreadsince) too.
 
 ## What the node does by itself
 

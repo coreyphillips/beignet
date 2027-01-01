@@ -184,9 +184,8 @@ describe('Whether a block is real, for the wallet host', function () {
 			];
 			const no = [false, 'unavailable'];
 			const yes = [true, 'proved 6', list1(5, height)];
-			expect(await answers(real(height + 5), block), 'shut').to.deep.equal(no);
+			expect(await answers(real(height + 5), block)).to.deep.equal(yes);
 			shut = enterNetwork('mainnet');
-			expect(await answers(real(height + 5), block), 'open').to.deep.equal(yes);
 			for (const network of ['bitcoinTestnet', 'bitcoinSignet', 'other'])
 				expect(
 					await answers(real(height + 5, network), block),

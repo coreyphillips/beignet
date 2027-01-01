@@ -119,10 +119,10 @@
 		"another network at header 118: header 101, proof of TX at 101 | headers 102 to 117 | headers 118 to 120 -> AssetSpliceTipChangedError: The accepted tip or server changed during asset splice verification"
 	],
 	"is refused on every other network": [
-		"bitcoin: nothing -> Error: Asset splice inclusion requires a regtest backend",
-		"bitcoinTestnet: nothing -> Error: Asset splice inclusion requires a regtest backend",
-		"bitcoinSignet: nothing -> Error: Asset splice inclusion requires a regtest backend",
-		"other: nothing -> Error: Asset splice inclusion requires a regtest backend"
+		"bitcoin: nothing -> Error: Asset splice block header claims too little work",
+		"bitcoinTestnet: nothing -> Error: Asset splice inclusion requires a regtest or mainnet backend",
+		"bitcoinSignet: nothing -> Error: Asset splice inclusion requires a regtest or mainnet backend",
+		"other: nothing -> Error: Asset splice inclusion requires a regtest or mainnet backend"
 	],
 	"goes back more than 2,016 headers in steps, each with a row": [
 		"step 1: header 2158 | headers 2158 to 2143 | headers 2142 to 2127 | headers 2126 to 2111 | headers 2110 to 2095 | headers 2094 to 2079 | headers 2078 to 2063 | headers 2062 to 2047 | headers 2046 to 2031 -> ChainBackendUnavailableError, unavailable: Historical asset splice header verification is in progress",

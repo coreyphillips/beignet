@@ -2063,7 +2063,7 @@ export class SqliteStorage implements IStorageBackend {
 			!/^[0-9a-f]{64}$/.test(channelId)
 		)
 			throw new Error(
-				'Asset channel repair requires its regtest wallet binding and channel ID'
+				'Asset channel repair requires its wallet binding and channel ID'
 			);
 		assertExistingWalletFile(dbPath);
 		const key = Buffer.from(binding.encryptionKey);
@@ -7757,7 +7757,7 @@ export class SqliteStorage implements IStorageBackend {
 			this.walletIdentity !==
 				JSON.stringify([this.finalGeneration, nodeId, name])
 		)
-			throw new Error('Expected the enrolled regtest final wallet identity');
+			throw new Error('Expected the enrolled final wallet identity');
 		const authority = this.requireOpeningAuthority();
 		authority.assertDaemonEnrollment();
 		authority.assertEnforceableExits((id) => this.openingExitBytes(id));

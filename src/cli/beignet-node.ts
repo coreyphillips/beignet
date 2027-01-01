@@ -551,7 +551,7 @@ export interface BeignetNodeOptions
 	maxInboundPeers?: number;
 	/** Open anchor channels (default true); false opens legacy static_remotekey channels. */
 	preferAnchors?: boolean;
-	/** Opt in to an original, freshly generated regtest type-80 wallet. */
+	/** Opt in to an original, freshly generated type-80 wallet: on regtest, or with assetConversion also on mainnet. */
 	finalTaprootWallet?: boolean;
 	/** Enroll a new regtest wallet for type-80 payments, splicing and closes. */
 	finalCommitmentUpdates?: boolean;
@@ -561,12 +561,12 @@ export interface BeignetNodeOptions
 	assetSplice?: boolean;
 	/** Enroll a fresh regtest wallet for revocable asset payouts across splices. */
 	assetSpliceRecovery?: boolean;
-	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
+	/** Enroll a fresh wallet, on regtest or mainnet, that runs plain final channels and recoverable asset channels side by side. */
 	assetConversion?: boolean;
 	/**
 	 * Accept that the channels of the final wallet that create() is about to
-	 * make are lost with its data directory. Needed off regtest, where no
-	 * release makes such a wallet yet. A later start does not ask.
+	 * make are lost with its data directory. Needed on mainnet. A later start
+	 * does not ask.
 	 */
 	acceptDeviceBoundChannels?: boolean;
 	/**
@@ -3437,7 +3437,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		)
 			throw new BeignetError(
 				'INVALID_PARAMS',
-				'Final wallet requires regtest, encrypted local SQLite and full database backup'
+				'Final wallet requires regtest, or mainnet with assetConversion, encrypted local SQLite and full database backup'
 			);
 		if (
 			opts.finalTaprootWallet &&

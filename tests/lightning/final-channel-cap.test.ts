@@ -1,6 +1,6 @@
 /**
  * The cap of a final channel. Under mainnet's rules a channel's funding output
- * holds at most 1,000,000 sats, both sides' parts together. Each side holds
+ * holds at most 5,000,000 sats, both sides' parts together. Each side holds
  * the cap by itself at each of the four places where a channel's size is
  * agreed: an opening, a splice of a bitcoin channel, a splice of an asset
  * channel, and a switch to an asset. The way back to bitcoin is open at any
@@ -71,11 +71,11 @@ import {
 import { SetEstimate } from './helpers/final-rates';
 import { RECORD_SPLICE } from './helpers/record-splice-host';
 
-const CAP = 1_000_000n;
+const CAP = 5_000_000n;
 /** What a pair of the fixture holds without more. */
 const PAIR = 140_000n;
 const over = (sats: bigint): string =>
-	`A final channel holds at most 1000000 sats, and this one would hold ${sats}`;
+	`A final channel holds at most 5000000 sats, and this one would hold ${sats}`;
 const RATES = { fundingFeeratePerkw: 1000, commitmentFeeratePerkw: 1000 };
 /** Which of the two sides hold to mainnet's rules. */
 type Rules = readonly [boolean, boolean];
@@ -104,7 +104,7 @@ describe('The cap of a final channel', function () {
 	const side = (rules: boolean): ILifeSide => ({
 		rules,
 		feeEstimator: new SetEstimate(4),
-		funds: 2_000_000
+		funds: 6_000_000
 	});
 	const pairOf = (rules: Rules): ILiveNodes => {
 		const live = plainNodes(s, [side(rules[0]), side(rules[1])]);
@@ -138,7 +138,12 @@ describe('The cap of a final channel', function () {
 
 	/** The options of a pair that holds `sats`, whose sides hold to the rules or not. */
 	const holding = (sats: bigint, rules: Rules): IPairOptions => ({
-		terms: { ...FIT_TERMS, moreSats: Number(sats - PAIR) },
+		// The acceptor's part covers its reserve, a hundredth of the largest one.
+		terms: {
+			...FIT_TERMS,
+			acceptorSats: 100_000,
+			moreSats: Number(sats - PAIR)
+		},
 		built: (m: ChannelManager, i): void => {
 			if (!rules[i]) return;
 			const { config } = m as unknown as {

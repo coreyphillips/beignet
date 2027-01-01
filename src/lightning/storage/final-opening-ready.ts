@@ -199,7 +199,7 @@ export function readyKeys(
 		JSON.parse(identity)[1] !==
 			finalNodeKeys(network, root).nodePublicKey.toString('hex')
 	)
-		throw new Error('Readiness requires the enrolled regtest wallet');
+		throw new Error('Readiness requires the enrolled wallet');
 	const keys = finalChannelKeys(network, root, session.channelKeyIndex);
 	if (
 		keys.channelBasepoints.fundingPubkey.toString('hex') !==

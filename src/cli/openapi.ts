@@ -5056,7 +5056,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 										finalTaproot: {
 											type: 'boolean',
 											description:
-												'Request a private final type-80 opening between freshly enrolled regtest wallets.'
+												'Request a private final type-80 opening between enrolled final wallets.'
 										},
 										fundingFeeratePerkw: { type: 'number' },
 										commitmentFeeratePerkw: { type: 'number' },
@@ -5249,7 +5249,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 			'/channel/asset-splice': {
 				post: {
 					summary:
-						'Start a private regtest asset splice using the wallet contribution policies',
+						'Start a private asset splice using the wallet contribution policies',
 					tags: ['Channels'],
 					requestBody: bodyContent({
 						channelId: 'string',

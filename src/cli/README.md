@@ -89,13 +89,13 @@ await node.destroy();
 | `websocketPort?` | `number` | Accept inbound Lightning peers over WebSocket (RFC 6455) on this port. Opt-in and additive: coexists with the TCP listener on listenPort. |
 | `maxInboundPeers?` | `number` | Inbound peer connections (default 125); once this many are up, only peers holding a channel with this node are admitted. |
 | `preferAnchors?` | `boolean` | Open anchor channels (default true); false opens legacy static_remotekey channels. |
-| `finalTaprootWallet?` | `boolean` | Opt in to an original, freshly generated regtest type-80 wallet. |
+| `finalTaprootWallet?` | `boolean` | Opt in to an original, freshly generated type-80 wallet: on regtest, or with assetConversion also on mainnet. |
 | `finalCommitmentUpdates?` | `boolean` | Enroll a new regtest wallet for type-80 payments, splicing and closes. |
 | `dualFundedAssets?` | `boolean` | Enroll a fresh regtest wallet for dual-funded asset channel opening. |
 | `assetSplice?` | `boolean` | Enroll a fresh regtest wallet for asset channel splices. |
 | `assetSpliceRecovery?` | `boolean` | Enroll a fresh regtest wallet for revocable asset payouts across splices. |
-| `assetConversion?` | `boolean` | Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. |
-| `acceptDeviceBoundChannels?` | `boolean` | Accept that the channels of the final wallet that create() is about to make are lost with its data directory. Needed off regtest, where no release makes such a wallet yet. A later start does not ask. |
+| `assetConversion?` | `boolean` | Enroll a fresh wallet, on regtest or mainnet, that runs plain final channels and recoverable asset channels side by side. |
+| `acceptDeviceBoundChannels?` | `boolean` | Accept that the channels of the final wallet that create() is about to make are lost with its data directory. Needed on mainnet. A later start does not ask. |
 | `finalChannelPeers?` | `string[]` | For a wallet made with assetConversion that runs under mainnet's rules without an extension for asset channels: the node IDs of the peers it opens plain final channels with, by either side. With none it opens no such channel and does not tell its peers that it could. Channels that are open already do not need it. What is no node ID is left out with a warning, and the node starts. |
 | `mainnetRulesOnRegtest?` | `boolean` | For tests on regtest: run the final wallet under the rules real blocks and fees need, with regtest's difficulty as the floor and the Electrum server's fee estimates. Refused on every other network. The wallet does not keep it, so each start needs it. |
 | `largeChannels?` | `boolean` | option_wumbo (large_channels, default false): advertise the bit and lift the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it. |
@@ -284,7 +284,7 @@ The signatures name three of those IDs: `ChannelIdHex` and `PaymentHashHex` (32 
 | `openChannelV2(pubkey, params)` | `ChannelInfo` | Open dual-funded v2 channel |
 | `closeChannel(channelId, acceptStaleStateRisk?, address?)` | `Promise<{ ok, error? }>` | Cooperative close (`await` it): optional `address` pays an external destination and records the signed payout in on-chain history. Without it, the payout goes to a wallet-scanned address on the change chain, never to a handed-out receive address. A capsule-restored channel needs `acceptStaleStateRisk: true`, because a mutual close signs the balances that row carries |
 | `forceCloseChannel(channelId, acceptStaleStateRisk?)` | `{ ok, error?, commitmentTxid? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. A capsule-restored channel needs `acceptStaleStateRisk: true` |
-| `startAssetSplice(channelIdHex, fundingFeeratePerkw, minimumDepth)` | `Promise<{ started: true }>` | Begin a private asset splice on an enrolled regtest wallet |
+| `startAssetSplice(channelIdHex, fundingFeeratePerkw, minimumDepth)` | `Promise<{ started: true }>` | Begin a private asset splice on an enrolled wallet |
 | `spliceIn(channelId, amountSats, feerate)` | `SpliceResult` | Add funds to existing channel |
 | `spliceOut(channelId, amountSats, feerate, destinationAddress?)` | `SpliceResult` | Withdraw funds from channel, to the wallet or an external address. An address-targeted splice-out counts amount + fee against `maxPaymentSats` and `dailySpendLimitSats` |
 | `quoteChannelSend(address, amountSats, feeratePerkw)` | `Promise<ChannelSendQuote>` | Quote paying an address out of the channels (issue #1922): one channel when its splice-out bound covers amount + fee (the largest spendable balance), else one transaction out of several channels, debited largest first with the fee split in proportion. Amount + fee is checked against `maxPaymentSats` and `dailySpendLimitSats`. Nothing moves; the quote lasts two minutes |
@@ -457,7 +457,7 @@ Automatic execution is **off by default**: pass `autoRebalance: { enabled: true,
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `backup(destPath)` | `Promise<void>` | Create online backup of SQLite database, with its MAC in `<destPath>.hmac` |
-| `backupAssetChannelFrame(channelId, destPath)` | `Promise<void>` | Export an encrypted recovery frame for one funded regtest channel of a generation 5 wallet, or any channel of a generation 6 wallet, to a new file |
+| `backupAssetChannelFrame(channelId, destPath)` | `Promise<void>` | Export an encrypted recovery frame for one funded channel of a generation 5 wallet, or any channel of a generation 6 wallet, to a new file |
 | `storageFiles()` | `string[]` | The live database, its sidecars and the instance lock (paths `POST /backup` refuses to write over) |
 
 Storage encryption: the SQLite database is encrypted at rest by default with a
@@ -525,7 +525,7 @@ With `peerStorageEnabled` (default true) the node advertises
 |--------|---------|-------------|
 | `restoreFromScb(encoded)` | `Promise<{ recovering, skipped, channelCount }>` | Recover channels from an SCB blob (daemon: `POST /restore/scb` with `{ encoded }` or `{ path }`; CLI: `beignet restore scb <file>`) |
 | `beignet restore db <backupFile> [--unauthenticated]` | JSON result | Copy an authenticated database backup into place (OFFLINE, local CLI operation - no daemon call) |
-| `beignet restore asset-channel <channelId> <backupFile>` | JSON result | Repair one funded regtest channel on its enrolled original device while the daemon is stopped: an asset channel, or any channel of a generation 6 wallet. |
+| `beignet restore asset-channel <channelId> <backupFile>` | JSON result | Repair one funded channel on its enrolled original device while the daemon is stopped: an asset channel, or any channel of a generation 6 wallet. |
 | `restoreFromGuardians()` | `Promise<{ exact, framesApplied, guardiansRepaired, epoch }>` | Restore from guardian replicas and start the node on the restored state (daemon: `POST /recovery/restore` with `{ confirm: true }`; CLI: `beignet recovery restore`) |
 | `restoreFromCapsules({ unfenced?, omitAssetChannels? })` | `Promise<{ tier, channelCount, framesApplied, head, newestSeenHead, rejectedCandidates, restartRequired, unfenced?, recovering?, skipped?, omittedAssetChannels? }>` | Peer-storage mode: restore from the Recovery Capsules storage peers returned this session (daemon: `POST /recovery/restore-capsule` with `{ confirm: true }`; CLI: `beignet recovery restore-capsule`). Tier 2 installs the exact state into a fresh database and holds the daemon until a restart; Tier 1 recovers the embedded SCB on the live node. `omitAssetChannels: true` leaves the asset channels the capsule holds out in place of refusing the restore, and lists them in `omittedAssetChannels` as `{ channelId, peerPubkey, capacitySats }`; the payments that were in flight on one are listed by hash in `unresolvedPayments` and stay PENDING with `unresolved` on their rows ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)) |
 
@@ -1820,6 +1820,66 @@ credential at all keeps running but warns
 on stderr: `authentication is off: any local process can drive this daemon;
 run beignet init or set apiToken`.
 
+### A final wallet on mainnet
+
+```bash
+beignet init --network mainnet --asset-conversion --accept-device-bound
+```
+
+makes a new wallet for private final Taproot channels. A final channel holds
+bitcoin, and with an extension for asset channels it can be switched to an
+asset and back. No other option for a final wallet works on mainnet, and a
+wallet that exists cannot become one. `BeignetNode.create()` makes one with
+`assetConversion: true` and `acceptDeviceBoundChannels: true`.
+
+Such wallets are new and early: put no more in one than you can lose. This is
+what `--accept-device-bound` accepts. Without it `init` refuses and says so, and
+when it has made the wallet it says it again (`deviceBound` in its answer):
+
+- The channels live on this disk only. The recovery words bring back on-chain
+  bitcoin, never a channel, and never an asset, on chain or not.
+- A copy of the folder cannot sign, close or claim. Never copy, move or roll
+  back the folder. Never go back to a snapshot of the disk either: the wallet
+  can take it for the original, with an old state of its channels. If that has
+  happened, [let the peer connect before you close
+  anything](../../docs/CLOSING-ON-CHAIN.md#when-the-data-here-is-older-than-the-peers).
+- If the disk is lost while channels are open, their balance is lost unless the
+  other side closes, and even then no tool collects it yet.
+- Keep it online: never off for more than a few hours, and never while a payment
+  is open. A close or a payment that needs an answer in time gets none from a
+  node that is off.
+- Keep a confirmed coin of 25,000 sats in the wallet for the fees of a close.
+  [Channels](#channels-1) says what the wallet's coins pay at most.
+
+The limits:
+
+- One final channel holds 5,000,000 sats at most, the parts of both sides
+  together. Only a switch back to bitcoin can leave more in it.
+- Without an extension for asset channels, the wallet opens a final channel only
+  with a peer that its `finalChannelPeers` names, and that names it. Put the
+  node IDs in config.json, start the node again, and open with `channel open-v2`:
+
+  ```json
+  { "finalChannelPeers": ["02ab..."] }
+  ```
+
+  ```bash
+  beignet channel open-v2 <pubkey> <sats> --final-taproot
+  ```
+
+- No channel opens with an asset in it. It opens with bitcoin and is switched
+  (`channel conversion-start`).
+- These limits are for final channels. `channel open` makes an ordinary one, and
+  the wallet takes one from any peer, of any size. It lives on this disk only
+  too, and this wallet has no channel backup for it.
+- Fees, claims and payments run under the rules that [Channels](#channels-1) lists
+  for `mainnetRulesOnRegtest`. On mainnet they always hold.
+
+**Before you go back to an earlier release**, close every channel, wait until
+the balances are in the wallet, and send its coins to another one. A release
+that makes no such wallet refuses to start it, and nobody watches its channels
+meanwhile. Every later release starts it.
+
 ### API key management
 
 ```bash
@@ -2078,13 +2138,13 @@ For a two-contributor asset opening, initialize both fresh regtest wallets with 
 
 Each original wallet saves its unilateral exit before sending funding witnesses. After the funding reaches the negotiated depth and the peers exchange `channel_ready`, `GET /channels` reports `NORMAL`. The daemon can then pay and receive invoices. It also forwards: a payment through this node to the peer of a plain final channel, or from that peer onward, is routed like an ordinary private channel's, by the alias this node sent in `channel_ready`. A node with no usable ordinary channel, such as a wallet behind its primary, puts a route hint for the channel in its invoices, with the fee and CLTV delta its peer sent it. The forwarding history lists these forwards. The channel's forwarding fee is the node's forwarding default; per-channel policies do not apply to it yet. Keep a confirmed wallet coin for fees: a forwarded payment's claim on the chain needs one. After restart it checks the funding and reestablishes with the peer before sending another update. A reorg that removes the necessary funding depth suspends payments.
 
-`feeratePerKw` in `GET /channels` is the rate of this node's current commitment. When it stays under half the fee estimate for 144 blocks, the node says so in its log once. With `mainnetRulesOnRegtest`, which is for tests, the feerates of a plain final channel follow the Electrum server's estimate for 6 blocks:
+`feeratePerKw` in `GET /channels` is the rate of this node's current commitment. When it stays under half the fee estimate for 144 blocks, the node says so in its log once. On mainnet, and on regtest with `mainnetRulesOnRegtest`, which is for tests, the feerates of a plain final channel follow the Electrum server's estimate for 6 blocks:
 
 - `POST /channel/open-v2` without `fundingFeeratePerkw` and `commitmentFeeratePerkw` takes both from the estimate, held between 253 and 125,000 sat/kw for the funding and between 253 and 2,500 for the commitment. With no estimate, one older than 2 hours or one above 500 sat/vB it answers 503 `FEE_ESTIMATE_NOT_READY`; a request that names `fundingFeeratePerkw` (253 to 250,000) goes ahead.
 - The side that opened the channel sends `update_fee` when the estimate is a quarter or more away from the commitment's rate, at most once in 6 blocks and only as far as its balance has room. It also keeps room for the fee of two more payments at up to twice the rate, which `maxSendableSats` leaves out.
 - An opening whose commitment feerate is outside 253 to 100,000 sat/kw or whose funding feerate is below 253 is refused, and so is a splice below 253.
 
-The same option holds the way out of a final channel to these rules:
+The way out of a final channel keeps to these rules there:
 
 - A force close, or a close that both sides signed, goes to the server again at each block until a block has it. The funding of an opening or a splice goes again when the server no longer has it.
 - Where the commitment on its way pays less than it should, a child of its anchor pays for the two with confirmed coins of the wallet. A server that refuses the commitment alone is offered both at once. `docs/CLOSING-ON-CHAIN.md` has the limits of its cost, and what `exit` and `fundingUnreadSince` in `GET /channels` mean for the person who waits.
@@ -2094,10 +2154,11 @@ The same option holds the way out of a final channel to these rules:
 - For an asset channel, the wallet's coins pay 25,000 sats at most for one claim with its raises. For all of them together they pay 25,000 and 15,000 more for each payment open in the commitment, up to 265,000: enough for the 16 that it can hold. Past the sum the claim of such a payment, and of what that claim made, still goes out, at 1 sat/vB.
 - Each side of an asset channel has 8 payments open at most, since the 265,000 sats pay for no more. An update of the peer that adds payments and would leave more of its own open is refused: they end at the peer as never sent, and the channel goes on. Where the `maxHtlcs` of the node's host is lower, the node sends the next payment back at once, also on a channel that was opened with bitcoin and announced more. A higher one counts as 8, which the log says at each start (`asset_payments_limited`).
 
-It also limits which final channels there are:
+And these limits hold there:
 
-- A final channel holds 1,000,000 sats at most, the parts of both sides together. Each side refuses an opening, a splice or a switch to an asset that would leave more in it. A switch back to bitcoin is never refused for it, whatever a side adds. A channel that holds more already goes on, and may shrink. `channel splice-in` answers with the reason, and the quote of a splice-in offers no more than still fits.
-- Without an extension for asset channels, a wallet made with `--asset-conversion` opens a plain final channel only with a peer whose node ID is in `finalChannelPeers`, a list in config.json. That holds for the side that asks and for the side that accepts, so each has to name the other. While the list is empty the node does not tell its peers that it takes such channels (feature bit 81). Only openings read the list: a channel that is open does not need its peer on it. With an extension for asset channels the list is not read, and bit 463 decides as it does without the option.
+- A final channel holds 5,000,000 sats at most, the parts of both sides together. Each side refuses an opening, a splice or a switch to an asset that would leave more in it. A switch back to bitcoin is never refused for it, whatever a side adds. A channel that holds more already goes on, and may shrink. `channel splice-in` answers with the reason, and the quote of a splice-in offers no more than still fits.
+- Without an extension for asset channels, a wallet made with `--asset-conversion` opens a plain final channel only with a peer whose node ID is in `finalChannelPeers`, a list in config.json. That holds for the side that asks and for the side that accepts, so each has to name the other. While the list is empty the node does not tell its peers that it takes such channels (feature bit 81). Only openings read the list: a channel that is open does not need its peer on it. With an extension for asset channels the list is not read, and bit 463 decides as it does on regtest without the option.
+- On mainnet no channel opens with an asset in it, by either side. It opens with bitcoin and is switched.
 
 Use the ordinary splice-in and splice-out commands to change the channel capacity. Both parties retain enforceable commitments for the old and new funding while the splice awaits matching locks. Ordinary payments during that interval commit to each live funding outpoint. The daemon supports one pending splice per channel. It declines fee replacement during opening and splicing. Once both peers lock the new funding at the negotiated depth, subsequent updates spend the new outpoint. If a peer discards an unsigned splice on disconnect, the original wallet releases its selected inputs and a retry uses new funding keys.
 
@@ -2111,7 +2172,7 @@ Before a side signs a splice for release, it asks its chain server whether every
 
 `beignet channel forceclose` ends the wait in each case. A payment under way whose deadline comes closes the channel by force too.
 
-If the answer is that another transaction has spent a wallet coin of a plain channel's splice, the second side signs all the same. That splice can never confirm, but payments go on in both directions, as they do while any splice waits for its block. A cooperative close and another splice are refused, so such a channel ends with a force close. On an asset channel the wallet host decides. One that refuses such a coin, as today's does, leaves the splice waiting with `wallet`, and a force close ends the wait.
+If the answer is that another transaction has spent a wallet coin of a plain channel's splice, the second side signs all the same. That splice can never confirm, but payments go on in both directions, as they do while any splice waits for its block. A cooperative close and another splice are refused, so such a channel ends with a force close. On an asset channel the wallet host decides, once both wallets have signed the asset's part. Where the hosts of both sides sign, payments go on in the same way, and a force close ends the channel. One that refuses such a coin leaves the splice waiting with `wallet`, and a force close ends the wait.
 
 Use `beignet channel close <channelId>` for a cooperative close or `beignet channel forceclose <channelId>` to publish the current unilateral exit. An original daemon with a chain connection claims its eligible outputs to the wallet after the applicable delay. A local HTLC second-stage transaction also needs a spendable wallet fee input. A payment that reaches its deadline unsettled closes the channel by itself, at a block or within a minute of a start.
 
@@ -3131,7 +3192,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/trusted-peer/remove` | `{ pubkey }` | Remove trusted peer |
 | POST | `/channel/open` | `{ pubkey, amountSats, pushSats? }` | Open channel |
 | POST | `/channel/open-zeroconf` | `{ pubkey, amountSats, pushSats? }` | Open zero-conf channel |
-| POST | `/channel/open-v2` | `{ pubkey, amountSats, fundingFeeratePerkw?, finalTaproot?, dualFundedAssets?, ... }` | Open a v2 channel. Enrolled regtest wallets can request private final type 80. |
+| POST | `/channel/open-v2` | `{ pubkey, amountSats, fundingFeeratePerkw?, finalTaproot?, dualFundedAssets?, ... }` | Open a v2 channel. Enrolled final wallets can request private final type 80. |
 | POST | `/channels/ensure-minimum` | `{ count, satsPerChannel, timeoutMs? }` | Auto-open channels to meet minimum count |
 | POST | `/channel/connect-and-open` | `{ pubkey, host, port, amountSats, pushSats? }` | Connect + open in one call |
 | POST | `/channel/open-and-wait` | `{ pubkey, amountSats, pushSats?, timeoutMs? }` | Open channel + wait for NORMAL state |
@@ -3143,7 +3204,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/channel/conversion-start` | `{ channelId, reference }` | Start converting a generation 6 channel to its other type under the host's agreement `reference` (1 to 64 bytes in hex); it answers once the terms are sent, with `attempt`, `termsDigest` and `direction`. A retry while it runs is 409 with the in-progress text. A refusal is 409 `CONVERSION_START_REFUSED` |
 | POST | `/channel/conversion-cancel` | `{ channelId, satsPerVbyte? }` | Cancel the channel's released asset conversion with this side's own double-spend of its reserved input; a repeat answers the recorded cancel (`repeated: true`). `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_CANCEL_REFUSED` |
 | POST | `/channel/conversion-bump` | `{ channelId, satsPerVbyte? }` | Raise the released asset conversion's fee with a child of this side's own candidate output (CPFP, fee payer only). A repeat answers the recorded child (repeated: true) and broadcasts it again. `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_BUMP_REFUSED`. |
-| POST | `/channel/asset-splice` | `{ channelId, fundingFeeratePerkw, minimumDepth }` | Start a private regtest asset splice. Watch `splice:complete` for adoption |
+| POST | `/channel/asset-splice` | `{ channelId, fundingFeeratePerkw, minimumDepth }` | Start a private asset splice. Watch `splice:complete` for adoption |
 | POST | `/channel/splice-in` | `{ channelId, amountSats, feeratePerkw }` | Splice-in funds. A 2xx means the splice started; a refusal is a failure envelope (404 `CHANNEL_NOT_FOUND`, 409 `SPLICING_NOT_NEGOTIATED` / `FUNDING_PROVIDER_REQUIRED` / `SPLICE_REFUSED`, 503 `SPLICE_BUSY`, 400 `INVALID_PARAMS`) |
 | POST | `/channel/splice-out` | `{ channelId, amountSats, feeratePerkw, address? }` | Splice-out funds, optionally to an external address. Same refusal codes, plus 409 `INSUFFICIENT_BALANCE` |
 | POST | `/channel-send/quote` | `{ address, amountSats, feeratePerkw }` | Quote paying an address out of one channel or several in one transaction (issue #1922). 403 `SPENDING_LIMIT_EXCEEDED`, 409 `INSUFFICIENT_BALANCE` or `SPLICE_REFUSED` (with each channel's reason), 503 `SPLICE_BUSY` or `NOT_PERSISTED` |

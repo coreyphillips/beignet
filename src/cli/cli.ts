@@ -550,7 +550,7 @@ function initializeConfig(file: string): void {
 	)
 		throw new BeignetError(
 			'INVALID_PARAMS',
-			'Final wallet initialization requires a new regtest mnemonic'
+			'Final wallet initialization requires a new mnemonic, on regtest or, with --asset-conversion, on mainnet'
 		);
 	const alias = parseFlag('--alias') || config.alias;
 
@@ -3687,7 +3687,7 @@ async function handleRestore(): Promise<void> {
 						!config.assetConversion)
 				)
 					throw new Error(
-						'Asset channel repair requires the enrolled regtest splice wallet'
+						'Asset channel repair requires the enrolled splice wallet'
 					);
 				const result = await performAssetChannelRestore(
 					backupFile,
@@ -3790,7 +3790,10 @@ Setup:
     [--dual-funded-assets]               Enroll a fresh regtest wallet for dual-funded asset opening
     [--asset-splice]                     Enroll a fresh regtest wallet for asset channel splices
     [--asset-splice-recovery]            Enroll a fresh regtest wallet for revocable asset payouts
-    [--asset-conversion]                 Enroll a fresh regtest wallet for plain and asset channels side by side
+    [--asset-conversion]                 Enroll a fresh wallet for plain and asset channels side by side,
+                                         on regtest or mainnet
+    [--accept-device-bound]              On mainnet, accept that the channels of such a wallet
+                                         are lost with its disk
   start [flags]                          Start node daemon
   stop                                   Stop daemon
 
@@ -3861,8 +3864,9 @@ On-chain:
                                          <destPath>.hmac (--overwrite to
                                          replace existing files)
   backup asset-channel <channelId> <newFile>
-                                         Export an encrypted regtest channel frame
-                                         (any channel of a generation 6 wallet)
+                                         Export the encrypted frame of an asset
+                                         channel (any channel of a generation 6
+                                         wallet)
   backup trigger                         Run the configured scheduled backup now
   backup scb [destPath]                  Export encrypted static channel backup
   backup peer-retrieved                  Show newest SCB returned by a peer
@@ -3871,7 +3875,7 @@ On-chain:
                                          recovery only: peers force-close and
                                          funds are swept to the wallet)
   restore asset-channel <channelId> <backupFile>
-                                         Repair a funded regtest channel on its
+                                         Repair a funded channel on its
                                          original device (an asset channel, or
                                          any channel of a generation 6 wallet)
   restore db <backupFile> [--unauthenticated]
@@ -4000,7 +4004,7 @@ Channels:
                                          v2 decided like openChannel would
   channel splice-quote <id> <in|out> <feerate>
                                          Quote a splice: fee + max amount
-  channel asset-splice <id> <feerate> <depth>   Start an agreed regtest asset splice
+  channel asset-splice <id> <feerate> <depth>   Start an agreed asset splice
   channel splice-in <id> <sats> <feerate>   Add funds to channel
   channel splice-out <id> <sats> <feerate> [address]
                                          Withdraw funds from channel, to the
