@@ -1012,7 +1012,7 @@ describe('LightningNode transient splice refusals', function () {
 	/**
 	 * Issue #656: the same latched handshake on the two synchronous paths. The
 	 * request used to park on it, but the reply that completes a peer-initiated
-	 * stfu goes out from _maybeAnswerOwedStfu, which has no deferred-splice
+	 * stfu goes out from _sendOwedStfu, which has no deferred-splice
 	 * hook, so an accepted request sat there for the life of the peer's session
 	 * with its wallet inputs pledged.
 	 */
@@ -1039,7 +1039,7 @@ describe('LightningNode transient splice refusals', function () {
 
 			// The drain completes the peer's handshake and does nothing else.
 			channel.getFullState().htlcs.delete('offered-0');
-			const drained = channel._maybeAnswerOwedStfu();
+			const drained = channel._sendOwedStfu();
 			expect(
 				drained.filter(
 					(a: { type: ChannelActionType; messageType?: MessageType }) =>

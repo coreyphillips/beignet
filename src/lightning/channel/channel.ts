@@ -1056,10 +1056,17 @@ export class Channel {
 	/**
 	 * A peer-initiated stfu arrived while updates were pending (issue 431).
 	 * The RECEIVED_STFU transition already happened; the reply is owed and
-	 * goes out from _maybeAnswerOwedStfu once the drain completes. In-memory
+	 * goes out from _sendOwedStfu once the drain completes. In-memory
 	 * only: quiescence never survives a disconnect.
 	 */
 	private _stfuReplyOwed = false;
+	/**
+	 * Our own stfu is decided on and not sent yet: an update of ours still
+	 * waits for the peer's signature (_ownUpdateAwaitsSignature). The state
+	 * machine is in SENT_STFU already, so nothing new of ours can start, and
+	 * _sendOwedStfu puts the message on the wire. In-memory only, as above.
+	 */
+	private _stfuOwed = false;
 	/** FFOR: host-supplied signing and peer identity (setFforContext). */
 	private _fforCtx: IFforChannelContext | null = null;
 	/**
@@ -7268,9 +7275,8 @@ export class Channel {
 		return [
 			{ type: ChannelActionType.PERSIST_STATE },
 			sendMsg(MessageType.REVOKE_AND_ACK, encodeRevokeAndAckMessage(revokeMsg)),
-			// An owed stfu reply (issue 431) goes out only after the revoke that
-			// completed the drain.
-			...this._maybeAnswerOwedStfu(),
+			// An owed stfu goes out only after the revoke that completed the drain.
+			...this._sendOwedStfu(),
 			// FFOR: the round boundary at which S's voucher round completes.
 			...this._fforAfterRound('cs')
 		];
@@ -7581,9 +7587,8 @@ export class Channel {
 		return [
 			{ type: ChannelActionType.PERSIST_STATE },
 			...htlcActions,
-			// An owed stfu reply (issue 431) goes out once this revoke completed
-			// the drain.
-			...this._maybeAnswerOwedStfu(),
+			// An owed stfu goes out once this revoke completed the drain.
+			...this._sendOwedStfu(),
 			// FFOR: the round boundary at which R's voucher round completes, an
 			// aborted round unwinds, and a drain reaches CLOSED.
 			...this._fforAfterRound('raa')
@@ -12665,6 +12670,7 @@ export class Channel {
 		this._pendingConflictRequest = null;
 		this._quiescence.reset();
 		this._stfuReplyOwed = false;
+		this._stfuOwed = false;
 		this._state.quiescenceState = QuiescenceState.NORMAL;
 		this._state.quiescenceInitiator = false;
 		// A BOLT 1 error landing mid-RBF-renegotiation: roll back to the
@@ -13035,6 +13041,7 @@ export class Channel {
 		// Quiescence never survives a disconnect (BOLT 2 quiescence).
 		this._quiescence.reset();
 		this._stfuReplyOwed = false;
+		this._stfuOwed = false;
 		this._fforStfuReplyStale = false;
 		this._fforHolding = false;
 		this._fforHeldReplay = [];
@@ -15554,13 +15561,94 @@ export class Channel {
 			];
 		}
 		this._pendingConflictRequest = { requestedAt: Date.now() };
+		return this._openQuiescence();
+	}
+
+	/**
+	 * Our stfu, now or, where BOLT 2 does not allow it yet, once the peer has
+	 * signed what is missing (_sendOwedStfu). The caller has found no other
+	 * pending update and moved the state machine to SENT_STFU.
+	 */
+	private _openQuiescence(): ChannelAction[] {
 		this._state.quiescenceState = QuiescenceState.SENT_STFU;
 		this._state.quiescenceInitiator = true;
-		const msg: IStfuMessage = {
-			channelId: this._state.channelId!,
-			initiator: true
-		};
-		return [sendMsg(MessageType.STFU, encodeStfuMessage(msg))];
+		this._stfuOwed = this._ownUpdateAwaitsSignature();
+		return this._stfuOwed ? [] : [this._stfuAction(true)];
+	}
+
+	private _stfuAction(initiator: boolean): ChannelAction {
+		return sendMsg(
+			MessageType.STFU,
+			encodeStfuMessage({ channelId: this._state.channelId!, initiator })
+		);
+	}
+
+	/**
+	 * Whether an update of ours that hasPendingHtlcs no longer sees is still
+	 * missing from the commitment the peer has signed for us: a removal it has
+	 * revoked for (signedLocalRemovals), or, as the opener, a fee or a
+	 * blockheight. BOLT 2: a node "MUST NOT send `stfu` if any of the sender's
+	 * htlc additions, htlc removals or fee updates are pending for either
+	 * peer", and a peer that gets one all the same disconnects (issue #2489).
+	 * It ends with the peer's next commitment_signed.
+	 */
+	private _ownUpdateAwaitsSignature(): boolean {
+		const state = this._state;
+		if ((state.signedLocalRemovals?.length ?? 0) > 0) return true;
+		if (state.role !== ChannelRole.OPENER) return false;
+		return (
+			state.pendingFeeratePerKw !== undefined ||
+			state.awaitingLocalFeeCommitment === true ||
+			state.pendingLeaseBlockheight !== undefined ||
+			(state.lastSignedCommitLeaseBlockheight !== undefined &&
+				state.lastSignedCommitLeaseBlockheight !==
+					getLocalCommitmentLeaseBlockheight(state))
+		);
+	}
+
+	/** Our own stfu waits for the peer's signature (issue #2489). */
+	isStfuOwed(): boolean {
+		return this._stfuOwed;
+	}
+
+	/**
+	 * The peer's stfu came while ours was still owed. Nothing of ours is on the
+	 * wire, so the session is the peer's, and what was parked on ours ends as
+	 * it does after a lost tie-break.
+	 */
+	private _yieldOwedStfu(): ChannelAction[] {
+		this._stfuOwed = false;
+		this._quiescence.reset();
+		this._pendingConflictRequest = null;
+		return this._dropSpliceLostToPeer();
+	}
+
+	/**
+	 * We drove quiescence for a splice, and the session is the peer's: only its
+	 * initiator may send splice_init. Drop the request and surface the error so
+	 * the operator can retry after the peer's session ends (mirrors the
+	 * failed-quiescence drop in initiateSplice). A cancelled request is dropped
+	 * silently: the cancel already succeeded, and the peer's session ends the
+	 * quiescence, so no unwind is owed.
+	 */
+	private _dropSpliceLostToPeer(): ChannelAction[] {
+		const lost = this._pendingSplice;
+		if (!lost) return [];
+		this._pendingSplice = null;
+		// The dead request's wallet configuration dies with it: stale
+		// splice-in inputs would otherwise leak into the contributions of
+		// a later splice (e.g. a splice-out). Its pledged coins go back to
+		// the wallet now rather than at the pledge TTL (issue #2227).
+		this._stashSpliceInPledges(lost.spliceInInputs);
+		this._resetSpliceDriver();
+		if (lost.cancelled) return [];
+		return [
+			{
+				type: ChannelActionType.ERROR,
+				message:
+					'Splice request dropped: concurrent stfu lost the funder tie-break, peer is the quiescence initiator'
+			}
+		];
 	}
 
 	private _conflictRequestReadyAction(): ChannelAction {
@@ -15585,6 +15673,7 @@ export class Channel {
 		} else {
 			this._quiescence.reset();
 			this._stfuReplyOwed = false;
+			this._stfuOwed = false;
 		}
 		this._state.quiescenceState = QuiescenceState.NORMAL;
 		this._state.quiescenceInitiator = false;
@@ -15646,42 +15735,36 @@ export class Channel {
 			];
 		}
 
-		this._state.quiescenceState = QuiescenceState.SENT_STFU;
-		this._state.quiescenceInitiator = true;
-
-		const msg: IStfuMessage = {
-			channelId: this._state.channelId!,
-			initiator: true
-		};
-
-		return [sendMsg(MessageType.STFU, encodeStfuMessage(msg))];
+		return this._openQuiescence();
 	}
 
 	/**
 	 * Handle STFU message from peer.
 	 */
 	/**
-	 * Send the stfu reply owed from a latched peer stfu (issue 431) once no
-	 * updates are pending. Hooked at the tails of handleCommitmentSigned and
-	 * handleRevokeAndAck, the only places the last in-flight update can
-	 * settle; self-gates until the drain is genuinely complete.
+	 * Send the stfu that is owed: our own, once the peer has signed the last
+	 * update of ours (issue #2489), or the reply to a latched peer stfu
+	 * (issue 431), once no updates are pending. Hooked at the tails of
+	 * handleCommitmentSigned and handleRevokeAndAck, the only places the last
+	 * in-flight update can settle; self-gates until the drain is genuinely
+	 * complete. Our own waits for updates of the peer as well, which BOLT 2
+	 * leaves to the peer: Core Lightning takes no stfu from a side that still
+	 * owes it a signature for a payment of its own.
 	 */
-	private _maybeAnswerOwedStfu(): ChannelAction[] {
-		if (!this._stfuReplyOwed) return [];
+	private _sendOwedStfu(): ChannelAction[] {
+		if (!this._stfuOwed && !this._stfuReplyOwed) return [];
 		if (!this._quiescenceAdmitsState()) return [];
-		if (hasPendingHtlcs(this._state)) return [];
+		if (hasPendingHtlcs(this._state) || this._ownUpdateAwaitsSignature())
+			return [];
+		if (this._stfuOwed) {
+			this._stfuOwed = false;
+			return [this._stfuAction(true)];
+		}
 		this._stfuReplyOwed = false;
-		const responseMsg: IStfuMessage = {
-			channelId: this._state.channelId!,
-			initiator: false
-		};
 		this._quiescence.completeHandshake();
 		this._state.quiescenceState = this._quiescence.getState();
 		this._state.quiescenceInitiator = this._quiescence.isInitiator();
-		return [
-			{ type: ChannelActionType.PERSIST_STATE },
-			sendMsg(MessageType.STFU, encodeStfuMessage(responseMsg))
-		];
+		return [{ type: ChannelActionType.PERSIST_STATE }, this._stfuAction(false)];
 	}
 
 	handleStfuMessage(msg: IStfuMessage): ChannelAction[] {
@@ -15720,8 +15803,9 @@ export class Channel {
 		// the transition to RECEIVED_STFU happens NOW (so a later peer update
 		// is provable divergence, and our own new updates stop), while the
 		// reply is owed until the drain completes (issue 431; answered from
-		// _maybeAnswerOwedStfu as the last in-flight update settles).
-		if (hasPendingHtlcs(this._state)) {
+		// _sendOwedStfu as the last in-flight update settles).
+		if (hasPendingHtlcs(this._state) || this._ownUpdateAwaitsSignature()) {
+			const dropped = this._stfuOwed ? this._yieldOwedStfu() : [];
 			if (this._quiescence.getState() !== QuiescenceState.NORMAL) {
 				return [
 					{
@@ -15740,7 +15824,7 @@ export class Channel {
 			this._stfuReplyOwed = true;
 			this._state.quiescenceState = this._quiescence.getState();
 			this._state.quiescenceInitiator = this._quiescence.isInitiator();
-			return [{ type: ChannelActionType.PERSIST_STATE }];
+			return [{ type: ChannelActionType.PERSIST_STATE }, ...dropped];
 		}
 
 		// Concurrent stfu (the peer's message also claims the initiator role
@@ -15841,33 +15925,12 @@ export class Channel {
 			// discarded outright: the operator's quiescence completes and
 			// stands, exactly as if the splice had never been requested.
 		} else if (
-			this._pendingSplice &&
 			this._quiescence.isQuiescent() &&
 			!this._quiescence.isInitiator()
 		) {
-			// We drove quiescence for a splice but the funder peer initiated
-			// concurrently and won the BOLT 2 tie-break: the session is theirs
-			// and only the initiator may send splice_init. Drop the request
-			// and surface the error so the operator can retry after the
-			// peer's session ends (mirrors the failed-quiescence drop in
-			// initiateSplice). A cancelled request is dropped silently: the
-			// cancel already succeeded, and the peer's session ends the
-			// quiescence, so no unwind is owed.
-			const lost = this._pendingSplice;
-			this._pendingSplice = null;
-			// The dead request's wallet configuration dies with it: stale
-			// splice-in inputs would otherwise leak into the contributions of
-			// a later splice (e.g. a splice-out). Its pledged coins go back to
-			// the wallet now rather than at the pledge TTL (issue #2227).
-			this._stashSpliceInPledges(lost.spliceInInputs);
-			this._resetSpliceDriver();
-			if (!lost.cancelled) {
-				actions.push({
-					type: ChannelActionType.ERROR,
-					message:
-						'Splice request dropped: concurrent stfu lost the funder tie-break, peer is the quiescence initiator'
-				});
-			}
+			// The funder peer initiated concurrently and won the BOLT 2
+			// tie-break.
+			actions.push(...this._dropSpliceLostToPeer());
 		}
 
 		return actions;
@@ -16200,7 +16263,7 @@ export class Channel {
 		// that merely answered the peer's stfu (or lost the concurrent-stfu
 		// funder tie-break) must not drive a dependent protocol into the peer's
 		// session. A RECEIVED_STFU is refused here rather than parked below,
-		// because the reply that completes it goes out from _maybeAnswerOwedStfu
+		// because the reply that completes it goes out from _sendOwedStfu
 		// when the last pending update drains, and that path has no deferred
 		// splice hook: the request would sit parked for the life of the peer's
 		// session with no splice and no refusal ever emitted (issue #656).
@@ -28724,9 +28787,11 @@ export class Channel {
 			// The session this abort ends was still a handshake. Our stfu may
 			// already be on the wire, so its reply is expected and swallowed.
 			this._fforStfuReplyStale =
-				this._quiescence.getState() === QuiescenceState.SENT_STFU;
+				this._quiescence.getState() === QuiescenceState.SENT_STFU &&
+				!this._stfuOwed;
 			this._quiescence.reset();
 			this._stfuReplyOwed = false;
+			this._stfuOwed = false;
 			this._state.quiescenceState = QuiescenceState.NORMAL;
 			this._state.quiescenceInitiator = false;
 		}

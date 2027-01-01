@@ -19294,8 +19294,10 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 		// BOLT 2 disconnects "if the HTLCs are pending": an idle operator
 		// quiescence with no HTLC entries at all may stand. Re-arm, since a
-		// crossing add could still land while the session continues.
-		if (channel.getFullState().htlcs.size === 0) {
+		// crossing add could still land while the session continues. Not where
+		// our stfu still waits for the peer's signature (issue #2489): a
+		// reconnect has the peer sign again.
+		if (channel.getFullState().htlcs.size === 0 && !channel.isStfuOwed()) {
 			this._syncQuiescenceWatchdog(channel);
 			return;
 		}
