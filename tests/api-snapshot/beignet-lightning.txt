@@ -7095,6 +7095,11 @@ property node.IDirectFundingPolicy.maxAmountSat?: number
 property node.IDirectFundingPolicy.minAmountSat?: number
 property node.IDirectFundingPolicy.targetInboundSat?: number
 property node.IDirectFundingPolicy.unpairedSpliceDepth?: number
+interface node.IDirectionalSettlement
+property node.IDirectionalSettlement.incoming?: node.IIncomingSettlementInfo | node.IPaymentInfo
+property node.IDirectionalSettlement.outgoing?: node.IPaymentInfo
+property node.IDirectionalSettlement.outgoingHtlcs: node.IOutgoingPaymentResolution
+property node.IDirectionalSettlement.paymentHash: Buffer
 interface node.IFeeBumpSelectionOpts
 property node.IFeeBumpSelectionOpts.blockHeight?: number
 property node.IFeeBumpSelectionOpts.confirmedOnly?: boolean
@@ -7221,6 +7226,13 @@ property node.IHoldInvoiceStateEvent.htlcCount: number
 property node.IHoldInvoiceStateEvent.minFinalCltvExpiry: number
 property node.IHoldInvoiceStateEvent.paymentHash: Buffer
 property node.IHoldInvoiceStateEvent.state: node.HoldInvoiceState
+interface node.IIncomingSettlementInfo
+property node.IIncomingSettlementInfo.amountMsat: bigint
+property node.IIncomingSettlementInfo.auxiliary?: true
+property node.IIncomingSettlementInfo.completedAt: number
+property node.IIncomingSettlementInfo.receivedMsat?: bigint
+property node.IIncomingSettlementInfo.settledHtlcs: string[]
+property node.IIncomingSettlementInfo.status: node.PaymentStatus.COMPLETED
 interface node.IInvoiceInfo
 property node.IInvoiceInfo.amountMsat?: bigint
 property node.IInvoiceInfo.auxiliary?: true
@@ -7416,6 +7428,7 @@ property node.IPaymentInfo.direction: node.PaymentDirection
 property node.IPaymentInfo.failureCode?: number
 property node.IPaymentInfo.failureReason?: string
 property node.IPaymentInfo.failureSourceIndex?: number
+property node.IPaymentInfo.incomingSettlement?: node.IIncomingSettlementInfo
 property node.IPaymentInfo.maxCltvExpiryHeight?: number
 property node.IPaymentInfo.metadata?: Record<string, string>
 property node.IPaymentInfo.payAll?: node.IPayAllPayment
@@ -7505,6 +7518,7 @@ property node.ISendPaymentOptions.maxFeeMsat?: bigint
 property node.ISendPaymentOptions.metadata?: Record<string, string>
 property node.ISendPaymentOptions.policyOverrides?: Map<string, gossip.IChannelUpdateMessage>
 interface node.ISendToRouteOptions
+property node.ISendToRouteOptions.allowSelfInvoice?: boolean
 property node.ISendToRouteOptions.assetPayment?: channel.IAuxiliaryPayment
 interface node.ISpliceRefusal
 property node.ISpliceRefusal.code: node.SpliceRefusalCode
@@ -7635,6 +7649,7 @@ method node.LightningNode.getDirectFundingPolicy(): node.IDirectFundingPolicy | 
 method node.LightningNode.getDirectFundingReceiver(): directFunding.DirectFundingReceiver | undefined
 method node.LightningNode.getDirectFundingRegistry(): directFunding.DfTransportRegistry | undefined
 method node.LightningNode.getDirectFundingRequests(): directFunding.DirectFundingRequestStore | undefined
+method node.LightningNode.getDirectionalSettlement(paymentHash: Buffer): node.IDirectionalSettlement
 method node.LightningNode.getFeeSnapshot(): advisor.IFeeSnapshot | null
 method node.LightningNode.getFforEpoch(channelIdHex: string): ffor.IFforEpochRecord | null
 method node.LightningNode.getFforIssuerService(): ffor.FforIssuerService | null
@@ -9992,6 +10007,13 @@ property storage.ISerializedHtlcEntry.state: string
 interface storage.ISerializedHtlcSnapshot
 property storage.ISerializedHtlcSnapshot.commitmentNumber: string
 property storage.ISerializedHtlcSnapshot.htlcs: Array<{ paymentHash: string; amountMsat: string; cltvExpiry: number; direction: string; }>
+interface storage.ISerializedIncomingSettlementInfo
+property storage.ISerializedIncomingSettlementInfo.amountMsat: string
+property storage.ISerializedIncomingSettlementInfo.auxiliary?: true
+property storage.ISerializedIncomingSettlementInfo.completedAt: number
+property storage.ISerializedIncomingSettlementInfo.receivedMsat?: string
+property storage.ISerializedIncomingSettlementInfo.settledHtlcs: string[]
+property storage.ISerializedIncomingSettlementInfo.status: string
 interface storage.ISerializedInvoiceInfo
 property storage.ISerializedInvoiceInfo.amountMsat?: string
 property storage.ISerializedInvoiceInfo.auxiliary?: true
@@ -10016,6 +10038,7 @@ property storage.ISerializedPaymentInfo.direction: string
 property storage.ISerializedPaymentInfo.failureCode?: number
 property storage.ISerializedPaymentInfo.failureReason?: string
 property storage.ISerializedPaymentInfo.failureSourceIndex?: number
+property storage.ISerializedPaymentInfo.incomingSettlement?: storage.ISerializedIncomingSettlementInfo
 property storage.ISerializedPaymentInfo.maxCltvExpiryHeight?: number
 property storage.ISerializedPaymentInfo.metadata?: Record<string, string>
 property storage.ISerializedPaymentInfo.payAll?: { debitMsat: string; maxFeeMsat: string; deliveredMsat: string; feeMsat: string; remainderMsat: string; }

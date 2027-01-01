@@ -52,7 +52,12 @@ import type { IFforWitnessConfig } from '../ffor/witness-service';
 import type { IFforIssuerConfig } from '../ffor/issuer-service';
 import type { IIrohConfig } from '../transport/iroh';
 import type { IPorchConfig } from '../transport/porch-host';
-import type { IPayAllBudget, PaymentStatus } from './payment-types';
+import type {
+	IIncomingSettlementInfo,
+	IPayAllBudget,
+	IPaymentInfo,
+	PaymentStatus
+} from './payment-types';
 
 export type { IInvoiceInfo };
 
@@ -2104,6 +2109,18 @@ export interface IOutgoingPaymentResolution {
 }
 
 /**
+ * Independent directional view of a payment hash. On a circular self-payment
+ * both `outgoing` and `incoming` are populated and progress independently; on
+ * a single-direction payment only the matching side is present.
+ */
+export interface IDirectionalSettlement {
+	paymentHash: Buffer;
+	outgoing?: IPaymentInfo;
+	incoming?: IIncomingSettlementInfo | IPaymentInfo;
+	outgoingHtlcs: IOutgoingPaymentResolution;
+}
+
+/**
  * A wait on an outgoing payment that this wallet cannot resolve: an HTLC
  * of it is on a channel a capsule restore left out. Carries the mark of the
  * record and the view the wait began with.
@@ -2526,6 +2543,12 @@ export interface ISendToRouteOptions {
 	 * ASSET_HTLC_NOT_ADMITTED.
 	 */
 	assetPayment?: IAuxiliaryPayment;
+	/**
+	 * Opt in to sending a single-HTLC asset payment to an invoice issued by
+	 * this node (a circular self-payment). Ignored for non-asset payments and
+	 * refused for multi-part asset sends or hold invoices. Defaults to false.
+	 */
+	allowSelfInvoice?: boolean;
 }
 
 /** A channel open refused for the caller's own arguments. */

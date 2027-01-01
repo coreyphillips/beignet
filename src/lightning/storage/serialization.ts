@@ -37,6 +37,7 @@ import type {
 } from '../channel/types';
 import { DEFAULT_CHANNEL_CONFIG, isOverlayChannel } from '../channel/types';
 import type {
+	IIncomingSettlementInfo,
 	IPaymentInfo,
 	PaymentStatus,
 	PaymentDirection
@@ -2262,6 +2263,15 @@ function deserializeFundingTaprootMerkleRoot(hex: string): Buffer {
 
 // ─── IPaymentInfo ───
 
+export interface ISerializedIncomingSettlementInfo {
+	status: string;
+	amountMsat: string;
+	receivedMsat?: string;
+	auxiliary?: true;
+	completedAt: number;
+	settledHtlcs: string[];
+}
+
 export interface ISerializedPaymentInfo {
 	payAll?: {
 		debitMsat: string;
@@ -2295,6 +2305,8 @@ export interface ISerializedPaymentInfo {
 	createdAt: number;
 	completedAt?: number;
 	settledHtlcs?: string[];
+	/** Circular self-payments: incoming-side settlement recorded alongside OUTGOING. */
+	incomingSettlement?: ISerializedIncomingSettlementInfo;
 	metadata?: Record<string, string>;
 }
 
@@ -2357,6 +2369,22 @@ export function serializePaymentInfo(p: IPaymentInfo): ISerializedPaymentInfo {
 		createdAt: p.createdAt,
 		completedAt: p.completedAt,
 		settledHtlcs: p.settledHtlcs,
+		...(p.incomingSettlement
+			? {
+					incomingSettlement: {
+						status: p.incomingSettlement.status,
+						amountMsat: bigintToStr(p.incomingSettlement.amountMsat),
+						...(p.incomingSettlement.receivedMsat !== undefined
+							? { receivedMsat: bigintToStr(p.incomingSettlement.receivedMsat) }
+							: {}),
+						...(p.incomingSettlement.auxiliary === true
+							? { auxiliary: true as const }
+							: {}),
+						completedAt: p.incomingSettlement.completedAt,
+						settledHtlcs: [...p.incomingSettlement.settledHtlcs]
+					}
+			  }
+			: {}),
 		metadata: p.metadata
 	};
 }
@@ -2418,6 +2446,22 @@ export function deserializePaymentInfo(
 		createdAt: s.createdAt,
 		completedAt: s.completedAt,
 		settledHtlcs: s.settledHtlcs,
+		...(s.incomingSettlement
+			? {
+					incomingSettlement: {
+						status: s.incomingSettlement.status as PaymentStatus.COMPLETED,
+						amountMsat: strToBigint(s.incomingSettlement.amountMsat),
+						...(s.incomingSettlement.receivedMsat !== undefined
+							? { receivedMsat: strToBigint(s.incomingSettlement.receivedMsat) }
+							: {}),
+						...(s.incomingSettlement.auxiliary === true
+							? { auxiliary: true as const }
+							: {}),
+						completedAt: s.incomingSettlement.completedAt,
+						settledHtlcs: [...s.incomingSettlement.settledHtlcs]
+					} as IIncomingSettlementInfo
+			  }
+			: {}),
 		metadata: s.metadata
 	};
 }

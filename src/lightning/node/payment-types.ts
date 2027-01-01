@@ -49,6 +49,25 @@ export interface IPaymentUnresolved {
 	channelIds: string[];
 }
 
+/**
+ * Incoming-side settlement of a circular self-payment (where this node issued
+ * the invoice and also sent the outgoing HTLC for the same payment hash).
+ * Stored alongside the OUTGOING payment record so incoming receipt never
+ * overwrites outgoing status, preimage, auxiliary flag, or amountMsat.
+ */
+export interface IIncomingSettlementInfo {
+	status: PaymentStatus.COMPLETED;
+	/** Invoice (or onion-declared) amount the incoming leg validated against. */
+	amountMsat: bigint;
+	/** Credited HTLC msat when it differs from amountMsat. */
+	receivedMsat?: bigint;
+	/** Present and true when the received HTLC carried asset units. */
+	auxiliary?: true;
+	completedAt: number;
+	/** Received HTLC keys (`channelIdHex:htlcId`) settled for this leg. */
+	settledHtlcs: string[];
+}
+
 export interface IPaymentInfo {
 	payAll?: IPayAllPayment;
 	paymentHash: Buffer;
@@ -127,5 +146,11 @@ export interface IPaymentInfo {
 	 * any other HTLC for it is a replay.
 	 */
 	settledHtlcs?: string[];
+	/**
+	 * Circular self-payments: durable record of the incoming leg when this
+	 * node both issued the invoice and sent the outgoing payment on the same
+	 * payment hash. Absent on non-circular payments.
+	 */
+	incomingSettlement?: IIncomingSettlementInfo;
 	metadata?: Record<string, string>;
 }
