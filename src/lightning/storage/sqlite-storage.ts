@@ -216,6 +216,7 @@ import {
 	type IFinalLedgerState,
 	type IFinalUpdateContext
 } from './final-channel-updates';
+import { keptCommitments } from './final-commitment-memo';
 import {
 	finalDataLoss,
 	finalDataLossKey,
@@ -8157,12 +8158,15 @@ export class SqliteStorage implements IStorageBackend {
 		return match.exit.toString('hex');
 	}
 
+	private readonly keptCommitments = keptCommitments();
+
 	private finalUpdateContext(record: IFinalOpeningRecord): IFinalUpdateContext {
 		return {
 			...record,
 			identity: this.walletIdentity!,
 			authority: this.requireOpeningAuthority(),
-			mainnetRules: underMainnetRules(this)
+			mainnetRules: underMainnetRules(this),
+			derive: this.keptCommitments
 		};
 	}
 
@@ -8173,7 +8177,7 @@ export class SqliteStorage implements IStorageBackend {
 				'channel-reestablish/' + side + '/' + id,
 				ctx.nonces[side === 'local' ? 'localReconnect' : 'peerReconnect']
 			);
-		return initialFinalLedger(ctx.candidate, ctx.nonces);
+		return initialFinalLedger(ctx.candidate, ctx.nonces, ctx.derive);
 	}
 
 	private updateFinalLedger<T>(
