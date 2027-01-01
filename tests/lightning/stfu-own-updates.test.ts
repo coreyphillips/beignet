@@ -9,12 +9,13 @@
  * Lightning answers a stfu sent in that gap with a warning and disconnects,
  * which ends the splice it was sent for.
  *
- * The fixture drives real messages between two nodes and stops the peer's
- * commitment_signed, so the gap is the one the wire produces.
+ * The fixture drives real messages between two nodes. The peer signs when it is
+ * told to, as Core Lightning does a moment after its revoke_and_ack, so the gap
+ * is the one the wire produces.
  */
 
 import { expect } from 'chai';
-import { ChannelState } from '../../src/lightning/channel/types';
+import { ChannelState, HtlcState } from '../../src/lightning/channel/types';
 import { QuiescenceState } from '../../src/lightning/channel/quiescence';
 import { Channel } from '../../src/lightning/channel/channel';
 import { LightningNode } from '../../src/lightning/node/lightning-node';
@@ -36,7 +37,7 @@ const HTLC_MSAT = 200_000_000n;
 interface IGap {
 	/** The side whose update is open: it asks for the pause. */
 	us: LightningNode;
-	/** It revoked for that update, and its signature is held back. */
+	/** It revoked for that update, and has not signed for it yet. */
 	peer: LightningNode;
 	channel: Channel;
 	peerChannel: Channel;
@@ -46,8 +47,10 @@ interface IGap {
 	/** The initiator flag of each stfu we sent. */
 	stfus: boolean[];
 	errors: string[];
-	/** Lets the peer's commitment_signed through, the held ones first. */
+	/** The peer signs, after what is held back of it. */
 	sign: () => void;
+	/** From here on our revoke_and_ack does not arrive. */
+	keepRevocation: () => void;
 	disconnect: () => void;
 	reconnect: () => void;
 }
@@ -58,7 +61,7 @@ function channelOf(node: LightningNode, channelId: Buffer): Channel {
 	return node.getChannelManager().getChannel(channelId) as unknown as Channel;
 }
 
-/** Two nodes, a ready channel, and the peer's commitment_signed under a gate. */
+/** Two nodes, a ready channel, and a peer that signs when it is told to. */
 function gapAfter(
 	seed: number,
 	update: 'fulfill' | 'fail' | 'fee' | 'unrevoked fee'
@@ -70,8 +73,15 @@ function gapAfter(
 	const fee = update === 'fee' || update === 'unrevoked fee';
 	const [us, peer] = fee ? [opener, acceptor] : [acceptor, opener];
 
+	const signer = peer.getChannelManager();
+	const signs = signer.autoSignAndSendCommitment.bind(signer);
+	let later = false;
+	signer.autoSignAndSendCommitment = (id): ReturnType<typeof signs> =>
+		later ? { ok: true, actions: [] } : signs(id);
+
+	/** The revoke_and_ack of each side that does not revoke yet. */
 	const held: Array<() => void> = [];
-	let holding = false;
+	const silent = new Set<LightningNode>();
 	let linked = true;
 	/** While set, everything waits here: a reconnect answers nothing early. */
 	let queue: Array<() => void> | undefined;
@@ -80,13 +90,10 @@ function gapAfter(
 			if (pk !== to.getNodeId() || !linked) return;
 			const deliver = (): void =>
 				to.handlePeerMessage(from.getNodeId(), type, body);
-			const stopped =
-				type === MessageType.COMMITMENT_SIGNED ||
-				(update === 'unrevoked fee' && type === MessageType.REVOKE_AND_ACK);
+			const stopped = silent.has(from) && type === MessageType.REVOKE_AND_ACK;
 			if (queue) queue.push(deliver);
-			else if (from === peer && holding && (stopped || held.length > 0)) {
-				held.push(deliver);
-			} else deliver();
+			else if (stopped) held.push(deliver);
+			else deliver();
 		});
 	};
 	route(opener, acceptor);
@@ -106,7 +113,8 @@ function gapAfter(
 		expect(us.listHeldHtlcs(), 'the payment stands at us').to.have.length(1);
 	}
 
-	holding = true;
+	later = true;
+	if (update === 'unrevoked fee') silent.add(peer);
 	if (update === 'fulfill') {
 		expect(us.settleHeldHtlc(hash, preimage)).to.equal(true);
 	} else if (update === 'fail') {
@@ -116,7 +124,11 @@ function gapAfter(
 			.feeratePerKw;
 		us.getChannelManager().updateChannelFee(channelId, rate + 50);
 	}
-	expect(held, 'the peer owes its signature').to.have.length.greaterThan(0);
+	expect(
+		channelOf(peer, channelId).needsCommitment(),
+		'the peer owes its signature'
+	).to.equal(true);
+	expect(held).to.have.length(update === 'unrevoked fee' ? 1 : 0);
 
 	const sent: string[] = [];
 	const stfus: boolean[] = [];
@@ -144,13 +156,19 @@ function gapAfter(
 		stfus,
 		errors,
 		sign: (): void => {
-			holding = false;
+			later = false;
+			silent.delete(peer);
 			for (const deliver of held.splice(0)) deliver();
+			signer.autoSignAndSendCommitment(channelId);
+		},
+		keepRevocation: (): void => {
+			silent.add(us);
 		},
 		disconnect: (): void => {
 			linked = false;
 			held.length = 0;
-			holding = false;
+			silent.clear();
+			later = false;
 			us.getChannelManager().handlePeerDisconnected(peer.getNodeId());
 			peer.getChannelManager().handlePeerDisconnected(us.getNodeId());
 		},
@@ -216,6 +234,51 @@ describe('stfu waits for the signature on an update of ours (issue #2489)', func
 		gap.us.getChannelManager().initiateQuiescence(gap.channelId);
 		expect(gap.sent).to.deep.equal(['STFU']);
 		expect(gap.channel.isQuiescent()).to.equal(true);
+	});
+
+	it('a payment that the peer adds before it signs is settled first', () => {
+		const gap = gapAfter(260, 'fulfill');
+		gap.us.getChannelManager().initiateQuiescence(gap.channelId);
+		const invoice = gap.us.createInvoice({
+			amountMsat: 10_000_000n,
+			description: TAG,
+			hold: true,
+			paymentHash: makeExternalHash().hash
+		});
+		gap.peer.sendPayment(invoice.bolt11);
+		expect(gap.sent).to.deep.equal([]);
+
+		// We owe the peer a signature for it, and Core Lightning takes no stfu
+		// from a side that owes it one.
+		gap.sign();
+		expect(gap.sent.slice(0, 3)).to.deep.equal([
+			'REVOKE_AND_ACK',
+			'COMMITMENT_SIGNED',
+			'STFU'
+		]);
+		const { htlcs } = gap.channel.getFullState();
+		expect([...htlcs.values()].map((h) => h.state)).to.deep.equal([
+			HtlcState.COMMITTED
+		]);
+		expect(gap.channel.isQuiescent()).to.equal(true);
+		expect(gap.errors).to.deep.equal([]);
+	});
+
+	it('a fee of the peer does not hold ours back', () => {
+		const gap = gapAfter(270, 'fee');
+		gap.keepRevocation();
+		gap.sign();
+		const { pendingFeeratePerKw } = gap.peerChannel.getFullState();
+		expect(pendingFeeratePerKw, 'its round is open').to.not.equal(undefined);
+		const sent: string[] = [];
+		gap.peer.prependListener('message:outbound', (_pk: string, type: number) =>
+			sent.push(MessageType[type])
+		);
+		const asked = gap.peer
+			.getChannelManager()
+			.initiateQuiescence(gap.channelId);
+		expect(asked.ok, asked.error).to.equal(true);
+		expect(sent).to.deep.equal(['STFU']);
 	});
 
 	it('a splice asked for in the gap starts once the peer has signed', () => {

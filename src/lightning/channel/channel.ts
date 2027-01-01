@@ -15747,18 +15747,19 @@ export class Channel {
 	 * (issue 431), once no updates are pending. Hooked at the tails of
 	 * handleCommitmentSigned and handleRevokeAndAck, the only places the last
 	 * in-flight update can settle; self-gates until the drain is genuinely
-	 * complete. Updates of the peer do not hold our own stfu back: BOLT 2
-	 * leaves it to the peer to settle them before it replies.
+	 * complete. Our own waits for updates of the peer as well, which BOLT 2
+	 * leaves to the peer: Core Lightning takes no stfu from a side that still
+	 * owes it a signature for a payment of its own.
 	 */
 	private _sendOwedStfu(): ChannelAction[] {
 		if (!this._stfuOwed && !this._stfuReplyOwed) return [];
 		if (!this._quiescenceAdmitsState()) return [];
-		if (this._ownUpdateAwaitsSignature()) return [];
+		if (hasPendingHtlcs(this._state) || this._ownUpdateAwaitsSignature())
+			return [];
 		if (this._stfuOwed) {
 			this._stfuOwed = false;
 			return [this._stfuAction(true)];
 		}
-		if (hasPendingHtlcs(this._state)) return [];
 		this._stfuReplyOwed = false;
 		this._quiescence.completeHandshake();
 		this._state.quiescenceState = this._quiescence.getState();
