@@ -754,6 +754,7 @@ method SqliteStorage.deleteOutboxMessages(channelId: string, messageTypes?: numb
 method SqliteStorage.deletePayment(paymentHash: string): void
 method SqliteStorage.deletePaymentSecret(paymentHashHex: string): void
 method SqliteStorage.deletePeerAddress(pubkey: string): void
+method SqliteStorage.deletePeerCommitmentTxids(channelId: string, funding: string): void
 method SqliteStorage.deletePeerStorageBlob(peerPubkey: string): void
 method SqliteStorage.deletePreimage(paymentHash: string): void
 method SqliteStorage.deleteQueueEntry(id: string): void
@@ -858,6 +859,7 @@ method SqliteStorage.loadMissionControl(): string | null
 method SqliteStorage.loadNextChannelIndex(): number
 method SqliteStorage.loadOutboxMessages(channelId?: string): beignet/lightning#storage.IRecoveryOutboxStoredMessage[]
 method SqliteStorage.loadPayment(paymentHash: string): beignet/lightning#node.IPaymentInfo | null
+method SqliteStorage.loadPeerCommitmentTxids(channelId: string, funding: string): Buffer
 method SqliteStorage.loadPeerStorageBlob(peerPubkey: string): { blob: Buffer; receivedAt: number; } | null
 method SqliteStorage.loadPendingWatchtowerUpdates(): Array<beignet/lightning#watchtower.IWatchtowerUpdate & { id: number; }>
 method SqliteStorage.loadPreimage(paymentHash: string): Buffer | null

@@ -9,6 +9,7 @@ import { encodeSpliceLockedMessage } from '../message/splice';
 import { Transaction } from 'bitcoinjs-lib';
 import { isDeepStrictEqual } from 'util';
 import type { IConversionStatus } from '../channel/asset-opening-provider';
+import { PeerCommitmentTxids } from './peer-commitment-txids';
 import { assetSpliceFundingExits } from './asset-splice-funding-exits';
 import {
 	assetUpdateFundingMembers,
@@ -98,6 +99,7 @@ import {
 	type IFinalFundingSource,
 	type IFundingInput,
 	type IFundingInputs,
+	type IFinalPeerCommitment,
 	type IReconciledConversion,
 	type IRevertedConversion
 } from './final-branch-readers';
@@ -1661,9 +1663,12 @@ export class SqliteStorage implements IStorageBackend {
 			finalChannelFundings: (id) => this.finalChannelFundings(id),
 			loadFinalEraResolutionStates: (id, era) =>
 				this.loadFinalEraResolutionStates(id, era),
+			finalCurrentPeerStates: (id): IFinalPeerCommitment[] | null =>
+				this.finalCurrentPeerStates(id),
 			loadFinalPeerSecret: (id, height, point) =>
 				this.loadFinalPeerSecret(id, height, point),
 			finalConversion: (id, digest) => this.finalConversion(id, digest),
+			finalConversionExits: (id) => this.finalConversions(id, true),
 			finalConversionOfParent: (id, outpoint, txid) =>
 				this.finalConversionOfParent(id, outpoint, txid),
 			finalEraRecords: (id) => this.finalEraRecords(id),
@@ -4253,6 +4258,20 @@ export class SqliteStorage implements IStorageBackend {
 				).values()
 			]
 		};
+	}
+
+	/** See IFinalBranchReaders. */
+	private finalCurrentPeerStates(id: string): IFinalPeerCommitment[] | null {
+		const state = this.finalUpdateView(id, true)?.state;
+		if (!state) return null;
+		return [state, ...Object.values(state.alternatives ?? {})].flatMap(
+			({ remote, inFlight }) =>
+				[remote, ...(inFlight ? [inFlight] : [])].map((c) => ({
+					tx: Buffer.from(c.tx, 'hex'),
+					height: BigInt(c.height),
+					remoteBalanceMsat: BigInt(c.funds.peer)
+				}))
+		);
 	}
 
 	/** The peer's points at a past seeded plain era's N and N + 1, from the asset era before it. */
@@ -9557,6 +9576,7 @@ export class SqliteStorage implements IStorageBackend {
 			'direction',
 			'metadata_tags'
 		],
+		peer_commitment_txids: ['channel_id', 'funding', 'chunk', 'txids'],
 		peer_addresses: [
 			'pubkey',
 			'host',
@@ -9927,6 +9947,17 @@ export class SqliteStorage implements IStorageBackend {
 				PRIMARY KEY (channel_id, commitment_number)
 			);
 
+			-- The txids of the peer's commitments that this side signed, by the
+			-- funding they spend (peer-commitment-txids.ts). One of them that
+			-- was never sent tells nothing, so they are not encrypted.
+			CREATE TABLE IF NOT EXISTS peer_commitment_txids (
+				channel_id TEXT NOT NULL,
+				funding TEXT NOT NULL,
+				chunk INTEGER NOT NULL,
+				txids BLOB NOT NULL,
+				PRIMARY KEY (channel_id, funding, chunk)
+			);
+
 			CREATE TABLE IF NOT EXISTS ffor_vouchers (
 				id TEXT PRIMARY KEY,
 				record_json TEXT NOT NULL
@@ -10230,6 +10261,7 @@ export class SqliteStorage implements IStorageBackend {
 			this._stmt(
 				`INSERT OR REPLACE INTO channels (channel_id, ${this.channelStateColumn}, peer_pubkey) VALUES (?, ?, ?)`
 			).run(id, this._enc(json), peerPubkey);
+			this.peerCommitmentTxids.add(id, state);
 			if (revokedViews) {
 				const keep = this._stmt(
 					'INSERT OR REPLACE INTO auxiliary_revoked_commitments ' +
@@ -10317,6 +10349,18 @@ export class SqliteStorage implements IStorageBackend {
 		return row
 			? deserializeAuxiliaryCommitmentView(this._dec(row.view_json))
 			: null;
+	}
+
+	private readonly peerCommitmentTxids = new PeerCommitmentTxids((sql) =>
+		this._stmt(sql)
+	);
+
+	loadPeerCommitmentTxids(channelId: string, funding: string): Buffer {
+		return this.peerCommitmentTxids.load(channelId, funding);
+	}
+
+	deletePeerCommitmentTxids(channelId: string, funding: string): void {
+		this.peerCommitmentTxids.delete(channelId, funding);
 	}
 
 	revokedHtlcSnapshotStore(): object {
@@ -10472,6 +10516,7 @@ export class SqliteStorage implements IStorageBackend {
 			this._stmt(
 				'DELETE FROM auxiliary_revoked_commitments WHERE channel_id = ?'
 			).run(id);
+			this.peerCommitmentTxids.delete(id);
 			this._stmt('DELETE FROM recovery_outbox WHERE channel_id = ?').run(id);
 		})();
 		this._auxiliaryRevokedSizes.delete(id);

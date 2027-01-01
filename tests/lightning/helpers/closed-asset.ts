@@ -296,6 +296,7 @@ export async function switchClose(
 		from: 'plain' | 'asset';
 		on: 'parent' | 'candidate';
 		side: 0 | 1;
+		options?: Partial<IExitWorldOptions>;
 		host?: IPayoutHost;
 		/** Before the node starts. */
 		before?: (w: ExitWorld) => unknown;
@@ -309,7 +310,11 @@ export async function switchClose(
 		Transaction.fromBuffer(exitOn(x, i as 0 | 1, funding))
 	);
 	const [candidate, parent] = [candidateTx(x), parentTx(x, o.side)];
-	const w = new ExitWorld(pairOf(x.p, o.side), { rules: false, at: AT });
+	const w = new ExitWorld(pairOf(x.p, o.side), {
+		rules: false,
+		at: AT,
+		...o.options
+	});
 	s.closing((): void => w.stop());
 	if (parent.getId() !== w.funding.getId()) w.inBlock(parent, AT.funded);
 	w.known.push(

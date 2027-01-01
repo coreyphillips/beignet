@@ -315,6 +315,11 @@ export interface ICommitmentBroadcast {
 	 */
 	claimedOutputIndices?: number[];
 	/**
+	 * Each output of this old state is claimed by a transaction of its own, since
+	 * the server kept refusing one for several of them (ChainMonitor.splitPenalty).
+	 */
+	penaltiesApart?: true;
+	/**
 	 * Asset channels: the HTLCs with units that are on no output of this
 	 * commitment and whose ending was put in the channel's row for its host
 	 * (onHtlcResolved), each as `DIRECTION:id`.

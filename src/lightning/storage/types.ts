@@ -533,6 +533,25 @@ export interface IOfferStorage {
 }
 
 /**
+ * The txid of every commitment of the peer that this side signed on an
+ * ordinary channel, by the funding output that it spends. A backend with this
+ * group adds those of `state.watchtowerRemoteCommitmentTxs` in the transaction
+ * of `saveChannel`, and drops them with the channel. An old one is then found
+ * by its txid also while the chain server has no answer for the funding.
+ * Without the group, or for one signed before it was there, only the outputs
+ * that all of them have in common can show it.
+ */
+export interface IPeerCommitmentTxidStorage {
+	/**
+	 * 32 bytes each in display byte order, the oldest first. `funding` is
+	 * `txid:index`.
+	 */
+	loadPeerCommitmentTxids(channelId: string, funding: string): Buffer;
+	/** For a funding that is spent for good. An unknown one is a no-op. */
+	deletePeerCommitmentTxids(channelId: string, funding: string): void;
+}
+
+/**
  * The optional capability groups by name, as hasStorageCapability takes
  * them. The library probes for a group before using it and degrades, or
  * refuses the feature, without it. A backend should implement a group whole
@@ -557,6 +576,7 @@ export interface IStorageCapabilities {
 	recoveryOutbox: IRecoveryOutboxStorage;
 	recoveryJournal: IRecoveryJournalStorage;
 	offers: IOfferStorage;
+	peerCommitmentTxids: IPeerCommitmentTxidStorage;
 }
 
 /** A name in IStorageCapabilities. */
@@ -586,7 +606,8 @@ export interface IStorageBackend
 		Partial<IWatchtowerStorage>,
 		Partial<IRecoveryOutboxStorage>,
 		Partial<IRecoveryJournalStorage>,
-		Partial<IOfferStorage> {
+		Partial<IOfferStorage>,
+		Partial<IPeerCommitmentTxidStorage> {
 	/**
 	 * The object saveChannel and the channel loaders record saved HTLC
 	 * snapshots against (htlc-snapshots.ts). A caller that records them

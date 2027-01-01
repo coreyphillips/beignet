@@ -41,3 +41,10 @@ const SPENT_INPUT_REJECTION =
 export function isSpentInputRejection(message: string): boolean {
 	return SPENT_INPUT_REJECTION.test(message);
 }
+
+/** Those of them that say that an input is spent in a block, or was never there. */
+const MISSING_INPUT_REJECTION = /missing-?or-?spent|missing[- ]inputs/i;
+
+export function isMissingInputRejection(message: string): boolean {
+	return MISSING_INPUT_REJECTION.test(message);
+}

@@ -80,6 +80,36 @@ describe('Replacing a final opening recovery backup', () => {
 		});
 	}
 
+	it("updates a file from before the list of the peer's commitments, and no other that differs", async () => {
+		const change = (statement: string): void => {
+			const raw = new Database(file, { fileMustExist: true });
+			try {
+				raw.exec(statement);
+			} finally {
+				raw.close();
+			}
+		};
+		const saved = (): string | null => {
+			const kept = SqliteStorage.openFinalWallet(file, alice.binding);
+			try {
+				return kept.loadWalletData('stage');
+			} finally {
+				kept.close();
+			}
+		};
+		change('DROP TABLE peer_commitment_txids');
+		await wallets.a.backup(file);
+		expect(saved()).to.equal('after');
+
+		wallets.a.saveWalletData('stage', 'later');
+		change('DROP TABLE peer_commitment_txids; DROP TABLE offers');
+		let refused = '';
+		await wallets.a.backup(file).catch((error: Error) => {
+			refused = error.message;
+		});
+		expect(refused).to.include('different SQLite schemas');
+	});
+
 	it('preserves sparse rowids and the deleted autoincrement high-water mark on replacement', async () => {
 		const { a } = wallets;
 		a.saveWalletData('sparse', 'marker');

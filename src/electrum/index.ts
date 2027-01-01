@@ -1510,6 +1510,37 @@ export class Electrum {
 	}
 
 	/**
+	 * Raw transactions by txid from the server this wallet is connected to, in
+	 * one message: for each its hex, or the error that the server has for it,
+	 * or neither where it says nothing of it. It never dials and has no time
+	 * limit, as `requestFromServer`.
+	 */
+	public async requestRawTransactions(
+		txids: readonly string[]
+	): Promise<{ hex?: string; error?: unknown }[]> {
+		const client =
+			this.connectedServer && electrumClients.mainClient[this.electrumNetwork];
+		if (!client) throw new Error(DISCONNECTED_ERROR);
+		const answer: unknown = await client.requestBatch(
+			'blockchain.transaction.get',
+			[...txids],
+			false
+		);
+		const entries = new Map(
+			(Array.isArray(answer) ? answer : []).map(
+				(entry: { param?: string; result?: unknown; error?: unknown }) => [
+					entry?.param,
+					entry
+				]
+			)
+		);
+		return txids.map((txid) => {
+			const { result, error } = entries.get(txid) ?? {};
+			return typeof result === 'string' && result ? { hex: result } : { error };
+		});
+	}
+
+	/**
 	 * Returns the balance in sats for a given address.
 	 * @param {string} scriptHash
 	 * @return {number}

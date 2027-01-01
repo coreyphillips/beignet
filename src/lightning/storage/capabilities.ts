@@ -145,7 +145,11 @@ const CAPABILITY_MEMBERS: {
 		listRecoveryMetaKeys: true,
 		recoveryFrameStats: true
 	},
-	offers: { saveOffer: true, loadAllOffers: true, deleteOffer: true }
+	offers: { saveOffer: true, loadAllOffers: true, deleteOffer: true },
+	peerCommitmentTxids: {
+		loadPeerCommitmentTxids: true,
+		deletePeerCommitmentTxids: true
+	}
 };
 
 /** Every capability group name. */

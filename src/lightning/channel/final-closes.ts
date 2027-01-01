@@ -349,7 +349,16 @@ export class FinalCloses {
 					const was = last?.parts?.find(
 						(p) => p.txid === at && p.vout === index
 					);
-					return was?.spend && { ...was.spend };
+					if (was || at !== txid) return was?.spend && { ...was.spend };
+					// The spend that holds it now.
+					const now = last?.parts?.find(({ from }) => from === index);
+					return (
+						now && {
+							txid: now.txid,
+							height: now.height,
+							mine: closer === 'local'
+						}
+					);
 				})
 		);
 		const units = (part: IPart): boolean => !!part.paid && !!part.asset;
@@ -430,6 +439,7 @@ export class FinalCloses {
 		if (keep(false).end?.depth === IRREVOCABLE_DEPTH)
 			return {
 				reads: reads.filter(({ open }) => !open),
+				over: true,
 				end: (): void => undefined
 			};
 		return {

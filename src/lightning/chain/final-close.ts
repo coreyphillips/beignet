@@ -336,6 +336,8 @@ export class FinalCloseRead {
 export interface IFinalClosePass {
 	/** What there is to read. None once all of it is over for good. */
 	readonly reads: readonly FinalCloseRead[];
+	/** Present once all of it is over for good. */
+	readonly over?: true;
 	/** `whole`: the pass came to its end at a tip that this run has seen. */
 	end(whole: boolean): void;
 }

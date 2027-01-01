@@ -1209,7 +1209,7 @@ interface ChannelInfo {
     since: number;          // ms since the epoch, of this run
     untilHeight?: number;   // with 'peer': a payment's time limit wants the channel closed, now or within 6 blocks, and this block closes it without the peer's word
   };
-  fundingUnreadSince?: number;  // under mainnet's rules, since when no read of a final channel's funding has an answer; absent while one has
+  fundingUnreadSince?: number;  // since when no read of the channel's funding has an answer (a final channel: under mainnet's rules); absent while one has
   localDataLoss?: true;     // a final channel whose data here is older than its peer's: only the peer can close it, and its balances are not known (they read 0): see docs/CLOSING-ON-CHAIN.md
   spliceWait?: {            // a final channel's splice, once a side has signed it for release (on an asset channel: once both wallets have signed the asset's part), until both sides have
     waitsFor: 'server' | 'wallet' | 'peer';
