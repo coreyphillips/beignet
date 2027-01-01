@@ -1702,6 +1702,7 @@ method channel.Channel.isSimpleClose(): boolean
 method channel.Channel.isSpliceAbortPending(): boolean
 method channel.Channel.isSpliceBeforeOwnTxSignatures(): boolean
 method channel.Channel.isSplicePendingLock(): boolean
+method channel.Channel.isStfuOwed(): boolean
 method channel.Channel.isV2AbortAwaitingEcho(): boolean
 method channel.Channel.isV2AttemptBroadcastable(): boolean
 method channel.Channel.markAdoptedSpliceConflicted(spliceTxidDisplayHex: string, conflict: { txid: string; inputIndex: number; height: number; }, at?: number): boolean
