@@ -1635,7 +1635,7 @@ not repeat a 4xx unchanged.
 | `GUARDIANS_ON` | Wallet | 409 | Guardians keep this wallet's state, which a wallet that can hold assets cannot have |
 | `FINAL_CHANNEL_OPEN` | Wallet | 409 | `wallet downgrade`: a final or an asset channel is open, or has coins that are not home. `error.details.channelIds` |
 | `WALLET_MOVED` | Wallet | 409 | The wallet was moved or put back from a copy with a final channel open. Start it once with `--only-copy` (`onlyCopy: true`) if no other copy runs. `error.details.channelIds`. [More](#a-wallet-that-was-moved-or-put-back-from-a-copy) |
-| `WALLET_OUTDATED` | Wallet | 409 | The database is from before a final channel was opened that its signer file knows. `error.details.channelIds` |
+| `WALLET_OUTDATED` | Wallet | 409 | A channel known to the signer is missing from the database, or its signed exit cannot be recovered. `error.details.channelIds` |
 | `SIGNER_MISSING` | Wallet | 409 | The signer file is missing, damaged, older than the database or from another wallet, and a final channel needs it. `error.details.channelIds` |
 | `ASSET_PROVIDER_REQUIRED` | Node | 409 | The database holds asset channels and no attached extension supplies the provider that runs them; the node is not started and no channel row is changed ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). A final wallet is refused the same way, also when a channel's records do not read, and while a payment is in flight in an asset channel beside an extension that does not declare payments; `error.details.channelIds` and `error.details.unreadable` name the channels. From a capsule restore, `error.details.assetChannels` lists the channels, and `omitAssetChannels` restores without them |
 | `ASSET_PROVIDER_CONFLICT` | Node | 409 | Two attached extensions both supply an asset channel provider; the node is not started |
@@ -1986,7 +1986,9 @@ Neither mechanism backs up a final or asset channel. Guardians remain off.
 
 Prefer a fresh path for each pair. To replace an earlier pair of this wallet,
 use `--overwrite`. The database is copied first so the signer can replay
-payments made during the copy. The signer is installed first. If interrupted,
+payments made during the copy. If a channel finishes opening between the
+two copies and its signed exit is missing, the node takes a fresh pair.
+The signer is installed first. If interrupted,
 the files and their MACs may be incomplete. Take a fresh backup before using
 it. Scheduled backups and `backup()` still copy the database alone.
 
@@ -2029,9 +2031,12 @@ signer that has signed for a channel is never deleted while the database beside
 it does not know that channel: an upgrade, a way back or a start that finds one
 renames it to `<network>.db.opening-signer.1`, or the next number that is free.
 
-A database that is older than the signer beside it takes what it lacks from the
-signer. It cannot do so for a channel that was opened after the database was
-copied. That start is refused with `WALLET_OUTDATED`. Put a newer database back.
+A newer signer can replay payments on a channel already in the database.
+For a plain channel that was still opening when the backup was taken, the
+first payment update can also restore the signed exit. If the database
+lacks the channel or the signed exit cannot be recovered, restore and
+startup return `WALLET_OUTDATED`. Restore leaves the current files in place.
+Use a database backup made after the opening.
 
 If you cannot recover a usable signer, `beignet start --accept-lost-signer`
 (`acceptLostSigner: true`) creates a new signer. You can also give

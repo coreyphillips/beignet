@@ -1049,6 +1049,15 @@ export class FinalOpeningAuthority {
 	/** The record at `slot`, or null where this signer knows of none. */
 	lifecycleRecord(slot: string): Readonly<ILifecycleRecord> | null {
 		this.verifyFiles();
+		return this.readLifecycleRecord(slot);
+	}
+
+	/** The first update may retain the opening needed to check a moved wallet. */
+	openingUpdate(id: string): string | null {
+		return this.readLifecycleRecord('update/' + id + '/1')?.text ?? null;
+	}
+
+	private readLifecycleRecord(slot: string): Readonly<ILifecycleRecord> | null {
 		const name = 'lifecycle/' + slot;
 		const existing = this.readKept(name);
 		if (!existing) return null;
@@ -1483,8 +1492,10 @@ export class FinalOpeningAuthority {
 		);
 	}
 
-	assertEnforceableExits(load: (channelId: string) => Buffer | null): void {
-		this.verifyFiles();
+	/** Check a snapshot before binding a moved pair. A remembered candidate
+	 * can still lack the signed exit needed to open it safely. */
+	missingOpeningExits(load: (channelId: string) => Buffer | null): string[] {
+		const missing: string[] = [];
 		for (const row of this.db
 			.prepare(
 				"SELECT slot, claim FROM claims WHERE slot GLOB 'enforceable-exit/*'"
@@ -1494,10 +1505,15 @@ export class FinalOpeningAuthority {
 			const exit = /^[a-f0-9]{64}$/.test(id) && load(id);
 			const { transcript } = this.decodeClaim(row.slot, row.claim);
 			if (!exit || sha256(exit).toString('hex') !== transcript)
-				throw new Error(
-					'Original wallet is missing its authorized opening exit'
-				);
+				missing.push(id);
 		}
+		return missing;
+	}
+
+	assertEnforceableExits(load: (channelId: string) => Buffer | null): void {
+		this.verifyFiles();
+		if (this.missingOpeningExits(load).length)
+			throw new Error('Original wallet is missing its authorized opening exit');
 	}
 
 	/**

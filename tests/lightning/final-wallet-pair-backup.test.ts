@@ -39,6 +39,25 @@ async function paid(
 	);
 }
 
+/** Pause the real opening exchange after the candidate was saved, before either signature arrived. */
+async function pendingOpening(live: IExistingNodes): Promise<string> {
+	live.upgrade(0);
+	live.upgrade(1);
+	await live.meet();
+	const { store } = live.wallets[0];
+	live.nodes[0].node.openChannelV2(live.nodes[1].node.getNodeId(), {
+		fundingSatoshis: 600_000n,
+		fundingFeeratePerkw: 1000,
+		commitmentFeeratePerkw: 1000,
+		finalTaproot: true
+	});
+	await live.pump(() => store.loadFinalOpenings().length > 0);
+	const [{ channelId }] = store.loadFinalOpenings();
+	expect(store.openFinalChannelIds()).to.deep.equal([]);
+	expect(store.loadFinalLocalTxSignatures(channelId)).to.equal(null);
+	return channelId;
+}
+
 function finalBalance(live: IExistingNodes): bigint {
 	const [id] = live.wallets[0].store.openFinalChannelIds();
 	return live.nodes[0].node.getChannel(Buffer.from(id, 'hex'))!
@@ -220,6 +239,148 @@ describe('Live pair backup and replay-only backup reconstruction', function () {
 			live.close();
 		}
 	});
+	it('retries when a pending opening is signed between copies, even though the candidate was already saved', async () => {
+		const live = await existingNodes(s);
+		const backup = FinalOpeningAuthority.prototype.backup;
+		try {
+			const id = await pendingOpening(live);
+			const { store, binding } = live.wallets[0];
+			const dest = path.join(s.dir(), 'signed-during-copy.db');
+			let calls = 0;
+			FinalOpeningAuthority.prototype.backup = async function (
+				file
+			): Promise<void> {
+				if (++calls === 1) await live.pump();
+				return backup.call(this, file);
+			};
+			await store.backupPair(dest);
+			expect(store.openFinalChannelIds()).to.deep.equal([id]);
+			const moved = SqliteStorage.openFinalWallet(dest, binding, {
+				onlyCopy: true
+			});
+			try {
+				expect(moved.openFinalChannelIds()).to.deep.equal([id]);
+				expect(moved.loadFinalLocalTxSignatures(id)).to.deep.equal(
+					store.loadFinalLocalTxSignatures(id)
+				);
+			} finally {
+				moved.close();
+			}
+			expect(calls).to.equal(2);
+		} finally {
+			FinalOpeningAuthority.prototype.backup = backup;
+			live.close();
+		}
+	});
+
+	it('refuses a pending opening snapshot before replacing either file if the intact signer has since signed it', async () => {
+		const live = await existingNodes(s);
+		try {
+			const id = await pendingOpening(live);
+			const { store, binding } = live.wallets[0];
+			const snapshot = path.join(s.dir(), 'pending.db');
+			const target = path.join(s.dir(), 'newer.db');
+			await store.backup(snapshot);
+			await live.pump();
+			expect(store.openFinalChannelIds()).to.deep.equal([id]);
+			await store.backupPair(target);
+			const files = [target, target + SIGNER_SUFFIX];
+			const saved = files.map((file) => fs.readFileSync(file));
+			const failure = await refusalOf(
+				restoreDbFile(snapshot, target, {
+					binding,
+					allowUnauthenticated: true,
+					macKey: Buffer.alloc(32)
+				})
+			);
+			expect(failure.code).to.equal('WALLET_OUTDATED');
+			expect(failure.channelIds).to.deep.equal([id]);
+			files.forEach((file, i) =>
+				expect(fs.readFileSync(file).equals(saved[i])).to.equal(true)
+			);
+			expect(fs.existsSync(target + '.restored')).to.equal(false);
+			const intact = SqliteStorage.openFinalWallet(target, binding, {
+				onlyCopy: true
+			});
+			try {
+				expect(intact.openFinalChannelIds()).to.deep.equal([id]);
+			} finally {
+				intact.close();
+			}
+		} finally {
+			live.close();
+		}
+	});
+
+	it('can recover a pending opening from a later payment, while still requiring onlyCopy', async () => {
+		const live = await existingNodes(s);
+		try {
+			const id = await pendingOpening(live);
+			const { store, binding } = live.wallets[0];
+			const snapshot = path.join(s.dir(), 'pending-before-payment.db');
+			const target = path.join(s.dir(), 'after-payment.db');
+			await store.backup(snapshot);
+			await live.pump();
+			await live.mine(7);
+			await paid(live, 0, 450_000);
+			const latest = finalBalance(live);
+			await store.backupPair(target);
+			await restoreDbFile(snapshot, target, {
+				binding,
+				allowUnauthenticated: true,
+				macKey: Buffer.alloc(32)
+			});
+			expect(
+				codeOf(() => SqliteStorage.downgradeFinalWallet(target, binding))
+			).to.equal('FINAL_CHANNEL_OPEN');
+			expect(
+				codeOf(() => SqliteStorage.openFinalWallet(target, binding, {}).close())
+			).to.equal('WALLET_MOVED');
+			live.change(0, (w) => {
+				w.file = target;
+				w.onlyCopy = true;
+			});
+			expect(live.wallets[0].store.openFinalChannelIds()).to.deep.equal([id]);
+			await live.meet();
+			expect(finalBalance(live)).to.equal(latest);
+			await paid(live, 1, 280_000);
+		} finally {
+			live.close();
+		}
+	});
+
+	it('checks for the signed exit on a moved pending opening before rebinding the signer', async () => {
+		const live = await existingNodes(s);
+		try {
+			const id = await pendingOpening(live);
+			const { store, binding } = live.wallets[0];
+			const pending = path.join(s.dir(), 'pending-pair.db');
+			const finished = path.join(s.dir(), 'finished.db');
+			await store.backupPair(pending);
+			const early = SqliteStorage.openFinalWallet(pending, binding, {
+				onlyCopy: true
+			});
+			try {
+				expect(early.loadFinalOpening(id)?.channelId).to.equal(id);
+			} finally {
+				early.close();
+			}
+			await live.pump();
+			await store.backupPair(finished);
+			const signer = pending + SIGNER_SUFFIX;
+			fs.copyFileSync(finished + SIGNER_SUFFIX, signer);
+			const before = fs.readFileSync(signer);
+			expect(
+				codeOf(() =>
+					SqliteStorage.openFinalWallet(pending, binding, { onlyCopy: true })
+				)
+			).to.equal('WALLET_OUTDATED');
+			expect(fs.readFileSync(signer).equals(before)).to.equal(true);
+		} finally {
+			live.close();
+		}
+	});
+
 	it('retries if an opening lands between the database and signer copies', async () => {
 		const live = await existingNodes(s);
 		const backup = FinalOpeningAuthority.prototype.backup;

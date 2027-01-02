@@ -230,6 +230,7 @@ import {
 } from './final-data-loss';
 import {
 	recoveryOpening,
+	openingFromFirstUpdate,
 	finalJournalHistory,
 	currentFinalJournal,
 	appendFinalJournal,
@@ -2524,10 +2525,10 @@ export class SqliteStorage implements IStorageBackend {
 		try {
 			if (wallet.hold()) {
 				wallet.open();
-				const signer = wallet.findSigner(files);
+				const open = wallet.openFinalChannelIds();
+				const signer = wallet.findSigner(files, open);
 				own = !!signer;
 				signer?.close();
-				const open = wallet.openFinalChannelIds();
 				if (open.length)
 					throw new FinalWalletError(
 						'FINAL_CHANNEL_OPEN',
@@ -2660,8 +2661,11 @@ export class SqliteStorage implements IStorageBackend {
 	 * channel that the data here does not know: this data is an old copy then,
 	 * and the newest needs the signer.
 	 */
-	private findSigner(files: IFinalWalletFiles): FinalOpeningAuthority | null {
-		let signer: FinalOpeningAuthority | null;
+	private findSigner(
+		files: IFinalWalletFiles,
+		open: string[] = []
+	): FinalOpeningAuthority | null {
+		let signer: FinalOpeningAuthority | null = null;
 		try {
 			signer = FinalOpeningAuthority.find(
 				this.db,
@@ -2670,7 +2674,47 @@ export class SqliteStorage implements IStorageBackend {
 				this.walletIdentity!,
 				files
 			);
+			if (!signer) return null;
+			const current = signer;
+			const missing = signer.missingOpeningExits((id) => {
+				const record = this.finalOpeningRecord(id);
+				if (!record) return null;
+				const { signing, session } = record.nonces;
+				let exit = signing?.exit;
+				// A plain channel's first update can replay the opening itself.
+				// Count it before deciding whether this move needs onlyCopy or
+				// a downgrade would lose a channel. Reconciliation happens later.
+				if (
+					!signing?.fundingLocal &&
+					this.supportsAssetConversion &&
+					!session?.assetEvidence
+				) {
+					const first = current.openingUpdate(id);
+					const recovery =
+						first && openingFromFirstUpdate(first, record.nonceKey);
+					if (
+						recovery &&
+						recovery.signing?.fundingTransaction &&
+						recovery.signing.exit
+					) {
+						open.push(id);
+						exit ??= recovery.signing.exit;
+					}
+				}
+				return exit === undefined ? null : Buffer.from(exit, 'hex');
+			});
+			if (missing.length)
+				throw new FinalWalletError(
+					'WALLET_OUTDATED',
+					'The database of this wallet is from before a channel was opened that ' +
+						`its signer file knows. Put a newer one back: ${missing.join(
+							', '
+						)}`,
+					missing
+				);
+			return signer;
 		} catch (cause) {
+			signer?.close();
 			if (!isBusy(cause)) throw cause;
 			throw new FinalWalletError(
 				'WALLET_IN_USE',
@@ -2679,18 +2723,6 @@ export class SqliteStorage implements IStorageBackend {
 				{ cause }
 			);
 		}
-		const unknown =
-			signer?.signedOpenings().filter((id) => !this.loadFinalOpening(id)) ?? [];
-		if (unknown.length) {
-			signer!.close();
-			throw new FinalWalletError(
-				'WALLET_OUTDATED',
-				'The database of this wallet is from before a channel was opened that ' +
-					`its signer file knows. Put a newer one back: ${unknown.join(', ')}`,
-				unknown
-			);
-		}
-		return signer;
 	}
 
 	/** How a start found the signer: bound to these files, bound to them anew, made anew, or replaced after signer loss. */
@@ -2815,9 +2847,10 @@ export class SqliteStorage implements IStorageBackend {
 		acceptLostSigner: boolean,
 		files: IFinalWalletFiles
 	): FinalOpeningAuthority {
+		const open = this.openFinalChannelIds();
 		let signer: FinalOpeningAuthority | null;
 		try {
-			signer = this.findSigner(files);
+			signer = this.findSigner(files, open);
 		} catch (error) {
 			if (
 				acceptLostSigner &&
@@ -2827,7 +2860,6 @@ export class SqliteStorage implements IStorageBackend {
 				return this.replaceLostSigner(files);
 			throw error;
 		}
-		const open = this.openFinalChannelIds();
 		if (!signer) {
 			if (open.length) {
 				if (acceptLostSigner) return this.replaceLostSigner(files);
@@ -3332,16 +3364,44 @@ export class SqliteStorage implements IStorageBackend {
 				'Pair backup requires the live generation 6 wallet signer'
 			);
 		this.reconcileForBackup();
+		const signer = this.openingAuthority;
 		await backUpWalletPair(
 			this.db,
-			this.openingAuthority,
+			signer,
 			dbPath,
 			this.encryptionKey,
 			this.walletIdentity,
 			options?.overwrite === true,
+			(next) => {
+				const find = next.prepare(
+					'SELECT channel_id, funding_outpoint, record_json, nonces_json FROM final_opening_candidates WHERE channel_id=?'
+				);
+				return (
+					signer.missingOpeningExits((id) => {
+						const row = find.get(id) as IFinalOpeningRow | undefined;
+						const hex =
+							row && this.readBackupOpening(next, row).nonces.signing?.exit;
+						return hex === undefined ? null : Buffer.from(hex, 'hex');
+					}).length === 0
+				);
+			},
 			(old, next) => this.checkOpeningBackupProgress(old, next)
 		);
 		return { dbPath, signerPath: dbPath + SIGNER_SUFFIX };
+	}
+
+	private readBackupOpening(
+		db: Database.Database,
+		row: IFinalOpeningRow
+	): IFinalOpeningRecord {
+		return this.readFinalOpening(row, (id) => {
+			const index = db
+				.prepare(
+					'SELECT channel_index FROM channel_key_indices WHERE channel_id=?'
+				)
+				.get(id) as { channel_index: number | string } | undefined;
+			return index ? this._decodeChannelIndex(index.channel_index) : null;
+		});
 	}
 
 	/** A backup may add either peer's artifacts in any order, but must preserve every released byte. */
@@ -3352,18 +3412,6 @@ export class SqliteStorage implements IStorageBackend {
 		if (this.updateWallet || this.assetSpliceWallet)
 			checkFinalLifecycleBackup(old, next);
 		if (this.updateWallet) preserveFinalJournal(old, next);
-		const read = (
-			db: Database.Database,
-			row: IFinalOpeningRow
-		): IFinalOpeningRecord =>
-			this.readFinalOpening(row, (id) => {
-				const index = db
-					.prepare(
-						'SELECT channel_index FROM channel_key_indices WHERE channel_id=?'
-					)
-					.get(id) as { channel_index: number | string } | undefined;
-				return index ? this._decodeChannelIndex(index.channel_index) : null;
-			});
 		const select =
 			'SELECT channel_id, funding_outpoint, record_json, nonces_json FROM final_opening_candidates';
 		const find = next.prepare(select + ' WHERE channel_id=?');
@@ -3373,8 +3421,8 @@ export class SqliteStorage implements IStorageBackend {
 			const incoming = find.get(row.channel_id) as IFinalOpeningRow | undefined;
 			if (!incoming)
 				throw new Error('Cannot remove a final opening from its backup');
-			const before = read(old, row);
-			const after = read(next, incoming);
+			const before = this.readBackupOpening(old, row);
+			const after = this.readBackupOpening(next, incoming);
 			const { signing, localReconnect, peerReconnect, ...promises } =
 				before.nonces;
 			if (

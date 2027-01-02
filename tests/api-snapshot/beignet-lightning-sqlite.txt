@@ -101,9 +101,11 @@ method FinalOpeningAuthority.loadAssetOpenStage(id: string, field: string): Buff
 method FinalOpeningAuthority.matchesRecord(slot: string, hash: string): boolean
 method FinalOpeningAuthority.matchesWitness(id: string, field: 'fundingLocal' | 'fundingPeer', value: string): boolean
 method FinalOpeningAuthority.mayReplace(other: FinalOpeningAuthority): boolean
+method FinalOpeningAuthority.missingOpeningExits(load: (channelId: string) => Buffer | null): string[]
 property FinalOpeningAuthority.moved: boolean
 method FinalOpeningAuthority.nonceContext(candidateKey: Buffer): Buffer
 static method FinalOpeningAuthority.open(walletDb: Database.Database, file: string, key: Buffer, identity: string, files?: IFinalWalletFiles): FinalOpeningAuthority | null
+method FinalOpeningAuthority.openingUpdate(id: string): string | null
 method FinalOpeningAuthority.reconnectPromise(slot: string): IFinalReestablishNonce | undefined
 method FinalOpeningAuthority.recordExitRequest(channelId: string, exit: string): void
 method FinalOpeningAuthority.recordFundingExitChoice(channelId: string, digest: string): void
