@@ -607,13 +607,46 @@ export interface PaymentInfo {
 	 */
 	unresolved?: PaymentUnresolved;
 	status: 'PENDING' | 'COMPLETED' | 'FAILED';
-	direction: 'OUTGOING' | 'INCOMING';
+	/**
+	 * `ITSELF`: the node paid itself, out over one channel and in over
+	 * another. It is neither sent nor received, and in no total: what it cost
+	 * is `feeSats`, and `amountSats` is the bitcoin that went out.
+	 */
+	direction: 'OUTGOING' | 'INCOMING' | 'ITSELF';
+	/** Present on a payment of the node to itself, and only there. */
+	itself?: PaymentItself;
 	failureCode?: number;
 	failureDescription?: string;
 	createdAt: number;
 	completedAt?: number;
 	metadata?: Record<string, string>;
 	route?: PaymentRoute;
+}
+
+/** One way of a payment of the node to itself: out of it, or back in. */
+export interface PaymentLeg {
+	channelId: ChannelIdHex;
+	/** The bitcoin that its HTLC carries, in msat, as a decimal string. */
+	msat: string;
+	/** The units that its HTLC carries, as decimal strings. */
+	units?: { assetId: string; units: string }[];
+	/** The way in: the peer took it back on the chain after it was taken. */
+	lost?: true;
+}
+
+/** Both ways of a payment of the node to itself. */
+export interface PaymentItself {
+	out: PaymentLeg;
+	/** Present once it has come in. */
+	in?: PaymentLeg;
+	/** What the nodes between keep, as a decimal string. */
+	feeMsat: string;
+	/**
+	 * Present on a FAILED one that nothing came in for: `out`, it never left,
+	 * or the chain gave it back; `in`, it left, and the nodes between or this
+	 * one did not take it further.
+	 */
+	failed?: 'out' | 'in';
 }
 
 export interface PaymentProof {
@@ -986,6 +1019,12 @@ export interface TxInfo {
 	hex: string;
 }
 
+/** A send of everything. */
+export interface SendMaxInfo extends TxInfo {
+	/** What stayed in the wallet for claims on the chain. Absent where nothing did. */
+	keptSats?: number;
+}
+
 /**
  * What an on-chain transaction costs, from the same coin selection a send runs,
  * rather than from a caller's guess at it.
@@ -1006,6 +1045,8 @@ export type TOnchainQuote = {
 	vsize: number;
 	/** Set when quoting a sweep: the amount sendable once its own fee is out. */
 	maxSendSats?: number;
+	/** Set when quoting a sweep that leaves coins for claims on the chain: their sats. */
+	keptSats?: number;
 	/** The highest rate this transaction can pay without the fee taking half the balance. */
 	maxSatsPerVbyte: number;
 };
@@ -1070,6 +1111,12 @@ export interface UtxoInfo {
 	height: number;
 	/** Frozen UTXOs are excluded from coin selection until unfrozen. */
 	frozen: boolean;
+	/**
+	 * Set on a coin that the engine froze for the claims on the chain of payments
+	 * in an asset. It is free again by itself once its asset host needs it no
+	 * more, and nobody unfreezes it by hand before.
+	 */
+	keptFor?: 'claims';
 }
 
 /**
@@ -1145,6 +1192,12 @@ export interface ConsolidateResult {
 
 export interface BalanceInfo {
 	onchain: number;
+	/**
+	 * How much of `onchain` stays in the wallet for the claims on the chain of
+	 * payments in an asset: no payment of the wallet takes it. Present only while
+	 * there is some.
+	 */
+	keptForClaimsSats?: number;
 	lightning: number;
 	/**
 	 * Currently spendable funds: onchain + lightning. Deliberately excludes
@@ -1629,7 +1682,7 @@ export interface ApiResponse<T> {
 
 export interface PaymentFilter {
 	status?: 'PENDING' | 'COMPLETED' | 'FAILED';
-	direction?: 'OUTGOING' | 'INCOMING';
+	direction?: 'OUTGOING' | 'INCOMING' | 'ITSELF';
 	since?: number;
 	limit?: number;
 	offset?: number;
@@ -2007,6 +2060,8 @@ export interface IOpenChannelOptions {
 	 * (addTrustedPeer), usable before the funding confirms.
 	 */
 	trusted?: boolean;
+	/** `false`: neither side announces the channel, so it is in no graph. */
+	announce?: boolean;
 }
 
 export type PaymentValidationStatus = 'OK' | 'WARN' | 'FAIL';
@@ -2038,6 +2093,8 @@ export interface BeignetNodeEvents {
 	'payment:received': (info: PaymentInfo) => void;
 	/** Outgoing payment completed. */
 	'payment:sent': (info: PaymentInfo) => void;
+	/** A payment of the node to itself is done, out over one channel and in over another (`itself`). In place of `payment:received`, `payment:sent` and `invoice:settled`. */
+	'payment:itself': (info: PaymentInfo) => void;
 	/** Outgoing payment failed. */
 	'payment:failed': (info: PaymentInfo) => void;
 	/** payInvoiceWithRetry is about to wait nextRetryMs and try again after a retryable failure. */

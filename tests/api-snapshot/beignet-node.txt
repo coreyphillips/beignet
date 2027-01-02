@@ -18,6 +18,7 @@ property BalanceInfo.assetChannelClosingSats?: number
 property BalanceInfo.assetChannelSats?: number
 property BalanceInfo.conflictedIncludesSplice?: true
 property BalanceInfo.conflictedSats?: number
+property BalanceInfo.keptForClaimsSats?: number
 property BalanceInfo.lightning: number
 property BalanceInfo.onchain: number
 property BalanceInfo.splicingSats?: number
@@ -246,6 +247,7 @@ member BeignetErrorCode.SPENDING_LIMIT_EXCEEDED = "SPENDING_LIMIT_EXCEEDED"
 member BeignetErrorCode.SPLICE_BUSY = "SPLICE_BUSY"
 member BeignetErrorCode.SPLICE_REFUSED = "SPLICE_REFUSED"
 member BeignetErrorCode.SPLICING_NOT_NEGOTIATED = "SPLICING_NOT_NEGOTIATED"
+member BeignetErrorCode.SPONSOR_COINS_RESERVED = "SPONSOR_COINS_RESERVED"
 member BeignetErrorCode.SWAP_NOT_CANCELLABLE = "SWAP_NOT_CANCELLABLE"
 member BeignetErrorCode.SWEEP_ALREADY_SUBMITTED = "SWEEP_ALREADY_SUBMITTED"
 member BeignetErrorCode.SWEEP_INPUT_RESERVED = "SWEEP_INPUT_RESERVED"
@@ -299,7 +301,7 @@ method BeignetNode.closeChannel(channelId: ChannelIdHex, acceptStaleStateRisk?: 
 method BeignetNode.closeQuote(channelId: ChannelIdHex, address?: string, acceptStaleStateRisk?: boolean): Promise<ReturnType<beignet/lightning#node.LightningNode['closeQuote']>>
 method BeignetNode.combinePsbts(psbts: string[]): { psbtBase64: string; }
 method BeignetNode.configureDirectFunding(update: { lspPubkey?: string; lspHost?: string; lspPort?: number; targetInboundSat?: number; trusted?: boolean; allowSplice?: boolean; allowUnpairedSplice?: boolean; unpairedSpliceDepth?: number; minAmountSat?: number; }): DirectFundingConfigInfo
-method BeignetNode.connectAndOpenChannel(pubkey: string, host: string, port: number, amountSats: number, opts?: { pushSats?: number; satsPerVbyte?: number; max?: boolean; trusted?: boolean; }): Promise<ChannelInfo>
+method BeignetNode.connectAndOpenChannel(pubkey: string, host: string, port: number, amountSats: number, opts?: { pushSats?: number; satsPerVbyte?: number; max?: boolean; trusted?: boolean; announce?: boolean; }): Promise<ChannelInfo>
 method BeignetNode.connectPeer(pubkey: string, host?: string, port?: number, transport?: beignet/lightning#transport.IPeerTransportOptions): Promise<PeerInfo>
 method BeignetNode.connectToSeeds(maxPeers?: number): Promise<string[]>
 method BeignetNode.consolidateUtxos(satsPerVbyte?: number): Promise<ConsolidateResult>
@@ -429,8 +431,8 @@ method BeignetNode.listWatchtowers(): ReturnType<beignet/lightning#node.Lightnin
 get BeignetNode.onchainWallet(): beignet#Wallet
 method BeignetNode.openChannel(pubkey: string, amountSats: number, opts?: IOpenChannelOptions): ChannelInfo
 method BeignetNode.openChannel(pubkey: string, amountSats: number, pushSats?: number, satsPerVbyte?: number, max?: boolean, trusted?: boolean): ChannelInfo
-method BeignetNode.openChannelAndWait(pubkey: string, amountSats: number, opts?: { pushSats?: number; timeoutMs?: number; }): Promise<ChannelInfo>
-method BeignetNode.openChannelV2(peerPubkey: string, params: { amountSats: number; finalTaproot?: boolean; dualFundedAssets?: boolean; fundingFeeratePerkw?: number; commitmentFeeratePerkw?: number; locktime?: number; requestFunds?: { requestedSats: number; blockheight: number; }; maxLeaseRates?: beignet/lightning#gossip.ILeaseRates; }): ChannelInfo
+method BeignetNode.openChannelAndWait(pubkey: string, amountSats: number, opts?: { pushSats?: number; timeoutMs?: number; announce?: boolean; }): Promise<ChannelInfo>
+method BeignetNode.openChannelV2(peerPubkey: string, params: { amountSats: number; finalTaproot?: boolean; dualFundedAssets?: boolean; fundingFeeratePerkw?: number; commitmentFeeratePerkw?: number; locktime?: number; announce?: boolean; requestFunds?: { requestedSats: number; blockheight: number; }; maxLeaseRates?: beignet/lightning#gossip.ILeaseRates; }): ChannelInfo
 method BeignetNode.openZeroConfChannel(peerPubkey: string, amountSats: number, pushSats?: number): ChannelInfo
 method BeignetNode.payInvoice(bolt11: string, opts?: IPayInvoiceOptions): Promise<PaymentInfo>
 method BeignetNode.payInvoice(bolt11: string, timeoutMs?: number, maxFeeSats?: number, amountSats?: number, metadata?: Record<string, string>, cltvLimit?: number, maxFeeMsat?: number | string): Promise<PaymentInfo>
@@ -446,7 +448,7 @@ method BeignetNode.probeRoute(destination: string, amountSats: number): { succes
 method BeignetNode.queryRoute(destination: string, amountSats: number, maxFeeSats?: number): RouteQueryResult
 method BeignetNode.quoteChannelFunding({ peerPubkey, satsPerVbyte }: { peerPubkey: string; satsPerVbyte?: number; }): Promise<TChannelFundingQuote>
 method BeignetNode.quoteChannelSend(address: string, amountSats: number, feeratePerkw: number): Promise<ChannelSendQuote>
-method BeignetNode.quoteOnchain({ address, amountSats, satsPerVbyte, max, channelFunding }?: { address?: string; amountSats?: number; satsPerVbyte?: number; max?: boolean; channelFunding?: boolean; }): Promise<TOnchainQuote>
+method BeignetNode.quoteOnchain(asked?: { address?: string; amountSats?: number; satsPerVbyte?: number; max?: boolean; channelFunding?: boolean; }): Promise<TOnchainQuote>
 method BeignetNode.quotePayAll(bolt11: string, maxFeeMsat: number | string): PayAllQuote
 method BeignetNode.rebalanceChannel(fromChannelId: ChannelIdHex, toChannelId: ChannelIdHex, amountSats: number, maxFeeSats: number): Promise<RebalanceResult>
 method BeignetNode.rebroadcastClose(channelId: ChannelIdHex): Promise<{ ok: boolean; error?: string; txid?: TxidHex; broadcastOk?: boolean; }>
@@ -471,7 +473,7 @@ method BeignetNode.rotateGuardians(entries: Array<string | beignet/lightning#rec
 method BeignetNode.sendDirectFunding(opts: { request?: string; amountSats?: number; maxTotalFeeSat?: number; feeHeadroomSats?: number; recoverReceipt?: boolean; }): Promise<beignet/lightning#directFunding.IDfSendResult>
 method BeignetNode.sendKeysend(pubkey: string, amountSats: number, timeoutMs?: number, maxFeeSats?: number, metadata?: Record<string, string>, onPaymentHash?: (paymentHash: PaymentHashHex) => void): Promise<PaymentInfo>
 method BeignetNode.sendKeysendSafe(pubkey: string, amountSats: number, timeoutMs?: number, maxFeeSats?: number, metadata?: Record<string, string>): Promise<PaymentInfo>
-method BeignetNode.sendMaxOnchain(address: string, satsPerVbyte?: number): Promise<TxInfo>
+method BeignetNode.sendMaxOnchain(address: string, satsPerVbyte?: number): Promise<SendMaxInfo>
 method BeignetNode.sendOnchain(address: string, amountSats: number, satsPerVbyte?: number): Promise<TxInfo>
 method BeignetNode.sendPaymentAsync(bolt11: string, maxFeeSats?: number, amountSats?: number, metadata?: Record<string, string>, cltvLimit?: number): { paymentHash: PaymentHashHex; status: 'PENDING' | 'FAILED'; }
 method BeignetNode.sendToRoute(paymentHash: PaymentHashHex, route: { hops: RouteHop[]; }, paymentSecret?: string): PaymentInfo
@@ -560,6 +562,7 @@ property BeignetNodeEvents.'node:error': (data: { code: string; message: string;
 property BeignetNodeEvents.'node:ready': () => void
 property BeignetNodeEvents.'onchain:rbf': (data: { txids: TxidHex[]; }) => void
 property BeignetNodeEvents.'payment:failed': (info: PaymentInfo) => void
+property BeignetNodeEvents.'payment:itself': (info: PaymentInfo) => void
 property BeignetNodeEvents.'payment:received': (info: PaymentInfo) => void
 property BeignetNodeEvents.'payment:retry': (data: { paymentHash: PaymentHashHex; attempt: number; maxRetries: number; nextRetryMs: number; error: string; }) => void
 property BeignetNodeEvents.'payment:sent': (info: PaymentInfo) => void
@@ -1172,6 +1175,7 @@ property IKeysendOptions.metadata?: Record<string, string>
 property IKeysendOptions.preimage?: Buffer
 const INTERRUPTED_PAYMENT_ERROR: string
 interface IOpenChannelOptions
+property IOpenChannelOptions.announce?: boolean
 property IOpenChannelOptions.max?: boolean
 property IOpenChannelOptions.pushSats?: number
 property IOpenChannelOptions.satsPerVbyte?: number
@@ -1413,7 +1417,7 @@ property PaymentEstimate.routeQuality: 'HIGH' | 'MEDIUM' | 'LOW'
 property PaymentEstimate.successProbabilityPct: number
 property PaymentEstimate.warning?: string
 interface PaymentFilter
-property PaymentFilter.direction?: 'OUTGOING' | 'INCOMING'
+property PaymentFilter.direction?: 'OUTGOING' | 'INCOMING' | 'ITSELF'
 property PaymentFilter.limit?: number
 property PaymentFilter.metadataKey?: string
 property PaymentFilter.metadataValue?: string
@@ -1427,10 +1431,11 @@ property PaymentInfo.auxiliary?: true
 property PaymentInfo.auxiliaryValueSats?: number
 property PaymentInfo.completedAt?: number
 property PaymentInfo.createdAt: number
-property PaymentInfo.direction: 'OUTGOING' | 'INCOMING'
+property PaymentInfo.direction: 'OUTGOING' | 'INCOMING' | 'ITSELF'
 property PaymentInfo.failureCode?: number
 property PaymentInfo.failureDescription?: string
 property PaymentInfo.feeSats?: number
+property PaymentInfo.itself?: PaymentItself
 property PaymentInfo.metadata?: Record<string, string>
 property PaymentInfo.payAll?: PayAllPayment
 property PaymentInfo.paymentHash: PaymentHashHex
@@ -1438,6 +1443,16 @@ property PaymentInfo.preimage?: string
 property PaymentInfo.route?: PaymentRoute
 property PaymentInfo.status: 'PENDING' | 'COMPLETED' | 'FAILED'
 property PaymentInfo.unresolved?: PaymentUnresolved
+interface PaymentItself
+property PaymentItself.failed?: 'out' | 'in'
+property PaymentItself.feeMsat: string
+property PaymentItself.in?: PaymentLeg
+property PaymentItself.out: PaymentLeg
+interface PaymentLeg
+property PaymentLeg.channelId: ChannelIdHex
+property PaymentLeg.lost?: true
+property PaymentLeg.msat: string
+property PaymentLeg.units?: { assetId: string; units: string; }[]
 interface PaymentProof
 property PaymentProof.amountSats: number
 property PaymentProof.auxiliary?: true
@@ -1650,6 +1665,8 @@ property RouteQueryResult.hops: RouteHop[]
 property RouteQueryResult.totalAmountMsat: string
 property RouteQueryResult.totalCltvDelta: number
 property RouteQueryResult.totalFeeMsat: string
+interface SendMaxInfo extends TxInfo
+property SendMaxInfo.keptSats?: number
 interface SpliceResult
 property SpliceResult.code?: beignet/lightning#node.SpliceRefusalCode
 property SpliceResult.error?: string
@@ -1664,7 +1681,7 @@ property SwapsStatusInfo.limits?: { minSwapSat: number; maxSwapSat: number; maxT
 property SwapsStatusInfo.submarine?: { enabled: boolean; fee?: { flatFeeSat: number; feePpm: number; }; limits?: { minSwapSat: number; maxSwapSat: number; maxTotalExposureSat: number; maxConcurrentSwaps: number; }; timeouts?: { refundDeltaBlocks: number; fundingConfirmations: number; resolutionConfirmations: number; claimSafetyBlocks: number; paymentMaxFeePpm: number; }; counts?: Record<string, number>; exposedSat?: number; exposedCount?: number; }
 property SwapsStatusInfo.timeouts?: { refundDeltaBlocks: number; fundingConfirmations: number; resolutionConfirmations: number; }
 type TChannelFundingQuote = { method: 'v1' | 'v2'; peerKnown: boolean; satsPerVbyte: number; fundingSatoshis: number; feeSats: number; feeratePerKw?: number; spendableSats?: number; inputCount?: number; vsize?: number; maxSatsPerVbyte?: number; }
-type TOnchainQuote = { satsPerVbyte: number; feeSats: number; vsize: number; maxSendSats?: number; maxSatsPerVbyte: number; }
+type TOnchainQuote = { satsPerVbyte: number; feeSats: number; vsize: number; maxSendSats?: number; keptSats?: number; maxSatsPerVbyte: number; }
 interface TrustedPeerInfo
 property TrustedPeerInfo.pubkey: string
 property TrustedPeerInfo.trusted: boolean
@@ -1689,6 +1706,7 @@ interface UtxoInfo
 property UtxoInfo.address: string
 property UtxoInfo.frozen: boolean
 property UtxoInfo.height: number
+property UtxoInfo.keptFor?: 'claims'
 property UtxoInfo.txid: TxidHex
 property UtxoInfo.valueSats: number
 property UtxoInfo.vout: number

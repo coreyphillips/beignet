@@ -106,6 +106,8 @@ export interface LightningNodeEvents
 	'payment:received': (payment: IPaymentInfo) => void;
 	/** Outgoing payment completed. */
 	'payment:sent': (payment: IPaymentInfo) => void;
+	/** A payment of the node to itself is done, out over one channel and in over another (`payment.itself`). In place of `payment:received`, `payment:sent` and `invoice:settled`. */
+	'payment:itself': (payment: IPaymentInfo) => void;
 	/** Outgoing payment failed. */
 	'payment:failed': (payment: IPaymentInfo) => void;
 	/** One offered HTLC of an outgoing payment reached a terminal state (fulfilled, irrevocably failed, or resolved on chain). A fulfilled HTLC is reported once, as `htlc:fulfilled` is. */

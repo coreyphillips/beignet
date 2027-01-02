@@ -478,6 +478,8 @@ describe('The daemon and an asset channel that is closing: its bitcoin (#2093)',
 		).components.schemas.BalanceInfo.properties;
 		expect(Object.keys(balance)).to.deep.equal([
 			'onchain',
+			// What of it stays for claims on the chain, where a host names any.
+			'keptForClaimsSats',
 			'lightning',
 			'total',
 			'unsettledSats',

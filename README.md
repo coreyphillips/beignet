@@ -465,7 +465,8 @@ node.getMainnetReadiness();     // 12-check weighted readiness report
 The advisor can act, not just recommend. Both features are **off by default**.
 
 ```typescript
-// One-shot circular rebalance: self-payment out over `from` and back in over `to`.
+// One-shot circular rebalance: self-payment out over `from` and back in over `to`,
+// ordinary channels or final ones without an asset.
 // Aborts WITHOUT paying if the route fee exceeds maxFeeSats.
 await node.rebalanceChannel(fromChannelId, toChannelId, 50_000, /* maxFeeSats */ 50);
 

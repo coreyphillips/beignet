@@ -165,6 +165,8 @@ export interface ILifeSide {
 	coin?: Transaction;
 	provider?: Partial<IFundingProvider>;
 	host?: IAuxiliaryDualFunding;
+	/** More fields of the node's `auxiliaryChannels`, beside the host. */
+	auxiliary?: Record<string, unknown>;
 	/** A regtest wallet under mainnet's rules (`mainnetRulesOnRegtest`). */
 	rules?: boolean;
 	feeEstimator?: IFeeEstimator;
@@ -244,7 +246,7 @@ export function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
 		};
 	const start = (i: 0 | 1): void => {
 		const { store: db, mnemonic, ordinary } = wallets[i];
-		const { host, rules, feeEstimator, peers, chain } = sides[i];
+		const { host, auxiliary, rules, feeEstimator, peers, chain } = sides[i];
 		const release = wallets[i].release ?? sides[i].release;
 		if (rules) records().turnOnMainnetRules(db);
 		nodes[i] = finalTestNode(6, {
@@ -253,6 +255,7 @@ export function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
 			...(ordinary && { ordinary }),
 			...(chain && { chain }),
 			...(host && { host }),
+			...(auxiliary && { auxiliary }),
 			...(peers && {
 				withoutAssets: true,
 				finalChannelPeers: peers(wallets[1 - i].binding.nodeId)

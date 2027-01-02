@@ -10427,7 +10427,8 @@ export class SqliteStorage implements IStorageBackend {
 
 	/**
 	 * The plaintext columns a payment row is found by: created_at, status,
-	 * direction and metadata_tags. A status or direction that is not text
+	 * direction (ITSELF for a payment of the node to itself, which is neither
+	 * sent nor received) and metadata_tags. A status or direction that is not text
 	 * (only a damaged row holds one) is stored as NULL, as binding it would
 	 * throw.
 	 */
@@ -10439,7 +10440,7 @@ export class SqliteStorage implements IStorageBackend {
 		return [
 			payment.createdAt,
 			text(payment.status),
-			text(payment.direction),
+			text(payment.itself ? 'ITSELF' : payment.direction),
 			this._metadataTags(payment.metadata)
 		];
 	}
@@ -11266,17 +11267,23 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	/**
-	 * The hashes of the payment rows with this status and direction, read
-	 * from the lookup columns alone, so no row is decrypted (issue #1675).
+	 * The hashes of the payment rows with this status and direction (or one of
+	 * these), read from the lookup columns alone, so no row is decrypted
+	 * (issue #1675).
 	 * A row that cannot be decoded holds NULL there and is left out, as the
 	 * loadAll* readers skip it.
 	 */
-	paymentHashesWith(match: { status: string; direction: string }): Set<string> {
+	paymentHashesWith(match: {
+		status: string;
+		direction: string | readonly string[];
+	}): Set<string> {
+		const directions = [match.direction].flat();
 		const hashes = this._stmt(
-			'SELECT payment_hash FROM payments WHERE status = ? AND direction = ?'
+			'SELECT payment_hash FROM payments WHERE status = ? AND direction IN ' +
+				`(${directions.map(() => '?').join(', ')})`
 		)
 			.pluck()
-			.all(match.status, match.direction) as string[];
+			.all(match.status, ...directions) as string[];
 		return new Set(hashes);
 	}
 

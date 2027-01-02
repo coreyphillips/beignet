@@ -649,7 +649,10 @@ function searchCheapestRoute(
 				? allGraphEdges.filter((edge) => !shadowedScids.has(edge.scidHex))
 				: allGraphEdges;
 		const hintEdges = syntheticEdges.get(current.nodeId);
-		const edges = hintEdges ? [...graphEdges, ...hintEdges] : graphEdges;
+		// The ways that the invoice names come first: of two at the same cost the
+		// first is taken, and the other one may lead into a channel over which the
+		// peer does not pay this invoice.
+		const edges = hintEdges ? [...hintEdges, ...graphEdges] : graphEdges;
 
 		for (const { channel, scidHex, node1Hex, node2Hex } of edges) {
 			// Skip excluded channels (used for payment retry)

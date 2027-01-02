@@ -38,6 +38,8 @@ import type {
 import { DEFAULT_CHANNEL_CONFIG, isOverlayChannel } from '../channel/types';
 import type {
 	IPaymentInfo,
+	IPaymentItself,
+	IPaymentLeg,
 	PaymentStatus,
 	PaymentDirection
 } from '../node/payment-types';
@@ -2296,10 +2298,78 @@ export interface ISerializedPaymentInfo {
 	completedAt?: number;
 	settledHtlcs?: string[];
 	metadata?: Record<string, string>;
+	/** Both ways of a payment of the node to itself; present only then. */
+	itself?: ISerializedPaymentItself & {
+		due?: { preimage: string; units: boolean };
+	};
+}
+
+interface ISerializedPaymentLeg {
+	channelId: string;
+	msat: string;
+	units?: { assetId: string; units: string }[];
+	lost?: true;
+}
+
+export interface ISerializedPaymentItself {
+	out: ISerializedPaymentLeg;
+	in?: ISerializedPaymentLeg;
+	feeMsat: string;
+	failed?: 'out' | 'in';
+}
+
+const serializePaymentLeg = (leg: IPaymentLeg): ISerializedPaymentLeg => ({
+	channelId: leg.channelId,
+	msat: bigintToStr(leg.msat),
+	...(leg.units && {
+		units: leg.units.map(({ assetId, units }) => ({
+			assetId,
+			units: bigintToStr(units)
+		}))
+	}),
+	...(leg.lost && { lost: true as const })
+});
+
+const deserializePaymentLeg = (leg: ISerializedPaymentLeg): IPaymentLeg => ({
+	channelId: leg.channelId,
+	msat: strToBigint(leg.msat),
+	...(leg.units && {
+		units: leg.units.map(({ assetId, units }) => ({
+			assetId,
+			units: strToBigint(units)
+		}))
+	}),
+	...(leg.lost && { lost: true as const })
+});
+
+/**
+ * Both ways of a payment of the node to itself, its amounts as decimal
+ * strings. What is still due has no part in it: that is for the store alone.
+ */
+export function serializePaymentItself(
+	itself: IPaymentItself
+): ISerializedPaymentItself {
+	return {
+		out: serializePaymentLeg(itself.out),
+		...(itself.in && { in: serializePaymentLeg(itself.in) }),
+		feeMsat: bigintToStr(itself.feeMsat),
+		...(itself.failed && { failed: itself.failed })
+	};
 }
 
 export function serializePaymentInfo(p: IPaymentInfo): ISerializedPaymentInfo {
 	return {
+		...(p.itself && {
+			itself: {
+				...serializePaymentItself(p.itself),
+				...(p.itself.due && {
+					due: {
+						preimage: p.itself.due.preimage.toString('hex'),
+						units: p.itself.due.units
+					}
+				})
+			}
+		}),
 		...(p.payAll
 			? {
 					payAll: {
@@ -2375,6 +2445,20 @@ export function deserializePaymentInfo(
 	};
 
 	return {
+		...(s.itself && {
+			itself: {
+				out: deserializePaymentLeg(s.itself.out),
+				...(s.itself.in && { in: deserializePaymentLeg(s.itself.in) }),
+				...(s.itself.due && {
+					due: {
+						preimage: Buffer.from(s.itself.due.preimage, 'hex'),
+						units: s.itself.due.units
+					}
+				}),
+				feeMsat: strToBigint(s.itself.feeMsat),
+				...(s.itself.failed && { failed: s.itself.failed })
+			}
+		}),
 		...(s.payAll
 			? {
 					payAll: {

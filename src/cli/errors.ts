@@ -9,6 +9,8 @@ export enum BeignetErrorCode {
 	WALLET_CREATE_FAILED = 'WALLET_CREATE_FAILED',
 	ADDRESS_FAILED = 'ADDRESS_FAILED',
 	SEND_FAILED = 'SEND_FAILED',
+	/** What the wallet has free does not pay for it, and with the coins that it keeps for claims on the chain it would. */
+	SPONSOR_COINS_RESERVED = 'SPONSOR_COINS_RESERVED',
 	REFRESH_FAILED = 'REFRESH_FAILED',
 	/** Transaction cannot be fee-bumped (unknown, confirmed, or not RBF/CPFP-able). */
 	NOT_BOOSTABLE = 'NOT_BOOSTABLE',

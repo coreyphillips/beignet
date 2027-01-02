@@ -272,6 +272,7 @@ describe('What the build names (#2151 step 3b, section 1, and Step 8)', () => {
 		expect([...AUXILIARY_CHANNELS_API.surfaces]).to.deep.equal([
 			'valueIncomingHtlc:three-outcome',
 			'sendPaymentToRoute:assetPayment',
+			'sendPaymentToRoute:toItself',
 			'getAuxiliaryPaymentHtlcs',
 			'onHtlcResolved:htlcId',
 			'queryAuxiliaryRoute',
@@ -303,6 +304,7 @@ describe('What the build names (#2151 step 3b, section 1, and Step 8)', () => {
 			'finalProviderRequired:v1',
 			'proveBlocks:v1',
 			'mainnetFinalWallets:v1',
+			'claimCoins',
 			'dualFunding:v1',
 			'assetSplice:v1',
 			'assetSpliceRecovery:v1',

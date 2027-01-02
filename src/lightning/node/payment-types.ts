@@ -49,8 +49,56 @@ export interface IPaymentUnresolved {
 	channelIds: string[];
 }
 
+/** One way of a payment of the node to itself: out of it, or back in. */
+export interface IPaymentLeg {
+	/** The channel, as hex. */
+	channelId: string;
+	/** The bitcoin that its HTLC carries. */
+	msat: bigint;
+	/** The units that its HTLC carries, where it goes over an asset channel. */
+	units?: { assetId: string; units: bigint }[];
+	/** The way in: the peer took it back on the chain after it was taken. */
+	lost?: true;
+}
+
+/**
+ * Both ways of a payment of the node to itself
+ * (`ISendToRouteOptions.toItself`). Neither received nor sent: what it cost
+ * is the fee.
+ */
+export interface IPaymentItself {
+	out: IPaymentLeg;
+	/** Present once it has come in. */
+	in?: IPaymentLeg;
+	/**
+	 * What is still to come in, until it was taken or the payment failed. The
+	 * preimage is kept here, apart from those that the node knows, so nothing
+	 * that fulfils, claims or proves with them has it before.
+	 */
+	due?: {
+		preimage: Buffer;
+		/** Whether the way names units, or bitcoin. */
+		units: boolean;
+	};
+	/** What the nodes between keep, by the worth that the route carries. */
+	feeMsat: bigint;
+	/**
+	 * Present on a FAILED record that nothing came in for: `out`, it never
+	 * left, or the chain gave it back; `in`, it left, and the nodes between
+	 * or this one did not take it further.
+	 */
+	failed?: 'out' | 'in';
+}
+
 export interface IPaymentInfo {
 	payAll?: IPayAllPayment;
+	/**
+	 * Present on a payment of the node to itself, and only there. The record
+	 * is an OUTGOING one: COMPLETED says that both ways happened, FAILED that
+	 * neither did, or with `in.lost` that the way in was lost on the chain. One
+	 * with neither `failed` nor `in` says that only the way out happened.
+	 */
+	itself?: IPaymentItself;
 	paymentHash: Buffer;
 	preimage?: Buffer;
 	amountMsat: bigint;

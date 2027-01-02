@@ -16,10 +16,12 @@ import os from 'os';
 import path from 'path';
 import {
 	AuxiliaryPaymentError,
+	PaymentDirection,
 	PaymentStatus
 } from '../../src/lightning/node/types';
 import type { IAuxiliaryChannelConfig } from '../../src/lightning/channel/auxiliary-funding';
 import { channel as lightningChannel } from '../../src/lightning';
+import { ChannelErrorCode } from '../../src/lightning/channel/channel-actions';
 import { HtlcDirection } from '../../src/lightning/channel/types';
 import {
 	constructOnionPacket,
@@ -38,6 +40,7 @@ import type { IChannelAuxiliaryProvider } from '../../src/lightning/channel/auxi
 import {
 	assetHost,
 	connectHosts,
+	failingProvider,
 	fixRandomness,
 	openAssetChannel,
 	plainHost,
@@ -491,6 +494,72 @@ describe('Asset payments (issue #2093, step 8)', function () {
 		expect(resolved[0].context.outcome).to.equal('fulfilled');
 		expect(same(resolved[0].context.channelId, channelId)).to.equal(true);
 		expect(units(restarted, channelId)).to.deep.equal([4000n, 6000n]);
+	});
+
+	it('takes what is due to a payment of a node to itself, whose preimage is known from then on', async () => {
+		let down = false;
+		const { alice, bob, channelId, ordinaryId } = await pair('aux-itself', {
+			sqlite: true,
+			bob: (holder) => ({
+				...noting([], holder, (context) => context.auxiliaryAmount! * 1000n),
+				provider: failingProvider((): boolean => down)
+			})
+		});
+		const invoice = bob.node.createInvoice({
+			amountMsat: 5_000_000n,
+			description: 'to itself'
+		});
+		const hash = invoice.paymentHash.toString('hex');
+		const store = bob.node['storage']!;
+		const manager = bob.node.getChannelManager();
+		const known = (): boolean[] => [
+			store.loadPreimage(hash) !== null,
+			bob.node['preimages'].has(hash),
+			manager['_knownPreimages'].has(hash)
+		];
+		// Its record as if it had gone out over the ordinary channel.
+		const record = bob.node.getPayment(invoice.paymentHash)!;
+		const preimage = bob.node['preimages'].get(hash)!;
+		const out = { channelId: ordinaryId.toString('hex'), msat: 5_000_000n };
+		Object.assign(record, {
+			direction: PaymentDirection.OUTGOING,
+			itself: { out, feeMsat: 0n, due: { preimage, units: true } }
+		});
+		bob.node['commitMutations']('as sent', [
+			{ type: 'payment_state', paymentHash: hash, payment: record },
+			...bob.node['setPreimageApart'](record)
+		]);
+		expect(known()).to.deep.equal([false, false, false]);
+
+		// Its host does not let the channel take it yet: it stays due.
+		const fulfil = manager.fulfillHtlc.bind(manager);
+		manager.fulfillHtlc = (...asked): ReturnType<typeof fulfil> => {
+			down = true;
+			const answer = fulfil(...asked);
+			down = false;
+			expect(answer.code).to.equal(ChannelErrorCode.ASSET_PROVIDER_REFUSED);
+			return answer;
+		};
+		payUnits(alice, bob, channelId, invoice, 5_000_000n, 5000n);
+		await settle();
+		manager.fulfillHtlc = fulfil;
+		expect(record.status).to.equal(PaymentStatus.PENDING);
+		expect(record.itself!.due!.preimage).to.deep.equal(preimage);
+		expect(known()).to.deep.equal([false, false, false]);
+
+		const [owed] = [...bob.node['auxiliarySettlementsOwed'].values()];
+		expect(owed().ok).to.equal(true);
+		await settle();
+		expect([record.status, known()]).to.deep.equal([
+			PaymentStatus.COMPLETED,
+			[true, true, true]
+		]);
+		expect(Object.keys(record.itself!).sort()).to.deep.equal([
+			'feeMsat',
+			'in',
+			'out'
+		]);
+		expect(units(bob, channelId)).to.deep.equal([6000n, 4000n]);
 	});
 
 	describe('an ordinary invoice paid over an ordinary channel', () => {
@@ -1506,6 +1575,7 @@ describe('Asset payments (issue #2093, step 8)', function () {
 			expect([...api.surfaces]).to.deep.equal([
 				'valueIncomingHtlc:three-outcome',
 				'sendPaymentToRoute:assetPayment',
+				'sendPaymentToRoute:toItself',
 				'getAuxiliaryPaymentHtlcs',
 				'onHtlcResolved:htlcId',
 				'queryAuxiliaryRoute',
@@ -1543,6 +1613,7 @@ describe('Asset payments (issue #2093, step 8)', function () {
 				'finalProviderRequired:v1',
 				'proveBlocks:v1',
 				'mainnetFinalWallets:v1',
+				'claimCoins',
 				'dualFunding:v1',
 				'assetSplice:v1',
 				'assetSpliceRecovery:v1',

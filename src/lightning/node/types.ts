@@ -15,7 +15,8 @@ import type { IFinalExitWait } from '../channel/final-exit-waits';
 import type { ISpliceWait } from '../channel/splice-look';
 import type {
 	IAuxiliaryChannelConfig,
-	IAuxiliaryPayment
+	IAuxiliaryPayment,
+	IClaimCoins
 } from '../channel/auxiliary-funding';
 import type { ChannelErrorCode } from '../channel/channel-actions';
 import { CodedError } from '../../utils/errors';
@@ -176,6 +177,11 @@ export interface ISponsorCoinRule {
 	/** The smallest coin kept or counted. */
 	coinSatoshis: bigint;
 	/**
+	 * What the host wants kept for payments to come, the coins for `spends`
+	 * among them. There for a host with `claimCoins`, also where it names none.
+	 */
+	toCome?: IClaimCoins;
+	/**
 	 * Under mainnet's rules, the coins of what the node may still send for others.
 	 * They stay pledged where a hold of its transactions on the chain ends.
 	 */
@@ -308,7 +314,9 @@ export interface IFundingProvider {
 	 * the provider keeps the `held` outpoints frozen whether or not the
 	 * wallet lists them, and keeps `spends` confirmed P2WPKH coins of at
 	 * least `coinSatoshis`, smallest first, frozen from every selection but
-	 * a fee bump's. A rule that throws counts as its last answer. One that
+	 * a fee bump's, and as many as `toCome` counts where that is more, of
+	 * those no larger than it says. A rule that throws counts as its last
+	 * answer. One that
 	 * answers undefined holds nothing: as with the switch off, the held
 	 * outpoints lose their protection and the kept coins their renewal, as
 	 * at the base (diff review NOTE-1); the node answers undefined only with
@@ -2398,6 +2406,8 @@ export type AuxiliaryPaymentGate = (payment: {
 	 */
 	totalMsat?: bigint;
 	htlcId?: bigint;
+	/** Present where the node pays itself: what it gives comes back in, less the fees. */
+	toItself?: true;
 }) => string | IAuxiliaryPaymentRefusal | undefined;
 
 /**
@@ -2541,6 +2551,15 @@ export interface ISendToRouteOptions {
 	 * ASSET_HTLC_NOT_ADMITTED.
 	 */
 	assetPayment?: IAuxiliaryPayment;
+	/**
+	 * The payment is for an invoice of this node itself: it leaves over one
+	 * channel and comes back over another, and who is between may trade on the
+	 * way, units for bitcoin or the other way round. One HTLC, of an open
+	 * invoice that nobody has paid, over a route that ends here. Its record
+	 * has both ways in `itself`, and it ends with `payment:itself` or
+	 * `payment:failed`.
+	 */
+	toItself?: boolean;
 }
 
 /** A channel open refused for the caller's own arguments. */

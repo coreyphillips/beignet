@@ -908,7 +908,7 @@ method SqliteStorage.matchFinalSimpleCloseSpend(id: string, rawTx: Buffer, _root
 method SqliteStorage.open(opts?: { synchronous?: 'FULL' | 'NORMAL'; }): void
 method SqliteStorage.openFinalChannelIds(): string[]
 static method SqliteStorage.openFinalWallet(dbPath: string, binding: IFinalWalletBinding, start?: { onlyCopy?: boolean; files?: IFinalWalletFiles; log?: (message: string) => void; }): SqliteStorage
-method SqliteStorage.paymentHashesWith(match: { status: string; direction: string; }): Set<string>
+method SqliteStorage.paymentHashesWith(match: { status: string; direction: string | readonly string[]; }): Set<string>
 method SqliteStorage.paymentsNewestFirst(since?: number, match?: IPaymentRowMatch): Generator<IStoredPaymentRef>
 method SqliteStorage.prepareAssetOpeningWitnesses(channelId: string): { tx: bitcoinjs-lib#Transaction; prevouts: { scripts: Buffer[]; values: bigint[]; }; local: number[]; peer: number[]; }
 method SqliteStorage.previewAssetOpeningTxComplete(candidate: IFinalOpeningCandidate, fundingRoot: Buffer, fundingKey: Buffer, keyIndex: number): Buffer
