@@ -4,6 +4,8 @@ import path from 'path';
 import { nodeFs } from '../../utils/node-builtins';
 import { hmacSha256, randomBytes, sha256 } from '../crypto/provider';
 import { hkdfKey, encryptValue, decryptValue } from './encryption';
+import { wipeSecret } from './kept-keys';
+import { KeptTexts, textHash } from './kept-texts';
 import { bindFinalNetwork } from './final-wallet-network';
 import { nodeWalletFiles, type IFinalWalletFiles } from './final-wallet-files';
 import { loadBetterSqlite3 } from './sqlite-binding';
@@ -298,7 +300,7 @@ export function enrollOpeningAuthority(
 			FinalOpeningAuthority.enroll(signer, secret, file, files, minimum);
 		})();
 	} finally {
-		secret.fill(0);
+		wipeSecret(secret);
 		signer.close();
 	}
 	files.sync(signerFile);
@@ -404,7 +406,7 @@ export function verifyStagedDaemonDevice(
 			throw new Error('Expected an unused daemon-enrolled original signer');
 		readClaimCount(signer, secret);
 	} finally {
-		secret.fill(0);
+		wipeSecret(secret);
 	}
 }
 
@@ -447,11 +449,51 @@ export function markOpeningBackup(
 interface Claim {
 	transcript: string;
 	result: string | null;
+	/** Behind its receipt, as it is (`RECORDS`). */
+	text?: string;
 }
+/** A lifecycle record as the signer has it: its SHA-256, and its text unless that was cut off. */
+export interface ILifecycleRecord {
+	hash: string;
+	text?: string;
+}
+/** A row of the wallet's database, as its file has it at that moment. */
+export interface IStoredRow {
+	hash: string;
+	/** Whether it has the SHA-256 alone. */
+	cut: boolean;
+}
+/** A claim that was decoded from its row, and the lifecycle record in it once that was read. */
+interface IKeptClaim {
+	slot: string;
+	claim: Readonly<Claim>;
+	record?: Readonly<ILifecycleRecord>;
+}
+/** The result of a claim that is a receipt: of what its transcript names, the bytes are not in it. */
+const RECEIPT = '00';
+/**
+ * The slots of the asset journals' records. A claim here is a receipt with the
+ * record's own text behind it, which is encrypted already. The text is cut off
+ * when the wallet's database cuts its row, and only then (`cutRecords`): what the
+ * database has whole this signer has whole too, and can put back there. An
+ * earlier version turned the text into hex and encrypted it again, and cannot
+ * read a signer with a receipt.
+ */
+const RECORDS = 'lifecycle/asset-splice/';
+
+const isCut = ({ result, text }: Readonly<Claim>): boolean =>
+	result === RECEIPT && text === undefined;
 
 /** Another program holds the database that gave this error. */
 export function isBusy(error: unknown): boolean {
 	return String((error as { code?: unknown })?.code).startsWith('SQLITE_BUSY');
+}
+
+/** The disk or another program gave this error: it says nothing of what the files hold. */
+export function isOfTheDisk(error: unknown): boolean {
+	return /^SQLITE_(?:BUSY|FULL|IOERR|LOCKED|READONLY)/.test(
+		String((error as { code?: unknown })?.code)
+	);
 }
 
 /** An original wallet's separate device journal. Its key and claims never enter a wallet backup. */
@@ -462,6 +504,10 @@ export class FinalOpeningAuthority {
 	private root: Buffer;
 	/** The signer was bound to other files: it signs nothing before `bind`. */
 	moved = false;
+	/** By their rows, which are read from the signer at every use. */
+	private readonly keptClaims = new KeptTexts<IKeptClaim>();
+	/** Of each asset journal the sequences whose text is here. */
+	private readonly whole = new Map<string, Set<number>>();
 
 	private constructor(
 		private readonly db: Database.Database,
@@ -549,7 +595,13 @@ export class FinalOpeningAuthority {
 			for (const row of db
 				.prepare('SELECT slot, claim FROM claims')
 				.iterate() as Iterable<{ slot: string; claim: string }>) {
-				authority.decodeClaim(row.slot, row.claim);
+				const claim = authority.decodeClaim(row.slot, row.claim);
+				if (row.slot.startsWith(RECORDS) && !isCut(claim)) {
+					const at = row.slot.lastIndexOf('/');
+					authority
+						.wholeOf(row.slot.slice('lifecycle/'.length, at))
+						.add(Number(row.slot.slice(at + 1)));
+				}
 			}
 			authority.admitFiles(origin.files);
 			bindFinalNetwork(authority, identity);
@@ -576,8 +628,8 @@ export class FinalOpeningAuthority {
 	}
 
 	close(): void {
-		this.secret.fill(0);
-		this.root.fill(0);
+		wipeSecret(this.secret);
+		wipeSecret(this.root);
 		this.db.close();
 	}
 
@@ -716,15 +768,41 @@ export class FinalOpeningAuthority {
 		return hkdfKey(this.secret, 'beignet-opening-transcript-v1/' + slot);
 	}
 
-	private read(slot: string): Claim | null {
+	private read(slot: string): Readonly<Claim> | null {
+		return this.readKept(slot)?.kept.claim ?? null;
+	}
+
+	private readKept(slot: string): { sealed: string; kept: IKeptClaim } | null {
 		const row = this.db
 			.prepare('SELECT claim FROM claims WHERE slot=?')
 			.get(slot) as { claim: string } | undefined;
-		return row ? this.decodeClaim(slot, row.claim) : null;
+		if (!row) return null;
+		const sealed = row.claim;
+		let kept = this.keptClaims.get(sealed);
+		if (kept?.slot !== slot) {
+			kept = { slot, claim: Object.freeze(this.decodeClaim(slot, sealed)) };
+			this.keepClaim(sealed, kept);
+		}
+		return { sealed, kept };
+	}
+
+	private keepClaim(sealed: string, kept: IKeptClaim): void {
+		const { slot, claim, record } = kept;
+		this.keptClaims.set(
+			sealed,
+			kept,
+			slot.length +
+				claim.transcript.length +
+				(claim.result?.length ?? 0) +
+				(claim.text?.length ?? record?.text?.length ?? 0)
+		);
 	}
 
 	private decodeClaim(slot: string, sealed: string): Claim {
-		const value: Claim = JSON.parse(decryptValue(this.claimKey(slot), sealed));
+		const end = sealed.indexOf('\n');
+		const value: Claim = JSON.parse(
+			decryptValue(this.claimKey(slot), end < 0 ? sealed : sealed.slice(0, end))
+		);
 		if (
 			!value ||
 			typeof value.transcript !== 'string' ||
@@ -734,7 +812,15 @@ export class FinalOpeningAuthority {
 					!/^[0-9a-f]+$/.test(value.result)))
 		)
 			throw new Error('Invalid opening signer transcript');
-		return value;
+		if (end < 0) return value;
+		const text = sealed.slice(end + 1);
+		if (
+			!slot.startsWith(RECORDS) ||
+			value.result !== RECEIPT ||
+			textHash(text) !== value.transcript
+		)
+			throw new Error('Invalid opening signer transcript');
+		return { ...value, text };
 	}
 
 	private lock(slot: string, transcript: string): Buffer | null {
@@ -873,29 +959,145 @@ export class FinalOpeningAuthority {
 		return !!this.read(slot);
 	}
 
-	/** Burn a key before its basepoints leave this device, even if the wallet rolls back. */
-	lifecycleEntry(slot: string): string | null {
+	/** The record at `slot`, or null where this signer knows of none. */
+	lifecycleRecord(slot: string): Readonly<ILifecycleRecord> | null {
 		this.verifyFiles();
-		const existing = this.read('lifecycle/' + slot);
+		const name = 'lifecycle/' + slot;
+		const existing = this.readKept(name);
 		if (!existing) return null;
-		if (!existing.result) throw new Error('Incomplete final lifecycle entry');
-		const data = Buffer.from(existing.result, 'hex');
-		if (sha256(data).toString('hex') !== existing.transcript)
-			throw new Error('Invalid final lifecycle entry');
-		return data.toString('utf8');
+		const { sealed, kept } = existing;
+		if (kept.record) return kept.record;
+		const { transcript, result, text } = kept.claim;
+		if (!result) throw new Error('Incomplete final lifecycle entry');
+		let record: ILifecycleRecord;
+		if (result === RECEIPT && name.startsWith(RECORDS))
+			record = { hash: transcript, ...(text !== undefined && { text }) };
+		else {
+			const data = Buffer.from(result, 'hex');
+			if (sha256(data).toString('hex') !== transcript)
+				throw new Error('Invalid final lifecycle entry');
+			record = { hash: transcript, text: data.toString('utf8') };
+		}
+		this.keepClaim(sealed, { ...kept, record });
+		return record;
 	}
 
+	/** Its text. That of an asset journal's record can be cut off: `lifecycleRecord` tells. */
+	lifecycleEntry(slot: string): string | null {
+		const record = this.lifecycleRecord(slot);
+		if (record && record.text === undefined)
+			throw new Error('The text of this lifecycle entry was cut off');
+		return record?.text ?? null;
+	}
+
+	/** Burn a key before its basepoints leave this device, even if the wallet rolls back. */
 	commitLifecycleEntry(slot: string, value: string): void {
 		this.verifyFiles();
-		const name = 'lifecycle/' + slot,
-			raw = Buffer.from(value),
-			digest = sha256(raw).toString('hex');
+		const name = 'lifecycle/' + slot;
+		if (name.startsWith(RECORDS)) {
+			this.db.transaction(() => this.claimRecord(name, value)).immediate();
+			const at = slot.lastIndexOf('/');
+			this.wholeOf(slot.slice(0, at)).add(Number(slot.slice(at + 1)));
+			return;
+		}
+		const data = Buffer.from(value),
+			digest = sha256(data).toString('hex');
 		this.db
 			.transaction(() => {
-				this.lock(name, digest);
-				this.finish(name, digest, raw);
+				if (!this.lock(name, digest)) this.finish(name, digest, data);
 			})
 			.immediate();
+	}
+
+	/** Whether the text of any of these records of an asset journal is here. */
+	holdsText(journal: string, sequences: readonly number[]): boolean {
+		const whole = this.whole.get(journal);
+		return !!whole && sequences.some((n) => whole.has(n));
+	}
+
+	/**
+	 * Cut the texts of the records `sequences` of an asset journal down to their
+	 * SHA-256, in one commit: those that its record `by` stands for. The database
+	 * has cut their rows before. Both files are read again at this moment (`row`
+	 * reads the database's): `by` is whole in both and the same, and each row has
+	 * the SHA-256 of the text that goes. Otherwise nothing is cut, and false.
+	 */
+	cutRecords(
+		journal: string,
+		by: number,
+		sequences: readonly number[],
+		row: (sequence: number) => IStoredRow | undefined
+	): boolean {
+		this.verifyFiles();
+		const whole = this.wholeOf(journal),
+			due = sequences.filter((n) => whole.has(n)),
+			slot = (n: number): string => 'lifecycle/' + journal + '/' + n;
+		if (!due.length) return true;
+		// What SQLite has of the file in memory goes first.
+		this.db.pragma('shrink_memory');
+		const done = this.db
+			.transaction((): boolean => {
+				const record = this.read(slot(by)),
+					saved = row(by);
+				if (
+					!record ||
+					isCut(record) ||
+					saved?.cut !== false ||
+					saved.hash !== record.transcript
+				)
+					return false;
+				const same = (n: number): boolean => {
+					const there = row(n);
+					return !!there?.cut && there.hash === this.read(slot(n))?.transcript;
+				};
+				if (!due.every(same)) return false;
+				for (const n of due) this.cutRecord(slot(n));
+				return true;
+			})
+			.immediate();
+		if (done) for (const n of due) whole.delete(n);
+		return done;
+	}
+
+	private wholeOf(journal: string): Set<number> {
+		let sequences = this.whole.get(journal);
+		if (!sequences) this.whole.set(journal, (sequences = new Set()));
+		return sequences;
+	}
+
+	private claimRecord(name: string, text: string): void {
+		const transcript = textHash(text);
+		if (!this.read(name)) {
+			this.db
+				.prepare('INSERT INTO claims (slot, claim) VALUES (?,?)')
+				.run(name, this.receipt(name, transcript) + '\n' + text);
+			readClaimCount(this.db, this.secret, 1);
+		}
+		if (this.read(name)?.transcript !== transcript)
+			throw new Error('Opening signer transcript changed');
+	}
+
+	private cutRecord(name: string): void {
+		const claim = this.read(name)!;
+		// Taken out and put back in the same place and commit: an UPDATE would
+		// leave each small row alone on the page that the large one had.
+		const { rowid } = this.db
+			.prepare('SELECT rowid FROM claims WHERE slot=?')
+			.get(name) as { rowid: number };
+		this.db.prepare('DELETE FROM claims WHERE slot=?').run(name);
+		this.db
+			.prepare('INSERT INTO claims (rowid, slot, claim) VALUES (?,?,?)')
+			.run(rowid, name, this.receipt(name, claim.transcript));
+		const saved = this.read(name);
+		if (!saved || !isCut(saved) || saved.transcript !== claim.transcript)
+			throw new Error('Could not cut a settled lifecycle entry');
+	}
+
+	private receipt(name: string, transcript: string): string {
+		return encryptValue(
+			this.claimKey(name),
+			JSON.stringify({ transcript, result: RECEIPT })
+		);
 	}
 
 	listAssetOpenStages(): string[] {

@@ -10,8 +10,7 @@ import type {
 	IAuxiliaryDualFunding
 } from '../channel/asset-opening-provider';
 import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
-import { decodeAssetUpdateIntent } from '../channel/asset-splice-update-intent';
-import type { AssetUpdateChange } from '../channel/asset-splice-update-provider';
+import { changesOf, copied } from '../channel/asset-splice-update-intent';
 import type { IAssetSpliceLeaves } from '../channel/final-opening-commitment';
 import { sha256 } from '../crypto/provider';
 import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
@@ -26,9 +25,13 @@ import { verifyTaprootHtlcLeaf } from '../script/htlc-taproot';
 import {
 	acknowledgedAndAbove,
 	assetUpdateHistory,
-	inFlightAssetUpdates
+	inFlightAssetUpdates,
+	wholeRound
 } from '../storage/asset-update-history';
-import { assetUpdateOutbox } from '../storage/asset-update-outbox';
+import {
+	assetUpdateOutbox,
+	type IAssetUpdateOwnResolutions
+} from '../storage/asset-update-outbox';
 import {
 	publishableAssetSpliceEvidence,
 	type AssetSpliceExitEvent
@@ -297,17 +300,10 @@ function disclosedPreimages(
 	id: string,
 	initiator: boolean
 ): Buffer[] {
-	return [...history.stages]
-		.filter(
-			([stage]): boolean =>
-				stage.endsWith('/intent') || stage.endsWith('/intent-v2')
-		)
-		.flatMap(
-			([, bytes]): ReturnType<typeof decodeAssetUpdateIntent> =>
-				decodeAssetUpdateIntent(id, initiator, Buffer.from(bytes, 'hex'))
-		)
+	return [...history.intents.values()]
+		.flatMap((intent) => changesOf(id, initiator, intent))
 		.flatMap((change): Buffer[] =>
-			change.kind === 'fulfill' ? [change.preimage] : []
+			change.kind === 'fulfill' ? [copied(change.preimage)] : []
 		);
 }
 
@@ -348,7 +344,7 @@ function absentOffered(
 	const acknowledgedIds = new Set(
 		(current?.htlcs ?? []).map((h): string => h.offeredBy + '/' + h.id)
 	);
-	let own: Map<string, AssetUpdateChange> | undefined;
+	let own: IAssetUpdateOwnResolutions | undefined;
 	for (const h of [...(current?.htlcs ?? []), ...(next?.htlcs ?? [])]) {
 		const key = h.offeredBy + '/' + h.id;
 		if (
@@ -497,14 +493,15 @@ export function assetHtlcClaims(
 		);
 	let signed: ReturnType<typeof decodeCommitmentSignedMessage> | undefined;
 	if (local) {
-		if (!secured) throw Error('Missing signed asset HTLC state');
-		const memberIndex = secured.members.findIndex(
+		const own = wholeRound(secured);
+		if (!own) throw Error('Missing signed asset HTLC state');
+		const memberIndex = own.members.findIndex(
 			(b) => Transaction.fromHex(b.localCommitment).getId() === parent.getId()
 		);
 		let raw =
 			memberIndex < 0
 				? undefined
-				: Buffer.from(secured.peerCommitments[memberIndex], 'hex');
+				: Buffer.from(own.peerCommitments[memberIndex], 'hex');
 		if (!raw) {
 			const receipt = publishableAssetSpliceEvidence(
 				storage.readAssetSpliceJournal<AssetSpliceExitEvent>(id).records,
@@ -545,7 +542,7 @@ export function assetHtlcClaims(
 	// #2187 Step 6a (section 3): with the profile's rules a received HTLC is
 	// claimed only by this side's fulfil or the node's decision, never by a
 	// stored invoice preimage. Either read that throws reads as none.
-	let own: ReturnType<typeof assetUpdateOutbox>['ownResolutions'] | undefined;
+	let own: IAssetUpdateOwnResolutions | undefined;
 	const decidedPreimage = (
 		rules: IProfileClaims,
 		hash: Buffer,

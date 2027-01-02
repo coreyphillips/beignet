@@ -39,6 +39,7 @@ import {
 	pendingOf,
 	profileAdd
 } from './helpers/asset-payments-outbox';
+import { journalReads } from './helpers/journal-reads';
 
 const T1 = 'Asset HTLC parameters cannot be admitted';
 const T5 = 'Asset HTLC is not incoming';
@@ -207,32 +208,20 @@ describe("Routed asset payments: the manager's branches (#2187 Step 3b1, section
 			).to.deep.equal(missing);
 			expect(length()).to.equal(before);
 			// The journal reads of a reestablish and a block, on both sides.
-			let reads = 0;
-			const restore: (() => void)[] = [];
-			for (const store of p.stores) {
-				const read = store.readAssetSpliceJournal.bind(store);
-				store.readAssetSpliceJournal = ((id: string) => {
-					reads++;
-					return read(id);
-				}) as typeof store.readAssetSpliceJournal;
-				restore.push(() => {
-					delete (store as unknown as Record<string, unknown>)
-						.readAssetSpliceJournal;
-				});
-			}
+			const reads = journalReads(...p.stores);
 			try {
 				p.disconnect();
 				await p.reconnect();
 				await settleLong(p);
-				const resumeReads = reads;
+				const resumeReads = reads.count;
 				for (const x of p.managers) x.handleNewBlock(PAIR_HEIGHT + 1);
 				await settleLong(p);
 				expect({
 					resume: resumeReads,
-					block: reads - resumeReads
+					block: reads.count - resumeReads
 				}).to.deep.equal(BASE_READS);
 			} finally {
-				for (const f of restore) f();
+				reads.restore();
 			}
 		});
 	});

@@ -10,6 +10,7 @@ import {
 	type IAssetSpliceExitProofs
 } from '../storage/asset-splice-exit-proofs';
 import type { IFinalJournalHead } from '../storage/final-device-journal';
+import { frozen } from '../storage/kept-texts';
 import {
 	DEEP_BLOCKS,
 	underMainnetRules
@@ -76,14 +77,6 @@ interface ImportedRecord {
 interface JournalView {
 	head: IFinalJournalHead;
 	records: readonly (LockEvent | ImportedRecord)[];
-}
-/** A record and everything in it, frozen. */
-function frozen<T>(value: T): T {
-	if (value && typeof value === 'object' && !Object.isFrozen(value)) {
-		for (const v of Object.values(value)) frozen(v);
-		Object.freeze(value);
-	}
-	return value;
 }
 interface Entry {
 	terms: IAssetSpliceLockTerms;

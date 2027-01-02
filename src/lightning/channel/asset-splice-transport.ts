@@ -7,7 +7,8 @@ import { assetUpdateFundingMembers } from '../storage/asset-splice-exit-proofs';
 import {
 	assetUpdateHistory,
 	refuseRecordedAssetSplice,
-	spliceBoundDigest
+	spliceBoundDigest,
+	wholeRound
 } from '../storage/asset-update-history';
 import { INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER } from '../node/config';
 import { Transaction } from 'bitcoinjs-lib';
@@ -869,7 +870,7 @@ export class AssetSpliceTransport {
 		const state = BigInt(b.state);
 		const ledger =
 			state > 0n
-				? assetUpdateHistory(this.store, id).states.get(state)
+				? wholeRound(assetUpdateHistory(this.store, id).states.get(state))
 				: undefined;
 		if (state > 0n && !ledger) return;
 		const members = ledger

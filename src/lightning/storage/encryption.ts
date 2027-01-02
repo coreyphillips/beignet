@@ -10,9 +10,9 @@
 import {
 	aes256GcmDecrypt,
 	aes256GcmEncrypt,
-	hkdfSha256,
 	randomBytes
 } from '../crypto/provider';
+import { derivedKey } from './kept-keys';
 
 /** Leads every value encryptValue writes; isEncryptedValue tests for it. */
 export const ENC_PREFIX = 'enc1:';
@@ -27,12 +27,7 @@ const TAG_LENGTH = 16;
  * rest, static channel backups, ...) never share an encryption key.
  */
 export function hkdfKey(secret: Uint8Array, info: string): Buffer {
-	return hkdfSha256(
-		secret,
-		Buffer.alloc(0),
-		Buffer.from(info, 'utf8'),
-		KEY_LENGTH
-	);
+	return derivedKey(secret, info, KEY_LENGTH);
 }
 
 /**

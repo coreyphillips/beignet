@@ -70,7 +70,10 @@ import { buildSpliceTx } from '../../../src/lightning/channel/splice-tx';
 import { createTaprootFundingScript } from '../../../src/lightning/script/funding-taproot';
 import { buildAssetSpliceCommitment } from '../../../src/lightning/channel/final-opening-commitment';
 import type { IAssetOpenExit } from '../../../src/lightning/channel/asset-opening-provider';
-import { assetUpdateHistory } from '../../../src/lightning/storage/asset-update-history';
+import {
+	assetUpdateHistory,
+	type IAssetUpdateSecured
+} from '../../../src/lightning/storage/asset-update-history';
 import { assetUpdateFundingMembers } from '../../../src/lightning/storage/asset-splice-exit-proofs';
 import type { IAssetSpliceHolderRecovery } from '../../../src/lightning/storage/asset-splice-recovery';
 import {
@@ -3584,7 +3587,9 @@ export function enrolledAssetParent(
 	stateNumber: bigint
 ): IFinalExitBranch {
 	const current = store.loadFinalChannelType(id)!;
-	const state = assetUpdateHistory(store, id).states.get(stateNumber);
+	const state = assetUpdateHistory(store, id).states.get(stateNumber) as
+		| IAssetUpdateSecured
+		| undefined;
 	if (state) {
 		// The state's members and its splices' candidates (#2151 Step 5c2b1,
 		// section 9): with no round since an in-era splice, the live funding

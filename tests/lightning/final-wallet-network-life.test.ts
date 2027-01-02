@@ -9,7 +9,11 @@
  * (#2471), and the nonce that encrypts the row is one more draw from the fixed
  * randomness. So the random bytes that an asset channel's close sends after it
  * are other ones. The same goes for what follows a switch to an asset, which
- * now stores the IDs of what it puts into the channel.
+ * now stores the IDs of what it puts into the channel. And since the signer
+ * encrypts the entry of an asset record once, no longer twice, each such record
+ * is one draw less: the same two parts send and sign with other random bytes
+ * after it. With the draws of encryption.ts taken from a stream of their own,
+ * each part is byte for byte what it was before that.
  */
 import fs from 'fs';
 import path from 'path';

@@ -14,7 +14,10 @@ import type {
 } from '../../src/lightning/channel/asset-splice-update-provider';
 import { assetOpeningOutputClaims } from '../../src/lightning/chain/asset-opening-claims';
 import { matchedAssetPayoutViews } from '../../src/lightning/chain/asset-splice-output-view';
-import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
+import {
+	assetUpdateHistory,
+	type IAssetUpdateSecured
+} from '../../src/lightning/storage/asset-update-history';
 import {
 	setupFundedAssetUpdatePair,
 	assetUpdateTestHost
@@ -102,7 +105,7 @@ describe('a peer commitment signed by this device in a round it has not secured'
 			await batch[1].acceptCommitments(hosts[1], commits[0]);
 			const peerState = assetUpdateHistory(f.devices[1].store, f.id).states.get(
 				1n
-			)!;
+			) as IAssetUpdateSecured;
 			assert(peerState);
 			assert.equal(
 				assetUpdateHistory(f.devices[0].store, f.id).states.get(1n),

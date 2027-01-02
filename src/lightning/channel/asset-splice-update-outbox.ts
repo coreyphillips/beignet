@@ -8,7 +8,7 @@ import {
 import {
 	encodeAssetUpdateIntent,
 	malformedAsAssetUpdateFail,
-	readAssetUpdateIntent,
+	changesOf,
 	type AssetUpdateIntentVersion
 } from './asset-splice-update-intent';
 import type {
@@ -414,11 +414,7 @@ export function assetUpdateUnofferedDue(
 		.some(
 			(r): boolean =>
 				r.kind === 'asset-update-peer' &&
-				readAssetUpdateIntent(
-					id,
-					isInitiator,
-					Buffer.from(r.bytes, 'hex')
-				).changes.some(
+				changesOf(id, isInitiator, r).some(
 					(c): boolean =>
 						isAdd(c) && c.htlc.offeredBy === 'local' && c.htlc.id === htlcId
 				)

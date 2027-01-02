@@ -15,7 +15,6 @@ import {
 	assetUpdateFundingMembers,
 	publishableAssetSpliceEvidence,
 	type AssetSpliceExitEvent,
-	type IAssetSpliceExitBranch,
 	type IAssetSpliceExitProofs
 } from './asset-splice-exit-proofs';
 import {
@@ -127,7 +126,8 @@ import {
 	finalJournalScopes,
 	type IFinalJournalHead,
 	type IFinalJournalTail,
-	checkFinalLifecycleBackup
+	checkFinalLifecycleBackup,
+	rowHash
 } from './final-device-journal';
 import {
 	driveFinalSimpleClose,
@@ -292,6 +292,7 @@ import {
 	finalSpliceWalletFamily,
 	installOpeningAuthority,
 	isBusy,
+	isOfTheDisk,
 	openingReleaseKey,
 	spliceAttemptReleaseKey,
 	spliceParentReleaseKey
@@ -394,6 +395,12 @@ import {
 	isEncryptedValue,
 	StorageEncryptedError
 } from './encryption';
+import { openedRow, rowDigest } from './kept-texts';
+import { settleAssetUpdates } from './asset-update-settled';
+import {
+	commitmentTxid,
+	type AssetUpdateMember
+} from './asset-update-given-up';
 
 /** The `metadata` row of the assets that a conversion of the funding `parent` puts into a final channel. */
 const finalAssetsKey = (
@@ -942,6 +949,14 @@ function assetEraRows<T extends { kind: string }>(
 	});
 }
 
+/** How much of a final wallet's database has to be free, of the file and in bytes, before a start gives it back. A module object, so a test can set it. */
+export const spareRoom = { part: 0.25, bytes: 16_000_000 };
+
+/** Whether `txid` is either side's commitment of a member. */
+const hasCommitment = (member: AssetUpdateMember, txid: string): boolean =>
+	commitmentTxid(member, 'local') === txid ||
+	commitmentTxid(member, 'remote') === txid;
+
 /** An asset era's publishable receipts, from its rows (#2151 Step 5c2b1, section 2). */
 function assetEraReceipts(
 	rows: readonly AssetWalletJournalEvent[],
@@ -1231,13 +1246,9 @@ export class SqliteStorage implements IStorageBackend {
 		const closing = closingTxid
 			? [...assetUpdateHistory(this, channelId).states.values()]
 					.reverse()
-					.flatMap((s) => s.members)
+					.flatMap((s): readonly AssetUpdateMember[] => s.members)
 					.concat(exits.flatMap((e) => [e.parent, e.candidate]))
-					.find(
-						(b) =>
-							Transaction.fromHex(b.localCommitment).getId() === closingTxid ||
-							Transaction.fromHex(b.remoteCommitment).getId() === closingTxid
-					)
+					.find((b) => hasCommitment(b, closingTxid))
 			: undefined;
 		return { ...info, closing };
 	}
@@ -1264,16 +1275,12 @@ export class SqliteStorage implements IStorageBackend {
 				[
 					...[...assetUpdateHistory(this, channelId).states.values()]
 						.reverse()
-						.flatMap((s) => s.members),
+						.flatMap((s): readonly AssetUpdateMember[] => s.members),
 					member,
 					...assetEraReceipts(rows, channelId).flatMap(
-						(e): IAssetSpliceExitBranch[] => [e.parent, e.candidate]
+						(e): AssetUpdateMember[] => [e.parent, e.candidate]
 					)
-				].find(
-					(b) =>
-						Transaction.fromHex(b.localCommitment).getId() === closingTxid ||
-						Transaction.fromHex(b.remoteCommitment).getId() === closingTxid
-				);
+				].find((b) => hasCommitment(b, closingTxid));
 			// A conversion held after its adoption reads as an asset splice's
 			// reconciliation, so its refusals apply (#2151 Step 5b, v1.1 item
 			// 7); an unreadable scope holds it.
@@ -2252,11 +2259,11 @@ export class SqliteStorage implements IStorageBackend {
 				.iterate(id) as Iterable<{ sequence: number; record: string }>) {
 				const device =
 					row.sequence === ++n
-						? authority.lifecycleEntry(scope + '/' + id + '/' + n)
+						? authority.lifecycleRecord(scope + '/' + id + '/' + n)
 						: undefined;
 				if (device === null && name)
 					throw new Error(`Backup ${name} history exceeds the original device`);
-				if (device !== row.record)
+				if (device?.hash !== rowHash(row.record))
 					throw new Error(
 						`Backup ${
 							name ?? 'splice'
@@ -2684,6 +2691,9 @@ export class SqliteStorage implements IStorageBackend {
 	/** How a start found the signer: bound to these files, bound to them anew, or made anew. */
 	signerAtStart: 'kept' | 'bound' | 'made' = 'kept';
 
+	/** Takes what the person should know of a final wallet's files. */
+	walletLog?: (message: string) => void;
+
 	/**
 	 * The signer for a start on this device. A wallet that was moved, or put back
 	 * from a copy, is bound to its files anew. With an open final channel that
@@ -2753,6 +2763,8 @@ export class SqliteStorage implements IStorageBackend {
 			/** The person says that no other copy of this wallet runs. */
 			onlyCopy?: boolean;
 			files?: IFinalWalletFiles;
+			/** For what the person should know of, now and later. */
+			log?: (message: string) => void;
 		}
 	): SqliteStorage {
 		const identity = finalWalletIdentity(dbPath, binding);
@@ -2763,6 +2775,7 @@ export class SqliteStorage implements IStorageBackend {
 			[boundWallet]: identity,
 			[walletFiles]: files
 		});
+		storage.walletLog = start?.log;
 		try {
 			storage.open();
 			storage.openingAuthority = start
@@ -2785,7 +2798,7 @@ export class SqliteStorage implements IStorageBackend {
 							storage.loadFinalUpdateStatus(id, true);
 			} catch (cause) {
 				const channels = start ? storage.openFinalChannelIds() : [];
-				if (!channels.length) throw cause;
+				if (!channels.length || isOfTheDisk(cause)) throw cause;
 				throw new FinalWalletError(
 					'SIGNER_MISSING',
 					`The file ${dbPath + SIGNER_SUFFIX} does not fit the database ` +
@@ -2795,6 +2808,9 @@ export class SqliteStorage implements IStorageBackend {
 					{ cause }
 				);
 			}
+			// Last: a signer that does not fit was refused before anything is closed.
+			if (storage.assetSpliceWallet && storage.openingAuthority)
+				storage.closeSettledRounds();
 			return storage;
 		} catch (error) {
 			storage.close();
@@ -2908,12 +2924,15 @@ export class SqliteStorage implements IStorageBackend {
 	 * through unchanged so migration is lazy-safe. Encrypted rows without a
 	 * configured key fail with a clear error rather than returning garbage.
 	 */
-	private _dec(value: string): string {
+	private _dec(
+		value: string,
+		open: (key: Buffer, row: string) => string = decryptValue
+	): string {
 		if (!isEncryptedValue(value)) return value;
 		if (!this.encryptionKey) {
 			throw new StorageEncryptedError();
 		}
-		return decryptValue(this.encryptionKey, value);
+		return open(this.encryptionKey, value);
 	}
 
 	/**
@@ -3105,7 +3124,7 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
-	// Each read still decrypts and decodes both rows, reads the live key index, compares both cells' digests, the locator and the index with its channel's entry, and returns fresh objects.
+	// Each read still takes both rows from the disk (kept-texts.ts has what they open to) and decodes them, reads the live key index, compares both cells' digests, the locator and the index with its channel's entry, and returns fresh objects.
 	// The same funded opening is consulted many times during one splice proof exchange, and a plain parent during one conversion.
 	// Each kind keeps one verified opening per channel, at most `openingMemo.held`, least recently used out, so plain reads never evict an asset one (#2187 Before Step 6, the memo PR, sections 2 and 6).
 	private readonly verifiedOpenings = {
@@ -3127,20 +3146,20 @@ export class SqliteStorage implements IStorageBackend {
 			this.loadChannelKeyIndex(id)
 	): IFinalOpeningRecord {
 		const key = this.finalOpeningKey(row.channel_id, row.funding_outpoint);
-		const plaintext = decryptValue(key, row.record_json);
+		const plaintext = openedRow(this.db, key, row.record_json);
 		const candidate: IFinalOpeningCandidate = JSON.parse(plaintext);
 		const nonceKey = this.openingNonceKey(key, plaintext);
 		const nonces = decodeOpeningNonces(
 			candidate.channelId,
-			decryptValue(nonceKey, row.nonces_json)
+			openedRow(this.db, nonceKey, row.nonces_json)
 		);
 		const index =
 			nonces.session || nonces.signing ? getIndex(candidate.channelId) : null;
 		const memo = this.openingMemo(nonces);
 		const proofKey: IVerifiedOpeningKey | undefined = memo
 			? {
-					record: sha256(Buffer.from(row.record_json)).toString('hex'),
-					nonces: sha256(Buffer.from(row.nonces_json)).toString('hex'),
+					record: rowDigest(this.db, row.record_json),
+					nonces: rowDigest(this.db, row.nonces_json),
 					channel: row.channel_id,
 					outpoint: row.funding_outpoint,
 					index
@@ -3238,8 +3257,7 @@ export class SqliteStorage implements IStorageBackend {
 	private openingNonceKey(key: Buffer, encoded: string): Buffer {
 		return hkdfKey(
 			key,
-			'beignet-final-opening-nonces-v1/' +
-				sha256(Buffer.from(encoded)).toString('hex')
+			'beignet-final-opening-nonces-v1/' + rowDigest(this.db, encoded)
 		);
 	}
 
@@ -7804,6 +7822,65 @@ export class SqliteStorage implements IStorageBackend {
 		);
 	}
 
+	/**
+	 * Close some of the rounds that both sides of an asset channel gave up
+	 * (asset-update-settled.ts). True when there are more.
+	 */
+	settleAssetUpdates(channelId: string): boolean {
+		if (!this.canSpliceDualFundedAssets || !this.assetChannel(channelId))
+			return false;
+		const journal = this.finalJournal();
+		const switches = [
+			'channel-type',
+			'conversion',
+			'conversion-attempt'
+		] as const;
+		return settleAssetUpdates(
+			this,
+			journal,
+			channelId,
+			(): unknown[] =>
+				this.supportsAssetConversion
+					? switches.flatMap((scope) => journal.read(scope, channelId).records)
+					: [],
+			this.walletLog
+		);
+	}
+
+	/**
+	 * What a start does of it: every channel's settled rounds. Nothing is lost
+	 * when it fails: it is logged, and the next start goes on.
+	 */
+	private closeSettledRounds(): void {
+		const run = (what: string, f: () => void): void => {
+			try {
+				f();
+			} catch (error) {
+				this.walletLog?.(`${what} could not be made smaller: ${String(error)}`);
+			}
+		};
+		for (const { channelId } of this.loadFinalOpenings())
+			run(`The asset journal of channel ${channelId}`, (): void => {
+				while (this.settleAssetUpdates(channelId));
+			});
+		run("The wallet's database", () => this.giveRoomBack());
+	}
+
+	/** Give the room of what was cut back to the disk, once it is enough (`spareRoom`). */
+	private giveRoomBack(): void {
+		const read = (name: string): number =>
+			this.db.pragma(name, { simple: true }) as number;
+		const free = read('freelist_count');
+		if (
+			free < read('page_count') * spareRoom.part ||
+			free * read('page_size') < spareRoom.bytes
+		)
+			return;
+		this.db.exec('VACUUM');
+		// It went through the write-ahead log, which keeps its size until it is emptied.
+		this.db.pragma('wal_checkpoint(TRUNCATE)');
+	}
+
 	private assetStageAuthority(): FinalOpeningAuthority {
 		if (!this.canOpenDualFundedAssets || this.db.inTransaction)
 			throw new Error(
@@ -11764,8 +11841,11 @@ export class SqliteStorage implements IStorageBackend {
 
 	/** Decode a channel_index cell: plaintext INTEGER or encrypted TEXT. */
 	private _decodeChannelIndex(value: number | string): number {
+		// Every read of a final opening asks for it again.
+		const open = (key: Buffer, row: string): string =>
+			openedRow(this.db, key, row);
 		const decoded =
-			typeof value === 'number' ? value : Number(this._dec(value));
+			typeof value === 'number' ? value : Number(this._dec(value, open));
 		// Strict: Number() turns a corrupt cell into NaN, which would ride a
 		// snapshot as null and silently lose the derivation high-water mark
 		// (issue #317). Key indices are safety-critical; fail loudly.

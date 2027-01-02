@@ -57,6 +57,7 @@ import {
 	type IProfileNodeWorld
 } from './helpers/asset-payments-node';
 import { withAssetOpens } from './helpers/auxiliary-nodes';
+import { JOURNAL_READS } from './helpers/journal-reads';
 import { sha256 } from '../../src/lightning/crypto/provider';
 import { computeSharedSecrets } from '../../src/lightning/onion/sphinx-crypto';
 import { decryptFailureMessage } from '../../src/lightning/onion/failures';
@@ -122,7 +123,7 @@ async function callsOf(
 	}
 	return n;
 }
-const JOURNAL = ['readAssetSpliceJournal'];
+const JOURNAL = [...JOURNAL_READS];
 /**
  * G2's journal reads at the base, measured on f2670a82 with this file's
  * world: the restart, a block at the tip, the next block and
@@ -238,7 +239,7 @@ describe('Routed asset payments: receives of one HTLC (#2187 Step 4b, section 18
 			const w = await profileNodePair(s, { generation: 5 });
 			const m = w.receiver.manager;
 			const store = w.receiver.store;
-			const both = ['readAssetSpliceJournal', 'loadFinalDaemonOpening'];
+			const both = [...JOURNAL, 'loadFinalDaemonOpening'];
 			const answers: unknown[] = [];
 			const read = (): Promise<number> =>
 				callsOf(store, both, () => {

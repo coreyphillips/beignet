@@ -84,6 +84,7 @@ import {
 	type ISponsorWorld
 } from './helpers/asset-payments-sponsor';
 import { NOT_ADVERTISED } from './helpers/asset-payments-drain';
+import { unreadableJournal } from './helpers/journal-reads';
 
 const T3_UNCOUNTED = 'Sponsor coins could not be counted: ';
 const JOURNAL_FAULT = 'test: the journal read fails';
@@ -396,8 +397,8 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 			expect(good, 'the good read counts the decided HTLC').to.be.above(0);
 			const parent = c.exit(c.S);
 			const at = outpointOf(parent, outputOfValue(parent, carrierSat(0)));
-			const store = c.store(R) as unknown as Record<string, unknown>;
 			const id = c.w.p.id;
+			let readable = (): void => undefined;
 			// The restart's first count runs before the pair's own listener is
 			// attached, so the case listens from the construction on.
 			const errors: string[] = [];
@@ -407,13 +408,7 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 					node.on('node:error', (e: { code?: string; message?: string }) =>
 						errors.push(`${String(e.code)} ${String(e.message)}`)
 					);
-					const read = (
-						store.readAssetSpliceJournal as (...a: unknown[]) => unknown
-					).bind(c!.store(R));
-					store.readAssetSpliceJournal = (...a: unknown[]): unknown => {
-						if (a[0] === id) throw new Error(JOURNAL_FAULT);
-						return read(...a);
-					};
+					readable = unreadableJournal(c!.store(R), id, JOURNAL_FAULT);
 				}
 			});
 			try {
@@ -444,7 +439,7 @@ describe('Routed asset payments: the switch turned on, the host duty for bit 465
 				expect(c.host[R].contexts, 'the host never asked').to.deep.equal([]);
 				expect(counted(), 'still once').to.have.length(1);
 			} finally {
-				delete store.readAssetSpliceJournal;
+				readable();
 			}
 		});
 	});

@@ -226,16 +226,21 @@ describe('The peer secret store across eras (#2151 step 2b, item 2)', function (
 		appendBoth(devices, c);
 		const store = pair.restart(0);
 		// The asset journal, the only other source below N, reads as empty.
-		const read = FinalDeviceJournal.prototype.read;
-		const hidden = sinon
-			.stub(FinalDeviceJournal.prototype, 'read')
-			.callsFake(function (
+		const empty = (name: 'read' | 'readAfter'): sinon.SinonStub => {
+			const read = FinalDeviceJournal.prototype[name] as (
+				...args: unknown[]
+			) => object;
+			return sinon.stub(FinalDeviceJournal.prototype, name).callsFake(function (
 				this: FinalDeviceJournal,
-				...args: Parameters<typeof read>
+				...args: unknown[]
 			) {
 				const out = read.apply(this, args);
-				return args[0] === 'asset-splice' ? { ...out, records: [] } : out;
+				return (
+					args[0] === 'asset-splice' ? { ...out, records: [] } : out
+				) as never;
 			});
+		};
+		const hidden = [empty('read'), empty('readAfter')];
 		try {
 			for (const h of [0, 1]) {
 				const { secret, point } = revealedSecret(devices, id, 1, h);
@@ -244,9 +249,12 @@ describe('The peer secret store across eras (#2151 step 2b, item 2)', function (
 					'height ' + h
 				).to.deep.equal({ secret, conflict: false });
 			}
-			expect(hidden.called, 'the asset journal was consulted').to.equal(true);
+			expect(
+				hidden.some((h) => h.called),
+				'the asset journal was consulted'
+			).to.equal(true);
 		} finally {
-			hidden.restore();
+			for (const h of hidden) h.restore();
 		}
 	});
 });

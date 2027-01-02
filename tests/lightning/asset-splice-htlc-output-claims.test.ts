@@ -14,7 +14,10 @@ import { sha256 } from '../../src/lightning/crypto/provider';
 import { assetOpeningOutputClaims } from '../../src/lightning/chain/asset-opening-claims';
 import { retainedAssetFundingLineage } from '../../src/lightning/chain/asset-splice-output-view';
 import { setupAssetSpliceProofs } from './helpers/asset-splice-proof-release';
-import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
+import {
+	assetUpdateHistory,
+	type IAssetUpdateSecured
+} from '../../src/lightning/storage/asset-update-history';
 import type {
 	IAssetOpeningHtlcPayout,
 	IAuxiliaryDualFunding
@@ -207,7 +210,9 @@ describe('confirmed HTLC claims for both live asset funding outputs', function (
 				const storage = device.store,
 					id = Buffer.from(f.id, 'hex');
 				const runtime = { storage, root: device.party.root };
-				const state = assetUpdateHistory(storage, f.id).states.get(1n)!;
+				const state = assetUpdateHistory(storage, f.id).states.get(
+					1n
+				) as IAssetUpdateSecured;
 				assert.equal(state.members.length, 2);
 				if (i) storage.savePreimage(hash.toString('hex'), preimage);
 				for (const member of state.members) {

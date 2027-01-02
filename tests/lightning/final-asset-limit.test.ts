@@ -26,6 +26,7 @@ import {
 import { decryptFailureMessage } from '../../src/lightning/onion/failures';
 import { computeSharedSecrets } from '../../src/lightning/onion/sphinx-crypto';
 import { assetUpdateOutbox } from '../../src/lightning/storage/asset-update-outbox';
+import { settledRounds } from '../../src/lightning/storage/asset-update-settled';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import {
 	announce,
@@ -77,7 +78,9 @@ describe("Mainnet's rules: how many payments an asset channel takes from the pee
 	withAssetOpens();
 	const s = scratch('final-asset-limit-');
 	let open: { close(): void } | undefined;
+	const { from } = settledRounds;
 	afterEach(() => {
+		settledRounds.from = from;
 		open?.close();
 		open = undefined;
 		s.release();
@@ -428,6 +431,8 @@ describe("Mainnet's rules: how many payments an asset channel takes from the pee
 		'grows by no more than any payment that goes back, when the peer tries again and again',
 		inWorld(async () => {
 			const TRIES = 8;
+			// What each leaves before closed rounds are put together in one record.
+			settledRounds.from = 1000;
 			/** The records that each of `TRIES` payments that go back leaves in the journal, one after the other. */
 			const grown = async (
 				rules: boolean,

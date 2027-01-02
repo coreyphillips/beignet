@@ -21,6 +21,7 @@ import {
 	type AssetSpliceExitEvent,
 	type IAssetSpliceExitBranch
 } from '../storage/asset-splice-exit-proofs';
+import { commitmentTxid, isWhole } from '../storage/asset-update-given-up';
 import { spliceRecoveryView } from '../storage/asset-splice-recovery';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IAssetOpeningEvidence } from '../storage/asset-opening-evidence';
@@ -145,15 +146,14 @@ function openingEraViews(
 			)
 				continue;
 			for (const holder of ['local', 'remote'] as const) {
-				const local = holder === 'local',
-					commit = Transaction.fromHex(
-						local ? b.localCommitment : b.remoteCommitment
-					);
-				if (commit.getId() !== parent.getId()) continue;
+				const local = holder === 'local';
+				if (commitmentTxid(b, holder) !== parent.getId()) continue;
+				// This side's commitment of a round that was given up: revoked.
+				if (local && !isWhole(b)) return [];
 				const protection = authority(
 					updated.height,
 					holder,
-					local ? b.localRecovery.point : b.remoteRecovery.point
+					local && isWhole(b) ? b.localRecovery.point : b.remoteRecovery.point
 				);
 				if (!protection) return [];
 				return [
@@ -170,7 +170,7 @@ function openingEraViews(
 						holder,
 						state: BigInt(updated.height),
 						fundingProofs: b.fundingProofs,
-						exitProofs: local ? b.localProofs : b.remoteProofs,
+						exitProofs: local && isWhole(b) ? b.localProofs : b.remoteProofs,
 						splice: undefined as IAssetOpeningPayout['splice'],
 						update: {
 							roundDigest: updated.digest,
@@ -552,17 +552,16 @@ function branchPayoutViews(
 			if (b.fundingTxid !== branch.txid || b.outputIndex !== branch.outputIndex)
 				continue;
 			for (const holder of holders) {
-				const tx = Transaction.fromHex(
-					holder === 'local' ? b.localCommitment : b.remoteCommitment
+				if (commitmentTxid(b, holder) !== parent.getId()) continue;
+				// This side's commitment of a round that was given up: revoked.
+				if (holder === 'local' && !isWhole(b)) return [];
+				return matched(
+					b,
+					holder,
+					updated.height,
+					updated.feerate,
+					updated.digest
 				);
-				if (tx.getId() === parent.getId())
-					return matched(
-						b,
-						holder,
-						updated.height,
-						updated.feerate,
-						updated.digest
-					);
 			}
 		}
 	for (const [height, round] of inFlightAssetUpdates(history))

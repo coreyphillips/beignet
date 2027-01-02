@@ -1,10 +1,23 @@
+import { isDeepStrictEqual } from 'util';
 import type { IAssetSpliceExitBranch } from './asset-splice-exit-proofs';
+import type { IFinalJournalHead } from './final-device-journal';
+import { frozen } from './kept-texts';
+import {
+	givenUpRound,
+	keepsRound,
+	roundsOf,
+	SIGNING_STAGES,
+	type AssetUpdateState,
+	type IAssetUpdateSettled,
+	type IAssetUpdateStoredRound
+} from './asset-update-given-up';
 import { sha256 } from '../crypto/provider';
 import {
 	canonicalSpliceFunding,
 	canonicalSpliceHolder
 } from './asset-splice-recovery';
 import {
+	changesOf,
 	readAssetUpdateIntent,
 	type AssetUpdateIntentVersion
 } from '../channel/asset-splice-update-intent';
@@ -78,6 +91,11 @@ export type AssetUpdateEvent =
 				| 'peer-revoke';
 			bytes: string;
 	  };
+/** A record with a round's intent. */
+export type IAssetUpdateIntentStage = Extract<
+	AssetUpdateEvent,
+	{ kind: 'asset-update-stage' }
+>;
 /**
  * A funding's proof bundle, kept once in the channel's journal under the
  * SHA-256 of its bytes (#2334). A round's secured members and its peer
@@ -94,10 +112,11 @@ export interface IAssetUpdateBundle {
 }
 type Bundles = ReadonlyMap<string, string>;
 
+/** The bundles among `records`, added to those that came before them. */
 function journalBundles(
-	records: readonly { kind: string }[]
+	records: readonly { kind: string }[],
+	bundles = new Map<string, string>()
 ): Map<string, string> {
-	const bundles = new Map<string, string>();
 	for (const r of records) {
 		if (r.kind !== 'asset-update-bundle') continue;
 		const { hash, bytes } = r as IAssetUpdateBundle;
@@ -127,6 +146,40 @@ function withBundle<T extends { fundingProofs: string }>(
 	if (bytes === undefined)
 		throw new Error('Missing asset update funding bundle');
 	return { ...m, fundingProofs: bytes };
+}
+
+const withBundles = (
+	round: IAssetUpdateStoredRound,
+	bundles: Bundles
+): IAssetUpdateStoredRound => ({
+	...round,
+	members: round.members.map((m) => withBundle(m, bundles))
+});
+const givenUp = (
+	id: string,
+	round: IAssetUpdateStoredRound,
+	bundles: Bundles
+): AssetUpdateState => frozen(givenUpRound(id, withBundles(round, bundles)));
+/** Whether `round` has all of `state` that stays. One that cannot be read has not. */
+function fits(
+	round: IAssetUpdateStoredRound,
+	state: IAssetUpdateSecured,
+	bundles: Bundles
+): boolean {
+	try {
+		return keepsRound(withBundles(round, bundles), state);
+	} catch {
+		return false;
+	}
+}
+
+/** A round with this side's half: each of the newest two, and each that a splice or a switch names. */
+export function wholeRound(
+	state: AssetUpdateState | undefined
+): IAssetUpdateSecured | undefined {
+	if (state && state.kind !== 'asset-update-secured')
+		throw new Error('This side has given up that asset update round');
+	return state;
 }
 
 /**
@@ -216,10 +269,25 @@ function seededState(
 		localCommitments: seed.members.map((m) => m.localCommitment)
 	};
 }
+/** An asset channel's rounds as its journal has them, of one era. Shared by its readers, so none of it is changed. */
+export interface IAssetUpdateHistory {
+	readonly states: ReadonlyMap<bigint, AssetUpdateState>;
+	/** The bytes of each stage, by `height/stage`. Of a round that was given up the intent's and the revocations'. */
+	readonly stages: ReadonlyMap<string, string>;
+	/** Of `intent` and `intent-v2` the journal's own record too, by the same name, for `changesOf`. */
+	readonly intents: ReadonlyMap<string, IAssetUpdateIntentStage>;
+	readonly digests: ReadonlyMap<bigint, string>;
+	readonly latest: IAssetUpdateSecured | undefined;
+	readonly seedHeight: bigint | undefined;
+	readonly seed: IFinalAssetSeed | undefined;
+	/** The channel's funding bundles by hash, for a peer exits stage (#2334). */
+	readonly bundles: ReadonlyMap<string, string>;
+}
+
 export function assetUpdateHistory(
 	store: SqliteStorage,
 	id: string
-): ReturnType<typeof historyOf> {
+): IAssetUpdateHistory {
 	return historyOf(store, id, currentAssetRecord(store, id));
 }
 
@@ -234,7 +302,7 @@ export function assetEraHistory(
 	store: SqliteStorage,
 	id: string,
 	era: number
-): ReturnType<typeof assetUpdateHistory> {
+): IAssetUpdateHistory {
 	const records =
 		typeof store.loadFinalChannelTypeRecords === 'function'
 			? store.loadFinalChannelTypeRecords(id)
@@ -246,60 +314,148 @@ export function assetEraHistory(
 	const asset = record
 		? record.type === 'asset'
 		: !!store.loadAssetOpeningEvidence(id);
-	if (!asset) return emptyHistory();
+	if (!asset) return newHistory(id, undefined);
 	// The last era is the current one.
 	if (!next) return assetUpdateHistory(store, id);
 	return historyOf(store, id, record, BigInt(next.stateNumber));
 }
 
-function emptyHistory(): ReturnType<typeof assetUpdateHistory> {
-	return {
-		states: new Map<bigint, IAssetUpdateSecured>(),
-		stages: new Map<string, string>(),
-		digests: new Map<bigint, string>(),
-		latest: undefined,
-		seedHeight: undefined,
-		seed: undefined,
+/** The history before any round: none, or the seed of an asset record. */
+function newHistory(
+	id: string,
+	record: IFinalChannelTypeRecord | undefined
+): IAssetUpdateHistory {
+	if (!record)
+		return Object.freeze({
+			states: new Map<bigint, AssetUpdateState>(),
+			stages: new Map<string, string>(),
+			intents: new Map<string, IAssetUpdateIntentStage>(),
+			digests: new Map<bigint, string>(),
+			latest: undefined,
+			seedHeight: undefined,
+			seed: undefined,
+			bundles: new Map<string, string>()
+		});
+	const seed = record.seed as IFinalAssetSeed,
+		seedHeight = BigInt(record.stateNumber),
+		latest = frozen(seededState(id, record)),
+		stages = new Map<string, string>();
+	if (seed.localRevoke)
+		stages.set(seedHeight + '/local-revoke', seed.localRevoke);
+	if (seed.peerRevoke) stages.set(seedHeight + '/peer-revoke', seed.peerRevoke);
+	return Object.freeze({
+		states: new Map<bigint, AssetUpdateState>([[seedHeight, latest]]),
+		stages,
+		intents: new Map<string, IAssetUpdateIntentStage>(),
+		digests: new Map([[seedHeight, seed.digest]]),
+		latest,
+		seedHeight,
+		seed,
 		bundles: new Map<string, string>()
-	};
+	});
 }
 
+/**
+ * How many histories each store keeps, as many as it keeps journals
+ * (`HELD_JOURNALS`), whose records they share. Least recently used first out.
+ */
+const HELD_HISTORIES = 8;
+interface IKeptHistory {
+	record: IFinalChannelTypeRecord | undefined;
+	/** The journal's head that `history` stands for. */
+	head: IFinalJournalHead;
+	history: IAssetUpdateHistory;
+}
+const keptHistories = new WeakMap<SqliteStorage, Map<string, IKeptHistory>>();
+
+/**
+ * The history after the last read, carried on by the records that came since.
+ * It is what a read of every record gives: each record is checked once, in the
+ * journal's order, over what came before it, and the journal tells when it no
+ * longer extends the head that the last read had (`readAssetSpliceJournalAfter`).
+ * Then, and under another seed, all of it is read again. A record that is
+ * refused leaves what was kept at its own head, so every later read meets it.
+ */
 function historyOf(
 	store: SqliteStorage,
 	id: string,
 	record: IFinalChannelTypeRecord | undefined,
 	upTo?: bigint
-) {
-	const seedHeight = record ? BigInt(record.stateNumber) : undefined;
-	const records = store.readAssetSpliceJournal<
-		AssetUpdateEvent | IAssetUpdateBundle
-	>(id).records;
+): IAssetUpdateHistory {
+	type Events = JournalEvent;
+	// A test double may have no tail to read.
+	if (typeof store.readAssetSpliceJournalAfter !== 'function')
+		return carriedOn(
+			newHistory(id, record),
+			id,
+			store.readAssetSpliceJournal<Events>(id).records,
+			upTo
+		);
+	let held = keptHistories.get(store);
+	if (!held) keptHistories.set(store, (held = new Map()));
+	const key = [id, record?.stateNumber, upTo].join('/');
+	const kept = held.get(key);
+	const last =
+		kept && isDeepStrictEqual(kept.record, record) ? kept : undefined;
+	const tail = store.readAssetSpliceJournalAfter<Events>(id, last?.head);
+	const history = carriedOn(
+		last && tail.after === last.head.sequence
+			? last.history
+			: newHistory(id, record),
+		id,
+		tail.records,
+		upTo
+	);
+	held.delete(key);
+	held.set(key, {
+		record: last ? last.record : frozen(record),
+		head: { sequence: tail.sequence, hash: tail.hash },
+		history
+	});
+	if (held.size > HELD_HISTORIES)
+		held.delete(held.keys().next().value as string);
+	return history;
+}
+
+type JournalEvent = AssetUpdateEvent | IAssetUpdateBundle | IAssetUpdateSettled;
+/** `history` with the rounds of `records`, which follow it in the journal. It stays as it is. */
+function carriedOn(
+	history: IAssetUpdateHistory,
+	id: string,
+	records: readonly JournalEvent[],
+	upTo?: bigint
+): IAssetUpdateHistory {
+	const { seedHeight, seed } = history;
 	// Every bundle of the channel, whatever its era (#2334).
-	const bundles = journalBundles(records);
+	const bundles = records.some((e) => e.kind === 'asset-update-bundle')
+		? journalBundles(records, new Map(history.bundles))
+		: history.bundles;
+	const ofEra = ({ height }: { height: string }): boolean =>
+		// The seed shadows every height at or below its N.
+		(seedHeight === undefined ||
+			!/^[0-9]+$/.test(height) ||
+			BigInt(height) > seedHeight) &&
+		// A later record ends the era at its N (#2151 step 2b).
+		(upTo === undefined || !/^[0-9]+$/.test(height) || BigInt(height) <= upTo);
 	const all = records.filter(
 		(e): e is AssetUpdateEvent =>
 			(e.kind === 'asset-update-stage' || e.kind === 'asset-update-secured') &&
-			// The seed shadows every height at or below its N.
-			(seedHeight === undefined ||
-				!/^[0-9]+$/.test(e.height) ||
-				BigInt(e.height) > seedHeight) &&
-			// A later record ends the era at its N (#2151 step 2b).
-			(upTo === undefined ||
-				!/^[0-9]+$/.test(e.height) ||
-				BigInt(e.height) <= upTo)
+			ofEra(e)
 	);
-	const states = new Map<bigint, IAssetUpdateSecured>(),
-		stages = new Map<string, string>(),
-		digests = new Map<bigint, string>();
-	if (record && seedHeight !== undefined) {
-		const seed = record.seed as IFinalAssetSeed;
-		states.set(seedHeight, seededState(id, record));
-		digests.set(seedHeight, seed.digest);
-		if (seed.localRevoke)
-			stages.set(seedHeight + '/local-revoke', seed.localRevoke);
-		if (seed.peerRevoke)
-			stages.set(seedHeight + '/peer-revoke', seed.peerRevoke);
-	}
+	// The rounds that a later record stands for.
+	const kept = new Map<string, IAssetUpdateStoredRound>();
+	for (const e of records)
+		if (e.kind === 'asset-update-settled')
+			for (const r of roundsOf(e)) if (ofEra(r)) kept.set(r.height, r);
+	if (!all.length && !kept.size)
+		return bundles === history.bundles
+			? history
+			: Object.freeze({ ...history, bundles });
+	const states = new Map(history.states),
+		stages = new Map(history.stages),
+		intents = new Map(history.intents),
+		digests = new Map(history.digests);
+	let latest = history.latest;
 	for (const e of all) {
 		const height = BigInt(e.height);
 		if (
@@ -320,13 +476,21 @@ function historyOf(
 				throw new Error('Invalid secured asset update round');
 			// Each member as the round wrote it, its bundle's hex in place
 			// (#2334): a copy, the journal's records left as they are.
-			states.set(height, {
+			latest = frozen({
 				...e,
 				members: e.members.map((m) => withBundle(m, bundles))
 			});
+			states.set(height, latest);
 			continue;
 		}
 		const key = height + '/' + e.stage;
+		// Its rows were cut: the round is at its first revocation what was kept of it.
+		const round = e.stage.endsWith('-revoke') && kept.get(e.height);
+		if (round && !states.has(height)) {
+			if (round.digest !== e.digest)
+				throw new Error('Inconsistent original asset update journal');
+			states.set(height, givenUp(id, round, bundles));
+		}
 		if (
 			stages.has(key) ||
 			(!states.has(height) &&
@@ -336,17 +500,33 @@ function historyOf(
 		)
 			throw new Error('Invalid asset update signing stage');
 		stages.set(key, e.bytes);
+		if (e.stage === 'intent' || e.stage === 'intent-v2') intents.set(key, e);
 	}
-	return {
+	for (const [at, round] of kept) {
+		const height = BigInt(at),
+			state = states.get(height);
+		// The rows are there too until they are cut. What was kept counts from
+		// the moment it is there, so that the cut changes nothing. One that
+		// differs, that names a round or a bundle which is not there, stands for
+		// nothing: its rows stay (asset-update-settled.ts). A round whose rows
+		// were cut without one is refused above, at its first revocation.
+		if (!state) continue;
+		if (state.kind === 'asset-update-secured') {
+			if (!fits(round, state, bundles)) continue;
+			states.set(height, givenUp(id, round, bundles));
+		}
+		for (const stage of SIGNING_STAGES) stages.delete(height + '/' + stage);
+	}
+	return Object.freeze({
 		states,
 		stages,
+		intents,
 		digests,
-		latest: [...states.values()].at(-1),
+		latest,
 		seedHeight,
-		seed: record?.seed as IFinalAssetSeed | undefined,
-		/** The channel's funding bundles by hash, for a peer exits stage (#2334). */
+		seed,
 		bundles
-	};
+	});
 }
 
 const isHex = (v: unknown, bytes?: number): v is string =>
@@ -362,9 +542,7 @@ const isHex = (v: unknown, bytes?: number): v is string =>
  * Step 6a, section 4.2): the states whose HTLCs a confirmed commitment can
  * still end, and the ones a chain end is written for (Step 6b, section 6).
  */
-export function acknowledgedAndAbove(
-	history: ReturnType<typeof assetUpdateHistory>
-): {
+export function acknowledgedAndAbove(history: IAssetUpdateHistory): {
 	current?: IAssetUpdateSecured;
 	next?: { htlcs: IAssetUpdateSavedHtlc[] };
 } {
@@ -375,7 +553,9 @@ export function acknowledgedAndAbove(
 		(history.seedHeight === last ||
 			(history.stages.has(last + '/local-revoke') &&
 				history.stages.has(last + '/peer-revoke')));
-	const current = acknowledged ? newest : history.states.get(last - 1n);
+	const current = acknowledged
+		? newest
+		: wholeRound(history.states.get(last - 1n));
 	const above = current ? BigInt(current.height) + 1n : 1n;
 	const next =
 		history.states.get(above) ??
@@ -385,13 +565,20 @@ export function acknowledgedAndAbove(
 	return { current, next };
 }
 
+type InFlight = ReadonlyMap<bigint, IAssetUpdatePeerExits & { digest: string }>;
+const keptInFlight = new WeakMap<IAssetUpdateHistory, InFlight>();
 /**
  * Peer commitments this device has signed in a round it has not secured yet.
- * The peer can publish one before it returns its own signatures.
+ * The peer can publish one before it returns its own signatures. Read once of
+ * each history, which does not change.
  */
-export function inFlightAssetUpdates(
-	history: ReturnType<typeof assetUpdateHistory>
-): Map<bigint, IAssetUpdatePeerExits & { digest: string }> {
+export function inFlightAssetUpdates(history: IAssetUpdateHistory): InFlight {
+	let pending = keptInFlight.get(history);
+	if (!pending) keptInFlight.set(history, (pending = readInFlight(history)));
+	return pending;
+}
+
+function readInFlight(history: IAssetUpdateHistory): InFlight {
 	const pending = new Map<bigint, IAssetUpdatePeerExits & { digest: string }>();
 	for (const [key, raw] of history.stages) {
 		const [h, stage] = key.split('/');
@@ -426,12 +613,15 @@ export function inFlightAssetUpdates(
 				remoteRecovery: canonicalSpliceHolder(m.remoteRecovery)
 			};
 		});
-		pending.set(height, {
-			digest: history.digests.get(height)!,
-			feerate: r.feerate!,
-			htlcs: r.htlcs,
-			members
-		});
+		pending.set(
+			height,
+			frozen({
+				digest: history.digests.get(height)!,
+				feerate: r.feerate!,
+				htlcs: r.htlcs,
+				members
+			})
+		);
 	}
 	return pending;
 }
@@ -558,7 +748,9 @@ export function assetSpliceUpdateHead(store: SqliteStorage, id: string) {
 		(history.seedHeight === last ||
 			(history.stages.has(last + '/local-revoke') &&
 				history.stages.has(last + '/peer-revoke')));
-	const current = acknowledged ? newest : history.states.get(last - 1n);
+	const current = acknowledged
+		? newest
+		: wholeRound(history.states.get(last - 1n));
 	const nextNumber = current ? BigInt(current.height) + 1n : 1n;
 	const intent =
 		history.stages.get(nextNumber + '/intent') ??
@@ -609,13 +801,12 @@ export function assetPaymentInFlight(
 		committed.htlcs.map((h): string => h.offeredBy + '/' + h.id)
 	);
 	const { isInitiator } = store.loadFinalOpening(id)!;
-	return [...assetUpdateHistory(store, id).stages].some(
-		([stage, bytes]): boolean =>
+	return [...assetUpdateHistory(store, id).intents].some(
+		([stage, intent]): boolean =>
 			stage.endsWith('/intent-v2') &&
-			payments(
-				readAssetUpdateIntent(id, isInitiator, Buffer.from(bytes, 'hex'))
-					.changes
-			).some((key): boolean => held.has(key))
+			payments(changesOf(id, isInitiator, intent)).some((key): boolean =>
+				held.has(key)
+			)
 	);
 }
 

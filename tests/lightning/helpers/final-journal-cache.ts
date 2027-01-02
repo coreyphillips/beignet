@@ -273,7 +273,7 @@ interface ISpy {
 	getCalls(): { args: unknown[]; thisValue: unknown }[];
 }
 /** The spy already on `name`, or a new one. */
-function spyOn(target: object, name: 'decryptValue' | 'lifecycleEntry'): ISpy {
+function spyOn(target: object, name: 'decryptValue' | 'lifecycleRecord'): ISpy {
 	const current = (target as Record<string, unknown>)[name] as {
 		getCalls?: unknown;
 	};
@@ -283,7 +283,7 @@ function spyOn(target: object, name: 'decryptValue' | 'lifecycleEntry'): ISpy {
 
 /**
  * Count one journal's decrypts (the encryption module's `decryptValue` with
- * the journal's key) and device lookups (`lifecycleEntry` of its slots by
+ * the journal's key) and device lookups (`lifecycleRecord` of its slots by
  * the store's authority). `store` may be a getter, for a store reopened
  * while counting; the key and the authority are those at `take()`.
  */
@@ -293,7 +293,7 @@ export function counted(
 	scope = 'asset-splice'
 ): ICounter {
 	const decrypts = spyOn(encryption, 'decryptValue');
-	const lookups = spyOn(FinalOpeningAuthority.prototype, 'lifecycleEntry');
+	const lookups = spyOn(FinalOpeningAuthority.prototype, 'lifecycleRecord');
 	let d = decrypts.callCount,
 		l = lookups.callCount;
 	return {

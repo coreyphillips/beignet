@@ -342,7 +342,7 @@ Adoption is one journal event, in one scope: the current-type record. A journal 
 
 The old type's state is **not** dropped at adoption.
 
-**Until the reorg window closes**, at `IRREVOCABLE_DEPTH` (100 blocks, `src/lightning/chain/types.ts`) past adoption, and after it: nothing is pruned, as today's splices keep theirs. Each peer keeps for the parent, for good:
+**Until the reorg window closes**, at `IRREVOCABLE_DEPTH` (100 blocks, `src/lightning/chain/types.ts`) past adoption, and after it: nothing below is pruned, as today's splices keep theirs. Of an asset channel's settled rounds the signing records are cut, and what each remedy needs of them stays (`docs/ASSET-SPLICE-PAYMENTS.md`, decision 54). Each peer keeps for the parent, for good:
 - the old type's evidence, proofs, exit data, ledgers and watches;
 - every remedy of a revoked parent commitment, including its HTLC penalty claims;
 - on its host, the proofs and payout locators that the host's `recoverOutput` (called from `src/lightning/chain/asset-opening-claims.ts`) and `confirmAssetPayout` (`src/lightning/chain/asset-payout-receipt.ts`) need for an asset parent.

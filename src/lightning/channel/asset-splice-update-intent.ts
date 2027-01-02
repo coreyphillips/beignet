@@ -225,6 +225,57 @@ export function readAssetUpdateIntent(
 		throw new Error('Noncanonical asset update intent');
 	return { version, changes: ops };
 }
+
+/** What the intent in a record of the journal says, and for whom it was read. */
+interface IReadIntent {
+	id: string;
+	isOriginalInitiator: boolean;
+	bytes: string;
+	changes: readonly AssetUpdateChange[];
+}
+/**
+ * By the record itself: every read of the journal gives the same frozen one, and
+ * of a row that is another one, or was taken back, another.
+ */
+const readIntents = new WeakMap<object, IReadIntent>();
+
+/**
+ * The changes of the intent in a record of an asset channel's journal. It is
+ * decoded and checked once, and its readers share what it says: what goes on to
+ * others is `copied`. One that is refused is refused each time.
+ */
+export function changesOf(
+	id: string,
+	isOriginalInitiator: boolean,
+	from: { bytes: string }
+): readonly AssetUpdateChange[] {
+	const { bytes } = from;
+	const read = readIntents.get(from);
+	if (
+		read?.bytes === bytes &&
+		read.id === id &&
+		read.isOriginalInitiator === isOriginalInitiator
+	)
+		return read.changes;
+	const { changes } = readAssetUpdateIntent(
+		id,
+		isOriginalInitiator,
+		Buffer.from(bytes, 'hex')
+	);
+	readIntents.set(from, { id, isOriginalInitiator, bytes, changes });
+	return changes;
+}
+
+/** `value` once more, with objects and buffers of its own. */
+export function copied<T>(value: T): T {
+	if (Buffer.isBuffer(value)) return Buffer.from(value) as unknown as T;
+	if (Array.isArray(value)) return value.map(copied) as unknown as T;
+	if (!value || typeof value !== 'object') return value;
+	return Object.fromEntries(
+		Object.entries(value).map(([key, v]) => [key, copied(v)])
+	) as T;
+}
+
 export function decodeAssetUpdateIntent(
 	id: string,
 	isOriginalInitiator: boolean,

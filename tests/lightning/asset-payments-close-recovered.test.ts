@@ -39,7 +39,10 @@ import type { LightningNode } from '../../src/lightning/node/lightning-node';
 import { assetOpeningOutputClaims } from '../../src/lightning/chain/asset-opening-claims';
 import type { AssetUpdateChange } from '../../src/lightning/channel/asset-splice-update-provider';
 import { sha256 } from '../../src/lightning/crypto/provider';
-import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-history';
+import {
+	assetUpdateHistory,
+	type IAssetUpdateSecured
+} from '../../src/lightning/storage/asset-update-history';
 import {
 	assetUpdateTestHost,
 	setupFundedAssetUpdatePair
@@ -602,7 +605,9 @@ describe('A converted era: the build the field is read from (#2360)', function (
 		const revokes = b.map((x) => x.revocation());
 		b.forEach((x, i) => x.receiveRevocation(revokes[1 - i]));
 		const { store, party } = f.devices[0];
-		const member = assetUpdateHistory(store, f.id).states.get(1n)!.members[0];
+		const [member] = (
+			assetUpdateHistory(store, f.id).states.get(1n) as IAssetUpdateSecured
+		).members;
 		const build = (raw: string): IFinalOutputClaim[] =>
 			assetOpeningOutputClaims(
 				{ storage: store, root: party.root },

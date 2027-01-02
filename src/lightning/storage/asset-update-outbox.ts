@@ -1,6 +1,7 @@
 import {
 	assetUpdateMalformedOf,
-	readAssetUpdateIntent
+	changesOf,
+	copied
 } from '../channel/asset-splice-update-intent';
 import type { AssetUpdateChange } from '../channel/asset-splice-update-provider';
 import type {
@@ -13,6 +14,8 @@ import {
 	acknowledgedAndAbove,
 	assetSpliceUpdateHead,
 	assetUpdateHistory,
+	type IAssetUpdateHistory,
+	type IAssetUpdateIntentStage,
 	type IAssetUpdateSavedHtlc
 } from './asset-update-history';
 import type { SqliteStorage } from './sqlite-storage';
@@ -109,6 +112,11 @@ export interface IAssetUpdateOutboxAdd {
 	seq: number;
 	change: Extract<AssetUpdateChange, { kind: 'add' }>;
 }
+/** This side's fulfils and fails of peer HTLCs, keyed peer/<id>. What it gives is the caller's own. */
+export type IAssetUpdateOwnResolutions = Pick<
+	ReadonlyMap<string, AssetUpdateChange>,
+	'has' | 'get'
+>;
 /** A never-offered delivery not yet acked. */
 export interface IAssetUpdateNeverOffered {
 	serial: number;
@@ -123,6 +131,13 @@ type JournalRecord = { kind: string } & Partial<
 			stream: string;
 		}
 >;
+
+/** The record with the intent of the round `height`. */
+const intentAt = (
+	{ intents }: IAssetUpdateHistory,
+	height: bigint
+): IAssetUpdateIntentStage | undefined =>
+	intents.get(height + '/intent') ?? intents.get(height + '/intent-v2');
 
 /**
  * The outbox of a channel of the private splice profile (#2187 Step 3b,
@@ -140,7 +155,7 @@ export function assetUpdateOutbox(
 	id: string
 ): {
 	head: ReturnType<typeof assetSpliceUpdateHead>;
-	/** Every outbox record, decoded, in journal order. */
+	/** Every outbox record, decoded, in journal order: shared, to be read alone. */
 	entries: IAssetUpdateOutboxEntry[];
 	closes: (IAssetUpdateClosedRecord & { seq: number })[];
 	/** The acks of never-offered deliveries, in journal order. */
@@ -149,8 +164,7 @@ export function assetUpdateOutbox(
 	resolutions: IAssetUpdateOutboxEntry[];
 	/** Pending adds, in id order: contiguous from the head's next local id. */
 	adds: IAssetUpdateOutboxAdd[];
-	/** This side's fulfils and fails of peer HTLCs, keyed peer/<id>. */
-	ownResolutions: Map<string, AssetUpdateChange>;
+	ownResolutions: IAssetUpdateOwnResolutions;
 	nextLocalHtlcId: bigint;
 	undelivered: IAssetUpdateNeverOffered[];
 	/** Pending changes. */
@@ -175,9 +189,8 @@ export function assetUpdateOutbox(
 	if (!opening) throw new Error('Missing original asset update wallet');
 	const head = assetSpliceUpdateHead(store, id);
 	const records = store.readAssetSpliceJournal<JournalRecord>(id).records;
-	const read = (bytes: string): AssetUpdateChange[] =>
-		readAssetUpdateIntent(id, opening.isInitiator, Buffer.from(bytes, 'hex'))
-			.changes;
+	const read = (record: JournalRecord): readonly AssetUpdateChange[] =>
+		changesOf(id, opening.isInitiator, record as { bytes: string });
 	const entries: IAssetUpdateOutboxEntry[] = [];
 	const closes: (IAssetUpdateClosedRecord & { seq: number })[] = [];
 	const acks: IAssetUpdateDeliveredRecord[] = [];
@@ -187,21 +200,21 @@ export function assetUpdateOutbox(
 	const chainEnds: IAssetUpdateChainEndRecord[] = [];
 	const chainTold = new Set<string>();
 	const next = String(head.nextNumber);
-	const ownResolutions = new Map<string, AssetUpdateChange>();
+	const resolved = new Map<string, AssetUpdateChange>();
 	// The first resolution of an HTLC is its own; admission refuses any other.
 	const own = (change: AssetUpdateChange): void => {
 		if (change.kind === 'add' || change.kind === 'fee') return;
 		const key = 'peer/' + change.id;
-		if (!ownResolutions.has(key)) ownResolutions.set(key, change);
+		if (!resolved.has(key)) resolved.set(key, change);
 	};
 	for (const [i, r] of records.entries()) {
 		if (r.kind === 'asset-update-peer' && r.height === next) standing = true;
 		if (r.kind === 'asset-update-outbox') {
-			const [change] = read(r.bytes!);
+			const [change] = read(r);
 			entries.push({ seq: i + 1, change });
 			own(change);
 		} else if (r.kind === 'asset-update-peer' && r.origin === true)
-			for (const change of read(r.bytes!)) own(change);
+			for (const change of read(r)) own(change);
 		else if (r.kind === 'asset-update-closed')
 			closes.push({ ...(r as IAssetUpdateClosedRecord), seq: i + 1 });
 		else if (r.kind === 'asset-update-delivered' && r.closed !== undefined)
@@ -236,12 +249,12 @@ export function assetUpdateOutbox(
 				head.nextLocalId <= k &&
 				!closes.some((x): boolean => x.seq > e.seq && x.ids.includes(String(k)))
 			)
-				adds.push({ seq: e.seq, change: c });
+				adds.push({ seq: e.seq, change: copied(c) });
 		} else if (
 			c.kind !== 'fee' &&
 			!(c.id < head.nextPeerId && !committedPeer.has(String(c.id)))
 		)
-			resolutions.push(e);
+			resolutions.push(copied(e));
 	}
 	adds.sort((a, b): number =>
 		a.change.htlc.id < b.change.htlc.id
@@ -262,7 +275,10 @@ export function assetUpdateOutbox(
 		acks,
 		resolutions,
 		adds,
-		ownResolutions,
+		ownResolutions: {
+			has: (key): boolean => resolved.has(key),
+			get: (key): AssetUpdateChange | undefined => copied(resolved.get(key))
+		},
 		nextLocalHtlcId: head.nextLocalId + BigInt(adds.length),
 		undelivered,
 		outbox: resolutions.length + adds.length,
@@ -295,7 +311,7 @@ export interface IAssetUpdateRoundOutcome {
 /** What a round's change owes the payment layer (section 8): only the peer's changes. */
 function paymentOf(
 	c: AssetUpdateChange,
-	own: ReadonlyMap<string, AssetUpdateChange>
+	own: IAssetUpdateOwnResolutions
 ):
 	| { kind: 'deliver'; delivery: IAssetUpdateDelivery }
 	| { kind: 'skip' }
@@ -462,19 +478,15 @@ export function assetUpdateDeliveries(
 			history.stages.get(height + '/' + name);
 		if ((!toPay && !toTell) || !stage('local-revoke') || !stage('peer-revoke'))
 			continue;
-		const intent = stage('intent') ?? stage('intent-v2');
+		const intent = intentAt(history, height);
 		if (!intent) throw new Error('Inconsistent original asset update journal');
-		const { changes } = readAssetUpdateIntent(
-			id,
-			isInitiator,
-			Buffer.from(intent, 'hex')
-		);
+		const changes = changesOf(id, isInitiator, intent);
 		const prior = history.states.get(height - 1n)?.htlcs ?? [];
 		for (const [index, c] of changes.entries()) {
 			const at = { height, index };
 			const owed =
 				toPay && !paid.has(key(at)) && paymentOf(c, outbox.ownResolutions);
-			if (owed) payments.push({ ...at, ...owed });
+			if (owed) payments.push({ ...at, ...copied(owed) });
 			const tell = toTell && !told.has(key(at)) && outcomeOf(c, prior);
 			if (tell) outcomes.push({ ...at, outcome: tell });
 		}
@@ -636,16 +648,10 @@ export function assetUpdateOfferedEnd(
 		)) {
 			if (height < floor || height > acknowledged) continue;
 			if (!lists(height - 1n) || lists(height)) continue;
-			const intent =
-				history.stages.get(height + '/intent') ??
-				history.stages.get(height + '/intent-v2');
+			const intent = intentAt(history, height);
 			if (!intent) continue;
 			const isInitiator = store.loadFinalOpening(id)!.isInitiator;
-			for (const c of readAssetUpdateIntent(
-				id,
-				isInitiator,
-				Buffer.from(intent, 'hex')
-			).changes) {
+			for (const c of changesOf(id, isInitiator, intent)) {
 				if (c.kind === 'add' || c.kind === 'fee') continue;
 				if (c.offeredBy !== 'local' || c.id !== htlcId) continue;
 				return c.kind === 'fulfill'
@@ -707,12 +713,10 @@ export function assetUpdateReceivedHtlc(
 		a > b ? -1 : a < b ? 1 : 0
 	);
 	for (const height of heights) {
-		const intent =
-			history.stages.get(height + '/intent') ??
-			history.stages.get(height + '/intent-v2');
+		const intent = intentAt(history, height);
 		if (!intent) continue;
-		add = readAssetUpdateIntent(id, isInitiator, Buffer.from(intent, 'hex'))
-			.changes.filter(
+		add = changesOf(id, isInitiator, intent)
+			.filter(
 				(c): c is Extract<AssetUpdateChange, { kind: 'add' }> =>
 					c.kind === 'add'
 			)
@@ -732,8 +736,8 @@ export function assetUpdateReceivedHtlc(
 				units: BigInt(a.units)
 			})
 		),
-		...(add?.onion && { onion: add.onion }),
-		...(add?.hostRecord && { hostRecord: add.hostRecord })
+		...(add?.onion && { onion: copied(add.onion) }),
+		...(add?.hostRecord && { hostRecord: copied(add.hostRecord) })
 	};
 }
 
@@ -846,15 +850,9 @@ export function assetUpdateChannelView(
 		);
 		for (const height of heights) {
 			if (peerRecords.size === wanted.size) break;
-			const intent =
-				history.stages.get(height + '/intent') ??
-				history.stages.get(height + '/intent-v2');
+			const intent = intentAt(history, height);
 			if (!intent) continue;
-			for (const c of readAssetUpdateIntent(
-				id,
-				isInitiator,
-				Buffer.from(intent, 'hex')
-			).changes)
+			for (const c of changesOf(id, isInitiator, intent))
 				if (
 					c.kind === 'add' &&
 					c.htlc.offeredBy === 'peer' &&
