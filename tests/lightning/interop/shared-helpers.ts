@@ -13,7 +13,10 @@ import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { ECPairFactory } from 'ecpair';
 import { LightningNode } from '../../../src/lightning/node/lightning-node';
-import { IFundingProvider } from '../../../src/lightning/node/types';
+import {
+	IFundingProvider,
+	INodeConfig
+} from '../../../src/lightning/node/types';
 import type { ISpliceWalletInput } from '../../../src/lightning/channel/channel';
 import { FeatureFlags, Feature } from '../../../src/lightning/features/flags';
 import { REGTEST_CHAIN_HASH } from '../../../src/lightning/channel/types';
@@ -231,7 +234,10 @@ export async function listenOnFreePort(node: LightningNode): Promise<number> {
  * Create a beignet LightningNode configured for interop testing.
  * Uses deterministic keys from test mnemonic + unique derivation per seedId.
  */
-export function createInteropNode(seedId = 42): LightningNode {
+export function createInteropNode(
+	seedId = 42,
+	storage?: INodeConfig['storage']
+): LightningNode {
 	// Derive unique keys for this seedId by using the mnemonic + a passphrase
 	const passphrase = `interop-seed-${seedId}`;
 	const keys = deriveLightningKeysFromMnemonic(
@@ -257,6 +263,7 @@ export function createInteropNode(seedId = 42): LightningNode {
 	features.setOptional(Feature.SIMPLE_CLOSE);
 
 	return new LightningNode({
+		storage,
 		nodePrivateKey: keys.nodePrivateKey,
 		channelBasepoints: keys.channelBasepoints,
 		perCommitmentSeed: keys.perCommitmentSeed,

@@ -20,6 +20,7 @@ Every document in the repository, by what it is for. A test (`tests/lightning/do
 | [PAY-ALL.md](PAY-ALL.md) | Single-part pay-all: paying an amountless BOLT 11 invoice under an approved debit and fee cap |
 | [MPP-SENDING.md](MPP-SENDING.md) | How a BOLT 11 payment splits over the wallet's channels, including channels to different peers, how parts are sized and what bounds their number |
 | [packages/direct-funding/README.md](../packages/direct-funding/README.md) | Standalone payer SDK, Bitcoin Core and PSBT adapters, transport, storage and regtest qualification |
+| [EXTERNAL-FUNDING-LND.md](EXTERNAL-FUNDING-LND.md) | Fund a stock LND recipient on regtest and check what the payer can verify |
 | [ZERO-RESERVE.md](ZERO-RESERVE.md) | Zero-reserve home channels (`option_zero_reserve`): policy and configuration |
 | [CLOSING-ON-CHAIN.md](CLOSING-ON-CHAIN.md) | How a final channel's way out reaches the chain when blocks are expensive, what that costs at most, what an app tells the person who waits, and where the money of a closed channel is until everything is over |
 | [EXTENSIONS.md](EXTENSIONS.md) | Host extensions: code the operator names at start that runs inside the daemon with the wallet, its own rows in the database, routes under `/x/<id>` and events on the stream; the contract, the lifecycle across a rebuild, and what a failure does |
