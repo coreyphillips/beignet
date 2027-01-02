@@ -341,8 +341,13 @@ export class FinalDeviceJournal {
 		private readonly db: Database.Database,
 		private readonly walletKey: Buffer,
 		private readonly identity: string,
-		private readonly authority: FinalOpeningAuthority | null
+		private readonly authority: FinalOpeningAuthority | null,
+		private readonly signerLost?: (channelId: string) => boolean
 	) {}
+
+	private authorityFor(channelId: string): FinalOpeningAuthority | null {
+		return this.signerLost?.(channelId) ? null : this.authority;
+	}
 
 	private prefix(scope: Scope, channelId: string): string {
 		if (
@@ -401,10 +406,11 @@ export class FinalDeviceJournal {
 		// #2187, the cached journal reader (section 7): the asset-splice scope
 		// only, never with a checkpoint; any other read runs from slot 1 and
 		// neither reads nor keeps a prefix.
+		const authority = this.authorityFor(id);
 		const long = scope === 'asset-splice';
 		const cached = long && !checkpoint;
 		const held = cached
-			? heldPrefix(this.db, prefix, key, this.authority)
+			? heldPrefix(this.db, prefix, key, authority)
 			: undefined;
 		// #2338: the held slots that no change since their commit can have
 		// reached (G2) are not selected again. Any other read selects every
@@ -446,7 +452,7 @@ export class FinalDeviceJournal {
 		// into a copy, so that a throw or a rollback leaves the held one.
 		const past = (): IVerifiedPrefix => ({
 			key,
-			authority: this.authority,
+			authority,
 			events: held ? held.events.slice(0, m) : [],
 			hashes: held ? held.hashes.slice(0, m) : [],
 			trusted: t,
@@ -469,7 +475,7 @@ export class FinalDeviceJournal {
 						checkpointNames[scope] ?? 'splice'
 					} history differs from the original device`
 				);
-			const device = this.authority?.lifecycleRecord(slot);
+			const device = authority?.lifecycleRecord(slot);
 			if (row?.sequence !== undefined && row.sequence !== seq)
 				throw new Error('Final journal has missing records');
 			if (!row && !device) {
@@ -504,7 +510,7 @@ export class FinalDeviceJournal {
 			};
 			const cut = long && isCut(encoded);
 			const digest = long ? rowHash(encoded) : rowDigest(this.db, encoded);
-			if (this.authority && digest !== device?.hash)
+			if (authority && digest !== device?.hash)
 				throw new Error('Final journal differs from the original device');
 			if (cut) {
 				open.add(seq);
@@ -561,7 +567,7 @@ export class FinalDeviceJournal {
 
 	/** Whether the signer has the text of any of these records of the channel's asset journal. */
 	holdsText(channelId: string, sequences: readonly number[]): boolean {
-		return !!this.authority?.holdsText(
+		return !!this.authorityFor(channelId)?.holdsText(
 			this.prefix('asset-splice', channelId),
 			sequences
 		);
@@ -581,7 +587,7 @@ export class FinalDeviceJournal {
 		by: number,
 		stands: (record: T, rows: readonly unknown[]) => boolean
 	): boolean {
-		const { authority } = this;
+		const authority = this.authorityFor(id);
 		if (this.db.inTransaction || !authority)
 			throw new Error('The rows of a journal are cut by themselves');
 		const scope = 'asset-splice',
@@ -691,7 +697,7 @@ export class FinalDeviceJournal {
 		head: IFinalJournalHead,
 		event: T
 	): IFinalJournalHead {
-		const authority = this.authority;
+		const authority = this.authorityFor(id);
 		if (!authority)
 			throw new Error('Final journal requires the original wallet device');
 		return this.transaction((): IFinalJournalHead => {

@@ -59,7 +59,7 @@ property Commitment.tx: string
 property Commitment.verifyNonce?: string
 unexported type FinalChannelKind = 'plain' | 'asset'
 unexported class FinalDeviceJournal
-constructor FinalDeviceJournal(db: Database.Database, walletKey: Buffer, identity: string, authority: FinalOpeningAuthority | null)
+constructor FinalDeviceJournal(db: Database.Database, walletKey: Buffer, identity: string, authority: FinalOpeningAuthority | null, signerLost?: ((channelId: string) => boolean) | undefined)
 method FinalDeviceJournal.append<T>(scope: Scope, id: string, head: IFinalJournalHead, event: T): IFinalJournalHead
 method FinalDeviceJournal.cutRows<T extends ICuttingRecord>(id: string, by: number, stands: (record: T, rows: readonly unknown[]) => boolean): boolean
 method FinalDeviceJournal.holdsText(channelId: string, sequences: readonly number[]): boolean
@@ -74,6 +74,7 @@ method FinalOpeningAuthority.advanceReestablishNonce(slot: string, transcript: s
 method FinalOpeningAuthority.allocateChannelKey(minimum: number): number
 method FinalOpeningAuthority.assertDaemonEnrollment(): void
 method FinalOpeningAuthority.assertEnforceableExits(load: (channelId: string) => Buffer | null): void
+method FinalOpeningAuthority.backup(destPath: string): Promise<void>
 method FinalOpeningAuthority.bind(minimum: number): void
 method FinalOpeningAuthority.bindCandidate(channelId: string, outpoint: string, transcript: string): void
 method FinalOpeningAuthority.bindFundingInputs(outpoints: readonly string[], transcript: string, endedBy?: string): void
@@ -84,6 +85,7 @@ method FinalOpeningAuthority.close(): void
 method FinalOpeningAuthority.closeNonceContext(candidateKey: Buffer): Buffer
 method FinalOpeningAuthority.commitLifecycleEntry(slot: string, value: string): void
 method FinalOpeningAuthority.compactRetiredAssetStages(): void
+method FinalOpeningAuthority.coversReconnect(slot: string, row: IFinalReestablishNonce): boolean
 method FinalOpeningAuthority.cutRecords(journal: string, by: number, sequences: readonly number[], row: (sequence: number) => IStoredRow | undefined): boolean
 static method FinalOpeningAuthority.enroll(db: Database.Database, secret: Buffer, wallet: string, files: IFinalWalletFiles, minimum: number): void
 method FinalOpeningAuthority.exitRequest(channelId: string): string | null
@@ -96,9 +98,14 @@ method FinalOpeningAuthority.lifecycleEntry(slot: string): string | null
 method FinalOpeningAuthority.lifecycleRecord(slot: string): Readonly<ILifecycleRecord> | null
 method FinalOpeningAuthority.listAssetOpenStages(): string[]
 method FinalOpeningAuthority.loadAssetOpenStage(id: string, field: string): Buffer | null
+method FinalOpeningAuthority.matchesRecord(slot: string, hash: string): boolean
+method FinalOpeningAuthority.matchesWitness(id: string, field: 'fundingLocal' | 'fundingPeer', value: string | undefined): boolean
+method FinalOpeningAuthority.mayReplace(other: FinalOpeningAuthority): boolean
+method FinalOpeningAuthority.missingOpeningExits(load: (channelId: string) => Buffer | null, checkPeerFunding?: boolean): string[]
 property FinalOpeningAuthority.moved: boolean
 method FinalOpeningAuthority.nonceContext(candidateKey: Buffer): Buffer
 static method FinalOpeningAuthority.open(walletDb: Database.Database, file: string, key: Buffer, identity: string, files?: IFinalWalletFiles): FinalOpeningAuthority | null
+method FinalOpeningAuthority.openingUpdate(id: string): string | null
 method FinalOpeningAuthority.reconnectPromise(slot: string): IFinalReestablishNonce | undefined
 method FinalOpeningAuthority.recordExitRequest(channelId: string, exit: string): void
 method FinalOpeningAuthority.recordFundingExitChoice(channelId: string, digest: string): void
@@ -755,6 +762,7 @@ method SqliteStorage.assetSpliceUpdateBatch(id: string, root: bip32#BIP32Interfa
 method SqliteStorage.assetSpliceUpdateHead(id: string): { inProgress?: { stateNumber: bigint; changes: beignet/lightning#channel.AssetUpdateChange[]; } | undefined; nextNumber: bigint; nextLocalId: bigint; nextPeerId: bigint; committed: IAssetUpdateSecured | undefined; }
 method SqliteStorage.auxiliaryRevokedCommitmentsSize(channelId: string): { rows: number; bytes: number; }
 method SqliteStorage.backup(destPath: string): Promise<void>
+method SqliteStorage.backupPair(destPath: string, options?: { overwrite?: boolean; }): Promise<{ dbPath: string; signerPath: string | null; }>
 get SqliteStorage.canConvertAssetChannels(): boolean
 get SqliteStorage.canOpenDualFundedAssets(): boolean
 get SqliteStorage.canRecoverAssetSplice(): boolean
@@ -907,10 +915,11 @@ method SqliteStorage.markWatchtowerUpdateAcked(id: number, seqNum: number): void
 method SqliteStorage.matchFinalSimpleCloseSpend(id: string, rawTx: Buffer, _root: bip32#BIP32Interface): boolean
 method SqliteStorage.open(opts?: { synchronous?: 'FULL' | 'NORMAL'; }): void
 method SqliteStorage.openFinalChannelIds(): string[]
-static method SqliteStorage.openFinalWallet(dbPath: string, binding: IFinalWalletBinding, start?: { onlyCopy?: boolean; files?: IFinalWalletFiles; log?: (message: string) => void; }): SqliteStorage
+static method SqliteStorage.openFinalWallet(dbPath: string, binding: IFinalWalletBinding, start?: { onlyCopy?: boolean; acceptLostSigner?: boolean; files?: IFinalWalletFiles; log?: (message: string) => void; }): SqliteStorage
 method SqliteStorage.paymentHashesWith(match: { status: string; direction: string | readonly string[]; }): Set<string>
 method SqliteStorage.paymentsNewestFirst(since?: number, match?: IPaymentRowMatch): Generator<IStoredPaymentRef>
 method SqliteStorage.prepareAssetOpeningWitnesses(channelId: string): { tx: bitcoinjs-lib#Transaction; prevouts: { scripts: Buffer[]; values: bigint[]; }; local: number[]; peer: number[]; }
+static method SqliteStorage.prepareFinalPairRestore(file: string, binding: IFinalWalletBinding, acceptLostSigner?: boolean): void
 method SqliteStorage.previewAssetOpeningTxComplete(candidate: IFinalOpeningCandidate, fundingRoot: Buffer, fundingKey: Buffer, keyIndex: number): Buffer
 method SqliteStorage.previewFinalOpeningTxComplete(candidate: IFinalOpeningCandidate, fundingKey: Buffer, keyIndex: number): Buffer
 method SqliteStorage.proveFinalChannel(channelId: string): void
@@ -984,7 +993,7 @@ method SqliteStorage.settleAssetUpdates(channelId: string): boolean
 method SqliteStorage.signFinalPeerCommitment(channelId: string, terms: IFinalOpeningTerms, keys: bip32#BIP32Interface, channelKeyIndex: number): Buffer
 method SqliteStorage.signFinalUpdateCommitment(id: string, root: bip32#BIP32Interface): Buffer
 method SqliteStorage.signFinalUpdateCommitmentBatch(id: string, root: bip32#BIP32Interface): Buffer[]
-property SqliteStorage.signerAtStart: 'kept' | 'bound' | 'made'
+property SqliteStorage.signerAtStart: 'kept' | 'bound' | 'made' | 'replaced'
 method SqliteStorage.stageFinalHtlcUpdate(id: string, direction: 'local' | 'peer', type: beignet/lightning#message.MessageType, payload: Buffer): void
 method SqliteStorage.storeAssetOpeningWitnesses(channelId: string, witnesses: Buffer[][]): Buffer
 get SqliteStorage.supportsAssetConversion(): boolean

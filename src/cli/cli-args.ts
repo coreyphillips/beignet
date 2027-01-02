@@ -64,6 +64,7 @@ export const COMMAND_OPTIONS: Readonly<Record<'init' | 'start', Options>> = {
 		'--guardian-token': 'a token',
 		'--extension': 'the absolute path of a module',
 		'--only-copy': null,
+		'--accept-lost-signer': null,
 		'--daemon': null
 	}
 };

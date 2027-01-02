@@ -162,12 +162,12 @@ export async function existingNodes(
 	} = {}
 ): Promise<IExistingNodes> {
 	const coin = coinOf(9, ORDINARY_FUNDING + 10_000);
-	const beside = coinOf(10, 1_000_000);
+	const finalCoins = [coinOf(10, 1_000_000), coinOf(12, 1_000_000)];
 	/** What the ordinary channels are funded with, one after the other. */
 	const coins = [coin, coinOf(11, ORDINARY_FUNDING + 10_000)];
 	const chain = new TestChain();
 	chain.witnessScriptsOnTrust = true;
-	chain.seed(beside);
+	for (const input of finalCoins) chain.seed(input);
 	chain.seed(coins[1]);
 	const wallets: [IExistingWallet, IExistingWallet] = [
 		existingWallet(s),
@@ -202,20 +202,23 @@ export async function existingNodes(
 				selectDualFundingInputs: async (): Promise<{
 					inputs: ISpliceWalletInput[];
 					changeScript: Buffer;
-				}> => ({
-					inputs: [
-						{
-							prevTx: beside.toBuffer(),
-							prevOutputIndex: 0,
-							value: BigInt(beside.outs[0].value),
-							sequence: 0xfffffffd,
-							signWitness: (): Buffer[] => {
-								throw new Error('The final opening signs through its store');
+				}> => {
+					const beside = finalCoins.shift()!;
+					return {
+						inputs: [
+							{
+								prevTx: beside.toBuffer(),
+								prevOutputIndex: 0,
+								value: BigInt(beside.outs[0].value),
+								sequence: 0xfffffffd,
+								signWitness: (): Buffer[] => {
+									throw new Error('The final opening signs through its store');
+								}
 							}
-						}
-					],
-					changeScript: SCRIPT
-				}),
+						],
+						changeScript: SCRIPT
+					};
+				},
 				resolveFinalOpeningInputs:
 					async (): Promise<FinalFundingWitnessSigner> =>
 						walletSigner(KEY, 0, []),
@@ -311,7 +314,7 @@ export async function existingNodes(
 					.filter((m): boolean => m.type === MessageType.CHANNEL_READY),
 				'channel_ready messages'
 			).to.have.length(2);
-			return channelOf(live);
+			return channelOf({ ...live, sent: live.sent.slice(from) });
 		},
 		async openOrdinary(): Promise<string> {
 			const ids = (): string[] =>

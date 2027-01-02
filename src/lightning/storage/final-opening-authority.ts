@@ -229,7 +229,11 @@ function createSigner(
 /** Names the wallet's signer in its database. */
 function linkSigner(db: Database.Database, seal: Buffer, origin: string): void {
 	db.transaction(() => {
-		db.exec('ALTER TABLE final_wallet_format ADD COLUMN signer_binding TEXT');
+		const cols = db.pragma('table_info(final_wallet_format)') as {
+			name: string;
+		}[];
+		if (!cols.some((col) => col.name === 'signer_binding'))
+			db.exec('ALTER TABLE final_wallet_format ADD COLUMN signer_binding TEXT');
 		db.prepare(
 			'UPDATE final_wallet_format SET signer_binding = ? WHERE id = 1'
 		).run(encryptValue(seal, origin));
@@ -446,6 +450,47 @@ export function markOpeningBackup(
 	return origin.lineage;
 }
 
+/**
+ * Restore the binding on a private, replay-only backup. A signer from a
+ * different enrollment, even under the same seed, cannot name this lineage.
+ * Opening the staged pair then verifies the entire signer as at every start.
+ */
+export function restoreOpeningBinding(
+	db: Database.Database,
+	file: string,
+	key: Buffer,
+	identity: string
+): void {
+	const origin = getOrigin(db, key, identity);
+	if (origin.files) return;
+	if (!origin.lineage) throw new Error('Backup has no opening signer lineage');
+	const signer = nodeWalletFiles.open(file + SIGNER_SUFFIX, {
+		fileMustExist: true,
+		timeout: 0
+	});
+	try {
+		// A stopped live signer's last transaction may still be in its WAL.
+		signer.pragma('journal_mode = DELETE');
+		const row = signer
+			.prepare(`SELECT device FROM ${SIGNER_TABLE} WHERE id=1`)
+			.get() as { device: string };
+		const seal = bindingKey(key, identity);
+		const [claimed] = JSON.parse(decryptValue(seal, row.device));
+		if (typeof claimed !== 'string')
+			throw new Error('Invalid opening signer binding');
+		db.transaction(() => {
+			linkSigner(db, seal, claimed);
+			const restored = getOrigin(db, key, identity);
+			if (!restored.files || restored.lineage !== origin.lineage)
+				throw new Error('Opening signer belongs to another wallet lineage');
+			const { secret } = decodeDevice(row.device, key, identity, restored);
+			wipeSecret(secret);
+		})();
+	} finally {
+		signer.close();
+	}
+}
+
 interface Claim {
 	transcript: string;
 	result: string | null;
@@ -609,7 +654,7 @@ export class FinalOpeningAuthority {
 		} catch (error) {
 			// Public replay and an already signed exit survive a lost or damaged signer.
 			db?.close();
-			if (isBusy(error)) throw error;
+			if (isOfTheDisk(error)) throw error;
 			return null;
 		}
 	}
@@ -631,6 +676,48 @@ export class FinalOpeningAuthority {
 		wipeSecret(this.secret);
 		wipeSecret(this.root);
 		this.db.close();
+	}
+
+	/** Copy the live signer using SQLite's online backup API (never opens/closes the live file with Node fs). */
+	async backup(destPath: string): Promise<void> {
+		this.verifyFiles();
+		await this.db.backup(destPath);
+	}
+
+	/** An overwrite can only replace a previous copy of this signer. */
+	mayReplace(other: FinalOpeningAuthority): boolean {
+		const count = (db: Database.Database): number =>
+			db.prepare('SELECT COUNT(*) FROM claims').pluck().get() as number;
+		return (
+			other.moved &&
+			this.secret.equals(other.secret) &&
+			count(this.db) >= count(other.db)
+		);
+	}
+
+	/** Read-only comparisons before a moved wallet has been admitted. */
+	matchesRecord(slot: string, hash: string): boolean {
+		const claim = this.read('lifecycle/' + slot);
+		return !!claim?.result && claim.transcript === hash;
+	}
+
+	matchesWitness(
+		id: string,
+		field: 'fundingLocal' | 'fundingPeer',
+		value: string | undefined
+	): boolean {
+		// A reservation without a result has not released a signature.
+		const result = this.read('funding-witness/' + field + '/' + id)?.result;
+		return (result ?? undefined) === value;
+	}
+
+	coversReconnect(slot: string, row: IFinalReestablishNonce): boolean {
+		const device = this.readReconnect(slot);
+		return (
+			!!device &&
+			(device.generation > row.generation ||
+				(device.generation === row.generation && row.nonce === device.nonce))
+		);
 	}
 
 	/**
@@ -922,6 +1009,9 @@ export class FinalOpeningAuthority {
 	 */
 	reconnectPromise(slot: string): IFinalReestablishNonce | undefined {
 		this.verifyFiles();
+		return this.readReconnect(slot);
+	}
+	private readReconnect(slot: string): IFinalReestablishNonce | undefined {
 		const result = this.read(slot)?.result;
 		if (!result) return undefined;
 		const value: IFinalReestablishNonce | null = JSON.parse(
@@ -962,6 +1052,15 @@ export class FinalOpeningAuthority {
 	/** The record at `slot`, or null where this signer knows of none. */
 	lifecycleRecord(slot: string): Readonly<ILifecycleRecord> | null {
 		this.verifyFiles();
+		return this.readLifecycleRecord(slot);
+	}
+
+	/** The first update may retain the opening needed to check a moved wallet. */
+	openingUpdate(id: string): string | null {
+		return this.readLifecycleRecord('update/' + id + '/1')?.text ?? null;
+	}
+
+	private readLifecycleRecord(slot: string): Readonly<ILifecycleRecord> | null {
 		const name = 'lifecycle/' + slot;
 		const existing = this.readKept(name);
 		if (!existing) return null;
@@ -1396,21 +1495,47 @@ export class FinalOpeningAuthority {
 		);
 	}
 
-	assertEnforceableExits(load: (channelId: string) => Buffer | null): void {
-		this.verifyFiles();
+	/** Check a snapshot before binding a moved pair. A remembered candidate
+	 * can still lack the signed exit needed to open it safely. */
+	missingOpeningExits(
+		load: (channelId: string) => Buffer | null,
+		checkPeerFunding = false
+	): string[] {
+		const missing: string[] = [];
+		const checked = new Set<string>();
 		for (const row of this.db
 			.prepare(
 				"SELECT slot, claim FROM claims WHERE slot GLOB 'enforceable-exit/*'"
 			)
 			.iterate() as Iterable<{ slot: string; claim: string }>) {
 			const id = row.slot.slice('enforceable-exit/'.length);
+			checked.add(id);
 			const exit = /^[a-f0-9]{64}$/.test(id) && load(id);
 			const { transcript } = this.decodeClaim(row.slot, row.claim);
 			if (!exit || sha256(exit).toString('hex') !== transcript)
-				throw new Error(
-					'Original wallet is missing its authorized opening exit'
-				);
+				missing.push(id);
 		}
+		// The peer can send first. A stop after its signatures were saved
+		// but before local signing leaves no enforceable-exit claim yet.
+		// Replaying those witnesses still needs both commitments and the exit.
+		if (checkPeerFunding) {
+			const prefix = 'funding-witness/fundingPeer/';
+			for (const slot of this.db
+				.prepare('SELECT slot FROM claims WHERE slot GLOB ?')
+				.pluck()
+				.iterate(prefix + '*') as Iterable<string>) {
+				const id = slot.slice(prefix.length);
+				if (!checked.has(id) && this.read(slot)?.result && !load(id))
+					missing.push(id);
+			}
+		}
+		return missing;
+	}
+
+	assertEnforceableExits(load: (channelId: string) => Buffer | null): void {
+		this.verifyFiles();
+		if (this.missingOpeningExits(load).length)
+			throw new Error('Original wallet is missing its authorized opening exit');
 	}
 
 	/**

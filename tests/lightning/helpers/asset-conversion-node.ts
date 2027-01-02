@@ -214,6 +214,12 @@ export function finalTestNode(
 		feeEstimator?: IFeeEstimator;
 		/** Opt-in: an earlier release that runs the node over `wallet`, a store of its own. */
 		release?: IReleasedFinal;
+		/** Opt-in: enable BOLT 1 peer storage on this node. */
+		peerStorageEnabled?: boolean;
+		/** Opt-in: recovery journal config on this node. */
+		recovery?: NonNullable<
+			Parameters<typeof LightningNode.fromMnemonic>[1]
+		>['recovery'];
 	} = {}
 ): IFinalTestNode {
 	const release = options.release ?? {
@@ -269,7 +275,8 @@ export function finalTestNode(
 		storage,
 		chainBackend,
 		fundingProvider,
-		peerStorageEnabled: false,
+		peerStorageEnabled: options.peerStorageEnabled ?? false,
+		...(options.recovery && { recovery: options.recovery }),
 		...(options.finalChannelPeers && {
 			finalChannelPeers: options.finalChannelPeers
 		}),

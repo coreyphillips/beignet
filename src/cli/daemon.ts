@@ -46,6 +46,7 @@ import type {
 import { getOpenApiSpec } from './openapi';
 import { resolveBackupDestination } from './backup-destination';
 import { backupMacPath } from './backup-mac';
+import { SIGNER_SUFFIX } from '../lightning/storage/final-opening-authority';
 import { configPath, pidPath } from './config';
 import type { IWebhookStorage } from './webhooks';
 import {
@@ -3511,13 +3512,16 @@ async function bootDaemon(
 
 		// ── Database Backup ──
 		'POST /backup': async (body) => {
-			const { destPath, channelId, overwrite } = body as {
+			const { destPath, channelId, overwrite, withSigner } = body as {
 				destPath: string;
 				channelId?: string;
 				overwrite?: boolean;
+				withSigner?: boolean;
 			};
 			if (typeof destPath !== 'string' || !destPath)
 				return failure('INVALID_PARAMS', 'destPath required');
+			if (withSigner !== undefined && typeof withSigner !== 'boolean')
+				return failure('INVALID_PARAMS', 'withSigner must be a boolean');
 			if (channelId !== undefined) {
 				if (typeof channelId !== 'string' || !/^[0-9a-f]{64}$/.test(channelId))
 					return failure(
@@ -3529,6 +3533,11 @@ async function bootDaemon(
 						'INVALID_PARAMS',
 						'Channel frames require a new destination'
 					);
+				if (withSigner === true)
+					return failure(
+						'INVALID_PARAMS',
+						'withSigner does not apply to channel recovery frames'
+					);
 			}
 			if (
 				destPath.includes('..') ||
@@ -3537,12 +3546,33 @@ async function bootDaemon(
 			) {
 				return failure('INVALID_PARAMS', 'Path traversal not allowed');
 			}
+			const protectedFiles = [...node.storageFiles(), configPath(), pidPath()];
 			const dest = resolveBackupDestination(
 				destPath,
-				[...node.storageFiles(), configPath(), pidPath()],
+				protectedFiles,
 				overwrite === true
 			);
 			if ('refusal' in dest) return failure('INVALID_PARAMS', dest.refusal);
+			if (withSigner === true) {
+				const signerDest = resolveBackupDestination(
+					`${dest.path}${SIGNER_SUFFIX}`,
+					protectedFiles,
+					overwrite === true
+				);
+				if ('refusal' in signerDest)
+					return failure('INVALID_PARAMS', signerDest.refusal);
+				const pair = await node.backupPair(dest.path, {
+					overwrite: overwrite === true
+				});
+				return success({
+					backed_up: true,
+					path: pair.path,
+					macPath: pair.macPath,
+					...(pair.signerPath
+						? { signerPath: pair.signerPath, signerMacPath: pair.signerMacPath }
+						: {})
+				});
+			}
 			if (channelId !== undefined) {
 				await node.backupAssetChannelFrame(channelId, dest.path);
 				return success({ backed_up: true, path: dest.path, channelId });

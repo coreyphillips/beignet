@@ -31,7 +31,10 @@
  * tests prove.
  */
 
-import { requireLegacyWallet } from '../storage/wallet-format-guard';
+import {
+	requireLegacyWallet,
+	requireOrdinaryChannels
+} from '../storage/wallet-format-guard';
 import {
 	aes256GcmDecrypt,
 	aes256GcmEncrypt,
@@ -1053,7 +1056,7 @@ export interface IComposedCapsule {
 export function composeRecoveryCapsule(
 	options: IComposeCapsuleOptions
 ): IComposedCapsule {
-	requireLegacyWallet(options.storage);
+	requireOrdinaryChannels(options.storage);
 	const maxBytes = options.maxBytes ?? CAPSULE_MAX_BYTES;
 	const storage = options.storage;
 	const tipSequence = storage?.getRecoveryMeta?.(JOURNAL_META_KEYS.tipSequence);

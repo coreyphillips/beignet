@@ -90,8 +90,9 @@ await node.destroy();
 | `maxInboundPeers?` | `number` | Inbound peer connections (default 125); once this many are up, only peers holding a channel with this node are admitted. |
 | `preferAnchors?` | `boolean` | Open anchor channels (default true); false opens legacy static_remotekey channels. |
 | `finalTaprootWallet?` | `boolean` | Opt in to an original, freshly generated type-80 wallet: on regtest, or with assetConversion also on mainnet. An existing wallet is of the kind that its database says, whatever this and assetConversion say. |
-| `upgradeWallet?` | `boolean` | Make this wallet one that can hold assets before it starts, in its place: the same words, node, coins, history and open channels. Nothing happens to one that is. Without a database here it makes the wallet of `mnemonic`. It refuses with RECOVERY_MODE_ON, GUARDIANS_ON, RESTORE_PENDING, OLD_ASSET_CHANNEL, WALLET_ROW_UNREADABLE or WALLET_IN_USE, and has changed nothing then. |
+| `upgradeWallet?` | `boolean` | Make this wallet one that can hold assets before it starts, in its place: the same words, node, coins, history and open channels. Nothing happens to one that is. Without a database here it makes the wallet of `mnemonic`. It refuses with GUARDIANS_ON, RESTORE_PENDING, OLD_ASSET_CHANNEL, WALLET_ROW_UNREADABLE or WALLET_IN_USE, and has changed nothing then. |
 | `onlyCopy?` | `boolean` | The person's word, for one start, that no other copy of this wallet runs. A wallet that can hold assets, was moved or put back from a copy, and has such a channel open asks for it with WALLET_MOVED. |
+| `acceptLostSigner?` | `boolean` | The person's word, for one start, to replace a missing, damaged, older, or outdated opening signer on a generation 6 wallet with open final channels. Pre-existing open final channels are marked data-loss and wait for each peer's on-chain close while ordinary channels and on-chain coins continue. |
 | `finalCommitmentUpdates?` | `boolean` | Enroll a new regtest wallet for type-80 payments, splicing and closes. |
 | `dualFundedAssets?` | `boolean` | Enroll a fresh regtest wallet for dual-funded asset channel opening. |
 | `assetSplice?` | `boolean` | Enroll a fresh regtest wallet for asset channel splices. |
@@ -459,6 +460,7 @@ Automatic execution is **off by default**: pass `autoRebalance: { enabled: true,
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `backup(destPath)` | `Promise<void>` | Create online backup of SQLite database, with its MAC in `<destPath>.hmac` |
+| `backupPair(destPath, { overwrite? })` | `Promise<{ path, macPath, signerPath, signerMacPath }>` | Back up a running [upgraded wallet](#a-wallet-that-was-moved-or-put-back-from-a-copy) and its signer. An ordinary wallet returns `null` for both signer paths. |
 | `backupAssetChannelFrame(channelId, destPath)` | `Promise<void>` | Export an encrypted recovery frame for one funded channel of a generation 5 wallet, or any channel of a generation 6 wallet, to a new file |
 | `storageFiles()` | `string[]` | The live database, its sidecars and the instance lock (paths `POST /backup` refuses to write over) |
 
@@ -526,7 +528,7 @@ With `peerStorageEnabled` (default true) the node advertises
 | Method / Command | Returns | Description |
 |--------|---------|-------------|
 | `restoreFromScb(encoded)` | `Promise<{ recovering, skipped, channelCount }>` | Recover channels from an SCB blob (daemon: `POST /restore/scb` with `{ encoded }` or `{ path }`; CLI: `beignet restore scb <file>`) |
-| `beignet restore db <backupFile> [--unauthenticated]` | JSON result | Copy an authenticated database backup into place (OFFLINE, local CLI operation - no daemon call) |
+| `beignet restore db <backupFile> [--signer <file>] [--accept-lost-signer] [--unauthenticated]` | JSON result | Copy an authenticated database backup into place (OFFLINE, local CLI operation - no daemon call) |
 | `beignet restore asset-channel <channelId> <backupFile>` | JSON result | Repair one funded channel on its enrolled original device while the daemon is stopped: an asset channel, or any channel of a generation 6 wallet. |
 | `restoreFromGuardians()` | `Promise<{ exact, framesApplied, guardiansRepaired, epoch }>` | Restore from guardian replicas and start the node on the restored state (daemon: `POST /recovery/restore` with `{ confirm: true }`; CLI: `beignet recovery restore`) |
 | `restoreFromCapsules({ unfenced?, omitAssetChannels? })` | `Promise<{ tier, channelCount, framesApplied, head, newestSeenHead, rejectedCandidates, restartRequired, unfenced?, recovering?, skipped?, omittedAssetChannels? }>` | Peer-storage mode: restore from the Recovery Capsules storage peers returned this session (daemon: `POST /recovery/restore-capsule` with `{ confirm: true }`; CLI: `beignet recovery restore-capsule`). Tier 2 installs the exact state into a fresh database and holds the daemon until a restart; Tier 1 recovers the embedded SCB on the live node. `omitAssetChannels: true` leaves the asset channels the capsule holds out in place of refusing the restore, and lists them in `omittedAssetChannels` as `{ channelId, peerPubkey, capacitySats }`; the payments that were in flight on one are listed by hash in `unresolvedPayments` and stay PENDING with `unresolved` on their rows ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)) |
@@ -550,7 +552,10 @@ A wallet initialized with `--asset-conversion` (generation 6) runs plain final T
   blob decrypts only with the wallet mnemonic, and a backup taken on another
   network is refused.
 
-- **DB restore = full state.** `beignet restore db <backupFile>` copies a
+- **DB restore.** For wallets upgraded to hold assets, see
+  [moving or restoring a wallet](#a-wallet-that-was-moved-or-put-back-from-a-copy)
+  for the signer file and final channel recovery.
+  `beignet restore db <backupFile>` copies a
   backup made with `backup()` over `<dataDir>/<network>.db`. The node must be
   STOPPED: the command refuses while a daemon holds the wallet's
   single-instance lock (and holds that lock itself during the copy). Every
@@ -571,7 +576,7 @@ A wallet initialized with `--asset-conversion` (generation 6) runs plain final T
   current, and a peer holding a newer state can hide that at reestablish and
   wait for the node to broadcast a commitment it has already revoked. So the
   restore leaves a marker (`<db>.restored`), and the next start puts every
-  open channel under the same hold a capsule restore gets
+  open ordinary channel under the same hold a capsule restore gets
   (`restoreRecencyUnproven`): channels resume and existing HTLCs settle, but
   the node never force-closes one on its own and takes no new HTLCs. Closing
   one from this node, cooperatively or by force, needs
@@ -1629,12 +1634,12 @@ not repeat a 4xx unchanged.
 | `WALLET_ROW_UNREADABLE` | Wallet | 409 | `wallet upgrade`: a row of the database does not read, so the wallet stays as it is |
 | `OLD_ASSET_CHANNEL` | Wallet | 409 | `wallet upgrade`: an asset channel that was opened as one is open, or its close is not settled. `error.details.channelIds` |
 | `RESTORE_PENDING` | Wallet | 409 | `wallet upgrade`: a restore waits for the next start |
-| `RECOVERY_MODE_ON` | Wallet | 409 | A recovery mode is set, which a wallet that can hold assets does not run with |
+| `RECOVERY_MODE_ON` | Wallet | 409 | Older releases used this for an upgrade with recovery enabled. An upgraded wallet supports `peer-storage` for ordinary channels. |
 | `GUARDIANS_ON` | Wallet | 409 | Guardians keep this wallet's state, which a wallet that can hold assets cannot have |
 | `FINAL_CHANNEL_OPEN` | Wallet | 409 | `wallet downgrade`: a final or an asset channel is open, or has coins that are not home. `error.details.channelIds` |
 | `WALLET_MOVED` | Wallet | 409 | The wallet was moved or put back from a copy with a final channel open. Start it once with `--only-copy` (`onlyCopy: true`) if no other copy runs. `error.details.channelIds`. [More](#a-wallet-that-was-moved-or-put-back-from-a-copy) |
-| `WALLET_OUTDATED` | Wallet | 409 | The database is from before a final channel was opened that its signer file knows. `error.details.channelIds` |
-| `SIGNER_MISSING` | Wallet | 409 | The signer file is missing, damaged or of another wallet, and a final channel needs it. `error.details.channelIds` |
+| `WALLET_OUTDATED` | Wallet | 409 | A channel known to the signer is missing from the database, or its signed exit cannot be recovered. `error.details.channelIds` |
+| `SIGNER_MISSING` | Wallet | 409 | The signer file is missing, damaged, older than the database or from another wallet, and a final channel needs it. `error.details.channelIds` |
 | `ASSET_PROVIDER_REQUIRED` | Node | 409 | The database holds asset channels and no attached extension supplies the provider that runs them; the node is not started and no channel row is changed ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). A final wallet is refused the same way, also when a channel's records do not read, and while a payment is in flight in an asset channel beside an extension that does not declare payments; `error.details.channelIds` and `error.details.unreadable` name the channels. From a capsule restore, `error.details.assetChannels` lists the channels, and `omitAssetChannels` restores without them |
 | `ASSET_PROVIDER_CONFLICT` | Node | 409 | Two attached extensions both supply an asset channel provider; the node is not started |
 | `ASSET_PROVIDER_FAILED` | Node | 409 | The extension whose asset channel provider the node was built with refused the node in `bind()`; the node is not started. All three refuse a start, and reach HTTP only from a route that rebuilds the node |
@@ -1954,7 +1959,6 @@ It is refused with one of these codes, and has changed nothing then:
 
 | Code | What to do |
 |------|------------|
-| `RECOVERY_MODE_ON` | Turn the recovery mode off: such a wallet does not run with one. |
 | `GUARDIANS_ON` | Turn the guardians off first. Such a wallet cannot keep its state with them. |
 | `OLD_ASSET_CHANNEL` | Close the asset channels that were opened as such, and wait until their closes are settled. `details.channelIds` names them. |
 | `RESTORE_PENDING` | Start the wallet once: a restore waits for that. |
@@ -1975,7 +1979,36 @@ too, since a release before this one goes by them.
 
 A wallet that can hold assets is two files: `<network>.db` and
 `<network>.db.opening-signer`, which has what the final channels sign with. Stop
-the node, and move or copy both.
+the node before moving either file. To take a backup while the node runs, use
+`beignet backup /path/to/copy.db --with-signer` or send
+`{"destPath":"/path/to/copy.db","withSigner":true}` to `POST /backup`.
+Keep `copy.db`, `copy.db.opening-signer` and both `.hmac` files together.
+Back up the asset host's files too. Ordinary channels keep their static
+channel backup and can use `peer-storage`, including automatic recovery.
+Neither mechanism backs up a final or asset channel. Guardians remain off.
+
+Prefer a fresh path for each pair. To replace an earlier pair of this wallet,
+use `--overwrite`. The database is copied first. The signer can bring final
+channel balances forward to the time of the signer copy. Payment history
+and other wallet records go only up to the database copy. If an opening
+exit or either side's funding signatures arrive between copies, the node
+retries the pair.
+The signer is installed first. If interrupted,
+the files and their MACs may be incomplete. Take a fresh backup before using
+it. Scheduled backups and `backup()` still copy the database alone.
+
+To restore, stop the node and run `beignet restore db /path/to/copy.db` with
+the same words. **Leave an intact live signer in place** even if the live
+database was damaged. The command uses that signer first so final channel
+state can be brought up to date. If there is no signer in place, it looks beside the
+backup instead. Use `--signer <file>` to choose a specific signer. Keep its
+`.hmac` file with an external copy. A damaged live signer causes a refusal
+until you name another signer or explicitly accept its loss.
+
+The previous files stay under `<network>.db.pre-restore-<timestamp>` and its
+`.opening-signer` companion. If installation stops halfway, repeat the same
+restore command before starting the node. The ordinary channels are held as
+for a [database restore](#restore).
 
 While no final or asset channel is open, the wallet starts at its new place by
 itself, and the log says so in one line. A signer that is missing is made anew.
@@ -1988,8 +2021,8 @@ other copy of this wallet runs, say so once:
 beignet start --only-copy     # BeignetNode.create({ onlyCopy: true, ... })
 ```
 
-The node cannot see that a copy was written over the two files that were there:
-delete them first, and then put the copy in their place.
+Use `restore db` to replace existing files. Writing over them by hand can
+preserve their file identities and hide the move from the node.
 
 Until the peer of each such channel has said that the state here is the newest,
 its row has `restoreRecencyUnproven: true`. The node does not close it by itself,
@@ -2003,9 +2036,22 @@ signer that has signed for a channel is never deleted while the database beside
 it does not know that channel: an upgrade, a way back or a start that finds one
 renames it to `<network>.db.opening-signer.1`, or the next number that is free.
 
-A database that is older than the signer beside it takes what it lacks from the
-signer. It cannot do so for a channel that was opened after the database was
-copied: that start is refused with `WALLET_OUTDATED`. Put a newer database back.
+A newer signer can recover final channel state on a channel already in the
+database. With both opening commitments and the signed exit, it can replay
+either side's funding signatures even before the first payment. For a plain
+channel the first payment update can also restore the opening itself.
+If the database lacks the channel or its signed opening cannot be recovered,
+restore and startup return `WALLET_OUTDATED`. Restore leaves the current
+files in place.
+Use a database backup made after the opening.
+
+If you cannot recover a usable signer, `beignet start --accept-lost-signer`
+(`acceptLostSigner: true`) creates a new signer. You can also give
+`--accept-lost-signer` during `restore db`. This is permanent for the
+affected channels. The node stops signing for them, asks each peer to close
+and claims its bitcoin on chain. It cannot restore missing channel records or
+asset units this way. The ordinary channels, on-chain wallet and new final
+channels can still be used.
 
 ### API key management
 

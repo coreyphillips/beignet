@@ -18,8 +18,23 @@
 
 import { timingSafeEqual } from 'crypto';
 import path from 'path';
-import type { IFinalWalletBinding } from '../lightning/storage/final-wallet-format';
-import { assertLegacyWalletFile } from '../lightning/storage/final-wallet-format';
+import {
+	FinalWalletError,
+	assertLegacyWalletFile,
+	hasFinalWalletFormat,
+	assertLegacyWalletDatabase,
+	type IFinalWalletBinding
+} from '../lightning/storage/final-wallet-format';
+import {
+	SIGNER_SUFFIX,
+	setSignerAside
+} from '../lightning/storage/final-opening-authority';
+import {
+	nodeWalletFiles,
+	syncDirectory,
+	syncPath
+} from '../lightning/storage/final-wallet-files';
+import { loadBetterSqlite3 } from '../lightning/storage/sqlite-binding';
 import { nodeFs } from '../utils/node-builtins';
 import { acquireInstanceLock, releaseInstanceLock } from './instance-lock';
 import { SECRET_FILE_MODE, tightenMode, writeFileAtomic } from './fs-utils';
@@ -77,6 +92,12 @@ export interface IDbRestoreOptions {
 	 */
 	allowUnauthenticated?: boolean;
 	now?: number;
+	/** Generation 6 wallet identity binding, required when restoring a final wallet backup. */
+	binding?: IFinalWalletBinding;
+	/** Explicit opening-signer file path for generation 6 pair restore or reconstruction. */
+	signerFile?: string;
+	/** Owner's word to proceed when a final wallet's signer is missing, damaged, older, or outdated. */
+	acceptLostSigner?: boolean;
 }
 
 export interface IDbRestoreResult {
@@ -85,6 +106,10 @@ export interface IDbRestoreResult {
 	preRestorePath: string | null;
 	/** False only for a backup restored without a MAC. */
 	authenticated: boolean;
+	/** Placed opening-signer path when a final wallet signer was installed, or null. */
+	signerPath?: string | null;
+	/** Where a pre-existing opening-signer was preserved, or null. */
+	preRestoreSignerPath?: string | null;
 }
 
 /**
@@ -94,8 +119,14 @@ export interface IDbRestoreResult {
  * that are verified are the bytes that go live. Never destroys data: an
  * existing database (and its -wal/-shm sidecars, which belong to the OLD file
  * and would corrupt the restored one if left behind) is moved to a
- * pre-restore path first, and any failure throws before the live path is
- * touched.
+ * pre-restore path first. An interrupted pair install blocks startup until
+ * the offline restore is repeated.
+ *
+ * For a generation 6 final wallet backup, also locates and verifies the
+ * companion opening signer (explicit `signerFile`, then the in-place
+ * `<dbPath>.opening-signer`, then `<backupFile>.opening-signer`), restores origin binding on
+ * replay-only `backup()` files, refuses older/missing/outdated signers unless
+ * `acceptLostSigner` is true, and stages fresh files so target inodes change.
  */
 export async function restoreDbFile(
 	backupFile: string,
@@ -116,18 +147,24 @@ export async function restoreDbFile(
 		);
 	}
 
-	// Every copy made here is owner-only (issue #1004): copyFileSync gives the
-	// destination the SOURCE's bits, so a backup an operator saved as 0644
-	// would otherwise become a 0644 live database, and the pre-restore copy
-	// keeps whatever an older release left on the file it came from.
-	const staged = `${dbPath}.restoring`;
-	assertLegacyWalletFile(staged);
-	fs.copyFileSync(backupFile, staged);
-	tightenMode(staged, SECRET_FILE_MODE);
+	// A private stage has neither a stale WAL nor any of the previous files'
+	// identities. An interruption here leaves the current wallet alone.
+	const dir = fs.mkdtempSync(dbPath + '.restoring-');
+	const staged = path.join(dir, 'wallet.db');
+	const liveSignerPath = dbPath + SIGNER_SUFFIX;
+	const stagedSigner = staged + SIGNER_SUFFIX;
 	const markerPath = dbRestoreMarkerPath(dbPath);
+	const pairMarker = dbPath + '.restoring-pair';
+	const sidecars = ['-wal', '-shm', '-journal'];
+	const pre = preRestoreBackupPath(dbPath, now);
+	const copy = (source: string, destination: string): void => {
+		fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+		tightenMode(destination, SECRET_FILE_MODE);
+	};
 	let markerWritten = false;
-	let preRestorePath: string | null = null;
+	let pairStarted = false;
 	try {
+		copy(backupFile, staged);
 		if (!isSqliteFile(staged)) {
 			throw new Error(
 				`Not a SQLite database (missing 'SQLite format 3' header): ${backupFile}`
@@ -143,48 +180,171 @@ export async function restoreDbFile(
 			);
 		}
 
-		assertLegacyWalletFile(staged);
-		assertLegacyWalletFile(dbPath);
-		if (fs.existsSync(dbPath)) {
-			preRestorePath = preRestoreBackupPath(dbPath, now);
-			assertLegacyWalletFile(preRestorePath);
-			fs.copyFileSync(dbPath, preRestorePath);
-			tightenMode(preRestorePath, SECRET_FILE_MODE);
-		}
-		// A marker write failure must leave the live WAL intact.
-		// A marker already here belongs to an earlier restore that has not booted
-		// yet, and its database is still the live one if this swap fails.
-		const markerPending = fs.existsSync(markerPath);
-		writeFileAtomic(
-			markerPath,
-			JSON.stringify({
-				version: 1,
-				restoredAt: now,
-				backupFile,
-				authenticated: expectedMac !== null
-			})
-		);
-		markerWritten = !markerPending;
-		// Stale WAL/SHM sidecars pair with the OLD database; replayed against the
-		// restored file they corrupt it. Preserve them next to the pre-restore copy.
-		for (const suffix of ['-wal', '-shm']) {
-			const sidecar = `${dbPath}${suffix}`;
-			if (fs.existsSync(sidecar)) {
-				if (preRestorePath) {
-					fs.renameSync(sidecar, `${preRestorePath}${suffix}`);
-					tightenMode(`${preRestorePath}${suffix}`, SECRET_FILE_MODE);
-				} else {
-					fs.unlinkSync(sidecar);
+		const final = hasFinalWalletFormat(staged);
+		let authenticated = expectedMac !== null;
+		if (!final) {
+			assertLegacyWalletFile(staged);
+			assertLegacyWalletDatabase(dbPath);
+			if (
+				opts.signerFile !== undefined ||
+				opts.acceptLostSigner ||
+				fs.existsSync(pairMarker)
+			)
+				throw new Error('An ordinary restore does not take an opening signer');
+		} else {
+			if (!opts.binding?.assetConversion)
+				throw new Error(
+					'Final wallet backup requires generation 6 wallet binding to restore'
+				);
+			const { SqliteStorage } =
+				require('../lightning/storage/sqlite-storage') as typeof import('../lightning/storage/sqlite-storage');
+			if (
+				SqliteStorage.walletGeneration(staged, opts.binding.encryptionKey) !== 6
+			)
+				throw new Error('Final wallet requires its bound opener');
+			// A damaged database may have no readable schema. Its intact signer can
+			// still recover a verified backup. Keep the previous files in either case.
+			if (fs.existsSync(dbPath)) {
+				try {
+					if (
+						hasFinalWalletFormat(dbPath) &&
+						SqliteStorage.walletGeneration(
+							dbPath,
+							opts.binding.encryptionKey
+						) !== 6
+					)
+						throw new Error('Final wallet requires its bound opener');
+				} catch (error) {
+					if (
+						!['SQLITE_NOTADB', 'SQLITE_CORRUPT'].includes(
+							(error as { code?: string }).code ?? ''
+						)
+					)
+						throw error;
 				}
 			}
+			const backupSignerPath = `${backupFile}${SIGNER_SUFFIX}`;
+			// The intact signer on this device can hold payments made since a
+			// paired backup. Never silently replace it with that older snapshot.
+			const signer =
+				opts.signerFile ??
+				(fs.existsSync(liveSignerPath) ? liveSignerPath : backupSignerPath);
+			if (fs.existsSync(signer)) {
+				copy(signer, stagedSigner);
+				if (path.resolve(signer) === path.resolve(liveSignerPath)) {
+					for (const suffix of sidecars)
+						if (fs.existsSync(signer + suffix))
+							copy(signer + suffix, stagedSigner + suffix);
+				} else {
+					const mac = readBackupMac(signer);
+					if (!mac && !opts.allowUnauthenticated)
+						throw new Error(
+							'Signer backup is not authenticated. Keep its .hmac file with it.'
+						);
+					if (
+						mac &&
+						!timingSafeEqual(await fileMac(opts.macKey, stagedSigner), mac)
+					)
+						throw new Error('Signer backup MAC does not match');
+					if (!mac) authenticated = false;
+				}
+			} else if (
+				opts.signerFile !== undefined &&
+				opts.acceptLostSigner !== true
+			)
+				throw new FinalWalletError(
+					'SIGNER_MISSING',
+					'Opening signer file not found'
+				);
+			try {
+				SqliteStorage.prepareFinalPairRestore(
+					staged,
+					opts.binding,
+					opts.acceptLostSigner === true
+				);
+			} catch (error) {
+				if (
+					opts.acceptLostSigner !== true ||
+					!(error instanceof FinalWalletError) ||
+					!['SIGNER_MISSING', 'WALLET_OUTDATED'].includes(error.code)
+				)
+					throw error;
+				nodeWalletFiles.remove(stagedSigner);
+				SqliteStorage.prepareFinalPairRestore(staged, opts.binding, true);
+			}
+			if (fs.existsSync(stagedSigner)) {
+				const Sqlite = loadBetterSqlite3();
+				const signerCopy = new Sqlite(stagedSigner, { fileMustExist: true });
+				try {
+					signerCopy.pragma('journal_mode = DELETE');
+				} finally {
+					signerCopy.close();
+				}
+				syncPath(stagedSigner);
+			}
+			syncPath(staged);
 		}
+		const previous = (file: string, to: string): string | null => {
+			if (!fs.existsSync(file)) return null;
+			for (const suffix of ['', ...sidecars]) {
+				if (fs.existsSync(file + suffix)) {
+					copy(file + suffix, to + suffix);
+					if (final) syncPath(to + suffix);
+				}
+			}
+			return to;
+		};
+		const preRestorePath = previous(dbPath, pre);
+		const preRestoreSignerPath = final
+			? previous(liveSignerPath, pre + SIGNER_SUFFIX)
+			: null;
+		const pending = fs.existsSync(markerPath);
+		writeFileAtomic(
+			markerPath,
+			JSON.stringify({ version: 1, restoredAt: now, backupFile, authenticated })
+		);
+		markerWritten = !pending;
+		if (final) {
+			// Keep the normal recency hold marker throughout. No start between the
+			// two renames may combine one file from each wallet, even with onlyCopy.
+			writeFileAtomic(
+				pairMarker,
+				JSON.stringify({ preRestorePath, preRestoreSignerPath })
+			);
+			pairStarted = true;
+			syncPath(markerPath);
+			nodeWalletFiles.sync(pairMarker);
+		}
+		for (const suffix of sidecars) fs.rmSync(dbPath + suffix, { force: true });
+		let signerPath: string | null = null;
+		if (final) {
+			for (const suffix of sidecars)
+				fs.rmSync(liveSignerPath + suffix, { force: true });
+			if (fs.existsSync(stagedSigner)) {
+				fs.renameSync(stagedSigner, liveSignerPath);
+				signerPath = liveSignerPath;
+			} else fs.rmSync(liveSignerPath, { force: true });
+		} else if (fs.existsSync(liveSignerPath))
+			setSignerAside(dbPath, nodeWalletFiles);
+		// A rename, even over an existing file, replaces its inode.
 		fs.renameSync(staged, dbPath);
-	} catch (err) {
-		fs.rmSync(staged, { force: true });
-		if (markerWritten) fs.rmSync(markerPath, { force: true });
-		throw err;
+		if (final) {
+			syncDirectory(path.dirname(dbPath));
+			fs.unlinkSync(pairMarker);
+			syncDirectory(path.dirname(dbPath));
+		}
+		return {
+			dbPath,
+			preRestorePath,
+			authenticated,
+			...(final && { signerPath, preRestoreSignerPath })
+		};
+	} catch (error) {
+		if (markerWritten && !pairStarted) fs.rmSync(markerPath, { force: true });
+		throw error;
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
 	}
-	return { dbPath, preRestorePath, authenticated: expectedMac !== null };
 }
 
 /**

@@ -172,11 +172,6 @@ describe('An existing wallet that becomes one that can hold assets', function ()
 			ordinary();
 			const before = files(dataDir);
 			for (const [code, options] of [
-				['RECOVERY_MODE_ON', { recoveryMode: 'peer-storage' }],
-				[
-					'RECOVERY_MODE_ON',
-					{ recoveryMode: 'peer-storage', recoveryAutoApply: true }
-				],
 				['GUARDIANS_ON', { recoveryMode: 'quorum' }],
 				['GUARDIANS_ON', { recoveryGuardians: ['http://127.0.0.1:1/'] }],
 				['INVALID_PARAMS', { mnemonic: undefined }],
@@ -214,12 +209,16 @@ describe('An existing wallet that becomes one that can hold assets', function ()
 			again.deleteRecoveryMeta('journal_durability_floor');
 			again.close();
 			await (await start({ upgradeWallet: true })).destroy();
-			// One that can hold assets does not start with these either.
-			for (const [code, options] of [
-				['RECOVERY_MODE_ON', { recoveryMode: 'peer-storage' }],
-				['GUARDIANS_ON', { recoveryMode: 'async-remote' }]
-			] as [string, object][])
-				expect((await refusalOf(start(options))).code).to.equal(code);
+			// peer-storage is allowed on an upgraded wallet; guardians remain refused.
+			await (
+				await start({
+					recoveryMode: 'peer-storage',
+					recoveryAutoApply: true
+				})
+			).destroy();
+			expect(
+				(await refusalOf(start({ recoveryMode: 'async-remote' }))).code
+			).to.equal('GUARDIANS_ON');
 		});
 
 		it('needs no further word on mainnet, where a new one is made only with one', async () => {
@@ -486,8 +485,6 @@ fs.renameSync = function (from, to) {
 			releaseInstanceLock(lock);
 			save({ network: 'simnet' });
 			expect(code(beignet('wallet upgrade'))).to.equal('INVALID_PARAMS');
-			save({ recoveryMode: 'peer-storage' });
-			expect(code(beignet('wallet upgrade'))).to.equal('RECOVERY_MODE_ON');
 			save({ recoveryMode: 'quorum' });
 			expect(code(beignet('wallet upgrade'))).to.equal('GUARDIANS_ON');
 			save({ mnemonic: generateMnemonic() });

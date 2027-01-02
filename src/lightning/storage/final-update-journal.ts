@@ -75,7 +75,7 @@ export function preserveFinalJournal(
 /** Always reconcile with the original device before exposing an exit or signing. */
 export function currentFinalJournal(
 	db: Database.Database,
-	authority: FinalOpeningAuthority,
+	authority: FinalOpeningAuthority | null,
 	id: string,
 	key: Buffer
 ): FinalJournalEntry | null {
@@ -84,6 +84,7 @@ export function currentFinalJournal(
 			'SELECT sequence, record FROM final_channel_update_log WHERE channel_id=? ORDER BY sequence DESC LIMIT 1'
 		)
 		.get(id) as Row | undefined;
+	if (!authority) return last ? decode(last, key) : null;
 	if (
 		last &&
 		authority.lifecycleEntry('update/' + id + '/' + last.sequence) !==
@@ -157,5 +158,12 @@ export function recoveryOpening(
 			'SELECT sequence,record FROM final_channel_update_log WHERE channel_id=? AND sequence=1'
 		)
 		.get(id) as Row | undefined;
-	return row ? decode(row, key, null).state.openingRecovery : undefined;
+	return row ? openingFromFirstUpdate(row.record, key) : undefined;
+}
+
+export function openingFromFirstUpdate(
+	record: string,
+	key: Buffer
+): IFinalLedgerState['openingRecovery'] {
+	return decode({ sequence: 1, record }, key, null).state.openingRecovery;
 }

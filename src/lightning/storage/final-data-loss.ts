@@ -19,6 +19,18 @@ import type { SqliteStorage } from './sqlite-storage';
 /** The `metadata` row that keeps the mark of channel `id`. */
 export const finalDataLossKey = (id: string): string => 'final-data-loss/' + id;
 
+/** The `metadata` row marking a channel whose original signer was replaced via acceptLostSigner. */
+export const finalSignerLostKey = (id: string): string =>
+	'final-signer-lost/' + id;
+
+/** Whether channel `id` belonged to a previous signer that was replaced. */
+export function finalSignerLost(
+	store: Pick<SqliteStorage, 'loadMetadata'>,
+	id: string
+): boolean {
+	return store.loadMetadata(finalSignerLostKey(id)) !== null;
+}
+
 /** What it keeps: the peer's per-commitment point of the state that it proved. */
 export const finalDataLossRow = (point?: Buffer): string =>
 	JSON.stringify(point ? { point: point.toString('hex') } : {});
@@ -90,7 +102,7 @@ export function provesFinalDataLoss(
 	)
 		return marked;
 	if (next <= readers.finalOwnStates(id).revoked) {
-		store.proveFinalChannel(id);
+		if (!marked) store.proveFinalChannel(id);
 		return marked;
 	}
 	const { perCommitmentSeed } = finalChannelKeys(

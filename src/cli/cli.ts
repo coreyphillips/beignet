@@ -60,6 +60,8 @@ import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import type { ApiResponse, BeignetConfig } from './types';
 import type { IEarlierSignatureOperatorValues } from '../lightning/channel/earlier-signature';
 import { finalWalletGeneration } from '../lightning/storage/final-wallet-generation';
+import { deriveStorageKey } from '../lightning/storage/encryption';
+import { FinalWalletError } from '../lightning/storage/final-wallet-format';
 import {
 	admitsFinalNetwork,
 	asksForConsent,
@@ -796,6 +798,7 @@ async function handleStart(slip?: string): Promise<void> {
 		const { stop, logger } = await startDaemon({
 			...daemonOptions(config, daemonPort),
 			...(hasFlag('--only-copy') ? { onlyCopy: true } : {}),
+			...(hasFlag('--accept-lost-signer') ? { acceptLostSigner: true } : {}),
 			...(extensions ? { extensions } : {})
 		});
 
@@ -3471,7 +3474,10 @@ async function handleMessage(): Promise<void> {
 }
 
 async function handleBackup(): Promise<void> {
-	const backupArgs = positionalArgs(undefined, new Set(['--overwrite']));
+	const backupArgs = positionalArgs(
+		undefined,
+		new Set(['--overwrite', '--with-signer'])
+	);
 	const sub = backupArgs[1];
 	if (sub === 'trigger') {
 		// On-demand encrypted database backup to the configured backupPath.
@@ -3502,12 +3508,14 @@ async function handleBackup(): Promise<void> {
 	const channelFrame = sub === 'asset-channel';
 	const destPath = channelFrame ? backupArgs[3] : sub;
 	const overwrite = hasFlag('--overwrite');
+	const withSigner = hasFlag('--with-signer');
 	if (
 		!destPath ||
 		(channelFrame &&
 			(backupArgs.length !== 4 ||
 				!/^[0-9a-f]{64}$/.test(backupArgs[2]) ||
-				overwrite))
+				overwrite ||
+				withSigner))
 	) {
 		output({
 			ok: false,
@@ -3515,7 +3523,7 @@ async function handleBackup(): Promise<void> {
 				code: 'INVALID_PARAMS',
 				message: channelFrame
 					? 'Usage: beignet backup asset-channel <channelId> <newFile>'
-					: 'Usage: beignet backup <destPath> [--overwrite] | beignet backup asset-channel <channelId> <newFile> | beignet backup scb [destPath] | beignet backup trigger'
+					: 'Usage: beignet backup <destPath> [--overwrite] [--with-signer] | beignet backup asset-channel <channelId> <newFile> | beignet backup scb [destPath] | beignet backup trigger'
 			}
 		});
 		process.exitCode = 1;
@@ -3526,7 +3534,8 @@ async function handleBackup(): Promise<void> {
 			// The daemon would resolve a relative path against its own cwd.
 			destPath: nodePath.resolve(destPath),
 			...(channelFrame ? { channelId: backupArgs[2] } : {}),
-			...(overwrite ? { overwrite: true } : {})
+			...(overwrite ? { overwrite: true } : {}),
+			...(withSigner ? { withSigner: true } : {})
 		})
 	);
 }
@@ -3685,18 +3694,27 @@ async function handleRestore(): Promise<void> {
 	if (sub === 'db' || sub === 'asset-channel') {
 		// Both offline operations hold the daemon's wallet lock through the restore.
 		const restoreArgs = positionalArgs(
-			undefined,
-			new Set(['--unauthenticated'])
+			new Set(['--signer']),
+			new Set(['--unauthenticated', '--accept-lost-signer'])
 		);
 		const channelId = sub === 'asset-channel' ? restoreArgs[2] : undefined;
 		const backupFile = restoreArgs[sub === 'asset-channel' ? 3 : 2];
+		const signerFile = parseFlag('--signer');
+		const acceptLostSigner = hasFlag('--accept-lost-signer');
 		if (
+			(sub === 'db' && restoreArgs.length !== 3) ||
+			(hasFlag('--signer') &&
+				(!signerFile ||
+					signerFile.startsWith('--') ||
+					filteredArgs.filter((arg) => arg === '--signer').length !== 1)) ||
 			!backupFile ||
 			(sub === 'asset-channel' &&
 				(!channelId ||
 					!/^[0-9a-f]{64}$/.test(channelId) ||
 					restoreArgs.length !== 4 ||
-					hasFlag('--unauthenticated')))
+					hasFlag('--unauthenticated') ||
+					signerFile !== undefined ||
+					acceptLostSigner))
 		) {
 			output({
 				ok: false,
@@ -3705,7 +3723,7 @@ async function handleRestore(): Promise<void> {
 					message:
 						sub === 'asset-channel'
 							? 'Usage: beignet restore asset-channel <channelId> <backupFile>'
-							: 'Usage: beignet restore db <backupFile> [--unauthenticated]'
+							: 'Usage: beignet restore db <backupFile> [--unauthenticated] [--signer <file>] [--accept-lost-signer]'
 				}
 			});
 			process.exitCode = 1;
@@ -3750,21 +3768,41 @@ async function handleRestore(): Promise<void> {
 		const lockPath = nodePath.join(dataDir, `${network}.lock`);
 		try {
 			ensurePrivateDir(dataDir);
-			const macKey = deriveBackupMacKey(
-				bip39.mnemonicToSeedSync(config.mnemonic)
-			);
+			const seed = bip39.mnemonicToSeedSync(config.mnemonic);
+			const macKey = deriveBackupMacKey(seed);
 			if (sub === 'asset-channel' && channelId) {
-				const generation = config.assetConversion
-					? 6
-					: config.assetSpliceRecovery
-					? 5
-					: 4;
+				const { SqliteStorage } =
+					require('../lightning/storage/sqlite-storage') as typeof import('../lightning/storage/sqlite-storage');
+				let generation: number | undefined;
+				if (fs.existsSync(dbPath)) {
+					try {
+						generation = SqliteStorage.walletGeneration(
+							dbPath,
+							deriveStorageKey(seed)
+						);
+					} catch {
+						// Fall through so a busy daemon lock still surfaces DAEMON_RUNNING.
+					}
+				}
+				if (generation === undefined) {
+					if (
+						config.finalTaprootWallet &&
+						(config.assetSplice ||
+							config.assetSpliceRecovery ||
+							config.assetConversion)
+					) {
+						generation = config.assetConversion
+							? 6
+							: config.assetSpliceRecovery
+							? 5
+							: 4;
+					}
+				}
 				if (
-					!admitsFinalNetwork(generation, network) ||
-					!config.finalTaprootWallet ||
-					(!config.assetSplice &&
-						!config.assetSpliceRecovery &&
-						!config.assetConversion)
+					generation === undefined ||
+					generation < 4 ||
+					generation > 6 ||
+					!admitsFinalNetwork(generation, network)
 				)
 					throw new Error(
 						'Asset channel repair requires the enrolled splice wallet'
@@ -3775,7 +3813,7 @@ async function handleRestore(): Promise<void> {
 					lockPath,
 					finalWalletBinding(
 						config.mnemonic,
-						generation,
+						generation as 4 | 5 | 6,
 						finalNetworkNamed(network)
 					),
 					channelId,
@@ -3784,9 +3822,15 @@ async function handleRestore(): Promise<void> {
 				output({ ok: true, result });
 				return;
 			}
+			const binding = admitsFinalNetwork(6, network)
+				? finalWalletBinding(config.mnemonic, 6, finalNetworkNamed(network))
+				: undefined;
 			const result = await performDbRestore(backupFile, dbPath, lockPath, {
 				macKey,
-				allowUnauthenticated: hasFlag('--unauthenticated')
+				allowUnauthenticated: hasFlag('--unauthenticated'),
+				binding,
+				signerFile,
+				acceptLostSigner
 			});
 			output({
 				ok: true,
@@ -3795,19 +3839,40 @@ async function handleRestore(): Promise<void> {
 					authenticated: result.authenticated,
 					dbPath: result.dbPath,
 					preRestorePath: result.preRestorePath,
+					...(result.signerPath !== undefined
+						? { signerPath: result.signerPath }
+						: {}),
+					...(result.preRestoreSignerPath !== undefined
+						? { preRestoreSignerPath: result.preRestoreSignerPath }
+						: {}),
 					network,
 					note:
-						'DB is encrypted under the wallet seed; start the node with the same mnemonic. ' +
-						'A backup cannot be proven current, so the next start holds every open channel: ' +
-						'no automatic force close and no new HTLCs, and closing one needs acceptStaleStateRisk.'
+						'Start the node with the same mnemonic that encrypted this database. ' +
+						'The next start holds every open ordinary channel because the backup may be stale. ' +
+						'The node will not force close one automatically or accept new HTLCs on it. ' +
+						'Closing one needs acceptStaleStateRisk.' +
+						(result.signerPath !== undefined
+							? ' Restored final channels need peer confirmation of their latest state. ' +
+							  'Use --only-copy only when no other copy of this wallet can run.'
+							: '')
 				}
 			});
 		} catch (err: unknown) {
 			const code =
-				err instanceof InstanceLockError ? 'DAEMON_RUNNING' : 'RESTORE_FAILED';
+				err instanceof InstanceLockError
+					? 'DAEMON_RUNNING'
+					: err instanceof FinalWalletError
+					? err.code
+					: 'RESTORE_FAILED';
 			output({
 				ok: false,
-				error: { code, message: (err as Error).message }
+				error: {
+					code,
+					message: (err as Error).message,
+					...(err instanceof FinalWalletError && err.channelIds.length
+						? { details: { channelIds: err.channelIds } }
+						: {})
+				}
 			});
 			process.exitCode = 1;
 		}
@@ -3943,9 +4008,12 @@ On-chain:
                                          (public keys only, never private)
   recover-fallback-funds [--fee-rate N]  Sweep funding-key fallback UTXOs into
                                          the wallet
-  backup <destPath> [--overwrite]        Create database backup, MAC in
+  backup <destPath> [--overwrite] [--with-signer]
+                                         Create database backup, MAC in
                                          <destPath>.hmac (--overwrite to
-                                         replace existing files)
+                                         replace existing files; --with-signer
+                                         also copies a generation 6 opening
+                                         signer in safe DB-then-signer order)
   backup asset-channel <channelId> <newFile>
                                          Export the encrypted frame of an asset
                                          channel (any channel of a generation 6
@@ -3961,15 +4029,18 @@ On-chain:
                                          Repair a funded channel on its
                                          original device (an asset channel, or
                                          any channel of a generation 6 wallet)
-  restore db <backupFile> [--unauthenticated]
+  restore db <backupFile> [--unauthenticated] [--signer <file>] [--accept-lost-signer]
                                          Restore a database backup (full state;
                                          OFFLINE - stop the daemon first; needs
                                          the same mnemonic and <backupFile>.hmac;
                                          --unauthenticated accepts a backup made
-                                         before backups carried a MAC). A backup
-                                         may be stale, so the next start holds
-                                         every open channel: no automatic force
-                                         close, no new HTLCs
+                                         before backups carried a MAC; --signer
+                                         names a generation 6 opening signer;
+                                         --accept-lost-signer accepts a missing,
+                                         damaged, older, or outdated signer). A
+                                         backup may be stale, so the next start
+                                         holds every open channel: no automatic
+                                         force close, no new HTLCs
   recovery status                        Recovery Protocol status: mode, guardian
                                          set, startup gate, durable sequence
   recovery restore                       Restore this node from its guardian
@@ -4336,6 +4407,9 @@ Start flags:
   --daemon                               Run in background
   --only-copy                            Say once that no other copy of this wallet runs, for a
                                          moved or restored wallet with a final channel open
+  --accept-lost-signer                   Say once to replace a missing, damaged, older, or
+                                         outdated opening signer on a generation 6 wallet with
+                                         open final channels (marks them data-loss so peers close)
   --anchors                              Prefer anchor channels (zero-fee HTLC)
   --api-token <token>                    API authentication token (legacy single
                                          token, implicit admin scope; named

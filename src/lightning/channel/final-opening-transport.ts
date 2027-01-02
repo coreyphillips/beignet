@@ -22,7 +22,10 @@ import {
 	FinalUpdateDataLossError,
 	FinalUpdateProtocolError
 } from '../storage/final-channel-updates';
-import { provesFinalDataLoss } from '../storage/final-data-loss';
+import {
+	finalSignerLost,
+	provesFinalDataLoss
+} from '../storage/final-data-loss';
 import { Transaction } from 'bitcoinjs-lib';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { ChannelState } from './types';
@@ -974,6 +977,23 @@ export class FinalOpeningTransport {
 		const { session, candidate } = opening;
 		if (session.peer !== peer) throw new Error('Final opening peer changed');
 		if (opening.exitToBroadcast || this.connections.has(id)) return;
+		if (finalSignerLost(storage, id)) {
+			// A channel whose original signer was replaced never touches the new
+			// signer; declare BOLT 2 data loss so the peer closes on chain.
+			const payload = encodeChannelReestablishMessage({
+				channelId: Buffer.from(id, 'hex'),
+				nextCommitmentNumber: 0n,
+				nextRevocationNumber: 0n,
+				yourLastPerCommitmentSecret: Buffer.alloc(32),
+				myCurrentPerCommitmentPoint: Buffer.from(
+					session.terms.localBasepoints.firstPerCommitmentPoint,
+					'hex'
+				)
+			});
+			this.connections.set(id, { peer, established: false, readySent: false });
+			this.send(peer, MessageType.CHANNEL_REESTABLISH, payload);
+			return;
+		}
 		// A channel whose data is older than the peer's says so at each connection:
 		// it is the peer that has to close it (#2434).
 		const update =
@@ -1119,6 +1139,16 @@ export class FinalOpeningTransport {
 		}
 		const fundingTxid = Transaction.fromHex(candidate.fundingTxHex).getHash();
 		if (
+			msg.channelId.toString('hex') === id &&
+			!msg.nextFundingTxid &&
+			msg.nextCommitmentNumber === 0n &&
+			msg.nextRevocationNumber === 0n &&
+			msg.yourLastPerCommitmentSecret.equals(Buffer.alloc(32))
+		)
+			throw new FinalChannelReadyProtocolError(
+				'Peer declared data loss on reconnect'
+			);
+		if (
 			msg.channelId.toString('hex') !== id ||
 			(msg.nextFundingTxid && !msg.nextFundingTxid.equals(fundingTxid)) ||
 			(!msg.nextFundingTxid && msg.nextCommitmentNumber !== 1n) ||
@@ -1237,6 +1267,7 @@ export class FinalOpeningTransport {
 				// whatever else differs then does so because this side is behind.
 				if (replay && this.provesDataLoss(id, message.payload))
 					throw new FinalUpdateDataLossError();
+				if (finalSignerLost(storage, id)) throw new FinalUpdateDataLossError();
 				const connection = this.connections.get(id);
 				if (resumeSplice) {
 					if (!connection?.established || !this.splice?.resumes(id)) return;
