@@ -534,7 +534,7 @@ export async function backUpWalletPair(
 	key: Buffer,
 	identity: string,
 	overwrite: boolean,
-	hasOpeningExits: (db: Database.Database) => boolean,
+	hasOpeningSignatures: (db: Database.Database) => boolean,
 	checkProgress: (old: Database.Database, next: Database.Database) => void
 ): Promise<void> {
 	const fs = nodeFs();
@@ -562,9 +562,9 @@ export async function backUpWalletPair(
 			}
 			const next = new Sqlite(dbFile, { readonly: true, fileMustExist: true });
 			try {
-				// A signature can land after the candidate was saved. The signer
-				// cannot reconstruct the opening exit itself, so take a fresh copy.
-				if (!hasOpeningExits(next)) continue;
+				// An exit or either side's funding signatures can arrive between
+				// copies. Take a fresh snapshot of the whole opening then.
+				if (!hasOpeningSignatures(next)) continue;
 				const existing = [destination, signerPath].map((file) => {
 					const status = fs.lstatSync(file, { throwIfNoEntry: false });
 					if (status && (!overwrite || !status.isFile() || status.nlink !== 1))

@@ -3847,9 +3847,14 @@ async function handleRestore(): Promise<void> {
 						: {}),
 					network,
 					note:
-						'DB is encrypted under the wallet seed; start the node with the same mnemonic. ' +
-						'A backup cannot be proven current, so the next start holds every open channel: ' +
-						'no automatic force close and no new HTLCs, and closing one needs acceptStaleStateRisk.'
+						'Start the node with the same mnemonic that encrypted this database. ' +
+						'The next start holds every open ordinary channel because the backup may be stale. ' +
+						'The node will not force close one automatically or accept new HTLCs on it. ' +
+						'Closing one needs acceptStaleStateRisk.' +
+						(result.signerPath !== undefined
+							? ' Restored final channels need peer confirmation of their latest state. ' +
+							  'Use --only-copy only when no other copy of this wallet can run.'
+							: '')
 				}
 			});
 		} catch (err: unknown) {

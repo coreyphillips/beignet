@@ -704,10 +704,13 @@ export class FinalOpeningAuthority {
 	matchesWitness(
 		id: string,
 		field: 'fundingLocal' | 'fundingPeer',
-		value: string
+		value: string | undefined
 	): boolean {
-		return this.read('funding-witness/' + field + '/' + id)?.result === value;
+		// A reservation without a result has not released a signature.
+		const result = this.read('funding-witness/' + field + '/' + id)?.result;
+		return (result ?? undefined) === value;
 	}
+
 	coversReconnect(slot: string, row: IFinalReestablishNonce): boolean {
 		const device = this.readReconnect(slot);
 		return (
@@ -1494,18 +1497,37 @@ export class FinalOpeningAuthority {
 
 	/** Check a snapshot before binding a moved pair. A remembered candidate
 	 * can still lack the signed exit needed to open it safely. */
-	missingOpeningExits(load: (channelId: string) => Buffer | null): string[] {
+	missingOpeningExits(
+		load: (channelId: string) => Buffer | null,
+		checkPeerFunding = false
+	): string[] {
 		const missing: string[] = [];
+		const checked = new Set<string>();
 		for (const row of this.db
 			.prepare(
 				"SELECT slot, claim FROM claims WHERE slot GLOB 'enforceable-exit/*'"
 			)
 			.iterate() as Iterable<{ slot: string; claim: string }>) {
 			const id = row.slot.slice('enforceable-exit/'.length);
+			checked.add(id);
 			const exit = /^[a-f0-9]{64}$/.test(id) && load(id);
 			const { transcript } = this.decodeClaim(row.slot, row.claim);
 			if (!exit || sha256(exit).toString('hex') !== transcript)
 				missing.push(id);
+		}
+		// The peer can send first. A stop after its signatures were saved
+		// but before local signing leaves no enforceable-exit claim yet.
+		// Replaying those witnesses still needs both commitments and the exit.
+		if (checkPeerFunding) {
+			const prefix = 'funding-witness/fundingPeer/';
+			for (const slot of this.db
+				.prepare('SELECT slot FROM claims WHERE slot GLOB ?')
+				.pluck()
+				.iterate(prefix + '*') as Iterable<string>) {
+				const id = slot.slice(prefix.length);
+				if (!checked.has(id) && this.read(slot)?.result && !load(id))
+					missing.push(id);
+			}
 		}
 		return missing;
 	}

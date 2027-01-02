@@ -552,7 +552,10 @@ A wallet initialized with `--asset-conversion` (generation 6) runs plain final T
   blob decrypts only with the wallet mnemonic, and a backup taken on another
   network is refused.
 
-- **DB restore = full state.** `beignet restore db <backupFile>` copies a
+- **DB restore.** For wallets upgraded to hold assets, see
+  [moving or restoring a wallet](#a-wallet-that-was-moved-or-put-back-from-a-copy)
+  for the signer file and final channel recovery.
+  `beignet restore db <backupFile>` copies a
   backup made with `backup()` over `<dataDir>/<network>.db`. The node must be
   STOPPED: the command refuses while a daemon holds the wallet's
   single-instance lock (and holds that lock itself during the copy). Every
@@ -573,7 +576,7 @@ A wallet initialized with `--asset-conversion` (generation 6) runs plain final T
   current, and a peer holding a newer state can hide that at reestablish and
   wait for the node to broadcast a commitment it has already revoked. So the
   restore leaves a marker (`<db>.restored`), and the next start puts every
-  open channel under the same hold a capsule restore gets
+  open ordinary channel under the same hold a capsule restore gets
   (`restoreRecencyUnproven`): channels resume and existing HTLCs settle, but
   the node never force-closes one on its own and takes no new HTLCs. Closing
   one from this node, cooperatively or by force, needs
@@ -1985,17 +1988,19 @@ channel backup and can use `peer-storage`, including automatic recovery.
 Neither mechanism backs up a final or asset channel. Guardians remain off.
 
 Prefer a fresh path for each pair. To replace an earlier pair of this wallet,
-use `--overwrite`. The database is copied first so the signer can replay
-payments made during the copy. If a channel finishes opening between the
-two copies and its signed exit is missing, the node takes a fresh pair.
+use `--overwrite`. The database is copied first. The signer can bring final
+channel balances forward to the time of the signer copy. Payment history
+and other wallet records go only up to the database copy. If an opening
+exit or either side's funding signatures arrive between copies, the node
+retries the pair.
 The signer is installed first. If interrupted,
 the files and their MACs may be incomplete. Take a fresh backup before using
 it. Scheduled backups and `backup()` still copy the database alone.
 
 To restore, stop the node and run `beignet restore db /path/to/copy.db` with
 the same words. **Leave an intact live signer in place** even if the live
-database was damaged. The command uses that signer first so payments since
-the backup can be replayed. If there is no signer in place, it looks beside the
+database was damaged. The command uses that signer first so final channel
+state can be brought up to date. If there is no signer in place, it looks beside the
 backup instead. Use `--signer <file>` to choose a specific signer. Keep its
 `.hmac` file with an external copy. A damaged live signer causes a refusal
 until you name another signer or explicitly accept its loss.
@@ -2031,11 +2036,13 @@ signer that has signed for a channel is never deleted while the database beside
 it does not know that channel: an upgrade, a way back or a start that finds one
 renames it to `<network>.db.opening-signer.1`, or the next number that is free.
 
-A newer signer can replay payments on a channel already in the database.
-For a plain channel that was still opening when the backup was taken, the
-first payment update can also restore the signed exit. If the database
-lacks the channel or the signed exit cannot be recovered, restore and
-startup return `WALLET_OUTDATED`. Restore leaves the current files in place.
+A newer signer can recover final channel state on a channel already in the
+database. With both opening commitments and the signed exit, it can replay
+either side's funding signatures even before the first payment. For a plain
+channel the first payment update can also restore the opening itself.
+If the database lacks the channel or its signed opening cannot be recovered,
+restore and startup return `WALLET_OUTDATED`. Restore leaves the current
+files in place.
 Use a database backup made after the opening.
 
 If you cannot recover a usable signer, `beignet start --accept-lost-signer`

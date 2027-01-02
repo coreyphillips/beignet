@@ -99,9 +99,9 @@ method FinalOpeningAuthority.lifecycleRecord(slot: string): Readonly<ILifecycleR
 method FinalOpeningAuthority.listAssetOpenStages(): string[]
 method FinalOpeningAuthority.loadAssetOpenStage(id: string, field: string): Buffer | null
 method FinalOpeningAuthority.matchesRecord(slot: string, hash: string): boolean
-method FinalOpeningAuthority.matchesWitness(id: string, field: 'fundingLocal' | 'fundingPeer', value: string): boolean
+method FinalOpeningAuthority.matchesWitness(id: string, field: 'fundingLocal' | 'fundingPeer', value: string | undefined): boolean
 method FinalOpeningAuthority.mayReplace(other: FinalOpeningAuthority): boolean
-method FinalOpeningAuthority.missingOpeningExits(load: (channelId: string) => Buffer | null): string[]
+method FinalOpeningAuthority.missingOpeningExits(load: (channelId: string) => Buffer | null, checkPeerFunding?: boolean): string[]
 property FinalOpeningAuthority.moved: boolean
 method FinalOpeningAuthority.nonceContext(candidateKey: Buffer): Buffer
 static method FinalOpeningAuthority.open(walletDb: Database.Database, file: string, key: Buffer, identity: string, files?: IFinalWalletFiles): FinalOpeningAuthority | null

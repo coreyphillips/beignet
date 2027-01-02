@@ -15,6 +15,7 @@ import {
 	SIGNER_SUFFIX,
 	FinalOpeningAuthority
 } from '../../src/lightning/storage/final-opening-authority';
+import type { FinalFundingWitnessSigner } from '../../src/lightning/storage/final-opening-funding';
 import type { FinalWalletError } from '../../src/lightning/storage/final-wallet-format';
 import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { scratch, type Scratch } from './helpers/channel-type-pairs';
@@ -24,6 +25,7 @@ import {
 	existingNodes,
 	openOrdinary
 } from './helpers/existing-wallet';
+import { walletSigner } from './helpers/final-update-pair';
 import { fixtureRecord } from './helpers/final-network';
 import { wallet as gen1Wallet } from './helpers/final-opening';
 
@@ -56,6 +58,45 @@ async function pendingOpening(live: IExistingNodes): Promise<string> {
 	expect(store.openFinalChannelIds()).to.deep.equal([]);
 	expect(store.loadFinalLocalTxSignatures(channelId)).to.equal(null);
 	return channelId;
+}
+
+/** The opener has both commitments. Its wallet has yet to release the inputs. */
+async function beforeFunding(
+	s: Scratch
+): Promise<{ live: IExistingNodes; id: string; release: () => void }> {
+	let release!: () => void;
+	const wait = new Promise<void>((done) => {
+		release = done;
+	});
+	const live: IExistingNodes = await existingNodes(s, {
+		sides: [
+			{
+				provider: {
+					resolveFinalOpeningInputs: async (
+						candidate
+					): Promise<FinalFundingWitnessSigner> => {
+						if (live.wallets[0].store.loadFinalOpeningExit(candidate.channelId))
+							await wait;
+						return walletSigner(Buffer.alloc(32, 7), 0, []);
+					}
+				}
+			}
+		]
+	});
+	try {
+		const id = await pendingOpening(live);
+		await live.pump();
+		const [a, b] = live.wallets.map((w) => w.store);
+		expect(a.loadFinalOpeningExit(id)).to.not.equal(null);
+		expect(a.loadFinalLocalTxSignatures(id)).to.equal(null);
+		expect(b.loadFinalLocalTxSignatures(id)).to.not.equal(null);
+		expect(b.loadFinalPeerTxSignatures(id)).to.equal(null);
+		return { live, id, release };
+	} catch (error) {
+		release();
+		live.close();
+		throw error;
+	}
 }
 
 function finalBalance(live: IExistingNodes): bigint {
@@ -164,7 +205,7 @@ describe('Live pair backup and replay-only backup reconstruction', function () {
 		}
 	});
 
-	it('replays signer-ahead records with zero data loss when payments occur between DB copy and signer copy', async () => {
+	it('recovers the latest final channel balances when payments occur between DB copy and signer copy', async () => {
 		const live = await existingNodes(s);
 		try {
 			await paid(live, 0, 100_000);
@@ -239,6 +280,204 @@ describe('Live pair backup and replay-only backup reconstruction', function () {
 			live.close();
 		}
 	});
+	for (const side of [0, 1] as const) {
+		const delayed = side === 0 ? 'local' : 'peer';
+		it(
+			'retries a live copy when the ' +
+				delayed +
+				' funding signatures arrive after the exit was saved',
+			async () => {
+				const { live, id, release } = await beforeFunding(s);
+				const backup = FinalOpeningAuthority.prototype.backup;
+				try {
+					const { store, binding } = live.wallets[side];
+					const dest = path.join(s.dir(), 'during-funding.db');
+					let calls = 0;
+					FinalOpeningAuthority.prototype.backup = async function (
+						file
+					): Promise<void> {
+						if (++calls === 1) {
+							release();
+							await live.pump();
+							await live.mine(7);
+						}
+						return backup.call(this, file);
+					};
+					await store.backupPair(dest);
+					expect(calls).to.equal(2);
+					expect(
+						codeOf(() =>
+							SqliteStorage.openFinalWallet(dest, binding, {}).close()
+						)
+					).to.equal('WALLET_MOVED');
+					const tx = store.loadFinalFundingTransaction(id);
+					live.change(side, (w) => {
+						w.file = dest;
+						w.onlyCopy = true;
+					});
+					expect(live.wallets[side].store.openFinalChannelIds()).to.deep.equal([
+						id
+					]);
+					expect(
+						live.wallets[side].store.loadFinalFundingTransaction(id)
+					).to.deep.equal(tx);
+					await live.meet();
+					await paid(live, 0, 450_000);
+					live.agree();
+				} finally {
+					release();
+					FinalOpeningAuthority.prototype.backup = backup;
+					live.close();
+				}
+			}
+		);
+
+		it(
+			'replays the ' +
+				delayed +
+				' funding signatures from the signer before the first payment and protects the channel',
+			async () => {
+				const { live, id, release } = await beforeFunding(s);
+				try {
+					const { store, binding } = live.wallets[side];
+					const snapshot = path.join(s.dir(), 'before-funding.db');
+					const target = path.join(s.dir(), 'latest.db');
+					await store.backup(snapshot);
+					release();
+					await live.pump();
+					await store.backupPair(target);
+					const tx = store.loadFinalFundingTransaction(id);
+					const local = store.loadFinalLocalTxSignatures(id);
+					const peer = store.loadFinalPeerTxSignatures(id);
+					expect(tx).not.to.equal(null);
+					await restoreDbFile(snapshot, target, {
+						binding,
+						allowUnauthenticated: true,
+						macKey: Buffer.alloc(32)
+					});
+					expect(
+						codeOf(() => SqliteStorage.downgradeFinalWallet(target, binding))
+					).to.equal('FINAL_CHANNEL_OPEN');
+					expect(
+						codeOf(() =>
+							SqliteStorage.openFinalWallet(target, binding, {}).close()
+						)
+					).to.equal('WALLET_MOVED');
+					live.change(side, (w) => {
+						w.file = target;
+						w.onlyCopy = true;
+					});
+					const recovered = live.wallets[side].store;
+					expect(recovered.openFinalChannelIds()).to.deep.equal([id]);
+					expect(recovered.loadFinalLocalTxSignatures(id)).to.deep.equal(local);
+					expect(recovered.loadFinalPeerTxSignatures(id)).to.deep.equal(peer);
+					expect(recovered.loadFinalFundingTransaction(id)).to.deep.equal(tx);
+					await live.meet();
+					await live.mine(7);
+					await paid(live, 0, 450_000);
+					live.agree();
+				} finally {
+					release();
+					live.close();
+				}
+			}
+		);
+	}
+
+	// A stop after recording the peer's signatures can precede the first
+	// local input reservation. There is no enforceable-exit claim yet.
+	for (const copying of [true, false]) {
+		it(
+			copying
+				? 'retries a copy interrupted after peer funding alone'
+				: 'refuses a restore missing the commitments needed for peer funding alone',
+			async () => {
+				const live = await existingNodes(s);
+				const backup = FinalOpeningAuthority.prototype.backup;
+				try {
+					const id = await pendingOpening(live);
+					const { store, binding } = live.wallets[0];
+					store.finalOpeningTxSignatures = (): never => {
+						throw new Error('Stopped before local funding');
+					};
+					const dest = path.join(s.dir(), 'peer-only.db');
+					const early = path.join(s.dir(), 'early.db');
+					let calls = 0;
+					if (copying) {
+						FinalOpeningAuthority.prototype.backup = async function (
+							file
+						): Promise<void> {
+							if (++calls === 1) await live.pump();
+							return backup.call(this, file);
+						};
+					} else {
+						await store.backup(early);
+						await live.pump();
+					}
+					await store.backupPair(dest);
+					const peer = store.loadFinalPeerTxSignatures(id);
+					expect(peer).not.to.equal(null);
+					expect(store.loadFinalLocalTxSignatures(id)).to.equal(null);
+					if (copying) expect(calls).to.equal(2);
+					else {
+						const files = [dest, dest + SIGNER_SUFFIX];
+						const saved = files.map((file) => fs.readFileSync(file));
+						const error = await refusalOf(
+							restoreDbFile(early, dest, {
+								binding,
+								allowUnauthenticated: true,
+								macKey: Buffer.alloc(32)
+							})
+						);
+						expect(error.code).to.equal('WALLET_OUTDATED');
+						expect(error.channelIds).to.deep.equal([id]);
+						files.forEach((file, i) =>
+							expect(fs.readFileSync(file).equals(saved[i])).to.equal(true)
+						);
+					}
+					const restored = SqliteStorage.openFinalWallet(dest, binding, {});
+					try {
+						expect(restored.loadFinalPeerTxSignatures(id)).to.deep.equal(peer);
+						expect(restored.openFinalChannelIds()).to.deep.equal([]);
+					} finally {
+						restored.close();
+					}
+				} finally {
+					FinalOpeningAuthority.prototype.backup = backup;
+					live.close();
+				}
+			}
+		);
+	}
+
+	it('refuses a signer missing peer funding signatures before replacing either file', async () => {
+		const { live, release } = await beforeFunding(s);
+		try {
+			const { store, binding } = live.wallets[1];
+			const earlier = path.join(s.dir(), 'before-peer.db');
+			await store.backupPair(earlier);
+			release();
+			await live.pump();
+			const funded = path.join(s.dir(), 'after-peer.db');
+			const target = path.join(s.dir(), 'current.db');
+			await store.backup(funded);
+			await store.backupPair(target);
+			const files = [target, target + SIGNER_SUFFIX];
+			const saved = files.map((file) => fs.readFileSync(file));
+			const failure = await refusalOf(
+				restore(funded, earlier + SIGNER_SUFFIX, target, binding)
+			);
+			expect(failure.code).to.equal('SIGNER_MISSING');
+			files.forEach((file, i) =>
+				expect(fs.readFileSync(file).equals(saved[i])).to.equal(true)
+			);
+			expect(fs.existsSync(target + '.restored')).to.equal(false);
+		} finally {
+			release();
+			live.close();
+		}
+	});
+
 	it('retries when a pending opening is signed between copies, even though the candidate was already saved', async () => {
 		const live = await existingNodes(s);
 		const backup = FinalOpeningAuthority.prototype.backup;

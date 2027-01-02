@@ -2680,29 +2680,27 @@ export class SqliteStorage implements IStorageBackend {
 				const record = this.finalOpeningRecord(id);
 				if (!record) return null;
 				const { signing, session } = record.nonces;
-				let exit = signing?.exit;
-				// A plain channel's first update can replay the opening itself.
-				// Count it before deciding whether this move needs onlyCopy or
-				// a downgrade would lose a channel. Reconciliation happens later.
-				if (
-					!signing?.fundingLocal &&
-					this.supportsAssetConversion &&
-					!session?.assetEvidence
-				) {
-					const first = current.openingUpdate(id);
-					const recovery =
-						first && openingFromFirstUpdate(first, record.nonceKey);
-					if (
-						recovery &&
-						recovery.signing?.fundingTransaction &&
-						recovery.signing.exit
-					) {
-						open.push(id);
-						exit ??= recovery.signing.exit;
+				let known = signing;
+				if (this.supportsAssetConversion && !signing?.fundingLocal) {
+					// A plain channel's first update can replay the opening itself.
+					if (!session?.assetEvidence) {
+						const first = current.openingUpdate(id);
+						const recovery =
+							first && openingFromFirstUpdate(first, record.nonceKey);
+						if (recovery && recovery.signing?.fundingTransaction)
+							known = { ...recovery.signing, ...signing };
 					}
+					// Even before the first payment, committed funding witnesses can
+					// be replayed if both commitments are here. Count that channel
+					// before deciding whether a move or downgrade is safe.
+					const funded = !current.matchesWitness(id, 'fundingLocal', undefined);
+					if (funded || !current.matchesWitness(id, 'fundingPeer', undefined)) {
+						if (!known?.outgoing || !known.peer) return null;
+					}
+					if (funded || known?.fundingLocal) open.push(id);
 				}
-				return exit === undefined ? null : Buffer.from(exit, 'hex');
-			});
+				return known?.exit ? Buffer.from(known.exit, 'hex') : null;
+			}, this.supportsAssetConversion);
 			if (missing.length)
 				throw new FinalWalletError(
 					'WALLET_OUTDATED',
@@ -2782,12 +2780,15 @@ export class SqliteStorage implements IStorageBackend {
 		}
 		this.readFinalOpenings(({ channelId: id }, { nonces }) => {
 			if (finalSignerLost(this, id) || finalDataLoss(this, id)) return;
-			if (nonces.session?.assetEvidence) {
-				for (const field of ['fundingLocal', 'fundingPeer'] as const) {
-					const saved = nonces.signing?.[field];
-					if (saved && !signer.matchesWitness(id, field, saved)) older();
-				}
-			} else if (nonces.localReady && nonces.peerReady) {
+			for (const field of ['fundingLocal', 'fundingPeer'] as const) {
+				const saved = nonces.signing?.[field];
+				if (saved && !signer.matchesWitness(id, field, saved)) older();
+			}
+			if (
+				!nonces.session?.assetEvidence &&
+				nonces.localReady &&
+				nonces.peerReady
+			) {
 				for (const [field, side] of [
 					['localReconnect', 'local'],
 					['peerReconnect', 'peer']
@@ -3079,7 +3080,7 @@ export class SqliteStorage implements IStorageBackend {
 			this.openingAuthority!.assertEnforceableExits((id) =>
 				this.openingExitBytes(id)
 			);
-			this.reconcileAssetOpeningWitnesses();
+			this.reconcileOpeningWitnesses();
 			this.openingAuthority!.compactRetiredAssetStages();
 		}
 	}
@@ -3379,10 +3380,20 @@ export class SqliteStorage implements IStorageBackend {
 				return (
 					signer.missingOpeningExits((id) => {
 						const row = find.get(id) as IFinalOpeningRow | undefined;
-						const hex =
-							row && this.readBackupOpening(next, row).nonces.signing?.exit;
-						return hex === undefined ? null : Buffer.from(hex, 'hex');
-					}).length === 0
+						const signing =
+							row && this.readBackupOpening(next, row).nonces.signing;
+						if (
+							!signing?.exit ||
+							!signer.matchesWitness(
+								id,
+								'fundingLocal',
+								signing.fundingLocal
+							) ||
+							!signer.matchesWitness(id, 'fundingPeer', signing.fundingPeer)
+						)
+							return null;
+						return Buffer.from(signing.exit, 'hex');
+					}, true).length === 0
 				);
 			},
 			(old, next) => this.checkOpeningBackupProgress(old, next)
@@ -10301,11 +10312,16 @@ export class SqliteStorage implements IStorageBackend {
 	}
 
 	/** A process cut can leave the original device ahead of the wallet's last SQLite commit. */
-	private reconcileAssetOpeningWitnesses(): void {
+	private reconcileOpeningWitnesses(): void {
 		const authority = this.requireOpeningAuthority();
 		const ids: string[] = [];
 		this.readFinalOpenings((candidate, state) => {
-			if (state.nonces.session?.assetEvidence) ids.push(candidate.channelId);
+			if (
+				state.nonces.session?.assetEvidence ||
+				(this.supportsAssetConversion &&
+					!finalDataLoss(this, candidate.channelId))
+			)
+				ids.push(candidate.channelId);
 		});
 		for (const id of ids) {
 			if (finalSignerLost(this, id)) continue;
@@ -10314,16 +10330,16 @@ export class SqliteStorage implements IStorageBackend {
 				const raw = authority.fundingWitnessResult(id, field);
 				if (saved?.[field]) {
 					if (raw?.toString('hex') !== saved[field])
-						throw new Error(
-							'Asset funding witness differs from the original device'
-						);
+						throw new Error('Funding witness differs from the original device');
 				} else if (raw) {
 					if (field === 'fundingPeer')
 						this.rememberFinalPeerTxSignatures(id, raw);
 					else
-						this.storeAssetOpeningWitnesses(
-							id,
-							decodeTxSignaturesMessage(raw, { taproot: true }).witnesses
+						this.updateOpeningNonces(id, (state, candidate, key) =>
+							recordOpeningFunding(candidate, state, key, authority, {
+								witnesses: decodeTxSignaturesMessage(raw, { taproot: true })
+									.witnesses
+							})
 						);
 				}
 			}

@@ -330,7 +330,10 @@ describe('Final wallet backup, restore db, peer-storage, and lost-signer CLI', f
 						encoding: 'utf8'
 					}
 				);
-				expect(JSON.parse(result.stdout).ok, result.stdout).to.equal(true);
+				const reply = JSON.parse(result.stdout);
+				expect(reply.ok, result.stdout).to.equal(true);
+				expect(reply.result.note).to.include('ordinary channel');
+				expect(reply.result.note).to.include('peer confirmation');
 				const node = await BeignetNode.create({
 					...offline,
 					network: 'regtest',
