@@ -162,6 +162,8 @@ With 12 or fewer left when a run begins it is one block, and with 1 or 2 left on
 
 A close that a person asks for does not wait. On a copy that is older than the peer's it can lose the channel's money, so let the peer connect first if a backup was put back.
 
+A wallet that [was moved, or put back from a copy of its files](../src/cli/README.md#a-wallet-that-was-moved-or-put-back-from-a-copy), knows that it may be an older one. There the waiting has no end: `restoreRecencyUnproven: true` is on the channel's row until the peer has said that the data here is the newest, and no start, deadline or block closes the channel before that. A force close that a person asks for is refused too, unless it comes with `acceptStaleStateRisk: true`.
+
 A virtual machine that is put back together with its memory goes on in the same run of the node, and there the peer has spoken already. Restart the node right after that.
 
 ### Until the peer closes

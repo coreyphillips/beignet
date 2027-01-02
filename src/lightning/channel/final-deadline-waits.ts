@@ -8,7 +8,8 @@
  * The wait begins WAITS_AHEAD blocks before the exit is due, so that a wallet
  * that runs loses none of the blocks that its claim needs. It counts from the
  * first block at which a run asks for the payment, and the store keeps that
- * block, so that short runs of an app add up.
+ * block, so that short runs of an app add up. In a wallet that was moved, or
+ * put back from a copy, it waits for that word without an end.
  */
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { IFinalExitWait } from './final-exit-waits';
@@ -55,7 +56,7 @@ export class FinalDeadlineWaits {
 	/** The channels that wait in this run: since when, and until which block. */
 	private readonly waiting = new Map<
 		string,
-		{ since: number; untilHeight: number }
+		{ since: number; untilHeight?: number }
 	>();
 	/** When this run last checked the deadlines, and since when without a gap. */
 	private checkedAt = 0;
@@ -69,13 +70,15 @@ export class FinalDeadlineWaits {
 			>;
 			/** When the peer first spoke in this run, 0 where its word is known without that. */
 			heard: (id: string) => number | undefined;
+			/** Only the peer's word lets an exit go: see `finalUnproven`. */
+			unproven: (id: string) => boolean;
 			/** See `IChannelManagerConfig.finalPaymentLimit`. Undefined: no exit waits. */
 			limit: (
 				id: string,
 				payment: IFinalDeadlinePayment
 			) => number | null | undefined;
-			/** A channel waits until this block, or waits no more. */
-			waits: (id: string, untilHeight?: number) => void;
+			/** A channel waits until this block, or for the peer alone, or waits no more. */
+			waits: (id: string, until: number | 'peer' | null) => void;
 			failed: (id: string, error: unknown) => void;
 		}
 	) {}
@@ -106,7 +109,7 @@ export class FinalDeadlineWaits {
 	}
 
 	private ended(id: string): void {
-		if (this.waiting.delete(id)) this.on.waits(id);
+		if (this.waiting.delete(id)) this.on.waits(id, null);
 	}
 
 	/** Whether the peer has had its time since then. A clock that was set back does not hold it up. */
@@ -120,7 +123,7 @@ export class FinalDeadlineWaits {
 		if (now < this.checkedAt || now - this.checkedAt > ASLEEP_MS)
 			this.awakeSince = now;
 		this.checkedAt = now;
-		for (const id of [...this.load().keys()]) {
+		for (const id of new Set([...this.load().keys(), ...this.waiting.keys()])) {
 			if (!this.hadTime(this.on.heard(id)) && !closes(id)) continue;
 			this.save(id);
 			this.ended(id);
@@ -137,6 +140,13 @@ export class FinalDeadlineWaits {
 		due: number,
 		tip: number
 	): boolean {
+		if (this.on.unproven(id)) {
+			if (!this.waiting.has(id)) {
+				this.waiting.set(id, { since: this.checkedAt });
+				this.on.waits(id, 'peer');
+			}
+			return false;
+		}
 		const limit = this.on.limit(id, payment);
 		if (limit === undefined || this.hadTime(this.on.heard(id)))
 			return tip >= due;
@@ -151,7 +161,7 @@ export class FinalDeadlineWaits {
 			return true;
 		}
 		const last = this.waiting.get(id);
-		if (!last || untilHeight < last.untilHeight) {
+		if (!last || untilHeight < (last.untilHeight ?? Infinity)) {
 			this.waiting.set(id, {
 				since: last?.since ?? this.checkedAt,
 				untilHeight

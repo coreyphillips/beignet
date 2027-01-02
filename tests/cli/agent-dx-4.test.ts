@@ -128,6 +128,7 @@ describe('Production Hardening 9 — Agent DX', () => {
 			for (const state of states) {
 				const info: ChannelInfo = {
 					channelId: 'test',
+					kind: 'ordinary',
 					peerPubkey: 'test',
 					state,
 					localBalanceSats: 0,

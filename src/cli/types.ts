@@ -20,6 +20,7 @@ import type {
 	ICompositeSpliceRecord
 } from '../lightning/channel/composite-splice-record';
 import type {
+	ChannelKind,
 	HoldCancelReason,
 	SpliceRefusalCode
 } from '../lightning/node/types';
@@ -31,7 +32,7 @@ import type {
 import type { PorchDaemonConfig } from './porch-config';
 import type { PorchHostState } from '../lightning/transport/porch-host';
 
-export type { ChannelIdHex, PaymentHashHex, TxidHex };
+export type { ChannelIdHex, ChannelKind, PaymentHashHex, TxidHex };
 
 export interface NodeInfo {
 	/** True when this engine includes the opt-in Iroh integration. */
@@ -296,6 +297,17 @@ export interface ChannelInfo {
 	localReserveSats?: number;
 	remoteReserveSats?: number;
 	channelId: ChannelIdHex;
+	/**
+	 * `ordinary`: a channel for bitcoin. `final`: one of a wallet that can hold
+	 * assets, with no asset in it: it waits for its asset, or has given it back.
+	 * `asset`: one that carries an asset.
+	 */
+	kind: ChannelKind;
+	/**
+	 * On an asset channel that a switch made one: its assets' IDs, as hex.
+	 * Absent where the switch was made with an earlier release.
+	 */
+	assetIds?: string[];
 	peerPubkey: string;
 	state: ChannelStateString;
 	/**
@@ -365,6 +377,10 @@ export interface ChannelInfo {
 	 * been proven current, so it takes no new HTLCs and is offered to no
 	 * router. Existing HTLCs still settle; a cooperative close is refused in
 	 * both directions without the acceptStaleStateRisk acknowledgement.
+	 * On a final or an asset channel: its wallet was moved or restored from a
+	 * copy. Nothing closes the channel by itself, and a force close needs
+	 * acceptStaleStateRisk, until its peer has said that the state here is the
+	 * newest. Then the channel goes on as before, and this is gone.
 	 */
 	restoreRecencyUnproven?: boolean;
 	/**

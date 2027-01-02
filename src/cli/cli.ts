@@ -34,6 +34,11 @@ import { asksForHelp, checkLine } from './cli-args';
 import { deviceBoundRefusal, deviceBoundText } from './device-bound';
 import { readFinalChannelPeers } from './final-channel-peers';
 import {
+	START_REFUSALS,
+	downgradeStoppedWallet,
+	upgradeStoppedWallet
+} from './wallet-upgrade';
+import {
 	OFFLINE_FORCE_CLOSE_DEFAULTS,
 	offlineForceCloseOptions,
 	runOfflineExportEarlierSignature,
@@ -790,6 +795,7 @@ async function handleStart(slip?: string): Promise<void> {
 				: undefined;
 		const { stop, logger } = await startDaemon({
 			...daemonOptions(config, daemonPort),
+			...(hasFlag('--only-copy') ? { onlyCopy: true } : {}),
 			...(extensions ? { extensions } : {})
 		});
 
@@ -872,8 +878,13 @@ async function handleStart(slip?: string): Promise<void> {
 			// Keep running in foreground
 		}
 	} catch (err: unknown) {
-		const msg = err instanceof Error ? err.message : String(err);
-		output({ ok: false, error: { code: 'START_FAILED', message: msg } });
+		const refusal = refusalOf(err, 'START_FAILED');
+		output({
+			ok: false,
+			error: START_REFUSALS.has(refusal.code)
+				? refusal
+				: { code: 'START_FAILED', message: refusal.message }
+		});
 		process.exitCode = 1;
 	}
 }
@@ -2352,9 +2363,78 @@ async function handleLogs(): Promise<void> {
 	return outputResult(await httpRequest('GET', qs ? `/logs?${qs}` : '/logs'));
 }
 
+/**
+ * `wallet upgrade` and `wallet downgrade`: whether this wallet can hold assets.
+ * The daemon is stopped, and the database says it from then on. The config file
+ * follows, where there is one of this wallet: an earlier release goes by it.
+ */
+function changeWalletKind(assets: boolean): void {
+	restrictUmask();
+	const networkFlag = parseFlag('--network');
+	const config = resolveConfig(
+		networkFlag ? { network: networkFlag as BeignetConfig['network'] } : {}
+	);
+	const { mnemonic, network } = config;
+	if (!mnemonic || !network) {
+		output({
+			ok: false,
+			error: {
+				code: 'NO_MNEMONIC',
+				message:
+					'No mnemonic found. Run "beignet init" first or set BEIGNET_MNEMONIC.'
+			}
+		});
+		process.exitCode = 1;
+		return;
+	}
+	try {
+		const wallet = {
+			...config,
+			mnemonic,
+			network,
+			dataDir: config.dataDir || defaultDataDirForMnemonic(mnemonic)
+		};
+		const result = assets
+			? upgradeStoppedWallet(wallet)
+			: downgradeStoppedWallet(wallet);
+		const { finalTaprootWallet, assetConversion, ...file } = loadConfig();
+		if (
+			file.mnemonic === mnemonic &&
+			file.network === network &&
+			!!(finalTaprootWallet && assetConversion) !== assets
+		)
+			saveConfig({
+				...file,
+				...(assets && { finalTaprootWallet: true, assetConversion: true })
+			});
+		output({ ok: true, result });
+	} catch (error) {
+		output({ ok: false, error: refusalOf(error, 'INTERNAL_ERROR') });
+		process.exitCode = 1;
+	}
+}
+
+/** What the command line prints of an error that has no code of its own, or has one with details. */
+function refusalOf(
+	error: unknown,
+	otherwise: string
+): { code: string; message: string; details?: Record<string, unknown> } {
+	const message = error instanceof Error ? error.message : String(error);
+	return error instanceof BeignetError
+		? {
+				code: error.code,
+				message,
+				...(error.details && { details: error.details })
+		  }
+		: { code: otherwise, message };
+}
+
 async function handleWallet(): Promise<void> {
 	const sub = filteredArgs[1];
 	switch (sub) {
+		case 'upgrade':
+		case 'downgrade':
+			return changeWalletKind(sub === 'upgrade');
 		case 'refresh':
 			return outputResult(await httpRequest('POST', '/wallet/refresh'));
 		case 'descriptors':
@@ -2413,7 +2493,7 @@ async function handleWallet(): Promise<void> {
 				error: {
 					code: 'UNKNOWN_COMMAND',
 					message:
-						'Usage: beignet wallet [refresh|descriptors|sweep-prepare|sweep-submit|sweep-cancel|sweep-get]'
+						'Usage: beignet wallet [refresh|descriptors|upgrade|downgrade|sweep-prepare|sweep-submit|sweep-cancel|sweep-get]'
 				}
 			});
 			process.exitCode = 1;
@@ -3853,6 +3933,9 @@ On-chain:
   fee-estimates                          Current fee estimates (sats/vbyte)
   wallet refresh                         Re-sync the on-chain wallet
   wallet descriptors                     Export BIP 380 output descriptors
+  wallet upgrade                         Let this wallet hold assets: same words, node, coins
+                                         and channels (daemon stopped)
+  wallet downgrade                       The way back, while no asset or final channel is open
   wallet sweep-prepare <json|file>        Persist a reviewed sweep without broadcast
   wallet sweep-submit <requestId>        Submit or rebroadcast the saved sweep
   wallet sweep-cancel <requestId>        Cancel only before submission
@@ -4251,6 +4334,8 @@ Start flags:
                                          env BEIGNET_LOG_LEVEL, config logLevel)
   --host <addr>                          HTTP daemon bind address (default: 127.0.0.1)
   --daemon                               Run in background
+  --only-copy                            Say once that no other copy of this wallet runs, for a
+                                         moved or restored wallet with a final channel open
   --anchors                              Prefer anchor channels (zero-fee HTLC)
   --api-token <token>                    API authentication token (legacy single
                                          token, implicit admin scope; named

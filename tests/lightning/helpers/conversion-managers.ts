@@ -2472,6 +2472,21 @@ export function changedRows(
 	return out.sort();
 }
 
+/**
+ * The row that names the assets a switch puts into a channel, apart from the
+ * other changed rows: whether a switch wrote it, and the others.
+ */
+export function withoutAssetNames(
+	changed: string[],
+	id: string
+): { named: boolean; others: string[] } {
+	const row = ` metadata {"key":"final-assets/${id}/`;
+	return {
+		named: changed.some((r) => r.startsWith('+' + row)),
+		others: changed.filter((r) => !r.slice(1).startsWith(row))
+	};
+}
+
 /** The wallet's allocated channel key index (the key allocation's one row). */
 export function allocatedKeyIndex(store: SqliteStorage): number {
 	return Number(

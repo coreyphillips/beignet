@@ -60,6 +60,7 @@ import {
 	stubConversionDescription,
 	stubProposal,
 	tableRows,
+	withoutAssetNames,
 	termsFrames,
 	termsIdentity,
 	tick,
@@ -431,7 +432,12 @@ describe('Asset conversion to the fence after layout_ack (#2151 step 3b, section
 						conversionKinds(p.stores[i], p.id).slice(kindsBefore[i]),
 						'side ' + i + (i === giver ? ' (giver)' : ' (taker)')
 					).to.deep.equal(ended);
-					const changed = changedRows(rows[i], tableRows(p.stores[i]));
+					const { named, others: changed } = withoutAssetNames(
+						changedRows(rows[i], tableRows(p.stores[i])),
+						p.id
+					);
+					// A switch to an asset keeps the names of its assets.
+					expect(named).to.equal(kind === 'plain');
 					expect(changed, changed.join('\n')).to.have.length(4 + ended.length);
 					expect(
 						[

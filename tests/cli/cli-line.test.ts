@@ -247,9 +247,10 @@ describe('The command line, before any command runs', function () {
 			configured('regtest.db');
 			const { code, stderr } = beignet('start', ...args);
 			const warning = `beignet: warning: start ${words}\n`;
+			// It asks the wallet that is there of which kind it is.
 			expect([code, stderr]).to.deep.equal([
 				GUARDED,
-				`${warning}GUARD: mkdir ${path.join(home, 'data')}\n`
+				`${warning}GUARD: sqlite\n`
 			]);
 			for (const other of [['mainnet.db'], []]) {
 				for (const folder of ['data', '.beignet'])
@@ -287,7 +288,7 @@ describe('The command line, before any command runs', function () {
 		const { code, stderr: said } = start('--frobnicate');
 		expect([code, said]).to.deep.equal([
 			GUARDED,
-			`beignet: warning: start does not know --frobnicate.\n${stderr}`
+			`beignet: warning: start does not know --frobnicate.\n${start().stderr}`
 		]);
 	});
 

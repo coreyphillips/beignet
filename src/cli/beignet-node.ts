@@ -81,6 +81,12 @@ import type { OnchainSweepInfo, OnchainSweepRequest } from './onchain-sweep';
 import { OnchainSweeps } from './onchain-sweep';
 import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import { dbRestoreMarkerPath, holdDbRestoredChannels } from './restore';
+import {
+	capsuleRestoreMarkerPath,
+	optionsForWallet,
+	upgradeWalletFile,
+	walletRefusal
+} from './wallet-upgrade';
 import { writeAssetChannelFrame } from './asset-channel-frame';
 import { deriveBackupMacKey, writeBackupMac } from './backup-mac';
 import { deviceBoundRefusal } from './device-bound';
@@ -100,6 +106,10 @@ import { requireFinalAssetProvider } from '../lightning/node/final-asset-provide
 import type { IFinalWalletBinding } from '../lightning/storage/final-wallet-format';
 import { requireLegacyWallet } from '../lightning/storage/wallet-format-guard';
 import { assertLegacyWalletFile } from '../lightning/storage/final-wallet-format';
+import {
+	finalUnproven,
+	finalUnprovenKey
+} from '../lightning/storage/final-data-loss';
 import { nodeStorageView } from './node-storage-view';
 import {
 	ENGINE_VERSION,
@@ -184,6 +194,7 @@ import {
 } from '../lightning/l402';
 import type { IFinalCloseOutput } from '../lightning/channel/final-closes';
 import type {
+	ChannelKind,
 	ICloseStatus,
 	ILightningError,
 	IPaymentInfo
@@ -551,8 +562,21 @@ export interface BeignetNodeOptions
 	maxInboundPeers?: number;
 	/** Open anchor channels (default true); false opens legacy static_remotekey channels. */
 	preferAnchors?: boolean;
-	/** Opt in to an original, freshly generated type-80 wallet: on regtest, or with assetConversion also on mainnet. */
+	/**
+	 * Opt in to an original, freshly generated type-80 wallet: on regtest, or with assetConversion also on mainnet.
+	 * An existing wallet is of the kind that its database says, whatever this and assetConversion say.
+	 */
 	finalTaprootWallet?: boolean;
+	/**
+	 * Make this wallet one that can hold assets before it starts, in its place: the same words, node, coins, history and open channels.
+	 * Nothing happens to one that is. Without a database here it makes the wallet of `mnemonic`.
+	 * It refuses with RECOVERY_MODE_ON, GUARDIANS_ON, RESTORE_PENDING, OLD_ASSET_CHANNEL, WALLET_ROW_UNREADABLE or WALLET_IN_USE, and has changed nothing then.
+	 */
+	upgradeWallet?: boolean;
+	/**
+	 * The person's word, for one start, that no other copy of this wallet runs. A wallet that can hold assets, was moved or put back from a copy, and has such a channel open asks for it with WALLET_MOVED.
+	 */
+	onlyCopy?: boolean;
 	/** Enroll a new regtest wallet for type-80 payments, splicing and closes. */
 	finalCommitmentUpdates?: boolean;
 	/** Enroll a fresh regtest wallet for dual-funded asset channel opening. */
@@ -2676,6 +2700,14 @@ const STALE_STATE_FORCE_CLOSE_REFUSAL =
 	'the peer to close is the safe outcome. Set ' +
 	'acceptStaleStateRisk: true to force close anyway.';
 
+/** Also why such a wallet closes no final channel by itself: see `finalUnproven`. */
+const MOVED_FORCE_CLOSE_REFUSAL =
+	'This wallet was moved or restored from a copy, and the peer of this ' +
+	'channel has not said yet that the state here is the newest. If the copy ' +
+	'is an old one, force closing publishes a revoked commitment and the whole ' +
+	'channel balance is lost. Connect to the peer and close then. Set ' +
+	'acceptStaleStateRisk: true to force close anyway.';
+
 const REESTABLISH_FORCE_CLOSE_REFUSAL =
 	'The peer claimed at channel_reestablish that this channel state is ' +
 	'behind and showed no proof. Its recency cannot be proven, so the node ' +
@@ -3284,7 +3316,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 	}
 
-	static async create(opts: BeignetNodeOptions = {}): Promise<BeignetNode> {
+	static async create(given: BeignetNodeOptions = {}): Promise<BeignetNode> {
+		let opts = given;
 		try {
 			validateIrohConfig(opts);
 			validateElectrumTlsConfig(opts);
@@ -3325,6 +3358,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				`unknown network '${opts.network}': expected 'mainnet', 'testnet', 'signet' or 'regtest'`
 			);
 		}
+		const networkName = opts.network;
 		// Before the lock and the database: a description the node cannot
 		// serve is refused with nothing held.
 		if (opts.extensions !== undefined) validateExtensions(opts.extensions);
@@ -3351,6 +3385,23 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				);
 			}
 		}
+		for (const name of ['upgradeWallet', 'onlyCopy'] as const)
+			if (opts[name] !== undefined && typeof opts[name] !== 'boolean')
+				throw new BeignetError('INVALID_PARAMS', `${name} must be a boolean`);
+		const { mnemonic: words } = opts;
+		if (words && !opts.storage && opts.storageEncryption !== false) {
+			opts = optionsForWallet(
+				{ ...opts, mnemonic: words },
+				path.join(
+					opts.dataDir || defaultDataDirForMnemonic(words),
+					`${networkName}.db`
+				)
+			);
+		} else if (opts.upgradeWallet)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'upgradeWallet needs the mnemonic of the wallet, and its encrypted SQLite database'
+			);
 		if (
 			opts.finalCommitmentUpdates !== undefined &&
 			(typeof opts.finalCommitmentUpdates !== 'boolean' ||
@@ -3427,7 +3478,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					opts.assetSpliceRecovery,
 					opts.assetConversion
 				),
-				opts.network
+				networkName
 			) ||
 				opts.storage ||
 				opts.storageEncryption === false ||
@@ -3447,7 +3498,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			throw new BeignetError('INVALID_PARAMS', 'Invalid final wallet mnemonic');
 		if (opts.finalTaprootWallet && opts.mnemonic === undefined) {
 			const refusal = deviceBoundRefusal(
-				finalNetworkNamed(opts.network)!,
+				finalNetworkNamed(networkName)!,
 				opts.acceptDeviceBoundChannels === true,
 				'acceptDeviceBoundChannels: true'
 			);
@@ -3461,11 +3512,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						opts.assetSplice,
 						opts.assetSpliceRecovery,
 						opts.assetConversion,
-						finalNetworkNamed(opts.network)
+						finalNetworkNamed(networkName)
 				  )
 				: undefined;
 		const mnemonic = fresh?.mnemonic ?? (opts.mnemonic || generateMnemonic());
-		const networkName = opts.network;
 		// Before the lock and the database, so a node refused for another
 		// node's Electrum TLS setting leaves nothing held. initNode claims it.
 		try {
@@ -3549,29 +3599,59 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 		this._storageEncryptionKey = encryptionKey;
 		if (opts.finalTaprootWallet) {
+			const Sqlite = sqliteStorageClass();
+			const nodeId = getPublicKey(this.nodeSecret()).toString('hex');
+			const binding: IFinalWalletBinding = {
+				encryptionKey: encryptionKey!,
+				finalCommitmentUpdates: opts.finalCommitmentUpdates,
+				dualFundedAssets: opts.dualFundedAssets,
+				assetSplice: opts.assetSplice,
+				assetSpliceRecovery: opts.assetSpliceRecovery,
+				assetConversion: opts.assetConversion,
+				network: networkName,
+				nodeId
+			};
+			if (opts.upgradeWallet) {
+				if (!nodeFs().existsSync(dbPath)) {
+					const fresh = new Sqlite(dbPath, undefined, { encryptionKey });
+					fresh.open();
+					fresh.close();
+				}
+				if (upgradeWalletFile(dbPath, binding, this.nodeSecret(), opts))
+					this.log('info', 'This wallet can hold assets from now on');
+			}
 			for (const marker of [
-				this.capsuleRestoreMarkerPath(),
+				capsuleRestoreMarkerPath(dbPath),
 				dbRestoreMarkerPath(dbPath)
 			]) {
 				if (nodeFs().lstatSync(marker, { throwIfNoEntry: false }))
 					throw new Error('Final wallet has a pending legacy restore');
 			}
-			const Sqlite = sqliteStorageClass();
-			const nodeId = getPublicKey(this.nodeSecret()).toString('hex');
-			const store = this.generatedFinalBinding
-				? Sqlite.createFinalWallet(dbPath, this.generatedFinalBinding)
-				: Sqlite.openFinalWallet(dbPath, {
-						encryptionKey: encryptionKey!,
-						finalCommitmentUpdates: opts.finalCommitmentUpdates,
-						dualFundedAssets: opts.dualFundedAssets,
-						assetSplice: opts.assetSplice,
-						assetSpliceRecovery: opts.assetSpliceRecovery,
-						assetConversion: opts.assetConversion,
-						network: networkName,
-						nodeId
-				  });
+			let store: SqliteStorage;
+			try {
+				store = this.generatedFinalBinding
+					? Sqlite.createFinalWallet(dbPath, this.generatedFinalBinding)
+					: Sqlite.openFinalWallet(
+							dbPath,
+							binding,
+							// One of an earlier generation runs only where it was made.
+							opts.assetConversion ? { onlyCopy: opts.onlyCopy } : undefined
+					  );
+			} catch (error) {
+				throw walletRefusal(error);
+			}
 			this.generatedFinalBinding = undefined;
 			this.storage = store;
+			if (store.signerAtStart === 'bound')
+				this.log(
+					'warn',
+					'This wallet was moved or restored from a copy, and is bound to its new place'
+				);
+			else if (store.signerAtStart === 'made')
+				this.log(
+					'warn',
+					'The signer file of this wallet was missing or not its own. No channel needed it, and it was made anew'
+				);
 			store.assertFinalDaemonIdentity(nodeId);
 			if (opts.mainnetRulesOnRegtest) turnOnMainnetRules(store);
 			this._bootOpts = opts;
@@ -7488,9 +7568,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	}
 
 	private capsuleRestoreMarkerPath(): string {
-		return path.join(
-			this.requireDataDir(),
-			`${this.networkName}.capsule-restore.json`
+		return capsuleRestoreMarkerPath(
+			path.join(this.requireDataDir(), `${this.networkName}.db`)
 		);
 	}
 
@@ -10391,6 +10470,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		this.refreshStaticChannelBackup();
 		return {
 			channelId: channelId.toString('hex'),
+			kind: state.commitmentProfile ? 'final' : 'ordinary',
 			peerPubkey: pubkey,
 			state: state.state as import('./types').ChannelStateString,
 			localBalanceSats: Number(balances.localMsat / 1000n),
@@ -11318,6 +11398,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 		// Compare on the DECODED bytes, which is what the engine resolves.
 		const canonicalId = idBuf.toString('hex');
+		const finals = this._bootOpts?.finalTaprootWallet && this.sqlite();
+		const unproven = finals && finalUnproven(finals, canonicalId);
+		if (unproven && acceptStaleStateRisk !== true)
+			throw new BeignetError('INVALID_PARAMS', MOVED_FORCE_CLOSE_REFUSAL);
 		const row = this.node
 			.getRecoveryStatus()
 			.channels.find((c) => c.channelId === canonicalId);
@@ -11350,7 +11434,19 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				this.getBitcoinNetwork()
 			);
 		}
-		return this.node.forceCloseChannel(idBuf, destinationScript!);
+		if (!unproven)
+			return this.node.forceCloseChannel(idBuf, destinationScript!);
+		// The word is for this one close: where it is refused, the channel waits
+		// for its peer as before.
+		finals.proveFinalChannel(canonicalId);
+		let asked = false;
+		try {
+			const result = this.node.forceCloseChannel(idBuf, destinationScript!);
+			asked = result.ok;
+			return result;
+		} finally {
+			if (!asked) finals.saveMetadata(finalUnprovenKey(canonicalId), '1');
+		}
 	}
 
 	/**
@@ -11813,6 +11909,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		reestablishRecencyUnproven?: boolean;
 		reestablishSecretMissing?: boolean;
 		restoreRevokedRisk?: boolean;
+		kind?: ChannelKind;
+		assetIds?: string[];
 		auxiliary?: true;
 		conversion?: IConversionStatus;
 		exit?: import('../lightning/channel/final-exit-waits').IFinalExitWait;
@@ -11848,6 +11946,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			'';
 		const info: ChannelInfo = {
 			channelId: ch.channelId.toString('hex'),
+			kind: ch.kind ?? (ch.auxiliary ? 'asset' : 'ordinary'),
+			...(ch.assetIds && { assetIds: [...ch.assetIds] }),
 			peerPubkey,
 			state: ch.state as CS,
 			localBalanceSats: Number(ch.localBalanceMsat / 1000n),
@@ -16028,6 +16128,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		this.refreshStaticChannelBackup();
 		return {
 			channelId: channelId.toString('hex'),
+			kind: state.commitmentProfile ? 'final' : 'ordinary',
 			peerPubkey,
 			state: state.state as import('./types').ChannelStateString,
 			localBalanceSats: Number(balances.localMsat / 1000n),
@@ -16179,6 +16280,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		this.refreshStaticChannelBackup();
 		return {
 			channelId: channelId.toString('hex'),
+			kind: state.commitmentProfile ? 'final' : 'ordinary',
 			peerPubkey,
 			state: state.state as import('./types').ChannelStateString,
 			localBalanceSats: Number(balances.localMsat / 1000n),
@@ -19246,7 +19348,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (
 			this.destroyed ||
 			this._restartRequired ||
-			this._bootOpts?.finalTaprootWallet
+			// One of an earlier generation has final channels alone.
+			(this._bootOpts?.finalTaprootWallet && !this._bootOpts.assetConversion)
 		)
 			return;
 		try {

@@ -89,7 +89,9 @@ await node.destroy();
 | `websocketPort?` | `number` | Accept inbound Lightning peers over WebSocket (RFC 6455) on this port. Opt-in and additive: coexists with the TCP listener on listenPort. |
 | `maxInboundPeers?` | `number` | Inbound peer connections (default 125); once this many are up, only peers holding a channel with this node are admitted. |
 | `preferAnchors?` | `boolean` | Open anchor channels (default true); false opens legacy static_remotekey channels. |
-| `finalTaprootWallet?` | `boolean` | Opt in to an original, freshly generated type-80 wallet: on regtest, or with assetConversion also on mainnet. |
+| `finalTaprootWallet?` | `boolean` | Opt in to an original, freshly generated type-80 wallet: on regtest, or with assetConversion also on mainnet. An existing wallet is of the kind that its database says, whatever this and assetConversion say. |
+| `upgradeWallet?` | `boolean` | Make this wallet one that can hold assets before it starts, in its place: the same words, node, coins, history and open channels. Nothing happens to one that is. Without a database here it makes the wallet of `mnemonic`. It refuses with RECOVERY_MODE_ON, GUARDIANS_ON, RESTORE_PENDING, OLD_ASSET_CHANNEL, WALLET_ROW_UNREADABLE or WALLET_IN_USE, and has changed nothing then. |
+| `onlyCopy?` | `boolean` | The person's word, for one start, that no other copy of this wallet runs. A wallet that can hold assets, was moved or put back from a copy, and has such a channel open asks for it with WALLET_MOVED. |
 | `finalCommitmentUpdates?` | `boolean` | Enroll a new regtest wallet for type-80 payments, splicing and closes. |
 | `dualFundedAssets?` | `boolean` | Enroll a fresh regtest wallet for dual-funded asset channel opening. |
 | `assetSplice?` | `boolean` | Enroll a fresh regtest wallet for asset channel splices. |
@@ -1601,6 +1603,17 @@ not repeat a 4xx unchanged.
 | `NOT_BOOSTABLE` | Wallet | 409 | Transaction cannot be fee-bumped (unknown, confirmed, or not RBF/CPFP-able) |
 | `NOTHING_TO_CONSOLIDATE` | Wallet | 409 | Consolidation needs at least two spendable UTXOs |
 | `INSTANCE_ALREADY_RUNNING` | Wallet | n/a | Another instance holds the data-dir lock (startup only, never over HTTP) |
+| `NO_WALLET` | Wallet | 409 | The folder has no database of this wallet |
+| `WALLET_IN_USE` | Wallet | 409 | Another program has the wallet's database or its signer file open |
+| `WALLET_ROW_UNREADABLE` | Wallet | 409 | `wallet upgrade`: a row of the database does not read, so the wallet stays as it is |
+| `OLD_ASSET_CHANNEL` | Wallet | 409 | `wallet upgrade`: an asset channel that was opened as one is open, or its close is not settled. `error.details.channelIds` |
+| `RESTORE_PENDING` | Wallet | 409 | `wallet upgrade`: a restore waits for the next start |
+| `RECOVERY_MODE_ON` | Wallet | 409 | A recovery mode is set, which a wallet that can hold assets does not run with |
+| `GUARDIANS_ON` | Wallet | 409 | Guardians keep this wallet's state, which a wallet that can hold assets cannot have |
+| `FINAL_CHANNEL_OPEN` | Wallet | 409 | `wallet downgrade`: a final or an asset channel is open, or has coins that are not home. `error.details.channelIds` |
+| `WALLET_MOVED` | Wallet | 409 | The wallet was moved or put back from a copy with a final channel open. Start it once with `--only-copy` (`onlyCopy: true`) if no other copy runs. `error.details.channelIds`. [More](#a-wallet-that-was-moved-or-put-back-from-a-copy) |
+| `WALLET_OUTDATED` | Wallet | 409 | The database is from before a final channel was opened that its signer file knows. `error.details.channelIds` |
+| `SIGNER_MISSING` | Wallet | 409 | The signer file is missing, damaged or of another wallet, and a final channel needs it. `error.details.channelIds` |
 | `ASSET_PROVIDER_REQUIRED` | Node | 409 | The database holds asset channels and no attached extension supplies the provider that runs them; the node is not started and no channel row is changed ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). A final wallet is refused the same way, also when a channel's records do not read, and while a payment is in flight in an asset channel beside an extension that does not declare payments; `error.details.channelIds` and `error.details.unreadable` name the channels. From a capsule restore, `error.details.assetChannels` lists the channels, and `omitAssetChannels` restores without them |
 | `ASSET_PROVIDER_CONFLICT` | Node | 409 | Two attached extensions both supply an asset channel provider; the node is not started |
 | `ASSET_PROVIDER_FAILED` | Node | 409 | The extension whose asset channel provider the node was built with refused the node in `bind()`; the node is not started. All three refuse a start, and reach HTTP only from a route that rebuilds the node |
@@ -1828,9 +1841,11 @@ beignet init --network mainnet --asset-conversion --accept-device-bound
 
 makes a new wallet for private final Taproot channels. A final channel holds
 bitcoin, and with an extension for asset channels it can be switched to an
-asset and back. No other option for a final wallet works on mainnet, and a
-wallet that exists cannot become one. `BeignetNode.create()` makes one with
-`assetConversion: true` and `acceptDeviceBoundChannels: true`.
+asset and back. No other option for a final wallet works on mainnet.
+`BeignetNode.create()` makes one with `assetConversion: true` and
+`acceptDeviceBoundChannels: true`. The wallet you have can become one too, and
+needs no new words: see
+[An existing wallet that can hold assets](#an-existing-wallet-that-can-hold-assets).
 
 Such wallets are new and early: put no more in one than you can lose. This is
 what `--accept-device-bound` accepts. Without it `init` refuses and says so, and
@@ -1838,10 +1853,12 @@ when it has made the wallet it says it again (`deviceBound` in its answer):
 
 - The channels live on this disk only. The recovery words bring back on-chain
   bitcoin, never a channel, and never an asset, on chain or not.
-- A copy of the folder cannot sign, close or claim. Never copy, move or roll
-  back the folder. Never go back to a snapshot of the disk either: the wallet
-  can take it for the original, with an old state of its channels. If that has
-  happened, [let the peer connect before you close
+- Two copies of the folder that run can lose what is in its channels. So a
+  wallet that was moved or copied asks for your word while a final channel is
+  open: see [A wallet that was moved](#a-wallet-that-was-moved-or-put-back-from-a-copy).
+  Never go back to a snapshot of the disk: the wallet can take it for the
+  original, with an old state of its channels. If that has happened, [let the
+  peer connect before you close
   anything](../../docs/CLOSING-ON-CHAIN.md#when-the-data-here-is-older-than-the-peers).
 - If the disk is lost while channels are open, their balance is lost unless the
   other side closes, and even then no tool collects it yet.
@@ -1870,15 +1887,104 @@ The limits:
 - No channel opens with an asset in it. It opens with bitcoin and is switched
   (`channel conversion-start`).
 - These limits are for final channels. `channel open` makes an ordinary one, and
-  the wallet takes one from any peer, of any size. It lives on this disk only
-  too, and this wallet has no channel backup for it.
+  the wallet takes one from any peer, of any size. Such a channel is in the
+  [channel backup](#static-channel-backup-scb), which has no final one.
 - Fees, claims and payments run under the rules that [Channels](#channels-1) lists
   for `mainnetRulesOnRegtest`. On mainnet they always hold.
 
-**Before you go back to an earlier release**, close every channel, wait until
-the balances are in the wallet, and send its coins to another one. A release
-that makes no such wallet refuses to start it, and nobody watches its channels
-meanwhile. Every later release starts it.
+**Before you go back to an earlier release** that makes no such wallet, close
+the final channels, wait until their balances are in the wallet, and run
+`beignet wallet downgrade`. Without it that release refuses to start the wallet,
+and nobody watches its channels meanwhile. Every later release starts it.
+
+### An existing wallet that can hold assets
+
+```bash
+beignet stop
+beignet wallet upgrade     # {"ok":true,"result":{"upgraded":true}}
+beignet start
+```
+
+lets the wallet you have hold assets. Its words, node ID, coins, history and
+open channels stay as they are, and so does what is under way in them. It is one
+transaction on the wallet's own database: no copy is made, and a wallet whose
+upgrade was cut short is either of the old kind or of the new one. Run again it
+answers `"upgraded":false`.
+
+An app does the same with `upgradeWallet: true` in `BeignetNode.create()`, if it
+likes at every start, on regtest and on mainnet. From then on the database says
+which kind of wallet it is, and a start needs no option for it.
+`finalTaprootWallet` and `assetConversion` only say what is made where there is no
+wallet yet.
+
+- The channels that are open stay ordinary channels. With an asset host attached
+  they close in the older of the two ways (`closing_signed`), since the node then
+  does not offer `option_simple_close`.
+- They are in the [channel backup](#static-channel-backup-scb) as before, also
+  in the one that the peers keep. A final or an asset channel is not: it lives
+  in the two files of the wallet.
+- A channel that can hold an asset is opened beside them, as [the section
+  before](#a-final-wallet-on-mainnet) says, with its limits.
+- `GET /channels` tells them apart: `kind` is `ordinary`, `final` (one that waits
+  for its asset or has given it back) or `asset`.
+- No word is asked for on mainnet: running it is the word.
+
+It is refused with one of these codes, and has changed nothing then:
+
+| Code | What to do |
+|------|------------|
+| `RECOVERY_MODE_ON` | Turn the recovery mode off: such a wallet does not run with one. |
+| `GUARDIANS_ON` | Turn the guardians off first. Such a wallet cannot keep its state with them. |
+| `OLD_ASSET_CHANNEL` | Close the asset channels that were opened as such, and wait until their closes are settled. `details.channelIds` names them. |
+| `RESTORE_PENDING` | Start the wallet once: a restore waits for that. |
+| `WALLET_ROW_UNREADABLE` | A row of the database does not read. The message names it. |
+| `WALLET_IN_USE`, `INSTANCE_ALREADY_RUNNING` | Stop the node, or the other program that has the files open. |
+| `NO_WALLET` | There is no database of this wallet in that folder. |
+
+`beignet wallet downgrade` is the way back to an ordinary wallet, for instance
+before an earlier release starts it. It is refused with `FINAL_CHANNEL_OPEN`
+while a final or an asset channel is open, or has coins that are not home yet;
+`details.channelIds` names them. Closed ones leave the list of channels.
+Payments, labels and coins stay. The wallet can be upgraded again at any time.
+
+Both commands write `finalTaprootWallet` and `assetConversion` of config.json
+too, since a release before this one goes by them.
+
+### A wallet that was moved, or put back from a copy
+
+A wallet that can hold assets is two files: `<network>.db` and
+`<network>.db.opening-signer`, which has what the final channels sign with. Stop
+the node, and move or copy both.
+
+While no final or asset channel is open, the wallet starts at its new place by
+itself, and the log says so in one line. A signer that is missing is made anew.
+
+With such a channel open, two copies that run could both sign for it. The start
+is refused with `WALLET_MOVED`, and `details.channelIds` names the channels. If no
+other copy of this wallet runs, say so once:
+
+```bash
+beignet start --only-copy     # BeignetNode.create({ onlyCopy: true, ... })
+```
+
+The node cannot see that a copy was written over the two files that were there:
+delete them first, and then put the copy in their place.
+
+Until the peer of each such channel has said that the state here is the newest,
+its row has `restoreRecencyUnproven: true`. The node does not close it by itself,
+and a force close needs `acceptStaleStateRisk`. An older copy learns from its peer
+that it is one, and [the peer closes the
+channel](../../docs/CLOSING-ON-CHAIN.md#when-the-data-here-is-older-than-the-peers).
+
+`SIGNER_MISSING` means that such a channel is open and its signer file is gone,
+damaged or of another wallet. Put the right one back beside the database. A
+signer that has signed for a channel is never deleted while the database beside
+it does not know that channel: an upgrade, a way back or a start that finds one
+renames it to `<network>.db.opening-signer.1`, or the next number that is free.
+
+A database that is older than the signer beside it takes what it lacks from the
+signer. It cannot do so for a channel that was opened after the database was
+copied: that start is refused with `WALLET_OUTDATED`. Put a newer database back.
 
 ### API key management
 
@@ -2176,7 +2282,7 @@ If the answer is that another transaction has spent a wallet coin of a plain cha
 
 Use `beignet channel close <channelId>` for a cooperative close or `beignet channel forceclose <channelId>` to publish the current unilateral exit. An original daemon with a chain connection claims its eligible outputs to the wallet after the applicable delay. A local HTLC second-stage transaction also needs a spendable wallet fee input. A payment that reaches its deadline unsettled closes the channel by itself, at a block or within a minute of a start.
 
-Restart with the original wallet directory and device journal. An encrypted SQLite backup preserves public messages and recovery records. Selecting a current unilateral exit or issuing new signatures requires the original device journal. Keep the original device through final settlement. A whole-device rollback can also roll back that journal. The same goes for a clone or a snapshot of its volume: the signer cannot tell it from the original, so never start one beside the original, and never go back to one. With Docker Desktop for Mac, keep the wallet directory in a Docker volume: files in a bind mount there can get new inodes, and the wallet then refuses to start.
+Restart with both files of the wallet, its database and the signer beside it. An encrypted SQLite backup preserves public messages and recovery records. Selecting a current unilateral exit or issuing new signatures requires the signer. Keep both files through final settlement, and [move them together](#a-wallet-that-was-moved-or-put-back-from-a-copy). A rollback of the whole device also rolls back the signer. The same goes for a clone or a snapshot of its volume: the signer cannot tell it from the original, so never start one beside the original, and never go back to one. With Docker Desktop for Mac, keep the wallet directory in a Docker volume: files in a bind mount there can get new inodes, and the wallet then asks for `--only-copy` while a final channel is open.
 
 The earlier `--final-taproot-wallet` enrollment still provides the opening and readiness profile for existing regtest wallets. It reaches `CHANNEL_READY`. Commitment updates require fresh enrollment with the new switch.
 

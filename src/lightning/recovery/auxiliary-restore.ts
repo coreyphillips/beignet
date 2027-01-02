@@ -20,7 +20,7 @@ import type {
 	IAuxiliaryChannelConfig,
 	IAuxiliaryRestoredChannel
 } from '../channel/auxiliary-funding';
-import { isOverlayChannel } from '../channel/types';
+import { carriesAssetState } from '../channel/types';
 import type { IChannelState } from '../channel/channel-state';
 import { PaymentStatus } from '../node/payment-types';
 import { AuxiliaryProviderRequiredError } from '../node/types';
@@ -168,15 +168,6 @@ export function isGuardianRecoveryMode(
 		(recovery.barrier !== undefined ||
 			recovery.startupGate !== undefined ||
 			(recovery.guardians?.length ?? 0) > 0)
-	);
-}
-
-/** Whether a stored channel state is an asset channel's. */
-function carriesAssetState(state: IChannelState): boolean {
-	return (
-		state.auxiliaryState !== undefined ||
-		state.fundingTaprootMerkleRoot !== undefined ||
-		isOverlayChannel(state.channelType)
 	);
 }
 

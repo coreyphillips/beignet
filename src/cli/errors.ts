@@ -16,6 +16,35 @@ export enum BeignetErrorCode {
 	NOTHING_TO_CONSOLIDATE = 'NOTHING_TO_CONSOLIDATE',
 	/** Another instance already holds the data-dir lock. */
 	INSTANCE_ALREADY_RUNNING = 'INSTANCE_ALREADY_RUNNING',
+	// A wallet that can hold assets: its upgrade, the way back and its start.
+	// Each refusal has changed nothing. `details.channelIds` are the channels
+	// that it is about, where it is about some.
+	/** No database of this wallet is there. */
+	NO_WALLET = 'NO_WALLET',
+	/** Another program has the wallet's database or its signer file open. */
+	WALLET_IN_USE = 'WALLET_IN_USE',
+	/** A row that coins hang on does not read, so the wallet stays as it is. */
+	WALLET_ROW_UNREADABLE = 'WALLET_ROW_UNREADABLE',
+	/** An asset channel of the older kind is open, or its close is not settled. */
+	OLD_ASSET_CHANNEL = 'OLD_ASSET_CHANNEL',
+	/** The way back waits until no final or asset channel holds coins. */
+	FINAL_CHANNEL_OPEN = 'FINAL_CHANNEL_OPEN',
+	/**
+	 * The wallet was moved, or restored from a copy, and a final channel is
+	 * open. It starts with the person's word that no other copy of it runs:
+	 * `onlyCopy`, or `beignet start --only-copy`, once.
+	 */
+	WALLET_MOVED = 'WALLET_MOVED',
+	/** The database is from before a channel was opened that its signer file knows. */
+	WALLET_OUTDATED = 'WALLET_OUTDATED',
+	/** The signer file is missing or damaged while a final channel is open. */
+	SIGNER_MISSING = 'SIGNER_MISSING',
+	/** A restore waits for the wallet's next start. */
+	RESTORE_PENDING = 'RESTORE_PENDING',
+	/** A recovery mode is set, which such a wallet does not run with. */
+	RECOVERY_MODE_ON = 'RECOVERY_MODE_ON',
+	/** Guardians keep this wallet's state, which such a wallet does not run with. */
+	GUARDIANS_ON = 'GUARDIANS_ON',
 
 	// Payments
 	PAYMENT_FAILED = 'PAYMENT_FAILED',
@@ -337,7 +366,8 @@ export class BeignetError extends CodedError<BeignetErrorCodeValue> {
 	 * of a capsule restore carry `assetChannels`, the asset channels the
 	 * restore holds. ASSET_PROVIDER_REQUIRED of a start carries `channelIds`,
 	 * the stored asset channels, and `unreadable`, `{ channelId, reason }` for
-	 * each final channel whose records do not read, when there is one.
+	 * each final channel whose records do not read, when there is one. The
+	 * refusals of a wallet that can hold assets carry `channelIds` too.
 	 */
 	details?: Record<string, unknown>;
 

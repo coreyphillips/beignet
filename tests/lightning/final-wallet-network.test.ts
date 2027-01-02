@@ -355,7 +355,7 @@ describe('The gate of final wallets', function () {
 					SqliteStorage.createFinalWallet,
 					SqliteStorage.openFinalWallet,
 					finishStagedDaemonWallet
-				])
+				] as ((file: string, naming: typeof binding) => unknown)[])
 					expect(
 						(): unknown => make.call(SqliteStorage, file, binding),
 						`generation ${generation}`

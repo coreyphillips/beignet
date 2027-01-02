@@ -92,6 +92,19 @@ export function isOverlayChannel(
 	);
 }
 
+/** Whether a stored channel state is that of such an asset channel. */
+export function carriesAssetState(state: {
+	auxiliaryState?: unknown;
+	fundingTaprootMerkleRoot?: unknown;
+	channelType: Buffer | null;
+}): boolean {
+	return (
+		state.auxiliaryState !== undefined ||
+		state.fundingTaprootMerkleRoot !== undefined ||
+		isOverlayChannel(state.channelType)
+	);
+}
+
 /**
  * Whether an asset channel fixed its HTLC outputs when it opened (bit 450
  * in its type). The mode never changes for the life of the channel.

@@ -3,7 +3,8 @@
  * its close: its row and every figure, the same bytes as before a closed final
  * channel had them (#2439). The golden (fixtures/ordinary-close-rows.json) was
  * captured from this file on the engine before that:
- * CAPTURE_ORDINARY_CLOSE_ROWS=1 captures it again.
+ * CAPTURE_ORDINARY_CLOSE_ROWS=1 captures it again. Since then every row has got
+ * its `kind`, and nothing else.
  */
 import fs from 'fs';
 import path from 'path';

@@ -13,6 +13,7 @@ describe('Agent Review: ChannelInfo type', () => {
 	it('should include isPrivate field', () => {
 		const ch: ChannelInfo = {
 			channelId: 'aabb',
+			kind: 'ordinary',
 			peerPubkey: '02' + 'aa'.repeat(32),
 			state: 'NORMAL',
 			localBalanceSats: 500_000,
@@ -27,6 +28,7 @@ describe('Agent Review: ChannelInfo type', () => {
 	it('isPrivate should be optional (backward compatible)', () => {
 		const ch: ChannelInfo = {
 			channelId: 'aabb',
+			kind: 'ordinary',
 			peerPubkey: '02' + 'aa'.repeat(32),
 			state: 'NORMAL',
 			localBalanceSats: 500_000,

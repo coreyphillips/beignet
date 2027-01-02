@@ -171,6 +171,7 @@ describe('CLI types', () => {
 	it('ChannelInfo uses string IDs and number sats', () => {
 		const ch: ChannelInfo = {
 			channelId: 'aabbccdd',
+			kind: 'ordinary',
 			peerPubkey: '02abcdef',
 			state: 'NORMAL',
 			localBalanceSats: 40000,

@@ -88,14 +88,14 @@ const answers = async (
 	}
 };
 
-/** Printed on master, commit 4fdaeb60, by the reads below. */
+/** Printed on master, commit 4fdaeb60, by the reads below. A row has named its kind since. */
 const GOLDEN = {
 	balance:
 		'{"onchain":0,"lightning":1000000,"total":1000000,"unsettledSats":0,"splicingSats":0}',
 	liquidity:
 		'{"totalLocalBalanceSats":0,"totalRemoteBalanceSats":0,"totalCapacitySats":0,"channelCount":1,"activeChannelCount":0,"outboundLiquidityPct":0,"inboundLiquidityPct":0,"reserveSats":0,"sendableSats":0,"maxSendableSats":0,"recommendations":[{"type":"OPEN_CHANNEL","priority":"CRITICAL","reason":"No active channels. All channels are in non-operational states."}]}',
 	channels:
-		'[{"channelId":"<channelId>","peerPubkey":"03c66b44595b954e885a448ffc7a3979b86fa201cd6809a4017732b9b29a30b208","state":"AWAITING_REESTABLISH","localBalanceSats":1000000,"maxSendableSats":0,"localReserveWaived":false,"remoteReserveWaived":false,"isOpener":true,"localReserveSats":10000,"remoteReserveSats":10000,"remoteBalanceSats":0,"capacitySats":1000000,"isAnchor":true,"preReestablishState":"NORMAL","fundingTxid":"<fundingTxid>","fundingOutputIndex":0,"feeratePerKw":253,"htlcCount":0,"lockedFundingTxids":["<fundingTxid>"],"htlcUsable":false,"isPrivate":false,"feeBaseMsat":1000,"feeProportionalMillionths":1,"cltvExpiryDelta":40,"htlcMinimumMsat":"1000","htlcMaximumMsat":"1000000000"}]'
+		'[{"channelId":"<channelId>","kind":"ordinary","peerPubkey":"03c66b44595b954e885a448ffc7a3979b86fa201cd6809a4017732b9b29a30b208","state":"AWAITING_REESTABLISH","localBalanceSats":1000000,"maxSendableSats":0,"localReserveWaived":false,"remoteReserveWaived":false,"isOpener":true,"localReserveSats":10000,"remoteReserveSats":10000,"remoteBalanceSats":0,"capacitySats":1000000,"isAnchor":true,"preReestablishState":"NORMAL","fundingTxid":"<fundingTxid>","fundingOutputIndex":0,"feeratePerKw":253,"htlcCount":0,"lockedFundingTxids":["<fundingTxid>"],"htlcUsable":false,"isPrivate":false,"feeBaseMsat":1000,"feeProportionalMillionths":1,"cltvExpiryDelta":40,"htlcMinimumMsat":"1000","htlcMaximumMsat":"1000000000"}]'
 };
 
 describe('A wallet without asset channels answers what master answers (#2093)', function () {

@@ -123,6 +123,10 @@ export interface ILifeWallet {
 	binding: IFinalWalletBinding;
 	root: BIP32Interface;
 	store: SqliteStorage;
+	/** An ordinary wallet, which an ordinary node runs. */
+	ordinary?: boolean;
+	/** An earlier release, which opens it and runs its node from the next start on. */
+	release?: IReleasedFinal;
 	/** Close the file, do `meanwhile` with it, and open it again from the words. */
 	reopen(meanwhile?: () => void): SqliteStorage;
 }
@@ -170,6 +174,10 @@ export interface ILifeSide {
 	funds?: number;
 	/** An earlier release, which runs this side's wallet and node. */
 	release?: IReleasedFinal;
+	/** An existing wallet, in place of a new one. */
+	wallet?: ILifeWallet;
+	/** The chain of this side, which then outlives a restart. Otherwise each node gets a new one. */
+	chain?: TestChain;
 }
 
 /** Two nodes over two wallets, each with a chain of its own, and the wire between them. */
@@ -191,9 +199,9 @@ export interface ILiveNodes {
 const tick = (): Promise<void> =>
 	new Promise<void>((done): NodeJS.Immediate => setImmediate(done));
 
-function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
+export function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
 	const wallets = sides.map(
-		({ release }): ILifeWallet => lifeWallet(s, release)
+		({ release, wallet }): ILifeWallet => wallet ?? lifeWallet(s, release)
 	) as [ILifeWallet, ILifeWallet];
 	const chains: TestChain[] = [];
 	const backends: TestChainBackend[] = [];
@@ -235,12 +243,15 @@ function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
 			};
 		};
 	const start = (i: 0 | 1): void => {
-		const { store: db, mnemonic } = wallets[i];
-		const { host, rules, feeEstimator, peers, release } = sides[i];
+		const { store: db, mnemonic, ordinary } = wallets[i];
+		const { host, rules, feeEstimator, peers, chain } = sides[i];
+		const release = wallets[i].release ?? sides[i].release;
 		if (rules) records().turnOnMainnetRules(db);
 		nodes[i] = finalTestNode(6, {
 			wallet: { db, mnemonic },
 			provider: provider(i),
+			...(ordinary && { ordinary }),
+			...(chain && { chain }),
 			...(host && { host }),
 			...(peers && {
 				withoutAssets: true,
@@ -1101,6 +1112,8 @@ const PARTS: Record<string, (s: Scratch) => Promise<ILifeTrace>> = {
 
 /** The call sites no part reaches, each with its reason. */
 const UNREACHED: Record<string, string> = {
+	'cli/wallet-upgrade.ts onStoppedWallet 1':
+		'the command for a stopped daemon, which tests/cli/final-wallet-upgrade.test.ts runs',
 	'lightning/channel/asset-splice-signature-round.ts AssetSpliceSignatureRound.constructor 5':
 		'compares node ids only when both sides bring the same value',
 	'lightning/channel/final-splice-session.ts FinalSpliceSession.localSignsFirst 1':
