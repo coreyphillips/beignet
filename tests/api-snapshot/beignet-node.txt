@@ -284,6 +284,7 @@ method BeignetNode.addTrustedPeer(pubkey: string): TrustedPeerInfo
 method BeignetNode.addWatchtower(uri: string): void
 method BeignetNode.backup(destPath: string): Promise<void>
 method BeignetNode.backupAssetChannelFrame(channelId: string, destPath: string): Promise<void>
+method BeignetNode.backupPair(destPath: string, options?: { overwrite?: boolean; }): Promise<{ path: string; macPath: string; signerPath: string | null; signerMacPath: string | null; }>
 method BeignetNode.boostOnchain(txid: TxidHex, satsPerVbyte?: number): Promise<BoostResult>
 method BeignetNode.bootstrapPeers(): Promise<BootstrapPeerInfo[]>
 method BeignetNode.buildPsbt(outputs: Array<{ address: string; amountSats: number; }>, satsPerVbyte?: number): Promise<PsbtBuildInfo>
@@ -613,6 +614,7 @@ property BeignetNodeEvents.'transaction:sent': (info: OnchainTxInfo) => void
 property BeignetNodeEvents.log: (entry: { level: string; message: string; data?: Record<string, unknown>; timestamp: number; }) => void
 interface BeignetNodeOptions extends IrohDaemonConfig, PorchDaemonConfig, ElectrumTlsConfig
 property BeignetNodeOptions.acceptDeviceBoundChannels?: boolean
+property BeignetNodeOptions.acceptLostSigner?: boolean
 property BeignetNodeOptions.addressType?: 'p2wpkh' | 'p2tr'
 property BeignetNodeOptions.alias?: string
 property BeignetNodeOptions.allowMultipleInstances?: boolean
