@@ -57,6 +57,28 @@ describe('Asset channel restore in a generation 6 wallet (#2151 step 1, item 10)
 		return { spliced: pair, txid: await pair.adopt() };
 	}
 
+	it('resumes a spliced asset channel from a live wallet pair', async () => {
+		const { spliced } = await splicedPair();
+		const { devices, id } = spliced.f;
+		const source = devices[0];
+		const snapshot = join(dir, 'pair.db');
+		const journal = source.store.readAssetSpliceJournal(id);
+		await source.store.backupPair(snapshot);
+		source.store.close();
+		const restored = SqliteStorage.openFinalWallet(
+			snapshot,
+			source.party.binding,
+			{ onlyCopy: true }
+		);
+		try {
+			assert.deepEqual(
+				restored.readAssetSpliceJournal(id).sequence,
+				journal.sequence
+			);
+		} finally {
+			restored.close();
+		}
+	});
 	it('restores the asset channel from a snapshot and from a recovery frame', async () => {
 		const { spliced, txid } = await splicedPair();
 		const { devices, id } = spliced.f;

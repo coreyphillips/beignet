@@ -180,6 +180,10 @@ export interface ILifeSide {
 	wallet?: ILifeWallet;
 	/** The chain of this side, which then outlives a restart. Otherwise each node gets a new one. */
 	chain?: TestChain;
+	/** Enable BOLT 1 peer storage on this side. */
+	peerStorageEnabled?: boolean;
+	/** Recovery journal configuration on this side. */
+	recovery?: NonNullable<Parameters<typeof finalTestNode>[1]>['recovery'];
 }
 
 /** Two nodes over two wallets, each with a chain of its own, and the wire between them. */
@@ -246,7 +250,16 @@ export function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
 		};
 	const start = (i: 0 | 1): void => {
 		const { store: db, mnemonic, ordinary } = wallets[i];
-		const { host, auxiliary, rules, feeEstimator, peers, chain } = sides[i];
+		const {
+			host,
+			auxiliary,
+			rules,
+			feeEstimator,
+			peers,
+			chain,
+			peerStorageEnabled,
+			recovery
+		} = sides[i];
 		const release = wallets[i].release ?? sides[i].release;
 		if (rules) records().turnOnMainnetRules(db);
 		nodes[i] = finalTestNode(6, {
@@ -261,7 +274,9 @@ export function liveNodes(s: Scratch, sides: readonly ILifeSide[]): ILiveNodes {
 				finalChannelPeers: peers(wallets[1 - i].binding.nodeId)
 			}),
 			...(feeEstimator && { feeEstimator }),
-			...(release && { release })
+			...(release && { release }),
+			...(peerStorageEnabled !== undefined && { peerStorageEnabled }),
+			...(recovery && { recovery })
 		});
 		nodes[i].node.on('message:outbound', (_peer, type, payload): number =>
 			sent.push({ from: i, type, payload: Buffer.from(payload) })

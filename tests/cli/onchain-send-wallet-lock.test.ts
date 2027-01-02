@@ -27,6 +27,7 @@ import {
 
 import { BeignetNode } from '../../src/cli/beignet-node';
 import { ONCHAIN_SWEEPS_KEY } from '../../src/cli/onchain-sweep';
+import { WalletFundingProvider } from '../../src/lightning/wallet/wallet-funding-provider';
 import {
 	EAddressType,
 	EAvailableNetworks,
@@ -356,5 +357,72 @@ describe('CLI on-chain sends hold the wallet send lock (#1617, #1626, #1638)', f
 			'withSendLock session used after it settled'
 		);
 		expect(wallet.transaction.data).to.deep.equal(getDefaultSendTransaction());
+	});
+
+	it('an on-chain send alongside a v1 opening buildFundingTransaction completes without deadlocking', async () => {
+		sinon
+			.stub(electrumHelpers, 'broadcastTransaction')
+			.callsFake(async ({ rawTx }: { rawTx: string }) => ({
+				error: false,
+				data: BitcoinTransaction.fromHex(rawTx).getId()
+			}));
+
+		const fundingProvider = new WalletFundingProvider(wallet, {
+			finalOpeningCandidates: (): never[] => []
+		});
+		const node = Object.assign(Object.create(BeignetNode.prototype), {
+			wallet,
+			_onchainSendLock: Promise.resolve(),
+			_bootOpts: { assetConversion: true },
+			_fundingProvider: fundingProvider,
+			sqlite: () => ({
+				loadFinalSpliceWalletOutpoints: (): Set<string> => new Set<string>()
+			}),
+			walletFundingProvider: () => fundingProvider
+		}) as BeignetNode;
+
+		// Pause buildFundingTransaction inside runSelection(), right before wallet.send()
+		// acquires wallet.withSendLock, so sendOnchain races in for the send lock.
+		const inSelection = gate();
+		const resumeSelection = gate();
+		const origSend = wallet.send.bind(wallet);
+		let firstSend = true;
+		sinon
+			.stub(wallet, 'send')
+			.callsFake(async (opts: Parameters<Wallet['send']>[0]) => {
+				if (firstSend) {
+					firstSend = false;
+					inSelection.open();
+					await resumeSelection.opened;
+				}
+				return origSend(opts);
+			});
+
+		const opening = fundingProvider.buildFundingTransaction(
+			DIRECT_PAYEE,
+			20_000n,
+			2
+		);
+		await inSelection.opened;
+
+		const cliSend = node.sendOnchain(CLI_PAYEE, 10_000, 2);
+		// Let cliSend reach its lock acquisition before resuming the v1 opening.
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		resumeSelection.open();
+
+		const outcome = await Promise.race([
+			Promise.all([opening, cliSend]).then((v) => ({ ok: true as const, v })),
+			new Promise<{ ok: false }>((resolve) =>
+				setTimeout(() => resolve({ ok: false }), 3000)
+			)
+		]);
+		expect(
+			outcome.ok,
+			'sendOnchain deadlocked with buildFundingTransaction'
+		).to.equal(true);
+		if (!outcome.ok) return;
+		const [funded, sent] = outcome.v;
+		expect(pays(funded.txHex)).to.include(`${DIRECT_PAYEE}:20000`);
+		expect(pays(sent.hex)).to.include(`${CLI_PAYEE}:10000`);
 	});
 });
