@@ -240,6 +240,11 @@ property IFinalFundingReference.fundingTxHex: string
 property IFinalFundingReference.localFundingKeyIndex: number
 property IFinalFundingReference.localFundingPubkey: string
 property IFinalFundingReference.remoteFundingPubkey: string
+unexported interface IFinalHtlcLimits
+property IFinalHtlcLimits.channelReserveSats: string
+property IFinalHtlcLimits.htlcMinimumMsat: string
+property IFinalHtlcLimits.maxAcceptedHtlcs: number
+property IFinalHtlcLimits.maxHtlcValueInFlightMsat: string
 unexported interface IFinalOpeningCandidate
 property IFinalOpeningCandidate.channelId: string
 property IFinalOpeningCandidate.channelType: string
@@ -311,6 +316,9 @@ property IFinalSpliceIntent.localFundingPubkey: string
 property IFinalSpliceIntent.locktime: number
 property IFinalSpliceIntent.outputs: Array<{ value: string; script: string; }>
 property IFinalSpliceIntent.parent: IFinalFundingReference
+unexported interface IFinalUpdateLimits
+property IFinalUpdateLimits.local: IFinalHtlcLimits
+property IFinalUpdateLimits.remote: IFinalHtlcLimits
 unexported interface IFundingInput
 property IFundingInput.script?: Buffer
 property IFundingInput.txid: string
@@ -430,6 +438,11 @@ property ISerializedAuxiliaryState.remoteShutdownRecords?: SerializedCustomRecor
 property ISerializedAuxiliaryState.resolvedHtlcs?: [ string, { htlcId: string; direction: channel.HtlcDirection; paymentHash: string; auxiliaryAmount: string; customRecords?: SerializedCustomRecords; outcome: 'fulfilled' | 'failed'; preimageRevealed?: true; } ][]
 property ISerializedAuxiliaryState.revokedCommitments?: [ string, ISerializedAuxiliaryCommitment ][]
 property ISerializedAuxiliaryState.unrecordedCloseTxid?: string
+unexported interface ISerializedPaymentLeg
+property ISerializedPaymentLeg.channelId: string
+property ISerializedPaymentLeg.lost?: true
+property ISerializedPaymentLeg.msat: string
+property ISerializedPaymentLeg.units?: { assetId: string; units: string; }[]
 unexported interface ISpliceSignatureRequest
 property ISpliceSignatureRequest.candidate: IFinalSpliceCandidate
 property ISpliceSignatureRequest.intent: IFinalSpliceIntent
@@ -493,7 +506,7 @@ property ParentView.stateNumber: bigint
 property ParentView.walletGeneration: 4 | 5
 unexported type PeerState = 'disconnected' | 'connecting' | 'handshaking' | 'init' | 'ready' | 'closing'
 unexported type Prevouts = { scripts: Buffer[]; values: bigint[]; }
-unexported const SURFACES: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "finalProviderRequired:v1", "proveBlocks:v1", "mainnetFinalWallets:v1", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]
+unexported const SURFACES: readonly [ "valueIncomingHtlc:three-outcome", "sendPaymentToRoute:assetPayment", "sendPaymentToRoute:toItself", "getAuxiliaryPaymentHtlcs", "onHtlcResolved:htlcId", "queryAuxiliaryRoute", "fundAuxiliaryChannel:unsigned", "onFundingSigned", "abandonAuxiliaryOpen", "IChannelInfo.auxiliary", "setAuxiliaryPaymentGate", "getChannelMonitorState", "IPaymentInfo.auxiliary", "IPaymentInfo.auxiliaryValueMsat", "IInvoiceInfo.auxiliary", "IAuxiliaryChannelInfo.undeliveredOutcomes", "onHtlcResolved:never-sent", "getFixedOutputFeeStatus", "IPaymentInfo.unresolved", "IHoldInvoiceStateEvent.auxiliary", "prepareForward", "getFixedOutputFeeStatus:splitCoins", "getFixedOutputFeeStatus:reserve", "requireFeeCoinsToSettle", "onForwardLegResolved:quote", "IForwardingEvent.auxiliary", "setAuxiliaryForwardGate", "receiveInParts", "sendInParts", "createInvoice:assetInvoice", "finalProviderRequired:v1", "proveBlocks:v1", "mainnetFinalWallets:v1", "claimCoins", "dualFunding:v1", "assetSplice:v1", "assetSpliceRecovery:v1", "assetSplicePayments:v1", "assetConversion:v1" ]
 unexported type SeedDerivedNodeConfigKey = 'nodePrivateKey' | 'channelBasepoints' | 'perCommitmentSeed' | 'fundingPrivkey' | 'htlcBasepointSecret' | 'revocationBasepointSecret' | 'paymentBasepointSecret' | 'delayedPaymentBasepointSecret'
 unexported type SerializedCustomRecords = [ string, string ][]
 unexported type SpliceWait = 'server' | 'wallet' | 'peer'
@@ -1474,7 +1487,7 @@ function chain.signP2wpkhInput(tx: bitcoinjs-lib#Transaction, inputIndex: number
 function chain.signSweepInput(tx: bitcoinjs-lib#Transaction, inputIndex: number, witnessScript: Buffer, value: number, privateKey: Buffer, sighashType?: number): Buffer
 function chain.sweepVbytes(witness: readonly Buffer[], destinationScript: Buffer): number
 namespace channel
-const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; readonly surfaces: readonly ("getFixedOutputFeeStatus" | "queryAuxiliaryRoute" | "getAuxiliaryPaymentHtlcs" | "valueIncomingHtlc:three-outcome" | "sendPaymentToRoute:assetPayment" | "onHtlcResolved:htlcId" | "fundAuxiliaryChannel:unsigned" | "onFundingSigned" | "abandonAuxiliaryOpen" | "IChannelInfo.auxiliary" | "setAuxiliaryPaymentGate" | "getChannelMonitorState" | "IPaymentInfo.auxiliary" | "IPaymentInfo.auxiliaryValueMsat" | "IInvoiceInfo.auxiliary" | "IAuxiliaryChannelInfo.undeliveredOutcomes" | "onHtlcResolved:never-sent" | "IPaymentInfo.unresolved" | "IHoldInvoiceStateEvent.auxiliary" | "prepareForward" | "getFixedOutputFeeStatus:splitCoins" | "getFixedOutputFeeStatus:reserve" | "requireFeeCoinsToSettle" | "onForwardLegResolved:quote" | "IForwardingEvent.auxiliary" | "setAuxiliaryForwardGate" | "receiveInParts" | "sendInParts" | "createInvoice:assetInvoice" | "finalProviderRequired:v1" | "proveBlocks:v1" | "mainnetFinalWallets:v1" | "dualFunding:v1" | "assetSplice:v1" | "assetSpliceRecovery:v1" | "assetSplicePayments:v1" | "assetConversion:v1")[]; declared: readonly [ "assetClose:v1" ]; }>
+const channel.AUXILIARY_CHANNELS_API: Readonly<{ version: 1; readonly surfaces: readonly ("getFixedOutputFeeStatus" | "queryAuxiliaryRoute" | "getAuxiliaryPaymentHtlcs" | "valueIncomingHtlc:three-outcome" | "sendPaymentToRoute:assetPayment" | "sendPaymentToRoute:toItself" | "onHtlcResolved:htlcId" | "fundAuxiliaryChannel:unsigned" | "onFundingSigned" | "abandonAuxiliaryOpen" | "IChannelInfo.auxiliary" | "setAuxiliaryPaymentGate" | "getChannelMonitorState" | "IPaymentInfo.auxiliary" | "IPaymentInfo.auxiliaryValueMsat" | "IInvoiceInfo.auxiliary" | "IAuxiliaryChannelInfo.undeliveredOutcomes" | "onHtlcResolved:never-sent" | "IPaymentInfo.unresolved" | "IHoldInvoiceStateEvent.auxiliary" | "prepareForward" | "getFixedOutputFeeStatus:splitCoins" | "getFixedOutputFeeStatus:reserve" | "requireFeeCoinsToSettle" | "onForwardLegResolved:quote" | "IForwardingEvent.auxiliary" | "setAuxiliaryForwardGate" | "receiveInParts" | "sendInParts" | "createInvoice:assetInvoice" | "finalProviderRequired:v1" | "proveBlocks:v1" | "mainnetFinalWallets:v1" | "claimCoins" | "dualFunding:v1" | "assetSplice:v1" | "assetSpliceRecovery:v1" | "assetSplicePayments:v1" | "assetConversion:v1")[]; declared: readonly [ "assetClose:v1" ]; }>
 const channel.AUXILIARY_CHANNEL_DUST_LIMIT = 354n
 const channel.AUXILIARY_CLOSE_ASSET_OUTPUT_MINIMUM = 330n
 type channel.AssetOpenPair<T> = readonly [ initiator: T, acceptor: T ]
@@ -1938,6 +1951,7 @@ method channel.ChannelManager.finalSpliceDust(id: string): bigint
 method channel.ChannelManager.finalSpliceParent(id: string, txid: string): IFinalFundingReference | undefined
 method channel.ChannelManager.finalSpliceQuiescent(id: string): boolean
 method channel.ChannelManager.finalSpliceRoom(channelId: Buffer): bigint | undefined
+method channel.ChannelManager.finalUpdateLimits(id: Buffer): IFinalUpdateLimits | undefined
 method channel.ChannelManager.finalUpdateStatus(id: string, marked?: boolean): ReturnType<beignet/lightning/sqlite#SqliteStorage['loadFinalUpdateStatus']>
 method channel.ChannelManager.fixedOutputFeeNeed(): { spends: number; revoked: number; }
 method channel.ChannelManager.fixedOutputFeesWaiting(): boolean
@@ -1947,7 +1961,7 @@ method channel.ChannelManager.forgetPreimage(paymentHash: Buffer, held: Readonly
 method channel.ChannelManager.forgetUnsentSplice(channelId: Buffer, reason: string): channel.ChannelResult
 method channel.ChannelManager.forwardAsked(channelId: Buffer, htlcId: bigint): boolean
 method channel.ChannelManager.forwardRowOwed(channelId: Buffer, htlcId: bigint): storage.ForwardingRow | 'written' | undefined
-method channel.ChannelManager.fulfillHtlc(channelId: Buffer, htlcId: bigint, preimage: Buffer): channel.ChannelResult
+method channel.ChannelManager.fulfillHtlc(channelId: Buffer, htlcId: bigint, preimage: Buffer, apart?: boolean): channel.ChannelResult
 method channel.ChannelManager.fundingConflictExit(channelId: Buffer): { exit: 'earlier-funding-close'; } | { exit: 'none'; blockedBy: string; } | null
 method channel.ChannelManager.fundingLineageSpend(idHex: string, spent: { txid: string; outputIndex: number; }, spendingTxid: string): boolean
 method channel.ChannelManager.getAuxiliaryHtlcMode(peerPubkey: string): 'fixed' | 'legacy'
@@ -2010,7 +2024,7 @@ method channel.ChannelManager.observeConversionFunding(id: string, txid: string,
 method channel.ChannelManager.observeConversionSpend(idHex: string, spendingTx: bitcoinjs-lib#Transaction, _height: number): boolean
 method channel.ChannelManager.observeFinalFunding(id: string, txid: string, height: number | undefined, parentAtDepth: boolean): void
 method channel.ChannelManager.offerHeldSplice(channelId: Buffer, spliceTxidDisplayHex: string): boolean
-method channel.ChannelManager.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, beforeNegotiate?: (temporaryChannelId: Buffer) => void, opts?: { trusted?: boolean; auxiliary?: channel.IAuxiliaryFundingDescriptor; }): channel.Channel
+method channel.ChannelManager.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, beforeNegotiate?: (temporaryChannelId: Buffer) => void, opts?: { trusted?: boolean; auxiliary?: channel.IAuxiliaryFundingDescriptor; announce?: boolean; }): channel.Channel
 method channel.ChannelManager.openZeroConfChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint): channel.Channel | null
 method channel.ChannelManager.owesAuxiliaryRemoval(channelId: Buffer, htlcId: bigint): boolean
 method channel.ChannelManager.peerNegotiatedFforConcurrent(peerPubkey: string): boolean
@@ -2684,6 +2698,7 @@ property channel.IAuxiliaryChannelConfig.allowRevokedChildCustody?: boolean
 method channel.IAuxiliaryChannelConfig.beforeAccept?(channel: channel.Channel, peerPubkey: string): Promise<void>
 method channel.IAuxiliaryChannelConfig.beforeFundingCreated?(channel: channel.Channel, peerPubkey: string): Promise<void>
 method channel.IAuxiliaryChannelConfig.canRestore?(channels: readonly channel.IAuxiliaryRestoredChannel[]): boolean
+method channel.IAuxiliaryChannelConfig.claimCoins?(): channel.IClaimCoins | undefined
 property channel.IAuxiliaryChannelConfig.dualFunding?: channel.IAuxiliaryDualFunding
 property channel.IAuxiliaryChannelConfig.initCustomRecords?: message.CustomRecords
 property channel.IAuxiliaryChannelConfig.maxHtlcs?: number
@@ -3243,6 +3258,9 @@ property channel.IChannelState.v2PreviousAttempts?: channel.IV2InFlight[]
 property channel.IChannelState.watchtowerBackupsOwed?: Array<{ perCommitmentSecret: Buffer; tx: Buffer; }>
 property channel.IChannelState.watchtowerRemoteCommitmentTxs?: Map<string, Buffer[]>
 property channel.IChannelState.zeroConfEnabled: boolean
+interface channel.IClaimCoins
+property channel.IClaimCoins.count: number
+property channel.IClaimCoins.mostSatoshis: bigint
 interface channel.ICommitmentKeys
 property channel.ICommitmentKeys.localDelayedPubkey: Buffer
 property channel.ICommitmentKeys.localHtlcPubkey: Buffer
@@ -6857,7 +6875,7 @@ constructor node.AuxiliaryPaymentError(code: node.AuxiliaryPaymentErrorCode, cha
 readonly property node.AuxiliaryPaymentError.channelId: string
 readonly property node.AuxiliaryPaymentError.reason?: string
 type node.AuxiliaryPaymentErrorCode = 'ASSET_PAYMENT_INVALID' | 'ASSET_PAYMENT_CHANNEL_MISMATCH' | 'ASSET_PAYMENT_ROUTE_REQUIRED' | 'ASSET_PAYMENT_UNSUPPORTED' | 'ASSET_PAYMENT_CIRCUIT_CHANGED' | 'ASSET_PAYMENT_NOT_RECORDED' | 'ASSET_CHANNEL_NEEDS_ASSET_PAYMENT' | 'ASSET_PAYMENT_REFUSED' | 'ASSET_OUTCOMES_UNDELIVERED' | 'ASSET_HTLC_LIMIT_REACHED' | 'ASSET_HTLC_NOT_ADMITTED'
-type node.AuxiliaryPaymentGate = (payment: { paymentHash: Buffer; channelId: Buffer; amountMsat: bigint; wireAmountMsat: bigint; routeAmountMsat: bigint; totalMsat?: bigint; htlcId?: bigint; }) => string | node.IAuxiliaryPaymentRefusal | undefined
+type node.AuxiliaryPaymentGate = (payment: { paymentHash: Buffer; channelId: Buffer; amountMsat: bigint; wireAmountMsat: bigint; routeAmountMsat: bigint; totalMsat?: bigint; htlcId?: bigint; toItself?: true; }) => string | node.IAuxiliaryPaymentRefusal | undefined
 class node.AuxiliaryProviderRequiredError extends beignet#CodedError<'AUXILIARY_PROVIDER_REQUIRED'>
 constructor node.AuxiliaryProviderRequiredError(channelIds: readonly string[], opts?: { unreadable?: ReadonlyMap<string, string>; configured?: boolean; paymentsUndeclared?: boolean; })
 readonly property node.AuxiliaryProviderRequiredError.channelIds: readonly string[]
@@ -7420,6 +7438,7 @@ property node.IPaymentInfo.direction: node.PaymentDirection
 property node.IPaymentInfo.failureCode?: number
 property node.IPaymentInfo.failureReason?: string
 property node.IPaymentInfo.failureSourceIndex?: number
+property node.IPaymentInfo.itself?: node.IPaymentItself
 property node.IPaymentInfo.maxCltvExpiryHeight?: number
 property node.IPaymentInfo.metadata?: Record<string, string>
 property node.IPaymentInfo.payAll?: node.IPayAllPayment
@@ -7433,6 +7452,17 @@ property node.IPaymentInfo.settledHtlcs?: string[]
 property node.IPaymentInfo.sharedSecrets?: Buffer[]
 property node.IPaymentInfo.status: node.PaymentStatus
 property node.IPaymentInfo.unresolved?: node.IPaymentUnresolved
+interface node.IPaymentItself
+property node.IPaymentItself.due?: { preimage: Buffer; units: boolean; }
+property node.IPaymentItself.failed?: 'out' | 'in'
+property node.IPaymentItself.feeMsat: bigint
+property node.IPaymentItself.in?: node.IPaymentLeg
+property node.IPaymentItself.out: node.IPaymentLeg
+interface node.IPaymentLeg
+property node.IPaymentLeg.channelId: string
+property node.IPaymentLeg.lost?: true
+property node.IPaymentLeg.msat: bigint
+property node.IPaymentLeg.units?: { assetId: string; units: bigint; }[]
 interface node.IPaymentPart
 property node.IPaymentPart.amountMsat: bigint
 property node.IPaymentPart.channelId: Buffer
@@ -7510,6 +7540,7 @@ property node.ISendPaymentOptions.metadata?: Record<string, string>
 property node.ISendPaymentOptions.policyOverrides?: Map<string, gossip.IChannelUpdateMessage>
 interface node.ISendToRouteOptions
 property node.ISendToRouteOptions.assetPayment?: channel.IAuxiliaryPayment
+property node.ISendToRouteOptions.toItself?: boolean
 interface node.ISpliceRefusal
 property node.ISpliceRefusal.code: node.SpliceRefusalCode
 property node.ISpliceRefusal.error: string
@@ -7520,6 +7551,7 @@ property node.ISponsorCoinRule.coinSatoshis: bigint
 property node.ISponsorCoinRule.held: ReadonlySet<string>
 property node.ISponsorCoinRule.owed?: () => ReadonlySet<string>
 property node.ISponsorCoinRule.spends: number
+property node.ISponsorCoinRule.toCome?: channel.IClaimCoins
 interface node.IStructuredLog
 property node.IStructuredLog.action: string
 property node.IStructuredLog.category: 'payment' | 'channel' | 'htlc' | 'fee' | 'peer' | 'chain' | 'watchtower' | 'splice' | 'error'
@@ -7726,8 +7758,8 @@ method node.LightningNode.loadRapidGossipSnapshot(data: Buffer): gossip.IRapidGo
 method node.LightningNode.loadRapidGossipSnapshotAsync(data: Buffer, opts?: { cancelled?: () => boolean; onSlice?: (ms: number) => void; }): Promise<gossip.IRapidGossipResult>
 method node.LightningNode.mintDirectFundingRequest(opts: { host?: string; port?: number; amountSat?: bigint; ttlMs?: number; liquidityPeer?: string; liquidityHost?: string; liquidityPort?: number; liquidityIroh?: directFunding.IDfIrohAddress | null; }): { record: directFunding.IDfRequestRecord; request: string; expiresAt: number; }
 method node.LightningNode.openAuxiliaryChannel(peerPubkey: string, fundingSatoshis: bigint, descriptor: channel.IAuxiliaryFundingDescriptor, pushMsat?: bigint): channel.Channel
-method node.LightningNode.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, satsPerVbyte?: number, fundMax?: boolean, trusted?: boolean): channel.Channel
-method node.LightningNode.openChannelV2(peerPubkey: string, params: { fundingSatoshis: bigint; finalTaproot?: boolean; dualFundedAssets?: boolean; fundingFeeratePerkw?: number; commitmentFeeratePerkw?: number; locktime?: number; requestFunds?: message.IRequestFunds; maxLeaseRates?: gossip.ILeaseRates; channelType?: Buffer; fundMax?: boolean; trusted?: boolean; fundingUtxos?: { utxos: Array<{ txid: string; vout: number; }>; allowTopUp?: boolean; }; contribution?: { inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }; }): channel.Channel
+method node.LightningNode.openChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint, satsPerVbyte?: number, fundMax?: boolean, trusted?: boolean, announce?: boolean): channel.Channel
+method node.LightningNode.openChannelV2(peerPubkey: string, params: { fundingSatoshis: bigint; finalTaproot?: boolean; dualFundedAssets?: boolean; fundingFeeratePerkw?: number; commitmentFeeratePerkw?: number; locktime?: number; requestFunds?: message.IRequestFunds; maxLeaseRates?: gossip.ILeaseRates; channelType?: Buffer; fundMax?: boolean; trusted?: boolean; announce?: boolean; fundingUtxos?: { utxos: Array<{ txid: string; vout: number; }>; allowTopUp?: boolean; }; contribution?: { inputs: channel.ISpliceWalletInput[]; changeScript: Buffer; }; }): channel.Channel
 method node.LightningNode.openZeroConfChannel(peerPubkey: string, fundingSatoshis: bigint, pushMsat?: bigint): channel.Channel
 method node.LightningNode.openZeroConfChannelAndWait(peerPubkey: string, fundingSatoshis: bigint, timeoutMs?: number): Promise<Buffer>
 method node.LightningNode.payBolt12Invoice(invoice: offer.IBolt12Invoice, excludedChannels?: Set<string>, maxFeeMsat?: bigint, policyOverrides?: gossip.TPolicyOverrides): node.IPaymentInfo
@@ -7751,7 +7783,7 @@ method node.LightningNode.quoteDualFundingMaxOpen(satsPerVbyte: number): { feera
 method node.LightningNode.quotePayAll(invoiceStr: string, maxFeeMsat: bigint): node.IPayAllQuote
 method node.LightningNode.rbfOpenChannelV2(channelId: Buffer, fundingFeeratePerkw: number, locktime?: number, fundingSatoshis?: bigint): { ok: boolean; error?: string; }
 method node.LightningNode.rebalanceBudgetSatsPerDay(budgetSatsPerDay?: number): number
-method node.LightningNode.rebalanceChannel(options: { fromChannelId: Buffer; toChannelId: Buffer; amountSats: bigint; maxFeeSats: bigint; timeoutMs?: number; }): Promise<node.IRebalanceResult>
+method node.LightningNode.rebalanceChannel(options: { fromChannelId: Buffer; toChannelId: Buffer; amountSats: bigint; maxFeeSats: bigint; timeoutMs?: number; onPaymentHash?: (paymentHash: Buffer) => void; }): Promise<node.IRebalanceResult>
 method node.LightningNode.rebroadcastClose(channelId: Buffer): Promise<{ ok: boolean; error?: string; txid?: string; broadcastOk?: boolean; }>
 method node.LightningNode.recoverFallbackFunds(opts?: { feeRatePerVbyte?: number; }): Promise<{ txid: string; amountSat: number; inputCount: number; } | null>
 method node.LightningNode.recoverFromStaticChannelBackup(entries: backup.IScbChannelEntry[]): Promise<{ recovering: string[]; skipped: Array<{ channelId: string; reason: string; }>; }>
@@ -7869,6 +7901,7 @@ property node.LightningNodeEvents.'payment:async-wake': (paymentHash: Buffer | u
 property node.LightningNodeEvents.'payment:failed': (payment: node.IPaymentInfo) => void
 property node.LightningNodeEvents.'payment:held-notice': (data: { lspNodeId: Buffer; notice: asyncPayments.IHeldForwardNotice; }) => void
 property node.LightningNodeEvents.'payment:htlc-resolved': (event: node.IPaymentHtlcResolvedEvent) => void
+property node.LightningNodeEvents.'payment:itself': (payment: node.IPaymentInfo) => void
 property node.LightningNodeEvents.'payment:preimage': (event: node.IPaymentPreimageEvent) => void
 property node.LightningNodeEvents.'payment:received': (payment: node.IPaymentInfo) => void
 property node.LightningNodeEvents.'payment:sent': (payment: node.IPaymentInfo) => void
@@ -10020,6 +10053,7 @@ property storage.ISerializedPaymentInfo.direction: string
 property storage.ISerializedPaymentInfo.failureCode?: number
 property storage.ISerializedPaymentInfo.failureReason?: string
 property storage.ISerializedPaymentInfo.failureSourceIndex?: number
+property storage.ISerializedPaymentInfo.itself?: storage.ISerializedPaymentItself & { due?: { preimage: string; units: boolean; }; }
 property storage.ISerializedPaymentInfo.maxCltvExpiryHeight?: number
 property storage.ISerializedPaymentInfo.metadata?: Record<string, string>
 property storage.ISerializedPaymentInfo.payAll?: { debitMsat: string; maxFeeMsat: string; deliveredMsat: string; feeMsat: string; remainderMsat: string; }
@@ -10032,6 +10066,11 @@ property storage.ISerializedPaymentInfo.settledHtlcs?: string[]
 property storage.ISerializedPaymentInfo.sharedSecrets?: string[]
 property storage.ISerializedPaymentInfo.status: string
 property storage.ISerializedPaymentInfo.unresolved?: { code: string; channelIds: string[]; }
+interface storage.ISerializedPaymentItself
+property storage.ISerializedPaymentItself.failed?: 'out' | 'in'
+property storage.ISerializedPaymentItself.feeMsat: string
+property storage.ISerializedPaymentItself.in?: ISerializedPaymentLeg
+property storage.ISerializedPaymentItself.out: ISerializedPaymentLeg
 interface storage.ISerializedShaChainEntry
 property storage.ISerializedShaChainEntry.index: string
 property storage.ISerializedShaChainEntry.secret: string
@@ -10373,6 +10412,7 @@ function storage.serializeHtlcEntry(key: string, e: channel.IHtlcEntry): storage
 function storage.serializeHtlcSnapshotEntries(entries: channel.IHtlcSnapshotEntry[]): storage.ISerializedHtlcSnapshot['htlcs']
 function storage.serializeInvoiceInfo(invoice: node.IInvoiceInfo): storage.ISerializedInvoiceInfo
 function storage.serializePaymentInfo(p: node.IPaymentInfo): storage.ISerializedPaymentInfo
+function storage.serializePaymentItself(itself: node.IPaymentItself): storage.ISerializedPaymentItself
 function storage.serializeShaChainEntries(store: keys.ShaChainStore): { entries: storage.ISerializedShaChainEntry[]; knownCount: string; }
 function storage.serializeSpliceInFlight(f: channel.ISpliceInFlight): storage.ISerializedSpliceInFlight
 function storage.serializeV2InFlight(f: channel.IV2InFlight): storage.ISerializedV2InFlight
@@ -11545,6 +11585,7 @@ class wallet.WalletFundingProvider implements node.IFundingProvider
 constructor wallet.WalletFundingProvider(wallet: wallet.IWalletLike, options?: { fixedOutputFees?: wallet.IFixedOutputFeePolicy; finalOpeningCandidates?: () => IFinalOpeningCandidate[]; finalSpliceOutpoints?: (options?: { tolerant?: boolean; }) => ReadonlySet<string>; fixedOutputFeeRefusal?: wallet.FixedOutputFeeError; })
 method wallet.WalletFundingProvider.broadcastTransaction(txHex: string): Promise<string>
 method wallet.WalletFundingProvider.buildFundingTransaction(address: string, amountSats: bigint, satsPerByte?: number, max?: boolean): Promise<{ txHex: string; txid: Buffer; outputIndex: number; }>
+method wallet.WalletFundingProvider.claimCoins(): ReadonlySet<string>
 method wallet.WalletFundingProvider.forgetPledge(txid: string, vout: number): void
 method wallet.WalletFundingProvider.freezeHeldSponsorCoins(): Promise<void>
 method wallet.WalletFundingProvider.getFixedOutputFeeActionIds(channelId: Buffer): readonly string[]
@@ -11559,6 +11600,7 @@ method wallet.WalletFundingProvider.quoteSpliceIn(feeratePerKw: number, taprootS
 method wallet.WalletFundingProvider.releaseFixedOutputFeeCoins(): Promise<boolean>
 method wallet.WalletFundingProvider.releaseInputPledges(outpoints: Array<{ txid: string; vout: number; }>, lost?: true): Promise<void>
 method wallet.WalletFundingProvider.releaseUnfinishedPledges(owed: () => ReadonlySet<string>): Promise<boolean>
+method wallet.WalletFundingProvider.renewClaimCoins(): Promise<void>
 method wallet.WalletFundingProvider.renewFinalOpeningPledges(): Promise<void>
 method wallet.WalletFundingProvider.resolveFinalOpeningInputs(candidate: IFinalOpeningCandidate, terms?: IFinalOpeningTerms): Promise<FinalFundingWitnessSigner>
 method wallet.WalletFundingProvider.resolveFinalSpliceInputs(request: ISpliceSignatureRequest): Promise<FinalFundingWitnessSigner>

@@ -132,6 +132,8 @@ export interface IExistingNodes extends ILiveNodes {
 	meet(): Promise<void>;
 	/** Side 0 opens a plain final channel of `sats` beside the other one. Returns its id. */
 	openFinal(sats: number): Promise<string>;
+	/** Side 0 opens an ordinary channel beside the other one. Returns its id. */
+	openOrdinary(): Promise<string>;
 }
 
 export interface IPaid {
@@ -161,9 +163,12 @@ export async function existingNodes(
 ): Promise<IExistingNodes> {
 	const coin = coinOf(9, ORDINARY_FUNDING + 10_000);
 	const beside = coinOf(10, 1_000_000);
+	/** What the ordinary channels are funded with, one after the other. */
+	const coins = [coin, coinOf(11, ORDINARY_FUNDING + 10_000)];
 	const chain = new TestChain();
 	chain.witnessScriptsOnTrust = true;
 	chain.seed(beside);
+	chain.seed(coins[1]);
 	const wallets: [IExistingWallet, IExistingWallet] = [
 		existingWallet(s),
 		existingWallet(s)
@@ -179,16 +184,17 @@ export async function existingNodes(
 					address,
 					sats
 				): Promise<{ txHex: string; txid: Buffer; outputIndex: number }> => {
+					const spent = coins.shift()!;
 					const tx = new Transaction();
 					tx.version = 2;
-					tx.addInput(coin.getHash(), 0);
+					tx.addInput(spent.getHash(), 0);
 					tx.addOutput(
 						addresses.toOutputScript(address, networks.regtest),
 						Number(sats)
 					);
 					const [witness] = walletSigner(KEY, 0, [])(tx, [0], {
 						scripts: [SCRIPT],
-						values: [BigInt(coin.outs[0].value)]
+						values: [BigInt(spent.outs[0].value)]
 					});
 					tx.setWitness(0, witness);
 					return { txHex: tx.toHex(), txid: tx.getHash(), outputIndex: 0 };
@@ -306,13 +312,26 @@ export async function existingNodes(
 				'channel_ready messages'
 			).to.have.length(2);
 			return channelOf(live);
+		},
+		async openOrdinary(): Promise<string> {
+			const ids = (): string[] =>
+				live.nodes[0].node
+					.listChannels()
+					.map((c): string => c.channelId.toString('hex'));
+			const before = ids();
+			await fund();
+			await nodes.mine(7);
+			return ids().find((id): boolean => !before.includes(id))!;
 		}
 	};
-	live.nodes[0].node.openChannel(
-		live.nodes[1].node.getNodeId(),
-		BigInt(ORDINARY_FUNDING)
-	);
-	await live.pump((): boolean => chain.mempool.size > 0);
+	const fund = async (): Promise<void> => {
+		live.nodes[0].node.openChannel(
+			live.nodes[1].node.getNodeId(),
+			BigInt(ORDINARY_FUNDING)
+		);
+		await live.pump((): boolean => chain.mempool.size > 0);
+	};
+	await fund();
 	for (const { node } of live.nodes) await node.startChainWatcher();
 	await nodes.mine(7);
 	const [channel] = live.nodes[0].node.listChannels();

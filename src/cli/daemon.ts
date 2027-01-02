@@ -488,6 +488,8 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	DUPLICATE_PAYMENT: 409,
 	NOT_BOOSTABLE: 409,
 	NOTHING_TO_CONSOLIDATE: 409,
+	// What is free does not pay for it, and the coins kept for claims would.
+	SPONSOR_COINS_RESERVED: 409,
 	NODE_DESTROYED: 409,
 	FUNDING_PROVIDER_REQUIRED: 409,
 	// A splice the node would not start: the channel is in the wrong state, the
@@ -723,6 +725,7 @@ export function getRelayedEvents(
 	const events: Array<keyof BeignetNodeEvents> = [
 		'payment:received',
 		'payment:sent',
+		'payment:itself',
 		'payment:failed',
 		'invoice:settled',
 		// Hold invoice lifecycle (issue #746). Always on: per-part acceptance
@@ -2102,17 +2105,24 @@ async function bootDaemon(
 		},
 
 		'POST /channel/open': (body) => {
-			const { pubkey, amountSats, pushSats, satsPerVbyte, max } = body as {
-				pubkey: string;
-				amountSats: number;
-				pushSats?: number;
-				satsPerVbyte?: number;
-				max?: boolean;
-			};
+			const { pubkey, amountSats, pushSats, satsPerVbyte, max, announce } =
+				body as {
+					pubkey: string;
+					amountSats: number;
+					pushSats?: number;
+					satsPerVbyte?: number;
+					max?: boolean;
+					announce?: boolean;
+				};
 			if (!pubkey || amountSats === undefined)
 				return failure('INVALID_PARAMS', 'pubkey and amountSats required');
 			return success(
-				node.openChannel(pubkey, amountSats, { pushSats, satsPerVbyte, max })
+				node.openChannel(pubkey, amountSats, {
+					pushSats,
+					satsPerVbyte,
+					max,
+					announce
+				})
 			);
 		},
 		'POST /channel/close-quote': async (body) => {
@@ -2373,7 +2383,8 @@ async function bootDaemon(
 				pushSats,
 				satsPerVbyte,
 				max,
-				trusted
+				trusted,
+				announce
 			} = body as {
 				pubkey: string;
 				host: string;
@@ -2383,6 +2394,7 @@ async function bootDaemon(
 				satsPerVbyte?: number;
 				max?: boolean;
 				trusted?: boolean;
+				announce?: boolean;
 			};
 			if (!pubkey || !peerHost || !peerPort || amountSats === undefined) {
 				return failure(
@@ -2396,7 +2408,7 @@ async function bootDaemon(
 					peerHost,
 					peerPort,
 					amountSats,
-					{ pushSats, satsPerVbyte, max, trusted }
+					{ pushSats, satsPerVbyte, max, trusted, announce }
 				)
 			);
 		},
@@ -2968,18 +2980,20 @@ async function bootDaemon(
 			return success(node.decodeOfferString(offer));
 		},
 		'POST /channel/open-and-wait': async (body) => {
-			const { pubkey, amountSats, pushSats, timeoutMs } = body as {
+			const { pubkey, amountSats, pushSats, timeoutMs, announce } = body as {
 				pubkey: string;
 				amountSats: number;
 				pushSats?: number;
 				timeoutMs?: number;
+				announce?: boolean;
 			};
 			if (!pubkey || amountSats === undefined)
 				return failure('INVALID_PARAMS', 'pubkey and amountSats required');
 			return success(
 				await node.openChannelAndWait(pubkey, amountSats, {
 					pushSats,
-					timeoutMs
+					timeoutMs,
+					announce
 				})
 			);
 		},

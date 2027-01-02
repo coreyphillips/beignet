@@ -110,7 +110,10 @@ import { v2ReserveWeKeep, v2ReserveWeEnforce } from './htlc-policy';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ForwardingRow } from '../storage/types';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
-import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
+import {
+	FinalUpdateDataLossError,
+	type IFinalUpdateLimits
+} from '../storage/final-channel-updates';
 import { finalDataLoss, finalUnproven } from '../storage/final-data-loss';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import {
@@ -3959,11 +3962,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			}
 	}
 
-	finalRemoteHtlcMinimum(id: Buffer): bigint {
-		const session = this.config.finalOpening?.storage.loadFinalOpeningSession(
+	/** What each side of a final channel takes of the other's payments. */
+	finalUpdateLimits(id: Buffer): IFinalUpdateLimits | undefined {
+		return this.config.finalOpening?.storage.loadFinalOpeningSession(
 			id.toString('hex')
-		);
-		return BigInt(session?.updateLimits?.remote.htlcMinimumMsat ?? '0');
+		)?.updateLimits;
+	}
+
+	finalRemoteHtlcMinimum(id: Buffer): bigint {
+		return BigInt(this.finalUpdateLimits(id)?.remote.htlcMinimumMsat ?? '0');
 	}
 
 	finalOfferedHtlc(
@@ -4642,7 +4649,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		fundingSatoshis: bigint,
 		pushMsat?: bigint,
 		beforeNegotiate?: (temporaryChannelId: Buffer) => void,
-		opts?: { trusted?: boolean; auxiliary?: IAuxiliaryFundingDescriptor }
+		opts?: {
+			trusted?: boolean;
+			auxiliary?: IAuxiliaryFundingDescriptor;
+			/** `false`: the channel is not announced. */
+			announce?: boolean;
+		}
 	): Channel {
 		peerPubkey = normalizeHexPubkey(peerPubkey);
 		// Verify peer is connected before creating channel state
@@ -4697,6 +4709,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			state.trustedPeer = true;
 			state.minimumDepth = 0;
 		}
+		if (opts?.announce === false) state.announceChannel = false;
 
 		const signer = this.makeSigner(
 			chKeys.channelIndex,
@@ -5451,12 +5464,16 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	}
 
 	/**
-	 * Fulfill an HTLC on a channel.
+	 * Fulfill an HTLC on a channel. With `apart` it pays this node itself
+	 * (`IPaymentItself.due`) over an asset channel, whose host can refuse it: the
+	 * chain monitors then learn the preimage once the channel has taken the
+	 * fulfil, and still before that is written or sent.
 	 */
 	fulfillHtlc(
 		channelId: Buffer,
 		htlcId: bigint,
-		preimage: Buffer
+		preimage: Buffer,
+		apart = false
 	): ChannelResult {
 		const idHex = channelId.toString('hex');
 		const channel = this.channels.get(idHex);
@@ -5502,7 +5519,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		// (preimage learned but never wired to the monitor → on-chain loss)
 		// structurally impossible rather than relying on every caller.
 		const preimageHash = sha256(preimage);
-		this.recordPreimage(preimageHash, preimage);
+		if (!apart) this.recordPreimage(preimageHash, preimage);
 
 		// BOLT 2 quiescence: no update messages after stfu (issue 430). The
 		// preimage is already with the monitors (above); the wire half waits.
@@ -5517,6 +5534,8 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		}
 
 		const actions = channel.fulfillHtlc(htlcId, preimage);
+		if (apart && this.resultFromActions(actions).ok)
+			this.recordPreimage(preimageHash, preimage);
 		const progress = newDispatchProgress();
 		this.processActions(peerPubkey, channel, actions, progress);
 

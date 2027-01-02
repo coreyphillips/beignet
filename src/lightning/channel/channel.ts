@@ -2095,12 +2095,14 @@ export class Channel {
 				this._state.localBasepoints.delayedPaymentBasepoint,
 			htlcBasepoint: this._state.localBasepoints.htlcBasepoint,
 			firstPerCommitmentPoint: firstPoint,
-			// announce_channel bit. Simple taproot channels MUST be unannounced —
+			// announce_channel bit, off where the caller asked for a channel that
+			// is not announced. Simple taproot channels MUST be unannounced:
 			// LND rejects a public taproot channel ("taproot channel type for public
 			// channel"), so force the private flag for taproot. Same for zero-conf:
 			// BOLT 2 forbids a channel_type containing option_scid_alias when
 			// announce_channel is set.
-			channelFlags: preferTaproot || zeroConf ? 0x00 : 0x01,
+			channelFlags:
+				preferTaproot || zeroConf || !this._state.announceChannel ? 0x00 : 0x01,
 			channelType
 		};
 

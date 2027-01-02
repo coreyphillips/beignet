@@ -244,3 +244,55 @@ describe('Pay-all debit-aware routing', () => {
 		}
 	});
 });
+
+describe('The way that an invoice names', () => {
+	const named = scid(9);
+
+	/** The last channel of a payment, and of one of everything, whose invoice names one. */
+	const taken = (feeProportionalMillionths: number): Buffer[] => {
+		const { options } = fixture();
+		const routingHints = [
+			[
+				{
+					pubkey: peer,
+					shortChannelId: named,
+					feeBaseMsat: 0,
+					feeProportionalMillionths,
+					cltvExpiryDelta: 40
+				}
+			]
+		];
+		const localChannels = [
+			{ shortChannelId: scid(1), peer, outboundMsat: 2_000_000n }
+		];
+		const single = findRoute(
+			options.graph,
+			source,
+			destination,
+			1_000_000n,
+			18,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			routingHints,
+			undefined,
+			localChannels
+		);
+		const everything = findPayAllRoute({
+			...options,
+			debitMsat: 1_001_000n,
+			maxFeeMsat: 2000n,
+			routingHints,
+			localChannels
+		});
+		return [single!, everything.route!].map(
+			({ hops }) => hops[1].shortChannelId
+		);
+	};
+
+	it('goes before one from the graph at the same cost, not at a higher one', () => {
+		expect(taken(1000)).to.deep.equal([named, named]);
+		expect(taken(1001)).to.deep.equal([scid(2), scid(2)]);
+	});
+});

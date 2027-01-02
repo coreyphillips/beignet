@@ -325,6 +325,14 @@ export interface IAuxiliaryRestoredChannel {
 	channelData?: Buffer;
 }
 
+/** What a host wants kept of the wallet for claims on the chain (`claimCoins`). */
+export interface IClaimCoins {
+	/** How many coins. */
+	count: number;
+	/** None larger than this is kept for payments to come. */
+	mostSatoshis: bigint;
+}
+
 /**
  * Asset channel support, set as `INodeConfig.auxiliaryChannels`. The
  * provider extends the channel state machine; the callbacks tie funding
@@ -377,6 +385,18 @@ export interface IAuxiliaryChannelConfig {
 	 * A decided HTLC is never refused (#2187 Step 6c2).
 	 */
 	requireFeeCoinsToSettle?: boolean;
+	/**
+	 * The coins of the wallet to keep for the claims on the chain of payments
+	 * still to come, or undefined for none. Asked at each block and before the
+	 * engine or the daemon picks coins, and only while the node takes payments
+	 * over channels of the private splice profile. The node keeps the smallest
+	 * confirmed P2WPKH coins that pay for a claim at the rate of the day, those
+	 * that the payments under way need among them, and no opening, splice or
+	 * payment of the wallet takes them. They are free again at the next asking
+	 * after the answer is less. A throw, or an answer that does not read, leaves
+	 * the last one standing and is reported once.
+	 */
+	claimCoins?(): IClaimCoins | undefined;
 	/**
 	 * Issue #2098, step 8: an asset invoice of this node may be paid in
 	 * parts. HTLCs that carry units under one payment hash, all from one

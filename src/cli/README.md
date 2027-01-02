@@ -223,7 +223,7 @@ The signatures name three of those IDs: `ChannelIdHex` and `PaymentHashHex` (32 
 |--------|---------|-------------|
 | `getInfo()` | `NodeInfo` | Node ID, network, balances, peer/channel counts |
 | `getMnemonic()` | `string` | The BIP39 mnemonic |
-| `getBalance()` | `BalanceInfo` | `{ onchain, lightning, total, unsettledSats }` in sats |
+| `getBalance()` | `BalanceInfo` | `{ onchain, lightning, total, unsettledSats }` in sats. `keptForClaimsSats` is the part of `onchain` that stays in the wallet for the claims on the chain of payments in an asset, present only while there is some |
 | `signMessage(message)` | `{ signature, pubkey }` | Sign with the node key (LND-compatible: `Lightning Signed Message:` prefix, double-SHA256, compact recoverable ECDSA, zbase32). Verifiable with `lncli verifymessage` |
 | `verifyMessage(message, signature)` | `{ valid, pubkey, knownNode }` | Recover the signer pubkey from an LND-style signature; `knownNode` says whether it is in our graph. Compare `pubkey` to the expected signer |
 
@@ -233,7 +233,7 @@ The signatures name three of those IDs: `ChannelIdHex` and `PaymentHashHex` (32 
 |--------|---------|-------------|
 | `getNewAddress()` | `Promise<string>` | Next unused bech32 receive address |
 | `sendOnchain(address, amountSats, satsPerVbyte?)` | `Promise<TxInfo>` | Build, sign, broadcast tx. Returns `{ txid, hex }`. Optional fee rate. |
-| `sendMaxOnchain(address, satsPerVbyte?)` | `Promise<TxInfo>` | Sweep the entire spendable balance to one address (amount = balance minus fee) |
+| `sendMaxOnchain(address, satsPerVbyte?)` | `Promise<SendMaxInfo>` | Sweep the entire spendable balance to one address (amount = balance minus fee). `keptSats` says what stayed for claims on the chain, where something did |
 | `bumpFeeOnchain(txid, satsPerVbyte)` | `Promise<BoostResult>` | RBF-replace an unconfirmed wallet tx at a higher fee rate (BIP 125); NOT_BOOSTABLE when RBF is unavailable |
 | `boostOnchain(txid, satsPerVbyte?)` | `Promise<BoostResult>` | Fee-bump a tx: RBF when possible, else CPFP to a fresh wallet address |
 | `listBoostableTransactions()` | `BoostableTransactions` | Unconfirmed wallet txs eligible for RBF and/or CPFP |
@@ -242,9 +242,9 @@ The signatures name three of those IDs: `ChannelIdHex` and `PaymentHashHex` (32 
 | `importSignedPsbt(psbtBase64, unsignedPsbtBase64?)` | `PsbtImportInfo` | Validate + finalize an externally signed PSBT that this node built (same inputs and outputs), or that matches `unsignedPsbtBase64` (needed after a restart); returns `{ txid, txHex }` WITHOUT broadcasting |
 | `combinePsbts(psbts)` | `{ psbtBase64 }` | Combine partially signed copies of the same PSBT (multi-party signing) |
 | `refreshWallet()` | `Promise<void>` | Sync UTXOs from Electrum (incremental: wallet state persists in the node's SQLite DB across restarts) |
-| `listUtxos()` | `UtxoInfo[]` | Wallet UTXOs; each entry carries a `frozen` flag |
+| `listUtxos()` | `UtxoInfo[]` | Wallet UTXOs; each entry carries a `frozen` flag, and `keptFor: 'claims'` where the engine froze it for claims on the chain |
 | `freezeUtxo(txid, index)` | `Promise<{ frozen }>` | Freeze a UTXO: excluded from ALL coin selection (send/send-max/consolidate/PSBT build) until unfrozen; still counted in the balance |
-| `unfreezeUtxo(txid, index)` | `Promise<{ unfrozen }>` | Make a frozen UTXO spendable again |
+| `unfreezeUtxo(txid, index)` | `Promise<{ unfrozen }>` | Make a frozen UTXO spendable again. One with `keptFor` is refused: it is free by itself once its asset host needs it no more |
 | `setAddressLabel(address, label)` | `Promise<{ address, label }>` | Set a user label for an address (empty label clears it) |
 | `listAddressLabels()` | `Record<string, string>` | All user address labels keyed by address |
 | `exportDescriptors()` | `DescriptorsInfo` | BIP 380 output descriptors (with checksums) for all four address types. Public keys only; private keys are never exported |
@@ -280,7 +280,7 @@ The signatures name three of those IDs: `ChannelIdHex` and `PaymentHashHex` (32 
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `openChannel(pubkey, amountSats, opts?)` | `ChannelInfo` | Open channel, auto-funded from wallet. `opts: { pushSats?, satsPerVbyte?, max?, trusted? }`; `max` funds from the whole spendable balance and needs `satsPerVbyte`. The positional form `(pubkey, amountSats, pushSats?, satsPerVbyte?, max?, trusted?)` is deprecated |
+| `openChannel(pubkey, amountSats, opts?)` | `ChannelInfo` | Open channel, auto-funded from wallet. `opts: { pushSats?, satsPerVbyte?, max?, trusted?, announce? }`; `max` funds from the whole spendable balance and needs `satsPerVbyte`. With `announce: false` neither side announces the channel. The positional form `(pubkey, amountSats, pushSats?, satsPerVbyte?, max?, trusted?)` is deprecated |
 | `openChannelAndWait(pubkey, amountSats, opts?)` | `Promise<ChannelInfo>` | Open channel + wait for NORMAL state. `opts: { pushSats?, timeoutMs? }` |
 | `openZeroConfChannel(pubkey, sats, pushSats?)` | `ChannelInfo` | Open zero-conf channel (peer must be trusted) |
 | `openChannelV2(pubkey, params)` | `ChannelInfo` | Open dual-funded v2 channel |
@@ -438,7 +438,7 @@ Entries survive a restart. The queue dispatches the restored ones once some chan
 | `getChannelSuggestions(count?)` | `ChannelSuggestion[]` | Graph-based channel open suggestions scored by connectivity, capacity, freshness, relevance |
 | `getFeeSnapshot()` | `FeeSnapshot \| null` | On-chain fee trend analysis with open/wait recommendation |
 | `getAdvisorRecommendations()` | `AdvisorRecommendations` | Liquidity analysis plus the concrete circular-rebalance plan (read-only) |
-| `rebalanceChannel(fromId, toId, amountSats, maxFeeSats)` | `Promise<RebalanceResult>` | Circular rebalance (self-payment out fromId, back in toId). Aborts without paying if the route fee exceeds `maxFeeSats`. The fee counts against `dailySpendLimitSats` A rebalance that names an asset channel, from or to, is refused with `INVALID_PARAMS` before the fee cap is charged. |
+| `rebalanceChannel(fromId, toId, amountSats, maxFeeSats)` | `Promise<RebalanceResult>` | Circular rebalance (self-payment out fromId, back in toId). Either channel is an `ordinary` or a `final` one, also a final one that the peer opened and where this wallet has nothing yet. Aborts without paying if the route fee exceeds `maxFeeSats`. The fee counts against `dailySpendLimitSats`. A rebalance that names an asset channel, from or to, is refused with `INVALID_PARAMS` before the fee cap is charged. |
 | `executeRebalances(budgetSatsPerDay?)` | `Promise<RebalanceExecutionSummary>` | Run the advisor's rebalance plan under a per-UTC-day fee budget (persisted; restarts never overspend the day). The fees count against `dailySpendLimitSats` |
 | `listPrimaries()` | `PrimariesInfo` | The ranked receive primaries (issue #1922): each one's `rank`, address, `thresholdSat`, `balanceSat` (our local balance summed over our usable channels with it), `channelCount`, `belowThreshold`, `isReceiveTarget` and `selectionOrder`, plus `fillThresholdSat` and `receiveTarget`. The target is the first primary in rank order below the threshold; when every one is at or above it, the lowest balance, ties to the higher rank. `createJitInvoice`, `getJitQuote`, `createDirectFundingRequest` and the `/receive/*` routes walk `selectionOrder` when the caller names no peer |
 | `addPrimary({ pubkey, host?, port?, uri?, rank? })` | `PrimariesInfo` | Add a primary at `rank` (1-based, default last), reached by `host`/`port` or by a `uri` (`pubkey@address`, ws://, wss:// and iroh: included). Refuses a malformed pubkey, a duplicate, a bad port, a host without a port, an out-of-range rank or a 33rd entry with `INVALID_PARAMS`. Persisted |
@@ -1005,6 +1005,7 @@ The table is generated from `BeignetNodeEvents` by `npm run docs:tables`. The SS
 |-------|-----------|-----|-------------|
 | `payment:received` | `(info: PaymentInfo)` | yes | Incoming payment settled. |
 | `payment:sent` | `(info: PaymentInfo)` | yes | Outgoing payment completed. |
+| `payment:itself` | `(info: PaymentInfo)` | yes | A payment of the node to itself is done, out over one channel and in over another (`itself`). In place of `payment:received`, `payment:sent` and `invoice:settled`. |
 | `payment:failed` | `(info: PaymentInfo)` | yes | Outgoing payment failed. |
 | `payment:retry` | `(data: { paymentHash: PaymentHashHex; attempt: number; maxRetries: number; nextRetryMs: number; error: string })` | no | payInvoiceWithRetry is about to wait nextRetryMs and try again after a retryable failure. |
 | `invoice:settled` | `(data: { paymentHash: PaymentHashHex; bolt11: string; amountSats: number; auxiliary?: true })` | yes | An invoice this node issued was paid. A keysend fires only `payment:received`. |
@@ -1285,12 +1286,31 @@ interface PaymentInfo {
   feeSats?: number;         // OUTGOING: routing fee paid; INCOMING: a JIT LSP's skim
                             // (invoice amount less amountSats); rounded up
   status: 'PENDING' | 'COMPLETED' | 'FAILED';
-  direction: 'OUTGOING' | 'INCOMING';
+  direction: 'OUTGOING' | 'INCOMING' | 'ITSELF'; // ITSELF: the node paid itself (see below)
+  itself?: PaymentItself;   // both ways of it, on an ITSELF payment only
   failureCode?: number;     // BOLT 4 failure code
   failureDescription?: string;  // human-readable
   createdAt: number;        // unix ms
   completedAt?: number;     // unix ms
   metadata?: Record<string, string>;  // agent-defined key-value labels
+}
+
+// The node paid an invoice of its own: out over one channel, and back in over
+// another. POST /rebalance does it, and so does a trade of units with a peer.
+// Neither sent nor received, and in no total: it cost feeSats, which is all
+// that the daily limit counts, and amountSats is the bitcoin that went out.
+interface PaymentItself {
+  out: PaymentLeg;
+  in?: PaymentLeg;          // once it has come in
+  feeMsat: string;          // what the nodes between keep
+  failed?: 'out' | 'in';    // FAILED: it never left, or it was not taken further
+}
+
+interface PaymentLeg {
+  channelId: string;
+  msat: string;             // the bitcoin that its HTLC carries
+  units?: { assetId: string; units: string }[];
+  lost?: true;              // way in: the peer took it back on the chain
 }
 
 interface RetryPaymentResult extends PaymentInfo {
@@ -1307,7 +1327,7 @@ interface RetryPaymentOptions {
 
 interface PaymentFilter {
   status?: 'PENDING' | 'COMPLETED' | 'FAILED';
-  direction?: 'OUTGOING' | 'INCOMING';
+  direction?: 'OUTGOING' | 'INCOMING' | 'ITSELF';
   since?: number;           // unix ms — only payments after this time
   limit?: number;           // max results
   offset?: number;          // skip first N results
@@ -1602,6 +1622,7 @@ not repeat a 4xx unchanged.
 | `REFRESH_FAILED` | Wallet | 500 | Wallet sync failed |
 | `NOT_BOOSTABLE` | Wallet | 409 | Transaction cannot be fee-bumped (unknown, confirmed, or not RBF/CPFP-able) |
 | `NOTHING_TO_CONSOLIDATE` | Wallet | 409 | Consolidation needs at least two spendable UTXOs |
+| `SPONSOR_COINS_RESERVED` | Wallet | 409 | What the wallet has free does not pay for it, and with the coins that it keeps for claims on the chain it would. The message has the sats of both |
 | `INSTANCE_ALREADY_RUNNING` | Wallet | n/a | Another instance holds the data-dir lock (startup only, never over HTTP) |
 | `NO_WALLET` | Wallet | 409 | The folder has no database of this wallet |
 | `WALLET_IN_USE` | Wallet | 409 | Another program has the wallet's database or its signer file open |
@@ -3273,7 +3294,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/address/new` | -- | New address |
 | POST | `/wallet/refresh` | -- | Sync wallet |
 | POST | `/send` | `{ address, amountSats, satsPerVbyte? }` | Send on-chain (optional fee rate). Counts amount + fee against the combined daily spend limit |
-| POST | `/send-max` | `{ address, satsPerVbyte? }` | Sweep the whole on-chain balance to one address. The computed sweep total is checked against the combined daily spend limit before broadcast |
+| POST | `/send-max` | `{ address, satsPerVbyte? }` | Sweep the whole on-chain balance to one address. `keptSats` in the answer is what stayed for claims on the chain, where something did. The computed sweep total is checked against the combined daily spend limit before broadcast |
 | POST | `/onchain/sweep/prepare` | `{ requestId, address, satsPerVbyte, inputOutpoints: [{txid, vout}], debitSats, maxFeeSats }` | Reserve the reviewed wallet-owned inputs and persist one signed sweep without broadcasting. Reject foreign, frozen or pledged inputs and a changed debit or excessive fee |
 | POST | `/onchain/sweep/submit` | `{ requestId }` | Submit or rebroadcast the same saved transaction. First submission records the spend exactly once before broadcast |
 | POST | `/onchain/sweep/cancel` | `{ requestId }` | Cancel only before any broadcast attempt, releasing only this request's reservations |
@@ -3296,12 +3317,12 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/peers/connect-seeds` | `{ maxPeers? }` | Connect to seed peers |
 | POST | `/trusted-peer/add` | `{ pubkey }` | Trust peer for zero-conf |
 | POST | `/trusted-peer/remove` | `{ pubkey }` | Remove trusted peer |
-| POST | `/channel/open` | `{ pubkey, amountSats, pushSats? }` | Open channel |
+| POST | `/channel/open` | `{ pubkey, amountSats, pushSats?, satsPerVbyte?, max?, announce? }` | Open channel. `announce: false` keeps it from being announced, here and in the other three below that take it |
 | POST | `/channel/open-zeroconf` | `{ pubkey, amountSats, pushSats? }` | Open zero-conf channel |
-| POST | `/channel/open-v2` | `{ pubkey, amountSats, fundingFeeratePerkw?, finalTaproot?, dualFundedAssets?, ... }` | Open a v2 channel. Enrolled final wallets can request private final type 80. |
+| POST | `/channel/open-v2` | `{ pubkey, amountSats, fundingFeeratePerkw?, finalTaproot?, dualFundedAssets?, announce?, ... }` | Open a v2 channel. Enrolled final wallets can request private final type 80. |
 | POST | `/channels/ensure-minimum` | `{ count, satsPerChannel, timeoutMs? }` | Auto-open channels to meet minimum count |
-| POST | `/channel/connect-and-open` | `{ pubkey, host, port, amountSats, pushSats? }` | Connect + open in one call |
-| POST | `/channel/open-and-wait` | `{ pubkey, amountSats, pushSats?, timeoutMs? }` | Open channel + wait for NORMAL state |
+| POST | `/channel/connect-and-open` | `{ pubkey, host, port, amountSats, pushSats?, satsPerVbyte?, max?, trusted?, announce? }` | Connect + open in one call |
+| POST | `/channel/open-and-wait` | `{ pubkey, amountSats, pushSats?, timeoutMs?, announce? }` | Open channel + wait for NORMAL state |
 | POST | `/channel/close` | `{ channelId, acceptStaleStateRisk? }` | Coop close; the payout goes to the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel. 503 `CLOSE_BUSY` while an asset conversion of the channel is being signed (three minutes at most), or while the peer still holds one that did not go through (until its own cancel of it is 6 blocks deep) |
 | POST | `/channel/forceclose` | `{ channelId, acceptStaleStateRisk? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/rebroadcast-close` | `{ channelId }` | Rebroadcast the recorded close tx of a force-closed channel (or an unconfirmed mutual close); idempotent, always rebuilds from the latest state |

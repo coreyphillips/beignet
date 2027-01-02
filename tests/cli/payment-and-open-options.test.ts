@@ -171,7 +171,7 @@ describe('payInvoice and openChannel options objects (issue #1694)', () => {
 			positional.node.openChannel(PUBKEY, 100_000, 1_000, 5, true, true)
 		).to.throw('stop after the engine call');
 		expect(options.opened).to.deep.equal([
-			[PUBKEY, 100_000n, 1_000_000n, 5, true, true]
+			[PUBKEY, 100_000n, 1_000_000n, 5, true, true, undefined]
 		]);
 		expect(options.opened).to.deep.equal(positional.opened);
 	});
@@ -182,7 +182,7 @@ describe('payInvoice and openChannel options objects (issue #1694)', () => {
 			'stop after the engine call'
 		);
 		expect(opened).to.deep.equal([
-			[PUBKEY, 100_000n, undefined, undefined, false, false]
+			[PUBKEY, 100_000n, undefined, undefined, false, false, undefined]
 		]);
 	});
 

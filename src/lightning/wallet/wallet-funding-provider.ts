@@ -954,6 +954,45 @@ export class WalletFundingProvider implements IFundingProvider {
 	}
 
 	/**
+	 * Keep what the host names now (`claimCoins`), for a caller about to pick
+	 * coins with the wallet itself. It queues behind the selections, and one of
+	 * those may wait for the wallet's send lock, so the caller must not have that
+	 * lock yet. Nothing runs, and no selection is waited for, where the host has
+	 * no `claimCoins`.
+	 */
+	async renewClaimCoins(): Promise<void> {
+		if (!this.sponsorRule || (this.sponsorLast && !this.sponsorLast.toCome))
+			return;
+		if (!this.sponsorLast) {
+			const { answer, threw } = this.callSponsorRule();
+			if (!threw && !(answer as ISponsorCoinRule | undefined)?.toCome) return;
+		}
+		await this.runSelection(async (): Promise<void> => {
+			const rule = this.readSponsorRule();
+			if (rule?.toCome) await this.prunePledges(undefined, false, rule);
+		});
+	}
+
+	/**
+	 * The coins of the wallet (`txid:vout`) that are frozen for claims on the
+	 * chain, those that a claim holds among them. Empty where the host has no
+	 * `claimCoins`.
+	 */
+	claimCoins(): ReadonlySet<string> {
+		const coins = new Set<string>();
+		if (!this.sponsorLast?.toCome) return coins;
+		for (const { tx_hash, tx_pos } of this.wallet.listUtxos?.() ?? []) {
+			const key = `${tx_hash}:${tx_pos}`;
+			if (
+				(this.sponsorKept.has(key) || this.sponsorHeld.has(key)) &&
+				this.wallet.isUtxoFrozen?.(tx_hash, tx_pos)
+			)
+				coins.add(key);
+		}
+		return coins;
+	}
+
+	/**
 	 * #2187 Step 6c1 (3.4 with v1.1 MUST-3): the coins a sponsor coin of
 	 * `coinSatoshis` may be, the kept ones included. Never throws.
 	 */
@@ -1137,9 +1176,14 @@ export class WalletFundingProvider implements IFundingProvider {
 			this.sponsorHeld = new Set([...this.sponsorHeld, ...rule.held]);
 			return;
 		}
+		const coins = this.sponsorCoins(rule.coinSatoshis, rule.held, final, utxos);
+		// Smallest first, so those for `spends` are among those to come.
+		const toCome = coins
+			.slice(0, rule.toCome?.count ?? 0)
+			.filter((u): boolean => BigInt(u.value) <= rule.toCome!.mostSatoshis);
 		const chosen = new Set(
-			this.sponsorCoins(rule.coinSatoshis, rule.held, final, utxos)
-				.slice(0, Math.max(0, rule.spends))
+			coins
+				.slice(0, Math.max(0, rule.spends, toCome.length))
 				.map((u): string => u.tx_hash + ':' + u.tx_pos)
 		);
 		const held = new Set(rule.held);

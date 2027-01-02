@@ -92,13 +92,15 @@ export function setupAssetSpliceProofs(
 	 * #2187 Step 5b2, opt-in: the left device and its channel key index, so
 	 * that a store already holding an opening takes a second one.
 	 */
-	left?: { device: AssetSpliceDevice; keyIndex: number }
+	left?: { device: AssetSpliceDevice; keyIndex: number },
+	/** Opt-in: the right one as well. */
+	right?: { device: AssetSpliceDevice; keyIndex: number }
 ) {
 	const devices = [
 		left?.device ?? device(dir, 'left', generation),
-		device(dir, 'right', generation)
+		right?.device ?? device(dir, 'right', generation)
 	];
-	const keyIndex = (i: number): number => (i === 0 ? left?.keyIndex ?? 1 : 1);
+	const keyIndex = (i: number): number => (i ? right : left)?.keyIndex ?? 1;
 	const parties = devices.map((d) => d.party);
 	const oldKeys = parties.map((p) => p.keys);
 	const newKeys = parties.map(

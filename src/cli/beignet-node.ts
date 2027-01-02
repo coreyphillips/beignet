@@ -52,7 +52,7 @@ import { TypedEmitter } from '../utils/typed-emitter';
 import { Wallet } from '../wallet';
 import { liveWalletData, refreshLiveWallet } from '../wallet/live-data';
 import { getDefaultSendTransaction } from '../shapes/wallet';
-import type { EAddressType, ISendTransaction } from '../types/wallet';
+import type { EAddressType, ISendTransaction, IUtxo } from '../types/wallet';
 import type { ILogger, TLogLevel } from '../logger';
 import { LOG_LEVEL_PRIORITY } from '../logger';
 import { generateMnemonic } from '../utils/helpers';
@@ -219,6 +219,7 @@ import {
 	STORAGE_CORE_MEMBERS
 } from '../lightning/storage/capabilities';
 import { deriveStorageKey } from '../lightning/storage/encryption';
+import { serializePaymentItself } from '../lightning/storage/serialization';
 import type { IStaticChannelBackup } from '../lightning/backup/scb';
 import { encodeScb, decodeScb } from '../lightning/backup/scb';
 import * as bip39 from 'bip39';
@@ -414,6 +415,7 @@ import type {
 	PayAllQuote,
 	InvoiceInfo,
 	DecodedInvoice,
+	SendMaxInfo,
 	TxInfo,
 	OnchainTxInfo,
 	UtxoInfo,
@@ -1416,6 +1418,8 @@ export function paymentAdmissionSats(
  * differs from the amount, and nothing in it says what the other parts cost.
  */
 function sentSats(info: IPaymentInfo): number | undefined {
+	// What the node pays itself comes back in, less the fee.
+	if (info.itself) return spendLimitSats(info.itself.feeMsat);
 	if (info.sentMsat !== undefined) return spendLimitSats(info.sentMsat);
 	if (
 		info.route?.totalAmountMsat !== undefined &&
@@ -1438,6 +1442,7 @@ function sentSats(info: IPaymentInfo): number | undefined {
  * figures reconcile exactly.
  */
 function paymentAmountSats(info: IPaymentInfo): number {
+	if (info.itself) return spendLimitSats(info.itself.out.msat);
 	return info.direction === PaymentDirection.OUTGOING
 		? sentSats(info) ?? spendLimitSats(info.amountMsat)
 		: Number((info.receivedMsat ?? info.amountMsat) / 1000n);
@@ -1497,6 +1502,7 @@ function assetPartKey(entry: { channelId: Buffer; htlcId: bigint }): string {
  * a JIT LSP's skim: what the invoice asked over what the node was credited.
  */
 function paymentFeeMsat(info: IPaymentInfo): bigint | undefined {
+	if (info.itself) return info.itself.feeMsat;
 	const parts = assetPartsFeeMsat(info);
 	if (parts !== undefined) return parts;
 	if (info.sentMsat !== undefined && info.sentMsat >= info.amountMsat) {
@@ -1520,12 +1526,21 @@ function paymentFailureDescription(info: IPaymentInfo): string | undefined {
 	return info.failureReason || undefined;
 }
 
+/** What a payment is to this node: one to itself is neither sent nor received. */
+function directionOf(p: IPaymentInfo): PaymentInfo['direction'] {
+	return p.itself ? 'ITSELF' : p.direction;
+}
+
+/** The directions of a completed payment that pays an invoice of this node. */
+const SETTLING = ['INCOMING', 'ITSELF'];
+
 /**
  * Whether a payment record marks its invoice paid: a completed receive for
- * the hash. Null and undefined (no record) read as unpaid.
+ * the hash, or a payment of this node to itself. Null and undefined (no
+ * record) read as unpaid.
  */
 function settlesInvoice(p: IPaymentInfo | null | undefined): boolean {
-	return p?.status === 'COMPLETED' && p.direction === 'INCOMING';
+	return p?.status === 'COMPLETED' && SETTLING.includes(directionOf(p));
 }
 
 /**
@@ -2178,6 +2193,9 @@ function resolveMaxFeeMsat(
 		defaultMaxFeeMsat(amountMsat ?? 0n)
 	);
 }
+
+const satsOf = (coins: readonly IUtxo[]): number =>
+	coins.reduce((sum, { value }) => sum + value, 0);
 
 /** A fee rate may be fractional, but it must be a real, positive, finite number. */
 function requirePositiveFiniteNumber(value: unknown, field: string): number {
@@ -4894,6 +4912,17 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				feeSats: pi.feeSats
 			});
 			this.emit('payment:sent', pi);
+		});
+		this.node.on('payment:itself', (info: IPaymentInfo) => {
+			const pi = this.toPaymentInfo(info);
+			this._chargeAsyncSpendClaim(pi.paymentHash, {
+				actualSats: sentSats(info)
+			});
+			this.log('info', 'Payment to this node itself done', {
+				paymentHash: pi.paymentHash,
+				feeSats: pi.feeSats
+			});
+			this.emit('payment:itself', pi);
 		});
 		// Issue #2098, step 9: a part of an asset payment sent in parts that
 		// ends without paying gives its claim back, while the payment's other
@@ -8479,8 +8508,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const unknownBalanceChannels = channels.filter((ch) =>
 			this.isBalanceUnknown(ch)
 		).length;
+		const keptForClaimsSats = satsOf(this._claimCoins());
 		return {
 			onchain,
+			...(keptForClaimsSats ? { keptForClaimsSats } : {}),
 			lightning,
 			total: onchain + lightning,
 			unsettledSats,
@@ -9121,8 +9152,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private _runWalletSend<T>(
 		fn: (locked: Pick<Wallet, 'send' | 'sendMax' | 'buildPsbt'>) => Promise<T>
 	): Promise<T> {
-		return this._runOnchainSend(() =>
-			this.wallet.withSendLock(async (locked) => {
+		return this._runOnchainSend(async () => {
+			await this._fundingProvider?.renewClaimCoins();
+			return this.wallet.withSendLock(async (locked) => {
 				if (
 					this._bootOpts?.assetSplice ||
 					this._bootOpts?.assetSpliceRecovery ||
@@ -9133,8 +9165,54 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					).renewFinalOpeningPledges();
 				await this._closesProvider()?.freezeHeldSponsorCoins();
 				return fn(locked);
-			})
-		);
+			});
+		});
+	}
+
+	/** The wallet's coins that are kept for claims on the chain, as its asset host wants. */
+	private _claimCoins(): IUtxo[] {
+		const kept = this._fundingProvider?.claimCoins();
+		return kept?.size
+			? this.wallet
+					.listUtxos()
+					.filter(({ tx_hash, tx_pos }) => kept.has(`${tx_hash}:${tx_pos}`))
+			: [];
+	}
+
+	/**
+	 * Why a payment from the wallet does not go (`amountSats`, or everything): the
+	 * coins that are kept for claims on the chain, where the free ones do not pay
+	 * for it and all of them together would, else what the wallet says.
+	 */
+	private _sendRefusal(
+		cause: string,
+		satsPerVbyte?: number,
+		amountSats?: number
+	): BeignetError {
+		const kept = this._claimCoins();
+		if (kept.length) {
+			let most = 0;
+			try {
+				most = this._priceOnchain({ satsPerVbyte, max: true }).maxSendSats!;
+			} catch {
+				// None of what is free can go at this rate.
+			}
+			const keptSats = satsOf(kept);
+			if (
+				amountSats === undefined
+					? most === 0
+					: amountSats > most && amountSats <= most + keptSats
+			)
+				return new BeignetError(
+					BeignetErrorCode.SPONSOR_COINS_RESERVED,
+					`SPONSOR_COINS_RESERVED: the wallet keeps ${keptSats} sat in ${
+						kept.length
+					} coin(s) for claims on the chain, and ${
+						this.wallet.getBalanceBreakdown().spendable
+					} sat are free: ${cause}`
+				);
+		}
+		return new BeignetError(BeignetErrorCode.SEND_FAILED, cause);
 	}
 
 	/**
@@ -9184,7 +9262,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					...(satsPerVbyte !== undefined ? { satsPerByte: satsPerVbyte } : {})
 				});
 				if (result.isErr()) {
-					throw new BeignetError('SEND_FAILED', result.error.message);
+					throw this._sendRefusal(
+						result.error.message,
+						satsPerVbyte,
+						amountSats
+					);
 				}
 				// No limit configured: broadcast without touching the budget.
 				if (
@@ -9416,7 +9498,31 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * `max` prices a sweep, and reports the exact amount that leaves once its own
 	 * fee is taken out.
 	 */
-	async quoteOnchain({
+	async quoteOnchain(
+		asked: {
+			address?: string;
+			amountSats?: number;
+			satsPerVbyte?: number;
+			max?: boolean;
+			channelFunding?: boolean;
+		} = {}
+	): Promise<TOnchainQuote> {
+		await this._fundingProvider?.renewClaimCoins();
+		const { max, amountSats, satsPerVbyte } = asked;
+		try {
+			const quote = this._priceOnchain(asked);
+			const keptSats = max ? satsOf(this._claimCoins()) : 0;
+			return keptSats ? { ...quote, keptSats } : quote;
+		} catch (error) {
+			const { code, message } = error as BeignetError;
+			throw code === BeignetErrorCode.SEND_FAILED
+				? this._sendRefusal(message, satsPerVbyte, max ? undefined : amountSats)
+				: error;
+		}
+	}
+
+	/** What `quoteOnchain` answers over the coins that are free now. */
+	private _priceOnchain({
 		address,
 		amountSats,
 		satsPerVbyte,
@@ -9428,7 +9534,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		satsPerVbyte?: number;
 		max?: boolean;
 		channelFunding?: boolean;
-	} = {}): Promise<TOnchainQuote> {
+	}): TOnchainQuote {
 		const satsPerByte =
 			satsPerVbyte === undefined
 				? this.wallet.feeEstimates.normal
@@ -9570,6 +9676,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				? this.wallet.feeEstimates.normal
 				: requirePositiveFiniteNumber(satsPerVbyte, 'satsPerVbyte');
 
+		await this._fundingProvider?.renewClaimCoins();
 		const { peerKnown, dualFund } = this.node.peerFundingInfo(peerPubkey);
 		if (dualFund) {
 			const quote = fundingOrRefuse(() =>
@@ -9610,7 +9717,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	async sendMaxOnchain(
 		address: string,
 		satsPerVbyte?: number
-	): Promise<TxInfo> {
+	): Promise<SendMaxInfo> {
 		if (
 			!address ||
 			typeof address !== 'string' ||
@@ -9633,14 +9740,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					broadcast: false
 				});
 				if (result.isErr()) {
-					throw new BeignetError('SEND_FAILED', result.error.message);
+					throw this._sendRefusal(result.error.message, satsPerVbyte);
 				}
+				const keptSats = satsOf(this._claimCoins());
+				const kept = keptSats ? { keptSats } : {};
 				// No limit configured: broadcast without touching the budget.
 				if (
 					this._dailySpendLimitSats === undefined &&
 					this._maxPaymentSats === undefined
 				) {
-					return await this._broadcastRawTx(result.value);
+					return { ...(await this._broadcastRawTx(result.value)), ...kept };
 				}
 				// A sweep drains the entire input value (send amount + fee). Check it
 				// against the per-payment and daily limits BEFORE broadcast; the
@@ -9664,7 +9773,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				try {
 					const info = await this._broadcastRawTx(result.value);
 					this._recordSpend(totalSats, 'onchain');
-					return info;
+					return { ...info, ...kept };
 				} finally {
 					if (reserving) this._pendingSpendSats -= totalSats;
 				}
@@ -9791,6 +9900,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		satsPerVbyte?: number
 	): Promise<BoostResult> {
 		return this._runOnchainSend(async () => {
+			await this._fundingProvider?.renewClaimCoins();
 			await this._closesProvider()?.freezeHeldSponsorCoins();
 			const res = await this.wallet.boost({
 				txid,
@@ -9837,6 +9947,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// Self-pay: funds return to the wallet, so consolidation is EXCLUDED
 		// from the daily spend limit by design (only external sends count).
 		this._validateFeeRate(satsPerVbyte);
+		await this._fundingProvider?.renewClaimCoins();
 		// Frozen UTXOs are excluded from coin selection, so count only
 		// spendable ones here.
 		const utxoCount = this.wallet
@@ -10020,6 +10131,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	}
 
 	listUtxos(): UtxoInfo[] {
+		const kept = this._fundingProvider?.claimCoins();
 		// Trimmed shape: drops keyPair/publicKey so key material never
 		// lands in REPL output or logs.
 		return this.wallet.listUtxos().map((utxo) => ({
@@ -10031,7 +10143,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			frozen: this.wallet.isUtxoFrozen({
 				txid: utxo.tx_hash,
 				vout: utxo.tx_pos
-			})
+			}),
+			...(kept?.has(`${utxo.tx_hash}:${utxo.tx_pos}`)
+				? { keptFor: 'claims' as const }
+				: {})
 		}));
 	}
 
@@ -10094,6 +10209,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		this._validateTxid(txid);
 		return this._runOnchainSend(async () => {
 			this.assertWalletInputMutable(txid, index);
+			const coin = txid.toLowerCase();
+			if (this._fundingProvider?.claimCoins().has(`${coin}:${index}`))
+				throw new BeignetError(
+					BeignetErrorCode.INVALID_PARAMS,
+					'Input is kept for claims on the chain until its asset host needs it no more'
+				);
 			const res = await this.wallet.unfreezeUtxo({ txid, vout: index });
 			if (res.isErr())
 				throw new BeignetError(
@@ -10101,7 +10222,6 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					res.error.message
 				);
 			// What a funding, a splice or a swap still needs is for no other one.
-			const coin = txid.toLowerCase();
 			if (!this.node?.['coinsOwed'](true).has(`${coin}:${index}`))
 				this._fundingProvider?.forgetPledge(coin, index);
 			return { unfrozen: `${txid}:${index}` };
@@ -10451,7 +10571,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			pushSats,
 			satsPerVbyte,
 			max = false,
-			trusted = false
+			trusted = false,
+			announce
 		}: IOpenChannelOptions
 	): ChannelInfo {
 		requireOpenAmounts(amountSats, pushSats);
@@ -10465,7 +10586,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				pushMsat,
 				satsPerVbyte,
 				max,
-				trusted
+				trusted,
+				announce
 			)
 		);
 		const state = channel.getFullState();
@@ -10490,10 +10612,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	async openChannelAndWait(
 		pubkey: string,
 		amountSats: number,
-		opts?: { pushSats?: number; timeoutMs?: number }
+		opts?: { pushSats?: number; timeoutMs?: number; announce?: boolean }
 	): Promise<ChannelInfo> {
 		const info = this.openChannel(pubkey, amountSats, {
-			pushSats: opts?.pushSats
+			pushSats: opts?.pushSats,
+			announce: opts?.announce
 		});
 		await this.waitForChannelReady(info.channelId, opts?.timeoutMs ?? 120_000);
 		// Refresh channel info after it's ready
@@ -10511,6 +10634,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			satsPerVbyte?: number;
 			max?: boolean;
 			trusted?: boolean;
+			announce?: boolean;
 		}
 	): Promise<ChannelInfo> {
 		await this.connectPeer(pubkey, host, port);
@@ -10523,7 +10647,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			pushSats: opts?.pushSats,
 			satsPerVbyte: opts?.satsPerVbyte,
 			max: opts?.max,
-			trusted: opts?.trusted
+			trusted: opts?.trusted,
+			announce: opts?.announce
 		});
 	}
 
@@ -13187,7 +13312,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			if (reserving) this._pendingSpendSats += costSats;
 		}
 		try {
-			if (!replay) await this._closesProvider()?.freezeHeldSponsorCoins();
+			if (!replay) {
+				await this._fundingProvider?.renewClaimCoins();
+				await this._closesProvider()?.freezeHeldSponsorCoins();
+			}
 			const result = await sender.send(opts.request, sendOpts);
 			// Only a witness that actually left is money spent, and only once: a
 			// retried send replays its recorded attempt rather than paying again,
@@ -14124,11 +14252,13 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			if (
 				durable?.direction === PaymentDirection.OUTGOING &&
 				(durable.status === PaymentStatus.COMPLETED ||
-					// A keysend row holds the preimage its sender picked before the
-					// HTLC went out. A learned one is saved as its own row first.
-					(durable.preimage !== undefined &&
-						durable.metadata?._keysend !== 'true') ||
-					this.storage.loadPreimage(paymentHashHex) !== null)
+					// One to this node itself: the preimage was its own all along.
+					(!durable.itself &&
+						// A keysend row holds the preimage its sender picked before the
+						// HTLC went out. A learned one is saved as its own row first.
+						((durable.preimage !== undefined &&
+							durable.metadata?._keysend !== 'true') ||
+							this.storage.loadPreimage(paymentHashHex) !== null)))
 			) {
 				return 'settled';
 			}
@@ -15385,7 +15515,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const matches = (p: IPaymentInfo): boolean => {
 			if (since !== undefined && p.createdAt < since) return false;
 			if (status && p.status !== status) return false;
-			if (direction && p.direction !== direction) return false;
+			if (direction && directionOf(p) !== direction) return false;
 			if (!metadata) return true;
 			if (
 				!p.metadata ||
@@ -15998,8 +16128,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			paymentHash: p.paymentHash.toString('hex'),
 			amountSats: paymentAmountSats(p),
 			status: p.status,
-			direction: p.direction,
-			createdAt: p.createdAt
+			direction: directionOf(p),
+			createdAt: p.createdAt,
+			...(p.itself && { itself: serializePaymentItself(p.itself) })
 		};
 		// An asset payment says so, and what it was worth: its amount and
 		// fee here are the bitcoin that carried it (issue #2093).
@@ -16168,6 +16299,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			fundingFeeratePerkw?: number;
 			commitmentFeeratePerkw?: number;
 			locktime?: number;
+			/** `false`: the channel is not announced, as a final one never is. */
+			announce?: boolean;
 			/** Liquidity ads buyer (issue #532 1B): ask the peer to lease us
 			 *  this much inbound into the channel being opened. */
 			requestFunds?: { requestedSats: number; blockheight: number };
@@ -16202,6 +16335,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				'fundingFeeratePerkw',
 				'commitmentFeeratePerkw',
 				'locktime',
+				'announce',
 				'dualFundedAssets',
 				'finalTaproot'
 			];
@@ -16269,6 +16403,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				fundingFeeratePerkw: params.fundingFeeratePerkw,
 				commitmentFeeratePerkw: params.commitmentFeeratePerkw,
 				locktime: params.locktime,
+				announce: params.announce,
 				requestFunds: params.requestFunds
 					? {
 							requestedSats: BigInt(params.requestFunds.requestedSats),
@@ -17437,19 +17572,17 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			if (live) {
 				paid = settlesInvoice(live);
 			} else {
-				// The two fields settlesInvoice reads, so the answer is the same.
+				// The fields settlesInvoice reads, so the answer is the same.
 				if (!durablePaid) {
-					const match = { status: 'COMPLETED', direction: 'INCOMING' };
 					durablePaid =
-						this.sqlite()?.paymentHashesWith(match) ??
+						this.sqlite()?.paymentHashesWith({
+							status: 'COMPLETED',
+							direction: SETTLING
+						}) ??
 						new Set(
 							this.storage
 								.loadAllPayments()
-								.filter(
-									({ payment }) =>
-										payment.status === match.status &&
-										payment.direction === match.direction
-								)
+								.filter(({ payment }) => settlesInvoice(payment))
 								.map(({ paymentHash }) => paymentHash)
 						);
 				}
@@ -18437,10 +18570,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private admitAssetPayment(
 		payment: Parameters<AuxiliaryPaymentGate>[0]
 	): ReturnType<AuxiliaryPaymentGate> {
-		const sentMsat =
-			payment.routeAmountMsat > payment.wireAmountMsat
-				? payment.routeAmountMsat
-				: payment.wireAmountMsat;
+		// What this node pays itself comes back in, less the fee.
+		const sentMsat = payment.toItself
+			? payment.routeAmountMsat - payment.amountMsat
+			: payment.routeAmountMsat > payment.wireAmountMsat
+			? payment.routeAmountMsat
+			: payment.wireAmountMsat;
 		// Issue #2098, step 9: an HTLC of a host that sets sendInParts comes
 		// with its total and its id, and is admitted as a part of its
 		// payment, which is judged whole.
@@ -19004,10 +19139,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	getStats(windowMs?: number): NodeStats {
 		// A payment that asset HTLCs carried is in no bitcoin total: its
 		// amount and its fee are not what was paid (issue #2093). The daily
-		// spending limit still charges it.
+		// spending limit still charges it. Nor is one of the node to itself:
+		// nothing of it was sent or received.
 		const payments = this.node
 			.listPayments()
-			.filter((payment) => !payment.auxiliary);
+			.filter((payment) => !payment.auxiliary && !payment.itself);
 		const now = Date.now();
 		let sent = 0;
 		let received = 0;

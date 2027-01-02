@@ -40,6 +40,8 @@ const SURFACES = Object.freeze([
 	'valueIncomingHtlc:three-outcome',
 	// sendPaymentToRoute takes { assetPayment } as its ninth argument.
 	'sendPaymentToRoute:assetPayment',
+	// It takes { toItself } for an invoice of the node itself; payment.itself.
+	'sendPaymentToRoute:toItself',
 	// getAuxiliaryPaymentHtlcs and the htlcs of getAuxiliaryChannelInfo.
 	'getAuxiliaryPaymentHtlcs',
 	// onHtlcResolved carries the channel id and the HTLC id.
@@ -124,6 +126,9 @@ const SURFACES = Object.freeze([
 	// This build makes and runs final wallets for conversions on mainnet too.
 	// Only a build whose gate is open names it.
 	'mainnetFinalWallets:v1',
+	// The host names how many coins of the wallet stay for the claims on the
+	// chain of payments to come, and the node keeps them.
+	'claimCoins',
 	'dualFunding:v1',
 	'assetSplice:v1',
 	'assetSpliceRecovery:v1',

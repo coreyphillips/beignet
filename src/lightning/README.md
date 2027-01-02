@@ -1384,6 +1384,7 @@ const result = await node.recoverFromStaticChannelBackup(scb.channels);
 |-------|-----------|-------------|
 | `payment:received` | `(payment: IPaymentInfo)` | Incoming payment settled. |
 | `payment:sent` | `(payment: IPaymentInfo)` | Outgoing payment completed. |
+| `payment:itself` | `(payment: IPaymentInfo)` | A payment of the node to itself is done, out over one channel and in over another (`payment.itself`). In place of `payment:received`, `payment:sent` and `invoice:settled`. |
 | `payment:failed` | `(payment: IPaymentInfo)` | Outgoing payment failed. |
 | `payment:htlc-resolved` | `(event: IPaymentHtlcResolvedEvent)` | One offered HTLC of an outgoing payment reached a terminal state (fulfilled, irrevocably failed, or resolved on chain). A fulfilled HTLC is reported once, as `htlc:fulfilled` is. |
 | `payment:preimage` | `(event: IPaymentPreimageEvent)` | An outgoing payment's preimage became known, from update_fulfill_htlc or an on-chain claim, whatever the record's status was. From update_fulfill_htlc it is raised once per HTLC, as `htlc:fulfilled` is. |
