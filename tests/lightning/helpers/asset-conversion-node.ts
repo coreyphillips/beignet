@@ -204,6 +204,10 @@ export function finalTestNode(
 		provider?: ProviderOf;
 		/** #2359, opt-in: no `auxiliaryChannels` at all, a wallet without asset channels. */
 		withoutAssets?: boolean;
+		/** Opt-in: `wallet` is an ordinary one, and so is its node. */
+		ordinary?: boolean;
+		/** Opt-in: the chain that the node is on, in place of a new one. */
+		chain?: TestChain;
 		/** Opt-in: the peers that the node's operator names. */
 		finalChannelPeers?: string[];
 		/** Opt-in: the node's fee estimator, which it has none of otherwise. */
@@ -230,7 +234,7 @@ export function finalTestNode(
 	}
 	const seed = mnemonicToSeedSync(mnemonic);
 	const storage = release.nodeStorageView(db) as SqliteStorage;
-	const chain = new TestChain();
+	const chain = options.chain ?? new TestChain();
 	const chainBackend = new TestChainBackend(chain);
 	const calls: string[] = [];
 	const unexpected = async (): Promise<never> => {
@@ -249,12 +253,13 @@ export function finalTestNode(
 		// coins; a refusal case sets its own number (readyAt).
 		sponsorCoinsReady: (): number => 1_000_000
 	};
-	release.bindFinalDaemonView(
-		storage,
-		bip32RootFromSeed(seed),
-		fundingProvider,
-		chainBackend
-	);
+	if (!options.ordinary)
+		release.bindFinalDaemonView(
+			storage,
+			bip32RootFromSeed(seed),
+			fundingProvider,
+			chainBackend
+		);
 	const host =
 		options.host === undefined ? completeRecoveryHost(calls) : options.host;
 	const node = release.LightningNode.fromMnemonic(mnemonic, {
@@ -270,7 +275,7 @@ export function finalTestNode(
 		}),
 		...(options.feeEstimator && { feeEstimator: options.feeEstimator }),
 		...(options.localFeatures && { localFeatures: options.localFeatures }),
-		...(!options.withoutAssets && {
+		...(!(options.withoutAssets || options.ordinary) && {
 			auxiliaryChannels: {
 				provider: referenceProvider(),
 				resolveIncoming: (): undefined => undefined,

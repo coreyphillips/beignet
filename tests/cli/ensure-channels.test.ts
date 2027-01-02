@@ -12,6 +12,7 @@ describe('ensureMinimumChannels', () => {
 		const existing: ChannelInfo[] = [
 			{
 				channelId: 'aaa',
+				kind: 'ordinary',
 				peerPubkey: 'pub1',
 				state: 'NORMAL',
 				localBalanceSats: 50000,
@@ -21,6 +22,7 @@ describe('ensureMinimumChannels', () => {
 			},
 			{
 				channelId: 'bbb',
+				kind: 'ordinary',
 				peerPubkey: 'pub2',
 				state: 'NORMAL',
 				localBalanceSats: 50000,
@@ -37,6 +39,7 @@ describe('ensureMinimumChannels', () => {
 		const existing: ChannelInfo[] = [
 			{
 				channelId: 'aaa',
+				kind: 'ordinary',
 				peerPubkey: 'pub1',
 				state: 'NORMAL',
 				localBalanceSats: 50000,
@@ -97,6 +100,7 @@ describe('ensureMinimumChannels', () => {
 		const existing: ChannelInfo[] = [
 			{
 				channelId: 'aaa',
+				kind: 'ordinary',
 				peerPubkey: 'pub1',
 				state: 'NORMAL',
 				localBalanceSats: 50000,
@@ -108,6 +112,7 @@ describe('ensureMinimumChannels', () => {
 		const newChannels: ChannelInfo[] = [
 			{
 				channelId: 'bbb',
+				kind: 'ordinary',
 				peerPubkey: 'pub2',
 				state: 'AWAITING_FUNDING_CONFIRMED',
 				localBalanceSats: 100000,

@@ -734,7 +734,7 @@ The channel lists `SHUTTING_DOWN`, then `NEGOTIATING_CLOSING` once signed and `C
 
 ## Plain and asset channels in one wallet
 
-For a fresh regtest wallet, `beignet init --network regtest --asset-conversion` enrolls the original device in generation 6, the only one that also runs on mainnet ([below](#a-final-wallet-on-mainnet)). The profiles that the wallets enroll are:
+For a fresh regtest wallet, `beignet init --network regtest --asset-conversion` enrolls the original device in generation 6, the only one that also runs on mainnet ([below](#a-final-wallet-on-mainnet)). An ordinary wallet that exists becomes one of generation 6 in its place, with its channels ([below](#a-wallet-that-was-there-before)). The profiles that the wallets enroll are:
 
 - generation 2 (`--final-commitment-updates`): plain final Taproot channels;
 - generation 3 (`--dual-funded-assets`), 4 (`--asset-splice`) and 5 (`--asset-splice-recovery`): asset channels;
@@ -773,4 +773,12 @@ To an asset, a plan's `finalize` must return `proofDigest = sha256(fundingProofs
 - **An asset channel begins in bitcoin.** Both sides refuse an opening with an asset in it, so a host needs the whole conversion surface.
 - **The cap.** One final channel holds 5,000,000 sats at most. The engine of each side refuses more at an opening, a splice, an asset splice and a switch to an asset, so a host keeps its contributions and its terms within it. A switch back to bitcoin passes at any size. An ordinary channel has no cap.
 - **Two lists of peers** can stand side by side, and neither reads the other. A host's own list of the wallets that it switches channels with stops switches only: with a host on both sides a plain final channel still opens, by bit 463. `finalChannelPeers` stops plain final channels, and only while the wallet runs without a host, when nothing can be switched. A peer that an operator wants for both belongs on both.
-- **No later release takes it back.** From the first release with `mainnetFinalWallets:v1` on, every release starts the wallets that one made. An earlier release refuses to start them, and nobody watches their channels meanwhile: the channels are closed and the coins moved before anybody goes back.
+- **No later release takes it back.** From the first release with `mainnetFinalWallets:v1` on, every release starts the wallets that one made. An earlier release refuses to start them, and nobody watches their channels meanwhile: the final channels are closed, and `beignet wallet downgrade` makes an ordinary wallet of it, before anybody goes back.
+
+## A wallet that was there before
+
+`beignet wallet upgrade`, or `upgradeWallet: true` in `BeignetNode.create()`, makes a generation 6 wallet of an ordinary one, and `beignet wallet downgrade` takes it back. The [CLI README](../src/cli/README.md#an-existing-wallet-that-can-hold-assets) says what they keep and what they refuse. What a host has to know:
+
+- **Ordinary channels stand beside the final ones,** often with the same peer. `GET /channels` and `listChannels()` say the `kind` of each: `ordinary`, `final` (no asset in it) or `asset`. An `asset` channel that a conversion made names its assets in `assetIds`, as the 32 bytes of hex that the terms named, unless an earlier release made the conversion.
+- **An asset channel that was opened as an auxiliary channel** keeps a wallet from being upgraded until its close is settled (`OLD_ASSET_CHANNEL`).
+- **A moved wallet goes on.** A start at a new place is bound to it ([CLI README](../src/cli/README.md#a-wallet-that-was-moved-or-put-back-from-a-copy)). What the host keeps beside the wallet has to be moved with it.

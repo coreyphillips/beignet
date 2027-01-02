@@ -24,7 +24,10 @@ import {
 	buildTaprootToLocalOutput,
 	buildTaprootToRemoteOutput
 } from '../script/commitment-taproot';
-import { finalBranchReaders } from '../storage/final-branch-readers';
+import {
+	finalBranchReaders,
+	type IFinalFundingSource
+} from '../storage/final-branch-readers';
 import { finalDataLoss } from '../storage/final-data-loss';
 import {
 	finalChannelKeys,
@@ -46,22 +49,27 @@ export interface ILaterCommitment {
 	};
 }
 
-/** Whether the funding key of the output that `tx` spends, one of `fundings`, has signed it. */
-function signedByFunding(
+/** The form of a commitment (BOLT 3), which no close has. */
+export function hasCommitmentForm(tx: Transaction): boolean {
+	return (
+		tx.ins.length === 1 &&
+		tx.locktime >>> 24 === 0x20 &&
+		tx.ins[0].sequence >>> 24 === 0x80
+	);
+}
+
+/** The one of `fundings` that `tx` spends, where the key of that output has signed it. */
+function signingFunding(
 	tx: Transaction,
-	fundings: readonly {
-		txid: string;
-		outputIndex: number;
-		ref: { fundingTxHex: string };
-	}[]
-): boolean {
+	fundings: readonly IFinalFundingSource[]
+): IFinalFundingSource | undefined {
 	const [{ hash, index, witness }] = tx.ins;
 	const txid = Buffer.from(hash).reverse().toString('hex');
 	const funding = fundings.find(
 		(f) => f.txid === txid && f.outputIndex === index
 	);
 	if (!funding || witness.length !== 1 || witness[0].length !== 64)
-		return false;
+		return undefined;
 	const { script, value } = Transaction.fromHex(funding.ref.fundingTxHex).outs[
 		index
 	];
@@ -71,7 +79,9 @@ function signedByFunding(
 		[value],
 		Transaction.SIGHASH_DEFAULT
 	);
-	return ecc.verifySchnorr(digest, script.subarray(2), witness[0]);
+	return ecc.verifySchnorr(digest, script.subarray(2), witness[0])
+		? funding
+		: undefined;
 }
 
 /**
@@ -88,15 +98,7 @@ export function laterCommitment(
 ): ILaterCommitment | undefined {
 	const session = storage.loadFinalOpeningSession(id);
 	const readers = finalBranchReaders(storage);
-	// The form of a commitment (BOLT 3), which no close has.
-	if (
-		!session ||
-		!readers ||
-		parent.ins.length !== 1 ||
-		parent.locktime >>> 24 !== 0x20 ||
-		parent.ins[0].sequence >>> 24 !== 0x80
-	)
-		return undefined;
+	if (!session || !readers || !hasCommitmentForm(parent)) return undefined;
 	const fundings = readers.finalFundingReferences(id);
 	// The side that starts a splice can give it that form too.
 	if (fundings.some(({ txid }) => txid === parent.getId())) return undefined;
@@ -111,9 +113,11 @@ export function laterCommitment(
 		opener.paymentBasepoint,
 		acceptor.paymentBasepoint
 	);
+	const funding = signingFunding(parent, fundings);
+	// A splice keeps the number: on a funding after it, none is in the data here.
 	if (
-		height <= readers.finalOwnStates(id).signed ||
-		!signedByFunding(parent, fundings)
+		!funding ||
+		(funding.source !== 'later' && height <= readers.finalOwnStates(id).signed)
 	)
 		return undefined;
 

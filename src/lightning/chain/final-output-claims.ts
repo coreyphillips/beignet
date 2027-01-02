@@ -327,7 +327,21 @@ export function finalChannelOutputClaims(
 			: hasFinalBranchRows(runtime.storage, channelId)
 			? finalSpendBranch(runtime.storage, channelId, parent)
 			: undefined;
-	if (spend === null) return [];
+	if (spend === null) {
+		// On a funding that came after all that the data here has.
+		const later = laterCommitment(runtime, channelId, parent);
+		return later
+			? commitmentClaims(
+					runtime,
+					channelId,
+					parent,
+					destination,
+					feeRate,
+					rules,
+					{ ...later, preimageOf: () => undefined }
+			  )
+			: [];
+	}
 	// One claim build reads each source of peer secrets once.
 	const readers = spend && finalBranchReaders(runtime.storage);
 	if (readers)

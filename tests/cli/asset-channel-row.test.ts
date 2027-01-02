@@ -60,9 +60,13 @@ describe('the asset flag on a daemon channel row', () => {
 		const asset = toChannelInfo({ ...row, auxiliary: true });
 		expect(asset.auxiliary).to.equal(true);
 
-		// The flag is the only difference: the row's own figures stay on it.
+		// The flag and the kind are the only difference: the row's own figures
+		// stay on it.
 		const { auxiliary: _flag, ...rest } = asset;
-		expect(JSON.stringify(rest)).to.equal(JSON.stringify(ordinary));
+		expect([ordinary.kind, asset.kind]).to.deep.equal(['ordinary', 'asset']);
+		expect(JSON.stringify({ ...rest, kind: 'ordinary' })).to.equal(
+			JSON.stringify(ordinary)
+		);
 		expect(asset.localBalanceSats).to.equal(60_000);
 		expect(asset.capacitySats).to.equal(100_000);
 	});

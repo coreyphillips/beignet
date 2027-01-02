@@ -42,9 +42,8 @@ const INVALID = 'Invalid pending final wallet initialization';
 const DEVICE_BOUND =
 	"This wallet's channels live on this disk only. " +
 	'Your recovery words bring back on-chain bitcoin, never a channel or an asset. ' +
-	'A copy of this folder cannot sign, close or claim. ' +
+	'Two copies of this folder that run can lose what is in its channels: moved or restored, it asks for your word that no other one runs. ' +
 	'If the disk is lost while channels are open, their balance is lost unless the other side closes, and even then no tool collects it yet. ' +
-	'Never copy, move or roll back this folder. ' +
 	'Keep it online: never off for more than a few hours, and never while a payment is open. ' +
 	'Keep a confirmed coin of 25,000 sats for fees. ' +
 	'Such wallets are new: one final channel holds 5,000,000 sats at most. ' +

@@ -6142,7 +6142,13 @@ export class AssetConversionTransport {
 			if (!records) throw new Error(NOT_RECORDED);
 			// An orphan of the channel is withdrawn first (amendment B1).
 			if (this.recordOpen(a.id)) throw new Error(OTHER_ATTEMPT);
-			a.recorded = records.recordConversionAttempt(a.id, fields);
+			a.recorded = records.recordConversionAttempt(
+				a.id,
+				fields,
+				fields.direction === 'to-asset'
+					? a.terms!.units.issuances.map(({ assetId }) => assetId)
+					: undefined
+			);
 			return true;
 		} catch (error) {
 			try {

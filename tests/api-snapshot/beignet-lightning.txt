@@ -3774,6 +3774,7 @@ function channel.buildLocalCommitment(state: channel.IChannelState, perCommitmen
 function channel.buildRemoteCommitment(state: channel.IChannelState, remotePerCommitmentPoint: Buffer, commitmentNumber?: bigint): channel.IBuiltCommitment
 function channel.calculateCommitmentFee(feeratePerKw: number, numUntrimmedHtlcs: number, isAnchor?: boolean, isTaproot?: boolean): bigint
 function channel.canonicalAssetConversionTerms(terms: channel.IAssetConversionTerms): channel.IAssetConversionTerms
+function channel.carriesAssetState(state: { auxiliaryState?: unknown; fundingTaprootMerkleRoot?: unknown; channelType: Buffer | null; }): boolean
 function channel.committedFeeRate(state: channel.IChannelState): number
 function channel.compositeSpliceStageAtLeast(stage: channel.CompositeSpliceStage, floor: channel.CompositeSpliceStage): boolean
 function channel.compositeSpliceStageIsTerminal(stage: channel.CompositeSpliceStage): boolean
@@ -6870,6 +6871,7 @@ member node.ChannelFundingUnavailableCode.FUNDING_PROVIDER_REQUIRED = "FUNDING_P
 member node.ChannelFundingUnavailableCode.INSUFFICIENT_BALANCE = "INSUFFICIENT_BALANCE"
 class node.ChannelFundingUnavailableError extends beignet#CodedError<node.ChannelFundingUnavailableCode>
 constructor node.ChannelFundingUnavailableError(code: node.ChannelFundingUnavailableCode, message: string)
+type node.ChannelKind = 'ordinary' | 'final' | 'asset'
 class node.CompositeSpliceEngine
 constructor node.CompositeSpliceEngine(deps: node.ICompositeSpliceEngineDeps)
 method node.CompositeSpliceEngine.abort(id: Buffer, reason?: string): { ok: boolean; error?: string; code?: node.CompositeSpliceRefusalCode; }
@@ -6932,6 +6934,7 @@ property node.IChannelHealth.remoteBalancePct: number
 property node.IChannelHealth.state: string
 property node.IChannelHealth.warnings: string[]
 interface node.IChannelInfo
+property node.IChannelInfo.assetIds?: string[]
 property node.IChannelInfo.auxiliary?: true
 property node.IChannelInfo.channelId: Buffer
 property node.IChannelInfo.channelType: Buffer | null
@@ -6954,6 +6957,7 @@ property node.IChannelInfo.htlcMinimumMsat?: bigint
 property node.IChannelInfo.htlcUsable?: boolean
 property node.IChannelInfo.isOpener?: boolean
 property node.IChannelInfo.isPrivate?: boolean
+property node.IChannelInfo.kind?: node.ChannelKind
 property node.IChannelInfo.localBalanceMsat: bigint
 property node.IChannelInfo.localDataLoss?: true
 property node.IChannelInfo.localReserveMsat?: bigint

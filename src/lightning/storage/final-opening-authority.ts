@@ -5,6 +5,7 @@ import { nodeFs } from '../../utils/node-builtins';
 import { hmacSha256, randomBytes, sha256 } from '../crypto/provider';
 import { hkdfKey, encryptValue, decryptValue } from './encryption';
 import { bindFinalNetwork } from './final-wallet-network';
+import { nodeWalletFiles, type IFinalWalletFiles } from './final-wallet-files';
 import { loadBetterSqlite3 } from './sqlite-binding';
 
 export const SIGNER_SUFFIX = '.opening-signer';
@@ -22,6 +23,24 @@ const RELEASED_INPUT = 'released';
  * filesHash(). An earlier version reads it as any other claim.
  */
 const FILES_SLOT = 'original-files';
+/**
+ * A later claim on them, `binding/<n>`, when the wallet was moved or put back
+ * from a copy. The last one decides, and its result is the root of the nonces
+ * of cooperative closes from then on: another copy can have promised or
+ * answered one under the root before it.
+ */
+const BINDING = 'binding/';
+/** One claim for each channel whose opening the signer has signed. */
+const SIGNED_OPENINGS =
+	"SELECT slot FROM claims WHERE slot GLOB 'enforceable-exit/*'";
+const KEY_ALLOCATION = 'key-allocation/';
+/**
+ * A binding and an upgrade skip up to so many channel key indexes, by chance
+ * and not by count: an older copy does not know how many were given out, and
+ * two copies of one state must not skip the same number. An index is used for
+ * one channel, or for one attempt at a splice, whose nonces follow from it.
+ */
+const KEY_SKIP = 2 ** 22;
 const TRANSCRIPT = /^[0-9a-f]{64}$/;
 const OUTPOINT = /^[0-9a-f]{64}:(0|[1-9][0-9]*)$/;
 const RELEASE_KEY = /^[0-9a-z][0-9a-z/_-]{0,199}$/;
@@ -104,22 +123,10 @@ function descriptor(file: string, canonicalFile = file): string {
 	return fieldsHash(fileFields(file, canonicalFile));
 }
 
-/**
- * Both files without their device number: the system hands it out at each
- * mount, so a reboot can change it. A file copy differs in one of the
- * others; a clone or snapshot of the whole volume does not. A file system
- * that reports no birth time keeps the number: two volumes can give two
- * files the same inode.
- */
-function filesHash(files: FileFields[]): string {
-	return fieldsHash(
-		files.map(([location, device, inode, birthTime]): string[] => [
-			location,
-			...(birthTime === '0' ? [device] : []),
-			inode,
-			birthTime
-		])
-	);
+/** Both files as they are named on this device. */
+function filesHash(files: IFinalWalletFiles, wallet: string): string {
+	const names = [wallet, wallet + SIGNER_SUFFIX].map((f) => files.identity(f));
+	return sha256(Buffer.from('[' + names.join(',') + ']')).toString('hex');
 }
 
 function bindingKey(key: Buffer, identity: string): Buffer {
@@ -184,32 +191,118 @@ export function installOpeningAuthority(
 			sha256(secret).toString('hex')
 		]);
 		const seal = bindingKey(key, identity);
-		signer.transaction(() => {
-			signer.exec(`
-				CREATE TABLE ${SIGNER_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), device TEXT NOT NULL, claim_count_tag TEXT NOT NULL);
-				CREATE TABLE claims (slot TEXT NOT NULL PRIMARY KEY, claim TEXT NOT NULL);
-			`);
-			signer
-				.prepare(
-					`INSERT INTO ${SIGNER_TABLE} (id, device, claim_count_tag) VALUES (1, ?, ?)`
-				)
-				.run(
-					encryptValue(
-						seal,
-						JSON.stringify([origin, secret.toString('hex'), daemonGenerated])
-					),
-					claimCountTag(secret, 0)
-				);
-		})();
-		db.transaction(() => {
-			db.exec('ALTER TABLE final_wallet_format ADD COLUMN signer_binding TEXT');
-			db.prepare(
-				'UPDATE final_wallet_format SET signer_binding = ? WHERE id = 1'
-			).run(encryptValue(seal, origin));
-		})();
+		signer.transaction(() =>
+			createSigner(signer, seal, origin, secret, daemonGenerated)
+		)();
+		linkSigner(db, seal, origin);
 	} finally {
 		signer.close();
 	}
+}
+
+function createSigner(
+	signer: Database.Database,
+	seal: Buffer,
+	origin: string,
+	secret: Buffer,
+	daemonGenerated: boolean
+): void {
+	signer.exec(`
+		CREATE TABLE ${SIGNER_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), device TEXT NOT NULL, claim_count_tag TEXT NOT NULL);
+		CREATE TABLE claims (slot TEXT NOT NULL PRIMARY KEY, claim TEXT NOT NULL);
+	`);
+	signer
+		.prepare(
+			`INSERT INTO ${SIGNER_TABLE} (id, device, claim_count_tag) VALUES (1, ?, ?)`
+		)
+		.run(
+			encryptValue(
+				seal,
+				JSON.stringify([origin, secret.toString('hex'), daemonGenerated])
+			),
+			claimCountTag(secret, 0)
+		);
+}
+
+/** Names the wallet's signer in its database. */
+function linkSigner(db: Database.Database, seal: Buffer, origin: string): void {
+	db.transaction(() => {
+		db.exec('ALTER TABLE final_wallet_format ADD COLUMN signer_binding TEXT');
+		db.prepare(
+			'UPDATE final_wallet_format SET signer_binding = ? WHERE id = 1'
+		).run(encryptValue(seal, origin));
+	})();
+}
+
+/** What SQLite says of a file that is no database, and of one without the signer's tables. */
+const NO_SIGNER = ['SQLITE_NOTADB', 'SQLITE_ERROR'];
+
+function mayHaveSigned(signerFile: string, files: IFinalWalletFiles): boolean {
+	let signer: Database.Database | undefined;
+	try {
+		signer = files.open(signerFile, { fileMustExist: true, timeout: 0 });
+		return !!signer.prepare(`${SIGNED_OPENINGS} LIMIT 1`).get();
+	} catch (error) {
+		return !NO_SIGNER.includes((error as { code?: string }).code ?? '');
+	} finally {
+		signer?.close();
+	}
+}
+
+/**
+ * Take the signer away that is beside the database `file` and not its own. One
+ * that has signed for a channel, or that does not read, gets another name: the
+ * database of that channel can come back, and needs it then.
+ */
+export function setSignerAside(file: string, files: IFinalWalletFiles): void {
+	const signerFile = file + SIGNER_SUFFIX;
+	if (files.exists(signerFile) && mayHaveSigned(signerFile, files)) {
+		let n = 1;
+		while (files.exists(`${signerFile}.${n}`)) n++;
+		files.rename(signerFile, `${signerFile}.${n}`);
+	}
+	files.remove(signerFile);
+}
+
+/**
+ * Give a wallet that becomes a final one its signer, in the transaction of its
+ * database `db` that makes it one: the signer is whole and on the disk before
+ * that commits, and replaces one that an upgrade left which did not. It holds
+ * the claim on its two files from the start. `minimum` is the first channel
+ * key index that the wallet's database knows to be free.
+ */
+export function enrollOpeningAuthority(
+	db: Database.Database,
+	file: string,
+	key: Buffer,
+	identity: string,
+	files: IFinalWalletFiles,
+	minimum: number
+): void {
+	const signerFile = file + SIGNER_SUFFIX;
+	setSignerAside(file, files);
+	files.create(signerFile);
+	files.settle(file);
+	const secret = randomBytes(32);
+	const origin = JSON.stringify([
+		...[file, signerFile].map((f) => fieldsHash([files.identity(f)])),
+		sha256(secret).toString('hex')
+	]);
+	const seal = bindingKey(key, identity);
+	const signer = files.open(signerFile, { fileMustExist: true, timeout: 0 });
+	try {
+		signer.pragma('synchronous = EXTRA');
+		signer.pragma('auto_vacuum = FULL');
+		signer.transaction(() => {
+			createSigner(signer, seal, origin, secret, true);
+			FinalOpeningAuthority.enroll(signer, secret, file, files, minimum);
+		})();
+	} finally {
+		secret.fill(0);
+		signer.close();
+	}
+	files.sync(signerFile);
+	linkSigner(db, seal, origin);
 }
 
 interface WalletOrigin {
@@ -356,43 +449,73 @@ interface Claim {
 	result: string | null;
 }
 
+/** Another program holds the database that gave this error. */
+export function isBusy(error: unknown): boolean {
+	return String((error as { code?: unknown })?.code).startsWith('SQLITE_BUSY');
+}
+
 /** An original wallet's separate device journal. Its key and claims never enter a wallet backup. */
 export class FinalOpeningAuthority {
+	/** Both files as they are named on this device, and '' where they have no name on it. */
+	private files = '';
+	/** Of the nonces of cooperative closes: that of the last binding, else the secret. */
+	private root: Buffer;
+	/** The signer was bound to other files: it signs nothing before `bind`. */
+	moved = false;
+
 	private constructor(
 		private readonly db: Database.Database,
 		private readonly secret: Buffer,
 		private readonly wallet: string,
-		private readonly files: string,
+		private readonly on: IFinalWalletFiles,
 		private readonly daemonGenerated: boolean
-	) {}
+	) {
+		this.root = secret;
+		try {
+			this.files = filesHash(on, wallet);
+		} catch {
+			// Another device, which has no name for them: so no claim names them.
+		}
+	}
 
+	/** The signer that is bound to this wallet's files, or null. */
 	static open(
 		walletDb: Database.Database,
 		file: string,
 		key: Buffer,
-		identity: string
+		identity: string,
+		files = nodeWalletFiles
+	): FinalOpeningAuthority | null {
+		let authority: FinalOpeningAuthority | null = null;
+		try {
+			authority = this.find(walletDb, file, key, identity, files);
+		} catch (error) {
+			if (!isBusy(error)) throw error;
+		}
+		if (!authority?.moved) return authority;
+		authority.close();
+		return null;
+	}
+
+	/**
+	 * The signer of this wallet, also one that is bound to other files, which
+	 * `moved` tells. Null without one that can be used. It throws where another
+	 * program holds it.
+	 */
+	static find(
+		walletDb: Database.Database,
+		file: string,
+		key: Buffer,
+		identity: string,
+		files: IFinalWalletFiles
 	): FinalOpeningAuthority | null {
 		const origin = getOrigin(walletDb, key, identity);
 		if (!origin.files) return null;
-		const [walletFile, signerFile] = origin.files;
 		const signerPath = file + SIGNER_SUFFIX;
-		const walletFields = fileFields(file);
-		const stat = nodeFs().lstatSync(signerPath, { throwIfNoEntry: false });
-		if (!stat?.isFile()) return null;
-		const signerFields = fileFields(signerPath);
-		const enrolled =
-			fieldsHash(walletFields) === walletFile &&
-			fieldsHash(signerFields) === signerFile;
-		const Sqlite = loadBetterSqlite3();
 		let db: Database.Database | undefined;
 		try {
-			for (const suffix of ['-journal', '-shm', '-wal']) {
-				const sidecar = nodeFs().lstatSync(signerPath + suffix, {
-					throwIfNoEntry: false
-				});
-				if (sidecar && !sidecar.isFile()) return null;
-			}
-			const opened = new Sqlite(signerPath, {
+			if (!files.exists(signerPath)) return null;
+			const opened = files.open(signerPath, {
 				fileMustExist: true,
 				timeout: 0
 			});
@@ -420,7 +543,7 @@ export class FinalOpeningAuthority {
 				db,
 				secret,
 				file,
-				filesHash([walletFields, signerFields]),
+				files,
 				daemonGenerated === true
 			);
 			for (const row of db
@@ -428,42 +551,110 @@ export class FinalOpeningAuthority {
 				.iterate() as Iterable<{ slot: string; claim: string }>) {
 				authority.decodeClaim(row.slot, row.claim);
 			}
-			authority.admitFiles(enrolled);
+			authority.admitFiles(origin.files);
 			bindFinalNetwork(authority, identity);
 			return authority;
-		} catch {
+		} catch (error) {
 			// Public replay and an already signed exit survive a lost or damaged signer.
 			db?.close();
+			if (isBusy(error)) throw error;
 			return null;
 		}
 	}
 
+	/** The first claims of a signer that is being made: its files, and the key indexes that it leaves out. */
+	static enroll(
+		db: Database.Database,
+		secret: Buffer,
+		wallet: string,
+		files: IFinalWalletFiles,
+		minimum: number
+	): void {
+		const signer = new FinalOpeningAuthority(db, secret, wallet, files, true);
+		signer.claim(FILES_SLOT, signer.files);
+		signer.skipChannelKeys(minimum);
+	}
+
 	close(): void {
 		this.secret.fill(0);
+		this.root.fill(0);
 		this.db.close();
 	}
 
 	/**
 	 * The signer's claim on its files decides. A new wallet or one of an
-	 * earlier version has none yet: there the origin decides, `enrolled`, and
-	 * the claim is made. If that fails the wallet still opens, held to these
-	 * files like any other, and the next open tries again.
+	 * earlier version has none yet: there the `origin` decides, and the claim is
+	 * made. If that fails the wallet still opens, held to these files like any
+	 * other, and the next open tries again.
 	 */
-	private admitFiles(enrolled: boolean): void {
-		const claim = this.read(FILES_SLOT);
-		if (claim ? claim.transcript !== this.files : !enrolled)
-			throw new Error('Original opening signer files have changed');
-		if (claim) return;
+	private admitFiles(origin: [string, string]): void {
+		const bound = this.lastBinding() ?? this.read(FILES_SLOT);
+		if (bound) {
+			this.moved = bound.transcript !== this.files;
+			if (bound.result) this.root = Buffer.from(bound.result, 'hex');
+			return;
+		}
+		this.moved = [this.wallet, this.wallet + SIGNER_SUFFIX].some(
+			(file, i) => descriptor(file) !== origin[i]
+		);
+		if (this.moved) return;
 		try {
+			this.settleFiles();
 			this.claim(FILES_SLOT, this.files);
 		} catch {
 			// The origin admits this wallet without it.
 		}
 	}
 
+	private settleFiles(): void {
+		this.on.settle(this.wallet);
+		this.on.settle(this.wallet + SIGNER_SUFFIX);
+		this.files = filesHash(this.on, this.wallet);
+	}
+
+	/** The last slot with `prefix`, whose names all have one length. */
+	private lastSlot(prefix: string): string | undefined {
+		const row = this.db
+			.prepare(
+				"SELECT slot FROM claims WHERE slot GLOB ? || '*' ORDER BY slot DESC LIMIT 1"
+			)
+			.get(prefix) as { slot: string } | undefined;
+		return row?.slot;
+	}
+
+	private lastBinding(): Claim | null {
+		const slot = this.lastSlot(BINDING);
+		const claim = slot === undefined ? null : this.read(slot);
+		if (claim && !TRANSCRIPT.test(claim.result ?? ''))
+			throw new Error('Invalid opening signer binding');
+		return claim;
+	}
+
+	/**
+	 * Bind the signer to the files that it is on now. What another copy can have
+	 * used is new from here on: the root of the nonces of cooperative closes, and
+	 * the channel key indexes, of which the wallet's database knows `minimum` to
+	 * be free. The nonces of this side's own commitments stay: a share under one
+	 * is in no message, and leaves only in an exit.
+	 */
+	bind(minimum: number): void {
+		this.settleFiles();
+		this.moved = false;
+		const last = this.lastSlot(BINDING)?.slice(BINDING.length) ?? '0';
+		const slot = BINDING + String(Number(last) + 1).padStart(10, '0');
+		const root = randomBytes(32);
+		this.db
+			.transaction(() => {
+				this.lock(slot, this.files);
+				this.finish(slot, this.files, root);
+				this.skipChannelKeys(minimum);
+			})
+			.immediate();
+		this.root = root;
+	}
+
 	private verifyFiles(): void {
-		const signer = this.wallet + SIGNER_SUFFIX;
-		if (filesHash([fileFields(this.wallet), fileFields(signer)]) !== this.files)
+		if (this.moved || filesHash(this.on, this.wallet) !== this.files)
 			throw new Error('Original opening signer files have changed');
 	}
 
@@ -513,6 +704,12 @@ export class FinalOpeningAuthority {
 	nonceContext(candidateKey: Buffer): Buffer {
 		this.verifyFiles();
 		return hmacSha256(this.secret, candidateKey);
+	}
+
+	/** The same for a cooperative close alone, whose shares go to the peer: new at each binding. */
+	closeNonceContext(candidateKey: Buffer): Buffer {
+		this.verifyFiles();
+		return hmacSha256(this.root, candidateKey);
 	}
 
 	private claimKey(slot: string): Buffer {
@@ -884,7 +1081,7 @@ export class FinalOpeningAuthority {
 	requireAllocatedChannelKey(index: number): void {
 		this.verifyFiles();
 		if (
-			this.read('key-allocation/' + String(index).padStart(10, '0'))
+			this.read(KEY_ALLOCATION + String(index).padStart(10, '0'))
 				?.transcript !== String(index)
 		)
 			throw new Error('Opening must use a previously allocated device key');
@@ -894,31 +1091,38 @@ export class FinalOpeningAuthority {
 		this.verifyFiles();
 		return this.db
 			.transaction(() => {
-				const previous = this.db
-					.prepare(
-						"SELECT slot FROM claims WHERE slot GLOB 'key-allocation/*' ORDER BY slot DESC LIMIT 1"
-					)
-					.get() as { slot: string } | undefined;
-				let highest = 0;
-				if (previous) {
-					const value = previous.slot.slice('key-allocation/'.length);
-					highest = Number(value);
-					if (
-						!/^[0-9]{10}$/.test(value) ||
-						this.read(previous.slot)?.transcript !== String(highest)
-					)
-						throw new Error('Invalid original wallet channel key allocation');
-				}
-				const index = Math.max(highest + 1, minimum);
+				const index = Math.max(this.highestChannelKey() + 1, minimum);
 				if (!Number.isSafeInteger(index) || index < 1 || index > 0x7fffffff)
 					throw new Error('Channel key index exhausted');
-				this.lock(
-					'key-allocation/' + String(index).padStart(10, '0'),
-					String(index)
-				);
+				this.lockChannelKey(index);
 				return index;
 			})
 			.immediate();
+	}
+
+	private highestChannelKey(): number {
+		const slot = this.lastSlot(KEY_ALLOCATION);
+		if (slot === undefined) return 0;
+		const value = slot.slice(KEY_ALLOCATION.length);
+		const highest = Number(value);
+		if (
+			!/^[0-9]{10}$/.test(value) ||
+			this.read(slot)?.transcript !== String(highest)
+		)
+			throw new Error('Invalid original wallet channel key allocation');
+		return highest;
+	}
+
+	private lockChannelKey(index: number): void {
+		this.lock(KEY_ALLOCATION + String(index).padStart(10, '0'), String(index));
+	}
+
+	/** Go on with the channel key indexes far ahead: see KEY_SKIP. */
+	private skipChannelKeys(minimum: number): void {
+		this.lockChannelKey(
+			Math.max(this.highestChannelKey() + 1, minimum) +
+				(randomBytes(4).readUInt32BE(0) % KEY_SKIP)
+		);
 	}
 
 	/** Retain this exact enforceable exit before a peer can acquire spend authority. */
@@ -981,6 +1185,13 @@ export class FinalOpeningAuthority {
 	exitRequest(channelId: string): string | null {
 		this.verifyFiles();
 		return this.read('exit-request/' + channelId)?.transcript ?? null;
+	}
+
+	/** The channels whose opening this signer has signed. */
+	signedOpenings(): string[] {
+		return (this.db.prepare(SIGNED_OPENINGS).pluck().all() as string[]).map(
+			(slot) => slot.slice('enforceable-exit/'.length)
+		);
 	}
 
 	assertEnforceableExits(load: (channelId: string) => Buffer | null): void {

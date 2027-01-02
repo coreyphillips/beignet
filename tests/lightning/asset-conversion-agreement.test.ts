@@ -33,6 +33,7 @@ import {
 	stfu,
 	storeTerms,
 	tableRows,
+	withoutAssetNames,
 	termsFrames,
 	termsIdentity,
 	track,
@@ -260,7 +261,12 @@ describe('Asset conversion agreement to the fence (#2151 step 3a, test 5)', func
 						conversionKinds(p.stores[i], p.id).slice(kindsBefore[i]),
 						'side ' + i + (i === G ? ' (giver)' : ' (taker)')
 					).to.deep.equal(ended);
-					const changed = changedRows(rows[i], tableRows(p.stores[i]));
+					const { named, others: changed } = withoutAssetNames(
+						changedRows(rows[i], tableRows(p.stores[i])),
+						p.id
+					);
+					// A switch to an asset keeps the names of its assets.
+					expect(named).to.equal(kind === 'plain');
 					expect(changed, changed.join('\n')).to.have.length(4 + ended.length);
 					expect(
 						[

@@ -110,7 +110,7 @@ import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ForwardingRow } from '../storage/types';
 import type { IFinalOpeningRuntime } from './final-opening-runtime';
 import { FinalUpdateDataLossError } from '../storage/final-channel-updates';
-import { finalDataLoss } from '../storage/final-data-loss';
+import { finalDataLoss, finalUnproven } from '../storage/final-data-loss';
 import { isFinalCommitmentUpdate } from './final-commitment-transport';
 import {
 	ASSET_CONVERSION_BUMP_TEXTS,
@@ -167,6 +167,7 @@ import {
 	SPLICE_CONFLICT_DEPTH,
 	type IFundingSpends
 } from '../chain/chain-watcher';
+import { hasCommitmentForm } from '../chain/later-commitment';
 import { reportCurrent } from '../chain/report-tip';
 import { ASSET_CONVERSION_TEXTS } from './asset-conversion-terms';
 import type { IFinalOpeningMessage } from './final-opening-runtime';
@@ -1544,14 +1545,23 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		return (this.waits ??= new FinalDeadlineWaits({
 			store: () => this.config.finalOpening!.storage,
 			heard: (id) =>
-				this.finalDataIsOlder(id) ? 0 : this.finalTransport?.heardAt(id),
+				this.finalDataIsOlder(id)
+					? 0
+					: this.finalUnproven(id)
+					? undefined
+					: this.finalTransport?.heardAt(id),
+			unproven: (id) => this.finalUnproven(id),
 			limit: (id, payment) => this.config.finalPaymentLimit?.(id, payment),
-			waits: (id, untilHeight) =>
+			waits: (id, until) =>
 				this.emitContained(
 					'final:exit-waits',
 					Buffer.from(id, 'hex'),
-					untilHeight === undefined ? null : 'peer',
-					untilHeight === undefined ? undefined : `until block ${untilHeight}`
+					until === null ? null : 'peer',
+					until === null
+						? undefined
+						: until === 'peer'
+						? 'until the peer has spoken'
+						: `until block ${until}`
 				),
 			failed: (id, error) =>
 				this.containedFinalRead(id)(() => {
@@ -8005,6 +8015,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					spendingTx.toBuffer(),
 					runtime.root
 				);
+				if (
+					!mutual &&
+					this.followLaterFunding(channelIdHex, spendingTx, spends)
+				)
+					return [];
 				// A close names its funding by what it spends: a released
 				// conversion's branch (#2151 Step 4c2, V2-S1), a plain era's
 				// exit (#2350), and an asset current type's candidate, which
@@ -14353,6 +14368,39 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			this.assetPaymentsFundingVerified(id, true);
 		return received;
 	}
+	/**
+	 * An older copy of the data meets a splice that came after it as an unknown
+	 * transaction, which has not the form of a commitment and spends a funding.
+	 * The close that pays this side is on an output of it then, so those that
+	 * can be the channel's are watched. True where `tx` spends such an output
+	 * itself: that can be its owner's own payment, and closes no channel. Where
+	 * the data does not read, `tx` counts as a close, and the next report of it
+	 * looks again.
+	 */
+	private followLaterFunding(
+		id: string,
+		tx: bitcoin.Transaction,
+		spends: readonly string[]
+	): boolean {
+		const readers = finalBranchReaders(this.config.finalOpening!.storage);
+		if (!readers || hasCommitmentForm(tx)) return false;
+		try {
+			const spent = readers
+				.finalFundingReferences(id)
+				.find((f) => spends.includes(f.txid + ':' + f.outputIndex));
+			for (const ref of readers.noteLaterFundings(id, tx))
+				this.watchFinalSplice(id, ref);
+			return spent?.source === 'later';
+		} catch (error) {
+			this.emitContained(
+				'error',
+				Buffer.from(id, 'hex'),
+				'Later funding not read: ' + describeThrown(error)
+			);
+			return false;
+		}
+	}
+
 	private watchFinalSplice(
 		id: string,
 		ref: Pick<IFinalFundingReference, 'fundingTxHex' | 'fundingOutputIndex'>,
@@ -16481,6 +16529,11 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 			: close;
 	}
 
+	/** Whether the peer has still to say that the data here of a final channel is the newest. */
+	private finalUnproven(id: string): boolean {
+		return finalUnproven(this.config.finalOpening!.storage, id);
+	}
+
 	/** Whether the data here of a final channel is known to be older than its peer's (#2434). */
 	private finalDataIsOlder(id: string): boolean {
 		try {
@@ -16852,7 +16905,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 						? undefined
 						: this.finalSplice?.waitsFor(candidate.channelId) ??
 						  this.assetSplice?.waitsFor(candidate.channelId);
+				const assetIds =
+					typeRecord?.type === 'asset' &&
+					storage.finalChannelAssetIds?.(
+						candidate.channelId,
+						typeRecord.parent
+					);
 				return {
+					kind: kind === 'asset' ? 'asset' : 'final',
+					...(assetIds && { assetIds }),
 					...(kind === 'asset' && { auxiliary: true as const }),
 					channelId: Buffer.from(candidate.channelId, 'hex'),
 					channelType: Buffer.from(
@@ -16910,6 +16971,12 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 							: 0n,
 					htlcUsable: !!enabled && !status?.pending,
 					...(older && { localDataLoss: true as const }),
+					...(!dataLoss &&
+						!seenClose &&
+						!exitToBroadcast &&
+						this.finalUnproven(candidate.channelId) && {
+							restoreRecencyUnproven: true
+						}),
 					...(spliceWait && { spliceWait }),
 					...(conversion && { conversion }),
 					...(closeStatus && { closeStatus }),

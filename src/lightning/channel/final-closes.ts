@@ -16,12 +16,12 @@ import {
 } from '../chain/final-close';
 import { IRREVOCABLE_DEPTH } from '../chain/types';
 import type { ICloseStatus } from '../node/types';
+import {
+	FINAL_CLOSE_DEPTH as OVER_DEPTH,
+	FINAL_CLOSE_ROWS as ROWS
+} from '../storage/final-close-row';
 import type { SqliteStorage } from '../storage/sqlite-storage';
 import type { ChannelCloseReason } from './channel-state';
-
-const ROWS = 'final-close/';
-/** This deep a transaction counts as there to stay, as in the claims of an asset channel. */
-const OVER_DEPTH = 6;
 
 /**
  * What an output of a closed channel waits for. `block`: the transaction that

@@ -45,6 +45,7 @@ describe('connectAndOpenChannel', () => {
 	it('returns ChannelInfo after connect + open', () => {
 		const result: ChannelInfo = {
 			channelId: 'aabb'.repeat(16),
+			kind: 'ordinary',
 			peerPubkey: '02' + 'cc'.repeat(32),
 			state: 'AWAITING_FUNDING_CONFIRMED',
 			localBalanceSats: 100000,

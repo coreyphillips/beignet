@@ -1469,6 +1469,13 @@ export interface IAssetInvoiceOptions {
 	inParts?: boolean;
 }
 
+/**
+ * `ordinary`: a channel for bitcoin, as any wallet has it. `final`: one of a
+ * wallet that can hold assets, with no asset in it: it waits for its asset, or
+ * has given it back. `asset`: one that carries an asset.
+ */
+export type ChannelKind = 'ordinary' | 'final' | 'asset';
+
 export interface IChannelInfo {
 	channelId: Buffer;
 	peerPubkey: string;
@@ -1556,6 +1563,10 @@ export interface IChannelInfo {
 	 * unless the operator's acceptStaleStateRisk acknowledgement covers the
 	 * negotiation. Present only while the hold stands; it is the reason a
 	 * NORMAL channel can report htlcUsable false.
+	 *
+	 * On a final or an asset channel: its wallet was moved or put back from a
+	 * copy of its files, and the peer has not said yet that the state here is
+	 * the newest. Until it has, no exit is taken. Then the channel goes on.
 	 */
 	restoreRecencyUnproven?: boolean;
 	/**
@@ -1644,6 +1655,10 @@ export interface IChannelInfo {
 	 * with an on-chain funding output).
 	 */
 	closeStatus?: ICloseStatus;
+	/** Of which kind the channel is: see `ChannelKind`. */
+	kind?: ChannelKind;
+	/** See `ChannelInfo.assetIds` of the daemon. */
+	assetIds?: string[];
 	/**
 	 * True on an asset channel, and absent on every other channel. The
 	 * bitcoin on an asset channel only carries its asset outputs: it is not

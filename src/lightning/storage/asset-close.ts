@@ -459,6 +459,14 @@ export class AssetCloseSteps {
 			theirs = proposal.subarray(32);
 		const handle = this.nonce('shutdown');
 		if (
+			!decodeShutdownMessage(
+				Buffer.from(close.localShutdown!, 'hex')
+			).shutdownNonce?.equals(Buffer.from(handle))
+		)
+			throw new Error(
+				'This close was begun before the wallet was moved: force close the channel'
+			);
+		if (
 			!isValidPublicKey(theirs.subarray(0, 33)) ||
 			!isValidPublicKey(theirs.subarray(33)) ||
 			theirs.equals(Buffer.from(handle))

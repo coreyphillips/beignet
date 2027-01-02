@@ -72,23 +72,28 @@ method FinalOpeningAuthority.advanceReestablishNonce(slot: string, transcript: s
 method FinalOpeningAuthority.allocateChannelKey(minimum: number): number
 method FinalOpeningAuthority.assertDaemonEnrollment(): void
 method FinalOpeningAuthority.assertEnforceableExits(load: (channelId: string) => Buffer | null): void
+method FinalOpeningAuthority.bind(minimum: number): void
 method FinalOpeningAuthority.bindCandidate(channelId: string, outpoint: string, transcript: string): void
 method FinalOpeningAuthority.bindFundingInputs(outpoints: readonly string[], transcript: string, endedBy?: string): void
 method FinalOpeningAuthority.chosenFundingExit(channelId: string): string | null
 method FinalOpeningAuthority.claim(slot: string, transcript: string): Buffer | null
 method FinalOpeningAuthority.claimed(slot: string): boolean
 method FinalOpeningAuthority.close(): void
+method FinalOpeningAuthority.closeNonceContext(candidateKey: Buffer): Buffer
 method FinalOpeningAuthority.commitLifecycleEntry(slot: string, value: string): void
 method FinalOpeningAuthority.compactRetiredAssetStages(): void
+static method FinalOpeningAuthority.enroll(db: Database.Database, secret: Buffer, wallet: string, files: IFinalWalletFiles, minimum: number): void
 method FinalOpeningAuthority.exitRequest(channelId: string): string | null
+static method FinalOpeningAuthority.find(walletDb: Database.Database, file: string, key: Buffer, identity: string, files: IFinalWalletFiles): FinalOpeningAuthority | null
 method FinalOpeningAuthority.finish(slot: string, transcript: string, result: Buffer): Buffer
 method FinalOpeningAuthority.fundingInputsReleased(key: string): boolean
 method FinalOpeningAuthority.fundingWitnessResult(id: string, field: 'fundingLocal' | 'fundingPeer'): Buffer | null
 method FinalOpeningAuthority.lifecycleEntry(slot: string): string | null
 method FinalOpeningAuthority.listAssetOpenStages(): string[]
 method FinalOpeningAuthority.loadAssetOpenStage(id: string, field: string): Buffer | null
+property FinalOpeningAuthority.moved: boolean
 method FinalOpeningAuthority.nonceContext(candidateKey: Buffer): Buffer
-static method FinalOpeningAuthority.open(walletDb: Database.Database, file: string, key: Buffer, identity: string): FinalOpeningAuthority | null
+static method FinalOpeningAuthority.open(walletDb: Database.Database, file: string, key: Buffer, identity: string, files?: IFinalWalletFiles): FinalOpeningAuthority | null
 method FinalOpeningAuthority.reconnectPromise(slot: string): IFinalReestablishNonce | undefined
 method FinalOpeningAuthority.recordExitRequest(channelId: string, exit: string): void
 method FinalOpeningAuthority.recordFundingExitChoice(channelId: string, digest: string): void
@@ -98,6 +103,7 @@ method FinalOpeningAuthority.requireEnforceableExit(channelId: string, exit: str
 method FinalOpeningAuthority.requireReconnectPromise(slot: string, promise: IFinalReestablishNonce | undefined): void
 method FinalOpeningAuthority.reserveAssetOpenSignature(id: string, field: string, digest: string | Buffer): void
 method FinalOpeningAuthority.saveAssetOpenStage(id: string, field: string, bytes: Buffer): void
+method FinalOpeningAuthority.signedOpenings(): string[]
 method FinalOpeningAuthority.verifyAssetBackupLineage(source: Database.Database, key: Buffer, identity: string): void
 method FinalOpeningAuthority.verifyAssetOpeningClaims(id: string, outpoint: string, candidate: string, session: string, exit: string): void
 unexported type FinalSpliceEvent = { kind: 'begin'; intent: IFinalSpliceIntent; } | { kind: 'wire'; local: boolean; type: beignet/lightning#message.MessageType; payload: string; resolvedPrevTx?: string; } | { kind: 'candidate'; funding: IFinalFundingReference; localDelta: string; peerDelta: string; localExit: string; peerCommitment: string; ourCommitment: string; localHeight: number; remoteHeight: number; localNextNonce: string; peerNextNonce: string; } | { kind: 'rbf'; phase: 'quiescent' | 'refused' | 'finished'; } | { kind: 'funded'; transaction: string; } | { kind: 'adopt'; txid: string; } | { kind: 'abort'; reason: string; awaitingEcho?: boolean; } | { kind: 'abort-ack'; } | { kind: 'inputs-released'; }
@@ -588,6 +594,15 @@ property IFinalWalletBinding.encryptionKey: Buffer
 property IFinalWalletBinding.finalCommitmentUpdates?: boolean
 property IFinalWalletBinding.network: 'mainnet' | 'testnet' | 'regtest' | 'signet'
 property IFinalWalletBinding.nodeId: string
+unexported interface IFinalWalletFiles
+method IFinalWalletFiles.create(file: string): void
+method IFinalWalletFiles.exists(file: string): boolean
+method IFinalWalletFiles.identity(file: string): string
+method IFinalWalletFiles.open(file: string, options: Database.Options): Database.Database
+method IFinalWalletFiles.remove(file: string): void
+method IFinalWalletFiles.rename(file: string, to: string): void
+method IFinalWalletFiles.settle(file: string): void
+method IFinalWalletFiles.sync(file: string): void
 interface IGuardianEpochRow
 property IGuardianEpochRow.certIssuedAt: Buffer | null
 property IGuardianEpochRow.certSignature: Buffer | null
@@ -698,7 +713,7 @@ unexported type Scope = (typeof scopes)[number] | 'asset-recovery-frame'
 unexported type Side = 'local' | 'peer'
 unexported type SpliceInputVerifier = (coin: { txid: Buffer; vout: number; scriptPubKey: Buffer; }) => Promise<'unspent' | 'spent-or-missing' | 'spent' | 'unknown'>
 class SqliteStorage implements beignet/lightning#storage.IStorageBackend
-constructor SqliteStorage(dbPath: string, onCorruptRow?: (error: unknown) => void, opts?: { encryptionKey?: Buffer; [boundWallet]?: string; })
+constructor SqliteStorage(dbPath: string, onCorruptRow?: (error: unknown) => void, opts?: { encryptionKey?: Buffer; [boundWallet]?: string; [walletFiles]?: IFinalWalletFiles; })
 static readonly property SqliteStorage.CURRENT_SCHEMA_VERSION = 21
 get SqliteStorage.[finalWalletStorage](): boolean
 method SqliteStorage.abandonFinalOpening(channelId: string): boolean
@@ -762,6 +777,8 @@ method SqliteStorage.deleteRecoveryFramesBelow(sequence: number): void
 method SqliteStorage.deleteRecoveryMeta(key: string): void
 method SqliteStorage.deleteWatchtowerTower(towerUri: string): void
 method SqliteStorage.deleteWebhook(id: string): void
+static method SqliteStorage.downgradeFinalWallet(dbPath: string, binding: IFinalWalletBinding, files?: IFinalWalletFiles): { downgraded: boolean; }
+method SqliteStorage.finalChannelAssetIds(channelId: string, parent: { txid: string; outputIndex: number; }): string[] | undefined
 method SqliteStorage.finalHtlcTimedOut(id: string, paymentHash: Buffer, htlcId: bigint, record?: boolean): boolean
 method SqliteStorage.finalOpeningAbandoned(channelId: string): boolean
 method SqliteStorage.finalOpeningChannelReady(channelId: string, root: bip32#BIP32Interface): Buffer
@@ -874,12 +891,14 @@ method SqliteStorage.loadWatchtowerSessions(): Array<beignet/lightning#watchtowe
 method SqliteStorage.markWatchtowerUpdateAcked(id: number, seqNum: number): void
 method SqliteStorage.matchFinalSimpleCloseSpend(id: string, rawTx: Buffer, _root: bip32#BIP32Interface): boolean
 method SqliteStorage.open(opts?: { synchronous?: 'FULL' | 'NORMAL'; }): void
-static method SqliteStorage.openFinalWallet(dbPath: string, binding: IFinalWalletBinding): SqliteStorage
+method SqliteStorage.openFinalChannelIds(): string[]
+static method SqliteStorage.openFinalWallet(dbPath: string, binding: IFinalWalletBinding, start?: { onlyCopy?: boolean; files?: IFinalWalletFiles; }): SqliteStorage
 method SqliteStorage.paymentHashesWith(match: { status: string; direction: string; }): Set<string>
 method SqliteStorage.paymentsNewestFirst(since?: number, match?: IPaymentRowMatch): Generator<IStoredPaymentRef>
 method SqliteStorage.prepareAssetOpeningWitnesses(channelId: string): { tx: bitcoinjs-lib#Transaction; prevouts: { scripts: Buffer[]; values: bigint[]; }; local: number[]; peer: number[]; }
 method SqliteStorage.previewAssetOpeningTxComplete(candidate: IFinalOpeningCandidate, fundingRoot: Buffer, fundingKey: Buffer, keyIndex: number): Buffer
 method SqliteStorage.previewFinalOpeningTxComplete(candidate: IFinalOpeningCandidate, fundingKey: Buffer, keyIndex: number): Buffer
+method SqliteStorage.proveFinalChannel(channelId: string): void
 method SqliteStorage.pruneOutboxMessages(channelId: string, keepNewest: number): void
 method SqliteStorage.readAssetSpliceJournal<T = unknown>(channelId: string): IFinalJournalRead<T>
 method SqliteStorage.readAssetSpliceJournalAfter<T = unknown>(channelId: string, after?: IFinalJournalHead): IFinalJournalTail<T>
@@ -949,6 +968,7 @@ method SqliteStorage.setWatchtowerSessionProgress(sessionId: string, seqNum: num
 method SqliteStorage.signFinalPeerCommitment(channelId: string, terms: IFinalOpeningTerms, keys: bip32#BIP32Interface, channelKeyIndex: number): Buffer
 method SqliteStorage.signFinalUpdateCommitment(id: string, root: bip32#BIP32Interface): Buffer
 method SqliteStorage.signFinalUpdateCommitmentBatch(id: string, root: bip32#BIP32Interface): Buffer[]
+property SqliteStorage.signerAtStart: 'kept' | 'bound' | 'made'
 method SqliteStorage.stageFinalHtlcUpdate(id: string, direction: 'local' | 'peer', type: beignet/lightning#message.MessageType, payload: Buffer): void
 method SqliteStorage.storeAssetOpeningWitnesses(channelId: string, witnesses: Buffer[][]): Buffer
 get SqliteStorage.supportsAssetConversion(): boolean
@@ -957,6 +977,8 @@ method SqliteStorage.transaction<T>(fn: () => T): T
 method SqliteStorage.unreadableAssetChannelIds(): string[]
 method SqliteStorage.untoldFinalConversionDrops(): { channelId: string; digest: string; attempt: string; record?: IConversionAttemptFields; }[]
 method SqliteStorage.updateQueueEntryStatus(id: string, status: string, error?: string, completedAt?: number): void
+static method SqliteStorage.upgradeToFinalWallet(dbPath: string, binding: IFinalWalletBinding, options?: { files?: IFinalWalletFiles; check?: (wallet: SqliteStorage) => void; }): { upgraded: boolean; }
+static method SqliteStorage.walletGeneration(dbPath: string, encryptionKey: Buffer, files?: IFinalWalletFiles): number | undefined
 unexported type Transition = { kind: 'peer'; } | { kind: 'local'; blockHash: string; } | { kind: 'adopt'; blockHash: string; } | { kind: 'reconcile'; }
 unexported type Unseeded<T> = Omit<T, 'shachain' | 'localPoints'>
 unexported type Verified = ReturnType<typeof verifyAssetSpliceCandidate>
@@ -974,3 +996,4 @@ unexported function driveFinalSimpleClose(id: string, candidate: IFinalCloseFund
 unexported const finalWalletStorage: unique symbol
 unexported const scopes: readonly [ "splice", "asset-splice", "simple-close", "output-claim", "htlc-timeout", "channel-type", "conversion", "conversion-attempt" ]
 unexported function verifyAssetSpliceCandidate(layout: IAssetSpliceLayout, acknowledged: Buffer, isInitiator: boolean, frozen: bitcoinjs-lib#Transaction, verified: { layoutDigest: Buffer; transaction: Buffer; fundingRoot: Buffer; proofDigest: Buffer; fundingProofs?: Buffer; }, authorizations: Pair<Buffer>): { terms: IFinalSpliceTerms; candidate: IFinalSpliceCandidate; balances: IAssetSpliceBalancePlan; layoutDigest: Buffer; digest: Buffer; }
+unexported const walletFiles: unique symbol

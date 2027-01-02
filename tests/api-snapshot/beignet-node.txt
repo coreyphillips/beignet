@@ -151,10 +151,12 @@ member BeignetErrorCode.FEE_ESTIMATE_FAILED = "FEE_ESTIMATE_FAILED"
 member BeignetErrorCode.FEE_ESTIMATE_NOT_READY = "FEE_ESTIMATE_NOT_READY"
 member BeignetErrorCode.FEE_EXCEEDS_MAX = "FEE_EXCEEDS_MAX"
 member BeignetErrorCode.FFOR_REFUSED = "FFOR_REFUSED"
+member BeignetErrorCode.FINAL_CHANNEL_OPEN = "FINAL_CHANNEL_OPEN"
 member BeignetErrorCode.FORBIDDEN = "FORBIDDEN"
 member BeignetErrorCode.FORCE_CLOSE_FAILED = "FORCE_CLOSE_FAILED"
 member BeignetErrorCode.FORCE_CLOSE_REVOKED = "FORCE_CLOSE_REVOKED"
 member BeignetErrorCode.FUNDING_PROVIDER_REQUIRED = "FUNDING_PROVIDER_REQUIRED"
+member BeignetErrorCode.GUARDIANS_ON = "GUARDIANS_ON"
 member BeignetErrorCode.GUARDIAN_UNREACHABLE = "GUARDIAN_UNREACHABLE"
 member BeignetErrorCode.HOLD_RESOLUTION_PENDING = "HOLD_RESOLUTION_PENDING"
 member BeignetErrorCode.HOST_NOT_ALLOWED = "HOST_NOT_ALLOWED"
@@ -196,7 +198,9 @@ member BeignetErrorCode.NO_DATA = "NO_DATA"
 member BeignetErrorCode.NO_PRIMARY_AVAILABLE = "NO_PRIMARY_AVAILABLE"
 member BeignetErrorCode.NO_ROUTE = "NO_ROUTE"
 member BeignetErrorCode.NO_SUITABLE_UTXO = "NO_SUITABLE_UTXO"
+member BeignetErrorCode.NO_WALLET = "NO_WALLET"
 member BeignetErrorCode.OFFER_DECLINED = "OFFER_DECLINED"
+member BeignetErrorCode.OLD_ASSET_CHANNEL = "OLD_ASSET_CHANNEL"
 member BeignetErrorCode.OPEN_FAILED = "OPEN_FAILED"
 member BeignetErrorCode.PAYMENT_FAILED = "PAYMENT_FAILED"
 member BeignetErrorCode.PAYMENT_TIMEOUT = "PAYMENT_TIMEOUT"
@@ -215,6 +219,7 @@ member BeignetErrorCode.REBROADCAST_FAILED = "REBROADCAST_FAILED"
 member BeignetErrorCode.RECEIVE_BUSY = "RECEIVE_BUSY"
 member BeignetErrorCode.RECEIVE_PENDING = "RECEIVE_PENDING"
 member BeignetErrorCode.RECEIVE_UNAVAILABLE = "RECEIVE_UNAVAILABLE"
+member BeignetErrorCode.RECOVERY_MODE_ON = "RECOVERY_MODE_ON"
 member BeignetErrorCode.RECOVERY_UNAVAILABLE = "RECOVERY_UNAVAILABLE"
 member BeignetErrorCode.REFRESH_FAILED = "REFRESH_FAILED"
 member BeignetErrorCode.REQUEST_ID_CONFLICT = "REQUEST_ID_CONFLICT"
@@ -225,6 +230,7 @@ member BeignetErrorCode.RESTORE_HEAD_UNVERIFIABLE = "RESTORE_HEAD_UNVERIFIABLE"
 member BeignetErrorCode.RESTORE_IN_PROGRESS = "RESTORE_IN_PROGRESS"
 member BeignetErrorCode.RESTORE_NOT_PENDING = "RESTORE_NOT_PENDING"
 member BeignetErrorCode.RESTORE_NO_QUORUM = "RESTORE_NO_QUORUM"
+member BeignetErrorCode.RESTORE_PENDING = "RESTORE_PENDING"
 member BeignetErrorCode.RESTORE_ROTATED = "RESTORE_ROTATED"
 member BeignetErrorCode.RESTORE_TARGET_UNSUPPORTED = "RESTORE_TARGET_UNSUPPORTED"
 member BeignetErrorCode.RESTORE_UNKNOWN_NAMESPACE = "RESTORE_UNKNOWN_NAMESPACE"
@@ -234,6 +240,7 @@ member BeignetErrorCode.ROTATION_NO_QUORUM = "ROTATION_NO_QUORUM"
 member BeignetErrorCode.ROTATION_UNAVAILABLE = "ROTATION_UNAVAILABLE"
 member BeignetErrorCode.SEND_FAILED = "SEND_FAILED"
 member BeignetErrorCode.SERVICE_DRAINING = "SERVICE_DRAINING"
+member BeignetErrorCode.SIGNER_MISSING = "SIGNER_MISSING"
 member BeignetErrorCode.SIGN_REQUEST_REFUSED = "SIGN_REQUEST_REFUSED"
 member BeignetErrorCode.SPENDING_LIMIT_EXCEEDED = "SPENDING_LIMIT_EXCEEDED"
 member BeignetErrorCode.SPLICE_BUSY = "SPLICE_BUSY"
@@ -258,6 +265,10 @@ member BeignetErrorCode.UNSUPPORTED_MEDIA_TYPE = "UNSUPPORTED_MEDIA_TYPE"
 member BeignetErrorCode.UNSUPPORTED_VERSION = "UNSUPPORTED_VERSION"
 member BeignetErrorCode.UPDATE_FEE_FAILED = "UPDATE_FEE_FAILED"
 member BeignetErrorCode.WALLET_CREATE_FAILED = "WALLET_CREATE_FAILED"
+member BeignetErrorCode.WALLET_IN_USE = "WALLET_IN_USE"
+member BeignetErrorCode.WALLET_MOVED = "WALLET_MOVED"
+member BeignetErrorCode.WALLET_OUTDATED = "WALLET_OUTDATED"
+member BeignetErrorCode.WALLET_ROW_UNREADABLE = "WALLET_ROW_UNREADABLE"
 member BeignetErrorCode.WRONG_CHAIN = "WRONG_CHAIN"
 member BeignetErrorCode.WRONG_SIGNER = "WRONG_SIGNER"
 member BeignetErrorCode.ZERO_CONF_FAILED = "ZERO_CONF_FAILED"
@@ -292,7 +303,7 @@ method BeignetNode.connectAndOpenChannel(pubkey: string, host: string, port: num
 method BeignetNode.connectPeer(pubkey: string, host?: string, port?: number, transport?: beignet/lightning#transport.IPeerTransportOptions): Promise<PeerInfo>
 method BeignetNode.connectToSeeds(maxPeers?: number): Promise<string[]>
 method BeignetNode.consolidateUtxos(satsPerVbyte?: number): Promise<ConsolidateResult>
-static method BeignetNode.create(opts?: BeignetNodeOptions): Promise<BeignetNode>
+static method BeignetNode.create(given?: BeignetNodeOptions): Promise<BeignetNode>
 method BeignetNode.createDirectFundingRequest(opts: { publicIrohUri?: string; host?: string; port?: number; amountSats?: number; lspPubkey?: string; expirySecs?: number; }): DirectFundingRequestInfo
 method BeignetNode.createHoldInvoice(opts: { paymentHash: PaymentHashHex; amountMsat?: bigint; amountSats?: number; description?: string; expiry?: number; minFinalCltvExpiry?: number; }): InvoiceInfo
 method BeignetNode.createInvoice(amountSats?: number, description?: string, expirySecs?: number, descriptionHash?: Buffer, minFinalCltvExpiry?: number): InvoiceInfo
@@ -655,6 +666,7 @@ property BeignetNodeOptions.maxPaymentSats?: number
 property BeignetNodeOptions.mnemonic?: string
 property BeignetNodeOptions.network?: 'mainnet' | 'testnet' | 'regtest' | 'signet'
 property BeignetNodeOptions.onError?: (error: { code: string; message: string; timestamp: number; channelId?: ChannelIdHex; txid?: TxidHex; retained?: boolean; channelErrorCode?: beignet/lightning#channel.ChannelErrorCode; }) => void
+property BeignetNodeOptions.onlyCopy?: boolean
 property BeignetNodeOptions.peerStorageEnabled?: boolean
 property BeignetNodeOptions.preferAnchors?: boolean
 property BeignetNodeOptions.rapidGossipSync?: boolean
@@ -675,6 +687,7 @@ property BeignetNodeOptions.storageEncryption?: boolean
 property BeignetNodeOptions.swaps?: { enabled?: boolean; flatFeeSat?: number; feePpm?: number; minSat?: number; maxSat?: number; maxExposureSat?: number; maxConcurrent?: number; refundDeltaBlocks?: number; fundingConfs?: number; resolutionConfs?: number; submarine?: boolean; claimSafetyBlocks?: number; paymentMaxFeePpm?: number; claimBumpIntervalBlocks?: number; submarineRefundDeltaBlocks?: number; }
 property BeignetNodeOptions.torProxy?: string
 property BeignetNodeOptions.torProxyOnionOnly?: boolean
+property BeignetNodeOptions.upgradeWallet?: boolean
 property BeignetNodeOptions.waiveClientReserve?: boolean
 property BeignetNodeOptions.watchtowers?: string[]
 property BeignetNodeOptions.websocketPort?: number
@@ -709,6 +722,7 @@ class ChannelFundingUnavailableError extends CodedError<ChannelFundingUnavailabl
 constructor ChannelFundingUnavailableError(code: ChannelFundingUnavailableCode, message: string)
 type ChannelIdHex = string
 interface ChannelInfo
+property ChannelInfo.assetIds?: string[]
 property ChannelInfo.auxiliary?: true
 property ChannelInfo.capacitySats: number
 property ChannelInfo.channelId: ChannelIdHex
@@ -732,6 +746,7 @@ property ChannelInfo.htlcUsable?: boolean
 property ChannelInfo.isAnchor: boolean
 property ChannelInfo.isOpener?: boolean
 property ChannelInfo.isPrivate?: boolean
+property ChannelInfo.kind: ChannelKind
 property ChannelInfo.localBalanceSats: number
 property ChannelInfo.localDataLoss?: true
 property ChannelInfo.localReserveSats?: number
@@ -756,6 +771,7 @@ property ChannelInfo.revertedSplices?: Array<{ spliceTxid: TxidHex; conflictTxid
 property ChannelInfo.shortChannelId?: string
 property ChannelInfo.spliceWait?: { waitsFor: 'server' | 'wallet' | 'peer'; since: number; }
 property ChannelInfo.state: ChannelStateString
+type ChannelKind = 'ordinary' | 'final' | 'asset'
 interface ChannelPolicyInfo
 property ChannelPolicyInfo.channelId: ChannelIdHex
 property ChannelPolicyInfo.cltvExpiryDelta: number

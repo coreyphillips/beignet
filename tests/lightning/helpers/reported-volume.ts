@@ -14,8 +14,12 @@ export interface IReportedFile {
 export interface IReportedVolume {
 	/** The volume's own device number. */
 	own: bigint;
-	/** Every file reports device number `dev`, or without one its own, and with `noBirthTime` a birth time of 0. */
-	mount(dev?: bigint, noBirthTime?: boolean): void;
+	/**
+	 * Every file reports device number `dev`, or without one its own. With
+	 * `noBirthTime` its birth time is 0, or its change time, as Node gives it
+	 * where the system call that knows the birth time is not to be had.
+	 */
+	mount(dev?: bigint, noBirthTime?: boolean | 'change time'): void;
 	/** One file reports `fields`, or without them its own. */
 	report(file: string, fields?: IReportedFile): void;
 	restore(): void;
@@ -27,7 +31,7 @@ export function reportedVolume(directory: string): IReportedVolume {
 	const own = fs.statSync(directory, { bigint: true }).dev;
 	const files = new Map<string, IReportedFile>();
 	let device: bigint | undefined;
-	let unborn = false;
+	let unborn: boolean | 'change time' = false;
 	const stubs = (['lstatSync', 'statSync'] as const).map(
 		(name): sinon.SinonStub => {
 			const real = fs[name] as (...args: unknown[]) => Stats;
@@ -38,7 +42,9 @@ export function reportedVolume(directory: string): IReportedVolume {
 				const fields = {
 					...files.get(file),
 					...(device !== undefined && { dev: device }),
-					...(unborn && { birthtimeNs: 0n })
+					...(unborn && {
+						birthtimeNs: unborn === true ? 0n : (stat as fs.BigIntStats).ctimeNs
+					})
 				};
 				for (const [field, value] of Object.entries(fields))
 					Object.assign(stat, {
@@ -51,7 +57,7 @@ export function reportedVolume(directory: string): IReportedVolume {
 	);
 	return {
 		own,
-		mount(dev?: bigint, noBirthTime = false): void {
+		mount(dev?: bigint, noBirthTime: boolean | 'change time' = false): void {
 			device = dev;
 			unborn = noBirthTime;
 		},

@@ -34,6 +34,38 @@ export function finalDataLoss(
 	return point ? { point: Buffer.from(point, 'hex') } : {};
 }
 
+/** The `metadata` row of a channel whose data here may be older, and nobody knows yet. */
+export const finalUnprovenKey = (id: string): string => 'final-unproven/' + id;
+
+/**
+ * Whether the peer has still to say that the data here is the newest. It is so
+ * for each channel that was open when its wallet was bound to other files: the
+ * copy can be an old one, and its newest commitment one that was revoked since.
+ * Nothing closes the channel by itself until the peer's channel_reestablish
+ * names no later revocation than the data here has. One that does, without the
+ * secret that proves it, leaves the channel so.
+ */
+export function finalUnproven(
+	store: Pick<SqliteStorage, 'loadMetadata'>,
+	id: string
+): boolean {
+	return store.loadMetadata(finalUnprovenKey(id)) !== null;
+}
+
+/** The `metadata` row of the outputs that can be a channel's funding since (`noteLaterFundings`). */
+export const finalLaterFundingsKey = (id: string): string =>
+	'final-later-fundings/' + id;
+
+/** An exit was wanted, and the peer has yet to say that the data here is the newest. */
+export class FinalChannelUnprovenError extends Error {
+	constructor() {
+		super(
+			'This wallet was moved or restored: the channel closes once its peer ' +
+				'has said that the data here is the newest'
+		);
+	}
+}
+
 /**
  * Whether the data here is known to be older than the peer's, also by this
  * channel_reestablish: it names a revocation of the newest state that this side
@@ -54,10 +86,13 @@ export function provesFinalDataLoss(
 		!session ||
 		!readers ||
 		msg.channelId.toString('hex') !== id ||
-		next > MAX_INDEX ||
-		next <= readers.finalOwnStates(id).revoked
+		next > MAX_INDEX
 	)
 		return marked;
+	if (next <= readers.finalOwnStates(id).revoked) {
+		store.proveFinalChannel(id);
+		return marked;
+	}
 	const { perCommitmentSeed } = finalChannelKeys(
 		finalNetworkOf(store),
 		root,

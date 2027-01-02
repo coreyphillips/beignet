@@ -136,7 +136,7 @@ import {
 	FinalFeerateFollower,
 	type FinalFeerateEvent
 } from './final-feerate-follower';
-import { requireLegacyWallet } from '../storage/wallet-format-guard';
+import { requireOrdinaryChannels } from '../storage/wallet-format-guard';
 import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import {
 	signMessageWithKey,
@@ -11678,7 +11678,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		network: string;
 		channels: IScbChannelEntry[];
 	} {
-		requireLegacyWallet(this.storage);
+		requireOrdinaryChannels(this.storage);
 		// One persisted address per peer (upserted on connect); map to 'host:port'.
 		const peerAddresses = new Map<string, string[]>();
 		if (this.storage) {
@@ -11754,7 +11754,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		recovering: string[];
 		skipped: Array<{ channelId: string; reason: string }>;
 	}> {
-		requireLegacyWallet(this.storage);
+		requireOrdinaryChannels(this.storage);
 		for (const entry of entries) assertLegacyCommitmentProfile(entry);
 		const recovering: string[] = [];
 		const skipped: Array<{ channelId: string; reason: string }> = [];
@@ -20161,6 +20161,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (unread !== undefined && !closeStatus?.confirmationHeight)
 			info.fundingUnreadSince = unread;
 		if (state.auxiliaryState !== undefined) info.auxiliary = true;
+		info.kind = info.auxiliary
+			? 'asset'
+			: state.commitmentProfile
+			? 'final'
+			: 'ordinary';
 		return info;
 	}
 
@@ -22519,10 +22524,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * The channel sendPaymentToRoute would select for this route's first hop
 	 * (same selection order: route SCID first, then peer + amount), so a
 	 * pre-dispatch check compares against exactly what a dispatch would use.
+	 * None where the route names a final channel: that one is no `Channel`, and
+	 * the router sized the route for it, not for an ordinary one beside it.
 	 */
 	private firstHopChannelFor(route: IRoute): Channel | undefined {
 		const firstHop = route.hops[0];
 		const firstHopPubkey = firstHop.pubkey.toString('hex');
+		if (this.finalFirstHop(firstHopPubkey, firstHop.shortChannelId))
+			return undefined;
 		return (
 			this.findLocalChannelByScid(firstHop.shortChannelId, firstHopPubkey) ??
 			this.findChannelForPeer(firstHopPubkey, route.totalAmountMsat)
@@ -22588,13 +22597,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return edges;
 	}
 
-	private finalFirstHop(peer: string, scid: Buffer): IChannelInfo | undefined {
+	/**
+	 * `parts` are those of the same payment that have left: a further one waits
+	 * in the channel behind them.
+	 */
+	private finalFirstHop(
+		peer: string,
+		scid: Buffer,
+		parts: IOutboundMppState['parts'] = []
+	): IChannelInfo | undefined {
 		const hex = scid.toString('hex');
 		return this.channelManager
 			.finalOpeningInfo()
 			.find(
 				(info) =>
-					info.htlcUsable &&
+					(info.htlcUsable ||
+						(info.state === ChannelState.NORMAL &&
+							parts.some((part) => part.channelId.equals(info.channelId)))) &&
 					info.peerPubkey === peer &&
 					info.shortChannelId === hex
 			);
@@ -25882,8 +25901,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// (chosen by balance) that cannot actually carry it, and a locally
 			// refused part cannot be rolled back once earlier parts are out.
 			// Same selection rule as sendPaymentToRoute.
+			const final = this.finalFirstHop(
+				hops[0].pubkey.toString('hex'),
+				hops[0].shortChannelId,
+				mppState.parts
+			);
 			const outChannel = this.firstHopChannelFor(partRoute);
-			if (!outChannel) {
+			if (!outChannel && !final) {
 				// No channel to the first hop takes new HTLCs any more: a close,
 				// void or disconnect landed between planning and dispatch. The
 				// part cannot leave, so the payment is over here, like a part the
@@ -25899,19 +25923,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				return payment;
 			}
 
-			const channelId = outChannel.getChannelId()!;
+			const channelId = final?.channelId ?? outChannel!.getChannelId()!;
 			const cltvExpiry = hops[0].outgoingCltvValue + baseHeight;
 			const amount = hops[0].amountToForwardMsat;
 
-			const htlcId = outChannel.getFullState().localHtlcCounter;
+			const htlcId = final
+				? this.channelManager.finalUpdateStatus(channelId.toString('hex'))!
+						.nextLocalHtlcId
+				: outChannel!.getFullState().localHtlcCounter;
 			const mppHtlcKey = `${channelId.toString('hex')}:offered-${htlcId}`;
 			// The expiry ceiling gate (issue #737) runs before the mapping is
 			// written so a refused part leaves nothing behind; a refusal takes
-			// the same exit as a channel that declines the add.
-			const ceilingProblem = this.cltvCeilingViolation(paymentHash, cltvExpiry);
-			if (ceilingProblem === undefined) {
+			// the same exit as a channel that declines the add. So do the two that
+			// a single payment over a final channel has (sendPaymentToRoute).
+			let problem = this.cltvCeilingViolation(paymentHash, cltvExpiry);
+			if (final && this.forwardedHtlcs.has(mppHtlcKey))
+				problem = FINAL_FORWARD_TEXTS.idLinked;
+			if (problem === undefined) {
 				this.htlcPaymentMap.set(mppHtlcKey, hashHex);
-				this.commitMutations(
+				const committed = this.commitMutations(
 					'saveHtlcPaymentMapping',
 					[
 						{
@@ -25922,6 +25952,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					],
 					RecoveryCriticality.SafetyCritical
 				);
+				if (final && !committed)
+					problem = 'Could not persist the HTLC mapping of the part';
 			}
 
 			// The first part doubles as the payment-level route/secrets (display
@@ -25942,7 +25974,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			});
 
 			const result =
-				ceilingProblem === undefined
+				problem === undefined
 					? this.channelManager.addHtlc(
 							channelId,
 							amount,
@@ -25950,7 +25982,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							cltvExpiry,
 							onionBuf
 					  )
-					: { ok: false as const, error: ceilingProblem };
+					: { ok: false as const, error: problem };
 			if (!result.ok) {
 				mppState.parts.pop();
 				this.failMppDispatch(

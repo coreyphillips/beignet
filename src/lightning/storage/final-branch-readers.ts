@@ -7,6 +7,7 @@
  * transport reads a conversion's parent the same way (#2151 step 3a), and
  * writes and reads its attempt records (#2151 Step 4a).
  */
+import type { Transaction } from 'bitcoinjs-lib';
 import type { IConversionStatus } from '../channel/asset-opening-provider';
 import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
 import type {
@@ -160,10 +161,12 @@ export interface IFinalBranchReaders {
 	/**
 	 * Append a conversion's attempt record (#2151 Step 4a) and return its
 	 * scope sequence. Refused while the channel's last record is open.
+	 * `assetIds` are what it puts into the channel (`finalChannelAssetIds`).
 	 */
 	recordConversionAttempt(
 		channelId: string,
-		fields: IConversionAttemptFields
+		fields: IConversionAttemptFields,
+		assetIds?: readonly string[]
 	): number;
 	/**
 	 * Withdraw the record at scope sequence `sequence`: appended when it is
@@ -409,6 +412,15 @@ export interface IFinalBranchReaders {
 	 */
 	finalFundingReferences(channelId: string): IFinalFundingSource[];
 	/**
+	 * Keep the outputs of `tx` that can be the channel's next funding, where it
+	 * spends one of the channel's and the data here does not have it: an older
+	 * copy meets a splice so. Returns those that are kept.
+	 */
+	noteLaterFundings(
+		channelId: string,
+		tx: Transaction
+	): IFinalFundingSource['ref'][];
+	/**
 	 * What the funding `txid` of the channel spends: the opening's, or that of a
 	 * splice which still stands and has this side's signatures. Undefined for
 	 * any other.
@@ -609,7 +621,8 @@ export interface IFundingInputs {
 export interface IFinalFundingSource {
 	txid: string;
 	outputIndex: number;
-	source: IFinalChannelFunding['source'];
+	/** `later` of one that the data here does not have: see `noteLaterFundings`. */
+	source: IFinalChannelFunding['source'] | 'later';
 	/** The funding transaction and output a watch needs. */
 	ref: Pick<IFinalFundingReference, 'fundingTxHex' | 'fundingOutputIndex'>;
 	/** An aborted plain splice attempt's candidate. */

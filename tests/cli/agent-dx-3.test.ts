@@ -59,6 +59,7 @@ describe('Fix 10: ChannelInfo extended fields', () => {
 	it('ChannelInfo type has fundingTxid field', () => {
 		const ch: ChannelInfo = {
 			channelId: 'aabbccdd',
+			kind: 'ordinary',
 			peerPubkey: '02abcdef',
 			state: 'NORMAL',
 			localBalanceSats: 40000,
@@ -77,6 +78,7 @@ describe('Fix 10: ChannelInfo extended fields', () => {
 	it('ChannelInfo type has shortChannelId field', () => {
 		const ch: ChannelInfo = {
 			channelId: 'aabbccdd',
+			kind: 'ordinary',
 			peerPubkey: '02abcdef',
 			state: 'NORMAL',
 			localBalanceSats: 40000,
@@ -96,6 +98,7 @@ describe('Fix 10: ChannelInfo extended fields', () => {
 		// and that buildChannelInfo sets it from state.localConfig.feeratePerKw
 		const ch: ChannelInfo = {
 			channelId: 'aabbccdd',
+			kind: 'ordinary',
 			peerPubkey: '02abcdef',
 			state: 'NORMAL',
 			localBalanceSats: 40000,
@@ -114,6 +117,7 @@ describe('Fix 10: ChannelInfo extended fields', () => {
 	it('htlcCount reflects active HTLCs (0 for no HTLCs)', () => {
 		const ch: ChannelInfo = {
 			channelId: 'aabbccdd',
+			kind: 'ordinary',
 			peerPubkey: '02abcdef',
 			state: 'NORMAL',
 			localBalanceSats: 40000,

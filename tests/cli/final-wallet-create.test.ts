@@ -7,7 +7,7 @@
  * gone: there `init` is replaced, and nothing is opened or dialled.
  */
 import { expect } from 'chai';
-import { generateMnemonic } from 'bip39';
+import { generateMnemonic, mnemonicToSeedSync } from 'bip39';
 import fs from 'fs';
 import path from 'path';
 import { BeignetNode } from '../../src/cli/beignet-node';
@@ -17,7 +17,9 @@ import { daemonOptions } from '../../src/cli/daemon-options';
 import type { BeignetConfig } from '../../src/cli/types';
 import { noopLogger } from '../../src/logger';
 import { Feature, type FeatureFlags } from '../../src/lightning/features';
+import { deriveStorageKey } from '../../src/lightning/storage/encryption';
 import type { IFinalWalletBinding } from '../../src/lightning/storage/final-wallet-format';
+import { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 import { scratch } from '../lightning/helpers/channel-type-pairs';
 
 type Options = NonNullable<Parameters<typeof BeignetNode.create>[0]>;
@@ -40,9 +42,8 @@ const wallet = {
 const DEVICE_BOUND =
 	"This wallet's channels live on this disk only. " +
 	'Your recovery words bring back on-chain bitcoin, never a channel or an asset. ' +
-	'A copy of this folder cannot sign, close or claim. ' +
+	'Two copies of this folder that run can lose what is in its channels: moved or restored, it asks for your word that no other one runs. ' +
 	'If the disk is lost while channels are open, their balance is lost unless the other side closes, and even then no tool collects it yet. ' +
-	'Never copy, move or roll back this folder. ' +
 	'Keep it online: never off for more than a few hours, and never while a payment is open. ' +
 	'Keep a confirmed coin of 25,000 sats for fees. ' +
 	'Such wallets are new: one final channel holds 5,000,000 sats at most. ' +
@@ -171,35 +172,29 @@ describe('A final wallet that create() makes', function () {
 			expect(binding!.network).to.equal('regtest');
 	});
 
-	it('is never a wallet that exists: an ordinary one keeps its files, and a mnemonic alone makes nothing', async (): Promise<void> => {
+	it('is never a wallet that exists: an ordinary one starts as what it is, and a mnemonic alone makes nothing', async (): Promise<void> => {
 		proto.init = init;
 		const dataDir = s.dir();
 		const mnemonic = generateMnemonic();
-		const files = (): string[] =>
-			fs
-				.readdirSync(dataDir)
-				.map(
-					(name): string =>
-						`${name} ${fs
-							.readFileSync(path.join(dataDir, name))
-							.toString('hex')}`
-				);
+		const databases = (): string[] =>
+			fs.readdirSync(dataDir).filter((name) => name.includes('.db'));
 		await refusalOf(BeignetNode.create({ ...wallet, dataDir, mnemonic }));
-		expect(files().filter((f): boolean => f.includes('.db'))).to.deep.equal([]);
+		expect(databases()).to.deep.equal([]);
 
-		const ordinary = await BeignetNode.create({
-			...offline,
-			network: 'regtest',
-			dataDir,
-			mnemonic
-		});
-		await ordinary.destroy();
-		const before = files();
-		expect(before.some((f): boolean => f.startsWith('regtest.db '))).to.equal(
-			true
-		);
-		await refusalOf(BeignetNode.create({ ...wallet, dataDir, mnemonic }));
-		expect(files()).to.deep.equal(before);
+		for (const options of [
+			{ ...offline, network: 'regtest' as const },
+			wallet
+		]) {
+			const node = await BeignetNode.create({ ...options, dataDir, mnemonic });
+			await node.destroy();
+			expect(databases()).to.deep.equal(['regtest.db']);
+			expect(
+				SqliteStorage.walletGeneration(
+					path.join(dataDir, 'regtest.db'),
+					deriveStorageKey(mnemonicToSeedSync(mnemonic))
+				)
+			).to.equal(0);
+		}
 	});
 });
 

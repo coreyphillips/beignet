@@ -6465,6 +6465,18 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					type: 'object',
 					properties: {
 						channelId: { type: 'string' },
+						kind: {
+							type: 'string',
+							enum: ['ordinary', 'final', 'asset'],
+							description:
+								'ordinary: a channel for bitcoin. final: one of a wallet that can hold assets, with no asset in it: it waits for its asset, or has given it back. asset: one that carries an asset'
+						},
+						assetIds: {
+							type: 'array',
+							items: { type: 'string' },
+							description:
+								"On an asset channel that a switch made one: its assets' IDs, as hex. Absent where the switch was made with an earlier release"
+						},
 						peerPubkey: { type: 'string' },
 						state: {
 							type: 'string',
@@ -6557,7 +6569,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						restoreRecencyUnproven: {
 							type: 'boolean',
 							description:
-								'The channel was restored from a Recovery Capsule and no channel_reestablish has proven its state current, so it takes no new HTLCs and is offered to no router. Existing HTLCs still settle; a cooperative close is refused in both directions without the acceptStaleStateRisk acknowledgement on /channel/close. Present only while the hold stands'
+								'The channel was restored from a Recovery Capsule and no channel_reestablish has proven its state current, so it takes no new HTLCs and is offered to no router. Existing HTLCs still settle; a cooperative close is refused in both directions without the acceptStaleStateRisk acknowledgement on /channel/close. Present only while the hold stands. On a final or an asset channel: its wallet was moved or put back from a copy, and until its peer has said that the state here is the newest nothing closes the channel by itself, and /channel/forceclose needs acceptStaleStateRisk'
 						},
 						reestablishRecencyUnproven: {
 							type: 'boolean',

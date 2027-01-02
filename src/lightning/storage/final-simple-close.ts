@@ -306,6 +306,17 @@ export function driveFinalSimpleClose(
 		const response = saved
 			? (JSON.parse(saved.toString()) as { reply: string; transaction: string })
 			: ((): { reply: string; transaction: string } => {
+					const handle = nonce('closee/' + generation);
+					const promised = generation
+						? decodeClosingSigMessage(Buffer.from(close.localReply!, 'hex'), {
+								finalTaproot: true
+						  }).nextCloseeNonce
+						: ours.shutdownNonce;
+					if (!promised?.equals(Buffer.from(handle)))
+						throw new Error(
+							'This close was begun before the wallet was moved, and only ' +
+								"this side's own proposal can end it"
+						);
 					const result = acceptFinalSimpleClose(
 						{
 							...params,
@@ -314,7 +325,7 @@ export function driveFinalSimpleClose(
 							locktime: decoded.locktime
 						},
 						wire.payload,
-						nonce('closee/' + generation),
+						handle,
 						Buffer.from(nonce('closee/' + (generation + 1)))
 					);
 					const value = {

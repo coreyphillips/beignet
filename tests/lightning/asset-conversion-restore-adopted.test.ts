@@ -267,6 +267,9 @@ describe('Restore by type: adopted and reconciled conversions (#2151 Step 7, fil
 					db.close();
 				}
 			};
+			// But for the names of the assets that a switch put in, which only
+			// GET /channels shows: a channel is whole without them.
+			const names = `"key":"final-assets/${run.p.id}/`;
 			const naming = (): string[] => {
 				const db = new Database(file, { fileMustExist: true });
 				try {
@@ -281,16 +284,17 @@ describe('Restore by type: adopted and reconciled conversions (#2151 Step 7, fil
 						.filter(
 							(t) =>
 								!TABLES.includes(t) &&
-								(db.prepare(`SELECT * FROM "${t}"`).all() as unknown[]).some(
-									(row) =>
+								(db.prepare(`SELECT * FROM "${t}"`).all() as unknown[])
+									.map((row) =>
 										JSON.stringify(row, (_k, v) =>
 											Buffer.isBuffer(v)
 												? v.toString('hex')
 												: typeof v === 'bigint'
 												? v.toString()
 												: v
-										).includes(run.p.id)
-								)
+										)
+									)
+									.some((row) => row.includes(run.p.id) && !row.includes(names))
 						);
 				} finally {
 					db.close();

@@ -7,8 +7,15 @@ import {
 	verifyStagedDaemonDevice,
 	markOpeningBackup
 } from './final-opening-authority';
+import {
+	nodeWalletFiles,
+	syncDirectory,
+	syncPath,
+	type IFinalWalletFiles
+} from './final-wallet-files';
 import { loadBetterSqlite3 } from './sqlite-binding';
 import { nodeFs } from '../../utils/node-builtins';
+import { CodedError } from '../../utils/errors';
 import { isValidPublicKey } from '../crypto/ecdh';
 import { finalWalletGeneration } from './final-wallet-generation';
 import {
@@ -32,6 +39,31 @@ export interface IFinalWalletBinding {
 	encryptionKey: Buffer;
 	nodeId: string;
 	network: 'mainnet' | 'testnet' | 'regtest' | 'signet';
+}
+
+/**
+ * Why a wallet does not change its kind, or why a final one does not start on
+ * this device. `channelIds` are the channels that the reason is about.
+ */
+export class FinalWalletError extends CodedError<
+	| 'NO_WALLET'
+	| 'WALLET_IN_USE'
+	| 'WALLET_ROW_UNREADABLE'
+	| 'OLD_ASSET_CHANNEL'
+	| 'FINAL_CHANNEL_OPEN'
+	| 'WALLET_MOVED'
+	| 'WALLET_OUTDATED'
+	| 'SIGNER_MISSING'
+> {
+	constructor(
+		code: FinalWalletError['code'],
+		message: string,
+		readonly channelIds: string[] = [],
+		options?: { cause?: unknown }
+	) {
+		super(code, message, options);
+		this.name = 'FinalWalletError';
+	}
 }
 
 const MARKER_KEY_INFO = 'beignet-final-wallet-format-v1';
@@ -108,30 +140,12 @@ export function assertLegacyWalletFile(path: string): void {
 	}
 }
 
-export function assertExistingWalletFile(path: string): void {
-	const fs = nodeFs();
-	if (!fs.lstatSync(path).isFile())
-		throw new Error('Final wallet path must name a regular file');
-	for (const suffix of sidecars) {
-		const sidecar = fs.lstatSync(path + suffix, { throwIfNoEntry: false });
-		if (sidecar && !sidecar.isFile())
-			throw new Error('Invalid final wallet sidecar');
-	}
-}
-
-function syncDirectory(path: string): void {
-	// Windows does not expose directory handles through fs.openSync.
-	if (process.platform !== 'win32') syncPath(path);
-}
-
-function syncPath(path: string): void {
-	const fs = nodeFs();
-	const fd = fs.openSync(path, 'r');
-	try {
-		fs.fsyncSync(fd);
-	} finally {
-		fs.closeSync(fd);
-	}
+export function assertExistingWalletFile(
+	path: string,
+	files: IFinalWalletFiles = nodeWalletFiles
+): void {
+	if (!files.exists(path))
+		throw new FinalWalletError('NO_WALLET', `There is no wallet at ${path}`);
 }
 
 /** Publish the finished, closed SQLite image without replacing a racing creator. */
@@ -489,7 +503,10 @@ export async function backUpWalletFile(
 	}
 }
 
-/** Called only on a private, freshly initialized database before publication. */
+/**
+ * Called on a private, freshly initialized database before publication, or in
+ * the transaction that upgrades an existing wallet.
+ */
 export function installWalletMarker(
 	db: Database.Database,
 	key: Buffer,
@@ -538,6 +555,42 @@ export function installWalletMarker(
 			'INSERT INTO final_wallet_format (id, identity) VALUES (1, ?)'
 		).run(encryptValue(hkdfKey(key, MARKER_KEY_INFO), identity));
 	})();
+}
+
+/**
+ * The way back of `installWalletMarker`: an ordinary wallet's database again.
+ * It keeps the key indexes of every channel, so none is used twice.
+ */
+export function removeWalletMarker(db: Database.Database): void {
+	db.transaction(() =>
+		db.exec(`
+			ALTER TABLE channels RENAME COLUMN channel_state_v2 TO state_json;
+			DROP TABLE final_wallet_format;
+			DROP TABLE final_opening_candidates;
+			DROP TABLE final_lifecycle_log;
+			DROP TABLE final_channel_update_log;
+			DELETE FROM metadata WHERE key GLOB 'final-*';
+		`)
+	)();
+}
+
+/** The generation that a wallet's database is sealed for, and 0 for an ordinary wallet's. */
+export function storedWalletGeneration(
+	db: Database.Database,
+	key: Buffer
+): number {
+	if (
+		!db
+			.prepare("SELECT 1 FROM sqlite_master WHERE name = 'final_wallet_format'")
+			.get()
+	)
+		return 0;
+	const row = db
+		.prepare('SELECT identity FROM final_wallet_format WHERE id = 1')
+		.get() as { identity: string };
+	return JSON.parse(
+		decryptValue(hkdfKey(key, MARKER_KEY_INFO), row.identity)
+	)[0];
 }
 
 export function checkWalletFormat(
